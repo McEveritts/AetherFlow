@@ -2631,7 +2631,7 @@ pub fn TranscodeSection(
                                         <th class="af-cluster-align-role">{move || tt(context, "Cluster.transcodeColRole")}</th>
                                         <th class="af-cluster-align-version">{move || tt(context, "Cluster.transcodeColFfmpegVersion")}</th>
                                         <th>{move || tt(context, "Cluster.transcodeColRenderNode")}</th>
-                                        <th>{move || tt(context, "Cluster.transcodeColEncoders")}</th>
+                                        <th class="af-cluster-align-encoders">{move || tt(context, "Cluster.transcodeColEncoders")}</th>
                                         <th class="af-cluster-col-right af-cluster-align-state">
                                             {move || tt(context, "Cluster.transcodeColAlignment")}
                                         </th>
@@ -2679,7 +2679,7 @@ pub fn TranscodeSection(
                                                     .with(|d| d.as_ref().and_then(|r| r.package_name.clone()))
                                                     .map(|pkg| {
                                                         view! {
-                                                            <div class="af-cluster-submeta">{pkg}</div>
+                                                            <div class="af-cluster-submeta af-cluster-align-pkg">{pkg}</div>
                                                         }
                                                     })
                                             }}
@@ -2700,7 +2700,7 @@ pub fn TranscodeSection(
                                                 }))
                                             }}
                                         </td>
-                                        <td class="af-v2-mono">
+                                        <td class="af-v2-mono af-cluster-align-encoders">
                                             {move || {
                                                 let locale = crate::tabs::l10n::locale(context);
                                                 local_align_data.with(|d| match d.as_ref() {
@@ -2966,7 +2966,7 @@ fn TranscodeVersionAlignRow(
                     })
                 }}
             </td>
-            <td class="af-v2-mono">
+            <td class="af-v2-mono af-cluster-align-encoders">
                 {move || {
                     let locale = crate::tabs::l10n::locale(context);
                     row_data.with(|d| match d.as_ref() {

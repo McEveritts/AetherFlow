@@ -8,7 +8,7 @@ use af_web_core::{
     api::ApiClient,
     models::{MarketplaceApp, MarketplaceJobOutcome, PackageLifecycleRecord},
 };
-use af_web_ui::{use_worker_rows, Icon, IconName};
+use af_web_ui::{use_worker_rows, Icon, IconName, TabCount};
 use gloo_events::EventListener;
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -819,7 +819,7 @@ fn marketplace_tab_counts(
     plugins_data: &Value,
     include_catalog: bool,
     include_plugins: bool,
-) -> Vec<(String, String, Option<&'static str>)> {
+) -> Vec<(String, TabCount)> {
     let mut counts = Vec::with_capacity(4);
     if include_catalog {
         let installed_count = rows
@@ -830,17 +830,16 @@ fn marketplace_tab_counts(
             .iter()
             .filter(|row| catalog_tab_matches("updates", row))
             .count();
-        counts.push(("catalog".into(), rows.len().to_string(), None));
-        counts.push(("installed".into(), installed_count.to_string(), None));
+        counts.push(("catalog".into(), TabCount::neutral(rows.len())));
+        counts.push(("installed".into(), TabCount::neutral(installed_count)));
         counts.push((
             "updates".into(),
-            updates_count.to_string(),
-            (updates_count > 0).then_some("warn"),
+            TabCount::with_tone(updates_count, (updates_count > 0).then_some("warn")),
         ));
     }
     if include_plugins && !plugins_data.is_null() {
         let plugin_count = plugin_rows_ref(plugins_data).len();
-        counts.push(("plugins".into(), plugin_count.to_string(), None));
+        counts.push(("plugins".into(), TabCount::neutral(plugin_count)));
     }
     counts
 }
@@ -1026,9 +1025,9 @@ mod tests {
         assert_eq!(
             marketplace_tab_counts(&rows, &Value::Null, true, true),
             vec![
-                ("catalog".into(), "3".into(), None),
-                ("installed".into(), "2".into(), None),
-                ("updates".into(), "1".into(), Some("warn")),
+                ("catalog".into(), TabCount::neutral(3)),
+                ("installed".into(), TabCount::neutral(2)),
+                ("updates".into(), TabCount::warn(1)),
             ]
         );
         // Plugins loaded + 0 updates -> neutral tone on updates, plugins count present.
@@ -1037,22 +1036,22 @@ mod tests {
         assert_eq!(
             marketplace_tab_counts(&no_updates, &plugins, true, true),
             vec![
-                ("catalog".into(), "1".into(), None),
-                ("installed".into(), "0".into(), None),
-                ("updates".into(), "0".into(), None),
-                ("plugins".into(), "1".into(), None),
+                ("catalog".into(), TabCount::neutral(1)),
+                ("installed".into(), TabCount::neutral(0)),
+                ("updates".into(), TabCount::neutral(0)),
+                ("plugins".into(), TabCount::neutral(1)),
             ]
         );
         // Forbidden catalog -> omit catalog counts, keep plugins when allowed.
         assert_eq!(
             marketplace_tab_counts(&rows, &plugins, false, true),
-            vec![("plugins".into(), "1".into(), None)]
+            vec![("plugins".into(), TabCount::neutral(1))]
         );
         // The counts and the filtered list share one predicate, for every catalog tab.
         let counted = marketplace_tab_counts(&rows, &Value::Null, true, false);
-        for (key, count_str, _) in counted {
+        for (key, count) in counted {
             assert_eq!(
-                count_str.parse::<usize>().unwrap(),
+                count.text.parse::<usize>().unwrap(),
                 rows.iter()
                     .filter(|row| catalog_tab_matches(&key, row))
                     .count(),

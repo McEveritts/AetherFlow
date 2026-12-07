@@ -2512,7 +2512,7 @@
   "TX bytes": "Octets d'émission",
   "Tabs": {
     "auditHeading": "Journal d’audit administrateur immuable",
-    "clusterHeading": "Clustering entre pairs",
+    "clusterHeading": "Cluster",
     "fileshareHeading": "Partage de fichiers sécurisé",
     "inboxHeading": "Approbations d’infrastructure en attente",
     "marketplaceSubtitle": "Des applications pour votre cloud privé.",
@@ -4002,5 +4002,6 @@
     "scanning": "Analyse · {done} / {total} ({progress} %)",
     "complete": "Terminé · {done} / {total} ({progress} %)",
     "scanRunningAnnouncement": "Analyse des métadonnées en cours"
-  }
+  },
+  "Network.oneDevice": "1 appareil"
 }

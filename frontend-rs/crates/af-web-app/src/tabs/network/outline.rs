@@ -1025,7 +1025,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                                                 }
                                             >
                                                 <span class="af-v2-name">
-                                                    <Icon name=IconName::KeyRounded />
+                                                    <Icon name=IconName::Key />
                                                     <span class="truncate">
                                                         {move || row_display_name.get()}
                                                     </span>
@@ -1186,7 +1186,7 @@ pub(super) fn OutlineSettings(
 
     // `session_fence_ticket` bumps ONLY on session/server/admin/write-loss changes (dropping
     // everything). Per-modal tickets (`create_ticket`, `edit_ticket`, `reveal_ticket`) also bump
-    // on modal close so a closed modal never receives a stale URL while D9 mutation completions
+    // on modal close so a closed modal never receives a stale URL while completed mutations
     // still refresh status/keys and show their result toast.
     let session_fence_ticket = RwSignal::new(0u64);
     let creating = RwSignal::new(false);
@@ -1324,7 +1324,7 @@ pub(super) fn OutlineSettings(
                 && create_open.try_get_untracked() == Some(true);
             match result {
                 Ok(value) => {
-                    // D9: always refresh status and key list, even if the modal closed mid-request.
+                    // Always refresh status and key list, even if the modal closed mid-request.
                     refresh_all();
                     let url = text(&value, "access_url");
                     let warning = text(&value, "warning");
@@ -1571,7 +1571,7 @@ pub(super) fn OutlineSettings(
                 && selected.try_with_untracked(|v| text(v, "id")).as_deref() == Some(id.as_str());
             match result {
                 Ok(_) => {
-                    // D9: always refresh status and key list, even if the modal closed mid-request.
+                    // Always refresh status and key list, even if the modal closed mid-request.
                     refresh_all();
                     if modal_still_open && revoke_open.try_get_untracked().is_some() {
                         revoke_open.set(false);
@@ -1741,14 +1741,19 @@ pub(super) fn OutlineSettings(
                         OutlineState::NotInstalled => view! {
                             <section class="af-v2-section min-w-0 max-w-full">
                                 <div class="af-v2-panel af-v2-empty">
-                                    <EmptyState
-                                        title="Outline VPN isn't installed"
-                                        description="Install Outline VPN from Marketplace to create and manage Shadowsocks access keys."
-                                    />
+                                    <h3 class="af-v2-empty-title">
+                                        {move || tt(context, "Outline VPN isn't installed")}
+                                    </h3>
+                                    <p class="af-v2-empty-desc">
+                                        {move || tt(
+                                            context,
+                                            "Install Outline VPN from Marketplace to create and manage Shadowsocks access keys.",
+                                        )}
+                                    </p>
                                     <div class="af-v2-empty-actions">
                                         <button
                                             type="button"
-                                            class="af-btn"
+                                            class="af-v2-btn af-v2-btn--sm"
                                             on:click=move |_| context.select_tab(TabId::Marketplace)
                                         >
                                             {move || tt(context, "Install from Marketplace")}
@@ -2169,9 +2174,12 @@ pub(super) fn OutlineSettings(
                             } else {
                                 view! {
                                     <div class="space-y-4">
-                                        <label class="af-v2-field min-w-0">
-                                            <span>{move || tt(context, "Key name (optional)")}</span>
+                                        <div class="af-v2-field min-w-0">
+                                            <label for="outline-create-key-name">
+                                                {move || tt(context, "Key name (optional)")}
+                                            </label>
                                             <input
+                                                id="outline-create-key-name"
                                                 type="text"
                                                 class="af-v2-input af-input w-full min-w-0"
                                                 autocomplete="off"
@@ -2180,11 +2188,12 @@ pub(super) fn OutlineSettings(
                                                 prop:value=move || create_name.get()
                                                 on:input=move |event| create_name.set(event_target_value(&event))
                                             />
-                                        </label>
+                                        </div>
                                         <div class="af-actions af-actions-end pt-2">
                                             <button
                                                 type="button"
                                                 class="af-btn"
+                                                data-variant="ghost"
                                                 disabled=move || creating.get()
                                                 on:click=move |_| create_open.set(false)
                                             >
@@ -2224,7 +2233,7 @@ pub(super) fn OutlineSettings(
                                 tt_with(context, "Key ID {id}", &[("id", &id)])
                             }}
                         </p>
-                        <div class="grid sm:grid-cols-2 gap-4">
+                        <div class="grid sm:grid-cols-2 gap-3">
                             <DraftInput draft=edit_form field="name" label="Key name" />
                             <div>
                                 <label class="block min-w-0">
@@ -2640,7 +2649,7 @@ mod tests {
             }
         ));
 
-        // D8: sentence-case notices never embed a capitalised state word mid-sentence.
+        // Sentence-case notices never embed a capitalised state word mid-sentence.
         assert_eq!(
             outline_service_notice_key("inactive"),
             "The Outline VPN service is stopped. Start it in Services to manage access keys."

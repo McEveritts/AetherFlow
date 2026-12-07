@@ -268,7 +268,7 @@ impl ExitNodeOption {
     }
 }
 
-/// Builds the exit-node `<select>` options in D6 order:
+/// Builds the exit-node `<select>` options in priority order:
 /// 1. `"None (direct routing)"`
 /// 2. Eligible peers (`exit_node_option == true`, online first, sorted by name)
 /// 3. `"Custom: {saved}"` when the saved baseline is non-empty and not listed
@@ -1390,20 +1390,25 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                             <dd class="af-v2-fact-value af-net-fact-text">
                                 {move || {
                                     if runner_unavailable.get() {
-                                        return fmt_or_dash("");
+                                        return fmt_or_dash("").into_any();
                                     }
                                     status.data.with(|v| match v["tailscale"]["magic_dns"].as_bool() {
                                         Some(true) => {
                                             let suffix = text(&v["tailscale"], "magic_dns_suffix");
                                             let suffix = suffix.trim();
                                             if suffix.is_empty() {
-                                                tt(context, "On")
+                                                tt(context, "On").into_any()
                                             } else {
-                                                tt_with(context, "On · {suffix}", &[("suffix", suffix)])
+                                                let template = tt(context, "On · {suffix}");
+                                                crate::tabs::l10n::render_template_with_mono(
+                                                    &template,
+                                                    &[("suffix", suffix)],
+                                                )
+                                                .into_any()
                                             }
                                         }
-                                        Some(false) => tt(context, "Off"),
-                                        None => fmt_or_dash(""),
+                                        Some(false) => tt(context, "Off").into_any(),
+                                        None => fmt_or_dash("").into_any(),
                                     })
                                 }}
                             </dd>
@@ -1475,7 +1480,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 </p>
             </section>
 
-            // D3: the saved routing settings cannot be read while the runner is down, so the
+            // The saved routing settings cannot be read while the runner is down, so the
             // form is hidden rather than showing unknown values as "off" / "Up to date". The
             // runner-down message above covers the tab, as on WireGuard and Outline.
             <section
@@ -1508,7 +1513,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                 <input
                                     id=routes_input_id
                                     node_ref=routes_input_ref
-                                    class="af-input w-full min-w-0"
+                                    class="af-input af-v2-mono w-full min-w-0"
                                     type="text"
                                     placeholder="192.168.1.0/24, 10.0.0.0/8"
                                     autocomplete="off"
@@ -1863,7 +1868,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                             row_key="row_key"
                             label="Tailscale mesh peers"
                             rows=peer_rows
-                            count_label=GridCountLabel::new("1 device", "{n} devices")
+                            count_label=GridCountLabel::new("Network.oneDevice", "{n} devices")
                             search_placeholder="Filter devices"
                             columns=vec![
                                 GridColumn::new("node_display", "Node")

@@ -22,40 +22,9 @@ use wasm_bindgen_futures::spawn_local;
 
 pub const LOCAL_FS_QUICK_ROOTS: [&str; 5] = ["/srv", "/mnt", "/media", "/data", "/home"];
 
-/// Splits a localized template into `(text, is_mono)` segments so prose stays in the UI font
-/// while only interpolated code/path/ID tokens render in `.af-v2-mono`.
-pub(super) fn split_template_with_mono(
-    template: &str,
-    mono_values: &[(&str, &str)],
-) -> Vec<(String, bool)> {
-    let mut segments = Vec::new();
-    let mut rest = template;
-    while !rest.is_empty() {
-        let mut earliest: Option<(usize, usize, &str)> = None;
-        for (key, value) in mono_values {
-            let needle = format!("{{{key}}}");
-            if let Some(pos) = rest.find(&needle) {
-                if earliest.is_none_or(|(best_pos, _, _)| pos < best_pos) {
-                    earliest = Some((pos, needle.len(), *value));
-                }
-            }
-        }
-        match earliest {
-            Some((pos, needle_len, value)) => {
-                if pos > 0 {
-                    segments.push((rest[..pos].to_string(), false));
-                }
-                segments.push((value.to_string(), true));
-                rest = &rest[pos + needle_len..];
-            }
-            None => {
-                segments.push((rest.to_string(), false));
-                break;
-            }
-        }
-    }
-    segments
-}
+pub(super) use crate::tabs::l10n::render_template_with_mono;
+#[cfg(test)]
+pub(super) use crate::tabs::l10n::split_template_with_mono;
 
 /// The element that has focus now. Read it before awaiting a save.
 pub(super) fn focused_element() -> Option<web_sys::Element> {
@@ -103,22 +72,6 @@ pub(super) fn path_with_breaks(path: &str) -> impl IntoView {
             view! {
                 {(index > 0).then(|| view! { <wbr /> })}
                 <span class="af-cluster-path-seg">{segment}</span>
-            }
-        })
-        .collect_view()
-}
-
-pub(super) fn render_template_with_mono(
-    template: &str,
-    mono_values: &[(&str, &str)],
-) -> impl IntoView {
-    split_template_with_mono(template, mono_values)
-        .into_iter()
-        .map(|(text, is_mono)| {
-            if is_mono {
-                view! { <span class="af-v2-mono">{text}</span> }.into_any()
-            } else {
-                text.into_any()
             }
         })
         .collect_view()
@@ -1245,10 +1198,12 @@ fn PeerRowMountItem(
             >
                 <div class="af-cluster-lib-row">
                     <div class="af-cluster-lib-copy">
-                        <span class="af-cluster-muted">
-                            {move || tt(context, "Cluster.storageMountLibraryPathLabel")}
+                        <span class="af-cluster-lib-label">
+                            <span class="af-cluster-muted">
+                                {move || tt(context, "Cluster.storageMountLibraryPathLabel")}
+                            </span>
+                            ": "
                         </span>
-                        ": "
                         <code
                             data-testid="peer-mount-library-path"
                             class="af-v2-mono af-cluster-lib-path"

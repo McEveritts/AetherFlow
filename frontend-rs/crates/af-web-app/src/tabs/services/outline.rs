@@ -131,7 +131,7 @@ pub(crate) fn OutlineManagerAccess() -> impl IntoView {
                             id="outline-manager-config"
                             node_ref=textarea
                             readonly
-                            rows="3"
+                            rows="2"
                             spellcheck="false"
                             autocomplete="off"
                             class="af-v2-input af-v2-input--mono af-svc-outline-config"

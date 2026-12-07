@@ -1015,11 +1015,11 @@ test('grant editor enforces link gating, directional wording, presets, contracts
   const outboundSection = dialog.locator('section[aria-labelledby="cluster-grant-outbound-heading"]');
   await expect(outboundSection.locator('select')).toHaveCount(0);
   await expect(outboundSection.getByText('Read-only (everything)')).toBeVisible();
-  // WO-r4 5.3: permission levels in the read-only summary are plain text, never a status or selection chip.
+  // Permission levels in the read-only summary are plain text, never a status or selection chip.
   await expect(outboundSection.locator('dd.af-cluster-grant-ro-value').first()).toBeVisible();
   await expect(outboundSection.locator('dd .af-v2-chip, dd [data-tone]')).toHaveCount(0);
 
-  // WO-r5 5.1: the presets are one-shot actions, two secondary buttons 8px apart rather than a segmented control.
+  // The presets are one-shot actions, two secondary buttons 8px apart rather than a segmented control.
   for (const preset of [readOnlyPreset, readWritePreset]) {
     await expect(preset).toHaveClass(/(^|\s)af-v2-btn(\s|$)/);
     await expect(preset).not.toHaveAttribute('aria-pressed');
@@ -1815,7 +1815,7 @@ test('storage uses catalog mount IDs, explicit write opt-in, and interior librar
   // Only expose the interior library path (/library), never the bare mount root.
   const modalLibraryPath = dialog.getByTestId('storage-mount-library-path');
   await expect(modalLibraryPath).toHaveText('/mnt/af-peers/media-server/movies/library');
-  // WO-r4 5.2: mounts are a named list of stacked items, and paths never break inside a segment.
+  // Mounts are a named list of stacked items, and paths never break inside a segment.
   const mountsList = dialog.getByTestId('cluster-storage-mounts-list');
   await expect(mountsList).toHaveRole('list');
   await expect(mountsList).toHaveAccessibleName(/Folders mounted on this server/);
@@ -2748,7 +2748,7 @@ test.describe('Cluster UI v2 interactions', () => {
     );
   });
 
-  test.describe('Cluster UI v2 layout and focus, round 4', () => {
+  test.describe('Cluster UI v2 layout and focus', () => {
     function mismatchedTranscodePayload() {
       const payload = makeTranscodePayload() as Record<string, unknown> & {
         local: Record<string, unknown>;
@@ -2859,7 +2859,7 @@ test.describe('Cluster UI v2 interactions', () => {
     });
   });
 
-  test.describe('Cluster UI v2 peer card and menu, round 4', () => {
+  test.describe('Cluster UI v2 peer card and menu', () => {
     test('a high-latency linked peer reads "Linked, high latency" in the warn tone; a healthy one stays green', async ({ page }) => {
       await mountCluster(page, () => ({
         ...peerList(),
@@ -2936,7 +2936,7 @@ test.describe('Cluster UI v2 interactions', () => {
   });
 });
 
-test.describe('Cluster UI v2 dialogs, round 5', () => {
+test.describe('Cluster UI v2 dialogs', () => {
   // Let a resolved request render, including any zero-delay focus retry it schedules.
   const settle = (page: Page) => page.evaluate(
     () => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(() => resolve(), 50))),
@@ -3041,28 +3041,41 @@ test.describe('Cluster UI v2 dialogs, round 5', () => {
     const dialog = page.getByRole('dialog');
     const host = dialog.locator('#cluster-edit-endpoint-host');
     const port = dialog.locator('#cluster-edit-endpoint-port');
+    const status = dialog.locator('[role="status"]');
     const update = dialog.getByRole('button', { name: 'Update endpoint', exact: true });
     await expect(host).toHaveValue('192.0.2.21');
     await expect(port).toHaveValue('51821');
 
     await expect(update, '6.1r: a clean Edit endpoint dialog offers an enabled primary').toBeDisabled();
     await expect(dialog.getByText('Up to date', { exact: true })).toHaveCount(0);
+    await expect(status).toHaveText('');
+    await expect(status).toHaveClass(/(^|\s)sr-only(\s|$)/);
+    const liveStatus = await status.elementHandle();
+    await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toHaveAttribute('data-variant', 'ghost');
     // Implicit submission from a clean form sends nothing.
     await host.press('Enter');
     await settle(page);
     expect(puts, '6.1r: a clean form must not send a PUT').toBe(0);
 
     await host.fill('192.0.2.22');
+    await expect(status).toHaveText('Unsaved changes');
+    await expect(status).not.toHaveClass(/(^|\s)sr-only(\s|$)/);
     await expect(update).toBeEnabled();
+    expect(await liveStatus!.evaluate((node) => node.isConnected), 'live status region remounted').toBe(true);
     await host.fill('192.0.2.21');
+    await expect(status).toHaveText('');
+    await expect(status).toHaveClass(/(^|\s)sr-only(\s|$)/);
     await expect(update).toBeDisabled();
 
     await port.fill('51999');
+    await expect(status).toHaveText('Unsaved changes');
     await expect(update).toBeEnabled();
     await port.fill('51821');
+    await expect(status).toHaveText('');
     await expect(update).toBeDisabled();
     // A blank port keeps the current one (the request omits it), so it is not a change.
     await port.fill('');
+    await expect(status).toHaveText('');
     await expect(update).toBeDisabled();
     await port.fill('51821');
     await expect(dialog.getByText('Up to date', { exact: true })).toHaveCount(0);
@@ -3081,4 +3094,184 @@ test.describe('Cluster UI v2 dialogs, round 5', () => {
     await expect(callout).toContainText(/(?<![\d:])[34]:[0-5]\d remaining/);
     await expect(page.locator('#main-content')).not.toContainText(/0\d:[0-5]\d remaining/);
   });
+
+  test('exposes semantic role="list" containers across pairing, peers, row details, and storage modal', async ({ page }) => {
+    const expiresAt = Math.floor(Date.now() / 1000) + 500;
+    await mountCluster(page, () => ({
+      ...peerList(),
+      capabilities: ['links', 'grants', 'storage'],
+      pairing_windows: [{ id: 'win-list-1', expires_at: expiresAt }],
+      pairing_attempts: [{
+        id: 'att-list-1',
+        window_id: 'win-list-1',
+        remote_name: 'Archive node',
+        remote_pubkey: wgPublicKey,
+        remote_tunnel_ip: '10.231.0.31',
+        remote_endpoint: '192.0.2.31',
+        source_ip: '192.0.2.31',
+        status: 'pending',
+        comparison_code: '654321',
+        expires_at: expiresAt,
+        created_at: new Date().toISOString(),
+      }],
+      peers: [
+        makePeer('peer-a', 'Media server', '192.0.2.21', {
+          exports: [{ id: 'exp-1', link_id: 'peer-a', path: '/srv/media', writable: false, created_at: new Date().toISOString(), squash_uid: null, squash_gid: null }],
+          mounts: [{ id: 'mnt-1', link_id: 'peer-a', remote_path: '/srv/shows', local_path: '/mnt/af-peers/media-server/shows', writable: false, state: 'mounted', last_error: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() }],
+        }),
+      ],
+    }));
+    await page.route(`**${peerApi}/peer-a/exports`, (route) => route.fulfill({ json: { exports: [] } }));
+    await page.route(`**${peerApi}/peer-a/mounts`, (route) =>
+      route.fulfill({
+        json: {
+          mounts: [{ id: 'mnt-1', link_id: 'peer-a', remote_path: '/srv/shows', local_path: '/mnt/af-peers/media-server/shows', writable: false, state: 'mounted', last_error: null, created_at: new Date().toISOString(), updated_at: new Date().toISOString() }],
+          available_exports: [],
+        },
+      }),
+    );
+
+    await page.goto('/?tab=cluster');
+    await expect(page.locator('.af-cluster-window-list')).toHaveAttribute('role', 'list');
+    await expect(page.locator('.af-cluster-pairing-list')).toHaveAttribute('role', 'list');
+    await expect(page.locator('.af-cluster-peers')).toHaveAttribute('role', 'list');
+
+    await page.getByRole('button', { name: 'Access and peer details', exact: true }).first().click();
+    await expect(page.locator('.af-cluster-peer-details-body ul.af-cluster-storage-mounts')).toHaveAttribute('role', 'list');
+    await expect(page.locator('.af-cluster-peer-details-body ul.af-cluster-exports-inline')).toHaveAttribute('role', 'list');
+
+    await clickAction(page.getByRole('button', { name: 'Manage media storage for Media server', includeHidden: true }));
+    await expect(page.getByTestId('cluster-storage-mounts-list')).toHaveAttribute('role', 'list');
+  });
+
+  test('storage export save keeps focus where the user moved it while undisturbed completion focuses Export path', async ({ page }) => {
+    const exportGates: Array<ReturnType<typeof deferred<void>>> = [];
+    const exportsList: Array<Record<string, unknown>> = [];
+    await mountCluster(page, () => ({
+      ...peerList(),
+      capabilities: ['links', 'grants', 'storage'],
+      peers: [makePeer('peer-a', 'Media server', '192.0.2.21', { capabilities: ['links', 'grants', 'storage'] })],
+    }));
+    await page.route(`**${peerApi}/peer-a/exports`, async (route) => {
+      if (route.request().method() === 'GET') {
+        await route.fulfill({ json: { exports: exportsList } });
+        return;
+      }
+      const gate = deferred<void>();
+      exportGates.push(gate);
+      await gate.promise;
+      const body = route.request().postDataJSON() as { path: string; writable: boolean };
+      const created = {
+        id: `exp-${exportGates.length}`,
+        link_id: 'peer-a',
+        path: body.path,
+        writable: body.writable,
+        created_at: new Date().toISOString(),
+        squash_uid: null,
+        squash_gid: null,
+      };
+      exportsList.push(created);
+      await route.fulfill({ status: 201, json: { export: created } });
+    });
+    await page.route(`**${peerApi}/peer-a/mounts`, (route) =>
+      route.fulfill({ json: { mounts: [], available_exports: [] } }),
+    );
+
+    await page.goto('/?tab=cluster');
+    const trigger = page.getByRole('button', { name: 'Manage media storage for Media server', includeHidden: true });
+    const dialog = page.getByRole('dialog', { name: 'Media storage for Media server' });
+    const pathInput = dialog.locator('#cluster-storage-export-path');
+    const submitBtn = dialog.locator('#cluster-storage-export-submit');
+    const closeBtn = dialog.locator('#cluster-storage-close');
+
+    await clickAction(trigger);
+    await expect(pathInput).toBeEnabled();
+
+    // 1. User moves focus to Close during an in-flight export save: focus stays on Close when save finishes.
+    await pathInput.fill('/srv/media/movies');
+    await submitBtn.click();
+    await expect.poll(() => exportGates.length).toBe(1);
+    await closeBtn.focus();
+    await expect(closeBtn).toBeFocused();
+    exportGates[0].resolve();
+    await expect(dialog.getByText('Exported /srv/media/movies to Media server.')).toBeVisible();
+    await settle(page);
+    await expect(closeBtn).toBeFocused();
+
+    // 2. Undisturbed save completion returns focus to the Export path input.
+    await pathInput.fill('/srv/media/shows');
+    await submitBtn.click();
+    await expect.poll(() => exportGates.length).toBe(2);
+    exportGates[1].resolve();
+    await settle(page);
+    await expect(pathInput).toBeFocused();
+  });
+
+  for (const theme of ['dark', 'light'] as const) {
+    test(`RevokeLinkModal Cancel button uses the soft ghost fill in ${theme} theme`, async ({ page }) => {
+      await mountCluster(page, () => ({
+        ...peerList(),
+        peers: [makePeer('peer-a', 'Media server', '192.0.2.21')],
+      }));
+      await page.addInitScript((mode) => window.localStorage.setItem('aetherflow-theme', mode), theme);
+      await page.goto('/?tab=cluster');
+      await expect(page.locator(`html[data-theme="${theme}"]`)).toBeAttached();
+
+      await clickAction(page.getByRole('button', { name: 'Revoke link for Media server', includeHidden: true }));
+      const dialog = page.getByRole('dialog', { name: /Media server/ });
+      await expect(dialog).toBeVisible();
+      const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+      await expect(cancel).toHaveAttribute('data-variant', 'ghost');
+
+      const colors = await cancel.evaluate((node) => {
+        const probe = document.createElement('span');
+        probe.style.backgroundColor = 'var(--af-v2-surface-2)';
+        probe.style.color = 'var(--af-fg-secondary)';
+        node.parentElement!.appendChild(probe);
+        const surface2 = getComputedStyle(probe).backgroundColor;
+        const secondary = getComputedStyle(probe).color;
+        probe.remove();
+        const cs = getComputedStyle(node);
+        return { bg: cs.backgroundColor, fg: cs.color, surface2, secondary };
+      });
+      expect(colors.bg).toBe(colors.surface2);
+      expect(colors.fg).toBe(colors.secondary);
+    });
+  }
+
+  const localeDurations = [
+    { locale: 'fr', heading: 'Cluster', remaining: /4:1\d\s+restantes/ },
+    { locale: 'de', heading: 'Cluster', remaining: /4:1\d\s+verbleibend/ },
+    { locale: 'es', heading: 'Clúster', remaining: /4:1\d\s+restantes/ },
+    { locale: 'dk', heading: 'Klynge', remaining: /4:1\d\s+tilbage/ },
+    { locale: 'zh', heading: '集群', remaining: /剩余\s*4:1\d/ },
+  ] as const;
+
+  for (const theme of ['dark', 'light'] as const) {
+    for (const { locale, heading, remaining } of localeDurations) {
+      test(`renders localized Cluster durations without 390px overflow (${locale}, ${theme})`, async ({ page }) => {
+        const expiresAt = Math.floor(Date.now() / 1000) + 255;
+        await page.setViewportSize({ width: 390, height: 844 });
+        await mountCluster(page, () => ({
+          ...peerList(),
+          pairing_windows: [{ id: 'win-loc', expires_at: expiresAt }],
+        }));
+        await page.addInitScript(
+          ({ mode, loc }) => {
+            window.localStorage.setItem('aetherflow-theme', mode);
+            window.localStorage.setItem('aetherflow-language', loc);
+          },
+          { mode: theme, loc: locale },
+        );
+        await page.goto('/?tab=cluster');
+        await expect(page.locator(`html[data-theme="${theme}"]`)).toBeAttached();
+        await expect(page.getByRole('heading', { name: heading, level: 1 })).toBeVisible();
+        await expect(page.locator('#main-content')).toContainText(remaining);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow, `${locale} ${theme} overflow at 390px`).toBeLessThanOrEqual(1);
+      });
+    }
+  }
 });

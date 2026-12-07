@@ -2512,7 +2512,7 @@
   "TX bytes": "bytes de transmisión",
   "Tabs": {
     "auditHeading": "Registro de auditoría inmutable del administrador",
-    "clusterHeading": "Clúster entre pares",
+    "clusterHeading": "Clúster",
     "fileshareHeading": "Uso compartido seguro de archivos",
     "inboxHeading": "Aprobaciones de infraestructura pendientes",
     "marketplaceSubtitle": "Aplicaciones para tu nube privada.",
@@ -4002,5 +4002,6 @@
     "scanning": "Escaneando · {done} / {total} ({progress}%)",
     "complete": "Completado · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "Escaneo de metadatos en curso"
-  }
+  },
+  "Network.oneDevice": "1 dispositivo"
 }

@@ -2512,7 +2512,7 @@
   "TX bytes": "发送字节",
   "Tabs": {
     "auditHeading": "不可篡改的管理员审计日志",
-    "clusterHeading": "对等集群",
+    "clusterHeading": "集群",
     "fileshareHeading": "安全文件共享",
     "inboxHeading": "待审批的基础设施操作",
     "marketplaceSubtitle": "适用于私有云的应用程序。",
@@ -3910,7 +3910,7 @@
   "fps": "帧/秒",
   "kbps": "kbps",
   "Monthly": "每月",
-  "{connected} of {total} connected": "已连接 {connected} 个，共 {total} 个",
+  "{connected} of {total} connected": "已连接 {connected} / {total}",
   "All (method and media filters)": "全部",
   "{position} of {duration}": "{position} / {duration}",
   "Started": "开始",
@@ -4002,5 +4002,6 @@
     "scanning": "正在扫描 · {done} / {total} ({progress}%)",
     "complete": "已完成 · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "元数据扫描正在运行"
-  }
+  },
+  "Network.oneDevice": "1 台设备"
 }

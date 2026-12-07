@@ -1051,8 +1051,8 @@ fn resolve_grid_icon(raw: &str) -> Option<crate::IconName> {
         "monitor" | "desktop" | "workstation" => Some(crate::IconName::Monitor),
         "network" | "interface" | "nic" => Some(crate::IconName::Network),
         "wifi" => Some(crate::IconName::Wifi),
-        "globe" => Some(crate::IconName::GlobeArc),
-        "key" => Some(crate::IconName::KeyRounded),
+        "globe" => Some(crate::IconName::Globe),
+        "key" => Some(crate::IconName::Key),
         "shield" => Some(crate::IconName::Shield),
         "hard-drive" | "harddrive" | "storage" => Some(crate::IconName::HardDrive),
         "cpu" => Some(crate::IconName::Cpu),
@@ -1381,6 +1381,8 @@ fn v2_grid_cells(
         .into_iter()
         .enumerate()
         .map(|(col_index, column)| {
+            let raw = cell_text(row, &column.key);
+            let raw_attr = cell_raw_attr(&raw, &column);
             let shown = cell_display(row, &column, locale);
             let empty = shown.is_empty();
             let value = if empty {
@@ -1455,11 +1457,21 @@ fn v2_grid_cells(
                     >{value}</button>
                 }
                 .into_any()
+            } else if cell_uses_label_span(&column, empty) {
+                view! { <span class="af-grid-label">{value}</span> }.into_any()
+            } else if let Some(parts) = cell_timestamp_parts(row, &column, &value, locale) {
+                timestamp_spans(parts).into_any()
             } else {
                 value.into_any()
             };
             view! {
-                <td role="gridcell" class=td_class title=cell_text(row, &column.key)>
+                <td
+                    role="gridcell"
+                    data-grid-col=column.key.clone()
+                    data-grid-raw=raw_attr
+                    class=td_class
+                    title=raw
+                >
                     {body}
                 </td>
             }
@@ -2103,6 +2115,45 @@ mod tests {
                 Some("Use {arrows} to navigate".to_string())
             );
         });
+    }
+
+    #[test]
+    fn v2_grid_preserves_column_raw_label_and_timestamp_hooks() {
+        let label_col = GridColumn::label("method", "Method");
+        let label_row = serde_json::json!({ "method": "direct_play" });
+        let raw = cell_text(&label_row, &label_col.key);
+        assert_eq!(cell_raw_attr(&raw, &label_col).as_deref(), Some("direct_play"));
+        assert!(cell_uses_label_span(&label_col, false));
+        assert!(!cell_uses_label_span(&label_col, true));
+
+        let stamp_col = GridColumn::new("seen", "Seen");
+        let stamp_row = serde_json::json!({ "seen": "2026-04-01T14:30:00Z" });
+        let shown = cell_display(&stamp_row, &stamp_col, "en");
+        let parts = cell_timestamp_parts(&stamp_row, &stamp_col, &shown, "en")
+            .expect("ISO timestamp splits cleanly into parts");
+        assert!(!parts.date.is_empty() && !parts.time.is_empty());
+
+        let production = production_source();
+        // Verify both v2 <th> and v2_grid_cells <td> carry the hooks without relying on v1.
+        let v2_fn = production
+            .split("fn v2_grid_cells")
+            .nth(1)
+            .and_then(|s| s.split("\nfn ").next())
+            .expect("v2_grid_cells present");
+        assert!(v2_fn.contains("cell_raw_attr"));
+        assert!(v2_fn.contains("cell_uses_label_span"));
+        assert!(v2_fn.contains("af-grid-label"));
+        assert!(v2_fn.contains("cell_timestamp_parts"));
+        assert!(v2_fn.contains("timestamp_spans"));
+        assert!(v2_fn.contains("data-grid-col=column.key.clone()"));
+        assert!(v2_fn.contains("data-grid-raw=raw_attr"));
+
+        let v2_th = production
+            .split("class=\"af-v2-grid-table")
+            .nth(1)
+            .and_then(|s| s.split("</thead>").next())
+            .expect("v2 table thead present");
+        assert!(v2_th.contains("data-grid-col=col_attr"));
     }
 
     #[test]
@@ -3438,6 +3489,7 @@ pub fn DataGrid(
                         <thead class="sticky top-0 z-10">
                             <tr role="row">{move || columns.get().into_iter().map(|column| {
                                 let key = column.key.clone();
+                                let col_attr = column.key.clone();
                                 let sort_key = column.key.clone();
                                 let indicator_key = column.key.clone();
                                 let mut th_class = String::from("af-v2-grid-th");
@@ -3452,6 +3504,7 @@ pub fn DataGrid(
                                     <th
                                         role="columnheader"
                                         scope="col"
+                                        data-grid-col=col_attr
                                         class=th_class
                                         aria-sort=move || {
                                             let (current, descending) = sort.get();

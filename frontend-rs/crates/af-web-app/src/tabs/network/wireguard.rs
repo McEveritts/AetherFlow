@@ -189,10 +189,14 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
         });
     });
     let actions = Memo::new(move |_| {
+        if runner_down.get() {
+            return &[][..];
+        }
         let service_state = status.data.with(|v| text(&v[provider], "service_state"));
         daemon_actions(&service_state)
     });
     view! {
+        <Show when=move || !actions.with(|list| list.is_empty())>
         <div class="af-actions">
             {move || {
                 actions
@@ -262,6 +266,7 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
                     .collect_view()
             }}
         </div>
+        </Show>
         <ConfirmDialog
             open=confirm
             title="Change VPN daemon state?"
@@ -1721,7 +1726,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             </Show>
         </section>
         <Modal open=create title="Create WireGuard peer">
-            <div class="grid sm:grid-cols-2 gap-4">
+            <div class="grid sm:grid-cols-2 gap-3">
                 <DraftInput draft=form field="name" label="Peer name" />
                 <label class="block min-w-0">
                     <span class="block text-xs text-slate-400 mb-1.5">
@@ -1808,6 +1813,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     <button
                         type="button"
                         class="af-btn"
+                        data-variant="ghost"
                         disabled=move || busy.get()
                         on:click=move |_| create.set(false)
                     >
@@ -1837,12 +1843,30 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
         </Modal>
         <Modal open=editing title="Edit WireGuard peer">
             <div class="mb-4 min-w-0">
-                <p class="af-caps">{move || tt(context, "Public key")}</p>
-                <p class="font-mono text-xs break-all mt-1">
-                    {move || selected.with(|v| text(v, "public_key"))}
-                </p>
+                <p class="af-v2-fact-label">{move || tt(context, "Public key")}</p>
+                <div class="af-v2-keyfield">
+                    <code class="af-v2-mono af-v2-pubkey-code">
+                        {move || selected.with(|v| text(v, "public_key"))}
+                    </code>
+                    <Show when=move || {
+                        !selected.with(|v| text(v, "public_key").trim().is_empty())
+                    }>
+                        <button
+                            type="button"
+                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                            aria-label=move || tt(context, "Cluster.copyPubkey")
+                            title=move || tt(context, "Cluster.copyPubkey")
+                            on:click=move |_| {
+                                let key = selected.with_untracked(|v| text(v, "public_key"));
+                                copy_to_clipboard(context, key);
+                            }
+                        >
+                            <Icon name=IconName::Copy />
+                        </button>
+                    </Show>
+                </div>
             </div>
-            <div class="grid sm:grid-cols-2 gap-4">
+            <div class="grid sm:grid-cols-2 gap-3">
                 <DraftInput draft=form field="name" label="Peer name" />
                 <DraftInput draft=form field="allowed_ips" label="Client addresses" />
                 <DraftInput draft=form field="endpoint" label="Peer endpoint" />
@@ -1885,7 +1909,12 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 .then(|| tt(context, "Common.unsavedChanges"))
                         }}
                     </span>
-                    <button type="button" class="af-btn" on:click=move |_| editing.set(false)>
+                    <button
+                        type="button"
+                        class="af-btn"
+                        data-variant="ghost"
+                        on:click=move |_| editing.set(false)
+                    >
                         {move || tt(context, "Cancel")}
                     </button>
                     <button

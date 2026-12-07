@@ -521,7 +521,7 @@ test.describe('Network control plane', () => {
     await expect(warnNotice).toBeVisible();
     await expect(warnNotice).toHaveAttribute('data-tone', 'warn');
     await expect(warnNotice).toContainText('Privileged VPN runner is unavailable');
-    // WO-r5 2.4: the callout has a title row, then the error as body text.
+    // The callout has a title row, then the error as body text.
     await expect(warnNotice.locator('.af-v2-callout-title')).toHaveText('VPN runner unavailable');
     await expect(warnNotice.locator('.af-v2-callout-body')).toContainText('Privileged VPN runner is unavailable');
 
@@ -548,12 +548,9 @@ test.describe('Network control plane', () => {
     await expect(wgPanel).not.toContainText('Not configured');
     await expect(wgPanel).not.toContainText('None assigned');
     await expect(wgPanel).not.toContainText('Not generated');
+    await expect(wgPanel.locator('.af-v2-section-head .af-actions')).toBeHidden();
     for (const btnName of ['Start daemon', 'Stop daemon', 'Restart daemon']) {
-      const btn = wgPanel.getByRole('button', { name: btnName, exact: true });
-      if ((await btn.count()) > 0) {
-        await expect(btn).toBeDisabled();
-        await expect(btn).toHaveAttribute('title', 'Privileged VPN runner is unavailable.');
-      }
+      await expect(wgPanel.getByRole('button', { name: btnName, exact: true })).toHaveCount(0);
     }
     await expect(wgPanel.getByText('Unavailable while the runner is down')).toBeVisible();
 
@@ -646,14 +643,19 @@ test.describe('Network control plane', () => {
     await expect(page.getByRole('button', { name: 'Stop daemon', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Start daemon', exact: true })).toHaveCount(0);
 
-    // R3-B2-3 & D7: Edit WireGuard peer modal labels Public key and uses D7 footer order.
+    // Edit WireGuard peer modal labels Public key in a read-only `.af-v2-keyfield` and uses footer Cancel (ghost) + Update peer.
     await alexRow.click();
     const editDialog = page.getByRole('dialog', { name: 'Edit WireGuard peer' });
     await expect(editDialog).toBeVisible();
-    await expect(editDialog.locator('.af-caps').filter({ hasText: 'Public key' })).toBeVisible();
+    await expect(editDialog.locator('.af-v2-fact-label').filter({ hasText: 'Public key' })).toBeVisible();
+    const keyfield = editDialog.locator('.af-v2-keyfield');
+    await expect(keyfield).toBeVisible();
+    await expect(keyfield.locator('.af-v2-pubkey-code')).toContainText('BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=');
+    await expect(keyfield.getByRole('button', { name: 'Copy public key', exact: true })).toBeVisible();
+    await expect(editDialog.getByRole('button', { name: 'Cancel', exact: true })).toHaveAttribute('data-variant', 'ghost');
     const rightActions = editDialog.locator('.af-actions.af-actions-end');
     const rightChildren = await rightActions.locator('> *').allTextContents();
-    // WO-r4 2.6: a clean dialog keeps the disabled primary and shows no status text.
+    // Clean dialog keeps the disabled primary and shows no status text.
     expect(rightChildren.map((t) => t.trim())).toEqual(['', 'Cancel', 'Update peer']);
     await expect(editDialog.getByRole('button', { name: 'Update peer', exact: true })).toBeDisabled();
     await expect(editDialog).not.toContainText('Up to date');
@@ -1083,7 +1085,7 @@ test.describe('Outline VPN key management', () => {
       expect(gridText).not.toContain(rawBytes);
     }
 
-    // WO-r5 3.4: data meters are accent by default and warn near the limit; never the ok tone.
+    // Data meters are accent by default and warn near the limit; never the ok tone.
     await expect(rows.filter({ hasText: 'alex-laptop' }).locator('.af-v2-meter')).toHaveAttribute('data-tone', 'warn');
     await expect(grid.locator('.af-v2-meter[data-tone="ok"]')).toHaveCount(0);
 
@@ -1272,7 +1274,7 @@ test.describe('Outline VPN key management', () => {
     ['dark', 'rgb(129, 140, 248)'],
     ['light', 'rgb(79, 70, 229)'],
   ] as const) {
-    test(`shows an accent border on the focused Outline Manager config field (${theme})`, async ({ page }) => {
+    test(`uses a keyboard-only 2px inset focus ring and accent selection tint on Outline Manager config (${theme})`, async ({ page }) => {
       await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
       await page.goto('/?tab=network');
       await expect(page.getByRole('tab', { name: 'Outline', exact: true })).toBeVisible();
@@ -1288,15 +1290,50 @@ test.describe('Outline VPN key management', () => {
       const config = page.locator('#outline-manager-config');
       await expect(config).toBeVisible();
       await expect(config).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+      await expect(config).toHaveCSS('outline-style', 'none');
 
-      // Reach the field from the keyboard: it sits just before the footer toggle.
+      // Pointer click keeps border transparent and only shows the ring if the engine marks textareas :focus-visible.
+      await config.click();
+      await expect(config).toBeFocused();
+      await expect(config).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+      const pointerFocusVisible = await config.evaluate((node) => node.matches(':focus-visible'));
+      await expect(config).toHaveCSS('outline-style', pointerFocusVisible ? 'solid' : 'none');
+
+      // Keyboard navigation from the footer toggle raises the 2px inset accent outline while border stays transparent.
       await dialog.getByRole('button', { name: 'Hide config', exact: true }).focus();
       await page.keyboard.press('Shift+Tab');
       await expect(config).toBeFocused();
-      await expect(config).toHaveCSS('border-top-width', '1px');
+      await expect(config).toHaveCSS('outline-width', '2px');
+      await expect(config).toHaveCSS('outline-style', 'solid');
+      await expect(config).toHaveCSS('outline-offset', '-2px');
+      await expect(config).toHaveCSS('outline-color', accent);
       for (const side of ['top', 'right', 'bottom', 'left']) {
-        await expect(config).toHaveCSS(`border-${side}-color`, accent);
+        await expect(config).toHaveCSS(`border-${side}-color`, 'rgba(0, 0, 0, 0)');
       }
+
+      // Selection styling resolves to the accent tint rather than default browser blue.
+      const selectionRule = await config.evaluate((node) => {
+        const probe = document.createElement('span');
+        probe.style.color = 'var(--af-v2-accent-tint)';
+        node.parentElement!.appendChild(probe);
+        const expectedTint = getComputedStyle(probe).color;
+        probe.remove();
+        let hasCssRule = false;
+        for (const sheet of Array.from(document.styleSheets)) {
+          try {
+            for (const rule of Array.from(sheet.cssRules)) {
+              const text = rule.cssText ?? '';
+              if (text.includes('af-svc-outline-config') && text.includes('::selection') && text.includes('--af-v2-accent-tint')) {
+                hasCssRule = true;
+              }
+            }
+          } catch {
+            // Skip cross-origin sheets if any.
+          }
+        }
+        return { expectedTint, hasCssRule, computed: getComputedStyle(node, '::selection').backgroundColor };
+      });
+      expect(selectionRule.hasCssRule).toBe(true);
     });
   }
 
@@ -1308,7 +1345,20 @@ test.describe('Outline VPN key management', () => {
     await page.getByRole('button', { name: 'Outline Manager access', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Outline Manager access' });
     await dialog.getByRole('button', { name: 'Show config', exact: true }).click();
-    await expect(page.locator('#outline-manager-config')).toBeVisible();
+    const config = page.locator('#outline-manager-config');
+    await expect(config).toBeVisible();
+
+    const supportsFieldSizing = await config.evaluate((node) => {
+      if (CSS.supports('field-sizing', 'content')) return true;
+      const cs = getComputedStyle(node);
+      const rect = node.getBoundingClientRect();
+      const expected = 2 * parseFloat(cs.lineHeight) + 22;
+      if (Math.abs(rect.height - expected) > 2) {
+        throw new Error(`Expected 2lh+22px height (~${expected}px), got ${rect.height}px`);
+      }
+      return false;
+    });
+    expect(typeof supportsFieldSizing).toBe('boolean');
 
     await expect.poll(() => dialog.evaluate((node) => Math.round(node.getBoundingClientRect().width))).toBe(650);
     await expect(dialog).toHaveCSS('padding-left', '24px');
@@ -1329,6 +1379,75 @@ test.describe('Outline VPN key management', () => {
     expect(boxes.map((box) => box.height)).toEqual([34, 34, 34]);
 
     // Space around the buttons, as in the page's other divided dialog footers: 14px above, 16px below.
+    const space = await footer.evaluate((node) => {
+      const control = node.querySelector('button')!.getBoundingClientRect();
+      const frame = node.closest('dialog')!;
+      return {
+        above: control.top - node.getBoundingClientRect().top - parseFloat(getComputedStyle(node).borderTopWidth),
+        below: frame.getBoundingClientRect().bottom - parseFloat(getComputedStyle(frame).borderBottomWidth) - control.bottom,
+      };
+    });
+    expect(Math.round(space.above)).toBe(14);
+    expect(Math.round(space.below)).toBe(16);
+  });
+
+  test('keeps the Services Outline Manager dialog footer aligned with Network (34px buttons, 16px bottom, 2lh fallback)', async ({ page }) => {
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.route(/\/api\/v1\/auth\/services(?:\?.*)?$/, (route) =>
+      json(route, {
+        outlinevpn: {
+          id: 'outlinevpn',
+          name: 'Outline VPN',
+          slug: 'outlinevpn',
+          status: 'running',
+          version: '1.12.0',
+          installed_version: '1.12.0',
+          default_port: 28441,
+          active_port: 28441,
+          managed_by: 'systemd',
+          process: 'outline-ss-server',
+          enabled: true,
+        },
+      }),
+    );
+    await page.route(/\/api\/v1\/admin\/services\/outlinevpn\/manager-config(?:\?.*)?$/, (route) =>
+      json(route, {
+        manager_config: JSON.stringify({
+          apiUrl: 'https://vpn.atlas.example.com:28441/ExampleSyntheticPath01',
+          certSha256: '0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF',
+        }),
+      }),
+    );
+    await page.goto('/?tab=services');
+    const outlineTile = page.locator('article.af-service-tile').filter({
+      has: page.getByRole('heading', { name: 'Outline VPN', exact: true }),
+    });
+    await expect(outlineTile).toBeVisible();
+    await outlineTile.locator('.af-menu-trigger').click();
+    const menu = page.locator('.af-menu:popover-open').first();
+    await expect(menu).toBeVisible();
+    await menu.getByRole('button', { name: 'Outline Manager access', exact: true }).click();
+
+    const dialog = page.getByRole('dialog', { name: 'Outline Manager access' });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Show config', exact: true }).click();
+    const config = dialog.locator('#outline-manager-config');
+    await expect(config).toBeVisible();
+
+    const fallbackHeightOk = await config.evaluate((node) => {
+      if (CSS.supports('field-sizing', 'content')) return true;
+      const cs = getComputedStyle(node);
+      return Math.abs(node.getBoundingClientRect().height - (2 * parseFloat(cs.lineHeight) + 22)) <= 2;
+    });
+    expect(fallbackHeightOk).toBe(true);
+
+    const footer = dialog.locator('.af-svc-dlg-foot.af-svc-outline-foot');
+    await expect(footer).toBeVisible();
+    const controls = footer.locator('button, a');
+    await expect(controls).toHaveCount(3);
+    const heights = await controls.evaluateAll((nodes) => nodes.map((n) => Math.round(n.getBoundingClientRect().height)));
+    expect(heights).toEqual([34, 34, 34]);
     const space = await footer.evaluate((node) => {
       const control = node.querySelector('button')!.getBoundingClientRect();
       const frame = node.closest('dialog')!;
@@ -3157,8 +3276,8 @@ test.describe('Network UI v2 poll stability, part 3', () => {
   });
 });
 
-test.describe('Network UI v2 dialogs, round 5', () => {
-  test('6.1q: a clean Edit Outline access key dialog has a disabled Save changes and no "Up to date"', async ({ page }) => {
+test.describe('Network UI v2 dialogs', () => {
+  test('a clean Edit Outline access key dialog has a disabled Save changes and no "Up to date"', async ({ page }) => {
     const recorder = await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
     await page.goto('/?tab=network');
     await page.getByRole('tab', { name: 'Outline', exact: true }).click();
@@ -3175,7 +3294,7 @@ test.describe('Network UI v2 dialogs, round 5', () => {
     await expect(save).toBeDisabled();
     await expect(
       dialog.getByText('Up to date', { exact: true }),
-      '6.1q: a clean dialog form must not say "Up to date"',
+      'a clean dialog form must not say "Up to date"',
     ).toHaveCount(0);
     // The live region stays mounted, empty and off-screen, so the first edit is announced.
     await expect(status).toHaveAttribute('role', 'status');
@@ -3187,12 +3306,99 @@ test.describe('Network UI v2 dialogs, round 5', () => {
     await expect(status).toHaveText('Unsaved changes');
     await expect(status).not.toHaveClass(/(^|\s)sr-only(\s|$)/);
     await expect(save).toBeEnabled();
-    expect(await liveRegion!.evaluate((node) => node.isConnected), '6.1q: the live region was remounted').toBe(true);
+    expect(await liveRegion!.evaluate((node) => node.isConnected), 'the live region was remounted').toBe(true);
 
     await name.fill('alex-laptop');
     await expect(status).toHaveText('');
     await expect(status).toHaveClass(/(^|\s)sr-only(\s|$)/);
     await expect(save).toBeDisabled();
     expect(recorder.updatedRequests).toHaveLength(0);
+  });
+
+  test('keeps the Network action menu trigger filled with surface-2 while its menu is open', async ({ page }) => {
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.goto('/?tab=network');
+    const alexRow = page.getByRole('grid', { name: 'WireGuard peers', exact: true })
+      .locator('tbody tr')
+      .filter({ hasText: 'alex-workstation' })
+      .first();
+    const trigger = alexRow.locator('.af-menu-trigger').first();
+    await expect(trigger).toBeVisible();
+    await page.mouse.move(0, 0);
+    await expect(trigger).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+
+    await trigger.click();
+    await expect(page.locator('.af-menu:popover-open')).toHaveCount(1);
+    await page.mouse.move(0, 0);
+    const surface2 = await trigger.evaluate((node) => {
+      const probe = document.createElement('span');
+      probe.style.backgroundColor = 'var(--af-v2-surface-2)';
+      node.parentElement!.appendChild(probe);
+      const val = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return val;
+    });
+    expect(surface2).not.toBe('rgba(0, 0, 0, 0)');
+    await expect(trigger).toHaveCSS('background-color', surface2);
+
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.af-menu:popover-open')).toHaveCount(0);
+    await expect(trigger).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  });
+
+  test('wraps Network sub-tabs at 390px without clipping Diagnostics or causing overflow', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.goto('/?tab=network');
+    const tablist = page.getByRole('tablist', { name: 'Network sections', exact: true });
+    await expect(tablist).toBeVisible();
+
+    const layout = await tablist.evaluate((node) => {
+      const tabs = Array.from(node.querySelectorAll<HTMLElement>('[role="tab"]'));
+      const rects = tabs.map((t) => {
+        const r = t.getBoundingClientRect();
+        return { label: t.textContent?.trim() ?? '', left: r.left, right: r.right, top: r.top };
+      });
+      return {
+        rects,
+        rowCount: new Set(rects.map((r) => Math.round(r.top))).size,
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        tabOverflow: node.scrollWidth - node.clientWidth,
+      };
+    });
+    expect(layout.rowCount).toBeGreaterThanOrEqual(2);
+    expect(layout.docOverflow).toBeLessThanOrEqual(1);
+    expect(layout.tabOverflow).toBeLessThanOrEqual(1);
+    for (const tab of layout.rects) {
+      expect(tab.left, `${tab.label} starts off-screen`).toBeGreaterThanOrEqual(0);
+      expect(tab.right, `${tab.label} clipped past 390px`).toBeLessThanOrEqual(390);
+    }
+
+    const diagnosticsTab = tablist.getByRole('tab', { name: 'Diagnostics', exact: true });
+    await diagnosticsTab.click();
+    await expect(page.getByRole('tabpanel', { name: 'Diagnostics', exact: true })).toBeVisible();
+  });
+
+  test('renders Create Outline "Key name (optional)" with a 12px muted label and ghost Cancel button', async ({ page }) => {
+    await installRichNetworkFixtures(page, buildRichNetworkStatus(), RICH_INGRESS, 'running');
+    await page.goto('/?tab=network');
+    await page.getByRole('tab', { name: 'Outline', exact: true }).click();
+    await page.getByRole('button', { name: 'Create access key', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Create Outline access key' });
+    await expect(dialog).toBeVisible();
+
+    const label = dialog.locator('label', { hasText: 'Key name (optional)' });
+    await expect(label).toBeVisible();
+    await expect(label).toHaveCSS('font-size', '12px');
+    const colors = await label.evaluate((node) => {
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--af-fg-muted)';
+      node.parentElement!.appendChild(probe);
+      const muted = getComputedStyle(probe).color;
+      probe.remove();
+      return { actual: getComputedStyle(node).color, muted };
+    });
+    expect(colors.actual).toBe(colors.muted);
+    await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toHaveAttribute('data-variant', 'ghost');
   });
 });

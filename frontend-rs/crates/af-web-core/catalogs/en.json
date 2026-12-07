@@ -2512,7 +2512,7 @@
   "TX bytes": "TX bytes",
   "Tabs": {
     "auditHeading": "Immutable administrator audit log",
-    "clusterHeading": "Peer clustering",
+    "clusterHeading": "Cluster",
     "fileshareHeading": "Secure File Share",
     "inboxHeading": "Pending infrastructure approvals",
     "marketplaceSubtitle": "Applications for your private cloud.",
@@ -4002,5 +4002,6 @@
     "scanning": "Scanning · {done} / {total} ({progress}%)",
     "complete": "Complete · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "Metadata scan running"
-  }
+  },
+  "Network.oneDevice": "1 device"
 }

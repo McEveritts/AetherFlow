@@ -2512,7 +2512,7 @@
   "TX bytes": "Sendte byte",
   "Tabs": {
     "auditHeading": "Uforanderlig administratorrevisionslog",
-    "clusterHeading": "Peer-klyngedrift",
+    "clusterHeading": "Klynge",
     "fileshareHeading": "Sikker fildeling",
     "inboxHeading": "Afventende infrastrukturgodkendelser",
     "marketplaceSubtitle": "Applikationer til din private cloud.",
@@ -4002,5 +4002,6 @@
     "scanning": "Scanner · {done} / {total} ({progress}%)",
     "complete": "Fuldført · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "Metadatascanning kører"
-  }
+  },
+  "Network.oneDevice": "1 enhed"
 }

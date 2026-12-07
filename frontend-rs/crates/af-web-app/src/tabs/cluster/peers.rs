@@ -9,7 +9,7 @@ use super::{
     peer_revoke_path, CompletionScope, DialogGate, PeerApiError, PeerErrorAlert,
 };
 use crate::state::app;
-use crate::tabs::l10n::{tt, tt_with, ActionMenu, Drawer, Modal};
+use crate::tabs::l10n::{render_text_with_mono_tokens, tt, tt_with, ActionMenu, Drawer, Modal};
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -1703,7 +1703,12 @@ pub fn EditEndpointModal(
                             {move || tt(context, "Cluster.effectsHeading")}
                         </p>
                         <ul class="af-cluster-effects-list">
-                            <li>{move || tt(context, "Cluster.editEndpointEffect1")}</li>
+                            <li>
+                                {move || render_text_with_mono_tokens(
+                                    &tt(context, "Cluster.editEndpointEffect1"),
+                                    &["wg0", "afpeer0"],
+                                )}
+                            </li>
                             <li>{move || tt(context, "Cluster.editEndpointEffect2")}</li>
                             <li>{move || tt(context, "Cluster.editEndpointEffect3")}</li>
                         </ul>
@@ -1764,6 +1769,7 @@ pub fn EditEndpointModal(
                     <button
                         type="button"
                         class="af-v2-btn af-v2-btn--sm"
+                        data-variant="ghost"
                         disabled=move || gate.is_busy()
                         on:click=move |_| open.set(false)
                     >
@@ -1902,7 +1908,10 @@ pub fn RevokeLinkModal(
                                         let key = *key;
                                         view! {
                                             <li>
-                                                {move || tt_with(context, key, &[("peer", &peer_name)])}
+                                                {move || render_text_with_mono_tokens(
+                                                    &tt_with(context, key, &[("peer", &peer_name)]),
+                                                    &["wg0", "afpeer0"],
+                                                )}
                                             </li>
                                         }
                                     })
@@ -2067,8 +2076,8 @@ pub fn PeerDetailsDrawer(
                                 <p class="af-v2-fact-label">
                                     {move || tt(context, "Cluster.detailWgPubkey")}
                                 </p>
-                                <div class="af-cluster-keyfield">
-                                    <code class="af-v2-mono af-cluster-pubkey-code">
+                                <div class="af-cluster-keyfield af-v2-keyfield">
+                                    <code class="af-v2-mono af-cluster-pubkey-code af-v2-pubkey-code">
                                         {peer.wg_pubkey.clone()}
                                     </code>
                                     <button

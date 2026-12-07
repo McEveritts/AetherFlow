@@ -758,6 +758,7 @@ pub fn OpenPairingWindowModal(
                                     <button
                                         type="button"
                                         class="af-v2-btn af-v2-btn--sm"
+                                        data-variant="ghost"
                                         disabled=move || gate.is_busy()
                                         on:click=move |_| open.set(false)
                                     >
@@ -1340,6 +1341,7 @@ pub fn StartPairingModal(
                     <button
                         type="button"
                         class="af-v2-btn af-v2-btn--sm"
+                        data-variant="ghost"
                         disabled=move || gate.is_busy()
                         on:click=move |_| open.set(false)
                     >

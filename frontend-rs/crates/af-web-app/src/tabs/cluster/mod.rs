@@ -1544,7 +1544,7 @@ fn ClusterAdminContent() -> impl IntoView {
                     on:click=move |_| active_tab.set(CLUSTER_TAB_PEERS.to_string())
                 >
                     <span class="af-v2-tile-label">
-                        <Icon name=IconName::LayersRounded />
+                        <Icon name=IconName::Layers />
                         <span>{move || tt(context, "Cluster.tabPeers")}</span>
                     </span>
                     {move || {
@@ -1944,7 +1944,7 @@ fn ClusterAdminContent() -> impl IntoView {
                 v2=true
                 aria_label=Signal::derive(|| "Cluster.tabListLabel".to_string())
                 tabs=cluster_tabs
-                tab_counts=cluster_tab_counts
+                counts=cluster_tab_counts
             />
 
             <div

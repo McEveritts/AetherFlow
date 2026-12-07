@@ -84,10 +84,7 @@ pub enum IconName {
     EyeOff,
     // Network & Cluster v2 additions
     Filter,
-    GlobeArc,
-    KeyRounded,
     Laptop,
-    LayersRounded,
     Link,
     ListChecks,
     Network,
@@ -119,7 +116,7 @@ pub enum IconName {
 
 impl IconName {
     /// Every icon, for tests and catalogs.
-    pub const ALL: [IconName; 102] = [
+    pub const ALL: [IconName; 99] = [
         IconName::Activity,
         IconName::Archive,
         IconName::ArrowDownUp,
@@ -195,10 +192,7 @@ impl IconName {
         IconName::EyeOff,
         // Network & Cluster v2 additions
         IconName::Filter,
-        IconName::GlobeArc,
-        IconName::KeyRounded,
         IconName::Laptop,
-        IconName::LayersRounded,
         IconName::Link,
         IconName::ListChecks,
         IconName::Network,
@@ -541,23 +535,8 @@ impl IconName {
             ],
             // Network & Cluster v2 additions
             IconName::Filter => &["M22 3H2l8 9.46V19l4 2v-8.54L22 3z"],
-            IconName::GlobeArc => &[
-                "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0",
-                "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20",
-                "M2 12h20",
-            ],
-            IconName::KeyRounded => &[
-                "m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4",
-                "m21 2-9.6 9.6",
-                "M2 15.5a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0-11 0",
-            ],
             IconName::Laptop => &[
                 "M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16",
-            ],
-            IconName::LayersRounded => &[
-                "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z",
-                "M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12",
-                "M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17",
             ],
             IconName::Link => &[
                 "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",

@@ -6,7 +6,7 @@ use crate::state::{
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{Badge, ConfirmDialog, EmptyState, Modal, TabPanel, TabsBar};
 use af_web_core::{api::ApiClient, draft::FormDraft};
-use af_web_ui::{Icon, IconName, SkeletonBox, TabCountEntry};
+use af_web_ui::{Icon, IconName, SkeletonBox, TabCount};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -709,12 +709,11 @@ fn ApprovalInbox() -> impl IntoView {
             pending.refresh();
         }
     });
-    let tab_counts: Signal<Vec<TabCountEntry>> = Signal::derive(move || {
+    let tab_counts: Signal<Vec<(String, TabCount)>> = Signal::derive(move || {
         if can_read_services.get() && context.pending.get() > 0 {
             vec![(
                 "pending".to_string(),
-                crate::tabs::l10n::format_count(context.pending.get() as u64),
-                Some("warn"),
+                TabCount::warn(crate::tabs::l10n::format_count(context.pending.get() as u64)),
             )]
         } else {
             Vec::new()

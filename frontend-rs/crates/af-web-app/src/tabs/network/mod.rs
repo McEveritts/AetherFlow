@@ -6,7 +6,7 @@ use crate::state::{
     app, json_rows, owned_resource_reads, run_resource_read, use_api, use_api_when, ApiResource,
     PeerArea, ResourceReads, TabId,
 };
-use crate::tabs::l10n::{fmt_or_dash, fmt_time, tt, tt_with};
+use crate::tabs::l10n::{fmt_or_dash, fmt_time, render_text_with_mono_tokens, tt, tt_with};
 use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, TabPanel};
 use af_web_core::{api::ApiClient, draft::FormDraft, models::AppIngressConfig};
 use af_web_ui::{GridColumn, GridCountLabel, Icon, IconName, QrCodeSvg, TabCount, TabsBar};
@@ -282,25 +282,24 @@ fn diagnostic_check_meta(check: &Value) -> (&'static str, &'static str) {
     ("idle", "Info")
 }
 
-/// A tile meta line built from several parts. Where the line may wrap (phones),
-/// it breaks only between parts, and the "·" travels with the part after it, so
-/// no line ever ends on a separator. A lone part wraps like ordinary text.
+/// A tile meta line built from several parts. Multiple parts use `.af-v2-inline-list` so
+/// separators (`·`) are drawn by CSS `::before` and clipped if a wrapped item starts on a new line.
 fn render_tile_meta_parts(parts: Vec<String>) -> AnyView {
     let title = parts.join(" · ");
-    let several = parts.len() > 1;
+    if parts.len() <= 1 {
+        let single = parts.into_iter().next().unwrap_or_default();
+        return view! {
+            <span class="af-v2-tile-meta af-net-tile-meta-wrap tabular-nums" title=title>
+                {single}
+            </span>
+        }
+        .into_any();
+    }
     view! {
-        <span class="af-v2-tile-meta af-net-tile-meta-wrap tabular-nums" title=title>
+        <span class="af-v2-tile-meta af-v2-inline-list af-net-tile-meta-wrap tabular-nums" title=title>
             {parts
                 .into_iter()
-                .enumerate()
-                .map(|(index, part)| {
-                    let space = (index > 0).then_some(" ");
-                    let part = if index > 0 { format!("· {part}") } else { part };
-                    view! {
-                        {space}
-                        <span class:af-net-nowrap=several>{part}</span>
-                    }
-                })
+                .map(|part| view! { <span>{part}</span> })
                 .collect_view()}
         </span>
     }
@@ -815,7 +814,7 @@ fn NetworkAdminContent() -> impl IntoView {
                                     .count();
                                 let value = tt_with(
                                     context,
-                                    "NetworkSummary.connectedOfTotal",
+                                    "{connected} of {total} connected",
                                     &[
                                         ("connected", &connected.to_string()),
                                         ("total", &total.to_string()),
@@ -1012,7 +1011,7 @@ fn NetworkAdminContent() -> impl IntoView {
                             on:click=move |_| active.set("outline".to_string())
                         >
                             <span class="af-v2-tile-label">
-                                <Icon name=IconName::KeyRounded />
+                                <Icon name=IconName::Key />
                                 <span>{move || tt(context, "Outline")}</span>
                             </span>
                             {move || {
@@ -1100,7 +1099,7 @@ fn NetworkAdminContent() -> impl IntoView {
                         on:click=move |_| active.set("access".to_string())
                     >
                         <span class="af-v2-tile-label">
-                            <Icon name=IconName::GlobeArc />
+                            <Icon name=IconName::Globe />
                             <span>{move || tt(context, "External access")}</span>
                         </span>
                         {move || {
@@ -1155,7 +1154,7 @@ fn NetworkAdminContent() -> impl IntoView {
                     // `TabsBar` translates the catalog key itself.
                     aria_label=Signal::derive(|| "Network sections".to_string())
                     tabs=tab_defs
-                    tab_counts=tab_counts
+                    counts=tab_counts
                     tablist_ref=tablist_ref
                 />
                 <TabPanel id_prefix="network" id=Signal::derive(move || active.get())>
@@ -1381,10 +1380,12 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                                         view! {
                                             <div class="af-v2-row af-net-check-row">
                                                 <div class="min-w-0">
-                                                    <div class="af-v2-row-title">{name}</div>
+                                                    <div class="af-v2-row-title">
+                                                        {render_text_with_mono_tokens(&name, &["wg0", "afpeer0"])}
+                                                    </div>
                                                     {(!detail_display.is_empty()).then(|| view! {
                                                         <div class="af-v2-row-desc break-words">
-                                                            {detail_display}
+                                                            {render_text_with_mono_tokens(&detail_display, &["wg0", "afpeer0"])}
                                                         </div>
                                                     })}
                                                 </div>
@@ -1556,7 +1557,7 @@ mod tests {
             resolve_pending_subtab("  tab:outline  ", false, Some(false), Some(true)),
             Some(("outline", None))
         );
-        // Remote context falls back to the C1 default and never treats "tab:outline" as a focused app.
+        // Remote context falls back to the initial tab default and never treats "tab:outline" as a focused app.
         assert_eq!(
             resolve_pending_subtab("tab:outline", true, None, None),
             Some(("wireguard", None))
@@ -1581,7 +1582,7 @@ mod tests {
             resolve_pending_subtab("tab:diagnostics", false, None, None),
             Some(("diagnostics", None))
         );
-        // R3-B2-1: case-insensitive trimmed `tab:` prefix and id matching.
+        // Case-insensitive trimmed `tab:` prefix and id matching.
         assert_eq!(
             resolve_pending_subtab("TAB:Outline", false, None, None),
             Some(("outline", None))
@@ -1602,7 +1603,7 @@ mod tests {
             resolve_pending_subtab("TAB:Outline", true, Some(false), Some(true)),
             Some(("tailscale", None))
         );
-        // R3-B2-1: unknown `tab:<x>` selects the C1 default tab and never focuses an app.
+        // Unknown `tab:<x>` selects the default tab and never focuses an app.
         for unknown in [
             "tab:foo",
             "TAB:unknown",
@@ -1618,12 +1619,12 @@ mod tests {
             assert_eq!(
                 resolve_pending_subtab(unknown, false, Some(false), Some(true)),
                 Some(("tailscale", None)),
-                "unknown {unknown} should follow C1 default when only tailscale is available"
+                "unknown {unknown} should follow default tab when only tailscale is available"
             );
             assert_eq!(
                 resolve_pending_subtab(unknown, true, Some(false), Some(true)),
                 Some(("tailscale", None)),
-                "unknown {unknown} on remote should follow C1 default"
+                "unknown {unknown} on remote should follow default tab"
             );
             assert!(
                 pending_subtab_uses_default(unknown, false),
@@ -1634,7 +1635,7 @@ mod tests {
         assert!(!pending_subtab_uses_default("TAB:Outline", false));
         assert!(!pending_subtab_uses_default("tab:access", false));
         assert!(!pending_subtab_uses_default("sonarr", false));
-        // D2: bare values (including names that match tab ids) are app ids focusing External access.
+        // Bare values (including names that match tab ids) are app ids focusing External access.
         for bare in ["wireguard", "tailscale", "outline", "access", "diagnostics"] {
             assert_eq!(
                 resolve_pending_subtab(bare, false, None, None),

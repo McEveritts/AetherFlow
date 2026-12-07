@@ -11774,7 +11774,8 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-services, .af-marketplace,
   }
 
   [data-ui="v2"]:where(.af-services) dialog.af-modal[open]:has(.af-svc-outline) {
-    width: min(540px, calc(100vw - 32px));
+    width: min(650px, calc(100vw - 32px));
+    padding-bottom: 20px;
   }
 
   /* Keep the service name + stream chip directly beneath the "Service logs" heading without clipping. */
@@ -12074,12 +12075,12 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-services, .af-marketplace,
     overflow-wrap: anywhere;
   }
 
-  /* Outline Manager access dialog (shared with v1 Network page).
-     Default fills step clearly above v1's dark --af-surface-overlay (#111624);
+  /* Outline Manager access dialog (shared with other v2/non-v2 hosts).
+     Default fills step clearly above a dark non-v2 overlay (#111624);
      inside a v2 dialog (--af-v2-surface-1) or light theme (#ffffff), use surface-2/surface-3.
-     On the v1 Network host, --af-svc-outline-divider deliberately resolves to border-default on the dark v1
-     surface, where border-subtle disappears. It is the one sanctioned exception to v2_boxes_use_subtle_lines and is
-     allow-listed there. */
+     On a dark non-v2 host, --af-svc-outline-divider deliberately resolves to border-default on the
+     dark surface, where border-subtle disappears. It is the one sanctioned exception to
+     v2_boxes_use_subtle_lines and is allow-listed there. */
   [data-ui="v2"].af-svc-outline {
     --af-svc-outline-ctrl-bg: var(--af-v2-surface-3);
     --af-svc-outline-ctrl-hover: var(--af-v2-border-default);
@@ -12096,8 +12097,8 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-services, .af-marketplace,
     --af-svc-outline-divider: var(--af-v2-border-subtle);
   }
 
-  /* Readonly config: whole lines only. field-sizing grows the box to the config (2 lines on the wide Network host,
-     the full config on phones) up to 10 lines; heights are whole line boxes + 20px padding + 2px border. */
+  /* Readonly config: whole lines only. field-sizing grows the box to the config (2 lines on desktop,
+     4 lines on phones) up to 10 lines; heights are whole line boxes + 20px padding + 2px border. */
   [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config {
     box-sizing: border-box;
     min-height: calc(2lh + 22px);
@@ -12113,10 +12114,32 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-services, .af-marketplace,
     word-break: break-all;
   }
 
-  /* Without field-sizing (Firefox), keep the rows="3" height but snap it to whole lines. */
+  [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config:focus {
+    border-color: transparent;
+    outline: none;
+  }
+
+  [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config:focus-visible {
+    border-color: transparent;
+    outline: 2px solid var(--af-v2-accent);
+    outline-offset: -2px;
+  }
+
+  [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config::selection {
+    background-color: var(--af-v2-accent-tint);
+    color: var(--af-fg-primary);
+  }
+
+  /* Without field-sizing (Firefox), match the fitted 2-line desktop / 4-line phone heights. */
   @supports not (field-sizing: content) {
     [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config {
-      height: calc(3lh + 22px);
+      height: calc(2lh + 22px);
+    }
+
+    @media (max-width: 640px) {
+      [data-ui="v2"].af-svc-outline textarea.af-v2-input.af-svc-outline-config {
+        height: calc(4lh + 22px);
+      }
     }
   }
 
@@ -12126,10 +12149,15 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-services, .af-marketplace,
     background-color: var(--af-svc-outline-ctrl-bg);
   }
 
-  [data-ui="v2"].af-svc-outline .af-svc-outline-foot {
+  [data-ui="v2"].af-svc-outline .af-svc-dlg-foot.af-svc-outline-foot {
     margin-inline: calc(-1 * var(--af-modal-pad, 24px));
+    margin-bottom: calc(16px - var(--af-modal-pad, 24px));
     padding-inline: var(--af-modal-pad, 24px);
     border-top-color: var(--af-svc-outline-divider);
+  }
+
+  [data-ui="v2"].af-svc-outline .af-svc-outline-foot :is(.af-v2-btn, .af-v2-btn-primary) {
+    min-height: 34px;
   }
 
   [data-ui="v2"].af-svc-outline .af-svc-outline-toggle {
@@ -17150,16 +17178,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) .af-grid th:not
     padding-inline-start: 6px;
   }
 
-  /* r8 R4.1 [Opus code 1, S7-2, F5]: the 2-line clamp. The DataGrid renders a
-     Text cell as a bare text node, so the clamp stays on the `td`, which then
-     lays out as a block (computed `flow-root`) inside an anonymous cell and
-     loses `vertical-align: middle`. `align-content: center` (block
-     containers: Chromium 123, Firefox 125) centres its lines again, so a
-     one-line title sits on the row's centre line like the chip, the date
-     pair and the chevron. WebKit lays `-webkit-box` out as a legacy
-     flexbox, where `-webkit-box-pack: center` does the same (inert in
-     Chromium and Firefox). 4px + two 18px lines + 3px + the 1px rule = 44px,
-     the row; a longer title ends in "…" on line 2. */
+  /* Media title 2-line clamp. The DataGrid renders a Text cell as a bare text node, so the clamp stays on the `td`, which then lays out as a block (computed `flow-root`) inside an anonymous cell and loses `vertical-align: middle`. `align-content: center` (block containers: Chromium 123, Firefox 125) centres its lines again, so a one-line title sits on the row's centre line like the chip, the date pair and the chevron. WebKit lays `-webkit-box` out as a legacy flexbox, where `-webkit-box-pack: center` does the same (inert in Chromium and Firefox). 4px + two 18px lines + 3px + the 1px rule = 44px, the row; a longer title ends in "…" on line 2. */
   [data-ui="v2"] .af-st-history-table-panel .af-grid td[data-grid-col="itemName"]:not(.af-grid-empty-cell) {
     display: -webkit-box;
     -webkit-box-orient: vertical;
@@ -19653,18 +19672,6 @@ html[data-touch-mode="true"] [data-ui="v2"] :is(
 /* === end Streaming v2: library, tasks, connections, trends (B3) === */
 
 /* === UI v2 data primitives (NC-B1) === */
-/* nc-shared-resets: unlayered */
-/* The Dashboard's unlayered empty-state rules are not fully excluded from these two pages. The
-   light-theme heading colour is restated, and the panel's inline padding goes back to the layered value. */
-html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-empty h3:is(.text-slate-100, .text-slate-200, .text-slate-300, .text-white):not(.af-btn-primary):not([data-tone="primary"]):not(.af-skip-link) {
-  color: var(--af-fg-primary);
-}
-
-[data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-panel .af-empty {
-  padding-inline: revert-layer;
-}
-/* nc-shared-resets: end */
-
 @layer components {
   /* Network and Cluster keep their own values for the two tokens whose root value belongs to
      the Dashboard (`--af-v2-accent-tint-hover`, `--af-v2-ok-rule`). */
@@ -19678,140 +19685,12 @@ html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-empt
     --af-v2-ok-rule: #047857;
   }
 
-  /* nc-shared-resets: layered */
-  /* Some of the Dashboard's `[data-ui="v2"]` rules are not excluded from these two pages. The resets
-     below keep Network and Cluster as designed. They sit here, after those rules and ahead of the
-     Network and Cluster component skin, so later rules of equal or higher specificity still apply. */
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-btn[data-tone="accent"]:not([role="switch"]):where(:not(.af-menu > *)) {
-    background-color: var(--af-v2-accent-tint);
-    color: var(--af-v2-accent-fg);
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-btn[data-tone="warn"]:not([role="switch"]):where(:not(.af-menu > *)) {
-    background-color: var(--af-v2-warn-tint);
-    color: var(--af-v2-warn-fg);
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-btn[aria-pressed="true"]:not([role="switch"]):where(:not(.af-menu > *)) {
-    background-color: var(--af-v2-surface-3);
-    color: var(--af-fg-primary);
-  }
-
-  html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-btn[aria-pressed="true"]:not([role="switch"]):where(:not(.af-menu > *):not(:disabled):not([aria-disabled="true"])) {
-    background-color: var(--af-v2-surface-3);
-  }
-
-  /* Dialog-head buttons stay transparent when disabled, so they are left out. */
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-btn:disabled:not([role="switch"]):where(:not(.af-menu > *, .af-modal-head > *)),
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-btn[aria-disabled="true"]:not([role="switch"]):where(:not(.af-menu > *, .af-modal-head > *)),
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-btn[aria-pressed="true"]:is(:disabled, [aria-disabled="true"]):not([role="switch"]):where(:not(.af-menu > *, .af-modal-head > *)),
-  html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-btn[aria-pressed="true"]:is(:disabled, [aria-disabled="true"]):not([role="switch"]):where(:not(.af-menu > *, .af-modal-head > *)) {
-    background-color: var(--af-v2-surface-2);
-    color: var(--af-v2-fg-faint);
-    opacity: 1;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-btn.af-menu-trigger:not([role="switch"]):where(:not(:disabled):not([aria-disabled="true"])) {
-    background-color: transparent;
-    color: var(--af-fg-muted);
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-menu > .af-btn:is([data-tone="accent"], [data-tone="warn"]) {
-    background-color: transparent;
-    color: var(--af-fg-secondary);
-  }
-
-  @media (hover: hover) and (pointer: fine) {
-    [data-ui="v2"]:where(.af-network, .af-cluster) .af-menu > .af-btn.af-btn:is([data-tone="accent"], [data-tone="warn"]):not(:disabled):not([aria-disabled="true"]):hover {
-      background-color: var(--af-v2-surface-2);
-      color: var(--af-fg-primary);
-    }
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) :is(select.af-v2-select, .af-v2-select) {
-    height: auto;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-callout-title > .af-icon,
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-callout[data-tone] .af-v2-callout-title > .af-icon {
-    color: inherit;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-segmented {
-    overflow: visible;
-    scrollbar-width: auto;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-segmented > .af-tab {
-    line-height: inherit;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-disclosure {
-    border-radius: 0;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-section-title,
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-section-head {
-    margin-bottom: 16px;
-    padding-bottom: 10px;
-    border-bottom: 1px solid var(--af-v2-border-subtle);
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-section-title,
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-section-head > :is(h2, h3) {
-    font-size: 15px;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-callout-body {
-    word-break: normal;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) details.af-v2-disclosure > summary > .af-icon:first-child {
-    transform: none;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-meter {
-    position: static;
-  }
-
-  html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-tile {
-    background-color: var(--af-v2-surface-1);
-  }
-
-  html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-tile:is([aria-current="true"], [aria-pressed="true"]) {
-    background-color: var(--af-v2-surface-2);
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-table {
-    font-size: inherit;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-grid thead {
-    color: inherit;
-    border-bottom-width: 0;
-    font-family: inherit;
-    font-size: inherit;
-    font-weight: inherit;
-    letter-spacing: normal;
-    text-transform: none;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-grid table:focus-visible {
-    border-radius: 0;
-  }
-
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-grid table:focus-visible tr[aria-selected="true"] > td:first-child {
-    border-inline-start-width: 0;
-  }
-  /* nc-shared-resets: end */
-
   /* Page root vertical rhythm: scoped to data pages so full-height v2 frames (FlowAI) stay untouched. */
-  [data-ui="v2"]:where(:not(.af-streaming)).af-page:is(.af-network, .af-cluster, [data-layout="data"]) {
+  [data-ui="v2"]:where(:not(.af-streaming)).af-page:is(.af-network, .af-cluster) {
     padding-block: 1.5rem 2.75rem;
   }
 
-  [data-ui="v2"]:where(:not(.af-streaming)).af-page:is(.af-network, .af-cluster, [data-layout="data"]) > :is(
+  [data-ui="v2"]:where(:not(.af-streaming)).af-page:is(.af-network, .af-cluster) > :is(
     .af-v2-page-head,
     .af-v2-strip,
     .af-v2-tabs,
@@ -19852,7 +19731,7 @@ html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-empt
     height: 13px;
   }
 
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-chip--xs {
+  [data-ui="v2"]:where(.af-network, .af-cluster) span.af-v2-chip.af-v2-chip--xs {
     min-height: 20px;
     padding: 0 7px;
     gap: 5px;
@@ -20538,7 +20417,7 @@ html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-empt
     min-width: 0;
   }
 
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-toolbar > :is(.af-v2-input, .af-v2-input-wrap, .af-v2-search, .af-search-input) {
+  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-toolbar > :is(.af-v2-input, .af-v2-input-wrap, .af-v2-search) {
     width: 280px;
     max-width: 100%;
   }
@@ -20699,6 +20578,10 @@ html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-empt
     font-weight: 500;
     min-width: 0;
     max-width: 100%;
+  }
+
+  [data-ui="v2"]:where(.af-network, .af-cluster) td .af-v2-name {
+    display: flex;
   }
 
   [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-name .af-icon {
@@ -21227,7 +21110,7 @@ html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-empt
       grid-column: 2;
     }
 
-    [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-toolbar > :is(.af-v2-input, .af-v2-input-wrap, .af-v2-search, .af-search-input) {
+    [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-toolbar > :is(.af-v2-input, .af-v2-input-wrap, .af-v2-search) {
       width: auto;
       flex: 1 1 12rem;
     }
@@ -21248,8 +21131,14 @@ html[data-theme="light"] [data-ui="v2"]:where(.af-network, .af-cluster) .af-empt
 
   /* Stacked WireGuard rows (same breakpoint as the page's stacking rules): the
      row carries the 16px inset, so its cells add none, and the toolbar search
-     ends on the same inset. */
+     ends on the same inset. Sub-tabs wrap cleanly on phones so all items stay visible. */
   @container dashboard (max-width: 47.999rem) {
+    [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-tabs {
+      flex-wrap: wrap;
+      overflow-x: visible;
+      row-gap: 6px;
+    }
+
     [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-toolbar {
       padding-inline-end: 16px;
     }
@@ -21639,12 +21528,6 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-network, .af-cluster) span
     line-height: 1.45;
   }
 
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-search-input > svg {
-    color: var(--af-v2-fg-faint);
-    width: 15px;
-    height: 15px;
-  }
-
   [data-ui="v2"]:where(.af-network, .af-cluster) :is(.obs-checkbox, input[type="checkbox"]):not(.af-v2-switch) {
     border: 1px solid var(--af-v2-border-subtle);
     border-radius: 4px;
@@ -21677,8 +21560,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-network, .af-cluster) span
 
   [data-ui="v2"]:where(.af-network, .af-cluster) .af-tabs-scroll::before,
   [data-ui="v2"]:where(.af-network, .af-cluster) .af-tabs-scroll::after,
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-tabs-scroll[data-overflow="true"]::after,
-  [data-ui="v2"]:where(.af-network, .af-cluster) .af-tabs-scroll[data-overflow-start="true"]::before {
+  [data-ui="v2"]:where(.af-network, .af-cluster) .af-tabs-scroll[data-overflow="true"]::after {
     content: none;
     background: none;
   }
@@ -21896,10 +21778,32 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-network, .af-cluster) span
   }
 
   [data-ui="v2"]:where(.af-network, .af-cluster) .af-drawer dialog.af-modal {
+    width: min(472px, 100%);
     border-radius: 0;
     border-top: 0;
     border-right: 0;
     border-bottom: 0;
+  }
+
+  /* Filled value box: a key or token with its copy button at the right. */
+  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-keyfield {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 4px 4px 4px 10px;
+    border-radius: var(--af-radius-md);
+    background-color: var(--af-v2-surface-2);
+  }
+
+  [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-pubkey-code {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12px;
+    font-feature-settings: "calt" 0;
+    line-height: 1.5;
+    color: var(--af-fg-primary);
+    word-break: break-all;
   }
 
   [data-ui="v2"]:where(.af-network, .af-cluster) .af-modal-head {
@@ -21984,7 +21888,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-network, .af-cluster) span
     scrollbar-gutter: stable;
     scrollbar-width: thin;
     scrollbar-color: var(--af-v2-scroll-thumb) transparent;
-    padding: 16px 24px 20px;
+    padding: 16px 18px 20px 24px;
   }
 
   [data-ui="v2"]:where(.af-network, .af-cluster) dialog.af-modal:has(> .af-v2-modal-body) > .af-modal-footer {
@@ -21998,11 +21902,6 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-network, .af-cluster) span
     padding: 14px 24px 16px;
     background-color: var(--af-v2-surface-1);
     border-top: 1px solid var(--af-v2-border-subtle);
-  }
-
-  /* One footer dismiss treatment: a ghost reads like the filled secondary. */
-  [data-ui="v2"]:where(.af-network, .af-cluster) dialog.af-modal .af-modal-footer :is(.af-v2-btn, .af-btn):is([data-variant="ghost"], .af-btn--ghost):not([data-tone]):not(:disabled):not([aria-disabled="true"]) {
-    color: var(--af-fg-primary);
   }
 
   /* Dialog textareas have a fitted height and no native resize grabber. */
@@ -22023,7 +21922,12 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-network, .af-cluster) span
     font-size: 16px;
   }
 
-  [data-ui="v2"]:where(:not(.af-streaming)):is(.af-network, .af-cluster, [data-layout="data"]) .af-menu {
+  [data-ui="v2"]:where(.af-network, .af-cluster) .af-menu-trigger:has(+ .af-menu:popover-open) {
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"]:where(:not(.af-streaming)):is(.af-network, .af-cluster) .af-menu {
     min-width: 11.5rem;
   }
 
@@ -22274,6 +22178,11 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-network, .af-cluster) span
     [data-ui="v2"]:where(.af-network, .af-cluster) .af-modal-head > .af-btn:not(:disabled):hover,
     [data-ui="v2"]:where(.af-network, .af-cluster) .af-menu-trigger:not(:disabled):hover {
       background-color: var(--af-v2-surface-2);
+      color: var(--af-fg-primary);
+    }
+
+    [data-ui="v2"]:where(.af-network, .af-cluster) .af-v2-keyfield .af-v2-icon-btn:not(:disabled):not([aria-disabled="true"]):hover {
+      background-color: var(--af-v2-surface-3);
       color: var(--af-fg-primary);
     }
 
@@ -22694,7 +22603,8 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-network, .af-cluster) sele
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
       gap: 4px 12px;
-      padding: 12px 16px;
+      min-height: 44px;
+      padding: 10px 16px;
       align-items: center;
       border-bottom: 1px solid var(--af-v2-border-subtle);
     }
@@ -22865,8 +22775,12 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network .af-net-wg-table .af-net-
     white-space: nowrap;
   }
 
-  [data-ui="v2"] .af-cluster-align-table .af-cluster-align-role {
+  [data-ui="v2"] .af-cluster-align-table .af-cluster-align-role,
+  [data-ui="v2"] .af-cluster-align-table .af-cluster-align-pkg {
     white-space: nowrap;
+  }
+
+  [data-ui="v2"] .af-cluster-align-table .af-cluster-align-role {
     width: 1%;
   }
 
@@ -22885,11 +22799,17 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network .af-net-wg-table .af-net-
     }
   }
 
+  @container dashboard (min-width: 48rem) and (max-width: 71.999rem) {
+    [data-ui="v2"] .af-cluster-align-table .af-cluster-align-encoders {
+      min-width: 12rem;
+    }
+  }
+
   @container dashboard (max-width: 71.999rem) {
     [data-ui="v2"] .af-cluster-align-table th,
     [data-ui="v2"] .af-cluster-align-table td {
-      padding-left: 10px;
-      padding-right: 10px;
+      padding-left: 8px;
+      padding-right: 8px;
     }
 
     [data-ui="v2"] .af-cluster-align-table th:first-child,
@@ -22960,6 +22880,10 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network .af-net-wg-table .af-net-
     align-items: flex-end;
     gap: 10px;
     min-width: 0;
+  }
+
+  [data-ui="v2"] .af-cluster-policy-ctl > :is(.af-cluster-clean-status, .af-cluster-policy-save) {
+    margin-inline-start: auto;
   }
 
   [data-ui="v2"] .af-cluster-policy-ctl .af-v2-field > label,
@@ -23462,7 +23386,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network .af-net-wg-table .af-net-
   }
 
   [data-ui="v2"] .af-cluster-storage-modal .af-cluster-modal-sec--divided {
-    padding-top: 12px;
+    padding-top: 4px;
   }
 
   [data-ui="v2"] .af-cluster-storage-modal .af-cluster-panel-form {
@@ -23520,8 +23444,7 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network .af-net-wg-table .af-net-
   }
 
   [data-ui="v2"] .af-cluster-modal-sec--divided {
-    border-top: 1px solid var(--af-v2-border-subtle);
-    padding-top: 18px;
+    padding-top: 6px;
   }
 
   [data-ui="v2"] .af-cluster-modal-sec-head {
@@ -23830,8 +23753,12 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network .af-net-wg-table .af-net-
 
     [data-ui="v2"] .af-cluster-worker-controls {
       flex-wrap: wrap;
-      justify-content: flex-end;
+      justify-content: flex-start;
       width: 100%;
+    }
+
+    [data-ui="v2"] .af-cluster-worker-controls > .af-cluster-worker-ctl {
+      margin-inline-start: auto;
     }
   }
 
@@ -23843,6 +23770,11 @@ html[data-touch-mode="true"] [data-ui="v2"].af-network .af-net-wg-table .af-net-
   }
 
   @container dashboard (max-width: 47.999rem) {
+    [data-ui="v2"] .af-cluster-lib-label {
+      display: block;
+      margin-bottom: 2px;
+    }
+
     [data-ui="v2"] .af-cluster-worker-jobs {
       margin-left: 0;
     }
@@ -24086,11 +24018,8 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-cluster-fs-row {
   [data-ui="v2"].af-cluster .af-cluster-peer-main {
     display: grid;
     grid-template-columns:
-      minmax(296px, 1.5fr)
-      minmax(98px, 0.52fr)
-      minmax(156px, 0.83fr)
-      minmax(166px, 0.87fr)
-      minmax(0, 1.44fr)
+      minmax(280px, 1.35fr)
+      repeat(4, minmax(128px, 1fr))
       196px;
     column-gap: 16px;
     row-gap: 10px;
@@ -24455,27 +24384,6 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-cluster-fs-row {
     gap: 8px;
   }
 
-  /* Filled value box: the key with its copy button at the right. */
-  [data-ui="v2"].af-cluster .af-cluster-keyfield {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    padding: 4px 4px 4px 10px;
-    border-radius: var(--af-radius-md);
-    background-color: var(--af-v2-surface-2);
-  }
-
-  [data-ui="v2"].af-cluster .af-cluster-pubkey-code {
-    flex: 1 1 auto;
-    min-width: 0;
-    font-size: 12.5px;
-    font-feature-settings: "calt" 0;
-    line-height: 1.5;
-    color: var(--af-fg-primary);
-    word-break: break-all;
-  }
-
   [data-ui="v2"].af-cluster .af-cluster-drawer-list {
     margin: 0;
     display: flex;
@@ -24497,8 +24405,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-cluster-fs-row {
       background-color: var(--af-v2-surface-2);
     }
 
-    [data-ui="v2"].af-cluster .af-cluster-peer-expand:hover,
-    [data-ui="v2"].af-cluster .af-cluster-keyfield .af-v2-icon-btn:hover {
+    [data-ui="v2"].af-cluster .af-cluster-peer-expand:hover {
       background-color: var(--af-v2-surface-3);
       color: var(--af-fg-primary);
     }
@@ -24762,7 +24669,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-cluster-fs-row {
     display: flex;
     flex-direction: column;
     list-style: none;
-    margin: 0 0 -16px;
+    margin: 0 -18px -16px;
     padding: 0;
     border-top: 1px solid var(--af-v2-border-subtle);
     min-width: 0;
@@ -24770,7 +24677,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-cluster-fs-row {
 
   [data-ui="v2"].af-network .af-net-route-row {
     flex: 1 0 auto;
-    padding: 10px 0;
+    padding: 10px 18px;
     gap: 8px 12px;
     align-items: center;
   }
@@ -25009,6 +24916,9 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-cluster-fs-row {
     font-family: var(--obs-font-mono);
     font-size: 12.5px;
     font-feature-settings: "calt" 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   [data-ui="v2"].af-network .af-net-url-row {
@@ -25135,20 +25045,16 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-cluster-fs-row {
     text-align: right;
   }
 
-  /* Outline Manager access: the body is the shared Services component. Its config rule sets a transparent
-     border that out-ranks `.af-v2-input:focus`, so restate the accent border for focus on this page. */
-  [data-ui="v2"].af-network .af-net-outline-manager textarea.af-v2-input.af-svc-outline-config:is(:focus, :focus-visible) {
-    border-color: var(--af-v2-accent);
-  }
+  @media (max-width: 640px) {
+    [data-ui="v2"].af-network dialog.af-modal[open]:has(.af-svc-outline) {
+      --af-modal-pad: 16px;
+      padding: 20px 16px 16px;
+    }
 
-  /* Same button height and space around the footer buttons as this page's other divided dialog footers
-     (34px; 14px above, 16px below). Touch mode's unlayered 44px minimum still applies. */
-  [data-ui="v2"].af-network .af-net-outline-manager .af-svc-dlg-foot.af-svc-outline-foot {
-    margin-bottom: calc(16px - var(--af-modal-pad, 24px));
-  }
-
-  [data-ui="v2"].af-network .af-net-outline-manager .af-svc-dlg-foot :is(.af-v2-btn, .af-v2-btn-primary) {
-    min-height: 34px;
+    [data-ui="v2"].af-network dialog.af-modal[open]:has(.af-svc-outline) > .af-modal-head {
+      margin-inline: -16px;
+      padding-inline: 16px;
+    }
   }
 }
 

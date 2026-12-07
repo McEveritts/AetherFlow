@@ -2512,7 +2512,7 @@
   "TX bytes": "TX-Bytes",
   "Tabs": {
     "auditHeading": "Unveränderliches Administrator-Auditprotokoll",
-    "clusterHeading": "Peer-Clustering",
+    "clusterHeading": "Cluster",
     "fileshareHeading": "Sichere Dateifreigabe",
     "inboxHeading": "Ausstehende Infrastrukturgenehmigungen",
     "marketplaceSubtitle": "Anwendungen für Ihre private Cloud.",
@@ -4002,5 +4002,6 @@
     "scanning": "Wird gescannt · {done} / {total} ({progress} %)",
     "complete": "Abgeschlossen · {done} / {total} ({progress} %)",
     "scanRunningAnnouncement": "Metadaten-Scan läuft"
-  }
+  },
+  "Network.oneDevice": "1 Gerät"
 }

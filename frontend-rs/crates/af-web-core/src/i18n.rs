@@ -365,6 +365,8 @@ mod tests {
             translate("fr", "Overview.bytesPerSecond"),
             "Octets par seconde"
         );
+        assert_eq!(translate("fr", "1 device"), "1 périphérique");
+        assert_eq!(translate("fr", "Network.oneDevice"), "1 appareil");
     }
     #[test]
     fn navigation_catalogs_keep_english_accessible_names_and_translate_live_labels() {

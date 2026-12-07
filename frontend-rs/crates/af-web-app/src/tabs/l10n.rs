@@ -94,6 +94,116 @@ pub use af_web_ui::{
     ActionMenu, Badge, DataGrid, Drawer, EmptyState, Modal, SearchInput, Section, TabPanel, TabsBar,
 };
 
+/// Splits a localized template into `(text, is_mono)` segments so prose stays in the UI font
+/// while only interpolated code/path/interface tokens render in `.af-v2-mono`.
+pub fn split_template_with_mono(
+    template: &str,
+    mono_values: &[(&str, &str)],
+) -> Vec<(String, bool)> {
+    let mut segments = Vec::new();
+    let mut rest = template;
+    while !rest.is_empty() {
+        let mut earliest: Option<(usize, usize, &str)> = None;
+        for (key, value) in mono_values {
+            let needle = format!("{{{key}}}");
+            if let Some(pos) = rest.find(&needle) {
+                if earliest.is_none_or(|(best_pos, _, _)| pos < best_pos) {
+                    earliest = Some((pos, needle.len(), *value));
+                }
+            }
+        }
+        match earliest {
+            Some((pos, needle_len, value)) => {
+                if pos > 0 {
+                    segments.push((rest[..pos].to_string(), false));
+                }
+                segments.push((value.to_string(), true));
+                rest = &rest[pos + needle_len..];
+            }
+            None => {
+                segments.push((rest.to_string(), false));
+                break;
+            }
+        }
+    }
+    segments
+}
+
+/// Renders a template with `.af-v2-mono` spans on interpolated values only.
+pub fn render_template_with_mono(template: &str, mono_values: &[(&str, &str)]) -> impl IntoView {
+    split_template_with_mono(template, mono_values)
+        .into_iter()
+        .map(|(text, is_mono)| {
+            if is_mono {
+                view! { <span class="af-v2-mono">{text}</span> }.into_any()
+            } else {
+                text.into_any()
+            }
+        })
+        .collect_view()
+}
+
+fn is_ident_boundary_char(ch: Option<char>) -> bool {
+    !ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Splits an already-translated string around whole identifier tokens (e.g. `wg0`, `afpeer0`)
+/// so prose stays in the UI font while interface identifiers render in `.af-v2-mono`.
+pub fn split_text_with_mono_tokens(text: &str, tokens: &[&str]) -> Vec<(String, bool)> {
+    let mut segments = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut earliest: Option<(usize, &str)> = None;
+        for &token in tokens {
+            if token.is_empty() {
+                continue;
+            }
+            let mut from = 0usize;
+            while let Some(rel) = rest[from..].find(token) {
+                let pos = from + rel;
+                let end = pos + token.len();
+                if is_ident_boundary_char(rest[..pos].chars().next_back())
+                    && is_ident_boundary_char(rest[end..].chars().next())
+                {
+                    if earliest.is_none_or(|(best, _)| pos < best) {
+                        earliest = Some((pos, token));
+                    }
+                    break;
+                }
+                from = pos + token.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        match earliest {
+            Some((pos, token)) => {
+                if pos > 0 {
+                    segments.push((rest[..pos].to_string(), false));
+                }
+                segments.push((token.to_string(), true));
+                rest = &rest[pos + token.len()..];
+            }
+            None => {
+                segments.push((rest.to_string(), false));
+                break;
+            }
+        }
+    }
+    segments
+}
+
+/// Renders plain translated prose with whole interface tokens isolated in `.af-v2-mono`.
+pub fn render_text_with_mono_tokens(text: &str, tokens: &[&str]) -> impl IntoView {
+    split_text_with_mono_tokens(text, tokens)
+        .into_iter()
+        .map(|(seg, is_mono)| {
+            if is_mono {
+                view! { <span class="af-v2-mono">{seg}</span> }.into_any()
+            } else {
+                seg.into_any()
+            }
+        })
+        .collect_view()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapturedServer {
     pub server_id: Option<String>,
@@ -356,12 +466,12 @@ mod tests {
                 )
             });
             for (locale, expected_heading) in [
-                ("en", "Peer clustering"),
-                ("de", "Peer-Clustering"),
-                ("dk", "Peer-klyngedrift"),
-                ("es", "Clúster entre pares"),
-                ("fr", "Clustering entre pairs"),
-                ("zh", "对等集群"),
+                ("en", "Cluster"),
+                ("de", "Cluster"),
+                ("dk", "Klynge"),
+                ("es", "Clúster"),
+                ("fr", "Cluster"),
+                ("zh", "集群"),
             ] {
                 context.locale.set(locale.into());
                 assert_eq!(heading.get(), expected_heading, "{locale}");
@@ -511,5 +621,30 @@ mod tests {
                 assert_eq!(grouped.get(), expected_big, "memo {loc}");
             }
         });
+    }
+
+    #[test]
+    fn split_text_with_mono_tokens_isolates_whole_interface_identifiers_only() {
+        assert_eq!(
+            split_text_with_mono_tokens(
+                "Removes peer from WireGuard (afpeer0) and wg0.",
+                &["wg0", "afpeer0"],
+            ),
+            vec![
+                ("Removes peer from WireGuard (".to_string(), false),
+                ("afpeer0".to_string(), true),
+                (") and ".to_string(), false),
+                ("wg0".to_string(), true),
+                (".".to_string(), false),
+            ]
+        );
+        // Substrings inside larger identifiers stay untouched while a later exact token matches.
+        assert_eq!(
+            split_text_with_mono_tokens("my_wg0_alt bound on wg0", &["wg0", "afpeer0"]),
+            vec![
+                ("my_wg0_alt bound on ".to_string(), false),
+                ("wg0".to_string(), true),
+            ]
+        );
     }
 }
