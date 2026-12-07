@@ -350,15 +350,45 @@ pub(crate) fn plan_markdown_overflow_sync(
     }
 }
 
+const TABLE_SCROLL_HINT_CLASS: &str = "af-v2-table-scroll-hint";
+
+fn sync_table_scroll_hint(table: &web_sys::Element, show: bool, scroll_hint: &str) {
+    let existing = table
+        .next_element_sibling()
+        .filter(|sib| sib.class_list().contains(TABLE_SCROLL_HINT_CLASS));
+    let hint_text = scroll_hint.trim();
+    if show && !hint_text.is_empty() {
+        if let Some(el) = existing {
+            if el.text_content().as_deref() != Some(hint_text) {
+                el.set_text_content(Some(hint_text));
+            }
+            return;
+        }
+        let Some(doc) = table.owner_document() else {
+            return;
+        };
+        let Ok(el) = doc.create_element("p") else {
+            return;
+        };
+        el.set_class_name(TABLE_SCROLL_HINT_CLASS);
+        let _ = el.set_attribute("aria-hidden", "true");
+        el.set_text_content(Some(hint_text));
+        let _ = table.insert_adjacent_element("afterend", &el);
+    } else if let Some(el) = existing {
+        el.remove();
+    }
+}
+
 /// Synchronizes keyboard reachability (`tabindex="0"`) and the flat overflow
-/// continuation cue (`data-overflow="true"`) on horizontally scrollable
-/// Markdown tables and code blocks (`<pre>`) so keyboard navigation and axe
+/// continuation cue (`data-overflow="true"` plus a compact hint under
+/// overflowing tables) on horizontally scrollable Markdown tables and code
+/// blocks (`<pre>`) so keyboard navigation and axe
 /// `scrollable-region-focusable` pass at every viewport.
 ///
 /// For `<table>` elements that already have `data-overflow`, clears the
 /// attribute synchronously before measuring so the `min-width: 14ch` cell floor
 /// cannot latch overflow after the column widens.
-fn sync_scrollable_markdown(root: &web_sys::Element) {
+fn sync_scrollable_markdown(root: &web_sys::Element, scroll_hint: &str) {
     if let Ok(blocks) = root.query_selector_all("table, pre") {
         for idx in 0..blocks.length() {
             let Some(el) = blocks
@@ -367,6 +397,7 @@ fn sync_scrollable_markdown(root: &web_sys::Element) {
             else {
                 continue;
             };
+            let is_table = el.tag_name().eq_ignore_ascii_case("table");
             let clear_before_measure = should_clear_overflow_before_measure(
                 &el.tag_name(),
                 el.has_attribute("data-overflow"),
@@ -388,6 +419,9 @@ fn sync_scrollable_markdown(root: &web_sys::Element) {
             set_or_remove_attr(&el, "data-overflow", plan.data_overflow);
             if let Some(left) = plan.restore_scroll_left {
                 el.set_scroll_left(left);
+            }
+            if is_table {
+                sync_table_scroll_hint(&el, plan.data_overflow.is_some(), scroll_hint);
             }
         }
     }
@@ -546,19 +580,22 @@ pub(crate) fn MessageItem(
     let md_ref = NodeRef::<leptos::html::Div>::new();
     let resize_observer = StoredValue::new_local(None::<TableResizeObserver>);
     let mutation_observer = StoredValue::new_local(None::<TableMutationObserver>);
+    let scroll_hint = Signal::derive(move || tt(context, "AiChat.scrollForMore"));
 
     Effect::new(move |_| {
         let Some(md_div) = md_ref.get() else {
             return;
         };
+        let hint = scroll_hint.get();
         let md_el: web_sys::Element = md_div.unchecked_into();
-        sync_scrollable_markdown(&md_el);
+        sync_scrollable_markdown(&md_el, &hint);
 
         if resize_observer.with_value(Option::is_none) {
             let observed = md_el.clone();
             let cb = wasm_bindgen::closure::Closure::<dyn FnMut(js_sys::Array)>::new(
                 move |_entries: js_sys::Array| {
-                    sync_scrollable_markdown(&observed);
+                    let hint = scroll_hint.try_get_untracked().unwrap_or_default();
+                    sync_scrollable_markdown(&observed, &hint);
                 },
             );
             if let Ok(observer) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) {
@@ -570,7 +607,8 @@ pub(crate) fn MessageItem(
         if mutation_observer.with_value(Option::is_none) {
             let observed = md_el.clone();
             let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
-                sync_scrollable_markdown(&observed);
+                let hint = scroll_hint.try_get_untracked().unwrap_or_default();
+                sync_scrollable_markdown(&observed, &hint);
             });
             if let Some(observer) = observe_child_list(&md_el, &cb) {
                 mutation_observer.set_value(Some((observer, cb)));

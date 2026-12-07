@@ -4471,6 +4471,7 @@ html[data-reduced-motion="true"] [data-ui="v2"] *::after {
   [data-ui="v2"] .af-v2-convos-head {
     padding: 16px 14px 8px;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 10px;
     flex-shrink: 0;
   }
@@ -4479,10 +4480,20 @@ html[data-reduced-motion="true"] [data-ui="v2"] *::after {
     padding: 6px 14px;
   }
 
-  /* On the drawer surface the search sits half a step below the "New
-     conversation" button (the extra class outranks the light-theme input fill). */
+  [data-ui="v2"] .af-v2-convos-search {
+    width: 100%;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-v2-convos-search > input {
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* Drawer search uses the surface-2 step so it reads clearly as a field; "New
+     conversation" stays visually stronger via its lg button height and primary label. */
   [data-ui="v2"] .af-v2-convos-drawer .af-v2-input-wrap.af-v2-convos-search {
-    background-color: color-mix(in srgb, var(--af-v2-surface-2) 50%, var(--af-v2-surface-1));
+    background-color: var(--af-v2-surface-2);
   }
 
   [data-ui="v2"] .af-v2-convos-new {
@@ -4835,8 +4846,29 @@ html[data-reduced-motion="true"] [data-ui="v2"] *::after {
   }
 
   @media (max-width: 420px) {
+    [data-ui="v2"] .af-v2-flowai-head {
+      padding-inline: 8px;
+      gap: 6px;
+    }
+
+    [data-ui="v2"] .af-v2-flowai-head-start,
+    [data-ui="v2"] .af-v2-flowai-head-actions {
+      gap: 4px;
+    }
+
     [data-ui="v2"] .af-v2-flowai-chip-icon {
       display: none;
+    }
+
+    [data-ui="v2"] .af-v2-flowai-title {
+      font-size: 14px;
+    }
+
+    [data-ui="v2"] .af-v2-flowai-model-chip {
+      max-width: min(148px, 38vw);
+      padding-inline: 7px;
+      font-size: 12px;
+      gap: 4px;
     }
   }
 
@@ -5012,9 +5044,9 @@ html[data-reduced-motion="true"] [data-ui="v2"] *::after {
   }
 
   @media (hover: hover) and (pointer: fine) {
-    /* Half a step, so a hovered row never merges with the selected one. */
+    /* Full surface-2 hover fill in both themes; the selected row keeps its 2px accent bar. */
     [data-ui="v2"] .af-v2-convo-item:not([data-active="true"]):hover {
-      background-color: color-mix(in srgb, var(--af-v2-surface-2) 55%, transparent);
+      background-color: var(--af-v2-surface-2);
     }
 
     [data-ui="v2"] .af-v2-convo-item:hover .af-v2-convo-menu {
@@ -5067,7 +5099,7 @@ html[data-reduced-motion="true"] [data-ui="v2"] *::after {
   @media (max-width: 480px) {
     html:not([data-touch-mode="false"]) [data-ui="v2"] .af-v2-flowai-head {
       padding-inline: 4px;
-      gap: 12px;
+      gap: 6px;
     }
 
     html:not([data-touch-mode="false"]) [data-ui="v2"] .af-v2-flowai-head-start,
@@ -5077,6 +5109,12 @@ html[data-reduced-motion="true"] [data-ui="v2"] *::after {
 
     html:not([data-touch-mode="false"]) [data-ui="v2"] .af-v2-flowai-model-chip {
       max-width: min(164px, 46vw);
+    }
+  }
+
+  @media (max-width: 420px) {
+    html:not([data-touch-mode="false"]) [data-ui="v2"] .af-v2-flowai-model-chip {
+      max-width: min(148px, 38vw);
     }
   }
 }
@@ -5114,7 +5152,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
 @media (max-width: 480px) {
   html[data-touch-mode="true"] [data-ui="v2"] .af-v2-flowai-head {
     padding-inline: 4px;
-    gap: 12px;
+    gap: 6px;
   }
 
   html[data-touch-mode="true"] [data-ui="v2"] .af-v2-flowai-head-start,
@@ -5124,6 +5162,12 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
 
   html[data-touch-mode="true"] [data-ui="v2"] .af-v2-flowai-model-chip {
     max-width: min(164px, 46vw);
+  }
+}
+
+@media (max-width: 420px) {
+  html[data-touch-mode="true"] [data-ui="v2"] .af-v2-flowai-model-chip {
+    max-width: min(148px, 38vw);
   }
 }
 /* === end FlowAI v2: frame, conversations, header, picker (B2) === */
@@ -5434,6 +5478,18 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
     border-right-color: transparent;
     border-top-right-radius: 0;
     border-bottom-right-radius: 0;
+  }
+
+  [data-ui="v2"] .af-v2-md .af-v2-md-body table[data-overflow="true"] {
+    margin-bottom: 6px;
+  }
+
+  [data-ui="v2"] .af-v2-md .af-v2-md-body p.af-v2-table-scroll-hint {
+    margin: 0 0 14px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--af-v2-fg-faint);
+    text-align: end;
   }
 
   [data-ui="v2"] .af-v2-md .af-v2-md-body :is(table, pre):focus-visible {
@@ -6146,12 +6202,8 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
     opacity: 1;
   }
 
-  /* Light: a full surface step would sink the card below the page. */
+  /* Suggestion cards use the shared --af-v2-surface-2 hover fill in both themes. */
   @media (hover: hover) and (pointer: fine) {
-    html[data-theme="light"] [data-ui="v2"] button.af-v2-card.af-v2-sugg-card:not(:disabled):not([aria-disabled="true"]):hover {
-      background-color: color-mix(in srgb, var(--af-v2-surface-1) 50%, var(--af-bg-canvas));
-    }
-
     html[data-theme="light"] [data-ui="v2"] .af-v2-sugg-card:not(:disabled):hover .af-v2-sugg-arrow {
       color: var(--af-fg-primary);
     }
@@ -6263,6 +6315,24 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
       grid-template-columns: minmax(0, 1fr);
     }
 
+    [data-ui="v2"] .af-v2-sugg-card {
+      align-items: center;
+      padding: 10px 14px;
+      min-height: 44px;
+    }
+
+    [data-ui="v2"] .af-v2-sugg-icon {
+      height: 20px;
+    }
+
+    [data-ui="v2"] .af-v2-sugg-desc {
+      display: none;
+    }
+
+    [data-ui="v2"] .af-v2-sugg-arrow {
+      margin-top: 0;
+    }
+
     [data-ui="v2"] .af-v2-bubble {
       max-width: 88%;
     }
@@ -6289,13 +6359,29 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
 
     [data-ui="v2"] .af-v2-approval-head {
       grid-template-columns: 20px minmax(0, 1fr);
-      gap: 10px;
+      column-gap: 8px;
+      row-gap: 4px;
+      align-items: center;
     }
 
     [data-ui="v2"] .af-v2-approval-ico {
       width: 20px;
       height: 22px;
       justify-items: start;
+    }
+
+    [data-ui="v2"] .af-v2-approval-copy {
+      display: contents;
+    }
+
+    [data-ui="v2"] .af-v2-approval-copy h3 {
+      grid-column: 2;
+      grid-row: 1;
+    }
+
+    [data-ui="v2"] .af-v2-approval-copy p {
+      grid-column: 1 / -1;
+      margin-top: 0;
     }
 
     [data-ui="v2"]:where(:not(.af-streaming)):where(:not(.af-users, .af-quotas, .af-audit)) .af-v2-facts,
@@ -6400,30 +6486,32 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
 
   @media (max-width: 480px) {
     [data-ui="v2"] .af-v2-welcome {
-      padding-top: 14px;
+      padding-top: 24px;
+      padding-bottom: 20px;
     }
 
     [data-ui="v2"] .af-v2-welcome-mark {
-      margin-bottom: 14px;
+      margin-bottom: 10px;
     }
 
     [data-ui="v2"] .af-v2-welcome-lede {
-      margin: 8px 0 16px;
+      margin: 6px 0 12px;
+      font-size: 14px;
+      line-height: 1.45;
+    }
+
+    [data-ui="v2"] .af-v2-composer[data-centered="true"] .af-v2-composer-input {
+      min-height: 52px;
+      padding-top: 12px;
     }
 
     [data-ui="v2"] .af-v2-sugg {
-      margin-top: 12px;
+      margin-top: 10px;
+      gap: 6px;
     }
 
-    [data-ui="v2"] .af-v2-sugg-card {
-      padding: 12px 14px;
-    }
-
-    [data-ui="v2"] .af-v2-sugg-desc {
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
-      overflow: hidden;
+    [data-ui="v2"] .af-v2-ctxline {
+      margin-top: 10px;
     }
 
     [data-ui="v2"] .af-v2-disclaimer-full {

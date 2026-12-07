@@ -939,7 +939,6 @@
   },
   "Content exceeds the 256 KiB editor limit.": "El contenido supera el límite del editor de 256 KiB.",
   "Content has no ETag; editing is unavailable until reloaded.": "El contenido no tiene ETag; la edición no está disponible hasta que se vuelve a cargar.",
-  "Context ": "Contexto",
   "Continue at login.tailscale.com": "Continúe en login.Tailscale.com",
   "Control service": "servicio de control",
   "Conversation history": "Historial de conversaciones",
@@ -1259,7 +1258,11 @@
     "noProviderShort": "Sin proveedor",
     "providerAndModelCurrent": "Proveedor y modelo: {label}",
     "readOnlyComposerHint": "Solo lectura en {server}: el envío está desactivado",
-    "failureTitle": "FlowAI no pudo responder"
+    "failureTitle": "FlowAI no pudo responder",
+    "welcomeLedeReadOnly": "Revisa las conversaciones guardadas en {server}. Enviar mensajes y proponer cambios requiere acceso de escritura a Configuración.",
+    "composerPlaceholderMember": "Haz una pregunta a FlowAI…",
+    "memberChooseProviderHint": "Usa Elegir un proveedor en la parte superior del chat.",
+    "scrollForMore": "Desplaza para ver más →"
   },
   "FlowAISettings": {
     "acpAgent": "Agente ACP",
@@ -1401,7 +1404,6 @@
   "HIGH": "ALTO",
   "HTTP": "HTTP",
   "HTTPS": "HTTPS",
-  "HUMAN APPROVAL REQUIRED": "SE REQUIERE APROBACIÓN HUMANA",
   "Handshake age": "edad del apretón de manos",
   "Hardware report unavailable.": "Informe de hardware no disponible.",
   "Healthy": "Saludable",
@@ -2502,7 +2504,6 @@
   "TX": "Texas",
   "TX bytes": "bytes de transmisión",
   "Tabs": {
-    "aiHeading": "Operaciones de FlowAI",
     "auditHeading": "Registro de auditoría inmutable del administrador",
     "clusterHeading": "Clúster entre pares",
     "fileshareHeading": "Uso compartido seguro de archivos",

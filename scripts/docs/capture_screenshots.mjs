@@ -3565,6 +3565,12 @@ function buildSyntheticPng(width = 320, height = 200) {
 
 async function installMocks(page, fixtures, unmockedLog, options = {}) {
   const theme = options.theme === 'light' ? 'light' : 'dark';
+  if (options.freezeClock !== false && page.clock?.setFixedTime) {
+    const clockNowMs = Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : (Number.isFinite(fixtures?.nowMs) ? fixtures.nowMs : CAPTURE_NOW_MS);
+    await page.clock.setFixedTime(new Date(clockNowMs));
+  }
   const json = (route, payload, status = 200) =>
     route.fulfill({
       status,

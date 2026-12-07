@@ -691,6 +691,7 @@ test('member chat offers only permitted providers and sends chat without telemet
   await expect(chip.locator('.af-v2-flowai-chip-caret')).toHaveCount(1);
   await expect(memberHelp.locator('.af-v2-member-help-sub')).toHaveCount(0);
   await expect(memberHelp).not.toContainText('Choose a provider to send a message.');
+  await expect(memberHelp).toContainText('Use Choose a provider at the top of the chat.');
   await expect(page.getByRole('button', { name: /Configure |AI settings|Manage providers|Set up a provider/i })).toHaveCount(0);
   await expect(page.getByRole('switch', { name: 'Attach live telemetry and service health' })).toHaveCount(0);
   await expect(page.getByLabel('Attach live telemetry and service health')).toHaveCount(0);
@@ -720,7 +721,9 @@ test('member chat offers only permitted providers and sends chat without telemet
   await expect(picker.popover.getByLabel('Inference model ID')).toHaveValue('llama3.2:latest');
   await page.keyboard.press('Escape');
   await expect(picker.popover).toBeHidden();
-  await page.getByLabel('Message FlowAI').fill('How is the queue?');
+  const memberComposer = page.getByLabel('Message FlowAI');
+  await expect(memberComposer).toHaveAttribute('placeholder', 'Ask FlowAI a question…');
+  await memberComposer.fill('How is the queue?');
   const send = page.getByRole('button', { name: 'Send', exact: true });
   await expect(send).toBeEnabled();
   await send.click();

@@ -939,7 +939,6 @@
   },
   "Content exceeds the 256 KiB editor limit.": "内容超出了 256 KiB 编辑器限制。",
   "Content has no ETag; editing is unavailable until reloaded.": "内容没有 ETag；重新加载之前无法进行编辑。",
-  "Context ": "语境",
   "Continue at login.tailscale.com": "继续登录login.Tailscale.com",
   "Control service": "控制服务",
   "Conversation history": "对话历史记录",
@@ -1259,7 +1258,11 @@
     "noProviderShort": "暂无提供商",
     "providerAndModelCurrent": "提供商和模型：{label}",
     "readOnlyComposerHint": "{server} 上为只读，发送已关闭",
-    "failureTitle": "FlowAI 无法回复"
+    "failureTitle": "FlowAI 无法回复",
+    "welcomeLedeReadOnly": "查看 {server} 上已保存的对话。发送消息和提议更改需要“设置”的写入权限。",
+    "composerPlaceholderMember": "向 FlowAI 提问…",
+    "memberChooseProviderHint": "请使用聊天顶部的“选择提供商”。",
+    "scrollForMore": "滑动查看更多 →"
   },
   "FlowAISettings": {
     "acpAgent": "ACP 代理",
@@ -1401,7 +1404,6 @@
   "HIGH": "高",
   "HTTP": "HTTP",
   "HTTPS": "HTTPS",
-  "HUMAN APPROVAL REQUIRED": "需要人工批准",
   "Handshake age": "握手年龄",
   "Hardware report unavailable.": "硬件报告不可用。",
   "Healthy": "健康",
@@ -2502,7 +2504,6 @@
   "TX": "TX",
   "TX bytes": "发送字节",
   "Tabs": {
-    "aiHeading": "FlowAI 运维",
     "auditHeading": "不可篡改的管理员审计日志",
     "clusterHeading": "对等集群",
     "fileshareHeading": "安全文件共享",

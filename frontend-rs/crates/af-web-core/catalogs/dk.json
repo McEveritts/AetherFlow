@@ -939,7 +939,6 @@
   },
   "Content exceeds the 256 KiB editor limit.": "Indholdet overstiger editorgrænsen på 256 KiB.",
   "Content has no ETag; editing is unavailable until reloaded.": "Indhold har ingen ETag; redigering er ikke tilgængelig, før den er genindlæst.",
-  "Context ": "Sammenhæng",
   "Continue at login.tailscale.com": "Fortsæt på login.Tailscale.com",
   "Control service": "Kontroltjeneste",
   "Conversation history": "Samtale historie",
@@ -1259,7 +1258,11 @@
     "noProviderShort": "Ingen udbyder",
     "providerAndModelCurrent": "Udbyder og model: {label}",
     "readOnlyComposerHint": "Skrivebeskyttet på {server} – afsendelse er slået fra",
-    "failureTitle": "FlowAI kunne ikke svare"
+    "failureTitle": "FlowAI kunne ikke svare",
+    "welcomeLedeReadOnly": "Gennemse gemte samtaler på {server}. Afsendelse af beskeder og forslag til ændringer kræver skriveadgang til Indstillinger.",
+    "composerPlaceholderMember": "Stil FlowAI et spørgsmål…",
+    "memberChooseProviderHint": "Brug Vælg en udbyder øverst i chatten.",
+    "scrollForMore": "Rul for mere →"
   },
   "FlowAISettings": {
     "acpAgent": "ACP-agent",
@@ -1401,7 +1404,6 @@
   "HIGH": "HØJ",
   "HTTP": "HTTP",
   "HTTPS": "HTTPS",
-  "HUMAN APPROVAL REQUIRED": "MENNESKELIG GODKENDELSE KRÆVES",
   "Handshake age": "Håndtryk alder",
   "Hardware report unavailable.": "Hardwarerapporten er ikke tilgængelig.",
   "Healthy": "Sund",
@@ -2502,7 +2504,6 @@
   "TX": "TX",
   "TX bytes": "Sendte byte",
   "Tabs": {
-    "aiHeading": "FlowAI-drift",
     "auditHeading": "Uforanderlig administratorrevisionslog",
     "clusterHeading": "Peer-klyngedrift",
     "fileshareHeading": "Sikker fildeling",

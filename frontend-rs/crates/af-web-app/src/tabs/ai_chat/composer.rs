@@ -59,10 +59,57 @@ pub(crate) fn composer_disclaimers(is_admin: bool) -> (Disclaimer, Disclaimer) {
     }
 }
 
-/// Whether the composer explains a read-only server in its toolbar: only the
-/// centered welcome composer, and only while Settings is not writable.
-pub(crate) fn shows_read_only_hint(centered: bool, can_write_settings: bool) -> bool {
-    centered && !can_write_settings
+/// Welcome-composer placeholder copy by role. Members do not receive live
+/// host telemetry, so their prompt stays general rather than server-scoped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerPlaceholder {
+    Admin,
+    Member,
+}
+
+impl ComposerPlaceholder {
+    pub(crate) fn for_role(is_admin: bool) -> Self {
+        if is_admin {
+            Self::Admin
+        } else {
+            Self::Member
+        }
+    }
+
+    fn label(self, context: AppContext) -> String {
+        match self {
+            Self::Admin => tt(context, "AiChat.composerPlaceholder"),
+            Self::Member => tt(context, "AiChat.composerPlaceholderMember"),
+        }
+    }
+}
+
+/// Explanation shown in the centered welcome composer toolbar when sending is
+/// blocked: read-only Settings grant gets the dedicated read-only copy, while
+/// unreachable, revoked, incompatible, no-grant, or non-admin remote states
+/// surface the real `area_block_reason` text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerBlockHint {
+    ReadOnly,
+    Reason(String),
+}
+
+pub(crate) fn composer_block_hint(
+    centered: bool,
+    can_read_settings: bool,
+    can_write_settings: bool,
+    block_reason: Option<String>,
+) -> Option<ComposerBlockHint> {
+    if !centered || can_write_settings {
+        return None;
+    }
+    if can_read_settings {
+        Some(ComposerBlockHint::ReadOnly)
+    } else {
+        block_reason
+            .filter(|reason| !reason.trim().is_empty())
+            .map(ComposerBlockHint::Reason)
+    }
 }
 
 /// Pure row-count fallback for browsers without `field-sizing: content`
@@ -202,14 +249,24 @@ pub(crate) fn should_skip_effect_measure(
     last_measured.take().as_deref() == Some(current)
 }
 
+/// Returns `false` on coarse pointers (phones/touch mode) so swapping between
+/// the welcome composer and the docked composer never raises the on-screen
+/// keyboard after tapping a suggestion card.
+pub(crate) fn should_focus_swap_for_pointer(coarse_pointer: bool) -> bool {
+    !coarse_pointer
+}
+
 /// Returns true when focus should move into `target` after swapping between
-/// the welcome composer and the docked composer: only when focus was lost to
-/// `<body>`/`<html>` (because the previous control unmounted) or still sits in
-/// the outgoing composer/suggestions region.
+/// the welcome composer and the docked composer: only on non-coarse pointers,
+/// when focus was lost to `<body>`/`<html>` (because the previous control
+/// unmounted) or still sits in the outgoing composer/suggestions region.
 pub(crate) fn should_focus_after_composer_swap(
     target: &web_sys::HtmlTextAreaElement,
     to_docked: bool,
 ) -> bool {
+    if !should_focus_swap_for_pointer(super::transcript::matches_coarse_pointer()) {
+        return false;
+    }
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return false;
     };
@@ -284,8 +341,14 @@ pub(crate) fn ComposerBox(
         });
     }
 
-    let read_only =
-        move || shows_read_only_hint(centered, context.can_write_area(PeerArea::Settings));
+    let block_hint = move || {
+        composer_block_hint(
+            centered,
+            context.can_read_area(PeerArea::Settings),
+            context.can_write_area(PeerArea::Settings),
+            context.area_block_reason(PeerArea::Settings, true),
+        )
+    };
 
     let rows_attr = move || {
         if native_field_sizing {
@@ -309,7 +372,7 @@ pub(crate) fn ComposerBox(
                 class="af-v2-composer-input af-v2-scroll"
                 rows=rows_attr
                 aria-label=move || tt(context, "Message FlowAI")
-                placeholder=move || tt(context, "AiChat.composerPlaceholder")
+                placeholder=move || ComposerPlaceholder::for_role(context.is_admin()).label(context)
                 prop:value=move || input.get()
                 on:input=move |e| {
                     let val = event_target_value(&e);
@@ -334,24 +397,36 @@ pub(crate) fn ComposerBox(
                 }
             ></textarea>
             <div class="af-v2-composer-tools">
-                <Show when=read_only>
-                    <span class="af-v2-composer-readonly">
-                        <Icon name=IconName::Lock />
-                        <span>
-                            {move || {
-                                let server = context
-                                    .active_server_name()
-                                    .filter(|name| !name.trim().is_empty())
-                                    .unwrap_or_else(|| tt(context, "PeerSwitch.thisServer"));
-                                tt_with(
-                                    context,
-                                    "AiChat.readOnlyComposerHint",
-                                    &[("server", &server)],
-                                )
-                            }}
-                        </span>
-                    </span>
-                </Show>
+                {move || {
+                    block_hint().map(|hint| match hint {
+                        ComposerBlockHint::ReadOnly => view! {
+                            <span class="af-v2-composer-readonly">
+                                <Icon name=IconName::Lock />
+                                <span>
+                                    {move || {
+                                        let server = context
+                                            .active_server_name()
+                                            .filter(|name| !name.trim().is_empty())
+                                            .unwrap_or_else(|| tt(context, "PeerSwitch.thisServer"));
+                                        tt_with(
+                                            context,
+                                            "AiChat.readOnlyComposerHint",
+                                            &[("server", &server)],
+                                        )
+                                    }}
+                                </span>
+                            </span>
+                        }
+                        .into_any(),
+                        ComposerBlockHint::Reason(reason) => view! {
+                            <span class="af-v2-composer-readonly">
+                                <Icon name=IconName::CircleAlert />
+                                <span>{reason}</span>
+                            </span>
+                        }
+                        .into_any(),
+                    })
+                }}
                 <Show when=move || context.is_admin() && provider_ready.get()>
                     <button
                         type="button"
@@ -606,10 +681,48 @@ mod tests {
     }
 
     #[test]
-    fn read_only_hint_shows_only_on_the_welcome_composer_without_settings_write() {
-        assert!(shows_read_only_hint(true, false));
-        assert!(!shows_read_only_hint(true, true));
-        assert!(!shows_read_only_hint(false, false));
-        assert!(!shows_read_only_hint(false, true));
+    fn composer_block_hint_distinguishes_read_only_from_other_blocked_states() {
+        // Docked composer never renders a welcome-toolbar block hint.
+        assert_eq!(composer_block_hint(false, true, false, None), None);
+        assert_eq!(
+            composer_block_hint(false, false, false, Some("Unreachable".into())),
+            None
+        );
+        // Writable Settings -> no hint.
+        assert_eq!(composer_block_hint(true, true, true, None), None);
+        // Actual read-only Settings grant -> dedicated read-only hint.
+        assert_eq!(
+            composer_block_hint(true, true, false, Some("Read-only".into())),
+            Some(ComposerBlockHint::ReadOnly)
+        );
+        // Unreachable / revoked / incompatible / no-grant / remote member -> area_block_reason.
+        assert_eq!(
+            composer_block_hint(true, false, false, Some("Peer unreachable".into())),
+            Some(ComposerBlockHint::Reason("Peer unreachable".into()))
+        );
+        // Missing or blank reason omits the note instead of lying about read-only access.
+        assert_eq!(composer_block_hint(true, false, false, None), None);
+        assert_eq!(
+            composer_block_hint(true, false, false, Some("   ".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn composer_placeholder_differs_for_members_and_admins() {
+        assert_eq!(
+            ComposerPlaceholder::for_role(true),
+            ComposerPlaceholder::Admin
+        );
+        assert_eq!(
+            ComposerPlaceholder::for_role(false),
+            ComposerPlaceholder::Member
+        );
+    }
+
+    #[test]
+    fn composer_swap_skips_focus_on_coarse_pointers() {
+        assert!(!should_focus_swap_for_pointer(true));
+        assert!(should_focus_swap_for_pointer(false));
     }
 }

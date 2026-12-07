@@ -23,16 +23,43 @@ pub(crate) fn split_welcome_lede(template: &str) -> Option<(&str, &str)> {
     template.split_once("{server}")
 }
 
-/// Selects the localized greeting catalog key from the viewer's local hour
-/// (`0..=23`) and whether a non-empty user display name is available.
-pub(crate) fn greeting_key(hour: u32, has_name: bool) -> &'static str {
-    if !has_name {
-        return "AiChat.greetingFallback";
+/// Time-of-day welcome greeting. Exhaustive matches keep every catalog key a
+/// literal checked by static scans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Greeting {
+    Morning,
+    Afternoon,
+    Evening,
+    Fallback,
+}
+
+impl Greeting {
+    pub(crate) fn for_hour(hour: u32, has_name: bool) -> Self {
+        if !has_name {
+            return Self::Fallback;
+        }
+        match hour {
+            5..=11 => Self::Morning,
+            12..=17 => Self::Afternoon,
+            _ => Self::Evening,
+        }
     }
-    match hour {
-        5..=11 => "AiChat.greetingMorning",
-        12..=17 => "AiChat.greetingAfternoon",
-        _ => "AiChat.greetingEvening",
+
+    fn label(self, context: AppContext, name: Option<&str>) -> String {
+        match (self, name) {
+            (Self::Morning, Some(name)) => {
+                tt_with(context, "AiChat.greetingMorning", &[("name", name)])
+            }
+            (Self::Afternoon, Some(name)) => {
+                tt_with(context, "AiChat.greetingAfternoon", &[("name", name)])
+            }
+            (Self::Evening, Some(name)) => {
+                tt_with(context, "AiChat.greetingEvening", &[("name", name)])
+            }
+            (Self::Fallback, _) | (Self::Morning | Self::Afternoon | Self::Evening, None) => {
+                tt(context, "AiChat.greetingFallback")
+            }
+        }
     }
 }
 
@@ -51,20 +78,24 @@ pub(crate) fn user_display_name(user: Option<&Value>) -> Option<String> {
     None
 }
 
-/// The welcome lede for the active user's role. Non-admins do not attach live
-/// telemetry or approve service changes.
+/// The welcome lede for the active user's role and write access. Non-admins
+/// and read-only/blocked peers do not attach live telemetry or propose
+/// changes for approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WelcomeLede {
     Admin,
+    ReadOnly,
     Member,
 }
 
 impl WelcomeLede {
-    pub(crate) fn for_role(is_admin: bool) -> Self {
-        if is_admin {
-            Self::Admin
-        } else {
+    pub(crate) fn resolve(is_admin: bool, can_write_settings: bool) -> Self {
+        if !is_admin {
             Self::Member
+        } else if !can_write_settings {
+            Self::ReadOnly
+        } else {
+            Self::Admin
         }
     }
 
@@ -72,9 +103,16 @@ impl WelcomeLede {
     fn label(self, context: AppContext) -> String {
         match self {
             Self::Admin => tt(context, "AiChat.welcomeLede"),
+            Self::ReadOnly => tt(context, "AiChat.welcomeLedeReadOnly"),
             Self::Member => tt(context, "AiChat.welcomeLedeMember"),
         }
     }
+}
+
+/// Whether the welcome status line mentions approval gating: only when the
+/// user is an admin with writable Settings on the active server.
+pub(crate) fn shows_approval_status_line(is_admin: bool, can_write_settings: bool) -> bool {
+    is_admin && can_write_settings
 }
 
 /// Which copy the non-admin welcome panel shows. When no selectable provider
@@ -107,6 +145,13 @@ impl MemberPanel {
         match self {
             Self::NoProvider => tt(context, "AiChat.memberNoProviderBody"),
             Self::ChooseProvider(help_key) => tt(context, help_key),
+        }
+    }
+
+    fn hint(self, context: AppContext) -> Option<String> {
+        match self {
+            Self::NoProvider => None,
+            Self::ChooseProvider(_) => Some(tt(context, "AiChat.memberChooseProviderHint")),
         }
     }
 }
@@ -185,18 +230,7 @@ pub(crate) fn Welcome(
     let greeting = move || {
         let name = context.user.with(|user| user_display_name(user.as_ref()));
         let hour = local_hour_from_ms(now.get());
-        match (greeting_key(hour, name.is_some()), name.as_deref()) {
-            ("AiChat.greetingMorning", Some(name)) => {
-                tt_with(context, "AiChat.greetingMorning", &[("name", name)])
-            }
-            ("AiChat.greetingAfternoon", Some(name)) => {
-                tt_with(context, "AiChat.greetingAfternoon", &[("name", name)])
-            }
-            ("AiChat.greetingEvening", Some(name)) => {
-                tt_with(context, "AiChat.greetingEvening", &[("name", name)])
-            }
-            _ => tt(context, "AiChat.greetingFallback"),
-        }
+        Greeting::for_hour(hour, name.is_some()).label(context, name.as_deref())
     };
 
     let member_panel = move || {
@@ -217,7 +251,11 @@ pub(crate) fn Welcome(
             <p class="af-v2-welcome-lede">
                 {move || {
                     let server = server_name.get();
-                    let template = WelcomeLede::for_role(context.is_admin()).label(context);
+                    let template = WelcomeLede::resolve(
+                        context.is_admin(),
+                        context.can_write_area(PeerArea::Settings),
+                    )
+                    .label(context);
                     if let Some((prefix, suffix)) = split_welcome_lede(&template) {
                         let prefix = prefix.to_string();
                         let suffix = suffix.to_string();
@@ -313,6 +351,9 @@ pub(crate) fn Welcome(
                                 <div class="af-v2-setup-copy">
                                     <h3>{move || member_panel().title(context)}</h3>
                                     <p>{move || member_panel().body(context)}</p>
+                                    {move || {
+                                        member_panel().hint(context).map(|hint| view! { <p>{hint}</p> })
+                                    }}
                                 </div>
                             </div>
                         }
@@ -339,7 +380,12 @@ pub(crate) fn Welcome(
                     <Icon name=IconName::Server />
                     {move || server_name.get()}
                 </span>
-                <Show when=move || context.is_admin()>
+                <Show when=move || {
+                    shows_approval_status_line(
+                        context.is_admin(),
+                        context.can_write_area(PeerArea::Settings),
+                    )
+                }>
                     <span>
                         <Icon name=IconName::ShieldCheck />
                         {move || tt(context, "AiChat.changesNeedApproval")}
@@ -356,28 +402,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn greeting_key_covers_morning_afternoon_evening_and_missing_name() {
+    fn greeting_covers_morning_afternoon_evening_and_missing_name() {
         for hour in 0..=23 {
-            assert_eq!(greeting_key(hour, false), "AiChat.greetingFallback");
+            assert_eq!(Greeting::for_hour(hour, false), Greeting::Fallback);
         }
         for hour in 5..=11 {
             assert_eq!(
-                greeting_key(hour, true),
-                "AiChat.greetingMorning",
+                Greeting::for_hour(hour, true),
+                Greeting::Morning,
                 "hour={hour}"
             );
         }
         for hour in 12..=17 {
             assert_eq!(
-                greeting_key(hour, true),
-                "AiChat.greetingAfternoon",
+                Greeting::for_hour(hour, true),
+                Greeting::Afternoon,
                 "hour={hour}"
             );
         }
         for hour in (0..=4).chain(18..=23) {
             assert_eq!(
-                greeting_key(hour, true),
-                "AiChat.greetingEvening",
+                Greeting::for_hour(hour, true),
+                Greeting::Evening,
                 "hour={hour}"
             );
         }
@@ -425,9 +471,16 @@ mod tests {
     }
 
     #[test]
-    fn welcome_lede_distinguishes_admins_from_members() {
-        assert_eq!(WelcomeLede::for_role(true), WelcomeLede::Admin);
-        assert_eq!(WelcomeLede::for_role(false), WelcomeLede::Member);
+    fn welcome_lede_and_status_line_omit_approval_promises_for_members_and_readonly_peers() {
+        assert_eq!(WelcomeLede::resolve(true, true), WelcomeLede::Admin);
+        assert_eq!(WelcomeLede::resolve(true, false), WelcomeLede::ReadOnly);
+        assert_eq!(WelcomeLede::resolve(false, true), WelcomeLede::Member);
+        assert_eq!(WelcomeLede::resolve(false, false), WelcomeLede::Member);
+
+        assert!(shows_approval_status_line(true, true));
+        assert!(!shows_approval_status_line(true, false));
+        assert!(!shows_approval_status_line(false, true));
+        assert!(!shows_approval_status_line(false, false));
     }
 
     #[test]

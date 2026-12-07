@@ -256,7 +256,7 @@ fn matches_fine_pointer() -> bool {
 
 /// Touch mode, or a coarse primary pointer: where focusing a text field raises
 /// the on-screen keyboard.
-fn matches_coarse_pointer() -> bool {
+pub(super) fn matches_coarse_pointer() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         let Some(window) = web_sys::window() else {
@@ -380,6 +380,52 @@ pub(crate) fn message_render_key(thread_id: &str, index: usize, message: &Value)
     let role = message["role"].as_str().unwrap_or_default();
     let hash = message_content_hash(message);
     format!("{thread_id}:{index}:{role}:{hash:016x}")
+}
+
+/// Incremental per-thread cache of `(message, render_key)` pairs so unchanged
+/// earlier turns skip deep-cloning and JSON hashing when turns append or roll
+/// back.
+#[derive(Default)]
+pub(crate) struct IndexedMessageCache {
+    thread_id: String,
+    entries: Vec<(Value, String)>,
+}
+
+impl IndexedMessageCache {
+    /// Synchronizes cached `(Value, render_key)` entries against `messages`
+    /// for `thread_id`, returning `(render_key, index)` pairs and the number
+    /// of entries newly hashed (`0` for unchanged prefix turns).
+    pub(crate) fn sync(
+        &mut self,
+        thread_id: &str,
+        messages: &[Value],
+    ) -> (Vec<(String, usize)>, usize) {
+        if self.thread_id != thread_id {
+            self.thread_id.clear();
+            self.thread_id.push_str(thread_id);
+            self.entries.clear();
+        }
+        self.entries.truncate(messages.len());
+        let mut out = Vec::with_capacity(messages.len());
+        let mut recomputed = 0usize;
+        for (idx, message) in messages.iter().enumerate() {
+            if let Some((cached_msg, cached_key)) = self.entries.get(idx) {
+                if cached_msg == message {
+                    out.push((cached_key.clone(), idx));
+                    continue;
+                }
+            }
+            let key = message_render_key(thread_id, idx, message);
+            recomputed += 1;
+            if idx < self.entries.len() {
+                self.entries[idx] = (message.clone(), key.clone());
+            } else {
+                self.entries.push((message.clone(), key.clone()));
+            }
+            out.push((key, idx));
+        }
+        (out, recomputed)
+    }
 }
 
 #[component]
@@ -682,16 +728,13 @@ pub(crate) fn Transcript(state: ChatState) -> impl IntoView {
         generation: RwSignal::new(0u32),
     };
 
+    let key_cache = StoredValue::new(IndexedMessageCache::default());
     let indexed_messages = Memo::new(move |_| {
         let thread_id = active.get();
         messages.with(|list| {
-            list.iter()
-                .enumerate()
-                .map(|(idx, message)| {
-                    let key = message_render_key(&thread_id, idx, message);
-                    (key, idx, message.clone())
-                })
-                .collect::<Vec<_>>()
+            key_cache
+                .try_update_value(|cache| cache.sync(&thread_id, list).0)
+                .unwrap_or_default()
         })
     });
     let last_assistant_idx = Memo::new(move |_| messages.with(|list| last_assistant_index(list)));
@@ -710,11 +753,14 @@ pub(crate) fn Transcript(state: ChatState) -> impl IntoView {
                 <div class="af-v2-col">
                     <For
                         each=move || indexed_messages.get()
-                        key=|(key, _, _)| key.clone()
+                        key=|(key, _)| key.clone()
                         let:entry
                     >
                         {
-                            let (_, idx, message) = entry;
+                            let (_, idx) = entry;
+                            let message = messages.with_untracked(|list| {
+                                list.get(idx).cloned().unwrap_or(Value::Null)
+                            });
                             let is_last =
                                 Signal::derive(move || last_assistant_idx.get() == Some(idx));
                             view! {
@@ -1272,5 +1318,47 @@ mod tests {
             ]),
             Some(3)
         );
+    }
+
+    #[test]
+    fn indexed_message_cache_only_rehashes_changed_and_appended_turns() {
+        let mut cache = IndexedMessageCache::default();
+        let q1 = json!({"role": "user", "text": "Check NVENC", "at": "2026-12-03T10:00:00Z"});
+        let a1 = json!({"role": "assistant", "text": "All good", "at": "2026-12-03T10:00:05Z"});
+        let q2 = json!({"role": "user", "text": "Check ZFS", "at": "2026-12-03T10:01:00Z"});
+        let q2_alt =
+            json!({"role": "user", "text": "Check ZFS pool", "at": "2026-12-03T10:01:00Z"});
+
+        // Initial populate hashes both messages.
+        let (keys_initial, recomputed) = cache.sync("t1", &[q1.clone(), a1.clone()]);
+        assert_eq!(recomputed, 2);
+        assert_eq!(keys_initial.len(), 2);
+
+        // Re-running with identical slice does zero hashing.
+        let (keys_same, recomputed) = cache.sync("t1", &[q1.clone(), a1.clone()]);
+        assert_eq!(recomputed, 0);
+        assert_eq!(keys_same, keys_initial);
+
+        // Appending a new turn only hashes the new turn.
+        let (keys_appended, recomputed) = cache.sync("t1", &[q1.clone(), a1.clone(), q2.clone()]);
+        assert_eq!(recomputed, 1);
+        assert_eq!(&keys_appended[..2], &keys_initial[..]);
+        assert_eq!(keys_appended[2].1, 2);
+
+        // Rolling back the appended turn truncates cleanly with zero hashing.
+        let (keys_rolled_back, recomputed) = cache.sync("t1", &[q1.clone(), a1.clone()]);
+        assert_eq!(recomputed, 0);
+        assert_eq!(keys_rolled_back, keys_initial);
+
+        // Replacing a turn at index 1 only hashes index 1.
+        let (keys_replaced, recomputed) = cache.sync("t1", &[q1.clone(), q2_alt.clone()]);
+        assert_eq!(recomputed, 1);
+        assert_eq!(keys_replaced[0], keys_initial[0]);
+        assert_ne!(keys_replaced[1].0, keys_initial[1].0);
+
+        // Switching threads clears the cache and re-hashes the new thread's turns.
+        let (keys_other_thread, recomputed) = cache.sync("t2", &[q1, a1]);
+        assert_eq!(recomputed, 2);
+        assert_ne!(keys_other_thread[0].0, keys_initial[0].0);
     }
 }

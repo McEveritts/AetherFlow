@@ -939,7 +939,6 @@
   },
   "Content exceeds the 256 KiB editor limit.": "Der Inhalt überschreitet die Editorbeschränkung von 256 KiB.",
   "Content has no ETag; editing is unavailable until reloaded.": "Der Inhalt hat kein ETag; Die Bearbeitung ist bis zum erneuten Laden nicht verfügbar.",
-  "Context ": "Kontext",
   "Continue at login.tailscale.com": "Weiter unter login.Tailscale.com",
   "Control service": "Kontrolldienst",
   "Conversation history": "Gesprächsgeschichte",
@@ -1259,7 +1258,11 @@
     "noProviderShort": "Kein Anbieter",
     "providerAndModelCurrent": "Anbieter und Modell: {label}",
     "readOnlyComposerHint": "Nur Lesen auf {server} – Senden ist deaktiviert",
-    "failureTitle": "FlowAI konnte nicht antworten"
+    "failureTitle": "FlowAI konnte nicht antworten",
+    "welcomeLedeReadOnly": "Gespeicherte Unterhaltungen auf {server} ansehen. Zum Senden von Nachrichten und Vorschlagen von Änderungen ist Schreibzugriff auf Einstellungen erforderlich.",
+    "composerPlaceholderMember": "Stelle FlowAI eine Frage…",
+    "memberChooseProviderHint": "Nutze „Anbieter wählen“ oben im Chat.",
+    "scrollForMore": "Für mehr scrollen →"
   },
   "FlowAISettings": {
     "acpAgent": "ACP-Agent",
@@ -1401,7 +1404,6 @@
   "HIGH": "HOCH",
   "HTTP": "HTTP",
   "HTTPS": "HTTPS",
-  "HUMAN APPROVAL REQUIRED": "MENSCHLICHE GENEHMIGUNG ERFORDERLICH",
   "Handshake age": "Handschlagalter",
   "Hardware report unavailable.": "Hardwarebericht nicht verfügbar.",
   "Healthy": "Gesund",
@@ -2502,7 +2504,6 @@
   "TX": "TX",
   "TX bytes": "TX-Bytes",
   "Tabs": {
-    "aiHeading": "FlowAI-Betrieb",
     "auditHeading": "Unveränderliches Administrator-Auditprotokoll",
     "clusterHeading": "Peer-Clustering",
     "fileshareHeading": "Sichere Dateifreigabe",

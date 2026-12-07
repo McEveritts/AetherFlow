@@ -1013,17 +1013,18 @@ fn parse_css_rules(css: &str) -> Vec<CssRule> {
 }
 
 fn selector_starts_with_v2_attr(sel: &str) -> bool {
-    let Some(rest) = sel.strip_prefix(r#"[data-ui="v2"]"#) else {
+    let chain = selector_compound_chain(sel);
+    let Some(&(first, next_combinator)) = chain.first() else {
         return false;
     };
-    rest.is_empty()
-        || rest.starts_with(' ')
-        || rest.starts_with('>')
-        || rest.starts_with('+')
-        || rest.starts_with('~')
-        || rest.starts_with(':')
-        || rest.starts_with('.')
-        || rest.starts_with('[')
+    let Some(rest) = first.strip_prefix(r#"[data-ui="v2"]"#) else {
+        return false;
+    };
+    if !(rest.is_empty() || rest.starts_with(':') || rest.starts_with('.') || rest.starts_with('['))
+    {
+        return false;
+    }
+    !matches!(next_combinator, Some('+' | '~'))
 }
 
 /// Returns true if a single selector starts with `[data-ui="v2"]` or
@@ -2270,6 +2271,146 @@ fn css_box_line_violations(css: &str) -> Vec<String> {
     violations
 }
 
+/// Intentional UI v2 outline declarations whose target differs from the
+/// standard focused-subject `2px solid var(--af-v2-accent)` pattern:
+/// `(selector, property, value)`.
+const V2_OUTLINE_EXEMPTIONS: &[(&str, &str, &str)] = &[
+    (
+        r#"[data-ui="v2"].af-files.af-mcb .af-mcb-ai-input"#,
+        "outline",
+        "1px solid color-mix(in srgb, var(--af-v2-accent) 45%, transparent)",
+    ),
+    (
+        r#"[data-ui="v2"] .af-fs-panel[data-dragging="true"]"#,
+        "outline",
+        "2px dashed var(--af-v2-accent)",
+    ),
+    (
+        r#"[data-ui="v2"].af-files .af-file-editor .af-editor-body:focus-within::after"#,
+        "outline",
+        "1px solid var(--af-fx-ed-ring)",
+    ),
+    // Focus sits on the visually hidden native <input:focus-visible> rather than its adjacent
+    // styled radio span.
+    (
+        r#"[data-ui="v2"]:where(.af-settings) .af-set-choice > input.af-set-radio-input:focus-visible + span.af-set-radio"#,
+        "outline",
+        "2px solid var(--af-v2-accent)",
+    ),
+    // Focus stays on the aria-activedescendant <table> while painting the ring on the active
+    // cursor row.
+    (
+        r#"[data-ui="v2"]:where(:not(.af-streaming)):is(.af-users, .af-quotas, .af-audit) .af-grid table:focus-visible tbody tr[aria-selected="true"]"#,
+        "outline",
+        "2px solid var(--af-v2-accent)",
+    ),
+];
+
+fn is_allowed_v2_outline(selector_list: &str, property: &str, value: &str) -> bool {
+    let val = value.trim().trim_end_matches(';').trim();
+    let val = val.trim_end_matches("!important").trim();
+    let tokens = split_css_value_tokens(val);
+    if tokens.is_empty() {
+        return false;
+    }
+    let allow_focus_accent = rule_is_v2_focus(selector_list);
+    match property {
+        "outline" => {
+            if tokens.len() == 1
+                && (tokens[0].eq_ignore_ascii_case("none") || is_css_zero_length(tokens[0]))
+            {
+                return true;
+            }
+            let has_transparent = tokens
+                .iter()
+                .any(|tok| tok.eq_ignore_ascii_case("transparent"));
+            if has_transparent
+                && tokens.iter().all(|tok| {
+                    tok.eq_ignore_ascii_case("transparent")
+                        || is_css_border_width_token(tok)
+                        || is_css_border_style_token(tok)
+                })
+            {
+                return true;
+            }
+            if allow_focus_accent && tokens.len() == 3 {
+                let has_2px = tokens
+                    .iter()
+                    .any(|tok| *tok == "2px" || tok.eq_ignore_ascii_case("2px"));
+                let has_solid = tokens.iter().any(|tok| tok.eq_ignore_ascii_case("solid"));
+                let has_accent = tokens.contains(&"var(--af-v2-accent)");
+                return has_2px && has_solid && has_accent;
+            }
+            false
+        }
+        "outline-color" => {
+            tokens.len() == 1
+                && (tokens[0].eq_ignore_ascii_case("transparent")
+                    || (allow_focus_accent && tokens[0] == "var(--af-v2-accent)"))
+        }
+        "outline-style" => tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none"),
+        "outline-width" => tokens.len() == 1 && is_css_zero_length(tokens[0]),
+        _ => true,
+    }
+}
+
+fn css_outline_violations(css: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for rule in parse_css_rules(css) {
+        if !rule_touches_v2(&rule.selector) {
+            continue;
+        }
+        if rule.at_rules.iter().any(|at| at.contains("forced-colors")) {
+            continue;
+        }
+        for (line_no, property, value) in &rule.declarations {
+            if !matches!(
+                property.as_str(),
+                "outline" | "outline-width" | "outline-style" | "outline-color"
+            ) {
+                continue;
+            }
+            let exempt = V2_OUTLINE_EXEMPTIONS
+                .iter()
+                .any(|(sel, prop, val)| rule.selector == *sel && property == prop && value == val);
+            if !exempt && !is_allowed_v2_outline(&rule.selector, property, value) {
+                violations.push(format!(
+                    "[v2-outline-focus-only] frontend-rs/styles/input.css:{line_no} (`{}`) sets `{property}: {value}` — UI v2 outlines may only be `none`/`0`/`transparent`, or `2px solid var(--af-v2-accent)` on selectors whose subject holds focus (`:focus`/`:focus-visible`/`:focus-within`) (see {DESIGN_DOC_REF})",
+                    rule.selector
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn v2_outlines_are_focus_or_none() {
+    let css = strip_css_comments(&read_input_css());
+    let violations = css_outline_violations(&css);
+    assert!(
+        violations.is_empty(),
+        "UI v2 outline contract violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+
+    let rules = parse_css_rules(&css);
+    for (sel, prop, val) in V2_OUTLINE_EXEMPTIONS {
+        let matched = rules.iter().any(|rule| {
+            rule.selector == *sel
+                && rule
+                    .declarations
+                    .iter()
+                    .any(|(_, p, v)| p == prop && v == val)
+        });
+        assert!(
+            matched,
+            "stale V2_OUTLINE_EXEMPTIONS entry `{sel}` -> `{prop}: {val}` no longer matches input.css"
+        );
+    }
+}
+
 const STREAMING_SHARED_BLOCK: (&str, &str) = (
     "/* === UI v2 shared additions (Streaming B1) === */",
     "/* === end UI v2 shared additions (Streaming B1) === */",
@@ -3014,6 +3155,30 @@ fn v2_contract_helpers_enforce_boundaries() {
     ));
     assert!(!selector_leaks_v2_scope(".af-section"));
 
+    // Sibling combinators after `[data-ui="v2"]` target elements outside the v2 subtree.
+    for leaked in [
+        r#"[data-ui="v2"] ~ .af-section"#,
+        r#"[data-ui="v2"] + .af-v2-chip"#,
+        r#"[data-ui="v2"]~.af-section"#,
+        r#"[data-ui="v2"]+.af-v2-chip"#,
+        r#"[data-ui="v2"].af-flowai ~ .af-section"#,
+        r#"html[data-theme="light"] [data-ui="v2"] + .af-section"#,
+    ] {
+        assert!(!is_v2_radius_selector(leaked), "radius allowed `{leaked}`");
+        assert!(!is_v2_scoped_selector(leaked), "scope allowed `{leaked}`");
+        assert!(!rule_is_v2_radius_scoped(leaked), "rule allowed `{leaked}`");
+    }
+    assert!(is_v2_radius_selector(
+        r#"[data-ui="v2"] .af-v2-convo-item + .af-v2-convo-item"#
+    ));
+    assert!(is_v2_scoped_selector(
+        r#"[data-ui="v2"] .af-v2-convo-item + .af-v2-convo-item"#
+    ));
+    assert!(!css_radius_violations(
+        r#"[data-ui="v2"] ~ .af-section { border-radius: var(--af-radius-lg); }"#
+    )
+    .is_empty());
+
     // Streaming scope: the shared block needs `:where(.af-streaming)` on the v2
     // compound; page sections must name a Streaming class.
     assert!(selector_is_streaming_scoped(
@@ -3571,9 +3736,52 @@ fn v2_focus_accent_requires_a_focused_subject() {
 }
 
 #[test]
+fn v2_outlines_enforce_focus_subject_and_allow_reset_or_transparent() {
+    assert!(!css_outline_violations(
+        r#"[data-ui="v2"] .af-v2-panel { outline: 1px solid var(--af-v2-border-strong); }"#
+    )
+    .is_empty());
+    assert!(!css_outline_violations(
+        r#"[data-ui="v2"] .af-v2-panel:focus-visible { outline: 2px solid var(--af-v2-border-strong); }"#
+    )
+    .is_empty());
+    assert!(!css_outline_violations(
+        r#"[data-ui="v2"]:focus-within .af-v2-panel { outline: 2px solid var(--af-v2-accent); }"#
+    )
+    .is_empty());
+    assert!(!css_outline_violations(
+        r#"[data-ui="v2"] .af-v2-panel { outline-color: var(--af-v2-accent); }"#
+    )
+    .is_empty());
+    assert!(
+        !css_outline_violations(r#"[data-ui="v2"] .af-v2-panel { outline-style: solid; }"#)
+            .is_empty()
+    );
+
+    assert!(css_outline_violations(
+        r#"[data-ui="v2"] .af-v2-panel:focus-visible { outline: 2px solid var(--af-v2-accent); }"#
+    )
+    .is_empty());
+    assert!(css_outline_violations(
+        r#"[data-ui="v2"] .af-v2-convo-item:has(> .af-v2-convo-btn:focus-visible) { outline: 2px solid var(--af-v2-accent); }"#
+    )
+    .is_empty());
+    assert!(css_outline_violations(r#"[data-ui="v2"] .af-v2-input { outline: none; }"#).is_empty());
+    assert!(css_outline_violations(r#"[data-ui="v2"] .af-v2-input { outline: 0; }"#).is_empty());
+    assert!(css_outline_violations(
+        r#"[data-ui="v2"] .af-v2-input:focus { outline: 2px solid transparent; }"#
+    )
+    .is_empty());
+    assert!(css_outline_violations(
+        r#"@media (forced-colors: active) { [data-ui="v2"] .af-v2-btn { outline: 1px solid ButtonText; } }"#
+    )
+    .is_empty());
+}
+
+#[test]
 fn keyframe_steps_are_held_to_the_same_guards() {
     type Guard = fn(&str) -> Vec<String>;
-    let negative: [(&str, Guard, &str); 6] = [
+    let negative: [(&str, Guard, &str); 7] = [
         (
             "v2 keyframe radius",
             css_radius_violations,
@@ -3593,6 +3801,11 @@ fn keyframe_steps_are_held_to_the_same_guards() {
             "v2 keyframe box line",
             css_box_line_violations,
             "@layer components { @keyframes af-v2-pop { from { border-color: #f00; } } }",
+        ),
+        (
+            "v2 keyframe outline",
+            css_outline_violations,
+            "@keyframes af-v2-pop { to { outline: 1px solid #f00; } }",
         ),
         (
             "v1 keyframe radius",

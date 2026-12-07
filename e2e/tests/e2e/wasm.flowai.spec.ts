@@ -819,6 +819,15 @@ test('overflowing TOML pre, fixture table, and expanded approval JSON expose foc
   expect(await table.evaluate(el => el.scrollWidth > el.clientWidth), 'fixture table overflows at 390px').toBe(true);
   await expect(table).toHaveAttribute('data-overflow', 'true');
   await expect(table).toHaveAttribute('tabindex', '0');
+  const tableHint = page.locator('.af-v2-md-body .af-v2-table-scroll-hint');
+  await expect(tableHint).toHaveCount(1);
+  await expect(tableHint).toBeVisible();
+  await expect(tableHint).toHaveText('Scroll for more →');
+  await expect(tableHint).toHaveAttribute('aria-hidden', 'true');
+  expect(
+    await table.evaluate(el => Boolean(el.nextElementSibling?.classList.contains('af-v2-table-scroll-hint'))),
+    'scroll hint immediately follows overflowing table',
+  ).toBe(true);
 
   // B4-12: Expand proposal JSON at 390px and verify focusability + axe scrollable-region-focusable.
   const approvalCard = page.locator('.af-v2-approval').first();
@@ -849,6 +858,7 @@ test('overflowing TOML pre, fixture table, and expanded approval JSON expose foc
   await expect(table).not.toHaveAttribute('data-overflow', 'true');
   await expect(table).not.toHaveAttribute('tabindex', /.*/);
   await expect.poll(async () => table.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await expect(tableHint).toHaveCount(0);
 });
 
 // B4-5 (r4) & B4-3 / B2-5 (r5): Open sidebar row menu stays within the sidebar's right edge and clears the active row.
@@ -1519,7 +1529,9 @@ test('member conversation shows member wording, status line without approval ite
   await expect(ctxLine).not.toContainText('Changes need your approval');
   await expect(ctxLine.locator('> span')).toHaveCount(1);
 
-  await page.getByRole('textbox', { name: 'Message FlowAI', exact: true }).fill('How busy is the queue?');
+  const composer = page.getByRole('textbox', { name: 'Message FlowAI', exact: true });
+  await expect(composer).toHaveAttribute('placeholder', 'Ask FlowAI a question…');
+  await composer.fill('How busy is the queue?');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.getByRole('log', { name: 'FlowAI conversation', exact: true })).toContainText(
     'The evening media queue is idle.',
@@ -1775,5 +1787,209 @@ for (const surface of ['populated conversation', 'welcome screen'] as const) {
     const alert = page.getByRole('alert');
     await expect(alert).toHaveCount(1);
     await expect(alert).toContainText(/FlowAI couldn't reply\s*The inference gateway timed out\. Retry shortly\./);
+  });
+}
+
+// #16 / #12: Touch-mode / coarse-pointer keyboard selection of an empty conversation
+// focuses .af-v2-welcome-title instead of popping the virtual keyboard via the composer.
+test('touch mode keyboard selection of an empty thread focuses welcome title, not textarea', async ({ browser, browserName }) => {
+  const contextOptions = browserName === 'chromium'
+    ? { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true }
+    : { viewport: { width: 390, height: 844 } };
+  const context = await browser.newContext(contextOptions);
+  const page = await context.newPage();
+
+  try {
+    await setupFlowAiMocks(page, { customThreads: buildPopulatedAndEmptyThreads() });
+    await page.addInitScript(() => {
+      window.localStorage.setItem('aetherflow-touch-mode', 'on');
+    });
+    await page.goto('/?tab=ai');
+
+    const toggle = page.getByRole('button', { name: 'Conversations', exact: true });
+    const drawer = page.locator('#flowai-conversations-drawer');
+    await toggle.click();
+    await expect(drawer).toBeVisible();
+
+    const row = drawer.getByRole('button', { name: /^Empty draft thread/ });
+    const composer = page.locator('.af-v2-welcome-composer textarea');
+    const title = page.locator('.af-v2-welcome-title');
+
+    await row.focus();
+    await expect(row).toBeFocused();
+    await page.keyboard.press('Enter');
+
+    await expect(drawer).toBeHidden();
+    await expect(page.locator('.af-v2-chat')).toHaveAttribute('data-empty', 'true');
+    await expect(composer).toBeVisible();
+    await expect(composer).not.toBeFocused();
+    await expect(title).toBeFocused();
+    await expect(title).toHaveAttribute('tabindex', '-1');
+  } finally {
+    await context.close();
+  }
+});
+
+// #16 / #2: Tapping a welcome suggestion card in touch/coarse mode sends the prompt
+// without focusing the docked textarea (which would raise the virtual keyboard).
+test('touch mode suggestion tap sends without focusing the docked composer', async ({ browser, browserName }) => {
+  const contextOptions = browserName === 'chromium'
+    ? { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true }
+    : { viewport: { width: 390, height: 844 } };
+  const context = await browser.newContext(contextOptions);
+  const page = await context.newPage();
+
+  try {
+    await setupFlowAiMocks(page);
+    await page.addInitScript(() => {
+      window.localStorage.setItem('aetherflow-touch-mode', 'on');
+    });
+    await page.route(/\/api\/v1\/auth\/ai\/(chat|support)(?:\?.*)?$/, route => route.fulfill({
+      json: { reply: 'Cluster headroom is healthy across all active transcode nodes.' },
+    }));
+    await page.goto('/?tab=ai');
+    await expect(page.locator('.af-v2-chat')).toHaveAttribute('data-empty', 'true', { timeout: 15_000 });
+
+    const cards = page.locator('.af-v2-sugg-card');
+    await expect(cards).toHaveCount(4);
+    await cards.first().click();
+
+    const log = page.getByRole('log', { name: 'FlowAI conversation', exact: true });
+    await expect(log).toContainText('Cluster headroom is healthy across all active transcode nodes.');
+    await expect(page.locator('.af-v2-chat')).not.toHaveAttribute('data-empty', 'true');
+    const dockedTextbox = page.locator('.af-v2-chat-dock textarea');
+    await expect(dockedTextbox).toBeVisible();
+    await expect(dockedTextbox).not.toBeFocused();
+  } finally {
+    await context.close();
+  }
+});
+
+// #16 / #6, #19, #20, #21, #22, #23: Mobile welcome density, touch drawer padding,
+// header title budget, approval callout left alignment, and resting bottom gap.
+for (const touchMode of [false, true] as const) {
+  test(`mobile 390x844 layout polish holds in ${touchMode ? 'touch' : 'normal'} mode`, async ({ browser, browserName }) => {
+    const contextOptions = touchMode && browserName === 'chromium'
+      ? { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true }
+      : { viewport: { width: 390, height: 844 } };
+    const context = await browser.newContext(contextOptions);
+    const page = await context.newPage();
+
+    try {
+      await setupFlowAiMocks(page);
+      if (touchMode) {
+        await page.addInitScript(() => {
+          window.localStorage.setItem('aetherflow-touch-mode', 'on');
+        });
+      }
+      await page.goto('/?tab=ai');
+      await expect(page.locator('.af-v2-chat')).toHaveAttribute('data-empty', 'true', { timeout: 15_000 });
+      await expect(page.locator('.af-v2-sugg-card')).toHaveCount(4, { timeout: 15_000 });
+
+      // Welcome cards render as title-only rows and fit above the mobile bottom nav without clipping.
+      const welcomeMetrics = await page.evaluate(() => {
+        const welcome = document.querySelector('.af-v2-welcome') as HTMLElement | null;
+        const scroller = document.querySelector('.af-v2-chat-scroll') as HTMLElement | null;
+        const cards = Array.from(document.querySelectorAll('.af-v2-sugg-card')) as HTMLElement[];
+        const descs = Array.from(document.querySelectorAll('.af-v2-sugg-desc')) as HTMLElement[];
+        const ctx = document.querySelector('.af-v2-ctxline') as HTMLElement | null;
+        if (!welcome || !scroller || cards.length !== 4 || !ctx) return null;
+        const sRect = scroller.getBoundingClientRect();
+        return {
+          paddingTop: parseFloat(getComputedStyle(welcome).paddingTop),
+          hiddenDescs: descs.every(el => getComputedStyle(el).display === 'none'),
+          lastCardBottom: cards[cards.length - 1].getBoundingClientRect().bottom,
+          ctxBottom: ctx.getBoundingClientRect().bottom,
+          scrollerBottom: sRect.bottom,
+        };
+      });
+      expect(welcomeMetrics).not.toBeNull();
+      expect(welcomeMetrics!.paddingTop, 'mobile welcome top padding >= 24px').toBeGreaterThanOrEqual(24);
+      expect(welcomeMetrics!.hiddenDescs, 'suggestion descriptions hidden on mobile').toBe(true);
+      expect(welcomeMetrics!.lastCardBottom, 'all 4 cards fit inside visible welcome pane').toBeLessThanOrEqual(welcomeMetrics!.scrollerBottom + 1);
+      expect(welcomeMetrics!.ctxBottom, 'ctxline fits above mobile bottom nav').toBeLessThanOrEqual(welcomeMetrics!.scrollerBottom + 1);
+
+      if (touchMode) {
+        await page.getByRole('button', { name: 'Conversations', exact: true }).click();
+        const drawer = page.locator('#flowai-conversations-drawer');
+        await expect(drawer).toBeVisible();
+        const drawerPadding = await page.evaluate(() => {
+          const dlg = document.getElementById('flowai-conversations-drawer');
+          const newBtn = dlg?.querySelector('.af-v2-convos-new');
+          const search = dlg?.querySelector('.af-v2-convos-search');
+          if (!dlg || !newBtn || !search) return null;
+          const dRect = dlg.getBoundingClientRect();
+          const bRect = newBtn.getBoundingClientRect();
+          const sRect = search.getBoundingClientRect();
+          // Compare inside the 1px right border (clientWidth) so inset matches left padding.
+          return {
+            btnLeft: bRect.left - dRect.left,
+            btnRight: dlg.clientWidth - (bRect.right - dRect.left),
+            searchLeft: sRect.left - dRect.left,
+            searchRight: dlg.clientWidth - (sRect.right - dRect.left),
+          };
+        });
+        expect(drawerPadding).not.toBeNull();
+        expect(Math.abs(drawerPadding!.btnLeft - 14)).toBeLessThanOrEqual(1.5);
+        expect(Math.abs(drawerPadding!.btnRight - 14)).toBeLessThanOrEqual(1.5);
+        expect(Math.abs(drawerPadding!.searchLeft - 14)).toBeLessThanOrEqual(1.5);
+        expect(Math.abs(drawerPadding!.searchRight - 14)).toBeLessThanOrEqual(1.5);
+        await page.keyboard.press('Escape');
+        await expect(drawer).toBeHidden();
+      }
+    } finally {
+      await context.close();
+    }
+
+    // Populated conversation checks on 390x844: header title budget, approval left alignment, and resting bottom gap.
+    const convContext = await browser.newContext(contextOptions);
+    const convPage = await convContext.newPage();
+    try {
+      await setupFlowAiMocks(convPage, { customThreads: buildLongProposalThreads() });
+      if (touchMode) {
+        await convPage.addInitScript(() => {
+          window.localStorage.setItem('aetherflow-touch-mode', 'on');
+        });
+      }
+      await convPage.goto('/?tab=ai');
+      await waitForMarkdownRendered(convPage);
+
+      const convMetrics = await convPage.evaluate(async () => {
+        const title = document.querySelector('.af-v2-flowai-title') as HTMLElement | null;
+        const chipLabel = document.querySelector('#flowai-model-chip .af-v2-flowai-chip-label') as HTMLElement | null;
+        const approvalIco = document.querySelector('.af-v2-approval-ico') as HTMLElement | null;
+        const approvalCopyP = document.querySelector('.af-v2-approval-copy p') as HTMLElement | null;
+        const facts = document.querySelector('.af-v2-approval .af-v2-facts') as HTMLElement | null;
+        const actions = document.querySelector('.af-v2-approval-actions') as HTMLElement | null;
+        const scroller = document.querySelector('.af-v2-chat-scroll') as HTMLElement | null;
+        const dock = document.querySelector('.af-v2-chat-dock') as HTMLElement | null;
+        const msgActions = Array.from(document.querySelectorAll('.af-v2-msg-actions'));
+        const lastMsgActions = msgActions[msgActions.length - 1] as HTMLElement | undefined;
+        if (!title || !chipLabel || !approvalIco || !approvalCopyP || !facts || !actions || !scroller || !dock || !lastMsgActions) {
+          return null;
+        }
+        scroller.scrollTop = scroller.scrollHeight;
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        return {
+          titleWidth: title.getBoundingClientRect().width,
+          chipScrollWidth: chipLabel.scrollWidth,
+          chipClientWidth: chipLabel.clientWidth,
+          icoLeft: approvalIco.getBoundingClientRect().left,
+          copyPLeft: approvalCopyP.getBoundingClientRect().left,
+          factsLeft: facts.getBoundingClientRect().left,
+          actionsLeft: actions.getBoundingClientRect().left,
+          bottomGap: dock.getBoundingClientRect().top - lastMsgActions.getBoundingClientRect().bottom,
+        };
+      });
+      expect(convMetrics).not.toBeNull();
+      expect(convMetrics!.titleWidth, 'mobile chat header title width >= 140px').toBeGreaterThanOrEqual(140);
+      expect(convMetrics!.chipScrollWidth, 'Gemini 4 Carbon chip fits untruncated').toBeLessThanOrEqual(convMetrics!.chipClientWidth);
+      expect(Math.abs(convMetrics!.copyPLeft - convMetrics!.icoLeft), 'approval body aligns with icon').toBeLessThanOrEqual(1.5);
+      expect(Math.abs(convMetrics!.factsLeft - convMetrics!.icoLeft), 'approval facts align with icon').toBeLessThanOrEqual(1.5);
+      expect(Math.abs(convMetrics!.actionsLeft - convMetrics!.icoLeft), 'approval actions align with icon').toBeLessThanOrEqual(1.5);
+      expect(convMetrics!.bottomGap, 'real-browser gap above docked composer <= 48px').toBeLessThanOrEqual(48);
+    } finally {
+      await convContext.close();
+    }
   });
 }

@@ -3130,11 +3130,18 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   // disabled Send button carrying the area block reason, and shows neither setup/member
   // panels nor suggestion cards.
   const welcomeComposer = page.locator('.af-v2-welcome-composer');
-  // B4-2 / B3-2 (r7): the read-only composer says why sending is off and names the peer.
+  // B4-2 / B3-2 (r7) + #16 (#1, #7): the read-only composer says sending is off and
+  // the welcome lede/status omit approval promises.
   const readOnlyHint = welcomeComposer.getByText('Read-only on Cross-Area Peer — sending is off');
   await expect(welcomeComposer).toBeVisible();
   await expect(composer).toBeVisible();
   await expect(readOnlyHint).toBeVisible();
+  await expect(page.locator('.af-v2-welcome-lede')).toHaveText(
+    'Review saved conversations on Cross-Area Peer. Sending messages and proposing changes require write access to Settings.',
+  );
+  await expect(page.locator('.af-v2-ctxline')).toContainText('Cross-Area Peer');
+  await expect(page.locator('.af-v2-ctxline')).not.toContainText('Changes need your approval');
+  await expect(page.locator('.af-v2-ctxline > span')).toHaveCount(1);
   await expect(sendBtn).toBeVisible();
   await expect(sendBtn).toBeDisabled();
   await expect(sendBtn).toHaveAttribute('title', /.+/);
@@ -3145,6 +3152,17 @@ test('fences cross-area Inbox, Services updates, Marketplace plugins, Network Ta
   if (rolledBackDraft.length > 0) {
     expect(rolledBackDraft).toBe('Check cluster health');
   }
+
+  // Missing grant shows the area block reason in the composer footer, never "Read-only — sending is off".
+  settingsGrant = 'none';
+  await syncPeers();
+  const blockNote = welcomeComposer.locator('.af-v2-composer-readonly');
+  await expect(blockNote).toBeVisible();
+  await expect(blockNote).not.toContainText('Read-only on Cross-Area Peer — sending is off');
+  const sendTitle = await sendBtn.getAttribute('title');
+  expect(sendTitle).toBeTruthy();
+  await expect(blockNote).toContainText(sendTitle!);
+  await expect(sendBtn).toBeDisabled();
 
   settingsGrant = 'write';
   await syncPeers();
