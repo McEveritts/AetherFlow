@@ -3968,6 +3968,18 @@
   "{count} rows": "{count} rows",
   "VPN runner unavailable": "VPN runner unavailable",
   "Available in Marketplace": "Available in Marketplace",
+  "Filter this page": "Filter this page",
+  "Archive filters apply after leaving the field.": "Archive filters apply after leaving the field.",
+  "Pagination and analytics stay on the active snapshot until you start a new one.": "Pagination and analytics stay on the active snapshot until you start a new one.",
+  "Complete filtered snapshot": "Complete filtered snapshot",
+  "Resolution": "Resolution",
+  "Codec": "Codec",
+  "Range": "Range",
+  "Layout": "Layout",
+  "Engine": "Engine",
+  "Progress": "Progress",
+  "Speed": "Speed",
+  "FPS": "FPS",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} of {total} connected"
   }

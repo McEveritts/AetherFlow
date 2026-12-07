@@ -346,7 +346,7 @@ pub(super) fn LiveSession(
                             let dur = s.duration_secs.filter(|v| v.is_finite() && *v > 0.0);
                             let (playhead, _) = session_buffer_geometry(s);
                             let started = if s.started_at_observed && !s.started_at.trim().is_empty() {
-                                let formatted = fmt_time(context, s.started_at.trim());
+                                let formatted = fmt_time_smart(context, s.started_at.trim());
                                 if !formatted.is_empty() && formatted != "—" {
                                     tt_with(context, "Started {time}", &[("time", &formatted)])
                                 } else {
@@ -482,7 +482,9 @@ pub(super) fn LiveSession(
                                                 None,
                                                 tt(context, "Hardware transcode"),
                                             ));
-                                            tc_head_tokens.push((Some(engine.clone()), engine));
+                                            if !engine.eq_ignore_ascii_case("HW") {
+                                                tc_head_tokens.push((Some(engine.clone()), engine));
+                                            }
                                         }
                                         HwDisplay::Software => {
                                             tc_head_tokens.push((
@@ -840,7 +842,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                 <div class="af-st-summary-wrap">
                     {move || {
                         let raw = summary_updated_at.get();
-                        let updated = fmt_time(context, &raw);
+                        let updated = fmt_time_smart(context, &raw);
                         (!raw.trim().is_empty() && !updated.is_empty() && updated != "—").then(|| {
                             view! {
                                 <p class="sr-only">
@@ -1086,6 +1088,152 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                 </div>
             </Show>
 
+            <p
+                role="status"
+                class=move || {
+                    if provider_issue_announcement.with(String::is_empty) {
+                        "af-st-live-empty"
+                    } else {
+                        "sr-only"
+                    }
+                }
+            >
+                {move || provider_issue_announcement.get()}
+            </p>
+            <div
+                class=move || {
+                    if provider_issue_keys.with(Vec::is_empty) {
+                        "af-st-issue-stack af-st-issue-stack--empty"
+                    } else {
+                        "af-st-issue-stack"
+                    }
+                }
+            >
+                <For
+                    each=move || provider_issue_keys.get()
+                    key=|row_key| row_key.clone()
+                    let:row_key
+                >
+                    {
+                        let lookup_key = row_key.clone();
+                        let issue_row = Memo::new(move |_| {
+                            provider_issues.with(|list| {
+                                list.iter()
+                                    .find(|s| provider_view_row_key(s) == lookup_key)
+                                    .cloned()
+                            })
+                        });
+                        let row_tone = Memo::new(move |_| {
+                            issue_row.with(|row| {
+                                row.as_ref()
+                                    .map(|s| provider_issue_callout_tone_for_status(&s.status))
+                                    .unwrap_or("bad")
+                            })
+                        });
+                        let row_headline = Memo::new(move |_| {
+                            issue_row.with(|row| {
+                                let Some(server) = row else {
+                                    return String::new();
+                                };
+                                let issue_key = provider_connection_issue(
+                                    &server.status,
+                                    server.error_message.as_deref(),
+                                )
+                                .unwrap_or_default();
+                                let name = if server.name.trim().is_empty() {
+                                    fmt_label(&server.provider)
+                                } else {
+                                    server.name.clone()
+                                };
+                                format!("{} · {}", name, tt(context, issue_key))
+                            })
+                        });
+                        let row_detail = Memo::new(move |_| {
+                            issue_row.with(|row| {
+                                let server = row.as_ref()?;
+                                let issue_key = provider_connection_issue(
+                                    &server.status,
+                                    server.error_message.as_deref(),
+                                )
+                                .unwrap_or_default();
+                                server
+                                    .error_message
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|msg| !msg.is_empty() && *msg != issue_key)
+                                    .map(|msg| tt(context, msg))
+                            })
+                        });
+                        view! {
+                            <div
+                                class="af-v2-callout af-st-issue-callout"
+                                data-tone=move || row_tone.get()
+                            >
+                                <div class="af-st-issue-main">
+                                    <Icon
+                                        name=IconName::CircleAlert
+                                        class="af-st-callout-icon"
+                                    />
+                                    <div class="af-st-issue-copy">
+                                        <span class="af-st-issue-title">
+                                            {move || row_headline.get()}
+                                        </span>
+                                        <Show when=move || row_detail.with(Option::is_some)>
+                                            <span class="af-st-issue-detail">
+                                                {move || row_detail.get().unwrap_or_default()}
+                                            </span>
+                                        </Show>
+                                    </div>
+                                </div>
+                                <Show when=move || context.is_admin()>
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-v2-btn--sm af-st-issue-btn"
+                                        disabled=move || {
+                                            !context.can_write_area(
+                                                crate::state::PeerArea::Settings,
+                                            )
+                                        }
+                                        title=move || {
+                                            context
+                                                .area_block_reason(
+                                                    crate::state::PeerArea::Settings,
+                                                    true,
+                                                )
+                                                .unwrap_or_default()
+                                        }
+                                        on:click=move |_| {
+                                            if !context.is_admin_untracked()
+                                                || !context.can_write_area_untracked(
+                                                    crate::state::PeerArea::Settings,
+                                                )
+                                            {
+                                                return;
+                                            }
+                                            if let (Some(cb), Some(view)) =
+                                                (on_configure, issue_row.get_untracked())
+                                            {
+                                                cb.run(view.to_provider_status());
+                                            }
+                                        }
+                                    >
+                                        <Icon
+                                            name=IconName::Settings
+                                            class="af-st-btn-icon"
+                                        />
+                                        <span>
+                                            {move || {
+                                                tt(context, "Connection & identity")
+                                            }}
+                                        </span>
+                                    </button>
+                                </Show>
+                            </div>
+                        }
+                    }
+                </For>
+            </div>
+
             <section class="af-section af-st-now-section min-w-0 max-w-full">
                 <div class="af-v2-section-head af-st-now-head">
                     <div class="af-st-now-title-group">
@@ -1118,151 +1266,6 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                 </div>
 
                 <div class="af-st-now-body">
-                    <p
-                        role="status"
-                        class=move || {
-                            if provider_issue_announcement.with(String::is_empty) {
-                                "af-st-live-empty"
-                            } else {
-                                "sr-only"
-                            }
-                        }
-                    >
-                        {move || provider_issue_announcement.get()}
-                    </p>
-                    <div
-                        class=move || {
-                            if provider_issue_keys.with(Vec::is_empty) {
-                                "af-st-issue-stack af-st-issue-stack--empty"
-                            } else {
-                                "af-st-issue-stack"
-                            }
-                        }
-                    >
-                        <For
-                            each=move || provider_issue_keys.get()
-                            key=|row_key| row_key.clone()
-                            let:row_key
-                        >
-                            {
-                                let lookup_key = row_key.clone();
-                                let issue_row = Memo::new(move |_| {
-                                    provider_issues.with(|list| {
-                                        list.iter()
-                                            .find(|s| provider_view_row_key(s) == lookup_key)
-                                            .cloned()
-                                    })
-                                });
-                                let row_tone = Memo::new(move |_| {
-                                    issue_row.with(|row| {
-                                        row.as_ref()
-                                            .map(|s| provider_issue_callout_tone_for_status(&s.status))
-                                            .unwrap_or("bad")
-                                    })
-                                });
-                                let row_headline = Memo::new(move |_| {
-                                    issue_row.with(|row| {
-                                        let Some(server) = row else {
-                                            return String::new();
-                                        };
-                                        let issue_key = provider_connection_issue(
-                                            &server.status,
-                                            server.error_message.as_deref(),
-                                        )
-                                        .unwrap_or_default();
-                                        let name = if server.name.trim().is_empty() {
-                                            fmt_label(&server.provider)
-                                        } else {
-                                            server.name.clone()
-                                        };
-                                        format!("{} · {}", name, tt(context, issue_key))
-                                    })
-                                });
-                                let row_detail = Memo::new(move |_| {
-                                    issue_row.with(|row| {
-                                        let server = row.as_ref()?;
-                                        let issue_key = provider_connection_issue(
-                                            &server.status,
-                                            server.error_message.as_deref(),
-                                        )
-                                        .unwrap_or_default();
-                                        server
-                                            .error_message
-                                            .as_deref()
-                                            .map(str::trim)
-                                            .filter(|msg| !msg.is_empty() && *msg != issue_key)
-                                            .map(|msg| tt(context, msg))
-                                    })
-                                });
-                                view! {
-                                    <div
-                                        class="af-v2-callout af-st-issue-callout"
-                                        data-tone=move || row_tone.get()
-                                    >
-                                        <div class="af-st-issue-main">
-                                            <Icon
-                                                name=IconName::CircleAlert
-                                                class="af-st-callout-icon"
-                                            />
-                                            <div class="af-st-issue-copy">
-                                                <span class="af-st-issue-title">
-                                                    {move || row_headline.get()}
-                                                </span>
-                                                <Show when=move || row_detail.with(Option::is_some)>
-                                                    <span class="af-st-issue-detail">
-                                                        {move || row_detail.get().unwrap_or_default()}
-                                                    </span>
-                                                </Show>
-                                            </div>
-                                        </div>
-                                        <Show when=move || context.is_admin()>
-                                            <button
-                                                type="button"
-                                                class="af-v2-btn af-v2-btn--sm af-st-issue-btn"
-                                                disabled=move || {
-                                                    !context.can_write_area(
-                                                        crate::state::PeerArea::Settings,
-                                                    )
-                                                }
-                                                title=move || {
-                                                    context
-                                                        .area_block_reason(
-                                                            crate::state::PeerArea::Settings,
-                                                            true,
-                                                        )
-                                                        .unwrap_or_default()
-                                                }
-                                                on:click=move |_| {
-                                                    if !context.is_admin_untracked()
-                                                        || !context.can_write_area_untracked(
-                                                            crate::state::PeerArea::Settings,
-                                                        )
-                                                    {
-                                                        return;
-                                                    }
-                                                    if let (Some(cb), Some(view)) =
-                                                        (on_configure, issue_row.get_untracked())
-                                                    {
-                                                        cb.run(view.to_provider_status());
-                                                    }
-                                                }
-                                            >
-                                                <Icon
-                                                    name=IconName::Settings
-                                                    class="af-st-btn-icon"
-                                                />
-                                                <span>
-                                                    {move || {
-                                                        tt(context, "Connection & identity")
-                                                    }}
-                                                </span>
-                                            </button>
-                                        </Show>
-                                    </div>
-                                }
-                            }
-                        </For>
-                    </div>
                     <div
                         class=active_sessions_grid_class()
                         data-count=move || session_count.get().to_string()

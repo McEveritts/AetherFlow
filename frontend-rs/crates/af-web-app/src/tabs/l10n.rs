@@ -24,6 +24,13 @@ pub fn fmt_time(context: AppContext, raw: &str) -> String {
     af_web_core::format::humanize_value(raw, &locale(context))
 }
 
+/// Like [`fmt_time`], omitting the calendar date for timestamps on the viewer's
+/// current local day.
+pub fn fmt_time_smart(context: AppContext, raw: &str) -> String {
+    af_web_core::format::format_timestamp_smart(raw, &locale(context))
+        .unwrap_or_else(|| raw.to_owned())
+}
+
 /// A byte count in binary units (`1.2 GiB`).
 pub fn fmt_bytes(context: AppContext, bytes: f64) -> String {
     af_web_core::format::format_bytes(bytes, &locale(context))

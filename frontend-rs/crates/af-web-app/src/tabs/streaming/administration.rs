@@ -771,6 +771,7 @@ pub(super) fn HistoryAdministration(
     let pinned_section = StoredValue::new_local(None::<AdminSection>);
     // r5 R4.1: set by the section observer; starts a click's settling window.
     let begin_settle: BeginSectionSettle = StoredValue::new_local(None);
+    let nav_ref = NodeRef::<leptos::html::Nav>::new();
     let policy_ref = NodeRef::<leptos::html::Details>::new();
     let bindings_ref = NodeRef::<leptos::html::Details>::new();
     let imports_ref = NodeRef::<leptos::html::Details>::new();
@@ -778,6 +779,32 @@ pub(super) fn HistoryAdministration(
     let reconciliation_ref = NodeRef::<leptos::html::Details>::new();
     #[cfg(target_arch = "wasm32")]
     {
+        Effect::new(move |_| {
+            let Some(_active) = active_section.get() else {
+                return;
+            };
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            let wide = window
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1440.0);
+            if wide > 640.0 {
+                return;
+            }
+            if let Some(nav) = nav_ref.get() {
+                if let Ok(Some(item)) =
+                    nav.query_selector(".af-st-admin-nav-item[data-active=\"true\"]")
+                {
+                    let options = web_sys::ScrollIntoViewOptions::new();
+                    options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                    options.set_inline(web_sys::ScrollLogicalPosition::Nearest);
+                    item.scroll_into_view_with_scroll_into_view_options(&options);
+                }
+            }
+        });
         let section_refs = [
             policy_ref,
             bindings_ref,
@@ -851,6 +878,7 @@ pub(super) fn HistoryAdministration(
             </p>
             <div class="af-st-admin">
                 <nav
+                    node_ref=nav_ref
                     class="af-st-admin-nav"
                     aria-label=move || tt(context, "History administration")
                 >
@@ -1798,9 +1826,8 @@ fn StructuredUserBindingsEditor(
                                                 <td class="af-v2-table-num">
                                                     <button
                                                         type="button"
-                                                        class="af-v2-btn af-v2-btn--sm"
+                                                        class="af-v2-btn af-v2-btn--sm af-st-binding-delete"
                                                         data-variant="ghost"
-                                                        data-tone="danger"
                                                         aria-label=remove_label
                                                         disabled=move || {
                                                             busy.get()

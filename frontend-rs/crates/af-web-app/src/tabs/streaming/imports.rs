@@ -220,6 +220,7 @@ pub(super) fn HistoryEventImport(
     let confirm = RwSignal::new(false);
     let result = RwSignal::new(None::<String>);
     let revision = RwSignal::new(0u64);
+    let has_file = RwSignal::new(false);
     let invalidate = Callback::new(move |(): ()| {
         prepared.set(None);
         confirm.set(false);
@@ -555,10 +556,13 @@ pub(super) fn HistoryEventImport(
                     type="file"
                     class="af-v2-input af-st-file-input"
                     accept=".json,application/json"
+                    data-has-file=move || has_file.get().to_string()
                     disabled=move || busy.get()
                     on:change=move |e| {
                         let input = event_target::<web_sys::HtmlInputElement>(&e);
-                        if let Some(file) = input.files().and_then(|files| files.get(0)) {
+                        let file = input.files().and_then(|files| files.get(0));
+                        has_file.set(file.is_some());
+                        if let Some(file) = file {
                             invalidate.run(());
                             if file.size() > 1024.0 * 1024.0 {
                                 result.set(Some("Import file exceeds 1 MiB.".into()));

@@ -293,6 +293,51 @@ pub(super) fn detail_label_for_row(
     detail_label(context, key)
 }
 
+fn drawer_short_label_key(group_title: &str, key: &str) -> Option<&'static str> {
+    match (group_title, key) {
+        ("Video", "videoResolution" | "videoResolutionSummary") => Some("Resolution"),
+        ("Video", "videoCodec" | "videoCodecPipeline") => Some("Codec"),
+        ("Video", "videoRange") => Some("Range"),
+        ("Audio", "audioCodec" | "audioCodecPipeline") => Some("Codec"),
+        ("Audio", "audioLayout") => Some("Layout"),
+        ("Audio", "audioLanguage") => Some("Language"),
+        ("Transcode", "hwAccel") => Some("Engine"),
+        ("Transcode", "transcodeProgressPct") => Some("Progress"),
+        ("Transcode", "transcodeSpeed") => Some("Speed"),
+        ("Transcode", "transcodeFps") => Some("FPS"),
+        ("Transcode", "transcodeThrottled") => Some("Throttled"),
+        ("Subtitles", "subtitleCodec") => Some("Codec"),
+        ("Subtitles", "subtitleLanguage") => Some("Language"),
+        ("Subtitles", "subtitleDelivery") => Some("Delivery"),
+        _ => None,
+    }
+}
+
+fn drawer_fact_labels(
+    context: crate::state::AppContext,
+    row: &Value,
+    key: &str,
+    group_title: Option<&str>,
+) -> (String, Option<String>) {
+    let full = detail_label_for_row(context, row, key);
+    let resolved_key = if key == "videoResolutionSummary"
+        && detail_value(context, row, "videoResolution").is_empty()
+    {
+        "videoRange"
+    } else {
+        key
+    };
+    if let Some(short_key) =
+        group_title.and_then(|group| drawer_short_label_key(group, resolved_key))
+    {
+        let short = tt(context, short_key);
+        if short != full {
+            return (short, Some(full));
+        }
+    }
+    (full, None)
+}
+
 /// Drawer pseudo-keys that join several row fields into one fact (r5 D14).
 pub(in crate::tabs::streaming) fn is_composite_detail_key(key: &str) -> bool {
     matches!(
@@ -576,9 +621,9 @@ pub(super) fn detail_value(context: crate::state::AppContext, row: &Value, key: 
     }
 }
 
-/// Transcode reasons as a sentence fragment, whether the provider sent a list
+/// Formatted transcode reasons list, whether the provider sent a JSON array
 /// or one comma-separated string. Empty when the stream is not transcoding.
-pub(super) fn transcode_reasons(stored: &Value) -> String {
+pub(super) fn transcode_reason_list(stored: &Value) -> Vec<String> {
     let parts: Vec<String> = match stored {
         Value::Array(items) => items
             .iter()
@@ -596,9 +641,14 @@ pub(super) fn transcode_reasons(stored: &Value) -> String {
         .iter()
         .map(|part| fmt_label(part.trim()))
         .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        // r4 B2.5: same " · " separator as the session cards.
-        .join(" · ")
+        .collect()
+}
+
+/// Transcode reasons as a sentence fragment, whether the provider sent a list
+/// or one comma-separated string. Empty when the stream is not transcoding.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn transcode_reasons(stored: &Value) -> String {
+    transcode_reason_list(stored).join(" · ")
 }
 
 /// Returns `true` only for codec and container pipeline detail keys whose
@@ -625,6 +675,7 @@ pub(super) fn drawer_value_pipeline_parts<'a>(
 /// One drawer fact, ready to render.
 pub(super) struct DrawerFact {
     pub(super) label: String,
+    pub(super) aria_label: Option<String>,
     pub(super) parts: Vec<String>,
     pub(super) precise: Option<String>,
     pub(super) is_pipeline: bool,
@@ -633,11 +684,12 @@ pub(super) struct DrawerFact {
 
 /// Builds the drawer facts for `keys`, skipping fields with nothing recorded.
 /// An ended session's `state` reads "Ended" whatever the last poll said.
-pub(super) fn drawer_facts(
+pub(super) fn drawer_facts_for_group(
     context: crate::state::AppContext,
     row: &Value,
     keys: &[&str],
     ended: bool,
+    group_title: Option<&str>,
 ) -> Vec<DrawerFact> {
     keys.iter()
         .filter_map(|&key| {
@@ -656,8 +708,10 @@ pub(super) fn drawer_facts(
                 let stored = detail_tooltip_raw(row, key);
                 (!stored.is_empty() && stored != shown).then_some(stored)
             };
+            let (label, aria_label) = drawer_fact_labels(context, row, key, group_title);
             Some(DrawerFact {
-                label: detail_label_for_row(context, row, key),
+                label,
+                aria_label,
                 parts,
                 precise,
                 is_pipeline: is_pipeline_detail_key(key),
@@ -665,6 +719,15 @@ pub(super) fn drawer_facts(
             })
         })
         .collect()
+}
+
+pub(super) fn drawer_facts(
+    context: crate::state::AppContext,
+    row: &Value,
+    keys: &[&str],
+    ended: bool,
+) -> Vec<DrawerFact> {
+    drawer_facts_for_group(context, row, keys, ended, None)
 }
 
 /// Renders drawer facts as `.af-v2-facts` cells. A lone last cell in an odd
@@ -711,7 +774,7 @@ pub(super) fn render_drawer_facts(facts: Vec<DrawerFact>) -> AnyView {
             };
             view! {
                 <div class=cell_cls>
-                    <dt>{fact.label}</dt>
+                    <dt aria-label=fact.aria_label>{fact.label}</dt>
                     <dd class=dd_cls title=fact.precise>
                         {value}
                     </dd>
@@ -1185,7 +1248,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
                                 let ended = is_ended();
                                 active_row.with(|row| {
                                     let has_video = row_has_video(row);
-                                    let reasons = transcode_reasons(&row["transcodeReasons"]);
+                                    let reasons = transcode_reason_list(&row["transcodeReasons"]);
                                     let play_method = text(row, "playMethod");
                                     let reasons_tone =
                                         session_conversion_callout_tone(&play_method);
@@ -1198,11 +1261,17 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
                                                 default_keys,
                                                 has_video,
                                             );
-                                            let facts = drawer_facts(context, row, &keys, ended);
+                                            let facts = drawer_facts_for_group(
+                                                context,
+                                                row,
+                                                &keys,
+                                                ended,
+                                                Some(group_title),
+                                            );
                                             let show_reasons =
                                                 group_title == "Transcode" && !reasons.is_empty();
                                             (!facts.is_empty() || show_reasons).then(|| {
-                                                let reasons_line = reasons.clone();
+                                                let reasons_tokens = reasons.clone();
                                                 view! {
                                                     <section class="af-drawer-group min-w-0">
                                                         <h4 class="af-drawer-group-title">
@@ -1219,8 +1288,17 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
                                                                         <Icon name=IconName::Cpu class="af-st-tc-icon" />
                                                                         <span>{tt(context, "Transcode reasons")}</span>
                                                                     </dt>
-                                                                    <dd class="break-words af-st-tc-reasons">
-                                                                        {reasons_line}
+                                                                    <dd class="af-fact-dd break-words af-st-tc-reasons">
+                                                                        <div class="af-fact-line">
+                                                                            {reasons_tokens
+                                                                                .into_iter()
+                                                                                .map(|reason| view! {
+                                                                                    <span class="af-fact-token af-fact-token-wrap">
+                                                                                        {reason}
+                                                                                    </span>
+                                                                                })
+                                                                                .collect_view()}
+                                                                        </div>
                                                                     </dd>
                                                                 </div>
                                                             })}

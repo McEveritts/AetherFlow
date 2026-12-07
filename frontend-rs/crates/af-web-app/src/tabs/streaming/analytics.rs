@@ -1,7 +1,6 @@
 //! Worker rollups and charts for observed and imported history.
 use super::common::*;
 use super::history::HistoryQuery;
-use super::live::avatar_initial;
 use super::types::*;
 use crate::state::{app, use_api_when, worker_pool, PeerArea};
 use crate::tabs::l10n::{fmt_label, tt, tt_with};
@@ -133,21 +132,14 @@ mod cohort_tests {
     }
 }
 
-/// Two-letter monogram for a top title's tiny poster tile. Takes the raw title (empty when
-/// the record has none) so an untitled row shows the "·" fallback rather than the first
-/// letter of the translated "Unknown". Each initial is a whole grapheme cluster
-/// (`avatar_initial`, built on the shared `first_grapheme`), so combining marks survive.
-pub(super) fn title_monogram(title: &str) -> String {
-    let letters: String = title
-        .split_whitespace()
-        .filter(|word| word.chars().any(char::is_alphanumeric))
-        .take(2)
-        .map(avatar_initial)
-        .collect();
-    if letters.is_empty() {
-        "·".to_string()
+/// Icon for a top title's tiny poster tile (replaces tiny illegible initials).
+pub(super) fn top_title_icon(title: &StreamingTitleStat) -> IconName {
+    if !title.series_name.trim().is_empty() {
+        IconName::Tv
+    } else if title.item_type.trim().eq_ignore_ascii_case("audio") {
+        IconName::Music
     } else {
-        letters
+        IconName::Film
     }
 }
 
@@ -506,10 +498,7 @@ pub(super) fn HistoryAnalytics(
                 <div class="af-st-section-title-wrap">
                     <h2>{move || tt(context, "History analytics")}</h2>
                     <span class="af-v2-meta">
-                        {move || tt(
-                            context,
-                            "Worker-accelerated analytics · complete filtered snapshot",
-                        )}
+                        {move || tt(context, "Complete filtered snapshot")}
                     </span>
                 </div>
                 <div class="af-v2-tools">
@@ -1298,9 +1287,14 @@ pub(super) fn DashboardDistributions(
                                                         aria-hidden="true"
                                                     ></span>
                                                     <span>
-                                                        {format!("{}: ", tt(context, label))}
+                                                        {format!("{} ", tt(context, label))}
                                                         <b class="tabular-nums">{count_fmt}</b>
-                                                        {format!(" ({pct_fmt}%)")}
+                                                        <span class="af-v2-sep" aria-hidden="true">
+                                                            "·"
+                                                        </span>
+                                                        <span class="tabular-nums">
+                                                            {format!("{pct_fmt}%")}
+                                                        </span>
                                                     </span>
                                                 </span>
                                             }
@@ -1548,10 +1542,7 @@ pub(super) fn DashboardDistributions(
                                                     .map(|(idx, t)| {
                                                         let unknown = tt(context, "Unknown");
                                                         let (title_text, format_tokens) = format_top_title_tokens(t, &unknown);
-                                                        let mono = title_monogram(&format_top_title_label(
-                                                            &t.series_name,
-                                                            &t.item_name,
-                                                        ));
+                                                        let thumb_icon = top_title_icon(t);
                                                         let plays_count = format_library_count(
                                                             t.total_plays.max(0) as u64,
                                                             &locale,
@@ -1572,7 +1563,10 @@ pub(super) fn DashboardDistributions(
                                                                         class="af-st-rank-mini"
                                                                         aria-hidden="true"
                                                                     >
-                                                                        {mono}
+                                                                        <Icon
+                                                                            name=thumb_icon
+                                                                            class="af-st-rank-mini-icon"
+                                                                        />
                                                                     </span>
                                                                     <span class="af-st-rank-title-wrap min-w-0">
                                                                         <span class="af-st-rank-name">
@@ -1743,7 +1737,7 @@ mod distribution_bar_tests {
         format_top_title_label, format_top_title_tokens, granularity_label_key,
         history_analytics_totals, hw_accel_breakdown_label, imported_estimates_memo,
         imported_provenance_label, meta_separator_tokens, playback_method_meta_tokens,
-        prepare_breakdown_rows, stream_type_bar_segments, title_monogram,
+        prepare_breakdown_rows, stream_type_bar_segments, top_title_icon,
         transcode_acceleration_total, video_codec_breakdown_subtitle_total, BreakdownNormalizer,
         DistributionMemos, GRANULARITY_DAILY_KEY,
     };
@@ -1753,6 +1747,7 @@ mod distribution_bar_tests {
         DashboardAnalytics, HistoryEstimate, PlaybackSession, StreamingTitleStat,
     };
     use af_web_core::charts::Point;
+    use af_web_ui::IconName;
     use leptos::prelude::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1816,18 +1811,30 @@ mod distribution_bar_tests {
 
     #[test]
     fn rank_identity_locale_formatting_and_history_totals_helpers_handle_edge_cases() {
-        assert_eq!(title_monogram("Interstellar Horizon"), "IH");
-        assert_eq!(title_monogram("Arrival"), "A");
-        assert_eq!(title_monogram("ßeta Film"), "ßF");
-        assert_eq!(title_monogram("  "), "·");
-        // A3.5: an untitled record passes the raw (empty) title, not the translated
-        // "Unknown", so the tile keeps its "·" fallback.
-        assert_eq!(title_monogram(""), "·");
-        assert_eq!(title_monogram(&format_top_title_label("", "")), "·");
-        assert_eq!(title_monogram("— ·"), "·");
-        // Initials are whole grapheme clusters: a decomposed "É" keeps its combining acute.
-        assert_eq!(title_monogram("E\u{301}clair Noir"), "E\u{301}N");
-        assert_eq!(title_monogram("\"Quoted\" (2024)"), "Q2");
+        assert_eq!(
+            top_title_icon(&StreamingTitleStat {
+                series_name: "Deep Relay".into(),
+                item_name: "Pilot".into(),
+                ..Default::default()
+            }),
+            IconName::Tv
+        );
+        assert_eq!(
+            top_title_icon(&StreamingTitleStat {
+                item_type: "Audio".into(),
+                item_name: "Nocturne".into(),
+                ..Default::default()
+            }),
+            IconName::Music
+        );
+        assert_eq!(
+            top_title_icon(&StreamingTitleStat {
+                item_type: "Movie".into(),
+                item_name: "Interstellar Horizon".into(),
+                ..Default::default()
+            }),
+            IconName::Film
+        );
 
         // A3.3: known granularity tokens map to catalog keys; unknown ones fall back.
         assert_eq!(granularity_label_key("day"), Some(GRANULARITY_DAILY_KEY));

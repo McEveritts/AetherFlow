@@ -65,9 +65,66 @@ pub fn format_timestamp(raw: &str, locale: &str) -> Option<String> {
     parse_utc_timestamp_str_ms(raw).map(|ms| format_timestamp_ms(ms, locale))
 }
 
+/// Like [`format_timestamp`], omitting today's date (`6:26 PM` for stamps on
+/// the viewer's current local calendar day; `Nov 28, 6:26 PM` or
+/// `Jul 31, 2025, 6:38 PM` for other days).
+pub fn format_timestamp_smart(raw: &str, locale: &str) -> Option<String> {
+    if !looks_like_timestamp(raw) {
+        return None;
+    }
+    parse_utc_timestamp_str_ms(raw).map(|ms| format_timestamp_smart_ms(ms, locale))
+}
+
 /// [`format_timestamp`] for a Unix time in milliseconds.
 pub fn format_timestamp_ms(timestamp_ms: f64, locale: &str) -> String {
     format_ms(timestamp_ms, locale, true)
+}
+
+/// [`format_timestamp_smart`] for a Unix time in milliseconds against the
+/// viewer's current local clock.
+pub fn format_timestamp_smart_ms(timestamp_ms: f64, locale: &str) -> String {
+    format_timestamp_smart_relative_ms(timestamp_ms, current_unix_ms(), locale)
+}
+
+/// Formats `timestamp_ms` as time-only when it falls on `now_ms`'s calendar
+/// day in the viewer's time zone (UTC off the browser), and as a full
+/// [`format_timestamp_ms`] otherwise.
+pub fn format_timestamp_smart_relative_ms(timestamp_ms: f64, now_ms: f64, locale: &str) -> String {
+    if !timestamp_ms.is_finite() {
+        return EMPTY_VALUE.into();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp_ms));
+        let now = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(now_ms));
+        let same_day = now_ms.is_finite()
+            && date.get_full_year() == now.get_full_year()
+            && date.get_month() == now.get_month()
+            && date.get_date() == now.get_date();
+        let part = if same_day {
+            StampPart::Time
+        } else {
+            StampPart::Whole
+        };
+        if let Some(text) = localized_stamp(&date, locale, part) {
+            return text;
+        }
+    }
+    let _ = locale;
+    match (
+        utc_components_from_ms(timestamp_ms),
+        utc_components_from_ms(now_ms),
+    ) {
+        (Some((year, month, day, hour, minute, _)), Some((now_year, now_month, now_day, ..)))
+            if (year, month, day) == (now_year, now_month, now_day) =>
+        {
+            format!("{hour:02}:{minute:02} UTC")
+        }
+        (Some((year, month, day, hour, minute, _)), _) => {
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+        }
+        (None, _) => EMPTY_VALUE.into(),
+    }
 }
 
 /// [`format_timestamp_ms`] without the time of day: `Nov 28` in the current year,
@@ -123,16 +180,23 @@ pub fn local_year_ms(timestamp_ms: f64) -> Option<i64> {
     utc_components_from_ms(timestamp_ms).map(|(year, ..)| year)
 }
 
+fn current_unix_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as f64)
+            .unwrap_or(f64::NAN)
+    }
+}
+
 /// The viewer's current calendar year ([`local_year_ms`] of now).
 pub fn current_local_year() -> Option<i64> {
-    #[cfg(target_arch = "wasm32")]
-    let now_ms = js_sys::Date::now();
-    #[cfg(not(target_arch = "wasm32"))]
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as f64)
-        .unwrap_or(f64::NAN);
-    local_year_ms(now_ms)
+    local_year_ms(current_unix_ms())
 }
 
 /// Which fields a localised stamp shows: the date and the time, or one of them.
@@ -548,5 +612,30 @@ mod tests {
         assert!(current_local_year().is_some_and(|year| year >= 2026));
         // The shared full form is unchanged by the new helpers.
         assert_eq!(format_timestamp_ms(ms, "en"), "2025-12-28 22:47 UTC");
+    }
+
+    #[test]
+    fn smart_timestamps_omit_same_day_date_and_keep_other_days() {
+        let now_ms = parse_utc_timestamp_str_ms("2026-12-04T18:30:00Z").expect("parses");
+        let same_day = parse_utc_timestamp_str_ms("2026-12-04T15:25:00Z").expect("parses");
+        let prior_day = parse_utc_timestamp_str_ms("2026-12-03T15:25:00Z").expect("parses");
+        let prior_year = parse_utc_timestamp_str_ms("2025-12-04T15:25:00Z").expect("parses");
+        assert_eq!(
+            format_timestamp_smart_relative_ms(same_day, now_ms, "en"),
+            "15:25 UTC"
+        );
+        assert_eq!(
+            format_timestamp_smart_relative_ms(prior_day, now_ms, "en"),
+            "2026-12-03 15:25 UTC"
+        );
+        assert_eq!(
+            format_timestamp_smart_relative_ms(prior_year, now_ms, "en"),
+            "2025-12-04 15:25 UTC"
+        );
+        assert_eq!(
+            format_timestamp_smart_relative_ms(f64::NAN, now_ms, "en"),
+            EMPTY_VALUE
+        );
+        assert_eq!(format_timestamp_smart("not-a-timestamp", "en"), None);
     }
 }

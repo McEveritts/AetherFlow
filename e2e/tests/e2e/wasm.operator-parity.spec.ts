@@ -1331,7 +1331,7 @@ test.describe('WASM operator parity workflows', () => {
     await page.goto('/?tab=streaming');
     await expect(page.getByText('Distribution & trends')).toBeVisible();
     const methodRegion = page.getByRole('region', { name: 'Playback method breakdown' });
-    await expect(methodRegion).toContainText('Direct play: 7 (58.3%)');
+    await expect(methodRegion).toContainText(/Direct play\s+7\s*·\s*58\.3%/);
     await expect(methodRegion.getByRole('img', { name: 'Playback method breakdown' })).toBeVisible();
     const formatRegion = page.getByRole('region', { name: 'Media format distribution' });
     await expect(formatRegion).toContainText('Movie');
@@ -1349,7 +1349,7 @@ test.describe('WASM operator parity workflows', () => {
     await mediaFilter.selectOption('Movie');
 
     await expect.poll(() => dashboardUrls.some(s => s.includes('playMethod=Transcode') && s.includes('mediaType=Movie'))).toBe(true);
-    await expect(methodRegion).toContainText('Transcode: 4 (100.0%)');
+    await expect(methodRegion).toContainText(/Transcode\s+4\s*·\s*100\.0%/);
     await expect(page.getByRole('region', { name: 'Resolution distribution' })).toContainText('1080p FHD');
     await expect(page.getByRole('region', { name: 'Source video codec' })).toContainText('H.264');
     await expect(page.getByRole('region', { name: 'Top watchers' })).toContainText('bob');
@@ -1544,12 +1544,14 @@ test.describe('WASM operator parity workflows', () => {
     await expect(audioCard).toContainText('Audio transcode');
     await expect(audioCard).not.toContainText('HW · AUDIO-ONLY');
 
-    // Contract 13 + FS4/NC3-3 + FC3-N2 + FR4-N4: older-peer Plex literal "HW" renders "HW" (never "HW · HW"),
-    // speed multiplier uses "Encode 4.2×", and media context uses ::before separator tokens rather than literal " · ".
+    // Contract 13 + FS4/NC3-3 + FC3-N2 + FR4-N4: older-peer Plex literal "HW" renders "Hardware transcode"
+    // without repeating a redundant "HW" token; speed multiplier uses "Encode 4.2×", and media context
+    // uses ::before separator tokens rather than literal " · ".
     const plexCard = cards.filter({ hasText: 'The Silent Meridian' });
     await expect(plexCard.getByTestId('session-user')).toHaveText('sam.operator@atlas.example.com');
     await expect(plexCard.getByTestId('session-state')).toHaveText('Playing');
-    await expect(plexCard.locator('.af-fact-token').filter({ hasText: /^HW$/ })).toHaveCount(1);
+    await expect(plexCard.locator('.af-fact-token').filter({ hasText: /^Hardware transcode$/ })).toHaveCount(1);
+    await expect(plexCard.locator('.af-fact-token').filter({ hasText: /^HW$/ })).toHaveCount(0);
     await expect(plexCard).not.toContainText('HW · HW');
     await expect(plexCard).not.toContainText('HWHW');
     await expect(plexCard.locator('[title="Transcode speed"]')).toHaveText('Encode 4.2×');
@@ -1704,10 +1706,12 @@ test.describe('WASM operator parity workflows', () => {
       /^Viewer$/, /^Client$/, /^Device$/, /^Network$/, /^Position$/, /^Started$/,
     ]);
     await expect(sessionGroup.locator('dl dt').filter({ hasText: /^Started at$/ })).toHaveCount(0);
-    // R4 B2.5: transcode reasons join with " · ", as on the session cards.
-    await expect(dialog.locator('.af-st-tc-reasons')).toHaveText(
-      /^Audio codec not supported · Container bitrate exceeds limit$/i,
-    );
+    // R4 B2.5 + issue #20: transcode reasons use `.af-fact-line` / `.af-fact-token` with CSS `::before` middot.
+    await expect(dialog.locator('.af-st-tc-reasons .af-fact-token')).toHaveText([
+      'Audio codec not supported',
+      'Container bitrate exceeds limit',
+    ]);
+    await expect(dialog.locator('.af-st-tc-reasons')).not.toContainText('·');
 
     // Contract 12 drawer display & Contract 14 (r5 D14): the admin's composite Device fact carries the
     // hardware ID ("Pixel 9 Pro · px9-jordan"), visible outside the collapsed metadata. There is no

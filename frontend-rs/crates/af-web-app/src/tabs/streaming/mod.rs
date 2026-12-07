@@ -3,7 +3,7 @@ use self::common::*;
 use self::types::*;
 use crate::state::{app, use_api_when, PeerArea};
 use crate::tabs::contracts;
-use crate::tabs::l10n::{fmt_time, tt, tt_with, TabPanel, TabsBar};
+use crate::tabs::l10n::{fmt_time_smart, tt, tt_with, TabPanel, TabsBar};
 use af_web_ui::{Icon, IconName, SkeletonBox};
 use gloo_events::EventListener;
 use leptos::prelude::*;
@@ -238,7 +238,7 @@ pub fn StreamingTab() -> impl IntoView {
                         }
                         let raw =
                             decoded_dashboard.with(|d| resolved_updated_at(d).map(str::to_owned))?;
-                        let updated = fmt_time(context, &raw);
+                        let updated = fmt_time_smart(context, &raw);
                         Some(view! {
                             <span class="af-st-live-note">
                                 <span class="af-v2-dot" aria-hidden="true"></span>

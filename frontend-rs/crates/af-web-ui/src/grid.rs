@@ -195,6 +195,7 @@ pub struct GridColumn {
     pub align_end: bool,
     pub sort_key: Option<String>,
     pub title_key: Option<String>,
+    pub display_key: Option<String>,
 }
 impl GridColumn {
     pub fn new(key: &str, label: &str) -> Self {
@@ -225,6 +226,7 @@ impl GridColumn {
             align_end: false,
             sort_key: None,
             title_key: None,
+            display_key: None,
         }
     }
     pub fn numeric(key: &str, label: &str) -> Self {
@@ -403,6 +405,14 @@ impl GridColumn {
     pub fn title_by(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
         self.title_key = (!key.is_empty()).then_some(key);
+        self
+    }
+    /// Reads the cell's displayed text from another row field while keeping
+    /// `self.key` for sorting, raw attributes (`data-grid-raw`), and search
+    /// indexing (e.g. showing a translated enum label while keeping raw enum CSS hooks).
+    pub fn display_by(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.display_key = (!key.is_empty()).then_some(key);
         self
     }
 }
@@ -1120,6 +1130,13 @@ pub fn column_width_percentages(columns: &[GridColumn]) -> Vec<f64> {
 /// What a cell shows. The stored value stays available through [`cell_text`]
 /// for search, sorting and the full-value tooltip.
 pub fn cell_display(row: &Value, column: &GridColumn, locale: &str) -> String {
+    if let Some(display_key) = column.display_key.as_deref() {
+        if let Some(Value::String(text)) = row.get(display_key) {
+            if !text.is_empty() {
+                return text.clone();
+            }
+        }
+    }
     match (column.format, row.get(&column.key)) {
         (_, Some(Value::Null) | None) => String::new(),
         (GridFormat::Bytes, Some(value)) => match value.as_f64() {
@@ -1948,14 +1965,40 @@ mod tests {
                 .columns(vec![col.clone(), status_col.clone()])
                 .rows(vec![row.clone()])
                 .label("Tailscale mesh peers")
+                .search_placeholder("Filter this page")
                 .build();
             assert!(!v1_props.v2);
             assert!(v1_props.searchable);
             assert!(v1_props.count_label.is_none());
-            assert!(v1_props.search_placeholder.is_none());
+            assert_eq!(
+                v1_props.search_placeholder.map(|s| s.get_untracked()),
+                Some("Filter this page".to_string())
+            );
             assert!(v1_props.show_kbd_footer);
             assert!(v1_props.kbd_hint.is_none());
             assert!(v1_props.row_key.is_none());
+
+            let method_col =
+                GridColumn::label("playMethod", "Play method").display_by("_playMethodDisplay");
+            let method_row = serde_json::json!({
+                "playMethod": "DirectPlay",
+                "_playMethodDisplay": "Direkte Wiedergabe"
+            });
+            assert_eq!(
+                cell_display(&method_row, &method_col, "de"),
+                "Direkte Wiedergabe"
+            );
+            assert_eq!(cell_text(&method_row, "playMethod"), "DirectPlay");
+            assert_eq!(
+                cell_raw_attr(&cell_text(&method_row, "playMethod"), &method_col).as_deref(),
+                Some("DirectPlay")
+            );
+            let method_search = grid_search_text(&method_row, &[method_col], "de");
+            assert!(
+                method_search.contains("Direkte Wiedergabe"),
+                "{method_search}"
+            );
+            assert!(method_search.contains("DirectPlay"), "{method_search}");
 
             let v2_props = DataGridProps::builder()
                 .columns(vec![col, status_col])
@@ -3065,13 +3108,14 @@ pub fn DataGrid(
         }
     };
 
+    let search_ph = Signal::derive(move || {
+        search_placeholder
+            .map(|p| p.get())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Grid.filterRows".to_string())
+    });
+
     if v2 {
-        let search_ph = Signal::derive(move || {
-            search_placeholder
-                .map(|p| p.get())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Grid.filterRows".to_string())
-        });
         let row_index_by_key = Memo::new(move |_| {
             keys.with(|keys| {
                 keys.iter()
@@ -3317,7 +3361,7 @@ pub fn DataGrid(
     view! {
         <div class="min-w-0 max-w-full space-y-3">
             <Show when=move || searchable && has_rows.get()>
-                <SearchInput value=query placeholder="Grid.filterRows"/>
+                <SearchInput value=query placeholder=search_ph/>
             </Show>
             <div
                 node_ref=viewport

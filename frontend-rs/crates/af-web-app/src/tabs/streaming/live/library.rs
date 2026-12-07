@@ -534,7 +534,7 @@ pub(super) fn ScheduledTaskRow(
                         let ended = if last_end.is_empty() {
                             String::new()
                         } else {
-                            fmt_time(context, &last_end)
+                            fmt_time_smart(context, &last_end)
                         };
                         meta_tokens
                             .push(task_status_meta_token(&tt(context, &status_label_key), &ended));

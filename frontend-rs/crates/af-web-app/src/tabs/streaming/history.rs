@@ -124,14 +124,119 @@ fn action_scope_parts(label: &str) -> (String, Option<String>) {
     }
 }
 
-/// r8 R4.4 [P7-2, F6]: the label as one span, the scope in `span.af-st-btn-scope`, which
-/// input.css hides visually under 640px. The text, so the accessible name, is unchanged.
+/// Maps a raw `itemType` enum value onto the existing localized catalog label.
+pub(super) fn localize_history_item_type(locale: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let key = match trimmed.to_ascii_lowercase().as_str() {
+        "movie" | "movies" => Some("Movie"),
+        "episode" | "episodes" => Some("Episode"),
+        "audio" | "track" => Some("Audio"),
+        "video" => Some("Video"),
+        "series" => Some("Series"),
+        "unknown" => Some("Unknown"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        return af_web_core::i18n::translate(locale, key);
+    }
+    let translated = af_web_core::i18n::translate(locale, trimmed);
+    if translated == trimmed {
+        af_web_core::format::humanize_identifier(trimmed)
+    } else {
+        translated
+    }
+}
+
+/// Maps a raw `playMethod` enum value onto the existing localized catalog label
+/// while keeping the raw enum in `playMethod` for `data-grid-raw` chip tones.
+pub(super) fn localize_history_play_method(locale: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let key = match super::live::play_method_token(trimmed) {
+        "direct-play" => Some("Direct Play"),
+        "direct-stream" => Some("Direct Stream"),
+        "transcode" => Some("Transcode"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        return af_web_core::i18n::translate(locale, key);
+    }
+    let translated = af_web_core::i18n::translate(locale, trimmed);
+    if translated == trimmed {
+        af_web_core::format::humanize_identifier(trimmed)
+    } else {
+        translated
+    }
+}
+
+const DISPLAY_ITEM_TYPE_KEY: &str = "_itemTypeDisplay";
+const DISPLAY_PLAY_METHOD_KEY: &str = "_playMethodDisplay";
+
+fn localize_history_grid_rows(rows: Vec<Value>, locale: &str) -> Vec<Value> {
+    rows.into_iter()
+        .map(|mut row| {
+            if let Some(obj) = row.as_object_mut() {
+                let raw_type = obj
+                    .get("itemType")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let type_display = localize_history_item_type(locale, raw_type);
+                let raw_method = obj
+                    .get("playMethod")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let method_display = localize_history_play_method(locale, raw_method);
+                if !type_display.is_empty() {
+                    obj.insert(DISPLAY_ITEM_TYPE_KEY.into(), Value::String(type_display));
+                }
+                if !method_display.is_empty() {
+                    obj.insert(
+                        DISPLAY_PLAY_METHOD_KEY.into(),
+                        Value::String(method_display),
+                    );
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+fn strip_synthetic_display_fields(mut row: Value) -> Value {
+    if let Some(obj) = row.as_object_mut() {
+        obj.remove(DISPLAY_ITEM_TYPE_KEY);
+        obj.remove(DISPLAY_PLAY_METHOD_KEY);
+    }
+    row
+}
+
+/// The label as one span, the scope in `span.af-st-btn-scope` (with the
+/// `" · "` separator in `span.af-st-btn-scope-sep` so phones can hide only the
+/// separator and stack the scope as a second line while keeping the full
+/// accessible name intact).
 fn action_label(label: String) -> impl IntoView {
     let (action, scope) = action_scope_parts(&label);
     view! {
         <span>
             {action}
-            {scope.map(|scope| view! { <span class="af-st-btn-scope">{scope}</span> })}
+            {scope.map(|scope| {
+                if let Some(rest) = scope.strip_prefix(" · ") {
+                    let rest = rest.to_owned();
+                    view! {
+                        <span class="af-st-btn-scope">
+                            <span class="af-st-btn-scope-sep">{" · "}</span>
+                            <span class="af-st-btn-scope-text">{rest}</span>
+                        </span>
+                    }
+                    .into_any()
+                } else {
+                    view! { <span class="af-st-btn-scope">{scope}</span> }.into_any()
+                }
+            })}
         </span>
     }
 }
@@ -483,6 +588,13 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
             .filter_map(|record| serde_json::to_value(record).ok())
             .collect::<Vec<_>>()
     });
+    let grid_rows = Signal::derive(move || {
+        let locale = crate::tabs::l10n::locale(context);
+        localize_history_grid_rows(rows.get(), &locale)
+    });
+    let inspect_row = Callback::new(move |row: Value| {
+        on_inspect.run(strip_synthetic_display_fields(row));
+    });
     let revision = RwSignal::new(context.history_revision.get_untracked());
     Effect::new(move |_| {
         let next = context.history_revision.get();
@@ -797,7 +909,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                             <p class="af-v2-hint af-st-advanced-note">
                                 {move || tt(
                                     context,
-                                    "Archive filters apply after leaving the field. Page search runs in a worker. History pagination and analytics stay on the same snapshot; live polling does not replace it.",
+                                    "Pagination and analytics stay on the active snapshot until you start a new one.",
                                 )}
                             </p>
                             <div class="af-st-advanced-grid">
@@ -891,7 +1003,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                     <p class="af-v2-hint af-st-history-note">
                         {move || tt(
                             context,
-                            "Archive filters apply after leaving the field. Page search runs in a worker. History pagination and analytics stay on the same snapshot; live polling does not replace it.",
+                            "Archive filters apply after leaving the field.",
                         )}
                     </p>
                 </div>
@@ -973,7 +1085,10 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                         {move || tt(context, "Loading history snapshot…")}
                     </p>
                 </Show>
-                <div class="af-v2-panel af-st-history-table-panel">
+                <div
+                    class="af-v2-panel af-st-history-table-panel"
+                    data-overflows=move || (rows.with(Vec::len) > 10).to_string()
+                >
                     // Column widths have ONE source: the px widths and the
                     // container-query column tiers on `col[data-grid-col]` in
                     // input.css ("Streaming v2: history & administration (B4)",
@@ -981,23 +1096,26 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                     // width hint; a `.narrow()`/`.medium()`/`.wide()` here would
                     // have no effect.
                     <DataGrid
-                        rows
+                        rows=grid_rows
                         columns=vec![
                             GridColumn::new("startedAt", "Started (UTC)"),
                             GridColumn::new("itemName", "Media title"),
                             GridColumn::new("seriesName", "Series"),
                             GridColumn::new("userName", "Viewer"),
                             GridColumn::label("provider", "Provider"),
-                            GridColumn::new("itemType", "Media type"),
+                            GridColumn::new("itemType", "Media type")
+                                .display_by(DISPLAY_ITEM_TYPE_KEY),
                             // r8 R4.2 [FC7-2]: the header has its own short key; the filter
                             // label and the KPI keep "Play method".
-                            GridColumn::label("playMethod", "Streaming.playMethodColumn"),
+                            GridColumn::label("playMethod", "Streaming.playMethodColumn")
+                                .display_by(DISPLAY_PLAY_METHOD_KEY),
                             GridColumn::duration("watchedSecs", "Watched seconds"),
                             GridColumn::label("provenance", "Evidence"),
                             GridColumn::label("policyStatus", "Policy"),
                         ]
                         label="Canonical playback history; worker-backed page search"
-                        on_select=on_inspect
+                        search_placeholder="Filter this page"
+                        on_select=inspect_row
                     />
                     <div class="af-st-table-foot">
                         <div class="af-st-table-foot-meta">
@@ -1450,5 +1568,41 @@ mod tests {
             let (action, scope) = action_scope_parts(label);
             assert_eq!(format!("{action}{}", scope.unwrap_or_default()), label);
         }
+    }
+
+    #[test]
+    fn history_enums_localize_while_preserving_raw_fields_for_drawer_and_chips() {
+        for (locale, expected_movie, expected_direct_play, expected_transcode) in [
+            ("en", "Movie", "Direct play", "Transcode"),
+            ("de", "Film", "Direkte Wiedergabe", "Transkodieren"),
+            ("dk", "Film", "Direkte afspilning", "Omkode"),
+            ("es", "Película", "Reproducción directa", "Transcodificar"),
+            ("fr", "Film", "Lecture directe", "Transcoder"),
+            ("zh", "电影", "直接播放", "转码"),
+        ] {
+            assert_eq!(localize_history_item_type(locale, "Movie"), expected_movie);
+            assert_eq!(
+                localize_history_play_method(locale, "DirectPlay"),
+                expected_direct_play
+            );
+            assert_eq!(
+                localize_history_play_method(locale, "Transcode"),
+                expected_transcode
+            );
+        }
+
+        let raw = json!({
+            "id": 7,
+            "itemType": "Movie",
+            "playMethod": "DirectPlay"
+        });
+        let localized = localize_history_grid_rows(vec![raw.clone()], "de");
+        assert_eq!(localized[0]["itemType"], "Movie");
+        assert_eq!(localized[0][DISPLAY_ITEM_TYPE_KEY], "Film");
+        assert_eq!(localized[0]["playMethod"], "DirectPlay");
+        assert_eq!(localized[0][DISPLAY_PLAY_METHOD_KEY], "Direkte Wiedergabe");
+
+        let restored = strip_synthetic_display_fields(localized[0].clone());
+        assert_eq!(restored, raw);
     }
 }

@@ -2543,7 +2543,8 @@ impl StreamingRenderClasses {
     }
 
     fn can_render(&self, class: &str) -> bool {
-        is_streaming_class(class)
+        !class.starts_with("af-")
+            || is_streaming_class(class)
             || self.tokens.contains(class)
             || self
                 .prefixes
@@ -3044,7 +3045,7 @@ fn streaming_scope_guard_reports_unscoped_rules() {
     let ok = fixture(good.0, good.1, good.2, good.3, good.4);
     assert!(ok.is_empty(), "scoped fixture must pass: {ok:#?}");
 
-    let cases: [(&str, ScopeFixtureParts, &str); 9] = [
+    let cases: [(&str, ScopeFixtureParts, &str); 11] = [
         (
             "an :is() arm without a Streaming class",
             (good.0, good.1, "html[data-touch-mode=\"true\"] [data-ui=\"v2\"] :is(\n  .af-details-link,\n  .af-st-issue-btn\n) { min-height: 44px; }", good.3, good.4),
@@ -3088,6 +3089,16 @@ fn streaming_scope_guard_reports_unscoped_rules() {
         (
             "a FlowAI page selector that names no FlowAI class",
             (good.0, good.1, good.2, r#"[data-ui="v2"] .af-v2-facts { color: red; }"#, good.4),
+            "[streaming-exclusion] frontend-rs/styles/input.css:5 ",
+        ),
+        (
+            "a non-af utility class selector without a Streaming exclusion",
+            (good.0, good.1, good.2, r#"[data-ui="v2"] .text-slate-300 { color: red; }"#, good.4),
+            "[streaming-exclusion] frontend-rs/styles/input.css:5 ",
+        ),
+        (
+            "a non-af layout utility ancestor gating an .af-btn without a Streaming exclusion",
+            (good.0, good.1, good.2, r#"[data-ui="v2"] .flex > .af-btn { color: red; }"#, good.4),
             "[streaming-exclusion] frontend-rs/styles/input.css:5 ",
         ),
     ];
@@ -5447,6 +5458,72 @@ fn confirm_dialog_cancel_uses_the_shared_ghost_skin() {
         assert!(caught.iter().any(|v| v.contains(tag)), "{tag}: {caught:?}");
     }
     assert_eq!(caught.len(), 3, "{caught:?}");
+}
+
+/// Streaming's `.af-btn[data-variant="ghost"]` skin carries `:where(:not(.af-actions-end > *))` so
+/// the shared `ConfirmDialog` Cancel button keeps its approved Streaming v2 `.af-btn` styling.
+fn streaming_confirm_cancel_exemption_violations(raw_css: &str) -> Vec<String> {
+    let (block, block_start) =
+        css_marker_block(raw_css, STREAMING_SHARED_BLOCK.0, STREAMING_SHARED_BLOCK.1);
+    let stripped = strip_css_comments(block);
+    let mut violations = Vec::new();
+    let mut found_exempted_rule = false;
+    for rule in parse_css_rules(&stripped) {
+        if rule.nested {
+            continue;
+        }
+        for (sel, &rel_line) in split_top_level_commas(&rule.selector)
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .zip(&rule.selector_lines)
+        {
+            if !sel.contains(r#"data-variant="ghost""#) || !line_has_token_boundary(sel, ".af-btn")
+            {
+                continue;
+            }
+            let line = block_start + rel_line - 1;
+            if sel.contains(":where(:not(.af-actions-end > *))") {
+                found_exempted_rule = true;
+            } else {
+                violations.push(format!(
+                    "[streaming-confirm-cancel-exemption] frontend-rs/styles/input.css:{line} `{sel}` must carry `:where(:not(.af-actions-end > *))` so shared ConfirmDialog Cancel keeps Streaming's approved look"
+                ));
+            }
+        }
+    }
+    if !found_exempted_rule {
+        violations.push(
+            "[streaming-confirm-cancel-exemption-missing] missing `[data-ui=\"v2\"]:where(.af-streaming) .af-btn[data-variant=\"ghost\"]:where(:not(.af-actions-end > *))` in Streaming B1".to_string(),
+        );
+    }
+    violations
+}
+
+#[test]
+fn streaming_confirm_dialog_cancel_keeps_exemption() {
+    let violations = streaming_confirm_cancel_exemption_violations(&read_input_css());
+    assert!(
+        violations.is_empty(),
+        "Streaming ConfirmDialog Cancel exemption violations ({}):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+
+    let without_exemption = format!(
+        "{}\n@layer components {{\n  [data-ui=\"v2\"]:where(.af-streaming) .af-btn[data-variant=\"ghost\"] {{ color: var(--af-fg-secondary); }}\n}}\n{}",
+        STREAMING_SHARED_BLOCK.0, STREAMING_SHARED_BLOCK.1
+    );
+    let caught = streaming_confirm_cancel_exemption_violations(&without_exemption);
+    assert!(
+        caught
+            .iter()
+            .any(|v| v.contains("[streaming-confirm-cancel-exemption]"))
+            && caught
+                .iter()
+                .any(|v| v.contains("[streaming-confirm-cancel-exemption-missing]")),
+        "dropping the ConfirmDialog exemption must fail: {caught:#?}"
+    );
 }
 
 // --- FlowAI guard: generic skins in the shared section never reach FlowAI ---

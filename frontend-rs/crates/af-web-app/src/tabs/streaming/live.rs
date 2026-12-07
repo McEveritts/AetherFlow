@@ -3,7 +3,9 @@ use super::common::*;
 use super::types::*;
 use crate::state::app;
 use crate::tabs::contracts;
-use crate::tabs::l10n::{fmt_label, fmt_time, tt, tt_with, ConfirmDialog, Drawer, Modal};
+use crate::tabs::l10n::{
+    fmt_label, fmt_time, fmt_time_smart, tt, tt_with, ConfirmDialog, Drawer, Modal,
+};
 use af_web_core::api::{api_url, percent_encode_header_component, ApiClient};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -4378,6 +4380,56 @@ mod tests {
             );
             assert_eq!(detail_value(context, &literal, "hwAccel"), hw);
             assert_eq!(hw, "Hardware");
+
+            // Issue #20: grouped drawer facts drop the section prefix ("Video resolution" -> "Resolution")
+            // while keeping the descriptive label in `aria_label` and in "Full playback metadata".
+            context.locale.set("en".into());
+            let video_sample = json!({
+                "sessionId": "s-v",
+                "videoResolution": "1080p FHD",
+                "videoRange": "SDR",
+                "videoCodec": "HEVC",
+                "targetVideoCodec": "H264"
+            });
+            let grouped_video =
+                drawer_facts_for_group(context, &video_sample, DETAIL_GROUPS[1].1, false, Some("Video"));
+            assert_eq!(grouped_video[0].label, "Resolution");
+            assert_eq!(grouped_video[0].aria_label.as_deref(), Some("Video resolution"));
+            assert_eq!(grouped_video[1].label, "Codec");
+            assert_eq!(grouped_video[1].aria_label.as_deref(), Some("Video codec"));
+            let grouped_transcode = drawer_facts_for_group(
+                context,
+                &json!({"sessionId": "s-tc", "playMethod": "Transcode", "hwAccel": "nvenc", "transcodeProgressPct": 50, "transcodeSpeed": 2.5, "transcodeThrottled": true}),
+                DETAIL_GROUPS[3].1,
+                false,
+                Some("Transcode"),
+            );
+            assert_eq!(
+                grouped_transcode.iter().map(|f| f.label.as_str()).collect::<Vec<_>>(),
+                vec!["Engine", "Progress", "Speed", "Throttled"]
+            );
+            assert_eq!(
+                grouped_transcode[0].aria_label.as_deref(),
+                Some("Transcode engine")
+            );
+            let grouped_transcode_fps = drawer_facts_for_group(
+                context,
+                &json!({"sessionId": "s-tc-fps", "provider": "jellyfin", "playMethod": "Transcode", "hwAccel": "nvenc", "transcodeFps": 60}),
+                DETAIL_GROUPS[3].1,
+                false,
+                Some("Transcode"),
+            );
+            assert_eq!(
+                grouped_transcode_fps.iter().map(|f| f.label.as_str()).collect::<Vec<_>>(),
+                vec!["Engine", "FPS"]
+            );
+            assert_eq!(
+                grouped_transcode_fps[1].aria_label.as_deref(),
+                Some("Transcode FPS")
+            );
+            let meta_facts = drawer_facts(context, &video_sample, &["videoCodec", "hwAccel"], false);
+            assert_eq!(meta_facts[0].label, "Video codec");
+            assert_eq!(meta_facts[0].aria_label, None);
         });
     }
 }

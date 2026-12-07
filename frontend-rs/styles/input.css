@@ -15031,6 +15031,51 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-svc-version-dd > .af-release-lin
     color: var(--af-v2-fg-faint);
   }
 
+  /* 2-tier desktop control scale inside Streaming: 28px small / 32px default buttons;
+     32px single-line inputs, selects, and inline select pills. */
+  [data-ui="v2"]:where(.af-streaming) :is(.af-v2-btn, .af-v2-btn-primary) {
+    min-height: 32px;
+    font-size: 13px;
+  }
+
+  [data-ui="v2"]:where(.af-streaming) :is(.af-v2-btn--sm, .af-v2-btn-primary--sm) {
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: 12.5px;
+    gap: 6px;
+  }
+
+  [data-ui="v2"]:where(.af-streaming) :is(input.af-v2-input:not([type="file"]), .af-v2-input-wrap) {
+    min-height: 32px;
+    height: 32px;
+  }
+
+  /* Light-theme on-page control contrast inside Streaming: controls directly on the canvas
+     (outside panels, dialogs, callouts, and tab tracks) step up to surface-3 at rest and
+     border-default on fine-pointer hover. */
+  [data-ui="v2"]:where(.af-streaming):where(html[data-theme="light"] *) :is(
+    .af-btn,
+    .af-v2-btn
+  ):not([data-tone]):not(:disabled):not([aria-disabled="true"]):where(:not(.af-v2-panel *, dialog.af-modal *, .af-notice *, .af-tabs *, [role="alert"] *, [role="status"] *, [data-tone] *)) {
+    background-color: var(--af-v2-surface-3);
+  }
+
+  html[data-theme="light"] [data-ui="v2"]:where(.af-streaming) :is(
+    .af-v2-select--inline,
+    select.af-v2-select,
+    select.af-v2-input,
+    select.af-input,
+    .af-input,
+    .af-v2-input,
+    .af-v2-input-wrap
+  ):not(:is(.af-v2-panel, dialog.af-modal, .af-v2-callout, .af-notice, .af-tabs) *) {
+    background-color: var(--af-v2-surface-3);
+  }
+
+  html[data-theme="light"] [data-ui="v2"]:where(.af-streaming) .af-v2-select--inline:not(:is(.af-v2-panel, dialog.af-modal, .af-v2-callout, .af-notice, .af-tabs) *) > :is(span:first-child, .af-v2-select-label) {
+    color: var(--af-fg-muted);
+  }
+
   /* Fine-pointer hover states for shared additions & skins. */
   @media (hover: hover) and (pointer: fine) {
     [data-ui="v2"]:where(.af-streaming) .af-v2-table tbody tr:hover td,
@@ -15085,6 +15130,25 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-svc-version-dd > .af-release-lin
     [data-ui="v2"]:where(.af-streaming) dialog.af-modal .af-modal-head > button.af-btn:not(:disabled):not([aria-disabled="true"]):hover {
       background-color: var(--af-v2-surface-2);
       color: var(--af-fg-primary);
+    }
+
+    [data-ui="v2"]:where(.af-streaming):where(html[data-theme="light"] *) :is(
+      .af-btn,
+      .af-v2-btn
+    ):not([data-tone]):not(:disabled):not([aria-disabled="true"]):where(:not(.af-v2-panel *, dialog.af-modal *, .af-notice *, .af-tabs *, [role="alert"] *, [role="status"] *, [data-tone] *)):hover {
+      background-color: var(--af-v2-border-default);
+    }
+
+    html[data-theme="light"] [data-ui="v2"]:where(.af-streaming) :is(
+      .af-v2-select--inline:not(:has(> select:disabled)),
+      select.af-v2-select:not(:disabled),
+      select.af-v2-input:not(:disabled),
+      select.af-input:not(:disabled),
+      .af-input:not(:disabled),
+      .af-v2-input:not(:disabled),
+      .af-v2-input-wrap:not(:has(> input:disabled))
+    ):not(:is(.af-v2-panel, dialog.af-modal, .af-v2-callout, .af-notice, .af-tabs) *):hover {
+      background-color: var(--af-v2-border-default);
     }
   }
 
@@ -15191,16 +15255,41 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-svc-version-dd > .af-release-lin
   min-height: 32px;
 }
 
-/* DataGrid's own "Filter rows" field is secondary to a page's search: no magnifier and a compact 28px
-   field on fine pointers (44px in touch/coarse below). Unlayered, to beat the input's Tailwind `pl-9`. */
+/* DataGrid's own filter field is secondary to archive search: swap the magnifier SVG for a
+   filter funnel icon (`::before`) and match the 32px single-line height on fine pointers
+   (44px in touch/coarse below). Unlayered, to beat the input's Tailwind `pl-9`. */
+[data-ui="v2"]:where(.af-streaming) div:has(> input.obs-search-input):has(+ .af-grid) {
+  position: relative;
+}
+
+[data-ui="v2"]:where(.af-streaming) div:has(> input.obs-search-input):has(+ .af-grid)::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 10px;
+  top: 50%;
+  translate: 0 -50%;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+  background-color: var(--af-v2-fg-faint);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3'/%3E%3C/svg%3E");
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: 14px 14px;
+  mask-size: 14px 14px;
+}
+
 [data-ui="v2"]:where(.af-streaming) div:has(> input.obs-search-input):has(+ .af-grid) > svg {
   display: none;
 }
 
 [data-ui="v2"]:where(.af-streaming) div:has(> input.obs-search-input):has(+ .af-grid) > input.obs-search-input {
-  height: 28px;
-  min-height: 28px;
-  padding-left: 10px;
+  height: 32px;
+  min-height: 32px;
+  padding-left: 30px;
   font-size: 12.5px;
 }
 
@@ -15209,8 +15298,14 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-svc-version-dd > .af-release-lin
   html:not([data-touch-mode="false"]) [data-ui="v2"]:where(.af-streaming) :is(
     .af-btn,
     .af-btn-primary,
+    .af-v2-btn,
+    .af-v2-btn--sm,
+    .af-v2-btn-primary,
+    .af-v2-btn-primary--sm,
     .af-tab,
     .af-input,
+    input.af-v2-input:not([type="file"]),
+    .af-v2-input-wrap,
     .af-v2-select,
     .af-v2-select--inline,
     .af-disclosure,
@@ -15218,11 +15313,20 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-svc-version-dd > .af-release-lin
     .af-option
   ) {
     min-height: 44px;
+    height: auto;
   }
 
   html:not([data-touch-mode="false"]) [data-ui="v2"]:where(.af-streaming) .af-v2-select--inline > select {
     min-height: 42px;
     height: 42px;
+  }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"]:where(.af-streaming) :is(
+    .af-v2-select--inline,
+    .af-v2-select--inline > select,
+    .af-v2-select
+  ) {
+    font-size: 16px;
   }
 
   html:not([data-touch-mode="false"]) [data-ui="v2"]:where(.af-streaming) dialog.af-modal .af-modal-head > button {
@@ -15242,13 +15346,33 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-svc-version-dd > .af-release-lin
     min-height: 44px;
     font-size: 16px;
   }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"]:where(.af-streaming) .af-grid th button {
+    max-width: calc(100% + 0.75rem);
+    margin-inline-end: -0.75rem;
+    padding-inline-end: 0.95rem;
+  }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"]:where(.af-streaming) .af-grid th .af-grid-sort {
+    font-size: 13px;
+  }
+
+  html:not([data-touch-mode="false"]) [data-ui="v2"]:where(.af-streaming) .af-grid th:not([aria-sort="ascending"], [aria-sort="descending"]) .af-grid-sort {
+    opacity: 0.8;
+  }
 }
 
 html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) :is(
   .af-btn,
   .af-btn-primary,
+  .af-v2-btn,
+  .af-v2-btn--sm,
+  .af-v2-btn-primary,
+  .af-v2-btn-primary--sm,
   .af-tab,
   .af-input,
+  input.af-v2-input:not([type="file"]),
+  .af-v2-input-wrap,
   .af-v2-select,
   .af-v2-select--inline,
   .af-disclosure,
@@ -15256,11 +15380,20 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) :is(
   .af-option
 ) {
   min-height: 44px;
+  height: auto;
 }
 
 html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) .af-v2-select--inline > select {
   min-height: 42px;
   height: 42px;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) :is(
+  .af-v2-select--inline,
+  .af-v2-select--inline > select,
+  .af-v2-select
+) {
+  font-size: 16px;
 }
 
 html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) dialog.af-modal .af-modal-head > button {
@@ -15278,6 +15411,21 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) span.af-v2-chip
 html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input.obs-search-input):has(+ .af-grid) > input.obs-search-input {
   height: 44px;
   min-height: 44px;
+  font-size: 16px;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) .af-grid th button {
+  max-width: calc(100% + 0.75rem);
+  margin-inline-end: -0.75rem;
+  padding-inline-end: 0.95rem;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) .af-grid th .af-grid-sort {
+  font-size: 13px;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) .af-grid th:not([aria-sort="ascending"], [aria-sort="descending"]) .af-grid-sort {
+  opacity: 0.8;
 }
 /* === end UI v2 shared additions (Streaming B1) === */
 
@@ -15503,10 +15651,17 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
   }
 
   [data-ui="v2"] .af-st-history-search {
-    width: 280px;
-    max-width: 100%;
+    flex: 1 1 180px;
+    min-width: 140px;
+    max-width: 280px;
+    width: auto;
     min-height: 32px;
     background-color: var(--af-v2-surface-2);
+  }
+
+  html[data-theme="light"] [data-ui="v2"] .af-st-history-search,
+  html[data-theme="light"] [data-ui="v2"] .af-st-history-advanced > summary.af-st-advanced-summary {
+    background-color: var(--af-v2-surface-3);
   }
 
   /* r7 R4.5 [S5, F5]: a placeholder longer than the field ends in an ellipsis
@@ -15574,10 +15729,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
     color: var(--af-v2-fg-faint);
   }
 
-  /* r7 R4.4: the note's phone copy inside the Advanced panel (see the phone
-     rules below). */
   [data-ui="v2"] .af-st-advanced-note {
-    display: none;
     margin: 0;
   }
 
@@ -15704,7 +15856,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
 
   /* History table panel and pagination footer */
   [data-ui="v2"] .af-st-history-table-panel {
-    padding: 16px 0 14px;
+    padding: 16px 0 10px;
     display: grid;
     gap: 0;
     min-width: 0;
@@ -15715,13 +15867,31 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
 
   [data-ui="v2"] .af-st-history-table-panel .af-grid {
     border: 0;
-    border-bottom: 1px solid var(--af-v2-border-subtle);
     border-radius: 0;
     padding: 0;
     background-color: transparent;
-    /* B4.1 scroll cue: an always-present thin scrollbar wherever the grid scrolls. */
-    scrollbar-width: thin;
-    scrollbar-color: var(--af-v2-border-strong) var(--af-v2-surface-2);
+  }
+
+  @supports (-moz-appearance: none) {
+    [data-ui="v2"] .af-st-history-table-panel .af-grid {
+      scrollbar-width: thin;
+      scrollbar-color: var(--af-v2-border-strong) var(--af-v2-surface-2);
+    }
+  }
+
+  [data-ui="v2"] .af-st-history-table-panel[data-overflows="true"] .af-grid {
+    border-bottom: 1px solid var(--af-v2-border-subtle);
+  }
+
+  [data-ui="v2"] .af-st-history-table-panel .af-grid tbody tr:not([data-grid-spacer]):nth-last-child(2) > td,
+  [data-ui="v2"] .af-st-history-table-panel .af-grid .af-grid-empty-cell {
+    border-bottom: 1px solid var(--af-v2-border-subtle);
+  }
+
+  @container af-st-history (min-width: 641px) {
+    [data-ui="v2"] .af-st-history-table-panel[data-overflows="true"] .af-grid {
+      scrollbar-gutter: stable;
+    }
   }
 
   /* r4 A4.0 / A4.3 / A4.5 / B4.1, r5 R4.0: the ONE source of History column
@@ -15763,6 +15933,31 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
     --af-st-col-watched: 128px;
     --af-st-col-evidence: 176px;
     --af-st-col-policy: 100px;
+  }
+
+  [data-ui="v2"] .af-st-history-table-panel:lang(de) {
+    --af-st-col-method: 158px;
+  }
+
+  [data-ui="v2"] .af-st-history-table-panel:lang(es) {
+    --af-st-col-method: 168px;
+  }
+
+  [data-ui="v2"] .af-st-history-table-panel:lang(da),
+  [data-ui="v2"] .af-st-history-table-panel:lang(fr) {
+    --af-st-col-method: 150px;
+  }
+
+  @container af-st-history (min-width: 1560px) {
+    [data-ui="v2"] .af-st-history-table-panel {
+      --af-st-col-series: 132px;
+      --af-st-col-viewer: 100px;
+      --af-st-col-provider: 88px;
+      --af-st-col-type: 104px;
+      --af-st-col-watched: 128px;
+      --af-st-col-evidence: 156px;
+      --af-st-col-policy: 92px;
+    }
   }
 
   /* The table never shrinks below the sum of its visible columns. A hidden
@@ -15886,8 +16081,8 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
   }
 
   [data-ui="v2"] .af-st-history-table-panel .af-grid::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+    width: 8px;
+    height: 8px;
   }
 
   [data-ui="v2"] .af-st-history-table-panel .af-grid::-webkit-scrollbar-track {
@@ -15901,9 +16096,9 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
   }
 
   [data-ui="v2"] .af-st-history-table-panel > div > div:has(> input.obs-search-input) {
-    width: 280px;
+    width: 220px;
     max-width: calc(100% - 32px);
-    margin: 0 16px;
+    margin: 0 16px 8px auto;
   }
 
   [data-ui="v2"] .af-st-history-table-panel td[data-grid-col="startedAt"] .af-grid-detail {
@@ -16000,13 +16195,16 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
   }
 
   [data-ui="v2"] .af-st-table-foot-meta {
-    display: block;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 12px;
+    row-gap: 2px;
     flex: 1 1 0%;
     min-width: 0;
   }
 
   [data-ui="v2"] .af-st-page-indicator {
-    margin-inline-end: 12px;
     font-weight: 500;
     color: var(--af-fg-secondary);
     white-space: nowrap;
@@ -16015,7 +16213,6 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
   /* r6 R4.5: the page's row count, for touch mode only (see the touch block). */
   [data-ui="v2"] .af-st-table-count {
     display: none;
-    margin-inline-end: 12px;
     color: var(--af-fg-secondary);
     white-space: nowrap;
   }
@@ -16023,6 +16220,13 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
   [data-ui="v2"] .af-st-scope-meta {
     font-size: 12px;
     color: var(--af-v2-fg-faint);
+    text-wrap: balance;
+  }
+
+  @container af-st-history (max-width: 1120px) {
+    [data-ui="v2"] .af-st-table-foot-meta > .af-st-scope-meta {
+      flex: 1 0 100%;
+    }
   }
 
   /* The pager centres on the footer's first text line (18px): its own
@@ -16252,10 +16456,15 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
     height: 32px;
     min-height: 32px;
     padding: 3px 8px;
+    color: var(--af-v2-fg-faint);
     font: inherit;
     font-family: var(--af-font-ui);
     font-size: 13px;
     line-height: 24px;
+  }
+
+  [data-ui="v2"] input[type="file"].af-st-file-input[data-has-file="true"] {
+    color: var(--af-fg-primary);
   }
 
   [data-ui="v2"] input[type="file"].af-st-file-input::file-selector-button {
@@ -16549,11 +16758,34 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
     color: var(--af-fg-primary);
   }
 
+  /* Bindings Delete rests as neutral ghost and reveals its destructive danger fill on hover/focus/active. */
+  [data-ui="v2"] .af-st-table-wrap .af-v2-btn.af-st-binding-delete {
+    background-color: var(--af-v2-surface-2);
+    color: var(--af-fg-secondary);
+  }
+
+  [data-ui="v2"] .af-st-table-wrap .af-v2-btn.af-st-binding-delete:not(:disabled):not([aria-disabled="true"]):is(:focus-visible, :active) {
+    background-color: var(--af-v2-bad-tint);
+    color: var(--af-v2-bad-fg);
+  }
+
   /* Fine-pointer hover states */
   @media (hover: hover) and (pointer: fine) {
     [data-ui="v2"] .af-st-history-advanced > summary.af-st-advanced-summary:hover {
       background-color: var(--af-v2-surface-3);
       color: var(--af-fg-primary);
+    }
+
+    html[data-theme="light"] [data-ui="v2"] :is(
+      .af-st-history-search:not(:has(> input:disabled)),
+      .af-st-history-advanced > summary.af-st-advanced-summary
+    ):hover {
+      background-color: var(--af-v2-border-default);
+    }
+
+    [data-ui="v2"] .af-st-table-wrap .af-v2-btn.af-st-binding-delete:not(:disabled):not([aria-disabled="true"]):hover {
+      background-color: var(--af-v2-bad-tint);
+      color: var(--af-v2-bad-fg);
     }
 
     [data-ui="v2"] .af-st-sub-summary:hover,
@@ -16607,34 +16839,40 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
   }
 
   @media (max-width: 640px) {
-    [data-ui="v2"] .af-st-history-search {
-      width: 100%;
+    [data-ui="v2"] .af-st-history-stack {
+      gap: 10px;
     }
 
-    /* r8 R4.6 [S7-5, P7-6]: the sub-nav wraps to rows of whole 44px items,
-       so nothing is cut at the screen edge and nothing hides off-screen (r6
-       ran the strip to the screen edges as a scroll cue, which cut "Import
-       e"). The icons go, as on the History buttons, so items pair up: 2 rows
-       in en at 390, 3 in de at 360 (5 with icons). The active fill still
-       marks the current section. */
+    [data-ui="v2"] .af-st-history-search {
+      flex: 0 0 100%;
+      width: 100%;
+      max-width: 100%;
+    }
+
+    /* Single horizontally scrollable strip on phones with inline scroll-padding peek,
+       keeping the active item scrolled into view by Administration. */
     [data-ui="v2"] .af-st-admin-nav {
       display: flex;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       gap: 4px;
-      overflow: visible;
+      overflow-x: auto;
+      overflow-y: hidden;
+      scroll-padding-inline: 16px;
+      scrollbar-width: none;
       padding-bottom: 0;
     }
 
+    [data-ui="v2"] .af-st-admin-nav::-webkit-scrollbar {
+      display: none;
+    }
+
     [data-ui="v2"] .af-st-admin-nav-item {
+      flex: none;
       min-height: 44px;
     }
 
     [data-ui="v2"] .af-st-admin-nav-item > .af-icon {
       display: none;
-    }
-
-    [data-ui="v2"] .af-st-history-table-panel > div > div:has(> input.obs-search-input) {
-      width: calc(100% - 32px);
     }
 
     [data-ui="v2"] .af-st-custom-range,
@@ -16644,17 +16882,9 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
       grid-template-columns: minmax(0, 1fr);
     }
 
-    /* r7 R4.4 [F3, S9], r8 R4.4 [P7-2, F6]: the phone History head. Each
-       snapshot or export button is one line: the scope ("· all matches",
-       "· this page") is hidden visually and stays in the accessible name
-       (history.rs `span.af-st-btn-scope`). The icons go as in r7: with them,
-       one row holds only en at 390 and zh (es, fr, dk need 386-402px of a
-       358px row); without them it also holds en at 360 and es, fr, dk at
-       390. The three share a row and fill it; where they do not fit (de; es,
-       fr, dk at 360) the last one takes a row of its own rather than
-       wrapping a label. The filter note moves into "Advanced
-       archive filters" (its copy there shows, the one after the filters
-       hides), so the grid starts higher. */
+    /* Phone History head: stack scope cleanly as a smaller second line while keeping the
+       `" · "` separator visually clipped (preserving full accessible name), and keep
+       the filter note visible cleanly below the filters. */
     [data-ui="v2"] .af-st-history-stack > .af-v2-section-head > .af-v2-tools {
       display: flex;
       flex-wrap: wrap;
@@ -16666,10 +16896,10 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
       justify-content: center;
       min-width: 0;
       height: auto;
-      min-height: 40px;
-      padding: 4px 8px;
+      min-height: 44px;
+      padding: 5px 8px;
       font-size: 12px;
-      line-height: 15px;
+      line-height: 14px;
       white-space: nowrap;
     }
 
@@ -16677,7 +16907,14 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
       display: none;
     }
 
-    [data-ui="v2"] .af-st-history-stack > .af-v2-section-head > .af-v2-tools .af-st-btn-scope {
+    [data-ui="v2"] .af-st-history-stack > .af-v2-section-head > .af-v2-tools > .af-v2-btn--sm > span {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+    }
+
+    [data-ui="v2"] .af-st-history-stack > .af-v2-section-head > .af-v2-tools .af-st-btn-scope-sep {
       position: absolute;
       width: 1px;
       height: 1px;
@@ -16689,12 +16926,17 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
       border: 0;
     }
 
-    [data-ui="v2"] .af-st-history-filters > .af-st-history-note {
-      display: none;
+    [data-ui="v2"] .af-st-history-stack > .af-v2-section-head > .af-v2-tools .af-st-btn-scope {
+      display: block;
+      font-size: 11px;
+      line-height: 13px;
+      font-weight: 400;
+      color: var(--af-v2-fg-faint);
     }
 
-    [data-ui="v2"] .af-st-advanced-note {
-      display: block;
+    [data-ui="v2"] .af-st-history-filters > .af-st-history-note {
+      font-size: 12px;
+      line-height: 16px;
     }
 
     /* r7 R4.2: a form button whose label is wider than the card (de
@@ -16823,6 +17065,23 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
 
   [data-ui="v2"] .af-st-history-table-panel .af-grid:lang(de) {
     --af-st-col-started: 121px;
+    --af-st-col-title: 72px;
+    --af-st-col-method: 130px;
+  }
+
+  [data-ui="v2"] .af-st-history-table-panel .af-grid:lang(es) {
+    --af-st-col-title: 70px;
+    --af-st-col-method: 140px;
+  }
+
+  [data-ui="v2"] .af-st-history-table-panel .af-grid:lang(da) {
+    --af-st-col-title: 74px;
+    --af-st-col-method: 134px;
+  }
+
+  [data-ui="v2"] .af-st-history-table-panel .af-grid:lang(fr) {
+    --af-st-col-title: 78px;
+    --af-st-col-method: 126px;
   }
 
   [data-ui="v2"] .af-st-history-table-panel .af-grid:lang(zh) {
@@ -16912,7 +17171,8 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
   }
 
   [data-ui="v2"] .af-st-history-table-panel td[data-grid-col="playMethod"][data-grid-raw] .af-grid-label {
-    padding: 0 6px;
+    font-size: 11px;
+    padding: 0 4px;
   }
 
   [data-ui="v2"] .af-st-history-table-panel .af-grid th {
@@ -16952,7 +17212,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
   }
 
   [data-ui="v2"] .af-st-history-table-panel .af-grid :is(th, tbody tr:not([data-grid-spacer]) > td)[data-grid-col="playMethod"] {
-    padding-inline-end: 16px;
+    padding-inline: 4px 12px;
   }
 }
 
@@ -16999,14 +17259,24 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
 }
 
 [data-ui="v2"] .af-st-history-table-panel > div:has(> .af-grid) > div:has(> input.obs-search-input) {
-  margin: 0 16px 12px;
+  width: 220px;
+  max-width: calc(100% - 32px);
+  margin: 0 16px 8px auto;
+}
+
+@container af-st-history (max-width: 640px) {
+  [data-ui="v2"] .af-st-history-table-panel > div:has(> .af-grid) > div:has(> input.obs-search-input) {
+    width: calc(100% - 24px);
+    max-width: none;
+    margin: 0 12px 8px;
+  }
 }
 
 [data-ui="v2"] .af-st-history-table-panel > div > p {
   grid-column: 1;
   align-self: baseline;
   margin: 0;
-  padding: 12px 0 0 16px;
+  padding: 15px 0 0 16px;
   color: var(--af-v2-fg-faint);
   font-size: 12.5px;
   line-height: 18px;
@@ -17016,7 +17286,7 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(.af-streaming) div:has(> input
 [data-ui="v2"] .af-st-history-table-panel > .af-st-table-foot {
   grid-column: 2;
   align-self: baseline;
-  padding: 12px 16px 0 12px;
+  padding: 15px 16px 0 12px;
 }
 
 /* No rows: no count line, so the page line starts the footer. */
@@ -17182,6 +17452,10 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-st-history-table-panel > .af-st-
     min-height: 44px;
   }
 
+  html:not([data-touch-mode="false"]) [data-ui="v2"] :is(.af-st-filter-select > select, .af-st-advanced-summary) {
+    font-size: 16px;
+  }
+
   html:not([data-touch-mode="false"]) [data-ui="v2"] textarea.af-st-json-textarea {
     height: 186px;
     min-height: 186px;
@@ -17234,6 +17508,10 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-st-check-row > .af-v2-check {
 html[data-touch-mode="true"] [data-ui="v2"] :is(.af-st-form, .af-st-advanced-grid, .af-st-custom-range) input.af-v2-input:not([type="file"]) {
   height: auto;
   min-height: 44px;
+}
+
+html[data-touch-mode="true"] [data-ui="v2"] :is(.af-st-filter-select > select, .af-st-advanced-summary) {
+  font-size: 16px;
 }
 
 html[data-touch-mode="true"] [data-ui="v2"] textarea.af-st-json-textarea {
@@ -17415,11 +17693,13 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
   [data-ui="v2"] .af-st-issue-stack {
     display: grid;
     gap: 8px;
+    margin-bottom: -12px;
     min-width: 0;
   }
 
   [data-ui="v2"] .af-st-issue-stack--empty {
     display: none;
+    margin-bottom: 0;
   }
 
   [data-ui="v2"] .af-st-issue-callout {
@@ -17493,10 +17773,19 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
   [data-ui="v2"] .af-st-sess-top {
     display: grid;
     grid-template-columns: 56px minmax(0, 1fr) auto;
-    gap: 14px;
+    grid-template-areas:
+      "poster title status"
+      "poster sub sub"
+      "poster who who";
+    gap: 2px 14px;
     align-items: start;
+    align-content: start;
     min-height: 84px;
     min-width: 0;
+  }
+
+  [data-ui="v2"] .af-st-sess-top > .af-st-poster {
+    grid-area: poster;
   }
 
   /* r5 D13: the 56x56 square (music) poster is top-aligned with the title, as in the mockup
@@ -17516,12 +17805,11 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
   }
 
   [data-ui="v2"] .af-st-sess-title {
-    display: grid;
-    gap: 2px;
-    min-width: 0;
+    display: contents;
   }
 
   [data-ui="v2"] .af-st-sess-heading {
+    grid-area: title;
     margin: 0;
     font-size: 15px;
     font-weight: 600;
@@ -17531,6 +17819,7 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
   }
 
   [data-ui="v2"] .af-st-sess-year {
@@ -17539,12 +17828,15 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
   }
 
   [data-ui="v2"] .af-st-sess-ep {
+    grid-area: sub;
     font-size: 13px;
     line-height: 1.3;
     color: var(--af-fg-secondary);
+    min-width: 0;
   }
 
   [data-ui="v2"] .af-st-sess-who {
+    grid-area: who;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -17565,7 +17857,8 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-width: 0;
     max-width: 60%;
   }
 
@@ -17574,7 +17867,7 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
   }
 
   [data-ui="v2"] .af-st-sess-origin {
-    flex: 1 1 0;
+    flex: 1 1 160px;
     min-width: 0;
     white-space: nowrap;
     overflow: hidden;
@@ -17583,6 +17876,7 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
   }
 
   [data-ui="v2"] .af-st-state {
+    grid-area: status;
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -18091,8 +18385,6 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
   }
 
   [data-ui="v2"] .af-st-drawer-ctl .af-v2-btn--sm {
-    min-height: 30px;
-    height: 30px;
     padding: 0 10px;
     font-size: 12.5px;
     gap: 6px;
@@ -18164,9 +18456,18 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
       padding: 14px;
     }
 
+    [data-ui="v2"] .af-st-issue-stack {
+      margin-bottom: -8px;
+    }
+
     [data-ui="v2"] .af-st-sess-top {
       grid-template-columns: 48px minmax(0, 1fr);
-      gap: 8px 12px;
+      grid-template-areas:
+        "poster title"
+        "poster status"
+        "poster sub"
+        "poster who";
+      gap: 4px 12px;
       min-height: 0;
     }
 
@@ -18181,8 +18482,7 @@ html[data-touch-mode="true"] [data-ui="v2"] input[type="file"].af-st-file-input:
     }
 
     [data-ui="v2"] .af-st-state {
-      grid-column: 2;
-      grid-row: 2;
+      grid-area: status;
       justify-self: start;
       padding-top: 0;
     }
@@ -18275,11 +18575,13 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-st-drawer-hero {
     margin: 0;
   }
 
-  [data-ui="v2"] .af-st-live-pair:has(.af-st-tasks-more[open]) {
+  [data-ui="v2"] .af-st-live-pair:has(.af-st-tasks-more[open]),
+  [data-ui="v2"] .af-st-live-pair:has(.af-st-lib-srv:only-child) {
     align-items: start;
   }
 
-  [data-ui="v2"] .af-st-live-pair:has(.af-st-tasks-more[open]) > .af-v2-panel {
+  [data-ui="v2"] .af-st-live-pair:has(.af-st-tasks-more[open]) > .af-v2-panel,
+  [data-ui="v2"] .af-st-live-pair:has(.af-st-lib-srv:only-child) > .af-v2-panel {
     align-self: start;
   }
 
@@ -18788,8 +19090,9 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-st-drawer-hero {
      At 641–900px (two columns) an odd count lets the first tile span the row, as B1's phone
      rule does below 640px. */
   @media (width > 1320px) and (max-width: 1700px) {
-    [data-ui="v2"] .af-st-kpis.af-live-summary-grid[data-tiles="5"] {
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) repeat(3, minmax(0, 1fr));
+    [data-ui="v2"] .af-st-kpis.af-live-summary-grid .af-st-method-legend {
+      gap: 4px 8px;
+      font-size: 11.5px;
     }
   }
 
@@ -19000,9 +19303,13 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-st-drawer-hero {
     display: inline-grid;
     place-items: center;
     flex: none;
-    font-size: 9.5px;
-    font-weight: 600;
-    letter-spacing: 0.03em;
+  }
+
+  [data-ui="v2"] .af-st-rank-mini-icon {
+    width: 12px;
+    height: 12px;
+    color: var(--af-v2-fg-faint);
+    flex: none;
   }
 
   html[data-theme="light"] [data-ui="v2"] .af-st-rank-mini {
@@ -19112,6 +19419,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-st-drawer-hero {
     padding: 8px 6px;
     display: grid;
     gap: 2px;
+    align-content: center;
     background-color: transparent;
     border: 0;
     border-left: 0;
@@ -19119,6 +19427,12 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-st-drawer-hero {
     cursor: pointer;
     overflow-wrap: anywhere;
     transition: background-color 140ms ease;
+  }
+
+  @media (width > 640px) {
+    [data-ui="v2"] .af-st-cohort-btn {
+      min-height: 70px;
+    }
   }
 
   /* Row dividers stay on the 16px content inset (the button box is 6px wider each side). */
@@ -19244,11 +19558,6 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-st-drawer-hero {
     [data-ui="v2"] .af-st-lib-grid,
     [data-ui="v2"] .af-st-lib-grid[data-cols="4"] {
       grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
-    /* r7 R3.1 audit: five tiles go 2 + 2 + 1 on phones; the lone last tile spans the row. */
-    [data-ui="v2"] .af-st-lib-grid > :last-child:nth-child(odd) {
-      grid-column: 1 / -1;
     }
 
     [data-ui="v2"] .af-st-grid-3 {

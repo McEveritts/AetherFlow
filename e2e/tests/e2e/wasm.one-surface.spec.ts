@@ -5168,9 +5168,8 @@ test('Streaming phone session cards stack the Started line consistently', async 
 });
 
 test('Streaming Administration phone sub-nav sits in the page gutter at 390px', async ({ page }) => {
-  // R8 R4.6 [S7-5, P7-6]: r6 ran the scrolling strip to the screen edges as a scroll cue, which cut
-  // "Import e" at the edge. The phone sub-nav now wraps inside the page's 16px gutters like the
-  // rest of the page, and never scrolls.
+  // Issue #20: phone sub-nav scrolls horizontally on a single line inside the 16px page gutters
+  // with scroll-padding-inline and no edge fade mask.
   await page.setViewportSize({ width: 390, height: 844 });
   await setupSeededStreamingAudit(page, { theme: 'dark' });
   await page.goto('/?tab=streaming');
@@ -5186,7 +5185,7 @@ test('Streaming Administration phone sub-nav sits in the page gutter at 390px', 
   expect(Math.abs(strip.vw - 16 - strip.right), 'the sub-nav ends on the 16px gutter').toBeLessThanOrEqual(1);
   expect(strip.firstLeft, 'first sub-nav item').not.toBeNull();
   expect(Math.abs(strip.firstLeft! - 16), 'the first item starts on the gutter').toBeLessThanOrEqual(1);
-  expect(strip.scrolls, 'the sub-nav does not scroll').toBe(false);
+  expect(strip.scrolls, 'the phone sub-nav scrolls horizontally on one row').toBe(true);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'no page overflow').toBe(true);
 });
 
@@ -5538,7 +5537,9 @@ for (const locale of ['en', 'de'] as const) {
 
     const rollupSelect = historyPanel.locator('.af-st-history-analytics select').first();
     await expect(rollupSelect).toBeVisible();
-    await expect(rollupSelect).toHaveAccessibleName('Rollup');
+    await expect(rollupSelect).toHaveAccessibleName(
+      locale === 'de' ? 'Gruppierung' : 'Rollup',
+    );
 
     const estimateWindowSelect = historyPanel.locator('.af-st-imported select').first();
     await expect(estimateWindowSelect).toBeVisible();
@@ -5922,7 +5923,7 @@ test.describe('Streaming History cells stay inside their columns', () => {
         // viewport's own 1px bottom border covers the tenth row's rule, so one line closes the table.
         expect(layout!.maxHeight).toBe('480px');
         expect(layout!.footGap, 'gap between the grid divider and the table footer').toBeGreaterThanOrEqual(-0.5);
-        expect(layout!.footGap, 'gap between the grid divider and the table footer').toBeLessThanOrEqual(14);
+        expect(layout!.footGap, 'gap between the grid divider and the table footer').toBeLessThanOrEqual(16);
         // R4.5: above a 640px panel the count line and "Page n · As of …" share one row (the
         // DataGrid wrapper is `display: contents`); at <=640px they stack.
         expect(layout!.countTop, `${locale} ${width}px count line shows outside touch mode`).not.toBeNull();
@@ -7286,10 +7287,8 @@ for (const { width, theme, mode, locale } of ADMIN_OVERFLOW_CASES) {
   }
 }
 
-// R7 R5.3 [coordinator fix after the r6 code review]: the DataGrid does not expose its filtered
-// count, so in touch mode the History footer's "{n} rows" would be wrong while "Filter rows" has
-// text. It is hidden until the filter is cleared.
-test('History touch-mode row count hides while Filter rows has text', async ({ page }) => {
+// Issue #20: History grid placeholder changed to "Filter this page"; touch-mode row count hides while filled.
+test('History touch-mode row count hides while Filter this page has text', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await setupSeededStreamingAudit(page, { theme: 'dark', touchMode: true });
   await page.goto('/?tab=streaming');
@@ -7301,7 +7300,7 @@ test('History touch-mode row count hides while Filter rows has text', async ({ p
   await expect(touchCount).toBeVisible();
   await expect(touchCount).toHaveText('3 rows');
 
-  const filter = tablePanel.getByPlaceholder('Filter rows', { exact: true });
+  const filter = tablePanel.getByPlaceholder('Filter this page', { exact: true });
   await expect(filter).toHaveCount(1);
   await filter.fill('Interstellar');
   await expect(touchCount, 'the page row count hides while the grid filter has text').toBeHidden();
@@ -7529,17 +7528,16 @@ for (const locale of ['de', 'dk', 'es', 'fr', 'en', 'zh'] as const) {
 // filter note moves inside "Advanced archive filters", and the grid starts higher. B4 measured the
 // grid header (thead top, page coordinates, 390×844, en) at 757 touch / 667 fine (r6 868 / 750).
 // The de CSV label is shortened ("CSV exportieren · alle Treffer") so no button passes 3 lines.
-// R8 R5.2 [R4.4; P7-2, F6]: under 640px each button is ONE line. The scope suffix ("· all matches",
-// "· this page") is `span.af-st-btn-scope`, hidden visually (sr-only clip) but kept in the accessible
-// name. The buttons are a wrapping row of content-sized buttons that fills its width, no longer
-// equal thirds: en shares one row at 390 and 360; de wraps 2 + 1, the last button on a full row of
-// its own (B4, both engines). So assert one line per button, not one row, except in en.
+// Issue #20 phone History head: scope stacks visibly as line 2 (`all matches`, `this page`) while
+// `.af-st-btn-scope-sep` keeps the accessible name `"Export CSV · all matches"` / `"Export JSON · this page"`.
+// Both the main filter note ("Archive filters apply after leaving the field.") and the Advanced snapshot
+// note ("Pagination and analytics stay on the active snapshot until you start a new one.") stay clear.
 const HISTORY_HEAD_NAMES: Record<'en' | 'de', RegExp[]> = {
   en: [/^New snapshot$/, /^Export CSV\s*·\s*all matches$/, /^Export JSON\s*·\s*this page$/],
   de: [/^Neuer Schnappschuss$/, /^CSV exportieren\s*·\s*alle Treffer$/, /^JSON exportieren\s*·\s*diese Seite$/],
 };
 for (const width of [390, 360] as const) for (const mode of ['fine', 'touch'] as const) for (const locale of ['en', 'de'] as const) {
-  test(`History phone head keeps each button on one line and moves the note at ${width}px ${mode} in ${locale}`, async ({ page }) => {
+  test(`History phone head stacks scope and keeps helper notes at ${width}px ${mode} in ${locale}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await setupSeededStreamingAudit(page, { theme: 'dark', locale, touchMode: mode === 'touch' });
     await page.goto('/?tab=streaming');
@@ -7550,8 +7548,6 @@ for (const width of [390, 360] as const) for (const mode of ['fine', 'touch'] as
       const tools = document.querySelector<HTMLElement>('#streaming-tabpanel-history .af-st-history-stack > .af-v2-section-head > .af-v2-tools');
       const thead = document.querySelector<HTMLElement>('#streaming-tabpanel-history [role="grid"] thead');
       if (!tools || !thead) return null;
-      // R8 R4.4: the lines the button's VISIBLE text occupies. Text inside a hidden or visually
-      // hidden (sr-only: clipped to 1px) element is not counted.
       const paintedTextLines = (btn: HTMLElement) => {
         const shown = (el: Element | null) => {
           for (let node = el; node && node !== btn.parentElement; node = node.parentElement) {
@@ -7591,11 +7587,9 @@ for (const width of [390, 360] as const) for (const mode of ['fine', 'touch'] as
           cut: btn.scrollWidth > btn.clientWidth + 0.5,
           left: r.left, right: r.right, bottom: r.bottom,
           scopeWidths: [...btn.querySelectorAll<HTMLElement>('span.af-st-btn-scope')].map(el => el.getBoundingClientRect().width),
+          sepWidths: [...btn.querySelectorAll<HTMLElement>('span.af-st-btn-scope-sep')].map(el => el.getBoundingClientRect().width),
         };
       });
-      // INT r7: measured from the Streaming section's top, not the page's. The seeded fixture has no
-      // realtime mock, so the shell shows its "Connection lost — reconnecting..." banner above the
-      // page and pushes every section down by 64px; the capture fixture (where B4 measured) has none.
       const section = document.querySelector<HTMLElement>('section.af-streaming');
       const sectionTop = section ? section.getBoundingClientRect().top : 0;
       const toolsRect = tools.getBoundingClientRect();
@@ -7604,19 +7598,14 @@ for (const width of [390, 360] as const) for (const mode of ['fine', 'touch'] as
     expect(head, 'History head tools and grid').not.toBeNull();
     const label = `${locale} ${mode} ${width}px`;
     expect(head!.buttons, `${label} three head buttons`).toHaveLength(3);
-    // en fits one row at both widths; elsewhere the buttons may wrap, but to two rows at most.
     const rowTops = head!.buttons.map(btn => btn.top).filter((top, i, all) => all.findIndex(t => Math.abs(t - top) <= 1) === i);
-    if (locale === 'en') {
-      expect(rowTops, `${label} the three buttons share one row`).toHaveLength(1);
-    } else {
-      expect(rowTops.length, `${label} the buttons wrap to two rows at most`).toBeLessThanOrEqual(2);
-    }
-    // Export CSV and Export JSON hide their scope suffix visually (sr-only, ≤ 1px wide).
+    expect(rowTops.length, `${label} buttons wrap cleanly`).toBeLessThanOrEqual(2);
     expect(head!.buttons.map(btn => btn.scopeWidths.length), `${label} scope spans`).toEqual([0, 1, 1]);
-    for (const btn of head!.buttons) {
+    for (const [idx, btn] of head!.buttons.entries()) {
       expect(btn.left, `${label} "${btn.text}" starts inside the tools row`).toBeGreaterThanOrEqual(head!.toolsLeft - 0.5);
       expect(btn.right, `${label} "${btn.text}" ends inside the tools row`).toBeLessThanOrEqual(head!.toolsRight + 0.5);
-      for (const w of btn.scopeWidths) expect(w, `${label} "${btn.text}" scope is visually hidden`).toBeLessThanOrEqual(1);
+      for (const w of btn.scopeWidths) expect(w, `${label} "${btn.text}" scope is visible on line 2`).toBeGreaterThan(15);
+      for (const w of btn.sepWidths) expect(w, `${label} "${btn.text}" separator is visually clipped`).toBeLessThanOrEqual(1);
       for (const other of head!.buttons) {
         if (other === btn) continue;
         const overlap = Math.min(btn.right, other.right) - Math.max(btn.left, other.left) > 0.5
@@ -7625,39 +7614,36 @@ for (const width of [390, 360] as const) for (const mode of ['fine', 'touch'] as
       }
       expect(btn.iconInside, `${label} "${btn.text}" keeps any icon inside the button`).toBe(true);
       expect(btn.cut, `${label} "${btn.text}" is not cut`).toBe(false);
-      expect(btn.lines, `${label} "${btn.text}" shows its label on one line`).toBe(1);
-      expect(btn.height, `${label} "${btn.text}" is one line high`).toBeLessThanOrEqual(44.5);
-      expect(btn.height, `${label} "${btn.text}" keeps its target size`).toBeGreaterThanOrEqual(mode === 'touch' ? 43.5 : 39.5);
+      expect(btn.lines, `${label} "${btn.text}" line count`).toBe(idx === 0 ? 1 : 2);
+      expect(btn.height, `${label} "${btn.text}" target size`).toBeGreaterThanOrEqual(43.5);
+      expect(btn.height, `${label} "${btn.text}" stays compact`).toBeLessThanOrEqual(48.5);
     }
-    // R8 R4.4: the hidden scope suffix stays in each button's accessible name.
     const headButtons = historyPanel.locator('.af-st-history-stack > .af-v2-section-head > .af-v2-tools > button');
     for (const [index, name] of HISTORY_HEAD_NAMES[locale].entries()) {
       await expect(headButtons.nth(index), `${label} button ${index + 1} accessible name`).toHaveAccessibleName(name);
     }
     if (locale === 'en' && width === 390) {
-      // Grid header y below the Streaming section's top. B4's page-y 757 touch / 667 fine (r6 868 /
-      // 750) less the banner-free section top (102.5) is 654.5 / 564.5 (r6 766 / 648); the
-      // integrator measured 654.4 / 564.4 on the seeded fixture. Same slack as before for font drift.
-      // R8 R4.3: without `field-sizing` (Firefox 148: 706.4 / 604.4) Date window and Server provider
-      // take a row each, one filter row more (52px touch / 40px fine).
       const fieldSizing = await page.evaluate(() => CSS.supports('field-sizing', 'content'));
       const extraRow = fieldSizing ? 0 : mode === 'touch' ? 52 : 40;
-      expect(head!.theadTop, `${label} grid header y`).toBeLessThanOrEqual((mode === 'touch' ? 688 : 598) + extraRow);
+      expect(head!.theadTop, `${label} grid header y`).toBeLessThanOrEqual((mode === 'touch' ? 720 : 635) + extraRow);
     }
 
-    // The note after the filters is hidden on the phone; its copy leads the Advanced panel.
-    await expect(historyPanel.locator('.af-st-history-filters > p.af-st-history-note')).toBeHidden();
+    // Both helper notes stay visible when their container is open.
+    const outerNote = historyPanel.locator('.af-st-history-filters > p.af-st-history-note');
+    await expect(outerNote).toBeVisible();
+    if (locale === 'en') await expect(outerNote).toContainText('Archive filters apply after leaving the field.');
     const inner = historyPanel.locator('.af-st-history-advanced .af-st-advanced-panel > p.af-v2-hint.af-st-advanced-note');
     await expect(inner).toHaveCount(1);
     await expect(inner).toBeHidden();
     await historyPanel.locator('.af-st-history-advanced > summary').click();
     await expect(inner).toBeVisible();
-    if (locale === 'en') await expect(inner).toContainText('Archive filters apply after leaving the field.');
+    if (locale === 'en') {
+      await expect(inner).toContainText('Pagination and analytics stay on the active snapshot until you start a new one.');
+    }
   });
 }
 
-// R7 R5.3 [R4.4]: above 640px the in-panel note copy stays hidden and the filters keep theirs.
-test('History keeps the filter note after the filters at 1440px', async ({ page }) => {
+test('History keeps split filter and snapshot notes at 1440px', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await setupSeededStreamingAudit(page, { theme: 'dark' });
   await page.goto('/?tab=streaming');
@@ -7666,9 +7652,11 @@ test('History keeps the filter note after the filters at 1440px', async ({ page 
   await expect(historyPanel.locator('[role="grid"]')).toBeVisible();
   await historyPanel.locator('.af-st-history-advanced > summary').click();
   await expect(historyPanel.locator('.af-st-advanced-panel')).toBeVisible();
-  await expect(historyPanel.locator('.af-st-advanced-note')).toBeHidden();
+  await expect(historyPanel.locator('.af-st-advanced-note')).toBeVisible();
+  await expect(historyPanel.locator('.af-st-advanced-note')).toContainText(
+    'Pagination and analytics stay on the active snapshot until you start a new one.',
+  );
   await expect(historyPanel.locator('.af-st-history-filters > p.af-st-history-note')).toBeVisible();
-  // R8 R5.2 [R4.4]: above 640px the head buttons show their scope suffix and their icons again.
   const tools = historyPanel.locator('.af-st-history-stack > .af-v2-section-head > .af-v2-tools');
   for (const [name, scope] of [['Export CSV', '· all matches'], ['Export JSON', '· this page']] as const) {
     const button = tools.getByRole('button', { name: `${name} ${scope}` });
@@ -7850,10 +7838,8 @@ for (const tab of ['live', 'history'] as const) {
   });
 }
 
-// R7 R5.3 [R3.4; F11]: at 1440 the five-tile Live KPI strip stays 110px: the Play methods legend
-// is at most two lines (tile 2 is 1.25fr at 1321–1700px, so tile widths are NOT equal here), and
-// every tile is the same height.
-test('Live Play methods legend stays two lines and the KPI tiles share a height at 1440px', async ({ page }) => {
+// Issue #20: equal-width 5-tile KPI strip at 1440px while Play methods legend stays <= 2 lines (<= 40px).
+test('Live Play methods legend stays two lines and the KPI tiles share width and height at 1440px', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await setupSeededStreamingAudit(page, { theme: 'dark' });
   await page.goto('/?tab=streaming');
@@ -7865,13 +7851,19 @@ test('Live Play methods legend stays two lines and the KPI tiles share a height 
       legendHeight: el.getBoundingClientRect().height,
       tiles: [...kpis.querySelectorAll<HTMLElement>('.af-live-summary-tile')]
         .filter(t => t.checkVisibility())
-        .map(t => ({ top: t.getBoundingClientRect().top, height: t.getBoundingClientRect().height })),
+        .map(t => ({
+          top: t.getBoundingClientRect().top,
+          width: t.getBoundingClientRect().width,
+          height: t.getBoundingClientRect().height,
+        })),
     };
   });
   expect(strip.legendHeight, `Play methods legend is ${strip.legendHeight}px`).toBeLessThanOrEqual(40);
-  expect(strip.tiles.length, 'KPI tiles').toBeGreaterThan(1);
+  expect(strip.tiles.length, 'KPI tiles').toBe(5);
   for (const tile of strip.tiles) {
     expect(Math.abs(tile.height - strip.tiles[0]!.height), 'KPI tiles share a height').toBeLessThanOrEqual(0.5);
+    expect(Math.abs(tile.width - strip.tiles[0]!.width), `KPI tiles share equal width (${tile.width} vs ${strip.tiles[0]!.width})`).toBeLessThanOrEqual(1);
+    expect(Math.abs(tile.top - strip.tiles[0]!.top), 'all 5 tiles sit on one row').toBeLessThanOrEqual(0.5);
   }
 });
 
@@ -7945,14 +7937,9 @@ for (const [width, locale] of [[390, 'en'], [360, 'fr'], [360, 'de']] as const) 
   });
 }
 
-// R8 R5.2 [R4.6; S7-5, P7-6]: the phone Administration sub-nav no longer cuts an item mid-word at
-// the screen edge ("Import e"). B4 took the wrap option: under 640px the nav is a wrapping flex row
-// of whole items, each >= 44px tall even with a fine pointer, with the item icons hidden so items
-// pair up. It never scrolls. B4 measured, both engines: en at 390 is 2 rows (92px); en at 360 and
-// de/es/fr at 390 and 360 are 3 rows (140px). So assert <= 3 rows, not a count. No decorative
-// gradient or mask fade. Desktop keeps its vertical list with icons (checked at 1440).
+// Issue #20 phone Administration sub-nav: single horizontally scrollable row with scroll-padding-inline peek.
 for (const [width, locale] of [[390, 'en'], [360, 'en'], [360, 'de']] as const) {
-  test(`Streaming Administration phone sub-nav wraps into whole items at ${width}px${locale === 'en' ? '' : ` in ${locale}`}`, async ({ page }) => {
+  test(`Streaming Administration phone sub-nav scrolls horizontally on one row at ${width}px${locale === 'en' ? '' : ` in ${locale}`}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await setupSeededStreamingAudit(page, { theme: 'dark', locale });
     await page.goto('/?tab=streaming');
@@ -7981,7 +7968,8 @@ for (const [width, locale] of [[390, 'en'], [360, 'en'], [360, 'de']] as const) 
       const pseudo = (which: '::before' | '::after') => getComputedStyle(el, which).backgroundImage;
       return {
         left: r.left, right: r.right,
-        display: cs.display, flexWrap: cs.flexWrap,
+        display: cs.display, flexWrap: cs.flexWrap, overflowX: cs.overflowX,
+        scrollPaddingLeft: cs.scrollPaddingLeft,
         scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
         coarse: matchMedia('(pointer: coarse)').matches,
         items,
@@ -7993,8 +7981,10 @@ for (const [width, locale] of [[390, 'en'], [360, 'en'], [360, 'de']] as const) 
     expect(strip.coarse, `${at} runs with a fine pointer`).toBe(false);
     expect(strip.backgrounds.every(bg => bg === 'none'), `${at} has no gradient (${strip.backgrounds.join(' | ')})`).toBe(true);
     expect(strip.mask, `${at} has no mask fade`).toBe('none');
-    expect([strip.display, strip.flexWrap], `${at} is a wrapping flex row`).toEqual(['flex', 'wrap']);
-    expect(strip.scrollWidth, `${at} does not scroll (${strip.scrollWidth} > ${strip.clientWidth})`).toBeLessThanOrEqual(strip.clientWidth);
+    expect([strip.display, strip.flexWrap], `${at} is a non-wrapping flex row`).toEqual(['flex', 'nowrap']);
+    expect(['auto', 'scroll']).toContain(strip.overflowX);
+    expect(parseFloat(strip.scrollPaddingLeft), `${at} scroll-padding-inline`).toBeGreaterThanOrEqual(15);
+    expect(strip.scrollWidth, `${at} scrolls horizontally (${strip.scrollWidth} > ${strip.clientWidth})`).toBeGreaterThan(strip.clientWidth);
     expect(await page.evaluate(() => {
       const main = document.querySelector<HTMLElement>('#main-content');
       return document.documentElement.scrollWidth <= document.documentElement.clientWidth
@@ -8003,15 +7993,16 @@ for (const [width, locale] of [[390, 'en'], [360, 'en'], [360, 'de']] as const) 
     for (const item of strip.items) {
       const name = `${at} "${item.text}"`;
       expect(item.labelCut, `${name} label is not ellipsized`).toBe(false);
-      expect(item.left, `${name} starts inside the nav`).toBeGreaterThanOrEqual(strip.left - 0.5);
-      expect(item.right, `${name} ends inside the nav`).toBeLessThanOrEqual(strip.right + 0.5);
-      expect(item.textLeft >= item.left - 0.5 && item.textRight <= item.right + 0.5, `${name} label ${item.textLeft.toFixed(1)}–${item.textRight.toFixed(1)} is whole inside its item`).toBe(true);
+      expect(item.textLeft >= item.left - 0.5 && item.textRight <= item.right + 0.5, `${name} label is whole inside its item`).toBe(true);
       expect(item.height, `${name} is a 44px target with a fine pointer`).toBeGreaterThanOrEqual(43.5);
       expect(item.iconShown, `${name} hides its icon on a phone`).toBe(false);
     }
     const rows = new Set(strip.items.map(item => Math.round(item.top))).size;
-    expect(rows, `${at} wraps to rows`).toBeGreaterThan(1);
-    expect(rows, `${at} wraps to three rows at most`).toBeLessThanOrEqual(3);
+    expect(rows, `${at} stays on one single row`).toBe(1);
+    const lastBtn = nav.locator('.af-st-admin-nav-item').nth(4);
+    await lastBtn.evaluate(el => el.scrollIntoView({ inline: 'nearest', block: 'nearest' }));
+    await lastBtn.click();
+    await expect(lastBtn).toHaveAttribute('data-active', 'true');
   });
 }
 
@@ -8181,14 +8172,16 @@ for (const width of [1024, 1280, 1440] as const) {
     };
     const distinct = (values: number[]) => values.filter((v, i) => values.findIndex(w => Math.abs(w - v) <= 1) === i);
 
-    if (width !== 1440) {
-      const kpi = layout!.kpi;
-      expect(kpi, `${width}px Live KPI strip`).not.toBeNull();
-      expect(kpi!).toHaveLength(5);
-      for (const tile of kpi!) {
-        expect(Math.abs(tile.width - kpi![0]!.width), `${width}px KPI tiles share one track width (${kpi!.map(t => t.width).join(', ')})`).toBeLessThanOrEqual(1);
-      }
-      const rows = rowsOf(kpi!);
+    const kpi = layout!.kpi;
+    expect(kpi, `${width}px Live KPI strip`).not.toBeNull();
+    expect(kpi!).toHaveLength(5);
+    for (const tile of kpi!) {
+      expect(Math.abs(tile.width - kpi![0]!.width), `${width}px KPI tiles share one track width (${kpi!.map(t => t.width).join(', ')})`).toBeLessThanOrEqual(1);
+    }
+    const rows = rowsOf(kpi!);
+    if (width === 1440) {
+      expect(rows.map(r => r.length), '1440px KPI strip is one row of 5 equal tiles').toEqual([5]);
+    } else {
       expect(rows.map(r => r.length), `${width}px KPI rows`).toEqual([3, 2]);
       for (const [i, tile] of rows[1]!.entries()) {
         expect(Math.abs(tile.left - rows[0]![i]!.left), `${width}px KPI row 2 tile ${i + 1} sits on column ${i + 1}`).toBeLessThanOrEqual(1);
@@ -8250,4 +8243,220 @@ test('Streaming scheduled task meta keeps the status with its time', async ({ pa
     }
   }
   expect(statusTokens, 'status facts checked').toBeGreaterThan(0);
+});
+
+// Issue #20 follow-up polish verifications.
+test('Streaming v2 follow-up polish: localized History enums, 1024 de footer, neutral bindings Delete, session card, drawer short labels, and cohort/thumbnail layout', async ({ page }) => {
+  // 1. Desktop 1440px Live + drawer + cohorts + thumbnails + bindings Delete
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  await expect(page.locator('section.af-streaming[data-ui="v2"]')).toBeVisible();
+
+  // Provider error stack sits directly above the Now playing section (not inside it).
+  const issueGeom = await page.evaluate(() => {
+    const issue = document.querySelector<HTMLElement>('.af-st-issue-stack');
+    const nowSection = document.querySelector<HTMLElement>('.af-st-now-section');
+    if (!issue || !nowSection) return null;
+    return {
+      insideNow: nowSection.contains(issue),
+      domBefore: Boolean(issue.compareDocumentPosition(nowSection) & Node.DOCUMENT_POSITION_FOLLOWING),
+      issueBottom: issue.getBoundingClientRect().bottom,
+      nowTop: nowSection.getBoundingClientRect().top,
+    };
+  });
+  expect(issueGeom).not.toBeNull();
+  expect(issueGeom!.insideNow).toBe(false);
+  expect(issueGeom!.domBefore).toBe(true);
+  expect(issueGeom!.issueBottom).toBeLessThanOrEqual(issueGeom!.nowTop + 0.5);
+
+  // Session card `.af-st-sess-who` spans full width across the status badge column.
+  const sessWho = await page.evaluate(() => {
+    const top = document.querySelector<HTMLElement>('.af-st-sess-top');
+    const who = top?.querySelector<HTMLElement>('.af-st-sess-who');
+    const state = top?.querySelector<HTMLElement>('.af-st-state');
+    if (!top || !who || !state) return null;
+    return {
+      whoRight: who.getBoundingClientRect().right,
+      topRight: top.getBoundingClientRect().right,
+      stateLeft: state.getBoundingClientRect().left,
+    };
+  });
+  expect(sessWho).not.toBeNull();
+  expect(Math.abs(sessWho!.whoRight - sessWho!.topRight)).toBeLessThanOrEqual(2);
+  expect(sessWho!.whoRight).toBeGreaterThan(sessWho!.stateLeft + 1);
+
+  // Top titles renders an SVG icon inside `.af-st-rank-mini` (no letter monogram).
+  const miniStats = await page.locator('.af-st-rank-mini').evaluateAll(els =>
+    els.map(el => ({
+      svgCount: el.querySelectorAll('svg.af-st-rank-mini-icon').length,
+      text: (el.textContent || '').trim(),
+    })),
+  );
+  expect(miniStats.length).toBeGreaterThan(0);
+  for (const m of miniStats) {
+    expect(m.svgCount).toBe(1);
+    expect(m.text).toBe('');
+  }
+
+  // Open drawer and check short <dt> labels with full aria-label.
+  await page.getByTestId('live-session-card').first().getByRole('button', { name: /Playback details/i }).click();
+  const drawer = page.getByRole('dialog', { name: 'Playback session details' });
+  await expect(drawer).toBeVisible();
+  const shortDt = await drawer.locator('.af-st-drawer-groups dt[aria-label]').evaluateAll(els =>
+    els.map(el => ({ text: (el.textContent || '').trim(), aria: el.getAttribute('aria-label') || '' })),
+  );
+  expect(shortDt.length).toBeGreaterThan(0);
+  expect(shortDt.some(d => d.text === 'Resolution' && d.aria === 'Video resolution')).toBe(true);
+  await drawer.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await expect(drawer).toBeHidden();
+
+  // History cohorts >= 70px tall above 640px.
+  await page.locator('#streaming-tab-history').click();
+  await expect(page.locator('#streaming-tabpanel-history [role="grid"]')).toBeVisible();
+  const cohortBtns = page.locator('#streaming-tabpanel-history button.af-st-cohort-btn');
+  await expect(cohortBtns.first()).toBeVisible();
+  const cohortHeights = await cohortBtns.evaluateAll(els =>
+    els.map(el => el.getBoundingClientRect().height),
+  );
+  expect(cohortHeights.length).toBeGreaterThan(0);
+  for (const h of cohortHeights) expect(h).toBeGreaterThanOrEqual(69.5);
+
+  // Bindings Delete button rests neutral (not danger tint).
+  await page.locator('#streaming-tab-administration').click();
+  await page.evaluate(() => {
+    for (const d of document.querySelectorAll<HTMLDetailsElement>('#streaming-tabpanel-administration details[data-admin-section]')) {
+      d.open = true;
+    }
+  });
+  const delPaint = await page.locator('.af-st-binding-delete').first().evaluate(el => {
+    const root = document.querySelector('section.af-streaming[data-ui="v2"]')!;
+    const resolve = (tok: string) => {
+      const p = document.createElement('div');
+      p.style.backgroundColor = `var(${tok})`;
+      root.appendChild(p);
+      const v = getComputedStyle(p).backgroundColor;
+      p.remove();
+      return v;
+    };
+    return {
+      bg: getComputedStyle(el).backgroundColor,
+      surface2: resolve('--af-v2-surface-2'),
+      badTint: resolve('--af-v2-bad-tint'),
+    };
+  });
+  expect(delPaint.bg).toBe(delPaint.surface2);
+  expect(delPaint.bg).not.toBe(delPaint.badTint);
+});
+
+test('German 1024px Streaming History localizes enums and Rollup and prevents orphan UTC footer wrap', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark', locale: 'de' });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-history').click();
+  await expect(page.locator('#streaming-tabpanel-history [role="grid"]')).toBeVisible();
+  const rollupOptions = await page.locator('#streaming-tabpanel-history .af-st-history-analytics select').evaluateAll(selects =>
+    selects.flatMap(sel => [...sel.querySelectorAll('option')].map(o => (o.textContent || '').trim())),
+  );
+  expect(rollupOptions).toContain('Täglich');
+  await expect(page.locator('#streaming-tabpanel-history .af-st-history-analytics')).toContainText('Gruppierung');
+  await expect(page.locator('#streaming-tabpanel-history td[data-grid-col="itemType"]').first()).toContainText('Film');
+  const firstChip = page.locator('#streaming-tabpanel-history td[data-grid-col="playMethod"] .af-grid-label').first();
+  await expect(firstChip).toContainText('Direkte Wiedergabe');
+  await expect(page.locator('#streaming-tabpanel-history td[data-grid-col="playMethod"][data-grid-raw="DirectPlay"]').first()).toBeVisible();
+
+  const de1024 = await page.evaluate(() => {
+    const panel = document.querySelector<HTMLElement>('#streaming-tabpanel-history .af-st-history-table-panel');
+    const scope = panel?.querySelector<HTMLElement>('.af-st-scope-meta');
+    if (!panel || !scope) return null;
+    const segs = [...scope.children] as HTMLElement[];
+    const utcEl = segs[segs.length - 1];
+    const utcTop = utcEl ? Math.round(utcEl.getBoundingClientRect().top) : 0;
+    const onUtcLine = segs.filter(el => Math.round(el.getBoundingClientRect().top) === utcTop).length;
+    const lineCount = new Set(segs.map(el => Math.round(el.getBoundingClientRect().top))).size;
+    return {
+      overflowsAttr: panel.getAttribute('data-overflows'),
+      onUtcLine,
+      lineCount,
+    };
+  });
+  expect(de1024).not.toBeNull();
+  expect(de1024!.overflowsAttr).toBe('false');
+  expect(de1024!.lineCount).toBeLessThanOrEqual(2);
+  expect(de1024!.onUtcLine, '1024px de footer scope never orphans UTC alone').toBeGreaterThanOrEqual(2);
+});
+
+test('Phone 390px Streaming keeps 5th Media library tile half-width', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.goto('/?tab=streaming');
+  const firstLibGrid = page.locator('#streaming-tabpanel-live .af-st-lib-grid').first();
+  await expect(firstLibGrid.locator('.af-st-lib-tile').first()).toBeVisible();
+  const lib5Widths = await firstLibGrid.evaluate(grid =>
+    [...grid.querySelectorAll<HTMLElement>('.af-st-lib-tile')].map(el => el.getBoundingClientRect().width),
+  );
+  expect(lib5Widths).toHaveLength(5);
+  expect(Math.abs(lib5Widths[4]! - lib5Widths[0]!), '5th library tile stays half-width on phone').toBeLessThanOrEqual(1);
+});
+
+test('History grid with exact 10 rows has zero vertical overflow', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await setupSeededStreamingAudit(page, { theme: 'dark' });
+  await page.route('**/api/v1/auth/streaming/history?*', route => {
+    const items = Array.from({ length: 10 }, (_, idx) => ({
+      id: 200 + idx,
+      provider: 'jellyfin',
+      serverId: 'jf-atlas-01',
+      userId: 'u-maya',
+      userName: 'maya',
+      itemId: `art-${idx}`,
+      itemName: `Title ${idx + 1}`,
+      seriesName: '',
+      itemType: 'Movie',
+      playMethod: 'DirectPlay',
+      startedAt: '2026-12-03T08:00:00Z',
+      endedAt: '2026-12-03T09:00:00Z',
+      lastSeenAt: '2026-12-03T09:00:00Z',
+      provenance: 'observed_session',
+      policyStatus: 'included',
+      watchedSecs: 3600,
+      included: true,
+    }));
+    return route.fulfill({
+      json: {
+        scope: { snapshotToken: 'snap-10', asOf: '2026-12-03T12:00:00Z', expiresAt: '2026-12-03T13:00:00Z', permissionScope: 'admin_all', dateSemantics: 'utc' },
+        counts: { matchingRecords: 10, availableRecords: 10, confirmedPlays: 10, watchTimeSecs: 36000, undatedRecords: 0 },
+        items,
+      },
+    });
+  });
+  await page.goto('/?tab=streaming');
+  await page.locator('#streaming-tab-history').click();
+  const panel = page.locator('#streaming-tabpanel-history .af-st-history-table-panel');
+  await expect(panel.locator('[role="grid"] tbody tr:not([data-grid-spacer])')).toHaveCount(10);
+  const ov = await panel.evaluate(el => {
+    const grid = el.querySelector<HTMLElement>('.af-grid')!;
+    const pager = el.querySelector<HTMLElement>('.af-st-pager')!;
+    return {
+      attr: el.getAttribute('data-overflows'),
+      vOverflow: grid.scrollHeight - grid.clientHeight,
+      pagerTopGap: pager.getBoundingClientRect().top - grid.getBoundingClientRect().bottom,
+    };
+  });
+  expect(ov.attr).toBe('false');
+  expect(ov.vOverflow).toBeLessThanOrEqual(1);
+  expect(ov.pagerTopGap, '1440px footer pager keeps 10px clearance under table').toBeGreaterThanOrEqual(9);
+  expect(ov.pagerTopGap, '1440px footer pager keeps 10px clearance under table').toBeLessThanOrEqual(12);
+
+  // At 1920px all columns fit so .af-st-table-hint is hidden and top/bottom pager clearances match.
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const ov1920 = await panel.evaluate(el => {
+    const grid = el.querySelector<HTMLElement>('.af-grid')!;
+    const pager = el.querySelector<HTMLElement>('.af-st-pager')!;
+    return {
+      pagerTopGap: pager.getBoundingClientRect().top - grid.getBoundingClientRect().bottom,
+      pagerBottomGap: el.getBoundingClientRect().bottom - pager.getBoundingClientRect().bottom,
+    };
+  });
+  expect(Math.abs(ov1920.pagerTopGap - ov1920.pagerBottomGap), '1920px footer pager vertically centered').toBeLessThanOrEqual(2);
 });

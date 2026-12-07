@@ -183,6 +183,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
     let result = RwSignal::new(None::<String>);
     let export_omitted = RwSignal::new(None::<OmittedSamples>);
     let generation = RwSignal::new(0u64);
+    let has_file = RwSignal::new(false);
     let export_abort = StoredValue::new_local(web_sys::AbortController::new().ok());
     on_cleanup(move || {
         export_abort.with_value(|controller| {
@@ -543,10 +544,13 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                         type="file"
                         class="af-v2-input af-st-file-input"
                         accept=".json,application/json"
+                        data-has-file=move || has_file.get().to_string()
                         disabled=move || busy.get()
                         on:change=move |e| {
                             let input = event_target::<web_sys::HtmlInputElement>(&e);
-                            if let Some(file) = input.files().and_then(|files| files.get(0)) {
+                            let file = input.files().and_then(|files| files.get(0));
+                            has_file.set(file.is_some());
+                            if let Some(file) = file {
                                 invalidate.run(());
                                 if file.size() > MAX_ARCHIVE_RAW_BYTES as f64 {
                                     result.set(Some(ERR_ARCHIVE_FILE_TOO_LARGE.into()));

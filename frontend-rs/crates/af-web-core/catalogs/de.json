@@ -2127,7 +2127,7 @@
   "Revoke this WireGuard peer?": "Diesen WireGuard-Peer widerrufen?",
   "Role": "Rolle",
   "Rollback is managed by the host updater; this server does not expose a rollback API.": "Rollback wird vom Host-Updater verwaltet; Dieser Server stellt keine Rollback-API zur Verfügung.",
-  "Rollup ": "Rollup",
+  "Rollup ": "Gruppierung",
   "Routes": {
     "signIn": "Anmelden",
     "consentHeading": "Bedienereingriff erforderlich",
@@ -2608,7 +2608,7 @@
   "Undo": "Rückgängig",
   "Unexpected action response. Refresh the inbox to confirm the result.": "Unerwartete Aktionsreaktion. Aktualisieren Sie den Posteingang, um das Ergebnis zu bestätigen.",
   "Unexpected analytics worker response": "Unerwartete Antwort des Analyse-Workers",
-  "Unexpected audit export worker response": "Unerwartete Reaktion des Audit-Exportarbeiters",
+  "Unexpected audit export worker response": "Unerwartete Antwort des Audit-Export-Workers",
   "Unexpected chunk upload completion state": "Unerwarteter Abschlussstatus beim Block-Upload",
   "Unexpected export worker response": "Unerwartete Antwort des Export-Workers",
   "Uninstall started for {id}": "Die Deinstallation für {id} wurde gestartet",
@@ -3968,6 +3968,18 @@
   "{count} rows": "{count} Zeilen",
   "VPN runner unavailable": "VPN-Runner nicht verfügbar",
   "Available in Marketplace": "Im Marketplace verfügbar",
+  "Filter this page": "Diese Seite filtern",
+  "Archive filters apply after leaving the field.": "Archivfilter gelten nach dem Verlassen des Feldes.",
+  "Pagination and analytics stay on the active snapshot until you start a new one.": "Seitenwechsel und Analysen bleiben auf dem aktiven Snapshot, bis Sie einen neuen starten.",
+  "Complete filtered snapshot": "Vollständiger gefilterter Snapshot",
+  "Resolution": "Auflösung",
+  "Codec": "Codec",
+  "Range": "Dynamikbereich",
+  "Layout": "Layout",
+  "Engine": "Engine",
+  "Progress": "Fortschritt",
+  "Speed": "Geschwindigkeit",
+  "FPS": "FPS",
   "NetworkSummary": {
     "connectedOfTotal": "{connected} von {total} verbunden"
   }
