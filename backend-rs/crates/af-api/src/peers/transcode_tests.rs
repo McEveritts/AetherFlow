@@ -1044,6 +1044,37 @@ async fn wait_for_job_count(db: &Arc<StdMutex<Connection>>, expected: usize) -> 
     jobs
 }
 
+/// RAII guard for in-process `run_shim_protocol` tests: temporarily points process `cwd` and
+/// `TMPDIR` at a neutral `/tmp` fixture directory so tests do not fail when the cargo test
+/// runner itself is launched from a checkout under `/home` (or with `TMPDIR` under `/home`).
+struct ScopedShimProcessEnv {
+    prev_cwd: PathBuf,
+    prev_tmpdir: Option<std::ffi::OsString>,
+}
+
+impl ScopedShimProcessEnv {
+    fn enter(dir: &Path) -> Self {
+        let prev_cwd = std::env::current_dir().expect("read current_dir");
+        let prev_tmpdir = std::env::var_os("TMPDIR");
+        std::env::set_current_dir(dir).expect("set neutral test cwd");
+        std::env::set_var("TMPDIR", dir);
+        Self {
+            prev_cwd,
+            prev_tmpdir,
+        }
+    }
+}
+
+impl Drop for ScopedShimProcessEnv {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.prev_cwd);
+        match &self.prev_tmpdir {
+            Some(val) => std::env::set_var("TMPDIR", val),
+            None => std::env::remove_var("TMPDIR"),
+        }
+    }
+}
+
 /// Helper to create a pipe with `input` written and write-end closed, returning an `OwnedFd`
 /// suitable for passing to `af_transcode::shim::run_shim_protocol`.
 fn make_stdin_pipe(input: &[u8]) -> std::os::fd::OwnedFd {
@@ -1082,6 +1113,7 @@ async fn end_to_end_local_fixture_relay_stdout_stderr_stdin_and_exit_code() {
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_800_910_000);
     let tmp = ShortTempDir::new("e2e");
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_a = FakePeerRunner::new(fixture_wg_pubkey(211), ip_a, 51821);
@@ -1436,6 +1468,7 @@ async fn pre_start_unreachable_worker_falls_back_locally_or_fails_over() {
     let (ip_a, ip_dead, ip_live) = (ips[0], ips[1], ips[2]);
     let clock = TestClock::new(1_800_950_000);
     let tmp = ShortTempDir::new("failover");
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     // Allocate an immediately-closed port on ip_dead so connect() returns ECONNREFUSED instantly.
@@ -3103,6 +3136,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_801_050_000);
     let tmp = ShortTempDir::new("pol");
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_a = FakePeerRunner::new(fixture_wg_pubkey(214), ip_a, 51821);
@@ -3950,6 +3984,7 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
     let (ip_ctrl, ip_compute_only, ip_vk_video) = (ips[0], ips[1], ips[2]);
     let clock = TestClock::new(1_801_090_000);
     let tmp = ShortTempDir::new("vkv");
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_ctrl = FakePeerRunner::new(fixture_wg_pubkey(233), ip_ctrl, 51821);
@@ -5044,6 +5079,7 @@ async fn so_peercred_attribution_force_local_and_source_app_persistence() {
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_800_985_000);
     let tmp = ShortTempDir::new("cred");
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let tc_runner_a = FakePeerTranscodeRunner::new_arc();
@@ -6924,7 +6960,7 @@ async fn f01_realistic_jellyfin_10_10_hls_offloads_through_dispatcher_and_worker
                 "/tmp/outside-root.mp4".into(),
             ],
             cwd: "/".into(),
-            env_subset: jf_env,
+            env_subset: jf_env.clone(),
         }),
     )
     .await
@@ -6934,6 +6970,331 @@ async fn f01_realistic_jellyfin_10_10_hls_offloads_through_dispatcher_and_worker
         matches!(outside_reply, Frame::RunLocal),
         "outside-root final output after unrecognized flag must fail closed to Frame::RunLocal, got {outside_reply:?}"
     );
+
+    // Every rereview-r2 attack argv and deny-zone escape MUST force Frame::RunLocal through the dispatcher.
+    let rereview_r2_attacks: Vec<(&str, StartRequest)> = vec![
+        (
+            "finding 1: -progress:0 outside root",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-progress:0".into(),
+                    "/tmp/evil.txt".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 1: -f:0 tee outside root",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-map".into(),
+                    "0:v".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-f:0".into(),
+                    "tee".into(),
+                    "-y".into(),
+                    "/var/cache/jellyfin/transcodes/ok.ts|/tmp/evil.ts".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 1: -report:0 / -vstats:0",
+            StartRequest {
+                args: vec![
+                    "-report:0".into(),
+                    "-vstats:0".into(),
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 1: -progress:0 SSRF",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-progress:0".into(),
+                    "http://169.254.169.254/exfil".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 1: -f:0 tee SSRF",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-map".into(),
+                    "0:v".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-f:0".into(),
+                    "tee".into(),
+                    "-y".into(),
+                    "/var/cache/jellyfin/transcodes/ok.ts|[f=mpegts]http://169.254.169.254/exfil"
+                        .into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 1: -filter_complex:0 double-escaped movie SSRF",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-filter_complex:0".into(),
+                    r"movie=filename=http\\://169.254.169.254\\:80/ssrf.mp4[v]".into(),
+                    "-map".into(),
+                    "[v]".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 1: -f:0 lavfi -i double-escaped movie SSRF",
+            StartRequest {
+                args: vec![
+                    "-f:0".into(),
+                    "lavfi".into(),
+                    "-i".into(),
+                    r"movie=http\\://169.254.169.254\\:80/ssrf.mp4".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 2: -segment_header_filename outside root",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-f".into(),
+                    "segment".into(),
+                    "-segment_header_filename".into(),
+                    "/tmp/evil_hdr.bin".into(),
+                    "/var/cache/jellyfin/transcodes/seg%d.mkv".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 2: -hls_master_name ../../silo/pwn.m3u8 with cwd=/",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-f".into(),
+                    "dash".into(),
+                    "-hls_playlist".into(),
+                    "1".into(),
+                    "-hls_master_name".into(),
+                    "../../silo/pwn.m3u8".into(),
+                    "/var/cache/jellyfin/transcodes/manifest.mpd".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 2: -single_file_name ../../silo/pwn.m4s with cwd=/",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-f".into(),
+                    "dash".into(),
+                    "-single_file".into(),
+                    "1".into(),
+                    "-single_file_name".into(),
+                    "../../silo/pwn.m4s".into(),
+                    "/var/cache/jellyfin/transcodes/manifest.mpd".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 2: -header outside root",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-map".into(),
+                    "0:v".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-f".into(),
+                    "webm_chunk".into(),
+                    "-header".into(),
+                    "/tmp/evil_webm.hdr".into(),
+                    "/var/cache/jellyfin/transcodes/chunk_%d.chk".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "finding 2: -x265-stats outside root",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-x265-params".into(),
+                    "pass=1".into(),
+                    "-x265-stats".into(),
+                    "/tmp/evil_x265.log".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "deny-zone: unknown AVOption targeting /etc",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-unknown_avopt".into(),
+                    "/etc/passwd".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "deny-zone: unknown AVOption targeting worker runtime dir",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-unknown_avopt".into(),
+                    "/run/aetherflow-transcode-worker/pwn".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "deny-zone: filter sub-value subtitles=f=/var/cache/silo/...",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-vf".into(),
+                    "subtitles=f=/var/cache/silo/transcode/sub.ass".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+        (
+            "deny-zone: unknown AVOption relative ../ traversal into silo",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/media/Movies/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-unknown_dash_opt".into(),
+                    "../../silo/pwn.m3u8".into(),
+                    "/var/cache/jellyfin/transcodes/manifest.mpd".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: jf_env.clone(),
+            },
+        ),
+    ];
+
+    for (label, req) in rereview_r2_attacks {
+        let mut s = UnixStream::connect(&disp_sock).await.unwrap();
+        write_frame(&mut s, &Frame::Start(req)).await.unwrap();
+        let reply = read_frame(&mut s).await.unwrap().unwrap();
+        assert!(
+            matches!(reply, Frame::RunLocal),
+            "expected Frame::RunLocal for '{label}', got {reply:?}"
+        );
+    }
+
+    // Finding 3: valid job with trailing `-loglevel error` and /usr/share/fonts MUST offload cleanly.
+    let mut stream_trailing = UnixStream::connect(&disp_sock).await.unwrap();
+    write_frame(
+        &mut stream_trailing,
+        &Frame::Start(StartRequest {
+            args: vec![
+                "-i".into(),
+                "file:/media/Movies/x.mkv".into(),
+                "-vf".into(),
+                "subtitles=f='/var/lib/jellyfin/data/subtitles/sub.ass':fontsdir='/usr/share/fonts'"
+                    .into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                "-loglevel".into(),
+                "error".into(),
+            ],
+            cwd: "/".into(),
+            env_subset: jf_env,
+        }),
+    )
+    .await
+    .unwrap();
+    let trailing_reply = read_frame(&mut stream_trailing).await.unwrap().unwrap();
+    assert!(
+        matches!(trailing_reply, Frame::Started),
+        "valid Jellyfin job with trailing -loglevel error and /usr/share/fonts must offload, got {trailing_reply:?}"
+    );
+    drop(stream_trailing);
 
     stop_dispatcher(&rt_a).await;
     let _ = w_stop.send(true);

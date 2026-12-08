@@ -5526,63 +5526,14 @@ fn path_within_component_root(path: &str, root: &str) -> bool {
     argv::path_within_root_component_boundary(path.trim(), root.trim())
 }
 
-fn normalize_lexical_abs_path(raw: &str, cwd: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return None;
-    }
-    let joined = if trimmed.starts_with('/') {
-        trimmed.to_string()
-    } else if cwd.starts_with('/') {
-        format!("{}/{trimmed}", cwd.trim_end_matches('/'))
-    } else {
-        return None;
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in joined.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        Some("/".to_string())
-    } else {
-        Some(format!("/{}", parts.join("/")))
-    }
-}
-
-fn unescape_ffmpeg_path_value(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = if (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
-        || (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
-    {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
-    let mut out = String::with_capacity(stripped.len());
-    let mut chars = stripped.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Checks whether a job attributed to `source_app` references any path (via `cwd`, `env_subset`,
-/// or `args`) inside `forbidden_roots` (another registered app's cache/state directories or
-/// `/etc/{jellyfin,silo}`). Uses `af_transcode::argv::extract_referenced_paths` and
-/// `af_transcode::argv::path_within_root_component_boundary` plus `cwd`, `env_subset`, `-/...`
-/// file-value flag, and defense-in-depth checks.
+/// Checks whether a job attributed to `source_app` references any restricted path (via `cwd`,
+/// `env_subset`, or any argv token / `key=value` / delimited sub-value) inside:
+/// - `forbidden_roots` (another registered app's cache/state directories or `/etc/{jellyfin,silo}`), OR
+/// - `af_transcode::argv::SYSTEM_DENY_ZONE_ROOTS` (worker runtime/cache dirs, `/etc`, `/root`,
+///   `/home`, `/proc`, `/sys`, `/boot`, `/var/lib` except `source_app`'s own state dir, and `/run`).
+///
+/// Delegates to the generic fail-closed scanner [`af_transcode::argv::first_deny_zone_violation`]
+/// so unknown file-writing AVOptions cannot bypass isolation.
 pub(crate) fn first_cross_app_isolation_violation(
     source_app: TranscodeAppId,
     args: &[String],
@@ -5590,156 +5541,15 @@ pub(crate) fn first_cross_app_isolation_violation(
     env_subset: &[(String, String)],
     forbidden_roots: &[String],
 ) -> Option<String> {
-    if forbidden_roots.is_empty() {
-        return None;
-    }
-
-    let check_path = |raw: &str| -> Option<String> {
-        if raw.contains('\0') {
-            return Some("contains null byte".to_string());
-        }
-        let normalized = normalize_lexical_abs_path(raw, cwd)?;
-        for root in forbidden_roots {
-            if path_within_component_root(&normalized, root) {
-                return Some(format!(
-                    "path '{normalized}' lies inside restricted app root '{root}'"
-                ));
-            }
-        }
-        None
-    };
-
-    // 1. Validate `cwd` itself.
-    if cwd.contains('\0') {
-        return Some(format!(
-            "cross-app isolation ({}): cwd contains null byte",
-            source_app.as_str()
-        ));
-    }
-    if let Some(reason) = check_path(cwd) {
-        return Some(format!(
-            "cross-app isolation ({}): cwd {reason}",
-            source_app.as_str()
-        ));
-    }
-
-    // 2. Validate `env_subset` entries (TMPDIR, FONTCONFIG_FILE, FFREPORT, etc.).
-    for (key, val) in env_subset {
-        if val.contains('\0') {
-            return Some(format!(
-                "cross-app isolation ({}): env {key} contains null byte",
-                source_app.as_str()
-            ));
-        }
-        if let Some(reason) = check_path(val) {
-            return Some(format!(
-                "cross-app isolation ({}): env {key} {reason}",
-                source_app.as_str()
-            ));
-        }
-        for segment in val.split(':') {
-            let trimmed = segment.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(reason) = check_path(trimmed) {
-                return Some(format!(
-                    "cross-app isolation ({}): env {key} {reason}",
-                    source_app.as_str()
-                ));
-            }
-            if let Some((_, rhs)) = trimmed.split_once('=') {
-                if let Some(reason) = check_path(rhs) {
-                    return Some(format!(
-                        "cross-app isolation ({}): env {key} {reason}",
-                        source_app.as_str()
-                    ));
-                }
-            }
+    let (mut deny_roots, allow_exceptions) = argv::deny_zones_for_app(source_app);
+    for root in forbidden_roots {
+        let trimmed = root.trim();
+        if !trimmed.is_empty() && !deny_roots.contains(&trimmed) {
+            deny_roots.push(trimmed);
         }
     }
-
-    // 3. Validate all filesystem paths extracted by `af_transcode::argv::extract_referenced_paths`
-    //    (covers `-i`, outputs, file-taking CLI options, `-f tee` slaves, protocol wrappers, and
-    //    filtergraph file args), plus `-/...` file-value flags and raw defense-in-depth checks.
-    for (idx, arg) in args.iter().enumerate() {
-        if arg.contains('\0') {
-            return Some(format!(
-                "cross-app isolation ({}): argv contains null byte",
-                source_app.as_str()
-            ));
-        }
-        if arg.starts_with("-/") {
-            if let Some(val) = args.get(idx + 1) {
-                if let Some(reason) = check_path(val) {
-                    return Some(format!(
-                        "cross-app isolation ({}): argv {arg} {reason}",
-                        source_app.as_str()
-                    ));
-                }
-            }
-        }
-    }
-
-    for referenced in argv::extract_referenced_paths(args, cwd) {
-        if let Some(reason) = check_path(&referenced) {
-            return Some(format!(
-                "cross-app isolation ({}): argv {reason}",
-                source_app.as_str()
-            ));
-        }
-    }
-
-    // Defense-in-depth: also inspect raw/unescaped argv tokens for embedded forbidden roots
-    // (e.g. unknown filter option names or `--flag=/var/lib/jellyfin/...`).
-    for arg in args {
-        let unescaped = unescape_ffmpeg_path_value(arg);
-        if unescaped.starts_with('/') || unescaped.contains("..") {
-            if let Some(reason) = check_path(&unescaped) {
-                return Some(format!(
-                    "cross-app isolation ({}): argv {reason}",
-                    source_app.as_str()
-                ));
-            }
-        }
-        if let Some((_, rhs)) = unescaped.split_once('=') {
-            let clean_rhs = unescape_ffmpeg_path_value(rhs);
-            if clean_rhs.starts_with('/') || clean_rhs.contains("..") {
-                if let Some(reason) = check_path(&clean_rhs) {
-                    return Some(format!(
-                        "cross-app isolation ({}): argv {reason}",
-                        source_app.as_str()
-                    ));
-                }
-            }
-        }
-        for root in forbidden_roots {
-            if let Some(idx) = unescaped.find(root.as_str()) {
-                let before_ok = idx == 0
-                    || !unescaped[..idx]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-                let after = &unescaped[idx + root.len()..];
-                let after_ok = after.is_empty()
-                    || after.starts_with('/')
-                    || after.starts_with(':')
-                    || after.starts_with(',')
-                    || after.starts_with(';')
-                    || after.starts_with('\'')
-                    || after.starts_with('"')
-                    || after.starts_with('|');
-                if before_ok && after_ok {
-                    return Some(format!(
-                        "cross-app isolation ({}): argv references restricted app root '{root}'",
-                        source_app.as_str()
-                    ));
-                }
-            }
-        }
-    }
-
-    None
+    argv::first_deny_zone_violation(args, cwd, env_subset, &deny_roots, &allow_exceptions)
+        .map(|reason| format!("cross-app isolation ({}): {reason}", source_app.as_str()))
 }
 
 async fn maybe_reconcile_app_restart_when_idle(runtime: &Arc<PeerRuntime>, app: TranscodeAppId) {

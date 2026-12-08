@@ -1161,9 +1161,12 @@ async fn handle_connection(
         }
     };
 
-    // Defense-in-depth SSRF & local-only protocol check: refuse network/socket inputs or
-    // caller attempts to widen `-protocol_whitelist` even if worker is invoked directly.
-    if let Err(reason) = argv::validate_worker_args(&start_req.args) {
+    // Defense-in-depth SSRF, local-only protocol, and generic deny-zone check: refuse
+    // network/socket inputs, caller attempts to widen `-protocol_whitelist`, or any reference
+    // into system / worker-runtime deny zones even if the worker is invoked directly.
+    if let Err(reason) =
+        argv::validate_worker_request(&start_req.args, &start_req.cwd, &start_req.env_subset)
+    {
         send_error_and_close(
             &mut writer,
             ErrorKind::InvalidRequest,
@@ -1326,7 +1329,9 @@ async fn handle_connection(
     };
 
     // Defense-in-depth re-validation after argument rewrites.
-    if let Err(reason) = argv::validate_worker_args(&rewritten_args) {
+    if let Err(reason) =
+        argv::validate_worker_request(&rewritten_args, &start_req.cwd, &start_req.env_subset)
+    {
         send_error_and_close(
             &mut writer,
             ErrorKind::InvalidRequest,

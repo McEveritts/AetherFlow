@@ -9,16 +9,18 @@ pub mod shim;
 pub mod worker;
 
 pub use argv::{
-    adapt_args_for_backend, apply_ffmpeg_thread_cap, dispatcher_force_local_reason,
-    extract_all_referenced_paths, extract_output_paths, extract_referenced_paths,
-    first_cwd_relative_output_path, first_output_path_outside_roots,
-    has_disallowed_protocol_whitelist, has_network_input, inject_local_protocol_whitelist,
-    is_allowed_local_protocol_whitelist, is_local_only_pipe_or_copy_job, is_probe,
-    is_valid_render_node_path, optimize_vulkan_tonemap_args, optimize_vulkan_tonemap_filtergraph,
+    adapt_args_for_backend, app_state_dir, apply_ffmpeg_thread_cap, deny_zones_for_app,
+    dispatcher_force_local_reason, extract_all_referenced_paths, extract_output_paths,
+    extract_referenced_paths, first_cwd_relative_output_path, first_deny_zone_violation,
+    first_output_path_outside_roots, has_disallowed_protocol_whitelist, has_network_input,
+    inject_local_protocol_whitelist, is_allowed_local_protocol_whitelist,
+    is_local_only_pipe_or_copy_job, is_probe, is_valid_render_node_path,
+    optimize_vulkan_tonemap_args, optimize_vulkan_tonemap_filtergraph,
     path_within_root_component_boundary, plan_backend_adaptation,
     plan_backend_adaptation_with_vulkan, required_capability, rewrite_any_render_node,
-    rewrite_render_node, validate_worker_args, AdaptedTargetBackend, Capability, HwAccel,
-    WorkerVulkanCapabilities, ALLOWED_LOCAL_PROTOCOLS, WORKER_LOCAL_PROTOCOL_WHITELIST,
+    rewrite_render_node, validate_worker_args, validate_worker_request, AdaptedTargetBackend,
+    Capability, HwAccel, WorkerVulkanCapabilities, ALLOWED_LOCAL_PROTOCOLS, SYSTEM_DENY_ZONE_ROOTS,
+    WORKER_LOCAL_PROTOCOL_WHITELIST,
 };
 pub use capabilities::{
     filter_encoders_with_vainfo, filter_encoders_with_vulkan, parse_ffmpeg_vulkan_probe_output,

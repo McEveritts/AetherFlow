@@ -320,22 +320,432 @@ const FFTOOLS_VALUELESS_FUNC_OPTIONS: &[&str] = &[
     "qphist", // fftools/ffmpeg_opt.c (deprecated no-op)
 ];
 
+/// Normalizes an `ffmpeg` CLI option flag by stripping any `:stream_specifier` suffix while
+/// preserving the leading `-` and keeping `-/opt` file-backed options distinct from inline
+/// `-opt` flags.
+///
+/// Non-options, `"-"`, `"--"`, double-dash long options (`--...`), and inline `=` assignments
+/// (`-opt=val` where `=` precedes any `:`) are returned unchanged.
+fn base_option_name(flag: &str) -> &str {
+    if !flag.starts_with('-') || flag == "-" || flag.starts_with("--") {
+        return flag;
+    }
+    match flag.split_once(':') {
+        Some((base, _)) if !base.contains('=') => base,
+        _ => flag,
+    }
+}
+
+/// Returns the `:stream_specifier` portion of an `ffmpeg` CLI option flag, if present
+/// (excluding inline `-opt=val` assignments and double-dash options).
+fn option_stream_specifier(flag: &str) -> Option<&str> {
+    if !flag.starts_with('-') || flag == "-" || flag.starts_with("--") {
+        return None;
+    }
+    let (base, spec) = flag.split_once(':')?;
+    if base.contains('=') {
+        return None;
+    }
+    Some(spec)
+}
+
+/// Returns `true` when `flag` uses FFmpeg 7/8's file-backed `-/opt[:spec]` syntax whose
+/// following argv token is a filesystem path / AVIO URL read as the option's value.
+fn is_file_backed_option_flag(flag: &str) -> bool {
+    let base = base_option_name(flag);
+    base.starts_with("-/") && base.len() > 2 && !base.contains('=')
+}
+
+fn spec_targets_video(spec: &str) -> bool {
+    spec == "v" || spec.starts_with("v:") || spec == "V" || spec.starts_with("V:")
+}
+
+/// Curated set of known value-taking `ffmpeg` CLI options (normalized base names without
+/// `:stream_specifier` suffix), combining the pre-F4 allowlist with common Jellyfin 10.10, Silo,
+/// and global `fftools` value-taking options.
+///
+/// Known value-taking options ALWAYS consume their following argv token (so valid trailing global
+/// options such as `out.mp4 -loglevel error` never misclassify `"error"` as an output path or
+/// corrupt argv in [`apply_ffmpeg_thread_cap`]). Unrecognized non-valueless single-dash flags
+/// still default to value-taking in [`option_takes_value`], except when
+/// [`would_swallow_final_output`] protects the final positional output token fail-closed.
+const KNOWN_VALUE_TAKING_OPTIONS: &[&str] = &[
+    // Global / fftools value-taking options
+    "-loglevel",
+    "-v",
+    "-stats_period",
+    "-max_error_rate",
+    "-abort_on",
+    "-timelimit",
+    "-cpuflags",
+    "-cpucount",
+    "-max_alloc",
+    "-sdp_file",
+    "-progress",
+    "-vstats_file",
+    "-vstats_version",
+    "-print_graphs_file",
+    "-print_graphs_format",
+    "-init_hw_device",
+    "-filter_hw_device",
+    "-vaapi_device",
+    "-qsv_device",
+    "-filter_threads",
+    "-filter_complex_threads",
+    "-thread_queue_size",
+    "-shortest_buf_duration",
+    "-guess_layout_max",
+    "-filter_buffered_frames",
+    "-readrate",
+    "-readrate_initial_burst",
+    "-readrate_catchup",
+    // Core input / output / codec / format / filter / mapping options
+    "-i",
+    "-f",
+    "-c",
+    "-codec",
+    "-vcodec",
+    "-acodec",
+    "-scodec",
+    "-dcodec",
+    "-hwaccel",
+    "-hwaccel_device",
+    "-hwaccel_output_format",
+    "-hwaccel_flags",
+    "-hwaccel_lax_profile_check",
+    "-extra_hw_frames",
+    "-vf",
+    "-af",
+    "-filter",
+    "-filter_script",
+    "-filter_complex",
+    "-filter_complex_script",
+    "-lavfi",
+    "-protocol_whitelist",
+    "-protocol_blacklist",
+    "-format_whitelist",
+    "-codec_whitelist",
+    "-http_proxy",
+    "-map",
+    "-map_metadata",
+    "-map_chapters",
+    "-map_channel",
+    "-metadata",
+    "-disposition",
+    "-discard",
+    "-bsf",
+    "-tag",
+    "-vtag",
+    "-atag",
+    "-stag",
+    "-program",
+    "-streamid",
+    "-target",
+    "-apad",
+    "-ss",
+    "-sseof",
+    "-t",
+    "-to",
+    "-itsoffset",
+    "-itsscale",
+    "-timestamp",
+    "-stream_loop",
+    "-seek_timestamp",
+    "-output_ts_offset",
+    "-analyzeduration",
+    "-probesize",
+    "-fflags",
+    "-flags",
+    "-flags2",
+    "-movflags",
+    "-frag_duration",
+    "-min_frag_duration",
+    "-max_muxing_queue_size",
+    "-muxing_queue_data_threshold",
+    "-max_delay",
+    "-max_interleave_delta",
+    "-avoid_negative_ts",
+    "-copytb",
+    "-copypriorss",
+    "-sub_charenc",
+    "-sub_charenc_mode",
+    "-flush_packets",
+    "-fs",
+    "-auto_convert",
+    "-fp_format",
+    "-max_pixels",
+    "-safe",
+    "-reinit_filter",
+    "-apply_cropping",
+    "-drop_changed",
+    "-threads",
+    // Video / audio / encoder tuning options (Jellyfin 10.10, Silo, x264/x265/SVT-AV1/VAAPI/QSV/NVENC)
+    "-b",
+    "-vb",
+    "-ab",
+    "-minrate",
+    "-maxrate",
+    "-bufsize",
+    "-crf",
+    "-qp",
+    "-q",
+    "-qscale",
+    "-qmin",
+    "-qmax",
+    "-qcomp",
+    "-qdiff",
+    "-qblur",
+    "-global_quality",
+    "-compression_level",
+    "-preset",
+    "-tune",
+    "-profile",
+    "-level",
+    "-tier",
+    "-pix_fmt",
+    "-r",
+    "-s",
+    "-aspect",
+    "-ac",
+    "-ar",
+    "-aq",
+    "-sample_fmt",
+    "-channel_layout",
+    "-ch_layout",
+    "-vol",
+    "-vframes",
+    "-aframes",
+    "-dframes",
+    "-frames",
+    "-fps_mode",
+    "-vsync",
+    "-async",
+    "-skip_frame",
+    "-skip_idct",
+    "-skip_loop_filter",
+    "-err_detect",
+    "-ec",
+    "-strict",
+    "-aac_coder",
+    "-g",
+    "-keyint_min",
+    "-sc_threshold",
+    "-bf",
+    "-b_strategy",
+    "-b_depth",
+    "-b_ref_mode",
+    "-refs",
+    "-rc",
+    "-rc_mode",
+    "-rc-lookahead",
+    "-look_ahead",
+    "-look_ahead_depth",
+    "-async_depth",
+    "-low_power",
+    "-extbrc",
+    "-mbbrc",
+    "-adaptive_i",
+    "-adaptive_b",
+    "-force_key_frames",
+    "-forced_idr",
+    "-forced-idr",
+    "-idr_interval",
+    "-strict_gop",
+    "-sei",
+    "-a53cc",
+    "-spatial-aq",
+    "-spatial_aq",
+    "-temporal-aq",
+    "-temporal_aq",
+    "-multipass",
+    "-no-scenecut",
+    "-cq",
+    "-aq-strength",
+    "-weighted_pred",
+    "-coder",
+    "-trellis",
+    "-me_method",
+    "-subq",
+    "-me_range",
+    "-x264opts",
+    "-x264-params",
+    "-x265-params",
+    "-x265-stats",
+    "-svtav1-params",
+    "-aom-params",
+    "-rav1e-params",
+    "-cpu-used",
+    "-deadline",
+    "-row-mt",
+    "-tile-columns",
+    "-tile-rows",
+    "-color_primaries",
+    "-color_trc",
+    "-colorspace",
+    "-color_range",
+    "-chroma_sample_location",
+    "-field_order",
+    "-master_display",
+    "-max_cll",
+    // HLS / DASH / segment / file-writing muxer & attachment options
+    "-hls_time",
+    "-hls_list_size",
+    "-hls_playlist_type",
+    "-hls_flags",
+    "-hls_segment_type",
+    "-hls_segment_filename",
+    "-hls_segment_options",
+    "-hls_fmp4_init_filename",
+    "-hls_fmp4_init_resend",
+    "-hls_init_time",
+    "-hls_allow_cache",
+    "-hls_start_number_source",
+    "-hls_base_url",
+    "-hls_key_info_file",
+    "-hls_enc",
+    "-hls_enc_key",
+    "-hls_enc_key_url",
+    "-hls_enc_key_file",
+    "-hls_enc_iv",
+    "-hls_subtitle_path",
+    "-hls_playlist",
+    "-hls_master_name",
+    "-master_pl_name",
+    "-master_pl_publish_rate",
+    "-var_stream_map",
+    "-cc_stream_map",
+    "-init_seg_name",
+    "-media_seg_name",
+    "-single_file",
+    "-single_file_name",
+    "-seg_duration",
+    "-window_size",
+    "-extra_window_size",
+    "-use_template",
+    "-use_timeline",
+    "-adaptation_sets",
+    "-start_number",
+    "-segment_time",
+    "-segment_list",
+    "-segment_list_type",
+    "-segment_list_flags",
+    "-segment_list_size",
+    "-segment_format",
+    "-segment_format_options",
+    "-segment_times",
+    "-segment_wrap",
+    "-segment_start_number",
+    "-segment_header_filename",
+    "-reset_timestamps",
+    "-break_non_keyframes",
+    "-header",
+    "-pass",
+    "-passlogfile",
+    "-attach",
+    "-dump_attachment",
+    "-fpre",
+    "-vpre",
+    "-apre",
+    "-spre",
+    "-stats_enc_pre",
+    "-stats_enc_post",
+    "-stats_mux_pre",
+    "-stats_enc_pre_fmt",
+    "-stats_enc_post_fmt",
+    "-stats_mux_pre_fmt",
+    // Protocol / demuxer / misc options
+    "-headers",
+    "-user_agent",
+    "-cookies",
+    "-timeout",
+    "-rw_timeout",
+    "-reconnect",
+    "-reconnect_streamed",
+    "-reconnect_at_eof",
+    "-reconnect_on_network_error",
+    "-reconnect_on_http_error",
+    "-reconnect_delay_max",
+    "-reconnect_max_retries",
+    "-multiple_requests",
+    "-seekable",
+    "-tls_verify",
+    "-ca_file",
+    "-cert_file",
+    "-key_file",
+    "-canvas_size",
+    "-rtsp_transport",
+    "-rtsp_flags",
+    "-stimeout",
+    "-fifo_size",
+    "-overrun_nonfatal",
+    "-buffer_size",
+    "-pkt_size",
+    "-payload_type",
+    "-cryptokey",
+    "-decryption_key",
+    "-encryption_key",
+    "-encryption_scheme",
+    "-encryption_kid",
+    "-start_time_realtime",
+    "-muxdelay",
+    "-muxpreload",
+    "-mpegts_copyts",
+    "-mpegts_start_pid",
+    "-mpegts_service_id",
+    "-mpegts_flags",
+    "-write_xing",
+    "-id3v2_version",
+    "-write_id3v1",
+    "-reserve_index_space",
+    "-brand",
+    "-use_editlist",
+    "-ignore_editlist",
+    "-export_xmp",
+    "-export_all",
+    "-default_mode",
+    "-cues_to_front",
+    "-cluster_size_limit",
+    "-cluster_time_limit",
+    "-live",
+    "-dash",
+    "-update",
+    "-start_number_range",
+    "-pattern_type",
+    "-framerate",
+    "-video_size",
+    "-input_format",
+    "-pixel_format",
+    "-sws_flags",
+    "-sws_dither",
+];
+
+/// Returns `true` when `flag` is in the curated set of known value-taking FFmpeg options
+/// (including `-/opt` file-backed options and any `:stream_specifier` form).
+fn is_known_value_taking_option(flag: &str) -> bool {
+    if !flag.starts_with('-') || flag == "-" || flag.starts_with("--") {
+        return false;
+    }
+    let base = base_option_name(flag);
+    if base.contains('=') {
+        return false;
+    }
+    is_file_backed_option_flag(flag) || KNOWN_VALUE_TAKING_OPTIONS.contains(&base)
+}
+
 /// Returns `true` when `flag` is a known value-less `ffmpeg` CLI option (standalone probe/help
 /// option, value-less `OPT_TYPE_FUNC`, or `OPT_TYPE_BOOL` with optional `-no` negation and
 /// optional `:stream_specifier` suffix).
 fn is_valueless_ffmpeg_option(flag: &str) -> bool {
-    if STANDALONE_PROBE_FLAGS.contains(&flag) {
+    let base_with_dash = base_option_name(flag);
+    if STANDALONE_PROBE_FLAGS.contains(&flag) || STANDALONE_PROBE_FLAGS.contains(&base_with_dash) {
         return true;
     }
-    let Some(without_dash) = flag.strip_prefix('-') else {
+    let Some(base) = base_with_dash.strip_prefix('-') else {
         return false;
     };
-    if without_dash.is_empty() || without_dash.starts_with('-') || without_dash.starts_with('/') {
+    if base.is_empty() || base.starts_with('-') || base.starts_with('/') || base.contains('=') {
         return false;
     }
-    let base = without_dash
-        .split_once(':')
-        .map_or(without_dash, |(b, _)| b);
     if FFTOOLS_VALUELESS_FUNC_OPTIONS.contains(&base) || FFTOOLS_BOOL_OPTIONS.contains(&base) {
         return true;
     }
@@ -359,55 +769,68 @@ fn option_takes_value(flag: &str) -> bool {
     if !flag.starts_with('-') || flag == "-" || flag.starts_with("--") {
         return false;
     }
-    let name_before_spec = flag.split_once(':').map_or(flag, |(b, _)| b);
-    if name_before_spec.contains('=') {
+    let base = base_option_name(flag);
+    if base.contains('=') {
         return false;
     }
     !is_valueless_ffmpeg_option(flag)
 }
 
-/// Fail-closed guard: in the output section of an `ffmpeg` command line, the final token
-/// (when non-flag or `"-"`) is always treated as an output target rather than being swallowed
-/// as the value of an unrecognized generic flag.
+/// Fail-closed guard: in the output section of an `ffmpeg` command line, an *unknown*
+/// (non-allowlisted) flag must never swallow the final positional output token (even when
+/// followed only by trailing value-less options such as `-y`).
+///
+/// Known value-taking options (such as `-loglevel`, `-v`, `-stats_period`, `-c:v`, `-f`, etc.)
+/// always consume their value so valid trailing global options like `out.mp4 -loglevel error`
+/// parse with `out.mp4` as the only output and without corrupting argv in
+/// [`apply_ffmpeg_thread_cap`].
 fn would_swallow_final_output<S: AsRef<str>>(
     args: &[S],
     idx: usize,
     is_output_section: bool,
 ) -> bool {
-    is_output_section
-        && idx + 2 == args.len()
-        && args
-            .get(idx + 1)
-            .map(AsRef::as_ref)
-            .is_some_and(|val| !val.starts_with('-') || val == "-")
+    if !is_output_section {
+        return false;
+    }
+    let flag = args[idx].as_ref();
+    if is_known_value_taking_option(flag) {
+        return false;
+    }
+    let Some(next) = args.get(idx + 1).map(AsRef::as_ref) else {
+        return false;
+    };
+    if next.starts_with('-') && next != "-" {
+        return false;
+    }
+    args[idx + 2..]
+        .iter()
+        .all(|tok| is_valueless_ffmpeg_option(tok.as_ref()))
 }
 
 fn is_video_codec_flag(flag: &str) -> bool {
-    flag == "-vcodec"
-        || flag == "-c:v"
-        || flag == "-codec:v"
-        || flag.starts_with("-c:v:")
-        || flag.starts_with("-codec:v:")
+    let base = base_option_name(flag);
+    if base == "-vcodec" {
+        return true;
+    }
+    matches!(base, "-c" | "-codec") && option_stream_specifier(flag).is_some_and(spec_targets_video)
 }
 
 fn is_video_filter_flag(flag: &str) -> bool {
-    flag == "-vf"
-        || flag == "-filter:v"
-        || flag.starts_with("-filter:v:")
-        || flag == "-filter_complex"
-        || flag == "-lavfi"
+    let base = base_option_name(flag);
+    matches!(base, "-vf" | "-filter_complex" | "-lavfi")
+        || (base == "-filter" && option_stream_specifier(flag).is_some_and(spec_targets_video))
 }
 
 fn is_hwaccel_flag(flag: &str) -> bool {
-    flag == "-hwaccel" || flag.starts_with("-hwaccel:")
+    base_option_name(flag) == "-hwaccel"
 }
 
 fn is_hwaccel_output_format_flag(flag: &str) -> bool {
-    flag == "-hwaccel_output_format" || flag.starts_with("-hwaccel_output_format:")
+    base_option_name(flag) == "-hwaccel_output_format"
 }
 
 fn is_hwaccel_device_flag(flag: &str) -> bool {
-    flag == "-hwaccel_device" || flag.starts_with("-hwaccel_device:")
+    base_option_name(flag) == "-hwaccel_device"
 }
 
 fn is_pipe_or_stdio_target(spec: &str) -> bool {
@@ -452,24 +875,33 @@ fn is_zero_or_one_frame_count(val: &str) -> bool {
 }
 
 fn is_frame_limit_flag(flag: &str) -> bool {
-    matches!(flag, "-frames" | "-vframes" | "-aframes" | "-dframes") || flag.starts_with("-frames:")
+    matches!(
+        base_option_name(flag),
+        "-frames" | "-vframes" | "-aframes" | "-dframes"
+    )
 }
 
 fn is_any_codec_flag(flag: &str) -> bool {
-    matches!(flag, "-c" | "-codec" | "-vcodec" | "-acodec" | "-scodec")
-        || flag.starts_with("-c:")
-        || flag.starts_with("-codec:")
+    matches!(
+        base_option_name(flag),
+        "-c" | "-codec" | "-vcodec" | "-acodec" | "-scodec"
+    )
 }
 
 fn is_file_output_option_flag(flag: &str) -> bool {
     matches!(
-        flag,
+        base_option_name(flag),
         "-hls_segment_filename"
             | "-hls_fmp4_init_filename"
             | "-master_pl_name"
+            | "-hls_master_name"
             | "-init_seg_name"
             | "-media_seg_name"
+            | "-single_file_name"
             | "-segment_list"
+            | "-segment_header_filename"
+            | "-header"
+            | "-x265-stats"
             | "-sdp_file"
             | "-progress"
             | "-passlogfile"
@@ -479,24 +911,25 @@ fn is_file_output_option_flag(flag: &str) -> bool {
             | "-stats_enc_pre"
             | "-stats_enc_post"
             | "-stats_mux_pre"
-    ) || flag.starts_with("-dump_attachment:")
-        || flag.starts_with("-passlogfile:")
-        || flag.starts_with("-stats_enc_pre:")
-        || flag.starts_with("-stats_enc_post:")
-        || flag.starts_with("-stats_mux_pre:")
+    )
 }
 
 fn is_output_dir_relative_option_flag(flag: &str) -> bool {
     matches!(
-        flag,
-        "-hls_fmp4_init_filename" | "-master_pl_name" | "-init_seg_name" | "-media_seg_name"
+        base_option_name(flag),
+        "-hls_fmp4_init_filename"
+            | "-master_pl_name"
+            | "-hls_master_name"
+            | "-init_seg_name"
+            | "-media_seg_name"
+            | "-single_file_name"
     )
 }
 
 fn is_file_input_option_flag(flag: &str) -> bool {
-    flag.starts_with("-/")
+    is_file_backed_option_flag(flag)
         || matches!(
-            flag,
+            base_option_name(flag),
             "-filter_complex_script"
                 | "-filter_script"
                 | "-attach"
@@ -508,7 +941,6 @@ fn is_file_input_option_flag(flag: &str) -> bool {
                 | "-hls_enc_key_file"
                 | "-hls_subtitle_path"
         )
-        || flag.starts_with("-filter_script:")
 }
 
 fn strip_file_scheme(raw: &str) -> &str {
@@ -616,11 +1048,12 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
             i += 1;
             continue;
         }
-        if STANDALONE_PROBE_FLAGS.contains(&arg) {
+        let base_arg = base_option_name(arg);
+        if STANDALONE_PROBE_FLAGS.contains(&arg) || STANDALONE_PROBE_FLAGS.contains(&base_arg) {
             return true;
         }
         let next = args.get(i + 1).map(AsRef::as_ref);
-        if arg == "-init_hw_device" {
+        if base_arg == "-init_hw_device" {
             if let Some(val) = next {
                 if val.eq_ignore_ascii_case("list") {
                     return true;
@@ -630,7 +1063,7 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
             }
             return true;
         }
-        if arg == "-f" {
+        if base_arg == "-f" {
             if let Some(val) = next {
                 prev_format = Some(val);
                 i += 2;
@@ -639,7 +1072,7 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
             i += 1;
             continue;
         }
-        if arg == "-i" {
+        if base_arg == "-i" {
             if let Some(val) = next {
                 if !val.is_empty() {
                     has_input = true;
@@ -670,7 +1103,7 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
                 continue;
             }
         }
-        if arg == "-t" {
+        if base_arg == "-t" {
             if let Some(val) = next {
                 if is_zero_duration_value(val) {
                     has_zero_or_single_frame_limit = true;
@@ -690,7 +1123,9 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
             if let Some(val) = next {
                 let is_output_section = last_input_idx.is_none_or(|input_pos| i > input_pos + 1);
                 if is_output_section {
-                    let affects_video = is_video_codec_flag(arg) || arg == "-c" || arg == "-codec";
+                    let affects_video = is_video_codec_flag(arg)
+                        || (matches!(base_arg, "-c" | "-codec")
+                            && option_stream_specifier(arg).is_none());
                     if val.eq_ignore_ascii_case("copy") {
                         if affects_video {
                             has_video_copy = true;
@@ -842,10 +1277,21 @@ fn is_tee_option_file_key(key: &str) -> bool {
         "hls_segment_filename"
             | "hls_fmp4_init_filename"
             | "master_pl_name"
+            | "hls_master_name"
             | "init_seg_name"
             | "media_seg_name"
+            | "single_file_name"
             | "segment_list"
+            | "segment_header_filename"
+            | "header"
+            | "x265-stats"
             | "sdp_file"
+            | "progress"
+            | "print_graphs_file"
+            | "dump_attachment"
+            | "stats_enc_pre"
+            | "stats_enc_post"
+            | "stats_mux_pre"
             | "filename"
             | "file"
             | "passlogfile"
@@ -976,7 +1422,8 @@ fn extract_output_paths_classified<S: AsRef<str>>(args: &[S]) -> Vec<ClassifiedO
             continue;
         }
         let next = args.get(i + 1).map(AsRef::as_ref);
-        if arg == "-f" {
+        let base_arg = base_option_name(arg);
+        if base_arg == "-f" {
             if let Some(val) = next {
                 prev_format = Some(val);
                 i += 2;
@@ -985,7 +1432,7 @@ fn extract_output_paths_classified<S: AsRef<str>>(args: &[S]) -> Vec<ClassifiedO
             i += 1;
             continue;
         }
-        if arg == "-i" {
+        if base_arg == "-i" {
             prev_format = None;
             if next.is_some() {
                 i += 2;
@@ -994,7 +1441,7 @@ fn extract_output_paths_classified<S: AsRef<str>>(args: &[S]) -> Vec<ClassifiedO
             i += 1;
             continue;
         }
-        if arg == "-report" {
+        if base_arg == "-report" {
             push_classified(
                 &mut outputs,
                 "ffmpeg-report.log".to_string(),
@@ -1003,7 +1450,7 @@ fn extract_output_paths_classified<S: AsRef<str>>(args: &[S]) -> Vec<ClassifiedO
             i += 1;
             continue;
         }
-        if arg == "-vstats" {
+        if base_arg == "-vstats" {
             push_classified(
                 &mut outputs,
                 "vstats.log".to_string(),
@@ -1331,6 +1778,47 @@ fn is_positional_file_filter(name_lower: &str) -> bool {
     )
 }
 
+fn extract_filter_node_referenced_specs(
+    args: &str,
+    positional_file: bool,
+    short_f_is_file: bool,
+    out: &mut Vec<String>,
+) {
+    for (idx, part) in split_filter_args(args).into_iter().enumerate() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if is_filter_file_option_key(key) || (short_f_is_file && key.eq_ignore_ascii_case("f"))
+            {
+                let val = unescape_filter_value(v);
+                if key.eq_ignore_ascii_case("model") {
+                    // Handle `libvmaf` `model=path=/path/to/model.json|...`
+                    for sub in val.split('|') {
+                        if let Some((sk, sv)) = sub.trim().split_once('=') {
+                            if sk.trim().eq_ignore_ascii_case("path") {
+                                unwrap_filesystem_specs(&unescape_filter_value(sv), 0, out);
+                            }
+                        } else {
+                            unwrap_filesystem_specs(sub, 0, out);
+                        }
+                    }
+                } else {
+                    unwrap_filesystem_specs(&val, 0, out);
+                }
+            } else if positional_file && idx == 0 && !is_ascii_filter_option_key(key) {
+                let val = unescape_filter_value(trimmed);
+                unwrap_filesystem_specs(&val, 0, out);
+            }
+        } else if positional_file && idx == 0 {
+            let val = unescape_filter_value(trimmed);
+            unwrap_filesystem_specs(&val, 0, out);
+        }
+    }
+}
+
 fn extract_filtergraph_referenced_specs(graph: &str, out: &mut Vec<String>) {
     for raw_node in split_filtergraph_nodes(graph) {
         let Some((name, args_opt)) = parse_filter_node(raw_node) else {
@@ -1343,39 +1831,10 @@ fn extract_filtergraph_referenced_specs(graph: &str, out: &mut Vec<String>) {
         let positional_file = is_positional_file_filter(&lower);
         let short_f_is_file = positional_file || matches!(lower.as_str(), "psnr" | "ssim");
 
-        for (idx, part) in split_filter_args(args).into_iter().enumerate() {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim();
-                if is_filter_file_option_key(key)
-                    || (short_f_is_file && key.eq_ignore_ascii_case("f"))
-                {
-                    let val = unescape_filter_value(v);
-                    if key.eq_ignore_ascii_case("model") {
-                        // Handle `libvmaf` `model=path=/path/to/model.json|...`
-                        for sub in val.split('|') {
-                            if let Some((sk, sv)) = sub.trim().split_once('=') {
-                                if sk.trim().eq_ignore_ascii_case("path") {
-                                    unwrap_filesystem_specs(&unescape_filter_value(sv), 0, out);
-                                }
-                            } else {
-                                unwrap_filesystem_specs(sub, 0, out);
-                            }
-                        }
-                    } else {
-                        unwrap_filesystem_specs(&val, 0, out);
-                    }
-                } else if positional_file && idx == 0 && !is_ascii_filter_option_key(key) {
-                    let val = unescape_filter_value(trimmed);
-                    unwrap_filesystem_specs(&val, 0, out);
-                }
-            } else if positional_file && idx == 0 {
-                let val = unescape_filter_value(trimmed);
-                unwrap_filesystem_specs(&val, 0, out);
-            }
+        extract_filter_node_referenced_specs(args, positional_file, short_f_is_file, out);
+        if args.contains("\\\\") {
+            let unescaped = unescape_one_filter_level(args);
+            extract_filter_node_referenced_specs(&unescaped, positional_file, short_f_is_file, out);
         }
     }
 }
@@ -1437,7 +1896,8 @@ pub fn extract_referenced_paths<S: AsRef<str>>(args: &[S], cwd: &str) -> Vec<Str
             continue;
         }
         let next = args.get(i + 1).map(AsRef::as_ref);
-        if arg == "-f" {
+        let base_arg = base_option_name(arg);
+        if base_arg == "-f" {
             if let Some(val) = next {
                 prev_format = Some(val);
                 i += 2;
@@ -1446,7 +1906,7 @@ pub fn extract_referenced_paths<S: AsRef<str>>(args: &[S], cwd: &str) -> Vec<Str
             i += 1;
             continue;
         }
-        if arg == "-i" {
+        if base_arg == "-i" {
             if let Some(val) = next {
                 let mut specs = Vec::new();
                 if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("lavfi")) {
@@ -1574,7 +2034,8 @@ pub fn is_local_only_pipe_or_copy_job<S: AsRef<str>>(args: &[S]) -> bool {
             continue;
         }
         let next = args.get(i + 1).map(AsRef::as_ref);
-        if arg == "-f" {
+        let base_arg = base_option_name(arg);
+        if base_arg == "-f" {
             if let Some(val) = next {
                 prev_format = Some(val);
                 i += 2;
@@ -1583,7 +2044,7 @@ pub fn is_local_only_pipe_or_copy_job<S: AsRef<str>>(args: &[S]) -> bool {
             i += 1;
             continue;
         }
-        if arg == "-i" {
+        if base_arg == "-i" {
             prev_format = None;
             if next.is_some() {
                 i += 2;
@@ -1592,7 +2053,7 @@ pub fn is_local_only_pipe_or_copy_job<S: AsRef<str>>(args: &[S]) -> bool {
             i += 1;
             continue;
         }
-        if arg == "-vn" && is_output_section {
+        if base_arg == "-vn" && is_output_section {
             has_vn = true;
             i += 1;
             continue;
@@ -1604,7 +2065,10 @@ pub fn is_local_only_pipe_or_copy_job<S: AsRef<str>>(args: &[S]) -> bool {
                 continue;
             }
         }
-        if is_output_section && (is_video_codec_flag(arg) || arg == "-c" || arg == "-codec") {
+        if is_output_section
+            && (is_video_codec_flag(arg)
+                || (matches!(base_arg, "-c" | "-codec") && option_stream_specifier(arg).is_none()))
+        {
             if let Some(val) = next {
                 if val.eq_ignore_ascii_case("copy") {
                     has_video_copy = true;
@@ -1615,7 +2079,7 @@ pub fn is_local_only_pipe_or_copy_job<S: AsRef<str>>(args: &[S]) -> bool {
                 continue;
             }
         }
-        if (arg == "-dump_attachment" || arg.starts_with("-dump_attachment:")) && next.is_some() {
+        if base_arg == "-dump_attachment" && next.is_some() {
             if let Some(val) = next {
                 if is_stdout_pipe_target(val) {
                     writes_stdout_pipe = true;
@@ -1654,13 +2118,423 @@ pub fn is_local_only_pipe_or_copy_job<S: AsRef<str>>(args: &[S]) -> bool {
     false
 }
 
+/// Generic system deny-zone roots that offloaded `ffmpeg` invocations must never reference
+/// (independent of FFmpeg option semantics).
+pub const SYSTEM_DENY_ZONE_ROOTS: &[&str] = &[
+    "/run/aetherflow-transcode-worker",
+    "/var/cache/aetherflow-transcode-worker",
+    "/etc",
+    "/root",
+    "/home",
+    "/proc",
+    "/sys",
+    "/boot",
+    "/var/lib",
+    "/run",
+];
+
+/// Returns a registered transcode app's own state directory under `/var/lib` that may
+/// legitimately be referenced by that app's own jobs (for example Jellyfin reading
+/// `/var/lib/jellyfin/data/subtitles/...` or running with `cwd = /var/lib/jellyfin`, or Silo
+/// running with `cwd = /var/lib/silo`).
+pub const fn app_state_dir(app: af_models::transcode_apps::TranscodeAppId) -> &'static str {
+    match app {
+        af_models::transcode_apps::TranscodeAppId::Jellyfin => "/var/lib/jellyfin",
+        af_models::transcode_apps::TranscodeAppId::Silo => "/var/lib/silo",
+    }
+}
+
+/// Returns `(deny_roots, allow_exceptions)` for an attributed registered app:
+/// - `deny_roots` contains [`SYSTEM_DENY_ZONE_ROOTS`] plus every other registered app's
+///   `cache_root` and `/var/lib/<other_app>` state directory.
+/// - `allow_exceptions` contains `source_app`'s own `/var/lib/<source_app>` state directory.
+pub fn deny_zones_for_app(
+    source_app: af_models::transcode_apps::TranscodeAppId,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let mut deny: Vec<&'static str> = SYSTEM_DENY_ZONE_ROOTS.to_vec();
+    for other in af_models::transcode_apps::TranscodeAppId::ALL {
+        if other == source_app {
+            continue;
+        }
+        let cache_root = other.descriptor().cache_root;
+        if !deny.contains(&cache_root) {
+            deny.push(cache_root);
+        }
+        let state_dir = app_state_dir(other);
+        if !deny.contains(&state_dir) {
+            deny.push(state_dir);
+        }
+    }
+    (deny, vec![app_state_dir(source_app)])
+}
+
+fn all_registered_app_state_dirs() -> [&'static str; 2] {
+    [
+        app_state_dir(af_models::transcode_apps::TranscodeAppId::Jellyfin),
+        app_state_dir(af_models::transcode_apps::TranscodeAppId::Silo),
+    ]
+}
+
+fn has_parent_dir_component(s: &str) -> bool {
+    s.split('/').any(|seg| seg == "..")
+}
+
+fn normalized_path_depth(path: &str) -> usize {
+    path.split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .count()
+}
+
+/// Checks whether a lexically normalized absolute path falls within any root in `deny_roots`
+/// unless carved out by a strictly more specific root in `allow_exceptions` (deny wins ties).
+fn matching_deny_root<'a>(
+    normalized_abs_path: &str,
+    deny_roots: &[&'a str],
+    allow_exceptions: &[&str],
+) -> Option<&'a str> {
+    let mut best_deny: Option<(&'a str, usize)> = None;
+    for &root in deny_roots {
+        let trimmed = root.trim();
+        if trimmed.is_empty() || trimmed == "/" {
+            continue;
+        }
+        if path_within_root_component_boundary(normalized_abs_path, trimmed) {
+            let depth = normalized_path_depth(trimmed);
+            if best_deny.is_none_or(|(_, best_d)| depth > best_d) {
+                best_deny = Some((trimmed, depth));
+            }
+        }
+    }
+    let (deny_root, deny_depth) = best_deny?;
+
+    let mut best_allow_depth: usize = 0;
+    for &allow in allow_exceptions {
+        let trimmed = allow.trim();
+        if trimmed.is_empty() || trimmed == "/" {
+            continue;
+        }
+        if path_within_root_component_boundary(normalized_abs_path, trimmed) {
+            let depth = normalized_path_depth(trimmed);
+            if depth > best_allow_depth {
+                best_allow_depth = depth;
+            }
+        }
+    }
+
+    if best_allow_depth > deny_depth {
+        None
+    } else {
+        Some(deny_root)
+    }
+}
+
+fn strip_outer_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
+            || (trimmed.starts_with('"') && trimmed.ends_with('"')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn strip_trailing_bracket_pads(s: &str) -> Option<&str> {
+    let trimmed = s.trim_end();
+    if !trimmed.ends_with(']') {
+        return None;
+    }
+    let mut end = trimmed.len();
+    while end > 0 && trimmed.as_bytes()[end - 1] == b']' {
+        let Some(open) = trimmed[..end].rfind('[') else {
+            break;
+        };
+        end = open;
+    }
+    if end < trimmed.len() && end > 0 {
+        Some(trimmed[..end].trim())
+    } else {
+        None
+    }
+}
+
+fn record_path_like_candidate(raw: &str, out: &mut Vec<String>) {
+    let candidate = strip_outer_quotes(raw);
+    if candidate.is_empty() {
+        return;
+    }
+
+    // Handle `file:` / `file:///` / `file://localhost/` / `file://<host>/...`
+    if candidate
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+    {
+        let stripped = strip_file_scheme(candidate);
+        if stripped != candidate {
+            record_path_like_candidate(stripped, out);
+        } else if candidate
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+        {
+            if let Some(slash_idx) = candidate[7..].find('/') {
+                record_path_like_candidate(&candidate[7 + slash_idx..], out);
+            }
+        }
+    }
+
+    // Handle FFmpeg wrapper protocols (`cache:`, `async:`, `crypto:`, `subfile*:`, `concat:`,
+    // `crypto+file://...`, etc.).
+    if let Some((raw_proto, _)) = candidate.split_once(':') {
+        let proto = raw_proto.trim().to_ascii_lowercase();
+        if proto == "concat"
+            || proto == "subfile"
+            || proto.starts_with("subfile,")
+            || WRAPPER_PROTOCOLS.contains(&proto.as_str())
+            || (proto.contains('+')
+                && proto
+                    .split('+')
+                    .any(|p| WRAPPER_PROTOCOLS.contains(&p) || p == "file" || p == "concat"))
+        {
+            let mut unwrapped = Vec::new();
+            unwrap_filesystem_specs(candidate, 0, &mut unwrapped);
+            for item in unwrapped {
+                if item != candidate && (item.starts_with('/') || has_parent_dir_component(&item)) {
+                    push_unique(out, item);
+                }
+            }
+        }
+    }
+
+    if candidate.starts_with('/') || has_parent_dir_component(candidate) {
+        push_unique(out, candidate.to_string());
+    }
+
+    // Strip leading `[...]` (e.g. tee `[f=mpegts]/etc/pwn` or filter `[0:0]/etc/pwn`) and
+    // trailing `[pad]` labels (e.g. `movie=/var/cache/silo[v]`).
+    if candidate.starts_with('[') {
+        if let Some(close) = find_tee_option_block_end(candidate).or_else(|| candidate.find(']')) {
+            let after = candidate[close + 1..].trim();
+            if !after.is_empty() {
+                record_path_like_candidate(after, out);
+            }
+        }
+    }
+    if let Some(without_pads) = strip_trailing_bracket_pads(candidate) {
+        record_path_like_candidate(without_pads, out);
+    }
+}
+
+fn prev_colon_segment_is_non_file_uri_scheme(prev: &str) -> bool {
+    let candidate = prev.rsplit('=').next().unwrap_or(prev).trim();
+    if candidate.is_empty() || !is_valid_uri_scheme(candidate) {
+        return false;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    lower != "file" && !lower.ends_with("+file")
+}
+
+fn collect_subvalues_from_piece(piece: &str, out: &mut Vec<String>) {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    record_path_like_candidate(trimmed, out);
+
+    if trimmed.starts_with('[') {
+        if let Some(close) = find_tee_option_block_end(trimmed).or_else(|| trimmed.find(']')) {
+            collect_subvalues_from_piece(&trimmed[1..close], out);
+            collect_subvalues_from_piece(&trimmed[close + 1..], out);
+        }
+    }
+
+    // Inspect every `key=value` suffix (handling nested `=` such as `subtitles=f=/var/cache/silo/...`
+    // and `libvmaf=model=path=/var/cache/silo/...`).
+    for (eq_idx, _) in trimmed.match_indices('=') {
+        let rhs = &trimmed[eq_idx + 1..];
+        record_path_like_candidate(rhs, out);
+    }
+
+    // Inspect `:`-delimited sub-values while not misclassifying `http://host/...` authority
+    // segments as absolute filesystem paths (`//host/...`).
+    let mut prev_seg: Option<&str> = None;
+    for seg in trimmed.split(':') {
+        let skip_uri_authority = seg.starts_with("//")
+            && prev_seg.is_some_and(prev_colon_segment_is_non_file_uri_scheme);
+        if !skip_uri_authority {
+            record_path_like_candidate(seg, out);
+            for (eq_idx, _) in seg.match_indices('=') {
+                record_path_like_candidate(&seg[eq_idx + 1..], out);
+            }
+        }
+        prev_seg = Some(seg);
+    }
+}
+
+fn collect_deny_zone_candidates_for_string(raw: &str, out: &mut Vec<String>) {
+    let mut variants = vec![raw.to_string()];
+    if raw.contains('\\') {
+        let one = unescape_one_filter_level(raw);
+        if one != raw {
+            variants.push(one.clone());
+        }
+        if one.contains('\\') {
+            let full = unescape_filter_value(&one);
+            if !variants.contains(&full) {
+                variants.push(full);
+            }
+        }
+    }
+
+    for variant in &variants {
+        collect_subvalues_from_piece(variant, out);
+        // Quote/escape-aware splits first (keeps escaped colons/commas inside paths intact).
+        for node in split_filtergraph_nodes(variant) {
+            collect_subvalues_from_piece(node, out);
+            for arg in split_filter_args(node) {
+                collect_subvalues_from_piece(arg, out);
+            }
+        }
+        for slave in split_tee_slaves(variant) {
+            collect_subvalues_from_piece(slave, out);
+        }
+        // Raw delimiter scan (`;`, `,`, `|`, `'`, `"`) independent of quoting/option semantics.
+        for piece in variant.split([';', ',', '|', '\'', '"']) {
+            collect_subvalues_from_piece(piece, out);
+        }
+    }
+}
+
+/// Generic fail-closed deny-zone scanner (independent of FFmpeg option semantics).
+///
+/// Scans `cwd`, every value in `env_subset`, and every `args` token — including every `key=value`
+/// value and every `:`/`|`/`,`/`;`/`'`/`"`-delimited sub-value inside option values and filter
+/// strings — for path-like strings (absolute paths, `file:` / wrapper-protocol paths, or relative
+/// paths containing a `..` component). Relative `..` paths are lexically resolved against `cwd`
+/// and any positional output parent directories (catching muxer output-dir-relative escapes such
+/// as `-hls_master_name ../../silo/x` even when `cwd = "/"`).
+///
+/// Returns `Some(reason)` when any candidate resolves into `deny_roots` (unless carved out by a
+/// strictly more specific root in `allow_exceptions`) or when any input contains a NUL byte.
+pub fn first_deny_zone_violation<S: AsRef<str>, K: AsRef<str>, V: AsRef<str>>(
+    args: &[S],
+    cwd: &str,
+    env_subset: &[(K, V)],
+    deny_roots: &[&str],
+    allow_exceptions: &[&str],
+) -> Option<String> {
+    if deny_roots.is_empty() {
+        return None;
+    }
+
+    if cwd.contains('\0') {
+        return Some("cwd contains null byte".to_string());
+    }
+
+    let mut resolution_bases: Vec<String> = Vec::new();
+    if cwd.starts_with('/') {
+        let norm_cwd = normalize_lexical_absolute_path(cwd);
+        if let Some(root) = matching_deny_root(&norm_cwd, deny_roots, allow_exceptions) {
+            return Some(format!(
+                "cwd '{norm_cwd}' lies inside restricted deny zone '{root}'"
+            ));
+        }
+        push_unique(&mut resolution_bases, norm_cwd);
+    }
+
+    for entry in extract_output_paths_classified(args) {
+        if entry.kind == OutputPathKind::Positional {
+            if let Ok(resolved) = resolve_classified_output(&entry, cwd) {
+                let norm = normalize_lexical_absolute_path(&resolved);
+                if let Some(parent) = parent_dir_of_absolute_path(&norm) {
+                    push_unique(&mut resolution_bases, parent);
+                }
+            }
+        }
+    }
+    if !cwd.starts_with('/') {
+        push_unique(&mut resolution_bases, "/".to_string());
+    }
+
+    let check_candidate = |source: &str, cand: &str| -> Option<String> {
+        if cand.contains('\0') {
+            return Some(format!("{source} contains null byte"));
+        }
+        if cand.starts_with('/') {
+            let norm = normalize_lexical_absolute_path(cand);
+            if let Some(root) = matching_deny_root(&norm, deny_roots, allow_exceptions) {
+                return Some(format!(
+                    "{source} path '{norm}' lies inside restricted deny zone '{root}'"
+                ));
+            }
+            return None;
+        }
+        if has_parent_dir_component(cand) {
+            for base in &resolution_bases {
+                let joined = format!("{}/{cand}", base.trim_end_matches('/'));
+                let norm = normalize_lexical_absolute_path(&joined);
+                if let Some(root) = matching_deny_root(&norm, deny_roots, allow_exceptions) {
+                    return Some(format!(
+                        "{source} relative path '{cand}' resolves to '{norm}' inside restricted deny zone '{root}'"
+                    ));
+                }
+            }
+        }
+        None
+    };
+
+    // 1. Scan all env_subset values.
+    for (k, v) in env_subset {
+        let key = k.as_ref();
+        let val = v.as_ref();
+        if key.contains('\0') || val.contains('\0') {
+            return Some(format!("env {key} contains null byte"));
+        }
+        let mut candidates = Vec::new();
+        collect_deny_zone_candidates_for_string(val, &mut candidates);
+        let source = format!("env {key}");
+        for cand in &candidates {
+            if let Some(reason) = check_candidate(&source, cand) {
+                return Some(reason);
+            }
+        }
+    }
+
+    // 2. Scan all argv tokens and their delimited/key=value sub-values.
+    for arg in args {
+        let raw = arg.as_ref();
+        if raw.contains('\0') {
+            return Some("argv contains null byte".to_string());
+        }
+        let mut candidates = Vec::new();
+        collect_deny_zone_candidates_for_string(raw, &mut candidates);
+        for cand in &candidates {
+            if let Some(reason) = check_candidate("argv", cand) {
+                return Some(reason);
+            }
+        }
+    }
+
+    // 3. Also check structured referenced paths (handles relative non-`..` paths anchored to
+    //    `cwd` or muxer output directories).
+    for referenced in extract_referenced_paths(args, cwd) {
+        if let Some(reason) = check_candidate("argv", &referenced) {
+            return Some(reason);
+        }
+    }
+
+    None
+}
+
 /// Evaluates whether the dispatcher should force a job to `Frame::RunLocal` before starting a
 /// remote worker session, returning a short human-readable reason when local execution is required.
 ///
 /// Checks (in order):
 /// 1. Probe / synthetic smoke-test invocations ([`is_probe`]).
 /// 2. Long-lived or trivial stream-copy/non-video pipe & null jobs ([`is_local_only_pipe_or_copy_job`]).
-/// 3. Output paths lying outside `exported_roots` ([`first_output_path_outside_roots`]), when
+/// 3. Generic fail-closed deny-zone scan ([`first_deny_zone_violation`]) over [`SYSTEM_DENY_ZONE_ROOTS`]
+///    plus other registered apps' roots (when `exported_roots` identifies an attributed app).
+/// 4. Output paths lying outside `exported_roots` ([`first_output_path_outside_roots`]), when
 ///    `exported_roots` is non-empty.
 ///
 /// Network-input checks ([`has_network_input`]) are intentionally kept separate so callers can
@@ -1676,6 +2550,39 @@ pub fn dispatcher_force_local_reason<S: AsRef<str>>(
     if is_local_only_pipe_or_copy_job(args) {
         return Some("local-only stream-copy or non-video pipe/null invocation".to_string());
     }
+
+    let mut matched_apps: Vec<af_models::transcode_apps::TranscodeAppId> = Vec::new();
+    for root in exported_roots {
+        if let Some(app) = af_models::transcode_apps::app_for_path(root) {
+            push_unique(&mut matched_apps, app);
+        }
+    }
+    let mut deny_roots: Vec<&str> = SYSTEM_DENY_ZONE_ROOTS.to_vec();
+    let mut allow_exceptions: Vec<&str> = Vec::new();
+    if !matched_apps.is_empty() {
+        for &app in &matched_apps {
+            allow_exceptions.push(app_state_dir(app));
+        }
+        for other in af_models::transcode_apps::TranscodeAppId::ALL {
+            if !matched_apps.contains(&other) {
+                let cache_root = other.descriptor().cache_root;
+                if !deny_roots.contains(&cache_root) {
+                    deny_roots.push(cache_root);
+                }
+                let state_dir = app_state_dir(other);
+                if !deny_roots.contains(&state_dir) {
+                    deny_roots.push(state_dir);
+                }
+            }
+        }
+    }
+    let empty_env: &[(&str, &str)] = &[];
+    if let Some(reason) =
+        first_deny_zone_violation(args, cwd, empty_env, &deny_roots, &allow_exceptions)
+    {
+        return Some(reason);
+    }
+
     if !exported_roots.is_empty() {
         if let Some(outside) = first_output_path_outside_roots(args, cwd, exported_roots) {
             return Some(format!(
@@ -1994,7 +2901,7 @@ pub fn required_capability<S: AsRef<str>>(args: &[S]) -> Capability {
             if arg == "--" {
                 break;
             }
-            if arg == "-i" {
+            if base_option_name(arg) == "-i" {
                 last_input_idx = Some(idx);
                 idx += 2;
                 continue;
@@ -2046,7 +2953,7 @@ pub fn required_capability<S: AsRef<str>>(args: &[S]) -> Capability {
                 i += 2;
                 continue;
             }
-        } else if arg == "-init_hw_device" {
+        } else if base_option_name(arg) == "-init_hw_device" {
             if let Some(val) = next {
                 let (hw_opt, dev_opt) = parse_init_hw_device(val);
                 if let Some(hw) = hw_opt {
@@ -2058,7 +2965,7 @@ pub fn required_capability<S: AsRef<str>>(args: &[S]) -> Capability {
                 i += 2;
                 continue;
             }
-        } else if arg == "-vaapi_device" {
+        } else if base_option_name(arg) == "-vaapi_device" {
             push_unique(&mut cap.required_hwaccels, HwAccel::Vaapi);
             if let Some(val) = next {
                 if is_valid_render_node_path(val) {
@@ -2067,7 +2974,7 @@ pub fn required_capability<S: AsRef<str>>(args: &[S]) -> Capability {
                 i += 2;
                 continue;
             }
-        } else if arg == "-qsv_device" {
+        } else if base_option_name(arg) == "-qsv_device" {
             push_unique(&mut cap.required_hwaccels, HwAccel::Qsv);
             if let Some(val) = next {
                 if is_valid_render_node_path(val) {
@@ -2204,7 +3111,8 @@ fn rewrite_render_node_internal<S: AsRef<str>>(
             continue;
         }
 
-        if arg == "-vaapi_device" || arg == "-qsv_device" || is_hwaccel_device_flag(arg) {
+        let base_arg = base_option_name(arg);
+        if base_arg == "-vaapi_device" || base_arg == "-qsv_device" || is_hwaccel_device_flag(arg) {
             if let Some(val) = args.get(i + 1).map(AsRef::as_ref) {
                 let matches = match from {
                     Some(exact_from) => val == exact_from,
@@ -2218,7 +3126,7 @@ fn rewrite_render_node_internal<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-        } else if arg == "-init_hw_device" {
+        } else if base_arg == "-init_hw_device" {
             if let Some(val) = args.get(i + 1).map(AsRef::as_ref) {
                 out.push(rewrite_init_hw_device_spec(val, from, to));
                 i += 2;
@@ -2267,50 +3175,18 @@ fn is_valid_uri_scheme(scheme: &str) -> bool {
 }
 
 fn is_protocol_whitelist_flag(flag: &str) -> bool {
-    flag == "-protocol_whitelist"
-        || flag.starts_with("-protocol_whitelist:")
-        || flag.starts_with("-protocol_whitelist=")
+    base_option_name(flag) == "-protocol_whitelist" || flag.starts_with("-protocol_whitelist=")
 }
 
 fn is_any_filter_flag(flag: &str) -> bool {
-    flag == "-vf"
-        || flag == "-af"
-        || flag == "-filter"
-        || flag.starts_with("-filter:")
-        || flag == "-filter_complex"
-        || flag == "-lavfi"
+    matches!(
+        base_option_name(flag),
+        "-vf" | "-af" | "-filter" | "-filter_complex" | "-lavfi"
+    )
 }
 
 fn is_url_option_flag(flag: &str) -> bool {
-    flag.starts_with("-/")
-        || matches!(
-            flag,
-            "-progress"
-                | "-passlogfile"
-                | "-sdp_file"
-                | "-vstats_file"
-                | "-print_graphs_file"
-                | "-hls_segment_filename"
-                | "-hls_fmp4_init_filename"
-                | "-master_pl_name"
-                | "-hls_key_info_file"
-                | "-hls_enc_key_file"
-                | "-hls_subtitle_path"
-                | "-segment_list"
-                | "-filter_complex_script"
-                | "-filter_script"
-                | "-attach"
-                | "-dump_attachment"
-                | "-stats_enc_pre"
-                | "-stats_enc_post"
-                | "-stats_mux_pre"
-        )
-        || flag.starts_with("-filter_script:")
-        || flag.starts_with("-dump_attachment:")
-        || flag.starts_with("-passlogfile:")
-        || flag.starts_with("-stats_enc_pre:")
-        || flag.starts_with("-stats_enc_post:")
-        || flag.starts_with("-stats_mux_pre:")
+    is_file_output_option_flag(flag) || is_file_input_option_flag(flag)
 }
 
 /// Returns `true` when a `-protocol_whitelist` value contains only allowed local-only protocols.
@@ -2424,23 +3300,37 @@ fn spec_uses_network_protocol(spec: &str, depth: usize) -> bool {
 }
 
 /// Checks an output specification, including FFmpeg `-f tee` syntax (`[opts]url|[opts]url`).
-fn output_spec_uses_network_protocol(spec: &str) -> bool {
+fn output_spec_uses_network_protocol(spec: &str, is_tee: bool) -> bool {
     if spec_uses_network_protocol(spec, 0) {
         return true;
     }
-    if spec.starts_with('[') {
-        for segment in spec.split('|') {
+    if is_tee || spec.starts_with('[') {
+        for segment in split_tee_slaves(spec) {
             let trimmed = segment.trim();
-            let candidate = if trimmed.starts_with('[') {
-                if let Some(close) = trimmed.find(']') {
-                    trimmed[close + 1..].trim()
-                } else {
-                    trimmed
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(after_open) = trimmed.strip_prefix('[') {
+                let Some(close) = find_tee_option_block_end(trimmed) else {
+                    if spec_uses_network_protocol(after_open, 0) {
+                        return true;
+                    }
+                    continue;
+                };
+                let opts = &trimmed[1..close];
+                for part in split_filter_args(opts) {
+                    if let Some((_, v)) = part.trim().split_once('=') {
+                        let val = unescape_filter_value(v);
+                        if spec_uses_network_protocol(&val, 0) {
+                            return true;
+                        }
+                    }
                 }
-            } else {
-                trimmed
-            };
-            if spec_uses_network_protocol(candidate, 0) {
+                let candidate = trimmed[close + 1..].trim();
+                if spec_uses_network_protocol(candidate, 0) {
+                    return true;
+                }
+            } else if spec_uses_network_protocol(trimmed, 0) {
                 return true;
             }
         }
@@ -2516,6 +3406,79 @@ fn is_ascii_filter_option_key(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// Performs one level of FFmpeg `av_get_token` backslash unescaping (outside single quotes)
+/// so double-escaped filter arguments such as `movie=filename=http\\://169.254.169.254\\:80/a.mp4`
+/// normalize cleanly to `filename=http\://169.254.169.254\:80/a.mp4` before `split_filter_args`.
+fn unescape_one_filter_level(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    let mut in_single = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            in_single = !in_single;
+            out.push(ch);
+        } else if ch == '\\' && !in_single {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn filter_node_args_use_network_protocol(lower: &str, args: &str) -> bool {
+    match lower {
+        "movie" | "amovie" | "subtitles" | "ass" | "lut3d" | "sendcmd" | "asendcmd" => {
+            for (idx, part) in split_filter_args(args).into_iter().enumerate() {
+                let trimmed = part.trim();
+                let candidate = if let Some((k, v)) = trimmed.split_once('=') {
+                    let key = k.trim();
+                    if key.eq_ignore_ascii_case("filename")
+                        || key.eq_ignore_ascii_case("f")
+                        || key.eq_ignore_ascii_case("file")
+                    {
+                        Some(unescape_filter_value(v))
+                    } else if idx == 0 && !is_ascii_filter_option_key(key) {
+                        // Positional URL containing `=` in query parameters (e.g. `movie=https\://host/a?k=v`).
+                        Some(unescape_filter_value(trimmed))
+                    } else {
+                        None
+                    }
+                } else if idx == 0 {
+                    Some(unescape_filter_value(trimmed))
+                } else {
+                    None
+                };
+                if let Some(val) = candidate {
+                    if spec_uses_network_protocol(&val, 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        "drawtext" => {
+            for part in split_filter_args(args) {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    let key = k.trim();
+                    if key.eq_ignore_ascii_case("fontfile") || key.eq_ignore_ascii_case("textfile")
+                    {
+                        let val = unescape_filter_value(v);
+                        if spec_uses_network_protocol(&val, 0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 /// Inspects an FFmpeg filtergraph for network filters (`zmq`/`azmq`) or file-loading filters
 /// (`movie`, `amovie`, `subtitles`, `ass`, `lut3d`, `sendcmd`, `asendcmd`, `drawtext` file params)
 /// referencing remote/network URLs.
@@ -2531,51 +3494,14 @@ fn filtergraph_uses_network_protocol(graph: &str) -> bool {
         let Some(args) = args_opt else {
             continue;
         };
-        match lower.as_str() {
-            "movie" | "amovie" | "subtitles" | "ass" | "lut3d" | "sendcmd" | "asendcmd" => {
-                for (idx, part) in split_filter_args(args).into_iter().enumerate() {
-                    let trimmed = part.trim();
-                    let candidate = if let Some((k, v)) = trimmed.split_once('=') {
-                        let key = k.trim();
-                        if key.eq_ignore_ascii_case("filename")
-                            || key.eq_ignore_ascii_case("f")
-                            || key.eq_ignore_ascii_case("file")
-                        {
-                            Some(unescape_filter_value(v))
-                        } else if idx == 0 && !is_ascii_filter_option_key(key) {
-                            // Positional URL containing `=` in query parameters (e.g. `movie=https\://host/a?k=v`).
-                            Some(unescape_filter_value(trimmed))
-                        } else {
-                            None
-                        }
-                    } else if idx == 0 {
-                        Some(unescape_filter_value(trimmed))
-                    } else {
-                        None
-                    };
-                    if let Some(val) = candidate {
-                        if spec_uses_network_protocol(&val, 0) {
-                            return true;
-                        }
-                    }
-                }
+        if filter_node_args_use_network_protocol(&lower, args) {
+            return true;
+        }
+        if args.contains('\\') {
+            let unescaped = unescape_one_filter_level(args);
+            if filter_node_args_use_network_protocol(&lower, &unescaped) {
+                return true;
             }
-            "drawtext" => {
-                for part in split_filter_args(args) {
-                    if let Some((k, v)) = part.trim().split_once('=') {
-                        let key = k.trim();
-                        if key.eq_ignore_ascii_case("fontfile")
-                            || key.eq_ignore_ascii_case("textfile")
-                        {
-                            let val = unescape_filter_value(v);
-                            if spec_uses_network_protocol(&val, 0) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
     false
@@ -2597,7 +3523,7 @@ pub fn has_disallowed_protocol_whitelist<S: AsRef<str>>(args: &[S]) -> bool {
             i += 1;
             continue;
         }
-        if arg == "-protocol_whitelist" || arg.starts_with("-protocol_whitelist:") {
+        if base_option_name(arg) == "-protocol_whitelist" {
             let Some(val) = args.get(i + 1).map(AsRef::as_ref) else {
                 return true;
             };
@@ -2628,14 +3554,16 @@ pub fn has_network_input<S: AsRef<str>>(args: &[S]) -> bool {
     let (_, last_input_idx) = find_first_and_last_input_idx(args);
     let mut i = 0usize;
     let mut after_double_dash = false;
-    let mut prev_input_format: Option<&str> = None;
+    let mut prev_format: Option<&str> = None;
 
     while i < args.len() {
         let arg = args[i].as_ref();
         if after_double_dash {
-            if output_spec_uses_network_protocol(arg) {
+            let is_tee = prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("tee"));
+            if output_spec_uses_network_protocol(arg, is_tee) {
                 return true;
             }
+            prev_format = None;
             i += 1;
             continue;
         }
@@ -2646,6 +3574,7 @@ pub fn has_network_input<S: AsRef<str>>(args: &[S]) -> bool {
         }
 
         let next = args.get(i + 1).map(AsRef::as_ref);
+        let base_arg = base_option_name(arg);
 
         if let Some(val) = arg.strip_prefix("-protocol_whitelist=") {
             if !is_allowed_local_protocol_whitelist(val) {
@@ -2665,17 +3594,17 @@ pub fn has_network_input<S: AsRef<str>>(args: &[S]) -> bool {
             continue;
         }
 
-        if arg == "-i" {
+        if base_arg == "-i" {
             if let Some(val) = next {
                 if spec_uses_network_protocol(val, 0) {
                     return true;
                 }
-                if prev_input_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("lavfi"))
+                if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("lavfi"))
                     && filtergraph_uses_network_protocol(val)
                 {
                     return true;
                 }
-                prev_input_format = None;
+                prev_format = None;
                 i += 2;
                 continue;
             }
@@ -2683,9 +3612,9 @@ pub fn has_network_input<S: AsRef<str>>(args: &[S]) -> bool {
             continue;
         }
 
-        if arg == "-f" {
+        if base_arg == "-f" {
             if let Some(val) = next {
-                prev_input_format = Some(val);
+                prev_format = Some(val);
                 i += 2;
                 continue;
             }
@@ -2717,7 +3646,7 @@ pub fn has_network_input<S: AsRef<str>>(args: &[S]) -> bool {
             continue;
         }
 
-        if arg == "-http_proxy" {
+        if base_arg == "-http_proxy" {
             if let Some(val) = next {
                 if !val.trim().is_empty() {
                     return true;
@@ -2734,8 +3663,12 @@ pub fn has_network_input<S: AsRef<str>>(args: &[S]) -> bool {
             continue;
         }
 
-        if !arg.starts_with('-') && output_spec_uses_network_protocol(arg) {
-            return true;
+        if !arg.starts_with('-') {
+            let is_tee = prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("tee"));
+            if output_spec_uses_network_protocol(arg, is_tee) {
+                return true;
+            }
+            prev_format = None;
         }
 
         i += 1;
@@ -2744,9 +3677,22 @@ pub fn has_network_input<S: AsRef<str>>(args: &[S]) -> bool {
     false
 }
 
-/// Validates worker `ffmpeg` arguments against SSRF, remote/socket protocols, and caller attempts
-/// to widen `-protocol_whitelist` beyond [`ALLOWED_LOCAL_PROTOCOLS`].
+/// Validates worker `ffmpeg` arguments against SSRF, remote/socket protocols, caller attempts
+/// to widen `-protocol_whitelist` beyond [`ALLOWED_LOCAL_PROTOCOLS`], and references into
+/// [`SYSTEM_DENY_ZONE_ROOTS`] (allowing registered app state dirs under `/var/lib`).
 pub fn validate_worker_args<S: AsRef<str>>(args: &[S]) -> Result<(), String> {
+    let empty_env: &[(&str, &str)] = &[];
+    validate_worker_request(args, "", empty_env)
+}
+
+/// Validates a full worker `Start` request (`args`, `cwd`, and `env_subset`) against SSRF,
+/// remote/socket protocols, disallowed `-protocol_whitelist`, and generic fail-closed deny zones
+/// ([`SYSTEM_DENY_ZONE_ROOTS`], carving out registered app state dirs under `/var/lib`).
+pub fn validate_worker_request<S: AsRef<str>, K: AsRef<str>, V: AsRef<str>>(
+    args: &[S],
+    cwd: &str,
+    env_subset: &[(K, V)],
+) -> Result<(), String> {
     if has_disallowed_protocol_whitelist(args) {
         return Err(
             "caller -protocol_whitelist attempts to permit non-local FFmpeg protocols".to_string(),
@@ -2757,6 +3703,16 @@ pub fn validate_worker_args<S: AsRef<str>>(args: &[S]) -> Result<(), String> {
             "network, remote, or socket FFmpeg protocols are not permitted on transcode workers"
                 .to_string(),
         );
+    }
+    let allowed_app_states = all_registered_app_state_dirs();
+    if let Some(reason) = first_deny_zone_violation(
+        args,
+        cwd,
+        env_subset,
+        SYSTEM_DENY_ZONE_ROOTS,
+        &allowed_app_states,
+    ) {
+        return Err(format!("denied filesystem zone referenced: {reason}"));
     }
     Ok(())
 }
@@ -2789,7 +3745,15 @@ pub fn inject_local_protocol_whitelist<S: AsRef<str>>(args: &[S]) -> Vec<String>
             continue;
         }
 
-        if arg == "-protocol_whitelist" || arg.starts_with("-protocol_whitelist:") {
+        if arg.starts_with("-protocol_whitelist=") {
+            input_has_whitelist = true;
+            saw_any_whitelist = true;
+            out.push(arg.to_string());
+            i += 1;
+            continue;
+        }
+        let base_arg = base_option_name(arg);
+        if base_arg == "-protocol_whitelist" {
             input_has_whitelist = true;
             saw_any_whitelist = true;
             out.push(arg.to_string());
@@ -2802,7 +3766,7 @@ pub fn inject_local_protocol_whitelist<S: AsRef<str>>(args: &[S]) -> Vec<String>
             continue;
         }
 
-        if arg == "-i" {
+        if base_arg == "-i" {
             saw_any_input = true;
             if !input_has_whitelist {
                 out.push("-protocol_whitelist".to_string());
@@ -2865,7 +3829,7 @@ fn find_first_and_last_input_idx<S: AsRef<str>>(args: &[S]) -> (Option<usize>, O
         if arg == "--" {
             break;
         }
-        if arg == "-i" {
+        if base_option_name(arg) == "-i" {
             if first.is_none() {
                 first = Some(i);
             }
@@ -4255,37 +5219,30 @@ fn translate_filtergraph_hw_to_cpu(graph: &str) -> Result<String, String> {
 }
 
 fn is_qsv_only_flag_to_strip(flag: &str) -> bool {
-    flag == "-preset"
-        || flag.starts_with("-preset:")
-        || flag == "-forced_idr"
-        || flag.starts_with("-forced_idr:")
-        || matches!(
-            flag,
-            "-look_ahead"
-                | "-look_ahead_depth"
-                | "-async_depth"
-                | "-low_power"
-                | "-extbrc"
-                | "-mbbrc"
-                | "-b_strategy"
-                | "-adaptive_i"
-                | "-adaptive_b"
-        )
+    matches!(
+        base_option_name(flag),
+        "-preset"
+            | "-forced_idr"
+            | "-look_ahead"
+            | "-look_ahead_depth"
+            | "-async_depth"
+            | "-low_power"
+            | "-extbrc"
+            | "-mbbrc"
+            | "-b_strategy"
+            | "-adaptive_i"
+            | "-adaptive_b"
+    )
 }
 
 fn is_cpu_stripped_hw_flag(flag: &str) -> bool {
+    let base = base_option_name(flag);
     is_hwaccel_flag(flag)
         || is_hwaccel_device_flag(flag)
         || is_hwaccel_output_format_flag(flag)
-        || flag.starts_with("-hwaccel_")
-        || flag.starts_with("-global_quality:")
-        || flag.starts_with("-qp:")
-        || flag.starts_with("-rc:")
-        || flag.starts_with("-cq:")
-        || flag.starts_with("-rc-lookahead:")
-        || flag.starts_with("-forced_idr:")
+        || base.starts_with("-hwaccel_")
         || matches!(
-            flag,
+            base,
             "-init_hw_device"
                 | "-filter_hw_device"
                 | "-vaapi_device"
@@ -4678,7 +5635,8 @@ fn adapt_qsv_to_vaapi<S: AsRef<str>>(
                 break;
             }
             let next = args.get(i + 1).map(AsRef::as_ref);
-            if arg == "-init_hw_device" {
+            let base_arg = base_option_name(arg);
+            if base_arg == "-init_hw_device" {
                 if let Some(spec) = next {
                     let (hw, dev) = parse_init_hw_device(spec);
                     match hw {
@@ -4703,7 +5661,7 @@ fn adapt_qsv_to_vaapi<S: AsRef<str>>(
                     i += 2;
                     continue;
                 }
-            } else if arg == "-qsv_device" {
+            } else if base_arg == "-qsv_device" {
                 if let Some(val) = next {
                     if fallback_qsv_node.is_none() && is_valid_render_node_path(val) {
                         fallback_qsv_node = Some(val.to_string());
@@ -4711,11 +5669,11 @@ fn adapt_qsv_to_vaapi<S: AsRef<str>>(
                     i += 2;
                     continue;
                 }
-            } else if arg == "-vaapi_device" {
+            } else if base_arg == "-vaapi_device" {
                 has_vaapi_device = true;
                 i += 2;
                 continue;
-            } else if arg == "-filter_hw_device" || is_hwaccel_device_flag(arg) {
+            } else if base_arg == "-filter_hw_device" || is_hwaccel_device_flag(arg) {
                 if let Some(val) = next {
                     if val.eq_ignore_ascii_case("qsv") {
                         references_qsv_device_alias = true;
@@ -4759,8 +5717,9 @@ fn adapt_qsv_to_vaapi<S: AsRef<str>>(
             continue;
         }
         let next = args.get(i + 1).map(AsRef::as_ref);
+        let base_arg = base_option_name(arg);
 
-        if arg == "-init_hw_device" {
+        if base_arg == "-init_hw_device" {
             if let Some(spec) = next {
                 let (hw, _) = parse_init_hw_device(spec);
                 match hw {
@@ -4793,7 +5752,7 @@ fn adapt_qsv_to_vaapi<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-        } else if arg == "-qsv_device" {
+        } else if base_arg == "-qsv_device" {
             if next.is_some() {
                 if !emitted_vaapi_init {
                     out.push("-init_hw_device".to_string());
@@ -4803,7 +5762,7 @@ fn adapt_qsv_to_vaapi<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-        } else if arg == "-vaapi_device" {
+        } else if base_arg == "-vaapi_device" {
             if let Some(val) = next {
                 out.push(arg.to_string());
                 if let Some(node) = render_node.filter(|_| is_valid_render_node_path(val)) {
@@ -4814,7 +5773,7 @@ fn adapt_qsv_to_vaapi<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-        } else if arg == "-filter_hw_device" {
+        } else if base_arg == "-filter_hw_device" {
             if let Some(val) = next {
                 out.push(arg.to_string());
                 if qsv_dev_names.iter().any(|q| q == val) || val.eq_ignore_ascii_case("qsv") {
@@ -4882,7 +5841,7 @@ fn adapt_qsv_to_vaapi<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-        } else if arg == "-global_quality" || arg.starts_with("-global_quality:") {
+        } else if base_arg == "-global_quality" {
             if let Some(val) = next {
                 let rewritten_flag = if let Some(suffix) = arg.strip_prefix("-global_quality") {
                     format!("-qp{suffix}")
@@ -4949,7 +5908,8 @@ fn adapt_vaapi_to_qsv<S: AsRef<str>>(
                 break;
             }
             let next = args.get(i + 1).map(AsRef::as_ref);
-            if arg == "-init_hw_device" {
+            let base_arg = base_option_name(arg);
+            if base_arg == "-init_hw_device" {
                 if let Some(spec) = next {
                     let (hw, dev) = parse_init_hw_device(spec);
                     match hw {
@@ -4974,7 +5934,7 @@ fn adapt_vaapi_to_qsv<S: AsRef<str>>(
                     i += 2;
                     continue;
                 }
-            } else if arg == "-vaapi_device" {
+            } else if base_arg == "-vaapi_device" {
                 if let Some(val) = next {
                     if fallback_vaapi_node.is_none() && is_valid_render_node_path(val) {
                         fallback_vaapi_node = Some(val.to_string());
@@ -4982,7 +5942,7 @@ fn adapt_vaapi_to_qsv<S: AsRef<str>>(
                     i += 2;
                     continue;
                 }
-            } else if arg == "-filter_hw_device" {
+            } else if base_arg == "-filter_hw_device" {
                 has_filter_hw_device = true;
                 i += 2;
                 continue;
@@ -5038,8 +5998,9 @@ fn adapt_vaapi_to_qsv<S: AsRef<str>>(
             continue;
         }
         let next = args.get(i + 1).map(AsRef::as_ref);
+        let base_arg = base_option_name(arg);
 
-        if arg == "-init_hw_device" {
+        if base_arg == "-init_hw_device" {
             if let Some(spec) = next {
                 let (hw, _) = parse_init_hw_device(spec);
                 if hw == Some(HwAccel::Vaapi) {
@@ -5062,7 +6023,7 @@ fn adapt_vaapi_to_qsv<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-        } else if arg == "-vaapi_device" {
+        } else if base_arg == "-vaapi_device" {
             if next.is_some() {
                 if !emitted_qsv_init {
                     out.push("-init_hw_device".to_string());
@@ -5078,7 +6039,7 @@ fn adapt_vaapi_to_qsv<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-        } else if arg == "-filter_hw_device" {
+        } else if base_arg == "-filter_hw_device" {
             if let Some(val) = next {
                 out.push(arg.to_string());
                 if val == vaapi_dev_name
@@ -5135,12 +6096,12 @@ fn adapt_vaapi_to_qsv<S: AsRef<str>>(
                 i += 2;
                 continue;
             }
-        } else if arg == "-rc_mode" {
+        } else if base_arg == "-rc_mode" {
             if next.is_some() {
                 i += 2;
                 continue;
             }
-        } else if arg == "-qp" || arg.starts_with("-qp:") {
+        } else if base_arg == "-qp" {
             if let Some(val) = next {
                 let rewritten_flag = if let Some(suffix) = arg.strip_prefix("-qp") {
                     format!("-global_quality{suffix}")
@@ -5202,7 +6163,7 @@ fn adapt_hw_to_cpu<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
                 break;
             }
             let next = args.get(i + 1).map(AsRef::as_ref);
-            if arg == "-preset" || arg.starts_with("-preset:") {
+            if base_option_name(arg) == "-preset" {
                 if next.is_some() {
                     has_preset = true;
                     i += 2;
@@ -5254,13 +6215,14 @@ fn adapt_hw_to_cpu<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
             continue;
         }
         let next = args.get(i + 1).map(AsRef::as_ref);
+        let base_arg = base_option_name(arg);
 
         if is_cpu_stripped_hw_flag(arg) {
             if next.is_some() {
                 i += 2;
                 continue;
             }
-        } else if arg == "-preset" || arg.starts_with("-preset:") {
+        } else if base_arg == "-preset" {
             if let Some(val) = next {
                 out.push(arg.to_string());
                 if is_valid_x264_preset(val) {
@@ -5271,7 +6233,7 @@ fn adapt_hw_to_cpu<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
                 i += 2;
                 continue;
             }
-        } else if arg == "-pix_fmt" || arg.starts_with("-pix_fmt:") {
+        } else if base_arg == "-pix_fmt" {
             if let Some(val) = next {
                 out.push(arg.to_string());
                 if parse_hwaccel_name(val).is_some() {
@@ -5346,18 +6308,19 @@ fn adapt_hw_to_cpu<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
 }
 
 fn is_thread_cap_flag(flag: &str) -> bool {
-    flag == "-threads"
-        || flag.starts_with("-threads:")
-        || flag == "-filter_threads"
-        || flag == "-filter_complex_threads"
+    matches!(
+        base_option_name(flag),
+        "-threads" | "-filter_threads" | "-filter_complex_threads"
+    )
 }
 
 fn is_threads_option_flag(flag: &str) -> bool {
-    flag == "-threads" || flag.starts_with("-threads:")
+    base_option_name(flag) == "-threads"
 }
 
 fn is_video_or_global_threads_flag(flag: &str) -> bool {
-    flag == "-threads" || flag == "-threads:v" || flag.starts_with("-threads:v:")
+    base_option_name(flag) == "-threads"
+        && option_stream_specifier(flag).is_none_or(spec_targets_video)
 }
 
 fn clamp_thread_value(val: &str, max_threads: usize) -> String {
@@ -5410,13 +6373,14 @@ pub fn apply_ffmpeg_thread_cap<S: AsRef<str>>(args: &[S], max_threads: usize) ->
                 continue;
             }
 
-            if arg == "-filter_complex_threads" && args.get(i + 1).is_some() {
+            let base_arg = base_option_name(arg);
+            if base_arg == "-filter_complex_threads" && args.get(i + 1).is_some() {
                 has_filter_complex_threads = true;
                 i += 2;
                 continue;
             }
 
-            if (arg == "-filter_complex" || arg == "-lavfi") && args.get(i + 1).is_some() {
+            if matches!(base_arg, "-filter_complex" | "-lavfi") && args.get(i + 1).is_some() {
                 if first_filter_complex_idx.is_none() {
                     first_filter_complex_idx = Some(i);
                 }
@@ -5885,7 +6849,9 @@ pub fn optimize_vulkan_tonemap_filtergraph(graph: &str) -> Option<String> {
 }
 
 fn is_linear_video_filter_flag(flag: &str) -> bool {
-    flag == "-vf" || flag == "-filter:v" || flag.starts_with("-filter:v:")
+    let base = base_option_name(flag);
+    base == "-vf"
+        || (base == "-filter" && option_stream_specifier(flag).is_some_and(spec_targets_video))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5926,12 +6892,13 @@ fn analyze_vaapi_vulkan_command<S: AsRef<str>>(args: &[S]) -> Option<VaapiVulkan
             break;
         }
         let next = args.get(i + 1).map(AsRef::as_ref);
-        if arg == "-vaapi_device" {
+        let base_arg = base_option_name(arg);
+        if base_arg == "-vaapi_device" {
             has_vaapi_device_flag = true;
             last_init_hw_type = Some(HwAccel::Vaapi);
             i += 2;
             continue;
-        } else if arg == "-init_hw_device" {
+        } else if base_arg == "-init_hw_device" {
             if let Some(spec) = next {
                 let (hw_opt, _) = parse_init_hw_device(spec);
                 last_init_hw_type = hw_opt;
@@ -5952,7 +6919,7 @@ fn analyze_vaapi_vulkan_command<S: AsRef<str>>(args: &[S]) -> Option<VaapiVulkan
                 i += 2;
                 continue;
             }
-        } else if arg == "-filter_hw_device" {
+        } else if base_arg == "-filter_hw_device" {
             if let Some(val) = next {
                 filter_hw_device = Some(val.to_string());
                 i += 2;
@@ -5970,7 +6937,7 @@ fn analyze_vaapi_vulkan_command<S: AsRef<str>>(args: &[S]) -> Option<VaapiVulkan
                 i += 2;
                 continue;
             }
-        } else if arg == "-i" {
+        } else if base_arg == "-i" {
             if input_count == 0 {
                 primary_input_is_vaapi = cur_input_hwaccel_vaapi && cur_input_hwaccel_out_vaapi;
             }
@@ -10863,5 +11830,889 @@ mod tests {
             first_output_path_outside_roots(&print_graphs_escape, "/", &jf_roots).as_deref(),
             Some("/var/cache/silo/graph.json")
         );
+    }
+
+    #[test]
+    fn option_normalization_and_known_value_table_invariants() {
+        assert_eq!(base_option_name("-f"), "-f");
+        assert_eq!(base_option_name("-f:0"), "-f");
+        assert_eq!(base_option_name("-progress:0"), "-progress");
+        assert_eq!(base_option_name("-vstats_file:0"), "-vstats_file");
+        assert_eq!(
+            base_option_name("-print_graphs_file:0"),
+            "-print_graphs_file"
+        );
+        assert_eq!(base_option_name("-sdp_file:0"), "-sdp_file");
+        assert_eq!(base_option_name("-vf:0"), "-vf");
+        assert_eq!(base_option_name("-filter_complex:0"), "-filter_complex");
+        assert_eq!(base_option_name("-lavfi:0"), "-lavfi");
+        assert_eq!(
+            base_option_name("-filter_complex_script:0"),
+            "-filter_complex_script"
+        );
+        assert_eq!(base_option_name("-report:0"), "-report");
+        assert_eq!(base_option_name("-vstats:0"), "-vstats");
+        assert_eq!(base_option_name("-/filter_complex"), "-/filter_complex");
+        assert_eq!(base_option_name("-/filter_complex:0"), "-/filter_complex");
+        assert!(is_file_backed_option_flag("-/filter_complex"));
+        assert!(is_file_backed_option_flag("-/filter_complex:0"));
+        assert!(!is_file_backed_option_flag("-filter_complex"));
+        assert!(!is_any_filter_flag("-/filter_complex:0"));
+        assert!(is_file_input_option_flag("-/filter_complex:0"));
+        assert!(is_url_option_flag("-/filter_complex:0"));
+        assert_eq!(
+            base_option_name("-protocol_whitelist=file,pipe"),
+            "-protocol_whitelist=file,pipe"
+        );
+        assert_eq!(base_option_name("--help"), "--help");
+        assert_eq!(base_option_name("-"), "-");
+
+        // KNOWN_VALUE_TAKING_OPTIONS must be strictly disjoint from all value-less option tables.
+        for &known in KNOWN_VALUE_TAKING_OPTIONS {
+            assert!(
+                !is_valueless_ffmpeg_option(known),
+                "known value-taking option '{known}' must not be classified as value-less"
+            );
+            assert!(
+                option_takes_value(known),
+                "known value-taking option '{known}' must take a value"
+            );
+            assert!(
+                is_known_value_taking_option(known),
+                "known value-taking option '{known}' must match is_known_value_taking_option"
+            );
+        }
+        for &b in FFTOOLS_BOOL_OPTIONS {
+            let flag = format!("-{b}");
+            let neg = format!("-no{b}");
+            assert!(!is_known_value_taking_option(&flag));
+            assert!(!is_known_value_taking_option(&neg));
+        }
+        for &f in FFTOOLS_VALUELESS_FUNC_OPTIONS {
+            let flag = format!("-{f}");
+            assert!(!is_known_value_taking_option(&flag));
+        }
+    }
+
+    #[test]
+    fn rereview_r2_finding_1_stream_specifier_forms_caught() {
+        let jf_roots = ["/var/cache/jellyfin"];
+
+        // 1. Output confinement & cwd-clamp bypasses via `:0` stream specifiers.
+        for (label, args, expected_path) in [
+            (
+                "-progress:0 outside root",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-progress:0",
+                    "/tmp/evil.txt",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/tmp/evil.txt",
+            ),
+            (
+                "-vstats_file:0 outside root",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-vstats_file:0",
+                    "/tmp/evil_vstats.log",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/tmp/evil_vstats.log",
+            ),
+            (
+                "-print_graphs_file:0 outside root",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-print_graphs_file:0",
+                    "/tmp/evil_graphs.json",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/tmp/evil_graphs.json",
+            ),
+            (
+                "-sdp_file:0 outside root",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-sdp_file:0",
+                    "/tmp/evil.sdp",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/tmp/evil.sdp",
+            ),
+            (
+                "-f:0 tee slave outside root",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-map",
+                    "0:v",
+                    "-c:v",
+                    "libx264",
+                    "-f:0",
+                    "tee",
+                    "-y",
+                    "/var/cache/jellyfin/transcodes/ok.ts|/tmp/evil.ts",
+                ],
+                "/tmp/evil.ts",
+            ),
+        ] {
+            assert_eq!(
+                first_output_path_outside_roots(&args, "/", &jf_roots).as_deref(),
+                Some(expected_path),
+                "case '{label}' must fail output confinement"
+            );
+            assert!(
+                extract_all_referenced_paths(&args).contains(&expected_path.to_string()),
+                "case '{label}' must include '{expected_path}' in referenced paths"
+            );
+            assert!(
+                dispatcher_force_local_reason(&args, "/", &jf_roots).is_some(),
+                "case '{label}' must force local"
+            );
+        }
+
+        // Relative `-progress:0`, `-report:0`, `-vstats:0` must trip both output confinement and worker cwd-clamp.
+        for (label, args) in [
+            (
+                "-progress:0 relative",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-progress:0",
+                    "relative_evil.log",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+            (
+                "-report:0",
+                vec![
+                    "-report:0",
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+            (
+                "-vstats:0",
+                vec![
+                    "-vstats:0",
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+        ] {
+            assert!(
+                first_output_path_outside_roots(&args, "/", &jf_roots).is_some(),
+                "case '{label}' must be caught by output confinement"
+            );
+            assert!(
+                first_cwd_relative_output_path(&args).is_some(),
+                "case '{label}' must be caught by worker cwd-clamp"
+            );
+        }
+
+        // 2. Worker SSRF bypasses via `:0` stream specifiers (including 2-level escaped movie URLs).
+        for (label, args) in [
+            (
+                "-progress:0 http SSRF",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-progress:0",
+                    "http://169.254.169.254/exfil",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+            (
+                "-f:0 tee http SSRF",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-map",
+                    "0:v",
+                    "-c:v",
+                    "libx264",
+                    "-f:0",
+                    "tee",
+                    "-y",
+                    "/var/cache/jellyfin/transcodes/ok.ts|[f=mpegts]http://169.254.169.254/exfil",
+                ],
+            ),
+            (
+                "-filter_complex:0 movie double-escaped SSRF",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-filter_complex:0",
+                    r"movie=filename=http\\://169.254.169.254\\:80/ssrf.mp4[v]",
+                    "-map",
+                    "[v]",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+            (
+                "-f:0 lavfi -i movie double-escaped SSRF",
+                vec![
+                    "-f:0",
+                    "lavfi",
+                    "-i",
+                    r"movie=http\\://169.254.169.254\\:80/ssrf.mp4",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+            (
+                "-vf:0 movie SSRF",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-vf:0",
+                    r"movie=http\://169.254.169.254/ssrf.mp4",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+            (
+                "-lavfi:0 movie SSRF",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-lavfi:0",
+                    r"movie=http\://169.254.169.254/ssrf.mp4",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+            (
+                "-filter_complex_script:0 http SSRF",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-filter_complex_script:0",
+                    "http://169.254.169.254/script.txt",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+            (
+                "-i:0 http SSRF",
+                vec![
+                    "-i:0",
+                    "http://169.254.169.254/in.mkv",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+            (
+                "-protocol_whitelist:0 widening",
+                vec![
+                    "-protocol_whitelist:0",
+                    "file,http",
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+            ),
+        ] {
+            assert!(
+                has_network_input(&args),
+                "case '{label}' must trigger has_network_input"
+            );
+            assert!(
+                validate_worker_args(&args).is_err(),
+                "case '{label}' must be rejected by validate_worker_args"
+            );
+        }
+
+        // 3. Thread-cap & render-node rewriter respect `:0` normalized option names.
+        let capped = apply_ffmpeg_thread_cap(
+            &[
+                "-i:0",
+                "/media/Movies/x.mkv",
+                "-filter_complex:0",
+                "[0:v]scale=1280:720[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "/var/cache/jellyfin/transcodes/out.mp4",
+            ],
+            4,
+        );
+        assert!(capped
+            .windows(2)
+            .any(|w| w == ["-filter_complex_threads", "4"]));
+        let rewritten = rewrite_any_render_node(
+            &[
+                "-vaapi_device:0",
+                "/dev/dri/renderD128",
+                "-i",
+                "/media/Movies/x.mkv",
+                "/var/cache/jellyfin/transcodes/out.mp4",
+            ],
+            "/dev/dri/renderD129",
+        );
+        assert_eq!(rewritten[1], "/dev/dri/renderD129");
+    }
+
+    #[test]
+    fn rereview_r2_finding_2_file_output_avoptions_caught() {
+        let jf_roots = ["/var/cache/jellyfin"];
+        let cases: &[(&str, &[&str], &str)] = &[
+            (
+                "-segment_header_filename outside root",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-f",
+                    "segment",
+                    "-segment_header_filename",
+                    "/tmp/evil_hdr.bin",
+                    "/var/cache/jellyfin/transcodes/seg%d.mkv",
+                ],
+                "/tmp/evil_hdr.bin",
+            ),
+            (
+                "-hls_master_name traversal to silo (cwd=/)",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-f",
+                    "dash",
+                    "-hls_playlist",
+                    "1",
+                    "-hls_master_name",
+                    "../../silo/pwn.m3u8",
+                    "/var/cache/jellyfin/transcodes/manifest.mpd",
+                ],
+                "/var/cache/silo/pwn.m3u8",
+            ),
+            (
+                "-single_file_name traversal to silo (cwd=/)",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-f",
+                    "dash",
+                    "-single_file",
+                    "1",
+                    "-single_file_name",
+                    "../../silo/pwn.m4s",
+                    "/var/cache/jellyfin/transcodes/manifest.mpd",
+                ],
+                "/var/cache/silo/pwn.m4s",
+            ),
+            (
+                "-header outside root",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-map",
+                    "0:v",
+                    "-c:v",
+                    "libvpx",
+                    "-f",
+                    "webm_chunk",
+                    "-header",
+                    "/tmp/evil_webm.hdr",
+                    "/var/cache/jellyfin/transcodes/chunk_%d.chk",
+                ],
+                "/tmp/evil_webm.hdr",
+            ),
+            (
+                "-x265-stats outside root",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx265",
+                    "-x265-params",
+                    "pass=1",
+                    "-x265-stats",
+                    "/tmp/evil_x265.log",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/tmp/evil_x265.log",
+            ),
+        ];
+
+        for (label, args, expected_ref) in cases {
+            assert!(
+                first_output_path_outside_roots(args, "/", &jf_roots).is_some(),
+                "case '{label}' must fail output confinement"
+            );
+            assert!(
+                dispatcher_force_local_reason(args, "/", &jf_roots).is_some(),
+                "case '{label}' must force local"
+            );
+            assert!(
+                extract_referenced_paths(args, "/").contains(&expected_ref.to_string()),
+                "case '{label}' must include '{expected_ref}' in referenced paths"
+            );
+        }
+
+        // DASH relative traversal options must also fail worker cwd-clamp.
+        assert!(first_cwd_relative_output_path(cases[1].1).is_some());
+        assert!(first_cwd_relative_output_path(cases[2].1).is_some());
+    }
+
+    #[test]
+    fn rereview_r2_finding_3_trailing_global_options_and_unknown_final_guard() {
+        let jf_roots = ["/var/cache/jellyfin"];
+
+        // 1. Thread cap must NOT corrupt trailing `-loglevel error` when `-c:v` is absent.
+        let trailing_no_vcodec = [
+            "-i",
+            "/media/Movies/x.mkv",
+            "/var/cache/jellyfin/transcodes/out.mp4",
+            "-loglevel",
+            "error",
+        ];
+        assert_eq!(
+            apply_ffmpeg_thread_cap(&trailing_no_vcodec, 4),
+            vec_s(&[
+                "-threads",
+                "4",
+                "-i",
+                "/media/Movies/x.mkv",
+                "-threads",
+                "4",
+                "/var/cache/jellyfin/transcodes/out.mp4",
+                "-loglevel",
+                "error",
+            ])
+        );
+        assert_eq!(
+            extract_output_paths(&trailing_no_vcodec),
+            vec!["/var/cache/jellyfin/transcodes/out.mp4".to_string()]
+        );
+
+        // 2. Output extraction, confinement, cwd-clamp, and dispatcher must treat out.mp4 as the only output.
+        let trailing_with_vcodec = [
+            "-i",
+            "/media/Movies/x.mkv",
+            "-c:v",
+            "libx264",
+            "/var/cache/jellyfin/transcodes/out.mp4",
+            "-loglevel",
+            "error",
+        ];
+        assert_eq!(
+            extract_output_paths(&trailing_with_vcodec),
+            vec!["/var/cache/jellyfin/transcodes/out.mp4".to_string()]
+        );
+        assert_eq!(
+            first_output_path_outside_roots(&trailing_with_vcodec, "/", &jf_roots),
+            None
+        );
+        assert_eq!(first_cwd_relative_output_path(&trailing_with_vcodec), None);
+        assert_eq!(
+            dispatcher_force_local_reason(&trailing_with_vcodec, "/", &jf_roots),
+            None
+        );
+
+        // 3. Lavfi null probe with trailing `-loglevel error` must still be classified as a probe.
+        let lavfi_null_trailing = [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=16x16:d=0.04",
+            "-f",
+            "null",
+            "-",
+            "-loglevel",
+            "error",
+        ];
+        assert!(is_probe(&lavfi_null_trailing));
+
+        // 4. Unknown flag before final output + trailing value-less `-y` still fails closed.
+        let unknown_before_out_and_y = [
+            "-i",
+            "/media/Movies/x.mkv",
+            "-c:v",
+            "libx264",
+            "-unrecognized_future_bool",
+            "/tmp/outside.mp4",
+            "-y",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&unknown_before_out_and_y, "/", &jf_roots).as_deref(),
+            Some("/tmp/outside.mp4")
+        );
+        assert!(dispatcher_force_local_reason(&unknown_before_out_and_y, "/", &jf_roots).is_some());
+    }
+
+    #[test]
+    fn generic_deny_zone_scanner_enforces_system_worker_and_cross_app_isolation() {
+        let (jf_deny, jf_allow) =
+            deny_zones_for_app(af_models::transcode_apps::TranscodeAppId::Jellyfin);
+        let (silo_deny, silo_allow) =
+            deny_zones_for_app(af_models::transcode_apps::TranscodeAppId::Silo);
+        let empty_env: &[(&str, &str)] = &[];
+
+        // Unknown AVOptions, filter sub-values, key=value, traversal, worker runtime/cache, /etc, etc.
+        type DenyCase<'a> = (&'a str, &'a [&'a str], &'a str, &'a [(&'a str, &'a str)]);
+        let jf_denied_cases: &[DenyCase<'_>] = &[
+            (
+                "unknown AVOption writing to /etc",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-unknown_future_opt",
+                    "/etc/cron.d/pwn",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "unknown AVOption targeting worker runtime dir",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-unknown_future_opt",
+                    "/run/aetherflow-transcode-worker/pwn",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "unknown AVOption targeting worker cache dir",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-unknown_future_opt",
+                    "/var/cache/aetherflow-transcode-worker/pwn",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "system deny zones (/root, /home, /proc, /sys, /boot, /run, /var/lib/aetherflow)",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-unknown_opt",
+                    "k=/home/alice/.ssh/id_rsa",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "other /var/lib dir (/var/lib/aetherflow)",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-unknown_opt",
+                    "/var/lib/aetherflow/aetherflow.db",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "cross-app via filter sub-value subtitles=f=/var/cache/silo/...",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-vf",
+                    "scale=1280:720,subtitles=f=/var/cache/silo/transcode/sub.ass:si=0",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "cross-app via single-quoted filter sub-value",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-vf",
+                    "subtitles=f='/var/cache/silo/transcode/sub.ass'",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "cross-app via relative ../ against cwd",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-unknown_opt",
+                    "../../silo/transcode/secret.ts",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/var/cache/jellyfin/transcodes",
+                empty_env,
+            ),
+            (
+                "cross-app via -hls_master_name ../../silo/x with cwd=/",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-f",
+                    "dash",
+                    "-hls_master_name",
+                    "../../silo/x.m3u8",
+                    "/var/cache/jellyfin/transcodes/manifest.mpd",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "cross-app via unknown option ../../silo/x with cwd=/ and output in jellyfin dir",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-future_dash_opt",
+                    "../../silo/x.m3u8",
+                    "/var/cache/jellyfin/transcodes/manifest.mpd",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "cross-app via key=value inside colon-delimited option value",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx265",
+                    "-x265-params",
+                    "pass=1:stats=/etc/pwn.log",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "pipe-delimited sub-value targeting /proc",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-unknown_opt",
+                    "a=1|b=/proc/self/environ",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "file:-prefixed path targeting /sys",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-unknown_opt",
+                    "file:///sys/kernel/notes",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                empty_env,
+            ),
+            (
+                "cwd inside /etc",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/etc",
+                empty_env,
+            ),
+            (
+                "cwd inside /var/lib/silo for jellyfin job",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/var/lib/silo",
+                empty_env,
+            ),
+            (
+                "env value targeting /var/cache/silo",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                &[("TMPDIR", "/var/cache/silo/af-tmp")],
+            ),
+            (
+                "env colon-list targeting /etc",
+                &[
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.mp4",
+                ],
+                "/",
+                &[("FONTCONFIG_PATH", "/usr/share/fonts:/etc/fonts")],
+            ),
+        ];
+
+        for (label, args, cwd, env_subset) in jf_denied_cases {
+            assert!(
+                first_deny_zone_violation(args, cwd, env_subset, &jf_deny, &jf_allow).is_some(),
+                "expected deny-zone violation for case '{label}'"
+            );
+        }
+
+        // Remaining system deny zones (/root, /boot, /run) via validate_worker_request.
+        for bad_path in [
+            "/root/.bashrc",
+            "/boot/vmlinuz",
+            "/run/aetherflow/runner.sock",
+            "/run/aetherflow-transcode-worker/worker.sock",
+            "/var/cache/aetherflow-transcode-worker/x",
+            "/etc/passwd",
+            "/home/user/secret",
+            "/proc/self/cmdline",
+            "/sys/class/drm/card0",
+            "/var/lib/dpkg/status",
+        ] {
+            let args = [
+                "-i",
+                "/media/Movies/x.mkv",
+                "-unknown_opt",
+                bad_path,
+                "/var/cache/jellyfin/transcodes/out.mp4",
+            ];
+            assert!(
+                validate_worker_request(&args, "/", empty_env).is_err(),
+                "worker must reject deny-zone path '{bad_path}'"
+            );
+        }
+
+        // Legitimate paths remain allowed: /usr/share/fonts, /dev/dri/*, media, own state dir, own cache dir.
+        let legit_jf = [
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128,driver=iHD",
+            "-i",
+            "file:/media/Movies/4k.mkv",
+            "-vf",
+            "subtitles=f='/var/lib/jellyfin/data/subtitles/sub.ass':fontsdir='/usr/share/fonts/truetype/dejavu'",
+            "-c:v",
+            "h264_vaapi",
+            "/var/cache/jellyfin/transcodes/out.m3u8",
+        ];
+        assert_eq!(
+            first_deny_zone_violation(
+                &legit_jf,
+                "/var/lib/jellyfin",
+                &[("TMPDIR", "/var/cache/jellyfin/af-tmp")],
+                &jf_deny,
+                &jf_allow,
+            ),
+            None
+        );
+        assert!(validate_worker_request(
+            &legit_jf,
+            "/var/lib/jellyfin",
+            &[("TMPDIR", "/var/cache/jellyfin/af-tmp")],
+        )
+        .is_ok());
+
+        // Silo job using its own /var/lib/silo cwd + /var/cache/silo cache is allowed, while
+        // referencing /var/lib/jellyfin is denied for Silo.
+        let legit_silo = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "/var/cache/silo/transcode/sess1/stream.m3u8",
+        ];
+        assert_eq!(
+            first_deny_zone_violation(
+                &legit_silo,
+                "/var/lib/silo",
+                &[("TMPDIR", "/var/cache/silo/af-tmp")],
+                &silo_deny,
+                &silo_allow,
+            ),
+            None
+        );
+        let silo_reading_jf_state = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-vf",
+            "subtitles=/var/lib/jellyfin/data/subtitles/sub.ass",
+            "-c:v",
+            "libx264",
+            "/var/cache/silo/transcode/sess1/stream.m3u8",
+        ];
+        assert!(first_deny_zone_violation(
+            &silo_reading_jf_state,
+            "/var/lib/silo",
+            empty_env,
+            &silo_deny,
+            &silo_allow,
+        )
+        .is_some());
     }
 }

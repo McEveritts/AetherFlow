@@ -324,11 +324,13 @@ exit 42
     let (shutdown_tx, worker_handle) = start_fixture_worker(cfg).await;
 
     let tmp_val = dir.path().to_string_lossy().into_owned();
+    let cwd_dir = dir.path().to_path_buf();
     let shim_clone = shim.clone();
     let sock_clone = worker_sock.clone();
     let fake_clone = fake_ffmpeg.clone();
     let output = tokio::task::spawn_blocking(move || {
         let mut child = StdCommand::new(&shim_clone)
+            .current_dir(&cwd_dir)
             .args([
                 "-i",
                 "/srv/media/in.mkv",
@@ -406,8 +408,11 @@ done
         let shim_c = shim.clone();
         let fake_c = fake_ffmpeg.clone();
         let sock_c = worker_sock.clone();
+        let cwd_dir = dir.path().to_path_buf();
+        let tmp_val = dir.path().to_string_lossy().into_owned();
         let (code, output) = tokio::task::spawn_blocking(move || {
             let mut child = StdCommand::new(&shim_c)
+                .current_dir(&cwd_dir)
                 .args([
                     "-i",
                     "/srv/media/sig.mkv",
@@ -417,6 +422,7 @@ done
                 ])
                 .env(ENV_REAL_FFMPEG, &fake_c)
                 .env(ENV_DISPATCHER_SOCKET, &sock_c)
+                .env("TMPDIR", &tmp_val)
                 .env_remove(ENV_SHIM_RECURSION_GUARD)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -2138,6 +2144,227 @@ exit 0
                 Frame::Stdout(_) | Frame::Stderr(_) => {}
                 other => panic!("unexpected frame: {other:?}"),
             }
+        }
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = worker_handle.await;
+}
+
+#[tokio::test]
+async fn worker_enforces_generic_deny_zones_and_stream_specifier_hardening() {
+    let dir = TempDir::new("deny-zones");
+    let marker = dir.path().join("must-not-spawn");
+    let fake_ffmpeg = write_executable_script(
+        dir.path(),
+        "real-ffmpeg",
+        &format!(
+            "#!/bin/sh\necho SPAWNED > '{}'\necho OK\nexit 0\n",
+            marker.display()
+        ),
+    );
+    let worker_sock = dir.path().join("worker.sock");
+    let mut cfg = WorkerConfig::for_paths(worker_sock.clone(), fake_ffmpeg);
+    cfg.capabilities_override = Some(TranscodeCapabilities::default());
+    let (shutdown_tx, worker_handle) = start_fixture_worker(cfg).await;
+
+    let rejected_requests: Vec<(&str, StartRequest)> = vec![
+        (
+            "unknown AVOption targeting /etc",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/x.mkv".into(),
+                    "-future_avoption".into(),
+                    "/etc/passwd".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: vec![],
+            },
+        ),
+        (
+            "unknown AVOption targeting worker runtime dir",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/x.mkv".into(),
+                    "-future_avoption".into(),
+                    "/run/aetherflow-transcode-worker/pwn".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: vec![],
+            },
+        ),
+        (
+            "unknown AVOption targeting worker cache dir",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/x.mkv".into(),
+                    "-future_avoption".into(),
+                    "/var/cache/aetherflow-transcode-worker/pwn".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: vec![],
+            },
+        ),
+        (
+            "cwd inside /etc",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/etc".into(),
+                env_subset: vec![],
+            },
+        ),
+        (
+            "env TMPDIR inside /etc",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: vec![("TMPDIR".into(), "/etc".into())],
+            },
+        ),
+        (
+            "rereview-r2 finding 1: -progress:0 SSRF",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/x.mkv".into(),
+                    "-progress:0".into(),
+                    "http://169.254.169.254/exfil".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: vec![],
+            },
+        ),
+        (
+            "rereview-r2 finding 1: -filter_complex:0 double-escaped movie SSRF",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/x.mkv".into(),
+                    "-filter_complex:0".into(),
+                    r"movie=filename=http\\://169.254.169.254\\:80/ssrf.mp4[v]".into(),
+                    "-map".into(),
+                    "[v]".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: vec![],
+            },
+        ),
+        (
+            "rereview-r2 finding 1: -report:0 under clamped cwd",
+            StartRequest {
+                args: vec![
+                    "-report:0".into(),
+                    "-i".into(),
+                    "/srv/media/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: vec![],
+            },
+        ),
+        (
+            "rereview-r2 finding 2: -hls_master_name traversal under clamped cwd",
+            StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/x.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-f".into(),
+                    "dash".into(),
+                    "-hls_playlist".into(),
+                    "1".into(),
+                    "-hls_master_name".into(),
+                    "../../silo/pwn.m3u8".into(),
+                    "/var/cache/jellyfin/transcodes/manifest.mpd".into(),
+                ],
+                cwd: "/".into(),
+                env_subset: vec![],
+            },
+        ),
+    ];
+
+    for (label, req) in rejected_requests {
+        let mut s = UnixStream::connect(&worker_sock).await.unwrap();
+        write_frame(&mut s, &Frame::Start(req)).await.unwrap();
+        let reply = read_frame(&mut s).await.unwrap().expect("error frame");
+        assert!(
+            matches!(
+                reply,
+                Frame::Error {
+                    kind: ErrorKind::InvalidRequest,
+                    ..
+                }
+            ),
+            "worker must reject '{label}' with InvalidRequest, got {reply:?}"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "real ffmpeg must never spawn for denied requests"
+    );
+
+    // Legitimate request with /usr/share/fonts, /var/lib/jellyfin subtitles, and trailing -loglevel error succeeds.
+    let mut ok_stream = UnixStream::connect(&worker_sock).await.unwrap();
+    write_frame(
+        &mut ok_stream,
+        &Frame::Start(StartRequest {
+            args: vec![
+                "-i".into(),
+                "/srv/media/x.mkv".into(),
+                "-vf".into(),
+                "subtitles=f='/var/lib/jellyfin/data/subtitles/sub.ass':fontsdir='/usr/share/fonts'"
+                    .into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/out.mp4".into(),
+                "-loglevel".into(),
+                "error".into(),
+            ],
+            cwd: "/".into(),
+            env_subset: vec![("TMPDIR".into(), "/var/cache/jellyfin/af-tmp".into())],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_frame(&mut ok_stream).await.unwrap(),
+        Some(Frame::Started)
+    );
+    loop {
+        match read_frame(&mut ok_stream).await.unwrap().expect("frame") {
+            Frame::Exit(code) => {
+                assert_eq!(code, 0);
+                break;
+            }
+            Frame::Stdout(_) | Frame::Stderr(_) => {}
+            other => panic!("unexpected frame: {other:?}"),
         }
     }
 
