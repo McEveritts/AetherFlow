@@ -1085,6 +1085,43 @@ impl TranscodeRuntimeState {
         cached.negative_uids.insert(uid, now);
     }
 
+    #[cfg(test)]
+    pub(crate) fn age_app_attribution_fetched_at_for_test(&self, delta: Duration) {
+        let mut guard = self
+            .app_attribution_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_mut() {
+            if let Some(aged) = cached.fetched_at.checked_sub(delta) {
+                cached.fetched_at = aged;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_negative_app_attribution_uid_for_test(&self, uid: u32, delta: Duration) {
+        let mut guard = self
+            .app_attribution_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_mut() {
+            if let Some(ts) = cached.negative_uids.get_mut(&uid) {
+                if let Some(aged) = ts.checked_sub(delta) {
+                    *ts = aged;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_negative_app_attribution_uid_for_test(&self, uid: u32) -> bool {
+        self.app_attribution_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|cached| cached.negative_uids.contains_key(&uid))
+    }
+
     fn record_app_attribution_refresh_failure(&self) {
         *self
             .app_attribution_last_refresh_failed_at
@@ -1130,7 +1167,7 @@ impl TranscodeRuntimeState {
         AppAttributionLookup::MissCanRefresh
     }
 
-    fn forbidden_cross_app_roots(
+    pub(crate) fn forbidden_cross_app_roots(
         &self,
         source_app: TranscodeAppId,
         own_exported_roots: &[String],
@@ -5546,7 +5583,7 @@ fn unescape_ffmpeg_path_value(raw: &str) -> String {
 /// `/etc/{jellyfin,silo}`). Uses `af_transcode::argv::extract_referenced_paths` and
 /// `af_transcode::argv::path_within_root_component_boundary` plus `cwd`, `env_subset`, `-/...`
 /// file-value flag, and defense-in-depth checks.
-fn first_cross_app_isolation_violation(
+pub(crate) fn first_cross_app_isolation_violation(
     source_app: TranscodeAppId,
     args: &[String],
     cwd: &str,

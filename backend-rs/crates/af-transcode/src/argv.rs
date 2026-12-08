@@ -253,269 +253,133 @@ const STANDALONE_PROBE_FLAGS: &[&str] = &[
     "-sinks",
 ];
 
-const KNOWN_BOOLEAN_FLAGS: &[&str] = &[
-    "-y",
-    "-n",
-    "-nostdin",
-    "-stdin",
-    "-stats",
-    "-nostats",
-    "-hide_banner",
-    "-re",
-    "-vn",
-    "-an",
-    "-sn",
-    "-dn",
-    "-report",
-    "-vstats",
-    "-benchmark",
-    "-benchmark_all",
-    "-copyts",
-    "-start_at_zero",
-    "-shortest",
-    "-fix_sub_duration",
-    "-noautorotate",
-    "-autorotate",
-    "-ignore_unknown",
-    "-copy_unknown",
-    "-accurate_seek",
-    "-noaccurate_seek",
-    "-bitexact",
-    "-dump",
-    "-hex",
-    "-xerror",
-    "-reconnect",
-    "-reconnect_streamed",
-    "-reconnect_at_eof",
-    "-reconnect_on_network_error",
-    "-reinit_filter",
+/// FFmpeg 6/7 `fftools` (`fftools/opt_common.c` and `fftools/ffmpeg_opt.c`) `OPT_TYPE_BOOL` /
+/// `OPT_BOOL` options. These take NO argument (no `HAS_ARG`) and also accept a `-no<name>`
+/// negation prefix as well as an optional `:stream_specifier` suffix (FFmpeg's `find_option()`
+/// strips `:spec` before looking up `options[]`).
+///
+/// Every other FFmpeg option (all codec/muxer/demuxer/protocol/filter `AVOption`s via
+/// `opt_default()`, `OPT_TYPE_INT`/`FLOAT`/`DOUBLE`/`STRING`/`TIME`/`INT64` fftools options,
+/// and FFmpeg 7 file-backed `-/opt` options) consumes the following argv token as its value.
+///
+/// Verified against FFmpeg 7.1.6 and `jellyfin-ffmpeg` 8.1.3 `fftools`:
+/// - `-apad`, `-seek_timestamp`, `-reinit_filter`, `-copypriorss`, `-copytb`, `-apply_cropping`,
+///   `-fps_mode`, `-discard`, `-disposition`, `-filter_threads`, `-filter_complex_threads`,
+///   `-thread_queue_size`, `-shortest_buf_duration`, `-guess_layout_max`, `-vstats_version`,
+///   `-stats_enc_pre`, `-stats_enc_post`, `-stats_mux_pre`, `-drop_changed`,
+///   `-filter_buffered_frames`, `-readrate_catchup` all take a value.
+/// - `-reconnect`, `-reconnect_streamed`, `-reconnect_at_eof`, `-reconnect_on_network_error`
+///   are HTTP protocol `AVOption`s (`AV_OPT_TYPE_BOOL`) and always consume a value on the CLI
+///   (e.g. `-reconnect 1`).
+const FFTOOLS_BOOL_OPTIONS: &[&str] = &[
+    // fftools/opt_common.c
+    "hide_banner",
+    // fftools/ffmpeg_opt.c — global OPT_TYPE_BOOL options
+    "y",
+    "n",
+    "stats",
+    "stdin",
+    "ignore_unknown",
+    "copy_unknown",
+    "recast_media",
+    "benchmark",
+    "benchmark_all",
+    "dump",
+    "hex",
+    "copyts",
+    "start_at_zero",
+    "xerror",
+    "auto_conversion_filters",
+    "debug_ts",
+    "print_graphs",
+    // fftools/ffmpeg_opt.c — per-file / per-stream OPT_TYPE_BOOL options
+    "bitexact",
+    "accurate_seek",
+    "re",
+    "find_stream_info",
+    "shortest",
+    "copyinkf",
+    "vn",
+    "an",
+    "sn",
+    "dn",
+    "display_hflip",
+    "display_vflip",
+    "force_fps",
+    "autorotate",
+    "autoscale",
+    "fix_sub_duration",
+    "fix_sub_duration_heartbeat",
 ];
 
-/// Returns `true` when `flag` is an `ffmpeg` CLI option that consumes the following argv token as its value.
-fn option_takes_value(flag: &str) -> bool {
-    if !flag.starts_with('-') || flag == "-" || flag == "--" {
+/// FFmpeg 6/7 `fftools` value-less `OPT_TYPE_FUNC` (without `OPT_FUNC_ARG`) and deprecated
+/// no-arg options. Unlike `OPT_TYPE_BOOL`, these do NOT accept a `-no<name>` negation prefix.
+const FFTOOLS_VALUELESS_FUNC_OPTIONS: &[&str] = &[
+    "report", // fftools/opt_common.c (opt_report)
+    "vstats", // fftools/ffmpeg_opt.c (opt_vstats)
+    "qphist", // fftools/ffmpeg_opt.c (deprecated no-op)
+];
+
+/// Returns `true` when `flag` is a known value-less `ffmpeg` CLI option (standalone probe/help
+/// option, value-less `OPT_TYPE_FUNC`, or `OPT_TYPE_BOOL` with optional `-no` negation and
+/// optional `:stream_specifier` suffix).
+fn is_valueless_ffmpeg_option(flag: &str) -> bool {
+    if STANDALONE_PROBE_FLAGS.contains(&flag) {
+        return true;
+    }
+    let Some(without_dash) = flag.strip_prefix('-') else {
+        return false;
+    };
+    if without_dash.is_empty() || without_dash.starts_with('-') || without_dash.starts_with('/') {
         return false;
     }
-    if STANDALONE_PROBE_FLAGS.contains(&flag) || KNOWN_BOOLEAN_FLAGS.contains(&flag) {
-        return false;
+    let base = without_dash
+        .split_once(':')
+        .map_or(without_dash, |(b, _)| b);
+    if FFTOOLS_VALUELESS_FUNC_OPTIONS.contains(&base) || FFTOOLS_BOOL_OPTIONS.contains(&base) {
+        return true;
     }
-    // Common prefix-parameterized ffmpeg options (e.g. `-c:v:0`, `-codec:v`, `-filter:v:0`,
-    // `-hwaccel:v:0`, `-metadata:s:a:0`, `-b:v:0`, `-bsf:v`, `-tag:v`, `-profile:v`).
-    for prefix in [
-        "-c:",
-        "-codec:",
-        "-filter:",
-        "-filter_script:",
-        "-hwaccel:",
-        "-hwaccel_device:",
-        "-hwaccel_output_format:",
-        "-metadata:",
-        "-disposition:",
-        "-b:",
-        "-q:",
-        "-qscale:",
-        "-profile:",
-        "-level:",
-        "-bsf:",
-        "-tag:",
-        "-frames:",
-        "-fps_mode:",
-        "-r:",
-        "-s:",
-        "-aspect:",
-        "-pix_fmt:",
-        "-maxrate:",
-        "-bufsize:",
-        "-g:",
-        "-keyint_min:",
-        "-sc_threshold:",
-        "-rc-lookahead:",
-        "-rc:",
-        "-cq:",
-        "-forced_idr:",
-        "-dump_attachment:",
-        "-passlogfile:",
-        "-skip_frame:",
-        "-x264-params:",
-        "-x265-params:",
-        "-svtav1-params:",
-        "-threads:",
-        "-preset:",
-        "-global_quality:",
-        "-qp:",
-    ] {
-        if flag.starts_with(prefix) {
+    if let Some(negated) = base.strip_prefix("no") {
+        if FFTOOLS_BOOL_OPTIONS.contains(&negated) {
             return true;
         }
     }
+    false
+}
 
-    matches!(
-        flag,
-        "-i" | "-f"
-            | "-c"
-            | "-codec"
-            | "-vcodec"
-            | "-acodec"
-            | "-scodec"
-            | "-hwaccel"
-            | "-hwaccel_device"
-            | "-hwaccel_output_format"
-            | "-hwaccel_flags"
-            | "-init_hw_device"
-            | "-filter_hw_device"
-            | "-vaapi_device"
-            | "-qsv_device"
-            | "-vf"
-            | "-af"
-            | "-filter"
-            | "-filter_script"
-            | "-filter_complex"
-            | "-filter_complex_script"
-            | "-lavfi"
-            | "-protocol_whitelist"
-            | "-protocol_blacklist"
-            | "-http_proxy"
-            | "-sdp_file"
-            | "-map"
-            | "-map_metadata"
-            | "-map_chapters"
-            | "-metadata"
-            | "-disposition"
-            | "-ss"
-            | "-sseof"
-            | "-t"
-            | "-to"
-            | "-itsoffset"
-            | "-loglevel"
-            | "-v"
-            | "-analyzeduration"
-            | "-probesize"
-            | "-fflags"
-            | "-flags"
-            | "-movflags"
-            | "-threads"
-            | "-filter_threads"
-            | "-filter_complex_threads"
-            | "-max_muxing_queue_size"
-            | "-max_delay"
-            | "-avoid_negative_ts"
-            | "-copytb"
-            | "-sub_charenc"
-            | "-b"
-            | "-maxrate"
-            | "-bufsize"
-            | "-crf"
-            | "-qp"
-            | "-global_quality"
-            | "-preset"
-            | "-tune"
-            | "-rc_mode"
-            | "-low_power"
-            | "-async_depth"
-            | "-look_ahead"
-            | "-look_ahead_depth"
-            | "-extbrc"
-            | "-mbbrc"
-            | "-adaptive_i"
-            | "-adaptive_b"
-            | "-b_strategy"
-            | "-bf"
-            | "-refs"
-            | "-g"
-            | "-keyint_min"
-            | "-sc_threshold"
-            | "-r"
-            | "-s"
-            | "-aspect"
-            | "-pix_fmt"
-            | "-profile"
-            | "-level"
-            | "-ac"
-            | "-ar"
-            | "-ab"
-            | "-aq"
-            | "-vframes"
-            | "-aframes"
-            | "-dframes"
-            | "-frames"
-            | "-fps_mode"
-            | "-vsync"
-            | "-async"
-            | "-hls_time"
-            | "-hls_list_size"
-            | "-hls_playlist_type"
-            | "-hls_flags"
-            | "-hls_segment_type"
-            | "-hls_segment_filename"
-            | "-hls_segment_options"
-            | "-hls_fmp4_init_filename"
-            | "-hls_init_time"
-            | "-hls_key_info_file"
-            | "-hls_enc_key_file"
-            | "-hls_subtitle_path"
-            | "-master_pl_name"
-            | "-init_seg_name"
-            | "-media_seg_name"
-            | "-start_number"
-            | "-segment_time"
-            | "-segment_list"
-            | "-segment_list_type"
-            | "-segment_format"
-            | "-segment_times"
-            | "-force_key_frames"
-            | "-forced_idr"
-            | "-color_primaries"
-            | "-color_trc"
-            | "-colorspace"
-            | "-color_range"
-            | "-strict"
-            | "-progress"
-            | "-passlogfile"
-            | "-vstats_file"
-            | "-attach"
-            | "-fpre"
-            | "-vpre"
-            | "-apre"
-            | "-spre"
-            | "-headers"
-            | "-user_agent"
-            | "-cookies"
-            | "-timeout"
-            | "-rw_timeout"
-            | "-reconnect_delay_max"
-            | "-tls_verify"
-            | "-canvas_size"
-            | "-x264opts"
-            | "-x264-params"
-            | "-x265-params"
-            | "-svtav1-params"
-            | "-rc"
-            | "-rc-lookahead"
-            | "-spatial-aq"
-            | "-temporal-aq"
-            | "-b_ref_mode"
-            | "-cq"
-            | "-qmin"
-            | "-qmax"
-            | "-compression_level"
-            | "-max_error_rate"
-            | "-abort_on"
-            | "-stream_loop"
-            | "-extra_hw_frames"
-            | "-hwaccel_lax_profile_check"
-            | "-aac_coder"
-            | "-frag_duration"
-            | "-safe"
-            | "-format_whitelist"
-            | "-seek_timestamp"
-            | "-output_ts_offset"
-            | "-flush_packets"
-            | "-fs"
-            | "-auto_convert"
-            | "-fp_format"
-            | "-max_pixels"
-            | "-dump_attachment"
-    )
+/// Returns `true` when `flag` is an `ffmpeg` CLI option that consumes the following argv token as its value.
+///
+/// Mirrors FFmpeg's `fftools/cmdutils.c` (`parse_option` / `find_option`): strips any
+/// `:stream_specifier` suffix and treats every single-dash `-<option>` (including all codec,
+/// muxer, demuxer, protocol, and filter `AVOption`s and `-/opt` file-backed options) as
+/// value-taking UNLESS it belongs to the finite value-less `fftools` option set. Double-dash
+/// flags (`--...`) and inline `=` assignments (`-opt=val` / `--opt=val`, where `=` appears before
+/// any `:stream_specifier`) do not consume the following token.
+fn option_takes_value(flag: &str) -> bool {
+    if !flag.starts_with('-') || flag == "-" || flag.starts_with("--") {
+        return false;
+    }
+    let name_before_spec = flag.split_once(':').map_or(flag, |(b, _)| b);
+    if name_before_spec.contains('=') {
+        return false;
+    }
+    !is_valueless_ffmpeg_option(flag)
+}
+
+/// Fail-closed guard: in the output section of an `ffmpeg` command line, the final token
+/// (when non-flag or `"-"`) is always treated as an output target rather than being swallowed
+/// as the value of an unrecognized generic flag.
+fn would_swallow_final_output<S: AsRef<str>>(
+    args: &[S],
+    idx: usize,
+    is_output_section: bool,
+) -> bool {
+    is_output_section
+        && idx + 2 == args.len()
+        && args
+            .get(idx + 1)
+            .map(AsRef::as_ref)
+            .is_some_and(|val| !val.starts_with('-') || val == "-")
 }
 
 fn is_video_codec_flag(flag: &str) -> bool {
@@ -610,9 +474,16 @@ fn is_file_output_option_flag(flag: &str) -> bool {
             | "-progress"
             | "-passlogfile"
             | "-vstats_file"
+            | "-print_graphs_file"
             | "-dump_attachment"
+            | "-stats_enc_pre"
+            | "-stats_enc_post"
+            | "-stats_mux_pre"
     ) || flag.starts_with("-dump_attachment:")
         || flag.starts_with("-passlogfile:")
+        || flag.starts_with("-stats_enc_pre:")
+        || flag.starts_with("-stats_enc_post:")
+        || flag.starts_with("-stats_mux_pre:")
 }
 
 fn is_output_dir_relative_option_flag(flag: &str) -> bool {
@@ -623,19 +494,21 @@ fn is_output_dir_relative_option_flag(flag: &str) -> bool {
 }
 
 fn is_file_input_option_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-filter_complex_script"
-            | "-filter_script"
-            | "-attach"
-            | "-fpre"
-            | "-vpre"
-            | "-apre"
-            | "-spre"
-            | "-hls_key_info_file"
-            | "-hls_enc_key_file"
-            | "-hls_subtitle_path"
-    ) || flag.starts_with("-filter_script:")
+    flag.starts_with("-/")
+        || matches!(
+            flag,
+            "-filter_complex_script"
+                | "-filter_script"
+                | "-attach"
+                | "-fpre"
+                | "-vpre"
+                | "-apre"
+                | "-spre"
+                | "-hls_key_info_file"
+                | "-hls_enc_key_file"
+                | "-hls_subtitle_path"
+        )
+        || flag.starts_with("-filter_script:")
 }
 
 fn strip_file_scheme(raw: &str) -> &str {
@@ -842,13 +715,13 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
                 continue;
             }
         }
-        if option_takes_value(arg) {
+        let is_output_section = last_input_idx.is_some_and(|input_pos| i > input_pos + 1);
+        if option_takes_value(arg) && !would_swallow_final_output(args, i, is_output_section) {
             i += 2;
             continue;
         }
 
         // Positional output target (after `-i`).
-        let is_output_section = last_input_idx.is_some_and(|input_pos| i > input_pos + 1);
         if is_output_section && (!arg.starts_with('-') || arg == "-") {
             if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("null"))
                 && is_null_discard_target(arg)
@@ -1161,12 +1034,12 @@ fn extract_output_paths_classified<S: AsRef<str>>(args: &[S]) -> Vec<ClassifiedO
                 continue;
             }
         }
-        if option_takes_value(arg) {
+        let is_output_section = last_input_idx.is_some_and(|pos| i > pos + 1);
+        if option_takes_value(arg) && !would_swallow_final_output(args, i, is_output_section) {
             i += 2;
             continue;
         }
 
-        let is_output_section = last_input_idx.is_some_and(|pos| i > pos + 1);
         if is_output_section && (!arg.starts_with('-') || arg == "-") {
             handle_positional(
                 &mut outputs,
@@ -1751,7 +1624,7 @@ pub fn is_local_only_pipe_or_copy_job<S: AsRef<str>>(args: &[S]) -> bool {
             i += 2;
             continue;
         }
-        if option_takes_value(arg) {
+        if option_takes_value(arg) && !would_swallow_final_output(args, i, is_output_section) {
             i += 2;
             continue;
         }
@@ -2409,26 +2282,35 @@ fn is_any_filter_flag(flag: &str) -> bool {
 }
 
 fn is_url_option_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-progress"
-            | "-passlogfile"
-            | "-sdp_file"
-            | "-vstats_file"
-            | "-hls_segment_filename"
-            | "-hls_fmp4_init_filename"
-            | "-master_pl_name"
-            | "-hls_key_info_file"
-            | "-hls_enc_key_file"
-            | "-hls_subtitle_path"
-            | "-segment_list"
-            | "-filter_complex_script"
-            | "-filter_script"
-            | "-attach"
-            | "-dump_attachment"
-    ) || flag.starts_with("-filter_script:")
+    flag.starts_with("-/")
+        || matches!(
+            flag,
+            "-progress"
+                | "-passlogfile"
+                | "-sdp_file"
+                | "-vstats_file"
+                | "-print_graphs_file"
+                | "-hls_segment_filename"
+                | "-hls_fmp4_init_filename"
+                | "-master_pl_name"
+                | "-hls_key_info_file"
+                | "-hls_enc_key_file"
+                | "-hls_subtitle_path"
+                | "-segment_list"
+                | "-filter_complex_script"
+                | "-filter_script"
+                | "-attach"
+                | "-dump_attachment"
+                | "-stats_enc_pre"
+                | "-stats_enc_post"
+                | "-stats_mux_pre"
+        )
+        || flag.starts_with("-filter_script:")
         || flag.starts_with("-dump_attachment:")
         || flag.starts_with("-passlogfile:")
+        || flag.starts_with("-stats_enc_pre:")
+        || flag.starts_with("-stats_enc_post:")
+        || flag.starts_with("-stats_mux_pre:")
 }
 
 /// Returns `true` when a `-protocol_whitelist` value contains only allowed local-only protocols.
@@ -2743,6 +2625,7 @@ pub fn has_disallowed_protocol_whitelist<S: AsRef<str>>(args: &[S]) -> bool {
 /// Local paths (`file://`, `file:/...`, `/media/Movie: Part 1.mkv`), timestamps (`00:01:23`),
 /// `pipe:0`, `fd:0`, `-`, `data:`, metadata values, and local-only whitelists return `false`.
 pub fn has_network_input<S: AsRef<str>>(args: &[S]) -> bool {
+    let (_, last_input_idx) = find_first_and_last_input_idx(args);
     let mut i = 0usize;
     let mut after_double_dash = false;
     let mut prev_input_format: Option<&str> = None;
@@ -2845,7 +2728,8 @@ pub fn has_network_input<S: AsRef<str>>(args: &[S]) -> bool {
             return true;
         }
 
-        if option_takes_value(arg) {
+        let in_output_or_no_input = last_input_idx.is_none_or(|pos| i > pos + 1);
+        if option_takes_value(arg) && !would_swallow_final_output(args, i, in_output_or_no_input) {
             i += 2;
             continue;
         }
@@ -5562,13 +5446,13 @@ pub fn apply_ffmpeg_thread_cap<S: AsRef<str>>(args: &[S], max_threads: usize) ->
                 continue;
             }
 
-            if option_takes_value(arg) {
+            let is_output_section = last_input_idx.is_some_and(|li| i > li + 1);
+            if option_takes_value(arg) && !would_swallow_final_output(args, i, is_output_section) {
                 i += 2;
                 continue;
             }
 
-            if last_input_idx.is_some_and(|li| i > li + 1) && (!arg.starts_with('-') || arg == "-")
-            {
+            if is_output_section && (!arg.starts_with('-') || arg == "-") {
                 final_output_insert_before = Some(i);
             }
 
@@ -5638,7 +5522,7 @@ pub fn apply_ffmpeg_thread_cap<S: AsRef<str>>(args: &[S], max_threads: usize) ->
             continue;
         }
 
-        if option_takes_value(arg) {
+        if option_takes_value(arg) && need_output_insert_before_pos != Some(i + 1) {
             out.push(arg.to_string());
             if let Some(val) = args.get(i + 1).map(AsRef::as_ref) {
                 out.push(val.to_string());
@@ -10204,5 +10088,780 @@ mod tests {
             "pipe:1",
         ];
         assert!(extract_referenced_paths(&lavfi_color, "/var/cache/silo").is_empty());
+    }
+
+    #[test]
+    fn option_takes_value_inverted_classification_matches_ffmpeg_fftools() {
+        // Value-less fftools options (including -no<bool> negations and :stream_spec forms).
+        for valueless in [
+            "-y",
+            "-noy",
+            "-n",
+            "-non",
+            "-nostdin",
+            "-stdin",
+            "-hide_banner",
+            "-nohide_banner",
+            "-stats",
+            "-nostats",
+            "-shortest",
+            "-noshortest",
+            "-copyts",
+            "-nocopyts",
+            "-start_at_zero",
+            "-nostart_at_zero",
+            "-vn",
+            "-novn",
+            "-an",
+            "-noan",
+            "-sn",
+            "-nosn",
+            "-dn",
+            "-nodn",
+            "-re",
+            "-nore",
+            "-benchmark",
+            "-nobenchmark",
+            "-benchmark_all",
+            "-nobenchmark_all",
+            "-xerror",
+            "-noxerror",
+            "-ignore_unknown",
+            "-noignore_unknown",
+            "-copy_unknown",
+            "-nocopy_unknown",
+            "-recast_media",
+            "-norecast_media",
+            "-accurate_seek",
+            "-noaccurate_seek",
+            "-autorotate",
+            "-noautorotate",
+            "-autorotate:v:0",
+            "-noautorotate:v:0",
+            "-autoscale",
+            "-noautoscale",
+            "-noautoscale:v:0",
+            "-fix_sub_duration",
+            "-nofix_sub_duration",
+            "-fix_sub_duration:s:0",
+            "-fix_sub_duration_heartbeat",
+            "-dump",
+            "-nodump",
+            "-hex",
+            "-nohex",
+            "-debug_ts",
+            "-nodebug_ts",
+            "-bitexact",
+            "-nobitexact",
+            "-find_stream_info",
+            "-nofind_stream_info",
+            "-auto_conversion_filters",
+            "-noauto_conversion_filters",
+            "-copyinkf",
+            "-nocopyinkf",
+            "-copyinkf:v:0",
+            "-display_hflip",
+            "-display_vflip",
+            "-force_fps",
+            "-force_fps:v:0",
+            "-report",
+            "-vstats",
+            "-qphist",
+            "-version",
+            "-h",
+            "--help",
+        ] {
+            assert!(
+                !option_takes_value(valueless),
+                "expected '{valueless}' to be classified as value-less"
+            );
+        }
+
+        // Non-flags, double-dash flags, and inline `=` assignments never consume a following token.
+        for non_flag in [
+            "",
+            "-",
+            "--",
+            "--exit-code=42",
+            "--sleep-pid-file=/tmp/rev.pid",
+            "-protocol_whitelist=file,pipe",
+            "/var/cache/jellyfin/transcodes/out.m3u8",
+            "expr:gte(t,n_forced*3)",
+        ] {
+            assert!(
+                !option_takes_value(non_flag),
+                "expected '{non_flag}' to return false"
+            );
+        }
+
+        // Value-taking fftools options, stream-specifier variants, AVOptions, and -/ file options.
+        for value_taking in [
+            "-force_key_frames:0",
+            "-x264opts:0",
+            "-sc_threshold:v:0",
+            "-crf",
+            "-crf:v:0",
+            "-rc_mode:v:0",
+            "-ac:a:0",
+            "-ab:a:0",
+            "-flags:v",
+            "-sei",
+            "-forced-idr",
+            "-forced_idr",
+            "-look_ahead",
+            "-b_depth",
+            "-idr_interval",
+            "-tier",
+            "-tier:v:0",
+            "-spatial_aq",
+            "-temporal_aq",
+            "-multipass",
+            "-no-scenecut",
+            "-a53cc",
+            "-strict_gop",
+            "-low_power",
+            "-async_depth",
+            "-hls_allow_cache",
+            "-hls_base_url",
+            "-hls_start_number_source",
+            "-hls_fmp4_init_resend",
+            "-apad",
+            "-seek_timestamp",
+            "-reinit_filter",
+            "-copypriorss",
+            "-copytb",
+            "-drop_changed",
+            "-drop_changed:v:0",
+            "-print_graphs_file",
+            "-reconnect",
+            "-reconnect_streamed",
+            "-reconnect_at_eof",
+            "-reconnect_on_network_error",
+            "-/filter_complex",
+            "-/y",
+            "-noreport",
+            "-novstats",
+            "-some_future_codec_opt:v:0",
+        ] {
+            assert!(
+                option_takes_value(value_taking),
+                "expected '{value_taking}' to be classified as value-taking"
+            );
+        }
+    }
+
+    #[test]
+    fn realistic_jellyfin_10_10_and_silo_hls_argv_path_extraction_and_fail_closed() {
+        let jf_roots = ["/var/cache/jellyfin"];
+        let silo_roots = ["/var/cache/silo"];
+
+        // 1. Jellyfin 10.10 software libx264 HLS fMP4 (with stream-specifier flags & relative init).
+        let jf_x264 = [
+            "-analyzeduration",
+            "200M",
+            "-probesize",
+            "1G",
+            "-fflags",
+            "+genpts",
+            "-i",
+            "file:/media/Movies/x.mkv",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-threads",
+            "0",
+            "-map",
+            "0:0",
+            "-map",
+            "0:1",
+            "-map",
+            "-0:s",
+            "-codec:v:0",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-maxrate",
+            "8000000",
+            "-bufsize",
+            "16000000",
+            "-profile:v:0",
+            "high",
+            "-level",
+            "41",
+            "-x264opts:0",
+            "subme=0:me_range=4:rc_lookahead=10:me=dia:no_chroma_me:8x8dct=0:partitions=none",
+            "-force_key_frames:0",
+            "expr:gte(t,n_forced*3)",
+            "-sc_threshold:v:0",
+            "0",
+            "-vf",
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,scale=trunc(min(max(iw\\,ih*a)\\,1920)/2)*2:trunc(ow/a/2)*2,format=yuv420p",
+            "-codec:a:0",
+            "aac",
+            "-ac:a:0",
+            "2",
+            "-ab:a:0",
+            "256000",
+            "-copyts",
+            "-avoid_negative_ts",
+            "disabled",
+            "-max_muxing_queue_size",
+            "2048",
+            "-f",
+            "hls",
+            "-max_delay",
+            "5000000",
+            "-hls_time",
+            "3",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "ea514d9f1234-1.mp4",
+            "-start_number",
+            "0",
+            "-hls_segment_filename",
+            "/var/cache/jellyfin/transcodes/ea514d9f1234%d.mp4",
+            "-hls_playlist_type",
+            "vod",
+            "-hls_list_size",
+            "0",
+            "-y",
+            "/var/cache/jellyfin/transcodes/ea514d9f1234.m3u8",
+        ];
+        assert_eq!(
+            extract_output_paths(&jf_x264),
+            vec![
+                "ea514d9f1234-1.mp4".to_string(),
+                "/var/cache/jellyfin/transcodes/ea514d9f1234%d.mp4".to_string(),
+                "/var/cache/jellyfin/transcodes/ea514d9f1234.m3u8".to_string(),
+            ]
+        );
+        assert_eq!(
+            first_output_path_outside_roots(&jf_x264, "/", &jf_roots),
+            None
+        );
+        assert_eq!(
+            dispatcher_force_local_reason(&jf_x264, "/", &jf_roots),
+            None
+        );
+        assert_eq!(first_cwd_relative_output_path(&jf_x264), None);
+        let jf_x264_refs = extract_referenced_paths(&jf_x264, "/");
+        assert!(jf_x264_refs.contains(&"/media/Movies/x.mkv".to_string()));
+        assert!(
+            jf_x264_refs.contains(&"/var/cache/jellyfin/transcodes/ea514d9f1234-1.mp4".to_string())
+        );
+        assert!(!jf_x264_refs.iter().any(|p| p.contains("expr:gte")));
+        assert!(!jf_x264_refs.iter().any(|p| p.contains("subme=0")));
+
+        // 2. Jellyfin 10.10 VA-API hevc_vaapi HDR tonemap HLS fMP4 (with -rc_mode:v:0, -sei -a53_cc,
+        //    -async_depth, -low_power, and extra HLS flags between -hls_fmp4_init_filename and .m3u8).
+        let jf_vaapi = [
+            "-analyzeduration",
+            "200M",
+            "-probesize",
+            "1G",
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128,driver=iHD",
+            "-filter_hw_device",
+            "va",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-i",
+            "file:/media/Movies/4k_hdr.mkv",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-threads",
+            "0",
+            "-map",
+            "0:0",
+            "-map",
+            "0:1",
+            "-map",
+            "-0:s",
+            "-codec:v:0",
+            "hevc_vaapi",
+            "-rc_mode:v:0",
+            "VBR",
+            "-async_depth",
+            "4",
+            "-low_power",
+            "1",
+            "-b:v",
+            "8000000",
+            "-maxrate",
+            "8000000",
+            "-bufsize",
+            "16000000",
+            "-profile:v:0",
+            "main",
+            "-level",
+            "120",
+            "-sei",
+            "-a53_cc",
+            "-force_key_frames:0",
+            "expr:gte(t,n_forced*3)",
+            "-vf",
+            "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,tonemap_vaapi=format=nv12:p=bt709:t=bt709:m=bt709:extra_frames=6,scale_vaapi=w=1920:h=1080:format=nv12",
+            "-codec:a:0",
+            "aac",
+            "-ac:a:0",
+            "2",
+            "-ab:a:0",
+            "256000",
+            "-copyts",
+            "-avoid_negative_ts",
+            "disabled",
+            "-max_muxing_queue_size",
+            "2048",
+            "-f",
+            "hls",
+            "-max_delay",
+            "5000000",
+            "-hls_time",
+            "3",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "vaapi99-1.mp4",
+            "-hls_allow_cache",
+            "0",
+            "-hls_fmp4_init_resend",
+            "1",
+            "-start_number",
+            "0",
+            "-hls_segment_filename",
+            "/var/cache/jellyfin/transcodes/vaapi99%d.mp4",
+            "-hls_playlist_type",
+            "vod",
+            "-hls_list_size",
+            "0",
+            "-y",
+            "/var/cache/jellyfin/transcodes/vaapi99.m3u8",
+        ];
+        assert_eq!(
+            extract_output_paths(&jf_vaapi),
+            vec![
+                "vaapi99-1.mp4".to_string(),
+                "/var/cache/jellyfin/transcodes/vaapi99%d.mp4".to_string(),
+                "/var/cache/jellyfin/transcodes/vaapi99.m3u8".to_string(),
+            ]
+        );
+        assert_eq!(
+            first_output_path_outside_roots(&jf_vaapi, "/", &jf_roots),
+            None
+        );
+        assert_eq!(
+            dispatcher_force_local_reason(&jf_vaapi, "/", &jf_roots),
+            None
+        );
+        assert_eq!(first_cwd_relative_output_path(&jf_vaapi), None);
+
+        // 3. Jellyfin 10.10 QSV HLS fMP4 with -forced-idr, -look_ahead, -b_depth, -idr_interval,
+        //    -tier:v:0, -crf:v:0, and OpenCL HDR tonemapping.
+        let jf_qsv = [
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128,driver=iHD",
+            "-init_hw_device",
+            "qsv=qs@va",
+            "-init_hw_device",
+            "opencl=ocl@va",
+            "-filter_hw_device",
+            "qs",
+            "-hwaccel",
+            "qsv",
+            "-hwaccel_output_format",
+            "qsv",
+            "-i",
+            "file:/media/Movies/4k_hdr.mkv",
+            "-codec:v:0",
+            "hevc_qsv",
+            "-forced-idr",
+            "1",
+            "-look_ahead",
+            "1",
+            "-b_depth",
+            "1",
+            "-idr_interval",
+            "0",
+            "-tier:v:0",
+            "main",
+            "-refs:0",
+            "3",
+            "-bf:0",
+            "2",
+            "-crf:v:0",
+            "23",
+            "-force_key_frames:0",
+            "expr:gte(t,n_forced*3)",
+            "-vf",
+            "hwmap=derive_device=opencl,tonemap_opencl=format=nv12:p=bt709:t=bt709:m=bt709:tonemap=bt2390,hwmap=derive_device=qsv:reverse=1:extra_hw_frames=16,format=qsv",
+            "-codec:a:0",
+            "aac",
+            "-ac:a:0",
+            "2",
+            "-ab:a:0",
+            "256000",
+            "-f",
+            "hls",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "qsv77-1.mp4",
+            "-hls_segment_filename",
+            "/var/cache/jellyfin/transcodes/qsv77%d.mp4",
+            "-y",
+            "/var/cache/jellyfin/transcodes/qsv77.m3u8",
+        ];
+        assert_eq!(
+            extract_output_paths(&jf_qsv),
+            vec![
+                "qsv77-1.mp4".to_string(),
+                "/var/cache/jellyfin/transcodes/qsv77%d.mp4".to_string(),
+                "/var/cache/jellyfin/transcodes/qsv77.m3u8".to_string(),
+            ]
+        );
+        assert_eq!(
+            first_output_path_outside_roots(&jf_qsv, "/", &jf_roots),
+            None
+        );
+        assert_eq!(dispatcher_force_local_reason(&jf_qsv, "/", &jf_roots), None);
+        assert_eq!(first_cwd_relative_output_path(&jf_qsv), None);
+
+        // 4. Jellyfin 10.10 NVENC HLS fMP4 with -preset p1, -spatial_aq, -temporal_aq, -multipass,
+        //    -no-scenecut, -forced-idr, -a53cc, -strict_gop, -tier, and subtitle burn-in with fontsdir.
+        let jf_nvenc_sub = [
+            "-init_hw_device",
+            "cuda=cu:0",
+            "-filter_hw_device",
+            "cu",
+            "-hwaccel",
+            "cuda",
+            "-hwaccel_output_format",
+            "cuda",
+            "-noautorotate",
+            "-i",
+            "file:/media/Movies/x.mkv",
+            "-filter_complex",
+            "[0:0]scale_cuda=1920:1080:format=yuv420p,hwdownload,format=yuv420p,subtitles=f='/media/x.mkv':si=0:fontsdir='/var/cache/jellyfin/attachments/att-42'[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "0:1",
+            "-codec:v:0",
+            "h264_nvenc",
+            "-preset",
+            "p1",
+            "-spatial_aq",
+            "1",
+            "-temporal_aq",
+            "1",
+            "-multipass",
+            "qres",
+            "-forced-idr",
+            "1",
+            "-no-scenecut",
+            "1",
+            "-a53cc",
+            "0",
+            "-strict_gop",
+            "1",
+            "-tier",
+            "main",
+            "-force_key_frames:0",
+            "expr:gte(t,n_forced*3)",
+            "-codec:a:0",
+            "aac",
+            "-ac:a:0",
+            "2",
+            "-ab:a:0",
+            "256000",
+            "-f",
+            "hls",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "nvenc88-1.mp4",
+            "-hls_segment_filename",
+            "/var/cache/jellyfin/transcodes/nvenc88%d.mp4",
+            "-hls_playlist_type",
+            "vod",
+            "-hls_list_size",
+            "0",
+            "-y",
+            "/var/cache/jellyfin/transcodes/nvenc88.m3u8",
+        ];
+        assert_eq!(
+            extract_output_paths(&jf_nvenc_sub),
+            vec![
+                "nvenc88-1.mp4".to_string(),
+                "/var/cache/jellyfin/transcodes/nvenc88%d.mp4".to_string(),
+                "/var/cache/jellyfin/transcodes/nvenc88.m3u8".to_string(),
+            ]
+        );
+        assert_eq!(
+            first_output_path_outside_roots(&jf_nvenc_sub, "/var/lib/jellyfin", &jf_roots),
+            None
+        );
+        assert_eq!(
+            dispatcher_force_local_reason(&jf_nvenc_sub, "/var/lib/jellyfin", &jf_roots),
+            None
+        );
+        assert_eq!(first_cwd_relative_output_path(&jf_nvenc_sub), None);
+        let nvenc_refs = extract_referenced_paths(&jf_nvenc_sub, "/var/lib/jellyfin");
+        assert!(nvenc_refs.contains(&"/media/Movies/x.mkv".to_string()));
+        assert!(nvenc_refs.contains(&"/media/x.mkv".to_string()));
+        assert!(nvenc_refs.contains(&"/var/cache/jellyfin/attachments/att-42".to_string()));
+        assert!(nvenc_refs.contains(&"/var/cache/jellyfin/transcodes/nvenc88-1.mp4".to_string()));
+
+        // 5. Representative Silo HLS fMP4 + WebVTT sidecar cue output argv (from silo-src).
+        let silo_hls = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-hwaccel",
+            "cuda",
+            "-hwaccel_output_format",
+            "cuda",
+            "-noautorotate",
+            "-fflags",
+            "+genpts+fastseek",
+            "-analyzeduration",
+            "3000000",
+            "-probesize",
+            "5000000",
+            "-flags:v",
+            "+low_delay",
+            "-i",
+            "/srv/media/Movies/silo_movie.mkv",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-map",
+            "0:V:0",
+            "-map",
+            "0:a:0?",
+            "-sn",
+            "-dn",
+            "-copyts",
+            "-avoid_negative_ts",
+            "disabled",
+            "-c:v",
+            "h264_nvenc",
+            "-rc:v",
+            "vbr",
+            "-preset",
+            "p2",
+            "-rc-lookahead",
+            "0",
+            "-cq:v",
+            "23",
+            "-b:v",
+            "0",
+            "-noautoscale",
+            "-c:a",
+            "aac",
+            "-ac:a:0",
+            "2",
+            "-ab:a:0",
+            "192000",
+            "-sc_threshold",
+            "0",
+            "-force_key_frames",
+            "expr:gte(t,n_forced*4)",
+            "-forced_idr",
+            "1",
+            "-max_muxing_queue_size",
+            "2048",
+            "-max_delay",
+            "5000000",
+            "-f",
+            "hls",
+            "-hls_time",
+            "4",
+            "-hls_list_size",
+            "5000",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_flags",
+            "independent_segments+temp_file",
+            "-hls_segment_filename",
+            "/var/cache/silo/transcode/sess42/seg_%05d.m4s",
+            "-hls_segment_options",
+            "movflags=+frag_discont",
+            "/var/cache/silo/transcode/sess42/stream.m3u8",
+            "-y",
+            "-map",
+            "0:s:0",
+            "-c:s",
+            "webvtt",
+            "-flush_packets",
+            "1",
+            "-f",
+            "webvtt",
+            "/var/cache/silo/transcode/sess42/subtitles_0.vtt",
+        ];
+        assert_eq!(
+            extract_output_paths(&silo_hls),
+            vec![
+                "/var/cache/silo/transcode/sess42/seg_%05d.m4s".to_string(),
+                "/var/cache/silo/transcode/sess42/stream.m3u8".to_string(),
+                "/var/cache/silo/transcode/sess42/subtitles_0.vtt".to_string(),
+            ]
+        );
+        assert_eq!(
+            first_output_path_outside_roots(
+                &silo_hls,
+                "/var/cache/silo/transcode/sess42",
+                &silo_roots
+            ),
+            None
+        );
+        assert_eq!(
+            dispatcher_force_local_reason(
+                &silo_hls,
+                "/var/cache/silo/transcode/sess42",
+                &silo_roots
+            ),
+            None
+        );
+        assert_eq!(first_cwd_relative_output_path(&silo_hls), None);
+
+        // 6. Genuine outside-root outputs are STILL caught — including after value-less flags
+        //    and fail-closed after unrecognized flags before the final output token.
+        for (label, outside_argv) in [
+            (
+                "after -y",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-y",
+                    "/tmp/outside.mp4",
+                ],
+            ),
+            (
+                "after -noautoscale",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-noautoscale",
+                    "/tmp/outside.mp4",
+                ],
+            ),
+            (
+                "after single unrecognized flag (final token fail-closed)",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-unrecognized_future_bool",
+                    "/tmp/outside.mp4",
+                ],
+            ),
+            (
+                "after two unrecognized flags (final token fail-closed)",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-unrecognized_a",
+                    "-unrecognized_b",
+                    "/tmp/outside.mp4",
+                ],
+            ),
+            (
+                "after three unrecognized flags (final token fail-closed)",
+                vec![
+                    "-i",
+                    "/media/Movies/x.mkv",
+                    "-c:v",
+                    "libx264",
+                    "-unrecognized_a",
+                    "-unrecognized_b",
+                    "-unrecognized_c",
+                    "/tmp/outside.mp4",
+                ],
+            ),
+        ] {
+            assert_eq!(
+                first_output_path_outside_roots(&outside_argv, "/", &jf_roots).as_deref(),
+                Some("/tmp/outside.mp4"),
+                "outside-root output must be caught for case '{label}'"
+            );
+            assert!(
+                dispatcher_force_local_reason(&outside_argv, "/", &jf_roots).is_some(),
+                "dispatcher must force local for case '{label}'"
+            );
+            assert!(
+                extract_referenced_paths(&outside_argv, "/")
+                    .contains(&"/tmp/outside.mp4".to_string()),
+                "referenced paths must include final output for case '{label}'"
+            );
+        }
+
+        // Network URL as final token after an unrecognized flag still trips SSRF check.
+        let ssrf_final = [
+            "-i",
+            "/media/Movies/x.mkv",
+            "-c:v",
+            "libx264",
+            "-unrecognized_future_bool",
+            "http://169.254.169.254/exfil",
+        ];
+        assert!(has_network_input(&ssrf_final));
+        assert!(validate_worker_args(&ssrf_final).is_err());
+
+        // FFmpeg 7 file-backed option `-/...` is extracted for cross-app & SSRF checks.
+        let file_backed = [
+            "-i",
+            "/media/Movies/x.mkv",
+            "-/filter_complex",
+            "/var/cache/silo/secret.txt",
+            "-c:v",
+            "libx264",
+            "/var/cache/jellyfin/transcodes/out.mp4",
+        ];
+        assert!(extract_referenced_paths(&file_backed, "/")
+            .contains(&"/var/cache/silo/secret.txt".to_string()));
+        let file_backed_ssrf = [
+            "-i",
+            "/media/Movies/x.mkv",
+            "-/filter_complex",
+            "http://169.254.169.254/filter",
+            "-c:v",
+            "libx264",
+            "/var/cache/jellyfin/transcodes/out.mp4",
+        ];
+        assert!(has_network_input(&file_backed_ssrf));
+
+        // FFmpeg 8 `-print_graphs_file` outside roots is caught by output confinement.
+        let print_graphs_escape = [
+            "-print_graphs_file",
+            "/var/cache/silo/graph.json",
+            "-i",
+            "/media/Movies/x.mkv",
+            "-c:v",
+            "libx264",
+            "/var/cache/jellyfin/transcodes/out.mp4",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&print_graphs_escape, "/", &jf_roots).as_deref(),
+            Some("/var/cache/silo/graph.json")
+        );
     }
 }

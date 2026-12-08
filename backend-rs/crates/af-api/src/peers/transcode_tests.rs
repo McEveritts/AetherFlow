@@ -10,7 +10,8 @@ use super::tests::{
 use super::transcode::LocalJobCounts;
 use super::transcode::{
     cleanup_revoked_link_transcode_best_effort, cleanup_revoked_link_transcode_locked,
-    cleanup_worker_transcode_mounts_for_link, ensure_dispatcher_started, prune_old_transcode_jobs,
+    cleanup_worker_transcode_mounts_for_link, ensure_dispatcher_started,
+    first_cross_app_isolation_violation, prune_old_transcode_jobs,
     reconcile_dispatcher_if_configured, resolve_enabled_app_for_peer_uid, stop_dispatcher,
     validate_worker_transcode_path_allowed, JellyfinFfmpegProbe, JellyfinFfmpegProbeOutcome,
     JellyfinPlaybackStatus, PeerTranscodeRunner, TranscodeRuntimeState, WorkerLoadSnapshot,
@@ -5906,9 +5907,38 @@ async fn pc04_attribution_singleflight_timeout_and_negative_cache() {
         "concurrent attribution cache misses MUST coalesce into a single InspectAllApps RPC"
     );
 
-    // 2. Negative caching for unknown UID: stays cached without re-invoking runner after miss.
+    // 2. Negative caching for unknown UID: deterministically bypass the 1s miss-refresh cooldown
+    //    so `record_negative_app_attribution_uid` / `negative_uids` is actually exercised (insert,
+    //    cache hit past cooldown, TTL expiry, and cache invalidation on app toggle).
     tc_runner.state.lock().unwrap().inspect_delay = None;
     let inspects_before_unknown = tc_runner.count_action("inspect_all_apps");
+
+    // 2a. Backdate `fetched_at` past the 1s miss cooldown -> unknown UID 9999 triggers one fresh
+    //     InspectAllApps RPC and records 9999 in `cached.negative_uids`.
+    rt.transcode_state
+        .age_app_attribution_fetched_at_for_test(Duration::from_secs(2));
+    let res = resolve_enabled_app_for_peer_uid(
+        &rt,
+        Some(9999),
+        tokio::time::Instant::now() + Duration::from_secs(1),
+    )
+    .await;
+    assert!(res.is_none());
+    assert_eq!(
+        tc_runner.count_action("inspect_all_apps"),
+        inspects_before_unknown + 1,
+        "aged cache miss for unknown UID must refresh once and populate negative_uids"
+    );
+    assert!(
+        rt.transcode_state
+            .has_negative_app_attribution_uid_for_test(9999),
+        "unknown UID 9999 must be recorded in cached.negative_uids"
+    );
+
+    // 2b. Backdate `fetched_at` past the 1s miss cooldown AGAIN (while negative_uids[9999] is
+    //     still < 5s) -> repeated lookups MUST hit `negative_uids` with 0 additional RPCs.
+    rt.transcode_state
+        .age_app_attribution_fetched_at_for_test(Duration::from_secs(2));
     for _ in 0..5 {
         let res = resolve_enabled_app_for_peer_uid(
             &rt,
@@ -5920,8 +5950,55 @@ async fn pc04_attribution_singleflight_timeout_and_negative_cache() {
     }
     assert_eq!(
         tc_runner.count_action("inspect_all_apps"),
-        inspects_before_unknown,
-        "unknown UID must be negative-cached without re-querying runner"
+        inspects_before_unknown + 1,
+        "unknown UID must be served from negative_uids past miss-refresh cooldown without re-querying runner"
+    );
+
+    // 2c. Age negative_uids[9999] past the 5s negative TTL -> next lookup refreshes once again.
+    rt.transcode_state
+        .age_negative_app_attribution_uid_for_test(9999, Duration::from_secs(6));
+    let res = resolve_enabled_app_for_peer_uid(
+        &rt,
+        Some(9999),
+        tokio::time::Instant::now() + Duration::from_secs(1),
+    )
+    .await;
+    assert!(res.is_none());
+    assert_eq!(
+        tc_runner.count_action("inspect_all_apps"),
+        inspects_before_unknown + 2,
+        "expired negative_uids entry must re-query runner once"
+    );
+    assert!(
+        rt.transcode_state
+            .has_negative_app_attribution_uid_for_test(9999),
+        "re-confirmed unknown UID 9999 must be re-recorded in negative_uids"
+    );
+
+    // 2d. Enabling an app with UID 9999 + invalidating the cache (mirroring PUT /transcode)
+    //     clears `negative_uids` and resolves immediately without waiting for the 5s negative TTL.
+    {
+        let mut st = tc_runner.state.lock().unwrap();
+        st.silo_installed = true;
+        st.silo_dropin_enabled = true;
+        st.silo_uid = Some(9999);
+        st.silo_gid = Some(9999);
+    }
+    rt.transcode_state.invalidate_app_attribution_cache();
+    let res = resolve_enabled_app_for_peer_uid(
+        &rt,
+        Some(9999),
+        tokio::time::Instant::now() + Duration::from_secs(1),
+    )
+    .await;
+    assert!(
+        matches!(res, Some((TranscodeAppId::Silo, _))),
+        "cache invalidation on app toggle must clear negative_uids immediately: {res:?}"
+    );
+    assert!(
+        !rt.transcode_state
+            .has_negative_app_attribution_uid_for_test(9999),
+        "UID 9999 must no longer be negatively cached after toggle invalidation"
     );
 
     // 3. Timeout bound inside start_deadline: slow runner (5s) returns None within ~150ms.
@@ -6603,6 +6680,259 @@ async fn s03_cross_app_isolation_forces_local_for_other_app_paths_and_env() {
     assert!(
         matches!(jf_legit, Frame::Started),
         "legitimate Jellyfin job reading /var/lib/jellyfin subtitles must still offload, got {jf_legit:?}"
+    );
+
+    stop_dispatcher(&rt_a).await;
+    let _ = w_stop.send(true);
+    let _ = w_task.await;
+    rt_a.shutdown_all().await;
+    rt_b.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn f01_realistic_jellyfin_10_10_hls_offloads_through_dispatcher_and_worker() {
+    let ips = next_transcode_loopback_ips(2);
+    let (ip_a, ip_b) = (ips[0], ips[1]);
+    let clock = TestClock::new(1_800_997_000);
+    let tmp = ShortTempDir::new("f01");
+    let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
+
+    let tc_runner_a = FakePeerTranscodeRunner::new_arc();
+    {
+        let mut st = tc_runner_a.state.lock().unwrap();
+        st.jellyfin_installed = true;
+        st.dropin_enabled = true;
+        st.jellyfin_uid = Some(110);
+        st.jellyfin_gid = Some(115);
+        st.silo_installed = true;
+        st.silo_dropin_enabled = true;
+        st.silo_uid = Some(120);
+        st.silo_gid = Some(125);
+        st.shim_installed = true;
+    }
+
+    let runner_a = FakePeerRunner::new(fixture_wg_pubkey(248), ip_a, 51821);
+    let runner_b = FakePeerRunner::new(fixture_wg_pubkey(249), ip_b, 51821);
+    let (rt_b, db_b) = build_transcode_runtime(
+        "f01-worker",
+        Arc::clone(&runner_b) as Arc<dyn PeerRunner>,
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_a, db_a) = build_transcode_runtime(
+        "f01-ctrl",
+        Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
+        Arc::clone(&tc_runner_a),
+        Arc::new(RouterPublicTransport {
+            target_runtime: Arc::clone(&rt_b),
+            client_ip: SocketAddr::from(([198, 51, 100, 56], 45056)),
+        }),
+        &clock,
+    );
+
+    let (a_link_id, b_link_id, _) =
+        pair_two_test_runtimes(&rt_a, &rt_b, ip_a, ip_b, "f01-worker").await;
+    let mut write_access = AccessMap::none();
+    write_access.transcoding = af_db::peers::AccessLevel::Write;
+    install_transcode_grant_pair(
+        &db_a,
+        &runner_a,
+        &a_link_id,
+        &db_b,
+        &b_link_id,
+        "f01-ctrl",
+        write_access,
+        &clock.now().to_rfc3339(),
+    );
+
+    let worker_sock = tmp.path.join("w.sock");
+    let (w_stop, w_task) = spawn_real_worker(worker_sock.clone(), fake_ffmpeg.clone(), 4);
+    rt_b.transcode_state.set_worker_socket_override(worker_sock);
+
+    let caps = sample_caps(
+        Some("8.1.3-2-trixie"),
+        Some("8.1.3-Jellyfin"),
+        &["libx264"],
+        &[],
+    );
+    rt_a.transcode_state
+        .set_local_capabilities_override(Some(caps.clone()));
+    rt_a.transcode_state
+        .record_remote_capabilities(&a_link_id, caps);
+    db_peers::upsert_transcode_worker(
+        &db_a.lock().unwrap(),
+        &af_db::peers::TranscodeWorker {
+            link_id: a_link_id.clone(),
+            enabled: true,
+            weight: 1,
+            max_jobs: 4,
+            ffmpeg_version: Some("8.1.3-Jellyfin".to_string()),
+            encoders: Some(r#"["libx264"]"#.to_string()),
+            render_node: None,
+            parity_ok: true,
+            parity_error: None,
+        },
+    )
+    .unwrap();
+
+    let disp_sock = tmp.path.join("d.sock");
+    rt_a.transcode_state
+        .set_dispatcher_socket_override(disp_sock.clone());
+    ensure_dispatcher_started(&rt_a).await.unwrap();
+
+    // Realistic full Jellyfin 10.10 x264 HLS fMP4 + subtitle burn-in argv with cwd="/"
+    // (matching jellyfin.service default WorkingDirectory).
+    let jellyfin_10_10_args: Vec<String> = [
+        "-analyzeduration",
+        "200M",
+        "-probesize",
+        "1G",
+        "-i",
+        "file:/media/Movies/x.mkv",
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-threads",
+        "0",
+        "-filter_complex",
+        "[0:0]scale=1920:1080,subtitles=f='/media/x.mkv':si=0:fontsdir='/var/cache/jellyfin/attachments/att-7'[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "0:1",
+        "-codec:v:0",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf:v:0",
+        "23",
+        "-maxrate",
+        "8000000",
+        "-bufsize",
+        "16000000",
+        "-x264opts:0",
+        "subme=0:me_range=4:rc_lookahead=10:me=dia:no_chroma_me:8x8dct=0:partitions=none",
+        "-force_key_frames:0",
+        "expr:gte(t,n_forced*3)",
+        "-sc_threshold:v:0",
+        "0",
+        "-codec:a:0",
+        "aac",
+        "-ac:a:0",
+        "2",
+        "-ab:a:0",
+        "256000",
+        "-copyts",
+        "-avoid_negative_ts",
+        "disabled",
+        "-max_muxing_queue_size",
+        "2048",
+        "-f",
+        "hls",
+        "-max_delay",
+        "5000000",
+        "-hls_time",
+        "3",
+        "-hls_segment_type",
+        "fmp4",
+        "-hls_fmp4_init_filename",
+        "jf1010-1.mp4",
+        "-hls_allow_cache",
+        "0",
+        "-start_number",
+        "0",
+        "-hls_segment_filename",
+        "/var/cache/jellyfin/transcodes/jf1010%d.mp4",
+        "-hls_playlist_type",
+        "vod",
+        "-hls_list_size",
+        "0",
+        "-y",
+        "/var/cache/jellyfin/transcodes/jf1010.m3u8",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    // Direct check of both dispatcher gates (force-local + cross-app isolation) for Jellyfin's job.
+    let (resolved_app, own_roots) = resolve_enabled_app_for_peer_uid(
+        &rt_a,
+        Some(110),
+        tokio::time::Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    .expect("Jellyfin UID 110 must resolve");
+    assert_eq!(resolved_app, TranscodeAppId::Jellyfin);
+    let own_root_refs: Vec<&str> = own_roots.iter().map(String::as_str).collect();
+    let forbidden_roots = rt_a
+        .transcode_state
+        .forbidden_cross_app_roots(TranscodeAppId::Jellyfin, &own_roots);
+    let jf_env = vec![(
+        "TMPDIR".to_string(),
+        "/var/cache/jellyfin/af-tmp".to_string(),
+    )];
+    assert_eq!(
+        af_transcode::dispatcher_force_local_reason(&jellyfin_10_10_args, "/", &own_root_refs),
+        None
+    );
+    assert_eq!(
+        first_cross_app_isolation_violation(
+            TranscodeAppId::Jellyfin,
+            &jellyfin_10_10_args,
+            "/",
+            &jf_env,
+            &forbidden_roots,
+        ),
+        None
+    );
+
+    // End-to-end dispatcher + worker test: cwd="/" triggers worker cwd clamping, verifying that
+    // BOTH dispatcher and worker accept the full Jellyfin 10.10 HLS fMP4 job and offload it!
+    rt_a.transcode_state.set_peer_uid_override(Some(110));
+    let mut stream = UnixStream::connect(&disp_sock).await.unwrap();
+    write_frame(
+        &mut stream,
+        &Frame::Start(StartRequest {
+            args: jellyfin_10_10_args,
+            cwd: "/".into(),
+            env_subset: jf_env.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let first_reply = read_frame(&mut stream).await.unwrap().unwrap();
+    assert!(
+        matches!(first_reply, Frame::Started),
+        "realistic Jellyfin 10.10 x264 HLS fMP4 job must offload (Frame::Started), got {first_reply:?}"
+    );
+    drop(stream);
+
+    // Genuine outside-root output (even after an unrecognized flag before the final token) MUST
+    // still fail closed to Frame::RunLocal.
+    let mut stream_outside = UnixStream::connect(&disp_sock).await.unwrap();
+    write_frame(
+        &mut stream_outside,
+        &Frame::Start(StartRequest {
+            args: vec![
+                "-i".into(),
+                "file:/media/Movies/x.mkv".into(),
+                "-codec:v:0".into(),
+                "libx264".into(),
+                "-unrecognized_future_flag".into(),
+                "/tmp/outside-root.mp4".into(),
+            ],
+            cwd: "/".into(),
+            env_subset: jf_env,
+        }),
+    )
+    .await
+    .unwrap();
+    let outside_reply = read_frame(&mut stream_outside).await.unwrap().unwrap();
+    assert!(
+        matches!(outside_reply, Frame::RunLocal),
+        "outside-root final output after unrecognized flag must fail closed to Frame::RunLocal, got {outside_reply:?}"
     );
 
     stop_dispatcher(&rt_a).await;
