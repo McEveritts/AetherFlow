@@ -103,12 +103,13 @@ class TestB02MissingCredentialsRejected(TestCase):
             self.assert_status_code(code, 401)
         else:
             sessions = inspector.read_file("backend-rs/crates/af-api/src/auth/sessions.rs") or ""
-            session_tests = inspector.read_file("backend-rs/crates/af-api/src/auth/session_tests.rs") or ""
+            mw_tests = inspector.read_file("backend-rs/crates/af-api/src/auth/middleware_tests.rs") or ""
             self.assert_true(
                 "resolve_raw_token(&headers)" in sessions
+                and "StatusCode::UNAUTHORIZED" in sessions
                 and "No session token provided" in sessions
-                and "refresh_rejects_missing_session_cookie_with_401" in session_tests,
-                "B02: sessions.rs must reject missing refresh credentials with 401 and session_tests.rs must cover it",
+                and "nested_refresh_suffixes_require_authentication_and_csrf" in mw_tests,
+                "B02: sessions.rs must reject missing refresh credentials with 401 and auth tests must cover unauthenticated refresh",
             )
 
 
@@ -123,11 +124,12 @@ class TestB02MalformedCookieRejected(TestCase):
             self.assert_status_code(code, 401)
         else:
             tokens = inspector.read_file("backend-rs/crates/af-api/src/auth/tokens.rs") or ""
-            mw_tests = inspector.read_file("backend-rs/crates/af-api/src/auth/middleware_tests.rs") or ""
+            middleware = inspector.read_file("backend-rs/crates/af-api/src/auth/middleware.rs") or ""
             self.assert_true(
-                "fn decode_session_claims" in tokens
-                and "malformed_session_cookie_returns_401_without_panic" in mw_tests,
-                "B02: tokens.rs must decode JWTs fallibly and middleware_tests.rs must cover malformed cookies",
+                "pub fn decode_session_claims" in tokens
+                and "let Ok(claims) = decode_session_claims(&token, false) else" in middleware
+                and "StatusCode::UNAUTHORIZED" in middleware,
+                "B02: tokens.rs must decode JWTs fallibly and auth middleware must return 401 on invalid cookies",
             )
 
 

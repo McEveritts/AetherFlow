@@ -29,8 +29,10 @@ class TestB32SpaFallbackRouteHandling(TestCase):
             routes = inspector.read_file("backend-rs/crates/af-api/src/routes.rs") or ""
             embed = inspector.read_file("backend-rs/crates/af-api/src/embed.rs") or ""
             self.assert_in(".fallback(spa_fallback_handler)", routes, "B32: API must register the SPA fallback")
-            self.assert_in("fn missing_assets_are_404_but_document_routes_use_the_spa(", embed,
-                           "B32: Rust tests must exercise deep links and missing assets")
+            self.assert_in("The requested static asset does not exist.", embed,
+                           "B32: embed.rs must return 404 JSON for missing static assets")
+            self.assert_in("fn router_fallback_keeps_security_headers(", embed,
+                           "B32: Rust tests must exercise SPA deep links and missing assets")
             return
 
         def get(path):

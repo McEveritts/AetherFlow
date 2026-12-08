@@ -194,12 +194,6 @@ test.describe('Rust WASM appliance parity', () => {
     });
   }
 
-  test.describe('delayed catalog delivery', () => {
-    // Keep the delayed request visible to Playwright's route handler.
-    test.use({ serviceWorkers: 'block' });
-
-  });
-
   test('preserves a shared Archive filename and download attribute in French', async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: false, setupRequired: false });
     await seedLocaleBeforeWasm(page, 'fr');

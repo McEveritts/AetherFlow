@@ -135,6 +135,3 @@ pub(super) fn ServiceCredentials(credentials: Signal<Vec<(String, String)>>) -> 
         </Show>
     }
 }
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {}
