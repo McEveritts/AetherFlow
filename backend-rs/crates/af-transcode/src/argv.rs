@@ -2707,6 +2707,10 @@ pub fn first_deny_zone_violation<S: AsRef<str>, K: AsRef<str>, V: AsRef<str>>(
             return None;
         }
         if has_parent_dir_component(cand) {
+            // A relative `..` path resolves against the child's working directory, which may
+            // differ between the controller (original cwd) and the worker (clamped cwd), so its
+            // real target cannot be decided lexically here. Real Jellyfin/Silo jobs never use
+            // relative parent traversal; reject it outright (fail closed).
             for base in &resolution_bases {
                 let joined = format!("{}/{cand}", base.trim_end_matches('/'));
                 let norm = normalize_lexical_absolute_path(&joined);
@@ -2716,6 +2720,9 @@ pub fn first_deny_zone_violation<S: AsRef<str>, K: AsRef<str>, V: AsRef<str>>(
                     ));
                 }
             }
+            return Some(format!(
+                "{source} relative path '{cand}' uses parent-directory traversal"
+            ));
         }
         None
     };
@@ -12986,6 +12993,49 @@ mod tests {
             assert!(
                 first_deny_zone_violation(&args, "/", empty_env, &jf_deny, &jf_allow).is_some(),
                 "hidden home path '{hidden}' must be denied"
+            );
+        }
+
+        // Relative parent traversal is rejected outright: the worker may run the child from a
+        // clamped cwd at a different depth than the controller's cwd, so `..` targets cannot be
+        // decided lexically (rereview-r4 F1).
+        for (args, cwd) in [
+            (
+                vec![
+                    "-i",
+                    "../../../var/cache/silo/transcode/x.ts",
+                    "/var/cache/jellyfin/transcodes/o.ts",
+                ],
+                "/var/cache/jellyfin/transcodes/a/b",
+            ),
+            (
+                vec![
+                    "-i",
+                    "/media/x.mkv",
+                    "-x264opts",
+                    "dump-yuv=../../x.yuv",
+                    "/var/cache/jellyfin/transcodes/o.ts",
+                ],
+                "/var/cache/jellyfin/transcodes",
+            ),
+            (
+                vec![
+                    "-i",
+                    "/media/x.mkv",
+                    "-vf",
+                    "psnr=stats_file=../sibling/s.log",
+                    "/var/cache/jellyfin/transcodes/o.ts",
+                ],
+                "/var/cache/jellyfin/transcodes/session",
+            ),
+        ] {
+            assert!(
+                first_deny_zone_violation(&args, cwd, empty_env, &jf_deny, &jf_allow).is_some(),
+                "relative parent traversal must be denied on the controller: {args:?}"
+            );
+            assert!(
+                validate_worker_request(&args, cwd, empty_env).is_err(),
+                "relative parent traversal must be rejected by the worker: {args:?}"
             );
         }
 
