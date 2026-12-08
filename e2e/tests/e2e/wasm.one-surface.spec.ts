@@ -1931,6 +1931,75 @@ test.describe('one-surface layout', () => {
     }
   });
 
+  test('centres all standard dashboard pages on wide viewports and keeps FlowAI full-bleed', async ({ page }) => {
+    await page.setViewportSize({ width: 2560, height: 1440 });
+    await page.route('**/api/v1/**', route => route.fulfill({ status: 599, json: { error: 'Missing fixture' } }));
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    await installOutlineMocks(page, { variant: 'running' });
+    await page.addInitScript(() => {
+      localStorage.setItem('aetherflow-sidebar-pinned', 'true');
+    });
+    await page.goto('/');
+    await expect(page.locator('aside.af-sidebar')).toHaveClass(/\baf-sidebar-expanded\b/);
+
+    const cases: Array<readonly [string, string, number | null]> = [
+      ['overview', '.af-page.af-overview', 1680],
+      ['inbox', '.af-page.af-inbox', 1680],
+      ['services', '.af-page.af-services', 1680],
+      ['marketplace', '.af-page.af-marketplace', 1680],
+      ['mcbrowser', '.af-page.af-mcb', 1680],
+      ['fileshare', '.af-page.af-fs', 1680],
+      ['streaming', '.af-page.af-streaming', 1680],
+      ['mediaflow', '.af-page.af-mediaflow', 1680],
+      ['ai', '.af-page.af-flowai', null],
+      ['network', '.af-page.af-network', 1680],
+      ['cluster', '.af-page.af-cluster', 1680],
+      ['users', '.af-page.af-users', 1680],
+      ['audit', '.af-page.af-audit', 1680],
+      ['settings', '.af-page.af-settings', 1280],
+      ['quotas', '.af-page.af-quotas', 1680],
+    ];
+
+    for (const [tab, selector, expectedWidth] of cases) {
+      await test.step(tab, async () => {
+        const nav = page.getByTestId(`nav-${tab}`);
+        await nav.click();
+        await expect(nav).toHaveAttribute('aria-current', 'page');
+        const root = page.locator(selector);
+        await expect(root).toBeVisible();
+
+        const metrics = await page.evaluate((targetSelector) => {
+          const el = document.querySelector(targetSelector);
+          const host = document.querySelector('#dashboard-content');
+          if (!el || !host) {
+            throw new Error(`Missing layout node for ${targetSelector}`);
+          }
+          const rect = el.getBoundingClientRect();
+          const hostRect = host.getBoundingClientRect();
+          const cs = getComputedStyle(host);
+          const padLeft = parseFloat(cs.paddingLeft);
+          const padRight = parseFloat(cs.paddingRight);
+          return {
+            width: rect.width,
+            hostWidth: hostRect.width,
+            slackLeft: rect.left - (hostRect.left + padLeft),
+            slackRight: hostRect.right - padRight - rect.right,
+          };
+        }, selector);
+
+        if (expectedWidth === null) {
+          expect(Math.abs(metrics.width - metrics.hostWidth), `${tab} fills host width`).toBeLessThanOrEqual(1);
+          expect(Math.abs(metrics.slackLeft), `${tab} flush left`).toBeLessThanOrEqual(1);
+          expect(Math.abs(metrics.slackRight), `${tab} flush right`).toBeLessThanOrEqual(1);
+        } else {
+          expect(Math.abs(metrics.width - expectedWidth), `${tab} capped at ${expectedWidth}px`).toBeLessThanOrEqual(1);
+          expect(metrics.slackLeft, `${tab} centred, not flush left`).toBeGreaterThan(100);
+          expect(Math.abs(metrics.slackLeft - metrics.slackRight), `${tab} balanced left/right slack`).toBeLessThanOrEqual(1);
+        }
+      });
+    }
+  });
+
   for (const theme of ['dark', 'light'] as const) {
     test(`every tab paints no cards, wells, or pills in ${theme} mode`, async ({ page }) => {
       test.setTimeout(90_000);

@@ -778,10 +778,14 @@ html[data-theme="light"] {
     border-bottom: 0;
   }
 
-  /* A tab's root: one vertical rhythm between its top-level blocks. */
+  /* A tab's root: centred 1680px measure on wide viewports (Settings caps at
+     1280px, FlowAI overrides to full-bleed) and one vertical rhythm between
+     its top-level blocks. */
   .af-page {
     min-width: 0;
-    max-width: 100%;
+    width: 100%;
+    max-width: 1680px;
+    margin-inline: auto;
     padding-block: 1.25rem;
   }
 
@@ -12246,14 +12250,16 @@ html[data-touch-mode="true"] [data-ui="v2"].af-svc-outline textarea.af-v2-input.
 
 /* === Marketplace v2 (B4) === */
 @layer components {
-  /* The page caps at the mockup's 1680px measure (as Dashboard v2), so wide
-     monitors keep the header actions near the title and a 4-column grid. */
+  /* The page caps and centres at the 1680px measure (matching Dashboard,
+     Streaming, and Services v2), so wide monitors keep balanced side gutters
+     and a 4-column grid. */
   [data-ui="v2"].af-marketplace {
     display: grid;
     gap: 20px;
     align-content: start;
     width: 100%;
     max-width: 1680px;
+    margin-inline: auto;
     padding-block: 16px 40px;
   }
 
@@ -12888,14 +12894,15 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-mkt-confirm-body .af-v2-modal-fo
 
 /* === Services v2: page and cards (B2) === */
 @layer components {
-  /* Cap at the mockup's 1680px measure (as Marketplace, Streaming and Dashboard v2),
-     so the header actions stay near the title on wide monitors. */
+  /* Cap and centre at the 1680px measure (matching Marketplace, Streaming, and
+     Dashboard v2), so wide monitors keep balanced side gutters. */
   [data-ui="v2"].af-services {
     display: grid;
     gap: 20px;
     align-content: start;
     width: 100%;
     max-width: 1680px;
+    margin-inline: auto;
     padding-block: 16px 40px;
     min-width: 0;
   }
@@ -27025,7 +27032,9 @@ html[data-touch-mode="true"] [data-ui="v2"].af-settings .af-menu > :is(.af-btn, 
     display: grid;
     gap: 28px;
     align-content: start;
+    width: 100%;
     max-width: 1280px;
+    margin-inline: auto;
     padding-block: 1.25rem 3.5rem;
   }
 
@@ -39071,7 +39080,6 @@ html[data-touch-mode="true"] [data-ui="v2"].af-quotas .af-qt-search > input {
 @layer components {
   [data-ui="v2"].af-audit {
     min-width: 0;
-    max-width: 100%;
   }
 
   [data-ui="v2"].af-audit > * {

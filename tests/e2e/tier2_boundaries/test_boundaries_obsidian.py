@@ -506,6 +506,61 @@ class TestB18AuditSingleFooterLine(TestCase):
         self.assert_true(bool(hint), "B18/D20: the visible Audit keyboard hint must be aria-hidden so it is not read twice")
 
 
+class TestB18StandardPagesCenterConsistentMeasure(TestCase):
+    def __init__(self):
+        super().__init__(
+            "T2_B18_08",
+            "F18",
+            2,
+            "Standard .af-page roots center at 1680px (Settings 1280px, FlowAI full-bleed)",
+        )
+
+    def run(self, inspector: CodebaseInspector, client: AetherFlowApiClient, mode: str = "contract"):
+        css = _strip_css_comments(inspector.read_file(INPUT_CSS) or "")
+
+        page_block = _extract_css_block(css, r"(?<![.\w\]-])\.af-page")
+        self.assert_true(
+            "width: 100%;" in page_block
+            and "max-width: 1680px;" in page_block
+            and "margin-inline: auto;" in page_block,
+            "B18: .af-page must declare width: 100%, max-width: 1680px, and margin-inline: auto",
+        )
+
+        for cls in ("af-overview", "af-streaming", "af-services", "af-marketplace"):
+            block = _extract_css_block(css, rf'(?:^|\n)\s*\[data-ui="v2"\]\.{cls}')
+            self.assert_true(
+                "max-width: 1680px;" in block and "margin-inline: auto;" in block,
+                f"B18: [data-ui=\"v2\"].{cls} must declare max-width: 1680px and margin-inline: auto",
+            )
+
+        settings_block = _extract_css_block(css, r'(?:^|\n)\s*\[data-ui="v2"\]\.af-settings')
+        self.assert_true(
+            "width: 100%;" in settings_block
+            and "max-width: 1280px;" in settings_block
+            and "margin-inline: auto;" in settings_block,
+            "B18: [data-ui=\"v2\"].af-settings must declare width: 100%, max-width: 1280px, and margin-inline: auto",
+        )
+
+        audit_blocks = re.findall(
+            r'(?:^|\n)\s*\[data-ui="v2"\]\.af-audit\s*\{([^}]*)\}',
+            css,
+            flags=re.DOTALL,
+        )
+        self.assert_true(bool(audit_blocks), "B18: [data-ui=\"v2\"].af-audit rule must exist")
+        for block in audit_blocks:
+            self.assert_not_in(
+                "max-width: 100%;",
+                block,
+                "B18: [data-ui=\"v2\"].af-audit must not override .af-page max-width back to 100%",
+            )
+
+        flowai_block = _extract_css_block(css, r'(?:^|\n)\s*\[data-ui="v2"\]\.af-page\.af-flowai')
+        self.assert_true(
+            "max-width: none;" in flowai_block and "margin: 0;" in flowai_block,
+            "B18: [data-ui=\"v2\"].af-page.af-flowai must remain full-bleed (max-width: none; margin: 0)",
+        )
+
+
 def get_tests():
     return [
         TestB13TextContrastRatioCompliant(), TestB13BodyPointerEventsNotBlocked(), TestB13NegativeZIndexStacking(), TestB13OpaqueWrapperDivsPurged(), TestB13PrintStylesDegradeCleanly(),
@@ -514,5 +569,5 @@ def get_tests():
         TestB16ExtremelyLongStringsWrapped(), TestB16NestedFlexContainersDeclareMinWZero(), TestB16StickyHeadersRetainedDuringHorizontalScroll(), TestB16MobileViewportZeroHorizontalShake(), TestB16TouchScrollPhysicsEnabled(),
         TestB17ZeroPercentAuroraOpacity(), TestB17HundredPercentAuroraOpacity(), TestB17CorruptedLocalStorageFallback(), TestB17HighFrequencyToggleNoMemoryLeak(), TestB17ResetToDefaultsRestoresObsidianTokens(),
         TestB18DisabledButtonState(), TestB18ModalFocusTrapAndEscape(), TestB18InputErrorStateContrast(), TestB18ConsentPageUsesGlassContainers(), TestB18DataGridEmptyStateMessage(),
-        TestB18FormattedDateColumnsSortOnRawValue(), TestB18AuditSingleFooterLine()
+        TestB18FormattedDateColumnsSortOnRawValue(), TestB18AuditSingleFooterLine(), TestB18StandardPagesCenterConsistentMeasure()
     ]

@@ -33,7 +33,7 @@ All styling lives in one Tailwind v4 stylesheet ([`frontend-rs/styles/input.css`
 
 | Class | Primitive | What it draws |
 | :--- | :--- | :--- |
-| `.af-page` | raw `<section>` | A tab's root. Its top-level blocks sit 24px apart, so nothing inside needs its own outer margin. |
+| `.af-page` | raw `<section>` | A tab's root. Centres standard pages at a `1680px` max-width on wide viewports (`Settings` centres at `1280px`; `FlowAI` overrides to full-bleed), and spaces top-level blocks 24px apart so nothing inside needs its own outer margin. |
 | `.af-page-intro` | raw `<header>` | How every tab opens: `.af-page-title`, one `.af-page-lede` line of context, and the page's `.af-actions` at the far edge, closed by a hairline. Add `.af-page-intro-plain` when tabs follow directly, so two rules never stack. |
 | `.af-canvas-section` | raw `<header>` / `<section>` | A block on the canvas with one hairline beneath it. |
 | `.af-section` | `<Section title=…>` | A titled run of content. Transparent, no border, no radius. Its header is `.af-section-title` or `.af-section-head` (title plus actions) with a hairline underneath. |
