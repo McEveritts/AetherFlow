@@ -1044,16 +1044,24 @@ async fn wait_for_job_count(db: &Arc<StdMutex<Connection>>, expected: usize) -> 
     jobs
 }
 
+/// Global async mutex serializing tests that temporarily mutate process-wide `cwd` and
+/// `TMPDIR` via [`ScopedShimProcessEnv`] so parallel `#[tokio::test]` tasks cannot race.
+static SHIM_PROCESS_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// RAII guard for in-process `run_shim_protocol` tests: temporarily points process `cwd` and
 /// `TMPDIR` at a neutral `/tmp` fixture directory so tests do not fail when the cargo test
 /// runner itself is launched from a checkout under `/home` (or with `TMPDIR` under `/home`).
 struct ScopedShimProcessEnv {
     prev_cwd: PathBuf,
     prev_tmpdir: Option<std::ffi::OsString>,
+    // Held across `Drop::drop` (Rust runs `Drop::drop` before dropping struct fields),
+    // ensuring `cwd` and `TMPDIR` are restored before another test can acquire the lock.
+    _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl ScopedShimProcessEnv {
-    fn enter(dir: &Path) -> Self {
+    async fn enter(dir: &Path) -> Self {
+        let guard = SHIM_PROCESS_ENV_LOCK.lock().await;
         let prev_cwd = std::env::current_dir().expect("read current_dir");
         let prev_tmpdir = std::env::var_os("TMPDIR");
         std::env::set_current_dir(dir).expect("set neutral test cwd");
@@ -1061,6 +1069,7 @@ impl ScopedShimProcessEnv {
         Self {
             prev_cwd,
             prev_tmpdir,
+            _guard: guard,
         }
     }
 }
@@ -1113,7 +1122,7 @@ async fn end_to_end_local_fixture_relay_stdout_stderr_stdin_and_exit_code() {
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_800_910_000);
     let tmp = ShortTempDir::new("e2e");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_a = FakePeerRunner::new(fixture_wg_pubkey(211), ip_a, 51821);
@@ -1468,7 +1477,7 @@ async fn pre_start_unreachable_worker_falls_back_locally_or_fails_over() {
     let (ip_a, ip_dead, ip_live) = (ips[0], ips[1], ips[2]);
     let clock = TestClock::new(1_800_950_000);
     let tmp = ShortTempDir::new("failover");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     // Allocate an immediately-closed port on ip_dead so connect() returns ECONNREFUSED instantly.
@@ -3136,7 +3145,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_801_050_000);
     let tmp = ShortTempDir::new("pol");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_a = FakePeerRunner::new(fixture_wg_pubkey(214), ip_a, 51821);
@@ -3984,7 +3993,7 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
     let (ip_ctrl, ip_compute_only, ip_vk_video) = (ips[0], ips[1], ips[2]);
     let clock = TestClock::new(1_801_090_000);
     let tmp = ShortTempDir::new("vkv");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_ctrl = FakePeerRunner::new(fixture_wg_pubkey(233), ip_ctrl, 51821);
@@ -5079,7 +5088,7 @@ async fn so_peercred_attribution_force_local_and_source_app_persistence() {
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_800_985_000);
     let tmp = ShortTempDir::new("cred");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path);
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let tc_runner_a = FakePeerTranscodeRunner::new_arc();
@@ -7295,6 +7304,99 @@ async fn f01_realistic_jellyfin_10_10_hls_offloads_through_dispatcher_and_worker
         "valid Jellyfin job with trailing -loglevel error and /usr/share/fonts must offload, got {trailing_reply:?}"
     );
     drop(stream_trailing);
+
+    // r3 F6: forwarded FONTCONFIG_FILE=/etc/fonts/fonts.conf and FONTCONFIG_PATH=/etc/fonts offload cleanly,
+    // while FONTCONFIG_FILE=/etc/passwd forces RunLocal.
+    let mut stream_fc_ok = UnixStream::connect(&disp_sock).await.unwrap();
+    write_frame(
+        &mut stream_fc_ok,
+        &Frame::Start(StartRequest {
+            args: vec![
+                "-i".into(),
+                "file:/media/Movies/x.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/fc_ok.mp4".into(),
+            ],
+            cwd: "/var/lib/jellyfin".into(),
+            env_subset: vec![
+                ("TMPDIR".into(), "/var/cache/jellyfin/af-tmp".into()),
+                ("FONTCONFIG_FILE".into(), "/etc/fonts/fonts.conf".into()),
+                (
+                    "FONTCONFIG_PATH".into(),
+                    "/etc/fonts:/var/cache/jellyfin/fonts".into(),
+                ),
+            ],
+        }),
+    )
+    .await
+    .unwrap();
+    let fc_ok_reply = read_frame(&mut stream_fc_ok).await.unwrap().unwrap();
+    assert!(
+        matches!(fc_ok_reply, Frame::Started),
+        "Jellyfin job with FONTCONFIG_FILE=/etc/fonts/fonts.conf must offload, got {fc_ok_reply:?}"
+    );
+    drop(stream_fc_ok);
+
+    let mut stream_fc_bad = UnixStream::connect(&disp_sock).await.unwrap();
+    write_frame(
+        &mut stream_fc_bad,
+        &Frame::Start(StartRequest {
+            args: vec![
+                "-i".into(),
+                "file:/media/Movies/x.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/fc_bad.mp4".into(),
+            ],
+            cwd: "/var/lib/jellyfin".into(),
+            env_subset: vec![("FONTCONFIG_FILE".into(), "/etc/passwd".into())],
+        }),
+    )
+    .await
+    .unwrap();
+    let fc_bad_reply = read_frame(&mut stream_fc_bad).await.unwrap().unwrap();
+    assert!(
+        matches!(fc_bad_reply, Frame::RunLocal),
+        "FONTCONFIG_FILE=/etc/passwd must force RunLocal, got {fc_bad_reply:?}"
+    );
+    drop(stream_fc_bad);
+
+    // r3 F5: custom-root Jellyfin job (transcode/tmp/cache outside /var/cache/jellyfin) still
+    // offloads when referencing its own /var/lib/jellyfin cwd & subtitle path because source_app
+    // is passed explicitly to dispatcher_force_local_reason_for_app.
+    {
+        let mut st = tc_runner_a.state.lock().unwrap();
+        st.transcoding_temp_path = "/mnt/nvme/jf-transcodes".to_string();
+        st.tmp_dir = "/mnt/nvme/jf-tmp".to_string();
+        st.cache_dir = "/mnt/nvme/jf-cache".to_string();
+    }
+    rt_a.transcode_state.invalidate_app_attribution_cache();
+    let mut stream_custom_root = UnixStream::connect(&disp_sock).await.unwrap();
+    write_frame(
+        &mut stream_custom_root,
+        &Frame::Start(StartRequest {
+            args: vec![
+                "-i".into(),
+                "file:/media/Movies/x.mkv".into(),
+                "-vf".into(),
+                "subtitles=f='/var/lib/jellyfin/data/subtitles/sub.ass'".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/mnt/nvme/jf-transcodes/custom.mp4".into(),
+            ],
+            cwd: "/var/lib/jellyfin".into(),
+            env_subset: vec![("TMPDIR".into(), "/mnt/nvme/jf-tmp".into())],
+        }),
+    )
+    .await
+    .unwrap();
+    let custom_root_reply = read_frame(&mut stream_custom_root).await.unwrap().unwrap();
+    assert!(
+        matches!(custom_root_reply, Frame::Started),
+        "custom-root Jellyfin job with own /var/lib/jellyfin cwd must offload, got {custom_root_reply:?}"
+    );
+    drop(stream_custom_root);
 
     stop_dispatcher(&rt_a).await;
     let _ = w_stop.send(true);

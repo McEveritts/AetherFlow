@@ -919,10 +919,13 @@ pub fn collect_allowed_env_subset() -> Vec<(String, String)> {
     out
 }
 
-/// Returns the default `allowed_cwd_roots` for a transcode worker: `fallback_safe_cwd` followed
-/// by every registered app's canonical `cache_root` from [`af_models::transcode_apps::descriptors`].
-pub fn default_allowed_cwd_roots(fallback_safe_cwd: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![fallback_safe_cwd.to_path_buf()];
+/// Returns the default `allowed_cwd_roots` for a transcode worker: every registered app's
+/// canonical `cache_root` from [`af_models::transcode_apps::descriptors`].
+///
+/// The worker's clamped read-only fallback directory (`empty-cwd`), the worker runtime
+/// directory itself, and `/` are deliberately excluded from allowed roots.
+pub fn default_allowed_cwd_roots(_fallback_safe_cwd: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     for desc in af_models::transcode_apps::descriptors() {
         let candidate = PathBuf::from(desc.cache_root);
         if !roots.contains(&candidate) {
@@ -1012,11 +1015,12 @@ pub fn validate_safe_dir(path: &Path) -> Result<PathBuf, ConfigError> {
 
 /// Resolves and clamps the worker child `ffmpeg` working directory to a safe restricted root.
 ///
-/// - Validates `fallback_safe_cwd` as a clean non-symlink existing directory.
+/// - Validates `fallback_safe_cwd` as a clean non-symlink existing directory (typically the
+///   worker's mode-`0555` `<runtime_dir>/empty-cwd`).
 /// - Canonicalizes `requested_cwd` (resolving any intermediate symlinks so symlink escapes
 ///   such as `<allowed>/escape -> /etc` are detected).
 /// - Keeps `canonical_requested` only when it is inside one of the canonicalized `allowed_roots`
-///   (which always includes `fallback_safe_cwd`); otherwise clamps to `fallback_safe_cwd`.
+///   (ignoring `/` and `fallback_safe_cwd` itself); otherwise clamps to `fallback_safe_cwd`.
 pub fn resolve_worker_child_cwd(
     requested_cwd: &Path,
     fallback_safe_cwd: &Path,
@@ -1030,15 +1034,19 @@ pub fn resolve_worker_child_cwd(
     };
 
     if canonical_requested.starts_with(&canonical_fallback) {
-        return Ok(canonical_requested);
+        return Ok(canonical_fallback);
     }
 
     for root in allowed_roots {
-        if validate_absolute_clean_path(root).is_err() {
+        if validate_absolute_clean_path(root).is_err() || root == Path::new("/") {
             continue;
         }
         if let Ok(canonical_root) = fs::canonicalize(root) {
-            if canonical_root.is_dir() && canonical_requested.starts_with(&canonical_root) {
+            if canonical_root.is_dir()
+                && canonical_root != Path::new("/")
+                && canonical_root != canonical_fallback
+                && canonical_requested.starts_with(&canonical_root)
+            {
                 return Ok(canonical_requested);
             }
         }
@@ -1277,60 +1285,85 @@ UNQUOTED_HASH=/opt/dir#1/ffmpeg
         use std::os::unix::fs::symlink;
 
         let dir = unique_temp_dir("safecwd");
-        let safe_root = dir.join("safe");
-        let allowed_sub = safe_root.join("sub");
+        let empty_fallback = dir.join("empty-cwd");
+        let app_root = dir.join("app-root");
+        let allowed_sub = app_root.join("sub");
         let extra_root = dir.join("extra");
         let outside = dir.join("outside");
+        fs::create_dir_all(&empty_fallback).unwrap();
         fs::create_dir_all(&allowed_sub).unwrap();
         fs::create_dir_all(&extra_root).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
-        let escape_link = safe_root.join("escape");
+        let escape_link = app_root.join("escape");
         symlink(&outside, &escape_link).unwrap();
 
-        let canonical_safe = fs::canonicalize(&safe_root).unwrap();
+        let canonical_fallback = fs::canonicalize(&empty_fallback).unwrap();
         let canonical_sub = fs::canonicalize(&allowed_sub).unwrap();
         let canonical_extra = fs::canonicalize(&extra_root).unwrap();
 
-        // Inside safe_root -> preserved.
-        assert_eq!(
-            resolve_worker_child_cwd(&allowed_sub, &safe_root, &[]).unwrap(),
-            canonical_sub
-        );
-
         // Inside explicit allowed_roots -> preserved.
         assert_eq!(
-            resolve_worker_child_cwd(&extra_root, &safe_root, std::slice::from_ref(&extra_root))
-                .unwrap(),
+            resolve_worker_child_cwd(
+                &allowed_sub,
+                &empty_fallback,
+                std::slice::from_ref(&app_root)
+            )
+            .unwrap(),
+            canonical_sub
+        );
+        assert_eq!(
+            resolve_worker_child_cwd(
+                &extra_root,
+                &empty_fallback,
+                std::slice::from_ref(&extra_root)
+            )
+            .unwrap(),
             canonical_extra
         );
 
-        // Outside allowed_roots (e.g. /etc or sibling dir) -> clamped to safe_root.
+        // Outside allowed_roots (e.g. sibling dir, `/`, or even with `/` passed in allowed_roots)
+        // -> clamped to empty_fallback.
         assert_eq!(
-            resolve_worker_child_cwd(&outside, &safe_root, &[]).unwrap(),
-            canonical_safe
+            resolve_worker_child_cwd(&outside, &empty_fallback, &[]).unwrap(),
+            canonical_fallback
         );
         assert_eq!(
-            resolve_worker_child_cwd(Path::new("/"), &safe_root, &[]).unwrap(),
-            canonical_safe
+            resolve_worker_child_cwd(Path::new("/"), &empty_fallback, &[PathBuf::from("/")])
+                .unwrap(),
+            canonical_fallback
+        );
+        assert_eq!(
+            resolve_worker_child_cwd(&outside, &empty_fallback, &[PathBuf::from("/")]).unwrap(),
+            canonical_fallback
         );
 
-        // Symlink inside safe_root pointing outside -> canonicalized and clamped to safe_root!
+        // Symlink inside allowed root pointing outside -> canonicalized and clamped to fallback!
         assert_eq!(
-            resolve_worker_child_cwd(&escape_link, &safe_root, &[]).unwrap(),
-            canonical_safe
+            resolve_worker_child_cwd(
+                &escape_link,
+                &empty_fallback,
+                std::slice::from_ref(&app_root)
+            )
+            .unwrap(),
+            canonical_fallback
         );
 
         // Symlinked fallback safe_cwd itself is rejected.
-        assert!(resolve_worker_child_cwd(&allowed_sub, &escape_link, &[]).is_err());
+        assert!(resolve_worker_child_cwd(
+            &allowed_sub,
+            &escape_link,
+            std::slice::from_ref(&app_root)
+        )
+        .is_err());
 
         // Absent controller-local cwd (e.g. /var/lib/silo on a worker without Silo) validates
         // cleanly and clamps to fallback_safe_cwd instead of hard-failing the job.
         let absent_silo_cwd = dir.join("nonexistent-var-lib-silo");
         assert!(validate_cwd(absent_silo_cwd.to_str().unwrap()).is_ok());
         assert_eq!(
-            resolve_worker_child_cwd(&absent_silo_cwd, &safe_root, &[]).unwrap(),
-            canonical_safe
+            resolve_worker_child_cwd(&absent_silo_cwd, &empty_fallback, &[]).unwrap(),
+            canonical_fallback
         );
         // Invalid cwd syntax is still rejected.
         assert!(validate_cwd("").is_err());
@@ -1343,9 +1376,11 @@ UNQUOTED_HASH=/opt/dir#1/ffmpeg
 
     #[test]
     fn default_and_configured_allowed_cwd_roots_cover_all_registered_apps() {
-        let fallback = Path::new("/run/aetherflow-transcode-worker");
+        let fallback = Path::new("/run/aetherflow-transcode-worker/empty-cwd");
         let defaults = default_allowed_cwd_roots(fallback);
-        assert_eq!(defaults[0], PathBuf::from(fallback));
+        assert!(!defaults.contains(&PathBuf::from(fallback)));
+        assert!(!defaults.contains(&PathBuf::from("/run/aetherflow-transcode-worker")));
+        assert!(!defaults.contains(&PathBuf::from("/")));
         assert!(defaults.contains(&PathBuf::from("/var/cache/jellyfin")));
         assert!(defaults.contains(&PathBuf::from("/var/cache/silo")));
         for desc in af_models::transcode_apps::descriptors() {

@@ -3382,6 +3382,8 @@ async fn af_transcode_group_creation_migration_and_worker_fallback_user() {
     assert!(worker_unit.contains("User=af-transcode\n"));
     assert!(worker_unit.contains("Group=af-transcode\n"));
     assert!(worker_unit.contains("SupplementaryGroups=render video af-transcode\n"));
+    assert!(worker_unit.contains("PrivateNetwork=yes\n"));
+    assert!(worker_unit.contains("RestrictAddressFamilies=AF_UNIX\n"));
     assert!(worker_unit.contains(
         "ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo\n"
     ));

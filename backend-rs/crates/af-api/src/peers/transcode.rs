@@ -6053,9 +6053,12 @@ async fn handle_dispatcher_connection(
     }
 
     let exported_root_refs: Vec<&str> = exported_roots.iter().map(String::as_str).collect();
-    if let Some(force_local_reason) =
-        argv::dispatcher_force_local_reason(&start_req.args, &start_req.cwd, &exported_root_refs)
-    {
+    if let Some(force_local_reason) = argv::dispatcher_force_local_reason_for_app(
+        Some(source_app),
+        &start_req.args,
+        &start_req.cwd,
+        &exported_root_refs,
+    ) {
         tracing::info!(
             source_app = source_app.as_str(),
             reason = %force_local_reason,

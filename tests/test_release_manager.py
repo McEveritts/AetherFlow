@@ -1099,6 +1099,8 @@ os.execvp(inner[0], inner)
         self.assertIn("User=af-transcode\n", worker_text)
         self.assertIn("Group=af-transcode\n", worker_text)
         self.assertIn("SupplementaryGroups=render video af-transcode\n", worker_text)
+        self.assertIn("PrivateNetwork=yes\n", worker_text)
+        self.assertIn("RestrictAddressFamilies=AF_UNIX\n", worker_text)
         self.assertNotIn("SupplementaryGroups=render video af-transcode jellyfin", worker_text)
         self.assertIn(
             "ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo\n",

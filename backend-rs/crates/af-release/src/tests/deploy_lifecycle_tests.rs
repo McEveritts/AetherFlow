@@ -1287,6 +1287,8 @@ fn reconcile_peer_transcode_state_migrates_legacy_setup_and_stays_dormant_on_sta
     assert!(worker_text.contains("ExecStart=/opt/AetherFlow/current/bin/af-transcode worker\n"));
     assert!(worker_text.contains("Group=af-transcode\n"));
     assert!(worker_text.contains("SupplementaryGroups=render video af-transcode jellyfin\n"));
+    assert!(worker_text.contains("PrivateNetwork=yes\n"));
+    assert!(worker_text.contains("RestrictAddressFamilies=AF_UNIX\n"));
     assert!(worker_text.contains(
         "ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo\n"
     ));
@@ -1426,6 +1428,8 @@ fn reconcile_peer_transcode_state_supports_silo_and_af_transcode_worker_and_disp
     assert!(worker_text.contains("User=af-transcode\n"));
     assert!(worker_text.contains("Group=af-transcode\n"));
     assert!(worker_text.contains("SupplementaryGroups=render video af-transcode\n"));
+    assert!(worker_text.contains("PrivateNetwork=yes\n"));
+    assert!(worker_text.contains("RestrictAddressFamilies=AF_UNIX\n"));
     assert!(!worker_text.contains("SupplementaryGroups=render video af-transcode jellyfin"));
 
     // Idempotent on second pass.
