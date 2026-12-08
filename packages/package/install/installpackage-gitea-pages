@@ -118,9 +118,15 @@ then
     exit 1
 fi
 
-validate_config_paths "$APP_INSTALL_DIR" "$APP_RECEIPT" "$APP_DATA_DIR" "$APP_CONFIG_DIR" "$APP_ENV_FILE" "$UNIT_PATH"
-if [[ -L "$APP_CONFIG_DIR" || -L "$APP_ENV_FILE" || -L "$APP_INSTALL_DIR" || -L "$APP_DATA_DIR" ]]; then
-    print_error "Refusing symlinked Gitea Pages path"
+validate_config_paths "$APP_RECEIPT" "$APP_ENV_FILE" "$UNIT_PATH"
+for path in "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$APP_CONFIG_DIR"; do
+    if [[ -L "$path" ]] || { [[ -e "$path" ]] && [[ ! -d "$path" ]]; }; then
+        print_error "Refusing unsafe or non-directory Gitea Pages path: $path"
+        exit 1
+    fi
+done
+if [[ -L "$APP_ENV_FILE" || -L "$APP_RECEIPT" || -L "$UNIT_PATH" ]]; then
+    print_error "Refusing symlinked Gitea Pages configuration path"
     exit 1
 fi
 

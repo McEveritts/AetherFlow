@@ -219,6 +219,7 @@ class GiteaPagesInstallerTests(unittest.TestCase):
             AF_GITEA_PAGES_BRANCH="mutated-branch",
         )
         self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("did not become ready", failed.stderr + failed.stdout)
         self.assertEqual(self.receipt(), "2.1.0")
         self.assertTrue(self.path("opt/gitea-pages/gitea-pages").is_file())
         self.assertEqual(self.path("etc/gitea-pages/gitea-pages.env").read_text(), original_env)
