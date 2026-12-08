@@ -2120,12 +2120,16 @@ pub fn is_local_only_pipe_or_copy_job<S: AsRef<str>>(args: &[S]) -> bool {
 
 /// Generic system deny-zone roots that offloaded `ffmpeg` invocations must never reference
 /// (independent of FFmpeg option semantics).
+///
+/// `/home` is deliberately absent: media libraries commonly live under `/home/<user>/…`
+/// (peer media binds allow it) and the worker unit runs with `ProtectHome=read-only`. Hidden
+/// entries below a home directory (`/home/<user>/.ssh`, `.config`, …) are denied separately by
+/// [`HOME_DOT_PATH_DENY_LABEL`].
 pub const SYSTEM_DENY_ZONE_ROOTS: &[&str] = &[
     "/run/aetherflow-transcode-worker",
     "/var/cache/aetherflow-transcode-worker",
     "/etc",
     "/root",
-    "/home",
     "/proc",
     "/sys",
     "/boot",
@@ -2185,6 +2189,23 @@ fn normalized_path_depth(path: &str) -> usize {
         .count()
 }
 
+/// Deny-zone label reported for hidden entries below a home directory.
+pub const HOME_DOT_PATH_DENY_LABEL: &str = "/home/<user>/.<hidden>";
+
+/// `true` when a lexically normalized absolute path names a hidden entry (any component starting
+/// with `.`) below `/home/<user>/`, e.g. `/home/alice/.ssh/id_rsa`. Visible media paths such as
+/// `/home/alice/Media/x.mkv` stay allowed.
+fn is_home_dot_path(normalized_abs_path: &str) -> bool {
+    let Some(rest) = normalized_abs_path.strip_prefix("/home/") else {
+        return false;
+    };
+    let mut components = rest.split('/').filter(|c| !c.is_empty());
+    if components.next().is_none() {
+        return false;
+    }
+    components.any(|c| c.starts_with('.'))
+}
+
 /// Checks whether a lexically normalized absolute path falls within any root in `deny_roots`
 /// unless carved out by a strictly more specific root in `allow_exceptions` (deny wins ties).
 fn matching_deny_root<'a>(
@@ -2192,6 +2213,9 @@ fn matching_deny_root<'a>(
     deny_roots: &[&'a str],
     allow_exceptions: &[&str],
 ) -> Option<&'a str> {
+    if is_home_dot_path(normalized_abs_path) {
+        return Some(HOME_DOT_PATH_DENY_LABEL);
+    }
     let mut best_deny: Option<(&'a str, usize)> = None;
     for &root in deny_roots {
         let trimmed = root.trim();
@@ -12631,7 +12655,7 @@ mod tests {
             "/run/aetherflow-transcode-worker/worker.sock",
             "/var/cache/aetherflow-transcode-worker/x",
             "/etc/passwd",
-            "/home/user/secret",
+            "/home/user/.ssh/id_rsa",
             "/proc/self/cmdline",
             "/sys/class/drm/card0",
             "/var/lib/dpkg/status",
@@ -12646,6 +12670,35 @@ mod tests {
             assert!(
                 validate_worker_request(&args, "/", empty_env).is_err(),
                 "worker must reject deny-zone path '{bad_path}'"
+            );
+        }
+
+        // Media libraries under /home/<user>/ stay offloadable (worker runs ProtectHome=read-only);
+        // only hidden entries below a home directory are denied.
+        let home_media = [
+            "-i",
+            "file:/home/alice/Media/Movies/x.mkv",
+            "-vf",
+            "subtitles=f='/home/alice/Media/Movies/x.srt'",
+            "-c:v",
+            "libx264",
+            "/var/cache/jellyfin/transcodes/out.m3u8",
+        ];
+        assert_eq!(
+            first_deny_zone_violation(&home_media, "/", empty_env, &jf_deny, &jf_allow),
+            None,
+            "visible /home media paths must not be denied"
+        );
+        assert!(validate_worker_request(&home_media, "/", empty_env).is_ok());
+        for hidden in [
+            "/home/alice/.ssh/id_rsa",
+            "/home/alice/.config/silo/x",
+            "/home/alice/Media/.secret/x.mkv",
+        ] {
+            let args = ["-i", hidden, "/var/cache/jellyfin/transcodes/out.mp4"];
+            assert!(
+                first_deny_zone_violation(&args, "/", empty_env, &jf_deny, &jf_allow).is_some(),
+                "hidden home path '{hidden}' must be denied"
             );
         }
 
