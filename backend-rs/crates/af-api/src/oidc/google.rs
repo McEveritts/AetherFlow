@@ -740,7 +740,9 @@ fn validate_redirect_uri(raw: &str) -> Result<String, &'static str> {
         return Err("Redirect URI must be 2048 bytes or fewer");
     }
     if raw.trim() != raw || raw.chars().any(char::is_control) {
-        return Err("Redirect URI must not start or end with whitespace or contain control characters");
+        return Err(
+            "Redirect URI must not start or end with whitespace or contain control characters",
+        );
     }
     if !super::authorize::is_safe_redirect_uri(raw) {
         return Err("Redirect URI must use a valid https URL (or http only for localhost, 127.0.0.1, or [::1]) without credentials or fragments");

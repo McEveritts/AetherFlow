@@ -1118,7 +1118,10 @@ mod tests {
                     ("catalog".to_string(), TabCount::neutral(77)),
                     ("updates".to_string(), TabCount::warn(2)),
                     ("bad-tab".to_string(), TabCount::bad(1)),
-                    ("accent-tab".to_string(), TabCount::with_tone(3, Some("accent"))),
+                    (
+                        "accent-tab".to_string(),
+                        TabCount::with_tone(3, Some("accent")),
+                    ),
                     (
                         "weird-tone".to_string(),
                         TabCount::with_tone(4, Some("rainbow")),
@@ -1136,9 +1139,18 @@ mod tests {
                 .counts
                 .expect("counts signal should be present")
                 .get_untracked();
-            assert_eq!(lookup_tab_count(&resolved, "catalog"), Some(TabCount::neutral("77")));
-            assert_eq!(lookup_tab_count(&resolved, "updates"), Some(TabCount::warn("2")));
-            assert_eq!(lookup_tab_count(&resolved, "bad-tab"), Some(TabCount::bad("1")));
+            assert_eq!(
+                lookup_tab_count(&resolved, "catalog"),
+                Some(TabCount::neutral("77"))
+            );
+            assert_eq!(
+                lookup_tab_count(&resolved, "updates"),
+                Some(TabCount::warn("2"))
+            );
+            assert_eq!(
+                lookup_tab_count(&resolved, "bad-tab"),
+                Some(TabCount::bad("1"))
+            );
             assert_eq!(
                 lookup_tab_count(&resolved, "accent-tab"),
                 Some(TabCount::with_tone("3", Some("accent")))
@@ -1169,26 +1181,20 @@ mod tests {
                 Memo::new(move |_| memo_signal.with(|items| lookup_tab_count(items, "updates")));
             let plugins_badge =
                 Memo::new(move |_| memo_signal.with(|items| lookup_tab_count(items, "plugins")));
-            assert_eq!(
-                catalog_badge.get_untracked(),
-                Some(TabCount::neutral("12"))
-            );
+            assert_eq!(catalog_badge.get_untracked(), Some(TabCount::neutral("12")));
             assert_eq!(updates_badge.get_untracked(), Some(TabCount::warn("1")));
             assert_eq!(plugins_badge.get_untracked(), None);
 
             live_counts.set(vec![
                 ("catalog".to_string(), TabCount::neutral(15)),
                 ("updates".to_string(), TabCount::neutral(0)),
-                ("plugins".to_string(), TabCount::with_tone(3, Some("accent"))),
+                (
+                    "plugins".to_string(),
+                    TabCount::with_tone(3, Some("accent")),
+                ),
             ]);
-            assert_eq!(
-                catalog_badge.get_untracked(),
-                Some(TabCount::neutral("15"))
-            );
-            assert_eq!(
-                updates_badge.get_untracked(),
-                Some(TabCount::neutral("0"))
-            );
+            assert_eq!(catalog_badge.get_untracked(), Some(TabCount::neutral("15")));
+            assert_eq!(updates_badge.get_untracked(), Some(TabCount::neutral("0")));
             assert_eq!(
                 plugins_badge.get_untracked(),
                 Some(TabCount::with_tone("3", Some("accent")))
@@ -1317,8 +1323,10 @@ mod tests {
         let full_src = include_str!("primitives.rs");
         let src = full_src.split("#[cfg(test)]").next().unwrap_or(full_src);
         assert!(src.contains(r#"<div class="relative flex items-center min-w-0">"#));
-        assert!(src.contains(r#"<svg
-                    class="pointer-events-none absolute left-3 text-slate-400""#));
+        assert!(src.contains(
+            r#"<svg
+                    class="pointer-events-none absolute left-3 text-slate-400""#
+        ));
         assert!(src.contains(r#"class="af-input obs-search-input pl-9 pr-3 min-w-0 w-full""#));
         assert!(src.contains(r#"<div class="af-v2-search">"#));
         assert!(src.contains(r#"class="af-input af-v2-search-input""#));

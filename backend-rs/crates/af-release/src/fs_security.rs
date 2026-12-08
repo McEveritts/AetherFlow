@@ -1554,17 +1554,17 @@ pub fn atomic_write_bytes_with_mode(
         drop(tmp_file);
 
         fs::rename(&tmp_path, target).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        ReleaseError::io(
-            format!(
-                "atomically renaming {} -> {}",
-                tmp_path.display(),
-                target.display()
-            ),
-            e,
-        )
-    })?;
-    Ok(())
+            let _ = fs::remove_file(&tmp_path);
+            ReleaseError::io(
+                format!(
+                    "atomically renaming {} -> {}",
+                    tmp_path.display(),
+                    target.display()
+                ),
+                e,
+            )
+        })?;
+        Ok(())
     }
 }
 

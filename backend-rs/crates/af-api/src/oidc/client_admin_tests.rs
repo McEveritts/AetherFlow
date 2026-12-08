@@ -483,7 +483,8 @@ async fn provider_summary_over_a_peer_tunnel_needs_a_configured_public_url() {
 }
 
 #[tokio::test]
-async fn google_oauth_admin_routes_enforce_permissions_validation_encryption_precedence_and_cleanup() {
+async fn google_oauth_admin_routes_enforce_permissions_validation_encryption_precedence_and_cleanup(
+) {
     if run_plugin_test_in_subprocess() {
         return;
     }

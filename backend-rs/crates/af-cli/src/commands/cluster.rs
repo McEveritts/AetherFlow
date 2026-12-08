@@ -815,10 +815,8 @@ fn build_local_transcode_worker_summary(
 
     match paths_result {
         Ok(paths) => {
-            let transcode_env_access_issue = redact_optional(
-                paths.transcode_env_access_issue.as_deref(),
-                exact_secrets,
-            );
+            let transcode_env_access_issue =
+                redact_optional(paths.transcode_env_access_issue.as_deref(), exact_secrets);
             let transcode_env_readable_by_jellyfin = if transcode_env_access_issue.is_some() {
                 Some(false)
             } else if paths.transcode_env_path.is_some() {
@@ -1505,7 +1503,8 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
             tw.render_node.as_deref().unwrap_or("none")
         ));
         if offload_not_configured {
-            lines.push("  Outbound Parity:      not tested (outbound offload disabled)".to_string());
+            lines
+                .push("  Outbound Parity:      not tested (outbound offload disabled)".to_string());
         } else {
             lines.push(format!("  Parity OK:            {}", tw.parity_ok));
             if let Some(ref err) = tw.parity_error {
@@ -1550,7 +1549,10 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
                 "none"
             }
         ));
-        lines.push(format!("  Transcode Mounts:     {}", lw.transcode_mount_count));
+        lines.push(format!(
+            "  Transcode Mounts:     {}",
+            lw.transcode_mount_count
+        ));
     } else {
         let unit_state = if lw.service_active {
             "active"
@@ -1568,7 +1570,10 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
                 "none"
             }
         ));
-        lines.push(format!("  Transcode Mounts:     {}", lw.transcode_mount_count));
+        lines.push(format!(
+            "  Transcode Mounts:     {}",
+            lw.transcode_mount_count
+        ));
         let env_display = lw
             .transcode_env_path
             .as_deref()

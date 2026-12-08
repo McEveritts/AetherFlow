@@ -5625,7 +5625,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
 
   /* Share spare width across fact columns without truncating short labels;
      flex-shrink keeps unusually long values inside the callout via ellipsis. */
-  [data-ui="v2"] .af-v2-callout-facts {
+  [data-ui="v2"]:where(.af-flowai) .af-v2-callout-facts {
     display: flex;
     gap: 0;
     margin: 10px 0 0 48px;
@@ -6363,8 +6363,8 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
       margin-top: 0;
     }
 
-    [data-ui="v2"] .af-v2-callout-facts,
-    [data-ui="v2"] .af-v2-callout-facts[data-count="3"] {
+    [data-ui="v2"]:where(.af-flowai) .af-v2-callout-facts,
+    [data-ui="v2"]:where(.af-flowai) .af-v2-callout-facts[data-count="3"] {
       display: grid;
       grid-auto-flow: row;
       justify-content: stretch;
@@ -6372,7 +6372,7 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
       margin-left: 0;
     }
 
-    [data-ui="v2"] .af-v2-callout-facts[data-count="1"] {
+    [data-ui="v2"]:where(.af-flowai) .af-v2-callout-facts[data-count="1"] {
       grid-template-columns: minmax(0, 1fr);
     }
 
@@ -6383,11 +6383,11 @@ html[data-touch-mode="true"] [data-ui="v2"] .af-v2-convo-menu .af-menu-trigger {
 
     /* Two rows meet at one hairline with no gap, so both vertical rules
        reach the horizontal divider; the spacing lives inside the cells. */
-    [data-ui="v2"] .af-v2-callout-facts {
+    [data-ui="v2"]:where(.af-flowai) .af-v2-callout-facts {
       row-gap: 0;
     }
 
-    [data-ui="v2"] .af-v2-callout-facts:is([data-count="3"], [data-count="4"]) .af-v2-fact:nth-child(-n + 2) {
+    [data-ui="v2"]:where(.af-flowai) .af-v2-callout-facts:is([data-count="3"], [data-count="4"]) .af-v2-fact:nth-child(-n + 2) {
       padding-bottom: 10px;
     }
 

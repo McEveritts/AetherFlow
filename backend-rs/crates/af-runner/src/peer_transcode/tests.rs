@@ -3307,7 +3307,11 @@ async fn ensure_transcode_env_file_migrates_legacy_and_detects_jellyfin_unreadab
     let fx = TranscodeFixture::new();
     let legacy_env = fx.root.join("etc/aetherflow/transcode.env");
     fs::create_dir_all(legacy_env.parent().unwrap()).unwrap();
-    fs::set_permissions(legacy_env.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(
+        legacy_env.parent().unwrap(),
+        fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
     let legacy_body = "# Legacy config\nAF_TRANSCODE_WORKER_MAX_JOBS=16\n";
     fs::write(&legacy_env, legacy_body).unwrap();
     fs::set_permissions(&legacy_env, fs::Permissions::from_mode(0o640)).unwrap();
@@ -3326,7 +3330,11 @@ async fn ensure_transcode_env_file_migrates_legacy_and_detects_jellyfin_unreadab
     assert_eq!(fs::read_to_string(&new_env).unwrap(), legacy_body);
     assert_eq!(fs::read_to_string(&legacy_env).unwrap(), legacy_body);
     assert_eq!(
-        fs::metadata(new_env.parent().unwrap()).unwrap().permissions().mode() & 0o777,
+        fs::metadata(new_env.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o755
     );
     assert_eq!(
@@ -3429,11 +3437,13 @@ async fn inspect_and_restart_jellyfin_if_idle_respects_children_and_install_work
     let deferred = mgr.restart_jellyfin_if_idle().await.unwrap();
     assert!(!deferred.changed);
     assert!(deferred.detail.contains("active ffmpeg child"));
-    assert!(!fx
-        .runner
-        .calls()
-        .iter()
-        .any(|c| c.program == "systemctl" && c.args.first().map(String::as_str) == Some("restart")));
+    assert!(
+        !fx.runner
+            .calls()
+            .iter()
+            .any(|c| c.program == "systemctl"
+                && c.args.first().map(String::as_str) == Some("restart"))
+    );
 
     // 2. Once child exits, restart_jellyfin_if_idle restarts jellyfin and verifies the shim.
     fs::remove_dir_all(&child_proc).unwrap();

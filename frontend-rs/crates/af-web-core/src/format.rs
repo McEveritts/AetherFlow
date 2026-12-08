@@ -606,10 +606,7 @@ mod tests {
         assert_eq!(format_date_ms(MAX_JS_DATE_MS + 1.0, "en"), EMPTY_VALUE);
         assert_eq!(format_date_ms(-(MAX_JS_DATE_MS + 1.0), "en"), EMPTY_VALUE);
         assert_eq!(format_date_ms(1e20, "en"), EMPTY_VALUE);
-        assert_eq!(
-            format_timestamp_ms(MAX_JS_DATE_MS + 1.0, "en"),
-            EMPTY_VALUE
-        );
+        assert_eq!(format_timestamp_ms(MAX_JS_DATE_MS + 1.0, "en"), EMPTY_VALUE);
         assert_eq!(
             format_timestamp_ms(-(MAX_JS_DATE_MS + 1.0), "en"),
             EMPTY_VALUE

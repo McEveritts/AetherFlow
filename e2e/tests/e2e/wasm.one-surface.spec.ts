@@ -3834,7 +3834,7 @@ test.describe('one-surface layout', () => {
     const summary = page.locator('section.af-marketplace[data-ui="v2"] .af-mkt-summary');
     await expect(summary).toContainText('79 matching · 79 applications in your catalog', { timeout: 15_000 });
     const metrics = await page.evaluate(() => {
-      const searchWrap = document.querySelector<HTMLElement>('.af-mkt-toolbar > .af-search-input');
+      const searchWrap = document.querySelector<HTMLElement>('.af-mkt-toolbar > :has(> .obs-search-input)');
       const sum = document.querySelector<HTMLElement>('.af-mkt-toolbar .af-mkt-summary');
       const s = searchWrap?.getBoundingClientRect();
       const r = sum?.getBoundingClientRect();
@@ -4135,7 +4135,7 @@ test.describe('one-surface layout', () => {
           });
           expect(outlineCheck.insideNetwork, `${theme} ${vp.label}: Outline dialog inside Network v2 root`).toBe(true);
           expect(outlineCheck.noOverflow, `${theme} ${vp.label}: Network Outline dialog no horizontal overflow`).toBe(true);
-          expect(outlineCheck.modalPad, `${theme} ${vp.label}: Svc/Mkt B1 does not leak onto Network Outline dialog`).toBe('');
+          expect(outlineCheck.modalPad, `${theme} ${vp.label}: Svc/Mkt B1 (20px) does not leak onto Network Outline dialog`).toBe(vp.width <= 640 ? '16px' : '');
           expect(outlineCheck.headBorderBottom, `${theme} ${vp.label}: Network NC-B1 header border preserved`).toBe('1px');
           const outlineSurface = await netPage.evaluate(auditPaintedSurfaces, {
             scope: 'section.af-network[data-ui="v2"] dialog.af-modal[open]',

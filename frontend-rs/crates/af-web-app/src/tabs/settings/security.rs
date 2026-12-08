@@ -780,8 +780,7 @@ fn LocalProfileSecurity() -> impl IntoView {
             && !text(&draft_value(draft), "new_password").is_empty()
             && !text(&draft_value(draft), "confirm_password").is_empty()
     });
-    let code_ready =
-        Signal::derive(move || !text(&draft_value(draft), "code").trim().is_empty());
+    let code_ready = Signal::derive(move || !text(&draft_value(draft), "code").trim().is_empty());
     let totp_enabled = Signal::derive(move || {
         context.user.with(|u| {
             u.as_ref()

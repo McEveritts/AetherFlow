@@ -1558,8 +1558,8 @@ fn mark_clipped_values(viewport: &web_sys::Element) {
         else {
             continue;
         };
-        let clipped =
-            value.scroll_width() > value.client_width() || value.scroll_height() > value.client_height();
+        let clipped = value.scroll_width() > value.client_width()
+            || value.scroll_height() > value.client_height();
         let _ = if clipped {
             value.set_attribute("data-clipped", "")
         } else {
@@ -2122,7 +2122,10 @@ mod tests {
         let label_col = GridColumn::label("method", "Method");
         let label_row = serde_json::json!({ "method": "direct_play" });
         let raw = cell_text(&label_row, &label_col.key);
-        assert_eq!(cell_raw_attr(&raw, &label_col).as_deref(), Some("direct_play"));
+        assert_eq!(
+            cell_raw_attr(&raw, &label_col).as_deref(),
+            Some("direct_play")
+        );
         assert!(cell_uses_label_span(&label_col, false));
         assert!(!cell_uses_label_span(&label_col, true));
 
@@ -2962,11 +2965,7 @@ fn split_footer_summary(split: bool, summary: &str) -> Option<(String, String)> 
     Some((summary[..at].to_owned(), summary[at..].to_owned()))
 }
 
-fn render_grid_footer_summary(
-    selectable: bool,
-    count: usize,
-    split_footer_hint: bool,
-) -> AnyView {
+fn render_grid_footer_summary(selectable: bool, count: usize, split_footer_hint: bool) -> AnyView {
     let summary = ui_t_with(
         match (selectable, count) {
             (true, 1) => "Grid.footerSummaryOne",

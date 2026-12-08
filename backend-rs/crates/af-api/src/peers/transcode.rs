@@ -418,7 +418,8 @@ async fn probe_local_jellyfin_playback_status(runtime: &PeerRuntime) -> Jellyfin
     else {
         return JellyfinPlaybackStatus::Unknown;
     };
-    let Ok(serde_json::Value::Array(sessions)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    let Ok(serde_json::Value::Array(sessions)) =
+        serde_json::from_slice::<serde_json::Value>(&bytes)
     else {
         return JellyfinPlaybackStatus::Unknown;
     };

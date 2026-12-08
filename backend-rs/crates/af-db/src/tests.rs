@@ -2501,7 +2501,10 @@ fn migration_v31_adds_google_oauth_config_table_and_encrypts_secret() {
             panic!("expected Configured Google OAuth row, got {loaded:?}");
         };
         assert_eq!(cfg.client_id, "client-1.apps.googleusercontent.com");
-        assert_eq!(cfg.client_secret.expose_secret(), "super-secret-oauth-value");
+        assert_eq!(
+            cfg.client_secret.expose_secret(),
+            "super-secret-oauth-value"
+        );
         assert!(!format!("{cfg:?}").contains("super-secret-oauth-value"));
         assert!(format!("{cfg:?}").contains("[REDACTED]"));
 
@@ -2516,7 +2519,8 @@ fn migration_v31_adds_google_oauth_config_table_and_encrypts_secret() {
         )
         .unwrap();
         assert!(!kept);
-        let StoredGoogleOAuth::Configured(updated) = load_google_oauth_config_in_conn(&conn).unwrap()
+        let StoredGoogleOAuth::Configured(updated) =
+            load_google_oauth_config_in_conn(&conn).unwrap()
         else {
             panic!("expected updated Configured row");
         };

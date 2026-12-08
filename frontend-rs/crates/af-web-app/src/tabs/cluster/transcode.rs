@@ -5242,8 +5242,10 @@ mod tests {
 
         // On worker-only hosts (drop-in disabled, worker enabled), EnvNotReadable still surfaces.
         cfg.worker_service_enabled = true;
-        cfg.transcode_env_access_issue =
-            Some("The jellyfin user cannot read /etc/aetherflow-transcode/transcode.env (mode 0600)".to_string());
+        cfg.transcode_env_access_issue = Some(
+            "The jellyfin user cannot read /etc/aetherflow-transcode/transcode.env (mode 0600)"
+                .to_string(),
+        );
         assert!(matches!(
             jellyfin_shim_problem(&cfg),
             Some(JellyfinShimProblem::EnvNotReadable(_))

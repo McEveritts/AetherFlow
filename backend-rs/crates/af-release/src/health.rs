@@ -326,7 +326,9 @@ fn read_regular_file_if_present_nofollow(path: &Path) -> ReleaseResult<Option<Ve
     file.by_ref()
         .take((MAX_TRANSCODE_MANAGED_FILE_BYTES as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|err| ReleaseError::io(format!("reading transcode file {}", path.display()), err))?;
+        .map_err(|err| {
+            ReleaseError::io(format!("reading transcode file {}", path.display()), err)
+        })?;
     if bytes.len() > MAX_TRANSCODE_MANAGED_FILE_BYTES {
         return Err(ReleaseError::PathValidation {
             path: path.to_path_buf(),
@@ -581,8 +583,10 @@ pub fn reconcile_peer_transcode_state(
                 let shim_logical = logical_path_for(config, &shim_path);
                 let ffmpeg_env_logical = logical_path_for(config, &jellyfin_ffmpeg_env_path);
                 let rendered_env = render_jellyfin_ffmpeg_env_file(&shim_logical);
-                let rendered_conf =
-                    render_jellyfin_transcode_dropin(DEFAULT_TRANSCODE_ENV_LOGICAL, &ffmpeg_env_logical);
+                let rendered_conf = render_jellyfin_transcode_dropin(
+                    DEFAULT_TRANSCODE_ENV_LOGICAL,
+                    &ffmpeg_env_logical,
+                );
 
                 let env_changed = prev_env.as_deref() != Some(rendered_env.as_bytes());
                 if env_changed {

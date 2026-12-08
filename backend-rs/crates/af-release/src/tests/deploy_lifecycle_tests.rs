@@ -1366,7 +1366,9 @@ fn reconcile_peer_transcode_state_migrates_legacy_setup_and_stays_dormant_on_sta
     let jf_env = jf_dir.join("20-aetherflow-transcode.env");
     let jf_env_text = fs::read_to_string(&jf_env).unwrap();
     assert!(jf_env_text.starts_with(header));
-    assert!(jf_env_text.contains("JELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg\n"));
+    assert!(
+        jf_env_text.contains("JELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg\n")
+    );
     let jf_conf_text = fs::read_to_string(&jf_conf).unwrap();
     assert!(jf_conf_text.contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
     assert!(jf_conf_text.contains("20-aetherflow-transcode.env\n"));

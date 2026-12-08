@@ -177,9 +177,7 @@ pub fn load_google_oauth_config_in_conn(conn: &Connection) -> anyhow::Result<Sto
         return Ok(StoredGoogleOAuth::Unconfigured);
     };
 
-    if client_id.trim().is_empty()
-        && raw_secret.trim().is_empty()
-        && redirect_uri.trim().is_empty()
+    if client_id.trim().is_empty() && raw_secret.trim().is_empty() && redirect_uri.trim().is_empty()
     {
         return Ok(StoredGoogleOAuth::Unconfigured);
     }

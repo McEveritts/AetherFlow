@@ -1300,7 +1300,9 @@ fn parse_managed_transcode_env_file_path(text: &str, ffmpeg_env_logical: &str) -
             || !unescaped.starts_with('/')
             || unescaped == ffmpeg_env_logical
             || unescaped.ends_with(&format!("/{JELLYFIN_FFMPEG_ENV_NAME}"))
-            || unescaped.chars().any(|c| c.is_control() || c.is_whitespace())
+            || unescaped
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
             || Path::new(&unescaped)
                 .components()
                 .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
@@ -2883,8 +2885,8 @@ impl PeerTranscodeManager {
             parse_managed_transcode_env_file_path(text, &ffmpeg_env_logical)
         };
 
-        let found = extract_from_dir(&self.config.systemd_dir, PEER_TRANSCODE_WORKER_UNIT)
-            .or_else(|| {
+        let found =
+            extract_from_dir(&self.config.systemd_dir, PEER_TRANSCODE_WORKER_UNIT).or_else(|| {
                 extract_from_dir(
                     &self.jellyfin_dropin_dir_path(),
                     JELLYFIN_TRANSCODE_DROPIN_NAME,
@@ -3344,15 +3346,14 @@ impl PeerTranscodeManager {
                     )));
                 }
                 if running_as_root() {
-                    let existing_file =
-                        parent_dir
-                            .open_file(file_name, libc::O_RDONLY, 0)
-                            .map_err(|err| {
-                                PeerTranscodeError::Runtime(format!(
-                                    "Failed opening existing transcode env file '{}': {err}",
-                                    env_path.display()
-                                ))
-                            })?;
+                    let existing_file = parent_dir
+                        .open_file(file_name, libc::O_RDONLY, 0)
+                        .map_err(|err| {
+                            PeerTranscodeError::Runtime(format!(
+                                "Failed opening existing transcode env file '{}': {err}",
+                                env_path.display()
+                            ))
+                        })?;
                     let meta = existing_file.metadata().map_err(|err| {
                         PeerTranscodeError::Runtime(format!(
                             "Cannot stat existing transcode env file '{}': {err}",
@@ -3361,17 +3362,14 @@ impl PeerTranscodeManager {
                     })?;
                     let target_gid = self.resolve_jellyfin_gid().unwrap_or(0);
                     let mode = meta.mode() & 0o7777;
-                    if meta.uid() != 0 || meta.gid() != target_gid {
-                        if unsafe {
-                            libc::fchown(existing_file.as_raw_fd(), 0, target_gid)
-                        } != 0
-                        {
-                            return Err(PeerTranscodeError::Runtime(format!(
-                                "Failed updating ownership on transcode env file '{}': {}",
-                                env_path.display(),
-                                std::io::Error::last_os_error()
-                            )));
-                        }
+                    if (meta.uid() != 0 || meta.gid() != target_gid)
+                        && unsafe { libc::fchown(existing_file.as_raw_fd(), 0, target_gid) } != 0
+                    {
+                        return Err(PeerTranscodeError::Runtime(format!(
+                            "Failed updating ownership on transcode env file '{}': {}",
+                            env_path.display(),
+                            std::io::Error::last_os_error()
+                        )));
                     }
                     if (mode & 0o040) == 0 || (mode & 0o002) != 0 {
                         let new_mode = (mode & 0o7775) | 0o040;

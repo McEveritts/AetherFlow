@@ -15,8 +15,8 @@ use super::transcode::{
     parse_proc_stat_state_and_starttime, prune_old_transcode_jobs,
     reconcile_dispatcher_if_configured, score_worker_candidate, select_weighted_index,
     stop_dispatcher, JellyfinFfmpegProbe, JellyfinFfmpegProbeOutcome, JellyfinPlaybackStatus,
-    PeerTranscodeRunner, TranscodeRuntimeState, WorkerLoadSnapshot, WsClientMessage, WsClientReader,
-    TRANSCODE_MOUNT_SYNC_TIMEOUT,
+    PeerTranscodeRunner, TranscodeRuntimeState, WorkerLoadSnapshot, WsClientMessage,
+    WsClientReader, TRANSCODE_MOUNT_SYNC_TIMEOUT,
 };
 use super::transcode::{LocalJobCounts, LocalJobResource};
 use super::{
@@ -7548,13 +7548,23 @@ async fn reconcile_dispatcher_defers_jellyfin_restart_while_busy_then_restarts_w
 
     // 3. Even while active, if runner sees an active ffmpeg child it defers cleanly.
     jf_probe.set_playback_status(JellyfinPlaybackStatus::Idle);
-    tc_runner_a.state.lock().unwrap().restart_if_idle_deferred_detail =
-        Some("Deferred jellyfin.service restart because an active ffmpeg child process is running".to_string());
+    tc_runner_a
+        .state
+        .lock()
+        .unwrap()
+        .restart_if_idle_deferred_detail = Some(
+        "Deferred jellyfin.service restart because an active ffmpeg child process is running"
+            .to_string(),
+    );
     reconcile_dispatcher_if_configured(&rt_a).await;
     assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 1);
 
     // 4. Next tick with no child processes succeeds once, then further ticks are no-op fast paths.
-    tc_runner_a.state.lock().unwrap().restart_if_idle_deferred_detail = None;
+    tc_runner_a
+        .state
+        .lock()
+        .unwrap()
+        .restart_if_idle_deferred_detail = None;
     let inspects_before = tc_runner_a.count_action("inspect_jellyfin_paths");
     reconcile_dispatcher_if_configured(&rt_a).await;
     assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 2);
@@ -7601,7 +7611,8 @@ async fn reconcile_dispatcher_defers_jellyfin_restart_while_busy_then_restarts_w
         &clock,
     );
     let _ = pair_two_test_runtimes(&rt_u, &rt_u_peer, ips2[0], ips2[1], "gpu-worker-2").await;
-    let unknown_probe = FakeJellyfinProbe::new(JellyfinFfmpegProbeOutcome::NotConfiguredOrUnreachable);
+    let unknown_probe =
+        FakeJellyfinProbe::new(JellyfinFfmpegProbeOutcome::NotConfiguredOrUnreachable);
     rt_u.transcode_state
         .set_jellyfin_probe(unknown_probe as Arc<dyn JellyfinFfmpegProbe>);
     rt_u.transcode_state
@@ -7619,7 +7630,10 @@ async fn reconcile_dispatcher_defers_jellyfin_restart_while_busy_then_restarts_w
     let inspects_u = tc_runner_u.count_action("inspect_jellyfin_paths");
     reconcile_dispatcher_if_configured(&rt_u).await;
     assert_eq!(tc_runner_u.count_action("restart_jellyfin_if_idle"), 0);
-    assert_eq!(tc_runner_u.count_action("inspect_jellyfin_paths"), inspects_u);
+    assert_eq!(
+        tc_runner_u.count_action("inspect_jellyfin_paths"),
+        inspects_u
+    );
 
     stop_dispatcher(&rt_u).await;
     rt_u.shutdown_all().await;

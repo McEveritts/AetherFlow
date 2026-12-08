@@ -184,16 +184,14 @@ pub(super) fn GeneralSettings(
     let change = move |name: &'static str| {
         Callback::new(move |value: String| edit(draft, name, json!(value)))
     };
-    let zone_dirty = Memo::new(move |_| {
-        draft.with(|d| d.dirty_fields().any(|field| field == "/timezone"))
-    });
+    let zone_dirty =
+        Memo::new(move |_| draft.with(|d| d.dirty_fields().any(|field| field == "/timezone")));
     let invalid_zone = Memo::new(move |_| {
         let zone = text(&draft_value(draft), "timezone");
         timezone_field_invalid(&zone, zone_dirty.get())
     });
-    let domain_dirty = Memo::new(move |_| {
-        draft.with(|d| d.dirty_fields().any(|field| field == "/baseDomain"))
-    });
+    let domain_dirty =
+        Memo::new(move |_| draft.with(|d| d.dirty_fields().any(|field| field == "/baseDomain")));
     let invalid_domain = Memo::new(move |_| {
         normalize_base_domain(&text(&draft_value(draft), "baseDomain")).is_none()
     });

@@ -519,8 +519,7 @@ fn GoogleSignIn(
         })
     });
 
-    let suggested_redirect =
-        Memo::new(move |_| provider.data.with(suggested_google_redirect_uri));
+    let suggested_redirect = Memo::new(move |_| provider.data.with(suggested_google_redirect_uri));
 
     let client_id_error = Signal::derive(move || {
         let show = edited.get().client_id || !client_id.with(String::is_empty);
@@ -533,8 +532,8 @@ fn GoogleSignIn(
     });
     let secret_error = Signal::derive(move || {
         let show = edited.get().client_secret || !client_secret.with(String::is_empty);
-        let has_saved = baseline
-            .with(|s| s.source == GoogleLoginSource::Database && s.has_client_secret);
+        let has_saved =
+            baseline.with(|s| s.source == GoogleLoginSource::Database && s.has_client_secret);
         show.then(|| {
             client_secret
                 .with(|v| google_secret_problem(v, has_saved))

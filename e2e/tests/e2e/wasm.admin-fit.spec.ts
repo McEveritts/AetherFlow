@@ -50,9 +50,14 @@ async function installConnectedMocks(page: Page) {
 }
 
 async function setSidebar(page: Page, expanded: boolean) {
-  const toggle = page.locator('aside.af-sidebar button.af-logo-button');
+  const sidebar = page.locator('aside.af-sidebar');
+  const toggle = sidebar.locator('button.af-logo-button');
   if ((await toggle.getAttribute('aria-expanded')) !== String(expanded)) await toggle.click();
   await expect(toggle).toHaveAttribute('aria-expanded', String(expanded));
+  const targetWidth = expanded ? 238 : 84;
+  await expect
+    .poll(async () => Math.round((await sidebar.boundingBox())?.width ?? 0))
+    .toBe(targetWidth);
 }
 
 /** Page scroll container (`main`) and document overflow, plus the Audit grid scroller and how the events panel fills. */

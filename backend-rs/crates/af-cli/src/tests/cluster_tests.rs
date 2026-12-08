@@ -1652,9 +1652,9 @@ fn cluster_diagnose_distinguishes_local_worker_from_outbound_offload_and_flags_e
         .message
         .contains("Inbound Grant:        active (transcoding: write)"));
     assert!(env.message.contains("Transcode Mounts:     2"));
-    assert!(env
-        .message
-        .contains("Transcode Env:        /etc/aetherflow-transcode/transcode.env (readable by jellyfin)"));
+    assert!(env.message.contains(
+        "Transcode Env:        /etc/aetherflow-transcode/transcode.env (readable by jellyfin)"
+    ));
 
     let local_worker = &env.data.as_ref().unwrap()["local_transcode_worker"];
     assert_eq!(local_worker["available"], true);

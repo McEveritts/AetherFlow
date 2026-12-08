@@ -778,7 +778,7 @@ fn ApprovalInbox() -> impl IntoView {
                 <div
                     role="status"
                     class="af-v2-callout af-inbox-callout"
-                    data-tone=move || (context.pending.get() > 0).then_some("warn").unwrap_or("ok")
+                    data-tone={move || if context.pending.get() > 0 { "warn" } else { "ok" }}
                 >
                     <Show
                         when=move || { context.pending.get() > 0 }
