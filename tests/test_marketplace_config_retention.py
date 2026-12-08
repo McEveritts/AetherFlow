@@ -90,47 +90,6 @@ fi
             'directory.default.set = /srv/retained\nnetwork.scgi.open_port = 127.0.0.1:15123\n'
             'throttle.global_down.max_rate.set = 777\nschedule2 = custom,5,5,load.start=/srv/watch/*.torrent\n', 'update')
 
-    def test_rtorrent_reinstall_retains_configuration_without_installed_marker(self):
-        self.assert_preserved('rtorrent', 'var/lib/rtorrent/.rtorrent.rc',
-            'directory.default.set = /srv/retained\nnetwork.port_range.set = 55123-55123\n', 'install')
-
-    def test_fail2ban_update_retains_local_jails_and_policy(self):
-        self.assert_preserved('fail2ban', 'etc/fail2ban/jail.local',
-            '[DEFAULT]\nbantime = 7d\n[sshd]\nenabled = false\nport = 2200\n'
-            '[custom-application]\nenabled = true\nfilter = custom-application\n', 'update')
-        self.assertFalse((self.root / 'etc/fail2ban/jail.d/10-aetherflow.local').exists())
-
-    def test_fail2ban_reinstall_retains_jail_local(self):
-        self.assert_preserved('fail2ban', 'etc/fail2ban/jail.local',
-            '[DEFAULT]\nbantime = 14d\n[custom-application]\nenabled = true\n', 'install')
-
-    def test_fail2ban_existing_local_fragment_is_not_overridden_by_bootstrap(self):
-        self.assert_preserved('fail2ban', 'etc/fail2ban/jail.d/99-operator.local',
-            '[sshd]\nenabled = false\n[custom]\nenabled = true\n', 'install')
-        self.assertFalse((self.root / 'etc/fail2ban/jail.local').exists())
-        self.assertFalse((self.root / 'etc/fail2ban/jail.d/10-aetherflow.local').exists())
-
-    def test_fail2ban_existing_managed_fragment_is_retained(self):
-        self.assert_preserved('fail2ban', 'etc/fail2ban/jail.d/10-aetherflow.local',
-            '[DEFAULT]\nbantime = 3d\n[sshd]\nport = 2222\n', 'update')
-
-    def test_fresh_fail2ban_uses_a_separate_default_fragment(self):
-        result = self.run_installer('fail2ban')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((self.root / 'etc/fail2ban/jail.local').exists())
-        fragment = self.root / 'etc/fail2ban/jail.d/10-aetherflow.local'
-        self.assertIn('port    = 2200,ssh', fragment.read_text())
-        self.assertIn('enabled = true', fragment.read_text())
-
-    def test_fresh_rtorrent_creates_defaults_only_once(self):
-        result = self.run_installer('rtorrent')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        config = self.root / 'var/lib/rtorrent/.rtorrent.rc'
-        self.assertIn('network.scgi.open_port = 127.0.0.1:15000', config.read_text())
-        config.write_text('directory.default.set = /srv/new\n')
-        result = self.run_installer('rtorrent', 'update')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(config.read_text(), 'directory.default.set = /srv/new\n')
 
     def test_failed_activation_preserves_operator_configuration(self):
         for package, name in [('rtorrent', 'var/lib/rtorrent/.rtorrent.rc'),

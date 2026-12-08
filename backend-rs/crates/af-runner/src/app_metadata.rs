@@ -10,9 +10,7 @@ pub use extractors_services::{
     extract_app_runtime_meta_local, extract_app_runtime_meta_local_until,
 };
 #[cfg(test)]
-pub(super) use handlers::{
-    dispatcharr_credentials_command, DispatcharrCredentialsRequest, DISPATCHARR_ADMIN_SCRIPT,
-};
+pub(super) use handlers::{dispatcharr_credentials_command, DISPATCHARR_ADMIN_SCRIPT};
 pub(super) use handlers::{
     handle_app_meta, handle_dispatcharr_credentials, handle_package_receipt_read,
     handle_package_version_probe, handle_verified_package_version,
@@ -22,8 +20,6 @@ pub use handlers::{
     verified_package_version_via_runner, PackageReceiptReadResult, PackageReceiptReadRunnerRequest,
     PackageReceiptRunnerError, PackageVersionProbeRunnerRequest,
 };
-#[cfg(test)]
-pub(super) use parsers::dispatcharr_runtime_port;
 pub(super) use parsers::{app_metadata_users, resolve_runner_fs_path};
 pub use parsers::{query_app_metadata_sqlite, read_app_metadata_config};
 pub use rclone::{

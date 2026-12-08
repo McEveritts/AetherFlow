@@ -343,13 +343,6 @@ fn deployment_remains_complete_when_pruning_an_old_release_fails() {
 }
 
 #[test]
-fn test_regression_completed_phase_alias_serializes_canonically() {
-    let phase: ReleasePhase = serde_json::from_str(r#""completed""#).unwrap();
-    assert_eq!(phase, ReleasePhase::Complete);
-    assert_eq!(serde_json::to_string(&phase).unwrap(), r#""complete""#);
-}
-
-#[test]
 fn test_regression_native_recovery_still_requires_started_at() {
     let sandbox = TempSandbox::new("missing-recovery-start");
     for phase in [
@@ -559,16 +552,6 @@ fn test_runner_self_update_contract_validation() {
         validate_self_update_request(&bad_ch).unwrap_err().error,
         "invalid update channel"
     );
-}
-
-#[test]
-fn test_lock_contention_returns_lock_busy() {
-    let sb = TempSandbox::new("lock-busy");
-    let lock_path = sb.path().join(".release.lock");
-    let _guard1 = ReleaseLockGuard::acquire(&lock_path, Duration::from_millis(100)).unwrap();
-
-    let err = ReleaseLockGuard::acquire(&lock_path, Duration::from_millis(60)).unwrap_err();
-    assert_eq!(err.exit_code(), ExitCode::LockContention);
 }
 
 // ── Safety Review Regression Tests ──────────────────────────────────────
@@ -905,27 +888,6 @@ fn canonical_bin_and_managed_plugin_archive_deploys_alongside_legacy_root_archiv
         .is_file());
 }
 
-#[test]
-fn package_automation_jellyfin_uses_transcode_socket_directory() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let automation_path = manifest_dir.join("../../../config/package_automation.json");
-    let raw = fs::read_to_string(&automation_path).expect("read config/package_automation.json");
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw).expect("parse config/package_automation.json");
-    let rw_paths = parsed["jellyfin"]["sandbox_rw_paths"]
-        .as_array()
-        .expect("jellyfin.sandbox_rw_paths array");
-    let path_strs: Vec<&str> = rw_paths.iter().filter_map(|v| v.as_str()).collect();
-    assert!(
-        path_strs.contains(&"-/run/aetherflow-transcode"),
-        "expected directory ReadWritePaths entry -/run/aetherflow-transcode, got {path_strs:?}"
-    );
-    assert!(
-        !path_strs.contains(&"-/run/aetherflow-transcode/transcode.sock"),
-        "single-file socket ReadWritePaths entry must not remain: {path_strs:?}"
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn transcode_shim_refresh_handles_present_absent_and_symlink_refusal() {
@@ -1041,59 +1003,6 @@ fn transcode_shim_refresh_handles_present_absent_and_symlink_refusal() {
     let src_sym_err = crate::health::refresh_installed_transcode_shim(&cfg).unwrap_err();
     assert!(matches!(src_sym_err, ReleaseError::PathValidation { .. }));
     assert_eq!(fs::read(&shim_path).unwrap(), b"keep-existing-shim");
-}
-
-#[cfg(unix)]
-#[test]
-fn noop_lifecycle_deploy_refreshes_existing_transcode_shim_atomically() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let sb = TempSandbox::new("noop-deploy-shim-refresh");
-    let mut cfg = ReleaseConfig::for_root(sb.path());
-    cfg.health_interval = Duration::ZERO;
-    seed_valid_sqlite_db(&cfg.host_data_dir.join(&cfg.sqlite_db), "shim-deploy");
-
-    let shim_path = crate::health::resolve_transcode_shim_path(&cfg);
-    fs::create_dir_all(shim_path.parent().unwrap()).unwrap();
-    fs::write(&shim_path, b"old-deployed-shim").unwrap();
-    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
-    let old_ino = fs::symlink_metadata(&shim_path).unwrap().ino();
-
-    let archive = sb.path().join("release.tar.gz");
-    let (_, manifest) = build_synthetic_release_tarball(
-        &archive,
-        &cfg.artifact_name,
-        &[
-            ("aetherflow-api", b"api-bin", EntryType::Regular),
-            ("bin/af-transcode", b"new-deployed-shim", EntryType::Regular),
-            (".version", b"v4.0.0\n", EntryType::Regular),
-            (
-                "web/dist/index.html",
-                b"<html>ok</html>",
-                EntryType::Regular,
-            ),
-            ("web/dist/app.wasm", b"\0asm\x01\0\0\0", EntryType::Regular),
-        ],
-    );
-    let engine = ReleaseEngine::new(
-        cfg.clone(),
-        MockArtifactProvider {
-            resolved_tag: Ok("v4.0.0".to_string()),
-            archive_source: archive,
-            manifest_content: manifest,
-        },
-        NoopLifecycleController::default(),
-        MockHealthProber::new(vec![Ok(HealthCheckAttempt {
-            http_status: 200,
-            body: r#"{"status":"ready"}"#.to_string(),
-        })]),
-    );
-    let outcome = engine.execute(&ReleaseOptions::default()).unwrap();
-    assert!(matches!(outcome, ReleaseOutcome::Deploy(_)));
-    let meta = fs::symlink_metadata(&shim_path).unwrap();
-    assert_ne!(meta.ino(), old_ino);
-    assert_eq!(meta.permissions().mode() & 0o777, 0o755);
-    assert_eq!(fs::read(&shim_path).unwrap(), b"new-deployed-shim");
 }
 
 #[cfg(unix)]

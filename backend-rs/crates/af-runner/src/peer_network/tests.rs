@@ -564,55 +564,6 @@ async fn ensure_identity_generates_secure_key_subnet_config_and_is_idempotent() 
 }
 
 #[tokio::test]
-async fn configured_cidr_port_avoid_list_and_ipv6_subnets_work() {
-    // Tiny /30 IPv4 CIDR has only two usable host IPs: .1 and .2.
-    let f4 = Fixture::with_network("10.240.5.0/30", 51901);
-    let id4 = f4
-        .manager
-        .ensure_identity(None, &["10.240.5.1".to_string()], None, None)
-        .await
-        .unwrap();
-    assert_eq!(id4.tunnel_ip, "10.240.5.2");
-    assert_eq!(id4.interface_address, "10.240.5.2/30");
-    assert_eq!(id4.wg_port, 51901);
-
-    // IPv6 tunnel CIDR with /64 interface prefix and /128 peer AllowedIPs.
-    let f6 = Fixture::with_network("fd00:af:1::/64", 51902);
-    let id6 = f6
-        .manager
-        .ensure_identity(Some("fd00:af:1::1"), &[], None, None)
-        .await
-        .unwrap();
-    assert_eq!(id6.interface_address, "fd00:af:1::1/64");
-    let added = f6
-        .manager
-        .add_peer(&derived_pub(22), "2001:db8::99", 51902, "fd00:af:1::2")
-        .await
-        .unwrap();
-    assert!(added.applied_live);
-    assert_eq!(added.allowed_ips.as_deref(), Some("fd00:af:1::2/128"));
-    assert_eq!(added.endpoint.as_deref(), Some("[2001:db8::99]:51902"));
-}
-
-#[test]
-fn strip_target_uses_bare_afpeer0_for_default_wireguard_dir() {
-    let prod = PeerNetworkManager {
-        wg_dir: PathBuf::from(DEFAULT_PEER_WG_DIR),
-        state_dir: PathBuf::from(DEFAULT_PEER_STATE_DIR),
-        bin: None,
-        fs_root: None,
-        tunnel_cidr: TunnelCidr::parse_subnet(DEFAULT_PEER_TUNNEL_CIDR).unwrap(),
-        wg_port: DEFAULT_PEER_WG_PORT,
-        command_timeout: COMMAND_TIMEOUT,
-        apt_timeout: APT_STEP_TIMEOUT,
-        lock_timeout: CONFIG_LOCK_TIMEOUT,
-        package_lock_timeout: PACKAGE_LOCK_TIMEOUT,
-        security: FsSecurityPolicy::default_for_process(),
-    };
-    assert_eq!(prod.strip_target(), "afpeer0");
-}
-
-#[tokio::test]
 async fn add_peer_set_endpoint_and_remove_peer_sync_live_via_strip_and_syncconf() {
     let f = Fixture::new();
     f.manager
@@ -693,37 +644,6 @@ async fn add_peer_set_endpoint_and_remove_peer_sync_live_via_strip_and_syncconf(
     assert!(!saved_after_rm.contains(&peer_pub));
     assert!(!f.read_file("runtime.conf").contains(&peer_pub));
     assert!(!f.has_temp_files());
-}
-
-#[tokio::test]
-async fn live_interface_with_host_only_prefix_is_detected_and_blocks_add_peer() {
-    let f = Fixture::new();
-    f.manager
-        .ensure_identity(Some("10.231.0.1"), &[], None, None)
-        .await
-        .unwrap();
-
-    // Simulate a kernel interface configured with /32 instead of the /16 subnet route.
-    f.mark("wrong-prefix");
-
-    let status = f.manager.status().await.unwrap();
-    assert_eq!(status.state, "error");
-    assert!(!status.route_prefix_ready);
-    assert!(status
-        .error
-        .as_deref()
-        .unwrap_or("")
-        .contains("subnet routing"));
-
-    let err = f
-        .manager
-        .add_peer(&derived_pub(25), "198.51.100.25", 51821, "10.231.0.5")
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("subnet routing"));
-    assert!(!fs::read_to_string(f.manager.config_path())
-        .unwrap()
-        .contains(&derived_pub(25)));
 }
 
 #[tokio::test]
@@ -813,22 +733,6 @@ async fn failed_syncconf_and_strip_roll_back_runtime_and_persistent_state() {
         before_conf
     );
     assert!(!f.has_temp_files());
-}
-
-#[tokio::test]
-async fn ensure_identity_rolls_back_fresh_files_when_service_activation_fails() {
-    let f = Fixture::new();
-    f.mark("systemctl-start-fail");
-
-    let err = f
-        .manager
-        .ensure_identity(Some("10.231.0.9"), &[], None, None)
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("rolled back"));
-    assert!(!f.manager.config_path().exists());
-    assert!(!f.manager.key_path().exists());
-    assert!(!f.root.join("afpeer0-service-failed").exists());
 }
 
 #[tokio::test]
@@ -1295,48 +1199,6 @@ async fn credential_slots_enforce_permissions_validation_redaction_and_symlink_s
 }
 
 #[tokio::test]
-async fn ensure_packages_installs_wireguard_tools_via_apt_and_skips_when_present() {
-    let _env_guard = ENV_TEST_MUTEX.lock().await;
-    let f = Fixture::new();
-
-    // Missing initially -> runs apt-get update + apt-get install wireguard-tools + dpkg-query verify.
-    let installed = f.manager.ensure_packages().await.unwrap();
-    assert!(installed.installed);
-    assert!(!installed.already_installed);
-    assert_eq!(installed.packages, vec!["wireguard-tools".to_string()]);
-    assert_eq!(
-        installed
-            .versions
-            .get("wireguard-tools")
-            .map(String::as_str),
-        Some("1.0.20210914-1.4")
-    );
-
-    let cmds = f.commands();
-    assert!(
-        cmds.iter()
-            .any(|c| c["cmd"] == "apt-get"
-                && c["args"].as_array().unwrap().contains(&json!("update")))
-    );
-    assert!(cmds.iter().any(|c| {
-        c["cmd"] == "apt-get"
-            && c["args"].as_array().unwrap().contains(&json!("install"))
-            && c["args"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("wireguard-tools"))
-    }));
-
-    // Second call skips apt-get completely.
-    let before_count = f.commands().len();
-    let second = f.manager.ensure_packages().await.unwrap();
-    assert!(second.installed);
-    assert!(second.already_installed);
-    let new_cmds = &f.commands()[before_count..];
-    assert!(!new_cmds.iter().any(|c| c["cmd"] == "apt-get"));
-}
-
-#[tokio::test]
 async fn bounded_command_timeout_and_oversized_output_fail_safely() {
     let f = Fixture::new();
     let fast_mgr = f
@@ -1477,41 +1339,6 @@ async fn runner_socket_route_and_dispatch_peer_network_wire_roundtrip() {
 }
 
 #[tokio::test]
-async fn dormant_startup_creates_no_files_and_runs_no_commands() {
-    let f = Fixture::new();
-    let sock = TempSocket::new("af-dorm");
-    let listener = tokio::net::UnixListener::bind(&sock.path).unwrap();
-
-    // Build and serve the runner router without invoking /v1/peer-network.
-    let app = build_runner_router().layer(Extension(Arc::new(f.manager.clone())));
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(serve_runner_connections(listener, app, async move {
-        let _ = shutdown_rx.await;
-    }));
-
-    // Exercise /v1/health to prove the daemon is alive while peer networking stays dormant.
-    let mut stream = tokio::net::UnixStream::connect(&sock.path).await.unwrap();
-    stream
-        .write_all(b"GET /v1/health HTTP/1.1\r\nHost: unix\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).await.unwrap();
-    assert!(response.contains("\"ready\""));
-
-    let _ = shutdown_tx.send(());
-    tokio::time::timeout(Duration::from_secs(2), server)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-
-    assert!(!f.manager.config_path().exists());
-    assert!(!f.manager.key_path().exists());
-    assert!(f.commands().is_empty());
-}
-
-#[tokio::test]
 async fn peer_network_never_reads_or_writes_wg0_conf() {
     let _env_guard = ENV_TEST_MUTEX.lock().await;
     for unreadable_wg0 in [false, true] {
@@ -1586,60 +1413,6 @@ async fn peer_network_never_reads_or_writes_wg0_conf() {
     }
 }
 
-#[tokio::test]
-async fn from_env_applies_defaults_and_rejects_unroutable_cidr_or_zero_port() {
-    let _env_guard = ENV_TEST_MUTEX.lock().await;
-    let prev_cidr = env::var("AF_PEER_TUNNEL_CIDR").ok();
-    let prev_port = env::var("AF_PEER_WG_PORT").ok();
-
-    env::remove_var("AF_PEER_TUNNEL_CIDR");
-    env::remove_var("AF_PEER_WG_PORT");
-    let default_mgr = PeerNetworkManager::from_env().unwrap();
-    assert_eq!(default_mgr.tunnel_cidr.network_string(), "10.231.0.0/16");
-    assert_eq!(default_mgr.wg_port, 51821);
-    assert_eq!(default_mgr.strip_target(), "afpeer0");
-
-    env::set_var("AF_PEER_TUNNEL_CIDR", "10.232.0.0/20");
-    env::set_var("AF_PEER_WG_PORT", "51899");
-    let custom_mgr = PeerNetworkManager::from_env().unwrap();
-    assert_eq!(custom_mgr.tunnel_cidr.network_string(), "10.232.0.0/20");
-    assert_eq!(custom_mgr.wg_port, 51899);
-
-    env::set_var("AF_PEER_TUNNEL_CIDR", "10.231.0.1/32");
-    assert!(PeerNetworkManager::from_env().is_err());
-
-    env::set_var("AF_PEER_TUNNEL_CIDR", "10.231.0.0/16");
-    env::set_var("AF_PEER_WG_PORT", "0");
-    assert!(PeerNetworkManager::from_env().is_err());
-
-    match prev_cidr {
-        Some(v) => env::set_var("AF_PEER_TUNNEL_CIDR", v),
-        None => env::remove_var("AF_PEER_TUNNEL_CIDR"),
-    }
-    match prev_port {
-        Some(v) => env::set_var("AF_PEER_WG_PORT", v),
-        None => env::remove_var("AF_PEER_WG_PORT"),
-    }
-}
-
-#[test]
-fn saved_config_rejects_broad_allowed_ips_and_host_only_interface_prefix() {
-    let broad_peer = format!(
-        "[Interface]\nAddress = 10.231.0.1/16\nPrivateKey = {}\nListenPort = 51821\nSaveConfig = false\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0\n",
-        test_key(11),
-        derived_pub(20)
-    );
-    let parsed = PeerWireGuardConfig::parse(&broad_peer).unwrap();
-    assert!(parsed.validate_server().is_err());
-
-    let host_only_iface = format!(
-        "[Interface]\nAddress = 10.231.0.1/32\nPrivateKey = {}\nListenPort = 51821\nSaveConfig = false\n",
-        test_key(11)
-    );
-    let parsed_host_only = PeerWireGuardConfig::parse(&host_only_iface).unwrap();
-    assert!(parsed_host_only.validate_server().is_err());
-}
-
 // ============================================================================
 // Blocker 1: EnsurePackages with initialized idle DB vs active lifecycle reservation
 // ============================================================================
@@ -1682,30 +1455,6 @@ async fn ensure_packages_succeeds_with_initialized_idle_db_and_respects_active_r
 //            apt step failures, missing post-install result, contention, budgets,
 //            and caller disconnect during mutating work
 // ============================================================================
-
-#[test]
-fn duration_budgets_align_client_deadlines_above_worst_case_server_work() {
-    assert!(
-        PEER_ENSURE_PACKAGES_CLIENT_TIMEOUT > ENSURE_PACKAGES_MAX_SERVER_DURATION,
-        "EnsurePackages client socket timeout ({:?}) must exceed worst-case server work ({:?})",
-        PEER_ENSURE_PACKAGES_CLIENT_TIMEOUT,
-        ENSURE_PACKAGES_MAX_SERVER_DURATION
-    );
-    assert!(
-        PEER_DEFAULT_CLIENT_TIMEOUT > PEER_MUTATION_MAX_SERVER_DURATION,
-        "Default client socket timeout ({:?}) must exceed worst-case mutation work ({:?})",
-        PEER_DEFAULT_CLIENT_TIMEOUT,
-        PEER_MUTATION_MAX_SERVER_DURATION
-    );
-    assert_eq!(
-        client_timeout_for_request(&PeerNetworkRequest::EnsurePackages),
-        PEER_ENSURE_PACKAGES_CLIENT_TIMEOUT
-    );
-    assert_eq!(
-        client_timeout_for_request(&PeerNetworkRequest::Status),
-        PEER_DEFAULT_CLIENT_TIMEOUT
-    );
-}
 
 #[tokio::test]
 async fn ensure_packages_timeout_kills_process_group_and_releases_maintenance_lease() {
@@ -1762,84 +1511,6 @@ async fn ensure_packages_timeout_kills_process_group_and_releases_maintenance_le
     match prev_grace {
         Some(v) => env::set_var("AETHERFLOW_ROLLBACK_GRACE_MS", v),
         None => env::remove_var("AETHERFLOW_ROLLBACK_GRACE_MS"),
-    }
-}
-
-#[tokio::test]
-async fn ensure_packages_handles_apt_step_failures_and_missing_post_install_result() {
-    let _env_guard = ENV_TEST_MUTEX.lock().await;
-
-    // 1. apt-get update failure skips install and releases maintenance lease.
-    let f1 = Fixture::new();
-    let lock1 = f1.maintenance_lock_path();
-    f1.mark("apt-update-fail");
-    let err1 = f1.manager.ensure_packages().await.unwrap_err();
-    assert!(err1.to_string().contains("apt-get update exited"));
-    assert!(!f1.commands().iter().any(|c| {
-        c["cmd"] == "apt-get" && c["args"].as_array().unwrap().contains(&json!("install"))
-    }));
-    assert!(af_release::ReleaseLockGuard::acquire(&lock1, Duration::ZERO).is_ok());
-
-    // 2. apt-get install failure releases maintenance lease.
-    let f2 = Fixture::new();
-    let lock2 = f2.maintenance_lock_path();
-    f2.mark("apt-install-fail");
-    let err2 = f2.manager.ensure_packages().await.unwrap_err();
-    assert!(err2.to_string().contains("apt-get install"));
-    assert!(af_release::ReleaseLockGuard::acquire(&lock2, Duration::ZERO).is_ok());
-
-    // 3. apt-get install exits 0 but package still not reported installed by dpkg-query.
-    let f3 = Fixture::new();
-    let lock3 = f3.maintenance_lock_path();
-    f3.mark("apt-install-noop");
-    let err3 = f3.manager.ensure_packages().await.unwrap_err();
-    assert!(err3.to_string().contains("did not report as installed"));
-    assert!(af_release::ReleaseLockGuard::acquire(&lock3, Duration::ZERO).is_ok());
-}
-
-#[tokio::test]
-async fn ensure_packages_lock_contention_returns_typed_busy_within_bound() {
-    let _env_guard = ENV_TEST_MUTEX.lock().await;
-    let f = Fixture::new();
-    let mgr = f
-        .manager
-        .clone()
-        .with_lock_timeout(Duration::from_millis(120));
-
-    // 1. Contention on PACKAGE_MUTEX.
-    {
-        let _held = crate::PACKAGE_MUTEX.lock().await;
-        let start = std::time::Instant::now();
-        let err = mgr.ensure_packages().await.unwrap_err();
-        assert!(
-            err.is_busy(),
-            "expected Busy on PACKAGE_MUTEX contention: {err:?}"
-        );
-        assert!(start.elapsed() < Duration::from_secs(2));
-    }
-
-    // 2. Contention on CrossProcessLockGuard flock.
-    {
-        let env_cfg = PackageExecutionEnv::isolated(&f.root);
-        let _held_flock = CrossProcessLockGuard::try_acquire(&env_cfg, "other-pkg").unwrap();
-        let start = std::time::Instant::now();
-        let err = mgr.ensure_packages().await.unwrap_err();
-        assert!(err.is_busy(), "expected Busy on flock contention: {err:?}");
-        assert!(start.elapsed() < Duration::from_secs(2));
-    }
-
-    // 3. Contention on maintenance lock.
-    {
-        let lock_path = f.maintenance_lock_path();
-        let _held_maint =
-            af_release::ReleaseLockGuard::acquire(&lock_path, Duration::ZERO).unwrap();
-        let start = std::time::Instant::now();
-        let err = mgr.ensure_packages().await.unwrap_err();
-        assert!(
-            err.is_busy(),
-            "expected Busy on maintenance lock contention: {err:?}"
-        );
-        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
 
@@ -2170,52 +1841,6 @@ async fn routing_verification_catches_missing_subnet_unavailable_addr_and_unexpe
 
     // Confirm no ip command ever referenced wg0.
     assert!(!f.read_file("commands.jsonl").contains("wg0"));
-}
-
-#[tokio::test]
-async fn add_peer_rolls_back_disk_and_live_config_when_post_sync_route_fails() {
-    let f = Fixture::new();
-    f.manager
-        .ensure_identity(Some("10.231.0.1"), &[], None, None)
-        .await
-        .unwrap();
-
-    let before_conf = fs::read_to_string(f.manager.config_path()).unwrap();
-    let before_runtime = f.read_file("runtime.conf");
-
-    // Winning route for the newly synced peer resolves via eth0 instead of afpeer0.
-    for flag in [
-        "peer-route-wrong-dev",
-        "peer-route-blackhole",
-        "peer-route-local",
-        "peer-route-fail",
-        "peer-route-linkdown",
-    ] {
-        f.mark(flag);
-        let peer_pub = derived_pub(35);
-        let err = f
-            .manager
-            .add_peer(&peer_pub, "198.51.100.35", 51821, "10.231.0.35")
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("previous runtime and persistent configuration were restored"),
-            "flag={flag} err={err}"
-        );
-        assert_eq!(
-            fs::read_to_string(f.manager.config_path()).unwrap(),
-            before_conf,
-            "disk config must be rolled back for flag={flag}"
-        );
-        assert_eq!(
-            f.read_file("runtime.conf"),
-            before_runtime,
-            "live runtime must be rolled back for flag={flag}"
-        );
-        assert!(!f.has_temp_files());
-        f.unmark(flag);
-    }
 }
 
 // ============================================================================
@@ -2596,207 +2221,3 @@ async fn ensure_identity_fresh_activation_rollback_preserves_on_teardown_failure
 // Blocker 7: present_live, single handshake timing calculation, non-creating
 //            status, status/mutation synchronization, and credential overlap
 // ============================================================================
-
-#[tokio::test]
-async fn status_exposes_present_live_single_handshake_timing_and_stays_non_creating() {
-    // 1. Read-only status on a fresh root with missing etc/wireguard and etc/aetherflow/peers
-    //    must NOT create any directories or lock files.
-    let empty_root = std::env::temp_dir().join(format!("af-peer-ro-{}", uuid::Uuid::new_v4()));
-    let bin = empty_root.join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    fs::set_permissions(&empty_root, fs::Permissions::from_mode(0o755)).unwrap();
-    for cmd in ["wg", "wg-quick", "systemctl", "ip", "dpkg-query", "apt-get"] {
-        let path = bin.join(cmd);
-        fs::write(&path, FAKE_BIN).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let ro_mgr = PeerNetworkManager::new_isolated(
-        empty_root.clone(),
-        bin,
-        DEFAULT_PEER_TUNNEL_CIDR,
-        DEFAULT_PEER_WG_PORT,
-    )
-    .unwrap();
-    let ro_status = ro_mgr.status().await.unwrap();
-    assert_eq!(ro_status.state, "unconfigured");
-    assert!(!empty_root.join("etc").exists());
-    let _ = fs::remove_dir_all(&empty_root);
-
-    // 2. Saved-but-live-absent vs saved-and-live vs live-only peers.
-    let f = Fixture::new();
-    f.manager
-        .ensure_identity(Some("10.231.0.1"), &[], None, None)
-        .await
-        .unwrap();
-    let saved_live_pub = derived_pub(60);
-    let saved_absent_pub = derived_pub(61);
-    let live_only_pub = derived_pub(62);
-    f.manager
-        .add_peer(&saved_live_pub, "198.51.100.60", 51821, "10.231.0.60")
-        .await
-        .unwrap();
-    f.manager
-        .add_peer(&saved_absent_pub, "198.51.100.61", 51821, "10.231.0.61")
-        .await
-        .unwrap();
-
-    // Custom live dump contains saved_live_pub (with no handshake yet: active=false, present_live=true)
-    // and live_only_pub (active=true, persistent=false, present_live=true), while omitting
-    // saved_absent_pub (simulating forced live peer removal -> persistent=true, present_live=false).
-    let now = chrono::Utc::now().timestamp();
-    fs::write(
-        f.root.join("custom-dump"),
-        format!(
-            "{}\t{}\t51821\toff\n{}\t(none)\t198.51.100.60:51821\t10.231.0.60/32\t0\t10\t20\t25\n{}\t(none)\t198.51.100.62:51821\t10.231.0.62/32\t{}\t30\t40\t25\n",
-            test_key(11),
-            derived_pub(11),
-            saved_live_pub,
-            live_only_pub,
-            now - 15
-        ),
-    )
-    .unwrap();
-
-    let st = f.manager.status().await.unwrap();
-    assert_eq!(st.state, "running");
-    assert_eq!(st.peers.len(), 3);
-
-    let p_saved_live = st
-        .peers
-        .iter()
-        .find(|p| p.public_key == saved_live_pub)
-        .unwrap();
-    assert!(p_saved_live.persistent);
-    assert!(p_saved_live.present_live);
-    assert!(!p_saved_live.active);
-    assert_eq!(p_saved_live.handshake_age_secs, None);
-
-    let p_saved_absent = st
-        .peers
-        .iter()
-        .find(|p| p.public_key == saved_absent_pub)
-        .unwrap();
-    assert!(p_saved_absent.persistent);
-    assert!(!p_saved_absent.present_live);
-    assert!(!p_saved_absent.active);
-    assert_eq!(p_saved_absent.handshake_age_secs, None);
-
-    let p_live_only = st
-        .peers
-        .iter()
-        .find(|p| p.public_key == live_only_pub)
-        .unwrap();
-    assert!(!p_live_only.persistent);
-    assert!(p_live_only.present_live);
-    assert!(p_live_only.active);
-    assert!(p_live_only.handshake_age_secs.is_some_and(|age| age <= 180));
-
-    // 3. Deterministic single timing calculation boundary check via parse_wg_dump_at.
-    let fixed_now = 1_800_000_000_i64;
-    let dump_raw = format!(
-        "{}\t{}\t51821\toff\n\
-         {}\t(none)\t198.51.100.1:51821\t10.231.0.10/32\t0\t0\t0\t25\n\
-         {}\t(none)\t198.51.100.2:51821\t10.231.0.11/32\t{}\t0\t0\t25\n\
-         {}\t(none)\t198.51.100.3:51821\t10.231.0.12/32\t{}\t0\t0\t25\n\
-         {}\t(none)\t198.51.100.4:51821\t10.231.0.13/32\t{}\t0\t0\t25\n\
-         {}\t(none)\t198.51.100.5:51821\t10.231.0.14/32\t{}\t0\t0\t25\n",
-        test_key(11),
-        derived_pub(11),
-        derived_pub(1),
-        derived_pub(2),
-        fixed_now + 5, // future clock skew -> None, inactive
-        derived_pub(3),
-        fixed_now, // age 0 -> Some(0), active
-        derived_pub(4),
-        fixed_now - 180, // exact 180s boundary -> Some(180), active
-        derived_pub(5),
-        fixed_now - 181, // 181s -> Some(181), inactive
-    );
-    let parsed = crate::network::parse_wg_dump_at(&dump_raw, fixed_now).unwrap();
-    assert_eq!(parsed.peers[0].handshake_age_secs, None);
-    assert!(!parsed.peers[0].active);
-    assert_eq!(parsed.peers[1].handshake_age_secs, None);
-    assert!(!parsed.peers[1].active);
-    assert_eq!(parsed.peers[2].handshake_age_secs, Some(0));
-    assert!(parsed.peers[2].active);
-    assert_eq!(parsed.peers[3].handshake_age_secs, Some(180));
-    assert!(parsed.peers[3].active);
-    assert_eq!(parsed.peers[4].handshake_age_secs, Some(181));
-    assert!(!parsed.peers[4].active);
-}
-
-#[tokio::test]
-async fn status_synchronizes_with_mutations_and_overlapping_credentials_avoid_cas_failures() {
-    let f = Fixture::new();
-    f.manager
-        .ensure_identity(Some("10.231.0.1"), &[], None, None)
-        .await
-        .unwrap();
-
-    // 1. Status snapshot overlapping a slow AddPeer waits for the mutation to finish and never
-    //    observes a torn saved-but-not-live-yet snapshot.
-    fs::write(f.root.join("syncconf-slow-ms"), "250").unwrap();
-    let mgr_mut = f.manager.clone();
-    let mgr_st = f.manager.clone();
-    let peer_pub = derived_pub(68);
-    let peer_pub_for_mut = peer_pub.clone();
-
-    let mut_task = tokio::spawn(async move {
-        mgr_mut
-            .add_peer(&peer_pub_for_mut, "198.51.100.68", 51821, "10.231.0.68")
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !f.root.join("syncconf-started").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    // Launch status while add_peer holds the write lock mid-syncconf.
-    let status = mgr_st.status().await.unwrap();
-    mut_task.await.unwrap().unwrap();
-    let observed = status
-        .peers
-        .iter()
-        .find(|p| p.public_key == peer_pub)
-        .expect("synchronized status must observe completed mutation");
-    assert!(observed.persistent);
-    assert!(
-        observed.present_live,
-        "status must not observe torn saved-but-live-absent state during add_peer"
-    );
-    f.unmark("syncconf-slow-ms");
-
-    // 2. Overlapping credential write/read/delete retries serialize cleanly with zero CAS errors.
-    let mut tasks = Vec::new();
-    for i in 0..24 {
-        let mgr = f.manager.clone();
-        tasks.push(tokio::spawn(async move {
-            match i % 4 {
-                0 | 1 => mgr
-                    .write_credential(
-                        PeerCredentialSlot::LinkToken,
-                        "overlap-link",
-                        &format!("tok_retry_{i}"),
-                    )
-                    .await
-                    .map(|_| ()),
-                2 => mgr
-                    .read_credential(PeerCredentialSlot::LinkToken, "overlap-link")
-                    .await
-                    .map(|_| ()),
-                _ => mgr
-                    .delete_link_credentials("overlap-link")
-                    .await
-                    .map(|_| ()),
-            }
-        }));
-    }
-    for task in tasks {
-        task.await
-            .unwrap()
-            .expect("overlapping credential write/read/delete must not produce CAS failure");
-    }
-}

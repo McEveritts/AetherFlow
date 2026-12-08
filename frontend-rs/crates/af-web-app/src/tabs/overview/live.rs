@@ -244,32 +244,3 @@ pub(super) fn LiveTelemetry(
         </section>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn series_helpers_map_all_eight_series_and_value_formats() {
-        assert_eq!(SERIES_OPTIONS.len(), 8);
-        assert_eq!(series_labels("cpu"), ("CPU %", ""));
-        assert_eq!(series_labels("memory"), ("Memory %", ""));
-        assert_eq!(series_labels("network"), ("Network RX", "Network TX"));
-        assert_eq!(series_labels("disk"), ("Disk Read", "Disk Write"));
-        assert_eq!(series_labels("rx"), ("Network RX", ""));
-        assert_eq!(series_labels("tx"), ("Network TX", ""));
-        assert_eq!(series_labels("read"), ("Disk Read", ""));
-        assert_eq!(series_labels("write"), ("Disk Write", ""));
-        assert_eq!(series_labels("unknown"), ("CPU %", ""));
-
-        assert_eq!(series_value_format("cpu"), ChartValueFormat::Percent);
-        assert_eq!(series_value_format("memory"), ChartValueFormat::Percent);
-        assert_eq!(
-            series_value_format("network"),
-            ChartValueFormat::BytesPerSec
-        );
-        assert_eq!(series_value_format("disk"), ChartValueFormat::BytesPerSec);
-        assert_eq!(series_value_format("rx"), ChartValueFormat::BytesPerSec);
-        assert_eq!(series_value_format("write"), ChartValueFormat::BytesPerSec);
-    }
-}

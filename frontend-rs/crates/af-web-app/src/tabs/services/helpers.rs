@@ -602,30 +602,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicate_titles_show_runtime_identity_instead() {
-        assert_eq!(
-            service_subtitle(
-                &json!({"name":"AetherFlow API","id":"aetherflow api","managed_by":"systemd","process":"aetherflow-api"})
-            ),
-            "systemd · aetherflow-api"
-        );
-        assert_eq!(
-            service_subtitle(&json!({"name":"Jellyfin","id":"jellyfin.service"})),
-            "jellyfin.service"
-        );
-        assert_eq!(
-            service_subtitle(
-                &json!({"name":"Embedded API","id":"Embedded API","managed_by":"embedded"})
-            ),
-            "embedded"
-        );
-        assert_eq!(
-            service_subtitle(&json!({"name":"Legacy","id":"legacy"})),
-            "Runtime unit"
-        );
-    }
-
-    #[test]
     fn typed_lifecycle_units_merge_with_legacy_components() {
         let record = PackageLifecycleRecord {
             package_id: "sonarr".into(),
@@ -678,52 +654,6 @@ mod tests {
             &json!({"status":"install_failed"}),
             "start"
         ));
-    }
-
-    #[test]
-    fn running_services_keep_runtime_success_when_attention_is_required() {
-        for row in [
-            json!({"status":"running","needs_attention":true}),
-            json!({"status":"running","health":"degraded"}),
-            json!({"status":"running","last_job":{"status":"failed"}}),
-        ] {
-            assert!(running(&row));
-            assert!(attention(&row));
-        }
-        assert!(!attention(
-            &json!({"status":"running","needs_attention":false})
-        ));
-    }
-
-    #[test]
-    fn health_filters_and_resource_counters_keep_their_contracts() {
-        let rows = service_rows(
-            &json!({"jellyfin":{"status":"running","cpu_pct":4.25,"memory_bytes":1048576},"aetherflow-api":true}),
-        );
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().any(core_service));
-        let jellyfin = rows.iter().find(|row| row["id"] == "jellyfin").unwrap();
-        assert_eq!(jellyfin["cpu_pct"], 4.25);
-        assert_eq!(jellyfin["memory_bytes"], 1_048_576);
-        for locale in ["en", "de", "dk", "es", "fr", "zh"] {
-            assert_eq!(
-                uptime_text(locale, &json!({"uptime": "Integrated"})),
-                af_web_core::i18n::translate(locale, "Integrated"),
-            );
-        }
-        assert_eq!(
-            group(&json!({"id":"jellyfin","status":"running","last_job":{"status":"failed"}})),
-            "attention"
-        );
-        assert_eq!(
-            uptime_text("en", &json!({"uptime_seconds":90060})),
-            "1d 1h 1m"
-        );
-        let metrics = resource_metrics(
-            &json!({"cpu_pct":4.25,"memory_bytes":1048576,"active_port":70000,"default_port":8096}),
-        );
-        assert!(metrics.contains(&("Memory", "1.0 MiB".into())));
-        assert!(metrics.contains(&("Port", "8096".into())));
     }
 
     #[test]

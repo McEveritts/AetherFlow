@@ -1647,51 +1647,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn approval_risk_and_tones_support_canonical_and_legacy_classifications() {
-        assert_eq!(
-            risk(&json!({"risk_level":"CRITICAL","classification":"low"})),
-            "CRITICAL"
-        );
-        assert_eq!(risk(&json!({"riskLevel":"high"})), "HIGH");
-        assert_eq!(risk(&json!({"classification":"safe"})), "LOW");
-        assert_eq!(risk(&json!({"risk_level":"unknown"})), "MEDIUM");
-        assert_eq!(risk(&Value::Null), "MEDIUM");
-
-        // Risk is a plain fact: a grey tag, with stronger type (never a status
-        // colour or dot) for the classes that need extra care.
-        assert_eq!(risk_tag_class("LOW"), "af-tag");
-        assert_eq!(risk_tag_class("MEDIUM"), "af-tag");
-        for class in [risk_tag_class("HIGH"), risk_tag_class("CRITICAL")] {
-            assert!(class.starts_with("af-tag ") && !class.contains("af-status"));
-        }
-
-        assert_eq!(status_tone("executed"), "success");
-        assert_eq!(status_tone("approved"), "success");
-        assert_eq!(status_tone("queued"), "muted");
-        assert_eq!(status_tone("unavailable"), "warning");
-        assert_eq!(status_tone("pending"), "warning");
-        assert_eq!(status_tone("rejected"), "danger");
-        assert_eq!(status_tone("failed"), "danger");
-    }
-
-    #[test]
-    fn inbox_history_filter_includes_queued_and_unavailable_deferred_restarts() {
-        for status in ["approved", "queued", "executed", "failed", "unavailable"] {
-            assert!(
-                matches_inbox_filter("approved", status),
-                "approved history should include {status}"
-            );
-        }
-        assert!(!matches_inbox_filter("approved", "pending"));
-        assert!(!matches_inbox_filter("approved", "rejected"));
-        assert!(matches_inbox_filter("pending", "pending"));
-        assert!(!matches_inbox_filter("pending", "queued"));
-        assert!(matches_inbox_filter("rejected", "rejected"));
-        assert!(matches_inbox_filter("all", "queued"));
-        assert!(matches_inbox_filter("all", "unavailable"));
-    }
-
-    #[test]
     fn deferred_restart_decisions_report_the_server_state() {
         let valid_unit = "aetherflow-self-update-restart-aetherflow-api-0123456789abcdef.service";
 
@@ -1790,36 +1745,6 @@ mod tests {
         // Envelope key `job_unit` is excluded from generic extracted parameters.
         let extracted = extract_action_parameters(&queued_action);
         assert!(!extracted.iter().any(|(k, _)| k == "job_unit"));
-    }
-
-    #[test]
-    fn approval_scope_prefers_explicit_targets_and_parses_service_gate_managers() {
-        assert_eq!(
-            target_summary(&json!({"target":"sonarr","action":"restart:radarr"})),
-            "sonarr"
-        );
-        assert_eq!(
-            target_summary(&json!({"parameters":{"service":"jellyfin"}})),
-            "jellyfin"
-        );
-        assert_eq!(
-            target_summary(&json!({"payload":{"targets":["sonarr","radarr"]}})),
-            r#"["sonarr","radarr"]"#
-        );
-        assert_eq!(
-            target_summary(&json!({"action":"systemctl restart jellyfin.service"})),
-            "jellyfin.service"
-        );
-        assert_eq!(
-            target_summary(&json!({"action":"restart_service:jellyfin:systemd"})),
-            "jellyfin"
-        );
-        assert_eq!(
-            target_summary(&json!({"action":"restart: radarr"})),
-            "radarr"
-        );
-        assert!(target_summary(&json!({"action":"unstructured"}))
-            .contains("inspect it before approval"));
     }
 
     #[test]

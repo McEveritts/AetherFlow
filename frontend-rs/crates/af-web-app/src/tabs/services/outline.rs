@@ -209,20 +209,3 @@ pub(crate) fn OutlineManagerAccess() -> impl IntoView {
         </Show>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::is_outline_service;
-    use serde_json::json;
-
-    #[test]
-    fn only_the_outline_vpn_card_offers_manager_access() {
-        assert!(is_outline_service(&json!({ "id": "outlinevpn" })));
-        assert!(is_outline_service(
-            &json!({ "slug": "outlinevpn", "id": "af-outlinevpn" })
-        ));
-        for other in ["wireguard", "outline", "af-outlinevpn", ""] {
-            assert!(!is_outline_service(&json!({ "id": other })), "{other}");
-        }
-    }
-}

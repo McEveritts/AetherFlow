@@ -33,7 +33,7 @@ use host_validation::is_host_trusted;
 #[cfg(test)]
 use proxy_helpers::{
     canonical_forwarded_headers, is_private_or_loopback_ip, is_unauth_local_lan_ip,
-    librespeed_tls_client, unauth_local_lan_enabled,
+    unauth_local_lan_enabled,
 };
 #[cfg(test)]
-use rate_limit::{is_rate_limit_disabled_for_env, SlidingWindowLimiter, RATE_LIMIT_KEY_CAPACITY};
+use rate_limit::is_rate_limit_disabled_for_env;

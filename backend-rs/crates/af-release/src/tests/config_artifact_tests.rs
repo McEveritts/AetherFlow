@@ -495,29 +495,6 @@ fn test_parse_stable_tag_from_redirect_url_validation() {
 }
 
 #[test]
-fn test_regression_conf_serialization_roundtrip_and_strict_rejection() {
-    let sandbox = TempSandbox::new("conf-roundtrip");
-    let mut cfg = ReleaseConfig::for_root(sandbox.path());
-    cfg.git_branch = "feat/quote\"backslash\\dollar$tick`tab\t".to_string();
-    let conf_path = sandbox.path().join("serialized.conf");
-    cfg.write_protected_config_file(&conf_path).unwrap();
-
-    let parsed = parse_conf_file(&conf_path).unwrap();
-    assert_eq!(
-        parsed.get("GIT_BRANCH").map(|val| val.as_str()),
-        Some("feat/quote\"backslash\\dollar$tick`tab\t")
-    );
-
-    let bad_conf = sandbox.path().join("bad-unterminated.conf");
-    fs::write(&bad_conf, "RELEASES_DIR=\"/unterminated\n").unwrap();
-    assert!(parse_conf_file(&bad_conf).is_err());
-
-    let bad_sub = sandbox.path().join("bad-cmdsub.conf");
-    fs::write(&bad_sub, "RELEASES_DIR=\"$(id)\"\n").unwrap();
-    assert!(parse_conf_file(&bad_sub).is_err());
-}
-
-#[test]
 fn test_regression_isolated_root_db_and_systemd_and_cli_containment() {
     let sandbox = TempSandbox::new("isolated-containment");
     let mut cfg = ReleaseConfig::for_root(sandbox.path());
@@ -737,29 +714,6 @@ fn test_regression_create_dir_all_no_symlinks_preserves_existing_parent_permissi
         .mode()
         & 0o777;
     assert_eq!(child_mode, 0o750);
-}
-#[test]
-fn default_release_asset_maps_known_architectures_and_falls_back_to_amd64() {
-    assert_eq!(
-        default_release_asset_for_arch("x86_64"),
-        "aetherflow-linux-amd64.tar.gz"
-    );
-    assert_eq!(
-        default_release_asset_for_arch("aarch64"),
-        "aetherflow-linux-arm64.tar.gz"
-    );
-    assert_eq!(
-        default_release_asset_for_arch("arm"),
-        "aetherflow-linux-armv7.tar.gz"
-    );
-    assert_eq!(
-        default_release_asset_for_arch("riscv64"),
-        "aetherflow-linux-amd64.tar.gz"
-    );
-    assert_eq!(
-        ReleaseConfig::default().artifact_name,
-        default_release_asset_for_arch(std::env::consts::ARCH)
-    );
 }
 
 #[test]

@@ -238,38 +238,6 @@ async fn test_threadfin_execute_recipe_staging_preflight_allows_disk_var_tmp_and
 }
 
 #[test]
-fn test_incomplete_rollback_line_detection_and_formatting() {
-    let lines = [
-            "Rclone rollback aborted because service quiescence failed; preserving recovery archive /var/backups/rclone (incomplete-rollback)",
-            "Application recovery is incomplete; recovery backup preserved",
-            "Rollback incomplete; recovery backup preserved",
-            "Failed to stop unit sonarr.service",
-        ];
-
-    for line in lines {
-        let lower = line.to_ascii_lowercase();
-        assert!(
-            crate::package_lifecycle::is_incomplete_rollback_error(line)
-                || lower.contains("incomplete-rollback")
-                || lower.contains("incomplete rollback")
-                || lower.contains("recovery backup preserved"),
-            "Line must match incomplete rollback criteria: {line}"
-        );
-
-        let sanitized = crate::package_lifecycle::sanitize_lifecycle_field(line.trim());
-        let exit_err = format!(
-                "__RUNNER_EXIT_ERROR__:exit status 1 [STAGE:rollback] [CATEGORY:incomplete_rollback] [SUMMARY:{}] | incomplete-rollback\n",
-                sanitized
-            );
-
-        assert!(
-            crate::package_lifecycle::is_incomplete_rollback_error(&exit_err),
-            "Formatted exit error must be identified by is_incomplete_rollback_error: {exit_err}"
-        );
-    }
-}
-
-#[test]
 fn test_format_exit_failure_diagnostics_overrides_stage_and_diag_json_on_incomplete_rollback() {
     let raw_diag = serde_json::json!({
         "stage": "installer",

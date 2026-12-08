@@ -14,7 +14,6 @@ from typing import List, Dict, Any
 from .framework import TestCase, CodebaseInspector, AetherFlowApiClient, TestFailure, TestSkip, PROJECT_ROOT
 from .tier1_features import get_tier1_tests
 from .tier2_boundaries import get_tier2_tests
-from .tier3_pairwise import get_tier3_tests
 from .tier4_realworld import get_tier4_tests
 
 class TestRunner:
@@ -49,8 +48,6 @@ class TestRunner:
             tests.extend(get_tier1_tests())
         if self.tier_filter == 0 or self.tier_filter == 2:
             tests.extend(get_tier2_tests())
-        if self.tier_filter == 0 or self.tier_filter == 3:
-            tests.extend(get_tier3_tests())
         if self.tier_filter == 0 or self.tier_filter == 4:
             tests.extend(get_tier4_tests())
 

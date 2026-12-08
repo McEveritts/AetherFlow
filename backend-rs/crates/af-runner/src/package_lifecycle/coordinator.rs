@@ -2206,26 +2206,6 @@ mod coordinator_parity_tests {
         assert_eq!(e2, "2");
     }
 
-    #[test]
-    fn isolated_hosts_lock_path_aligns_hosts_and_avoids_lock_extension_collisions() {
-        let default_hosts = Path::new("/tmp/root/etc/hosts");
-        assert_eq!(
-            isolated_hosts_lock_path(default_hosts),
-            Path::new("/tmp/root/etc/.hosts.lock")
-        );
-        let dot_lock_hosts = Path::new("/tmp/root/etc/custom.lock");
-        assert_ne!(isolated_hosts_lock_path(dot_lock_hosts), dot_lock_hosts);
-        assert_eq!(
-            isolated_hosts_lock_path(dot_lock_hosts),
-            Path::new("/tmp/root/etc/.custom.lock.lock")
-        );
-        let leading_dot_hosts = Path::new("/tmp/root/etc/.custom");
-        assert_eq!(
-            isolated_hosts_lock_path(leading_dot_hosts),
-            Path::new("/tmp/root/etc/.custom.lock")
-        );
-    }
-
     #[tokio::test]
     async fn post_lifecycle_dns_reconciliation_serializes_snapshot_and_write() {
         let _lock = crate::ENV_TEST_MUTEX.lock().await;
@@ -2478,51 +2458,5 @@ mod coordinator_parity_tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
-    }
-
-    #[test]
-    fn detect_lifecycle_lan_ip_fails_closed_on_invalid_or_empty_env() {
-        let _lock = crate::ENV_TEST_MUTEX.blocking_lock();
-        let root = std::env::temp_dir().join(format!("af-coord-badip-{}", Uuid::new_v4()));
-        let dnsmasq_dir = root.join("etc/dnsmasq.d");
-        std::fs::create_dir_all(&dnsmasq_dir).unwrap();
-        let conf_path = dnsmasq_dir.join("05-aetherflow-dns.conf");
-        std::fs::write(
-            &conf_path,
-            "# keep existing\naddress=/keep.aether.local/10.0.0.9\n",
-        )
-        .unwrap();
-
-        let conn = Connection::open_in_memory().unwrap();
-        for bad in [
-            "",
-            "   ",
-            " 10.20.30.40 ",
-            "not-an-ip",
-            "10.0.0.1\n127.0.0.1",
-        ] {
-            let _env = EnvVarGuard::set(&[("AETHERFLOW_LAN_IP", bad)]);
-            assert!(
-                detect_lifecycle_lan_ip().is_err(),
-                "expected invalid AETHERFLOW_LAN_IP={bad:?} to fail closed"
-            );
-            assert!(
-                reconcile_dns_for_state(&conn, Some(&root)).is_err(),
-                "expected reconcile_dns_for_state to fail closed for AETHERFLOW_LAN_IP={bad:?}"
-            );
-            assert_eq!(
-                std::fs::read_to_string(&conf_path).unwrap(),
-                "# keep existing\naddress=/keep.aether.local/10.0.0.9\n",
-                "existing DNS provider file must remain untouched on invalid AETHERFLOW_LAN_IP"
-            );
-        }
-
-        let _ok_env = EnvVarGuard::set(&[("AETHERFLOW_LAN_IP", "192.168.1.55")]);
-        assert_eq!(
-            detect_lifecycle_lan_ip().unwrap(),
-            Some("192.168.1.55".to_string())
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

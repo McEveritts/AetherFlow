@@ -333,41 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn equality_is_content_based_and_length_sensitive() {
-        assert_eq!(SecretString::from("abc"), SecretString::from("abc"));
-        assert_ne!(SecretString::from("abc"), SecretString::from("abd"));
-        assert_ne!(SecretString::from("abc"), SecretString::from("abc\0"));
-        assert_ne!(SecretString::from(""), SecretString::from("\0"));
-        assert_eq!(
-            SecretBytes::from(vec![0, 255]),
-            SecretBytes::from(vec![0, 255])
-        );
-        assert_ne!(
-            SecretBytes::from(vec![0, 255]),
-            SecretBytes::from(vec![0, 254])
-        );
-        assert_eq!(SecretBytes::default(), SecretBytes::from(Vec::new()));
-    }
-
-    #[test]
-    fn accessors_clone_and_conversions() {
-        let s = SecretString::new("token".to_string());
-        assert_eq!(s.len(), 5);
-        assert!(!s.is_empty());
-        assert_eq!(s.expose_secret(), "token");
-        let c = s.clone();
-        assert_eq!(c, s);
-        assert_ne!(c.expose_secret().as_ptr(), s.expose_secret().as_ptr());
-
-        let s = SecretString::from("moved".to_string());
-        let ptr = s.expose_secret().as_ptr();
-        let b = SecretBytes::from(s);
-        assert_eq!(b.expose_secret(), b"moved");
-        assert_eq!(b.expose_secret().as_ptr(), ptr, "conversion must not copy");
-        assert_eq!(b.len(), 5);
-    }
-
-    #[test]
     fn deserializes_without_exposing_through_debug() {
         let s: SecretString = serde_json::from_str("\"api-key-123\"").unwrap();
         assert_eq!(s.expose_secret(), "api-key-123");

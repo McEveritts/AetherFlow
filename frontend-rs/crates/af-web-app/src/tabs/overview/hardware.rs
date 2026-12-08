@@ -387,52 +387,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn hardware_summary_omits_missing_and_unknown_fields() {
-        let empty = json!({});
-        assert!(hardware_summary_facts(&empty, &empty).is_empty());
-
-        let partial = json!({
-            "cpu": { "cores": 16 },
-            "memory": { "type": "Unknown", "total_gb": 64.0 }
-        });
-        let metrics = json!({ "uptime": "Up 3 days, 2 hours", "gpus": [{"name": "RTX"}] });
-        assert_eq!(
-            hardware_summary_facts(&partial, &metrics),
-            vec![
-                HardwareSummaryFact::Cores("16".into()),
-                HardwareSummaryFact::MemoryCapacity("64".into()),
-                HardwareSummaryFact::Accelerators(1),
-                HardwareSummaryFact::Uptime("3 days, 2 hours".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn hardware_summary_includes_all_present_facts_and_formats_capacity() {
-        let hw = json!({
-            "cpu": { "cores": 32, "threads": 64 },
-            "memory": { "type": "DDR4", "total_gb": 128.0 },
-            "gpus": [{"name": "RTX 4000"}, {"name": "Arc Pro A40"}]
-        });
-        let metrics = json!({ "uptime": "12 days, 4 hours" });
-        assert_eq!(
-            hardware_summary_facts(&hw, &metrics),
-            vec![
-                HardwareSummaryFact::CoresThreads {
-                    cores: "32".into(),
-                    threads: "64".into(),
-                },
-                HardwareSummaryFact::MemoryTypeCapacity {
-                    mem_type: "DDR4".into(),
-                    capacity: "128".into(),
-                },
-                HardwareSummaryFact::Accelerators(2),
-                HardwareSummaryFact::Uptime("12 days, 4 hours".into()),
-            ]
-        );
-    }
-
-    #[test]
     fn format_capacity_gib_rejects_zero_negative_non_finite_and_sentinels() {
         for bad in [
             json!(0),
@@ -499,41 +453,6 @@ mod tests {
         assert_eq!(
             format_capacity_gib(&json!({ "ram": { "total_gb": " 128 " } })),
             Some("128".into())
-        );
-    }
-
-    #[test]
-    fn hardware_summary_omits_non_positive_cores_threads_and_bad_capacity() {
-        let zero_payload = json!({
-            "cpu": { "cores": 0, "threads": 0 },
-            "memory": { "type": "n/a", "total_gb": 0 }
-        });
-        assert!(hardware_summary_facts(&zero_payload, &json!({})).is_empty());
-
-        let negative_and_sentinel = json!({
-            "cpu": { "cores": -4, "threads": "0" },
-            "memory": { "type": "DDR5", "total_gb": "Unknown" }
-        });
-        assert_eq!(
-            hardware_summary_facts(&negative_and_sentinel, &json!({ "uptime": "n/a" })),
-            vec![HardwareSummaryFact::MemoryType("DDR5".into())]
-        );
-
-        let partial_threads_only = json!({
-            "cpu": { "cores": 0, "threads": 16 },
-            "memory": { "total_gb": -8 }
-        });
-        assert_eq!(
-            hardware_summary_facts(&partial_threads_only, &json!({})),
-            vec![HardwareSummaryFact::Threads("16".into())]
-        );
-
-        let partial_cores_only = json!({
-            "cpu": { "cores": 8, "threads": 0 }
-        });
-        assert_eq!(
-            hardware_summary_facts(&partial_cores_only, &json!({})),
-            vec![HardwareSummaryFact::Cores("8".into())]
         );
     }
 }

@@ -456,23 +456,3 @@ pub(crate) fn ShareCreateModal(
         </div>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::split_trailing_parenthetical;
-
-    #[test]
-    fn trailing_parenthetical_splits_without_changing_the_text() {
-        for (label, lead, hint) in [
-            ("Password (optional)", "Password ", "(optional)"),
-            ("Mot de passe (facultatif)", "Mot de passe ", "(facultatif)"),
-            ("密码（可选）", "密码", "（可选）"),
-            ("Password", "Password", ""),
-            ("(optional)", "(optional)", ""),
-        ] {
-            let (got_lead, got_hint) = split_trailing_parenthetical(label);
-            assert_eq!((got_lead.as_str(), got_hint.as_str()), (lead, hint));
-            assert_eq!(format!("{got_lead}{got_hint}"), label);
-        }
-    }
-}

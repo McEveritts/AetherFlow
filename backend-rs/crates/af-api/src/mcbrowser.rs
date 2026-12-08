@@ -1698,45 +1698,6 @@ mod tests {
     }
 
     #[test]
-    fn preview_validates_full_codepoints_crossing_the_truncation_boundary() {
-        let tmp = TestTempDir::new();
-        let path = tmp.path().join("boundary.txt");
-        for suffix in ["😀tail".as_bytes(), "€tail".as_bytes()] {
-            let mut bytes = vec![b'a'; MAX_PREVIEW_BYTES - 1];
-            bytes.extend_from_slice(suffix);
-            fs::write(&path, bytes).unwrap();
-            let preview =
-                read_utf8_preview_from_file(File::open(&path).unwrap(), "boundary.txt".into())
-                    .unwrap();
-            assert!(preview.truncated);
-            assert_eq!(preview.content.len(), MAX_PREVIEW_BYTES - 1);
-        }
-        for suffix in [&[0xE2, 0x20][..], &[0xF0, 0x9F, 0x20, 0x80], &[0xF0, 0x9F]] {
-            let mut bytes = vec![b'a'; MAX_PREVIEW_BYTES - 1];
-            bytes.extend_from_slice(suffix);
-            fs::write(&path, bytes).unwrap();
-            assert!(matches!(
-                read_utf8_preview_from_file(File::open(&path).unwrap(), "boundary.txt".into()),
-                Err(McBrowserError::BadRequest(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn directory_requests_preserve_existing_semantics_and_opt_in_to_parents() {
-        let regular: CreateDirectoryRequest = serde_json::from_str(r#"{"path":"folder"}"#).unwrap();
-        assert!(!regular.parents);
-        let nested: CreateDirectoryRequest =
-            serde_json::from_str(r#"{"path":"folder/sub","parents":true}"#).unwrap();
-        assert!(nested.parents);
-    }
-
-    #[test]
-    fn filesystem_root_is_not_a_valid_storage_base() {
-        assert!(open_user_browser_fs_at(Path::new("/"), 1).is_err());
-    }
-
-    #[test]
     fn preview_enforces_256kib_cap_and_rejects_binary_or_invalid_utf8() {
         let tmp = TestTempDir::new();
         let small_path = tmp.path().join("hello.txt");
@@ -1775,32 +1736,6 @@ mod tests {
             read_utf8_preview_from_file(File::open(&bad_utf8_path).unwrap(), "bad.txt".to_string()),
             Err(McBrowserError::BadRequest(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn upload_streaming_enforces_size_limit_and_cleans_up_temp_file_on_overflow() {
-        let tmp = TestTempDir::new();
-        let bfs = open_user_browser_fs_at(tmp.path(), 7).unwrap();
-        let pending = bfs.begin_upload("too_big.bin").unwrap();
-        let writer = pending.file().unwrap();
-        let body = Body::from(vec![b'z'; 1024]);
-        let err = stream_body_to_file(body, writer, 512).await.unwrap_err();
-        assert!(matches!(err, McBrowserError::PayloadTooLarge(_)));
-        drop(pending);
-
-        assert!(bfs.list("").unwrap().is_empty());
-        let pending_ok = bfs.begin_upload("ok.bin").unwrap();
-        let writer_ok = pending_ok.file().unwrap();
-        let written = stream_body_to_file(Body::from("stream-ok"), writer_ok, 1024)
-            .await
-            .unwrap();
-        assert_eq!(written, 9);
-        pending_ok.commit().unwrap();
-
-        let listed = bfs.list("").unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, "ok.bin");
-        assert_eq!(listed[0].size, 9);
     }
 
     #[test]

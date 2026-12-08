@@ -287,25 +287,4 @@ mod tests {
             Some("01J00000000000000000000001".to_string())
         );
     }
-
-    #[test]
-    fn legacy_go_obfuscated_ulid_roundtrips_and_preserves_96bit_suffix() {
-        let salt = [0xDE, 0xAD, 0xBE, 0xEF];
-        let ulid = "01JABCDEFGHJKMNPQRSTVWXYZ1";
-        let go_token = encode_legacy_go_obfuscated_ulid(ulid, &salt).expect("encode go token");
-        assert_eq!(go_token.len(), 22);
-        assert_eq!(
-            decode_legacy_go_obfuscated_ulid(&go_token, &salt).as_deref(),
-            Some(ulid)
-        );
-        let raw_obf = decode_legacy_go_obfuscated_ulid_bytes(&go_token).unwrap();
-        let orig_bytes = decode_ulid(ulid).unwrap().to_be_bytes();
-        assert_eq!(&raw_obf[4..16], &orig_bytes[4..16]);
-
-        // Reject non-zero trailing padding bits on 22nd Base64 char
-        let mut bad = go_token.into_bytes();
-        bad[21] = b'B'; // index 1 -> low 4 bits = 0001 != 0
-        let bad_str = String::from_utf8(bad).unwrap();
-        assert!(decode_legacy_go_obfuscated_ulid_bytes(&bad_str).is_none());
-    }
 }

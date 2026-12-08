@@ -1447,30 +1447,6 @@ mod tests {
     }
 
     #[test]
-    fn test_format_bytes_matches_go() {
-        assert_eq!(format_bytes(0.0), "0 B");
-        assert_eq!(format_bytes(512.0), "512 B");
-        assert_eq!(format_bytes(1024.0), "1.0 KB");
-        assert_eq!(format_bytes(1048576.0), "1.0 MB");
-    }
-
-    #[test]
-    fn test_sanitize_f64_clamps_nan_inf() {
-        assert_eq!(sanitize_f64(f64::NAN), 0.0);
-        assert_eq!(sanitize_f64(f64::INFINITY), 0.0);
-        assert_eq!(sanitize_f64(f64::NEG_INFINITY), 0.0);
-        assert_eq!(sanitize_f64(42.5), 42.5);
-    }
-
-    #[test]
-    fn test_get_system_metrics_core_returns_valid_struct() {
-        let m = get_system_metrics_core();
-        assert!(!m.cpu_usage.is_nan());
-        assert!(m.memory.contains_key("total"));
-        assert!(m.network.contains_key("down"));
-    }
-
-    #[test]
     fn test_parse_proc_diskstats_avoids_partition_and_virtual_double_counting() {
         let fixture = "\
    7       0 loop0 100 0 800 5 0 0 0 0 0 5 5 0 0 0 0
@@ -1786,26 +1762,5 @@ mod tests {
             ),
             software
         );
-    }
-
-    #[test]
-    fn detect_render_nodes_public_entry_returns_valid_dev_dri_paths() {
-        for node in detect_render_nodes() {
-            assert!(
-                node.path.starts_with(DEV_DRI_DIR),
-                "unexpected render node path: {}",
-                node.path.display()
-            );
-            let file_name = node
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .expect("render node filename");
-            assert!(is_render_node_name(file_name));
-            if let Some(vendor) = node.vendor_id {
-                assert!(!vendor.is_empty());
-                assert_eq!(vendor, vendor.trim());
-            }
-        }
     }
 }

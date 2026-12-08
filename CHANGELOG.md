@@ -1,3 +1,12 @@
+## Nightly Patch Notes — December 8, 2026 — v4.0.9
+
+- **Test suite purge & signal cleanup ([#25](https://github.com/McEveritts/AetherFlow/pull/25)):** removes 3,421 low-signal static tests (`-59.2%`, `5,774 → 2,353`) plus 89 dynamic Python catalog/ownership tests and 6 macro-generated Rust lifecycle tests (~174.7k net lines across 40 deleted test files) spanning CSS/source regex scrapers, pixel-style audits, mock-heavy UI tautologies, trivial DTO tests, historical `wave`/`round` permutation bloat, flaky sleep checks, and synthetic mock-bash/VM shims—with zero production runtime changes. Retains all core security, auth/CSRF/OIDC/RBAC, SSRF, SQLite WAL/migration, `af-files` and `af-runner` confinement, `AF_STREAMING_*_FIXTURE`, updater, plugin SDK, and live full-stack E2E (`*.live.spec.ts`) suites.
+- **CI matrix & reliability improvements ([#25](https://github.com/McEveritts/AetherFlow/pull/25)):** removes the docs/OpenAPI markdown scrapers from `tests/test_zero_go_cutover.py` (keeping all 6 compiled-`af` confinement/security checks), drops 3 redundant standalone installer jobs, halves Python unittest shards (`4 → 2`, cutting Python CI from 43.5 to 2.9 runner-minutes), runs stateless route-mocked Playwright contract specs on Chromium (`--workers=2`) while keeping full-stack live E2E across Chromium, Firefox, and WebKit, fixes 3 stale contract-mode assertions in `tests/e2e/tier2_boundaries/`, and disambiguates the `Reconnecting telemetry` strict-mode locator in `e2e/tests/e2e/websocket.spec.ts`.
+- **Dashboard width consistency:** standardizes centered page width across dashboard tabs (`800103a4`).
+- Version files move to `4.0.9` for the nightly channel.
+
+---
+
 ## Nightly Patch Notes — December 8, 2026 — v4.0.7
 
 **Before you upgrade:** database Migration 31 (`google_oauth_config`) runs automatically on first start and is additive. Self-updates automatically migrate `/etc/aetherflow/transcode.env` to `/etc/aetherflow-transcode/transcode.env` (`0640 root:jellyfin`) and reconcile managed distributed-transcoding drop-ins; verify with `sudo af cluster diagnose <link>` afterward.

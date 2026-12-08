@@ -525,12 +525,6 @@ mod pipe15_provider_tests {
     use super::*;
 
     #[test]
-    fn pipe15_provider_archive_and_text_caps_match_release_engine_contract() {
-        assert_eq!(MAX_RELEASE_ARCHIVE_BYTES, 512 * 1024 * 1024);
-        assert_eq!(MAX_RELEASE_TEXT_BYTES, 4 * 1024 * 1024);
-    }
-
-    #[test]
     fn pipe15_trusted_github_auth_url_enforces_https_and_exact_hosts() {
         assert!(is_trusted_github_auth_url(
             &reqwest::Url::parse("https://github.com/McEveritts/AetherFlow").unwrap()

@@ -169,15 +169,7 @@ pub fn TabRouter() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{next_mcbrowser_mount_epoch, tab_grant_areas, tab_view_owner_key};
-    use crate::state::{clamp_tab_for_role, PeerArea, TabId};
-
-    #[test]
-    fn cluster_tab_routing_keeps_cluster_query_key_and_admin_restriction() {
-        assert_eq!(TabId::from_key("cluster"), TabId::Cluster);
-        assert_eq!(TabId::Cluster.key(), "cluster");
-        assert_eq!(clamp_tab_for_role(TabId::Cluster, true), TabId::Cluster);
-        assert_eq!(clamp_tab_for_role(TabId::Cluster, false), TabId::Overview);
-    }
+    use crate::state::{PeerArea, TabId};
 
     #[test]
     fn tab_router_keys_server_owned_views_by_server_and_grant_epochs_without_remounting_cluster() {

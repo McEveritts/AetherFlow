@@ -769,44 +769,6 @@ where
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(crate) async fn handle_post_certification_finalization_failure_with<
-    ControlFn,
-    ControlFut,
-    StatusFn,
->(
-    action: &str,
-    required_err: PackageLifecycleFailure,
-    clean_id: &str,
-    stopped_units: &[String],
-    receipt_snapshots: &[(PathBuf, Option<ReceiptSnapshotEntry>)],
-    refuse_restart: bool,
-    runtime_snapshot: Option<&mut af_runner::package_lifecycle::PackageRuntimeSnapshot>,
-    control_unit: ControlFn,
-    query_status: StatusFn,
-) -> (PackageLifecycleFailure, Option<String>, Vec<String>)
-where
-    ControlFn: FnMut(String, &'static str) -> ControlFut,
-    ControlFut: std::future::Future<Output = anyhow::Result<()>>,
-    StatusFn: Fn(&str) -> String,
-{
-    handle_post_certification_finalization_failure_ext_with(
-        action,
-        required_err,
-        clean_id,
-        stopped_units,
-        receipt_snapshots,
-        &[],
-        refuse_restart,
-        runtime_snapshot,
-        None,
-        control_unit,
-        query_status,
-    )
-    .await
-}
-
 #[cfg(test)]
 mod vhost_rollback_tests {
     use super::*;

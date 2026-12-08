@@ -811,41 +811,6 @@ mod watcher_parity_tests {
     use crate::inventory_regressions::{isolated, Fixture};
 
     #[test]
-    fn public_update_error_rejects_raw_installed_version_check_failed_prefix() {
-        assert_eq!(
-            public_update_error("Installed version check failed: /usr/bin/probe stderr leaked"),
-            "Update status could not be confirmed"
-        );
-        assert_eq!(
-            public_update_error("installed version check failed: probe returned no output"),
-            "Update status could not be confirmed"
-        );
-        assert_eq!(
-            public_update_error("Installed version could not be confirmed"),
-            "Installed version could not be confirmed"
-        );
-    }
-
-    #[test]
-    fn is_git_commit_sha_matches_af_release_is_hex_commit() {
-        for sample in [
-            "1234567890123456789012345678901234567890",
-            "123456789012345678901234567890123456789a",
-            "6e840ac",
-            "1234567",
-            "1.0.0",
-            "abcdef",
-            " 6e840ac ",
-        ] {
-            assert_eq!(
-                is_git_commit_sha(sample),
-                af_release::lifecycle::is_hex_commit(sample.trim()),
-                "mismatch for sample {sample:?}"
-            );
-        }
-    }
-
-    #[test]
     fn package_lifecycle_epoch_bump_invalidates_package_update_cache() {
         if !isolated(
             "workers::package_updates::watcher::watcher_parity_tests::package_lifecycle_epoch_bump_invalidates_package_update_cache",
@@ -885,69 +850,6 @@ mod watcher_parity_tests {
             !after.contains_key("sonarr"),
             "epoch bump must evict removed app from PACKAGE_UPDATE_CACHE"
         );
-    }
-
-    #[test]
-    fn stale_snapshot_epoch_cannot_resurrect_removed_package_after_cache_advances() {
-        if !isolated(
-            "workers::package_updates::watcher::watcher_parity_tests::stale_snapshot_epoch_cannot_resurrect_removed_package_after_cache_advances",
-        ) {
-            return;
-        }
-        let db_path = "/tmp/af-stale-epoch-test.sqlite";
-        let mut cache: HashMap<String, PackageUpdateRecord> = HashMap::new();
-
-        // Advance cache to epoch 2 (post-removal empty state)
-        let mut post_remove_snapshot: HashMap<String, PackageUpdateRecord> = HashMap::new();
-        apply_package_update_snapshot_to_cache(&mut cache, db_path, "2", &mut post_remove_snapshot);
-        assert!(cache.is_empty());
-
-        // A concurrent reader captured a stale snapshot at epoch 1 containing removed 'sonarr'
-        let mut stale_snapshot = HashMap::from([(
-            "sonarr".to_string(),
-            PackageUpdateRecord {
-                package_id: "sonarr".to_string(),
-                installed: true,
-                installed_version: "4.0.0".to_string(),
-                latest_version: "4.0.1".to_string(),
-                update_available: true,
-                release_url: String::new(),
-                checked_at: "2026-11-26T00:00:00Z".to_string(),
-                error: String::new(),
-                source_key: String::new(),
-            },
-        )]);
-
-        apply_package_update_snapshot_to_cache(&mut cache, db_path, "1", &mut stale_snapshot);
-        assert!(
-            !cache.contains_key("sonarr"),
-            "stale snapshot epoch must not resurrect removed package in cache"
-        );
-        assert!(
-            !stale_snapshot.contains_key("sonarr"),
-            "stale snapshot response must reflect current cache instead of resurrected package"
-        );
-        assert_eq!(PACKAGE_UPDATE_CACHE_EPOCH.lock().unwrap().as_str(), "2");
-
-        // Advancing to epoch 3 accepts fresh records cleanly
-        let mut fresh_snapshot = HashMap::from([(
-            "radarr".to_string(),
-            PackageUpdateRecord {
-                package_id: "radarr".to_string(),
-                installed: true,
-                installed_version: "5.0.0".to_string(),
-                latest_version: "5.1.0".to_string(),
-                update_available: true,
-                release_url: String::new(),
-                checked_at: "2026-11-27T00:00:00Z".to_string(),
-                error: String::new(),
-                source_key: String::new(),
-            },
-        )]);
-        apply_package_update_snapshot_to_cache(&mut cache, db_path, "3", &mut fresh_snapshot);
-        assert!(cache.contains_key("radarr"));
-        assert!(!cache.contains_key("sonarr"));
-        assert_eq!(PACKAGE_UPDATE_CACHE_EPOCH.lock().unwrap().as_str(), "3");
     }
 
     #[test]

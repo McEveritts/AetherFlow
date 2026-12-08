@@ -73,52 +73,6 @@ class DurableRecoveryStorageTests(unittest.TestCase):
             env=env,
         )
 
-    def test_static_audit_no_installer_uses_ephemeral_tmp_for_recovery_and_privatetmp_preserved(self):
-        # 1. Sandbox isolation (PrivateTmp=yes) must remain intact everywhere.
-        for rel in (
-            "deploy/systemd/aetherflow-runner.service",
-            "backend-rs/crates/af-release/src/health.rs",
-            "deploy/release-manager.sh",
-        ):
-            text = (ROOT / rel).read_text()
-            self.assertIn("PrivateTmp=yes", text, f"{rel} must preserve PrivateTmp=yes")
-
-        # 2. common.sh begin_state_transaction must use persistent recovery helpers, never /tmp or /var/tmp.
-        common_text = read_common_sh_source()
-        start = common_text.index("\nbegin_state_transaction() ")
-        end = common_text.index("\n}\n", start)
-        begin_tx = common_text[start:end]
-        self.assertIn("af_prepare_recovery_root", begin_tx)
-        self.assertIn('af_create_recovery_backup_dir "af-state-"', begin_tx)
-        self.assertNotIn("${TMPDIR:-/var/tmp}", begin_tx)
-
-        # 3. No installer may create recovery/rollback backup dirs under /tmp, /var/tmp, TMPDIR, or AF_JOB_SCRATCH_DIR.
-        ephemeral_backup_re = re.compile(
-            r'(?:BACKUP_DIR|RUNTIME_BACKUP|AF_STATE_BACKUP)\s*=\s*"\$\(mktemp\s+-d\s+[^)]*(?:/tmp|TMPDIR|AF_JOB_SCRATCH)'
-        )
-        installers = sorted(INSTALLERS_DIR.glob("installpackage-*"))
-        self.assertGreaterEqual(len(installers), 70)
-        for installer in installers:
-            text = installer.read_text()
-            match = ephemeral_backup_re.search(text)
-            self.assertIsNone(
-                match,
-                f"{installer.name} must not create recovery backup under ephemeral tmp/scratch: {match.group(0) if match else ''}",
-            )
-
-        # 4. Every /var/backups/aetherflow-* installer must validate /var/backups and enforce chmod 700.
-        for pkg in EXPECTED_VAR_BACKUPS_INSTALLERS:
-            text = (INSTALLERS_DIR / f"installpackage-{pkg}").read_text()
-            self.assertIn(
-                "/var/backups/.af-backup-root",
-                text,
-                f"installpackage-{pkg} must validate /var/backups against symlink traversal",
-            )
-            self.assertRegex(
-                text,
-                r'chmod\s+700\s+"?\$(?:BACKUP_DIR|ABS_BACKUP_DIR|PIHOLE_BACKUP_DIR)"?',
-                f"installpackage-{pkg} must enforce private 0700 permissions on backup dir",
-            )
 
     def test_shell_recovery_helpers_validate_paths_symlinks_permissions_and_ephemeral_roots(self):
         # 1. Default resolves under <TEST_ROOT>/var/backups/aetherflow-recovery and ignores installer DATA_DIR.

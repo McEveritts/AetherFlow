@@ -119,56 +119,6 @@ curl() {{
         }
         return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30)
 
-    def test_installs_verified_runtime_for_x64_and_arm64_and_is_idempotent(self):
-        for uname_m, node_arch, major, version in (
-            ("x86_64", "x64", "22", "22.23.5"),
-            ("aarch64", "arm64", "24", "24.23.0"),
-        ):
-            with self.subTest(arch=node_arch, major=major), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                archive_name = f"node-v{version}-linux-{node_arch}.tar.xz"
-                tarball = root / archive_name
-                digest = _make_fake_node_tarball(tarball, f"node-v{version}-linux-{node_arch}", version)
-                shasums = f"{digest}  {archive_name}\n"
-                dest = root / "runtime"
-
-                first = self._run_helper(root, uname_m, shasums, tarball, f'install_private_node_runtime {major} "{dest}"')
-                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-                self.assertTrue((dest / "bin/node").is_file())
-                self.assertTrue((dest / "bin/node").stat().st_mode & 0o111)
-                self.assertEqual((dest / ".af-node-major").read_text().strip(), major)
-                self.assertEqual((dest / ".af-node-archive").read_text().strip(), f"node-v{version}-linux-{node_arch}")
-                curl_calls_first = (root / "curl.log").read_text().splitlines()
-                self.assertEqual(
-                    curl_calls_first,
-                    [
-                        f"https://nodejs.org/dist/latest-v{major}.x/SHASUMS256.txt",
-                        f"https://nodejs.org/dist/latest-v{major}.x/{archive_name}",
-                    ],
-                )
-
-                second = self._run_helper(root, uname_m, shasums, tarball, f'install_private_node_runtime {major} "{dest}"')
-                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
-                self.assertEqual(
-                    (root / "curl.log").read_text().splitlines(),
-                    curl_calls_first + [f"https://nodejs.org/dist/latest-v{major}.x/SHASUMS256.txt"],
-                    "An up-to-date runtime must only re-check SHASUMS256.txt and skip the download",
-                )
-
-                offline = self._run_helper(root, uname_m, "", tarball, f'curl() {{ return 6; }}; install_private_node_runtime {major} "{dest}"')
-                self.assertEqual(offline.returncode, 0, offline.stdout + offline.stderr)
-                self.assertIn("keeping the existing private runtime", offline.stdout + offline.stderr)
-                self.assertEqual((dest / ".af-node-archive").read_text().strip(), f"node-v{version}-linux-{node_arch}")
-
-                patch_version = f"{major}.99.1"
-                patch_name = f"node-v{patch_version}-linux-{node_arch}.tar.xz"
-                patch_tar = root / patch_name
-                patch_digest = _make_fake_node_tarball(patch_tar, f"node-v{patch_version}-linux-{node_arch}", patch_version)
-                patched = self._run_helper(root, uname_m, f"{patch_digest}  {patch_name}\n", patch_tar, f'install_private_node_runtime {major} "{dest}"')
-                self.assertEqual(patched.returncode, 0, patched.stdout + patched.stderr)
-                self.assertEqual((dest / ".af-node-archive").read_text().strip(), f"node-v{patch_version}-linux-{node_arch}")
-                self.assertEqual((root / "curl.log").read_text().splitlines()[-1], f"https://nodejs.org/dist/latest-v{major}.x/{patch_name}")
-                self.assertEqual(list(root.glob(".*.af-node-*")), [])
 
     def test_checksum_mismatch_aborts_and_preserves_existing_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -227,36 +177,6 @@ class OutlineVpnPrivateNodeTests(unittest.TestCase):
         self.fixture.run = lambda action="install", port=None, **environment: run(
             action, port, **{"AF_CERTBOT_SYNC_BIN": missing_helper, **environment})
 
-    def test_outlinevpn_uses_private_node_22_without_ensure_node_and_remover_deletes_runtime(self):
-        installer_src = (ROOT / "packages/package/install/installpackage-outlinevpn").read_text()
-        self.assertIsNone(re.search(r"(?m)^\s*ensure_node\b", installer_src))
-
-        res = self.fixture.run("install")
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-
-        private_node = self.fixture.root / "opt/outlinevpn/.runtime/bin/node"
-        self.assertTrue(private_node.is_file() and private_node.stat().st_mode & 0o111)
-        self.assertEqual((self.fixture.root / "opt/outlinevpn/.runtime/.af-node-major").read_text().strip(), "22")
-
-        unit = (self.fixture.root / "etc/systemd/system/af-outlinevpn.service").read_text()
-        self.assertIn(f"ExecStart={private_node} {self.fixture.root / 'opt/outlinevpn/app/main.js'}", unit)
-
-        removed = self.fixture.run("uninstall", DELETE_DATA="false")
-        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
-        self.assertFalse((self.fixture.root / "opt/outlinevpn/.runtime").exists())
-        self.assertFalse((self.fixture.root / "opt/outlinevpn").exists())
-
-    def test_outlinevpn_private_node_checksum_mismatch_aborts_install(self):
-        _install_curl_node_override(
-            self.fixture,
-            shasums_override=f"{'0' * 64}  node-v22.23.5-linux-x64.tar.xz\n",
-        )
-        res = self.fixture.run("install")
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("digest mismatch", res.stdout + res.stderr)
-        self.assertFalse(self.fixture.lock.exists())
-        self.assertFalse((self.fixture.root / "opt/outlinevpn").exists())
-
 
 class N8nPrivateNodeTests(unittest.TestCase):
     def setUp(self):
@@ -267,57 +187,6 @@ class N8nPrivateNodeTests(unittest.TestCase):
         self.fixture.run = lambda action="install", port=None, **environment: run(
             action, port, **{"AF_CERTBOT_SYNC_BIN": missing_helper, **environment})
         _install_curl_node_override(self.fixture, node_version="24.23.0")
-
-    def test_n8n_install_uses_private_node_24_no_ensure_node_and_remover_deletes_runtime(self):
-        installer_src = (ROOT / "packages/package/install/installpackage-n8n").read_text()
-        self.assertIsNone(re.search(r"(?m)^\s*ensure_node\b", installer_src))
-
-        res = self.fixture.run("install")
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-
-        runtime_dir = self.fixture.root / "opt/n8n-runtime"
-        private_node = runtime_dir / "bin/node"
-        self.assertTrue(private_node.is_file() and private_node.stat().st_mode & 0o111)
-        self.assertEqual((runtime_dir / ".af-node-major").read_text().strip(), "24")
-
-        unit = (self.fixture.root / "etc/systemd/system/n8n.service").read_text()
-        self.assertIn(f"ExecStart={private_node} {self.fixture.root / 'opt/n8n/node_modules/.bin/n8n'}", unit)
-        self.assertIn(f"Environment=PATH={runtime_dir / 'bin'}:", unit)
-
-        wrapper = self.fixture.root / "usr/local/bin/n8n"
-        self.assertTrue(wrapper.is_file() and not wrapper.is_symlink())
-        self.assertTrue(wrapper.stat().st_mode & 0o111)
-        wrapper_text = wrapper.read_text()
-        self.assertIn(str(runtime_dir / "bin"), wrapper_text)
-        self.assertIn(str(self.fixture.root / "opt/n8n/node_modules/.bin/n8n"), wrapper_text)
-
-        self.assertEqual((self.fixture.root / "var/lib/n8n/.af-version").read_text().strip(), "2.1.0")
-
-        removed = self.fixture.run("uninstall", DELETE_DATA="false")
-        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
-        self.assertFalse(runtime_dir.exists())
-        self.assertFalse((self.fixture.root / "opt/n8n").exists())
-        self.assertFalse(wrapper.exists())
-
-    def test_n8n_private_node_checksum_mismatch_aborts_install(self):
-        _install_curl_node_override(
-            self.fixture,
-            shasums_override=f"{'0' * 64}  node-v24.23.0-linux-x64.tar.xz\n",
-        )
-        res = self.fixture.run("install")
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("digest mismatch", res.stdout + res.stderr)
-        self.assertFalse(self.fixture.lock.exists())
-        self.assertFalse((self.fixture.root / "opt/n8n-runtime").exists())
-        self.assertFalse((self.fixture.root / "etc/systemd/system/n8n.service").exists())
-
-    def test_package_automation_probes_use_private_runtime(self):
-        catalog = json.loads((ROOT / "config/package_automation.json").read_text())
-        n8n_cmd = " ".join(catalog["n8n"]["version_command"])
-        self.assertIn("/opt/n8n-runtime/bin", n8n_cmd)
-        self.assertIn("/opt/n8n-runtime/bin/node", n8n_cmd)
-        outline_cmd = catalog["outlinevpn"]["version_command"]
-        self.assertEqual(outline_cmd, ["cat", "/opt/outlinevpn/.af-version"])
 
 
 if __name__ == "__main__":

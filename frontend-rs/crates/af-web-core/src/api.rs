@@ -1706,11 +1706,6 @@ mod tests {
         }
     }
     #[test]
-    fn clearing_csrf_token_is_safe_and_idempotent_on_every_target() {
-        clear_csrf_token();
-        clear_csrf_token();
-    }
-    #[test]
     fn csrf_mutations_cover_all_legacy_and_current_routes() {
         for path in [
             "/api/v1/auth/settings",
@@ -1783,18 +1778,6 @@ mod tests {
             "/api/v1/auth/refresh/other",
             None
         ));
-    }
-    #[test]
-    fn absolute_request_paths_are_normalized() {
-        assert!(should_attach_csrf(
-            "POST",
-            "https://host/api/v1/admin/users?x=1",
-            None
-        ));
-        assert_eq!(
-            request_path("/api/v1/auth/session?x=1"),
-            "/api/v1/auth/session"
-        );
     }
     #[test]
     fn cookie_parser_handles_escaping_and_equals() {

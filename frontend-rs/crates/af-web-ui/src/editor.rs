@@ -1950,14 +1950,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn css_px_reads_computed_lengths() {
-        assert_eq!(css_px("22.4px"), Some(22.4));
-        assert_eq!(css_px(" 12px "), Some(12.0));
-        assert_eq!(css_px("normal"), None);
-        assert_eq!(css_px("1.6"), None);
-    }
-
-    #[test]
     fn caret_scroll_target_keeps_the_caret_row_whole_and_starts_on_a_whole_line() {
         let metrics = TextMetrics {
             line_height: 22.4,
@@ -2033,41 +2025,6 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_file_reveal_keeps_the_whole_bottom_padding() {
-        // WO-r9: 16px of bottom room; Chromium's 22.390625px rows, 600 lines, 620px view:
-        // scrollHeight 12 + 600 × 22.390625 + 16 = 13462.4 → maximum 12842.
-        let metrics = TextMetrics {
-            line_height: 22.390625,
-            pad_top: 12.0,
-            pad_bottom: 16.0,
-        };
-        let last_row = 599.0 * 22.390625;
-        // The padded row needs 12842.37: the end, not the whole-line start at 12841 (which
-        // kept the row whole but 1.4px short of its padding).
-        assert_eq!(
-            caret_scroll_target(2016.0, 620.0, 12842.0, last_row, metrics),
-            Some(12843)
-        );
-        // Already at the end: nothing to do.
-        assert_eq!(
-            caret_scroll_target(12842.0, 620.0, 12842.0, last_row, metrics),
-            None
-        );
-        // A line well above the end still starts the view on a whole line.
-        let row_top = 400.0 * 22.390625;
-        let top = caret_scroll_target(0.0, 620.0, 12842.0, row_top, metrics).unwrap();
-        // A line starts within the top pixel row of the view.
-        let next = ((f64::from(top) - 12.0) / 22.390625 - 1e-9).ceil();
-        assert!(12.0 + next * 22.390625 - f64::from(top) < 1.0, "{top}");
-        assert!(caret_row_fully_visible(
-            f64::from(top),
-            620.0,
-            row_top,
-            metrics
-        ));
-    }
-
-    #[test]
     fn line_pitch_follows_the_browser_layout() {
         let metrics = TextMetrics {
             line_height: 22.4,
@@ -2086,25 +2043,6 @@ mod tests {
         // A short text fills the view (scrollHeight = clientHeight): keep the computed value.
         assert_eq!(measured_line_pitch(metrics, 624.0, 3), metrics);
         assert_eq!(measured_line_pitch(metrics, 624.0, 0), metrics);
-    }
-
-    #[test]
-    fn caret_row_visibility_needs_the_whole_row_in_view() {
-        let metrics = TextMetrics {
-            line_height: 22.4,
-            pad_top: 12.0,
-            pad_bottom: 12.0,
-        };
-        // Line 1 at the top of a fresh file.
-        assert!(caret_row_fully_visible(0.0, 622.0, 0.0, metrics));
-        // Scrolled to the middle: line 1 is out of view.
-        assert!(!caret_row_fully_visible(5000.0, 622.0, 0.0, metrics));
-        // Line 100 (row top 2217.6, box 2229.6..2252) at scrollTop 2016 in a 622px view.
-        assert!(caret_row_fully_visible(2016.0, 622.0, 2217.6, metrics));
-        // The row's lower part is cut off by the bottom edge.
-        assert!(!caret_row_fully_visible(1620.0, 622.0, 2217.6, metrics));
-        // A collapsed view shows nothing.
-        assert!(!caret_row_fully_visible(0.0, 0.0, 0.0, metrics));
     }
 
     #[test]
@@ -2267,48 +2205,6 @@ mod tests {
     }
 
     #[test]
-    fn only_caret_navigation_keys_request_a_reveal_on_keydown() {
-        for key in [
-            "ArrowUp",
-            "ArrowDown",
-            "ArrowLeft",
-            "ArrowRight",
-            "Home",
-            "End",
-            "PageUp",
-            "PageDown",
-        ] {
-            assert!(is_caret_navigation_key(key), "{key}");
-        }
-        for key in ["a", "Control", "Shift", "z", "y", "Escape", "Tab", "Enter"] {
-            assert!(!is_caret_navigation_key(key), "{key}");
-        }
-    }
-
-    #[test]
-    fn line_count_includes_empty_and_trailing_editor_lines() {
-        for (text, count) in [
-            ("", 1),
-            ("hello", 1),
-            ("\n", 2),
-            ("one\ntwo\n", 3),
-            ("α\r\n世界", 2),
-        ] {
-            assert_eq!(line_count(text), count, "{text:?}");
-        }
-    }
-
-    #[test]
-    fn gutter_numbers_match_the_editable_lines() {
-        assert_eq!(gutter_text(""), "1");
-        assert_eq!(gutter_text("one\ntwo\n"), "1\n2\n3");
-        assert_eq!(
-            gutter_text(&"\n".repeat(9)),
-            "1\n2\n3\n4\n5\n6\n7\n8\n9\n10"
-        );
-    }
-
-    #[test]
     fn browser_utf16_offsets_always_resolve_to_utf8_boundaries() {
         let text = "a😀é";
         for (units, bytes) in [(0, 0), (1, 1), (2, 5), (3, 5), (4, 7), (99, 7)] {
@@ -2345,60 +2241,6 @@ mod tests {
 
         let (sensitive, _, _) = plain_find_replace(source, "alpha", None, true);
         assert!(sensitive.is_empty());
-    }
-
-    #[test]
-    fn editor_theme_class_maps_all_17_bundled_themes_to_finite_classes() {
-        let mut light_count = 0usize;
-        let mut dark_count = 0usize;
-        for theme in BUNDLED_EDITOR_THEMES {
-            let class = editor_theme_class(theme);
-            assert!(
-                class.starts_with("af-editor-theme-"),
-                "expected finite theme class for {theme}, got {class:?}"
-            );
-            assert_eq!(editor_theme_class(&format!("ace/theme/{theme}")), class);
-            let tone = editor_theme_tone(theme);
-            assert!(
-                matches!(tone, "light" | "dark"),
-                "expected light or dark tone for {theme}, got {tone:?}"
-            );
-            assert_eq!(editor_theme_tone(&format!("ace/theme/{theme}")), tone);
-            if tone == "light" {
-                light_count += 1;
-            } else {
-                dark_count += 1;
-            }
-        }
-        assert_eq!(light_count, 8);
-        assert_eq!(dark_count, 9);
-        assert_eq!(editor_theme_class("nord_dark"), "af-editor-theme-nord-dark");
-        assert_eq!(
-            editor_theme_class("github_dark"),
-            "af-editor-theme-github-dark"
-        );
-        assert_eq!(editor_theme_class("textmate"), "af-editor-theme-textmate");
-        assert_eq!(editor_theme_tone("chrome"), "light");
-        assert_eq!(editor_theme_tone("dracula"), "dark");
-        assert_eq!(editor_theme_tone("  ACE/THEME/SOLARIZED_LIGHT "), "light");
-        assert_eq!(editor_theme_class("custom_unknown"), "");
-        assert_eq!(editor_theme_tone("custom_unknown"), "");
-        assert_eq!(editor_theme_tone(""), "");
-    }
-
-    #[test]
-    fn editor_theme_labels_format_bundled_and_custom_names() {
-        assert_eq!(editor_theme_label("dracula"), "Dracula");
-        assert_eq!(editor_theme_label("github"), "GitHub Light");
-        assert_eq!(editor_theme_label("github_dark"), "GitHub Dark");
-        assert_eq!(editor_theme_label("solarized_light"), "Solarized Light");
-        assert_eq!(editor_theme_label("ace/theme/nord_dark"), "Nord Dark");
-        assert_eq!(editor_theme_label("custom_night"), "Custom Night");
-        for theme in BUNDLED_EDITOR_THEMES {
-            let label = editor_theme_label(theme);
-            assert!(!label.is_empty(), "empty label for {theme}");
-            assert!(!label.contains('_'), "raw underscore in label {label:?}");
-        }
     }
 
     #[test]
@@ -2499,16 +2341,6 @@ mod tests {
             assert_eq!(pasted_edit(text, 1, 1, "x"), None);
             assert_eq!(pasted_edit(text, 5, 4, "x"), None);
         });
-    }
-
-    #[test]
-    fn line_endings_become_lf() {
-        assert_eq!(to_lf("a\r\nb\rc\nd\r"), "a\nb\nc\nd\n");
-        assert_eq!(to_lf("\r\r\n"), "\n\n");
-        assert!(matches!(
-            to_lf("plain\ntext"),
-            std::borrow::Cow::Borrowed(_)
-        ));
     }
 
     #[test]

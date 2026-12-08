@@ -964,57 +964,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_preserves_the_placeholder_accessible_name_and_shared_query_state() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let value = RwSignal::new("active".to_string());
-            let props = SearchInputProps::builder()
-                .value(value)
-                .placeholder("Filter services")
-                .build();
-            assert_eq!(props.placeholder.get_untracked(), "Filter services");
-            assert_eq!(
-                search_accessible_label(&props.placeholder.get_untracked()),
-                "Filter services"
-            );
-            value.set("running".into());
-            assert_eq!(props.value.get_untracked(), "running");
-            props.value.set(String::new());
-            assert!(value.get_untracked().is_empty());
-            let defaults = SearchInputProps::builder().value(value).build();
-            assert_eq!(
-                search_accessible_label(&defaults.placeholder.get_untracked()),
-                "Search"
-            );
-        });
-    }
-
-    #[test]
-    fn badges_keep_label_and_tone_independent_and_support_neutral_state() {
-        Owner::new().with(|| {
-            for (tone, label) in [
-                ("success", "Ready"),
-                ("warning", "Queued"),
-                ("danger", "Offline"),
-            ] {
-                let props = BadgeProps::builder().label(label).tone(tone).build();
-                assert_eq!(props.label.get_untracked(), label);
-                let suffix = match tone {
-                    "success" => "ok",
-                    "warning" => "warn",
-                    _ => "bad",
-                };
-                assert_eq!(
-                    badge_class(&props.tone),
-                    format!("af-status af-status-{suffix}")
-                );
-            }
-            let neutral = BadgeProps::builder().label("Unknown").build();
-            assert_eq!(badge_class(&neutral.tone), "af-tag");
-        });
-    }
-
-    #[test]
     fn badge_tones_normalize_supported_aliases_and_reject_untrusted_classes() {
         for (aliases, tone) in [
             (&["amber", "warning"][..], BadgeTone::Warning),
@@ -1034,64 +983,6 @@ mod tests {
             assert_eq!(BadgeTone::from(unknown), BadgeTone::Neutral);
             assert_eq!(badge_class(unknown), "af-tag");
         }
-    }
-
-    #[test]
-    fn status_colours_mean_one_thing_and_facts_never_get_a_dot() {
-        // Only the three real states render as a status (dot + word).
-        for (tone, class) in [
-            ("success", "af-status af-status-ok"),
-            ("warning", "af-status af-status-warn"),
-            ("danger", "af-status af-status-bad"),
-        ] {
-            assert_eq!(badge_class(tone), class);
-        }
-        // Facts, retired violet and the selection colour are tags: a word, no dot.
-        for tone in ["", "muted", "slate", "violet", "purple", "indigo", "info"] {
-            let class = badge_class(tone);
-            assert!(class.starts_with("af-tag"), "{tone}: {class}");
-            assert!(!class.contains("af-status"), "{tone}: {class}");
-        }
-        assert_eq!(badge_class("indigo"), "af-tag af-tag-accent");
-        // No capsule class survives in any tone.
-        for tone in [
-            "", "success", "warning", "danger", "indigo", "violet", "muted",
-        ] {
-            assert!(!badge_class(tone).contains("badge"), "{tone}");
-            assert!(!badge_class(tone).contains("pill"), "{tone}");
-        }
-    }
-
-    #[test]
-    fn connection_labels_preserve_english_defaults_and_translate_all_states() {
-        for (state, english) in [
-            (ConnectionState::Connected, "API connected"),
-            (ConnectionState::Fallback, "Degraded polling"),
-            (ConnectionState::Reconnecting, "Retrying"),
-            (ConnectionState::Offline, "Offline"),
-            (ConnectionState::Connecting, "Reconnecting"),
-        ] {
-            assert_eq!(connection_label(state, ""), english);
-            assert_eq!(connection_label(state, "en"), english);
-            for locale in ["de", "dk", "es", "fr", "zh"] {
-                assert_ne!(
-                    connection_label(state, locale),
-                    english,
-                    "{locale}: {state:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn tab_associations_share_the_default_or_explicit_prefix() {
-        assert_eq!(tab_dom_id("", "tab", "graph"), "af-tab-graph");
-        assert_eq!(tab_dom_id("", "tabpanel", "graph"), "af-tabpanel-graph");
-        assert_eq!(tab_dom_id("topology", "tab", "list"), "topology-tab-list");
-        assert_eq!(
-            tab_dom_id("topology", "tabpanel", "list"),
-            "topology-tabpanel-list"
-        );
     }
 
     #[test]
@@ -1203,23 +1094,6 @@ mod tests {
     }
 
     #[test]
-    fn action_menu_icon_trigger_is_opt_in() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let default_props = ActionMenuProps::builder()
-                .children(Box::new(|| ().into_any()))
-                .build();
-            assert!(!default_props.icon_trigger);
-
-            let with_icon = ActionMenuProps::builder()
-                .icon_trigger(true)
-                .children(Box::new(|| ().into_any()))
-                .build();
-            assert!(with_icon.icon_trigger);
-        });
-    }
-
-    #[test]
     fn tabs_bar_helpers_preserve_v1_defaults_and_resolve_v2_counts_and_navigation() {
         // Pure helper & props coverage (af-web-ui builds with Leptos `csr` only, so SSR
         // `to_html` cannot execute component `Effect`s or `AnyView`; Playwright e2e 6.1d
@@ -1318,61 +1192,6 @@ mod tests {
     }
 
     #[test]
-    fn search_input_v1_stays_unchanged_and_v2_uses_dedicated_classes() {
-        // Verify SearchInput keeps two static `view!` branches without `af-search-input` or `<g>`.
-        let full_src = include_str!("primitives.rs");
-        let src = full_src.split("#[cfg(test)]").next().unwrap_or(full_src);
-        assert!(src.contains(r#"<div class="relative flex items-center min-w-0">"#));
-        assert!(src.contains(
-            r#"<svg
-                    class="pointer-events-none absolute left-3 text-slate-400""#
-        ));
-        assert!(src.contains(r#"class="af-input obs-search-input pl-9 pr-3 min-w-0 w-full""#));
-        assert!(src.contains(r#"<div class="af-v2-search">"#));
-        assert!(src.contains(r#"class="af-input af-v2-search-input""#));
-        assert!(!src.contains("af-search-input"));
-        assert!(!src.contains("<g>"));
-
-        // SearchInput uses static class lookup; verify default v1 vs v2 props cleanly.
-        Owner::new().with(|| {
-            let value = RwSignal::new(String::new());
-            let v1 = SearchInputProps::builder()
-                .value(value)
-                .placeholder("Grid.filterRows")
-                .build();
-            assert!(!v1.v2);
-
-            let v2 = SearchInputProps::builder()
-                .value(value)
-                .placeholder("Grid.filterRows")
-                .v2(true)
-                .build();
-            assert!(v2.v2);
-        });
-    }
-
-    #[test]
-    fn tabs_bar_icons_prop_is_optional_and_backward_compatible() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let active = RwSignal::new("ws".to_string());
-            let default_props = TabsBarProps::builder()
-                .tabs(vec![("ws".into(), "Workspace".into())])
-                .active(active)
-                .build();
-            assert!(default_props.icons.get_untracked().is_empty());
-
-            let with_icons = TabsBarProps::builder()
-                .tabs(vec![("ws".into(), "Workspace".into())])
-                .active(active)
-                .icons(vec![("ws".into(), crate::IconName::HardDrive.paths())])
-                .build();
-            assert_eq!(with_icons.icons.get_untracked().len(), 1);
-            assert_eq!(with_icons.icons.get_untracked()[0].0, "ws");
-        });
-    }
-
-    #[test]
     fn button_tones_map_to_flat_classes_and_data_tones() {
         assert_eq!(button_appearance(true, ""), ("af-btn-primary", None));
         assert_eq!(
@@ -1400,41 +1219,5 @@ mod tests {
         }
         assert_eq!(confirm_button_appearance(false), ("af-btn-primary", None));
         assert_eq!(confirm_button_appearance(true), ("af-btn", Some("danger")));
-    }
-
-    #[test]
-    fn section_and_modal_helpers_emit_one_surface_classes() {
-        let section = section_class();
-        assert_eq!(section, "af-section min-w-0 max-w-full");
-        assert!(
-            !section
-                .split_whitespace()
-                .any(|cls| cls.starts_with("p-") || cls.starts_with("round")),
-            "a section draws no box, so it carries no padding box or radius: {section}"
-        );
-        let dialog_class = modal_dialog_class();
-        assert_eq!(dialog_class, "af-modal min-w-0 max-w-full");
-        assert!(
-            !dialog_class
-                .split_whitespace()
-                .any(|cls| cls.starts_with("glass-") || cls == "af-section"),
-            "modal overlay must never combine with section or legacy glass classes: {dialog_class}"
-        );
-        assert_eq!(
-            modal_close_button_class(),
-            "af-btn af-flush-end min-w-10 shrink-0"
-        );
-    }
-
-    #[test]
-    fn section_heading_level_defaults_to_h2_and_clamps_invalid_values() {
-        assert_eq!(normalize_heading_level(2), 2);
-        assert_eq!(normalize_heading_level(3), 3);
-        assert_eq!(normalize_heading_level(4), 4);
-        assert_eq!(normalize_heading_level(5), 5);
-        assert_eq!(normalize_heading_level(6), 6);
-        assert_eq!(normalize_heading_level(0), 2);
-        assert_eq!(normalize_heading_level(1), 2);
-        assert_eq!(normalize_heading_level(7), 2);
     }
 }

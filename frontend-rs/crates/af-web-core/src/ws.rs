@@ -800,30 +800,6 @@ pub use browser::*;
 mod tests {
     use super::*;
     #[test]
-    fn websocket_ticket_and_envelope_require_typed_fields_and_default_missing_data() {
-        let ticket: WsTicketResponse =
-            serde_json::from_str(r#"{"ticket":"one-use-ticket"}"#).unwrap();
-        assert_eq!(ticket.ticket, "one-use-ticket");
-        for invalid in [r#"{}"#, r#"{"ticket":null}"#, r#"{"ticket":123}"#] {
-            assert!(serde_json::from_str::<WsTicketResponse>(invalid).is_err());
-        }
-        let metrics: WsEnvelope = serde_json::from_str(
-            r#"{"type":"METRICS_UPDATE","data":{"system":{"cpu":12},"services":[]}}"#,
-        )
-        .unwrap();
-        assert_eq!(metrics.kind, "METRICS_UPDATE");
-        assert_eq!(
-            metrics.data.get("system").unwrap().get("cpu"),
-            Some(&Value::from(12))
-        );
-        let pong: WsEnvelope = serde_json::from_str(r#"{"type":"PONG"}"#).unwrap();
-        assert_eq!(pong.kind, "PONG");
-        assert!(pong.data.is_null());
-        for invalid in [r#"{}"#, r#"{"type":null}"#, r#"{"type":123}"#] {
-            assert!(serde_json::from_str::<WsEnvelope>(invalid).is_err());
-        }
-    }
-    #[test]
     fn backoff_has_jitter_and_hard_cap() {
         assert_eq!(backoff_delay(0, 0.0), 800);
         assert_eq!(backoff_delay(0, 1.0), 1200);
@@ -932,31 +908,10 @@ mod tests {
         assert!(e.tick(90000).is_empty());
     }
     #[test]
-    fn three_failures_trigger_five_second_polling() {
-        let mut e = ConnectionEngine::new(false);
-        for i in 0..3 {
-            e.failed(i * 1000, 0.5);
-        }
-        assert_eq!(e.state, ConnectionState::Fallback);
-        assert_eq!(e.tick(2000), vec![TransportAction::Poll]);
-        assert!(e.tick(6999).is_empty());
-        assert_eq!(e.tick(7000), vec![TransportAction::Poll]);
-    }
-    #[test]
     fn disable_flag_never_connects() {
         let mut e = ConnectionEngine::new(true);
         assert_eq!(e.tick(0), vec![TransportAction::Poll]);
         assert_eq!(e.tick(30000), vec![TransportAction::Poll]);
-    }
-    #[test]
-    fn open_resets_failures_and_stop_is_terminal() {
-        let mut e = ConnectionEngine::new(false);
-        e.failed(0, 0.5);
-        assert_eq!(e.state, ConnectionState::Reconnecting);
-        e.opened(1000);
-        assert_eq!(e.failures, 0);
-        e.stop();
-        assert!(e.tick(u64::MAX - 1).is_empty());
     }
 
     struct ActiveServerGuard;

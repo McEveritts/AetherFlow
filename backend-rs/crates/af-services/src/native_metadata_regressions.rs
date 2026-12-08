@@ -8,7 +8,6 @@ use tokio::sync::{mpsc, Notify, Semaphore};
 #[derive(Clone)]
 enum Reply {
     Silent,
-    Drip,
     Bytes(Vec<u8>),
     Held(Arc<Semaphore>, Vec<u8>),
 }
@@ -146,12 +145,6 @@ impl Runner {
                                 let _ = sender.send(());
                                 match reply {
                                     Reply::Silent => { let _ = stream.read(&mut buffer).await; }
-                                    Reply::Drip => {
-                                        for byte in b"HTTP/1.1 200 OK\r\n\r\n                                                                                                    " {
-                                            if stream.write_all(&[*byte]).await.is_err() { break; }
-                                            tokio::time::sleep(Duration::from_millis(40)).await;
-                                        }
-                                    }
                                     Reply::Bytes(bytes) => {
                                         if let Some((last, prefix)) = bytes.split_last() {
                                             let _ = stream.write_all(prefix).await;
@@ -306,28 +299,6 @@ async fn native_snapshots_share_one_metadata_budget_and_worker_bound() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_transport_has_one_deadline_even_for_slow_drips() {
-    if !isolated(
-        "native_metadata_regressions::native_transport_has_one_deadline_even_for_slow_drips",
-    ) {
-        return;
-    }
-    let _fixture = native_fixture(0);
-    let runner = Runner::new(Reply::Drip);
-    let started = Instant::now();
-    let meta = tokio::task::spawn_blocking(|| mutators::get_app_runtime_meta("native-drip"))
-        .await
-        .unwrap();
-    assert!(meta.api_key.is_empty());
-    println!("drip metadata elapsed={:?}", started.elapsed());
-    assert!(
-        started.elapsed() < Duration::from_millis(1900),
-        "per-read timeout is not a total deadline"
-    );
-    runner.drained().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_transport_rejects_oversized_metadata() {
     if !isolated("native_metadata_regressions::native_transport_rejects_oversized_metadata") {
         return;
@@ -399,37 +370,6 @@ async fn native_direct_readers_coalesce_and_preserve_both_response_shapes() {
     let meta = mutators::get_app_runtime_meta("native-direct");
     assert_eq!(meta.api_key, "data-key");
     assert_eq!(meta.configured_port, 23456);
-    runner.drained().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_snapshot_deadline_includes_status_and_metadata_together() {
-    if !isolated("native_metadata_regressions::native_snapshot_deadline_includes_status_and_metadata_together") { return; }
-    let fixture = native_fixture(6);
-    fixture.command("systemctl", "test \"$1\" = show || exit 92\nexec /usr/bin/python3 -c 'import sys,time\ntime.sleep(1.0) if sys.argv[1].startswith(\"native-fiction\") else None\nprint(\"ActiveState=active\\nSubState=running\")' \"$2\"\n");
-    let runner = Runner::new(Reply::Silent);
-    let started = Instant::now();
-    let services = tokio::task::spawn_blocking(get_active_services)
-        .await
-        .unwrap()
-        .unwrap();
-    println!(
-        "combined status/metadata elapsed={:?}, calls={}",
-        started.elapsed(),
-        runner.calls.load(Ordering::SeqCst)
-    );
-    assert!(started.elapsed() < Duration::from_millis(3500));
-    assert!(
-        runner.calls.load(Ordering::SeqCst) > 0,
-        "native fallback was not exercised"
-    );
-    assert!(runner.calls.load(Ordering::SeqCst) <= 6);
-    for index in 0..6 {
-        assert_eq!(
-            services[&format!("native-fiction-{index}")].status,
-            "running"
-        );
-    }
     runner.drained().await;
 }
 

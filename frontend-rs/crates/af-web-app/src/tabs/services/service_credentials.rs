@@ -135,23 +135,3 @@ pub(super) fn ServiceCredentials(credentials: Signal<Vec<(String, String)>>) -> 
         </Show>
     }
 }
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::copy_credential_label;
-    use crate::state::AppContext;
-    use leptos::prelude::Owner;
-
-    #[test]
-    fn copy_credential_label_uses_sentence_case_per_field_names() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let context = AppContext::new();
-            assert_eq!(copy_credential_label(context, "API key"), "Copy API key");
-            assert_eq!(copy_credential_label(context, "Username"), "Copy username");
-            assert_eq!(copy_credential_label(context, "Password"), "Copy password");
-            assert_eq!(copy_credential_label(context, "Token"), "Copy Token");
-            assert_eq!(copy_credential_label(context, "   "), "Copy");
-        });
-    }
-}

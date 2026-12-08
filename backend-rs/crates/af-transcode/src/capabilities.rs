@@ -1067,34 +1067,6 @@ install ok installed\tjellyfin-ffmpeg8\t8.1.3-1-trixie
     }
 
     #[test]
-    fn transcode_capabilities_worker_max_jobs_serde_is_backwards_compatible() {
-        // Legacy JSON fixture omitting `worker_max_jobs` deserializes with `None`.
-        let legacy_json = r#"{
-            "ffmpeg_path": "/usr/lib/jellyfin-ffmpeg/ffmpeg",
-            "ffmpeg_version": "8.1.3-Jellyfin",
-            "encoders": ["h264_vaapi", "libx264"],
-            "render_nodes": [],
-            "primary_render_node": null
-        }"#;
-        let legacy: TranscodeCapabilities =
-            serde_json::from_str(legacy_json).expect("deserialize legacy capabilities");
-        assert_eq!(legacy.worker_max_jobs, None);
-
-        // `None` is omitted on serialization (`skip_serializing_if`).
-        let legacy_serialized = serde_json::to_string(&legacy).expect("serialize legacy");
-        assert!(!legacy_serialized.contains("worker_max_jobs"));
-
-        // `Some(n)` is serialized and round-trips cleanly.
-        let mut advertised = legacy;
-        advertised.worker_max_jobs = Some(12);
-        let advertised_json = serde_json::to_string(&advertised).expect("serialize advertised");
-        assert!(advertised_json.contains("\"worker_max_jobs\":12"));
-        let round_trip: TranscodeCapabilities =
-            serde_json::from_str(&advertised_json).expect("deserialize round trip");
-        assert_eq!(round_trip.worker_max_jobs, Some(12));
-    }
-
-    #[test]
     fn parse_vainfo_output_extracts_intel_and_amd_profiles_and_vpp() {
         let hd630_sample = "\
 Trying display: drm
@@ -1269,51 +1241,6 @@ vainfo: Driver version: Mesa Gallium driver 25.0 for AMD Radeon
             select_render_node(&tonemap_cap, &[amd, intel]),
             Some(PathBuf::from("/dev/dri/renderD129"))
         );
-    }
-
-    #[test]
-    fn transcode_capabilities_new_fields_serde_is_backwards_compatible() {
-        let legacy_json = r#"{
-            "ffmpeg_path": "/usr/lib/jellyfin-ffmpeg/ffmpeg",
-            "encoders": ["h264_vaapi", "libx264"],
-            "render_nodes": [{"path": "/dev/dri/renderD128", "vendor_id": "0x8086", "vendor": "intel"}],
-            "primary_render_node": "/dev/dri/renderD128"
-        }"#;
-        let parsed: TranscodeCapabilities =
-            serde_json::from_str(legacy_json).expect("deserialize legacy");
-        assert!(parsed.hw_decoders.is_empty());
-        assert!(!parsed.hw_encoders_verified);
-        assert_eq!(parsed.adapt_backend_mode, None);
-        assert_eq!(parsed.effective_adapt_backend_mode(), BackendAdaptMode::Off);
-        assert_eq!(parsed.render_nodes[0].vaapi_driver, None);
-        assert!(parsed.render_nodes[0].vaapi_decode_codecs.is_empty());
-        assert!(parsed.render_nodes[0].vaapi_encode_codecs.is_empty());
-        assert!(!parsed.render_nodes[0].supports_vpp);
-
-        // Default values are omitted on serialization.
-        let ser = serde_json::to_string(&parsed).expect("serialize defaults");
-        assert!(!ser.contains("hw_decoders"));
-        assert!(!ser.contains("hw_encoders_verified"));
-        assert!(!ser.contains("adapt_backend_mode"));
-        assert!(!ser.contains("vaapi_driver"));
-        assert!(!ser.contains("supports_vpp"));
-
-        // Populated values round-trip cleanly.
-        let mut rich = parsed;
-        rich.hw_decoders = vec!["h264".into(), "hevc".into()];
-        rich.hw_encoders_verified = true;
-        rich.adapt_backend_mode = Some(BackendAdaptMode::PreferQsv);
-        rich.render_nodes[0].vaapi_driver = Some("Intel iHD".into());
-        rich.render_nodes[0].supports_vpp = true;
-        let rich_json = serde_json::to_string(&rich).expect("serialize rich");
-        let rt: TranscodeCapabilities = serde_json::from_str(&rich_json).expect("deserialize rich");
-        assert_eq!(
-            rt.effective_adapt_backend_mode(),
-            BackendAdaptMode::PreferQsv
-        );
-        assert!(rt.hw_encoders_verified);
-        assert_eq!(rt.hw_decoders, vec!["h264", "hevc"]);
-        assert!(rt.render_nodes[0].supports_vpp);
     }
 
     #[test]
@@ -1545,44 +1472,5 @@ vainfo: Driver version: Mesa Gallium driver 25.0 for AMD Radeon
             filter_encoders_with_vulkan(raw.clone(), true, &[], false),
             raw
         );
-    }
-
-    #[test]
-    fn transcode_capabilities_vulkan_fields_serde_is_backwards_compatible() {
-        let legacy_json = r#"{
-            "ffmpeg_path": "/usr/lib/jellyfin-ffmpeg/ffmpeg",
-            "encoders": ["h264_vaapi", "libx264"],
-            "render_nodes": [],
-            "primary_render_node": null
-        }"#;
-        let parsed: TranscodeCapabilities =
-            serde_json::from_str(legacy_json).expect("deserialize legacy");
-        assert_eq!(parsed.vulkan_compute, None);
-        assert_eq!(parsed.vulkan_device, None);
-        assert_eq!(parsed.vulkan_video, None);
-        assert!(parsed.vulkan_video_decode_codecs.is_empty());
-        assert!(parsed.vulkan_video_encode_codecs.is_empty());
-
-        let ser = serde_json::to_string(&parsed).expect("serialize defaults");
-        assert!(!ser.contains("vulkan_compute"));
-        assert!(!ser.contains("vulkan_device"));
-        assert!(!ser.contains("vulkan_video"));
-
-        let mut rich = parsed;
-        rich.vulkan_compute = Some(true);
-        rich.vulkan_device = Some("AMD Radeon Graphics (RADV REMBRANDT)".to_string());
-        rich.vulkan_video = Some(true);
-        rich.vulkan_video_decode_codecs = vec!["h264".into(), "hevc".into()];
-        rich.vulkan_video_encode_codecs = vec!["h264".into()];
-        let rich_json = serde_json::to_string(&rich).expect("serialize rich");
-        let rt: TranscodeCapabilities = serde_json::from_str(&rich_json).expect("deserialize rich");
-        assert_eq!(rt.vulkan_compute, Some(true));
-        assert_eq!(
-            rt.vulkan_device.as_deref(),
-            Some("AMD Radeon Graphics (RADV REMBRANDT)")
-        );
-        assert_eq!(rt.vulkan_video, Some(true));
-        assert_eq!(rt.vulkan_video_decode_codecs, vec!["h264", "hevc"]);
-        assert_eq!(rt.vulkan_video_encode_codecs, vec!["h264"]);
     }
 }

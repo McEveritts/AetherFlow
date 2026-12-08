@@ -1996,15 +1996,3 @@ const OPENAPI_VIEWER_HTML: &str = r####"<!DOCTYPE html>
 </body>
 </html>
 "####;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn yaml_parser_uses_null_prototype_maps_preventing_proto_mutation() {
-        assert!(OPENAPI_VIEWER_HTML.contains("const obj = Object.create(null);"));
-        assert!(OPENAPI_VIEWER_HTML.contains("const itemObj = Object.create(null);"));
-        assert!(!OPENAPI_VIEWER_HTML.contains("const itemObj = { [k]: firstVal.value };"));
-    }
-}

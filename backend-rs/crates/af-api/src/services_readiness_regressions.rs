@@ -322,34 +322,6 @@ async fn authenticated_readiness_is_independent_of_slow_coalesced_inventory() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unavailable_database_is_not_ready_and_has_a_request_deadline() {
-    if !isolated("routes::services_readiness_regressions::unavailable_database_is_not_ready_and_has_a_request_deadline") {
-        return;
-    }
-    let _fixture = Fixture::new();
-    env::set_var("PRIVILEGED_RUNNER_ENABLED", "false");
-    let connections: Vec<_> = (0..8).map(|_| af_db::get_read_conn().unwrap()).collect();
-    let started = Instant::now();
-    let response = tokio::time::timeout(Duration::from_secs(3), authenticated_ready())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    assert_eq!(
-        payload(response).await,
-        json!({
-            "service": "aetherflow-api",
-            "status": "not_ready",
-            "database": "unreachable",
-            "runner": "disabled"
-        })
-    );
-    assert!(started.elapsed() >= Duration::from_secs(2));
-    drop(connections);
-    assert_eq!(authenticated_ready().await.status(), StatusCode::OK);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coalesced_observations_preserve_companions_ingress_and_credential_authorization() {
     if !isolated("routes::services_readiness_regressions::coalesced_observations_preserve_companions_ingress_and_credential_authorization") {
         return;

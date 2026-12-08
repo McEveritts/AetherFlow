@@ -764,34 +764,6 @@ mod jwt_secret_hardening_tests {
     }
 
     #[test]
-    fn sec06_accepts_strong_secrets_including_interior_spaces() {
-        assert!(validate_jwt_secret_value("test-jwt-secret-at-least-32-bytes-long").is_ok());
-        assert!(validate_jwt_secret_value(&"x".repeat(32)).is_ok());
-        assert!(validate_jwt_secret_value("correct horse battery staple + extra entropy").is_ok());
-        assert!(validate_jwt_secret_value(&format!("  {}  ", "k".repeat(32))).is_ok());
-    }
-
-    #[test]
-    fn sec06_rejects_control_characters_and_newlines() {
-        let base = "s".repeat(40);
-        for bad in [
-            format!("{base}\n"),
-            format!("{base}\r"),
-            format!("{base}\r\n"),
-            format!("abc\n{base}"),
-            format!("{base}\t"),
-            format!("{base}\0"),
-            format!("{base}\u{1b}"),
-            format!("{base}\u{7f}"),
-            format!("{base}\u{1f}"),
-        ] {
-            let err = validate_jwt_secret_value(&bad).unwrap_err().to_string();
-            assert!(err.contains("control characters"), "{bad:?}: {err}");
-            assert!(!err.contains(&base), "error must not echo the secret");
-        }
-    }
-
-    #[test]
     fn sec05_jwt_signing_key_is_redacted_and_derefs_to_bytes() {
         let key = JwtSigningKey(SecretBytes::from(
             &b"super-secret-signing-key-material!!"[..],

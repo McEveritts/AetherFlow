@@ -513,11 +513,6 @@ pub(crate) fn release_manager_script_candidates_with_root(
     candidates
 }
 
-#[cfg(test)]
-pub(crate) fn release_manager_script_candidates(exe_dir: Option<&Path>) -> Vec<PathBuf> {
-    release_manager_script_candidates_with_root(exe_dir, runner_is_root())
-}
-
 pub fn resolve_release_manager_script() -> Option<PathBuf> {
     let running_as_root = runner_is_root();
     if let Ok(explicit) = env::var("AETHERFLOW_RELEASE_MANAGER_SCRIPT") {
@@ -795,11 +790,6 @@ pub(crate) fn sandbox_script_candidates_with_root(
         ]);
     }
     candidates
-}
-
-#[cfg(test)]
-pub(crate) fn sandbox_script_candidates(exe_dir: Option<&Path>) -> Vec<PathBuf> {
-    sandbox_script_candidates_with_root(exe_dir, runner_is_root())
 }
 
 pub fn resolve_sandbox_script_path() -> Option<PathBuf> {
@@ -1191,8 +1181,6 @@ pub use daemon::{authorize_runner_peer_credentials, run_privileged_daemon, shutd
 use daemon::{authorize_runner_socket_peer, serve_runner_connections, trusted_runner_peer_exe};
 
 mod hosts_dns;
-#[cfg(test)]
-use hosts_dns::resolve_hosts_lock_path;
 pub use hosts_dns::{
     apply_hosts_update, execute_hosts_cli_command, filter_hosts_line, modify_hosts_file_at_path,
     reconcile_hosts_file, reconcile_hosts_file_at_path, reconcile_pihole_custom_list_content,
@@ -1251,10 +1239,6 @@ pub use outline_manager::{
 
 mod runner_client;
 pub(crate) use runner_client::post_runner_json;
-#[cfg(test)]
-use runner_client::{
-    consume_package_output, IncrementalPackageLineDecoder, MAX_PACKAGE_STREAM_LINE_BYTES,
-};
 pub use runner_client::{
     dispatch_app_meta, dispatch_core_restart, dispatch_heal_restart, dispatch_hosts_reconcile,
     dispatch_hosts_reconcile_with_provider, dispatch_hosts_remove, dispatch_hosts_request,
@@ -1274,6 +1258,8 @@ pub use runner_client::{
 };
 
 mod sandbox_ops;
+#[cfg(test)]
+use sandbox_ops::apply_sandbox_dropins_in_dir;
 pub use sandbox_ops::{
     apply_package_sandbox_local, dispatch_blueprint_apply, render_systemd_sandbox_dropin,
 };
@@ -1281,10 +1267,6 @@ pub use sandbox_ops::{
 pub(crate) use sandbox_ops::{
     apply_package_sandbox_reserved, is_exempt_sandbox_unit, open_runner_state_database,
     render_systemd_sandbox_dropin_in_root,
-};
-#[cfg(test)]
-use sandbox_ops::{
-    apply_sandbox_dropins_in_dir, expand_sandbox_path, handle_sandbox_with, sandbox_master_user,
 };
 use sandbox_ops::{
     handle_blueprint_apply, handle_sandbox, remove_file_if_exists, write_file_atomically_with_mode,
@@ -1314,8 +1296,6 @@ use self_update::{
 };
 
 mod systemctl_handlers;
-#[cfg(test)]
-use systemctl_handlers::deferred_restart_arguments;
 pub(crate) use systemctl_handlers::handle_systemctl;
 pub use systemctl_handlers::is_managed_runner_systemd_unit;
 use systemctl_handlers::{

@@ -175,22 +175,6 @@ async fn run_ffprobe_json_bounded_uri(
     }
 }
 
-#[cfg(test)]
-async fn run_ffprobe_json_bounded(
-    ffprobe_bin: &str,
-    file_path: &StdPath,
-    timeout: std::time::Duration,
-) -> Option<Vec<u8>> {
-    #[cfg(unix)]
-    {
-        run_ffprobe_json_bounded_uri(ffprobe_bin, file_path.as_os_str(), None, timeout).await
-    }
-    #[cfg(not(unix))]
-    {
-        run_ffprobe_json_bounded_uri(ffprobe_bin, file_path.as_os_str(), timeout).await
-    }
-}
-
 fn infer_video_codec_from_filename(fname: &str) -> String {
     let fname_lower = fname.to_lowercase();
     if fname_lower.contains("hevc")
@@ -236,26 +220,6 @@ fn parse_ffprobe_video_codec_and_size(stdout: &[u8], fallback_size: i64) -> Opti
     } else {
         Some((v_codec, size))
     }
-}
-
-#[cfg(test)]
-pub(super) async fn probe_video_codec_and_size_with_timeout(
-    ffprobe_bin: &str,
-    file_path: &StdPath,
-    timeout: std::time::Duration,
-) -> (String, i64) {
-    let fallback_size = std::fs::metadata(file_path)
-        .map(|m| m.len() as i64)
-        .unwrap_or(0);
-
-    if let Some(stdout) = run_ffprobe_json_bounded(ffprobe_bin, file_path, timeout).await {
-        if let Some(parsed) = parse_ffprobe_video_codec_and_size(&stdout, fallback_size) {
-            return parsed;
-        }
-    }
-
-    let fname = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    (infer_video_codec_from_filename(fname), fallback_size)
 }
 
 async fn probe_video_codec_and_size_for_pinned(

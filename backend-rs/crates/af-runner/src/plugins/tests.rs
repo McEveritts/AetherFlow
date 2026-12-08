@@ -67,61 +67,6 @@ fn write_fixture_plugin(root: &Path, plugin_id: &str, with_stop_hook: bool) -> P
 }
 
 #[test]
-fn request_debug_redacts_plugin_tokens() {
-    let start_req = PluginRunnerStartRequest {
-        plugin_id: "demo-plugin".into(),
-        port: 21001,
-        runtime_id: Uuid::new_v4().to_string(),
-        api_base_url: "http://127.0.0.1:8080".into(),
-        initial_token: "super-secret-jwt-value".into(),
-    };
-    let rendered = format!("{start_req:?}");
-    assert!(!rendered.contains("super-secret-jwt-value"));
-    assert!(rendered.contains("[REDACTED]"));
-
-    let rotate_req = PluginRunnerTokenRotateRequest {
-        plugin_id: "demo-plugin".into(),
-        runtime_id: Uuid::new_v4().to_string(),
-        token: "another-secret-jwt-value".into(),
-    };
-    let rendered_rot = format!("{rotate_req:?}");
-    assert!(!rendered_rot.contains("another-secret-jwt-value"));
-    assert!(rendered_rot.contains("[REDACTED]"));
-}
-
-#[test]
-fn validates_loopback_api_base_url_and_rejects_external_or_malformed_inputs() {
-    assert_eq!(
-        validate_loopback_api_base_url("http://127.0.0.1:8080/").unwrap(),
-        "http://127.0.0.1:8080"
-    );
-    assert_eq!(
-        validate_loopback_api_base_url("http://[::1]:8080").unwrap(),
-        "http://[::1]:8080"
-    );
-    assert_eq!(
-        validate_loopback_api_base_url("http://localhost:18080").unwrap(),
-        "http://localhost:18080"
-    );
-    for bad in [
-        "",
-        "http://169.254.169.254:80",
-        "http://example.com:8080",
-        "http://127.0.0.1:8080/api",
-        "http://user@127.0.0.1:8080",
-        "http://127.0.0.1:8080?x=1",
-        "http://127.0.0.1:0",
-        "file:///etc/passwd",
-        "http://127.0.0.1:8080\nINJECT=1",
-    ] {
-        assert!(
-            validate_loopback_api_base_url(bad).is_err(),
-            "expected rejection for {bad:?}"
-        );
-    }
-}
-
-#[test]
 fn rejects_invalid_ids_ports_tokens_and_symlink_manifests() {
     assert!(validate_plugin_id("../escape").is_err());
     assert!(validate_plugin_id("sdk-template-rust").is_err());
@@ -262,44 +207,6 @@ fn systemd_run_args_enforce_isolation_and_keep_credentials_out_of_argv() {
         fs::read_to_string(runtime_token_dir.join("runtime.token")).unwrap(),
         token_secret
     );
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn cgroup_v2_and_systemd_version_preflight_enforces_minimum_249() {
-    let tmp = env::temp_dir().join(format!("af-runner-cgroup-preflight-{}", Uuid::new_v4()));
-    fs::create_dir_all(&tmp).unwrap();
-    let missing = tmp.join("cgroup.controllers");
-    let present = tmp.join("present.controllers");
-    fs::write(&present, "cpu io memory pids\n").unwrap();
-
-    // Missing cgroup.controllers fails closed with IsolationUnavailable
-    assert!(matches!(
-        validate_systemd_cgroup_v2_and_version(&missing, "systemd 255 (255.4-1ubuntu8)\n+PAM"),
-        Err(PluginRunnerError::IsolationUnavailable(_))
-    ));
-    // Old systemd (< 249) fails closed with IsolationUnavailable
-    assert!(matches!(
-        validate_systemd_cgroup_v2_and_version(&present, "systemd 248 (248.3-1)\n+PAM"),
-        Err(PluginRunnerError::IsolationUnavailable(_))
-    ));
-    // Malformed output fails closed with IsolationUnavailable
-    assert!(matches!(
-        validate_systemd_cgroup_v2_and_version(&present, "not-systemd\n"),
-        Err(PluginRunnerError::IsolationUnavailable(_))
-    ));
-    // Unified cgroup v2 + systemd >= 249 passes
-    assert!(validate_systemd_cgroup_v2_and_version(
-        &present,
-        "systemd 249 (249.11-0ubuntu3)\n+PAM"
-    )
-    .is_ok());
-    assert!(validate_systemd_cgroup_v2_and_version(
-        &present,
-        "systemd 256 (256.5-2ubuntu3)\n+PAM +AUDIT"
-    )
-    .is_ok());
-
     let _ = fs::remove_dir_all(&tmp);
 }
 

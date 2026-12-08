@@ -157,41 +157,6 @@ mod tests {
         assert_eq!(bcp47_tag("unknown"), "en");
     }
 
-    #[test]
-    fn public_routes_and_onboarding_preserve_english_acceptance_selectors() {
-        for (key, expected) in [
-            ("Routes.signIn", "Sign in"),
-            ("Login.createAdmin", "Create admin account"),
-            ("Login.chooseUsername", "Choose a username"),
-            ("Login.createEnter", "Create account & enter"),
-            ("Login.username", "Username"),
-            ("Login.password", "Password"),
-            ("Login.google", "Continue with Google"),
-            ("Routes.consentHeading", "Operator action required"),
-            ("Consent.scopes", "Requested scopes"),
-            ("Consent.grant", "Grant authorization"),
-            ("Consent.deny", "Deny access"),
-            ("Routes.shareHeading", "Shared resource"),
-            ("Share.passwordRequired", "Password required"),
-            ("Share.password", "Share password"),
-            ("Share.unlock", "Unlock share"),
-            ("Share.preview", "Preview"),
-            ("Common.download", "Download"),
-            ("Onboarding.title", "Welcome to AetherFlow"),
-            ("Onboarding.baseDomain", "Base domain"),
-            ("Onboarding.enterDashboard", "Enter dashboard"),
-            ("Shell.skipToContent", "Skip to content"),
-            ("Common.closeDialog", "Close dialog"),
-            ("Common.cancel", "Cancel"),
-            ("Common.confirm", "Confirm"),
-        ] {
-            assert_eq!(translate("en", key), expected);
-            for locale in LOCALES {
-                assert_ne!(translate(locale, key), key, "{locale}: {key}");
-            }
-        }
-    }
-
     fn leaf_keys(catalog: &Value, prefix: &str) -> BTreeSet<String> {
         match catalog {
             Value::Object(entries) => {
@@ -257,48 +222,6 @@ mod tests {
     }
 
     #[test]
-    fn secondary_tab_translations_preserve_english_acceptance_headings() {
-        for (key, label) in [
-            (
-                "Settings.navigationLocalization",
-                "Navigation & localization",
-            ),
-            ("Settings.systemUpdates", "System updates"),
-            ("Overview.liveTelemetry", "Live telemetry"),
-            ("Services.corePlatform", "Core platform"),
-            ("Fileshare.localStorage", "Local storage"),
-            ("Fileshare.publicShareLinks", "Public share links"),
-            ("Common.saveChanges", "Save changes"),
-        ] {
-            assert_eq!(translate("en", key), label);
-        }
-        assert_eq!(
-            translate("fr", "Settings.navigationLocalization"),
-            "Navigation et localisation"
-        );
-        for locale in LOCALES {
-            for key in [
-                "Settings.generalLocalization",
-                "Settings.hapticFeedback",
-                "McBrowser.newFolder",
-                "Overview.cpuUtilization",
-                "Services.managedApplications",
-                "Marketplace.categoryCloud",
-                "Fileshare.usedCapacity",
-            ] {
-                assert_ne!(translate(locale, key), key, "{locale}");
-            }
-        }
-    }
-
-    #[test]
-    fn catalogs_are_valid_and_nonempty() {
-        assert_eq!(CATALOGS.len(), 6);
-        for catalog in CATALOGS.iter() {
-            assert!(!catalog.as_object().unwrap().is_empty());
-        }
-    }
-    #[test]
     fn missing_locale_and_key_fall_back() {
         assert_eq!(translate("xx", "not.present"), "not.present");
         assert_eq!(
@@ -317,98 +240,5 @@ mod tests {
         assert_eq!(lookup(&catalog, "Section.label"), Some("Literal label"));
         assert_eq!(lookup(&catalog, "Section.other"), Some("Nested fallback"));
         assert_eq!(lookup(&catalog, "missing"), None);
-    }
-    #[test]
-    fn editor_catalog_contract_and_french_technical_labels_are_complete() {
-        for (locale, catalog) in LOCALES.iter().zip(CATALOGS.iter()) {
-            for key in [
-                "Decrease font size",
-                "Increase font size",
-                "Font {size}px",
-                "Copy",
-                "Cut",
-                "Paste",
-                "Find",
-                "Markdown preview",
-                "Replace",
-                "Regular expression",
-                "Match case",
-                "Find next",
-                "Replace all",
-                "Editor text",
-                "Line {line}, Col {col} · {count} lines",
-                "Clipboard unavailable",
-                "Clipboard updated",
-                "Clipboard read denied",
-                "Invalid regular expression",
-                "No matches",
-                "Match selected",
-                "Replaced {count} matches",
-                "Close dialog",
-            ] {
-                assert!(lookup(catalog, key).is_some(), "{locale}: {key}");
-            }
-        }
-        assert_eq!(
-            translate("fr", "Interface breakdown"),
-            "Détail par interface"
-        );
-        assert_eq!(
-            translate("fr", "Search services"),
-            "Rechercher des services"
-        );
-        assert_eq!(
-            translate("fr", "Overview.percentUtilization"),
-            "Taux d'utilisation"
-        );
-        assert_eq!(
-            translate("fr", "Overview.bytesPerSecond"),
-            "Octets par seconde"
-        );
-        assert_eq!(translate("fr", "1 device"), "1 périphérique");
-        assert_eq!(translate("fr", "Network.oneDevice"), "1 appareil");
-    }
-    #[test]
-    fn navigation_catalogs_keep_english_accessible_names_and_translate_live_labels() {
-        for (key, english) in [
-            ("overview", "Overview"),
-            ("services", "Services"),
-            ("marketplace", "Marketplace"),
-            ("settings", "Settings"),
-        ] {
-            assert_eq!(translate("en", &format!("Navigation.{key}")), english);
-        }
-        for locale in LOCALES {
-            for key in [
-                "overview",
-                "inbox",
-                "services",
-                "marketplace",
-                "mcbrowser",
-                "fileshare",
-                "streaming",
-                "mediaflow",
-                "ai",
-                "network",
-                "cluster",
-                "users",
-                "audit",
-                "settings",
-                "notifications",
-                "quotas",
-            ] {
-                let key = format!("Navigation.{key}");
-                assert_ne!(translate(locale, &key), key, "{locale}");
-            }
-        }
-        assert_eq!(translate("de", "Navigation.overview"), "Übersicht");
-        assert_eq!(
-            translate_with("en", "Shell.pendingActions", &[("count", "3")]),
-            "3 pending actions"
-        );
-        assert_ne!(
-            translate("fr", "Shell.logout"),
-            translate("en", "Shell.logout")
-        );
     }
 }

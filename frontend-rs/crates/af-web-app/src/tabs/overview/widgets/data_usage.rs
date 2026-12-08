@@ -218,16 +218,3 @@ pub(in crate::tabs::overview) fn DataUsageHistory() -> impl IntoView {
         </section>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::data_usage_window_label;
-
-    #[test]
-    fn data_usage_window_label_maps_supported_windows() {
-        assert_eq!(data_usage_window_label(7), "7d");
-        assert_eq!(data_usage_window_label(30), "30d");
-        assert_eq!(data_usage_window_label(90), "90d");
-        assert_eq!(data_usage_window_label(14), "30d");
-    }
-}

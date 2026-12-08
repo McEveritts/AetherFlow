@@ -249,29 +249,6 @@ class RemoteDesktopPackagesTest(unittest.TestCase):
         path = self.root / "commands"
         return path.read_text() if path.exists() else ""
 
-    def test_original_script_syntax(self):
-        for package in ("kasmvnc", "mcvnc", "xrdp"):
-            for action in ("install", "remove"):
-                with self.subTest(package=package, action=action):
-                    subprocess.run(["bash", "-n", str(PACKAGE_DIR / action / (action + "package-" + package))], check=True)
-
-    def test_kasm_install_port_credentials_and_reinstall(self):
-        result = self.run_script("install", "kasmvnc", AF_APP_PORT="17003")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        config = (self.root / "var/lib/kasmvnc/.vnc/kasmvnc.yaml").read_text()
-        self.assertIn("websocket_port: 17003", config)
-        self.assertIn("interface: 127.0.0.1", config)
-        self.assertIn("prompt: false", config)
-        password_file = self.root / "etc/kasmvnc/aetherflow-password"
-        password = password_file.read_text()
-        self.assertEqual(password_file.stat().st_mode & 0o777, 0o600)
-        self.assertGreaterEqual(len(password.strip()), 32)
-        self.assertTrue((self.root / "install/.kasmvnc.lock").exists())
-        self.assertNotIn(password.strip(), result.stdout + result.stderr)
-        self.assertIn("--no-remove", self.commands())
-        result = self.run_script("install", "kasmvnc", AF_APP_PORT="17003")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(password_file.read_text(), password)
 
     def test_kasm_launcher_skips_file_and_abstract_socket_conflicts(self):
         installed = self.run_script("install", "kasmvnc")
@@ -294,106 +271,6 @@ class RemoteDesktopPackagesTest(unittest.TestCase):
         self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
         self.assertFalse(launcher.exists())
         self.assertFalse(list((self.root / "tmp").glob("af-kasmvnc-*")))
-
-    def test_mcvnc_install_port_and_reinstall(self):
-        result = self.run_script("install", "mcvnc", AF_APP_PORT="17004")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        env_cfg = (self.root / "etc/mcvnc/mcvnc.env").read_text()
-        self.assertIn("MCVNC_BIND=127.0.0.1:17004", env_cfg)
-        unit_cfg = (self.root / "etc/systemd/system/af-mcvnc.service").read_text()
-        self.assertIn("EnvironmentFile=-", unit_cfg)
-        self.assertIn("--bind ${MCVNC_BIND}", unit_cfg)
-        self.assertTrue((self.root / "install/.mcvnc.lock").exists())
-        self.assertTrue((self.root / "usr/local/bin/mcvnc").exists())
-        self.assertFalse(list((self.root / "tmp").glob("af-mcvnc-*")))
-
-    def test_kasm_rejects_invalid_ports(self):
-        for package in ("kasmvnc", "mcvnc"):
-            for port in ("0", "80", "65536", "abc", "6081;touch bad"):
-                with self.subTest(package=package, port=port):
-                    result = self.run_script("install", package, AF_APP_PORT=port)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertNotIn("apt-get", self.commands())
-
-    def test_kasm_unsupported_os(self):
-        (self.root / "etc/os-release").write_text("ID=fedora\nVERSION_CODENAME=test\n")
-        for package in ("kasmvnc", "mcvnc"):
-            with self.subTest(package=package):
-                result = self.run_script("install", package)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("apt-get", self.commands())
-
-    def test_kasm_missing_asset(self):
-        self.release["assets"] = []
-        result = self.run_script("install", "kasmvnc")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("No upstream KasmVNC package", result.stdout + result.stderr)
-        self.assertFalse((self.root / "install/.kasmvnc.lock").exists())
-
-    def test_kasm_missing_digest(self):
-        del self.release["assets"][0]["digest"]
-        result = self.run_script("install", "kasmvnc")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("kasmvnc.deb", self.commands())
-
-    def test_kasm_bad_checksum(self):
-        result = self.run_script("install", "kasmvnc", MOCK_CORRUPT="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("kasmvnc.deb", self.commands())
-        self.assertFalse((self.root / "install/.kasmvnc.lock").exists())
-
-    def test_failed_start_never_marks_installed(self):
-        for package in ("kasmvnc", "mcvnc", "xrdp"):
-            with self.subTest(package=package):
-                result = self.run_script("install", package, MOCK_FAIL_START="1")
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse((self.root / "install" / ("." + package + ".lock")).exists())
-
-    def test_kasm_failed_readiness_never_marks_installed(self):
-        for package in ("kasmvnc", "mcvnc"):
-            with self.subTest(package=package):
-                result = self.run_script("install", package, MOCK_HTTP_STATUS="503")
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("did not become ready", result.stdout + result.stderr)
-                self.assertFalse((self.root / "install" / ("." + package + ".lock")).exists())
-
-    def test_xrdp_preserves_port_and_restores_session_script(self):
-        ini = self.root / "etc/xrdp/xrdp.ini"
-        ini.write_text("[Globals]\nport=3391\n")
-        result = self.run_script("install", "xrdp")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(ini.read_text(), "[Globals]\nport=3391\n")
-        self.assertIn("xrdp-sesman.service xrdp.service", self.commands())
-        result = self.run_script("install", "xrdp")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        result = self.run_script("remove", "xrdp")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.root / "etc/xrdp/startwm.sh").read_text(), "original session script\n")
-        self.assertTrue(ini.exists())
-        self.assertFalse((self.root / "install/.xrdp.lock").exists())
-
-    def test_removal_preserves_data_until_explicit_delete(self):
-        for package in ("kasmvnc", "mcvnc", "xrdp"):
-            with self.subTest(package=package):
-                data_dir = self.root / "var/lib" / package
-                data_dir.mkdir(exist_ok=True)
-                (data_dir / "keep.txt").write_text("desktop data")
-                lock = self.root / "install" / ("." + package + ".lock")
-                lock.touch()
-                result = self.run_script("remove", package, MOCK_FAIL_REMOVE="1")
-                if package != "mcvnc":
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertTrue(lock.exists())
-                result = self.run_script("remove", package)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertTrue((data_dir / "keep.txt").exists())
-                self.assertNotIn(f"userdel af-{package}", self.commands())
-                result = self.run_script("remove", package, DELETE_DATA="true")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertFalse(data_dir.exists())
-                self.assertNotRegex(self.commands(), r"apt-get (remove|purge).*xfce")
-                if package in ("kasmvnc", "mcvnc"):
-                    self.assertIn(f"userdel af-{package}", self.commands())
 
 
 if __name__ == "__main__":

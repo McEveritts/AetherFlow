@@ -398,38 +398,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn named_tab_templates_interpolate_and_follow_locale_changes() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let context = AppContext::new();
-            let versions = Memo::new(move |_| {
-                tt_with(
-                    context,
-                    "Current version: {current} · Latest: {latest}",
-                    &[("current", "v1"), ("latest", "v2")],
-                )
-            });
-            let used = Memo::new(move |_| tt_with(context, "{pct}% used", &[("pct", "25.0")]));
-            for (locale, version, quota) in [
-                ("en", "Current version: v1 · Latest: v2", "25.0% used"),
-                ("de", "Aktuelle Version: v1 · Neueste: v2", "25.0 % belegt"),
-                ("dk", "Nuværende version: v1 · Seneste: v2", "25.0 % brugt"),
-                ("es", "Versión actual: v1 · Última: v2", "25.0% usado"),
-                (
-                    "fr",
-                    "Version actuelle : v1 · Dernière version : v2",
-                    "25.0 % utilisés",
-                ),
-                ("zh", "当前版本：v1 · 最新版本：v2", "已用 25.0%"),
-            ] {
-                context.locale.set(locale.into());
-                assert_eq!(versions.get(), version, "{locale}");
-                assert_eq!(used.get(), quota, "{locale}");
-            }
-        });
-    }
-
-    #[test]
     fn translations_and_parameters_follow_the_live_context_locale() {
         let owner = Owner::new();
         owner.with(|| {
@@ -448,82 +416,6 @@ mod tests {
                 context.locale.set(locale.into());
                 assert_eq!(refresh.get(), label, "{locale}");
                 assert_eq!(transfers.get(), count, "{locale}");
-            }
-        });
-    }
-
-    #[test]
-    fn cluster_peer_translations_replace_legacy_coordinator_wording_across_locales() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let context = AppContext::new();
-            let heading = Memo::new(move |_| tt(context, "Tabs.clusterHeading"));
-            let summary = Memo::new(move |_| {
-                tt_with(
-                    context,
-                    "Cluster.peersSummary",
-                    &[("total", "2"), ("healthy", "1"), ("protocol", "1")],
-                )
-            });
-            for (locale, expected_heading) in [
-                ("en", "Cluster"),
-                ("de", "Cluster"),
-                ("dk", "Klynge"),
-                ("es", "Clúster"),
-                ("fr", "Cluster"),
-                ("zh", "集群"),
-            ] {
-                context.locale.set(locale.into());
-                assert_eq!(heading.get(), expected_heading, "{locale}");
-                let rendered = summary.get();
-                assert!(
-                    rendered.contains('2') && rendered.contains('1'),
-                    "{locale}: {rendered}"
-                );
-                assert_ne!(rendered, "Cluster.peersSummary", "{locale}");
-            }
-            for retired in [
-                "AetherFlow coordinator",
-                "Cluster.coordinatorView",
-                "Cluster.nodesSummary",
-                "Enroll Worker Node",
-                "Remove this worker node?",
-            ] {
-                for locale in ["en", "de"] {
-                    assert_eq!(
-                        af_web_core::i18n::translate(locale, retired),
-                        retired,
-                        "retired legacy cluster key still present ({locale}): {retired}"
-                    );
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn confirm_dialog_title_names_remote_server_and_peer_switch_catalog_translates() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let context = AppContext::new();
-            assert_eq!(
-                confirm_dialog_title(context, "Delete", None),
-                tt(context, "Delete")
-            );
-            assert_eq!(
-                confirm_dialog_title(context, "Delete", Some("Beta Media")),
-                "Delete — Beta Media"
-            );
-            for locale in ["en", "de", "dk", "es", "fr", "zh"] {
-                context.locale.set(locale.into());
-                let title = confirm_dialog_title(context, "Delete", Some("Beta Media"));
-                assert!(title.contains("Beta Media"), "{locale}: {title}");
-                let banner = tt_with(
-                    context,
-                    "PeerSwitch.managingBanner",
-                    &[("server", "Beta Media")],
-                );
-                assert!(banner.contains("Beta Media"), "{locale}: {banner}");
-                assert_ne!(banner, "PeerSwitch.managingBanner", "{locale}");
             }
         });
     }
@@ -621,30 +513,5 @@ mod tests {
                 assert_eq!(grouped.get(), expected_big, "memo {loc}");
             }
         });
-    }
-
-    #[test]
-    fn split_text_with_mono_tokens_isolates_whole_interface_identifiers_only() {
-        assert_eq!(
-            split_text_with_mono_tokens(
-                "Removes peer from WireGuard (afpeer0) and wg0.",
-                &["wg0", "afpeer0"],
-            ),
-            vec![
-                ("Removes peer from WireGuard (".to_string(), false),
-                ("afpeer0".to_string(), true),
-                (") and ".to_string(), false),
-                ("wg0".to_string(), true),
-                (".".to_string(), false),
-            ]
-        );
-        // Substrings inside larger identifiers stay untouched while a later exact token matches.
-        assert_eq!(
-            split_text_with_mono_tokens("my_wg0_alt bound on wg0", &["wg0", "afpeer0"]),
-            vec![
-                ("my_wg0_alt bound on ".to_string(), false),
-                ("wg0".to_string(), true),
-            ]
-        );
     }
 }

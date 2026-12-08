@@ -36,17 +36,6 @@ pub(super) enum McBrowserEventTrigger {
 }
 
 impl McBrowserEventTrigger {
-    #[cfg(test)]
-    pub(super) const ALL: [Self; 7] = [
-        Self::UploadCompleted,
-        Self::EntryDeleted,
-        Self::FileSaved,
-        Self::EntryCopied,
-        Self::EntryRenamed,
-        Self::ShareCreated,
-        Self::ShareRevoked,
-    ];
-
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::UploadCompleted => "upload_completed",
@@ -56,19 +45,6 @@ impl McBrowserEventTrigger {
             Self::EntryRenamed => "entry_renamed",
             Self::ShareCreated => "share_created",
             Self::ShareRevoked => "share_revoked",
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) const fn pascal_name(self) -> &'static str {
-        match self {
-            Self::UploadCompleted => "UploadCompleted",
-            Self::EntryDeleted => "EntryDeleted",
-            Self::FileSaved => "FileSaved",
-            Self::EntryCopied => "EntryCopied",
-            Self::EntryRenamed => "EntryRenamed",
-            Self::ShareCreated => "ShareCreated",
-            Self::ShareRevoked => "ShareRevoked",
         }
     }
 

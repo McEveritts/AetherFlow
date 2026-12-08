@@ -27,11 +27,6 @@ pub use af_runner::blueprint::{
     write_file_atomic_mode, MasterCreds,
 };
 use af_runner::blueprint::{master_cred_paths, master_ha1, read_metadata_config};
-#[cfg(test)]
-use af_runner::blueprint::{
-    mutate_dispatcharr_port, mutate_pihole_toml, mutate_systemd_aspnetcore_urls,
-    mutate_yaml_section_key, native_app_spec,
-};
 
 tokio::task_local! {
     static BLUEPRINT_ADMISSION: std::sync::Arc<af_release::ReleaseLockGuard>;
@@ -254,8 +249,6 @@ pub use blueprint_apply::{
     sync_master_credentials_to_installed_apps, BlueprintConfigSummary,
 };
 
-#[cfg(test)]
-use network_vhost::startup_app_ingress_config;
 use network_vhost::sync_apache_app_vhost_with_tls;
 pub use network_vhost::{
     detect_lan_ip, detect_lan_ip_strict, provision_all_installed_app_subdomains,
@@ -267,8 +260,6 @@ pub use network_vhost::{
     update_pihole_toml_hosts,
 };
 
-#[cfg(test)]
-use runtime_meta::parse_runner_app_meta;
 use runtime_meta::request_runner_unix;
 pub(crate) use runtime_meta::{
     app_runtime_meta_epoch, cached_app_runtime_meta, collect_native_url_base_meta,

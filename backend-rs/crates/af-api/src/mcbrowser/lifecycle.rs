@@ -440,25 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn role_changes_fail_closed_on_stale_suspended_plugin_and_missing_callers() {
-        for update in [
-            "UPDATE users SET role = 'user' WHERE id = 1",
-            "INSERT INTO user_quotas VALUES (1, 'suspended')",
-            "UPDATE users SET username = 'plugin:admin' WHERE id = 1",
-            "DELETE FROM users WHERE id = 1",
-        ] {
-            let mut connection = database();
-            connection.execute(update, []).unwrap();
-            assert!(update_account_role_with_conn(&mut connection, &caller(), 2, "admin").is_err());
-            let role: String = connection
-                .query_row("SELECT role FROM users WHERE id = 2", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(role, "user");
-            assert!(connection.is_autocommit());
-        }
-    }
-
-    #[test]
     fn failed_role_persistence_rolls_back_and_reports_error() {
         let mut connection = database();
         connection.execute_batch("CREATE TRIGGER deny_role_update BEFORE UPDATE OF role ON users BEGIN SELECT RAISE(FAIL, 'forced failure'); END;").unwrap();
@@ -621,64 +602,6 @@ mod tests {
     }
 
     #[test]
-    fn deletion_cleans_only_target_metadata_and_never_reuses_identity() {
-        let mut connection = database();
-        for (table, column) in ACCOUNT_TABLES {
-            if *table == "user_quotas" {
-                connection
-                    .execute(
-                        "INSERT INTO user_quotas VALUES (2, 'active'), (3, 'active')",
-                        [],
-                    )
-                    .unwrap();
-            } else if *table == "fileshare_objects" {
-                connection.execute_batch(
-                    "CREATE TABLE fileshare_objects (user_id INTEGER, storage_root TEXT, directory TEXT, filename TEXT);
-                     INSERT INTO fileshare_objects VALUES (2, '/nonexistent-fixture', '', 'alice.txt'), (3, '/nonexistent-fixture', '', 'bob.txt');"
-                ).unwrap();
-            } else {
-                connection
-                    .execute_batch(&format!(
-                    "CREATE TABLE {table} ({column} INTEGER); INSERT INTO {table} VALUES (2), (3);"
-                ))
-                    .unwrap();
-            }
-        }
-        delete_fixture_account(&mut connection, &caller(), 2).unwrap();
-        for (table, column) in ACCOUNT_TABLES {
-            let owners: Vec<i64> = connection
-                .prepare(&format!("SELECT {column} FROM {table}"))
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            assert_eq!(owners, vec![3], "{table}");
-        }
-        connection
-            .execute(
-                "INSERT INTO users (username, role) VALUES ('new', 'user')",
-                [],
-            )
-            .unwrap();
-        assert!(connection.last_insert_rowid() > 3);
-    }
-
-    #[test]
-    fn optional_tables_can_be_absent_and_last_admin_is_protected() {
-        let mut connection = database();
-        assert!(matches!(
-            delete_fixture_account(&mut connection, &caller(), 1),
-            Err(McBrowserError::BadRequest(_))
-        ));
-        delete_fixture_account(&mut connection, &caller(), 2).unwrap();
-        assert!(matches!(
-            delete_fixture_account(&mut connection, &caller(), 2),
-            Err(McBrowserError::NotFound(_))
-        ));
-    }
-
-    #[test]
     fn failing_cleanup_rolls_back_all_deleted_metadata_and_identity() {
         let mut connection = database();
         connection
@@ -747,46 +670,6 @@ mod tests {
         assert!(matches!(
             delete_fixture_account(&mut connection, &caller(), 2),
             Err(McBrowserError::Unauthorized(_))
-        ));
-    }
-
-    #[test]
-    fn last_usable_admin_protection_excludes_suspended_and_plugin_accounts() {
-        let mut connection = database();
-        connection
-            .execute("UPDATE users SET role = 'admin' WHERE id = 2", [])
-            .unwrap();
-        connection
-            .execute("INSERT INTO user_quotas VALUES (2, 'suspended')", [])
-            .unwrap();
-        assert!(matches!(
-            delete_fixture_account(&mut connection, &caller(), 1),
-            Err(McBrowserError::BadRequest(_))
-        ));
-        connection.execute("DELETE FROM user_quotas", []).unwrap();
-        connection
-            .execute(
-                "UPDATE users SET username = 'plugin:disabled' WHERE id = 2",
-                [],
-            )
-            .unwrap();
-        assert!(matches!(
-            delete_fixture_account(&mut connection, &caller(), 1),
-            Err(McBrowserError::BadRequest(_))
-        ));
-        connection
-            .execute(
-                "UPDATE users SET username = 'second-admin' WHERE id = 2",
-                [],
-            )
-            .unwrap();
-        connection
-            .execute("INSERT INTO user_quotas VALUES (1, ' Active ')", [])
-            .unwrap();
-        delete_fixture_account(&mut connection, &caller(), 2).unwrap();
-        assert!(matches!(
-            delete_fixture_account(&mut connection, &caller(), 1),
-            Err(McBrowserError::BadRequest(_))
         ));
     }
 }

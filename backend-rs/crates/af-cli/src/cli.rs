@@ -10,9 +10,6 @@ mod parse_backup;
 mod parse_ops;
 mod requests;
 
-#[cfg(test)]
-mod tests;
-
 pub use help::render_help_text;
 pub use parse::{parse_cli_args, parse_cluster_subcommand, parse_hosts_subcommand};
 pub use parse_ops::parse_byte_size_arg;

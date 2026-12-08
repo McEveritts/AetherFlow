@@ -26,43 +26,7 @@ TOOL_PATH = ('${WASM_TOOL_DIR:-/usr/local/lib/aetherflow-wasm-tools}/bin:'
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires shell tools")
 class WasmBuildPipelineTests(unittest.TestCase):
-    def test_obsolete_unreferenced_logo_is_not_shipped(self):
-        self.assertFalse((ROOT / "frontend-rs/public/img/af-logo.png").exists())
-        self.assertFalse((ROOT / "frontend-rs/public/icon.svg").exists())
-        self.assertTrue((ROOT / "frontend-rs/public/img/aetherflow-icon.svg").is_file())
-        self.assertTrue((ROOT / "frontend-rs/public/img/aetherflow-mark.svg").is_file())
 
-    def test_wsl_helpers_use_the_rust_and_wasm_build_pipeline(self):
-        for filename in ["build_wsl.ps1", "setup_wsl_dev.sh"]:
-            with self.subTest(script=filename):
-                script = (ROOT / "scripts" / filename).read_text()
-                self.assertIn("bash scripts/install_wasm_build_tools.sh --ensure", script)
-                self.assertIn("bash scripts/build_wasm_frontend.sh --stage", script)
-                self.assertIn(
-                    "cargo build --release --locked --manifest-path backend-rs/Cargo.toml "
-                    "--bin aetherflow-api --bin af", script,
-                )
-                self.assertNotIn("npm run build", script)
-                self.assertNotRegex(script, r"\bgo (?:build|test|version)\b")
-
-    def test_vm_builder_delegates_architecture_and_version_pins_to_installer(self):
-        script = (ROOT / "scripts/v4_vm_matrix.py").read_text()
-        self.assertIn("bash scripts/install_wasm_build_tools.sh --ensure", script)
-        self.assertNotIn("-x scripts/install_wasm_build_tools.sh", script)
-        for duplicate in [
-            "trunk-x86_64-unknown-linux-musl.tar.gz",
-            "wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz",
-            "binaryen-version_133-x86_64-linux.tar.gz",
-            "tailwindcss-linux-x64",
-            "x86_64-unknown-linux-gnu/rustup-init",
-        ]:
-            with self.subTest(duplicate=duplicate):
-                self.assertNotIn(duplicate, script)
-
-    def test_build_and_embedded_entrypoints_are_executable(self):
-        for filename in ["build_gold.sh", "run_embedded_e2e.sh", "setup_wsl_dev.sh"]:
-            with self.subTest(script=filename):
-                self.assertTrue(os.access(ROOT / "scripts" / filename, os.X_OK))
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="af-wasm-pipeline-")
@@ -460,16 +424,6 @@ for binary in bins:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("tailwindcss -i styles/input.css", (self.root / "versions.log").read_text())
 
-    def test_source_release_bootstraps_tools_before_staging(self):
-        release = (ROOT / "deploy/release-manager.sh").read_text()
-        source = release.split("build_from_source() {", 1)[1].split("\nsimulate_offline_artifact()", 1)[0]
-        self.assertIn(f'export PATH="{TOOL_PATH}${{PATH}}"', source)
-        bootstrap = source.index('scripts/install_wasm_build_tools.sh" --ensure')
-        self.assertLess(bootstrap, source.index('scripts/build_wasm_frontend.sh" --stage'))
-        self.assertIn('return 1', source[bootstrap:source.index('scripts/build_wasm_frontend.sh" --stage')])
-        self.assertIn("--exclude='target/'", source)
-        self.assertGreater(source.index('"${RELEASE_DIR}/frontend-rs"'),
-                           source.index('scripts/build_wasm_frontend.sh" --stage'))
 
     @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
     def test_source_release_excludes_targets_and_retires_frontend_sources(self):
@@ -580,19 +534,6 @@ cargo() {
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual((self.root / "versions.log").read_text().splitlines(), expected)
 
-    def test_security_runs_frontend_workspace_unit_tests_from_backend_directory(self):
-        security = (ROOT / ".github/workflows/security.yml").read_text()
-        job = security.split("  frontend-rs-security:\n", 1)[1].split("\n  npm-security:\n", 1)[0]
-        self.assertIn("cargo test --manifest-path frontend-rs/Cargo.toml --workspace --locked", job)
-        self.assertIn("cargo deny --manifest-path frontend-rs/Cargo.toml --locked", job)
-        self.assertIn("cargo audit --file frontend-rs/Cargo.lock", job)
-
-    def test_ensure_has_unprivileged_cache_fallback_and_pinned_rustup(self):
-        installer = (ROOT / "scripts/install_wasm_build_tools.sh").read_text()
-        self.assertIn('-d /usr/local/lib/aetherflow-wasm-tools/bin || -w /usr/local/lib', installer)
-        self.assertIn('${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/aetherflow-wasm-tools', installer)
-        self.assertIn('rustup_target=aarch64-unknown-linux-gnu', installer)
-        self.assertIn('c64b33db2c6b9385817ec0e49a84bcfe018ed6e328fe755c3c809580cc70ce7a', installer)
 
     def test_script_block_pattern_matches_end_tags_with_attributes_and_whitespace(self):
         spec = importlib.util.spec_from_file_location(

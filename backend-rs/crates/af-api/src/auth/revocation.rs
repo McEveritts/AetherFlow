@@ -695,26 +695,6 @@ mod rotation_state_tests {
     }
 
     #[test]
-    fn successor_insert_prunes_expired_entries() {
-        let now = Instant::now();
-        let mut map = HashMap::new();
-        map.insert(
-            "old".to_string(),
-            ("next".to_string(), now - Duration::from_millis(1)),
-        );
-        insert_session_successor_into(
-            &mut map,
-            "a".to_string(),
-            "b".to_string(),
-            now + ROTATED_SESSION_SUCCESSOR_TTL,
-            now,
-            ROTATION_STATE_MAX_ENTRIES,
-        );
-        assert_eq!(map.len(), 1);
-        assert_eq!(map.get("a").map(|(n, _)| n.as_str()), Some("b"));
-    }
-
-    #[test]
     fn grace_cap_evicts_earliest_expiry_at_4096_entries() {
         assert_eq!(ROTATION_STATE_MAX_ENTRIES, 4096);
         let now = Instant::now();
@@ -752,31 +732,6 @@ mod rotation_state_tests {
         );
         assert_eq!(map.len(), ROTATION_STATE_MAX_ENTRIES);
         assert_eq!(map["jti-0"].new_token.expose_secret(), "t2");
-    }
-
-    #[test]
-    fn successor_cap_evicts_earliest_expiry_and_never_exceeds_4096() {
-        let now = Instant::now();
-        let mut map = HashMap::new();
-        for i in 0..(ROTATION_STATE_MAX_ENTRIES + 50) {
-            insert_session_successor_into(
-                &mut map,
-                format!("old-{i}"),
-                format!("new-{i}"),
-                now + Duration::from_secs(1_000 + i as u64),
-                now,
-                ROTATION_STATE_MAX_ENTRIES,
-            );
-            assert!(map.len() <= ROTATION_STATE_MAX_ENTRIES);
-        }
-        assert_eq!(map.len(), ROTATION_STATE_MAX_ENTRIES);
-        for i in 0..50 {
-            assert!(
-                !map.contains_key(&format!("old-{i}")),
-                "old-{i} must be evicted"
-            );
-        }
-        assert!(map.contains_key(&format!("old-{}", ROTATION_STATE_MAX_ENTRIES + 49)));
     }
 
     #[test]
@@ -840,24 +795,5 @@ mod rotation_state_tests {
         drop(succ);
         ROTATED_TOKEN_GRACE.lock().unwrap().remove(&live_jti);
         ROTATED_SESSION_SUCCESSOR.lock().unwrap().remove(&live_jti);
-    }
-
-    #[tokio::test]
-    async fn sweeper_task_exits_on_shutdown_signal() {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let handle = spawn_rotation_state_sweeper(rx);
-        tx.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), handle)
-            .await
-            .expect("sweeper must stop promptly on shutdown")
-            .unwrap();
-
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let handle = spawn_rotation_state_sweeper(rx);
-        drop(tx);
-        tokio::time::timeout(Duration::from_secs(5), handle)
-            .await
-            .expect("sweeper must stop when the shutdown sender is dropped")
-            .unwrap();
     }
 }

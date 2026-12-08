@@ -23,7 +23,7 @@ use telemetry::{websocket_message_for_peer_session, websocket_message_for_sessio
 #[cfg(test)]
 use tickets::{
     classify_revocation_recv, consume_live_ws_ticket, refresh_ws_authorization,
-    RevocationWakeOutcome, WsPeerBinding, WsTicketEntry,
+    RevocationWakeOutcome, WsPeerBinding,
 };
 pub use tickets::{
     handle_issue_ws_ticket, handle_websocket, issue_ws_ticket_for_session,

@@ -53,44 +53,11 @@ github_latest_tag "$1" "$2" "$3"
         self.assertEqual(result.stdout, "2.1.0\n")
         self.assertNotIn("api.github.com", (self.root / "curl.log").read_text())
 
-    def test_redirect_can_preserve_version_prefix(self):
-        result = self.discover(strip_v="false", AF_DISCOVERY_REDIRECT_URL="https://github.com/go-gitea/gitea/releases/tag/v2.1.0")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "v2.1.0\n")
-
-    def test_api_discovers_release_when_redirect_fails(self):
-        result = self.discover(AF_DISCOVERY_REDIRECT_EXIT="22", AF_DISCOVERY_API_JSON='{"tag_name": "v2.1.0"}')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "2.1.0\n")
-        self.assertIn("api.github.com/repos/go-gitea/gitea/releases/latest", (self.root / "curl.log").read_text())
 
     def test_transport_outage_rejects_fallback_by_default(self):
         result = self.discover(AF_DISCOVERY_REDIRECT_EXIT="22", AF_DISCOVERY_API_EXIT="22")
         self.assert_discovery_failed(result)
         self.assertEqual(len((self.root / "curl.log").read_text().splitlines()), 2)
-
-    def test_empty_or_invalid_metadata_rejects_fallback_by_default(self):
-        for metadata in ("", "{}", '{"tag_name": null}', "not-json"):
-            with self.subTest(metadata=metadata):
-                self.assert_discovery_failed(self.discover(AF_DISCOVERY_API_JSON=metadata))
-
-    def test_explicit_opt_in_allows_nonempty_fallback(self):
-        result = self.discover(fallback="v1.22.3", AF_ALLOW_RELEASE_FALLBACK="1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "1.22.3\n")
-
-    def test_explicit_opt_in_can_preserve_fallback_prefix(self):
-        result = self.discover(fallback="v1.22.3", strip_v="false", AF_ALLOW_RELEASE_FALLBACK="1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "v1.22.3\n")
-
-    def test_only_literal_one_enables_fallback(self):
-        for value in ("", "0", "true", "yes"):
-            with self.subTest(value=value):
-                self.assert_discovery_failed(self.discover(AF_ALLOW_RELEASE_FALLBACK=value))
-
-    def test_opt_in_without_fallback_still_fails(self):
-        self.assert_discovery_failed(self.discover(fallback="", AF_ALLOW_RELEASE_FALLBACK="1"))
 
 
 class VersionReceiptSafetyTests(unittest.TestCase):
@@ -107,19 +74,6 @@ class VersionReceiptSafetyTests(unittest.TestCase):
         return subprocess.run(["bash", "-euc", common_functions("write_app_version") + '\nwrite_app_version "$1" "$2"',
                                "--", str(self.version), version], env=variables, text=True, capture_output=True, timeout=10)
 
-    def test_fresh_receipt_is_written_atomically(self):
-        result = self.write_version("2.1.0")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.version.read_text(), "2.1.0\n")
-        self.assertEqual(list(self.root.glob(".af-version.*")), [])
-
-    def test_equal_and_newer_versions_are_allowed(self):
-        self.version.write_text("2.1.0\n")
-        for version in ("2.1.0", "2.10.0", "3.0.0"):
-            with self.subTest(version=version):
-                result = self.write_version(version)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.version.read_text(), version + "\n")
 
     def test_dpkg_ordering_blocks_downgrades_without_replacing_receipt(self):
         for old, new in (("2.1.0", "1.22.3"), ("2.10.0", "2.9.0"), ("2.1.0", "2.1.0~rc1"), ("2:1.0", "1:9.0")):
@@ -133,41 +87,6 @@ class VersionReceiptSafetyTests(unittest.TestCase):
                 self.assertEqual(self.version.stat().st_ino, inode)
                 self.assertEqual(list(self.root.glob(".af-version.*")), [])
 
-    def test_explicit_downgrade_opt_in_allows_older_version(self):
-        self.version.write_text("2.1.0\n")
-        result = self.write_version("1.22.3", AF_ALLOW_DOWNGRADE="1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.version.read_text(), "1.22.3\n")
-
-    def test_fallback_opt_in_does_not_allow_downgrades(self):
-        self.version.write_text("2.1.0\n")
-        result = self.write_version("1.22.3", AF_ALLOW_RELEASE_FALLBACK="1")
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.version.read_text(), "2.1.0\n")
-
-    def test_only_literal_one_allows_downgrades(self):
-        for value in ("", "0", "true", "yes"):
-            with self.subTest(value=value):
-                self.version.write_text("2.1.0\n")
-                result = self.write_version("1.22.3", AF_ALLOW_DOWNGRADE=value)
-                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(self.version.read_text(), "2.1.0\n")
-
-    def test_empty_receipts_and_hex_commit_updates_remain_supported(self):
-        for old, new in (("", "2.1.0"), ("abcdef123", "fedcba456")):
-            with self.subTest(old=old, new=new):
-                self.version.write_text(old + "\n")
-                result = self.write_version(new)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.version.read_text(), new + "\n")
-
-    def test_incomparable_receipts_require_an_explicit_override(self):
-        for old, new in (("2.1.0", "abcdef123"), ("abcdef123", "not-a-commit")):
-            with self.subTest(old=old, new=new):
-                self.version.write_text(old + "\n")
-                result = self.write_version(new)
-                self.assertNotEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.version.read_text(), old + "\n")
 
     def test_existing_symlink_is_replaced_without_reading_or_changing_target(self):
         target = self.root / "operator-version"

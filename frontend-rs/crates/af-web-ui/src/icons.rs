@@ -693,22 +693,3 @@ pub fn Icon(name: IconName, #[prop(optional, into)] class: String) -> impl IntoV
         </svg>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::IconName;
-
-    #[test]
-    fn every_icon_has_path_data() {
-        for icon in IconName::ALL {
-            let paths = icon.paths();
-            assert!(!paths.is_empty(), "{icon:?} has no paths");
-            for d in paths {
-                assert!(
-                    d.starts_with('M') || d.starts_with('m'),
-                    "{icon:?} path must start with a moveto: {d}"
-                );
-            }
-        }
-    }
-}

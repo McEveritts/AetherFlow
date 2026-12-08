@@ -796,12 +796,6 @@ impl TranscodeRuntimeState {
         Self::count_local_pids(&map)
     }
 
-    /// Prunes dead local PIDs and returns the total live local job count across resources.
-    #[cfg(test)]
-    pub(crate) fn prune_and_count_local_jobs(&self) -> usize {
-        self.prune_and_count_local_jobs_by_resource().total()
-    }
-
     /// Atomically prunes dead local PIDs, checks that fewer than `max_jobs` local jobs are using
     /// `resource`, and records `pid` against that resource under a single mutex acquisition so
     /// concurrent local dispatches cannot overshoot the per-resource cap. Jobs on the other
@@ -969,14 +963,6 @@ impl TranscodeRuntimeState {
             .worker_socket_override
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(path);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_remote_start_timeout(&self, timeout: Duration) {
-        *self
-            .remote_start_timeout
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = timeout;
     }
 
     #[cfg(test)]

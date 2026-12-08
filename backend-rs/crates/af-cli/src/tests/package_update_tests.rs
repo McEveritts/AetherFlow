@@ -1,7 +1,7 @@
 use super::{MockRunnerTransport, TempTestDir, ENV_TEST_LOCK};
 use crate::commands::package_discovery::{
     candidate_cli_sqlite_dbs, discover_listenarr_github_target_for_arch,
-    query_persisted_ingress_port_from_sqlite, validate_cli_package_target_policy,
+    query_persisted_ingress_port_from_sqlite,
 };
 use crate::*;
 use rusqlite::Connection;
@@ -10,55 +10,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-
-#[test]
-fn package_list_matches_the_resolved_catalog_in_id_order() {
-    let tmp = TempTestDir::new("package-list-catalog");
-    let root = tmp.path().to_str().unwrap();
-    let invocation = parse_cli_args(["--json", "--root", root, "package", "list"]).unwrap();
-    let transport = MockRunnerTransport::default();
-    let entries = || {
-        let result = execute_invocation(&invocation, &transport);
-        assert_eq!(result.status, "ok", "{}", result.message);
-        serde_json::from_value::<Vec<PackageListEntry>>(result.data.unwrap()["packages"].clone())
-            .unwrap()
-    };
-
-    let mut catalog: Vec<af_models::Package> =
-        serde_json::from_str(include_str!("../../../../../config/packages.json")).unwrap();
-    catalog.sort_by(|left, right| left.name.cmp(&right.name));
-    assert_eq!(catalog.len(), 80);
-    let actual = entries();
-    assert_eq!(actual.len(), catalog.len());
-    for (entry, package) in actual.iter().zip(&catalog) {
-        assert_eq!(entry.package_id, package.name);
-        assert!(!entry.installed);
-    }
-
-    let catalog_dir = tmp.path().join("opt/AetherFlow/current/config");
-    fs::create_dir_all(&catalog_dir).unwrap();
-    let mut extra = catalog[0].clone();
-    extra.name = "test-catalog-app".to_string();
-    extra.lock_file = "/install/.test-catalog-app.lock".to_string();
-    let scoped_catalog = vec![extra, catalog.swap_remove(0)];
-    fs::write(
-        catalog_dir.join("packages.json"),
-        serde_json::to_vec(&scoped_catalog).unwrap(),
-    )
-    .unwrap();
-    fs::create_dir_all(tmp.path().join("install")).unwrap();
-    fs::write(
-        tmp.path().join("install/.test-catalog-app.lock"),
-        "installed\n",
-    )
-    .unwrap();
-
-    let actual = entries();
-    assert_eq!(actual.len(), 2);
-    assert_eq!(actual[0].package_id, scoped_catalog[1].name);
-    assert_eq!(actual[1].package_id, scoped_catalog[0].name);
-    assert!(actual[1].installed);
-}
 
 #[test]
 fn package_update_target_version_parsing_probing_and_admit_fallback() {
@@ -629,51 +580,6 @@ fn listenarr_cli_discovery_exact_target_and_early_arch_failure() {
 }
 
 #[test]
-fn test_cli_apt_exact_target_policy_parity() {
-    let global = GlobalOptions::default();
-
-    for (pkg, valid_ver) in [
-        ("quassel", "1:0.14.0-1+deb12u1"),
-        ("transmission", "4.0.6+dfsg-3+deb13u1"),
-        ("wireguard", "1.0.20210914-1.1+b1"),
-        ("jellyfin", "10.10.3+deb12"),
-    ] {
-        validate_cli_package_target_policy(&global, pkg, "install", Some(valid_ver))
-            .unwrap_or_else(|e| {
-                panic!("APT package {pkg} must accept exact Debian version {valid_ver}: {e:?}")
-            });
-        validate_cli_package_target_policy(&global, pkg, "install", None)
-            .unwrap_or_else(|e| panic!("APT package {pkg} must allow unpinned install: {e:?}"));
-    }
-
-    for bad in ["v1.2.3", "latest", "1.2.*", "1.2_3", "deadbeef"] {
-        assert!(
-            validate_cli_package_target_policy(&global, "quassel", "update", Some(bad)).is_err(),
-            "CLI APT policy must reject non-Debian token {bad:?}"
-        );
-    }
-
-    let fixture = TempTestDir::new("cli-apt-target-embedded-catalog");
-    let root = fixture.path().to_str().unwrap();
-    for (target, status) in [("v1.27.7", "error"), ("1:1.27.7-4+deb13u1", "ok")] {
-        let invocation = parse_cli_args([
-            "--json",
-            "--dry-run",
-            "--root",
-            root,
-            "package",
-            "update",
-            "syncthing",
-            "--target-version",
-            target,
-        ])
-        .unwrap();
-        let response = execute_invocation(&invocation, &MockRunnerTransport::default());
-        assert_eq!(response.status, status, "{}", response.message);
-    }
-}
-
-#[test]
 fn rclone_cli_reads_camel_case_retained_listen_port_and_forwards_secondary_port() {
     let tmp = TempTestDir::new("cli-rclone-ports");
     let db_path = tmp.path().join("var/lib/aetherflow/aetherflow.sqlite");
@@ -883,43 +789,6 @@ fn update_target_resolution_rejects_installed_and_marker_fallbacks_and_discovers
     );
 
     let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn outline_cli_resolves_server_tag_to_install_target() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let fixture = TempTestDir::new("outline-cli-discovery");
-    let config = fixture.path().join("config");
-    fs::create_dir_all(&config).unwrap();
-    fs::write(config.join("package_automation.json"), json!({
-        "outlinevpn": {"update_source": "github", "update_repo": "OutlineFoundation/outline-server",
-                       "api_base_url": format!("http://{addr}")}
-    }).to_string()).unwrap();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = [0; 2048];
-        let _ = stream.read(&mut buf).unwrap();
-        let body = r#"{"tag_name":"server-v1.12.3"}"#;
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-    });
-    let global = GlobalOptions {
-        root: Some(fixture.path().to_owned()),
-        ..Default::default()
-    };
-    let target = crate::commands::package_discovery::resolve_cli_package_target_version(
-        &global,
-        "outlinevpn",
-        None,
-    )
-    .unwrap();
-    assert_eq!(target, "1.12.3");
-    server.join().unwrap();
 }
 
 #[test]

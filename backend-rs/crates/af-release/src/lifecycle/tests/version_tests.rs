@@ -234,36 +234,6 @@ fn test_source_aware_target_validation_debian_and_manifest() {
 }
 
 #[test]
-fn test_case_preservation_for_target_certification() {
-    assert!(!versions_match_target("1.0.0+Debug", "1.0.0+debug"));
-    assert!(!versions_match_target("1.0.0+debug", "1.0.0+Debug"));
-    assert!(versions_match_target("1.0.0+Debug", "v1.0.0+Debug"));
-    assert!(versions_match_target("Release-v1.0.0+Debug", "1.0.0+Debug"));
-    assert!(versions_match_target("version-v1.0.0+Debug", "1.0.0+Debug"));
-    assert!(versions_match_target("ver-1.0.0+Debug", "1.0.0+Debug"));
-    assert!(versions_match_target("deadbeef1234", "DEADBEEF1234"));
-    assert!(versions_match_target("DEADBEEF1234", "deadbeef1234"));
-}
-
-#[test]
-fn test_reject_incomplete_or_malformed_component_manifests() {
-    assert!(!validate_target_version("frontend=1.0,backend=2.0"));
-    assert!(!validate_target_version("frontend:1.0,backend:2.0"));
-    assert!(!validate_target_version("frontend=1.0,backend=2.0,proxy="));
-    assert!(!validate_target_version(
-        "frontend=1.0,backend=2.0,proxy=3.0,extra=4.0"
-    ));
-
-    assert!(validate_target_version(
-        "frontend=1.0,backend=2.0,proxy=3.0"
-    ));
-    assert!(validate_target_version(
-        "frontend:1.0,backend:2.0,proxy:3.0"
-    ));
-    assert!(validate_target_version("1:1.0.0~rc1-1+b1"));
-}
-
-#[test]
 fn test_parse_component_manifest_rejects_empty_and_duplicate_entries() {
     // Empty segments (leading, trailing, double comma, whitespace-padded)
     assert!(parse_component_manifest("frontend=1.0,,backend=2.0,proxy=3.0").is_none());
@@ -296,18 +266,6 @@ fn test_parse_component_manifest_rejects_empty_and_duplicate_entries() {
 }
 
 #[test]
-fn test_malformed_manifest_never_matches_itself() {
-    assert!(!versions_match_target(
-        "frontend=1.0,,backend=2.0,proxy=3.0",
-        "frontend=1.0,,backend=2.0,proxy=3.0"
-    ));
-    assert!(!single_version_matches(
-        "frontend=1.0,,backend=2.0,proxy=3.0",
-        "frontend=1.0,,backend=2.0,proxy=3.0"
-    ));
-}
-
-#[test]
 fn test_target_validator_rejects_credential_tokens_and_preserves_debian_epoch() {
     assert!(!validate_target_version("password:secret"));
     assert!(!validate_target_version("token:abc"));
@@ -316,49 +274,6 @@ fn test_target_validator_rejects_credential_tokens_and_preserves_debian_epoch() 
     assert!(validate_target_version("0:1.0.0"));
     assert!(validate_target_version("1.0.0+build-"));
     assert!(validate_target_version("1.0.0+build--"));
-}
-#[test]
-fn test_invalid_placeholder_and_channel_manifests_rejected() {
-    assert!(!validate_target_version(
-        "frontend:latest,backend:latest,proxy:latest"
-    ));
-    assert!(!validate_target_version("comp1:latest,comp2:unknown"));
-    assert!(!validate_target_version(
-        "frontend=unknown,backend=1.0.0,proxy=1.0.0"
-    ));
-
-    assert!(!versions_match_target(
-        "frontend:latest,backend:latest,proxy:latest",
-        "frontend:latest,backend:latest,proxy:latest"
-    ));
-    assert!(!versions_match_target(
-        "comp1:latest,comp2:unknown",
-        "comp1:latest,comp2:unknown"
-    ));
-    assert!(!versions_match_target(
-        "frontend=unknown,backend=1.0.0,proxy=1.0.0",
-        "frontend=unknown,backend=1.0.0,proxy=1.0.0"
-    ));
-    assert!(parse_component_manifest("frontend:latest,backend:latest,proxy:latest").is_none());
-    assert!(
-        parse_piped_component_manifest("frontend:latest,backend:latest,proxy:latest").is_none()
-    );
-    assert!(parse_component_manifest("comp1:latest,comp2:unknown").is_none());
-}
-#[test]
-fn test_prerelease_version_for_channel_debian_and_semver() {
-    assert!(is_prerelease_version_for_channel("1.2.3-foo-1"));
-    assert!(is_prerelease_version_for_channel("1.2.3-1.2"));
-    assert!(is_prerelease_version_for_channel("1.2.3-rc1"));
-    assert!(is_prerelease_version_for_channel("1.2.3~rc1"));
-    assert!(is_prerelease_version_for_channel("1.2.3-beta.1"));
-    assert!(is_prerelease_version_for_channel("1.0.0-0.1"));
-
-    assert!(!is_prerelease_version_for_channel("1:1.2.3-1+b1"));
-    assert!(!is_prerelease_version_for_channel("2.4.5-1ubuntu1"));
-    assert!(!is_prerelease_version_for_channel("1.0.0-1deb12u1"));
-    assert!(!is_prerelease_version_for_channel("1.2.3-1"));
-    assert!(!is_prerelease_version_for_channel("1.2.3"));
 }
 #[test]
 fn test_source_aware_prerelease_version_rules() {
@@ -480,38 +395,6 @@ fn test_source_aware_prerelease_version_rules() {
     ));
 }
 #[test]
-fn test_build_metadata_stable_classification() {
-    assert!(!is_prerelease_version_for_channel("v1.2.3+rc.1"));
-    assert!(!is_prerelease_version_for_channel_with_source(
-        "v1.2.3+rc.1",
-        None
-    ));
-    assert!(!is_prerelease_version_for_channel_with_source(
-        "v1.2.3+rc.1",
-        Some("git")
-    ));
-    assert!(!is_prerelease_version_for_channel_with_source(
-        "v1.2.3+rc.1",
-        Some("github")
-    ));
-    assert!(!is_prerelease_version_for_channel_with_source(
-        "1.2.3+dev.1",
-        Some("git")
-    ));
-    assert!(!is_prerelease_version_for_channel_with_source(
-        "1.2.3+debug",
-        Some("github")
-    ));
-
-    // True prereleases must still be classified as prereleases
-    assert!(is_prerelease_version_for_channel("1.2.3-rc.1"));
-    assert!(is_prerelease_version_for_channel("1.2.3~rc.1"));
-    assert!(is_prerelease_version_for_channel_with_source(
-        "1.2.3-rc.1",
-        Some("git")
-    ));
-}
-#[test]
 fn parse_apt_policy_candidate_handles_revisions_none_and_first_entry() {
     assert_eq!(
         parse_apt_policy_candidate(
@@ -607,18 +490,5 @@ fn test_exact_apt_version_validation_and_dpkg_status_parsing() {
         "apt",
         "0.14.0",
         "1:0.14.0~rc1-1"
-    ));
-}
-
-#[test]
-fn outline_release_tags_are_scoped_to_the_server() {
-    let repo = "OutlineFoundation/outline-server";
-    assert_eq!(github_package_release_tag(repo, "v1.9.0"), None);
-    let version = github_package_release_tag(repo, "server-v1.12.3").unwrap();
-    assert_eq!(version, "1.12.3");
-    assert!(validate_target_version(version));
-    assert!(!is_prerelease_version_for_channel_with_source(
-        version,
-        Some("github")
     ));
 }

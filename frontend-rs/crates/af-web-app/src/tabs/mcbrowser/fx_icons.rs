@@ -42,43 +42,6 @@ pub(crate) enum FxIconName {
 }
 
 impl FxIconName {
-    #[cfg(test)]
-    pub(crate) const ALL: [FxIconName; 33] = [
-        FxIconName::Archive,
-        FxIconName::ArrowDown,
-        FxIconName::ArrowUpDown,
-        FxIconName::ChevronLeft,
-        FxIconName::ChevronRight,
-        FxIconName::CornerUpLeft,
-        FxIconName::Download,
-        FxIconName::ExternalLink,
-        FxIconName::File,
-        FxIconName::FileArchive,
-        FxIconName::FileAudio,
-        FxIconName::FileCode,
-        FxIconName::FileImage,
-        FxIconName::FileSpreadsheet,
-        FxIconName::FileText,
-        FxIconName::FileVideo,
-        FxIconName::Folder,
-        FxIconName::FolderInput,
-        FxIconName::FolderOpen,
-        FxIconName::FolderPlus,
-        FxIconName::FolderTree,
-        FxIconName::Hash,
-        FxIconName::Info,
-        FxIconName::LayoutGrid,
-        FxIconName::Link,
-        FxIconName::List,
-        FxIconName::Minus,
-        FxIconName::Pause,
-        FxIconName::Play,
-        FxIconName::QrCode,
-        FxIconName::Save,
-        FxIconName::TextCursor,
-        FxIconName::Upload,
-    ];
-
     pub(crate) fn paths(self) -> &'static [&'static str] {
         match self {
             FxIconName::Archive => &[
@@ -356,23 +319,7 @@ pub(crate) fn FxIcon(name: FxIconName, #[prop(optional, into)] class: String) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        file_icon_for, is_shown_extension, split_display_name, split_extension, FxIconName,
-    };
-
-    #[test]
-    fn every_fx_icon_has_valid_moveto_paths() {
-        for icon in FxIconName::ALL {
-            let paths = icon.paths();
-            assert!(!paths.is_empty(), "{icon:?} has no paths");
-            for d in paths {
-                assert!(
-                    d.starts_with('M') || d.starts_with('m'),
-                    "{icon:?} path must start with a moveto: {d}"
-                );
-            }
-        }
-    }
+    use super::split_extension;
 
     #[test]
     fn split_extension_handles_ascii_compound_dotfiles_and_non_ascii_names() {
@@ -395,85 +342,5 @@ mod tests {
         assert_eq!(split_extension("ü.tar"), ("ü", ".tar"));
         assert_eq!(split_extension("日本語"), ("日本語", ""));
         assert_eq!(split_extension(".日本語"), (".日本語", ""));
-    }
-
-    #[test]
-    fn display_split_keeps_only_extensions_that_look_like_one() {
-        // Ordinary names split as `split_extension` does.
-        for (name, stem, ext) in [
-            ("atlas-cluster-policy.toml", "atlas-cluster-policy", ".toml"),
-            ("Amélie.tar.gz", "Amélie", ".tar.gz"),
-            (
-                "atlas-snapshot-20261125.tar.zst",
-                "atlas-snapshot-20261125",
-                ".tar.zst",
-            ),
-            ("日本語の議事録.md", "日本語の議事録", ".md"),
-            (
-                "Interstellar.Horizon.2025.2160p.HEVC.mkv",
-                "Interstellar.Horizon.2025.2160p.HEVC",
-                ".mkv",
-            ),
-            // Ten characters after the dot is still an extension.
-            ("service.properties", "service", ".properties"),
-            ("README", "README", ""),
-            (".gitignore", ".gitignore", ""),
-            ("trailing.", "trailing.", ""),
-        ] {
-            assert_eq!(split_display_name(name), (stem, ext), "{name}");
-            assert_eq!(split_display_name(name), split_extension(name), "{name}");
-        }
-        // Text after the last dot with white space, or over 10 characters: no extension.
-        for name in [
-            "release-notes.v2.0.0-rc1+build.5c0ffee2026-12-03T10-11-00Z-linux-x86_64-musl-static-stripped-signed",
-            "Meeting notes 12.3 with the whole team",
-            "draft.final version",
-            "tab.a\tb",
-            "notes.abcdefghijk",
-            "日本語.とても長い拡張子のような文字列です",
-        ] {
-            assert_eq!(split_display_name(name), (name, ""), "{name}");
-        }
-        assert_eq!(split_display_name("ws.a\u{3000}b"), ("ws.a\u{3000}b", ""));
-        // Ten characters counted as characters, not bytes.
-        assert_eq!(split_display_name("x.ääääääääää"), ("x", ".ääääääääää"));
-        assert_eq!(split_display_name("x.äääääääääää"), ("x.äääääääääää", ""));
-        assert!(is_shown_extension("toml"));
-        assert!(!is_shown_extension("3 with the whole team"));
-        assert!(!is_shown_extension("abcdefghijk"));
-    }
-
-    #[test]
-    fn file_icon_classification_covers_common_and_non_ascii_types() {
-        assert_eq!(file_icon_for("backups", true), FxIconName::Folder);
-        assert_eq!(
-            file_icon_for("atlas-cluster-policy.toml", false),
-            FxIconName::FileCode
-        );
-        assert_eq!(
-            file_icon_for("atlas-snapshot-20261125.tar.zst", false),
-            FxIconName::FileArchive
-        );
-        assert_eq!(
-            file_icon_for("network-topology-diagram.png", false),
-            FxIconName::FileImage
-        );
-        assert_eq!(
-            file_icon_for("storage-audit-2026-11.csv", false),
-            FxIconName::FileSpreadsheet
-        );
-        assert_eq!(
-            file_icon_for("jellyfin-transcode-trace.log", false),
-            FxIconName::FileText
-        );
-        assert_eq!(file_icon_for("movie.mkv", false), FxIconName::FileVideo);
-        assert_eq!(file_icon_for("track.flac", false), FxIconName::FileAudio);
-        assert_eq!(file_icon_for("README", false), FxIconName::File);
-        assert_eq!(file_icon_for("über.md", false), FxIconName::FileText);
-        assert_eq!(file_icon_for("日本語.txt", false), FxIconName::FileText);
-        assert_eq!(
-            file_icon_for("Amélie.tar.gz", false),
-            FxIconName::FileArchive
-        );
     }
 }

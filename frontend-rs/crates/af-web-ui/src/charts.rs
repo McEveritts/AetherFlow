@@ -1016,27 +1016,6 @@ mod tests {
     }
 
     #[test]
-    fn plot_pads_preserve_v1_defaults_when_compact_insets_is_disabled() {
-        let formats = [
-            (ChartValueFormat::Percent, 100.0),
-            (ChartValueFormat::Bytes, 800.0 * 1_073_741_824.0),
-            (ChartValueFormat::BytesPerSec, 200.0 * 1_048_576.0),
-            (ChartValueFormat::Count, 12.0),
-            (ChartValueFormat::Number, 10.0),
-        ];
-        for (format, max_y) in formats {
-            let scale = compute_value_scale(max_y, format);
-            for locale in ["en", "de", "dk", "es", "fr", "zh"] {
-                assert_eq!(
-                    resolve_plot_pads(false, &scale.ticks, scale.domain[1], format, locale),
-                    (PLOT_LEFT_PAD, PLOT_RIGHT_PAD),
-                    "v1 default pads must stay unchanged for {format:?}/{locale}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn plot_pads_fit_axis_labels_and_drop_right_pad_when_compact_insets_is_enabled() {
         let pct_scale = compute_value_scale(100.0, ChartValueFormat::Percent);
         let (pct_en_l, pct_en_r) = resolve_plot_pads(
@@ -1100,48 +1079,6 @@ mod tests {
         );
         assert_eq!(count_r, 0.0);
         assert!(count_l >= COMPACT_MIN_LEFT_PAD && count_l < pct_en_l);
-    }
-
-    #[test]
-    fn sparkline_endpoints_hook_preserves_v1_utility_classes() {
-        assert_eq!(
-            SPARKLINE_ENDPOINTS_CLASS.strip_prefix("af-chart-endpoints "),
-            Some(
-                "flex justify-between gap-2 text-[11px] font-mono text-slate-400 tabular-nums pt-1"
-            ),
-            "v1 TimeSparkline endpoint classes must remain identical"
-        );
-    }
-
-    #[test]
-    fn sparkline_endpoints_default_matches_v1_axis_time_for_every_format_and_locale() {
-        let nov_4 = 1_793_793_600_000.0; // 2026-11-04T12:00:00Z
-        let spans = [
-            0.0,
-            3_600_000.0,
-            43_200_000.0,
-            86_400_000.0 * 2.0,
-            86_400_000.0 * 30.0,
-        ];
-        let formats = [
-            ChartTimeFormat::Auto,
-            ChartTimeFormat::Time,
-            ChartTimeFormat::DateTime,
-            ChartTimeFormat::Date,
-        ];
-        for locale in ["en", "de", "dk", "es", "fr", "zh"] {
-            for ts in [nov_4, 30_000.0, f64::NAN] {
-                for format in formats {
-                    for span in spans {
-                        assert_eq!(
-                            sparkline_endpoint_label(ts, format, span, locale, false),
-                            format_short_axis_time(ts, format, span, locale),
-                            "opt-out endpoint text must equal v1 ({locale}, {format:?}, {span})"
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[test]

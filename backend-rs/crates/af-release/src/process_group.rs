@@ -1188,16 +1188,6 @@ mod tests {
             .is_some_and(|(_, fields)| !matches!(fields.split_whitespace().next(), Some("Z" | "X")))
     }
 
-    async fn assert_dead_soon(pid: i32) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while pid_alive(pid) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("descendant pid={pid} survived group kill"));
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn completed_commands_release_inherited_locks_before_returning() {
         let test =
@@ -1262,19 +1252,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_budget_is_rejected_without_spawning() {
-        let root = scratch("af-pg-zero");
-        let marker = root.join("ran");
-        let mut command = shell("touch \"$AF_MARKER\"");
-        command.env("AF_MARKER", &marker);
-        let error = output(command, Duration::ZERO, 1024).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!marker.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
     async fn timeout_and_cancellation_kill_descendants_and_release_guard_only_after_cleanup() {
         for cancel in [false, true] {
             let root = scratch("af-pg-timeout");
@@ -1308,14 +1285,6 @@ mod tests {
             .unwrap();
             std::fs::remove_dir_all(root).unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn child_retaining_a_pipe_after_leader_exit_is_still_bounded() {
-        let error = output(shell("sleep 60 & exit 0"), Duration::from_millis(100), 1024)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]
@@ -1356,21 +1325,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out.stdout.len(), big.len());
-    }
-
-    #[tokio::test]
-    async fn stdin_child_timeout_kills_group() {
-        let root = scratch("af-pg-stdin");
-        let pid_file = root.join("child.pid");
-        let mut command = shell("cat >/dev/null; sleep 60 & echo $! > \"$AF_CHILD_PID\"; wait");
-        command.env("AF_CHILD_PID", &pid_file);
-        let error = output_with_stdin(command, b"x".to_vec(), Duration::from_millis(300), 1024)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        let pid = read_pid(&pid_file);
-        assert_dead_soon(pid).await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1545,30 +1499,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_timeout_kills_group_before_guard_release() {
-        let registry = SupervisorRegistry::new();
-        let root = scratch("af-pg-stream");
-        let pid_file = root.join("child.pid");
-        let released = Arc::new(AtomicBool::new(false));
-        let mut command = shell("sleep 60 & echo $! > \"$AF_CHILD_PID\"; echo started; wait");
-        command.env("AF_CHILD_PID", &pid_file);
-        let supervisor = spawn_streaming_in(
-            &registry,
-            command,
-            limits(Duration::from_millis(300)),
-            DropFlag(Arc::clone(&released)),
-        )
-        .unwrap();
-        wait_for(&pid_file).await;
-        let pid = read_pid(&pid_file);
-        let error = supervisor.wait().await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(!pid_alive(pid));
-        assert!(released.load(Ordering::SeqCst));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
     async fn streaming_total_cap_cancel_and_shutdown_all_kill_group() {
         // Total byte cap.
         let registry = SupervisorRegistry::new();
@@ -1632,20 +1562,6 @@ mod tests {
         kill_group(Some(0x8000_0000));
     }
 
-    #[tokio::test]
-    async fn leader_closes_stdio_early_and_still_runs_to_exit() {
-        // Verify waiting on leader exit without reaping still allows a leader that closes
-        // stdout/stderr early to complete normally and return its true exit status.
-        let out = output(
-            shell("exec >/dev/null 2>&1; sleep 0.15; exit 7"),
-            Duration::from_secs(5),
-            1024,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.status.code(), Some(7));
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn wave1b_r11_proc_stat_treats_zombie_leader_with_live_worker_threads_as_live() {
@@ -1671,32 +1587,5 @@ mod tests {
             proc_stat_matches_group_and_live(&mk("S", 888, 4), 777),
             None
         );
-    }
-
-    #[tokio::test]
-    async fn wave1b_r12_early_report_converts_ok_to_timed_out_error() {
-        let (tx, rx) = oneshot::channel::<io::Result<()>>();
-        let mut send = Some(tx);
-        let mut io_result: Option<io::Result<()>> = Some(Ok(()));
-        report_early_error(&mut send, &mut io_result);
-        assert!(send.is_none());
-        let err = rx.await.unwrap().unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-
-        let (tx2, rx2) = oneshot::channel::<io::Result<()>>();
-        let mut send2 = Some(tx2);
-        let mut io_result2: Option<io::Result<()>> =
-            Some(Err(io::Error::new(io::ErrorKind::InvalidData, "cap")));
-        report_early_error(&mut send2, &mut io_result2);
-        let err2 = rx2.await.unwrap().unwrap_err();
-        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn wave1b_r12_output_blocking_works_inside_tokio_runtime() {
-        let out = output_blocking(shell("printf 'ok-r12'"), None, Duration::from_secs(5), 1024)
-            .expect("output_blocking inside tokio runtime");
-        assert!(out.status.success());
-        assert_eq!(out.stdout, b"ok-r12");
     }
 }

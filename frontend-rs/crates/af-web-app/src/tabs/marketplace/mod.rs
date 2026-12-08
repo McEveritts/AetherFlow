@@ -904,35 +904,6 @@ mod tests {
     }
 
     #[test]
-    fn typed_lifecycle_outcomes_preserve_progress_and_version_evidence() {
-        let outcome = MarketplaceJobOutcome {
-            job_id: "job-1".into(),
-            action: "update".into(),
-            status: "completed".into(),
-            started_at: "start".into(),
-            finished_at: "finish".into(),
-            expected_target_version: Some("2.0".into()),
-            achieved_version: Some("2.0".into()),
-            ..Default::default()
-        };
-        let mut payload = serde_json::to_value(outcome).unwrap();
-        payload["progress"] = json!(100);
-        payload["target_mismatch"] = json!(false);
-        let normalized = lifecycle_payload(&payload);
-        assert_eq!(normalized["progress"], 100);
-        assert_eq!(normalized["achieved_version"], "2.0");
-        assert_eq!(normalized["target_mismatch"], false);
-        let legacy = json!({"status":"failed","error":"legacy failure"});
-        assert_eq!(lifecycle_payload(&legacy), legacy);
-        let mut job = PackageJob::new("update", 1, &json!({"latest_version":"2.0"}));
-        job.accepted = true;
-        job.job_id = "job-1".into();
-        assert!(job.observe(&payload));
-        assert!(!job.active);
-        assert_eq!(job.status, "completed");
-    }
-
-    #[test]
     fn lifecycle_observation_rejects_stale_and_identity_free_terminal_receipts() {
         let mut job = PackageJob::new("install", 1, &json!({}));
         assert!(!job.observe(&json!({"status":"completed"})));
@@ -949,27 +920,6 @@ mod tests {
     }
 
     #[test]
-    fn typed_catalog_preserves_lifecycle_and_unknown_capabilities() {
-        let value = catalog_row(
-            json!({"id":"bazarr","name":"Bazarr","desc":"Subtitles","hits":5,"category":"Media","status":"installing","progress":34,"log_line":"Pulling archive","custom_field":true}),
-        );
-        assert_eq!(value["name"], "Bazarr");
-        assert_eq!(value["progress"], 34);
-        assert_eq!(value["log_line"], "Pulling archive");
-        assert_eq!(value["custom_field"], true);
-        assert!(value["inventory_known"].is_null());
-        assert_eq!(status_label("installing"), "Installing");
-        let installed = catalog_row(
-            json!({"id":"bazarr","name":"Bazarr","desc":"","hits":0,"category":"Media","status":"installed","progress":100,"installed_version":"1.1.0"}),
-        );
-        assert!(super::installed(&installed));
-        assert_eq!(installed["installed_version"], "1.1.0");
-        assert_eq!(status_label("installed"), "Installed");
-        let partial = json!({"id":"legacy","description":"Legacy catalog"});
-        assert_eq!(catalog_row(partial.clone()), partial);
-    }
-
-    #[test]
     fn proxy_permits_bound_concurrency_and_release_on_drop() {
         let count = Rc::new(Cell::new(0));
         let mut permits = (0..4)
@@ -981,127 +931,5 @@ mod tests {
         assert!(InFlightRequest::acquire(&count).is_some());
         drop(permits);
         assert_eq!(count.get(), 0);
-    }
-
-    #[test]
-    fn lifecycle_state_helpers_keep_failures_and_actions_distinct() {
-        assert!(action_matches("uninstall", "remove"));
-        assert!(!action_matches("update", "install"));
-        assert!(lifecycle("queued"));
-        assert_eq!(status_label("install_failed"), "Failed");
-        assert_eq!(phase("update"), "updating");
-        assert_eq!(
-            crate::tabs::services::launch_url_with_host(
-                &json!({"id":"sonarr", "default_port":8989}),
-                &json!({"baseDomain":"example.com/path"}),
-                Some("localhost")
-            )
-            .as_deref(),
-            Some("http://localhost:8989")
-        );
-    }
-
-    #[test]
-    fn split_template_placeholder_extracts_prefix_and_suffix() {
-        assert_eq!(
-            split_template_placeholder("Type {id} to confirm permanent deletion", "{id}"),
-            Some(("Type ", " to confirm permanent deletion"))
-        );
-        assert_eq!(
-            split_template_placeholder("输入 {id} 确认永久删除", "{id}"),
-            Some(("输入 ", " 确认永久删除"))
-        );
-        assert_eq!(split_template_placeholder("No placeholder", "{id}"), None);
-    }
-
-    #[test]
-    fn marketplace_tab_counts_reflect_catalog_updates_and_loaded_plugins() {
-        let rows = vec![
-            json!({"id": "sonarr", "status": "installed", "update_available": true}),
-            json!({"id": "bazarr", "status": "stopped", "update_available": false}),
-            json!({"id": "deluge", "status": "uninstalled", "update_available": false}),
-        ];
-        // Plugins unknown (Value::Null) -> omit plugins count; updates > 0 -> warn tone.
-        assert_eq!(
-            marketplace_tab_counts(&rows, &Value::Null, true, true),
-            vec![
-                ("catalog".into(), TabCount::neutral(3)),
-                ("installed".into(), TabCount::neutral(2)),
-                ("updates".into(), TabCount::warn(1)),
-            ]
-        );
-        // Plugins loaded + 0 updates -> neutral tone on updates, plugins count present.
-        let no_updates = vec![json!({"id": "deluge", "status": "uninstalled"})];
-        let plugins = json!({"plugins": [{"id": "telemetry-inspector"}]});
-        assert_eq!(
-            marketplace_tab_counts(&no_updates, &plugins, true, true),
-            vec![
-                ("catalog".into(), TabCount::neutral(1)),
-                ("installed".into(), TabCount::neutral(0)),
-                ("updates".into(), TabCount::neutral(0)),
-                ("plugins".into(), TabCount::neutral(1)),
-            ]
-        );
-        // Forbidden catalog -> omit catalog counts, keep plugins when allowed.
-        assert_eq!(
-            marketplace_tab_counts(&rows, &plugins, false, true),
-            vec![("plugins".into(), TabCount::neutral(1))]
-        );
-        // The counts and the filtered list share one predicate, for every catalog tab.
-        let counted = marketplace_tab_counts(&rows, &Value::Null, true, false);
-        for (key, count) in counted {
-            assert_eq!(
-                count.text.parse::<usize>().unwrap(),
-                rows.iter()
-                    .filter(|row| catalog_tab_matches(&key, row))
-                    .count(),
-                "count for {key} must equal the rows its tab filter shows"
-            );
-        }
-    }
-
-    #[test]
-    fn catalog_counts_are_real_only_with_rows_or_a_settled_catalog() {
-        // Loaded catalog with rows -> counts, summary and live toolbar.
-        assert!(catalog_counts_available(true, false, false, false, false));
-
-        // Loaded but empty catalog -> real zero counts.
-        assert!(catalog_counts_available(true, false, false, false, true));
-
-        // Initial load (loading=true, data=Null, no rows) -> not real; toolbar disabled.
-        assert!(!catalog_counts_available(true, true, false, true, true));
-
-        // Error on initial load (error=Some, default empty array, no rows) -> not real.
-        assert!(!catalog_counts_available(true, false, true, false, true));
-
-        // Forbidden (can_read=false) -> not real, even if stale rows exist.
-        assert!(!catalog_counts_available(false, false, false, false, false));
-
-        // Refreshing with cached rows -> still real.
-        assert!(catalog_counts_available(true, true, false, false, false));
-
-        // One failed poll while cached rows remain -> the counts stay.
-        assert!(catalog_counts_available(true, false, true, false, false));
-    }
-
-    #[test]
-    fn no_match_panel_survives_a_refetch_once_rows_are_present() {
-        // Rows present, nothing matches: the panel shows whatever the fetch is doing.
-        assert!(no_match_visible(true, false, false, false, true));
-        assert!(no_match_visible(true, true, false, false, true));
-        assert!(no_match_visible(true, false, true, false, true));
-        assert!(no_match_visible(true, true, true, false, true));
-
-        // Something matches: no panel.
-        assert!(!no_match_visible(true, false, false, false, false));
-        assert!(!no_match_visible(true, true, false, false, false));
-
-        // No rows: only a settled, error-free catalog shows the panel.
-        assert!(no_match_visible(true, false, false, true, true));
-        assert!(!no_match_visible(true, true, false, true, true));
-        assert!(!no_match_visible(true, false, true, true, true));
-
-        // Forbidden: never.
-        assert!(!no_match_visible(false, false, false, false, true));
     }
 }

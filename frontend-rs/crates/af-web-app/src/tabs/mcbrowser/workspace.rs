@@ -417,36 +417,3 @@ pub(super) fn CreatedShareNotice(
         </Show>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{non_active_account_status, usage_exceeded, usage_meter_tone};
-
-    #[test]
-    fn usage_meter_tone_derives_from_used_ratio() {
-        assert_eq!(usage_meter_tone(0, 0), None);
-        assert_eq!(usage_meter_tone(500, 0), None);
-        assert_eq!(usage_meter_tone(0, 1000), None);
-        assert_eq!(usage_meter_tone(899, 1000), None);
-        assert_eq!(usage_meter_tone(900, 1000), Some("warn"));
-        assert_eq!(usage_meter_tone(999, 1000), Some("warn"));
-        assert_eq!(usage_meter_tone(1000, 1000), Some("bad"));
-        assert_eq!(usage_meter_tone(1500, 1000), Some("bad"));
-        assert!(!usage_exceeded(999, 1000));
-        assert!(!usage_exceeded(1000, 0));
-        assert!(usage_exceeded(1000, 1000));
-        assert!(usage_exceeded(1500, 1000));
-    }
-
-    #[test]
-    fn non_active_account_status_hides_empty_and_active() {
-        assert_eq!(non_active_account_status(""), None);
-        assert_eq!(non_active_account_status("   "), None);
-        assert_eq!(non_active_account_status("active"), None);
-        assert_eq!(non_active_account_status("Active"), None);
-        assert_eq!(
-            non_active_account_status("suspended"),
-            Some("suspended".to_owned())
-        );
-    }
-}

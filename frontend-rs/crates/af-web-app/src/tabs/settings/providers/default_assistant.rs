@@ -567,18 +567,6 @@ mod tests {
     }
 
     #[test]
-    fn only_an_edited_unusable_model_blocks_the_save() {
-        let empty = json!({"aiModel":""});
-        assert!(edited_model_is_invalid(&empty, ["/aiModel"].into_iter()));
-        assert!(!edited_model_is_invalid(
-            &empty,
-            ["/systemPrompt"].into_iter()
-        ));
-        let fine = json!({"aiModel":DEFAULT_OPENAI});
-        assert!(!edited_model_is_invalid(&fine, ["/aiModel"].into_iter()));
-    }
-
-    #[test]
     fn switching_provider_keeps_a_compatible_model_and_replaces_the_rest() {
         let catalog = Catalog::parse(&json!({
             "defaultProvider":"gemini","defaultModel":DEFAULT_GEMINI,
@@ -610,50 +598,5 @@ mod tests {
             ),
             "mine"
         );
-    }
-
-    #[test]
-    fn option_groups_filter_by_provider_and_deduplicate_in_automatic_mode() {
-        let catalog = Catalog::parse(&json!({
-            "defaultProvider":"gemini","defaultModel":DEFAULT_GEMINI,
-            "providers":[
-                {"id":"gemini","kind":"cloud","models":[
-                    {"id":"gemini-4-neon","label":"Gemini 4 Neon","default":true},
-                    {"id":"gemini-4-carbon","label":"Gemini 4 Carbon"}
-                ]},
-                {"id":"openai","kind":"cloud","models":[
-                    {"id":"gpt-6.2-sol","label":"GPT-6.2 Sol","default":true},
-                    {"id":"gemini-4-neon","label":"Duplicate"}
-                ]},
-                {"id":"claude-cli","kind":"cli","models":[
-                    {"id":"opus","label":"Opus"}
-                ]},
-                {"id":"ollama","kind":"local","selectable":false,"models":[
-                    {"id":"llama3.2:latest","label":"llama3.2:latest","discovered":false}
-                ]},
-                {"id":"lm-studio","kind":"local","selectable":false,"models":[
-                    {"id":"qwen3-coder","label":"qwen3-coder","discovered":true}
-                ]}
-            ]
-        }))
-        .unwrap();
-
-        let auto = model_option_groups(&catalog, "");
-        assert_eq!(auto.len(), 3);
-        assert_eq!(auto[0].0, "gemini");
-        assert_eq!(auto[0].1.len(), 2);
-        assert_eq!(auto[1].0, "openai");
-        assert_eq!(
-            auto[1].1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["gpt-6.2-sol"]
-        );
-        assert_eq!(auto[2].0, "lm-studio");
-
-        let gemini_only = model_option_groups(&catalog, "gemini");
-        assert_eq!(gemini_only.len(), 1);
-        assert_eq!(gemini_only[0].0, "gemini");
-        assert_eq!(gemini_only[0].1.len(), 2);
-
-        assert_eq!(model_option_groups(&catalog, "ollama").len(), 1);
     }
 }

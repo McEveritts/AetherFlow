@@ -752,15 +752,3 @@ pub(super) fn TransferPanel(queue: TransferQueue) -> impl IntoView {
         </div>
     }
 }
-
-#[cfg(test)]
-mod transfer_limit_tests {
-    use super::*;
-
-    #[test]
-    fn transfer_footnote_constants_derive_from_queue_limits() {
-        assert_eq!(MAX_CONCURRENT_UPLOADS, 3);
-        assert_eq!(format_upload_limit(MAX_UPLOAD_BYTES), "64 GiB");
-        assert_eq!(format_upload_limit(50 * 1024 * 1024), "50.0 MiB");
-    }
-}

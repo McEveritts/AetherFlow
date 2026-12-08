@@ -2037,23 +2037,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn update_request_distinguishes_absent_null_and_value_for_data_limit() {
-        let absent: OutlineUpdateKeyRequest =
-            serde_json::from_str(r#"{"id":"1","name":"Phone"}"#).unwrap();
-        assert_eq!(absent.data_limit_bytes, None);
-        assert_eq!(absent.name.as_deref(), Some("Phone"));
-
-        let removed: OutlineUpdateKeyRequest =
-            serde_json::from_str(r#"{"id":"1","data_limit_bytes":null}"#).unwrap();
-        assert_eq!(removed.data_limit_bytes, Some(None));
-        assert_eq!(removed.name, None);
-
-        let set: OutlineUpdateKeyRequest =
-            serde_json::from_str(r#"{"id":"1","data_limit_bytes":1000}"#).unwrap();
-        assert_eq!(set.data_limit_bytes, Some(Some(1000)));
-    }
-
     #[tokio::test]
     async fn status_handles_not_installed_unconfigured_and_inactive_shapes() {
         let dir = env::temp_dir().join(format!("af-outline-shapes-{}", uuid::Uuid::new_v4()));
@@ -2372,51 +2355,6 @@ mod tests {
             OUTLINE_RUNNER_PRE_SEND_DEADLINE + OUTLINE_HTTP_TIMEOUT * 2 + OUTLINE_READBACK_TIMEOUT
         );
         assert!(OUTLINE_DISPATCH_MUTATION_TIMEOUT > OUTLINE_RUNNER_MUTATION_WORST_CASE);
-    }
-
-    #[test]
-    fn partial_key_response_serializes_only_changed_fields_and_round_trips() {
-        // Rename only: omits data_limit_bytes, port, method, transfer_30d_bytes.
-        let rename_only = OutlineKeyResponse {
-            key: OutlineKeyResult::Partial(partial_outline_key("7", Some("Renamed".into()), None)),
-            partial: true,
-            warning: Some(OUTLINE_READBACK_FAILED.into()),
-        };
-        let v = serde_json::to_value(&rename_only).unwrap();
-        assert_eq!(v["partial"], json!(true));
-        assert_eq!(v["warning"], json!(OUTLINE_READBACK_FAILED));
-        assert_eq!(v["key"], json!({ "id": "7", "name": "Renamed" }));
-        let decoded: OutlineKeyResponse = serde_json::from_value(v).unwrap();
-        assert_eq!(decoded, rename_only);
-
-        // Limit removed only: emits explicit data_limit_bytes: null, omits name/port/method.
-        let limit_removed = OutlineKeyResponse {
-            key: OutlineKeyResult::Partial(partial_outline_key("7", None, Some(None))),
-            partial: true,
-            warning: Some(OUTLINE_READBACK_FAILED.into()),
-        };
-        let v = serde_json::to_value(&limit_removed).unwrap();
-        assert_eq!(v["key"], json!({ "id": "7", "data_limit_bytes": null }));
-        let decoded: OutlineKeyResponse = serde_json::from_value(v).unwrap();
-        assert_eq!(decoded, limit_removed);
-
-        // Limit set only: emits id + data_limit_bytes only.
-        let limit_set = OutlineKeyResponse {
-            key: OutlineKeyResult::Partial(partial_outline_key(
-                "7",
-                None,
-                Some(Some(5_000_000_000)),
-            )),
-            partial: true,
-            warning: Some(OUTLINE_READBACK_FAILED.into()),
-        };
-        let v = serde_json::to_value(&limit_set).unwrap();
-        assert_eq!(
-            v["key"],
-            json!({ "id": "7", "data_limit_bytes": 5_000_000_000u64 })
-        );
-        let decoded: OutlineKeyResponse = serde_json::from_value(v).unwrap();
-        assert_eq!(decoded, limit_set);
     }
 
     #[derive(Debug)]

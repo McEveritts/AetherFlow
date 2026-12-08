@@ -75,11 +75,7 @@ use backup_uploads::{process_backup_chunk_upload, BackupUploadResult, BackupUplo
 
 use backups::is_valid_backup_filename;
 #[cfg(test)]
-use backups::{
-    backup_download_chunk, compute_file_sha256, issue_backup_download_ticket, open_verified_backup,
-    redeem_backup_download_ticket, BACKUP_DOWNLOAD_TICKETS, BACKUP_VERIFICATIONS,
-    DEFAULT_BACKUP_CHUNK_SIZE,
-};
+use backups::{compute_file_sha256, open_verified_backup, BACKUP_VERIFICATIONS};
 pub use backups::{
     delete_backup, download_backup, get_active_db_path, get_backup_dir, get_backup_overview,
     get_backups_list, get_optimal_backup_window, perform_system_backup, prepare_backup_download,
@@ -95,24 +91,20 @@ pub(crate) use backups::{
 #[allow(unused_imports)]
 pub(crate) use deploy::is_terminal_deploy_event;
 #[cfg(test)]
+use deploy::DEPLOY_STREAMS;
+#[cfg(test)]
 pub use deploy::SSE_DEPLOY_TX;
 pub use deploy::{af_common, handle_deploy_process, handle_deploy_stream};
-#[cfg(test)]
-use deploy::{deployment_restart_status, register_deployment, DEPLOY_STREAMS};
 pub(crate) use deploy::{
     ensure_or_reuse_deploy_stream, publish_deploy_json_event, release_deploy_stream_if_matching,
 };
 
 #[cfg(test)]
-use fileshare::{
-    append_fileshare_chunk, append_fileshare_chunk_with, upload_dir_from_config, FILESHARE_WORKERS,
-};
+use fileshare::{append_fileshare_chunk, append_fileshare_chunk_with};
 pub use fileshare::{delete_shared_file, download_file, get_files_list, upload_file};
 pub(crate) use fileshare::{discard_fileshare_uploads, lock_fileshare_mutations};
 use fileshare::{fileshare_directory, FileshareUpload};
 
-#[cfg(test)]
-use quotas::normalize_quota_record;
 use quotas::query_user_quota_record_conn;
 pub use quotas::{
     get_own_quota, list_user_quotas, parse_human_size, query_user_quota_record, refresh_user_quota,

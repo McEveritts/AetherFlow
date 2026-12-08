@@ -35,5 +35,5 @@ test('validates WebSocket connection drops and automatic reconnection UI durabil
 
   // Wait for fallback/reconnect mode to trigger
   await expect(page.getByText('Connection lost — reconnecting...')).toBeVisible();
-  await expect(page.getByText('Reconnecting')).toBeVisible();
+  await expect(page.getByText('Reconnecting telemetry', { exact: true })).toBeVisible();
 });

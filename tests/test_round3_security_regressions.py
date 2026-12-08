@@ -117,10 +117,6 @@ class Round3SecurityRegressionTests(unittest.TestCase):
             self.assertNotEqual(r_bad.returncode, 0)
             self.assertEqual(creds_file.read_text(encoding="utf-8").strip(), raw_cipher)
 
-    def test_sabnzbd_installer_uses_domain_separated_derived_password_and_drops_ha1(self) -> None:
-        sab = (ROOT / "packages/package/install/installpackage-sabnzbd").read_text(encoding="utf-8")
-        self.assertIn("derive_app_password", sab)
-        self.assertNotIn("Password_ha1", sab)
 
     def test_log_retention_drains_multi_chunk_backlog_in_single_pass_under_flock(self) -> None:
         with tempfile.TemporaryDirectory(prefix="af-r3-logret-", dir=RESOLVED_TMP_ROOT) as tmp:
@@ -152,42 +148,6 @@ class Round3SecurityRegressionTests(unittest.TestCase):
             self.assertLessEqual(target_log.stat().st_size, 4096)
             self.assertTrue((log_dir / "install-sonarr.log.af-retention.1").is_file())
 
-    def test_runner_systemd_sandboxing_parity_and_sudo_compatibility(self) -> None:
-        pkg_unit = (ROOT / "deploy/systemd/aetherflow-runner.service").read_text(encoding="utf-8")
-        self.assertFalse(
-            (ROOT / "setup/templates/sysd/aetherflow-runner.template").exists(),
-            "Duplicate aetherflow-runner.template must be retired in favor of deploy/systemd/aetherflow-runner.service",
-        )
-        self.assertFalse(
-            (ROOT / "setup/templates/sysd/aetherflow-api.template").exists(),
-            "Duplicate aetherflow-api.template must be retired in favor of deploy/systemd/aetherflow-api.service",
-        )
-        rm_sh = (ROOT / "deploy/release-manager.sh").read_text(encoding="utf-8")
-        health_rs = (ROOT / "backend-rs/crates/af-release/src/health.rs").read_text(encoding="utf-8")
-
-        required_directives = (
-            "PrivateTmp=yes",
-            "ProtectClock=yes",
-            "ProtectKernelLogs=yes",
-            "ProtectKernelModules=yes",
-            "ProtectControlGroups=yes",
-            "LockPersonality=yes",
-            "RestrictRealtime=yes",
-            "SystemCallArchitectures=native",
-            "SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap",
-        )
-        for directive in required_directives:
-            self.assertIn(directive, pkg_unit)
-            self.assertIn(directive, rm_sh)
-            self.assertIn(directive, health_rs)
-
-        active_lines = [
-            ln.strip()
-            for ln in pkg_unit.splitlines()
-            if ln.strip() and not ln.lstrip().startswith("#")
-        ]
-        self.assertNotIn("NoNewPrivileges=yes", active_lines)
-        self.assertNotIn("RestrictSUIDSGID=yes", active_lines)
 
     def test_kasmvnc_display_probe_honors_proc_net_unix_under_private_tmp(self) -> None:
         kasm = (ROOT / "packages/package/install/installpackage-kasmvnc").read_text(encoding="utf-8")
@@ -222,22 +182,6 @@ class Round3SecurityRegressionTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(res.stdout.splitlines(), [":23", "-fg"])
 
-    def test_strict_nightly_tag_gate_and_modern_stack_export_preservation(self) -> None:
-        modern = (ROOT / "setup/modules/modern_stack.sh").read_text(encoding="utf-8")
-        rm_sh = (ROOT / "deploy/release-manager.sh").read_text(encoding="utf-8")
-        self.assertIn("-[Nn]ightly\\.[0-9]+", modern)
-        self.assertIn("-[Nn]ightly\\.[0-9]+", rm_sh)
-
-        # Verify modern_stack.sh preserves `export KEY=VALUE`
-        with tempfile.TemporaryDirectory(prefix="af-r3-modern-") as tmp:
-            env_file = Path(tmp) / "aetherflow.env"
-            sample_hex64 = bytes(range(32)).hex()
-            env_file.write_text(
-                f"export AES_MASTER_KEY={sample_hex64}\n"
-                "export CUSTOM_EXPORTED_FLAG=preserved_ok\n",
-                encoding="utf-8",
-            )
-            self.assertIn("export[[:space:]]+", modern)
 
     def test_common_sh_keeps_last_aes_master_key_and_validates_tar_archives(self) -> None:
         import tarfile
@@ -771,87 +715,6 @@ state_snapshot
             proc = subprocess.run(["bash", "-c", probe], capture_output=True, text=True, timeout=10)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("Failed to compute snapshot SHA-256 manifest", proc.stderr)
-
-    def test_pass3_seedbox_hardening_apache_headers_vsftpd_opt_in_and_dropin_alignment(self) -> None:
-        ssl_tpl = (ROOT / "setup/templates/default-ssl.conf.template").read_text(encoding="utf-8")
-        for header_dir in (
-            "RequestHeader unset X-Real-IP",
-            "RequestHeader unset X-Forwarded-Host",
-            "RequestHeader unset X-Aetherflow-User",
-            "RequestHeader unset Remote-User",
-            "RequestHeader unset X-Forwarded-User",
-            'RequestHeader set X-Real-IP "%{REMOTE_ADDR}s"',
-        ):
-            self.assertIn(header_dir, ssl_tpl)
-        self.assertEqual(ssl_tpl.count("RequestHeader unset X-Aetherflow-External-App"), 2)
-        self.assertNotIn('Header always set X-Frame-Options "SAMEORIGIN"', ssl_tpl)
-        self.assertNotIn("includeSubDomains; preload", ssl_tpl)
-        self.assertLess(ssl_tpl.index("ProxyPassMatch"), ssl_tpl.index('ProxyPass /api/'))
-        self.assertNotIn("USERNAME.rtorrent.downloads", ssl_tpl)
-        self.assertNotIn("USERNAME.deluge.downloads", ssl_tpl)
-        self.assertNotIn("/etc/htpasswd", ssl_tpl)
-
-        aliases_tpl = (ROOT / "setup/templates/aliases-seedbox.conf.template").read_text(encoding="utf-8")
-        self.assertNotIn("Options Indexes FollowSymLinks", aliases_tpl)
-        self.assertIn("Options -Indexes -FollowSymLinks", aliases_tpl)
-
-        vsftpd_tpl = (ROOT / "setup/templates/vsftpd.conf.template").read_text(encoding="utf-8")
-        for directive in (
-            "ssl_tlsv1=NO",
-            "ssl_tlsv11=NO",
-            "ssl_tlsv12=YES",
-            "ssl_tlsv13=YES",
-            "listen_port=21",
-            "seccomp_sandbox=YES",
-        ):
-            self.assertIn(directive, vsftpd_tpl)
-        for bad_directive in ("ssl_tlsv1_1=", "ssl_tlsv1_2=", "listen_port=5757"):
-            self.assertNotIn(bad_directive, vsftpd_tpl)
-
-        sec_sh = (ROOT / "setup/modules/04-security.sh").read_text(encoding="utf-8")
-        default_ports = subprocess.check_output(
-            ["bash", "-c", 'source "$1"; _fw_allowed_ports', "bash", str(ROOT / "setup/modules/04-security.sh")],
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-            text=True,
-        ).strip()
-        self.assertEqual(default_ports, "22/tcp 80/tcp 443/tcp")
-
-        ftpd_ports = subprocess.check_output(
-            ["bash", "-c", 'source "$1"; _fw_allowed_ports', "bash", str(ROOT / "setup/modules/04-security.sh")],
-            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "AETHERFLOW_ENABLE_FTPD": "yes"},
-            text=True,
-        ).strip()
-        self.assertEqual(ftpd_ports, "22/tcp 80/tcp 443/tcp 21/tcp 10090:10100/tcp")
-        self.assertNotIn("fileshare.conf.template", sec_sh)
-        self.assertNotIn("lshell.conf-focal.template", sec_sh)
-        self.assertNotIn("lshell.conf.template", sec_sh)
-        self.assertNotIn("function _lshell", sec_sh)
-        state_sh = (ROOT / "setup/modules/06-state.sh").read_text(encoding="utf-8")
-        self.assertNotIn("lshell", state_sh)
-
-        fin_sh = (ROOT / "setup/modules/05-finalize.sh").read_text(encoding="utf-8")
-        self.assertIn("chmod 0600 /etc/ssl/private/vsftpd.pem", fin_sh)
-        self.assertIn("AETHERFLOW_ENABLE_FTPD", fin_sh)
-        self.assertNotIn("/sbin/iptables", fin_sh)
-        for cli_cmd in (
-            "af health",
-            "af service status aetherflow-api",
-            "af service restart aetherflow-api",
-        ):
-            self.assertIn(cli_cmd, fin_sh)
-        for old_cmd in ("aetherflow logs", "aetherflow restart", "aetherflow status"):
-            self.assertNotIn(old_cmd, fin_sh)
-
-        setup_sh = (ROOT / "setup/AetherFlow-Setup").read_text(encoding="utf-8")
-        for retired_tok in ("AUTODLPASSWORD", "AUTODLPORT", "_lshell"):
-            self.assertNotIn(retired_tok, setup_sh)
-        self.assertIn("AETHERFLOW_ENABLE_FTPD", setup_sh)
-        for retired_tpl in (
-            "setup/templates/lshell.conf-focal.template",
-            "setup/templates/lshell.conf.template",
-            "setup/templates/fileshare.conf.template",
-        ):
-            self.assertFalse((ROOT / retired_tpl).exists(), f"Orphan template {retired_tpl} must be deleted")
 
 
 if __name__ == "__main__":

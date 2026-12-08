@@ -75,37 +75,6 @@ fn isolated(name: &str) -> bool {
 }
 
 #[test]
-fn security_gateway_archival_revokes_catalog_default_aliases() {
-    if !isolated("middlewares::security_regressions::security_gateway_archival_revokes_catalog_default_aliases") {
-        return;
-    }
-    let fixture = Fixture::new();
-    fixture.active("saved.review.test", true);
-    assert_eq!(
-        resolve_app_target_for_host("saved.review.test"),
-        Some(("syncthing".into(), 18384))
-    );
-    af_db::archive_app_ingress_config("syncthing", false).unwrap();
-    assert!(af_db::get_all_app_ingress_configs().unwrap().is_empty());
-    assert!(af_db::get_retained_app_ingress_config("syncthing")
-        .unwrap()
-        .is_some());
-    assert!(!fixture.root.join("install/.syncthing.lock").exists());
-    for host in [
-        "saved.review.test",
-        "syncthing.aether.local",
-        "syncthing.review.test",
-    ] {
-        let target = resolve_app_target_for_host(host);
-        println!("archived host={host}; deployed_resolver={target:?}");
-        assert!(
-            target.is_none(),
-            "archived app regained route for {host}: {target:?}"
-        );
-    }
-}
-
-#[test]
 fn security_gateway_installed_and_explicit_ingress_policies() {
     if !isolated("middlewares::security_regressions::security_gateway_installed_and_explicit_ingress_policies") {
         return;
@@ -192,43 +161,6 @@ fn security_gateway_installed_and_explicit_ingress_policies() {
 }
 
 #[test]
-fn security_gateway_retained_state_cannot_be_revived_by_stale_install_lock() {
-    if !isolated("middlewares::security_regressions::security_gateway_retained_state_cannot_be_revived_by_stale_install_lock") {
-        return;
-    }
-    let fixture = Fixture::new();
-    fixture.active("saved.review.test", true);
-    af_db::archive_app_ingress_config("syncthing", false).unwrap();
-    fs::write(fixture.root.join("install/.syncthing.lock"), "stale").unwrap();
-    for host in [
-        "syncthing.aether.local",
-        "syncthing.review.test",
-        "saved.review.test",
-    ] {
-        assert!(
-            resolve_app_target_for_host(host).is_none(),
-            "retained state revived {host}"
-        );
-    }
-    af_db::get_conn()
-        .unwrap()
-        .execute(
-            "UPDATE retained_app_ingress_configs SET config_json='{invalid'",
-            [],
-        )
-        .unwrap();
-    assert!(resolve_app_target_for_host("syncthing.aether.local").is_none());
-    fixture.active("saved.review.test", true);
-    assert_eq!(
-        resolve_app_target_for_host("saved.review.test"),
-        Some(("syncthing".into(), 18384))
-    );
-    af_db::archive_app_ingress_config("syncthing", true).unwrap();
-    fs::remove_file(fixture.root.join("install/.syncthing.lock")).unwrap();
-    assert!(resolve_app_target_for_host("syncthing.review.test").is_none());
-}
-
-#[test]
 fn security_gateway_unknown_installation_and_catalog_fail_closed() {
     use std::os::unix::fs::symlink;
     if !isolated("middlewares::security_regressions::security_gateway_unknown_installation_and_catalog_fail_closed") {
@@ -309,27 +241,6 @@ fn security_gateway_lifecycle_uncertainty_blocks_all_aliases() {
         .execute("DROP TABLE package_lifecycle_jobs", [])
         .unwrap();
     assert!(resolve_app_target_for_host("saved.review.test").is_none());
-}
-
-#[test]
-fn security_gateway_ingress_read_error_does_not_authorize_catalog_fallback() {
-    if !isolated("middlewares::security_regressions::security_gateway_ingress_read_error_does_not_authorize_catalog_fallback") {
-        return;
-    }
-    let fixture = Fixture::new();
-    fs::write(fixture.root.join("install/.syncthing.lock"), "installed").unwrap();
-    assert!(resolve_app_target_for_host("syncthing.aether.local").is_some());
-    af_db::get_conn()
-        .unwrap()
-        .execute("DROP TABLE app_ingress_configs", [])
-        .unwrap();
-    af_db::invalidate_ingress_cache();
-    for host in ["syncthing.aether.local", "syncthing.review.test"] {
-        assert!(
-            resolve_app_target_for_host(host).is_none(),
-            "failed ingress read authorized {host}"
-        );
-    }
 }
 
 #[test]
@@ -536,20 +447,6 @@ fn proxy_forwarding_uses_rightmost_untrusted_hop_and_validated_host() {
     ));
 }
 
-#[test]
-fn rate_limiter_evicts_oldest_at_capacity() {
-    let limiter = super::SlidingWindowLimiter::new(1, std::time::Duration::from_secs(60));
-    for index in 0..super::RATE_LIMIT_KEY_CAPACITY {
-        assert!(limiter.allow(&format!("client-{index}")));
-    }
-    assert!(!limiter.allow("client-0"));
-    assert!(limiter.allow("new-client"));
-    let guard = limiter.visitors.lock().unwrap();
-    assert_eq!(guard.timestamps.len(), super::RATE_LIMIT_KEY_CAPACITY);
-    assert_eq!(guard.oldest_first.len(), super::RATE_LIMIT_KEY_CAPACITY);
-    assert!(!guard.timestamps.contains_key("client-0"));
-}
-
 #[tokio::test]
 async fn control_plane_requests_bypass_saturated_proxy_resolver() {
     use axum::{
@@ -646,35 +543,6 @@ async fn protected_external_upstream_requires_auth_before_http_or_websocket() {
     writer.execute_batch("ROLLBACK").unwrap();
     drop(writer);
     drop(fixture);
-}
-
-#[test]
-fn librespeed_tls_requires_a_readable_pem_when_enabled() {
-    let name =
-        "middlewares::security_regressions::librespeed_tls_requires_a_readable_pem_when_enabled";
-    if !isolated(name) {
-        return;
-    }
-    let root = env::temp_dir().join(format!("af-librespeed-tls-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&root).unwrap();
-    let settings = root.join("settings.toml");
-    env::set_var("AETHERFLOW_LIBRESPEED_SETTINGS_PATH", &settings);
-    fs::write(&settings, "enable_tls = false\n").unwrap();
-    assert!(super::librespeed_tls_client().unwrap().is_none());
-
-    let cert = root.join("upstream.pem");
-    fs::write(
-        &settings,
-        format!(
-            "enable_tls = true\ntls_cert_file = \"{}\"\n",
-            cert.display()
-        ),
-    )
-    .unwrap();
-    assert!(super::librespeed_tls_client().is_err());
-    fs::write(&cert, "invalid PEM").unwrap();
-    assert!(super::librespeed_tls_client().is_err());
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

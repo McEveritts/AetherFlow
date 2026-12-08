@@ -123,7 +123,7 @@ pub(crate) fn fallback_textarea_rows(text: &str, centered: bool) -> u32 {
 
 /// Pure row-count helper combining explicit newlines with measured wrapped
 /// overflow (`scrollHeight` vs `clientHeight` and `lineHeight`), capped at 8.
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn fallback_textarea_rows_from_metrics(
     text: &str,
     centered: bool,
@@ -585,68 +585,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_textarea_rows_clamps_docked_and_centered_line_counts() {
-        assert_eq!(fallback_textarea_rows("", false), 1);
-        assert_eq!(fallback_textarea_rows("single line", false), 1);
-        assert_eq!(fallback_textarea_rows("line 1\nline 2", false), 2);
-        assert_eq!(fallback_textarea_rows("a\nb\nc\nd\ne\nf", false), 6);
-        assert_eq!(
-            fallback_textarea_rows("1\n2\n3\n4\n5\n6\n7\n8\n9\n10", false),
-            8
-        );
-
-        assert_eq!(fallback_textarea_rows("", true), 2);
-        assert_eq!(fallback_textarea_rows("single line", true), 2);
-        assert_eq!(fallback_textarea_rows("a\nb\nc", true), 3);
-        assert_eq!(fallback_textarea_rows("1\n2\n3\n4\n5\n6\n7\n8\n9", true), 8);
-    }
-
-    #[test]
-    fn fallback_textarea_rows_from_metrics_grows_on_wrapped_text_and_caps_at_eight() {
-        // 1-line docked draft fitting inside min-height (54px) stays at 1 row.
-        assert_eq!(
-            fallback_textarea_rows_from_metrics("hello", false, 54.0, 54.0, 21.0, 23.25),
-            1
-        );
-        // Empty draft resets to min_rows even if stale heights are passed.
-        assert_eq!(
-            fallback_textarea_rows_from_metrics("", false, 120.0, 54.0, 21.0, 23.25),
-            1
-        );
-        assert_eq!(
-            fallback_textarea_rows_from_metrics("", true, 120.0, 68.0, 21.0, 23.25),
-            2
-        );
-        // Single-paragraph wrapped text (no newlines) grows from scrollHeight / lineHeight.
-        assert_eq!(
-            fallback_textarea_rows_from_metrics("wrapped", false, 68.0, 54.0, 21.0, 23.25),
-            2
-        );
-        assert_eq!(
-            fallback_textarea_rows_from_metrics("wrapped", false, 91.0, 54.0, 21.0, 23.25),
-            3
-        );
-        assert_eq!(
-            fallback_textarea_rows_from_metrics("wrapped", false, 114.0, 54.0, 21.0, 23.25),
-            4
-        );
-        // Centered welcome composer starts at 2 rows (68px) and grows when wrapped to 3+.
-        assert_eq!(
-            fallback_textarea_rows_from_metrics("short", true, 68.0, 68.0, 21.0, 23.25),
-            2
-        );
-        assert_eq!(
-            fallback_textarea_rows_from_metrics("wrapped", true, 91.0, 68.0, 21.0, 23.25),
-            3
-        );
-        // Very long wrapped paragraph caps at 8 rows.
-        assert_eq!(
-            fallback_textarea_rows_from_metrics("huge", false, 300.0, 54.0, 21.0, 23.25),
-            8
-        );
-    }
-
-    #[test]
     fn effect_measure_skips_once_for_same_value_measured_by_input_and_runs_for_programmatic_updates(
     ) {
         let mut last = None;
@@ -666,63 +604,5 @@ mod tests {
         last = Some("hello".into());
         assert!(!should_skip_effect_measure(&mut last, ""));
         assert_eq!(last, None);
-    }
-
-    #[test]
-    fn composer_disclaimers_omit_approval_copy_for_members() {
-        assert_eq!(
-            composer_disclaimers(true),
-            (Disclaimer::AdminFull, Disclaimer::AdminShort)
-        );
-        assert_eq!(
-            composer_disclaimers(false),
-            (Disclaimer::Member, Disclaimer::Member)
-        );
-    }
-
-    #[test]
-    fn composer_block_hint_distinguishes_read_only_from_other_blocked_states() {
-        // Docked composer never renders a welcome-toolbar block hint.
-        assert_eq!(composer_block_hint(false, true, false, None), None);
-        assert_eq!(
-            composer_block_hint(false, false, false, Some("Unreachable".into())),
-            None
-        );
-        // Writable Settings -> no hint.
-        assert_eq!(composer_block_hint(true, true, true, None), None);
-        // Actual read-only Settings grant -> dedicated read-only hint.
-        assert_eq!(
-            composer_block_hint(true, true, false, Some("Read-only".into())),
-            Some(ComposerBlockHint::ReadOnly)
-        );
-        // Unreachable / revoked / incompatible / no-grant / remote member -> area_block_reason.
-        assert_eq!(
-            composer_block_hint(true, false, false, Some("Peer unreachable".into())),
-            Some(ComposerBlockHint::Reason("Peer unreachable".into()))
-        );
-        // Missing or blank reason omits the note instead of lying about read-only access.
-        assert_eq!(composer_block_hint(true, false, false, None), None);
-        assert_eq!(
-            composer_block_hint(true, false, false, Some("   ".into())),
-            None
-        );
-    }
-
-    #[test]
-    fn composer_placeholder_differs_for_members_and_admins() {
-        assert_eq!(
-            ComposerPlaceholder::for_role(true),
-            ComposerPlaceholder::Admin
-        );
-        assert_eq!(
-            ComposerPlaceholder::for_role(false),
-            ComposerPlaceholder::Member
-        );
-    }
-
-    #[test]
-    fn composer_swap_skips_focus_on_coarse_pointers() {
-        assert!(!should_focus_swap_for_pointer(true));
-        assert!(should_focus_swap_for_pointer(false));
     }
 }

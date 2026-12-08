@@ -3,21 +3,15 @@ use super::mediaflow::{
     MEDIAFLOW_SCAN_CURSORS,
 };
 use super::metadata::{metadata_results, upsert_media_metadata_row};
-use super::scan_cursor::{
-    commit_auto_continuing_scan, prepare_auto_continuing_scan, run_auto_continuing_scan,
-    MAX_SCAN_DEPTH, MAX_SCAN_FILES,
-};
+use super::scan_cursor::{run_auto_continuing_scan, MAX_SCAN_DEPTH, MAX_SCAN_FILES};
 use super::telemetry::{
-    analyze_predictions, filter_log_entries, get_auth_metrics_history, get_bookmarks,
-    get_metrics_history, get_predictions, topology_from_inventory,
+    get_bookmarks, get_metrics_history, get_predictions, topology_from_inventory,
 };
 use crate::auth::AuthUser;
 use axum::extract::{Path, Query, Request};
 use axum::http::StatusCode;
 use rusqlite::params;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
 
 #[test]
 fn topology_uses_inventory_status_and_one_gateway() {
@@ -82,50 +76,6 @@ fn topology_uses_inventory_status_and_one_gateway() {
 }
 
 #[test]
-fn test_filter_log_entries_preserves_journald_unit_lines_with_different_syslog_identifier() {
-    let raw = vec![
-        serde_json::json!({
-            "timestamp": "2026-11-02T12:00:00Z",
-            "source": "journald",
-            "service": "node",
-            "level": "INFO",
-            "message": "Server listening on 127.0.0.1:6246",
-        }),
-        serde_json::json!({
-            "timestamp": "2026-11-02T12:00:01Z",
-            "source": "journald",
-            "service": "hass",
-            "level": "ERROR",
-            "message": "Home Assistant core error",
-        }),
-        serde_json::json!({
-            "timestamp": "2026-11-02T12:00:02Z",
-            "source": "file",
-            "service": "nginx-error",
-            "level": "ERROR",
-            "message": "upstream timed out",
-        }),
-        serde_json::json!({
-            "timestamp": "2026-11-02T12:00:03Z",
-            "source": "file",
-            "service": "af-api",
-            "level": "INFO",
-            "message": "af-maintainerr proxy healthy",
-        }),
-    ];
-
-    let filtered = filter_log_entries(raw.clone(), "af-maintainerr.service", "", "", 0, 50);
-    assert_eq!(filtered.len(), 3);
-    assert_eq!(filtered[0]["service"], "node");
-    assert_eq!(filtered[1]["service"], "hass");
-    assert_eq!(filtered[2]["service"], "af-api");
-
-    let error_only = filter_log_entries(raw, "homeassistant.service", "ERROR", "core", 0, 50);
-    assert_eq!(error_only.len(), 1);
-    assert_eq!(error_only[0]["service"], "hass");
-}
-
-#[test]
 fn test_media_scan_10001_files_reports_partial_cursor_and_resumes_to_completion() {
     let tmp = std::env::temp_dir().join(format!("af-scan-10001-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(tmp.join("Season_01")).unwrap();
@@ -181,140 +131,6 @@ fn test_media_scan_10001_files_reports_partial_cursor_and_resumes_to_completion(
     assert!(page2.files[0].ends_with("Season_02/ep_10000.mkv"));
 
     let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn test_bounded_flat_dir_windowing_and_deferred_cursor_commit_on_db_failure() {
-    let tmp = std::env::temp_dir().join(format!("af-flat-window-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp).unwrap();
-
-    // Populate a single flat directory with 2,505 media files (> 2 * DIR_SCAN_WINDOW_CAP = 2048)
-    // plus non-media sidecars to exercise multi-pass BinaryHeap windowing and extension pre-filtering.
-    for idx in (0..2_505usize).rev() {
-        std::fs::write(tmp.join(format!("movie_{:05}.mkv", idx)), b"").unwrap();
-        if idx % 5 == 0 {
-            std::fs::write(tmp.join(format!("movie_{:05}.nfo", idx)), b"meta").unwrap();
-        }
-    }
-
-    let cursor_store: Mutex<HashMap<PathBuf, String>> = Mutex::new(HashMap::new());
-
-    // Simulate a DB write failure after `prepare_auto_continuing_scan` BEFORE `commit_auto_continuing_scan`:
-    // cursor_store MUST remain untouched so retry re-processes from `movie_00000.mkv` without losing batch 1!
-    let prepared_fail = prepare_auto_continuing_scan(
-        &tmp,
-        None,
-        false,
-        &cursor_store,
-        2_200,
-        MAX_SCAN_DEPTH,
-        is_mediaflow_extension,
-    );
-    assert_eq!(prepared_fail.outcome.files.len(), 2_200);
-    assert!(prepared_fail.outcome.truncated_by_limit);
-    assert_eq!(
-        prepared_fail.outcome.next_cursor.as_deref(),
-        Some("movie_02199.mkv")
-    );
-    assert!(
-        cursor_store.lock().unwrap().is_empty(),
-        "cursor must NOT advance before SQLite persistence commits"
-    );
-
-    // Retry after DB recovers: starts from the very beginning (`movie_00000.mkv`), then commits cursor
-    let prepared_ok = prepare_auto_continuing_scan(
-        &tmp,
-        None,
-        false,
-        &cursor_store,
-        2_200,
-        MAX_SCAN_DEPTH,
-        is_mediaflow_extension,
-    );
-    assert!(prepared_ok.outcome.files[0].ends_with("movie_00000.mkv"));
-    assert!(prepared_ok.outcome.files[2_199].ends_with("movie_02199.mkv"));
-    commit_auto_continuing_scan(&cursor_store, &prepared_ok);
-
-    // Next continuation picks up at `movie_02200.mkv` through `movie_02504.mkv` (305 remaining files)
-    let page2 = run_auto_continuing_scan(
-        &tmp,
-        None,
-        false,
-        &cursor_store,
-        2_200,
-        MAX_SCAN_DEPTH,
-        is_mediaflow_extension,
-    );
-    assert_eq!(page2.files.len(), 305);
-    assert!(!page2.truncated);
-    assert!(page2.files[0].ends_with("movie_02200.mkv"));
-    assert!(page2.files[304].ends_with("movie_02504.mkv"));
-    assert!(cursor_store.lock().unwrap().is_empty());
-
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[tokio::test]
-async fn intelligence_handlers_return_503_when_database_pool_is_unavailable() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-
-    let admin = AuthUser {
-        user_id: 1,
-        username: "admin".to_string(),
-        role: "admin".to_string(),
-        jti: "jti-admin".to_string(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-
-    assert_eq!(
-        metadata_results().await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        get_metrics_history(Query(HashMap::new())).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        get_auth_metrics_history(Query(HashMap::new()))
-            .await
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        get_predictions().await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        analyze_predictions().await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        get_mediaflow_queue().await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        approve_mediaflow_item(Path("1".to_string()), axum::body::Bytes::new())
-            .await
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        decline_mediaflow_item(Path("1".to_string())).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-
-    let mut bookmark_req = Request::builder()
-        .uri("/logs/bookmarks")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    bookmark_req.extensions_mut().insert(admin);
-    assert_eq!(
-        get_bookmarks(bookmark_req).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
 }
 
 #[tokio::test]

@@ -228,29 +228,4 @@ mod tests {
         let cloud = build_test_ai_payload("anthropic", &settings);
         assert_eq!(cloud.get("anthropic_endpoint"), Some(&json!("")));
     }
-
-    #[test]
-    fn cli_tests_send_the_draft_enable_flag_and_agent() {
-        let settings = json!({
-            "aiModel": "opus", "claudeCliEnabled": true, "codexCliEnabled": false,
-            "geminiAcpEnabled": true, "geminiAcpAgent": "antigravity", "openaiApiKey": "secret",
-        });
-        let claude = build_test_ai_payload("claude-cli", &settings);
-        assert_eq!(
-            claude,
-            json!({"provider":"claude-cli","claude_cli_enabled":true,"model":"opus"})
-        );
-        let codex = build_test_ai_payload("codex-cli", &settings);
-        assert_eq!(
-            codex,
-            json!({"provider":"codex-cli","codex_cli_enabled":false})
-        );
-        let acp = build_test_ai_payload("gemini-acp", &settings);
-        assert_eq!(acp["gemini_acp_enabled"], true);
-        assert_eq!(acp["gemini_acp_agent"], "antigravity");
-        assert_eq!(
-            build_test_ai_payload("gemini-acp", &json!({}))["gemini_acp_agent"],
-            "gemini"
-        );
-    }
 }

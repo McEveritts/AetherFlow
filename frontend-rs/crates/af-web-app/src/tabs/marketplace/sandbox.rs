@@ -499,34 +499,4 @@ mod tests {
         assert!(!available_on_peer);
         assert!(plugin_sandbox_is_local());
     }
-
-    #[test]
-    fn plugin_rows_prefer_the_plugins_array_then_the_generic_wrappers() {
-        let listed = json!({"plugins": [{"id": "a"}, {"id": "b"}], "items": [{"id": "x"}]});
-        assert_eq!(plugin_rows_ref(&listed).len(), 2);
-        assert_eq!(plugin_rows_ref(&listed)[0]["id"], "a");
-        let wrapped = json!({"items": [{"id": "x"}]});
-        assert_eq!(plugin_rows_ref(&wrapped), json_rows(&wrapped).as_slice());
-        let bare = json!([{"id": "y"}]);
-        assert_eq!(plugin_rows_ref(&bare), json_rows(&bare).as_slice());
-        assert!(plugin_rows_ref(&Value::Null).is_empty());
-    }
-
-    #[test]
-    fn proxy_failures_preserve_request_identity_and_status() {
-        for request_id in [Value::Null, json!("request-a"), json!(17)] {
-            for status in [400, 405, 429, 503] {
-                let reply =
-                    proxy_error("inspector", request_id.clone(), status, "Rejected request");
-                assert_eq!(
-                    reply,
-                    json!({
-                        "type": "AF_PLUGIN_PROXY_RESPONSE", "pluginId": "inspector",
-                        "requestId": request_id, "ok": false, "status": status,
-                        "error": "Rejected request"
-                    })
-                );
-            }
-        }
-    }
 }

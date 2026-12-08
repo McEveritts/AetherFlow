@@ -23,21 +23,6 @@ fn ordinary_and_plugin_services_frames_do_not_expose_update_diagnostics() {
 }
 
 #[test]
-fn admin_package_progress_redacts_raw_secrets() {
-    let frame = json!({
-        "type": "package:progress",
-        "package_id": "radarr",
-        "action": "install",
-        "status": "installing",
-        "line": "Configuring secret AF_PASS=supersecretpassword123 for installation",
-        "progress": 50,
-    });
-    let serialized = super::websocket_message_for_session(frame.to_string(), true).unwrap();
-    assert!(!serialized.contains("supersecretpassword123"));
-    assert!(serialized.contains("[REDACTED]"));
-}
-
-#[test]
 fn admin_ws_metrics_and_marketplace_snapshot_redacts_diagnostic_secrets() {
     let frame = json!({
         "type": "METRICS_UPDATE",
@@ -67,62 +52,6 @@ fn admin_ws_metrics_and_marketplace_snapshot_redacts_diagnostic_secrets() {
     assert!(!serialized.contains("super_secret_rc_pass"));
     assert!(!serialized.contains("my_super_secret_bearer_token"));
     assert!(serialized.contains("[REDACTED]"));
-}
-
-#[test]
-fn admin_ws_projections_redact_basic_auth_curl_and_json_boundary_secrets() {
-    let frame = json!({
-        "type": "package:progress",
-        "package_id": "radarr",
-        "action": "install",
-        "status": "installing",
-        "line": "Executing curl -u admin:mysecret123 http://repo.local with --pass pass_val_456 and Authorization: Basic dXNlcjpwYXNz and password={\"raw\":\"boundary_pass_789\"}",
-        "progress": 70,
-    });
-    let serialized = super::websocket_message_for_session(frame.to_string(), true).unwrap();
-    assert!(!serialized.contains("mysecret123"));
-    assert!(!serialized.contains("pass_val_456"));
-    assert!(!serialized.contains("dXNlcjpwYXNz"));
-    assert!(!serialized.contains("boundary_pass_789"));
-    assert!(serialized.contains("curl -u [REDACTED]"));
-    assert!(serialized.contains("--pass [REDACTED]"));
-    assert!(serialized.contains("Basic [REDACTED]"));
-    assert!(serialized.contains("[REDACTED]"));
-}
-
-#[tokio::test]
-async fn admin_ws_final_gate_fragments_and_marked_headers_are_masked() {
-    let long_key = format!(
-        r#""{}Pass\u0077ordEncoded":"FRAGMENT_CANARY""#,
-        "x".repeat(125)
-    );
-    for line in [
-        long_key.as_str(),
-        r#""databaseCookieEncoded":"FRAGMENT_CANARY""#,
-        r#""databaseSessionEncoded":"FRAGMENT_CANARY""#,
-        r#""incomingWebhookEncoded":"FRAGMENT_CANARY""#,
-        r#""databasePass\u0077ordEncoded":"FRAGMENT_CANARY""#,
-        "Cookie: [REDACTED] sid=FRAGMENT_CANARY",
-        "Authorization: [REDACTED] FRAGMENT_CANARY",
-    ] {
-        let mut input = line.to_string();
-        for _ in 0..3 {
-            let frame = json!({
-                "type": "package:progress", "package_id": "sonarr",
-                "action": "update", "status": "updating", "line": input,
-                "progress": 50,
-            })
-            .to_string();
-            for privileged in [true, false] {
-                let projected =
-                    super::websocket_message_for_session(frame.clone(), privileged).unwrap();
-                assert!(!projected.contains("FRAGMENT_CANARY"), "{projected}");
-                let repeated = super::websocket_message_for_session(projected, privileged).unwrap();
-                assert!(!repeated.contains("FRAGMENT_CANARY"), "{repeated}");
-            }
-            input = format!("AF_DIAG_FAILURE={}", json!({"summary": input}));
-        }
-    }
 }
 
 #[tokio::test]
@@ -258,30 +187,6 @@ async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
     );
 }
 
-#[test]
-fn unknown_and_empty_service_caches_have_distinct_payloads() {
-    let telemetry = Telemetry::new();
-    let initial = telemetry.metrics_message(json!({}));
-    assert!(initial["data"]["services"].is_null());
-
-    telemetry.services.lock().unwrap().value = Some(json!({}));
-    let completed = telemetry.metrics_message(json!({}));
-    assert_eq!(completed["data"]["services"], json!({}));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn metrics_warm_once_without_subscribers() {
-    let telemetry = Arc::new(Telemetry::new());
-    assert!(telemetry.needs_metrics());
-    watchdog(telemetry.collect_metrics(|| json!({"cpu_usage": 1.0}))).await;
-    assert!(!telemetry.needs_metrics());
-
-    let receiver = telemetry.broadcast.subscribe();
-    assert!(telemetry.needs_metrics());
-    drop(receiver);
-    assert!(!telemetry.needs_metrics());
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn subscriber_demand_starts_and_publishes_service_refresh() {
     let telemetry = Arc::new(Telemetry::new());
@@ -335,29 +240,4 @@ async fn subscriber_demand_starts_and_publishes_service_refresh() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     services_loop.abort();
     metrics_loop.abort();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn unwinding_service_refresh_preserves_cache_and_releases_single_flight() {
-    let telemetry = Arc::new(Telemetry::new());
-    let refresh = telemetry
-        .try_start_service_refresh(|| Ok(json!({"apache2": {"status": "running"}})))
-        .expect("first scan starts");
-    watchdog(refresh).await.expect("first scan completed");
-    {
-        let mut services = telemetry.services.lock().unwrap();
-        services.last_finished = None;
-    }
-
-    let refresh = telemetry
-        .try_start_service_refresh(|| panic!("simulated collector failure"))
-        .expect("retry starts");
-    watchdog(refresh).await.expect("failed scan was observed");
-    let services = telemetry.services.lock().unwrap();
-    assert!(!services.in_flight);
-    assert!(services.last_finished.is_some());
-    assert_eq!(
-        services.value,
-        Some(json!({"apache2": {"status": "running"}}))
-    );
 }

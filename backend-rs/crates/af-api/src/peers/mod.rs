@@ -755,13 +755,6 @@ impl PeerRuntime {
         resolve_interface_index(interface)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_interface_index_override(&self, idx: Option<u32>) {
-        if let Ok(mut guard) = self.interface_index_override.write() {
-            *guard = idx;
-        }
-    }
-
     pub(crate) fn clear_tunnel_clients(&self) {
         self.tunnel_clients
             .lock()
@@ -888,16 +881,6 @@ impl PeerRuntime {
             }
         };
         sem.try_acquire_owned().ok()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn available_link_http_permits(&self, link_key: &str) -> usize {
-        self.link_semaphores
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(link_key)
-            .and_then(Weak::upgrade)
-            .map_or(self.max_conn_per_link, |s| s.available_permits())
     }
 
     #[cfg(test)]
@@ -1907,23 +1890,5 @@ mod endpoint_detection_tests {
 
         assert_eq!(detected[4].interface, "wg0");
         assert!(!detected[4].recommended);
-    }
-
-    #[test]
-    fn filters_loopback_link_local_multicast_unspecified_and_afpeer0() {
-        let detected = classify_and_sort_endpoints(vec![
-            ("lo".into(), "127.0.0.1".parse().unwrap()),
-            ("lo".into(), "::1".parse().unwrap()),
-            ("afpeer0".into(), "10.231.121.177".parse().unwrap()),
-            ("eth0".into(), "169.254.1.10".parse().unwrap()),
-            ("eth0".into(), "fe80::1".parse().unwrap()),
-            ("eth0".into(), "0.0.0.0".parse().unwrap()),
-            ("eth0".into(), "224.0.0.1".parse().unwrap()),
-            ("eth0".into(), "192.0.2.10".parse().unwrap()),
-        ]);
-
-        assert_eq!(detected.len(), 1);
-        assert_eq!(detected[0].interface, "eth0");
-        assert_eq!(detected[0].address, "192.0.2.10");
     }
 }

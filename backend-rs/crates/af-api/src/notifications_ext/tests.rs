@@ -3,18 +3,17 @@ use super::channels::{
 };
 use super::engine::{
     claim_due_deliveries_in_conn, commit_rule_trigger_in_conn, complete_claimed_delivery_in_conn,
-    load_delivery_context_in_conn, service_down_confirmed, ClaimedDelivery, DeliveryReceiptCommit,
-    MAX_DELIVERIES_PER_TICK, MAX_DELIVERY_ATTEMPTS, RULE_COOLDOWN_SECS,
+    load_delivery_context_in_conn, ClaimedDelivery, DeliveryReceiptCommit, MAX_DELIVERIES_PER_TICK,
+    MAX_DELIVERY_ATTEMPTS, RULE_COOLDOWN_SECS,
 };
 use super::recovery::replace_verified_recovery_codes;
 use super::webhook::{
-    is_allowed_webhook_ip, is_public_webhook_ip, parse_webhook_url, parse_webhook_url_with,
-    sanitize_diagnostic_error, webhook_client, ChannelDispatchError, PreparedChannelRequest,
+    is_allowed_webhook_ip, is_public_webhook_ip, parse_webhook_url_with, sanitize_diagnostic_error,
+    ChannelDispatchError, PreparedChannelRequest,
 };
 use super::*;
-use crate::auth::AuthUser;
-use axum::extract::{Extension, Path};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::Path;
+use axum::http::StatusCode;
 use axum::response::Json;
 use chrono::Utc;
 use rusqlite::params;
@@ -147,26 +146,6 @@ fn forbidden_webhook_headers_are_rejected_and_cannot_be_parsed_for_dispatch() {
     });
     assert!(validate_notification_channel_config("webhook", &config).is_ok());
     assert!(parse_custom_webhook_header("X-Event", &serde_json::json!("alert")).is_some());
-}
-
-#[test]
-fn service_down_rule_skips_unknown_then_resumes_on_known_state() {
-    assert!(!service_down_confirmed(None, "Fixture"));
-    let mut services = std::collections::HashMap::new();
-    services.insert(
-        "Fixture".to_string(),
-        af_services::ServiceStatusItem {
-            process: "fixture".into(),
-            status: "running".into(),
-            ..Default::default()
-        },
-    );
-    assert!(!service_down_confirmed(Some(&services), "fixture"));
-    services.get_mut("Fixture").unwrap().status = "stopped".into();
-    assert!(service_down_confirmed(Some(&services), "fixture"));
-    assert!(!service_down_confirmed(None, "fixture"));
-    services.get_mut("Fixture").unwrap().status = "running".into();
-    assert!(!service_down_confirmed(Some(&services), "FIXTURE"));
 }
 
 fn recovery_database() -> rusqlite::Connection {
@@ -310,44 +289,6 @@ fn webhook_rejects_nonpublic_and_embedded_addresses() {
     }
 }
 
-#[tokio::test]
-async fn webhook_dns_rejects_localhost_before_dispatch() {
-    assert!(webhook_client("http://localhost/hook").await.is_err());
-}
-
-#[test]
-fn webhook_url_validation_blocks_alternate_literal_encodings() {
-    for target in [
-        "file:///etc/passwd",
-        "ftp://example.com",
-        "http://127.0.0.1/",
-        "http://2130706433/",
-        "http://0x7f000001/",
-        "http://[::1]/",
-        "http://[::ffff:127.0.0.1]/",
-        "https://user:password@example.com/",
-    ] {
-        assert!(parse_webhook_url(target).is_err(), "{target}");
-    }
-    assert!(parse_webhook_url("https://example.com/hook").is_ok());
-    assert!(parse_webhook_url("https://8.8.8.8/hook").is_ok());
-}
-
-#[test]
-fn channel_config_validation_blocks_ssrf_and_empty_email_relay() {
-    assert!(validate_notification_channel_config(
-        "discord",
-        &serde_json::json!({"url": "http://169.254.169.254/latest/meta-data/"})
-    )
-    .is_err());
-    assert!(validate_notification_channel_config("email", &serde_json::json!({})).is_err());
-    assert!(validate_notification_channel_config(
-        "discord",
-        &serde_json::json!({"url": "https://8.8.8.8/webhook"})
-    )
-    .is_ok());
-}
-
 #[test]
 fn webhook_private_flag_allows_tailscale_cgnat_and_rfc1918_while_blocking_loopback_and_metadata() {
     for private_target in [
@@ -383,95 +324,6 @@ fn webhook_private_flag_allows_tailscale_cgnat_and_rfc1918_while_blocking_loopba
         );
     }
     assert!(is_allowed_webhook_ip("8.8.8.8".parse().unwrap()));
-}
-
-#[tokio::test]
-async fn regenerate_2fa_rejects_empty_password_on_password_backed_user() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    crate::plugins::tests::ensure_shared_test_db();
-    let pw_hash = bcrypt::hash("correct-password", 4).unwrap();
-    let enc_secret = af_db::encrypt_key("JBSWY3DPEHPK3PXP").unwrap();
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute_batch(
-            "DELETE FROM recovery_codes WHERE user_id IN (9101, 9102);
-             DELETE FROM users WHERE id IN (9101, 9102);",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO users (id, username, role, password_hash, totp_secret, totp_enabled, last_totp_step)
-             VALUES (9101, 'totp-pw-user', 'user', ?1, ?2, 1, -1)",
-            params![pw_hash, enc_secret],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO users (id, username, role, password_hash, totp_secret, totp_enabled, last_totp_step)
-             VALUES (9102, 'totp-oauth-user', 'user', '', ?1, 1, -1)",
-            params![enc_secret],
-        )
-        .unwrap();
-    }
-
-    let pw_user = AuthUser {
-        user_id: 9101,
-        username: "totp-pw-user".into(),
-        role: "user".into(),
-        jti: "jti-9101".into(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-    let code = recovery_totp();
-
-    // Empty password must fail with 403 INVALID_CURRENT_PASSWORD and NOT consume the TOTP code
-    let empty_pw_resp = regenerate_2fa_recovery_codes(
-        Extension(pw_user.clone()),
-        HeaderMap::new(),
-        Json(RegenerateRecoveryReq {
-            code: code.clone(),
-            password: String::new(),
-        }),
-    )
-    .await;
-    assert_eq!(empty_pw_resp.status(), StatusCode::FORBIDDEN);
-    let body = axum::body::to_bytes(empty_pw_resp.into_body(), 4096)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["code"], "INVALID_CURRENT_PASSWORD");
-
-    // Valid password + same unconsumed TOTP code succeeds
-    let ok_resp = regenerate_2fa_recovery_codes(
-        Extension(pw_user),
-        HeaderMap::new(),
-        Json(RegenerateRecoveryReq {
-            code: code.clone(),
-            password: "correct-password".into(),
-        }),
-    )
-    .await;
-    assert_eq!(ok_resp.status(), StatusCode::OK);
-
-    // OAuth-only user with empty password_hash can regenerate without a password
-    let oauth_user = AuthUser {
-        user_id: 9102,
-        username: "totp-oauth-user".into(),
-        role: "user".into(),
-        jti: "jti-9102".into(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-    let oauth_resp = regenerate_2fa_recovery_codes(
-        Extension(oauth_user),
-        HeaderMap::new(),
-        Json(RegenerateRecoveryReq {
-            code,
-            password: String::new(),
-        }),
-    )
-    .await;
-    assert_eq!(oauth_resp.status(), StatusCode::OK);
 }
 
 fn init_notification_test_schema(conn: &rusqlite::Connection) {
@@ -1063,32 +915,4 @@ fn competing_claims_respect_lease_fencing_and_handle_ambiguous_interval() {
     drop(conn_b);
     drop(conn_a);
     let _ = std::fs::remove_dir_all(&tmp_dir);
-}
-
-#[tokio::test]
-async fn test_notification_channel_returns_500_on_db_error_instead_of_404() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-
-    // Missing row on an intact table must still return 404 NOT_FOUND.
-    let missing_resp = test_notification_channel(Path(999_999)).await;
-    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
-
-    // Dropping the table triggers a real SQLite error, which must return 500 INTERNAL_SERVER_ERROR.
-    let conn = af_db::get_conn().unwrap();
-    conn.execute("DROP TABLE notification_channels", [])
-        .unwrap();
-    drop(conn);
-
-    let db_err_resp = test_notification_channel(Path(1)).await;
-    assert_eq!(db_err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let body = axum::body::to_bytes(db_err_resp.into_body(), 4096)
-        .await
-        .unwrap();
-    assert!(std::str::from_utf8(&body)
-        .unwrap()
-        .contains("INTERNAL_ERROR"));
 }

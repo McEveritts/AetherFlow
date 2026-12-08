@@ -78,10 +78,7 @@ mod validation;
 pub use apache_ingress::*;
 #[cfg(test)]
 use apache_ingress::{
-    apache_bcrypt_entry, apache_tls_pair, apply_runner_blueprint_app_config_changes,
-    ensure_apache_htpasswd_with, external_auth_policy, load_runner_blueprint_ingress,
-    parse_librespeed_root_tls_flag, render_or_update_runner_apache_vhost,
-    render_or_update_runner_apache_vhost_with_ca,
+    apache_bcrypt_entry, ensure_apache_htpasswd_with, external_auth_policy,
     try_apply_runner_blueprint_app_config_with_ingress, ACME_HTTP_EXEMPTION, ACME_REWRITE_GUARD,
     APACHE_HTPASSWD,
 };
@@ -100,8 +97,6 @@ pub(crate) use declarative_recipes::{
     resolve_and_reserve_rclone_api_port_with,
 };
 
-#[cfg(test)]
-use helpers::resolve_master_credentials;
 pub use helpers::*;
 use helpers::{
     add_missing_rclone_env_aliases, append_log_line, apply_sandbox_in_root_with_journal,

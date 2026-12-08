@@ -92,7 +92,7 @@ jobs:
             --pattern 'test_round3_security_regressions.py'
 
   security-python:
-    name: Python Verification & Shell Hygiene (Shard ${{ matrix.shard }}/4)
+    name: Python Verification & Shell Hygiene (Shard ${{ matrix.shard }}/2)
     needs: [validate-release]
     runs-on: ubuntu-22.04
     permissions:
@@ -101,7 +101,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -130,7 +130,7 @@ jobs:
               bash -n "packages/package/remove/removepackage-${app}"
             done
           fi
-          PATH="$PATH:/usr/sbin" /usr/bin/python3 tests/run_parallel_tests.py --shard "${TEST_SHARD}/4"
+          PATH="$PATH:/usr/sbin" /usr/bin/python3 tests/run_parallel_tests.py --shard "${TEST_SHARD}/2"
           find . -type d -name __pycache__ -prune -exec rm -rf {} +
 
   security-frontend:

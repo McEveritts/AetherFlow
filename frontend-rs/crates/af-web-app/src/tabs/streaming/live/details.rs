@@ -644,13 +644,6 @@ pub(super) fn transcode_reason_list(stored: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Transcode reasons as a sentence fragment, whether the provider sent a list
-/// or one comma-separated string. Empty when the stream is not transcoding.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn transcode_reasons(stored: &Value) -> String {
-    transcode_reason_list(stored).join(" · ")
-}
-
 /// Returns `true` only for codec and container pipeline detail keys whose
 /// `" → "` arrow should receive amber accenting (A2.6).
 pub(super) fn is_pipeline_detail_key(key: &str) -> bool {
@@ -658,18 +651,6 @@ pub(super) fn is_pipeline_detail_key(key: &str) -> bool {
         key,
         "videoCodecPipeline" | "audioCodecPipeline" | "containerPipeline"
     )
-}
-
-/// Returns the `(left, right)` pipeline halves only for pipeline detail keys,
-/// leaving titles, viewer names, or other free-text fields unstyled (A2.6).
-#[cfg(test)]
-pub(super) fn drawer_value_pipeline_parts<'a>(
-    key: &str,
-    value: &'a str,
-) -> Option<(&'a str, &'a str)> {
-    is_pipeline_detail_key(key)
-        .then(|| split_pipeline_arrow(value))
-        .flatten()
 }
 
 /// One drawer fact, ready to render.

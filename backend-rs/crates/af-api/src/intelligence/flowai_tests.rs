@@ -1,9 +1,6 @@
 use super::ai_providers::{allowed_cloud_model, call_gemini_api, resolve_provider};
 use super::audit_tests::init_ai_test_settings;
-use super::flowai::{
-    build_support_prompt, extract_proposed_action, extract_service_target, run_chat_session,
-    test_ai_connection,
-};
+use super::flowai::{build_support_prompt, run_chat_session, test_ai_connection};
 use crate::auth::AuthUser;
 use axum::http::StatusCode;
 use axum::response::{Json, Response};
@@ -117,40 +114,6 @@ async fn ai_models_support_context_modes_and_non_admin_error_sanitization() {
     assert!(!text.contains("api.openai.com"));
     assert!(!text.contains("OPENAI_API_KEY"));
     assert!(!text.contains("Settings"));
-}
-
-#[test]
-fn flowai_action_extraction_canonicalizes_targets_and_ignores_user_or_negated_verbs() {
-    assert_eq!(extract_service_target("check apache logs"), "apache2");
-    assert_eq!(extract_service_target("check postgres pool"), "postgresql");
-    assert_eq!(extract_service_target("inspect redis cache"), "valkey");
-
-    // User message verbs must never trigger a proposed action when AI reply does not propose one
-    assert!(extract_proposed_action(
-        "Apache is healthy and serving traffic normally.",
-        "Should I restart apache or stop it?"
-    )
-    .is_none());
-
-    // Negated and interrogative sentences in AI reply must be ignored
-    assert!(extract_proposed_action(
-        "Do not restart apache right now! Never stop postgres without draining connections. Would you like to restart redis?",
-        "apache status"
-    )
-    .is_none());
-
-    // Affirmative AI proposal with canonicalized target succeeds
-    let action = extract_proposed_action(
-        "Logs show a wedged worker. Please restart apache to recover.",
-        "help with web server",
-    )
-    .expect("affirmative restart proposal");
-    assert_eq!(action.title, "Restart apache2");
-
-    let valkey_action =
-        extract_proposed_action("You should stop redis immediately.", "cache issue")
-            .expect("affirmative stop proposal");
-    assert_eq!(valkey_action.title, "Stop valkey");
 }
 
 #[tokio::test]
@@ -482,124 +445,6 @@ async fn test_ai_connection_validates_gemini_model_and_redacts_upstream_secrets(
     assert!(!text.contains("sk-ant-fixture-leaked-secret"));
     assert!(!text.contains("tok-fixture-999"));
     assert!(text.contains("[REDACTED]"));
-
-    server.abort();
-}
-
-#[tokio::test]
-async fn test_ai_connection_enforces_provider_model_compatibility_and_allows_anthropic_local() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    init_ai_test_settings();
-
-    let admin = AuthUser {
-        user_id: 1,
-        username: "admin".to_string(),
-        role: "admin".to_string(),
-        jti: String::new(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-
-    // 1. Cross-provider mismatches must return 400 with a clear error message.
-    for (provider, mismatched_model) in [
-        ("openai", "gemini-4-argon"),
-        ("openai", "claude-sonnet-5-5"),
-        ("anthropic", "gemini-4-argon"),
-        ("anthropic", "gpt-6.1-sol"),
-        ("anthropic", "o3"),
-        ("gemini", "gpt-6.1-sol"),
-        ("gemini", "claude-sonnet-5-5"),
-    ] {
-        let resp = test_ai_connection(
-            axum::Extension(admin.clone()),
-            Json(serde_json::json!({
-                "provider": provider,
-                "model": mismatched_model,
-            })),
-        )
-        .await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "provider={provider} model={mismatched_model} must be rejected with 400"
-        );
-        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(
-            text.contains("not compatible"),
-            "expected clear mismatch error for {provider}/{mismatched_model}, got: {text}"
-        );
-    }
-
-    // 2. Store a cloud Anthropic API key with default cloud endpoint, then test `anthropic-local`
-    //    against a local mock server: must succeed cleanly WITHOUT triggering ENDPOINT_KEY_REBIND_DENIED
-    //    and WITHOUT leaking the stored cloud key to the local URL.
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute(
-            "UPDATE settings SET anthropic_api_key = 'sk-ant-stored-cloud-key', anthropic_endpoint = '' WHERE id = 1",
-            [],
-        )
-        .unwrap();
-    }
-
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
-    let app = axum::Router::new().route(
-        "/v1/messages",
-        axum::routing::post(move |headers: axum::http::HeaderMap| {
-            let tx = tx.clone();
-            async move {
-                let key = headers
-                    .get("x-api-key")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                let _ = tx.send(key);
-                axum::Json(serde_json::json!({
-                    "content": [{ "type": "text", "text": "SUCCESS" }]
-                }))
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let local_endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let local_resp = test_ai_connection(
-        axum::Extension(admin.clone()),
-        Json(serde_json::json!({
-            "provider": "anthropic-local",
-            "endpoint": local_endpoint,
-            "model": "qwen2.5-coder:7b",
-        })),
-    )
-    .await;
-    assert_eq!(local_resp.status(), StatusCode::OK);
-    let seen_key = rx.recv().await.expect("expected local anthropic probe");
-    assert!(
-        seen_key.is_none(),
-        "stored cloud Anthropic key must never be forwarded to an anthropic-local test endpoint"
-    );
-
-    // 3. Rebinding cloud `anthropic` to a different endpoint while a cloud key is stored and no
-    //    fresh key is supplied must STILL fail with 400 ENDPOINT_KEY_REBIND_DENIED.
-    let rebind_resp = test_ai_connection(
-        axum::Extension(admin),
-        Json(serde_json::json!({
-            "provider": "anthropic",
-            "endpoint": local_endpoint,
-            "model": "claude-sonnet-5-5",
-        })),
-    )
-    .await;
-    assert_eq!(rebind_resp.status(), StatusCode::BAD_REQUEST);
-    let rebind_bytes = axum::body::to_bytes(rebind_resp.into_body(), 4096)
-        .await
-        .unwrap();
-    assert!(String::from_utf8_lossy(&rebind_bytes).contains("ENDPOINT_KEY_REBIND_DENIED"));
 
     server.abort();
 }

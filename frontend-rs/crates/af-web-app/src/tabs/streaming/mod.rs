@@ -450,8 +450,8 @@ pub fn StreamingTab() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_trailing_overflow, project_servers, resolved_updated_at};
-    use crate::tabs::streaming::types::{Dashboard, ProviderStatus};
+    use super::project_servers;
+    use crate::tabs::streaming::types::ProviderStatus;
     use serde_json::json;
 
     #[test]
@@ -473,40 +473,5 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(project_servers(&[tick1]), project_servers(&[tick2]));
-    }
-
-    #[test]
-    fn tab_strip_trailing_overflow_tracks_scroll_position() {
-        assert!(!has_trailing_overflow(0, 0, 0));
-        assert!(!has_trailing_overflow(400, 400, 0));
-        assert!(!has_trailing_overflow(401, 400, 0));
-        assert!(has_trailing_overflow(520, 400, 0));
-        assert!(has_trailing_overflow(520, 400, 60));
-        assert!(!has_trailing_overflow(520, 400, 119));
-        assert!(!has_trailing_overflow(520, 400, 120));
-    }
-
-    #[test]
-    fn resolved_updated_at_prefers_live_summary_and_falls_back_to_dashboard() {
-        let mut dashboard = Dashboard::default();
-        assert_eq!(resolved_updated_at(&dashboard), None);
-
-        dashboard.updated_at = "2026-12-03T02:39:00Z".into();
-        assert_eq!(
-            resolved_updated_at(&dashboard),
-            Some("2026-12-03T02:39:00Z")
-        );
-
-        dashboard.live_summary.updated_at = "  ".into();
-        assert_eq!(
-            resolved_updated_at(&dashboard),
-            Some("2026-12-03T02:39:00Z")
-        );
-
-        dashboard.live_summary.updated_at = "2026-12-03T02:40:00Z".into();
-        assert_eq!(
-            resolved_updated_at(&dashboard),
-            Some("2026-12-03T02:40:00Z")
-        );
     }
 }

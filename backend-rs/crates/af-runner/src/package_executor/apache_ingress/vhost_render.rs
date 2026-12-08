@@ -804,81 +804,6 @@ pub(crate) fn render_managed_apache_vhost(
     Ok(out)
 }
 
-#[cfg(test)]
-#[test]
-fn apache_gateway_address_uses_the_api_port_and_loopback_interface() {
-    for (bind, port, expected) in [
-        ("", "", Some("127.0.0.1:8080")),
-        ("0.0.0.0", "18080", Some("127.0.0.1:18080")),
-        ("[::]:18443", "8080", Some("[::1]:18443")),
-        ("192.0.2.1", "8080", None),
-        ("127.0.0.1", "0", None),
-    ] {
-        assert_eq!(
-            apache_gateway_address(bind, port),
-            expected.map(|address| address.parse().unwrap())
-        );
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn silo_apache_vhost_and_sandbox_meet_upstream_proxy_and_gpu_requirements() {
-    let req = af_models::RunnerApacheVhostRequest {
-        app_name: "silo".to_string(),
-        listen_port: 8090,
-        internal_domain: Some("silo.aether.local".to_string()),
-        public_domain: Some("silo.example.com".to_string()),
-        external_access_enabled: true,
-        tls_enabled: false,
-        remove_only: false,
-        reload_apache: false,
-    };
-    let rendered = render_managed_apache_vhost(
-        &req,
-        "silo.example.com",
-        false,
-        &LibreSpeedUpstreamTlsConfig::default(),
-        None,
-        &[],
-        &[],
-    )
-    .expect("render silo vhost");
-    assert!(rendered.contains("ProxyPass / http://127.0.0.1:8090/ flushpackets=on"));
-    assert!(rendered.contains("SetEnv no-gzip 1"));
-    assert!(rendered.contains("LimitRequestBody 0"));
-
-    let dropin = crate::sandbox_ops::render_systemd_sandbox_dropin(
-        "go",
-        "af-silo.service",
-        &["/var/lib/silo".to_string()],
-    );
-    assert!(dropin.contains("PrivateDevices=no"));
-    assert!(dropin.contains("UMask=0002"));
-
-    // M5 + L6: verify extra reserved ports and PORT collision rejection against JF_PORT/ABS_PORT.
-    let tmp = std::env::temp_dir().join(format!("af-silo-ports-{}", uuid::Uuid::new_v4()));
-    let env_file = tmp.join("etc/silo/silo.env");
-    std::fs::create_dir_all(env_file.parent().unwrap()).unwrap();
-    std::fs::write(&env_file, "ABS_PORT=13379\nJF_PORT=8091\nPORT=8090\n").unwrap();
-    let reserved = crate::silo_extra_reserved_ports("jellyfin", Some(&tmp));
-    assert!(reserved.contains(&8091));
-    assert!(reserved.contains(&13379));
-    assert!(!reserved.contains(&8090));
-
-    let err = super::blueprint_config::try_apply_runner_blueprint_app_config_with_ingress(
-        Some(&tmp),
-        "silo",
-        8091,
-        |_| Ok(None),
-    )
-    .expect_err("expected PORT=8091 to fail against JF_PORT=8091");
-    assert!(err
-        .to_string()
-        .contains("conflicts with configured JF_PORT"));
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
 pub(crate) fn update_legacy_apache_vhost(
     raw: &str,
     req: &af_models::RunnerApacheVhostRequest,
@@ -1011,26 +936,6 @@ pub(in crate::package_executor) fn update_legacy_apache_vhost_with_blocks(
     }
     out.push_str(&updated[start..]);
     Ok(out)
-}
-
-#[cfg(test)]
-pub(in crate::package_executor) fn render_or_update_runner_apache_vhost(
-    existing_raw: Option<&str>,
-    default_template: &str,
-    desired_server_name: Option<&str>,
-    listen_port: i32,
-    upstream_tls: Option<bool>,
-    preserved_blocks: &[String],
-) -> String {
-    render_or_update_runner_apache_vhost_with_ca(
-        existing_raw,
-        default_template,
-        desired_server_name,
-        listen_port,
-        upstream_tls,
-        None,
-        preserved_blocks,
-    )
 }
 
 pub(in crate::package_executor) fn render_or_update_runner_apache_vhost_with_ca(

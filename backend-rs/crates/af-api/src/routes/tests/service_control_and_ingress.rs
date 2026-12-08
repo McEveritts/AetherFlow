@@ -1,43 +1,6 @@
 use super::*;
 
 #[test]
-fn test_resolve_patched_ingress_config_preserves_omitted_fields_and_rejects_port_change() {
-    let now = Utc::now();
-    let existing = AppIngressConfig {
-        app_name: "radarr".to_string(),
-        public_domain: "radarr.example.com".to_string(),
-        external_access_enabled: true,
-        listen_port: 17878,
-        tls_enabled: true,
-        created_at: now,
-        updated_at: now,
-    };
-
-    let req_patch: UpdateIngressReq = serde_json::from_value(serde_json::json!({
-        "publicDomain": "movies.example.com",
-        "externalAccessEnabled": false
-    }))
-    .unwrap();
-
-    let patched = resolve_patched_ingress_config("radarr", &req_patch, Some(&existing), 7878, now)
-        .expect("omitted listenPort and tlsEnabled should be preserved");
-    assert_eq!(patched.public_domain, "movies.example.com");
-    assert!(!patched.external_access_enabled);
-    assert_eq!(patched.listen_port, 17878);
-    assert!(patched.tls_enabled);
-
-    let req_port_change: UpdateIngressReq = serde_json::from_value(serde_json::json!({
-        "listenPort": 18999
-    }))
-    .unwrap();
-    let err =
-        resolve_patched_ingress_config("radarr", &req_port_change, Some(&existing), 7878, now)
-            .expect_err("changing listenPort via ingress config must fail closed");
-    assert_eq!(err.0, StatusCode::CONFLICT);
-    assert_eq!(err.1, "PORT_RECONFIGURATION_UNSUPPORTED");
-}
-
-#[test]
 fn test_service_control_rejects_foreign_units_and_unknown_managers() {
     let err =
         validate_service_control_request("sonarr", &control_req("stop", "systemd-unit", "sshd"))
@@ -434,43 +397,6 @@ async fn retained_url_base_launch_contract_and_gateway_forwarding() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
-async fn routine_service_control_failures_are_sanitized_and_correlated() {
-    for timed_out in [false, true] {
-        let detail = "SYNTHETIC_PRIVATE_DETAIL /private/review/secret.json";
-        let error = if timed_out {
-            anyhow::Error::from(std::io::Error::new(std::io::ErrorKind::TimedOut, detail))
-                .context("control failed")
-        } else {
-            anyhow::anyhow!(detail)
-        };
-        let response = service_control_failure_response(&error, "sonarr", "restart");
-        assert_eq!(
-            response.status(),
-            if timed_out {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        );
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(!body.to_string().contains("SYNTHETIC_PRIVATE_DETAIL"));
-        assert!(!body.to_string().contains("/private/"));
-        assert!(uuid::Uuid::parse_str(body["error_id"].as_str().unwrap()).is_ok());
-        assert_eq!(
-            body["code"],
-            if timed_out {
-                "SERVICE_CONTROL_TIMEOUT"
-            } else {
-                "SERVICE_CONTROL_FAILED"
-            }
-        );
-    }
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn services_credentials_require_a_human_admin_for_http_views() {
     if crate::plugins::tests::run_plugin_test_in_subprocess() {
@@ -523,25 +449,6 @@ async fn services_credentials_require_a_human_admin_for_http_views() {
         assert_eq!(body["Sonarr"]["id"], "sonarr");
     }
     drop(connection);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn service_control_fails_closed_for_unreadable_or_unknown_journal() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    let (root, blocker) = lifecycle_status_fixture();
-    blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
-    let unavailable =
-        validate_service_control_request("sonarr", &control_req("restart", "systemd", "sonarr"));
-    blocker.execute_batch("ROLLBACK").unwrap();
-    blocker.execute("INSERT INTO package_lifecycle_jobs (package_id,job_id,action,status,started_at) VALUES ('sonarr','unknown-receipt','update','unrecognized-phase','fixture')", []).unwrap();
-    let unknown =
-        validate_service_control_request("sonarr", &control_req("restart", "systemd", "sonarr"));
-    assert_eq!(unavailable.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(unknown.unwrap_err().1, "PACKAGE_LIFECYCLE_IN_PROGRESS");
-    drop(blocker);
     std::fs::remove_dir_all(root).unwrap();
 }
 

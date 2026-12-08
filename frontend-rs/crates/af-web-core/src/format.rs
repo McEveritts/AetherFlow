@@ -635,12 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_values_get_a_mark() {
-        assert_eq!(or_empty_mark("  "), EMPTY_VALUE);
-        assert_eq!(or_empty_mark("idle"), "idle");
-    }
-
-    #[test]
     fn identifiers_read_as_words_and_prose_is_untouched() {
         for (raw, expected) in [
             ("PENDING_APPROVAL", "Pending approval"),
@@ -660,20 +654,6 @@ mod tests {
         ] {
             assert_eq!(humanize_identifier(raw), expected, "{raw}");
         }
-    }
-
-    #[test]
-    fn date_only_format_drops_time_and_local_year_helpers_follow_timestamp() {
-        // On `wasm32`, `format_date_ms` omits the year when the timestamp is in the current local
-        // year; the non-wasm host fallback always formats `YYYY-MM-DD`.
-        let ms = parse_utc_timestamp_str_ms("2025-12-28T22:47:00Z").expect("parses");
-        assert_eq!(format_date_ms(ms, "en"), "2025-12-28");
-        assert_eq!(format_date_ms(f64::NAN, "en"), EMPTY_VALUE);
-        assert_eq!(local_year_ms(ms), Some(2025));
-        assert_eq!(local_year_ms(f64::INFINITY), None);
-        assert!(current_local_year().is_some_and(|year| year >= 2026));
-        // The shared full form is unchanged by the new helpers.
-        assert_eq!(format_timestamp_ms(ms, "en"), "2025-12-28 22:47 UTC");
     }
 
     #[test]

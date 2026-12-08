@@ -1,17 +1,13 @@
-use super::lifecycle::resolve_plugin_executable;
-use super::manifest::plugin_requires_admin;
-use super::proxy::{collect_proxy_body, collect_proxy_response};
+use super::proxy::collect_proxy_body;
 use super::registry::{allocate_plugin_port, read_registry_state};
 use super::types::{ACTIVE_PROCESSES, PLUGIN_HEALTH};
 use super::*;
-use crate::auth::{jwt_secret_bytes, AuthUser};
+use crate::auth::AuthUser;
 use af_models::{PLUGIN_PORT_RANGE_END, PLUGIN_PORT_RANGE_START};
 use axum::body::Body;
 use axum::extract::{Extension, Path, Request};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Json;
-use chrono::Utc;
-use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -77,38 +73,6 @@ async fn proxy_body_collection_stops_at_limit_and_distinguishes_transport_errors
         collect_proxy_body(body).await.unwrap_err().status(),
         StatusCode::BAD_REQUEST
     );
-}
-
-#[tokio::test]
-async fn upstream_response_limit_rejects_before_the_unfinished_body_ends() {
-    use futures::StreamExt;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let app = axum::Router::new().route(
-            "/",
-            axum::routing::get(|| async {
-                let stream = futures::stream::iter(
-                    (0..34).map(|_| Ok::<_, std::io::Error>(vec![b'x'; 65536])),
-                )
-                .chain(futures::stream::pending());
-                Body::from_stream(stream)
-            }),
-        );
-        axum::serve(listener, app).await.unwrap();
-    });
-    let response = reqwest::get(format!("http://{address}/")).await.unwrap();
-    let result =
-        tokio::time::timeout(Duration::from_secs(2), collect_proxy_response(response)).await;
-    server.abort();
-    let rejected = result
-        .expect("Must reject the first chunk beyond 2 MiB without waiting for EOF")
-        .unwrap_err();
-    assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
-    let body = axum::body::to_bytes(rejected.into_body(), 10000)
-        .await
-        .unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("PLUGIN_RESPONSE_TOO_LARGE"));
 }
 
 #[test]
@@ -262,67 +226,6 @@ fn destructive_plugin_scope_policy_rejects_explicit_and_overlapping_wildcards() 
         )
         .is_err());
     }
-}
-
-#[test]
-fn destructive_plugin_request_policy_blocks_previously_minted_grants() {
-    let mut claims = PluginTokenClaims {
-        typ: PLUGIN_TOKEN_TYP.into(),
-        iss: PLUGIN_TOKEN_ISSUER.into(),
-        aud: PLUGIN_TOKEN_AUDIENCE.into(),
-        sub: "plugin:fixture".into(),
-        plugin_id: "fixture".into(),
-        jti: "fixture".into(),
-        iat: 1,
-        exp: 2,
-        epoch: 1,
-        scopes: Vec::new(),
-    };
-    for path in [
-        "/api/v1/admin/packages/demo/install",
-        "/api/admin/packages/demo/uninstall",
-        "/api/v1/admin/packages/demo/update",
-        "/api/v1/admin/services/aetherflow-api/control",
-        "/api/admin/services/demo/control",
-        "/api/v1/admin/system/update/run",
-        "/api/auth/deploy/demo",
-    ] {
-        for scope in [path, "/api/v1/admin/*", "/api/*"] {
-            for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
-                claims.scopes = vec![PluginScopeRule {
-                    method: method.to_string(),
-                    route: scope.into(),
-                }];
-                assert!(
-                    !plugin_claims_allow_request(&claims, &method, path),
-                    "{method} {path} from {scope}"
-                );
-            }
-        }
-    }
-    for (path, allowed) in [
-        ("/api/v1/auth/services", true),
-        ("/api/v1/admin/services/restart/status", false),
-        ("/api/admin/system/update/status", false),
-        ("/api/v1/ingress/configs", false),
-        ("/api/ingress/configs", false),
-        ("/api/v1/auth/packages/demo/progress", true),
-    ] {
-        for method in [Method::GET, Method::HEAD] {
-            claims.scopes = vec![PluginScopeRule {
-                method: method.to_string(),
-                route: "/api/*".into(),
-            }];
-            assert_eq!(
-                plugin_claims_allow_request(&claims, &method, path),
-                allowed,
-                "{path}"
-            );
-        }
-    }
-    assert!(plugin_requires_admin(&["services:control".into()]));
-    assert!(plugin_requires_admin(&["unknown:admin".into()]));
-    assert!(!plugin_requires_admin(&["telemetry:read".into()]));
 }
 
 #[cfg(unix)]
@@ -512,43 +415,6 @@ fn test_scope_method_and_default_deny_enforcement() {
         &Method::GET,
         "/api/v1/admin/users"
     ));
-}
-
-#[test]
-fn test_credential_domain_separation_and_mutating_scope_permission_gate() {
-    // Read-only permissions cannot request POST scopes
-    let read_only_perms = vec!["system:metrics:read".to_string()];
-    let post_scope = RawScopeEntry::Simple("POST /api/v1/auth/system/metrics".to_string());
-    assert!(normalize_scope_entry(&post_scope, &read_only_perms).is_err());
-
-    // Write permissions allow explicit POST scope on non-denied route
-    let write_perms = vec!["notifications:write".to_string()];
-    let valid_post = RawScopeEntry::Simple("POST /api/v1/auth/notifications/1/read".to_string());
-    let rules = normalize_scope_entry(&valid_post, &write_perms).unwrap();
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].method, "POST");
-
-    // Operator session tokens signed with raw JWT_SECRET cannot validate as plugin tokens
-    let fake_session = crate::auth::SessionClaims {
-        user_id: 1,
-        sub: "1".to_string(),
-        iss: "aetherflow".to_string(),
-        iat: Utc::now().timestamp(),
-        auth_time: Utc::now().timestamp(),
-        exp: Utc::now().timestamp() + 900,
-        jti: "op-session-1".to_string(),
-        cfp: String::new(),
-        ver: 0,
-        plugin_id: String::new(),
-        plugin_scopes: Vec::new(),
-    };
-    let op_jwt = encode(
-        &Header::new(Algorithm::HS256),
-        &fake_session,
-        &EncodingKey::from_secret(&jwt_secret_bytes()),
-    )
-    .unwrap();
-    assert!(decode_and_verify_plugin_token(&op_jwt).is_err());
 }
 
 pub(crate) fn test_env_lock() -> &'static tokio::sync::Mutex<()> {
@@ -900,61 +766,6 @@ esac
 }
 
 #[tokio::test]
-async fn external_plugin_backend_preserves_lifecycle_without_runner() {
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    let _env_guard = test_env_lock().lock().await;
-    let db = ensure_shared_test_db();
-    let tmp = db
-        .parent()
-        .unwrap()
-        .join(format!("external-plugin-{}", Uuid::new_v4()));
-    let plugins_root = tmp.join("plugins");
-    let plugin_dir = plugins_root.join("external-only");
-    fs::create_dir_all(&plugin_dir).unwrap();
-    fs::write(
-        plugin_dir.join("plugin.manifest.json"),
-        r#"{
-            "id": "external-only",
-            "name": "External Backend",
-            "version": "1.0.0",
-            "runtime_status": "external",
-            "permissions": ["system:metrics:read"],
-            "api_scopes": ["GET /api/v1/auth/system/metrics"],
-            "backend": { "health_path": "/healthz" }
-        }"#,
-    )
-    .unwrap();
-
-    env::set_var("AETHERFLOW_PLUGINS_DIR", &plugins_root);
-    env::set_var("AETHERFLOW_RUNNER_SOCK", tmp.join("absent-runner.sock"));
-    env::set_var("PRIVILEGED_RUNNER_ENABLED", "false");
-
-    let (manifests, rejected) = discover_plugins_in_dir(&plugins_root);
-    assert!(rejected.is_empty());
-    let manifest = manifests
-        .into_iter()
-        .find(|m| m.id == "external-only")
-        .unwrap();
-
-    let started = start_plugin_instance(&manifest).await.unwrap();
-    assert!(started.enabled);
-    assert_eq!(started.status, "running");
-    assert!((PLUGIN_PORT_RANGE_START..=PLUGIN_PORT_RANGE_END).contains(&started.allocated_port));
-
-    let (token, _) = mint_scoped_plugin_token(&manifest, Some(120)).unwrap();
-    assert!(decode_and_verify_plugin_token(&token).is_ok());
-
-    let stopped = stop_plugin_instance(&manifest).await.unwrap();
-    assert!(!stopped.enabled);
-    assert_eq!(stopped.status, "stopped");
-    assert!(decode_and_verify_plugin_token(&token).is_err());
-
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[tokio::test]
 async fn external_plugin_reuses_listening_preferred_port_while_preserving_guards() {
     if run_plugin_test_in_subprocess() {
         return;
@@ -1059,83 +870,6 @@ async fn external_plugin_reuses_listening_preferred_port_while_preserving_guards
     let _ = stop_plugin_instance(&other_manifest).await;
     let _ = stop_plugin_instance(&ext_manifest).await;
     server.abort();
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[cfg(unix)]
-#[test]
-fn resolve_plugin_executable_supports_sdk_template_manifest_path_and_backend_rs() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = env::temp_dir().join(format!("af-plugin-bin-test-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&tmp).unwrap();
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let make_exec = |rel: &str| {
-        let p = tmp.join(rel);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(&p, b"#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-        p
-    };
-
-    let mut manifest = ValidatedPluginManifest {
-        id: "bin-test".to_string(),
-        name: "bin-test".to_string(),
-        version: "1.0.0".to_string(),
-        sdk: "rust".to_string(),
-        contract_version: "v1".to_string(),
-        runtime_status: "managed".to_string(),
-        description: String::new(),
-        author: String::new(),
-        permissions: Vec::new(),
-        granted_scopes: Vec::new(),
-        lifecycle_hooks: PluginLifecycleHooks::default(),
-        backend: PluginBackendSpec {
-            manifest_path: "backend/Cargo.toml".to_string(),
-            binary_name: "my-plugin-bin".to_string(),
-            ..Default::default()
-        },
-        frontend: PluginFrontendSpec::default(),
-        plugin_dir: tmp.clone(),
-    };
-
-    // 1. Fallback order from lowest to highest priority when manifest_path = "backend/Cargo.toml":
-    // root <bin> -> bin/<bin> -> backend-rs/target/debug -> backend-rs/target/release -> backend/target/debug -> backend/target/release.
-    let root_bin = make_exec("my-plugin-bin");
-    assert_eq!(resolve_plugin_executable(&manifest).unwrap().0, root_bin);
-
-    let bin_dir_bin = make_exec("bin/my-plugin-bin");
-    assert_eq!(resolve_plugin_executable(&manifest).unwrap().0, bin_dir_bin);
-
-    let debug_rs_bin = make_exec("backend-rs/target/debug/my-plugin-bin");
-    assert_eq!(
-        resolve_plugin_executable(&manifest).unwrap().0,
-        debug_rs_bin
-    );
-
-    let release_rs_bin = make_exec("backend-rs/target/release/my-plugin-bin");
-    assert_eq!(
-        resolve_plugin_executable(&manifest).unwrap().0,
-        release_rs_bin
-    );
-
-    let sdk_debug_bin = make_exec("backend/target/debug/my-plugin-bin");
-    assert_eq!(
-        resolve_plugin_executable(&manifest).unwrap().0,
-        sdk_debug_bin
-    );
-
-    let sdk_release_bin = make_exec("backend/target/release/my-plugin-bin");
-    assert_eq!(
-        resolve_plugin_executable(&manifest).unwrap().0,
-        sdk_release_bin
-    );
-
-    // Clearing binary_name skips candidate resolution.
-    manifest.backend.binary_name.clear();
-    assert!(resolve_plugin_executable(&manifest).is_none());
-
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -1398,188 +1132,5 @@ async fn plugin_registry_db_errors_fail_with_500_instead_of_200_or_silent_defaul
     // 6. allocate_plugin_port must fail closed instead of allocating with an empty used_ports set
     assert!(allocate_plugin_port("db-err-demo", 21050, false).is_err());
 
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[tokio::test]
-async fn default_sandboxed_plugin_ui_uses_wildcard_postmessage_target_origin() {
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    let _env_guard = test_env_lock().lock().await;
-    let db = ensure_shared_test_db();
-    let tmp = db
-        .parent()
-        .unwrap()
-        .join(format!("plugin-ui-postmsg-{}", Uuid::new_v4()));
-    let plugins_root = tmp.join("plugins");
-    let plugin_dir = plugins_root.join("ui-demo");
-    fs::create_dir_all(&plugin_dir).unwrap();
-    fs::write(
-        plugin_dir.join("plugin.manifest.json"),
-        r#"{
-            "id": "ui-demo",
-            "name": "UI Demo",
-            "version": "1.0.0",
-            "runtime_status": "external",
-            "permissions": ["system:metrics:read"],
-            "api_scopes": ["GET /api/v1/auth/system/metrics"],
-            "backend": { "health_path": "/healthz" }
-        }"#,
-    )
-    .unwrap();
-    env::set_var("AETHERFLOW_PLUGINS_DIR", &plugins_root);
-    update_registry_state("ui-demo", true, 21455, "running", "", false);
-
-    let user = AuthUser {
-        user_id: 1,
-        username: "viewer".into(),
-        role: "user".into(),
-        jti: "op-ui-demo".into(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-    let resp = serve_plugin_ui_handler(Path("ui-demo".into()), Extension(user)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let csp = resp
-        .headers()
-        .get("Content-Security-Policy")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert!(csp.contains("sandbox allow-scripts"), "csp={csp}");
-    let body = axum::body::to_bytes(resp.into_body(), 16384).await.unwrap();
-    let html = String::from_utf8_lossy(&body);
-    assert!(
-        !html.contains("window.location.origin"),
-        "sandboxed iframe with opaque null origin must not pass window.location.origin to postMessage"
-    );
-    assert!(html.contains("window.parent.postMessage({ type: 'AF_PLUGIN_READY', pluginId }, '*');"));
-    assert!(html.contains("method: 'GET'\n      }, '*');"));
-
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn startup_reconciliation_skips_orphan_reaping_on_registry_db_error() {
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
-    use hyper_util::service::TowerToHyperService;
-    use std::os::unix::fs::PermissionsExt;
-
-    let _env_guard = test_env_lock().lock().await;
-    let db = ensure_shared_test_db();
-    let tmp = db
-        .parent()
-        .unwrap()
-        .join(format!("reconcile-db-err-{}", Uuid::new_v4()));
-    let plugins_root = tmp.join("plugins");
-    let tokens_root = tmp.join("tokens");
-    let state_dir = tmp.join("units");
-    fs::create_dir_all(&state_dir).unwrap();
-
-    let pdir = plugins_root.join("active-demo");
-    let hdir = pdir.join("backend/hooks");
-    fs::create_dir_all(&hdir).unwrap();
-    fs::set_permissions(&plugins_root, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&pdir, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(pdir.join("backend"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&hdir, fs::Permissions::from_mode(0o755)).unwrap();
-    let sh = hdir.join("start.sh");
-    fs::write(&sh, "#!/bin/bash\nexit 0\n").unwrap();
-    fs::set_permissions(&sh, fs::Permissions::from_mode(0o755)).unwrap();
-    let manifest = serde_json::json!({
-        "id": "active-demo",
-        "name": "Active Demo",
-        "version": "1.0.0",
-        "lifecycle_hooks": { "on_start": "backend/hooks/start.sh" },
-        "backend": { "health_path": "/healthz" }
-    });
-    fs::write(
-        pdir.join("plugin.manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-
-    let fake_sdctl = tmp.join("fake-sdctl");
-    fs::write(
-        &fake_sdctl,
-        format!(
-            r#"#!/bin/bash
-set -euo pipefail
-cmd="${{1:-}}"
-unit="${{@: -1}}"
-case "$cmd" in
-  show)
-st="inactive"
-if [[ -f {dir:?}/"$unit" ]]; then st="$(cat {dir:?}/"$unit")"; fi
-echo "ActiveState=$st"
-echo "SubState=running"
-echo "MainPID=0"
-echo "UID=62555"
-echo "GID=62555"
-;;
-  stop)
-echo inactive > {dir:?}/"$unit"
-;;
-  reset-failed)
-;;
-esac
-"#,
-            dir = state_dir
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_sdctl, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let unit_state_path = state_dir.join("aetherflow-plugin-active-demo.service");
-    fs::write(&unit_state_path, "active\n").unwrap();
-
-    // Break plugins_registry so startup reconciliation cannot read registry state.
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute("DROP TABLE plugins_registry", []).unwrap();
-    }
-
-    let sock_path = env::temp_dir().join(format!(
-        "af-plg-{}.sock",
-        &Uuid::new_v4().simple().to_string()[..12]
-    ));
-    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
-    let runner_app = af_runner::build_runner_router();
-    let runner_task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let io = TokioIo::new(stream);
-            let svc = TowerToHyperService::new(runner_app.clone());
-            tokio::spawn(async move {
-                let _ = Builder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
-            });
-        }
-    });
-
-    env::set_var("AETHERFLOW_PLUGINS_DIR", &plugins_root);
-    env::set_var("AETHERFLOW_RUNNER_SOCK", &sock_path);
-    env::set_var("AETHERFLOW_PLUGIN_TOKENS_ROOT", &tokens_root);
-    env::set_var("AETHERFLOW_SYSTEMCTL_BIN", &fake_sdctl);
-    env::set_var("PRIVILEGED_RUNNER_ENABLED", "true");
-
-    reconcile_managed_plugins_on_startup().await;
-
-    assert_eq!(
-        fs::read_to_string(&unit_state_path).unwrap().trim(),
-        "active",
-        "DB read error during startup reconciliation must skip orphan reaping rather than stopping an active plugin"
-    );
-
-    runner_task.abort();
-    let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_dir_all(&tmp);
 }

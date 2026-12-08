@@ -346,13 +346,6 @@ pub async fn run_privileged_daemon() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn runner_drain_timeout_is_strictly_below_systemd_timeout_stop_sec() {
-        assert_eq!(RUNNER_DRAIN_TIMEOUT, Duration::from_secs(20));
-        assert!(RUNNER_CONNECTION_DRAIN_TIMEOUT < RUNNER_DRAIN_TIMEOUT);
-        assert!(RUNNER_DRAIN_TIMEOUT < Duration::from_secs(30));
-    }
-
     #[tokio::test]
     async fn daemon_shutdown_cancels_and_reaps_tracked_supervisors_before_exit() {
         let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];

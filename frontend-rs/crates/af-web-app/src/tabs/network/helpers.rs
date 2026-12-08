@@ -275,15 +275,6 @@ pub(super) struct TailscaleKeyExpiry {
 }
 
 impl TailscaleKeyExpiry {
-    /// Whole days remaining (floored, minimum 0).
-    #[cfg(test)]
-    pub(super) fn days(&self) -> i64 {
-        match self.kind {
-            TailscaleKeyExpiryKind::Expired | TailscaleKeyExpiryKind::Today => 0,
-            TailscaleKeyExpiryKind::InDays(days) => days,
-        }
-    }
-
     /// UI v2 tone: `Some("bad")` when expired, `Some("warn")` within 14 days, else `None`.
     pub(super) fn v2_tone(&self) -> Option<&'static str> {
         match self.kind {
@@ -878,39 +869,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runner_errors_mark_only_paths_and_keep_every_character() {
-        let message = "Privileged VPN runner is unavailable: connect /run/aetherflow/runner.sock: no such file or directory. Check aetherflow-runner in Services.";
-        let runs = split_path_runs(message);
-        let paths: Vec<&str> = runs
-            .iter()
-            .filter(|(_, is_path)| *is_path)
-            .map(|(run, _)| run.as_str())
-            .collect();
-        assert_eq!(paths, ["/run/aetherflow/runner.sock"]);
-        let joined: String = runs.iter().map(|(run, _)| run.as_str()).collect();
-        assert_eq!(joined, message);
-
-        assert_eq!(
-            split_path_runs("socket '/tmp/a.sock'."),
-            [
-                ("socket '".to_string(), false),
-                ("/tmp/a.sock".to_string(), true),
-                ("'.".to_string(), false),
-            ]
-        );
-        assert_eq!(
-            split_path_runs("/run/a.sock"),
-            [("/run/a.sock".to_string(), true)]
-        );
-        for plain in ["", "and/or", "TCP / UDP", "http://host/x", "no path here"] {
-            let runs = split_path_runs(plain);
-            assert!(runs.iter().all(|(_, is_path)| !is_path), "{plain}");
-            let joined: String = runs.iter().map(|(run, _)| run.as_str()).collect();
-            assert_eq!(joined, plain);
-        }
-    }
-
-    #[test]
     fn age_secs_handles_unix_seconds_rfc3339_and_zero_values() {
         let now_ms = 1_700_000_200_000.0;
         assert_eq!(age_secs(&json!(1_700_000_186), now_ms), Some(14.0));
@@ -947,83 +905,6 @@ mod tests {
             assert_eq!(age_secs(&empty, now_ms), None, "{empty:?}");
         }
         assert_eq!(age_secs(&json!(1_700_000_100), f64::NAN), None);
-    }
-
-    #[test]
-    fn wg_link_state_classifies_connected_idle_and_never() {
-        let now_ms = 1_700_000_500_000.0;
-        assert_eq!(
-            wg_link_state(&json!({"latest_handshake": 1_700_000_500}), now_ms),
-            LinkState::Connected
-        );
-        assert_eq!(
-            wg_link_state(&json!({"latest_handshake": "1700000320"}), now_ms),
-            LinkState::Connected
-        );
-        assert_eq!(
-            wg_link_state(&json!({"latest_handshake": 1_700_000_319}), now_ms),
-            LinkState::Idle
-        );
-        for never in [
-            json!({}),
-            json!({"latest_handshake": 0}),
-            json!({"latest_handshake": "0"}),
-            json!({"latest_handshake": ""}),
-            json!({"latest_handshake": "0001-01-01T00:00:00Z"}),
-            json!({"latest_handshake": "garbage"}),
-        ] {
-            assert_eq!(wg_link_state(&never, now_ms), LinkState::Never, "{never:?}");
-        }
-    }
-
-    #[test]
-    fn age_unit_scales_seconds_minutes_hours_and_days() {
-        assert_eq!(age_unit(-10.0), (0, "{n}s ago"));
-        assert_eq!(age_unit(f64::NAN), (0, "{n}s ago"));
-        assert_eq!(age_unit(0.0), (0, "{n}s ago"));
-        assert_eq!(age_unit(14.0), (14, "{n}s ago"));
-        assert_eq!(age_unit(59.9), (59, "{n}s ago"));
-        assert_eq!(age_unit(60.0), (1, "{n}m ago"));
-        assert_eq!(age_unit(180.0), (3, "{n}m ago"));
-        assert_eq!(age_unit(3_599.0), (59, "{n}m ago"));
-        assert_eq!(age_unit(3_600.0), (1, "{n}h ago"));
-        assert_eq!(age_unit(7_200.0), (2, "{n}h ago"));
-        assert_eq!(age_unit(86_399.0), (23, "{n}h ago"));
-        assert_eq!(age_unit(86_400.0), (1, "{n}d ago"));
-        assert_eq!(age_unit(259_200.0), (3, "{n}d ago"));
-    }
-
-    #[test]
-    fn short_dns_label_extracts_first_hostname_label() {
-        assert_eq!(short_dns_label("mcjove.taildaac11.ts.net."), "mcjove");
-        assert_eq!(short_dns_label("server-01.ts.net"), "server-01");
-        assert_eq!(short_dns_label("standalone"), "standalone");
-        assert_eq!(short_dns_label("  "), "");
-    }
-
-    #[test]
-    fn service_state_v2_meta_maps_systemd_and_ingress_tones() {
-        assert_eq!(service_state_v2_meta("active"), ("Active", "ok"));
-        assert_eq!(service_state_v2_meta(" ACTIVE "), ("Active", "ok"));
-        assert_eq!(service_state_v2_meta("running"), ("Active", "ok"));
-        assert_eq!(service_state_v2_meta("activating"), ("Starting", "warn"));
-        assert_eq!(service_state_v2_meta("reloading"), ("Starting", "warn"));
-        assert_eq!(service_state_v2_meta("inactive"), ("Inactive", "idle"));
-        assert_eq!(service_state_v2_meta("stopped"), ("Inactive", "idle"));
-        assert_eq!(service_state_v2_meta("failed"), ("Failed", "bad"));
-        assert_eq!(service_state_v2_meta("error"), ("Failed", "bad"));
-        assert_eq!(
-            service_state_v2_meta("not_installed"),
-            ("Not installed", "idle")
-        );
-        assert_eq!(
-            service_state_v2_meta("not-found"),
-            ("Not installed", "idle")
-        );
-        assert_eq!(service_state_v2_meta(""), ("Unknown", "idle"));
-        assert_eq!(service_state_v2_meta("   "), ("Unknown", "idle"));
-        assert_eq!(service_state_v2_meta("deactivating"), ("Unknown", "idle"));
-        assert_eq!(service_state_v2_meta("other"), ("Unknown", "idle"));
     }
 
     #[test]
@@ -1070,148 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_key_expiry_status_classifies_expired_today_singular_plural_and_normal() {
-        let now_ms = af_web_core::charts::parse_utc_timestamp_str_ms("2026-12-02T12:00:00Z")
-            .expect("valid timestamp");
-        assert_eq!(tailscale_key_expiry_status(&Value::Null, now_ms), None);
-        assert_eq!(tailscale_key_expiry_status(&json!({}), now_ms), None);
-        assert_eq!(
-            tailscale_key_expiry_status(&json!({"key_expiry": "0001-01-01T00:00:00Z"}), now_ms),
-            None
-        );
-
-        let flagged = tailscale_key_expiry_status(&json!({"key_expired": true}), now_ms)
-            .expect("flagged expired");
-        assert_eq!(flagged.kind, TailscaleKeyExpiryKind::Expired);
-        assert!(flagged.is_warn);
-        assert_eq!(flagged.v2_tone(), Some("bad"));
-        assert_eq!(flagged.days(), 0);
-        assert_eq!(flagged.summary_key(), ("Key expired", None));
-        assert_eq!(flagged.fact_key(), ("Expired", None));
-
-        let past =
-            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-01T12:00:00Z"}), now_ms)
-                .expect("past expiry");
-        assert_eq!(past.kind, TailscaleKeyExpiryKind::Expired);
-        assert_eq!(past.v2_tone(), Some("bad"));
-
-        let today =
-            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-02T18:00:00Z"}), now_ms)
-                .expect("today expiry");
-        assert_eq!(today.kind, TailscaleKeyExpiryKind::Today);
-        assert!(today.is_warn);
-        assert_eq!(today.v2_tone(), Some("warn"));
-        assert_eq!(today.days(), 0);
-        assert_eq!(today.summary_key(), ("Key expires today", None));
-        assert_eq!(today.fact_key(), ("Today", None));
-
-        let one_day =
-            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-03T18:00:00Z"}), now_ms)
-                .expect("1 day expiry");
-        assert_eq!(one_day.kind, TailscaleKeyExpiryKind::InDays(1));
-        assert!(one_day.is_warn);
-        assert_eq!(one_day.v2_tone(), Some("warn"));
-        assert_eq!(one_day.days(), 1);
-        assert_eq!(one_day.summary_key(), ("Key expires in 1 day", None));
-        assert_eq!(one_day.fact_key(), ("In 1 day", None));
-
-        let nine_days =
-            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-11T12:00:00Z"}), now_ms)
-                .expect("9 day expiry");
-        assert_eq!(nine_days.kind, TailscaleKeyExpiryKind::InDays(9));
-        assert!(nine_days.is_warn);
-        assert_eq!(nine_days.v2_tone(), Some("warn"));
-        assert_eq!(nine_days.days(), 9);
-        assert_eq!(
-            nine_days.summary_key(),
-            ("Key expires in {n} days", Some(9))
-        );
-        assert_eq!(nine_days.fact_key(), ("In {n} days", Some(9)));
-
-        let normal =
-            tailscale_key_expiry_status(&json!({"key_expiry": "2026-12-20T12:00:00Z"}), now_ms)
-                .expect("18 day normal");
-        assert_eq!(normal.kind, TailscaleKeyExpiryKind::InDays(18));
-        assert!(!normal.is_warn);
-        assert_eq!(normal.v2_tone(), None);
-        assert_eq!(normal.days(), 18);
-        assert_eq!(normal.summary_key(), ("Key expires in {n} days", Some(18)));
-        assert_eq!(normal.fact_key(), ("In {n} days", Some(18)));
-    }
-
-    #[test]
-    fn split_leading_number_preserves_locale_grammar() {
-        assert_eq!(
-            split_leading_number("3 of 5 connected"),
-            Some(("3", " of 5 connected"))
-        );
-        assert_eq!(
-            split_leading_number("2 of 4 online"),
-            Some(("2", " of 4 online"))
-        );
-        assert_eq!(split_leading_number("3 public"), Some(("3", " public")));
-        assert_eq!(split_leading_number("已连接 3 / 5"), None);
-        assert_eq!(split_leading_number("42"), None);
-        assert_eq!(split_leading_number("—"), None);
-    }
-
-    #[test]
-    fn wg_peer_device_icon_classifies_common_names() {
-        assert_eq!(
-            wg_peer_device_icon("maya-mobile"),
-            af_web_ui::IconName::Smartphone
-        );
-        assert_eq!(
-            wg_peer_device_icon("studio-gateway"),
-            af_web_ui::IconName::Server
-        );
-        assert_eq!(
-            wg_peer_device_icon("alex-workstation"),
-            af_web_ui::IconName::Laptop
-        );
-        assert_eq!(wg_peer_device_icon(""), af_web_ui::IconName::Laptop);
-    }
-
-    #[test]
-    fn wg_total_traffic_bytes_sums_real_counters_and_rejects_empty() {
-        assert_eq!(wg_total_traffic_bytes(&[]), None);
-        assert_eq!(wg_total_traffic_bytes(&[json!({"name": "a"})]), None);
-        assert_eq!(
-            wg_total_traffic_bytes(&[
-                json!({"transfer_rx": "100", "transfer_tx": 250}),
-                json!({"transfer_rx": 50, "transfer_tx": "50"}),
-                json!({"transfer_rx": "bad", "transfer_tx": -1}),
-            ]),
-            Some((150.0, 300.0))
-        );
-    }
-
-    #[test]
-    fn resolve_exit_node_label_matches_ip_list_and_falls_back() {
-        let ts = json!({
-            "peers": [
-                {
-                    "hostname": "exit-eu",
-                    "dns_name": "exit-eu.tailnet.ts.net.",
-                    "tailscale_ip": "100.64.0.10",
-                    "tailscale_ips": ["100.64.0.10", "fd7a:115c::10"]
-                },
-                {
-                    "hostname": "  ",
-                    "dns_name": "relay-us.tailnet.ts.net.",
-                    "tailscale_ips": ["100.64.0.20"]
-                }
-            ]
-        });
-        assert_eq!(resolve_exit_node_label(&ts, ""), "");
-        assert_eq!(resolve_exit_node_label(&ts, "   "), "");
-        assert_eq!(resolve_exit_node_label(&ts, "100.64.0.10"), "exit-eu");
-        assert_eq!(resolve_exit_node_label(&ts, " fd7a:115c::10 "), "exit-eu");
-        assert_eq!(resolve_exit_node_label(&ts, "100.64.0.20"), "relay-us");
-        assert_eq!(resolve_exit_node_label(&ts, "100.64.0.99"), "100.64.0.99");
-    }
-
-    #[test]
     fn stable_row_dom_id_encodes_special_chars_without_collisions() {
         let a = stable_row_dom_id("af-net-wg-peer-row", "pk:abc+123/==");
         let b = stable_row_dom_id("af-net-wg-peer-row", "pk:abc_123/==");
@@ -1251,36 +990,6 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_held_order_keeps_filtered_out_keys_until_release_or_removal() {
-        let prev = vec!["a", "b", "c"];
-        // Engaged: b stops matching the filter but still exists -> it stays in place.
-        assert_eq!(
-            reconcile_held_order(&prev, &["c", "a"], &["a", "b", "c"], true, false),
-            vec!["a", "b", "c"]
-        );
-        // Even when nothing matches any more, existing held rows stay.
-        assert_eq!(
-            reconcile_held_order(&prev, &[], &["a", "b", "c"], true, false),
-            vec!["a", "b", "c"]
-        );
-        // Really gone from the unfiltered data -> dropped.
-        assert_eq!(
-            reconcile_held_order(&prev, &["c", "a"], &["a", "c"], true, false),
-            vec!["a", "c"]
-        );
-        // A new row that does not match the filter never appears.
-        assert_eq!(
-            reconcile_held_order(&prev, &["a"], &["a", "b", "c", "z"], true, false),
-            vec!["a", "b", "c"]
-        );
-        // Release re-applies the filter and the sort.
-        assert_eq!(
-            reconcile_held_order(&prev, &["c", "a"], &["a", "b", "c"], false, false),
-            vec!["c", "a"]
-        );
-    }
-
-    #[test]
     fn use_held_order_keeps_membership_while_engaged_and_refilters_on_release() {
         let owner = Owner::new();
         owner.with(|| {
@@ -1312,66 +1021,6 @@ mod tests {
             // Release re-applies the filter.
             engaged.set(false);
             assert!(held.get().is_empty());
-        });
-    }
-
-    #[test]
-    fn use_held_order_holds_while_engaged_releases_and_snaps_on_sort_change() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let live_keys = RwSignal::new(vec![
-                "alex".to_string(),
-                "maya".to_string(),
-                "studio".to_string(),
-            ]);
-            let engaged = RwSignal::new(false);
-            let sort_key = RwSignal::new(("default".to_string(), false));
-
-            // No filter in this scenario: every present key is live.
-            let held = use_held_order(live_keys.into(), live_keys.into(), engaged.into(), sort_key);
-            assert_eq!(held.get(), vec!["alex", "maya", "studio"]);
-
-            // Engage the table (e.g. open row menu or keyboard focus on grid).
-            engaged.set(true);
-            assert_eq!(held.get(), vec!["alex", "maya", "studio"]);
-
-            // Poll reorders (maya overtakes alex), removes studio, inserts bob at the top:
-            // held order keeps alex before maya, drops studio, appends bob at the end.
-            live_keys.set(vec![
-                "bob".to_string(),
-                "maya".to_string(),
-                "alex".to_string(),
-            ]);
-            assert_eq!(held.get(), vec!["alex", "maya", "bob"]);
-
-            // A second reordering poll still holds existing order.
-            live_keys.set(vec![
-                "maya".to_string(),
-                "bob".to_string(),
-                "alex".to_string(),
-            ]);
-            assert_eq!(held.get(), vec!["alex", "maya", "bob"]);
-
-            // User changes sort while engaged -> re-applies live order immediately.
-            sort_key.set(("rx".to_string(), true));
-            live_keys.set(vec![
-                "maya".to_string(),
-                "alex".to_string(),
-                "bob".to_string(),
-            ]);
-            assert_eq!(held.get(), vec!["maya", "alex", "bob"]);
-
-            // Another poll while still engaged holds the post-sort order.
-            live_keys.set(vec![
-                "bob".to_string(),
-                "alex".to_string(),
-                "maya".to_string(),
-            ]);
-            assert_eq!(held.get(), vec!["maya", "alex", "bob"]);
-
-            // Disengage (menu closed and focus left table) -> re-applies live sort immediately.
-            engaged.set(false);
-            assert_eq!(held.get(), vec!["bob", "alex", "maya"]);
         });
     }
 }

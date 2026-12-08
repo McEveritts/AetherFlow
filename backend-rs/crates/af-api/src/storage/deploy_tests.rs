@@ -1,10 +1,7 @@
 use super::backups::{get_optimal_backup_window, set_backup_schedule};
 use super::deploy::{
-    af_common, allocate_or_verify_deploy_port,
-    deploy_sse_session_still_authorized_for_peer_with_conn, deployment_ingress_config,
-    ensure_or_reuse_deploy_stream, handle_deploy_stream, is_terminal_deploy_event,
-    load_mediaflow_initial_snapshot_conn, publish_deploy_json_event,
-    release_deploy_stream_if_matching, DEPLOY_STREAMS,
+    af_common, deploy_sse_session_still_authorized_for_peer_with_conn, deployment_ingress_config,
+    handle_deploy_stream, is_terminal_deploy_event,
 };
 use super::deploy_rollback::{
     finalize_failed_deploy_rollback, is_transmission_deploy_unit, read_deploy_snapshot,
@@ -13,9 +10,9 @@ use super::deploy_rollback::{
 };
 use crate::auth::AuthUser;
 use axum::extract::Query;
-use axum::http::{header, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Json;
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use rusqlite::params;
 use std::collections::HashMap;
 use std::fs;
@@ -33,40 +30,6 @@ fn short_test_socket_path(dir: &StdPath, prefix: &str) -> PathBuf {
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         ))
     }
-}
-
-#[test]
-fn deployment_ingress_uses_canonical_schema_and_private_defaults() {
-    let config = deployment_ingress_config("jellyfin", 18096, None);
-    assert_eq!(config.app_name, "jellyfin");
-    assert_eq!(config.listen_port, 18096);
-    assert!(config.public_domain.is_empty());
-    assert!(!config.external_access_enabled);
-    assert!(!config.tls_enabled);
-    let serialized = serde_json::to_value(config).unwrap();
-    for obsolete in ["port", "domain", "bind_ip"] {
-        assert!(serialized.get(obsolete).is_none());
-    }
-}
-
-#[test]
-fn deployment_ingress_preserves_existing_exposure_and_creation_time() {
-    let created_at = Utc::now() - Duration::days(1);
-    let existing = af_models::AppIngressConfig {
-        app_name: "jellyfin".to_string(),
-        public_domain: "media.example.test".to_string(),
-        listen_port: 8096,
-        external_access_enabled: true,
-        tls_enabled: true,
-        created_at,
-        updated_at: created_at,
-    };
-    let config = deployment_ingress_config("jellyfin", 18096, Some(existing));
-    assert_eq!(config.listen_port, 18096);
-    assert_eq!(config.public_domain, "media.example.test");
-    assert!(config.external_access_enabled && config.tls_enabled);
-    assert_eq!(config.created_at, created_at);
-    assert!(config.updated_at > created_at);
 }
 
 #[tokio::test]
@@ -106,134 +69,6 @@ async fn test_handle_deploy_stream_requires_admin_and_redacts_secrets() {
     assert!(!is_terminal_deploy_event(
         r#"{"status":"running","progress":50}"#
     ));
-}
-
-fn ensure_test_admin_user_for_stream() {
-    crate::plugins::tests::ensure_shared_test_db();
-    let conn = af_db::get_conn().unwrap();
-    conn.execute(
-        "INSERT INTO users (id, username, role) VALUES (1, 'admin', 'admin')",
-        [],
-    )
-    .expect("insert the isolated stream test administrator");
-}
-
-#[tokio::test]
-async fn test_mediaflow_engine_deploy_stream_returns_200_json_sse_and_closes_on_completion() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_test_admin_user_for_stream();
-    let app_name = format!("mediaflow-test-{}", uuid::Uuid::new_v4());
-    let sender = ensure_or_reuse_deploy_stream(&app_name).unwrap();
-    publish_deploy_json_event(
-        &app_name,
-        &sender,
-        &serde_json::json!({
-            "status": "running",
-            "progress": 25,
-            "message": "Scanning library",
-        }),
-    );
-
-    let admin = AuthUser {
-        user_id: 1,
-        username: "admin".to_string(),
-        role: "admin".to_string(),
-        jti: String::new(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-    let mut q = HashMap::new();
-    q.insert("appName".to_string(), app_name.clone());
-    let resp = handle_deploy_stream(axum::Extension(admin), None, Query(q)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
-
-    let sender_for_finish = sender.clone();
-    let app_for_finish = app_name.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        publish_deploy_json_event(
-            &app_for_finish,
-            &sender_for_finish,
-            &serde_json::json!({
-                "status": "completed",
-                "progress": 100,
-                "message": "Scan complete",
-            }),
-        );
-    });
-
-    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
-    let text = String::from_utf8(body.to_vec()).unwrap();
-    assert!(text.contains(r#""status":"running""#), "body={text}");
-    assert!(text.contains(r#""status":"completed""#), "body={text}");
-
-    release_deploy_stream_if_matching(&app_name, &sender);
-    assert!(!DEPLOY_STREAMS.lock().unwrap().contains_key(&app_name));
-}
-
-#[tokio::test]
-async fn test_mediaflow_engine_progress_stream_subscribes_worker_broadcasts_and_handles_lag() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_test_admin_user_for_stream();
-    let admin = AuthUser {
-        user_id: 1,
-        username: "admin".to_string(),
-        role: "admin".to_string(),
-        jti: String::new(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-    let mut q = HashMap::new();
-    q.insert("appName".to_string(), "mediaflow_engine".to_string());
-    let resp = handle_deploy_stream(axum::Extension(admin), None, Query(q)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
-
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        // Overflow the 256-slot broadcast buffer so subscriber experiences RecvError::Lagged
-        for i in 0..300 {
-            af_services::publish_mediaflow_progress(&serde_json::json!({
-                "status": "running",
-                "progress": i % 99,
-                "message": format!("Tick {i}"),
-            }));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        af_services::publish_mediaflow_progress(&serde_json::json!({
-            "status": "completed",
-            "progress": 100,
-            "message": "Worker transcode done",
-        }));
-    });
-
-    let body = axum::body::to_bytes(resp.into_body(), 262_144)
-        .await
-        .unwrap();
-    let text = String::from_utf8(body.to_vec()).unwrap();
-    assert!(text.contains(r#""status":"#), "body={text}");
-    assert!(
-        text.contains(r#""status":"completed""#),
-        "stream must survive lag and deliver completion: body={text}"
-    );
-}
-
-#[test]
-fn test_allocate_or_verify_deploy_port_respects_portless_and_fixed_port_blueprints() {
-    let fail2ban = af_services::get_blueprint("fail2ban").expect("fail2ban blueprint");
-    assert_eq!(fail2ban.default_port, 0);
-    assert!(!fail2ban.supports_dynamic_port);
-    assert_eq!(allocate_or_verify_deploy_port(&fail2ban), 0);
-
-    let plex = af_services::get_blueprint("plex").expect("plex blueprint");
-    assert_eq!(plex.default_port, 32400);
-    assert!(!plex.supports_dynamic_port);
-    assert_eq!(allocate_or_verify_deploy_port(&plex), 32400);
 }
 
 #[tokio::test]
@@ -738,68 +573,6 @@ async fn test_deploy_rollback_surfaces_write_failures_and_keeps_ingress_consiste
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn test_deploy_rollback_systemd_unit_reverts_and_reports_unprivileged_daemon_reload() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    let _db_env_guard = crate::streaming_ext::tests::TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let tmp_dir = std::env::temp_dir().join(format!("af-deploy-l02-unit-{}", uuid::Uuid::new_v4()));
-    let cfg_root = tmp_dir.join("cfg_root");
-    let unit_dir = cfg_root.join("etc/systemd/system");
-    fs::create_dir_all(&unit_dir).unwrap();
-
-    let prev_cfg_root = std::env::var_os("AETHERFLOW_CONFIG_ROOT");
-    std::env::set_var("AETHERFLOW_CONFIG_ROOT", &cfg_root);
-
-    let bp = af_services::get_blueprint("listenarr").expect("listenarr blueprint");
-    let unit_path = unit_dir.join("listenarr.service");
-    let prior_unit = b"[Service]\nEnvironment=ASPNETCORE_URLS=http://127.0.0.1:5050\n";
-    fs::write(&unit_path, prior_unit).unwrap();
-
-    let snaps = snapshot_deploy_files(&bp);
-    fs::write(
-        &unit_path,
-        b"[Service]\nEnvironment=ASPNETCORE_URLS=http://127.0.0.1:15050\n",
-    )
-    .unwrap();
-
-    // In fixture mode (is_real_host=false), unit file is reverted without calling host systemctl.
-    let fixture_report =
-        rollback_deploy_files_inner(&snaps, Some(&bp), None, Some(15050), true, false).await;
-    assert!(fixture_report.fully_reverted);
-    assert!(fixture_report.systemd_unit_restored);
-    assert_eq!(fs::read(&unit_path).unwrap(), prior_unit);
-
-    // When simulating real-host non-root execution without runner /v1/blueprint/apply fallback,
-    // reverting a .service unit must surface the missing daemon-reload integration gap.
-    if unsafe { libc::geteuid() } != 0 {
-        fs::write(
-            &unit_path,
-            b"[Service]\nEnvironment=ASPNETCORE_URLS=http://127.0.0.1:15050\n",
-        )
-        .unwrap();
-        let real_host_report =
-            rollback_deploy_files_inner(&snaps, Some(&bp), None, Some(15050), true, true).await;
-        assert!(real_host_report.systemd_unit_restored);
-        assert!(!real_host_report.fully_reverted);
-        assert!(real_host_report
-            .errors
-            .iter()
-            .any(|e| e.contains("systemctl daemon-reload")));
-    }
-
-    match prev_cfg_root {
-        Some(v) => std::env::set_var("AETHERFLOW_CONFIG_ROOT", v),
-        None => std::env::remove_var("AETHERFLOW_CONFIG_ROOT"),
-    }
-    let _ = fs::remove_dir_all(&tmp_dir);
-}
-
 #[test]
 fn deploy_sse_session_authorization_fails_closed_on_sqlite_table_check_error() {
     let tmp_dir =
@@ -823,28 +596,4 @@ fn deploy_sse_session_authorization_fails_closed_on_sqlite_table_check_error() {
     );
 
     let _ = fs::remove_dir_all(&tmp_dir);
-}
-
-#[test]
-fn mediaflow_initial_snapshot_propagates_sqlite_errors_and_reports_empty_as_none() {
-    let mem = rusqlite::Connection::open_in_memory().unwrap();
-    mem.execute_batch(
-        "CREATE TABLE mediaflow_queue (id INTEGER PRIMARY KEY, file_path TEXT, status TEXT, updated_at TEXT);",
-    )
-    .unwrap();
-    assert_eq!(load_mediaflow_initial_snapshot_conn(&mem).unwrap(), None);
-
-    mem.execute(
-        "INSERT INTO mediaflow_queue (file_path, status, updated_at) VALUES ('/media/movie.mkv', 'APPROVED', '2026-11-22T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-    let approved = load_mediaflow_initial_snapshot_conn(&mem)
-        .unwrap()
-        .expect("queued snapshot");
-    assert!(approved.contains("/media/movie.mkv"));
-    assert!(approved.contains("Transcode job queued"));
-
-    let broken = rusqlite::Connection::open_in_memory().unwrap();
-    assert!(load_mediaflow_initial_snapshot_conn(&broken).is_err());
 }

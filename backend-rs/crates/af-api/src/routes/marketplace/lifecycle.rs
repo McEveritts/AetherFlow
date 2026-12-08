@@ -321,16 +321,6 @@ fn load_reserved_ports_for_api(app_name: &str) -> anyhow::Result<std::collection
     Ok(reserved)
 }
 
-#[cfg(test)]
-pub(in crate::routes) fn allocate_or_resolve_app_port(app_name: &str, default_port: i32) -> i32 {
-    allocate_or_resolve_app_port_with(
-        app_name,
-        default_port,
-        load_authoritative_app_ingress_config,
-        load_reserved_ports_for_api,
-    )
-}
-
 pub(in crate::routes) fn allocate_or_resolve_app_port_for_job(
     app_name: &str,
     default_port: i32,
