@@ -632,6 +632,17 @@
         "default_port": 3002
     },
     {
+        "name": "gitea-pages",
+        "label": "Gitea Pages",
+        "description": "Lightweight static pages server for Gitea and Forgejo repositories, serving gh-pages branches over HTTP.",
+        "lock_file": "/install/.gitea-pages.lock",
+        "category": "DevOps",
+        "service_type": "systemd",
+        "service_name": "af-gitea-pages",
+        "default_port": 3003,
+        "web_path": "/health"
+    },
+    {
         "name": "organizr",
         "label": "Organizr",
         "description": "HTPC/Homelab services organizer — a unified frontend for your apps.",

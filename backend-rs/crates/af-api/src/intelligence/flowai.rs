@@ -86,6 +86,8 @@ pub(super) fn extract_service_target(message: &str) -> &'static str {
         ("x2go", "x2go"),
         ("invidious", "invidious"),
         ("piped", "piped"),
+        ("gitea-pages", "gitea-pages"),
+        ("gitea pages", "gitea-pages"),
     ] {
         if contains_identifier_token(&lower, alias) {
             return canonical;

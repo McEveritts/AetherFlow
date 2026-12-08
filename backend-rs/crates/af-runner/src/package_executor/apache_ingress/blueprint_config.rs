@@ -609,6 +609,9 @@ pub fn collect_blueprint_target_paths(pkg_id: &str, fs_root: Option<&Path>) -> V
             paths.push(rebase("/etc/gitea/app.ini"));
             paths.push(rebase("/var/lib/gitea/custom/conf/app.ini"));
         }
+        "gitea-pages" => {
+            paths.push(rebase("/etc/gitea-pages/gitea-pages.env"));
+        }
         "transmission" => {
             paths.extend(crate::blueprint::TRANSMISSION_CONFIG_PATHS.map(rebase));
         }
@@ -881,6 +884,20 @@ pub(in crate::package_executor) fn apply_runner_blueprint_app_config_changes(
                     changes.capture(&p)?;
                     runner_mutate_ini_key(&p, "server", "HTTP_PORT", &port_str, fs_root)?;
                 }
+            }
+        }
+        "gitea-pages" => {
+            let p = rebase("/etc/gitea-pages/gitea-pages.env");
+            if runner_candidate_exists_or_symlink(&p)? {
+                validate_regular_config_candidate(&p, fs_root)?;
+                changes.capture(&p)?;
+                crate::blueprint::mutate_env_host_port(
+                    &p,
+                    "GITEA_PAGES_ADDR",
+                    "127.0.0.1",
+                    listen_port,
+                )
+                .map_err(PackageExecutorError::VerificationFailed)?;
             }
         }
         "transmission" => {

@@ -36,7 +36,7 @@ CATALOG_APPS = (
     "uptimekuma", "homeassistant", "jellyseerr", "adguardhome", "rtorrent", "rutorrent",
     "rclone", "mergerfs", "cloudplow", "unpackerr", "autoscan", "recyclarr", "audiobookshelf",
     "kavita", "calibreweb", "librespeed", "thelounge", "znc", "scrutiny", "paperless-ngx",
-    "n8n", "palate", "gitea", "organizr", "dispatcharr", "duplicati", "filebot", "listenarr",
+    "n8n", "palate", "gitea", "gitea-pages", "organizr", "dispatcharr", "duplicati", "filebot", "listenarr",
     "notifiarr", "novnc", "kasmvnc", "mcvnc", "pyload", "quassel", "requestrr", "seedcross",
     "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn", "mopidy", "silo",
 )
@@ -118,6 +118,7 @@ PORT_CONFIG_EXPECTATIONS = {
     "n8n": (("etc/systemd/system/n8n.service", r"(?m)^Environment=N8N_PORT={port}$"),),
     "palate": (("etc/palate/palate.env", r"(?m)^PORT={port}$"),),
     "gitea": (("etc/gitea/app.ini", r"(?m)^HTTP_PORT\s*=\s*{port}\s*$"),),
+    "gitea-pages": (("etc/gitea-pages/gitea-pages.env", r"(?m)^GITEA_PAGES_ADDR=127\.0\.0\.1:{port}$"),),
     "organizr": (("etc/apache2/conf-available/aetherflow-organizr-listen.conf", r"(?m)^Listen 127\.0\.0\.1:{port}$"),),
     "dispatcharr": (("etc/dispatcharr/dispatcharr.env", r"(?m)^DISPATCHARR_PORT={port}$"),),
     "duplicati": (("etc/duplicati/duplicati.env", r"(?m)^DUPLICATI_PORT={port}$"),),
@@ -179,7 +180,7 @@ VERSION_RECEIPT_EXPECTATIONS = {
     "thelounge": ("var/lib/thelounge/.af-version",), "znc": ("var/lib/znc/.af-version",),
     "scrutiny": ("opt/scrutiny/.af-version",), "paperless-ngx": ("opt/paperless/.af-version",),
     "n8n": ("var/lib/n8n/.af-version",), "palate": ("opt/palate/.af-version",),
-    "gitea": ("var/lib/gitea/.af-version",), "organizr": ("var/www/organizr/.af-version",),
+    "gitea": ("var/lib/gitea/.af-version",), "gitea-pages": ("opt/gitea-pages/.af-version",), "organizr": ("var/www/organizr/.af-version",),
     "dispatcharr": ("opt/dispatcharr/.af-version",), "duplicati": ("var/lib/duplicati/.af-version",),
     "filebot": ("opt/filebot-node/.af-version", "opt/filebot/.af-version"), "listenarr": ("opt/Listenarr/.af-version",),
     "notifiarr": ("etc/notifiarr/.af-version",), "novnc": ("etc/novnc/.af-version",),
@@ -301,6 +302,7 @@ CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
     "n8n": ("var/lib/n8n/operator-data.sentinel",),
     "palate": ("var/lib/palate/operator-data.sentinel",),
     "gitea": ("var/lib/gitea/operator-data.sentinel",),
+    "gitea-pages": ("var/lib/gitea-pages/operator-data.sentinel", "etc/gitea-pages/operator-data.sentinel"),
     "organizr": (
         "var/lib/organizr/operator-data.sentinel",
         "var/www/organizr/operator-data.sentinel",
@@ -1304,7 +1306,7 @@ youtube_private_port() {
                          "apps/server/dist/ui/index.html", "apps/server/dist/assets/font.ttf", "packages/contracts/dist/index.js",
                          "apps/server/assets/font.ttf", "apps/ui/.env", ".next/BUILD_ID", "dist/server/index.js"):
                 files[name] = "fixture build output\n"
-        flat = ("autobrr", "autobrrctl", "qui", "filebrowser", "navidrome", "notifiarr", "Requestrr.WebApi", "unpackerr", "recyclarr", "recyclarr-server", "autoscan", "librespeed", "speedtest-backend", "vaultwarden", "rclone", "invidious_companion")
+        flat = ("autobrr", "autobrrctl", "qui", "filebrowser", "navidrome", "notifiarr", "Requestrr.WebApi", "unpackerr", "recyclarr", "recyclarr-server", "autoscan", "librespeed", "speedtest-backend", "vaultwarden", "rclone", "invidious_companion", "gitea-pages")
         for name in flat:
             files[name] = executable
         for name in ("Sonarr", "Radarr", "Lidarr", "Readarr", "Prowlarr", "Jackett", "Kavita", "AdGuardHome"):
@@ -1511,7 +1513,6 @@ class CatalogLifecycleMatrix(unittest.TestCase):
                                             env={**os.environ, "AF_FIXTURE_ROOT": str(fixture.root), **environment}, text=True, capture_output=True)
                     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
-
     def assert_catalog_package_lifecycle(self, app):
         fixture = InstallerFixture(app)
         self.addCleanup(fixture.close)
@@ -1592,7 +1593,6 @@ curl() {
                     self.assertFalse(execution_marker.exists())
                     self.assertEqual(provenance_log.read_text(), "")
                 self.assertFalse(list((fixture.root / "tmp").glob("aetherflow-install-*.sh")))
-
 
     def verify_active_state(self, fixture, spec, action, command_offset=0):
         app = fixture.app

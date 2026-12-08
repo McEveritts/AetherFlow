@@ -31,6 +31,7 @@ pub fn normalize_app_slug(app_name: &str) -> String {
         "af-piped" => "piped".to_string(),
         "af-invidious" => "invidious".to_string(),
         "af-outlinevpn" => "outlinevpn".to_string(),
+        "af-gitea-pages" => "gitea-pages".to_string(),
         "home-assistant@homeassistant" => "homeassistant".to_string(),
         "dispatcharr-celery" | "dispatcharr-celerybeat" => "dispatcharr".to_string(),
         "novnc-xvnc" | "novnc-session" => "novnc".to_string(),

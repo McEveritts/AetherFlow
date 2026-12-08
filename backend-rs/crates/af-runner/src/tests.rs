@@ -319,6 +319,10 @@ async fn test_handle_app_meta_extracts_retained_url_bases_and_rejects_malformed(
         "etc/mopidy/mopidy.conf",
         "# vendor comments\n[mpd]\nhostname = 127.0.0.1\nport = 6600\n\n[http]\nhostname = 127.0.0.1\nport = 16680 ; managed\n[local]\nmedia_dir = /srv/music\n",
     );
+    write_rel(
+        "etc/gitea-pages/gitea-pages.env",
+        "GITEA_PAGES_SERVER=http://127.0.0.1:3002\nGITEA_PAGES_TOKEN=test-token\nGITEA_PAGES_ADDR=127.0.0.1:13003\n",
+    );
 
     env::set_var("AETHERFLOW_CONFIG_ROOT", &root);
 
@@ -331,6 +335,7 @@ async fn test_handle_app_meta_extracts_retained_url_bases_and_rejects_malformed(
         ("sabnzbd", 18085, "/sabnzbd"),
         ("tautulli", 18181, "/tautulli"),
         ("mopidy", 16680, ""),
+        ("gitea-pages", 13003, ""),
     ] {
         let (code, Json(resp)) = handle_app_meta(Json(AppMetaRunnerRequest {
             app_name: app.to_string(),
@@ -2519,6 +2524,51 @@ fn w1b_01_open_and_read_regular_config_allows_managed_current_symlink_and_reject
         .is_err(),
         "escaped current symlink must fail closed rather than silently falling back"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gitea_pages_managed_unit_and_version_probe_certify_receipt_without_cli_flag() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::package_lifecycle::{
+        probe_live_runtime_version, resolve_verified_installed_version, LiveRuntimeProbeOutcome,
+    };
+
+    assert!(is_managed_runner_systemd_unit("gitea-pages"));
+    assert!(is_managed_runner_systemd_unit("af-gitea-pages"));
+    assert!(is_managed_runner_systemd_unit("af-gitea-pages.service"));
+
+    let root = env::temp_dir().join(format!("af-runner-gitea-pages-{}", uuid::Uuid::new_v4()));
+    let opt_dir = root.join("opt/gitea-pages");
+    let unit_dir = root.join("etc/systemd/system");
+    fs::create_dir_all(&opt_dir).unwrap();
+    fs::create_dir_all(&unit_dir).unwrap();
+    fs::write(opt_dir.join(".af-version"), "1.1.0\n").unwrap();
+    let bin = opt_dir.join("gitea-pages");
+    fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        unit_dir.join("af-gitea-pages.service"),
+        "[Service]\nExecStart=/opt/gitea-pages/gitea-pages\n",
+    )
+    .unwrap();
+
+    let env_cfg = PackageExecutionEnv {
+        fs_root: Some(root.clone()),
+        ..Default::default()
+    };
+
+    let live = probe_live_runtime_version("gitea-pages", &env_cfg);
+    assert!(
+        matches!(live, LiveRuntimeProbeOutcome::NotConfigured),
+        "expected NotConfigured for gitea-pages without CLI version flag, got: {live:?}"
+    );
+    let verified = resolve_verified_installed_version("gitea-pages", &env_cfg);
+    assert_eq!(verified.as_deref(), Some("1.1.0"));
 
     let _ = fs::remove_dir_all(&root);
 }

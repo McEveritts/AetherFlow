@@ -1,3 +1,9 @@
+## Nightly (Unreleased)
+
+- **Gitea Pages in AetherMarketplace (81 native packages):** Adds native bare-metal deployment for [**Gitea Pages**](https://github.com/deadnews/gitea-pages) (`gitea-pages`, DevOps category) under hardened `af-gitea-pages.service` (`User=gitea-pages`, `MemoryDenyWriteExecute=yes`, `ProtectSystem=strict`, `CapabilityBoundingSet=`). Downloads Linux `amd64`/`arm64` archives with fail-closed SHA-256 verification, stages `/opt/gitea-pages/gitea-pages` and `/opt/gitea-pages/.af-version`, binds loopback `127.0.0.1:3003` with `/health` readiness and blueprint port mutation, auto-detects local Gitea's `[server] HTTP_PORT` from `/etc/gitea/app.ini` into `/etc/gitea-pages/gitea-pages.env` (`0640`), preserves operator credentials and custom bind hosts across updates with rollback protection, and ships placeholder `GITEA_PAGES_TOKEN` guidance so operators explicitly scope a dedicated `read:repository` token.
+
+---
+
 ## Nightly Patch Notes — December 8, 2026 — v4.0.9
 
 - **Test suite purge & signal cleanup ([#25](https://github.com/McEveritts/AetherFlow/pull/25)):** removes 3,421 low-signal static tests (`-59.2%`, `5,774 → 2,353`) plus 89 dynamic Python catalog/ownership tests and 6 macro-generated Rust lifecycle tests (~174.7k net lines across 40 deleted test files) spanning CSS/source regex scrapers, pixel-style audits, mock-heavy UI tautologies, trivial DTO tests, historical `wave`/`round` permutation bloat, flaky sleep checks, and synthetic mock-bash/VM shims—with zero production runtime changes. Retains all core security, auth/CSRF/OIDC/RBAC, SSRF, SQLite WAL/migration, `af-files` and `af-runner` confinement, `AF_STREAMING_*_FIXTURE`, updater, plugin SDK, and live full-stack E2E (`*.live.spec.ts`) suites.

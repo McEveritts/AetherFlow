@@ -219,6 +219,10 @@ pub fn native_app_spec(canonical_app: &str, bp_config_path: &str) -> NativeAppSp
             config_paths: vec!["/etc/gitea/app.ini".to_string()],
             sqlite_db_path: None,
         },
+        "gitea-pages" => NativeAppSpec {
+            config_paths: vec!["/etc/gitea-pages/gitea-pages.env".to_string()],
+            sqlite_db_path: None,
+        },
         "sonarr" | "radarr" | "lidarr" | "readarr" | "prowlarr" => {
             for candidate in [
                 format!("/var/lib/{}/config.xml", canonical_app),

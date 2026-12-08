@@ -291,6 +291,7 @@ pub(super) fn candidate_runtime_targets(
             "dispatcharr-celerybeat.service".into(),
         ]),
         "emby" => all_units.push("emby-server.service".into()),
+        "gitea-pages" => all_units.push("af-gitea-pages.service".into()),
         "grafana" => all_units.push("grafana-server.service".into()),
         "homeassistant" => all_units.push("home-assistant@homeassistant.service".into()),
         "invidious" => all_units.extend([

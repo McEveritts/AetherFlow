@@ -149,6 +149,26 @@ fn extract_service_app_runtime_meta(
             }
         }
 
+        "gitea-pages" => {
+            if let Some(content) = read_runner_config_text("/etc/gitea-pages/gitea-pages.env") {
+                let addr = extract_runner_ini_value(&content, &["GITEA_PAGES_ADDR"]);
+                let port = parse_host_port_or_port(&addr);
+                if port > 0 {
+                    meta.configured_port = port;
+                }
+            }
+            if meta.configured_port == 0 {
+                if let Some(content) =
+                    read_runner_config_text("/etc/systemd/system/af-gitea-pages.service")
+                {
+                    let port = extract_runner_systemd_or_apache_port(&content);
+                    if port > 0 {
+                        meta.configured_port = port;
+                    }
+                }
+            }
+        }
+
         "znc" => {
             let candidates = [
                 "/var/lib/znc/configs/znc.conf",

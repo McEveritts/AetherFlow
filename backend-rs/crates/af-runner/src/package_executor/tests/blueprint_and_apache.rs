@@ -581,3 +581,48 @@ fn apache_htpasswd_provisions_bcrypt_and_fails_closed_without_credentials() {
     assert_eq!(fs::read_to_string(&path).unwrap(), entry);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn gitea_pages_blueprint_config_mutates_addr_and_preserves_env() {
+    let root = create_isolated_test_dir("blueprint-gitea-pages-env");
+    let env_file = root.join("etc/gitea-pages/gitea-pages.env");
+    fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+    fs::write(
+        &env_file,
+        concat!(
+            "GITEA_PAGES_SERVER=http://127.0.0.1:3002\n",
+            "GITEA_PAGES_TOKEN=gp-preserve$token\n",
+            "GITEA_PAGES_BRANCH=pages\n",
+            "GITEA_PAGES_ADDR=127.0.0.1:3003\n",
+        ),
+    )
+    .unwrap();
+
+    try_apply_runner_blueprint_app_config_with_ingress(
+        Some(&root),
+        "gitea-pages",
+        13003,
+        |_| Ok(None),
+    )
+    .expect("gitea-pages blueprint_config mutation should succeed");
+
+    let updated = fs::read_to_string(&env_file).unwrap();
+    assert!(
+        updated.contains("GITEA_PAGES_ADDR=127.0.0.1:13003"),
+        "updated={updated}"
+    );
+    assert!(
+        updated.contains("GITEA_PAGES_TOKEN=gp-preserve$token"),
+        "updated={updated}"
+    );
+    assert!(
+        updated.contains("GITEA_PAGES_SERVER=http://127.0.0.1:3002"),
+        "updated={updated}"
+    );
+    assert!(
+        updated.contains("GITEA_PAGES_BRANCH=pages"),
+        "updated={updated}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

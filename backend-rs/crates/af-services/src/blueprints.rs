@@ -125,6 +125,11 @@ pub(crate) fn default_blueprint_mutator_meta(
             "http_port",
         ),
         "gitea" => ("ini", "/etc/gitea/app.ini".to_string(), "HTTP_PORT"),
+        "gitea-pages" => (
+            "ini",
+            "/etc/gitea-pages/gitea-pages.env".to_string(),
+            "GITEA_PAGES_ADDR",
+        ),
         "transmission" => (
             "json",
             "/etc/transmission-daemon/settings.json".to_string(),
@@ -178,6 +183,8 @@ pub fn get_blueprint(app_name: &str) -> Option<AppBlueprint> {
             "/api/health/ready".to_string()
         } else if p.name == "silo" {
             "/api/v1/health".to_string()
+        } else if p.name == "gitea-pages" {
+            "/health".to_string()
         } else {
             "/".to_string()
         },

@@ -819,6 +819,30 @@ pub fn mutate_env_key(file_path: &Path, key: &str, value: &str) -> Result<bool, 
     Ok(true)
 }
 
+pub fn mutate_env_host_port(
+    file_path: &Path,
+    key: &str,
+    default_host: &str,
+    port: i32,
+) -> Result<bool, String> {
+    let existing = read_mutation_text(file_path).map_err(|error| error.to_string())?;
+    let preserved_host = extract_ini_value(&existing, &[key])
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            let (host_part, port_part) = trimmed.rsplit_once(':')?;
+            let _parsed_port = port_part.trim().parse::<u16>().ok()?;
+            let host = host_part.trim();
+            if host.is_empty()
+                || (host.contains(':') && !(host.starts_with('[') && host.ends_with(']')))
+            {
+                return None;
+            }
+            Some(host.to_string())
+        })
+        .unwrap_or_else(|| default_host.to_string());
+    mutate_env_key(file_path, key, &format!("{preserved_host}:{port}"))
+}
+
 pub fn mutate_dispatcharr_port(file_path: &Path, port: i32) -> Result<bool, String> {
     mutate_env_key(file_path, "DISPATCHARR_PORT", &port.to_string())
 }

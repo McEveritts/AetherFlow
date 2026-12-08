@@ -11,17 +11,17 @@
 <br>
 [![Rust](https://img.shields.io/badge/Control_Plane-Rust_·_Axum_+_Tokio-DEA584?style=flat-square&logo=rust&logoColor=white)](./backend-rs)
 [![WebAssembly](https://img.shields.io/badge/Dashboard-Leptos_·_WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)](./frontend-rs/README.md)
-[![Catalog](https://img.shields.io/badge/Marketplace-80_native_apps-9333ea?style=flat-square)](./docs/marketplace.md)
+[![Catalog](https://img.shields.io/badge/Marketplace-81_native_apps-9333ea?style=flat-square)](./docs/marketplace.md)
 [![OS](https://img.shields.io/badge/Debian_12%2F13_·_Ubuntu_22.04%2F24.04-A81D33?style=flat-square&logo=debian&logoColor=white)](./setup)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-10b981?style=flat-square)](./LICENSE.md)
 
-**[Install](#-quick-install)** · **[What's new](#-whats-new-in-v407)** · **[Features](#-features)** · **[Peer Clustering](#-peer-clustering)** · **[Architecture](#-architecture)** · **[Catalog](#-80-app-native-catalog)** · **[Docs](./docs/README.md)** · **[Changelog](./CHANGELOG.md)**
+**[Install](#-quick-install)** · **[What's new](#-whats-new-in-v407)** · **[Features](#-features)** · **[Peer Clustering](#-peer-clustering)** · **[Architecture](#-architecture)** · **[Catalog](#-81-app-native-catalog)** · **[Docs](./docs/README.md)** · **[Changelog](./CHANGELOG.md)**
 
 </div>
 
 ---
 
-**AetherFlow** turns a bare-metal Linux server into a self-hosted media and infrastructure appliance, with no containers. A **Rust control plane** and a **Leptos WebAssembly dashboard** built on the **UI v2 "Softened A" flat design system** install, update, and supervise **80 native applications** directly through `systemd` (via locked Bash installers by default, or 9 opt-in Rust recipes). The same dashboard handles real-time hardware telemetry, a scoped file manager, streaming analytics, WireGuard, Tailscale, and Outline VPN networking, human-approved AI operations, and **peer clustering** across independent servers.
+**AetherFlow** turns a bare-metal Linux server into a self-hosted media and infrastructure appliance, with no containers. A **Rust control plane** and a **Leptos WebAssembly dashboard** built on the **UI v2 "Softened A" flat design system** install, update, and supervise **81 native applications** directly through `systemd` (via locked Bash installers by default, or 9 opt-in Rust recipes). The same dashboard handles real-time hardware telemetry, a scoped file manager, streaming analytics, WireGuard, Tailscale, and Outline VPN networking, human-approved AI operations, and **peer clustering** across independent servers.
 
 <div align="center">
   <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/overview.png?v=4.0.7"><img src="./docs/assets/screenshots/dark/overview.png?v=4.0.7" alt="AetherFlow Overview dashboard showing live CPU, GPU, memory, network, and storage telemetry" width="100%"></picture>
@@ -141,7 +141,7 @@ Full notes: **[v4.0.7 release notes](./docs/releases/v4.0.7.md)** · **[CHANGELO
 </td>
 <td width="50%" valign="top">
 
-<img src="./docs/assets/feature-icons/marketplace.svg" width="28" align="left">&nbsp;**80-app native Marketplace**<br>
+<img src="./docs/assets/feature-icons/marketplace.svg" width="28" align="left">&nbsp;**81-app native Marketplace**<br>
 One-click bare-metal installs, in-place updates with certified version receipts, live install progress, automatic `<app>.<baseDomain>` ingress, and `*Arr` API-key discovery, all serialized behind a single package lock.
 
 </td>
@@ -208,8 +208,8 @@ Manifest-discovered plugins run in isolated `DynamicUser=yes` transient units wi
 
 | **Marketplace** | **Cluster** |
 | :---: | :---: |
-| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/marketplace.png?v=4.0.7"><img src="./docs/assets/screenshots/dark/marketplace.png?v=4.0.7" alt="AetherMarketplace catalog of 80 native applications"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/cluster.png?v=4.0.7"><img src="./docs/assets/screenshots/dark/cluster.png?v=4.0.7" alt="Cluster tab showing paired peers, link health, and grants"></picture> |
-| 80 native apps in 7 UI categories (9 internal catalog tags) with live install progress and certified updates. | Paired servers, link health, protocol compatibility, RTT, grants, and transcode workers. |
+| <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/marketplace.png?v=4.0.7"><img src="./docs/assets/screenshots/dark/marketplace.png?v=4.0.7" alt="AetherMarketplace catalog of 81 native applications"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/cluster.png?v=4.0.7"><img src="./docs/assets/screenshots/dark/cluster.png?v=4.0.7" alt="Cluster tab showing paired peers, link health, and grants"></picture> |
+| 81 native apps in 7 UI categories (9 internal catalog tags) with live install progress and certified updates. | Paired servers, link health, protocol compatibility, RTT, grants, and transcode workers. |
 | **Streaming** | **McBrowser** |
 | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/streaming.png?v=4.0.7"><img src="./docs/assets/screenshots/dark/streaming.png?v=4.0.7" alt="Streaming analytics with live sessions and playback history"></picture> | <picture><source media="(prefers-color-scheme: light)" srcset="./docs/assets/screenshots/light/mcbrowser.png?v=4.0.7"><img src="./docs/assets/screenshots/dark/mcbrowser.png?v=4.0.7" alt="McBrowser scoped file manager"></picture> |
 | Live sessions, playback history, filters, and distribution charts. | Scoped per-user files, previews, uploads, editing, and shares. |
@@ -307,7 +307,7 @@ The unprivileged API never touches root directly. Every privileged action, inclu
 
 ---
 
-## 📦 80-App Native Catalog
+## 📦 81-App Native Catalog
 
 Every app installs natively, with no Docker, and is supervised by `systemd`. Marketplace groups them into 7 UI categories (mapped from 9 internal catalog tags); the full lifecycle contract is in [AetherMarketplace](./docs/marketplace.md).
 
@@ -319,7 +319,7 @@ Every app installs natively, with no Docker, and is supervised by `systemd`. Mar
 | **Cloud & storage (8)** | Nextcloud, Syncthing, File Browser, Duplicati, Rclone, MergerFS, Cloudplow, Paperless-ngx |
 | **Network & VPN (9)** | WireGuard, Tailscale, Outline VPN, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel |
 | **Monitoring & security (7)** | Grafana, Prometheus, Netdata, Uptime Kuma, Scrutiny, Vaultwarden, Fail2ban |
-| **Productivity & desktop (11)** | Palate, n8n, Home Assistant, Gitea, Organizr, Notifiarr, McVNC, KasmVNC, XRDP, noVNC, X2Go |
+| **Productivity & desktop (12)** | Palate, n8n, Home Assistant, Gitea, Gitea Pages, Organizr, Notifiarr, McVNC, KasmVNC, XRDP, noVNC, X2Go |
 
 ---
 
