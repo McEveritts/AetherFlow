@@ -962,7 +962,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/PeerErrorResponse'
         '422':
-          description: Unprocessable Entity — e.g., attempting to enable distributed transcoding for a registered app that is not installed on this host
+          description: >-
+            Unprocessable Entity — e.g., attempting to enable or parity-test a worker peer that is
+            version-incompatible or does not advertise remote transcoding support
+            (`code: "VERSION_INCOMPATIBLE"`).
           content:
             application/json:
               schema:
@@ -8281,7 +8284,7 @@ components:
           description: >-
             Per-app offload enable/disable toggles keyed by registered app ID (`jellyfin`, `silo`).
             Attempting to enable an app that is not installed returns `409`
-            (`code: "TRANSCODE_APP_NOT_INSTALLED"`) or `422` with a typed `PeerErrorResponse`.
+            (`code: "TRANSCODE_APP_NOT_INSTALLED"`) with a typed `PeerErrorResponse`.
           properties:
             jellyfin:
               $ref: '#/components/schemas/UpdatePeerTranscodeApp'

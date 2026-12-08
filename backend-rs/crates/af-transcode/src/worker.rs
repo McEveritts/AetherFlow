@@ -1212,6 +1212,25 @@ async fn handle_connection(
             }
         };
     if fs::canonicalize(&validated_cwd).ok().as_deref() != Some(child_cwd.as_path()) {
+        if let Some(rel_out) = argv::first_cwd_relative_output_path(&start_req.args) {
+            tracing::warn!(
+                requested_cwd = %validated_cwd.display(),
+                clamped_cwd = %child_cwd.display(),
+                relative_output = %rel_out,
+                "refusing cwd-relative output path when requested cwd is clamped to worker runtime directory"
+            );
+            send_error_and_close(
+                &mut writer,
+                ErrorKind::InvalidRequest,
+                format!(
+                    "refusing cwd-relative output path '{rel_out}' when requested cwd '{}' is clamped to worker runtime directory",
+                    validated_cwd.display()
+                ),
+                config.frame_write_timeout,
+            )
+            .await;
+            return;
+        }
         tracing::debug!(
             requested_cwd = %validated_cwd.display(),
             clamped_cwd = %child_cwd.display(),

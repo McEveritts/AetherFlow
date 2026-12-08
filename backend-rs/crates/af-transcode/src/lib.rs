@@ -10,10 +10,12 @@ pub mod worker;
 
 pub use argv::{
     adapt_args_for_backend, apply_ffmpeg_thread_cap, dispatcher_force_local_reason,
-    extract_output_paths, first_output_path_outside_roots, has_disallowed_protocol_whitelist,
-    has_network_input, inject_local_protocol_whitelist, is_allowed_local_protocol_whitelist,
-    is_local_only_pipe_or_copy_job, is_probe, is_valid_render_node_path,
-    optimize_vulkan_tonemap_args, optimize_vulkan_tonemap_filtergraph, plan_backend_adaptation,
+    extract_all_referenced_paths, extract_output_paths, extract_referenced_paths,
+    first_cwd_relative_output_path, first_output_path_outside_roots,
+    has_disallowed_protocol_whitelist, has_network_input, inject_local_protocol_whitelist,
+    is_allowed_local_protocol_whitelist, is_local_only_pipe_or_copy_job, is_probe,
+    is_valid_render_node_path, optimize_vulkan_tonemap_args, optimize_vulkan_tonemap_filtergraph,
+    path_within_root_component_boundary, plan_backend_adaptation,
     plan_backend_adaptation_with_vulkan, required_capability, rewrite_any_render_node,
     rewrite_render_node, validate_worker_args, AdaptedTargetBackend, Capability, HwAccel,
     WorkerVulkanCapabilities, ALLOWED_LOCAL_PROTOCOLS, WORKER_LOCAL_PROTOCOL_WHITELIST,

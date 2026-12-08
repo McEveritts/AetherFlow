@@ -267,6 +267,7 @@ const KNOWN_BOOLEAN_FLAGS: &[&str] = &[
     "-sn",
     "-dn",
     "-report",
+    "-vstats",
     "-benchmark",
     "-benchmark_all",
     "-copyts",
@@ -333,6 +334,7 @@ fn option_takes_value(flag: &str) -> bool {
         "-cq:",
         "-forced_idr:",
         "-dump_attachment:",
+        "-passlogfile:",
         "-skip_frame:",
         "-x264-params:",
         "-x265-params:",
@@ -448,6 +450,12 @@ fn option_takes_value(flag: &str) -> bool {
             | "-hls_segment_options"
             | "-hls_fmp4_init_filename"
             | "-hls_init_time"
+            | "-hls_key_info_file"
+            | "-hls_enc_key_file"
+            | "-hls_subtitle_path"
+            | "-master_pl_name"
+            | "-init_seg_name"
+            | "-media_seg_name"
             | "-start_number"
             | "-segment_time"
             | "-segment_list"
@@ -462,7 +470,13 @@ fn option_takes_value(flag: &str) -> bool {
             | "-color_range"
             | "-strict"
             | "-progress"
+            | "-passlogfile"
             | "-vstats_file"
+            | "-attach"
+            | "-fpre"
+            | "-vpre"
+            | "-apre"
+            | "-spre"
             | "-headers"
             | "-user_agent"
             | "-cookies"
@@ -588,25 +602,83 @@ fn is_file_output_option_flag(flag: &str) -> bool {
         flag,
         "-hls_segment_filename"
             | "-hls_fmp4_init_filename"
+            | "-master_pl_name"
+            | "-init_seg_name"
+            | "-media_seg_name"
             | "-segment_list"
             | "-sdp_file"
+            | "-progress"
+            | "-passlogfile"
             | "-vstats_file"
             | "-dump_attachment"
     ) || flag.starts_with("-dump_attachment:")
+        || flag.starts_with("-passlogfile:")
+}
+
+fn is_output_dir_relative_option_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-hls_fmp4_init_filename" | "-master_pl_name" | "-init_seg_name" | "-media_seg_name"
+    )
+}
+
+fn is_file_input_option_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-filter_complex_script"
+            | "-filter_script"
+            | "-attach"
+            | "-fpre"
+            | "-vpre"
+            | "-apre"
+            | "-spre"
+            | "-hls_key_info_file"
+            | "-hls_enc_key_file"
+            | "-hls_subtitle_path"
+    ) || flag.starts_with("-filter_script:")
 }
 
 fn strip_file_scheme(raw: &str) -> &str {
-    if let Some(rest) = raw.strip_prefix("file://") {
+    if raw
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        let rest = &raw[7..];
         if rest.starts_with('/') {
             return rest;
         }
+        if rest
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+        {
+            return &rest[9..];
+        }
+        return raw;
     }
-    if let Some(rest) = raw.strip_prefix("file:") {
+    if raw
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+    {
+        let rest = &raw[5..];
         if !rest.is_empty() && !rest.starts_with("//") {
             return rest;
         }
     }
     raw
+}
+
+fn is_unparseable_or_scheme_output(out: &str) -> bool {
+    if out.is_empty() || out.contains('\0') || out.starts_with('[') || out.contains("://") {
+        return true;
+    }
+    if let Some((raw_scheme, _)) = out.split_once(':') {
+        let trimmed = raw_scheme.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "subfile" || lower.starts_with("subfile,") || is_valid_uri_scheme(trimmed) {
+            return true;
+        }
+    }
+    false
 }
 
 fn input_basename_matches_silo_tonemap_probe(input: &str) -> bool {
@@ -808,30 +880,219 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
     false
 }
 
-/// Extracts filesystem output paths written by an `ffmpeg` invocation (positional outputs after
-/// the last `-i` excluding `-`, `pipe:*`, `fd:*`, and `-f null` discard targets, plus file-writing
-/// flags `-hls_segment_filename`, `-hls_fmp4_init_filename`, `-segment_list`, `-sdp_file`,
-/// `-vstats_file`, and `-dump_attachment*`).
-///
-/// Optional `file:` / `file://` prefixes are stripped so callers receive raw filesystem paths.
-pub fn extract_output_paths<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputPathKind {
+    Positional,
+    /// Resolved by FFmpeg relative to the associated positional output's parent directory
+    /// (verified against FFmpeg `libavformat/hlsenc.c` for `-hls_fmp4_init_filename` and
+    /// `-master_pl_name`, and DASH `-init_seg_name` / `-media_seg_name`).
+    RelativeToOutputDir,
+    /// Resolved by FFmpeg relative to process `cwd` (including `-hls_segment_filename`,
+    /// `-segment_list`, `-sdp_file`, `-progress`, `-passlogfile*`, `-vstats_file`,
+    /// `-dump_attachment*`, and `-f tee` slave targets/options).
+    CwdRelativeOption,
+    /// Implicit log file written into `cwd` by a boolean flag (`-report`, `-vstats`).
+    ImplicitCwdLog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClassifiedOutput {
+    path: String,
+    kind: OutputPathKind,
+    associated_output: Option<String>,
+}
+
+/// Splits an FFmpeg `-f tee` output spec into individual slave specs on unquoted, unescaped `|`.
+fn split_tee_slaves(raw: &str) -> Vec<&str> {
+    let mut slaves = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if !in_single => escaped = true,
+            b'\'' => in_single = !in_single,
+            b'|' if !in_single => {
+                slaves.push(&raw[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start <= raw.len() {
+        slaves.push(&raw[start..]);
+    }
+    slaves
+}
+
+/// Finds the closing `]` of a leading `[...]` option block in an FFmpeg `-f tee` slave,
+/// respecting `\` escapes and `'...'` quoting.
+fn find_tee_option_block_end(slave: &str) -> Option<usize> {
+    let bytes = slave.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut in_single = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if !in_single => escaped = true,
+            b'\'' => in_single = !in_single,
+            b']' if !in_single => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_tee_option_file_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "hls_segment_filename"
+            | "hls_fmp4_init_filename"
+            | "master_pl_name"
+            | "init_seg_name"
+            | "media_seg_name"
+            | "segment_list"
+            | "sdp_file"
+            | "filename"
+            | "file"
+            | "passlogfile"
+            | "vstats_file"
+    )
+}
+
+/// Extracts output targets (and any file-writing slave options inside `[...]`) from an FFmpeg
+/// `-f tee` specification. Malformed or unclosed `[...]` specs are returned verbatim so callers
+/// fail closed.
+fn extract_tee_slave_targets(raw: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for slave in split_tee_slaves(raw) {
+        let trimmed = slave.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let Some(close_idx) = find_tee_option_block_end(trimmed) else {
+                push_unique(&mut targets, trimmed.to_string());
+                continue;
+            };
+            let opts = &trimmed[1..close_idx];
+            for part in split_filter_args(opts) {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    if is_tee_option_file_key(k.trim()) {
+                        let val = unescape_filter_value(v);
+                        if !val.is_empty() && !is_pipe_or_stdio_target(&val) {
+                            let path = strip_file_scheme(&val).to_string();
+                            if !path.is_empty() {
+                                push_unique(&mut targets, path);
+                            }
+                        }
+                    }
+                }
+            }
+            let target = trimmed[close_idx + 1..].trim();
+            if target.is_empty() {
+                push_unique(&mut targets, trimmed.to_string());
+            } else if !is_pipe_or_stdio_target(target) {
+                let path = strip_file_scheme(target).to_string();
+                if !path.is_empty() {
+                    push_unique(&mut targets, path);
+                }
+            }
+        } else if !is_pipe_or_stdio_target(trimmed) {
+            let path = strip_file_scheme(trimmed).to_string();
+            if !path.is_empty() {
+                push_unique(&mut targets, path);
+            }
+        }
+    }
+    targets
+}
+
+fn extract_output_paths_classified<S: AsRef<str>>(args: &[S]) -> Vec<ClassifiedOutput> {
     let (_, last_input_idx) = find_first_and_last_input_idx(args);
-    let mut outputs = Vec::new();
+    let mut outputs: Vec<ClassifiedOutput> = Vec::new();
+    let mut pending_rel_to_output_dir: Vec<usize> = Vec::new();
     let mut prev_format: Option<&str> = None;
     let mut i = 0usize;
     let mut after_double_dash = false;
 
+    let push_classified =
+        |out: &mut Vec<ClassifiedOutput>, path: String, kind: OutputPathKind| -> Option<usize> {
+            if path.is_empty() {
+                return None;
+            }
+            if let Some(pos) = out
+                .iter()
+                .position(|e| e.path == path && e.kind == kind && e.associated_output.is_none())
+            {
+                return Some(pos);
+            }
+            out.push(ClassifiedOutput {
+                path,
+                kind,
+                associated_output: None,
+            });
+            Some(out.len() - 1)
+        };
+
+    let handle_positional = |outputs: &mut Vec<ClassifiedOutput>,
+                             pending: &mut Vec<usize>,
+                             arg: &str,
+                             fmt: Option<&str>| {
+        let is_null =
+            fmt.is_some_and(|f| f.eq_ignore_ascii_case("null")) && is_null_discard_target(arg);
+        if is_null {
+            return;
+        }
+        let is_tee = fmt.is_some_and(|f| f.eq_ignore_ascii_case("tee"));
+        if is_tee {
+            for target in extract_tee_slave_targets(arg) {
+                push_classified(outputs, target, OutputPathKind::CwdRelativeOption);
+            }
+            return;
+        }
+        if !is_pipe_or_stdio_target(arg) {
+            let path = strip_file_scheme(arg).to_string();
+            if !path.is_empty() {
+                for idx in pending.drain(..) {
+                    if let Some(entry) = outputs.get_mut(idx) {
+                        entry.associated_output = Some(path.clone());
+                    }
+                }
+                push_classified(outputs, path, OutputPathKind::Positional);
+            }
+        }
+    };
+
     while i < args.len() {
         let arg = args[i].as_ref();
         if after_double_dash {
-            let is_null = prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("null"))
-                && is_null_discard_target(arg);
-            if !is_null && !is_pipe_or_stdio_target(arg) {
-                let path = strip_file_scheme(arg).to_string();
-                if !path.is_empty() {
-                    push_unique(&mut outputs, path);
-                }
-            }
+            handle_positional(
+                &mut outputs,
+                &mut pending_rel_to_output_dir,
+                arg,
+                prev_format,
+            );
             prev_format = None;
             i += 1;
             continue;
@@ -860,12 +1121,40 @@ pub fn extract_output_paths<S: AsRef<str>>(args: &[S]) -> Vec<String> {
             i += 1;
             continue;
         }
+        if arg == "-report" {
+            push_classified(
+                &mut outputs,
+                "ffmpeg-report.log".to_string(),
+                OutputPathKind::ImplicitCwdLog,
+            );
+            i += 1;
+            continue;
+        }
+        if arg == "-vstats" {
+            push_classified(
+                &mut outputs,
+                "vstats.log".to_string(),
+                OutputPathKind::ImplicitCwdLog,
+            );
+            i += 1;
+            continue;
+        }
         if is_file_output_option_flag(arg) {
             if let Some(val) = next {
                 if !is_pipe_or_stdio_target(val) {
                     let path = strip_file_scheme(val).to_string();
                     if !path.is_empty() {
-                        push_unique(&mut outputs, path);
+                        if is_output_dir_relative_option_flag(arg) {
+                            if let Some(idx) = push_classified(
+                                &mut outputs,
+                                path,
+                                OutputPathKind::RelativeToOutputDir,
+                            ) {
+                                pending_rel_to_output_dir.push(idx);
+                            }
+                        } else {
+                            push_classified(&mut outputs, path, OutputPathKind::CwdRelativeOption);
+                        }
                     }
                 }
                 i += 2;
@@ -879,14 +1168,12 @@ pub fn extract_output_paths<S: AsRef<str>>(args: &[S]) -> Vec<String> {
 
         let is_output_section = last_input_idx.is_some_and(|pos| i > pos + 1);
         if is_output_section && (!arg.starts_with('-') || arg == "-") {
-            let is_null = prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("null"))
-                && is_null_discard_target(arg);
-            if !is_null && !is_pipe_or_stdio_target(arg) {
-                let path = strip_file_scheme(arg).to_string();
-                if !path.is_empty() {
-                    push_unique(&mut outputs, path);
-                }
-            }
+            handle_positional(
+                &mut outputs,
+                &mut pending_rel_to_output_dir,
+                arg,
+                prev_format,
+            );
             prev_format = None;
         }
         i += 1;
@@ -895,7 +1182,26 @@ pub fn extract_output_paths<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     outputs
 }
 
-fn path_within_root_component_boundary(path: &str, root: &str) -> bool {
+/// Extracts filesystem output paths written by an `ffmpeg` invocation (positional outputs after
+/// the last `-i` excluding `-`, `pipe:*`, `fd:*`, and `-f null` discard targets, `-f tee` slave
+/// targets, implicit cwd log flags `-report`/`-vstats`, plus file-writing flags
+/// `-hls_segment_filename`, `-hls_fmp4_init_filename`, `-master_pl_name`, `-init_seg_name`,
+/// `-media_seg_name`, `-segment_list`, `-sdp_file`, `-progress`, `-passlogfile*`, `-vstats_file`,
+/// and `-dump_attachment*`).
+///
+/// Optional local `file:` / `file:///` / `file://localhost/` prefixes are stripped so callers
+/// receive raw filesystem paths.
+pub fn extract_output_paths<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let mut outputs = Vec::new();
+    for entry in extract_output_paths_classified(args) {
+        push_unique(&mut outputs, entry.path);
+    }
+    outputs
+}
+
+/// Returns `true` when `path` equals `root` or lies strictly underneath `root` on a
+/// path-component boundary (rejecting relative paths, NUL bytes, and `..` segments).
+pub fn path_within_root_component_boundary(path: &str, root: &str) -> bool {
     if !path.starts_with('/')
         || !root.starts_with('/')
         || path.contains('\0')
@@ -917,8 +1223,53 @@ fn path_within_root_component_boundary(path: &str, root: &str) -> bool {
     }
 }
 
-/// Checks every filesystem output path extracted from `args` (resolving relative paths against
-/// `cwd`) against `allowed_roots` on a path-component boundary.
+fn parent_dir_of_absolute_path(path: &str) -> Option<String> {
+    let parent = path.rsplit_once('/')?.0;
+    Some(if parent.is_empty() {
+        "/".to_string()
+    } else {
+        parent.to_string()
+    })
+}
+
+fn resolve_classified_output(entry: &ClassifiedOutput, cwd: &str) -> Result<String, String> {
+    let out = &entry.path;
+    if out.starts_with('/') {
+        return Ok(out.clone());
+    }
+    if is_unparseable_or_scheme_output(out) {
+        return Err(out.clone());
+    }
+    if entry.kind == OutputPathKind::RelativeToOutputDir {
+        if let Some(ref assoc) = entry.associated_output {
+            let resolved_assoc = if assoc.starts_with('/') {
+                assoc.clone()
+            } else if !is_unparseable_or_scheme_output(assoc) && cwd.starts_with('/') {
+                format!("{}/{assoc}", cwd.trim_end_matches('/'))
+            } else {
+                return Err(out.clone());
+            };
+            let Some(parent) = parent_dir_of_absolute_path(&resolved_assoc) else {
+                return Err(out.clone());
+            };
+            return Ok(format!("{}/{out}", parent.trim_end_matches('/')));
+        }
+    }
+    if cwd.starts_with('/') {
+        Ok(format!("{}/{out}", cwd.trim_end_matches('/')))
+    } else {
+        Err(out.clone())
+    }
+}
+
+/// Checks every filesystem output path extracted from `args` against `allowed_roots` on a
+/// path-component boundary.
+///
+/// Relative paths are resolved against `cwd`, except muxer sibling filenames such as
+/// `-hls_fmp4_init_filename` (which FFmpeg's `hlsenc` resolves relative to the associated HLS
+/// playlist output directory). Unknown schemes, wrapper protocols (`cache:`, `async:`, `crypto:`,
+/// `subfile:`, `concat:`, etc.), and malformed `-f tee` specs fail closed and are returned as
+/// outside `allowed_roots`.
 ///
 /// Returns `Some(path)` for the first output path that falls outside all `allowed_roots`
 /// (e.g. Silo's `PrepareFile` writing `/var/lib/silo/downloads/<id>.part`), or `None` when
@@ -928,14 +1279,11 @@ pub fn first_output_path_outside_roots<S: AsRef<str>>(
     cwd: &str,
     allowed_roots: &[&str],
 ) -> Option<String> {
-    let outputs = extract_output_paths(args);
-    for out in outputs {
-        let resolved = if out.starts_with('/') {
-            out
-        } else if cwd.starts_with('/') {
-            format!("{}/{out}", cwd.trim_end_matches('/'))
-        } else {
-            return Some(out);
+    let outputs = extract_output_paths_classified(args);
+    for entry in &outputs {
+        let resolved = match resolve_classified_output(entry, cwd) {
+            Ok(p) => p,
+            Err(raw) => return Some(raw),
         };
         let allowed = allowed_roots
             .iter()
@@ -945,6 +1293,363 @@ pub fn first_output_path_outside_roots<S: AsRef<str>>(
         }
     }
     None
+}
+
+/// Returns the first output path in `args` whose effective filesystem destination depends on
+/// process `cwd` (or is unparseable / uses an unstripped scheme or `..` traversal).
+///
+/// Used by `af-transcode worker` when a requested `cwd` is clamped to the worker's runtime
+/// fallback directory (`/run/aetherflow-transcode-worker`) so relative outputs can never land
+/// inside the worker socket directory while preserving Jellyfin's relative
+/// `-hls_fmp4_init_filename` paired with an absolute HLS playlist output path.
+pub fn first_cwd_relative_output_path<S: AsRef<str>>(args: &[S]) -> Option<String> {
+    let outputs = extract_output_paths_classified(args);
+    for entry in outputs {
+        let out = entry.path;
+        if out.starts_with('/') {
+            if out.contains('\0') || out.split('/').any(|seg| seg == "..") {
+                return Some(out);
+            }
+            continue;
+        }
+        if entry.kind == OutputPathKind::RelativeToOutputDir {
+            if is_unparseable_or_scheme_output(&out) || out.split('/').any(|seg| seg == "..") {
+                return Some(out);
+            }
+            let anchored_to_abs_output = entry.associated_output.as_deref().is_some_and(|assoc| {
+                assoc.starts_with('/')
+                    && !assoc.contains('\0')
+                    && !assoc.split('/').any(|seg| seg == "..")
+            });
+            if anchored_to_abs_output {
+                continue;
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn normalize_lexical_absolute_path(path: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+fn unwrap_filesystem_specs(raw: &str, depth: usize, out: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_pipe_or_stdio_target(trimmed) {
+        return;
+    }
+    if depth >= MAX_PROTOCOL_WRAPPER_DEPTH {
+        push_unique(out, trimmed.to_string());
+        return;
+    }
+    let stripped = strip_file_scheme(trimmed);
+    if stripped != trimmed {
+        unwrap_filesystem_specs(stripped, depth + 1, out);
+        return;
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../") {
+        push_unique(out, trimmed.to_string());
+        return;
+    }
+    if let Some((raw_proto, rest)) = trimmed.split_once(':') {
+        let proto_lower = raw_proto.trim().to_ascii_lowercase();
+        if proto_lower == "data" {
+            return;
+        }
+        if proto_lower == "subfile" || proto_lower.starts_with("subfile,") {
+            unwrap_filesystem_specs(rest, depth + 1, out);
+            return;
+        }
+        if is_valid_uri_scheme(raw_proto.trim()) {
+            if rest.starts_with("//") {
+                if proto_lower.contains('+') {
+                    let parts: Vec<&str> = proto_lower.split('+').collect();
+                    if parts.last() == Some(&"file") {
+                        let inner_file = format!("file:{rest}");
+                        let inner_stripped = strip_file_scheme(&inner_file);
+                        if inner_stripped != inner_file {
+                            unwrap_filesystem_specs(inner_stripped, depth + 1, out);
+                            return;
+                        }
+                    }
+                }
+                push_unique(out, trimmed.to_string());
+                return;
+            }
+            if proto_lower == "concat" {
+                for segment in rest.split('|') {
+                    unwrap_filesystem_specs(segment, depth + 1, out);
+                }
+                return;
+            }
+            if WRAPPER_PROTOCOLS.contains(&proto_lower.as_str()) {
+                unwrap_filesystem_specs(rest, depth + 1, out);
+                return;
+            }
+            if proto_lower.contains('+') {
+                let parts: Vec<&str> = proto_lower.split('+').collect();
+                if parts.contains(&"concat") {
+                    for segment in rest.split('|') {
+                        unwrap_filesystem_specs(segment, depth + 1, out);
+                    }
+                    return;
+                }
+                if parts
+                    .iter()
+                    .any(|p| WRAPPER_PROTOCOLS.contains(p) || *p == "file")
+                {
+                    unwrap_filesystem_specs(rest, depth + 1, out);
+                    return;
+                }
+            }
+        }
+    }
+    push_unique(out, trimmed.to_string());
+}
+
+fn is_filter_file_option_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "filename"
+            | "file"
+            | "fontfile"
+            | "textfile"
+            | "fontsdir"
+            | "stats_file"
+            | "log_path"
+            | "psfile"
+            | "custom_shader_path"
+            | "sofa"
+            | "model"
+            | "model_filename"
+            | "script"
+            | "source"
+            | "program"
+    )
+}
+
+fn is_positional_file_filter(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "movie"
+            | "amovie"
+            | "subtitles"
+            | "ass"
+            | "lut3d"
+            | "sendcmd"
+            | "asendcmd"
+            | "openclsrc"
+            | "program_opencl"
+    )
+}
+
+fn extract_filtergraph_referenced_specs(graph: &str, out: &mut Vec<String>) {
+    for raw_node in split_filtergraph_nodes(graph) {
+        let Some((name, args_opt)) = parse_filter_node(raw_node) else {
+            continue;
+        };
+        let Some(args) = args_opt else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let positional_file = is_positional_file_filter(&lower);
+        let short_f_is_file = positional_file || matches!(lower.as_str(), "psnr" | "ssim");
+
+        for (idx, part) in split_filter_args(args).into_iter().enumerate() {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                if is_filter_file_option_key(key)
+                    || (short_f_is_file && key.eq_ignore_ascii_case("f"))
+                {
+                    let val = unescape_filter_value(v);
+                    if key.eq_ignore_ascii_case("model") {
+                        // Handle `libvmaf` `model=path=/path/to/model.json|...`
+                        for sub in val.split('|') {
+                            if let Some((sk, sv)) = sub.trim().split_once('=') {
+                                if sk.trim().eq_ignore_ascii_case("path") {
+                                    unwrap_filesystem_specs(&unescape_filter_value(sv), 0, out);
+                                }
+                            } else {
+                                unwrap_filesystem_specs(sub, 0, out);
+                            }
+                        }
+                    } else {
+                        unwrap_filesystem_specs(&val, 0, out);
+                    }
+                } else if positional_file && idx == 0 && !is_ascii_filter_option_key(key) {
+                    let val = unescape_filter_value(trimmed);
+                    unwrap_filesystem_specs(&val, 0, out);
+                }
+            } else if positional_file && idx == 0 {
+                let val = unescape_filter_value(trimmed);
+                unwrap_filesystem_specs(&val, 0, out);
+            }
+        }
+    }
+}
+
+fn resolve_and_normalize_referenced_path(raw: &str, cwd: &str) -> String {
+    if raw.starts_with('/') {
+        return normalize_lexical_absolute_path(raw);
+    }
+    if cwd.starts_with('/') && !is_unparseable_or_scheme_output(raw) {
+        let joined = format!("{}/{raw}", cwd.trim_end_matches('/'));
+        return normalize_lexical_absolute_path(&joined);
+    }
+    raw.to_string()
+}
+
+/// Convenience wrapper around [`extract_referenced_paths`] without `cwd` resolution:
+/// absolute paths (and muxer sibling filenames paired with an absolute positional output) are
+/// returned lexically normalized, while cwd-relative paths are returned unwrapped as-is for
+/// callers that perform their own `cwd` joining.
+pub fn extract_all_referenced_paths<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    extract_referenced_paths(args, "")
+}
+
+/// Extracts all filesystem paths referenced by an `ffmpeg` `args` slice (inputs, outputs,
+/// file-reading/writing CLI options, and filtergraph file parameters).
+///
+/// Local `file:` / `file:///` / `file://localhost/` and wrapper protocol prefixes (`cache:`,
+/// `async:`, `crypto:`, `subfile*:`, `concat:`, etc.) are unwrapped recursively. Relative paths
+/// are resolved against `cwd` (except muxer sibling filenames such as `-hls_fmp4_init_filename`,
+/// which resolve relative to their associated positional output directory) and lexically
+/// normalized (collapsing `.` and `..`) so cross-app path confinement checks cannot be bypassed
+/// via traversal segments such as `/var/cache/silo/../jellyfin/...`.
+///
+/// Pipe/stdio (`-`, `pipe:*`, `fd:*`), `data:` URIs, and `-f null` discard targets are omitted.
+/// Returned paths are deduplicated while preserving discovery order.
+pub fn extract_referenced_paths<S: AsRef<str>>(args: &[S], cwd: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut prev_format: Option<&str> = None;
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+
+    let push_specs = |paths: &mut Vec<String>, specs: Vec<String>| {
+        for spec in specs {
+            if !spec.is_empty() {
+                push_unique(paths, resolve_and_normalize_referenced_path(&spec, cwd));
+            }
+        }
+    };
+
+    while i < args.len() {
+        let arg = args[i].as_ref();
+        if after_double_dash {
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        let next = args.get(i + 1).map(AsRef::as_ref);
+        if arg == "-f" {
+            if let Some(val) = next {
+                prev_format = Some(val);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-i" {
+            if let Some(val) = next {
+                let mut specs = Vec::new();
+                if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("lavfi")) {
+                    extract_filtergraph_referenced_specs(val, &mut specs);
+                } else {
+                    unwrap_filesystem_specs(val, 0, &mut specs);
+                }
+                push_specs(&mut paths, specs);
+                prev_format = None;
+                i += 2;
+                continue;
+            }
+            prev_format = None;
+            i += 1;
+            continue;
+        }
+        if is_any_filter_flag(arg) {
+            if let Some(val) = next {
+                let mut specs = Vec::new();
+                extract_filtergraph_referenced_specs(val, &mut specs);
+                push_specs(&mut paths, specs);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if is_file_input_option_flag(arg) {
+            if let Some(val) = next {
+                let mut specs = Vec::new();
+                unwrap_filesystem_specs(val, 0, &mut specs);
+                push_specs(&mut paths, specs);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if option_takes_value(arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    for entry in extract_output_paths_classified(args) {
+        let mut unwrapped = Vec::new();
+        unwrap_filesystem_specs(&entry.path, 0, &mut unwrapped);
+        if unwrapped.is_empty() {
+            continue;
+        }
+        for spec in unwrapped {
+            if entry.kind == OutputPathKind::RelativeToOutputDir && !spec.starts_with('/') {
+                let synthetic = ClassifiedOutput {
+                    path: spec,
+                    kind: entry.kind,
+                    associated_output: entry.associated_output.clone(),
+                };
+                match resolve_classified_output(&synthetic, cwd) {
+                    Ok(resolved) => {
+                        push_unique(&mut paths, normalize_lexical_absolute_path(&resolved));
+                    }
+                    Err(raw) => {
+                        push_unique(&mut paths, raw);
+                    }
+                }
+            } else {
+                push_unique(
+                    &mut paths,
+                    resolve_and_normalize_referenced_path(&spec, cwd),
+                );
+            }
+        }
+    }
+
+    paths
 }
 
 /// Returns `true` when `args` represents a local-only pipe or stream-copy job that should not be
@@ -1707,15 +2412,23 @@ fn is_url_option_flag(flag: &str) -> bool {
     matches!(
         flag,
         "-progress"
+            | "-passlogfile"
             | "-sdp_file"
+            | "-vstats_file"
             | "-hls_segment_filename"
             | "-hls_fmp4_init_filename"
+            | "-master_pl_name"
+            | "-hls_key_info_file"
+            | "-hls_enc_key_file"
+            | "-hls_subtitle_path"
             | "-segment_list"
             | "-filter_complex_script"
             | "-filter_script"
+            | "-attach"
             | "-dump_attachment"
     ) || flag.starts_with("-filter_script:")
         || flag.starts_with("-dump_attachment:")
+        || flag.starts_with("-passlogfile:")
 }
 
 /// Returns `true` when a `-protocol_whitelist` value contains only allowed local-only protocols.
@@ -9047,5 +9760,449 @@ mod tests {
         ];
         assert!(has_network_input(&dump_attachment_ssrf));
         assert!(validate_worker_args(&dump_attachment_ssrf).is_err());
+    }
+
+    #[test]
+    fn jellyfin_fmp4_hls_relative_init_resolves_against_playlist_dir_not_cwd() {
+        let jf_roots = ["/var/cache/jellyfin"];
+
+        // Real Jellyfin fMP4 HLS transcode: cwd is '/' or '/var/lib/jellyfin' (outside cache root),
+        // -hls_fmp4_init_filename is relative, playlist & segments are absolute under /var/cache/jellyfin/transcodes.
+        let jellyfin_fmp4_hls = [
+            "-analyzeduration",
+            "200M",
+            "-probesize",
+            "1G",
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128,driver=iHD",
+            "-filter_hw_device",
+            "va",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-i",
+            "file:/srv/media/movies/4k_hdr.mkv",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-codec:v:0",
+            "h264_vaapi",
+            "-codec:a:0",
+            "aac",
+            "-f",
+            "hls",
+            "-hls_time",
+            "6",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "ea514d9f1234-1.mp4",
+            "-hls_segment_filename",
+            "/var/cache/jellyfin/transcodes/ea514d9f1234%d.mp4",
+            "-y",
+            "/var/cache/jellyfin/transcodes/ea514d9f1234.m3u8",
+        ];
+
+        assert_eq!(
+            first_output_path_outside_roots(&jellyfin_fmp4_hls, "/", &jf_roots),
+            None
+        );
+        assert_eq!(
+            first_output_path_outside_roots(&jellyfin_fmp4_hls, "/var/lib/jellyfin", &jf_roots),
+            None
+        );
+        assert_eq!(
+            dispatcher_force_local_reason(&jellyfin_fmp4_hls, "/", &jf_roots),
+            None
+        );
+        assert_eq!(first_cwd_relative_output_path(&jellyfin_fmp4_hls), None);
+
+        // Traversal via ../ in -hls_fmp4_init_filename must fail closed.
+        let escaped_init = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-f",
+            "hls",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "../escape.mp4",
+            "/var/cache/jellyfin/transcodes/ea514d.m3u8",
+        ];
+        assert!(first_output_path_outside_roots(&escaped_init, "/", &jf_roots).is_some());
+        assert_eq!(
+            first_cwd_relative_output_path(&escaped_init).as_deref(),
+            Some("../escape.mp4")
+        );
+
+        // FFmpeg resolves relative -hls_segment_filename against cwd (NOT the playlist dir),
+        // so relative -hls_segment_filename with cwd="/" must fail both checks.
+        let rel_segment = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-f",
+            "hls",
+            "-hls_segment_filename",
+            "seg%03d.ts",
+            "/var/cache/jellyfin/transcodes/out.m3u8",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&rel_segment, "/", &jf_roots).as_deref(),
+            Some("/seg%03d.ts")
+        );
+        assert_eq!(
+            first_cwd_relative_output_path(&rel_segment).as_deref(),
+            Some("seg%03d.ts")
+        );
+
+        // Relative -hls_fmp4_init_filename with a relative playlist depends on cwd -> rejected when cwd is '/'.
+        let rel_playlist = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-f",
+            "hls",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
+            "stream.m3u8",
+        ];
+        assert!(first_output_path_outside_roots(&rel_playlist, "/", &jf_roots).is_some());
+        assert!(first_cwd_relative_output_path(&rel_playlist).is_some());
+
+        // Multi-output argv: -hls_fmp4_init_filename binds to its following positional output, not a later one.
+        let multi_out = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-f",
+            "hls",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
+            "/tmp/outside/stream.m3u8",
+            "/var/cache/jellyfin/transcodes/second.mp4",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&multi_out, "/", &jf_roots).as_deref(),
+            Some("/tmp/outside/init.mp4")
+        );
+    }
+
+    #[test]
+    fn output_confinement_blocks_progress_passlogfile_tee_file_localhost_and_wrappers() {
+        let silo_roots = ["/var/cache/silo"];
+        let silo_cwd = "/var/cache/silo/transcode";
+
+        // 1. -progress targeting another app's cache is blocked; -progress pipe:1 stays allowed.
+        let progress_bypass = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-progress",
+            "/var/cache/jellyfin/pwn.txt",
+            "/var/cache/silo/transcode/ok.mp4",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&progress_bypass, silo_cwd, &silo_roots).as_deref(),
+            Some("/var/cache/jellyfin/pwn.txt")
+        );
+        let progress_pipe = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-progress",
+            "pipe:1",
+            "/var/cache/silo/transcode/ok.mp4",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&progress_pipe, silo_cwd, &silo_roots),
+            None
+        );
+
+        // 2. -passlogfile and -passlogfile:v targeting another app are blocked.
+        let passlogfile = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-passlogfile",
+            "/var/cache/jellyfin/pwn",
+            "/var/cache/silo/transcode/ok.mp4",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&passlogfile, silo_cwd, &silo_roots).as_deref(),
+            Some("/var/cache/jellyfin/pwn")
+        );
+        let passlogfile_stream = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-passlogfile:v",
+            "/var/cache/jellyfin/pwn_v",
+            "/var/cache/silo/transcode/ok.mp4",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&passlogfile_stream, silo_cwd, &silo_roots).as_deref(),
+            Some("/var/cache/jellyfin/pwn_v")
+        );
+
+        // 3. -report and -vstats write into cwd -> blocked when cwd is outside roots or clamped.
+        let report_flag = [
+            "-report",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "/var/cache/silo/transcode/ok.mp4",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&report_flag, "/var/lib/silo", &silo_roots).as_deref(),
+            Some("/var/lib/silo/ffmpeg-report.log")
+        );
+        assert_eq!(
+            first_cwd_relative_output_path(&report_flag).as_deref(),
+            Some("ffmpeg-report.log")
+        );
+
+        let vstats_flag = [
+            "-vstats",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "/var/cache/silo/transcode/ok.mp4",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&vstats_flag, "/var/lib/silo", &silo_roots).as_deref(),
+            Some("/var/lib/silo/vstats.log")
+        );
+        assert_eq!(
+            first_cwd_relative_output_path(&vstats_flag).as_deref(),
+            Some("vstats.log")
+        );
+
+        // 4. -f tee slaves (single, multi-slave, file-writing slave option, malformed bracket).
+        let tee_single = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-f",
+            "tee",
+            "[f=mpegts]/var/cache/jellyfin/pwn.ts",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&tee_single, silo_cwd, &silo_roots).as_deref(),
+            Some("/var/cache/jellyfin/pwn.ts")
+        );
+
+        let tee_multi = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-f",
+            "tee",
+            "[f=mpegts]/var/cache/silo/transcode/ok.ts|[f=mpegts]/var/cache/jellyfin/pwn.ts",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&tee_multi, silo_cwd, &silo_roots).as_deref(),
+            Some("/var/cache/jellyfin/pwn.ts")
+        );
+
+        let tee_nested_opt = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-f",
+            "tee",
+            "[f=hls:hls_segment_filename=/var/cache/jellyfin/pwn%d.ts]/var/cache/silo/transcode/ok.m3u8",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&tee_nested_opt, silo_cwd, &silo_roots).as_deref(),
+            Some("/var/cache/jellyfin/pwn%d.ts")
+        );
+
+        let tee_malformed = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-f",
+            "tee",
+            "[f=mpegts/var/cache/jellyfin/pwn.ts",
+        ];
+        assert!(first_output_path_outside_roots(&tee_malformed, silo_cwd, &silo_roots).is_some());
+
+        // 5. file://localhost/ (case-insensitive) and remote file://host/
+        let file_localhost_outside = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "file://localhost/var/cache/jellyfin/pwn.ts",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&file_localhost_outside, silo_cwd, &silo_roots)
+                .as_deref(),
+            Some("/var/cache/jellyfin/pwn.ts")
+        );
+        let file_localhost_upper = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "FILE://LOCALHOST/var/cache/jellyfin/pwn.ts",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&file_localhost_upper, silo_cwd, &silo_roots)
+                .as_deref(),
+            Some("/var/cache/jellyfin/pwn.ts")
+        );
+        let file_localhost_inside = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "file://localhost/var/cache/silo/transcode/ok.ts",
+        ];
+        assert_eq!(
+            first_output_path_outside_roots(&file_localhost_inside, silo_cwd, &silo_roots),
+            None
+        );
+        let file_other_host = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "file://otherhost/var/cache/silo/transcode/ok.ts",
+        ];
+        assert!(first_output_path_outside_roots(&file_other_host, silo_cwd, &silo_roots).is_some());
+
+        // 6. Wrapper & unknown protocol outputs fail closed even when cwd is inside allowed roots.
+        for wrapped in [
+            "cache:/var/cache/jellyfin/pwn.ts",
+            "async:/var/cache/jellyfin/pwn.ts",
+            "crypto:/var/cache/jellyfin/pwn.ts",
+            "subfile:/var/cache/jellyfin/pwn.ts",
+            "subfile,,start,0,end,1024,,:/var/cache/jellyfin/pwn.ts",
+            "concat:/var/cache/silo/transcode/a.ts|/var/cache/jellyfin/pwn.ts",
+            "crypto+file:/var/cache/jellyfin/pwn.ts",
+            "unknownproto:/var/cache/silo/transcode/a.ts",
+        ] {
+            let args = ["-i", "/srv/media/movie.mkv", "-c:v", "libx264", wrapped];
+            assert!(
+                first_output_path_outside_roots(&args, silo_cwd, &silo_roots).is_some(),
+                "wrapped output {wrapped} must fail closed"
+            );
+            assert!(
+                first_cwd_relative_output_path(&args).is_some(),
+                "wrapped output {wrapped} must be rejected when cwd is clamped"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_referenced_paths_covers_inputs_filters_options_outputs_and_traversal() {
+        let args = [
+            "-i",
+            "cache:file://localhost/var/cache/silo/../jellyfin/transcodes/seg.ts",
+            "-i",
+            "concat:/srv/media/a.mkv|subfile,,start,0,,:/var/lib/jellyfin/config/system.xml",
+            "-i",
+            "../jellyfin/af-tmp/rel.mkv",
+            "-filter_complex_script",
+            "/var/lib/jellyfin/script.txt",
+            "-attach",
+            "/etc/silo/silo.env",
+            "-vf",
+            "drawtext=textfile='/var/lib/jellyfin/secret.txt':fontfile=/var/cache/jellyfin/font.ttf,subtitles=filename='/var/cache/jellyfin/sub.ass':fontsdir='/var/cache/jellyfin/fonts',movie=/var/cache/jellyfin/overlay.mp4",
+            "-progress",
+            "/var/cache/jellyfin/prog.txt",
+            "-passlogfile",
+            "/var/cache/jellyfin/pass",
+            "-f",
+            "hls",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
+            "/var/cache/silo/transcode/s1/stream.m3u8",
+        ];
+
+        let resolved = extract_referenced_paths(&args, "/var/cache/silo");
+        for expected in [
+            "/var/cache/jellyfin/transcodes/seg.ts",
+            "/srv/media/a.mkv",
+            "/var/lib/jellyfin/config/system.xml",
+            "/var/cache/jellyfin/af-tmp/rel.mkv",
+            "/var/lib/jellyfin/script.txt",
+            "/etc/silo/silo.env",
+            "/var/lib/jellyfin/secret.txt",
+            "/var/cache/jellyfin/font.ttf",
+            "/var/cache/jellyfin/sub.ass",
+            "/var/cache/jellyfin/fonts",
+            "/var/cache/jellyfin/overlay.mp4",
+            "/var/cache/jellyfin/prog.txt",
+            "/var/cache/jellyfin/pass",
+            "/var/cache/silo/transcode/s1/init.mp4",
+            "/var/cache/silo/transcode/s1/stream.m3u8",
+        ] {
+            assert!(
+                resolved.iter().any(|p| p == expected),
+                "expected '{expected}' in {resolved:?}"
+            );
+        }
+
+        // extract_all_referenced_paths (no cwd) still normalizes absolute paths and returns relative as-is.
+        let no_cwd = extract_all_referenced_paths(&args);
+        assert!(no_cwd
+            .iter()
+            .any(|p| p == "/var/cache/jellyfin/transcodes/seg.ts"));
+        assert!(no_cwd.iter().any(|p| p == "../jellyfin/af-tmp/rel.mkv"));
+        assert!(no_cwd
+            .iter()
+            .any(|p| p == "/var/cache/silo/transcode/s1/init.mp4"));
+
+        // -f lavfi -i movie=... extracts the embedded file path, while -f lavfi -i color=... emits none.
+        let lavfi_movie = [
+            "-f",
+            "lavfi",
+            "-i",
+            "movie=/var/lib/jellyfin/config/system.xml",
+            "-f",
+            "null",
+            "-",
+        ];
+        assert_eq!(
+            extract_referenced_paths(&lavfi_movie, "/var/cache/silo"),
+            vec!["/var/lib/jellyfin/config/system.xml".to_string()]
+        );
+
+        let lavfi_color = [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ];
+        assert!(extract_referenced_paths(&lavfi_color, "/var/cache/silo").is_empty());
     }
 }

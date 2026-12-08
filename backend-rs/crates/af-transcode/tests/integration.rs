@@ -329,7 +329,13 @@ exit 42
     let fake_clone = fake_ffmpeg.clone();
     let output = tokio::task::spawn_blocking(move || {
         let mut child = StdCommand::new(&shim_clone)
-            .args(["-i", "/srv/media/in.mkv", "-c:v", "libx264", "out.m3u8"])
+            .args([
+                "-i",
+                "/srv/media/in.mkv",
+                "-c:v",
+                "libx264",
+                "/var/cache/jellyfin/transcodes/out.m3u8",
+            ])
             .env(ENV_REAL_FFMPEG, &fake_clone)
             .env(ENV_DISPATCHER_SOCKET, &sock_clone)
             .env("TMPDIR", &tmp_val)
@@ -359,7 +365,7 @@ exit 42
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stdout.contains(&format!(
-        "OUT_ARGS:-protocol_whitelist {WORKER_LOCAL_PROTOCOL_WHITELIST} -i /srv/media/in.mkv -c:v libx264 out.m3u8"
+        "OUT_ARGS:-protocol_whitelist {WORKER_LOCAL_PROTOCOL_WHITELIST} -i /srv/media/in.mkv -c:v libx264 /var/cache/jellyfin/transcodes/out.m3u8"
     )));
     assert!(stdout.contains(&format!("OUT_TMPDIR:{}", dir.path().display())));
     assert!(stdout.contains("OUT_LDPRELOAD:unset"));
@@ -402,7 +408,13 @@ done
         let sock_c = worker_sock.clone();
         let (code, output) = tokio::task::spawn_blocking(move || {
             let mut child = StdCommand::new(&shim_c)
-                .args(["-i", "/srv/media/sig.mkv", "-c:v", "libx264", "out.m3u8"])
+                .args([
+                    "-i",
+                    "/srv/media/sig.mkv",
+                    "-c:v",
+                    "libx264",
+                    "/var/cache/jellyfin/transcodes/out.m3u8",
+                ])
                 .env(ENV_REAL_FFMPEG, &fake_c)
                 .env(ENV_DISPATCHER_SOCKET, &sock_c)
                 .env_remove(ENV_SHIM_RECURSION_GUARD)
@@ -1170,7 +1182,7 @@ async fn worker_injects_local_whitelist_per_input_and_clamps_untrusted_and_symli
             "file:///media/sub.srt".into(),
             "-c:v".into(),
             "libx264".into(),
-            "out.m3u8".into(),
+            "/var/cache/jellyfin/transcodes/out.m3u8".into(),
         ],
         "/".to_string(),
     )
@@ -1190,13 +1202,17 @@ async fn worker_injects_local_whitelist_per_input_and_clamps_untrusted_and_symli
             "ARG:file:///media/sub.srt",
             "ARG:-c:v",
             "ARG:libx264",
-            "ARG:out.m3u8",
+            "ARG:/var/cache/jellyfin/transcodes/out.m3u8",
         ]
     );
 
     // 2. Symlink escape (`dir/escape-to-etc -> /etc`) is canonicalized and clamped to worker safe directory.
     let out_sym = run_job(
-        vec!["-i".into(), "/srv/media/a.mkv".into(), "out.m3u8".into()],
+        vec![
+            "-i".into(),
+            "/srv/media/a.mkv".into(),
+            "/var/cache/jellyfin/transcodes/out.m3u8".into(),
+        ],
         escape_symlink.to_string_lossy().into_owned(),
     )
     .await;
@@ -2005,6 +2021,124 @@ exit 0
             fs::read_to_string(silo_session_dir.join("init.mp4")).unwrap(),
             "fmp4-init-box"
         );
+    }
+
+    // 3. S-04 regression: when requested cwd is clamped to safe_dir (/run/aetherflow-transcode-worker),
+    //    jobs with cwd-relative outputs (positional worker.sock, relative -hls_segment_filename,
+    //    or -report) MUST be rejected with InvalidRequest before spawning ffmpeg.
+    for (label, args) in [
+        (
+            "relative positional worker.sock + relative hls_segment_filename",
+            vec![
+                "-i".into(),
+                "/srv/media/movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "-f".into(),
+                "hls".into(),
+                "-hls_flags".into(),
+                "temp_file".into(),
+                "-hls_segment_filename".into(),
+                "seg%d.ts".into(),
+                "worker.sock".into(),
+            ],
+        ),
+        (
+            "relative -hls_segment_filename with absolute playlist",
+            vec![
+                "-i".into(),
+                "/srv/media/movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "-f".into(),
+                "hls".into(),
+                "-hls_segment_filename".into(),
+                "seg%d.ts".into(),
+                format!("{}/stream.m3u8", silo_session_dir.display()),
+            ],
+        ),
+        (
+            "implicit cwd log via -report",
+            vec![
+                "-report".into(),
+                "-i".into(),
+                "/srv/media/movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                format!("{}/out.mp4", silo_session_dir.display()),
+            ],
+        ),
+    ] {
+        let mut s = UnixStream::connect(&worker_sock).await.unwrap();
+        write_frame(
+            &mut s,
+            &Frame::Start(StartRequest {
+                args,
+                cwd: silo_cache_root
+                    .join("transcode/nonexistent-session")
+                    .to_string_lossy()
+                    .into_owned(),
+                env_subset: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        match read_frame(&mut s).await.unwrap().expect("error frame") {
+            Frame::Error { kind, message } => {
+                assert_eq!(kind, ErrorKind::InvalidRequest, "case: {label}");
+                assert!(
+                    message.contains("clamped"),
+                    "expected clamped cwd error for {label}, got: {message}"
+                );
+            }
+            other => panic!("expected InvalidRequest error for {label}, got: {other:?}"),
+        }
+    }
+    assert!(
+        !safe_dir.join("init.mp4").exists(),
+        "rejected clamped-cwd job must never execute ffmpeg inside safe_dir"
+    );
+
+    // 4. L-02 + S-04 interaction: Jellyfin fMP4 HLS with clamped cwd (e.g. /var/lib/jellyfin),
+    //    relative -hls_fmp4_init_filename, and absolute playlist/segments MUST still succeed
+    //    because FFmpeg resolves -hls_fmp4_init_filename relative to the playlist directory, not cwd.
+    {
+        let mut s = UnixStream::connect(&worker_sock).await.unwrap();
+        write_frame(
+            &mut s,
+            &Frame::Start(StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/movie.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-f".into(),
+                    "hls".into(),
+                    "-hls_segment_type".into(),
+                    "fmp4".into(),
+                    "-hls_fmp4_init_filename".into(),
+                    "ea514d-1.mp4".into(),
+                    "-hls_segment_filename".into(),
+                    format!("{}/ea514d%d.mp4", silo_session_dir.display()),
+                    format!("{}/ea514d.m3u8", silo_session_dir.display()),
+                ],
+                cwd: "/nonexistent-jellyfin-var-lib-dir".into(),
+                env_subset: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_frame(&mut s).await.unwrap(), Some(Frame::Started));
+        loop {
+            match read_frame(&mut s).await.unwrap().expect("frame") {
+                Frame::Exit(code) => {
+                    assert_eq!(code, 0);
+                    break;
+                }
+                Frame::Stdout(_) | Frame::Stderr(_) => {}
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
     }
 
     let _ = shutdown_tx.send(());

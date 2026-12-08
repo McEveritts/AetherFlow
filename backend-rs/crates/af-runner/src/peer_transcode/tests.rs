@@ -2892,8 +2892,8 @@ async fn unix_socket_roundtrip_multi_app_helpers_and_mixed_exports() {
                 .changed
         );
 
-        // export_app_transcode_dirs with mixed uid/gid renders per-entry anonuid/anongid lines
-        let mixed = crate::export_app_transcode_dirs(
+        // Exporting an uninstalled app's directory (Silo) is rejected by the S-01 allowlist
+        let uninstalled_export_err = crate::export_app_transcode_dirs(
             "media-ma",
             "10.231.0.2",
             vec![
@@ -2910,18 +2910,33 @@ async fn unix_socket_roundtrip_multi_app_helpers_and_mixed_exports() {
             ],
         )
         .await
-        .expect("mixed uid/gid export should succeed");
-        assert!(mixed.changed);
+        .unwrap_err();
+        assert!(uninstalled_export_err.is_invalid_input());
+        assert_eq!(
+            uninstalled_export_err.http_status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Exporting installed Jellyfin's directory with matching service account succeeds over Unix socket
+        let jf_export = crate::export_app_transcode_dirs(
+            "media-ma",
+            "10.231.0.2",
+            vec![TranscodeExportEntry {
+                path: DEFAULT_JELLYFIN_TRANSCODE_DIR.to_string(),
+                uid: 108,
+                gid: 114,
+            }],
+        )
+        .await
+        .expect("installed jellyfin export should succeed");
+        assert!(jf_export.changed);
         let export_text = fs::read_to_string(
             fx.root
                 .join("etc/exports.d/aetherflow-peer-media-ma-transcode.exports"),
         )
-        .expect("read mixed export file");
+        .expect("read export file");
         assert!(export_text.contains(
             "/var/cache/jellyfin/transcodes 10.231.0.2(rw,all_squash,anonuid=108,anongid=114,secure,no_subtree_check)\n"
-        ));
-        assert!(export_text.contains(
-            "/var/cache/silo/transcode 10.231.0.2(rw,all_squash,anonuid=109,anongid=115,secure,no_subtree_check)\n"
         ));
 
         // NotSupported HTTP roundtrip contract stays preserved
@@ -3391,7 +3406,11 @@ async fn export_app_transcode_dirs_renders_per_entry_squash_and_prunes_same_iden
     st_devs.insert("/var/cache/silo/transcode".to_string(), 10);
     st_devs.insert("/var/cache/silo/af-tmp".to_string(), 10);
 
-    let mgr = fx.manager().with_st_dev_overrides(st_devs);
+    let mut cfg = fx.config();
+    cfg.silo_identity_override = Some((FIXTURE_SILO_UID, FIXTURE_SILO_GID));
+    let mgr = PeerTranscodeManager::new(cfg, fx.runner.clone())
+        .unwrap()
+        .with_st_dev_overrides(st_devs);
     let rep = mgr
         .export_app_transcode_dirs(
             "dual-1",
@@ -3625,13 +3644,9 @@ async fn mount_and_remove_multi_app_roots_parent_creation_0755_and_traverse_ox_m
 #[tokio::test]
 async fn cleanup_parity_file_scoped_to_enabled_apps_only() {
     let fx = TranscodeFixture::new();
-    let mut cfg = fx.config();
-    cfg.silo_identity_override = Some((FIXTURE_SILO_UID, FIXTURE_SILO_GID));
-    let mgr = PeerTranscodeManager::new(cfg, fx.runner.clone()).unwrap();
-    mgr.install_shim().await.unwrap();
-
     let jf_tc = fx.create_dir("/var/cache/jellyfin/transcodes");
     let silo_custom_tc = fx.create_dir("/srv/silo-custom-tc");
+    let unrelated = fx.create_dir("/srv/unrelated");
     let silo_etc = fx.create_dir("/etc/silo");
     fs::write(
         silo_etc.join("silo.env"),
@@ -3642,20 +3657,51 @@ async fn cleanup_parity_file_scoped_to_enabled_apps_only() {
     let parity_name = ".af-parity-0123456789abcdef0123456789abcdef.ts";
     fs::write(jf_tc.join(parity_name), b"jf-bytes").unwrap();
     fs::write(silo_custom_tc.join(parity_name), b"silo-bytes").unwrap();
+    fs::write(unrelated.join(parity_name), b"bad-bytes").unwrap();
 
-    // Neither app enabled -> both rejected.
-    assert!(mgr
-        .cleanup_parity_file("/var/cache/jellyfin/transcodes", parity_name)
-        .await
-        .unwrap_err()
-        .is_invalid_input());
-    assert!(mgr
+    // 1. Pre-enable with ONLY Jellyfin installed: Jellyfin accepted (mirroring build_app_export_entries),
+    //    uninstalled Silo and unrelated dirs rejected.
+    let jf_only_mgr = fx.manager();
+    assert!(jf_only_mgr
         .cleanup_parity_file("/srv/silo-custom-tc", parity_name)
         .await
         .unwrap_err()
         .is_invalid_input());
+    assert!(jf_only_mgr
+        .cleanup_parity_file("/srv/unrelated", parity_name)
+        .await
+        .unwrap_err()
+        .is_invalid_input());
+    let pre_enable_jf = jf_only_mgr
+        .cleanup_parity_file("/var/cache/jellyfin/transcodes", parity_name)
+        .await
+        .unwrap();
+    assert!(pre_enable_jf.removed);
+    assert_eq!(pre_enable_jf.size_bytes, 8);
 
-    // Enable ONLY Silo -> Silo custom dir allowed, Jellyfin still rejected!
+    // Re-create Jellyfin parity file and install both Jellyfin + Silo.
+    fs::write(jf_tc.join(parity_name), b"jf-bytes").unwrap();
+    let mut cfg = fx.config();
+    cfg.silo_identity_override = Some((FIXTURE_SILO_UID, FIXTURE_SILO_GID));
+    let mgr = PeerTranscodeManager::new(cfg, fx.runner.clone()).unwrap();
+    mgr.install_shim().await.unwrap();
+
+    // 2. Neither app enabled, both installed -> both accepted for pre-enable parity tests,
+    //    unrelated still rejected.
+    assert!(mgr
+        .cleanup_parity_file("/srv/unrelated", parity_name)
+        .await
+        .unwrap_err()
+        .is_invalid_input());
+    let pre_enable_silo = mgr
+        .cleanup_parity_file("/srv/silo-custom-tc", parity_name)
+        .await
+        .unwrap();
+    assert!(pre_enable_silo.removed);
+    assert_eq!(pre_enable_silo.size_bytes, 10);
+    fs::write(silo_custom_tc.join(parity_name), b"silo-bytes").unwrap();
+
+    // 3. Enable ONLY Silo -> Silo custom dir allowed, Jellyfin now rejected!
     fx.runner.set_silo_pid(Some(FIXTURE_SILO_PID));
     fx.set_silo_process(&["SILO_FFMPEG_PATH=/usr/lib/aetherflow/transcode/ffmpeg"]);
     mgr.enable_app(TranscodeAppId::Silo).await.unwrap();
@@ -3672,7 +3718,7 @@ async fn cleanup_parity_file_scoped_to_enabled_apps_only() {
     assert!(silo_rep.removed);
     assert_eq!(silo_rep.size_bytes, 10);
 
-    // Enable Jellyfin too -> Jellyfin now allowed as well!
+    // 4. Enable Jellyfin too -> Jellyfin now allowed as well!
     mgr.enable_app(TranscodeAppId::Jellyfin).await.unwrap();
     let jf_rep = mgr
         .cleanup_parity_file("/var/cache/jellyfin/transcodes", parity_name)
@@ -3680,4 +3726,529 @@ async fn cleanup_parity_file_scoped_to_enabled_apps_only() {
         .unwrap();
     assert!(jf_rep.removed);
     assert_eq!(jf_rep.size_bytes, 8);
+}
+
+#[tokio::test]
+async fn validate_marker_dir_allows_aetherflow_owned_ancestor_while_requiring_expected_leaf_owner()
+{
+    let fx = TranscodeFixture::new();
+    let my_uid = unsafe { libc::geteuid() };
+    let my_gid = unsafe { libc::getegid() };
+
+    let af_data = fx.create_dir("/var/lib/aetherflow");
+    fs::set_permissions(&af_data, fs::Permissions::from_mode(0o750)).unwrap();
+
+    // Simulate production ownership split between leaf (owned by expected_uid = my_uid) and
+    // ancestor directories ('/' owned by uid 0 = simulated aetherflow_uid):
+    // Before L-01 fix, validate_marker_dir called dir.verify_owners(&[my_uid]), failing on
+    // root-owned ancestors before reaching the [expected_uid, aetherflow_uid] ancestor check.
+    let mut cfg_ok = fx.config();
+    cfg_ok.expected_uid = Some(my_uid);
+    cfg_ok.aetherflow_identity_override = Some((0, 0));
+    let mgr_ok = PeerTranscodeManager::new(cfg_ok, fx.runner.clone()).unwrap();
+
+    // Creating and reopening the marker dir both succeed with mixed [expected_uid, aetherflow_uid] ancestors.
+    let created = mgr_ok.ensure_marker_dir();
+    assert!(
+        created.is_ok(),
+        "ensure_marker_dir should allow aetherflow-owned ancestor: {:?}",
+        created.err()
+    );
+    let marker_dir_path = fx.root.join("var/lib/aetherflow/peer-transcode");
+    assert!(marker_dir_path.is_dir());
+    let reopened = mgr_ok.open_existing_marker_dir();
+    assert!(
+        reopened.as_ref().is_ok_and(Option::is_some),
+        "open_existing_marker_dir should allow aetherflow-owned ancestor: {:?}",
+        reopened.err()
+    );
+
+    // Untrusted ancestor owner (0 not in [my_uid, my_uid + 1]) is still rejected!
+    let mut cfg_bad_anc = fx.config();
+    cfg_bad_anc.expected_uid = Some(my_uid);
+    cfg_bad_anc.aetherflow_identity_override = Some((my_uid.saturating_add(1), my_gid));
+    let mgr_bad_anc = PeerTranscodeManager::new(cfg_bad_anc, fx.runner.clone()).unwrap();
+    if my_uid != 0 {
+        let err = mgr_bad_anc
+            .open_existing_marker_dir()
+            .err()
+            .expect("expected error for untrusted ancestor owner");
+        assert!(
+            err.to_string().contains("unexpected ancestor owner"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // Leaf owned by aetherflow (my_uid) instead of expected_uid (0) is rejected!
+    let mut cfg_bad_leaf = fx.config();
+    cfg_bad_leaf.expected_uid = Some(0);
+    cfg_bad_leaf.aetherflow_identity_override = Some((my_uid, my_gid));
+    let mgr_bad_leaf = PeerTranscodeManager::new(cfg_bad_leaf, fx.runner.clone()).unwrap();
+    if my_uid != 0 {
+        let err = mgr_bad_leaf
+            .open_existing_marker_dir()
+            .err()
+            .expect("expected error for leaf owned by aetherflow instead of expected_uid");
+        assert!(
+            err.to_string().contains("expected uid 0"),
+            "unexpected error: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restart_required_and_idle_restart_trigger_when_app_lacks_af_transcode_group() {
+    let fx = TranscodeFixture::new();
+    let mut cfg = fx.config();
+    cfg.silo_identity_override = Some((FIXTURE_SILO_UID, FIXTURE_SILO_GID));
+    let mgr = PeerTranscodeManager::new(cfg, fx.runner.clone()).unwrap();
+    mgr.install_shim().await.unwrap();
+
+    // 1. Jellyfin already running with shim path, but missing af-transcode in /proc/<pid>/status Groups:.
+    mgr.enable_app(TranscodeAppId::Jellyfin).await.unwrap();
+    let jf_proc = fx.root.join("proc").join(FIXTURE_JELLYFIN_PID.to_string());
+    fs::write(
+        jf_proc.join("status"),
+        "Name:\tjellyfin\nGid:\t114\t114\t114\t114\nGroups:\t44 109 114 \n",
+    )
+    .unwrap();
+
+    let jf_inspected = mgr
+        .inspect_app_paths(TranscodeAppId::Jellyfin)
+        .await
+        .unwrap();
+    assert!(jf_inspected.restart_required);
+    let jf_legacy = mgr.inspect_jellyfin_paths().await.unwrap();
+    assert!(jf_legacy.jellyfin_restart_required);
+
+    let ok = || {
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    };
+    let jf_pid_ok = || {
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: format!("{FIXTURE_JELLYFIN_PID}\n"),
+            stderr: String::new(),
+        })
+    };
+    let jf_proc_restart = jf_proc.clone();
+    fx.runner.clear_calls();
+    fx.runner.push_rule(move |_, _| jf_pid_ok()); // app_main_pid
+    fx.runner.push_rule(move |_, _| jf_pid_ok()); // app_running_ffmpeg
+    fx.runner.push_rule(move |_, _| ok()); // setpriv
+    fx.runner.push_rule(move |_, _| ok()); // daemon-reload
+    fx.runner.push_rule(move |_, _| {
+        fs::write(
+            jf_proc_restart.join("status"),
+            format!(
+                "Name:\tjellyfin\nGid:\t114\t114\t114\t114\nGroups:\t44 109 114 {FIXTURE_TRANSCODE_GID} \n"
+            ),
+        )
+        .unwrap();
+        ok()
+    }); // restart jellyfin.service
+    fx.runner.push_rule(move |_, _| jf_pid_ok()); // verify_app_uses_shim
+
+    let jf_restarted = mgr
+        .restart_app_if_idle(TranscodeAppId::Jellyfin)
+        .await
+        .unwrap();
+    assert!(jf_restarted.changed);
+    assert!(
+        !mgr.inspect_app_paths(TranscodeAppId::Jellyfin)
+            .await
+            .unwrap()
+            .restart_required
+    );
+    assert!(
+        !mgr.inspect_jellyfin_paths()
+            .await
+            .unwrap()
+            .jellyfin_restart_required
+    );
+    assert!(
+        !mgr.restart_app_if_idle(TranscodeAppId::Jellyfin)
+            .await
+            .unwrap()
+            .changed
+    );
+
+    // 2. Silo already running with shim path, but empty Groups: missing af-transcode.
+    fx.runner.set_silo_pid(Some(FIXTURE_SILO_PID));
+    fx.set_silo_process(&["SILO_FFMPEG_PATH=/usr/lib/aetherflow/transcode/ffmpeg"]);
+    mgr.enable_app(TranscodeAppId::Silo).await.unwrap();
+    let silo_proc = fx.root.join("proc").join(FIXTURE_SILO_PID.to_string());
+    fs::write(
+        silo_proc.join("status"),
+        "Name:\tsilo\nGid:\t115\t115\t115\t115\nGroups:\t\n",
+    )
+    .unwrap();
+
+    let silo_inspected = mgr.inspect_app_paths(TranscodeAppId::Silo).await.unwrap();
+    assert!(silo_inspected.restart_required);
+
+    // Active ffmpeg child in cgroup defers the group-adoption restart cleanly.
+    let cg_dir = fx.create_dir("/sys/fs/cgroup/system.slice/af-silo.service");
+    let child_pid = FIXTURE_SILO_PID + 88;
+    fs::write(
+        cg_dir.join("cgroup.procs"),
+        format!("{FIXTURE_SILO_PID}\n{child_pid}\n"),
+    )
+    .unwrap();
+    let child_proc = fx.root.join("proc").join(child_pid.to_string());
+    fs::create_dir_all(&child_proc).unwrap();
+    fs::write(
+        child_proc.join("stat"),
+        format!("{child_pid} (ffmpeg) S 1 100 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0"),
+    )
+    .unwrap();
+    let deferred = mgr.restart_app_if_idle(TranscodeAppId::Silo).await.unwrap();
+    assert!(!deferred.changed);
+    assert!(deferred.detail.contains("active ffmpeg"));
+
+    // Once idle, restart_app_if_idle restarts af-silo.service to pick up af-transcode group.
+    fs::write(cg_dir.join("cgroup.procs"), format!("{FIXTURE_SILO_PID}\n")).unwrap();
+    let silo_pid_ok = || {
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: format!("{FIXTURE_SILO_PID}\n"),
+            stderr: String::new(),
+        })
+    };
+    let silo_proc_restart = silo_proc.clone();
+    fx.runner.clear_calls();
+    fx.runner.push_rule(move |_, _| silo_pid_ok()); // app_main_pid
+    fx.runner.push_rule(move |_, _| silo_pid_ok()); // app_running_ffmpeg
+    fx.runner.push_rule(move |_, _| ok()); // setpriv
+    fx.runner.push_rule(move |_, _| ok()); // daemon-reload
+    fx.runner.push_rule(move |_, _| {
+        fs::write(
+            silo_proc_restart.join("status"),
+            format!("Name:\tsilo\nGid:\t115\t115\t115\t115\nGroups:\t{FIXTURE_TRANSCODE_GID} \n"),
+        )
+        .unwrap();
+        ok()
+    }); // restart af-silo.service
+    fx.runner.push_rule(move |_, _| silo_pid_ok()); // verify_app_uses_shim
+
+    let silo_restarted = mgr.restart_app_if_idle(TranscodeAppId::Silo).await.unwrap();
+    assert!(silo_restarted.changed);
+    assert!(
+        !mgr.inspect_app_paths(TranscodeAppId::Silo)
+            .await
+            .unwrap()
+            .restart_required
+    );
+    assert!(
+        !mgr.restart_app_if_idle(TranscodeAppId::Silo)
+            .await
+            .unwrap()
+            .changed
+    );
+}
+
+#[tokio::test]
+async fn export_app_transcode_dirs_and_legacy_export_enforce_registered_app_allowlist_and_identity()
+{
+    let fx = TranscodeFixture::new();
+    fx.create_dir("/home/admin");
+    fx.create_dir("/var/lib/silo");
+    fx.create_dir("/var/lib/jellyfin");
+    fx.create_dir("/srv/unrelated");
+    fx.create_dir("/var/cache/jellyfin/transcodes");
+    fx.create_dir("/var/cache/jellyfin/custom-child");
+    fx.create_dir("/var/cache/jellyfin/nested/deep");
+    fx.create_dir("/var/cache/silo/transcode");
+    fx.create_dir("/srv/silo-custom-tc");
+    let silo_etc = fx.create_dir("/etc/silo");
+    fs::write(
+        silo_etc.join("silo.env"),
+        "SILO_TRANSCODE_DIR=/srv/silo-custom-tc\n",
+    )
+    .unwrap();
+
+    // 1. With only Jellyfin installed: Silo paths rejected because Silo account is absent.
+    let jf_only = fx.manager();
+    assert!(jf_only
+        .export_app_transcode_dirs(
+            "link-s1",
+            "10.231.0.2",
+            &[TranscodeExportEntry {
+                path: "/var/cache/silo/transcode".to_string(),
+                uid: FIXTURE_SILO_UID,
+                gid: FIXTURE_SILO_GID,
+            }],
+        )
+        .await
+        .unwrap_err()
+        .is_invalid_input());
+
+    // 2. With both Jellyfin and Silo installed:
+    let mut cfg = fx.config();
+    cfg.silo_identity_override = Some((FIXTURE_SILO_UID, FIXTURE_SILO_GID));
+    let mgr = PeerTranscodeManager::new(cfg, fx.runner.clone()).unwrap();
+
+    // Non-registered paths rejected by both ExportAppTranscodeDirs and legacy ExportTranscodeDirs.
+    for (bad_path, uid, gid) in [
+        ("/home/admin", 1000, 1000),
+        ("/var/lib/silo", FIXTURE_SILO_UID, FIXTURE_SILO_GID),
+        (
+            "/var/lib/jellyfin",
+            FIXTURE_JELLYFIN_UID,
+            FIXTURE_JELLYFIN_GID,
+        ),
+        ("/srv/unrelated", FIXTURE_JELLYFIN_UID, FIXTURE_JELLYFIN_GID),
+        (
+            "/var/cache/jellyfin/nested/deep",
+            FIXTURE_JELLYFIN_UID,
+            FIXTURE_JELLYFIN_GID,
+        ),
+    ] {
+        assert!(
+            mgr.export_app_transcode_dirs(
+                "link-s1",
+                "10.231.0.2",
+                &[TranscodeExportEntry {
+                    path: bad_path.to_string(),
+                    uid,
+                    gid,
+                }],
+            )
+            .await
+            .unwrap_err()
+            .is_invalid_input(),
+            "expected InvalidInput for {bad_path}"
+        );
+        assert!(
+            mgr.export_transcode_dirs("link-s1", "10.231.0.2", uid, gid, &[bad_path.to_string()])
+                .await
+                .unwrap_err()
+                .is_invalid_input(),
+            "expected legacy InvalidInput for {bad_path}"
+        );
+    }
+
+    // Mismatched UID/GID for registered paths rejected (cross-app and arbitrary UID).
+    for (path, wrong_uid, wrong_gid) in [
+        (
+            "/var/cache/silo/transcode",
+            FIXTURE_JELLYFIN_UID,
+            FIXTURE_JELLYFIN_GID,
+        ),
+        (
+            "/srv/silo-custom-tc",
+            FIXTURE_JELLYFIN_UID,
+            FIXTURE_JELLYFIN_GID,
+        ),
+        (
+            "/var/cache/jellyfin/transcodes",
+            FIXTURE_SILO_UID,
+            FIXTURE_SILO_GID,
+        ),
+        ("/var/cache/jellyfin/transcodes", 1000, 1000),
+        (
+            "/var/cache/jellyfin/transcodes",
+            FIXTURE_JELLYFIN_UID,
+            FIXTURE_SILO_GID,
+        ),
+    ] {
+        assert!(
+            mgr.export_app_transcode_dirs(
+                "link-s1",
+                "10.231.0.2",
+                &[TranscodeExportEntry {
+                    path: path.to_string(),
+                    uid: wrong_uid,
+                    gid: wrong_gid,
+                }],
+            )
+            .await
+            .unwrap_err()
+            .is_invalid_input(),
+            "expected uid/gid mismatch rejection for {path} ({wrong_uid}:{wrong_gid})"
+        );
+    }
+
+    // Valid registered app inspected dirs + direct cache_root child with matching service accounts succeed!
+    let ok_rep = mgr
+        .export_app_transcode_dirs(
+            "link-s1",
+            "10.231.0.2",
+            &[
+                TranscodeExportEntry {
+                    path: "/var/cache/jellyfin/custom-child".to_string(),
+                    uid: FIXTURE_JELLYFIN_UID,
+                    gid: FIXTURE_JELLYFIN_GID,
+                },
+                TranscodeExportEntry {
+                    path: "/srv/silo-custom-tc".to_string(),
+                    uid: FIXTURE_SILO_UID,
+                    gid: FIXTURE_SILO_GID,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(ok_rep.changed);
+}
+
+#[tokio::test]
+async fn ensure_transcode_env_file_strips_world_bits_on_existing_file() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager();
+    let env_dir = fx.create_dir("/etc/aetherflow-transcode");
+    let env_path = env_dir.join("transcode.env");
+    let operator_body = "AF_TRANSCODE_WORKER_MAX_JOBS=4\n";
+    fs::write(&env_path, operator_body).unwrap();
+
+    for (initial_mode, expected_mode) in [(0o644, 0o640), (0o605, 0o640), (0o667, 0o660)] {
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(initial_mode)).unwrap();
+        let created = mgr.ensure_transcode_env_file().unwrap();
+        assert!(!created);
+        let actual = fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            actual, expected_mode,
+            "expected mode {expected_mode:04o} from {initial_mode:04o}, got {actual:04o}"
+        );
+        assert_eq!(fs::read_to_string(&env_path).unwrap(), operator_body);
+    }
+}
+
+#[tokio::test]
+async fn worker_paths_dropin_sets_allowed_cwd_roots_for_default_and_custom_mounts() {
+    let fx = TranscodeFixture::new();
+    let silo_etc = fx.create_dir("/etc/silo");
+    fs::write(
+        silo_etc.join("silo.env"),
+        "SILO_TRANSCODE_DIR=/srv/silo-custom-tc\n",
+    )
+    .unwrap();
+    fx.create_dir("/srv/media/movies");
+    let mgr = fx.manager();
+
+    mgr.mount_transcode_dirs(
+        "ctrl-1",
+        "10.231.0.1",
+        &[
+            "/srv/silo-custom-tc".to_string(),
+            "/var/cache/jellyfin/transcodes".to_string(),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let dropin_path = fx.root.join(
+        "etc/systemd/system/af-transcode-worker.service.d/30-aetherflow-transcode-paths.conf",
+    );
+    let dropin_text = fs::read_to_string(&dropin_path).unwrap();
+    assert!(dropin_text
+        .contains("ReadWritePaths=-/srv/silo-custom-tc -/var/cache/jellyfin/transcodes\n"));
+    assert!(dropin_text.contains(
+        "Environment=AF_TRANSCODE_ALLOWED_CWD_ROOTS=/srv/silo-custom-tc:/var/cache/jellyfin:/var/cache/jellyfin/transcodes:/var/cache/silo\n"
+    ));
+
+    // Writable BindMedia adds to ReadWritePaths= but does NOT pollute AF_TRANSCODE_ALLOWED_CWD_ROOTS.
+    let _env_guard = ENV_TEST_MUTEX.lock().await;
+    mgr.bind_media_with_link(
+        "/srv/media/movies",
+        "/mnt/af-peers/ctrl-1/movies",
+        true,
+        Some("ctrl-1"),
+    )
+    .await
+    .unwrap();
+    let dropin_with_bind = fs::read_to_string(&dropin_path).unwrap();
+    assert!(dropin_with_bind.contains(
+        "ReadWritePaths=-/mnt/af-peers/ctrl-1/movies -/srv/silo-custom-tc -/var/cache/jellyfin/transcodes\n"
+    ));
+    assert!(dropin_with_bind.contains(
+        "Environment=AF_TRANSCODE_ALLOWED_CWD_ROOTS=/srv/silo-custom-tc:/var/cache/jellyfin:/var/cache/jellyfin/transcodes:/var/cache/silo\n"
+    ));
+
+    // Space-containing path is quoted in systemd Environment= line.
+    let mut rw = BTreeSet::new();
+    let mut tc = BTreeSet::new();
+    rw.insert("/srv/silo custom/tc".to_string());
+    tc.insert("/srv/silo custom/tc".to_string());
+    let quoted = render_worker_transcode_paths_dropin(&rw, &tc);
+    assert!(quoted.contains(
+        "Environment=\"AF_TRANSCODE_ALLOWED_CWD_ROOTS=/srv/silo custom/tc:/var/cache/jellyfin:/var/cache/silo\"\n"
+    ));
+}
+
+#[tokio::test]
+async fn inspect_all_apps_queries_worker_once_and_skips_uninstalled_and_unshimmed_probes() {
+    // 1. Dedicated worker host: worker installed & active, neither Jellyfin nor Silo installed.
+    let fx = TranscodeFixture::new();
+    let mut worker_only_cfg = fx.config();
+    worker_only_cfg.jellyfin_identity_override = None;
+    worker_only_cfg.silo_identity_override = None;
+    worker_only_cfg.transcode_worker_user_override = Some((995, 995));
+    let worker_mgr = PeerTranscodeManager::new(worker_only_cfg, fx.runner.clone()).unwrap();
+    worker_mgr.install_worker_unit().await.unwrap();
+    fx.runner.set_worker_active(true);
+
+    fx.runner.clear_calls();
+    let worker_all = worker_mgr.inspect_all_apps().await.unwrap();
+    assert_eq!(worker_all.apps.len(), 2);
+    assert!(worker_all
+        .apps
+        .iter()
+        .all(|a| !a.installed && a.worker_unit_installed && a.worker_unit_active));
+    let calls = fx.runner.calls();
+    let worker_checks = calls
+        .iter()
+        .filter(|c| {
+            c.program == "systemctl"
+                && c.args
+                    == vec![
+                        "is-active".to_string(),
+                        PEER_TRANSCODE_WORKER_UNIT.to_string(),
+                    ]
+        })
+        .count();
+    assert_eq!(
+        worker_checks, 1,
+        "worker unit state must be queried once per inspect_all_apps call, got {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c
+            .args
+            .iter()
+            .any(|a| a == JELLYFIN_SERVICE_UNIT || a == SILO_SERVICE_UNIT)),
+        "uninstalled apps must not trigger systemctl/proc probes, got {calls:?}"
+    );
+
+    // 2. Installed Jellyfin + Silo with worker installed, no shim and no drop-in enabled:
+    //    worker queried once, zero MainPID /proc probes for either disabled unshimmed app.
+    let mut both_cfg = fx.config();
+    both_cfg.silo_identity_override = Some((FIXTURE_SILO_UID, FIXTURE_SILO_GID));
+    let both_mgr = PeerTranscodeManager::new(both_cfg, fx.runner.clone()).unwrap();
+    fx.runner.clear_calls();
+    let both_all = both_mgr.inspect_all_apps().await.unwrap();
+    assert!(both_all.apps[0].installed);
+    assert!(both_all.apps[1].installed);
+    let both_calls = fx.runner.calls();
+    let both_worker_checks = both_calls
+        .iter()
+        .filter(|c| {
+            c.program == "systemctl"
+                && c.args
+                    == vec![
+                        "is-active".to_string(),
+                        PEER_TRANSCODE_WORKER_UNIT.to_string(),
+                    ]
+        })
+        .count();
+    assert_eq!(both_worker_checks, 1);
+    assert!(
+        !both_calls
+            .iter()
+            .any(|c| c.program == "systemctl" && c.args.first().map(String::as_str) == Some("show")),
+        "unshimmed disabled apps must not fork systemctl show MainPID, got {both_calls:?}"
+    );
 }

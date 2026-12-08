@@ -116,6 +116,7 @@ const TRANSCODE_BIND_PURPOSE_HEADER: &str = "# AetherFlow-Peer-Purpose: transcod
 
 const DEFAULT_WORKER_SOCKET_PATH: &str = "/run/aetherflow-transcode-worker/worker.sock";
 const DEFAULT_WORKER_SOCKET_MODE_STR: &str = "0660";
+const WORKER_ALLOWED_CWD_ROOTS_ENV_VAR: &str = "AF_TRANSCODE_ALLOWED_CWD_ROOTS";
 const PEER_TRANSCODE_LOCK_FILE_NAME: &str = ".aetherflow-peer-transcode.lock";
 const TRANSCODE_EXPORT_FILE_PREFIX: &str = "aetherflow-peer-";
 const TRANSCODE_EXPORT_FILE_SUFFIX: &str = "-transcode.exports";
@@ -1166,11 +1167,19 @@ fn format_systemd_rw_path_token(path: &str) -> String {
     }
 }
 
-/// Parses a managed `.mount` unit file (with `PEER_MANAGED_HEADER`) and returns `Some(where_path)`
-/// if it contributes a writable path to `af-transcode-worker.service`'s `ReadWritePaths=`:
-/// - `# AetherFlow-Peer-Purpose: transcode` (always writable NFS transcode mount), or
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManagedWorkerMountPath {
+    where_path: String,
+    is_transcode_mount: bool,
+}
+
+/// Parses a managed `.mount` unit file (with `PEER_MANAGED_HEADER`) and returns
+/// `Some(ManagedWorkerMountPath)` if it contributes a writable path to
+/// `af-transcode-worker.service`'s `ReadWritePaths=`:
+/// - `# AetherFlow-Peer-Purpose: transcode` (always writable NFS transcode mount; also added to
+///   `AF_TRANSCODE_ALLOWED_CWD_ROOTS`), or
 /// - `# AetherFlow-Peer-Purpose: transcode-bind` when `Options=` includes `rw`.
-fn extract_managed_worker_rw_path(bytes: &[u8]) -> Option<String> {
+fn extract_managed_worker_mount_path(bytes: &[u8]) -> Option<ManagedWorkerMountPath> {
     let text = std::str::from_utf8(bytes).ok()?;
     if !text.starts_with(PEER_MANAGED_HEADER) {
         return None;
@@ -1197,7 +1206,10 @@ fn extract_managed_worker_rw_path(bytes: &[u8]) -> Option<String> {
     }
 
     if is_transcode_mount || (is_transcode_bind && options_rw) {
-        where_path
+        where_path.map(|where_path| ManagedWorkerMountPath {
+            where_path,
+            is_transcode_mount,
+        })
     } else {
         None
     }
@@ -1762,15 +1774,32 @@ fn render_worker_service_unit(
     ))
 }
 
-fn render_worker_transcode_paths_dropin(paths: &BTreeSet<String>) -> String {
-    let tokens: Vec<String> = paths
+fn render_worker_transcode_paths_dropin(
+    rw_paths: &BTreeSet<String>,
+    transcode_mount_paths: &BTreeSet<String>,
+) -> String {
+    let tokens: Vec<String> = rw_paths
         .iter()
         .map(|p| format_systemd_rw_path_token(p))
         .collect();
+    let mut cwd_roots: BTreeSet<String> = descriptors()
+        .map(|desc| desc.cache_root.to_string())
+        .collect();
+    for path in transcode_mount_paths {
+        cwd_roots.insert(path.clone());
+    }
+    let cwd_roots_joined = cwd_roots.into_iter().collect::<Vec<_>>().join(":");
+    let escaped_cwd_roots = escape_systemd_specifiers(&cwd_roots_joined);
+    let cwd_env_line = if escaped_cwd_roots.contains(' ') || escaped_cwd_roots.contains('\t') {
+        format!("Environment=\"{WORKER_ALLOWED_CWD_ROOTS_ENV_VAR}={escaped_cwd_roots}\"")
+    } else {
+        format!("Environment={WORKER_ALLOWED_CWD_ROOTS_ENV_VAR}={escaped_cwd_roots}")
+    };
     format!(
         "{PEER_MANAGED_HEADER}\n\
          [Service]\n\
-         ReadWritePaths={}\n",
+         ReadWritePaths={}\n\
+         {cwd_env_line}\n",
         tokens.join(" ")
     )
 }
@@ -2413,6 +2442,57 @@ impl fmt::Debug for PeerTranscodeManager {
             .field("tunnel_cidr", &self.tunnel_cidr)
             .finish_non_exhaustive()
     }
+}
+
+/// Parses the effective GID (`Gid:`) and supplementary GIDs (`Groups:`) from `/proc/<pid>/status`.
+/// Returns `None` when the file has no `Groups:` line.
+fn parse_proc_status_gids(status_bytes: &[u8]) -> Option<Vec<u32>> {
+    let text = String::from_utf8_lossy(status_bytes);
+    let mut gids = Vec::new();
+    let mut found_groups_line = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Gid:") {
+            let mut fields = rest
+                .split_whitespace()
+                .filter_map(|tok| tok.parse::<u32>().ok());
+            let real_gid = fields.next();
+            let eff_gid = fields.next().or(real_gid);
+            if let Some(gid) = eff_gid {
+                if !gids.contains(&gid) {
+                    gids.push(gid);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            found_groups_line = true;
+            for tok in rest.split_whitespace() {
+                if let Ok(gid) = tok.parse::<u32>() {
+                    if !gids.contains(&gid) {
+                        gids.push(gid);
+                    }
+                }
+            }
+        }
+    }
+    found_groups_line.then_some(gids)
+}
+
+#[derive(Debug)]
+struct AppDiskInspection {
+    app: TranscodeAppId,
+    installed: bool,
+    transcoding_temp_path: String,
+    tmp_dir: String,
+    cache_dir: String,
+    shim_path: String,
+    shim_installed: bool,
+    dropin_enabled: bool,
+    dropin_has_ffmpeg_env: bool,
+    dropin_has_tc_group: bool,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    shim_access_issue: Option<String>,
+    transcode_env_path: Option<String>,
+    transcode_env_access_issue: Option<String>,
 }
 
 impl PeerTranscodeManager {
@@ -3758,31 +3838,60 @@ impl PeerTranscodeManager {
         out.stdout.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
     }
 
-    /// Returns `(running, ffmpeg)`: whether `app`'s systemd unit has a live main process, and the
-    /// effective ffmpeg path that process was started with.
-    async fn app_running_ffmpeg(&self, app: TranscodeAppId) -> (bool, Option<String>) {
+    /// Returns `true` when `/proc/<pid>/status` is readable, reports a `Groups:` line, and does
+    /// NOT include the host's `af-transcode` GID in either effective `Gid:` or `Groups:`.
+    fn pid_missing_transcode_group(&self, pid: u32) -> bool {
+        let Some(tc_gid) = self.resolve_transcode_access_gid() else {
+            return false;
+        };
+        let Some(status_bytes) = self.read_proc_file(pid, "status") else {
+            return false;
+        };
+        let Some(gids) = parse_proc_status_gids(&status_bytes) else {
+            return false;
+        };
+        !gids.contains(&tc_gid)
+    }
+
+    /// Returns `(running, ffmpeg, missing_transcode_group)`: whether `app`'s systemd unit has a
+    /// live main process, the effective ffmpeg path it was started with, and whether its live
+    /// `/proc/<pid>/status` lacks the `af-transcode` GID.
+    async fn app_running_state(&self, app: TranscodeAppId) -> (bool, Option<String>, bool) {
         let desc = app.descriptor();
         let Some(pid) = self.app_main_pid(desc.service_unit).await else {
-            return (false, None);
+            return (false, None, false);
         };
+        let missing_tc_group = self.pid_missing_transcode_group(pid);
         match desc.shim_wiring {
             ShimWiring::JellyfinFfmpegOpt => {
                 let Some(cmdline) = self.read_proc_file(pid, "cmdline") else {
-                    return (false, None);
+                    return (false, None, false);
                 };
                 let environ = self.read_proc_file(pid, "environ");
                 (
                     true,
                     effective_jellyfin_ffmpeg(&cmdline, environ.as_deref()),
+                    missing_tc_group,
                 )
             }
             ShimWiring::SiloFfmpegPathEnv => {
                 let Some(environ) = self.read_proc_file(pid, "environ") else {
-                    return (false, None);
+                    return (false, None, false);
                 };
-                (true, effective_silo_ffmpeg(Some(&environ)))
+                (
+                    true,
+                    effective_silo_ffmpeg(Some(&environ)),
+                    missing_tc_group,
+                )
             }
         }
+    }
+
+    /// Returns `(running, ffmpeg)`: whether `app`'s systemd unit has a live main process, and the
+    /// effective ffmpeg path that process was started with.
+    async fn app_running_ffmpeg(&self, app: TranscodeAppId) -> (bool, Option<String>) {
+        let (running, ffmpeg, _) = self.app_running_state(app).await;
+        (running, ffmpeg)
     }
 
     /// After a restart, waits for `app`'s main process and requires it to use the shim.
@@ -4335,8 +4444,8 @@ impl PeerTranscodeManager {
                         env_path.display()
                     )));
                 }
-                if running_as_root() {
-                    let existing_file = parent_dir
+                let existing_file =
+                    parent_dir
                         .open_file(file_name, libc::O_RDONLY, 0)
                         .map_err(|err| {
                             PeerTranscodeError::Runtime(format!(
@@ -4344,14 +4453,14 @@ impl PeerTranscodeManager {
                                 env_path.display()
                             ))
                         })?;
-                    let meta = existing_file.metadata().map_err(|err| {
-                        PeerTranscodeError::Runtime(format!(
-                            "Cannot stat existing transcode env file '{}': {err}",
-                            env_path.display()
-                        ))
-                    })?;
+                let meta = existing_file.metadata().map_err(|err| {
+                    PeerTranscodeError::Runtime(format!(
+                        "Cannot stat existing transcode env file '{}': {err}",
+                        env_path.display()
+                    ))
+                })?;
+                if running_as_root() {
                     let target_gid = target_group_gid.unwrap_or(0);
-                    let mode = meta.mode() & 0o7777;
                     if (meta.uid() != 0 || meta.gid() != target_gid)
                         && unsafe { libc::fchown(existing_file.as_raw_fd(), 0, target_gid) } != 0
                     {
@@ -4361,8 +4470,11 @@ impl PeerTranscodeManager {
                             std::io::Error::last_os_error()
                         )));
                     }
-                    if (mode & 0o040) == 0 || (mode & 0o002) != 0 {
-                        let new_mode = (mode & 0o7775) | 0o040;
+                }
+                if running_as_root() || meta.uid() == unsafe { libc::geteuid() } {
+                    let mode = meta.mode() & 0o7777;
+                    if (mode & 0o040) == 0 || (mode & 0o007) != 0 {
+                        let new_mode = (mode & !0o007) | 0o040;
                         if unsafe {
                             libc::fchmod(existing_file.as_raw_fd(), new_mode as libc::mode_t)
                         } != 0
@@ -4609,9 +4721,28 @@ impl PeerTranscodeManager {
             ))
         })?;
         if let Some(uid) = self.config.expected_uid {
-            dir.verify_owners(&[uid]).map_err(|err| {
+            let leaf_meta = dir.file().metadata().map_err(|err| {
                 PeerTranscodeError::Runtime(format!(
-                    "Marker directory {} is not owned by expected uid {uid}: {err}",
+                    "Cannot stat marker directory {}: {err}",
+                    path.display()
+                ))
+            })?;
+            if leaf_meta.uid() != uid {
+                return Err(PeerTranscodeError::Runtime(format!(
+                    "Marker directory {} is owned by uid {}, expected uid {uid}",
+                    path.display(),
+                    leaf_meta.uid()
+                )));
+            }
+            let mut allowed_owners = vec![uid];
+            if let Some(af_uid) = self.resolve_aetherflow_uid() {
+                if !allowed_owners.contains(&af_uid) {
+                    allowed_owners.push(af_uid);
+                }
+            }
+            dir.verify_owners(&allowed_owners).map_err(|err| {
+                PeerTranscodeError::Runtime(format!(
+                    "Marker directory {} has unexpected ancestor owner: {err}",
                     path.display()
                 ))
             })?;
@@ -4915,9 +5046,9 @@ impl PeerTranscodeManager {
                 continue;
             }
             if let Ok(Some(bytes)) = self.read_managed_file_checked(systemd_dir, file_name, false) {
-                if has_managed_purpose(&bytes, TRANSCODE_MOUNT_PURPOSE_HEADER) {
-                    if let Some(where_path) = extract_managed_worker_rw_path(&bytes) {
-                        paths.insert(where_path);
+                if let Some(mount) = extract_managed_worker_mount_path(&bytes) {
+                    if mount.is_transcode_mount {
+                        paths.insert(mount.where_path);
                     }
                 }
             }
@@ -5028,14 +5159,17 @@ impl PeerTranscodeManager {
         }
     }
 
-    fn collect_managed_worker_rw_paths_locked(
+    fn collect_managed_worker_paths_locked(
         &self,
         systemd_dir: &ReceiptDirectory,
-    ) -> Result<BTreeSet<String>, PeerTranscodeError> {
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>), PeerTranscodeError> {
         let mut rw_paths = BTreeSet::new();
+        let mut transcode_mount_paths = BTreeSet::new();
         let entries = match fs::read_dir(&self.config.systemd_dir) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(rw_paths),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((rw_paths, transcode_mount_paths));
+            }
             Err(err) => {
                 return Err(PeerTranscodeError::Runtime(format!(
                     "Cannot scan systemd directory {}: {err}",
@@ -5055,12 +5189,15 @@ impl PeerTranscodeManager {
                 continue;
             }
             if let Ok(Some(bytes)) = self.read_managed_file_checked(systemd_dir, file_name, false) {
-                if let Some(where_path) = extract_managed_worker_rw_path(&bytes) {
-                    rw_paths.insert(where_path);
+                if let Some(mount) = extract_managed_worker_mount_path(&bytes) {
+                    if mount.is_transcode_mount {
+                        transcode_mount_paths.insert(mount.where_path.clone());
+                    }
+                    rw_paths.insert(mount.where_path);
                 }
             }
         }
-        Ok(rw_paths)
+        Ok((rw_paths, transcode_mount_paths))
     }
 
     /// Synchronizes `af-transcode-worker.service.d/30-aetherflow-transcode-paths.conf` from all
@@ -5070,7 +5207,8 @@ impl PeerTranscodeManager {
         &self,
         systemd_dir: &ReceiptDirectory,
     ) -> Result<bool, PeerTranscodeError> {
-        let rw_paths = self.collect_managed_worker_rw_paths_locked(systemd_dir)?;
+        let (rw_paths, transcode_mount_paths) =
+            self.collect_managed_worker_paths_locked(systemd_dir)?;
         let dropin_dir_path = self
             .config
             .systemd_dir
@@ -5087,7 +5225,7 @@ impl PeerTranscodeManager {
         let dropin_dir = self.ensure_system_dir(&dropin_dir_path, 0o755, 0o6022)?;
         let prev =
             self.read_managed_file_checked(&dropin_dir, WORKER_TRANSCODE_PATHS_DROPIN_NAME, true)?;
-        let rendered = render_worker_transcode_paths_dropin(&rw_paths);
+        let rendered = render_worker_transcode_paths_dropin(&rw_paths, &transcode_mount_paths);
         if prev.as_deref() == Some(rendered.as_bytes()) {
             return Ok(false);
         }
@@ -5134,6 +5272,99 @@ impl PeerTranscodeManager {
         Ok(())
     }
 
+    /// Collects the canonical registered/inspected transcode, tmp, and cache directories for `app`.
+    fn collect_app_allowed_dirs_locked(&self, app: TranscodeAppId) -> BTreeSet<String> {
+        let desc = app.descriptor();
+        let mut exact_allowed: BTreeSet<String> = BTreeSet::new();
+        exact_allowed.insert(desc.cache_root.to_string());
+        exact_allowed.insert(desc.default_transcode_dir.to_string());
+        exact_allowed.insert(desc.default_tmp_dir.to_string());
+        exact_allowed.insert(self.logical_path(self.app_tmp_dir_path(app)));
+        exact_allowed.insert(self.logical_path(self.app_cache_dir_path(app)));
+        match app {
+            TranscodeAppId::Jellyfin => {
+                if let Ok(p) = self.read_jellyfin_transcoding_temp_path() {
+                    exact_allowed.insert(p);
+                }
+            }
+            TranscodeAppId::Silo => {
+                if let Ok(p) = self.read_silo_transcode_dir() {
+                    exact_allowed.insert(p);
+                }
+            }
+        }
+        exact_allowed
+    }
+
+    /// Returns `true` when `canonical_path` matches an inspected/registered cache, transcode, or
+    /// tmp directory of `app`, OR is a direct single-segment child of `app`'s canonical
+    /// `cache_root`.
+    fn path_allowed_for_app_locked(&self, app: TranscodeAppId, canonical_path: &str) -> bool {
+        if self
+            .collect_app_allowed_dirs_locked(app)
+            .contains(canonical_path)
+        {
+            return true;
+        }
+        let desc = app.descriptor();
+        if let Some(sub) = canonical_path.strip_prefix(&format!("{}/", desc.cache_root)) {
+            if !sub.is_empty() && !sub.contains('/') && sub != "." && sub != ".." {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Enforces the controller-side allowlist for `ExportAppTranscodeDirs` and legacy
+    /// `ExportTranscodeDirs`: every exported entry's path must belong to a registered app's
+    /// inspected transcode/tmp/cache directories (or direct child of its `cache_root`), AND its
+    /// `(uid, gid)` must match that registered app's resolved non-root service account on this
+    /// host.
+    fn validate_export_entry_for_registered_apps_locked(
+        &self,
+        entry: &TranscodeExportEntry,
+    ) -> Result<(), PeerTranscodeError> {
+        let mut matching_apps = Vec::new();
+        for desc in descriptors() {
+            if self.path_allowed_for_app_locked(desc.id, &entry.path) {
+                matching_apps.push(desc.id);
+            }
+        }
+        if matching_apps.is_empty() {
+            return Err(PeerTranscodeError::InvalidInput(format!(
+                "Transcode export path '{}' is outside registered app transcode/tmp/cache directories",
+                entry.path
+            )));
+        }
+        let mut resolved_identities = Vec::new();
+        for app in &matching_apps {
+            if let Some((expected_uid, expected_gid)) = self.resolve_app_identity(*app) {
+                if expected_uid > 0 && expected_gid > 0 {
+                    if entry.uid == expected_uid && entry.gid == expected_gid {
+                        return Ok(());
+                    }
+                    resolved_identities
+                        .push(format!("{} ({expected_uid}:{expected_gid})", app.as_str()));
+                }
+            }
+        }
+        if resolved_identities.is_empty() {
+            let app_names: Vec<&str> = matching_apps.iter().map(|app| app.as_str()).collect();
+            return Err(PeerTranscodeError::InvalidInput(format!(
+                "Transcode export path '{}' belongs to registered app(s) [{}] whose service account is not installed on this host",
+                entry.path,
+                app_names.join(", ")
+            )));
+        }
+        Err(PeerTranscodeError::InvalidInput(format!(
+            "Transcode export entry '{}' uid:gid {}:{} does not match registered app service account [{}]",
+            entry.path,
+            entry.uid,
+            entry.gid,
+            resolved_identities.join(", ")
+        )))
+    }
+
     /// Enforces the worker-side allowlist for `MountTranscodeDirs` and `RemoveTranscodeMounts`
     /// (Charter decision 8): every path must match an inspected cache/transcode/tmp directory of a
     /// registered app OR be a direct single-segment child of any registered app's canonical
@@ -5142,35 +5373,8 @@ impl PeerTranscodeManager {
         &self,
         canonical_path: &str,
     ) -> Result<(), PeerTranscodeError> {
-        let mut exact_allowed: BTreeSet<String> = BTreeSet::new();
-        for desc in descriptors() {
-            exact_allowed.insert(desc.cache_root.to_string());
-            exact_allowed.insert(desc.default_transcode_dir.to_string());
-            exact_allowed.insert(desc.default_tmp_dir.to_string());
-            exact_allowed.insert(self.logical_path(self.app_tmp_dir_path(desc.id)));
-            exact_allowed.insert(self.logical_path(self.app_cache_dir_path(desc.id)));
-            match desc.id {
-                TranscodeAppId::Jellyfin => {
-                    if let Ok(p) = self.read_jellyfin_transcoding_temp_path() {
-                        exact_allowed.insert(p);
-                    }
-                }
-                TranscodeAppId::Silo => {
-                    if let Ok(p) = self.read_silo_transcode_dir() {
-                        exact_allowed.insert(p);
-                    }
-                }
-            }
-        }
-        if exact_allowed.contains(canonical_path) {
+        if descriptors().any(|desc| self.path_allowed_for_app_locked(desc.id, canonical_path)) {
             return Ok(());
-        }
-        for desc in descriptors() {
-            if let Some(sub) = canonical_path.strip_prefix(&format!("{}/", desc.cache_root)) {
-                if !sub.is_empty() && !sub.contains('/') && sub != "." && sub != ".." {
-                    return Ok(());
-                }
-            }
         }
         Err(PeerTranscodeError::InvalidInput(format!(
             "Transcode mount path '{canonical_path}' is outside the worker registered-app cache/transcode allowlist"
@@ -5342,6 +5546,7 @@ impl PeerTranscodeManager {
             shim_installed,
             dropin_enabled,
             dropin_has_ffmpeg_env,
+            dropin_has_tc_group,
             worker_unit_installed,
             jellyfin_uid,
             jellyfin_gid,
@@ -5400,6 +5605,7 @@ impl PeerTranscodeManager {
                 shim_installed,
                 dropin_enabled,
                 dropin_has_ffmpeg_env,
+                dropin_has_tc_group,
                 worker_unit_installed,
                 jellyfin_uid,
                 jellyfin_gid,
@@ -5409,12 +5615,12 @@ impl PeerTranscodeManager {
             )
         };
 
-        let jellyfin_running_ffmpeg = if dropin_enabled {
-            self.app_running_ffmpeg(TranscodeAppId::Jellyfin).await.1
+        let (proc_running, jellyfin_running_ffmpeg, missing_transcode_group) = if dropin_enabled {
+            self.app_running_state(TranscodeAppId::Jellyfin).await
         } else {
-            None
+            (false, None, false)
         };
-        let jellyfin_restart_required = dropin_enabled
+        let needs_adopt_shim = dropin_enabled
             && dropin_has_ffmpeg_env
             && shim_installed
             && shim_access_issue.is_none()
@@ -5422,6 +5628,14 @@ impl PeerTranscodeManager {
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|p| !p.is_empty() && p != shim_path.trim());
+        let needs_adopt_group = dropin_enabled
+            && dropin_has_ffmpeg_env
+            && dropin_has_tc_group
+            && shim_installed
+            && shim_access_issue.is_none()
+            && proc_running
+            && missing_transcode_group;
+        let jellyfin_restart_required = needs_adopt_shim || needs_adopt_group;
 
         let worker_unit_active = if worker_unit_installed {
             self.is_service_active(PEER_TRANSCODE_WORKER_UNIT).await
@@ -7550,23 +7764,41 @@ impl PeerTranscodeManager {
         })
     }
 
-    fn collect_enabled_app_parity_dirs_locked(
+    /// Collects the registered app transcode/tmp/cache directories eligible for parity-file
+    /// cleanup, mirroring `af-api`'s `build_app_export_entries`:
+    /// - When one or more registered apps have `dropin_enabled`, restricts cleanup to those
+    ///   enabled apps.
+    /// - When no app has a drop-in enabled yet (pre-enable worker setup and parity testing),
+    ///   falls back to installed registered apps with a valid non-root service account.
+    fn collect_allowed_app_parity_dirs_locked(
         &self,
     ) -> Result<BTreeSet<String>, PeerTranscodeError> {
         let shim_logical = self.logical_path(&self.config.shim_dir.join("ffmpeg"));
+        let mut selected: Vec<TranscodeAppId> = descriptors()
+            .filter(|desc| {
+                self.inspect_app_dropin_state_locked(desc.id, &shim_logical)
+                    .0
+            })
+            .map(|desc| desc.id)
+            .collect();
+        if selected.is_empty() {
+            selected = descriptors()
+                .filter(|desc| {
+                    self.resolve_app_identity(desc.id)
+                        .is_some_and(|(uid, gid)| uid > 0 && gid > 0)
+                })
+                .map(|desc| desc.id)
+                .collect();
+        }
         let mut allowed = BTreeSet::new();
-        for desc in descriptors() {
-            let (dropin_enabled, _, _) =
-                self.inspect_app_dropin_state_locked(desc.id, &shim_logical);
-            if !dropin_enabled {
-                continue;
-            }
+        for app in selected {
+            let desc = app.descriptor();
             allowed.insert(desc.cache_root.to_string());
             allowed.insert(desc.default_transcode_dir.to_string());
             allowed.insert(desc.default_tmp_dir.to_string());
-            allowed.insert(self.logical_path(self.app_tmp_dir_path(desc.id)));
-            allowed.insert(self.logical_path(self.app_cache_dir_path(desc.id)));
-            match desc.id {
+            allowed.insert(self.logical_path(self.app_tmp_dir_path(app)));
+            allowed.insert(self.logical_path(self.app_cache_dir_path(app)));
+            match app {
                 TranscodeAppId::Jellyfin => {
                     allowed.insert(self.read_jellyfin_transcoding_temp_path()?);
                 }
@@ -7579,7 +7811,8 @@ impl PeerTranscodeManager {
     }
 
     /// Verifies and unlinks a `.af-parity-<32hex>.ts` file inside an inspected transcode/temp/cache
-    /// directory belonging to any enabled registered app using FD-anchored `O_NOFOLLOW` + `unlinkat`.
+    /// directory belonging to any enabled (or pre-enable installed) registered app using FD-anchored
+    /// `O_NOFOLLOW` + `unlinkat`.
     pub async fn cleanup_parity_file(
         &self,
         dir: &str,
@@ -7589,10 +7822,10 @@ impl PeerTranscodeManager {
         let valid_dir = validate_canonical_path_syntax(dir, false)?;
 
         let (_mem_guard, _file_lock) = self.acquire_transcode_write_locks(false).await?;
-        let allowed_dirs = self.collect_enabled_app_parity_dirs_locked()?;
+        let allowed_dirs = self.collect_allowed_app_parity_dirs_locked()?;
         if !allowed_dirs.contains(&valid_dir) {
             return Err(PeerTranscodeError::InvalidInput(format!(
-                "Directory '{valid_dir}' is not a configured transcode directory for any enabled app"
+                "Directory '{valid_dir}' is not a configured transcode directory for any enabled or installed app"
             )));
         }
 
@@ -7690,126 +7923,108 @@ impl PeerTranscodeManager {
         }
     }
 
-    /// Inspects transcode paths and status for one registered app.
-    ///
-    /// An app that is not installed (neither its systemd unit file nor its service user is present,
-    /// and no managed drop-in exists) returns `installed = false` with descriptor defaults and
-    /// never errors.
-    pub async fn inspect_app_paths(
+    fn inspect_app_disk_state_locked(
         &self,
         app: TranscodeAppId,
-    ) -> Result<TranscodeAppPaths, PeerTranscodeError> {
+        shim_path: &str,
+        shim_installed: bool,
+        worker_unit_installed: bool,
+    ) -> Result<AppDiskInspection, PeerTranscodeError> {
         let desc = app.descriptor();
-        let (
+        let (uid, gid) = match self.resolve_app_identity(app) {
+            Some((u, g)) => (Some(u), Some(g)),
+            None => (None, None),
+        };
+        let (dropin_enabled, dropin_has_ffmpeg_env, dropin_has_tc_group) =
+            self.inspect_app_dropin_state_locked(app, shim_path);
+        let installed = uid.is_some() || self.is_app_unit_file_present(desc.service_unit);
+
+        let tmp_dir = self.logical_path(self.app_tmp_dir_path(app));
+        let cache_dir = self.logical_path(self.app_cache_dir_path(app));
+
+        if !installed && !dropin_enabled {
+            return Ok(AppDiskInspection {
+                app,
+                installed: false,
+                transcoding_temp_path: desc.default_transcode_dir.to_string(),
+                tmp_dir: desc.default_tmp_dir.to_string(),
+                cache_dir: desc.cache_root.to_string(),
+                shim_path: shim_path.to_string(),
+                shim_installed,
+                dropin_enabled: false,
+                dropin_has_ffmpeg_env: false,
+                dropin_has_tc_group: false,
+                uid: None,
+                gid: None,
+                shim_access_issue: None,
+                transcode_env_path: None,
+                transcode_env_access_issue: None,
+            });
+        }
+
+        let transcoding_temp_path = match app {
+            TranscodeAppId::Jellyfin => self.read_jellyfin_transcoding_temp_path()?,
+            TranscodeAppId::Silo => self.read_silo_transcode_dir()?,
+        };
+        let shim_access_issue = if shim_installed {
+            self.shim_access_issue_for_app(app)
+        } else {
+            None
+        };
+        let (transcode_env_path, transcode_env_access_issue) =
+            if dropin_enabled || shim_installed || worker_unit_installed {
+                let effective_env_disk = self.configured_transcode_env_file_for_app(app);
+                (
+                    Some(self.logical_path(&effective_env_disk)),
+                    self.transcode_env_access_issue_for_app(
+                        app,
+                        &effective_env_disk,
+                        dropin_enabled,
+                        dropin_has_tc_group,
+                    ),
+                )
+            } else {
+                (None, None)
+            };
+
+        Ok(AppDiskInspection {
+            app,
             installed,
             transcoding_temp_path,
             tmp_dir,
             cache_dir,
-            shim_path,
+            shim_path: shim_path.to_string(),
             shim_installed,
             dropin_enabled,
             dropin_has_ffmpeg_env,
-            worker_unit_installed,
+            dropin_has_tc_group,
             uid,
             gid,
             shim_access_issue,
             transcode_env_path,
             transcode_env_access_issue,
-        ) = {
-            let (_mem_guard, _file_lock) = self.acquire_transcode_read_locks().await?;
+        })
+    }
 
-            let shim_disk = self.config.shim_dir.join("ffmpeg");
-            let shim_path = self.logical_path(&shim_disk);
-            let shim_installed = self.is_shim_installed_locked();
-            let worker_unit_installed = self.is_worker_unit_installed_locked();
-            let (uid, gid) = match self.resolve_app_identity(app) {
-                Some((u, g)) => (Some(u), Some(g)),
-                None => (None, None),
-            };
-            let (dropin_enabled, dropin_has_ffmpeg_env, dropin_has_tc_group) =
-                self.inspect_app_dropin_state_locked(app, &shim_path);
-            let installed = uid.is_some() || self.is_app_unit_file_present(desc.service_unit);
+    async fn finish_app_inspection(
+        &self,
+        disk: AppDiskInspection,
+        worker_unit_installed: bool,
+        worker_unit_active: bool,
+    ) -> TranscodeAppPaths {
+        let app = disk.app;
+        let desc = app.descriptor();
 
-            let tmp_dir = self.logical_path(self.app_tmp_dir_path(app));
-            let cache_dir = self.logical_path(self.app_cache_dir_path(app));
-
-            if !installed && !dropin_enabled {
-                (
-                    false,
-                    desc.default_transcode_dir.to_string(),
-                    desc.default_tmp_dir.to_string(),
-                    desc.cache_root.to_string(),
-                    shim_path,
-                    shim_installed,
-                    false,
-                    false,
-                    worker_unit_installed,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            } else {
-                let transcoding_temp_path = match app {
-                    TranscodeAppId::Jellyfin => self.read_jellyfin_transcoding_temp_path()?,
-                    TranscodeAppId::Silo => self.read_silo_transcode_dir()?,
-                };
-                let shim_access_issue = if shim_installed {
-                    self.shim_access_issue_for_app(app)
-                } else {
-                    None
-                };
-                let (transcode_env_path, transcode_env_access_issue) =
-                    if dropin_enabled || shim_installed || worker_unit_installed {
-                        let effective_env_disk = self.configured_transcode_env_file_for_app(app);
-                        (
-                            Some(self.logical_path(&effective_env_disk)),
-                            self.transcode_env_access_issue_for_app(
-                                app,
-                                &effective_env_disk,
-                                dropin_enabled,
-                                dropin_has_tc_group,
-                            ),
-                        )
-                    } else {
-                        (None, None)
-                    };
-                (
-                    installed,
-                    transcoding_temp_path,
-                    tmp_dir,
-                    cache_dir,
-                    shim_path,
-                    shim_installed,
-                    dropin_enabled,
-                    dropin_has_ffmpeg_env,
-                    worker_unit_installed,
-                    uid,
-                    gid,
-                    shim_access_issue,
-                    transcode_env_path,
-                    transcode_env_access_issue,
-                )
-            }
-        };
-
-        let worker_unit_active = if worker_unit_installed {
-            self.is_service_active(PEER_TRANSCODE_WORKER_UNIT).await
-        } else {
-            false
-        };
-
-        if !installed && !dropin_enabled {
-            return Ok(TranscodeAppPaths {
+        if !disk.installed && !disk.dropin_enabled {
+            return TranscodeAppPaths {
                 app,
                 installed: false,
                 service_active: false,
-                transcoding_temp_path,
-                tmp_dir,
-                cache_dir,
-                shim_path,
-                shim_installed,
+                transcoding_temp_path: disk.transcoding_temp_path,
+                tmp_dir: disk.tmp_dir,
+                cache_dir: disk.cache_dir,
+                shim_path: disk.shim_path,
+                shim_installed: disk.shim_installed,
                 dropin_enabled: false,
                 worker_unit_installed,
                 worker_unit_active,
@@ -7820,79 +8035,151 @@ impl PeerTranscodeManager {
                 transcode_env_path: None,
                 transcode_env_access_issue: None,
                 restart_required: false,
-            });
+            };
         }
 
         let service_active = self.is_service_active(desc.service_unit).await;
-        let (proc_running, running_ffmpeg) = match app {
+        let (proc_running, running_ffmpeg, missing_transcode_group) = match app {
             TranscodeAppId::Jellyfin => {
-                if dropin_enabled {
-                    self.app_running_ffmpeg(app).await
+                if disk.dropin_enabled {
+                    self.app_running_state(app).await
                 } else {
-                    (false, None)
+                    (false, None, false)
                 }
             }
             TranscodeAppId::Silo => {
-                if dropin_enabled || service_active {
-                    self.app_running_ffmpeg(app).await
+                if disk.dropin_enabled || (disk.shim_installed && service_active) {
+                    self.app_running_state(app).await
                 } else {
-                    (false, None)
+                    (false, None, false)
                 }
             }
         };
+
+        let needs_adopt_group = disk.dropin_enabled
+            && disk.dropin_has_ffmpeg_env
+            && disk.dropin_has_tc_group
+            && disk.shim_installed
+            && disk.shim_access_issue.is_none()
+            && proc_running
+            && missing_transcode_group;
 
         let restart_required = match app {
             TranscodeAppId::Jellyfin => {
-                dropin_enabled
-                    && dropin_has_ffmpeg_env
-                    && shim_installed
-                    && shim_access_issue.is_none()
+                let needs_adopt_shim = disk.dropin_enabled
+                    && disk.dropin_has_ffmpeg_env
+                    && disk.shim_installed
+                    && disk.shim_access_issue.is_none()
                     && running_ffmpeg
                         .as_deref()
                         .map(str::trim)
-                        .is_some_and(|p| !p.is_empty() && p != shim_path.trim())
+                        .is_some_and(|p| !p.is_empty() && p != disk.shim_path.trim());
+                needs_adopt_shim || needs_adopt_group
             }
             TranscodeAppId::Silo => {
-                let needs_adopt = dropin_enabled
-                    && dropin_has_ffmpeg_env
-                    && shim_installed
-                    && shim_access_issue.is_none()
+                let needs_adopt_shim = disk.dropin_enabled
+                    && disk.dropin_has_ffmpeg_env
+                    && disk.shim_installed
+                    && disk.shim_access_issue.is_none()
                     && proc_running
-                    && running_ffmpeg.as_deref().map(str::trim) != Some(shim_path.trim());
-                let needs_revert = !dropin_enabled
+                    && running_ffmpeg.as_deref().map(str::trim) != Some(disk.shim_path.trim());
+                let needs_revert = !disk.dropin_enabled
                     && proc_running
-                    && running_ffmpeg.as_deref().map(str::trim) == Some(shim_path.trim());
-                needs_adopt || needs_revert
+                    && running_ffmpeg.as_deref().map(str::trim) == Some(disk.shim_path.trim());
+                needs_adopt_shim || needs_adopt_group || needs_revert
             }
         };
 
-        Ok(TranscodeAppPaths {
+        TranscodeAppPaths {
             app,
-            installed,
+            installed: disk.installed,
             service_active,
-            transcoding_temp_path,
-            tmp_dir,
-            cache_dir,
-            shim_path,
-            shim_installed,
-            dropin_enabled,
+            transcoding_temp_path: disk.transcoding_temp_path,
+            tmp_dir: disk.tmp_dir,
+            cache_dir: disk.cache_dir,
+            shim_path: disk.shim_path,
+            shim_installed: disk.shim_installed,
+            dropin_enabled: disk.dropin_enabled,
             worker_unit_installed,
             worker_unit_active,
-            uid,
-            gid,
+            uid: disk.uid,
+            gid: disk.gid,
             running_ffmpeg,
-            shim_access_issue,
-            transcode_env_path,
-            transcode_env_access_issue,
+            shim_access_issue: disk.shim_access_issue,
+            transcode_env_path: disk.transcode_env_path,
+            transcode_env_access_issue: disk.transcode_env_access_issue,
             restart_required,
-        })
+        }
     }
 
-    /// Inspects all registered transcode apps in [`TranscodeAppId::ALL`] order.
+    /// Inspects transcode paths and status for one registered app.
+    ///
+    /// An app that is not installed (neither its systemd unit file nor its service user is present,
+    /// and no managed drop-in exists) returns `installed = false` with descriptor defaults and
+    /// never errors.
+    pub async fn inspect_app_paths(
+        &self,
+        app: TranscodeAppId,
+    ) -> Result<TranscodeAppPaths, PeerTranscodeError> {
+        let (worker_unit_installed, disk) = {
+            let (_mem_guard, _file_lock) = self.acquire_transcode_read_locks().await?;
+            let shim_disk = self.config.shim_dir.join("ffmpeg");
+            let shim_path = self.logical_path(&shim_disk);
+            let shim_installed = self.is_shim_installed_locked();
+            let worker_unit_installed = self.is_worker_unit_installed_locked();
+            let disk = self.inspect_app_disk_state_locked(
+                app,
+                &shim_path,
+                shim_installed,
+                worker_unit_installed,
+            )?;
+            (worker_unit_installed, disk)
+        };
+
+        let worker_unit_active = if worker_unit_installed {
+            self.is_service_active(PEER_TRANSCODE_WORKER_UNIT).await
+        } else {
+            false
+        };
+
+        Ok(self
+            .finish_app_inspection(disk, worker_unit_installed, worker_unit_active)
+            .await)
+    }
+
+    /// Inspects all registered transcode apps in [`TranscodeAppId::ALL`] order, querying the
+    /// shared worker unit state at most once per call.
     pub async fn inspect_all_apps(&self) -> Result<TranscodeAppsInspection, PeerTranscodeError> {
-        let mut apps = Vec::with_capacity(TranscodeAppId::ALL.len());
-        for app in TranscodeAppId::ALL {
-            apps.push(self.inspect_app_paths(app).await?);
+        let (worker_unit_installed, disk_entries) = {
+            let (_mem_guard, _file_lock) = self.acquire_transcode_read_locks().await?;
+            let shim_disk = self.config.shim_dir.join("ffmpeg");
+            let shim_path = self.logical_path(&shim_disk);
+            let shim_installed = self.is_shim_installed_locked();
+            let worker_unit_installed = self.is_worker_unit_installed_locked();
+            let mut entries = Vec::with_capacity(TranscodeAppId::ALL.len());
+            for app in TranscodeAppId::ALL {
+                entries.push(self.inspect_app_disk_state_locked(
+                    app,
+                    &shim_path,
+                    shim_installed,
+                    worker_unit_installed,
+                )?);
+            }
+            (worker_unit_installed, entries)
+        };
+
+        let worker_unit_active = if worker_unit_installed {
+            self.is_service_active(PEER_TRANSCODE_WORKER_UNIT).await
+        } else {
+            false
+        };
+
+        let mut apps = Vec::with_capacity(disk_entries.len());
+        for disk in disk_entries {
+            apps.push(
+                self.finish_app_inspection(disk, worker_unit_installed, worker_unit_active)
+                    .await,
+            );
         }
         Ok(TranscodeAppsInspection { apps })
     }
@@ -8553,12 +8840,17 @@ impl PeerTranscodeManager {
         let _unit_guard = self.acquire_unit_lock(desc.service_unit).await?;
         let shim_logical = self.logical_path(&self.config.shim_dir.join("ffmpeg"));
 
-        let (dropin_enabled, dropin_ready, shim_installed) = {
+        let (dropin_enabled, dropin_ready, dropin_has_tc_group, shim_installed) = {
             let (_mem_guard, _file_lock) = self.acquire_transcode_read_locks().await?;
             let shim_installed = self.is_shim_installed_locked();
-            let (enabled, has_ffmpeg_env, _) =
+            let (enabled, has_ffmpeg_env, has_tc_group) =
                 self.inspect_app_dropin_state_locked(app, &shim_logical);
-            (enabled, enabled && has_ffmpeg_env, shim_installed)
+            (
+                enabled,
+                enabled && has_ffmpeg_env,
+                has_tc_group,
+                shim_installed,
+            )
         };
 
         // Handle deferred revert when Silo was disabled while busy.
@@ -8658,7 +8950,9 @@ impl PeerTranscodeManager {
                 !running || running_ffmpeg.as_deref().map(str::trim) == Some(shim_logical.trim())
             }
         };
-        if already_using_shim {
+        let needs_transcode_group =
+            running && dropin_has_tc_group && self.pid_missing_transcode_group(pid);
+        if already_using_shim && !needs_transcode_group {
             return Ok(TranscodeMutationReport {
                 changed: false,
                 detail: format!("{} is already using the transcode shim", desc.display_name),
@@ -8724,6 +9018,11 @@ impl PeerTranscodeManager {
         let validated_entries = validate_transcode_export_entries(entries)?;
 
         let (_mem_guard, _file_lock) = self.acquire_transcode_write_locks(true).await?;
+
+        // Enforce registered-app path allowlist and host service-account (uid, gid) match.
+        for entry in &validated_entries {
+            self.validate_export_entry_for_registered_apps_locked(entry)?;
+        }
 
         // Verify every exported directory exists locally without symlink traversal and inspect st_dev.
         let mut entries_with_dev: Vec<(TranscodeExportEntry, u64)> =

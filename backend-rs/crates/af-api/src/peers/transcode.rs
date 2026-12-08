@@ -115,6 +115,10 @@ const LOCAL_CAPS_CACHE_TTL: Duration = Duration::from_secs(60);
 const LOCAL_LOAD_CACHE_TTL: Duration = Duration::from_secs(2);
 const APP_ATTRIBUTION_CACHE_TTL: Duration = Duration::from_secs(30);
 const APP_ATTRIBUTION_MISS_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+const APP_ATTRIBUTION_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+const APP_ATTRIBUTION_FAILED_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+const APP_ATTRIBUTION_REFRESH_TIMEOUT: Duration = Duration::from_millis(750);
+const APP_ATTRIBUTION_NEGATIVE_CACHE_MAX_ENTRIES: usize = 256;
 const LOCAL_TRACKED_PID_MAX_AGE: Duration = Duration::from_secs(12 * 3600);
 const ADMIN_TRANSCODE_BODY_LIMIT_BYTES: usize = 32 * 1024;
 const WORKER_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
@@ -476,6 +480,11 @@ struct CachedAppAttribution {
     /// Enabled apps (`dropin_enabled == true`) keyed by controller service-user UID ->
     /// `(TranscodeAppId, canonical exported roots)`.
     by_uid: HashMap<u32, (TranscodeAppId, Vec<String>)>,
+    /// Canonical roots (`cache_root` + inspected transcode/tmp/cache dirs) for every registered
+    /// app, used by cross-app path isolation checks.
+    roots_by_app: HashMap<TranscodeAppId, Vec<String>>,
+    /// Unknown or disabled UIDs recently confirmed absent from a fresh inspection.
+    negative_uids: HashMap<u32, Instant>,
 }
 
 enum AppAttributionLookup {
@@ -600,6 +609,8 @@ pub(crate) struct TranscodeRuntimeState {
     app_restart_pending: StdMutex<HashSet<TranscodeAppId>>,
     app_reconcile_restart_attempted: StdMutex<HashSet<TranscodeAppId>>,
     app_attribution_cache: StdMutex<Option<CachedAppAttribution>>,
+    app_attribution_refresh_lock: TokioMutex<()>,
+    app_attribution_last_refresh_failed_at: StdMutex<Option<Instant>>,
     #[cfg(test)]
     peer_uid_override: StdMutex<Option<u32>>,
     dispatcher_socket_override: StdMutex<Option<PathBuf>>,
@@ -633,6 +644,8 @@ impl TranscodeRuntimeState {
             app_restart_pending: StdMutex::new(HashSet::new()),
             app_reconcile_restart_attempted: StdMutex::new(HashSet::new()),
             app_attribution_cache: StdMutex::new(None),
+            app_attribution_refresh_lock: TokioMutex::new(()),
+            app_attribution_last_refresh_failed_at: StdMutex::new(None),
             #[cfg(test)]
             peer_uid_override: StdMutex::new(None),
             dispatcher_socket_override: StdMutex::new(None),
@@ -944,6 +957,13 @@ impl TranscodeRuntimeState {
         }
     }
 
+    pub(crate) fn is_app_restart_pending(&self, app: TranscodeAppId) -> bool {
+        self.app_restart_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&app)
+    }
+
     pub(crate) fn is_app_reconcile_restart_attempted(&self, app: TranscodeAppId) -> bool {
         self.app_reconcile_restart_attempted
             .lock()
@@ -988,6 +1008,10 @@ impl TranscodeRuntimeState {
             .app_attribution_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .app_attribution_last_refresh_failed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) fn update_app_attribution_cache_from_inspection(
@@ -995,7 +1019,20 @@ impl TranscodeRuntimeState {
         inspection: &TranscodeAppsInspection,
     ) {
         let mut by_uid = HashMap::new();
+        let mut roots_by_app: HashMap<TranscodeAppId, Vec<String>> = HashMap::new();
         for app_paths in &inspection.apps {
+            let mut app_roots = collect_app_export_roots(app_paths);
+            let cache_root = app_paths
+                .app
+                .descriptor()
+                .cache_root
+                .trim_end_matches('/')
+                .to_string();
+            if !cache_root.is_empty() && !app_roots.iter().any(|r| r == &cache_root) {
+                app_roots.push(cache_root);
+            }
+            roots_by_app.insert(app_paths.app, app_roots);
+
             if !app_paths.dropin_enabled {
                 continue;
             }
@@ -1014,27 +1051,135 @@ impl TranscodeRuntimeState {
             .unwrap_or_else(|e| e.into_inner()) = Some(CachedAppAttribution {
             fetched_at: Instant::now(),
             by_uid,
+            roots_by_app,
+            negative_uids: HashMap::new(),
         });
+        *self
+            .app_attribution_last_refresh_failed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn lookup_cached_app_for_uid(&self, uid: u32) -> AppAttributionLookup {
-        let guard = self
+    fn record_negative_app_attribution_uid(&self, uid: u32) {
+        let mut guard = self
             .app_attribution_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(cached) = guard.as_ref() else {
-            return AppAttributionLookup::MissCanRefresh;
+        let Some(cached) = guard.as_mut() else {
+            return;
         };
-        let elapsed = cached.fetched_at.elapsed();
-        if elapsed < APP_ATTRIBUTION_CACHE_TTL {
-            if let Some((app, roots)) = cached.by_uid.get(&uid) {
-                return AppAttributionLookup::Hit(*app, roots.clone());
-            }
-            if elapsed < APP_ATTRIBUTION_MISS_REFRESH_COOLDOWN {
-                return AppAttributionLookup::MissFresh;
+        let now = Instant::now();
+        cached.negative_uids.retain(|_, ts| {
+            now.saturating_duration_since(*ts) < APP_ATTRIBUTION_NEGATIVE_CACHE_TTL
+        });
+        if cached.negative_uids.len() >= APP_ATTRIBUTION_NEGATIVE_CACHE_MAX_ENTRIES {
+            if let Some(oldest_uid) = cached
+                .negative_uids
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(&u, _)| u)
+            {
+                cached.negative_uids.remove(&oldest_uid);
             }
         }
+        cached.negative_uids.insert(uid, now);
+    }
+
+    fn record_app_attribution_refresh_failure(&self) {
+        *self
+            .app_attribution_last_refresh_failed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    fn lookup_cached_app_for_uid(&self, uid: u32) -> AppAttributionLookup {
+        {
+            let guard = self
+                .app_attribution_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                let elapsed = cached.fetched_at.elapsed();
+                if elapsed < APP_ATTRIBUTION_CACHE_TTL {
+                    if let Some((app, roots)) = cached.by_uid.get(&uid) {
+                        return AppAttributionLookup::Hit(*app, roots.clone());
+                    }
+                    if elapsed < APP_ATTRIBUTION_MISS_REFRESH_COOLDOWN {
+                        return AppAttributionLookup::MissFresh;
+                    }
+                    if cached
+                        .negative_uids
+                        .get(&uid)
+                        .is_some_and(|ts| ts.elapsed() < APP_ATTRIBUTION_NEGATIVE_CACHE_TTL)
+                    {
+                        return AppAttributionLookup::MissFresh;
+                    }
+                }
+            }
+        }
+        let failed_guard = self
+            .app_attribution_last_refresh_failed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if failed_guard
+            .as_ref()
+            .is_some_and(|ts| ts.elapsed() < APP_ATTRIBUTION_FAILED_REFRESH_COOLDOWN)
+        {
+            return AppAttributionLookup::MissFresh;
+        }
         AppAttributionLookup::MissCanRefresh
+    }
+
+    fn forbidden_cross_app_roots(
+        &self,
+        source_app: TranscodeAppId,
+        own_exported_roots: &[String],
+    ) -> Vec<String> {
+        let mut forbidden: Vec<String> = Vec::new();
+        let mut push_root = |raw: &str| {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.starts_with('/')
+                && trimmed.len() > 1
+                && !forbidden.iter().any(|r| r == trimmed)
+            {
+                forbidden.push(trimmed.to_string());
+            }
+        };
+
+        let cached_roots_by_app = self
+            .app_attribution_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.roots_by_app.clone())
+            .unwrap_or_default();
+
+        for other_app in TranscodeAppId::ALL {
+            if other_app == source_app {
+                continue;
+            }
+            push_root(other_app.descriptor().cache_root);
+            for state_dir in app_private_state_dirs(other_app) {
+                push_root(state_dir);
+            }
+            if let Some(inspected_roots) = cached_roots_by_app.get(&other_app) {
+                for root in inspected_roots {
+                    let overlaps_own = own_exported_roots.iter().any(|own| {
+                        path_within_component_root(own, root)
+                            || path_within_component_root(root, own)
+                    });
+                    if !overlaps_own {
+                        push_root(root);
+                    }
+                }
+            }
+        }
+
+        // App configuration/secret directories are never valid remote transcode targets for any app.
+        push_root("/etc/jellyfin");
+        push_root("/etc/silo");
+
+        forbidden
     }
 
     #[cfg(test)]
@@ -5326,6 +5471,240 @@ pub(crate) async fn start_dispatcher_if_configured(runtime: &Arc<PeerRuntime>) {
     reconcile_dispatcher_if_configured(runtime).await;
 }
 
+fn is_deferred_restart_report(report: &TranscodeMutationReport) -> bool {
+    let detail = report.detail.to_ascii_lowercase();
+    detail.contains("active ffmpeg")
+        || detail.contains("active transcode")
+        || (detail.contains("deferred") && detail.contains("restart"))
+}
+
+fn app_private_state_dirs(app: TranscodeAppId) -> &'static [&'static str] {
+    match app {
+        TranscodeAppId::Jellyfin => &["/var/lib/jellyfin", "/etc/jellyfin"],
+        TranscodeAppId::Silo => &["/var/lib/silo", "/etc/silo"],
+    }
+}
+
+fn path_within_component_root(path: &str, root: &str) -> bool {
+    argv::path_within_root_component_boundary(path.trim(), root.trim())
+}
+
+fn normalize_lexical_abs_path(raw: &str, cwd: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let joined = if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else if cwd.starts_with('/') {
+        format!("{}/{trimmed}", cwd.trim_end_matches('/'))
+    } else {
+        return None;
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", parts.join("/")))
+    }
+}
+
+fn unescape_ffmpeg_path_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+        || (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Checks whether a job attributed to `source_app` references any path (via `cwd`, `env_subset`,
+/// or `args`) inside `forbidden_roots` (another registered app's cache/state directories or
+/// `/etc/{jellyfin,silo}`). Uses `af_transcode::argv::extract_referenced_paths` and
+/// `af_transcode::argv::path_within_root_component_boundary` plus `cwd`, `env_subset`, `-/...`
+/// file-value flag, and defense-in-depth checks.
+fn first_cross_app_isolation_violation(
+    source_app: TranscodeAppId,
+    args: &[String],
+    cwd: &str,
+    env_subset: &[(String, String)],
+    forbidden_roots: &[String],
+) -> Option<String> {
+    if forbidden_roots.is_empty() {
+        return None;
+    }
+
+    let check_path = |raw: &str| -> Option<String> {
+        if raw.contains('\0') {
+            return Some("contains null byte".to_string());
+        }
+        let normalized = normalize_lexical_abs_path(raw, cwd)?;
+        for root in forbidden_roots {
+            if path_within_component_root(&normalized, root) {
+                return Some(format!(
+                    "path '{normalized}' lies inside restricted app root '{root}'"
+                ));
+            }
+        }
+        None
+    };
+
+    // 1. Validate `cwd` itself.
+    if cwd.contains('\0') {
+        return Some(format!(
+            "cross-app isolation ({}): cwd contains null byte",
+            source_app.as_str()
+        ));
+    }
+    if let Some(reason) = check_path(cwd) {
+        return Some(format!(
+            "cross-app isolation ({}): cwd {reason}",
+            source_app.as_str()
+        ));
+    }
+
+    // 2. Validate `env_subset` entries (TMPDIR, FONTCONFIG_FILE, FFREPORT, etc.).
+    for (key, val) in env_subset {
+        if val.contains('\0') {
+            return Some(format!(
+                "cross-app isolation ({}): env {key} contains null byte",
+                source_app.as_str()
+            ));
+        }
+        if let Some(reason) = check_path(val) {
+            return Some(format!(
+                "cross-app isolation ({}): env {key} {reason}",
+                source_app.as_str()
+            ));
+        }
+        for segment in val.split(':') {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(reason) = check_path(trimmed) {
+                return Some(format!(
+                    "cross-app isolation ({}): env {key} {reason}",
+                    source_app.as_str()
+                ));
+            }
+            if let Some((_, rhs)) = trimmed.split_once('=') {
+                if let Some(reason) = check_path(rhs) {
+                    return Some(format!(
+                        "cross-app isolation ({}): env {key} {reason}",
+                        source_app.as_str()
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Validate all filesystem paths extracted by `af_transcode::argv::extract_referenced_paths`
+    //    (covers `-i`, outputs, file-taking CLI options, `-f tee` slaves, protocol wrappers, and
+    //    filtergraph file args), plus `-/...` file-value flags and raw defense-in-depth checks.
+    for (idx, arg) in args.iter().enumerate() {
+        if arg.contains('\0') {
+            return Some(format!(
+                "cross-app isolation ({}): argv contains null byte",
+                source_app.as_str()
+            ));
+        }
+        if arg.starts_with("-/") {
+            if let Some(val) = args.get(idx + 1) {
+                if let Some(reason) = check_path(val) {
+                    return Some(format!(
+                        "cross-app isolation ({}): argv {arg} {reason}",
+                        source_app.as_str()
+                    ));
+                }
+            }
+        }
+    }
+
+    for referenced in argv::extract_referenced_paths(args, cwd) {
+        if let Some(reason) = check_path(&referenced) {
+            return Some(format!(
+                "cross-app isolation ({}): argv {reason}",
+                source_app.as_str()
+            ));
+        }
+    }
+
+    // Defense-in-depth: also inspect raw/unescaped argv tokens for embedded forbidden roots
+    // (e.g. unknown filter option names or `--flag=/var/lib/jellyfin/...`).
+    for arg in args {
+        let unescaped = unescape_ffmpeg_path_value(arg);
+        if unescaped.starts_with('/') || unescaped.contains("..") {
+            if let Some(reason) = check_path(&unescaped) {
+                return Some(format!(
+                    "cross-app isolation ({}): argv {reason}",
+                    source_app.as_str()
+                ));
+            }
+        }
+        if let Some((_, rhs)) = unescaped.split_once('=') {
+            let clean_rhs = unescape_ffmpeg_path_value(rhs);
+            if clean_rhs.starts_with('/') || clean_rhs.contains("..") {
+                if let Some(reason) = check_path(&clean_rhs) {
+                    return Some(format!(
+                        "cross-app isolation ({}): argv {reason}",
+                        source_app.as_str()
+                    ));
+                }
+            }
+        }
+        for root in forbidden_roots {
+            if let Some(idx) = unescaped.find(root.as_str()) {
+                let before_ok = idx == 0
+                    || !unescaped[..idx]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                let after = &unescaped[idx + root.len()..];
+                let after_ok = after.is_empty()
+                    || after.starts_with('/')
+                    || after.starts_with(':')
+                    || after.starts_with(',')
+                    || after.starts_with(';')
+                    || after.starts_with('\'')
+                    || after.starts_with('"')
+                    || after.starts_with('|');
+                if before_ok && after_ok {
+                    return Some(format!(
+                        "cross-app isolation ({}): argv references restricted app root '{root}'",
+                        source_app.as_str()
+                    ));
+                }
+            }
+        }
+    }
+
+    None
+}
+
 async fn maybe_reconcile_app_restart_when_idle(runtime: &Arc<PeerRuntime>, app: TranscodeAppId) {
     if runtime
         .transcode_state
@@ -5395,11 +5774,7 @@ async fn maybe_reconcile_app_restart_when_idle(runtime: &Arc<PeerRuntime>, app: 
                 "Restarted idle app service to activate updated transcode drop-in"
             );
         }
-        Ok(report)
-            if !report.changed
-                && (report.detail.contains("active ffmpeg")
-                    || report.detail.contains("active transcode")) =>
-        {
+        Ok(report) if !report.changed && is_deferred_restart_report(&report) => {
             runtime.transcode_state.set_app_restart_pending(app, true);
             tracing::info!(
                 app = app.as_str(),
@@ -5457,6 +5832,9 @@ pub(crate) async fn reconcile_dispatcher_if_configured(runtime: &Arc<PeerRuntime
         .await
         .unwrap_or(false);
     if !has_identity {
+        for app in runtime.transcode_state.pending_restart_apps() {
+            maybe_reconcile_app_restart_when_idle(runtime, app).await;
+        }
         return;
     }
 
@@ -5485,10 +5863,16 @@ pub(crate) async fn reconcile_dispatcher_if_configured(runtime: &Arc<PeerRuntime
         if let Err(err) = ensure_dispatcher_started(runtime).await {
             tracing::warn!(%err, "Failed starting transcode dispatcher during reconciliation");
         }
-        for app in &inspection.apps {
-            if app.dropin_enabled && app.shim_installed && app.restart_required {
-                maybe_reconcile_app_restart_when_idle(runtime, app.app).await;
-            }
+    }
+    // Reconcile deferred restarts for BOTH enabled apps (to adopt the shim) and disabled apps
+    // (to revert off the shim once idle, even when zero apps remain enabled or after API restart).
+    for app in &inspection.apps {
+        let needs_enabled_restart =
+            app.dropin_enabled && app.shim_installed && app.restart_required;
+        let needs_disabled_revert_restart = !app.dropin_enabled && app.restart_required;
+        let has_pending_restart = runtime.transcode_state.is_app_restart_pending(app.app);
+        if needs_enabled_restart || needs_disabled_revert_restart || has_pending_restart {
+            maybe_reconcile_app_restart_when_idle(runtime, app.app).await;
         }
     }
 }
@@ -5638,10 +6022,13 @@ async fn is_outbound_transcode_grant_still_active(runtime: &PeerRuntime, link_id
 }
 
 /// Resolves a dispatcher Unix socket `SO_PEERCRED` UID to its enabled [`TranscodeAppId`] and
-/// canonical exported app directories, refreshing the cache once on miss (rate-limited).
-async fn resolve_enabled_app_for_peer_uid(
+/// canonical exported app directories, coalescing concurrent cache refreshes (single-flight),
+/// bounding the runner RPC inside the connection's `start_deadline`, and briefly negative-caching
+/// unknown/disabled UIDs.
+pub(super) async fn resolve_enabled_app_for_peer_uid(
     runtime: &PeerRuntime,
     peer_uid: Option<u32>,
+    start_deadline: tokio::time::Instant,
 ) -> Option<(TranscodeAppId, Vec<String>)> {
     let uid = peer_uid?;
     match runtime.transcode_state.lookup_cached_app_for_uid(uid) {
@@ -5650,15 +6037,58 @@ async fn resolve_enabled_app_for_peer_uid(
         AppAttributionLookup::MissCanRefresh => {}
     }
 
-    let (inspection, inspected) = inspect_all_apps_best_effort(runtime).await;
-    if inspected {
-        runtime
-            .transcode_state
-            .update_app_attribution_cache_from_inspection(&inspection);
-    }
+    let refresh_deadline =
+        start_deadline.min(tokio::time::Instant::now() + APP_ATTRIBUTION_REFRESH_TIMEOUT);
+    let Ok(_refresh_guard) = tokio::time::timeout_at(
+        refresh_deadline,
+        runtime.transcode_state.app_attribution_refresh_lock.lock(),
+    )
+    .await
+    else {
+        tracing::warn!(
+            peer_uid = uid,
+            "Timed out waiting for single-flight app attribution refresh; returning Frame::RunLocal"
+        );
+        return None;
+    };
+
+    // Re-check after acquiring the single-flight lock: another concurrent connection may already
+    // have populated the cache or recorded a recent negative/failed refresh.
     match runtime.transcode_state.lookup_cached_app_for_uid(uid) {
-        AppAttributionLookup::Hit(app, roots) => Some((app, roots)),
-        AppAttributionLookup::MissCanRefresh | AppAttributionLookup::MissFresh => None,
+        AppAttributionLookup::Hit(app, roots) => return Some((app, roots)),
+        AppAttributionLookup::MissFresh => return None,
+        AppAttributionLookup::MissCanRefresh => {}
+    }
+
+    match tokio::time::timeout_at(refresh_deadline, inspect_all_apps_best_effort(runtime)).await {
+        Ok((_, true)) => {
+            // `inspect_all_apps_best_effort` already updated `app_attribution_cache` on success.
+            match runtime.transcode_state.lookup_cached_app_for_uid(uid) {
+                AppAttributionLookup::Hit(app, roots) => Some((app, roots)),
+                AppAttributionLookup::MissCanRefresh | AppAttributionLookup::MissFresh => {
+                    runtime
+                        .transcode_state
+                        .record_negative_app_attribution_uid(uid);
+                    None
+                }
+            }
+        }
+        Ok((_, false)) => {
+            runtime
+                .transcode_state
+                .record_app_attribution_refresh_failure();
+            None
+        }
+        Err(_) => {
+            runtime
+                .transcode_state
+                .record_app_attribution_refresh_failure();
+            tracing::warn!(
+                peer_uid = uid,
+                "Timed out inspecting transcode apps for UID attribution; returning Frame::RunLocal"
+            );
+            None
+        }
     }
 }
 
@@ -5708,7 +6138,7 @@ async fn handle_dispatcher_connection(
     // SO_PEERCRED attribution (Decision 5): map peer UID to an ENABLED registered app.
     // Unknown or disabled UIDs cleanly receive Frame::RunLocal so the shim runs locally.
     let Some((source_app, exported_roots)) =
-        resolve_enabled_app_for_peer_uid(&runtime, peer_uid).await
+        resolve_enabled_app_for_peer_uid(&runtime, peer_uid, start_deadline).await
     else {
         tracing::info!(
             ?peer_uid,
@@ -5729,6 +6159,51 @@ async fn handle_dispatcher_connection(
     // locally on the controller without contacting any remote worker.
     let required_cap = argv::required_capability(&start_req.args);
     let local_resource = LocalJobResource::for_capability(&required_cap);
+
+    // Cross-app isolation (S-03): force RunLocal whenever cwd, env_subset, or any argv path
+    // references another registered app's cache_root or private state dirs, or /etc/{jellyfin,silo}.
+    let forbidden_cross_app_roots = runtime
+        .transcode_state
+        .forbidden_cross_app_roots(source_app, &exported_roots);
+    if let Some(cross_app_reason) = first_cross_app_isolation_violation(
+        source_app,
+        &start_req.args,
+        &start_req.cwd,
+        &start_req.env_subset,
+        &forbidden_cross_app_roots,
+    ) {
+        tracing::warn!(
+            source_app = source_app.as_str(),
+            reason = %cross_app_reason,
+            "Transcode job references a restricted cross-app path; returning Frame::RunLocal"
+        );
+        let job_id = Uuid::new_v4().to_string();
+        let request_id = format!("tc-{}", Uuid::new_v4().simple());
+        let now_rfc = runtime.now().to_rfc3339();
+        runtime
+            .transcode_state
+            .record_local_job_pid(peer_pid, local_resource);
+        let _ = tokio::time::timeout(
+            DEFAULT_FRAME_WRITE_TIMEOUT,
+            write_frame(&mut shim_writer, &Frame::RunLocal),
+        )
+        .await;
+        insert_transcode_job_row(
+            &runtime,
+            TranscodeJob {
+                id: job_id,
+                link_id: None,
+                started_at: now_rfc.clone(),
+                ended_at: Some(now_rfc),
+                exit_code: None,
+                request_id: Some(request_id),
+                ran_locally: true,
+                source_app: source_app_str,
+            },
+        )
+        .await;
+        return;
+    }
 
     let exported_root_refs: Vec<&str> = exported_roots.iter().map(String::as_str).collect();
     if let Some(force_local_reason) =
@@ -6573,15 +7048,37 @@ async fn persist_worker_parity_outcome(
         .await;
 }
 
-async fn run_worker_parity_test(
+fn parity_apps_for_inspection(apps_snapshot: &TranscodeAppsInspection) -> Vec<TranscodeAppPaths> {
+    let enabled: Vec<TranscodeAppPaths> = apps_snapshot
+        .apps
+        .iter()
+        .filter(|app| app.dropin_enabled)
+        .cloned()
+        .collect();
+    if !enabled.is_empty() {
+        return enabled;
+    }
+    let installed: Vec<TranscodeAppPaths> = apps_snapshot
+        .apps
+        .iter()
+        .filter(|app| {
+            app.installed && app.uid.is_some_and(|u| u > 0) && app.gid.is_some_and(|g| g > 0)
+        })
+        .cloned()
+        .collect();
+    if !installed.is_empty() {
+        return installed;
+    }
+    vec![primary_app_entry(apps_snapshot)]
+}
+
+async fn run_worker_parity_test_for_apps(
     runtime: &PeerRuntime,
     link: &PeerLink,
-    transcode_temp_dir: &str,
-    tmp_dir: &str,
+    apps_snapshot: &TranscodeAppsInspection,
 ) -> ParityTestResultView {
     let started = Instant::now();
     let timeout = runtime.transcode_state.parity_timeout();
-    let deadline = tokio::time::Instant::now() + timeout;
 
     let parity_override = runtime
         .transcode_state
@@ -6590,17 +7087,39 @@ async fn run_worker_parity_test(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let use_local_fs = parity_override.is_some();
-    let effective_dir = parity_override.unwrap_or_else(|| PathBuf::from(transcode_temp_dir));
+    let parity_apps = parity_apps_for_inspection(apps_snapshot);
+    let multi_app = parity_apps.len() > 1;
 
-    let outcome = execute_parity_test_inner(
-        runtime,
-        link,
-        &effective_dir,
-        tmp_dir,
-        use_local_fs,
-        deadline,
-    )
-    .await;
+    let mut seen_targets: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut outcome: Result<(), String> = Ok(());
+
+    for app_paths in &parity_apps {
+        let effective_dir = parity_override
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&app_paths.transcoding_temp_path));
+        if !seen_targets.insert((effective_dir.clone(), app_paths.tmp_dir.clone())) {
+            continue;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        if let Err(msg) = execute_parity_test_inner(
+            runtime,
+            link,
+            &effective_dir,
+            &app_paths.tmp_dir,
+            use_local_fs,
+            deadline,
+        )
+        .await
+        {
+            outcome = Err(if multi_app {
+                format!("{}: {msg}", app_paths.app.descriptor().display_name)
+            } else {
+                msg
+            });
+            break;
+        }
+    }
+
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let (ok, error) = match outcome {
@@ -7360,7 +7879,10 @@ async fn dispatch_restart_app_if_idle(
     }
 }
 
-fn build_app_views(inspection: &TranscodeAppsInspection) -> Vec<TranscodeAppView> {
+fn build_app_views(
+    inspection: &TranscodeAppsInspection,
+    deferred_restart_apps: &HashSet<TranscodeAppId>,
+) -> Vec<TranscodeAppView> {
     TranscodeAppId::ALL
         .into_iter()
         .map(|app_id| {
@@ -7381,7 +7903,7 @@ fn build_app_views(inspection: &TranscodeAppsInspection) -> Vec<TranscodeAppView
                 enabled: paths.dropin_enabled,
                 shim_active,
                 transcode_dir: paths.transcoding_temp_path,
-                restart_required: paths.restart_required,
+                restart_required: paths.restart_required || deferred_restart_apps.contains(&app_id),
                 env_access_issue: paths.transcode_env_access_issue,
                 shim_access_issue: paths.shim_access_issue,
                 running_ffmpeg: paths.running_ffmpeg,
@@ -7394,6 +7916,17 @@ async fn build_transcode_config_response(
     runtime: &PeerRuntime,
     parity_result: Option<ParityTestResultView>,
 ) -> Result<TranscodeConfigResponse, PeerError> {
+    let empty_deferred = HashSet::new();
+    build_transcode_config_response_with_inspection(runtime, parity_result, None, &empty_deferred)
+        .await
+}
+
+async fn build_transcode_config_response_with_inspection(
+    runtime: &PeerRuntime,
+    parity_result: Option<ParityTestResultView>,
+    prefetched_inspection: Option<(TranscodeAppsInspection, bool)>,
+    deferred_restart_apps: &HashSet<TranscodeAppId>,
+) -> Result<TranscodeConfigResponse, PeerError> {
     let server_name = runtime.local_server_name();
     let now = runtime.now();
     let local_caps = refresh_local_capabilities_if_stale(runtime).await;
@@ -7402,10 +7935,13 @@ async fn build_transcode_config_response(
     let local_active = runtime
         .transcode_state
         .prune_and_count_local_jobs_by_resource();
-    let (apps_inspection, inspected) = inspect_all_apps_best_effort(runtime).await;
+    let (apps_inspection, inspected) = match prefetched_inspection {
+        Some(pair) => pair,
+        None => inspect_all_apps_best_effort(runtime).await,
+    };
     let jf_paths = jellyfin_entry(&apps_inspection);
     let primary_paths = primary_app_entry(&apps_inspection);
-    let app_views = build_app_views(&apps_inspection);
+    let app_views = build_app_views(&apps_inspection, deferred_restart_apps);
     let dispatcher_active = runtime.transcode_state.is_dispatcher_active().await;
     let dispatcher_socket = runtime
         .transcode_state
@@ -7767,7 +8303,8 @@ async fn build_transcode_config_response(
         shim_access_issue,
         transcode_env_path,
         transcode_env_access_issue,
-        jellyfin_restart_required: jf_paths.restart_required,
+        jellyfin_restart_required: jf_paths.restart_required
+            || deferred_restart_apps.contains(&TranscodeAppId::Jellyfin),
         api_restart_scheduled: false,
         dispatch_policy: dispatch_policy_enum.as_str().to_string(),
         local_max_jobs: local_job_caps.gpu as i64,
@@ -8241,6 +8778,149 @@ pub(crate) async fn resync_worker_transcode_mounts_if_active_best_effort(
     }
 }
 
+/// Best-effort rollback of already-applied app toggles on mid-loop failure (L-05), followed by
+/// unconditional attribution-cache invalidation, dispatcher lifecycle reconciliation, and deferred
+/// API restart scheduling if `EnsureDispatcherDir` or dispatcher start required it.
+async fn rollback_and_reconcile_after_toggle_error(
+    runtime: &Arc<PeerRuntime>,
+    server: &str,
+    applied_toggles: Vec<(TranscodeAppId, bool)>,
+    ensure_dir_api_restart_required: bool,
+) {
+    let mut rollback_had_error = false;
+    for (app, restore_enabled) in applied_toggles.into_iter().rev() {
+        let rb_res = if restore_enabled {
+            dispatch_enable_app(runtime, app).await
+        } else {
+            dispatch_disable_app(runtime, app).await
+        };
+        match rb_res {
+            Ok(report) => {
+                runtime.transcode_state.clear_app_restart_state(app);
+                let mut deferred = is_deferred_restart_report(&report);
+                match dispatch_restart_app_if_idle(runtime, app).await {
+                    Ok(r) if r.changed => deferred = false,
+                    Ok(r) if is_deferred_restart_report(&r) => deferred = true,
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            app = app.as_str(),
+                            restore_enabled,
+                            %err,
+                            "Best-effort RestartAppIfIdle during multi-app PUT rollback failed"
+                        );
+                    }
+                }
+                if deferred {
+                    runtime.transcode_state.set_app_restart_pending(app, true);
+                }
+            }
+            Err(err) => {
+                rollback_had_error = true;
+                tracing::warn!(
+                    app = app.as_str(),
+                    restore_enabled,
+                    %err,
+                    "Best-effort rollback of previously toggled transcode app failed"
+                );
+            }
+        }
+    }
+
+    runtime.transcode_state.invalidate_app_attribution_cache();
+    let (apps_after_rb, _) = inspect_all_apps_best_effort(runtime).await;
+    let any_app_now_enabled = apps_after_rb.apps.iter().any(|a| a.dropin_enabled);
+    let mut schedule_restart = ensure_dir_api_restart_required;
+
+    if any_app_now_enabled {
+        if !runtime.transcode_state.is_dispatcher_active().await {
+            match ensure_dispatcher_started_checked(runtime).await {
+                Ok(_) => {
+                    if !runtime.transcode_state.has_dispatcher_socket_override()
+                        && lookup_group_gid(TRANSCODE_ACCESS_GROUP)
+                            .is_some_and(|gid| !process_has_gid(gid))
+                    {
+                        schedule_restart = true;
+                    }
+                }
+                Err(DispatcherStartError::RestartRequired(msg)) => {
+                    tracing::info!(
+                        reason = %msg,
+                        "Scheduling deferred aetherflow-api restart during toggle rollback reconciliation"
+                    );
+                    schedule_restart = true;
+                }
+                Err(DispatcherStartError::Fatal(err)) => {
+                    tracing::warn!(
+                        error = %err.detail().message,
+                        "Failed ensuring transcode dispatcher started during toggle rollback reconciliation"
+                    );
+                }
+            }
+        }
+
+        if rollback_had_error {
+            let server_c = server.to_string();
+            let existing_enabled_links: Vec<PeerLink> = runtime
+                .db
+                .read(server, "rollback_resync_workers", move |conn| {
+                    let workers = db_peers::list_transcode_workers(conn).map_err(|err| {
+                        PeerError::internal(&server_c, "rollback_resync_workers", err.to_string())
+                    })?;
+                    let links: HashMap<String, PeerLink> = db_peers::list_peer_links(conn)
+                        .map_err(|err| {
+                            PeerError::internal(
+                                &server_c,
+                                "rollback_resync_workers",
+                                err.to_string(),
+                            )
+                        })?
+                        .into_iter()
+                        .map(|l| (l.id.clone(), l))
+                        .collect();
+                    Ok(workers
+                        .into_iter()
+                        .filter(|w| w.enabled)
+                        .filter_map(|w| links.get(&w.link_id).cloned())
+                        .filter(|l| is_active_link_state(&l.state))
+                        .collect())
+                })
+                .await
+                .unwrap_or_default();
+            for link in existing_enabled_links {
+                if let Err(err) =
+                    setup_worker_path_parity_mounts(runtime, &link, &apps_after_rb).await
+                {
+                    let redacted = redact_sensitive_text(&err);
+                    tracing::warn!(
+                        link_id = %link.id,
+                        peer = %link.name,
+                        error = %redacted,
+                        "Best-effort worker export/mount resync failed after partial toggle rollback; marking parity_ok=false"
+                    );
+                    persist_worker_parity_outcome(runtime, &link.id, false, Some(&redacted)).await;
+                }
+            }
+        }
+    } else if runtime.transcode_state.is_dispatcher_active().await {
+        stop_dispatcher(runtime).await;
+    }
+
+    if schedule_restart {
+        if let Err(err) = runtime
+            .transcode_runner
+            .dispatch(&PeerTranscodeRequest::ScheduleApiRestart)
+            .await
+            .and_then(|r| r.into_mutation())
+        {
+            tracing::warn!(
+                %err,
+                "Best-effort ScheduleApiRestart failed during multi-app PUT rollback reconciliation"
+            );
+        }
+    }
+}
+
 async fn put_transcode_settings_inner(
     runtime: &Arc<PeerRuntime>,
     auth_user: &AuthUser,
@@ -8390,7 +9070,7 @@ async fn put_transcode_settings_inner(
     // Pre-validate that every app requested to be enabled is installed before mutating anything.
     let any_app_requested_enable = requested_apps.values().any(|&v| v);
     let any_app_requested_disable = requested_apps.values().any(|&v| !v);
-    if any_app_requested_enable {
+    let pre_apps_snapshot = if any_app_requested_enable {
         let (pre_apps, pre_inspected) = inspect_all_apps_best_effort(runtime).await;
         if pre_inspected {
             for (&app, &want_enable) in &requested_apps {
@@ -8414,10 +9094,18 @@ async fn put_transcode_settings_inner(
                 }
             }
         }
-    }
+        Some((pre_apps, pre_inspected))
+    } else {
+        None
+    };
 
     let client_ip = extract_client_ip_for_peer(headers, peer_ip);
     let mut need_api_restart = false;
+    let mut deferred_restart_apps: HashSet<TranscodeAppId> = HashSet::new();
+    let mut newly_enabled_apps: Vec<TranscodeAppId> = Vec::new();
+    let mut latest_inspection: Option<(TranscodeAppsInspection, bool)> = None;
+    let mut parity_result: Option<ParityTestResultView> = None;
+    let mut setup_failed_links: HashSet<String> = HashSet::new();
 
     // 0. Persist dispatch policy / local job cap settings when requested.
     if parsed_dispatch_policy.is_some()
@@ -8486,8 +9174,10 @@ async fn put_transcode_settings_inner(
 
     // 1. Toggle per-app distributed transcoding drop-ins & dispatcher lifecycle.
     if !requested_apps.is_empty() {
-        let mut newly_enabled_apps: Vec<TranscodeAppId> = Vec::new();
         let mut disabled_apps: Vec<TranscodeAppId> = Vec::new();
+        // Records `(app, restore_enabled)` for toggles that mutated state so mid-loop failures
+        // can roll back already-applied changes cleanly in reverse order.
+        let mut applied_toggles: Vec<(TranscodeAppId, bool)> = Vec::new();
         let mut ensure_dir_api_restart_required = false;
 
         if any_app_requested_enable {
@@ -8499,33 +9189,54 @@ async fn put_transcode_settings_inner(
                 .map_err(|err| map_transcode_runner_error(err, &server, "ensure_dispatcher_dir"))?;
             ensure_dir_api_restart_required = ensure_report.api_restart_required;
 
-            runtime
+            if let Err(err) = runtime
                 .transcode_runner
                 .dispatch(&PeerTranscodeRequest::InstallShim)
                 .await
                 .and_then(|resp| resp.into_mutation())
-                .map_err(|err| map_transcode_runner_error(err, &server, "install_shim"))?;
+            {
+                rollback_and_reconcile_after_toggle_error(
+                    runtime,
+                    &server,
+                    applied_toggles,
+                    ensure_dir_api_restart_required,
+                )
+                .await;
+                return Err(map_transcode_runner_error(err, &server, "install_shim"));
+            }
         }
 
+        let mut toggle_loop_err: Option<PeerError> = None;
         for (&app, &want_enable) in &requested_apps {
             let app_step = if want_enable {
                 format!("enable_{}", app.as_str())
             } else {
                 format!("disable_{}", app.as_str())
             };
+            let previously_enabled = pre_apps_snapshot
+                .as_ref()
+                .filter(|(_, inspected)| *inspected)
+                .and_then(|(apps, _)| apps.get(app))
+                .map(|a| a.dropin_enabled);
             if want_enable {
-                dispatch_enable_app(runtime, app)
-                    .await
-                    .map_err(|err| map_transcode_runner_error(err, &server, &app_step))?;
+                let enable_report = match dispatch_enable_app(runtime, app).await {
+                    Ok(report) => report,
+                    Err(err) => {
+                        toggle_loop_err = Some(map_transcode_runner_error(err, &server, &app_step));
+                        break;
+                    }
+                };
+                if previously_enabled == Some(false)
+                    || (previously_enabled.is_none() && enable_report.changed)
+                {
+                    applied_toggles.push((app, false));
+                }
                 runtime.transcode_state.clear_app_restart_state(app);
 
                 match dispatch_restart_app_if_idle(runtime, app).await {
-                    Ok(report)
-                        if !report.changed
-                            && (report.detail.contains("active ffmpeg")
-                                || report.detail.contains("active transcode")) =>
-                    {
+                    Ok(report) if !report.changed && is_deferred_restart_report(&report) => {
                         runtime.transcode_state.set_app_restart_pending(app, true);
+                        deferred_restart_apps.insert(app);
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -8535,14 +9246,17 @@ async fn put_transcode_settings_inner(
                             "Best-effort RestartAppIfIdle after EnableApp failed; will reconcile when idle"
                         );
                         runtime.transcode_state.set_app_restart_pending(app, true);
+                        deferred_restart_apps.insert(app);
                     }
                 }
 
                 // For Jellyfin, ask Jellyfin's API as a second opinion (retrying briefly if
                 // Jellyfin is configured and still booting); if it reports another path, roll back.
                 if app == TranscodeAppId::Jellyfin {
-                    let (apps_after_jf, _) = inspect_all_apps_best_effort(runtime).await;
-                    let expected_shim = jellyfin_entry(&apps_after_jf).shim_path;
+                    let expected_shim = pre_apps_snapshot
+                        .as_ref()
+                        .map(|(apps, _)| jellyfin_entry(apps).shim_path)
+                        .unwrap_or_else(|| DEFAULT_TRANSCODE_SHIM_PATH.to_string());
                     let probe = runtime
                         .transcode_state
                         .jellyfin_probe
@@ -8572,9 +9286,13 @@ async fn put_transcode_settings_inner(
                         JellyfinFfmpegProbeOutcome::Reported(reported)
                             if reported.trim() != expected_shim.trim() =>
                         {
-                            let _ = dispatch_disable_app(runtime, TranscodeAppId::Jellyfin).await;
-                            runtime.transcode_state.invalidate_app_attribution_cache();
-                            return Err(PeerError::conflict(
+                            if !applied_toggles
+                                .iter()
+                                .any(|(a, _)| *a == TranscodeAppId::Jellyfin)
+                            {
+                                applied_toggles.push((TranscodeAppId::Jellyfin, false));
+                            }
+                            toggle_loop_err = Some(PeerError::conflict(
                                 &server,
                                 "verify_jellyfin_ffmpeg",
                                 format!(
@@ -8584,16 +9302,22 @@ async fn put_transcode_settings_inner(
                                 ),
                                 "Check JELLYFIN_FFMPEG_OPT and JELLYFIN_ADDITIONAL_OPTS in /etc/default/jellyfin and any later jellyfin.service drop-ins for another --ffmpeg option, then retry",
                             ));
+                            break;
                         }
                         JellyfinFfmpegProbeOutcome::ReachableMissingPath => {
-                            let _ = dispatch_disable_app(runtime, TranscodeAppId::Jellyfin).await;
-                            runtime.transcode_state.invalidate_app_attribution_cache();
-                            return Err(PeerError::conflict(
+                            if !applied_toggles
+                                .iter()
+                                .any(|(a, _)| *a == TranscodeAppId::Jellyfin)
+                            {
+                                applied_toggles.push((TranscodeAppId::Jellyfin, false));
+                            }
+                            toggle_loop_err = Some(PeerError::conflict(
                                 &server,
                                 "verify_jellyfin_ffmpeg",
                                 "Jellyfin API responded without a reported ffmpeg path; rolled back Jellyfin transcode drop-in",
                                 "Verify Jellyfin encoding configuration and retry enabling distributed transcoding",
                             ));
+                            break;
                         }
                         JellyfinFfmpegProbeOutcome::Reported(_)
                         | JellyfinFfmpegProbeOutcome::NotConfiguredOrUnreachable => {}
@@ -8602,24 +9326,59 @@ async fn put_transcode_settings_inner(
 
                 newly_enabled_apps.push(app);
             } else {
-                dispatch_disable_app(runtime, app)
-                    .await
-                    .map_err(|err| map_transcode_runner_error(err, &server, &app_step))?;
+                let disable_report = match dispatch_disable_app(runtime, app).await {
+                    Ok(report) => report,
+                    Err(err) => {
+                        toggle_loop_err = Some(map_transcode_runner_error(err, &server, &app_step));
+                        break;
+                    }
+                };
+                if previously_enabled == Some(true)
+                    || (previously_enabled.is_none() && disable_report.changed)
+                {
+                    applied_toggles.push((app, true));
+                }
                 runtime.transcode_state.clear_app_restart_state(app);
+                let mut restart_deferred = is_deferred_restart_report(&disable_report);
 
-                if let Err(err) = dispatch_restart_app_if_idle(runtime, app).await {
-                    tracing::debug!(
-                        app = app.as_str(),
-                        %err,
-                        "Best-effort RestartAppIfIdle after DisableApp returned error"
-                    );
+                match dispatch_restart_app_if_idle(runtime, app).await {
+                    Ok(report) if report.changed => {
+                        restart_deferred = false;
+                    }
+                    Ok(report) if is_deferred_restart_report(&report) => {
+                        restart_deferred = true;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            app = app.as_str(),
+                            %err,
+                            "Best-effort RestartAppIfIdle after DisableApp returned error"
+                        );
+                    }
+                }
+                if restart_deferred {
+                    runtime.transcode_state.set_app_restart_pending(app, true);
+                    deferred_restart_apps.insert(app);
                 }
                 disabled_apps.push(app);
             }
         }
 
+        if let Some(err) = toggle_loop_err {
+            rollback_and_reconcile_after_toggle_error(
+                runtime,
+                &server,
+                applied_toggles,
+                ensure_dir_api_restart_required,
+            )
+            .await;
+            return Err(err);
+        }
+
         runtime.transcode_state.invalidate_app_attribution_cache();
-        let (apps_after_toggles, _) = inspect_all_apps_best_effort(runtime).await;
+        let (apps_after_toggles, inspected_after_toggles) =
+            inspect_all_apps_best_effort(runtime).await;
         let any_app_now_enabled = apps_after_toggles.apps.iter().any(|a| a.dropin_enabled);
 
         if any_app_now_enabled {
@@ -8649,17 +9408,21 @@ async fn put_transcode_settings_inner(
                         need_api_restart = true;
                     }
                     Err(DispatcherStartError::Fatal(err)) => {
-                        for app in &newly_enabled_apps {
-                            let _ = dispatch_disable_app(runtime, *app).await;
-                        }
-                        runtime.transcode_state.invalidate_app_attribution_cache();
+                        rollback_and_reconcile_after_toggle_error(
+                            runtime,
+                            &server,
+                            applied_toggles,
+                            ensure_dir_api_restart_required,
+                        )
+                        .await;
                         return Err(err);
                     }
                 }
             }
 
             // Resync already-enabled workers not explicitly updated in this request so added or
-            // removed app exports/mounts are updated immediately.
+            // removed app exports/mounts are updated immediately, and re-verify parity when a new
+            // app was enabled (PC-01).
             let updated_worker_ids: HashSet<&str> = validated_workers
                 .iter()
                 .map(|(link, _)| link.id.as_str())
@@ -8698,15 +9461,41 @@ async fn put_transcode_settings_inner(
                 if updated_worker_ids.contains(link.id.as_str()) {
                     continue;
                 }
+                let resync_started = Instant::now();
                 if let Err(err) =
                     setup_worker_path_parity_mounts(runtime, &link, &apps_after_toggles).await
                 {
+                    let redacted = redact_sensitive_text(&err);
                     tracing::warn!(
                         link_id = %link.id,
                         peer = %link.name,
-                        error = %redact_sensitive_text(&err),
-                        "Best-effort worker transcode export/mount resync failed after app toggle"
+                        error = %redacted,
+                        "Worker transcode export/mount resync failed after app toggle; marking parity_ok=false"
                     );
+                    persist_worker_parity_outcome(runtime, &link.id, false, Some(&redacted)).await;
+                    setup_failed_links.insert(link.id.clone());
+                    if parity_result.is_none()
+                        || explicit_parity_link
+                            .as_ref()
+                            .is_some_and(|l| l.id == link.id)
+                    {
+                        parity_result = Some(ParityTestResultView {
+                            link_id: link.id.clone(),
+                            ok: false,
+                            elapsed_ms: resync_started.elapsed().as_millis() as u64,
+                            error: Some(redacted),
+                        });
+                    }
+                } else if !newly_enabled_apps.is_empty()
+                    && !explicit_parity_link
+                        .as_ref()
+                        .is_some_and(|l| l.id == link.id)
+                {
+                    let res =
+                        run_worker_parity_test_for_apps(runtime, &link, &apps_after_toggles).await;
+                    if parity_result.is_none() {
+                        parity_result = Some(res);
+                    }
                 }
             }
 
@@ -8863,6 +9652,7 @@ async fn put_transcode_settings_inner(
                 )
                 .await;
         }
+        latest_inspection = Some((apps_after_toggles, inspected_after_toggles));
     }
 
     // 2. Toggle local transcode worker systemd service.
@@ -8947,14 +9737,19 @@ async fn put_transcode_settings_inner(
                 String::new(),
             )
             .await;
+        // Worker unit installed/active state changed; force a fresh inspection if needed below.
+        latest_inspection = None;
     }
 
     // 3. Apply per-worker updates (upsert weights/max_jobs/enabled, coordinate transcode exports
     //    and worker-side mounts/binds, and auto-run parity test on newly enabled workers).
-    let (apps_snapshot, _) = inspect_all_apps_best_effort(runtime).await;
-    let primary_paths = primary_app_entry(&apps_snapshot);
-    let mut parity_result: Option<ParityTestResultView> = None;
-    let mut setup_failed_links: HashSet<String> = HashSet::new();
+    //    Only inspect apps when step 3 or step 4 actually needs app paths and we do not already
+    //    hold a fresh post-toggle inspection (PC-05).
+    if (!validated_workers.is_empty() || explicit_parity_link.is_some())
+        && latest_inspection.is_none()
+    {
+        latest_inspection = Some(inspect_all_apps_best_effort(runtime).await);
+    }
 
     for (link, upd) in validated_workers {
         let lid = link.id.clone();
@@ -8988,9 +9783,13 @@ async fn put_transcode_settings_inner(
             .await?;
 
         if enabled {
+            let apps_snapshot = &latest_inspection
+                .as_ref()
+                .expect("latest_inspection populated when validated_workers is non-empty")
+                .0;
             let setup_started = Instant::now();
             if let Err(setup_err) =
-                setup_worker_path_parity_mounts(runtime, &link, &apps_snapshot).await
+                setup_worker_path_parity_mounts(runtime, &link, apps_snapshot).await
             {
                 let redacted = redact_sensitive_text(&setup_err);
                 tracing::warn!(
@@ -9010,14 +9809,8 @@ async fn put_transcode_settings_inner(
                 let explicit_same_link = explicit_parity_link
                     .as_ref()
                     .is_some_and(|l| l.id == link.id);
-                if !prev_parity_ok && !explicit_same_link {
-                    let res = run_worker_parity_test(
-                        runtime,
-                        &link,
-                        &primary_paths.transcoding_temp_path,
-                        &primary_paths.tmp_dir,
-                    )
-                    .await;
+                if (!prev_parity_ok || !newly_enabled_apps.is_empty()) && !explicit_same_link {
+                    let res = run_worker_parity_test_for_apps(runtime, &link, apps_snapshot).await;
                     parity_result = Some(res);
                 }
             }
@@ -9072,13 +9865,11 @@ async fn put_transcode_settings_inner(
     //    path-parity mount setup already failed for that exact link in step 3 above).
     if let Some(link) = explicit_parity_link {
         if !setup_failed_links.contains(&link.id) {
-            let res = run_worker_parity_test(
-                runtime,
-                &link,
-                &primary_paths.transcoding_temp_path,
-                &primary_paths.tmp_dir,
-            )
-            .await;
+            let apps_snapshot = &latest_inspection
+                .as_ref()
+                .expect("latest_inspection populated when explicit_parity_link is Some")
+                .0;
+            let res = run_worker_parity_test_for_apps(runtime, &link, apps_snapshot).await;
             runtime
                 .db
                 .record_audit(
@@ -9099,7 +9890,13 @@ async fn put_transcode_settings_inner(
         }
     }
 
-    let mut resp = build_transcode_config_response(runtime, parity_result).await?;
+    let mut resp = build_transcode_config_response_with_inspection(
+        runtime,
+        parity_result,
+        latest_inspection,
+        &deferred_restart_apps,
+    )
+    .await?;
 
     if need_api_restart {
         runtime
