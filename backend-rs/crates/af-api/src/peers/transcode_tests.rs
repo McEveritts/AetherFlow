@@ -9,10 +9,9 @@ use super::tests::{
 };
 use super::transcode::LocalJobCounts;
 use super::transcode::{
-    classify_dispatcher_force_local, cleanup_revoked_link_transcode_best_effort,
-    cleanup_revoked_link_transcode_locked, cleanup_worker_transcode_mounts_for_link,
-    ensure_dispatcher_started, prune_old_transcode_jobs, reconcile_dispatcher_if_configured,
-    stop_dispatcher, validate_worker_transcode_path_allowed, DispatcherForceLocalReason,
+    cleanup_revoked_link_transcode_best_effort, cleanup_revoked_link_transcode_locked,
+    cleanup_worker_transcode_mounts_for_link, ensure_dispatcher_started, prune_old_transcode_jobs,
+    reconcile_dispatcher_if_configured, stop_dispatcher, validate_worker_transcode_path_allowed,
     JellyfinFfmpegProbe, JellyfinFfmpegProbeOutcome, JellyfinPlaybackStatus, PeerTranscodeRunner,
     TranscodeRuntimeState, WorkerLoadSnapshot,
 };
@@ -903,6 +902,12 @@ for arg in "$@"; do
     continue
   fi
   case "$arg" in
+    --exit-code=*)
+      EXIT_CODE="${arg#--exit-code=}"
+      ;;
+    --sleep-pid-file=*)
+      SLEEP_PID_FILE="${arg#--sleep-pid-file=}"
+      ;;
     --exit-code|--sleep-pid-file)
       PREV="$arg"
       ;;
@@ -1135,7 +1140,7 @@ async fn end_to_end_local_fixture_relay_stdout_stderr_stdin_and_exit_code() {
                 "pipe:0".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -1148,7 +1153,8 @@ async fn end_to_end_local_fixture_relay_stdout_stderr_stdin_and_exit_code() {
         let stderr_str = String::from_utf8_lossy(&stderr);
         assert!(
             stderr_str.contains("-protocol_whitelist file,pipe,fd,crypto,data,subfile")
-                && stderr_str.contains("-i pipe:0 -c:v libx264 out.mkv"),
+                && stderr_str
+                    .contains("-i pipe:0 -c:v libx264 /var/cache/jellyfin/transcodes/out.mkv"),
             "unexpected stderr: {stderr_str}"
         );
     }
@@ -1163,11 +1169,10 @@ async fn end_to_end_local_fixture_relay_stdout_stderr_stdin_and_exit_code() {
             &[
                 "-i".into(),
                 "in.mkv".into(),
-                "--exit-code".into(),
-                "42".into(),
+                "--exit-code=42".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -1295,11 +1300,10 @@ async fn mid_job_link_and_grant_revocation_kills_remote_ffmpeg_and_releases_perm
                 args: vec![
                     "-i".into(),
                     "movie.mkv".into(),
-                    "--sleep-pid-file".into(),
-                    pid_file.to_string_lossy().into_owned(),
+                    format!("--sleep-pid-file={}", pid_file.display()),
                     "-c:v".into(),
                     "libx264".into(),
-                    "out.mkv".into(),
+                    "/var/cache/jellyfin/transcodes/out.mkv".into(),
                 ],
                 cwd: tmp.path.to_string_lossy().into_owned(),
                 env_subset: Vec::new(),
@@ -1573,7 +1577,7 @@ async fn pre_start_unreachable_worker_falls_back_locally_or_fails_over() {
                 "in.mkv".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -1617,7 +1621,7 @@ async fn pre_start_unreachable_worker_falls_back_locally_or_fails_over() {
                 "pipe:0".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -2146,7 +2150,7 @@ async fn admin_transcode_settings_enable_rollback_parity_mismatch_dedup_pruning_
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 10. Blocker 1: Dispatcher Socket Group Propagation (`aetherflow:jellyfin` 0660)
+// 10. Blocker 1: Dispatcher Socket Group Propagation (`aetherflow:af-transcode` 0660)
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3195,7 +3199,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
                 "movie.mkv".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -3228,7 +3232,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
                 "movie.mkv".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -3254,14 +3258,14 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
         "movie.mkv".into(),
         "-c:v".into(),
         "h264_vaapi".into(),
-        "out.mkv".into(),
+        "/var/cache/jellyfin/transcodes/out.mkv".into(),
     ];
     let software_args: Vec<String> = vec![
         "-i".into(),
         "movie.mkv".into(),
         "-c:v".into(),
         "libx264".into(),
-        "out.mkv".into(),
+        "/var/cache/jellyfin/transcodes/out.mkv".into(),
     ];
     for (counts, args, expect_local, label) in [
         (
@@ -3322,7 +3326,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
                 "av1_movie.mkv".into(),
                 "-c:v".into(),
                 "h264_vaapi".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -3361,7 +3365,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
                 "movie.mkv".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -3410,7 +3414,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
                 "movie.mkv".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -3443,7 +3447,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
                 "movie.mkv".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),
@@ -4112,7 +4116,7 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
         "av1.mkv".into(),
         "-c:v".into(),
         "libx264".into(),
-        "out.mkv".into(),
+        "/var/cache/jellyfin/transcodes/out.mkv".into(),
     ];
     let vk_encode_args: Vec<String> = vec![
         "-init_hw_device".into(),
@@ -4121,7 +4125,7 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
         "movie.mkv".into(),
         "-c:v".into(),
         "h264_vulkan".into(),
-        "out.mkv".into(),
+        "/var/cache/jellyfin/transcodes/out.mkv".into(),
     ];
     let vk_both_args: Vec<String> = vec![
         "-init_hw_device".into(),
@@ -4136,7 +4140,7 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
         "av1.mkv".into(),
         "-c:v".into(),
         "h264_vulkan".into(),
-        "out.mkv".into(),
+        "/var/cache/jellyfin/transcodes/out.mkv".into(),
     ];
 
     // 1. With only worker-compute-only (vulkan_compute=true, vulkan_video=false), both Vulkan
@@ -4205,7 +4209,7 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
         "hevc.mkv".into(),
         "-c:v".into(),
         "libx264".into(),
-        "out.mkv".into(),
+        "/var/cache/jellyfin/transcodes/out.mkv".into(),
     ];
     let vk_unmatched_encode: Vec<String> = vec![
         "-init_hw_device".into(),
@@ -4214,7 +4218,7 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
         "movie.mkv".into(),
         "-c:v".into(),
         "hevc_vulkan".into(),
-        "out.mkv".into(),
+        "/var/cache/jellyfin/transcodes/out.mkv".into(),
     ];
     for args in [&vk_unmatched_decode, &vk_unmatched_encode] {
         clock.advance(1);
@@ -4581,11 +4585,14 @@ fn worker_transcode_path_allowlist_multiapp_and_symlink_escape() {
 
 #[test]
 fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
-    let silo_roots = vec![
-        "/var/cache/silo/transcode".to_string(),
-        "/var/cache/silo/af-tmp".to_string(),
-        "/var/cache/silo".to_string(),
+    use af_transcode::{dispatcher_force_local_reason, is_probe};
+
+    let silo_roots = [
+        "/var/cache/silo/transcode",
+        "/var/cache/silo/af-tmp",
+        "/var/cache/silo",
     ];
+    let silo_cwd = "/var/lib/silo";
 
     // 1. PrepareFile writing outside exported roots (/var/lib/silo/downloads/*.part) -> force local.
     let prepare_file = [
@@ -4607,9 +4614,30 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "-y",
         "/var/lib/silo/downloads/dl-123.part",
     ];
+    assert!(
+        dispatcher_force_local_reason(&prepare_file, silo_cwd, &silo_roots)
+            .is_some_and(|r| r.contains("/var/lib/silo/downloads/dl-123.part"))
+    );
+
+    // 1b. Relative output under non-exported cwd (/var/lib/silo) -> force local; under exported cwd -> allowed.
+    let relative_out = [
+        "-i",
+        "/srv/media/movie.mkv",
+        "-c:v",
+        "libx264",
+        "relative-out.mp4",
+    ];
+    assert!(
+        dispatcher_force_local_reason(&relative_out, silo_cwd, &silo_roots)
+            .is_some_and(|r| r.contains("/var/lib/silo/relative-out.mp4"))
+    );
     assert_eq!(
-        classify_dispatcher_force_local(&prepare_file, &silo_roots),
-        Some(DispatcherForceLocalReason::OutputOutsideExportedRoots)
+        dispatcher_force_local_reason(
+            &relative_out,
+            "/var/cache/silo/transcode/sess-1",
+            &silo_roots
+        ),
+        None
     );
 
     // 2. Sibling prefix path outside /var/cache/silo -> force local.
@@ -4622,9 +4650,9 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "/var/cache/silox/transcode/seg_%05d.ts",
         "/var/cache/silox/transcode/stream.m3u8",
     ];
-    assert_eq!(
-        classify_dispatcher_force_local(&silox_out, &silo_roots),
-        Some(DispatcherForceLocalReason::OutputOutsideExportedRoots)
+    assert!(
+        dispatcher_force_local_reason(&silox_out, silo_cwd, &silo_roots)
+            .is_some_and(|r| r.contains("/var/cache/silox/"))
     );
 
     // 3. Progressive HTTP remux writing stream-copied video to pipe:1 -> force local.
@@ -4647,10 +4675,7 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "500000",
         "pipe:1",
     ];
-    assert_eq!(
-        classify_dispatcher_force_local(&remux_copy, &silo_roots),
-        Some(DispatcherForceLocalReason::StdoutPipeStreamCopy)
-    );
+    assert!(dispatcher_force_local_reason(&remux_copy, silo_cwd, &silo_roots).is_some());
 
     let remux_all_copy = [
         "-nostdin",
@@ -4662,10 +4687,7 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "mp4",
         "pipe:1",
     ];
-    assert_eq!(
-        classify_dispatcher_force_local(&remux_all_copy, &silo_roots),
-        Some(DispatcherForceLocalReason::StdoutPipeStreamCopy)
-    );
+    assert!(dispatcher_force_local_reason(&remux_all_copy, silo_cwd, &silo_roots).is_some());
 
     // 4. Subtitle extraction to pipe:1 & copy seek anchor to `-` -> force local.
     let sub_stream = [
@@ -4679,10 +4701,7 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "webvtt",
         "pipe:1",
     ];
-    assert_eq!(
-        classify_dispatcher_force_local(&sub_stream, &silo_roots),
-        Some(DispatcherForceLocalReason::StdoutPipeStreamCopy)
-    );
+    assert!(dispatcher_force_local_reason(&sub_stream, silo_cwd, &silo_roots).is_some());
     let copy_seek = [
         "-ss",
         "120",
@@ -4698,12 +4717,9 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "framecrc",
         "-",
     ];
-    assert_eq!(
-        classify_dispatcher_force_local(&copy_seek, &silo_roots),
-        Some(DispatcherForceLocalReason::StdoutPipeStreamCopy)
-    );
+    assert!(dispatcher_force_local_reason(&copy_seek, silo_cwd, &silo_roots).is_some());
 
-    // 5. `-f null -` probe & synthetic `-f lavfi` probe -> force local (probe-like).
+    // 5. `-f null -` stream-copy probe & synthetic `-f lavfi` probe -> force local (probe-like).
     let dovi_probe = [
         "-i",
         "/srv/media/movie.mkv",
@@ -4717,10 +4733,8 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "null",
         "-",
     ];
-    assert_eq!(
-        classify_dispatcher_force_local(&dovi_probe, &silo_roots),
-        Some(DispatcherForceLocalReason::NullMuxerProbe)
-    );
+    assert!(is_probe(&dovi_probe));
+    assert!(dispatcher_force_local_reason(&dovi_probe, silo_cwd, &silo_roots).is_some());
     let lavfi_smoke = [
         "-hide_banner",
         "-f",
@@ -4733,10 +4747,8 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "null",
         "-",
     ];
-    assert_eq!(
-        classify_dispatcher_force_local(&lavfi_smoke, &silo_roots),
-        Some(DispatcherForceLocalReason::LavfiSyntheticInput)
-    );
+    assert!(is_probe(&lavfi_smoke));
+    assert!(dispatcher_force_local_reason(&lavfi_smoke, silo_cwd, &silo_roots).is_some());
 
     // 6. Real offloadable Silo workloads MUST return None!
     let silo_hls_vod = [
@@ -4762,7 +4774,11 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "/var/cache/silo/transcode/sess-1/stream.m3u8",
     ];
     assert_eq!(
-        classify_dispatcher_force_local(&silo_hls_vod, &silo_roots),
+        dispatcher_force_local_reason(
+            &silo_hls_vod,
+            "/var/cache/silo/transcode/sess-1",
+            &silo_roots
+        ),
         None
     );
 
@@ -4790,7 +4806,7 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "/var/cache/silo/af-tmp/silo-asr-1/chunk%05d.wav",
     ];
     assert_eq!(
-        classify_dispatcher_force_local(&silo_asr, &silo_roots),
+        dispatcher_force_local_reason(&silo_asr, silo_cwd, &silo_roots),
         None
     );
 
@@ -4821,7 +4837,7 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "pipe:1",
     ];
     assert_eq!(
-        classify_dispatcher_force_local(&silo_trickplay, &silo_roots),
+        dispatcher_force_local_reason(&silo_trickplay, silo_cwd, &silo_roots),
         None
     );
 
@@ -4844,7 +4860,7 @@ fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
         "-",
     ];
     assert_eq!(
-        classify_dispatcher_force_local(&silo_chapter_thumb, &silo_roots),
+        dispatcher_force_local_reason(&silo_chapter_thumb, silo_cwd, &silo_roots),
         None
     );
 }
@@ -5254,7 +5270,7 @@ async fn so_peercred_attribution_force_local_and_source_app_persistence() {
                 "/srv/media/movie.mkv".into(),
                 "-c:v".into(),
                 "libx264".into(),
-                "out.mkv".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
             ],
             &shim_cfg,
             stdin_fd.as_raw_fd(),

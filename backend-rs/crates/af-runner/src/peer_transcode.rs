@@ -1406,9 +1406,8 @@ fn render_silo_tmpfiles_conf(silo_tmp_dir: &str) -> String {
 
 fn render_default_transcode_env_file() -> &'static str {
     "# AetherFlow distributed transcoding configuration (secret-free).\n\
-     # Loaded by af-transcode-worker.service, jellyfin.service, af-silo.service,\n\
-     # aetherflow-api.service, and aetherflow-runner.service.\n\
-     # Never place API keys, tokens, or secrets in this file.\n\
+     # Loaded by af-transcode-worker.service, enabled client apps (jellyfin.service, af-silo.service),\n\
+     # aetherflow-api.service, and aetherflow-runner.service. Never place API keys, tokens, or secrets in this file.\n\
      #\n\
      # Override the real ffmpeg binary executed by the shim and worker:\n\
      # AF_TRANSCODE_REAL_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg\n\
@@ -1703,10 +1702,18 @@ fn render_worker_service_unit(
     } else {
         format!("render video {TRANSCODE_ACCESS_GROUP}")
     };
+    let mut rw_paths = vec![format!("-{DEFAULT_WORKER_RUNTIME_DIR}")];
+    for desc in descriptors() {
+        rw_paths.push(format!("-{}", desc.cache_root));
+    }
+    let rw_paths_line = rw_paths.join(" ");
     // Primary Group=af-transcode ensures systemd's RuntimeDirectory (/run/aetherflow-transcode-worker,
     // 0750) and worker.sock (0660) are group-owned by af-transcode so aetherflow-api only needs
     // SupplementaryGroups=af-transcode (never jellyfin). When User=jellyfin, keeping jellyfin in
     // SupplementaryGroups preserves access to any local jellyfin-group media directories.
+    // Base ReadWritePaths includes all registered app cache roots (with `-` prefix so missing
+    // dirs on hosts without an app are ignored by systemd) for upgrade safety across in-place
+    // self-updates before 30-aetherflow-transcode-paths.conf is re-synced.
     Ok(format!(
         "{PEER_MANAGED_HEADER}\n\
          [Unit]\n\
@@ -1748,7 +1755,7 @@ fn render_worker_service_unit(
          DeviceAllow=/dev/nvidia-modeset rw\n\
          DeviceAllow=/dev/nvidia-uvm rw\n\
          DeviceAllow=/dev/nvidia-uvm-tools rw\n\
-         ReadWritePaths=-{DEFAULT_WORKER_RUNTIME_DIR}\n\
+         ReadWritePaths={rw_paths_line}\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"

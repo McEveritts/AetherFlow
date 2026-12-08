@@ -1371,6 +1371,15 @@ fn reconcile_peer_transcode_state_supports_silo_and_af_transcode_worker_and_disp
     )
     .unwrap();
 
+    let tmpfiles_dir = sb.path().join("etc/tmpfiles.d");
+    fs::create_dir_all(&tmpfiles_dir).unwrap();
+    let dispatcher_tf = tmpfiles_dir.join("aetherflow-transcode.conf");
+    fs::write(
+        &dispatcher_tf,
+        format!("{header}\nd /run/aetherflow-transcode 0750 aetherflow jellyfin -\n"),
+    )
+    .unwrap();
+
     // Existing /run/aetherflow-transcode with loose mode 0755 must be tightened to 0750.
     let runtime_dir = sb.path().join("run/aetherflow-transcode");
     fs::create_dir_all(&runtime_dir).unwrap();
@@ -1379,6 +1388,7 @@ fn reconcile_peer_transcode_state_supports_silo_and_af_transcode_worker_and_disp
     let rep = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
     assert!(rep.transcode_env_migrated);
     assert!(rep.dispatcher_runtime_dir_fixed);
+    assert!(rep.tmpfiles_changed);
     assert!(!rep.jellyfin_dropin_present);
     assert!(!rep.jellyfin_dropin_changed);
     assert_eq!(rep.enabled_apps, vec![TranscodeAppId::Silo]);
@@ -1388,6 +1398,15 @@ fn reconcile_peer_transcode_state_supports_silo_and_af_transcode_worker_and_disp
     assert_eq!(
         fs::metadata(&runtime_dir).unwrap().permissions().mode() & 0o777,
         0o750
+    );
+    assert_eq!(
+        fs::read_to_string(&dispatcher_tf).unwrap(),
+        format!("{header}\nd /run/aetherflow-transcode 0750 aetherflow af-transcode -\n")
+    );
+    let silo_tf = tmpfiles_dir.join("aetherflow-transcode-silo.conf");
+    assert_eq!(
+        fs::read_to_string(&silo_tf).unwrap(),
+        format!("{header}\nd /var/cache/silo/af-tmp 0750 silo silo -\n")
     );
 
     let silo_env = silo_dir.join("20-aetherflow-transcode.env");

@@ -539,7 +539,10 @@ fn is_pipe_or_stdio_target(spec: &str) -> bool {
 
 fn is_stdout_pipe_target(spec: &str) -> bool {
     let lower = spec.trim().to_ascii_lowercase();
-    lower == "-" || lower == "pipe:" || lower == "pipe:1"
+    matches!(
+        lower.as_str(),
+        "-" | "pipe:" | "pipe:1" | "pipe:stdout" | "fd:1"
+    )
 }
 
 fn is_stdin_pipe_target(spec: &str) -> bool {
@@ -642,6 +645,8 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
     let mut has_zero_or_single_frame_limit = false;
     let mut has_any_filter = false;
     let mut has_output_encoder = false;
+    let mut has_video_copy = false;
+    let mut has_video_encoder = false;
 
     let mut i = 0usize;
     let mut after_double_dash = false;
@@ -739,8 +744,18 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
         if is_any_codec_flag(arg) {
             if let Some(val) = next {
                 let is_output_section = last_input_idx.is_none_or(|input_pos| i > input_pos + 1);
-                if is_output_section && !val.eq_ignore_ascii_case("copy") {
-                    has_output_encoder = true;
+                if is_output_section {
+                    let affects_video = is_video_codec_flag(arg) || arg == "-c" || arg == "-codec";
+                    if val.eq_ignore_ascii_case("copy") {
+                        if affects_video {
+                            has_video_copy = true;
+                        }
+                    } else {
+                        has_output_encoder = true;
+                        if affects_video {
+                            has_video_encoder = true;
+                        }
+                    }
                 }
                 i += 2;
                 continue;
@@ -782,6 +797,9 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
         return true;
     }
     if has_null_output && (has_tonemap_probe_input || has_zero_or_single_frame_limit) {
+        return true;
+    }
+    if has_null_output && !has_regular_file_output && has_video_copy && !has_video_encoder {
         return true;
     }
     if has_null_output && has_concat_pipe_input && !has_any_filter && !has_output_encoder {

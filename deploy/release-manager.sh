@@ -4412,9 +4412,13 @@ EOF
         chmod g+r,o-rwx "${new_env_file}" || return 1
     fi
 
-    local dispatcher_runtime_dir="/run/aetherflow-transcode"
-    if [[ -n "${EFFECTIVE_RELEASE_ROOT:-}" ]]; then
-        dispatcher_runtime_dir="${EFFECTIVE_RELEASE_ROOT%/}/run/aetherflow-transcode"
+    local dispatcher_runtime_dir="${TRANSCODE_DISPATCHER_RUNTIME_DIR:-/run/aetherflow-transcode}"
+    if [[ -z "${TRANSCODE_DISPATCHER_RUNTIME_DIR:-}" ]]; then
+        if [[ -n "${EFFECTIVE_RELEASE_ROOT:-}" ]]; then
+            dispatcher_runtime_dir="${EFFECTIVE_RELEASE_ROOT%/}/run/aetherflow-transcode"
+        elif [[ "${etc_base}" != "/etc" ]]; then
+            dispatcher_runtime_dir="$(dirname "${etc_base}")/run/aetherflow-transcode"
+        fi
     fi
     if [[ -L "${dispatcher_runtime_dir}" ]]; then
         printf 'Refusing symlinked dispatcher runtime directory: %s\n' "${dispatcher_runtime_dir}" >&2
@@ -4429,6 +4433,27 @@ EOF
             chown "${runtime_owner}:${target_env_group}" "${dispatcher_runtime_dir}" || return 1
         fi
         chmod 0750 "${dispatcher_runtime_dir}" || return 1
+    fi
+
+    local tmpfiles_dir="${etc_base}/tmpfiles.d"
+    local dispatcher_tmpfiles="${tmpfiles_dir}/aetherflow-transcode.conf"
+    local silo_tmpfiles="${tmpfiles_dir}/aetherflow-transcode-silo.conf"
+    for check_path in "${tmpfiles_dir}" "${dispatcher_tmpfiles}" "${silo_tmpfiles}"; do
+        if [[ -L "${check_path}" ]]; then
+            printf 'Refusing symlinked transcode tmpfiles path: %s\n' "${check_path}" >&2
+            return 1
+        fi
+    done
+    if is_managed_transcode_file "${dispatcher_tmpfiles}"; then
+        local rendered_dispatcher_tf write_rc=0
+        rendered_dispatcher_tf="${managed_hdr}"$'\n'"d /run/aetherflow-transcode 0750 aetherflow ${transcode_group} -"$'\n'
+        atomic_write_transcode_file_if_changed "${dispatcher_tmpfiles}" "0644" "${rendered_dispatcher_tf}" || write_rc=$?
+        if [[ "${write_rc}" -ne 0 && "${write_rc}" -ne 10 ]]; then
+            return 1
+        fi
+        if [[ "${write_rc}" -eq 10 ]]; then
+            log_info "Reconciled managed dispatcher tmpfiles rule ${dispatcher_tmpfiles}."
+        fi
     fi
 
     local escaped_env=""
@@ -4490,6 +4515,20 @@ EOF
             if [[ "${env_changed}" -eq 10 || "${write_rc}" -eq 10 ]]; then
                 changed_app_units+=("af-silo.service")
                 log_info "Reconciled managed Silo transcode drop-in ${silo_conf}."
+            fi
+            if [[ -e "${silo_tmpfiles}" ]] && ! is_managed_transcode_file "${silo_tmpfiles}"; then
+                log_warn "Skipping Silo tmpfiles reconciliation because ${silo_tmpfiles} is unmanaged."
+            else
+                local rendered_silo_tf tf_rc=0
+                rendered_silo_tf="${managed_hdr}"$'\n'"d /var/cache/silo/af-tmp 0750 silo silo -"$'\n'
+                mkdir -p "${tmpfiles_dir}" || return 1
+                atomic_write_transcode_file_if_changed "${silo_tmpfiles}" "0644" "${rendered_silo_tf}" || tf_rc=$?
+                if [[ "${tf_rc}" -ne 0 && "${tf_rc}" -ne 10 ]]; then
+                    return 1
+                fi
+                if [[ "${tf_rc}" -eq 10 ]]; then
+                    log_info "Reconciled managed Silo tmpfiles rule ${silo_tmpfiles}."
+                fi
             fi
         fi
     fi

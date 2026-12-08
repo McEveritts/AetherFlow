@@ -1002,6 +1002,130 @@ os.execvp(inner[0], inner)
         self.assertEqual(outside_ffmpeg.read_bytes(), b"OUTSIDE-VICTIM")
         self.assertNotIn("systemctl restart aetherflow-api.service", self.commands.read_text())
 
+    def test_deploy_reconciles_silo_transcode_dropin_worker_and_tmpfiles(self):
+        self.prepare_live_units()
+        header = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY"
+        shim_path = self.root / "usr" / "lib" / "aetherflow" / "transcode" / "ffmpeg"
+        shim_path.parent.mkdir(parents=True, exist_ok=True)
+        shim_path.write_bytes(b"old-shim-bin")
+        shim_path.chmod(0o755)
+
+        # Legacy transcode.env under /etc/aetherflow/transcode.env
+        legacy_env = self.env_dir / "transcode.env"
+        legacy_env.write_text("AF_TRANSCODE_WORKER_MAX_JOBS=6\n")
+
+        # Legacy managed tmpfiles rule with old jellyfin group
+        tmpfiles_dir = self.env_dir.parent / "tmpfiles.d"
+        tmpfiles_dir.mkdir(parents=True, exist_ok=True)
+        dispatcher_tf = tmpfiles_dir / "aetherflow-transcode.conf"
+        dispatcher_tf.write_text(
+            f"{header}\nd /run/aetherflow-transcode 0750 aetherflow jellyfin -\n"
+        )
+
+        # Managed Silo drop-in (Silo-only host: no jellyfin.service.d)
+        silo_dir = self.units / "af-silo.service.d"
+        silo_dir.mkdir(parents=True, exist_ok=True)
+        silo_conf = silo_dir / "20-aetherflow-transcode.conf"
+        silo_conf.write_text(
+            f"{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"
+        )
+
+        # Managed worker unit with fallback af-transcode user and old release-epoch ExecStart
+        worker_unit = self.units / "af-transcode-worker.service"
+        worker_unit.write_text(
+            f"{header}\n[Service]\nUser=af-transcode\nGroup=af-transcode\n"
+            f"ExecStart=/opt/AetherFlow/releases/old/bin/af-transcode worker\n"
+        )
+
+        # Legacy API drop-in still carrying SupplementaryGroups=jellyfin
+        api_dir = self.units / "aetherflow-api.service.d"
+        api_dir.mkdir(parents=True, exist_ok=True)
+        api_conf = api_dir / "20-aetherflow-transcode.conf"
+        api_conf.write_text(
+            f"{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"
+            f"SupplementaryGroups=jellyfin\n"
+        )
+
+        # Existing /run/aetherflow-transcode with loose 0755 mode must tighten to 0750
+        runtime_dir = self.root / "run" / "aetherflow-transcode"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        runtime_dir.chmod(0o755)
+
+        res = self.run_manager("deploy", "--channel", "stable")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(runtime_dir.stat().st_mode & 0o777, 0o750)
+
+        # 1. Migrated transcode.env preserves operator settings with 0640 mode
+        new_env = self.env_dir.parent / "aetherflow-transcode" / "transcode.env"
+        self.assertTrue(new_env.is_file())
+        self.assertEqual(new_env.read_text(), "AF_TRANSCODE_WORKER_MAX_JOBS=6\n")
+        self.assertEqual(new_env.stat().st_mode & 0o777, 0o640)
+
+        # 2. Dispatcher + Silo tmpfiles reconciled to af-transcode / silo:silo
+        self.assertEqual(
+            dispatcher_tf.read_text(),
+            f"{header}\nd /run/aetherflow-transcode 0750 aetherflow af-transcode -\n",
+        )
+        silo_tf = tmpfiles_dir / "aetherflow-transcode-silo.conf"
+        self.assertEqual(
+            silo_tf.read_text(),
+            f"{header}\nd /var/cache/silo/af-tmp 0750 silo silo -\n",
+        )
+
+        # 3. Silo drop-in + env file reconciled; Jellyfin drop-in NOT created
+        silo_env = silo_dir / "20-aetherflow-transcode.env"
+        self.assertTrue(silo_env.is_file())
+        silo_env_text = silo_env.read_text()
+        self.assertTrue(silo_env_text.startswith(header))
+        self.assertIn(f"SILO_FFMPEG_PATH={shim_path}\n", silo_env_text)
+        self.assertIn("TMPDIR=/var/cache/silo/af-tmp\n", silo_env_text)
+
+        silo_conf_text = silo_conf.read_text()
+        self.assertIn("SupplementaryGroups=af-transcode\n", silo_conf_text)
+        self.assertIn(
+            "ReadWritePaths=-/run/aetherflow-transcode -/var/cache/silo/af-tmp\n",
+            silo_conf_text,
+        )
+        self.assertIn(
+            "EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n",
+            silo_conf_text,
+        )
+        self.assertIn("20-aetherflow-transcode.env\n", silo_conf_text)
+        self.assertFalse((self.units / "jellyfin.service.d").exists())
+
+        # 4. Worker unit keeps User=af-transcode, Group=af-transcode, no jellyfin group,
+        #    and includes all registered app cache roots in base ReadWritePaths
+        worker_text = worker_unit.read_text()
+        self.assertIn("User=af-transcode\n", worker_text)
+        self.assertIn("Group=af-transcode\n", worker_text)
+        self.assertIn("SupplementaryGroups=render video af-transcode\n", worker_text)
+        self.assertNotIn("SupplementaryGroups=render video af-transcode jellyfin", worker_text)
+        self.assertIn(
+            "ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo\n",
+            worker_text,
+        )
+        self.assertIn(f"ExecStart={self.current}/bin/af-transcode worker\n", worker_text)
+
+        # 5. API drop-in migrated from jellyfin to af-transcode
+        api_text = api_conf.read_text()
+        self.assertIn("SupplementaryGroups=af-transcode\n", api_text)
+        self.assertNotIn("SupplementaryGroups=jellyfin", api_text)
+        self.assertIn(
+            "ReadWritePaths=-/run/aetherflow-transcode -/run/aetherflow-transcode-worker\n",
+            api_text,
+        )
+
+        # 6. Symlinked Silo drop-in fails closed without modifying target
+        victim = self.root / "silo-dropin-victim"
+        victim.write_text("UNTOUCHED\n")
+        silo_conf.unlink()
+        silo_conf.symlink_to(victim)
+        self.commands.write_text("")
+        sym_res = self.run_manager("deploy", "--channel", "stable")
+        self.assertNotEqual(sym_res.returncode, 0, sym_res.stdout + sym_res.stderr)
+        self.assertIn("Refusing symlinked peer transcode path", sym_res.stdout + sym_res.stderr)
+        self.assertEqual(victim.read_text(), "UNTOUCHED\n")
+
 
     def test_pipe02_refuses_symlinked_helper_or_package_directories_before_swap(self):
         self.prepare_live_units()

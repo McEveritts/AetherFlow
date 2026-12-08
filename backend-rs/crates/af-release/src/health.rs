@@ -47,6 +47,9 @@ const TRANSCODE_ENV_DIR_RELATIVE: &str = "etc/aetherflow-transcode";
 const TRANSCODE_ENV_FILE_RELATIVE: &str = "etc/aetherflow-transcode/transcode.env";
 const LEGACY_TRANSCODE_ENV_FILE_RELATIVE: &str = "etc/aetherflow/transcode.env";
 const DISPATCHER_RUNTIME_DIR_RELATIVE: &str = "run/aetherflow-transcode";
+const TMPFILES_DIR_RELATIVE: &str = "etc/tmpfiles.d";
+const TRANSCODE_TMPFILES_CONF_NAME: &str = "aetherflow-transcode.conf";
+const SILO_TRANSCODE_TMPFILES_CONF_NAME: &str = "aetherflow-transcode-silo.conf";
 const PEER_MANAGED_HEADER: &str = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY";
 const DEFAULT_TRANSCODE_ENV_LOGICAL: &str = "/etc/aetherflow-transcode/transcode.env";
 const DEFAULT_TRANSCODE_SHIM_LOGICAL: &str = "/usr/lib/aetherflow/transcode/ffmpeg";
@@ -171,6 +174,20 @@ fn render_default_transcode_env_file() -> &'static str {
      #\n\
      # Local CPU (software and Live TV) job cap; defaults to AF_TRANSCODE_LOCAL_MAX_JOBS:\n\
      # AF_TRANSCODE_LOCAL_MAX_CPU_JOBS=2\n"
+}
+
+fn render_dispatcher_tmpfiles_conf() -> String {
+    format!(
+        "{PEER_MANAGED_HEADER}\nd {DEFAULT_DISPATCHER_RUNTIME_DIR} 0750 aetherflow {TRANSCODE_ACCESS_GROUP} -\n"
+    )
+}
+
+fn render_silo_tmpfiles_conf() -> String {
+    let desc = TranscodeAppId::Silo.descriptor();
+    format!(
+        "{PEER_MANAGED_HEADER}\nd {} 0750 {} {} -\n",
+        desc.default_tmp_dir, desc.service_user, desc.service_group
+    )
 }
 
 fn render_api_transcode_dropin(transcode_env_path: &str) -> String {
@@ -556,6 +573,7 @@ pub struct TranscodeReconcileReport {
     pub transcode_env_migrated: bool,
     pub transcode_env_mode_fixed: bool,
     pub dispatcher_runtime_dir_fixed: bool,
+    pub tmpfiles_changed: bool,
     pub jellyfin_dropin_present: bool,
     pub jellyfin_dropin_changed: bool,
     pub enabled_apps: Vec<TranscodeAppId>,
@@ -571,6 +589,7 @@ impl TranscodeReconcileReport {
             || self.transcode_env_migrated
             || self.transcode_env_mode_fixed
             || self.dispatcher_runtime_dir_fixed
+            || self.tmpfiles_changed
             || self.jellyfin_dropin_changed
             || !self.changed_apps.is_empty()
             || self.worker_unit_changed
@@ -703,6 +722,22 @@ pub fn reconcile_peer_transcode_state(
             &dispatcher_runtime_dir,
         )?;
 
+    let tmpfiles_dir = resolve_root_relative(config, TMPFILES_DIR_RELATIVE);
+    let dispatcher_tmpfiles_path = tmpfiles_dir.join(TRANSCODE_TMPFILES_CONF_NAME);
+    if let ManagedFileState::Managed(prev_tmpfiles) =
+        read_managed_regular_file(&dispatcher_tmpfiles_path)?
+    {
+        let rendered_tmpfiles = render_dispatcher_tmpfiles_conf();
+        if prev_tmpfiles.as_slice() != rendered_tmpfiles.as_bytes() {
+            crate::fs_security::atomic_write_bytes_root_owned(
+                &dispatcher_tmpfiles_path,
+                rendered_tmpfiles.as_bytes(),
+                0o644,
+            )?;
+            report.tmpfiles_changed = true;
+        }
+    }
+
     for (desc, dropin_path, ffmpeg_env_path, conf_state) in app_conf_states {
         if let ManagedFileState::Managed(prev_conf) = conf_state {
             match read_managed_regular_file(&ffmpeg_env_path)? {
@@ -757,6 +792,43 @@ pub fn reconcile_peer_transcode_state(
                         report.changed_apps.push(desc.id);
                         if desc.id == TranscodeAppId::Jellyfin {
                             report.jellyfin_dropin_changed = true;
+                        }
+                    }
+                    if desc.id == TranscodeAppId::Silo {
+                        let silo_tmpfiles_path =
+                            tmpfiles_dir.join(SILO_TRANSCODE_TMPFILES_CONF_NAME);
+                        match read_managed_regular_file(&silo_tmpfiles_path)? {
+                            ManagedFileState::Unmanaged => {
+                                crate::engine::append_jsonl_log(
+                                    &config.log_file,
+                                    "WARN",
+                                    &format!(
+                                        "Skipping Silo tmpfiles reconciliation because {} is unmanaged",
+                                        silo_tmpfiles_path.display()
+                                    ),
+                                );
+                            }
+                            prev_silo_tf @ (ManagedFileState::Absent
+                            | ManagedFileState::Managed(_)) => {
+                                let prev_bytes = match prev_silo_tf {
+                                    ManagedFileState::Managed(bytes) => Some(bytes),
+                                    ManagedFileState::Absent => None,
+                                    ManagedFileState::Unmanaged => unreachable!(),
+                                };
+                                let rendered_silo_tf = render_silo_tmpfiles_conf();
+                                if prev_bytes.as_deref() != Some(rendered_silo_tf.as_bytes()) {
+                                    crate::fs_security::create_dir_all_no_symlinks(
+                                        &tmpfiles_dir,
+                                        0o755,
+                                    )?;
+                                    crate::fs_security::atomic_write_bytes_root_owned(
+                                        &silo_tmpfiles_path,
+                                        rendered_silo_tf.as_bytes(),
+                                        0o644,
+                                    )?;
+                                    report.tmpfiles_changed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -819,6 +891,9 @@ pub fn reconcile_peer_transcode_state(
         }
         if report.dispatcher_runtime_dir_fixed {
             parts.push("fixed /run/aetherflow-transcode ownership/mode".to_string());
+        }
+        if report.tmpfiles_changed {
+            parts.push("updated /etc/tmpfiles.d transcode rules".to_string());
         }
         for app in &report.changed_apps {
             let desc = app.descriptor();

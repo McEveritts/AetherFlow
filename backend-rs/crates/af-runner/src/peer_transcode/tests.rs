@@ -2046,7 +2046,7 @@ async fn worker_unit_hardening_and_dynamic_readwritepaths_dropin_lifecycle() {
         "DeviceAllow=/dev/nvidia-modeset rw\n",
         "DeviceAllow=/dev/nvidia-uvm rw\n",
         "DeviceAllow=/dev/nvidia-uvm-tools rw\n",
-        "ReadWritePaths=-/run/aetherflow-transcode-worker\n",
+        "ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo\n",
         "EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n",
     ] {
         assert!(
@@ -2054,7 +2054,6 @@ async fn worker_unit_hardening_and_dynamic_readwritepaths_dropin_lifecycle() {
             "missing hardening directive {expected:?} in:\n{unit_text}"
         );
     }
-    assert!(!unit_text.contains("-/var/cache/jellyfin"));
     assert!(!unit_text.contains("aetherflow.env"));
 
     let paths_dropin = fx.root.join(
@@ -3368,8 +3367,12 @@ async fn af_transcode_group_creation_migration_and_worker_fallback_user() {
     assert!(worker_unit.contains("User=af-transcode\n"));
     assert!(worker_unit.contains("Group=af-transcode\n"));
     assert!(worker_unit.contains("SupplementaryGroups=render video af-transcode\n"));
-    assert!(worker_unit.contains("ReadWritePaths=-/run/aetherflow-transcode-worker\n"));
-    assert!(!worker_unit.contains("jellyfin"));
+    assert!(worker_unit.contains(
+        "ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo\n"
+    ));
+    assert!(!worker_unit.contains("User=jellyfin"));
+    assert!(!worker_unit.contains("Group=jellyfin"));
+    assert!(!worker_unit.contains("SupplementaryGroups=render video af-transcode jellyfin"));
 }
 
 #[tokio::test]
