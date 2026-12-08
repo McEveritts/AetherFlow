@@ -415,7 +415,7 @@ Browser suites (Playwright against the real WASM bundle) are covered in [e2e/tes
 | Channel | Branch | Cadence |
 | :--- | :--- | :--- |
 | **`stable`** | `master` | Promoted releases (`vX.Y.Z`), currently **v4.0.7** |
-| **`nightly`** | `nightly` | Continuous prereleases (`v4.0.7-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
+| **`nightly`** | `nightly` | Continuous prereleases (`v4.0.9-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
 
 Every release artifact ships with `SHA256SUMS` and Sigstore bundles, and the updater verifies both before it switches binaries.
 
