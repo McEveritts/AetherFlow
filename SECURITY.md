@@ -10,8 +10,8 @@ AetherFlow release tracks are managed by the built-in Rust Release Engine (`af-r
 
 | Version / Track | Branch / Source | Supported | Notes |
 | :--- | :--- | :---: | :--- |
-| **`4.0.x` (`stable`)** | `master` / GitHub Releases | ✅ | Production Rust control plane track (`v4.0.4`) with SHA-256 + Sigstore/SLSA v1 verified artifacts, WAL-safe snapshots, atomic helper sync, and automatic rollback |
-| **`4.0.x` (`nightly`)** | `nightly` / Pre-Releases | ✅ | Rolling pre-release channel (`v4.0.6-nightly.<run>.<attempt>`) for early validation (retired `experimental` aliases to `nightly`) |
+| **`4.0.x` (`stable`)** | `master` / GitHub Releases | ✅ | Production Rust control plane track (`v4.0.7`) with SHA-256 + Sigstore/SLSA v1 verified artifacts, WAL-safe snapshots, atomic helper sync, and automatic rollback |
+| **`4.0.x` (`nightly`)** | `nightly` / Pre-Releases | ✅ | Rolling pre-release channel (`v4.0.7-nightly.<run>.<attempt>`) for early validation (retired `experimental` aliases to `nightly`) |
 | **`3.2.x`** | Historical Go Tags | ⚠️ | Security fixes land in `4.0.x`; see [`docs/upgrading.md`](./docs/upgrading.md) for the v3.2.x to v4.0.x upgrade procedure |
 | **`< 3.2.0`** | Legacy | ❌ | Unsupported legacy architecture; upgrade required |
 
@@ -32,7 +32,7 @@ When evaluating or reporting a security issue, the following components and trus
    - **Loopback Network Boundary**: `SocketBindDeny=any` + `IPAddressDeny=any` / `IPAddressAllow=localhost` block LAN/WAN egress and unauthorized binds (`/metrics` requires auth; loopback `rutorrent` requires a shared proxy token), though without `PrivateNetwork=yes` plugins can still connect to sibling `127.0.0.1:<port>` apps — install only trusted plugins.
 4. **Peer Clustering & Distributed Transcoding (`af-api::peers`, `af-runner`, `af-transcode`)**:
    - Public pairing enforces 10-minute single-use windows, 6-digit confirmation codes, OS CA TLS, and DNS-pinned SSRF filtering (`AF_PEER_ALLOW_PRIVATE_PAIRING_URLS=false` by default).
-   - Inter-server API traffic runs strictly over `afpeer0` (`SO_BINDTODEVICE`, `<tunnel_ip>:9443`) using mode `0640` link/grant tokens under `/etc/aetherflow/peers/tokens/`, zero-access-by-default 8-area grants, non-grantable local routes (`PEER_SCOPE_DENIED`), and `< 1 s` revocation teardown. NFSv4.2 binds exclusively to `afpeer0`, and `af-transcode-worker.service` runs under `User=jellyfin` (`PrivateNetwork=yes`) reading secret-free `/etc/aetherflow/transcode.env`. See [Peer Clustering](./docs/peer-clustering.md).
+   - Inter-server API traffic runs strictly over `afpeer0` (`SO_BINDTODEVICE`, `<tunnel_ip>:9443`) using mode `0640` link/grant tokens under `/etc/aetherflow/peers/tokens/`, zero-access-by-default 8-area grants, non-grantable local routes (`PEER_SCOPE_DENIED`), and `< 1 s` revocation teardown. NFSv4.2 binds exclusively to `afpeer0`, and `af-transcode-worker.service` runs under `User=jellyfin` (`PrivateNetwork=yes`) reading secret-free `/etc/aetherflow-transcode/transcode.env` (`0640 root:jellyfin`, automatically migrated from `/etc/aetherflow/transcode.env` on self-update). See [Peer Clustering](./docs/peer-clustering.md).
 5. **Scoped Tenant File Manager (`af-files` & `af-api::mcbrowser`)**:
    - Per-user roots (`/var/lib/aetherflow/mcbrowser/user-<id>`, `0700`) reject `..`, NULs, backslashes, and symlinked mutation parents, enforce `openat2` / `RESOLVE_NO_XDEV` mount-boundary guards on recursive deletion, cap walks at depth `64`, and isolate the admin-only host path picker (`/api/v1/auth/fs`).
 6. **Authentication, Sessions & Perimeter SSO**:
@@ -41,7 +41,7 @@ When evaluating or reporting a security issue, the following components and trus
    - **Subdomain Gateway & `.aether.local`**: Protected apps enforce live SQLite admin sessions or admin Basic Auth (`totp_enabled == 0`, with legacy `.master.creds` provisioning secrets never accepted); local `rutorrent` pairs `Require local` with `/etc/aetherflow/rutorrent-proxy-token.conf`, and `AF_ALLOW_UNAUTH_LOCAL_LAN=1` strictly excludes Tailscale (`100.64.0.0/10`) and loopback. See [Security Guide — Authentication](./docs/security.md#authentication--perimeter-sso).
 7. **Data & Secret Isolation (`af-db`, `af-models` & `af-host`)**:
    - Stores SQLite WAL data at `/var/lib/aetherflow/aetherflow.sqlite` (`0700` dir, `0600`/`0640` file) and runtime secrets in `/etc/aetherflow/aetherflow.env` (`0640 root:aetherflow` via Setup/`af-release`, tightened to `0600` by `af provision`).
-   - Encrypts stored API/TOTP/webhook/provisioning secrets with AES-256-GCM (`enc:v1:` via `AES_MASTER_KEY`), volatile-zeroizes heap secrets (`SecretString`/`SecretBytes`), hashes OIDC client secrets (`SHA-256`), and protects `oidc_rsa.pem` (`0600`).
+   - Encrypts stored API/Google OAuth/TOTP/webhook/provisioning secrets with AES-256-GCM (`enc:v1:` via `AES_MASTER_KEY`), volatile-zeroizes heap secrets (`SecretString`/`SecretBytes`), hashes OIDC client secrets (`SHA-256`), and protects `oidc_rsa.pem` (`0600`).
 8. **Human-Gated FlowAI**:
    - AI output is treated as untrusted; proposed service actions queue in `pending_actions` (Approval Inbox) for explicit administrator approval.
 
@@ -58,7 +58,7 @@ Please report vulnerabilities privately through **[GitHub Security Advisories (P
 To help us triage and reproduce the issue quickly, please include:
 
 - **Affected Component**: Rust control plane crate (`backend-rs/crates/af-*`), privileged runner (`af-runner`), McBrowser (`af-files` / `af-api::mcbrowser`), WASM frontend (`frontend-rs/crates/af-web-*`), Apache2 Subdomain Gateway, or a specific Marketplace installer (`packages/`).
-- **Version & Environment**: AetherFlow version/commit (e.g., `v4.0.4`), release channel (`stable` or `nightly`), and host OS (`Debian 12/13` or `Ubuntu 22.04/24.04`).
+- **Version & Environment**: AetherFlow version/commit (e.g., `v4.0.7`), release channel (`stable` or `nightly`), and host OS (`Debian 12/13` or `Ubuntu 22.04/24.04`).
 - **Reproduction Steps**: Clear, step-by-step instructions or a minimal proof-of-concept request/payload demonstrating the vulnerability.
 - **Security Impact**: What security boundary is crossed (e.g., authentication bypass, IDOR, privilege escalation across `runner.sock`, path/symlink traversal, command/SQL injection, SSRF, or secret exposure) and the relevant CWE if known.
 

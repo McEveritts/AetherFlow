@@ -1,8 +1,8 @@
 # AetherFlow UI v2 Foundation
 
 *   **Author:** AetherFlow Maintainers
-*   **Status:** Active (Migrated: FlowAI, Overview, Streaming, Services, Marketplace, Network, Cluster, File Share, McBrowser, Audit Trail, Users, Quotas, Settings)
-*   **Date:** 2026-12-03
+*   **Status:** Active (Migrated in v4.0.7: FlowAI, Overview, Approval Inbox, Streaming, Services, Marketplace, Network, Cluster, File Share, McBrowser, Audit Trail, Users, Quotas, and Settings — including Notifications and Security & 2FA — plus Service logs, Outline Manager access, and McBrowser Code Editor overlays)
+*   **Date:** 2026-12-08
 *   **Reference:** [AetherFlow Design System](../design-system.md), [Flat Design System](./flat-design-system.md)
 
 ---

@@ -1,6 +1,6 @@
 # Quickstart Guide
 
-Deploy AetherFlow v4.0.3 (`amd64` / `arm64` prebuilt control-plane releases) on a clean Debian or Ubuntu bare-metal host and walk through initial onboarding, your first Marketplace application, and optional multi-server peer pairing. Depending on host performance and OS package updates, bootstrap typically completes in 10 to 45 minutes.
+Deploy AetherFlow v4.0.7 (`amd64` / `arm64` prebuilt control-plane releases) on a clean Debian or Ubuntu bare-metal host and walk through initial onboarding, your first Marketplace application, and optional multi-server peer pairing. Depending on host performance and OS package updates, bootstrap typically completes in 10 to 45 minutes.
 
 ## Prerequisites
 
@@ -76,7 +76,7 @@ By default, `AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` and `PORT=8080` in `
 > **Raw-IP / Local Install Cookie Defaults (`v4.0.3`):** Fresh raw-IP, `localhost`, or `*.local` installs without a public `--domain` (or `AF_TLS_ENABLED=1` / `SSL_ENABLED=1`) default `COOKIE_SECURE=false` so browser cookies continue working over HTTP fallback (such as `http://*.aether.local`) even when Apache2 serves HTTPS with a self-signed certificate (and `--repair` preserves that `false` value). Because `COOKIE_SECURE=true` (or unset) emits the `Secure` attribute unconditionally regardless of scheme, browsers reject `aetherflow_session` over plain HTTP when `COOKIE_SECURE=true`; enable it once you consistently use HTTPS and add your domain or IP to `ALLOWED_HOSTS`.
 
 > [!CAUTION]
-> Changing `AES_MASTER_KEY` in `/etc/aetherflow/aetherflow.env` after setup invalidates all previously encrypted secrets (`enc:v1:` AI keys, enrolled 2FA TOTP secrets, streaming API keys, notification channel credentials, `/var/lib/aetherflow/.master.creds`, and `system_config.master_credentials`). After editing `/etc/aetherflow/aetherflow.env`, restart both units with `sudo systemctl restart aetherflow-runner aetherflow-api`.
+> Changing `AES_MASTER_KEY` in `/etc/aetherflow/aetherflow.env` after setup invalidates all previously encrypted secrets (`enc:v1:` AI keys, UI-saved Google OAuth client secrets in `google_oauth_config`, enrolled 2FA TOTP secrets, streaming API keys, notification channel credentials, `/var/lib/aetherflow/.master.creds`, and `system_config.master_credentials`). After editing `/etc/aetherflow/aetherflow.env`, restart both units with `sudo systemctl restart aetherflow-runner aetherflow-api`.
 
 ---
 

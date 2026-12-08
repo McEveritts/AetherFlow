@@ -36,7 +36,7 @@ McBrowser is a core AetherFlow dashboard tab backed by the Rust API (`backend-rs
 
 ## Current Scope and Limitations
 
-McBrowser is AetherFlow's native file manager (`v4.0.3`). Current WASM UI limitations:
+McBrowser is AetherFlow's native file manager (`v4.0.7`). Current WASM UI limitations:
 
 - Workspace copy/move/rename UI sends `"conflict": "error"` without an overwrite or keep-both prompt (the HTTP `/copy` and `/rename` endpoints support `overwrite` and `keep-both`).
 - Explorer-wide keyboard shortcuts, Shift-click range selection, an internal clipboard, and recursive directory drag-and-drop preserving empty folders are not implemented in the WASM UI.

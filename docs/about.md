@@ -5,7 +5,7 @@ AetherFlow is a self-hosted control plane for bare-metal Linux servers running m
 Rather than layering container orchestration over host services, AetherFlow consolidates 80 bare-metal Marketplace applications, capability-scoped tenant file management, real-time hardware and streaming telemetry, peer-to-peer multi-server clustering, subdomain TLS ingress, and human-gated AI diagnostics behind a single Rust control plane.
 
 > [!NOTE]
-> AetherFlow v4.0.3 compiles the 12-crate `backend-rs` workspace into `aetherflow-api` (unprivileged web API + `aetherflow-api runner` root socket daemon), `bin/af` (unified administrative CLI), `bin/speedtest-backend` (native Rust LibreSpeed server), and `bin/af-transcode` (Jellyfin FFmpeg shim and remote transcode worker), paired with the 4-crate Leptos Rust/WASM dashboard (`frontend-rs`) shipped as external `web/dist` assets.
+> AetherFlow v4.0.7 compiles the 12-crate `backend-rs` workspace into `aetherflow-api` (unprivileged web API + `aetherflow-api runner` root socket daemon), `bin/af` (unified administrative CLI), `bin/speedtest-backend` (native Rust LibreSpeed server), and `bin/af-transcode` (Jellyfin FFmpeg shim and remote transcode worker), paired with the 4-crate Leptos Rust/WASM dashboard (`frontend-rs`) shipped as external `web/dist` assets.
 
 ---
 
@@ -39,7 +39,7 @@ Built on **Leptos Rust WebAssembly** across **15 dashboard tabs** (`Overview`, `
 - **Audit Trail & Storage Quotas**: Searchable administrator audit log (`admin_audit_log`) paired with per-user SQLite storage limits and Linux POSIX quota synchronization (`setdisk` via [af-runner](./rust-package-executor.md)).
 - **Real-Time Hardware Telemetry**: Live CPU, RAM, swap, Disk I/O (`/proc/diskstats`), NVML/DRM GPU utilization/VRAM/temperature, and network throughput charts with hover-pause inspection.
 - **Canonical Streaming Analytics**: Live Jellyfin, Plex, and Emby (staged/experimental adapter) session tiles paired with a snapshot-consistent playback history archive, server-identity verification, and CSV/JSON portability ([Streaming History Contract](./streaming-history-contract.md)).
-- **Native Network & VPN Control**: Built-in **WireGuard** (`wg0` peer and QR management), **Tailscale** mesh VPN routing controls, external subdomain ingress settings, and host network hardware inventory ([Network: WireGuard & Tailscale](./network-vpn.md)).
+- **Native Network & VPN Control**: Built-in **WireGuard** (`wg0` peer and QR management), **Tailscale** mesh VPN routing controls and exit-node picker, **Outline VPN** access-key management (`Network → Outline`), tagged host firewall port automation, external subdomain ingress settings, and network diagnostics ([Network: WireGuard, Tailscale & Outline](./network-vpn.md)).
 
 ### 2. Peer Clustering (`Cluster` Tab & `af-transcode`)
 
@@ -47,7 +47,7 @@ Link independent AetherFlow servers over a dedicated AetherFlow-managed WireGuar
 
 - **Zero-Access-by-Default Pairing & Delegated Grants**: Single-use 10-minute pairing windows with 6-digit verification codes and SSRF-guarded HTTPS bootstrap, followed by explicit per-area `none` / `read` / `write` grants across 8 areas (`services`, `marketplace`, `settings`, `files`, `users`, `network`, `updates`, `transcoding`) with sub-second revocation teardown.
 - **Scoped Remote Server Switching**: Manage paired peers from the local dashboard through `/api/v1/peers/{id}/*` with `SERVER_EPOCH` (client generation fence preventing stale async updates on server switch) and `AreaFence` (per-tab grant boundary enforcement) isolation behind a persistent remote-server identity bar.
-- **Cross-Peer Storage Federation & Jellyfin Transcode Offload**: Share media folders over NFSv4.2 bound exclusively to `afpeer0` (`/v1/peer-storage`) with `.af-peer-sentinel` health gating, offload Jellyfin `ffmpeg` jobs to paired `af-transcode-worker.service` hosts (`PrivateNetwork=yes`, secret-free `/etc/aetherflow/transcode.env`), and inspect links read-only via `sudo af cluster diagnose <link>` (where `<link>` is a link ID, exact display name, or case-insensitive display name shown in **Cluster**).
+- **Cross-Peer Storage Federation & Jellyfin Transcode Offload**: Share media folders over NFSv4.2 bound exclusively to `afpeer0` (`/v1/peer-storage`) with `.af-peer-sentinel` health gating, offload Jellyfin `ffmpeg` jobs to paired `af-transcode-worker.service` hosts (`PrivateNetwork=yes`, secret-free `/etc/aetherflow-transcode/transcode.env`), and inspect links read-only via `sudo af cluster diagnose <link>` (where `<link>` is a link ID, exact display name, or case-insensitive display name shown in **Cluster**).
 
 ### 3. FlowAI Assistant
 
@@ -69,11 +69,11 @@ A managed catalog of **80 native Linux applications** including Plex, Jellyfin, 
 
 ## Security Controls
 
-AetherFlow v4.0.3 applies defense-in-depth controls across the host ([Security Guide](./security.md), [Threat Model](./threat_model.md)):
+AetherFlow v4.0.7 applies defense-in-depth controls across the host ([Security Guide](./security.md), [Threat Model](./threat_model.md)):
 
-- **TOTP 2FA & Built-In OIDC Provider**: Optional per-user TOTP two-factor authentication with bcrypt-hashed recovery codes for enrolled accounts, plus a built-in OIDC provider (authorization code + PKCE + device flow) for downstream SSO.
+- **TOTP 2FA, Configurable Google OIDC & Built-In OIDC Provider**: Optional per-user TOTP two-factor authentication with bcrypt-hashed recovery codes for enrolled accounts, UI-configurable Google OAuth 2.0 sign-in (**Settings → Single sign-on**, `google_oauth_config`, Migration 31), plus a built-in OIDC provider (authorization code + PKCE + device flow) for downstream SSO.
 - **SQLite-Backed JWT Sessions**: 15-minute HS256 `aetherflow_session` cookies validated uniformly via `verify_active_session_on_conn` (the shared SQLite session verifier) against SQLite `revoked_tokens`, unexpired `active_sessions`, client fingerprint, active user state, and `sessions_revoked_after`.
-- **AES-256-GCM Secret Encryption**: Stored AI provider API keys, user TOTP secrets (`users.totp_secret`), streaming server API keys (`streaming_servers.api_key`), notification channel secrets (`notification_channels.config`), `/var/lib/aetherflow/.master.creds`, and SQLite `system_config.master_credentials` (legacy installer provisioning secrets) are encrypted at rest (`enc:v1:<base64(nonce || ciphertext)>`) using `AES_MASTER_KEY`. OIDC client secrets are SHA-256 hashed (`oidc_clients.client_secret_hash`) and the OIDC RS256 signing key is stored in a `0600` PEM file (`/var/lib/aetherflow/oidc_rsa.pem`).
+- **AES-256-GCM Secret Encryption**: Stored AI provider API keys, Google OAuth client secrets (`google_oauth_config.client_secret`), user TOTP secrets (`users.totp_secret`), streaming server API keys (`streaming_servers.api_key`), notification channel secrets (`notification_channels.config`), `/var/lib/aetherflow/.master.creds`, and SQLite `system_config.master_credentials` (legacy installer provisioning secrets) are encrypted at rest (`enc:v1:<base64(nonce || ciphertext)>`) using `AES_MASTER_KEY`. OIDC client secrets are SHA-256 hashed (`oidc_clients.client_secret_hash`) and the OIDC RS256 signing key is stored in a `0600` PEM file (`/var/lib/aetherflow/oidc_rsa.pem`).
 - **CSRF, Host Validation & Supply-Chain Verification**: Double-submit `X-CSRF-Token` enforcement on state-mutating cookie requests, outer `ALLOWED_HOSTS` verification, and SHA-256 + Sigstore/SLSA v1 build provenance verification on pull-based releases.
 
 ---

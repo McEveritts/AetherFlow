@@ -1,6 +1,6 @@
 # Troubleshooting & FAQ
 
-This guide covers diagnosing and resolving common operational issues in **AetherFlow v4.0.3**. See also [Operational Runbook](./RUNBOOK.md), [Configuration Reference](./configuration.md), [Security Guide](./security.md), [Self-Update Lifecycle](./self-update.md), and [Native McBrowser](./mcbrowser.md).
+This guide covers diagnosing and resolving common operational issues in **AetherFlow v4.0.7**. See also [Operational Runbook](./RUNBOOK.md), [Configuration Reference](./configuration.md), [Security Guide](./security.md), [Self-Update Lifecycle](./self-update.md), and [Native McBrowser](./mcbrowser.md).
 
 ---
 
@@ -167,8 +167,8 @@ For the full error-code reference and recovery runbooks (including `afpeer0` ide
 
 ## Frequently Asked Questions
 
-**Q: Why is there no `aetherflow-frontend.service` or `redis-server` required in v4.0.3?**  
-**A:** AetherFlow v4.0.3 serves the compiled **Leptos Rust WebAssembly (`frontend-rs`)** UI directly from external `web/dist` (`STATIC_DIR`) via `aetherflow-api`, and persists JWT revocation and session state directly in bundled SQLite WAL (`af-db`). Separate Node.js and Redis daemons are no longer needed for the core control plane.
+**Q: Why is there no `aetherflow-frontend.service` or `redis-server` required in v4.0.7?**  
+**A:** AetherFlow v4.0.7 serves the compiled **Leptos Rust WebAssembly (`frontend-rs`)** UI directly from external `web/dist` (`STATIC_DIR`) via `aetherflow-api`, and persists JWT revocation and session state directly in bundled SQLite WAL (`af-db`). Separate Node.js and Redis daemons are no longer needed for the core control plane.
 
 **Q: How do I recover if I lose my 2FA authenticator device?**  
 **A:** Sign in using one of the one-time recovery codes generated during 2FA enrollment, or reset TOTP on the host with root access to `/var/lib/aetherflow/aetherflow.sqlite` (stop `aetherflow-api.service` or run `sqlite3` via `sudo -u aetherflow` so WAL/SHM files stay owned by `aetherflow`, then run `UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE username = '<username>';` and restart `aetherflow-api`).

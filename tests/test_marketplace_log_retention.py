@@ -425,13 +425,25 @@ class LogRetentionDeliveryTests(unittest.TestCase):
         self.commands = self.root / "commands.log"
 
     def restart(self, fail_start=False):
-        body = shell_function(ROOT / "deploy/release-manager.sh", "install_packaged_unit")
-        body += shell_function(ROOT / "deploy/release-manager.sh", "restart_systemd_units")
+        body = ""
+        for helper in (
+            "install_packaged_unit",
+            "is_managed_transcode_file",
+            "logical_transcode_path",
+            "escape_systemd_specifiers_sh",
+            "atomic_write_transcode_file_if_changed",
+            "parse_worker_exec_binary_sh",
+            "reconcile_peer_transcode_state",
+            "restart_systemd_units",
+        ):
+            body += shell_function(ROOT / "deploy/release-manager.sh", helper)
         body += "\nrestart_systemd_units\n"
         preamble = r'''
 CURRENT_LINK="$1"
 SYSTEMD_UNITS_DST="$2"
 LOG_FILE="$3"
+EFFECTIVE_RELEASE_ROOT="$4"
+ENV_DIR="$4/etc/aetherflow"
 verify_isolated_systemd_lifecycle_authorized() { :; }
 log_info() { :; }
 log_warn() { printf 'WARN %s\n' "$*" >&2; }
@@ -442,7 +454,7 @@ systemctl() {
 pm2() { printf 'stubbed pm2 %s\n' "$*" >> "$LOG_FILE"; }
 '''
         return subprocess.run(["bash", "-euc", preamble + body, "--", str(self.current),
-                               str(self.units), str(self.commands)], capture_output=True, text=True,
+                               str(self.units), str(self.commands), str(self.root)], capture_output=True, text=True,
                               timeout=10, env={**os.environ, "FAIL_START": "fail" if fail_start else "pass"})
 
     def test_release_installs_and_activates_packaged_retention_units(self):

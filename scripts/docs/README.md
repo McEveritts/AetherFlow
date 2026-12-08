@@ -2,7 +2,7 @@
 
 See [Testing AetherFlow](../../docs/testing.md) for the broader Rust, Python, and E2E verification suite.
 
-Generates deterministic **1440p (`2560x1440`, `deviceScaleFactor: 1`)** screenshots of the real AetherFlow v4.0.3 Leptos/WASM dashboard on the One-Surface Design System in both **dark** and **light** themes (`docs/assets/screenshots/{dark,light}/*.png`), the `1280x640` social-preview crop (`docs/assets/screenshots/social-crop.png`), and **33 annotated step-by-step guide images** across 11 operator workflows (`docs/assets/guides/<guide>/<NN>-<step>.png`).
+Generates deterministic **1440p (`2560x1440`, `deviceScaleFactor: 1`)** screenshots of the real AetherFlow v4.0.7 Leptos/WASM dashboard on the UI v2 "Softened A" Design System in both **dark** and **light** themes (`docs/assets/screenshots/{dark,light}/*.png`), the `1280x640` social-preview crop (`docs/assets/screenshots/social-crop.png`), and **33 annotated step-by-step guide images** across 11 operator workflows (`docs/assets/guides/<guide>/<NN>-<step>.png`).
 
 All captured data is synthetic (RFC 5737 / CGNAT / ULA IPs, `*.example.com` hostnames, fictional users, deterministic SHA-256 fake keys) served via Playwright route interception against an ephemeral local static HTTP server hosting `web/dist`. No live backend, database, or real server telemetry is touched.
 
@@ -33,7 +33,7 @@ node scripts/docs/capture_screenshots.mjs --theme both --tabs overview,login,com
 
 # Override release tag or output directory
 # (Note: in v4.0.3, default --release falls back to v4.0.1 and extracts release tarballs without verifying SHA256SUMS, so prefer --dist from a local staged build)
-node scripts/docs/capture_screenshots.mjs --release v4.0.3 --out docs/assets/screenshots
+node scripts/docs/capture_screenshots.mjs --release v4.0.7 --out docs/assets/screenshots
 ```
 
 Output structure:

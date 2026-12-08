@@ -16,22 +16,22 @@ members = [
 ]
 
 [workspace.package]
-version = "4.0.6"
+version = "4.0.7"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["AetherFlow Contributors"]
 repository = "https://github.com/McEveritts/AetherFlow"
 
 [workspace.dependencies]
-af-models = { path = "crates/af-models", version = "=4.0.6" }
-af-files = { path = "crates/af-files", version = "=4.0.6" }
-af-db = { path = "crates/af-db", version = "=4.0.6" }
-af-hardware = { path = "crates/af-hardware", version = "=4.0.6" }
-af-runner = { path = "crates/af-runner", version = "=4.0.6" }
-af-release = { path = "crates/af-release", version = "=4.0.6" }
-af-host = { path = "crates/af-host", version = "=4.0.6" }
-af-services = { path = "crates/af-services", version = "=4.0.6" }
-af-transcode = { path = "crates/af-transcode", version = "=4.0.6" }
+af-models = { path = "crates/af-models", version = "=4.0.7" }
+af-files = { path = "crates/af-files", version = "=4.0.7" }
+af-db = { path = "crates/af-db", version = "=4.0.7" }
+af-hardware = { path = "crates/af-hardware", version = "=4.0.7" }
+af-runner = { path = "crates/af-runner", version = "=4.0.7" }
+af-release = { path = "crates/af-release", version = "=4.0.7" }
+af-host = { path = "crates/af-host", version = "=4.0.7" }
+af-services = { path = "crates/af-services", version = "=4.0.7" }
+af-transcode = { path = "crates/af-transcode", version = "=4.0.7" }
 
 tokio = { version = "1.43", features = ["full"] }
 axum = { version = "0.7", features = ["ws", "multipart", "macros"] }

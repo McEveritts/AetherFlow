@@ -1,6 +1,6 @@
 # Configuration Reference
 
-AetherFlow v4.0.3 stores runtime secrets and host configuration in `/etc/aetherflow/aetherflow.env`, keeping mutable state separated from immutable release slots (`/opt/AetherFlow/releases/<epoch>`). Both `aetherflow-api.service` and `aetherflow-runner.service` load this file via systemd `EnvironmentFile=`, which PID 1 reads as `root` before dropping privileges to `User=aetherflow`.
+AetherFlow v4.0.7 stores runtime secrets and host configuration in `/etc/aetherflow/aetherflow.env`, keeping mutable state separated from immutable release slots (`/opt/AetherFlow/releases/<epoch>`). Both `aetherflow-api.service` and `aetherflow-runner.service` load this file via systemd `EnvironmentFile=`, which PID 1 reads as `root` before dropping privileges to `User=aetherflow`.
 
 `AetherFlow-Setup` and `af-release` enforce `0750` (`root:aetherflow`) on `/etc/aetherflow` and write `0640` (`root:aetherflow`), while `af provision` tightens files to `0600` (`root:root`). Keep `/etc/aetherflow/aetherflow.env` at `0640` (`root:aetherflow`) or `0600` (`root:root`). See [Security Guide](./security.md), [Operations Runbook](./RUNBOOK.md), and [Deployment Checklist](./deployment_checklist.md) for companion hardening and deploy verification steps.
 
@@ -216,12 +216,12 @@ These environment variables apply when invoking `setup/AetherFlow-Setup` rather 
 
 Malformed or out-of-range values for `AF_PEER_LISTEN_PORT`, `AF_PEER_MAX_CONN`, `AF_PEER_MAX_WS`, and `AF_PEER_RTT_WARN_MS` emit a `tracing::warn!` log entry and fall back to their defaults.
 
-### Distributed Transcoding Environment File (`/etc/aetherflow/transcode.env`)
+### Distributed Transcoding Environment File (`/etc/aetherflow-transcode/transcode.env`)
 
-Distributed Jellyfin transcoding overrides live in a dedicated, secret-free environment file at `/etc/aetherflow/transcode.env` (mode `0640`, owned by `root:jellyfin`). It is loaded via `EnvironmentFile=-/etc/aetherflow/transcode.env` by all four consuming units (`aetherflow-api.service`, `aetherflow-runner.service`, `jellyfin.service`, and `af-transcode-worker.service`), though the generated `af-transcode-worker.service` unit places hardcoded `Environment=AF_TRANSCODE_WORKER_SOCK=...` and `Environment=AF_TRANSCODE_WORKER_SOCKET_MODE=0660` lines *after* `EnvironmentFile=` (overriding those two keys in `transcode.env` unless overridden via a systemd drop-in: `sudo systemctl edit af-transcode-worker.service`).
+Distributed Jellyfin transcoding overrides live in a dedicated, secret-free environment file at `/etc/aetherflow-transcode/transcode.env` (`0755` parent directory, file mode `0640`, owned by `root:jellyfin`, keeping `/etc/aetherflow` strictly `0750 root:aetherflow`). Self-updates (`af-release` and `deploy/release-manager.sh`) automatically migrate legacy `/etc/aetherflow/transcode.env` files and reconcile managed `20-aetherflow-transcode.{conf,env}` drop-ins. It is loaded via `EnvironmentFile=-/etc/aetherflow-transcode/transcode.env` by all four consuming units (`aetherflow-api.service`, `aetherflow-runner.service`, `jellyfin.service`, and `af-transcode-worker.service`), though the generated `af-transcode-worker.service` unit places hardcoded `Environment=AF_TRANSCODE_WORKER_SOCK=...` and `Environment=AF_TRANSCODE_WORKER_SOCKET_MODE=0660` lines *after* `EnvironmentFile=` (overriding those two keys in `transcode.env` unless overridden via a systemd drop-in: `sudo systemctl edit af-transcode-worker.service`).
 
 > [!CAUTION]
-> Never place API keys, tokens, or secrets in `/etc/aetherflow/transcode.env`, and never load `/etc/aetherflow/aetherflow.env` in `af-transcode-worker.service` or `jellyfin.service`. `af-transcode` explicitly refuses to read any file named `aetherflow.env`.
+> Never place API keys, tokens, or secrets in `/etc/aetherflow-transcode/transcode.env`, and never load `/etc/aetherflow/aetherflow.env` in `af-transcode-worker.service` or `jellyfin.service`. `af-transcode` explicitly refuses to read any file named `aetherflow.env`.
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
@@ -236,13 +236,13 @@ Distributed Jellyfin transcoding overrides live in a dedicated, secret-free envi
 | `AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP` | Rewrites verified linear VA-API → Vulkan `libplacebo` HDR tone-mapping filtergraphs to pre-scale via `scale_vaapi` (preserving 10-bit `p010`) before Vulkan upload and tone-mapping on both remote workers and local shim execution. Set to `false` (`0` / `no` / `off`) to disable. | `true` |
 | `AF_TRANSCODE_VULKAN_VIDEO` | Keeps experimental Vulkan Video hardware decode/encode (`-hwaccel vulkan`, `*_vulkan` video encoders) disabled by default and strips `*_vulkan` encoders from advertised capabilities so Vulkan Compute HDR tone-mapping stays enabled independently. Set to `true` (`1` / `yes` / `on`) to opt in on GPUs exposing verified `VK_KHR_video_decode_*` / `VK_KHR_video_encode_*` extensions. | `false` |
 | `AF_TRANSCODE_DISPATCHER_SOCK` | Override for the controller dispatcher Unix socket shared between `aetherflow-api.service` and `jellyfin.service`. | `/run/aetherflow-transcode/transcode.sock` |
-| `AF_TRANSCODE_WORKER_SOCK` | Override for the `af-transcode-worker.service` Unix socket path. Because `af-runner` renders hardcoded `Environment=AF_TRANSCODE_WORKER_SOCK=...` after `EnvironmentFile=-/etc/aetherflow/transcode.env`, changing this for `af-transcode-worker.service` in `v4.0.3` requires a systemd drop-in (`sudo systemctl edit af-transcode-worker.service`). | `/run/aetherflow-transcode-worker/worker.sock` |
+| `AF_TRANSCODE_WORKER_SOCK` | Override for the `af-transcode-worker.service` Unix socket path. Because `af-runner` renders hardcoded `Environment=AF_TRANSCODE_WORKER_SOCK=...` after `EnvironmentFile=-/etc/aetherflow-transcode/transcode.env`, changing this for `af-transcode-worker.service` requires a systemd drop-in (`sudo systemctl edit af-transcode-worker.service`). | `/run/aetherflow-transcode-worker/worker.sock` |
 | `AF_TRANSCODE_WORKER_SOCKET_MODE` | Octal permission mode for the worker Unix socket (fails closed on invalid or world-accessible modes; read from worker process env — because `af-runner` renders hardcoded `Environment=AF_TRANSCODE_WORKER_SOCKET_MODE=0660` after `EnvironmentFile=`, set this via a systemd drop-in on `af-transcode-worker.service` rather than `transcode.env`). | `0660` |
-| `AF_TRANSCODE_ALLOWED_PEER_UIDS` | Comma-separated numeric UIDs or Linux usernames permitted via `SO_PEERCRED` to submit jobs to `af-transcode-worker.service` (read from `/etc/aetherflow/transcode.env`; when unset or empty, restricts callers to `[worker_euid (jellyfin), root (0), aetherflow]` and fails closed on invalid values; set `*` or `any` to rely on socket permissions alone). | `(Unset — worker UID [jellyfin], root [0], aetherflow)` |
+| `AF_TRANSCODE_ALLOWED_PEER_UIDS` | Comma-separated numeric UIDs or Linux usernames permitted via `SO_PEERCRED` to submit jobs to `af-transcode-worker.service` (read from `/etc/aetherflow-transcode/transcode.env`; when unset or empty, restricts callers to `[worker_euid (jellyfin), root (0), aetherflow]` and fails closed on invalid values; set `*` or `any` to rely on socket permissions alone). | `(Unset — worker UID [jellyfin], root [0], aetherflow)` |
 | `AF_TRANSCODE_HANDSHAKE_TIMEOUT_MS` | End-to-end handshake timeout (ms) for the Jellyfin FFmpeg shim before falling back to local `ffmpeg`. | `2000` |
 | `AETHERFLOW_TRANSCODE_BIN` | Runner-only (`aetherflow-runner.service`) explicit override path to `af-transcode`; configure in `/etc/aetherflow/aetherflow.env` or via `sudo systemctl edit aetherflow-runner.service` (defaults to release bundle `bin/af-transcode`). | `<release-dir>/bin/af-transcode` |
 | `MESA_SHADER_CACHE_DIR` / `MESA_SHADER_CACHE_MAX_SIZE` / `MESA_SHADER_CACHE_DISABLE` | Worker-local host Mesa shader cache overrides (never accepted from remote callers). `af-transcode-worker.service` sets `CacheDirectory=aetherflow-transcode-worker` and defaults cache path/size automatically. | `/var/cache/aetherflow-transcode-worker/mesa-cache` / `512M` |
-| `RUSTICL_ENABLE` / `RADV_PERFTEST` / `ANV_VIDEO_DECODE` / `LIBVA_*` / `VK_*` / `OCL_ICD_VENDORS` / `AMD_VULKAN_ICD` / `ONEVPL_PRIORITY_PATH` / `MFX_HOME` | Optional worker-local GPU driver, Vulkan/OpenCL/Rusticl, VA-API, and oneVPL environment keys preserved strictly from the worker's own systemd environment and `/etc/aetherflow/transcode.env` (never accepted from remote callers). | `(Unset)` |
+| `RUSTICL_ENABLE` / `RADV_PERFTEST` / `ANV_VIDEO_DECODE` / `LIBVA_*` / `VK_*` / `OCL_ICD_VENDORS` / `AMD_VULKAN_ICD` / `ONEVPL_PRIORITY_PATH` / `MFX_HOME` | Optional worker-local GPU driver, Vulkan/OpenCL/Rusticl, VA-API, and oneVPL environment keys preserved strictly from the worker's own systemd environment and `/etc/aetherflow-transcode/transcode.env` (never accepted from remote callers). | `(Unset)` |
 
 *(Internal guard variable `AF_TRANSCODE_SHIM_ACTIVE` is set automatically by the shim to prevent recursive invocation and must not be configured manually.)*
 
@@ -252,7 +252,7 @@ The **Cluster** tab guides pairing, endpoint selection, media storage, and distr
 
 ## Database & Backup Inspection
 
-AetherFlow uses bundled **SQLite (`rusqlite`)** in `WAL` mode as its sole persistence engine (Redis is not required in v4.0.3).
+AetherFlow uses bundled **SQLite (`rusqlite`)** in `WAL` mode as its sole persistence engine (Redis is not required in v4.0.7).
 
 ### Backup Download Re-Authentication & Chunked Uploads
 

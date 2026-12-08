@@ -1,6 +1,6 @@
 # AetherFlow Documentation
 
-Documentation index for **AetherFlow v4.0.4** — a 12-crate Rust bare-metal control plane (`backend-rs`) paired with a 4-crate Leptos Rust/WASM dashboard (`frontend-rs`, shipped as external `web/dist` assets) managing native Linux services under `systemd` and `Apache2`. See also the [Repository README](../README.md) and [CHANGELOG](../CHANGELOG.md).
+Documentation index for **AetherFlow v4.0.7** — a 12-crate Rust bare-metal control plane (`backend-rs`) paired with a 4-crate Leptos Rust/WASM dashboard (`frontend-rs`, shipped as external `web/dist` assets) managing native Linux services under `systemd` and `Apache2`. See also the [Repository README](../README.md) and [CHANGELOG](../CHANGELOG.md).
 
 ![AetherFlow System Architecture](./assets/architecture.svg)
 
@@ -20,7 +20,7 @@ Documentation index for **AetherFlow v4.0.4** — a 12-crate Rust bare-metal con
 
 | Document | Description |
 | :--- | :--- |
-| [Configuration Reference](./configuration.md) | `/etc/aetherflow/aetherflow.env` variables, `/etc/aetherflow/transcode.env`, OIDC/OAuth, host/CSRF hardening, and systemd drop-ins. |
+| [Configuration Reference](./configuration.md) | `/etc/aetherflow/aetherflow.env` variables, `/etc/aetherflow-transcode/transcode.env`, OIDC/Google sign-in, host/CSRF hardening, and systemd drop-ins. |
 | [Operational Runbook](./RUNBOOK.md) | Day-2 systemd management, readiness probes, `af-heal`, OIDC, WAL-safe backup and staged restore, self-updates, and DB maintenance. |
 | [Upgrading Guide](./upgrading.md) | `stable`/`nightly` channels, v3.2.x → v4.0.0 cutover, Migration 26 breaking change (legacy cluster removal), source builds, and rollback. |
 | [Self-Update Lifecycle](./self-update.md) | Per-launch transient systemd units (`aetherflow-self-update-*.service`), durable receipts, running-binary checks, and recovery. |
@@ -36,12 +36,12 @@ Documentation index for **AetherFlow v4.0.4** — a 12-crate Rust bare-metal con
 | Document | Description |
 | :--- | :--- |
 | [System Architecture](./architecture.md) | Full 12-crate `backend-rs` and 4-crate `frontend-rs` architecture, FHS state boundaries, and pull-based release pipeline. |
-| [Design System](./design-system.md) | One-surface flat design system, 1:1 dark/light `--af-*` semantic tokens, WCAG 2.1 AA contrast checks, and CI drift gate. |
+| [Design System](./design-system.md) | UI v2 "Softened A" fill-first flat design system and one-surface baseline, 1:1 dark/light `--af-*` / `--af-v2-*` tokens, WCAG 2.1 AA contrast checks, and 63 `design_contract` tests. |
 | [Peer Clustering](./peer-clustering.md) | Operator guide for `afpeer0` WireGuard pairing, 8-area delegated grants, remote dashboard switching, NFSv4.2 media sharing, Jellyfin transcode offload, and `af cluster diagnose` ([diagram](./assets/peer-clustering.svg)). |
 | [API Reference](./API.md) | Versioned `/api/v1/*` REST, SSE, WebSocket, and peer proxy endpoints backed by `config/openapi-v1.yaml`. |
 | [Native McBrowser](./mcbrowser.md) | Capability-scoped per-user file manager (`af-files` + `af-api::mcbrowser`), 64 GiB TUS uploads, UTF-8 editor, 9-format archives, and public shares. |
-| [Network: WireGuard & Tailscale](./network-vpn.md) | Host `wg0` client enrollment, Tailscale mesh routing, external subdomain ingress, and network hardware inventory. |
-| [FlowAI Assistant](./flowai.md) | Multi-provider LLM diagnostics (Gemini, OpenAI, Anthropic, Ollama, LM Studio, Anthropic-Local) and Approval Inbox action gate. |
+| [Network: WireGuard, Tailscale & Outline](./network-vpn.md) | Host `wg0` client enrollment, Tailscale mesh routing, Outline VPN access-key management, tagged host firewall ports, external subdomain ingress, and network diagnostics. |
+| [FlowAI Assistant](./flowai.md) | Multi-provider LLM diagnostics (Gemini, OpenAI, Anthropic, Ollama, LM Studio, Anthropic-Local, and sandboxed subscription CLIs: Claude Code, Codex, ACP agents) and Approval Inbox action gate. |
 | [Streaming History Contract](./streaming-history-contract.md) | Canonical v1 Jellyfin/Plex/Emby playback history schema, snapshot isolation, imports, reconciliation, and JSON/CSV portability. |
 | [Streaming Validation Gate](./streaming-validation.md) | Scoped and integrated contract validation harness (`scripts/validate-streaming.sh`) and real-provider acceptance matrix. |
 
@@ -83,6 +83,7 @@ Documentation index for **AetherFlow v4.0.4** — a 12-crate Rust bare-metal con
 | Document | Description |
 | :--- | :--- |
 | [Testing AetherFlow](./testing.md) | Full verification matrix across `backend-rs` (12 crates), `frontend-rs` (4 crates), Plugin SDK, Python suites, `build_gold.sh`, and Playwright E2E. |
+| [v4.0.7 Release Notes](./releases/v4.0.7.md) | UI v2 "Softened A" redesign across 16 migrated views & Approval Inbox v2, configurable Google OIDC (Migration 31), Network v2 with Outline access keys & firewall automation, Streaming v2 & scheduled tasks, Silo Server (80 apps), transcode self-update migration, FlowAI Dec 2026 models, and WAL/RustSec hardening. |
 | [v4.0.4 Release Notes](./releases/v4.0.4.md) | Nine-tab Settings overhaul, FlowAI subscription CLI providers and sandbox, Backups & restore and Single sign-on pages, Outline VPN and Mopidy apps, distributed transcoding fixes, and security fixes. |
 | [v4.0.3 Release Notes](./releases/v4.0.3.md) | One-surface flat dashboard redesign and phone audit, refreshed FlowAI cloud models and chat layout, Marketplace update-check and installer fixes, and CodeQL security fixes. |
 | [v4.0.2 Release Notes](./releases/v4.0.2.md) | Security hardening, load-aware transcoding, the service topology map, marketplace and installer fixes, and what to check before upgrading to AetherFlow v4.0.2. |
@@ -105,6 +106,8 @@ Historical and architectural design specifications preserved alongside the livin
 
 | Document | Description |
 | :--- | :--- |
+| [UI v2 Foundation ("Softened A")](./designs/ui-v2-foundation.md) | Fill-first flat UI v2 foundation, `.af-v2-*` primitives, positive `[data-ui="v2"]` CSS scoping, token parity, and tab-by-tab migration record across all migrated dashboard views. |
+| [Settings Overhaul](./designs/settings-overhaul.md) | Design record for consolidating server and user preferences into the nine-tab grouped Settings workspace with revision-checked saves. |
 | [Flat Design System Specification](./designs/flat-design-system.md) | Architecture and migration record for retiring Obsidian V2 chromatic glass in favor of `.af-*` flat surfaces, semantic tokens, and CI drift enforcement. |
 | [Peer Clustering Design Specification](./designs/peer-clustering.md) | Architecture, non-goals, alternatives considered, SQL migrations (25–27), wire/IPC contracts, and transcode dispatcher design ([diagram](./assets/peer-clustering.svg)). |
 | [Peer Clustering Implementation Drift Log](./designs/peer-clustering-drift.md) | Phase-by-phase file boundary log, line-citation drift tracking, and post-implementation verification notes for implementation phases `P0–P9` and `Bundles A–D`. |

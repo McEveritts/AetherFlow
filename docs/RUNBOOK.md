@@ -1,6 +1,6 @@
 # AetherFlow Operational Runbook
 
-> **Version**: v4.0.3 · **Control Plane**: 12-Crate Rust Workspace (`backend-rs`) + 4-Crate Leptos WASM Frontend (`frontend-rs`)  
+> **Version**: v4.0.7 · **Control Plane**: 12-Crate Rust Workspace (`backend-rs`) + 4-Crate Leptos WASM Frontend (`frontend-rs`)  
 > **Audience**: System administrators and operators managing AetherFlow bare-metal deployments.
 
 ---
@@ -26,7 +26,7 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────┐
-│                         AetherFlow v4.0.3                            │
+│                         AetherFlow v4.0.7                            │
 │                                                                      │
 │   [Operator Browser] ──HTTPS/WSS──> [Apache2 TLS & Subdomain Vhosts] │
 │                                              │                       │
@@ -58,7 +58,7 @@
 | `aetherflow-api.service` | `127.0.0.1:8080` (Setup) / `0.0.0.0:8080` (bare); `<tunnel_ip>:9443` when paired | Unprivileged Rust HTTP/WS API serving external `web/dist` WASM UI and `afpeer0` peer listener (`User=aetherflow`) |
 | `aetherflow-runner.service` | `/run/aetherflow/runner.sock` | Privileged root Unix socket daemon (`aetherflow-api runner`, `0660 root:aetherflow`) |
 | `aetherflow-self-update-<command>-<channel>-<8hex>.service` | Per-launch transient systemd unit | Isolated self-updater surviving `aetherflow-runner` and `aetherflow-api` restarts |
-| `af-transcode-worker.service` (optional) | `/run/aetherflow-transcode-worker/worker.sock` | Hardened Peer Clustering Jellyfin transcode worker (`bin/af-transcode`, `User=jellyfin`, `PrivateNetwork=yes`, `/etc/aetherflow/transcode.env`) |
+| `af-transcode-worker.service` (optional) | `/run/aetherflow-transcode-worker/worker.sock` | Hardened Peer Clustering Jellyfin transcode worker (`bin/af-transcode`, `User=jellyfin`, `PrivateNetwork=yes`, `/etc/aetherflow-transcode/transcode.env`) |
 | `af` (`/opt/AetherFlow/current/bin/af`) | CLI binary (`af-cli`) | Unified administrative CLI for packages, services, quotas, backups, releases, and read-only `af cluster diagnose <link>` (`<link>` is a link ID, exact display name, or case-insensitive display name shown in **Cluster**) |
 | SQLite (`af-db`) | `/var/lib/aetherflow/aetherflow.sqlite` | Bundled WAL database (`max_size(1)` writer + `max_size(8)` reader pools) |
 | McBrowser (`af-files` + `af-api::mcbrowser`) | `/var/lib/aetherflow/mcbrowser` | Capability-scoped per-user storage (`0700`) |
@@ -126,14 +126,14 @@ Expected response:
   "redis": "disabled",
   "status": "ready",
   "uptime": "1420.5s",
-  "version": "v4.0.3"
+  "version": "v4.0.7"
 }
 ```
 
 - `runner` reports `"ok"`, `"unreachable"`, or `"disabled"`. When `PRIVILEGED_RUNNER_ENABLED` is set to a trimmed, case-insensitive `1`, `true`, `yes`, or `on` (default in the packaged `aetherflow-api.service`), readiness probes SQLite and the configured privileged runner socket (`/v1/health`) concurrently under bounded two-second budgets. When `PRIVILEGED_RUNNER_ENABLED` is unset or false, `runner` reports `"disabled"` and SQLite alone determines readiness.
 - If any required check fails, both `GET /health/ready` and `GET /api/v1/auth/ready` (which sets `Cache-Control: no-store` on both `200` and `503`) return HTTP `503` with `"status": "not_ready"`. A healthy database still reports `"database": "ok"` when `"runner": "unreachable"`. Process liveness (`GET /health/live`) remains independent and returns HTTP `200`.
 - `version` is captured from the physical running executable on startup (not the mutable `/opt/AetherFlow/current` symlink).
-- `redis` reports `"disabled"` in v4.0.3 because JWT revocation and active session tracking are persisted directly in SQLite (`af-db`).
+- `redis` reports `"disabled"` in v4.0.7 because JWT revocation and active session tracking are persisted directly in SQLite (`af-db`).
 - **Release Gate & `HEALTH_ENDPOINT` Overrides**: `deploy/release-manager.conf`, `af-release`, and standalone `deploy/release-manager.sh` all default `HEALTH_ENDPOINT` to `http://127.0.0.1:8080/health/ready`. On hosts with a custom `PORT`, update Apache2's reverse-proxy target away from `127.0.0.1:8080`, set `HEALTH_ENDPOINT` (or `AETHERFLOW_RELEASE_CONF`) in `/etc/aetherflow/aetherflow.env`, and restart `aetherflow-runner`.
   - Both `af-release` and `deploy/release-manager.sh` load `HEALTH_ENDPOINT` and GitHub tokens using `process env > explicit --config > /etc/aetherflow/aetherflow.env > default-fallback --config > compiled default` (unless `AETHERFLOW_SKIP_ENV_FILES=1`), while runner-socket `af release deploy` rejects shell-exported `AETHERFLOW_RELEASE_CONF` unless `--local` is passed. Custom overrides must report full readiness; rollback still accepts `{"status":"ready"}` or `{"status":"ok"}`.
 

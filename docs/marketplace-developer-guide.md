@@ -4,7 +4,7 @@ This guide details the conventions and technical requirements for adding new bar
 
 ## Package Execution Architecture (`af-runner`)
 
-In AetherFlow v4.0.3, Marketplace installation, update, reinstall, and removal execute through `aetherflow-runner.service` (`backend-rs/crates/af-runner`) with lifecycle ownership, maintenance lock, and admission checks. Script execution also uses a process-wide mutex and cross-process advisory file lock (`/install/.af-package-executor.flock`):
+In AetherFlow v4.0.7, Marketplace installation, update, reinstall, and removal execute through `aetherflow-runner.service` (`backend-rs/crates/af-runner`) with lifecycle ownership, maintenance lock, and admission checks. Script execution also uses a process-wide mutex and cross-process advisory file lock (`/install/.af-package-executor.flock`):
 
 - **Runner Invocation Contract**: `af-runner` passes `AF_PACKAGE_ACTION` (`install`, `update`, `reinstall`, or `remove`; defaults to `install` when omitted in direct Bash runs) plus allocated ports (`AF_APP_PORT`, preferring it over `AETHERFLOW_APP_PORT`) to Bash scripts (`packages/package/{install,remove}/`), whereas Rust recipes expand `{{APP_PORT}}`. Direct root `bash installpackage-*` runs bypass `af-runner` locks, pre-stop quiescence, and SQLite `app_ingress_configs` persistence. Managed unit names must appear in `config/{packages,package_automation}.json` and allowlists in [`systemctl_handlers.rs`](../backend-rs/crates/af-runner/src/systemctl_handlers.rs) and [`service_status.rs`](../backend-rs/crates/af-services/src/service_status.rs).
 

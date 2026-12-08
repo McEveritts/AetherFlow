@@ -314,7 +314,7 @@
       <text x="1052" y="52" class="af-mono" font-size="11" fill="#cbd5e1">Jellyfin 12.4 only (not Plex/Emby) · matching ffmpeg</text>
       <text x="1052" y="71" class="af-mono" font-size="11" fill="#cbd5e1">Worker runs PrivateNetwork=yes + DevicePolicy=closed</text>
       <text x="1052" y="96" class="af-mono" font-size="10.5" fill="#94a3b8">Auto-clamps max jobs: min(worker.max_jobs, worker_max)</text>
-      <text x="1052" y="114" class="af-mono" font-size="10.5" fill="#94a3b8">Secret-free /etc/aetherflow/transcode.env (never API env)</text>
+      <text x="1052" y="114" class="af-mono" font-size="10.5" fill="#94a3b8">Secret-free /etc/aetherflow-transcode/transcode.env</text>
       <text x="1052" y="132" class="af-mono" font-size="10" fill="#e879f9">Every server stays independently operable if peers drop</text>
     </g>
   </g>

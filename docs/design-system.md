@@ -187,9 +187,9 @@ Chart (`--af-chart-*`) and topology (`--af-topo-*`) use separate token sets. Leg
 
 ---
 
-## UI v2 (Softened A: FlowAI, Overview, Services, Marketplace, Streaming, Network, Cluster)
+## UI v2 (Softened A: All 16 Migrated Views & Overlays)
 
-UI v2 is still flat: a cleanup, not decoration. Boxes are defined by soft fills, not outlines. Piloted on **FlowAI** (`/?tab=ai`) and expanded in Phase 2 to the Dashboard (**Overview**), **Services**, **Marketplace**, **Streaming**, **Network** and **Cluster**, UI v2 introduces fill-first surfaces, a restrained three-step radius scale (`6px` / `8px` / `12px`), tonal controls, stroke icons, and a self-hosted geometric sans face—strictly confined to subtrees that opt in via `data-ui="v2"`. Every other tab and standalone route keeps the one-surface rules unchanged. See [UI v2 Foundation](./designs/ui-v2-foundation.md) for the rationale and page-by-page migration plan.
+UI v2 is still flat: a cleanup, not decoration. Boxes are defined by soft fills, not outlines. Piloted on **FlowAI** (`/?tab=ai`) and rolled out in `v4.0.7` across all 16 migrated views (**Overview**, **Approval Inbox**, **Services**, **Marketplace**, **McBrowser**, **File Share**, **Streaming**, **FlowAI**, **Network**, **Cluster**, **Users**, **Quotas**, **Audit Trail**, and **Settings** — including **Notifications** and **Security & 2FA**) plus standalone overlays (**Service logs**, **Outline Manager access**, and **McBrowser Code Editor**), UI v2 introduces fill-first surfaces, a restrained three-step radius scale (`6px` / `8px` / `12px`), tonal controls, stroke icons, and a self-hosted geometric sans face—strictly confined to subtrees that opt in via `data-ui="v2"` (enforced by 63 Rust `design_contract` tests). Unmigrated tabs and standalone routes keep the one-surface rules unchanged. See [UI v2 Foundation](./designs/ui-v2-foundation.md) for the rationale and page-by-page migration record.
 
 ### Design rules
 

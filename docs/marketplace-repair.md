@@ -1,6 +1,6 @@
 # Marketplace Lifecycle Hardening & Repair Reference
 
-This document records the Marketplace lifecycle coordination, installer/removal safety contracts, and version-tracking behaviors enforced across the 80-package v4 catalog (see [AetherMarketplace](./marketplace.md) for operator workflows and [Rust Package Executor](./rust-package-executor.md) for runner internals; established during the November 1, 2026 lifecycle repair and maintained in `v4.0.3`). Always deploy `aetherflow-api`, `aetherflow-runner.service` (`deploy/systemd/`, executing `aetherflow-api runner`), `config/`, `packages/package/`, and `packages/lib/` together from the same release archive.
+This document records the Marketplace lifecycle coordination, installer/removal safety contracts, and version-tracking behaviors enforced across the 80-package v4 catalog (see [AetherMarketplace](./marketplace.md) for operator workflows and [Rust Package Executor](./rust-package-executor.md) for runner internals; established during the November 1, 2026 lifecycle repair and maintained in `v4.0.7`). Always deploy `aetherflow-api`, `aetherflow-runner.service` (`deploy/systemd/`, executing `aetherflow-api runner`), `config/`, `packages/package/`, and `packages/lib/` together from the same release archive.
 
 ## Lifecycle Coordination
 

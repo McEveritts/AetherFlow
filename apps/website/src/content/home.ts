@@ -17,15 +17,15 @@ export const navLinks = [
   { label: 'Peer Clustering', href: '#peer-clustering' },
   { label: 'Catalog', href: '#catalog' },
   { label: 'Install', href: '#install' },
-  { label: 'v4.0.4 Notes', href: '#whats-new' },
+  { label: 'v4.0.7 Notes', href: '#whats-new' },
 ] as const;
 
 export const heroContent = {
-  versionPill: 'v4.0.4 • Pure Rust Control Plane & One-Surface WASM UI',
+  versionPill: 'v4.0.7 • Pure Rust Control Plane & UI v2 "Softened A" WASM UI',
   headlineLead: 'Bare-metal Linux infrastructure,',
   headlineAccent: 'orchestrated in pure Rust.',
   subheadline:
-    'AetherFlow v4.0.4 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on a one-surface flat design system. Provision 80 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
+    'AetherFlow v4.0.7 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on the UI v2 "Softened A" flat design system. Provision 80 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
   primaryCta: {
     label: 'Explore on GitHub',
     href: REPO_URL,
@@ -35,7 +35,7 @@ export const heroContent = {
     href: `${DOCS_BLOB_BASE}/docs/quickstart.md`,
   },
   releasesCta: {
-    label: 'v4.0.4 Releases',
+    label: 'v4.0.7 Releases',
     href: RELEASES_URL,
   },
   trustPills: [
@@ -79,7 +79,7 @@ export const statsByTheNumbers: StatItem[] = [
     tone: 'emerald',
   },
   {
-    value: '374',
+    value: '570+',
     label: 'Commits Since v3.2.7',
     detail: 'End-to-end Rust control plane, WASM dashboard, and Peer Clustering rewrite',
     tone: 'fuchsia',
@@ -572,7 +572,7 @@ export const peerClusteringContent = {
     {
       title: 'Distributed Jellyfin 12.4 Transcoding',
       detail:
-        'Offload ffmpeg jobs from a controller to paired workers running hardened af-transcode-worker.service (User=jellyfin, PrivateNetwork=yes, DevicePolicy=closed, secret-free /etc/aetherflow/transcode.env). Includes 1-second libx264 parity checks, version alignment probes, auto-clamped concurrency, and automatic local fallback.',
+        'Offload ffmpeg jobs from a controller to paired workers running hardened af-transcode-worker.service (User=jellyfin, PrivateNetwork=yes, DevicePolicy=closed, secret-free /etc/aetherflow-transcode/transcode.env). Includes 1-second libx264 parity checks, version alignment probes, auto-clamped concurrency, and automatic local fallback.',
       meta: 'af-transcode shim · Jellyfin 12.4 only',
       tone: 'fuchsia' as AccentTone,
     },
@@ -632,38 +632,38 @@ export interface ChangelogHighlight {
 
 export const whatsNewHighlights: ChangelogHighlight[] = [
   {
-    badge: 'v4.0.4 Settings & FlowAI',
-    title: 'Nine-Tab Settings & Subscription CLI Providers',
+    badge: 'v4.0.7 UI v2 "Softened A"',
+    title: 'Fill-First Flat Dashboard & Approval Inbox v2',
     summary:
-      'Settings becomes the single place to configure a server, and FlowAI can chat through Claude Code, Codex, and ACP agents signed in on the host.',
+      'All 16 migrated views and standalone overlays adopt the contract-enforced UI v2 "Softened A" flat design system across 6 locales and 360px–2560px screens.',
     bullets: [
-      'General, Appearance, FlowAI, Notifications, Updates, Backups, Single sign-on, Security & 2FA, and Metadata tabs',
-      'Revision-checked saves that retry once on fresh values instead of overwriting a concurrent edit',
-      'Tool-less CLI drivers in a Landlock + seccomp sandbox with a per-user provider catalog for chat',
+      'Soft .af-v2-panel fills, borderless secondary controls, one solid primary button per view, and zero gradients',
+      'Approval Inbox v2 adds a 4-tile KPI strip, risk/actor filters, live search, keyboard shortcuts, and inline tonal callouts',
+      'Positive [data-ui="v2"] CSS scoping verified by 63 Rust design_contract tests and 2,457 catalog keys across 6 locales',
     ],
     tone: 'violet',
   },
   {
-    badge: 'v4.0.4 Marketplace & Transcoding',
-    title: 'Outline VPN, Mopidy & Working Jellyfin Offload',
+    badge: 'v4.0.7 Network & SSO',
+    title: 'Network v2, Outline Keys, Firewall & Google OIDC',
     summary:
-      'Two new native apps bring the catalog to 79, and distributed Jellyfin transcoding now verifies that Jellyfin really runs the AetherFlow shim.',
+      'A unified Network control plane pairs Outline VPN access-key management and tagged host firewall automation with UI-configurable Google sign-in.',
     bullets: [
-      'Native Outline VPN with digest-verified shadowbox layers and an audited Manager config copy action',
-      'Mopidy music server behind the Subdomain Gateway with a daily library scan timer',
-      'Verified Jellyfin shim enablement plus separate controller GPU and CPU job caps for Live TV',
+      'Network → Outline creates (one-time URL + QR), renames, limits, reveals (no-store, audited), and revokes access keys',
+      'Tagged UFW and iptables/ip6tables port rules (AetherFlow: <package>) for Outline VPN, WireGuard, and Quassel Core',
+      'Settings → Single sign-on configures Google OIDC (Migration 31) with AES-256-GCM enc:v1: secret encryption and env fallback',
     ],
     tone: 'emerald',
   },
   {
-    badge: 'v4.0.4 & v4.0.4 Security',
-    title: 'Backups, Single Sign-On & Code-Scanning Hardening',
+    badge: 'v4.0.7 Streaming, Apps & Hardening',
+    title: 'Streaming v2, 80-App Catalog & WAL Hardening',
     summary:
-      'Checksum-bound backup deletion, OIDC client editing and secret rotation, and fixes for SQL construction, loopback TLS, and key buffers.',
+      'Rich media pipeline telemetry, Silo Server (80 native packages), automatic transcode self-update migration, FlowAI Dec 2026 models, and RustSec updates.',
     bullets: [
-      'Backup delete bound to device, inode, and SHA-256 with 409 BACKUP_CHANGED and a last-backup guard',
-      'OIDC secrets rechecked inside the token transaction and padded redirect URIs rejected at save time',
-      'Static SQL user lookups, strict 127.0.0.1/::1 loopback TLS, and try_from key buffers after six CodeQL fixes',
+      'Full live session pipelines, real video classification (ignoring album cover art), library counts, and one-click scheduled tasks',
+      'Silo Server joins 80 native apps; AdGuard Home pins schema_version: 29; private Node runtimes for Outline (22) & n8n (24)',
+      'Auto-migrates transcode.env to /etc/aetherflow-transcode/transcode.env, protects SQLite WAL POSIX locks, and ships serde_json 1.0.157',
     ],
     tone: 'amber',
   },
@@ -721,7 +721,7 @@ export const footerColumns = [
     links: [
       { label: 'Native McBrowser', href: `${DOCS_BLOB_BASE}/docs/mcbrowser.md` },
       { label: 'Streaming History Contract', href: `${DOCS_BLOB_BASE}/docs/streaming-history-contract.md` },
-      { label: 'Network: WireGuard & Tailscale', href: `${DOCS_BLOB_BASE}/docs/network-vpn.md` },
+      { label: 'Network: WireGuard, Tailscale & Outline', href: `${DOCS_BLOB_BASE}/docs/network-vpn.md` },
       { label: 'FlowAI Assistant', href: `${DOCS_BLOB_BASE}/docs/flowai.md` },
       { label: 'Self-Update & Rollbacks', href: `${DOCS_BLOB_BASE}/docs/self-update.md` },
     ],
@@ -730,7 +730,7 @@ export const footerColumns = [
     heading: 'Project & Security',
     links: [
       { label: 'GitHub Repository', href: REPO_URL },
-      { label: 'GitHub Releases (v4.0.4)', href: RELEASES_URL },
+      { label: 'GitHub Releases (v4.0.7)', href: RELEASES_URL },
       { label: 'Changelog', href: `${DOCS_BLOB_BASE}/CHANGELOG.md` },
       { label: 'Security Policy (SECURITY.md)', href: `${DOCS_BLOB_BASE}/SECURITY.md` },
       { label: 'Threat Model', href: `${DOCS_BLOB_BASE}/docs/threat_model.md` },

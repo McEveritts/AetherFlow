@@ -26,16 +26,16 @@ export function WhatsNewSection() {
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
           <div className="max-w-3xl">
             <p className="font-mono text-xs font-semibold uppercase tracking-[0.18em] text-amber-300">
-              Release Highlights · v4.0.4
+              Release Highlights · v4.0.7
             </p>
             <h2
               id="whats-new-heading"
               className="mt-2 text-3xl font-bold tracking-tight text-white sm:text-4xl lg:text-[2.6rem]"
             >
-              Settings overhaul, FlowAI CLIs &amp; working Jellyfin offload
+              UI v2 &ldquo;Softened A&rdquo;, Google OIDC &amp; Network v2
             </h2>
             <p className="mt-3 text-base leading-relaxed text-slate-300">
-              Promotes the <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-cyan-200">v4.0.4</code> nightly release to <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-cyan-200">master</code> with full parity: a nine-tab Settings overhaul with conflict-safe saves, sandboxed FlowAI subscription CLI providers, rebuilt Backups and Single sign-on pages, Outline VPN and Mopidy, working distributed Jellyfin transcoding, and security fixes.
+              Promotes <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-cyan-200">v4.0.7</code> to <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-cyan-200">master</code> with full nightly parity (rolling up <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-cyan-200">v4.0.5</code> and <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-cyan-200">v4.0.6</code>): fill-first flat UI v2 across all 16 migrated views and Approval Inbox v2, encrypted Google sign-in (Migration 31), Outline VPN access keys and host firewall automation, Streaming intelligence v2 with scheduled tasks, Silo Server (80 native apps), automatic transcode self-update migration, and WAL/RustSec hardening.
             </p>
           </div>
 
@@ -50,13 +50,13 @@ export function WhatsNewSection() {
               <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
             </a>
             <a
-              href={`${REPO_URL}/compare/v4.0.4...v4.0.4`}
+              href={`${REPO_URL}/compare/v4.0.4...v4.0.7`}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/35 bg-indigo-500/12 px-4 py-2 text-sm font-medium text-indigo-100 transition-colors hover:bg-indigo-500/20"
             >
               <GitCompare className="h-4 w-4" aria-hidden="true" />
-              <span>v4.0.4...v4.0.4 diff</span>
+              <span>v4.0.4...v4.0.7 diff</span>
             </a>
           </div>
         </div>

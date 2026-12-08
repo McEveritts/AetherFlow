@@ -146,7 +146,7 @@ Nine Marketplace applications are registered in `BUILTIN_DECLARATIVE_RECIPES` (`
 
 ### 5.2 Remaining Marketplace Packages (`PackageEngineMode::LegacyBashFallback`)
 
-- The remaining 68 catalog packages run their native Bash installers (`packages/package/install/installpackage-*`, sourcing `packages/common.sh` / `packages/lib/*.sh`) under the shared advisory lock and process-group cancellation supervisor. Packages with multi-unit or complex stateful workflows—such as Scrutiny, Prometheus (GitHub releases + loopback-bound `node_exporter`), Syncthing (XML GUI seeding + `insecureSkipHostcheck`), and noVNC (3 units + VNC password + collision-guarded display port)—intentionally remain on their hardened Bash installers.
+- The remaining 71 catalog packages run their native Bash installers (`packages/package/install/installpackage-*`, sourcing `packages/common.sh` / `packages/lib/*.sh`) under the shared advisory lock and process-group cancellation supervisor. Packages with multi-unit or complex stateful workflows—such as Scrutiny, Prometheus (GitHub releases + loopback-bound `node_exporter`), Syncthing (XML GUI seeding + `insecureSkipHostcheck`), and noVNC (3 units + VNC password + collision-guarded display port)—intentionally remain on their hardened Bash installers.
 
 ---
 

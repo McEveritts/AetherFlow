@@ -2,7 +2,7 @@
 
 ## Scope & Type Ownership
 
-> **Verification Status (`v4.0.3`):** Local Rust/WASM unit and synthetic contract checks pass via [`validate-streaming.sh`](./streaming-validation.md); live acceptance testing against real Plex, Jellyfin, and Emby servers remains **pending** (see [Streaming Validation Gate — Real-Provider Acceptance Matrix](./streaming-validation.md#real-provider-acceptance-matrix-pending)).
+> **Verification Status (`v4.0.7`):** Local Rust/WASM unit and synthetic contract checks pass via [`validate-streaming.sh`](./streaming-validation.md); live acceptance testing against real Plex, Jellyfin, and Emby servers remains **pending** (see [Streaming Validation Gate — Real-Provider Acceptance Matrix](./streaming-validation.md#real-provider-acceptance-matrix-pending)).
 
 This document specifies the v1 canonical streaming history contract implemented across:
 
