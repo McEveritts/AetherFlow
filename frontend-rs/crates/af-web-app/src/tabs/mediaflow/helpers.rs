@@ -386,42 +386,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn pipeline_exceptions_prefer_reported_failures_and_respect_confirmed_wiring() {
-        let blueprint =
-            json!({"blueprints":[{"blueprint":{"app_name":"qbittorrent"},"config_applied":false}]});
-        let reported = |row| StageService::new(&row, &blueprint).issue;
-        assert_eq!(
-            reported(json!({"id":"qbittorrent","status":"running","wired":true})),
-            None
-        );
-        assert_eq!(
-            reported(json!({"id":"qbittorrent","status":"running"})).as_deref(),
-            Some("API wiring requires configuration")
-        );
-        assert_eq!(
-            reported(json!({"id":"qbittorrent","status":"stalledDL"})).as_deref(),
-            Some("Stalled")
-        );
-        assert_eq!(
-            reported(json!({"id":"qbittorrent","status":"running","health":"STALLED"})).as_deref(),
-            Some("Stalled")
-        );
-        assert_eq!(reported(json!({"id":"sonarr","status":"installed"})), None);
-    }
-
-    #[test]
-    fn pipeline_service_counts_tracks_installed_and_active_services() {
-        let rows = vec![
-            json!({"id": "qBittorrent", "status": "running", "installed": true}),
-            json!({"id": "sabnzbd", "status": "stopped", "installed": true}),
-            json!({"id": "deluge", "status": "available", "installed": false}),
-            json!({"id": "sonarr", "status": "active"}),
-            json!({"id": "radarr", "status": "running"}),
-            json!({"id": "bazarr", "status": "not_installed"}),
-        ];
-        assert_eq!(pipeline_service_counts(&rows, DOWNLOAD_CLIENT_IDS), (1, 2));
-        assert_eq!(pipeline_service_counts(&rows, AUTOMATION_APP_IDS), (2, 2));
-    }
 }

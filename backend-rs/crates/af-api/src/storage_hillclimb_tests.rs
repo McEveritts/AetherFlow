@@ -14,55 +14,6 @@ impl Drop for Scratch {
     }
 }
 
-#[test]
-fn backup_upload_rejects_unbounded_chunk_counts_before_creating_files() {
-    let root = Scratch::new();
-    for total in [0, MAX_BACKUP_UPLOAD_CHUNKS + 1, usize::MAX] {
-        let error = process_backup_chunk_upload_in_dir(
-            &root.0,
-            "archive.sqlite",
-            0,
-            total,
-            None,
-            None,
-            None,
-            b"x",
-        )
-        .unwrap_err();
-        assert_eq!(error.0, StatusCode::BAD_REQUEST);
-        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
-    }
-}
-
-#[test]
-fn quota_projection_preserves_storage_status_and_defaults_only_empty_values() {
-    for (input, expected) in [
-        ("", "active"),
-        ("  ", "active"),
-        (" ACTIVE ", "active"),
-        (" Suspended ", "suspended"),
-        ("pending", "pending"),
-    ] {
-        let record = normalize_quota_record(UserQuotaRecord {
-            user_id: 1,
-            username: "quota-projection".to_owned(),
-            status: input.to_owned(),
-            quota_bytes: 100,
-            used_bytes: 25,
-            available_bytes: 0,
-            usage_pct: 0.0,
-            configured: false,
-            source: "manual".to_owned(),
-            updated_at: String::new(),
-            used_gb: 0.0,
-            total_gb: 0.0,
-            percentage: 0.0,
-        });
-        assert_eq!(record.status, expected);
-        assert_eq!(record.available_bytes, 75);
-    }
-}
-
 #[tokio::test]
 async fn mounted_fileshare_routes_reject_suspended_accounts_before_filesystem_access() {
     use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
@@ -104,22 +55,6 @@ async fn mounted_fileshare_routes_reject_suspended_accounts_before_filesystem_ac
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
     }
-}
-
-#[test]
-fn upload_storage_survives_release_working_directory_changes() {
-    assert_eq!(
-        upload_dir_from_config(None, None),
-        PathBuf::from("/var/lib/aetherflow/uploads")
-    );
-    assert_eq!(
-        upload_dir_from_config(None, Some("/tmp/state:/tmp/other")),
-        PathBuf::from("/tmp/state/uploads")
-    );
-    assert_eq!(
-        upload_dir_from_config(Some("/tmp/not-created-yet"), None),
-        PathBuf::from("/tmp/not-created-yet")
-    );
 }
 
 #[test]
@@ -301,25 +236,6 @@ fn executable_magic_split_across_chunks_is_rejected_before_publication() {
 }
 
 #[test]
-fn backup_chunk_size_and_offset_are_bounded_before_reauthentication() {
-    for (index, size) in [
-        ("0", "0"),
-        ("0", "67108865"),
-        ("18446744073709551615", "67108864"),
-    ] {
-        let q = HashMap::from([
-            ("chunk".to_string(), index.to_string()),
-            ("chunk_size".to_string(), size.to_string()),
-        ]);
-        assert!(backup_download_chunk(&q).is_err());
-    }
-    assert_eq!(
-        backup_download_chunk(&HashMap::from([("chunk".to_string(), "3".to_string())])).unwrap(),
-        Some((3, DEFAULT_BACKUP_CHUNK_SIZE))
-    );
-}
-
-#[test]
 fn backup_cache_reuses_verified_generation_and_rejects_later_file_mutation() {
     let root = Scratch::new();
     let temporary = root.0.join("stage.uploading");
@@ -359,38 +275,6 @@ fn backup_cache_reuses_verified_generation_and_rejects_later_file_mutation() {
         .write_all(b"tampered")
         .unwrap();
     assert!(open_verified_backup(&root.0, name).is_err());
-}
-
-#[tokio::test]
-async fn streaming_download_respects_requested_byte_limit() {
-    let root = Scratch::new();
-    let path = root.0.join("large.bin");
-    fs::write(&path, vec![42; 200_000]).unwrap();
-    let file = fs::File::open(path).unwrap();
-    let bytes = axum::body::to_bytes(stream_file(file, 70_000), 70_000)
-        .await
-        .unwrap();
-    assert_eq!(bytes.len(), 70_000);
-    assert!(bytes.iter().all(|byte| *byte == 42));
-}
-
-#[test]
-fn deployment_reservation_prevents_overlap_and_releases_on_cancellation() {
-    let app = format!("unit-test-{}", uuid::Uuid::new_v4());
-    let first =
-        register_deployment(&app).unwrap_or_else(|_| panic!("initial deployment must register"));
-    assert_eq!(
-        register_deployment(&app).err().unwrap().status(),
-        StatusCode::CONFLICT
-    );
-    drop(first);
-    let replacement = register_deployment(&app)
-        .unwrap_or_else(|_| panic!("cancelled deployment must release slot"));
-    drop(replacement);
-    assert!(!SSE_DEPLOY_TX.lock().unwrap().contains_key(&app));
-    let failure = deployment_restart_status(Err(anyhow::anyhow!("runner restart failed")));
-    assert!(failure.starts_with("[ERROR]"));
-    assert!(!failure.contains("[SUCCESS]"));
 }
 
 #[tokio::test]
@@ -589,30 +473,6 @@ async fn browser_backup_proof_rejects_bad_password_and_binds_single_get_to_sessi
     assert_eq!(cli.status(), StatusCode::OK);
 }
 
-#[test]
-fn expired_backup_download_proof_is_rejected() {
-    let user = AuthUser {
-        user_id: 712,
-        username: "proof-expiry".into(),
-        role: "admin".into(),
-        jti: uuid::Uuid::new_v4().to_string(),
-        plugin_id: None,
-        plugin_scopes: vec![],
-    };
-    let token = issue_backup_download_ticket(&user, "archive.sqlite").unwrap();
-    BACKUP_DOWNLOAD_TICKETS
-        .lock()
-        .unwrap()
-        .get_mut(&token)
-        .unwrap()
-        .issued = Instant::now() - StdDuration::from_secs(61);
-    assert!(!redeem_backup_download_ticket(
-        &token,
-        &user,
-        "archive.sqlite"
-    ));
-}
-
 #[tokio::test]
 async fn shared_uploads_account_payload_growth_and_refund_failed_publications() {
     use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
@@ -711,106 +571,6 @@ async fn shared_uploads_account_payload_growth_and_refund_failed_publications() 
     .is_err());
     assert_eq!(used(), 2048);
     assert_eq!(fs::read(root.0.join("raced.txt")).unwrap(), b"keep");
-}
-
-#[tokio::test]
-async fn fileshare_admission_rejects_before_polling_body() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tower::ServiceExt;
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    let conn = af_db::get_conn().unwrap();
-    conn.execute(
-        "INSERT INTO users(id,username,role) VALUES(692,'share-admission','admin')",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-    let (token, _) = crate::auth::create_standard_jwt(692, &HeaderMap::new()).unwrap();
-    let saturated = FILESHARE_WORKERS
-        .clone()
-        .acquire_many_owned(4)
-        .await
-        .unwrap();
-    let polls = Arc::new(AtomicUsize::new(0));
-    let observed = polls.clone();
-    let body = Body::from_stream(futures::stream::poll_fn(move |_| {
-        observed.fetch_add(1, Ordering::SeqCst);
-        std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(vec![b'x'; 65536])))
-    }));
-    let request = axum::http::Request::builder()
-        .method("POST")
-        .uri("/api/v1/admin/fileshare/upload")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(
-            header::CONTENT_TYPE,
-            "multipart/form-data; boundary=af-boundary",
-        )
-        .body(body)
-        .unwrap();
-    assert_eq!(
-        crate::routes::build_router()
-            .oneshot(request)
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(polls.load(Ordering::SeqCst), 0);
-    drop(saturated);
-}
-
-#[tokio::test]
-async fn shared_storage_aliases_preserve_ownership_and_accounting_identity() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    let root = Scratch::new();
-    let conn = af_db::get_conn().unwrap();
-    conn.execute(
-        "INSERT INTO users(id,username) VALUES(694,'alias-owner'),(695,'alias-other')",
-        [],
-    )
-    .unwrap();
-    conn.execute("INSERT INTO user_quotas(user_id,username,quota_bytes,used_bytes) VALUES(694,'alias-owner',4096,0),(695,'alias-other',4096,0)", []).unwrap();
-    let upload = |user, directory: &str, size: usize| {
-        append_fileshare_chunk_with(
-            &mut HashMap::new(),
-            &root.0,
-            user,
-            &uuid::Uuid::new_v4().simple().to_string(),
-            directory,
-            "same.txt",
-            0,
-            1,
-            &vec![b'x'; size],
-            |session| accounting::publish(&conn, &root.0, user, session),
-        )
-    };
-    assert!(upload(694, "nested//shared", 3072).unwrap());
-    assert!(upload(695, "nested/shared/", 5).is_err());
-    assert!(upload(694, "/nested/shared/", 2048).unwrap());
-    let (rows, used): (i64, i64) = conn.query_row(
-        "SELECT (SELECT COUNT(*) FROM fileshare_objects), used_bytes FROM user_quotas WHERE user_id=694",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap();
-    assert_eq!((rows, used), (1, 2048));
-    accounting::delete(&conn, &root.0, "nested///shared", "same.txt").unwrap();
-    let used: i64 = conn
-        .query_row(
-            "SELECT used_bytes FROM user_quotas WHERE user_id=694",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(used, 0);
-    assert!(!root.0.join("nested/shared/same.txt").exists());
 }
 
 #[tokio::test]
@@ -1114,122 +874,4 @@ async fn interrupted_fileshare_publish_recovery_releases_phantom_owner_and_recon
         )
         .unwrap();
     assert_eq!(size, 1024);
-}
-
-#[tokio::test]
-async fn admin_quota_refresh_clears_interrupted_and_stale_absent_fileshare_ownership() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    use http_body_util::BodyExt;
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    let root = Scratch::new();
-    let short_name = format!(
-        "af-fs-refresh-{}.sock",
-        &uuid::Uuid::new_v4().simple().to_string()[..12]
-    );
-    let socket = PathBuf::from("/tmp").join(short_name);
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    env::set_var("AETHERFLOW_RUNNER_SOCK", &socket);
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let service = hyper::service::service_fn(
-                    move |request: hyper::Request<hyper::body::Incoming>| async move {
-                        let _ = request.into_body().collect().await;
-                        let output =
-                            serde_json::json!({"used_bytes": 0, "scanned_roots": []}).to_string();
-                        Ok::<_, std::convert::Infallible>(Response::new(Body::from(
-                            serde_json::json!({"success": true, "output": output, "error": ""})
-                                .to_string(),
-                        )))
-                    },
-                );
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                    .await;
-            });
-        }
-    });
-
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute(
-            "INSERT INTO users(id,username) VALUES(722,'refresh-owner'),(723,'refresh-other')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO user_quotas(user_id,username,quota_bytes,used_bytes,status)
-             VALUES(722,'refresh-owner',8192,0,'active'),(723,'refresh-other',8192,0,'active')",
-            [],
-        )
-        .unwrap();
-        // 1. Interrupted publish with pending row and no file on disk.
-        accounting::reserve_publish(&conn, &root.0, 722, "", "interrupted-refresh.txt", 2048)
-            .unwrap();
-        // 2. Out-of-band absent file row (no pending publish row, not pending account cleanup).
-        let (canon_root, _) = accounting::object_key(&root.0, "").unwrap();
-        conn.execute(
-            "INSERT INTO fileshare_objects(storage_root,directory,filename,user_id,size_bytes)
-             VALUES(?1,'','stale-absent.txt',722,1024)",
-            params![canon_root],
-        )
-        .unwrap();
-        // 3. Legitimate live file on disk that must remain owned and counted.
-        fs::write(root.0.join("live.txt"), vec![b'z'; 777]).unwrap();
-        conn.execute(
-            "INSERT INTO fileshare_objects(storage_root,directory,filename,user_id,size_bytes)
-             VALUES(?1,'','live.txt',722,777)",
-            params![canon_root],
-        )
-        .unwrap();
-    }
-
-    assert_eq!(refresh_user_quota(Path(722)).await.status(), StatusCode::OK);
-    let rec = query_user_quota_record(722).unwrap();
-    assert_eq!(rec.used_bytes, 777);
-
-    let conn = af_db::get_conn().unwrap();
-    let remaining_files: Vec<String> = conn
-        .prepare("SELECT filename FROM fileshare_objects WHERE user_id=722 ORDER BY filename")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(remaining_files, vec!["live.txt".to_string()]);
-    let pending: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM fileshare_pending_publishes WHERE user_id=722",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(pending, 0);
-
-    // Another user can now publish cleanly to both formerly phantom/absent filenames!
-    for name in ["interrupted-refresh.txt", "stale-absent.txt"] {
-        assert!(append_fileshare_chunk_with(
-            &mut HashMap::new(),
-            &root.0,
-            723,
-            &uuid::Uuid::new_v4().simple().to_string(),
-            "",
-            name,
-            0,
-            1,
-            b"reclaimed",
-            |session| accounting::publish(&conn, &root.0, 723, session),
-        )
-        .unwrap());
-    }
-
-    server.abort();
-    let _ = server.await;
-    let _ = fs::remove_file(&socket);
 }

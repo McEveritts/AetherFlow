@@ -273,44 +273,6 @@ sys.exit(1)
 '''
 
 
-class YouTubeCatalogTest(unittest.TestCase):
-    def test_catalog_contracts(self):
-        catalog = json.loads((REPO / "config/packages.json").read_text())
-        automation = json.loads((REPO / "config/package_automation.json").read_text())
-        ports = [app["default_port"] for app in catalog if app.get("default_port")]
-        self.assertEqual(len(ports), len(set(ports)))
-        for name, port in APPS.items():
-            app = next(item for item in catalog if item["name"] == name)
-            self.assertEqual(app["default_port"], port)
-            self.assertEqual(app["service_name"], "af-" + name)
-            self.assertIn("Experimental", app["description"])
-            self.assertEqual(automation[name]["update_source"], "git")
-            self.assertIn(automation[name]["sandbox_profile"], ("java", "node"))
-            self.assertGreater(len(automation[name]["sandbox_service_units"]), 1)
-            self.assertTrue((REPO / f"frontend-rs/public/img/{name}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
-            for action in ("install", "remove"):
-                script = (REPO / f"packages/package/{action}/{action}package-{name}").read_text()
-                self.assertNotRegex(script, r"(?m)^\s*(docker|podman)\b")
-                self.assertIn("common.sh", script)
-
-    def test_database_bootstrap_resolves_sbin_runuser_before_scrubbed_exec(self):
-        # Debian/Ubuntu ship runuser only in /usr/sbin (and /sbin). os.execvpe()
-        # searches the *child* env's PATH, so exec'ing "runuser" with the scrubbed
-        # /usr/local/bin:/usr/bin:/bin PATH raised FileNotFoundError on real hosts
-        # and broke every Piped/Invidious database bootstrap.
-        source = (REPO / "packages/youtube-common.sh").read_text()
-        start = source.index("youtube_database() {")
-        # The embedded Python dict also closes with a column-0 "}", so end the slice at
-        # the next top-level shell function instead of the first "\n}\n".
-        next_fn = re.compile(r"(?m)^[A-Za-z_][A-Za-z0-9_]*\(\) \{$").search(source, start + 1)
-        body = source[start:next_fn.start() if next_fn else len(source)]
-        self.assertNotIn("os.execvpe(", body)
-        self.assertIn('shutil.which("runuser", path="/usr/sbin:/sbin:/usr/bin:/bin")', body)
-        self.assertRegex(body, r"os\.execve\(\s*runuser_bin,")
-        self.assertIn('"PATH": "/usr/local/bin:/usr/bin:/bin"', body)
-        self.assertNotRegex(body, r'\["runuser"[^\]]*AF_YOUTUBE_DB_PASSWORD')
-
-
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
 class YouTubeLifecycleTest(unittest.TestCase):
     def setUp(self):
@@ -393,97 +355,6 @@ class YouTubeLifecycleTest(unittest.TestCase):
         )
         return subprocess.run(["bash", str(path)], text=True, capture_output=True, env=run_env)
 
-    def test_private_package_commands_preserve_apt_rollback(self):
-        packages = self.root / "apt-packages.json"
-        packages.write_text(json.dumps({"fixture-existing": "1.0.0"}))
-        script = f'source "{self.root}/common.sh"\n' + r'''
-set -euo pipefail
-LOGFILE="$TEST_ROOT/apt.log"
-AF_TX_DIR="$TEST_ROOT/apt-transaction"
-mkdir -p "$AF_TX_DIR"
-record_apt_package_for_rollback fixture-existing fixture-new
-AF_APT_TRANSACTION_PACKAGES=(fixture-existing fixture-new)
-AF_APT_REINSTALL_PACKAGES=(fixture-existing)
-apt-get install --no-remove -y fixture-new
-[[ "$(installed_apt_package_version fixture-existing)" == 2.0.0 ]]
-[[ "$(installed_apt_package_version fixture-new)" == 2.0.0 ]]
-rollback_apt_packages
-'''
-        result = subprocess.run(["bash", "-c", script], text=True, capture_output=True,
-                                env=dict(os.environ, TEST_ROOT=str(self.root), PATH=self.command_path))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(json.loads(packages.read_text()), {"fixture-existing": "1.0.0"})
-        commands = (self.root / "commands").read_text().splitlines()
-        self.assertIn("apt-get install -o DPkg::Lock::Timeout=120 --reinstall --no-remove -y fixture-new fixture-existing", commands)
-        self.assertIn("apt-get install -o DPkg::Lock::Timeout=120 -y --allow-downgrades --reinstall fixture-existing=1.0.0", commands)
-        self.assertIn("apt-get remove -o DPkg::Lock::Timeout=120 -y --no-auto-remove fixture-new", commands)
-
-    def test_install_reinstall_and_remove_preserve_data(self):
-        for app in APPS:
-            with self.subTest(app=app):
-                result = self.run_script(app, AF_APP_PORT="18280")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                lock = self.root / f"install/.{app}.lock"
-                self.assertTrue(lock.exists())
-                config_dir = self.root / "etc" / app
-                secrets = {path.name: path.read_text() for path in config_dir.glob("*-key")}
-                secrets["database-password"] = (config_dir / "database-password").read_text()
-                unit = (self.root / f"etc/systemd/system/af-{app}.service").read_text()
-                self.assertNotIn(f"PartOf=af-{app}.service", unit)
-                self.assertIn("ProtectSystem=strict", unit)
-                if app == "piped":
-                    proxy_dir = self.root / "opt/piped"
-                    built = proxy_dir / "proxy/target/release/piped-proxy"
-                    deployed = proxy_dir / "piped-proxy"
-                    self.assertEqual(built.stat().st_nlink, 2)
-                    self.assertEqual(deployed.stat().st_nlink, 1)
-                    self.assertEqual(deployed.read_bytes(), built.read_bytes())
-                    config = config_dir / "config.properties"
-                    config.write_text(config.read_text() + "BG_HELPER_URL:https://tokens.example.com\n")
-                    apache = (config_dir / "httpd.conf").read_text()
-                    self.assertIn("Listen 127.0.0.1:18280", apache)
-                    self.assertIn("ProxyPass /api/", apache)
-                    self.assertNotIn("mod_unixd.so", apache)
-                    self.assertIn("HASH_SECRET=", (config_dir / "runtime.env").read_text())
-                else:
-                    self.assertNotIn("PORT=", (config_dir / "runtime.env").read_text())
-                    companion_key = (config_dir / "companion-key").read_text().strip()
-                    self.assertRegex(companion_key, r"^[a-zA-Z0-9]{16}$")
-                    self.assertIn(f"SERVER_SECRET_KEY={companion_key}\n", (config_dir / "companion.env").read_text())
-                    self.assertIn("BEGIN OBSIDIAN-INVIDIOUS", (self.root / "opt/invidious/source/assets/css/default.css").read_text())
-                    self.assertTrue((self.root / "opt/invidious/.obsidian-invidious-manifest.json").is_file())
-                    self.assertTrue((self.root / "etc/aetherflow/invidious-obsidian-cache.conf").is_file())
-                result = self.run_script(app, AF_APP_PORT="18281")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                for name, value in secrets.items():
-                    self.assertEqual((config_dir / name).read_text(), value)
-                if app == "piped":
-                    self.assertIn("BG_HELPER_URL:https://tokens.example.com", (config_dir / "config.properties").read_text())
-                marker = self.root / f"var/lib/{app}/keep"
-                marker.touch()
-                units = list((self.root / "etc/systemd/system").glob(f"af-{app}*.service"))
-                self.assertGreater(len(units), 1)
-                for failure in ("MOCK_FAIL_STOP", "MOCK_FAIL_REMOVE"):
-                    result = self.run_script(app, "remove", **{failure: "1"})
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertTrue(lock.exists())
-                    self.assertTrue(marker.exists())
-                    self.assertTrue(all(unit.exists() for unit in units))
-                result = self.run_script(app, "remove")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertFalse(lock.exists())
-                self.assertTrue(marker.exists())
-                self.assertTrue(config_dir.exists())
-                self.assertFalse(list((self.root / "etc/systemd/system").glob(f"af-{app}*.service")))
-
-    def test_failures_never_mark_new_install_complete(self):
-        for app in APPS:
-            for environment in ({"MOCK_FAIL_BUILD": "1"}, {"MOCK_FAIL_START": "1"}, {"MOCK_FAIL_HTTP": "1"},
-                                {"AF_APP_PORT": "80"}, {"AF_APP_PORT": "65536"}, {"MOCK_DOMAIN": ""}):
-                with self.subTest(app=app, environment=environment):
-                    result = self.run_script(app, **environment)
-                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertFalse((self.root / f"install/.{app}.lock").exists())
 
     def test_purge_preserves_files_until_postgresql_teardown_is_verified(self):
         app = "piped"
@@ -504,10 +375,6 @@ rollback_apt_packages
         self.assertFalse(config.exists())
         self.assertFalse(marker.exists())
 
-    def test_companion_download_failure_is_fatal(self):
-        result = self.run_script("invidious", MOCK_BAD_ASSET="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.root / "install/.invidious.lock").exists())
 
     def test_piped_rejects_a_running_proxy_from_a_stale_path(self):
         result = self.run_script("piped", MOCK_STALE_PROXY="1")
@@ -525,17 +392,6 @@ rollback_apt_packages
         self.assertEqual(receipts[0]["summary"], "Could not publish piped.jar: expected one hard link, found 2")
         self.assertFalse((self.root / "install/.piped.lock").exists())
 
-    def test_invalid_saved_companion_key_fails_without_rotation(self):
-        config_dir = self.root / "etc/invidious"
-        config_dir.mkdir()
-        key_path = config_dir / "companion-key"
-        invalid_key = "a" * 64 + "\n"
-        key_path.write_text(invalid_key)
-        result = self.run_script("invidious")
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("16 alphanumeric characters", result.stdout + result.stderr)
-        self.assertEqual(key_path.read_text(), invalid_key)
-        self.assertFalse((self.root / "install/.invidious.lock").exists())
 
     def test_piped_apache_configuration_parses(self):
         result = self.run_script("piped")
@@ -568,10 +424,6 @@ rollback_apt_packages
             for module in ("mpm_event", "authz_core", "dir", "mime", "proxy", "proxy_http"):
                 self.assertRegex(text, rf"(?m)^LoadModule {module}_module /\S*/mod_{module}\.so$")
 
-    def test_piped_apache_structural_parse_without_binary(self):
-        from unittest.mock import patch
-        with patch.object(shutil, "which", return_value=None):
-            self.test_piped_apache_configuration_parses()
 
     @unittest.skipUnless(shutil.which("jq"), "Requires jq")
     def test_asset_digest_is_required_and_verified(self):

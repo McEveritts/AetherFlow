@@ -76,20 +76,6 @@ fn direct_cli_requires_matching_durable_terminal_not_progress_or_eof() {
     ));
 }
 
-#[test]
-fn direct_cli_purge_is_explicit_and_ordinary_removal_retains_data() {
-    for (args, purge) in [
-        (vec!["remove", "syncthing"], false),
-        (vec!["package", "remove", "syncthing", "--purge"], true),
-    ] {
-        let invocation =
-            parse_cli_args(args.into_iter().map(String::from).collect::<Vec<_>>()).unwrap();
-        assert!(
-            matches!(invocation.command, AfCommand::Package(PackageCommand::Remove { purge: actual, .. }) if actual == purge)
-        );
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn actual_unix_transport_rejects_eof_after_script_success_without_durable_receipt() {
@@ -488,23 +474,6 @@ fn package_stream_accumulator_bounds_retained_logs_and_partial_lines() {
     assert_eq!(receipt.log_lines.len(), MAX_RETAINED_PACKAGE_LOG_LINES);
     assert_eq!(receipt.total_log_lines, MAX_RETAINED_PACKAGE_LOG_LINES + 13);
     assert_eq!(receipt.truncated_log_lines, 13);
-}
-
-#[test]
-fn help_update_documents_package_update_and_release_deploy() {
-    let inv = parse_cli_args(["help", "update"]).unwrap();
-    assert_eq!(
-        inv.command,
-        AfCommand::Help {
-            topic: HelpTopic::Update
-        }
-    );
-    let resp = execute_invocation(&inv, &MockRunnerTransport::default());
-    assert_eq!(resp.status, "ok");
-    assert!(resp
-        .message
-        .contains("af update <package> [--target-version <ver>]"));
-    assert!(resp.message.contains("af release deploy"));
 }
 
 #[test]

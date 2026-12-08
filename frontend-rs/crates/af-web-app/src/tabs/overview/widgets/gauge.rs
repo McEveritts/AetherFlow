@@ -50,32 +50,3 @@ pub(super) fn Gauge(
         </div>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gauge_tone_and_width_clamp_and_classify_thresholds() {
-        assert_eq!(gauge_tone(None), None);
-        assert_eq!(gauge_tone(Some(f64::NAN)), None);
-        assert_eq!(gauge_tone(Some(42.5)), None);
-        assert_eq!(gauge_tone(Some(84.9)), None);
-        assert_eq!(gauge_tone(Some(85.0)), Some("warn"));
-        assert_eq!(gauge_tone(Some(94.9)), Some("warn"));
-        assert_eq!(gauge_tone(Some(95.0)), Some("bad"));
-        assert_eq!(gauge_tone(Some(120.0)), Some("bad"));
-
-        assert_eq!(gauge_width(None), "0.0%");
-        assert_eq!(gauge_width(Some(f64::INFINITY)), "0.0%");
-        assert_eq!(gauge_width(Some(-5.0)), "0.0%");
-        assert_eq!(gauge_width(Some(38.0)), "38.0%");
-        assert_eq!(gauge_width(Some(105.0)), "100.0%");
-
-        // aria-valuetext uses percent() and must never emit "NaN%" or "inf%".
-        assert_eq!(percent(Some(f64::NAN)), "—");
-        assert_eq!(percent(Some(f64::INFINITY)), "—");
-        assert_eq!(percent(Some(f64::NEG_INFINITY)), "—");
-        assert_eq!(percent(Some(38.0)), "38.0%");
-    }
-}

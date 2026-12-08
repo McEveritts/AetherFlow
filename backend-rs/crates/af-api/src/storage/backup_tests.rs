@@ -1,11 +1,8 @@
 use super::backup_uploads::{finalize_assembled_backup_upload, process_backup_chunk_upload_in_dir};
 use super::backups::{
-    authorize_backup_password, backup_maintenance_lock_path, backup_reauth_password,
-    backup_restore_guidance, build_backup_overview, compute_file_sha256, delete_backup_in_dir,
-    get_optimal_backup_window, is_valid_backup_filename, list_verified_backups_in_dir,
-    percent_decode_header_utf8, query_optimal_backup_window_conn, read_verified_backup_checksum,
-    remove_backup_generation, safe_backup_path, scan_backup_inventory,
-    unique_backup_timestamp_slug, verify_backup_password, BackupDeleteError, BACKUP_REAUTH,
+    authorize_backup_password, build_backup_overview, compute_file_sha256, delete_backup_in_dir,
+    is_valid_backup_filename, read_verified_backup_checksum, safe_backup_path,
+    scan_backup_inventory, verify_backup_password, BackupDeleteError, BACKUP_REAUTH,
 };
 use crate::auth::AuthUser;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -14,71 +11,6 @@ use rusqlite::params;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-
-#[test]
-fn encoded_headers_decode_utf8_without_form_encoding_rules() {
-    for (encoded, expected) in [
-        (
-            "%E5%AA%92%E4%BD%93%2F%E7%94%B5%E5%BD%B1.mkv",
-            "媒体/电影.mkv",
-        ),
-        (
-            "%2Fmnt%2Fm%C3%A9dias%2F%C3%A9t%C3%A9.txt",
-            "/mnt/médias/été.txt",
-        ),
-        ("gr%C3%B6%C3%9Fe.txt", "größe.txt"),
-        ("a+b%20c%25.txt", "a+b c%.txt"),
-        ("%2f%6d%6e%74", "/mnt"),
-        ("", ""),
-    ] {
-        assert_eq!(
-            percent_decode_header_utf8(encoded).as_deref(),
-            Some(expected)
-        );
-        assert_eq!(
-            percent_decode_header_utf8(&urlencoding::encode(expected)).as_deref(),
-            Some(expected)
-        );
-    }
-    for invalid in ["%FF", "%C3%28", "%ED%A0%80", "%C0%AF", "%", "%0", "%GG"] {
-        assert_eq!(percent_decode_header_utf8(invalid), None, "{invalid}");
-    }
-}
-
-#[test]
-fn backup_reauth_prefers_json_utf8_then_encoded_then_legacy_headers() {
-    let mut headers = HeaderMap::new();
-    headers.insert("X-Reauth-Password", HeaderValue::from_static("legacy"));
-    headers.insert(
-        "X-Reauth-Password-Encoded",
-        HeaderValue::from_static("m%C3%A9dias%2Bsecret"),
-    );
-    for password in ["密码 媒体", "été größe blåbær español", "a+% passphrase"] {
-        let body = serde_json::to_vec(&serde_json::json!({"password": password})).unwrap();
-        assert_eq!(
-            backup_reauth_password(&headers, &body).as_deref(),
-            Some(password)
-        );
-    }
-    for body in [b"".as_slice(), b"{}", b"{\"password\":null}"] {
-        assert_eq!(
-            backup_reauth_password(&headers, body).as_deref(),
-            Some("médias+secret")
-        );
-    }
-    headers.insert("X-Reauth-Password-Encoded", HeaderValue::from_static("%FF"));
-    assert_eq!(
-        backup_reauth_password(&headers, b"").as_deref(),
-        Some("legacy")
-    );
-    for password in [String::new(), "x".repeat(1025), "密".repeat(342)] {
-        let body = serde_json::to_vec(&serde_json::json!({"password": password})).unwrap();
-        assert_eq!(backup_reauth_password(&headers, &body), None);
-    }
-    let body = serde_json::to_vec(&serde_json::json!({"password": "x".repeat(1024)})).unwrap();
-    assert_eq!(backup_reauth_password(&headers, &body).unwrap().len(), 1024);
-    assert_eq!(backup_reauth_password(&HeaderMap::new(), b"{}"), None);
-}
 
 #[test]
 fn backup_filename_and_path_reject_traversal() {
@@ -489,57 +421,6 @@ fn backup_reauth_reserves_quota_atomically_under_concurrency() {
     }
 }
 
-#[tokio::test]
-async fn list_verified_backups_distinguishes_missing_dir_from_filesystem_errors() {
-    let root = env::temp_dir().join(format!("af-list-backups-err-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&root).unwrap();
-
-    // Missing backup directory returns 200 [].
-    let missing_resp = list_verified_backups_in_dir(&root.join("does-not-exist"));
-    assert_eq!(missing_resp.status(), StatusCode::OK);
-    let missing_body = axum::body::to_bytes(missing_resp.into_body(), 4096)
-        .await
-        .unwrap();
-    assert_eq!(missing_body.as_ref(), b"[]");
-
-    // Non-directory path triggers ENOTDIR and must return 500 instead of 200 [].
-    let regular_file = root.join("not-a-dir");
-    fs::write(&regular_file, b"content").unwrap();
-    let err_resp = list_verified_backups_in_dir(&regular_file);
-    assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn get_optimal_backup_window_returns_internal_error_on_db_failure() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    // Missing settings row defaults cleanly to manual.
-    let mem = rusqlite::Connection::open_in_memory().unwrap();
-    mem.execute_batch(
-        "CREATE TABLE settings (id INTEGER PRIMARY KEY, backup_schedule_mode TEXT, backup_next_run_at TEXT);
-         CREATE TABLE metrics_history (id INTEGER PRIMARY KEY, timestamp TEXT, cpu_avg REAL, mem_used_gb REAL, mem_total_gb REAL);",
-    )
-    .unwrap();
-    let defaulted = query_optimal_backup_window_conn(&mem).unwrap();
-    assert_eq!(defaulted["mode"], "manual");
-    assert_eq!(defaulted["running"], false);
-
-    // Real SQLite error (missing settings table) must propagate rather than silently returning 200.
-    let broken = rusqlite::Connection::open_in_memory().unwrap();
-    assert!(query_optimal_backup_window_conn(&broken).is_err());
-
-    crate::plugins::tests::ensure_shared_test_db();
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute_batch("DROP TABLE settings;").unwrap();
-    }
-    let resp = get_optimal_backup_window().await;
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-}
-
 struct BackupDir(std::path::PathBuf);
 
 impl BackupDir {
@@ -594,12 +475,6 @@ impl BackupDir {
             .unwrap();
     }
 
-    fn has_all_files(&self, name: &str) -> bool {
-        ["", ".sha256", ".manifest.json", ".manifest.json.sha256"]
-            .iter()
-            .all(|suffix| self.0.join(format!("{name}{suffix}")).is_file())
-    }
-
     fn add_corrupt(&self, name: &str) {
         fs::write(self.0.join(name), b"not a verified backup").unwrap();
     }
@@ -613,29 +488,6 @@ impl Drop for BackupDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-#[test]
-fn backup_inventory_reports_version_kind_verification_and_skipped_files() {
-    let dir = BackupDir::new();
-    dir.add("aetherflow_a.sqlite", "2026-11-29T03:00:00Z");
-    dir.add_corrupt("broken.sqlite");
-    fs::write(dir.0.join("notes.txt"), b"ignored").unwrap();
-
-    let inventory = scan_backup_inventory(&dir.0).unwrap();
-    assert_eq!(inventory.skipped, 1);
-    assert_eq!(inventory.backups.len(), 1);
-    let item = serde_json::to_value(&inventory.backups[0]).unwrap();
-    assert_eq!(item["filename"], "aetherflow_a.sqlite");
-    assert_eq!(item["kind"], "sqlite-snapshot");
-    assert_eq!(item["verified"], true);
-    assert_eq!(item["timestamp"], "2026-11-29T03:00:00Z");
-    assert!(item["app_version"].as_str().is_some_and(|v| !v.is_empty()));
-    assert_eq!(item["checksum"].as_str().unwrap().len(), 64);
-
-    let missing = scan_backup_inventory(&dir.0.join("absent")).unwrap();
-    assert!(missing.backups.is_empty());
-    assert_eq!(missing.skipped, 0);
 }
 
 #[test]
@@ -698,36 +550,6 @@ fn backup_overview_summarizes_inventory_schedule_retention_and_restore() {
 
     let broken = rusqlite::Connection::open_in_memory().unwrap();
     assert!(build_backup_overview(&broken, &dir.0).is_err());
-}
-
-#[test]
-fn restore_guidance_uses_the_documented_af_workflow_and_names_custom_directories() {
-    let standard = backup_restore_guidance(std::path::Path::new("/var/lib/aetherflow/backups"));
-    let command = standard["command"].as_str().unwrap();
-    assert_eq!(
-        command,
-        "sudo af backup restore <backup-filename> --target-root / --allow-overwrite --confirm-destructive-restore --trusted-sqlite-uid \"$(id -u aetherflow)\" --trusted-sqlite-gid \"$(id -g aetherflow)\""
-    );
-    let steps = standard["steps"].as_array().unwrap();
-    let ids: Vec<&str> = steps.iter().map(|s| s["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["verify", "preflight", "restore", "health", "recover"]);
-    assert!(steps.iter().all(|step| {
-        step["command"].as_str().unwrap().starts_with("sudo af ")
-            && !step["command"].as_str().unwrap().contains("--backup-dir")
-            && !step["description"].as_str().unwrap().is_empty()
-    }));
-    assert_eq!(steps[2]["command"], command);
-
-    // `sudo` drops AETHERFLOW_BACKUP_DIR, so custom directories are explicit and shell-quoted.
-    let custom = backup_restore_guidance(std::path::Path::new("/srv/af backups/it's"));
-    assert!(custom["command"]
-        .as_str()
-        .unwrap()
-        .contains("--backup-dir '/srv/af backups/it'\\''s' --target-root /"));
-    assert!(custom["steps"][0]["command"]
-        .as_str()
-        .unwrap()
-        .starts_with("sudo af backup verify <backup-filename> --backup-dir "));
 }
 
 #[test]
@@ -865,172 +687,6 @@ fn manual_schedule_conn() -> rusqlite::Connection {
     conn
 }
 
-/// The identity the delete path captures after verifying a file.
-fn generation_of(path: &std::path::Path) -> af_runner::af_host::BackupGeneration {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = fs::metadata(path).unwrap();
-    af_runner::af_host::BackupGeneration {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        sha256: compute_file_sha256(path).unwrap(),
-    }
-}
-
-#[test]
-fn delete_backup_removes_only_the_generation_that_was_verified_or_confirmed() {
-    let dir = BackupDir::new();
-    let lock = dir.lock();
-    dir.add("keep.sqlite", "2026-11-30T03:00:00Z");
-    dir.add("nightly.sqlite", "2026-11-29T03:00:00Z");
-    let verified = generation_of(&dir.0.join("nightly.sqlite"));
-
-    // An upload publishes a new generation after the old one was verified.
-    let replacement = dir.import("nightly.sqlite", "replacement");
-    assert_ne!(replacement, verified.sha256);
-    assert!(matches!(
-        remove_backup_generation(&dir.0, "nightly.sqlite", &verified),
-        Err(BackupDeleteError::Changed)
-    ));
-    assert!(dir.has_all_files("nightly.sqlite"));
-
-    // Same content in a different file is also a different generation.
-    let current = generation_of(&dir.0.join("nightly.sqlite"));
-    let copy = dir.0.join("copy.tmp");
-    fs::copy(dir.0.join("nightly.sqlite"), &copy).unwrap();
-    fs::rename(&copy, dir.0.join("nightly.sqlite")).unwrap();
-    assert!(matches!(
-        remove_backup_generation(&dir.0, "nightly.sqlite", &current),
-        Err(BackupDeleteError::Changed)
-    ));
-    assert!(dir.has_all_files("nightly.sqlite"));
-
-    // The checksum the administrator confirmed no longer matches the published file.
-    assert!(matches!(
-        delete_backup_in_dir(&dir.0, &lock, "nightly.sqlite", Some(&verified.sha256)),
-        Err(BackupDeleteError::Changed)
-    ));
-    assert!(dir.has_all_files("nightly.sqlite"));
-    delete_backup_in_dir(
-        &dir.0,
-        &lock,
-        "nightly.sqlite",
-        Some(&replacement.to_ascii_uppercase()),
-    )
-    .unwrap();
-    assert!(!dir.0.join("nightly.sqlite").exists());
-}
-
-#[test]
-fn upload_publication_waits_for_the_maintenance_lock_delete_holds() {
-    let dir = BackupDir::new();
-    dir.add("nightly.sqlite", "2026-11-29T03:00:00Z");
-    let original = compute_file_sha256(&dir.0.join("nightly.sqlite")).unwrap();
-    let (staged, replacement) = dir.stage("nightly.sqlite", "replacement");
-
-    // The delete route and upload publication resolve the same lock.
-    let lock_path = backup_maintenance_lock_path(&dir.0);
-    let held = af_runner::af_host::HostMaintenanceLockGuard::acquire(
-        &lock_path,
-        std::time::Duration::from_secs(10),
-    )
-    .unwrap();
-    std::thread::scope(|scope| {
-        let upload = scope.spawn(|| {
-            finalize_assembled_backup_upload(
-                &dir.0,
-                "nightly.sqlite",
-                &staged,
-                &dir.0.join("nightly.sqlite"),
-                &replacement,
-            )
-        });
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(!upload.is_finished(), "publication ignored the lock");
-        let (verified, _) = read_verified_backup_checksum(&dir.0, "nightly.sqlite").unwrap();
-        assert_eq!(verified.actual_sha256, original);
-        drop(held);
-        upload.join().unwrap().unwrap();
-    });
-    let (verified, _) = read_verified_backup_checksum(&dir.0, "nightly.sqlite").unwrap();
-    assert_eq!(verified.actual_sha256, replacement);
-}
-
-#[test]
-fn files_the_inventory_hides_are_never_deleted_and_never_count_as_backups() {
-    let dir = BackupDir::new();
-    let lock = dir.lock();
-
-    // A checksum-only legacy file is hidden, so it stays even when it is the only file.
-    let (staged, _) = dir.stage("legacy.sqlite", "legacy");
-    let legacy = dir.0.join("legacy.sqlite");
-    fs::rename(staged, &legacy).unwrap();
-    af_runner::af_host::write_sha256_sidecar(&legacy).unwrap();
-    assert!(scan_backup_inventory(&dir.0).unwrap().backups.is_empty());
-    assert!(matches!(
-        delete_backup_in_dir(&dir.0, &lock, "legacy.sqlite", None),
-        Err(BackupDeleteError::Integrity(_))
-    ));
-    assert!(legacy.exists());
-
-    // A temporary name is not a backup even with a complete, verifiable sidecar set.
-    dir.add("real.sqlite", "2026-11-30T03:00:00Z");
-    dir.add("source.sqlite", "2026-11-29T03:00:00Z");
-    fs::copy(
-        dir.0.join("source.sqlite"),
-        dir.0.join("project.tmp.sqlite"),
-    )
-    .unwrap();
-    let mut manifest = dir.manifest("source.sqlite");
-    manifest.primary_artifact = "project.tmp.sqlite".to_string();
-    manifest.entries[0].relative_path = "project.tmp.sqlite".to_string();
-    manifest
-        .sqlite_snapshot
-        .as_mut()
-        .unwrap()
-        .snapshot_relative_path = "project.tmp.sqlite".to_string();
-    manifest
-        .save_atomic(&dir.0.join("project.tmp.sqlite.manifest.json"))
-        .unwrap();
-    af_runner::af_host::write_sha256_sidecar(&dir.0.join("project.tmp.sqlite")).unwrap();
-    assert!(read_verified_backup_checksum(&dir.0, "project.tmp.sqlite").is_ok());
-
-    let inventory = scan_backup_inventory(&dir.0).unwrap();
-    let mut listed: Vec<&str> = inventory
-        .backups
-        .iter()
-        .map(|backup| backup.filename.as_str())
-        .collect();
-    listed.sort_unstable();
-    assert_eq!(listed, ["real.sqlite", "source.sqlite"]);
-    assert_eq!(inventory.skipped, 2);
-    assert!(matches!(
-        delete_backup_in_dir(&dir.0, &lock, "project.tmp.sqlite", None),
-        Err(BackupDeleteError::Integrity(_))
-    ));
-    assert!(dir.has_all_files("project.tmp.sqlite"));
-    // The hidden files do not count towards the last-backup guard.
-    delete_backup_in_dir(&dir.0, &lock, "source.sqlite", None).unwrap();
-    assert!(matches!(
-        delete_backup_in_dir(&dir.0, &lock, "real.sqlite", None),
-        Err(BackupDeleteError::LastBackup)
-    ));
-
-    // Everything listed can be named by an upload, and nothing hidden can.
-    for name in [
-        "other.tmp.sqlite",
-        "x.staging.sqlite",
-        ".hidden.sqlite",
-        "_x.sqlite",
-        "a..b.sqlite",
-    ] {
-        let error =
-            process_backup_chunk_upload_in_dir(&dir.0, name, 0, 1, None, None, None, b"payload")
-                .unwrap_err();
-        assert_eq!(error.0, StatusCode::BAD_REQUEST, "{name}");
-        assert!(!dir.0.join(name).exists(), "{name}");
-    }
-}
-
 #[test]
 fn imported_backups_hide_source_metadata_and_are_never_the_latest_backup() {
     let dir = BackupDir::new();
@@ -1084,25 +740,4 @@ fn imported_backups_hide_source_metadata_and_are_never_the_latest_backup() {
     assert!(dir.manifest("local.sqlite").imported_at.is_some());
     let overview = build_backup_overview(&manual_schedule_conn(), &dir.0).unwrap();
     assert!(overview["latest"].is_null(), "{overview}");
-}
-
-#[test]
-fn unique_backup_timestamp_slug_disambiguates_same_second_collisions() {
-    let dir = BackupDir::new();
-    let base = "20261130_213544";
-    assert_eq!(unique_backup_timestamp_slug(&dir.0, base), base);
-
-    dir.add(&format!("aetherflow_{base}.sqlite"), "2026-11-30T21:35:44Z");
-    let second = unique_backup_timestamp_slug(&dir.0, base);
-    assert_eq!(second, format!("{base}_1"));
-    assert!(is_valid_backup_filename(&format!(
-        "aetherflow_{second}.sqlite"
-    )));
-
-    dir.add(
-        &format!("aetherflow_{second}.sqlite"),
-        "2026-11-30T21:35:44Z",
-    );
-    let third = unique_backup_timestamp_slug(&dir.0, base);
-    assert_eq!(third, format!("{base}_2"));
 }

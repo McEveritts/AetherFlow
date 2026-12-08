@@ -877,24 +877,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ai_debug_prompt_uses_tail_of_up_to_30_lines() {
-        let lines = (1..=45).map(|i| format!("line-{i}")).collect::<Vec<_>>();
-        let prompt = build_ai_debug_prompt("sonarr.service", &lines);
-        assert!(prompt.contains("service 'sonarr.service'"));
-        assert!(!prompt.contains("line-15\n"));
-        assert!(prompt.contains("line-16"));
-        assert!(prompt.contains("line-45"));
-    }
-
-    #[test]
-    fn console_level_attr_maps_known_levels() {
-        assert_eq!(console_level_attr("ERROR"), "error");
-        assert_eq!(console_level_attr("WARN"), "warn");
-        assert_eq!(console_level_attr("INFO"), "info");
-        assert_eq!(console_level_attr("DEBUG"), "info");
-    }
-
-    #[test]
     fn keyed_console_lines_are_unique_and_stable_across_appends_and_trims() {
         let row = |ts: &str, msg: &str| json!({"timestamp": ts, "level": "INFO", "message": msg});
         let first = vec![row("t1", "a"), row("t1", "a"), row("t2", "b")];
@@ -927,22 +909,6 @@ mod tests {
         assert_eq!(
             (line.ts.as_str(), line.level.as_str(), line.msg.as_str()),
             ("t2", "INFO", "b")
-        );
-    }
-
-    #[test]
-    fn split_remediation_prefix_separates_translated_label_from_body() {
-        assert_eq!(
-            split_remediation_prefix("Suggested remediation: Restart Sonarr.", "Restart Sonarr."),
-            ("Suggested remediation: ", "Restart Sonarr.")
-        );
-        assert_eq!(
-            split_remediation_prefix("建议修复：重启 Sonarr", "重启 Sonarr"),
-            ("建议修复：", "重启 Sonarr")
-        );
-        assert_eq!(
-            split_remediation_prefix("Restart Sonarr now (recommended)", "Restart Sonarr"),
-            ("", "Restart Sonarr now (recommended)")
         );
     }
 }

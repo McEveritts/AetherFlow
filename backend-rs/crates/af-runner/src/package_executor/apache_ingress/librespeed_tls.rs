@@ -123,11 +123,6 @@ pub(in crate::package_executor) fn validate_librespeed_apache_ca_cert(
     Some(trimmed.to_string())
 }
 
-#[cfg(test)]
-pub(in crate::package_executor) fn parse_librespeed_root_tls_flag(raw: &str) -> bool {
-    parse_librespeed_root_tls_config(raw).0
-}
-
 pub(in crate::package_executor) fn scan_librespeed_toml_statements(
     input: &str,
 ) -> Option<Vec<String>> {

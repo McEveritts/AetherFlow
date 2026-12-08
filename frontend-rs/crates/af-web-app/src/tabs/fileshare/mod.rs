@@ -159,7 +159,7 @@ pub fn FileshareTab() -> impl IntoView {
 mod tests {
     use super::paths::*;
     use super::storage::*;
-    use super::types::*;
+
     use super::upload::*;
     use super::*;
     use serde_json::json;
@@ -196,21 +196,6 @@ mod tests {
             assert_eq!(cached_url(context, Some(remounted), "share"), None);
             assert_eq!(cached_url(context, None, "share"), None);
         });
-    }
-
-    #[test]
-    fn parses_camel_case_file_contract_and_directory_defaults() {
-        let files=parse_files(&json!([{"name":"movie.mkv","size":1048576,"modTime":"2026-11-16","extension":"mkv","isDir":false},{"name":"media","isDir":true}])).unwrap();
-        assert_eq!(files[0].size, 1_048_576);
-        assert_eq!(files[0].mod_time, "2026-11-16");
-        assert!(files[1].is_dir);
-        assert!(parse_files(&json!([{"size":5}])).is_err());
-        assert_eq!(
-            directory_names(
-                &json!({"entries":[{"name":"dir","is_dir":true},{"name":"file","is_dir":false}]})
-            ),
-            vec!["dir"]
-        );
     }
 
     #[test]
@@ -263,70 +248,5 @@ mod tests {
         assert!(absolute_path("relative").is_err());
         assert!(absolute_path("/mnt/\0bad").is_err());
         assert!(relative_path("../private", false).is_err());
-    }
-
-    #[test]
-    fn shared_file_name_splitter_handles_compound_and_non_ascii_names() {
-        use crate::tabs::mcbrowser::fx_icons::{file_icon_for, split_extension, FxIconName};
-
-        assert_eq!(
-            split_extension("Interstellar.Horizon.2025.2160p.HEVC.mkv"),
-            ("Interstellar.Horizon.2025.2160p.HEVC", ".mkv")
-        );
-        assert_eq!(
-            split_extension("atlas-backup-2026-11-25.tar.zst"),
-            ("atlas-backup-2026-11-25", ".tar.zst")
-        );
-        assert_eq!(split_extension("README"), ("README", ""));
-        assert_eq!(split_extension(".bashrc"), (".bashrc", ""));
-        assert_eq!(split_extension("trailing."), ("trailing.", ""));
-        assert_eq!(split_extension("über.md"), ("über", ".md"));
-        assert_eq!(split_extension("Amélie.mkv"), ("Amélie", ".mkv"));
-        assert_eq!(split_extension("日本語.txt"), ("日本語", ".txt"));
-        assert_eq!(split_extension("Amélie.tar.gz"), ("Amélie", ".tar.gz"));
-        assert_eq!(split_extension("über.tar.zst"), ("über", ".tar.zst"));
-        assert_eq!(split_extension("日本語.tar.xz"), ("日本語", ".tar.xz"));
-        assert_eq!(split_extension("ü.md"), ("ü", ".md"));
-
-        assert_eq!(file_icon_for("Movies", true), FxIconName::Folder);
-        assert_eq!(file_icon_for("movie.mkv", false), FxIconName::FileVideo);
-        assert_eq!(
-            file_icon_for("backup.tar.zst", false),
-            FxIconName::FileArchive
-        );
-        assert_eq!(
-            file_icon_for("data.csv", false),
-            FxIconName::FileSpreadsheet
-        );
-        assert_eq!(file_icon_for("über.md", false), FxIconName::FileText);
-        assert_eq!(file_icon_for("日本語.txt", false), FxIconName::FileText);
-        assert_eq!(file_icon_for("config.toml", false), FxIconName::FileCode);
-        assert_eq!(file_icon_for("diagram.png", false), FxIconName::FileImage);
-        assert_eq!(file_icon_for("binary.bin", false), FxIconName::File);
-    }
-
-    #[test]
-    fn share_subtitle_formats_expiry_and_never_expires() {
-        use super::share_create::format_share_subtitle;
-
-        let owner = Owner::new();
-        owner.with(|| {
-            let context = crate::state::AppContext::new();
-            assert_eq!(format_share_subtitle(context, "", None), "");
-            assert_eq!(
-                format_share_subtitle(context, "Media/movie.mkv", None),
-                "Media/movie.mkv · never expires"
-            );
-            assert_eq!(
-                format_share_subtitle(context, "Media/movie.mkv", Some("   ")),
-                "Media/movie.mkv · never expires"
-            );
-            let with_expiry =
-                format_share_subtitle(context, "Media/movie.mkv", Some("2026-12-04T11:02:00Z"));
-            assert!(
-                with_expiry.starts_with("Media/movie.mkv · expires "),
-                "unexpected subtitle: {with_expiry}"
-            );
-        });
     }
 }

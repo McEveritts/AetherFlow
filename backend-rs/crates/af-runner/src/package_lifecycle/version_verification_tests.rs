@@ -4,8 +4,6 @@ use super::recovery_storage::{
     prepare_runtime_snapshot_backup_root_with_policy, RecoveryStoragePolicy,
 };
 use super::runtime_snapshot::force_remove_backup_tree;
-use super::runtime_targets::candidate_runtime_targets;
-use super::version_probe::validate_systemd_unit_runtime_evidence;
 use super::*;
 use af_models::{Package, PackageRunnerRequest};
 use anyhow::Result;

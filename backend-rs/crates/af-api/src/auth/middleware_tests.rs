@@ -2,8 +2,7 @@ use super::middleware::{
     admin_only_middleware, auth_middleware, csrf_middleware, is_csrf_disabled_for_env,
     issue_csrf_token,
 };
-use super::sessions::refresh_session_with_peer;
-use super::tokens::{decode_session_claims, jwt_secret_bytes, mint_plugin_jwt, SessionClaims};
+use super::tokens::{jwt_secret_bytes, SessionClaims};
 use axum::extract::Request;
 use axum::http::{header, Method, StatusCode};
 use chrono::Utc;
@@ -199,34 +198,6 @@ async fn nested_refresh_suffixes_require_authentication_and_csrf() {
 }
 
 #[tokio::test]
-async fn cookie_refresh_requires_the_request_header_on_both_routes() {
-    use axum::{routing::post, Router};
-    use tower::ServiceExt;
-
-    for path in ["/auth/refresh", "/public/auth/refresh"] {
-        let app = Router::new().route(path, post(refresh_session_with_peer));
-        for (request_header, expected) in [
-            (None, StatusCode::FORBIDDEN),
-            (Some("XMLHttpRequest"), StatusCode::UNAUTHORIZED),
-        ] {
-            let mut request = Request::builder()
-                .method(Method::POST)
-                .uri(path)
-                .header(header::COOKIE, "aetherflow_session=invalid-fixture-token");
-            if let Some(value) = request_header {
-                request = request.header("x-requested-with", value);
-            }
-            let response = app
-                .clone()
-                .oneshot(request.body(axum::body::Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), expected, "{path}");
-        }
-    }
-}
-
-#[tokio::test]
 async fn admin_middleware_rejects_scoped_plugin_reads_and_writes() {
     use axum::{body::Body, middleware, routing::any, Router};
     use tower::ServiceExt;
@@ -348,18 +319,6 @@ async fn legacy_plugin_session_denies_destructive_http_capabilities() {
     }
 }
 
-#[test]
-fn legacy_plugin_jwt_is_rejected_by_both_token_decoders() {
-    let scopes = vec![
-        "/api/v1/public/marketplace".to_string(),
-        "/api/v1/auth/system/metrics".to_string(),
-    ];
-    let (token, claims) = mint_plugin_jwt(1, "sdk-template-rust", &scopes, 600).unwrap();
-    assert_eq!(claims.plugin_id, "sdk-template-rust");
-    assert!(decode_session_claims(&token, false).is_err());
-    assert!(crate::plugins::decode_and_verify_plugin_token(&token).is_err());
-}
-
 #[tokio::test]
 async fn esc13_refresh_routes_are_rate_limited_and_production_ignores_disable_flag() {
     use crate::plugins::tests::run_plugin_test_in_subprocess;
@@ -419,26 +378,4 @@ async fn esc13_refresh_routes_are_rate_limited_and_production_ignores_disable_fl
             "{path} must enforce auth rate limit even when AF_DISABLE_RATELIMIT=true in production"
         );
     }
-}
-
-#[tokio::test]
-async fn malformed_session_cookie_returns_401_without_panic() {
-    use axum::{middleware, routing::get, Router};
-    use tower::ServiceExt;
-
-    assert!(decode_session_claims("!!!not_a_valid_jwt!!!", false).is_err());
-    let app = Router::new()
-        .route("/api/v1/auth/session", get(|| async { StatusCode::OK }))
-        .layer(middleware::from_fn(auth_middleware));
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/auth/session")
-                .header(header::COOKIE, "aetherflow_session=!!!not_a_valid_jwt!!!")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

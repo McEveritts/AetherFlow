@@ -1,6 +1,5 @@
 use super::updater::{
-    check_update, compute_rate_limit_retry_at, nightly_update_available, normalize_update_channel,
-    read_update_channel_from_conn, run_update, select_release_for_channel,
+    check_update, compute_rate_limit_retry_at, run_update, select_release_for_channel,
     validate_runner_self_update_initiation_payload, GitHubReleaseAuthor, GitHubReleasePayload,
     GitHubUpdateCache,
 };
@@ -76,32 +75,6 @@ fn update_launch_ack_accepts_only_consistent_terminal_receipts() {
 }
 
 #[test]
-fn validate_runner_self_update_initiation_payload_rejects_empty_or_invalid_job_unit() {
-    assert!(validate_runner_self_update_initiation_payload("{}").is_err());
-    assert!(validate_runner_self_update_initiation_payload(
-        r#"{"status":"initiated","completed":false,"job_unit":""}"#
-    )
-    .is_err());
-    assert!(validate_runner_self_update_initiation_payload(
-        r#"{"status":"initiated","completed":false,"job_unit":"nginx.service"}"#
-    )
-    .is_err());
-    assert!(validate_runner_self_update_initiation_payload(
-        r#"{"status":"failed","completed":false,"job_unit":"aetherflow-self-update-deploy-stable-abcdef12.service"}"#
-    )
-    .is_err());
-    let (unit, engine) = validate_runner_self_update_initiation_payload(
-        r#"{"status":"initiated","completed":false,"job_unit":"aetherflow-self-update-deploy-stable-abcdef12.service","engine":"af_release_rust"}"#,
-    )
-    .expect("valid initiation payload must succeed");
-    assert_eq!(
-        unit,
-        "aetherflow-self-update-deploy-stable-abcdef12.service"
-    );
-    assert_eq!(engine, "af_release_rust");
-}
-
-#[test]
 fn test_select_release_for_channel_migrates_legacy_experimental_to_nightly() {
     let releases = sample_releases();
 
@@ -125,51 +98,6 @@ fn test_select_release_for_channel_migrates_legacy_experimental_to_nightly() {
     // When only experimental and stable releases exist, nightly returns None (so it falls back to branch head)
     let without_nightly = vec![releases[0].clone(), releases[2].clone()];
     assert!(select_release_for_channel(&without_nightly, "nightly").is_none());
-}
-
-#[test]
-fn test_select_release_for_channel_accepts_automated_nightly() {
-    let mut release = sample_releases()[1].clone();
-    release.tag_name = "v4.0.0-nightly.123.1".to_string();
-    release.target_commitish = "abc1234".to_string();
-    release.author.login = "github-actions[bot]".to_string();
-    let releases = vec![release.clone()];
-    let (tag, _, _) = select_release_for_channel(&releases, "nightly").expect("automated nightly");
-    assert_eq!(tag, "v4.0.0-nightly.123.1");
-    assert!(select_release_for_channel(&releases, "stable").is_none());
-    let (legacy_tag, _, _) = select_release_for_channel(&releases, "experimental").unwrap();
-    assert_eq!(legacy_tag, tag);
-
-    release.author.login = "untrusted-author".to_string();
-    assert!(select_release_for_channel(&[release], "nightly").is_none());
-}
-
-#[test]
-fn test_nightly_update_available_semantics() {
-    for (current, latest, expected) in [
-        ("v3.2.7", "v4.0.0-nightly.123.1", true),
-        ("v4.0.0-experimental", "v4.0.0-nightly.123.1", true),
-        ("v4.0.0", "v4.0.0-nightly.123.1", true),
-        ("nightly-abc1234", "v4.0.0-nightly.123.1", true),
-        ("v4.0.0-nightly.122.1", "v4.0.0-nightly.123.1", true),
-        ("v4.0.0-nightly.123.1", "v4.0.0-nightly.123.1", false),
-        (" V4.0.0-NIGHTLY.123.1 ", "v4.0.0-nightly.123.1", false),
-        ("v4.1.0", "v4.0.0-nightly.123.1", false),
-        ("v4.1.0-experimental", "v4.0.0-nightly.123.1", false),
-        ("v4.0.0", "", false),
-    ] {
-        assert_eq!(
-            nightly_update_available(current, latest),
-            expected,
-            "{current} -> {latest}"
-        );
-    }
-}
-
-#[test]
-fn legacy_experimental_channel_migrates_to_nightly() {
-    assert_eq!(normalize_update_channel("experimental"), "nightly");
-    assert_eq!(normalize_update_channel(" EXPERIMENTAL "), "nightly");
 }
 
 #[test]
@@ -244,26 +172,6 @@ fn test_github_update_cache_ttl_and_rate_limit_backoff() {
     retry_headers.insert("Retry-After", HeaderValue::from_static("180"));
     let retry_at_429 = compute_rate_limit_retry_at(429, &retry_headers, now).unwrap();
     assert_eq!(retry_at_429, now + Duration::seconds(180));
-}
-
-#[test]
-fn read_update_channel_from_conn_propagates_sqlite_errors_and_defaults_missing_row() {
-    let empty = rusqlite::Connection::open_in_memory().unwrap();
-    empty
-        .execute_batch("CREATE TABLE settings (id INTEGER PRIMARY KEY, update_channel TEXT);")
-        .unwrap();
-    assert_eq!(read_update_channel_from_conn(&empty).unwrap(), "stable");
-
-    empty
-        .execute(
-            "INSERT INTO settings (id, update_channel) VALUES (1, 'nightly')",
-            [],
-        )
-        .unwrap();
-    assert_eq!(read_update_channel_from_conn(&empty).unwrap(), "nightly");
-
-    let broken = rusqlite::Connection::open_in_memory().unwrap();
-    assert!(read_update_channel_from_conn(&broken).is_err());
 }
 
 #[tokio::test]

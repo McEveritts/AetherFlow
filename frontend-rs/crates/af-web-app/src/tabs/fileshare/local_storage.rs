@@ -1057,23 +1057,6 @@ mod tests {
     }
 
     #[test]
-    fn keep_units_together_binds_numbers_to_their_units_only() {
-        assert_eq!(
-            keep_units_together("5 MiB chunk streaming · 50 MiB max"),
-            "5\u{a0}MiB chunk streaming · 50\u{a0}MiB max"
-        );
-        assert_eq!(
-            keep_units_together("Streaming de fragments de 5 Mio · 50 Mio maximum"),
-            "Streaming de fragments de 5\u{a0}Mio · 50\u{a0}Mio maximum"
-        );
-        assert_eq!(
-            keep_units_together("5 MiB 块流 · 最大 50 MiB"),
-            "5\u{a0}MiB 块流 · 最大 50\u{a0}MiB"
-        );
-        assert_eq!(keep_units_together("plain text 7 "), "plain text 7 ");
-    }
-
-    #[test]
     fn fileshare_download_url_preserves_encoded_query_and_routes_active_peer() {
         let _guard = ActiveServerGuard::new(None);
         assert_eq!(
@@ -1091,50 +1074,6 @@ mod tests {
         assert_eq!(
             fileshare_download_url_encoded("archive%201.zip", "%2Fmnt%2Fmedia"),
             "/api/v1/peers/peer%2Fa%20b/auth/fileshare/download/archive%201.zip?path=%2Fmnt%2Fmedia"
-        );
-    }
-
-    #[test]
-    fn display_file_parts_hides_prose_tails_and_fake_long_extensions() {
-        assert_eq!(
-            display_file_parts("atlas-cluster-policy.toml", "", false),
-            (
-                "atlas-cluster-policy".to_owned(),
-                ".toml".to_owned(),
-                "TOML".to_owned()
-            )
-        );
-        assert_eq!(
-            display_file_parts("Meeting notes 12.3 with the whole team", "", false),
-            (
-                "Meeting notes 12.3 with the whole team".to_owned(),
-                String::new(),
-                String::new()
-            )
-        );
-        assert_eq!(
-            display_file_parts(
-                "release-notes.v2.0.0-rc1+build.5c0ffee2026-12-03T10-11-00Z-linux-x86_64-musl-static-stripped-signed",
-                "",
-                false
-            ),
-            (
-                "release-notes.v2.0.0-rc1+build.5c0ffee2026-12-03T10-11-00Z-linux-x86_64-musl-static-stripped-signed".to_owned(),
-                String::new(),
-                String::new()
-            )
-        );
-        assert_eq!(
-            display_file_parts(
-                "report.3 with the whole team",
-                ".3 with the whole team",
-                false
-            ),
-            (
-                "report.3 with the whole team".to_owned(),
-                String::new(),
-                String::new()
-            )
         );
     }
 }

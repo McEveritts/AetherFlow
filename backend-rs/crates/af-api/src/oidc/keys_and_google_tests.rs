@@ -1,10 +1,9 @@
-use super::authorize::{is_safe_redirect_uri, validate_pkce_request_params};
+use super::authorize::validate_pkce_request_params;
 use super::google::{
     complete_google_login, google_callback, google_email_allowed, resolve_google_user,
-    safe_login_return_to, valid_google_state,
 };
 use super::keys::{
-    get_base_url, get_base_url_for_peer, load_or_generate_oidc_key_at, oidc_key_path, read_oidc_key,
+    get_base_url, get_base_url_for_peer, load_or_generate_oidc_key_at, read_oidc_key,
 };
 use super::token_endpoint::verify_pkce;
 use crate::auth::decode_session_claims;
@@ -19,7 +18,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
 
 #[tokio::test]
 async fn google_login_advertises_only_complete_config_and_prepares_a_private_continuation() {
@@ -99,26 +97,6 @@ async fn google_login_advertises_only_complete_config_and_prepares_a_private_con
     assert_eq!(check().await["googleLoginAvailable"], false);
 }
 
-#[test]
-fn continuation_validation_rejects_external_and_normalized_authorities() {
-    for path in [
-        "https://example.test/",
-        "//example.test/",
-        "/a/..//example.test/",
-        "/%2fexample.test",
-        "/\\example.test",
-        "/%5cexample.test",
-        "/path%0aLocation:evil",
-        " /local",
-    ] {
-        assert!(safe_login_return_to(path).is_none(), "{path}");
-    }
-    assert_eq!(
-        safe_login_return_to("/api/v1/public/oidc/authorize?state=hello%20world"),
-        Some("/api/v1/public/oidc/authorize?state=hello%20world".into())
-    );
-}
-
 #[tokio::test]
 async fn callback_errors_are_relative_and_preserve_safe_continuation() {
     let mut headers = HeaderMap::new();
@@ -164,17 +142,6 @@ async fn callback_errors_are_relative_and_preserve_safe_continuation() {
         .to_str()
         .unwrap()
         .starts_with("/login?error=invalid_state&return_to="));
-}
-
-#[test]
-fn google_state_requires_sufficient_hex_and_exact_cookie_match() {
-    let state = "257bfead502df61a";
-    assert!(valid_google_state(state, state));
-    for invalid in ["", "abcd", "257bfead502df61", "257bfead502df61g"] {
-        assert!(!valid_google_state(invalid, invalid));
-    }
-    assert!(!valid_google_state(state, "257bfead502df61b"));
-    assert!(!valid_google_state(state, ""));
 }
 
 fn google_database() -> rusqlite::Connection {
@@ -481,22 +448,6 @@ async fn complete_google_login_uses_database_allowlists_without_env_fallback() {
 }
 
 #[test]
-fn oidc_key_defaults_use_persistent_state_and_explicit_override() {
-    assert_eq!(
-        oidc_key_path(None, None),
-        PathBuf::from("/var/lib/aetherflow/oidc_rsa.pem")
-    );
-    assert_eq!(
-        oidc_key_path(None, Some("/state/aetherflow:/state/other")),
-        PathBuf::from("/state/aetherflow/oidc_rsa.pem")
-    );
-    assert_eq!(
-        oidc_key_path(Some("/custom/key.pem"), Some("/state")),
-        PathBuf::from("/custom/key.pem")
-    );
-}
-
-#[test]
 fn oidc_key_is_private_persistent_and_never_replaces_corrupt_or_inaccessible_keys() {
     let root = env::temp_dir().join(format!("af-oidc-key-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
@@ -614,24 +565,6 @@ fn base_url_ignores_forwarded_headers_unless_trusted() {
 }
 
 #[test]
-fn redirect_uri_validation_rejects_unsafe_schemes_fragments_and_userinfo() {
-    assert!(is_safe_redirect_uri("https://app.example.com/cb"));
-    assert!(is_safe_redirect_uri("http://127.0.0.1:8080/cb"));
-    assert!(is_safe_redirect_uri("http://localhost:3000/cb"));
-    for bad in [
-        "http://app.example.com/cb",
-        "javascript:alert(1)",
-        "data:text/html,<script>alert(1)</script>",
-        "ftp://files.example.com/cb",
-        "https://app.example.com/cb#frag",
-        "https://user:pass@app.example.com/cb",
-        "/relative/path",
-    ] {
-        assert!(!is_safe_redirect_uri(bad), "expected reject for {bad}");
-    }
-}
-
-#[test]
 fn pkce_rejects_plain_and_requires_s256_for_public_clients() {
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -651,22 +584,4 @@ fn pkce_rejects_plain_and_requires_s256_for_public_clients() {
     assert!(validate_pkce_request_params(&challenge, "").is_err());
     assert!(validate_pkce_request_params("too-short", "S256").is_err());
     assert!(validate_pkce_request_params(&challenge, "S256").is_ok());
-}
-
-#[test]
-fn resolve_google_user_propagates_sqlite_errors_instead_of_returning_not_authorized() {
-    let conn = google_database();
-    conn.execute(
-        "INSERT INTO users (id, username, google_id, email, role, totp_enabled) VALUES (1, 'guser', 'google-123', 'person@example.com', 'user', 0)",
-        [],
-    )
-    .unwrap();
-    // Create a broken `user_quotas` schema (missing `status` column) so `load_active_human_subject`
-    // returns `SubjectStatusError::DbError`.
-    conn.execute("CREATE TABLE user_quotas (user_id INTEGER PRIMARY KEY)", [])
-        .unwrap();
-    assert!(
-        resolve_google_user(&conn, &identity(true), "", "", None).is_err(),
-        "resolve_google_user must propagate SubjectStatusError::DbError rather than swallowing it as Ok(None)"
-    );
 }

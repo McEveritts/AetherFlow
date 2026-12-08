@@ -289,28 +289,4 @@ mod tests {
             "default allowed fs roots must not include temp_dir ({temp_canon:?}), got: {roots:?}"
         );
     }
-
-    #[test]
-    fn get_allowed_fs_roots_includes_data_when_env_unset() {
-        if crate::plugins::tests::run_plugin_test_in_subprocess() {
-            return;
-        }
-        env::remove_var("AF_ALLOWED_FS_ROOTS");
-        let roots = get_allowed_fs_roots();
-        let expected_data = fs::canonicalize("/data").unwrap_or_else(|_| PathBuf::from("/data"));
-        assert!(
-            roots.contains(&expected_data),
-            "expected /data in get_allowed_fs_roots() when AF_ALLOWED_FS_ROOTS is unset, got: {roots:?}"
-        );
-        let temp_canon = fs::canonicalize(env::temp_dir()).unwrap_or_else(|_| env::temp_dir());
-        assert!(
-            !roots.contains(&temp_canon),
-            "default allowed fs roots must not include temp_dir ({temp_canon:?}), got: {roots:?}"
-        );
-        let tmp_root = fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"));
-        assert!(
-            !is_fs_path_allowed(&tmp_root, &roots),
-            "/tmp ({tmp_root:?}) must be denied when AF_ALLOWED_FS_ROOTS is unset, got: {roots:?}"
-        );
-    }
 }

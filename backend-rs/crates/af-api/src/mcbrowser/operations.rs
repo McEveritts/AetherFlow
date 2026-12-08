@@ -28,14 +28,14 @@ pub use archive::{
 pub(crate) use archive::{
     write_zip_central_directory_and_eocd, ChannelChunkWriter, CountingWriter, ZipEntryRecord,
 };
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use copy::execute_copy_for_user_with_conn;
 #[allow(unused_imports)]
 pub use copy::{
     allocate_version_suffix_path, format_version_suffix_candidate,
     split_version_suffix_stem_and_ext,
 };
-#[cfg(test)]
-#[allow(unused_imports)]
-pub use copy::{execute_copy_conn, execute_copy_for_user_with_conn, execute_copy_with_policy_conn};
 #[allow(unused_imports)]
 pub use editor::{
     compute_etag_bytes, etag_matches, execute_create_file_conn,
@@ -53,9 +53,6 @@ pub use info_delete::{
     collect_entry_info_with_auth, compute_checksums_from_reader,
     execute_delete_recursive_with_outcome_conn, parse_checksum_algorithms,
 };
-#[cfg(test)]
-#[allow(unused_imports)]
-pub use rename::execute_rename_for_user_with_conn;
 pub(super) use rename::execute_rename_request;
 #[allow(unused_imports)]
 pub use search::{
@@ -100,8 +97,7 @@ use axum::response::Json;
 #[cfg(test)]
 #[allow(unused_imports)]
 use copy::{
-    copy_pinned_file_new_with_quota, copy_single_file_new_with_quota,
-    execute_copy_for_user_with_accounting_conn, execute_copy_with_accounting_conn,
+    copy_pinned_file_new_with_quota, execute_copy_for_user_with_accounting_conn,
     prepare_copy_source_plan, CopySourcePlan,
 };
 #[cfg(test)]

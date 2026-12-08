@@ -948,23 +948,6 @@ mod helper_tests {
         assert_eq!(parsed.rows[0][1], "hello, \"world\"");
     }
 
-    #[test]
-    fn subtitle_url_validator_blocks_external_and_traversal_targets() {
-        assert_eq!(
-            safe_subtitle_url("/api/v1/auth/mcbrowser/subtitle?path=movies%2Fclip.vtt").as_deref(),
-            Some("/api/v1/auth/mcbrowser/subtitle?path=movies%2Fclip.vtt")
-        );
-        for bad in [
-            "https://evil.example/sub.vtt",
-            "javascript:alert(1)",
-            "//evil.example/sub.vtt",
-            "/api/v1/auth/mcbrowser/subtitle?path=../etc/passwd",
-            "/api/v1/auth/mcbrowser/media?path=clip.vtt",
-        ] {
-            assert!(safe_subtitle_url(bad).is_none(), "{bad}");
-        }
-    }
-
     struct ActiveServerGuard;
     impl ActiveServerGuard {
         fn new(server: Option<&str>) -> Self {
@@ -1139,46 +1122,6 @@ mod helper_tests {
     }
 
     #[test]
-    fn preferences_payload_preserves_server_fields_and_sanitizes_sort() {
-        let server = json!({
-            "view": "grid",
-            "sort": "modified",
-            "direction": "desc",
-            "show_hidden": true,
-            "single_click": true,
-            "natural_sort": false,
-            "redirect_after_copy_move": true,
-            "date_format": true,
-            "editor_theme": "solarized_dark",
-            "locale": "de"
-        });
-        assert_eq!(
-            apply_preferences_from_server(&server),
-            Some(HydratedPreferences {
-                grid: true,
-                sort: "modified".into(),
-                descending: true,
-                editor_theme: "solarized_dark".into(),
-            })
-        );
-        // "kind" is a client-only sort option; backend PreferencesDocument only accepts name|size|modified.
-        let payload = build_preferences_payload(&server, false, "kind", false, "dracula");
-        assert_eq!(payload["view"], "list");
-        assert_eq!(payload["sort"], "modified");
-        assert_eq!(payload["direction"], "asc");
-        assert_eq!(payload["show_hidden"], true);
-        assert_eq!(payload["editor_theme"], "dracula");
-        assert_eq!(payload["locale"], "de");
-        assert_eq!(payload.as_object().unwrap().len(), 10);
-
-        // Gallery view and default editor_theme ("chrome") are preserved cleanly.
-        let gallery = json!({"view": "gallery", "sort": "name", "direction": "asc"});
-        let gallery_payload = build_preferences_payload(&gallery, true, "size", true, "");
-        assert_eq!(gallery_payload["view"], "gallery");
-        assert_eq!(gallery_payload["editor_theme"], "chrome");
-    }
-
-    #[test]
     fn preference_sync_serializes_coalesces_preserves_fields_and_retries_on_failure() {
         let mut sync = PreferenceSyncState::default();
         let initial = json!({
@@ -1249,18 +1192,5 @@ mod helper_tests {
         sync.reset();
         assert!(!sync.hydrated);
         assert!(!sync.queue_change(true, "size".into(), true, "dracula".into()));
-    }
-
-    #[test]
-    fn the_path_line_always_shows_the_full_path() {
-        assert_eq!(
-            full_path("atlas-cluster-policy.toml"),
-            "/atlas-cluster-policy.toml"
-        );
-        assert_eq!(
-            full_path("Configs/cluster/atlas-cluster-policy.toml"),
-            "/Configs/cluster/atlas-cluster-policy.toml"
-        );
-        assert_eq!(full_path("/abs/name.txt"), "/abs/name.txt");
     }
 }

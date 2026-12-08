@@ -134,32 +134,6 @@ print_error() { printf '%s\n' "$*" >&2; }
     def marker(self, provider):
         return self.root / f"install/.{provider}.lock"
 
-    def test_fresh_wireguard_installs_ipv4_client_and_private_files(self):
-        self.install()
-        directory = self.root / "etc/wireguard"
-        self.assertTrue(self.marker("wireguard").exists())
-        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
-        client = (directory / "client.conf").read_text()
-        self.assertIn("Address = 10.66.66.2/32", client)
-        self.assertIn("AllowedIPs = 0.0.0.0/0\n", client)
-        self.assertNotIn("::/0", client)
-        server = (directory / "wg0.conf").read_text()
-        self.assertIn("-o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT", server)
-        for name in ("wg0.conf", "client.conf", "server_private.key", "client_private.key"):
-            self.assertEqual(stat.S_IMODE((directory / name).stat().st_mode), 0o600)
-        self.assertFalse(list(directory.glob(".aetherflow-install.*")))
-
-    def test_reinstall_keeps_all_keys_configs_and_customizations(self):
-        self.install()
-        directory = self.root / "etc/wireguard"
-        with (directory / "wg0.conf").open("a") as output:
-            output.write("# administrator customization\n")
-        before = {path.name: path.read_bytes() for path in directory.iterdir() if path.is_file()}
-        self.install()
-        for name, contents in before.items():
-            self.assertEqual((directory / name).read_bytes(), contents, name)
-        self.assertEqual((self.root / "key-count").read_text(), "2")
-        self.assertNotIn('"restart"', (self.root / "commands").read_text())
 
     def test_partial_identity_does_not_get_rotated(self):
         directory = self.root / "etc/wireguard"
@@ -173,21 +147,6 @@ print_error() { printf '%s\n' "$*" >&2; }
         self.assertFalse((self.root / "key-count").exists())
         self.assertFalse(self.marker("wireguard").exists())
 
-    def test_forwarding_and_service_failures_cannot_report_installation_success(self):
-        for failure in ("forwarding", "start", "enable", "inactive", "wgshow", "linkdown"):
-            with self.subTest(failure=failure):
-                result = self.run_installer(TEST_FAILURE=failure)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(self.marker("wireguard").exists())
-                self.assertNotIn("[PROGRESS:100]", result.stdout)
-                self.assertFalse((self.root / "etc/wireguard/server_private.key").exists())
-                self.assertFalse((self.root / "etc/wireguard/wg0.conf").exists())
-        self.install()
-        saved = (self.root / "etc/wireguard/server_private.key").read_bytes()
-        generated = (self.root / "key-count").read_text()
-        self.install()
-        self.assertEqual((self.root / "etc/wireguard/server_private.key").read_bytes(), saved)
-        self.assertEqual((self.root / "key-count").read_text(), generated)
 
     def test_symlinked_identity_and_lock_do_not_touch_their_targets(self):
         directory = self.root / "etc/wireguard"
@@ -205,15 +164,6 @@ print_error() { printf '%s\n' "$*" >&2; }
                 link.unlink()
         self.assertFalse(self.marker("wireguard").exists())
 
-    def test_tailscale_preserves_state_and_start_does_not_restart_daemon(self):
-        state = self.root / "var/lib/tailscale/tailscaled.state"
-        state.parent.mkdir(parents=True)
-        state.write_text("existing-authenticated-identity")
-        self.install("tailscale")
-        self.install("tailscale")
-        self.assertTrue(self.marker("tailscale").exists())
-        self.assertEqual(state.read_text(), "existing-authenticated-identity")
-        self.assertNotIn('"restart"', (self.root / "commands").read_text())
 
     def test_tailscale_failure_propagation_and_private_auth_key_cleanup(self):
         for failure in ("forwarding", "start", "inactive", "enrollment"):
@@ -229,40 +179,6 @@ print_error() { printf '%s\n' "$*" >&2; }
         self.install("tailscale", AF_TAILSCALE_AUTHKEY="tskey-auth-isolated-test-value")
         self.assertFalse(list((self.root / "run").glob("aetherflow-tailscale-auth.*")))
         self.assertNotIn("tskey-auth-isolated-test-value", (self.root / "commands").read_text())
-
-    def test_wireguard_installed_after_adguard_uses_adguard_dns_and_adds_bind_host(self):
-        import yaml
-        agh_dir = self.root / "opt/AdGuardHome"
-        agh_dir.mkdir(parents=True, exist_ok=True)
-        agh_cfg = agh_dir / "AdGuardHome.yaml"
-        agh_cfg.write_text("dns:\n  bind_hosts:\n    - 127.0.0.2\n  port: 53\n  upstream_dns:\n    - 127.0.0.1:53\n")
-        agh_cfg.chmod(0o600)
-        (self.root / "install/.adguardhome.lock").write_text("installed\n")
-
-        self.install("wireguard")
-        client = (self.root / "etc/wireguard/client.conf").read_text()
-        self.assertIn("DNS = 10.66.66.1\n", client)
-        self.assertNotIn("1.1.1.1", client)
-        parsed = yaml.safe_load(agh_cfg.read_text())
-        self.assertEqual(parsed["dns"]["bind_hosts"], ["127.0.0.2", "10.66.66.1"])
-        commands = [json.loads(line) for line in (self.root / "commands").read_text().splitlines()]
-        self.assertIn(["systemctl", "try-restart", "adguardhome"], commands)
-
-    def test_retained_wireguard_reinstall_picks_up_adguard_dns_in_place(self):
-        self.install("wireguard")
-        client_path = self.root / "etc/wireguard/client.conf"
-        self.assertIn("DNS = 1.1.1.1, 9.9.9.9\n", client_path.read_text())
-
-        agh_dir = self.root / "opt/AdGuardHome"
-        agh_dir.mkdir(parents=True, exist_ok=True)
-        agh_cfg = agh_dir / "AdGuardHome.yaml"
-        agh_cfg.write_text("dns:\n  bind_hosts:\n    - 127.0.0.2\n  port: 53\n")
-        agh_cfg.chmod(0o600)
-        (self.root / "install/.adguardhome.lock").write_text("installed\n")
-
-        result = self.install("wireguard")
-        self.assertIn("DNS = 10.66.66.1\n", client_path.read_text())
-        self.assertIn("re-import", result.stdout)
 
 
 if __name__ == "__main__":

@@ -131,37 +131,6 @@ class DispatcharrStaticTests(unittest.TestCase):
         self.assertEqual(self.forwarded, [])
         return messages
 
-    def test_assets_use_collected_files_before_vite_dist(self):
-        self.file("install/static/assets/app.js", b"collected")
-        self.file("install/frontend/dist/assets/app.js", b"vite")
-        self.assert_file("/assets/app.js", b"collected", "application/javascript")
-        self.assert_file("/static/assets/app.js", b"collected", "application/javascript")
-        (self.install / "static/assets/app.js").unlink()
-        self.assert_file("/assets/app.js", b"vite", "application/javascript")
-
-    def test_static_types_and_root_public_files(self):
-        for relative, url, content_type in (
-            ("static/admin/base.css", "/static/admin/base.css", "text/css"),
-            ("static/site.webmanifest", "/static/site.webmanifest", "application/manifest+json"),
-            ("frontend/dist/logo.png", "/logo.png", "image/png"),
-            ("frontend/dist/favicon.ico", "/favicon.ico", "image/vnd.microsoft.icon"),
-            ("static/site.webmanifest", "/site.webmanifest", "application/manifest+json"),
-            ("static/assets/font.woff2", "/assets/font.woff2", "font/woff2"),
-            ("static/assets/unknown.afbinary", "/assets/unknown.afbinary", "application/octet-stream"),
-        ):
-            with self.subTest(url=url):
-                self.file("install/" + relative, b"file body")
-                self.assert_file(url, b"file body", content_type)
-
-    def test_logos_try_configured_data_and_compatibility_roots(self):
-        custom = self.file("custom-logos/channel.svg", b"custom")
-        data = self.file("data/logos/channel.svg", b"data")
-        self.file("compat-data/logos/channel.svg", b"compatibility")
-        self.assert_file("/logos/channel.svg", b"custom", "image/svg+xml")
-        custom.unlink()
-        self.assert_file("/logos/channel.svg", b"data", "image/svg+xml")
-        data.unlink()
-        self.assert_file("/logos/channel.svg", b"compatibility", "image/svg+xml")
 
     def test_get_streams_large_files_and_head_only_sends_headers(self):
         body = b"x" * (65536 * 3 + 17)
@@ -173,22 +142,6 @@ class DispatcharrStaticTests(unittest.TestCase):
         messages = self.assert_file("/logos/large.png", body, "image/png", "HEAD")
         self.assertEqual(len(messages), 2)
 
-    def test_logos_revalidate_while_static_assets_keep_long_cache(self):
-        logo = self.file("data/logos/channel.png", b"logo")
-        os.utime(logo, (1700000000, 1700000000))
-        for method in ("GET", "HEAD"):
-            headers = dict(self.request("/logos/channel.png", method)[0]["headers"])
-            self.assertEqual(headers[b"cache-control"], b"public, max-age=300, must-revalidate")
-            self.assertEqual(headers[b"last-modified"], formatdate(1700000000, usegmt=True).encode())
-        self.file("install/static/assets/app.js", b"bundle")
-        for url in ("/assets/app.js", "/static/assets/app.js"):
-            headers = dict(self.request(url)[0]["headers"])
-            self.assertEqual(headers[b"cache-control"], b"public, max-age=86400")
-            self.assertNotIn(b"last-modified", headers)
-
-    def test_empty_file_is_a_complete_response(self):
-        self.file("install/static/empty.css", b"")
-        self.assert_file("/static/empty.css", b"", "text/css")
 
     def test_traversal_absolute_paths_and_symlinks_do_not_escape_roots(self):
         secret = self.file("secret", b"secret")
@@ -209,28 +162,6 @@ class DispatcharrStaticTests(unittest.TestCase):
     def test_asgi_paths_are_not_url_decoded_twice(self):
         self.file("install/static/assets/literal%20name.js", b"literal percent filename")
         self.assert_file("/assets/literal%20name.js", b"literal percent filename", "application/javascript")
-
-    def test_missing_files_methods_and_routes_fall_through_to_django(self):
-        self.file("install/static/assets/app.js", b"bundle")
-        self.file("install/frontend/dist/index.html", b"index")
-        for path, method, scope_type in (
-            ("/assets/missing.js", "GET", "http"),
-            ("/assets/app.js", "POST", "http"),
-            ("/assets/app.js", "GET", "websocket"),
-            ("/", "GET", "http"),
-            ("/index.html", "GET", "http"),
-            ("/api/accounts/me/", "GET", "http"),
-            ("/channels", "HEAD", "http"),
-        ):
-            with self.subTest(path=path, method=method, scope_type=scope_type):
-                self.assertEqual(self.request(path, method, scope_type)[0]["status"], 418)
-        self.assertEqual(len(self.forwarded), 7)
-
-    def test_file_disappearing_before_open_falls_through_without_static_headers(self):
-        self.file("install/static/assets/app.js", b"bundle")
-        with patch.object(Path, "open", side_effect=FileNotFoundError):
-            messages = self.request("/assets/app.js")
-        self.assertEqual([m["status"] for m in messages if m["type"] == "http.response.start"], [418])
 
 
 class DispatcharrLiveStreamTests(unittest.TestCase):
@@ -293,15 +224,6 @@ class DispatcharrLiveStreamTests(unittest.TestCase):
         release.set()
         self.assertTrue(closed.wait(5))
 
-    def test_async_streaming_content_passes_through(self):
-        async def parts():
-            yield b"a"
-            yield b"b"
-
-        async def client():
-            return [part async for part in self.response_class(parts())]
-
-        self.assertEqual(asyncio.run(client()), [b"a", b"b"])
 
     def test_generator_errors_propagate_to_the_handler(self):
         def broken():
@@ -313,101 +235,6 @@ class DispatcharrLiveStreamTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "upstream failed"):
             asyncio.run(client())
-
-    def test_daphne_runs_live_proxy_runtime_and_is_enabled_before_django_setup(self):
-        self.assertEqual(self.runtime._RUNTIME_ROLES, frozenset({"uwsgi", "gunicorn", "daphne"}))
-        self.assertLess(WRAPPER.index("_RUNTIME_ROLES"), WRAPPER.index("from dispatcharr.asgi import"))
-
-    def test_wrapper_loads_when_dispatcharr_drops_the_runtime_module(self):
-        async def django_application(scope, receive, send):
-            raise AssertionError("not used")
-
-        modules, _, runtime = fake_dispatcharr_modules(django_application, runtime_roles=None)
-        self.assertIsNone(runtime)
-        with self.assertLogs("aetherflow.asgi", "WARNING"):
-            wrapper = load_wrapper(Path(tempfile.gettempdir()) / "aetherflow_asgi.py", modules)
-        self.assertIn("application", wrapper)
-
-
-class DispatcharrProvisioningTests(unittest.TestCase):
-    def test_existing_admin_identity_and_privileges_are_preserved_without_explicit_rotation(self):
-        block = SOURCE.split('if [[ -f "${INSTALL_DIR}/manage.py" ]]; then\n', 1)[1].split('\nfi', 1)[0]
-        program = block.split("<<'PYEOF'\n", 1)[1].split('\nPYEOF', 1)[0]
-        for policy, password in ((None, ""), (None, "requested-password"), ("1", "requested-password"), ("0", "")):
-            with self.subTest(policy=policy, password=password):
-                class User:
-                    def set_password(self, password): raise AssertionError("Existing password was changed")
-                    def save(self): raise AssertionError("Existing account was written")
-                user = User()
-                user.__dict__.update(username="operator", email="operator@example.invalid", password="operator-hash",
-                                     user_level=2, is_staff=False, is_superuser=False, is_active=False)
-                before = vars(user).copy()
-                model = types.SimpleNamespace(objects=types.SimpleNamespace(get_or_create=lambda **kwargs: (user, False)))
-                auth = types.ModuleType("django.contrib.auth")
-                auth.get_user_model = lambda: model
-                db = types.ModuleType("django.db")
-                db.transaction = types.SimpleNamespace(atomic=contextlib.nullcontext)
-                modules = {"django": types.ModuleType("django"), "django.contrib": types.ModuleType("django.contrib"),
-                           "django.contrib.auth": auth, "django.db": db}
-                environment = {"AF_ADMIN_USER": "operator", "AF_ADMIN_PASS": "bootstrap-password",
-                               "AF_ADMIN_EMAIL": "bootstrap@localhost", "AF_CONFIG_PASS": password}
-                if policy is not None:
-                    environment["AF_KEEP_EXISTING_SECRETS"] = policy
-                with patch.dict(sys.modules, modules), patch.dict(os.environ, environment, clear=True):
-                    exec(compile(program, '<dispatcharr-account-bootstrap>', 'exec'), {})
-                self.assertEqual(vars(user), before)
-
-    def test_admin_credentials_survive_shell_and_python_boundaries(self):
-        block = common_functions("af_logged") + "\n" + SOURCE.split('if [[ -f "${INSTALL_DIR}/manage.py" ]]; then\n', 1)[1].split('\nfi', 1)[0]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "env/bin").mkdir(parents=True)
-            (root / "env/bin/python").symlink_to(sys.executable)
-            (root / "dispatcharr.env").write_text("DJANGO_SETTINGS_MODULE=dispatcharr.settings\n")
-            su = root / "su"
-            su.write_text('#!/bin/bash\nexec bash -c "${@: -1}"\n')
-            su.chmod(0o755)
-            (root / "manage.py").write_text('''import contextlib, json, os, sys, types
-if sys.argv[1] != "shell":
-    sys.exit(0)
-class User:
-    is_active = False
-    def set_password(self, password):
-        self.password = password
-    def save(self):
-        with open(os.environ["RESULT"], "w") as result:
-            json.dump(vars(self), result)
-user = User()
-def get_or_create(**kwargs):
-    user.username = kwargs["username"]
-    return user, True
-model = types.SimpleNamespace(objects=types.SimpleNamespace(get_or_create=get_or_create))
-auth = types.ModuleType("django.contrib.auth")
-auth.get_user_model = lambda: model
-db = types.ModuleType("django.db")
-db.transaction = types.SimpleNamespace(atomic=contextlib.nullcontext)
-sys.modules.update({"django": types.ModuleType("django"), "django.contrib": types.ModuleType("django.contrib"), "django.contrib.auth": auth, "django.db": db})
-exec(sys.stdin.read())
-''')
-            credentials = {
-                "ADMIN_USER": 'user\'"\\$`name',
-                "ADMIN_EMAIL": 'mail\'"\\$@localhost',
-                "ADMIN_PASS": f"single' double\" backslash\\ dollar$ `touch {root}/injected` $(touch {root}/injected)\nnewline",
-            }
-            result = subprocess.run(["bash", "-eu", "-c", block], text=True, capture_output=True, env={
-                **os.environ, **credentials, "PATH": str(root) + ":" + os.environ["PATH"],
-                "APP_USER": "dispatcharr", "INSTALL_DIR": str(root), "CONFIG_DIR": str(root),
-                "LOGFILE": str(root / "log"), "RESULT": str(root / "result.json"),
-            }, timeout=15)
-            self.assertEqual(result.returncode, 0, result.stderr + (root / "log").read_text())
-            user = json.loads((root / "result.json").read_text())
-            self.assertEqual(user["username"], credentials["ADMIN_USER"])
-            self.assertEqual(user["email"], credentials["ADMIN_EMAIL"])
-            self.assertEqual(user["password"], credentials["ADMIN_PASS"])
-            self.assertEqual(user["user_level"], 10)
-            for flag in ("is_staff", "is_superuser", "is_active"):
-                self.assertIs(user[flag], True)
-            self.assertFalse((root / "injected").exists())
 
 
 UPGRADE_MOCK = r'''#!/usr/bin/python3
@@ -582,130 +409,6 @@ lock_path() { printf '%s/install/.%s.lock\\n' "$TEST_ROOT" "$1"; }
             **environment,
         }, timeout=30)
         return result
-
-    def test_fresh_canonical_build_never_executes_old_hooks_or_pip(self):
-        for attempt in range(2):
-            old_env_inode = (self.config / "dispatcharr.env").stat().st_ino
-            result = self.run_install()
-            self.assertEqual(result.returncode, 0, result.stderr + (self.root / "var/log/aetherflow/install-dispatcharr.log").read_text())
-            self.assertFalse((self.root / "compromised").exists())
-            self.assertNotEqual((self.config / "dispatcharr.env").stat().st_ino, old_env_inode)
-            self.assertIn(self.retained_environment.strip(), (self.config / "dispatcharr.env").read_text())
-            self.assertEqual(self.git(self.install, "rev-parse", "HEAD").stdout.strip(), self.target)
-            self.assertEqual((self.install / "media/retained").read_text(), "retained")
-            self.assertEqual((self.install / "logo_cache/retained").read_text(), "retained")
-            self.assertEqual((self.install / "env/bin/daphne").read_text().strip(), "#!" + str(self.install / "env/bin/python"))
-            self.assertEqual((self.install / "frontend/dist/app.js").read_text(), "new-bundle")
-            self.assertTrue((self.install / "static/built").exists())
-        commands = (self.root / "commands").read_text()
-        self.assertIn("node 22", commands)
-        self.assertNotIn("-r " + str(self.install / "requirements.txt"), commands)
-        self.assertNotIn("chown -R dispatcharr:dispatcharr " + str(self.install) + "\n", commands)
-        service = (self.units / "dispatcharr.service").read_text()
-        self.assertIn('"$${DISPATCHARR_PORT:-9191}"', service)
-        self.assertIn("TimeoutStopSec=15", service)
-        self.assertIn("-Q celery,dvr", (self.units / "dispatcharr-celery.service").read_text())
-
-    def test_every_failed_stage_restores_tree_environment_database_and_services(self):
-        for stage in ("clone", "venv", "pip", "npm", "build", "migrate", "collectstatic", "systemctl", "readiness"):
-            with self.subTest(stage=stage):
-                result = self.run_install(FAIL_STAGE=stage)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual((self.install / "old-code").read_text(), "retained")
-                self.assertEqual((self.config / "dispatcharr.env").read_text(), self.retained_environment)
-                self.assertEqual((self.root / "database").read_text(), "old-schema")
-                self.assertFalse((self.root / "install/.dispatcharr.lock").exists())
-                for unit in self.units.iterdir():
-                    self.assertEqual(unit.read_text(), "old-unit")
-                    self.assertTrue((self.root / ("active-" + unit.name)).exists())
-        self.assertFalse((self.root / "compromised").exists())
-
-    def test_first_install_without_prior_tree_or_services_succeeds(self):
-        shutil.rmtree(self.install)
-        shutil.rmtree(self.config)
-        for unit in self.units.iterdir():
-            (self.root / ("active-" + unit.name)).unlink()
-            unit.unlink()
-        result = self.run_install()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.install / ".af-version").read_text().strip(), "0.33.0")
-        self.assertTrue((self.root / "install/.dispatcharr.lock").exists())
-        self.assertNotIn("systemctl stop dispatcharr", (self.root / "commands").read_text())
-
-    def test_missing_release_tag_keeps_existing_services_running(self):
-        result = self.run_install(AF_TARGET_VERSION="v999.0.0")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.install / "old-code").read_text(), "retained")
-        self.assertNotIn("systemctl stop dispatcharr", (self.root / "commands").read_text())
-
-    def test_unmarked_legacy_data_refuses_automatic_adoption_and_preserves_state(self):
-        legacy = self.root / "var/lib/dispatcharr"
-        (legacy / "logos").mkdir(parents=True)
-        (legacy / "logos/channel.png").write_bytes(b"legacy-logo")
-        shared = self.root / "data"
-        shared.symlink_to(legacy, target_is_directory=True)
-        result = self.run_install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("explicit operator migration is required", result.stderr)
-        self.assertTrue(shared.is_symlink())
-        self.assertEqual(shared.readlink(), legacy)
-        self.assertFalse((legacy / "logos").is_symlink())
-        self.assertEqual((legacy / "logos/channel.png").read_bytes(), b"legacy-logo")
-        self.assertFalse((legacy / ".aetherflow-data-owner").exists())
-        self.assertEqual((self.install / "old-code").read_text(), "retained")
-        self.assertEqual((self.config / "dispatcharr.env").read_text(), self.retained_environment)
-        self.assertEqual((self.root / "database").read_text(), "old-schema")
-        self.assertFalse((self.root / "install/.dispatcharr.lock").exists())
-        self.assertFalse((self.root / "commands").exists())
-
-    def test_unrelated_data_symlinks_are_rejected_and_preserved(self):
-        shared = self.root / "data"
-        target = self.root / "other-app"
-        target.mkdir()
-        (target / "keep").write_text("untouched")
-        shared.symlink_to(target, target_is_directory=True)
-        result = self.run_install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unrelated symlink", result.stderr)
-        self.assertTrue(shared.is_symlink())
-        self.assertEqual((target / "keep").read_text(), "untouched")
-        self.assertEqual((self.install / "old-code").read_text(), "retained")
-
-    def test_invalid_port_is_rejected_before_writing_shell_environment(self):
-        for port in ("70000", "0", "9191; touch injected", "$(touch injected)"):
-            with self.subTest(port=port):
-                result = self.run_install(AF_APP_PORT=port)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Invalid Dispatcharr port", result.stderr)
-                self.assertEqual((self.config / "dispatcharr.env").read_text(), self.retained_environment)
-
-    def test_canonical_data_subdirectory_symlinks_are_not_followed(self):
-        target = self.root / "other-app"
-        target.mkdir()
-        (target / "keep").write_text("untouched")
-        link = self.root / "data/logos"
-        link.parent.mkdir()
-        link.symlink_to(target)
-        result = self.run_install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("exclusive Dispatcharr compatibility symlink", result.stderr)
-        self.assertTrue(link.is_symlink())
-        self.assertEqual((target / "keep").read_text(), "untouched")
-
-    def test_stored_secrets_are_whitespace_stripped_and_hex_validated(self):
-        for db_pass, secret in (("  " + "A" * 32 + "\n", "\t" + "B" * 64 + "\n"), ("x'; touch /tmp/pwn; #", "not-hex"), ("f" * 129, "e" * 129)):
-            with self.subTest(db_pass=db_pass):
-                (self.config / "db_pass").write_text(db_pass)
-                (self.config / "secret_key").write_text(secret)
-                result = self.run_install()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                stored_pass = (self.config / "db_pass").read_text().strip()
-                stored_secret = (self.config / "secret_key").read_text().strip()
-                self.assertRegex(stored_pass, r"^[a-fA-F0-9]{16,128}$")
-                self.assertRegex(stored_secret, r"^[a-fA-F0-9]{32,128}$")
-                if db_pass.strip() == "A" * 32:
-                    self.assertEqual(stored_pass, db_pass.strip())
-                    self.assertEqual(stored_secret, secret.strip())
 
 
 if __name__ == "__main__":

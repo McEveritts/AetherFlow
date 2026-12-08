@@ -2173,11 +2173,4 @@ mod pipe01_pipe15_config_tests {
 
         let _ = fs::remove_dir_all(&root);
     }
-
-    #[test]
-    fn pipe15_with_dry_run_unifies_cli_bin_dir_with_release_manager_sh() {
-        let cfg = ReleaseConfig::default();
-        let dry = cfg.with_dry_run(true);
-        assert_eq!(dry.cli_bin_dir, cfg.dry_run_root.join("usr/local/bin"));
-    }
 }

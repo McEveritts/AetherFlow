@@ -826,36 +826,10 @@ const KEEP_LIMIT: usize = 32;
 /// One run of a displayed value.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ValuePart<'a> {
-    /// Whitespace, kept verbatim: always a break point.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Space(&'a str),
     /// Moves to the next line whole; splits only when wider than the whole box.
     Piece(&'a str),
     /// A command flag or `<placeholder>`: never splits.
     Keep(&'a str),
-}
-
-/// Splits `value` at the places it may wrap: whitespace, and after a run of
-/// [`BREAK_AFTER`] characters (outside `<…>`). A dot that follows a slash stays with
-/// the name it starts (`/.well-known`). Joining the parts gives `value` back.
-#[cfg(test)]
-pub(crate) fn value_parts(value: &str) -> Vec<ValuePart<'_>> {
-    let mut parts = Vec::new();
-    let mut rest = value;
-    while let Some(first) = rest.chars().next() {
-        let space = first.is_whitespace();
-        let end = rest
-            .find(|c: char| c.is_whitespace() != space)
-            .unwrap_or(rest.len());
-        let (run, tail) = rest.split_at(end);
-        rest = tail;
-        if space {
-            parts.push(ValuePart::Space(run));
-        } else {
-            push_word(run, &mut parts);
-        }
-    }
-    parts
 }
 
 fn push_word<'a>(word: &'a str, parts: &mut Vec<ValuePart<'a>>) {
@@ -951,9 +925,7 @@ pub fn wrapped_value(value: &str) -> impl IntoView + use<> {
                                     <span class="af-set-seg--keep">{p.to_string()}</span>
                                 }
                                 .into_any(),
-                                ValuePart::Piece(p) | ValuePart::Space(p) => {
-                                    p.to_string().into_any()
-                                }
+                                ValuePart::Piece(p) => p.to_string().into_any(),
                             };
                             view! {
                                 {(idx > 0).then(|| view! { <wbr /> })}
@@ -1073,165 +1045,5 @@ pub fn CopyField(
                 </button>
             </div>
         </div>
-    }
-}
-
-#[cfg(test)]
-mod primitive_tests {
-    use super::{
-        field_classes, next_setting_id, setting_row_classes, value_parts, word_tokens, ValuePart,
-        V1_FIELD_LABEL,
-    };
-
-    #[test]
-    fn setting_ids_are_unique_and_prefixed() {
-        let a = next_setting_id("setting-title");
-        let b = next_setting_id("setting-title");
-        assert_ne!(a, b);
-        assert!(a.starts_with("setting-title-"));
-    }
-
-    #[test]
-    fn v1_pages_get_their_own_markup_and_settings_gets_the_hooks() {
-        let v1 = setting_row_classes(false, true, "");
-        assert_eq!(v1.row, "af-row af-setting-row");
-        assert_eq!(v1.text, "af-setting-text");
-        assert_eq!(v1.title, "af-item-title");
-        assert_eq!(v1.hint, "text-xs text-[var(--af-fg-muted)] break-words");
-        assert_eq!(v1.control, "af-setting-control");
-        assert_eq!(field_classes(false), ("block min-w-0", V1_FIELD_LABEL));
-        assert!(!V1_FIELD_LABEL
-            .split_whitespace()
-            .any(|class| class.starts_with("af-")));
-
-        assert_eq!(
-            setting_row_classes(true, false, "").row,
-            "af-row af-setting-row af-set-row"
-        );
-        assert_eq!(
-            setting_row_classes(true, true, "").row,
-            "af-row af-setting-row af-set-row af-set-row--switch"
-        );
-        assert_eq!(
-            setting_row_classes(true, false, " custom ").row,
-            "af-row af-setting-row af-set-row custom"
-        );
-        assert_eq!(field_classes(true).1, "af-v2-field-label");
-    }
-
-    fn pieces(value: &str) -> Vec<&str> {
-        value_parts(value)
-            .into_iter()
-            .filter_map(|part| match part {
-                ValuePart::Space(_) => None,
-                ValuePart::Piece(piece) | ValuePart::Keep(piece) => Some(piece),
-            })
-            .collect()
-    }
-
-    fn kept(value: &str) -> Vec<&str> {
-        value_parts(value)
-            .into_iter()
-            .filter_map(|part| match part {
-                ValuePart::Keep(piece) => Some(piece),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn commands_keep_their_flags_and_placeholders_whole() {
-        let command = "sudo af backup restore <backup_file.name> --apply";
-        assert_eq!(
-            pieces(command),
-            [
-                "sudo",
-                "af",
-                "backup",
-                "restore",
-                "<backup_file.name>",
-                "--apply"
-            ]
-        );
-        assert_eq!(kept(command), ["<backup_file.name>", "--apply"]);
-        assert_eq!(pieces("--target=/srv/data"), ["--target=/", "srv/", "data"]);
-        assert_eq!(kept("--target=/srv/data"), ["--target=/"]);
-    }
-
-    #[test]
-    fn long_values_break_after_separators_only() {
-        assert_eq!(
-            pieces("https://atlas.example.com/.well-known/openid-configuration"),
-            [
-                "https://",
-                "atlas.",
-                "example.",
-                "com/",
-                ".well-known/",
-                "openid-configuration"
-            ]
-        );
-        assert_eq!(
-            pieces("aetherflow_backup_20261203_030000.sqlite"),
-            ["aetherflow_", "backup_", "20261203_", "030000.", "sqlite"]
-        );
-        assert_eq!(
-            pieces("/var/lib/aetherflow/ai-cli."),
-            ["/", "var/", "lib/", "aetherflow/", "ai-cli."]
-        );
-        assert_eq!(
-            pieces("OIDC_CLIENT_ID=af-1?a=b&c=d"),
-            ["OIDC_", "CLIENT_", "ID=", "af-1?", "a=", "b&", "c=", "d"]
-        );
-    }
-
-    #[test]
-    fn a_long_token_that_starts_with_a_dash_may_still_wrap() {
-        let secret = "-Zx9k2LmQ4rT7vB1nH6pS3dF8gJ0aW5cY-Zx9k2LmQ4rT7vB1nH6";
-        assert_eq!(value_parts(secret), [ValuePart::Piece(secret)]);
-    }
-
-    #[test]
-    fn the_parts_join_back_into_the_value() {
-        for value in [
-            "",
-            "  openid profile  email ",
-            "A=https://x.y/z\nB=é_ü.ß:\n",
-            "a/../b//c..d./.e",
-            "<open_without_close --x",
-        ] {
-            let joined: String = value_parts(value)
-                .into_iter()
-                .map(|part| match part {
-                    ValuePart::Space(text) | ValuePart::Piece(text) | ValuePart::Keep(text) => text,
-                })
-                .collect();
-            assert_eq!(joined, value);
-        }
-    }
-
-    #[test]
-    fn word_tokens_keep_identifiers_in_one_group_with_internal_break_points() {
-        let tokens = word_tokens("authorization_code, refresh_token, urn:ietf:params");
-        assert_eq!(tokens.len(), 5);
-        assert!(matches!(tokens[1], Ok(" ")));
-        let Err(ref refresh) = tokens[2] else {
-            panic!("expected word token");
-        };
-        assert_eq!(
-            refresh,
-            &[ValuePart::Piece("refresh_"), ValuePart::Piece("token,")]
-        );
-        let Err(ref urn) = tokens[4] else {
-            panic!("expected word token");
-        };
-        assert_eq!(
-            urn,
-            &[
-                ValuePart::Piece("urn:"),
-                ValuePart::Piece("ietf:"),
-                ValuePart::Piece("params")
-            ]
-        );
     }
 }

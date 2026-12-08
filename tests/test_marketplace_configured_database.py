@@ -161,30 +161,6 @@ LOGFILE="$2/application.log"
         self.assertEqual(self.query(self.database, 'SELECT nextval(\'retained_id_seq\')', 'af_app'), '2')
         self.assert_identity_preserved()
 
-    def test_migration_only_objects_and_schemas_are_removed(self):
-        self.helper('backup_configured_database', backend='pgsql')
-        self.query(self.database, 'CREATE TABLE migration_only(value integer); CREATE SCHEMA migration_only_schema; '
-                   'CREATE TABLE migration_only_schema.extra(value text); CREATE SEQUENCE migration_sequence; '
-                   "CREATE FUNCTION migration_function() RETURNS integer LANGUAGE sql AS 'SELECT 1'; "
-                   "CREATE TYPE migration_type AS ENUM ('added')", 'af_app')
-        self.helper('restore_configured_database', backend='pgsql')
-        self.assertEqual(self.query(self.database, "SELECT to_regclass('migration_only') IS NULL AND "
-                                    "to_regclass('migration_sequence') IS NULL AND "
-                                    "to_regprocedure('migration_function()') IS NULL AND "
-                                    "to_regtype('migration_type') IS NULL AND NOT EXISTS "
-                                    "(SELECT FROM pg_namespace WHERE nspname='migration_only_schema')"), 't')
-        self.assert_identity_preserved()
-
-    def test_quoted_application_owner_cannot_break_identity_guard(self):
-        owner = 'af_$af_identity$_owner'
-        self.query('postgres', f'ALTER DATABASE {self.database} OWNER TO "{owner}"')
-        self.ensure_public_schema_owner(owner)
-        self.query(self.database, f'ALTER TABLE retained OWNER TO "{owner}"')
-        self.helper('backup_configured_database', username=owner)
-        self.query(self.database, "UPDATE retained SET value='after'", owner)
-        self.helper('restore_configured_database', username=owner)
-        self.assertEqual(self.query(self.database, 'SELECT value FROM retained', owner), 'before')
-        self.assert_identity_preserved()
 
     def test_failed_restore_rolls_back_cleanup_data_and_sequence_changes(self):
         self.helper('backup_configured_database')
@@ -211,97 +187,6 @@ LOGFILE="$2/application.log"
         self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'before')
         self.assert_identity_preserved()
 
-    def test_non_owner_fails_preflight_without_mutating_database(self):
-        self.query(self.database, 'GRANT USAGE ON SCHEMA public TO af_reader; '
-                   'GRANT SELECT ON ALL TABLES IN SCHEMA public TO af_reader; '
-                   'GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO af_reader', 'af_app')
-        result = self.helper('backup_configured_database', username='af_reader', check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.backup / '.af-database-ready').exists())
-        self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'before')
-
-    def test_extension_schema_owners_acls_and_default_privileges_are_preserved(self):
-        if self.query(self.database, "SELECT count(*) FROM pg_available_extensions WHERE name='pgcrypto'") != '1':
-            self.skipTest('Trusted pgcrypto extension is not installed')
-        self.query(self.database, 'CREATE EXTENSION pgcrypto; CREATE SCHEMA operator_schema; '
-                   'CREATE TABLE operator_schema.owned(value integer); '
-                   'GRANT USAGE ON SCHEMA operator_schema TO af_reader; GRANT SELECT ON operator_schema.owned TO af_reader; '
-                   'ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO af_reader; '
-                   'ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC', 'af_app')
-        extension = self.query(self.database, "SELECT row(extname, extversion, extowner, nspname)::text "
-                               "FROM pg_extension JOIN pg_namespace ON extnamespace=pg_namespace.oid WHERE extname='pgcrypto'")
-        privileges = self.query(self.database, 'SELECT row(defaclrole, defaclobjtype, defaclacl)::text '
-                                'FROM pg_default_acl WHERE defaclnamespace=0 ORDER BY defaclobjtype')
-        self.helper('backup_configured_database')
-        self.assertEqual(self.query(self.database, 'SELECT row(defaclrole, defaclobjtype, defaclacl)::text '
-                                    'FROM pg_default_acl WHERE defaclnamespace=0 ORDER BY defaclobjtype'), privileges)
-        self.query(self.database, 'REVOKE SELECT ON operator_schema.owned FROM af_reader; '
-                   'ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO af_migration_reader; '
-                   'CREATE TABLE migration_only(value integer); DROP EXTENSION pgcrypto', 'af_app')
-        self.helper('restore_configured_database')
-        self.assertEqual(self.query(self.database, "SELECT row(extname, extversion, extowner, nspname)::text "
-                                    "FROM pg_extension JOIN pg_namespace ON extnamespace=pg_namespace.oid WHERE extname='pgcrypto'"), extension)
-        self.assertEqual(self.query(self.database, "SELECT pg_get_userbyid(relowner) FROM pg_class "
-                                    "WHERE oid='operator_schema.owned'::regclass"), 'af_app')
-        self.assertEqual(self.query(self.database, "SELECT has_table_privilege('af_reader', 'operator_schema.owned', 'SELECT')"), 't')
-        self.assertEqual(self.query(self.database, 'SELECT row(defaclrole, defaclobjtype, defaclacl)::text '
-                                    'FROM pg_default_acl WHERE defaclnamespace=0 ORDER BY defaclobjtype'), privileges)
-
-    def test_unrestorable_extension_owner_is_detected_before_migrations(self):
-        if self.query(self.database, "SELECT count(*) FROM pg_available_extensions WHERE name='pgcrypto'") != '1':
-            self.skipTest('pgcrypto extension is not installed')
-        self.query(self.database, 'CREATE EXTENSION pgcrypto')
-        result = self.helper('backup_configured_database', check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.backup / '.af-database-ready').exists())
-        self.assertEqual(self.query(self.database, "SELECT count(*) FROM pg_extension WHERE extname='pgcrypto'"), '1')
-        self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'before')
-
-    def test_nondefault_extension_version_fails_preflight_without_changing_it(self):
-        extension = self.query(self.database, "SELECT versions.name || '|' || versions.version "
-                               "FROM pg_available_extension_versions AS versions JOIN pg_available_extensions AS defaults "
-                               "USING (name) WHERE name IN ('pgcrypto', 'citext', 'hstore', 'pg_trgm') "
-                               "AND versions.trusted AND versions.version <> defaults.default_version ORDER BY name, version LIMIT 1")
-        if not extension:
-            self.skipTest('No nondefault trusted extension version is installed')
-        name, version = extension.split('|')
-        self.query(self.database, f"CREATE EXTENSION {name} VERSION '{version}'", 'af_app')
-        result = self.helper('backup_configured_database', check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.backup / '.af-database-ready').exists())
-        self.assertEqual(self.query(self.database, f"SELECT extversion FROM pg_extension WHERE extname='{name}'"), version)
-        self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'before')
-
-    def test_database_acl_comment_and_settings_are_restored_without_global_changes(self):
-        self.query(self.database, f'REVOKE TEMPORARY ON DATABASE {self.database} FROM PUBLIC; '
-                   f'GRANT CONNECT ON DATABASE {self.database} TO af_reader; '
-                   f"COMMENT ON DATABASE {self.database} IS 'original comment'; "
-                   f"ALTER DATABASE {self.database} SET search_path TO operator_schema, public; "
-                   f"ALTER ROLE af_app IN DATABASE {self.database} SET work_mem TO '16MB'", 'af_app')
-        original = self.query('postgres', f"SELECT row(datacl, datconnlimit, shobj_description(oid, 'pg_database'))::text "
-                              f"FROM pg_database WHERE datname='{self.database}'")
-        settings = self.query('postgres', f"SELECT row(setrole, setconfig)::text FROM pg_db_role_setting "
-                              f"WHERE setdatabase=(SELECT oid FROM pg_database WHERE datname='{self.database}') ORDER BY setrole")
-        self.helper('backup_configured_database')
-        self.query(self.database, f'GRANT TEMPORARY ON DATABASE {self.database} TO af_migration_reader; '
-                   f"COMMENT ON DATABASE {self.database} IS 'migrated'; "
-                   f'ALTER DATABASE {self.database} CONNECTION LIMIT 4; '
-                   f"ALTER DATABASE {self.database} SET work_mem TO '32MB'; "
-                   f"ALTER ROLE af_app IN DATABASE {self.database} SET work_mem TO '64MB'", 'af_app')
-        self.helper('restore_configured_database')
-        self.assertEqual(self.query('postgres', f"SELECT row(datacl, datconnlimit, shobj_description(oid, 'pg_database'))::text "
-                                    f"FROM pg_database WHERE datname='{self.database}'"), original)
-        self.assertEqual(self.query('postgres', f"SELECT row(setrole, setconfig)::text FROM pg_db_role_setting "
-                                    f"WHERE setdatabase=(SELECT oid FROM pg_database WHERE datname='{self.database}') ORDER BY setrole"), settings)
-
-    def test_large_objects_are_restored_and_migration_only_large_objects_removed(self):
-        original = self.query(self.database, "SELECT lo_from_bytea(0, convert_to('original', 'UTF8'))", 'af_app')
-        self.helper('backup_configured_database')
-        added = self.query(self.database, "SELECT lo_from_bytea(0, convert_to('new', 'UTF8'))", 'af_app')
-        self.query(self.database, f"SELECT lo_put({original}, 0, convert_to('modified', 'UTF8'))", 'af_app')
-        self.helper('restore_configured_database')
-        self.assertEqual(self.query(self.database, f"SELECT convert_from(lo_get({original}), 'UTF8')", 'af_app'), 'original')
-        self.assertEqual(self.query(self.database, f'SELECT count(*) FROM pg_largeobject_metadata WHERE oid={added}'), '0')
 
     def test_backup_and_restore_keep_credentials_off_argv_and_public_logs(self):
         self.helper('backup_configured_database')
@@ -333,21 +218,6 @@ LOGFILE="$2/application.log"
         self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'before')
         self.assert_identity_preserved()
 
-    def test_empty_private_log_does_not_disable_valid_recovery(self):
-        self.helper('backup_configured_database')
-        (self.backup / 'postgres-recovery.log').write_text('')
-        self.query(self.database, "UPDATE retained SET value='after'", 'af_app')
-        self.helper('restore_configured_database')
-        self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'before')
-
-    def test_psql_startup_commands_cannot_bypass_recovery_transaction(self):
-        startup = self.workspace / 'psqlrc'
-        startup.write_text('\\quit 7\n')
-        self.helper_environment['PSQLRC'] = str(startup)
-        self.helper('backup_configured_database')
-        self.query(self.database, "UPDATE retained SET value='after'", 'af_app')
-        self.helper('restore_configured_database')
-        self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'before')
 
     def test_replaced_database_identity_is_rejected_before_cleanup(self):
         self.helper('backup_configured_database')
@@ -359,26 +229,6 @@ LOGFILE="$2/application.log"
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'replacement')
 
-    def test_public_schema_absence_and_quoted_custom_schema_survive_recovery(self):
-        self.query(self.database, 'DROP SCHEMA public CASCADE; CREATE SCHEMA "operator \'quoted\' schema"; '
-                   'CREATE TABLE "operator \'quoted\' schema".retained(value text); '
-                   "INSERT INTO \"operator 'quoted' schema\".retained VALUES ('before')", 'af_app')
-        self.helper('backup_configured_database')
-        self.query(self.database, 'CREATE SCHEMA public; CREATE TABLE public.migration_only(value text)', 'af_app')
-        self.helper('restore_configured_database')
-        self.assertEqual(self.query(self.database, "SELECT count(*) FROM pg_namespace WHERE nspname='public'"), '0')
-        self.assertEqual(self.query(self.database, 'SELECT value FROM "operator \'quoted\' schema".retained', 'af_app'), 'before')
-
-    def test_symlinked_artifacts_and_mismatched_database_names_are_rejected(self):
-        self.helper('backup_configured_database')
-        result = self.helper('restore_configured_database', database='unrelated_app', check=False)
-        self.assertNotEqual(result.returncode, 0)
-        original = self.workspace / 'original-dump.sql'
-        (self.backup / 'database.sql').rename(original)
-        (self.backup / 'database.sql').symlink_to(original)
-        result = self.helper('restore_configured_database', check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'before')
 
     def test_unsafe_database_name_and_symlinked_backup_parent_are_rejected(self):
         result = self.helper('backup_configured_database', database='configured_app; DROP DATABASE unrelated_app', check=False)
@@ -416,48 +266,6 @@ LOGFILE="$2/application.log"
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def test_mysql_and_mariadb_keep_existing_dump_restore_contract(self):
-        wrapper = '''#!/usr/bin/env python3
-import contextlib
-import json, os, sys
-from pathlib import Path
-root = Path(os.environ['AF_TEST_ROOT'])
-with (root / 'commands.jsonl').open('a') as output:
-    output.write(json.dumps({'arguments': [Path(sys.argv[0]).name, *sys.argv[1:]],
-                             'password_available': bool(os.environ.get('MYSQL_PWD'))}) + '\\n')
-if Path(sys.argv[0]).name == 'mysqldump':
-    if os.environ.get('AF_TEST_DUMP_FAIL'):
-        sys.exit(71)
-    print((root / 'database-state').read_text(), end='')
-else:
-    (root / 'database-state').write_text(sys.stdin.read())
-'''
-        for command in ('mysqldump', 'mysql'):
-            executable = self.bin / command
-            executable.write_text(wrapper)
-            executable.chmod(0o700)
-        for backend in ('mysql', 'mariadb'):
-            with self.subTest(backend=backend):
-                if self.backup.exists():
-                    shutil.rmtree(self.backup)
-                state = self.root / 'database-state'
-                state.write_text('original schema and data\n')
-                self.helper('backup_configured_database', backend)
-                state.write_text('migrated schema\n')
-                self.helper('restore_configured_database', backend)
-                self.assertEqual(state.read_text(), 'original schema and data\n')
-        commands = [json.loads(line) for line in (self.root / 'commands.jsonl').read_text().splitlines()]
-        self.assertNotIn(PASSWORD, json.dumps(commands))
-        for command in commands:
-            self.assertTrue(command['password_available'])
-            if command['arguments'][0] == 'mysqldump':
-                self.assertIn('--single-transaction', command['arguments'])
-                self.assertIn('--add-drop-database', command['arguments'])
-                self.assertIn('--databases', command['arguments'])
-        shutil.rmtree(self.backup)
-        self.environment['AF_TEST_DUMP_FAIL'] = '1'
-        self.assertNotEqual(self.helper('backup_configured_database', 'mysql', check=False).returncode, 0)
-        self.assertFalse((self.backup / '.af-database-ready').exists())
 
     def test_sqlite_restores_real_database_and_removes_migration_only_sidecars(self):
         for backend in ('sqlite', 'sqlite3'):

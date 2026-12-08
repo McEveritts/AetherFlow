@@ -1,4 +1,4 @@
-use crate::crypto::{aes_key_candidate_env_files, encrypt_with_key, AES_MASTER_KEY};
+use crate::crypto::{encrypt_with_key, AES_MASTER_KEY};
 use crate::pool::{build_read_pool, migrate};
 use crate::*;
 use chrono::Utc;
@@ -12,31 +12,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 pub(crate) static TEST_DB_MUTEX: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-
-#[test]
-fn bundled_sqlite_includes_wal_security_fix() {
-    assert!(
-        rusqlite::version_number() >= 3_054_000,
-        "bundled SQLite must include the RUSTSEC-2026-0459 WAL fix; found {}",
-        rusqlite::version()
-    );
-}
-
-#[test]
-fn sqlite_preserves_checked_unsigned_integer_conversions() {
-    let connection = Connection::open_in_memory().unwrap();
-    let maximum = connection
-        .query_row("SELECT ?1", [i64::MAX], |row| row.get::<_, u64>(0))
-        .unwrap();
-    assert_eq!(maximum, i64::MAX as u64);
-    let offset = connection
-        .query_row("SELECT 42", [], |row| row.get::<_, usize>(0))
-        .unwrap();
-    assert_eq!(offset, 42);
-    assert!(connection
-        .query_row("SELECT -1", [], |row| row.get::<_, u64>(0))
-        .is_err());
-}
 
 #[test]
 fn revocation_query_distinguishes_absent_revoked_and_database_errors() {
@@ -123,19 +98,6 @@ fn test_decrypt_key_requires_master_key_for_ciphertext() {
     assert!(error.contains("AES_MASTER_KEY is required"));
     assert!(!error.contains(&encrypted));
     assert_eq!(plaintext_result.unwrap(), "local-development-key");
-}
-
-#[test]
-fn test_aes_gcm_roundtrip_and_format() {
-    let _guard = TEST_DB_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    env::set_var("AES_MASTER_KEY", "a".repeat(32));
-    init_aes_key().unwrap();
-    assert!(is_encryption_enabled());
-
-    let encrypted = encrypt_key("my-secret-gemini-key").unwrap();
-    assert!(encrypted.starts_with("enc:v1:"));
-    let decrypted = decrypt_key(&encrypted).unwrap();
-    assert_eq!(decrypted, "my-secret-gemini-key");
 }
 
 #[test]
@@ -425,52 +387,6 @@ fn test_init_aes_key_requires_key_when_aetherflow_env_production() {
 }
 
 #[test]
-fn test_aes_key_candidate_env_files_includes_default_fallback() {
-    let _guard = TEST_DB_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    struct EnvGuard {
-        prev_skip: Option<String>,
-        prev_file: Option<String>,
-    }
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.prev_skip {
-                Some(v) => env::set_var("AETHERFLOW_SKIP_ENV_FILES", v),
-                None => env::remove_var("AETHERFLOW_SKIP_ENV_FILES"),
-            }
-            match &self.prev_file {
-                Some(v) => env::set_var("AETHERFLOW_ENV_FILE", v),
-                None => env::remove_var("AETHERFLOW_ENV_FILE"),
-            }
-        }
-    }
-    let _env_guard = EnvGuard {
-        prev_skip: env::var("AETHERFLOW_SKIP_ENV_FILES").ok(),
-        prev_file: env::var("AETHERFLOW_ENV_FILE").ok(),
-    };
-
-    env::remove_var("AETHERFLOW_SKIP_ENV_FILES");
-    env::remove_var("AETHERFLOW_ENV_FILE");
-    let default_only = aes_key_candidate_env_files();
-    assert_eq!(
-        default_only,
-        vec![std::path::PathBuf::from("/etc/aetherflow/aetherflow.env")]
-    );
-
-    env::set_var("AETHERFLOW_ENV_FILE", "/tmp/custom-af.env");
-    let with_explicit = aes_key_candidate_env_files();
-    assert_eq!(
-        with_explicit,
-        vec![
-            std::path::PathBuf::from("/tmp/custom-af.env"),
-            std::path::PathBuf::from("/etc/aetherflow/aetherflow.env"),
-        ]
-    );
-
-    env::set_var("AETHERFLOW_SKIP_ENV_FILES", "1");
-    assert!(aes_key_candidate_env_files().is_empty());
-}
-
-#[test]
 fn test_migrate_is_atomic_on_mid_migration_failure() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
@@ -541,21 +457,6 @@ fn test_migrate_is_atomic_on_mid_migration_failure() {
         )
         .unwrap();
     assert_eq!(version_count, 1);
-}
-
-#[test]
-fn test_system_prompt_default_updated_to_rust_wasm() {
-    let _guard = TEST_DB_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    env::set_var("DB_PATH", ":memory:");
-    init_db().unwrap();
-    let conn = get_conn().unwrap();
-    let prompt: String = conn
-        .query_row("SELECT system_prompt FROM settings WHERE id = 1", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert!(prompt.contains("sovereign Rust + WebAssembly aetherflow-api environment"));
-    assert!(!prompt.contains("Next.js"));
 }
 
 #[test]

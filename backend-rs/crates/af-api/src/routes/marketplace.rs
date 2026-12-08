@@ -11,7 +11,6 @@ pub(crate) use catalog::get_marketplace_auth_info;
 #[cfg(test)]
 pub(super) use catalog::{
     build_single_package_update_response, get_marketplace_apps_blocking, package_progress_payload,
-    PackageProgressQuery,
 };
 pub(super) use catalog::{
     check_package_updates, check_single_package_update, get_marketplace_apps, package_progress,
@@ -29,12 +28,11 @@ pub(crate) use handlers::{reinstall_package, PackageActionQuery};
 
 #[cfg(test)]
 pub(super) use lifecycle::{
-    allocate_or_resolve_app_port, allocate_or_resolve_app_port_for_job,
     allocate_or_resolve_app_port_with, emit_package_progress, finish_package_lifecycle,
     finish_package_lifecycle_with_recovery, is_lock_file_present,
-    pre_stop_units_for_package_update_with, reserve_api_lifecycle_ports,
-    resolve_package_lifecycle_port_with, run_package_lifecycle_dispatch_gate_with,
-    system_update_lifecycle_block_with, verified_prior_state_recovery,
+    pre_stop_units_for_package_update_with, resolve_package_lifecycle_port_with,
+    run_package_lifecycle_dispatch_gate_with, system_update_lifecycle_block_with,
+    verified_prior_state_recovery,
 };
 pub(crate) use lifecycle::{append_package_job_output, PackageLifecycleFailure};
 pub(super) use lifecycle::{load_authoritative_app_ingress_config, system_update_lifecycle_block};
@@ -56,8 +54,7 @@ pub(super) use rollback::{
 };
 #[cfg(test)]
 pub(crate) use rollback::{
-    handle_post_certification_finalization_failure_with, quiesce_and_restore_candidate_receipts,
-    quiesce_and_restore_candidate_receipts_and_runtime,
+    quiesce_and_restore_candidate_receipts, quiesce_and_restore_candidate_receipts_and_runtime,
     quiesce_and_restore_candidate_receipts_and_runtime_with,
     quiesce_and_restore_candidate_receipts_with,
 };

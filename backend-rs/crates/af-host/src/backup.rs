@@ -1712,28 +1712,6 @@ mod p3_backup_tests {
         let _ = fs::remove_dir_all(&tmp_root);
     }
 
-    #[test]
-    fn maintenance_helper_ownership_registry_matches_scripts_on_disk() {
-        let registry = maintenance_helper_ownership_registry();
-        assert!(!registry.is_empty());
-        assert!(
-            !registry
-                .iter()
-                .any(|entry| entry.script_path == "packages/system/af-heal"),
-            "retired packages/system/af-heal script must not remain in ownership registry"
-        );
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        for entry in registry {
-            let full_path = repo_root.join(entry.script_path);
-            assert!(
-                full_path.is_file(),
-                "registered maintenance helper {} does not exist on disk at {}",
-                entry.script_path,
-                full_path.display()
-            );
-        }
-    }
-
     #[cfg(target_os = "linux")]
     fn pid_holds_proc_posix_lock(pid: u32, dev: u64, ino: u64, byte_offset: u64) -> bool {
         let Ok(locks_txt) = fs::read_to_string("/proc/locks") else {

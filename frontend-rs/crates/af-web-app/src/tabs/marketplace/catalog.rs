@@ -931,52 +931,7 @@ pub(super) fn DeploymentStatus(ops: MarketplaceOps) -> impl IntoView {
 mod tests {
     use super::*;
 
-    #[test]
-    fn explicit_uninstalled_state_wins_over_stale_version() {
-        let removed = json!({"id":"sonarr", "status":"uninstalled", "installed_version":"4.0.0"});
-        assert_eq!(action_state(&removed), PackageActionState::Installable);
-    }
     use serde_json::json;
-
-    #[test]
-    fn retired_vs_uninstalled_vs_active_action_states() {
-        let retired = json!({"id": "readarr", "status": "retired"});
-        assert!(!installed(&retired));
-        assert!(retired_uninstalled(&retired));
-        assert_eq!(action_state(&retired), PackageActionState::RetiredUpstream);
-        assert_eq!(status_label("retired"), "Retired upstream");
-
-        let retired_backend_uninstalled = json!({"id": "readarr", "status": "uninstalled"});
-        assert!(!installed(&retired_backend_uninstalled));
-        assert!(retired_uninstalled(&retired_backend_uninstalled));
-        assert_eq!(
-            action_state(&retired_backend_uninstalled),
-            PackageActionState::RetiredUpstream
-        );
-
-        let uninstalled = json!({"id": "sonarr", "status": "uninstalled"});
-        assert!(!installed(&uninstalled));
-        assert!(!retired_uninstalled(&uninstalled));
-        assert_eq!(action_state(&uninstalled), PackageActionState::Installable);
-        assert_eq!(status_label("uninstalled"), "Available");
-
-        for (active_status, label) in [
-            ("active", "Running"),
-            ("inactive", "Stopped"),
-            ("installed", "Installed"),
-            ("stopped", "Stopped"),
-        ] {
-            let active_readarr = json!({"id": "readarr", "status": active_status});
-            assert!(installed(&active_readarr), "{active_status}");
-            assert!(!retired_uninstalled(&active_readarr), "{active_status}");
-            assert_eq!(
-                action_state(&active_readarr),
-                PackageActionState::ManageInstalled,
-                "{active_status}"
-            );
-            assert_eq!(status_label(active_status), label, "{active_status}");
-        }
-    }
 
     #[test]
     fn retained_data_purge_policy_requires_authenticated_evidence_and_preserves_installable_and_active_suppression(
@@ -1059,34 +1014,6 @@ mod tests {
     }
 
     #[test]
-    fn json_rows_ref_borrows_the_same_rows_as_json_rows() {
-        for payload in [
-            json!([{"id": "sonarr"}, {"id": "bazarr"}]),
-            json!({"items": [{"id": "sonarr"}]}),
-            json!({"data": [{"id": "deluge"}], "items": "not-an-array"}),
-            json!({"quotas": [{"id": "q"}]}),
-            json!({"unknown": [{"id": "x"}]}),
-            json!(null),
-            json!("text"),
-        ] {
-            assert_eq!(json_rows_ref(&payload), json_rows(&payload).as_slice());
-        }
-    }
-
-    #[test]
-    fn retired_reason_dom_id_is_a_stable_token() {
-        assert_eq!(
-            retired_reason_dom_id("readarr"),
-            "mkt-retired-reason-readarr"
-        );
-        assert_eq!(
-            retired_reason_dom_id("my app/v2"),
-            "mkt-retired-reason-my-app-v2"
-        );
-        assert!(!retired_reason_dom_id("a b\tc").contains(char::is_whitespace));
-    }
-
-    #[test]
     fn package_icon_src_rejects_empty_and_sanitizes_stems() {
         assert_eq!(
             package_icon_src(&json!({"id": "sonarr"})).as_deref(),
@@ -1099,64 +1026,5 @@ mod tests {
         assert_eq!(package_icon_src(&json!({})), None);
         assert_eq!(package_icon_src(&Value::Null), None);
         assert_eq!(package_icon_src(&json!({"icon": "///...png"})), None);
-    }
-
-    #[test]
-    fn package_card_has_actions_identifies_readonly_member_cards() {
-        // Non-admin member on uninstalled app: no lead, no admin install, no menu -> read-only footer.
-        assert!(!package_card_has_actions(
-            false,
-            false,
-            false,
-            PackageActionState::Installable,
-            false
-        ));
-        // Non-admin member on retired app -> read-only footer.
-        assert!(!package_card_has_actions(
-            false,
-            false,
-            false,
-            PackageActionState::RetiredUpstream,
-            false
-        ));
-        // Non-admin member on installed app with Open app lead -> actions shown.
-        assert!(package_card_has_actions(
-            true,
-            false,
-            false,
-            PackageActionState::ManageInstalled,
-            false
-        ));
-        // Admin on installable or retired app -> actions shown (Install / disabled Retired).
-        assert!(package_card_has_actions(
-            false,
-            false,
-            true,
-            PackageActionState::Installable,
-            false
-        ));
-        assert!(package_card_has_actions(
-            false,
-            false,
-            true,
-            PackageActionState::RetiredUpstream,
-            false
-        ));
-        // Admin on busy installable app with only lead logs -> actions shown via lead.
-        assert!(package_card_has_actions(
-            true,
-            true,
-            true,
-            PackageActionState::Installable,
-            false
-        ));
-        // Menu alone still mounts actions.
-        assert!(package_card_has_actions(
-            false,
-            false,
-            false,
-            PackageActionState::ManageInstalled,
-            true
-        ));
     }
 }

@@ -96,60 +96,6 @@ pub(super) fn validate_conflict_destination(
     validate_distinct_non_nested_paths(from_path, to_path, action_verb)
 }
 
-#[cfg(test)]
-pub(super) fn copy_single_file_new_with_quota(
-    conn: &rusqlite::Connection,
-    bfs: &BrowserFs,
-    source_path: &str,
-    destination_path: &str,
-    expected_bytes: u64,
-    user_id: i64,
-    accounting_complete: &mut bool,
-) -> Result<(), McBrowserError> {
-    load_active_quota_conn(conn, user_id, expected_bytes)?;
-    if expected_bytes > 0 {
-        reserve_user_quota_atomic(conn, user_id, expected_bytes)?;
-    }
-
-    match bfs.copy(source_path, destination_path) {
-        Ok(actual_bytes) => {
-            if actual_bytes > expected_bytes {
-                let extra_bytes = actual_bytes - expected_bytes;
-                if let Err(quota_err) = reserve_user_quota_atomic(conn, user_id, extra_bytes) {
-                    bfs.remove_with_size(destination_path).map_err(|_| {
-                        McBrowserError::AccountingPending(
-                            "Copy cleanup requires reconciliation".to_string(),
-                        )
-                    })?;
-                    if expected_bytes > 0 {
-                        release_user_quota_conn(conn, user_id, expected_bytes).map_err(|_| {
-                            McBrowserError::AccountingPending(
-                                "Copy quota cleanup requires reconciliation".to_string(),
-                            )
-                        })?;
-                    }
-                    return Err(quota_err);
-                }
-            } else if expected_bytes > actual_bytes {
-                let excess_bytes = expected_bytes - actual_bytes;
-                *accounting_complete &=
-                    release_user_quota_conn(conn, user_id, excess_bytes).is_ok();
-            }
-            Ok(())
-        }
-        Err(copy_err) => {
-            if expected_bytes > 0 {
-                release_user_quota_conn(conn, user_id, expected_bytes).map_err(|_| {
-                    McBrowserError::AccountingPending(
-                        "Copy quota cleanup requires reconciliation".to_string(),
-                    )
-                })?;
-            }
-            Err(map_fs_io_error(copy_err, "Failed to copy entry"))
-        }
-    }
-}
-
 pub(super) const MAX_COPY_DIRECTORY_DEPTH: usize = 64;
 
 pub(super) enum PlannedCopyDescendant {
@@ -1291,67 +1237,6 @@ pub(super) fn execute_copy_core_with_accounting_conn(
             }
         }
     }
-}
-
-#[cfg(test)]
-pub fn execute_copy_conn(
-    conn: &rusqlite::Connection,
-    bfs: &BrowserFs,
-    from_path: &str,
-    to_path: &str,
-    user_id: i64,
-) -> Result<(), McBrowserError> {
-    let _ = execute_copy_with_policy_conn(
-        conn,
-        bfs,
-        from_path,
-        to_path,
-        OperationConflictPolicy::Error,
-        user_id,
-    )?;
-    Ok(())
-}
-
-#[cfg(test)]
-pub fn execute_copy_with_policy_conn(
-    conn: &rusqlite::Connection,
-    bfs: &BrowserFs,
-    from_path: &str,
-    to_path: &str,
-    conflict_policy: OperationConflictPolicy,
-    user_id: i64,
-) -> Result<String, McBrowserError> {
-    execute_copy_with_accounting_conn(
-        conn,
-        bfs,
-        from_path,
-        to_path,
-        conflict_policy,
-        user_id,
-        &mut true,
-    )
-}
-
-#[cfg(test)]
-pub(super) fn execute_copy_with_accounting_conn(
-    conn: &rusqlite::Connection,
-    bfs: &BrowserFs,
-    from_path: &str,
-    to_path: &str,
-    conflict_policy: OperationConflictPolicy,
-    user_id: i64,
-    accounting_complete: &mut bool,
-) -> Result<String, McBrowserError> {
-    execute_copy_core_with_accounting_conn(
-        conn,
-        bfs,
-        from_path,
-        to_path,
-        conflict_policy,
-        user_id,
-        accounting_complete,
-        None,
-    )
 }
 
 #[cfg(test)]

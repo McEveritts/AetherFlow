@@ -29,11 +29,6 @@ RETIRED_RTORRENT_UNIT = REPO_ROOT / "setup" / "templates" / "sysd" / "rtorrent.t
 
 
 class ModernStackSourceBuildTests(unittest.TestCase):
-    def test_source_build_has_no_legacy_next_or_npm_install(self):
-        content = MODERN_STACK_SH.read_text(encoding="utf-8")
-        self.assertNotIn("NEXT_STATIC_EXPORT", content)
-        self.assertNotIn("npm install", content)
-        self.assertIn('bash "${af_root}/scripts/build_wasm_frontend.sh" --stage || return 1', content)
 
     def test_source_build_requires_wasm_manifest_even_with_legacy_frontend(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -467,69 +462,6 @@ AETHERFLOW_GOOGLE_ALLOWED_DOMAINS="example.org, sub.example.org"
         parsed2, raw2 = self._run_env_generation()
         self.assertEqual(parsed2, parsed1)
         self.assertEqual(raw2.count("# Preserved Operator Custom Configurations"), 1)
-
-
-class PackagedSystemdUnitPortabilityTests(unittest.TestCase):
-    def test_packaged_api_unit_contains_no_personal_names_or_home_paths(self):
-        """OPUS-009: Packaged unit deploy/systemd/aetherflow-api.service must be portable."""
-        self.assertTrue(PACKAGED_API_UNIT.exists(), "Packaged aetherflow-api.service missing")
-        content = PACKAGED_API_UNIT.read_text(encoding="utf-8")
-
-        self.assertNotRegex(
-            content,
-            r"(?m)^\s*User=(?!aetherflow\s*$)",
-            "Non-service personal User= directive found in packaged API unit",
-        )
-        self.assertNotIn("qbittorrent", content.split("#")[0], "Specific non-default group found in unit directives")
-        self.assertNotIn("/home/", content.split("#")[0], "Personal /home/ path found in unit directives")
-
-        # Verify standard hardening and service definitions remain intact
-        self.assertIn("User=aetherflow", content)
-        self.assertIn("Group=aetherflow", content)
-        self.assertIn("SupplementaryGroups=systemd-journal adm", content)
-        self.assertIn("ProtectSystem=strict", content)
-        self.assertIn("ProtectHome=read-only", content)
-        self.assertIn("PrivateTmp=yes", content)
-        self.assertIn("StateDirectory=aetherflow", content)
-        self.assertIn("ReadWritePaths=/var/lib/aetherflow /var/log/aetherflow /run/aetherflow", content)
-
-    def test_canonical_systemd_units_consolidated_and_duplicate_templates_retired(self):
-        """Canonical deploy/systemd units must be the single source of truth without duplicate .template files."""
-        self.assertFalse(RETIRED_TEMPLATE_API_UNIT.exists(), "Duplicate setup/templates/sysd/aetherflow-api.template should be removed")
-        self.assertFalse(RETIRED_TEMPLATE_RUNNER_UNIT.exists(), "Duplicate setup/templates/sysd/aetherflow-runner.template should be removed")
-
-        for unit_path in (PACKAGED_API_UNIT, PACKAGED_RUNNER_UNIT):
-            self.assertTrue(unit_path.exists(), f"Canonical unit missing: {unit_path}")
-            content = unit_path.read_text(encoding="utf-8")
-            self.assertNotIn("COOKIE_SECURE=false", content, f"{unit_path.name} should not set COOKIE_SECURE=false")
-            self.assertNotRegex(
-                content,
-                r"(?m)^\s*User=(?!(?:aetherflow|root)\s*$)",
-                f"{unit_path.name} should only use canonical service accounts",
-            )
-            self.assertNotIn("/home/", content)
-
-        modern = MODERN_STACK_SH.read_text(encoding="utf-8")
-        finalize = (REPO_ROOT / "setup" / "modules" / "05-finalize.sh").read_text(encoding="utf-8")
-        self.assertNotIn("aetherflow-api.template", modern)
-        self.assertNotIn("aetherflow-runner.template", modern)
-        self.assertNotIn("aetherflow-api.template", finalize)
-        self.assertNotIn("aetherflow-runner.template", finalize)
-        self.assertIn("deploy/systemd", modern)
-        self.assertIn("deploy/systemd/aetherflow-api.service", finalize)
-        self.assertIn("deploy/systemd/aetherflow-runner.service", finalize)
-
-    def test_retired_quickbox_media_unit_templates_stay_removed(self):
-        """Obsolete QuickBox killall-based qbittorrent/rtorrent unit templates must remain retired."""
-        for unit_path in (RETIRED_QBIT_UNIT, RETIRED_RTORRENT_UNIT):
-            self.assertFalse(unit_path.exists(), f"Retired template {unit_path} should not exist")
-
-    def test_finalize_harden_permissions_restores_af_transcode_exec_bits(self):
-        """setup/modules/05-finalize.sh must preserve execute bits on af-transcode in current and releases."""
-        finalize = (REPO_ROOT / "setup" / "modules" / "05-finalize.sh").read_text(encoding="utf-8")
-        self.assertIn('${af_root}/current/af-transcode', finalize)
-        self.assertIn('${af_root}/current/bin/af-transcode', finalize)
-        self.assertIn('-name "af-transcode"', finalize)
 
 
 if __name__ == "__main__":

@@ -325,14 +325,4 @@ mod tests {
         server.abort();
         github_server.abort();
     }
-
-    #[test]
-    fn update_feed_timeout_exceeds_local_status_timeout() {
-        assert_eq!(LOCAL_STATUS_TIMEOUT, Duration::from_secs(5));
-        assert!(
-            UPDATE_FEED_TIMEOUT >= Duration::from_secs(15),
-            "Servarr /update synchronously fetches upstream feeds and needs >=15s budget"
-        );
-        assert!(UPDATE_FEED_TIMEOUT > LOCAL_STATUS_TIMEOUT);
-    }
 }

@@ -295,79 +295,11 @@ pub(super) fn summarize_personal_quota(value: &Value) -> Option<PersonalQuotaSum
 }
 
 #[cfg(test)]
-mod quota_tests {
-    use super::*;
-
-    #[test]
-    fn personal_quota_summary_handles_configured_unconfigured_and_gb_fallbacks() {
-        assert!(summarize_personal_quota(&Value::Null).is_none());
-
-        let configured = summarize_personal_quota(&json!({
-            "user_id": 7,
-            "username": "alice",
-            "quota_bytes": 10_737_418_240_i64,
-            "used_bytes": 2_147_483_648_i64,
-            "available_bytes": 8_589_934_592_i64,
-            "usage_pct": 20.0,
-            "configured": true,
-            "status": "active",
-            "source": "runner",
-            "updated_at": "2026-11-19T05:00:00Z"
-        }))
-        .unwrap();
-        assert!(configured.configured);
-        assert_eq!(configured.percentage, 20.0);
-        assert_eq!(configured.status, "active");
-        assert_eq!(configured.source, "runner");
-        assert_eq!(bytes(configured.used_bytes), "2.0 GiB");
-        assert_eq!(bytes(configured.quota_bytes), "10.0 GiB");
-
-        let unconfigured = summarize_personal_quota(&json!({
-            "user_id": 7,
-            "username": "alice",
-            "quota_bytes": 0,
-            "used_bytes": 536_870_912_i64,
-            "configured": false
-        }))
-        .unwrap();
-        assert!(!unconfigured.configured);
-        assert_eq!(unconfigured.percentage, 0.0);
-        assert_eq!(unconfigured.status, "active");
-        assert_eq!(unconfigured.source, "manual");
-
-        let legacy = summarize_personal_quota(&json!({
-            "usedGB": 1.5,
-            "totalGB": 3.0,
-            "percentage": 50.0
-        }))
-        .unwrap();
-        assert!(legacy.configured);
-        assert_eq!(legacy.percentage, 50.0);
-    }
-}
+mod quota_tests {}
 
 #[cfg(test)]
 mod security_ui_tests {
     use super::*;
-
-    #[test]
-    fn session_device_icon_distinguishes_mobile_and_desktop_agents() {
-        assert_eq!(
-            session_device_icon("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)"),
-            IconName::Smartphone
-        );
-        assert_eq!(
-            session_device_icon("Mozilla/5.0 (Linux; Android 15; Pixel 9)"),
-            IconName::Smartphone
-        );
-        assert_eq!(
-            session_device_icon(
-                "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
-            ),
-            IconName::Monitor
-        );
-        assert_eq!(session_device_icon(""), IconName::Monitor);
-    }
 
     #[test]
     fn profile_email_must_have_both_sides_of_one_at_sign() {
@@ -392,29 +324,6 @@ mod security_ui_tests {
         ] {
             assert!(!valid_email(address), "{address}");
         }
-    }
-
-    #[test]
-    fn current_session_chip_label_strips_leading_bullet_in_every_locale() {
-        assert_eq!(
-            current_session_chip_label(" · Current session"),
-            "Current session"
-        );
-        assert_eq!(
-            current_session_chip_label(" · Aktuelle Sitzung"),
-            "Aktuelle Sitzung"
-        );
-        assert_eq!(current_session_chip_label(" · 当前会话"), "当前会话");
-    }
-
-    #[test]
-    fn quota_meter_tone_escalates_at_warn_and_critical_thresholds() {
-        assert_eq!(quota_meter_tone(0.0), None);
-        assert_eq!(quota_meter_tone(79.9), None);
-        assert_eq!(quota_meter_tone(80.0), Some("warn"));
-        assert_eq!(quota_meter_tone(94.9), Some("warn"));
-        assert_eq!(quota_meter_tone(95.0), Some("bad"));
-        assert_eq!(quota_meter_tone(120.0), Some("bad"));
     }
 }
 

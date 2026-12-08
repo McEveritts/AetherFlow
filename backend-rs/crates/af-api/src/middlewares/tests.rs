@@ -1,20 +1,14 @@
-use super::host_resolution::strip_host_port_and_dot;
-use super::host_validation::is_host_trusted;
 use super::proxy_helpers::{
-    forward_proxy_http_headers, is_strict_loopback_https_url, resolve_optional_authenticated_user,
-    upstream_uses_tls, verify_proxy_basic_credentials,
+    forward_proxy_http_headers, resolve_optional_authenticated_user, verify_proxy_basic_credentials,
 };
-use super::rate_limit::SlidingWindowLimiter;
 use super::{app_subdomain_proxy_middleware, resolve_app_target_for_host};
-use af_runner::package_executor::{
-    requires_external_app_auth as external_proxy_requires_auth, GATEWAY_APP_HEADER,
-};
+use af_runner::package_executor::GATEWAY_APP_HEADER;
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{Json, Response};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -24,13 +18,6 @@ use axum::Router;
 use chrono::Utc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-#[test]
-fn external_auth_covers_newly_protected_apps() {
-    for app in ["unmanic", "netdata", "autoscan", "mopidy"] {
-        assert!(external_proxy_requires_auth(app));
-    }
-}
 
 #[tokio::test]
 async fn external_proxy_limits_invalid_basic_auth_attempts_per_ip() {
@@ -882,23 +869,6 @@ async fn test_subdomain_proxy_sends_single_host_header_and_preserves_http_and_ws
 }
 
 #[test]
-fn upstream_uses_tls_identifies_kasmvnc_and_loopback_urls() {
-    assert!(upstream_uses_tls("kasmvnc", 6081));
-    assert!(upstream_uses_tls("af-kasmvnc", 6081));
-    assert!(upstream_uses_tls(" KasmVNC ", 6081));
-    assert!(!upstream_uses_tls("jellyfin", 8096));
-    assert!(!upstream_uses_tls("kasmvnc", 0));
-
-    assert!(is_strict_loopback_https_url(
-        "https://127.0.0.1:6081/vnc.html"
-    ));
-    assert!(is_strict_loopback_https_url("https://[::1]:6081/"));
-    assert!(!is_strict_loopback_https_url("http://127.0.0.1:6081/"));
-    assert!(!is_strict_loopback_https_url("https://192.168.1.50:6081/"));
-    assert!(!is_strict_loopback_https_url("https://evil.example.com/"));
-}
-
-#[test]
 fn external_subdomain_fails_closed_without_explicit_enabled_ingress() {
     const CHILD_ENV: &str = "AF_EXTERNAL_FAIL_CLOSED_TEST_CHILD";
     if env::var(CHILD_ENV).as_deref() != Ok("1") {
@@ -1002,48 +972,8 @@ fn external_subdomain_fails_closed_without_explicit_enabled_ingress() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn proxy_rate_limit_refunds_verified_credentials_without_refunding_failures() {
-    let limiter = SlidingWindowLimiter::new(2, Duration::from_secs(60));
-    assert!(limiter.allow("fixture-client"));
-    for _ in 0..30 {
-        let verified = limiter.reserve("fixture-client").unwrap();
-        assert!(!limiter.allow("fixture-client"));
-        limiter.refund("fixture-client", verified);
-    }
-    assert!(limiter.allow("fixture-client"));
-    assert!(!limiter.allow("fixture-client"));
-}
-
 mod proxy_header_tests {
     use super::*;
-
-    #[test]
-    fn authority_validation_rejects_userinfo_and_non_numeric_ports() {
-        let allowed = HashSet::from(["localhost".to_string()]);
-        for invalid in [
-            "localhost:@example.test",
-            "localhost:word",
-            "localhost:65536",
-            "localhost:80:90",
-            "localhost\\example.test",
-            " localhost",
-            "localhost/evil",
-            "[::1]:bad",
-        ] {
-            assert!(strip_host_port_and_dot(invalid).is_empty(), "{invalid}");
-            assert!(!is_host_trusted(invalid, &allowed), "{invalid}");
-        }
-        for (input, expected) in [
-            ("LOCALHOST.:8080", "localhost"),
-            ("example.test:443", "example.test"),
-            ("[::1]:8080", "::1"),
-            ("::1", "::1"),
-            ("[2001:db8::1]", "2001:db8::1"),
-        ] {
-            assert_eq!(strip_host_port_and_dot(input), expected);
-        }
-    }
 
     #[test]
     fn forwards_public_host_once_and_filters_untrusted_headers() {

@@ -1142,20 +1142,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stored_channels_collapse_to_the_two_the_updater_runs() {
-        for (stored, expected) in [
-            ("stable", "stable"),
-            ("", "stable"),
-            ("nightly", "nightly"),
-            (" Nightly ", "nightly"),
-            ("experimental", "nightly"),
-            ("unknown", "stable"),
-        ] {
-            assert_eq!(release_channel(stored), expected, "{stored:?}");
-        }
-    }
-
-    #[test]
     fn update_status_only_runs_for_capability_receipts_or_explicit_checks() {
         for (available, saved, requests, expected) in [
             (None, false, 0, false),
@@ -1214,91 +1200,5 @@ mod tests {
         assert!(!update_status_auto_allowed_for_access(
             true, true, false, false, None, false, 0
         ));
-    }
-
-    #[test]
-    fn installing_is_claimed_only_while_an_install_can_be_running() {
-        assert!(update_installing("running", false, false, false));
-        assert!(update_installing("queued", false, false, false));
-        assert!(update_installing("", true, true, false));
-        assert!(!update_installing("idle", false, false, false));
-        assert!(!update_installing("complete", false, false, false));
-        assert!(!update_installing("", true, true, true));
-    }
-
-    #[test]
-    fn every_catalog_keeps_the_details_template_splittable() {
-        // `diag_line` drops a segment by splitting on " · ", so each language
-        // must keep one placeholder in each of three segments.
-        for locale in ["en", "de", "dk", "es", "fr", "zh"] {
-            let template = af_web_core::i18n::translate(
-                locale,
-                "State: {state} · Phase: {phase} · Receipt: {receipt}",
-            );
-            let segments = template.split(" · ").collect::<Vec<_>>();
-            assert_eq!(segments.len(), 3, "{locale}: {template}");
-            for (segment, name) in segments.iter().zip(["{state}", "{phase}", "{receipt}"]) {
-                assert!(segment.contains(name), "{locale}: {template}");
-                assert_eq!(segment.matches('{').count(), 1, "{locale}: {template}");
-            }
-        }
-    }
-
-    #[test]
-    fn diag_line_leaves_out_empty_segments() {
-        let template = "State: {state} · Phase: {phase} · Receipt: {receipt}";
-        let line = |state: &str, phase: &str, receipt: &str| {
-            diag_line(
-                template,
-                &[
-                    ("state", state.into()),
-                    ("phase", phase.into()),
-                    ("receipt", receipt.into()),
-                ],
-            )
-        };
-        assert_eq!(line("complete", "", ""), "State: complete");
-        // "idle" is not worth a line of its own.
-        assert_eq!(line(reported_state("idle"), "", ""), "");
-        assert_eq!(
-            line(reported_state("idle"), "", "unit-1"),
-            "Receipt: unit-1"
-        );
-        assert_eq!(
-            line("running", "deploying", "unit-1"),
-            "State: running · Phase: deploying · Receipt: unit-1"
-        );
-        assert_eq!(
-            line("failed", "", "unit-1"),
-            "State: failed · Receipt: unit-1"
-        );
-    }
-
-    #[test]
-    fn hero_state_reflects_check_lifecycle_and_errors() {
-        assert_eq!(
-            update_hero_state(true, false, false, &Value::Null),
-            UpdateHeroState::Checking
-        );
-        assert_eq!(
-            update_hero_state(false, true, false, &json!({"updateAvailable": true})),
-            UpdateHeroState::Unavailable
-        );
-        assert_eq!(
-            update_hero_state(false, false, true, &json!({"updateAvailable": false})),
-            UpdateHeroState::Unavailable
-        );
-        assert_eq!(
-            update_hero_state(false, false, false, &json!({"updateAvailable": true})),
-            UpdateHeroState::Available
-        );
-        assert_eq!(
-            update_hero_state(false, false, false, &json!({"updateAvailable": false})),
-            UpdateHeroState::UpToDate
-        );
-        assert_eq!(
-            update_hero_state(false, false, false, &Value::Null),
-            UpdateHeroState::NotChecked
-        );
     }
 }

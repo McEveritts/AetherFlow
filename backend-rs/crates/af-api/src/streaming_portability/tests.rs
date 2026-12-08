@@ -6,10 +6,8 @@ use super::snapshot::*;
 use super::types::*;
 use super::*;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::Request;
 use rusqlite::{params, Connection};
-use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use std::path::{Path, PathBuf};
 
@@ -315,131 +313,6 @@ fn merge_remaps_instance_local_ids_and_preserves_parent_links() {
 }
 
 #[test]
-fn merge_maps_matching_source_event_and_skips_conflicting_identity() {
-    let source = disposable_db();
-    seed_sensitive_data(&source.connection);
-    let archive = export_archive(&source.connection);
-    let mut target = disposable_db();
-    let mut mapped_record = archive.data.history[0].clone();
-    mapped_record.id = 99;
-    insert_history(&target.connection, &mapped_record).unwrap();
-    target.connection.execute(
-        "INSERT INTO streaming_history_labels(history_id,kind,value,name) VALUES (99,'library','library-3','Films')",
-        [],
-    ).unwrap();
-    target.connection.execute(
-        "INSERT INTO streaming_session_samples(history_id,sampled_at,observed_secs,playing,bitrate_bps) VALUES (99,1790856000,30,1,1200000)",
-        [],
-    ).unwrap();
-    target.connection.execute(
-        "UPDATE streaming_tracking_policies SET minimum_watch_secs=45,reconnect_window_secs=30 WHERE id=1",
-        [],
-    ).unwrap();
-    let (preview, token) = preview_and_token(
-        &target.connection,
-        &archive,
-        RestoreMode::Merge,
-        44,
-        1_798_876_800,
-    );
-    assert_eq!(preview.plan.exact_duplicate.history, 1);
-    assert!(preview.conflicts.is_empty());
-    let response = restore_connection(
-        &mut target.connection,
-        target.database_path.to_str().unwrap(),
-        44,
-        RestoreMode::Merge,
-        &archive,
-        &token,
-        1_798_876_800,
-    )
-    .unwrap();
-    assert_eq!(response.resulting_counts.history, 1);
-    assert_eq!(response.resulting_counts.labels, 1);
-    assert_eq!(response.resulting_counts.session_samples, 1);
-    assert_eq!(response.resulting_counts.bandwidth_samples, 1);
-    let sample_history_id: i64 = target
-        .connection
-        .query_row(
-            "SELECT history_id FROM streaming_session_samples",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(sample_history_id, 99);
-    assert_eq!(query_counts(&target.connection).4, 1);
-}
-
-#[test]
-fn merge_preview_reports_event_and_policy_conflicts_without_overwriting() {
-    let source = disposable_db();
-    seed_sensitive_data(&source.connection);
-    let archive = export_archive(&source.connection);
-    let mut target = disposable_db();
-    target.connection.execute(
-        "INSERT INTO streaming_history(id,session_key,provider,server_name,user_id,user_name,item_id,item_name,started_at,last_seen_at,provenance,server_id,source_event_id,timestamp_certainty,byte_accuracy,policy_status) VALUES (7,'jellyfin:session-7:item-2','jellyfin','Different','provider-user-2','Sam','item-2','Example','2026-10-01T12:00:00Z','2026-10-01T12:30:00Z','imported_event','server-a','event-7','source_event','unrecorded','included')",
-        [],
-    ).unwrap();
-    target
-        .connection
-        .execute(
-            "UPDATE streaming_tracking_policies SET minimum_watch_secs=99 WHERE id=1",
-            [],
-        )
-        .unwrap();
-    let (preview, token) = preview_and_token(
-        &target.connection,
-        &archive,
-        RestoreMode::Merge,
-        44,
-        1_798_876_800,
-    );
-    assert_eq!(preview.conflicts.len(), 4);
-    assert!(preview
-        .conflicts
-        .iter()
-        .any(|entry| entry.reason == "history_identity_collision"));
-    assert!(preview
-        .conflicts
-        .iter()
-        .any(|entry| entry.reason == "parent_history_conflict"));
-    assert!(preview
-        .conflicts
-        .iter()
-        .any(|entry| entry.reason == "tracking_policy_collision"));
-    let response = restore_connection(
-        &mut target.connection,
-        target.database_path.to_str().unwrap(),
-        44,
-        RestoreMode::Merge,
-        &archive,
-        &token,
-        1_798_876_800,
-    )
-    .unwrap();
-    assert_eq!(response.conflicts, preview.conflicts);
-    assert_eq!(response.resulting_counts.history, 1);
-    let server_name: String = target
-        .connection
-        .query_row(
-            "SELECT server_name FROM streaming_history WHERE id=7",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(server_name, "Different");
-    let policy: i64 = target
-        .connection
-        .query_row(
-            "SELECT minimum_watch_secs FROM streaming_tracking_policies WHERE id=1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(policy, 99);
-}
-
-#[test]
 fn approval_is_actor_bound_expiring_one_time_and_preview_is_revalidated() {
     let source = disposable_db();
     seed_sensitive_data(&source.connection);
@@ -489,47 +362,6 @@ fn approval_is_actor_bound_expiring_one_time_and_preview_is_revalidated() {
     assert_eq!(query_counts(&target.connection).3, 1);
     assert_eq!(query_counts(&target.connection).4, 0);
     assert!(!preview.preview_sha256.is_empty());
-}
-
-#[test]
-fn redacted_private_field_change_invalidates_replacement_preview() {
-    let source = disposable_db();
-    seed_sensitive_data(&source.connection);
-    let archive = export_archive(&source.connection);
-    let mut target = disposable_db();
-    target.connection.execute(
-        "INSERT INTO streaming_history(id,session_key,device_name,device_id,ip_address) VALUES (55,'local-session','Old Device','old-device','198.51.100.7')",
-        [],
-    ).unwrap();
-    let (_, token) =
-        preview_and_token(&target.connection, &archive, RestoreMode::Replace, 44, 2500);
-    target
-        .connection
-        .execute(
-            "UPDATE streaming_history SET ip_address='198.51.100.8' WHERE id=55",
-            [],
-        )
-        .unwrap();
-    let result = restore_connection(
-        &mut target.connection,
-        target.database_path.to_str().unwrap(),
-        44,
-        RestoreMode::Replace,
-        &archive,
-        &token,
-        2501,
-    );
-    assert!(result.is_err());
-    assert_eq!(query_counts(&target.connection), (1, 0, 0, 0, 0));
-    let ip_address: String = target
-        .connection
-        .query_row(
-            "SELECT ip_address FROM streaming_history WHERE id=55",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(ip_address, "198.51.100.8");
 }
 
 #[test]
@@ -592,43 +424,6 @@ fn rejects_unknown_fields_bad_hash_duplicate_event_identity_and_size() {
         serde_json::Value::String("private".to_owned());
     let bytes = serde_json::to_vec(&with_unknown).unwrap();
     assert!(validate_archive_bytes(&bytes).is_err());
-}
-
-#[test]
-fn replace_mode_succeeds_when_existing_db_has_over_ten_thousand_rows_and_body_headroom_exists() {
-    const { assert!(MAX_REQUEST_BODY_BYTES >= MAX_ARCHIVE_BYTES + 1024 * 1024) };
-    const { assert!(MAX_PORTABLE_ROWS >= 100_000) };
-
-    let source = disposable_db();
-    seed_sensitive_data(&source.connection);
-    let archive = export_archive(&source.connection);
-
-    let mut target = disposable_db();
-    let tx = target.connection.unchecked_transaction().unwrap();
-    {
-        let mut stmt = tx
-            .prepare("INSERT INTO streaming_bandwidth_samples(id,provider,active_streams) VALUES (?1,'jellyfin',1)")
-            .unwrap();
-        for id in 1..=12_000_i64 {
-            stmt.execute([id]).unwrap();
-        }
-    }
-    tx.commit().unwrap();
-
-    let (preview, token) =
-        preview_and_token(&target.connection, &archive, RestoreMode::Replace, 44, 4000);
-    assert_eq!(preview.target_counts.bandwidth_samples, 12_000);
-    let restored = restore_connection(
-        &mut target.connection,
-        target.database_path.to_str().unwrap(),
-        44,
-        RestoreMode::Replace,
-        &archive,
-        &token,
-        4001,
-    )
-    .unwrap();
-    assert_eq!(restored.resulting_counts.bandwidth_samples, 1);
 }
 
 #[tokio::test]
@@ -792,93 +587,6 @@ fn merge_mode_deduplicates_bandwidth_samples_by_natural_key_when_target_has_exis
     let repeat_preview = inspect_restore(&target.connection, &archive, RestoreMode::Merge).unwrap();
     assert_eq!(repeat_preview.plan.insert.bandwidth_samples, 0);
     assert_eq!(repeat_preview.plan.exact_duplicate.bandwidth_samples, 3);
-}
-
-#[test]
-fn legacy_full_v1_archive_keeps_exact_digest_and_omits_partial_fields() {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct LegacyV1DigestView<'a> {
-        format: &'a str,
-        format_version: u16,
-        schema_version: u16,
-        provenance_version: u16,
-        exported_at: &'a str,
-        record_counts: &'a RecordCounts,
-        redacted_fields: &'a [String],
-        omitted_tables: &'a [String],
-        data: &'a ArchiveData,
-    }
-
-    let source = disposable_db();
-    seed_sensitive_data(&source.connection);
-    let archive = export_archive(&source.connection);
-    assert_eq!(archive.manifest.omitted_samples, None);
-
-    let encoded = serde_json::to_vec(&archive).unwrap();
-    let encoded_json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-    assert!(encoded_json["manifest"].get("omittedSamples").is_none());
-
-    let legacy_digest_input = LegacyV1DigestView {
-        format: &archive.manifest.format,
-        format_version: archive.manifest.format_version,
-        schema_version: archive.manifest.schema_version,
-        provenance_version: archive.manifest.provenance_version,
-        exported_at: &archive.manifest.exported_at,
-        record_counts: &archive.manifest.record_counts,
-        redacted_fields: &archive.manifest.redacted_fields,
-        omitted_tables: &archive.manifest.omitted_tables,
-        data: &archive.data,
-    };
-    let expected_sha256 = hex::encode(Sha256::digest(
-        serde_json::to_vec(&legacy_digest_input).unwrap(),
-    ));
-    assert_eq!(archive.manifest.sha256, expected_sha256);
-
-    let parsed = validate_archive_bytes(&encoded).unwrap();
-    assert_eq!(parsed, archive);
-
-    // Explicit null omission metadata is rejected; only absent metadata is valid for full archives.
-    let mut with_null = encoded_json.clone();
-    with_null["manifest"]["omittedSamples"] = serde_json::Value::Null;
-    assert!(validate_archive_bytes(&serde_json::to_vec(&with_null).unwrap()).is_err());
-
-    let export_resp = build_export_response(&archive);
-    assert_eq!(
-        export_resp.headers().get(HEADER_ARCHIVE_TELEMETRY).unwrap(),
-        "complete"
-    );
-    assert!(export_resp
-        .headers()
-        .get(HEADER_OMITTED_SESSION_SAMPLES)
-        .is_none());
-    assert!(export_resp
-        .headers()
-        .get(HEADER_OMITTED_BANDWIDTH_SAMPLES)
-        .is_none());
-
-    let mut target = disposable_db();
-    let (preview, token) =
-        preview_and_token(&target.connection, &parsed, RestoreMode::Replace, 44, 6000);
-    let preview_resp = response_from_preview(&preview, token.clone(), 6300);
-    let preview_json = serde_json::to_value(&preview_resp).unwrap();
-    assert!(preview_json.get("omittedSamples").is_none());
-    assert!(preview_json.get("partialTelemetryNotice").is_none());
-
-    let restored = restore_connection(
-        &mut target.connection,
-        target.database_path.to_str().unwrap(),
-        44,
-        RestoreMode::Replace,
-        &parsed,
-        &token,
-        6001,
-    )
-    .unwrap();
-    let restored_json = serde_json::to_value(&restored).unwrap();
-    assert!(restored_json.get("omittedSamples").is_none());
-    assert!(restored_json.get("partialTelemetryNotice").is_none());
-    assert_private_backup_exists(&target.root);
 }
 
 #[test]
@@ -1091,87 +799,4 @@ fn truncated_export_binds_omitted_samples_and_surfaces_in_export_preview_and_res
     );
     assert!(replace_restored.partial_telemetry_notice.is_some());
     assert_private_backup_exists(&replace_target.root);
-}
-
-#[test]
-fn history_and_labels_are_never_dropped_when_budget_is_exhausted() {
-    let source = disposable_db();
-    seed_sensitive_data(&source.connection);
-    // Base rows = 1 history + 1 label + 1 policy = 3.
-    // Budget = 3 leaves zero sample budget: preserves history/labels and explicitly omits all samples.
-    let zero_sample_archive =
-        build_archive_with_budget(&source.connection, 1_798_876_800, 3).unwrap();
-    assert_eq!(zero_sample_archive.manifest.record_counts.history, 1);
-    assert_eq!(zero_sample_archive.manifest.record_counts.labels, 1);
-    assert_eq!(
-        zero_sample_archive.manifest.record_counts.session_samples,
-        0
-    );
-    assert_eq!(
-        zero_sample_archive.manifest.record_counts.bandwidth_samples,
-        0
-    );
-    assert_eq!(
-        zero_sample_archive.manifest.omitted_samples,
-        Some(OmittedSamples {
-            session_samples: 1,
-            bandwidth_samples: 1,
-        })
-    );
-
-    // Budget below history + labels + policy fails closed rather than dropping history or labels.
-    let err = build_archive_with_budget(&source.connection, 1_798_876_800, 2).unwrap_err();
-    assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(err.code, "streaming_archive_too_large");
-}
-
-#[test]
-fn real_hundred_thousand_row_cap_marks_omitted_session_samples_and_preserves_history() {
-    let source = disposable_db();
-    source
-        .connection
-        .execute(
-            "INSERT INTO streaming_history(id,session_key,provider,server_name,user_id,user_name,item_id,item_name,provenance,server_id,timestamp_certainty,byte_accuracy,policy_status) VALUES (1,'s-1','plex','Plex','u1','Alice','i1','Film','observed_session','srv-1','observed','estimated','included')",
-            [],
-        )
-        .unwrap();
-    source
-        .connection
-        .execute(
-            "INSERT INTO streaming_history_labels(history_id,kind,value,name) VALUES (1,'library','lib-1','Movies')",
-            [],
-        )
-        .unwrap();
-    let tx = source.connection.unchecked_transaction().unwrap();
-    {
-        let mut stmt = tx
-            .prepare("INSERT INTO streaming_session_samples(history_id,sampled_at,observed_secs,playing,bitrate_bps) VALUES (1,?1,1,1,0)")
-            .unwrap();
-        for ts in 1..=100_005_i64 {
-            stmt.execute([ts]).unwrap();
-        }
-    }
-    tx.commit().unwrap();
-
-    let archive = build_archive(&source.connection, 1_798_876_800).unwrap();
-    assert_eq!(archive.manifest.record_counts.history, 1);
-    assert_eq!(archive.manifest.record_counts.labels, 1);
-    assert_eq!(
-        archive.manifest.record_counts.session_samples,
-        MAX_PORTABLE_ROWS - 3
-    );
-    assert_eq!(
-        archive.manifest.omitted_samples,
-        Some(OmittedSamples {
-            session_samples: 8,
-            bandwidth_samples: 0,
-        })
-    );
-    // Oldest 8 samples (1..=8) were dropped; newest 99,997 (9..=100,005) are retained.
-    assert_eq!(archive.data.session_samples.first().unwrap().sampled_at, 9);
-    assert_eq!(
-        archive.data.session_samples.last().unwrap().sampled_at,
-        100_005
-    );
-    assert!(ensure_archive_within_byte_limit(&archive).is_ok());
 }

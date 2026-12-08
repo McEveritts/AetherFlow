@@ -374,16 +374,6 @@ impl IncrementalPackageLineDecoder {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn consume_package_output<F>(body_text: &str, mut on_line: F) -> anyhow::Result<()>
-where
-    F: FnMut(String),
-{
-    let mut decoder = IncrementalPackageLineDecoder::default();
-    decoder.push_bytes(body_text.as_bytes(), &mut on_line);
-    decoder.finish(&mut on_line)
-}
-
 pub async fn dispatch_package_action<F>(
     action: &str,
     pkg_id: &str,

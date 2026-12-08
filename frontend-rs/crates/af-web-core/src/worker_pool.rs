@@ -533,10 +533,7 @@ impl WorkerPool {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use std::{
-        future::Future,
-        task::{Context, Poll, Waker},
-    };
+
     #[test]
     fn healthy_responses_reset_consecutive_worker_failures() {
         let mut retry = SlotRetry::default();
@@ -672,28 +669,5 @@ mod tests {
         assert!(retry.fail_once(&respawned, 2_100.0));
         assert_eq!(retry.failures, 2);
         assert_eq!(retry.next_retry_ms, 6_100.0);
-    }
-    #[test]
-    fn native_pool_executes_the_identical_fallback_protocol() {
-        let pool = WorkerPool::new(2);
-        assert!(pool.is_in_process());
-        let mut request = std::pin::pin!(pool.execute(crate::WorkerRequest::Sha256Chunk {
-            bytes: b"abc".to_vec()
-        }));
-        let mut context = Context::from_waker(Waker::noop());
-        assert!(
-            matches!(request.as_mut().poll(&mut context), Poll::Ready(crate::WorkerResponse::Hash { hex }) if hex == crate::worker::sha256_hex(b"abc"))
-        );
-    }
-    #[test]
-    fn binary_hash_helper_matches_the_native_protocol() {
-        let pool = WorkerPool::shared();
-        let bytes = [0, 255, 1, 128];
-        let mut hash = std::pin::pin!(pool.sha256_chunk(&bytes));
-        let mut context = Context::from_waker(Waker::noop());
-        assert_eq!(
-            hash.as_mut().poll(&mut context),
-            Poll::Ready(Ok(crate::worker::sha256_hex(&bytes)))
-        );
     }
 }

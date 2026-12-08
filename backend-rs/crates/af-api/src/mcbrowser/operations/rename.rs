@@ -314,26 +314,6 @@ pub(super) fn authorize_symlink_target_if_internal(
     Ok(())
 }
 
-#[cfg(test)]
-pub fn execute_rename_for_user_with_conn(
-    conn: &rusqlite::Connection,
-    bfs: &BrowserFs,
-    auth_user: &AuthUser,
-    from_path: &str,
-    to_path: &str,
-    conflict_policy: OperationConflictPolicy,
-) -> Result<String, McBrowserError> {
-    execute_rename_for_user_with_accounting_conn(
-        conn,
-        bfs,
-        auth_user,
-        from_path,
-        to_path,
-        conflict_policy,
-        &mut true,
-    )
-}
-
 pub(super) fn execute_rename_for_user_with_accounting_conn(
     conn: &rusqlite::Connection,
     bfs: &BrowserFs,

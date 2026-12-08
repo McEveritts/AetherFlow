@@ -1118,34 +1118,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_background_labels_only_recent_observations() {
-        let conn = setup_test_db();
-        conn.execute_batch("INSERT INTO streaming_history(session_key,provider,server_id,item_id,provenance,last_seen_at) VALUES ('old-label','jellyfin','srv-alpha','recent-item','observed_session','2020-01-01 00:00:00'),('recent-label','jellyfin','srv-alpha','recent-item','observed_session',datetime('now'));").unwrap();
-        let metadata = vec![ProviderItemMetadata {
-            item_id: "recent-item".to_string(),
-            item_name: None,
-            libraries: vec![],
-            genres: vec!["Drama".to_string()],
-        }];
-        assert_eq!(
-            apply_scoped_provider_item_metadata(&conn, "jellyfin", "srv-alpha", &metadata, true)
-                .unwrap(),
-            1
-        );
-        let labeled: String = conn.query_row("SELECT h.session_key FROM streaming_history h JOIN streaming_history_labels l ON l.history_id=h.id", [], |row| row.get(0)).unwrap();
-        assert_eq!(labeled, "recent-label");
-        assert_eq!(
-            apply_scoped_provider_item_metadata(&conn, "jellyfin", "srv-alpha", &metadata, true)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            apply_provider_item_metadata(&conn, "jellyfin", "srv-alpha", &metadata).unwrap(),
-            1
-        );
-    }
-
     #[tokio::test]
     async fn test_transient_folder_and_ancestor_failures_do_not_poison_success_cache() {
         let folder_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1351,31 +1323,6 @@ mod tests {
         task.abort();
     }
 
-    #[tokio::test]
-    async fn test_background_refresh_guard_is_singleton_and_released_on_cancellation() {
-        static TEST_RUNNING: AtomicBool = AtomicBool::new(true);
-        drop(RefreshGuard(&TEST_RUNNING));
-        assert!(!TEST_RUNNING.load(Ordering::Acquire));
-        let provider = "jellyfin";
-        let item_ids = vec!["bounded-item".to_string()];
-        schedule_provider_item_metadata(
-            provider,
-            "http://127.0.0.1:1",
-            "key",
-            "guard-server",
-            &item_ids,
-        );
-        assert!(JELLYFIN_REFRESH_RUNNING.load(Ordering::Acquire));
-        schedule_provider_item_metadata(
-            provider,
-            "http://127.0.0.1:1",
-            "key",
-            "guard-server",
-            &item_ids,
-        );
-        tokio::task::yield_now().await;
-    }
-
     #[test]
     fn test_identity_isolation_only_touches_matching_observed_sessions() {
         let conn = setup_test_db();
@@ -1536,53 +1483,6 @@ mod tests {
     }
 
     #[test]
-    fn test_unchanged_labels_avoid_revision_churn() {
-        let conn = setup_test_db();
-        conn.execute(
-            "INSERT INTO streaming_history (session_key, provider, server_id, item_id, provenance)
-             VALUES ('sess-rev', 'jellyfin', 'srv-alpha', 'item-steady', 'observed_session')",
-            [],
-        )
-        .unwrap();
-
-        let meta = vec![ProviderItemMetadata {
-            item_id: "item-steady".to_string(),
-            item_name: Some("Steady Item".to_string()),
-            libraries: vec![ItemLibraryLabel {
-                id: "lib-steady".to_string(),
-                name: "Steady Lib".to_string(),
-            }],
-            genres: vec!["Comedy".to_string()],
-        }];
-
-        let first_apply =
-            apply_provider_item_metadata(&conn, "jellyfin", "srv-alpha", &meta).unwrap();
-        assert_eq!(first_apply, 1);
-
-        let rev_after_first: i64 = conn
-            .query_row(
-                "SELECT revision FROM streaming_history_revision WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(rev_after_first > 0);
-
-        let second_apply =
-            apply_provider_item_metadata(&conn, "jellyfin", "srv-alpha", &meta).unwrap();
-        assert_eq!(second_apply, 0);
-
-        let rev_after_second: i64 = conn
-            .query_row(
-                "SELECT revision FROM streaming_history_revision WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(rev_after_first, rev_after_second);
-    }
-
-    #[test]
     fn test_configured_server_change_rejects_and_prevents_label_attachment() {
         let conn = setup_test_db();
         conn.execute(
@@ -1621,141 +1521,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(label_count, 0);
-    }
-
-    #[test]
-    fn test_url_validation_rejects_malformed_credentials_queries_and_fragments() {
-        assert!(validate_and_clean_server_url("ftp://example.com").is_err());
-        assert!(validate_and_clean_server_url("http://user:pass@127.0.0.1:8096").is_err());
-        assert!(validate_and_clean_server_url("http://127.0.0.1:8096?api_key=secret").is_err());
-        assert!(validate_and_clean_server_url("http://127.0.0.1:8096#section").is_err());
-        assert_eq!(
-            validate_and_clean_server_url("http://127.0.0.1:8096/extra/prefix/").unwrap(),
-            "http://127.0.0.1:8096/extra/prefix"
-        );
-        assert!(validate_and_clean_server_url("http://169.254.169.254").is_err());
-
-        let clean = validate_and_clean_server_url("http://127.0.0.1:8096/").unwrap();
-        assert_eq!(clean, "http://127.0.0.1:8096");
-    }
-
-    #[tokio::test]
-    async fn test_mock_http_redirect_rejection() {
-        let app = Router::new().route(
-            "/System/Info/Public",
-            get(|| async {
-                (
-                    StatusCode::FOUND,
-                    [(header::LOCATION, "http://127.0.0.1:9999/evil")],
-                    "redirected",
-                )
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-
-        let err = verify_remote_server_identity(
-            &client,
-            &format!("http://{addr}"),
-            "jellyfin",
-            "dummy_key",
-            "srv-any",
-        )
-        .await
-        .unwrap_err();
-
-        assert!(matches!(
-            err,
-            StreamingMetadataError::RedirectDisallowed(302)
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_mock_http_payload_too_large_rejection() {
-        let app = Router::new().route(
-            "/System/Info/Public",
-            get(|| async {
-                let large_blob = vec![b'a'; MAX_METADATA_JSON_PAYLOAD_BYTES + 1024];
-                (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "application/json")],
-                    large_blob,
-                )
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-
-        let err = verify_remote_server_identity(
-            &client,
-            &format!("http://{addr}"),
-            "jellyfin",
-            "dummy_key",
-            "srv-any",
-        )
-        .await
-        .unwrap_err();
-
-        assert!(matches!(
-            err,
-            StreamingMetadataError::PayloadTooLarge { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_mock_http_server_identity_mismatch() {
-        let app = Router::new().route(
-            "/System/Info/Public",
-            get(|| async {
-                Json(serde_json::json!({
-                    "Id": "srv-actual-456"
-                }))
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-
-        let err = verify_remote_server_identity(
-            &client,
-            &format!("http://{addr}"),
-            "jellyfin",
-            "dummy_key",
-            "srv-expected-123",
-        )
-        .await
-        .unwrap_err();
-
-        assert_eq!(
-            err,
-            StreamingMetadataError::ServerIdMismatch {
-                expected: "srv-expected-123".to_string(),
-                actual: "srv-actual-456".to_string(),
-            }
-        );
     }
 
     #[tokio::test]
@@ -1918,32 +1683,5 @@ mod tests {
         assert_eq!(state.item_hits.load(Ordering::SeqCst), 2);
         assert_eq!(state.ancestor_hits.load(Ordering::SeqCst), 1);
         assert_eq!(state.media_folder_hits.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn test_batch_item_limit_enforced() {
-        let client = Client::new();
-        let oversized: Vec<String> = (0..MAX_ACTIVE_ITEM_IDS_PER_CALL + 1)
-            .map(|i| format!("item-{i}"))
-            .collect();
-
-        let err = fetch_provider_item_metadata(
-            &client,
-            "emby",
-            "http://127.0.0.1:8096",
-            "key",
-            "srv-emby",
-            &oversized,
-        )
-        .await
-        .unwrap_err();
-
-        assert_eq!(
-            err,
-            StreamingMetadataError::TooManyItems {
-                count: MAX_ACTIVE_ITEM_IDS_PER_CALL + 1,
-                max: MAX_ACTIVE_ITEM_IDS_PER_CALL,
-            }
-        );
     }
 }

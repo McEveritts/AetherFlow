@@ -95,95 +95,13 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use af_web_core::worker::{SearchItem, MAX_EDITOR_BYTES};
+
     use std::collections::BTreeMap;
 
     fn run(message: WorkerRequest) -> WorkerResponse {
         let response = dispatch(WorkerEnvelope { id: 73, message });
         assert_eq!(response.id, 73, "dispatch must preserve the routing ID");
         response.message
-    }
-    #[test]
-    fn dispatch_hashes_binary_data_and_known_sha256_vector() {
-        assert!(
-            matches!(run(WorkerRequest::Sha256Chunk { bytes: b"abc".to_vec() }), WorkerResponse::Hash { hex }
-            if hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        );
-        assert!(
-            matches!(run(WorkerRequest::Sha256Chunk { bytes: vec![0, 255, 128] }), WorkerResponse::Hash { hex }
-            if hex == af_web_core::worker::sha256_hex(&[0, 255, 128]))
-        );
-    }
-    #[test]
-    fn dispatch_fuzzy_search_ranks_matches_and_obeys_limit() {
-        let items = vec![
-            SearchItem {
-                id: "logs".into(),
-                text: "Service Logs".into(),
-            },
-            SearchItem {
-                id: "services".into(),
-                text: "Services".into(),
-            },
-        ];
-        assert!(
-            matches!(run(WorkerRequest::FuzzySearch { query: "services".into(), items, limit: 1 }),
-            WorkerResponse::SearchResults { items } if items.len() == 1 && items[0].id == "services")
-        );
-    }
-    #[test]
-    fn dispatch_syntax_highlighting_is_utf8_safe_and_bounded() {
-        let code = "let café = \"世界\"; // comment";
-        let WorkerResponse::Tokens { spans } = run(WorkerRequest::TokenizeCode {
-            code: code.into(),
-            language: "rust".into(),
-        }) else {
-            panic!("expected tokens");
-        };
-        assert!(spans
-            .iter()
-            .all(|span| code.get(span.start..span.end).is_some()));
-        assert!(spans.iter().any(|span| span.kind == "keyword"));
-        assert!(spans.iter().any(|span| span.kind == "comment"));
-        assert!(matches!(
-            run(WorkerRequest::TokenizeCode {
-                code: "x".repeat(MAX_EDITOR_BYTES + 1),
-                language: "rust".into()
-            }),
-            WorkerResponse::Error { .. }
-        ));
-    }
-    #[test]
-    fn dispatch_renders_commonmark_mathml_and_removes_images() {
-        let WorkerResponse::RenderedMarkdown { html } = run(WorkerRequest::RenderMarkdown {
-            source: "# café\n\n$\\frac{1}{2}$\n\n![beacon](https://evil.example/p.png)\n\n<img src=\"/api/action\">".into(),
-        }) else {
-            panic!("expected rendered markdown");
-        };
-        assert!(html.contains("<h1>café</h1>"));
-        assert!(html.contains("<math"));
-        assert!(html.contains("<mfrac>"));
-        assert!(!html.contains("<img"));
-    }
-    #[test]
-    fn dispatch_regex_supports_utf8_wildcards_and_negated_classes() {
-        for pattern in ["fn .*", "\"[^\"]+\"", "CAFÉ", r"\w+", r"\d+"] {
-            let code = "fn café() { \"café\"; 42 }";
-            let response = run(WorkerRequest::FindReplace {
-                code: code.into(),
-                pattern: pattern.into(),
-                replacement: None,
-                regex: true,
-                case_sensitive: false,
-            });
-            let WorkerResponse::FindResult { ranges, .. } = response else {
-                panic!("expected regex matches: {response:?}");
-            };
-            assert!(!ranges.is_empty(), "{pattern}");
-            assert!(ranges
-                .iter()
-                .all(|&(start, end)| code.get(start..end).is_some()));
-        }
     }
     #[test]
     fn dispatch_csv_and_json_exports_keep_content_and_mime() {

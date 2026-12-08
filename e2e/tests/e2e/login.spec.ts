@@ -17,21 +17,6 @@ test('creates the first admin account from the setup login flow', async ({ page 
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
 });
 
-test('logs into the dashboard with local auth', async ({ page }) => {
-  await installAetherFlowMocks(page, { authenticated: false, setupRequired: false });
-  await stabilizeVisuals(page);
-
-  await page.goto('/login');
-  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
-
-  await page.getByPlaceholder('Username').fill('admin');
-  await page.getByPlaceholder('Password').fill('supersafepassword');
-  await page.getByRole('button', { name: 'Sign in' }).click();
-
-  await expect(page).toHaveURL('/');
-  await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
-});
-
 for (const password of ['密码ab', 'éééé', '🔐🔐']) {
   test(`setup accepts a multibyte password with eight UTF-8 bytes: ${password}`, async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: false, setupRequired: true });

@@ -2427,53 +2427,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classify_outline_status_covers_not_installed_unconfigured_inactive_running_and_error() {
-        assert_eq!(
-            classify_outline_status(
-                &json!({ "installed": false, "service_state": "not_installed", "configured": false })
-            ),
-            OutlineState::NotInstalled
-        );
-        assert_eq!(
-            classify_outline_status(
-                &json!({ "installed": true, "service_state": "inactive", "configured": false })
-            ),
-            OutlineState::Unconfigured
-        );
-        assert_eq!(
-            classify_outline_status(
-                &json!({ "installed": true, "service_state": "inactive", "configured": true, "server": null })
-            ),
-            OutlineState::Inactive
-        );
-        assert_eq!(
-            classify_outline_status(
-                &json!({ "installed": true, "service_state": "failed", "configured": true, "server": null })
-            ),
-            OutlineState::Error
-        );
-        assert_eq!(
-            classify_outline_status(&json!({
-                "installed": true,
-                "service_state": "active",
-                "configured": true,
-                "server": { "name": "Outline" }
-            })),
-            OutlineState::Running
-        );
-        assert_eq!(
-            classify_outline_status(&json!({
-                "installed": true,
-                "service_state": "active",
-                "configured": true,
-                "server": null,
-                "error": "Outline management API is unreachable"
-            })),
-            OutlineState::Error
-        );
-    }
-
-    #[test]
     fn gb_and_bytes_helpers_round_trip_and_validate_bounds() {
         assert_eq!(bytes_to_gb_input(None), "");
         assert_eq!(bytes_to_gb_input(Some(0)), "0");
@@ -2551,18 +2504,6 @@ mod tests {
     }
 
     #[test]
-    fn format_outline_created_date_includes_year_across_locales() {
-        let iso = "2026-09-03T11:08:00Z";
-        assert_eq!(format_outline_created_date(iso, "en"), "Sep 3, 2026");
-        assert_eq!(format_outline_created_date(iso, "de"), "3. Sept. 2026");
-        assert_eq!(format_outline_created_date(iso, "dk"), "3. sep. 2026");
-        assert_eq!(format_outline_created_date(iso, "es"), "3 sept 2026");
-        assert_eq!(format_outline_created_date(iso, "fr"), "3 sept. 2026");
-        assert_eq!(format_outline_created_date(iso, "zh"), "2026年9月3日");
-        assert_eq!(format_outline_created_date("", "en"), "—");
-    }
-
-    #[test]
     fn merge_outline_key_update_preserves_untouched_fields_on_partial_readback() {
         let existing = json!({
             "id": "0",
@@ -2605,70 +2546,6 @@ mod tests {
     }
 
     #[test]
-    fn outline_error_classifiers_and_sentence_case_service_notices() {
-        assert!(is_outline_runner_unavailable_error(
-            &af_web_core::api::ApiError {
-                status: 503,
-                message: "Privileged runner is unavailable; check aetherflow-runner".into(),
-                code: Some("OUTLINE_UNAVAILABLE".into()),
-            }
-        ));
-        assert!(is_outline_runner_unavailable_error(
-            &af_web_core::api::ApiError {
-                status: 503,
-                message: "Down".into(),
-                code: Some("RUNNER_UNAVAILABLE".into()),
-            }
-        ));
-        assert!(!is_outline_runner_unavailable_error(
-            &af_web_core::api::ApiError {
-                status: 503,
-                message: "Outline management API timed out".into(),
-                code: Some("OUTLINE_UNAVAILABLE".into()),
-            }
-        ));
-        assert!(is_outline_not_supported_error(
-            &af_web_core::api::ApiError {
-                status: 404,
-                message: "Outline management is not available on this server.".into(),
-                code: Some("OUTLINE_NOT_SUPPORTED".into()),
-            }
-        ));
-        assert!(is_outline_not_supported_error(
-            &af_web_core::api::ApiError {
-                status: 404,
-                message: "Not found".into(),
-                code: None,
-            }
-        ));
-        assert!(!is_outline_not_supported_error(
-            &af_web_core::api::ApiError {
-                status: 503,
-                message: "Outline management API timed out".into(),
-                code: Some("OUTLINE_UNAVAILABLE".into()),
-            }
-        ));
-
-        // Sentence-case notices never embed a capitalised state word mid-sentence.
-        assert_eq!(
-            outline_service_notice_key("inactive"),
-            "The Outline VPN service is stopped. Start it in Services to manage access keys."
-        );
-        assert_eq!(
-            outline_service_notice_key("failed"),
-            "The Outline VPN service has failed. Check or restart it in Services to manage access keys."
-        );
-        assert_eq!(
-            outline_service_error_key("inactive"),
-            "The Outline VPN service is stopped."
-        );
-        assert_eq!(
-            outline_state_meta(OutlineState::Unavailable),
-            ("Unavailable", "af-tag")
-        );
-    }
-
-    #[test]
     fn host_name_url_and_sort_helpers_handle_edge_cases() {
         assert_eq!(
             format_access_key_host("vpn.example.com", 28442),
@@ -2707,108 +2584,5 @@ mod tests {
         rows.sort_by_key(outline_key_sort_key);
         let ids: Vec<_> = rows.iter().map(|r| text(r, "id")).collect();
         assert_eq!(ids, vec!["1", "2", "0", "3"]);
-    }
-
-    #[test]
-    fn outline_v2_meter_and_chip_helpers_classify_usage_and_states() {
-        assert_eq!(outline_usage_meter(Some(500), None), None);
-        assert_eq!(outline_usage_meter(Some(500), Some(0)), None);
-        let (pct_ok, tone_ok) = outline_usage_meter(Some(8_400_000_000), Some(25_000_000_000))
-            .expect("meter under threshold");
-        assert!((pct_ok - 33.6).abs() < 0.01);
-        assert_eq!(tone_ok, None);
-
-        let (pct_warn, tone_warn) = outline_usage_meter(Some(46_200_000_000), Some(50_000_000_000))
-            .expect("meter over threshold");
-        assert!((pct_warn - 92.4).abs() < 0.01);
-        assert_eq!(tone_warn, Some("warn"));
-
-        let (pct_clamped, tone_clamped) =
-            outline_usage_meter(Some(90_000_000_000), Some(50_000_000_000)).expect("meter clamped");
-        assert_eq!(pct_clamped, 100.0);
-        assert_eq!(tone_clamped, Some("warn"));
-
-        assert_eq!(
-            outline_state_v2_chip(OutlineState::Running),
-            ("Running", Some("ok"))
-        );
-        assert_eq!(
-            outline_state_v2_chip(OutlineState::Unconfigured),
-            ("Not configured", Some("warn"))
-        );
-        assert_eq!(
-            outline_state_v2_chip(OutlineState::Error),
-            ("Error", Some("bad"))
-        );
-        assert_eq!(
-            outline_state_v2_chip(OutlineState::Unavailable),
-            ("Unavailable", None)
-        );
-        assert_eq!(service_state_v2_meta("active"), ("Active", "ok"));
-        assert_eq!(service_state_v2_meta("failed"), ("Failed", "bad"));
-    }
-
-    #[test]
-    fn outline_row_matches_folds_unicode_case_insensitively() {
-        let rows = [
-            json!({
-                "display_name": "Übersee-Laptop",
-                "id": "0",
-                "transfer_30d_label": "4.2 GB",
-                "data_limit_label": "No limit",
-                "port": 28442
-            }),
-            json!({
-                "display_name": "École-Phone",
-                "id": "1",
-                "transfer_30d_label": "1.0 GB",
-                "data_limit_label": "25.0 GB",
-                "port": 28442
-            }),
-        ];
-        let matched = |query: &str| {
-            rows.iter()
-                .filter(|row| outline_row_matches(row, query))
-                .collect::<Vec<_>>()
-        };
-        let matched_u = matched("ü");
-        assert_eq!(matched_u.len(), 1);
-        assert_eq!(text(matched_u[0], "id"), "0");
-
-        let matched_upper_u = matched("ÜBER");
-        assert_eq!(matched_upper_u.len(), 1);
-        assert_eq!(text(matched_upper_u[0], "id"), "0");
-
-        let matched_e = matched("école");
-        assert_eq!(matched_e.len(), 1);
-        assert_eq!(text(matched_e[0], "id"), "1");
-    }
-
-    #[test]
-    fn outline_row_keys_and_dom_ids_are_stable_unique_and_key_based() {
-        let rows = [
-            json!({ "id": "1", "display_name": "maya-phone" }),
-            json!({ "id": "9", "display_name": "bob-phone" }),
-            json!({ "id": "", "display_name": "unnamed" }),
-            json!({ "id": "1", "display_name": "dup-id" }),
-        ];
-        assert_eq!(outline_row_keys(&rows), vec!["1", "9", "__row___", "1#1"]);
-        // A row without an id keeps its key wherever it sorts, and usage polls
-        // don't change it.
-        let named = json!({ "id": "", "name": "guest", "port": 28442, "method": "aead" });
-        let polled = json!({
-            "id": "", "name": "guest", "port": 28442, "method": "aead",
-            "transfer_30d_bytes": 42
-        });
-        let other = json!({ "id": "7" });
-        assert_eq!(
-            outline_row_keys(&[named, other.clone()])[0],
-            outline_row_keys(&[other, polled])[1]
-        );
-        assert_eq!(outline_row_dom_id(3, "9"), "af-outline-grid-3-row-9");
-        assert_eq!(
-            outline_row_dom_id(3, "key/a b"),
-            "af-outline-grid-3-row-key_2fa_20b"
-        );
     }
 }

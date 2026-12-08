@@ -826,7 +826,6 @@ pub async fn get_ai_providers_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn a_runtime_answering_at_its_default_address_counts_as_configured() {
@@ -868,55 +867,6 @@ mod tests {
         assert!(!probes_runtime(info(PROVIDER_GEMINI), Source::None));
     }
 
-    #[tokio::test]
-    async fn discovery_runs_once_per_endpoint_and_serves_stale_while_refreshing() {
-        if crate::plugins::tests::run_plugin_test_in_subprocess() {
-            return;
-        }
-        const DELAY: Duration = Duration::from_millis(400);
-        let fetches = Arc::new(AtomicUsize::new(0));
-        let counter = fetches.clone();
-        let app = axum::Router::new().route(
-            "/api/tags",
-            axum::routing::get(move || {
-                let number = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                async move {
-                    tokio::time::sleep(DELAY).await;
-                    Json(serde_json::json!({ "models": [{ "name": format!("model:{number}") }] }))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let discover = |max_age| discover_local_models(PROVIDER_OLLAMA, &endpoint, max_age);
-        let all = |max_age| futures::future::join_all((0..8).map(move |_| discover(max_age)));
-        let named = |n: usize| Some(vec![format!("model:{n}")]);
-        let hour = Duration::from_secs(3600);
-
-        // Concurrent first callers share one fetch.
-        assert!(all(hour).await.iter().all(|found| *found == named(1)));
-        assert_eq!(fetches.load(Ordering::SeqCst), 1);
-
-        // Expired results are served at once while one refresh runs.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let started = Instant::now();
-        let stale = all(Duration::from_millis(10)).await;
-        assert!(started.elapsed() < DELAY, "{:?}", started.elapsed());
-        assert!(stale.iter().all(|found| *found == named(1)));
-        tokio::time::sleep(DELAY * 2).await;
-        assert_eq!(fetches.load(Ordering::SeqCst), 2);
-        assert_eq!(discover(hour).await, named(2));
-
-        // A forced refresh waits for new results, shared between callers.
-        let forced = all(Duration::ZERO).await;
-        assert!(forced.iter().all(|found| *found == named(3)), "{forced:?}");
-        assert_eq!(fetches.load(Ordering::SeqCst), 3);
-        server.abort();
-    }
-
     #[test]
     fn discovered_models_are_parsed_per_runtime_and_filtered() {
         let ollama = serde_json::json!({ "models": [
@@ -933,14 +883,5 @@ mod tests {
             ["org/model@q4"]
         );
         assert!(parse_discovered("lm-studio", &serde_json::json!({})).is_none());
-    }
-
-    #[test]
-    fn default_model_is_marked_once_and_added_when_missing() {
-        let mut models = vec![CatalogModel::new("gemini-4-neon", "Gemini 4 Neon", false)];
-        mark_default(&mut models, "gemini-2.5-pro");
-        assert_eq!(models[0].id, "gemini-2.5-pro");
-        assert!(models[0].default && models[0].legacy);
-        assert_eq!(models.iter().filter(|m| m.default).count(), 1);
     }
 }

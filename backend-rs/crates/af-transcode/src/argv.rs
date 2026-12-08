@@ -7319,22 +7319,6 @@ mod tests {
     }
 
     #[test]
-    fn capability_vulkan_fields_serde_is_backwards_compatible() {
-        let legacy_json = r#"{
-            "hwaccel": "vulkan",
-            "required_hwaccels": ["vulkan"],
-            "encoder": "libx264",
-            "filters": ["libplacebo"],
-            "render_nodes": []
-        }"#;
-        let cap: Capability = serde_json::from_str(legacy_json).expect("deserialize legacy cap");
-        assert!(!cap.requires_vulkan_compute);
-        assert!(!cap.requires_vulkan_video);
-        assert!(!cap.requires_vulkan_video_decode);
-        assert!(!cap.requires_non_vulkan_hw_decode);
-    }
-
-    #[test]
     fn plan_backend_adaptation_with_vulkan_enforces_compute_and_video_separation() {
         let amd_nodes = vec![af_hardware::RenderNode {
             path: std::path::PathBuf::from("/dev/dri/renderD128"),

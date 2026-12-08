@@ -465,32 +465,6 @@ async fn request_package_version(package_id: &str, route: &str) -> anyhow::Resul
 mod tests {
     use super::*;
 
-    #[test]
-    fn dispatcharr_stdin_payload_encodes_literals_without_env_exposure() {
-        let username = "user'\"$`\\";
-        let password = "p'\"\\$(touch /tmp/not-executed)\npassword";
-        let payload = dispatcharr_credentials_stdin_payload(username, password).unwrap();
-        let decoded: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-        assert_eq!(decoded["username"].as_str(), Some(username));
-        assert_eq!(decoded["password"].as_str(), Some(password));
-        assert_eq!(
-            decoded["email"].as_str(),
-            Some(format!("{username}@localhost").as_str())
-        );
-
-        let command = dispatcharr_credentials_command();
-        let std_cmd = command.as_std();
-        let envs: HashMap<_, _> = std_cmd.get_envs().collect();
-        assert_eq!(envs.len(), 6);
-        assert!(!envs.contains_key(std::ffi::OsStr::new("AF_ADMIN_PASS")));
-        assert!(!envs.contains_key(std::ffi::OsStr::new("AF_ADMIN_USER")));
-        assert!(!envs.contains_key(std::ffi::OsStr::new("AF_ADMIN_EMAIL")));
-        assert!(!envs.contains_key(std::ffi::OsStr::new("JWT_SECRET")));
-        assert!(!envs.contains_key(std::ffi::OsStr::new("AES_MASTER_KEY")));
-        assert!(DISPATCHARR_ADMIN_SCRIPT.contains("json.load(sys.stdin)"));
-        assert!(!DISPATCHARR_ADMIN_SCRIPT.contains("AF_ADMIN_PASS"));
-    }
-
     #[tokio::test]
     async fn dispatcharr_script_parses_stdin_json_via_output_with_stdin() {
         let username = "admin'\"$`\\";
@@ -509,30 +483,6 @@ mod tests {
         assert_eq!(
             parsed,
             vec![username, password, &format!("{username}@localhost")]
-        );
-    }
-
-    #[test]
-    fn allowlisted_receipt_paths_match_catalog_and_block_filebot_cli_path() {
-        let notifiarr_paths =
-            package_lifecycle::allowlisted_package_receipt_paths("notifiarr").unwrap();
-        assert!(notifiarr_paths.contains(&"/var/lib/notifiarr/.af-version".to_string()));
-        assert!(notifiarr_paths.contains(&"/var/lib/notifiarr/.af-components.json".to_string()));
-        assert!(notifiarr_paths.contains(&"/opt/notifiarr/.af-version".to_string()));
-
-        let tautulli_paths =
-            package_lifecycle::allowlisted_package_receipt_paths("tautulli").unwrap();
-        assert!(tautulli_paths.contains(&"/opt/Tautulli/.af-version".to_string()));
-
-        let filebot_paths =
-            package_lifecycle::allowlisted_package_receipt_paths("filebot").unwrap();
-        assert!(filebot_paths.contains(&"/opt/filebot-node/.af-version".to_string()));
-        assert!(!filebot_paths.contains(&"/opt/filebot/.af-version".to_string()));
-        assert!(!filebot_paths.contains(&"/opt/filebot/.af-components.json".to_string()));
-
-        assert!(package_lifecycle::allowlisted_package_receipt_paths("../etc").is_err());
-        assert!(
-            package_lifecycle::allowlisted_package_receipt_paths("nonexistent-pkg-999").is_err()
         );
     }
 

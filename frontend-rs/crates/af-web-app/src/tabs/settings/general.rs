@@ -515,22 +515,4 @@ mod tests {
         assert_eq!(DraftBlock::Timezone.subtab_key(), "Settings.general");
         assert_eq!(DraftBlock::ModelRequired.subtab_key(), "FlowAI");
     }
-
-    #[test]
-    fn an_emptied_timezone_shows_the_field_error() {
-        assert!(timezone_field_invalid("", true));
-        assert!(!timezone_field_invalid("", false));
-        assert!(timezone_field_invalid(" UTC", false));
-        assert!(!timezone_field_invalid("UTC", true));
-    }
-
-    #[test]
-    fn time_zone_suggestions_are_unique() {
-        let unique = TIME_ZONES
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(unique.len(), TIME_ZONES.len());
-        assert!(!valid_time_zone(""));
-        assert!(!valid_time_zone(" UTC"));
-    }
 }

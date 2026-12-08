@@ -1127,12 +1127,6 @@ pub(crate) fn try_resolve_master_credentials(
     Ok((master_user, master_pass))
 }
 
-#[cfg(test)]
-pub(super) fn resolve_master_credentials(fs_root: Option<&Path>) -> (String, String) {
-    try_resolve_master_credentials(fs_root)
-        .expect("resolve_master_credentials failed in test fixture")
-}
-
 /// Updates listening/scrape port in-place on preserved package configuration files
 /// without clobbering existing operator credentials or custom settings.
 pub(super) fn update_preserved_template_port(

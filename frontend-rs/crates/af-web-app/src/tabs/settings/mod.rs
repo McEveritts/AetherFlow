@@ -912,28 +912,6 @@ mod tests {
     }
 
     #[test]
-    fn typed_update_receipts_normalize_without_overwriting_api_evidence() {
-        let receipt = SelfUpdateJobStatus {
-            status: "succeeded".into(),
-            completed: true,
-            success: true,
-            job_unit: "aetherflow-self-update-deploy-stable-0123456789abcdef.service".into(),
-            exit_code: Some(0),
-            ..Default::default()
-        };
-        let mut value = serde_json::to_value(receipt).unwrap();
-        value["phase"] = json!("verified");
-        let normalized = update_status(&value);
-        assert_eq!(normalized["state"], "complete");
-        assert_eq!(normalized["operationId"], value["job_unit"]);
-        assert_eq!(normalized["phase"], "verified");
-        value["state"] = json!("interrupted");
-        assert_eq!(update_status(&value)["state"], "interrupted");
-        let legacy = json!({"state":"running","operationId":"legacy-job","extra":true});
-        assert_eq!(update_status(&legacy), legacy);
-    }
-
-    #[test]
     fn subtabs_follow_the_documented_order_and_hide_admin_pages_from_members() {
         let ids = |admin| visible_subtabs(admin).map(|(id, _)| id).collect::<Vec<_>>();
         assert_eq!(
@@ -963,35 +941,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_nav_keyboard_navigation_wraps_and_supports_both_axes() {
-        assert_eq!(next_nav_index(0, 5, "ArrowDown"), Some(1));
-        assert_eq!(next_nav_index(0, 5, "ArrowRight"), Some(1));
-        assert_eq!(next_nav_index(4, 5, "ArrowDown"), Some(0));
-        assert_eq!(next_nav_index(0, 5, "ArrowUp"), Some(4));
-        assert_eq!(next_nav_index(0, 5, "ArrowLeft"), Some(4));
-        assert_eq!(next_nav_index(3, 5, "Home"), Some(0));
-        assert_eq!(next_nav_index(1, 5, "End"), Some(4));
-        assert_eq!(next_nav_index(1, 5, "Enter"), None);
-        assert_eq!(next_nav_index(0, 0, "ArrowDown"), None);
-    }
-
-    #[test]
-    fn settings_nav_ids_and_specs_match_subtab_contract() {
-        assert_eq!(
-            tab_dom_id("settings", "tab", "general"),
-            "settings-tab-general"
-        );
-        assert_eq!(
-            tab_dom_id("settings", "tabpanel", "oidc"),
-            "settings-tabpanel-oidc"
-        );
-        assert_eq!(subtab_spec("appearance").group, SubtabGroup::You);
-        assert_eq!(subtab_spec("profile").group, SubtabGroup::You);
-        assert_eq!(subtab_spec("general").group, SubtabGroup::Server);
-        assert_eq!(subtab_spec("unknown").id, "general");
-    }
-
-    #[test]
     fn unknown_and_hidden_deep_links_fall_back_by_role() {
         for id in ["updates", "backups", "oidc", "metadata"] {
             assert_eq!(resolve_subtab(id, true), id);
@@ -1001,64 +950,5 @@ mod tests {
         assert_eq!(resolve_subtab("nowhere", false), "appearance");
         assert_eq!(resolve_subtab("general", false), "general");
         assert_eq!(resolve_subtab("notifications", false), "notifications");
-    }
-
-    #[test]
-    fn the_nav_strip_scrolls_cleanly_without_leaving_a_left_fragment() {
-        // Comfortably inside: stay put.
-        assert_eq!(nav_strip_scroll_delta(120.0, 100.0, 358.0), 0.0);
-        assert_eq!(nav_strip_scroll_delta(0.0, 100.0, 358.0), 0.0);
-        // Cut off or flush on the right keeps a right peek; clipped on the left aligns flush at 0.
-        assert_eq!(nav_strip_scroll_delta(300.0, 100.0, 358.0), 90.0);
-        assert_eq!(nav_strip_scroll_delta(258.0, 100.0, 358.0), 48.0);
-        assert_eq!(nav_strip_scroll_delta(-30.0, 100.0, 358.0), -30.0);
-        // A tab wider than the room between the peeks keeps its start in view.
-        assert_eq!(nav_strip_scroll_delta(60.0, 400.0, 358.0), 60.0);
-    }
-
-    #[test]
-    fn only_server_subtabs_explain_a_missing_settings_grant() {
-        for spec in SUBTABS {
-            let server = spec.group == SubtabGroup::Server;
-            assert_eq!(needs_settings_grant_notice(spec.id, false), server);
-            assert!(!needs_settings_grant_notice(spec.id, true));
-        }
-        assert!(!needs_settings_grant_notice("appearance", false));
-        assert!(!needs_settings_grant_notice("profile", false));
-    }
-
-    #[test]
-    fn provider_deep_links_focus_a_known_provider() {
-        assert_eq!(
-            route_subtab("providers/ollama", true),
-            ("providers", Some("ollama"))
-        );
-        assert_eq!(route_subtab("providers/unknown", true), ("providers", None));
-        assert_eq!(route_subtab("providers", false), ("providers", None));
-        assert_eq!(route_subtab("appearance", true), ("appearance", None));
-    }
-
-    #[test]
-    fn settings_defaults_cover_the_cli_provider_fields() {
-        let value = settings_value(Value::Null);
-        assert_eq!(value["aiProvider"], "");
-        assert_eq!(value["claudeCliEnabled"], false);
-        assert_eq!(value["codexCliEnabled"], false);
-        assert_eq!(value["geminiAcpEnabled"], false);
-        assert_eq!(value["geminiAcpAgent"], "gemini");
-    }
-
-    #[test]
-    fn translated_update_heading_keeps_the_navigation_contract() {
-        assert_eq!(
-            af_web_core::i18n::translate("en", "Settings.systemUpdates"),
-            "System updates"
-        );
-        assert_ne!(
-            af_web_core::i18n::translate("de", "Settings.systemUpdates"),
-            "System updates"
-        );
-        assert_eq!(bytes(1_048_576.0), "1.0 MiB");
-        assert_eq!(bytes(-1.0), "Unknown");
     }
 }

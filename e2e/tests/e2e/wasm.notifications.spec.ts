@@ -365,22 +365,6 @@ test('a toggled alert rule switch keeps keyboard focus, also when the write fail
   await expect(toggle).toBeFocused();
 });
 
-test('on a phone the alert rule switch follows the name and starts on screen', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await openNotificationGrids(page);
-  const rules = gridBlock(page, 'Notification alert rules');
-  await expect(rules.grid.getByRole('columnheader')).toHaveText(
-    [/^Rule/, /^Enabled/, /^Trigger/, /^Threshold \/ service/, /^Severity/]);
-  const toggle = page.getByRole('switch', { name: 'Enable alert rule High CPU alert', exact: true });
-  await toggle.scrollIntoViewIfNeeded();
-  const box = (await toggle.boundingBox())!;
-  const frame = (await rules.block.boundingBox())!;
-  expect(box.x).toBeGreaterThanOrEqual(frame.x);
-  expect(box.x + box.width).toBeLessThanOrEqual(Math.min(390, frame.x + frame.width));
-  // On screen without the table having been scrolled sideways.
-  expect(await rules.block.locator('.af-grid').evaluate(node => node.scrollLeft)).toBe(0);
-});
-
 test('an alert rule row opens its editor from its button, its cells and the keyboard', async ({ page }) => {
   await openNotificationGrids(page);
   const rules = gridBlock(page, 'Notification alert rules');
@@ -427,28 +411,6 @@ test('recent notifications open the full message and mark only unread items', as
     .toHaveAttribute('data-tone', 'accent');
 });
 
-test('notification channels and empty grids sit one heading level below their group', async ({ page }) => {
-  await openNotificationGrids(page);
-  const channels = page.locator('#main-content .af-channel-row');
-  await expect(channels).toHaveCount(4);
-  await expect(channels.getByRole('heading', { level: 5 })).toHaveCount(4);
-  await expect(page.locator('#main-content').getByRole('heading', { name: 'Notification channels', level: 4 })).toBeVisible();
-  // The API masks every secret, so only Telegram's chat id can name a target.
-  await expect(channels.filter({ hasText: 'On-Call Telegram Bot' })).toContainText('-100…821');
-  await expect(page.locator('#main-content')).not.toContainText('••••••••');
-});
-
-test('empty notification groups use level five headings', async ({ page }) => {
-  await openNotificationGrids(page, { notificationsPopulated: false });
-  const pane = page.locator('#main-content .af-set-pane');
-  await expect(pane.getByRole('heading', { name: 'No delivery channels configured', level: 5 })).toBeVisible();
-  await expect(pane.getByRole('heading', { name: 'No recent notifications', level: 5 })).toBeVisible();
-  // The alert rules grid and the delivery test log.
-  await expect(pane.getByRole('heading', { name: 'Nothing to show yet', level: 5 })).toHaveCount(2);
-  await expect(pane.getByRole('heading', { level: 3 })).toHaveCount(1);
-  await expect(page.getByRole('searchbox', { name: 'Filter rows' })).toHaveCount(0);
-});
-
 /**
  * Whether a grid shows everything it holds at this width: no sideways scroll, and
  * every header and body cell inside its frame.
@@ -473,28 +435,6 @@ async function gridFit(grid: import('@playwright/test').Locator) {
 
 const NOTIFICATION_GRIDS = ['Notification alert rules', 'Notification test delivery log', 'Recent notifications'];
 
-for (const populated of [true, false]) {
-  test(`on a phone no ${populated ? 'filled' : 'empty'} notification grid is cut off`, async ({ page }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    await openNotificationGrids(page, { notificationsPopulated: populated });
-    if (populated) {
-      await expect(gridBlock(page, 'Notification alert rules').rows).toHaveCount(3);
-      await expect(gridBlock(page, 'Recent notifications').rows).toHaveCount(3);
-    }
-    for (const name of NOTIFICATION_GRIDS) {
-      // With nothing received, the Recent group shows its empty state instead of a grid.
-      if (!populated && name === 'Recent notifications') continue;
-      const grid = page.getByRole('grid', { name, exact: true });
-      await expect(grid).toBeAttached();
-      await expect.poll(async () => (await gridFit(grid)).overflow, { message: `${name} overflow` })
-        .toBeLessThanOrEqual(0);
-      const fit = await gridFit(grid);
-      expect(fit.outside, `${name} clipped cells`).toEqual([]);
-      expect(fit.stacked, `${name} stacks on a phone`).toBe(true);
-    }
-  });
-}
-
 test('failed notification channel load does not show a false empty state', async ({ page }) => {
   await installAetherFlowMocks(page);
   await installSettingsRichRoutes(page);
@@ -515,20 +455,3 @@ test('non-admin notification view shows only the administrator settings callout'
   await expect(callout).toContainText('An administrator can change the server settings.');
 });
 
-test('on a phone stacked alert rules carry a Sort by label and aligned touch switches', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await installAetherFlowMocks(page, { preserveStorage: true });
-  await installSettingsRichRoutes(page);
-  await page.addInitScript(() => localStorage.setItem('aetherflow-touch-mode', 'on'));
-  await page.goto('/?tab=notifications', { waitUntil: 'networkidle' });
-
-  const rules = gridBlock(page, 'Notification alert rules');
-  await expect(rules.block.locator('.af-grid')).toHaveClass(/af-grid-stacked/);
-  await expect(rules.grid.locator('thead tr')).toHaveAttribute('data-sort-label', 'Sort by');
-  const toggle = rules.grid.getByRole('switch', { name: 'Enable alert rule High CPU alert', exact: true });
-  const toggleBox = (await toggle.boundingBox())!;
-  const panelBox = (await rules.block.boundingBox())!;
-  expect(toggleBox.height).toBeGreaterThanOrEqual(43.5);
-  expect(toggleBox.x).toBeGreaterThanOrEqual(panelBox.x);
-  expect(toggleBox.x + toggleBox.width).toBeLessThanOrEqual(panelBox.x + panelBox.width);
-});

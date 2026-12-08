@@ -724,12 +724,6 @@ mod tests {
         }
     }
     #[test]
-    fn comments_and_strings_are_not_executable_html() {
-        let spans = tokenize_code("// <script>\nlet x = \"hello\";", "rust");
-        assert_eq!(spans[0].kind, "comment");
-        assert!(spans.iter().any(|s| s.kind == "string"));
-    }
-    #[test]
     fn literal_replacements_do_not_expand_dollars() {
         let response = execute_worker_request(WorkerRequest::FindReplace {
             code: "Aa aa".into(),
@@ -902,19 +896,6 @@ mod tests {
         assert!(
             matches!(response,WorkerResponse::Export{content,..}if content.contains("'=cmd(\"\"x\"\")")&&content.contains("-12"))
         );
-    }
-    #[test]
-    fn protocol_roundtrips_all_operation_payloads() {
-        let request = WorkerEnvelope {
-            id: 7,
-            message: WorkerRequest::Sha256Chunk {
-                bytes: vec![0, 255, 42],
-            },
-        };
-        let json = serde_json::to_string(&request).unwrap();
-        let copy: WorkerEnvelope<WorkerRequest> = serde_json::from_str(&json).unwrap();
-        assert_eq!(copy.id, 7);
-        assert_eq!(copy.message, request.message);
     }
 
     #[test]

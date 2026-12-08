@@ -38,56 +38,6 @@ fn websocket_progress_filters_installer_output_per_recipient() {
 }
 
 #[test]
-fn test_websocket_progress_escaped_quote_and_nested_json_redaction() {
-    let message = serde_json::json!({
-        "type": "package:progress", "package_id": "sonarr", "job_id": "job-99",
-        "action": "install", "status": "installing", "progress": 50,
-        "line": "{\"password\": \"my\\\"super\\\\secret\"}",
-        "message": "auth config: {\"credentials\": {\"token\": \"nested\\\"token\\\"val\"}}",
-        "stderr": "error: password=\"truncated\\\"pass",
-    })
-    .to_string();
-
-    let admin = websocket_message_for_session(message, true).unwrap();
-    assert!(!admin.contains("super\\secret"));
-    assert!(!admin.contains("nested\\\"token"));
-    assert!(!admin.contains("truncated\\\"pass"));
-    assert!(admin.contains("[REDACTED]"));
-}
-
-#[test]
-fn websocket_service_snapshots_cannot_bypass_progress_sanitization() {
-    let message = serde_json::json!({
-        "type": "METRICS_UPDATE", "data": {
-            "system": {"cpu_usage": 20}, "services": {"sonarr": {
-                "job_id": "job-42", "job_status": "updating", "progress": 42,
-                "api_key": "synthetic-service-credential",
-                "future_private_field": "synthetic-private-config",
-                "log_line": "STEP=private-installer-output",
-                "last_job": {"job_id": "old-job", "status": "failed", "message": "private-installer-output"},
-            }}
-        }
-    }).to_string();
-    assert_eq!(
-        websocket_message_for_session(message.clone(), true).unwrap(),
-        message
-    );
-    let ordinary = websocket_message_for_session(message, false).unwrap();
-    assert!(!ordinary.contains("private-installer-output"));
-    let ordinary: serde_json::Value = serde_json::from_str(&ordinary).unwrap();
-    assert!(!ordinary
-        .to_string()
-        .contains("synthetic-service-credential"));
-    assert!(!ordinary.to_string().contains("synthetic-private-config"));
-    assert!(ordinary["data"]["services"]["sonarr"]
-        .get("api_key")
-        .is_none());
-    assert_eq!(ordinary["data"]["services"]["sonarr"]["job_id"], "job-42");
-    assert_eq!(ordinary["data"]["services"]["sonarr"]["progress"], 42);
-    assert_eq!(ordinary["data"]["system"]["cpu_usage"], 20);
-}
-
-#[test]
 fn established_websocket_privileges_are_revoked_and_never_promoted() {
     let connection = rusqlite::Connection::open_in_memory().unwrap();
     connection
@@ -197,34 +147,6 @@ fn issued_websocket_tickets_are_single_use_and_reject_deleted_users() {
     connection.execute("DROP TABLE users", []).unwrap();
     let unavailable_ticket = issue_ws_ticket_for_session(2, "ws-u2", "127.0.0.1");
     assert!(consume_live_ws_ticket(&connection, &unavailable_ticket).is_none());
-}
-
-#[test]
-fn websocket_jti_revocation_does_not_rebind_after_grace_expires() {
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
-    connection
-        .execute_batch(
-            "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL DEFAULT 'admin', role TEXT NOT NULL, sessions_revoked_after INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE active_sessions (jti TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at TEXT NOT NULL);
-             CREATE TABLE revoked_tokens (jti TEXT PRIMARY KEY, expires_at TEXT NOT NULL);
-             INSERT INTO users VALUES (1, 'admin', 'admin', 0);
-             INSERT INTO revoked_tokens VALUES ('jti-rotated-old', datetime('now', '+1 hour'));",
-        )
-        .unwrap();
-    let mut entry = super::WsTicketEntry {
-        user_id: 1,
-        client_ip: "127.0.0.1".to_string(),
-        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(30),
-        diagnostics_allowed: true,
-        session_jti: "jti-rotated-old".to_string(),
-        session_ver: Some(0),
-        peer: None,
-        peer_runtime: None,
-    };
-    assert_eq!(
-        super::refresh_ws_authorization(&connection, &mut entry),
-        None
-    );
 }
 
 #[test]

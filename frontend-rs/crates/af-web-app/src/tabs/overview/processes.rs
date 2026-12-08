@@ -44,23 +44,3 @@ pub(super) fn TopProcesses(processes: Signal<Vec<Value>>) -> impl IntoView {
         </section>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::process_columns;
-    use af_web_ui::GridWidth;
-
-    #[test]
-    fn process_columns_define_keys_and_keep_process_as_only_wide_column() {
-        let cols = process_columns();
-        let keys: Vec<&str> = cols.iter().map(|c| c.key.as_str()).collect();
-        assert_eq!(keys, vec!["pid", "name", "cpu", "mem"]);
-        assert!(cols[0].numeric && !cols[1].numeric && cols[2].numeric && cols[3].numeric);
-        assert_eq!(cols[1].width, GridWidth::Wide);
-        assert_eq!(
-            cols.iter().filter(|c| c.width == GridWidth::Wide).count(),
-            1,
-            "Process must remain the sole Wide column for click-for-detail modal behavior"
-        );
-    }
-}

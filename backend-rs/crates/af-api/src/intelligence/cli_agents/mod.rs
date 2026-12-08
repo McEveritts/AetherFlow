@@ -41,8 +41,6 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 pub(crate) use redact::sanitize_detail;
-#[cfg(test)]
-pub(crate) use sandbox::kernel_probed;
 pub(crate) use sandbox::{SandboxConfig, SandboxState};
 
 pub(crate) const DEFAULT_CLI_HOME: &str = "/var/lib/aetherflow/ai-cli";

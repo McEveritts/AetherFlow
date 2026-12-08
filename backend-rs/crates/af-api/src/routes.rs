@@ -184,9 +184,9 @@ pub(crate) use streaming::{update_streaming_server, UpdateStreamingServerReq};
 #[cfg(test)]
 #[allow(unused_imports)]
 use marketplace::{
-    allocate_or_resolve_app_port, allocate_or_resolve_app_port_with,
-    build_single_package_update_response, dispatch_package_lifecycle_with_target,
-    emit_package_progress, finalize_post_script_lifecycle_with, finish_package_lifecycle,
+    allocate_or_resolve_app_port_with, build_single_package_update_response,
+    dispatch_package_lifecycle_with_target, emit_package_progress,
+    finalize_post_script_lifecycle_with, finish_package_lifecycle,
     finish_package_lifecycle_with_recovery, get_marketplace_apps_blocking,
     get_marketplace_auth_info, is_lock_file_present, package_progress_payload,
     parse_uninstall_purge, pre_stop_units_for_package_update_with,
@@ -213,8 +213,8 @@ use marketplace::{
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use marketplace::{
-    dispatch_package_lifecycle, handle_post_certification_finalization_failure_with,
-    quiesce_and_restore_candidate_receipts, quiesce_and_restore_candidate_receipts_and_runtime,
+    dispatch_package_lifecycle, quiesce_and_restore_candidate_receipts,
+    quiesce_and_restore_candidate_receipts_and_runtime,
     quiesce_and_restore_candidate_receipts_and_runtime_with,
     quiesce_and_restore_candidate_receipts_with,
 };

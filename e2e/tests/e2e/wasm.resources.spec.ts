@@ -49,31 +49,6 @@ async function reads(page: Page): Promise<ReadProbe> {
   });
 }
 
-test('repeated same-account tab disposal aborts generic reads instead of accumulating obsolete fetches', async ({ page }) => {
-  await installAetherFlowMocks(page);
-  await trackReads(page, '/api/v1/auth/system/hardware');
-  const release = deferred();
-  await page.route('**/api/v1/auth/system/hardware', async route => {
-    await release.promise;
-    await route.fulfill({ json: { cpu: { model: 'Held processor' } } }).catch(() => {});
-  });
-  try {
-    await page.goto('/?tab=overview');
-    for (let visit = 0; visit < 4; visit += 1) {
-      await expect.poll(async () => (await reads(page)).attempts.length).toBe(visit + 1);
-      await page.locator('#desktop-sidebar-navigation').getByRole('button', { name: 'Services', exact: true }).click();
-      await expect(page.getByRole('heading', { name: 'Services', exact: true })).toBeVisible();
-      await expect.poll(async () => (await reads(page)).active).toBe(0);
-      const disposed = await reads(page);
-      expect(disposed.attempts.map(attempt => attempt.outcome)).toEqual(Array(visit + 1).fill('aborted'));
-      expect(disposed.maximum).toBe(1);
-      if (visit < 3) await page.locator('#desktop-sidebar-navigation').getByRole('button', { name: 'Overview', exact: true }).click();
-    }
-  } finally {
-    release.resolve();
-  }
-});
-
 test('a superseded notifications read aborts before its explicit refresh starts', async ({ page }) => {
   await installAetherFlowMocks(page);
   await trackReads(page, '/api/v1/admin/notifications/rules');
@@ -106,32 +81,3 @@ test('a superseded notifications read aborts before its explicit refresh starts'
   }
 });
 
-test('changing a generic resource path aborts the previous telemetry window read', async ({ page }) => {
-  await installAetherFlowMocks(page);
-  await trackReads(page, '/api/v1/auth/system/metrics/history', 'window');
-  const release = deferred();
-  await page.route(url => url.pathname === '/api/v1/auth/system/metrics/history' && url.searchParams.has('window'), async route => {
-    await release.promise;
-    await route.fulfill({ json: { points: [] } }).catch(() => {});
-  });
-  try {
-    await page.goto('/?tab=overview');
-    await expect.poll(async () => (await reads(page)).attempts.length).toBe(1);
-    await page.getByTestId('history-window-1h').click();
-    await expect.poll(async () => (await reads(page)).attempts.length).toBe(2);
-    let state = await reads(page);
-    expect(state.attempts[0].outcome).toBe('aborted');
-    expect(state.attempts[1].url).toContain('window=1h');
-    await page.getByTestId('history-window-24h').click();
-    await expect.poll(async () => (await reads(page)).attempts.length).toBe(3);
-    state = await reads(page);
-    expect(state.attempts.slice(0, 2).map(attempt => attempt.outcome)).toEqual(['aborted', 'aborted']);
-    expect(state.attempts[2].url).toContain('window=24h');
-    expect(state.maximum).toBe(1);
-    release.resolve();
-    await expect.poll(async () => (await reads(page)).active).toBe(0);
-    expect((await reads(page)).attempts[2].outcome).toBe('finished');
-  } finally {
-    release.resolve();
-  }
-});

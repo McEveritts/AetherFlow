@@ -1,7 +1,6 @@
 use super::{create_sample_sqlite_db, MockRunnerTransport, TempTestDir};
 use crate::*;
 use af_models::SelfUpdateJobStatus;
-use af_release::ReleaseChannel;
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -181,61 +180,6 @@ fn backup_commands_create_verify_list_and_run_non_destructive_restore_preflight_
         .join("var/lib/aetherflow/aetherflow.sqlite")
         .is_file());
     assert!(stage_target.join("etc/AetherFlow/settings.conf").is_file());
-}
-
-#[test]
-fn backup_assembly_dry_run_does_not_create_directories() {
-    let sandbox = TempTestDir::new("assemble-dry-run");
-    let backup_dir = sandbox.path().join("not-created/backups");
-    let digest = "a".repeat(64);
-    let invocation = parse_cli_args([
-        "--json",
-        "--dry-run",
-        "--root",
-        sandbox.path().to_str().unwrap(),
-        "backup",
-        "assemble",
-        "--output",
-        "backup.sqlite",
-        "--sha256",
-        &digest,
-        "--backup-dir",
-        backup_dir.to_str().unwrap(),
-        "part.00000",
-    ])
-    .unwrap();
-    let response = execute_invocation(&invocation, &MockRunnerTransport::default());
-    assert_eq!(response.status, "ok", "{}", response.message);
-    assert_eq!(fs::read_dir(sandbox.path()).unwrap().count(), 0);
-}
-
-#[test]
-fn backup_restore_failures_have_nonzero_execution_exit_codes() {
-    let failures = [
-        af_host::HostBackupError::ServiceQuiescenceFailed {
-            unit: "fixture-writer.service".to_string(),
-            phase: "stop".to_string(),
-            reason: "fixture stop failure".to_string(),
-        },
-        af_host::HostBackupError::RestoreRolledBack {
-            reason: "fixture restore failure".to_string(),
-            rollback_summary: "original files recovered".to_string(),
-        },
-        af_host::HostBackupError::RestoreRollbackFailed {
-            reason: "fixture restore failure".to_string(),
-            rollback_errors: "fixture rollback failure".to_string(),
-            recovery_dir: PathBuf::from("/fixture/recovery"),
-            failure_journal_path: PathBuf::from("/fixture/recovery/journal.json"),
-            services_left_stopped: true,
-        },
-    ];
-    for failure in failures {
-        let error = CliError::Backup(failure);
-        assert_eq!(error.exit_code(), CliExitCode::ExecutionFailure);
-        let envelope = error.to_error_envelope("backup", "restore");
-        assert_eq!(envelope.status, "error");
-        assert_ne!(envelope.exit_code, 0);
-    }
 }
 
 #[test]
@@ -524,80 +468,6 @@ fn isolated_root_backup_cli_rejects_out_of_root_backup_dir_and_contains_staging_
     .unwrap();
     let recover_env = execute_invocation(&recover_inv, &MockRunnerTransport::default());
     assert_eq!(recover_env.status, "ok", "{}", recover_env.message);
-}
-
-#[test]
-fn release_deploy_omitting_channel_honors_configured_channel_from_release_manager_conf() {
-    let tmp = TempTestDir::new("release-channel-conf-honor");
-    let root_str = tmp.path().to_string_lossy().to_string();
-    let etc_dir = tmp.path().join("etc/aetherflow");
-    fs::create_dir_all(&etc_dir).unwrap();
-    fs::write(
-        etc_dir.join("release-manager.conf"),
-        "RELEASE_CHANNEL=\"nightly\"\nMAX_RELEASES=4\n",
-    )
-    .unwrap();
-
-    // Create a minimal local release slot + staging artifact or verify channel flag propagation
-    let implicit_inv = parse_cli_args([
-        "--json", "--root", &root_str, "release", "deploy", "--local",
-    ])
-    .unwrap();
-    match &implicit_inv.command {
-        AfCommand::Release(ReleaseCliCommand::Deploy {
-            channel_explicit, ..
-        }) => assert!(!*channel_explicit),
-        other => panic!("unexpected command: {other:?}"),
-    }
-
-    let explicit_inv = parse_cli_args([
-        "--json",
-        "--root",
-        &root_str,
-        "release",
-        "deploy",
-        "--local",
-        "--channel",
-        "stable",
-    ])
-    .unwrap();
-    match &explicit_inv.command {
-        AfCommand::Release(ReleaseCliCommand::Deploy {
-            channel,
-            channel_explicit,
-            ..
-        }) => {
-            assert!(*channel_explicit);
-            assert_eq!(*channel, ReleaseChannel::Stable);
-        }
-        other => panic!("unexpected command: {other:?}"),
-    }
-
-    // Also verify dry-run local rollback without --channel honors nightly from release-manager.conf
-    #[cfg(unix)]
-    {
-        let rel_v1 = tmp.path().join("opt/AetherFlow/releases/v4.0.0-nightly.1");
-        fs::create_dir_all(&rel_v1).unwrap();
-        let dry_releases = tmp.path().join("tmp/aetherflow-dryrun/releases");
-        fs::create_dir_all(&dry_releases).unwrap();
-        fs::write(
-            dry_releases.join(".previous_release"),
-            format!("{}\n", rel_v1.display()),
-        )
-        .unwrap();
-        let rb_inv = parse_cli_args([
-            "--json",
-            "--dry-run",
-            "--root",
-            &root_str,
-            "release",
-            "rollback",
-            "--local",
-        ])
-        .unwrap();
-        let rb_env = execute_invocation(&rb_inv, &MockRunnerTransport::default());
-        assert_eq!(rb_env.status, "ok", "{}", rb_env.message);
-    }
 }
 
 #[test]

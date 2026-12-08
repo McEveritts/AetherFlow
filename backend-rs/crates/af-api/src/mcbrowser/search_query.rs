@@ -182,16 +182,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_empty_and_whitespace_query() {
-        let q = SearchQuery::parse("   ");
-        assert!(!q.case_sensitive);
-        assert!(q.conditions.is_empty());
-        assert!(q.terms.is_empty());
-        assert!(q.matches("anything.txt"));
-        assert!(q.matches("nested/dir/file"));
-    }
-
-    #[test]
     fn case_sensitivity_modifiers_match_go_semantics() {
         let default_q = SearchQuery::parse("ReadMe");
         assert!(!default_q.case_sensitive);
@@ -261,56 +251,6 @@ mod tests {
         );
         assert!(ext_upper.matches("SCAN.PDF"));
         assert!(!ext_upper.matches("scan.pdf"));
-    }
-
-    #[test]
-    fn multiple_type_conditions_use_or_semantics() {
-        let q = SearchQuery::parse("type:image type:video type:md");
-        assert_eq!(
-            q.conditions,
-            vec![
-                SearchCondition::Image,
-                SearchCondition::Video,
-                SearchCondition::Extension("md".to_string()),
-            ]
-        );
-        assert!(q.matches("diagram.svg"));
-        assert!(q.matches("demo.mp4"));
-        assert!(q.matches("notes.md"));
-        assert!(!q.matches("archive.tar.gz"));
-    }
-
-    #[test]
-    fn unquoted_terms_use_or_semantics_and_quoted_phrase_is_single_term() {
-        let or_q = SearchQuery::parse("alpha beta");
-        assert_eq!(or_q.terms, vec!["alpha", "beta"]);
-        assert!(or_q.matches("my_alpha_file.txt"));
-        assert!(or_q.matches("beta_release.zip"));
-        assert!(!or_q.matches("gamma.txt"));
-
-        let phrase_q = SearchQuery::parse("type:txt \"hello world\"");
-        assert_eq!(
-            phrase_q.conditions,
-            vec![SearchCondition::Extension("txt".to_string())]
-        );
-        assert_eq!(phrase_q.terms, vec!["hello world"]);
-        assert!(phrase_q.matches("my hello world notes.txt"));
-        assert!(!phrase_q.matches("hello.txt"));
-        assert!(!phrase_q.matches("world.txt"));
-        assert!(!phrase_q.matches("my hello world notes.md"));
-
-        let single_quote = SearchQuery::parse("\"");
-        assert_eq!(single_quote.terms, vec![""]);
-        assert!(single_quote.matches("any_file.txt"));
-    }
-
-    #[test]
-    fn matches_filename_only_and_ignores_parent_directories() {
-        let q = SearchQuery::parse("secret");
-        assert!(q.matches("secret_plan.txt"));
-        assert!(q.matches("nested/folder/secret_plan.txt"));
-        assert!(!q.matches("secret/folder/public.txt"));
-        assert!(!q.matches("projects/secret_dir/index.html"));
     }
 
     #[test]

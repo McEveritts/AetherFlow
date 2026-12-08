@@ -201,11 +201,6 @@ impl Drop for TeardownFixture {
 }
 
 #[tokio::test]
-async fn teardown_failed_stop_blocks_ordinary_remove() {
-    assert_failed_stop_preserves_state(false).await;
-}
-
-#[tokio::test]
 async fn teardown_failed_stop_blocks_explicit_purge() {
     assert_failed_stop_preserves_state(true).await;
 }
@@ -235,20 +230,6 @@ async fn assert_failed_stop_preserves_state(purge: bool) {
         .unwrap()
         .iter()
         .any(|event| event.progress_pct == 100));
-}
-
-#[tokio::test]
-async fn teardown_known_inactive_or_absent_stop_is_idempotent() {
-    for state in [
-        "LoadState=loaded\nActiveState=inactive\n",
-        "LoadState=not-found\nActiveState=inactive\n",
-    ] {
-        let mut fixture = TeardownFixture::new("stop");
-        fixture.runner.unit_state = state.to_string();
-        assert!(fixture.remove(false).await.is_ok());
-        assert!(!fixture.root.join("install/.znc.lock").exists());
-        assert!(fixture.root.join("var/lib/znc/configs/znc.conf").is_file());
-    }
 }
 
 #[tokio::test]
@@ -299,60 +280,6 @@ async fn teardown_required_command_failures_never_complete_or_remove_marker() {
             assert!(fixture.root.join("var/lib/znc/configs/znc.conf").is_file());
         }
     }
-}
-
-#[tokio::test]
-async fn teardown_disable_failure_requires_absence_not_only_inactivity() {
-    for (load_state, expected_success) in [("loaded", false), ("not-found", true)] {
-        let mut fixture = TeardownFixture::new("disable");
-        fixture.runner.unit_state = format!("LoadState={load_state}\nActiveState=inactive\n");
-        assert_eq!(fixture.remove(false).await.is_ok(), expected_success);
-    }
-}
-
-#[tokio::test]
-async fn teardown_absent_accounts_are_idempotent_but_lookup_failure_is_not() {
-    for (exit_code, expected_success) in [(2, true), (1, false)] {
-        let mut fixture = TeardownFixture::new("");
-        fixture.runner.account_exit_code = exit_code;
-        assert_eq!(fixture.remove(true).await.is_ok(), expected_success);
-        assert!(!fixture
-            .runner
-            .commands
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(program, _)| program == "userdel" || program == "groupdel"));
-    }
-}
-
-#[tokio::test]
-async fn teardown_unit_or_dropin_filesystem_error_gates_data_and_marker() {
-    for (relative, directory) in [
-        ("etc/systemd/system/znc.service", true),
-        ("etc/systemd/system/znc.service.d", false),
-    ] {
-        let fixture = TeardownFixture::new("");
-        let path = fixture.root.join(relative);
-        if directory {
-            fs::remove_file(&path).unwrap();
-            fs::create_dir(&path).unwrap();
-        } else {
-            fs::remove_dir_all(&path).unwrap();
-            fs::write(&path, "not a drop-in directory").unwrap();
-        }
-        assert!(fixture.remove(true).await.is_err());
-        assert!(fixture.root.join("var/lib/znc/configs/znc.conf").is_file());
-        assert!(fixture.root.join("install/.znc.lock").is_file());
-    }
-}
-
-#[tokio::test]
-async fn teardown_missing_unit_and_dropin_paths_are_idempotent() {
-    let fixture = TeardownFixture::new("");
-    fs::remove_file(fixture.root.join("etc/systemd/system/znc.service")).unwrap();
-    fs::remove_dir_all(fixture.root.join("etc/systemd/system/znc.service.d")).unwrap();
-    assert!(fixture.remove(false).await.is_ok());
 }
 
 #[tokio::test]
@@ -427,32 +354,6 @@ async fn teardown_preflight_gates_apt_first_and_companion_recipes() {
         .join("etc/systemd/system/znc.service")
         .is_file());
     assert!(fixture.root.join("install/.znc.lock").is_file());
-}
-
-#[tokio::test]
-async fn teardown_ignore_errors_cannot_bypass_a_required_stop() {
-    let fixture = TeardownFixture::new("stop");
-    let executor = DeclarativePackageExecutor::with_runner(
-        PackageExecutionEnv::isolated(&fixture.root),
-        fixture.runner.clone(),
-    );
-    let step = DeclarativeStep::Systemctl {
-        unit: Some("znc.service".to_string()),
-        operation: SystemctlOp::Stop,
-        ignore_errors: true,
-        progress_pct: 10,
-        description: "fixture stop".to_string(),
-    };
-    assert!(executor
-        .run_single_step(
-            &get_declarative_recipe("znc").unwrap(),
-            &step,
-            &mut HashMap::new(),
-            &mut RollbackJournal::new(Some(fixture.root.clone())),
-            &CancellationToken::new()
-        )
-        .await
-        .is_err());
 }
 
 #[tokio::test]

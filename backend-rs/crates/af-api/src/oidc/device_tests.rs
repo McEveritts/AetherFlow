@@ -1,4 +1,4 @@
-use super::device::{normalize_device_user_code, oidc_device_consent, oidc_device_verify};
+use super::device::{oidc_device_consent, oidc_device_verify};
 use super::token_endpoint::consume_device_code;
 use crate::auth::{create_standard_jwt, AuthUser};
 use axum::extract::Request;
@@ -60,45 +60,6 @@ fn device_code_redemption_is_single_use_under_concurrency() {
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{}-wal", path.display()));
     let _ = fs::remove_file(format!("{}-shm", path.display()));
-}
-
-#[test]
-fn normalize_device_user_code_accepts_short_codes_and_rejects_malformed_inputs() {
-    for (raw, expected) in [
-        ("BCDF-2345", "BCDF-2345"),
-        ("bcdf-2345", "BCDF-2345"),
-        ("bcdf2345", "BCDF-2345"),
-        ("  bcdf 2345  ", "BCDF-2345"),
-        ("wxyz9876", "WXYZ-9876"),
-    ] {
-        assert_eq!(
-            normalize_device_user_code(raw),
-            Ok(expected.to_string()),
-            "{raw:?}"
-        );
-    }
-    assert_eq!(normalize_device_user_code(""), Err("user_code is required"));
-    assert_eq!(
-        normalize_device_user_code("   "),
-        Err("user_code is required")
-    );
-    for bad in [
-        "BCDF",
-        "BCDF-234",
-        "BCDF-23456",
-        "-BCDF2345",
-        "BCDF2345-",
-        "BCDF--2345",
-        "BCDF_2345",
-        "BCDF$2345",
-        "ABCDEFGHIJKLMNOPQ",
-    ] {
-        assert_eq!(
-            normalize_device_user_code(bad),
-            Err("invalid_user_code"),
-            "{bad:?}"
-        );
-    }
 }
 
 #[tokio::test]

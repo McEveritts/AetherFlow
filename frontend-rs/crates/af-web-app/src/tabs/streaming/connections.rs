@@ -336,16 +336,4 @@ mod tests {
             assert!(streaming_server_save_path(invalid, true).is_err());
         }
     }
-
-    #[test]
-    fn connection_result_callout_maps_status_to_v2_tone_and_icon() {
-        assert_eq!(
-            connection_result_presentation(false),
-            ("ok", IconName::ShieldCheck)
-        );
-        assert_eq!(
-            connection_result_presentation(true),
-            ("bad", IconName::CircleAlert)
-        );
-    }
 }

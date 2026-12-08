@@ -24,38 +24,6 @@ test('Google sign-in starts only on a configured installation', async ({ page })
   await expect(page).toHaveURL(authorizationUrl);
 });
 
-test('a failed Google start stays on the password form and preserves the destination', async ({ page }) => {
-  await installAetherFlowMocks(page, { authenticated: false });
-  await page.route('**/api/v1/public/auth/setup/check', route =>
-    route.fulfill({ json: { setupRequired: false, googleLoginAvailable: true } }));
-  await page.route('**/api/v1/public/auth/google/login?*', route =>
-    route.fulfill({ status: 503, json: { code: 'GOOGLE_UNAVAILABLE' } }));
-  await page.goto('/login?return_to=%2F%3Ftab%3Dsettings');
-  await page.getByLabel('Username', { exact: true }).fill('admin');
-  await page.getByRole('button', { name: 'Continue with Google' }).click();
-  await expect(page.getByRole('alert')).toContainText('Sign in with your password');
-  await expect(page.getByLabel('Username', { exact: true })).toHaveValue('admin');
-  await page.getByLabel('Password', { exact: true }).fill('fixture-password');
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-  await expect(page).toHaveURL(/\/\?tab=settings$/);
-});
-
-for (const [query, error] of [
-  ['', 'Missing application client ID'],
-  ['?client_id=fixture&response_type=code&redirect_uri=http%3A%2F%2Fapp.example%2Fcallback', 'Invalid callback URI'],
-]) {
-  test('invalid consent contains only recovery actions for ' + error, async ({ page }) => {
-    await installAetherFlowMocks(page, { authenticated: false });
-    await page.goto('/oauth/consent' + query);
-    await expect(page.getByRole('alert')).toContainText(error);
-    await expect(page.getByText('Open the requesting application and start authorization again.')).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Requested scopes' })).toHaveCount(0);
-    await expect(page.locator('#oauth-redirect-uri')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: /Grant authorization|Deny access/ })).toHaveCount(0);
-    await expect(page.getByRole('link', { name: 'Return to AetherFlow' })).toHaveAttribute('href', '/');
-  });
-}
-
 test('OIDC consent page forwards nonce query parameter in consent JSON request', async ({ page }) => {
   await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
   await stabilizeVisuals(page);

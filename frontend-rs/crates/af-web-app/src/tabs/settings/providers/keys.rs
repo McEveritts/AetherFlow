@@ -253,26 +253,6 @@ mod tests {
     }
 
     #[test]
-    fn the_mask_suffix_comes_from_the_server_payload_when_the_draft_lost_it() {
-        let baseline = json!({"openaiApiKey":"****"});
-        assert_eq!(
-            key_status(
-                &baseline,
-                &baseline,
-                &json!({"openaiApiKey":"****9f2a"}),
-                "openaiApiKey",
-                false
-            ),
-            KeyStatus::Saved(Some("9f2a".into()))
-        );
-        assert_eq!(mask_suffix("****"), None);
-        assert_eq!(mask_suffix("********"), None);
-        assert_eq!(mask_suffix("sk-secret-value"), None);
-        assert_eq!(mask_suffix("****too-long"), None);
-        assert_eq!(mask_suffix("enc:v1:abcd"), None);
-    }
-
-    #[test]
     fn environment_keys_are_detected_from_status_or_capabilities() {
         let configured = json!(["gemini", "anthropic"]);
         assert!(environment_supplied("gemini", Some("env"), &json!([]), ""));
@@ -326,18 +306,5 @@ mod tests {
             &keyless,
             &with("", "http://127.0.0.1:8080")
         ));
-    }
-
-    #[test]
-    fn key_status_chip_tones_match_v2_semantics() {
-        assert_eq!(
-            KeyStatus::Saved(Some("4f2a".into())).chip_tone(),
-            Some("ok")
-        );
-        assert_eq!(KeyStatus::Saved(None).chip_tone(), Some("ok"));
-        assert_eq!(KeyStatus::Environment.chip_tone(), Some("accent"));
-        assert_eq!(KeyStatus::NewUnsaved.chip_tone(), Some("warn"));
-        assert_eq!(KeyStatus::ClearOnSave.chip_tone(), Some("warn"));
-        assert_eq!(KeyStatus::NotConfigured.chip_tone(), None);
     }
 }

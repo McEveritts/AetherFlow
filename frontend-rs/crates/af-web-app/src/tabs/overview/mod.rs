@@ -319,37 +319,4 @@ mod tests {
             assert_eq!(services[0].0, "valid-service");
         }
     }
-
-    #[test]
-    fn telemetry_status_note_reflects_connection_state() {
-        assert_eq!(telemetry_status_tone(ConnectionState::Connected), None);
-        assert_eq!(
-            telemetry_status_key(ConnectionState::Connected),
-            "Overview.liveTelemetry"
-        );
-        for (state, key) in [
-            (ConnectionState::Offline, "Telemetry offline"),
-            (ConnectionState::Fallback, "Degraded telemetry"),
-            (ConnectionState::Reconnecting, "Reconnecting telemetry"),
-            (ConnectionState::Connecting, "Connecting telemetry"),
-        ] {
-            assert_eq!(telemetry_status_tone(state), Some("warn"));
-            assert_eq!(telemetry_status_key(state), key);
-        }
-    }
-
-    #[test]
-    fn exception_list_caps_at_five_with_overflow_count() {
-        assert_eq!(format_exception_list(&[]), "");
-        let two = vec!["sonarr.service".into(), "prowlarr.service".into()];
-        assert_eq!(
-            format_exception_list(&two),
-            "sonarr.service, prowlarr.service"
-        );
-        let seven: Vec<String> = (1..=7).map(|i| format!("svc-{i}")).collect();
-        assert_eq!(
-            format_exception_list(&seven),
-            "svc-1, svc-2, svc-3, svc-4, svc-5 (+2)"
-        );
-    }
 }

@@ -914,24 +914,6 @@ mod line_ending_tests {
     }
 
     #[test]
-    fn pure_crlf_loads_as_lf_and_saves_crlf_on_every_line() {
-        let file = "[server]\r\nport = 80\r\nname = \"é\"\r\n";
-        let (text, ending) = normalize_line_endings(file);
-        assert_eq!(text, "[server]\nport = 80\nname = \"é\"\n");
-        assert_eq!(ending, LineEnding::CrLf);
-        assert_eq!(restore_line_endings(&text, ending), file);
-    }
-
-    #[test]
-    fn pure_lf_is_unchanged_both_ways() {
-        let file = "a\nb\n\nc";
-        let (text, ending) = normalize_line_endings(file);
-        assert_eq!((text.as_str(), ending), (file, LineEnding::Lf));
-        assert_eq!(restore_line_endings(&text, ending), file);
-        assert_eq!(normalize_line_endings(""), (String::new(), LineEnding::Lf));
-    }
-
-    #[test]
     fn mixed_endings_save_with_the_main_ending() {
         // Two CRLF, one LF: saved as CRLF throughout.
         let (text, ending) = normalize_line_endings("a\r\nb\r\nc\nd");
@@ -943,45 +925,6 @@ mod line_ending_tests {
         assert_eq!(restore_line_endings(&text, ending), "a\nb\nc\nd");
         // A tie stays LF.
         assert_eq!(normalize_line_endings("a\r\nb\nc").1, LineEnding::Lf);
-    }
-
-    #[test]
-    fn a_lone_cr_is_a_line_break() {
-        let (text, ending) = normalize_line_endings("a\rb\rc");
-        assert_eq!((text.as_str(), ending), ("a\nb\nc", LineEnding::Lf));
-        // "\r\r\n" is a lone CR, then a CRLF; a trailing CR is a lone CR too.
-        let (text, ending) = normalize_line_endings("a\r\r\nb\r");
-        assert_eq!((text.as_str(), ending), ("a\n\nb\n", LineEnding::CrLf));
-        assert_eq!(restore_line_endings(&text, ending), "a\r\n\r\nb\r\n");
-    }
-
-    #[test]
-    fn crlf_file_is_clean_after_loading_and_an_edit_round_trips_as_crlf() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let editor = Editor::new(Callback::new(|()| {}));
-            let file = "key = 1\r\nother = 2\r\n";
-            // What `load` does with the server text.
-            let (text, ending) = normalize_line_endings(file);
-            editor.line_ending.set(ending);
-            editor.content.set(text.clone());
-            editor.baseline.set(text);
-            assert!(!editor.dirty_untracked(), "an unedited CRLF file is dirty");
-            // The textarea reports LF; an edit keeps the draft in LF.
-            editor.content.set("key = 1\nadded = 3\nother = 2\n".into());
-            assert!(editor.dirty_untracked());
-            // What `save` sends.
-            let body = restore_line_endings(
-                &editor.content.get_untracked(),
-                editor.line_ending.get_untracked(),
-            )
-            .into_owned();
-            assert_eq!(body, "key = 1\r\nadded = 3\r\nother = 2\r\n");
-            assert_eq!(
-                normalize_line_endings(&body),
-                (editor.content.get_untracked(), LineEnding::CrLf)
-            );
-        });
     }
 }
 

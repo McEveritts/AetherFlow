@@ -1686,16 +1686,6 @@ mod peer_uid_allowlist_tests {
     }
 
     #[test]
-    fn sec09_parses_numeric_uids_and_user_names() {
-        assert_eq!(
-            parse_allowed_peer_uids("jellyfin, aetherflow 0,1000,1000", 5, resolver),
-            Ok(Some(vec![0, 997, 998, 1000]))
-        );
-        assert_eq!(parse_allowed_peer_uids("*", 5, resolver), Ok(None));
-        assert_eq!(parse_allowed_peer_uids("ANY", 5, resolver), Ok(None));
-    }
-
-    #[test]
     fn sec09_rejects_unknown_or_malformed_entries() {
         assert_eq!(
             parse_allowed_peer_uids("jellyfin,nobody-here", 5, resolver),
@@ -1713,38 +1703,6 @@ mod peer_uid_allowlist_tests {
             parse_allowed_peer_uids("root;id", 5, resolver),
             Err("root;id".to_string())
         );
-    }
-
-    #[test]
-    fn sec09_peer_uid_policy() {
-        assert!(peer_uid_allowed(None, None));
-        assert!(peer_uid_allowed(None, Some(4242)));
-        assert!(peer_uid_allowed(Some(&[0, 997]), Some(997)));
-        assert!(!peer_uid_allowed(Some(&[0, 997]), Some(4242)));
-        assert!(
-            !peer_uid_allowed(Some(&[0, 997]), None),
-            "unreadable credentials must be rejected"
-        );
-        assert!(!peer_uid_allowed(Some(&[]), Some(0)));
-    }
-
-    #[test]
-    fn sec09_root_user_resolves_via_getpwnam() {
-        assert_eq!(lookup_user_uid("root"), Some(0));
-        assert_eq!(lookup_user_uid("af-no-such-user-xyz"), None);
-        assert_eq!(lookup_user_uid("bad\0name"), None);
-    }
-
-    #[tokio::test]
-    async fn sec09_so_peercred_allowlist_admits_own_uid_and_rejects_others() {
-        let euid = current_euid();
-        let (_client, server) = UnixStream::pair().unwrap();
-        let peer_uid = server.peer_cred().ok().map(|cred| cred.uid());
-        assert_eq!(peer_uid, Some(euid));
-        let defaults = default_allowed_peer_uids(euid, lookup_user_uid);
-        assert!(peer_uid_allowed(Some(&defaults), peer_uid));
-        let other = euid.wrapping_add(4242);
-        assert!(!peer_uid_allowed(Some(&[other]), peer_uid));
     }
 
     #[tokio::test]

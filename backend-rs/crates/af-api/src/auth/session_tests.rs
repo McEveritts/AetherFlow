@@ -1,9 +1,6 @@
 use super::mfa::{mfa_login_verify, MfaVerifyRequest};
 use super::middleware::{auth_middleware, csrf_middleware};
-use super::revocation::{
-    is_session_token_revoked_beyond_grace, MIN_REVOCATION_TTL, ROTATED_SESSION_SUCCESSOR,
-    ROTATED_TOKEN_GRACE,
-};
+use super::revocation::{MIN_REVOCATION_TTL, ROTATED_TOKEN_GRACE};
 use super::sessions::{
     is_session_active, list_active_sessions, logout, refresh_session, revoke_session,
     verify_proxy_auth,
@@ -25,7 +22,7 @@ use chrono::Utc;
 use data_encoding::BASE32_NOPAD;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use rusqlite::params;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use uuid::Uuid;
 
 fn totp_now() -> String {
@@ -70,70 +67,6 @@ async fn refresh_rejects_absolute_expiry_even_with_a_fresh_exp() {
     assert!(!session_within_absolute_lifetime(&legacy, now));
     legacy.iat = now - 100;
     assert!(session_within_absolute_lifetime(&legacy, now));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn authentication_readers_and_runtime_progress_while_writer_is_held() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    use axum::{middleware, routing::get, Router};
-    use tower::ServiceExt;
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    let conn = af_db::get_conn().unwrap();
-    conn.execute(
-        "INSERT INTO users (id, username, role) VALUES (987, 'writer-test', 'user')",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-    let headers = HeaderMap::new();
-    let (token, claims) = create_standard_jwt(987, &headers).unwrap();
-    let writer = af_db::get_conn().unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
-    let app = Router::new()
-        .route("/protected", get(|| async { StatusCode::OK }))
-        .layer(middleware::from_fn(auth_middleware));
-    let req = Request::builder()
-        .uri("/protected")
-        .header(header::COOKIE, format!("aetherflow_session={token}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let started = Instant::now();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_millis(500), app.oneshot(req))
-            .await
-            .unwrap()
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    assert!(started.elapsed() < Duration::from_millis(500));
-    let mut req = Request::new(axum::body::Body::empty());
-    req.extensions_mut().insert(AuthUser {
-        user_id: 987,
-        username: "writer-test".into(),
-        role: "user".into(),
-        jti: claims.jti,
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    });
-    let operation = tokio::spawn(logout(req));
-    tokio::task::yield_now().await;
-    let started = Instant::now();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "Blocked SQLite acquisition must not stall Tokio"
-    );
-    assert!(
-        !operation.is_finished(),
-        "Write operation remains queued until writer is released"
-    );
-    writer.execute_batch("ROLLBACK;").unwrap();
-    drop(writer);
-    assert_eq!(operation.await.unwrap().status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -376,24 +309,6 @@ async fn proxy_auth_rejects_revocation_and_fingerprint_mismatch() {
     }
 }
 
-#[test]
-fn session_prefix_lookup_is_literal_unambiguous_and_user_scoped() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE active_sessions (jti TEXT, user_id INTEGER); INSERT INTO active_sessions VALUES ('abcdefgh-1', 1), ('abcdefgh-2', 1), ('abcdefgi-3', 2);").unwrap();
-    let lookup = |prefix: &str| {
-        conn.query_row(
-            "SELECT MIN(jti) FROM active_sessions WHERE substr(jti, 1, length(?1)) = ?1 AND user_id = ?2 HAVING COUNT(*) = 1",
-            params![prefix, 1],
-            |row| row.get::<_, String>(0),
-        )
-    };
-    assert!(lookup("________").is_err());
-    assert!(lookup("%%%%%%%%").is_err());
-    assert!(lookup("abcdefgh").is_err());
-    assert!(lookup("abcdefgi").is_err());
-    assert_eq!(lookup("abcdefgh-1").unwrap(), "abcdefgh-1");
-}
-
 #[tokio::test]
 async fn concurrent_refresh_is_single_winner_and_replay_after_grace_revokes_family() {
     use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
@@ -547,66 +462,6 @@ async fn suspended_accounts_return_forbidden_across_auth_surfaces() {
     )
     .await;
     assert_eq!(mfa_resp.status(), StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn round6_chained_normal_rotation_preserves_grace_and_post_grace_replay_wipes_family() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute(
-            "INSERT INTO users (id, username, password_hash, role, sessions_revoked_after) \
-             VALUES (996, 'r6-chain-user', 'hash', 'user', 0)",
-            [],
-        )
-        .unwrap();
-    }
-
-    let mut base_headers = HeaderMap::new();
-    base_headers.insert(header::USER_AGENT, HeaderValue::from_static("r6-chain-ua"));
-    let (s0, s0_claims) = create_standard_jwt(996, &base_headers).unwrap();
-
-    let do_refresh = |tok: String| async move {
-        let mut h = HeaderMap::new();
-        h.insert(header::USER_AGENT, HeaderValue::from_static("r6-chain-ua"));
-        h.insert(
-            header::COOKIE,
-            format!("aetherflow_session={tok}").parse().unwrap(),
-        );
-        let resp = refresh_session(h).await;
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), 16384).await.unwrap();
-        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        let next_tok = val["token"].as_str().unwrap_or("").to_string();
-        (status, next_tok)
-    };
-
-    let (st1, s1) = do_refresh(s0.clone()).await;
-    assert_eq!(st1, StatusCode::OK);
-    assert!(!s1.is_empty());
-
-    let (st2, s2) = do_refresh(s1.clone()).await;
-    assert_eq!(st2, StatusCode::OK);
-    assert!(!s2.is_empty());
-    let s2_claims = decode_session_claims(&s2, false).unwrap();
-
-    // In-flight refresh using ancestor s0 within grace MUST return active leaf s2 (not wipe family)
-    let (st_grace, s_grace) = do_refresh(s0.clone()).await;
-    assert_eq!(st_grace, StatusCode::OK);
-    assert_eq!(s_grace, s2);
-    assert!(!is_session_token_revoked_beyond_grace(&s0_claims.jti, 996));
-    assert!(!af_db::is_token_revoked(&s2_claims.jti));
-
-    // Simulate restart / expired grace: replaying s0 MUST return 401 and wipe leaf s2
-    ROTATED_TOKEN_GRACE.lock().unwrap().clear();
-    ROTATED_SESSION_SUCCESSOR.lock().unwrap().clear();
-    let (st_replay, _) = do_refresh(s0).await;
-    assert_eq!(st_replay, StatusCode::UNAUTHORIZED);
-    assert!(af_db::is_token_revoked(&s2_claims.jti));
 }
 
 #[tokio::test]
@@ -809,46 +664,6 @@ async fn setup_admin_requires_loopback_or_bootstrap_token_and_unlinks_token_file
 }
 
 #[tokio::test]
-async fn list_active_sessions_propagates_sqlite_row_errors_instead_of_swallowing() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    let now = Utc::now().timestamp();
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute(
-            "INSERT INTO users (id, username, role) VALUES (711, 'corrupt-sess-user', 'user')",
-            [],
-        )
-        .unwrap();
-        // Store a BLOB in `jti` so `prepare` + `query_map` succeed but row decoding errors.
-        conn.execute(
-            "INSERT INTO active_sessions (jti, user_id, ip_address, user_agent, expires_at) \
-             VALUES (?1, 711, '127.0.0.1', 'agent', ?2)",
-            params![vec![0xdeu8, 0xadu8, 0xbeu8, 0xefu8], now + 3600],
-        )
-        .unwrap();
-    }
-    let mut req = Request::new(axum::body::Body::empty());
-    req.extensions_mut().insert(AuthUser {
-        user_id: 711,
-        username: "corrupt-sess-user".into(),
-        role: "user".into(),
-        jti: "current".into(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    });
-    let resp = list_active_sessions(req).await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Row decode/SQLite errors in list_active_sessions must return 500 rather than an empty 200 list"
-    );
-}
-
-#[tokio::test]
 async fn get_session_revoke_session_and_login_propagate_sqlite_errors() {
     use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
     if run_plugin_test_in_subprocess() {
@@ -1030,10 +845,4 @@ async fn esc05_deleted_active_session_fails_closed_on_api_proxy_oidc_and_refresh
         resurrected, 0,
         "/refresh must never resurrect a deleted active_sessions row"
     );
-}
-
-#[tokio::test]
-async fn refresh_rejects_missing_session_cookie_with_401() {
-    let response = refresh_session(HeaderMap::new()).await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

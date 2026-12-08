@@ -5,8 +5,6 @@ mod fs_mutators;
 mod master_creds;
 mod native_specs;
 
-#[cfg(test)]
-use apply::service_units_changed;
 pub use apply::{apply_host_config, has_config_root};
 pub(crate) use apply::{
     apply_host_config_with_state, blueprint_base_domain, is_transmission_config_alias,

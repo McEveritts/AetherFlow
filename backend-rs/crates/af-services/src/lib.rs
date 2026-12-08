@@ -60,11 +60,11 @@ pub use catalog::{
     authorize_service_control_target, get_package_catalog, get_packages, get_packages_with_jobs,
     resolve_owning_package_id, CORE_SERVICE_IDS, PACKAGE_LIFECYCLE_MUTEX,
 };
-#[cfg(test)]
-use catalog::{config_search_candidates, read_catalog_file, CATALOG_READ_COUNT};
 use catalog::{
     launch_target, package_lock_installed, populate_package_core_statuses, INVENTORY_CORE_UNITS,
 };
+#[cfg(test)]
+use catalog::{read_catalog_file, CATALOG_READ_COUNT};
 
 pub use service_control::{
     control_service, control_service_with_manager, is_service_control_timeout, runner_systemctl,

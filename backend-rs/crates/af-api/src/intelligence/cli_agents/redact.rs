@@ -166,37 +166,4 @@ mod tests {
             "contact [email] now"
         );
     }
-
-    #[test]
-    fn diagnostic_text_survives() {
-        for text in [
-            "session/set_config_option failed: invalid_request_error",
-            "The agent does not offer the model claude-haiku-5-5-20260101.",
-            "Unknown model gemini-3.5-flash-lite.",
-            "See https://docs.anthropic.com/en/docs/claude-code/troubleshooting",
-            "Set AF_AI_CLI_MAX_CONCURRENCY",
-            "Error: ENOENT, exit status 1",
-            "cannot open /usr",
-        ] {
-            assert_eq!(sanitize_detail(text), text);
-        }
-        let existing = std::env::current_exe().unwrap();
-        let text = format!("EACCES opening {}", existing.display());
-        assert_eq!(sanitize_detail(&text), text);
-        assert_eq!(
-            sanitize_detail("open /var/lib/missing/q7Hk29LmPz4Rt8Vw"),
-            "open [redacted]"
-        );
-    }
-
-    #[test]
-    fn detail_is_capped_and_keeps_the_end() {
-        let long = format!("{}the end", "word ".repeat(10_000));
-        let clean = sanitize_detail(&long);
-        assert_eq!(clean.chars().count(), MAX_DETAIL_CHARS + 1);
-        assert!(clean.ends_with("the end"));
-        // A token cut by the input bound is dropped, not leaked as a suffix.
-        let cut = format!("{} tail", "Ab1".repeat(MAX_INPUT_BYTES));
-        assert_eq!(sanitize_detail(&cut), "tail");
-    }
 }

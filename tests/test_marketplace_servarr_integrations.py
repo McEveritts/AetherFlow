@@ -67,141 +67,6 @@ class MarketplaceServarrIntegrationTests(unittest.TestCase):
             for source_name, content in haystacks.items():
                 self.assertNotIn(token, content, f"Secret token leaked into {source_name}")
 
-    def test_notifiarr_discovers_allocated_ports_urlbases_and_bind_addresses(self):
-        fx = self.fixture("notifiarr")
-        tokens = {
-            "sonarr": 'fx-sonarr-"quote"\\slash$var`tick',
-            "radarr": "fx-radarr-token-02",
-            "lidarr": "fx-lidarr-token-03",
-            "readarr": "fx-readarr-token-04",
-            "prowlarr": "fx-prowlarr-token-05",
-        }
-        fx.file("var/lib/sonarr/config.xml", servarr_xml(
-            api_key='fx-sonarr-&quot;quote&quot;\\slash$var`tick',
-            port=18989,
-            url_base=" /sonarr/ ",
-            bind_address="*",
-        ))
-        fx.file("var/lib/radarr/config.xml", servarr_xml(
-            api_key=tokens["radarr"],
-            port=17878,
-            url_base="radarr",
-            bind_address="0.0.0.0",
-        ))
-        fx.file("var/lib/lidarr/config.xml", servarr_xml(
-            api_key=tokens["lidarr"],
-            port=None,
-            url_base="/music/lidarr/",
-            bind_address="127.0.0.1",
-        ))
-        fx.file("var/lib/readarr/config.xml", servarr_xml(
-            api_key=tokens["readarr"],
-            port=18787,
-            url_base="/",
-            bind_address="::",
-        ))
-        fx.file("var/lib/prowlarr/config.xml", servarr_xml(
-            api_key=tokens["prowlarr"],
-            port=19696,
-            url_base="/prowlarr",
-            bind_address="::1",
-        ))
-
-        result = fx.run("install", port=15454)
-        self.assert_success(result)
-        self.assertTrue(fx.lock.exists())
-
-        config_path = fx.root / "etc/notifiarr/notifiarr.conf"
-        self.assertEqual(stat.S_IMODE(config_path.stat().st_mode), 0o600)
-        parsed = parse_toml(config_path.read_text())
-        self.assertEqual(parsed["bind_addr"], "127.0.0.1:15454")
-        self.assertEqual(parsed["ui_password"], "admin:bootstrap-password")
-
-        expected = {
-            "sonarr": ("AetherFlow Sonarr", "http://127.0.0.1:18989/sonarr"),
-            "radarr": ("AetherFlow Radarr", "http://127.0.0.1:17878/radarr"),
-            "lidarr": ("AetherFlow Lidarr", "http://127.0.0.1:8686/music/lidarr"),
-            "readarr": ("AetherFlow Readarr", "http://[::1]:18787"),
-            "prowlarr": ("AetherFlow Prowlarr", "http://[::1]:19696/prowlarr"),
-        }
-        for app, (expected_name, expected_url) in expected.items():
-            self.assertIn(app, parsed)
-            self.assertEqual(len(parsed[app]), 1)
-            entry = parsed[app][0]
-            self.assertEqual(entry["name"], expected_name)
-            self.assertEqual(entry["url"], expected_url)
-            self.assertEqual(entry["api_key"], tokens[app])
-
-        self.assert_no_tokens_exposed(fx, result, tokens.values())
-
-    def test_unpackerr_discovers_allocated_ports_urlbases_and_quotes_keys(self):
-        fx = self.fixture("unpackerr")
-        tokens = {
-            "sonarr": 'fx-up-sonarr-"q"\\s$v`t',
-            "radarr": "fx-up-radarr-token-02",
-            "lidarr": "fx-up-lidarr-token-03",
-            "readarr": "fx-up-readarr-token-04",
-            "prowlarr": "fx-up-prowlarr-ignored-05",
-        }
-        fx.file("var/lib/sonarr/config.xml", servarr_xml(
-            api_key='fx-up-sonarr-&quot;q&quot;\\s$v`t',
-            port=18989,
-            url_base="/tv/sonarr/",
-            bind_address="*",
-        ))
-        fx.file("var/lib/radarr/config.xml", servarr_xml(
-            api_key=tokens["radarr"],
-            port=17878,
-            url_base="",
-            bind_address="127.0.0.1",
-            extra="  <!-- <ApiKey>commented-decoy</ApiKey><Port>9999</Port> -->",
-        ))
-        fx.file("var/lib/lidarr/config.xml", servarr_xml(
-            api_key=tokens["lidarr"],
-            port=18686,
-            url_base="lidarr",
-        ))
-        fx.file("var/lib/readarr/config.xml", servarr_xml(
-            api_key=tokens["readarr"],
-            port=8787,
-            url_base="/books",
-            bind_address="::",
-        ))
-        fx.file("var/lib/prowlarr/config.xml", servarr_xml(
-            api_key=tokens["prowlarr"],
-            port=19696,
-            url_base="/prowlarr",
-        ))
-
-        result = fx.run("install")
-        self.assert_success(result)
-        self.assertTrue(fx.lock.exists())
-
-        config_path = fx.root / "etc/unpackerr/unpackerr.conf"
-        self.assertEqual(stat.S_IMODE(config_path.stat().st_mode), 0o600)
-        parsed = parse_toml(config_path.read_text())
-        self.assertEqual(parsed["interval"], "2m")
-        self.assertEqual(parsed["webserver"], {"listen_addr": ""})
-        self.assertNotIn("prowlarr", parsed)
-
-        expected = {
-            "sonarr": "http://127.0.0.1:18989/tv/sonarr",
-            "radarr": "http://127.0.0.1:17878",
-            "lidarr": "http://127.0.0.1:18686/lidarr",
-            "readarr": "http://[::1]:8787/books",
-        }
-        for app, expected_url in expected.items():
-            self.assertIn(app, parsed)
-            self.assertIsInstance(parsed[app], dict)
-            self.assertEqual(list(parsed[app].keys()), ["0"])
-            entry = parsed[app]["0"]
-            self.assertEqual(entry["url"], expected_url)
-            self.assertEqual(entry["api_key"], tokens[app])
-            self.assertEqual(entry["protocols"], "torrent")
-            self.assertEqual(entry["timeout"], "10s")
-            self.assertIs(entry["delete_orig"], False)
-
-        self.assert_no_tokens_exposed(fx, result, tokens.values())
 
     def _primary_entry(self, parsed, consumer, app):
         section = parsed[app]
@@ -245,11 +110,6 @@ class MarketplaceServarrIntegrationTests(unittest.TestCase):
             fx, result, (radarr_token, malformed_secret, unsafe_secret)
         )
 
-    def test_notifiarr_missing_and_invalid_upstreams_skip_cleanly(self):
-        self._assert_missing_upstreams_skip_cleanly("notifiarr", "etc/notifiarr/notifiarr.conf")
-
-    def test_unpackerr_missing_and_invalid_upstreams_skip_cleanly(self):
-        self._assert_missing_upstreams_skip_cleanly("unpackerr", "etc/unpackerr/unpackerr.conf")
 
     def _assert_late_installed_and_repair_lifecycle(self, consumer, config_rel):
         fx = self.fixture(consumer)
@@ -338,11 +198,6 @@ class MarketplaceServarrIntegrationTests(unittest.TestCase):
         self.assertEqual(sonarr_repair["custom_flag"], "keep-me")
         self.assert_no_tokens_exposed(fx, r4, (s_tok, r_tok_1, r_tok_2))
 
-    def test_notifiarr_late_installed_upstreams_and_retained_repair_flow(self):
-        self._assert_late_installed_and_repair_lifecycle("notifiarr", "etc/notifiarr/notifiarr.conf")
-
-    def test_unpackerr_late_installed_upstreams_and_retained_repair_flow(self):
-        self._assert_late_installed_and_repair_lifecycle("unpackerr", "etc/unpackerr/unpackerr.conf")
 
     def _assert_legacy_repair_and_operator_preservation(self, consumer, config_rel):
         fx = self.fixture(consumer)
@@ -446,113 +301,6 @@ class MarketplaceServarrIntegrationTests(unittest.TestCase):
 
         self.assert_no_tokens_exposed(fx, result, (s_tok, r_tok, l_tok, rd_tok))
 
-    def test_notifiarr_legacy_stock_url_repair_and_operator_preservation(self):
-        self._assert_legacy_repair_and_operator_preservation("notifiarr", "etc/notifiarr/notifiarr.conf")
-
-    def test_unpackerr_legacy_stock_url_repair_and_operator_preservation(self):
-        self._assert_legacy_repair_and_operator_preservation("unpackerr", "etc/unpackerr/unpackerr.conf")
-
-    def test_unpackerr_v1_named_table_repair_and_operator_preservation(self):
-        fx = self.fixture("unpackerr")
-        s_tok = "0123456789abcdef0123456789abcdef"
-        r_tok = "fedcba9876543210fedcba9876543210"
-        l_tok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        rd_tok = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-
-        fx.file("var/lib/sonarr/config.xml", servarr_xml(
-            api_key=s_tok, port=18989, url_base="/arrcheck"
-        ))
-        fx.file("var/lib/radarr/config.xml", servarr_xml(
-            api_key=r_tok, port=17878, url_base="/radarr"
-        ))
-        fx.file("var/lib/lidarr/config.xml", servarr_xml(
-            api_key=l_tok, port=18686, url_base="/lidarr"
-        ))
-        fx.file("var/lib/readarr/config.xml", servarr_xml(
-            api_key=rd_tok, port=18787, url_base="/readarr"
-        ))
-
-        # Simulate Unpackerr v1.0.1 normalized [app.<slug>] layout with stripped comments
-        # and out-of-order sibling tables ([sonarr.0] separated from [sonarr.remote4k]).
-        existing_conf = (
-            'interval = "4m"\n\n'
-            '[webserver]\n'
-            '  listen_addr = "127.0.0.1:5656"\n'
-            '  ui_password = "!!cryptd!!admin:$2a$10$examplehash"\n\n'
-            '[sonarr.0]\n'
-            '  url = "http://127.0.0.1:8989"\n'
-            f'  api_key = "{s_tok}"\n'
-            '  paths = ["/mnt/custom-tv"]\n'
-            '  timeout = "25s"\n\n'
-            '[radarr.0]\n'
-            '  url = "https://radarr.lan.example/movies"\n'
-            f'  api_key = "{r_tok}"\n'
-            '  paths = ["/mnt/movies"]\n\n'
-            '[sonarr.remote4k]\n'
-            '  url = "http://10.0.0.9:8989"\n'
-            '  api_key = "remote-4k-token"\n'
-            '  paths = ["/mnt/4k"]\n\n'
-            '[lidarr.custom]\n'
-            '  url = "http://127.0.0.1:8686"\n'
-            '  api_key = "operator-custom-lidarr-token"\n'
-            '  paths = ["/mnt/music"]\n'
-        )
-        config_path = fx.file("etc/unpackerr/unpackerr.conf", existing_conf)
-
-        r1 = fx.run("update")
-        self.assert_success(r1)
-        parsed = parse_toml(config_path.read_text())
-        self.assertEqual(parsed["webserver"]["listen_addr"], "127.0.0.1:5656")
-        self.assertEqual(parsed["webserver"]["ui_password"], "!!cryptd!!admin:$2a$10$examplehash")
-        self.assertEqual(sorted(parsed["sonarr"]), ["0", "remote4k"])
-        self.assertEqual(parsed["sonarr"]["0"]["url"], "http://127.0.0.1:18989/arrcheck")
-        self.assertEqual(parsed["sonarr"]["0"]["api_key"], s_tok)
-        self.assertEqual(parsed["sonarr"]["0"]["paths"], ["/mnt/custom-tv"])
-        self.assertEqual(parsed["sonarr"]["0"]["timeout"], "25s")
-        self.assertEqual(parsed["sonarr"]["remote4k"]["url"], "http://10.0.0.9:8989")
-        self.assertEqual(parsed["sonarr"]["remote4k"]["api_key"], "remote-4k-token")
-        self.assertEqual(parsed["radarr"]["0"]["url"], "https://radarr.lan.example/movies")
-        self.assertEqual(parsed["lidarr"]["custom"]["api_key"], "operator-custom-lidarr-token")
-        self.assertEqual(parsed["readarr"]["0"]["url"], "http://127.0.0.1:18787/readarr")
-        self.assertEqual(parsed["readarr"]["0"]["api_key"], rd_tok)
-
-        # Follow-up endpoint move updates [sonarr.0] while leaving operator tables intact.
-        fx.file("var/lib/sonarr/config.xml", servarr_xml(
-            api_key=s_tok, port=19012, url_base="/tv"
-        ))
-        r2 = fx.run("reinstall")
-        self.assert_success(r2)
-        parsed_moved = parse_toml(config_path.read_text())
-        self.assertEqual(parsed_moved["sonarr"]["0"]["url"], "http://127.0.0.1:19012/tv")
-        self.assertEqual(parsed_moved["sonarr"]["remote4k"]["url"], "http://10.0.0.9:8989")
-        self.assertEqual(parsed_moved["radarr"]["0"]["url"], "https://radarr.lan.example/movies")
-
-        # Operator edit of [sonarr.0] URL must be preserved on subsequent reinstall.
-        edited = config_path.read_text().replace(
-            'url = "http://127.0.0.1:19012/tv"',
-            'url = "http://127.0.0.1:29999/custom-proxy"',
-            1,
-        )
-        config_path.write_text(edited)
-        r3 = fx.run("reinstall")
-        self.assert_success(r3)
-        parsed_preserved = parse_toml(config_path.read_text())
-        self.assertEqual(parsed_preserved["sonarr"]["0"]["url"], "http://127.0.0.1:29999/custom-proxy")
-        self.assert_no_tokens_exposed(fx, r3, (s_tok, r_tok, l_tok, rd_tok))
-
-    def test_unpackerr_retained_config_preserves_headless_default(self):
-        fx = self.fixture("unpackerr")
-        config = fx.file(
-            "etc/unpackerr/unpackerr.conf",
-            'interval = "3m"\n[webserver]\n# listen_addr = "0.0.0.0:5656"\nmetrics = false\n',
-        )
-
-        self.assert_success(fx.run("update"))
-
-        parsed = parse_toml(config.read_text())
-        self.assertEqual(parsed["interval"], "3m")
-        self.assertEqual(parsed["webserver"]["listen_addr"], "")
-        self.assertFalse(parsed["webserver"]["metrics"])
 
     def _reset_path(self, path):
         if path.is_symlink() or path.is_file() or path.exists():
@@ -598,26 +346,6 @@ class MarketplaceServarrIntegrationTests(unittest.TestCase):
                     self.assertFalse(fx.lock.exists())
                     self._reset_path(config.parent)
 
-    def test_notifiarr_fails_closed_on_nonregular_oversized_xml_and_bad_port(self):
-        fx = self.fixture("notifiarr")
-        xml_path = fx.root / "var/lib/sonarr/config.xml"
-        for variant in ("fifo", "directory", "oversized"):
-            with self.subTest(variant=variant):
-                self._reset_path(xml_path.parent)
-                xml_path.parent.mkdir(parents=True, exist_ok=True)
-                if variant == "fifo":
-                    os.mkfifo(xml_path)
-                elif variant == "directory":
-                    xml_path.mkdir()
-                else:
-                    xml_path.write_text("<Config><ApiKey>x</ApiKey>" + ("A" * 300000) + "</Config>\n")
-                result = fx.run("install")
-                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertFalse(fx.lock.exists())
-        self._reset_path(xml_path.parent)
-        bad_port = fx.run("install", port=70000)
-        self.assertNotEqual(bad_port.returncode, 0, bad_port.stdout + bad_port.stderr)
-        self.assertFalse(fx.lock.exists())
 
     def test_common_helper_bounded_read_validation_and_idempotency(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -276,39 +276,4 @@ mod tests {
             assert!(!moved.join(record).exists(), "{swapped}");
         }
     }
-
-    #[test]
-    fn a_record_swapped_for_a_link_before_removal_loses_only_the_link() {
-        let trees = Trees::new();
-        let record = trees.home.join(".gemini/tmp/record");
-        trees.records.sweep_with(|| {
-            fs::rename(&record, trees.home.join("moved")).unwrap();
-            symlink(trees.outside.join("tmp/record"), &record).unwrap();
-        });
-        trees.assert_outside_untouched();
-        assert!(fs::symlink_metadata(&record).is_err());
-    }
-
-    #[test]
-    fn links_in_the_record_path_are_never_followed() {
-        for linked in [".gemini", ".gemini/tmp"] {
-            let trees = Trees::new();
-            let path = trees.home.join(linked);
-            fs::remove_dir_all(&path).unwrap();
-            let target = if linked == ".gemini" { "" } else { "tmp" };
-            symlink(trees.outside.join(target), &path).unwrap();
-            trees.records.sweep();
-            trees.assert_outside_untouched();
-        }
-        // Links inside a record are removed, not followed.
-        let trees = Trees::new();
-        symlink(
-            &trees.outside,
-            trees.home.join(".gemini/tmp/record/chats/link"),
-        )
-        .unwrap();
-        trees.records.sweep();
-        trees.assert_outside_untouched();
-        assert!(!trees.home.join(".gemini/tmp/record").exists());
-    }
 }

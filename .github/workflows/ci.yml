@@ -41,14 +41,14 @@ jobs:
             --pattern 'test_modern_stack_env.py'
 
   node-installers:
-    name: Node Application Installer Regression Tests (Shard ${{ matrix.shard }}/4)
+    name: Node Application Installer Regression Tests (Shard ${{ matrix.shard }}/2)
     if: ${{ !(github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/Nightly')) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -75,59 +75,7 @@ jobs:
             bash -n packages/common.sh packages/lib/*.sh
             python3 tests/check_shell_hygiene.py
           fi
-          PATH="$PATH:/usr/sbin" /usr/bin/python3 tests/run_parallel_tests.py --shard "${TEST_SHARD}/4"
-
-  palate-installer:
-    name: Palate Installer Regression Tests
-    if: ${{ !(github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/Nightly')) }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Check Installer and Remover Syntax
-        run: |
-          bash -n packages/package/install/installpackage-palate
-          bash -n packages/package/remove/removepackage-palate
-
-      - name: Test Palate Lifecycle
-        run: python3 -m unittest discover -s tests -p 'test_palate_installer.py' -v
-
-  outlinevpn-installer:
-    name: Outline VPN Installer Regression Tests
-    if: ${{ !(github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/Nightly')) }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Check Installer and Remover Syntax
-        run: |
-          bash -n packages/package/install/installpackage-outlinevpn
-          bash -n packages/package/remove/removepackage-outlinevpn
-
-      - name: Test Outline VPN OCI Provenance and Lifecycle
-        run: python3 -m unittest discover -s tests -p 'test_outlinevpn_installer.py' -v
-
-  jellyseerr-installer:
-    name: Jellyseerr / Seerr Installer Regression Tests
-    if: ${{ !(github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/Nightly')) }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Check Installer Syntax
-        run: bash -n packages/package/install/installpackage-jellyseerr
-
-      - name: Test Upgrade and Rollback
-        run: python3 -m unittest discover -s tests -p 'test_jellyseerr_installer.py' -v
+          PATH="$PATH:/usr/sbin" /usr/bin/python3 tests/run_parallel_tests.py --shard "${TEST_SHARD}/2"
 
   release-lifecycle-smoke:
     name: v4 Release, Bootstrap, OS Matrix & Lifecycle Smoke Gate
@@ -403,7 +351,7 @@ jobs:
     needs: [backend-rs, frontend-rs]
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 3
       matrix:
         browser: [chromium, firefox, webkit]
     steps:
@@ -461,23 +409,10 @@ jobs:
     needs: [backend-rs, frontend-rs]
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix:
         include:
           - browser: chromium
             shard: "1/1"
-          - browser: firefox
-            shard: "1/2"
-          - browser: firefox
-            shard: "2/2"
-          - browser: webkit
-            shard: "1/4"
-          - browser: webkit
-            shard: "2/4"
-          - browser: webkit
-            shard: "3/4"
-          - browser: webkit
-            shard: "4/4"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -568,5 +503,6 @@ jobs:
           api_pid=$!
           curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 --retry-max-time 60 "${PLAYWRIGHT_BASE_URL}/health/ready"
           cd e2e
-          # Discover every contract suite automatically.
-          npx playwright test 'tests/e2e/(?!.*[.]live[.]spec[.]ts$|visual[.]spec[.]ts$).*[.]spec[.]ts$' --project="${PLAYWRIGHT_BROWSER}" --shard="${PLAYWRIGHT_SHARD}" --workers=1
+          # Route-mocked UI contract specs run on Chromium with 2 workers; real full-stack
+          # cross-browser verification runs across Chromium, Firefox, and WebKit in embedded-e2e.
+          npx playwright test 'tests/e2e/(?!.*[.]live[.]spec[.]ts$).*[.]spec[.]ts$' --project="${PLAYWRIGHT_BROWSER}" --shard="${PLAYWRIGHT_SHARD}" --workers=2

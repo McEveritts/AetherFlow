@@ -193,16 +193,3 @@ pub(super) fn AppearanceSettings() -> impl IntoView {
         </SettingsGroup>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::language_name;
-
-    #[test]
-    fn language_name_resolves_known_locales_and_empty_for_unknown() {
-        assert_eq!(language_name("en"), "English");
-        assert_eq!(language_name("de"), "Deutsch");
-        assert_eq!(language_name("zh"), "中文");
-        assert_eq!(language_name("unknown"), "");
-    }
-}

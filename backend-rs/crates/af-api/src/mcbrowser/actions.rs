@@ -9,8 +9,6 @@ pub use basic::{
 };
 pub use extract::execute_extract_archive_with_conn;
 #[cfg(test)]
-use extract::{rollback_partial_extraction, stream_extract_single_file};
-#[cfg(test)]
 use zip_preflight::preflight_zip_raw_headers_for_encryption;
 #[allow(unused_imports)]
 pub use zip_preflight::MAX_ACTION_ZIP_CENTRAL_DIRECTORY_BYTES;

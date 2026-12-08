@@ -309,13 +309,6 @@ pub(super) async fn webhook_client_classified(
     Ok((client, url))
 }
 
-#[cfg(test)]
-pub(super) async fn webhook_client(target: &str) -> anyhow::Result<(reqwest::Client, url::Url)> {
-    webhook_client_classified(target)
-        .await
-        .map_err(|err| anyhow::anyhow!(err.message().to_string()))
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct PreparedChannelRequest {
     pub(super) target_url: String,

@@ -584,42 +584,6 @@ fn should_use_runner_for_receipt_fallback() -> bool {
     true
 }
 
-#[cfg(test)]
-pub(in crate::workers) fn read_af_version_receipt(pkg: &Package) -> Option<String> {
-    let mut logged_permission_denial = false;
-    for candidate in candidate_af_version_receipt_paths(pkg) {
-        match read_receipt_bounded_nofollow_typed(&candidate.resolved_path) {
-            Ok(Some(contents)) => {
-                if let Some(version) = parse_receipt_version(&contents, &pkg.version_regex) {
-                    return Some(version);
-                }
-            }
-            Ok(None) => continue,
-            Err(ReceiptReadError::PermissionDenied(e)) => {
-                if !logged_permission_denial {
-                    tracing::debug!(
-                        package = %pkg.name,
-                        path = %candidate.resolved_path.display(),
-                        error = %e,
-                        "direct receipt read denied by permissions"
-                    );
-                    logged_permission_denial = true;
-                }
-                continue;
-            }
-            Err(ReceiptReadError::InvalidOrUnsafe(e)) => {
-                tracing::warn!(
-                    path = %candidate.resolved_path.display(),
-                    error = %e,
-                    "rejected insecure or invalid receipt"
-                );
-                continue;
-            }
-        }
-    }
-    None
-}
-
 pub(in crate::workers) async fn read_af_version_receipt_with_runner_fallback(
     pkg: &Package,
 ) -> Option<String> {

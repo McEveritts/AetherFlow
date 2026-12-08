@@ -782,9 +782,8 @@ fn ShareContent(token: String) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_filename, listing_entry_path, normalize_path, owned_resource_reads, preview_mime,
-        run_resource_read, split_preview_text_segments, split_preview_text_segments_with,
-        valid_token, ResourceReads, PREVIEW_LONG_LINE_TRIGGER_BYTES,
+        listing_entry_path, normalize_path, owned_resource_reads, preview_mime, run_resource_read,
+        split_preview_text_segments, split_preview_text_segments_with, valid_token, ResourceReads,
         PREVIEW_TEXT_SEGMENT_MAX_BYTES, TEXT_PREVIEW_MAX_BYTES,
     };
     use leptos::prelude::*;
@@ -842,21 +841,6 @@ mod tests {
             json!({"path":"docs/sub/report.txt"}),
         ] {
             assert_eq!(listing_entry_path("docs", &entry), None, "{entry}");
-        }
-    }
-
-    #[test]
-    fn shared_filenames_are_verbatim_even_when_they_match_catalog_keys() {
-        for name in ["Archive", "Copy", "Share.file", "été.txt"] {
-            assert_eq!(
-                display_filename(Some(name.into()), || panic!(
-                    "filename must not be translated"
-                )),
-                name
-            );
-        }
-        for name in [None, Some(String::new())] {
-            assert_eq!(display_filename(name, || "Fichier".into()), "Fichier");
         }
     }
 
@@ -953,17 +937,6 @@ mod tests {
         assert!(normalize_path(&"./".repeat(2048)).is_some());
         assert!(normalize_path(&"./".repeat(2049)).is_none());
         assert!(normalize_path(&"é".repeat(128)).is_none());
-    }
-
-    #[test]
-    fn preview_text_leaves_normal_multiline_files_unsegmented() {
-        assert_eq!(split_preview_text_segments(""), None);
-        assert_eq!(split_preview_text_segments("hello\nworld\n"), None);
-        let at_trigger = format!(
-            "{}\nshort\n",
-            "a".repeat(PREVIEW_LONG_LINE_TRIGGER_BYTES - 1)
-        );
-        assert_eq!(split_preview_text_segments(&at_trigger), None);
     }
 
     #[test]

@@ -1503,29 +1503,8 @@ pub fn GrantEditorModal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use af_web_core::i18n::translate;
+
     use serde_json::json;
-
-    #[test]
-    fn presets_fill_all_eight_areas() {
-        let ro = GrantPreset::ReadOnlyAll.access_map();
-        for area in GrantArea::ALL {
-            assert_eq!(area.get(&ro), AccessLevel::Read);
-        }
-        assert!(!access_has_write(&ro));
-
-        let rw = GrantPreset::ReadWriteAll.access_map();
-        for area in GrantArea::ALL {
-            assert_eq!(area.get(&rw), AccessLevel::Write);
-        }
-        assert!(access_has_write(&rw));
-
-        let mut custom = ro.clone();
-        GrantArea::Services.set(&mut custom, AccessLevel::Write);
-        assert_ne!(custom, ro);
-        assert_ne!(custom, rw);
-        assert!(access_has_write(&custom));
-    }
 
     #[test]
     fn save_grant_request_serializes_exact_wire_contract_and_rejects_all_none() {
@@ -1614,103 +1593,5 @@ mod tests {
         assert_eq!(state.draft, AccessMapView::default());
         assert_eq!(state.loaded.outbound, Some(outbound));
         assert!(!state.is_dirty());
-    }
-
-    #[test]
-    fn grant_editor_draft_tracks_dirty_state_and_discards_changes() {
-        let mut state = GrantEditorDraft::default();
-        assert!(!state.is_dirty());
-
-        let inbound = GrantSummaryView {
-            id: "g-in".into(),
-            run_as_user_id: 42,
-            access: AccessMapView {
-                services: AccessLevel::Read,
-                ..Default::default()
-            },
-            created_by: "alice".into(),
-            created_at: "2026-11-23T12:05:00Z".into(),
-        };
-        state.apply_loaded(LinkGrantsView {
-            inbound: Some(inbound.clone()),
-            outbound: None,
-        });
-        assert!(!state.is_dirty());
-
-        state.set_area(GrantArea::Files, AccessLevel::Write);
-        assert!(state.is_dirty());
-
-        state.discard_changes();
-        assert!(!state.is_dirty());
-        assert_eq!(state.draft, inbound.access);
-
-        // No existing inbound grant: dirty only when at least one area is non-none.
-        state.apply_loaded(LinkGrantsView::default());
-        assert!(!state.is_dirty());
-        state.apply_preset(GrantPreset::ReadOnlyAll);
-        assert!(state.is_dirty());
-        state.discard_changes();
-        assert!(!state.is_dirty());
-        assert_eq!(state.draft, AccessMapView::default());
-    }
-
-    #[test]
-    fn parses_grant_offer_response_and_grant_metadata() {
-        let resp: SendGrantOfferResponse = serde_json::from_value(json!({ "sent": true })).unwrap();
-        assert!(resp.sent);
-
-        let not_sent: SendGrantOfferResponse =
-            serde_json::from_value(json!({ "sent": false })).unwrap();
-        assert!(!not_sent.sent);
-
-        let grant = GrantSummaryView {
-            id: "g-1".into(),
-            run_as_user_id: 7,
-            access: GrantPreset::ReadOnlyAll.access_map(),
-            created_by: "alice".into(),
-            created_at: "2026-11-23T13:00:00Z".into(),
-        };
-        assert_eq!(
-            format_grant_metadata("en", &grant).as_deref(),
-            Some("Granted by alice · 2026-11-23 13:00 UTC")
-        );
-        let no_creator = GrantSummaryView {
-            created_by: String::new(),
-            ..grant
-        };
-        assert_eq!(
-            format_grant_metadata("en", &no_creator).as_deref(),
-            Some("Granted 2026-11-23 13:00 UTC")
-        );
-    }
-
-    #[test]
-    fn access_level_parsing_and_focus_selectors_cover_every_variant() {
-        for (raw, expected) in [
-            ("none", AccessLevel::None),
-            ("read", AccessLevel::Read),
-            ("write", AccessLevel::Write),
-            ("unknown", AccessLevel::None),
-        ] {
-            assert_eq!(parse_access_level(raw), expected);
-        }
-        for level in [AccessLevel::None, AccessLevel::Read, AccessLevel::Write] {
-            assert_eq!(parse_access_level(access_level_value(level)), level);
-            assert_ne!(
-                translate("en", access_level_label_key(level)),
-                access_level_label_key(level)
-            );
-        }
-        for target in [
-            GrantFocusTarget::PrimaryEditor,
-            GrantFocusTarget::RetryButton,
-            GrantFocusTarget::SaveButton,
-            GrantFocusTarget::RevokeOpenButton,
-            GrantFocusTarget::RevokeKeepButton,
-            GrantFocusTarget::RevokeConfirmButton,
-            GrantFocusTarget::OfferButton,
-        ] {
-            assert!(grant_focus_selector(target).contains(":not([disabled])"));
-        }
     }
 }

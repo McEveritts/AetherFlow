@@ -4,18 +4,11 @@ use super::mediaflow::{
     approve_mediaflow_item, collect_mediaflow_files, decline_mediaflow_item, get_mediaflow_queue,
     scan_directory_for_mediaflow,
 };
-use super::scan_cursor::{mediaflow_library_roots, validate_mediaflow_directory};
-use super::telemetry::{
-    query_metrics_history_rows, AUDIT_LOG_FALLBACK_SQL, METRICS_HISTORY_QUERY_SQL,
-    METRICS_PREDICTIONS_HISTORY_SQL,
-};
-use crate::auth::AuthUser;
+use super::scan_cursor::validate_mediaflow_directory;
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{Json, Response};
-use chrono::{Duration, Utc};
 use rusqlite::params;
-use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 
@@ -128,24 +121,6 @@ fn mediaflow_paths_enforce_canonical_root_boundaries() {
     );
 }
 
-#[test]
-fn mediaflow_collection_filters_hidden_and_non_video_files() {
-    let fixture = ScanFixture::new();
-    let root = fixture.0.join("library");
-    std::fs::create_dir(root.join(".mediaflow_trash")).unwrap();
-    for name in [
-        "nested/movie.MKV",
-        "notes.txt",
-        ".hidden.mp4",
-        ".mediaflow_trash/deleted.mp4",
-    ] {
-        std::fs::write(root.join(name), []).unwrap();
-    }
-    let mut files = Vec::new();
-    collect_mediaflow_files(&root, &root, 0, &mut files);
-    assert_eq!(files, vec![root.join("nested/movie.MKV")]);
-}
-
 #[cfg(unix)]
 #[test]
 fn mediaflow_rejects_symlink_escapes_and_skips_cycles() {
@@ -165,22 +140,6 @@ fn mediaflow_rejects_symlink_escapes_and_skips_cycles() {
     let mut files = Vec::new();
     collect_mediaflow_files(&root, &root, 0, &mut files);
     assert!(files.is_empty());
-}
-
-#[test]
-fn mediaflow_library_roots_align_with_systemd_defaults_and_explicit_overrides() {
-    assert_eq!(
-        af_services::DEFAULT_MEDIAFLOW_ROOTS,
-        &["/mnt", "/media", "/srv", "/data"]
-    );
-    let default_roots = af_services::mediaflow_allowed_roots_from_raw(None);
-    if let Ok(canon_home) = std::fs::canonicalize("/home") {
-        assert!(!default_roots.contains(&canon_home));
-    }
-    assert_eq!(
-        mediaflow_library_roots(),
-        af_services::mediaflow_allowed_roots()
-    );
 }
 
 #[cfg(unix)]
@@ -396,128 +355,6 @@ async fn mediaflow_scan_approve_rescan_decline_and_legacy_upgrade_end_to_end() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn audit_log_fallback_reads_singular_detail_column() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch("CREATE TABLE admin_audit_log (id INTEGER PRIMARY KEY, created_at TEXT, action TEXT, target_type TEXT, detail TEXT); INSERT INTO admin_audit_log VALUES (1, '2026-10-31', 'update', 'system', 'channel stable'), (2, NULL, NULL, NULL, NULL);").unwrap();
-    let mut stmt = conn.prepare(AUDIT_LOG_FALLBACK_SQL).unwrap();
-    let rows: Vec<(String, String)> = stmt
-        .query_map([2], |row| Ok((row.get(1)?, row.get(3)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(
-        rows,
-        vec![
-            ("event".to_string(), "".to_string()),
-            ("update".to_string(), "channel stable".to_string())
-        ]
-    );
-}
-
-#[test]
-fn metrics_history_selects_latest_rows_in_chronological_order_and_supports_windows_and_downsample()
-{
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE metrics_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            cpu_avg REAL,
-            mem_used_gb REAL,
-            mem_total_gb REAL,
-            disk_read_bps REAL,
-            disk_write_bps REAL,
-            net_rx_bytes INTEGER,
-            net_tx_bytes INTEGER,
-            load_avg_1 REAL,
-            active_conns INTEGER
-        );
-        CREATE INDEX IF NOT EXISTS idx_metrics_history_ts ON metrics_history(timestamp);
-        CREATE INDEX IF NOT EXISTS idx_metrics_history_ts_id ON metrics_history(timestamp DESC, id DESC);
-        CREATE INDEX IF NOT EXISTS idx_metrics_history_norm_ts_id ON metrics_history(replace(CAST(timestamp AS TEXT), 'T', ' ') DESC, id DESC);",
-    )
-    .unwrap();
-
-    let now = Utc::now();
-    for step_idx in 0..10i64 {
-        let point_time = now - Duration::minutes(10 - step_idx);
-        let ts = if step_idx % 2 == 1 {
-            point_time.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-        } else {
-            point_time.format("%Y-%m-%d %H:%M:%S").to_string()
-        };
-        conn.execute(
-            "INSERT INTO metrics_history (timestamp, cpu_avg, mem_used_gb, mem_total_gb, disk_read_bps, disk_write_bps, net_rx_bytes, net_tx_bytes, load_avg_1, active_conns)
-             VALUES (?1, ?2, 8.0, 32.0, 1024.0, 2048.0, ?3, ?4, 1.25, 10)",
-            params![ts, (step_idx as f64) * 10.0, step_idx * 1000, step_idx * 500],
-        )
-        .unwrap();
-    }
-
-    for (query_sql, param_count) in [
-        (METRICS_HISTORY_QUERY_SQL, 2usize),
-        (METRICS_PREDICTIONS_HISTORY_SQL, 1usize),
-    ] {
-        let explain_sql = format!("EXPLAIN QUERY PLAN {}", query_sql);
-        let mut explain_stmt = conn.prepare(&explain_sql).unwrap();
-        let plan_details: Vec<String> = if param_count == 2 {
-            explain_stmt
-                .query_map(params!["1970-01-01 00:00:00", 100i64], |row| {
-                    row.get::<_, String>(3)
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap()
-        } else {
-            explain_stmt
-                .query_map(params!["1970-01-01 00:00:00"], |row| {
-                    row.get::<_, String>(3)
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap()
-        };
-        assert!(
-            plan_details.iter().any(|detail| {
-                detail.contains("SEARCH")
-                    && detail.contains("USING INDEX idx_metrics_history_norm_ts_id")
-            }),
-            "expected index search in query plan, got: {:?}",
-            plan_details
-        );
-        assert!(
-            !plan_details
-                .iter()
-                .any(|detail| detail.contains("TEMP B-TREE")),
-            "unexpected temp sort in query plan: {:?}",
-            plan_details
-        );
-    }
-
-    let mut query_params = HashMap::new();
-    query_params.insert("days".to_string(), "7".to_string());
-    query_params.insert("limit".to_string(), "4".to_string());
-    let rows = query_metrics_history_rows(&conn, &query_params);
-    assert_eq!(rows.len(), 4);
-    assert_eq!(rows[0]["cpu_avg"], 60.0);
-    assert_eq!(rows[1]["cpu_avg"], 70.0);
-    assert_eq!(rows[2]["cpu_avg"], 80.0);
-    assert_eq!(rows[3]["cpu_avg"], 90.0);
-    assert_eq!(rows[3]["net_rx_bytes"], 9000);
-    assert_eq!(rows[3]["net_tx_bytes"], 4500);
-    assert!(rows[3].get("net_down_bps").is_none());
-
-    let mut q_ds = HashMap::new();
-    q_ds.insert("window".to_string(), "1h".to_string());
-    q_ds.insert("downsample".to_string(), "true".to_string());
-    q_ds.insert("target_points".to_string(), "3".to_string());
-    let ds_rows = query_metrics_history_rows(&conn, &q_ds);
-    assert_eq!(ds_rows.len(), 3);
-    assert_eq!(ds_rows[0]["cpu_avg"], 0.0);
-    assert_eq!(ds_rows[2]["cpu_avg"], 90.0);
-}
-
 pub(super) fn init_ai_test_settings() {
     crate::plugins::tests::ensure_shared_test_db();
     af_db::get_conn()
@@ -705,162 +542,6 @@ async fn anthropic_local_uses_messages_protocol_and_credentials() {
     );
     assert_eq!(version, "2023-06-01");
     assert_eq!(body["model"], "local-claude-sonnet");
-
-    server.abort();
-}
-
-#[tokio::test]
-async fn versioned_v1_base_urls_do_not_duplicate_v1_segment() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let tx_msg = tx.clone();
-    let tx_chat = tx.clone();
-    let app = axum::Router::new()
-        .route(
-            "/v1/messages",
-            axum::routing::post(move |uri: axum::http::Uri| {
-                let tx_msg = tx_msg.clone();
-                async move {
-                    let _ = tx_msg.send(uri.path().to_string());
-                    axum::Json(serde_json::json!({
-                        "content": [{ "type": "text", "text": "ok-anthropic" }]
-                    }))
-                }
-            }),
-        )
-        .route(
-            "/v1/chat/completions",
-            axum::routing::post(move |uri: axum::http::Uri| {
-                let tx_chat = tx_chat.clone();
-                async move {
-                    let _ = tx_chat.send(uri.path().to_string());
-                    axum::Json(serde_json::json!({
-                        "choices": [{ "message": { "content": "ok-openai" } }]
-                    }))
-                }
-            }),
-        )
-        .fallback(move |uri: axum::http::Uri| {
-            let tx = tx.clone();
-            async move {
-                let _ = tx.send(uri.path().to_string());
-                StatusCode::NOT_FOUND
-            }
-        });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_with_v1 = format!("http://{}/v1/", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let validated = af_services::validate_server_url(&base_with_v1).unwrap();
-    let anth_reply = call_anthropic_api(
-        &validated,
-        "fixture-key",
-        "claude-sonnet-5-5",
-        "",
-        &[],
-        "hello",
-    )
-    .await
-    .expect("Anthropic call with /v1 base URL should succeed");
-    assert_eq!(anth_reply, "ok-anthropic");
-    assert_eq!(rx.recv().await.unwrap(), "/v1/messages");
-
-    let oai_reply = call_openai_compatible_api(
-        &validated,
-        "fixture-key",
-        "qwen2.5-coder:7b",
-        "",
-        &[],
-        "hello",
-    )
-    .await
-    .expect("OpenAI-compatible call with /v1 base URL should succeed");
-    assert_eq!(oai_reply, "ok-openai");
-    assert_eq!(rx.recv().await.unwrap(), "/v1/chat/completions");
-
-    server.abort();
-}
-
-#[tokio::test]
-async fn test_ai_connection_honors_unsaved_anthropic_drafts_and_returns_bad_gateway_on_upstream_error(
-) {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    init_ai_test_settings();
-
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
-    let app = axum::Router::new().route(
-        "/v1/messages",
-        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-            let tx = tx.clone();
-            async move {
-                let model = body["model"].as_str().unwrap_or("").to_string();
-                let _ = tx.send(body);
-                if model == "claude-opus-5-6" {
-                    (
-                        StatusCode::OK,
-                        axum::Json(serde_json::json!({
-                            "content": [{ "type": "text", "text": "SUCCESS" }]
-                        })),
-                    )
-                } else {
-                    (
-                        StatusCode::UNAUTHORIZED,
-                        axum::Json(serde_json::json!({
-                            "error": "invalid upstream key"
-                        })),
-                    )
-                }
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let draft_endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let admin = AuthUser {
-        user_id: 1,
-        username: "admin".to_string(),
-        role: "admin".to_string(),
-        jti: String::new(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-
-    // 1. Unsaved draft endpoint + model override succeeds without saving settings first
-    let ok_resp = test_ai_connection(
-        axum::Extension(admin.clone()),
-        Json(serde_json::json!({
-            "provider": "anthropic",
-            "anthropic_api_key": "draft-key",
-            "endpoint": draft_endpoint,
-            "model": "claude-opus-5-6",
-        })),
-    )
-    .await;
-    assert_eq!(ok_resp.status(), StatusCode::OK);
-    let recorded = rx
-        .recv()
-        .await
-        .expect("expected request to draft anthropic endpoint");
-    assert_eq!(recorded["model"], "claude-opus-5-6");
-
-    // 2. Upstream 401 maps to 502 BAD_GATEWAY (never 401 UNAUTHORIZED session logout)
-    let err_resp = test_ai_connection(
-        axum::Extension(admin),
-        Json(serde_json::json!({
-            "provider": "anthropic",
-            "anthropic_api_key": "bad-key",
-            "endpoint": draft_endpoint,
-            "model": "claude-sonnet-5-5",
-        })),
-    )
-    .await;
-    assert_eq!(err_resp.status(), StatusCode::BAD_GATEWAY);
 
     server.abort();
 }

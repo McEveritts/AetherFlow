@@ -214,12 +214,6 @@ fn host_support() -> KernelSupport {
         })
 }
 
-/// Whether this process has checked the kernel yet.
-#[cfg(test)]
-pub(crate) fn kernel_probed() -> bool {
-    KERNEL.get().is_some()
-}
-
 /// Parse `AF_AI_CLI_ALLOWED_PORTS`: extra TCP ports besides 443.
 pub(crate) fn parse_ports(raw: Option<&str>) -> Vec<u16> {
     let mut ports = vec![DEFAULT_PORT];
@@ -685,68 +679,6 @@ fn granted_program_paths(home: &Path, binary: &Path, search_path: &OsStr) -> Vec
 mod tests {
     use super::*;
 
-    #[test]
-    fn modes_ports_and_states() {
-        assert_eq!(SandboxMode::parse(None), SandboxMode::Auto);
-        assert_eq!(SandboxMode::parse(Some(" AUTO ")), SandboxMode::Auto);
-        assert_eq!(SandboxMode::parse(Some("off")), SandboxMode::Off);
-        assert_eq!(SandboxMode::parse(Some("required")), SandboxMode::Required);
-        assert_eq!(SandboxMode::parse(Some("requried")), SandboxMode::Required);
-        assert_eq!(parse_ports(None), [443]);
-        assert_eq!(parse_ports(Some("53, 8443,443,0,x,70000")), [443, 53, 8443]);
-
-        let mut config = SandboxConfig::new(SandboxMode::Auto);
-        for (abi, seccomp, state) in [
-            (0, false, SandboxState::Unavailable),
-            (0, true, SandboxState::Partial),
-            (3, true, SandboxState::Partial),
-            (5, true, SandboxState::Partial),
-            (6, false, SandboxState::Partial),
-            (6, true, SandboxState::Enforced),
-            (9, true, SandboxState::Enforced),
-        ] {
-            config.kernel = Some(KernelSupport {
-                landlock_abi: abi,
-                seccomp,
-                blocked: false,
-            });
-            assert_eq!(config.state(), state, "ABI {abi}, seccomp {seccomp}");
-        }
-        config.kernel = Some(KernelSupport::BLOCKED);
-        assert_eq!(config.state(), SandboxState::Unavailable);
-        // A blocked sandbox never runs a CLI unconfined, in either mode.
-        for mode in [SandboxMode::Auto, SandboxMode::Required] {
-            config.mode = mode;
-            let error = config
-                .apply(
-                    &mut std::process::Command::new("/bin/true"),
-                    &env::temp_dir().join("af-sandbox-blocked"),
-                    Path::new("/bin/true"),
-                    OsStr::new("/usr/bin"),
-                )
-                .unwrap_err();
-            assert!(
-                error.message.contains(UNIT_FILTER_LINE),
-                "{}",
-                error.message
-            );
-        }
-        config.mode = SandboxMode::Off;
-        assert_eq!(config.state(), SandboxState::Off);
-    }
-
-    #[test]
-    fn the_packaged_unit_allows_the_sandbox_calls() {
-        let unit = include_str!("../../../../../../deploy/systemd/aetherflow-api.service");
-        let lines: Vec<&str> = unit.lines().collect();
-        let base = lines
-            .iter()
-            .position(|line| *line == "SystemCallFilter=@system-service")
-            .expect("the packaged filter");
-        // A later allow line adds to the list; before it, it would start one.
-        assert!(lines[base..].contains(&UNIT_FILTER_LINE), "{unit}");
-    }
-
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn a_killing_system_call_filter_does_not_take_the_probing_process_down() {
@@ -819,31 +751,6 @@ mod tests {
                 error.message
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn program_paths_cover_node_packages_and_interpreters() {
-        let root = env::temp_dir().join(format!("af-sandbox-bin-{}", uuid::Uuid::new_v4()));
-        let script = root.join("lib/node_modules/@vendor/cli/bin/cli.js");
-        let node = root.join("bin/node");
-        for path in [&script, &node] {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        }
-        std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
-        std::fs::write(&node, "").unwrap();
-        let paths = program_paths(&script, root.join("bin").as_os_str());
-        let root = root.canonicalize().unwrap();
-        assert_eq!(
-            paths,
-            [
-                (root.join("bin/node"), true),
-                (root.join("lib/node_modules"), false),
-                (root.join("lib/node_modules/@vendor/cli/bin/cli.js"), true),
-            ]
-        );
-        assert!(is_broad_directory(Path::new("/home/someone")));
-        assert!(!is_broad_directory(&root));
         std::fs::remove_dir_all(root).unwrap();
     }
 

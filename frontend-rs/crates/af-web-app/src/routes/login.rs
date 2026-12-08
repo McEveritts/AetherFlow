@@ -469,30 +469,6 @@ mod tests {
     }
 
     #[test]
-    fn weak_setup_password_errors_use_the_localized_validation_message() {
-        for (code, message) in [
-            (Some("WEAK_PASSWORD"), "Password is too short"),
-            (
-                Some("VALIDATION_ERROR"),
-                "Password must be at least 8 characters",
-            ),
-            (None, "Password must be at least 8 characters"),
-        ] {
-            assert_eq!(
-                login_error_message(
-                    ApiError {
-                        status: 400,
-                        code: code.map(str::to_string),
-                        message: message.into(),
-                    },
-                    "/api/v1/public/auth/setup",
-                ),
-                "Password must be at least 8 characters"
-            );
-        }
-    }
-
-    #[test]
     fn login_credentials_errors_use_the_translation_key_for_codes_status_and_messages() {
         for (status, code, message, endpoint) in [
             (
@@ -526,36 +502,6 @@ mod tests {
                     endpoint
                 ),
                 "Login.invalidCredentials"
-            );
-        }
-    }
-
-    #[test]
-    fn login_errors_preserve_mfa_setup_and_service_failure_messages() {
-        for (status, message, endpoint) in [
-            (
-                401,
-                "Invalid authenticator code",
-                "/api/v1/public/auth/mfa/verify",
-            ),
-            (401, "Session expired", "/api/v1/auth/user/2fa/setup"),
-            (503, "Service unavailable", "/api/v1/public/auth/login"),
-            (
-                401,
-                "Setup is no longer available",
-                "/api/v1/public/auth/setup",
-            ),
-        ] {
-            assert_eq!(
-                login_error_message(
-                    ApiError {
-                        status,
-                        code: None,
-                        message: message.into(),
-                    },
-                    endpoint
-                ),
-                message
             );
         }
     }

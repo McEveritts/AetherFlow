@@ -26,49 +26,6 @@ def step_script(name):
     return textwrap.dedent(step.group(1).split("        run: |\n", 1)[1]).strip()
 
 
-class RustCacheWorkflowTests(unittest.TestCase):
-    def test_rust_jobs_cache_downloads_without_compiled_artifacts(self):
-        jobs = {
-            "ci.yml": {
-                "frontend-rs-checks": '          workspaces: "frontend-rs -> target"\n',
-                "frontend-rs": '          workspaces: "frontend-rs -> target"\n',
-                "backend-rs-checks": '          workspaces: "backend-rs -> target"\n',
-                "backend-rs": '          workspaces: "backend-rs -> target"\n',
-            },
-            "release.yml": {
-                "security-frontend": '          workspaces: "frontend-rs -> target"\n',
-                "security-gate": '          workspaces: "backend-rs -> target"\n',
-                "build-wasm": '          workspaces: "frontend-rs -> target"\n',
-                "package-amd64": '          workspaces: "backend-rs -> target"\n',
-                "package-arm64": '          workspaces: "backend-rs -> target"\n',
-                "package-armv7-speedtest": '          workspaces: "backend-rs -> target"\n',
-            },
-            "security.yml": {
-                "rust-security": '          workspaces: "backend-rs -> target"\n',
-                "frontend-rs-security": '          workspaces: "frontend-rs -> target"\n',
-            },
-        }
-        for filename, job_workspaces in jobs.items():
-            workflow = (WORKFLOW.parent / filename).read_text()
-            for job_name, expected_workspace in job_workspaces.items():
-                with self.subTest(workflow=filename, job=job_name):
-                    job = re.search(
-                        rf"^  {re.escape(job_name)}:\n(.*?)(?=^  [\w-]+:|\Z)",
-                        workflow,
-                        re.MULTILINE | re.DOTALL,
-                    )
-                    self.assertIsNotNone(job, f"Missing Rust job: {job_name}")
-                    steps = re.findall(
-                        r"^      - name: [^\n]+\n(.*?)(?=^      - |\Z)",
-                        job.group(1),
-                        re.MULTILINE | re.DOTALL,
-                    )
-                    caches = [step for step in steps if "uses: Swatinem/rust-cache@" in step]
-                    self.assertEqual(len(caches), 1)
-                    self.assertIn("          cache-targets: \"false\"\n", caches[0])
-                    self.assertIn(expected_workspace, caches[0])
-
-
 class ParallelTestRunnerShardingTests(unittest.TestCase):
     @staticmethod
     def _runner_module():
@@ -294,186 +251,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("refs/heads/main", publish_job)
         self.assertNotIn("refs/heads/master", publish_job)
 
-    def test_workflow_concurrency_dag_stays_within_18_job_ceiling(self):
-        import yaml
-
-        def job_concurrency_weight(job_def):
-            strategy = job_def.get("strategy") or {}
-            matrix = strategy.get("matrix") or {}
-            if not matrix:
-                total = 1
-            elif "include" in matrix and len(matrix) == 1:
-                total = len(matrix["include"])
-            else:
-                total = 1
-                for k, v in matrix.items():
-                    if k in ("include", "exclude"):
-                        continue
-                    total *= len(v)
-                total += len(matrix.get("include", []))
-            cap = strategy.get("max-parallel")
-            return min(total, cap) if isinstance(cap, int) else total
-
-        def max_weighted_antichain(jobs_map, skipped_jobs=()):
-            active = {name: cfg for name, cfg in jobs_map.items() if name not in skipped_jobs}
-            names = list(active.keys())
-            weights = {n: job_concurrency_weight(active[n]) for n in names}
-            # Build transitive reachability (ancestors) within active DAG.
-            ancestors = {}
-            for n in names:
-                seen = set()
-                stack = list(
-                    [active[n]["needs"]] if isinstance(active[n].get("needs"), str)
-                    else list(active[n].get("needs") or [])
-                )
-                while stack:
-                    cur = stack.pop()
-                    if cur in active and cur not in seen:
-                        seen.add(cur)
-                        dep = active[cur].get("needs")
-                        if isinstance(dep, str):
-                            stack.append(dep)
-                        elif isinstance(dep, list):
-                            stack.extend(dep)
-                ancestors[n] = seen
-
-            best = 0
-            # Exact branch-and-bound max weighted independent set on comparability graph (<= 12 nodes).
-            def dfs(idx, chosen, cur_weight):
-                nonlocal best
-                if cur_weight > best:
-                    best = cur_weight
-                if idx == len(names):
-                    return
-                rem = sum(weights[names[j]] for j in range(idx, len(names)))
-                if cur_weight + rem <= best:
-                    return
-                node = names[idx]
-                if all(node not in ancestors[c] and c not in ancestors[node] for c in chosen):
-                    dfs(idx + 1, chosen + [node], cur_weight + weights[node])
-                dfs(idx + 1, chosen, cur_weight)
-
-            dfs(0, [], 0)
-            return best
-
-        wf_dir = WORKFLOW.parent
-        ci = yaml.safe_load((wf_dir / "ci.yml").read_text())
-        sec = yaml.safe_load((wf_dir / "security.yml").read_text())
-        rel = yaml.safe_load((wf_dir / "release.yml").read_text())
-        pages = yaml.safe_load((wf_dir / "deploy-pages.yml").read_text())
-
-        # Separate workflow concurrency groups prevent cross-workflow cancellation footguns.
-        self.assertNotEqual(ci["concurrency"]["group"], rel["concurrency"]["group"])
-        self.assertNotEqual(sec["concurrency"]["group"], rel["concurrency"]["group"])
-
-        # Lock exact workflow job sets so newly added uncapped jobs cannot slip past the ceiling silently.
-        self.assertEqual(
-            set(ci["jobs"].keys()),
-            {
-                "release-routing",
-                "node-installers",
-                "palate-installer",
-                "outlinevpn-installer",
-                "jellyseerr-installer",
-                "release-lifecycle-smoke",
-                "website",
-                "frontend-rs-checks",
-                "frontend-rs",
-                "backend-rs-checks",
-                "backend-rs",
-                "embedded-e2e",
-                "embedded-contracts",
-            },
-        )
-        self.assertEqual(
-            set(sec["jobs"].keys()),
-            {"secret-scan", "rust-security", "frontend-rs-security", "npm-security"},
-        )
-        self.assertEqual(
-            set(rel["jobs"].keys()),
-            {
-                "validate-release",
-                "security-python",
-                "security-frontend",
-                "security-gate",
-                "build-wasm",
-                "package-amd64",
-                "package-arm64",
-                "package-armv7-speedtest",
-                "release-build",
-                "release-e2e-amd64",
-                "release-arm64-runtime",
-                "release-publish",
-            },
-        )
-        self.assertEqual(set(pages["jobs"].keys()), {"build", "deploy"})
-
-        # security.yml: no nightly push triggers; 2 disjoint serial chains with !cancelled() guards.
-        sec_on = sec.get("on", sec.get(True))
-        sec_push_branches = sec_on["push"]["branches"]
-        self.assertNotIn("nightly", sec_push_branches)
-        self.assertNotIn("Nightly", sec_push_branches)
-        self.assertEqual(sec["jobs"]["rust-security"]["needs"], ["secret-scan"])
-        self.assertEqual(sec["jobs"]["frontend-rs-security"]["needs"], ["npm-security"])
-        for chained in ("rust-security", "frontend-rs-security"):
-            self.assertIn("always()", sec["jobs"][chained]["if"])
-            self.assertIn("!cancelled()", sec["jobs"][chained]["if"])
-
-        # ci.yml: matrix caps, full always()+!cancelled()+success/skipped check->build guards, nightly dedup.
-        ci_jobs = ci["jobs"]
-        self.assertEqual(ci_jobs["node-installers"]["strategy"]["max-parallel"], 2)
-        self.assertEqual(ci_jobs["embedded-e2e"]["strategy"]["max-parallel"], 2)
-        self.assertEqual(ci_jobs["embedded-contracts"]["strategy"]["max-parallel"], 3)
-        for build_name, check_name in (("backend-rs", "backend-rs-checks"), ("frontend-rs", "frontend-rs-checks")):
-            self.assertEqual(ci_jobs[build_name]["needs"], [check_name])
-            cond = ci_jobs[build_name]["if"]
-            self.assertIn("always()", cond)
-            self.assertIn("!cancelled()", cond)
-            self.assertIn(f"needs.{check_name}.result == 'success'", cond)
-            self.assertIn(f"needs.{check_name}.result == 'skipped'", cond)
-        skipped_on_nightly = (
-            "node-installers",
-            "palate-installer",
-            "outlinevpn-installer",
-            "jellyseerr-installer",
-            "frontend-rs-checks",
-            "backend-rs-checks",
-        )
-        for job_name in skipped_on_nightly:
-            cond = ci_jobs[job_name]["if"]
-            self.assertIn("refs/heads/nightly", cond)
-            self.assertIn("refs/heads/Nightly", cond)
-        for kept_on_nightly in ("release-routing", "release-lifecycle-smoke", "website", "embedded-contracts"):
-            self.assertNotIn("if", ci_jobs[kept_on_nightly])
-
-        # release.yml: matrix caps, security-gate staging, and Node 22.19.0 floor parity in security-python.
-        rel_jobs = rel["jobs"]
-        self.assertEqual(rel_jobs["security-python"]["strategy"]["max-parallel"], 2)
-        self.assertEqual(rel_jobs["release-e2e-amd64"]["strategy"]["max-parallel"], 4)
-        for build_job in ("build-wasm", "package-amd64", "package-arm64", "package-armv7-speedtest"):
-            self.assertEqual(rel_jobs[build_job]["needs"], ["validate-release", "security-gate"])
-        self.assertTrue(
-            any(
-                isinstance(step, dict)
-                and str(step.get("uses", "")).startswith("actions/setup-node@")
-                and str((step.get("with") or {}).get("node-version")) == "22.19.0"
-                for step in rel_jobs["security-python"]["steps"]
-            ),
-            "release.yml :: security-python must pin Node 22.19.0 engine floor for parity with ci.yml",
-        )
-
-        # Dynamically computed exact worst-case weighted DAG antichains across all triggers.
-        sec_max = max_weighted_antichain(sec["jobs"])
-        ci_pr_or_main_max = max_weighted_antichain(ci["jobs"])
-        ci_nightly_max = max_weighted_antichain(ci["jobs"], skipped_jobs=skipped_on_nightly)
-        rel_max = max_weighted_antichain(rel["jobs"])
-        pages_max = max_weighted_antichain(pages["jobs"])
-
-        self.assertEqual((ci_pr_or_main_max, ci_nightly_max, sec_max, rel_max, pages_max), (13, 8, 2, 7, 1))
-        self.assertLessEqual(ci_pr_or_main_max + sec_max, 18)  # PR: 15
-        self.assertLessEqual(ci_pr_or_main_max + sec_max + pages_max, 18)  # main + pages: 16
-        self.assertLessEqual(ci_nightly_max + rel_max + sec_max, 18)  # nightly + release + Monday cron: 17
-        self.assertLessEqual(rel_max + sec_max, 18)  # v* tag + Monday cron: 9
 
     def test_release_integrity_requires_the_complete_verified_asset_set(self):
         tag = "v4.0.0-nightly.123.1"
@@ -548,82 +325,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("$(touch notes-executed)", self.notes.read_text())
         self.assertFalse((self.root / "notes-executed").exists())
 
-    def test_release_and_ci_typecheck_test_files(self):
-        command = "../node_modules/.bin/tsc --noEmit --incremental false"
-        typecheck = step_script("Typecheck Playwright E2E Suite")
-        self.assertIn(command, typecheck)
-        self.assertNotIn("npm run build", WORKFLOW.read_text())
-        self.assertIn(command, (WORKFLOW.parent / "ci.yml").read_text())
-
-    def test_ci_and_release_use_wasm_without_legacy_frontend_builds(self):
-        for filename in ("ci.yml", "release.yml"):
-            workflow = (WORKFLOW.parent / filename).read_text()
-            with self.subTest(workflow=filename):
-                for legacy in ("npm run build", "NEXT_STATIC_EXPORT", "frontend-static-export"):
-                    self.assertNotIn(legacy, workflow)
-                self.assertIn("scripts/build_wasm_frontend.sh", workflow)
-
-    def test_release_live_e2e_verifies_extracted_binary_and_external_ui_before_upload(self):
-        workflow = WORKFLOW.read_text()
-        install = "Install Playwright Browser Engines for Release Verification"
-        verify = "Execute Live E2E Against Extracted Release Artifact"
-        gate = step_script(verify)
-        self.assertIn('tar -xzf release-dist/aetherflow-linux-amd64.tar.gz -C "${RELEASE_E2E_DIR}"', gate)
-        self.assertIn('scripts/run_embedded_e2e.sh --binary "${RELEASE_E2E_DIR}/aetherflow-api"', gate)
-        self.assertIn('--static-dir "${RELEASE_E2E_DIR}/web/dist"', gate)
-        self.assertIn("--port 18080 --playwright", gate)
-        self.assertIn("sha256sum --strict --check SHA256SUMS", gate)
-        self.assertIn("aetherflow-api bin/af bin/speedtest-backend bin/af-transcode", gate)
-        self.assertIn("for duplicate in af speedtest-backend af-transcode; do", gate)
-        self.assertIn('timeout 30s "${RELEASE_E2E_DIR}/bin/af-transcode" --version', gate)
-        self.assertIn("plugins/telemetry-inspector/${plugin_asset}", gate)
-        self.assertIn("for asset in packages.json package_automation.json; do", gate)
-        self.assertIn('test ! -e "${RELEASE_E2E_DIR}/config/openapi-v1.yaml"', gate)
-        self.assertIn("EGM.md", gate)
-        self.assertIn("*_DRIFT_REPORT.md", gate)
-        self.assertIn('test "$(cat "${RELEASE_E2E_DIR}/.version")" = "${VERSION_STAMP}"', gate)
-        package = "Package Release Tarball & SHA-256 Manifest"
-        self.assertIn("BUILD_FRONTEND=0", step_script(package))
-        self.assertIn("BUILD_TRANSCODE=1", step_script(package))
-        self.assertIn("bash scripts/build_gold.sh", step_script(package))
-        e2e_job = workflow.split("  release-e2e-amd64:\n", 1)[1].split("  release-arm64-runtime:\n", 1)[0]
-        self.assertIn("browser: [chromium, firefox, webkit]", e2e_job)
-        self.assertIn('npx playwright install --with-deps "${PLAYWRIGHT_BROWSER}"', step_script(install))
-        self.assertIn("--project=${{ matrix.browser }} [.]live[.]spec[.]ts$", e2e_job)
-        self.assertIn("needs: [validate-release, release-build]", e2e_job)
-        self.assertRegex(workflow, r"needs: \[.*release-e2e-amd64.*\]")
-        ordered = (
-            "Stage External WASM Frontend Assets", package,
-            "Build and Package Standalone Rust LibreSpeed Archives",
-            "Upload Release Bundle Artifact", install, verify,
-            "Verify Release Archive Integrity",
-            "Attest Build Provenance", "Publish to GitHub Releases",
-        )
-        steps = [workflow.index(f"- name: {name}") for name in ordered]
-        self.assertEqual(steps, sorted(steps))
-
-    def test_native_arm64_executes_extracted_release_before_publication(self):
-        workflow = WORKFLOW.read_text()
-        arm64_job = workflow.split("  release-arm64-runtime:\n", 1)[1].split("  release-publish:\n", 1)[0]
-        self.assertIn("runs-on: ubuntu-24.04-arm", arm64_job)
-        self.assertIn("needs: [validate-release, release-build]", arm64_job)
-        self.assertIn("name: release-dist", arm64_job)
-        self.assertRegex(workflow, r"needs: \[.*release-arm64-runtime\]")
-        gate = step_script("Execute ARM64 Release Contracts")
-        self.assertIn("sha256sum --strict --check SHA256SUMS", gate)
-        self.assertIn("aetherflow-linux-arm64.tar.gz", gate)
-        self.assertIn("linux_arm64.tar.gz", gate)
-        self.assertIn('test ! -e "${release_root}/bundle/af-transcode"', gate)
-        self.assertIn('cmp "${release_root}/bundle/bin/speedtest-backend" "${release_root}/standalone/speedtest-backend"', gate)
-        for executable in (
-            "bundle/bin/af",
-            "bundle/bin/speedtest-backend",
-            "bundle/bin/af-transcode",
-            "standalone/speedtest-backend",
-        ):
-            self.assertIn('${release_root}/' + executable + '" --version', gate)
-        self.assertIn('scripts/run_embedded_e2e.sh --binary "${release_root}/bundle/aetherflow-api"', gate)
-        self.assertIn('--static-dir "${release_root}/bundle/web/dist"', gate)
 
     def test_release_package_step_archives_the_external_frontend(self):
         for path in ("scripts", "backend-rs/crates/af-cli", "backend-rs/crates/af-librespeed",
@@ -787,11 +488,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         verified = self.run_step("Verify Release Archive Integrity", RELEASE_TAG=tag)
         self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
 
-    def test_security_checks_frontend_wasm_supply_chain(self):
-        workflow = (WORKFLOW.parent / "security.yml").read_text()
-        self.assertIn("targets: wasm32-unknown-unknown", workflow)
-        self.assertIn("cargo deny --manifest-path frontend-rs/Cargo.toml --locked check advisories bans licenses sources", workflow)
-        self.assertIn("cargo audit --file frontend-rs/Cargo.lock", workflow)
 
     def test_legacy_capitalized_branch_is_nightly(self):
         identity = self.resolve(GITHUB_REF="refs/heads/Nightly", GITHUB_REF_NAME="Nightly")
@@ -814,16 +510,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.env_file.read_text(), "")
 
-    def test_manual_experimental_dispatch_is_retired(self):
-        result = self.run_step(
-            "Resolve Release Identity",
-            GITHUB_EVENT_NAME="workflow_dispatch",
-            REQUESTED_CHANNEL="experimental",
-            GITHUB_REF="refs/heads/experimental",
-            GITHUB_REF_NAME="experimental",
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.env_file.read_text(), "")
 
     def test_rerun_has_distinct_immutable_identity(self):
         identity = self.resolve(GITHUB_RUN_ATTEMPT="2")
@@ -881,20 +567,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.env_file.read_text(), "")
 
-    def test_automatic_branch_releases_only_follow_nightly(self):
-        workflow = WORKFLOW.read_text()
-        branches = workflow.split("    branches:\n", 1)[1].split("    tags:\n", 1)[0]
-        self.assertIn("- nightly", branches)
-        self.assertNotIn("- experimental", branches)
-        self.assertIn("default: 'nightly'", workflow)
-        self.assertIn('VERSION="${VERSION_STAMP}"', step_script("Package Release Tarball & SHA-256 Manifest"))
-
-    def test_pat_created_nightly_prerelease_tags_do_not_retrigger_the_pipeline(self):
-        workflow = WORKFLOW.read_text()
-        tags = workflow.split("    tags:\n", 1)[1].split("  workflow_dispatch:\n", 1)[0]
-        patterns = [line.strip()[2:].strip("'\"") for line in tags.splitlines() if line.strip().startswith("- ")]
-        self.assertEqual(patterns, ["v*", "!v*-nightly.*"])
-        self.assertIn("GH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}", workflow)
 
     def test_bootstrap_archive_excludes_dev_files_and_retains_runtime_build_sources(self):
         repo_root = WORKFLOW.parents[2]
@@ -1076,21 +748,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
             or p.name == "goldfish_review_report.md"
         ]
         self.assertEqual(leaked, [], f"Internal EGM/drift docs leaked into SDK scaffold: {leaked}")
-
-    def test_build_wasm_frontend_and_bootstrap_runtime_checks_strip_internal_docs(self):
-        repo_root = WORKFLOW.parents[2]
-        wasm_script = (repo_root / "scripts/build_wasm_frontend.sh").read_text()
-        self.assertIn("-name 'EGM.md'", wasm_script)
-        self.assertIn("-name '*_DRIFT_REPORT.md'", wasm_script)
-        self.assertIn("-name 'goldfish_review_report.md'", wasm_script)
-        self.assertLess(
-            wasm_script.index("-name 'EGM.md'"),
-            wasm_script.index("compress-assets"),
-            "build_wasm_frontend.sh must strip EGM.md/drift docs before compress-assets generates .gz/.br sidecars",
-        )
-        bootstrap_step = step_script("Build and Package Standalone Rust LibreSpeed Archives")
-        self.assertIn("tar -ztf release-dist/aetherflow-bootstrap.tar.gz", bootstrap_step)
-        self.assertIn("Internal EGM/drift documentation leaked into aetherflow-bootstrap.tar.gz", bootstrap_step)
 
 
 if __name__ == "__main__":

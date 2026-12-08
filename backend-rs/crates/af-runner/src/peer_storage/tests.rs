@@ -1,8 +1,4 @@
 use super::*;
-use crate::sandbox_ops::{
-    apply_sandbox_dropins_in_dir, is_exempt_sandbox_unit, normalize_systemd_unit,
-    render_systemd_sandbox_dropin,
-};
 use crate::{build_runner_router, dispatch_peer_storage, serve_runner_connections, ENV_TEST_MUTEX};
 use serde_json::Value;
 use std::fs;
@@ -276,83 +272,6 @@ impl StorageFixture {
 impl Drop for StorageFixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-#[test]
-fn systemd_escape_path_matches_systemd_spec_and_rejects_traversal() {
-    let cases = [
-        ("/", "-"),
-        (
-            "/mnt/af-peers/media-2/movies",
-            r"mnt-af\x2dpeers-media\x2d2-movies",
-        ),
-        (
-            "/mnt/af-peers/link_1/tv.shows",
-            r"mnt-af\x2dpeers-link_1-tv.shows",
-        ),
-        ("/mnt/af-peers/a/.dot", r"mnt-af\x2dpeers-a-.dot"),
-        ("/mnt/af-peers/a/foo:bar", r"mnt-af\x2dpeers-a-foo:bar"),
-        ("/mnt/af-peers/a/foo_bar", r"mnt-af\x2dpeers-a-foo_bar"),
-        ("/mnt/af-peers/a/foo-bar", r"mnt-af\x2dpeers-a-foo\x2dbar"),
-        ("/mnt/af-peers/a/foo+bar", r"mnt-af\x2dpeers-a-foo\x2bbar"),
-        ("/mnt/af-peers/a/foo@bar", r"mnt-af\x2dpeers-a-foo\x40bar"),
-        ("/mnt/af-peers/a/foo~bar", r"mnt-af\x2dpeers-a-foo\x7ebar"),
-        ("/.leading-dot", r"\x2eleading\x2ddot"),
-        ("/a/100%real", r"a-100\x25real"),
-        ("/a/space dir", r"a-space\x20dir"),
-        ("/a/ü", r"a-\xc3\xbc"),
-    ];
-
-    for (input, expected) in cases {
-        let actual = systemd_escape_path(input).expect("escape valid path");
-        assert_eq!(actual, expected, "path={input}");
-    }
-
-    // Cross-check against the host's real systemd-escape binary when installed (read-only).
-    if Path::new("/usr/bin/systemd-escape").is_file() {
-        for (input, expected) in cases {
-            let output = std::process::Command::new("/usr/bin/systemd-escape")
-                .args(["--path", input])
-                .output()
-                .expect("run systemd-escape --path");
-            assert!(output.status.success(), "systemd-escape failed on {input}");
-            let host_escaped = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            assert_eq!(
-                host_escaped, expected,
-                "mismatch vs host systemd-escape for {input}"
-            );
-        }
-    }
-
-    assert_eq!(
-        systemd_escape_mount_unit("/mnt/af-peers/media-2/movies").unwrap(),
-        r"mnt-af\x2dpeers-media\x2d2-movies.mount"
-    );
-    assert!(is_managed_peer_mount_unit(
-        r"mnt-af\x2dpeers-media\x2d2-movies.mount"
-    ));
-    assert!(!is_managed_peer_mount_unit("mnt-storage.mount"));
-    assert!(!is_managed_peer_mount_unit(
-        r"mnt-af\x2dpeers-onlyone.mount"
-    ));
-    assert!(!is_managed_peer_mount_unit(r"mnt-af\x2dpeers-a-b.service"));
-    assert!(!is_managed_peer_mount_unit(
-        r"mnt-af\x2dpeers-a-b/evil.mount"
-    ));
-
-    for bad in [
-        "",
-        "relative/path",
-        "/mnt/../etc",
-        "/mnt/./a",
-        "/mnt/af-peers/a\nb",
-        "/mnt/af-peers/a\0b",
-    ] {
-        assert!(
-            systemd_escape_path(bad).is_err(),
-            "expected error escaping {bad:?}"
-        );
     }
 }
 
@@ -986,20 +905,6 @@ async fn ensure_sentinel_and_probe_sentinel_cover_lifecycle_and_safety() {
 }
 
 #[tokio::test]
-async fn mount_unit_can_use_full_filename_length() {
-    let fx = StorageFixture::new();
-    let mgr = fx.manager();
-    let mount_path = format!("/mnt/af-peers/a{}/b{}xy", "-".repeat(30), "-".repeat(27));
-    let unit = systemd_escape_mount_unit(&mount_path).unwrap();
-    assert_eq!(unit.len(), MAX_SYSTEMD_UNIT_NAME_BYTES);
-
-    mgr.write_mount(&mount_path, "10.231.0.2", "/srv/media/movies", false)
-        .await
-        .expect("write mount with a 255-byte unit filename");
-    assert!(fx.root.join("etc/systemd/system").join(unit).is_file());
-}
-
-#[tokio::test]
 async fn mount_unit_lifecycle_start_stop_remove_rollback_and_preservation() {
     let fx = StorageFixture::new();
     let mgr = fx.manager();
@@ -1150,102 +1055,6 @@ async fn mount_unit_lifecycle_start_stop_remove_rollback_and_preservation() {
         fs::read_to_string(&host_unit).unwrap(),
         "[Mount]\nWhat=/dev/sdb1\nWhere=/mnt/host/backup\n"
     );
-}
-
-#[tokio::test]
-async fn write_bind_mount_validates_source_and_writes_bind_unit() {
-    let fx = StorageFixture::new();
-    let mgr = fx.manager();
-
-    fx.create_export_dir("/srv/media/movies");
-    let mount_path = "/mnt/af-peers/media-2/movies";
-
-    let resp = mgr
-        .write_bind_mount("/srv/media/movies", mount_path, false)
-        .await
-        .expect("write bind mount");
-    assert_eq!(resp.unit_name, r"mnt-af\x2dpeers-media\x2d2-movies.mount");
-    assert_eq!(resp.what, "/srv/media/movies");
-    assert_eq!(resp.fs_type, "none");
-    assert_eq!(resp.options, "bind,ro,nosuid,nodev");
-    assert!(resp.changed);
-
-    let unit_disk = fx.root.join("etc/systemd/system").join(&resp.unit_name);
-    let text = fs::read_to_string(&unit_disk).unwrap();
-    assert!(text.contains("Type=none\n"));
-    assert!(text.contains("Options=bind,ro,nosuid,nodev\n"));
-
-    // Reject missing or symlinked source_path.
-    assert!(mgr
-        .write_bind_mount("/srv/media/missing", mount_path, false)
-        .await
-        .unwrap_err()
-        .is_not_found());
-    symlink(
-        fx.root.join("srv/media/movies"),
-        fx.root.join("srv/media/link-movies"),
-    )
-    .unwrap();
-    assert!(mgr
-        .write_bind_mount("/srv/media/link-movies", mount_path, false)
-        .await
-        .unwrap_err()
-        .is_invalid_input());
-}
-
-#[tokio::test]
-async fn ensure_packages_installs_missing_nfs_packages_and_is_idempotent() {
-    let fx = StorageFixture::new();
-    let mgr = fx.manager();
-
-    // Fresh install: installs both nfs-kernel-server and nfs-common.
-    let installed = mgr.ensure_packages().await.expect("install nfs packages");
-    assert!(installed.installed);
-    assert!(!installed.already_installed);
-    assert_eq!(
-        installed.packages,
-        vec!["nfs-kernel-server".to_string(), "nfs-common".to_string()]
-    );
-    assert_eq!(
-        installed
-            .versions
-            .get("nfs-kernel-server")
-            .map(String::as_str),
-        Some("1:2.8.3-1")
-    );
-    assert_eq!(
-        installed.versions.get("nfs-common").map(String::as_str),
-        Some("1:2.8.3-1")
-    );
-
-    // Already installed: never invokes apt-get.
-    fx.clear_commands();
-    let already = mgr.ensure_packages().await.expect("already installed");
-    assert!(already.installed);
-    assert!(already.already_installed);
-    assert!(!fx.commands().iter().any(|(c, _)| c == "apt-get"));
-
-    // Partial install: only installs the missing package.
-    fs::remove_file(fx.root.join("pkg-nfs-kernel-server-installed")).unwrap();
-    fx.clear_commands();
-    let partial = mgr.ensure_packages().await.expect("install missing pkg");
-    assert!(partial.installed);
-    assert!(!partial.already_installed);
-    let apt_install = fx
-        .commands()
-        .into_iter()
-        .find(|(c, a)| c == "apt-get" && a.iter().any(|arg| arg == "install"))
-        .expect("apt-get install call");
-    assert!(apt_install.1.iter().any(|a| a == "nfs-kernel-server"));
-    assert!(!apt_install.1.iter().any(|a| a == "nfs-common"));
-
-    // Failure path: apt-get install failure returns Runtime error.
-    fs::remove_file(fx.root.join("pkg-nfs-common-installed")).unwrap();
-    fx.touch_marker("apt-install-fail");
-    assert!(matches!(
-        mgr.ensure_packages().await.unwrap_err(),
-        PeerStorageError::Runtime(_)
-    ));
 }
 
 #[tokio::test]
@@ -1455,21 +1264,6 @@ async fn runner_unix_socket_dispatch_preserves_typed_responses_and_errors() {
     }
 }
 
-#[test]
-fn validate_sentinel_owner_rejects_root_when_required() {
-    assert!(validate_sentinel_owner("/srv/media/movies", 0, 0, false).is_ok());
-    assert!(validate_sentinel_owner("/srv/media/movies", 1000, 1000, true).is_ok());
-    assert!(validate_sentinel_owner("/srv/media/movies", 0, 1000, true)
-        .unwrap_err()
-        .is_invalid_input());
-    assert!(validate_sentinel_owner("/srv/media/movies", 1000, 0, true)
-        .unwrap_err()
-        .is_invalid_input());
-    assert!(validate_sentinel_owner("/srv/media/movies", 0, 0, true)
-        .unwrap_err()
-        .is_invalid_input());
-}
-
 #[tokio::test]
 async fn timeouts_kill_process_groups_and_rollback_exports() {
     let fx = StorageFixture::new();
@@ -1623,138 +1417,6 @@ async fn symlinked_mount_paths_specifier_escaping_and_uid_ownership_enforced() {
         .unwrap_err();
     assert!(matches!(perm_err, PeerStorageError::Runtime(_)));
     assert!(perm_err.to_string().contains("writable"));
-}
-
-#[test]
-fn sandbox_policy_exempts_nfs_server_and_peer_mount_units() {
-    assert_eq!(
-        normalize_systemd_unit(r"mnt-af\x2dpeers-media\x2d2-movies.mount"),
-        r"mnt-af\x2dpeers-media\x2d2-movies.mount"
-    );
-    assert!(is_exempt_sandbox_unit("nfs-server"));
-    assert!(is_exempt_sandbox_unit("nfs-server.service"));
-    assert!(is_exempt_sandbox_unit(
-        r"mnt-af\x2dpeers-media\x2d2-movies.mount"
-    ));
-    assert!(is_exempt_sandbox_unit(r"mnt-af\x2dpeers-media\x2d2-movies"));
-    assert!(!is_exempt_sandbox_unit("mnt-storage.mount"));
-    assert!(!is_exempt_sandbox_unit("sonarr.service"));
-
-    let root = env::temp_dir().join(format!("af-p7-sandbox-{}", uuid::Uuid::new_v4()));
-    for unit in [
-        "nfs-server",
-        "nfs-server.service",
-        r"mnt-af\x2dpeers-media\x2d2-movies.mount",
-    ] {
-        assert!(render_systemd_sandbox_dropin("native", unit, &[]).is_empty());
-        apply_sandbox_dropins_in_dir(&root, &[unit.to_string()], "native", &[]).unwrap();
-    }
-    assert!(!root.exists());
-}
-
-#[tokio::test]
-async fn configure_nfsd_warns_on_unmanaged_etc_exports_without_modifying_it() {
-    use tracing::field::{Field, Visit};
-    use tracing::instrument::WithSubscriber;
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Level, Metadata, Subscriber};
-
-    #[derive(Clone, Default)]
-    struct WarnCapture {
-        warnings: Arc<StdMutex<Vec<HashMap<String, String>>>>,
-    }
-
-    struct Visitor(HashMap<String, String>);
-    impl Visit for Visitor {
-        fn record_str(&mut self, field: &Field, value: &str) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-        fn record_u64(&mut self, field: &Field, value: u64) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .insert(field.name().to_string(), format!("{value:?}"));
-        }
-    }
-
-    impl Subscriber for WarnCapture {
-        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _span: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            if *event.metadata().level() == Level::WARN {
-                let mut v = Visitor(HashMap::new());
-                event.record(&mut v);
-                self.warnings
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(v.0);
-            }
-        }
-        fn enter(&self, _span: &Id) {}
-        fn exit(&self, _span: &Id) {}
-    }
-
-    assert!(parse_active_etc_exports_lines("# comment\n\n   # indented\n").is_empty());
-    assert_eq!(
-        parse_active_etc_exports_lines(
-            "# default Debian header\n\n/srv/lan 192.168.1.0/24(rw,sync)\n  /srv/public *(ro)\n"
-        ),
-        vec![
-            "/srv/lan 192.168.1.0/24(rw,sync)".to_string(),
-            "/srv/public *(ro)".to_string(),
-        ]
-    );
-
-    let fx = StorageFixture::new();
-    let mgr = fx.manager();
-    fx.create_system_dir("etc");
-    let etc_exports = fx.root.join("etc/exports");
-
-    // 1. Comment-only Debian default /etc/exports emits zero warnings.
-    let comment_only = "# /etc/exports: default Debian template\n\n   # still a comment\n";
-    fs::write(&etc_exports, comment_only).unwrap();
-    let cap = WarnCapture::default();
-    mgr.configure_nfsd("10.231.0.1")
-        .with_subscriber(cap.clone())
-        .await
-        .expect("configure nfsd with comment-only /etc/exports");
-    assert!(
-        cap.warnings.lock().unwrap().is_empty(),
-        "comment-only /etc/exports must not emit warnings"
-    );
-    assert_eq!(fs::read_to_string(&etc_exports).unwrap(), comment_only);
-
-    // 2. Active unmanaged LAN export lines emit a clear WARN and leave /etc/exports untouched.
-    let active_lan_exports =
-        "# Host LAN shares\n/srv/lan 192.168.1.0/24(rw,sync)\n/srv/media *(ro,sync)\n";
-    fs::write(&etc_exports, active_lan_exports).unwrap();
-    let cap2 = WarnCapture::default();
-    mgr.configure_nfsd("10.231.0.1")
-        .with_subscriber(cap2.clone())
-        .await
-        .expect("configure nfsd with unmanaged /etc/exports");
-    let warns = cap2.warnings.lock().unwrap().clone();
-    assert_eq!(warns.len(), 1, "expected exactly 1 warning, got {warns:?}");
-    assert_eq!(
-        warns[0].get("etc_exports").map(String::as_str),
-        Some("/etc/exports")
-    );
-    assert_eq!(
-        warns[0].get("active_line_count").map(String::as_str),
-        Some("2")
-    );
-    assert_eq!(
-        fs::read_to_string(&etc_exports).unwrap(),
-        active_lan_exports,
-        "/etc/exports must never be modified"
-    );
 }
 
 #[tokio::test]

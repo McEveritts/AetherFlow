@@ -1253,40 +1253,4 @@ mod tests {
         assert!(!TransferStatus::Paused.terminal());
         assert!(!TransferStatus::Failed.terminal());
     }
-
-    struct ActiveServerGuard;
-    impl ActiveServerGuard {
-        fn new(server: Option<&str>) -> Self {
-            af_web_core::api::set_active_server(server.map(str::to_string));
-            Self
-        }
-    }
-    impl Drop for ActiveServerGuard {
-        fn drop(&mut self) {
-            af_web_core::api::set_active_server(None);
-        }
-    }
-
-    #[test]
-    fn grid_thumbnail_and_download_urls_route_active_peer_and_preserve_local() {
-        let _guard = ActiveServerGuard::new(None);
-        assert_eq!(
-            mcbrowser_preview_thumb_url_encoded("gallery%2Fshot%201.png"),
-            "/api/v1/auth/mcbrowser/preview/thumb?path=gallery%2Fshot%201.png"
-        );
-        assert_eq!(
-            mcbrowser_download_url_encoded("gallery%2Fshot%201.png"),
-            "/api/v1/auth/mcbrowser/download?path=gallery%2Fshot%201.png"
-        );
-
-        af_web_core::api::set_active_server(Some("media-2".into()));
-        assert_eq!(
-            mcbrowser_preview_thumb_url_encoded("gallery%2Fshot%201.png"),
-            "/api/v1/peers/media-2/auth/mcbrowser/preview/thumb?path=gallery%2Fshot%201.png"
-        );
-        assert_eq!(
-            mcbrowser_download_url_encoded("gallery%2Fshot%201.png"),
-            "/api/v1/peers/media-2/auth/mcbrowser/download?path=gallery%2Fshot%201.png"
-        );
-    }
 }

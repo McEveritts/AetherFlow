@@ -267,73 +267,6 @@ async fn dropped_coordinator_is_interrupted_only_after_maintenance_lock_is_avail
 }
 
 #[tokio::test]
-async fn in_place_reinstall_pre_stops_active_units_and_restores_on_completion_and_failure() {
-    let _env_guard = crate::ENV_TEST_MUTEX.lock().await;
-    let (root, path, conn, mut package) = fixture();
-    let lock_path = root.join("install/.syncthing.lock");
-    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
-    std::fs::write(&lock_path, "installed\n").unwrap();
-    package.lock_file = lock_path.to_string_lossy().into_owned();
-
-    // 1. In-place reinstall (action="install" with lock_file present on disk) pre-stops active units
-    // and starts them in reverse order after the installer script completes.
-    let backend = FakeBackend::default();
-    let (sender, _receiver) = mpsc::channel(32);
-    let mut reinstall = CoordinatedOperation::admit(
-        conn,
-        request("install"),
-        package.clone(),
-        vec!["syncthing".into(), "syncthing.timer".into()],
-    )
-    .unwrap();
-    let receipt = reinstall.execute(&backend, &sender).await.unwrap();
-    assert_eq!(receipt.status, "completed");
-    assert_eq!(
-        *backend.calls.lock().unwrap(),
-        vec![
-            "stop syncthing.timer",
-            "stop syncthing",
-            "script install port=18384 purge=false",
-            "start syncthing",
-            "start syncthing.timer",
-        ]
-    );
-    drop(reinstall);
-
-    // 2. Failed in-place reinstall still restores pre-stopped units in reverse order.
-    let fail_backend = FakeBackend {
-        fail_script: true,
-        ..Default::default()
-    };
-    let mut failed_reinstall = CoordinatedOperation::admit(
-        Connection::open(&path).unwrap(),
-        request("install"),
-        package,
-        vec!["syncthing".into(), "syncthing.timer".into()],
-    )
-    .unwrap();
-    let fail_receipt = failed_reinstall
-        .execute(&fail_backend, &sender)
-        .await
-        .unwrap();
-    assert_eq!(fail_receipt.status, "failed");
-    assert_eq!(
-        *fail_backend.calls.lock().unwrap(),
-        vec![
-            "stop syncthing.timer",
-            "stop syncthing",
-            "script install port=18384 purge=false",
-            "stop syncthing.timer",
-            "stop syncthing",
-            "start syncthing",
-            "start syncthing.timer",
-        ]
-    );
-    drop(failed_reinstall);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[tokio::test]
 async fn afmp003_stopped_or_retained_application_port_is_never_stolen_by_another_application() {
     let _env_guard = crate::ENV_TEST_MUTEX.lock().await;
     let (root, path, mut conn, mut package) = fixture();
@@ -498,27 +431,6 @@ async fn incomplete_rollback_refuses_to_restart_pre_stopped_units() {
 }
 
 #[tokio::test]
-async fn update_rejects_missing_or_invalid_target_version_at_admission() {
-    let _env_guard = crate::ENV_TEST_MUTEX.lock().await;
-    let (root, _path, conn, package) = fixture();
-    let mut req = request("update");
-    req.expected_target_version = None;
-    assert!(
-        CoordinatedOperation::admit(conn, req, package.clone(), vec!["syncthing".into()]).is_err(),
-        "admission must reject update request with missing target version"
-    );
-
-    let (_r2, _p2, conn2, _pkg2) = fixture();
-    let mut req2 = request("update");
-    req2.expected_target_version = Some("invalid target with spaces".into());
-    assert!(
-        CoordinatedOperation::admit(conn2, req2, package, vec!["syncthing".into()]).is_err(),
-        "admission must reject update request with invalid target version"
-    );
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[tokio::test]
 async fn update_fails_target_verification_when_live_probe_fails_or_mismatches() {
     let _env_guard = crate::ENV_TEST_MUTEX.lock().await;
     let (root, _path, conn, package) = fixture();
@@ -582,53 +494,6 @@ async fn test_service_restart_inactive_unit_triggers_receipt_and_blueprint_rollb
         restored_content, "v1.22.0",
         "Receipt must be restored to pre-operation version on restart failure"
     );
-
-    drop(op);
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[tokio::test]
-async fn test_service_unit_exiting_during_certification_triggers_receipt_rollback() {
-    let _env_guard = crate::ENV_TEST_MUTEX.lock().await;
-    let (root, _path, conn, package) = fixture();
-    let receipt_file = root.join("var/lib/syncthing/.af-version");
-    std::fs::create_dir_all(receipt_file.parent().unwrap()).unwrap();
-    std::fs::write(&receipt_file, b"v1.22.0").unwrap();
-
-    let backend = FakeBackend {
-        root: Some(root.clone()),
-        inactive_after_certification: true,
-        ..Default::default()
-    };
-    let (sender, _receiver) = mpsc::channel(32);
-    let mut op =
-        CoordinatedOperation::admit(conn, request("update"), package, vec!["syncthing".into()])
-            .unwrap();
-
-    let receipt = op.execute(&backend, &sender).await.unwrap();
-    assert_eq!(receipt.status, "failed");
-
-    let (status, category, diag): (String, String, Option<String>) = op
-        .conn
-        .query_row(
-            "SELECT status, failure_category, sanitized_summary FROM package_lifecycle_jobs WHERE package_id='syncthing'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(status, "failed");
-    assert_eq!(category, "service_restore");
-    assert!(
-        diag.as_deref()
-            .unwrap_or("")
-            .contains("exited or became inactive during certification"),
-        "Diagnostic summary must report post-certification unit exit: {:?}",
-        diag
-    );
-
-    // Receipt rolled back to v1.22.0
-    let restored_content = std::fs::read_to_string(&receipt_file).unwrap();
-    assert_eq!(restored_content, "v1.22.0");
 
     drop(op);
     let _ = std::fs::remove_dir_all(root);

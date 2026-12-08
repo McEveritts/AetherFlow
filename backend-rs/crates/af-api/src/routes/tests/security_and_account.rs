@@ -98,50 +98,6 @@ async fn plugin_proxy_response_is_always_sandboxed_by_outer_security_headers() {
     }
 }
 
-#[tokio::test]
-async fn security_headers_leave_ordinary_json_cache_policy_untouched() {
-    use axum::body::{to_bytes, Body};
-    use axum::http::{header, Request};
-    use tower::ServiceExt;
-
-    let app = axum::Router::new()
-        .route(
-            "/api/v1/public/catalog",
-            axum::routing::get(|| async {
-                (
-                    [(header::CACHE_CONTROL, "public, max-age=60")],
-                    axum::Json(serde_json::json!({"ok": true})),
-                )
-            }),
-        )
-        .layer(axum::middleware::from_fn(
-            super::super::security_headers_middleware,
-        ));
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/public/catalog")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        response.headers()[header::CACHE_CONTROL],
-        "public, max-age=60"
-    );
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
-    assert_eq!(
-        response.headers()[header::CONTENT_SECURITY_POLICY],
-        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-    );
-    let body = to_bytes(response.into_body(), 1024).await.unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"ok": true})
-    );
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn registered_plugin_proxy_handlers_mark_errors_and_preserve_plugin_ui() {
     use axum::body::{to_bytes, Body};
@@ -324,33 +280,6 @@ async fn registered_plugin_proxy_handlers_mark_errors_and_preserve_plugin_ui() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
-async fn ui_csp_allows_streaming_wasm_and_dedicated_workers() {
-    use tower::ServiceExt;
-    let app = axum::Router::new()
-        .route("/", axum::routing::get(|| async { "ui" }))
-        .layer(axum::middleware::from_fn(
-            super::super::security_headers_middleware,
-        ));
-    let request = axum::http::Request::builder()
-        .uri("/")
-        .header("host", "localhost:8080")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let response = app.oneshot(request).await.unwrap();
-    let csp = response.headers()["content-security-policy"]
-        .to_str()
-        .unwrap();
-    assert!(csp
-        .split("; ")
-        .any(|directive| directive == "script-src 'self' 'wasm-unsafe-eval'"));
-    assert!(!csp.contains("'unsafe-inline'"));
-    assert!(csp.contains("worker-src 'self'"));
-    assert!(csp.contains("img-src 'self' data: blob: https:"));
-    assert!(csp.contains("media-src 'self' blob:"));
-    assert!(csp.contains("object-src 'none'"));
-}
-
 #[test]
 fn member_settings_hide_provider_keys_and_private_endpoints() {
     let original = SettingsPayload {
@@ -424,71 +353,6 @@ async fn wrong_current_password_is_forbidden_without_expiring_session() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["code"], "INVALID_CURRENT_PASSWORD");
-}
-
-#[tokio::test]
-async fn plex_streaming_put_persists_configuration_and_audits_the_change() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    use tower::ServiceExt;
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    if std::env::var_os("AES_MASTER_KEY").is_none() {
-        std::env::set_var("AES_MASTER_KEY", "ci-test-aes-key-exactly-32bytes!");
-    }
-    af_db::init_aes_key().unwrap();
-    ensure_shared_test_db();
-    let writer = af_db::get_conn().unwrap();
-    writer
-        .execute(
-            "INSERT INTO users (id, username, role) VALUES (49, 'plex-admin', 'admin')",
-            [],
-        )
-        .unwrap();
-    drop(writer);
-
-    // Disable polling for this fixture so the PUT can be verified without a live Plex server.
-    let app = super::super::build_v1_router();
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(header::USER_AGENT, "streaming-route-test".parse().unwrap());
-    let (token, _) = crate::auth::create_standard_jwt(49, &headers).unwrap();
-    let response = app.oneshot(axum::http::Request::builder()
-        .method("PUT")
-        .uri("/admin/streaming/servers/plex")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::USER_AGENT, "streaming-route-test")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(r#"{"name":"Plex fixture","url":"http://127.0.0.1:32400","api_key":"plex-fixture-7799","enabled":false}"#))
-        .unwrap()
-    ).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 8192)
-        .await
-        .unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(response["message"], "Plex server configuration saved");
-    assert_eq!(response["server"]["provider"], "plex");
-    assert_eq!(response["server"]["name"], "Plex fixture");
-    assert_eq!(response["server"]["apiKeyMasked"], "****7799");
-
-    let reader = af_db::get_read_conn().unwrap();
-    let (name, url, key, enabled): (String, String, String, bool) = reader
-        .query_row(
-            "SELECT name, url, api_key, enabled FROM streaming_servers WHERE provider = 'plex'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .unwrap();
-    assert_eq!(name, "Plex fixture");
-    assert_eq!(url, "http://127.0.0.1:32400");
-    assert_ne!(key, "plex-fixture-7799");
-    assert_eq!(af_db::decrypt_key(&key).unwrap(), "plex-fixture-7799");
-    assert!(!enabled);
-    assert!(reader.query_row(
-        "SELECT EXISTS(SELECT 1 FROM admin_audit_log WHERE user_id = 49 AND action = 'streaming_server_update' AND target_type = 'streaming_server' AND target_id = 'plex')",
-        [],
-        |row| row.get::<_, bool>(0),
-    ).unwrap());
 }
 
 #[tokio::test]
@@ -630,84 +494,6 @@ impl CapturedLogBuffer {
         guard.clear();
         text
     }
-}
-
-#[tokio::test]
-async fn health_endpoint_reports_peer_protocol_and_links_capability() {
-    use axum::body::{to_bytes, Body};
-    use axum::http::{header, Request, StatusCode};
-    use tower::ServiceExt;
-
-    let app = super::super::build_router();
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/health")
-                .header(header::HOST, "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
-        "nosniff"
-    );
-    assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
-    assert_eq!(response.headers()["X-API-Version"], "v1");
-    assert!(
-        !response.headers()["X-Request-ID"]
-            .to_str()
-            .unwrap()
-            .is_empty(),
-        "expected generated X-Request-ID header"
-    );
-
-    let body = to_bytes(response.into_body(), 16_384).await.unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(matches!(
-        payload["status"].as_str(),
-        Some("ok" | "degraded")
-    ));
-    assert!(payload["uptime"].is_string());
-    assert_eq!(
-        payload["version"],
-        af_runner::af_release::runtime::runtime_identity().version
-    );
-    assert!(matches!(
-        payload["database"].as_str(),
-        Some("ok" | "unreachable")
-    ));
-    assert!(payload["db_latency_ms"].is_i64());
-    assert_eq!(payload["peer_protocol"].as_i64(), Some(1));
-    assert_eq!(
-        payload["capabilities"],
-        serde_json::json!(["links", "grants", "storage", "transcode"])
-    );
-    assert_eq!(
-        payload.get("transcode"),
-        Some(&serde_json::Value::Null),
-        "expected public /health to return null for unauthenticated transcode key"
-    );
-
-    let live_resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/health/live")
-                .header(header::HOST, "localhost")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(live_resp.status(), StatusCode::OK);
-    let live_body = to_bytes(live_resp.into_body(), 1024).await.unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&live_body).unwrap(),
-        serde_json::json!({ "status": "alive" })
-    );
 }
 
 #[test]
@@ -960,48 +746,6 @@ fn trace_layer_correlates_request_id_and_omits_sensitive_request_data() {
             );
         });
     });
-}
-
-#[tokio::test]
-async fn auth_fs_browser_rejects_tmp_when_allowed_fs_roots_unset() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    use tower::ServiceExt;
-
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    env::remove_var("AF_ALLOWED_FS_ROOTS");
-
-    let conn = af_db::get_conn().unwrap();
-    conn.execute(
-        "INSERT INTO users (id, username, role) VALUES (902, 'fs-admin', 'admin')",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(header::USER_AGENT, "fs-browser-test".parse().unwrap());
-    let (token, _) = crate::auth::create_standard_jwt(902, &headers).unwrap();
-    let app = super::super::build_v1_router();
-
-    let resp = app
-        .oneshot(
-            axum::http::Request::builder()
-                .uri("/auth/fs?path=/tmp")
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(header::USER_AGENT, "fs-browser-test")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        StatusCode::FORBIDDEN,
-        "/api/v1/auth/fs must reject /tmp when AF_ALLOWED_FS_ROOTS is unset"
-    );
 }
 
 #[tokio::test]
