@@ -1,6 +1,6 @@
 # Marketplace Developer Guide
 
-This guide details the conventions and technical requirements for adding new bare-metal applications to **AetherMarketplace** (**80 native Linux packages**; see [AetherMarketplace](./marketplace.md) for operator docs and [packages/README.md](../packages/README.md) for script library details).
+This guide details the conventions and technical requirements for adding new bare-metal applications to **AetherMarketplace** (**81 native Linux packages**; see [AetherMarketplace](./marketplace.md) for operator docs and [packages/README.md](../packages/README.md) for script library details).
 
 ## Package Execution Architecture (`af-runner`)
 

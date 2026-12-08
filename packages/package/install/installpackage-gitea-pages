@@ -1,0 +1,370 @@
+#!/bin/bash
+# AetherFlow Package Installer: Gitea Pages
+# Port: 3003 (default; configurable via AF_APP_PORT)
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="gitea-pages"
+SERVICE_NAME="af-gitea-pages"
+SERVICE_USER="gitea-pages"
+GITHUB_REPOSITORY="deadnews/gitea-pages"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-3003}}"
+export AF_APP_PORT="$APP_PORT"
+APP_INSTALL_DIR="/opt/gitea-pages"
+APP_BINARY="${APP_INSTALL_DIR}/gitea-pages"
+APP_RECEIPT="${APP_INSTALL_DIR}/.af-version"
+APP_DATA_DIR="/var/lib/gitea-pages"
+APP_CONFIG_DIR="/etc/gitea-pages"
+APP_ENV_FILE="${APP_CONFIG_DIR}/gitea-pages.env"
+GITEA_APP_INI="/etc/gitea/app.ini"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+DEFAULT_TOKEN_PLACEHOLDER="replace-with-gitea-read-repository-token"
+
+export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) GP_ARCH="linux_amd64" ;;
+    arm64) GP_ARCH="linux_arm64" ;;
+    *)
+        print_error "Unsupported architecture for Gitea Pages: ${ARCH} (upstream publishes linux_amd64 and linux_arm64 releases only)."
+        exit 1
+        ;;
+esac
+
+if ! AF_CHECK_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_CHECK_SERVER="${AF_GITEA_PAGES_SERVER:-}" \
+    AF_CHECK_BRANCH="${AF_GITEA_PAGES_BRANCH:-}" \
+    AF_CHECK_TOKEN="${AF_GITEA_PAGES_TOKEN:-}" \
+    python3 -I - <<'PYEOF'
+import os
+import re
+import sys
+import urllib.parse
+
+
+def has_bad_chars(value):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+bind = os.environ.get("AF_CHECK_BIND", "")
+if bind:
+    if has_bad_chars(bind) or not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,253}", bind):
+        sys.stderr.write("ERROR: Invalid AF_BIND_ADDRESS value\n")
+        raise SystemExit(1)
+
+server = os.environ.get("AF_CHECK_SERVER", "")
+if server:
+    if has_bad_chars(server) or any(ch.isspace() for ch in server):
+        sys.stderr.write("ERROR: Invalid AF_GITEA_PAGES_SERVER URL\n")
+        raise SystemExit(1)
+    parsed = urllib.parse.urlsplit(server)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        sys.stderr.write("ERROR: AF_GITEA_PAGES_SERVER must be a valid http:// or https:// URL\n")
+        raise SystemExit(1)
+
+branch = os.environ.get("AF_CHECK_BRANCH", "")
+if branch:
+    if (
+        has_bad_chars(branch)
+        or any(ch.isspace() for ch in branch)
+        or ".." in branch
+        or branch.startswith(("-", "/"))
+        or branch.endswith(("/", ".lock"))
+    ):
+        sys.stderr.write("ERROR: Invalid AF_GITEA_PAGES_BRANCH name\n")
+        raise SystemExit(1)
+
+token = os.environ.get("AF_CHECK_TOKEN", "")
+if token and has_bad_chars(token):
+    sys.stderr.write("ERROR: Invalid control character in AF_GITEA_PAGES_TOKEN\n")
+    raise SystemExit(1)
+PYEOF
+then
+    exit 1
+fi
+
+validate_config_paths "$APP_RECEIPT" "$APP_ENV_FILE" "$UNIT_PATH"
+for path in "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$APP_CONFIG_DIR"; do
+    if [[ -L "$path" ]] || { [[ -e "$path" ]] && [[ ! -d "$path" ]]; }; then
+        print_error "Refusing unsafe or non-directory Gitea Pages path: $path"
+        exit 1
+    fi
+done
+if [[ -L "$APP_ENV_FILE" || -L "$APP_RECEIPT" || -L "$UNIT_PATH" ]]; then
+    print_error "Refusing symlinked Gitea Pages configuration path"
+    exit 1
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME}..."
+report_progress 15 "Installing dependencies for Gitea Pages..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar python3 ca-certificates
+
+report_progress 30 "Resolving Gitea Pages release (${GP_ARCH})..."
+GP_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "1.1.0")"
+GP_VERSION="${GP_VERSION#v}"
+GP_VERSION="${GP_VERSION#V}"
+if [[ -z "$GP_VERSION" || ! "$GP_VERSION" =~ ^[0-9A-Za-z._-]+$ || "$GP_VERSION" == *..* ]]; then
+    print_error "Resolved invalid Gitea Pages version: ${GP_VERSION}"
+    exit 1
+fi
+GP_ASSET="gitea-pages_${GP_VERSION}_${GP_ARCH}.tar.gz"
+GP_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${GP_VERSION}/${GP_ASSET}"
+
+report_progress 45 "Downloading and verifying Gitea Pages v${GP_VERSION}..."
+SCRATCH_DIR="/var/tmp"
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    SCRATCH_DIR="${AF_JOB_SCRATCH_ROOT}"
+fi
+mkdir -p "$SCRATCH_DIR"
+TMP_TAR="$(mktemp "${SCRATCH_DIR}/${PACKAGE_NAME}-XXXXXX.tar.gz")"
+trap 'rm -f -- "${TMP_TAR:-}"' EXIT
+af_logged download_file "$GP_URL" "$TMP_TAR"
+af_validate_tar_archive "$TMP_TAR"
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+
+mkdir -p -m 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+chown -h "$SERVICE_USER:$SERVICE_USER" "$APP_DATA_DIR"
+chown -h "root:$SERVICE_USER" "$APP_CONFIG_DIR"
+chmod 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+
+report_progress 60 "Staging Gitea Pages v${GP_VERSION} binary..."
+stage_app_archive "$TMP_TAR" "$APP_INSTALL_DIR" "gitea-pages" "$APP_DATA_DIR" "$SERVICE_NAME" "." "$APP_CONFIG_DIR"
+TMP_TAR=""
+chown -hRP "root:${SERVICE_USER}" "$APP_INSTALL_DIR"
+chmod 0755 "$APP_INSTALL_DIR"
+chmod 0755 "$APP_BINARY"
+queue_app_version "$APP_RECEIPT" "$GP_VERSION"
+
+report_progress 75 "Configuring Gitea Pages on port ${APP_PORT}..."
+CONFIG_RESULT="$(AF_GP_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_GP_SERVER="${AF_GITEA_PAGES_SERVER:-}" \
+    AF_GP_BRANCH="${AF_GITEA_PAGES_BRANCH:-}" \
+    AF_GP_TOKEN="${AF_GITEA_PAGES_TOKEN:-}" \
+    AF_GP_PLACEHOLDER="$DEFAULT_TOKEN_PLACEHOLDER" \
+    safe_config_python "$APP_ENV_FILE" "$APP_PORT" "$GITEA_APP_INI" <<'PYEOF'
+import configparser
+import os
+import re
+import sys
+
+env_path, app_port_raw, gitea_ini_path = sys.argv[1:4]
+app_port = int(app_port_raw)
+placeholder = os.environ["AF_GP_PLACEHOLDER"]
+HOST_RE = re.compile(r"^[A-Za-z0-9_.:\[\]-]{1,253}$")
+
+
+def detect_gitea_port(ini_path):
+    try:
+        with ManagedConfig(ini_path, create_parents=False) as cfg:
+            if cfg.descriptor is None:
+                return 3002
+            raw = cfg.read_text(max_bytes=512 * 1024)
+    except (FileNotFoundError, OSError, ValueError):
+        return 3002
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string("[DEFAULT]\n" + raw)
+    except configparser.Error:
+        return 3002
+    if parser.has_section("server"):
+        port_raw = parser["server"].get("HTTP_PORT", "").strip().strip("'\"")
+        if port_raw.isdigit() and 1 <= int(port_raw) <= 65535:
+            return int(port_raw)
+    return 3002
+
+
+def parse_env(text):
+    lines = text.splitlines()
+    values = {}
+    key_lines = {}
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[7:].strip()
+        if "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        clean_val = val.strip()
+        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ('"', "'"):
+            clean_val = clean_val[1:-1]
+        values[key] = clean_val
+        key_lines[key] = idx
+    return lines, values, key_lines
+
+
+def normalize_bind_host(raw):
+    host = raw.strip()
+    if not host or not HOST_RE.fullmatch(host):
+        return "127.0.0.1"
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
+
+
+def extract_bind_host(addr):
+    raw = (addr or "").strip()
+    if not raw or ":" not in raw:
+        return "127.0.0.1"
+    host_part, port_part = raw.rsplit(":", 1)
+    if not port_part.isdigit():
+        return "127.0.0.1"
+    host_part = host_part.strip()
+    if not host_part:
+        return "127.0.0.1"
+    if ":" in host_part and not (host_part.startswith("[") and host_part.endswith("]")):
+        return "127.0.0.1"
+    if not HOST_RE.fullmatch(host_part):
+        return "127.0.0.1"
+    return host_part
+
+
+with ManagedConfig(env_path) as managed:
+    existing_text = managed.read_text() if managed.metadata is not None else ""
+    lines, existing, key_lines = parse_env(existing_text)
+
+    server = os.environ.get("AF_GP_SERVER") or existing.get("GITEA_PAGES_SERVER") or f"http://127.0.0.1:{detect_gitea_port(gitea_ini_path)}"
+    token = os.environ.get("AF_GP_TOKEN") or existing.get("GITEA_PAGES_TOKEN") or placeholder
+    branch = os.environ.get("AF_GP_BRANCH") or existing.get("GITEA_PAGES_BRANCH") or "gh-pages"
+    bind_override = os.environ.get("AF_GP_BIND", "").strip()
+    bind_host = normalize_bind_host(bind_override) if bind_override else extract_bind_host(existing.get("GITEA_PAGES_ADDR", ""))
+    addr = f"{bind_host}:{app_port}"
+
+    desired = [
+        ("GITEA_PAGES_SERVER", server),
+        ("GITEA_PAGES_TOKEN", token),
+        ("GITEA_PAGES_BRANCH", branch),
+        ("GITEA_PAGES_ADDR", addr),
+    ]
+
+    if not lines:
+        lines = [
+            "# Managed by AetherFlow for gitea-pages.",
+            "# GITEA_PAGES_TOKEN requires a Gitea/Forgejo API token with read:repository scope.",
+            "# Warning: the pages branch of every repository readable by this token is served without auth.",
+        ]
+
+    for key, value in desired:
+        rendered_line = f"{key}={value}"
+        if key in key_lines:
+            lines[key_lines[key]] = rendered_line
+        else:
+            key_lines[key] = len(lines)
+            lines.append(rendered_line)
+
+    managed.write_text("\n".join(lines).rstrip("\n") + "\n", 0o640)
+    token_status = "placeholder" if not token or token == placeholder else "configured"
+    print(bind_host)
+    print(token_status)
+PYEOF
+)"
+BIND_HOST="${CONFIG_RESULT%%$'\n'*}"
+TOKEN_STATUS="${CONFIG_RESULT#*$'\n'}"
+chown -h "root:${SERVICE_USER}" "$APP_ENV_FILE"
+chmod 0640 "$APP_ENV_FILE"
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on port ${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=Gitea Pages Static Site Server (AetherFlow Managed)
+Documentation=https://github.com/deadnews/gitea-pages
+After=network-online.target gitea.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${APP_DATA_DIR}
+EnvironmentFile=${APP_ENV_FILE}
+ExecStart=${APP_BINARY}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillMode=control-group
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+READY_TARGET="/health"
+case "$BIND_HOST" in
+    127.0.0.1|0.0.0.0|"") READY_TARGET="/health" ;;
+    ::|"[::]") READY_TARGET="http://[::1]:${APP_PORT}/health" ;;
+    *) READY_TARGET="http://${BIND_HOST}:${APP_PORT}/health" ;;
+esac
+
+report_progress 90 "Waiting for Gitea Pages readiness..."
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READY_TARGET"
+
+commit_app_versions
+chmod 0644 "$APP_RECEIPT"
+write_lock "$PACKAGE_NAME"
+if [[ "$TOKEN_STATUS" == "placeholder" ]]; then
+    report_progress 100 "Gitea Pages v${GP_VERSION} installed on ${BIND_HOST}:${APP_PORT}. Set GITEA_PAGES_TOKEN in ${APP_ENV_FILE} and restart ${SERVICE_NAME}."
+else
+    report_progress 100 "Gitea Pages v${GP_VERSION} installed on ${BIND_HOST}:${APP_PORT}."
+fi
+log_info "${PACKAGE_NAME} installed successfully"

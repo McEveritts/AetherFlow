@@ -1254,6 +1254,22 @@
       "gitea.service"
     ]
   },
+  "gitea-pages": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "deadnews/gitea-pages",
+    "version_command": [
+      "cat",
+      "/opt/gitea-pages/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/gitea-pages"
+    ],
+    "sandbox_service_units": [
+      "af-gitea-pages.service"
+    ]
+  },
   "organizr": {
     "update_source": "git_tags",
     "require_download_sha256": true,

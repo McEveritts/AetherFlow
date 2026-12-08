@@ -349,6 +349,7 @@ pub fn format_service_name(slug: &str) -> String {
         "outlinevpn" | "af-outlinevpn" => "Outline VPN".into(),
         "paperless" => "Paperless-ngx".into(),
         "silo" | "af-silo" => "Silo Server".into(),
+        "gitea-pages" | "af-gitea-pages" => "Gitea Pages".into(),
         _ => slug
             .split(['-', '_'])
             .map(|word| {
@@ -2566,6 +2567,8 @@ mod tests {
         );
         assert_eq!(format_service_name("silo"), "Silo Server");
         assert_eq!(format_service_name("af-silo"), "Silo Server");
+        assert_eq!(format_service_name("gitea-pages"), "Gitea Pages");
+        assert_eq!(format_service_name("af-gitea-pages"), "Gitea Pages");
         assert_eq!(
             classify_icon("Silo Server", "silo", TopologyTier::Service),
             TopologyIconKind::Media

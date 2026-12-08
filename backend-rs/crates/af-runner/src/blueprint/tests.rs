@@ -107,3 +107,83 @@ fn silo_apply_host_config_mutates_port_preserves_env_and_rejects_compat_collisio
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn gitea_pages_apply_host_config_mutates_addr_and_preserves_host_and_token() {
+    const ISOLATION_ENV: &str = "AF_RUNNER_GITEA_PAGES_APPLY_TEST_ISOLATED";
+    if std::env::var_os(ISOLATION_ENV).is_none() {
+        let name = std::thread::current()
+            .name()
+            .expect("named test thread")
+            .to_string();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(ISOLATION_ENV, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated test failed: {name}");
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("af-apply-gitea-pages-{}", uuid::Uuid::new_v4()));
+    let env_file = root.join("etc/gitea-pages/gitea-pages.env");
+    fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+    fs::write(
+        &env_file,
+        concat!(
+            "GITEA_PAGES_SERVER=http://127.0.0.1:3002\n",
+            "GITEA_PAGES_TOKEN=secret$0$1token\n",
+            "GITEA_PAGES_BRANCH=gh-pages\n",
+            "GITEA_PAGES_ADDR=127.0.0.1:3003\n",
+        ),
+    )
+    .unwrap();
+    std::env::set_var("AETHERFLOW_CONFIG_ROOT", &root);
+
+    let resp = apply_host_config(&af_models::RunnerBlueprintApplyRequest {
+        app_name: "gitea-pages".to_string(),
+        listen_port: 13003,
+        lifecycle_job_id: String::new(),
+    })
+    .expect("gitea-pages initial addr mutation should succeed");
+    assert_eq!(
+        resp.mutated_files,
+        vec![env_file.to_string_lossy().to_string()]
+    );
+    let updated = fs::read_to_string(&env_file).unwrap();
+    assert!(updated.contains("GITEA_PAGES_ADDR=127.0.0.1:13003\n"));
+    assert!(updated.contains("GITEA_PAGES_TOKEN=secret$0$1token\n"));
+    assert!(updated.contains("GITEA_PAGES_SERVER=http://127.0.0.1:3002\n"));
+    assert!(updated.contains("GITEA_PAGES_BRANCH=gh-pages\n"));
+
+    fs::write(
+        &env_file,
+        "GITEA_PAGES_TOKEN=secret$0$1token\nGITEA_PAGES_ADDR=[::1]:13003\n",
+    )
+    .unwrap();
+    apply_host_config(&af_models::RunnerBlueprintApplyRequest {
+        app_name: "gitea-pages".to_string(),
+        listen_port: 13004,
+        lifecycle_job_id: String::new(),
+    })
+    .expect("gitea-pages IPv6 addr mutation should succeed");
+    let ipv6_updated = fs::read_to_string(&env_file).unwrap();
+    assert!(ipv6_updated.contains("GITEA_PAGES_ADDR=[::1]:13004\n"));
+    assert!(ipv6_updated.contains("GITEA_PAGES_TOKEN=secret$0$1token\n"));
+
+    fs::write(
+        &env_file,
+        "GITEA_PAGES_TOKEN=secret$0$1token\nGITEA_PAGES_ADDR=:8000\n",
+    )
+    .unwrap();
+    apply_host_config(&af_models::RunnerBlueprintApplyRequest {
+        app_name: "gitea-pages".to_string(),
+        listen_port: 13005,
+        lifecycle_job_id: String::new(),
+    })
+    .expect("gitea-pages bare port addr mutation should default host to 127.0.0.1");
+    let bare_updated = fs::read_to_string(&env_file).unwrap();
+    assert!(bare_updated.contains("GITEA_PAGES_ADDR=127.0.0.1:13005\n"));
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -716,3 +716,40 @@ async fn test_shared_vhost_stop_rejected_and_supports_dynamic_port_accurate() {
     assert!(!get_blueprint("kasmvnc").unwrap().supports_dynamic_port);
     assert!(!get_blueprint("calibreweb").unwrap().supports_dynamic_port);
 }
+
+#[test]
+fn test_gitea_pages_service_metadata_and_blueprint_contract() {
+    let catalog: Vec<Package> = serde_json::from_str(EMBEDDED_PACKAGES_JSON).unwrap();
+    assert_eq!(catalog.len(), 81, "expected 81 embedded catalog packages");
+    let automation: HashMap<String, PackageAutomation> =
+        serde_json::from_str(EMBEDDED_AUTOMATION_JSON).unwrap();
+    assert_eq!(automation.len(), 81, "expected 81 automation entries");
+
+    let pkg = catalog
+        .iter()
+        .find(|item| item.name == "gitea-pages")
+        .expect("gitea-pages catalog entry");
+    assert_eq!(pkg.service_name, "af-gitea-pages");
+    assert_eq!(pkg.default_port, 3003);
+    assert_eq!(pkg.web_path, "/health");
+
+    let track = automation
+        .get("gitea-pages")
+        .expect("gitea-pages automation entry");
+    assert!(track.require_download_sha256);
+    assert_eq!(track.update_repo, "deadnews/gitea-pages");
+
+    assert_eq!(
+        resolve_canonical_service_id("af-gitea-pages"),
+        "gitea-pages"
+    );
+    assert_eq!(resolve_service_units("gitea-pages"), vec!["af-gitea-pages"]);
+    assert_eq!(resolve_service_bind_scope("gitea-pages"), "loopback");
+    assert_eq!(resolve_service_web_scheme("gitea-pages", 3003), "http");
+
+    let bp = get_blueprint("gitea-pages").expect("gitea-pages blueprint");
+    assert_eq!(bp.default_port, 3003);
+    assert_eq!(bp.health_check_path, "/health");
+    assert_eq!(bp.config_file_path, "/etc/gitea-pages/gitea-pages.env");
+    assert!(bp.supports_dynamic_port);
+}

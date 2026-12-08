@@ -1,8 +1,9 @@
 use super::fs_mutators::{
-    extract_ini_value, extract_xml_tag_text, mutate_dispatcharr_port, mutate_env_key,
-    mutate_ini_key, mutate_json_key, mutate_pihole_toml, mutate_systemd_aspnetcore_urls,
-    mutate_systemd_port, mutate_transmission_whitelist, mutate_xml_element,
-    mutate_yaml_section_key, read_mutation_text, read_xml_element, validate_no_symlink_parents,
+    extract_ini_value, extract_xml_tag_text, mutate_dispatcharr_port, mutate_env_host_port,
+    mutate_env_key, mutate_ini_key, mutate_json_key, mutate_pihole_toml,
+    mutate_systemd_aspnetcore_urls, mutate_systemd_port, mutate_transmission_whitelist,
+    mutate_xml_element, mutate_yaml_section_key, read_mutation_text, read_xml_element,
+    validate_no_symlink_parents,
 };
 use super::master_creds::{
     database_master_credentials, derive_app_webui_password, generate_qbittorrent_pbkdf2,
@@ -199,6 +200,18 @@ fn apply_native_config(
             "gitea" => {
                 if effective_port > 0
                     && mutate_ini_key(&resolved, "server", "HTTP_PORT", &port_str)?
+                {
+                    mutated_files.push(resolved.to_string_lossy().to_string());
+                }
+            }
+            "gitea-pages" => {
+                if effective_port > 0
+                    && mutate_env_host_port(
+                        &resolved,
+                        "GITEA_PAGES_ADDR",
+                        "127.0.0.1",
+                        effective_port,
+                    )?
                 {
                     mutated_files.push(resolved.to_string_lossy().to_string());
                 }

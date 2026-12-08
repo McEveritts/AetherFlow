@@ -130,7 +130,7 @@ function FallbackArchitectureSvg() {
       {/* Bare Metal Host Box */}
       <rect x="790" y="244" width="342" height="160" rx="14" fill="#0d1424" stroke="#f59e0b" strokeOpacity="0.45" strokeWidth="1.5" />
       <text x="812" y="272" fill="#fbbf24" fontFamily="ui-monospace, monospace" fontSize="11" fontWeight="700">BARE-METAL LINUX HOST (SYSTEMD)</text>
-      <text x="812" y="298" fill="#ffffff" fontFamily="system-ui, sans-serif" fontSize="16" fontWeight="700">80 Native Marketplace Apps</text>
+      <text x="812" y="298" fill="#ffffff" fontFamily="system-ui, sans-serif" fontSize="16" fontWeight="700">81 Native Marketplace Apps</text>
       <text x="812" y="322" fill="#94a3b8" fontFamily="system-ui, sans-serif" fontSize="12">Plex · Jellyfin · *Arr · qBittorrent · WireGuard</text>
       <text x="812" y="344" fill="#94a3b8" fontFamily="ui-monospace, monospace" fontSize="11">af-release transient self-update units</text>
       <text x="812" y="366" fill="#94a3b8" fontFamily="ui-monospace, monospace" fontSize="11">wg-quick@afpeer0 + NFSv4.2 .mount units</text>

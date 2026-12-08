@@ -1,6 +1,6 @@
 # AetherMarketplace
 
-AetherMarketplace manages a catalog of **80 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
+AetherMarketplace manages a catalog of **81 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
 
 ## Key Features
 
@@ -11,7 +11,7 @@ AetherMarketplace manages a catalog of **80 native Linux applications** for medi
 
 ---
 
-## Managed Application Library (80 Packages)
+## Managed Application Library (81 Packages)
 
 AetherFlow manages the following packages. The [catalog](../config/packages.json) supplies package IDs, service names, default ports, and web paths. The [automation metadata](../config/package_automation.json) supplies update sources, sandbox profiles, and managed units.
 
@@ -25,7 +25,7 @@ AetherFlow manages the following packages. The [catalog](../config/packages.json
 | Monitoring | Grafana, Prometheus, Netdata, Uptime Kuma, Scrutiny |
 | Automation | Home Assistant, n8n |
 | Utilities | Palate, Organizr, Notifiarr, noVNC, KasmVNC, McVNC, XRDP, X2Go |
-| DevOps | Gitea |
+| DevOps | Gitea, Gitea Pages |
 
 Piped and Invidious are experimental and have [additional installation requirements](./experimental-youtube.md).
 
@@ -77,6 +77,14 @@ Piped and Invidious are experimental and have [additional installation requireme
 - **PostgreSQL + `pgvector` (>= 0.7.0) & Redis**: Silo stores its catalog in a dedicated `af_silo` PostgreSQL database (with `POSTGRES_TUNE=off` so shared AetherFlow PostgreSQL settings are untouched) and uses local Redis DB `2` (`redis://127.0.0.1:6379/2`). If the host distribution lacks `pgvector >= 0.7.0` (required for Silo's `halfvec` indexes), the installer automatically configures the official PGDG APT repository (after verifying its pinned signing-key SHA-256) with strict APT pinning (`/etc/apt/preferences.d/aetherflow-silo-pgdg.pref`, priority 100 default, 500 only for `postgresql-<major>-pgvector` and `postgresql-client-<major>`) so the shared PostgreSQL cluster is never upgraded to a new major version.
 - **Zero-conflict Jellyfin & Audiobookshelf coexistence**: Silo's web UI listens on port **8090** (or AetherFlow's allocated fallback port), while its Jellyfin-compatible and Audiobookshelf-compatible endpoints default to non-conflicting ports **8091** (`JF_PORT`) and **13379** (`ABS_PORT`) — reserving `8096` for Jellyfin, `8097` for Emby, and `13378` for Audiobookshelf across both the installer and AetherFlow's port allocator. FFmpeg reuses `/usr/lib/jellyfin-ffmpeg/ffmpeg` when Jellyfin is already installed, shares `/etc/apt/sources.list.d/jellyfin.sources` cleanly, marks `jellyfin-ffmpeg*` manual, and `removepackage-jellyfin` keeps `jellyfin-ffmpeg*` and the shared repo intact while Silo is installed. Silo's optional runtime Jellyfin Web UI builder (`compat-web install`) requires `git`, Node.js >= 24, and `npm` if enabled by the operator.
 - **Storage, secrets & backup**: Persistent transcode, download-artifact, and artwork paths are pinned to `/var/cache/silo/transcode`, `/var/lib/silo/downloads`, and `/var/lib/silo/artwork` (keeping them out of `PrivateTmp=yes` tmpfs). `SECRET_KEY` and `SILO_DB_PASSWORD` are generated once in `/etc/silo/silo.env` (`0640`, `root:silo`) and preserved across updates and ordinary uninstalls. Back up `/etc/silo/silo.env` separately from database dumps (`SECRET_KEY` is required to decrypt stored credentials). Explicit purge (`DELETE_DATA=true`) terminates active sessions (`DROP DATABASE ... WITH (FORCE)`), flushes Redis DB 2, and removes `/var/lib/silo`, `/var/cache/silo`, `/etc/silo`, `/var/backups/aetherflow-silo.*`, and the `silo` service account.
+
+### Gitea Pages
+
+- **Gitea Pages** ([deadnews/gitea-pages](https://github.com/deadnews/gitea-pages)) deploys the upstream static Go binary for Linux `amd64` and `arm64` after fail-closed SHA-256 verification, staging `/opt/gitea-pages/gitea-pages` with version receipt `/opt/gitea-pages/.af-version` under hardened `af-gitea-pages.service` (`User=gitea-pages`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=yes`, `CapabilityBoundingSet=`).
+- Listens on loopback `127.0.0.1:3003` by default (`AF_APP_PORT`, or AetherFlow's allocated fallback port); **Open app** and readiness checks target `/health`.
+- Configuration lives in `/etc/gitea-pages/gitea-pages.env` (`0640 root:gitea-pages`): `GITEA_PAGES_SERVER` (auto-detects local Gitea's `[server] HTTP_PORT` from `/etc/gitea/app.ini`, defaulting to `http://127.0.0.1:3002`), `GITEA_PAGES_TOKEN`, `GITEA_PAGES_BRANCH` (default `gh-pages`), and `GITEA_PAGES_ADDR`.
+- **Token security:** Fresh installs write a non-functional placeholder (`replace-with-gitea-read-repository-token`) and never auto-mint a Gitea admin token. Provision a dedicated least-privilege Gitea/Forgejo user token with `read:repository` scope covering only the repositories you intend to publish, set `GITEA_PAGES_TOKEN` in `/etc/gitea-pages/gitea-pages.env`, and run `sudo systemctl restart af-gitea-pages` — because the pages branch of every repository readable by that token is served unauthenticated. External HTTPS access (`<app>.<baseDomain>`) remains opt-in (`external_access_enabled=0` by default).
+- Updates and reinstalls preserve `GITEA_PAGES_SERVER`, `GITEA_PAGES_TOKEN`, `GITEA_PAGES_BRANCH`, and custom bind hosts (including IPv6 `[::1]`). Ordinary uninstall retains `/etc/gitea-pages`, `/var/lib/gitea-pages`, and the `gitea-pages` user; explicit purge (`DELETE_DATA=true`) removes them and rollback backups without touching `/etc/gitea` or `/var/lib/gitea`.
 
 ### Dispatcharr
 
@@ -171,7 +179,7 @@ Packages that bind loopback behind Apache (`znc`, VNC gateways, media servers, `
 
 ### Installing, Updating & Exposing an App
 
-1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 80-app catalog (or run `sudo af package list`).
+1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 81-app catalog (or run `sudo af package list`).
 
    ![Step 1 — Filter the Marketplace catalog using the search bar and the Category filter](assets/guides/marketplace/01-find-app.png)
 
