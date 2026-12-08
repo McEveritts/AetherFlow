@@ -139,8 +139,12 @@ pub(crate) const PEER_TRANSCODE_SETTINGS_MIGRATION_28_SQL: &[&str] =
         updated_at TEXT NOT NULL
     );"#];
 
-/// Ensures the `transcode_dispatch_settings` singleton table exists idempotently, including for
-/// isolated peer DB test fixtures that only bootstrap peer schema invariants.
+pub(crate) const PEER_TRANSCODE_JOB_SOURCE_APP_MIGRATION_32_SQL: &[&str] =
+    &["ALTER TABLE transcode_jobs ADD COLUMN source_app TEXT;"];
+
+/// Ensures the `transcode_dispatch_settings` singleton table and `transcode_jobs.source_app`
+/// column exist idempotently, including for isolated peer DB test fixtures that only bootstrap
+/// peer schema invariants.
 pub fn ensure_transcode_settings_schema_invariants(conn: &Connection) -> anyhow::Result<()> {
     for stmt in PEER_TRANSCODE_SETTINGS_MIGRATION_28_SQL {
         conn.execute_batch(stmt)?;
@@ -153,6 +157,14 @@ pub fn ensure_transcode_settings_schema_invariants(conn: &Connection) -> anyhow:
         "local_max_cpu_jobs",
         "INTEGER",
     )?;
+    let has_transcode_jobs: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcode_jobs')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_transcode_jobs {
+        crate::schema::ensure_column(conn, "transcode_jobs", "source_app", "TEXT")?;
+    }
     Ok(())
 }
 
@@ -550,6 +562,8 @@ pub struct TranscodeJob {
     pub exit_code: Option<i32>,
     pub request_id: Option<String>,
     pub ran_locally: bool,
+    #[serde(default)]
+    pub source_app: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -629,7 +643,7 @@ const TRANSCODE_WORKER_COLUMNS: &str = "link_id, enabled, weight, max_jobs, ffmp
     encoders, render_node, parity_ok, parity_error";
 
 const TRANSCODE_JOB_COLUMNS: &str =
-    "id, link_id, started_at, ended_at, exit_code, request_id, ran_locally";
+    "id, link_id, started_at, ended_at, exit_code, request_id, ran_locally, source_app";
 
 fn map_peer_identity_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerIdentity> {
     Ok(PeerIdentity {
@@ -794,6 +808,7 @@ fn map_transcode_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscodeJ
         exit_code: row.get(4)?,
         request_id: row.get(5)?,
         ran_locally: row.get(6)?,
+        source_app: row.get(7)?,
     })
 }
 
@@ -1934,8 +1949,8 @@ pub fn delete_transcode_worker(conn: &Connection, link_id: &str) -> anyhow::Resu
 pub fn insert_transcode_job(conn: &Connection, job: &TranscodeJob) -> anyhow::Result<()> {
     conn.execute(
         "INSERT INTO transcode_jobs (\
-            id, link_id, started_at, ended_at, exit_code, request_id, ran_locally\
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            id, link_id, started_at, ended_at, exit_code, request_id, ran_locally, source_app\
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             job.id,
             job.link_id,
@@ -1944,6 +1959,7 @@ pub fn insert_transcode_job(conn: &Connection, job: &TranscodeJob) -> anyhow::Re
             job.exit_code,
             job.request_id,
             job.ran_locally,
+            job.source_app,
         ],
     )?;
     Ok(())
@@ -1996,7 +2012,8 @@ pub fn update_transcode_job(conn: &Connection, job: &TranscodeJob) -> anyhow::Re
             ended_at = ?3, \
             exit_code = ?4, \
             request_id = ?5, \
-            ran_locally = ?6 \
+            ran_locally = ?6, \
+            source_app = ?7 \
          WHERE id = ?1",
         params![
             job.id,
@@ -2005,6 +2022,7 @@ pub fn update_transcode_job(conn: &Connection, job: &TranscodeJob) -> anyhow::Re
             job.exit_code,
             job.request_id,
             job.ran_locally,
+            job.source_app,
         ],
     )?;
     Ok(changed > 0)
@@ -2525,7 +2543,7 @@ mod tests {
         assert!(update_transcode_worker(&conn, &worker).unwrap());
         assert_eq!(list_transcode_workers(&conn).unwrap(), vec![worker.clone()]);
 
-        // TranscodeJob (remote + local)
+        // TranscodeJob (remote + local + source_app attribution)
         let mut remote_job = TranscodeJob {
             id: "job-1".to_string(),
             link_id: Some("link-1".to_string()),
@@ -2534,6 +2552,7 @@ mod tests {
             exit_code: None,
             request_id: Some("req-1".to_string()),
             ran_locally: false,
+            source_app: Some("jellyfin".to_string()),
         };
         let local_job = TranscodeJob {
             id: "job-2".to_string(),
@@ -2543,9 +2562,21 @@ mod tests {
             exit_code: Some(0),
             request_id: Some("req-2".to_string()),
             ran_locally: true,
+            source_app: Some("silo".to_string()),
+        };
+        let legacy_null_app_job = TranscodeJob {
+            id: "job-3".to_string(),
+            link_id: None,
+            started_at: "2026-11-23T05:04:00Z".to_string(),
+            ended_at: Some("2026-11-23T05:04:30Z".to_string()),
+            exit_code: Some(0),
+            request_id: None,
+            ran_locally: true,
+            source_app: None,
         };
         insert_transcode_job(&conn, &remote_job).unwrap();
         insert_transcode_job(&conn, &local_job).unwrap();
+        insert_transcode_job(&conn, &legacy_null_app_job).unwrap();
 
         remote_job.ended_at = Some("2026-11-23T05:02:00Z".to_string());
         remote_job.exit_code = Some(0);
@@ -2555,8 +2586,20 @@ mod tests {
             Some(remote_job.clone())
         );
         assert_eq!(
+            get_transcode_job(&conn, "job-2").unwrap(),
+            Some(local_job.clone())
+        );
+        assert_eq!(
+            get_transcode_job(&conn, "job-3").unwrap(),
+            Some(legacy_null_app_job.clone())
+        );
+        assert_eq!(
             list_transcode_jobs(&conn, 10).unwrap(),
-            vec![local_job.clone(), remote_job.clone()]
+            vec![
+                local_job.clone(),
+                legacy_null_app_job.clone(),
+                remote_job.clone()
+            ]
         );
         assert_eq!(
             list_transcode_jobs_for_link(&conn, "link-1", 10).unwrap(),
@@ -2567,6 +2610,7 @@ mod tests {
         assert_eq!(pruned, 1);
         assert_eq!(get_transcode_job(&conn, "job-1").unwrap(), None);
         assert_eq!(get_transcode_job(&conn, "job-2").unwrap(), Some(local_job));
+        assert!(delete_transcode_job(&conn, "job-3").unwrap());
 
         assert!(delete_transcode_job(&conn, "job-2").unwrap());
         assert!(delete_transcode_worker(&conn, "link-1").unwrap());
@@ -2702,6 +2746,7 @@ mod tests {
                     exit_code: Some(0),
                     request_id: Some(format!("req-{suffix}")),
                     ran_locally: false,
+                    source_app: Some("jellyfin".to_string()),
                 },
             )
             .unwrap();

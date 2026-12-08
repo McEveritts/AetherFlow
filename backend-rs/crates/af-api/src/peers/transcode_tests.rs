@@ -9,11 +9,12 @@ use super::tests::{
 };
 use super::transcode::LocalJobCounts;
 use super::transcode::{
-    cleanup_revoked_link_transcode_best_effort, cleanup_revoked_link_transcode_locked,
-    cleanup_worker_transcode_mounts_for_link, ensure_dispatcher_started, prune_old_transcode_jobs,
-    reconcile_dispatcher_if_configured, stop_dispatcher, JellyfinFfmpegProbe,
-    JellyfinFfmpegProbeOutcome, JellyfinPlaybackStatus, PeerTranscodeRunner, TranscodeRuntimeState,
-    WorkerLoadSnapshot,
+    classify_dispatcher_force_local, cleanup_revoked_link_transcode_best_effort,
+    cleanup_revoked_link_transcode_locked, cleanup_worker_transcode_mounts_for_link,
+    ensure_dispatcher_started, prune_old_transcode_jobs, reconcile_dispatcher_if_configured,
+    stop_dispatcher, validate_worker_transcode_path_allowed, DispatcherForceLocalReason,
+    JellyfinFfmpegProbe, JellyfinFfmpegProbeOutcome, JellyfinPlaybackStatus, PeerTranscodeRunner,
+    TranscodeRuntimeState, WorkerLoadSnapshot,
 };
 use super::{
     start_with_runtime, KeyedAsyncLockPool, PeerDb, PeerRunner, PeerRuntime, RevocationEvent,
@@ -22,11 +23,12 @@ use super::{
 use af_db::peers::{
     self as db_peers, AccessMap, PeerExport, PeerGrant, PeerMount, PeerReceivedGrant, TranscodeJob,
 };
+use af_models::transcode_apps::{TranscodeAppId, TranscodeExportEntry};
 use af_runner::{
     JellyfinTranscodePaths, ParityFileCleanupReport, PeerCredentialSlot, PeerTranscodeError,
-    PeerTranscodeRequest, PeerTranscodeResponse, TranscodeMutationReport,
-    DEFAULT_JELLYFIN_CACHE_DIR, DEFAULT_JELLYFIN_TMP_DIR, DEFAULT_JELLYFIN_TRANSCODE_DIR,
-    DEFAULT_TRANSCODE_SHIM_PATH,
+    PeerTranscodeRequest, PeerTranscodeResponse, TranscodeAppPaths, TranscodeAppsInspection,
+    TranscodeMutationReport, DEFAULT_JELLYFIN_CACHE_DIR, DEFAULT_JELLYFIN_TMP_DIR,
+    DEFAULT_JELLYFIN_TRANSCODE_DIR, DEFAULT_TRANSCODE_SHIM_PATH,
 };
 use af_transcode::capabilities::{RenderNodeInfo, TranscodeCapabilities};
 use af_transcode::config::DEFAULT_WORKER_SOCKET_MODE;
@@ -133,6 +135,7 @@ impl Drop for ShortTempDir {
 #[derive(Debug, Default)]
 pub(super) struct FakeTranscodeRunnerState {
     pub(super) calls: Vec<PeerTranscodeRequest>,
+    pub(super) jellyfin_installed: bool,
     pub(super) transcoding_temp_path: String,
     pub(super) tmp_dir: String,
     pub(super) cache_dir: String,
@@ -149,6 +152,21 @@ pub(super) struct FakeTranscodeRunnerState {
     pub(super) transcode_env_access_issue: Option<String>,
     pub(super) jellyfin_restart_required: bool,
     pub(super) restart_if_idle_deferred_detail: Option<String>,
+    pub(super) silo_installed: bool,
+    pub(super) silo_transcoding_temp_path: String,
+    pub(super) silo_tmp_dir: String,
+    pub(super) silo_cache_dir: String,
+    pub(super) silo_dropin_enabled: bool,
+    pub(super) silo_uid: Option<u32>,
+    pub(super) silo_gid: Option<u32>,
+    pub(super) silo_running_ffmpeg: Option<String>,
+    pub(super) silo_shim_access_issue: Option<String>,
+    pub(super) silo_transcode_env_access_issue: Option<String>,
+    pub(super) silo_restart_required: bool,
+    pub(super) silo_restart_if_idle_deferred_detail: Option<String>,
+    /// When true, simulates an older `af-runner` during a mixed-version self-update window that
+    /// rejects the new multi-app request variants with `InvalidInput("unknown variant ...")`.
+    pub(super) legacy_runner_mode: bool,
     pub(super) api_restart_required_on_ensure_dir: bool,
     pub(super) api_restart_required_on_install_worker: bool,
     pub(super) cleanup_parity_override: Option<ParityFileCleanupReport>,
@@ -161,9 +179,11 @@ pub(super) struct FakePeerTranscodeRunner {
 
 impl FakePeerTranscodeRunner {
     pub(super) fn new() -> Self {
+        let silo_desc = TranscodeAppId::Silo.descriptor();
         Self {
             state: StdMutex::new(FakeTranscodeRunnerState {
                 calls: Vec::new(),
+                jellyfin_installed: true,
                 transcoding_temp_path: DEFAULT_JELLYFIN_TRANSCODE_DIR.to_string(),
                 tmp_dir: DEFAULT_JELLYFIN_TMP_DIR.to_string(),
                 cache_dir: DEFAULT_JELLYFIN_CACHE_DIR.to_string(),
@@ -180,6 +200,19 @@ impl FakePeerTranscodeRunner {
                 transcode_env_access_issue: None,
                 jellyfin_restart_required: false,
                 restart_if_idle_deferred_detail: None,
+                silo_installed: false,
+                silo_transcoding_temp_path: silo_desc.default_transcode_dir.to_string(),
+                silo_tmp_dir: silo_desc.default_tmp_dir.to_string(),
+                silo_cache_dir: silo_desc.cache_root.to_string(),
+                silo_dropin_enabled: false,
+                silo_uid: None,
+                silo_gid: None,
+                silo_running_ffmpeg: None,
+                silo_shim_access_issue: None,
+                silo_transcode_env_access_issue: None,
+                silo_restart_required: false,
+                silo_restart_if_idle_deferred_detail: None,
+                legacy_runner_mode: false,
                 api_restart_required_on_ensure_dir: false,
                 api_restart_required_on_install_worker: false,
                 cleanup_parity_override: None,
@@ -190,6 +223,67 @@ impl FakePeerTranscodeRunner {
 
     fn new_arc() -> Arc<Self> {
         Arc::new(Self::new())
+    }
+
+    /// Creates a fake runner with Jellyfin enabled and mapped to the current test process UID/GID
+    /// so direct `ensure_dispatcher_started` fixture tests exercise real kernel `SO_PEERCRED`.
+    fn new_arc_jellyfin_enabled_for_current_uid() -> Arc<Self> {
+        let runner = Self::new_arc();
+        {
+            let mut st = runner.state.lock().unwrap();
+            st.jellyfin_installed = true;
+            st.shim_installed = true;
+            st.dropin_enabled = true;
+            // SAFETY: `geteuid` and `getegid` always succeed on Unix.
+            st.jellyfin_uid = Some(unsafe { libc::geteuid() });
+            st.jellyfin_gid = Some(unsafe { libc::getegid() });
+        }
+        runner
+    }
+
+    fn build_app_paths(st: &FakeTranscodeRunnerState, app: TranscodeAppId) -> TranscodeAppPaths {
+        match app {
+            TranscodeAppId::Jellyfin => TranscodeAppPaths {
+                app: TranscodeAppId::Jellyfin,
+                installed: st.jellyfin_installed,
+                service_active: st.jellyfin_installed,
+                transcoding_temp_path: st.transcoding_temp_path.clone(),
+                tmp_dir: st.tmp_dir.clone(),
+                cache_dir: st.cache_dir.clone(),
+                shim_path: st.shim_path.clone(),
+                shim_installed: st.shim_installed,
+                dropin_enabled: st.dropin_enabled,
+                worker_unit_installed: st.worker_unit_installed,
+                worker_unit_active: st.worker_unit_active,
+                uid: st.jellyfin_uid,
+                gid: st.jellyfin_gid,
+                running_ffmpeg: st.jellyfin_running_ffmpeg.clone(),
+                shim_access_issue: st.shim_access_issue.clone(),
+                transcode_env_path: st.transcode_env_path.clone(),
+                transcode_env_access_issue: st.transcode_env_access_issue.clone(),
+                restart_required: st.jellyfin_restart_required,
+            },
+            TranscodeAppId::Silo => TranscodeAppPaths {
+                app: TranscodeAppId::Silo,
+                installed: st.silo_installed,
+                service_active: st.silo_installed,
+                transcoding_temp_path: st.silo_transcoding_temp_path.clone(),
+                tmp_dir: st.silo_tmp_dir.clone(),
+                cache_dir: st.silo_cache_dir.clone(),
+                shim_path: st.shim_path.clone(),
+                shim_installed: st.shim_installed,
+                dropin_enabled: st.silo_dropin_enabled,
+                worker_unit_installed: st.worker_unit_installed,
+                worker_unit_active: st.worker_unit_active,
+                uid: st.silo_uid,
+                gid: st.silo_gid,
+                running_ffmpeg: st.silo_running_ffmpeg.clone(),
+                shim_access_issue: st.silo_shim_access_issue.clone(),
+                transcode_env_path: st.transcode_env_path.clone(),
+                transcode_env_access_issue: st.silo_transcode_env_access_issue.clone(),
+                restart_required: st.silo_restart_required,
+            },
+        }
     }
 
     fn action_name(req: &PeerTranscodeRequest) -> &'static str {
@@ -421,15 +515,146 @@ impl PeerTranscodeRunner for FakePeerTranscodeRunner {
                         )),
                     }
                 }
-                PeerTranscodeRequest::InspectAppPaths { .. }
-                | PeerTranscodeRequest::InspectAllApps
-                | PeerTranscodeRequest::EnableApp { .. }
-                | PeerTranscodeRequest::DisableApp { .. }
-                | PeerTranscodeRequest::RestartAppIfIdle { .. }
-                | PeerTranscodeRequest::ExportAppTranscodeDirs { .. } => {
-                    Err(PeerTranscodeError::NotSupported(format!(
-                        "{action} is not yet stubbed in FakePeerTranscodeRunner"
+                PeerTranscodeRequest::InspectAppPaths { app } => {
+                    if st.legacy_runner_mode {
+                        return Err(PeerTranscodeError::InvalidInput(
+                            "unknown variant `inspect_app_paths`, expected one of legacy actions"
+                                .to_string(),
+                        ));
+                    }
+                    Ok(PeerTranscodeResponse::AppPaths(Self::build_app_paths(
+                        &st, *app,
                     )))
+                }
+                PeerTranscodeRequest::InspectAllApps => {
+                    if st.legacy_runner_mode {
+                        return Err(PeerTranscodeError::InvalidInput(
+                            "unknown variant `inspect_all_apps`, expected one of legacy actions"
+                                .to_string(),
+                        ));
+                    }
+                    Ok(PeerTranscodeResponse::AppsInspection(
+                        TranscodeAppsInspection {
+                            apps: TranscodeAppId::ALL
+                                .into_iter()
+                                .map(|app| Self::build_app_paths(&st, app))
+                                .collect(),
+                        },
+                    ))
+                }
+                PeerTranscodeRequest::EnableApp { app } => {
+                    if st.legacy_runner_mode {
+                        return Err(PeerTranscodeError::InvalidInput(
+                            "unknown variant `enable_app`, expected one of legacy actions"
+                                .to_string(),
+                        ));
+                    }
+                    match app {
+                        TranscodeAppId::Jellyfin => {
+                            st.dropin_enabled = true;
+                            st.jellyfin_running_ffmpeg = Some(st.shim_path.clone());
+                            st.jellyfin_restart_required = false;
+                        }
+                        TranscodeAppId::Silo => {
+                            st.silo_dropin_enabled = true;
+                            st.silo_running_ffmpeg = Some(st.shim_path.clone());
+                            st.silo_restart_required = false;
+                        }
+                    }
+                    Ok(PeerTranscodeResponse::Mutation(TranscodeMutationReport {
+                        changed: true,
+                        detail: format!("{} drop-in enabled", app.as_str()),
+                        units: vec![app.descriptor().service_unit.to_string()],
+                        paths: Vec::new(),
+                        api_restart_required: false,
+                    }))
+                }
+                PeerTranscodeRequest::DisableApp { app } => {
+                    if st.legacy_runner_mode {
+                        return Err(PeerTranscodeError::InvalidInput(
+                            "unknown variant `disable_app`, expected one of legacy actions"
+                                .to_string(),
+                        ));
+                    }
+                    match app {
+                        TranscodeAppId::Jellyfin => {
+                            st.dropin_enabled = false;
+                            st.jellyfin_running_ffmpeg =
+                                Some(app.descriptor().default_real_ffmpeg.to_string());
+                            st.jellyfin_restart_required = false;
+                        }
+                        TranscodeAppId::Silo => {
+                            st.silo_dropin_enabled = false;
+                            st.silo_running_ffmpeg =
+                                Some(app.descriptor().default_real_ffmpeg.to_string());
+                            st.silo_restart_required = false;
+                        }
+                    }
+                    Ok(PeerTranscodeResponse::Mutation(TranscodeMutationReport {
+                        changed: true,
+                        detail: format!("{} drop-in disabled", app.as_str()),
+                        units: vec![app.descriptor().service_unit.to_string()],
+                        paths: Vec::new(),
+                        api_restart_required: false,
+                    }))
+                }
+                PeerTranscodeRequest::RestartAppIfIdle { app } => {
+                    if st.legacy_runner_mode {
+                        return Err(PeerTranscodeError::InvalidInput(
+                            "unknown variant `restart_app_if_idle`, expected one of legacy actions"
+                                .to_string(),
+                        ));
+                    }
+                    let deferred = match app {
+                        TranscodeAppId::Jellyfin => st.restart_if_idle_deferred_detail.clone(),
+                        TranscodeAppId::Silo => st.silo_restart_if_idle_deferred_detail.clone(),
+                    };
+                    if let Some(detail) = deferred {
+                        Ok(PeerTranscodeResponse::Mutation(TranscodeMutationReport {
+                            changed: false,
+                            detail,
+                            units: vec![app.descriptor().service_unit.to_string()],
+                            paths: Vec::new(),
+                            api_restart_required: false,
+                        }))
+                    } else {
+                        match app {
+                            TranscodeAppId::Jellyfin => {
+                                if st.dropin_enabled {
+                                    st.jellyfin_running_ffmpeg = Some(st.shim_path.clone());
+                                }
+                                st.jellyfin_restart_required = false;
+                            }
+                            TranscodeAppId::Silo => {
+                                if st.silo_dropin_enabled {
+                                    st.silo_running_ffmpeg = Some(st.shim_path.clone());
+                                }
+                                st.silo_restart_required = false;
+                            }
+                        }
+                        Ok(PeerTranscodeResponse::Mutation(TranscodeMutationReport {
+                            changed: true,
+                            detail: format!("Restarted idle {}", app.descriptor().service_unit),
+                            units: vec![app.descriptor().service_unit.to_string()],
+                            paths: Vec::new(),
+                            api_restart_required: false,
+                        }))
+                    }
+                }
+                PeerTranscodeRequest::ExportAppTranscodeDirs { entries, .. } => {
+                    if st.legacy_runner_mode {
+                        return Err(PeerTranscodeError::InvalidInput(
+                            "unknown variant `export_app_transcode_dirs`, expected one of legacy actions"
+                                .to_string(),
+                        ));
+                    }
+                    Ok(PeerTranscodeResponse::Mutation(TranscodeMutationReport {
+                        changed: true,
+                        detail: "app transcode dirs exported".to_string(),
+                        units: Vec::new(),
+                        paths: entries.iter().map(|e| e.path.clone()).collect(),
+                        api_restart_required: false,
+                    }))
                 }
             }
         })();
@@ -825,7 +1050,7 @@ async fn end_to_end_local_fixture_relay_stdout_stderr_stdin_and_exit_code() {
     let (rt_a, db_a) = build_transcode_runtime(
         "seedbox-1",
         Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
-        FakePeerTranscodeRunner::new_arc(),
+        FakePeerTranscodeRunner::new_arc_jellyfin_enabled_for_current_uid(),
         Arc::new(RouterPublicTransport {
             target_runtime: Arc::clone(&rt_b),
             client_ip: SocketAddr::from(([198, 51, 100, 11], 45011)),
@@ -1005,7 +1230,7 @@ async fn mid_job_link_and_grant_revocation_kills_remote_ffmpeg_and_releases_perm
         let (rt_a, db_a) = build_transcode_runtime(
             "seedbox-1",
             Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
-            FakePeerTranscodeRunner::new_arc(),
+            FakePeerTranscodeRunner::new_arc_jellyfin_enabled_for_current_uid(),
             Arc::new(RouterPublicTransport {
                 target_runtime: Arc::clone(&rt_b),
                 client_ip: SocketAddr::from(([198, 51, 100, 13], 45013)),
@@ -1189,7 +1414,7 @@ async fn pre_start_unreachable_worker_falls_back_locally_or_fails_over() {
     let (rt_a, db_a) = build_transcode_runtime(
         "seedbox-1",
         Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
-        FakePeerTranscodeRunner::new_arc(),
+        FakePeerTranscodeRunner::new_arc_jellyfin_enabled_for_current_uid(),
         Arc::new(RouterPublicTransport {
             target_runtime: Arc::clone(&rt_live),
             client_ip: SocketAddr::from(([198, 51, 100, 15], 45015)),
@@ -1715,8 +1940,8 @@ async fn admin_transcode_settings_enable_rollback_parity_mismatch_dedup_pruning_
         StatusCode::CONFLICT,
         "expected rollback conflict: {body}"
     );
-    assert_eq!(tc_runner_a.count_action("enable_jellyfin"), 1);
-    assert_eq!(tc_runner_a.count_action("disable_jellyfin"), 1);
+    assert_eq!(tc_runner_a.count_action("enable_app"), 1);
+    assert_eq!(tc_runner_a.count_action("disable_app"), 1);
     assert!(!rt_a.transcode_state.is_dispatcher_active().await);
 
     // 3. Once Jellyfin reports expected shim path, enable succeeds and starts dispatcher socket!
@@ -1776,7 +2001,7 @@ async fn admin_transcode_settings_enable_rollback_parity_mismatch_dedup_pruning_
         "parity result failed: {body}"
     );
     assert_eq!(body["parity_result"]["link_id"], a_link_id);
-    assert_eq!(tc_runner_a.count_action("export_transcode_dirs"), 1);
+    assert_eq!(tc_runner_a.count_action("export_app_transcode_dirs"), 1);
 
     // Temp .af-parity-*.ts file MUST have been cleaned up automatically.
     let leftover: Vec<_> = fs::read_dir(&parity_dir).unwrap().flatten().collect();
@@ -1858,6 +2083,7 @@ async fn admin_transcode_settings_enable_rollback_parity_mismatch_dedup_pruning_
                 exit_code: Some(0),
                 request_id: Some("req-old".to_string()),
                 ran_locally: false,
+                source_app: Some("jellyfin".to_string()),
             },
         )
         .unwrap();
@@ -1871,6 +2097,7 @@ async fn admin_transcode_settings_enable_rollback_parity_mismatch_dedup_pruning_
                 exit_code: Some(0),
                 request_id: Some("req-fresh".to_string()),
                 ran_locally: false,
+                source_app: Some("silo".to_string()),
             },
         )
         .unwrap();
@@ -2575,7 +2802,7 @@ async fn disable_teardown_inbound_grant_cleanup_and_revocation_error_propagation
     )
     .await;
     assert_eq!(st, StatusCode::OK, "disable failed: {body}");
-    assert_eq!(tc_runner_a.count_action("disable_jellyfin"), 1);
+    assert_eq!(tc_runner_a.count_action("disable_app"), 1);
     assert_eq!(tc_runner_a.count_action("remove_transcode_exports"), 1);
     assert_eq!(tc_runner_b.count_action("remove_bind_media"), 1);
     assert_eq!(tc_runner_b.count_action("remove_transcode_mounts"), 1);
@@ -2845,7 +3072,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
     let (rt_a, db_a) = build_transcode_runtime(
         "jellyfin-main",
         Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
-        FakePeerTranscodeRunner::new_arc(),
+        FakePeerTranscodeRunner::new_arc_jellyfin_enabled_for_current_uid(),
         Arc::new(RouterPublicTransport {
             target_runtime: Arc::clone(&rt_b),
             client_ip: SocketAddr::from(([198, 51, 100, 25], 45025)),
@@ -3701,7 +3928,7 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
     let (rt_ctrl, db_ctrl) = build_transcode_runtime(
         "jellyfin-main",
         Arc::clone(&runner_ctrl) as Arc<dyn PeerRunner>,
-        FakePeerTranscodeRunner::new_arc(),
+        FakePeerTranscodeRunner::new_arc_jellyfin_enabled_for_current_uid(),
         Arc::new(RouterPublicTransport {
             target_runtime: Arc::clone(&rt_compute_only),
             client_ip: SocketAddr::from(([198, 51, 100, 29], 45029)),
@@ -4111,7 +4338,7 @@ async fn reconcile_dispatcher_defers_jellyfin_restart_while_busy_then_restarts_w
     // 2. First reconcile starts dispatcher and sees Busy(1) -> defers restart without calling runner.
     reconcile_dispatcher_if_configured(&rt_a).await;
     assert!(rt_a.transcode_state.is_dispatcher_active().await);
-    assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 0);
+    assert_eq!(tc_runner_a.count_action("restart_app_if_idle"), 0);
 
     // 3. Even while active, if runner sees an active ffmpeg child it defers cleanly.
     jf_probe.set_playback_status(JellyfinPlaybackStatus::Idle);
@@ -4124,7 +4351,7 @@ async fn reconcile_dispatcher_defers_jellyfin_restart_while_busy_then_restarts_w
             .to_string(),
     );
     reconcile_dispatcher_if_configured(&rt_a).await;
-    assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 1);
+    assert_eq!(tc_runner_a.count_action("restart_app_if_idle"), 1);
 
     // 4. Next tick with no child processes succeeds once, then further ticks are no-op fast paths.
     tc_runner_a
@@ -4132,13 +4359,13 @@ async fn reconcile_dispatcher_defers_jellyfin_restart_while_busy_then_restarts_w
         .lock()
         .unwrap()
         .restart_if_idle_deferred_detail = None;
-    let inspects_before = tc_runner_a.count_action("inspect_jellyfin_paths");
+    let inspects_before = tc_runner_a.count_action("inspect_all_apps");
     reconcile_dispatcher_if_configured(&rt_a).await;
-    assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 2);
+    assert_eq!(tc_runner_a.count_action("restart_app_if_idle"), 2);
     reconcile_dispatcher_if_configured(&rt_a).await;
-    assert_eq!(tc_runner_a.count_action("restart_jellyfin_if_idle"), 2);
+    assert_eq!(tc_runner_a.count_action("restart_app_if_idle"), 2);
     assert_eq!(
-        tc_runner_a.count_action("inspect_jellyfin_paths"),
+        tc_runner_a.count_action("inspect_all_apps"),
         inspects_before
     );
 
@@ -4193,16 +4420,1198 @@ async fn reconcile_dispatcher_defers_jellyfin_restart_while_busy_then_restarts_w
         )));
 
     reconcile_dispatcher_if_configured(&rt_u).await;
-    assert_eq!(tc_runner_u.count_action("restart_jellyfin_if_idle"), 0);
-    let inspects_u = tc_runner_u.count_action("inspect_jellyfin_paths");
+    assert_eq!(tc_runner_u.count_action("restart_app_if_idle"), 0);
+    let inspects_u = tc_runner_u.count_action("inspect_all_apps");
     reconcile_dispatcher_if_configured(&rt_u).await;
-    assert_eq!(tc_runner_u.count_action("restart_jellyfin_if_idle"), 0);
-    assert_eq!(
-        tc_runner_u.count_action("inspect_jellyfin_paths"),
-        inspects_u
-    );
+    assert_eq!(tc_runner_u.count_action("restart_app_if_idle"), 0);
+    assert_eq!(tc_runner_u.count_action("inspect_all_apps"), inspects_u);
 
     stop_dispatcher(&rt_u).await;
     rt_u.shutdown_all().await;
     rt_u_peer.shutdown_all().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 22. Multi-App Transcode (Issue #27): Allowlist, Force-Local Rules,
+//     Dispatcher Activation, SO_PEERCRED Attribution, Per-App Exports & API
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn worker_transcode_path_allowlist_multiapp_and_symlink_escape() {
+    let tmp = ShortTempDir::new("wl");
+    let real_silo_cache = tmp.path.join("silo-cache");
+    let real_silo_tc = real_silo_cache.join("transcode");
+    let outside_dir = tmp.path.join("outside-target");
+    fs::create_dir_all(&real_silo_tc).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    // Leaf symlink inside inspected app cache root escaping to `outside_dir`.
+    let leaf_escape = real_silo_cache.join("escape-leaf");
+    std::os::unix::fs::symlink(&outside_dir, &leaf_escape).unwrap();
+
+    // Parent symlink escaping to `outside_dir`, with a non-existent child underneath.
+    let parent_symlink = tmp.path.join("symlink-cache-root");
+    std::os::unix::fs::symlink(&outside_dir, &parent_symlink).unwrap();
+    let child_under_parent_symlink = parent_symlink.join("transcode");
+
+    let mut jf_paths = TranscodeAppPaths {
+        app: TranscodeAppId::Jellyfin,
+        installed: true,
+        service_active: true,
+        transcoding_temp_path: DEFAULT_JELLYFIN_TRANSCODE_DIR.to_string(),
+        tmp_dir: DEFAULT_JELLYFIN_TMP_DIR.to_string(),
+        cache_dir: DEFAULT_JELLYFIN_CACHE_DIR.to_string(),
+        shim_path: DEFAULT_TRANSCODE_SHIM_PATH.to_string(),
+        shim_installed: true,
+        dropin_enabled: true,
+        worker_unit_installed: true,
+        worker_unit_active: true,
+        uid: Some(110),
+        gid: Some(115),
+        running_ffmpeg: None,
+        shim_access_issue: None,
+        transcode_env_path: None,
+        transcode_env_access_issue: None,
+        restart_required: false,
+    };
+    let silo_paths = TranscodeAppPaths {
+        app: TranscodeAppId::Silo,
+        installed: true,
+        service_active: true,
+        transcoding_temp_path: real_silo_tc.to_string_lossy().into_owned(),
+        tmp_dir: leaf_escape.to_string_lossy().into_owned(),
+        cache_dir: real_silo_cache.to_string_lossy().into_owned(),
+        shim_path: DEFAULT_TRANSCODE_SHIM_PATH.to_string(),
+        shim_installed: true,
+        dropin_enabled: true,
+        worker_unit_installed: true,
+        worker_unit_active: true,
+        uid: Some(120),
+        gid: Some(125),
+        running_ffmpeg: None,
+        shim_access_issue: None,
+        transcode_env_path: None,
+        transcode_env_access_issue: None,
+        restart_required: false,
+    };
+    jf_paths.cache_dir = DEFAULT_JELLYFIN_CACHE_DIR.to_string();
+    let inspection = TranscodeAppsInspection {
+        apps: vec![jf_paths, silo_paths],
+    };
+
+    // Registered Jellyfin and Silo canonical roots + direct children are allowed.
+    for ok_path in [
+        "/var/cache/jellyfin",
+        "/var/cache/jellyfin/transcodes",
+        "/var/cache/jellyfin/af-tmp",
+        "/var/cache/jellyfin/custom-sub",
+        "/var/cache/silo",
+        "/var/cache/silo/transcode",
+        "/var/cache/silo/af-tmp",
+        "/var/cache/silo/custom-sub",
+        real_silo_tc.to_str().unwrap(),
+    ] {
+        assert_eq!(
+            validate_worker_transcode_path_allowed(ok_path, &inspection),
+            Ok(ok_path.to_string()),
+            "expected allowlist to accept '{ok_path}'"
+        );
+    }
+
+    // Sibling prefix attacks, /var/lib/silo, deep uninspected subpaths, `..`, and system paths fail.
+    for bad_path in [
+        "/var/cache/silox",
+        "/var/cache/silox/transcode",
+        "/var/lib/silo",
+        "/var/lib/silo/downloads",
+        "/var/cache/silo/transcode/nested",
+        "/var/cache/silo/../etc",
+        "/var/cache/jellyfin2/transcodes",
+        "/etc/passwd",
+        "/tmp/untrusted",
+    ] {
+        assert!(
+            validate_worker_transcode_path_allowed(bad_path, &inspection).is_err(),
+            "expected allowlist to reject '{bad_path}'"
+        );
+    }
+
+    // Leaf symlink escape (even when registered as an inspected tmp_dir) MUST be rejected.
+    let leaf_err =
+        validate_worker_transcode_path_allowed(leaf_escape.to_str().unwrap(), &inspection)
+            .expect_err("leaf symlink escape must be rejected");
+    assert!(
+        leaf_err.contains("symlink"),
+        "expected symlink error, got: {leaf_err}"
+    );
+
+    // Parent symlink escape (even when leaf child does not exist yet) MUST be rejected.
+    let parent_escape_inspection = TranscodeAppsInspection {
+        apps: vec![TranscodeAppPaths {
+            app: TranscodeAppId::Silo,
+            installed: true,
+            service_active: true,
+            transcoding_temp_path: child_under_parent_symlink.to_string_lossy().into_owned(),
+            tmp_dir: "/var/cache/silo/af-tmp".to_string(),
+            cache_dir: parent_symlink.to_string_lossy().into_owned(),
+            shim_path: DEFAULT_TRANSCODE_SHIM_PATH.to_string(),
+            shim_installed: true,
+            dropin_enabled: true,
+            worker_unit_installed: true,
+            worker_unit_active: true,
+            uid: Some(120),
+            gid: Some(125),
+            running_ffmpeg: None,
+            shim_access_issue: None,
+            transcode_env_path: None,
+            transcode_env_access_issue: None,
+            restart_required: false,
+        }],
+    };
+    let parent_err = validate_worker_transcode_path_allowed(
+        child_under_parent_symlink.to_str().unwrap(),
+        &parent_escape_inspection,
+    )
+    .expect_err("parent symlink escape must be rejected");
+    assert!(
+        parent_err.contains("symlink"),
+        "expected symlink error, got: {parent_err}"
+    );
+}
+
+#[test]
+fn dispatcher_force_local_rules_cover_silo_argv_shapes() {
+    let silo_roots = vec![
+        "/var/cache/silo/transcode".to_string(),
+        "/var/cache/silo/af-tmp".to_string(),
+        "/var/cache/silo".to_string(),
+    ];
+
+    // 1. PrepareFile writing outside exported roots (/var/lib/silo/downloads/*.part) -> force local.
+    let prepare_file = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-i",
+        "/srv/media/movie.mkv",
+        "-c:v",
+        "h264_vaapi",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        "-y",
+        "/var/lib/silo/downloads/dl-123.part",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&prepare_file, &silo_roots),
+        Some(DispatcherForceLocalReason::OutputOutsideExportedRoots)
+    );
+
+    // 2. Sibling prefix path outside /var/cache/silo -> force local.
+    let silox_out = [
+        "-i",
+        "/srv/media/movie.mkv",
+        "-c:v",
+        "libx264",
+        "-hls_segment_filename",
+        "/var/cache/silox/transcode/seg_%05d.ts",
+        "/var/cache/silox/transcode/stream.m3u8",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&silox_out, &silo_roots),
+        Some(DispatcherForceLocalReason::OutputOutsideExportedRoots)
+    );
+
+    // 3. Progressive HTTP remux writing stream-copied video to pipe:1 -> force local.
+    let remux_copy = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "/srv/media/movie.mkv",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-aac_coder",
+        "fast",
+        "-f",
+        "mp4",
+        "-frag_duration",
+        "500000",
+        "pipe:1",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&remux_copy, &silo_roots),
+        Some(DispatcherForceLocalReason::StdoutPipeStreamCopy)
+    );
+
+    let remux_all_copy = [
+        "-nostdin",
+        "-i",
+        "/srv/media/movie.mkv",
+        "-c",
+        "copy",
+        "-f",
+        "mp4",
+        "pipe:1",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&remux_all_copy, &silo_roots),
+        Some(DispatcherForceLocalReason::StdoutPipeStreamCopy)
+    );
+
+    // 4. Subtitle extraction to pipe:1 & copy seek anchor to `-` -> force local.
+    let sub_stream = [
+        "-i",
+        "/srv/media/movie.mkv",
+        "-map",
+        "0:s:0",
+        "-c:s",
+        "webvtt",
+        "-f",
+        "webvtt",
+        "pipe:1",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&sub_stream, &silo_roots),
+        Some(DispatcherForceLocalReason::StdoutPipeStreamCopy)
+    );
+    let copy_seek = [
+        "-ss",
+        "120",
+        "-i",
+        "/srv/media/movie.mkv",
+        "-map",
+        "0:V:0",
+        "-c:v",
+        "copy",
+        "-frames:v",
+        "1",
+        "-f",
+        "framecrc",
+        "-",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&copy_seek, &silo_roots),
+        Some(DispatcherForceLocalReason::StdoutPipeStreamCopy)
+    );
+
+    // 5. `-f null -` probe & synthetic `-f lavfi` probe -> force local (probe-like).
+    let dovi_probe = [
+        "-i",
+        "/srv/media/movie.mkv",
+        "-t",
+        "5",
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+        "-f",
+        "null",
+        "-",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&dovi_probe, &silo_roots),
+        Some(DispatcherForceLocalReason::NullMuxerProbe)
+    );
+    let lavfi_smoke = [
+        "-hide_banner",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=128x128:rate=1:duration=1",
+        "-c:v",
+        "h264_vaapi",
+        "-f",
+        "null",
+        "-",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&lavfi_smoke, &silo_roots),
+        Some(DispatcherForceLocalReason::LavfiSyntheticInput)
+    );
+
+    // 6. Real offloadable Silo workloads MUST return None!
+    let silo_hls_vod = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "/srv/media/movie.mkv",
+        "-c:v",
+        "h264_vaapi",
+        "-forced_idr",
+        "1",
+        "-c:a",
+        "aac",
+        "-f",
+        "hls",
+        "-hls_segment_type",
+        "fmp4",
+        "-hls_segment_options",
+        "movflags=+frag_discont",
+        "-hls_segment_filename",
+        "/var/cache/silo/transcode/sess-1/seg_%05d.m4s",
+        "/var/cache/silo/transcode/sess-1/stream.m3u8",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&silo_hls_vod, &silo_roots),
+        None
+    );
+
+    let silo_asr = [
+        "-i",
+        "/srv/media/movie.mkv",
+        "-vn",
+        "-map",
+        "0:a:0",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "segment",
+        "-segment_time",
+        "600",
+        "-segment_list",
+        "/var/cache/silo/af-tmp/silo-asr-1/segments.csv",
+        "-segment_list_type",
+        "csv",
+        "-y",
+        "/var/cache/silo/af-tmp/silo-asr-1/chunk%05d.wav",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&silo_asr, &silo_roots),
+        None
+    );
+
+    let silo_trickplay = [
+        "-hide_banner",
+        "-nostdin",
+        "-skip_frame:v",
+        "nokey",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:V:0",
+        "-an",
+        "-vf",
+        "scale=320:-1",
+        "-fps_mode",
+        "passthrough",
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&silo_trickplay, &silo_roots),
+        None
+    );
+
+    let silo_chapter_thumb = [
+        "-hide_banner",
+        "-max_pixels",
+        "106250000",
+        "-ss",
+        "30",
+        "-i",
+        "/srv/media/movie.mkv",
+        "-vf",
+        "scale=320:-1",
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-",
+    ];
+    assert_eq!(
+        classify_dispatcher_force_local(&silo_chapter_thumb, &silo_roots),
+        None
+    );
+}
+
+#[tokio::test]
+async fn multiapp_dispatcher_activation_silo_only_and_legacy_fallback() {
+    let clock = TestClock::new(1_800_980_000);
+    let tmp = ShortTempDir::new("act");
+    let ips = next_transcode_loopback_ips(4);
+
+    // Part 1: Silo-only host (Jellyfin uninstalled & disabled, Silo enabled + shim installed)
+    // MUST start the dispatcher and reconcile Silo's idle restart cleanly.
+    let tc_silo = FakePeerTranscodeRunner::new_arc();
+    {
+        let mut st = tc_silo.state.lock().unwrap();
+        st.jellyfin_installed = false;
+        st.jellyfin_uid = None;
+        st.jellyfin_gid = None;
+        st.dropin_enabled = false;
+        st.silo_installed = true;
+        st.silo_uid = Some(120);
+        st.silo_gid = Some(125);
+        st.silo_dropin_enabled = true;
+        st.shim_installed = true;
+        st.silo_running_ffmpeg = Some("/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string());
+        st.silo_restart_required = true;
+        st.silo_restart_if_idle_deferred_detail = Some(
+            "Deferred af-silo.service restart because an active ffmpeg child process is running"
+                .to_string(),
+        );
+    }
+    let (rt_peer1, _) = build_transcode_runtime(
+        "worker-silo-act",
+        FakePeerRunner::new(fixture_wg_pubkey(240), ips[1], 51821),
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_silo, _) = build_transcode_runtime(
+        "silo-only-ctrl",
+        FakePeerRunner::new(fixture_wg_pubkey(241), ips[0], 51821),
+        Arc::clone(&tc_silo),
+        Arc::new(RouterPublicTransport {
+            target_runtime: Arc::clone(&rt_peer1),
+            client_ip: SocketAddr::from(([198, 51, 100, 41], 45041)),
+        }),
+        &clock,
+    );
+    let _ = pair_two_test_runtimes(&rt_silo, &rt_peer1, ips[0], ips[1], "worker-silo-act").await;
+    rt_silo
+        .transcode_state
+        .set_dispatcher_socket_override(tmp.path.join("silo-disp.sock"));
+    rt_silo
+        .transcode_state
+        .set_local_capabilities_override(Some(sample_caps(
+            Some("8.1.3-2-trixie"),
+            Some("8.1.3-Jellyfin"),
+            &["libx264"],
+            &[],
+        )));
+
+    reconcile_dispatcher_if_configured(&rt_silo).await;
+    assert!(
+        rt_silo.transcode_state.is_dispatcher_active().await,
+        "Silo-only controller MUST start dispatcher when Silo dropin_enabled && shim_installed"
+    );
+    assert_eq!(tc_silo.count_action("restart_app_if_idle"), 1);
+
+    // Clear deferral -> next tick completes idle restart of af-silo.service once.
+    tc_silo
+        .state
+        .lock()
+        .unwrap()
+        .silo_restart_if_idle_deferred_detail = None;
+    reconcile_dispatcher_if_configured(&rt_silo).await;
+    assert_eq!(tc_silo.count_action("restart_app_if_idle"), 2);
+    reconcile_dispatcher_if_configured(&rt_silo).await;
+    assert_eq!(tc_silo.count_action("restart_app_if_idle"), 2);
+
+    stop_dispatcher(&rt_silo).await;
+    rt_silo.shutdown_all().await;
+    rt_peer1.shutdown_all().await;
+
+    // Part 2: Mixed-version self-update window — older af-runner returns unknown-variant error
+    // for InspectAllApps -> falls back cleanly to legacy InspectJellyfinPaths and starts dispatcher.
+    let tc_legacy = FakePeerTranscodeRunner::new_arc();
+    {
+        let mut st = tc_legacy.state.lock().unwrap();
+        st.legacy_runner_mode = true;
+        st.jellyfin_installed = true;
+        st.dropin_enabled = true;
+        st.shim_installed = true;
+    }
+    let (rt_peer2, _) = build_transcode_runtime(
+        "worker-legacy",
+        FakePeerRunner::new(fixture_wg_pubkey(242), ips[3], 51821),
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_legacy, _) = build_transcode_runtime(
+        "legacy-ctrl",
+        FakePeerRunner::new(fixture_wg_pubkey(243), ips[2], 51821),
+        Arc::clone(&tc_legacy),
+        Arc::new(RouterPublicTransport {
+            target_runtime: Arc::clone(&rt_peer2),
+            client_ip: SocketAddr::from(([198, 51, 100, 42], 45042)),
+        }),
+        &clock,
+    );
+    let _ = pair_two_test_runtimes(&rt_legacy, &rt_peer2, ips[2], ips[3], "worker-legacy").await;
+    rt_legacy
+        .transcode_state
+        .set_dispatcher_socket_override(tmp.path.join("legacy-disp.sock"));
+    rt_legacy
+        .transcode_state
+        .set_local_capabilities_override(Some(sample_caps(
+            Some("8.1.3-2-trixie"),
+            Some("8.1.3-Jellyfin"),
+            &["libx264"],
+            &[],
+        )));
+
+    reconcile_dispatcher_if_configured(&rt_legacy).await;
+    assert!(
+        rt_legacy.transcode_state.is_dispatcher_active().await,
+        "Dispatcher MUST start via legacy InspectJellyfinPaths fallback on unknown-variant error"
+    );
+    assert_eq!(tc_legacy.count_action("inspect_all_apps"), 1);
+    assert_eq!(tc_legacy.count_action("inspect_jellyfin_paths"), 1);
+
+    stop_dispatcher(&rt_legacy).await;
+    rt_legacy.shutdown_all().await;
+    rt_peer2.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn so_peercred_attribution_force_local_and_source_app_persistence() {
+    let ips = next_transcode_loopback_ips(2);
+    let (ip_a, ip_b) = (ips[0], ips[1]);
+    let clock = TestClock::new(1_800_985_000);
+    let tmp = ShortTempDir::new("cred");
+    let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
+
+    let tc_runner_a = FakePeerTranscodeRunner::new_arc();
+    {
+        let mut st = tc_runner_a.state.lock().unwrap();
+        st.jellyfin_installed = true;
+        st.dropin_enabled = true;
+        st.jellyfin_uid = Some(110);
+        st.jellyfin_gid = Some(115);
+        st.silo_installed = true;
+        st.silo_dropin_enabled = true;
+        st.silo_uid = Some(120);
+        st.silo_gid = Some(125);
+        st.shim_installed = true;
+    }
+
+    let runner_a = FakePeerRunner::new(fixture_wg_pubkey(244), ip_a, 51821);
+    let runner_b = FakePeerRunner::new(fixture_wg_pubkey(245), ip_b, 51821);
+    let (rt_b, db_b) = build_transcode_runtime(
+        "gpu-worker",
+        Arc::clone(&runner_b) as Arc<dyn PeerRunner>,
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_a, db_a) = build_transcode_runtime(
+        "multiapp-ctrl",
+        Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
+        Arc::clone(&tc_runner_a),
+        Arc::new(RouterPublicTransport {
+            target_runtime: Arc::clone(&rt_b),
+            client_ip: SocketAddr::from(([198, 51, 100, 44], 45044)),
+        }),
+        &clock,
+    );
+
+    let (a_link_id, b_link_id, _) =
+        pair_two_test_runtimes(&rt_a, &rt_b, ip_a, ip_b, "gpu-worker").await;
+    let mut write_access = AccessMap::none();
+    write_access.transcoding = af_db::peers::AccessLevel::Write;
+    install_transcode_grant_pair(
+        &db_a,
+        &runner_a,
+        &a_link_id,
+        &db_b,
+        &b_link_id,
+        "multiapp-ctrl",
+        write_access,
+        &clock.now().to_rfc3339(),
+    );
+
+    let worker_sock = tmp.path.join("w.sock");
+    let (w_stop, w_task) = spawn_real_worker(worker_sock.clone(), fake_ffmpeg.clone(), 4);
+    rt_b.transcode_state.set_worker_socket_override(worker_sock);
+
+    let caps = sample_caps(
+        Some("8.1.3-2-trixie"),
+        Some("8.1.3-Jellyfin"),
+        &["libx264"],
+        &[],
+    );
+    rt_a.transcode_state
+        .set_local_capabilities_override(Some(caps.clone()));
+    rt_a.transcode_state
+        .record_remote_capabilities(&a_link_id, caps);
+    db_peers::upsert_transcode_worker(
+        &db_a.lock().unwrap(),
+        &af_db::peers::TranscodeWorker {
+            link_id: a_link_id.clone(),
+            enabled: true,
+            weight: 1,
+            max_jobs: 4,
+            ffmpeg_version: Some("8.1.3-Jellyfin".to_string()),
+            encoders: Some(r#"["libx264"]"#.to_string()),
+            render_node: None,
+            parity_ok: true,
+            parity_error: None,
+        },
+    )
+    .unwrap();
+
+    let disp_sock = tmp.path.join("d.sock");
+    rt_a.transcode_state
+        .set_dispatcher_socket_override(disp_sock.clone());
+    ensure_dispatcher_started(&rt_a).await.unwrap();
+
+    let shim_cfg = ShimConfig {
+        real_ffmpeg: fake_ffmpeg,
+        dispatcher_socket: disp_sock,
+        handshake_timeout: Duration::from_secs(2),
+        frame_write_timeout: Duration::from_secs(5),
+    };
+
+    // 1. Jellyfin peer UID (110) -> remote dispatch + `source_app = "jellyfin"`.
+    rt_a.transcode_state.set_peer_uid_override(Some(110));
+    {
+        let stdin_fd = make_stdin_pipe(b"");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "/srv/media/movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/seg0.ts".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(dec, ShimDecision::RemoteExited(0));
+    }
+    let jobs = wait_for_job_count(&db_a, 1).await;
+    assert_eq!(jobs[0].source_app.as_deref(), Some("jellyfin"));
+    assert!(!jobs[0].ran_locally);
+
+    // 2. Silo peer UID (120) with exported HLS output -> remote dispatch + `source_app = "silo"`.
+    clock.advance(5);
+    rt_a.transcode_state.set_peer_uid_override(Some(120));
+    {
+        let stdin_fd = make_stdin_pipe(b"");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "/srv/media/movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "-hls_segment_filename".into(),
+                "/var/cache/silo/transcode/s1/seg_%05d.m4s".into(),
+                "/var/cache/silo/transcode/s1/stream.m3u8".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(dec, ShimDecision::RemoteExited(0));
+    }
+    let jobs = wait_for_job_count(&db_a, 2).await;
+    assert_eq!(jobs[0].source_app.as_deref(), Some("silo"));
+    assert!(!jobs[0].ran_locally);
+
+    // 3. Silo PrepareFile writing outside exported roots -> Frame::RunLocal + `source_app = "silo"`.
+    clock.advance(5);
+    {
+        let stdin_fd = make_stdin_pipe(b"");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "/srv/media/movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "-y".into(),
+                "/var/lib/silo/downloads/job-42.part".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(
+            dec,
+            ShimDecision::ExecLocal {
+                reason: LocalFallbackReason::DispatcherRunLocal
+            }
+        );
+    }
+    let jobs = wait_for_job_count(&db_a, 3).await;
+    assert_eq!(jobs[0].source_app.as_deref(), Some("silo"));
+    assert!(jobs[0].ran_locally);
+
+    // 4. Silo progressive stream-copy remux to pipe:1 -> Frame::RunLocal + `source_app = "silo"`.
+    clock.advance(5);
+    {
+        let stdin_fd = make_stdin_pipe(b"");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "/srv/media/movie.mkv".into(),
+                "-c:v".into(),
+                "copy".into(),
+                "-c:a".into(),
+                "aac".into(),
+                "-f".into(),
+                "mp4".into(),
+                "pipe:1".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(
+            dec,
+            ShimDecision::ExecLocal {
+                reason: LocalFallbackReason::DispatcherRunLocal
+            }
+        );
+    }
+    let jobs = wait_for_job_count(&db_a, 4).await;
+    assert_eq!(jobs[0].source_app.as_deref(), Some("silo"));
+    assert!(jobs[0].ran_locally);
+
+    // 5. Silo `-f null -` probe & `-f lavfi` synthetic probe -> Frame::RunLocal with ZERO new rows.
+    for probe_args in [
+        vec![
+            "-i".to_string(),
+            "/srv/media/movie.mkv".to_string(),
+            "-c:v".to_string(),
+            "copy".to_string(),
+            "-f".to_string(),
+            "null".to_string(),
+            "-".to_string(),
+        ],
+        vec![
+            "-f".to_string(),
+            "lavfi".to_string(),
+            "-i".to_string(),
+            "testsrc2=size=64x64:rate=1:duration=1".to_string(),
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-f".to_string(),
+            "null".to_string(),
+            "-".to_string(),
+        ],
+    ] {
+        let stdin_fd = make_stdin_pipe(b"");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let dec = run_shim_protocol(
+            &probe_args,
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert!(
+            matches!(
+                dec,
+                ShimDecision::ExecLocal {
+                    reason: LocalFallbackReason::ProbeArgs
+                        | LocalFallbackReason::DispatcherRunLocal
+                }
+            ),
+            "probe must execute locally via shim is_probe or dispatcher RunLocal, got: {dec:?}"
+        );
+    }
+
+    // 6. Unknown UID (9999) -> Frame::RunLocal without erroring or creating a job row.
+    rt_a.transcode_state.set_peer_uid_override(Some(9999));
+    {
+        let stdin_fd = make_stdin_pipe(b"");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "/srv/media/movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "out.mkv".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(
+            dec,
+            ShimDecision::ExecLocal {
+                reason: LocalFallbackReason::DispatcherRunLocal
+            }
+        );
+    }
+
+    // 7. Disable Silo -> cache invalidated -> Silo UID (120) now receives Frame::RunLocal.
+    tc_runner_a.state.lock().unwrap().silo_dropin_enabled = false;
+    rt_a.transcode_state.invalidate_app_attribution_cache();
+    rt_a.transcode_state.set_peer_uid_override(Some(120));
+    {
+        let stdin_fd = make_stdin_pipe(b"");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "/srv/media/movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/silo/transcode/s2/stream.m3u8".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(
+            dec,
+            ShimDecision::ExecLocal {
+                reason: LocalFallbackReason::DispatcherRunLocal
+            }
+        );
+    }
+
+    // 8. GET /transcode exposes `source_app` on recent_jobs.
+    let (st, cfg_body) = call_admin(&rt_a, Method::GET, "/transcode", None).await;
+    assert_eq!(st, StatusCode::OK, "{cfg_body}");
+    let recent = cfg_body["recent_jobs"].as_array().unwrap();
+    assert_eq!(recent.len(), 4);
+    assert_eq!(recent[0]["source_app"], "silo");
+    assert_eq!(recent[3]["source_app"], "jellyfin");
+
+    stop_dispatcher(&rt_a).await;
+    let _ = w_stop.send(true);
+    let _ = w_task.await;
+    rt_a.shutdown_all().await;
+    rt_b.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn multiapp_config_api_per_app_exports_mounts_and_symmetric_teardown() {
+    let ips = next_transcode_loopback_ips(2);
+    let (ip_a, ip_b) = (ips[0], ips[1]);
+    let clock = TestClock::new(1_800_990_000);
+    let tmp = ShortTempDir::new("cfg");
+    let parity_dir = tmp.path.join("parity");
+    fs::create_dir_all(&parity_dir).unwrap();
+    let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
+
+    let tc_runner_a = FakePeerTranscodeRunner::new_arc();
+    let tc_runner_b = FakePeerTranscodeRunner::new_arc();
+    let runner_a = FakePeerRunner::new(fixture_wg_pubkey(246), ip_a, 51821);
+    let runner_b = FakePeerRunner::new(fixture_wg_pubkey(247), ip_b, 51821);
+
+    let (rt_b, db_b) = build_transcode_runtime(
+        "gpu-worker",
+        Arc::clone(&runner_b) as Arc<dyn PeerRunner>,
+        Arc::clone(&tc_runner_b),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_a, _db_a) = build_transcode_runtime(
+        "seedbox-multi",
+        Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
+        Arc::clone(&tc_runner_a),
+        Arc::new(RouterPublicTransport {
+            target_runtime: Arc::clone(&rt_b),
+            client_ip: SocketAddr::from(([198, 51, 100, 46], 45046)),
+        }),
+        &clock,
+    );
+
+    let (a_link_id, b_link_id, _) =
+        pair_two_test_runtimes(&rt_a, &rt_b, ip_a, ip_b, "gpu-worker").await;
+    let mut write_access = AccessMap::none();
+    write_access.transcoding = af_db::peers::AccessLevel::Write;
+    install_transcode_grant_pair(
+        &_db_a,
+        &runner_a,
+        &a_link_id,
+        &db_b,
+        &b_link_id,
+        "seedbox-multi",
+        write_access,
+        &clock.now().to_rfc3339(),
+    );
+
+    let worker_sock = tmp.path.join("w.sock");
+    let (w_stop, w_task) = spawn_real_worker(worker_sock.clone(), fake_ffmpeg.clone(), 4);
+    rt_b.transcode_state.set_worker_socket_override(worker_sock);
+    rt_a.transcode_state
+        .set_dispatcher_socket_override(tmp.path.join("d.sock"));
+    rt_a.transcode_state
+        .set_parity_dir_override(parity_dir.clone());
+    rt_a.transcode_state
+        .set_jellyfin_probe(FakeJellyfinProbe::new(
+            JellyfinFfmpegProbeOutcome::Reported(DEFAULT_TRANSCODE_SHIM_PATH.to_string()),
+        ));
+    let caps = sample_caps(
+        Some("8.1.3-2-trixie"),
+        Some("8.1.3-Jellyfin"),
+        &["libx264"],
+        &[],
+    );
+    rt_a.transcode_state
+        .set_local_capabilities_override(Some(caps.clone()));
+    rt_a.transcode_state
+        .record_remote_capabilities(&a_link_id, caps);
+
+    // 1. Enabling Silo when Silo is NOT installed MUST return 409 TRANSCODE_APP_NOT_INSTALLED
+    //    without issuing any mutating runner calls.
+    let (st, err_body) = call_admin(
+        &rt_a,
+        Method::PUT,
+        "/transcode",
+        Some(json!({ "apps": { "silo": { "enabled": true } } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{err_body}");
+    assert_eq!(err_body["code"], "TRANSCODE_APP_NOT_INSTALLED");
+    assert_eq!(tc_runner_a.count_action("enable_app"), 0);
+
+    // 2. Conflicting legacy `enabled` and `apps.jellyfin.enabled` returns 400 INVALID_REQUEST.
+    let (st, err_body) = call_admin(
+        &rt_a,
+        Method::PUT,
+        "/transcode",
+        Some(json!({ "enabled": true, "apps": { "jellyfin": { "enabled": false } } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err_body}");
+    assert_eq!(err_body["code"], "INVALID_REQUEST");
+
+    // 3. Install Silo (uid 120, gid 125) alongside Jellyfin (uid 110, gid 115) and enable BOTH
+    //    plus a remote worker -> ExportAppTranscodeDirs gets 6 entries with per-app uid/gid and
+    //    worker mounts all 6 paths!
+    {
+        let mut st = tc_runner_a.state.lock().unwrap();
+        st.silo_installed = true;
+        st.silo_uid = Some(120);
+        st.silo_gid = Some(125);
+    }
+    let (st, body) = call_admin(
+        &rt_a,
+        Method::PUT,
+        "/transcode",
+        Some(json!({
+            "apps": {
+                "jellyfin": { "enabled": true },
+                "silo": { "enabled": true }
+            },
+            "workers": [{ "link_id": a_link_id, "enabled": true, "weight": 2, "max_jobs": 4 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["jellyfin_dropin_enabled"], true);
+    let apps = body["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), 2);
+    assert_eq!(apps[0]["app"], "jellyfin");
+    assert_eq!(apps[0]["display_name"], "Jellyfin");
+    assert_eq!(apps[0]["installed"], true);
+    assert_eq!(apps[0]["enabled"], true);
+    assert_eq!(apps[0]["shim_active"], true);
+    assert_eq!(apps[0]["transcode_dir"], "/var/cache/jellyfin/transcodes");
+    assert_eq!(apps[1]["app"], "silo");
+    assert_eq!(apps[1]["display_name"], "Silo");
+    assert_eq!(apps[1]["installed"], true);
+    assert_eq!(apps[1]["enabled"], true);
+    assert_eq!(apps[1]["shim_active"], true);
+    assert_eq!(apps[1]["transcode_dir"], "/var/cache/silo/transcode");
+    assert_eq!(apps[1]["running_ffmpeg"], DEFAULT_TRANSCODE_SHIM_PATH);
+
+    // Inspect the ExportAppTranscodeDirs payload sent to the controller runner.
+    let last_export_entries = {
+        let st = tc_runner_a.state.lock().unwrap();
+        st.calls
+            .iter()
+            .rev()
+            .find_map(|req| match req {
+                PeerTranscodeRequest::ExportAppTranscodeDirs { entries, .. } => {
+                    Some(entries.clone())
+                }
+                _ => None,
+            })
+            .expect("expected ExportAppTranscodeDirs call")
+    };
+    assert_eq!(
+        last_export_entries,
+        vec![
+            TranscodeExportEntry {
+                path: "/var/cache/jellyfin/transcodes".to_string(),
+                uid: 110,
+                gid: 115,
+            },
+            TranscodeExportEntry {
+                path: "/var/cache/jellyfin/af-tmp".to_string(),
+                uid: 110,
+                gid: 115,
+            },
+            TranscodeExportEntry {
+                path: "/var/cache/jellyfin".to_string(),
+                uid: 110,
+                gid: 115,
+            },
+            TranscodeExportEntry {
+                path: "/var/cache/silo/transcode".to_string(),
+                uid: 120,
+                gid: 125,
+            },
+            TranscodeExportEntry {
+                path: "/var/cache/silo/af-tmp".to_string(),
+                uid: 120,
+                gid: 125,
+            },
+            TranscodeExportEntry {
+                path: "/var/cache/silo".to_string(),
+                uid: 120,
+                gid: 125,
+            },
+        ]
+    );
+
+    // Worker B mounted all 6 app paths in peer_mounts.
+    let b_mounts = db_peers::list_peer_mounts_for_link(&db_b.lock().unwrap(), &b_link_id).unwrap();
+    let b_tc_paths: Vec<String> = b_mounts
+        .iter()
+        .filter(|m| m.purpose == "transcode")
+        .map(|m| m.mount_path.clone())
+        .collect();
+    assert_eq!(
+        b_tc_paths.len(),
+        6,
+        "worker must mount both Jellyfin and Silo paths: {b_tc_paths:?}"
+    );
+
+    // 4. Disable Silo ONLY while Jellyfin remains enabled -> dispatcher stays active, exports
+    //    shrink to Jellyfin's 3 paths, and worker unmounts Silo's 3 stale mounts!
+    let (st, body) = call_admin(
+        &rt_a,
+        Method::PUT,
+        "/transcode",
+        Some(json!({ "apps": { "silo": { "enabled": false } } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["dispatcher_active"], true);
+    assert_eq!(body["apps"][0]["enabled"], true);
+    assert_eq!(body["apps"][1]["enabled"], false);
+    assert_eq!(body["apps"][1]["shim_active"], false);
+
+    let resynced_entries = {
+        let st = tc_runner_a.state.lock().unwrap();
+        st.calls
+            .iter()
+            .rev()
+            .find_map(|req| match req {
+                PeerTranscodeRequest::ExportAppTranscodeDirs { entries, .. } => {
+                    Some(entries.clone())
+                }
+                _ => None,
+            })
+            .expect("expected resynced ExportAppTranscodeDirs call")
+    };
+    assert_eq!(resynced_entries.len(), 3);
+    assert!(resynced_entries
+        .iter()
+        .all(|e| e.uid == 110 && e.gid == 115));
+
+    let b_mounts_after_silo_disable =
+        db_peers::list_peer_mounts_for_link(&db_b.lock().unwrap(), &b_link_id).unwrap();
+    let b_tc_paths_after: Vec<String> = b_mounts_after_silo_disable
+        .iter()
+        .filter(|m| m.purpose == "transcode")
+        .map(|m| m.mount_path.clone())
+        .collect();
+    assert_eq!(b_tc_paths_after.len(), 3);
+    assert!(b_tc_paths_after
+        .iter()
+        .all(|p| p.starts_with("/var/cache/jellyfin")));
+    assert_eq!(tc_runner_b.count_action("remove_transcode_mounts"), 1);
+
+    // 5. Disable Jellyfin (last enabled app) via legacy `jellyfin_dropin_enabled: false` ->
+    //    stops dispatcher and tears down worker exports + mounts symmetrically.
+    let (st, body) = call_admin(
+        &rt_a,
+        Method::PUT,
+        "/transcode",
+        Some(json!({ "jellyfin_dropin_enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["dispatcher_active"], false);
+    assert_eq!(body["jellyfin_dropin_enabled"], false);
+    assert_eq!(tc_runner_a.count_action("remove_transcode_exports"), 1);
+    let b_mounts_final =
+        db_peers::list_peer_mounts_for_link(&db_b.lock().unwrap(), &b_link_id).unwrap();
+    assert!(
+        b_mounts_final.iter().all(|m| m.purpose != "transcode"),
+        "expected all worker transcode mounts removed on final disable"
+    );
+
+    // 6. Silo-only host (Jellyfin uninstalled): enabling Silo + worker succeeds cleanly!
+    {
+        let mut st = tc_runner_a.state.lock().unwrap();
+        st.jellyfin_installed = false;
+        st.jellyfin_uid = None;
+        st.jellyfin_gid = None;
+    }
+    let (st, body) = call_admin(
+        &rt_a,
+        Method::PUT,
+        "/transcode",
+        Some(json!({
+            "apps": { "silo": { "enabled": true } },
+            "workers": [{ "link_id": a_link_id, "enabled": true, "weight": 1, "max_jobs": 2 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["dispatcher_active"], true);
+    assert_eq!(body["jellyfin_dropin_enabled"], false);
+    assert_eq!(body["apps"][0]["installed"], false);
+    assert_eq!(body["apps"][1]["enabled"], true);
+    assert_eq!(
+        body["local"]["transcoding_temp_path"],
+        "/var/cache/silo/transcode"
+    );
+    assert_eq!(body["parity_result"]["ok"], true);
+
+    stop_dispatcher(&rt_a).await;
+    let _ = w_stop.send(true);
+    let _ = w_task.await;
+    rt_a.shutdown_all().await;
+    rt_b.shutdown_all().await;
 }

@@ -940,6 +940,14 @@ pub fn init_db() -> anyhow::Result<()> {
     )?;
     ensure_google_oauth_schema_invariants(&conn)?;
 
+    migrate(
+        &conn,
+        32,
+        "Add source_app attribution column to transcode_jobs",
+        peers::PEER_TRANSCODE_JOB_SOURCE_APP_MIGRATION_32_SQL,
+    )?;
+    ensure_column(&conn, "transcode_jobs", "source_app", "TEXT")?;
+
     ensure_security_schema_invariants(&conn)?;
     ensure_notification_schema_invariants(&conn)?;
     ensure_pending_actions_schema_invariants(&conn)?;

@@ -583,19 +583,16 @@ async fn worker_validates_start_env_cwd_concurrency_and_vendor_render_node_rewri
         );
     }
 
-    // 2. Reject invalid cwd (relative / traversal / missing) and empty args / NUL args.
+    // 2. Reject invalid cwd syntax (empty / relative / traversal) and empty args / NUL args.
     for (args, cwd) in [
         (vec![], dir.path().to_string_lossy().into_owned()),
         (
             vec!["-i".into(), "a\0b".into()],
             dir.path().to_string_lossy().into_owned(),
         ),
+        (vec!["-i".into(), "a.mkv".into()], "".into()),
         (vec!["-i".into(), "a.mkv".into()], "relative/dir".into()),
         (vec!["-i".into(), "a.mkv".into()], "/tmp/../etc".into()),
-        (
-            vec!["-i".into(), "a.mkv".into()],
-            "/nonexistent-af-transcode-dir-xyz".into(),
-        ),
     ] {
         let mut s = UnixStream::connect(&worker_sock).await.unwrap();
         write_frame(
@@ -1891,4 +1888,125 @@ async fn worker_and_shim_enforce_vulkan_compute_vs_video_separation_and_local_to
         !local_opt_out_stdout.contains("scale_vaapi="),
         "opt-out must skip pre-scale rewrite, got: {local_opt_out_stdout}"
     );
+}
+
+#[tokio::test]
+async fn worker_clamps_absent_silo_cwd_and_preserves_silo_fmp4_session_cwd() {
+    let dir = TempDir::new("silo-cwd-fmp4");
+    let safe_dir = dir.path().join("worker-run");
+    let silo_cache_root = dir.path().join("var-cache-silo");
+    let silo_session_dir = silo_cache_root.join("transcode/session-42");
+    fs::create_dir_all(&safe_dir).unwrap();
+    fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&silo_session_dir).unwrap();
+
+    // Fake ffmpeg that prints its cwd and, when invoked with `-hls_segment_type fmp4`,
+    // writes relative `init.mp4` into its current working directory (matching Silo's fMP4 HLS).
+    let fake_ffmpeg = write_executable_script(
+        dir.path(),
+        "fake-silo-ffmpeg.sh",
+        r#"#!/usr/bin/env sh
+printf 'PWD=%s\n' "$(pwd)"
+for a in "$@"; do
+  if [ "$a" = "fmp4" ]; then
+    printf 'fmp4-init-box' > init.mp4
+  fi
+done
+exit 0
+"#,
+    );
+
+    let worker_sock = safe_dir.join("worker.sock");
+    let mut cfg = WorkerConfig::for_paths(worker_sock.clone(), fake_ffmpeg);
+    cfg.safe_cwd = Some(safe_dir.clone());
+    cfg.allowed_cwd_roots = Some(vec![safe_dir.clone(), silo_cache_root.clone()]);
+    let (shutdown_tx, worker_handle) = start_fixture_worker(cfg).await;
+
+    // 1. Absent controller-local cwd (e.g. /var/lib/silo on a worker without Silo) must NOT
+    //    hard-fail with InvalidRequest; it clamps to safe_cwd and succeeds.
+    {
+        let mut s = UnixStream::connect(&worker_sock).await.unwrap();
+        write_frame(
+            &mut s,
+            &Frame::Start(StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/movie.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "/var/cache/silo/af-tmp/out.wav".into(),
+                ],
+                cwd: "/nonexistent-af-silo-var-lib-dir".into(),
+                env_subset: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_frame(&mut s).await.unwrap(), Some(Frame::Started));
+        let mut stdout = Vec::new();
+        loop {
+            match read_frame(&mut s).await.unwrap().expect("frame") {
+                Frame::Stdout(b) => stdout.extend_from_slice(&b),
+                Frame::Exit(code) => {
+                    assert_eq!(code, 0);
+                    break;
+                }
+                Frame::Stderr(_) => {}
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        let expected_pwd = format!("PWD={}\n", fs::canonicalize(&safe_dir).unwrap().display());
+        assert_eq!(String::from_utf8_lossy(&stdout), expected_pwd);
+    }
+
+    // 2. Silo fMP4 HLS session dir inside allowed_cwd_roots is preserved so relative `init.mp4`
+    //    writes land inside the session directory.
+    {
+        let mut s = UnixStream::connect(&worker_sock).await.unwrap();
+        write_frame(
+            &mut s,
+            &Frame::Start(StartRequest {
+                args: vec![
+                    "-i".into(),
+                    "/srv/media/movie.mkv".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-f".into(),
+                    "hls".into(),
+                    "-hls_segment_type".into(),
+                    "fmp4".into(),
+                    format!("{}/stream.m3u8", silo_session_dir.display()),
+                ],
+                cwd: silo_session_dir.to_string_lossy().into_owned(),
+                env_subset: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_frame(&mut s).await.unwrap(), Some(Frame::Started));
+        let mut stdout = Vec::new();
+        loop {
+            match read_frame(&mut s).await.unwrap().expect("frame") {
+                Frame::Stdout(b) => stdout.extend_from_slice(&b),
+                Frame::Exit(code) => {
+                    assert_eq!(code, 0);
+                    break;
+                }
+                Frame::Stderr(_) => {}
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        let expected_pwd = format!(
+            "PWD={}\n",
+            fs::canonicalize(&silo_session_dir).unwrap().display()
+        );
+        assert_eq!(String::from_utf8_lossy(&stdout), expected_pwd);
+        assert_eq!(
+            fs::read_to_string(silo_session_dir.join("init.mp4")).unwrap(),
+            "fmp4-init-box"
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = worker_handle.await;
 }

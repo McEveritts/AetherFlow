@@ -25,15 +25,16 @@ use crate::capabilities::{
     PCI_VENDOR_NVIDIA,
 };
 use crate::config::{
-    configured_real_ffmpeg_path, configured_worker_adapt_backend, configured_worker_ffmpeg_threads,
+    configured_real_ffmpeg_path, configured_worker_adapt_backend,
+    configured_worker_allowed_cwd_roots, configured_worker_ffmpeg_threads,
     configured_worker_max_jobs, configured_worker_optimize_vulkan_tonemap,
     configured_worker_socket_mode, configured_worker_socket_path, configured_worker_vulkan_compute,
-    configured_worker_vulkan_video, resolve_worker_child_cwd, validate_absolute_clean_path,
-    validate_real_ffmpeg_path, validate_safe_dir, validate_socket_mode, validate_start_request,
-    BackendAdaptMode, ConfigError, DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_JELLYFIN_CACHE_DIR,
-    DEFAULT_PROBE_TIMEOUT, DEFAULT_WORKER_MAX_JOBS, DEFAULT_WORKER_SOCKET_MODE,
-    DEFAULT_WORKER_START_FRAME_TIMEOUT, MAX_UNIX_SOCKET_PATH_BYTES, MAX_WORKER_MAX_JOBS,
-    WORKER_BASELINE_ENV_KEYS,
+    configured_worker_vulkan_video, default_allowed_cwd_roots, resolve_worker_child_cwd,
+    validate_absolute_clean_path, validate_real_ffmpeg_path, validate_safe_dir,
+    validate_socket_mode, validate_start_request, BackendAdaptMode, ConfigError,
+    DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_PROBE_TIMEOUT, DEFAULT_WORKER_MAX_JOBS,
+    DEFAULT_WORKER_SOCKET_MODE, DEFAULT_WORKER_START_FRAME_TIMEOUT, MAX_UNIX_SOCKET_PATH_BYTES,
+    MAX_WORKER_MAX_JOBS, WORKER_BASELINE_ENV_KEYS,
 };
 use crate::protocol::{
     bounded_frame_channel, encode_framed, read_frame, write_frame, ErrorKind, Frame, ProtocolError,
@@ -79,7 +80,8 @@ pub struct WorkerConfig {
     /// Defaults to the validated parent directory of `socket_path`.
     pub safe_cwd: Option<PathBuf>,
     /// Optional explicit allowlist of canonicalized directory roots permitted for child `cwd`.
-    /// Defaults to `[safe_cwd, /var/cache/jellyfin]`.
+    /// Defaults to `[safe_cwd]` plus all registered app cache roots from
+    /// [`af_models::transcode_apps::descriptors`] (e.g. `/var/cache/jellyfin`, `/var/cache/silo`).
     pub allowed_cwd_roots: Option<Vec<PathBuf>>,
     /// Optional per-job `ffmpeg` thread cap applied to `-threads`, `-filter_threads`, and
     /// `-filter_complex_threads`.
@@ -109,7 +111,7 @@ impl WorkerConfig {
             render_nodes_override: None,
             allowed_peer_uids: configured_allowed_peer_uids()?,
             safe_cwd: None,
-            allowed_cwd_roots: None,
+            allowed_cwd_roots: configured_worker_allowed_cwd_roots(),
             ffmpeg_max_threads: configured_worker_ffmpeg_threads(),
             adapt_backend_mode: configured_worker_adapt_backend(),
             optimize_vulkan_tonemap: configured_worker_optimize_vulkan_tonemap(),
@@ -131,7 +133,7 @@ impl WorkerConfig {
             render_nodes_override: None,
             allowed_peer_uids: None,
             safe_cwd: None,
-            allowed_cwd_roots: None,
+            allowed_cwd_roots: configured_worker_allowed_cwd_roots(),
             ffmpeg_max_threads: None,
             adapt_backend_mode: BackendAdaptMode::Off,
             optimize_vulkan_tonemap: false,
@@ -183,11 +185,11 @@ fn current_euid() -> u32 {
 pub const ENV_WORKER_ALLOWED_PEER_UIDS: &str = "AF_TRANSCODE_ALLOWED_PEER_UIDS";
 
 /// Service account of `aetherflow-api.service`, which reaches the worker socket via
-/// `SupplementaryGroups=jellyfin` to run peer-offloaded transcode jobs.
+/// `SupplementaryGroups=af-transcode` (and `jellyfin` when applicable) to run peer-offloaded transcode jobs.
 pub const DEFAULT_API_SERVICE_USER: &str = "aetherflow";
 
-/// Default peer UID allowlist, matching the current deployment: the worker's own UID (the
-/// `jellyfin` service and its `af-transcode` shim), `root` (the privileged runner), and the
+/// Default peer UID allowlist, matching the current deployment: the worker's own UID
+/// (`jellyfin` or the `af-transcode` fallback user), `root` (the privileged runner), and the
 /// `aetherflow` API service account when it exists on this host.
 pub fn default_allowed_peer_uids(
     worker_euid: u32,
@@ -1193,10 +1195,7 @@ async fn handle_connection(
     };
     let allowed_cwd_roots = match &config.allowed_cwd_roots {
         Some(roots) => roots.clone(),
-        None => vec![
-            fallback_safe_cwd.clone(),
-            PathBuf::from(DEFAULT_JELLYFIN_CACHE_DIR),
-        ],
+        None => default_allowed_cwd_roots(&fallback_safe_cwd),
     };
     let child_cwd =
         match resolve_worker_child_cwd(&validated_cwd, &fallback_safe_cwd, &allowed_cwd_roots) {

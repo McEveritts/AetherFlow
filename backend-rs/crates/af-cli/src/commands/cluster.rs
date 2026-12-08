@@ -7,6 +7,8 @@ use af_db::peers::{
     list_peer_mounts_for_link, list_transcode_jobs_for_link, AccessMap, PeerExport, PeerGrant,
     PeerLink, PeerMount, PeerReceivedGrant, TranscodeJob, TranscodeWorker,
 };
+use af_models::transcode_apps::{descriptors as transcode_app_descriptors, TranscodeAppId};
+use af_runner::{TranscodeAppPaths, TranscodeAppsInspection};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
@@ -186,6 +188,8 @@ pub struct TranscodeJobSummary {
     pub exit_code: Option<i32>,
     pub request_id: Option<String>,
     pub ran_locally: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +226,37 @@ pub struct JellyfinShimDiagnostic {
     pub jellyfin_uses_shim: Option<bool>,
     /// `true` when the updated drop-in is installed on disk, but Jellyfin has not been restarted yet.
     pub jellyfin_restart_required: bool,
+}
+
+/// Per-app local transcode shim & environment readability diagnostic (Jellyfin, Silo, ...).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppShimDiagnostic {
+    pub app: String,
+    pub display_name: String,
+    pub service_unit: String,
+    pub service_user: String,
+    /// `false` when the runner could not be asked; `error` then says why.
+    pub available: bool,
+    pub error: Option<String>,
+    pub installed: bool,
+    pub service_active: bool,
+    pub dropin_enabled: bool,
+    pub shim_installed: bool,
+    pub shim_path: String,
+    /// Why the app's service user cannot execute the shim, when it cannot.
+    pub shim_access_issue: Option<String>,
+    /// ffmpeg path the running app process was started with.
+    pub running_ffmpeg: Option<String>,
+    /// With the drop-in enabled: `Some(true)` when the app runs the shim, `Some(false)` when it
+    /// cannot run it or runs another ffmpeg, `None` when unknown (service stopped). `None` when
+    /// the drop-in is disabled.
+    pub uses_shim: Option<bool>,
+    /// `true` when the updated drop-in is installed on disk, but the app has not been restarted yet.
+    pub restart_required: bool,
+    pub transcode_env_path: Option<String>,
+    pub transcode_env_readable: Option<bool>,
+    pub transcode_env_access_issue: Option<String>,
 }
 
 /// Local transcode worker state on this host (separate from outbound offload settings in `transcode_worker`).
@@ -264,6 +299,8 @@ pub struct ClusterDiagnoseReport {
     pub local_transcode_worker: LocalTranscodeWorkerDiagnostic,
     #[serde(default)]
     pub jellyfin_shim: JellyfinShimDiagnostic,
+    #[serde(default)]
+    pub app_shims: Vec<AppShimDiagnostic>,
     pub audit: Vec<AuditDiagnosticEntry>,
 }
 
@@ -757,50 +794,175 @@ fn build_mount_diagnostics(
         .collect()
 }
 
-fn build_jellyfin_shim_summary(
-    paths_result: &CliResult<af_runner::JellyfinTranscodePaths>,
+enum LocalTranscodeAppsSource {
+    AllApps(TranscodeAppsInspection),
+    LegacyJellyfin(af_runner::JellyfinTranscodePaths),
+    Unavailable(CliError),
+}
+
+fn query_local_transcode_apps(transport: &dyn RunnerClientTransport) -> LocalTranscodeAppsSource {
+    match transport.query_all_transcode_apps() {
+        Ok(inspection) => LocalTranscodeAppsSource::AllApps(inspection),
+        Err(all_err) => match transport.query_jellyfin_transcode_paths() {
+            Ok(jf_paths) => LocalTranscodeAppsSource::LegacyJellyfin(jf_paths),
+            Err(legacy_err) => {
+                let err = if all_err
+                    .to_string()
+                    .contains("not supported by this transport")
+                {
+                    legacy_err
+                } else {
+                    all_err
+                };
+                LocalTranscodeAppsSource::Unavailable(err)
+            }
+        },
+    }
+}
+
+fn build_app_shim_from_paths(
+    paths: &TranscodeAppPaths,
     exact_secrets: &[String],
-) -> JellyfinShimDiagnostic {
-    match paths_result {
-        Ok(paths) => {
-            // Unknown (Jellyfin stopped) stays `None` rather than reading as a mismatch.
-            let running = paths
+) -> AppShimDiagnostic {
+    let desc = paths.app.descriptor();
+    let running = paths
+        .running_ffmpeg
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let uses_shim = if !paths.dropin_enabled {
+        None
+    } else if paths.shim_access_issue.is_some() {
+        Some(false)
+    } else {
+        running.map(|p| p == paths.shim_path.trim())
+    };
+    let transcode_env_access_issue =
+        redact_optional(paths.transcode_env_access_issue.as_deref(), exact_secrets);
+    let transcode_env_readable = if transcode_env_access_issue.is_some() {
+        Some(false)
+    } else if paths.transcode_env_path.is_some() {
+        Some(true)
+    } else {
+        None
+    };
+    AppShimDiagnostic {
+        app: desc.id.as_str().to_string(),
+        display_name: desc.display_name.to_string(),
+        service_unit: desc.service_unit.to_string(),
+        service_user: desc.service_user.to_string(),
+        available: true,
+        error: None,
+        installed: paths.installed,
+        service_active: paths.service_active,
+        dropin_enabled: paths.dropin_enabled,
+        shim_installed: paths.shim_installed,
+        shim_path: paths.shim_path.clone(),
+        shim_access_issue: redact_optional(paths.shim_access_issue.as_deref(), exact_secrets),
+        running_ffmpeg: paths.running_ffmpeg.clone(),
+        uses_shim,
+        restart_required: paths.restart_required,
+        transcode_env_path: paths.transcode_env_path.clone(),
+        transcode_env_readable,
+        transcode_env_access_issue,
+    }
+}
+
+fn build_unavailable_app_shim(app: TranscodeAppId, error: String) -> AppShimDiagnostic {
+    let desc = app.descriptor();
+    AppShimDiagnostic {
+        app: desc.id.as_str().to_string(),
+        display_name: desc.display_name.to_string(),
+        service_unit: desc.service_unit.to_string(),
+        service_user: desc.service_user.to_string(),
+        available: false,
+        error: Some(error),
+        ..AppShimDiagnostic::default()
+    }
+}
+
+fn build_app_shims_summary(
+    source: &LocalTranscodeAppsSource,
+    exact_secrets: &[String],
+) -> Vec<AppShimDiagnostic> {
+    match source {
+        LocalTranscodeAppsSource::AllApps(inspection) => transcode_app_descriptors()
+            .map(|desc| match inspection.get(desc.id) {
+                Some(paths) => build_app_shim_from_paths(paths, exact_secrets),
+                None => build_unavailable_app_shim(
+                    desc.id,
+                    format!(
+                        "runner InspectAllApps response omitted app '{}'",
+                        desc.id.as_str()
+                    ),
+                ),
+            })
+            .collect(),
+        LocalTranscodeAppsSource::LegacyJellyfin(jf_paths) => {
+            let jf_active = jf_paths
                 .jellyfin_running_ffmpeg
                 .as_deref()
                 .map(str::trim)
-                .filter(|p| !p.is_empty());
-            let jellyfin_uses_shim = if !paths.dropin_enabled {
-                None
-            } else if paths.shim_access_issue.is_some() {
-                Some(false)
-            } else {
-                running.map(|p| p == paths.shim_path.trim())
-            };
-            JellyfinShimDiagnostic {
-                available: true,
-                error: None,
-                dropin_enabled: paths.dropin_enabled,
-                shim_installed: paths.shim_installed,
-                shim_path: paths.shim_path.clone(),
-                shim_access_issue: redact_optional(
-                    paths.shim_access_issue.as_deref(),
-                    exact_secrets,
-                ),
-                jellyfin_running_ffmpeg: paths.jellyfin_running_ffmpeg.clone(),
-                jellyfin_uses_shim,
-                jellyfin_restart_required: paths.jellyfin_restart_required,
-            }
+                .is_some_and(|s| !s.is_empty());
+            let jf_installed = jf_paths.jellyfin_uid.is_some()
+                || jf_paths.dropin_enabled
+                || jf_paths.shim_installed
+                || jf_active;
+            let jf_app =
+                TranscodeAppPaths::from_jellyfin(jf_paths.clone(), jf_installed, jf_active);
+            transcode_app_descriptors()
+                .map(|desc| {
+                    if desc.id == TranscodeAppId::Jellyfin {
+                        build_app_shim_from_paths(&jf_app, exact_secrets)
+                    } else {
+                        build_unavailable_app_shim(
+                            desc.id,
+                            "runner does not support InspectAllApps yet (using legacy InspectJellyfinPaths fallback)".to_string(),
+                        )
+                    }
+                })
+                .collect()
         }
-        Err(err) => JellyfinShimDiagnostic {
+        LocalTranscodeAppsSource::Unavailable(err) => {
+            let redacted = redact_diagnostic_secrets(&err.to_string(), exact_secrets);
+            transcode_app_descriptors()
+                .map(|desc| build_unavailable_app_shim(desc.id, redacted.clone()))
+                .collect()
+        }
+    }
+}
+
+fn build_jellyfin_shim_from_app_shims(app_shims: &[AppShimDiagnostic]) -> JellyfinShimDiagnostic {
+    match app_shims
+        .iter()
+        .find(|entry| entry.app == TranscodeAppId::Jellyfin.as_str())
+    {
+        Some(jf) if jf.available => JellyfinShimDiagnostic {
+            available: true,
+            error: None,
+            dropin_enabled: jf.dropin_enabled,
+            shim_installed: jf.shim_installed,
+            shim_path: jf.shim_path.clone(),
+            shim_access_issue: jf.shim_access_issue.clone(),
+            jellyfin_running_ffmpeg: jf.running_ffmpeg.clone(),
+            jellyfin_uses_shim: jf.uses_shim,
+            jellyfin_restart_required: jf.restart_required,
+        },
+        Some(jf) => JellyfinShimDiagnostic {
             available: false,
-            error: Some(redact_diagnostic_secrets(&err.to_string(), exact_secrets)),
+            error: jf.error.clone(),
+            ..JellyfinShimDiagnostic::default()
+        },
+        None => JellyfinShimDiagnostic {
+            available: false,
+            error: Some("jellyfin app diagnostic missing".to_string()),
             ..JellyfinShimDiagnostic::default()
         },
     }
 }
 
 fn build_local_transcode_worker_summary(
-    paths_result: &CliResult<af_runner::JellyfinTranscodePaths>,
+    source: &LocalTranscodeAppsSource,
     inbound_grant: Option<&PeerGrant>,
     mounts: &[MountDiagnosticEntry],
     exact_secrets: &[String],
@@ -813,8 +975,50 @@ fn build_local_transcode_worker_summary(
         .filter(|m| m.purpose == "transcode" || m.purpose == "transcode_bind")
         .count();
 
-    match paths_result {
-        Ok(paths) => {
+    match source {
+        LocalTranscodeAppsSource::AllApps(inspection) => {
+            let jf = inspection.get(TranscodeAppId::Jellyfin);
+            let primary = jf
+                .filter(|p| p.installed || p.transcode_env_path.is_some())
+                .or_else(|| inspection.apps.iter().find(|p| p.installed))
+                .or_else(|| inspection.apps.first());
+            match primary {
+                Some(paths) => {
+                    let jf_env_source = jf.unwrap_or(paths);
+                    let transcode_env_access_issue = redact_optional(
+                        jf_env_source.transcode_env_access_issue.as_deref(),
+                        exact_secrets,
+                    );
+                    let transcode_env_readable_by_jellyfin = if transcode_env_access_issue.is_some()
+                    {
+                        Some(false)
+                    } else if jf_env_source.transcode_env_path.is_some() {
+                        Some(true)
+                    } else {
+                        None
+                    };
+                    LocalTranscodeWorkerDiagnostic {
+                        available: true,
+                        error: None,
+                        service_installed: paths.worker_unit_installed,
+                        service_active: paths.worker_unit_active,
+                        inbound_transcode_grant_active,
+                        transcode_mount_count,
+                        transcode_env_path: jf_env_source.transcode_env_path.clone(),
+                        transcode_env_readable_by_jellyfin,
+                        transcode_env_access_issue,
+                    }
+                }
+                None => LocalTranscodeWorkerDiagnostic {
+                    available: false,
+                    error: Some("runner InspectAllApps returned no apps".to_string()),
+                    inbound_transcode_grant_active,
+                    transcode_mount_count,
+                    ..LocalTranscodeWorkerDiagnostic::default()
+                },
+            }
+        }
+        LocalTranscodeAppsSource::LegacyJellyfin(paths) => {
             let transcode_env_access_issue =
                 redact_optional(paths.transcode_env_access_issue.as_deref(), exact_secrets);
             let transcode_env_readable_by_jellyfin = if transcode_env_access_issue.is_some() {
@@ -836,7 +1040,7 @@ fn build_local_transcode_worker_summary(
                 transcode_env_access_issue,
             }
         }
-        Err(err) => LocalTranscodeWorkerDiagnostic {
+        LocalTranscodeAppsSource::Unavailable(err) => LocalTranscodeWorkerDiagnostic {
             available: false,
             error: Some(redact_diagnostic_secrets(&err.to_string(), exact_secrets)),
             inbound_transcode_grant_active,
@@ -860,6 +1064,7 @@ fn build_transcode_summary(
             exit_code: job.exit_code,
             request_id: job.request_id,
             ran_locally: job.ran_locally,
+            source_app: job.source_app,
         })
         .collect();
 
@@ -1133,8 +1338,49 @@ pub(crate) fn build_cluster_diagnose_report(
     };
 
     let recent_jobs = if table_exists(&conn, "transcode_jobs")? {
-        list_transcode_jobs_for_link(&conn, &link.id, MAX_TRANSCODE_JOBS)
-            .map_err(|err| CliError::Execution(format!("failed querying transcode_jobs: {err}")))?
+        if table_has_column(&conn, "transcode_jobs", "source_app") {
+            list_transcode_jobs_for_link(&conn, &link.id, MAX_TRANSCODE_JOBS).map_err(|err| {
+                CliError::Execution(format!("failed querying transcode_jobs: {err}"))
+            })?
+        } else {
+            // Pre-#27 read-only SQLite DBs may not yet have the `source_app` column.
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, link_id, started_at, ended_at, exit_code, request_id, ran_locally \
+                     FROM transcode_jobs WHERE link_id = ?1 ORDER BY started_at DESC LIMIT ?2",
+                )
+                .map_err(|err| {
+                    CliError::Execution(format!(
+                        "failed preparing legacy transcode_jobs query: {err}"
+                    ))
+                })?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![&link.id, MAX_TRANSCODE_JOBS as i64],
+                    |row| {
+                        Ok(TranscodeJob {
+                            id: row.get(0)?,
+                            link_id: row.get(1)?,
+                            started_at: row.get(2)?,
+                            ended_at: row.get(3)?,
+                            exit_code: row.get(4)?,
+                            request_id: row.get(5)?,
+                            ran_locally: row.get::<_, i64>(6)? != 0,
+                            source_app: None,
+                        })
+                    },
+                )
+                .map_err(|err| {
+                    CliError::Execution(format!("failed querying legacy transcode_jobs: {err}"))
+                })?;
+            let mut legacy = Vec::new();
+            for row in rows {
+                legacy.push(row.map_err(|err| {
+                    CliError::Execution(format!("failed decoding legacy transcode_job row: {err}"))
+                })?);
+            }
+            legacy
+        }
     } else {
         Vec::new()
     };
@@ -1150,14 +1396,15 @@ pub(crate) fn build_cluster_diagnose_report(
     let wireguard = build_wireguard_summary(&link, transport, &exact_secrets);
     let mounts = build_mount_diagnostics(raw_mounts, transport, &exact_secrets);
     let transcode_worker = build_transcode_summary(worker, recent_jobs, &exact_secrets);
-    let jellyfin_paths_res = transport.query_jellyfin_transcode_paths();
+    let transcode_apps_source = query_local_transcode_apps(transport);
     let local_transcode_worker = build_local_transcode_worker_summary(
-        &jellyfin_paths_res,
+        &transcode_apps_source,
         inbound_grant.as_ref(),
         &mounts,
         &exact_secrets,
     );
-    let jellyfin_shim = build_jellyfin_shim_summary(&jellyfin_paths_res, &exact_secrets);
+    let app_shims = build_app_shims_summary(&transcode_apps_source, &exact_secrets);
+    let jellyfin_shim = build_jellyfin_shim_from_app_shims(&app_shims);
 
     let public_state = public_link_state(&link.state).to_string();
     let wg_peer_owned = is_wg_peer_owned(&link.state);
@@ -1212,6 +1459,7 @@ pub(crate) fn build_cluster_diagnose_report(
         transcode_worker,
         local_transcode_worker,
         jellyfin_shim,
+        app_shims,
         audit,
     })
 }
@@ -1518,14 +1766,20 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
     } else {
         for job in &tw.recent_jobs {
             let loc = if job.ran_locally { "local" } else { "remote" };
+            let app_tag = job
+                .source_app
+                .as_deref()
+                .map(|app| format!(" app={app}"))
+                .unwrap_or_default();
             let exit = job
                 .exit_code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "running".to_string());
             lines.push(format!(
-                "    - {} [{}] started={} ended={} exit={}",
+                "    - {} [{}{}] started={} ended={} exit={}",
                 job.id,
                 loc,
+                app_tag,
                 job.started_at,
                 job.ended_at.as_deref().unwrap_or("-"),
                 exit
@@ -1601,53 +1855,156 @@ pub(crate) fn render_diagnose_report_human(report: &ClusterDiagnoseReport) -> St
     }
     lines.push(String::new());
 
-    lines.push("[Local Jellyfin Shim]".to_string());
-    let js = &report.jellyfin_shim;
-    if !js.available {
-        lines.push(format!(
-            "  Status:               unavailable ({})",
-            js.error.as_deref().unwrap_or("runner did not answer")
-        ));
-    } else {
-        lines.push(format!("  Drop-in Enabled:      {}", js.dropin_enabled));
-        lines.push(format!(
-            "  Shim:                 {} ({})",
-            js.shim_path,
-            if js.shim_installed {
-                "installed"
-            } else {
-                "missing"
-            }
-        ));
-        lines.push(format!(
-            "  Runnable by jellyfin: {}",
-            match js.shim_access_issue.as_deref() {
-                None if js.shim_installed => "yes".to_string(),
-                None => "-".to_string(),
-                Some(issue) => format!("no ({issue})"),
-            }
-        ));
-        lines.push(format!(
-            "  Jellyfin ffmpeg:      {}",
-            js.jellyfin_running_ffmpeg.as_deref().unwrap_or("unknown")
-        ));
-        if js.jellyfin_restart_required {
-            lines.push("  Restart Required:     yes".to_string());
+    if report.app_shims.is_empty() {
+        lines.push("[Local Jellyfin Shim]".to_string());
+        let js = &report.jellyfin_shim;
+        if !js.available {
             lines.push(format!(
-                "  WARNING:              Updated transcode drop-in is installed, but Jellyfin is still running {}; restart jellyfin.service when idle to activate the shim.",
-                js.jellyfin_running_ffmpeg
-                    .as_deref()
-                    .unwrap_or("another ffmpeg")
+                "  Status:               unavailable ({})",
+                js.error.as_deref().unwrap_or("runner did not answer")
             ));
-        } else if js.jellyfin_uses_shim == Some(false) {
-            lines.push(
-                "  WARNING:              Jellyfin is not running the shim; transcodes stay local or fail. \
-                 Turn distributed transcoding off and on again to repair it."
-                    .to_string(),
-            );
+        } else {
+            lines.push(format!("  Drop-in Enabled:      {}", js.dropin_enabled));
+            lines.push(format!(
+                "  Shim:                 {} ({})",
+                js.shim_path,
+                if js.shim_installed {
+                    "installed"
+                } else {
+                    "missing"
+                }
+            ));
+            lines.push(format!(
+                "  Runnable by jellyfin: {}",
+                match js.shim_access_issue.as_deref() {
+                    None if js.shim_installed => "yes".to_string(),
+                    None => "-".to_string(),
+                    Some(issue) => format!("no ({issue})"),
+                }
+            ));
+            lines.push(format!(
+                "  Jellyfin ffmpeg:      {}",
+                js.jellyfin_running_ffmpeg.as_deref().unwrap_or("unknown")
+            ));
+            if js.jellyfin_restart_required {
+                lines.push("  Restart Required:     yes".to_string());
+                lines.push(format!(
+                    "  WARNING:              Updated transcode drop-in is installed, but Jellyfin is still running {}; restart jellyfin.service when idle to activate the shim.",
+                    js.jellyfin_running_ffmpeg
+                        .as_deref()
+                        .unwrap_or("another ffmpeg")
+                ));
+            } else if js.jellyfin_uses_shim == Some(false) {
+                lines.push(
+                    "  WARNING:              Jellyfin is not running the shim; transcodes stay local or fail. \
+                     Turn distributed transcoding off and on again to repair it."
+                        .to_string(),
+                );
+            }
+        }
+        lines.push(String::new());
+    } else {
+        for app_shim in &report.app_shims {
+            lines.push(format!("[Local {} Shim]", app_shim.display_name));
+            if !app_shim.available {
+                lines.push(format!(
+                    "  Status:               unavailable ({})",
+                    app_shim.error.as_deref().unwrap_or("runner did not answer")
+                ));
+                lines.push(String::new());
+                continue;
+            }
+            let installed_str = if app_shim.installed {
+                if app_shim.service_active {
+                    "yes (service: active)"
+                } else {
+                    "yes (service: inactive)"
+                }
+            } else {
+                "no"
+            };
+            lines.push(format!("  Installed:            {installed_str}"));
+            lines.push(format!(
+                "  Drop-in Enabled:      {}",
+                app_shim.dropin_enabled
+            ));
+            if !app_shim.installed && !app_shim.dropin_enabled {
+                lines.push(String::new());
+                continue;
+            }
+            lines.push(format!(
+                "  Shim:                 {} ({})",
+                app_shim.shim_path,
+                if app_shim.shim_installed {
+                    "installed"
+                } else {
+                    "missing"
+                }
+            ));
+            let runnable_label = format!("Runnable by {}:", app_shim.service_user);
+            lines.push(format!(
+                "  {runnable_label:<22}{}",
+                match app_shim.shim_access_issue.as_deref() {
+                    None if app_shim.shim_installed => "yes".to_string(),
+                    None => "-".to_string(),
+                    Some(issue) => format!("no ({issue})"),
+                }
+            ));
+            let env_display = app_shim
+                .transcode_env_path
+                .as_deref()
+                .unwrap_or("/etc/aetherflow-transcode/transcode.env");
+            let env_line = match app_shim.transcode_env_readable {
+                Some(true) => format!("{env_display} (readable by {})", app_shim.service_user),
+                Some(false) => format!(
+                    "{env_display} (NOT readable by {}: {})",
+                    app_shim.service_user,
+                    app_shim
+                        .transcode_env_access_issue
+                        .as_deref()
+                        .unwrap_or("permission denied")
+                ),
+                None => "-".to_string(),
+            };
+            lines.push(format!("  Transcode Env:        {env_line}"));
+            let ffmpeg_label = format!("{} ffmpeg:", app_shim.display_name);
+            lines.push(format!(
+                "  {ffmpeg_label:<22}{}",
+                app_shim.running_ffmpeg.as_deref().unwrap_or("unknown")
+            ));
+            if app_shim.transcode_env_readable == Some(false) {
+                lines.push(format!(
+                    "  WARNING:              The {} user cannot read {} ({}); {} will ignore transcode.env settings until fixed.",
+                    app_shim.service_user,
+                    env_display,
+                    app_shim
+                        .transcode_env_access_issue
+                        .as_deref()
+                        .unwrap_or("permission denied"),
+                    app_shim.display_name
+                ));
+            }
+            if app_shim.restart_required {
+                lines.push("  Restart Required:     yes".to_string());
+                lines.push(format!(
+                    "  WARNING:              Updated transcode drop-in is installed, but {} is still running {}; restart {} when idle to activate the shim.",
+                    app_shim.display_name,
+                    app_shim
+                        .running_ffmpeg
+                        .as_deref()
+                        .unwrap_or("another ffmpeg"),
+                    app_shim.service_unit
+                ));
+            } else if app_shim.uses_shim == Some(false) {
+                lines.push(format!(
+                    "  WARNING:              {} is not running the shim; transcodes stay local or fail. \
+                     Turn distributed transcoding off and on again to repair it.",
+                    app_shim.display_name
+                ));
+            }
+            lines.push(String::new());
         }
     }
-    lines.push(String::new());
 
     lines.push(format!(
         "[Audit Trail (last {} entries)]",

@@ -27,7 +27,15 @@ pub const DEFAULT_TRANSCODE_ENV_FILE: &str = "/etc/aetherflow-transcode/transcod
 pub const LEGACY_TRANSCODE_ENV_FILE: &str = "/etc/aetherflow/transcode.env";
 
 /// Default Jellyfin cache root permitted as a worker child working-directory subtree.
+///
+/// Kept for compatibility; workers default their `allowed_cwd_roots` from
+/// [`af_models::transcode_apps::descriptors()`] via [`default_allowed_cwd_roots`].
 pub const DEFAULT_JELLYFIN_CACHE_DIR: &str = "/var/cache/jellyfin";
+
+/// Environment variable overriding the colon-separated allowlist of directory roots permitted for
+/// worker child `cwd` (`AF_TRANSCODE_ALLOWED_CWD_ROOTS`). When unset/empty, workers default to
+/// `[safe_cwd]` plus every registered app's `cache_root` from `af_models::transcode_apps::descriptors()`.
+pub const ENV_WORKER_ALLOWED_CWD_ROOTS: &str = "AF_TRANSCODE_ALLOWED_CWD_ROOTS";
 
 /// Maximum size in bytes accepted when reading `DEFAULT_TRANSCODE_ENV_FILE`.
 pub const MAX_TRANSCODE_ENV_FILE_BYTES: usize = 16 * 1024;
@@ -911,7 +919,62 @@ pub fn collect_allowed_env_subset() -> Vec<(String, String)> {
     out
 }
 
-/// Validates `cwd` from a `StartRequest` and verifies it exists as a directory on the worker.
+/// Returns the default `allowed_cwd_roots` for a transcode worker: `fallback_safe_cwd` followed
+/// by every registered app's canonical `cache_root` from [`af_models::transcode_apps::descriptors`].
+pub fn default_allowed_cwd_roots(fallback_safe_cwd: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![fallback_safe_cwd.to_path_buf()];
+    for desc in af_models::transcode_apps::descriptors() {
+        let candidate = PathBuf::from(desc.cache_root);
+        if !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    }
+    roots
+}
+
+fn parse_allowed_cwd_roots_raw(raw: &str) -> Option<Vec<PathBuf>> {
+    let mut roots = Vec::new();
+    for entry in raw.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(entry);
+        if validate_absolute_clean_path(&path).is_ok() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    (!roots.is_empty()).then_some(roots)
+}
+
+fn resolve_worker_allowed_cwd_roots(
+    env_override: Option<&str>,
+    env_file: &Path,
+) -> Option<Vec<PathBuf>> {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_allowed_cwd_roots_raw(raw);
+    }
+    read_transcode_env_var_from_path(env_file, ENV_WORKER_ALLOWED_CWD_ROOTS)
+        .as_deref()
+        .and_then(parse_allowed_cwd_roots_raw)
+}
+
+/// Resolves an optional explicit `allowed_cwd_roots` override from `AF_TRANSCODE_ALLOWED_CWD_ROOTS`,
+/// falling back to `env_file`. Returns `None` when unset so workers use [`default_allowed_cwd_roots`].
+pub fn configured_worker_allowed_cwd_roots_with_env_file(env_file: &Path) -> Option<Vec<PathBuf>> {
+    let env_val = env::var(ENV_WORKER_ALLOWED_CWD_ROOTS).ok();
+    resolve_worker_allowed_cwd_roots(env_val.as_deref(), env_file)
+}
+
+/// Resolves an optional explicit `allowed_cwd_roots` override from `AF_TRANSCODE_ALLOWED_CWD_ROOTS`,
+/// falling back to `DEFAULT_TRANSCODE_ENV_FILE`.
+pub fn configured_worker_allowed_cwd_roots() -> Option<Vec<PathBuf>> {
+    configured_worker_allowed_cwd_roots_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
+}
+
+/// Validates `cwd` syntax from a `StartRequest` (non-empty, bounded length, absolute clean path).
+///
+/// Existence and root containment are intentionally NOT hard-failed here: apps such as Silo
+/// inherit a controller-local working directory (e.g. `/var/lib/silo`) that may be absent on a
+/// worker host. [`resolve_worker_child_cwd`] safely clamps non-existent or out-of-root working
+/// directories to `fallback_safe_cwd` while preserving in-root session directories such as
+/// `/var/cache/silo/transcode/<session>`.
 pub fn validate_cwd(cwd: &str) -> Result<PathBuf, ConfigError> {
     if cwd.is_empty() {
         return Err(ConfigError::InvalidStartRequest(
@@ -926,15 +989,6 @@ pub fn validate_cwd(cwd: &str) -> Result<PathBuf, ConfigError> {
     let path = Path::new(cwd);
     validate_absolute_clean_path(path)
         .map_err(|err| ConfigError::InvalidStartRequest(format!("invalid cwd: {err}")))?;
-
-    let meta = fs::metadata(path).map_err(|err| {
-        ConfigError::InvalidStartRequest(format!("cwd '{cwd}' is not accessible: {err}"))
-    })?;
-    if !meta.is_dir() {
-        return Err(ConfigError::InvalidStartRequest(format!(
-            "cwd '{cwd}' is not a directory"
-        )));
-    }
     Ok(path.to_path_buf())
 }
 
@@ -1270,6 +1324,70 @@ UNQUOTED_HASH=/opt/dir#1/ffmpeg
         // Symlinked fallback safe_cwd itself is rejected.
         assert!(resolve_worker_child_cwd(&allowed_sub, &escape_link, &[]).is_err());
 
+        // Absent controller-local cwd (e.g. /var/lib/silo on a worker without Silo) validates
+        // cleanly and clamps to fallback_safe_cwd instead of hard-failing the job.
+        let absent_silo_cwd = dir.join("nonexistent-var-lib-silo");
+        assert!(validate_cwd(absent_silo_cwd.to_str().unwrap()).is_ok());
+        assert_eq!(
+            resolve_worker_child_cwd(&absent_silo_cwd, &safe_root, &[]).unwrap(),
+            canonical_safe
+        );
+        // Invalid cwd syntax is still rejected.
+        assert!(validate_cwd("").is_err());
+        assert!(validate_cwd("relative/path").is_err());
+        assert!(validate_cwd("/var/lib/../etc").is_err());
+        assert!(validate_cwd("/var/lib/silo\0bad").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_and_configured_allowed_cwd_roots_cover_all_registered_apps() {
+        let fallback = Path::new("/run/aetherflow-transcode-worker");
+        let defaults = default_allowed_cwd_roots(fallback);
+        assert_eq!(defaults[0], PathBuf::from(fallback));
+        assert!(defaults.contains(&PathBuf::from("/var/cache/jellyfin")));
+        assert!(defaults.contains(&PathBuf::from("/var/cache/silo")));
+        for desc in af_models::transcode_apps::descriptors() {
+            assert!(
+                defaults.contains(&PathBuf::from(desc.cache_root)),
+                "default_allowed_cwd_roots missing {}",
+                desc.cache_root
+            );
+        }
+
+        let dir = unique_temp_dir("cwdroots");
+        let env_path = dir.join("transcode.env");
+        fs::write(
+            &env_path,
+            "AF_TRANSCODE_ALLOWED_CWD_ROOTS=/var/cache/silo:/srv/custom-cache:relative/ignored:/bad/../escape\n",
+        )
+        .unwrap();
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let from_file = resolve_worker_allowed_cwd_roots(None, &env_path).unwrap();
+        assert_eq!(
+            from_file,
+            vec![
+                PathBuf::from("/var/cache/silo"),
+                PathBuf::from("/srv/custom-cache"),
+            ]
+        );
+        let from_env =
+            resolve_worker_allowed_cwd_roots(Some("/mnt/fast:/var/cache/jellyfin"), &env_path)
+                .unwrap();
+        assert_eq!(
+            from_env,
+            vec![
+                PathBuf::from("/mnt/fast"),
+                PathBuf::from("/var/cache/jellyfin"),
+            ]
+        );
+        assert_eq!(
+            resolve_worker_allowed_cwd_roots(None, &dir.join("absent.env")),
+            None
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1469,6 +1587,7 @@ AF_TRANSCODE_LOCAL_MAX_CPU_JOBS=5
                 .with_ansi(false)
                 .finish();
             tracing::subscriber::with_default(subscriber, || {
+                tracing::callsite::rebuild_interest_cache();
                 assert_eq!(
                     read_transcode_env_var_from_path(&unreadable, ENV_WORKER_MAX_JOBS),
                     None

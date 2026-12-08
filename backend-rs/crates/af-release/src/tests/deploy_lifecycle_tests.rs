@@ -1285,9 +1285,16 @@ fn reconcile_peer_transcode_state_migrates_legacy_setup_and_stays_dormant_on_sta
     let worker_text = fs::read_to_string(&worker_unit).unwrap();
     assert!(worker_text.contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
     assert!(worker_text.contains("ExecStart=/opt/AetherFlow/current/bin/af-transcode worker\n"));
-    assert!(fs::read_to_string(&api_conf)
-        .unwrap()
-        .contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
+    assert!(worker_text.contains("Group=af-transcode\n"));
+    assert!(worker_text.contains("SupplementaryGroups=render video af-transcode jellyfin\n"));
+    assert!(worker_text.contains(
+        "ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo\n"
+    ));
+    let api_text = fs::read_to_string(&api_conf).unwrap();
+    assert!(api_text.contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
+    assert!(api_text.contains("SupplementaryGroups=af-transcode\n"));
+    assert!(!api_text.contains("SupplementaryGroups=jellyfin"));
+    assert!(jf_conf_text.contains("SupplementaryGroups=af-transcode\n"));
     assert!(fs::read_to_string(&runner_conf)
         .unwrap()
         .contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
@@ -1296,6 +1303,10 @@ fn reconcile_peer_transcode_state_migrates_legacy_setup_and_stays_dormant_on_sta
     let rep2 = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
     assert!(!rep2.any_changes());
     assert!(rep2.jellyfin_dropin_present);
+    assert_eq!(
+        rep2.enabled_apps,
+        vec![af_models::transcode_apps::TranscodeAppId::Jellyfin]
+    );
 
     // 4. Unmanaged file without managed header is left untouched.
     let custom_jf_conf = "[Service]\nEnvironment=CUSTOM_ONLY=1\n";
@@ -1319,4 +1330,174 @@ fn reconcile_peer_transcode_state_migrates_legacy_setup_and_stays_dormant_on_sta
     let env_sym_err = crate::health::reconcile_peer_transcode_state(&cfg).unwrap_err();
     assert!(matches!(env_sym_err, ReleaseError::PathValidation { .. }));
     assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED");
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_peer_transcode_state_supports_silo_and_af_transcode_worker_and_dispatcher_dir() {
+    use af_models::transcode_apps::TranscodeAppId;
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TempSandbox::new("reconcile-silo-multiapp");
+    let cfg = ReleaseConfig::for_root(sb.path());
+    let release_v1 = cfg.releases_dir.join("1700000200");
+    fs::create_dir_all(release_v1.join("bin")).unwrap();
+    fs::write(release_v1.join("bin/af-transcode"), b"transcode-v27-bin").unwrap();
+    fs::set_permissions(
+        release_v1.join("bin/af-transcode"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&release_v1, &cfg.current_link).unwrap();
+
+    let header = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY";
+    // Managed Silo drop-in (no Jellyfin installed on this host).
+    let silo_dir = cfg.systemd_units_dst.join("af-silo.service.d");
+    fs::create_dir_all(&silo_dir).unwrap();
+    let silo_conf = silo_dir.join("20-aetherflow-transcode.conf");
+    fs::write(
+        &silo_conf,
+        format!("{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"),
+    )
+    .unwrap();
+
+    // Silo-only worker unit running as fallback `af-transcode` user.
+    let worker_unit = cfg.systemd_units_dst.join("af-transcode-worker.service");
+    fs::write(
+        &worker_unit,
+        format!(
+            "{header}\n[Service]\nUser=af-transcode\nGroup=af-transcode\nExecStart=/opt/AetherFlow/releases/old/bin/af-transcode worker\n"
+        ),
+    )
+    .unwrap();
+
+    // Existing /run/aetherflow-transcode with loose mode 0755 must be tightened to 0750.
+    let runtime_dir = sb.path().join("run/aetherflow-transcode");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let rep = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(rep.transcode_env_migrated);
+    assert!(rep.dispatcher_runtime_dir_fixed);
+    assert!(!rep.jellyfin_dropin_present);
+    assert!(!rep.jellyfin_dropin_changed);
+    assert_eq!(rep.enabled_apps, vec![TranscodeAppId::Silo]);
+    assert_eq!(rep.changed_apps, vec![TranscodeAppId::Silo]);
+    assert!(rep.worker_unit_changed);
+
+    assert_eq!(
+        fs::metadata(&runtime_dir).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+
+    let silo_env = silo_dir.join("20-aetherflow-transcode.env");
+    let silo_env_text = fs::read_to_string(&silo_env).unwrap();
+    assert!(silo_env_text.starts_with(header));
+    assert!(silo_env_text.contains("SILO_FFMPEG_PATH=/usr/lib/aetherflow/transcode/ffmpeg\n"));
+    assert!(silo_env_text.contains("TMPDIR=/var/cache/silo/af-tmp\n"));
+
+    let silo_conf_text = fs::read_to_string(&silo_conf).unwrap();
+    assert!(silo_conf_text.contains("SupplementaryGroups=af-transcode\n"));
+    assert!(silo_conf_text
+        .contains("ReadWritePaths=-/run/aetherflow-transcode -/var/cache/silo/af-tmp\n"));
+    assert!(silo_conf_text.contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
+    assert!(silo_conf_text.contains("20-aetherflow-transcode.env\n"));
+
+    let worker_text = fs::read_to_string(&worker_unit).unwrap();
+    assert!(worker_text.contains("User=af-transcode\n"));
+    assert!(worker_text.contains("Group=af-transcode\n"));
+    assert!(worker_text.contains("SupplementaryGroups=render video af-transcode\n"));
+    assert!(!worker_text.contains("SupplementaryGroups=render video af-transcode jellyfin"));
+
+    // Idempotent on second pass.
+    let rep2 = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(!rep2.any_changes());
+    assert_eq!(rep2.enabled_apps, vec![TranscodeAppId::Silo]);
+    assert!(rep2.changed_apps.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_enabled_transcode_apps_if_idle_respects_active_ffmpeg_in_cgroup_and_proc() {
+    use af_models::transcode_apps::TranscodeAppId;
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TempSandbox::new("restart-apps-if-idle");
+    let proc_dir = sb.path().join("proc");
+    let cgroup_root = sb.path().join("cgroup");
+    let log_file = sb.path().join("release.jsonl");
+    let cmd_log = sb.path().join("systemctl.log");
+
+    // Jellyfin (PID 100): active & idle (no ffmpeg in cgroup).
+    let jf_cg = cgroup_root.join("system.slice/jellyfin.service");
+    fs::create_dir_all(&jf_cg).unwrap();
+    fs::write(jf_cg.join("cgroup.procs"), "100\n").unwrap();
+    fs::create_dir_all(proc_dir.join("100")).unwrap();
+    fs::write(proc_dir.join("100/comm"), "jellyfin\n").unwrap();
+
+    // Silo (PID 200): active & BUSY (child PID 201 running ffmpeg in cgroup).
+    let silo_cg = cgroup_root.join("system.slice/af-silo.service");
+    fs::create_dir_all(&silo_cg).unwrap();
+    fs::write(silo_cg.join("cgroup.procs"), "200\n201\n").unwrap();
+    fs::create_dir_all(proc_dir.join("200")).unwrap();
+    fs::write(proc_dir.join("200/comm"), "silo\n").unwrap();
+    fs::create_dir_all(proc_dir.join("201")).unwrap();
+    fs::write(proc_dir.join("201/comm"), "ffmpeg\n").unwrap();
+    fs::write(
+        proc_dir.join("201/cmdline"),
+        b"/usr/lib/aetherflow/transcode/ffmpeg\0-i\0movie.mkv\0",
+    )
+    .unwrap();
+
+    let fake_systemctl = sb.path().join("systemctl");
+    fs::write(
+        &fake_systemctl,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             case \"$1\" in\n\
+               is-active) exit 0 ;;\n\
+               show)\n\
+                 case \"$2:$4\" in\n\
+                   --property=MainPID:jellyfin.service) echo 100 ;;\n\
+                   --property=MainPID:af-silo.service) echo 200 ;;\n\
+                   --property=ControlGroup:jellyfin.service) echo /system.slice/jellyfin.service ;;\n\
+                   --property=ControlGroup:af-silo.service) echo /system.slice/af-silo.service ;;\n\
+                 esac\n\
+                 exit 0 ;;\n\
+               restart) exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+            cmd_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let restarted = crate::health::restart_enabled_transcode_apps_if_idle_with_bin(
+        &fake_systemctl,
+        &proc_dir,
+        &cgroup_root,
+        &[TranscodeAppId::Jellyfin, TranscodeAppId::Silo],
+        &log_file,
+    );
+    assert_eq!(restarted, vec![TranscodeAppId::Jellyfin]);
+    let cmds = fs::read_to_string(&cmd_log).unwrap();
+    assert!(cmds.contains("restart jellyfin.service\n"));
+    assert!(!cmds.contains("restart af-silo.service\n"));
+
+    // Once Silo's ffmpeg child exits, Silo is restarted too.
+    fs::write(silo_cg.join("cgroup.procs"), "200\n").unwrap();
+    fs::write(&cmd_log, "").unwrap();
+    let restarted2 = crate::health::restart_enabled_transcode_apps_if_idle_with_bin(
+        &fake_systemctl,
+        &proc_dir,
+        &cgroup_root,
+        &[TranscodeAppId::Silo],
+        &log_file,
+    );
+    assert_eq!(restarted2, vec![TranscodeAppId::Silo]);
+    assert!(fs::read_to_string(&cmd_log)
+        .unwrap()
+        .contains("restart af-silo.service\n"));
 }

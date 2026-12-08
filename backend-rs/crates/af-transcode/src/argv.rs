@@ -329,6 +329,11 @@ fn option_takes_value(flag: &str) -> bool {
         "-keyint_min:",
         "-sc_threshold:",
         "-rc-lookahead:",
+        "-rc:",
+        "-cq:",
+        "-forced_idr:",
+        "-dump_attachment:",
+        "-skip_frame:",
         "-x264-params:",
         "-x265-params:",
         "-svtav1-params:",
@@ -440,6 +445,7 @@ fn option_takes_value(flag: &str) -> bool {
             | "-hls_flags"
             | "-hls_segment_type"
             | "-hls_segment_filename"
+            | "-hls_segment_options"
             | "-hls_fmp4_init_filename"
             | "-hls_init_time"
             | "-start_number"
@@ -449,6 +455,7 @@ fn option_takes_value(flag: &str) -> bool {
             | "-segment_format"
             | "-segment_times"
             | "-force_key_frames"
+            | "-forced_idr"
             | "-color_primaries"
             | "-color_trc"
             | "-colorspace"
@@ -469,6 +476,7 @@ fn option_takes_value(flag: &str) -> bool {
             | "-x265-params"
             | "-svtav1-params"
             | "-rc"
+            | "-rc-lookahead"
             | "-spatial-aq"
             | "-temporal-aq"
             | "-b_ref_mode"
@@ -481,6 +489,18 @@ fn option_takes_value(flag: &str) -> bool {
             | "-stream_loop"
             | "-extra_hw_frames"
             | "-hwaccel_lax_profile_check"
+            | "-aac_coder"
+            | "-frag_duration"
+            | "-safe"
+            | "-format_whitelist"
+            | "-seek_timestamp"
+            | "-output_ts_offset"
+            | "-flush_packets"
+            | "-fs"
+            | "-auto_convert"
+            | "-fp_format"
+            | "-max_pixels"
+            | "-dump_attachment"
     )
 }
 
@@ -512,25 +532,146 @@ fn is_hwaccel_device_flag(flag: &str) -> bool {
     flag == "-hwaccel_device" || flag.starts_with("-hwaccel_device:")
 }
 
-/// Returns `true` if the `ffmpeg` invocation is a probe/info call (or has no `-i <input>`)
-/// and must therefore always run locally without hitting the remote transcode dispatcher.
+fn is_pipe_or_stdio_target(spec: &str) -> bool {
+    let lower = spec.trim().to_ascii_lowercase();
+    lower == "-" || lower == "pipe:" || lower.starts_with("pipe:") || lower.starts_with("fd:")
+}
+
+fn is_stdout_pipe_target(spec: &str) -> bool {
+    let lower = spec.trim().to_ascii_lowercase();
+    lower == "-" || lower == "pipe:" || lower == "pipe:1"
+}
+
+fn is_stdin_pipe_target(spec: &str) -> bool {
+    let lower = spec.trim().to_ascii_lowercase();
+    lower == "-" || lower == "pipe:" || lower == "pipe:0"
+}
+
+fn is_null_discard_target(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    trimmed == "-" || trimmed == "/dev/null" || trimmed.eq_ignore_ascii_case("null")
+}
+
+fn is_zero_duration_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        return secs == 0.0;
+    }
+    matches!(
+        trimmed,
+        "00:00:00" | "00:00:00.0" | "00:00:00.00" | "00:00:00.000"
+    )
+}
+
+fn is_zero_or_one_frame_count(val: &str) -> bool {
+    matches!(val.trim(), "0" | "1")
+}
+
+fn is_frame_limit_flag(flag: &str) -> bool {
+    matches!(flag, "-frames" | "-vframes" | "-aframes" | "-dframes") || flag.starts_with("-frames:")
+}
+
+fn is_any_codec_flag(flag: &str) -> bool {
+    matches!(flag, "-c" | "-codec" | "-vcodec" | "-acodec" | "-scodec")
+        || flag.starts_with("-c:")
+        || flag.starts_with("-codec:")
+}
+
+fn is_file_output_option_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-hls_segment_filename"
+            | "-hls_fmp4_init_filename"
+            | "-segment_list"
+            | "-sdp_file"
+            | "-vstats_file"
+            | "-dump_attachment"
+    ) || flag.starts_with("-dump_attachment:")
+}
+
+fn strip_file_scheme(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix("file://") {
+        if rest.starts_with('/') {
+            return rest;
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("file:") {
+        if !rest.is_empty() && !rest.starts_with("//") {
+            return rest;
+        }
+    }
+    raw
+}
+
+fn input_basename_matches_silo_tonemap_probe(input: &str) -> bool {
+    let stripped = strip_file_scheme(input);
+    let base = stripped.rsplit('/').next().unwrap_or(stripped);
+    base.starts_with("silo-tonemap-probe-")
+}
+
+/// Returns `true` if the `ffmpeg` invocation is a probe/info/synthetic smoke-test call
+/// (or has no `-i <input>`) and must therefore always run locally without hitting the
+/// remote transcode dispatcher.
+///
+/// Catches:
+/// - Standalone listing/help flags (`-version`, `-encoders`, `-filters`, `-hwaccels`, `-bsfs`,
+///   `-muxers`, `-h ...`, `-init_hw_device list`, etc.) and invocations with no `-i`.
+/// - Synthetic `-f lavfi -i ...` smoke probes and warmups (such as Silo's `testsrc2`/`color`/
+///   `anullsrc` probes writing to `-f null -` or `pipe:1`), while preserving lavfi parity
+///   transcodes that write a real output file.
+/// - Silo's `tonemap/probe_smoke` fixture (`silo-tonemap-probe-*` -> `-f null -`).
+/// - Zero/single-frame or zero-duration `-f null -` probes (`-frames:v 0|1`, `-frames:a 1`,
+///   `-t 0` -> `-f null -`).
+/// - Concat capability probes (`-f concat ... -i pipe:0 -f null -` without filters or encoders).
 pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
     if args.is_empty() {
         return true;
     }
 
+    let (_, last_input_idx) = find_first_and_last_input_idx(args);
     let mut has_input = false;
+    let mut prev_format: Option<&str> = None;
+    let mut has_lavfi_input = false;
+    let mut has_concat_pipe_input = false;
+    let mut has_tonemap_probe_input = false;
+    let mut has_null_output = false;
+    let mut has_regular_file_output = false;
+    let mut has_zero_or_single_frame_limit = false;
+    let mut has_any_filter = false;
+    let mut has_output_encoder = false;
+
     let mut i = 0usize;
+    let mut after_double_dash = false;
     while i < args.len() {
         let arg = args[i].as_ref();
+        if after_double_dash {
+            if has_input && !is_pipe_or_stdio_target(arg) {
+                if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("null"))
+                    && is_null_discard_target(arg)
+                {
+                    has_null_output = true;
+                } else {
+                    has_regular_file_output = true;
+                }
+                prev_format = None;
+            }
+            i += 1;
+            continue;
+        }
         if arg == "--" {
-            break;
+            after_double_dash = true;
+            i += 1;
+            continue;
         }
         if STANDALONE_PROBE_FLAGS.contains(&arg) {
             return true;
         }
+        let next = args.get(i + 1).map(AsRef::as_ref);
         if arg == "-init_hw_device" {
-            if let Some(val) = args.get(i + 1).map(AsRef::as_ref) {
+            if let Some(val) = next {
                 if val.eq_ignore_ascii_case("list") {
                     return true;
                 }
@@ -539,24 +680,414 @@ pub fn is_probe<S: AsRef<str>>(args: &[S]) -> bool {
             }
             return true;
         }
+        if arg == "-f" {
+            if let Some(val) = next {
+                prev_format = Some(val);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if arg == "-i" {
-            if let Some(val) = args.get(i + 1).map(AsRef::as_ref) {
+            if let Some(val) = next {
                 if !val.is_empty() {
                     has_input = true;
+                    if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("lavfi")) {
+                        has_lavfi_input = true;
+                    }
+                    if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("concat"))
+                        && is_stdin_pipe_target(val)
+                    {
+                        has_concat_pipe_input = true;
+                    }
+                    if input_basename_matches_silo_tonemap_probe(val) {
+                        has_tonemap_probe_input = true;
+                    }
                 }
+                prev_format = None;
                 i += 2;
                 continue;
             }
             return true;
         }
+        if is_frame_limit_flag(arg) {
+            if let Some(val) = next {
+                if is_zero_or_one_frame_count(val) {
+                    has_zero_or_single_frame_limit = true;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if arg == "-t" {
+            if let Some(val) = next {
+                if is_zero_duration_value(val) {
+                    has_zero_or_single_frame_limit = true;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if is_any_filter_flag(arg) {
+            has_any_filter = true;
+            if next.is_some() {
+                i += 2;
+                continue;
+            }
+        }
+        if is_any_codec_flag(arg) {
+            if let Some(val) = next {
+                let is_output_section = last_input_idx.is_none_or(|input_pos| i > input_pos + 1);
+                if is_output_section && !val.eq_ignore_ascii_case("copy") {
+                    has_output_encoder = true;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if is_file_output_option_flag(arg) {
+            if let Some(val) = next {
+                if !is_pipe_or_stdio_target(val) {
+                    has_regular_file_output = true;
+                }
+                i += 2;
+                continue;
+            }
+        }
         if option_takes_value(arg) {
             i += 2;
             continue;
         }
+
+        // Positional output target (after `-i`).
+        let is_output_section = last_input_idx.is_some_and(|input_pos| i > input_pos + 1);
+        if is_output_section && (!arg.starts_with('-') || arg == "-") {
+            if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("null"))
+                && is_null_discard_target(arg)
+            {
+                has_null_output = true;
+            } else if !is_pipe_or_stdio_target(arg) {
+                has_regular_file_output = true;
+            }
+            prev_format = None;
+        }
         i += 1;
     }
 
-    !has_input
+    if !has_input {
+        return true;
+    }
+    if has_lavfi_input && !has_regular_file_output {
+        return true;
+    }
+    if has_null_output && (has_tonemap_probe_input || has_zero_or_single_frame_limit) {
+        return true;
+    }
+    if has_null_output && has_concat_pipe_input && !has_any_filter && !has_output_encoder {
+        return true;
+    }
+    false
+}
+
+/// Extracts filesystem output paths written by an `ffmpeg` invocation (positional outputs after
+/// the last `-i` excluding `-`, `pipe:*`, `fd:*`, and `-f null` discard targets, plus file-writing
+/// flags `-hls_segment_filename`, `-hls_fmp4_init_filename`, `-segment_list`, `-sdp_file`,
+/// `-vstats_file`, and `-dump_attachment*`).
+///
+/// Optional `file:` / `file://` prefixes are stripped so callers receive raw filesystem paths.
+pub fn extract_output_paths<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let (_, last_input_idx) = find_first_and_last_input_idx(args);
+    let mut outputs = Vec::new();
+    let mut prev_format: Option<&str> = None;
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+
+    while i < args.len() {
+        let arg = args[i].as_ref();
+        if after_double_dash {
+            let is_null = prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("null"))
+                && is_null_discard_target(arg);
+            if !is_null && !is_pipe_or_stdio_target(arg) {
+                let path = strip_file_scheme(arg).to_string();
+                if !path.is_empty() {
+                    push_unique(&mut outputs, path);
+                }
+            }
+            prev_format = None;
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        let next = args.get(i + 1).map(AsRef::as_ref);
+        if arg == "-f" {
+            if let Some(val) = next {
+                prev_format = Some(val);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-i" {
+            prev_format = None;
+            if next.is_some() {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if is_file_output_option_flag(arg) {
+            if let Some(val) = next {
+                if !is_pipe_or_stdio_target(val) {
+                    let path = strip_file_scheme(val).to_string();
+                    if !path.is_empty() {
+                        push_unique(&mut outputs, path);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if option_takes_value(arg) {
+            i += 2;
+            continue;
+        }
+
+        let is_output_section = last_input_idx.is_some_and(|pos| i > pos + 1);
+        if is_output_section && (!arg.starts_with('-') || arg == "-") {
+            let is_null = prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("null"))
+                && is_null_discard_target(arg);
+            if !is_null && !is_pipe_or_stdio_target(arg) {
+                let path = strip_file_scheme(arg).to_string();
+                if !path.is_empty() {
+                    push_unique(&mut outputs, path);
+                }
+            }
+            prev_format = None;
+        }
+        i += 1;
+    }
+
+    outputs
+}
+
+fn path_within_root_component_boundary(path: &str, root: &str) -> bool {
+    if !path.starts_with('/')
+        || !root.starts_with('/')
+        || path.contains('\0')
+        || root.contains('\0')
+    {
+        return false;
+    }
+    if path.split('/').any(|seg| seg == "..") || root.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    let mut path_segs = path.split('/').filter(|seg| !seg.is_empty() && *seg != ".");
+    let mut root_segs = root.split('/').filter(|seg| !seg.is_empty() && *seg != ".");
+    loop {
+        match (root_segs.next(), path_segs.next()) {
+            (None, _) => return true,
+            (Some(r), Some(p)) if r == p => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// Checks every filesystem output path extracted from `args` (resolving relative paths against
+/// `cwd`) against `allowed_roots` on a path-component boundary.
+///
+/// Returns `Some(path)` for the first output path that falls outside all `allowed_roots`
+/// (e.g. Silo's `PrepareFile` writing `/var/lib/silo/downloads/<id>.part`), or `None` when
+/// every output path is inside `allowed_roots` (or the invocation writes no files).
+pub fn first_output_path_outside_roots<S: AsRef<str>>(
+    args: &[S],
+    cwd: &str,
+    allowed_roots: &[&str],
+) -> Option<String> {
+    let outputs = extract_output_paths(args);
+    for out in outputs {
+        let resolved = if out.starts_with('/') {
+            out
+        } else if cwd.starts_with('/') {
+            format!("{}/{out}", cwd.trim_end_matches('/'))
+        } else {
+            return Some(out);
+        };
+        let allowed = allowed_roots
+            .iter()
+            .any(|root| path_within_root_component_boundary(&resolved, root));
+        if !allowed {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `args` represents a local-only pipe or stream-copy job that should not be
+/// offloaded over a remote worker WebSocket:
+/// - Outputting to stdout (`pipe:1`, `pipe:`, or `-`, excluding `-f null -`) while video is
+///   stream-copied (`-c copy`, `-c:v copy`, `-vcodec copy`), disabled (`-vn`), or absent (no
+///   video encoder and no video filtergraph). Catches Silo's progressive HTTP remux (`remux.go`),
+///   streaming subtitles (`subtitle_stream.go`/`subtitles.go`), audio-only pipes, and seek/PPS
+///   copy probes while still allowing video-decoding pipe jobs such as trickplay sprite sheets
+///   and chapter thumbnails.
+/// - Outputting to `-f null -` with stream-copy (`-c copy` / `-c:v copy` — catches `dovi_rpu_probe`
+///   and `mediasample/probe`).
+pub fn is_local_only_pipe_or_copy_job<S: AsRef<str>>(args: &[S]) -> bool {
+    let (_, last_input_idx) = find_first_and_last_input_idx(args);
+    let Some(last_in) = last_input_idx else {
+        return false;
+    };
+
+    let mut prev_format: Option<&str> = None;
+    let mut writes_stdout_pipe = false;
+    let mut writes_null_muxer = false;
+    let mut has_video_copy = false;
+    let mut has_video_encoder = false;
+    let mut has_vn = false;
+    let mut has_video_filter = false;
+
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let arg = args[i].as_ref();
+        let is_output_section = i > last_in + 1;
+        if after_double_dash {
+            if is_output_section {
+                if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("null"))
+                    && is_null_discard_target(arg)
+                {
+                    writes_null_muxer = true;
+                } else if is_stdout_pipe_target(arg) {
+                    writes_stdout_pipe = true;
+                }
+                prev_format = None;
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        let next = args.get(i + 1).map(AsRef::as_ref);
+        if arg == "-f" {
+            if let Some(val) = next {
+                prev_format = Some(val);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-i" {
+            prev_format = None;
+            if next.is_some() {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-vn" && is_output_section {
+            has_vn = true;
+            i += 1;
+            continue;
+        }
+        if is_video_filter_flag(arg) {
+            has_video_filter = true;
+            if next.is_some() {
+                i += 2;
+                continue;
+            }
+        }
+        if is_output_section && (is_video_codec_flag(arg) || arg == "-c" || arg == "-codec") {
+            if let Some(val) = next {
+                if val.eq_ignore_ascii_case("copy") {
+                    has_video_copy = true;
+                } else {
+                    has_video_encoder = true;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if (arg == "-dump_attachment" || arg.starts_with("-dump_attachment:")) && next.is_some() {
+            if let Some(val) = next {
+                if is_stdout_pipe_target(val) {
+                    writes_stdout_pipe = true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if option_takes_value(arg) {
+            i += 2;
+            continue;
+        }
+
+        if is_output_section && (!arg.starts_with('-') || arg == "-") {
+            if prev_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("null"))
+                && is_null_discard_target(arg)
+            {
+                writes_null_muxer = true;
+            } else if is_stdout_pipe_target(arg) {
+                writes_stdout_pipe = true;
+            }
+            prev_format = None;
+        }
+        i += 1;
+    }
+
+    let video_is_stream_copied = has_video_copy && !has_video_encoder;
+    if writes_stdout_pipe
+        && (video_is_stream_copied || has_vn || (!has_video_encoder && !has_video_filter))
+    {
+        return true;
+    }
+    if writes_null_muxer && video_is_stream_copied {
+        return true;
+    }
+    false
+}
+
+/// Evaluates whether the dispatcher should force a job to `Frame::RunLocal` before starting a
+/// remote worker session, returning a short human-readable reason when local execution is required.
+///
+/// Checks (in order):
+/// 1. Probe / synthetic smoke-test invocations ([`is_probe`]).
+/// 2. Long-lived or trivial stream-copy/non-video pipe & null jobs ([`is_local_only_pipe_or_copy_job`]).
+/// 3. Output paths lying outside `exported_roots` ([`first_output_path_outside_roots`]), when
+///    `exported_roots` is non-empty.
+///
+/// Network-input checks ([`has_network_input`]) are intentionally kept separate so callers can
+/// apply distinct Live TV / network-input accounting.
+pub fn dispatcher_force_local_reason<S: AsRef<str>>(
+    args: &[S],
+    cwd: &str,
+    exported_roots: &[&str],
+) -> Option<String> {
+    if is_probe(args) {
+        return Some("probe or synthetic smoke-test invocation".to_string());
+    }
+    if is_local_only_pipe_or_copy_job(args) {
+        return Some("local-only stream-copy or non-video pipe/null invocation".to_string());
+    }
+    if !exported_roots.is_empty() {
+        if let Some(outside) = first_output_path_outside_roots(args, cwd, exported_roots) {
+            return Some(format!(
+                "output path '{outside}' is outside exported transcode roots"
+            ));
+        }
+    }
+    None
 }
 
 fn parse_hwaccel_name(raw: &str) -> Option<HwAccel> {
@@ -1164,7 +1695,9 @@ fn is_url_option_flag(flag: &str) -> bool {
             | "-segment_list"
             | "-filter_complex_script"
             | "-filter_script"
+            | "-dump_attachment"
     ) || flag.starts_with("-filter_script:")
+        || flag.starts_with("-dump_attachment:")
 }
 
 /// Returns `true` when a `-protocol_whitelist` value contains only allowed local-only protocols.
@@ -2044,10 +2577,16 @@ fn format_vaapi_init_spec(
             if t.is_empty() {
                 return false;
             }
-            if strip_intel_driver
-                && (t.eq_ignore_ascii_case("driver=ihd") || t.eq_ignore_ascii_case("driver=i965"))
-            {
-                return false;
+            if strip_intel_driver {
+                let key_lower = t
+                    .split_once('=')
+                    .map(|(k, _)| k.trim().to_ascii_lowercase());
+                if t.eq_ignore_ascii_case("driver=ihd")
+                    || t.eq_ignore_ascii_case("driver=i965")
+                    || matches!(key_lower.as_deref(), Some("kernel_driver" | "vendor_id"))
+                {
+                    return false;
+                }
             }
             true
         })
@@ -2344,18 +2883,61 @@ fn translate_deinterlace_vaapi_to_qsv_args(args: Option<&str>) -> Result<Option<
     }
 }
 
+fn is_forward_hwmap_derive_qsv(args: &str) -> bool {
+    let mut derives_qsv = false;
+    let mut is_reverse = false;
+    for part in split_filter_args(args) {
+        if let Some((k, v)) = part.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("derive_device") && val.eq_ignore_ascii_case("qsv") {
+                derives_qsv = true;
+            } else if key.eq_ignore_ascii_case("reverse")
+                && matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            {
+                is_reverse = true;
+            }
+        }
+    }
+    derives_qsv && !is_reverse
+}
+
 fn translate_filtergraph_qsv_to_vaapi(graph: &str) -> Result<String, String> {
     let chains = split_unquoted(graph, b';');
     let mut out_chains = Vec::with_capacity(chains.len());
 
     for chain in chains {
         let raw_nodes = split_unquoted(chain, b',');
-        let mut out_nodes = Vec::with_capacity(raw_nodes.len());
+        let mut out_nodes: Vec<String> = Vec::with_capacity(raw_nodes.len());
+        let mut pending_leading = String::new();
+        let mut pending_trailing = String::new();
+
+        let push_formatted = |out_nodes: &mut Vec<String>,
+                              pending_leading: &mut String,
+                              pending_trailing: &mut String,
+                              rendered: String| {
+            let mut full = String::new();
+            if !pending_leading.is_empty() {
+                full.push_str(pending_leading);
+                pending_leading.clear();
+            }
+            full.push_str(&rendered);
+            if !pending_trailing.is_empty() {
+                full.push_str(pending_trailing);
+                pending_trailing.clear();
+            }
+            out_nodes.push(full);
+        };
 
         for raw_node in raw_nodes {
             let Some(node) = parse_detailed_filter_node(raw_node) else {
                 if !raw_node.trim().is_empty() {
-                    out_nodes.push(raw_node.trim().to_string());
+                    push_formatted(
+                        &mut out_nodes,
+                        &mut pending_leading,
+                        &mut pending_trailing,
+                        raw_node.trim().to_string(),
+                    );
                 }
                 continue;
             };
@@ -2406,28 +2988,37 @@ fn translate_filtergraph_qsv_to_vaapi(graph: &str) -> Result<String, String> {
 
                     if let Some(fps) = fps_val {
                         if scale_args.is_empty() {
-                            out_nodes.push(format_filter_node(
-                                node.leading_pads,
-                                "fps",
-                                node.instance,
-                                Some(&fps),
-                                node.trailing_pads,
-                            ));
+                            push_formatted(
+                                &mut out_nodes,
+                                &mut pending_leading,
+                                &mut pending_trailing,
+                                format_filter_node(
+                                    node.leading_pads,
+                                    "fps",
+                                    node.instance,
+                                    Some(&fps),
+                                    node.trailing_pads,
+                                ),
+                            );
                         } else {
-                            out_nodes.push(format_filter_node(
-                                node.leading_pads,
-                                "scale_vaapi",
-                                node.instance,
-                                Some(&scale_args.join(":")),
-                                "",
-                            ));
-                            out_nodes.push(format_filter_node(
-                                "",
-                                "fps",
-                                None,
-                                Some(&fps),
-                                node.trailing_pads,
-                            ));
+                            push_formatted(
+                                &mut out_nodes,
+                                &mut pending_leading,
+                                &mut pending_trailing,
+                                format_filter_node(
+                                    node.leading_pads,
+                                    "scale_vaapi",
+                                    node.instance,
+                                    Some(&scale_args.join(":")),
+                                    "",
+                                ),
+                            );
+                            push_formatted(
+                                &mut out_nodes,
+                                &mut pending_leading,
+                                &mut pending_trailing,
+                                format_filter_node("", "fps", None, Some(&fps), node.trailing_pads),
+                            );
                         }
                     } else {
                         let joined = scale_args.join(":");
@@ -2436,13 +3027,18 @@ fn translate_filtergraph_qsv_to_vaapi(graph: &str) -> Result<String, String> {
                         } else {
                             Some(joined.as_str())
                         };
-                        out_nodes.push(format_filter_node(
-                            node.leading_pads,
-                            "scale_vaapi",
-                            node.instance,
-                            args_ref,
-                            node.trailing_pads,
-                        ));
+                        push_formatted(
+                            &mut out_nodes,
+                            &mut pending_leading,
+                            &mut pending_trailing,
+                            format_filter_node(
+                                node.leading_pads,
+                                "scale_vaapi",
+                                node.instance,
+                                args_ref,
+                                node.trailing_pads,
+                            ),
+                        );
                     }
                 }
                 "scale_qsv" => {
@@ -2493,68 +3089,119 @@ fn translate_filtergraph_qsv_to_vaapi(graph: &str) -> Result<String, String> {
                     } else {
                         Some(joined.as_str())
                     };
-                    out_nodes.push(format_filter_node(
-                        node.leading_pads,
-                        "scale_vaapi",
-                        node.instance,
-                        args_ref,
-                        node.trailing_pads,
-                    ));
+                    push_formatted(
+                        &mut out_nodes,
+                        &mut pending_leading,
+                        &mut pending_trailing,
+                        format_filter_node(
+                            node.leading_pads,
+                            "scale_vaapi",
+                            node.instance,
+                            args_ref,
+                            node.trailing_pads,
+                        ),
+                    );
                 }
                 "overlay_qsv" => {
                     let translated = translate_overlay_qsv_to_vaapi_args(node.args)?;
-                    out_nodes.push(format_filter_node(
-                        node.leading_pads,
-                        "overlay_vaapi",
-                        node.instance,
-                        translated.as_deref(),
-                        node.trailing_pads,
-                    ));
+                    push_formatted(
+                        &mut out_nodes,
+                        &mut pending_leading,
+                        &mut pending_trailing,
+                        format_filter_node(
+                            node.leading_pads,
+                            "overlay_vaapi",
+                            node.instance,
+                            translated.as_deref(),
+                            node.trailing_pads,
+                        ),
+                    );
                 }
                 "deinterlace_qsv" => {
                     let translated = translate_deinterlace_qsv_to_vaapi_args(node.args)?;
-                    out_nodes.push(format_filter_node(
-                        node.leading_pads,
-                        "deinterlace_vaapi",
-                        node.instance,
-                        translated.as_deref(),
-                        node.trailing_pads,
-                    ));
+                    push_formatted(
+                        &mut out_nodes,
+                        &mut pending_leading,
+                        &mut pending_trailing,
+                        format_filter_node(
+                            node.leading_pads,
+                            "deinterlace_vaapi",
+                            node.instance,
+                            translated.as_deref(),
+                            node.trailing_pads,
+                        ),
+                    );
                 }
                 "hwmap" | "hwupload" => {
                     if let Some(a) = node.args {
+                        // Forward `hwmap=derive_device=qsv[:mode=read+write]` (without `reverse=1`)
+                        // maps already-VAAPI surfaces onto QSV (used by Silo's VAAPI->QSV pipeline).
+                        // When adapting to VA-API, drop that redundant node while preserving pads.
+                        if lower == "hwmap" && is_forward_hwmap_derive_qsv(a) {
+                            if !node.leading_pads.is_empty() {
+                                pending_leading.push_str(node.leading_pads);
+                            }
+                            if !node.trailing_pads.is_empty() {
+                                if let Some(last) = out_nodes.last_mut() {
+                                    last.push_str(node.trailing_pads);
+                                } else {
+                                    pending_trailing.push_str(node.trailing_pads);
+                                }
+                            }
+                            continue;
+                        }
                         if let Some(rewritten) =
                             rewrite_hwmap_derive_device(a, "qsv", "vaapi", false)?
                         {
-                            out_nodes.push(format_filter_node(
-                                node.leading_pads,
-                                node.name,
-                                node.instance,
-                                Some(&rewritten),
-                                node.trailing_pads,
-                            ));
-                            continue;
-                        }
-                    }
-                    out_nodes.push(node.raw.to_string());
-                }
-                "format" => {
-                    if let Some(a) = node.args {
-                        match rewrite_format_filter_args(a, FormatRewriteMode::QsvToVaapi) {
-                            FormatRewriteOutcome::Rewritten(rewritten) => {
-                                out_nodes.push(format_filter_node(
+                            push_formatted(
+                                &mut out_nodes,
+                                &mut pending_leading,
+                                &mut pending_trailing,
+                                format_filter_node(
                                     node.leading_pads,
                                     node.name,
                                     node.instance,
                                     Some(&rewritten),
                                     node.trailing_pads,
-                                ));
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                    push_formatted(
+                        &mut out_nodes,
+                        &mut pending_leading,
+                        &mut pending_trailing,
+                        node.raw.to_string(),
+                    );
+                }
+                "format" => {
+                    if let Some(a) = node.args {
+                        match rewrite_format_filter_args(a, FormatRewriteMode::QsvToVaapi) {
+                            FormatRewriteOutcome::Rewritten(rewritten) => {
+                                push_formatted(
+                                    &mut out_nodes,
+                                    &mut pending_leading,
+                                    &mut pending_trailing,
+                                    format_filter_node(
+                                        node.leading_pads,
+                                        node.name,
+                                        node.instance,
+                                        Some(&rewritten),
+                                        node.trailing_pads,
+                                    ),
+                                );
                                 continue;
                             }
                             FormatRewriteOutcome::Unchanged | FormatRewriteOutcome::DropNode => {}
                         }
                     }
-                    out_nodes.push(node.raw.to_string());
+                    push_formatted(
+                        &mut out_nodes,
+                        &mut pending_leading,
+                        &mut pending_trailing,
+                        node.raw.to_string(),
+                    );
                 }
                 other if other.ends_with("_qsv") => {
                     return Err(format!(
@@ -2562,7 +3209,26 @@ fn translate_filtergraph_qsv_to_vaapi(graph: &str) -> Result<String, String> {
                         node.name
                     ));
                 }
-                _ => out_nodes.push(node.raw.to_string()),
+                _ => push_formatted(
+                    &mut out_nodes,
+                    &mut pending_leading,
+                    &mut pending_trailing,
+                    node.raw.to_string(),
+                ),
+            }
+        }
+
+        if !pending_leading.is_empty() || !pending_trailing.is_empty() {
+            if let Some(last) = out_nodes.last_mut() {
+                if !pending_leading.is_empty() {
+                    let prefix = std::mem::take(&mut pending_leading);
+                    *last = format!("{prefix}{last}");
+                }
+                if !pending_trailing.is_empty() {
+                    last.push_str(&pending_trailing);
+                }
+            } else {
+                out_nodes.push(format!("{pending_leading}null{pending_trailing}"));
             }
         }
 
@@ -2976,6 +3642,8 @@ fn translate_filtergraph_hw_to_cpu(graph: &str) -> Result<String, String> {
 fn is_qsv_only_flag_to_strip(flag: &str) -> bool {
     flag == "-preset"
         || flag.starts_with("-preset:")
+        || flag == "-forced_idr"
+        || flag.starts_with("-forced_idr:")
         || matches!(
             flag,
             "-look_ahead"
@@ -2997,6 +3665,10 @@ fn is_cpu_stripped_hw_flag(flag: &str) -> bool {
         || flag.starts_with("-hwaccel_")
         || flag.starts_with("-global_quality:")
         || flag.starts_with("-qp:")
+        || flag.starts_with("-rc:")
+        || flag.starts_with("-cq:")
+        || flag.starts_with("-rc-lookahead:")
+        || flag.starts_with("-forced_idr:")
         || matches!(
             flag,
             "-init_hw_device"
@@ -3018,6 +3690,8 @@ fn is_cpu_stripped_hw_flag(flag: &str) -> bool {
                 | "-adaptive_i"
                 | "-adaptive_b"
                 | "-rc"
+                | "-rc-lookahead"
+                | "-forced_idr"
                 | "-spatial-aq"
                 | "-temporal-aq"
                 | "-b_ref_mode"
@@ -7770,5 +8444,590 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn silo_synthetic_probes_and_caps_checks_detected_as_probes() {
+        // 1. Silo gpudetect / encoder_warmup / vaapi_rate_control lavfi -> -f null -
+        let qsv_warmup = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128,driver=iHD,kernel_driver=i915,vendor_id=0x8086",
+            "-init_hw_device",
+            "qsv=qs@va",
+            "-filter_hw_device",
+            "va",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=1",
+            "-vf",
+            "format=nv12,hwupload,hwmap=derive_device=qsv,format=qsv",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "h264_qsv",
+            "-f",
+            "null",
+            "-",
+        ];
+        assert!(is_probe(&qsv_warmup));
+
+        // 2. Silo overlay_cuda smoke probe (two lavfi color sources -> -f null -)
+        let overlay_cuda_smoke = [
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-init_hw_device",
+            "cuda=cu:0",
+            "-filter_hw_device",
+            "cu",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x64:d=0.04",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red@0.5:s=32x32:d=0.04",
+            "-filter_complex",
+            "[0:v]format=nv12,hwupload[m];[1:v]format=yuva420p,hwupload[s];[m][s]overlay_cuda[out]",
+            "-map",
+            "[out]",
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ];
+        assert!(is_probe(&overlay_cuda_smoke));
+
+        // 3. Silo transformations_v3 surround MP4 smoke (lavfi anullsrc -> pipe:1)
+        let surround_smoke = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=5.1",
+            "-frames:a",
+            "1",
+            "-c:a",
+            "eac3",
+            "-b:a",
+            "384k",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+empty_moov+delay_moov+default_base_moof",
+            "pipe:1",
+        ];
+        assert!(is_probe(&surround_smoke));
+
+        // 4. Silo tonemap/probe_smoke.go (hevc fixture -> -f null -)
+        let tonemap_smoke = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128",
+            "-init_hw_device",
+            "opencl=ocl@va",
+            "-filter_hw_device",
+            "va",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-f",
+            "hevc",
+            "-i",
+            "/var/cache/silo/af-tmp/silo-tonemap-probe-987654.hevc",
+            "-vf",
+            "hwmap=derive_device=opencl,tonemap_opencl=format=nv12,hwmap=derive_device=vaapi:reverse=1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "h264_vaapi",
+            "-f",
+            "null",
+            "-",
+        ];
+        assert!(is_probe(&tonemap_smoke));
+
+        // 5. Silo mediasample/caps.go checkConcatSamples (-f concat ... -i pipe:0 -f null -)
+        let concat_caps = [
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-auto_convert",
+            "0",
+            "-i",
+            "pipe:0",
+            "-f",
+            "null",
+            "-",
+        ];
+        assert!(is_probe(&concat_caps));
+
+        // 6. Silo mediasample/probe.go zero-duration header probe (-t 0 -f null -)
+        let header_probe = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-map",
+            "0:V:0",
+            "-c",
+            "copy",
+            "-t",
+            "0",
+            "-f",
+            "null",
+            "-",
+        ];
+        assert!(is_probe(&header_probe));
+
+        // 7. Non-probes: real Silo HLS VOD transcode and real concat blackframe analysis.
+        let real_silo_hls = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128",
+            "-filter_hw_device",
+            "va",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "h264_vaapi",
+            "-qp",
+            "23",
+            "-f",
+            "hls",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_segment_options",
+            "movflags=+frag_discont",
+            "-hls_segment_filename",
+            "/var/cache/silo/transcode/sess1/seg_%05d.m4s",
+            "/var/cache/silo/transcode/sess1/stream.m3u8",
+        ];
+        assert!(!is_probe(&real_silo_hls));
+
+        let real_blackframe = [
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "info",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "blackframe,signalstats,metadata=print",
+            "-f",
+            "null",
+            "-",
+        ];
+        assert!(!is_probe(&real_blackframe));
+    }
+
+    #[test]
+    fn silo_qsv_to_vaapi_strips_intel_spec_forced_idr_and_forward_hwmap() {
+        let silo_qsv_args = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128,driver=iHD,kernel_driver=i915,vendor_id=0x8086",
+            "-init_hw_device",
+            "qsv=qs@va",
+            "-filter_hw_device",
+            "va",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-noautorotate",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "h264_qsv",
+            "-preset",
+            "veryfast",
+            "-async_depth",
+            "1",
+            "-bf",
+            "0",
+            "-look_ahead",
+            "0",
+            "-global_quality",
+            "23",
+            "-vf",
+            "scale_vaapi=w=-2:h=720:format=nv12,hwmap=derive_device=qsv:mode=read+write,format=qsv",
+            "-sc_threshold",
+            "0",
+            "-forced_idr",
+            "1",
+            "-f",
+            "hls",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_segment_options",
+            "movflags=+frag_discont",
+            "-hls_segment_filename",
+            "/var/cache/silo/transcode/sess1/seg_%05d.m4s",
+            "/var/cache/silo/transcode/sess1/stream.m3u8",
+        ];
+
+        let cap = required_capability(&silo_qsv_args);
+        assert_eq!(cap.hwaccel, Some(HwAccel::Qsv));
+        assert_eq!(cap.encoder.as_deref(), Some("h264_qsv"));
+        assert!(cap.required_hwaccels.contains(&HwAccel::Qsv));
+        assert!(cap.required_hwaccels.contains(&HwAccel::Vaapi));
+
+        let adapted = adapt_args_for_backend(
+            &silo_qsv_args,
+            AdaptedTargetBackend::Vaapi,
+            Some("/dev/dri/renderD129"),
+        )
+        .expect("Silo QSV -> VAAPI adaptation must succeed");
+
+        assert!(adapted.contains(&"vaapi=va:/dev/dri/renderD129".to_string()));
+        assert!(!adapted.iter().any(|a| a.contains("driver=iHD")));
+        assert!(!adapted.iter().any(|a| a.contains("kernel_driver=")));
+        assert!(!adapted.iter().any(|a| a.contains("vendor_id=")));
+        assert!(!adapted.iter().any(|a| a.contains("qsv=qs@va")));
+        assert!(!adapted.contains(&"-forced_idr".to_string()));
+        assert!(!adapted.contains(&"-preset".to_string()));
+        assert!(!adapted.contains(&"-async_depth".to_string()));
+        assert!(!adapted.contains(&"-look_ahead".to_string()));
+        assert!(adapted.contains(&"h264_vaapi".to_string()));
+        assert!(adapted.contains(&"-qp".to_string()));
+        assert!(!adapted.contains(&"-global_quality".to_string()));
+
+        let vf_idx = adapted.iter().position(|a| a == "-vf").expect("-vf");
+        assert_eq!(
+            adapted[vf_idx + 1],
+            "scale_vaapi=w=-2:h=720:format=nv12,format=vaapi"
+        );
+
+        // Pad preservation when dropping forward hwmap=derive_device=qsv in filter_complex.
+        let padded = translate_filtergraph_qsv_to_vaapi(
+            "[0:v]scale_vaapi=format=nv12,hwmap=derive_device=qsv[vout]",
+        )
+        .unwrap();
+        assert_eq!(padded, "[0:v]scale_vaapi=format=nv12[vout]");
+
+        // Reverse hwmap=derive_device=qsv:reverse=1 (e.g. OpenCL -> QSV) must still rewrite, not drop.
+        let reversed = translate_filtergraph_qsv_to_vaapi(
+            "hwmap=derive_device=opencl,tonemap_opencl=format=nv12,hwmap=derive_device=qsv:reverse=1,format=qsv",
+        )
+        .unwrap();
+        assert_eq!(
+            reversed,
+            "hwmap=derive_device=opencl,tonemap_opencl=format=nv12,hwmap=derive_device=vaapi:reverse=1,format=vaapi"
+        );
+    }
+
+    #[test]
+    fn silo_nvenc_to_cpu_strips_rc_cq_and_rc_lookahead() {
+        let silo_nvenc_args = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-hwaccel",
+            "cuda",
+            "-hwaccel_output_format",
+            "cuda",
+            "-noautorotate",
+            "-hwaccel_device",
+            "0",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "hevc_nvenc",
+            "-rc:v",
+            "vbr",
+            "-preset",
+            "p2",
+            "-rc-lookahead",
+            "0",
+            "-cq:v",
+            "28",
+            "-b:v",
+            "0",
+            "-vf",
+            "scale_cuda=w=-2:h=720:format=nv12",
+            "-f",
+            "hls",
+            "/var/cache/silo/transcode/sess1/stream.m3u8",
+        ];
+
+        let adapted = adapt_args_for_backend(&silo_nvenc_args, AdaptedTargetBackend::Cpu, None)
+            .expect("Silo NVENC -> CPU adaptation must succeed");
+
+        assert!(adapted.contains(&"libx265".to_string()));
+        assert!(!adapted.contains(&"-rc:v".to_string()));
+        assert!(!adapted.contains(&"vbr".to_string()));
+        assert!(!adapted.contains(&"-cq:v".to_string()));
+        assert!(!adapted.contains(&"28".to_string()));
+        assert!(!adapted.contains(&"-rc-lookahead".to_string()));
+        let preset_idx = adapted
+            .iter()
+            .position(|a| a == "-preset")
+            .expect("-preset");
+        assert_eq!(adapted[preset_idx + 1], "veryfast");
+        let vf_idx = adapted.iter().position(|a| a == "-vf").expect("-vf");
+        assert_eq!(adapted[vf_idx + 1], "scale=w=-2:h=720,format=yuv420p");
+    }
+
+    #[test]
+    fn silo_dispatcher_force_local_classification_and_output_roots() {
+        let exported = ["/var/cache/jellyfin", "/var/cache/silo"];
+
+        // 1. Silo PrepareFile writes outside exported roots -> force local.
+        let prepare_file = [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "libx264",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            "-y",
+            "/var/lib/silo/downloads/dl-123.part",
+        ];
+        assert_eq!(
+            extract_output_paths(&prepare_file),
+            vec!["/var/lib/silo/downloads/dl-123.part".to_string()]
+        );
+        assert_eq!(
+            first_output_path_outside_roots(&prepare_file, "/var/lib/silo", &exported).as_deref(),
+            Some("/var/lib/silo/downloads/dl-123.part")
+        );
+        assert!(
+            dispatcher_force_local_reason(&prepare_file, "/var/lib/silo", &exported)
+                .is_some_and(|r| r.contains("/var/lib/silo/downloads/dl-123.part"))
+        );
+
+        // 2. Silo progressive HTTP remux (-c:v copy -c:a aac -> pipe:1) -> force local.
+        let http_remux = [
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-map_metadata",
+            "-1",
+            "-map",
+            "0:V:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-aac_coder",
+            "fast",
+            "-f",
+            "mp4",
+            "-movflags",
+            "delay_moov+default_base_moof",
+            "-frag_duration",
+            "500000",
+            "pipe:1",
+        ];
+        assert!(is_local_only_pipe_or_copy_job(&http_remux));
+        assert!(dispatcher_force_local_reason(&http_remux, "/var/lib/silo", &exported).is_some());
+
+        // 3. Silo streaming subtitle extraction (webvtt -> pipe:1) -> force local.
+        let subtitle_stream = [
+            "-y",
+            "-ss",
+            "12.5",
+            "-seek_timestamp",
+            "1",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-map",
+            "0:s:0",
+            "-c:s",
+            "webvtt",
+            "-flush_packets",
+            "1",
+            "-f",
+            "webvtt",
+            "pipe:1",
+        ];
+        assert!(is_local_only_pipe_or_copy_job(&subtitle_stream));
+        assert!(
+            dispatcher_force_local_reason(&subtitle_stream, "/var/lib/silo", &exported).is_some()
+        );
+
+        // 4. Silo DV RPU probe (-c:v copy ... -f null -) -> force local.
+        let dovi_rpu_probe = [
+            "-i",
+            "/srv/media/dv.mkv",
+            "-t",
+            "5",
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-bsf:v",
+            "dovi_rpu=strip=1,filter_units=remove_types=62",
+            "-f",
+            "null",
+            "-",
+        ];
+        assert!(is_local_only_pipe_or_copy_job(&dovi_rpu_probe));
+        assert!(
+            dispatcher_force_local_reason(&dovi_rpu_probe, "/var/lib/silo", &exported).is_some()
+        );
+
+        // 5. Silo HLS fMP4 VOD transcode writing inside /var/cache/silo/transcode -> offload OK!
+        let silo_hls = [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-hwaccel",
+            "vaapi",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-c:v",
+            "h264_vaapi",
+            "-f",
+            "hls",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_segment_options",
+            "movflags=+frag_discont",
+            "-hls_segment_filename",
+            "/var/cache/silo/transcode/s1/seg_%05d.m4s",
+            "/var/cache/silo/transcode/s1/stream.m3u8",
+        ];
+        assert!(!is_local_only_pipe_or_copy_job(&silo_hls));
+        assert_eq!(
+            dispatcher_force_local_reason(&silo_hls, "/var/cache/silo/transcode/s1", &exported),
+            None
+        );
+
+        // 6. Silo trickplay sprite sheets (-vf ... -f rawvideo pipe:1) -> offload OK!
+        let trickplay = [
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "repeat+info",
+            "-skip_frame:v",
+            "nokey",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-auto_convert",
+            "0",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:V:0",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            "scale=320:-2",
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ];
+        assert!(!is_probe(&trickplay));
+        assert!(!is_local_only_pipe_or_copy_job(&trickplay));
+        assert_eq!(
+            dispatcher_force_local_reason(&trickplay, "/var/lib/silo", &exported),
+            None
+        );
+
+        // 7. Silo Whisper ASR chunking writing to /var/cache/silo/af-tmp -> offload OK!
+        let asr_chunks = [
+            "-i",
+            "/srv/media/movie.mkv",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-map",
+            "0:a:0",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "segment",
+            "-segment_time",
+            "600",
+            "-segment_list",
+            "/var/cache/silo/af-tmp/silo-asr-1/segments.csv",
+            "-segment_list_type",
+            "csv",
+            "-y",
+            "/var/cache/silo/af-tmp/silo-asr-1/chunk%05d.wav",
+        ];
+        assert!(!is_probe(&asr_chunks));
+        assert!(!is_local_only_pipe_or_copy_job(&asr_chunks));
+        assert_eq!(
+            dispatcher_force_local_reason(&asr_chunks, "/var/lib/silo", &exported),
+            None
+        );
+
+        // 8. Network URL smuggled via -dump_attachment:N must be blocked by SSRF check.
+        let dump_attachment_ssrf = [
+            "-y",
+            "-dump_attachment:0",
+            "http://169.254.169.254/latest/meta-data/",
+            "-i",
+            "/srv/media/movie.mkv",
+            "-f",
+            "null",
+            "-",
+        ];
+        assert!(has_network_input(&dump_attachment_ssrf));
+        assert!(validate_worker_args(&dump_attachment_ssrf).is_err());
     }
 }

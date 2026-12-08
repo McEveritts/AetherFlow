@@ -7,6 +7,10 @@
 
 use crate::config::ReleaseConfig;
 use crate::error::{ReleaseError, ReleaseResult};
+use af_models::transcode_apps::{
+    descriptors as transcode_app_descriptors, ShimWiring, TranscodeAppDescriptor, TranscodeAppId,
+    TRANSCODE_ACCESS_GROUP, TRANSCODE_WORKER_FALLBACK_USER,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
@@ -42,22 +46,20 @@ const TRANSCODE_SHIM_RELATIVE_PATH: &str = "usr/lib/aetherflow/transcode/ffmpeg"
 const TRANSCODE_ENV_DIR_RELATIVE: &str = "etc/aetherflow-transcode";
 const TRANSCODE_ENV_FILE_RELATIVE: &str = "etc/aetherflow-transcode/transcode.env";
 const LEGACY_TRANSCODE_ENV_FILE_RELATIVE: &str = "etc/aetherflow/transcode.env";
+const DISPATCHER_RUNTIME_DIR_RELATIVE: &str = "run/aetherflow-transcode";
 const PEER_MANAGED_HEADER: &str = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY";
 const DEFAULT_TRANSCODE_ENV_LOGICAL: &str = "/etc/aetherflow-transcode/transcode.env";
 const DEFAULT_TRANSCODE_SHIM_LOGICAL: &str = "/usr/lib/aetherflow/transcode/ffmpeg";
-const DEFAULT_JELLYFIN_TMP_LOGICAL: &str = "/var/cache/jellyfin/af-tmp";
-const DEFAULT_JELLYFIN_CACHE_DIR: &str = "/var/cache/jellyfin";
 const DEFAULT_DISPATCHER_RUNTIME_DIR: &str = "/run/aetherflow-transcode";
 const DEFAULT_WORKER_RUNTIME_DIR: &str = "/run/aetherflow-transcode-worker";
 const DEFAULT_MESA_SHADER_CACHE_DIR: &str = "/var/cache/aetherflow-transcode-worker/mesa-cache";
 const DEFAULT_MESA_SHADER_CACHE_MAX_SIZE: &str = "512M";
 const DEFAULT_WORKER_SOCKET_PATH: &str = "/run/aetherflow-transcode-worker/worker.sock";
 const DEFAULT_WORKER_SOCKET_MODE_STR: &str = "0660";
-const JELLYFIN_SERVICE_UNIT: &str = "jellyfin.service";
 const API_SERVICE_UNIT: &str = "aetherflow-api.service";
 const RUNNER_SERVICE_UNIT: &str = "aetherflow-runner.service";
-const JELLYFIN_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
-const JELLYFIN_FFMPEG_ENV_NAME: &str = "20-aetherflow-transcode.env";
+const APP_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
+const APP_FFMPEG_ENV_NAME: &str = "20-aetherflow-transcode.env";
 const API_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
 const RUNNER_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
 const MAX_TRANSCODE_MANAGED_FILE_BYTES: usize = 256 * 1024;
@@ -127,8 +129,8 @@ fn escape_systemd_specifiers(value: &str) -> String {
 
 fn render_default_transcode_env_file() -> &'static str {
     "# AetherFlow distributed transcoding configuration (secret-free).\n\
-     # Loaded by af-transcode-worker.service, jellyfin.service, aetherflow-api.service,\n\
-     # and aetherflow-runner.service. Never place API keys, tokens, or secrets in this file.\n\
+     # Loaded by af-transcode-worker.service, enabled client apps (jellyfin.service, af-silo.service),\n\
+     # aetherflow-api.service, and aetherflow-runner.service. Never place API keys, tokens, or secrets in this file.\n\
      #\n\
      # Override the real ffmpeg binary executed by the shim and worker:\n\
      # AF_TRANSCODE_REAL_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg\n\
@@ -177,7 +179,7 @@ fn render_api_transcode_dropin(transcode_env_path: &str) -> String {
         "{PEER_MANAGED_HEADER}\n\
          [Service]\n\
          EnvironmentFile=-{escaped_env}\n\
-         SupplementaryGroups=jellyfin\n\
+         SupplementaryGroups={TRANSCODE_ACCESS_GROUP}\n\
          ReadWritePaths=-{DEFAULT_DISPATCHER_RUNTIME_DIR} -{DEFAULT_WORKER_RUNTIME_DIR}\n"
     )
 }
@@ -191,30 +193,102 @@ fn render_runner_transcode_dropin(transcode_env_path: &str) -> String {
     )
 }
 
-fn render_jellyfin_transcode_dropin(transcode_env_path: &str, ffmpeg_env_path: &str) -> String {
+fn render_app_transcode_dropin(
+    desc: &TranscodeAppDescriptor,
+    transcode_env_path: &str,
+    ffmpeg_env_path: &str,
+) -> String {
     let escaped_env = escape_systemd_specifiers(transcode_env_path);
     let escaped_ffmpeg_env = escape_systemd_specifiers(ffmpeg_env_path);
-    format!(
-        "{PEER_MANAGED_HEADER}\n\
-         [Service]\n\
-         EnvironmentFile=-{escaped_env}\n\
-         EnvironmentFile=-{escaped_ffmpeg_env}\n\
-         Environment=JELLYFIN_FFMPEG={DEFAULT_TRANSCODE_SHIM_LOGICAL}\n\
-         Environment=TMPDIR={DEFAULT_JELLYFIN_TMP_LOGICAL}\n"
-    )
+    match desc.shim_wiring {
+        ShimWiring::JellyfinFfmpegOpt => format!(
+            "{PEER_MANAGED_HEADER}\n\
+             [Service]\n\
+             SupplementaryGroups={TRANSCODE_ACCESS_GROUP}\n\
+             EnvironmentFile=-{escaped_env}\n\
+             EnvironmentFile=-{escaped_ffmpeg_env}\n\
+             Environment={}={DEFAULT_TRANSCODE_SHIM_LOGICAL}\n\
+             Environment=TMPDIR={}\n",
+            desc.ffmpeg_env_var, desc.default_tmp_dir
+        ),
+        ShimWiring::SiloFfmpegPathEnv => format!(
+            "{PEER_MANAGED_HEADER}\n\
+             [Service]\n\
+             SupplementaryGroups={TRANSCODE_ACCESS_GROUP}\n\
+             ReadWritePaths=-{DEFAULT_DISPATCHER_RUNTIME_DIR} -{}\n\
+             EnvironmentFile=-{escaped_env}\n\
+             EnvironmentFile=-{escaped_ffmpeg_env}\n",
+            desc.default_tmp_dir
+        ),
+    }
 }
 
-fn render_jellyfin_ffmpeg_env_file(shim_path: &str) -> String {
-    format!(
-        "{PEER_MANAGED_HEADER}\n\
-         # Replaces the stock --ffmpeg option from /etc/default/jellyfin with the AetherFlow shim.\n\
-         JELLYFIN_FFMPEG_OPT=--ffmpeg={shim_path}\n"
-    )
+fn render_app_ffmpeg_env_file(desc: &TranscodeAppDescriptor, shim_path: &str) -> String {
+    match desc.shim_wiring {
+        ShimWiring::JellyfinFfmpegOpt => format!(
+            "{PEER_MANAGED_HEADER}\n\
+             # Replaces the stock --ffmpeg option from /etc/default/jellyfin with the AetherFlow shim.\n\
+             JELLYFIN_FFMPEG_OPT=--ffmpeg={shim_path}\n"
+        ),
+        ShimWiring::SiloFfmpegPathEnv => format!(
+            "{PEER_MANAGED_HEADER}\n\
+             # Overrides {} from {} and routes Silo temp files to shared storage.\n\
+             {}={shim_path}\n\
+             TMPDIR={}\n",
+            desc.ffmpeg_env_var,
+            desc.app_env_file.unwrap_or("/etc/silo/silo.env"),
+            desc.ffmpeg_env_var,
+            desc.default_tmp_dir
+        ),
+    }
 }
 
-fn render_worker_service_unit(bin_str: &str, transcode_env_path: &str) -> String {
+fn parse_worker_user(unit_bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(unit_bytes).ok()?;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(u) = trimmed.strip_prefix("User=").map(str::trim) {
+            if matches!(u, "jellyfin" | TRANSCODE_WORKER_FALLBACK_USER) {
+                return Some(u.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_worker_user(config: &ReleaseConfig, prev_unit: &[u8]) -> String {
+    if let Some(user) = parse_worker_user(prev_unit) {
+        return user;
+    }
+    #[cfg(unix)]
+    if config.isolated_root.is_none() {
+        if crate::fs_security::lookup_user_ugid("jellyfin").is_some() {
+            return "jellyfin".to_string();
+        }
+        return TRANSCODE_WORKER_FALLBACK_USER.to_string();
+    }
+    #[cfg(not(unix))]
+    let _ = config;
+    "jellyfin".to_string()
+}
+
+fn render_worker_service_unit(
+    bin_str: &str,
+    transcode_env_path: &str,
+    worker_user: &str,
+) -> String {
     let escaped_bin = escape_systemd_specifiers(bin_str);
     let escaped_env = escape_systemd_specifiers(transcode_env_path);
+    let supplementary_groups = if worker_user == "jellyfin" {
+        format!("render video {TRANSCODE_ACCESS_GROUP} jellyfin")
+    } else {
+        format!("render video {TRANSCODE_ACCESS_GROUP}")
+    };
+    let mut rw_paths = vec![format!("-{DEFAULT_WORKER_RUNTIME_DIR}")];
+    for desc in transcode_app_descriptors() {
+        rw_paths.push(format!("-{}", desc.cache_root));
+    }
+    let rw_paths_line = rw_paths.join(" ");
     format!(
         "{PEER_MANAGED_HEADER}\n\
          [Unit]\n\
@@ -224,9 +298,9 @@ fn render_worker_service_unit(bin_str: &str, transcode_env_path: &str) -> String
          \n\
          [Service]\n\
          Type=simple\n\
-         User=jellyfin\n\
-         Group=jellyfin\n\
-         SupplementaryGroups=render video\n\
+         User={worker_user}\n\
+         Group={TRANSCODE_ACCESS_GROUP}\n\
+         SupplementaryGroups={supplementary_groups}\n\
          RuntimeDirectory=aetherflow-transcode-worker\n\
          RuntimeDirectoryMode=0750\n\
          CacheDirectory=aetherflow-transcode-worker\n\
@@ -256,7 +330,7 @@ fn render_worker_service_unit(bin_str: &str, transcode_env_path: &str) -> String
          DeviceAllow=/dev/nvidia-modeset rw\n\
          DeviceAllow=/dev/nvidia-uvm rw\n\
          DeviceAllow=/dev/nvidia-uvm-tools rw\n\
-         ReadWritePaths=-{DEFAULT_WORKER_RUNTIME_DIR} -{DEFAULT_JELLYFIN_CACHE_DIR}\n\
+         ReadWritePaths={rw_paths_line}\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"
@@ -440,13 +514,52 @@ pub fn ensure_transcode_shim_dirs_traversable(config: &ReleaseConfig) -> Release
     Ok(changed_parent || changed_dir)
 }
 
+#[cfg(unix)]
+fn ensure_transcode_access_group_exists(config: &ReleaseConfig) -> ReleaseResult<()> {
+    if config.isolated_root.is_some() || unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    if crate::fs_security::lookup_group_gid(TRANSCODE_ACCESS_GROUP).is_some() {
+        return Ok(());
+    }
+    match Command::new("groupadd")
+        .args(["--system", TRANSCODE_ACCESS_GROUP])
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            // Re-check in case of concurrent creation.
+            if crate::fs_security::lookup_group_gid(TRANSCODE_ACCESS_GROUP).is_some() {
+                return Ok(());
+            }
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(ReleaseError::Systemd {
+                action: format!("groupadd --system {TRANSCODE_ACCESS_GROUP}"),
+                reason: format!("exit {}: {}", out.status, detail),
+            })
+        }
+        Err(err) => Err(ReleaseError::io(
+            format!("creating system group {TRANSCODE_ACCESS_GROUP}"),
+            err,
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_transcode_access_group_exists(_config: &ReleaseConfig) -> ReleaseResult<()> {
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TranscodeReconcileReport {
     pub shim_dirs_changed: bool,
     pub transcode_env_migrated: bool,
     pub transcode_env_mode_fixed: bool,
+    pub dispatcher_runtime_dir_fixed: bool,
     pub jellyfin_dropin_present: bool,
     pub jellyfin_dropin_changed: bool,
+    pub enabled_apps: Vec<TranscodeAppId>,
+    pub changed_apps: Vec<TranscodeAppId>,
     pub worker_unit_changed: bool,
     pub api_dropin_changed: bool,
     pub runner_dropin_changed: bool,
@@ -457,16 +570,19 @@ impl TranscodeReconcileReport {
         self.shim_dirs_changed
             || self.transcode_env_migrated
             || self.transcode_env_mode_fixed
+            || self.dispatcher_runtime_dir_fixed
             || self.jellyfin_dropin_changed
+            || !self.changed_apps.is_empty()
             || self.worker_unit_changed
             || self.api_dropin_changed
             || self.runner_dropin_changed
     }
 }
 
-/// Reconciles already-installed peer transcode units, drop-ins, shim directory permissions, and
-/// `/etc/aetherflow-transcode/transcode.env` during self-update/rollback without enabling
-/// distributed transcoding on standalone hosts where none of those artifacts exist.
+/// Reconciles already-installed peer transcode units, per-app drop-ins (Jellyfin, Silo, ...),
+/// shim directory permissions, `/run/aetherflow-transcode`, and `/etc/aetherflow-transcode/transcode.env`
+/// during self-update/rollback without enabling distributed transcoding on standalone hosts where none
+/// of those artifacts exist.
 pub fn reconcile_peer_transcode_state(
     config: &ReleaseConfig,
 ) -> ReleaseResult<TranscodeReconcileReport> {
@@ -493,11 +609,22 @@ pub fn reconcile_peer_transcode_state(
         }
     };
 
-    let jellyfin_dropin_dir = config
-        .systemd_units_dst
-        .join(format!("{JELLYFIN_SERVICE_UNIT}.d"));
-    let jellyfin_dropin_path = jellyfin_dropin_dir.join(JELLYFIN_TRANSCODE_DROPIN_NAME);
-    let jellyfin_ffmpeg_env_path = jellyfin_dropin_dir.join(JELLYFIN_FFMPEG_ENV_NAME);
+    let mut app_conf_states: Vec<(
+        &'static TranscodeAppDescriptor,
+        PathBuf,
+        PathBuf,
+        ManagedFileState,
+    )> = Vec::new();
+    for desc in transcode_app_descriptors() {
+        let dropin_dir = config
+            .systemd_units_dst
+            .join(format!("{}.d", desc.service_unit));
+        let dropin_path = dropin_dir.join(APP_TRANSCODE_DROPIN_NAME);
+        let ffmpeg_env_path = dropin_dir.join(APP_FFMPEG_ENV_NAME);
+        let conf_state = read_managed_regular_file(&dropin_path)?;
+        app_conf_states.push((desc, dropin_path, ffmpeg_env_path, conf_state));
+    }
+
     let worker_unit_path = config.systemd_units_dst.join(TRANSCODE_WORKER_UNIT);
     let api_dropin_path = config
         .systemd_units_dst
@@ -508,18 +635,22 @@ pub fn reconcile_peer_transcode_state(
         .join(format!("{RUNNER_SERVICE_UNIT}.d"))
         .join(RUNNER_TRANSCODE_DROPIN_NAME);
 
-    let jellyfin_conf_state = read_managed_regular_file(&jellyfin_dropin_path)?;
     let worker_unit_state = read_managed_regular_file(&worker_unit_path)?;
     let api_dropin_state = read_managed_regular_file(&api_dropin_path)?;
     let runner_dropin_state = read_managed_regular_file(&runner_dropin_path)?;
 
-    let any_managed = matches!(jellyfin_conf_state, ManagedFileState::Managed(_))
+    let any_app_managed = app_conf_states
+        .iter()
+        .any(|(_, _, _, state)| matches!(state, ManagedFileState::Managed(_)));
+    let any_managed = any_app_managed
         || matches!(worker_unit_state, ManagedFileState::Managed(_))
         || matches!(api_dropin_state, ManagedFileState::Managed(_))
         || matches!(runner_dropin_state, ManagedFileState::Managed(_));
     if !shim_present && !any_managed {
         return Ok(report);
     }
+
+    ensure_transcode_access_group_exists(config)?;
 
     if shim_present {
         report.shim_dirs_changed = ensure_transcode_shim_dirs_traversable(config)?;
@@ -542,14 +673,20 @@ pub fn reconcile_peer_transcode_state(
                 });
             }
             report.transcode_env_mode_fixed =
-                crate::fs_security::ensure_file_root_jellyfin_readable_nofollow(&new_env_path)?;
+                crate::fs_security::ensure_file_root_transcode_group_readable_nofollow(
+                    &new_env_path,
+                )?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let legacy_bytes = read_regular_file_if_present_nofollow(&legacy_env_path)?;
             let contents = legacy_bytes
                 .as_deref()
                 .unwrap_or_else(|| render_default_transcode_env_file().as_bytes());
-            crate::fs_security::atomic_write_bytes_root_jellyfin(&new_env_path, contents, 0o640)?;
+            crate::fs_security::atomic_write_bytes_root_transcode_group(
+                &new_env_path,
+                contents,
+                0o640,
+            )?;
             report.transcode_env_migrated = true;
         }
         Err(err) => {
@@ -560,59 +697,81 @@ pub fn reconcile_peer_transcode_state(
         }
     }
 
-    if let ManagedFileState::Managed(prev_conf) = jellyfin_conf_state {
-        match read_managed_regular_file(&jellyfin_ffmpeg_env_path)? {
-            ManagedFileState::Unmanaged => {
-                crate::engine::append_jsonl_log(
-                    &config.log_file,
-                    "WARN",
-                    &format!(
-                        "Skipping Jellyfin transcode drop-in reconciliation because {} is unmanaged",
-                        jellyfin_ffmpeg_env_path.display()
-                    ),
-                );
-            }
-            prev_env_state @ (ManagedFileState::Absent | ManagedFileState::Managed(_)) => {
-                let prev_env = match prev_env_state {
-                    ManagedFileState::Managed(bytes) => Some(bytes),
-                    ManagedFileState::Absent => None,
-                    ManagedFileState::Unmanaged => unreachable!(),
-                };
-                report.jellyfin_dropin_present = true;
+    let dispatcher_runtime_dir = resolve_root_relative(config, DISPATCHER_RUNTIME_DIR_RELATIVE);
+    report.dispatcher_runtime_dir_fixed =
+        crate::fs_security::ensure_dispatcher_runtime_dir_ownership_nofollow(
+            &dispatcher_runtime_dir,
+        )?;
 
-                let shim_logical = logical_path_for(config, &shim_path);
-                let ffmpeg_env_logical = logical_path_for(config, &jellyfin_ffmpeg_env_path);
-                let rendered_env = render_jellyfin_ffmpeg_env_file(&shim_logical);
-                let rendered_conf = render_jellyfin_transcode_dropin(
-                    DEFAULT_TRANSCODE_ENV_LOGICAL,
-                    &ffmpeg_env_logical,
-                );
+    for (desc, dropin_path, ffmpeg_env_path, conf_state) in app_conf_states {
+        if let ManagedFileState::Managed(prev_conf) = conf_state {
+            match read_managed_regular_file(&ffmpeg_env_path)? {
+                ManagedFileState::Unmanaged => {
+                    crate::engine::append_jsonl_log(
+                        &config.log_file,
+                        "WARN",
+                        &format!(
+                            "Skipping {} transcode drop-in reconciliation because {} is unmanaged",
+                            desc.display_name,
+                            ffmpeg_env_path.display()
+                        ),
+                    );
+                }
+                prev_env_state @ (ManagedFileState::Absent | ManagedFileState::Managed(_)) => {
+                    let prev_env = match prev_env_state {
+                        ManagedFileState::Managed(bytes) => Some(bytes),
+                        ManagedFileState::Absent => None,
+                        ManagedFileState::Unmanaged => unreachable!(),
+                    };
+                    report.enabled_apps.push(desc.id);
+                    if desc.id == TranscodeAppId::Jellyfin {
+                        report.jellyfin_dropin_present = true;
+                    }
 
-                let env_changed = prev_env.as_deref() != Some(rendered_env.as_bytes());
-                if env_changed {
-                    crate::fs_security::atomic_write_bytes_root_owned(
-                        &jellyfin_ffmpeg_env_path,
-                        rendered_env.as_bytes(),
-                        0o644,
-                    )?;
+                    let shim_logical = logical_path_for(config, &shim_path);
+                    let ffmpeg_env_logical = logical_path_for(config, &ffmpeg_env_path);
+                    let rendered_env = render_app_ffmpeg_env_file(desc, &shim_logical);
+                    let rendered_conf = render_app_transcode_dropin(
+                        desc,
+                        DEFAULT_TRANSCODE_ENV_LOGICAL,
+                        &ffmpeg_env_logical,
+                    );
+
+                    let env_changed = prev_env.as_deref() != Some(rendered_env.as_bytes());
+                    if env_changed {
+                        crate::fs_security::atomic_write_bytes_root_owned(
+                            &ffmpeg_env_path,
+                            rendered_env.as_bytes(),
+                            0o644,
+                        )?;
+                    }
+                    let conf_changed = prev_conf.as_slice() != rendered_conf.as_bytes();
+                    if conf_changed {
+                        crate::fs_security::atomic_write_bytes_root_owned(
+                            &dropin_path,
+                            rendered_conf.as_bytes(),
+                            0o644,
+                        )?;
+                    }
+                    if env_changed || conf_changed {
+                        report.changed_apps.push(desc.id);
+                        if desc.id == TranscodeAppId::Jellyfin {
+                            report.jellyfin_dropin_changed = true;
+                        }
+                    }
                 }
-                let conf_changed = prev_conf.as_slice() != rendered_conf.as_bytes();
-                if conf_changed {
-                    crate::fs_security::atomic_write_bytes_root_owned(
-                        &jellyfin_dropin_path,
-                        rendered_conf.as_bytes(),
-                        0o644,
-                    )?;
-                }
-                report.jellyfin_dropin_changed = env_changed || conf_changed;
             }
         }
     }
 
     if let ManagedFileState::Managed(prev_unit) = worker_unit_state {
         if let Some(worker_bin_logical) = resolve_worker_binary_logical(config, &prev_unit)? {
-            let rendered_unit =
-                render_worker_service_unit(&worker_bin_logical, DEFAULT_TRANSCODE_ENV_LOGICAL);
+            let worker_user = resolve_worker_user(config, &prev_unit);
+            let rendered_unit = render_worker_service_unit(
+                &worker_bin_logical,
+                DEFAULT_TRANSCODE_ENV_LOGICAL,
+                &worker_user,
+            );
             if prev_unit.as_slice() != rendered_unit.as_bytes() {
                 crate::fs_security::atomic_write_bytes_root_owned(
                     &worker_unit_path,
@@ -649,26 +808,33 @@ pub fn reconcile_peer_transcode_state(
     }
 
     if report.any_changes() {
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         if report.shim_dirs_changed {
-            parts.push("shim directory search modes");
+            parts.push("shim directory search modes".to_string());
         }
         if report.transcode_env_migrated {
-            parts.push("migrated /etc/aetherflow-transcode/transcode.env");
+            parts.push("migrated /etc/aetherflow-transcode/transcode.env".to_string());
         } else if report.transcode_env_mode_fixed {
-            parts.push("fixed transcode.env permissions");
+            parts.push("fixed transcode.env permissions".to_string());
         }
-        if report.jellyfin_dropin_changed {
-            parts.push("re-rendered Jellyfin transcode drop-in (aetherflow-api will restart jellyfin.service when idle or flag restart required)");
+        if report.dispatcher_runtime_dir_fixed {
+            parts.push("fixed /run/aetherflow-transcode ownership/mode".to_string());
+        }
+        for app in &report.changed_apps {
+            let desc = app.descriptor();
+            parts.push(format!(
+                "re-rendered {} transcode drop-in (will restart {} if idle or flag restart required)",
+                desc.display_name, desc.service_unit
+            ));
         }
         if report.worker_unit_changed {
-            parts.push("updated af-transcode-worker.service");
+            parts.push("updated af-transcode-worker.service".to_string());
         }
         if report.api_dropin_changed {
-            parts.push("updated aetherflow-api transcode drop-in");
+            parts.push("updated aetherflow-api transcode drop-in".to_string());
         }
         if report.runner_dropin_changed {
-            parts.push("updated aetherflow-runner transcode drop-in");
+            parts.push("updated aetherflow-runner transcode drop-in".to_string());
         }
         crate::engine::append_jsonl_log(
             &config.log_file,
@@ -1432,7 +1598,7 @@ impl LifecycleController for SystemdLifecycleController {
         }
 
         let _ = refresh_installed_transcode_shim(config)?;
-        let _ = reconcile_peer_transcode_state(config)?;
+        let reconcile_report = reconcile_peer_transcode_state(config)?;
 
         run_systemctl(&config.log_file, &["daemon-reload"], true)?;
 
@@ -1470,6 +1636,24 @@ impl LifecycleController for SystemdLifecycleController {
             true,
         )?;
         let _ = restart_transcode_worker_if_active_with_bin(Path::new("systemctl"))?;
+
+        let apps_to_restart: Vec<TranscodeAppId> = if reconcile_report.transcode_env_migrated
+            || reconcile_report.transcode_env_mode_fixed
+            || reconcile_report.dispatcher_runtime_dir_fixed
+        {
+            reconcile_report.enabled_apps.clone()
+        } else {
+            reconcile_report.changed_apps.clone()
+        };
+        if !apps_to_restart.is_empty() {
+            let _ = restart_enabled_transcode_apps_if_idle_with_bin(
+                Path::new("systemctl"),
+                Path::new("/proc"),
+                Path::new("/sys/fs/cgroup"),
+                &apps_to_restart,
+                &config.log_file,
+            );
+        }
 
         run_post_restart_log_retention_with_bin(Path::new("systemctl"), config, has_log_retention);
         Ok(())
@@ -1660,6 +1844,169 @@ pub(crate) fn restart_transcode_worker_if_active_with_bin(
     } else {
         Ok(false)
     }
+}
+
+fn systemctl_show_property(systemctl_bin: &Path, unit: &str, property: &str) -> Option<String> {
+    let out = Command::new(systemctl_bin)
+        .args(["show", &format!("--property={property}"), "--value", unit])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+fn proc_pid_is_transcode_child(proc_dir: &Path, pid: u32) -> bool {
+    let pid_dir = proc_dir.join(pid.to_string());
+    if let Ok(comm) = fs::read_to_string(pid_dir.join("comm")) {
+        let lower = comm.trim().to_ascii_lowercase();
+        if lower.contains("ffmpeg") || lower == "af-transcode" {
+            return true;
+        }
+    }
+    if let Ok(cmdline) = fs::read(pid_dir.join("cmdline")) {
+        if let Some(first) = cmdline.split(|&b| b == 0).next() {
+            let argv0 = String::from_utf8_lossy(first);
+            let base = argv0
+                .rsplit('/')
+                .next()
+                .unwrap_or(&argv0)
+                .to_ascii_lowercase();
+            if base.contains("ffmpeg") || base == "af-transcode" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_proc_stat_ppid(stat_text: &str) -> Option<u32> {
+    let close_paren = stat_text.rfind(')')?;
+    let rest = stat_text.get(close_paren + 2..)?;
+    // Fields after ") ": state (0), ppid (1), ...
+    rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+fn unit_has_active_ffmpeg_processes(
+    systemctl_bin: &Path,
+    proc_dir: &Path,
+    cgroup_root: &Path,
+    unit: &str,
+    main_pid: u32,
+) -> bool {
+    // Primary (Linux cgroup v2): catches both direct children and reparented grandchildren
+    // (important for Silo's `Setpgid: true` process groups).
+    if let Some(cg_rel) = systemctl_show_property(systemctl_bin, unit, "ControlGroup") {
+        let trimmed = cg_rel.trim().trim_start_matches('/');
+        if !trimmed.is_empty() && !trimmed.contains("..") {
+            let procs_path = cgroup_root.join(trimmed).join("cgroup.procs");
+            if let Ok(procs_text) = fs::read_to_string(&procs_path) {
+                for line in procs_text.lines() {
+                    if let Ok(pid) = line.trim().parse::<u32>() {
+                        if pid > 0 && pid != main_pid && proc_pid_is_transcode_child(proc_dir, pid)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
+    // Fallback: scan `/proc/<pid>/stat` for direct children (`ppid == main_pid`).
+    let Ok(entries) = fs::read_dir(proc_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == main_pid {
+            continue;
+        }
+        let Ok(stat_text) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if parse_proc_stat_ppid(&stat_text) == Some(main_pid)
+            && proc_pid_is_transcode_child(proc_dir, pid)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Best-effort restarts each active, idle enabled transcode app (no active `ffmpeg`/`af-transcode`
+/// child processes) after self-update reconciliation so updated drop-ins / `af-transcode` group
+/// memberships take effect immediately without interrupting active playback.
+///
+/// Returns the list of apps that were successfully restarted. Never fails the caller's self-update.
+pub fn restart_enabled_transcode_apps_if_idle(
+    apps: &[TranscodeAppId],
+    log_file: &Path,
+) -> Vec<TranscodeAppId> {
+    restart_enabled_transcode_apps_if_idle_with_bin(
+        Path::new("systemctl"),
+        Path::new("/proc"),
+        Path::new("/sys/fs/cgroup"),
+        apps,
+        log_file,
+    )
+}
+
+pub(crate) fn restart_enabled_transcode_apps_if_idle_with_bin(
+    systemctl_bin: &Path,
+    proc_dir: &Path,
+    cgroup_root: &Path,
+    apps: &[TranscodeAppId],
+    log_file: &Path,
+) -> Vec<TranscodeAppId> {
+    let mut restarted = Vec::new();
+    for &app in apps {
+        let desc = app.descriptor();
+        let unit = desc.service_unit;
+        if !systemctl_unit_is_active(systemctl_bin, unit).unwrap_or(false) {
+            continue;
+        }
+        let Some(main_pid) = systemctl_show_property(systemctl_bin, unit, "MainPID")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&pid| pid > 0)
+        else {
+            continue;
+        };
+        if unit_has_active_ffmpeg_processes(systemctl_bin, proc_dir, cgroup_root, unit, main_pid) {
+            crate::engine::append_jsonl_log(
+                log_file,
+                "INFO",
+                &format!(
+                    "Deferring {unit} restart after self-update because active ffmpeg transcode processes are running"
+                ),
+            );
+            continue;
+        }
+        match run_systemctl_with_bin(systemctl_bin, Some(log_file), &["restart", unit], true) {
+            Ok(()) => {
+                crate::engine::append_jsonl_log(
+                    log_file,
+                    "INFO",
+                    &format!("Restarted idle {unit} to apply updated transcode drop-in"),
+                );
+                restarted.push(app);
+            }
+            Err(err) => {
+                crate::engine::append_jsonl_log(
+                    log_file,
+                    "WARN",
+                    &format!("Best-effort restart of idle {unit} failed (continuing): {err}"),
+                );
+            }
+        }
+    }
+    restarted
 }
 
 fn verify_executable_identity(

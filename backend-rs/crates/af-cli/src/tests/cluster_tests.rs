@@ -1,12 +1,13 @@
 use super::{TempTestDir, ENV_TEST_LOCK};
 use crate::*;
+use af_models::transcode_apps::TranscodeAppId;
 use af_models::{
     PackageRunnerRequest, QuotaRunnerRequest, RunnerResponse, SandboxRunnerRequest,
     SelfUpdateRequest, SystemctlRequest,
 };
 use af_runner::{
     HostsUpdateRequest, JellyfinTranscodePaths, PeerMountStateResponse, PeerSentinelProbeResponse,
-    PeerStatusPeer, PeerStatusResponse,
+    PeerStatusPeer, PeerStatusResponse, TranscodeAppPaths, TranscodeAppsInspection,
 };
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -31,9 +32,22 @@ struct MockClusterTransport {
     mount_status_calls: Arc<Mutex<Vec<String>>>,
     sentinel_probe_calls: Arc<Mutex<Vec<String>>>,
     jellyfin_paths: Arc<Mutex<Option<JellyfinTranscodePaths>>>,
+    all_apps: Arc<Mutex<Option<TranscodeAppsInspection>>>,
 }
 
 impl RunnerClientTransport for MockClusterTransport {
+    fn query_all_transcode_apps(&self) -> CliResult<TranscodeAppsInspection> {
+        self.all_apps
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| CliError::RunnerIpc {
+                endpoint: "/v1/peer-transcode".to_string(),
+                message: "peer-transcode inspect_all_apps query is not supported by this transport"
+                    .to_string(),
+            })
+    }
+
     fn query_jellyfin_transcode_paths(&self) -> CliResult<JellyfinTranscodePaths> {
         self.jellyfin_paths
             .lock()
@@ -225,7 +239,8 @@ fn create_cluster_test_db(db_path: &Path) {
             ended_at TEXT,
             exit_code INTEGER,
             request_id TEXT,
-            ran_locally INTEGER NOT NULL
+            ran_locally INTEGER NOT NULL,
+            source_app TEXT
         );
         CREATE TABLE admin_audit_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1417,4 +1432,131 @@ fn cluster_diagnose_distinguishes_local_worker_from_outbound_offload_and_flags_e
     assert!(!env2
         .message
         .contains("Turn distributed transcoding off and on again"));
+}
+
+#[test]
+fn cluster_diagnose_renders_per_app_jellyfin_and_silo_sections_and_legacy_fallback() {
+    let tmp = TempTestDir::new("cluster-diagnose-multiapp");
+    let db_path = tmp.path().join("aetherflow.sqlite");
+    create_cluster_test_db(&db_path);
+    let db_str = db_path.to_string_lossy().to_string();
+    let inv =
+        parse_cli_args(["--json", "cluster", "diagnose", "media-2", "--db", &db_str]).unwrap();
+
+    // 1. InspectAllApps returns both Jellyfin (healthy) and Silo (env unreadable + restart required).
+    let jellyfin_app = TranscodeAppPaths {
+        app: TranscodeAppId::Jellyfin,
+        installed: true,
+        service_active: true,
+        transcoding_temp_path: "/var/cache/jellyfin/transcodes".to_string(),
+        tmp_dir: "/var/cache/jellyfin/af-tmp".to_string(),
+        cache_dir: "/var/cache/jellyfin".to_string(),
+        shim_path: "/usr/lib/aetherflow/transcode/ffmpeg".to_string(),
+        shim_installed: true,
+        dropin_enabled: true,
+        worker_unit_installed: true,
+        worker_unit_active: true,
+        uid: Some(108),
+        gid: Some(114),
+        running_ffmpeg: Some("/usr/lib/aetherflow/transcode/ffmpeg".to_string()),
+        shim_access_issue: None,
+        transcode_env_path: Some("/etc/aetherflow-transcode/transcode.env".to_string()),
+        transcode_env_access_issue: None,
+        restart_required: false,
+    };
+    let silo_app = TranscodeAppPaths {
+        app: TranscodeAppId::Silo,
+        installed: true,
+        service_active: true,
+        transcoding_temp_path: "/var/cache/silo/transcode".to_string(),
+        tmp_dir: "/var/cache/silo/af-tmp".to_string(),
+        cache_dir: "/var/cache/silo".to_string(),
+        shim_path: "/usr/lib/aetherflow/transcode/ffmpeg".to_string(),
+        shim_installed: true,
+        dropin_enabled: true,
+        worker_unit_installed: true,
+        worker_unit_active: true,
+        uid: Some(109),
+        gid: Some(115),
+        running_ffmpeg: Some("/usr/lib/jellyfin-ffmpeg/ffmpeg".to_string()),
+        shim_access_issue: None,
+        transcode_env_path: Some("/etc/aetherflow-transcode/transcode.env".to_string()),
+        transcode_env_access_issue: Some(
+            "The silo user cannot read /etc/aetherflow-transcode/transcode.env (missing af-transcode group)".to_string(),
+        ),
+        restart_required: true,
+    };
+
+    let transport = MockClusterTransport::default();
+    *transport.all_apps.lock().unwrap() = Some(TranscodeAppsInspection {
+        apps: vec![jellyfin_app, silo_app],
+    });
+
+    let env = execute_invocation(&inv, &transport);
+    assert_eq!(env.status, "ok", "{}", env.message);
+    assert!(
+        env.message.contains("[Local Jellyfin Shim]"),
+        "{}",
+        env.message
+    );
+    assert!(env.message.contains("[Local Silo Shim]"), "{}", env.message);
+    assert!(
+        env.message.contains("Runnable by jellyfin: yes"),
+        "{}",
+        env.message
+    );
+    assert!(
+        env.message.contains("Runnable by silo:     yes"),
+        "{}",
+        env.message
+    );
+    assert!(
+        env.message
+            .contains("/etc/aetherflow-transcode/transcode.env (readable by jellyfin)"),
+        "{}",
+        env.message
+    );
+    assert!(
+        env.message
+            .contains("/etc/aetherflow-transcode/transcode.env (NOT readable by silo:"),
+        "{}",
+        env.message
+    );
+    assert!(
+        env.message
+            .contains("restart af-silo.service when idle to activate the shim"),
+        "{}",
+        env.message
+    );
+
+    let data = env.data.as_ref().unwrap();
+    let app_shims = data["app_shims"].as_array().unwrap();
+    assert_eq!(app_shims.len(), 2);
+    assert_eq!(app_shims[0]["app"], "jellyfin");
+    assert_eq!(app_shims[0]["uses_shim"], true);
+    assert_eq!(app_shims[0]["transcode_env_readable"], true);
+    assert_eq!(app_shims[1]["app"], "silo");
+    assert_eq!(app_shims[1]["restart_required"], true);
+    assert_eq!(app_shims[1]["transcode_env_readable"], false);
+    // Legacy jellyfin_shim mirrors the Jellyfin entry for backward-compatible JSON consumers.
+    assert_eq!(data["jellyfin_shim"]["available"], true);
+    assert_eq!(data["jellyfin_shim"]["jellyfin_uses_shim"], true);
+
+    // 2. Legacy runner fallback (InspectAllApps unavailable, InspectJellyfinPaths succeeds).
+    *transport.all_apps.lock().unwrap() = None;
+    *transport.jellyfin_paths.lock().unwrap() = Some(jellyfin_paths_fixture(Some(
+        "/usr/lib/aetherflow/transcode/ffmpeg",
+    )));
+    let fallback_env = execute_invocation(&inv, &transport);
+    assert_eq!(fallback_env.status, "ok", "{}", fallback_env.message);
+    assert!(fallback_env.message.contains("[Local Jellyfin Shim]"));
+    assert!(fallback_env.message.contains("[Local Silo Shim]"));
+    assert!(fallback_env
+        .message
+        .contains("runner does not support InspectAllApps yet"));
+    let fallback_shims = fallback_env.data.as_ref().unwrap()["app_shims"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fallback_shims[0]["available"], true);
+    assert_eq!(fallback_shims[1]["available"], false);
 }
