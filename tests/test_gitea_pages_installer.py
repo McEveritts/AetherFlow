@@ -224,6 +224,15 @@ class GiteaPagesInstallerTests(unittest.TestCase):
         self.assertEqual(self.path("etc/gitea-pages/gitea-pages.env").read_text(), original_env)
 
     def test_uninstall_retention_and_explicit_purge_protect_gitea_data(self):
+        for directory in (self.fixture.commands, self.root / "usr/bin", self.root / "usr/sbin"):
+            getent_stub = directory / "getent"
+            getent_stub.write_text(
+                getent_stub.read_text().replace(
+                    "elif command == 'getent': sys.exit(2)",
+                    "elif command == 'getent': sys.exit(0 if 'gitea-pages' in arguments else 2)",
+                    1,
+                )
+            )
         self.install(AF_GITEA_PAGES_TOKEN="retained-token")
         self.fixture.file("var/lib/gitea-pages/cache.dat", "operator-state\n")
         gitea_ini = self.fixture.file("etc/gitea/app.ini", "[server]\nHTTP_PORT = 3002\n")

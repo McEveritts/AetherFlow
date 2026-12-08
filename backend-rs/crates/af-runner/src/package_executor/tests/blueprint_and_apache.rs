@@ -598,12 +598,9 @@ fn gitea_pages_blueprint_config_mutates_addr_and_preserves_env() {
     )
     .unwrap();
 
-    try_apply_runner_blueprint_app_config_with_ingress(
-        Some(&root),
-        "gitea-pages",
-        13003,
-        |_| Ok(None),
-    )
+    try_apply_runner_blueprint_app_config_with_ingress(Some(&root), "gitea-pages", 13003, |_| {
+        Ok(None)
+    })
     .expect("gitea-pages blueprint_config mutation should succeed");
 
     let updated = fs::read_to_string(&env_file).unwrap();

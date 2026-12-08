@@ -739,7 +739,10 @@ fn test_gitea_pages_service_metadata_and_blueprint_contract() {
     assert!(track.require_download_sha256);
     assert_eq!(track.update_repo, "deadnews/gitea-pages");
 
-    assert_eq!(resolve_canonical_service_id("af-gitea-pages"), "gitea-pages");
+    assert_eq!(
+        resolve_canonical_service_id("af-gitea-pages"),
+        "gitea-pages"
+    );
     assert_eq!(resolve_service_units("gitea-pages"), vec!["af-gitea-pages"]);
     assert_eq!(resolve_service_bind_scope("gitea-pages"), "loopback");
     assert_eq!(resolve_service_web_scheme("gitea-pages", 3003), "http");

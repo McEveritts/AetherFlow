@@ -32,7 +32,7 @@ GITEA_APP_INI="/etc/gitea/app.ini"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 DEFAULT_TOKEN_PLACEHOLDER="replace-with-gitea-read-repository-token"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
 mkdir -p /install
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
@@ -142,8 +142,12 @@ GP_ASSET="gitea-pages_${GP_VERSION}_${GP_ARCH}.tar.gz"
 GP_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${GP_VERSION}/${GP_ASSET}"
 
 report_progress 45 "Downloading and verifying Gitea Pages v${GP_VERSION}..."
-mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
-TMP_TAR="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/${PACKAGE_NAME}-XXXXXX.tar.gz")"
+SCRATCH_DIR="/var/tmp"
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    SCRATCH_DIR="${AF_JOB_SCRATCH_ROOT}"
+fi
+mkdir -p "$SCRATCH_DIR"
+TMP_TAR="$(mktemp "${SCRATCH_DIR}/${PACKAGE_NAME}-XXXXXX.tar.gz")"
 trap 'rm -f -- "${TMP_TAR:-}"' EXIT
 af_logged download_file "$GP_URL" "$TMP_TAR"
 af_validate_tar_archive "$TMP_TAR"

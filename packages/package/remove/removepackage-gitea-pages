@@ -18,7 +18,7 @@ fi
 PACKAGE_NAME="gitea-pages"
 SERVICE_NAME="af-gitea-pages"
 SERVICE_USER="gitea-pages"
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+export LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
