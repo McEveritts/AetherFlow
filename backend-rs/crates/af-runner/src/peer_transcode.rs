@@ -26,6 +26,7 @@ use crate::peer_storage::{
     DEFAULT_PEER_EXPORTS_DIR, DEFAULT_PEER_MOUNTS_ROOT, DEFAULT_PEER_SYSTEMD_DIR,
     PEER_MANAGED_HEADER,
 };
+use af_models::transcode_apps::{TranscodeAppId, TranscodeExportEntry};
 use af_models::RunnerResponse;
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
@@ -124,10 +125,13 @@ pub const TRANSCODE_ENABLE_JELLYFIN_CLIENT_TIMEOUT: Duration = Duration::from_se
 /// Returns the recommended Unix socket client timeout for a given `PeerTranscodeRequest`.
 pub fn client_timeout_for_request(req: &PeerTranscodeRequest) -> Duration {
     match req {
-        PeerTranscodeRequest::InspectJellyfinPaths => TRANSCODE_INSPECT_CLIENT_TIMEOUT,
-        PeerTranscodeRequest::EnableJellyfin | PeerTranscodeRequest::RestartJellyfinIfIdle => {
-            TRANSCODE_ENABLE_JELLYFIN_CLIENT_TIMEOUT
-        }
+        PeerTranscodeRequest::InspectJellyfinPaths
+        | PeerTranscodeRequest::InspectAppPaths { .. }
+        | PeerTranscodeRequest::InspectAllApps => TRANSCODE_INSPECT_CLIENT_TIMEOUT,
+        PeerTranscodeRequest::EnableJellyfin
+        | PeerTranscodeRequest::RestartJellyfinIfIdle
+        | PeerTranscodeRequest::EnableApp { .. }
+        | PeerTranscodeRequest::RestartAppIfIdle { .. } => TRANSCODE_ENABLE_JELLYFIN_CLIENT_TIMEOUT,
         PeerTranscodeRequest::MountTranscodeDirs { .. }
         | PeerTranscodeRequest::RemoveTranscodeMounts { .. }
         | PeerTranscodeRequest::BindMedia { .. }
@@ -220,11 +224,38 @@ pub enum PeerTranscodeRequest {
         dir: String,
         file_name: String,
     },
+    /// Inspects transcode paths, shim/drop-in state, and service identity for one registered app.
+    InspectAppPaths {
+        app: TranscodeAppId,
+    },
+    /// Inspects all registered transcode apps in [`TranscodeAppId::ALL`] order.
+    InspectAllApps,
+    /// Enables AF-Transcoder shim drop-in wiring for a registered app.
+    EnableApp {
+        app: TranscodeAppId,
+    },
+    /// Disables AF-Transcoder shim drop-in wiring for a registered app.
+    DisableApp {
+        app: TranscodeAppId,
+    },
+    /// Restarts a registered app's service if it has no active ffmpeg children.
+    RestartAppIfIdle {
+        app: TranscodeAppId,
+    },
+    /// Exports one or more app transcode directories with per-entry `(path, uid, gid)` squashing.
+    ExportAppTranscodeDirs {
+        link_id: String,
+        tunnel_ip: String,
+        entries: Vec<TranscodeExportEntry>,
+    },
 }
 
 impl PeerTranscodeRequest {
     pub(crate) fn is_mutating(&self) -> bool {
-        !matches!(self, Self::InspectJellyfinPaths)
+        !matches!(
+            self,
+            Self::InspectJellyfinPaths | Self::InspectAppPaths { .. } | Self::InspectAllApps
+        )
     }
 }
 
@@ -260,6 +291,100 @@ pub struct JellyfinTranscodePaths {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscodeAppPaths {
+    pub app: TranscodeAppId,
+    /// `true` when the app's systemd service unit file is present OR its service user exists.
+    pub installed: bool,
+    pub service_active: bool,
+    pub transcoding_temp_path: String,
+    pub tmp_dir: String,
+    pub cache_dir: String,
+    pub shim_path: String,
+    pub shim_installed: bool,
+    pub dropin_enabled: bool,
+    pub worker_unit_installed: bool,
+    pub worker_unit_active: bool,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    #[serde(default)]
+    pub running_ffmpeg: Option<String>,
+    #[serde(default)]
+    pub shim_access_issue: Option<String>,
+    #[serde(default)]
+    pub transcode_env_path: Option<String>,
+    #[serde(default)]
+    pub transcode_env_access_issue: Option<String>,
+    #[serde(default)]
+    pub restart_required: bool,
+}
+
+impl TranscodeAppPaths {
+    /// Builds a [`TranscodeAppPaths`] entry for [`TranscodeAppId::Jellyfin`] from a legacy
+    /// [`JellyfinTranscodePaths`] inspection result.
+    pub fn from_jellyfin(
+        paths: JellyfinTranscodePaths,
+        installed: bool,
+        service_active: bool,
+    ) -> Self {
+        Self {
+            app: TranscodeAppId::Jellyfin,
+            installed,
+            service_active,
+            transcoding_temp_path: paths.transcoding_temp_path,
+            tmp_dir: paths.tmp_dir,
+            cache_dir: paths.cache_dir,
+            shim_path: paths.shim_path,
+            shim_installed: paths.shim_installed,
+            dropin_enabled: paths.dropin_enabled,
+            worker_unit_installed: paths.worker_unit_installed,
+            worker_unit_active: paths.worker_unit_active,
+            uid: paths.jellyfin_uid,
+            gid: paths.jellyfin_gid,
+            running_ffmpeg: paths.jellyfin_running_ffmpeg,
+            shim_access_issue: paths.shim_access_issue,
+            transcode_env_path: paths.transcode_env_path,
+            transcode_env_access_issue: paths.transcode_env_access_issue,
+            restart_required: paths.jellyfin_restart_required,
+        }
+    }
+
+    /// Projects this inspection entry into the legacy [`JellyfinTranscodePaths`] shape.
+    pub fn to_jellyfin_paths(&self) -> JellyfinTranscodePaths {
+        JellyfinTranscodePaths {
+            transcoding_temp_path: self.transcoding_temp_path.clone(),
+            tmp_dir: self.tmp_dir.clone(),
+            cache_dir: self.cache_dir.clone(),
+            shim_path: self.shim_path.clone(),
+            shim_installed: self.shim_installed,
+            dropin_enabled: self.dropin_enabled,
+            worker_unit_installed: self.worker_unit_installed,
+            worker_unit_active: self.worker_unit_active,
+            jellyfin_uid: self.uid,
+            jellyfin_gid: self.gid,
+            jellyfin_running_ffmpeg: self.running_ffmpeg.clone(),
+            shim_access_issue: self.shim_access_issue.clone(),
+            transcode_env_path: self.transcode_env_path.clone(),
+            transcode_env_access_issue: self.transcode_env_access_issue.clone(),
+            jellyfin_restart_required: self.restart_required,
+        }
+    }
+}
+
+/// Inspection snapshot across every registered transcode client app, always containing one entry
+/// per [`TranscodeAppId::ALL`] in canonical order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscodeAppsInspection {
+    pub apps: Vec<TranscodeAppPaths>,
+}
+
+impl TranscodeAppsInspection {
+    /// Returns the inspection entry for `app`, if present.
+    pub fn get(&self, app: TranscodeAppId) -> Option<&TranscodeAppPaths> {
+        self.apps.iter().find(|entry| entry.app == app)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscodeMutationReport {
     pub changed: bool,
     pub detail: String,
@@ -282,6 +407,8 @@ pub struct ParityFileCleanupReport {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PeerTranscodeResponse {
     JellyfinPaths(JellyfinTranscodePaths),
+    AppPaths(TranscodeAppPaths),
+    AppsInspection(TranscodeAppsInspection),
     Mutation(TranscodeMutationReport),
     ParityFileCleanup(ParityFileCleanupReport),
 }
@@ -292,6 +419,24 @@ impl PeerTranscodeResponse {
             Self::JellyfinPaths(v) => Ok(v),
             _ => Err(PeerTranscodeError::Runtime(
                 "Unexpected peer-transcode response variant (expected jellyfin_paths)".to_string(),
+            )),
+        }
+    }
+
+    pub fn into_app_paths(self) -> Result<TranscodeAppPaths, PeerTranscodeError> {
+        match self {
+            Self::AppPaths(v) => Ok(v),
+            _ => Err(PeerTranscodeError::Runtime(
+                "Unexpected peer-transcode response variant (expected app_paths)".to_string(),
+            )),
+        }
+    }
+
+    pub fn into_apps_inspection(self) -> Result<TranscodeAppsInspection, PeerTranscodeError> {
+        match self {
+            Self::AppsInspection(v) => Ok(v),
+            _ => Err(PeerTranscodeError::Runtime(
+                "Unexpected peer-transcode response variant (expected apps_inspection)".to_string(),
             )),
         }
     }
@@ -345,12 +490,20 @@ pub fn decode_peer_transcode_response(
                 PeerTranscodeRequest::InspectJellyfinPaths,
                 PeerTranscodeResponse::JellyfinPaths(_),
             ) => true,
+            (PeerTranscodeRequest::InspectAppPaths { .. }, PeerTranscodeResponse::AppPaths(_)) => {
+                true
+            }
+            (PeerTranscodeRequest::InspectAllApps, PeerTranscodeResponse::AppsInspection(_)) => {
+                true
+            }
             (
                 PeerTranscodeRequest::CleanupParityFile { .. },
                 PeerTranscodeResponse::ParityFileCleanup(_),
             ) => true,
             (
                 PeerTranscodeRequest::InspectJellyfinPaths
+                | PeerTranscodeRequest::InspectAppPaths { .. }
+                | PeerTranscodeRequest::InspectAllApps
                 | PeerTranscodeRequest::CleanupParityFile { .. },
                 _,
             ) => false,
@@ -358,6 +511,8 @@ pub fn decode_peer_transcode_response(
             (
                 _,
                 PeerTranscodeResponse::JellyfinPaths(_)
+                | PeerTranscodeResponse::AppPaths(_)
+                | PeerTranscodeResponse::AppsInspection(_)
                 | PeerTranscodeResponse::ParityFileCleanup(_),
             ) => false,
         };
@@ -371,6 +526,12 @@ pub fn decode_peer_transcode_response(
 
     match req {
         PeerTranscodeRequest::InspectJellyfinPaths => Ok(PeerTranscodeResponse::JellyfinPaths(
+            serde_json::from_value(raw_val).map_err(|_| parse_err())?,
+        )),
+        PeerTranscodeRequest::InspectAppPaths { .. } => Ok(PeerTranscodeResponse::AppPaths(
+            serde_json::from_value(raw_val).map_err(|_| parse_err())?,
+        )),
+        PeerTranscodeRequest::InspectAllApps => Ok(PeerTranscodeResponse::AppsInspection(
             serde_json::from_value(raw_val).map_err(|_| parse_err())?,
         )),
         PeerTranscodeRequest::CleanupParityFile { .. } => {
@@ -398,6 +559,8 @@ pub enum PeerTranscodeError {
     #[error("{0}")]
     UnmanagedFile(String),
     #[error("{0}")]
+    NotSupported(String),
+    #[error("{0}")]
     Runtime(String),
 }
 
@@ -410,6 +573,7 @@ impl PeerTranscodeError {
             Self::NotFound(m) => Self::NotFound(format!("{m}{suffix}")),
             Self::Busy(m) => Self::Busy(format!("{m}{suffix}")),
             Self::UnmanagedFile(m) => Self::UnmanagedFile(format!("{m}{suffix}")),
+            Self::NotSupported(m) => Self::NotSupported(format!("{m}{suffix}")),
             Self::Runtime(m) => Self::Runtime(format!("{m}{suffix}")),
         }
     }
@@ -420,6 +584,7 @@ impl PeerTranscodeError {
             Self::Conflict(_) | Self::UnmanagedFile(_) => StatusCode::CONFLICT,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Runtime(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -435,6 +600,7 @@ impl PeerTranscodeError {
             Self::NotFound(_) => "not_found",
             Self::Busy(_) => "busy",
             Self::UnmanagedFile(_) => "unmanaged_file",
+            Self::NotSupported(_) => "not_supported",
             Self::Runtime(_) => "runtime",
         }
     }
@@ -459,6 +625,10 @@ impl PeerTranscodeError {
         matches!(self, Self::UnmanagedFile(_))
     }
 
+    pub fn is_not_supported(&self) -> bool {
+        matches!(self, Self::NotSupported(_))
+    }
+
     pub fn from_http_response(status: StatusCode, code: Option<&str>, error: String) -> Self {
         let msg = {
             let redacted = redact_secrets(error.trim());
@@ -475,6 +645,7 @@ impl PeerTranscodeError {
                 "not_found" => return Self::NotFound(msg),
                 "busy" => return Self::Busy(msg),
                 "unmanaged_file" => return Self::UnmanagedFile(msg),
+                "not_supported" => return Self::NotSupported(msg),
                 "runtime" => return Self::Runtime(msg),
                 _ => {}
             }
@@ -484,6 +655,7 @@ impl PeerTranscodeError {
             StatusCode::SERVICE_UNAVAILABLE => Self::Busy(msg),
             StatusCode::NOT_FOUND => Self::NotFound(msg),
             StatusCode::CONFLICT => Self::Conflict(msg),
+            StatusCode::NOT_IMPLEMENTED => Self::NotSupported(msg),
             _ => Self::Runtime(msg),
         }
     }
@@ -6511,6 +6683,170 @@ impl PeerTranscodeManager {
         })
     }
 
+    fn is_app_unit_file_present(&self, service_unit: &str) -> bool {
+        if self.config.systemd_dir.join(service_unit).exists() {
+            return true;
+        }
+        if let Some(root) = self.config.fs_root.as_ref() {
+            return root.join("lib/systemd/system").join(service_unit).exists()
+                || root
+                    .join("usr/lib/systemd/system")
+                    .join(service_unit)
+                    .exists();
+        }
+        Path::new("/lib/systemd/system").join(service_unit).exists()
+            || Path::new("/usr/lib/systemd/system")
+                .join(service_unit)
+                .exists()
+    }
+
+    async fn is_service_active(&self, service_unit: &str) -> bool {
+        match self
+            .run_command_with_timeout(
+                "systemctl",
+                &strings(&["is-active", service_unit]),
+                self.config.command_timeout,
+            )
+            .await
+        {
+            Ok(out) => out.success() && out.stdout.trim() == "active",
+            Err(_) => false,
+        }
+    }
+
+    /// Inspects transcode paths and status for one registered app.
+    pub async fn inspect_app_paths(
+        &self,
+        app: TranscodeAppId,
+    ) -> Result<TranscodeAppPaths, PeerTranscodeError> {
+        match app {
+            TranscodeAppId::Jellyfin => {
+                let jf = self.inspect_jellyfin_paths().await?;
+                let unit = app.descriptor().service_unit;
+                let installed = jf.jellyfin_uid.is_some() || self.is_app_unit_file_present(unit);
+                let service_active = self.is_service_active(unit).await;
+                Ok(TranscodeAppPaths::from_jellyfin(
+                    jf,
+                    installed,
+                    service_active,
+                ))
+            }
+            TranscodeAppId::Silo => Err(PeerTranscodeError::NotSupported(
+                "Transcode inspection for app 'silo' is not yet supported".to_string(),
+            )),
+        }
+    }
+
+    /// Inspects all registered transcode apps in [`TranscodeAppId::ALL`] order.
+    pub async fn inspect_all_apps(&self) -> Result<TranscodeAppsInspection, PeerTranscodeError> {
+        let jellyfin = self.inspect_app_paths(TranscodeAppId::Jellyfin).await?;
+        let mut apps = Vec::with_capacity(TranscodeAppId::ALL.len());
+        for app in TranscodeAppId::ALL {
+            if app == TranscodeAppId::Jellyfin {
+                apps.push(jellyfin.clone());
+                continue;
+            }
+            match self.inspect_app_paths(app).await {
+                Ok(entry) => apps.push(entry),
+                Err(PeerTranscodeError::NotSupported(_)) => {
+                    let desc = app.descriptor();
+                    apps.push(TranscodeAppPaths {
+                        app,
+                        installed: false,
+                        service_active: false,
+                        transcoding_temp_path: desc.default_transcode_dir.to_string(),
+                        tmp_dir: desc.default_tmp_dir.to_string(),
+                        cache_dir: desc.cache_root.to_string(),
+                        shim_path: jellyfin.shim_path.clone(),
+                        shim_installed: jellyfin.shim_installed,
+                        dropin_enabled: false,
+                        worker_unit_installed: jellyfin.worker_unit_installed,
+                        worker_unit_active: jellyfin.worker_unit_active,
+                        uid: None,
+                        gid: None,
+                        running_ffmpeg: None,
+                        shim_access_issue: None,
+                        transcode_env_path: None,
+                        transcode_env_access_issue: None,
+                        restart_required: false,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(TranscodeAppsInspection { apps })
+    }
+
+    /// Enables AF-Transcoder drop-in wiring for a registered app.
+    pub async fn enable_app(
+        &self,
+        app: TranscodeAppId,
+    ) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+        match app {
+            TranscodeAppId::Jellyfin => self.enable_jellyfin().await,
+            TranscodeAppId::Silo => Err(PeerTranscodeError::NotSupported(
+                "Enabling peer transcoding for app 'silo' is not yet supported".to_string(),
+            )),
+        }
+    }
+
+    /// Disables AF-Transcoder drop-in wiring for a registered app.
+    pub async fn disable_app(
+        &self,
+        app: TranscodeAppId,
+    ) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+        match app {
+            TranscodeAppId::Jellyfin => self.disable_jellyfin().await,
+            TranscodeAppId::Silo => Err(PeerTranscodeError::NotSupported(
+                "Disabling peer transcoding for app 'silo' is not yet supported".to_string(),
+            )),
+        }
+    }
+
+    /// Restarts a registered app's service if no active ffmpeg child processes are running.
+    pub async fn restart_app_if_idle(
+        &self,
+        app: TranscodeAppId,
+    ) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+        match app {
+            TranscodeAppId::Jellyfin => self.restart_jellyfin_if_idle().await,
+            TranscodeAppId::Silo => Err(PeerTranscodeError::NotSupported(
+                "Idle restart for app 'silo' is not yet supported".to_string(),
+            )),
+        }
+    }
+
+    /// Exports one or more app transcode directories with per-entry `(path, uid, gid)` squashing.
+    pub async fn export_app_transcode_dirs(
+        &self,
+        link_id: &str,
+        tunnel_ip: &str,
+        entries: &[TranscodeExportEntry],
+    ) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+        let Some(first) = entries.first() else {
+            return Err(PeerTranscodeError::InvalidInput(
+                "At least one transcode export entry is required".to_string(),
+            ));
+        };
+        if entries.iter().any(|e| e.uid == 0 || e.gid == 0) {
+            return Err(PeerTranscodeError::InvalidInput(
+                "Transcode NFS exports require non-root uid and gid for every entry".to_string(),
+            ));
+        }
+        if entries
+            .iter()
+            .all(|e| e.uid == first.uid && e.gid == first.gid)
+        {
+            let paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+            return self
+                .export_transcode_dirs(link_id, tunnel_ip, first.uid, first.gid, &paths)
+                .await;
+        }
+        Err(PeerTranscodeError::NotSupported(
+            "Mixed uid/gid per-app transcode exports are not yet supported".to_string(),
+        ))
+    }
+
     /// Executes any `PeerTranscodeRequest` against this manager.
     pub async fn execute(
         &self,
@@ -6519,6 +6855,12 @@ impl PeerTranscodeManager {
         match req {
             PeerTranscodeRequest::InspectJellyfinPaths => Ok(PeerTranscodeResponse::JellyfinPaths(
                 self.inspect_jellyfin_paths().await?,
+            )),
+            PeerTranscodeRequest::InspectAppPaths { app } => Ok(PeerTranscodeResponse::AppPaths(
+                self.inspect_app_paths(*app).await?,
+            )),
+            PeerTranscodeRequest::InspectAllApps => Ok(PeerTranscodeResponse::AppsInspection(
+                self.inspect_all_apps().await?,
             )),
             PeerTranscodeRequest::EnsureDispatcherDir => Ok(PeerTranscodeResponse::Mutation(
                 self.ensure_dispatcher_dir().await?,
@@ -6529,11 +6871,20 @@ impl PeerTranscodeManager {
             PeerTranscodeRequest::EnableJellyfin => Ok(PeerTranscodeResponse::Mutation(
                 self.enable_jellyfin().await?,
             )),
+            PeerTranscodeRequest::EnableApp { app } => Ok(PeerTranscodeResponse::Mutation(
+                self.enable_app(*app).await?,
+            )),
             PeerTranscodeRequest::DisableJellyfin => Ok(PeerTranscodeResponse::Mutation(
                 self.disable_jellyfin().await?,
             )),
+            PeerTranscodeRequest::DisableApp { app } => Ok(PeerTranscodeResponse::Mutation(
+                self.disable_app(*app).await?,
+            )),
             PeerTranscodeRequest::RestartJellyfinIfIdle => Ok(PeerTranscodeResponse::Mutation(
                 self.restart_jellyfin_if_idle().await?,
+            )),
+            PeerTranscodeRequest::RestartAppIfIdle { app } => Ok(PeerTranscodeResponse::Mutation(
+                self.restart_app_if_idle(*app).await?,
             )),
             PeerTranscodeRequest::InstallWorkerUnit => Ok(PeerTranscodeResponse::Mutation(
                 self.install_worker_unit().await?,
@@ -6549,6 +6900,14 @@ impl PeerTranscodeManager {
                 paths,
             } => Ok(PeerTranscodeResponse::Mutation(
                 self.export_transcode_dirs(link_id, tunnel_ip, *uid, *gid, paths)
+                    .await?,
+            )),
+            PeerTranscodeRequest::ExportAppTranscodeDirs {
+                link_id,
+                tunnel_ip,
+                entries,
+            } => Ok(PeerTranscodeResponse::Mutation(
+                self.export_app_transcode_dirs(link_id, tunnel_ip, entries)
                     .await?,
             )),
             PeerTranscodeRequest::RemoveTranscodeExports { link_id } => Ok(

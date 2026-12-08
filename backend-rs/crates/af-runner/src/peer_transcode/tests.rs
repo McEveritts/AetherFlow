@@ -2588,3 +2588,262 @@ async fn inspect_and_restart_jellyfin_if_idle_respects_children_and_install_work
     let rewritten = prod_mgr.stable_worker_exec_binary_path(&rel_bin);
     assert_eq!(rewritten, current_link.join("bin/af-transcode"));
 }
+
+#[test]
+fn multi_app_wire_serde_mutating_timeout_and_decode_contracts() {
+    let reqs = vec![
+        (
+            PeerTranscodeRequest::InspectAppPaths {
+                app: TranscodeAppId::Jellyfin,
+            },
+            false,
+            TRANSCODE_INSPECT_CLIENT_TIMEOUT,
+        ),
+        (
+            PeerTranscodeRequest::InspectAllApps,
+            false,
+            TRANSCODE_INSPECT_CLIENT_TIMEOUT,
+        ),
+        (
+            PeerTranscodeRequest::EnableApp {
+                app: TranscodeAppId::Silo,
+            },
+            true,
+            TRANSCODE_ENABLE_JELLYFIN_CLIENT_TIMEOUT,
+        ),
+        (
+            PeerTranscodeRequest::DisableApp {
+                app: TranscodeAppId::Silo,
+            },
+            true,
+            TRANSCODE_DEFAULT_CLIENT_TIMEOUT,
+        ),
+        (
+            PeerTranscodeRequest::RestartAppIfIdle {
+                app: TranscodeAppId::Jellyfin,
+            },
+            true,
+            TRANSCODE_ENABLE_JELLYFIN_CLIENT_TIMEOUT,
+        ),
+        (
+            PeerTranscodeRequest::ExportAppTranscodeDirs {
+                link_id: "peer-1".to_string(),
+                tunnel_ip: "10.231.0.2".to_string(),
+                entries: vec![TranscodeExportEntry {
+                    path: "/var/cache/silo/transcode".to_string(),
+                    uid: 109,
+                    gid: 115,
+                }],
+            },
+            true,
+            TRANSCODE_DEFAULT_CLIENT_TIMEOUT,
+        ),
+    ];
+
+    for (req, expected_mutating, expected_timeout) in reqs {
+        assert_eq!(req.is_mutating(), expected_mutating, "req={req:?}");
+        assert_eq!(
+            client_timeout_for_request(&req),
+            expected_timeout,
+            "req={req:?}"
+        );
+        let encoded = serde_json::to_string(&req).expect("serialize request");
+        let decoded: PeerTranscodeRequest =
+            serde_json::from_str(&encoded).expect("deserialize request");
+        assert_eq!(decoded, req);
+    }
+
+    let sample_jf = JellyfinTranscodePaths {
+        transcoding_temp_path: DEFAULT_JELLYFIN_TRANSCODE_DIR.to_string(),
+        tmp_dir: DEFAULT_JELLYFIN_TMP_DIR.to_string(),
+        cache_dir: DEFAULT_JELLYFIN_CACHE_DIR.to_string(),
+        shim_path: DEFAULT_TRANSCODE_SHIM_PATH.to_string(),
+        shim_installed: true,
+        dropin_enabled: true,
+        worker_unit_installed: false,
+        worker_unit_active: false,
+        jellyfin_uid: Some(108),
+        jellyfin_gid: Some(114),
+        jellyfin_running_ffmpeg: Some(DEFAULT_TRANSCODE_SHIM_PATH.to_string()),
+        shim_access_issue: None,
+        transcode_env_path: Some(DEFAULT_TRANSCODE_ENV_FILE.to_string()),
+        transcode_env_access_issue: None,
+        jellyfin_restart_required: false,
+    };
+    let app_paths = TranscodeAppPaths::from_jellyfin(sample_jf.clone(), true, true);
+    assert_eq!(app_paths.app, TranscodeAppId::Jellyfin);
+    assert!(app_paths.installed);
+    assert!(app_paths.service_active);
+    assert_eq!(app_paths.to_jellyfin_paths(), sample_jf);
+
+    // Tagged wire decode for AppPaths and AppsInspection
+    let app_wire = PeerTranscodeResponse::AppPaths(app_paths.clone())
+        .serialize_wire_output()
+        .unwrap();
+    let decoded_app = decode_peer_transcode_response(
+        &PeerTranscodeRequest::InspectAppPaths {
+            app: TranscodeAppId::Jellyfin,
+        },
+        &app_wire,
+    )
+    .unwrap()
+    .into_app_paths()
+    .unwrap();
+    assert_eq!(decoded_app, app_paths);
+
+    // Mismatched variant rejected
+    assert!(
+        decode_peer_transcode_response(&PeerTranscodeRequest::InspectAllApps, &app_wire).is_err()
+    );
+
+    let inspection = TranscodeAppsInspection {
+        apps: vec![app_paths.clone()],
+    };
+    assert_eq!(inspection.get(TranscodeAppId::Jellyfin), Some(&app_paths));
+    assert_eq!(inspection.get(TranscodeAppId::Silo), None);
+
+    let all_wire = PeerTranscodeResponse::AppsInspection(inspection.clone())
+        .serialize_wire_output()
+        .unwrap();
+    let decoded_all =
+        decode_peer_transcode_response(&PeerTranscodeRequest::InspectAllApps, &all_wire)
+            .unwrap()
+            .into_apps_inspection()
+            .unwrap();
+    assert_eq!(decoded_all, inspection);
+
+    // Untagged fallback decode
+    let untagged_all = serde_json::to_string(&inspection).unwrap();
+    let decoded_untagged =
+        decode_peer_transcode_response(&PeerTranscodeRequest::InspectAllApps, &untagged_all)
+            .unwrap()
+            .into_apps_inspection()
+            .unwrap();
+    assert_eq!(decoded_untagged, inspection);
+}
+
+#[tokio::test]
+async fn unix_socket_roundtrip_multi_app_helpers_and_not_supported_errors() {
+    let _env_guard = ENV_TEST_MUTEX.lock().await;
+    let fx = TranscodeFixture::new();
+    fx.create_dir(DEFAULT_JELLYFIN_TRANSCODE_DIR);
+    let mgr = Arc::new(fx.manager());
+
+    let sock_dir = PathBuf::from(format!(
+        "/tmp/af-pt-ma-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    fs::create_dir_all(&sock_dir).expect("create short sock dir");
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).expect("chmod sock dir");
+    let sock_path = sock_dir.join("r.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind test runner socket");
+    let router = build_runner_router().layer(Extension(mgr));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _ = serve_runner_connections(listener, router, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+
+    let prev_sock = env::var_os("AETHERFLOW_RUNNER_SOCK");
+    env::set_var("AETHERFLOW_RUNNER_SOCK", &sock_path);
+
+    let result = std::panic::AssertUnwindSafe(async {
+        // inspect_app_paths(Jellyfin) routes to existing Jellyfin inspection
+        let jf = crate::inspect_app_paths(TranscodeAppId::Jellyfin)
+            .await
+            .expect("inspect jellyfin via app helper");
+        assert_eq!(jf.app, TranscodeAppId::Jellyfin);
+        assert!(jf.installed);
+        assert_eq!(jf.transcoding_temp_path, DEFAULT_JELLYFIN_TRANSCODE_DIR);
+        assert_eq!(jf.uid, Some(108));
+        assert_eq!(jf.gid, Some(114));
+
+        // inspect_all_apps returns ordered entries for every TranscodeAppId::ALL
+        let all = crate::inspect_all_apps()
+            .await
+            .expect("inspect all apps via helper");
+        assert_eq!(all.apps.len(), TranscodeAppId::ALL.len());
+        assert_eq!(all.apps[0].app, TranscodeAppId::Jellyfin);
+        assert_eq!(all.apps[1].app, TranscodeAppId::Silo);
+        assert!(all.apps[0].installed);
+        assert!(!all.apps[1].installed);
+
+        // Silo operations return typed NotSupported preserved over Unix socket
+        for err in [
+            crate::inspect_app_paths(TranscodeAppId::Silo)
+                .await
+                .unwrap_err(),
+            crate::enable_app(TranscodeAppId::Silo).await.unwrap_err(),
+            crate::disable_app(TranscodeAppId::Silo).await.unwrap_err(),
+            crate::restart_app_if_idle(TranscodeAppId::Silo)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(err.is_not_supported(), "expected NotSupported, got {err:?}");
+            assert_eq!(err.error_code(), "not_supported");
+            assert_eq!(err.http_status(), StatusCode::NOT_IMPLEMENTED);
+        }
+
+        // export_app_transcode_dirs with uniform uid/gid routes to existing export path
+        let uniform = crate::export_app_transcode_dirs(
+            "media-ma",
+            "10.231.0.2",
+            vec![TranscodeExportEntry {
+                path: DEFAULT_JELLYFIN_TRANSCODE_DIR.to_string(),
+                uid: 108,
+                gid: 114,
+            }],
+        )
+        .await
+        .expect("uniform uid/gid export should succeed");
+        assert!(uniform.changed);
+
+        // export_app_transcode_dirs with mixed uid/gid returns typed NotSupported
+        let mixed_err = crate::export_app_transcode_dirs(
+            "media-ma",
+            "10.231.0.2",
+            vec![
+                TranscodeExportEntry {
+                    path: DEFAULT_JELLYFIN_TRANSCODE_DIR.to_string(),
+                    uid: 108,
+                    gid: 114,
+                },
+                TranscodeExportEntry {
+                    path: "/var/cache/silo/transcode".to_string(),
+                    uid: 109,
+                    gid: 115,
+                },
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            mixed_err.is_not_supported(),
+            "expected NotSupported for mixed uid/gid, got {mixed_err:?}"
+        );
+        assert_eq!(mixed_err.error_code(), "not_supported");
+        assert_eq!(mixed_err.http_status(), StatusCode::NOT_IMPLEMENTED);
+
+        // Empty entries rejected as InvalidInput
+        let empty_err = crate::export_app_transcode_dirs("media-ma", "10.231.0.2", vec![])
+            .await
+            .unwrap_err();
+        assert!(empty_err.is_invalid_input());
+        assert_eq!(empty_err.http_status(), StatusCode::BAD_REQUEST);
+    });
+    let outcome = futures::FutureExt::catch_unwind(result).await;
+
+    if let Some(prev) = prev_sock {
+        env::set_var("AETHERFLOW_RUNNER_SOCK", prev);
+    } else {
+        env::remove_var("AETHERFLOW_RUNNER_SOCK");
+    }
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+    let _ = fs::remove_dir_all(&sock_dir);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}

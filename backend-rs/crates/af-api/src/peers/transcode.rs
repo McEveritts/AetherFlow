@@ -6771,7 +6771,9 @@ fn map_transcode_runner_error(err: PeerTranscodeError, server: &str, step: &str)
         }
         PeerTranscodeError::NotFound(msg) => PeerError::not_found(server, step, msg),
         PeerTranscodeError::Busy(msg) => PeerError::busy(server, step, msg),
-        PeerTranscodeError::Runtime(msg) => PeerError::internal(server, step, msg),
+        PeerTranscodeError::NotSupported(msg) | PeerTranscodeError::Runtime(msg) => {
+            PeerError::internal(server, step, msg)
+        }
     }
 }
 

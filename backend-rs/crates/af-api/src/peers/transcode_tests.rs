@@ -210,6 +210,12 @@ impl FakePeerTranscodeRunner {
             PeerTranscodeRequest::RemoveBindMedia { .. } => "remove_bind_media",
             PeerTranscodeRequest::ScheduleApiRestart => "schedule_api_restart",
             PeerTranscodeRequest::CleanupParityFile { .. } => "cleanup_parity_file",
+            PeerTranscodeRequest::InspectAppPaths { .. } => "inspect_app_paths",
+            PeerTranscodeRequest::InspectAllApps => "inspect_all_apps",
+            PeerTranscodeRequest::EnableApp { .. } => "enable_app",
+            PeerTranscodeRequest::DisableApp { .. } => "disable_app",
+            PeerTranscodeRequest::RestartAppIfIdle { .. } => "restart_app_if_idle",
+            PeerTranscodeRequest::ExportAppTranscodeDirs { .. } => "export_app_transcode_dirs",
         }
     }
 
@@ -414,6 +420,16 @@ impl PeerTranscodeRunner for FakePeerTranscodeRunner {
                             },
                         )),
                     }
+                }
+                PeerTranscodeRequest::InspectAppPaths { .. }
+                | PeerTranscodeRequest::InspectAllApps
+                | PeerTranscodeRequest::EnableApp { .. }
+                | PeerTranscodeRequest::DisableApp { .. }
+                | PeerTranscodeRequest::RestartAppIfIdle { .. }
+                | PeerTranscodeRequest::ExportAppTranscodeDirs { .. } => {
+                    Err(PeerTranscodeError::NotSupported(format!(
+                        "{action} is not yet stubbed in FakePeerTranscodeRunner"
+                    )))
                 }
             }
         })();
