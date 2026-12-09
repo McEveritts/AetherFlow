@@ -66,7 +66,7 @@ _af_default_release_tag() {
             fi
         fi
     done
-    printf '%s' "v4.0.9"
+    printf '%s' "v4.0.8"
 }
 
 _validate_prebuilt_tarball() {

@@ -11,7 +11,7 @@ AetherFlow release tracks are managed by the built-in Rust Release Engine (`af-r
 | Version / Track | Branch / Source | Supported | Notes |
 | :--- | :--- | :---: | :--- |
 | **`4.0.x` (`stable`)** | `master` / GitHub Releases | ✅ | Production Rust control plane track (`v4.0.7`) with SHA-256 + Sigstore/SLSA v1 verified artifacts, WAL-safe snapshots, atomic helper sync, and automatic rollback |
-| **`4.0.x` (`nightly`)** | `nightly` / Pre-Releases | ✅ | Rolling pre-release channel (`v4.0.9-nightly.<run>.<attempt>`) for early validation (retired `experimental` aliases to `nightly`) |
+| **`4.0.x` (`nightly`)** | `nightly` / Pre-Releases | ✅ | Rolling pre-release channel (`v4.0.8-nightly.<run>.<attempt>`) for early validation (retired `experimental` aliases to `nightly`) |
 | **`3.2.x`** | Historical Go Tags | ⚠️ | Security fixes land in `4.0.x`; see [`docs/upgrading.md`](./docs/upgrading.md) for the v3.2.x to v4.0.x upgrade procedure |
 | **`< 3.2.0`** | Legacy | ❌ | Unsupported legacy architecture; upgrade required |
 
