@@ -1,7 +1,7 @@
-//! Distributed Jellyfin transcoding (`/?tab=cluster`, design file 50):
-//! global transcoding switch, local transcode worker service toggle, `jellyfin-ffmpeg`
-//! version alignment table with local/proxied **Update to match** triggers, per-worker
-//! capability/grant-gated configuration cards with path-parity testing, and recent
+//! Distributed multi-app transcoding (`/?tab=cluster`, design file 50):
+//! per-app offload toggles & status (Jellyfin, Silo), local transcode worker service toggle,
+//! `jellyfin-ffmpeg` version alignment table with local/proxied **Update to match** triggers,
+//! per-worker capability/grant-gated configuration cards with path-parity testing, and recent
 //! transcode job history over local same-origin `/api/v1/admin/peers/transcode`.
 
 use super::peers::{
@@ -15,6 +15,7 @@ use super::{
 use crate::state::{app, owned_resource_reads, run_resource_read, ResourceReads};
 use crate::tabs::busy::{SetBusyGuard, ValueBusyGuard};
 use crate::tabs::l10n::{tt, tt_with, ActionMenu, EmptyState};
+use af_models::transcode_apps::TranscodeAppId;
 use af_web_core::charts::{format_duration_span, parse_utc_timestamp_str_ms};
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName};
@@ -97,8 +98,10 @@ pub fn compute_strip_summary(cfg: &TranscodeConfigResponse) -> TranscodeStripSum
         .filter(|worker| worker.enabled && worker.eligible)
         .count() as u32;
 
+    let dispatch_enabled = cfg.enabled || cfg.apps.iter().any(|app| app.enabled);
+
     TranscodeStripSummary {
-        dispatch_enabled: cfg.enabled,
+        dispatch_enabled,
         dispatcher_active: cfg.dispatcher_active,
         policy_key: dispatch_policy_label_key(&cfg.dispatch_policy),
         active_jobs: worker_active.saturating_add(local_active),
@@ -246,6 +249,21 @@ pub struct TranscodeWorkerView {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct TranscodeAppStatusView {
+    pub app: String,
+    pub display_name: String,
+    pub installed: bool,
+    pub enabled: bool,
+    pub shim_active: bool,
+    pub transcode_dir: Option<String>,
+    pub restart_required: bool,
+    pub env_access_issue: Option<String>,
+    pub shim_access_issue: Option<String>,
+    pub running_ffmpeg: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TranscodeJobView {
     pub id: String,
     pub link_id: Option<String>,
@@ -255,6 +273,8 @@ pub struct TranscodeJobView {
     pub exit_code: Option<i32>,
     pub request_id: Option<String>,
     pub ran_locally: bool,
+    #[serde(default)]
+    pub source_app: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,11 +328,18 @@ pub struct TranscodeConfigResponse {
     pub local_active_gpu_jobs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_active_cpu_jobs: Option<u32>,
+    #[serde(default)]
+    pub apps: Vec<TranscodeAppStatusView>,
     pub local: LocalTranscodeInfoView,
     pub workers: Vec<TranscodeWorkerView>,
     pub recent_jobs: Vec<TranscodeJobView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parity_result: Option<ParityTestResultView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateTranscodeAppRequest {
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +354,8 @@ pub struct UpdateTranscodeWorkerRequest {
 pub struct UpdateTranscodeConfigRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<BTreeMap<String, UpdateTranscodeAppRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_service_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -656,6 +685,209 @@ pub fn format_load_summary(
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// Returns a human-readable app display name, preferring the backend-supplied display name,
+/// then the shared `af-models` descriptor, then a capitalized fallback for future apps.
+pub fn app_display_name(app: &str, explicit_display_name: Option<&str>) -> String {
+    if let Some(name) = explicit_display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    let normalized = app.trim().to_ascii_lowercase();
+    if let Some(id) = TranscodeAppId::parse(&normalized) {
+        return id.descriptor().display_name.to_string();
+    }
+    let trimmed = app.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Returns the canonical systemd service unit for a registered app when known.
+pub fn app_service_unit(app: &str) -> Option<&'static str> {
+    TranscodeAppId::parse(&app.trim().to_ascii_lowercase()).map(|id| id.descriptor().service_unit)
+}
+
+/// Formats a recent-job `source_app` identifier into a badge label, or `None` for legacy/unattributed jobs.
+pub fn format_job_source_app(source_app: Option<&str>) -> Option<String> {
+    let raw = source_app.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(app_display_name(raw, None))
+}
+
+/// Returns per-app transcode status cards, synthesizing a legacy Jellyfin card when talking to
+/// older servers that omit the `apps` array.
+pub fn effective_transcode_apps(cfg: &TranscodeConfigResponse) -> Vec<TranscodeAppStatusView> {
+    if !cfg.apps.is_empty() {
+        return cfg.apps.clone();
+    }
+    let shim_path = cfg.shim_path.trim();
+    let shim_active = cfg
+        .jellyfin_running_ffmpeg
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|path| !path.is_empty() && !shim_path.is_empty() && path == shim_path);
+    vec![TranscodeAppStatusView {
+        app: TranscodeAppId::Jellyfin.as_str().to_string(),
+        display_name: TranscodeAppId::Jellyfin
+            .descriptor()
+            .display_name
+            .to_string(),
+        installed: true,
+        enabled: cfg.jellyfin_dropin_enabled || cfg.enabled,
+        shim_active,
+        transcode_dir: cfg
+            .local
+            .transcoding_temp_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        restart_required: cfg.jellyfin_restart_required,
+        env_access_issue: cfg.transcode_env_access_issue.clone(),
+        shim_access_issue: cfg.shim_access_issue.clone(),
+        running_ffmpeg: cfg.jellyfin_running_ffmpeg.clone(),
+    }]
+}
+
+/// Returns `true` when the app's offload switch may be toggled (uninstalled apps cannot be enabled,
+/// though an already-enabled app may always be turned off).
+pub fn can_toggle_app(app: &TranscodeAppStatusView) -> bool {
+    app.installed || app.enabled
+}
+
+/// Returns `(translation_key, v2_tone)` for an app card's shim/offload status badge.
+pub fn app_shim_status_presentation(app: &TranscodeAppStatusView) -> (&'static str, &'static str) {
+    if !app.installed {
+        ("Cluster.transcodeAppNotInstalled", "idle")
+    } else if app.shim_active {
+        ("Cluster.transcodeAppShimActive", "ok")
+    } else if app.restart_required {
+        ("Cluster.transcodeAppRestartRequiredBadge", "warn")
+    } else if app.enabled {
+        ("Cluster.transcodeAppShimInactive", "warn")
+    } else {
+        ("Cluster.transcodeAppOffloadOff", "idle")
+    }
+}
+
+/// Per-app shim/configuration problem surfaced as an inline warning callout on that app's card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppShimProblem {
+    NotRunnable(String),
+    RestartRequired(Option<String>),
+    OtherFfmpeg(String),
+    EnvNotReadable(String),
+}
+
+/// Collects active shim, restart, and environment-file problems for a single app card.
+pub fn app_shim_problems(app: &TranscodeAppStatusView, shim_path: &str) -> Vec<AppShimProblem> {
+    let mut problems = Vec::new();
+    let trimmed_shim = shim_path.trim();
+    let running = app
+        .running_ffmpeg
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if app.enabled {
+        if let Some(reason) = app
+            .shim_access_issue
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            problems.push(AppShimProblem::NotRunnable(reason.to_string()));
+        }
+    }
+
+    if app.restart_required {
+        problems.push(AppShimProblem::RestartRequired(running.map(str::to_string)));
+    } else if app.enabled && !app.shim_active {
+        if let Some(path) = running.filter(|path| trimmed_shim.is_empty() || *path != trimmed_shim)
+        {
+            problems.push(AppShimProblem::OtherFfmpeg(path.to_string()));
+        }
+    }
+
+    if app.enabled {
+        if let Some(reason) = app
+            .env_access_issue
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            problems.push(AppShimProblem::EnvNotReadable(reason.to_string()));
+        }
+    }
+
+    problems
+}
+
+/// Renders a localized warning message for a per-app [`AppShimProblem`].
+pub fn format_app_shim_problem(
+    locale: &str,
+    app: &TranscodeAppStatusView,
+    problem: &AppShimProblem,
+) -> String {
+    let name = app_display_name(&app.app, Some(&app.display_name));
+    let unit = app_service_unit(&app.app).unwrap_or(name.as_str());
+    match problem {
+        AppShimProblem::NotRunnable(reason) => translate_with(
+            locale,
+            "Cluster.transcodeAppShimNotRunnable",
+            &[("app", &name), ("reason", reason.trim_end_matches('.'))],
+        ),
+        AppShimProblem::RestartRequired(Some(path)) => translate_with(
+            locale,
+            "Cluster.transcodeAppRestartRequired",
+            &[("app", &name), ("path", path), ("unit", unit)],
+        ),
+        AppShimProblem::RestartRequired(None) => translate_with(
+            locale,
+            "Cluster.transcodeAppRestartRequiredNoPath",
+            &[("app", &name), ("unit", unit)],
+        ),
+        AppShimProblem::OtherFfmpeg(path) => translate_with(
+            locale,
+            "Cluster.transcodeAppFfmpegMismatch",
+            &[("app", &name), ("path", path)],
+        ),
+        AppShimProblem::EnvNotReadable(reason) => translate_with(
+            locale,
+            "Cluster.transcodeAppEnvNotReadable",
+            &[("app", &name), ("reason", reason.trim_end_matches('.'))],
+        ),
+    }
+}
+
+/// Surfaces `transcode.env` permission warnings on worker-only hosts where no enabled app card
+/// already reports an environment-file access issue.
+pub fn worker_only_env_access_issue(cfg: &TranscodeConfigResponse) -> Option<String> {
+    if !cfg.worker_service_enabled {
+        return None;
+    }
+    let reason = cfg
+        .transcode_env_access_issue
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let already_shown = effective_transcode_apps(cfg).iter().any(|app| {
+        app.enabled
+            && app
+                .env_access_issue
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|issue| !issue.is_empty())
+    });
+    (!already_shown).then(|| reason.to_string())
+}
+
 /// A problem that keeps Jellyfin or the local worker from using distributed transcode config.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JellyfinShimProblem {
@@ -712,34 +944,6 @@ pub fn jellyfin_shim_problem(cfg: &TranscodeConfigResponse) -> Option<JellyfinSh
     None
 }
 
-fn jellyfin_shim_warning(
-    context: crate::state::AppContext,
-    cfg: &TranscodeConfigResponse,
-) -> Option<String> {
-    Some(match jellyfin_shim_problem(cfg)? {
-        JellyfinShimProblem::NotRunnable(reason) => tt_with(
-            context,
-            "Cluster.transcodeShimNotRunnable",
-            &[("reason", reason.trim_end_matches('.'))],
-        ),
-        JellyfinShimProblem::RestartRequired(path) => tt_with(
-            context,
-            "Cluster.transcodeJellyfinRestartRequired",
-            &[("path", &path)],
-        ),
-        JellyfinShimProblem::OtherFfmpeg(path) => tt_with(
-            context,
-            "Cluster.transcodeJellyfinFfmpegMismatch",
-            &[("path", &path)],
-        ),
-        JellyfinShimProblem::EnvNotReadable(reason) => tt_with(
-            context,
-            "Cluster.transcodeEnvNotReadable",
-            &[("reason", reason.trim_end_matches('.'))],
-        ),
-    })
-}
-
 pub fn adapt_backend_badge_key(mode: Option<&str>) -> Option<&'static str> {
     match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
         Some("gpu" | "cross_gpu") => Some("Cluster.transcodeAdaptBadgeGpu"),
@@ -785,6 +989,30 @@ pub fn format_vulkan_video_tooltip(
 pub fn build_toggle_enabled_request(enabled: bool) -> UpdateTranscodeConfigRequest {
     UpdateTranscodeConfigRequest {
         enabled: Some(enabled),
+        ..Default::default()
+    }
+}
+
+/// Builds a `PUT /api/v1/admin/peers/transcode` body to toggle offloading for a single app.
+///
+/// - When the backend advertises `apps` (`backend_supports_apps == true`), sends the `apps` map
+///   and also populates the legacy `enabled` field for `jellyfin` for mixed-version safety.
+/// - When talking to an older backend that omits `apps`, sends only the legacy `enabled` field
+///   for `jellyfin` so `#[serde(deny_unknown_fields)]` on older servers stays satisfied.
+pub fn build_toggle_app_request(
+    app_id: &str,
+    enabled: bool,
+    backend_supports_apps: bool,
+) -> UpdateTranscodeConfigRequest {
+    let normalized = app_id.trim().to_ascii_lowercase();
+    if !backend_supports_apps && normalized == TranscodeAppId::Jellyfin.as_str() {
+        return build_toggle_enabled_request(enabled);
+    }
+    let mut apps = BTreeMap::new();
+    apps.insert(normalized.clone(), UpdateTranscodeAppRequest { enabled });
+    UpdateTranscodeConfigRequest {
+        enabled: (normalized == TranscodeAppId::Jellyfin.as_str()).then_some(enabled),
+        apps: Some(apps),
         ..Default::default()
     }
 }
@@ -1217,7 +1445,7 @@ fn dom_safe_id(raw: &str) -> String {
 enum TranscodeAction {
     #[default]
     Idle,
-    ToggleGlobal,
+    ToggleApp(String),
     ToggleWorkerService,
     SaveDispatchPolicy,
     SaveWorker(String),
@@ -1656,23 +1884,32 @@ pub fn TranscodeSection(
         });
     });
 
-    let toggle_global = move |_| {
-        let current = config_memo.with_untracked(|cfg| cfg.as_ref().is_some_and(|c| c.enabled));
-        let next = !current;
-        submit_put(
-            TranscodeAction::ToggleGlobal,
-            build_toggle_enabled_request(next),
-            PutSaveTarget::None,
-            Callback::new(move |(updated, _): (TranscodeConfigResponse, bool)| {
-                let key = if updated.enabled {
-                    "Cluster.transcodeGlobalEnabledToast"
-                } else {
-                    "Cluster.transcodeGlobalDisabledToast"
-                };
-                context.toast(key, false);
-            }),
-        );
-    };
+    let on_toggle_app = Callback::new(
+        move |(app_id, display_name, next): (String, String, bool)| {
+            let backend_supports_apps =
+                config_memo.with_untracked(|cfg| cfg.as_ref().is_some_and(|c| !c.apps.is_empty()));
+            let app_id_for_cb = app_id.clone();
+            let display_for_cb = display_name.clone();
+            submit_put(
+                TranscodeAction::ToggleApp(app_id.clone()),
+                build_toggle_app_request(&app_id, next, backend_supports_apps),
+                PutSaveTarget::None,
+                Callback::new(move |(updated, _): (TranscodeConfigResponse, bool)| {
+                    let effective_enabled = effective_transcode_apps(&updated)
+                        .into_iter()
+                        .find(|entry| entry.app.eq_ignore_ascii_case(&app_id_for_cb))
+                        .map(|entry| entry.enabled)
+                        .unwrap_or(next);
+                    let key = if effective_enabled {
+                        "Cluster.transcodeAppEnabledToast"
+                    } else {
+                        "Cluster.transcodeAppDisabledToast"
+                    };
+                    context.toast_with(key, &[("app", &display_for_cb)], false);
+                }),
+            );
+        },
+    );
 
     let toggle_worker_service = move |_| {
         let current = config_memo
@@ -1839,6 +2076,20 @@ pub fn TranscodeSection(
 
     let has_config = Memo::new(move |_| state.with(|s| s.config.is_some()));
 
+    let app_ids = Memo::new(move |_| {
+        state.with(|s| {
+            s.config
+                .as_ref()
+                .map(|c| {
+                    effective_transcode_apps(c)
+                        .into_iter()
+                        .map(|a| a.app)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+
     let worker_ids = Memo::new(move |_| {
         state.with(|s| {
             s.config
@@ -2003,517 +2254,419 @@ pub fn TranscodeSection(
                 </Show>
 
                 <Show when=move || has_config.get()>
-                    // 1. Global dispatcher & local worker service controls + runtime health + paths
-                    <div class="af-v2-panel af-v2-rows">
-                        <div class="af-v2-row af-cluster-toggle-row">
-                            <div class="af-cluster-row-copy">
-                                <div class="af-v2-row-title">
-                                    {move || tt(context, "Cluster.transcodeGlobalEnableLabel")}
-                                </div>
-                                <p class="af-v2-row-desc">
-                                    {move || tt(context, "Cluster.transcodeGlobalEnableHint")}
-                                </p>
-                            </div>
-                            <div class="af-cluster-row-ctl">
-                                <Show when=move || busy_action.get() == TranscodeAction::ToggleGlobal>
-                                    <span class="af-cluster-busy-note">
-                                        {move || tt(context, "Cluster.transcodeSwitchUpdating")}
-                                    </span>
-                                </Show>
-                                <input
-                                    type="checkbox"
-                                    role="switch"
-                                    data-testid="transcode-global-toggle"
-                                    class="af-v2-switch"
-                                    aria-checked=move || {
-                                        if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled)) {
-                                            "true"
-                                        } else {
-                                            "false"
-                                        }
+                    // 1. Per-app offload toggles/status + local worker service controls + runtime health
+                    <div class="af-cluster-stack">
+                        <div data-testid="transcode-apps-list" class="af-v2-panel">
+                            <For
+                                each=move || app_ids.get()
+                                key=|id| id.clone()
+                                children=move |app_id| {
+                                    view! {
+                                        <TranscodeAppCard
+                                            app_id=app_id
+                                            state=state
+                                            busy_action=busy_action
+                                            on_toggle=on_toggle_app
+                                        />
                                     }
-                                    aria-label=move || tt(context, "Cluster.transcodeGlobalEnableLabel")
-                                    disabled=move || is_mutating.get()
-                                    prop:checked=move || {
-                                        let _ = busy_action.get();
-                                        config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.enabled))
-                                    }
-                                    on:change=toggle_global
-                                />
-                            </div>
+                                }
+                            />
                         </div>
 
-                        <div class="af-v2-row af-cluster-toggle-row">
-                            <div class="af-cluster-row-copy">
-                                <div class="af-v2-row-title">
-                                    {worker_service_label}
+                        <div class="af-v2-panel af-v2-rows">
+                            <div class="af-v2-row af-cluster-toggle-row">
+                                <div class="af-cluster-row-copy">
+                                    <div class="af-v2-row-title">
+                                        {worker_service_label}
+                                    </div>
+                                    <p class="af-v2-row-desc">
+                                        {move || tt(context, "Cluster.transcodeWorkerServiceHint")}
+                                    </p>
                                 </div>
-                                <p class="af-v2-row-desc">
-                                    {move || tt(context, "Cluster.transcodeWorkerServiceHint")}
-                                </p>
-                            </div>
-                            <div class="af-cluster-row-ctl">
-                                <Show when=move || busy_action.get() == TranscodeAction::ToggleWorkerService>
-                                    <span class="af-cluster-busy-note">
-                                        {move || tt(context, "Cluster.transcodeSwitchUpdating")}
-                                    </span>
-                                </Show>
-                                <input
-                                    type="checkbox"
-                                    role="switch"
-                                    data-testid="transcode-worker-service-toggle"
-                                    class="af-v2-switch"
-                                    aria-checked=move || {
-                                        if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled)) {
-                                            "true"
-                                        } else {
-                                            "false"
-                                        }
-                                    }
-                                    aria-label=worker_service_label
-                                    disabled=move || is_mutating.get()
-                                    prop:checked=move || {
-                                        let _ = busy_action.get();
-                                        config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled))
-                                    }
-                                    on:change=toggle_worker_service
-                                />
-                            </div>
-                        </div>
-
-                        <form
-                            data-testid="transcode-dispatch-policy-panel"
-                            class="af-v2-row af-cluster-policy-row"
-                            on:submit=move |event| {
-                                event.prevent_default();
-                                on_save_dispatch_policy(());
-                            }
-                        >
-                            <div class="af-cluster-row-copy">
-                                <div class="af-cluster-title-line">
-                                    <span class="af-v2-row-title">
-                                        {move || tt(context, "Cluster.transcodeDispatchPolicyHeading")}
-                                    </span>
-                                    <Show when=move || is_dispatch_dirty.get()>
-                                        <span class="af-v2-chip af-cluster-chip-inline" data-tone="warn">
-                                            {move || tt(context, "Common.unsavedChanges")}
+                                <div class="af-cluster-row-ctl">
+                                    <Show when=move || busy_action.get() == TranscodeAction::ToggleWorkerService>
+                                        <span class="af-cluster-busy-note">
+                                            {move || tt(context, "Cluster.transcodeSwitchUpdating")}
                                         </span>
                                     </Show>
-                                    {move || {
-                                        let cfg = config_memo.get()?;
-                                        let selected = dispatch_draft.get().dispatch_policy;
-                                        matches!(selected.as_str(), "local_first" | "balanced").then(|| {
-                                            let locale = crate::tabs::l10n::locale(context);
-                                            let badge_text = local_active_jobs_tag(&locale, &cfg);
+                                    <input
+                                        type="checkbox"
+                                        role="switch"
+                                        data-testid="transcode-worker-service-toggle"
+                                        class="af-v2-switch"
+                                        aria-checked=move || {
+                                            if config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled)) {
+                                                "true"
+                                            } else {
+                                                "false"
+                                            }
+                                        }
+                                        aria-label=worker_service_label
+                                        disabled=move || is_mutating.get()
+                                        prop:checked=move || {
+                                            let _ = busy_action.get();
+                                            config_memo.with(|c| c.as_ref().is_some_and(|cfg| cfg.worker_service_enabled))
+                                        }
+                                        on:change=toggle_worker_service
+                                    />
+                                </div>
+                            </div>
+
+                            <form
+                                data-testid="transcode-dispatch-policy-panel"
+                                class="af-v2-row af-cluster-policy-row"
+                                on:submit=move |event| {
+                                    event.prevent_default();
+                                    on_save_dispatch_policy(());
+                                }
+                            >
+                                <div class="af-cluster-row-copy">
+                                    <div class="af-cluster-title-line">
+                                        <span class="af-v2-row-title">
+                                            {move || tt(context, "Cluster.transcodeDispatchPolicyHeading")}
+                                        </span>
+                                        <Show when=move || is_dispatch_dirty.get()>
+                                            <span class="af-v2-chip af-cluster-chip-inline" data-tone="warn">
+                                                {move || tt(context, "Common.unsavedChanges")}
+                                            </span>
+                                        </Show>
+                                        {move || {
+                                            let cfg = config_memo.get()?;
+                                            let selected = dispatch_draft.get().dispatch_policy;
+                                            matches!(selected.as_str(), "local_first" | "balanced").then(|| {
+                                                let locale = crate::tabs::l10n::locale(context);
+                                                let badge_text = local_active_jobs_tag(&locale, &cfg);
+                                                view! {
+                                                    <span
+                                                        data-testid="transcode-local-active-jobs-badge"
+                                                        class="af-v2-chip af-cluster-chip-inline af-v2-mono"
+                                                    >
+                                                        {badge_text}
+                                                    </span>
+                                                }
+                                            })
+                                        }}
+                                    </div>
+                                    <p class="af-v2-row-desc">
+                                        {move || tt(context, "Cluster.transcodeDispatchPolicyShortHint")}
+                                    </p>
+                                </div>
+
+                                <div class="af-cluster-policy-ctl">
+                                    <div class="af-v2-field af-cluster-policy-select-field">
+                                        <label for="cluster-transcode-dispatch-policy" class="sr-only">
+                                            {move || tt(context, "Cluster.transcodeDispatchPolicyLabel")}
+                                        </label>
+                                        <select
+                                            id="cluster-transcode-dispatch-policy"
+                                            data-testid="transcode-dispatch-policy-select"
+                                            class="af-v2-select"
+                                            disabled=move || is_mutating.get()
+                                            prop:value=move || dispatch_draft.get().dispatch_policy
+                                            on:change=move |event| {
+                                                let value = event_target_value(&event);
+                                                last_policy_focus_id.set_value(
+                                                    "cluster-transcode-dispatch-policy".to_string(),
+                                                );
+                                                state.update(|s| {
+                                                    s.update_dispatch_draft(|d| {
+                                                        d.dispatch_policy = value;
+                                                    });
+                                                });
+                                            }
+                                        >
+                                            <option value="remote_first">
+                                                {move || tt(context, "Cluster.transcodeDispatchPolicyRemoteFirst")}
+                                            </option>
+                                            <option value="local_first">
+                                                {move || tt(context, "Cluster.transcodeDispatchPolicyLocalFirst")}
+                                            </option>
+                                            <option value="balanced">
+                                                {move || tt(context, "Cluster.transcodeDispatchPolicyBalanced")}
+                                            </option>
+                                        </select>
+                                    </div>
+
+                                    <div class="af-v2-field af-cluster-num-field">
+                                        <label for="cluster-transcode-local-max-jobs">
+                                            {move || tt(context, "Cluster.transcodeLocalGpuJobsShortLabel")}
+                                        </label>
+                                        <span id="cluster-transcode-local-max-jobs-desc" class="sr-only">
+                                            {move || tt(context, "Cluster.transcodeLocalMaxJobsLabel")}
+                                        </span>
+                                        <input
+                                            id="cluster-transcode-local-max-jobs"
+                                            data-testid="transcode-local-max-jobs-input"
+                                            type="number"
+                                            min=LOCAL_MAX_JOBS_MIN.to_string()
+                                            max=LOCAL_MAX_JOBS_MAX.to_string()
+                                            inputmode="numeric"
+                                            aria-describedby="cluster-transcode-local-max-jobs-desc"
+                                            title=move || tt(context, "Cluster.transcodeLocalMaxJobsLabel")
+                                            class="af-v2-input af-cluster-num-input"
+                                            disabled=move || is_mutating.get()
+                                            prop:value=move || dispatch_draft.get().local_max_jobs_input
+                                            on:input=move |event| {
+                                                let value = event_target_value(&event);
+                                                last_policy_focus_id.set_value(
+                                                    "cluster-transcode-local-max-jobs".to_string(),
+                                                );
+                                                state.update(|s| {
+                                                    s.update_dispatch_draft(|d| {
+                                                        d.local_max_jobs_input = value;
+                                                    });
+                                                });
+                                            }
+                                        />
+                                    </div>
+
+                                    <div class="af-v2-field af-cluster-num-field">
+                                        <label for="cluster-transcode-local-max-cpu-jobs">
+                                            {move || tt(context, "Cluster.transcodeLocalCpuJobsShortLabel")}
+                                        </label>
+                                        <span id="cluster-transcode-local-max-cpu-jobs-desc" class="sr-only">
+                                            {move || tt(context, "Cluster.transcodeLocalMaxCpuJobsLabel")}
+                                        </span>
+                                        <input
+                                            id="cluster-transcode-local-max-cpu-jobs"
+                                            data-testid="transcode-local-max-cpu-jobs-input"
+                                            type="number"
+                                            min=LOCAL_MAX_JOBS_MIN.to_string()
+                                            max=LOCAL_MAX_JOBS_MAX.to_string()
+                                            inputmode="numeric"
+                                            aria-describedby="cluster-transcode-local-max-cpu-jobs-desc"
+                                            title=move || tt(context, "Cluster.transcodeLocalMaxCpuJobsLabel")
+                                            class="af-v2-input af-cluster-num-input"
+                                            disabled=move || is_mutating.get()
+                                            prop:value=move || dispatch_draft.get().local_max_cpu_jobs_input
+                                            on:input=move |event| {
+                                                let value = event_target_value(&event);
+                                                last_policy_focus_id.set_value(
+                                                    "cluster-transcode-local-max-cpu-jobs".to_string(),
+                                                );
+                                                state.update(|s| {
+                                                    s.update_dispatch_draft(|d| {
+                                                        d.local_max_cpu_jobs_input = value;
+                                                    });
+                                                });
+                                            }
+                                        />
+                                    </div>
+
+                                    <Show
+                                        when=move || {
+                                            is_dispatch_dirty.get()
+                                                || busy_action.get() == TranscodeAction::SaveDispatchPolicy
+                                        }
+                                        fallback=move || {
                                             view! {
                                                 <span
-                                                    data-testid="transcode-local-active-jobs-badge"
-                                                    class="af-v2-chip af-cluster-chip-inline af-v2-mono"
+                                                    id="cluster-transcode-dispatch-policy-status"
+                                                    role="status"
+                                                    tabindex="-1"
+                                                    data-testid="transcode-dispatch-policy-status"
+                                                    class="af-cluster-clean-status"
                                                 >
-                                                    {badge_text}
+                                                    {move || tt(context, "Common.upToDate")}
                                                 </span>
                                             }
-                                        })
-                                    }}
-                                </div>
-                                <p class="af-v2-row-desc">
-                                    {move || tt(context, "Cluster.transcodeDispatchPolicyShortHint")}
-                                </p>
-                            </div>
-
-                            <div class="af-cluster-policy-ctl">
-                                <div class="af-v2-field af-cluster-policy-select-field">
-                                    <label for="cluster-transcode-dispatch-policy" class="sr-only">
-                                        {move || tt(context, "Cluster.transcodeDispatchPolicyLabel")}
-                                    </label>
-                                    <select
-                                        id="cluster-transcode-dispatch-policy"
-                                        data-testid="transcode-dispatch-policy-select"
-                                        class="af-v2-select"
-                                        disabled=move || is_mutating.get()
-                                        prop:value=move || dispatch_draft.get().dispatch_policy
-                                        on:change=move |event| {
-                                            let value = event_target_value(&event);
-                                            last_policy_focus_id.set_value(
-                                                "cluster-transcode-dispatch-policy".to_string(),
-                                            );
-                                            state.update(|s| {
-                                                s.update_dispatch_draft(|d| {
-                                                    d.dispatch_policy = value;
-                                                });
-                                            });
                                         }
                                     >
-                                        <option value="remote_first">
-                                            {move || tt(context, "Cluster.transcodeDispatchPolicyRemoteFirst")}
-                                        </option>
-                                        <option value="local_first">
-                                            {move || tt(context, "Cluster.transcodeDispatchPolicyLocalFirst")}
-                                        </option>
-                                        <option value="balanced">
-                                            {move || tt(context, "Cluster.transcodeDispatchPolicyBalanced")}
-                                        </option>
-                                    </select>
+                                        <button
+                                            type="submit"
+                                            data-testid="transcode-dispatch-policy-save"
+                                            class="af-v2-btn af-v2-btn--sm af-cluster-policy-save"
+                                            disabled=move || is_mutating.get()
+                                        >
+                                            {move || {
+                                                if busy_action.get() == TranscodeAction::SaveDispatchPolicy {
+                                                    tt(context, "Cluster.transcodeDispatchPolicySaving")
+                                                } else {
+                                                    tt(context, "Cluster.transcodeDispatchPolicySaveAction")
+                                                }
+                                            }}
+                                        </button>
+                                    </Show>
                                 </div>
+                            </form>
 
-                                <div class="af-v2-field af-cluster-num-field">
-                                    <label for="cluster-transcode-local-max-jobs">
-                                        {move || tt(context, "Cluster.transcodeLocalGpuJobsShortLabel")}
-                                    </label>
-                                    <span id="cluster-transcode-local-max-jobs-desc" class="sr-only">
-                                        {move || tt(context, "Cluster.transcodeLocalMaxJobsLabel")}
-                                    </span>
-                                    <input
-                                        id="cluster-transcode-local-max-jobs"
-                                        data-testid="transcode-local-max-jobs-input"
-                                        type="number"
-                                        min=LOCAL_MAX_JOBS_MIN.to_string()
-                                        max=LOCAL_MAX_JOBS_MAX.to_string()
-                                        inputmode="numeric"
-                                        aria-describedby="cluster-transcode-local-max-jobs-desc"
-                                        title=move || tt(context, "Cluster.transcodeLocalMaxJobsLabel")
-                                        class="af-v2-input af-cluster-num-input"
-                                        disabled=move || is_mutating.get()
-                                        prop:value=move || dispatch_draft.get().local_max_jobs_input
-                                        on:input=move |event| {
-                                            let value = event_target_value(&event);
-                                            last_policy_focus_id.set_value(
-                                                "cluster-transcode-local-max-jobs".to_string(),
-                                            );
-                                            state.update(|s| {
-                                                s.update_dispatch_draft(|d| {
-                                                    d.local_max_jobs_input = value;
-                                                });
-                                            });
-                                        }
-                                    />
-                                </div>
+                            {move || {
+                                let cfg = config_memo.get()?;
+                                let locale = crate::tabs::l10n::locale(context);
+                                let dispatcher_badge = if cfg.dispatcher_active {
+                                    ("Cluster.transcodeStatusDispatcherActive", "ok")
+                                } else {
+                                    ("Cluster.transcodeStatusDispatcherInactive", "idle")
+                                };
+                                let shim_badge = if cfg.shim_installed {
+                                    ("Cluster.transcodeStatusShimInstalled", "ok")
+                                } else {
+                                    ("Cluster.transcodeStatusShimMissing", "idle")
+                                };
+                                let worker_badge = if cfg.worker_service_active {
+                                    ("Cluster.transcodeStatusWorkerActive", "ok")
+                                } else if cfg.worker_service_enabled {
+                                    ("Cluster.transcodeStatusWorkerEnabledStopped", "warn")
+                                } else {
+                                    ("Cluster.transcodeStatusWorkerDisabled", "idle")
+                                };
+                                let local_hw_verified = cfg.local.hw_encoders_verified;
+                                let local_adapt_badge =
+                                    adapt_backend_badge_key(cfg.local.adapt_backend_mode.as_deref());
+                                let local_vulkan_compute = cfg.local.vulkan_compute == Some(true);
+                                let local_vulkan_compute_title =
+                                    format_vulkan_compute_tooltip(cfg.local.vulkan_device.as_deref());
+                                let local_vulkan_video = cfg.local.vulkan_video == Some(true);
+                                let local_vulkan_video_title = format_vulkan_video_tooltip(
+                                    &cfg.local.vulkan_video_decode_codecs,
+                                    &cfg.local.vulkan_video_encode_codecs,
+                                );
+                                let local_load = format_load_summary(
+                                    &locale,
+                                    cfg.local.cpu_usage_pct,
+                                    cfg.local.gpu_usage_pct,
+                                    None,
+                                );
+                                let local_hw_decoders = cfg.local.hw_decoders.clone();
+                                let dispatcher_socket = cfg.dispatcher_socket.clone();
+                                let dispatcher_socket_child = dispatcher_socket.clone();
+                                let shim_path = cfg.shim_path.clone();
+                                let shim_path_child = shim_path.clone();
+                                let worker_env_warning = worker_only_env_access_issue(&cfg).map(|reason| {
+                                    tt_with(
+                                        context,
+                                        "Cluster.transcodeEnvNotReadable",
+                                        &[("reason", reason.trim_end_matches('.'))],
+                                    )
+                                });
 
-                                <div class="af-v2-field af-cluster-num-field">
-                                    <label for="cluster-transcode-local-max-cpu-jobs">
-                                        {move || tt(context, "Cluster.transcodeLocalCpuJobsShortLabel")}
-                                    </label>
-                                    <span id="cluster-transcode-local-max-cpu-jobs-desc" class="sr-only">
-                                        {move || tt(context, "Cluster.transcodeLocalMaxCpuJobsLabel")}
-                                    </span>
-                                    <input
-                                        id="cluster-transcode-local-max-cpu-jobs"
-                                        data-testid="transcode-local-max-cpu-jobs-input"
-                                        type="number"
-                                        min=LOCAL_MAX_JOBS_MIN.to_string()
-                                        max=LOCAL_MAX_JOBS_MAX.to_string()
-                                        inputmode="numeric"
-                                        aria-describedby="cluster-transcode-local-max-cpu-jobs-desc"
-                                        title=move || tt(context, "Cluster.transcodeLocalMaxCpuJobsLabel")
-                                        class="af-v2-input af-cluster-num-input"
-                                        disabled=move || is_mutating.get()
-                                        prop:value=move || dispatch_draft.get().local_max_cpu_jobs_input
-                                        on:input=move |event| {
-                                            let value = event_target_value(&event);
-                                            last_policy_focus_id.set_value(
-                                                "cluster-transcode-local-max-cpu-jobs".to_string(),
-                                            );
-                                            state.update(|s| {
-                                                s.update_dispatch_draft(|d| {
-                                                    d.local_max_cpu_jobs_input = value;
-                                                });
-                                            });
-                                        }
-                                    />
-                                </div>
-
-                                <Show
-                                    when=move || {
-                                        is_dispatch_dirty.get()
-                                            || busy_action.get() == TranscodeAction::SaveDispatchPolicy
-                                    }
-                                    fallback=move || {
-                                        view! {
-                                            <span
-                                                id="cluster-transcode-dispatch-policy-status"
-                                                role="status"
-                                                tabindex="-1"
-                                                data-testid="transcode-dispatch-policy-status"
-                                                class="af-cluster-clean-status"
-                                            >
-                                                {move || tt(context, "Common.upToDate")}
-                                            </span>
-                                        }
-                                    }
-                                >
-                                    <button
-                                        type="submit"
-                                        data-testid="transcode-dispatch-policy-save"
-                                        class="af-v2-btn af-v2-btn--sm af-cluster-policy-save"
-                                        disabled=move || is_mutating.get()
-                                    >
-                                        {move || {
-                                            if busy_action.get() == TranscodeAction::SaveDispatchPolicy {
-                                                tt(context, "Cluster.transcodeDispatchPolicySaving")
-                                            } else {
-                                                tt(context, "Cluster.transcodeDispatchPolicySaveAction")
+                                Some(view! {
+                                    <div class="af-cluster-tc-runtime">
+                                        {worker_env_warning.map(|text| {
+                                            view! {
+                                                <div
+                                                    role="status"
+                                                    data-testid="transcode-shim-warning"
+                                                    class="af-v2-callout af-cluster-inline-callout"
+                                                    data-tone="warn"
+                                                >
+                                                    <Icon name=IconName::TriangleAlert />
+                                                    <p class="af-v2-callout-body">{text}</p>
+                                                </div>
                                             }
-                                        }}
-                                    </button>
-                                </Show>
-                            </div>
-                        </form>
-
-                        {move || {
-                            let cfg = config_memo.get()?;
-                            let locale = crate::tabs::l10n::locale(context);
-                            let dispatcher_badge = if cfg.dispatcher_active {
-                                ("Cluster.transcodeStatusDispatcherActive", "ok")
-                            } else {
-                                ("Cluster.transcodeStatusDispatcherInactive", "idle")
-                            };
-                            let shim_badge = if cfg.shim_installed {
-                                ("Cluster.transcodeStatusShimInstalled", "ok")
-                            } else {
-                                ("Cluster.transcodeStatusShimMissing", "idle")
-                            };
-                            let dropin_badge = if cfg.jellyfin_dropin_enabled {
-                                ("Cluster.transcodeStatusDropinEnabled", "ok")
-                            } else {
-                                ("Cluster.transcodeStatusDropinDisabled", "idle")
-                            };
-                            let worker_badge = if cfg.worker_service_active {
-                                ("Cluster.transcodeStatusWorkerActive", "ok")
-                            } else if cfg.worker_service_enabled {
-                                ("Cluster.transcodeStatusWorkerEnabledStopped", "warn")
-                            } else {
-                                ("Cluster.transcodeStatusWorkerDisabled", "idle")
-                            };
-                            let local_hw_verified = cfg.local.hw_encoders_verified;
-                            let local_adapt_badge =
-                                adapt_backend_badge_key(cfg.local.adapt_backend_mode.as_deref());
-                            let local_vulkan_compute = cfg.local.vulkan_compute == Some(true);
-                            let local_vulkan_compute_title =
-                                format_vulkan_compute_tooltip(cfg.local.vulkan_device.as_deref());
-                            let local_vulkan_video = cfg.local.vulkan_video == Some(true);
-                            let local_vulkan_video_title = format_vulkan_video_tooltip(
-                                &cfg.local.vulkan_video_decode_codecs,
-                                &cfg.local.vulkan_video_encode_codecs,
-                            );
-                            let local_load = format_load_summary(
-                                &locale,
-                                cfg.local.cpu_usage_pct,
-                                cfg.local.gpu_usage_pct,
-                                None,
-                            );
-                            let local_hw_decoders = cfg.local.hw_decoders.clone();
-                            let dispatcher_socket = cfg.dispatcher_socket.clone();
-                            let dispatcher_socket_child = dispatcher_socket.clone();
-                            let shim_path = cfg.shim_path.clone();
-                            let shim_path_child = shim_path.clone();
-                            let reported_ffmpeg = cfg
-                                .jellyfin_reported_ffmpeg
-                                .clone()
-                                .filter(|s| !s.trim().is_empty());
-                            let shim_warning = jellyfin_shim_warning(context, &cfg);
-                            let mut local_paths = Vec::new();
-                            if let Some(tx) = cfg
-                                .local
-                                .transcoding_temp_path
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                local_paths.push(tx.to_string());
-                            }
-                            if let Some(tmp) = cfg
-                                .local
-                                .tmp_dir
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                local_paths.push(tmp.to_string());
-                            }
-
-                            Some(view! {
-                                <div class="af-cluster-tc-runtime">
-                                    {shim_warning.map(|text| {
-                                        view! {
-                                            <div
-                                                role="status"
-                                                data-testid="transcode-shim-warning"
-                                                class="af-v2-callout af-cluster-inline-callout"
-                                                data-tone="warn"
-                                            >
-                                                <Icon name=IconName::TriangleAlert />
-                                                <p class="af-v2-callout-body">{text}</p>
+                                        })}
+                                        <div class="af-cluster-tc-health">
+                                            <div class="af-cluster-tc-health-chips">
+                                                <span
+                                                    class="af-v2-chip af-cluster-chip-inline"
+                                                    data-tone=dispatcher_badge.1
+                                                >
+                                                    <span class="af-v2-dot" data-tone=dispatcher_badge.1 aria-hidden="true"></span>
+                                                    {move || tt(context, dispatcher_badge.0)}
+                                                </span>
+                                                <span
+                                                    class="af-v2-chip af-cluster-chip-inline"
+                                                    data-tone=shim_badge.1
+                                                >
+                                                    <span class="af-v2-dot" data-tone=shim_badge.1 aria-hidden="true"></span>
+                                                    {move || tt(context, shim_badge.0)}
+                                                </span>
+                                                <span
+                                                    class="af-v2-chip af-cluster-chip-inline"
+                                                    data-tone=worker_badge.1
+                                                >
+                                                    <span class="af-v2-dot" data-tone=worker_badge.1 aria-hidden="true"></span>
+                                                    {move || tt(context, worker_badge.0)}
+                                                </span>
+                                                {local_hw_verified.then(|| {
+                                                    view! {
+                                                        <span class="af-v2-chip af-cluster-chip-inline" data-tone="ok">
+                                                            {move || tt(context, "Cluster.transcodeHwVerifiedBadge")}
+                                                        </span>
+                                                    }
+                                                })}
+                                                {local_adapt_badge.map(|badge_key| {
+                                                    view! {
+                                                        <span class="af-v2-chip af-cluster-chip-inline">
+                                                            {move || tt(context, badge_key)}
+                                                        </span>
+                                                    }
+                                                })}
+                                                {local_vulkan_compute.then(|| {
+                                                    view! {
+                                                        <span
+                                                            class="af-v2-chip af-cluster-chip-inline"
+                                                            data-tone="ok"
+                                                            data-testid="transcode-local-vulkan-compute-badge"
+                                                            title=local_vulkan_compute_title
+                                                        >
+                                                            {move || tt(context, "Cluster.transcodeVulkanComputeBadge")}
+                                                        </span>
+                                                    }
+                                                })}
+                                                {local_vulkan_video.then(|| {
+                                                    view! {
+                                                        <span
+                                                            class="af-v2-chip af-cluster-chip-inline"
+                                                            data-testid="transcode-local-vulkan-video-badge"
+                                                            title=local_vulkan_video_title
+                                                        >
+                                                            {move || tt(context, "Cluster.transcodeVulkanVideoBadge")}
+                                                        </span>
+                                                    }
+                                                })}
                                             </div>
-                                        }
-                                    })}
-                                    <div class="af-cluster-tc-health">
-                                        <div class="af-cluster-tc-health-chips">
-                                            <span
-                                                class="af-v2-chip af-cluster-chip-inline"
-                                                data-tone=dispatcher_badge.1
-                                            >
-                                                <span class="af-v2-dot" data-tone=dispatcher_badge.1 aria-hidden="true"></span>
-                                                {move || tt(context, dispatcher_badge.0)}
-                                            </span>
-                                            <span
-                                                class="af-v2-chip af-cluster-chip-inline"
-                                                data-tone=shim_badge.1
-                                            >
-                                                <span class="af-v2-dot" data-tone=shim_badge.1 aria-hidden="true"></span>
-                                                {move || tt(context, shim_badge.0)}
-                                            </span>
-                                            <span
-                                                class="af-v2-chip af-cluster-chip-inline"
-                                                data-tone=dropin_badge.1
-                                            >
-                                                <span class="af-v2-dot" data-tone=dropin_badge.1 aria-hidden="true"></span>
-                                                {move || tt(context, dropin_badge.0)}
-                                            </span>
-                                            <span
-                                                class="af-v2-chip af-cluster-chip-inline"
-                                                data-tone=worker_badge.1
-                                            >
-                                                <span class="af-v2-dot" data-tone=worker_badge.1 aria-hidden="true"></span>
-                                                {move || tt(context, worker_badge.0)}
-                                            </span>
-                                            {local_hw_verified.then(|| {
-                                                view! {
-                                                    <span class="af-v2-chip af-cluster-chip-inline" data-tone="ok">
-                                                        {move || tt(context, "Cluster.transcodeHwVerifiedBadge")}
-                                                    </span>
-                                                }
-                                            })}
-                                            {local_adapt_badge.map(|badge_key| {
-                                                view! {
-                                                    <span class="af-v2-chip af-cluster-chip-inline">
-                                                        {move || tt(context, badge_key)}
-                                                    </span>
-                                                }
-                                            })}
-                                            {local_vulkan_compute.then(|| {
+                                            {local_load.map(|load_text| {
                                                 view! {
                                                     <span
-                                                        class="af-v2-chip af-cluster-chip-inline"
-                                                        data-tone="ok"
-                                                        data-testid="transcode-local-vulkan-compute-badge"
-                                                        title=local_vulkan_compute_title
+                                                        data-testid="transcode-local-load"
+                                                        class="af-v2-mono af-cluster-load-meta"
                                                     >
-                                                        {move || tt(context, "Cluster.transcodeVulkanComputeBadge")}
-                                                    </span>
-                                                }
-                                            })}
-                                            {local_vulkan_video.then(|| {
-                                                view! {
-                                                    <span
-                                                        class="af-v2-chip af-cluster-chip-inline"
-                                                        data-testid="transcode-local-vulkan-video-badge"
-                                                        title=local_vulkan_video_title
-                                                    >
-                                                        {move || tt(context, "Cluster.transcodeVulkanVideoBadge")}
+                                                        {load_text}
                                                     </span>
                                                 }
                                             })}
                                         </div>
-                                        {local_load.map(|load_text| {
+                                        <dl class="af-v2-facts af-cluster-tc-facts" data-cols="2">
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">
+                                                    {move || tt(context, "Cluster.transcodeDispatcherSocketLabel")}
+                                                </dt>
+                                                <dd class="af-v2-fact-value">
+                                                    <span class="af-v2-mono" title=dispatcher_socket>
+                                                        {dispatcher_socket_child}
+                                                    </span>
+                                                </dd>
+                                            </div>
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">
+                                                    {move || tt(context, "Cluster.transcodeShimPathLabel")}
+                                                </dt>
+                                                <dd class="af-v2-fact-value">
+                                                    <span class="af-v2-mono" title=shim_path>
+                                                        {shim_path_child}
+                                                    </span>
+                                                </dd>
+                                            </div>
+                                        </dl>
+                                        {(!local_hw_decoders.is_empty()).then(|| {
+                                            let decoders_text = local_hw_decoders.join(" · ");
                                             view! {
-                                                <span
-                                                    data-testid="transcode-local-load"
-                                                    class="af-v2-mono af-cluster-load-meta"
+                                                <div
+                                                    data-testid="transcode-local-hw-decoders"
+                                                    class="af-cluster-tc-decoders"
                                                 >
-                                                    {load_text}
-                                                </span>
+                                                    <span class="af-v2-fact-label">
+                                                        {move || tt(context, "Cluster.transcodeHwDecodersLabel")}
+                                                    </span>
+                                                    <span class="af-v2-mono">{decoders_text}</span>
+                                                </div>
                                             }
                                         })}
                                     </div>
-                                    <dl class="af-v2-facts af-cluster-tc-facts" data-cols="2">
-                                        <div class="af-v2-fact">
-                                            <dt class="af-v2-fact-label">
-                                                {move || tt(context, "Cluster.transcodeDispatcherSocketLabel")}
-                                            </dt>
-                                            <dd class="af-v2-fact-value">
-                                                <span class="af-v2-mono" title=dispatcher_socket>
-                                                    {dispatcher_socket_child}
-                                                </span>
-                                            </dd>
-                                        </div>
-                                        <div class="af-v2-fact">
-                                            <dt class="af-v2-fact-label">
-                                                {move || tt(context, "Cluster.transcodeShimPathLabel")}
-                                            </dt>
-                                            <dd class="af-v2-fact-value">
-                                                <span class="af-v2-mono" title=shim_path>
-                                                    {shim_path_child}
-                                                </span>
-                                            </dd>
-                                        </div>
-                                    </dl>
-                                    <dl class="af-v2-facts af-cluster-tc-facts" data-cols="2">
-                                        <div class="af-v2-fact">
-                                            <dt class="af-v2-fact-label">
-                                                {move || tt(context, "Cluster.transcodeJellyfinReportedLabel")}
-                                            </dt>
-                                            <dd class="af-v2-fact-value">
-                                                {match reported_ffmpeg {
-                                                    Some(reported) => {
-                                                        let reported_title = reported.clone();
-                                                        view! {
-                                                            <span class="af-v2-mono" title=reported_title>
-                                                                {reported}
-                                                            </span>
-                                                        }.into_any()
-                                                    }
-                                                    None => view! {
-                                                        <span class="af-cluster-faint">"—"</span>
-                                                    }.into_any(),
-                                                }}
-                                            </dd>
-                                        </div>
-                                        <div class="af-v2-fact">
-                                            <dt class="af-v2-fact-label">
-                                                {move || tt(context, "Cluster.transcodeLocalPathsLabel")}
-                                            </dt>
-                                            <dd class="af-v2-fact-value">
-                                                {if local_paths.is_empty() {
-                                                    view! {
-                                                        <span class="af-cluster-faint">"—"</span>
-                                                    }.into_any()
-                                                } else {
-                                                    view! {
-                                                        <div class="af-cluster-tc-path-stack">
-                                                            {local_paths
-                                                                .into_iter()
-                                                                .map(|path| {
-                                                                    let path_title = path.clone();
-                                                                    view! {
-                                                                        <span class="af-v2-mono" title=path_title>
-                                                                            {path}
-                                                                        </span>
-                                                                    }
-                                                                })
-                                                                .collect_view()}
-                                                        </div>
-                                                    }.into_any()
-                                                }}
-                                            </dd>
-                                        </div>
-                                    </dl>
-                                    {(!local_hw_decoders.is_empty()).then(|| {
-                                        let decoders_text = local_hw_decoders.join(" · ");
-                                        view! {
-                                            <div
-                                                data-testid="transcode-local-hw-decoders"
-                                                class="af-cluster-tc-decoders"
-                                            >
-                                                <span class="af-v2-fact-label">
-                                                    {move || tt(context, "Cluster.transcodeHwDecodersLabel")}
-                                                </span>
-                                                <span class="af-v2-mono">{decoders_text}</span>
-                                            </div>
-                                        }
-                                    })}
-                                </div>
-                            })
-                        }}
+                                })
+                            }}
+                        </div>
                     </div>
                 </Show>
             </section>
@@ -2826,6 +2979,7 @@ pub fn TranscodeSection(
                                 <table class="af-v2-table">
                                     <thead>
                                         <tr>
+                                            <th>{move || tt(context, "Cluster.transcodeJobColApp")}</th>
                                             <th>{move || tt(context, "Cluster.transcodeJobColTarget")}</th>
                                             <th>{move || tt(context, "Cluster.transcodeJobColStarted")}</th>
                                             <th>{move || tt(context, "Cluster.transcodeJobColEnded")}</th>
@@ -3182,10 +3336,322 @@ fn TranscodeVersionAlignRow(
 }
 
 #[component]
+fn TranscodeAppCard(
+    app_id: String,
+    state: RwSignal<TranscodeSectionState>,
+    busy_action: RwSignal<TranscodeAction>,
+    on_toggle: Callback<(String, String, bool)>,
+) -> impl IntoView {
+    let context = app();
+    let app_id_store = StoredValue::new(app_id.clone());
+    let safe_dom = dom_safe_id(&app_id);
+    let card_testid = StoredValue::new(format!("transcode-app-card-{app_id}"));
+    let installed_testid = StoredValue::new(format!("transcode-app-installed-{app_id}"));
+    let shim_status_testid = StoredValue::new(format!("transcode-app-shim-status-{app_id}"));
+    let toggle_testid = StoredValue::new(format!("transcode-app-toggle-{app_id}"));
+    let toggle_input_id = StoredValue::new(format!("cluster-transcode-app-toggle-{safe_dom}"));
+    let hint_testid = StoredValue::new(format!("transcode-app-not-installed-hint-{app_id}"));
+    let hint_id = StoredValue::new(format!("cluster-transcode-app-hint-{safe_dom}"));
+    let warning_testid = StoredValue::new(format!("transcode-app-warning-{app_id}"));
+
+    let app_entry = Memo::new(move |_| {
+        app_id_store.with_value(|id| {
+            state.with(|s| {
+                s.config.as_ref().and_then(|cfg| {
+                    effective_transcode_apps(cfg)
+                        .into_iter()
+                        .find(|entry| entry.app == *id)
+                })
+            })
+        })
+    });
+    let shim_path = Memo::new(move |_| {
+        state.with(|s| {
+            s.config
+                .as_ref()
+                .map(|cfg| cfg.shim_path.clone())
+                .unwrap_or_default()
+        })
+    });
+    let has_entry = Memo::new(move |_| app_entry.with(Option::is_some));
+    let display_name = Memo::new(move |_| {
+        app_id_store.with_value(|id| {
+            app_entry
+                .with(|entry| app_display_name(id, entry.as_ref().map(|e| e.display_name.as_str())))
+        })
+    });
+    let is_toggling = Memo::new(move |_| {
+        app_id_store.with_value(|id| {
+            matches!(
+                busy_action.get(),
+                TranscodeAction::ToggleApp(ref active) if active == id
+            )
+        })
+    });
+    let problems = Memo::new(move |_| {
+        let locale = crate::tabs::l10n::locale(context);
+        let shim = shim_path.get();
+        app_entry.with(|entry| {
+            let Some(app) = entry.as_ref() else {
+                return Vec::new();
+            };
+            app_shim_problems(app, &shim)
+                .into_iter()
+                .map(|problem| format_app_shim_problem(&locale, app, &problem))
+                .collect::<Vec<_>>()
+        })
+    });
+
+    view! {
+        <Show when=move || has_entry.get()>
+            <article
+                data-testid=card_testid.get_value()
+                class="af-cluster-worker"
+            >
+                <div class="af-cluster-worker-head">
+                    <h4 class="af-cluster-worker-name">{move || display_name.get()}</h4>
+                    {move || {
+                        let installed = app_entry.with(|e| e.as_ref().is_some_and(|a| a.installed));
+                        let (label_key, tone) = if installed {
+                            ("Cluster.transcodeAppInstalled", "ok")
+                        } else {
+                            ("Cluster.transcodeAppNotInstalled", "idle")
+                        };
+                        view! {
+                            <span
+                                data-testid=installed_testid.get_value()
+                                class="af-v2-chip af-cluster-chip-inline"
+                                data-tone=tone
+                            >
+                                <span class="af-v2-dot" data-tone=tone aria-hidden="true"></span>
+                                {move || tt(context, label_key)}
+                            </span>
+                        }
+                    }}
+                    {move || {
+                        let app = app_entry.get()?;
+                        (app.installed || app.enabled).then(|| {
+                            let (status_key, status_tone) = app_shim_status_presentation(&app);
+                            view! {
+                                <span
+                                    data-testid=shim_status_testid.get_value()
+                                    class="af-v2-chip af-cluster-chip-inline"
+                                    data-tone=status_tone
+                                >
+                                    <span class="af-v2-dot" data-tone=status_tone aria-hidden="true"></span>
+                                    {move || tt(context, status_key)}
+                                </span>
+                            }
+                        })
+                    }}
+                    <div class="af-cluster-worker-jobs">
+                        <Show when=move || is_toggling.get()>
+                            <span class="af-cluster-busy-note">
+                                {move || tt(context, "Cluster.transcodeSwitchUpdating")}
+                            </span>
+                        </Show>
+                        <input
+                            id=toggle_input_id.get_value()
+                            type="checkbox"
+                            role="switch"
+                            data-testid=toggle_testid.get_value()
+                            class="af-v2-switch"
+                            aria-checked=move || {
+                                if app_entry.with(|e| e.as_ref().is_some_and(|a| a.enabled)) {
+                                    "true"
+                                } else {
+                                    "false"
+                                }
+                            }
+                            aria-label=move || {
+                                let name = display_name.get();
+                                tt_with(context, "Cluster.transcodeAppToggleAria", &[("app", &name)])
+                            }
+                            aria-describedby=move || {
+                                app_entry
+                                    .with(|e| e.as_ref().is_some_and(|a| !a.installed))
+                                    .then(|| hint_id.get_value())
+                            }
+                            title=move || {
+                                let not_installed =
+                                    app_entry.with(|e| e.as_ref().is_some_and(|a| !a.installed));
+                                if not_installed {
+                                    let name = display_name.get();
+                                    tt_with(
+                                        context,
+                                        "Cluster.transcodeAppNotInstalledHint",
+                                        &[("app", &name)],
+                                    )
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            disabled=move || {
+                                busy_action.get() != TranscodeAction::Idle
+                                    || app_entry
+                                        .with(|e| e.as_ref().is_none_or(|a| !can_toggle_app(a)))
+                            }
+                            prop:checked=move || {
+                                let _ = busy_action.get();
+                                app_entry.with(|e| e.as_ref().is_some_and(|a| a.enabled))
+                            }
+                            on:change=move |_| {
+                                let current_enabled = app_entry
+                                    .with_untracked(|e| e.as_ref().is_some_and(|a| a.enabled));
+                                on_toggle.run((
+                                    app_id_store.get_value(),
+                                    display_name.get_untracked(),
+                                    !current_enabled,
+                                ));
+                            }
+                        />
+                    </div>
+                </div>
+
+                {move || {
+                    let not_installed =
+                        app_entry.with(|e| e.as_ref().is_some_and(|a| !a.installed));
+                    not_installed.then(|| {
+                        let name = display_name.get();
+                        let hint_text = tt_with(
+                            context,
+                            "Cluster.transcodeAppNotInstalledHint",
+                            &[("app", &name)],
+                        );
+                        view! {
+                            <p
+                                id=hint_id.get_value()
+                                data-testid=hint_testid.get_value()
+                                class="af-cluster-submeta af-cluster-worker-note"
+                            >
+                                {hint_text}
+                            </p>
+                        }
+                    })
+                }}
+
+                {move || {
+                    let messages = problems.get();
+                    (!messages.is_empty()).then(|| {
+                        view! {
+                            <div class="af-cluster-stack-sm">
+                                {messages
+                                    .into_iter()
+                                    .map(|text| {
+                                        view! {
+                                            <div
+                                                role="status"
+                                                data-testid=warning_testid.get_value()
+                                                class="af-v2-callout af-cluster-worker-callout"
+                                                data-tone="warn"
+                                            >
+                                                <Icon name=IconName::TriangleAlert />
+                                                <p class="af-v2-callout-body">{text}</p>
+                                            </div>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </div>
+                        }
+                    })
+                }}
+
+                {move || {
+                    let app = app_entry.get()?;
+                    let transcode_dir = app
+                        .transcode_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let running_ffmpeg = app
+                        .running_ffmpeg
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let show_facts = app.installed
+                        || app.enabled
+                        || transcode_dir.is_some()
+                        || running_ffmpeg.is_some();
+                    show_facts.then(|| {
+                        let (status_key, status_tone) = app_shim_status_presentation(&app);
+                        view! {
+                            <div class="af-cluster-worker-fields">
+                                <div class="af-cluster-worker-facts">
+                                    <div class="af-v2-field">
+                                        <span class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.transcodeAppTranscodeDirLabel")}
+                                        </span>
+                                        {match transcode_dir {
+                                            Some(dir) => {
+                                                let dir_title = dir.clone();
+                                                view! {
+                                                    <span
+                                                        class="af-v2-mono af-cluster-field-val"
+                                                        title=dir_title
+                                                    >
+                                                        {dir}
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            }
+                                            None => view! {
+                                                <span class="af-cluster-faint">"—"</span>
+                                            }
+                                            .into_any(),
+                                        }}
+                                    </div>
+
+                                    <div class="af-v2-field">
+                                        <span class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.transcodeAppShimStatusLabel")}
+                                        </span>
+                                        <span class="af-v2-status af-cluster-field-val" data-tone=status_tone>
+                                            <span class="af-v2-dot" data-tone=status_tone aria-hidden="true"></span>
+                                            {move || tt(context, status_key)}
+                                        </span>
+                                    </div>
+
+                                    <div class="af-v2-field">
+                                        <span class="af-v2-fact-label">
+                                            {move || tt(context, "Cluster.transcodeAppRunningFfmpegLabel")}
+                                        </span>
+                                        {match running_ffmpeg {
+                                            Some(ffmpeg) => {
+                                                let ffmpeg_title = ffmpeg.clone();
+                                                view! {
+                                                    <span
+                                                        class="af-v2-mono af-cluster-field-val"
+                                                        title=ffmpeg_title
+                                                    >
+                                                        {ffmpeg}
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            }
+                                            None => view! {
+                                                <span class="af-cluster-faint">"—"</span>
+                                            }
+                                            .into_any(),
+                                        }}
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    })
+                }}
+            </article>
+        </Show>
+    }
+}
+
+#[component]
 fn TranscodeRecentJobRow(job_id: String, state: RwSignal<TranscodeSectionState>) -> impl IntoView {
     let context = app();
     let job_id_store = StoredValue::new(job_id.clone());
     let row_testid = format!("transcode-job-row-{job_id}");
+    let source_app_testid = StoredValue::new(format!("transcode-job-source-app-{job_id}"));
 
     let job_memo = Memo::new(move |_| {
         job_id_store.with_value(|id| {
@@ -3210,6 +3676,29 @@ fn TranscodeRecentJobRow(job_id: String, state: RwSignal<TranscodeSectionState>)
 
     view! {
         <tr data-testid=row_testid>
+            <td class="af-cluster-nowrap">
+                {move || {
+                    let app_label = job_memo.with(|j| {
+                        j.as_ref()
+                            .and_then(|job| format_job_source_app(job.source_app.as_deref()))
+                    });
+                    match app_label {
+                        Some(label) => view! {
+                            <span
+                                data-testid=source_app_testid.get_value()
+                                class="af-v2-chip af-cluster-chip-inline"
+                            >
+                                {label}
+                            </span>
+                        }
+                        .into_any(),
+                        None => view! {
+                            <span class="af-cluster-faint">"—"</span>
+                        }
+                        .into_any(),
+                    }
+                }}
+            </td>
             <td>
                 {move || {
                     let locale = crate::tabs::l10n::locale(context);
@@ -4483,5 +4972,290 @@ mod tests {
         assert_eq!(summary_disabled.job_slots, 6);
         assert_eq!(summary_disabled.total_workers, 1);
         assert_eq!(summary_disabled.eligible_workers, 0);
+
+        // Multi-app backend where Silo is enabled marks dispatch_enabled in strip summary.
+        let silo_only = TranscodeConfigResponse {
+            enabled: false,
+            dispatcher_active: true,
+            apps: vec![
+                TranscodeAppStatusView {
+                    app: "jellyfin".into(),
+                    display_name: "Jellyfin".into(),
+                    installed: false,
+                    enabled: false,
+                    ..Default::default()
+                },
+                TranscodeAppStatusView {
+                    app: "silo".into(),
+                    display_name: "Silo".into(),
+                    installed: true,
+                    enabled: true,
+                    shim_active: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(compute_strip_summary(&silo_only).dispatch_enabled);
+    }
+
+    #[test]
+    fn parses_legacy_payload_without_apps_and_synthesizes_jellyfin_card() {
+        let legacy: TranscodeConfigResponse = serde_json::from_value(json!({
+            "enabled": true,
+            "worker_service_enabled": false,
+            "worker_service_active": false,
+            "dispatcher_active": true,
+            "dispatcher_socket": "/run/aetherflow-transcode/transcode.sock",
+            "shim_installed": true,
+            "shim_path": "/usr/lib/aetherflow/transcode/ffmpeg",
+            "jellyfin_dropin_enabled": true,
+            "jellyfin_running_ffmpeg": "/usr/lib/aetherflow/transcode/ffmpeg",
+            "jellyfin_restart_required": false,
+            "local": {
+                "server_name": "atlas",
+                "transcoding_temp_path": "/var/cache/jellyfin/transcodes"
+            },
+            "recent_jobs": [
+                {
+                    "id": "job-1",
+                    "started_at": "2026-12-08T10:00:00Z",
+                    "ran_locally": true
+                }
+            ]
+        }))
+        .expect("legacy payload should deserialize");
+
+        assert!(legacy.apps.is_empty());
+        assert_eq!(legacy.recent_jobs[0].source_app, None);
+        assert_eq!(
+            format_job_source_app(legacy.recent_jobs[0].source_app.as_deref()),
+            None
+        );
+
+        let apps = effective_transcode_apps(&legacy);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].app, "jellyfin");
+        assert_eq!(apps[0].display_name, "Jellyfin");
+        assert!(apps[0].installed);
+        assert!(apps[0].enabled);
+        assert!(apps[0].shim_active);
+        assert_eq!(
+            apps[0].transcode_dir.as_deref(),
+            Some("/var/cache/jellyfin/transcodes")
+        );
+        assert_eq!(
+            apps[0].running_ffmpeg.as_deref(),
+            Some("/usr/lib/aetherflow/transcode/ffmpeg")
+        );
+    }
+
+    #[test]
+    fn parses_multi_app_payload_and_source_app_badges() {
+        let resp: TranscodeConfigResponse = serde_json::from_value(json!({
+            "enabled": true,
+            "dispatcher_active": true,
+            "shim_installed": true,
+            "shim_path": "/usr/lib/aetherflow/transcode/ffmpeg",
+            "apps": [
+                {
+                    "app": "jellyfin",
+                    "display_name": "Jellyfin",
+                    "installed": true,
+                    "enabled": true,
+                    "shim_active": true,
+                    "transcode_dir": "/var/cache/jellyfin/transcodes",
+                    "restart_required": false,
+                    "env_access_issue": null,
+                    "shim_access_issue": null,
+                    "running_ffmpeg": "/usr/lib/aetherflow/transcode/ffmpeg"
+                },
+                {
+                    "app": "silo",
+                    "display_name": "Silo",
+                    "installed": false,
+                    "enabled": false,
+                    "shim_active": false,
+                    "transcode_dir": null,
+                    "restart_required": false,
+                    "env_access_issue": null,
+                    "shim_access_issue": null,
+                    "running_ffmpeg": null
+                }
+            ],
+            "recent_jobs": [
+                {
+                    "id": "job-jf",
+                    "started_at": "2026-12-08T10:00:00Z",
+                    "ran_locally": false,
+                    "source_app": "jellyfin"
+                },
+                {
+                    "id": "job-silo",
+                    "started_at": "2026-12-08T10:05:00Z",
+                    "ran_locally": true,
+                    "source_app": "silo"
+                },
+                {
+                    "id": "job-future",
+                    "started_at": "2026-12-08T10:10:00Z",
+                    "ran_locally": true,
+                    "source_app": "emby"
+                },
+                {
+                    "id": "job-null",
+                    "started_at": "2026-12-08T10:15:00Z",
+                    "ran_locally": true,
+                    "source_app": null
+                }
+            ]
+        }))
+        .expect("multi-app payload should deserialize");
+
+        let apps = effective_transcode_apps(&resp);
+        assert_eq!(apps.len(), 2);
+        assert!(can_toggle_app(&apps[0]));
+        assert!(!can_toggle_app(&apps[1]));
+        assert_eq!(
+            app_shim_status_presentation(&apps[0]),
+            ("Cluster.transcodeAppShimActive", "ok")
+        );
+        assert_eq!(
+            app_shim_status_presentation(&apps[1]),
+            ("Cluster.transcodeAppNotInstalled", "idle")
+        );
+
+        assert_eq!(
+            format_job_source_app(resp.recent_jobs[0].source_app.as_deref()).as_deref(),
+            Some("Jellyfin")
+        );
+        assert_eq!(
+            format_job_source_app(resp.recent_jobs[1].source_app.as_deref()).as_deref(),
+            Some("Silo")
+        );
+        assert_eq!(
+            format_job_source_app(resp.recent_jobs[2].source_app.as_deref()).as_deref(),
+            Some("Emby")
+        );
+        assert_eq!(
+            format_job_source_app(resp.recent_jobs[3].source_app.as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn toggle_app_request_handles_multi_app_and_legacy_backends() {
+        // Multi-app backend toggling Silo sends only `apps.silo.enabled`.
+        let silo_req = build_toggle_app_request("silo", true, true);
+        assert_eq!(
+            serde_json::to_value(&silo_req).unwrap(),
+            json!({
+                "apps": {
+                    "silo": { "enabled": true }
+                }
+            })
+        );
+
+        // Multi-app backend toggling Jellyfin sends both `apps.jellyfin.enabled` and legacy `enabled`.
+        let jf_req = build_toggle_app_request("jellyfin", false, true);
+        assert_eq!(
+            serde_json::to_value(&jf_req).unwrap(),
+            json!({
+                "enabled": false,
+                "apps": {
+                    "jellyfin": { "enabled": false }
+                }
+            })
+        );
+
+        // Legacy backend (no `apps` in GET) toggling Jellyfin omits `apps` so `deny_unknown_fields` succeeds.
+        let legacy_jf_req = build_toggle_app_request("jellyfin", true, false);
+        assert_eq!(
+            serde_json::to_value(&legacy_jf_req).unwrap(),
+            json!({
+                "enabled": true
+            })
+        );
+    }
+
+    #[test]
+    fn app_shim_problems_and_worker_env_deduplication_behave_accurately() {
+        let shim = "/usr/lib/aetherflow/transcode/ffmpeg";
+        let mut silo = TranscodeAppStatusView {
+            app: "silo".into(),
+            display_name: "Silo".into(),
+            installed: true,
+            enabled: true,
+            shim_active: true,
+            running_ffmpeg: Some(shim.into()),
+            ..Default::default()
+        };
+        assert!(app_shim_problems(&silo, shim).is_empty());
+
+        // Shim access + env access + restart required surface together when active.
+        silo.shim_active = false;
+        silo.shim_access_issue = Some("silo cannot execute shim.".into());
+        silo.env_access_issue = Some("silo cannot read transcode.env.".into());
+        silo.restart_required = true;
+        silo.running_ffmpeg = Some("/usr/lib/jellyfin-ffmpeg/ffmpeg".into());
+        let probs = app_shim_problems(&silo, shim);
+        assert_eq!(
+            probs,
+            vec![
+                AppShimProblem::NotRunnable("silo cannot execute shim.".into()),
+                AppShimProblem::RestartRequired(Some("/usr/lib/jellyfin-ffmpeg/ffmpeg".into())),
+                AppShimProblem::EnvNotReadable("silo cannot read transcode.env.".into()),
+            ]
+        );
+        let msg = format_app_shim_problem("en", &silo, &probs[1]);
+        assert!(msg.contains("Silo"));
+        assert!(msg.contains("af-silo.service"));
+        assert!(msg.contains("/usr/lib/jellyfin-ffmpeg/ffmpeg"));
+
+        // Without restart_required, running another ffmpeg produces OtherFfmpeg.
+        silo.restart_required = false;
+        silo.shim_access_issue = None;
+        silo.env_access_issue = None;
+        assert_eq!(
+            app_shim_problems(&silo, shim),
+            vec![AppShimProblem::OtherFfmpeg(
+                "/usr/lib/jellyfin-ffmpeg/ffmpeg".into()
+            )]
+        );
+
+        // Disabled app suppresses access/mismatch warnings, but still flags restart_required.
+        silo.enabled = false;
+        silo.shim_access_issue = Some("ignored when disabled".into());
+        silo.env_access_issue = Some("ignored when disabled".into());
+        assert!(app_shim_problems(&silo, shim).is_empty());
+        silo.restart_required = true;
+        assert_eq!(
+            app_shim_problems(&silo, shim),
+            vec![AppShimProblem::RestartRequired(Some(
+                "/usr/lib/jellyfin-ffmpeg/ffmpeg".into()
+            ))]
+        );
+
+        // Worker-only env issue surfaces only when no enabled app card already shows an env issue.
+        let mut cfg = TranscodeConfigResponse {
+            worker_service_enabled: true,
+            transcode_env_access_issue: Some("cannot read transcode.env".into()),
+            apps: vec![TranscodeAppStatusView {
+                app: "silo".into(),
+                display_name: "Silo".into(),
+                installed: true,
+                enabled: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            worker_only_env_access_issue(&cfg).as_deref(),
+            Some("cannot read transcode.env")
+        );
+
+        cfg.apps[0].enabled = true;
+        cfg.apps[0].env_access_issue = Some("silo cannot read transcode.env".into());
+        assert_eq!(worker_only_env_access_issue(&cfg), None);
     }
 }

@@ -32,8 +32,8 @@ enum TargetOwnership<'a> {
     PreserveOrService(Option<&'a OwnershipMetadata>),
     /// Own as `root:aetherflow` (or `root:root` if `aetherflow` is absent) when `geteuid() == 0`.
     RootAetherflow,
-    /// Own as `root:jellyfin` (or `root:root` if `jellyfin` group is absent) when `geteuid() == 0`.
-    RootJellyfin,
+    /// Own as `root:af-transcode` (falling back to `jellyfin` then `root` if absent) when `geteuid() == 0`.
+    RootTranscodeGroup,
     /// Own as `root:root` when `geteuid() == 0`.
     RootOwned,
 }
@@ -374,9 +374,11 @@ fn apply_fd_ownership_and_mode(
                 None
             }
         }
-        TargetOwnership::RootJellyfin => {
+        TargetOwnership::RootTranscodeGroup => {
             if euid == 0 {
-                let gid = lookup_group_gid("jellyfin").unwrap_or(0) as libc::gid_t;
+                let gid = lookup_group_gid(af_models::transcode_apps::TRANSCODE_ACCESS_GROUP)
+                    .or_else(|| lookup_group_gid("jellyfin"))
+                    .unwrap_or(0) as libc::gid_t;
                 Some((0, gid))
             } else {
                 None
@@ -1586,9 +1588,9 @@ pub(crate) fn atomic_write_bytes_root_owned(
     }
 }
 
-/// Atomically writes `contents` to `target` with `root:jellyfin` ownership (when `geteuid() == 0`)
+/// Atomically writes `contents` to `target` with `root:af-transcode` ownership (when `geteuid() == 0`)
 /// and explicit `mode`.
-pub(crate) fn atomic_write_bytes_root_jellyfin(
+pub(crate) fn atomic_write_bytes_root_transcode_group(
     target: &Path,
     contents: &[u8],
     mode: u32,
@@ -1596,7 +1598,12 @@ pub(crate) fn atomic_write_bytes_root_jellyfin(
     #[cfg(unix)]
     {
         let mut slice = contents;
-        atomic_publish_from_reader_unix(&mut slice, target, mode, TargetOwnership::RootJellyfin)
+        atomic_publish_from_reader_unix(
+            &mut slice,
+            target,
+            mode,
+            TargetOwnership::RootTranscodeGroup,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -1635,9 +1642,11 @@ pub(crate) fn ensure_dir_searchable_nofollow(dir: &Path) -> ReleaseResult<bool> 
     }
 }
 
-/// Ensures an existing regular non-symlink `transcode.env` file is owned by `root:jellyfin`
-/// (when running as root) and has group-read (`0o040`) without world-write (`0o002`).
-pub(crate) fn ensure_file_root_jellyfin_readable_nofollow(path: &Path) -> ReleaseResult<bool> {
+/// Ensures an existing regular non-symlink `transcode.env` file is owned by `root:af-transcode`
+/// (when running as root) and has mode `0640` (group-read `0o040`, no world access `0o007`).
+pub(crate) fn ensure_file_root_transcode_group_readable_nofollow(
+    path: &Path,
+) -> ReleaseResult<bool> {
     #[cfg(unix)]
     {
         let file = open_existing_regular_file_nofollow(path)?;
@@ -1651,7 +1660,9 @@ pub(crate) fn ensure_file_root_jellyfin_readable_nofollow(path: &Path) -> Releas
         let mut changed = false;
         let euid = unsafe { libc::geteuid() };
         if euid == 0 {
-            let target_gid = lookup_group_gid("jellyfin").unwrap_or(0) as libc::gid_t;
+            let target_gid = lookup_group_gid(af_models::transcode_apps::TRANSCODE_ACCESS_GROUP)
+                .or_else(|| lookup_group_gid("jellyfin"))
+                .unwrap_or(0) as libc::gid_t;
             if st.st_uid != 0 || st.st_gid != target_gid {
                 if unsafe { libc::fchown(file.as_raw_fd(), 0, target_gid) } != 0 {
                     return Err(ReleaseError::io(
@@ -1663,8 +1674,8 @@ pub(crate) fn ensure_file_root_jellyfin_readable_nofollow(path: &Path) -> Releas
             }
         }
         let mode = st.st_mode & 0o7777;
-        if (mode & 0o040) == 0 || (mode & 0o002) != 0 {
-            let new_mode = (mode & !0o002) | 0o040;
+        if (mode & 0o040) == 0 || (mode & 0o007) != 0 {
+            let new_mode = (mode & !0o007) | 0o040;
             if unsafe { libc::fchmod(file.as_raw_fd(), new_mode as libc::mode_t) } != 0 {
                 return Err(ReleaseError::io(
                     format!("fchmod {:o} on {}", new_mode, path.display()),
@@ -1678,6 +1689,69 @@ pub(crate) fn ensure_file_root_jellyfin_readable_nofollow(path: &Path) -> Releas
     #[cfg(not(unix))]
     {
         let _ = path;
+        Ok(false)
+    }
+}
+
+/// Ensures an existing `/run/aetherflow-transcode` runtime directory is owned by
+/// `aetherflow:af-transcode` (when `geteuid() == 0`) with mode `0750`, without following symlinks.
+/// Returns `Ok(false)` when `dir` does not exist.
+pub(crate) fn ensure_dispatcher_runtime_dir_ownership_nofollow(dir: &Path) -> ReleaseResult<bool> {
+    #[cfg(unix)]
+    {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ReleaseError::PathValidation {
+                        path: dir.to_path_buf(),
+                        reason: "refusing symlinked or non-directory dispatcher runtime path"
+                            .to_string(),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(ReleaseError::io(
+                    format!("inspecting dispatcher runtime dir {}", dir.display()),
+                    err,
+                ));
+            }
+        }
+
+        let dir_file = open_dir_nofollow(dir)?;
+        let st = fstat_fd(dir_file.as_raw_fd(), dir, "fstat dispatcher runtime dir")?;
+        let mut changed = false;
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            let target_uid = lookup_aetherflow_ugid().map(|(u, _)| u).unwrap_or(0) as libc::uid_t;
+            let target_gid = lookup_group_gid(af_models::transcode_apps::TRANSCODE_ACCESS_GROUP)
+                .or_else(|| lookup_group_gid("jellyfin"))
+                .unwrap_or(0) as libc::gid_t;
+            if st.st_uid != target_uid || st.st_gid != target_gid {
+                if unsafe { libc::fchown(dir_file.as_raw_fd(), target_uid, target_gid) } != 0 {
+                    return Err(ReleaseError::io(
+                        format!("fchown {}:{} on {}", target_uid, target_gid, dir.display()),
+                        std::io::Error::last_os_error(),
+                    ));
+                }
+                changed = true;
+            }
+        }
+        let mode = st.st_mode & 0o7777;
+        if mode != 0o750 {
+            if unsafe { libc::fchmod(dir_file.as_raw_fd(), 0o750 as libc::mode_t) } != 0 {
+                return Err(ReleaseError::io(
+                    format!("fchmod 0750 on {}", dir.display()),
+                    std::io::Error::last_os_error(),
+                ));
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
         Ok(false)
     }
 }

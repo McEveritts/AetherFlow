@@ -12,7 +12,7 @@ use af_models::{
 use af_runner::{
     decode_peer_transcode_response, HostsUpdateRequest, JellyfinTranscodePaths,
     PeerMountStateResponse, PeerNetworkRequest, PeerSentinelProbeResponse, PeerStatusResponse,
-    PeerStorageRequest, PeerTranscodeRequest,
+    PeerStorageRequest, PeerTranscodeRequest, TranscodeAppsInspection,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -395,6 +395,16 @@ pub trait RunnerClientTransport: Send + Sync {
             message: "peer-transcode inspect query is not supported by this transport".to_string(),
         })
     }
+
+    /// Inspects all registered local transcode client apps via `POST /v1/peer-transcode`
+    /// (`InspectAllApps`).
+    fn query_all_transcode_apps(&self) -> CliResult<TranscodeAppsInspection> {
+        Err(CliError::RunnerIpc {
+            endpoint: "/v1/peer-transcode".to_string(),
+            message: "peer-transcode inspect_all_apps query is not supported by this transport"
+                .to_string(),
+        })
+    }
 }
 
 /// Production Unix domain socket (`AF_UNIX`) client for `/run/aetherflow/runner.sock`.
@@ -775,6 +785,21 @@ impl RunnerClientTransport for UnixSocketRunnerClient {
             .map_err(|err| CliError::RunnerIpc {
                 endpoint: "/v1/peer-transcode".to_string(),
                 message: format!("malformed peer-transcode inspect payload: {err}"),
+            })
+    }
+
+    fn query_all_transcode_apps(&self) -> CliResult<TranscodeAppsInspection> {
+        let req = PeerTranscodeRequest::InspectAllApps;
+        let resp = Self::run_async(self.post_json_async(
+            "/v1/peer-transcode",
+            &req,
+            Duration::from_secs(20),
+        ))?;
+        decode_peer_transcode_response(&req, &resp.output)
+            .and_then(|decoded| decoded.into_apps_inspection())
+            .map_err(|err| CliError::RunnerIpc {
+                endpoint: "/v1/peer-transcode".to_string(),
+                message: format!("malformed peer-transcode inspect_all_apps payload: {err}"),
             })
     }
 

@@ -25,15 +25,16 @@ use crate::capabilities::{
     PCI_VENDOR_NVIDIA,
 };
 use crate::config::{
-    configured_real_ffmpeg_path, configured_worker_adapt_backend, configured_worker_ffmpeg_threads,
+    configured_real_ffmpeg_path, configured_worker_adapt_backend,
+    configured_worker_allowed_cwd_roots, configured_worker_ffmpeg_threads,
     configured_worker_max_jobs, configured_worker_optimize_vulkan_tonemap,
     configured_worker_socket_mode, configured_worker_socket_path, configured_worker_vulkan_compute,
-    configured_worker_vulkan_video, resolve_worker_child_cwd, validate_absolute_clean_path,
-    validate_real_ffmpeg_path, validate_safe_dir, validate_socket_mode, validate_start_request,
-    BackendAdaptMode, ConfigError, DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_JELLYFIN_CACHE_DIR,
-    DEFAULT_PROBE_TIMEOUT, DEFAULT_WORKER_MAX_JOBS, DEFAULT_WORKER_SOCKET_MODE,
-    DEFAULT_WORKER_START_FRAME_TIMEOUT, MAX_UNIX_SOCKET_PATH_BYTES, MAX_WORKER_MAX_JOBS,
-    WORKER_BASELINE_ENV_KEYS,
+    configured_worker_vulkan_video, default_allowed_cwd_roots, resolve_worker_child_cwd,
+    validate_absolute_clean_path, validate_real_ffmpeg_path, validate_safe_dir,
+    validate_socket_mode, validate_start_request, BackendAdaptMode, ConfigError,
+    DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_PROBE_TIMEOUT, DEFAULT_WORKER_MAX_JOBS,
+    DEFAULT_WORKER_SOCKET_MODE, DEFAULT_WORKER_START_FRAME_TIMEOUT, MAX_UNIX_SOCKET_PATH_BYTES,
+    MAX_WORKER_MAX_JOBS, WORKER_BASELINE_ENV_KEYS,
 };
 use crate::protocol::{
     bounded_frame_channel, encode_framed, read_frame, write_frame, ErrorKind, Frame, ProtocolError,
@@ -74,12 +75,14 @@ pub struct WorkerConfig {
     pub frame_write_timeout: Duration,
     pub render_nodes_override: Option<Vec<RenderNode>>,
     pub allowed_peer_uids: Option<Vec<u32>>,
-    /// Explicit restricted directory used as the fallback `current_dir` for spawned `ffmpeg`
-    /// children when a caller's `Start.cwd` lies outside `allowed_cwd_roots`.
+    /// Explicit worker runtime directory whose read-only mode-`0555` `empty-cwd` subdirectory
+    /// is used as the fallback `current_dir` for spawned `ffmpeg` children when a caller's
+    /// `Start.cwd` lies outside `allowed_cwd_roots`.
     /// Defaults to the validated parent directory of `socket_path`.
     pub safe_cwd: Option<PathBuf>,
     /// Optional explicit allowlist of canonicalized directory roots permitted for child `cwd`.
-    /// Defaults to `[safe_cwd, /var/cache/jellyfin]`.
+    /// Defaults to all registered app cache roots from
+    /// [`af_models::transcode_apps::descriptors`] (e.g. `/var/cache/jellyfin`, `/var/cache/silo`).
     pub allowed_cwd_roots: Option<Vec<PathBuf>>,
     /// Optional per-job `ffmpeg` thread cap applied to `-threads`, `-filter_threads`, and
     /// `-filter_complex_threads`.
@@ -109,7 +112,7 @@ impl WorkerConfig {
             render_nodes_override: None,
             allowed_peer_uids: configured_allowed_peer_uids()?,
             safe_cwd: None,
-            allowed_cwd_roots: None,
+            allowed_cwd_roots: configured_worker_allowed_cwd_roots(),
             ffmpeg_max_threads: configured_worker_ffmpeg_threads(),
             adapt_backend_mode: configured_worker_adapt_backend(),
             optimize_vulkan_tonemap: configured_worker_optimize_vulkan_tonemap(),
@@ -131,7 +134,7 @@ impl WorkerConfig {
             render_nodes_override: None,
             allowed_peer_uids: None,
             safe_cwd: None,
-            allowed_cwd_roots: None,
+            allowed_cwd_roots: configured_worker_allowed_cwd_roots(),
             ffmpeg_max_threads: None,
             adapt_backend_mode: BackendAdaptMode::Off,
             optimize_vulkan_tonemap: false,
@@ -183,11 +186,11 @@ fn current_euid() -> u32 {
 pub const ENV_WORKER_ALLOWED_PEER_UIDS: &str = "AF_TRANSCODE_ALLOWED_PEER_UIDS";
 
 /// Service account of `aetherflow-api.service`, which reaches the worker socket via
-/// `SupplementaryGroups=jellyfin` to run peer-offloaded transcode jobs.
+/// `SupplementaryGroups=af-transcode` (and `jellyfin` when applicable) to run peer-offloaded transcode jobs.
 pub const DEFAULT_API_SERVICE_USER: &str = "aetherflow";
 
-/// Default peer UID allowlist, matching the current deployment: the worker's own UID (the
-/// `jellyfin` service and its `af-transcode` shim), `root` (the privileged runner), and the
+/// Default peer UID allowlist, matching the current deployment: the worker's own UID
+/// (`jellyfin` or the `af-transcode` fallback user), `root` (the privileged runner), and the
 /// `aetherflow` API service account when it exists on this host.
 pub fn default_allowed_peer_uids(
     worker_euid: u32,
@@ -429,6 +432,11 @@ pub fn bind_worker_socket(config: &WorkerConfig) -> anyhow::Result<BoundWorkerSo
         .context("set worker socket permissions")?;
     let bound_meta = fs::symlink_metadata(&staged).context("inspect private worker socket")?;
 
+    // Create and lock down `<runtime_dir>/empty-cwd` (mode 0555) synchronously before
+    // publishing the socket so the clamped fallback directory exists with zero startup race.
+    let runtime_dir = config.safe_cwd.as_deref().unwrap_or(parent);
+    ensure_readonly_empty_cwd(runtime_dir)?;
+
     // A Unix filesystem socket can be published by linking its inode on Linux. Unlike rename,
     // this operation fails if the final name was taken. The staging guard removes the other name.
     fs::hard_link(&staged, &config.socket_path).context("publish worker socket")?;
@@ -506,6 +514,117 @@ pub async fn run_worker(
 }
 
 const MAX_MESA_SHADER_CACHE_DIR_BYTES: usize = 4096;
+
+/// Name of the empty mode-`0555` subdirectory created under the worker runtime directory
+/// (e.g. `/run/aetherflow-transcode-worker/empty-cwd`) and used as `ffmpeg`'s `current_dir`
+/// whenever a job's requested `cwd` is clamped.
+pub const WORKER_EMPTY_CWD_SUBDIR: &str = "empty-cwd";
+
+/// Creates (or validates an existing) empty read-only directory `<runtime_dir>/empty-cwd`
+/// with mode `0555`, refusing symlinks, non-directories, or non-empty directories and
+/// re-asserting `0555` permissions on every worker startup.
+///
+/// A non-root worker account (`jellyfin` or `af-transcode`) cannot create files inside a `0555`
+/// directory even as its owner, structurally blocking cwd-relative writes whenever `cwd` is
+/// clamped.
+pub fn ensure_readonly_empty_cwd(runtime_dir: &Path) -> anyhow::Result<PathBuf> {
+    let canonical_runtime = validate_safe_dir(runtime_dir)
+        .with_context(|| format!("validate worker runtime dir '{}'", runtime_dir.display()))?;
+    let empty_dir = canonical_runtime.join(WORKER_EMPTY_CWD_SUBDIR);
+
+    match fs::symlink_metadata(&empty_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing symlink at worker empty-cwd path '{}'",
+                    empty_dir.display()
+                );
+            }
+            if !meta.file_type().is_dir() {
+                anyhow::bail!(
+                    "refusing non-directory at worker empty-cwd path '{}'",
+                    empty_dir.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            match fs::DirBuilder::new().mode(0o555).create(&empty_dir) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&empty_dir).with_context(|| {
+                        format!("inspect worker empty-cwd '{}'", empty_dir.display())
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        anyhow::bail!(
+                            "refusing symlink or non-directory at worker empty-cwd '{}'",
+                            empty_dir.display()
+                        );
+                    }
+                }
+                Err(create_err) => {
+                    return Err(create_err).with_context(|| {
+                        format!("create worker empty-cwd '{}'", empty_dir.display())
+                    });
+                }
+            }
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspect worker empty-cwd '{}'", empty_dir.display()));
+        }
+    }
+
+    let dir_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&empty_dir)
+        .with_context(|| format!("open worker empty-cwd '{}'", empty_dir.display()))?;
+    let meta = dir_fd
+        .metadata()
+        .with_context(|| format!("stat worker empty-cwd '{}'", empty_dir.display()))?;
+    let euid = current_euid();
+    anyhow::ensure!(
+        meta.uid() == euid || meta.uid() == 0,
+        "worker empty-cwd '{}' must be owned by worker uid ({euid}) or root (found uid {})",
+        empty_dir.display(),
+        meta.uid()
+    );
+    if meta.uid() == euid {
+        // Re-assert mode 0555 on every startup (bypasses process umask and heals prior modes).
+        // SAFETY: `dir_fd` is a valid open directory descriptor owned by `euid`.
+        let rc = unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o555) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "set mode 0555 on worker empty-cwd '{}'",
+                    empty_dir.display()
+                )
+            });
+        }
+    }
+    let verified_mode = dir_fd
+        .metadata()
+        .with_context(|| format!("re-stat worker empty-cwd '{}'", empty_dir.display()))?
+        .mode()
+        & 0o7777;
+    anyhow::ensure!(
+        verified_mode == 0o555,
+        "worker empty-cwd '{}' must have mode 0555 (found {:04o})",
+        empty_dir.display(),
+        verified_mode
+    );
+
+    if fs::read_dir(&empty_dir)
+        .with_context(|| format!("read worker empty-cwd '{}'", empty_dir.display()))?
+        .next()
+        .is_some()
+    {
+        anyhow::bail!("worker empty-cwd '{}' must be empty", empty_dir.display());
+    }
+
+    fs::canonicalize(&empty_dir)
+        .with_context(|| format!("canonicalize worker empty-cwd '{}'", empty_dir.display()))
+}
 
 /// Safely validates and creates `MESA_SHADER_CACHE_DIR` without following symlinks on any
 /// existing path component, enforcing a 4096-byte length bound and forbidding `/`.
@@ -604,6 +723,15 @@ pub async fn serve_worker_listener(
     validated_real_ffmpeg: PathBuf,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
+    // Create/verify the non-writable mode-0555 `<runtime_dir>/empty-cwd` fallback directory
+    // before accepting any connections so clamped jobs can never write into the runtime dir.
+    let runtime_dir = config
+        .safe_cwd
+        .as_deref()
+        .or_else(|| config.socket_path.parent())
+        .context("worker has no safe runtime directory configured")?;
+    let clamped_empty_cwd = Arc::new(ensure_readonly_empty_cwd(runtime_dir)?);
+
     // Best-effort, symlink-safe creation of worker-local MESA_SHADER_CACHE_DIR once at startup.
     if let Some(cache_dir) = env::var_os("MESA_SHADER_CACHE_DIR") {
         let cache_path = Path::new(&cache_dir);
@@ -716,13 +844,15 @@ pub async fn serve_worker_listener(
 
                 let cfg = Arc::clone(&shared_cfg);
                 let ffmpeg = Arc::clone(&real_ffmpeg);
+                let empty_cwd = Arc::clone(&clamped_empty_cwd);
                 let caps = Arc::clone(&worker_capabilities);
                 let jobs = Arc::clone(&job_semaphore);
                 let conn_shutdown = shutdown_rx.clone();
 
                 connections.spawn(async move {
                     let _pending = pending_permit;
-                    handle_connection(stream, cfg, ffmpeg, caps, jobs, conn_shutdown).await;
+                    handle_connection(stream, cfg, ffmpeg, empty_cwd, caps, jobs, conn_shutdown)
+                        .await;
                 });
             }
         }
@@ -1067,6 +1197,7 @@ async fn handle_connection(
     stream: UnixStream,
     config: Arc<WorkerConfig>,
     real_ffmpeg: Arc<PathBuf>,
+    clamped_empty_cwd: Arc<PathBuf>,
     worker_capabilities: Arc<Option<TranscodeCapabilities>>,
     job_semaphore: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1159,9 +1290,12 @@ async fn handle_connection(
         }
     };
 
-    // Defense-in-depth SSRF & local-only protocol check: refuse network/socket inputs or
-    // caller attempts to widen `-protocol_whitelist` even if worker is invoked directly.
-    if let Err(reason) = argv::validate_worker_args(&start_req.args) {
+    // Defense-in-depth SSRF, local-only protocol, and generic deny-zone check: refuse
+    // network/socket inputs, caller attempts to widen `-protocol_whitelist`, or any reference
+    // into system / worker-runtime deny zones even if the worker is invoked directly.
+    if let Err(reason) =
+        argv::validate_worker_request(&start_req.args, &start_req.cwd, &start_req.env_subset)
+    {
         send_error_and_close(
             &mut writer,
             ErrorKind::InvalidRequest,
@@ -1174,32 +1308,14 @@ async fn handle_connection(
 
     // Clamp child `current_dir` to a validated safe restricted directory (never inheriting
     // arbitrary process cwd or letting caller-supplied / symlinked `cwd` escape allowed roots).
-    let fallback_safe_cwd = match config
-        .safe_cwd
-        .as_deref()
-        .or_else(|| config.socket_path.parent())
-    {
-        Some(dir) => dir.to_path_buf(),
-        None => {
-            send_error_and_close(
-                &mut writer,
-                ErrorKind::Internal,
-                "worker has no safe working directory configured".to_string(),
-                config.frame_write_timeout,
-            )
-            .await;
-            return;
-        }
-    };
+    // When clamped, the child runs inside the worker's empty mode-0555 `empty-cwd` directory
+    // instead of the writable runtime directory itself.
     let allowed_cwd_roots = match &config.allowed_cwd_roots {
         Some(roots) => roots.clone(),
-        None => vec![
-            fallback_safe_cwd.clone(),
-            PathBuf::from(DEFAULT_JELLYFIN_CACHE_DIR),
-        ],
+        None => default_allowed_cwd_roots(&clamped_empty_cwd),
     };
     let child_cwd =
-        match resolve_worker_child_cwd(&validated_cwd, &fallback_safe_cwd, &allowed_cwd_roots) {
+        match resolve_worker_child_cwd(&validated_cwd, &clamped_empty_cwd, &allowed_cwd_roots) {
             Ok(dir) => dir,
             Err(err) => {
                 send_error_and_close(
@@ -1212,11 +1328,32 @@ async fn handle_connection(
                 return;
             }
         };
-    if fs::canonicalize(&validated_cwd).ok().as_deref() != Some(child_cwd.as_path()) {
+    let cwd_was_clamped = child_cwd == *clamped_empty_cwd
+        || fs::canonicalize(&validated_cwd).ok().as_deref() != Some(child_cwd.as_path());
+    if cwd_was_clamped {
+        if let Some(rel_out) = argv::first_cwd_relative_output_path(&start_req.args) {
+            tracing::warn!(
+                requested_cwd = %validated_cwd.display(),
+                clamped_cwd = %child_cwd.display(),
+                relative_output = %rel_out,
+                "refusing cwd-relative output path when requested cwd is clamped to worker read-only empty-cwd"
+            );
+            send_error_and_close(
+                &mut writer,
+                ErrorKind::InvalidRequest,
+                format!(
+                    "refusing cwd-relative output path '{rel_out}' when requested cwd '{}' is clamped to worker read-only empty-cwd",
+                    validated_cwd.display()
+                ),
+                config.frame_write_timeout,
+            )
+            .await;
+            return;
+        }
         tracing::debug!(
             requested_cwd = %validated_cwd.display(),
             clamped_cwd = %child_cwd.display(),
-            "clamped worker child cwd to restricted safe directory"
+            "clamped worker child cwd to read-only empty-cwd directory"
         );
     }
 
@@ -1308,7 +1445,9 @@ async fn handle_connection(
     };
 
     // Defense-in-depth re-validation after argument rewrites.
-    if let Err(reason) = argv::validate_worker_args(&rewritten_args) {
+    if let Err(reason) =
+        argv::validate_worker_request(&rewritten_args, &start_req.cwd, &start_req.env_subset)
+    {
         send_error_and_close(
             &mut writer,
             ErrorKind::InvalidRequest,
@@ -1946,5 +2085,58 @@ mod tests {
             .is_err(),
             "probed vulkan_compute=Some(false) must still be enforced when caps.encoders is empty"
         );
+    }
+
+    #[test]
+    fn ensure_readonly_empty_cwd_creates_mode_0555_reasserts_and_refuses_symlinks_or_non_empty() {
+        let dir = unique_worker_test_dir("empty-cwd");
+
+        // 1. Creates <runtime_dir>/empty-cwd with mode 0555.
+        let created = ensure_readonly_empty_cwd(&dir).expect("create empty-cwd");
+        assert_eq!(
+            created,
+            fs::canonicalize(dir.join(WORKER_EMPTY_CWD_SUBDIR)).unwrap()
+        );
+        let mode = fs::symlink_metadata(&created).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o555, "empty-cwd must have mode 0555");
+
+        // 2. If permissions drift to 0755, re-asserts mode 0555 on next startup.
+        fs::set_permissions(&created, fs::Permissions::from_mode(0o755)).unwrap();
+        let reasserted = ensure_readonly_empty_cwd(&dir).expect("reassert 0555");
+        assert_eq!(reasserted, created);
+        assert_eq!(
+            fs::symlink_metadata(&created).unwrap().permissions().mode() & 0o7777,
+            0o555
+        );
+
+        // 3. Non-empty directory is refused.
+        fs::set_permissions(&created, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(created.join("stale"), b"x").unwrap();
+        assert!(
+            ensure_readonly_empty_cwd(&dir).is_err(),
+            "non-empty empty-cwd must be refused"
+        );
+        fs::set_permissions(&created, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(created.join("stale")).unwrap();
+        fs::remove_dir(&created).unwrap();
+
+        // 4. Symlink at empty-cwd is refused.
+        let target = dir.join("real-target");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, dir.join(WORKER_EMPTY_CWD_SUBDIR)).unwrap();
+        assert!(
+            ensure_readonly_empty_cwd(&dir).is_err(),
+            "symlinked empty-cwd must be refused"
+        );
+        fs::remove_file(dir.join(WORKER_EMPTY_CWD_SUBDIR)).unwrap();
+
+        // 5. Regular file at empty-cwd is refused.
+        fs::write(dir.join(WORKER_EMPTY_CWD_SUBDIR), b"not a dir").unwrap();
+        assert!(
+            ensure_readonly_empty_cwd(&dir).is_err(),
+            "regular file at empty-cwd must be refused"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -243,7 +243,8 @@ pub(super) fn open_isolated_peer_db() -> Arc<StdMutex<Connection>> {
             ended_at TEXT,
             exit_code INTEGER,
             request_id TEXT,
-            ran_locally INTEGER NOT NULL
+            ran_locally INTEGER NOT NULL,
+            source_app TEXT
         );
         "#,
     )

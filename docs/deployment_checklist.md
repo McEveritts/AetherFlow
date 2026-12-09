@@ -19,7 +19,7 @@ AetherFlow v4.0.7 replaces the legacy Go (`Gin`) + separate Next.js/PM2 stack wi
 | `/opt/AetherFlow/releases/.previous_release` | Regular file (`0644`) | Atomic `0644` text file storing the prior rollback-target `/opt/AetherFlow/releases/<epoch>` slot (`af-release` fails closed if it is a symlink; guarded by `.recovery_state.json`). |
 | `/usr/local/bin/af` | `root:root` (`0755` wrapper script, or symlink when legacy wrapper is absent) | Installed CLI entrypoint delegating to `/opt/AetherFlow/current/bin/af` (with legacy `/opt/AetherFlow/current/af` and `af-*` fallback compatibility). |
 | `/etc/aetherflow/aetherflow.env` | `root:aetherflow` (`0640` via Setup/`af-release`) or `root:root` (`0600` via `af provision`) | Protected environment file read by `systemd` PID 1 (`EnvironmentFile=`) containing `JWT_SECRET`, `AES_MASTER_KEY`, `AF_DB_PATH` / `DB_PATH` / `AETHERFLOW_DB_PATH`, and `ALLOWED_HOSTS`. Never overwritten by upgrades. |
-| `/etc/aetherflow-transcode/transcode.env` | `root:jellyfin` (`0640` in `0755` dir) | Secret-free distributed Jellyfin transcode overrides loaded by `aetherflow-api`, `aetherflow-runner`, `jellyfin`, and `af-transcode-worker` (automatically migrated from legacy `/etc/aetherflow/transcode.env` on self-update). |
+| `/etc/aetherflow-transcode/transcode.env` | `root:af-transcode` (`0640` in `0755` dir) | Secret-free distributed transcode overrides loaded by `aetherflow-api`, `aetherflow-runner`, enabled apps (`jellyfin`, `af-silo`), and `af-transcode-worker` (automatically migrated from legacy `/etc/aetherflow/transcode.env` and `root:jellyfin` on self-update). |
 | `/etc/aetherflow/log-retention.env` | `root:root` (`0644`) | Optional log-retention size/generation overrides (`AF_LOG_RETENTION_MAX_BYTES`, `AF_LOG_RETENTION_KEEP`) for `aetherflow-log-retention.service`. |
 | `/install/` | `root:root` | Per-package state root holding `.af-version` markers, `.<app>.lock` install locks, `/install/.af-package-executor.flock` serialization lock, and app runtime files. |
 | `/var/lib/aetherflow/aetherflow.sqlite` | `aetherflow:aetherflow` (`0640`) | Primary SQLite database in `WAL` mode under `StateDirectoryMode=0700` and `UMask=0027` (including `users`, `settings`, `revoked_tokens`, `admin_audit_log`, and metrics history). |
@@ -29,7 +29,7 @@ AetherFlow v4.0.7 replaces the legacy Go (`Gin`) + separate Next.js/PM2 stack wi
 
 ## 2. Environment Variables
 
-Configure core runtime variables in `/etc/aetherflow/aetherflow.env` (`0640 root:aetherflow` via `AetherFlow-Setup`/`af-release`, or `0600 root:root` via `af provision`); place transcode worker overrides in `/etc/aetherflow-transcode/transcode.env` (`0640 root:jellyfin`, migrated from `/etc/aetherflow/transcode.env` on self-update) and log retention bounds in `/etc/aetherflow/log-retention.env`.
+Configure core runtime variables in `/etc/aetherflow/aetherflow.env` (`0640 root:aetherflow` via `AetherFlow-Setup`/`af-release`, or `0600 root:root` via `af provision`); place transcode worker overrides in `/etc/aetherflow-transcode/transcode.env` (`0640 root:af-transcode`, migrated from `/etc/aetherflow/transcode.env` and `root:jellyfin` on self-update) and log retention bounds in `/etc/aetherflow/log-retention.env`.
 
 ### Core Required & Defaulted Variables
 

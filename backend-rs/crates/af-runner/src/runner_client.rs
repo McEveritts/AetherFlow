@@ -1215,6 +1215,58 @@ pub async fn dispatch_peer_transcode(
     post_runner_peer_transcode_json(req, timeout).await
 }
 
+pub async fn inspect_app_paths(
+    app: af_models::transcode_apps::TranscodeAppId,
+) -> Result<TranscodeAppPaths, PeerTranscodeError> {
+    dispatch_peer_transcode(&PeerTranscodeRequest::InspectAppPaths { app })
+        .await?
+        .into_app_paths()
+}
+
+pub async fn inspect_all_apps() -> Result<TranscodeAppsInspection, PeerTranscodeError> {
+    dispatch_peer_transcode(&PeerTranscodeRequest::InspectAllApps)
+        .await?
+        .into_apps_inspection()
+}
+
+pub async fn enable_app(
+    app: af_models::transcode_apps::TranscodeAppId,
+) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+    dispatch_peer_transcode(&PeerTranscodeRequest::EnableApp { app })
+        .await?
+        .into_mutation()
+}
+
+pub async fn disable_app(
+    app: af_models::transcode_apps::TranscodeAppId,
+) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+    dispatch_peer_transcode(&PeerTranscodeRequest::DisableApp { app })
+        .await?
+        .into_mutation()
+}
+
+pub async fn restart_app_if_idle(
+    app: af_models::transcode_apps::TranscodeAppId,
+) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+    dispatch_peer_transcode(&PeerTranscodeRequest::RestartAppIfIdle { app })
+        .await?
+        .into_mutation()
+}
+
+pub async fn export_app_transcode_dirs(
+    link_id: impl Into<String>,
+    tunnel_ip: impl Into<String>,
+    entries: Vec<af_models::transcode_apps::TranscodeExportEntry>,
+) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+    dispatch_peer_transcode(&PeerTranscodeRequest::ExportAppTranscodeDirs {
+        link_id: link_id.into(),
+        tunnel_ip: tunnel_ip.into(),
+        entries,
+    })
+    .await?
+    .into_mutation()
+}
+
 pub async fn dispatch_quota_set(username: &str, size: &str) -> anyhow::Result<()> {
     let req = QuotaRunnerRequest {
         username: username.to_string(),

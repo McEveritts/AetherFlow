@@ -106,6 +106,7 @@ pub enum PeerError {
     PayloadTooLarge(PeerErrorDetail),
     UnsupportedMediaType(PeerErrorDetail),
     Conflict(PeerErrorDetail),
+    TranscodeAppNotInstalled(PeerErrorDetail),
     Busy(PeerErrorDetail),
     Internal(PeerErrorDetail),
 }
@@ -133,6 +134,7 @@ impl PeerError {
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::UnsupportedMediaType(_) => "UNSUPPORTED_MEDIA_TYPE",
             Self::Conflict(_) => "PEER_CONFLICT",
+            Self::TranscodeAppNotInstalled(_) => "TRANSCODE_APP_NOT_INSTALLED",
             Self::Busy(_) => "PEER_BUSY",
             Self::Internal(_) => "PEER_INTERNAL_ERROR",
         }
@@ -144,7 +146,8 @@ impl PeerError {
             Self::CodeUsed(_)
             | Self::KeyMismatch(_)
             | Self::TunnelIpConflict(_)
-            | Self::Conflict(_) => StatusCode::CONFLICT,
+            | Self::Conflict(_)
+            | Self::TranscodeAppNotInstalled(_) => StatusCode::CONFLICT,
             Self::EndpointUnreachable(_) | Self::LinkDown(_) => StatusCode::BAD_GATEWAY,
             Self::HandshakeTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::VersionIncompatible(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -184,6 +187,7 @@ impl PeerError {
             | Self::PayloadTooLarge(d)
             | Self::UnsupportedMediaType(d)
             | Self::Conflict(d)
+            | Self::TranscodeAppNotInstalled(d)
             | Self::Busy(d)
             | Self::Internal(d) => d,
         }
@@ -447,6 +451,15 @@ impl PeerError {
         Self::Conflict(PeerErrorDetail::new(server, step, message, action))
     }
 
+    pub fn transcode_app_not_installed(
+        server: impl Into<String>,
+        step: impl Into<String>,
+        message: impl Into<String>,
+        action: impl Into<String>,
+    ) -> Self {
+        Self::TranscodeAppNotInstalled(PeerErrorDetail::new(server, step, message, action))
+    }
+
     pub fn busy(
         server: impl Into<String>,
         step: impl Into<String>,
@@ -516,6 +529,7 @@ impl PeerError {
                 "PAYLOAD_TOO_LARGE" => Self::PayloadTooLarge(detail),
                 "UNSUPPORTED_MEDIA_TYPE" => Self::UnsupportedMediaType(detail),
                 "PEER_CONFLICT" => Self::Conflict(detail),
+                "TRANSCODE_APP_NOT_INSTALLED" => Self::TranscodeAppNotInstalled(detail),
                 "PEER_BUSY" => Self::Busy(detail),
                 _ => Self::Internal(detail),
             };

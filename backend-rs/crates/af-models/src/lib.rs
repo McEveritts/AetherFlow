@@ -22,6 +22,7 @@ mod paths;
 mod runner;
 pub mod secret_redaction;
 mod telemetry;
+pub mod transcode_apps;
 
 pub use marketplace::*;
 #[cfg(not(target_arch = "wasm32"))]

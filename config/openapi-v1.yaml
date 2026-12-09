@@ -902,20 +902,20 @@ paths:
     servers:
       - url: /api/v1
     description: >-
-      Configure distributed Jellyfin transcoding dispatcher, local worker service, per-worker
-      weights and job caps, automatic export/mount teardown when disabling controller
-      (`enabled: false`) or worker (`worker_service_enabled: false`) roles, and path-parity checks
-      (1-second software `libx264` clip with 5-second timeout).
+      Configure multi-app distributed transcoding (Jellyfin, Silo), dispatcher lifecycle, local
+      worker service, per-worker weights and job caps, automatic export/mount teardown when
+      disabling all controller apps or worker (`worker_service_enabled: false`) roles, and
+      path-parity checks (1-second software `libx264` clip with 5-second timeout).
     get:
       tags:
         - Cluster
         - Operator
-      summary: Read distributed Jellyfin transcoding status, worker capabilities, and recent jobs
+      summary: Read distributed transcoding status, per-app shim state, worker capabilities, and recent jobs
       security:
         - cookieAuth: []
       responses:
         '200':
-          description: Current distributed transcoding configuration, worker eligibility, and recent jobs
+          description: Current distributed transcoding configuration, per-app status, worker eligibility, and recent jobs
           content:
             application/json:
               schema:
@@ -930,7 +930,7 @@ paths:
       tags:
         - Cluster
         - Operator
-      summary: Update distributed Jellyfin transcoding settings, worker configuration, or run a worker parity test
+      summary: Update distributed transcoding settings, per-app offload toggles, worker configuration, or run a worker parity test
       security:
         - cookieAuth: []
       parameters:
@@ -952,6 +952,24 @@ paths:
           $ref: '#/components/responses/Error'
         '403':
           $ref: '#/components/responses/Error'
+        '409':
+          description: >-
+            Conflict — e.g., attempting to enable distributed transcoding for a registered app
+            that is not installed on this host (`code: "TRANSCODE_APP_NOT_INSTALLED"`), or an
+            unmanaged systemd drop-in exists (`code: "PEER_CONFLICT"`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeerErrorResponse'
+        '422':
+          description: >-
+            Unprocessable Entity — e.g., attempting to enable or parity-test a worker peer that is
+            version-incompatible or does not advertise remote transcoding support
+            (`code: "VERSION_INCOMPATIBLE"`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeerErrorResponse'
         default:
           $ref: '#/components/responses/PeerError'
   /admin/peers/pairing-window:
@@ -8010,6 +8028,63 @@ components:
           type:
             - string
             - 'null'
+    PeerTranscodeAppId:
+      type: string
+      enum:
+        - jellyfin
+        - silo
+      description: Registered AF-Transcoder client application identifier.
+    PeerTranscodeAppStatus:
+      type: object
+      required:
+        - app
+        - display_name
+        - installed
+        - enabled
+        - shim_active
+        - transcode_dir
+        - restart_required
+        - env_access_issue
+        - shim_access_issue
+        - running_ffmpeg
+      properties:
+        app:
+          $ref: '#/components/schemas/PeerTranscodeAppId'
+        display_name:
+          type: string
+          description: Human-readable client application name (`Jellyfin`, `Silo`).
+        installed:
+          type: boolean
+          description: True when the app's systemd unit file is present or its service user exists on this host.
+        enabled:
+          type: boolean
+          description: True when the managed AF-Transcoder systemd drop-in is enabled for this app.
+        shim_active:
+          type: boolean
+          description: True when the running app process is executing the AF-Transcoder shim binary.
+        transcode_dir:
+          type:
+            - string
+            - 'null'
+          description: Active transcode directory inspected for this app, or null when unavailable.
+        restart_required:
+          type: boolean
+          description: True when the managed drop-in was updated on disk and the app service must be restarted when idle to activate the change.
+        env_access_issue:
+          type:
+            - string
+            - 'null'
+          description: Reason why this app's service user cannot read `transcode.env`, or null when readable.
+        shim_access_issue:
+          type:
+            - string
+            - 'null'
+          description: Reason why this app's service user cannot execute the shim binary, or null when runnable.
+        running_ffmpeg:
+          type:
+            - string
+            - 'null'
+          description: Active `ffmpeg` executable path observed for the running app process, or null when stopped or unreported.
     PeerTranscodeJob:
       type: object
       required:
@@ -8048,6 +8123,15 @@ components:
             - 'null'
         ran_locally:
           type: boolean
+        source_app:
+          type:
+            - string
+            - 'null'
+          enum:
+            - jellyfin
+            - silo
+            - null
+          description: Registered client app that originated the transcode job via `SO_PEERCRED` UID attribution, or null for legacy/unattributed jobs.
     PeerTranscodeParityResult:
       type: object
       required:
@@ -8086,6 +8170,7 @@ components:
       properties:
         enabled:
           type: boolean
+          description: True when distributed transcoding is enabled for at least one registered app.
         worker_service_enabled:
           type: boolean
         worker_service_active:
@@ -8100,18 +8185,26 @@ components:
           type: string
         jellyfin_dropin_enabled:
           type: boolean
+          deprecated: true
+          description: Legacy alias mirroring `apps[app=jellyfin].enabled`.
         jellyfin_reported_ffmpeg:
           type:
             - string
             - 'null'
+          deprecated: true
+          description: Legacy Jellyfin API-reported ffmpeg executable path.
         jellyfin_running_ffmpeg:
           type:
             - string
             - 'null'
+          deprecated: true
+          description: Legacy alias mirroring `apps[app=jellyfin].running_ffmpeg`.
         shim_access_issue:
           type:
             - string
             - 'null'
+          deprecated: true
+          description: Legacy alias mirroring `apps[app=jellyfin].shim_access_issue`.
         transcode_env_path:
           type:
             - string
@@ -8120,10 +8213,19 @@ components:
           type:
             - string
             - 'null'
+          deprecated: true
+          description: Legacy alias mirroring `apps[app=jellyfin].env_access_issue` (and worker-only `transcode.env` permission checks).
         jellyfin_restart_required:
           type: boolean
+          deprecated: true
+          description: Legacy alias mirroring `apps[app=jellyfin].restart_required`.
         api_restart_scheduled:
           type: boolean
+        apps:
+          type: array
+          description: Per-app AF-Transcoder status entries for every registered client application (`jellyfin`, `silo`).
+          items:
+            $ref: '#/components/schemas/PeerTranscodeAppStatus'
         local:
           $ref: '#/components/schemas/PeerTranscodeLocalInfo'
         workers:
@@ -8136,6 +8238,15 @@ components:
             $ref: '#/components/schemas/PeerTranscodeJob'
         parity_result:
           $ref: '#/components/schemas/PeerTranscodeParityResult'
+    UpdatePeerTranscodeApp:
+      type: object
+      required:
+        - enabled
+      properties:
+        enabled:
+          type: boolean
+          description: Enable or disable AF-Transcoder offloading for this registered application.
+      additionalProperties: false
     UpdatePeerTranscodeWorker:
       type: object
       required:
@@ -8162,7 +8273,24 @@ components:
       properties:
         enabled:
           type: boolean
-          description: Enable or disable local Jellyfin transcode dispatching. Setting `false` stops the dispatcher, removes the Jellyfin drop-in, tears down controller transcode exports, sends best-effort remote mount teardown to enabled workers, and resets worker parity state.
+          deprecated: true
+          description: Legacy alias for `apps.jellyfin.enabled`. Prefer `apps` for multi-app control. When disabling the last enabled app, stops the dispatcher, tears down controller transcode exports, sends best-effort remote mount teardown to enabled workers, and resets worker parity state.
+        jellyfin_dropin_enabled:
+          type: boolean
+          deprecated: true
+          description: Legacy alias for `apps.jellyfin.enabled`. Prefer `apps` for multi-app control.
+        apps:
+          type: object
+          description: >-
+            Per-app offload enable/disable toggles keyed by registered app ID (`jellyfin`, `silo`).
+            Attempting to enable an app that is not installed returns `409`
+            (`code: "TRANSCODE_APP_NOT_INSTALLED"`) with a typed `PeerErrorResponse`.
+          properties:
+            jellyfin:
+              $ref: '#/components/schemas/UpdatePeerTranscodeApp'
+            silo:
+              $ref: '#/components/schemas/UpdatePeerTranscodeApp'
+          additionalProperties: false
         worker_service_enabled:
           type: boolean
           description: Enable or disable `af-transcode-worker.service`. Setting `false` tears down all local worker `transcode_bind` and `transcode` NFS mounts (and deletes their `peer_mounts` rows) before stopping and removing the unit.

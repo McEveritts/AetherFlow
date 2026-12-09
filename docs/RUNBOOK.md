@@ -58,7 +58,7 @@
 | `aetherflow-api.service` | `127.0.0.1:8080` (Setup) / `0.0.0.0:8080` (bare); `<tunnel_ip>:9443` when paired | Unprivileged Rust HTTP/WS API serving external `web/dist` WASM UI and `afpeer0` peer listener (`User=aetherflow`) |
 | `aetherflow-runner.service` | `/run/aetherflow/runner.sock` | Privileged root Unix socket daemon (`aetherflow-api runner`, `0660 root:aetherflow`) |
 | `aetherflow-self-update-<command>-<channel>-<8hex>.service` | Per-launch transient systemd unit | Isolated self-updater surviving `aetherflow-runner` and `aetherflow-api` restarts |
-| `af-transcode-worker.service` (optional) | `/run/aetherflow-transcode-worker/worker.sock` | Hardened Peer Clustering Jellyfin transcode worker (`bin/af-transcode`, `User=jellyfin`, `PrivateNetwork=yes`, `/etc/aetherflow-transcode/transcode.env`) |
+| `af-transcode-worker.service` (optional) | `/run/aetherflow-transcode-worker/worker.sock` | Hardened Peer Clustering multi-app transcode worker (`bin/af-transcode`, `User=jellyfin` or fallback `af-transcode`, `Group=af-transcode`, `PrivateNetwork=yes`, `/etc/aetherflow-transcode/transcode.env`) |
 | `af` (`/opt/AetherFlow/current/bin/af`) | CLI binary (`af-cli`) | Unified administrative CLI for packages, services, quotas, backups, releases, and read-only `af cluster diagnose <link>` (`<link>` is a link ID, exact display name, or case-insensitive display name shown in **Cluster**) |
 | SQLite (`af-db`) | `/var/lib/aetherflow/aetherflow.sqlite` | Bundled WAL database (`max_size(1)` writer + `max_size(8)` reader pools) |
 | McBrowser (`af-files` + `af-api::mcbrowser`) | `/var/lib/aetherflow/mcbrowser` | Capability-scoped per-user storage (`0700`) |
