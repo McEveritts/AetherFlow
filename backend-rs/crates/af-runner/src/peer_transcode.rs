@@ -30,6 +30,9 @@ use crate::peer_storage::{
     DEFAULT_PEER_EXPORTS_DIR, DEFAULT_PEER_MOUNTS_ROOT, DEFAULT_PEER_SYSTEMD_DIR,
     PEER_MANAGED_HEADER,
 };
+use af_models::peer_managed::{
+    is_peer_transcode_managed_bytes, is_peer_transcode_managed_text, MAX_PEER_MANAGED_HEADER_LEN,
+};
 use af_models::transcode_apps::{
     app_for_path, descriptors, ShimWiring, TranscodeAppId, TranscodeExportEntry,
     TRANSCODE_ACCESS_GROUP, TRANSCODE_WORKER_FALLBACK_USER,
@@ -1181,7 +1184,7 @@ struct ManagedWorkerMountPath {
 /// - `# AetherFlow-Peer-Purpose: transcode-bind` when `Options=` includes `rw`.
 fn extract_managed_worker_mount_path(bytes: &[u8]) -> Option<ManagedWorkerMountPath> {
     let text = std::str::from_utf8(bytes).ok()?;
-    if !text.starts_with(PEER_MANAGED_HEADER) {
+    if !is_peer_transcode_managed_text(text) {
         return None;
     }
     let mut is_transcode_mount = false;
@@ -1219,7 +1222,7 @@ fn is_managed_bind_unit_for_path(bytes: &[u8], expected_where: &str) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    if !text.starts_with(PEER_MANAGED_HEADER) {
+    if !is_peer_transcode_managed_text(text) {
         return false;
     }
     let mut has_bind_purpose = false;
@@ -1242,7 +1245,7 @@ fn has_managed_purpose(bytes: &[u8], expected_purpose_header: &str) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    text.starts_with(PEER_MANAGED_HEADER)
+    is_peer_transcode_managed_text(text)
         && text.lines().any(|l| l.trim() == expected_purpose_header)
 }
 
@@ -2131,9 +2134,7 @@ fn enforce_root_ownership_and_mode(file: &File, mode: u32) -> std::io::Result<()
 }
 
 fn managed_header_matches(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes)
-        .ok()
-        .is_some_and(|text| text.starts_with(PEER_MANAGED_HEADER))
+    is_peer_transcode_managed_bytes(bytes)
 }
 
 fn sha256_of_file(file: &mut File, max_bytes: u64) -> std::io::Result<([u8; 32], u64)> {
@@ -2864,7 +2865,7 @@ impl PeerTranscodeManager {
                 }
                 let mut existing_prefix = Vec::new();
                 Read::by_ref(&mut file)
-                    .take((PEER_MANAGED_HEADER.len() as u64).saturating_add(16))
+                    .take((MAX_PEER_MANAGED_HEADER_LEN as u64).saturating_add(16))
                     .read_to_end(&mut existing_prefix)
                     .map_err(|err| {
                         PeerTranscodeError::Runtime(format!(

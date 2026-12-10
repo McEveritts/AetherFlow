@@ -64,8 +64,7 @@ pub const PEER_NFSD_CONF_NAME: &str = "aetherflow-peers.conf";
 pub const PEER_NFSD_DROPIN_DIR_NAME: &str = "nfs-server.service.d";
 pub const PEER_NFSD_DROPIN_NAME: &str = "20-aetherflow-peers.conf";
 pub const PEER_SENTINEL_FILE_NAME: &str = ".af-peer-sentinel";
-pub const PEER_MANAGED_HEADER: &str =
-    "# Managed by AetherFlow Peer Clustering. Do not edit manually.";
+pub use af_models::peer_managed::PEER_MANAGED_HEADER;
 pub const DEFAULT_SENTINEL_PROBE_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_CONCURRENT_SENTINEL_PROBES: usize = 4;
 

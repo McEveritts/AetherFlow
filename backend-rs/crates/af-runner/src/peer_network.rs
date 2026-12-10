@@ -15,6 +15,7 @@ use crate::package_executor::{
     CancellationToken, CommandOutput, CommandRunner, CrossProcessLockGuard, PackageExecutionEnv,
     PackageExecutorError, TokioCommandRunner,
 };
+use af_models::peer_managed::PEER_MANAGED_HEADER;
 use af_models::secret_zeroize::{SecretBytes, SecretString};
 use af_models::RunnerResponse;
 use axum::body::Body;
@@ -1265,7 +1266,7 @@ impl fmt::Debug for PeerWireGuardConfig {
 impl PeerWireGuardConfig {
     fn new_initial(interface_addr: &TunnelCidr, private_key: &SecretString, wg_port: u16) -> Self {
         let header = SecretString::new(format!(
-            "# Managed by AetherFlow Peer Clustering. Do not edit manually.\n[Interface]\nAddress = {}\nPrivateKey = {}\nListenPort = {}\nSaveConfig = false\n",
+            "{PEER_MANAGED_HEADER}\n[Interface]\nAddress = {}\nPrivateKey = {}\nListenPort = {}\nSaveConfig = false\n",
             interface_addr.interface_string(),
             private_key.expose_secret(),
             wg_port

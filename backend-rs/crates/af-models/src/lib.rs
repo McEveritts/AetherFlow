@@ -19,6 +19,7 @@ pub use package_receipts::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 mod paths;
+pub mod peer_managed;
 mod runner;
 pub mod secret_redaction;
 mod telemetry;

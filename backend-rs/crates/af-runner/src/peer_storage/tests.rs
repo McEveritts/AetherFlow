@@ -119,7 +119,7 @@ elif name == "systemctl":
             mp = root / where.lstrip("/")
             mp.mkdir(parents=True, exist_ok=True)
             if marker("mount-populates-sentinel"):
-                (mp / ".af-peer-sentinel").write_text("# Managed by AetherFlow Peer Clustering. Do not edit manually.\n")
+                (mp / ".af-peer-sentinel").write_text("__PEER_MANAGED_HEADER__\n")
         active_flag.touch()
         sys.exit(0)
     if action == "stop":
@@ -194,7 +194,8 @@ impl StorageFixture {
         fs::create_dir_all(&bin_dir).expect("create fixture bin dir");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod root");
         let driver = bin_dir.join("driver.py");
-        fs::write(&driver, FAKE_STORAGE_BIN).expect("write fake bin");
+        let driver_src = FAKE_STORAGE_BIN.replace("__PEER_MANAGED_HEADER__", PEER_MANAGED_HEADER);
+        fs::write(&driver, driver_src).expect("write fake bin");
         fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).expect("chmod fake bin");
         for tool in ["exportfs", "systemctl", "dpkg-query", "apt-get"] {
             symlink(&driver, bin_dir.join(tool)).expect("symlink fake tool");

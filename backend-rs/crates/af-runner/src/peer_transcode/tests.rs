@@ -4254,3 +4254,350 @@ async fn inspect_all_apps_queries_worker_once_and_skips_uninstalled_and_unshimme
         "unshimmed disabled apps must not fork systemctl show MainPID, got {both_calls:?}"
     );
 }
+
+#[test]
+fn af_release_reconcile_and_af_runner_renderers_share_byte_identical_contract() {
+    struct TempRoot(PathBuf);
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root_guard =
+        TempRoot(env::temp_dir().join(format!("af-transcode-contract-{}", uuid::Uuid::new_v4())));
+    let root = &root_guard.0;
+    fs::create_dir_all(root).unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // (a) Isolated ReleaseConfig with an active release containing bin/af-transcode and current symlink.
+    let release_cfg = af_release::ReleaseConfig::for_root(root);
+    let active_release = release_cfg.releases_dir.join("1796099999");
+    fs::create_dir_all(active_release.join("bin")).unwrap();
+    fs::write(active_release.join("bin/af-transcode"), b"af-transcode-bin").unwrap();
+    fs::set_permissions(
+        active_release.join("bin/af-transcode"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink(&active_release, &release_cfg.current_link).unwrap();
+
+    // (b) Write live-host issue #30 state using af-runner's own renderers where they exist.
+    fs::create_dir_all(&release_cfg.systemd_units_dst).unwrap();
+    let worker_unit_path = release_cfg
+        .systemd_units_dst
+        .join(PEER_TRANSCODE_WORKER_UNIT);
+    let stale_worker_unit = render_worker_service_unit(
+        Path::new("/opt/AetherFlow/releases/1796015089/bin/af-transcode"),
+        "/etc/aetherflow/transcode.env",
+        "jellyfin",
+        true,
+    )
+    .unwrap();
+    fs::write(&worker_unit_path, stale_worker_unit).unwrap();
+
+    let jf_dir = release_cfg
+        .systemd_units_dst
+        .join(format!("{JELLYFIN_SERVICE_UNIT}.d"));
+    fs::create_dir_all(&jf_dir).unwrap();
+    let jf_conf_path = jf_dir.join(APP_TRANSCODE_DROPIN_NAME);
+    let jf_env_path = jf_dir.join(APP_FFMPEG_ENV_NAME);
+    fs::write(
+        &jf_conf_path,
+        format!(
+            "{PEER_MANAGED_HEADER}\n\
+             [Service]\n\
+             EnvironmentFile=-/etc/aetherflow/transcode.env\n\
+             Environment=JELLYFIN_FFMPEG={DEFAULT_TRANSCODE_SHIM_PATH}\n\
+             Environment=TMPDIR={DEFAULT_JELLYFIN_TMP_DIR}\n"
+        ),
+    )
+    .unwrap();
+    assert!(!jf_env_path.exists());
+
+    let silo_dir = release_cfg
+        .systemd_units_dst
+        .join(format!("{SILO_SERVICE_UNIT}.d"));
+    fs::create_dir_all(&silo_dir).unwrap();
+    let silo_conf_path = silo_dir.join(APP_TRANSCODE_DROPIN_NAME);
+    let silo_env_path = silo_dir.join(APP_FFMPEG_ENV_NAME);
+    fs::write(
+        &silo_conf_path,
+        format!(
+            "{PEER_MANAGED_HEADER}\n\
+             [Service]\n\
+             EnvironmentFile=-/etc/aetherflow/transcode.env\n"
+        ),
+    )
+    .unwrap();
+    assert!(!silo_env_path.exists());
+
+    let api_conf_path = release_cfg
+        .systemd_units_dst
+        .join(format!("{API_SERVICE_UNIT}.d"))
+        .join(API_TRANSCODE_DROPIN_NAME);
+    fs::create_dir_all(api_conf_path.parent().unwrap()).unwrap();
+    fs::write(
+        &api_conf_path,
+        format!(
+            "{PEER_MANAGED_HEADER}\n\
+             [Service]\n\
+             EnvironmentFile=-/etc/aetherflow/transcode.env\n\
+             SupplementaryGroups=jellyfin\n"
+        ),
+    )
+    .unwrap();
+
+    let runner_conf_path = release_cfg
+        .systemd_units_dst
+        .join(format!("{RUNNER_SERVICE_UNIT}.d"))
+        .join(RUNNER_TRANSCODE_DROPIN_NAME);
+    fs::create_dir_all(runner_conf_path.parent().unwrap()).unwrap();
+    fs::write(
+        &runner_conf_path,
+        render_runner_transcode_dropin("/etc/aetherflow/transcode.env"),
+    )
+    .unwrap();
+
+    let tmpfiles_dir = root.join("etc/tmpfiles.d");
+    fs::create_dir_all(&tmpfiles_dir).unwrap();
+    let dispatcher_tmpfiles_path = tmpfiles_dir.join(TRANSCODE_TMPFILES_CONF_NAME);
+    fs::write(
+        &dispatcher_tmpfiles_path,
+        format!(
+            "{PEER_MANAGED_HEADER}\n\
+             d {DEFAULT_DISPATCHER_RUNTIME_DIR} 0750 aetherflow jellyfin -\n"
+        ),
+    )
+    .unwrap();
+    let silo_tmpfiles_path = tmpfiles_dir.join(SILO_TRANSCODE_TMPFILES_CONF_NAME);
+
+    let shim_path = af_release::resolve_transcode_shim_path(&release_cfg);
+    fs::create_dir_all(shim_path.parent().unwrap()).unwrap();
+    fs::write(&shim_path, b"installed-shim").unwrap();
+    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // (c) Reconcile must recognise and rewrite every runner-written file.
+    let report = af_release::reconcile_peer_transcode_state(&release_cfg).unwrap();
+    assert!(report.worker_unit_changed);
+    assert!(report.jellyfin_dropin_present);
+    assert!(report.jellyfin_dropin_changed);
+    assert!(report.api_dropin_changed);
+    assert!(report.runner_dropin_changed);
+    assert!(report.tmpfiles_changed);
+    assert!(report.changed_apps.contains(&TranscodeAppId::Jellyfin));
+    assert!(report.changed_apps.contains(&TranscodeAppId::Silo));
+
+    let worker_text = fs::read_to_string(&worker_unit_path).unwrap();
+    let jf_conf_text = fs::read_to_string(&jf_conf_path).unwrap();
+    let jf_env_text = fs::read_to_string(&jf_env_path).unwrap();
+    let silo_conf_text = fs::read_to_string(&silo_conf_path).unwrap();
+    let silo_env_text = fs::read_to_string(&silo_env_path).unwrap();
+    let api_conf_text = fs::read_to_string(&api_conf_path).unwrap();
+    let runner_conf_text = fs::read_to_string(&runner_conf_path).unwrap();
+    let dispatcher_tf_text = fs::read_to_string(&dispatcher_tmpfiles_path).unwrap();
+    let silo_tf_text = fs::read_to_string(&silo_tmpfiles_path).unwrap();
+    let transcode_env_text =
+        fs::read_to_string(root.join("etc/aetherflow-transcode/transcode.env")).unwrap();
+
+    assert!(worker_text.contains("ExecStart=/opt/AetherFlow/current/bin/af-transcode worker\n"));
+    assert!(
+        jf_env_text.contains("JELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg\n")
+    );
+    assert!(api_conf_text.contains("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"));
+    assert!(api_conf_text.contains("SupplementaryGroups=af-transcode\n"));
+    assert!(!api_conf_text.contains("SupplementaryGroups=jellyfin"));
+
+    let managed_outputs = [
+        ("worker_unit", &worker_text),
+        ("jellyfin_dropin", &jf_conf_text),
+        ("jellyfin_env", &jf_env_text),
+        ("silo_dropin", &silo_conf_text),
+        ("silo_env", &silo_env_text),
+        ("api_dropin", &api_conf_text),
+        ("runner_dropin", &runner_conf_text),
+        ("dispatcher_tmpfiles", &dispatcher_tf_text),
+        ("silo_tmpfiles", &silo_tf_text),
+    ];
+    for (label, text) in managed_outputs {
+        assert!(
+            text.starts_with(PEER_MANAGED_HEADER),
+            "{label} must start with canonical PEER_MANAGED_HEADER, got:\n{text}"
+        );
+    }
+
+    // (d) Second reconcile pass is completely idempotent.
+    let report2 = af_release::reconcile_peer_transcode_state(&release_cfg).unwrap();
+    assert!(!report2.any_changes());
+
+    // (e) Byte-for-byte parity between af-release's output and af-runner's own renderers.
+    assert_eq!(
+        worker_text,
+        render_worker_service_unit(
+            Path::new("/opt/AetherFlow/current/bin/af-transcode"),
+            DEFAULT_TRANSCODE_ENV_FILE,
+            "jellyfin",
+            true,
+        )
+        .unwrap(),
+        "worker unit renderer drift between af-release and af-runner"
+    );
+    assert_eq!(
+        jf_conf_text,
+        render_jellyfin_transcode_dropin(
+            DEFAULT_TRANSCODE_ENV_FILE,
+            "/etc/systemd/system/jellyfin.service.d/20-aetherflow-transcode.env",
+        ),
+        "Jellyfin drop-in renderer drift between af-release and af-runner"
+    );
+    assert_eq!(
+        jf_env_text,
+        render_jellyfin_ffmpeg_env_file(DEFAULT_TRANSCODE_SHIM_PATH),
+        "Jellyfin env renderer drift between af-release and af-runner"
+    );
+    assert_eq!(
+        silo_conf_text,
+        render_silo_transcode_dropin(
+            DEFAULT_TRANSCODE_ENV_FILE,
+            "/etc/systemd/system/af-silo.service.d/20-aetherflow-transcode.env",
+            DEFAULT_SILO_TMP_DIR,
+        ),
+        "Silo drop-in renderer drift between af-release and af-runner"
+    );
+    assert_eq!(
+        silo_env_text,
+        render_silo_ffmpeg_env_file(DEFAULT_TRANSCODE_SHIM_PATH, DEFAULT_SILO_TMP_DIR),
+        "Silo env renderer drift between af-release and af-runner"
+    );
+    assert_eq!(
+        api_conf_text,
+        render_api_transcode_dropin(DEFAULT_TRANSCODE_ENV_FILE),
+        "API drop-in renderer drift between af-release and af-runner"
+    );
+    assert_eq!(
+        runner_conf_text,
+        render_runner_transcode_dropin(DEFAULT_TRANSCODE_ENV_FILE),
+        "runner drop-in renderer drift between af-release and af-runner"
+    );
+    assert_eq!(
+        dispatcher_tf_text,
+        render_tmpfiles_conf(),
+        "dispatcher tmpfiles renderer drift between af-release and af-runner"
+    );
+    assert_eq!(
+        silo_tf_text,
+        render_silo_tmpfiles_conf(DEFAULT_SILO_TMP_DIR),
+        "Silo tmpfiles renderer drift between af-release and af-runner"
+    );
+    assert_eq!(
+        transcode_env_text,
+        render_default_transcode_env_file(),
+        "default transcode.env renderer drift between af-release and af-runner"
+    );
+
+    // (f) af-runner's managed-file checks accept every af-release-written file.
+    for (label, text) in managed_outputs {
+        assert!(
+            managed_header_matches(text.as_bytes()),
+            "af-runner managed_header_matches rejected af-release output for {label}"
+        );
+    }
+    let mgr = PeerTranscodeManager::new(
+        PeerTranscodePathsConfig::isolated(root),
+        MockCommandRunner::new(),
+    )
+    .unwrap();
+    let systemd_dir = ReceiptDirectory::open_existing(&release_cfg.systemd_units_dst)
+        .unwrap()
+        .expect("systemd units dir exists");
+    let read_back = mgr
+        .read_managed_file_checked(&systemd_dir, PEER_TRANSCODE_WORKER_UNIT, true)
+        .unwrap()
+        .expect("worker unit readable by af-runner");
+    assert_eq!(read_back, worker_text.as_bytes());
+    mgr.write_managed_file_atomic(
+        &systemd_dir,
+        PEER_TRANSCODE_WORKER_UNIT,
+        worker_text.as_bytes(),
+        0o644,
+    )
+    .unwrap();
+}
+
+#[test]
+fn transcode_managed_checks_accept_legacy_header_and_overwrite_atomically() {
+    use af_models::peer_managed::LEGACY_PEER_TRANSCODE_MANAGED_HEADER;
+
+    let legacy_unit = format!(
+        "{LEGACY_PEER_TRANSCODE_MANAGED_HEADER}\n\
+         {TRANSCODE_MOUNT_PURPOSE_HEADER}\n\
+         [Mount]\n\
+         Where=/var/cache/jellyfin/transcodes\n\
+         Options=rw\n"
+    );
+    assert!(managed_header_matches(legacy_unit.as_bytes()));
+    assert!(has_managed_purpose(
+        legacy_unit.as_bytes(),
+        TRANSCODE_MOUNT_PURPOSE_HEADER
+    ));
+    let parsed = extract_managed_worker_mount_path(legacy_unit.as_bytes())
+        .expect("legacy-header transcode mount should be parsed");
+    assert_eq!(parsed.where_path, "/var/cache/jellyfin/transcodes");
+    assert!(parsed.is_transcode_mount);
+
+    let legacy_bind = format!(
+        "{LEGACY_PEER_TRANSCODE_MANAGED_HEADER}\n\
+         {TRANSCODE_BIND_PURPOSE_HEADER}\n\
+         [Mount]\n\
+         Where=/srv/media/movies\n\
+         Options=bind,ro\n"
+    );
+    assert!(is_managed_bind_unit_for_path(
+        legacy_bind.as_bytes(),
+        "/srv/media/movies"
+    ));
+
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager();
+    let dir_path = fx.create_dir("/etc/systemd/system/jellyfin.service.d");
+    let dropin_path = dir_path.join(APP_TRANSCODE_DROPIN_NAME);
+    fs::write(
+        &dropin_path,
+        format!("{LEGACY_PEER_TRANSCODE_MANAGED_HEADER}\n[Service]\nEnvironment=OLD=1\n"),
+    )
+    .unwrap();
+
+    let dir = ReceiptDirectory::open_existing(&dir_path)
+        .unwrap()
+        .expect("drop-in dir exists");
+    let read_legacy = mgr
+        .read_managed_file_checked(&dir, APP_TRANSCODE_DROPIN_NAME, true)
+        .unwrap()
+        .expect("legacy-header drop-in must be recognised as managed");
+    assert!(read_legacy.starts_with(LEGACY_PEER_TRANSCODE_MANAGED_HEADER.as_bytes()));
+
+    let canonical_replacement = format!("{PEER_MANAGED_HEADER}\n[Service]\nEnvironment=NEW=1\n");
+    mgr.write_managed_file_atomic(
+        &dir,
+        APP_TRANSCODE_DROPIN_NAME,
+        canonical_replacement.as_bytes(),
+        0o644,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&dropin_path).unwrap(),
+        canonical_replacement
+    );
+
+    // Unmanaged file without any managed header is still rejected.
+    fs::write(&dropin_path, "[Service]\nEnvironment=OPERATOR=1\n").unwrap();
+    let err = mgr
+        .write_managed_file_atomic(
+            &dir,
+            APP_TRANSCODE_DROPIN_NAME,
+            canonical_replacement.as_bytes(),
+            0o644,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PeerTranscodeError::UnmanagedFile(_)));
+}
