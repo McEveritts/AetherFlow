@@ -51,6 +51,11 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         missing_helper = str(self.root / "usr/local/bin/af-certbot-sync")
         self.fixture.run = lambda action="install", port=None, **environment: run(
             action, port, **{"AF_CERTBOT_SYNC_BIN": missing_helper, **environment})
+        # Failure paths copy the unit's journal into the install log; keep the
+        # host journal out of the fixture.
+        journal = self.fixture.commands / "journalctl"
+        journal.write_text("#!/bin/sh\nprintf 'Error: Cannot find module main.js\\n'\n")
+        journal.chmod(0o755)
 
     def path(self, relative):
         return self.root / relative
@@ -62,6 +67,15 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         result = self.fixture.run(action, **environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
+
+    def patch_systemctl(self, injection):
+        """Prepend fixture-specific behaviour to the fake systemctl."""
+        marker = "if command == 'systemctl':\n"
+        for directory in (self.fixture.commands, self.root / "usr/bin", self.root / "usr/sbin"):
+            path = directory / "systemctl"
+            source = path.read_text()
+            self.assertIn(marker, source)
+            path.write_text(source.replace(marker, marker + injection, 1))
 
     def receipt(self):
         return self.path("opt/outlinevpn/.af-version").read_text().strip()
@@ -156,6 +170,34 @@ class OutlineVpnInstallerTests(unittest.TestCase):
         self.assertEqual(json.loads(result), [{"id": "1", "name": "laptop"}])
         self.assertEqual(observed, [f"/{prefix}/access-keys"])
 
+
+    def test_startup_crash_loop_fails_fast_with_service_output_and_rolls_back(self):
+        self.install()
+        env = self.env()
+        self.patch_systemctl("""    if arguments[:3] == ['show', '-p', 'NRestarts'] and os.environ.get('AF_FIXTURE_FAILURE') == 'readiness':
+        counter = root / 'outline-restarts'
+        count = int(counter.read_text()) + 1 if counter.exists() else 0
+        counter.write_text(str(count))
+        print(count)
+        sys.exit(0)
+""")
+        result = self.fixture.run("update", AF_FIXTURE_VERSION="2.2.0", AF_FIXTURE_FAILURE="readiness")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exits during startup and systemd keeps restarting it", result.stdout + result.stderr)
+        log = self.path("var/log/aetherflow/install-outlinevpn.log").read_text()
+        self.assertIn("--- last af-outlinevpn.service output ---\nError: Cannot find module main.js", log)
+        # Baseline read plus three polls: no waiting out the full minute.
+        self.assertEqual(self.path("outline-restarts").read_text(), "3")
+        self.assertEqual(self.receipt(), "2.1.0")
+        self.assertEqual(self.env(), env)
+
+    def test_readiness_timeout_copies_service_output_into_install_log(self):
+        result = self.fixture.run("install", AF_FIXTURE_FAILURE="readiness")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not become ready on port 28441", result.stdout + result.stderr)
+        log = self.path("var/log/aetherflow/install-outlinevpn.log").read_text()
+        self.assertIn("--- last af-outlinevpn.service output ---", log)
+        self.assertFalse(self.path("opt/outlinevpn").exists())
 
     def test_layer_links_are_rejected(self):
         write_layer(self.fixture, default_layer_files(), links=(("opt/outline-server/bin/outline-ss-server-link", "/bin/sh"),))

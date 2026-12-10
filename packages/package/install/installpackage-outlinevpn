@@ -504,21 +504,52 @@ WantedBy=multi-user.target
 EOF
 chmod 0644 "/etc/systemd/system/${SERVICE_UNIT}.service"
 
+log_info "Running Outline ${OUTLINE_VERSION} with Node.js $("$NODE_BIN" --version 2>/dev/null || echo unknown) (${NODE_BIN})"
+
+# systemd's automatic-restart count for the unit; 0 when unavailable.
+service_restarts() {
+    local count
+    count="$(systemctl show -p NRestarts --value "$SERVICE_UNIT" 2>/dev/null || true)"
+    [[ "$count" =~ ^[0-9]+$ ]] && printf '%s\n' "$count" || printf '0\n'
+}
+
+# Copy the service's recent output into the install log. Shadowbox's secret
+# management URL never reaches the journal (LogFilterPatterns above).
+log_service_output() {
+    command -v journalctl >/dev/null 2>&1 || return 0
+    printf '%s\n' "--- last ${SERVICE_UNIT}.service output ---" >>"$LOGFILE"
+    journalctl -u "$SERVICE_UNIT" --since "@${SERVICE_STARTED_AT}" -n 40 --no-pager -o cat >>"$LOGFILE" 2>&1 || true
+}
+
 af_logged systemctl daemon-reload
 af_logged systemctl enable "$SERVICE_UNIT"
+SERVICE_STARTED_AT="$(date +%s)"
 af_logged systemctl restart "$SERVICE_UNIT"
+RESTART_BASELINE="$(service_restarts)"
 
 OUTLINECTL="${APP_DIR}/bin/outlinectl"
 READY=false
+CRASH_LOOP=false
 for ((attempt = 1; attempt <= 60; attempt++)); do
     if systemctl is-active --quiet "$SERVICE_UNIT" && python3 -I "$OUTLINECTL" server >/dev/null 2>&1; then
         READY=true
         break
     fi
+    # Restart=on-failure hides a server that exits at startup; three automatic
+    # restarts mean it will not come up, so stop waiting for the full minute.
+    if (( $(service_restarts) - RESTART_BASELINE >= 3 )); then
+        CRASH_LOOP=true
+        break
+    fi
     sleep 1
 done
 if [[ "$READY" != true ]]; then
-    print_error "Outline management API did not become ready on port ${API_PORT}"
+    log_service_output
+    if [[ "$CRASH_LOOP" == true ]]; then
+        print_error "Outline exits during startup and systemd keeps restarting it; its output is in ${LOGFILE}"
+    else
+        print_error "Outline management API did not become ready on port ${API_PORT}; service output is in ${LOGFILE}"
+    fi
     exit 1
 fi
 
