@@ -159,6 +159,12 @@ pub(super) fn update_operation_storage_key(server_id: Option<&str>) -> String {
     }
 }
 
+/// The server answers 404 `UPDATE_STATUS_ERROR` when the update this browser
+/// remembers has no receipt any more; only then may the saved job be dropped.
+fn missing_update_receipt(job: &str, status: u16, code: Option<&str>) -> bool {
+    !job.is_empty() && status == 404 && code == Some("UPDATE_STATUS_ERROR")
+}
+
 pub(super) fn update_readiness_endpoint(is_remote: bool) -> &'static str {
     if is_remote {
         "/api/v1/auth/ready"
@@ -510,6 +516,39 @@ pub(super) fn SystemUpdates(
             }
         }
     });
+    let can_clear_receipt = Signal::derive(move || {
+        context.is_admin()
+            && can_read_updates.get()
+            && !uncertain.get()
+            && !launching.get()
+            && status.error.with(|error| {
+                error.as_ref().is_some_and(|error| {
+                    job.with(|unit| {
+                        missing_update_receipt(unit, error.status, error.code.as_deref())
+                    })
+                })
+            })
+    });
+    let clear_receipt = move |_| {
+        if !can_clear_receipt.get_untracked() {
+            return;
+        }
+        let key = update_operation_storage_key(context.active_server_id.get_untracked().as_deref());
+        let saved = storage_get(&key).unwrap_or_default();
+        // Another tab may have started an update since this view loaded.
+        let next = if saved == job.get_untracked() {
+            storage_set(&key, "");
+            String::new()
+        } else {
+            saved
+        };
+        status.data.set(Value::Null);
+        last_status.set(0.0);
+        status.error.set(None);
+        job.set(next);
+        status.refresh();
+        check.refresh();
+    };
     let can_launch = Signal::derive(move || {
         let value = status_value.get();
         let release = check.data.get();
@@ -895,11 +934,31 @@ pub(super) fn SystemUpdates(
                             {move || status_value.with(|v| text(v, "error"))}
                         </SettingsCallout>
                     </Show>
+                    <Show when=move || can_clear_receipt.get()>
+                        <SettingsCallout tone="bad" role="alert" class="af-notice af-notice-danger af-set-hero-callout">
+                            <div class="af-set-callout-body">
+                                <p class="whitespace-pre-wrap break-words">
+                                    {move || status.error.get().map(|error| tt(context, &error.message))}
+                                </p>
+                                <button
+                                    type="button"
+                                    class="af-btn af-v2-btn--sm"
+                                    data-testid="update-clear-missing-receipt"
+                                    on:click=clear_receipt
+                                >
+                                    {move || tt(context, "Clear missing receipt and recheck")}
+                                </button>
+                            </div>
+                        </SettingsCallout>
+                    </Show>
                     <div class="af-set-hero-callout af-set-hero-feedback">
                         <Show when=move || !check.error.get().is_some_and(|error| error.status == 503)>
                             <ResourceFeedback resource=check />
                         </Show>
-                        <Show when=move || !status.error.get().is_some_and(|error| error.status == 503)>
+                        <Show when=move || {
+                            !can_clear_receipt.get()
+                                && !status.error.get().is_some_and(|error| error.status == 503)
+                        }>
                             <ResourceFeedback resource=status />
                         </Show>
                     </div>
@@ -1140,6 +1199,16 @@ pub(super) fn SystemUpdates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_missing_tracked_receipt_can_be_cleared() {
+        let code = Some("UPDATE_STATUS_ERROR");
+        assert!(missing_update_receipt("old-job", 404, code));
+        assert!(!missing_update_receipt("", 404, code));
+        assert!(!missing_update_receipt("old-job", 503, code));
+        assert!(!missing_update_receipt("old-job", 404, None));
+        assert!(!missing_update_receipt("old-job", 404, Some("NOT_FOUND")));
+    }
 
     #[test]
     fn update_status_only_runs_for_capability_receipts_or_explicit_checks() {

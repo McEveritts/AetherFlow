@@ -278,6 +278,7 @@
   "Channel name is required": "Kanalnavn er påkrævet",
   "Check": "Check",
   "Check for Updates": "Se efter opdateringer",
+  "Clear missing receipt and recheck": "Ryd den manglende kvittering, og tjek igen",
   "Check server state": "Tjek serverstatus",
   "Check update": "Tjek opdatering",
   "Check updates for {name}": "Tjek opdateringer til {name}",

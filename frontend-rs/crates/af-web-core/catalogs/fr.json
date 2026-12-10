@@ -278,6 +278,7 @@
   "Channel name is required": "Le nom de la chaîne est obligatoire",
   "Check": "Vérifier",
   "Check for Updates": "Vérifier les mises à jour",
+  "Clear missing receipt and recheck": "Effacer la référence introuvable et vérifier à nouveau",
   "Check server state": "Vérifier l'état du serveur",
   "Check update": "Vérifier la mise à jour",
   "Check updates for {name}": "Rechercher les mises à jour pour {name}",

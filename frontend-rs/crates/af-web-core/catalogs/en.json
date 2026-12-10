@@ -278,6 +278,7 @@
   "Channel name is required": "Channel name is required",
   "Check": "Check",
   "Check for Updates": "Check for updates",
+  "Clear missing receipt and recheck": "Clear missing receipt and recheck",
   "Check server state": "Check server state",
   "Check update": "Check update",
   "Check updates for {name}": "Check updates for {name}",

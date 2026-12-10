@@ -278,6 +278,7 @@
   "Channel name is required": "频道名称为必填项",
   "Check": "查看",
   "Check for Updates": "检查更新",
+  "Clear missing receipt and recheck": "清除缺失的回执并重新检查",
   "Check server state": "检查服务器状态",
   "Check update": "检查更新",
   "Check updates for {name}": "检查 {name} 的更新",

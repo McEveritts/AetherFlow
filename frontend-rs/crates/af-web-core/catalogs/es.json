@@ -278,6 +278,7 @@
   "Channel name is required": "El nombre del canal es obligatorio.",
   "Check": "Controlar",
   "Check for Updates": "Buscar actualizaciones",
+  "Clear missing receipt and recheck": "Descartar el comprobante que falta y volver a comprobar",
   "Check server state": "Verificar el estado del servidor",
   "Check update": "comprobar actualización",
   "Check updates for {name}": "Comprobar actualizaciones para {name}",

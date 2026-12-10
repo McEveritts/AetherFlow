@@ -278,6 +278,7 @@
   "Channel name is required": "Der Kanalname ist erforderlich",
   "Check": "Überprüfen",
   "Check for Updates": "Suchen Sie nach Updates",
+  "Clear missing receipt and recheck": "Fehlenden Beleg verwerfen und erneut prüfen",
   "Check server state": "Überprüfen Sie den Serverstatus",
   "Check update": "Überprüfen Sie das Update",
   "Check updates for {name}": "Suchen Sie nach Updates für {name}",
