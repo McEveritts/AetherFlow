@@ -1007,51 +1007,144 @@ fn transcode_shim_refresh_handles_present_absent_and_symlink_refusal() {
 
 #[cfg(unix)]
 #[test]
-fn transcode_worker_restarts_only_when_active() {
+fn transcode_worker_restarts_when_active_and_recovers_when_enabled() {
+    use crate::health::WorkerRestartOutcome;
     use std::os::unix::fs::PermissionsExt;
 
     let sb = TempSandbox::new("transcode-worker-restart");
     let log_path = sb.path().join("systemctl.log");
+    let deploy_log = sb.path().join("deploy.jsonl");
     let active_flag = sb.path().join("worker-active");
+    let enabled_flag = sb.path().join("worker-enabled");
     let fail_restart_flag = sb.path().join("worker-fail-restart");
     let fake_systemctl = sb.path().join("systemctl");
     fs::write(
         &fake_systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"is-active\" ]; then\n  [ -f \"{}\" ] && exit 0\n  exit 3\nfi\nif [ \"$1\" = \"restart\" ] && [ -f \"{}\" ]; then\n  echo \"simulated restart failure\" >&2\n  exit 1\nfi\nexit 0\n",
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             if [ \"$1\" = \"is-active\" ]; then\n\
+               [ -f \"{}\" ] && exit 0\n\
+               exit 3\n\
+             fi\n\
+             if [ \"$1\" = \"is-enabled\" ]; then\n\
+               state=disabled\n\
+               [ -f \"{}\" ] && state=\"$(cat \"{}\")\"\n\
+               printf '%s\\n' \"$state\"\n\
+               case \"$state\" in disabled|masked|linked|linked-runtime) exit 1 ;; esac\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"restart\" ] && [ -f \"{}\" ]; then\n\
+               echo \"simulated restart failure\" >&2\n\
+               exit 1\n\
+             fi\n\
+             exit 0\n",
             log_path.display(),
             active_flag.display(),
+            enabled_flag.display(),
+            enabled_flag.display(),
             fail_restart_flag.display(),
         ),
     )
     .unwrap();
     fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 1. Inactive worker: checks is-active and does NOT restart.
-    let restarted_inactive =
-        crate::health::restart_transcode_worker_if_active_with_bin(&fake_systemctl).unwrap();
-    assert!(!restarted_inactive);
+    // 1. Inactive + disabled worker: checks is-active and is-enabled, does NOT restart.
+    let outcome_disabled = crate::health::restart_transcode_worker_if_active_or_enabled_with_bin(
+        &fake_systemctl,
+        Some(&deploy_log),
+    )
+    .unwrap();
+    assert_eq!(outcome_disabled, WorkerRestartOutcome::Skipped);
     assert_eq!(
         fs::read_to_string(&log_path).unwrap(),
-        "is-active --quiet af-transcode-worker.service\n"
+        "is-active --quiet af-transcode-worker.service\n\
+         is-enabled af-transcode-worker.service\n"
     );
 
-    // 2. Active worker: checks is-active and restarts af-transcode-worker.service.
+    // 1b. `is-enabled` exits 0 for static/alias/indirect/generated/transient units; never start them.
+    for state in ["static", "alias", "indirect", "generated", "transient"] {
+        fs::write(&log_path, "").unwrap();
+        fs::write(&enabled_flag, state).unwrap();
+        let outcome = crate::health::restart_transcode_worker_if_active_or_enabled_with_bin(
+            &fake_systemctl,
+            Some(&deploy_log),
+        )
+        .unwrap();
+        assert_eq!(outcome, WorkerRestartOutcome::Skipped, "state {state}");
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "is-active --quiet af-transcode-worker.service\n\
+             is-enabled af-transcode-worker.service\n"
+        );
+    }
+
+    // 2. Inactive + enabled worker (e.g. crash-looping/failed): runs reset-failed then restart.
+    fs::write(&log_path, "").unwrap();
+    fs::write(&enabled_flag, "enabled").unwrap();
+    let outcome_recovered = crate::health::restart_transcode_worker_if_active_or_enabled_with_bin(
+        &fake_systemctl,
+        Some(&deploy_log),
+    )
+    .unwrap();
+    assert_eq!(outcome_recovered, WorkerRestartOutcome::RecoveredEnabled);
+    assert_eq!(
+        fs::read_to_string(&log_path).unwrap(),
+        "is-active --quiet af-transcode-worker.service\n\
+         is-enabled af-transcode-worker.service\n\
+         reset-failed af-transcode-worker.service\n\
+         restart af-transcode-worker.service\n"
+    );
+
+    // 3. Inactive + enabled worker whose recovery restart fails: logs WARN and does NOT error.
+    fs::write(&log_path, "").unwrap();
+    fs::write(&fail_restart_flag, "1").unwrap();
+    let outcome_recovery_failed =
+        crate::health::restart_transcode_worker_if_active_or_enabled_with_bin(
+            &fake_systemctl,
+            Some(&deploy_log),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome_recovery_failed,
+        WorkerRestartOutcome::RecoveryFailed
+    );
+    assert_eq!(
+        fs::read_to_string(&log_path).unwrap(),
+        "is-active --quiet af-transcode-worker.service\n\
+         is-enabled af-transcode-worker.service\n\
+         reset-failed af-transcode-worker.service\n\
+         restart af-transcode-worker.service\n"
+    );
+    let warn_log = fs::read_to_string(&deploy_log).unwrap();
+    assert!(
+        warn_log.contains("\"level\":\"WARN\"") && warn_log.contains("af-transcode-worker.service"),
+        "expected WARN entry in deploy JSONL log, got: {warn_log}"
+    );
+
+    // 4. Active worker: checks is-active and restarts af-transcode-worker.service (no reset-failed).
+    fs::remove_file(&fail_restart_flag).unwrap();
     fs::write(&log_path, "").unwrap();
     fs::write(&active_flag, "1").unwrap();
-    let restarted_active =
-        crate::health::restart_transcode_worker_if_active_with_bin(&fake_systemctl).unwrap();
-    assert!(restarted_active);
+    let outcome_active = crate::health::restart_transcode_worker_if_active_or_enabled_with_bin(
+        &fake_systemctl,
+        Some(&deploy_log),
+    )
+    .unwrap();
+    assert_eq!(outcome_active, WorkerRestartOutcome::RestartedActive);
     assert_eq!(
         fs::read_to_string(&log_path).unwrap(),
         "is-active --quiet af-transcode-worker.service\nrestart af-transcode-worker.service\n"
     );
 
-    // 3. Active worker whose restart fails: propagates Systemd error.
+    // 5. Active worker whose restart fails: propagates Systemd error.
     fs::write(&log_path, "").unwrap();
     fs::write(&fail_restart_flag, "1").unwrap();
-    let err =
-        crate::health::restart_transcode_worker_if_active_with_bin(&fake_systemctl).unwrap_err();
+    let err = crate::health::restart_transcode_worker_if_active_or_enabled_with_bin(
+        &fake_systemctl,
+        Some(&deploy_log),
+    )
+    .unwrap_err();
     assert!(matches!(err, ReleaseError::Systemd { .. }));
     assert_eq!(
         fs::read_to_string(&log_path).unwrap(),
@@ -1204,7 +1297,7 @@ fn reconcile_peer_transcode_state_migrates_legacy_setup_and_stays_dormant_on_sta
     let custom_env = "# Custom operator tuning\nAF_TRANSCODE_WORKER_MAX_JOBS=6\n";
     fs::write(&legacy_env, custom_env).unwrap();
 
-    let header = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY";
+    let header = af_models::peer_managed::PEER_MANAGED_HEADER;
     let jf_dir = cfg.systemd_units_dst.join("jellyfin.service.d");
     fs::create_dir_all(&jf_dir).unwrap();
     let jf_conf = jf_dir.join("20-aetherflow-transcode.conf");
@@ -1352,7 +1445,7 @@ fn reconcile_peer_transcode_state_supports_silo_and_af_transcode_worker_and_disp
     .unwrap();
     std::os::unix::fs::symlink(&release_v1, &cfg.current_link).unwrap();
 
-    let header = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY";
+    let header = af_models::peer_managed::PEER_MANAGED_HEADER;
     // Managed Silo drop-in (no Jellyfin installed on this host).
     let silo_dir = cfg.systemd_units_dst.join("af-silo.service.d");
     fs::create_dir_all(&silo_dir).unwrap();
@@ -1437,6 +1530,150 @@ fn reconcile_peer_transcode_state_supports_silo_and_af_transcode_worker_and_disp
     assert!(!rep2.any_changes());
     assert_eq!(rep2.enabled_apps, vec![TranscodeAppId::Silo]);
     assert!(rep2.changed_apps.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_peer_transcode_state_normalises_legacy_header_to_canonical_and_preserves_unmanaged() {
+    use af_models::peer_managed::{LEGACY_PEER_TRANSCODE_MANAGED_HEADER, PEER_MANAGED_HEADER};
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TempSandbox::new("reconcile-legacy-header");
+    let cfg = ReleaseConfig::for_root(sb.path());
+    let release_v1 = cfg.releases_dir.join("1700000300");
+    fs::create_dir_all(release_v1.join("bin")).unwrap();
+    fs::write(release_v1.join("bin/af-transcode"), b"transcode-legacy-bin").unwrap();
+    fs::set_permissions(
+        release_v1.join("bin/af-transcode"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&release_v1, &cfg.current_link).unwrap();
+
+    // Runner drop-in and dispatcher tmpfiles already have up-to-date bodies, differing ONLY in the
+    // legacy v4.0.7-v4.1.0 header — both must still be rewritten with the canonical header.
+    let runner_conf = cfg
+        .systemd_units_dst
+        .join("aetherflow-runner.service.d/20-aetherflow-transcode.conf");
+    fs::create_dir_all(runner_conf.parent().unwrap()).unwrap();
+    fs::write(
+        &runner_conf,
+        format!(
+            "{LEGACY_PEER_TRANSCODE_MANAGED_HEADER}\n\
+             [Service]\n\
+             EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"
+        ),
+    )
+    .unwrap();
+
+    let tmpfiles_dir = sb.path().join("etc/tmpfiles.d");
+    fs::create_dir_all(&tmpfiles_dir).unwrap();
+    let dispatcher_tf = tmpfiles_dir.join("aetherflow-transcode.conf");
+    fs::write(
+        &dispatcher_tf,
+        format!(
+            "{LEGACY_PEER_TRANSCODE_MANAGED_HEADER}\n\
+             d /run/aetherflow-transcode 0750 aetherflow af-transcode -\n"
+        ),
+    )
+    .unwrap();
+
+    // Jellyfin drop-in + env and worker + API drop-in carrying the legacy header.
+    let jf_dir = cfg.systemd_units_dst.join("jellyfin.service.d");
+    fs::create_dir_all(&jf_dir).unwrap();
+    let jf_conf = jf_dir.join("20-aetherflow-transcode.conf");
+    let jf_env = jf_dir.join("20-aetherflow-transcode.env");
+    fs::write(
+        &jf_conf,
+        format!(
+            "{LEGACY_PEER_TRANSCODE_MANAGED_HEADER}\n\
+             [Service]\n\
+             EnvironmentFile=-/etc/aetherflow/transcode.env\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &jf_env,
+        format!(
+            "{LEGACY_PEER_TRANSCODE_MANAGED_HEADER}\n\
+             # Replaces the stock --ffmpeg option from /etc/default/jellyfin with the AetherFlow shim.\n\
+             JELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/lib/aetherflow/transcode/ffmpeg\n"
+        ),
+    )
+    .unwrap();
+
+    let worker_unit = cfg.systemd_units_dst.join("af-transcode-worker.service");
+    fs::write(
+        &worker_unit,
+        format!(
+            "{LEGACY_PEER_TRANSCODE_MANAGED_HEADER}\n\
+             [Service]\n\
+             ExecStart=/opt/AetherFlow/releases/1796015089/bin/af-transcode worker\n"
+        ),
+    )
+    .unwrap();
+
+    let api_conf = cfg
+        .systemd_units_dst
+        .join("aetherflow-api.service.d/20-aetherflow-transcode.conf");
+    fs::create_dir_all(api_conf.parent().unwrap()).unwrap();
+    fs::write(
+        &api_conf,
+        format!(
+            "{LEGACY_PEER_TRANSCODE_MANAGED_HEADER}\n\
+             [Service]\n\
+             EnvironmentFile=-/etc/aetherflow/transcode.env\n"
+        ),
+    )
+    .unwrap();
+
+    // Unmanaged operator-owned Silo drop-in (no managed header) must remain untouched.
+    let silo_dir = cfg.systemd_units_dst.join("af-silo.service.d");
+    fs::create_dir_all(&silo_dir).unwrap();
+    let silo_conf = silo_dir.join("20-aetherflow-transcode.conf");
+    let operator_silo_conf = "[Service]\nEnvironment=OPERATOR_CUSTOM=1\n";
+    fs::write(&silo_conf, operator_silo_conf).unwrap();
+
+    let rep = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(rep.runner_dropin_changed);
+    assert!(rep.tmpfiles_changed);
+    assert!(rep.jellyfin_dropin_changed);
+    assert!(rep.worker_unit_changed);
+    assert!(rep.api_dropin_changed);
+    assert_eq!(
+        rep.enabled_apps,
+        vec![af_models::transcode_apps::TranscodeAppId::Jellyfin]
+    );
+
+    for path in [
+        &runner_conf,
+        &dispatcher_tf,
+        &jf_conf,
+        &jf_env,
+        &worker_unit,
+        &api_conf,
+    ] {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(
+            text.starts_with(PEER_MANAGED_HEADER),
+            "{} should be normalised to canonical header, got:\n{text}",
+            path.display()
+        );
+        assert!(
+            !text.contains(LEGACY_PEER_TRANSCODE_MANAGED_HEADER),
+            "{} must not retain legacy header",
+            path.display()
+        );
+    }
+
+    assert_eq!(
+        fs::read_to_string(&silo_conf).unwrap(),
+        operator_silo_conf,
+        "unmanaged file without header must remain untouched"
+    );
+
+    let rep2 = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(!rep2.any_changes());
 }
 
 #[cfg(unix)]

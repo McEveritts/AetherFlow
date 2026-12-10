@@ -61,7 +61,7 @@ Before upgrading an existing host from `v3.2.x`, `v4.0.0`, or `v4.0.1` to `v4.0.
 
 ## Upgrading from v3.2.x to v4.0.x (Historical Cutover)
 
-v4.0.7 replaces the legacy Go control plane with the 12-crate **Rust (`Axum` + `Tokio`)** workspace (`backend-rs`: `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, and `bin/af-transcode`) paired with the external `web/dist` **Leptos WASM (`frontend-rs`)** dashboard. The updater swaps the complete release atomically, refreshes `/usr/lib/aetherflow/transcode/ffmpeg`, reconciles `/etc/aetherflow-transcode/transcode.env` and managed transcode drop-ins, restarts `af-transcode-worker.service` if active, and preserves the HTTP/WS API, `/run/aetherflow/runner.sock`, and SQLite data.
+v4.0.7 replaces the legacy Go control plane with the 12-crate **Rust (`Axum` + `Tokio`)** workspace (`backend-rs`: `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, and `bin/af-transcode`) paired with the external `web/dist` **Leptos WASM (`frontend-rs`)** dashboard. The updater swaps the complete release atomically, refreshes `/usr/lib/aetherflow/transcode/ffmpeg`, reconciles `/etc/aetherflow-transcode/transcode.env` and managed transcode drop-ins, restarts `af-transcode-worker.service` if it is active or enabled, and preserves the HTTP/WS API, `/run/aetherflow/runner.sock`, and SQLite data.
 
 ### Migration 26: Removal of Legacy Master/Worker Clustering
 

@@ -7,6 +7,7 @@
 
 use crate::config::ReleaseConfig;
 use crate::error::{ReleaseError, ReleaseResult};
+use af_models::peer_managed::{is_peer_transcode_managed_bytes, PEER_MANAGED_HEADER};
 use af_models::transcode_apps::{
     descriptors as transcode_app_descriptors, ShimWiring, TranscodeAppDescriptor, TranscodeAppId,
     TRANSCODE_ACCESS_GROUP, TRANSCODE_WORKER_FALLBACK_USER,
@@ -50,7 +51,6 @@ const DISPATCHER_RUNTIME_DIR_RELATIVE: &str = "run/aetherflow-transcode";
 const TMPFILES_DIR_RELATIVE: &str = "etc/tmpfiles.d";
 const TRANSCODE_TMPFILES_CONF_NAME: &str = "aetherflow-transcode.conf";
 const SILO_TRANSCODE_TMPFILES_CONF_NAME: &str = "aetherflow-transcode-silo.conf";
-const PEER_MANAGED_HEADER: &str = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY";
 const DEFAULT_TRANSCODE_ENV_LOGICAL: &str = "/etc/aetherflow-transcode/transcode.env";
 const DEFAULT_TRANSCODE_SHIM_LOGICAL: &str = "/usr/lib/aetherflow/transcode/ffmpeg";
 const DEFAULT_DISPATCHER_RUNTIME_DIR: &str = "/run/aetherflow-transcode";
@@ -435,10 +435,7 @@ fn read_managed_regular_file(path: &Path) -> ReleaseResult<ManagedFileState> {
     let Some(bytes) = read_regular_file_if_present_nofollow(path)? else {
         return Ok(ManagedFileState::Absent);
     };
-    let is_managed = std::str::from_utf8(&bytes)
-        .ok()
-        .is_some_and(|text| text.starts_with(PEER_MANAGED_HEADER));
-    if is_managed {
+    if is_peer_transcode_managed_bytes(&bytes) {
         Ok(ManagedFileState::Managed(bytes))
     } else {
         Ok(ManagedFileState::Unmanaged)
@@ -1710,7 +1707,10 @@ impl LifecycleController for SystemdLifecycleController {
             &["restart", "aetherflow-api.service"],
             true,
         )?;
-        let _ = restart_transcode_worker_if_active_with_bin(Path::new("systemctl"))?;
+        let _ = restart_transcode_worker_if_active_or_enabled_with_bin(
+            Path::new("systemctl"),
+            Some(&config.log_file),
+        )?;
 
         let apps_to_restart: Vec<TranscodeAppId> = if reconcile_report.transcode_env_migrated
             || reconcile_report.transcode_env_mode_fixed
@@ -1904,10 +1904,48 @@ fn systemctl_unit_is_active(systemctl_bin: &Path, unit: &str) -> ReleaseResult<b
     }
 }
 
-/// Restarts `af-transcode-worker.service` ONLY if `systemctl is-active --quiet` reports it active.
-pub(crate) fn restart_transcode_worker_if_active_with_bin(
+/// Returns `true` only when `systemctl is-enabled` reports `enabled` or `enabled-runtime`. The exit
+/// status alone is not enough: it is also 0 for `static`, `alias`, `indirect`, `generated` and
+/// `transient` units, which nobody enabled and which must not be started by a self-update.
+fn systemctl_unit_is_enabled(systemctl_bin: &Path, unit: &str) -> ReleaseResult<bool> {
+    let action_desc = format!("systemctl is-enabled {unit}");
+    match Command::new(systemctl_bin)
+        .args(["is-enabled", unit])
+        .output()
+    {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let state = stdout.lines().next().unwrap_or("").trim();
+            Ok(matches!(state, "enabled" | "enabled-runtime"))
+        }
+        Err(e) => Err(ReleaseError::Systemd {
+            action: action_desc,
+            reason: e.to_string(),
+        }),
+    }
+}
+
+/// Result of post-update `af-transcode-worker.service` restart/recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerRestartOutcome {
+    /// Unit was neither active nor enabled; no restart was attempted.
+    Skipped,
+    /// Unit was active and required `systemctl restart` succeeded.
+    RestartedActive,
+    /// Unit was inactive/failed but enabled; best-effort `reset-failed` + `restart` succeeded.
+    RecoveredEnabled,
+    /// Unit was inactive/failed and enabled; best-effort recovery `restart` failed (logged WARN).
+    RecoveryFailed,
+}
+
+/// Restarts `af-transcode-worker.service` when active (required; errors propagate) or recovers it
+/// via best-effort `reset-failed` + `restart` when inactive/failed but enabled (e.g., stuck in
+/// `activating (auto-restart)` or `failed` after `203/EXEC` on a pruned release path). Failures on
+/// the already-broken recovery path are logged as `WARN` and do not fail the deploy.
+pub(crate) fn restart_transcode_worker_if_active_or_enabled_with_bin(
     systemctl_bin: &Path,
-) -> ReleaseResult<bool> {
+    log_file: Option<&Path>,
+) -> ReleaseResult<WorkerRestartOutcome> {
     if systemctl_unit_is_active(systemctl_bin, TRANSCODE_WORKER_UNIT)? {
         run_systemctl_with_bin(
             systemctl_bin,
@@ -1915,9 +1953,36 @@ pub(crate) fn restart_transcode_worker_if_active_with_bin(
             &["restart", TRANSCODE_WORKER_UNIT],
             true,
         )?;
-        Ok(true)
+        Ok(WorkerRestartOutcome::RestartedActive)
+    } else if systemctl_unit_is_enabled(systemctl_bin, TRANSCODE_WORKER_UNIT)? {
+        let _ = run_systemctl_with_bin(
+            systemctl_bin,
+            log_file,
+            &["reset-failed", TRANSCODE_WORKER_UNIT],
+            false,
+        );
+        match run_systemctl_with_bin(
+            systemctl_bin,
+            None,
+            &["restart", TRANSCODE_WORKER_UNIT],
+            true,
+        ) {
+            Ok(()) => Ok(WorkerRestartOutcome::RecoveredEnabled),
+            Err(err) => {
+                if let Some(log_file) = log_file {
+                    crate::engine::append_jsonl_log(
+                        log_file,
+                        "WARN",
+                        &format!(
+                            "Best-effort recovery restart of enabled {TRANSCODE_WORKER_UNIT} failed (continuing deploy): {err}"
+                        ),
+                    );
+                }
+                Ok(WorkerRestartOutcome::RecoveryFailed)
+            }
+        }
     } else {
-        Ok(false)
+        Ok(WorkerRestartOutcome::Skipped)
     }
 }
 

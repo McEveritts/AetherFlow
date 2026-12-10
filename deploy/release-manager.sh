@@ -4088,13 +4088,16 @@ install_packaged_unit() {
     log_info "Installed systemd unit ${dest} from ${src}."
 }
 
+AF_PEER_MANAGED_HEADER="# Managed by AetherFlow Peer Clustering. Do not edit manually."
+AF_LEGACY_PEER_TRANSCODE_MANAGED_HEADER="# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY"
+
 is_managed_transcode_file() {
     local path="$1"
-    local header="# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY"
     [[ ! -L "${path}" && -f "${path}" ]] || return 1
     local first_line=""
     IFS= read -r first_line < "${path}" || true
-    [[ "${first_line%$'\r'}" == "${header}" ]]
+    first_line="${first_line%$'\r'}"
+    [[ "${first_line}" == "${AF_PEER_MANAGED_HEADER}" || "${first_line}" == "${AF_LEGACY_PEER_TRANSCODE_MANAGED_HEADER}" ]]
 }
 
 logical_transcode_path() {
@@ -4263,7 +4266,7 @@ restart_enabled_transcode_apps_if_idle() {
 reconcile_peer_transcode_state() {
     local shim_path="$1"
     TRANSCODE_APPS_TO_RESTART_IF_IDLE=()
-    local managed_hdr="# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY"
+    local managed_hdr="${AF_PEER_MANAGED_HEADER}"
     local transcode_env_logical="/etc/aetherflow-transcode/transcode.env"
     local transcode_group="af-transcode"
     local jf_dropin_dir="${SYSTEMD_UNITS_DST}/jellyfin.service.d"
@@ -4713,6 +4716,22 @@ restart_systemd_units() {
     systemctl restart aetherflow-api.service || return 1
     if systemctl is-active --quiet af-transcode-worker.service 2>/dev/null; then
         systemctl restart af-transcode-worker.service || return 1
+    else
+        # Recover a worker left failed or crash-looping (e.g. 203/EXEC on a pruned release) only when
+        # an operator enabled it: is-enabled also exits 0 for static, alias, indirect, generated and
+        # transient units, so read the state instead of trusting the exit status.
+        local worker_enabled_state=""
+        worker_enabled_state="$(systemctl is-enabled af-transcode-worker.service 2>/dev/null || true)"
+        case "${worker_enabled_state%%$'\n'*}" in
+            enabled|enabled-runtime)
+                systemctl reset-failed af-transcode-worker.service 2>/dev/null || true
+                if systemctl restart af-transcode-worker.service; then
+                    log_info "Restarted enabled af-transcode-worker.service after self-update."
+                else
+                    log_warn "Best-effort restart of enabled af-transcode-worker.service failed; continuing."
+                fi
+                ;;
+        esac
     fi
     if [[ "${#TRANSCODE_APPS_TO_RESTART_IF_IDLE[@]}" -gt 0 ]]; then
         restart_enabled_transcode_apps_if_idle || true

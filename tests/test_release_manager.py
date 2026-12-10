@@ -4,9 +4,11 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
+import time
 import tempfile
 import textwrap
 import unittest
@@ -14,6 +16,43 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "release-manager.sh"
+PEER_MANAGED_RS = ROOT / "backend-rs" / "crates" / "af-models" / "src" / "peer_managed.rs"
+
+
+def _parse_rust_peer_managed_headers() -> tuple[str, str]:
+    text = PEER_MANAGED_RS.read_text(encoding="utf-8")
+    canonical = re.search(
+        r'pub\s+const\s+PEER_MANAGED_HEADER\s*:\s*&str\s*=\s*"([^"]+)";',
+        text,
+    )
+    legacy = re.search(
+        r'pub\s+const\s+LEGACY_PEER_TRANSCODE_MANAGED_HEADER\s*:\s*&str\s*=\s*"([^"]+)";',
+        text,
+    )
+    if not canonical or not legacy:
+        raise AssertionError(
+            f"Failed to parse peer managed header constants from {PEER_MANAGED_RS}"
+        )
+    return canonical.group(1), legacy.group(1)
+
+
+def _parse_shell_peer_managed_headers() -> tuple[str, str]:
+    text = SCRIPT.read_text(encoding="utf-8")
+    canonical = re.search(
+        r'^AF_PEER_MANAGED_HEADER="([^"]+)"$',
+        text,
+        flags=re.MULTILINE,
+    )
+    legacy = re.search(
+        r'^AF_LEGACY_PEER_TRANSCODE_MANAGED_HEADER="([^"]+)"$',
+        text,
+        flags=re.MULTILINE,
+    )
+    if not canonical or not legacy:
+        raise AssertionError(
+            f"Failed to parse AF_*_HEADER assignments from {SCRIPT}"
+        )
+    return canonical.group(1), legacy.group(1)
 
 
 def _resolve_openable_tmp_root() -> str:
@@ -31,7 +70,7 @@ REAL_TOOLS = (
     "find", "awk", "grep", "sed", "mktemp", "readlink", "chmod", "chown", "id",
     "head", "cut", "tr", "sha256sum", "tar", "gzip", "python3", "touch", "sleep",
     "basename", "dirname", "sort", "tail", "runuser", "sh", "stat", "openssl",
-    "install",
+    "install", "cmp",
 )
 
 CURL_MOCK = r'''#!/usr/bin/python3
@@ -114,6 +153,13 @@ if arguments == ["stop", "aetherflow-api.service", "aetherflow-runner.service"] 
     sys.exit(1)
 if arguments == ["is-active", "--quiet", "af-transcode-worker.service"]:
     sys.exit(0 if os.environ.get("TEST_TRANSCODE_WORKER_ACTIVE") == "1" else 3)
+if arguments == ["is-enabled", "af-transcode-worker.service"]:
+    state = os.environ.get("TEST_TRANSCODE_WORKER_ENABLED_STATE") or (
+        "enabled" if os.environ.get("TEST_TRANSCODE_WORKER_ENABLED") == "1" else "disabled"
+    )
+    print(state)
+    # Like systemd: exit 0 for enabled, enabled-runtime, static, alias, indirect, generated, transient.
+    sys.exit(1 if state in ("disabled", "masked", "linked", "linked-runtime") else 0)
 if arguments == ["restart", "af-transcode-worker.service"] and os.environ.get("TEST_FAIL_WORKER_RESTART") == "1":
     sys.exit(1)
 sys.exit(0)
@@ -314,11 +360,22 @@ os.execvp(inner[0], inner)
             if not status_file.exists():
                 status_file.write_text(json.dumps({"status": "launching", "completed": False,
                     "success": False, "job_unit": unit, "error": "", "exit_code": None}))
+        if args and args[0] == "deploy":
+            self.wait_for_free_release_epoch()
         return subprocess.run(
             [self.bash, str(SCRIPT), *args],
             env=self.base_env(**extra),
             text=True, capture_output=True, timeout=30,
         )
+
+    def wait_for_free_release_epoch(self):
+        # release-manager.sh names each release directory after `date +%s`, so a second deploy
+        # in the same wall-clock second fails Stage 1 with "Release target already exists".
+        if not self.releases.is_dir():
+            return
+        taken = {int(path.name) for path in self.releases.iterdir() if path.name.isdigit()}
+        while int(time.time()) in taken:
+            time.sleep(0.05)
 
     def snapshot(self):
         found = list((self.dry / "releases").glob("*/data-snapshot/aetherflow.sqlite.bak"))
@@ -1004,7 +1061,7 @@ os.execvp(inner[0], inner)
 
     def test_deploy_reconciles_silo_transcode_dropin_worker_and_tmpfiles(self):
         self.prepare_live_units()
-        header = "# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY"
+        header, _ = _parse_rust_peer_managed_headers()
         shim_path = self.root / "usr" / "lib" / "aetherflow" / "transcode" / "ffmpeg"
         shim_path.parent.mkdir(parents=True, exist_ok=True)
         shim_path.write_bytes(b"old-shim-bin")
@@ -1127,6 +1184,334 @@ os.execvp(inner[0], inner)
         self.assertNotEqual(sym_res.returncode, 0, sym_res.stdout + sym_res.stderr)
         self.assertIn("Refusing symlinked peer transcode path", sym_res.stdout + sym_res.stderr)
         self.assertEqual(victim.read_text(), "UNTOUCHED\n")
+
+    def test_peer_managed_header_contract_matches_rust_ssot(self):
+        rust_canonical, rust_legacy = _parse_rust_peer_managed_headers()
+        shell_canonical, shell_legacy = _parse_shell_peer_managed_headers()
+        self.assertEqual(shell_canonical, rust_canonical)
+        self.assertEqual(shell_legacy, rust_legacy)
+        self.assertNotEqual(rust_canonical, rust_legacy)
+
+        crates_dir = ROOT / "backend-rs" / "crates"
+        ssot_path = PEER_MANAGED_RS.resolve()
+        dup_const_re = re.compile(
+            r'\b(?:pub(?:\([^)]*\))?\s+)?const\s+PEER_MANAGED_HEADER\s*:\s*&str\s*='
+        )
+        duplicates = []
+        for rs_file in sorted(crates_dir.rglob("*.rs")):
+            if "target" in rs_file.parts or rs_file.resolve() == ssot_path:
+                continue
+            if dup_const_re.search(rs_file.read_text(encoding="utf-8")):
+                duplicates.append(str(rs_file.relative_to(ROOT)))
+        self.assertEqual(
+            duplicates,
+            [],
+            f"Duplicate PEER_MANAGED_HEADER definitions outside {PEER_MANAGED_RS.relative_to(ROOT)}: {duplicates}",
+        )
+
+        # No Rust file outside the af-models module may spell either header out.
+        literal_copies = []
+        for rs_file in sorted(crates_dir.rglob("*.rs")):
+            if "target" in rs_file.parts or rs_file.resolve() == ssot_path:
+                continue
+            text = rs_file.read_text(encoding="utf-8")
+            if rust_canonical in text or rust_legacy in text:
+                literal_copies.append(str(rs_file.relative_to(ROOT)))
+        self.assertEqual(
+            literal_copies,
+            [],
+            f"Header literals outside {PEER_MANAGED_RS.relative_to(ROOT)}; use af_models::peer_managed: {literal_copies}",
+        )
+
+        # The shell defines each header exactly once and spells it nowhere else.
+        script_text = SCRIPT.read_text(encoding="utf-8")
+        for name in ("AF_PEER_MANAGED_HEADER", "AF_LEGACY_PEER_TRANSCODE_MANAGED_HEADER"):
+            self.assertEqual(
+                len(re.findall(rf"^\s*(?:local\s+|readonly\s+|declare\s+\S+\s+)?{name}=", script_text, flags=re.MULTILINE)),
+                1,
+                f"{name} must be assigned exactly once in {SCRIPT.relative_to(ROOT)}",
+            )
+        stray_literals = [
+            (lineno, line)
+            for lineno, line in enumerate(script_text.splitlines(), start=1)
+            if "Managed by AetherFlow" in line
+            and not line.startswith(("AF_PEER_MANAGED_HEADER=", "AF_LEGACY_PEER_TRANSCODE_MANAGED_HEADER="))
+        ]
+        self.assertEqual(
+            stray_literals,
+            [],
+            f"Managed-header literal outside the AF_*_HEADER assignments in {SCRIPT.relative_to(ROOT)}: {stray_literals}",
+        )
+
+    def test_deploy_reconciles_canonical_header_transcode_and_recovers_enabled_worker(self):
+        self.prepare_live_units()
+        canonical_header, _ = _parse_rust_peer_managed_headers()
+        shim_path = self.root / "usr" / "lib" / "aetherflow" / "transcode" / "ffmpeg"
+        shim_path.parent.mkdir(parents=True, exist_ok=True)
+        shim_path.write_bytes(b"old-shim-bin")
+        shim_path.chmod(0o755)
+
+        legacy_env = self.env_dir / "transcode.env"
+        legacy_env.write_text("AF_TRANSCODE_WORKER_MAX_JOBS=4\n")
+
+        # Worker unit with canonical header and ExecStart pointing at a pruned release path.
+        worker_unit = self.units / "af-transcode-worker.service"
+        worker_unit.write_text(
+            f"{canonical_header}\n[Unit]\nDescription=AetherFlow Peer Transcode Worker\n"
+            f"[Service]\nUser=jellyfin\nGroup=jellyfin\n"
+            f"ExecStart=/opt/AetherFlow/releases/1775000000/bin/af-transcode worker\n"
+        )
+
+        # API and runner drop-ins in old shape (old env path + SupplementaryGroups=jellyfin).
+        api_dir = self.units / "aetherflow-api.service.d"
+        api_dir.mkdir(parents=True, exist_ok=True)
+        api_conf = api_dir / "20-aetherflow-transcode.conf"
+        api_conf.write_text(
+            f"{canonical_header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"
+            f"SupplementaryGroups=jellyfin\n"
+        )
+
+        runner_dir = self.units / "aetherflow-runner.service.d"
+        runner_dir.mkdir(parents=True, exist_ok=True)
+        runner_conf = runner_dir / "20-aetherflow-transcode.conf"
+        runner_conf.write_text(
+            f"{canonical_header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"
+            f"SupplementaryGroups=jellyfin\n"
+        )
+
+        # Jellyfin drop-in with canonical header and no 20-aetherflow-transcode.env yet.
+        jf_dir = self.units / "jellyfin.service.d"
+        jf_dir.mkdir(parents=True, exist_ok=True)
+        jf_conf = jf_dir / "20-aetherflow-transcode.conf"
+        jf_conf.write_text(
+            f"{canonical_header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"
+            f"Environment=JELLYFIN_FFMPEG=/usr/lib/aetherflow/transcode/ffmpeg\n"
+        )
+        jf_env = jf_dir / "20-aetherflow-transcode.env"
+        self.assertFalse(jf_env.exists())
+
+        res = self.run_manager(
+            "deploy",
+            "--channel",
+            "stable",
+            TEST_TRANSCODE_WORKER_ACTIVE="0",
+            TEST_TRANSCODE_WORKER_ENABLED="1",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        worker_text = worker_unit.read_text()
+        self.assertEqual(worker_text.splitlines()[0], canonical_header)
+        self.assertIn(f"ExecStart={self.current}/bin/af-transcode worker\n", worker_text)
+        self.assertNotIn("1775000000", worker_text)
+
+        self.assertTrue(jf_env.is_file())
+        jf_env_text = jf_env.read_text()
+        self.assertEqual(jf_env_text.splitlines()[0], canonical_header)
+        self.assertIn(f"JELLYFIN_FFMPEG_OPT=--ffmpeg={shim_path}\n", jf_env_text)
+
+        jf_conf_text = jf_conf.read_text()
+        self.assertEqual(jf_conf_text.splitlines()[0], canonical_header)
+        self.assertIn("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n", jf_conf_text)
+        self.assertIn("SupplementaryGroups=af-transcode\n", jf_conf_text)
+        self.assertIn("20-aetherflow-transcode.env\n", jf_conf_text)
+
+        api_text = api_conf.read_text()
+        self.assertEqual(api_text.splitlines()[0], canonical_header)
+        self.assertIn("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n", api_text)
+        self.assertIn("SupplementaryGroups=af-transcode\n", api_text)
+        self.assertNotIn("SupplementaryGroups=jellyfin", api_text)
+
+        runner_text = runner_conf.read_text()
+        self.assertEqual(runner_text.splitlines()[0], canonical_header)
+        self.assertIn("EnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n", runner_text)
+        self.assertNotIn("SupplementaryGroups=jellyfin", runner_text)
+
+        cmds = self.commands.read_text().splitlines()
+        reload_idx = cmds.index("systemctl daemon-reload")
+        reset_idx = cmds.index("systemctl reset-failed af-transcode-worker.service")
+        restart_idx = cmds.index("systemctl restart af-transcode-worker.service")
+        self.assertLess(reload_idx, reset_idx)
+        self.assertLess(reset_idx, restart_idx)
+
+    def test_deploy_reconciles_legacy_header_transcode_files_to_canonical_header(self):
+        self.prepare_live_units()
+        canonical_header, legacy_header = _parse_rust_peer_managed_headers()
+        shim_path = self.root / "usr" / "lib" / "aetherflow" / "transcode" / "ffmpeg"
+        shim_path.parent.mkdir(parents=True, exist_ok=True)
+        shim_path.write_bytes(b"old-shim-bin")
+        shim_path.chmod(0o755)
+
+        tmpfiles_dir = self.env_dir.parent / "tmpfiles.d"
+        tmpfiles_dir.mkdir(parents=True, exist_ok=True)
+        dispatcher_tf = tmpfiles_dir / "aetherflow-transcode.conf"
+        # Body already matches target; legacy header must still be normalized to canonical.
+        dispatcher_tf.write_text(
+            f"{legacy_header}\nd /run/aetherflow-transcode 0750 aetherflow af-transcode -\n"
+        )
+
+        worker_unit = self.units / "af-transcode-worker.service"
+        worker_unit.write_text(
+            f"{legacy_header}\n[Service]\nUser=af-transcode\nGroup=af-transcode\n"
+            f"ExecStart=/opt/AetherFlow/releases/old/bin/af-transcode worker\n"
+        )
+
+        api_dir = self.units / "aetherflow-api.service.d"
+        api_dir.mkdir(parents=True, exist_ok=True)
+        api_conf = api_dir / "20-aetherflow-transcode.conf"
+        api_conf.write_text(
+            f"{legacy_header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"
+            f"SupplementaryGroups=jellyfin\n"
+        )
+
+        # Runner drop-in whose body already matches target; must still rewrite header.
+        runner_dir = self.units / "aetherflow-runner.service.d"
+        runner_dir.mkdir(parents=True, exist_ok=True)
+        runner_conf = runner_dir / "20-aetherflow-transcode.conf"
+        runner_conf.write_text(
+            f"{legacy_header}\n[Service]\nEnvironmentFile=-/etc/aetherflow-transcode/transcode.env\n"
+        )
+
+        jf_dir = self.units / "jellyfin.service.d"
+        jf_dir.mkdir(parents=True, exist_ok=True)
+        jf_conf = jf_dir / "20-aetherflow-transcode.conf"
+        jf_conf.write_text(
+            f"{legacy_header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"
+        )
+        # A legacy-header .env that already exists must be recognised and rewritten too.
+        jf_env = jf_dir / "20-aetherflow-transcode.env"
+        jf_env.write_text(f"{legacy_header}\nJELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg\n")
+
+        res = self.run_manager("deploy", "--channel", "stable")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("is unmanaged", res.stdout + res.stderr)
+
+        for managed_file in (dispatcher_tf, worker_unit, api_conf, runner_conf, jf_conf, jf_env):
+            self.assertTrue(managed_file.is_file(), f"expected {managed_file} to exist")
+            content = managed_file.read_text()
+            self.assertEqual(
+                content.splitlines()[0],
+                canonical_header,
+                f"{managed_file.name} did not normalize to canonical header",
+            )
+            self.assertNotIn(legacy_header, content)
+
+        self.assertIn(f"ExecStart={self.current}/bin/af-transcode worker\n", worker_unit.read_text())
+        self.assertIn("SupplementaryGroups=af-transcode\n", api_conf.read_text())
+        self.assertIn(f"JELLYFIN_FFMPEG_OPT=--ffmpeg={shim_path}\n", jf_env.read_text())
+
+    def test_deploy_leaves_unmanaged_transcode_files_untouched(self):
+        self.prepare_live_units()
+        canonical_header, _ = _parse_rust_peer_managed_headers()
+        shim_path = self.root / "usr" / "lib" / "aetherflow" / "transcode" / "ffmpeg"
+        shim_path.parent.mkdir(parents=True, exist_ok=True)
+        shim_path.write_bytes(b"old-shim-bin")
+        shim_path.chmod(0o755)
+
+        worker_unit = self.units / "af-transcode-worker.service"
+        worker_unit.write_text(
+            "[Service]\nUser=jellyfin\nExecStart=/opt/custom/af-transcode worker\n"
+        )
+        api_dir = self.units / "aetherflow-api.service.d"
+        api_dir.mkdir(parents=True, exist_ok=True)
+        api_conf = api_dir / "20-aetherflow-transcode.conf"
+        api_conf.write_text("[Service]\nSupplementaryGroups=jellyfin\n")
+        # The whole first line must be the header (as in Rust); an annotated header is operator-owned.
+        jf_dir = self.units / "jellyfin.service.d"
+        jf_dir.mkdir(parents=True, exist_ok=True)
+        jf_conf = jf_dir / "20-aetherflow-transcode.conf"
+        jf_conf.write_text(
+            f"{canonical_header} (edited by hand)\n[Service]\nEnvironment=JELLYFIN_FFMPEG=/opt/ffmpeg\n"
+        )
+        jf_env = jf_dir / "20-aetherflow-transcode.env"
+        originals = {path: path.read_bytes() for path in (worker_unit, api_conf, jf_conf)}
+
+        res = self.run_manager("deploy", "--channel", "stable")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for path, original in originals.items():
+            self.assertEqual(path.read_bytes(), original, f"{path.name} must not be rewritten")
+        self.assertFalse(jf_env.exists())
+
+    def test_deploy_skips_restart_when_transcode_worker_inactive_and_disabled(self):
+        self.prepare_live_units()
+        res = self.run_manager(
+            "deploy",
+            "--channel",
+            "stable",
+            TEST_TRANSCODE_WORKER_ACTIVE="0",
+            TEST_TRANSCODE_WORKER_ENABLED="0",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        cmds = self.commands.read_text().splitlines()
+        self.assertIn("systemctl is-active --quiet af-transcode-worker.service", cmds)
+        self.assertIn("systemctl is-enabled af-transcode-worker.service", cmds)
+        self.assertNotIn("systemctl reset-failed af-transcode-worker.service", cmds)
+        self.assertNotIn("systemctl restart af-transcode-worker.service", cmds)
+
+    def test_deploy_does_not_start_static_transcode_worker(self):
+        # is-enabled exits 0 for a static unit, but nobody enabled it, so it must stay stopped.
+        # af-release covers alias, indirect, generated and transient the same way.
+        self.prepare_live_units()
+        res = self.run_manager(
+            "deploy",
+            "--channel",
+            "stable",
+            TEST_TRANSCODE_WORKER_ACTIVE="0",
+            TEST_TRANSCODE_WORKER_ENABLED_STATE="static",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        cmds = self.commands.read_text().splitlines()
+        self.assertIn("systemctl is-enabled af-transcode-worker.service", cmds)
+        self.assertNotIn("systemctl reset-failed af-transcode-worker.service", cmds)
+        self.assertNotIn("systemctl restart af-transcode-worker.service", cmds)
+
+    def test_deploy_warns_and_succeeds_when_inactive_enabled_worker_restart_fails(self):
+        self.prepare_live_units()
+        res = self.run_manager(
+            "deploy",
+            "--channel",
+            "stable",
+            TEST_TRANSCODE_WORKER_ACTIVE="0",
+            TEST_TRANSCODE_WORKER_ENABLED="1",
+            TEST_FAIL_WORKER_RESTART="1",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        cmds = self.commands.read_text().splitlines()
+        self.assertIn("systemctl reset-failed af-transcode-worker.service", cmds)
+        self.assertIn("systemctl restart af-transcode-worker.service", cmds)
+        combined = res.stdout + res.stderr
+        self.assertIn("WARN", combined)
+        self.assertIn("af-transcode-worker.service", combined)
+
+    def test_deploy_restarts_active_transcode_worker_strictly(self):
+        self.prepare_live_units()
+        res = self.run_manager(
+            "deploy",
+            "--channel",
+            "stable",
+            TEST_TRANSCODE_WORKER_ACTIVE="1",
+            TEST_TRANSCODE_WORKER_ENABLED="1",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        cmds = self.commands.read_text().splitlines()
+        self.assertIn("systemctl is-active --quiet af-transcode-worker.service", cmds)
+        self.assertIn("systemctl restart af-transcode-worker.service", cmds)
+        self.assertNotIn("systemctl is-enabled af-transcode-worker.service", cmds)
+        self.assertNotIn("systemctl reset-failed af-transcode-worker.service", cmds)
+
+    def test_deploy_fails_when_active_transcode_worker_restart_fails(self):
+        self.prepare_live_units()
+        res = self.run_manager(
+            "deploy",
+            "--channel",
+            "stable",
+            TEST_TRANSCODE_WORKER_ACTIVE="1",
+            TEST_TRANSCODE_WORKER_ENABLED="1",
+            TEST_FAIL_WORKER_RESTART="1",
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        cmds = self.commands.read_text().splitlines()
+        self.assertIn("systemctl restart af-transcode-worker.service", cmds)
+        self.assertNotIn("systemctl reset-failed af-transcode-worker.service", cmds)
 
 
     def test_pipe02_refuses_symlinked_helper_or_package_directories_before_swap(self):
