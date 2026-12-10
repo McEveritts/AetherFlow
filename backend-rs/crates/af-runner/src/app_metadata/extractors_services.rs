@@ -169,6 +169,16 @@ fn extract_service_app_runtime_meta(
             }
         }
 
+        "mchub" => {
+            if let Some(content) = read_runner_config_text("/etc/mchub/mchub.env") {
+                let addr = extract_runner_ini_value(&content, &["MCHUB_BIND"]);
+                let port = parse_host_port_or_port(&addr);
+                if port > 0 {
+                    meta.configured_port = port;
+                }
+            }
+        }
+
         "znc" => {
             let candidates = [
                 "/var/lib/znc/configs/znc.conf",

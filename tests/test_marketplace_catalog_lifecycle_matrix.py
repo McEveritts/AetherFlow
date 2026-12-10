@@ -38,7 +38,7 @@ CATALOG_APPS = (
     "kavita", "calibreweb", "librespeed", "thelounge", "znc", "scrutiny", "paperless-ngx",
     "n8n", "palate", "gitea", "gitea-pages", "organizr", "dispatcharr", "duplicati", "filebot", "listenarr",
     "notifiarr", "novnc", "kasmvnc", "mcvnc", "pyload", "quassel", "requestrr", "seedcross",
-    "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn", "mopidy", "silo",
+    "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn", "mopidy", "silo", "mchub",
 )
 CATALOG = {entry["name"]: entry for entry in json.loads((ROOT / "config/packages.json").read_text())}
 PORT_CONFIG_EXPECTATIONS = {
@@ -119,6 +119,7 @@ PORT_CONFIG_EXPECTATIONS = {
     "palate": (("etc/palate/palate.env", r"(?m)^PORT={port}$"),),
     "gitea": (("etc/gitea/app.ini", r"(?m)^HTTP_PORT\s*=\s*{port}\s*$"),),
     "gitea-pages": (("etc/gitea-pages/gitea-pages.env", r"(?m)^GITEA_PAGES_ADDR=127\.0\.0\.1:{port}$"),),
+    "mchub": (("etc/mchub/mchub.env", r"(?m)^MCHUB_BIND=127\.0\.0\.1:{port}$"),),
     "organizr": (("etc/apache2/conf-available/aetherflow-organizr-listen.conf", r"(?m)^Listen 127\.0\.0\.1:{port}$"),),
     "dispatcharr": (("etc/dispatcharr/dispatcharr.env", r"(?m)^DISPATCHARR_PORT={port}$"),),
     "duplicati": (("etc/duplicati/duplicati.env", r"(?m)^DUPLICATI_PORT={port}$"),),
@@ -191,6 +192,7 @@ VERSION_RECEIPT_EXPECTATIONS = {
     "x2go": ("var/lib/x2go/.af-version",), "piped": ("opt/piped/.af-version",),
     "invidious": ("opt/invidious/.af-version",), "outlinevpn": ("opt/outlinevpn/.af-version",),
     "silo": ("opt/silo/.af-version",),
+    "mchub": ("opt/mchub/.af-version",),
 }
 
 CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
@@ -303,6 +305,7 @@ CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
     "palate": ("var/lib/palate/operator-data.sentinel",),
     "gitea": ("var/lib/gitea/operator-data.sentinel",),
     "gitea-pages": ("var/lib/gitea-pages/operator-data.sentinel", "etc/gitea-pages/operator-data.sentinel"),
+    "mchub": ("var/lib/mchub/operator-data.sentinel", "etc/mchub/operator-data.sentinel"),
     "organizr": (
         "var/lib/organizr/operator-data.sentinel",
         "var/www/organizr/operator-data.sentinel",
@@ -540,10 +543,28 @@ elif command in ('curl', 'wget'):
         version = '1.8.2'
     def checksum_opt_out():
         return os.environ.get('AF_TEST_DISABLE_CHECKSUM_URLS', '') not in ('', '0') or failure in ('checksum', 'missing-checksum', 'corrupt-checksum')
+    def mchub_release_bytes(archive_root):
+        import gzip, io, tarfile
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as release:
+            for directory in (archive_root, archive_root + '/dist'):
+                entry = tarfile.TarInfo(directory)
+                entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+                release.addfile(entry)
+            members = [('mchub-server', (root / 'host-command').read_bytes(), 0o755), ('LICENSE', b'MIT fixture\n', 0o644)]
+            if failure != 'mchub-layout':
+                members.append(('dist/index.html', b'<!doctype html><title>McHub</title>\n', 0o644))
+            for name, payload, mode in members:
+                entry = tarfile.TarInfo(archive_root + '/' + name)
+                entry.size, entry.mode = len(payload), mode
+                release.addfile(entry, io.BytesIO(payload))
+        return gzip.compress(buffer.getvalue(), mtime=0)
     def artifact_bytes(source_url):
         source_url = source_url.split('?', 1)[0]
         if source_url.endswith('.sha256'): source_url = source_url[:-len('.sha256')]
         elif source_url.endswith('.sha256sum'): source_url = source_url[:-len('.sha256sum')]
+        if app == 'mchub' and '/McEveritts/McHub/releases/download/' in source_url and source_url.endswith('.tar.gz'):
+            return mchub_release_bytes(source_url.rsplit('/', 1)[-1][:-len('.tar.gz')])
         if source_url == 'https://raw.githubusercontent.com/pi-hole/pi-hole/f7c0220e63e753c664a1ec08d42d6b647b86005d/automated%20install/basic-install.sh': return (root / 'pihole-bootstrap.sh').read_bytes()
         if source_url.startswith('https://deb.nodesource.com/setup_') or source_url in (
             'https://raw.githubusercontent.com/nodesource/distributions/42da07fa46a3e9649f47416743a5563f9f19028f/scripts/deb/setup_20.x',

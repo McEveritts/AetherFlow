@@ -350,6 +350,7 @@ pub fn format_service_name(slug: &str) -> String {
         "paperless" => "Paperless-ngx".into(),
         "silo" | "af-silo" => "Silo Server".into(),
         "gitea-pages" | "af-gitea-pages" => "Gitea Pages".into(),
+        "mchub" | "af-mchub" => "McHub".into(),
         _ => slug
             .split(['-', '_'])
             .map(|word| {
@@ -544,6 +545,8 @@ fn classify_icon(id: &str, service_id: &str, tier: TopologyTier) -> TopologyIcon
             || norm.starts_with("tautulli")
             || norm.starts_with("silo")
             || norm.starts_with("afsilo")
+            || norm.starts_with("mchub")
+            || norm.starts_with("afmchub")
             || norm.contains("media")
         {
             return TopologyIconKind::Media;
@@ -2569,6 +2572,12 @@ mod tests {
         assert_eq!(format_service_name("af-silo"), "Silo Server");
         assert_eq!(format_service_name("gitea-pages"), "Gitea Pages");
         assert_eq!(format_service_name("af-gitea-pages"), "Gitea Pages");
+        assert_eq!(format_service_name("mchub"), "McHub");
+        assert_eq!(format_service_name("af-mchub"), "McHub");
+        assert_eq!(
+            classify_icon("McHub", "af-mchub", TopologyTier::Service),
+            TopologyIconKind::Media
+        );
         assert_eq!(
             classify_icon("Silo Server", "silo", TopologyTier::Service),
             TopologyIconKind::Media

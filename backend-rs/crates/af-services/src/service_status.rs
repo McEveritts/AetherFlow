@@ -146,6 +146,7 @@ pub(crate) fn resolve_canonical_service_id_with_catalog(
         "af-mcvnc" => "mcvnc".to_string(),
         "af-outlinevpn" => "outlinevpn".to_string(),
         "af-gitea-pages" => "gitea-pages".to_string(),
+        "af-mchub" => "mchub".to_string(),
         "deluged" | "deluge-web" => "deluge".to_string(),
         "paperless" | "paperless-webserver" | "paperless-worker" | "paperless-scheduler" => {
             "paperless-ngx".to_string()
@@ -214,12 +215,12 @@ pub fn service_bind_scope_for_id(clean: &str) -> &'static str {
         "adguardhome" | "audiobookshelf" | "autobrr" | "autoscan" | "bazarr" | "dispatcharr"
         | "filebot" | "filebrowser" | "flaresolverr" | "flood" | "gitea" | "gitea-pages"
         | "homeassistant" | "invidious" | "jackett" | "kasmvnc" | "kavita" | "librespeed"
-        | "lidarr" | "listenarr" | "maintainerr" | "mcvnc" | "mopidy" | "n8n" | "navidrome"
-        | "netdata" | "nextcloud" | "notifiarr" | "novnc" | "nzbget" | "ombi" | "organizr"
-        | "palate" | "paperless-ngx" | "piped" | "prometheus" | "prowlarr" | "pyload" | "qui"
-        | "radarr" | "rclone" | "readarr" | "rutorrent" | "sabnzbd" | "scrutiny" | "seedcross"
-        | "sonarr" | "syncthing" | "tautulli" | "thelounge" | "threadfin" | "transmission"
-        | "unmanic" | "vaultwarden" | "znc" => "loopback",
+        | "lidarr" | "listenarr" | "maintainerr" | "mchub" | "mcvnc" | "mopidy" | "n8n"
+        | "navidrome" | "netdata" | "nextcloud" | "notifiarr" | "novnc" | "nzbget" | "ombi"
+        | "organizr" | "palate" | "paperless-ngx" | "piped" | "prometheus" | "prowlarr"
+        | "pyload" | "qui" | "radarr" | "rclone" | "readarr" | "rutorrent" | "sabnzbd"
+        | "scrutiny" | "seedcross" | "sonarr" | "syncthing" | "tautulli" | "thelounge"
+        | "threadfin" | "transmission" | "unmanic" | "vaultwarden" | "znc" => "loopback",
         _ => "network",
     }
 }
@@ -530,6 +531,7 @@ pub(crate) fn resolve_service_units_with_catalog(target: &str, catalog: &[Packag
         "tailscale" => vec!["tailscaled".to_string()],
         "outlinevpn" | "af-outlinevpn" => vec!["af-outlinevpn".to_string()],
         "gitea-pages" | "af-gitea-pages" => vec!["af-gitea-pages".to_string()],
+        "mchub" | "af-mchub" => vec!["af-mchub".to_string()],
         "mysql" | "mariadb" => vec!["mariadb".to_string()],
         "nfs" | "nfs-server" | "nfs-kernel-server" => vec!["nfs-kernel-server".to_string()],
         "samba" | "smbd" => vec!["smbd".to_string()],

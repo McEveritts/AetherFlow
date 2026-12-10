@@ -720,10 +720,10 @@ async fn test_shared_vhost_stop_rejected_and_supports_dynamic_port_accurate() {
 #[test]
 fn test_gitea_pages_service_metadata_and_blueprint_contract() {
     let catalog: Vec<Package> = serde_json::from_str(EMBEDDED_PACKAGES_JSON).unwrap();
-    assert_eq!(catalog.len(), 81, "expected 81 embedded catalog packages");
+    assert_eq!(catalog.len(), 82, "expected 82 embedded catalog packages");
     let automation: HashMap<String, PackageAutomation> =
         serde_json::from_str(EMBEDDED_AUTOMATION_JSON).unwrap();
-    assert_eq!(automation.len(), 81, "expected 81 automation entries");
+    assert_eq!(automation.len(), 82, "expected 82 automation entries");
 
     let pkg = catalog
         .iter()
@@ -751,5 +751,51 @@ fn test_gitea_pages_service_metadata_and_blueprint_contract() {
     assert_eq!(bp.default_port, 3003);
     assert_eq!(bp.health_check_path, "/health");
     assert_eq!(bp.config_file_path, "/etc/gitea-pages/gitea-pages.env");
+    assert!(bp.supports_dynamic_port);
+}
+
+#[test]
+fn test_mchub_service_metadata_and_blueprint_contract() {
+    let catalog: Vec<Package> = serde_json::from_str(EMBEDDED_PACKAGES_JSON).unwrap();
+    let automation: HashMap<String, PackageAutomation> =
+        serde_json::from_str(EMBEDDED_AUTOMATION_JSON).unwrap();
+
+    let pkg = catalog
+        .iter()
+        .find(|item| item.name == "mchub")
+        .expect("mchub catalog entry");
+    assert_eq!(pkg.label, "McHub");
+    assert_eq!(pkg.category, "Media");
+    assert_eq!(pkg.service_name, "af-mchub");
+    assert_eq!(pkg.default_port, 8099);
+    assert_eq!(pkg.web_path, "/");
+    assert!(
+        catalog
+            .iter()
+            .filter(|item| item.name != "mchub")
+            .all(|item| item.default_port != 8099),
+        "mchub default port must not collide with another catalog package"
+    );
+
+    let track = automation.get("mchub").expect("mchub automation entry");
+    assert!(track.require_download_sha256);
+    assert_eq!(track.update_source, "github");
+    assert_eq!(track.update_repo, "McEveritts/McHub");
+    assert_eq!(track.sandbox_profile, "native");
+    assert_eq!(track.sandbox_read_write, vec!["/var/lib/mchub"]);
+    assert_eq!(track.sandbox_service_ids, vec!["af-mchub.service"]);
+
+    assert_eq!(resolve_canonical_service_id("af-mchub"), "mchub");
+    assert_eq!(resolve_service_units("mchub"), vec!["af-mchub"]);
+    assert_eq!(resolve_service_units("af-mchub"), vec!["af-mchub"]);
+    assert_eq!(resolve_service_bind_scope("mchub"), "loopback");
+    assert_eq!(resolve_service_web_scheme("mchub", 8099), "http");
+
+    let bp = get_blueprint("mchub").expect("mchub blueprint");
+    assert_eq!(bp.default_port, 8099);
+    assert_eq!(bp.health_check_path, "/api/hub/ready");
+    assert_eq!(bp.config_file_path, "/etc/mchub/mchub.env");
+    assert_eq!(bp.port_config_key, "MCHUB_BIND");
+    assert_eq!(bp.dependencies, vec!["jellyfin".to_string()]);
     assert!(bp.supports_dynamic_port);
 }

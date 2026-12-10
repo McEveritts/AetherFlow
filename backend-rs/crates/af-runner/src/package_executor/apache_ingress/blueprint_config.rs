@@ -612,6 +612,9 @@ pub fn collect_blueprint_target_paths(pkg_id: &str, fs_root: Option<&Path>) -> V
         "gitea-pages" => {
             paths.push(rebase("/etc/gitea-pages/gitea-pages.env"));
         }
+        "mchub" => {
+            paths.push(rebase("/etc/mchub/mchub.env"));
+        }
         "transmission" => {
             paths.extend(crate::blueprint::TRANSMISSION_CONFIG_PATHS.map(rebase));
         }
@@ -898,6 +901,15 @@ pub(in crate::package_executor) fn apply_runner_blueprint_app_config_changes(
                     listen_port,
                 )
                 .map_err(PackageExecutorError::VerificationFailed)?;
+            }
+        }
+        "mchub" => {
+            let p = rebase("/etc/mchub/mchub.env");
+            if runner_candidate_exists_or_symlink(&p)? {
+                validate_regular_config_candidate(&p, fs_root)?;
+                changes.capture(&p)?;
+                crate::blueprint::mutate_env_host_port(&p, "MCHUB_BIND", "127.0.0.1", listen_port)
+                    .map_err(PackageExecutorError::VerificationFailed)?;
             }
         }
         "transmission" => {

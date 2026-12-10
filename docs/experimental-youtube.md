@@ -1,6 +1,6 @@
 # Experimental YouTube Frontends
 
-Piped and Invidious are experimental entries included in [AetherMarketplace](./marketplace.md)'s 81-package bare-metal catalog (they install on both `stable` and `nightly` release channels). Both run as native bare-metal systemd installations rather than containers.
+Piped and Invidious are experimental entries included in [AetherMarketplace](./marketplace.md)'s 82-package bare-metal catalog (they install on both `stable` and `nightly` release channels). Both run as native bare-metal systemd installations rather than containers.
 
 | App | Marketplace Port | Managed Services | Persistent Configuration |
 | :--- | :--- | :--- | :--- |

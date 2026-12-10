@@ -130,6 +130,7 @@ pub(crate) fn default_blueprint_mutator_meta(
             "/etc/gitea-pages/gitea-pages.env".to_string(),
             "GITEA_PAGES_ADDR",
         ),
+        "mchub" => ("ini", "/etc/mchub/mchub.env".to_string(), "MCHUB_BIND"),
         "transmission" => (
             "json",
             "/etc/transmission-daemon/settings.json".to_string(),
@@ -185,6 +186,8 @@ pub fn get_blueprint(app_name: &str) -> Option<AppBlueprint> {
             "/api/v1/health".to_string()
         } else if p.name == "gitea-pages" {
             "/health".to_string()
+        } else if p.name == "mchub" {
+            "/api/hub/ready".to_string()
         } else {
             "/".to_string()
         },
@@ -195,7 +198,7 @@ pub fn get_blueprint(app_name: &str) -> Option<AppBlueprint> {
             p.name.as_str(),
             "pihole" | "adguardhome" | "wireguard" | "tailscale" | "outlinevpn"
         ),
-        dependencies: if p.name == "palate" {
+        dependencies: if p.name == "palate" || p.name == "mchub" {
             vec!["jellyfin".to_string()]
         } else {
             Vec::new()

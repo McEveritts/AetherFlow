@@ -1,0 +1,498 @@
+#!/bin/bash
+# AetherFlow Package Installer: McHub (self-hosted Jellyfin community hub)
+# Port: 8099 (default; configurable via AF_APP_PORT)
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="mchub"
+SERVICE_NAME="af-mchub"
+SERVICE_USER="mchub"
+GITHUB_REPOSITORY="McEveritts/McHub"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8099}}"
+export AF_APP_PORT="$APP_PORT"
+APP_INSTALL_DIR="/opt/mchub"
+APP_BINARY="${APP_INSTALL_DIR}/mchub-server"
+APP_DIST_DIR="${APP_INSTALL_DIR}/dist"
+APP_RECEIPT="${APP_INSTALL_DIR}/.af-version"
+APP_DATA_DIR="/var/lib/mchub"
+APP_CONFIG_DIR="/etc/mchub"
+APP_ENV_FILE="${APP_CONFIG_DIR}/mchub.env"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+JELLYFIN_NETWORK_XML="/etc/jellyfin/network.xml"
+JELLYFIN_LOCK="/install/.jellyfin.lock"
+SEERR_UNIT="/etc/systemd/system/jellyseerr.service"
+SEERR_LOCK="/install/.jellyseerr.lock"
+
+export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) MH_ARCH="x86_64" ;;
+    arm64) MH_ARCH="aarch64" ;;
+    *)
+        print_error "Unsupported architecture for McHub: ${ARCH} (upstream publishes linux x86_64 and aarch64 releases only)."
+        exit 1
+        ;;
+esac
+
+# Operator overrides are validated before anything is downloaded or written.
+if ! AF_CHECK_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_CHECK_PUBLIC_URL="${AF_MCHUB_PUBLIC_URL:-}" \
+    AF_CHECK_JELLYFIN_URL="${AF_MCHUB_JELLYFIN_URL:-}" \
+    AF_CHECK_JELLYFIN_PUBLIC_URL="${AF_MCHUB_JELLYFIN_PUBLIC_URL:-}" \
+    AF_CHECK_JELLYSEERR_URL="${AF_MCHUB_JELLYSEERR_URL:-}" \
+    python3 -I - <<'PYEOF'
+import os
+import re
+import sys
+import urllib.parse
+
+
+def has_bad_chars(value):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+bind = os.environ.get("AF_CHECK_BIND", "")
+if bind:
+    if has_bad_chars(bind) or not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,253}", bind):
+        sys.stderr.write("ERROR: Invalid AF_BIND_ADDRESS value\n")
+        raise SystemExit(1)
+
+for variable, label in (
+    ("AF_CHECK_PUBLIC_URL", "AF_MCHUB_PUBLIC_URL"),
+    ("AF_CHECK_JELLYFIN_URL", "AF_MCHUB_JELLYFIN_URL"),
+    ("AF_CHECK_JELLYFIN_PUBLIC_URL", "AF_MCHUB_JELLYFIN_PUBLIC_URL"),
+    ("AF_CHECK_JELLYSEERR_URL", "AF_MCHUB_JELLYSEERR_URL"),
+):
+    value = os.environ.get(variable, "")
+    if not value:
+        continue
+    if has_bad_chars(value) or any(ch.isspace() for ch in value):
+        sys.stderr.write(f"ERROR: Invalid {label} URL\n")
+        raise SystemExit(1)
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        sys.stderr.write(f"ERROR: {label} must be a valid http:// or https:// URL\n")
+        raise SystemExit(1)
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        sys.stderr.write(f"ERROR: {label} must not contain credentials, a query string, or a fragment\n")
+        raise SystemExit(1)
+    try:
+        parsed.port
+    except ValueError:
+        sys.stderr.write(f"ERROR: {label} has an invalid port\n")
+        raise SystemExit(1)
+PYEOF
+then
+    exit 1
+fi
+
+validate_config_paths "$APP_RECEIPT" "$APP_ENV_FILE" "$UNIT_PATH"
+for path in "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$APP_CONFIG_DIR"; do
+    if [[ -L "$path" ]] || { [[ -e "$path" ]] && [[ ! -d "$path" ]]; }; then
+        print_error "Refusing unsafe or non-directory McHub path: $path"
+        exit 1
+    fi
+done
+if [[ -L "$APP_ENV_FILE" || -L "$APP_RECEIPT" || -L "$UNIT_PATH" ]]; then
+    print_error "Refusing symlinked McHub configuration path"
+    exit 1
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME}..."
+report_progress 15 "Installing dependencies for McHub..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar python3 ca-certificates
+
+report_progress 30 "Resolving McHub release (linux-${MH_ARCH})..."
+MH_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "0.1.5")"
+MH_VERSION="${MH_VERSION#v}"
+MH_VERSION="${MH_VERSION#V}"
+if [[ -z "$MH_VERSION" || ! "$MH_VERSION" =~ ^[0-9A-Za-z._-]+$ || "$MH_VERSION" == *..* ]]; then
+    print_error "Resolved invalid McHub version: ${MH_VERSION}"
+    exit 1
+fi
+MH_ARCHIVE_ROOT="mchub-v${MH_VERSION}-linux-${MH_ARCH}"
+MH_ASSET="${MH_ARCHIVE_ROOT}.tar.gz"
+MH_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${MH_VERSION}/${MH_ASSET}"
+
+report_progress 45 "Downloading and verifying McHub v${MH_VERSION}..."
+SCRATCH_DIR="/var/tmp"
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    SCRATCH_DIR="${AF_JOB_SCRATCH_ROOT}"
+fi
+mkdir -p "$SCRATCH_DIR"
+TMP_TAR="$(mktemp "${SCRATCH_DIR}/${PACKAGE_NAME}-XXXXXX.tar.gz")"
+trap 'rm -f -- "${TMP_TAR:-}"' EXIT
+af_logged download_file "$MH_URL" "$TMP_TAR"
+af_validate_tar_archive "$TMP_TAR"
+
+# The release must carry both the server binary and the prebuilt WASM frontend.
+if ! python3 -I - "$TMP_TAR" "$MH_ARCHIVE_ROOT" <<'PYEOF'
+import sys
+import tarfile
+
+archive, root = sys.argv[1:3]
+required = {f"{root}/mchub-server", f"{root}/dist/index.html"}
+with tarfile.open(archive, "r:gz") as release:
+    for member in release.getmembers():
+        name = member.name.removeprefix("./").rstrip("/")
+        if name in required and member.isfile() and member.size > 0:
+            required.discard(name)
+if required:
+    sys.stderr.write("ERROR: McHub release archive is missing: " + ", ".join(sorted(required)) + "\n")
+    raise SystemExit(1)
+PYEOF
+then
+    print_error "The McHub v${MH_VERSION} release archive does not have the expected layout."
+    exit 1
+fi
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+
+# McHub tightens its data directory to 0700 on start; match it so restarts do not churn modes.
+mkdir -p -m 0700 "$APP_DATA_DIR"
+mkdir -p -m 0750 "$APP_CONFIG_DIR"
+chown -h "$SERVICE_USER:$SERVICE_USER" "$APP_DATA_DIR"
+chown -h "root:$SERVICE_USER" "$APP_CONFIG_DIR"
+chmod 0700 "$APP_DATA_DIR"
+chmod 0750 "$APP_CONFIG_DIR"
+
+report_progress 60 "Staging McHub v${MH_VERSION} server and web assets..."
+stage_app_archive "$TMP_TAR" "$APP_INSTALL_DIR" "mchub-server" "$APP_DATA_DIR" "$SERVICE_NAME" "$MH_ARCHIVE_ROOT" "$APP_CONFIG_DIR"
+TMP_TAR=""
+chown -hRP "root:root" "$APP_INSTALL_DIR"
+chmod -R go-w,a+rX "$APP_INSTALL_DIR"
+chmod 0755 "$APP_INSTALL_DIR" "$APP_BINARY"
+queue_app_version "$APP_RECEIPT" "$MH_VERSION"
+
+report_progress 75 "Configuring McHub on port ${APP_PORT}..."
+BASE_DOMAIN="$(get_base_domain || true)"
+CONFIG_RESULT="$(AF_MH_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_MH_PUBLIC_URL="${AF_MCHUB_PUBLIC_URL:-}" \
+    AF_MH_JELLYFIN_URL="${AF_MCHUB_JELLYFIN_URL:-}" \
+    AF_MH_JELLYFIN_PUBLIC_URL="${AF_MCHUB_JELLYFIN_PUBLIC_URL:-}" \
+    AF_MH_JELLYSEERR_URL="${AF_MCHUB_JELLYSEERR_URL:-}" \
+    safe_config_python "$APP_ENV_FILE" "$APP_PORT" "$APP_DATA_DIR" "$APP_DIST_DIR" "$BASE_DOMAIN" \
+        "$JELLYFIN_NETWORK_XML" "$JELLYFIN_LOCK" "$SEERR_UNIT" "$SEERR_LOCK" <<'PYEOF'
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+(env_path, app_port_raw, data_dir, dist_dir, base_domain,
+ jellyfin_xml, jellyfin_lock, seerr_unit, seerr_lock) = sys.argv[1:10]
+app_port = int(app_port_raw)
+HOST_RE = re.compile(r"^[A-Za-z0-9_.:\[\]-]{1,253}$")
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+LOOPBACK_URL_RE = re.compile(r"^http://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?(?:/[A-Za-z0-9._~/-]*)?$")
+base_domain = base_domain.strip().lstrip("*.")
+if not DOMAIN_RE.fullmatch(base_domain):
+    base_domain = ""
+
+
+def read_optional(path, max_bytes=512 * 1024):
+    try:
+        with ManagedConfig(path, create_parents=False) as cfg:
+            if cfg.descriptor is None:
+                return None
+            return cfg.read_text(max_bytes=max_bytes)
+    except (FileNotFoundError, NotADirectoryError, OSError, ValueError):
+        return None
+
+
+def exists(path):
+    try:
+        return os.path.isfile(path) and not os.path.islink(path)
+    except OSError:
+        return False
+
+
+def valid_port(raw):
+    raw = (raw or "").strip().strip("'\"")
+    if raw.isdigit() and 1 <= int(raw) <= 65535:
+        return int(raw)
+    return None
+
+
+def detect_jellyfin_url():
+    text = read_optional(jellyfin_xml)
+    if text is None and not exists(jellyfin_lock):
+        return None
+    port, base_url = 8096, ""
+    if text:
+        try:
+            tree = ET.fromstring(text)
+        except ET.ParseError:
+            tree = None
+        if tree is not None:
+            port = valid_port(tree.findtext("InternalHttpPort")) or 8096
+            raw_base = (tree.findtext("BaseUrl") or "").strip().strip("/")
+            if raw_base and re.fullmatch(r"[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*", raw_base):
+                base_url = "/" + raw_base
+    return f"http://127.0.0.1:{port}{base_url}"
+
+
+def detect_seerr_url():
+    text = read_optional(seerr_unit)
+    if text is None and not exists(seerr_lock):
+        return None
+    port = 5055
+    for line in (text or "").splitlines():
+        match = re.fullmatch(r"\s*Environment=\"?PORT=(\d{1,5})\"?\s*", line)
+        if match and valid_port(match.group(1)):
+            port = int(match.group(1))
+    return f"http://127.0.0.1:{port}"
+
+
+def parse_env(text):
+    lines = text.splitlines()
+    values = {}
+    key_lines = {}
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[7:].strip()
+        if "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        clean_val = val.strip()
+        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ('"', "'"):
+            clean_val = clean_val[1:-1]
+        values[key] = clean_val
+        key_lines[key] = idx
+    return lines, values, key_lines
+
+
+def normalize_bind_host(raw):
+    host = raw.strip()
+    if not host or not HOST_RE.fullmatch(host):
+        return "127.0.0.1"
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
+
+
+def extract_bind_host(addr):
+    raw = (addr or "").strip()
+    if not raw or ":" not in raw:
+        return "127.0.0.1"
+    host_part, port_part = raw.rsplit(":", 1)
+    if not port_part.isdigit():
+        return "127.0.0.1"
+    host_part = host_part.strip()
+    if not host_part:
+        return "127.0.0.1"
+    if ":" in host_part and not (host_part.startswith("[") and host_part.endswith("]")):
+        return "127.0.0.1"
+    if not HOST_RE.fullmatch(host_part):
+        return "127.0.0.1"
+    return host_part
+
+
+with ManagedConfig(env_path) as managed:
+    existing_text = managed.read_text() if managed.metadata is not None else ""
+    lines, existing, key_lines = parse_env(existing_text)
+
+    bind_override = os.environ.get("AF_MH_BIND", "").strip()
+    bind_host = normalize_bind_host(bind_override) if bind_override else extract_bind_host(existing.get("MCHUB_BIND", ""))
+
+    # Always managed: AetherFlow owns the listener and the on-disk layout.
+    desired = [
+        ("MCHUB_BIND", f"{bind_host}:{app_port}"),
+        ("MCHUB_DATA_DIR", data_dir),
+        ("MCHUB_DIST_DIR", dist_dir),
+    ]
+
+    # Browser-facing origin. Installer-derived and loopback values are refreshed;
+    # anything else the operator set is kept.
+    public_url = os.environ.get("AF_MH_PUBLIC_URL", "").strip()
+    current_public = existing.get("MCHUB_PUBLIC_URL", "")
+    if not public_url:
+        derived_public = f"https://mchub.{base_domain}" if base_domain else ""
+        if current_public and not LOOPBACK_URL_RE.fullmatch(current_public):
+            public_url = current_public
+        else:
+            public_url = derived_public
+    if public_url:
+        desired.append(("MCHUB_PUBLIC_URL", public_url))
+
+    # McHub listens behind AetherFlow's local Apache gateway; only loopback peers are trusted.
+    if not existing.get("MCHUB_TRUST_PROXY"):
+        desired.append(("MCHUB_TRUST_PROXY", "true"))
+    if not existing.get("MCHUB_TRUSTED_PROXIES"):
+        desired.append(("MCHUB_TRUSTED_PROXIES", "127.0.0.0/8,::1/128"))
+    if not existing.get("MCHUB_DEMO_MODE"):
+        desired.append(("MCHUB_DEMO_MODE", "false"))
+
+    detected_jellyfin = detect_jellyfin_url()
+    jellyfin_url = os.environ.get("AF_MH_JELLYFIN_URL", "").strip()
+    current_jellyfin = existing.get("JELLYFIN_URL", "")
+    if not jellyfin_url:
+        # A loopback value points at the local Jellyfin, so follow its current port and base path.
+        if current_jellyfin and not (detected_jellyfin and LOOPBACK_URL_RE.fullmatch(current_jellyfin)):
+            jellyfin_url = current_jellyfin
+        else:
+            jellyfin_url = detected_jellyfin or current_jellyfin
+    if jellyfin_url:
+        desired.append(("JELLYFIN_URL", jellyfin_url))
+
+    jellyfin_public = os.environ.get("AF_MH_JELLYFIN_PUBLIC_URL", "").strip()
+    if jellyfin_public:
+        desired.append(("JELLYFIN_PUBLIC_URL", jellyfin_public))
+    elif not existing.get("JELLYFIN_PUBLIC_URL") and detected_jellyfin and base_domain:
+        desired.append(("JELLYFIN_PUBLIC_URL", f"https://jellyfin.{base_domain}"))
+
+    detected_seerr = detect_seerr_url()
+    seerr_url = os.environ.get("AF_MH_JELLYSEERR_URL", "").strip()
+    current_seerr = existing.get("JELLYSEERR_URL", "")
+    if not seerr_url:
+        if current_seerr and not (detected_seerr and LOOPBACK_URL_RE.fullmatch(current_seerr)):
+            seerr_url = current_seerr
+        else:
+            seerr_url = detected_seerr or current_seerr
+    if seerr_url:
+        desired.append(("JELLYSEERR_URL", seerr_url))
+
+    if not lines:
+        lines = [
+            "# Managed by AetherFlow for McHub. MCHUB_BIND, MCHUB_DATA_DIR and MCHUB_DIST_DIR are rewritten",
+            "# on every install or update; other settings you add here are kept.",
+            "# Full reference: https://github.com/McEveritts/McHub#configuration-reference",
+            "# Optional: JELLYFIN_API_KEY=<key> enables playback diagnostics and the live Admin Pulse.",
+            "# Optional: SONARR_URL/SONARR_API_KEY and RADARR_URL/RADARR_API_KEY fill the Coming Soon strip.",
+        ]
+
+    for key, value in desired:
+        rendered_line = f"{key}={value}"
+        if key in key_lines:
+            lines[key_lines[key]] = rendered_line
+        else:
+            key_lines[key] = len(lines)
+            lines.append(rendered_line)
+
+    managed.write_text("\n".join(lines).rstrip("\n") + "\n", 0o640)
+    print(bind_host)
+    print("configured" if jellyfin_url else "missing")
+PYEOF
+)"
+BIND_HOST="${CONFIG_RESULT%%$'\n'*}"
+JELLYFIN_STATUS="${CONFIG_RESULT#*$'\n'}"
+chown -h "root:${SERVICE_USER}" "$APP_ENV_FILE"
+chmod 0640 "$APP_ENV_FILE"
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on port ${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=McHub Jellyfin Community Hub (AetherFlow Managed)
+Documentation=https://github.com/McEveritts/McHub
+After=network-online.target jellyfin.service jellyseerr.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${APP_DATA_DIR}
+EnvironmentFile=${APP_ENV_FILE}
+ExecStart=${APP_BINARY}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+READY_TARGET="/api/hub/ready"
+case "$BIND_HOST" in
+    127.0.0.1|0.0.0.0|"") READY_TARGET="/api/hub/ready" ;;
+    ::|"[::]") READY_TARGET="http://[::1]:${APP_PORT}/api/hub/ready" ;;
+    *) READY_TARGET="http://${BIND_HOST}:${APP_PORT}/api/hub/ready" ;;
+esac
+
+report_progress 90 "Waiting for McHub readiness..."
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READY_TARGET"
+
+commit_app_versions
+chmod 0644 "$APP_RECEIPT"
+write_lock "$PACKAGE_NAME"
+if [[ "$JELLYFIN_STATUS" == "missing" ]]; then
+    report_progress 100 "McHub v${MH_VERSION} installed on ${BIND_HOST}:${APP_PORT}. No local Jellyfin was found: set JELLYFIN_URL in ${APP_ENV_FILE} and restart ${SERVICE_NAME}."
+else
+    report_progress 100 "McHub v${MH_VERSION} installed on ${BIND_HOST}:${APP_PORT}. Members sign in with their Jellyfin accounts."
+fi
+log_info "${PACKAGE_NAME} installed successfully"

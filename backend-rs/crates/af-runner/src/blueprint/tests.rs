@@ -187,3 +187,69 @@ fn gitea_pages_apply_host_config_mutates_addr_and_preserves_host_and_token() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mchub_apply_host_config_mutates_bind_and_preserves_operator_settings() {
+    const ISOLATION_ENV: &str = "AF_RUNNER_MCHUB_APPLY_TEST_ISOLATED";
+    if std::env::var_os(ISOLATION_ENV).is_none() {
+        let name = std::thread::current()
+            .name()
+            .expect("named test thread")
+            .to_string();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(ISOLATION_ENV, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated test failed: {name}");
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("af-apply-mchub-{}", uuid::Uuid::new_v4()));
+    let env_file = root.join("etc/mchub/mchub.env");
+    fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+    fs::write(
+        &env_file,
+        concat!(
+            "MCHUB_BIND=127.0.0.1:8099\n",
+            "MCHUB_PUBLIC_URL=https://mchub.example.test\n",
+            "JELLYFIN_URL=http://127.0.0.1:8096\n",
+            "JELLYFIN_API_KEY=secret$0$1key\n",
+        ),
+    )
+    .unwrap();
+    std::env::set_var("AETHERFLOW_CONFIG_ROOT", &root);
+
+    let resp = apply_host_config(&af_models::RunnerBlueprintApplyRequest {
+        app_name: "mchub".to_string(),
+        listen_port: 18099,
+        lifecycle_job_id: String::new(),
+    })
+    .expect("mchub bind mutation should succeed");
+    assert_eq!(
+        resp.mutated_files,
+        vec![env_file.to_string_lossy().to_string()]
+    );
+    let updated = fs::read_to_string(&env_file).unwrap();
+    assert!(updated.contains("MCHUB_BIND=127.0.0.1:18099\n"));
+    assert!(updated.contains("MCHUB_PUBLIC_URL=https://mchub.example.test\n"));
+    assert!(updated.contains("JELLYFIN_URL=http://127.0.0.1:8096\n"));
+    assert!(updated.contains("JELLYFIN_API_KEY=secret$0$1key\n"));
+
+    fs::write(
+        &env_file,
+        "JELLYFIN_API_KEY=secret$0$1key\nMCHUB_BIND=[::1]:18099\n",
+    )
+    .unwrap();
+    apply_host_config(&af_models::RunnerBlueprintApplyRequest {
+        app_name: "mchub".to_string(),
+        listen_port: 18100,
+        lifecycle_job_id: String::new(),
+    })
+    .expect("mchub IPv6 bind mutation should succeed");
+    let ipv6_updated = fs::read_to_string(&env_file).unwrap();
+    assert!(ipv6_updated.contains("MCHUB_BIND=[::1]:18100\n"));
+    assert!(ipv6_updated.contains("JELLYFIN_API_KEY=secret$0$1key\n"));
+
+    let _ = fs::remove_dir_all(&root);
+}

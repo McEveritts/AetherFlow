@@ -216,6 +216,13 @@ fn apply_native_config(
                     mutated_files.push(resolved.to_string_lossy().to_string());
                 }
             }
+            "mchub" => {
+                if effective_port > 0
+                    && mutate_env_host_port(&resolved, "MCHUB_BIND", "127.0.0.1", effective_port)?
+                {
+                    mutated_files.push(resolved.to_string_lossy().to_string());
+                }
+            }
             "sonarr" | "radarr" | "lidarr" | "readarr" | "prowlarr" => {
                 let mut file_changed = false;
                 if effective_port > 0 {

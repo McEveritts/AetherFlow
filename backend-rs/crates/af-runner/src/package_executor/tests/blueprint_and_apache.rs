@@ -623,3 +623,43 @@ fn gitea_pages_blueprint_config_mutates_addr_and_preserves_env() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mchub_blueprint_config_mutates_bind_and_preserves_env() {
+    let root = create_isolated_test_dir("blueprint-mchub-env");
+    let env_file = root.join("etc/mchub/mchub.env");
+    fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+    fs::write(
+        &env_file,
+        concat!(
+            "MCHUB_BIND=127.0.0.1:8099\n",
+            "MCHUB_PUBLIC_URL=https://hub.example.test\n",
+            "JELLYSEERR_URL=http://127.0.0.1:5055\n",
+            "MCHUB_SEERR_WEBHOOK_SECRET=mh-preserve$secret\n",
+        ),
+    )
+    .unwrap();
+
+    try_apply_runner_blueprint_app_config_with_ingress(Some(&root), "mchub", 18099, |_| Ok(None))
+        .expect("mchub blueprint_config mutation should succeed");
+
+    let updated = fs::read_to_string(&env_file).unwrap();
+    assert!(
+        updated.contains("MCHUB_BIND=127.0.0.1:18099"),
+        "updated={updated}"
+    );
+    assert!(
+        updated.contains("MCHUB_PUBLIC_URL=https://hub.example.test"),
+        "updated={updated}"
+    );
+    assert!(
+        updated.contains("JELLYSEERR_URL=http://127.0.0.1:5055"),
+        "updated={updated}"
+    );
+    assert!(
+        updated.contains("MCHUB_SEERR_WEBHOOK_SECRET=mh-preserve$secret"),
+        "updated={updated}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

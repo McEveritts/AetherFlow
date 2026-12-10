@@ -218,6 +218,7 @@ resolve_app_readiness_path() {
     fi
     case "$app_name" in
         gitea-pages*) printf '%s\n' /health ;;
+        mchub*) printf '%s\n' /api/hub/ready ;;
         gitea*) printf '%s\n' /api/healthz ;;
         autobrr*) printf '%s\n' /api/healthz/readiness ;;
         nzbget*) printf '%s\n' /jsonrpc/version ;;

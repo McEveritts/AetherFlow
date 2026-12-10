@@ -844,6 +844,22 @@
       "jellyseerr.service"
     ]
   },
+  "mchub": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "McEveritts/McHub",
+    "version_command": [
+      "cat",
+      "/opt/mchub/.af-version"
+    ],
+    "sandbox_profile": "native",
+    "sandbox_rw_paths": [
+      "/var/lib/mchub"
+    ],
+    "sandbox_service_units": [
+      "af-mchub.service"
+    ]
+  },
   "adguardhome": {
     "update_source": "github",
     "require_download_sha256": true,

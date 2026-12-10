@@ -134,6 +134,8 @@ pub fn is_managed_runner_systemd_unit(raw_unit: &str) -> bool {
             | "af-outlinevpn"
             | "gitea-pages"
             | "af-gitea-pages"
+            | "mchub"
+            | "af-mchub"
     ) {
         return true;
     }

@@ -323,6 +323,10 @@ async fn test_handle_app_meta_extracts_retained_url_bases_and_rejects_malformed(
         "etc/gitea-pages/gitea-pages.env",
         "GITEA_PAGES_SERVER=http://127.0.0.1:3002\nGITEA_PAGES_TOKEN=test-token\nGITEA_PAGES_ADDR=127.0.0.1:13003\n",
     );
+    write_rel(
+        "etc/mchub/mchub.env",
+        "MCHUB_BIND=127.0.0.1:18099\nMCHUB_PUBLIC_URL=https://mchub.example.test\nJELLYFIN_URL=http://127.0.0.1:8096\n",
+    );
 
     env::set_var("AETHERFLOW_CONFIG_ROOT", &root);
 
@@ -336,6 +340,7 @@ async fn test_handle_app_meta_extracts_retained_url_bases_and_rejects_malformed(
         ("tautulli", 18181, "/tautulli"),
         ("mopidy", 16680, ""),
         ("gitea-pages", 13003, ""),
+        ("mchub", 18099, ""),
     ] {
         let (code, Json(resp)) = handle_app_meta(Json(AppMetaRunnerRequest {
             app_name: app.to_string(),
@@ -2569,6 +2574,52 @@ fn gitea_pages_managed_unit_and_version_probe_certify_receipt_without_cli_flag()
     );
     let verified = resolve_verified_installed_version("gitea-pages", &env_cfg);
     assert_eq!(verified.as_deref(), Some("1.1.0"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mchub_managed_unit_and_version_probe_certify_receipt_without_cli_flag() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::package_lifecycle::{
+        probe_live_runtime_version, resolve_verified_installed_version, LiveRuntimeProbeOutcome,
+    };
+
+    assert!(is_managed_runner_systemd_unit("mchub"));
+    assert!(is_managed_runner_systemd_unit("af-mchub"));
+    assert!(is_managed_runner_systemd_unit("af-mchub.service"));
+
+    let root = env::temp_dir().join(format!("af-runner-mchub-{}", uuid::Uuid::new_v4()));
+    let opt_dir = root.join("opt/mchub");
+    let unit_dir = root.join("etc/systemd/system");
+    fs::create_dir_all(opt_dir.join("dist")).unwrap();
+    fs::create_dir_all(&unit_dir).unwrap();
+    fs::write(opt_dir.join(".af-version"), "0.1.5\n").unwrap();
+    fs::write(opt_dir.join("dist/index.html"), "<!doctype html>\n").unwrap();
+    let bin = opt_dir.join("mchub-server");
+    fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        unit_dir.join("af-mchub.service"),
+        "[Service]\nExecStart=/opt/mchub/mchub-server\n",
+    )
+    .unwrap();
+
+    let env_cfg = PackageExecutionEnv {
+        fs_root: Some(root.clone()),
+        ..Default::default()
+    };
+
+    let live = probe_live_runtime_version("mchub", &env_cfg);
+    assert!(
+        matches!(live, LiveRuntimeProbeOutcome::NotConfigured),
+        "expected NotConfigured for mchub without CLI version flag, got: {live:?}"
+    );
+    let verified = resolve_verified_installed_version("mchub", &env_cfg);
+    assert_eq!(verified.as_deref(), Some("0.1.5"));
 
     let _ = fs::remove_dir_all(&root);
 }

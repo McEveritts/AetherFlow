@@ -64,7 +64,7 @@ Documentation index for **AetherFlow v4.0.7** — a 12-crate Rust bare-metal con
 
 | Document | Description |
 | :--- | :--- |
-| [AetherMarketplace](./marketplace.md) | 81 bare-metal applications, app-specific operating notes (ruTorrent, Palate, Maintainerr, Listenarr, Silo Server, Gitea Pages, Dispatcharr, VPNs, remote desktops), and lifecycle locks. |
+| [AetherMarketplace](./marketplace.md) | 82 bare-metal applications, app-specific operating notes (ruTorrent, Palate, Maintainerr, Listenarr, Silo Server, McHub, Gitea Pages, Dispatcharr, VPNs, remote desktops), and lifecycle locks. |
 | [Marketplace Developer Guide](./marketplace-developer-guide.md) | Authoring conventions, `packages/common.sh` helper reference, database migration rollback contracts, and validation checklist. |
 | [Marketplace Lifecycle Repair](./marketplace-repair.md) | Lifecycle coordination, fail-closed port preservation, atomic binary swaps, and retained-data uninstall contracts. |
 | [Marketplace Log Retention](./marketplace-log-retention.md) | `aetherflow-log-retention.timer` / `deploy/log-retention.py` rotation bounds, cooperative `flock` locking, and tail preservation. |

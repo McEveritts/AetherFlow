@@ -1,6 +1,6 @@
 # AetherMarketplace
 
-AetherMarketplace manages a catalog of **81 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
+AetherMarketplace manages a catalog of **82 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
 
 ## Key Features
 
@@ -11,13 +11,13 @@ AetherMarketplace manages a catalog of **81 native Linux applications** for medi
 
 ---
 
-## Managed Application Library (81 Packages)
+## Managed Application Library (82 Packages)
 
 AetherFlow manages the following packages. The [catalog](../config/packages.json) supplies package IDs, service names, default ports, and web paths. The [automation metadata](../config/package_automation.json) supplies update sources, sandbox profiles, and managed units.
 
 | Marketplace category | Applications |
 | :--- | :--- |
-| Media | Plex Media Server, Jellyfin, Emby, Silo Server, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Mopidy, Threadfin, Jellyseerr (Seerr), Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious |
+| Media | Plex Media Server, Jellyfin, Emby, Silo Server, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Mopidy, Threadfin, Jellyseerr (Seerr), McHub, Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious |
 | Downloaders | qBittorrent, Deluge, Transmission, SABnzbd, NZBGet, Flood, Autobrr, Qui, rTorrent, ruTorrent, pyLoad, SeedCross |
 | Cloud | Nextcloud, Syncthing, File Browser, Rclone, MergerFS, Cloudplow, Paperless-ngx, Duplicati |
 | Network | WireGuard, Tailscale, Outline VPN, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel |
@@ -77,6 +77,14 @@ Piped and Invidious are experimental and have [additional installation requireme
 - **PostgreSQL + `pgvector` (>= 0.7.0) & Redis**: Silo stores its catalog in a dedicated `af_silo` PostgreSQL database (with `POSTGRES_TUNE=off` so shared AetherFlow PostgreSQL settings are untouched) and uses local Redis DB `2` (`redis://127.0.0.1:6379/2`). If the host distribution lacks `pgvector >= 0.7.0` (required for Silo's `halfvec` indexes), the installer automatically configures the official PGDG APT repository (after verifying its pinned signing-key SHA-256) with strict APT pinning (`/etc/apt/preferences.d/aetherflow-silo-pgdg.pref`, priority 100 default, 500 only for `postgresql-<major>-pgvector` and `postgresql-client-<major>`) so the shared PostgreSQL cluster is never upgraded to a new major version.
 - **Zero-conflict Jellyfin & Audiobookshelf coexistence**: Silo's web UI listens on port **8090** (or AetherFlow's allocated fallback port), while its Jellyfin-compatible and Audiobookshelf-compatible endpoints default to non-conflicting ports **8091** (`JF_PORT`) and **13379** (`ABS_PORT`) — reserving `8096` for Jellyfin, `8097` for Emby, and `13378` for Audiobookshelf across both the installer and AetherFlow's port allocator. FFmpeg reuses `/usr/lib/jellyfin-ffmpeg/ffmpeg` when Jellyfin is already installed, shares `/etc/apt/sources.list.d/jellyfin.sources` cleanly, marks `jellyfin-ffmpeg*` manual, and `removepackage-jellyfin` keeps `jellyfin-ffmpeg*` and the shared repo intact while Silo is installed. Silo's optional runtime Jellyfin Web UI builder (`compat-web install`) requires `git`, Node.js >= 24, and `npm` if enabled by the operator.
 - **Storage, secrets & backup**: Persistent transcode, download-artifact, and artwork paths are pinned to `/var/cache/silo/transcode`, `/var/lib/silo/downloads`, and `/var/lib/silo/artwork` (keeping them out of `PrivateTmp=yes` tmpfs). `SECRET_KEY` and `SILO_DB_PASSWORD` are generated once in `/etc/silo/silo.env` (`0640`, `root:silo`) and preserved across updates and ordinary uninstalls. Back up `/etc/silo/silo.env` separately from database dumps (`SECRET_KEY` is required to decrypt stored credentials). Explicit purge (`DELETE_DATA=true`) terminates active sessions (`DROP DATABASE ... WITH (FORCE)`), flushes Redis DB 2, and removes `/var/lib/silo`, `/var/cache/silo`, `/etc/silo`, `/var/backups/aetherflow-silo.*`, and the `silo` service account.
+
+### McHub
+
+- **McHub** ([McEveritts/McHub](https://github.com/McEveritts/McHub)) is a self-hosted community hub for the people who use your Jellyfin server: members sign in with their Jellyfin accounts, pick up Continue Watching, request titles through Seerr, chat, and report playback problems. The installer downloads the upstream Linux `x86_64`/`aarch64` release after fail-closed SHA-256 verification and stages the server binary and its prebuilt web app in `/opt/mchub` (version receipt `/opt/mchub/.af-version`) under hardened `af-mchub.service` (`User=mchub`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `MemoryDenyWriteExecute=yes`, `CapabilityBoundingSet=`).
+- Listens on loopback `127.0.0.1:8099` by default (`AF_APP_PORT`, or AetherFlow's allocated fallback port; McHub's upstream default `8080` would collide with the AetherFlow API). **Open app** and readiness checks target `/api/hub/ready`.
+- Configuration lives in `/etc/mchub/mchub.env` (`0640 root:mchub`). The installer finds a local Jellyfin (port and base URL from `/etc/jellyfin/network.xml`) and Jellyseerr/Seerr and fills in `JELLYFIN_URL` and `JELLYSEERR_URL`; with no local Jellyfin, set `JELLYFIN_URL` yourself and run `sudo systemctl restart af-mchub`. When a base domain is configured, `MCHUB_PUBLIC_URL` and `JELLYFIN_PUBLIC_URL` default to `https://mchub.<baseDomain>` and `https://jellyfin.<baseDomain>`. McHub trusts forwarded headers only from the local Apache proxy (`MCHUB_TRUSTED_PROXIES=127.0.0.0/8,::1/128`).
+- Optional settings you add yourself are kept across updates: `JELLYFIN_API_KEY` (playback diagnostics and the live Admin Pulse) and `SONARR_URL`/`SONARR_API_KEY`/`RADARR_URL`/`RADARR_API_KEY` (the Coming Soon strip). To set URLs at install time instead, pass `AF_MCHUB_PUBLIC_URL`, `AF_MCHUB_JELLYFIN_URL`, `AF_MCHUB_JELLYFIN_PUBLIC_URL`, or `AF_MCHUB_JELLYSEERR_URL`. External HTTPS access (`mchub.<baseDomain>`) remains opt-in (`external_access_enabled=0` by default).
+- Updates keep your settings, custom bind hosts (including IPv6 `[::1]`), the community database and uploads in `/var/lib/mchub`, and roll back the binary, settings and database if the new release fails its readiness check. Ordinary uninstall keeps `/etc/mchub`, `/var/lib/mchub`, and the `mchub` user; explicit purge (`DELETE_DATA=true`) removes them and rollback backups without touching Jellyfin or Seerr.
 
 ### Gitea Pages
 
@@ -179,7 +187,7 @@ Packages that bind loopback behind Apache (`znc`, VNC gateways, media servers, `
 
 ### Installing, Updating & Exposing an App
 
-1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 81-app catalog (or run `sudo af package list`).
+1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 82-app catalog (or run `sudo af package list`).
 
    ![Step 1 — Filter the Marketplace catalog using the search bar and the Category filter](assets/guides/marketplace/01-find-app.png)
 

@@ -305,6 +305,7 @@ pub(super) fn candidate_runtime_targets(
         ]),
         "librespeed" => all_units.push("librespeed.socket".into()),
         "maintainerr" => all_units.push("af-maintainerr.service".into()),
+        "mchub" => all_units.push("af-mchub.service".into()),
         "mcvnc" => all_units.push("af-mcvnc.service".into()),
         "novnc" => all_units.extend(["novnc-xvnc.service".into(), "novnc-session.service".into()]),
         "outlinevpn" => all_units.push("af-outlinevpn.service".into()),

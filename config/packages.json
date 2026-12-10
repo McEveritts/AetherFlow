@@ -418,6 +418,17 @@
         "web_path": "/"
     },
     {
+        "name": "mchub",
+        "label": "McHub",
+        "description": "Self-hosted community hub for Jellyfin members: sign in with Jellyfin, browse Continue Watching, request titles through Seerr, chat, and report playback problems.",
+        "lock_file": "/install/.mchub.lock",
+        "category": "Media",
+        "service_type": "systemd",
+        "service_name": "af-mchub",
+        "default_port": 8099,
+        "web_path": "/"
+    },
+    {
         "name": "adguardhome",
         "label": "AdGuard Home",
         "description": "Network-wide ads and trackers blocking DNS server with web interface.",
