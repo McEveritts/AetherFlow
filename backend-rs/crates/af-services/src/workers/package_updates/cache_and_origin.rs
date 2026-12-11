@@ -31,6 +31,67 @@ pub struct PackageUpdateRecord {
 pub static PACKAGE_UPDATE_CACHE: Lazy<Mutex<HashMap<String, PackageUpdateRecord>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
+pub(in crate::workers) const DEFAULT_UPSTREAM_CACHE_MAX_AGE: Duration =
+    Duration::from_secs(15 * 60);
+pub(in crate::workers) const ADMIN_UPSTREAM_CACHE_MAX_AGE: Duration = Duration::from_secs(60);
+
+tokio::task_local! {
+    static UPSTREAM_CACHE_MAX_AGE: Duration;
+}
+
+/// Returns the maximum freshness window for in-process upstream release/head
+/// cache entries in the current async task (15 minutes by default; 60 seconds
+/// during an explicit admin update check).
+pub(in crate::workers) fn current_upstream_cache_max_age() -> Duration {
+    UPSTREAM_CACHE_MAX_AGE
+        .try_with(|d| *d)
+        .unwrap_or(DEFAULT_UPSTREAM_CACHE_MAX_AGE)
+}
+
+/// Executes an update-check future with the shorter admin freshness window
+/// (60 seconds, matching GitHub's API CDN `max-age=60`), bypassing the
+/// 15-minute background cache while retaining ETag conditional requests and
+/// GitHub API rate-limit backoff.
+pub async fn with_admin_update_check<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    UPSTREAM_CACHE_MAX_AGE
+        .scope(ADMIN_UPSTREAM_CACHE_MAX_AGE, future)
+        .await
+}
+
+/// Returns the elapsed age of an upstream cache entry. In tests, callers may
+/// advance this age deterministically via [`with_simulated_cache_age`] without
+/// subtracting from `Instant::now()` (which can underflow on a newly booted
+/// host).
+#[cfg(not(test))]
+#[inline]
+pub(in crate::workers) fn upstream_cache_entry_age(stored_at: Instant) -> Duration {
+    stored_at.elapsed()
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_UPSTREAM_CACHE_CLOCK_ADVANCE: Duration;
+}
+
+#[cfg(test)]
+pub(in crate::workers) fn upstream_cache_entry_age(stored_at: Instant) -> Duration {
+    let extra = TEST_UPSTREAM_CACHE_CLOCK_ADVANCE
+        .try_with(|d| *d)
+        .unwrap_or(Duration::ZERO);
+    stored_at.elapsed().saturating_add(extra)
+}
+
+#[cfg(test)]
+pub(in crate::workers) async fn with_simulated_cache_age<F>(age: Duration, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    TEST_UPSTREAM_CACHE_CLOCK_ADVANCE.scope(age, future).await
+}
+
 pub(in crate::workers) static APP_UPDATE_WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[allow(clippy::type_complexity)]
@@ -461,9 +522,12 @@ pub fn normalize_git_remote_url_preserve_path_case(raw_url: &str) -> String {
     }
 }
 
-pub fn is_github_rate_limited_for_origin(github_api_base: &str, bucket: &str) -> bool {
+pub(in crate::workers) fn is_github_rate_limited_for_origin_at(
+    github_api_base: &str,
+    bucket: &str,
+    now: Instant,
+) -> bool {
     let origin = sanitize_api_base_for_source_key(github_api_base);
-    let now = Instant::now();
     let Ok(guard) = GITHUB_RATE_LIMIT_UNTIL.lock() else {
         return false;
     };
@@ -478,6 +542,10 @@ pub fn is_github_rate_limited_for_origin(github_api_base: &str, bucket: &str) ->
         }
     }
     false
+}
+
+pub fn is_github_rate_limited_for_origin(github_api_base: &str, bucket: &str) -> bool {
+    is_github_rate_limited_for_origin_at(github_api_base, bucket, Instant::now())
 }
 
 pub fn github_rate_limit_remaining_secs_for_origin(github_api_base: &str, bucket: &str) -> u64 {

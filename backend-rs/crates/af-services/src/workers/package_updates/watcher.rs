@@ -383,6 +383,12 @@ pub async fn refresh_package_update_by_id(pkg_id: &str) -> Option<PackageUpdateR
     Some(record)
 }
 
+/// Admin-initiated variant of [`refresh_package_update_by_id`] that bypasses
+/// cached upstream observations older than 60 seconds.
+pub async fn refresh_package_update_by_id_for_admin(pkg_id: &str) -> Option<PackageUpdateRecord> {
+    with_admin_update_check(refresh_package_update_by_id(pkg_id)).await
+}
+
 /// Inspects all installed packages from [`crate::get_packages()`], detects local version
 /// via binary `--version` / `dpkg-query` / version file where available, queries the
 /// upstream GitHub release API (or `apt-cache` / `git ls-remote`), compares versions,
@@ -423,6 +429,12 @@ pub async fn refresh_all_package_updates() -> anyhow::Result<Vec<PackageUpdateRe
     }
 
     Ok(records)
+}
+
+/// Admin-initiated variant of [`refresh_all_package_updates`] that bypasses
+/// cached upstream observations older than 60 seconds.
+pub async fn refresh_all_package_updates_for_admin() -> anyhow::Result<Vec<PackageUpdateRecord>> {
+    with_admin_update_check(refresh_all_package_updates()).await
 }
 
 /// Spawns the background App Update Watcher task, running an initial check after a

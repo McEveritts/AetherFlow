@@ -1,3 +1,9 @@
+## Nightly Patch Notes — December 11, 2026 — v4.1.0
+
+- **Fresh results on "Check for updates":** clicking **Check for updates** in the Marketplace now re-queries upstream whenever the last cached release check is more than a minute old (using conditional requests when nothing has changed), so a release published minutes ago shows up right away instead of staying hidden for up to 15 minutes. Admin checks stay within a GitHub API request budget learned from GitHub's rate-limit headers, while background checks and package installs always keep a quota reserve; when an admin refresh is throttled, it returns the cached results with their original check time rather than an error. Background update checks and post-install refreshes keep their 15-minute cache.
+
+---
+
 ## Nightly Patch Notes — December 10, 2026 — v4.1.0
 
 **Before you upgrade:** nothing to do first. On hosts with distributed transcoding turned on, this update rewrites the transcoding units it skipped before, then restarts Jellyfin (and Silo, if offloading is on for it) only when nothing is transcoding. If a stream is running at update time, that restart is skipped: restart Jellyfin or Silo yourself later so it picks up the AetherFlow ffmpeg shim.
