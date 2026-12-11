@@ -528,7 +528,7 @@ pub(in crate::routes) async fn package_progress(
 }
 
 pub(in crate::routes) async fn check_package_updates() -> Response {
-    let records = match af_services::workers::refresh_all_package_updates().await {
+    let records = match af_services::workers::refresh_all_package_updates_for_admin().await {
         Ok(records) => records,
         Err(error) => {
             tracing::warn!(error = %error, "package update check inventory unavailable");
@@ -603,7 +603,7 @@ pub(in crate::routes) async fn check_single_package_update(Path(id): Path<String
     let Some(pkg) = pkgs.into_iter().find(|p| p.name == id) else {
         return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Package not found");
     };
-    let record = af_services::workers::refresh_package_update_by_id(&pkg.name).await;
+    let record = af_services::workers::refresh_package_update_by_id_for_admin(&pkg.name).await;
     let record = record.map(sanitize_package_update_record);
     Json(build_single_package_update_response(&pkg.name, record)).into_response()
 }

@@ -48,10 +48,17 @@ pub(super) async fn confirm_servarr_archive(
         "{}/repos/{repo}/releases/tags/{tag}",
         github_base.trim_end_matches('/')
     );
+    if is_github_api_rate_limited(github_base, "releases")
+        || is_github_quota_exhausted(github_base, "releases")
+    {
+        anyhow::bail!("GitHub API rate limit backoff active for {repo}");
+    }
     let mut response = build_github_api_get_request(github, &url, github_base)
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    record_github_rate_limit_headers(github_base, response.url().as_str(), &headers);
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         anyhow::ensure!(
@@ -59,6 +66,10 @@ pub(super) async fn confirm_servarr_archive(
             "Release metadata is too large"
         );
         body.extend_from_slice(&chunk);
+    }
+    check_github_rate_limit_response(github_base, repo, status, &headers, &body)?;
+    if !status.is_success() {
+        anyhow::bail!("GitHub API returned {status}");
     }
     let release: GitHubReleaseResponse = serde_json::from_slice(&body)?;
     let title = repo.rsplit('/').next().unwrap_or(repo);
@@ -404,9 +415,10 @@ pub async fn detect_latest_git_head(
 
     let cache_key = git_head_cache_key(repo_url, repo);
 
+    let max_cache_age = current_upstream_cache_max_age();
     if let Ok(cache) = GIT_REMOTE_HEAD_CACHE.lock() {
         if let Some((head, h_url, timestamp, observed_at)) = cache.get(&cache_key) {
-            if timestamp.elapsed() < Duration::from_secs(15 * 60) {
+            if upstream_cache_entry_age(*timestamp) <= max_cache_age {
                 return Ok((head.clone(), h_url.clone(), observed_at.clone()));
             }
         }
@@ -617,6 +629,11 @@ where
 
     while page_count < MAX_RELEASE_PAGES {
         page_count += 1;
+        if is_github_api_rate_limited(github_api_base, "releases")
+            || is_github_quota_exhausted(github_api_base, "releases")
+        {
+            anyhow::bail!("GitHub API rate limit backoff active for {clean_repo}");
+        }
         let etag_key = github_etag_cache_key(github_api_base, clean_repo, &current_url);
         let cached_conditional = lookup_github_etag_cache(&etag_key);
         let mut req = build_github_api_get_request(client, &current_url, github_api_base);
@@ -625,8 +642,15 @@ where
         }
         let resp = req.send().await?;
         let status = resp.status();
+        let headers = resp.headers().clone();
+        record_github_rate_limit_headers(github_api_base, resp.url().as_str(), &headers);
 
         if page_count == 1 && status == reqwest::StatusCode::NOT_FOUND && allow_latest_fallback {
+            if is_github_api_rate_limited(github_api_base, "releases")
+                || is_github_quota_exhausted(github_api_base, "releases")
+            {
+                anyhow::bail!("GitHub API rate limit backoff active for {clean_repo}");
+            }
             let fb_url = format!(
                 "{}/repos/{}/releases/latest",
                 github_api_base.trim_end_matches('/'),
@@ -641,6 +665,7 @@ where
             let fb_resp = fb_req.send().await?;
             let fb_status = fb_resp.status();
             let fb_headers = fb_resp.headers().clone();
+            record_github_rate_limit_headers(github_api_base, fb_resp.url().as_str(), &fb_headers);
             let fb_bytes = if fb_status == reqwest::StatusCode::NOT_MODIFIED {
                 let cached = fb_cached.ok_or_else(|| {
                     anyhow::anyhow!("GitHub API returned 304 without cached body")
@@ -679,7 +704,6 @@ where
             break;
         }
 
-        let headers = resp.headers().clone();
         let (body_bytes, link_hdr) = if status == reqwest::StatusCode::NOT_MODIFIED {
             let cached = cached_conditional
                 .ok_or_else(|| anyhow::anyhow!("GitHub API returned 304 without cached body"))?;
@@ -786,6 +810,51 @@ where
     Ok(())
 }
 
+/// Checks the in-process GitHub release cache for `cache_key`.
+///
+/// - Fresh entries (`age <= current_upstream_cache_max_age()`) are returned directly.
+/// - Entries in `(60 s, 15 min]` during an admin update check are gated behind
+///   [`try_acquire_admin_forced_refresh`]; when denied, the cached entry is
+///   returned with its original `observed_at` and no error, matching the
+///   background path.
+/// - Cold caches and entries older than 15 minutes return `None` so the caller
+///   fetches upstream normally (subject to backoff and quota exhaustion).
+fn lookup_github_release_cache_or_budget_refresh(
+    github_api_base: &str,
+    clean_repo: &str,
+    cache_key: &str,
+    effective_channel: &str,
+) -> Option<(String, String, String)> {
+    let cached = GITHUB_RELEASE_CACHE.lock().ok().and_then(|cache| {
+        cache
+            .get(cache_key)
+            .filter(|(ver, _, _, _)| tag_allowed_by_channel(ver, effective_channel))
+            .cloned()
+    })?;
+
+    let (ver, url, timestamp, observed_at) = cached;
+    let age = upstream_cache_entry_age(timestamp);
+    let max_cache_age = current_upstream_cache_max_age();
+
+    if age <= max_cache_age {
+        return Some((ver, url, observed_at));
+    }
+
+    if age <= DEFAULT_UPSTREAM_CACHE_MAX_AGE {
+        if let Err(denial) = try_acquire_admin_forced_refresh(github_api_base, "releases") {
+            tracing::info!(
+                repo = clean_repo,
+                reason = denial.reason_label(),
+                denial = ?denial,
+                "admin forced refresh throttled by GitHub API budget; returning cached release"
+            );
+            return Some((ver, url, observed_at));
+        }
+    }
+
+    None
+}
+
 /// Discovers the newest eligible official Listenarr release for `host_arch`.
 /// Fails early before cache or network access on architectures without official assets
 /// (currently Linux ARM64 and other non-x64 hosts), and requires each candidate release
@@ -809,17 +878,18 @@ pub async fn detect_latest_listenarr_release_for_arch(
     let cache_key =
         github_release_cache_key_for_channel(github_api_base, clean_repo, effective_channel);
 
-    if let Ok(cache) = GITHUB_RELEASE_CACHE.lock() {
-        if let Some((ver, url, timestamp, observed_at)) = cache.get(&cache_key) {
-            if timestamp.elapsed() < Duration::from_secs(15 * 60)
-                && tag_allowed_by_channel(ver, effective_channel)
-            {
-                return Ok((ver.clone(), url.clone(), observed_at.clone()));
-            }
-        }
+    if let Some(cached) = lookup_github_release_cache_or_budget_refresh(
+        github_api_base,
+        clean_repo,
+        &cache_key,
+        effective_channel,
+    ) {
+        return Ok(cached);
     }
 
-    if is_github_api_rate_limited(github_api_base, "releases") {
+    if is_github_api_rate_limited(github_api_base, "releases")
+        || is_github_quota_exhausted(github_api_base, "releases")
+    {
         anyhow::bail!("GitHub API rate limit backoff active for {clean_repo}");
     }
 
@@ -955,18 +1025,18 @@ pub async fn detect_latest_github_release_for_channel(
     let cache_key =
         github_release_cache_key_for_channel(github_api_base, clean_repo, effective_channel);
 
-    if let Ok(cache) = GITHUB_RELEASE_CACHE.lock() {
-        if let Some((ver, url, timestamp, observed_at)) = cache.get(&cache_key) {
-            if timestamp.elapsed() < Duration::from_secs(15 * 60)
-                && tag_allowed_by_channel(ver, effective_channel)
-            {
-                return Ok((ver.clone(), url.clone(), observed_at.clone()));
-            }
-        }
+    if let Some(cached) = lookup_github_release_cache_or_budget_refresh(
+        github_api_base,
+        clean_repo,
+        &cache_key,
+        effective_channel,
+    ) {
+        return Ok(cached);
     }
 
-    let is_rate_limited = is_github_api_rate_limited(github_api_base, "releases");
-    if is_rate_limited {
+    if is_github_api_rate_limited(github_api_base, "releases")
+        || is_github_quota_exhausted(github_api_base, "releases")
+    {
         anyhow::bail!("GitHub API rate limit backoff active for {clean_repo}");
     }
 
