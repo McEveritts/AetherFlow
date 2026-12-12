@@ -263,6 +263,7 @@ os.execvp(inner[0], inner)
         wasm=b"wasm",
         include_transcode=True,
         packages_tag=b"v1",
+        af_binary=b"cli-fixture",
     ):
         binary = b"#!/bin/bash\necho aetherflow-api\n"
         unit = b"[Service]\nExecStart=/opt/AetherFlow/current/aetherflow-api\nFrom=artifact\n"
@@ -271,7 +272,7 @@ os.execvp(inner[0], inner)
             ("aetherflow-api", binary, 0o755),
             (".version", version, 0o644),
             ("web/dist/index.html", index, 0o600),
-            ("bin/af", b"cli-fixture", 0o600),
+            ("bin/af", af_binary, 0o755 if af_binary.startswith(b"#!") else 0o600),
             ("bin/speedtest-backend", b"speedtest-fixture", 0o600),
             ("plugins/telemetry-inspector/plugin.manifest.json", b'{"id":"telemetry-inspector"}\n', 0o600),
             ("plugins/telemetry-inspector/backend/hooks/start.sh", b"#!/usr/bin/env bash\nexit 0\n", 0o600),
@@ -1542,6 +1543,102 @@ os.execvp(inner[0], inner)
         self.assertEqual(bin_sym_res.returncode, 4, bin_sym_res.stdout + bin_sym_res.stderr)
         self.assertFalse(self.current.exists())
         self.assertFalse((outside_usr_bin / "af-certbot-sync").exists())
+
+    def test_deploy_stage3_hands_off_peer_transcode_reconcile_to_target_release_af_binary(self):
+        self.prepare_live_units()
+        marker = self.root / "handoff-ran.json"
+        af_script = textwrap.dedent(
+            f"""\
+            #!/usr/bin/python3
+            import json, os, sys
+            cur_target = os.readlink(os.environ["CURRENT_LINK"])
+            with open(os.environ["TEST_ROOT"] + "/commands", "a") as cmd_out:
+                cmd_out.write("af-target " + " ".join(sys.argv[1:]) + "\\n")
+            with open({str(marker)!r}, "w") as out:
+                json.dump(
+                    {{
+                        "argv": sys.argv[1:],
+                        "self": sys.argv[0],
+                        "current_target": cur_target,
+                        "handoff_env": os.environ.get("AETHERFLOW_STAGE3_RECONCILE_HANDOFF"),
+                    }},
+                    out,
+                )
+            print(json.dumps({{
+                "status": "ok",
+                "domain": "release",
+                "action": "reconcile-transcode",
+                "exit_code": 0,
+                "message": "Reconciled peer transcode state",
+                "data": {{
+                    "shim_dirs_changed": False,
+                    "transcode_env_migrated": False,
+                    "transcode_env_mode_fixed": False,
+                    "dispatcher_runtime_dir_fixed": False,
+                    "tmpfiles_changed": False,
+                    "jellyfin_dropin_present": True,
+                    "jellyfin_dropin_changed": True,
+                    "enabled_apps": ["jellyfin"],
+                    "changed_apps": ["jellyfin"],
+                    "worker_unit_changed": False,
+                    "api_dropin_changed": False,
+                    "runner_dropin_changed": False,
+                }},
+            }}))
+            """
+        ).encode("utf-8")
+        self.write_artifact(af_binary=af_script)
+
+        res = self.run_manager("deploy", "--channel", "stable")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(marker.is_file(), "target release bin/af must execute during Stage 3")
+        import json
+        recorded = json.loads(marker.read_text())
+        self.assertEqual(recorded["handoff_env"], "1")
+        self.assertIn("reconcile-transcode", recorded["argv"])
+        self.assertTrue(recorded["self"].startswith(recorded["current_target"] + "/"))
+        cmds = self.commands.read_text().splitlines()
+        handoff_idx = next(i for i, line in enumerate(cmds) if line.startswith("af-target "))
+        reload_idx = cmds.index("systemctl daemon-reload")
+        self.assertLess(handoff_idx, reload_idx, "target reconciler must run before daemon-reload")
+        self.assertIn("Delegated post-swap peer transcode reconciliation", res.stdout + res.stderr)
+
+    def test_deploy_stage3_falls_back_to_bash_reconcile_when_target_af_unsupported(self):
+        self.prepare_live_units()
+        header, _ = _parse_rust_peer_managed_headers()
+        legacy_env = self.env_dir / "transcode.env"
+        legacy_env.write_text("AF_TRANSCODE_WORKER_MAX_JOBS=5\n")
+        jf_dir = self.units / "jellyfin.service.d"
+        jf_dir.mkdir(parents=True, exist_ok=True)
+        jf_conf = jf_dir / "20-aetherflow-transcode.conf"
+        jf_conf.write_text(
+            f"{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"
+        )
+
+        older_af = textwrap.dedent(
+            """\
+            #!/usr/bin/python3
+            import json, sys
+            sys.stderr.write(json.dumps({
+                "status": "error",
+                "domain": "cli",
+                "action": "parse",
+                "exit_code": 2,
+                "error_kind": "usage_or_validation_error",
+                "message": 'usage error: unknown release subcommand "reconcile-transcode" (expected: status, deploy, rollback, cleanup, migrate-systemd)',
+            }) + "\\n")
+            sys.exit(2)
+            """
+        ).encode("utf-8")
+        self.write_artifact(af_binary=older_af)
+
+        res = self.run_manager("deploy", "--channel", "stable")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        new_env = self.env_dir.parent / "aetherflow-transcode" / "transcode.env"
+        self.assertEqual(new_env.read_text(), "AF_TRANSCODE_WORKER_MAX_JOBS=5\n")
+        self.assertEqual(legacy_env.read_text(), "AF_TRANSCODE_WORKER_MAX_JOBS=5\n")
+        self.assertTrue((jf_dir / "20-aetherflow-transcode.env").is_file())
+        self.assertIn("falling back to bash peer transcode reconciliation", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

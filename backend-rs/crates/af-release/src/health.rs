@@ -66,6 +66,9 @@ const APP_FFMPEG_ENV_NAME: &str = "20-aetherflow-transcode.env";
 const API_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
 const RUNNER_TRANSCODE_DROPIN_NAME: &str = "20-aetherflow-transcode.conf";
 const MAX_TRANSCODE_MANAGED_FILE_BYTES: usize = 256 * 1024;
+const STAGE3_RECONCILE_HANDOFF_ENV: &str = "AETHERFLOW_STAGE3_RECONCILE_HANDOFF";
+const TARGET_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
+const TARGET_RECONCILE_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const TRANSCODE_WORKER_UNIT: &str = "af-transcode-worker.service";
 
 fn active_release_directory(config: &ReleaseConfig) -> ReleaseResult<Option<PathBuf>> {
@@ -564,7 +567,8 @@ fn ensure_transcode_access_group_exists(_config: &ReleaseConfig) -> ReleaseResul
     Ok(())
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TranscodeReconcileReport {
     pub shim_dirs_changed: bool,
     pub transcode_env_migrated: bool,
@@ -592,6 +596,19 @@ impl TranscodeReconcileReport {
             || self.worker_unit_changed
             || self.api_dropin_changed
             || self.runner_dropin_changed
+    }
+
+    /// Returns the enabled transcode apps that require an idle-only restart to pick up
+    /// reconciled drop-in, environment-file, or runtime-directory updates.
+    pub fn apps_needing_idle_restart(&self) -> Vec<TranscodeAppId> {
+        if self.transcode_env_migrated
+            || self.transcode_env_mode_fixed
+            || self.dispatcher_runtime_dir_fixed
+        {
+            self.enabled_apps.clone()
+        } else {
+            self.changed_apps.clone()
+        }
     }
 }
 
@@ -694,6 +711,10 @@ pub fn reconcile_peer_transcode_state(
                 )?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Intentionally copy rather than remove `/etc/aetherflow/transcode.env`:
+            // reconciliation runs before the Stage 3 health probe passes, so retaining the
+            // secret-free legacy file preserves safe automatic or manual rollback to pre-v4.0.7
+            // release slots and avoids breaking unmanaged operator drop-ins that still reference it.
             let legacy_bytes = read_regular_file_if_present_nofollow(&legacy_env_path)?;
             let contents = legacy_bytes
                 .as_deref()
@@ -916,6 +937,474 @@ pub fn reconcile_peer_transcode_state(
     }
 
     Ok(report)
+}
+
+/// Locates and validates the target release's `af` CLI binary under `config.current_link`
+/// (`<active_release>/bin/af` preferred, falling back to `<active_release>/af`).
+///
+/// Enforces symlink-free ancestor traversal, direct-child release directory containment,
+/// isolated-root confinement, regular-file checks, and (when running as root) root ownership
+/// with no group/world write permissions. Fails closed on symlink or permission tampering.
+pub fn resolve_active_release_af_binary(config: &ReleaseConfig) -> ReleaseResult<Option<PathBuf>> {
+    let Some(release_dir) = active_release_directory(config)? else {
+        return Ok(None);
+    };
+    if let Some(ref root) = config.isolated_root {
+        if !crate::config::path_is_within_root(&release_dir, root) {
+            return Err(ReleaseError::PathValidation {
+                path: release_dir,
+                reason: format!(
+                    "active release directory escapes isolated release root '{}'",
+                    root.display()
+                ),
+            });
+        }
+    }
+    let release_meta = match fs::symlink_metadata(&release_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ReleaseError::PathValidation {
+                    path: release_dir,
+                    reason: "active release target must be a real non-symlink directory"
+                        .to_string(),
+                });
+            }
+            meta
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(ReleaseError::io(
+                format!(
+                    "inspecting active release directory {}",
+                    release_dir.display()
+                ),
+                err,
+            ));
+        }
+    };
+
+    #[cfg(unix)]
+    let running_as_root = unsafe { libc::geteuid() } == 0;
+    #[cfg(unix)]
+    if running_as_root {
+        use std::os::unix::fs::MetadataExt;
+        if release_meta.uid() != 0 || (release_meta.mode() & 0o022) != 0 {
+            return Err(ReleaseError::PathValidation {
+                path: release_dir,
+                reason: format!(
+                    "refusing untrusted active release directory ownership/mode (uid={}, mode={:04o}) while running as root",
+                    release_meta.uid(),
+                    release_meta.mode() & 0o7777
+                ),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = release_meta;
+
+    for rel in ["bin/af", "af"] {
+        let candidate = release_dir.join(rel);
+        crate::fs_security::ensure_no_symlink_ancestors(&candidate)?;
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(ReleaseError::io(
+                    format!(
+                        "inspecting target release CLI binary {}",
+                        candidate.display()
+                    ),
+                    err,
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(ReleaseError::PathValidation {
+                path: candidate,
+                reason: "refusing symlinked or non-regular target release CLI binary".to_string(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if running_as_root {
+                if let Some(parent_dir) = candidate.parent() {
+                    let parent_meta = fs::symlink_metadata(parent_dir).map_err(|err| {
+                        ReleaseError::io(
+                            format!(
+                                "inspecting target release CLI parent directory {}",
+                                parent_dir.display()
+                            ),
+                            err,
+                        )
+                    })?;
+                    if parent_meta.file_type().is_symlink()
+                        || !parent_meta.file_type().is_dir()
+                        || parent_meta.uid() != 0
+                        || (parent_meta.mode() & 0o022) != 0
+                    {
+                        return Err(ReleaseError::PathValidation {
+                            path: parent_dir.to_path_buf(),
+                            reason: format!(
+                                "refusing untrusted target release CLI parent directory (uid={}, mode={:04o}) while running as root",
+                                parent_meta.uid(),
+                                parent_meta.mode() & 0o7777
+                            ),
+                        });
+                    }
+                }
+                if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+                    return Err(ReleaseError::PathValidation {
+                        path: candidate,
+                        reason: format!(
+                            "refusing untrusted target release CLI binary (uid={}, mode={:04o}) while running as root",
+                            meta.uid(),
+                            meta.mode() & 0o7777
+                        ),
+                    });
+                }
+            }
+            if (meta.mode() & 0o111) == 0 {
+                crate::engine::append_jsonl_log(
+                    &config.log_file,
+                    "WARN",
+                    &format!(
+                        "Target release CLI binary {} is not executable (mode={:04o}); skipping handoff candidate.",
+                        candidate.display(),
+                        meta.mode() & 0o7777
+                    ),
+                );
+                continue;
+            }
+        }
+        return Ok(Some(candidate));
+    }
+
+    Ok(None)
+}
+
+fn build_target_reconcile_command(
+    config: &ReleaseConfig,
+    af_bin: &Path,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(af_bin);
+    cmd.arg("--json");
+    if let Some(ref root) = config.isolated_root {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.args(["release", "reconcile-transcode"]);
+    if let Some(ref conf_path) = config.stage_conf_path {
+        let conf_confined = config
+            .isolated_root
+            .as_deref()
+            .map(|root| crate::config::path_is_within_root(conf_path, root))
+            .unwrap_or(true);
+        let conf_is_regular = conf_confined
+            && fs::symlink_metadata(conf_path)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                .unwrap_or(false);
+        if conf_is_regular {
+            cmd.arg("--config").arg(conf_path);
+        }
+    }
+
+    // Use a minimal, secret-free allowlisted environment carrying only the validated
+    // ReleaseConfig paths and non-secret runtime controls.
+    cmd.env_clear();
+    let path_val = std::env::var_os("PATH")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            std::ffi::OsString::from("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        });
+    cmd.env("PATH", path_val);
+    for key in [
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "AETHERFLOW_ALLOW_ISOLATED_SYSTEMD_LIFECYCLE",
+        "AETHERFLOW_SKIP_ENV_FILES",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            if !val.is_empty() {
+                cmd.env(key, val);
+            }
+        }
+    }
+
+    cmd.env("RELEASES_DIR", &config.releases_dir);
+    cmd.env("CURRENT_LINK", &config.current_link);
+    cmd.env("REPO_DIR", &config.repo_dir);
+    cmd.env("LEGACY_OPT_ROOT", &config.legacy_opt_root);
+    cmd.env("DRY_RUN_ROOT", &config.dry_run_root);
+    cmd.env("LOG_FILE", &config.log_file);
+    cmd.env("DATA_DIR", &config.data_dir);
+    cmd.env("ENV_DIR", &config.env_dir);
+    cmd.env("ENV_FILE", &config.env_file);
+    cmd.env("SQLITE_DB", &config.sqlite_db);
+    cmd.env("SYSTEMD_UNITS_SRC", &config.systemd_units_src);
+    cmd.env("SYSTEMD_UNITS_DST", &config.systemd_units_dst);
+    cmd.env("CLI_BIN_DIR", &config.cli_bin_dir);
+    if let Some(ref root) = config.isolated_root {
+        cmd.env("AETHERFLOW_RELEASE_ROOT", root);
+    }
+    if let Some(ref db_override) = config.af_db_path_override {
+        cmd.env("AF_DB_PATH", db_override);
+    }
+    cmd.env(STAGE3_RECONCILE_HANDOFF_ENV, "1");
+    cmd
+}
+
+fn parse_transcode_app_ids_forward_compat(
+    value: Option<&serde_json::Value>,
+    log_file: &Path,
+) -> Vec<TranscodeAppId> {
+    let mut apps = Vec::new();
+    let Some(items) = value.and_then(serde_json::Value::as_array) else {
+        return apps;
+    };
+    for item in items {
+        match serde_json::from_value::<TranscodeAppId>(item.clone()) {
+            Ok(app) => {
+                if !apps.contains(&app) {
+                    apps.push(app);
+                }
+            }
+            Err(_) => {
+                crate::engine::append_jsonl_log(
+                    log_file,
+                    "INFO",
+                    &format!(
+                        "Ignoring unrecognized future transcode app identifier {} from target release reconciler.",
+                        item
+                    ),
+                );
+            }
+        }
+    }
+    apps
+}
+
+fn parse_target_reconcile_report(
+    stdout: &[u8],
+    log_file: &Path,
+) -> Result<TranscodeReconcileReport, String> {
+    let text = std::str::from_utf8(stdout)
+        .map_err(|err| format!("target release reconciler emitted non-UTF-8 stdout: {err}"))?;
+    let val: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|err| format!("target release reconciler emitted invalid JSON envelope: {err}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "target release reconciler JSON envelope must be an object".to_string())?;
+    let status = obj.get("status").and_then(serde_json::Value::as_str);
+    if status != Some("ok") {
+        return Err(format!(
+            "target release reconciler reported non-ok status {:?}",
+            status
+        ));
+    }
+    let domain = obj.get("domain").and_then(serde_json::Value::as_str);
+    let action = obj.get("action").and_then(serde_json::Value::as_str);
+    if domain != Some("release") || action != Some("reconcile-transcode") {
+        return Err(format!(
+            "unexpected target release reconciler envelope identity ({:?}/{:?})",
+            domain, action
+        ));
+    }
+    let data = obj
+        .get("data")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            "target release reconciler JSON envelope missing 'data' object".to_string()
+        })?;
+    if data.get("dry_run").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err("target release reconciler unexpectedly ran in dry-run mode".to_string());
+    }
+
+    let get_bool = |key: &str| {
+        data.get(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
+    let report = TranscodeReconcileReport {
+        shim_dirs_changed: get_bool("shim_dirs_changed"),
+        transcode_env_migrated: get_bool("transcode_env_migrated"),
+        transcode_env_mode_fixed: get_bool("transcode_env_mode_fixed"),
+        dispatcher_runtime_dir_fixed: get_bool("dispatcher_runtime_dir_fixed"),
+        tmpfiles_changed: get_bool("tmpfiles_changed"),
+        jellyfin_dropin_present: get_bool("jellyfin_dropin_present"),
+        jellyfin_dropin_changed: get_bool("jellyfin_dropin_changed"),
+        enabled_apps: parse_transcode_app_ids_forward_compat(data.get("enabled_apps"), log_file),
+        changed_apps: parse_transcode_app_ids_forward_compat(data.get("changed_apps"), log_file),
+        worker_unit_changed: get_bool("worker_unit_changed"),
+        api_dropin_changed: get_bool("api_dropin_changed"),
+        runner_dropin_changed: get_bool("runner_dropin_changed"),
+    };
+    Ok(report)
+}
+
+fn is_unsupported_reconcile_subcommand(status: std::process::ExitStatus, stderr: &[u8]) -> bool {
+    if !matches!(status.code(), Some(2 | 6)) {
+        return false;
+    }
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let trimmed = stderr_text.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = val.as_object() {
+            let domain = obj.get("domain").and_then(serde_json::Value::as_str);
+            let action = obj.get("action").and_then(serde_json::Value::as_str);
+            if domain == Some("release") {
+                return false;
+            }
+            if domain == Some("cli") && action == Some("parse") {
+                let msg = obj
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                return msg.contains("unknown release subcommand")
+                    || msg.contains("unknown command")
+                    || (msg.contains("reconcile-transcode")
+                        && (msg.contains("unknown")
+                            || msg.contains("unrecognized")
+                            || msg.contains("unsupported")));
+            }
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("unknown release subcommand")
+        || lower.contains("unrecognized subcommand")
+        || lower.contains("unknown subcommand")
+        || (lower.contains("reconcile-transcode")
+            && (lower.contains("unknown")
+                || lower.contains("unrecognized")
+                || lower.contains("unsupported")))
+}
+
+fn extract_child_error_detail(stdout: &[u8], stderr: &[u8]) -> String {
+    let stderr_str = String::from_utf8_lossy(stderr).trim().to_string();
+    if !stderr_str.is_empty() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stderr_str) {
+            if let Some(msg) = val.get("message").and_then(serde_json::Value::as_str) {
+                if !msg.trim().is_empty() {
+                    return msg.trim().to_string();
+                }
+            }
+        }
+        return stderr_str;
+    }
+    let stdout_str = String::from_utf8_lossy(stdout).trim().to_string();
+    if !stdout_str.is_empty() {
+        stdout_str
+    } else {
+        "no diagnostic output".to_string()
+    }
+}
+
+/// Hands off post-swap peer transcode reconciliation to the newly activated release's `af`
+/// binary under `config.current_link` (`af release reconcile-transcode`), so reconciler fixes
+/// shipped in the target release take effect immediately on the first self-update instead of
+/// lagging by one release.
+///
+/// Falls back cleanly to in-process [`reconcile_peer_transcode_state`] when:
+/// - no executable target release `af` binary is present under `config.current_link`,
+/// - an older target release binary (e.g., during rollback) does not recognize the
+///   `release reconcile-transcode` subcommand, or
+/// - executing a synthetic placeholder binary returns `ENOEXEC`.
+///
+/// Fails closed on symlink/permission/ownership tampering, timeouts, malformed responses, or
+/// actual reconciliation errors returned by the target release binary.
+pub fn reconcile_peer_transcode_state_for_active_release(
+    config: &ReleaseConfig,
+) -> ReleaseResult<TranscodeReconcileReport> {
+    reconcile_peer_transcode_state_for_active_release_with_timeout(config, TARGET_RECONCILE_TIMEOUT)
+}
+
+pub(crate) fn reconcile_peer_transcode_state_for_active_release_with_timeout(
+    config: &ReleaseConfig,
+    timeout: Duration,
+) -> ReleaseResult<TranscodeReconcileReport> {
+    if std::env::var(STAGE3_RECONCILE_HANDOFF_ENV).ok().as_deref() == Some("1") {
+        crate::engine::append_jsonl_log(
+            &config.log_file,
+            "WARN",
+            "Nested Stage 3 peer transcode handoff detected; running peer transcode reconciliation in-process.",
+        );
+        return reconcile_peer_transcode_state(config);
+    }
+
+    let Some(af_bin) = resolve_active_release_af_binary(config)? else {
+        crate::engine::append_jsonl_log(
+            &config.log_file,
+            "INFO",
+            &format!(
+                "Target release CLI binary not found under {}; running peer transcode reconciliation in-process.",
+                config.current_link.display()
+            ),
+        );
+        return reconcile_peer_transcode_state(config);
+    };
+
+    let cmd = build_target_reconcile_command(config, &af_bin);
+    let action_desc = format!("{} release reconcile-transcode", af_bin.display());
+    match crate::process_group::output_blocking(
+        cmd,
+        None,
+        timeout,
+        TARGET_RECONCILE_MAX_OUTPUT_BYTES,
+    ) {
+        Ok(out) if out.status.success() => {
+            let report =
+                parse_target_reconcile_report(&out.stdout, &config.log_file).map_err(|reason| {
+                    ReleaseError::Systemd {
+                        action: action_desc.clone(),
+                        reason,
+                    }
+                })?;
+            crate::engine::append_jsonl_log(
+                &config.log_file,
+                "INFO",
+                &format!(
+                    "Delegated post-swap peer transcode reconciliation to target release binary {}.",
+                    af_bin.display()
+                ),
+            );
+            Ok(report)
+        }
+        Ok(out) => {
+            if is_unsupported_reconcile_subcommand(out.status, &out.stderr) {
+                crate::engine::append_jsonl_log(
+                    &config.log_file,
+                    "WARN",
+                    &format!(
+                        "Target release binary {} does not support 'release reconcile-transcode' (likely rollback to older release); falling back to in-process peer transcode reconciliation.",
+                        af_bin.display()
+                    ),
+                );
+                return reconcile_peer_transcode_state(config);
+            }
+            let detail = extract_child_error_detail(&out.stdout, &out.stderr);
+            Err(ReleaseError::Systemd {
+                action: action_desc,
+                reason: format!("exit {}: {}", out.status, detail),
+            })
+        }
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ENOEXEC) => {
+            crate::engine::append_jsonl_log(
+                &config.log_file,
+                "WARN",
+                &format!(
+                    "Target release binary {} is not directly executable (ENOEXEC); falling back to in-process peer transcode reconciliation.",
+                    af_bin.display()
+                ),
+            );
+            reconcile_peer_transcode_state(config)
+        }
+        Err(err) => Err(ReleaseError::Systemd {
+            action: action_desc,
+            reason: err.to_string(),
+        }),
+    }
 }
 
 /// Atomically refreshes an already-installed transcode shim (`.../usr/lib/aetherflow/transcode/ffmpeg`)
@@ -1670,7 +2159,7 @@ impl LifecycleController for SystemdLifecycleController {
         }
 
         let _ = refresh_installed_transcode_shim(config)?;
-        let reconcile_report = reconcile_peer_transcode_state(config)?;
+        let reconcile_report = reconcile_peer_transcode_state_for_active_release(config)?;
 
         run_systemctl(&config.log_file, &["daemon-reload"], true)?;
 
@@ -1712,14 +2201,7 @@ impl LifecycleController for SystemdLifecycleController {
             Some(&config.log_file),
         )?;
 
-        let apps_to_restart: Vec<TranscodeAppId> = if reconcile_report.transcode_env_migrated
-            || reconcile_report.transcode_env_mode_fixed
-            || reconcile_report.dispatcher_runtime_dir_fixed
-        {
-            reconcile_report.enabled_apps.clone()
-        } else {
-            reconcile_report.changed_apps.clone()
-        };
+        let apps_to_restart = reconcile_report.apps_needing_idle_restart();
         if !apps_to_restart.is_empty() {
             let _ = restart_enabled_transcode_apps_if_idle_with_bin(
                 Path::new("systemctl"),
@@ -2338,7 +2820,7 @@ impl LifecycleController for NoopLifecycleController {
             install_systemd_hardening_dropins(&config.systemd_units_dst, has_log_retention)?;
         }
         let _ = refresh_installed_transcode_shim(config)?;
-        let _ = reconcile_peer_transcode_state(config)?;
+        let _ = reconcile_peer_transcode_state_for_active_release(config)?;
         Ok(())
     }
 

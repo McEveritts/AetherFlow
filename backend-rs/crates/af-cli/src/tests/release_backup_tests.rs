@@ -894,3 +894,129 @@ fn backup_preflight_allow_overwrite_alias_quiescence_gating_and_dynamic_version(
         Some(&root.join("var/lib/aetherflow/aetherflow.sqlite")),
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn release_reconcile_transcode_cli_parses_validates_and_executes_in_process() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Parse tests: basic, with --config, with --config=, and rejection of invalid flags.
+    let parsed_basic = parse_cli_args(["release", "reconcile-transcode"]).unwrap();
+    assert_eq!(
+        parsed_basic.command,
+        AfCommand::Release(ReleaseCliCommand::ReconcileTranscode { config_path: None })
+    );
+    assert!(build_release_engine_options(
+        &ReleaseCliCommand::ReconcileTranscode { config_path: None },
+        false
+    )
+    .is_none());
+
+    let parsed_conf = parse_cli_args([
+        "--json",
+        "--root",
+        "/tmp/af-iso",
+        "release",
+        "reconcile-transcode",
+        "--config=/tmp/af-iso/etc/aetherflow/release-manager.conf",
+    ])
+    .unwrap();
+    assert!(parsed_conf.global.json);
+    assert_eq!(parsed_conf.global.root, Some(PathBuf::from("/tmp/af-iso")));
+    assert_eq!(
+        parsed_conf.command,
+        AfCommand::Release(ReleaseCliCommand::ReconcileTranscode {
+            config_path: Some(PathBuf::from(
+                "/tmp/af-iso/etc/aetherflow/release-manager.conf"
+            )),
+        })
+    );
+
+    let err_flag = parse_cli_args(["release", "reconcile-transcode", "--channel", "nightly"])
+        .expect_err("reconcile-transcode must reject unsupported deploy flags");
+    assert!(matches!(err_flag, CliError::Usage(_)));
+    let err_missing_conf = parse_cli_args(["release", "reconcile-transcode", "--config"])
+        .expect_err("--config without value must fail");
+    assert!(matches!(err_missing_conf, CliError::Usage(_)));
+
+    // 2. Execution tests in isolated sandbox (`--dry-run`, live migration, idempotence).
+    let tmp = TempTestDir::new("release-reconcile-transcode-cli");
+    let root = tmp.path();
+    let root_str = root.to_string_lossy().to_string();
+    let transport = MockRunnerTransport::default();
+
+    let rel_v1 = root.join("opt/AetherFlow/releases/1700000500");
+    fs::create_dir_all(rel_v1.join("bin")).unwrap();
+    fs::write(rel_v1.join("bin/af-transcode"), b"af-transcode-v410").unwrap();
+    fs::set_permissions(
+        rel_v1.join("bin/af-transcode"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&rel_v1, root.join("opt/AetherFlow/current")).unwrap();
+
+    let legacy_env = root.join("etc/aetherflow/transcode.env");
+    fs::create_dir_all(legacy_env.parent().unwrap()).unwrap();
+    fs::write(&legacy_env, "AF_TRANSCODE_WORKER_MAX_JOBS=7\n").unwrap();
+
+    let header = af_models::peer_managed::PEER_MANAGED_HEADER;
+    let jf_dir = root.join("etc/systemd/system/jellyfin.service.d");
+    fs::create_dir_all(&jf_dir).unwrap();
+    fs::write(
+        jf_dir.join("20-aetherflow-transcode.conf"),
+        format!("{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"),
+    )
+    .unwrap();
+
+    // --dry-run must NOT mutate disk state.
+    let dry_inv = parse_cli_args([
+        "--json",
+        "--dry-run",
+        "--root",
+        &root_str,
+        "release",
+        "reconcile-transcode",
+    ])
+    .unwrap();
+    let dry_env = execute_invocation(&dry_inv, &transport);
+    assert_eq!(dry_env.status, "ok", "{}", dry_env.message);
+    assert_eq!(dry_env.action, "reconcile-transcode");
+    assert_eq!(dry_env.data.as_ref().unwrap()["dry_run"], true);
+    assert!(!root.join("etc/aetherflow-transcode/transcode.env").exists());
+    assert!(!jf_dir.join("20-aetherflow-transcode.env").exists());
+
+    // Live isolated execution reconciles and emits a serialized TranscodeReconcileReport.
+    let live_inv = parse_cli_args([
+        "--json",
+        "--root",
+        &root_str,
+        "release",
+        "reconcile-transcode",
+    ])
+    .unwrap();
+    let live_env = execute_invocation(&live_inv, &transport);
+    assert_eq!(live_env.status, "ok", "{}", live_env.message);
+    assert_eq!(live_env.domain, "release");
+    assert_eq!(live_env.action, "reconcile-transcode");
+    let report: af_release::TranscodeReconcileReport =
+        serde_json::from_value(live_env.data.expect("report data")).unwrap();
+    assert!(report.transcode_env_migrated);
+    assert!(report.jellyfin_dropin_present);
+    assert!(report.jellyfin_dropin_changed);
+    assert_eq!(
+        report.enabled_apps,
+        vec![af_models::transcode_apps::TranscodeAppId::Jellyfin]
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("etc/aetherflow-transcode/transcode.env")).unwrap(),
+        "AF_TRANSCODE_WORKER_MAX_JOBS=7\n"
+    );
+    assert!(jf_dir.join("20-aetherflow-transcode.env").is_file());
+
+    // Second invocation is completely idempotent.
+    let second_env = execute_invocation(&live_inv, &transport);
+    assert_eq!(second_env.status, "ok", "{}", second_env.message);
+    let report2: af_release::TranscodeReconcileReport =
+        serde_json::from_value(second_env.data.expect("report2 data")).unwrap();
+    assert!(!report2.any_changes());
+}

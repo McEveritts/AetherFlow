@@ -281,7 +281,7 @@ pub enum ReleaseDispatchMode {
     LocalEngine,
 }
 
-/// Release lifecycle subcommands (`af release <status|deploy|rollback|cleanup|migrate-systemd>`).
+/// Release lifecycle subcommands (`af release <status|deploy|rollback|cleanup|migrate-systemd|reconcile-transcode>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ReleaseCliCommand {
@@ -321,6 +321,9 @@ pub enum ReleaseCliCommand {
     },
     /// Migrate legacy PM2/Apache configurations to bare-metal systemd via `af_release::ReleaseEngine`.
     MigrateSystemd { config_path: Option<PathBuf> },
+    /// Reconcile installed peer-transcode shim permissions, environment file, tmpfiles, and
+    /// systemd units/drop-ins in-process using this release binary's reconciler logic.
+    ReconcileTranscode { config_path: Option<PathBuf> },
 }
 
 impl ReleaseCliCommand {
@@ -331,6 +334,7 @@ impl ReleaseCliCommand {
             ReleaseCliCommand::Rollback { .. } => "rollback",
             ReleaseCliCommand::Cleanup { .. } => "cleanup",
             ReleaseCliCommand::MigrateSystemd { .. } => "migrate-systemd",
+            ReleaseCliCommand::ReconcileTranscode { .. } => "reconcile-transcode",
         }
     }
 }

@@ -362,6 +362,38 @@ pub(crate) fn execute_release_command(
             let outcome = engine.execute(&opts)?;
             format_release_outcome(action_str, outcome)
         }
+        ReleaseCliCommand::ReconcileTranscode { config_path } => {
+            let cfg = load_release_config(global, config_path.as_deref(), None)?;
+            if global.dry_run {
+                return Ok(CliResponseEnvelope::success(
+                    "release",
+                    "reconcile-transcode",
+                    format!(
+                        "[DRY-RUN] Would reconcile peer transcode state (current_link={}, systemd_units_dst={})",
+                        cfg.current_link.display(),
+                        cfg.systemd_units_dst.display()
+                    ),
+                    Some(json!({
+                        "dry_run": true,
+                        "current_link": cfg.current_link,
+                        "systemd_units_dst": cfg.systemd_units_dst,
+                    })),
+                ));
+            }
+            let report = af_release::reconcile_peer_transcode_state(&cfg)?;
+            let msg = if report.any_changes() {
+                "Reconciled peer transcode state".to_string()
+            } else {
+                "Peer transcode state already up to date (or not installed)".to_string()
+            };
+            let val = serde_json::to_value(&report).unwrap_or(json!({}));
+            Ok(CliResponseEnvelope::success(
+                "release",
+                "reconcile-transcode",
+                msg,
+                Some(val),
+            ))
+        }
     }
 }
 

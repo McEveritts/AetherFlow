@@ -4334,6 +4334,8 @@ reconcile_peer_transcode_state() {
     chmod 0755 "${new_env_dir}" || return 1
 
     if [[ ! -e "${new_env_file}" ]]; then
+        # Retain legacy /etc/aetherflow/transcode.env after copying for rollback safety
+        # to pre-v4.0.7 slots and any unmanaged operator drop-ins that still reference it.
         if [[ -L "${legacy_env_file}" ]]; then
             printf 'Refusing symlinked legacy transcode environment file: %s\n' "${legacy_env_file}" >&2
             return 1
@@ -4701,7 +4703,280 @@ restart_systemd_units() {
         fi
     fi
 
-    reconcile_peer_transcode_state "${shim_path}" || return 1
+    TRANSCODE_APPS_TO_RESTART_IF_IDLE=()
+    local _handoff_rc=0 _handoff_out=""
+    if [[ "${AETHERFLOW_STAGE3_RECONCILE_HANDOFF:-0}" != "1" && -n "${CURRENT_LINK:-}" ]] && command -v python3 >/dev/null 2>&1; then
+        _handoff_out="$(python3 -I - \
+            "${CURRENT_LINK}" \
+            "${RELEASES_DIR:-}" \
+            "${EFFECTIVE_RELEASE_ROOT:-}" \
+            "${CONF_FILE:-}" \
+            "${REPO_DIR:-}" \
+            "${LEGACY_OPT_ROOT:-}" \
+            "${DRY_RUN_ROOT:-}" \
+            "${LOG_FILE:-}" \
+            "${DATA_DIR:-}" \
+            "${ENV_DIR:-}" \
+            "${ENV_FILE:-}" \
+            "${SQLITE_DB:-}" \
+            "${SYSTEMD_UNITS_SRC:-}" \
+            "${SYSTEMD_UNITS_DST:-}" \
+            "${CLI_BIN_DIR:-}" <<'PY'
+import errno, json, os, pathlib, signal, stat, subprocess, sys
+
+(
+    current_link,
+    releases_dir,
+    isolated_root,
+    conf_file,
+    repo_dir,
+    legacy_opt_root,
+    dry_run_root,
+    log_file,
+    data_dir,
+    env_dir,
+    env_file,
+    sqlite_db,
+    systemd_units_src,
+    systemd_units_dst,
+    cli_bin_dir,
+) = sys.argv[1:16]
+
+EXIT_FALLBACK_UNSUPPORTED = 42
+EXIT_FALLBACK_MISSING = 43
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    sys.exit(1)
+
+def ensure_no_symlink_ancestors(path_obj):
+    parts = pathlib.PurePosixPath(os.path.abspath(str(path_obj))).parts
+    cur = pathlib.Path("/")
+    for part in parts[1:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            fail(f"Refusing symlinked ancestor while locating release CLI binary: {cur}")
+
+def path_within_root(path_str, root_str):
+    p = os.path.normpath(os.path.abspath(path_str))
+    r = os.path.normpath(os.path.abspath(root_str))
+    return p == r or p.startswith(r.rstrip("/") + "/")
+
+cur_path = pathlib.Path(current_link)
+ensure_no_symlink_ancestors(cur_path)
+try:
+    cur_st = os.lstat(cur_path)
+except FileNotFoundError:
+    sys.exit(EXIT_FALLBACK_MISSING)
+
+if stat.S_ISLNK(cur_st.st_mode):
+    raw_target = os.readlink(cur_path)
+    if ".." in pathlib.PurePosixPath(raw_target).parts:
+        fail(f"Refusing traversal in current release symlink: {current_link}")
+    target_dir = pathlib.Path(raw_target) if os.path.isabs(raw_target) else (cur_path.parent / raw_target)
+    if releases_dir:
+        expected_parent = os.path.normpath(os.path.abspath(releases_dir))
+        if os.path.normpath(os.path.abspath(str(target_dir.parent))) != expected_parent:
+            fail(f"Refusing active release outside releases directory: {target_dir}")
+else:
+    target_dir = cur_path
+
+if isolated_root and not path_within_root(str(target_dir), isolated_root):
+    fail(f"Active release directory escapes isolated root: {target_dir}")
+
+ensure_no_symlink_ancestors(target_dir)
+try:
+    rel_st = os.lstat(target_dir)
+except FileNotFoundError:
+    sys.exit(EXIT_FALLBACK_MISSING)
+if stat.S_ISLNK(rel_st.st_mode) or not stat.S_ISDIR(rel_st.st_mode):
+    fail(f"Active release target must be a real directory: {target_dir}")
+
+is_root = os.geteuid() == 0
+if is_root and (rel_st.st_uid != 0 or (rel_st.st_mode & 0o022) != 0):
+    fail(f"Refusing untrusted active release directory ownership/mode: {target_dir}")
+
+af_bin = None
+for rel_candidate in ("bin/af", "af"):
+    cand = target_dir / rel_candidate
+    ensure_no_symlink_ancestors(cand)
+    try:
+        cand_st = os.lstat(cand)
+    except FileNotFoundError:
+        continue
+    if stat.S_ISLNK(cand_st.st_mode) or not stat.S_ISREG(cand_st.st_mode):
+        fail(f"Refusing symlinked or non-regular target release CLI binary: {cand}")
+    if is_root:
+        p_st = os.lstat(cand.parent)
+        if stat.S_ISLNK(p_st.st_mode) or not stat.S_ISDIR(p_st.st_mode) or p_st.st_uid != 0 or (p_st.st_mode & 0o022) != 0:
+            fail(f"Refusing untrusted target release CLI parent directory: {cand.parent}")
+        if cand_st.st_uid != 0 or (cand_st.st_mode & 0o022) != 0:
+            fail(f"Refusing untrusted target release CLI binary ownership/mode: {cand}")
+    if (cand_st.st_mode & 0o111) == 0:
+        continue
+    af_bin = str(cand)
+    break
+
+if af_bin is None:
+    sys.exit(EXIT_FALLBACK_MISSING)
+
+argv = [af_bin, "--json"]
+if isolated_root:
+    argv.extend(["--root", isolated_root])
+argv.extend(["release", "reconcile-transcode"])
+if conf_file and (not isolated_root or path_within_root(conf_file, isolated_root)):
+    try:
+        cst = os.lstat(conf_file)
+        if not stat.S_ISLNK(cst.st_mode) and stat.S_ISREG(cst.st_mode):
+            argv.extend(["--config", conf_file])
+    except OSError:
+        pass
+
+child_env = {
+    "PATH": os.environ.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "AETHERFLOW_STAGE3_RECONCILE_HANDOFF": "1",
+}
+for passthrough in ("LANG", "LC_ALL", "TZ", "AETHERFLOW_ALLOW_ISOLATED_SYSTEMD_LIFECYCLE", "AETHERFLOW_SKIP_ENV_FILES", "TEST_ROOT"):
+    val = os.environ.get(passthrough)
+    if val:
+        child_env[passthrough] = val
+for env_k, env_v in (
+    ("RELEASES_DIR", releases_dir),
+    ("CURRENT_LINK", current_link),
+    ("REPO_DIR", repo_dir),
+    ("LEGACY_OPT_ROOT", legacy_opt_root),
+    ("DRY_RUN_ROOT", dry_run_root),
+    ("LOG_FILE", log_file),
+    ("DATA_DIR", data_dir),
+    ("ENV_DIR", env_dir),
+    ("ENV_FILE", env_file),
+    ("SQLITE_DB", sqlite_db),
+    ("SYSTEMD_UNITS_SRC", systemd_units_src),
+    ("SYSTEMD_UNITS_DST", systemd_units_dst),
+    ("CLI_BIN_DIR", cli_bin_dir),
+    ("AETHERFLOW_RELEASE_ROOT", isolated_root),
+):
+    if env_v:
+        child_env[env_k] = env_v
+
+try:
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=child_env,
+        start_new_session=True,
+    )
+except OSError as exc:
+    if exc.errno == errno.ENOEXEC:
+        sys.exit(EXIT_FALLBACK_UNSUPPORTED)
+    fail(f"Failed to execute target release CLI binary {af_bin}: {exc}")
+
+try:
+    out_bytes, err_bytes = proc.communicate(timeout=30)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        proc.kill()
+    proc.communicate()
+    fail(f"Target release CLI binary {af_bin} timed out during peer transcode reconciliation")
+
+if len(out_bytes) > 256 * 1024 or len(err_bytes) > 256 * 1024:
+    fail(f"Target release CLI binary {af_bin} exceeded output capture limit")
+
+if proc.returncode == 0:
+    try:
+        envelope = json.loads(out_bytes.decode("utf-8").strip())
+    except Exception as exc:
+        fail(f"Target release reconciler returned invalid JSON: {exc}")
+    if (
+        not isinstance(envelope, dict)
+        or envelope.get("status") != "ok"
+        or envelope.get("domain") != "release"
+        or envelope.get("action") != "reconcile-transcode"
+        or not isinstance(envelope.get("data"), dict)
+    ):
+        fail(f"Target release reconciler returned unexpected envelope from {af_bin}")
+    data = envelope["data"]
+    if data.get("dry_run") is True:
+        fail(f"Target release reconciler unexpectedly ran in dry-run mode: {af_bin}")
+    if (
+        data.get("transcode_env_migrated")
+        or data.get("transcode_env_mode_fixed")
+        or data.get("dispatcher_runtime_dir_fixed")
+    ):
+        apps = data.get("enabled_apps") or []
+    else:
+        apps = data.get("changed_apps") or []
+    unit_map = {"jellyfin": "jellyfin.service", "silo": "af-silo.service"}
+    for app in apps:
+        unit = unit_map.get(app)
+        if unit:
+            sys.stdout.write(unit + "\n")
+    sys.exit(0)
+
+err_text = err_bytes.decode("utf-8", errors="replace").strip()
+unsupported = False
+if proc.returncode in (2, 6):
+    try:
+        err_env = json.loads(err_text)
+    except Exception:
+        err_env = None
+    if isinstance(err_env, dict):
+        if err_env.get("domain") == "release":
+            unsupported = False
+        elif err_env.get("domain") == "cli" and err_env.get("action") == "parse":
+            msg_l = str(err_env.get("message", "")).lower()
+            unsupported = (
+                "unknown release subcommand" in msg_l
+                or "unknown command" in msg_l
+                or (
+                    "reconcile-transcode" in msg_l
+                    and any(tok in msg_l for tok in ("unknown", "unrecognized", "unsupported"))
+                )
+            )
+    else:
+        err_l = err_text.lower()
+        unsupported = (
+            "unknown release subcommand" in err_l
+            or "unrecognized subcommand" in err_l
+            or "unknown subcommand" in err_l
+            or (
+                "reconcile-transcode" in err_l
+                and any(tok in err_l for tok in ("unknown", "unrecognized", "unsupported"))
+            )
+        )
+
+if unsupported:
+    sys.exit(EXIT_FALLBACK_UNSUPPORTED)
+
+fail(f"Target release reconciler {af_bin} failed (exit {proc.returncode}): {err_text or 'no output'}")
+PY
+        )" || _handoff_rc=$?
+        if [[ "${_handoff_rc}" -eq 0 ]]; then
+            local _app_unit=""
+            while IFS= read -r _app_unit; do
+                [[ -n "${_app_unit}" ]] && TRANSCODE_APPS_TO_RESTART_IF_IDLE+=("${_app_unit}")
+            done <<< "${_handoff_out}"
+            log_info "Delegated post-swap peer transcode reconciliation to target release binary under ${CURRENT_LINK}."
+        elif [[ "${_handoff_rc}" -eq 42 ]]; then
+            log_warn "Target release binary under ${CURRENT_LINK} does not support 'release reconcile-transcode' (or is not directly executable); falling back to bash peer transcode reconciliation."
+            reconcile_peer_transcode_state "${shim_path}" || return 1
+        elif [[ "${_handoff_rc}" -eq 43 ]]; then
+            log_info "Target release CLI binary not found under ${CURRENT_LINK}; running bash peer transcode reconciliation."
+            reconcile_peer_transcode_state "${shim_path}" || return 1
+        else
+            return 1
+        fi
+    else
+        reconcile_peer_transcode_state "${shim_path}" || return 1
+    fi
 
     systemctl daemon-reload || return 1
 

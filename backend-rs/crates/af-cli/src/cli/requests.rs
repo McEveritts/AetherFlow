@@ -270,7 +270,7 @@ pub fn build_release_engine_options(
     dry_run: bool,
 ) -> Option<ReleaseOptions> {
     match cmd {
-        ReleaseCliCommand::Status { .. } => None,
+        ReleaseCliCommand::Status { .. } | ReleaseCliCommand::ReconcileTranscode { .. } => None,
         ReleaseCliCommand::Deploy {
             channel,
             offline,

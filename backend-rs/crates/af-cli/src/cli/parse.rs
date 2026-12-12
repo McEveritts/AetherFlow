@@ -753,11 +753,51 @@ fn parse_sandbox_subcommand(args: &[String]) -> CliResult<SandboxCommand> {
 fn parse_release_subcommand(args: &[String]) -> CliResult<ReleaseCliCommand> {
     let Some(sub) = args.first().map(|s| s.as_str()) else {
         return Err(CliError::Usage(
-            "usage: af release <status|deploy|rollback|cleanup|migrate-systemd> [options]"
+            "usage: af release <status|deploy|rollback|cleanup|migrate-systemd|reconcile-transcode> [options]"
                 .to_string(),
         ));
     };
     let tail = &args[1..];
+
+    if sub == "reconcile-transcode" {
+        let mut config_path: Option<PathBuf> = None;
+        let mut i = 0usize;
+        while i < tail.len() {
+            match tail[i].as_str() {
+                "--config" => {
+                    let val = tail.get(i + 1).ok_or_else(|| {
+                        CliError::Usage(
+                            "--config requires a path to release-manager.conf".to_string(),
+                        )
+                    })?;
+                    if val.trim().is_empty() {
+                        return Err(CliError::Usage(
+                            "--config requires a path to release-manager.conf".to_string(),
+                        ));
+                    }
+                    config_path = Some(PathBuf::from(val));
+                    i += 2;
+                }
+                s if s.starts_with("--config=") => {
+                    let val = s.trim_start_matches("--config=");
+                    if val.trim().is_empty() {
+                        return Err(CliError::Usage(
+                            "--config requires a path to release-manager.conf".to_string(),
+                        ));
+                    }
+                    config_path = Some(PathBuf::from(val));
+                    i += 1;
+                }
+                other => {
+                    return Err(CliError::Usage(format!(
+                        "unknown option for 'af release reconcile-transcode': {}",
+                        other
+                    )));
+                }
+            }
+        }
+        return Ok(ReleaseCliCommand::ReconcileTranscode { config_path });
+    }
 
     let mut channel = ReleaseChannel::Stable;
     let mut channel_explicit = false;
@@ -913,7 +953,7 @@ fn parse_release_subcommand(args: &[String]) -> CliResult<ReleaseCliCommand> {
         }),
         "migrate-systemd" => Ok(ReleaseCliCommand::MigrateSystemd { config_path }),
         other => Err(CliError::Usage(format!(
-            "unknown release subcommand {:?} (expected: status, deploy, rollback, cleanup, migrate-systemd)",
+            "unknown release subcommand {:?} (expected: status, deploy, rollback, cleanup, migrate-systemd, reconcile-transcode)",
             other
         ))),
     }
