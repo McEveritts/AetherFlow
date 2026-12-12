@@ -365,16 +365,33 @@ pub(crate) fn execute_release_command(
         ReleaseCliCommand::ReconcileTranscode { config_path } => {
             // During Stage 3/4 handoff the parent forwards all validated ReleaseConfig paths via
             // the allowlisted env; if `--config` was intentionally omitted, do not auto-discover an
-            // unrelated `release-manager.conf` on disk.
-            let cfg = if config_path.is_none()
+            // unrelated `release-manager.conf` on disk. Distinguish config-load failures from
+            // errors raised inside `reconcile_peer_transcode_state` via `handoff_config_error` so
+            // Stage 4 rollback can still fall back cleanly on cross-version config mismatches.
+            let cfg_res = if config_path.is_none()
                 && std::env::var("AETHERFLOW_STAGE3_RECONCILE_HANDOFF")
                     .ok()
                     .as_deref()
                     == Some("1")
             {
-                ReleaseConfig::load_for_root_from_process_env(global.root.as_deref(), None)?
+                ReleaseConfig::load_for_root_from_process_env(global.root.as_deref(), None)
+                    .map_err(CliError::from)
             } else {
-                load_release_config(global, config_path.as_deref(), None)?
+                load_release_config(global, config_path.as_deref(), None)
+            };
+            let cfg = match cfg_res {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    return Ok(CliResponseEnvelope {
+                        status: "error".to_string(),
+                        domain: "release".to_string(),
+                        action: "reconcile-transcode".to_string(),
+                        exit_code: err.exit_code().as_i32(),
+                        error_kind: Some("handoff_config_error".to_string()),
+                        message: err.to_string(),
+                        data: None,
+                    });
+                }
             };
             if global.dry_run {
                 return Ok(CliResponseEnvelope::success(
@@ -399,7 +416,11 @@ pub(crate) fn execute_release_command(
                 "Peer transcode state already up to date (or not installed)".to_string()
             };
             report.explicit_apps_needing_idle_restart = Some(report.apps_needing_idle_restart());
-            let val = serde_json::to_value(&report).unwrap_or(json!({}));
+            let val = serde_json::to_value(&report).map_err(|err| {
+                CliError::Execution(format!(
+                    "failed to serialize peer transcode reconcile report: {err}"
+                ))
+            })?;
             Ok(CliResponseEnvelope::success(
                 "release",
                 "reconcile-transcode",

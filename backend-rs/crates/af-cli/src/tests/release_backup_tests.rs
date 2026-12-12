@@ -900,6 +900,24 @@ fn backup_preflight_allow_overwrite_alias_quiescence_gating_and_dynamic_version(
 fn release_reconcile_transcode_cli_parses_validates_and_executes_in_process() {
     use std::os::unix::fs::PermissionsExt;
 
+    let _env_lock = super::ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(val) => std::env::set_var(self.0, val),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+    let _handoff_guard = EnvRestore(
+        "AETHERFLOW_STAGE3_RECONCILE_HANDOFF",
+        std::env::var_os("AETHERFLOW_STAGE3_RECONCILE_HANDOFF"),
+    );
+    std::env::remove_var("AETHERFLOW_STAGE3_RECONCILE_HANDOFF");
+
     // 1. Parse tests: basic, with --config, with --config=, and rejection of invalid flags.
     let parsed_basic = parse_cli_args(["release", "reconcile-transcode"]).unwrap();
     assert_eq!(
@@ -1035,10 +1053,31 @@ fn release_reconcile_transcode_cli_parses_validates_and_executes_in_process() {
     fs::write(&poisoned_conf, "INVALID_DISALLOWED_KEY=1\n").unwrap();
     std::env::set_var("AETHERFLOW_STAGE3_RECONCILE_HANDOFF", "1");
     let handoff_env = execute_invocation(&live_inv, &transport);
-    std::env::remove_var("AETHERFLOW_STAGE3_RECONCILE_HANDOFF");
     assert_eq!(
         handoff_env.status, "ok",
         "handoff without --config must not auto-discover stray release-manager.conf: {}",
         handoff_env.message
+    );
+
+    // When config loading itself fails (e.g., an explicit poisoned `--config`), emit
+    // `error_kind == "handoff_config_error"` so Stage 4 rollback can distinguish it from
+    // reconciliation failures raised inside `reconcile_peer_transcode_state`.
+    let poisoned_inv = parse_cli_args([
+        "--json",
+        "--root",
+        &root_str,
+        "release",
+        "reconcile-transcode",
+        "--config",
+        poisoned_conf.to_str().unwrap(),
+    ])
+    .unwrap();
+    let cfg_err_env = execute_invocation(&poisoned_inv, &transport);
+    assert_eq!(cfg_err_env.status, "error");
+    assert_eq!(cfg_err_env.domain, "release");
+    assert_eq!(cfg_err_env.action, "reconcile-transcode");
+    assert_eq!(
+        cfg_err_env.error_kind.as_deref(),
+        Some("handoff_config_error")
     );
 }

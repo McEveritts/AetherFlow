@@ -2304,4 +2304,55 @@ fn stage4_rollback_falls_back_on_timeout_or_untrusted_binary_without_executing_s
     assert!(log_text.contains("Rollback target release reconciler"));
     assert!(log_text.contains("Rollback target release CLI validation failed"));
     assert!(log_text.contains("exited abnormally"));
+
+    // 5. `handoff_config_error` fails closed on Stage 3 forward deploy, but falls back cleanly
+    // on Stage 4 rollback so cross-version config mismatches never strand services.
+    fs::write(
+        &target_af,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"status\":\"error\",\"domain\":\"release\",\"action\":\"reconcile-transcode\",\"exit_code\":2,\"error_kind\":\"handoff_config_error\",\"message\":\"release engine error: disallowed config key\"}' >&2\n\
+         exit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let stage3_cfg_err = crate::health::reconcile_peer_transcode_state_for_active_release(&cfg)
+        .expect_err("handoff_config_error must still fail closed on forward Stage 3 deploy");
+    assert!(stage3_cfg_err.to_string().contains("disallowed config key"));
+    let rb_cfg_rep = crate::health::reconcile_peer_transcode_state_for_rollback(&cfg)
+        .expect("handoff_config_error must fall back cleanly on Stage 4 rollback");
+    assert!(!rb_cfg_rep.any_changes());
+}
+
+#[cfg(unix)]
+#[test]
+fn stage3_reconcile_handoff_handles_trailing_slash_current_link_and_symlink_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TempSandbox::new("stage3-handoff-trailing-slash");
+    let mut cfg = ReleaseConfig::for_root(sb.path());
+    let rel_dir = cfg.releases_dir.join("1700000500");
+    fs::create_dir_all(rel_dir.join("bin")).unwrap();
+    let target_af = rel_dir.join("bin/af");
+    fs::write(
+        &target_af,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"status\":\"ok\",\"domain\":\"release\",\"action\":\"reconcile-transcode\",\"exit_code\":0,\"message\":\"ok\",\"data\":{\"enabled_apps\":[],\"changed_apps\":[]}}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Symlink target with trailing slash AND `CURRENT_LINK` with trailing slash.
+    let target_with_slash = format!("{}/", rel_dir.display());
+    std::os::unix::fs::symlink(&target_with_slash, &cfg.current_link).unwrap();
+    cfg.current_link = PathBuf::from(format!("{}/", cfg.current_link.display()));
+    cfg.releases_dir = PathBuf::from(format!("{}/", cfg.releases_dir.display()));
+
+    let resolved = crate::health::resolve_active_release_af_binary(&cfg)
+        .expect("trailing slashes on current_link and target must normalize cleanly")
+        .expect("target bin/af must be resolved");
+    assert_eq!(resolved, target_af);
+
+    let rep = crate::health::reconcile_peer_transcode_state_for_active_release(&cfg)
+        .expect("handoff must succeed with trailing-slash current_link and symlink target");
+    assert!(!rep.any_changes());
 }

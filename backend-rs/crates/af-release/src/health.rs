@@ -72,32 +72,39 @@ const TARGET_RECONCILE_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const TRANSCODE_WORKER_UNIT: &str = "af-transcode-worker.service";
 
 fn active_release_directory(config: &ReleaseConfig) -> ReleaseResult<Option<PathBuf>> {
-    let parent = config
-        .current_link
+    crate::config::validate_no_parent_traversal(&config.current_link, "current release link")?;
+    crate::config::validate_no_parent_traversal(&config.releases_dir, "releases directory")?;
+    // Normalize away any trailing slashes so POSIX `readlink(2)` and `lstat(2)` operate on the
+    // link itself rather than dereferencing a trailing `/`.
+    let norm_current_link: PathBuf = config.current_link.components().collect();
+    let norm_releases_dir: PathBuf = config.releases_dir.components().collect();
+    let parent = norm_current_link
         .parent()
         .ok_or_else(|| ReleaseError::PathValidation {
-            path: config.current_link.clone(),
+            path: norm_current_link.clone(),
             reason: "current release link has no parent".to_string(),
         })?;
     crate::fs_security::ensure_no_symlink_ancestors(parent)?;
-    let target = match fs::read_link(&config.current_link) {
+    let target = match fs::read_link(&norm_current_link) {
         Ok(target) => target,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(ReleaseError::io("reading current release link", error)),
     };
+    crate::config::validate_no_parent_traversal(&target, "current release symlink target")?;
     let release_dir = if target.is_absolute() {
         target
     } else {
         parent.join(target)
     };
-    if release_dir.parent() != Some(config.releases_dir.as_path()) {
+    let norm_release_dir: PathBuf = release_dir.components().collect();
+    if norm_release_dir.parent() != Some(norm_releases_dir.as_path()) {
         return Err(ReleaseError::PathValidation {
-            path: release_dir,
+            path: norm_release_dir,
             reason: "current release must be a direct child of the releases directory".to_string(),
         });
     }
-    crate::fs_security::ensure_no_symlink_ancestors(&release_dir)?;
-    Ok(Some(release_dir))
+    crate::fs_security::ensure_no_symlink_ancestors(&norm_release_dir)?;
+    Ok(Some(norm_release_dir))
 }
 
 pub(crate) fn packaged_systemd_directory(config: &ReleaseConfig) -> ReleaseResult<PathBuf> {
@@ -1211,20 +1218,9 @@ fn build_target_reconcile_command(
         cmd.arg("--root").arg(root);
     }
     cmd.args(["release", "reconcile-transcode"]);
-    if let Some(ref conf_path) = config.stage_conf_path {
-        let conf_confined = config
-            .isolated_root
-            .as_deref()
-            .map(|root| crate::config::path_is_within_root(conf_path, root))
-            .unwrap_or(true);
-        let conf_is_regular = conf_confined
-            && fs::symlink_metadata(conf_path)
-                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-                .unwrap_or(false);
-        if conf_is_regular {
-            cmd.arg("--config").arg(conf_path);
-        }
-    }
+    // Intentionally omit `--config`: all validated path configuration is forwarded explicitly
+    // below via the allowlisted environment, and `AETHERFLOW_STAGE3_RECONCILE_HANDOFF=1` skips
+    // on-disk conf auto-discovery so older rollback slots cannot fail parsing newer conf keys.
 
     // Use a minimal, secret-free allowlisted environment carrying only the validated
     // ReleaseConfig paths and non-secret runtime controls.
@@ -1437,6 +1433,7 @@ fn is_structured_release_reconcile_error(stderr: &[u8]) -> bool {
     obj.get("status").and_then(serde_json::Value::as_str) == Some("error")
         && obj.get("domain").and_then(serde_json::Value::as_str) == Some("release")
         && obj.get("action").and_then(serde_json::Value::as_str) == Some("reconcile-transcode")
+        && obj.get("error_kind").and_then(serde_json::Value::as_str) != Some("handoff_config_error")
 }
 
 fn extract_child_error_detail(stdout: &[u8], stderr: &[u8]) -> String {

@@ -4990,7 +4990,6 @@ def main():
     norm_current = validate_abs_no_traversal(current_link, "current release link")
     norm_releases = validate_abs_no_traversal(releases_dir, "releases directory")
     norm_isolated = validate_abs_no_traversal(isolated_root, "isolated release root", allow_empty=True)
-    norm_conf = validate_abs_no_traversal(conf_file, "release config path", allow_empty=True)
 
     cur_path = pathlib.Path(norm_current)
     releases_path = pathlib.Path(norm_releases)
@@ -5075,13 +5074,8 @@ def main():
     if norm_isolated:
         argv.extend(["--root", norm_isolated])
     argv.extend(["release", "reconcile-transcode"])
-    if norm_conf and (not norm_isolated or path_within_root(norm_conf, norm_isolated)):
-        try:
-            cst = os.lstat(norm_conf)
-            if not stat.S_ISLNK(cst.st_mode) and stat.S_ISREG(cst.st_mode):
-                argv.extend(["--config", norm_conf])
-        except OSError:
-            pass
+    # Intentionally omit `--config`: validated paths are forwarded explicitly via `child_env`,
+    # and `AETHERFLOW_STAGE3_RECONCILE_HANDOFF=1` skips conf auto-discovery in the child.
 
     child_env = dict(
         PATH=os.environ.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -5187,6 +5181,8 @@ def main():
             unsupported = matches_legacy_unsupported_subcommand(err_text.lower())
 
     if unsupported:
+        for w in warnings:
+            sys.stdout.write("WARN:" + w + "\n")
         sys.exit(EXIT_FALLBACK_UNSUPPORTED)
 
     is_release_reconcile_err = (
@@ -5194,6 +5190,7 @@ def main():
         and err_env.get("status") == "error"
         and err_env.get("domain") == "release"
         and err_env.get("action") == "reconcile-transcode"
+        and err_env.get("error_kind") != "handoff_config_error"
     )
     out_text = out_bytes.decode("utf-8", errors="replace").strip()
     if isinstance(err_env, dict) and isinstance(err_env.get("message"), str) and err_env["message"].strip():
@@ -5231,6 +5228,10 @@ PY
             done <<< "${_handoff_out}"
             log_info "Delegated post-swap peer transcode reconciliation to target release binary under ${CURRENT_LINK}."
         elif [[ "${_handoff_rc}" -eq 42 ]]; then
+            local _handoff_warn=""
+            while IFS= read -r _handoff_warn; do
+                [[ "${_handoff_warn}" == WARN:* ]] && log_warn "${_handoff_warn#WARN:}"
+            done <<< "${_handoff_out}"
             log_warn "Target release binary under ${CURRENT_LINK} does not support 'release reconcile-transcode' (or is not directly executable); falling back to bash peer transcode reconciliation."
             reconcile_peer_transcode_state "${shim_path}" || return 1
         elif [[ "${_handoff_rc}" -eq 43 ]]; then

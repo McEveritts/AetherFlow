@@ -1546,7 +1546,7 @@ os.execvp(inner[0], inner)
 
     def _run_isolated_restart_systemd_units(self, af_script=None, *, symlink_af_target=None,
                                             non_symlink_current=False, in_rollback=False,
-                                            current_link_override=None):
+                                            current_link_override=None, conf_file=""):
         """Extracts and runs `restart_systemd_units` from deploy/release-manager.sh under an
         isolated EFFECTIVE_RELEASE_ROOT so Stage 3/4 handoff paths execute without requiring
         host `/etc/aetherflow-disposable-guest`."""
@@ -1613,7 +1613,7 @@ os.execvp(inner[0], inner)
             CURRENT_LINK={current_link_val!r}
             RELEASES_DIR={str(self.releases)!r}
             EFFECTIVE_RELEASE_ROOT={str(self.root)!r}
-            CONF_FILE=""
+            CONF_FILE={conf_file!r}
             REPO_DIR={str(self.root / "repo")!r}
             LEGACY_OPT_ROOT={str(self.legacy_root)!r}
             DRY_RUN_ROOT={str(self.dry)!r}
@@ -1702,7 +1702,9 @@ os.execvp(inner[0], inner)
             """
         ).encode("utf-8")
 
-        res = self._run_isolated_restart_systemd_units(af_script=af_script)
+        res = self._run_isolated_restart_systemd_units(
+            af_script=af_script, conf_file="deploy/release-manager.conf"
+        )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertTrue(marker.is_file(), "target release bin/af must execute during Stage 3")
         import json
@@ -1712,6 +1714,7 @@ os.execvp(inner[0], inner)
         self.assertIn("--root", recorded["argv"])
         self.assertIn(str(self.root), recorded["argv"])
         self.assertIn("reconcile-transcode", recorded["argv"])
+        self.assertNotIn("--config", recorded["argv"], "Stage 3 handoff must not forward --config")
         self.assertTrue(recorded["self"].startswith(recorded["current_target"] + "/"))
         cmds = self.commands.read_text().splitlines()
         handoff_idx = next(i for i, line in enumerate(cmds) if line.startswith("af-target "))
@@ -1896,6 +1899,27 @@ os.execvp(inner[0], inner)
             af_script=real_err_af, in_rollback=True
         )
         self.assertNotEqual(res_rb_real.returncode, 0, res_rb_real.stdout + res_rb_real.stderr)
+
+        # 7b. `handoff_config_error` fails closed on forward Stage 3, but falls back cleanly on rollback.
+        cfg_err_af = textwrap.dedent(
+            """\
+            #!/usr/bin/python3
+            import json, sys
+            sys.stderr.write(json.dumps({
+                "status": "error",
+                "domain": "release",
+                "action": "reconcile-transcode",
+                "exit_code": 2,
+                "error_kind": "handoff_config_error",
+                "message": "disallowed config key",
+            }) + "\\n")
+            sys.exit(2)
+            """
+        ).encode("utf-8")
+        res_s3_cfg = self._run_isolated_restart_systemd_units(af_script=cfg_err_af)
+        self.assertNotEqual(res_s3_cfg.returncode, 0, res_s3_cfg.stdout + res_s3_cfg.stderr)
+        res_rb_cfg = self._run_isolated_restart_systemd_units(af_script=cfg_err_af, in_rollback=True)
+        self.assertEqual(res_rb_cfg.returncode, 0, res_rb_cfg.stdout + res_rb_cfg.stderr)
 
         # 8. Non-boolean string `"false"` must not evaluate truthy as a restart trigger.
         str_bool_af = textwrap.dedent(
