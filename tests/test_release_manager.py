@@ -1544,6 +1544,116 @@ os.execvp(inner[0], inner)
         self.assertFalse(self.current.exists())
         self.assertFalse((outside_usr_bin / "af-certbot-sync").exists())
 
+    def _run_isolated_restart_systemd_units(self, af_script=None, *, symlink_af_target=None,
+                                            non_symlink_current=False, in_rollback=False):
+        """Extracts and runs `restart_systemd_units` from deploy/release-manager.sh under an
+        isolated EFFECTIVE_RELEASE_ROOT so Stage 3/4 handoff paths execute without requiring
+        host `/etc/aetherflow-disposable-guest`."""
+        script_src = Path(SCRIPT).read_text(encoding="utf-8")
+
+        def extract_fn(name):
+            lines = script_src.splitlines(keepends=True)
+            start = next(i for i, line in enumerate(lines) if line.startswith(f"{name}() {{"))
+            out = []
+            for line in lines[start:]:
+                out.append(line)
+                if line == "}\n":
+                    return "".join(out)
+            raise AssertionError(f"Unclosed shell function {name}")
+
+        rel_dir = self.releases / "1700000123"
+        (rel_dir / "bin").mkdir(parents=True, exist_ok=True)
+        if self.current.is_symlink() or self.current.exists():
+            if self.current.is_symlink() or self.current.is_file():
+                self.current.unlink()
+            else:
+                shutil.rmtree(self.current)
+        if non_symlink_current:
+            self.current.mkdir(parents=True, exist_ok=True)
+            (self.current / "bin").mkdir(parents=True, exist_ok=True)
+            af_path = self.current / "bin" / "af"
+        else:
+            self.current.symlink_to(rel_dir)
+            af_path = rel_dir / "bin" / "af"
+
+        if symlink_af_target is not None:
+            if af_path.is_symlink() or af_path.exists():
+                af_path.unlink()
+            af_path.symlink_to(symlink_af_target)
+        elif af_script is not None:
+            if af_path.is_symlink():
+                af_path.unlink()
+            af_path.write_bytes(af_script)
+            af_path.chmod(0o755)
+
+        body = ""
+        for helper in (
+            "install_packaged_unit",
+            "is_managed_transcode_file",
+            "logical_transcode_path",
+            "escape_systemd_specifiers_sh",
+            "atomic_write_transcode_file_if_changed",
+            "parse_worker_exec_binary_sh",
+            "transcode_pid_is_ffmpeg_sh",
+            "transcode_unit_has_active_ffmpeg_sh",
+            "restart_enabled_transcode_apps_if_idle",
+            "reconcile_peer_transcode_state",
+            "restart_systemd_units",
+        ):
+            body += extract_fn(helper) + "\n"
+
+        env_dir_iso = self.root / "etc" / "aetherflow"
+        env_dir_iso.mkdir(parents=True, exist_ok=True)
+        log_file = self.root / "deploy.log"
+        preamble = textwrap.dedent(
+            f"""\
+            set -euo pipefail
+            CURRENT_LINK={str(self.current)!r}
+            RELEASES_DIR={str(self.releases)!r}
+            EFFECTIVE_RELEASE_ROOT={str(self.root)!r}
+            CONF_FILE=""
+            REPO_DIR={str(self.root / "repo")!r}
+            LEGACY_OPT_ROOT={str(self.legacy_root)!r}
+            DRY_RUN_ROOT={str(self.dry)!r}
+            LOG_FILE={str(log_file)!r}
+            DATA_DIR={str(self.data)!r}
+            ENV_DIR={str(env_dir_iso)!r}
+            ENV_FILE={str(env_dir_iso / "aetherflow.env")!r}
+            SQLITE_DB="aetherflow.sqlite"
+            SYSTEMD_UNITS_SRC={str(rel_dir / "deploy" / "systemd")!r}
+            SYSTEMD_UNITS_DST={str(self.units)!r}
+            CLI_BIN_DIR={str(self.root / "usr" / "local" / "bin")!r}
+            TRANSCODE_SHIM_PATH={str(self.root / "usr" / "lib" / "aetherflow" / "transcode" / "ffmpeg")!r}
+            TRANSCODE_DISPATCHER_RUNTIME_DIR={str(self.root / "run" / "aetherflow-transcode")!r}
+            AF_PEER_MANAGED_HEADER="# Managed by AetherFlow Peer Clustering. Do not edit manually."
+            AF_LEGACY_PEER_TRANSCODE_MANAGED_HEADER="# Managed by AetherFlow Peer Storage — DO NOT EDIT MANUALLY"
+            _AF_IN_ROLLBACK={1 if in_rollback else 0}
+            verify_isolated_systemd_lifecycle_authorized() {{ :; }}
+            log_info() {{ printf 'INFO %s\\n' "$*" | tee -a "${{LOG_FILE}}"; }}
+            log_warn() {{ printf 'WARN %s\\n' "$*" | tee -a "${{LOG_FILE}}" >&2; }}
+            log_error() {{ printf 'ERROR %s\\n' "$*" | tee -a "${{LOG_FILE}}" >&2; }}
+            systemctl() {{
+                printf 'systemctl %s\\n' "$*" >> {str(self.commands)!r}
+                case "$1" in
+                    is-active) return 1 ;;
+                    is-enabled) printf 'disabled\\n'; return 1 ;;
+                    *) return 0 ;;
+                esac
+            }}
+            pm2() {{ return 0; }}
+            """
+        )
+        return subprocess.run(
+            ["bash", "-c", preamble + body + "\nrestart_systemd_units\n"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "TEST_ROOT": str(self.root),
+            },
+        )
+
     def test_deploy_stage3_hands_off_peer_transcode_reconcile_to_target_release_af_binary(self):
         self.prepare_live_units()
         marker = self.root / "handoff-ran.json"
@@ -1552,7 +1662,7 @@ os.execvp(inner[0], inner)
             #!/usr/bin/python3
             import json, os, sys
             cur_target = os.readlink(os.environ["CURRENT_LINK"])
-            with open(os.environ["TEST_ROOT"] + "/commands", "a") as cmd_out:
+            with open({str(self.commands)!r}, "a") as cmd_out:
                 cmd_out.write("af-target " + " ".join(sys.argv[1:]) + "\\n")
             with open({str(marker)!r}, "w") as out:
                 json.dump(
@@ -1561,6 +1671,7 @@ os.execvp(inner[0], inner)
                         "self": sys.argv[0],
                         "current_target": cur_target,
                         "handoff_env": os.environ.get("AETHERFLOW_STAGE3_RECONCILE_HANDOFF"),
+                        "has_test_root": "TEST_ROOT" in os.environ,
                     }},
                     out,
                 )
@@ -1580,6 +1691,7 @@ os.execvp(inner[0], inner)
                     "jellyfin_dropin_changed": True,
                     "enabled_apps": ["jellyfin"],
                     "changed_apps": ["jellyfin"],
+                    "apps_needing_idle_restart": ["jellyfin", "jellyfin"],
                     "worker_unit_changed": False,
                     "api_dropin_changed": False,
                     "runner_dropin_changed": False,
@@ -1587,14 +1699,16 @@ os.execvp(inner[0], inner)
             }}))
             """
         ).encode("utf-8")
-        self.write_artifact(af_binary=af_script)
 
-        res = self.run_manager("deploy", "--channel", "stable")
+        res = self._run_isolated_restart_systemd_units(af_script=af_script)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertTrue(marker.is_file(), "target release bin/af must execute during Stage 3")
         import json
         recorded = json.loads(marker.read_text())
         self.assertEqual(recorded["handoff_env"], "1")
+        self.assertFalse(recorded["has_test_root"], "production child env must not pass TEST_ROOT")
+        self.assertIn("--root", recorded["argv"])
+        self.assertIn(str(self.root), recorded["argv"])
         self.assertIn("reconcile-transcode", recorded["argv"])
         self.assertTrue(recorded["self"].startswith(recorded["current_target"] + "/"))
         cmds = self.commands.read_text().splitlines()
@@ -1603,10 +1717,42 @@ os.execvp(inner[0], inner)
         self.assertLess(handoff_idx, reload_idx, "target reconciler must run before daemon-reload")
         self.assertIn("Delegated post-swap peer transcode reconciliation", res.stdout + res.stderr)
 
-    def test_deploy_stage3_falls_back_to_bash_reconcile_when_target_af_unsupported(self):
+    def test_deploy_stage3_skips_handoff_when_non_isolated_custom_transcode_overrides_active(self):
         self.prepare_live_units()
         header, _ = _parse_rust_peer_managed_headers()
         legacy_env = self.env_dir / "transcode.env"
+        legacy_env.write_text("AF_TRANSCODE_WORKER_MAX_JOBS=6\n")
+        jf_dir = self.units / "jellyfin.service.d"
+        jf_dir.mkdir(parents=True, exist_ok=True)
+        (jf_dir / "20-aetherflow-transcode.conf").write_text(
+            f"{header}\n[Service]\nEnvironmentFile=-/etc/aetherflow/transcode.env\n"
+        )
+        marker = self.root / "must-not-run-af"
+        af_script = textwrap.dedent(
+            f"""\
+            #!/usr/bin/python3
+            with open({str(marker)!r}, "w") as out:
+                out.write("ran")
+            """
+        ).encode("utf-8")
+        self.write_artifact(af_binary=af_script)
+
+        # Without --root, base_env() sets custom ENV_DIR and TRANSCODE_SHIM_PATH;
+        # bash must fall back instead of invoking `af` against real host paths.
+        res = self.run_manager("deploy", "--channel", "stable")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(marker.exists(), "non-isolated custom path overrides must skip af handoff")
+        new_env = self.env_dir.parent / "aetherflow-transcode" / "transcode.env"
+        self.assertEqual(new_env.read_text(), "AF_TRANSCODE_WORKER_MAX_JOBS=6\n")
+        self.assertTrue((jf_dir / "20-aetherflow-transcode.env").is_file())
+        self.assertIn("Custom transcode/env path overrides are active", res.stdout + res.stderr)
+
+    def test_deploy_stage3_falls_back_to_bash_reconcile_when_target_af_unsupported(self):
+        self.prepare_live_units()
+        header, _ = _parse_rust_peer_managed_headers()
+        iso_env_dir = self.root / "etc" / "aetherflow"
+        iso_env_dir.mkdir(parents=True, exist_ok=True)
+        legacy_env = iso_env_dir / "transcode.env"
         legacy_env.write_text("AF_TRANSCODE_WORKER_MAX_JOBS=5\n")
         jf_dir = self.units / "jellyfin.service.d"
         jf_dir.mkdir(parents=True, exist_ok=True)
@@ -1630,15 +1776,102 @@ os.execvp(inner[0], inner)
             sys.exit(2)
             """
         ).encode("utf-8")
-        self.write_artifact(af_binary=older_af)
 
-        res = self.run_manager("deploy", "--channel", "stable")
+        res = self._run_isolated_restart_systemd_units(af_script=older_af)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        new_env = self.env_dir.parent / "aetherflow-transcode" / "transcode.env"
+        new_env = self.root / "etc" / "aetherflow-transcode" / "transcode.env"
         self.assertEqual(new_env.read_text(), "AF_TRANSCODE_WORKER_MAX_JOBS=5\n")
         self.assertEqual(legacy_env.read_text(), "AF_TRANSCODE_WORKER_MAX_JOBS=5\n")
         self.assertTrue((jf_dir / "20-aetherflow-transcode.env").is_file())
         self.assertIn("falling back to bash peer transcode reconciliation", res.stdout + res.stderr)
+
+    def test_deploy_stage3_handoff_fails_closed_and_rollback_falls_back_safely(self):
+        self.prepare_live_units()
+        log_file = self.root / "deploy.log"
+
+        # 1. Symlinked target bin/af must fail closed on Stage 3 without executing.
+        outside_af = self.root / "outside-af"
+        symlink_marker = self.root / "symlink-must-not-run"
+        outside_af.write_text(f"#!/bin/sh\ntouch {str(symlink_marker)!r}\nexit 0\n")
+        outside_af.chmod(0o755)
+        res_sym = self._run_isolated_restart_systemd_units(symlink_af_target=outside_af)
+        self.assertNotEqual(res_sym.returncode, 0, res_sym.stdout + res_sym.stderr)
+        self.assertFalse(symlink_marker.exists(), "symlinked bin/af must never execute")
+        self.assertIn("Refusing symlinked or non-regular target release CLI binary", log_file.read_text())
+
+        # 2. Non-symlink CURRENT_LINK must fail closed on Stage 3.
+        res_nonsym = self._run_isolated_restart_systemd_units(
+            af_script=b"#!/bin/sh\nexit 0\n", non_symlink_current=True
+        )
+        self.assertNotEqual(res_nonsym.returncode, 0, res_nonsym.stdout + res_nonsym.stderr)
+        self.assertIn("Refusing non-symlink current release link", log_file.read_text())
+
+        # 3. Real domain="release" error must propagate and log ERROR.
+        real_err_af = textwrap.dedent(
+            """\
+            #!/usr/bin/python3
+            import json, sys
+            sys.stderr.write(json.dumps({
+                "status": "error",
+                "domain": "release",
+                "action": "reconcile-transcode",
+                "exit_code": 2,
+                "message": "refusing symlinked managed transcode drop-in",
+            }) + "\\n")
+            sys.exit(2)
+            """
+        ).encode("utf-8")
+        res_real = self._run_isolated_restart_systemd_units(af_script=real_err_af)
+        self.assertNotEqual(res_real.returncode, 0, res_real.stdout + res_real.stderr)
+        self.assertIn("refusing symlinked managed transcode drop-in", log_file.read_text())
+
+        # 4. Unknown option error on `reconcile-transcode` must fail closed (NOT unsupported fallback).
+        opt_err_af = textwrap.dedent(
+            """\
+            #!/usr/bin/python3
+            import json, sys
+            sys.stderr.write(json.dumps({
+                "status": "error",
+                "domain": "cli",
+                "action": "parse",
+                "exit_code": 2,
+                "message": "unknown option for 'af release reconcile-transcode': --bogus",
+            }) + "\\n")
+            sys.exit(2)
+            """
+        ).encode("utf-8")
+        res_opt = self._run_isolated_restart_systemd_units(af_script=opt_err_af)
+        self.assertNotEqual(res_opt.returncode, 0, res_opt.stdout + res_opt.stderr)
+        self.assertIn("--bogus", log_file.read_text())
+
+        # 5. Malformed non-list `enabled_apps` JSON must fail closed.
+        bad_json_af = textwrap.dedent(
+            """\
+            #!/usr/bin/python3
+            import json
+            print(json.dumps({
+                "status": "ok",
+                "domain": "release",
+                "action": "reconcile-transcode",
+                "exit_code": 0,
+                "message": "ok",
+                "data": {"enabled_apps": "jellyfin"},
+            }))
+            """
+        ).encode("utf-8")
+        res_bad = self._run_isolated_restart_systemd_units(af_script=bad_json_af)
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertIn("must be a JSON array of strings", log_file.read_text())
+
+        # 6. On Stage 4 rollback (`_AF_IN_ROLLBACK=1`), symlinked bin/af is NEVER executed,
+        # logs ERROR, and falls back to bash reconciliation so systemd restarts still complete.
+        res_rb = self._run_isolated_restart_systemd_units(
+            symlink_af_target=outside_af, in_rollback=True
+        )
+        self.assertEqual(res_rb.returncode, 0, res_rb.stdout + res_rb.stderr)
+        self.assertFalse(symlink_marker.exists(), "rollback fallback must never execute untrusted symlink")
+        self.assertIn("Rollback target release reconciler handoff failed", log_file.read_text())
+        self.assertIn("systemctl restart aetherflow-api.service", self.commands.read_text())
 
 
 if __name__ == "__main__":

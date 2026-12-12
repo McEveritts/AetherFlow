@@ -2130,3 +2130,145 @@ fn stage4_rollback_attempts_previous_release_binary_and_falls_back_cleanly() {
     let log_text = fs::read_to_string(&cfg.log_file).unwrap();
     assert!(log_text.contains("does not support 'release reconcile-transcode'"));
 }
+
+#[cfg(unix)]
+#[test]
+fn stage3_reconcile_handoff_rejects_option_errors_non_parse_json_and_honors_explicit_restart_list()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TempSandbox::new("stage3-handoff-strict-classify");
+    let cfg = ReleaseConfig::for_root(sb.path());
+    let rel_dir = cfg.releases_dir.join("1700000300");
+    fs::create_dir_all(rel_dir.join("bin")).unwrap();
+    std::os::unix::fs::symlink(&rel_dir, &cfg.current_link).unwrap();
+    let target_af = rel_dir.join("bin/af");
+
+    // 1. A target binary that supports `reconcile-transcode` but rejects an option
+    // (`unknown option for 'af release reconcile-transcode': --bogus`) MUST fail closed
+    // instead of silently falling back as an unsupported subcommand.
+    fs::write(
+        &target_af,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"status\":\"error\",\"domain\":\"cli\",\"action\":\"parse\",\"exit_code\":2,\"error_kind\":\"usage_or_validation_error\",\"message\":\"unknown option for \\x27af release reconcile-transcode\\x27: --bogus\"}' >&2\n\
+         exit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let opt_err = crate::health::reconcile_peer_transcode_state_for_active_release(&cfg)
+        .expect_err("unknown option parse error must fail closed, not fall back");
+    assert!(
+        opt_err.to_string().contains("--bogus"),
+        "expected option error detail, got: {opt_err}"
+    );
+
+    // 2. A structured JSON error with domain != "cli" or action != "parse" must NOT fall through
+    // to plain-text heuristics even if its message contains legacy subcommand phrases.
+    fs::write(
+        &target_af,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"status\":\"error\",\"domain\":\"system\",\"action\":\"exec\",\"exit_code\":2,\"message\":\"unknown release subcommand \\\"reconcile-transcode\\\"\"}' >&2\n\
+         exit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let non_parse_err = crate::health::reconcile_peer_transcode_state_for_active_release(&cfg)
+        .expect_err(
+            "structured non-parse JSON error must never fall through to plain-text heuristics",
+        );
+    assert!(non_parse_err.to_string().contains("exit"));
+
+    // 3. Explicit `apps_needing_idle_restart` from a newer reconciler is preferred over
+    // legacy boolean-derived restart lists, while non-array types fail closed.
+    fs::write(
+        &target_af,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"status\":\"ok\",\"domain\":\"release\",\"action\":\"reconcile-transcode\",\"exit_code\":0,\"message\":\"ok\",\"data\":{\"enabled_apps\":[\"jellyfin\"],\"changed_apps\":[],\"apps_needing_idle_restart\":[\"silo\",\"future-app\",\"silo\"]}}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let rep = crate::health::reconcile_peer_transcode_state_for_active_release(&cfg)
+        .expect("explicit apps_needing_idle_restart must parse forward-compatibly");
+    assert_eq!(
+        rep.apps_needing_idle_restart(),
+        vec![af_models::transcode_apps::TranscodeAppId::Silo]
+    );
+
+    fs::write(
+        &target_af,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"status\":\"ok\",\"domain\":\"release\",\"action\":\"reconcile-transcode\",\"exit_code\":0,\"message\":\"ok\",\"data\":{\"enabled_apps\":\"jellyfin\"}}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_type_err = crate::health::reconcile_peer_transcode_state_for_active_release(&cfg)
+        .expect_err("non-array enabled_apps must fail closed");
+    assert!(
+        bad_type_err.to_string().contains("must be a JSON array"),
+        "unexpected error: {bad_type_err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stage4_rollback_falls_back_on_timeout_or_untrusted_binary_without_executing_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TempSandbox::new("stage4-rollback-resilient");
+    let cfg = ReleaseConfig::for_root(sb.path());
+    let rel_dir = cfg.releases_dir.join("1700000400");
+    fs::create_dir_all(rel_dir.join("bin")).unwrap();
+    std::os::unix::fs::symlink(&rel_dir, &cfg.current_link).unwrap();
+    let target_af = rel_dir.join("bin/af");
+
+    // 1. Hung rollback target binary times out -> logs ERROR and falls back to in-process
+    // reconciliation instead of aborting Stage 4 rollback before restarting services.
+    fs::write(&target_af, "#!/bin/sh\nsleep 30\n").unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let rep_timeout = crate::health::reconcile_peer_transcode_state_for_rollback_with_timeout(
+        &cfg,
+        std::time::Duration::from_millis(200),
+    )
+    .expect("rollback handoff timeout must fall back to in-process reconciler");
+    assert!(!rep_timeout.any_changes());
+
+    // 2. Symlinked rollback target binary is NEVER executed; logs ERROR and falls back.
+    fs::remove_file(&target_af).unwrap();
+    let outside = sb.path().join("outside-rollback-af");
+    let marker = sb.path().join("rollback-symlink-must-not-run");
+    fs::write(
+        &outside,
+        format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&outside, &target_af).unwrap();
+
+    let rep_sym = crate::health::reconcile_peer_transcode_state_for_rollback(&cfg)
+        .expect("rollback handoff trust error must skip untrusted binary and fall back");
+    assert!(!rep_sym.any_changes());
+    assert!(
+        !marker.exists(),
+        "untrusted symlinked binary must never execute even during rollback fallback"
+    );
+
+    // 3. Real reconciliation error (`domain == "release"`) still propagates on rollback.
+    fs::remove_file(&target_af).unwrap();
+    fs::write(
+        &target_af,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"status\":\"error\",\"domain\":\"release\",\"action\":\"reconcile-transcode\",\"exit_code\":2,\"message\":\"real rollback reconcile error\"}' >&2\n\
+         exit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let real_err = crate::health::reconcile_peer_transcode_state_for_rollback(&cfg)
+        .expect_err("real domain=release error must still propagate on rollback");
+    assert!(real_err
+        .to_string()
+        .contains("real rollback reconcile error"));
+
+    let log_text = fs::read_to_string(&cfg.log_file).unwrap();
+    assert!(log_text.contains("Rollback target release reconciler"));
+    assert!(log_text.contains("Rollback target release CLI validation failed"));
+}

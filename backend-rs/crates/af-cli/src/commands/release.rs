@@ -380,12 +380,13 @@ pub(crate) fn execute_release_command(
                     })),
                 ));
             }
-            let report = af_release::reconcile_peer_transcode_state(&cfg)?;
+            let mut report = af_release::reconcile_peer_transcode_state(&cfg)?;
             let msg = if report.any_changes() {
                 "Reconciled peer transcode state".to_string()
             } else {
                 "Peer transcode state already up to date (or not installed)".to_string()
             };
+            report.explicit_apps_needing_idle_restart = Some(report.apps_needing_idle_restart());
             let val = serde_json::to_value(&report).unwrap_or(json!({}));
             Ok(CliResponseEnvelope::success(
                 "release",

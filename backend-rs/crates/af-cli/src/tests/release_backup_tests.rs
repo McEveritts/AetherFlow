@@ -998,13 +998,22 @@ fn release_reconcile_transcode_cli_parses_validates_and_executes_in_process() {
     assert_eq!(live_env.status, "ok", "{}", live_env.message);
     assert_eq!(live_env.domain, "release");
     assert_eq!(live_env.action, "reconcile-transcode");
-    let report: af_release::TranscodeReconcileReport =
-        serde_json::from_value(live_env.data.expect("report data")).unwrap();
+    let live_data = live_env.data.expect("report data");
+    assert_eq!(
+        live_data.get("apps_needing_idle_restart"),
+        Some(&serde_json::json!(["jellyfin"])),
+        "reconcile-transcode JSON must include explicit apps_needing_idle_restart"
+    );
+    let report: af_release::TranscodeReconcileReport = serde_json::from_value(live_data).unwrap();
     assert!(report.transcode_env_migrated);
     assert!(report.jellyfin_dropin_present);
     assert!(report.jellyfin_dropin_changed);
     assert_eq!(
         report.enabled_apps,
+        vec![af_models::transcode_apps::TranscodeAppId::Jellyfin]
+    );
+    assert_eq!(
+        report.apps_needing_idle_restart(),
         vec![af_models::transcode_apps::TranscodeAppId::Jellyfin]
     );
     assert_eq!(
