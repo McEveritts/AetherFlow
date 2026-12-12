@@ -4601,3 +4601,389 @@ fn transcode_managed_checks_accept_legacy_header_and_overwrite_atomically() {
         .unwrap_err();
     assert!(matches!(err, PeerTranscodeError::UnmanagedFile(_)));
 }
+
+#[tokio::test]
+async fn ensure_dispatcher_dir_migrates_legacy_jellyfin_dropin_and_writes_companion_env() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager();
+
+    let jf_dir = fx.create_dir("/etc/systemd/system/jellyfin.service.d");
+    let jf_conf = jf_dir.join(JELLYFIN_TRANSCODE_DROPIN_NAME);
+    let jf_env = jf_dir.join(JELLYFIN_FFMPEG_ENV_NAME);
+    let legacy_conf = format!(
+        "{PEER_MANAGED_HEADER}\n\
+         [Service]\n\
+         EnvironmentFile=-/etc/aetherflow/transcode.env\n\
+         Environment=JELLYFIN_FFMPEG={DEFAULT_TRANSCODE_SHIM_PATH}\n\
+         Environment=TMPDIR={DEFAULT_JELLYFIN_TMP_DIR}\n"
+    );
+    fs::write(&jf_conf, &legacy_conf).unwrap();
+    assert!(!jf_env.exists());
+
+    let report = mgr.ensure_dispatcher_dir().await.unwrap();
+    assert!(report.changed);
+    assert!(report.units.contains(&JELLYFIN_SERVICE_UNIT.to_string()));
+
+    let expected_conf = render_jellyfin_transcode_dropin(
+        DEFAULT_TRANSCODE_ENV_FILE,
+        "/etc/systemd/system/jellyfin.service.d/20-aetherflow-transcode.env",
+    );
+    let expected_env = render_jellyfin_ffmpeg_env_file(DEFAULT_TRANSCODE_SHIM_PATH);
+    assert_eq!(fs::read_to_string(&jf_conf).unwrap(), expected_conf);
+    assert_eq!(fs::read_to_string(&jf_env).unwrap(), expected_env);
+    assert_eq!(
+        fs::metadata(&jf_conf).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(&jf_env).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    // Subsequent call is idempotent and does not invoke systemctl.
+    fx.runner.clear_calls();
+    let second = mgr.ensure_dispatcher_dir().await.unwrap();
+    assert!(!second.changed);
+    assert!(fx.runner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn ensure_dispatcher_dir_refuses_unmanaged_or_symlinked_jellyfin_env() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager();
+
+    let jf_dir = fx.create_dir("/etc/systemd/system/jellyfin.service.d");
+    let jf_conf = jf_dir.join(JELLYFIN_TRANSCODE_DROPIN_NAME);
+    let jf_env = jf_dir.join(JELLYFIN_FFMPEG_ENV_NAME);
+
+    // 1. Legacy managed `.conf` + unmanaged `.env`: refused before mutating dispatcher files.
+    let legacy_conf = format!(
+        "{PEER_MANAGED_HEADER}\n\
+         [Service]\n\
+         EnvironmentFile=-/etc/aetherflow/transcode.env\n\
+         Environment=JELLYFIN_FFMPEG={DEFAULT_TRANSCODE_SHIM_PATH}\n\
+         Environment=TMPDIR={DEFAULT_JELLYFIN_TMP_DIR}\n"
+    );
+    let unmanaged_env = "JELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/local/bin/custom-ffmpeg\n";
+    fs::write(&jf_conf, &legacy_conf).unwrap();
+    fs::write(&jf_env, unmanaged_env).unwrap();
+
+    let err = mgr.ensure_dispatcher_dir().await.unwrap_err();
+    assert!(
+        err.is_unmanaged_file(),
+        "expected UnmanagedFile for legacy conf + unmanaged env, got {err:?}"
+    );
+    assert_eq!(fs::read_to_string(&jf_conf).unwrap(), legacy_conf);
+    assert_eq!(fs::read_to_string(&jf_env).unwrap(), unmanaged_env);
+    assert!(!fx
+        .root
+        .join("etc/tmpfiles.d/aetherflow-transcode.conf")
+        .exists());
+
+    // 2. Already-migrated managed `.conf` + unmanaged `.env`: still refused and untouched.
+    let migrated_conf = render_jellyfin_transcode_dropin(
+        DEFAULT_TRANSCODE_ENV_FILE,
+        "/etc/systemd/system/jellyfin.service.d/20-aetherflow-transcode.env",
+    );
+    fs::write(&jf_conf, &migrated_conf).unwrap();
+
+    let err = mgr.ensure_dispatcher_dir().await.unwrap_err();
+    assert!(
+        err.is_unmanaged_file(),
+        "expected UnmanagedFile for migrated conf + unmanaged env, got {err:?}"
+    );
+    assert_eq!(fs::read_to_string(&jf_env).unwrap(), unmanaged_env);
+
+    // 3. Symlinked `.env`: refused with Conflict.
+    let decoy = fx.root.join("decoy.env");
+    fs::write(
+        &decoy,
+        render_jellyfin_ffmpeg_env_file(DEFAULT_TRANSCODE_SHIM_PATH),
+    )
+    .unwrap();
+    fs::remove_file(&jf_env).unwrap();
+    symlink(&decoy, &jf_env).unwrap();
+
+    let err = mgr.ensure_dispatcher_dir().await.unwrap_err();
+    assert!(
+        matches!(err, PeerTranscodeError::Conflict(_)),
+        "expected Conflict for symlinked jellyfin env, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn ensure_dispatcher_dir_repairs_missing_and_stale_jellyfin_env_when_conf_already_migrated() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager();
+
+    // Provision dispatcher baseline so only the Jellyfin companion `.env` needs repair.
+    mgr.ensure_dispatcher_dir().await.unwrap();
+
+    let jf_dir = fx.create_dir("/etc/systemd/system/jellyfin.service.d");
+    let jf_conf = jf_dir.join(JELLYFIN_TRANSCODE_DROPIN_NAME);
+    let jf_env = jf_dir.join(JELLYFIN_FFMPEG_ENV_NAME);
+    let migrated_conf = render_jellyfin_transcode_dropin(
+        DEFAULT_TRANSCODE_ENV_FILE,
+        "/etc/systemd/system/jellyfin.service.d/20-aetherflow-transcode.env",
+    );
+    fs::write(&jf_conf, &migrated_conf).unwrap();
+    assert!(!jf_env.exists());
+
+    // 1. Missing `.env` with already-migrated `.conf` (has SupplementaryGroups=af-transcode): repaired.
+    fx.runner.clear_calls();
+    let repaired_missing = mgr.ensure_dispatcher_dir().await.unwrap();
+    assert!(repaired_missing.changed);
+    assert!(!repaired_missing.api_restart_required);
+    assert!(repaired_missing
+        .units
+        .contains(&JELLYFIN_SERVICE_UNIT.to_string()));
+    assert!(fx
+        .runner
+        .calls()
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == vec!["daemon-reload".to_string()]));
+    let expected_env = render_jellyfin_ffmpeg_env_file(DEFAULT_TRANSCODE_SHIM_PATH);
+    assert_eq!(fs::read_to_string(&jf_env).unwrap(), expected_env);
+    assert_eq!(
+        fs::metadata(&jf_env).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    // 2. Managed-but-stale `.env` with already-migrated `.conf`: overwritten with canonical content.
+    let stale_env = format!(
+        "{PEER_MANAGED_HEADER}\n\
+         JELLYFIN_FFMPEG_OPT=--ffmpeg=/usr/lib/jellyfin-ffmpeg/ffmpeg\n"
+    );
+    fs::write(&jf_env, &stale_env).unwrap();
+
+    fx.runner.clear_calls();
+    let repaired_stale = mgr.ensure_dispatcher_dir().await.unwrap();
+    assert!(repaired_stale.changed);
+    assert!(repaired_stale
+        .units
+        .contains(&JELLYFIN_SERVICE_UNIT.to_string()));
+    assert!(fx
+        .runner
+        .calls()
+        .iter()
+        .any(|c| c.program == "systemctl" && c.args == vec!["daemon-reload".to_string()]));
+    assert_eq!(fs::read_to_string(&jf_env).unwrap(), expected_env);
+    assert_eq!(
+        fs::metadata(&jf_env).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    // 3. Subsequent call is idempotent.
+    fx.runner.clear_calls();
+    let steady = mgr.ensure_dispatcher_dir().await.unwrap();
+    assert!(!steady.changed);
+    assert!(fx.runner.calls().is_empty());
+}
+
+#[tokio::test]
+async fn ensure_dispatcher_dir_rolls_back_jellyfin_env_on_daemon_reload_failure() {
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager();
+
+    // 1. Newly written `.env` is removed and legacy `.conf` is restored on daemon-reload failure.
+    let jf_dir = fx.create_dir("/etc/systemd/system/jellyfin.service.d");
+    let jf_conf = jf_dir.join(JELLYFIN_TRANSCODE_DROPIN_NAME);
+    let jf_env = jf_dir.join(JELLYFIN_FFMPEG_ENV_NAME);
+    let legacy_conf = format!(
+        "{PEER_MANAGED_HEADER}\n\
+         [Service]\n\
+         EnvironmentFile=-/etc/aetherflow/transcode.env\n\
+         Environment=JELLYFIN_FFMPEG={DEFAULT_TRANSCODE_SHIM_PATH}\n\
+         Environment=TMPDIR={DEFAULT_JELLYFIN_TMP_DIR}\n"
+    );
+    fs::write(&jf_conf, &legacy_conf).unwrap();
+    assert!(!jf_env.exists());
+
+    fx.runner.push_rule(|program, args| {
+        assert_eq!(program, "systemctl");
+        assert_eq!(args, &["daemon-reload".to_string()]);
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "simulated daemon-reload failure".to_string(),
+        })
+    });
+    let err = mgr.ensure_dispatcher_dir().await.unwrap_err();
+    assert!(
+        matches!(err, PeerTranscodeError::Runtime(_)),
+        "expected Runtime error on daemon-reload failure, got {err:?}"
+    );
+    assert!(
+        !jf_env.exists(),
+        "newly written companion .env must be removed on daemon-reload rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(&jf_conf).unwrap(),
+        legacy_conf,
+        "legacy Jellyfin drop-in must be restored on daemon-reload rollback"
+    );
+
+    // 2. Previously existing managed `.env` is restored byte-for-byte on daemon-reload failure.
+    let migrated_conf = render_jellyfin_transcode_dropin(
+        DEFAULT_TRANSCODE_ENV_FILE,
+        "/etc/systemd/system/jellyfin.service.d/20-aetherflow-transcode.env",
+    );
+    let prev_managed_env = format!(
+        "{PEER_MANAGED_HEADER}\n\
+         JELLYFIN_FFMPEG_OPT=--ffmpeg=/opt/old-shim/ffmpeg\n"
+    );
+    fs::write(&jf_conf, &migrated_conf).unwrap();
+    fs::write(&jf_env, &prev_managed_env).unwrap();
+
+    fx.runner.push_rule(|program, args| {
+        assert_eq!(program, "systemctl");
+        assert_eq!(args, &["daemon-reload".to_string()]);
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "simulated daemon-reload failure 2".to_string(),
+        })
+    });
+    let err = mgr.ensure_dispatcher_dir().await.unwrap_err();
+    assert!(
+        matches!(err, PeerTranscodeError::Runtime(_)),
+        "expected Runtime error on second daemon-reload failure, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&jf_env).unwrap(),
+        prev_managed_env,
+        "previously existing managed .env must be restored on daemon-reload rollback"
+    );
+    assert_eq!(
+        fs::metadata(&jf_env).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[tokio::test]
+async fn install_worker_unit_refreshes_existing_managed_tmpfiles_without_creating_on_worker_only() {
+    // 1. Worker-only host with no `/etc/tmpfiles.d`: install_worker_unit does NOT create
+    //    `/etc/tmpfiles.d`, `aetherflow-transcode.conf`, or `/run/aetherflow-transcode`.
+    let fx_worker_only = TranscodeFixture::new();
+    let mgr_worker_only = fx_worker_only.manager();
+    let worker_only_report = mgr_worker_only.install_worker_unit().await.unwrap();
+    assert!(worker_only_report.changed);
+    assert!(!fx_worker_only.root.join("etc/tmpfiles.d").exists());
+    assert!(!fx_worker_only
+        .root
+        .join("etc/tmpfiles.d/aetherflow-transcode.conf")
+        .exists());
+    assert!(!fx_worker_only
+        .root
+        .join("run/aetherflow-transcode")
+        .exists());
+
+    // 2. Worker-only host where `/etc/tmpfiles.d` already exists without `aetherflow-transcode.conf`:
+    //    install_worker_unit STILL must not create `aetherflow-transcode.conf`.
+    let tmpfiles_dir_wo = fx_worker_only.create_dir("/etc/tmpfiles.d");
+    let worker_only_second = mgr_worker_only.install_worker_unit().await.unwrap();
+    assert!(!worker_only_second.changed);
+    assert!(!tmpfiles_dir_wo.join(TRANSCODE_TMPFILES_CONF_NAME).exists());
+
+    // 3. Controller+worker host with legacy managed `/etc/tmpfiles.d/aetherflow-transcode.conf`
+    //    (`aetherflow jellyfin`): install_worker_unit refreshes it to `aetherflow af-transcode`.
+    let fx = TranscodeFixture::new();
+    let mgr = fx.manager();
+    let tmpfiles_dir = fx.create_dir("/etc/tmpfiles.d");
+    let tmpfiles_path = tmpfiles_dir.join(TRANSCODE_TMPFILES_CONF_NAME);
+    let legacy_tmpfiles = format!(
+        "{PEER_MANAGED_HEADER}\nd {DEFAULT_DISPATCHER_RUNTIME_DIR} 0750 aetherflow jellyfin -\n"
+    );
+    fs::write(&tmpfiles_path, &legacy_tmpfiles).unwrap();
+
+    let report = mgr.install_worker_unit().await.unwrap();
+    assert!(report.changed);
+    let expected_tmpfiles = render_tmpfiles_conf();
+    assert_eq!(
+        fs::read_to_string(&tmpfiles_path).unwrap(),
+        expected_tmpfiles
+    );
+    assert!(
+        expected_tmpfiles.contains("d /run/aetherflow-transcode 0750 aetherflow af-transcode -")
+    );
+    assert_eq!(
+        fs::metadata(&tmpfiles_path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    // Idempotent second call reports no changes.
+    let second = mgr.install_worker_unit().await.unwrap();
+    assert!(!second.changed);
+
+    // 4. Rollback on `systemctl enable --now` failure restores previous managed tmpfiles.d rule.
+    fs::write(&tmpfiles_path, &legacy_tmpfiles).unwrap();
+    fx.runner.push_rule(|program, args| {
+        assert_eq!(program, "systemctl");
+        assert_eq!(args, &["daemon-reload".to_string()]);
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    });
+    fx.runner.push_rule(|program, args| {
+        assert_eq!(program, "systemctl");
+        assert_eq!(
+            args,
+            &[
+                "enable".to_string(),
+                "--now".to_string(),
+                PEER_TRANSCODE_WORKER_UNIT.to_string(),
+            ]
+        );
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "simulated enable failure".to_string(),
+        })
+    });
+    let err = mgr.install_worker_unit().await.unwrap_err();
+    assert!(
+        matches!(err, PeerTranscodeError::Runtime(_)),
+        "expected Runtime error on enable failure, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&tmpfiles_path).unwrap(),
+        legacy_tmpfiles,
+        "legacy tmpfiles rule must be restored on install_worker_unit rollback"
+    );
+
+    // 5. Unmanaged `/etc/tmpfiles.d/aetherflow-transcode.conf` is refused and preserved untouched.
+    let fx_unmanaged = TranscodeFixture::new();
+    let mgr_unmanaged = fx_unmanaged.manager();
+    let unmanaged_dir = fx_unmanaged.create_dir("/etc/tmpfiles.d");
+    let unmanaged_path = unmanaged_dir.join(TRANSCODE_TMPFILES_CONF_NAME);
+    let unmanaged_content = "d /run/aetherflow-transcode 0755 root root -\n";
+    fs::write(&unmanaged_path, unmanaged_content).unwrap();
+
+    let err = mgr_unmanaged.install_worker_unit().await.unwrap_err();
+    assert!(
+        err.is_unmanaged_file(),
+        "expected UnmanagedFile for unmanaged tmpfiles.d conf, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&unmanaged_path).unwrap(),
+        unmanaged_content
+    );
+    assert!(!fx_unmanaged
+        .root
+        .join("etc/systemd/system/af-transcode-worker.service")
+        .exists());
+
+    // 6. Symlinked `/etc/tmpfiles.d/aetherflow-transcode.conf` is refused with Conflict.
+    let decoy = fx_unmanaged.root.join("decoy-tmpfiles.conf");
+    fs::write(&decoy, &legacy_tmpfiles).unwrap();
+    fs::remove_file(&unmanaged_path).unwrap();
+    symlink(&decoy, &unmanaged_path).unwrap();
+
+    let err = mgr_unmanaged.install_worker_unit().await.unwrap_err();
+    assert!(
+        matches!(err, PeerTranscodeError::Conflict(_)),
+        "expected Conflict for symlinked tmpfiles.d conf, got {err:?}"
+    );
+}

@@ -2477,6 +2477,12 @@ fn parse_proc_status_gids(status_bytes: &[u8]) -> Option<Vec<u32>> {
     found_groups_line.then_some(gids)
 }
 
+struct DispatcherTmpfilesSync {
+    dir: Option<ReceiptDirectory>,
+    previous: Option<Vec<u8>>,
+    changed: bool,
+}
+
 #[derive(Debug)]
 struct AppDiskInspection {
     app: TranscodeAppId,
@@ -4706,6 +4712,54 @@ impl PeerTranscodeManager {
         Ok((dropin_dir, previous, !unchanged))
     }
 
+    /// Synchronizes `/etc/tmpfiles.d/aetherflow-transcode.conf` with [`render_tmpfiles_conf`].
+    /// When `create_if_missing` is `false`, only refreshes an already-present managed file and
+    /// leaves worker-only hosts without one untouched (neither creating `/etc/tmpfiles.d` nor the
+    /// file). Always refuses unmanaged or symlinked files.
+    fn sync_dispatcher_tmpfiles_locked(
+        &self,
+        create_if_missing: bool,
+    ) -> Result<DispatcherTmpfilesSync, PeerTranscodeError> {
+        let dir_opt = if create_if_missing {
+            Some(self.ensure_system_dir(&self.config.tmpfiles_dir, 0o755, 0o6022)?)
+        } else {
+            self.open_existing_system_dir(&self.config.tmpfiles_dir, 0o6022)?
+        };
+        let Some(tmpfiles_dir) = dir_opt else {
+            return Ok(DispatcherTmpfilesSync {
+                dir: None,
+                previous: None,
+                changed: false,
+            });
+        };
+        let previous =
+            self.read_managed_file_checked(&tmpfiles_dir, TRANSCODE_TMPFILES_CONF_NAME, true)?;
+        if !create_if_missing && previous.is_none() {
+            return Ok(DispatcherTmpfilesSync {
+                dir: Some(tmpfiles_dir),
+                previous: None,
+                changed: false,
+            });
+        }
+        let rendered = render_tmpfiles_conf();
+        let unchanged = previous
+            .as_deref()
+            .is_some_and(|prev| prev == rendered.as_bytes());
+        if !unchanged {
+            self.write_managed_file_atomic(
+                &tmpfiles_dir,
+                TRANSCODE_TMPFILES_CONF_NAME,
+                rendered.as_bytes(),
+                0o644,
+            )?;
+        }
+        Ok(DispatcherTmpfilesSync {
+            dir: Some(tmpfiles_dir),
+            previous,
+            changed: !unchanged,
+        })
+    }
+
     /// Validates and opens or creates `/var/lib/aetherflow/peer-transcode` for traverse `o+x`
     /// markers. Unlike `ensure_system_dir`, allows the `/var/lib/aetherflow` ancestor to be owned
     /// by either `root` or `aetherflow` (matching `aetherflow-api.service`'s `StateDirectory=`),
@@ -5668,30 +5722,36 @@ impl PeerTranscodeManager {
     /// `root:af-transcode`), `/etc/tmpfiles.d/aetherflow-transcode.conf`,
     /// `aetherflow-api.service.d/20-aetherflow-transcode.conf` (`SupplementaryGroups=af-transcode`),
     /// and `aetherflow-runner.service.d/20-aetherflow-transcode.conf`. Also idempotently migrates
-    /// any existing managed Jellyfin drop-in to include `SupplementaryGroups=af-transcode`.
+    /// any existing managed Jellyfin drop-in and repairs its companion `20-aetherflow-transcode.env`.
     pub async fn ensure_dispatcher_dir(
         &self,
     ) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+        struct DispatcherDirChanges {
+            changed: bool,
+            api_dropin_changed: bool,
+            tmpfiles_changed: bool,
+            runner_dropin_changed: bool,
+            jf_dropin_changed: bool,
+            jf_env_changed: bool,
+            prev_tmpfiles: Option<Vec<u8>>,
+            prev_api_dropin: Option<Vec<u8>>,
+            prev_runner_dropin: Option<Vec<u8>>,
+            prev_jf_dropin: Option<Vec<u8>>,
+            prev_jf_env: Option<Vec<u8>>,
+        }
+
         let transcode_env_logical = self.transcode_env_logical_path()?;
+        let jf_env_logical = self.jellyfin_ffmpeg_env_logical_path();
+        let shim_logical = self.logical_path(&self.config.shim_dir.join("ffmpeg"));
         let _unit_guard = self.acquire_unit_lock(API_SERVICE_UNIT).await?;
         let _ = self.ensure_transcode_access_group().await?;
 
-        let (
-            changed,
-            api_dropin_changed,
-            tmpfiles_changed,
-            runner_dropin_changed,
-            jf_dropin_migrated,
-            prev_tmpfiles,
-            prev_api_dropin,
-            prev_runner_dropin,
-            prev_jf_dropin,
-        ) = {
+        let state = {
             let (_mem_guard, _file_lock) = self.acquire_transcode_write_locks(true).await?;
 
             // Pre-validate existing managed files before mutating anything.
             let tmpfiles_dir = self.ensure_system_dir(&self.config.tmpfiles_dir, 0o755, 0o6022)?;
-            let prev_tmpfiles =
+            let _ =
                 self.read_managed_file_checked(&tmpfiles_dir, TRANSCODE_TMPFILES_CONF_NAME, true)?;
             let api_dropin_dir_path = self
                 .config
@@ -5711,6 +5771,49 @@ impl PeerTranscodeManager {
                 RUNNER_TRANSCODE_DROPIN_NAME,
                 true,
             )?;
+
+            // Pre-validate any existing managed Jellyfin drop-in and its companion `.env` file
+            // before mutating dispatcher state so unmanaged or unsafe `.env` files are refused
+            // cleanly without partial writes.
+            let jf_dropin_dir_path = self.jellyfin_dropin_dir_path();
+            let jf_migration_plan = if let Some(jf_dir) =
+                self.open_existing_system_dir(&jf_dropin_dir_path, 0o6022)?
+            {
+                match self.read_managed_file_checked(&jf_dir, JELLYFIN_TRANSCODE_DROPIN_NAME, true)
+                {
+                    Ok(Some(existing_conf)) => {
+                        if std::str::from_utf8(&existing_conf).is_ok_and(|text| {
+                            text.contains("Environment=JELLYFIN_FFMPEG=")
+                                || text.contains(JELLYFIN_FFMPEG_ENV_NAME)
+                                || systemd_unit_has_transcode_group(text)
+                        }) {
+                            let prev_jf_env = self.read_managed_file_checked(
+                                &jf_dir,
+                                JELLYFIN_FFMPEG_ENV_NAME,
+                                true,
+                            )?;
+                            let rendered_jf_conf = render_jellyfin_transcode_dropin(
+                                &transcode_env_logical,
+                                &jf_env_logical,
+                            );
+                            let rendered_jf_env = render_jellyfin_ffmpeg_env_file(&shim_logical);
+                            Some((
+                                jf_dir,
+                                existing_conf,
+                                prev_jf_env,
+                                rendered_jf_conf,
+                                rendered_jf_env,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    Ok(None) | Err(PeerTranscodeError::UnmanagedFile(_)) => None,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                None
+            };
 
             let env_created = self.ensure_transcode_env_file()?;
 
@@ -5770,16 +5873,11 @@ impl PeerTranscodeManager {
                 dir_changed = true;
             }
 
-            let tmpfiles_rendered = render_tmpfiles_conf();
-            let tmpfiles_changed = prev_tmpfiles.as_deref() != Some(tmpfiles_rendered.as_bytes());
-            if tmpfiles_changed {
-                self.write_managed_file_atomic(
-                    &tmpfiles_dir,
-                    TRANSCODE_TMPFILES_CONF_NAME,
-                    tmpfiles_rendered.as_bytes(),
-                    0o644,
-                )?;
-            }
+            let DispatcherTmpfilesSync {
+                previous: prev_tmpfiles,
+                changed: tmpfiles_changed,
+                ..
+            } = self.sync_dispatcher_tmpfiles_locked(true)?;
 
             let api_dropin_rendered = render_api_transcode_dropin(&transcode_env_logical);
             let api_dropin_changed =
@@ -5833,36 +5931,98 @@ impl PeerTranscodeManager {
                 }
             }
 
-            // Idempotent migration of an already-enabled legacy Jellyfin drop-in so Jellyfin
-            // receives `SupplementaryGroups=af-transcode` without manual intervention.
-            let mut jf_dropin_migrated = false;
+            // Idempotent migration/repair of an already-enabled managed Jellyfin drop-in and its
+            // companion `20-aetherflow-transcode.env` file.
+            let mut jf_dropin_changed = false;
+            let mut jf_env_changed = false;
             let mut prev_jf_dropin: Option<Vec<u8>> = None;
-            let jf_dropin_dir_path = self.jellyfin_dropin_dir_path();
-            if let Ok(Some(jf_dir)) = self.open_existing_system_dir(&jf_dropin_dir_path, 0o6022) {
-                if let Ok(Some(existing_bytes)) =
-                    self.read_managed_file_checked(&jf_dir, JELLYFIN_TRANSCODE_DROPIN_NAME, true)
-                {
-                    if let Ok(text) = std::str::from_utf8(&existing_bytes) {
-                        if text.contains("Environment=JELLYFIN_FFMPEG=")
-                            && !systemd_unit_has_transcode_group(text)
-                        {
-                            let jf_env_logical = self.jellyfin_ffmpeg_env_logical_path();
-                            let migrated = render_jellyfin_transcode_dropin(
-                                &transcode_env_logical,
-                                &jf_env_logical,
+            let mut prev_jf_env: Option<Vec<u8>> = None;
+            if let Some((jf_dir, existing_conf, existing_env, rendered_jf_conf, rendered_jf_env)) =
+                jf_migration_plan
+            {
+                let env_needs_write = existing_env.as_deref() != Some(rendered_jf_env.as_bytes());
+                let conf_needs_write = existing_conf.as_slice() != rendered_jf_conf.as_bytes();
+                // Write the companion env file first so systemd never observes a drop-in
+                // referencing a missing env file.
+                if env_needs_write {
+                    if let Err(err) = self.write_managed_file_atomic(
+                        &jf_dir,
+                        JELLYFIN_FFMPEG_ENV_NAME,
+                        rendered_jf_env.as_bytes(),
+                        0o644,
+                    ) {
+                        if runner_dropin_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &runner_dropin_dir,
+                                RUNNER_TRANSCODE_DROPIN_NAME,
+                                prev_runner_dropin.as_deref(),
+                                0o644,
                             );
-                            if existing_bytes != migrated.as_bytes() {
-                                prev_jf_dropin = Some(existing_bytes);
-                                self.write_managed_file_atomic(
-                                    &jf_dir,
-                                    JELLYFIN_TRANSCODE_DROPIN_NAME,
-                                    migrated.as_bytes(),
-                                    0o644,
-                                )?;
-                                jf_dropin_migrated = true;
-                            }
                         }
+                        if api_dropin_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &api_dropin_dir,
+                                API_TRANSCODE_DROPIN_NAME,
+                                prev_api_dropin.as_deref(),
+                                0o644,
+                            );
+                        }
+                        if tmpfiles_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &tmpfiles_dir,
+                                TRANSCODE_TMPFILES_CONF_NAME,
+                                prev_tmpfiles.as_deref(),
+                                0o644,
+                            );
+                        }
+                        return Err(err);
                     }
+                    prev_jf_env = existing_env;
+                    jf_env_changed = true;
+                }
+                if conf_needs_write {
+                    if let Err(err) = self.write_managed_file_atomic(
+                        &jf_dir,
+                        JELLYFIN_TRANSCODE_DROPIN_NAME,
+                        rendered_jf_conf.as_bytes(),
+                        0o644,
+                    ) {
+                        if jf_env_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &jf_dir,
+                                JELLYFIN_FFMPEG_ENV_NAME,
+                                prev_jf_env.as_deref(),
+                                0o644,
+                            );
+                        }
+                        if runner_dropin_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &runner_dropin_dir,
+                                RUNNER_TRANSCODE_DROPIN_NAME,
+                                prev_runner_dropin.as_deref(),
+                                0o644,
+                            );
+                        }
+                        if api_dropin_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &api_dropin_dir,
+                                API_TRANSCODE_DROPIN_NAME,
+                                prev_api_dropin.as_deref(),
+                                0o644,
+                            );
+                        }
+                        if tmpfiles_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &tmpfiles_dir,
+                                TRANSCODE_TMPFILES_CONF_NAME,
+                                prev_tmpfiles.as_deref(),
+                                0o644,
+                            );
+                        }
+                        return Err(err);
+                    }
+                    prev_jf_dropin = Some(existing_conf);
+                    jf_dropin_changed = true;
                 }
             }
 
@@ -5870,22 +6030,26 @@ impl PeerTranscodeManager {
                 || tmpfiles_changed
                 || api_dropin_changed
                 || runner_dropin_changed
-                || jf_dropin_migrated
+                || jf_dropin_changed
+                || jf_env_changed
                 || env_created;
-            (
+            DispatcherDirChanges {
                 changed,
                 api_dropin_changed,
                 tmpfiles_changed,
                 runner_dropin_changed,
-                jf_dropin_migrated,
+                jf_dropin_changed,
+                jf_env_changed,
                 prev_tmpfiles,
                 prev_api_dropin,
                 prev_runner_dropin,
                 prev_jf_dropin,
-            )
+                prev_jf_env,
+            }
         };
 
-        if api_dropin_changed || runner_dropin_changed || jf_dropin_migrated || changed {
+        let jf_migrated = state.jf_dropin_changed || state.jf_env_changed;
+        if state.api_dropin_changed || state.runner_dropin_changed || jf_migrated || state.changed {
             if let Err(reload_err) = self
                 .run_checked_with_timeout(
                     "systemctl",
@@ -5897,19 +6061,29 @@ impl PeerTranscodeManager {
                 if let Ok((_mem_guard, _file_lock)) =
                     self.acquire_transcode_write_locks(false).await
                 {
-                    if jf_dropin_migrated {
+                    if jf_migrated {
                         if let Ok(Some(dir)) =
                             self.open_existing_system_dir(&self.jellyfin_dropin_dir_path(), 0o6022)
                         {
-                            let _ = self.restore_managed_file_after_failure(
-                                &dir,
-                                JELLYFIN_TRANSCODE_DROPIN_NAME,
-                                prev_jf_dropin.as_deref(),
-                                0o644,
-                            );
+                            if state.jf_dropin_changed {
+                                let _ = self.restore_managed_file_after_failure(
+                                    &dir,
+                                    JELLYFIN_TRANSCODE_DROPIN_NAME,
+                                    state.prev_jf_dropin.as_deref(),
+                                    0o644,
+                                );
+                            }
+                            if state.jf_env_changed {
+                                let _ = self.restore_managed_file_after_failure(
+                                    &dir,
+                                    JELLYFIN_FFMPEG_ENV_NAME,
+                                    state.prev_jf_env.as_deref(),
+                                    0o644,
+                                );
+                            }
                         }
                     }
-                    if runner_dropin_changed {
+                    if state.runner_dropin_changed {
                         if let Ok(Some(dir)) = self.open_existing_system_dir(
                             &self
                                 .config
@@ -5920,12 +6094,12 @@ impl PeerTranscodeManager {
                             let _ = self.restore_managed_file_after_failure(
                                 &dir,
                                 RUNNER_TRANSCODE_DROPIN_NAME,
-                                prev_runner_dropin.as_deref(),
+                                state.prev_runner_dropin.as_deref(),
                                 0o644,
                             );
                         }
                     }
-                    if api_dropin_changed {
+                    if state.api_dropin_changed {
                         if let Ok(Some(dir)) = self.open_existing_system_dir(
                             &self
                                 .config
@@ -5936,19 +6110,19 @@ impl PeerTranscodeManager {
                             let _ = self.restore_managed_file_after_failure(
                                 &dir,
                                 API_TRANSCODE_DROPIN_NAME,
-                                prev_api_dropin.as_deref(),
+                                state.prev_api_dropin.as_deref(),
                                 0o644,
                             );
                         }
                     }
-                    if tmpfiles_changed {
+                    if state.tmpfiles_changed {
                         if let Ok(Some(dir)) =
                             self.open_existing_system_dir(&self.config.tmpfiles_dir, 0o6022)
                         {
                             let _ = self.restore_managed_file_after_failure(
                                 &dir,
                                 TRANSCODE_TMPFILES_CONF_NAME,
-                                prev_tmpfiles.as_deref(),
+                                state.prev_tmpfiles.as_deref(),
                                 0o644,
                             );
                         }
@@ -5964,36 +6138,46 @@ impl PeerTranscodeManager {
             API_SERVICE_UNIT.to_string(),
             RUNNER_SERVICE_UNIT.to_string(),
         ];
-        if jf_dropin_migrated {
+        let mut paths = vec![
+            self.logical_path(&self.config.dispatcher_runtime_dir),
+            transcode_env_logical,
+            format!(
+                "{}/{TRANSCODE_TMPFILES_CONF_NAME}",
+                self.logical_path(&self.config.tmpfiles_dir)
+            ),
+            format!(
+                "{}/{API_SERVICE_UNIT}.d/{API_TRANSCODE_DROPIN_NAME}",
+                self.logical_path(&self.config.systemd_dir)
+            ),
+            format!(
+                "{}/{RUNNER_SERVICE_UNIT}.d/{RUNNER_TRANSCODE_DROPIN_NAME}",
+                self.logical_path(&self.config.systemd_dir)
+            ),
+        ];
+        if jf_migrated {
             units.push(JELLYFIN_SERVICE_UNIT.to_string());
+            if state.jf_dropin_changed {
+                paths.push(format!(
+                    "{}/{JELLYFIN_SERVICE_UNIT}.d/{JELLYFIN_TRANSCODE_DROPIN_NAME}",
+                    self.logical_path(&self.config.systemd_dir)
+                ));
+            }
+            if state.jf_env_changed {
+                paths.push(jf_env_logical);
+            }
         }
 
         Ok(TranscodeMutationReport {
-            changed,
-            detail: if changed {
+            changed: state.changed,
+            detail: if state.changed {
                 "Configured dispatcher runtime directory, transcode.env, tmpfiles.d rule, and API/runner drop-ins"
                     .to_string()
             } else {
                 "Dispatcher runtime directory and drop-ins are already configured".to_string()
             },
             units,
-            paths: vec![
-                self.logical_path(&self.config.dispatcher_runtime_dir),
-                transcode_env_logical,
-                format!(
-                    "{}/{TRANSCODE_TMPFILES_CONF_NAME}",
-                    self.logical_path(&self.config.tmpfiles_dir)
-                ),
-                format!(
-                    "{}/{API_SERVICE_UNIT}.d/{API_TRANSCODE_DROPIN_NAME}",
-                    self.logical_path(&self.config.systemd_dir)
-                ),
-                format!(
-                    "{}/{RUNNER_SERVICE_UNIT}.d/{RUNNER_TRANSCODE_DROPIN_NAME}",
-                    self.logical_path(&self.config.systemd_dir)
-                ),
-            ],
-            api_restart_required: api_dropin_changed,
+            paths,
+            api_restart_required: state.api_dropin_changed,
         })
     }
 
@@ -6269,9 +6453,24 @@ impl PeerTranscodeManager {
     /// Writes hardened managed `/etc/systemd/system/af-transcode-worker.service` (using
     /// `User=jellyfin` when that account exists, else creating and using system user
     /// `af-transcode`; primary `Group=af-transcode`, `SupplementaryGroups=render video af-transcode`
-    /// plus `jellyfin` when applicable), ensures `/etc/aetherflow-transcode/transcode.env`, and
-    /// installs API + runner drop-ins, then runs `daemon-reload` and `enable --now`.
+    /// plus `jellyfin` when applicable), ensures `/etc/aetherflow-transcode/transcode.env`,
+    /// installs API + runner drop-ins, refreshes any pre-existing managed
+    /// `/etc/tmpfiles.d/aetherflow-transcode.conf` without creating one on worker-only hosts,
+    /// then runs `daemon-reload` and `enable --now`.
     pub async fn install_worker_unit(&self) -> Result<TranscodeMutationReport, PeerTranscodeError> {
+        struct WorkerUnitChanges {
+            prev_unit: Option<Vec<u8>>,
+            unit_changed: bool,
+            prev_api_dropin: Option<Vec<u8>>,
+            api_dropin_changed: bool,
+            prev_runner_dropin: Option<Vec<u8>>,
+            runner_dropin_changed: bool,
+            prev_tmpfiles: Option<Vec<u8>>,
+            tmpfiles_changed: bool,
+            paths_dropin_changed: bool,
+            env_created: bool,
+        }
+
         let bin_path = self.resolve_verified_transcode_binary()?;
         let worker_bin = self.stable_worker_exec_binary_path(&bin_path);
         let transcode_env_logical = self.transcode_env_logical_path()?;
@@ -6292,22 +6491,14 @@ impl PeerTranscodeManager {
 
         let _unit_guard = self.acquire_unit_lock(PEER_TRANSCODE_WORKER_UNIT).await?;
 
-        let (
-            prev_unit,
-            unit_changed,
-            prev_api_dropin,
-            api_dropin_changed,
-            prev_runner_dropin,
-            runner_dropin_changed,
-            paths_dropin_changed,
-            env_created,
-        ) = {
+        let state = {
             let (_mem_guard, _file_lock) = self.acquire_transcode_write_locks(true).await?;
             let systemd_dir = self.ensure_system_dir(&self.config.systemd_dir, 0o755, 0o6022)?;
             let prev_unit =
                 self.read_managed_file_checked(&systemd_dir, PEER_TRANSCODE_WORKER_UNIT, true)?;
 
-            // Pre-validate API, runner, and worker paths drop-ins before writing any file.
+            // Pre-validate API, runner, worker paths drop-ins, and any pre-existing dispatcher
+            // tmpfiles.d rule before writing any file.
             let api_dropin_dir_path = self
                 .config
                 .systemd_dir
@@ -6336,6 +6527,15 @@ impl PeerTranscodeManager {
                 let _ = self.read_managed_file_checked(
                     &worker_dropin_dir,
                     WORKER_TRANSCODE_PATHS_DROPIN_NAME,
+                    true,
+                )?;
+            }
+            if let Some(tmpfiles_dir) =
+                self.open_existing_system_dir(&self.config.tmpfiles_dir, 0o6022)?
+            {
+                let _ = self.read_managed_file_checked(
+                    &tmpfiles_dir,
+                    TRANSCODE_TMPFILES_CONF_NAME,
                     true,
                 )?;
             }
@@ -6368,7 +6568,7 @@ impl PeerTranscodeManager {
                     }
                 };
 
-            let (_runner_dropin_dir, prev_runner_dropin, runner_dropin_changed) =
+            let (runner_dropin_dir, prev_runner_dropin, runner_dropin_changed) =
                 match self.ensure_runner_transcode_dropin_locked(&transcode_env_logical) {
                     Ok(res) => res,
                     Err(err) => {
@@ -6392,19 +6592,95 @@ impl PeerTranscodeManager {
                     }
                 };
 
-            let paths_dropin_changed =
-                self.sync_worker_transcode_paths_dropin_locked(&systemd_dir)?;
+            let DispatcherTmpfilesSync {
+                dir: tmpfiles_dir_opt,
+                previous: prev_tmpfiles,
+                changed: tmpfiles_changed,
+            } = match self.sync_dispatcher_tmpfiles_locked(false) {
+                Ok(res) => res,
+                Err(err) => {
+                    if runner_dropin_changed {
+                        let _ = self.restore_managed_file_after_failure(
+                            &runner_dropin_dir,
+                            RUNNER_TRANSCODE_DROPIN_NAME,
+                            prev_runner_dropin.as_deref(),
+                            0o644,
+                        );
+                    }
+                    if api_dropin_changed {
+                        let _ = self.restore_managed_file_after_failure(
+                            &api_dropin_dir,
+                            API_TRANSCODE_DROPIN_NAME,
+                            prev_api_dropin.as_deref(),
+                            0o644,
+                        );
+                    }
+                    if unit_changed {
+                        let _ = self.restore_managed_file_after_failure(
+                            &systemd_dir,
+                            PEER_TRANSCODE_WORKER_UNIT,
+                            prev_unit.as_deref(),
+                            0o644,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
 
-            (
+            let paths_dropin_changed =
+                match self.sync_worker_transcode_paths_dropin_locked(&systemd_dir) {
+                    Ok(changed) => changed,
+                    Err(err) => {
+                        if tmpfiles_changed {
+                            if let Some(ref tmpfiles_dir) = tmpfiles_dir_opt {
+                                let _ = self.restore_managed_file_after_failure(
+                                    tmpfiles_dir,
+                                    TRANSCODE_TMPFILES_CONF_NAME,
+                                    prev_tmpfiles.as_deref(),
+                                    0o644,
+                                );
+                            }
+                        }
+                        if runner_dropin_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &runner_dropin_dir,
+                                RUNNER_TRANSCODE_DROPIN_NAME,
+                                prev_runner_dropin.as_deref(),
+                                0o644,
+                            );
+                        }
+                        if api_dropin_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &api_dropin_dir,
+                                API_TRANSCODE_DROPIN_NAME,
+                                prev_api_dropin.as_deref(),
+                                0o644,
+                            );
+                        }
+                        if unit_changed {
+                            let _ = self.restore_managed_file_after_failure(
+                                &systemd_dir,
+                                PEER_TRANSCODE_WORKER_UNIT,
+                                prev_unit.as_deref(),
+                                0o644,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
+
+            WorkerUnitChanges {
                 prev_unit,
                 unit_changed,
                 prev_api_dropin,
                 api_dropin_changed,
                 prev_runner_dropin,
                 runner_dropin_changed,
+                prev_tmpfiles,
+                tmpfiles_changed,
                 paths_dropin_changed,
                 env_created,
-            )
+            }
         };
 
         let apply_res = async {
@@ -6422,7 +6698,7 @@ impl PeerTranscodeManager {
                     self.config.mount_command_timeout,
                 )
                 .await?;
-            if unit_changed && prev_unit.is_some() {
+            if state.unit_changed && state.prev_unit.is_some() {
                 let _ = self
                     .run_checked_with_timeout(
                         "systemctl",
@@ -6437,19 +6713,19 @@ impl PeerTranscodeManager {
 
         if let Err(apply_err) = apply_res {
             if let Ok((_mem_guard, _file_lock)) = self.acquire_transcode_write_locks(false).await {
-                if unit_changed {
+                if state.unit_changed {
                     if let Ok(Some(systemd_dir)) =
                         self.open_existing_system_dir(&self.config.systemd_dir, 0o6022)
                     {
                         let _ = self.restore_managed_file_after_failure(
                             &systemd_dir,
                             PEER_TRANSCODE_WORKER_UNIT,
-                            prev_unit.as_deref(),
+                            state.prev_unit.as_deref(),
                             0o644,
                         );
                     }
                 }
-                if api_dropin_changed {
+                if state.api_dropin_changed {
                     if let Ok(Some(dir)) = self.open_existing_system_dir(
                         &self
                             .config
@@ -6460,12 +6736,12 @@ impl PeerTranscodeManager {
                         let _ = self.restore_managed_file_after_failure(
                             &dir,
                             API_TRANSCODE_DROPIN_NAME,
-                            prev_api_dropin.as_deref(),
+                            state.prev_api_dropin.as_deref(),
                             0o644,
                         );
                     }
                 }
-                if runner_dropin_changed {
+                if state.runner_dropin_changed {
                     if let Ok(Some(dir)) = self.open_existing_system_dir(
                         &self
                             .config
@@ -6476,7 +6752,19 @@ impl PeerTranscodeManager {
                         let _ = self.restore_managed_file_after_failure(
                             &dir,
                             RUNNER_TRANSCODE_DROPIN_NAME,
-                            prev_runner_dropin.as_deref(),
+                            state.prev_runner_dropin.as_deref(),
+                            0o644,
+                        );
+                    }
+                }
+                if state.tmpfiles_changed {
+                    if let Ok(Some(dir)) =
+                        self.open_existing_system_dir(&self.config.tmpfiles_dir, 0o6022)
+                    {
+                        let _ = self.restore_managed_file_after_failure(
+                            &dir,
+                            TRANSCODE_TMPFILES_CONF_NAME,
+                            state.prev_tmpfiles.as_deref(),
                             0o644,
                         );
                     }
@@ -6494,11 +6782,33 @@ impl PeerTranscodeManager {
             )));
         }
 
-        let changed = unit_changed
-            || api_dropin_changed
-            || runner_dropin_changed
-            || paths_dropin_changed
-            || env_created;
+        let changed = state.unit_changed
+            || state.api_dropin_changed
+            || state.runner_dropin_changed
+            || state.tmpfiles_changed
+            || state.paths_dropin_changed
+            || state.env_created;
+        let mut paths = vec![
+            format!(
+                "{}/{PEER_TRANSCODE_WORKER_UNIT}",
+                self.logical_path(&self.config.systemd_dir)
+            ),
+            transcode_env_logical,
+            format!(
+                "{}/{API_SERVICE_UNIT}.d/{API_TRANSCODE_DROPIN_NAME}",
+                self.logical_path(&self.config.systemd_dir)
+            ),
+            format!(
+                "{}/{RUNNER_SERVICE_UNIT}.d/{RUNNER_TRANSCODE_DROPIN_NAME}",
+                self.logical_path(&self.config.systemd_dir)
+            ),
+        ];
+        if state.tmpfiles_changed {
+            paths.push(format!(
+                "{}/{TRANSCODE_TMPFILES_CONF_NAME}",
+                self.logical_path(&self.config.tmpfiles_dir)
+            ));
+        }
         Ok(TranscodeMutationReport {
             changed,
             detail: if changed {
@@ -6515,22 +6825,8 @@ impl PeerTranscodeManager {
                 API_SERVICE_UNIT.to_string(),
                 RUNNER_SERVICE_UNIT.to_string(),
             ],
-            paths: vec![
-                format!(
-                    "{}/{PEER_TRANSCODE_WORKER_UNIT}",
-                    self.logical_path(&self.config.systemd_dir)
-                ),
-                transcode_env_logical,
-                format!(
-                    "{}/{API_SERVICE_UNIT}.d/{API_TRANSCODE_DROPIN_NAME}",
-                    self.logical_path(&self.config.systemd_dir)
-                ),
-                format!(
-                    "{}/{RUNNER_SERVICE_UNIT}.d/{RUNNER_TRANSCODE_DROPIN_NAME}",
-                    self.logical_path(&self.config.systemd_dir)
-                ),
-            ],
-            api_restart_required: api_dropin_changed,
+            paths,
+            api_restart_required: state.api_dropin_changed,
         })
     }
 

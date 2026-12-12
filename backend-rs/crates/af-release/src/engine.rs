@@ -1358,7 +1358,7 @@ where
         };
 
         if !dry_run {
-            if let Err(err) = self.lifecycle.restart_systemd_units(cfg) {
+            if let Err(err) = self.lifecycle.restart_systemd_units_for_rollback(cfg) {
                 recovery.phase = ReleasePhase::Stage4Rollback;
                 recovery.last_error = Some(err.to_string());
                 let _ = recovery.save(&cfg.releases_dir);

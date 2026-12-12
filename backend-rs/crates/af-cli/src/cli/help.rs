@@ -105,8 +105,10 @@ USAGE:
   af release rollback [--channel <stable|nightly>] [--local | --via-runner] [--config <path>]
   af release cleanup [--keep-releases <n>] [--config <path>]
   af release migrate-systemd [--config <path>]
+  af release reconcile-transcode [--config <path>]
 
 Deploy and rollback use the runner by default. Local execution uses the Rust release engine.
+reconcile-transcode runs in-process peer-transcode unit/drop-in/tmpfiles/env reconciliation for the active release.
 "
         .to_string(),
         HelpTopic::Backup => "\
