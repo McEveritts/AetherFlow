@@ -1873,6 +1873,52 @@ os.execvp(inner[0], inner)
         self.assertIn("Rollback target release reconciler handoff failed", log_file.read_text())
         self.assertIn("systemctl restart aetherflow-api.service", self.commands.read_text())
 
+        # 7. On Stage 4 rollback (`_AF_IN_ROLLBACK=1`), signal kill, non-JSON crash, and cli/parse
+        # option errors fall back cleanly while real domain="release" errors still fail closed.
+        res_rb_sig = self._run_isolated_restart_systemd_units(
+            af_script=b"#!/bin/sh\nkill -KILL $$\n", in_rollback=True
+        )
+        self.assertEqual(res_rb_sig.returncode, 0, res_rb_sig.stdout + res_rb_sig.stderr)
+
+        res_rb_crash = self._run_isolated_restart_systemd_units(
+            af_script=b"#!/bin/sh\necho 'panic: crash' >&2\nexit 101\n", in_rollback=True
+        )
+        self.assertEqual(res_rb_crash.returncode, 0, res_rb_crash.stdout + res_rb_crash.stderr)
+
+        res_rb_opt = self._run_isolated_restart_systemd_units(
+            af_script=opt_err_af, in_rollback=True
+        )
+        self.assertEqual(res_rb_opt.returncode, 0, res_rb_opt.stdout + res_rb_opt.stderr)
+
+        res_rb_real = self._run_isolated_restart_systemd_units(
+            af_script=real_err_af, in_rollback=True
+        )
+        self.assertNotEqual(res_rb_real.returncode, 0, res_rb_real.stdout + res_rb_real.stderr)
+
+        # 8. Non-boolean string `"false"` must not evaluate truthy as a restart trigger.
+        str_bool_af = textwrap.dedent(
+            """\
+            #!/usr/bin/python3
+            import json
+            print(json.dumps({
+                "status": "ok",
+                "domain": "release",
+                "action": "reconcile-transcode",
+                "exit_code": 0,
+                "message": "ok",
+                "data": {
+                    "transcode_env_migrated": "false",
+                    "enabled_apps": ["jellyfin"],
+                    "changed_apps": [],
+                },
+            }))
+            """
+        ).encode("utf-8")
+        self.commands.write_text("")
+        res_str_bool = self._run_isolated_restart_systemd_units(af_script=str_bool_af)
+        self.assertEqual(res_str_bool.returncode, 0, res_str_bool.stdout + res_str_bool.stderr)
+        self.assertNotIn("jellyfin.service", self.commands.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

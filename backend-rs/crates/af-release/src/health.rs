@@ -951,6 +951,77 @@ pub fn reconcile_peer_transcode_state(
     Ok(report)
 }
 
+#[cfg(unix)]
+fn ensure_trusted_root_dir_chain_for_config(
+    config: &ReleaseConfig,
+    dir: &Path,
+    label: &str,
+) -> ReleaseResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    if let Some(ref root) = config.isolated_root {
+        if let Some(root_parent) = root.parent() {
+            if !crate::fs_security::is_trusted_root_path_dir(root_parent, true) {
+                return Err(ReleaseError::PathValidation {
+                    path: root_parent.to_path_buf(),
+                    reason: format!(
+                        "refusing untrusted ancestor directory above isolated root for {label} while running as root"
+                    ),
+                });
+            }
+        }
+        let rel = dir
+            .strip_prefix(root)
+            .map_err(|_| ReleaseError::PathValidation {
+                path: dir.to_path_buf(),
+                reason: format!("{label} escapes isolated release root '{}'", root.display()),
+            })?;
+        let mut accum = root.to_path_buf();
+        for comp in std::iter::once(None).chain(rel.components().map(Some)) {
+            if let Some(c) = comp {
+                if matches!(c, Component::ParentDir) {
+                    return Err(ReleaseError::PathValidation {
+                        path: dir.to_path_buf(),
+                        reason: format!("refusing parent traversal in {label}"),
+                    });
+                }
+                accum.push(c);
+            }
+            let meta = fs::symlink_metadata(&accum).map_err(|err| {
+                ReleaseError::io(
+                    format!("inspecting {label} directory {}", accum.display()),
+                    err,
+                )
+            })?;
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+                || meta.uid() != 0
+                || (meta.mode() & 0o022) != 0
+            {
+                return Err(ReleaseError::PathValidation {
+                    path: accum,
+                    reason: format!(
+                        "refusing untrusted {label} directory ownership/mode (uid={}, mode={:04o}) while running as root",
+                        meta.uid(),
+                        meta.mode() & 0o7777
+                    ),
+                });
+            }
+        }
+        Ok(())
+    } else if crate::fs_security::is_trusted_root_path_dir(dir, false) {
+        Ok(())
+    } else {
+        Err(ReleaseError::PathValidation {
+            path: dir.to_path_buf(),
+            reason: format!(
+                "refusing untrusted ancestor directory chain for {label} while running as root"
+            ),
+        })
+    }
+}
+
 /// Locates and validates the target release's `af` CLI binary under `config.current_link`
 /// (`<active_release>/bin/af` preferred, falling back to `<active_release>/af`).
 ///
@@ -1000,6 +1071,13 @@ pub fn resolve_active_release_af_binary(config: &ReleaseConfig) -> ReleaseResult
     #[cfg(unix)]
     if running_as_root {
         use std::os::unix::fs::MetadataExt;
+        if let Some(link_parent) = config.current_link.parent() {
+            ensure_trusted_root_dir_chain_for_config(
+                config,
+                link_parent,
+                "current release link parent",
+            )?;
+        }
         let link_meta = fs::symlink_metadata(&config.current_link).map_err(|err| {
             ReleaseError::io(
                 format!(
@@ -1082,37 +1160,11 @@ pub fn resolve_active_release_af_binary(config: &ReleaseConfig) -> ReleaseResult
             use std::os::unix::fs::MetadataExt;
             if running_as_root {
                 if let Some(parent_dir) = candidate.parent() {
-                    if config.isolated_root.is_none()
-                        && !crate::fs_security::is_trusted_root_path_dir(parent_dir, false)
-                    {
-                        return Err(ReleaseError::PathValidation {
-                            path: parent_dir.to_path_buf(),
-                            reason: "refusing untrusted ancestor directory chain for target release CLI binary while running as root".to_string(),
-                        });
-                    }
-                    let parent_meta = fs::symlink_metadata(parent_dir).map_err(|err| {
-                        ReleaseError::io(
-                            format!(
-                                "inspecting target release CLI parent directory {}",
-                                parent_dir.display()
-                            ),
-                            err,
-                        )
-                    })?;
-                    if parent_meta.file_type().is_symlink()
-                        || !parent_meta.file_type().is_dir()
-                        || parent_meta.uid() != 0
-                        || (parent_meta.mode() & 0o022) != 0
-                    {
-                        return Err(ReleaseError::PathValidation {
-                            path: parent_dir.to_path_buf(),
-                            reason: format!(
-                                "refusing untrusted target release CLI parent directory (uid={}, mode={:04o}) while running as root",
-                                parent_meta.uid(),
-                                parent_meta.mode() & 0o7777
-                            ),
-                        });
-                    }
+                    ensure_trusted_root_dir_chain_for_config(
+                        config,
+                        parent_dir,
+                        "target release CLI binary parent",
+                    )?;
                 }
                 if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
                     return Err(ReleaseError::PathValidation {
@@ -1183,7 +1235,6 @@ fn build_target_reconcile_command(
         "LC_ALL",
         "TZ",
         "AETHERFLOW_ALLOW_ISOLATED_SYSTEMD_LIFECYCLE",
-        "AETHERFLOW_SKIP_ENV_FILES",
     ] {
         if let Some(val) = std::env::var_os(key) {
             if !val.is_empty() {
@@ -1191,6 +1242,9 @@ fn build_target_reconcile_command(
             }
         }
     }
+    // Keep `/etc/aetherflow/aetherflow.env` secrets out of the reconciler child;
+    // all validated path configuration is forwarded explicitly via env below.
+    cmd.env("AETHERFLOW_SKIP_ENV_FILES", "1");
 
     cmd.env("RELEASES_DIR", &config.releases_dir);
     cmd.env("CURRENT_LINK", &config.current_link);
@@ -1367,6 +1421,19 @@ fn is_unsupported_reconcile_subcommand(status: std::process::ExitStatus, stderr:
     matches_legacy_unsupported_subcommand_text(&lower)
 }
 
+fn is_structured_release_reconcile_error(stderr: &[u8]) -> bool {
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(stderr_text.trim()) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.get("status").and_then(serde_json::Value::as_str) == Some("error")
+        && obj.get("domain").and_then(serde_json::Value::as_str) == Some("release")
+        && obj.get("action").and_then(serde_json::Value::as_str) == Some("reconcile-transcode")
+}
+
 fn extract_child_error_detail(stdout: &[u8], stderr: &[u8]) -> String {
     let stderr_str = String::from_utf8_lossy(stderr).trim().to_string();
     if !stderr_str.is_empty() {
@@ -1527,6 +1594,19 @@ fn reconcile_peer_transcode_state_for_active_release_inner(
                 return reconcile_peer_transcode_state(config);
             }
             let detail = extract_child_error_detail(&out.stdout, &out.stderr);
+            if fallback_on_transport_error && !is_structured_release_reconcile_error(&out.stderr) {
+                crate::engine::append_jsonl_log(
+                    &config.log_file,
+                    "ERROR",
+                    &format!(
+                        "Rollback target release reconciler {} exited abnormally ({}: {}); falling back to in-process peer transcode reconciliation.",
+                        af_bin.display(),
+                        out.status,
+                        detail
+                    ),
+                );
+                return reconcile_peer_transcode_state(config);
+            }
             Err(ReleaseError::Systemd {
                 action: action_desc,
                 reason: format!("exit {}: {}", out.status, detail),

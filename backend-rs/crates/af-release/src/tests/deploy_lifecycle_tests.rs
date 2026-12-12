@@ -2252,7 +2252,8 @@ fn stage4_rollback_falls_back_on_timeout_or_untrusted_binary_without_executing_s
         "untrusted symlinked binary must never execute even during rollback fallback"
     );
 
-    // 3. Real reconciliation error (`domain == "release"`) still propagates on rollback.
+    // 3. Real reconciliation error (`domain == "release"`, `action == "reconcile-transcode"`)
+    // still propagates on rollback.
     fs::remove_file(&target_af).unwrap();
     fs::write(
         &target_af,
@@ -2268,7 +2269,39 @@ fn stage4_rollback_falls_back_on_timeout_or_untrusted_binary_without_executing_s
         .to_string()
         .contains("real rollback reconcile error"));
 
+    // 4. Signal-killed target binary (`SIGKILL`), non-JSON crash (`exit 101`), and `cli/parse`
+    // option-mismatch errors all log ERROR and fall back to in-process reconciliation on rollback
+    // instead of aborting Stage 4 before restarting services.
+    fs::write(&target_af, "#!/bin/sh\nkill -KILL $$\n").unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let rep_sig = crate::health::reconcile_peer_transcode_state_for_rollback(&cfg)
+        .expect("signal-killed rollback target must fall back cleanly");
+    assert!(!rep_sig.any_changes());
+
+    fs::write(
+        &target_af,
+        "#!/bin/sh\necho 'thread main panicked' >&2\nexit 101\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let rep_panic = crate::health::reconcile_peer_transcode_state_for_rollback(&cfg)
+        .expect("panicking rollback target must fall back cleanly");
+    assert!(!rep_panic.any_changes());
+
+    fs::write(
+        &target_af,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"status\":\"error\",\"domain\":\"cli\",\"action\":\"parse\",\"exit_code\":2,\"message\":\"unknown option for \\x27af release reconcile-transcode\\x27: --future-flag\"}' >&2\n\
+         exit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+    let rep_opt = crate::health::reconcile_peer_transcode_state_for_rollback(&cfg)
+        .expect("unknown-option rollback target must fall back cleanly");
+    assert!(!rep_opt.any_changes());
+
     let log_text = fs::read_to_string(&cfg.log_file).unwrap();
     assert!(log_text.contains("Rollback target release reconciler"));
     assert!(log_text.contains("Rollback target release CLI validation failed"));
+    assert!(log_text.contains("exited abnormally"));
 }
