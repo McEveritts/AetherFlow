@@ -94,6 +94,121 @@ fn established_websocket_privileges_are_revoked_and_never_promoted() {
     );
 }
 
+/// Mirrors what `POST /api/v1/auth/refresh` commits: the old JTI leaves `active_sessions`,
+/// is revoked, and its successor is recorded. No rotation grace entry is created, which is
+/// the state every socket reaches 10 s after the refresh.
+fn rotate_session(connection: &rusqlite::Connection, user_id: i64, old_jti: &str, new_jti: &str) {
+    connection
+        .execute(
+            "DELETE FROM active_sessions WHERE jti = ?1",
+            rusqlite::params![old_jti],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO revoked_tokens VALUES (?1, datetime('now', '+1 hour'))",
+            rusqlite::params![old_jti],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO active_sessions VALUES (?1, ?2, datetime('now', '+1 hour'))",
+            rusqlite::params![new_jti, user_id],
+        )
+        .unwrap();
+    crate::auth::insert_session_successor(
+        old_jti.to_string(),
+        new_jti.to_string(),
+        std::time::Instant::now() + std::time::Duration::from_secs(3600),
+    );
+}
+
+#[test]
+fn open_websocket_follows_session_refresh_until_logout() {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL DEFAULT 'admin', role TEXT NOT NULL, sessions_revoked_after INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE active_sessions (jti TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at TEXT NOT NULL);
+             CREATE TABLE revoked_tokens (jti TEXT PRIMARY KEY, expires_at TEXT NOT NULL);
+             INSERT INTO users VALUES (1, 'admin', 'admin', 0), (2, 'member', 'user', 0);
+             INSERT INTO active_sessions VALUES ('ws-rotate-1', 1, datetime('now', '+1 hour'));",
+        )
+        .unwrap();
+    let ticket = issue_ws_ticket_for_session(1, "ws-rotate-1", "127.0.0.1");
+    let mut entry = consume_live_ws_ticket(&connection, &ticket).unwrap();
+
+    // Each refresh keeps the open socket authorized and rebinds it to the live session.
+    rotate_session(&connection, 1, "ws-rotate-1", "ws-rotate-2");
+    assert_eq!(
+        super::refresh_ws_authorization(&connection, &mut entry),
+        Some(true)
+    );
+    assert_eq!(entry.session_jti, "ws-rotate-2");
+    rotate_session(&connection, 1, "ws-rotate-2", "ws-rotate-3");
+    assert_eq!(
+        super::refresh_ws_authorization(&connection, &mut entry),
+        Some(true)
+    );
+    assert_eq!(entry.session_jti, "ws-rotate-3");
+
+    // Credential revocation still closes it.
+    connection
+        .execute(
+            "UPDATE users SET sessions_revoked_after = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        super::refresh_ws_authorization(&connection, &mut entry),
+        None
+    );
+    connection
+        .execute(
+            "UPDATE users SET sessions_revoked_after = 0 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        super::refresh_ws_authorization(&connection, &mut entry),
+        Some(true)
+    );
+
+    // Logging out the refreshed session closes the socket.
+    connection
+        .execute("DELETE FROM active_sessions WHERE jti = 'ws-rotate-3'", [])
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO revoked_tokens VALUES ('ws-rotate-3', datetime('now', '+1 hour'))",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        super::refresh_ws_authorization(&connection, &mut entry),
+        None
+    );
+
+    // A recorded successor that belongs to another account never authorizes the socket.
+    connection
+        .execute_batch(
+            "INSERT INTO active_sessions VALUES ('ws-rotate-other', 1, datetime('now', '+1 hour'));",
+        )
+        .unwrap();
+    let ticket = issue_ws_ticket_for_session(1, "ws-rotate-other", "127.0.0.1");
+    let mut other = consume_live_ws_ticket(&connection, &ticket).unwrap();
+    rotate_session(&connection, 2, "ws-rotate-other", "ws-rotate-member");
+    assert_eq!(
+        super::refresh_ws_authorization(&connection, &mut other),
+        None
+    );
+
+    // Drop this test's hops from the process-wide rotation map.
+    for old_jti in ["ws-rotate-1", "ws-rotate-2", "ws-rotate-other"] {
+        crate::auth::evict_rotation_grace_for_family("", old_jti);
+    }
+}
+
 #[test]
 fn issued_websocket_tickets_are_single_use_and_reject_deleted_users() {
     let connection = rusqlite::Connection::open_in_memory().unwrap();
