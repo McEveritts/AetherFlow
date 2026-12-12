@@ -741,12 +741,7 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
         }
 
         // 3. Enforce HTTPS fail-closed on remote downloads
-        if !url.starts_with("https://") {
-            return Err(PackageExecutorError::SecurityViolation(format!(
-                "refusing non-HTTPS artifact download URL: {}",
-                url
-            )));
-        }
+        let validated_url = validate_https_artifact_url(url)?;
 
         // 4. Perform HTTPS download via reqwest with chunked cancellation checks
         let client = reqwest::Client::builder()
@@ -763,10 +758,10 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
             _ = wait_for_cancellation(cancel) => {
                 return Err(PackageExecutorError::Cancelled(pkg_id.to_string()));
             }
-            res = client.get(url).send() => {
+            res = client.get(validated_url.clone()).send() => {
                 res.map_err(|e| PackageExecutorError::StepFailed {
                     step: "download_artifact".to_string(),
-                    reason: format!("failed to download {}: {}", url, e),
+                    reason: format!("failed to download {}: {}", validated_url, e),
                 })?
             }
         };
@@ -775,7 +770,7 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
             return Err(PackageExecutorError::ArtifactVerification(format!(
                 "HTTP {} when downloading {}",
                 resp.status(),
-                url
+                validated_url
             )));
         }
 
@@ -805,5 +800,98 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
         f.sync_all()?;
 
         Ok((tmp_dest, None))
+    }
+}
+
+fn validate_https_artifact_url(url: &str) -> Result<reqwest::Url, PackageExecutorError> {
+    if !url.starts_with("https://") || url.starts_with("https:///") {
+        return Err(PackageExecutorError::SecurityViolation(format!(
+            "refusing non-HTTPS artifact download URL: {}",
+            url
+        )));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
+        PackageExecutorError::SecurityViolation(format!(
+            "refusing non-HTTPS artifact download URL: {}",
+            url
+        ))
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(PackageExecutorError::SecurityViolation(format!(
+            "refusing non-HTTPS artifact download URL: {}",
+            url
+        )));
+    }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err(PackageExecutorError::SecurityViolation(format!(
+            "refusing non-HTTPS artifact download URL: {}",
+            url
+        )));
+    };
+    let mut validated = reqwest::Url::parse("https://invalid.local").map_err(|_| {
+        PackageExecutorError::SecurityViolation(format!(
+            "refusing non-HTTPS artifact download URL: {}",
+            url
+        ))
+    })?;
+    validated.set_host(Some(host)).map_err(|_| {
+        PackageExecutorError::SecurityViolation(format!(
+            "refusing non-HTTPS artifact download URL: {}",
+            url
+        ))
+    })?;
+    validated.set_port(parsed.port()).map_err(|_| {
+        PackageExecutorError::SecurityViolation(format!(
+            "refusing non-HTTPS artifact download URL: {}",
+            url
+        ))
+    })?;
+    validated.set_path(parsed.path());
+    validated.set_query(parsed.query());
+    Ok(validated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_https_artifact_url;
+    use crate::package_executor::PackageExecutorError;
+
+    #[test]
+    fn validate_https_artifact_url_accepts_valid_https_urls() {
+        let parsed = validate_https_artifact_url(
+            "https://github.com/Threadfin/Threadfin/releases/download/1.2.37/Threadfin_linux_amd64?sig=abc",
+        )
+        .expect("valid HTTPS URL must succeed");
+        assert_eq!(parsed.scheme(), "https");
+        assert_eq!(parsed.host_str(), Some("github.com"));
+        assert_eq!(
+            parsed.path(),
+            "/Threadfin/Threadfin/releases/download/1.2.37/Threadfin_linux_amd64"
+        );
+        assert_eq!(parsed.query(), Some("sig=abc"));
+
+        let ipv6 = validate_https_artifact_url("https://[::1]:8443/artifact.tar.gz")
+            .expect("valid IPv6 HTTPS URL with port must succeed");
+        assert_eq!(ipv6.scheme(), "https");
+        assert_eq!(ipv6.host_str(), Some("[::1]"));
+        assert_eq!(ipv6.port(), Some(8443));
+        assert_eq!(ipv6.path(), "/artifact.tar.gz");
+    }
+
+    #[test]
+    fn validate_https_artifact_url_rejects_non_https_and_malformed_urls() {
+        for bad in [
+            "http://github.com/Threadfin/Threadfin/releases/download/1.2.37/Threadfin_linux_amd64",
+            "ftp://example.com/file.tar.gz",
+            "https://",
+            "https:///missing-host",
+            "not-a-url",
+        ] {
+            let err = validate_https_artifact_url(bad).unwrap_err();
+            assert!(
+                matches!(err, PackageExecutorError::SecurityViolation(_)),
+                "expected SecurityViolation for {bad:?}, got {err:?}"
+            );
+        }
     }
 }
