@@ -27,6 +27,8 @@ pub use mfa::{
 pub use middleware::{admin_only_middleware, auth_middleware, csrf_middleware, issue_csrf_token};
 pub(crate) use middleware::{is_production_or_release_env, require_admin};
 
+#[cfg(test)]
+pub(crate) use revocation::insert_session_successor;
 #[allow(unused_imports)]
 pub(crate) use revocation::{
     evict_rotation_grace_for_family, evict_rotation_grace_for_user,

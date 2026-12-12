@@ -476,22 +476,28 @@ fn ApprovalInbox() -> impl IntoView {
         page.set(0);
     });
     let can_read_services = Signal::derive(move || context.can_read_area(PeerArea::Services));
-    let resource = use_api_when(
-        can_read_services,
-        Signal::derive(move || {
-            let filter = filter.get();
-            let api_status = match filter.as_str() {
-                "approved" => "approved_history",
-                "pending" => "pending",
-                "rejected" => "rejected",
-                _ => "all",
-            };
-            format!(
-                "/api/v1/admin/actions/pending?status={api_status}&limit={PAGE_SIZE}&offset={}",
-                page.get() * PAGE_SIZE
-            )
-        }),
-    );
+    let path = Signal::derive(move || {
+        let filter = filter.get();
+        let api_status = match filter.as_str() {
+            "approved" => "approved_history",
+            "pending" => "pending",
+            "rejected" => "rejected",
+            _ => "all",
+        };
+        format!(
+            "/api/v1/admin/actions/pending?status={api_status}&limit={PAGE_SIZE}&offset={}",
+            page.get() * PAGE_SIZE
+        )
+    });
+    let resource = use_api_when(can_read_services, path);
+    // The request path whose response `resource.data` holds. A poll of the same view keeps
+    // its loaded empty state on screen; a filter or page switch waits for its own data.
+    let loaded_path = RwSignal::new(None::<String>);
+    Effect::new(move |_| {
+        if !resource.loading.get() {
+            loaded_path.set(Some(path.get_untracked()));
+        }
+    });
     let pending = use_api_typed_when::<PendingCount>(
         can_read_services,
         Signal::derive(|| "/api/v1/admin/actions/pending?status=pending&limit=1".to_string()),
@@ -956,8 +962,10 @@ fn ApprovalInbox() -> impl IntoView {
                             </div>
                         </Show>
                         <Show when=move || {
-                            !resource.loading.get() && resource.error.with(Option::is_none)
-                                && rows.with(Vec::is_empty)
+                            resource.error.with(Option::is_none) && rows.with(Vec::is_empty)
+                                && loaded_path.with(|loaded| {
+                                    path.with(|current| loaded.as_deref() == Some(current.as_str()))
+                                })
                         }>
                             <EmptyState
                                 icon=IconName::ShieldCheck

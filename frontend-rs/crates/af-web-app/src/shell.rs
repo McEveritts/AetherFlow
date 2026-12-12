@@ -94,6 +94,33 @@ impl ShellRefreshState {
     }
 }
 
+/// Decides which telemetry `Connected` must refetch history. Views fetch history when they
+/// mount, so a page's first connection has no gap to refill. A connection that follows an
+/// earlier one, or a reconnecting, polling-fallback or offline period, does.
+#[derive(Clone, Copy, Default)]
+struct HistoryGapTracker {
+    last: Option<ConnectionState>,
+    gap: bool,
+}
+
+impl HistoryGapTracker {
+    fn needs_history(&mut self, state: ConnectionState) -> bool {
+        if self.last.replace(state) == Some(state) {
+            return false;
+        }
+        match state {
+            ConnectionState::Connecting => false,
+            ConnectionState::Connected => std::mem::replace(&mut self.gap, true),
+            ConnectionState::Reconnecting
+            | ConnectionState::Fallback
+            | ConnectionState::Offline => {
+                self.gap = true;
+                false
+            }
+        }
+    }
+}
+
 fn abort_shell_refresh(revisions: ShellRefreshState) {
     let _ = revisions.in_flight.try_update_value(|active| {
         if let Some((_, abort)) = active.take() {
@@ -258,6 +285,7 @@ fn AuthenticatedShell() -> impl IntoView {
         abort_shell_refresh(revisions);
         connection.set_value(None);
         refresh_shell(context, revisions);
+        let history_gap = std::cell::Cell::new(HistoryGapTracker::default());
         connection.set_value(Some(BrowserConnection::start_with_services_gate(
             move || context.can_read_area_untracked(PeerArea::Services),
             move |event| {
@@ -270,7 +298,10 @@ fn AuthenticatedShell() -> impl IntoView {
                 match event {
                     TransportEvent::State(state) => {
                         context.connection.set(state);
-                        if state == ConnectionState::Connected {
+                        let mut tracker = history_gap.get();
+                        let refetch = tracker.needs_history(state);
+                        history_gap.set(tracker);
+                        if refetch {
                             context.history_revision.update(|v| *v += 1);
                         }
                     }
@@ -1600,6 +1631,46 @@ pub fn ToastContainer() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_connection_after_a_gap_refetches_telemetry_history() {
+        use ConnectionState::*;
+        let refetches = |states: &[ConnectionState]| -> Vec<bool> {
+            let mut tracker = HistoryGapTracker::default();
+            states
+                .iter()
+                .map(|&state| tracker.needs_history(state))
+                .collect()
+        };
+        // Mounted views already fetched history, so the first connection refills nothing,
+        // and a repeated state is not a new connection.
+        assert_eq!(
+            refetches(&[Connecting, Connected, Connected]),
+            [false, false, false]
+        );
+        // Every later connection follows a gap in the live samples.
+        assert_eq!(
+            refetches(&[
+                Connecting,
+                Connected,
+                Reconnecting,
+                Connecting,
+                Connected,
+                Fallback,
+                Connected,
+                Offline,
+                Connected,
+            ]),
+            [false, false, false, false, true, false, true, false, true]
+        );
+        // A first attempt that fails leaves a gap since the views loaded history.
+        assert_eq!(
+            refetches(&[Connecting, Reconnecting, Fallback, Connected]),
+            [false, false, false, true]
+        );
+        // With the socket disabled, polling never connects and never refetches.
+        assert_eq!(refetches(&[Fallback, Fallback]), [false, false]);
+    }
 
     #[test]
     fn aborted_refresh_cannot_clear_replacement() {
