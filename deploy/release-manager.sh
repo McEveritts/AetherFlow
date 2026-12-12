@@ -33,6 +33,7 @@ CLI_CONF_OVERRIDE="${AETHERFLOW_RELEASE_CONF:-}"
 SELF_UPDATE_STATUS_FILE="${AETHERFLOW_SELF_UPDATE_STATUS_FILE:-}"
 SELF_UPDATE_JOB_UNIT="${AETHERFLOW_SELF_UPDATE_JOB_UNIT:-}"
 LAST_LOG_ERROR=""
+_AF_IN_ROLLBACK=0
 
 _prev_arg=""
 for _arg in "$@"; do
@@ -4764,10 +4765,10 @@ import errno, json, os, pathlib, selectors, signal, stat, subprocess, sys, time
     cli_bin_dir,
 ) = sys.argv[1:16]
 
-EXIT_RECONCILE_ERROR = 1
 EXIT_FALLBACK_UNSUPPORTED = 42
 EXIT_FALLBACK_MISSING = 43
 EXIT_TRANSPORT_ERROR = 44
+EXIT_RECONCILE_ERROR = 45
 MAX_OUTPUT_BYTES = 256 * 1024
 HANDOFF_TIMEOUT_SECS = 30.0
 
@@ -4779,8 +4780,24 @@ def fail_reconcile(msg):
     sys.stdout.write(msg + "\n")
     sys.exit(EXIT_RECONCILE_ERROR)
 
+def validate_abs_no_traversal(raw, label, allow_empty=False):
+    if not raw:
+        if allow_empty:
+            return ""
+        fail_transport(f"Refusing empty {label}")
+    if "\x00" in raw:
+        fail_transport(f"Refusing NUL byte in {label}")
+    if not raw.startswith("/"):
+        fail_transport(f"Refusing relative {label}: {raw}")
+    if ".." in pathlib.PurePosixPath(raw).parts:
+        fail_transport(f"Refusing parent traversal in {label}: {raw}")
+    return os.path.normpath(raw)
+
 def ensure_no_symlink_ancestors(path_obj):
-    parts = pathlib.PurePosixPath(os.path.abspath(str(path_obj))).parts
+    raw = str(path_obj)
+    if ".." in pathlib.PurePosixPath(raw).parts:
+        fail_transport(f"Refusing parent traversal while locating release CLI binary: {raw}")
+    parts = pathlib.PurePosixPath(os.path.normpath(raw)).parts
     cur = pathlib.Path("/")
     for part in parts[1:-1]:
         cur = cur / part
@@ -4970,31 +4987,36 @@ def run_bounded(argv, env, timeout_secs, max_bytes):
     return proc.returncode, bytes(out_buf), bytes(err_buf)
 
 def main():
-    cur_path = pathlib.Path(current_link)
+    norm_current = validate_abs_no_traversal(current_link, "current release link")
+    norm_releases = validate_abs_no_traversal(releases_dir, "releases directory")
+    norm_isolated = validate_abs_no_traversal(isolated_root, "isolated release root", allow_empty=True)
+    norm_conf = validate_abs_no_traversal(conf_file, "release config path", allow_empty=True)
+
+    cur_path = pathlib.Path(norm_current)
+    releases_path = pathlib.Path(norm_releases)
     ensure_no_symlink_ancestors(cur_path)
     try:
         cur_st = os.lstat(cur_path)
     except FileNotFoundError:
         sys.exit(EXIT_FALLBACK_MISSING)
     except OSError as exc:
-        fail_transport(f"Cannot inspect current release link {current_link}: {exc}")
+        fail_transport(f"Cannot inspect current release link {norm_current}: {exc}")
 
     if not stat.S_ISLNK(cur_st.st_mode):
-        fail_transport(f"Refusing non-symlink current release link: {current_link}")
+        fail_transport(f"Refusing non-symlink current release link: {norm_current}")
 
     try:
         raw_target = os.readlink(cur_path)
     except OSError as exc:
-        fail_transport(f"Cannot read current release symlink {current_link}: {exc}")
-    if ".." in pathlib.PurePosixPath(raw_target).parts:
-        fail_transport(f"Refusing traversal in current release symlink: {current_link}")
-    target_dir = pathlib.Path(raw_target) if os.path.isabs(raw_target) else (cur_path.parent / raw_target)
-    if releases_dir:
-        expected_parent = os.path.normpath(os.path.abspath(releases_dir))
-        if os.path.normpath(os.path.abspath(str(target_dir.parent))) != expected_parent:
-            fail_transport(f"Refusing active release outside releases directory: {target_dir}")
+        fail_transport(f"Cannot read current release symlink {norm_current}: {exc}")
+    if not raw_target or "\x00" in raw_target or ".." in pathlib.PurePosixPath(raw_target).parts:
+        fail_transport(f"Refusing traversal in current release symlink: {norm_current}")
+    raw_joined = raw_target if raw_target.startswith("/") else os.path.join(str(cur_path.parent), raw_target)
+    target_dir = pathlib.Path(os.path.normpath(raw_joined))
+    if os.path.normpath(str(target_dir.parent)) != norm_releases:
+        fail_transport(f"Refusing active release outside releases directory: {target_dir}")
 
-    if isolated_root and not path_within_root(str(target_dir), isolated_root):
+    if norm_isolated and not path_within_root(str(target_dir), norm_isolated):
         fail_transport(f"Active release directory escapes isolated root: {target_dir}")
 
     ensure_no_symlink_ancestors(target_dir)
@@ -5009,23 +5031,22 @@ def main():
 
     is_root = os.geteuid() == 0
     if is_root:
-        ensure_trusted_root_dir_chain(cur_path.parent, isolated_root, "current release link parent")
+        ensure_trusted_root_dir_chain(cur_path.parent, norm_isolated, "current release link parent")
         if cur_st.st_uid != 0:
-            fail_transport(f"Refusing untrusted current release symlink ownership while running as root: {current_link}")
-        if releases_dir:
-            try:
-                rdir_st = os.lstat(releases_dir)
-            except OSError as exc:
-                fail_transport(f"Cannot inspect releases directory {releases_dir}: {exc}")
-            if stat.S_ISLNK(rdir_st.st_mode) or not stat.S_ISDIR(rdir_st.st_mode) or rdir_st.st_uid != 0 or (rdir_st.st_mode & 0o022) != 0:
-                fail_transport(f"Refusing untrusted releases directory ownership/mode while running as root: {releases_dir}")
+            fail_transport(f"Refusing untrusted current release symlink ownership while running as root: {norm_current}")
+        try:
+            rdir_st = os.lstat(releases_path)
+        except OSError as exc:
+            fail_transport(f"Cannot inspect releases directory {norm_releases}: {exc}")
+        if stat.S_ISLNK(rdir_st.st_mode) or not stat.S_ISDIR(rdir_st.st_mode) or rdir_st.st_uid != 0 or (rdir_st.st_mode & 0o022) != 0:
+            fail_transport(f"Refusing untrusted releases directory ownership/mode while running as root: {norm_releases}")
         if rel_st.st_uid != 0 or (rel_st.st_mode & 0o022) != 0:
             fail_transport(f"Refusing untrusted active release directory ownership/mode: {target_dir}")
 
     af_bin = None
     warnings = []
     for rel_candidate in ("bin/af", "af"):
-        cand = target_dir / rel_candidate
+        cand = pathlib.Path(os.path.normpath(str(target_dir / rel_candidate)))
         ensure_no_symlink_ancestors(cand)
         try:
             cand_st = os.lstat(cand)
@@ -5036,7 +5057,7 @@ def main():
         if stat.S_ISLNK(cand_st.st_mode) or not stat.S_ISREG(cand_st.st_mode):
             fail_transport(f"Refusing symlinked or non-regular target release CLI binary: {cand}")
         if is_root:
-            ensure_trusted_root_dir_chain(cand.parent, isolated_root, "target release CLI binary parent")
+            ensure_trusted_root_dir_chain(cand.parent, norm_isolated, "target release CLI binary parent")
             if cand_st.st_uid != 0 or (cand_st.st_mode & 0o022) != 0:
                 fail_transport(f"Refusing untrusted target release CLI binary ownership/mode: {cand}")
         if (cand_st.st_mode & 0o111) == 0:
@@ -5051,14 +5072,14 @@ def main():
         sys.exit(EXIT_FALLBACK_MISSING)
 
     argv = [af_bin, "--json"]
-    if isolated_root:
-        argv.extend(["--root", isolated_root])
+    if norm_isolated:
+        argv.extend(["--root", norm_isolated])
     argv.extend(["release", "reconcile-transcode"])
-    if conf_file and (not isolated_root or path_within_root(conf_file, isolated_root)):
+    if norm_conf and (not norm_isolated or path_within_root(norm_conf, norm_isolated)):
         try:
-            cst = os.lstat(conf_file)
+            cst = os.lstat(norm_conf)
             if not stat.S_ISLNK(cst.st_mode) and stat.S_ISREG(cst.st_mode):
-                argv.extend(["--config", conf_file])
+                argv.extend(["--config", norm_conf])
         except OSError:
             pass
 
@@ -5080,8 +5101,8 @@ def main():
         if val:
             child_env[passthrough] = val
     for env_k, env_v in (
-        ("RELEASES_DIR", releases_dir),
-        ("CURRENT_LINK", current_link),
+        ("RELEASES_DIR", norm_releases),
+        ("CURRENT_LINK", norm_current),
         ("REPO_DIR", repo_dir),
         ("LEGACY_OPT_ROOT", legacy_opt_root),
         ("DRY_RUN_ROOT", dry_run_root),
@@ -5093,7 +5114,7 @@ def main():
         ("SYSTEMD_UNITS_SRC", systemd_units_src),
         ("SYSTEMD_UNITS_DST", systemd_units_dst),
         ("CLI_BIN_DIR", cli_bin_dir),
-        ("AETHERFLOW_RELEASE_ROOT", isolated_root),
+        ("AETHERFLOW_RELEASE_ROOT", norm_isolated),
     ):
         if env_v:
             child_env[env_k] = env_v
@@ -5174,7 +5195,16 @@ def main():
         and err_env.get("domain") == "release"
         and err_env.get("action") == "reconcile-transcode"
     )
-    detail_msg = f"Target release reconciler {af_bin} failed (exit {rc}): {err_text or 'no output'}"
+    out_text = out_bytes.decode("utf-8", errors="replace").strip()
+    if isinstance(err_env, dict) and isinstance(err_env.get("message"), str) and err_env["message"].strip():
+        diag = err_env["message"].strip()
+    elif err_text:
+        diag = err_text
+    elif out_text:
+        diag = out_text
+    else:
+        diag = "no diagnostic output"
+    detail_msg = f"Target release reconciler {af_bin} failed (exit {rc}): {diag}"
     if is_release_reconcile_err:
         fail_reconcile(detail_msg)
     fail_transport(detail_msg)
@@ -5210,8 +5240,8 @@ PY
             done <<< "${_handoff_out}"
             log_info "Target release CLI binary not found under ${CURRENT_LINK}; running bash peer transcode reconciliation."
             reconcile_peer_transcode_state "${shim_path}" || return 1
-        elif [[ "${_handoff_rc}" -eq 44 && "${_AF_IN_ROLLBACK:-0}" == "1" ]]; then
-            log_error "Rollback target release reconciler handoff failed (${_handoff_out}); skipping untrusted/failed binary and falling back to bash peer transcode reconciliation."
+        elif [[ "${_handoff_rc}" -ne 45 && "${_AF_IN_ROLLBACK:-0}" == "1" ]]; then
+            log_error "Rollback target release reconciler handoff failed (${_handoff_out:-exit ${_handoff_rc}}); skipping untrusted/failed binary and falling back to bash peer transcode reconciliation."
             reconcile_peer_transcode_state "${shim_path}" || return 1
         else
             log_error "Stage 3 target release reconciler handoff failed: ${_handoff_out:-exit ${_handoff_rc}}"
@@ -5629,7 +5659,7 @@ migrate_systemd() {
         pm2 unstartup >> "${LOG_FILE}" 2>&1 || true
         sleep 2
     fi
-    if ! health_probe; then
+    if ! _AF_IN_ROLLBACK=0 health_probe; then
         log_fatal "Health probe failed after systemd migration."
     fi
     log_info "MIGRATION COMPLETE: AetherFlow is running under hardened systemd units."
@@ -6479,7 +6509,7 @@ case "${COMMAND}" in
             RECOVERY_PREVIOUS_RELEASE="$(cat "${RELEASES_DIR}/.previous_release")"
         fi
         save_recovery_state "stage3_health_probe"
-        if ! health_probe; then
+        if ! _AF_IN_ROLLBACK=0 health_probe; then
             RECOVERY_FROM_UNFINISHED_POST_SWAP=true
             save_recovery_state "stage4_rollback" "${LAST_LOG_ERROR:-Health probe failed}"
             rollback "${RELEASE_DIR}"

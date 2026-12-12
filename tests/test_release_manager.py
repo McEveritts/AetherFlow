@@ -1545,7 +1545,8 @@ os.execvp(inner[0], inner)
         self.assertFalse((outside_usr_bin / "af-certbot-sync").exists())
 
     def _run_isolated_restart_systemd_units(self, af_script=None, *, symlink_af_target=None,
-                                            non_symlink_current=False, in_rollback=False):
+                                            non_symlink_current=False, in_rollback=False,
+                                            current_link_override=None):
         """Extracts and runs `restart_systemd_units` from deploy/release-manager.sh under an
         isolated EFFECTIVE_RELEASE_ROOT so Stage 3/4 handoff paths execute without requiring
         host `/etc/aetherflow-disposable-guest`."""
@@ -1605,10 +1606,11 @@ os.execvp(inner[0], inner)
         env_dir_iso = self.root / "etc" / "aetherflow"
         env_dir_iso.mkdir(parents=True, exist_ok=True)
         log_file = self.root / "deploy.log"
+        current_link_val = current_link_override if current_link_override is not None else str(self.current)
         preamble = textwrap.dedent(
             f"""\
             set -euo pipefail
-            CURRENT_LINK={str(self.current)!r}
+            CURRENT_LINK={current_link_val!r}
             RELEASES_DIR={str(self.releases)!r}
             EFFECTIVE_RELEASE_ROOT={str(self.root)!r}
             CONF_FILE=""
@@ -1918,6 +1920,28 @@ os.execvp(inner[0], inner)
         res_str_bool = self._run_isolated_restart_systemd_units(af_script=str_bool_af)
         self.assertEqual(res_str_bool.returncode, 0, res_str_bool.stdout + res_str_bool.stderr)
         self.assertNotIn("jellyfin.service", self.commands.read_text())
+
+        # 9. Parent-traversal (`..`) through a symlinked ancestor in CURRENT_LINK must fail
+        # closed on Stage 3 without executing the target binary.
+        attacker_dir = self.root / "attacker-target"
+        (attacker_dir / "nested").mkdir(parents=True, exist_ok=True)
+        attacker_sym = self.root / "attacker-sym"
+        attacker_sym.symlink_to(attacker_dir / "nested")
+        traversal_marker = self.root / "traversal-must-not-run"
+        traversal_af = textwrap.dedent(
+            f"""\
+            #!/usr/bin/python3
+            with open({str(traversal_marker)!r}, "w") as out:
+                out.write("ran")
+            """
+        ).encode("utf-8")
+        traversal_current = f"{attacker_sym}/../current"
+        res_trav = self._run_isolated_restart_systemd_units(
+            af_script=traversal_af, current_link_override=traversal_current
+        )
+        self.assertNotEqual(res_trav.returncode, 0, res_trav.stdout + res_trav.stderr)
+        self.assertFalse(traversal_marker.exists(), "CURRENT_LINK with '..' traversal must never execute target binary")
+        self.assertIn("Refusing parent traversal in current release link", log_file.read_text())
 
 
 if __name__ == "__main__":

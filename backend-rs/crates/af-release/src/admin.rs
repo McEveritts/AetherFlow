@@ -107,7 +107,9 @@ pub fn resolve_release_manager_conf_for_root(explicit_root: Option<&Path>) -> Op
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             candidates.push(exe_dir.join("deploy/release-manager.conf"));
-            candidates.push(exe_dir.join("../deploy/release-manager.conf"));
+            if let Some(exe_parent) = exe_dir.parent() {
+                candidates.push(exe_parent.join("deploy/release-manager.conf"));
+            }
         }
     }
     #[cfg(unix)]

@@ -363,7 +363,19 @@ pub(crate) fn execute_release_command(
             format_release_outcome(action_str, outcome)
         }
         ReleaseCliCommand::ReconcileTranscode { config_path } => {
-            let cfg = load_release_config(global, config_path.as_deref(), None)?;
+            // During Stage 3/4 handoff the parent forwards all validated ReleaseConfig paths via
+            // the allowlisted env; if `--config` was intentionally omitted, do not auto-discover an
+            // unrelated `release-manager.conf` on disk.
+            let cfg = if config_path.is_none()
+                && std::env::var("AETHERFLOW_STAGE3_RECONCILE_HANDOFF")
+                    .ok()
+                    .as_deref()
+                    == Some("1")
+            {
+                ReleaseConfig::load_for_root_from_process_env(global.root.as_deref(), None)?
+            } else {
+                load_release_config(global, config_path.as_deref(), None)?
+            };
             if global.dry_run {
                 return Ok(CliResponseEnvelope::success(
                     "release",

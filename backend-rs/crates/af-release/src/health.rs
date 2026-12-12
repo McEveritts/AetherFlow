@@ -960,7 +960,10 @@ fn ensure_trusted_root_dir_chain_for_config(
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
-    if let Some(ref root) = config.isolated_root {
+    if let Some(ref raw_root) = config.isolated_root {
+        // Strip trailing slashes lexically so POSIX `lstat` never follows a leaf symlink.
+        let root: PathBuf = raw_root.components().collect();
+        let norm_dir: PathBuf = dir.components().collect();
         if let Some(root_parent) = root.parent() {
             if !crate::fs_security::is_trusted_root_path_dir(root_parent, true) {
                 return Err(ReleaseError::PathValidation {
@@ -971,18 +974,18 @@ fn ensure_trusted_root_dir_chain_for_config(
                 });
             }
         }
-        let rel = dir
-            .strip_prefix(root)
+        let rel = norm_dir
+            .strip_prefix(&root)
             .map_err(|_| ReleaseError::PathValidation {
-                path: dir.to_path_buf(),
+                path: norm_dir.clone(),
                 reason: format!("{label} escapes isolated release root '{}'", root.display()),
             })?;
-        let mut accum = root.to_path_buf();
+        let mut accum = root;
         for comp in std::iter::once(None).chain(rel.components().map(Some)) {
             if let Some(c) = comp {
                 if matches!(c, Component::ParentDir) {
                     return Err(ReleaseError::PathValidation {
-                        path: dir.to_path_buf(),
+                        path: norm_dir,
                         reason: format!("refusing parent traversal in {label}"),
                     });
                 }
@@ -1078,29 +1081,31 @@ pub fn resolve_active_release_af_binary(config: &ReleaseConfig) -> ReleaseResult
                 "current release link parent",
             )?;
         }
-        let link_meta = fs::symlink_metadata(&config.current_link).map_err(|err| {
+        let norm_current_link: PathBuf = config.current_link.components().collect();
+        let link_meta = fs::symlink_metadata(&norm_current_link).map_err(|err| {
             ReleaseError::io(
                 format!(
                     "inspecting current release link {}",
-                    config.current_link.display()
+                    norm_current_link.display()
                 ),
                 err,
             )
         })?;
         if !link_meta.file_type().is_symlink() || link_meta.uid() != 0 {
             return Err(ReleaseError::PathValidation {
-                path: config.current_link.clone(),
+                path: norm_current_link,
                 reason: format!(
                     "refusing untrusted current release symlink ownership (uid={}) while running as root",
                     link_meta.uid()
                 ),
             });
         }
-        let releases_meta = fs::symlink_metadata(&config.releases_dir).map_err(|err| {
+        let norm_releases_dir: PathBuf = config.releases_dir.components().collect();
+        let releases_meta = fs::symlink_metadata(&norm_releases_dir).map_err(|err| {
             ReleaseError::io(
                 format!(
                     "inspecting releases directory {}",
-                    config.releases_dir.display()
+                    norm_releases_dir.display()
                 ),
                 err,
             )
@@ -1111,7 +1116,7 @@ pub fn resolve_active_release_af_binary(config: &ReleaseConfig) -> ReleaseResult
             || (releases_meta.mode() & 0o022) != 0
         {
             return Err(ReleaseError::PathValidation {
-                path: config.releases_dir.clone(),
+                path: norm_releases_dir,
                 reason: format!(
                     "refusing untrusted releases directory ownership/mode (uid={}, mode={:04o}) while running as root",
                     releases_meta.uid(),

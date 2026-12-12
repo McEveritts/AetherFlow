@@ -1028,4 +1028,17 @@ fn release_reconcile_transcode_cli_parses_validates_and_executes_in_process() {
     let report2: af_release::TranscodeReconcileReport =
         serde_json::from_value(second_env.data.expect("report2 data")).unwrap();
     assert!(!report2.any_changes());
+
+    // During Stage 3 handoff (`AETHERFLOW_STAGE3_RECONCILE_HANDOFF=1`) when `--config` is omitted,
+    // `reconcile-transcode` must ignore an unrelated/poisoned `release-manager.conf` on disk.
+    let poisoned_conf = root.join("etc/aetherflow/release-manager.conf");
+    fs::write(&poisoned_conf, "INVALID_DISALLOWED_KEY=1\n").unwrap();
+    std::env::set_var("AETHERFLOW_STAGE3_RECONCILE_HANDOFF", "1");
+    let handoff_env = execute_invocation(&live_inv, &transport);
+    std::env::remove_var("AETHERFLOW_STAGE3_RECONCILE_HANDOFF");
+    assert_eq!(
+        handoff_env.status, "ok",
+        "handoff without --config must not auto-discover stray release-manager.conf: {}",
+        handoff_env.message
+    );
 }
