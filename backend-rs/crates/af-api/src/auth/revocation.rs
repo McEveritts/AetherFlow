@@ -116,7 +116,7 @@ pub(super) fn insert_rotation_grace(old_jti: String, entry: RotatedTokenGraceEnt
 
 /// Records an `old_jti -> successor_jti` hop with the same prune/cap policy as
 /// [`insert_rotation_grace`].
-pub(super) fn insert_session_successor(
+pub(crate) fn insert_session_successor(
     old_jti: String,
     successor_jti: String,
     expires_at: Instant,

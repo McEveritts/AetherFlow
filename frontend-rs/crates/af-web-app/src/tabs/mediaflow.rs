@@ -915,8 +915,10 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                 <Show when=move || queue.loading.get() && queue.data.with(Value::is_null)>
                     <SkeletonBox class="h-48" />
                 </Show>
+                // Keep the loaded empty state through background refetches instead of
+                // blinking it out on every poll.
                 <Show when=move || {
-                    can_read_transcoding.get() && !queue.data.with(Value::is_null) && !queue.loading.get()
+                    can_read_transcoding.get() && !queue.data.with(Value::is_null)
                         && queue.error.with(Option::is_none) && rows.with(Vec::is_empty)
                 }>
                     <EmptyState

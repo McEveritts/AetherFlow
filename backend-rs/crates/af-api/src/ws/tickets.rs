@@ -339,15 +339,21 @@ fn verify_ws_session(
         return None;
     }
     let check_ver = entry.session_ver.unwrap_or(0);
+    // A socket outlives its ticket's session JTI: every session refresh revokes that
+    // JTI and records its successor. Follow the recorded rotation to the live session
+    // so the socket is not closed once the 10 s rotation grace ends. Logout, family
+    // revocation, and credential-version bumps revoke the successor and still close it.
+    let session_jti = crate::auth::resolve_current_session_jti(entry.session_jti.trim());
     let subj = crate::auth::verify_active_session_on_conn(
         connection,
         entry.user_id,
-        &entry.session_jti,
+        &session_jti,
         check_ver,
         chrono::Utc::now().timestamp(),
         crate::auth::RotationGrace::AllowAnyFingerprint,
     )
     .ok()?;
+    entry.session_jti = session_jti;
     if entry.session_ver.is_none() {
         entry.session_ver = Some(subj.sessions_revoked_after);
     }
