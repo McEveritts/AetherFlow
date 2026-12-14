@@ -114,6 +114,11 @@ pub struct TranscodeCapabilities {
     pub vulkan_video_decode_codecs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vulkan_video_encode_codecs: Vec<String>,
+    /// Optional CPU-adaptation capabilities of this build ([`crate::argv::SUPPORTED_CPU_ADAPT_FEATURES`],
+    /// e.g. `hwupload_vaapi`). Controllers only offload jobs needing one of these to workers that
+    /// list it; older workers omit the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_adapt_features: Vec<String>,
 }
 
 impl TranscodeCapabilities {
@@ -955,6 +960,10 @@ pub async fn probe_capabilities(
         vulkan_video,
         vulkan_video_decode_codecs,
         vulkan_video_encode_codecs,
+        cpu_adapt_features: crate::argv::SUPPORTED_CPU_ADAPT_FEATURES
+            .iter()
+            .map(|feature| (*feature).to_string())
+            .collect(),
     })
 }
 

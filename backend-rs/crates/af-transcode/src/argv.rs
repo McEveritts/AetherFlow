@@ -5325,7 +5325,10 @@ fn translate_filtergraph_hw_to_cpu(graph: &str) -> Result<String, String> {
                         node.name
                     ));
                 }
-                "hwupload" | "hwupload_cuda" | "hwdownload" | "hwmap" => {
+                // `hwupload_vaapi` is the jellyfin-ffmpeg upload Jellyfin appends when it decodes in
+                // software but encodes with VA-API (hardware decoding disabled); like `hwupload`,
+                // it only moves frames to the GPU, so CPU adaptation drops it.
+                "hwupload" | "hwupload_cuda" | "hwupload_vaapi" | "hwdownload" | "hwmap" => {
                     stripped_hw_format = true;
                     if !node.leading_pads.is_empty() {
                         pending_leading.push_str(node.leading_pads);
@@ -5589,7 +5592,7 @@ fn is_cpu_stripped_hw_flag(flag: &str) -> bool {
         )
 }
 
-fn is_valid_x264_preset(val: &str) -> bool {
+pub(crate) fn is_valid_x264_preset(val: &str) -> bool {
     matches!(
         val.trim().to_ascii_lowercase().as_str(),
         "ultrafast"
@@ -5894,7 +5897,30 @@ pub fn adapt_args_for_backend<S: AsRef<str>>(
         AdaptedTargetBackend::Native => Ok(args.iter().map(|s| s.as_ref().to_string()).collect()),
         AdaptedTargetBackend::Vaapi => adapt_qsv_to_vaapi(args, render_node),
         AdaptedTargetBackend::Qsv => adapt_vaapi_to_qsv(args, render_node),
-        AdaptedTargetBackend::Cpu => adapt_hw_to_cpu(args),
+        AdaptedTargetBackend::Cpu => adapt_hw_to_cpu(args, None),
+    }
+}
+
+/// Adapts a hardware job to CPU like [`adapt_args_for_backend`] with
+/// [`AdaptedTargetBackend::Cpu`], using an operator-chosen x264/x265 preset
+/// (`AF_TRANSCODE_CPU_PRESET`).
+///
+/// `Some(preset)` must be a valid x264 preset name; it replaces any preset the job carries and is
+/// inserted after the CPU encoder when the job has none. `None` keeps the default behaviour: a
+/// valid preset already in the job is kept, anything else becomes [`DEFAULT_CPU_PRESET`].
+pub fn adapt_args_for_cpu<S: AsRef<str>>(
+    args: &[S],
+    preset_override: Option<&str>,
+) -> Result<Vec<String>, String> {
+    match preset_override {
+        Some(preset) => {
+            let preset = preset.trim().to_ascii_lowercase();
+            if !is_valid_x264_preset(&preset) {
+                return Err(format!("invalid CPU encoder preset '{preset}'"));
+            }
+            adapt_hw_to_cpu(args, Some(&preset))
+        }
+        None => adapt_hw_to_cpu(args, None),
     }
 }
 
@@ -6467,7 +6493,58 @@ fn adapt_vaapi_to_qsv<S: AsRef<str>>(
     Ok(out)
 }
 
-fn adapt_hw_to_cpu<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
+/// x264/x265 preset inserted when a hardware job is adapted to CPU and neither the job nor
+/// `AF_TRANSCODE_CPU_PRESET` supplies a valid one.
+pub const DEFAULT_CPU_PRESET: &str = "veryfast";
+
+/// Optional CPU-adaptation capability: the worker strips jellyfin-ffmpeg's `hwupload_vaapi`
+/// filter, which Jellyfin emits for software-decode + VA-API-encode jobs. Workers advertise it in
+/// [`crate::capabilities::TranscodeCapabilities::cpu_adapt_features`].
+pub const CPU_ADAPT_FEATURE_HWUPLOAD_VAAPI: &str = "hwupload_vaapi";
+
+/// Every optional CPU-adaptation capability this build supports; workers advertise this list so
+/// controllers never send an older worker a job it would reject after `Start`.
+pub const SUPPORTED_CPU_ADAPT_FEATURES: &[&str] = &[CPU_ADAPT_FEATURE_HWUPLOAD_VAAPI];
+
+/// Lists the optional CPU-adaptation capabilities (see [`SUPPORTED_CPU_ADAPT_FEATURES`]) that
+/// adapting `args` to CPU relies on. A controller must only offload such a job to a CPU worker
+/// that advertises every returned feature: older worker builds fail the adaptation after the job
+/// has been sent, which the controller cannot safely retry locally.
+pub fn required_cpu_adapt_features<S: AsRef<str>>(args: &[S]) -> Vec<&'static str> {
+    let mut features = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_ref();
+        if arg == "--" {
+            break;
+        }
+        let next = args.get(i + 1).map(AsRef::as_ref);
+        if is_video_filter_flag(arg) {
+            if let Some(graph) = next {
+                let uses_hwupload_vaapi = split_filtergraph_nodes(graph)
+                    .into_iter()
+                    .filter_map(parse_filter_node)
+                    .any(|(name, _)| name.eq_ignore_ascii_case("hwupload_vaapi"));
+                if uses_hwupload_vaapi {
+                    push_unique(&mut features, CPU_ADAPT_FEATURE_HWUPLOAD_VAAPI);
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if option_takes_value(arg) && next.is_some() {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    features
+}
+
+fn adapt_hw_to_cpu<S: AsRef<str>>(
+    args: &[S],
+    preset_override: Option<&str>,
+) -> Result<Vec<String>, String> {
     let (_, last_input_idx) = find_first_and_last_input_idx(args);
 
     let mut has_preset = false;
@@ -6543,11 +6620,12 @@ fn adapt_hw_to_cpu<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
         } else if base_arg == "-preset" {
             if let Some(val) = next {
                 out.push(arg.to_string());
-                if is_valid_x264_preset(val) {
-                    out.push(val.to_string());
-                } else {
-                    out.push("veryfast".to_string());
-                }
+                let preset = match preset_override {
+                    Some(preset) => preset,
+                    None if is_valid_x264_preset(val) => val,
+                    None => DEFAULT_CPU_PRESET,
+                };
+                out.push(preset.to_string());
                 i += 2;
                 continue;
             }
@@ -6571,7 +6649,7 @@ fn adapt_hw_to_cpu<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
                         out.push(cpu_enc.to_string());
                         if !inserted_preset {
                             out.push("-preset".to_string());
-                            out.push("veryfast".to_string());
+                            out.push(preset_override.unwrap_or(DEFAULT_CPU_PRESET).to_string());
                             inserted_preset = true;
                         }
                     } else {
@@ -6623,6 +6701,75 @@ fn adapt_hw_to_cpu<S: AsRef<str>>(args: &[S]) -> Result<Vec<String>, String> {
     }
 
     Ok(out)
+}
+
+/// Returns `true` for the VA-API encoders whose B-frame use [`apply_vaapi_max_bframes`] caps.
+fn is_vaapi_bframe_encoder(encoder: &str) -> bool {
+    matches!(
+        encoder.trim().to_ascii_lowercase().as_str(),
+        "h264_vaapi" | "hevc_vaapi" | "av1_vaapi"
+    )
+}
+
+/// Caps B-frames for VA-API encodes (`AF_TRANSCODE_VAAPI_BFRAMES`).
+///
+/// Inserts `-bf[:spec] <max_bframes>` right after every output `h264_vaapi`, `hevc_vaapi`, or
+/// `av1_vaapi` codec selection, reusing that codec flag's stream specifier (`-codec:v:0` gives
+/// `-bf:v:0`; `-vcodec` gives `-bf:v`). A job that already sets `-bf` keeps its own value, input
+/// options and everything after `--` are left alone, and jobs without a VA-API encoder come back
+/// unchanged. Mesa enables B-frames for VA-API H.264 by default; on integrated GPUs with a
+/// single encode engine (for example AMD VCN 3) they can cost about a third of the encode
+/// throughput.
+pub fn apply_vaapi_max_bframes<S: AsRef<str>>(args: &[S], max_bframes: u32) -> Vec<String> {
+    let (_, last_input_idx) = find_first_and_last_input_idx(args);
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    let mut has_explicit_bframes = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_ref();
+        if arg == "--" {
+            break;
+        }
+        let next = args.get(i + 1).map(AsRef::as_ref);
+        if base_option_name(arg) == "-bf" && next.is_some() {
+            has_explicit_bframes = true;
+            i += 2;
+            continue;
+        }
+        if is_video_codec_flag(arg) {
+            if let Some(encoder) = next {
+                let is_output = last_input_idx.is_some_and(|li| i > li + 1);
+                if is_output && is_vaapi_bframe_encoder(encoder) {
+                    let spec = option_stream_specifier(arg).unwrap_or("v");
+                    inserts.push((i + 1, format!("-bf:{spec}")));
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if option_takes_value(arg) && next.is_some() {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if has_explicit_bframes || inserts.is_empty() {
+        return args.iter().map(|s| s.as_ref().to_string()).collect();
+    }
+
+    let value = max_bframes.to_string();
+    let mut out = Vec::with_capacity(args.len() + inserts.len() * 2);
+    let mut pending = inserts.into_iter().peekable();
+    for (idx, arg) in args.iter().enumerate() {
+        out.push(arg.as_ref().to_string());
+        while let Some((_, flag)) = pending.next_if(|(after, _)| *after == idx) {
+            out.push(flag);
+            out.push(value.clone());
+        }
+    }
+    out
 }
 
 fn is_thread_cap_flag(flag: &str) -> bool {
@@ -13758,6 +13905,369 @@ mod tests {
                     .is_err(),
                 "worker validation must deny '{denied_etc}'"
             );
+        }
+    }
+
+    /// Jellyfin 12.4's AMD VA-API job with hardware decoding disabled: software decode and scale,
+    /// then `hwupload_vaapi` feeds `h264_vaapi`.
+    fn jellyfin_amd_software_decode_job() -> Vec<String> {
+        vec_s(&[
+            "-analyzeduration",
+            "200M",
+            "-probesize",
+            "1G",
+            "-f",
+            "matroska",
+            "-init_hw_device",
+            "drm=dr:/dev/dri/renderD128",
+            "-init_hw_device",
+            "vaapi=va@dr",
+            "-init_hw_device",
+            "vulkan=vk@dr",
+            "-filter_hw_device",
+            "vk",
+            "-noautorotate",
+            "-i",
+            "file:/srv/media/movie.mkv",
+            "-noautoscale",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-threads",
+            "0",
+            "-map",
+            "0:0",
+            "-map",
+            "0:1",
+            "-map",
+            "-0:s",
+            "-codec:v:0",
+            "h264_vaapi",
+            "-rc_mode",
+            "VBR",
+            "-b:v",
+            "10765480",
+            "-maxrate",
+            "10765480",
+            "-bufsize",
+            "21530960",
+            "-profile:v:0",
+            "high",
+            "-force_key_frames:0",
+            "expr:gte(t,n_forced*3)",
+            "-vf",
+            r"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,scale=trunc(min(max(iw\,ih*a)\,min(1920\,1080*a))/2)*2:trunc(min(max(iw/a\,ih)\,min(1920/a\,1080))/2)*2,format=nv12,hwupload_vaapi",
+            "-codec:a:0",
+            "copy",
+            "-f",
+            "hls",
+            "-hls_time",
+            "3",
+            "-hls_segment_type",
+            "fmp4",
+            "-y",
+            "/var/cache/jellyfin/transcodes/job.m3u8",
+        ])
+    }
+
+    #[test]
+    fn jellyfin_software_decode_vaapi_job_plans_and_adapts_to_cpu() {
+        let job = jellyfin_amd_software_decode_job();
+        let cap = required_capability(&job);
+        let cpu_encoders = vec_s(&["libx264", "libx265"]);
+        assert_eq!(
+            plan_backend_adaptation(&job, &cap, BackendAdaptMode::All, &cpu_encoders, &[], &[],),
+            Some(AdaptedTargetBackend::Cpu)
+        );
+        assert_eq!(
+            plan_backend_adaptation(&job, &cap, BackendAdaptMode::Gpu, &cpu_encoders, &[], &[]),
+            None,
+            "CPU adaptation stays opt-in (mode `all`)"
+        );
+
+        let cpu = adapt_args_for_backend(&job, AdaptedTargetBackend::Cpu, None)
+            .expect("adapt Jellyfin software-decode VA-API job to CPU");
+        for gpu_only in [
+            "-init_hw_device",
+            "-filter_hw_device",
+            "-rc_mode",
+            "h264_vaapi",
+        ] {
+            assert!(
+                !cpu.iter().any(|arg| arg == gpu_only),
+                "'{gpu_only}' must be stripped: {cpu:?}"
+            );
+        }
+        assert!(
+            !cpu.iter().any(|arg| arg.contains("hwupload")),
+            "upload filters must be stripped: {cpu:?}"
+        );
+        let encoder_idx = cpu
+            .iter()
+            .position(|arg| arg == "-codec:v:0")
+            .expect("video codec flag kept");
+        assert_eq!(
+            &cpu[encoder_idx..encoder_idx + 4],
+            ["-codec:v:0", "libx264", "-preset", "veryfast"]
+        );
+        let vf_idx = cpu.iter().position(|arg| arg == "-vf").expect("-vf kept");
+        assert_eq!(
+            cpu[vf_idx + 1],
+            r"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,scale=trunc(min(max(iw\,ih*a)\,min(1920\,1080*a))/2)*2:trunc(min(max(iw/a\,ih)\,min(1920/a\,1080))/2)*2,format=nv12"
+        );
+        assert!(
+            cpu.ends_with(&vec_s(&["-y", "/var/cache/jellyfin/transcodes/job.m3u8"])),
+            "output untouched: {cpu:?}"
+        );
+    }
+
+    #[test]
+    fn required_cpu_adapt_features_flags_hwupload_vaapi_filter_nodes_only() {
+        let job = jellyfin_amd_software_decode_job();
+        assert_eq!(
+            required_cpu_adapt_features(&job),
+            vec![CPU_ADAPT_FEATURE_HWUPLOAD_VAAPI]
+        );
+        for feature in required_cpu_adapt_features(&job) {
+            assert!(SUPPORTED_CPU_ADAPT_FEATURES.contains(&feature));
+        }
+
+        // Jellyfin's hardware-decode job (scale_vaapi) and plain hwupload need no new feature.
+        let hw_decode = vec_s(&[
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-i",
+            "/srv/media/a.mkv",
+            "-vf",
+            "setparams=color_primaries=bt709,scale_vaapi=format=nv12",
+            "-c:v",
+            "h264_vaapi",
+            "out.m3u8",
+        ]);
+        assert!(required_cpu_adapt_features(&hw_decode).is_empty());
+        let plain_upload = vec_s(&[
+            "-i",
+            "/srv/media/a.mkv",
+            "-filter:v",
+            "format=nv12,hwupload",
+            "-c:v",
+            "h264_vaapi",
+            "out.m3u8",
+        ]);
+        assert!(required_cpu_adapt_features(&plain_upload).is_empty());
+
+        // Filtergraph flags with labels and stream specifiers are scanned too.
+        let complex = vec_s(&[
+            "-i",
+            "/srv/media/a.mkv",
+            "-filter_complex",
+            "[0:v]format=nv12,hwupload_vaapi[out]",
+            "-map",
+            "[out]",
+            "-c:v",
+            "h264_vaapi",
+            "out.m3u8",
+        ]);
+        assert_eq!(
+            required_cpu_adapt_features(&complex),
+            vec![CPU_ADAPT_FEATURE_HWUPLOAD_VAAPI]
+        );
+
+        // The name inside option values, paths, or after `--` is not a filter.
+        let not_filters = vec_s(&[
+            "-i",
+            "/srv/media/hwupload_vaapi.mkv",
+            "-metadata",
+            "comment=hwupload_vaapi",
+            "-c:v",
+            "libx264",
+            "out.m3u8",
+            "--",
+            "-vf",
+            "hwupload_vaapi",
+        ]);
+        assert!(required_cpu_adapt_features(&not_filters).is_empty());
+    }
+
+    #[test]
+    fn adapt_args_for_cpu_applies_operator_preset() {
+        let vaapi = vec_s(&[
+            "-vaapi_device",
+            "/dev/dri/renderD128",
+            "-i",
+            "/srv/media/a.mkv",
+            "-vf",
+            "format=nv12,hwupload",
+            "-c:v",
+            "h264_vaapi",
+            "out.m3u8",
+        ]);
+        let expected = |preset: &str| {
+            vec_s(&[
+                "-i",
+                "/srv/media/a.mkv",
+                "-vf",
+                "format=nv12",
+                "-c:v",
+                "libx264",
+                "-preset",
+                preset,
+                "out.m3u8",
+            ])
+        };
+        assert_eq!(
+            adapt_args_for_cpu(&vaapi, None).unwrap(),
+            expected(DEFAULT_CPU_PRESET)
+        );
+        assert_eq!(
+            adapt_args_for_cpu(&vaapi, None).unwrap(),
+            adapt_args_for_backend(&vaapi, AdaptedTargetBackend::Cpu, None).unwrap()
+        );
+        assert_eq!(
+            adapt_args_for_cpu(&vaapi, Some(" SuperFast ")).unwrap(),
+            expected("superfast")
+        );
+        assert!(adapt_args_for_cpu(&vaapi, Some("p4")).is_err());
+        assert!(adapt_args_for_cpu(&vaapi, Some("")).is_err());
+
+        // A preset already in the job is replaced by the operator's choice; without one, a valid
+        // preset is kept and an invalid (e.g. NVENC `p4`) preset becomes the default.
+        let with_preset = |preset: &str| {
+            vec_s(&[
+                "-i",
+                "/srv/media/a.mkv",
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                preset,
+                "out.m3u8",
+            ])
+        };
+        let preset_of = |args: Vec<String>| {
+            let idx = args.iter().position(|arg| arg == "-preset").unwrap();
+            args[idx + 1].clone()
+        };
+        assert_eq!(
+            preset_of(adapt_args_for_cpu(&with_preset("p4"), Some("superfast")).unwrap()),
+            "superfast"
+        );
+        assert_eq!(
+            preset_of(adapt_args_for_cpu(&with_preset("slow"), Some("superfast")).unwrap()),
+            "superfast"
+        );
+        assert_eq!(
+            preset_of(adapt_args_for_cpu(&with_preset("slow"), None).unwrap()),
+            "slow"
+        );
+        assert_eq!(
+            preset_of(adapt_args_for_cpu(&with_preset("p4"), None).unwrap()),
+            DEFAULT_CPU_PRESET
+        );
+    }
+
+    #[test]
+    fn apply_vaapi_max_bframes_caps_output_vaapi_encoders_only() {
+        // Stream specifiers are carried over, and every VA-API output gets its own cap.
+        assert_eq!(
+            apply_vaapi_max_bframes(
+                &[
+                    "-i",
+                    "/srv/media/a.mkv",
+                    "-codec:v:0",
+                    "h264_vaapi",
+                    "-b:v",
+                    "8M",
+                    "a.m3u8",
+                    "-c:v",
+                    "hevc_vaapi",
+                    "b.mkv",
+                    "-vcodec",
+                    "av1_vaapi",
+                    "c.mkv",
+                ],
+                0,
+            ),
+            vec_s(&[
+                "-i",
+                "/srv/media/a.mkv",
+                "-codec:v:0",
+                "h264_vaapi",
+                "-bf:v:0",
+                "0",
+                "-b:v",
+                "8M",
+                "a.m3u8",
+                "-c:v",
+                "hevc_vaapi",
+                "-bf:v",
+                "0",
+                "b.mkv",
+                "-vcodec",
+                "av1_vaapi",
+                "-bf:v",
+                "0",
+                "c.mkv",
+            ])
+        );
+        assert_eq!(
+            apply_vaapi_max_bframes(
+                &["-i", "/srv/media/a.mkv", "-c:v", "H264_VAAPI", "out.m3u8"],
+                2,
+            ),
+            vec_s(&[
+                "-i",
+                "/srv/media/a.mkv",
+                "-c:v",
+                "H264_VAAPI",
+                "-bf:v",
+                "2",
+                "out.m3u8",
+            ])
+        );
+
+        // Unchanged: software or other hardware encoders, an explicit -bf, no input,
+        // input-side codec options, option values, and anything after `--`.
+        let unchanged: [&[&str]; 7] = [
+            &["-i", "/srv/media/a.mkv", "-c:v", "libx264", "out.m3u8"],
+            &["-i", "/srv/media/a.mkv", "-c:v", "h264_qsv", "out.m3u8"],
+            &[
+                "-i",
+                "/srv/media/a.mkv",
+                "-c:v",
+                "h264_vaapi",
+                "-bf:v",
+                "3",
+                "out.m3u8",
+            ],
+            &["-c:v", "h264_vaapi", "out.m3u8"],
+            &["-c:v", "h264_vaapi", "-i", "/srv/media/a.mkv", "out.m3u8"],
+            &[
+                "-i",
+                "/srv/media/a.mkv",
+                "-metadata",
+                "-c:v",
+                "-c:v",
+                "libx264",
+                "out.m3u8",
+            ],
+            &[
+                "-i",
+                "/srv/media/a.mkv",
+                "-c:v",
+                "libx264",
+                "out.m3u8",
+                "--",
+                "-c:v",
+                "h264_vaapi",
+            ],
+        ];
+        for args in unchanged {
+            assert_eq!(apply_vaapi_max_bframes(args, 0), vec_s(args), "{args:?}");
         }
     }
 }

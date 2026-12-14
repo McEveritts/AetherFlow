@@ -1436,6 +1436,12 @@ fn render_default_transcode_env_file() -> &'static str {
      # Cross-vendor backend adaptation mode (off, gpu, prefer_qsv, or all for QSV<->VA-API or CPU overflow):\n\
      # AF_TRANSCODE_ADAPT_BACKEND=off\n\
      #\n\
+     # x264/x265 preset for hardware jobs this worker adapts to CPU (ultrafast..placebo; default veryfast):\n\
+     # AF_TRANSCODE_CPU_PRESET=veryfast\n\
+     #\n\
+     # Cap B-frames on VA-API H.264/HEVC/AV1 encodes run here (0..=16; unset keeps the encoder default):\n\
+     # AF_TRANSCODE_VAAPI_BFRAMES=\n\
+     #\n\
      # Enable hardware Vulkan Compute for libplacebo HDR tone-mapping and *_vulkan filters (true/false):\n\
      # AF_TRANSCODE_VULKAN_COMPUTE=true\n\
      #\n\

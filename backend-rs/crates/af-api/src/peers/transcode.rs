@@ -5467,7 +5467,7 @@ fn worker_vulkan_capabilities(
     }
 }
 
-fn worker_supports_required_capability(
+pub(super) fn worker_supports_required_capability(
     args: &[String],
     cap: &argv::Capability,
     remote_caps: Option<&TranscodeCapabilities>,
@@ -5479,7 +5479,7 @@ fn worker_supports_required_capability(
         .unwrap_or(af_transcode::BackendAdaptMode::Off);
     let hw_decoders: &[String] = remote_caps.map(|c| c.hw_decoders.as_slice()).unwrap_or(&[]);
     let vulkan = worker_vulkan_capabilities(remote_caps);
-    af_transcode::argv::plan_backend_adaptation_with_vulkan(
+    match af_transcode::argv::plan_backend_adaptation_with_vulkan(
         args,
         cap,
         adapt_mode,
@@ -5487,8 +5487,21 @@ fn worker_supports_required_capability(
         hw_decoders,
         render_nodes,
         &vulkan,
-    )
-    .is_some()
+    ) {
+        // Some CPU adaptations (e.g. stripping Jellyfin's `hwupload_vaapi`) need a newer worker.
+        // Older workers would reject the job only after `Start`, when the shim can no longer fall
+        // back to local ffmpeg, so only offload when the worker advertises every needed feature.
+        Some(af_transcode::AdaptedTargetBackend::Cpu) => {
+            let advertised: &[String] = remote_caps
+                .map(|c| c.cpu_adapt_features.as_slice())
+                .unwrap_or(&[]);
+            af_transcode::argv::required_cpu_adapt_features(args)
+                .iter()
+                .all(|feature| advertised.iter().any(|a| a == feature))
+        }
+        Some(_) => true,
+        None => false,
+    }
 }
 
 fn local_supports_job(

@@ -4366,6 +4366,12 @@ reconcile_peer_transcode_state() {
 # Cross-vendor backend adaptation mode (off, gpu, prefer_qsv, or all for QSV<->VA-API or CPU overflow):
 # AF_TRANSCODE_ADAPT_BACKEND=off
 #
+# x264/x265 preset for hardware jobs this worker adapts to CPU (ultrafast..placebo; default veryfast):
+# AF_TRANSCODE_CPU_PRESET=veryfast
+#
+# Cap B-frames on VA-API H.264/HEVC/AV1 encodes run here (0..=16; unset keeps the encoder default):
+# AF_TRANSCODE_VAAPI_BFRAMES=
+#
 # Enable hardware Vulkan Compute for libplacebo HDR tone-mapping and *_vulkan filters (true/false):
 # AF_TRANSCODE_VULKAN_COMPUTE=true
 #

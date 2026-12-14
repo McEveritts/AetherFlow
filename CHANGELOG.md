@@ -1,3 +1,14 @@
+## Nightly Patch Notes — December 14, 2026 — v4.1.0
+
+**Before you upgrade:** nothing to do first. If you plan to turn off hardware decoding in Jellyfin so offloaded jobs can use the item below, upgrade every transcode worker and the controller first: controllers only send those jobs to workers that report they can take them.
+
+- **Offload Jellyfin jobs that decode in software:** with hardware decoding turned off, Jellyfin decodes on the CPU and ends its filter chain in `hwupload_vaapi` before encoding with VA-API. AetherFlow could not adapt that chain to CPU, so those jobs never left the controller. Workers with `AF_TRANSCODE_ADAPT_BACKEND=all` now drop the upload like any other upload filter and report `hwupload_vaapi` in `cpu_adapt_features` over tunnel `GET /health`. Controllers only offload such jobs to workers that report it, so a worker that has not been upgraded never receives a job it would reject after it had started.
+- **Choose the x264/x265 preset for jobs adapted to CPU (`AF_TRANSCODE_CPU_PRESET`):** workers converted hardware jobs to x264/x265 with the `veryfast` preset unless the job already named a valid one. Set `AF_TRANSCODE_CPU_PRESET` (for example `superfast`) in `/etc/aetherflow-transcode/transcode.env` on a CPU worker to trade some compression efficiency for more concurrent streams, then restart `af-transcode-worker.service`. Leaving it unset keeps the current behaviour.
+- **Cap B-frames for VA-API encodes (`AF_TRANSCODE_VAAPI_BFRAMES`):** set it to `0` to turn B-frames off for VA-API H.264, HEVC, and AV1 encodes on a node, both for jobs the shim runs locally and for jobs a worker runs (`0..=16`). On an AMD integrated GPU with a single VCN 3 encode engine, B-frames cost about a third of encode throughput. Leaving it unset keeps the encoder default, and jobs that already set `-bf` are left alone.
+- Both settings appear, commented out, in newly created `transcode.env` files, and are documented in [docs/configuration.md](./docs/configuration.md) and [docs/peer-clustering.md](./docs/peer-clustering.md).
+
+---
+
 ## Nightly Patch Notes — December 13, 2026 — v4.1.0
 
 - **Peer transcode pre-upgrade fallback, worker health & lifecycle guards:** hardens distributed peer transcoding so an unavailable remote worker transparently falls back to another healthy peer or local `ffmpeg` (`Frame::RunLocal`) instead of failing closed with exit code `1`:

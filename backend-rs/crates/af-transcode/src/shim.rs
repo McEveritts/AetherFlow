@@ -4,9 +4,9 @@
 use crate::argv;
 use crate::config::{
     collect_allowed_env_subset, configured_dispatcher_socket_path, configured_handshake_timeout,
-    configured_real_ffmpeg_path, configured_worker_optimize_vulkan_tonemap,
-    configured_worker_vulkan_compute, validate_real_ffmpeg_path, ConfigError,
-    DEFAULT_FRAME_WRITE_TIMEOUT, ENV_SHIM_RECURSION_GUARD,
+    configured_real_ffmpeg_path, configured_vaapi_max_bframes,
+    configured_worker_optimize_vulkan_tonemap, configured_worker_vulkan_compute,
+    validate_real_ffmpeg_path, ConfigError, DEFAULT_FRAME_WRITE_TIMEOUT, ENV_SHIM_RECURSION_GUARD,
 };
 use crate::protocol::{
     bounded_frame_channel, encode_framed, read_frame, write_frame, Frame, ProtocolError,
@@ -104,29 +104,37 @@ pub fn exec_real_ffmpeg(
 
 /// Prepares final local `ffmpeg` execution arguments for a safe local fallback.
 ///
-/// Never modifies probe invocations ([`LocalFallbackReason::ProbeArgs`]), non-UTF-8 arguments,
-/// or invocations when either `optimize_vulkan_tonemap` or `vulkan_compute` is `false`.
-/// Otherwise applies [`argv::optimize_vulkan_tonemap_args`] so local Jellyfin HDR tone-mapping
-/// runs benefit from `scale_vaapi -> libplacebo` pre-scaling.
+/// Never modifies probe invocations ([`LocalFallbackReason::ProbeArgs`]) or non-UTF-8 arguments.
+/// Otherwise:
+/// - when both `optimize_vulkan_tonemap` and `vulkan_compute` are `true`, applies
+///   [`argv::optimize_vulkan_tonemap_args`] so local Jellyfin HDR tone-mapping runs benefit from
+///   `scale_vaapi -> libplacebo` pre-scaling;
+/// - when `vaapi_max_bframes` is set (`AF_TRANSCODE_VAAPI_BFRAMES`), caps B-frames for VA-API
+///   encodes with [`argv::apply_vaapi_max_bframes`].
 pub fn prepare_local_exec_args(
     args: &[OsString],
     reason: &LocalFallbackReason,
     optimize_vulkan_tonemap: bool,
     vulkan_compute: bool,
+    vaapi_max_bframes: Option<u32>,
 ) -> Vec<OsString> {
-    if matches!(reason, LocalFallbackReason::ProbeArgs)
-        || !optimize_vulkan_tonemap
-        || !vulkan_compute
+    let tonemap = optimize_vulkan_tonemap && vulkan_compute;
+    if matches!(reason, LocalFallbackReason::ProbeArgs) || (!tonemap && vaapi_max_bframes.is_none())
     {
         return args.to_vec();
     }
     let Some(utf8_args): Option<Vec<&str>> = args.iter().map(|arg| arg.to_str()).collect() else {
         return args.to_vec();
     };
-    argv::optimize_vulkan_tonemap_args(&utf8_args)
-        .into_iter()
-        .map(OsString::from)
-        .collect()
+    let mut prepared: Vec<String> = if tonemap {
+        argv::optimize_vulkan_tonemap_args(&utf8_args)
+    } else {
+        utf8_args.iter().map(|arg| (*arg).to_string()).collect()
+    };
+    if let Some(max_bframes) = vaapi_max_bframes {
+        prepared = argv::apply_vaapi_max_bframes(&prepared, max_bframes);
+    }
+    prepared.into_iter().map(OsString::from).collect()
 }
 
 /// Runs the full shim entry point: enforces anti-recursion, talks to the dispatcher within
@@ -178,6 +186,7 @@ pub async fn run_shim(args: &[OsString], config: ShimConfig) -> i32 {
                 &reason,
                 configured_worker_optimize_vulkan_tonemap(),
                 configured_worker_vulkan_compute(),
+                configured_vaapi_max_bframes(),
             );
             match exec_real_ffmpeg(&config.real_ffmpeg, &local_args) {
                 Ok(never) => match never {},
@@ -748,7 +757,7 @@ mod tests {
             LocalFallbackReason::DispatcherUnavailable("absent".into()),
             LocalFallbackReason::PreSendFailure("closed".into()),
         ] {
-            let prepared = prepare_local_exec_args(&args, &reason, true, true);
+            let prepared = prepare_local_exec_args(&args, &reason, true, true, None);
             assert!(
                 prepared.iter().any(|a| {
                     a.to_str().is_some_and(|s| {
@@ -763,17 +772,29 @@ mod tests {
 
         // Never modifies ProbeArgs.
         assert_eq!(
-            prepare_local_exec_args(&args, &LocalFallbackReason::ProbeArgs, true, true),
+            prepare_local_exec_args(&args, &LocalFallbackReason::ProbeArgs, true, true, None),
             args
         );
 
         // Never modifies when optimize_vulkan_tonemap or vulkan_compute is false.
         assert_eq!(
-            prepare_local_exec_args(&args, &LocalFallbackReason::DispatcherRunLocal, false, true),
+            prepare_local_exec_args(
+                &args,
+                &LocalFallbackReason::DispatcherRunLocal,
+                false,
+                true,
+                None
+            ),
             args
         );
         assert_eq!(
-            prepare_local_exec_args(&args, &LocalFallbackReason::DispatcherRunLocal, true, false),
+            prepare_local_exec_args(
+                &args,
+                &LocalFallbackReason::DispatcherRunLocal,
+                true,
+                false,
+                None
+            ),
             args
         );
 
@@ -785,7 +806,69 @@ mod tests {
                 &non_utf8,
                 &LocalFallbackReason::DispatcherRunLocal,
                 true,
-                true
+                true,
+                None
+            ),
+            non_utf8
+        );
+    }
+
+    #[test]
+    fn prepare_local_exec_args_caps_vaapi_bframes_independently_of_tonemap() {
+        let args = hdr_vaapi_libplacebo_args();
+        let as_strs = |v: &[OsString]| -> Vec<String> {
+            v.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+
+        // The B-frame cap alone (tone-map optimization off) lands right after the VA-API encoder.
+        let prepared = prepare_local_exec_args(
+            &args,
+            &LocalFallbackReason::DispatcherRunLocal,
+            false,
+            true,
+            Some(0),
+        );
+        let prepared = as_strs(&prepared);
+        assert_eq!(
+            &prepared[prepared.len() - 5..],
+            ["-c:v", "h264_vaapi", "-bf:v", "0", "out.m3u8"]
+        );
+
+        // Both rewrites compose.
+        let both = as_strs(&prepare_local_exec_args(
+            &args,
+            &LocalFallbackReason::DispatcherUnavailable("absent".into()),
+            true,
+            true,
+            Some(0),
+        ));
+        assert!(both.iter().any(|a| a == "-bf:v"), "{both:?}");
+        assert!(
+            both.iter()
+                .any(|a| a.starts_with("scale_vaapi=w=1920:h=1080:format=p010,")),
+            "{both:?}"
+        );
+
+        // Never for probes or non-UTF-8 argv.
+        assert_eq!(
+            prepare_local_exec_args(
+                &args,
+                &LocalFallbackReason::ProbeArgs,
+                false,
+                false,
+                Some(0)
+            ),
+            args
+        );
+        let mut non_utf8 = args.clone();
+        non_utf8[11] = OsStr::from_bytes(b"/srv/media/hdr\xff.mkv").to_os_string();
+        assert_eq!(
+            prepare_local_exec_args(
+                &non_utf8,
+                &LocalFallbackReason::DispatcherRunLocal,
+                false,
+                false,
+                Some(0)
             ),
             non_utf8
         );
