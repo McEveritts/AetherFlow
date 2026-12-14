@@ -1,8 +1,13 @@
+# Keep every timeout in this file (ProxyTimeout, ProxyPass timeout=) at or below
+# 2147 seconds. libapr 1.7.5 and 1.7.6 (Debian 13 and newer) pass socket timeouts
+# through a 32-bit count of microseconds: 2148-4294 s turn negative and poll() then
+# waits forever, so one hung backend request holds an Apache worker until the next
+# restart. Fixed upstream (ASF Bugzilla 69542) but not in any APR release yet.
 <VirtualHost *:80>
         ServerName _
         ProxyRequests Off
         ProxyPreserveHost On
-        ProxyTimeout 3600
+        ProxyTimeout 1800
         RequestHeader unset X-Real-IP
         RequestHeader unset X-Forwarded-Host
         RequestHeader unset X-Aetherflow-User
@@ -59,7 +64,7 @@
 
         ProxyRequests Off
         ProxyPreserveHost On
-        ProxyTimeout 3600
+        ProxyTimeout 1800
         RequestHeader unset X-Real-IP
         RequestHeader unset X-Forwarded-Host
         RequestHeader unset X-Aetherflow-User
@@ -79,9 +84,9 @@
         ProxyPass /downloads !
         ProxyPassMatch "^/[^/]+[.](rtorrent|deluge)[.]downloads(/|$)" !
 
-        ProxyPass /api/ http://127.0.0.1:8080/api/ retry=0 timeout=3600 keepalive=On
+        ProxyPass /api/ http://127.0.0.1:8080/api/ retry=0 timeout=1800 keepalive=On
         ProxyPassReverse /api/ http://127.0.0.1:8080/api/
 
-        ProxyPass / http://127.0.0.1:8080/ retry=0 timeout=3600 keepalive=On upgrade=websocket
+        ProxyPass / http://127.0.0.1:8080/ retry=0 timeout=1800 keepalive=On upgrade=websocket
         ProxyPassReverse / http://127.0.0.1:8080/
 </VirtualHost>
