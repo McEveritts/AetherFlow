@@ -10,10 +10,11 @@
 //!   `(dev, ino)` still matches.
 //! - Honors P8's no-duplicate-exec and 1,500 ms remote-start budget
 //!   (`RECOMMENDED_DISPATCHER_REMOTE_START_TIMEOUT`): `Frame::RunLocal` is emitted ONLY when no
-//!   remote worker could have received a complete `Frame::Start`. Once a complete `Frame::Start`
-//!   has been transmitted over WebSocket, any worker timeout/drop/error tears down the worker
-//!   stream (forcing `killpg(SIGKILL)`), marks the worker unhealthy for 60 s, and fails the job
-//!   without ever issuing `Frame::RunLocal`.
+//!   remote worker could have spawned `ffmpeg` (pre-upgrade refusal/connect failure, write failure
+//!   before bytes sent, or a definite pre-spawn `ErrorKind::WorkerUnavailable` before `Started`).
+//!   Once a complete `Frame::Start` has been transmitted over WebSocket, any ambiguous timeout,
+//!   disconnect, or non-pre-spawn error tears down the worker stream (forcing `killpg(SIGKILL)`),
+//!   backs off the worker exponentially, and fails the job without ever issuing `Frame::RunLocal`.
 //! - Hard-kill & revocation cleanup: closing the shim Unix socket without `Frame::Exit` or
 //!   receiving a matching `RevocationEvent::LinkRevoked` / `GrantRevoked` immediately sends
 //!   high-priority `Frame::Signal(SignalKind::Kill)` to the worker and closes both connections.
@@ -24,6 +25,7 @@
 
 use super::errors::{
     bytes_rejection_to_peer_error, parse_required_json_bytes, redact_sensitive_text, PeerError,
+    PeerErrorBody,
 };
 use super::grants::read_committed_received_grant_token;
 use super::health::{evaluate_compatibility, CompatibilityStatus};
@@ -104,6 +106,8 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 pub const WORKER_UNHEALTHY_COOLDOWN_SECS: i64 = 60;
+pub const WORKER_UNHEALTHY_MAX_COOLDOWN_SECS: i64 = 600;
+const WORKER_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 pub const WORKER_WEIGHT_MIN: i64 = 1;
 pub const WORKER_WEIGHT_MAX: i64 = 100;
 pub const WORKER_MAX_JOBS_MIN: i64 = 1;
@@ -584,6 +588,39 @@ fn is_local_pid_alive(pid: i32, expected_starttime: Option<u64>) -> bool {
     true
 }
 
+/// Computes bounded exponential backoff duration in seconds for consecutive worker failures:
+/// `60s -> 120s -> 240s -> 480s -> 600s` (capped at [`WORKER_UNHEALTHY_MAX_COOLDOWN_SECS`]).
+pub(crate) fn compute_worker_backoff_secs(consecutive_failures: u32) -> i64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(16);
+    let factor = 1_i64.checked_shl(shift).unwrap_or(i64::MAX);
+    WORKER_UNHEALTHY_COOLDOWN_SECS
+        .saturating_mul(factor)
+        .min(WORKER_UNHEALTHY_MAX_COOLDOWN_SECS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkerUnhealthyCause {
+    /// Pre-Start connect failure, HTTP 503 pre-upgrade refusal, or guaranteed pre-spawn
+    /// `ErrorKind::WorkerUnavailable`. A subsequent `/health` probe reporting
+    /// `worker_socket_ready == Some(true)` immediately clears this cooldown and resets backoff.
+    PreStartUnavailable,
+    /// Ambiguous post-Start failure, timeout, or mid-job crash where `worker.sock` was already
+    /// connectable. Passive `worker_socket_ready == Some(true)` health probes do not prematurely
+    /// cancel an active cooldown window before expiry; backoff resets once the cooldown has elapsed
+    /// on a healthy probe or when a remote job starts successfully.
+    PostStartFailure,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WorkerBackoffState {
+    consecutive_failures: u32,
+    until: DateTime<Utc>,
+    require_cooldown_expiry_for_socket_probe: bool,
+}
+
 /// Shared per-`PeerRuntime` transcoding state (dispatcher lifecycle, worker health cooldowns,
 /// active-job concurrency counters, local/remote capability & load caches, local PID tracking,
 /// and mismatch notifications).
@@ -594,7 +631,10 @@ pub(crate) struct TranscodeRuntimeState {
     local_active_pids: StdMutex<HashMap<i32, LocalTrackedPid>>,
     #[cfg(test)]
     local_active_jobs_override: StdMutex<Option<LocalJobCounts>>,
-    unhealthy_until: StdMutex<HashMap<String, DateTime<Utc>>>,
+    unhealthy_backoff: StdMutex<HashMap<String, WorkerBackoffState>>,
+    remote_worker_socket_ready: StdMutex<HashMap<String, bool>>,
+    notified_remote_worker_down: StdMutex<HashSet<String>>,
+    notified_local_worker_down: AtomicBool,
     local_caps_cache: StdMutex<Option<CachedLocalCaps>>,
     local_caps_refreshing: AtomicBool,
     local_caps_override: StdMutex<Option<Option<TranscodeCapabilities>>>,
@@ -629,7 +669,10 @@ impl TranscodeRuntimeState {
             local_active_pids: StdMutex::new(HashMap::new()),
             #[cfg(test)]
             local_active_jobs_override: StdMutex::new(None),
-            unhealthy_until: StdMutex::new(HashMap::new()),
+            unhealthy_backoff: StdMutex::new(HashMap::new()),
+            remote_worker_socket_ready: StdMutex::new(HashMap::new()),
+            notified_remote_worker_down: StdMutex::new(HashSet::new()),
+            notified_local_worker_down: AtomicBool::new(false),
             local_caps_cache: StdMutex::new(None),
             local_caps_refreshing: AtomicBool::new(false),
             local_caps_override: StdMutex::new(None),
@@ -677,6 +720,14 @@ impl TranscodeRuntimeState {
             .remote_start_timeout
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_remote_start_timeout_for_test(&self, timeout: Duration) {
+        *self
+            .remote_start_timeout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = timeout;
     }
 
     pub(crate) fn parity_timeout(&self) -> Duration {
@@ -731,19 +782,99 @@ impl TranscodeRuntimeState {
         })
     }
 
-    pub(crate) fn mark_worker_unhealthy(&self, link_id: &str, now: DateTime<Utc>) {
-        let until = now + ChronoDuration::seconds(WORKER_UNHEALTHY_COOLDOWN_SECS);
-        self.unhealthy_until
+    pub(crate) fn mark_worker_unhealthy(&self, link_id: &str, now: DateTime<Utc>) -> i64 {
+        self.mark_worker_unhealthy_with_cause(
+            link_id,
+            now,
+            WorkerUnhealthyCause::PreStartUnavailable,
+        )
+    }
+
+    pub(crate) fn mark_worker_unhealthy_with_cause(
+        &self,
+        link_id: &str,
+        now: DateTime<Utc>,
+        cause: WorkerUnhealthyCause,
+    ) -> i64 {
+        let mut map = self
+            .unhealthy_backoff
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(link_id.to_string(), until);
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = map.get(link_id).copied();
+        let consecutive_failures = prev
+            .map(|s| s.consecutive_failures.saturating_add(1))
+            .unwrap_or(1);
+        let cooldown_secs = compute_worker_backoff_secs(consecutive_failures);
+        let until = now + ChronoDuration::seconds(cooldown_secs);
+        let require_cooldown_expiry_for_socket_probe =
+            matches!(cause, WorkerUnhealthyCause::PostStartFailure)
+                || prev
+                    .is_some_and(|s| s.require_cooldown_expiry_for_socket_probe && s.until > now);
+        map.insert(
+            link_id.to_string(),
+            WorkerBackoffState {
+                consecutive_failures,
+                until,
+                require_cooldown_expiry_for_socket_probe,
+            },
+        );
+        cooldown_secs
     }
 
     pub(crate) fn clear_worker_unhealthy(&self, link_id: &str) {
-        self.unhealthy_until
+        self.unhealthy_backoff
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(link_id);
+    }
+
+    pub(crate) fn record_health_probe_worker_ready(&self, link_id: &str, now: DateTime<Utc>) {
+        self.remote_worker_socket_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(link_id.to_string(), true);
+        let mut map = self
+            .unhealthy_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = map.get(link_id).copied() {
+            if !state.require_cooldown_expiry_for_socket_probe || state.until <= now {
+                map.remove(link_id);
+            }
+        }
+    }
+
+    pub(crate) fn record_remote_worker_socket_ready(&self, link_id: &str, ready: Option<bool>) {
+        let mut map = self
+            .remote_worker_socket_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match ready {
+            Some(val) => {
+                map.insert(link_id.to_string(), val);
+            }
+            None => {
+                map.remove(link_id);
+            }
+        }
+    }
+
+    pub(crate) fn remote_worker_socket_ready_for(&self, link_id: &str) -> Option<bool> {
+        self.remote_worker_socket_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(link_id)
+            .copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_consecutive_failures(&self, link_id: &str) -> u32 {
+        self.unhealthy_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(link_id)
+            .map(|s| s.consecutive_failures)
+            .unwrap_or(0)
     }
 
     pub(crate) fn active_unhealthy_until(
@@ -751,18 +882,13 @@ impl TranscodeRuntimeState {
         link_id: &str,
         now: DateTime<Utc>,
     ) -> Option<DateTime<Utc>> {
-        let mut map = self
-            .unhealthy_until
+        let map = self
+            .unhealthy_backoff
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match map.get(link_id).copied() {
-            Some(until) if until > now => Some(until),
-            Some(_) => {
-                map.remove(link_id);
-                None
-            }
-            None => None,
-        }
+        map.get(link_id)
+            .copied()
+            .and_then(|state| (state.until > now).then_some(state.until))
     }
 
     pub(crate) fn record_remote_capabilities(&self, link_id: &str, caps: TranscodeCapabilities) {
@@ -899,7 +1025,15 @@ impl TranscodeRuntimeState {
     }
 
     pub(crate) fn clear_link_state(&self, link_id: &str) {
-        self.unhealthy_until
+        self.unhealthy_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(link_id);
+        self.remote_worker_socket_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(link_id);
+        self.notified_remote_worker_down
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(link_id);
@@ -1782,6 +1916,181 @@ pub(crate) fn evaluate_version_alignment(
         local_display: Some(compared_local.to_string()),
         peer_display: Some(compared_peer.to_string()),
         both_known: true,
+    }
+}
+
+/// Performs a lightweight, bounded liveness probe against the local `af-transcode` worker Unix
+/// socket. Returns `true` only when the socket file exists, is a Unix socket, and accepts a
+/// connection within [`WORKER_HEALTH_PROBE_TIMEOUT`]. Immediately drops the stream on success so
+/// the worker closes the idle pre-Start connection with zero error logs and zero job slots used.
+pub(crate) async fn probe_local_worker_socket_ready(runtime: &PeerRuntime) -> bool {
+    let socket_path = runtime.transcode_state.worker_socket_path();
+    let is_sock = fs::symlink_metadata(&socket_path)
+        .map(|meta| meta.file_type().is_socket())
+        .unwrap_or(false);
+    if !is_sock {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(
+            WORKER_HEALTH_PROBE_TIMEOUT,
+            UnixStream::connect(&socket_path),
+        )
+        .await,
+        Ok(Ok(_stream))
+    )
+}
+
+/// Checks local transcode worker availability on worker hosts that hold at least one active
+/// inbound `transcoding: write` peer grant, emitting a deduplicated warning notification when
+/// `worker.sock` becomes unavailable and an info notification when it recovers.
+pub(crate) async fn check_local_transcode_worker_health(runtime: &PeerRuntime) {
+    let server = runtime.local_server_name();
+    let has_inbound_transcode_grant = runtime
+        .db
+        .read(&server, "health_local_worker_check", |conn| {
+            let links = db_peers::list_peer_links(conn).unwrap_or_default();
+            for link in links {
+                if !super::is_live_link_state(&link.state) {
+                    continue;
+                }
+                if let Ok(Some(grant)) = db_peers::get_active_peer_grant_for_link(conn, &link.id) {
+                    if grant.access.transcoding.allows_write() {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+        .await
+        .unwrap_or(false);
+
+    if !has_inbound_transcode_grant {
+        runtime
+            .transcode_state
+            .notified_local_worker_down
+            .store(false, AtomicOrdering::Release);
+        return;
+    }
+
+    let ready = probe_local_worker_socket_ready(runtime).await;
+    if ready {
+        if runtime
+            .transcode_state
+            .notified_local_worker_down
+            .swap(false, AtomicOrdering::AcqRel)
+        {
+            runtime
+                .db
+                .emit_notification(
+                    "info",
+                    "Local transcode worker recovered".to_string(),
+                    format!(
+                        "af-transcode-worker.service is listening on {} again.",
+                        runtime.transcode_state.worker_socket_path().display()
+                    ),
+                )
+                .await;
+        }
+    } else if !runtime
+        .transcode_state
+        .notified_local_worker_down
+        .swap(true, AtomicOrdering::AcqRel)
+    {
+        runtime
+            .db
+            .emit_notification(
+                "warning",
+                "Local transcode worker unavailable".to_string(),
+                format!(
+                    "Inbound peer transcoding grants are active, but {} is not accepting connections. Check `systemctl status af-transcode-worker.service`.",
+                    runtime.transcode_state.worker_socket_path().display()
+                ),
+            )
+            .await;
+    }
+}
+
+/// Processes `worker_socket_ready` from a remote peer's tunnel `GET /health` payload:
+/// - `Some(true)`: marks the peer's worker socket ready, resets eligible exponential backoff, and
+///   emits a recovery notification if an unavailability warning was previously raised.
+/// - `Some(false)`: marks the peer's worker socket unavailable so `collect_eligible_workers` skips
+///   it before any live job fails, and emits a deduplicated warning notification for enabled workers.
+/// - `None` (older peer release without `worker_socket_ready`): clears cached socket readiness
+///   without resetting active dispatch backoff so older mixed-version peers keep working safely.
+pub(crate) async fn handle_remote_health_worker_readiness(
+    runtime: &PeerRuntime,
+    link: &PeerLink,
+    worker_socket_ready: Option<bool>,
+) {
+    match worker_socket_ready {
+        Some(true) => {
+            runtime
+                .transcode_state
+                .record_health_probe_worker_ready(&link.id, runtime.now());
+            let was_notified_down = runtime
+                .transcode_state
+                .notified_remote_worker_down
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&link.id);
+            if was_notified_down {
+                runtime
+                    .db
+                    .emit_notification(
+                        "info",
+                        format!("Transcode worker recovered: {}", link.name),
+                        format!(
+                            "Remote transcode worker socket on {} is ready again.",
+                            link.name
+                        ),
+                    )
+                    .await;
+            }
+        }
+        Some(false) => {
+            runtime
+                .transcode_state
+                .record_remote_worker_socket_ready(&link.id, Some(false));
+            let server = runtime.local_server_name();
+            let link_id = link.id.clone();
+            let worker_enabled = runtime
+                .db
+                .read(&server, "health_worker_ready_check", move |conn| {
+                    Ok(db_peers::get_transcode_worker(conn, &link_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|w| w.enabled))
+                })
+                .await
+                .unwrap_or(false);
+            if worker_enabled {
+                let should_notify = runtime
+                    .transcode_state
+                    .notified_remote_worker_down
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(link.id.clone());
+                if should_notify {
+                    runtime
+                        .db
+                        .emit_notification(
+                            "warning",
+                            format!("Transcode worker unavailable: {}", link.name),
+                            format!(
+                                "Remote transcode worker socket on {} is not ready; jobs will fall back to other eligible workers or local transcoding until af-transcode-worker.service recovers.",
+                                link.name
+                            ),
+                        )
+                        .await;
+                }
+            }
+        }
+        None => {
+            runtime
+                .transcode_state
+                .record_remote_worker_socket_ready(&link.id, None);
+        }
     }
 }
 
@@ -3075,10 +3384,24 @@ async fn connect_tunnel_transcode_ws(
         })?;
 
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-        return Err(TunnelWsConnectError::Rejected(
-            resp.status(),
-            "Worker rejected WebSocket upgrade".to_string(),
-        ));
+        let status = resp.status();
+        let detail = match tokio::time::timeout(
+            remaining().min(Duration::from_millis(200)),
+            http_body_util::BodyExt::collect(http_body_util::Limited::new(resp.into_body(), 4096)),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => {
+                let bytes = collected.to_bytes();
+                serde_json::from_slice::<PeerErrorBody>(&bytes)
+                    .ok()
+                    .map(|body| body.message)
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| "Worker rejected WebSocket upgrade".to_string())
+            }
+            _ => "Worker rejected WebSocket upgrade".to_string(),
+        };
+        return Err(TunnelWsConnectError::Rejected(status, detail));
     }
 
     let upgrade_ok = resp
@@ -3397,6 +3720,78 @@ pub(crate) async fn handle_tunnel_transcode_jobs(
         }
     };
 
+    // 7. Connect to the local worker Unix socket BEFORE upgrading to WebSocket 101.
+    //    If `af-transcode-worker.service` is stopped, crashed, or unresponsive, reject with HTTP
+    //    503 Service Unavailable so the dispatcher sees a definite pre-Start refusal and cleanly
+    //    fails over to another worker or `Frame::RunLocal` (works with all dispatcher versions).
+    let worker_socket_path = runtime.transcode_state.worker_socket_path();
+    let worker_stream = match tokio::time::timeout(
+        WORKER_SOCKET_CONNECT_TIMEOUT,
+        UnixStream::connect(&worker_socket_path),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            let msg = format!(
+                "local transcode worker socket unavailable ({}): {err}",
+                worker_socket_path.display()
+            );
+            runtime
+                .db
+                .record_audit(
+                    verified.run_as_user_id,
+                    verified.run_as_username.clone(),
+                    "peer_transcode_job_failed".to_string(),
+                    "peer_grant".to_string(),
+                    verified.grant.id.clone(),
+                    format!(
+                        "Rejected transcode job from {} before WebSocket upgrade (request_id={}, reason={msg})",
+                        verified.auth.link.name, verified.request_id
+                    ),
+                    verified.source_ip_str.clone(),
+                    String::new(),
+                )
+                .await;
+            return PeerError::transcode_worker_unavailable(
+                &local_server,
+                "tunnel_transcode_ws",
+                msg,
+                "Ensure af-transcode-worker.service is active and listening on its Unix socket",
+            )
+            .into_response();
+        }
+        Err(_) => {
+            let msg = format!(
+                "timed out connecting to local transcode worker socket ({})",
+                worker_socket_path.display()
+            );
+            runtime
+                .db
+                .record_audit(
+                    verified.run_as_user_id,
+                    verified.run_as_username.clone(),
+                    "peer_transcode_job_failed".to_string(),
+                    "peer_grant".to_string(),
+                    verified.grant.id.clone(),
+                    format!(
+                        "Rejected transcode job from {} before WebSocket upgrade (request_id={}, reason={msg})",
+                        verified.auth.link.name, verified.request_id
+                    ),
+                    verified.source_ip_str.clone(),
+                    String::new(),
+                )
+                .await;
+            return PeerError::transcode_worker_unavailable(
+                &local_server,
+                "tunnel_transcode_ws",
+                msg,
+                "Check af-transcode-worker.service responsiveness and Unix socket health",
+            )
+            .into_response();
+        }
+    };
+
     // Subscribe to revocations BEFORE upgrading so no revocation between auth and upgrade is missed.
     let rev_rx = runtime.subscribe_revocations();
 
@@ -3424,6 +3819,7 @@ pub(crate) async fn handle_tunnel_transcode_jobs(
             relay_worker_ws_session(
                 runtime_c,
                 socket,
+                worker_stream,
                 ws_permit,
                 verified.auth.link,
                 verified.grant.id,
@@ -4649,6 +5045,7 @@ async fn is_inbound_transcode_grant_still_active(
 async fn relay_worker_ws_session(
     runtime: Arc<PeerRuntime>,
     socket: WebSocket,
+    worker_stream: UnixStream,
     _ws_permit: OwnedSemaphorePermit,
     link: PeerLink,
     grant_id: String,
@@ -4662,76 +5059,10 @@ async fn relay_worker_ws_session(
 
     // Re-check immediately after upgrade in case revocation landed right before upgrade finished.
     if !is_inbound_transcode_grant_still_active(&runtime, &link.id, &grant_id).await {
+        drop(worker_stream);
         let _ = ws_sink.send(AxumWsMessage::Close(None)).await;
         return;
     }
-
-    let worker_socket_path = runtime.transcode_state.worker_socket_path();
-    let worker_stream = match tokio::time::timeout(
-        WORKER_SOCKET_CONNECT_TIMEOUT,
-        UnixStream::connect(&worker_socket_path),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => {
-            let msg = format!(
-                "local transcode worker socket unavailable ({}): {err}",
-                worker_socket_path.display()
-            );
-            if let Ok(payload) = encode_frame_payload(&Frame::Error {
-                kind: ErrorKind::WorkerFailed,
-                message: msg.clone(),
-            }) {
-                let _ = ws_sink.send(AxumWsMessage::Binary(payload)).await;
-            }
-            let _ = ws_sink.send(AxumWsMessage::Close(None)).await;
-            runtime
-                .db
-                .record_audit(
-                    run_as_user_id,
-                    run_as_username,
-                    "peer_transcode_job_failed".to_string(),
-                    "peer_grant".to_string(),
-                    grant_id,
-                    format!(
-                        "Transcode job from {} failed before worker connect (request_id={request_id}, reason={msg})",
-                        link.name
-                    ),
-                    source_ip,
-                    String::new(),
-                )
-                .await;
-            return;
-        }
-        Err(_) => {
-            let msg = "timed out connecting to local transcode worker socket".to_string();
-            if let Ok(payload) = encode_frame_payload(&Frame::Error {
-                kind: ErrorKind::WorkerFailed,
-                message: msg.clone(),
-            }) {
-                let _ = ws_sink.send(AxumWsMessage::Binary(payload)).await;
-            }
-            let _ = ws_sink.send(AxumWsMessage::Close(None)).await;
-            runtime
-                .db
-                .record_audit(
-                    run_as_user_id,
-                    run_as_username,
-                    "peer_transcode_job_failed".to_string(),
-                    "peer_grant".to_string(),
-                    grant_id,
-                    format!(
-                        "Transcode job from {} failed (request_id={request_id}, reason={msg})",
-                        link.name
-                    ),
-                    source_ip,
-                    String::new(),
-                )
-                .await;
-            return;
-        }
-    };
 
     let (mut worker_reader, mut worker_writer) = worker_stream.into_split();
 
@@ -5334,6 +5665,13 @@ async fn collect_eligible_workers(
             continue;
         };
         if !received_grant.access.transcoding.allows_write() {
+            continue;
+        }
+        if runtime
+            .transcode_state
+            .remote_worker_socket_ready_for(&link.id)
+            == Some(false)
+        {
             continue;
         }
         if runtime
@@ -6325,15 +6663,18 @@ async fn handle_dispatcher_connection(
         let (mut ws_reader, mut ws_writer) = match ws_pair {
             Ok(pair) => pair,
             Err(err) => {
+                let backoff_secs = runtime.transcode_state.mark_worker_unhealthy_with_cause(
+                    &candidate.link.id,
+                    runtime.now(),
+                    WorkerUnhealthyCause::PreStartUnavailable,
+                );
                 tracing::warn!(
                     link_id = %candidate.link.id,
                     peer = %candidate.link.name,
                     error = %err.message(),
-                    "Transcode worker unreachable before Start; marking unhealthy for 60s"
+                    backoff_secs,
+                    "Transcode worker unreachable or refused before Start; marking unhealthy"
                 );
-                runtime
-                    .transcode_state
-                    .mark_worker_unhealthy(&candidate.link.id, runtime.now());
                 drop(slot_guard);
                 continue;
             }
@@ -6345,18 +6686,22 @@ async fn handle_dispatcher_connection(
         // Transmit Frame::Start over WebSocket.
         match ws_writer.write_binary(&start_payload, start_deadline).await {
             Ok(()) => {
-                // COMMITTED REMOTE START BOUNDARY: NEVER send Frame::RunLocal from this point on!
+                // COMMITTED REMOTE START BOUNDARY: only an explicit guaranteed pre-spawn
+                // `ErrorKind::WorkerUnavailable` before `Started` may fall back to `RunLocal`.
             }
             Err(WsWriteError::BeforeAnyBytesSent(msg)) => {
+                let backoff_secs = runtime.transcode_state.mark_worker_unhealthy_with_cause(
+                    &candidate.link.id,
+                    runtime.now(),
+                    WorkerUnhealthyCause::PreStartUnavailable,
+                );
                 tracing::warn!(
                     link_id = %candidate.link.id,
                     peer = %candidate.link.name,
                     error = %msg,
-                    "Transcode worker write failed before any bytes sent; marking unhealthy for 60s"
+                    backoff_secs,
+                    "Transcode worker write failed before any bytes sent; marking unhealthy"
                 );
-                runtime
-                    .transcode_state
-                    .mark_worker_unhealthy(&candidate.link.id, runtime.now());
                 drop(ws_writer);
                 drop(ws_reader);
                 drop(slot_guard);
@@ -6364,15 +6709,18 @@ async fn handle_dispatcher_connection(
             }
             Err(WsWriteError::AfterBytesWritten(msg)) => {
                 // Ambiguous partial/post-send failure: NEVER send Frame::RunLocal!
+                let backoff_secs = runtime.transcode_state.mark_worker_unhealthy_with_cause(
+                    &candidate.link.id,
+                    runtime.now(),
+                    WorkerUnhealthyCause::PostStartFailure,
+                );
                 tracing::warn!(
                     link_id = %candidate.link.id,
                     peer = %candidate.link.name,
                     error = %msg,
+                    backoff_secs,
                     "Ambiguous failure transmitting Start frame to worker; aborting without local fallback"
                 );
-                runtime
-                    .transcode_state
-                    .mark_worker_unhealthy(&candidate.link.id, runtime.now());
                 ws_writer.write_close(1011, KILL_SIGNAL_WRITE_TIMEOUT).await;
                 let _ = tokio::time::timeout(
                     KILL_SIGNAL_WRITE_TIMEOUT,
@@ -6409,8 +6757,12 @@ async fn handle_dispatcher_connection(
             wait_for_worker_started(&mut ws_reader, &mut ws_writer, start_deadline).await;
         match started_outcome {
             Ok(()) => {
-                // Worker confirmed process launch! Deliver Frame::Started to the shim FIRST so
-                // SQLite write contention never eats into the shim's 2,000 ms handshake deadline.
+                // Worker confirmed process launch! Reset any backoff state on this worker and
+                // deliver Frame::Started to the shim FIRST so SQLite write contention never eats
+                // into the shim's 2,000 ms handshake deadline.
+                runtime
+                    .transcode_state
+                    .clear_worker_unhealthy(&candidate.link.id);
                 let mut job_row = TranscodeJob {
                     id: job_id,
                     link_id: Some(candidate.link.id.clone()),
@@ -6460,9 +6812,11 @@ async fn handle_dispatcher_connection(
                 .await;
 
                 if mark_unhealthy {
-                    runtime
-                        .transcode_state
-                        .mark_worker_unhealthy(&candidate.link.id, runtime.now());
+                    runtime.transcode_state.mark_worker_unhealthy_with_cause(
+                        &candidate.link.id,
+                        runtime.now(),
+                        WorkerUnhealthyCause::PostStartFailure,
+                    );
                 }
 
                 job_row.ended_at = Some(runtime.now().to_rfc3339());
@@ -6471,17 +6825,44 @@ async fn handle_dispatcher_connection(
                 drop(slot_guard);
                 return;
             }
-            Err((err_kind, err_msg)) => {
-                // POST-START FAILURE: NEVER send Frame::RunLocal!
+            Err((err_kind, err_msg)) if err_kind.is_guaranteed_pre_spawn() => {
+                // Definite pre-spawn rejection (e.g. `ErrorKind::WorkerUnavailable`): the worker
+                // guaranteed `Command::spawn()` was never invoked, so trying the next candidate or
+                // falling back to `Frame::RunLocal` preserves the no-duplicate-encode invariant.
+                let backoff_secs = runtime.transcode_state.mark_worker_unhealthy_with_cause(
+                    &candidate.link.id,
+                    runtime.now(),
+                    WorkerUnhealthyCause::PreStartUnavailable,
+                );
                 tracing::warn!(
                     link_id = %candidate.link.id,
                     peer = %candidate.link.name,
+                    error_kind = ?err_kind,
                     error = %err_msg,
+                    backoff_secs,
+                    "Worker reported definite pre-spawn unavailability; trying next candidate or local fallback"
+                );
+                ws_writer.write_close(1000, KILL_SIGNAL_WRITE_TIMEOUT).await;
+                drop(ws_writer);
+                drop(ws_reader);
+                drop(slot_guard);
+                continue;
+            }
+            Err((err_kind, err_msg)) => {
+                // POST-START FAILURE: NEVER send Frame::RunLocal!
+                let backoff_secs = runtime.transcode_state.mark_worker_unhealthy_with_cause(
+                    &candidate.link.id,
+                    runtime.now(),
+                    WorkerUnhealthyCause::PostStartFailure,
+                );
+                tracing::warn!(
+                    link_id = %candidate.link.id,
+                    peer = %candidate.link.name,
+                    error_kind = ?err_kind,
+                    error = %err_msg,
+                    backoff_secs,
                     "Worker failed or timed out after Start before Started; aborting without local fallback"
                 );
-                runtime
-                    .transcode_state
-                    .mark_worker_unhealthy(&candidate.link.id, runtime.now());
                 if let Ok(kill_bytes) = encode_frame_payload(&Frame::Signal(SignalKind::Kill)) {
                     let _ = ws_writer
                         .write_binary(
@@ -7336,6 +7717,8 @@ pub struct TranscodeWorkerView {
     pub effective_max_jobs: usize,
     pub active_jobs: usize,
     pub unhealthy_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_socket_ready: Option<bool>,
     pub ffmpeg_version: Option<String>,
     pub package_version: Option<String>,
     pub ffmpeg_mismatch: bool,
@@ -7874,6 +8257,9 @@ async fn build_transcode_config_response_with_inspection(
         let parity_error = db_w.and_then(|w| w.parity_error.clone());
 
         let active_jobs = runtime.transcode_state.active_jobs_for(&link.id);
+        let worker_socket_ready = runtime
+            .transcode_state
+            .remote_worker_socket_ready_for(&link.id);
         let unhealthy_until_dt = runtime
             .transcode_state
             .active_unhealthy_until(&link.id, now);
@@ -7965,10 +8351,15 @@ async fn build_transcode_config_response_with_inspection(
                         .unwrap_or_else(|| "Path parity test has not passed".to_string()),
                 ),
             )
+        } else if worker_socket_ready == Some(false) {
+            (
+                false,
+                Some("Remote transcode worker socket is unavailable".to_string()),
+            )
         } else if unhealthy_until.is_some() {
             (
                 false,
-                Some("Worker is temporarily marked unhealthy (60s cooldown)".to_string()),
+                Some("Worker is temporarily marked unhealthy (backoff cooldown)".to_string()),
             )
         } else if alignment.mismatch {
             (false, alignment.message.clone())
@@ -8005,6 +8396,7 @@ async fn build_transcode_config_response_with_inspection(
             effective_max_jobs,
             active_jobs,
             unhealthy_until,
+            worker_socket_ready,
             ffmpeg_version,
             package_version,
             ffmpeg_mismatch: alignment.mismatch,

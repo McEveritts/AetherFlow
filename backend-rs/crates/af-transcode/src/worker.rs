@@ -1204,11 +1204,31 @@ async fn handle_connection(
 ) {
     let (mut reader, mut writer) = stream.into_split();
 
+    if *shutdown_rx.borrow() {
+        send_error_and_close(
+            &mut writer,
+            ErrorKind::WorkerUnavailable,
+            "worker is shutting down before job start".to_string(),
+            config.frame_write_timeout,
+        )
+        .await;
+        return;
+    }
+
     // Wait for initial Frame::Start within bounded timeout BEFORE acquiring an execution
     // job permit so idle/slow pre-Start connections cannot starve active transcode slots.
     let first_frame = tokio::select! {
         biased;
-        _ = shutdown_rx.changed() => return,
+        _ = shutdown_rx.changed() => {
+            send_error_and_close(
+                &mut writer,
+                ErrorKind::WorkerUnavailable,
+                "worker is shutting down before job start".to_string(),
+                config.frame_write_timeout,
+            )
+            .await;
+            return;
+        }
         res = tokio::time::timeout(config.start_frame_timeout, read_frame(&mut reader)) => res,
     };
 
@@ -1452,6 +1472,20 @@ async fn handle_connection(
             &mut writer,
             ErrorKind::InvalidRequest,
             format!("adapted worker arguments failed safety validation: {reason}"),
+            config.frame_write_timeout,
+        )
+        .await;
+        return;
+    }
+
+    // Final pre-spawn shutdown check: if shutdown started during validation, refuse strictly
+    // before `cmd.spawn()` with `ErrorKind::WorkerUnavailable` so the dispatcher can safely
+    // fail over or fall back locally without risking duplicate ffmpeg execution.
+    if *shutdown_rx.borrow() {
+        send_error_and_close(
+            &mut writer,
+            ErrorKind::WorkerUnavailable,
+            "worker is shutting down before spawning ffmpeg".to_string(),
             config.frame_write_timeout,
         )
         .await;

@@ -28,8 +28,8 @@ use crate::snapshot::{
     create_state_snapshot, restore_state_if_corrupted, RestoreReport, SnapshotReport,
 };
 use crate::symlink::{
-    atomic_replace_symlink, canonicalize_preserve_normal, cleanup_old_releases,
-    perform_symlink_swap, prune_old_releases, read_current_link_target,
+    atomic_replace_symlink, canonicalize_preserve_normal, collect_enabled_unit_referenced_releases,
+    perform_symlink_swap, prune_old_releases_with_protected, read_current_link_target,
     read_previous_release_in_roots, validate_previous_release_target, write_previous_release,
 };
 use chrono::Utc;
@@ -948,10 +948,20 @@ where
             ),
         );
         let mut pruned_releases = Vec::new();
-        if let Err(error) = prune_old_releases(
+        let logical_releases = Path::new("/opt/AetherFlow/releases");
+        let protected_by_units = collect_enabled_unit_referenced_releases(
+            &cfg.systemd_units_dst,
+            &cfg.releases_dir,
+            Some(logical_releases),
+            cfg.isolated_root.is_none()
+                && cfg.systemd_units_dst == Path::new("/etc/systemd/system"),
+        );
+        if let Err(error) = prune_old_releases_with_protected(
             &cfg.releases_dir,
             &cfg.current_link,
             cfg.max_releases,
+            &protected_by_units,
+            Some(&cfg.log_file),
             &mut pruned_releases,
         ) {
             append_jsonl_log(
@@ -1438,16 +1448,28 @@ where
                 cfg.max_releases
             ),
         );
-        let pruned_releases =
-            match cleanup_old_releases(&cfg.releases_dir, &cfg.current_link, cfg.max_releases) {
-                Ok(pruned) => pruned,
-                Err(err) => {
-                    recovery.phase = ReleasePhase::Failed;
-                    recovery.last_error = Some(err.to_string());
-                    let _ = recovery.save(&cfg.releases_dir);
-                    return Err(err);
-                }
-            };
+        let mut pruned_releases = Vec::new();
+        let logical_releases = Path::new("/opt/AetherFlow/releases");
+        let protected_by_units = collect_enabled_unit_referenced_releases(
+            &cfg.systemd_units_dst,
+            &cfg.releases_dir,
+            Some(logical_releases),
+            cfg.isolated_root.is_none()
+                && cfg.systemd_units_dst == Path::new("/etc/systemd/system"),
+        );
+        if let Err(err) = prune_old_releases_with_protected(
+            &cfg.releases_dir,
+            &cfg.current_link,
+            cfg.max_releases,
+            &protected_by_units,
+            Some(&cfg.log_file),
+            &mut pruned_releases,
+        ) {
+            recovery.phase = ReleasePhase::Failed;
+            recovery.last_error = Some(err.to_string());
+            let _ = recovery.save(&cfg.releases_dir);
+            return Err(err);
+        }
         append_jsonl_log(
             &cfg.log_file,
             "INFO",

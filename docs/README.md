@@ -25,6 +25,7 @@ Documentation index for **AetherFlow v4.0.7** — a 12-crate Rust bare-metal con
 | [Upgrading Guide](./upgrading.md) | `stable`/`nightly` channels, v3.2.x → v4.0.0 cutover, Migration 26 breaking change (legacy cluster removal), source builds, and rollback. |
 | [Self-Update Lifecycle](./self-update.md) | Per-launch transient systemd units (`aetherflow-self-update-*.service`), durable receipts, running-binary checks, and recovery. |
 | [Troubleshooting & FAQ](./troubleshooting.md) | Diagnostics for systemd units, WebSockets, runner IPC, `AES_MASTER_KEY`, `ProtectSystem=strict`, APT locks, and Peer Clustering. |
+| [Incident Postmortem: 2026-12-13 Peer Transcode Cascade](./incidents/2026-12-13-peer-transcode-fallback-cascade.md) | Root-cause analysis of the peer transcode fail-closed cascade with Jellyfin 12.4 and Apache/libapr, plus pre-upgrade fallback, worker health, backoff, and release pruning fixes. |
 | [Security Guide](./security.md) | Sessions, TOTP 2FA, Subdomain Gateway and `.aether.local` auth, plugin `DynamicUser=yes` isolation, Peer Clustering trust boundaries, and CI gates. |
 | [Threat Model](./threat_model.md) | CWE mapping, Peer Clustering and plugin trust boundaries, SSRF/host-header defenses, and residual risk matrix. |
 | [Security Policy](../SECURITY.md) | Supported versions, in-scope components, and private vulnerability disclosure process. |

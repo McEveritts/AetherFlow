@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tarfile
 import time
@@ -1164,6 +1165,9 @@ os.execvp(inner[0], inner)
             "ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo\n",
             worker_text,
         )
+        self.assertIn("StartLimitIntervalSec=120\n", worker_text)
+        self.assertIn("StartLimitBurst=5\n", worker_text)
+        self.assertIn("SyslogIdentifier=af-transcode-worker\n", worker_text)
         self.assertIn(f"ExecStart={self.current}/bin/af-transcode worker\n", worker_text)
 
         # 5. API drop-in migrated from jellyfin to af-transcode
@@ -1302,6 +1306,9 @@ os.execvp(inner[0], inner)
 
         worker_text = worker_unit.read_text()
         self.assertEqual(worker_text.splitlines()[0], canonical_header)
+        self.assertIn("StartLimitIntervalSec=120\n", worker_text)
+        self.assertIn("StartLimitBurst=5\n", worker_text)
+        self.assertIn("SyslogIdentifier=af-transcode-worker\n", worker_text)
         self.assertIn(f"ExecStart={self.current}/bin/af-transcode worker\n", worker_text)
         self.assertNotIn("1775000000", worker_text)
 
@@ -1966,6 +1973,97 @@ os.execvp(inner[0], inner)
         self.assertNotEqual(res_trav.returncode, 0, res_trav.stdout + res_trav.stderr)
         self.assertFalse(traversal_marker.exists(), "CURRENT_LINK with '..' traversal must never execute target binary")
         self.assertIn("Refusing parent traversal in current release link", log_file.read_text())
+
+    def test_cleanup_never_prunes_release_referenced_by_enabled_unit_execstart(self):
+        for epoch in ("1700000100", "1700000200", "1700000300", "1700000400", "1700000500"):
+            (self.releases / epoch / "bin").mkdir(parents=True)
+        self.current.symlink_to(self.releases / "1700000500")
+        (self.releases / ".previous_release").write_text(str(self.releases / "1700000400") + "\n")
+
+        wants_dir = self.units / "multi-user.target.wants"
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        worker_unit = self.units / "af-transcode-worker.service"
+        worker_unit.write_text(
+            "[Unit]\nDescription=Pinned Worker\n"
+            "[Service]\nExecStart=/opt/AetherFlow/releases/1700000100/bin/af-transcode worker\n"
+        )
+        (wants_dir / "af-transcode-worker.service").symlink_to(worker_unit)
+
+        dropin_unit = self.units / "custom-helper.service"
+        dropin_unit.write_text("[Unit]\nDescription=Helper\n[Service]\nExecStart=/bin/true\n")
+        dropin_dir = self.units / "custom-helper.service.d"
+        dropin_dir.mkdir(parents=True, exist_ok=True)
+        (dropin_dir / "override.conf").write_text(
+            f"[Service]\nExecStart=\nExecStart=-{self.releases}/1700000200/bin/af-transcode worker\n"
+        )
+        (wants_dir / "custom-helper.service").symlink_to(dropin_unit)
+
+        # Disabled unit referencing 1700000300 must not prevent pruning 1700000300.
+        (self.units / "disabled-helper.service").write_text(
+            "[Unit]\nDescription=Disabled\n"
+            "[Service]\nExecStart=/opt/AetherFlow/releases/1700000300/bin/af-transcode worker\n"
+        )
+
+        res = self.run_manager("cleanup", MAX_RELEASES="3")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((self.releases / "1700000100").is_dir())
+        self.assertTrue((self.releases / "1700000200").is_dir())
+        self.assertFalse((self.releases / "1700000300").exists())
+        combined = res.stdout + res.stderr
+        self.assertIn("Skipping prune of release", combined)
+        self.assertIn("af-transcode-worker.service", combined)
+        self.assertIn("custom-helper.service", combined)
+
+    def test_post_deploy_worker_socket_check_passes_fails_active_and_warns_enabled(self):
+        self.prepare_live_units()
+        sock_path = self.root / "w.sock"
+
+        # 1. Active worker with a real listening Unix socket -> PASSES.
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(sock_path))
+            srv.listen(1)
+            res_ok = self.run_manager(
+                "deploy",
+                "--channel",
+                "stable",
+                TEST_TRANSCODE_WORKER_ACTIVE="1",
+                TEST_TRANSCODE_WORKER_ENABLED="1",
+                TRANSCODE_WORKER_SOCK=str(sock_path),
+                TRANSCODE_WORKER_SOCK_WAIT_SECS="0",
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertIn("Post-deploy check PASSED", res_ok.stdout + res_ok.stderr)
+        finally:
+            srv.close()
+            if sock_path.exists():
+                sock_path.unlink()
+
+        # 2. Active worker whose worker.sock is missing -> FAILS deploy (and rolls back).
+        res_fail = self.run_manager(
+            "deploy",
+            "--channel",
+            "stable",
+            TEST_TRANSCODE_WORKER_ACTIVE="1",
+            TEST_TRANSCODE_WORKER_ENABLED="1",
+            TRANSCODE_WORKER_SOCK=str(sock_path),
+            TRANSCODE_WORKER_SOCK_WAIT_SECS="0",
+        )
+        self.assertNotEqual(res_fail.returncode, 0, res_fail.stdout + res_fail.stderr)
+        self.assertIn("Post-deploy check FAILED", res_fail.stdout + res_fail.stderr)
+
+        # 3. Inactive-but-enabled worker whose worker.sock is missing -> WARNS and succeeds.
+        res_warn = self.run_manager(
+            "deploy",
+            "--channel",
+            "stable",
+            TEST_TRANSCODE_WORKER_ACTIVE="0",
+            TEST_TRANSCODE_WORKER_ENABLED="1",
+            TRANSCODE_WORKER_SOCK=str(sock_path),
+            TRANSCODE_WORKER_SOCK_WAIT_SECS="0",
+        )
+        self.assertEqual(res_warn.returncode, 0, res_warn.stdout + res_warn.stderr)
+        self.assertIn("Post-deploy check WARNING", res_warn.stdout + res_warn.stderr)
 
 
 if __name__ == "__main__":

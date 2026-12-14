@@ -2356,3 +2356,237 @@ fn stage3_reconcile_handoff_handles_trailing_slash_current_link_and_symlink_targ
         .expect("handoff must succeed with trailing-slash current_link and symlink target");
     assert!(!rep.any_changes());
 }
+
+#[cfg(unix)]
+#[test]
+fn prune_never_deletes_release_referenced_by_enabled_unit_execstart_or_dropin() {
+    use std::os::unix::fs::symlink;
+
+    let sb = TempSandbox::new("prune-protect-unit-execstart");
+    let cfg = ReleaseConfig::for_root(sb.path());
+    for epoch in [
+        "1700000100",
+        "1700000200",
+        "1700000300",
+        "1700000400",
+        "1700000500",
+    ] {
+        fs::create_dir_all(cfg.releases_dir.join(epoch).join("bin")).unwrap();
+    }
+    symlink(cfg.releases_dir.join("1700000500"), &cfg.current_link).unwrap();
+    crate::symlink::write_previous_release(&cfg.releases_dir, &cfg.releases_dir.join("1700000400"))
+        .unwrap();
+
+    fs::create_dir_all(&cfg.systemd_units_dst).unwrap();
+    let wants_dir = cfg.systemd_units_dst.join("multi-user.target.wants");
+    fs::create_dir_all(&wants_dir).unwrap();
+
+    // 1. Enabled worker unit pinning epoch 1700000100 (using logical /opt/AetherFlow/releases path).
+    let worker_unit = cfg.systemd_units_dst.join("af-transcode-worker.service");
+    fs::write(
+        &worker_unit,
+        "[Unit]\nDescription=Pinned Worker\n[Service]\nExecStart=/opt/AetherFlow/releases/1700000100/bin/af-transcode worker\n",
+    )
+    .unwrap();
+    symlink(&worker_unit, wants_dir.join("af-transcode-worker.service")).unwrap();
+
+    // 2. Enabled unit whose drop-in overrides ExecStart to pin epoch 1700000200.
+    let custom_unit = cfg.systemd_units_dst.join("custom-helper.service");
+    fs::write(
+        &custom_unit,
+        "[Unit]\nDescription=Helper\n[Service]\nExecStart=/bin/true\n",
+    )
+    .unwrap();
+    let custom_dropin_dir = cfg.systemd_units_dst.join("custom-helper.service.d");
+    fs::create_dir_all(&custom_dropin_dir).unwrap();
+    fs::write(
+        custom_dropin_dir.join("override.conf"),
+        format!(
+            "[Service]\nExecStart=\nExecStart=-{}/1700000200/bin/af-transcode worker\n",
+            cfg.releases_dir.display()
+        ),
+    )
+    .unwrap();
+    symlink(&custom_unit, wants_dir.join("custom-helper.service")).unwrap();
+
+    // 3. Disabled unit referencing epoch 1700000300 (NOT in *.wants -> must NOT block pruning).
+    fs::write(
+        cfg.systemd_units_dst.join("disabled-helper.service"),
+        "[Unit]\nDescription=Disabled\n[Service]\nExecStart=/opt/AetherFlow/releases/1700000300/bin/af-transcode worker\n",
+    )
+    .unwrap();
+
+    let protected = crate::symlink::collect_enabled_unit_referenced_releases(
+        &cfg.systemd_units_dst,
+        &cfg.releases_dir,
+        Some(std::path::Path::new("/opt/AetherFlow/releases")),
+        false,
+    );
+    let canon_100 =
+        crate::symlink::canonicalize_preserve_normal(&cfg.releases_dir.join("1700000100"));
+    let canon_200 =
+        crate::symlink::canonicalize_preserve_normal(&cfg.releases_dir.join("1700000200"));
+    let canon_300 =
+        crate::symlink::canonicalize_preserve_normal(&cfg.releases_dir.join("1700000300"));
+    assert_eq!(
+        protected.get(&canon_100),
+        Some(&vec!["af-transcode-worker.service".to_string()])
+    );
+    assert_eq!(
+        protected.get(&canon_200),
+        Some(&vec!["custom-helper.service".to_string()])
+    );
+    assert!(!protected.contains_key(&canon_300));
+
+    let mut pruned = Vec::new();
+    crate::symlink::prune_old_releases_with_protected(
+        &cfg.releases_dir,
+        &cfg.current_link,
+        3,
+        &protected,
+        Some(&cfg.log_file),
+        &mut pruned,
+    )
+    .unwrap();
+
+    assert!(
+        cfg.releases_dir.join("1700000100").is_dir(),
+        "release referenced by enabled af-transcode-worker.service must NEVER be pruned"
+    );
+    assert!(
+        cfg.releases_dir.join("1700000200").is_dir(),
+        "release referenced by enabled unit drop-in ExecStart must NEVER be pruned"
+    );
+    assert!(
+        !cfg.releases_dir.join("1700000300").exists(),
+        "release referenced only by a disabled unit should still be pruned"
+    );
+    assert_eq!(pruned, vec![cfg.releases_dir.join("1700000300")]);
+    let log_text = fs::read_to_string(&cfg.log_file).unwrap();
+    assert!(log_text.contains("Skipping prune of release"));
+    assert!(log_text.contains("af-transcode-worker.service"));
+    assert!(log_text.contains("custom-helper.service"));
+}
+
+#[cfg(unix)]
+#[test]
+fn post_deploy_worker_socket_check_enforces_active_and_warns_enabled_inactive() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let sb = TempSandbox::new("worker-sock-post-deploy");
+    let log_file = sb.path().join("deploy.log");
+    let fake_systemctl = sb.path().join("systemctl");
+    let sock_path = sb.path().join("worker.sock");
+
+    let write_ctl = |active_rc: i32, enabled_state: &str| {
+        fs::write(
+            &fake_systemctl,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   is-active) exit {active_rc} ;;\n\
+                   is-enabled) echo '{enabled_state}'; [ '{enabled_state}' = 'disabled' ] && exit 1 || exit 0 ;;\n\
+                 esac\n\
+                 exit 0\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // 1. Disabled + inactive -> Skipped even when socket is absent.
+    write_ctl(3, "disabled");
+    let skipped = crate::health::verify_transcode_worker_socket_ready_with_bin(
+        &fake_systemctl,
+        &sock_path,
+        true,
+        Duration::from_millis(10),
+        Duration::from_millis(5),
+        Some(&log_file),
+    )
+    .unwrap();
+    assert_eq!(skipped, crate::health::WorkerSocketCheckOutcome::Skipped);
+
+    // 2. Enabled + inactive + socket missing -> MissingWarned (does not fail deploy).
+    write_ctl(3, "enabled");
+    let warned = crate::health::verify_transcode_worker_socket_ready_with_bin(
+        &fake_systemctl,
+        &sock_path,
+        true,
+        Duration::from_millis(10),
+        Duration::from_millis(5),
+        Some(&log_file),
+    )
+    .unwrap();
+    assert_eq!(
+        warned,
+        crate::health::WorkerSocketCheckOutcome::MissingWarned
+    );
+    assert!(fs::read_to_string(&log_file)
+        .unwrap()
+        .contains("Post-deploy check WARNING"));
+
+    // 3. Active + socket missing -> Error (fails deploy).
+    write_ctl(0, "enabled");
+    let err = crate::health::verify_transcode_worker_socket_ready_with_bin(
+        &fake_systemctl,
+        &sock_path,
+        true,
+        Duration::from_millis(10),
+        Duration::from_millis(5),
+        Some(&log_file),
+    )
+    .expect_err("active worker without worker.sock must fail post-deploy check");
+    assert!(err.to_string().contains("worker socket"));
+
+    // 4. Active + real Unix socket present -> Present (PASSED).
+    let _listener = UnixListener::bind(&sock_path).unwrap();
+    let present = crate::health::verify_transcode_worker_socket_ready_with_bin(
+        &fake_systemctl,
+        &sock_path,
+        true,
+        Duration::from_millis(10),
+        Duration::from_millis(5),
+        Some(&log_file),
+    )
+    .unwrap();
+    assert_eq!(present, crate::health::WorkerSocketCheckOutcome::Present);
+    assert!(fs::read_to_string(&log_file)
+        .unwrap()
+        .contains("Post-deploy check PASSED"));
+}
+
+#[cfg(unix)]
+#[test]
+fn reconciled_worker_unit_includes_start_limit_and_syslog_identifier() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let sb = TempSandbox::new("worker-unit-start-limit");
+    let cfg = ReleaseConfig::for_root(sb.path());
+    let rel = cfg.releases_dir.join("1700000900");
+    fs::create_dir_all(rel.join("bin")).unwrap();
+    let bin = rel.join("bin/af-transcode");
+    fs::write(&bin, b"af-transcode").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&rel, &cfg.current_link).unwrap();
+
+    fs::create_dir_all(&cfg.systemd_units_dst).unwrap();
+    let worker_unit = cfg.systemd_units_dst.join("af-transcode-worker.service");
+    fs::write(
+        &worker_unit,
+        format!(
+            "{}\n[Unit]\nDescription=Old Worker\n[Service]\nUser=jellyfin\nExecStart=/opt/AetherFlow/releases/1700000001/bin/af-transcode worker\n",
+            af_models::peer_managed::PEER_MANAGED_HEADER
+        ),
+    )
+    .unwrap();
+
+    let report = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(report.worker_unit_changed);
+    let text = fs::read_to_string(&worker_unit).unwrap();
+    assert!(text.contains("StartLimitIntervalSec=120\n"));
+    assert!(text.contains("StartLimitBurst=5\n"));
+    assert!(text.contains("SyslogIdentifier=af-transcode-worker\n"));
+    assert!(text.contains("ExecStart=/opt/AetherFlow/current/bin/af-transcode worker\n"));
+}

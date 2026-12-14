@@ -442,6 +442,7 @@ async fn tunnel_health(
 
     let transcode_caps = super::transcode::cached_local_capabilities_nonblocking(&runtime);
     let local_load = super::transcode::cached_local_load_nonblocking(&runtime);
+    let worker_socket_ready = super::transcode::probe_local_worker_socket_ready(&runtime).await;
 
     (
         StatusCode::OK,
@@ -453,6 +454,7 @@ async fn tunnel_health(
             "capabilities": capabilities(),
             "transcode": transcode_caps,
             "load": local_load,
+            "worker_socket_ready": worker_socket_ready,
             "inbound_grant_generation": inbound_grant_generation,
         })),
     )

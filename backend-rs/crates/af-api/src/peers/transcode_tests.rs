@@ -10,11 +10,13 @@ use super::tests::{
 use super::transcode::LocalJobCounts;
 use super::transcode::{
     cleanup_revoked_link_transcode_best_effort, cleanup_revoked_link_transcode_locked,
-    cleanup_worker_transcode_mounts_for_link, ensure_dispatcher_started,
-    first_cross_app_isolation_violation, prune_old_transcode_jobs,
+    cleanup_worker_transcode_mounts_for_link, compute_worker_backoff_secs,
+    ensure_dispatcher_started, first_cross_app_isolation_violation,
+    handle_remote_health_worker_readiness, prune_old_transcode_jobs,
     reconcile_dispatcher_if_configured, resolve_enabled_app_for_peer_uid, stop_dispatcher,
     validate_worker_transcode_path_allowed, JellyfinFfmpegProbe, JellyfinFfmpegProbeOutcome,
     JellyfinPlaybackStatus, PeerTranscodeRunner, TranscodeRuntimeState, WorkerLoadSnapshot,
+    WorkerUnhealthyCause, WORKER_UNHEALTHY_COOLDOWN_SECS, WORKER_UNHEALTHY_MAX_COOLDOWN_SECS,
 };
 use super::{
     start_with_runtime, KeyedAsyncLockPool, PeerDb, PeerRunner, PeerRuntime, RevocationEvent,
@@ -32,7 +34,7 @@ use af_runner::{
 };
 use af_transcode::capabilities::{RenderNodeInfo, TranscodeCapabilities};
 use af_transcode::config::DEFAULT_WORKER_SOCKET_MODE;
-use af_transcode::protocol::{read_frame, write_frame, Frame, StartRequest};
+use af_transcode::protocol::{read_frame, write_frame, ErrorKind, Frame, StartRequest};
 use af_transcode::shim::{run_shim_protocol, LocalFallbackReason, ShimConfig, ShimDecision};
 use af_transcode::worker::{bind_worker_socket, serve_worker_listener, WorkerConfig};
 use axum::body::Body;
@@ -7403,4 +7405,849 @@ async fn f01_realistic_jellyfin_10_10_hls_offloads_through_dispatcher_and_worker
     let _ = w_task.await;
     rt_a.shutdown_all().await;
     rt_b.shutdown_all().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 20. Pre-Upgrade Worker Socket Check, Pre-Spawn WorkerUnavailable Fallback,
+//     Ambiguous Post-Start Fail-Closed & Exponential Backoff / Health Recovery
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn worker_socket_missing_returns_503_no_101_and_dispatcher_falls_back_locally() {
+    let ips = next_transcode_loopback_ips(2);
+    let (ip_a, ip_b) = (ips[0], ips[1]);
+    let clock = TestClock::new(1_801_200_000);
+    let tmp = ShortTempDir::new("miss503");
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
+    let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
+
+    let runner_a = FakePeerRunner::new(fixture_wg_pubkey(171), ip_a, 51821);
+    let runner_b = FakePeerRunner::new(fixture_wg_pubkey(172), ip_b, 51821);
+    let (rt_b, db_b) = build_transcode_runtime(
+        "storage-peer",
+        Arc::clone(&runner_b) as Arc<dyn PeerRunner>,
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_a, db_a) = build_transcode_runtime(
+        "controller-host",
+        Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
+        FakePeerTranscodeRunner::new_arc_jellyfin_enabled_for_current_uid(),
+        Arc::new(RouterPublicTransport {
+            target_runtime: Arc::clone(&rt_b),
+            client_ip: SocketAddr::from(([198, 51, 100, 71], 45071)),
+        }),
+        &clock,
+    );
+
+    let (a_link_id, b_link_id, _) =
+        pair_two_test_runtimes(&rt_a, &rt_b, ip_a, ip_b, "storage-peer").await;
+    let mut write_access = AccessMap::none();
+    write_access.transcoding = af_db::peers::AccessLevel::Write;
+    let (_, grant_token, _) = install_transcode_grant_pair(
+        &db_a,
+        &runner_a,
+        &a_link_id,
+        &db_b,
+        &b_link_id,
+        "controller-host",
+        write_access,
+        &clock.now().to_rfc3339(),
+    );
+    let link_token = runner_a
+        .state
+        .lock()
+        .unwrap()
+        .credentials
+        .get(&(PeerCredentialSlot::LinkToken, a_link_id.clone()))
+        .cloned()
+        .expect("held link token");
+
+    // Point worker runtime at a missing worker.sock (simulating stopped/crash-looping worker).
+    let worker_sock = tmp.path.join("w-missing.sock");
+    rt_b.transcode_state
+        .set_worker_socket_override(worker_sock.clone());
+
+    let caps = sample_caps(
+        Some("8.1.3-2-trixie"),
+        Some("8.1.3-Jellyfin"),
+        &["libx264"],
+        &[],
+    );
+    rt_a.transcode_state
+        .set_local_capabilities_override(Some(caps.clone()));
+    rt_b.transcode_state
+        .set_local_capabilities_override(Some(caps.clone()));
+    rt_a.transcode_state
+        .record_remote_capabilities(&a_link_id, caps);
+    db_peers::upsert_transcode_worker(
+        &db_a.lock().unwrap(),
+        &af_db::peers::TranscodeWorker {
+            link_id: a_link_id.clone(),
+            enabled: true,
+            weight: 10,
+            max_jobs: 2,
+            ffmpeg_version: Some("8.1.3-Jellyfin".to_string()),
+            encoders: Some(r#"["libx264"]"#.to_string()),
+            render_node: None,
+            parity_ok: true,
+            parity_error: None,
+        },
+    )
+    .unwrap();
+
+    // 1. Direct tunnel WebSocket upgrade request over the real TCP listener MUST fail with HTTP 503
+    //    BEFORE upgrading (never HTTP 101).
+    let b_port = *rt_a
+        .tunnel_port_overrides
+        .read()
+        .unwrap()
+        .get(&ip_b)
+        .expect("tunnel port override for storage-peer");
+    let raw_socket = tokio::net::TcpSocket::new_v4().unwrap();
+    raw_socket.bind(SocketAddr::new(ip_a, 0)).unwrap();
+    let mut tcp = raw_socket
+        .connect(SocketAddr::new(ip_b, b_port))
+        .await
+        .expect("connect to storage-peer tunnel listener");
+    let ws_key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0u8; 16]);
+    let upgrade_req = format!(
+        "GET /peer/v1/transcode/jobs HTTP/1.1\r\n\
+         Host: {ip_b}:{b_port}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         {HEADER_LINK_TOKEN}: {link_token}\r\n\
+         {HEADER_GRANT_TOKEN}: {grant_token}\r\n\
+         \r\n"
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut tcp, upgrade_req.as_bytes())
+        .await
+        .unwrap();
+    let mut raw_resp = Vec::new();
+    let mut buf = [0u8; 4096];
+    let resp_json: serde_json::Value = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut buf)
+                .await
+                .unwrap();
+            assert!(n > 0, "unexpected EOF before HTTP 503 JSON body completed");
+            raw_resp.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw_resp);
+            if let Some(sep) = text.find("\r\n\r\n") {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(text[sep + 4..].trim()) {
+                    break val;
+                }
+            }
+        }
+    })
+    .await
+    .expect("read HTTP 503 response");
+    let resp_text = String::from_utf8_lossy(&raw_resp);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 503 "),
+        "receiver must return HTTP 503 before WS 101 when worker.sock is missing; got: {resp_text}"
+    );
+    assert!(
+        !resp_text.starts_with("HTTP/1.1 101 "),
+        "receiver must never upgrade to 101 when worker.sock is missing"
+    );
+    assert_eq!(resp_json["code"], "TRANSCODE_WORKER_UNAVAILABLE");
+
+    // 2. End-to-end through the real dispatcher & shim: dispatcher receives HTTP 503 pre-Start,
+    //    marks worker unhealthy, and sends Frame::RunLocal cleanly (no exit 1!).
+    let disp_sock = tmp.path.join("d-miss503.sock");
+    rt_a.transcode_state
+        .set_dispatcher_socket_override(disp_sock.clone());
+    ensure_dispatcher_started(&rt_a).await.unwrap();
+
+    let shim_cfg = ShimConfig {
+        real_ffmpeg: fake_ffmpeg.clone(),
+        dispatcher_socket: disp_sock,
+        handshake_timeout: Duration::from_secs(2),
+        frame_write_timeout: Duration::from_secs(5),
+    };
+    {
+        let stdin_fd = make_stdin_pipe(b"");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(
+            dec,
+            ShimDecision::ExecLocal {
+                reason: LocalFallbackReason::DispatcherRunLocal
+            }
+        );
+        let jobs = wait_for_job_count(&db_a, 1).await;
+        assert!(jobs[0].ran_locally);
+        assert!(rt_a
+            .transcode_state
+            .active_unhealthy_until(&a_link_id, clock.now())
+            .is_some());
+        assert_eq!(
+            rt_a.transcode_state.worker_consecutive_failures(&a_link_id),
+            1
+        );
+    }
+    let worker_audits = audit_actions_list(&db_b);
+    assert!(
+        !worker_audits.contains(&"peer_transcode_job_started".to_string()),
+        "receiver must not log peer_transcode_job_started when refusing before upgrade: {worker_audits:?}"
+    );
+    assert!(worker_audits.contains(&"peer_transcode_job_failed".to_string()));
+
+    // 3. Health tick discovers worker_socket_ready=false on storage-peer, marks it ineligible in
+    //    GET /transcode, and emits deduplicated unavailability notifications on controller + worker.
+    run_health_tick(&rt_a).await;
+    run_health_tick(&rt_a).await;
+    run_health_tick(&rt_b).await;
+    run_health_tick(&rt_b).await;
+    assert_eq!(
+        rt_a.transcode_state
+            .remote_worker_socket_ready_for(&a_link_id),
+        Some(false)
+    );
+    let (st, cfg_body) = call_admin(&rt_a, Method::GET, "/transcode", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cfg_body["workers"][0]["worker_socket_ready"], false);
+    assert_eq!(cfg_body["workers"][0]["eligible"], false);
+    assert_eq!(
+        cfg_body["workers"][0]["ineligible_reason"],
+        "Remote transcode worker socket is unavailable"
+    );
+    let controller_down_notifs: Vec<_> = notification_rows(&db_a)
+        .into_iter()
+        .filter(|(title, _)| title.contains("Transcode worker unavailable"))
+        .collect();
+    assert_eq!(controller_down_notifs.len(), 1);
+    let local_down_notifs: Vec<_> = notification_rows(&db_b)
+        .into_iter()
+        .filter(|(title, _)| title == "Local transcode worker unavailable")
+        .collect();
+    assert_eq!(local_down_notifs.len(), 1);
+
+    // 4. Start the real worker on worker_sock -> next health tick observes worker_socket_ready=true,
+    //    resets backoff immediately, emits recovery notifications, and offloads the next job!
+    let (w_stop, w_task) = spawn_real_worker(worker_sock, fake_ffmpeg, 4);
+    run_health_tick(&rt_a).await;
+    run_health_tick(&rt_b).await;
+    assert_eq!(
+        rt_a.transcode_state
+            .remote_worker_socket_ready_for(&a_link_id),
+        Some(true)
+    );
+    assert!(
+        rt_a.transcode_state
+            .active_unhealthy_until(&a_link_id, clock.now())
+            .is_none(),
+        "successful worker_socket_ready health probe must clear pre-start backoff"
+    );
+    assert_eq!(
+        rt_a.transcode_state.worker_consecutive_failures(&a_link_id),
+        0
+    );
+
+    let (st, recovered_body) = call_admin(&rt_a, Method::GET, "/transcode", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(recovered_body["workers"][0]["worker_socket_ready"], true);
+    assert_eq!(recovered_body["workers"][0]["eligible"], true);
+
+    {
+        let stdin_fd = make_stdin_pipe(b"recovered-ok");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "pipe:0".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(dec, ShimDecision::RemoteExited(0));
+        assert_eq!(out, b"recovered-ok");
+    }
+
+    stop_dispatcher(&rt_a).await;
+    let _ = w_stop.send(true);
+    let _ = w_task.await;
+    rt_a.shutdown_all().await;
+    rt_b.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn worker_unavailable_before_spawn_triggers_run_local_and_failover() {
+    let ips = next_transcode_loopback_ips(3);
+    let (ip_a, ip_unavail, ip_live) = (ips[0], ips[1], ips[2]);
+    let clock = TestClock::new(1_801_210_000);
+    let tmp = ShortTempDir::new("wunavail");
+    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
+    let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
+
+    let runner_a = FakePeerRunner::new(fixture_wg_pubkey(173), ip_a, 51821);
+    let runner_unavail = FakePeerRunner::new(fixture_wg_pubkey(174), ip_unavail, 51821);
+    let runner_live = FakePeerRunner::new(fixture_wg_pubkey(175), ip_live, 51821);
+
+    let (rt_unavail, db_unavail) = build_transcode_runtime(
+        "worker-draining",
+        Arc::clone(&runner_unavail) as Arc<dyn PeerRunner>,
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_live, db_live) = build_transcode_runtime(
+        "worker-live",
+        Arc::clone(&runner_live) as Arc<dyn PeerRunner>,
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let (rt_a, db_a) = build_transcode_runtime(
+        "controller-host",
+        Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
+        FakePeerTranscodeRunner::new_arc_jellyfin_enabled_for_current_uid(),
+        Arc::new(RouterPublicTransport {
+            target_runtime: Arc::clone(&rt_unavail),
+            client_ip: SocketAddr::from(([198, 51, 100, 73], 45073)),
+        }),
+        &clock,
+    );
+
+    let (unavail_link_id, unavail_back_id, _) =
+        pair_two_test_runtimes(&rt_a, &rt_unavail, ip_a, ip_unavail, "worker-draining").await;
+    let mut write_access = AccessMap::none();
+    write_access.transcoding = af_db::peers::AccessLevel::Write;
+    let now_str = clock.now().to_rfc3339();
+    install_transcode_grant_pair(
+        &db_a,
+        &runner_a,
+        &unavail_link_id,
+        &db_unavail,
+        &unavail_back_id,
+        "controller-host",
+        write_access.clone(),
+        &now_str,
+    );
+
+    // Pair second live worker using the shared test helper.
+    let (live_link_id, _live_back_id) = wire_extra_transcode_worker(
+        &rt_a,
+        &db_a,
+        &runner_a,
+        ip_a,
+        173,
+        &rt_live,
+        &db_live,
+        ip_live,
+        175,
+        "worker-live",
+        &now_str,
+    )
+    .await;
+
+    // Bind a mock worker Unix socket on rt_unavail that accepts connections (so receiver upgrades
+    // to WS 101 and forwards Frame::Start), then emits definite pre-spawn ErrorKind::WorkerUnavailable.
+    let unavail_sock = tmp.path.join("w-unavail.sock");
+    let unavail_listener = tokio::net::UnixListener::bind(&unavail_sock).unwrap();
+    let mock_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = unavail_listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(Some(Frame::Start(_))) = read_frame(&mut stream).await {
+                    let _ = write_frame(
+                        &mut stream,
+                        &Frame::Error {
+                            kind: ErrorKind::WorkerUnavailable,
+                            message: "worker shutting down before spawning ffmpeg".to_string(),
+                        },
+                    )
+                    .await;
+                }
+            });
+        }
+    });
+    rt_unavail
+        .transcode_state
+        .set_worker_socket_override(unavail_sock);
+
+    let live_sock = tmp.path.join("w-live.sock");
+    let (live_stop, live_task) = spawn_real_worker(live_sock.clone(), fake_ffmpeg.clone(), 4);
+    rt_live
+        .transcode_state
+        .set_worker_socket_override(live_sock);
+
+    let caps = sample_caps(
+        Some("8.1.3-2-trixie"),
+        Some("8.1.3-Jellyfin"),
+        &["libx264"],
+        &[],
+    );
+    rt_a.transcode_state
+        .set_local_capabilities_override(Some(caps.clone()));
+    rt_a.transcode_state
+        .record_remote_capabilities(&unavail_link_id, caps.clone());
+    rt_a.transcode_state
+        .record_remote_capabilities(&live_link_id, caps);
+    {
+        let conn = db_a.lock().unwrap();
+        db_peers::upsert_transcode_worker(
+            &conn,
+            &af_db::peers::TranscodeWorker {
+                link_id: unavail_link_id.clone(),
+                enabled: true,
+                weight: 100,
+                max_jobs: 2,
+                ffmpeg_version: Some("8.1.3-Jellyfin".to_string()),
+                encoders: Some(r#"["libx264"]"#.to_string()),
+                render_node: None,
+                parity_ok: true,
+                parity_error: None,
+            },
+        )
+        .unwrap();
+        // Start with live worker disabled so only the draining worker is tried first.
+        db_peers::upsert_transcode_worker(
+            &conn,
+            &af_db::peers::TranscodeWorker {
+                link_id: live_link_id.clone(),
+                enabled: false,
+                weight: 1,
+                max_jobs: 2,
+                ffmpeg_version: Some("8.1.3-Jellyfin".to_string()),
+                encoders: Some(r#"["libx264"]"#.to_string()),
+                render_node: None,
+                parity_ok: true,
+                parity_error: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let disp_sock = tmp.path.join("d-unavail.sock");
+    rt_a.transcode_state
+        .set_dispatcher_socket_override(disp_sock.clone());
+    ensure_dispatcher_started(&rt_a).await.unwrap();
+
+    let shim_cfg = ShimConfig {
+        real_ffmpeg: fake_ffmpeg,
+        dispatcher_socket: disp_sock,
+        handshake_timeout: Duration::from_secs(2),
+        frame_write_timeout: Duration::from_secs(5),
+    };
+
+    // Part 1: Only WorkerUnavailable peer enabled -> safe RunLocal fallback.
+    {
+        let stdin_fd = make_stdin_pipe(b"");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(
+            dec,
+            ShimDecision::ExecLocal {
+                reason: LocalFallbackReason::DispatcherRunLocal
+            }
+        );
+        assert!(rt_a
+            .transcode_state
+            .active_unhealthy_until(&unavail_link_id, clock.now())
+            .is_some());
+        let jobs = wait_for_job_count(&db_a, 1).await;
+        assert!(jobs[0].ran_locally);
+    }
+
+    // Part 2: Clear unhealthy on draining worker and enable live worker -> dispatcher fails over
+    //         from WorkerUnavailable candidate straight to the live worker!
+    clock.advance(1);
+    rt_a.transcode_state
+        .clear_worker_unhealthy(&unavail_link_id);
+    db_a.lock()
+        .unwrap()
+        .execute(
+            "UPDATE transcode_workers SET enabled = 1 WHERE link_id = ?1",
+            rusqlite::params![live_link_id],
+        )
+        .unwrap();
+    {
+        let stdin_fd = make_stdin_pipe(b"pre-spawn-failover");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "pipe:0".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(dec, ShimDecision::RemoteExited(0));
+        assert_eq!(out, b"pre-spawn-failover");
+        let jobs = wait_for_job_count(&db_a, 2).await;
+        assert_eq!(jobs[0].link_id.as_deref(), Some(live_link_id.as_str()));
+        assert!(!jobs[0].ran_locally);
+    }
+
+    stop_dispatcher(&rt_a).await;
+    mock_task.abort();
+    let _ = live_stop.send(true);
+    let _ = live_task.await;
+    rt_a.shutdown_all().await;
+    rt_unavail.shutdown_all().await;
+    rt_live.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn ambiguous_post_start_failure_never_emits_run_local() {
+    #[derive(Clone, Copy)]
+    enum AmbiguousMode {
+        WorkerFailedError,
+        SilentEofBeforeStarted,
+        StartAckTimeout,
+    }
+
+    for (idx, mode) in [
+        AmbiguousMode::WorkerFailedError,
+        AmbiguousMode::SilentEofBeforeStarted,
+        AmbiguousMode::StartAckTimeout,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ips = next_transcode_loopback_ips(2);
+        let (ip_a, ip_b) = (ips[0], ips[1]);
+        let clock = TestClock::new(1_801_220_000 + (idx as i64) * 1000);
+        let tmp = ShortTempDir::new(&format!("ambig{idx}"));
+        let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
+        let fake_ffmpeg =
+            write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
+
+        let runner_a = FakePeerRunner::new(fixture_wg_pubkey(176 + (idx as u8) * 2), ip_a, 51821);
+        let runner_b = FakePeerRunner::new(fixture_wg_pubkey(177 + (idx as u8) * 2), ip_b, 51821);
+        let (rt_b, db_b) = build_transcode_runtime(
+            "ambig-worker",
+            Arc::clone(&runner_b) as Arc<dyn PeerRunner>,
+            FakePeerTranscodeRunner::new_arc(),
+            Arc::new(UnreachablePublicTransport),
+            &clock,
+        );
+        let (rt_a, db_a) = build_transcode_runtime(
+            "controller-host",
+            Arc::clone(&runner_a) as Arc<dyn PeerRunner>,
+            FakePeerTranscodeRunner::new_arc_jellyfin_enabled_for_current_uid(),
+            Arc::new(RouterPublicTransport {
+                target_runtime: Arc::clone(&rt_b),
+                client_ip: SocketAddr::from(([198, 51, 100, 80 + idx as u8], 45080 + idx as u16)),
+            }),
+            &clock,
+        );
+        rt_a.transcode_state
+            .set_remote_start_timeout_for_test(Duration::from_millis(250));
+
+        let (a_link_id, b_link_id, _) =
+            pair_two_test_runtimes(&rt_a, &rt_b, ip_a, ip_b, "ambig-worker").await;
+        let mut write_access = AccessMap::none();
+        write_access.transcoding = af_db::peers::AccessLevel::Write;
+        install_transcode_grant_pair(
+            &db_a,
+            &runner_a,
+            &a_link_id,
+            &db_b,
+            &b_link_id,
+            "controller-host",
+            write_access,
+            &clock.now().to_rfc3339(),
+        );
+
+        let worker_sock = tmp.path.join("w-ambig.sock");
+        let listener = tokio::net::UnixListener::bind(&worker_sock).unwrap();
+        let mock_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(Some(Frame::Start(_))) = read_frame(&mut stream).await {
+                        match mode {
+                            AmbiguousMode::WorkerFailedError => {
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &Frame::Error {
+                                        kind: ErrorKind::WorkerFailed,
+                                        message: "ambiguous post-start worker failure".to_string(),
+                                    },
+                                )
+                                .await;
+                            }
+                            AmbiguousMode::SilentEofBeforeStarted => {
+                                drop(stream);
+                            }
+                            AmbiguousMode::StartAckTimeout => {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        rt_b.transcode_state.set_worker_socket_override(worker_sock);
+
+        let caps = sample_caps(
+            Some("8.1.3-2-trixie"),
+            Some("8.1.3-Jellyfin"),
+            &["libx264"],
+            &[],
+        );
+        rt_a.transcode_state
+            .set_local_capabilities_override(Some(caps.clone()));
+        rt_a.transcode_state
+            .record_remote_capabilities(&a_link_id, caps);
+        db_peers::upsert_transcode_worker(
+            &db_a.lock().unwrap(),
+            &af_db::peers::TranscodeWorker {
+                link_id: a_link_id.clone(),
+                enabled: true,
+                weight: 10,
+                max_jobs: 2,
+                ffmpeg_version: Some("8.1.3-Jellyfin".to_string()),
+                encoders: Some(r#"["libx264"]"#.to_string()),
+                render_node: None,
+                parity_ok: true,
+                parity_error: None,
+            },
+        )
+        .unwrap();
+
+        let disp_sock = tmp.path.join("d-ambig.sock");
+        rt_a.transcode_state
+            .set_dispatcher_socket_override(disp_sock.clone());
+        ensure_dispatcher_started(&rt_a).await.unwrap();
+
+        let shim_cfg = ShimConfig {
+            real_ffmpeg: fake_ffmpeg,
+            dispatcher_socket: disp_sock,
+            handshake_timeout: Duration::from_secs(2),
+            frame_write_timeout: Duration::from_secs(5),
+        };
+        let stdin_fd = make_stdin_pipe(b"");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let dec = run_shim_protocol(
+            &[
+                "-i".into(),
+                "movie.mkv".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "/var/cache/jellyfin/transcodes/out.mkv".into(),
+            ],
+            &shim_cfg,
+            stdin_fd.as_raw_fd(),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert!(
+            matches!(dec, ShimDecision::RemoteFailed { exit_code: 1, .. }),
+            "ambiguous post-Start mode {idx} must NEVER fall back to RunLocal, got: {dec:?}"
+        );
+
+        let jobs = wait_for_job_count(&db_a, 1).await;
+        assert!(!jobs[0].ran_locally);
+        assert_eq!(jobs[0].exit_code, Some(1));
+        assert!(rt_a
+            .transcode_state
+            .active_unhealthy_until(&a_link_id, clock.now())
+            .is_some());
+
+        // Passive health probe reporting worker_socket_ready=true must NOT cancel an active
+        // PostStartFailure cooldown before its expiry window elapses.
+        rt_a.transcode_state
+            .record_health_probe_worker_ready(&a_link_id, clock.now());
+        assert!(
+            rt_a.transcode_state
+                .active_unhealthy_until(&a_link_id, clock.now())
+                .is_some(),
+            "post-Start failure cooldown must remain active until expiry even if worker.sock accepts"
+        );
+        // Once the cooldown window has elapsed, a healthy probe resets backoff cleanly.
+        clock.advance(WORKER_UNHEALTHY_COOLDOWN_SECS + 1);
+        rt_a.transcode_state
+            .record_health_probe_worker_ready(&a_link_id, clock.now());
+        assert_eq!(
+            rt_a.transcode_state.worker_consecutive_failures(&a_link_id),
+            0
+        );
+
+        stop_dispatcher(&rt_a).await;
+        mock_task.abort();
+        rt_a.shutdown_all().await;
+        rt_b.shutdown_all().await;
+    }
+}
+
+#[tokio::test]
+async fn worker_exponential_backoff_growth_cap_and_health_probe_reset() {
+    assert_eq!(compute_worker_backoff_secs(0), 0);
+    assert_eq!(
+        compute_worker_backoff_secs(1),
+        WORKER_UNHEALTHY_COOLDOWN_SECS
+    );
+    assert_eq!(compute_worker_backoff_secs(2), 120);
+    assert_eq!(compute_worker_backoff_secs(3), 240);
+    assert_eq!(compute_worker_backoff_secs(4), 480);
+    assert_eq!(
+        compute_worker_backoff_secs(5),
+        WORKER_UNHEALTHY_MAX_COOLDOWN_SECS
+    );
+    assert_eq!(
+        compute_worker_backoff_secs(50),
+        WORKER_UNHEALTHY_MAX_COOLDOWN_SECS
+    );
+
+    let ips = next_transcode_loopback_ips(1);
+    let clock = TestClock::new(1_801_250_000);
+    let runner = FakePeerRunner::new(fixture_wg_pubkey(189), ips[0], 51821);
+    let (rt, _db) = build_transcode_runtime(
+        "backoff-controller",
+        Arc::clone(&runner) as Arc<dyn PeerRunner>,
+        FakePeerTranscodeRunner::new_arc(),
+        Arc::new(UnreachablePublicTransport),
+        &clock,
+    );
+    let link_id = "link-backoff-test".to_string();
+    let link = af_db::peers::PeerLink {
+        id: link_id.clone(),
+        name: "storage-peer".to_string(),
+        wg_pubkey: fixture_wg_pubkey(190),
+        tunnel_ip: "10.90.0.2".to_string(),
+        endpoint: "10.90.0.2".to_string(),
+        wg_port: 51821,
+        state: "active".to_string(),
+        peer_version: Some("4.1.0".to_string()),
+        peer_protocol: Some(1),
+        capabilities: Some(r#"["links","grants","storage","transcode"]"#.to_string()),
+        rtt_ms: Some(1.0),
+        last_ok_at: Some(clock.now().to_rfc3339()),
+        last_error: None,
+        consecutive_failures: 0,
+        inbound_token_hash: None,
+        pending_attempt_id: None,
+        pending_expires_at: None,
+        created_at: clock.now().to_rfc3339(),
+        updated_at: clock.now().to_rfc3339(),
+    };
+
+    // Consecutive failures double the cooldown up to the 600s cap even when each previous cooldown
+    // window expires before the next failure arrives.
+    for (expected_failures, expected_secs) in
+        [(1, 60), (2, 120), (3, 240), (4, 480), (5, 600), (6, 600)]
+    {
+        let t = clock.now();
+        let secs = rt.transcode_state.mark_worker_unhealthy_with_cause(
+            &link_id,
+            t,
+            WorkerUnhealthyCause::PreStartUnavailable,
+        );
+        assert_eq!(secs, expected_secs);
+        assert_eq!(
+            rt.transcode_state.worker_consecutive_failures(&link_id),
+            expected_failures
+        );
+        assert_eq!(
+            rt.transcode_state.active_unhealthy_until(&link_id, t),
+            Some(t + ChronoDuration::seconds(expected_secs))
+        );
+        // Advance past expiry: eligible for a probe attempt, but consecutive failure count is kept.
+        clock.advance(expected_secs + 1);
+        assert!(rt
+            .transcode_state
+            .active_unhealthy_until(&link_id, clock.now())
+            .is_none());
+        assert_eq!(
+            rt.transcode_state.worker_consecutive_failures(&link_id),
+            expected_failures
+        );
+    }
+
+    // Re-enter active cooldown (capped at 600s).
+    let t_cap = clock.now();
+    assert_eq!(
+        rt.transcode_state.mark_worker_unhealthy(&link_id, t_cap),
+        WORKER_UNHEALTHY_MAX_COOLDOWN_SECS
+    );
+
+    // Mixed-version peer health probe (worker_socket_ready = None) must NOT reset backoff.
+    handle_remote_health_worker_readiness(&rt, &link, None).await;
+    assert_eq!(
+        rt.transcode_state.active_unhealthy_until(&link_id, t_cap),
+        Some(t_cap + ChronoDuration::seconds(WORKER_UNHEALTHY_MAX_COOLDOWN_SECS))
+    );
+    assert_eq!(
+        rt.transcode_state.remote_worker_socket_ready_for(&link_id),
+        None
+    );
+
+    // Unhealthy worker socket probe (Some(false)) must NOT reset backoff.
+    handle_remote_health_worker_readiness(&rt, &link, Some(false)).await;
+    assert_eq!(
+        rt.transcode_state.active_unhealthy_until(&link_id, t_cap),
+        Some(t_cap + ChronoDuration::seconds(WORKER_UNHEALTHY_MAX_COOLDOWN_SECS))
+    );
+    assert_eq!(
+        rt.transcode_state.remote_worker_socket_ready_for(&link_id),
+        Some(false)
+    );
+
+    // Successful worker-socket readiness health probe (Some(true)) clears cooldown AND resets
+    // exponential backoff back to 0 so a future failure starts at 60s again.
+    handle_remote_health_worker_readiness(&rt, &link, Some(true)).await;
+    assert_eq!(
+        rt.transcode_state.remote_worker_socket_ready_for(&link_id),
+        Some(true)
+    );
+    assert!(rt
+        .transcode_state
+        .active_unhealthy_until(&link_id, t_cap)
+        .is_none());
+    assert_eq!(rt.transcode_state.worker_consecutive_failures(&link_id), 0);
+    assert_eq!(
+        rt.transcode_state.mark_worker_unhealthy(&link_id, t_cap),
+        WORKER_UNHEALTHY_COOLDOWN_SECS
+    );
+
+    rt.shutdown_all().await;
 }

@@ -2675,3 +2675,47 @@ exit 0
     let _ = shutdown_tx.send(());
     let _ = worker_handle.await;
 }
+
+#[tokio::test]
+async fn worker_emits_worker_unavailable_when_shutting_down_before_start() {
+    let dir = TempDir::new("worker-unavail");
+    let worker_sock = dir.path().join("worker.sock");
+    let marker = dir.path().join("ffmpeg-must-not-run");
+    let fake_ffmpeg = write_executable_script(
+        dir.path(),
+        "ffmpeg-guard",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    );
+
+    let mut cfg = WorkerConfig::for_paths(worker_sock.clone(), fake_ffmpeg);
+    cfg.safe_cwd = Some(dir.path().to_path_buf());
+    cfg.capabilities_override = Some(TranscodeCapabilities::default());
+    let (shutdown_tx, worker_handle) = start_fixture_worker(cfg).await;
+
+    // Connect before sending Frame::Start, then trigger worker shutdown while awaiting Start.
+    let mut stream = UnixStream::connect(&worker_sock).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = shutdown_tx.send(());
+
+    let reply = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+        .await
+        .expect("timely WorkerUnavailable reply")
+        .expect("valid protocol frame")
+        .expect("expected Frame::Error(WorkerUnavailable)");
+    assert!(
+        matches!(
+            reply,
+            Frame::Error {
+                kind: ErrorKind::WorkerUnavailable,
+                ..
+            }
+        ),
+        "draining worker must emit definite pre-spawn ErrorKind::WorkerUnavailable, got: {reply:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "draining worker must never spawn ffmpeg before emitting WorkerUnavailable"
+    );
+
+    let _ = worker_handle.await;
+}

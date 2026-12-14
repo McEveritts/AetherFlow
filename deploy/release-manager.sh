@@ -421,7 +421,7 @@ allowed_keys = {
     "GIT_REMOTE", "NODE_HEAP_MB", "HEALTH_ENDPOINT", "HEALTH_RETRIES",
     "HEALTH_INTERVAL", "MAX_RELEASES", "LOG_FILE", "DATA_DIR", "ENV_DIR", "ENV_FILE",
     "SQLITE_DB", "SNAPSHOT_TIMEOUT", "SYSTEMD_UNITS_SRC", "SYSTEMD_UNITS_DST",
-    "CLI_BIN_DIR", "TRANSCODE_SHIM_PATH", "AETHERFLOW_RELEASE_ROOT", "AF_DB_PATH", "DB_PATH", "AETHERFLOW_DB_PATH",
+    "CLI_BIN_DIR", "TRANSCODE_SHIM_PATH", "TRANSCODE_WORKER_SOCK", "TRANSCODE_WORKER_SOCK_WAIT_SECS", "AETHERFLOW_RELEASE_ROOT", "AF_DB_PATH", "DB_PATH", "AETHERFLOW_DB_PATH",
 }
 key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -4570,7 +4570,7 @@ EOF
         if [[ -n "${worker_bin_logical}" ]]; then
             local escaped_bin rendered_worker write_rc=0
             escaped_bin="$(escape_systemd_specifiers_sh "${worker_bin_logical}")"
-            rendered_worker="${managed_hdr}"$'\n'"[Unit]"$'\n'"Description=AetherFlow Peer Transcode Worker"$'\n'"After=network-online.target"$'\n'"Wants=network-online.target"$'\n'$'\n'"[Service]"$'\n'"Type=simple"$'\n'"User=${worker_user}"$'\n'"Group=${transcode_group}"$'\n'"SupplementaryGroups=${worker_sup_groups}"$'\n'"RuntimeDirectory=aetherflow-transcode-worker"$'\n'"RuntimeDirectoryMode=0750"$'\n'"CacheDirectory=aetherflow-transcode-worker"$'\n'"CacheDirectoryMode=0750"$'\n'"WorkingDirectory=/run/aetherflow-transcode-worker"$'\n'"Environment=MESA_SHADER_CACHE_DIR=/var/cache/aetherflow-transcode-worker/mesa-cache"$'\n'"Environment=MESA_SHADER_CACHE_MAX_SIZE=512M"$'\n'"EnvironmentFile=-${escaped_env}"$'\n'"Environment=AF_TRANSCODE_WORKER_SOCK=/run/aetherflow-transcode-worker/worker.sock"$'\n'"Environment=AF_TRANSCODE_WORKER_SOCKET_MODE=0660"$'\n'"ExecStart=${escaped_bin} worker"$'\n'"Restart=on-failure"$'\n'"RestartSec=2"$'\n'"NoNewPrivileges=yes"$'\n'"PrivateNetwork=yes"$'\n'"RestrictAddressFamilies=AF_UNIX"$'\n'"ProtectSystem=strict"$'\n'"ProtectHome=read-only"$'\n'"DevicePolicy=closed"$'\n'"DeviceAllow=char-drm rw"$'\n'"DeviceAllow=/dev/dri rw"$'\n'"DeviceAllow=/dev/kfd rw"$'\n'"DeviceAllow=char-nvidia-frontend rw"$'\n'"DeviceAllow=char-nvidia-uvm rw"$'\n'"DeviceAllow=char-nvidia-caps rw"$'\n'"DeviceAllow=/dev/nvidiactl rw"$'\n'"DeviceAllow=/dev/nvidia-modeset rw"$'\n'"DeviceAllow=/dev/nvidia-uvm rw"$'\n'"DeviceAllow=/dev/nvidia-uvm-tools rw"$'\n'"ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo"$'\n'$'\n'"[Install]"$'\n'"WantedBy=multi-user.target"$'\n'
+            rendered_worker="${managed_hdr}"$'\n'"[Unit]"$'\n'"Description=AetherFlow Peer Transcode Worker"$'\n'"After=network-online.target"$'\n'"Wants=network-online.target"$'\n'"StartLimitIntervalSec=120"$'\n'"StartLimitBurst=5"$'\n'$'\n'"[Service]"$'\n'"Type=simple"$'\n'"User=${worker_user}"$'\n'"Group=${transcode_group}"$'\n'"SupplementaryGroups=${worker_sup_groups}"$'\n'"RuntimeDirectory=aetherflow-transcode-worker"$'\n'"RuntimeDirectoryMode=0750"$'\n'"CacheDirectory=aetherflow-transcode-worker"$'\n'"CacheDirectoryMode=0750"$'\n'"WorkingDirectory=/run/aetherflow-transcode-worker"$'\n'"Environment=MESA_SHADER_CACHE_DIR=/var/cache/aetherflow-transcode-worker/mesa-cache"$'\n'"Environment=MESA_SHADER_CACHE_MAX_SIZE=512M"$'\n'"EnvironmentFile=-${escaped_env}"$'\n'"Environment=AF_TRANSCODE_WORKER_SOCK=/run/aetherflow-transcode-worker/worker.sock"$'\n'"Environment=AF_TRANSCODE_WORKER_SOCKET_MODE=0660"$'\n'"ExecStart=${escaped_bin} worker"$'\n'"Restart=on-failure"$'\n'"RestartSec=2"$'\n'"SyslogIdentifier=af-transcode-worker"$'\n'"NoNewPrivileges=yes"$'\n'"PrivateNetwork=yes"$'\n'"RestrictAddressFamilies=AF_UNIX"$'\n'"ProtectSystem=strict"$'\n'"ProtectHome=read-only"$'\n'"DevicePolicy=closed"$'\n'"DeviceAllow=char-drm rw"$'\n'"DeviceAllow=/dev/dri rw"$'\n'"DeviceAllow=/dev/kfd rw"$'\n'"DeviceAllow=char-nvidia-frontend rw"$'\n'"DeviceAllow=char-nvidia-uvm rw"$'\n'"DeviceAllow=char-nvidia-caps rw"$'\n'"DeviceAllow=/dev/nvidiactl rw"$'\n'"DeviceAllow=/dev/nvidia-modeset rw"$'\n'"DeviceAllow=/dev/nvidia-uvm rw"$'\n'"DeviceAllow=/dev/nvidia-uvm-tools rw"$'\n'"ReadWritePaths=-/run/aetherflow-transcode-worker -/var/cache/jellyfin -/var/cache/silo"$'\n'$'\n'"[Install]"$'\n'"WantedBy=multi-user.target"$'\n'
             write_rc=0
             atomic_write_transcode_file_if_changed "${worker_unit}" "0644" "${rendered_worker}" || write_rc=$?
             if [[ "${write_rc}" -ne 0 && "${write_rc}" -ne 10 ]]; then
@@ -5261,8 +5261,10 @@ PY
     systemctl enable aetherflow-runner.service aetherflow-api.service >/dev/null 2>&1 || true
     systemctl restart aetherflow-runner.service || return 1
     systemctl restart aetherflow-api.service || return 1
+    TRANSCODE_WORKER_RESTART_OUTCOME="skipped"
     if systemctl is-active --quiet af-transcode-worker.service 2>/dev/null; then
         systemctl restart af-transcode-worker.service || return 1
+        TRANSCODE_WORKER_RESTART_OUTCOME="restarted_active"
     else
         # Recover a worker left failed or crash-looping (e.g. 203/EXEC on a pruned release) only when
         # an operator enabled it: is-enabled also exits 0 for static, alias, indirect, generated and
@@ -5273,8 +5275,10 @@ PY
             enabled|enabled-runtime)
                 systemctl reset-failed af-transcode-worker.service 2>/dev/null || true
                 if systemctl restart af-transcode-worker.service; then
+                    TRANSCODE_WORKER_RESTART_OUTCOME="recovered_enabled"
                     log_info "Restarted enabled af-transcode-worker.service after self-update."
                 else
+                    TRANSCODE_WORKER_RESTART_OUTCOME="recovery_failed"
                     log_warn "Best-effort restart of enabled af-transcode-worker.service failed; continuing."
                 fi
                 ;;
@@ -5334,6 +5338,43 @@ sys.stdout.write(status)
     printf '%s' "${match%\"}"
 }
 
+verify_transcode_worker_socket_post_deploy() {
+    local outcome="${TRANSCODE_WORKER_RESTART_OUTCOME:-skipped}"
+    [[ "${outcome}" == "skipped" ]] && return 0
+
+    local sock_override="${TRANSCODE_WORKER_SOCK:-${AF_TRANSCODE_WORKER_SOCK:-}}"
+    # Only probe the real host /run/aetherflow-transcode-worker/worker.sock on a live host, or
+    # whenever TRANSCODE_WORKER_SOCK / AF_TRANSCODE_WORKER_SOCK is explicitly configured.
+    if [[ -z "${sock_override}" && ( "${SYSTEMD_UNITS_DST}" != "/etc/systemd/system" || -n "${EFFECTIVE_RELEASE_ROOT:-}" ) ]]; then
+        return 0
+    fi
+
+    local worker_sock="${sock_override:-/run/aetherflow-transcode-worker/worker.sock}"
+    local wait_secs="${TRANSCODE_WORKER_SOCK_WAIT_SECS:-5}"
+    [[ "${wait_secs}" =~ ^[0-9]+$ ]] || wait_secs=5
+
+    local max_checks=$((wait_secs * 4))
+    local check=0
+    while true; do
+        if [[ -S "${worker_sock}" ]]; then
+            log_info "Post-deploy check PASSED: transcode worker socket ${worker_sock} exists."
+            return 0
+        fi
+        if [[ "${check}" -ge "${max_checks}" ]]; then
+            break
+        fi
+        sleep 0.25
+        check=$((check + 1))
+    done
+
+    if [[ "${outcome}" == "restarted_active" && "${_AF_IN_ROLLBACK:-0}" != "1" ]]; then
+        log_error "Post-deploy check FAILED: af-transcode-worker.service was active/restarted but worker socket ${worker_sock} is missing."
+        return 1
+    fi
+    log_warn "Post-deploy check WARNING: af-transcode-worker.service is enabled but worker socket ${worker_sock} is missing; remote transcoding on this host will remain unavailable until the worker starts."
+    return 0
+}
+
 health_probe() {
     log_info "=== STAGE 3: Systemd Restart & Deep Readiness Probe ==="
 
@@ -5385,6 +5426,9 @@ health_probe() {
                         log_error "Post-swap readiness check failed: missing, empty, or unreadable ${CURRENT_LINK}/web/dist/index.html."
                         return 1
                     fi
+                fi
+                if ! verify_transcode_worker_socket_post_deploy; then
+                    return 1
                 fi
                 log_info "Health probe PASSED on attempt ${attempt}/${HEALTH_RETRIES} (status=${status})"
                 return 0
@@ -5600,6 +5644,139 @@ rollback() {
 ###############################################################################
 # STAGE 5: Housekeeping
 ###############################################################################
+collect_enabled_unit_referenced_releases_sh() {
+    local units_dir="${1}"
+    local releases_dir="${2}"
+    local query_systemctl="${3:-0}"
+    [[ -d "${units_dir}" ]] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I - "${units_dir}" "${releases_dir}" "${query_systemctl}" <<'PY'
+import os, pathlib, shlex, subprocess, sys
+
+units_dir = pathlib.Path(sys.argv[1])
+releases_dir = pathlib.Path(sys.argv[2])
+query_systemctl = sys.argv[3] == "1"
+MAX_BYTES = 65536
+
+prefixes = []
+for p in (releases_dir, releases_dir.resolve(), pathlib.Path("/opt/AetherFlow/releases")):
+    if p not in prefixes:
+        prefixes.append(p)
+
+def parse_exec_start(line):
+    stripped = line.strip()
+    if not stripped.startswith("ExecStart="):
+        return None
+    rest = stripped[len("ExecStart="):].strip().lstrip("-@+!:").lstrip()
+    if not rest:
+        return None
+    if rest[0] in ('"', "'"):
+        quote = rest[0]
+        out = []
+        i = 1
+        closed = False
+        while i < len(rest):
+            ch = rest[i]
+            if quote == '"' and ch == "\\" and i + 1 < len(rest):
+                i += 1
+                out.append(rest[i])
+            elif ch == quote:
+                closed = True
+                break
+            else:
+                out.append(ch)
+            i += 1
+        if not closed or not out:
+            return None
+        tok = "".join(out)
+    else:
+        tok = rest.split(None, 1)[0]
+    tok = tok.replace("%%", "%")
+    return tok if tok and all(ord(c) >= 32 for c in tok) else None
+
+def read_regular_bounded(path):
+    try:
+        st = os.lstat(path)
+        if not os.path.isfile(path) or os.path.islink(path) or st.st_size > MAX_BYTES:
+            return None
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read(MAX_BYTES + 1)
+    except OSError:
+        return None
+
+def systemctl_enabled(unit):
+    try:
+        res = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True, timeout=5)
+        first = (res.stdout.splitlines()[0].strip() if res.stdout else "")
+        return first in ("enabled", "enabled-runtime")
+    except Exception:
+        return False
+
+enabled_units = set()
+try:
+    for entry in units_dir.iterdir():
+        if (entry.name.endswith(".wants") or entry.name.endswith(".requires")) and entry.is_dir():
+            for sub in entry.iterdir():
+                if sub.name.endswith(".service"):
+                    enabled_units.add(sub.name)
+except OSError:
+    pass
+
+candidates = set(enabled_units)
+if query_systemctl:
+    try:
+        for entry in units_dir.iterdir():
+            if entry.name.endswith(".service"):
+                candidates.add(entry.name)
+    except OSError:
+        pass
+
+protected = {}
+for unit in sorted(candidates):
+    files = []
+    main_file = units_dir / unit
+    if main_file.is_file():
+        files.append(main_file)
+    dropin_dir = units_dir / f"{unit}.d"
+    if dropin_dir.is_dir():
+        try:
+            files.extend(sorted(p for p in dropin_dir.iterdir() if p.suffix == ".conf"))
+        except OSError:
+            pass
+    epochs = set()
+    for fp in files:
+        text = read_regular_bounded(fp)
+        if not text:
+            continue
+        for line in text.splitlines():
+            exe = parse_exec_start(line)
+            if not exe or not exe.startswith("/"):
+                continue
+            ep = pathlib.PurePosixPath(exe)
+            for pref in prefixes:
+                try:
+                    rel = ep.relative_to(pathlib.PurePosixPath(str(pref)))
+                except ValueError:
+                    continue
+                if rel.parts and not rel.parts[0].startswith("."):
+                    epochs.add(rel.parts[0])
+                    break
+    if not epochs:
+        continue
+    if unit not in enabled_units and not (query_systemctl and systemctl_enabled(unit)):
+        continue
+    for epoch in epochs:
+        cand = releases_dir / epoch
+        if cand.is_dir():
+            key = str(cand.resolve())
+            protected.setdefault(key, set()).add(unit)
+
+for path_key, units in sorted(protected.items()):
+    print(f"{path_key}\t{', '.join(sorted(units))}")
+PY
+    fi
+}
+
 cleanup_old_releases() {
     log_info "=== STAGE 5: Pruning Old Releases (retaining ${MAX_RELEASES}) ==="
 
@@ -5612,6 +5789,16 @@ cleanup_old_releases() {
 
     local previous_target=""
     [[ -f "${RELEASES_DIR}/.previous_release" ]] && previous_target="$(cat "${RELEASES_DIR}/.previous_release")"
+
+    local -A protected_unit_releases=()
+    local query_live_systemctl=0
+    if [[ -z "${EFFECTIVE_RELEASE_ROOT:-}" && "${SYSTEMD_UNITS_DST}" == "/etc/systemd/system" ]]; then
+        query_live_systemctl=1
+    fi
+    local prot_path="" prot_units=""
+    while IFS=$'\t' read -r prot_path prot_units; do
+        [[ -n "${prot_path}" ]] && protected_unit_releases["${prot_path}"]="${prot_units}"
+    done < <(collect_enabled_unit_referenced_releases_sh "${SYSTEMD_UNITS_DST}" "${RELEASES_DIR}" "${query_live_systemctl}")
 
     local release_dirs
     if ! release_dirs="$(find "${RELEASES_DIR}" -mindepth 1 -maxdepth 1 -type d -not -name '.*' | sort -n)"; then
@@ -5632,7 +5819,13 @@ cleanup_old_releases() {
     local pruned=0
     for dir in "${releases[@]}"; do
         [[ ${pruned} -ge ${to_prune} ]] && break
-        if [[ "${dir}" == "${current_target}" ]] || [[ "${dir}" == "${previous_target}" ]]; then
+        local dir_canon
+        dir_canon="$(readlink -f "${dir}" 2>/dev/null || printf '%s' "${dir}")"
+        if [[ "${dir}" == "${current_target}" || "${dir_canon}" == "${current_target}" ]] || [[ "${dir}" == "${previous_target}" || "${dir_canon}" == "${previous_target}" ]]; then
+            continue
+        fi
+        if [[ -n "${protected_unit_releases[${dir_canon}]:-}" ]]; then
+            log_warn "Skipping prune of release ${dir}: referenced by enabled systemd unit ExecStart (${protected_unit_releases[${dir_canon}]}). Rewrite the unit to use /opt/AetherFlow/current."
             continue
         fi
         if ! rm -rf -- "${dir}"; then

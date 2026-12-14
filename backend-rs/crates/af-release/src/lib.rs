@@ -68,11 +68,13 @@ pub use health::{
     parse_health_status, poll_readiness_probe, reconcile_peer_transcode_state,
     reconcile_peer_transcode_state_for_active_release, reconcile_peer_transcode_state_for_rollback,
     refresh_installed_transcode_shim, resolve_active_release_af_binary,
-    resolve_transcode_shim_path, restart_enabled_transcode_apps_if_idle,
-    run_post_restart_log_retention_with_bin, sync_cli_entrypoints, verify_deployed_frontend_assets,
-    verify_isolated_systemd_lifecycle_authorized, wait_for_listener_stopped, HealthCheckAttempt,
-    HealthProber, LifecycleController, NoopLifecycleController, ReqwestHealthProber,
-    SystemdLifecycleController, TranscodeReconcileReport,
+    resolve_transcode_shim_path, resolve_worker_socket_path,
+    restart_enabled_transcode_apps_if_idle, run_post_restart_log_retention_with_bin,
+    sync_cli_entrypoints, verify_deployed_frontend_assets,
+    verify_isolated_systemd_lifecycle_authorized, verify_transcode_worker_socket_ready_with_bin,
+    wait_for_listener_stopped, HealthCheckAttempt, HealthProber, LifecycleController,
+    NoopLifecycleController, ReqwestHealthProber, SystemdLifecycleController,
+    TranscodeReconcileReport, WorkerSocketCheckOutcome,
 };
 pub use lock::{RecoveryState, ReleaseLockGuard, ReleasePhase};
 pub use snapshot::{
@@ -82,7 +84,8 @@ pub use snapshot::{
 };
 pub use symlink::{
     atomic_replace_symlink, canonicalize_preserve_normal, cleanup_old_releases,
-    perform_symlink_swap, read_current_link_target, read_previous_release, write_previous_release,
+    collect_enabled_unit_referenced_releases, perform_symlink_swap, read_current_link_target,
+    read_previous_release, write_previous_release,
 };
 
 #[cfg(test)]

@@ -100,6 +100,18 @@ pub enum ErrorKind {
     Busy,
     WorkerFailed,
     Internal,
+    /// Definite pre-spawn worker unavailability emitted strictly BEFORE `Command::spawn()`.
+    /// Safe for dispatchers to try the next candidate or fall back to `Frame::RunLocal`.
+    /// Appended at discriminant 7 so discriminants `0..=6` stay wire-compatible with older peers.
+    WorkerUnavailable,
+}
+
+impl ErrorKind {
+    /// Returns `true` ONLY for error kinds strictly guaranteed by the protocol contract to be
+    /// emitted before `ffmpeg` is spawned (`Command::spawn()` was never invoked).
+    pub const fn is_guaranteed_pre_spawn(self) -> bool {
+        matches!(self, Self::WorkerUnavailable)
+    }
 }
 
 /// Wire protocol frame exchanged between shim, dispatcher (P9), and worker.
@@ -319,7 +331,7 @@ fn prevalidate_wire_bounds(bytes: &[u8]) -> Result<(), ProtocolError> {
         // Error (9): ErrorKind (u32) + message (String)
         9 => {
             let kind_tag = read_u32_le(bytes, 4)?;
-            if kind_tag > 6 {
+            if kind_tag > 7 {
                 return Err(ProtocolError::InvalidWireFormat(format!(
                     "unknown ErrorKind discriminant {kind_tag}"
                 )));
@@ -612,6 +624,10 @@ mod tests {
                 kind: ErrorKind::Busy,
                 message: "worker full".to_string(),
             },
+            Frame::Error {
+                kind: ErrorKind::WorkerUnavailable,
+                message: "worker shutting down before spawn".to_string(),
+            },
         ]
     }
 
@@ -680,6 +696,24 @@ mod tests {
             .unwrap(),
             expected_err
         );
+
+        // Error { kind: WorkerUnavailable (7), message: "down" } => 9u32 LE + 7u32 LE + 4u64 LE + b"down"
+        let mut expected_unavail = Vec::new();
+        expected_unavail.extend_from_slice(&9u32.to_le_bytes());
+        expected_unavail.extend_from_slice(&7u32.to_le_bytes());
+        expected_unavail.extend_from_slice(&4u64.to_le_bytes());
+        expected_unavail.extend_from_slice(b"down");
+        assert_eq!(
+            encode_frame_payload(&Frame::Error {
+                kind: ErrorKind::WorkerUnavailable,
+                message: "down".to_string(),
+            })
+            .unwrap(),
+            expected_unavail
+        );
+        assert!(ErrorKind::WorkerUnavailable.is_guaranteed_pre_spawn());
+        assert!(!ErrorKind::WorkerFailed.is_guaranteed_pre_spawn());
+        assert!(!ErrorKind::SpawnFailed.is_guaranteed_pre_spawn());
 
         // Framed prefix is 4-byte BE length + payload
         let framed = encode_framed(&Frame::Exit(143)).unwrap();

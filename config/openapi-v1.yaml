@@ -7996,6 +7996,9 @@ components:
           type:
             - string
             - 'null'
+        worker_socket_ready:
+          type: boolean
+          description: Optional worker-advertised Unix socket readiness from tunnel `GET /health`. Omitted when the peer has not reported it (e.g. older mixed-version peers).
         ffmpeg_version:
           type:
             - string
