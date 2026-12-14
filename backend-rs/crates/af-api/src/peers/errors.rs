@@ -107,6 +107,7 @@ pub enum PeerError {
     UnsupportedMediaType(PeerErrorDetail),
     Conflict(PeerErrorDetail),
     TranscodeAppNotInstalled(PeerErrorDetail),
+    TranscodeWorkerUnavailable(PeerErrorDetail),
     Busy(PeerErrorDetail),
     Internal(PeerErrorDetail),
 }
@@ -135,6 +136,7 @@ impl PeerError {
             Self::UnsupportedMediaType(_) => "UNSUPPORTED_MEDIA_TYPE",
             Self::Conflict(_) => "PEER_CONFLICT",
             Self::TranscodeAppNotInstalled(_) => "TRANSCODE_APP_NOT_INSTALLED",
+            Self::TranscodeWorkerUnavailable(_) => "TRANSCODE_WORKER_UNAVAILABLE",
             Self::Busy(_) => "PEER_BUSY",
             Self::Internal(_) => "PEER_INTERNAL_ERROR",
         }
@@ -160,7 +162,7 @@ impl PeerError {
             Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Busy(_) | Self::TranscodeWorkerUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -188,6 +190,7 @@ impl PeerError {
             | Self::UnsupportedMediaType(d)
             | Self::Conflict(d)
             | Self::TranscodeAppNotInstalled(d)
+            | Self::TranscodeWorkerUnavailable(d)
             | Self::Busy(d)
             | Self::Internal(d) => d,
         }
@@ -213,6 +216,7 @@ impl PeerError {
             Self::HandshakeTimeout(_)
                 | Self::EndpointUnreachable(_)
                 | Self::Busy(_)
+                | Self::TranscodeWorkerUnavailable(_)
                 | Self::RateLimited(_)
                 | Self::LinkDown(_)
         )
@@ -460,6 +464,15 @@ impl PeerError {
         Self::TranscodeAppNotInstalled(PeerErrorDetail::new(server, step, message, action))
     }
 
+    pub fn transcode_worker_unavailable(
+        server: impl Into<String>,
+        step: impl Into<String>,
+        message: impl Into<String>,
+        action: impl Into<String>,
+    ) -> Self {
+        Self::TranscodeWorkerUnavailable(PeerErrorDetail::new(server, step, message, action))
+    }
+
     pub fn busy(
         server: impl Into<String>,
         step: impl Into<String>,
@@ -530,6 +543,7 @@ impl PeerError {
                 "UNSUPPORTED_MEDIA_TYPE" => Self::UnsupportedMediaType(detail),
                 "PEER_CONFLICT" => Self::Conflict(detail),
                 "TRANSCODE_APP_NOT_INSTALLED" => Self::TranscodeAppNotInstalled(detail),
+                "TRANSCODE_WORKER_UNAVAILABLE" => Self::TranscodeWorkerUnavailable(detail),
                 "PEER_BUSY" => Self::Busy(detail),
                 _ => Self::Internal(detail),
             };

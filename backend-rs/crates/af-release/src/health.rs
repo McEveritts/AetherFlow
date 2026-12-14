@@ -17,7 +17,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Parses the top-level `"status"` string from a `/health/ready` JSON body,
 /// matching `parse_health_status` in `deploy/release-manager.sh`.
@@ -322,6 +322,8 @@ fn render_worker_service_unit(
          Description=AetherFlow Peer Transcode Worker\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
+         StartLimitIntervalSec=120\n\
+         StartLimitBurst=5\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -341,6 +343,7 @@ fn render_worker_service_unit(
          ExecStart={escaped_bin} worker\n\
          Restart=on-failure\n\
          RestartSec=2\n\
+         SyslogIdentifier=af-transcode-worker\n\
          NoNewPrivileges=yes\n\
          PrivateNetwork=yes\n\
          RestrictAddressFamilies=AF_UNIX\n\
@@ -2343,6 +2346,15 @@ impl LifecycleController for SystemdLifecycleController {
             };
             verify_executable_identity(unit, &expected, actual.as_deref())?;
         }
+        let worker_sock = resolve_worker_socket_path(config);
+        let _ = verify_transcode_worker_socket_ready_with_bin(
+            Path::new("systemctl"),
+            &worker_sock,
+            true,
+            Duration::from_secs(5),
+            Duration::from_millis(250),
+            Some(&config.log_file),
+        )?;
         Ok(())
     }
 
@@ -2666,6 +2678,140 @@ fn systemctl_unit_is_enabled(systemctl_bin: &Path, unit: &str) -> ReleaseResult<
             reason: e.to_string(),
         }),
     }
+}
+
+/// Result of post-deploy `af-transcode-worker.service` socket verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerSocketCheckOutcome {
+    /// Worker unit is neither active nor enabled; socket check skipped.
+    Skipped,
+    /// Worker unit is active or enabled and its Unix socket exists.
+    Present,
+    /// Worker unit is enabled (not active, or non-strict check) and its Unix socket is missing;
+    /// a prominent warning was logged without failing the deploy.
+    MissingWarned,
+}
+
+/// Resolves the expected transcode worker Unix socket path for post-deploy verification.
+pub fn resolve_worker_socket_path(config: &ReleaseConfig) -> PathBuf {
+    let raw = std::env::var("AF_TRANSCODE_WORKER_SOCK")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let env_path = resolve_root_relative(config, TRANSCODE_ENV_FILE_RELATIVE);
+            crate::config::read_env_file_value(&env_path, "AF_TRANSCODE_WORKER_SOCK")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_WORKER_SOCKET_PATH.to_string());
+    if let Some(ref root) = config.isolated_root {
+        let candidate = PathBuf::from(&raw);
+        if candidate.starts_with(root) {
+            candidate
+        } else {
+            root.join(raw.trim_start_matches('/'))
+        }
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn path_is_unix_socket(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_socket())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.exists()
+    }
+}
+
+/// Verifies that the transcode worker Unix socket exists after deployment whenever
+/// `af-transcode-worker.service` is active or enabled.
+///
+/// - When the unit is neither active nor enabled: returns [`WorkerSocketCheckOutcome::Skipped`].
+/// - Polls up to `timeout` at `poll_interval` for `socket_path` to appear as a Unix socket.
+/// - If still missing and the unit is active with `require_socket_if_active = true`: returns
+///   [`ReleaseError::HealthProbe`] so a broken deploy fails fast and rolls back.
+/// - If still missing and the unit is enabled but inactive (e.g. held down by an operator
+///   dependency drop-in such as `Requires=mergerfs.service`): logs a prominent `WARN` and returns
+///   [`WorkerSocketCheckOutcome::MissingWarned`].
+pub fn verify_transcode_worker_socket_ready_with_bin(
+    systemctl_bin: &Path,
+    socket_path: &Path,
+    require_socket_if_active: bool,
+    timeout: Duration,
+    poll_interval: Duration,
+    log_file: Option<&Path>,
+) -> ReleaseResult<WorkerSocketCheckOutcome> {
+    let is_active = systemctl_unit_is_active(systemctl_bin, TRANSCODE_WORKER_UNIT)?;
+    let is_enabled = if is_active {
+        true
+    } else {
+        systemctl_unit_is_enabled(systemctl_bin, TRANSCODE_WORKER_UNIT)?
+    };
+    if !is_active && !is_enabled {
+        return Ok(WorkerSocketCheckOutcome::Skipped);
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if path_is_unix_socket(socket_path) {
+            if let Some(log_file) = log_file {
+                crate::engine::append_jsonl_log(
+                    log_file,
+                    "INFO",
+                    &format!(
+                        "Post-deploy check PASSED: transcode worker socket {} is present.",
+                        socket_path.display()
+                    ),
+                );
+            }
+            return Ok(WorkerSocketCheckOutcome::Present);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let sleep_for = poll_interval.min(deadline.saturating_duration_since(now));
+        if sleep_for.is_zero() {
+            break;
+        }
+        std::thread::sleep(sleep_for);
+    }
+
+    if is_active && require_socket_if_active {
+        let msg = format!(
+            "Post-deploy check FAILED: {TRANSCODE_WORKER_UNIT} is active but worker socket {} is missing after {} ms",
+            socket_path.display(),
+            timeout.as_millis()
+        );
+        if let Some(log_file) = log_file {
+            crate::engine::append_jsonl_log(log_file, "ERROR", &msg);
+        }
+        return Err(ReleaseError::HealthProbeFailed {
+            endpoint: socket_path.display().to_string(),
+            attempts: 1,
+            last_error: msg,
+        });
+    }
+
+    if let Some(log_file) = log_file {
+        crate::engine::append_jsonl_log(
+            log_file,
+            "WARN",
+            &format!(
+                "Post-deploy check WARNING: {TRANSCODE_WORKER_UNIT} is enabled but worker socket {} is missing; remote transcoding on this host will remain unavailable until the worker starts.",
+                socket_path.display()
+            ),
+        );
+    }
+    Ok(WorkerSocketCheckOutcome::MissingWarned)
 }
 
 /// Result of post-update `af-transcode-worker.service` restart/recovery.

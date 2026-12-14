@@ -1735,6 +1735,8 @@ fn render_worker_service_unit(
          Description=AetherFlow Peer Transcode Worker\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
+         StartLimitIntervalSec=120\n\
+         StartLimitBurst=5\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -1754,6 +1756,7 @@ fn render_worker_service_unit(
          ExecStart={escaped_bin} worker\n\
          Restart=on-failure\n\
          RestartSec=2\n\
+         SyslogIdentifier=af-transcode-worker\n\
          NoNewPrivileges=yes\n\
          PrivateNetwork=yes\n\
          RestrictAddressFamilies=AF_UNIX\n\
@@ -3994,9 +3997,7 @@ impl PeerTranscodeManager {
             return resolved.to_path_buf();
         };
         let current_candidate = opt_root.join("current").join(rel_suffix);
-        if validate_transcode_binary_file(&current_candidate).is_ok()
-            && fs::canonicalize(&current_candidate).ok() == fs::canonicalize(resolved).ok()
-        {
+        if validate_transcode_binary_file(&current_candidate).is_ok() {
             return current_candidate;
         }
         resolved.to_path_buf()
