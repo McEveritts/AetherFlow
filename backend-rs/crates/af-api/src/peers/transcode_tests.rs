@@ -14,9 +14,10 @@ use super::transcode::{
     ensure_dispatcher_started, first_cross_app_isolation_violation,
     handle_remote_health_worker_readiness, prune_old_transcode_jobs,
     reconcile_dispatcher_if_configured, resolve_enabled_app_for_peer_uid, stop_dispatcher,
-    validate_worker_transcode_path_allowed, JellyfinFfmpegProbe, JellyfinFfmpegProbeOutcome,
-    JellyfinPlaybackStatus, PeerTranscodeRunner, TranscodeRuntimeState, WorkerLoadSnapshot,
-    WorkerUnhealthyCause, WORKER_UNHEALTHY_COOLDOWN_SECS, WORKER_UNHEALTHY_MAX_COOLDOWN_SECS,
+    validate_worker_transcode_path_allowed, worker_supports_required_capability,
+    JellyfinFfmpegProbe, JellyfinFfmpegProbeOutcome, JellyfinPlaybackStatus, PeerTranscodeRunner,
+    TranscodeRuntimeState, WorkerLoadSnapshot, WorkerUnhealthyCause,
+    WORKER_UNHEALTHY_COOLDOWN_SECS, WORKER_UNHEALTHY_MAX_COOLDOWN_SECS,
 };
 use super::{
     start_with_runtime, KeyedAsyncLockPool, PeerDb, PeerRunner, PeerRuntime, RevocationEvent,
@@ -781,6 +782,7 @@ fn sample_caps(
         vulkan_video: None,
         vulkan_video_decode_codecs: Vec::new(),
         vulkan_video_encode_codecs: Vec::new(),
+        cpu_adapt_features: Vec::new(),
     }
 }
 
@@ -8250,4 +8252,88 @@ async fn worker_exponential_backoff_growth_cap_and_health_probe_reset() {
     );
 
     rt.shutdown_all().await;
+}
+
+#[test]
+fn cpu_offload_of_hwupload_vaapi_jobs_requires_the_worker_feature() {
+    // Jellyfin's VA-API job with hardware decoding disabled ends its filter chain in
+    // `hwupload_vaapi`, which only workers advertising the feature can adapt to CPU.
+    let software_decode: Vec<String> = [
+        "-init_hw_device",
+        "drm=dr:/dev/dri/renderD128",
+        "-init_hw_device",
+        "vaapi=va@dr",
+        "-filter_hw_device",
+        "va",
+        "-i",
+        "file:/srv/media/movie.mkv",
+        "-codec:v:0",
+        "h264_vaapi",
+        "-vf",
+        "setparams=color_primaries=bt709,scale=1280:-2,format=nv12,hwupload_vaapi",
+        "/var/cache/jellyfin/transcodes/job.m3u8",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let hardware_decode: Vec<String> = [
+        "-init_hw_device",
+        "vaapi=va:/dev/dri/renderD128",
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_output_format",
+        "vaapi",
+        "-i",
+        "file:/srv/media/movie.mkv",
+        "-codec:v:0",
+        "h264_vaapi",
+        "-vf",
+        "setparams=color_primaries=bt709,scale_vaapi=format=nv12",
+        "/var/cache/jellyfin/transcodes/job.m3u8",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+
+    let mut cpu_worker = sample_caps(
+        Some("8.1.3-2-trixie"),
+        Some("8.1.3-Jellyfin"),
+        &["libx264", "libx265"],
+        &[],
+    );
+    cpu_worker.adapt_backend_mode = Some(af_transcode::BackendAdaptMode::All);
+    let eligible = |args: &[String], caps: &TranscodeCapabilities| {
+        let cap = af_transcode::argv::required_capability(args);
+        worker_supports_required_capability(args, &cap, Some(caps), &caps.encoders, &[])
+    };
+
+    // An older worker (no advertised features) only gets jobs it can already adapt.
+    assert!(cpu_worker.cpu_adapt_features.is_empty());
+    assert!(eligible(&hardware_decode, &cpu_worker));
+    assert!(!eligible(&software_decode, &cpu_worker));
+
+    cpu_worker.cpu_adapt_features = af_transcode::SUPPORTED_CPU_ADAPT_FEATURES
+        .iter()
+        .map(|feature| (*feature).to_string())
+        .collect();
+    assert!(eligible(&hardware_decode, &cpu_worker));
+    assert!(eligible(&software_decode, &cpu_worker));
+
+    // The feature does not bypass the worker's adaptation policy.
+    cpu_worker.adapt_backend_mode = Some(af_transcode::BackendAdaptMode::Gpu);
+    assert!(!eligible(&software_decode, &cpu_worker));
+
+    // Capabilities survive the JSON round trip; old payloads without the field parse as empty.
+    let json = serde_json::to_value(&cpu_worker).expect("serialize capabilities");
+    assert_eq!(
+        json["cpu_adapt_features"],
+        serde_json::json!(["hwupload_vaapi"])
+    );
+    let mut legacy = json.clone();
+    legacy
+        .as_object_mut()
+        .expect("capabilities object")
+        .remove("cpu_adapt_features");
+    let parsed: TranscodeCapabilities = serde_json::from_value(legacy).expect("parse legacy caps");
+    assert!(parsed.cpu_adapt_features.is_empty());
 }

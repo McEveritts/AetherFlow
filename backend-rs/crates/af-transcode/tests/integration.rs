@@ -1521,7 +1521,7 @@ async fn worker_backend_adaptation_thread_cap_vulkan_opt_and_env_invariants() {
 
     // 3. CPU-only worker with All adapts VA-API H.264 to libx264, while still rejecting tonemap_vaapi.
     let cpu_sock = dir.path().join("cpu.sock");
-    let mut cpu_cfg = WorkerConfig::for_paths(cpu_sock.clone(), fake_ffmpeg);
+    let mut cpu_cfg = WorkerConfig::for_paths(cpu_sock.clone(), fake_ffmpeg.clone());
     cpu_cfg.allowed_cwd_roots = Some(vec![work_dir.clone()]);
     cpu_cfg.render_nodes_override = Some(vec![]);
     cpu_cfg.adapt_backend_mode = BackendAdaptMode::All;
@@ -1586,6 +1586,117 @@ async fn worker_backend_adaptation_thread_cap_vulkan_opt_and_env_invariants() {
 
     let _ = cpu_shutdown.send(());
     let _ = cpu_worker.await;
+
+    // 3b. Operator encoder tuning: AF_TRANSCODE_CPU_PRESET replaces the default x264 preset when a
+    // worker adapts Jellyfin's software-decode job (`hwupload_vaapi`) to CPU, and
+    // AF_TRANSCODE_VAAPI_BFRAMES caps B-frames on jobs the worker still encodes with VA-API.
+    let tuned_cpu_sock = dir.path().join("tuned-cpu.sock");
+    let mut tuned_cpu_cfg = WorkerConfig::for_paths(tuned_cpu_sock.clone(), fake_ffmpeg.clone());
+    tuned_cpu_cfg.allowed_cwd_roots = Some(vec![work_dir.clone()]);
+    tuned_cpu_cfg.render_nodes_override = Some(vec![]);
+    tuned_cpu_cfg.adapt_backend_mode = BackendAdaptMode::All;
+    tuned_cpu_cfg.cpu_preset = Some("superfast".to_string());
+    tuned_cpu_cfg.vaapi_max_bframes = Some(0);
+    let (tuned_cpu_shutdown, tuned_cpu_worker) = start_fixture_worker(tuned_cpu_cfg).await;
+    let software_decode_adapted = run_worker_args(
+        tuned_cpu_sock,
+        vec![
+            "-init_hw_device".into(),
+            "drm=dr:/dev/dri/renderD128".into(),
+            "-init_hw_device".into(),
+            "vaapi=va@dr".into(),
+            "-filter_hw_device".into(),
+            "va".into(),
+            "-i".into(),
+            "/srv/media/in.mkv".into(),
+            "-codec:v:0".into(),
+            "h264_vaapi".into(),
+            "-vf".into(),
+            "setparams=color_primaries=bt709,scale=1280:-2,format=nv12,hwupload_vaapi".into(),
+            "out.m3u8".into(),
+        ],
+        cwd.clone(),
+    )
+    .await
+    .expect("All mode should adapt Jellyfin's software-decode VA-API job to CPU");
+    assert_eq!(
+        software_decode_adapted,
+        vec![
+            "-protocol_whitelist",
+            WORKER_LOCAL_PROTOCOL_WHITELIST,
+            "-i",
+            "/srv/media/in.mkv",
+            "-codec:v:0",
+            "libx264",
+            "-preset",
+            "superfast",
+            "-vf",
+            "setparams=color_primaries=bt709,scale=1280:-2,format=nv12",
+            "out.m3u8",
+        ]
+    );
+    let _ = tuned_cpu_shutdown.send(());
+    let _ = tuned_cpu_worker.await;
+
+    let tuned_amd_sock = dir.path().join("tuned-amd.sock");
+    let mut tuned_amd_cfg = WorkerConfig::for_paths(tuned_amd_sock.clone(), fake_ffmpeg);
+    tuned_amd_cfg.allowed_cwd_roots = Some(vec![work_dir.clone()]);
+    tuned_amd_cfg.render_nodes_override = Some(vec![RenderNode {
+        path: PathBuf::from("/dev/dri/renderD128"),
+        vendor_id: Some("0x1002".to_string()),
+    }]);
+    tuned_amd_cfg.adapt_backend_mode = BackendAdaptMode::Gpu;
+    tuned_amd_cfg.vaapi_max_bframes = Some(0);
+    let (tuned_amd_shutdown, tuned_amd_worker) = start_fixture_worker(tuned_amd_cfg).await;
+    let vaapi_capped = run_worker_args(
+        tuned_amd_sock,
+        vec![
+            "-init_hw_device".into(),
+            "vaapi=va:/dev/dri/renderD128".into(),
+            "-filter_hw_device".into(),
+            "va".into(),
+            "-hwaccel".into(),
+            "vaapi".into(),
+            "-hwaccel_output_format".into(),
+            "vaapi".into(),
+            "-i".into(),
+            "/srv/media/in.mkv".into(),
+            "-codec:v:0".into(),
+            "h264_vaapi".into(),
+            "-vf".into(),
+            "scale_vaapi=w=1280:h=720:format=nv12".into(),
+            "out.m3u8".into(),
+        ],
+        cwd.clone(),
+    )
+    .await
+    .expect("native VA-API job should run with the B-frame cap");
+    assert_eq!(
+        vaapi_capped,
+        vec![
+            "-init_hw_device",
+            "vaapi=va:/dev/dri/renderD128",
+            "-filter_hw_device",
+            "va",
+            "-hwaccel",
+            "vaapi",
+            "-hwaccel_output_format",
+            "vaapi",
+            "-protocol_whitelist",
+            WORKER_LOCAL_PROTOCOL_WHITELIST,
+            "-i",
+            "/srv/media/in.mkv",
+            "-codec:v:0",
+            "h264_vaapi",
+            "-bf:v:0",
+            "0",
+            "-vf",
+            "scale_vaapi=w=1280:h=720:format=nv12",
+            "out.m3u8",
+        ]
+    );
+    let _ = tuned_amd_shutdown.send(());
+    let _ = tuned_amd_worker.await;
 
     // 4. Real `af-transcode worker` subprocess passes worker-local GPU env vars and creates MESA_SHADER_CACHE_DIR.
     let env_sock = dir.path().join("env-worker.sock");

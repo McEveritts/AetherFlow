@@ -70,6 +70,19 @@ pub const MAX_FFMPEG_THREADS: usize = 128;
 /// Environment variable configuring worker backend adaptation (`off`, `gpu`, `prefer_qsv`, `all`).
 pub const ENV_WORKER_ADAPT_BACKEND: &str = "AF_TRANSCODE_ADAPT_BACKEND";
 
+/// Environment variable choosing the x264/x265 preset for jobs a worker adapts from hardware to
+/// CPU (`ultrafast` … `placebo`). Unset or invalid keeps AF's default
+/// ([`crate::argv::DEFAULT_CPU_PRESET`]); when set it replaces any preset the job carried.
+pub const ENV_WORKER_CPU_PRESET: &str = "AF_TRANSCODE_CPU_PRESET";
+
+/// Environment variable capping B-frames for VA-API H.264/HEVC/AV1 encodes, applied by the shim to
+/// jobs it runs locally and by workers to the jobs they run (`0..=16`; unset leaves the encoder
+/// default).
+pub const ENV_VAAPI_MAX_BFRAMES: &str = "AF_TRANSCODE_VAAPI_BFRAMES";
+
+/// Hard upper bound for `ENV_VAAPI_MAX_BFRAMES`.
+pub const MAX_VAAPI_BFRAMES: u32 = 16;
+
 /// Environment variable enabling worker-side Vulkan `libplacebo` scale-before-tonemap optimization
 /// (defaults to `true`; opt-out via `0`, `false`, `no`, or `off`).
 pub const ENV_WORKER_OPTIMIZE_VULKAN_TONEMAP: &str = "AF_TRANSCODE_OPTIMIZE_VULKAN_TONEMAP";
@@ -566,6 +579,47 @@ pub fn configured_worker_adapt_backend_with_env_file(env_file: &Path) -> Backend
 /// falling back to `/etc/aetherflow-transcode/transcode.env` and finally [`BackendAdaptMode::Off`].
 pub fn configured_worker_adapt_backend() -> BackendAdaptMode {
     configured_worker_adapt_backend_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
+}
+
+fn resolve_worker_cpu_preset(env_override: Option<&str>, env_file: &Path) -> Option<String> {
+    resolve_env_or_file(env_override, env_file, ENV_WORKER_CPU_PRESET)
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| crate::argv::is_valid_x264_preset(value))
+}
+
+/// Resolves the x264/x265 preset for hardware-to-CPU adapted jobs from `AF_TRANSCODE_CPU_PRESET`,
+/// falling back to the given dedicated transcode env file (`None` when unset, empty, or not a valid
+/// x264 preset name).
+pub fn configured_worker_cpu_preset_with_env_file(env_file: &Path) -> Option<String> {
+    let env_val = env::var(ENV_WORKER_CPU_PRESET).ok();
+    resolve_worker_cpu_preset(env_val.as_deref(), env_file)
+}
+
+/// Resolves the x264/x265 preset for hardware-to-CPU adapted jobs from `AF_TRANSCODE_CPU_PRESET`,
+/// falling back to `/etc/aetherflow-transcode/transcode.env` (`None` when unset, empty, or not a
+/// valid x264 preset name).
+pub fn configured_worker_cpu_preset() -> Option<String> {
+    configured_worker_cpu_preset_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
+}
+
+fn resolve_vaapi_max_bframes(env_override: Option<&str>, env_file: &Path) -> Option<u32> {
+    resolve_env_or_file(env_override, env_file, ENV_VAAPI_MAX_BFRAMES)
+        .and_then(|value| value.parse::<u32>().ok())
+        .map(|n| n.min(MAX_VAAPI_BFRAMES))
+}
+
+/// Resolves the VA-API B-frame cap from `AF_TRANSCODE_VAAPI_BFRAMES`, falling back to the given
+/// dedicated transcode env file (clamped to `0..=16`; `None` when unset, empty, or not a number).
+pub fn configured_vaapi_max_bframes_with_env_file(env_file: &Path) -> Option<u32> {
+    let env_val = env::var(ENV_VAAPI_MAX_BFRAMES).ok();
+    resolve_vaapi_max_bframes(env_val.as_deref(), env_file)
+}
+
+/// Resolves the VA-API B-frame cap from `AF_TRANSCODE_VAAPI_BFRAMES`, falling back to
+/// `/etc/aetherflow-transcode/transcode.env` (clamped to `0..=16`; `None` when unset, empty, or
+/// not a number).
+pub fn configured_vaapi_max_bframes() -> Option<u32> {
+    configured_vaapi_max_bframes_with_env_file(Path::new(DEFAULT_TRANSCODE_ENV_FILE))
 }
 
 fn parse_bool_default_true(raw: Option<&str>) -> bool {
@@ -1470,6 +1524,61 @@ UNQUOTED_HASH=/opt/dir#1/ffmpeg
                 "{key} must be rejected by validate_env_entry"
             );
         }
+    }
+
+    #[test]
+    fn cpu_preset_and_vaapi_bframes_knobs_parse_validate_and_fallback() {
+        let dir = unique_temp_dir("encoderknobs");
+        let env_path = dir.join("transcode.env");
+        fs::write(
+            &env_path,
+            "AF_TRANSCODE_CPU_PRESET=\"  SuperFast  \"\nAF_TRANSCODE_VAAPI_BFRAMES=0\n",
+        )
+        .expect("write env file");
+        fs::set_permissions(&env_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        // The env file is read when the process env is unset; values are trimmed and lowercased.
+        assert_eq!(
+            resolve_worker_cpu_preset(None, &env_path).as_deref(),
+            Some("superfast")
+        );
+        assert_eq!(resolve_vaapi_max_bframes(None, &env_path), Some(0));
+
+        // The process env wins; invalid presets and non-numeric caps resolve to `None` (AF's
+        // defaults) instead of falling back to the file.
+        assert_eq!(
+            resolve_worker_cpu_preset(Some("faster"), &env_path).as_deref(),
+            Some("faster")
+        );
+        assert_eq!(resolve_worker_cpu_preset(Some("p4"), &env_path), None);
+        assert_eq!(resolve_worker_cpu_preset(Some("turbo"), &env_path), None);
+        assert_eq!(resolve_vaapi_max_bframes(Some("2"), &env_path), Some(2));
+        assert_eq!(
+            resolve_vaapi_max_bframes(Some("99"), &env_path),
+            Some(MAX_VAAPI_BFRAMES)
+        );
+        assert_eq!(resolve_vaapi_max_bframes(Some("-1"), &env_path), None);
+        assert_eq!(resolve_vaapi_max_bframes(Some("off"), &env_path), None);
+
+        // Blank process env falls back to the file; a missing file leaves both knobs unset.
+        assert_eq!(
+            resolve_worker_cpu_preset(Some("  "), &env_path).as_deref(),
+            Some("superfast")
+        );
+        let missing = dir.join("absent.env");
+        assert_eq!(resolve_worker_cpu_preset(None, &missing), None);
+        assert_eq!(resolve_vaapi_max_bframes(None, &missing), None);
+
+        // Node-local tuning only: remote callers can never set either knob.
+        for key in [ENV_WORKER_CPU_PRESET, ENV_VAAPI_MAX_BFRAMES] {
+            assert!(
+                !is_allowed_env_key(key),
+                "{key} must not be caller-settable"
+            );
+            assert!(validate_env_entry(key, "0").is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

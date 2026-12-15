@@ -7577,6 +7577,14 @@ components:
           minimum: 1
           maximum: 64
           description: Worker-side concurrency cap from `AF_TRANSCODE_WORKER_MAX_JOBS` (default 8, clamped 1..=64) used by controllers to auto-clamp `effective_max_jobs`.
+        cpu_adapt_features:
+          type: array
+          items:
+            type: string
+          description: >-
+            Optional hardware-to-CPU adaptation capabilities of the peer's AetherFlow build (for
+            example `hwupload_vaapi`). Controllers only offload a job that needs one of these to a
+            peer that lists it. Omitted by older builds and when empty.
     TunnelHealthResponse:
       type: object
       description: >-

@@ -25,10 +25,11 @@ use crate::capabilities::{
     PCI_VENDOR_NVIDIA,
 };
 use crate::config::{
-    configured_real_ffmpeg_path, configured_worker_adapt_backend,
-    configured_worker_allowed_cwd_roots, configured_worker_ffmpeg_threads,
-    configured_worker_max_jobs, configured_worker_optimize_vulkan_tonemap,
-    configured_worker_socket_mode, configured_worker_socket_path, configured_worker_vulkan_compute,
+    configured_real_ffmpeg_path, configured_vaapi_max_bframes, configured_worker_adapt_backend,
+    configured_worker_allowed_cwd_roots, configured_worker_cpu_preset,
+    configured_worker_ffmpeg_threads, configured_worker_max_jobs,
+    configured_worker_optimize_vulkan_tonemap, configured_worker_socket_mode,
+    configured_worker_socket_path, configured_worker_vulkan_compute,
     configured_worker_vulkan_video, default_allowed_cwd_roots, resolve_worker_child_cwd,
     validate_absolute_clean_path, validate_real_ffmpeg_path, validate_safe_dir,
     validate_socket_mode, validate_start_request, BackendAdaptMode, ConfigError,
@@ -89,6 +90,11 @@ pub struct WorkerConfig {
     pub ffmpeg_max_threads: Option<usize>,
     /// Backend adaptation policy (`Off`, `Gpu`, `PreferQsv`, `All`).
     pub adapt_backend_mode: BackendAdaptMode,
+    /// x264/x265 preset for jobs adapted from hardware to CPU (`AF_TRANSCODE_CPU_PRESET`);
+    /// `None` keeps [`argv::DEFAULT_CPU_PRESET`] unless the job carries a valid preset.
+    pub cpu_preset: Option<String>,
+    /// Optional B-frame cap for VA-API H.264/HEVC/AV1 encodes (`AF_TRANSCODE_VAAPI_BFRAMES`).
+    pub vaapi_max_bframes: Option<u32>,
     /// When `true`, pre-scales linear VA-API -> Vulkan `libplacebo` tonemapping graphs on VA-API.
     pub optimize_vulkan_tonemap: bool,
     /// When `true`, worker permits Vulkan Compute filters (`libplacebo`, `*_vulkan` filters).
@@ -115,6 +121,8 @@ impl WorkerConfig {
             allowed_cwd_roots: configured_worker_allowed_cwd_roots(),
             ffmpeg_max_threads: configured_worker_ffmpeg_threads(),
             adapt_backend_mode: configured_worker_adapt_backend(),
+            cpu_preset: configured_worker_cpu_preset(),
+            vaapi_max_bframes: configured_vaapi_max_bframes(),
             optimize_vulkan_tonemap: configured_worker_optimize_vulkan_tonemap(),
             vulkan_compute: configured_worker_vulkan_compute(),
             vulkan_video: configured_worker_vulkan_video(),
@@ -137,6 +145,8 @@ impl WorkerConfig {
             allowed_cwd_roots: configured_worker_allowed_cwd_roots(),
             ffmpeg_max_threads: None,
             adapt_backend_mode: BackendAdaptMode::Off,
+            cpu_preset: None,
+            vaapi_max_bframes: None,
             optimize_vulkan_tonemap: false,
             vulkan_compute: true,
             vulkan_video: false,
@@ -1183,7 +1193,7 @@ fn adapt_worker_args(
             argv::adapt_args_for_backend(args, AdaptedTargetBackend::Qsv, Some(node_str))
         }
         Some(AdaptedTargetBackend::Cpu) => {
-            argv::adapt_args_for_backend(args, AdaptedTargetBackend::Cpu, None)
+            argv::adapt_args_for_cpu(args, config.cpu_preset.as_deref())
         }
         None => Err(format!(
             "no suitable worker backend available for {:?} (adaptation mode {})",
@@ -1460,6 +1470,13 @@ async fn handle_connection(
     // Optional worker-local FFmpeg thread cap.
     let rewritten_args = if let Some(max_threads) = config.ffmpeg_max_threads {
         argv::apply_ffmpeg_thread_cap(&rewritten_args, max_threads)
+    } else {
+        rewritten_args
+    };
+
+    // Optional VA-API B-frame cap (only touches jobs that still encode with VA-API).
+    let rewritten_args = if let Some(max_bframes) = config.vaapi_max_bframes {
+        argv::apply_vaapi_max_bframes(&rewritten_args, max_bframes)
     } else {
         rewritten_args
     };
