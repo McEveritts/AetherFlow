@@ -106,6 +106,34 @@ systemctl() {
         printf '%s\n' "$main_pid"
         return 0
     fi
+    if [[ "$action" == show && "$*" == '-p NRestarts --value '* ]]; then
+        unit="${@: -1}"
+        local base="${unit%.service}"
+        if [[ -n "${MOCK_CRASH_LOOP_UNIT:-}" && ( "$unit" == "$MOCK_CRASH_LOOP_UNIT" || "$base" == "${MOCK_CRASH_LOOP_UNIT%.service}" ) ]]; then
+            local counter_file="$TEST_ROOT/systemd-state/${base}.restarts"
+            local count=0
+            if [[ -f "$counter_file" ]]; then
+                count=$(( $(cat "$counter_file") + 1 ))
+            fi
+            printf '%s\n' "$count" > "$counter_file"
+            printf '%s\n' "$count"
+        else
+            printf '0\n'
+        fi
+        return 0
+    fi
+    if [[ "$action" == show && "$*" == '-p ActiveState '* ]]; then
+        unit="${@: -1}"
+        local base="${unit%.service}"
+        if [[ -n "${MOCK_FAILED_UNIT:-}" && ( "$unit" == "$MOCK_FAILED_UNIT" || "$base" == "${MOCK_FAILED_UNIT%.service}" ) ]]; then
+            printf 'ActiveState=failed\n'
+        elif [[ -f "$TEST_ROOT/systemd-state/${base}.active" ]]; then
+            printf 'ActiveState=active\n'
+        else
+            printf 'ActiveState=inactive\n'
+        fi
+        return 0
+    fi
     local units=()
     for unit in "$@"; do
         [[ "$unit" == -* ]] || units+=("${unit%.service}")
@@ -132,7 +160,12 @@ systemctl() {
                 ;;
             enable) touch "$TEST_ROOT/systemd-state/$unit.enabled" ;;
             disable) rm -f "$TEST_ROOT/systemd-state/$unit.enabled" ;;
-            is-active) [[ -f "$TEST_ROOT/systemd-state/$unit.active" ]] || return 3 ;;
+            is-active)
+                if [[ -n "${MOCK_INACTIVE_UNIT:-}" && ( "$unit" == "$MOCK_INACTIVE_UNIT" || "$unit" == "${MOCK_INACTIVE_UNIT%.service}" ) ]]; then
+                    return 3
+                fi
+                [[ -f "$TEST_ROOT/systemd-state/$unit.active" ]] || return 3
+                ;;
             show)
                 [[ ! -f "$TEST_ROOT/etc/systemd/system/$unit.service" ]] || load_state=loaded
                 if [[ -f "$TEST_ROOT/systemd-state/$unit.active" ]]; then
@@ -292,8 +325,13 @@ class YouTubeLifecycleTest(unittest.TestCase):
         runuser_exec = self.root / "mock-bin/runuser"
         runuser_exec.write_text(RUNUSER_MOCK.replace("__TEST_ROOT__", str(self.root)))
         runuser_exec.chmod(0o755)
+        journalctl_exec = self.root / "mock-bin/journalctl"
+        journalctl_exec.write_text(
+            "#!/bin/sh\nprintf '(6)No such device or address: AH00091: fixture journal line\\n'\n"
+        )
+        journalctl_exec.chmod(0o755)
         self.command_path = os.pathsep.join((str(self.root / "mock-bin"), str(Path(sys.executable).parent), os.environ.get("PATH", "")))
-        helpers = common_functions("af_set_stage", "af_write_failure_receipt", "safe_config_python", "validate_config_paths", "write_config_file", "set_config_value", "node_build", "write_app_version", "systemd_unit_inactive", "stop_systemd_unit", "purge_systemd_unit", "safe_rm_rf", "backup_postgresql_database", "restore_postgresql_database")
+        helpers = common_functions("af_set_stage", "af_write_failure_receipt", "safe_config_python", "validate_config_paths", "write_config_file", "set_config_value", "node_build", "write_app_version", "systemd_unit_inactive", "stop_systemd_unit", "quiesce_services_for_rollback", "purge_systemd_unit", "safe_rm_rf", "safe_restore_path_from_backup", "backup_postgresql_database", "restore_postgresql_database")
         (self.root / "common.sh").write_text(COMMON + self.rewrite(helpers))
         (self.root / "overrides.sh").write_text(OVERRIDES)
         helper = self.rewrite((REPO / "packages/youtube-common.sh").read_text())
@@ -394,17 +432,146 @@ class YouTubeLifecycleTest(unittest.TestCase):
 
 
     def test_piped_apache_configuration_parses(self):
+        import signal
+        import socket
+        import time
+        import urllib.request
+
+        def terminate_process_group(proc):
+            if proc is None or proc.poll() is not None:
+                return
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+
         result = self.run_script("piped")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         config = self.root / "etc/piped/httpd.conf"
+        text = config.read_text()
+        self.assertNotRegex(text, r"(?m)^ErrorLog\s+(?:/proc/self/fd/|/dev/std)")
+        self.assertRegex(text, r'(?m)^ErrorLog\s+"\|\|/bin/cat"$')
         apache = shutil.which("apache2", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
         if apache:
             (self.root / "etc/apache2").mkdir()
             shutil.copyfile("/etc/mime.types", self.root / "etc/mime.types")
-            result = subprocess.run([apache, "-t", "-f", str(config)], text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            syntax = subprocess.run([apache, "-t", "-f", str(config)], text=True, capture_output=True)
+            self.assertEqual(syntax.returncode, 0, syntax.stdout + syntax.stderr)
+
+            # Under systemd, stdout/stderr are connected to the journal AF_UNIX socket.
+            # Linux rejects open("/proc/self/fd/2") on a socket with ENXIO (AH00091),
+            # so verify Apache actually boots and serves HTTP 200 with a socketpair on fd 1/2.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                free_port = probe.getsockname()[1]
+
+            live_text = re.sub(r"(?m)^Listen 127\.0\.0\.1:[0-9]+$", f"Listen 127.0.0.1:{free_port}", text)
+            if os.geteuid() == 0:
+                import pwd
+                for candidate in ("www-data", "nobody"):
+                    try:
+                        pw = pwd.getpwnam(candidate)
+                        live_text = f"User {pw.pw_name}\nGroup #{pw.pw_gid}\n" + live_text
+                        for rel in (
+                            "",
+                            "etc",
+                            "etc/apache2",
+                            "etc/piped",
+                            "opt",
+                            "opt/piped",
+                            "opt/piped/frontend",
+                            "opt/piped/frontend/dist",
+                            "var",
+                            "var/lib",
+                        ):
+                            target = self.root / rel if rel else self.root
+                            if target.is_dir():
+                                os.chmod(target, 0o755)
+                        os.chmod(self.root / "etc/mime.types", 0o644)
+                        os.chmod(self.root / "opt/piped/frontend/dist/index.html", 0o644)
+                        os.chown(self.root / "var/lib/piped", pw.pw_uid, pw.pw_gid)
+                        os.chmod(self.root / "var/lib/piped", 0o755)
+                        break
+                    except KeyError:
+                        continue
+            live_conf = self.root / "etc/piped/live-httpd.conf"
+            live_conf.write_text(live_text)
+            if os.geteuid() == 0:
+                os.chmod(live_conf, 0o644)
+
+            # Negative control: /proc/self/fd/2 fails immediately with AH00091 when stderr is a socket.
+            bad_conf = self.root / "etc/piped/bad-httpd.conf"
+            bad_conf.write_text(re.sub(r'(?m)^ErrorLog\s+.*$', "ErrorLog /proc/self/fd/2", live_text))
+            if os.geteuid() == 0:
+                os.chmod(bad_conf, 0o644)
+            bad_parent, bad_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            bad_proc = None
+            try:
+                bad_proc = subprocess.Popen(
+                    [apache, "-f", str(bad_conf), "-DFOREGROUND"],
+                    stdout=bad_child,
+                    stderr=bad_child,
+                    start_new_session=True,
+                )
+                bad_child.close()
+                bad_rc = bad_proc.wait(timeout=5)
+                bad_parent.settimeout(1.0)
+                bad_chunks = []
+                while True:
+                    try:
+                        chunk = bad_parent.recv(4096)
+                        if not chunk:
+                            break
+                        bad_chunks.append(chunk)
+                    except socket.timeout:
+                        break
+                bad_log = b"".join(bad_chunks).decode("utf-8", errors="replace")
+                self.assertNotEqual(bad_rc, 0, "Expected /proc/self/fd/2 to fail on socket stderr")
+                self.assertIn("AH00091", bad_log)
+            finally:
+                terminate_process_group(bad_proc)
+                bad_parent.close()
+                bad_child.close()
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [apache, "-f", str(live_conf), "-DFOREGROUND"],
+                    stdout=child_sock,
+                    stderr=child_sock,
+                    start_new_session=True,
+                )
+                child_sock.close()
+                body = None
+                last_err = None
+                for _ in range(50):
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        with opener.open(f"http://127.0.0.1:{free_port}/", timeout=1) as resp:
+                            if resp.status == 200:
+                                body = resp.read().decode("utf-8", errors="replace")
+                                break
+                    except Exception as exc:
+                        last_err = exc
+                        time.sleep(0.1)
+                self.assertIsNone(proc.poll(), f"Apache exited early with code {proc.poll()}")
+                self.assertEqual(body, "Piped frontend", f"Apache did not serve HTTP 200 (last_err={last_err})")
+            finally:
+                terminate_process_group(proc)
+                child_sock.close()
+                parent_sock.close()
         else:
-            text = config.read_text()
             depth = 0
             for line in text.splitlines():
                 directive = line.strip()
@@ -423,6 +590,77 @@ class YouTubeLifecycleTest(unittest.TestCase):
                     self.assertRegex(text, rf"(?m)^{directive} /{route}/ http://127\.0\.0\.1:[0-9]+/$")
             for module in ("mpm_event", "authz_core", "dir", "mime", "proxy", "proxy_http"):
                 self.assertRegex(text, rf"(?m)^LoadModule {module}_module /\S*/mod_{module}\.so$")
+
+    def test_youtube_units_avoid_bidirectional_restart_coupling(self):
+        for app, main_unit, deps in (
+            ("piped", "af-piped.service", ("af-piped-api.service", "af-piped-proxy.service")),
+            ("invidious", "af-invidious.service", ("af-invidious-companion.service",)),
+        ):
+            with self.subTest(app=app):
+                for existing in (self.root / "etc/systemd/system").glob("*.service"):
+                    existing.unlink()
+                result = self.run_script(app)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for unit in (main_unit, *deps):
+                    unit_text = (self.root / "etc/systemd/system" / unit).read_text()
+                    self.assertNotIn("PartOf=", unit_text, f"{unit} should not couple restarts via PartOf=")
+                    self.assertNotIn("Requires=", unit_text, f"{unit} should use Wants= instead of Requires=")
+                main_text = (self.root / "etc/systemd/system" / main_unit).read_text()
+                expected_deps = " ".join(deps)
+                self.assertIn(f"After=network-online.target postgresql.service {expected_deps}\n", main_text)
+                self.assertIn(f"Wants=network-online.target postgresql.service {expected_deps}\n", main_text)
+
+    def test_piped_startup_crash_loop_fails_fast_with_journal_and_clean_rollback(self):
+        result = self.run_script("piped", MOCK_FAIL_HTTP="1", MOCK_CRASH_LOOP_UNIT="af-piped.service")
+        self.assertNotEqual(result.returncode, 0)
+        receipts = [
+            json.loads(line.removeprefix("AF_DIAG_FAILURE="))
+            for line in result.stderr.splitlines()
+            if line.startswith("AF_DIAG_FAILURE=")
+        ]
+        self.assertEqual(len(receipts), 1, result.stderr)
+        self.assertEqual(receipts[0]["stage"], "activate")
+        self.assertIn("af-piped.service exits during startup", receipts[0]["summary"])
+        # Baseline 0 plus 3 restarts: stopped early instead of waiting out 30 polls.
+        self.assertEqual((self.root / "systemd-state/af-piped.restarts").read_text().strip(), "3")
+        log_text = (self.root / "var/log/aetherflow/install-piped.log").read_text()
+        self.assertIn("--- last af-piped.service output ---", log_text)
+        self.assertIn("AH00091: fixture journal line", log_text)
+        commands = (self.root / "commands").read_text()
+        self.assertIn("systemctl disable af-piped.service", commands)
+        self.assertIn("systemctl reset-failed af-piped.service af-piped-api.service af-piped-proxy.service", commands)
+        self.assertFalse((self.root / "etc/systemd/system/af-piped.service").exists())
+        self.assertFalse((self.root / "install/.piped.lock").exists())
+
+    def test_piped_failed_unit_state_fails_fast_immediately(self):
+        result = self.run_script("piped", MOCK_FAIL_HTTP="1", MOCK_FAILED_UNIT="af-piped.service")
+        self.assertNotEqual(result.returncode, 0)
+        receipts = [
+            json.loads(line.removeprefix("AF_DIAG_FAILURE="))
+            for line in result.stderr.splitlines()
+            if line.startswith("AF_DIAG_FAILURE=")
+        ]
+        self.assertEqual(len(receipts), 1, result.stderr)
+        self.assertEqual(receipts[0]["stage"], "activate")
+        self.assertIn("af-piped.service entered failed state", receipts[0]["summary"])
+        log_text = (self.root / "var/log/aetherflow/install-piped.log").read_text()
+        self.assertIn("--- last af-piped.service output ---", log_text)
+        self.assertFalse((self.root / "install/.piped.lock").exists())
+
+    def test_piped_activate_checks_each_companion_unit_individually(self):
+        result = self.run_script("piped", MOCK_INACTIVE_UNIT="af-piped-proxy.service")
+        self.assertNotEqual(result.returncode, 0)
+        receipts = [
+            json.loads(line.removeprefix("AF_DIAG_FAILURE="))
+            for line in result.stderr.splitlines()
+            if line.startswith("AF_DIAG_FAILURE=")
+        ]
+        self.assertEqual(len(receipts), 1, result.stderr)
+        self.assertEqual(receipts[0]["stage"], "activate")
+        self.assertIn("af-piped-proxy.service is not active after startup", receipts[0]["summary"])
+        log_text = (self.root / "var/log/aetherflow/install-piped.log").read_text()
+        self.assertIn("--- last af-piped-proxy.service output ---", log_text)
+        self.assertFalse((self.root / "install/.piped.lock").exists())
 
 
     @unittest.skipUnless(shutil.which("jq"), "Requires jq")

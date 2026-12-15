@@ -801,13 +801,14 @@ RUST_TOOLCHAIN_DIR=""
 PIPED_FAILURE_SUMMARY=""
 cleanup_piped_install() {
     local rc=$?
-    trap - EXIT INT TERM
+    trap - ERR EXIT INT TERM
     set +e
     local runtime_index runtime_path restored=true restore_failed=false
     if [[ "${PIPED_INSTALL_COMPLETED:-0}" -ne 1 || "${PIPED_CERTIFIED:-0}" -ne 1 ]]; then
         [[ "$rc" -eq 0 ]] && rc=1
-        if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
-            af_write_failure_receipt "$rc" "${AF_CURRENT_STAGE:-unknown}" "installer" "${PIPED_FAILURE_SUMMARY:-Piped installation failed at stage ${AF_CURRENT_STAGE:-unknown}}"
+        if [[ "${INSTALL_COMMITTED:-false}" != true && "${AF_FAILURE_RECEIPT_EMITTED:-0}" -ne 1 ]]; then
+            af_write_failure_receipt "$rc" "${AF_CURRENT_STAGE:-unknown}" "installer" "${PIPED_FAILURE_SUMMARY:-${YOUTUBE_FAILURE_SUMMARY:-Piped installation failed at stage ${AF_CURRENT_STAGE:-unknown}}}"
+            AF_FAILURE_RECEIPT_EMITTED=1
         fi
         if [[ "${INSTALL_COMMITTED:-false}" != true && "$RUNTIME_CHANGED" == true ]]; then
             if ! quiesce_services_for_rollback af-piped af-piped-api af-piped-proxy; then
@@ -817,9 +818,13 @@ cleanup_piped_install() {
                 restore_postgresql_database "$RUNTIME_BACKUP" piped || restored=false
                 for runtime_index in "${!RUNTIME_PATHS[@]}"; do
                     runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+                    if [[ "$runtime_path" == /etc/systemd/system/*.service && ! -e "$RUNTIME_BACKUP/$runtime_index" && ! -L "$RUNTIME_BACKUP/$runtime_index" && -e "$runtime_path" ]]; then
+                        af_logged systemctl disable "${runtime_path##*/}" || true
+                    fi
                     safe_restore_path_from_backup "$RUNTIME_BACKUP/$runtime_index" "$runtime_path" || restore_failed=true
                 done
                 af_logged systemctl daemon-reload || restore_failed=true
+                af_logged systemctl reset-failed af-piped.service af-piped-api.service af-piped-proxy.service || true
                 if [[ "$restored" != true || "$restore_failed" == true ]]; then
                     restore_failed=true
                     print_error "Piped recovery incomplete; backups retained in $RUNTIME_BACKUP"
@@ -1067,7 +1072,7 @@ LoadModule mime_module /usr/lib/apache2/modules/mod_mime.so
 LoadModule proxy_module /usr/lib/apache2/modules/mod_proxy.so
 LoadModule proxy_http_module /usr/lib/apache2/modules/mod_proxy_http.so
 TypesConfig /etc/mime.types
-ErrorLog /proc/self/fd/2
+ErrorLog "||/bin/cat"
 DocumentRoot ${INSTALL_DIR}/frontend/dist
 DirectoryIndex index.html
 ProxyRequests Off
@@ -1089,10 +1094,11 @@ youtube_unit af-piped "/usr/sbin/apache2 -f ${CONFIG_DIR}/httpd.conf -DFOREGROUN
 af_set_stage "activate" 85
 systemctl daemon-reload
 af_logged systemctl enable af-piped.service
+YOUTUBE_ACTIVATE_STARTED_AT="$(date +%s)"
 systemctl restart af-piped-api.service af-piped-proxy.service af-piped.service
-youtube_ready "http://127.0.0.1:${APP_PORT}/"
-youtube_ready "http://127.0.0.1:${APP_PORT}/api/healthcheck"
-systemctl is-active --quiet af-piped-api.service af-piped-proxy.service
+youtube_ready "http://127.0.0.1:${APP_PORT}/" af-piped.service
+youtube_ready "http://127.0.0.1:${APP_PORT}/api/healthcheck" af-piped.service af-piped-api.service af-piped-proxy.service
+youtube_require_units_active af-piped-api.service af-piped-proxy.service af-piped.service
 
 certify_piped() {
     if ! declare -F sha256_regular_file_nofollow >/dev/null 2>&1; then
@@ -1336,7 +1342,7 @@ PYEOF
         fi
     done
 
-    if ! youtube_ready "http://127.0.0.1:${APP_PORT}/"; then
+    if ! youtube_ready "http://127.0.0.1:${APP_PORT}/" af-piped.service; then
         if declare -F print_error >/dev/null 2>&1; then
             print_error "Piped certification failed: frontend readiness check failed"
         else
@@ -1344,7 +1350,7 @@ PYEOF
         fi
         return 1
     fi
-    if ! youtube_ready "http://127.0.0.1:${APP_PORT}/api/healthcheck"; then
+    if ! youtube_ready "http://127.0.0.1:${APP_PORT}/api/healthcheck" af-piped.service af-piped-api.service af-piped-proxy.service; then
         if declare -F print_error >/dev/null 2>&1; then
             print_error "Piped certification failed: API healthcheck failed"
         else

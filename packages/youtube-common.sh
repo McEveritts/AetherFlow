@@ -32,7 +32,10 @@ youtube_init() {
         mkdir -p -m 0750 "$_log_dir" 2>/dev/null || true
     fi
     export DEBIAN_FRONTEND=noninteractive
-    trap 'youtube_abort_install "Installation failed; see ${LOGFILE}."' ERR
+    YOUTUBE_FAILURE_SUMMARY=""
+    YOUTUBE_FAILURE_LOGGED=0
+    AF_FAILURE_RECEIPT_EMITTED=0
+    trap 'youtube_abort_install "${YOUTUBE_FAILURE_SUMMARY:-Installation failed; see ${LOGFILE}.}"' ERR
     if ! id "$APP_NAME" >/dev/null 2>&1; then
         useradd --system --user-group --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$APP_NAME"
     fi
@@ -51,13 +54,16 @@ youtube_abort_install() {
         msg="$2"
     fi
     [[ "$rc" -ne 0 ]] || rc=1
-    if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+    if declare -F af_write_failure_receipt >/dev/null 2>&1 && [[ "${AF_FAILURE_RECEIPT_EMITTED:-0}" -ne 1 ]]; then
         af_write_failure_receipt "$rc" "${AF_CURRENT_STAGE:-build}" "installer" "$msg"
+        AF_FAILURE_RECEIPT_EMITTED=1
     fi
-    if declare -F print_error >/dev/null 2>&1; then
-        print_error "$msg"
-    else
-        printf 'ERROR: %s\n' "$msg" >&2
+    if [[ "${YOUTUBE_FAILURE_LOGGED:-0}" -ne 1 || "$msg" != "${YOUTUBE_FAILURE_SUMMARY:-}" ]]; then
+        if declare -F print_error >/dev/null 2>&1; then
+            print_error "$msg"
+        else
+            printf 'ERROR: %s\n' "$msg" >&2
+        fi
     fi
 }
 
@@ -491,10 +497,8 @@ youtube_unit() {
     cat > "/etc/systemd/system/${unit}.service" <<EOF
 [Unit]
 Description=AetherFlow ${unit}
-After=network-online.target postgresql.service ${dependencies}
-Wants=network-online.target postgresql.service
-PartOf=af-${APP_NAME}.service
-${dependencies:+Requires=${dependencies}}
+After=network-online.target postgresql.service${dependencies:+ ${dependencies}}
+Wants=network-online.target postgresql.service${dependencies:+ ${dependencies}}
 
 [Service]
 Type=simple
@@ -516,20 +520,139 @@ ReadWritePaths=${DATA_DIR}
 [Install]
 WantedBy=multi-user.target
 EOF
-    if [[ "$unit" == "af-${APP_NAME}" ]]; then
-        sed -i '/^PartOf=/d' "/etc/systemd/system/${unit}.service"
+}
+
+youtube_service_restarts() {
+    local unit="$1" count=""
+    count="$(systemctl show -p NRestarts --value "$unit" 2>/dev/null || true)"
+    [[ "$count" =~ ^[0-9]+$ ]] && printf '%s\n' "$count" || printf '0\n'
+}
+
+youtube_service_stopped_state() {
+    local unit="$1" state=""
+    state="$(systemctl show -p ActiveState "$unit" 2>/dev/null || true)"
+    if [[ $'\n'"$state"$'\n' == *$'\nActiveState=failed\n'* ]]; then
+        printf 'failed\n'
+        return 0
+    fi
+    if [[ $'\n'"$state"$'\n' == *$'\nActiveState=inactive\n'* ]]; then
+        printf 'inactive\n'
+        return 0
+    fi
+    return 1
+}
+
+_youtube_journal_dump() {
+    local unit="$1"
+    shift
+    printf '%s\n' "--- last ${unit} output ---"
+    if declare -F _af_redact_without_python >/dev/null 2>&1; then
+        journalctl -u "$unit" "$@" -n 40 --no-pager -o cat 2>&1 | _af_redact_without_python || true
+    else
+        journalctl -u "$unit" "$@" -n 40 --no-pager -o cat 2>&1 || true
     fi
 }
 
+youtube_log_service_output() {
+    command -v journalctl >/dev/null 2>&1 || return 1
+    declare -F af_logged >/dev/null 2>&1 || return 1
+    local unit=""
+    local -a since_args=()
+    if [[ "${YOUTUBE_ACTIVATE_STARTED_AT:-}" =~ ^[0-9]+$ ]]; then
+        since_args=(--since "@${YOUTUBE_ACTIVATE_STARTED_AT}")
+    fi
+    for unit in "$@"; do
+        [[ -n "$unit" ]] || continue
+        af_logged _youtube_journal_dump "$unit" ${since_args[@]+"${since_args[@]}"} || true
+    done
+    return 0
+}
+
+youtube_require_units_active() {
+    local unit="" log_hint="" msg=""
+    for unit in "$@"; do
+        [[ -n "$unit" ]] || continue
+        if ! systemctl is-active --quiet "$unit"; then
+            if youtube_log_service_output "$@"; then
+                log_hint="service output is in ${LOGFILE}"
+            else
+                log_hint="see ${LOGFILE}"
+            fi
+            msg="${unit} is not active after startup; ${log_hint}."
+            YOUTUBE_FAILURE_SUMMARY="$msg"
+            YOUTUBE_FAILURE_LOGGED=1
+            print_error "$msg"
+            return 1
+        fi
+    done
+    return 0
+}
+
 youtube_ready() {
-    local url="$1" attempt
+    local url="$1"
+    shift
+    local -a units=("$@")
+    if (( ${#units[@]} == 0 )) && [[ -n "${APP_NAME:-}" ]]; then
+        units=("af-${APP_NAME}.service")
+    fi
+    local -a baselines=()
+    local i=0 unit="" stopped_state="" restarts=0 attempt=0 log_hint="" msg=""
+    YOUTUBE_FAILURE_SUMMARY=""
+    YOUTUBE_FAILURE_LOGGED=0
+    if (( ${#units[@]} > 0 )); then
+        for unit in "${units[@]}"; do
+            baselines+=("$(youtube_service_restarts "$unit")")
+        done
+    fi
     for attempt in {1..30}; do
         if curl --fail --silent --max-time 3 "$url" >/dev/null; then
             return 0
         fi
+        if (( ${#units[@]} > 0 )); then
+            for i in "${!units[@]}"; do
+                unit="${units[$i]}"
+                if stopped_state="$(youtube_service_stopped_state "$unit")"; then
+                    if youtube_log_service_output "${units[@]}"; then
+                        log_hint="service output is in ${LOGFILE}"
+                    else
+                        log_hint="see ${LOGFILE}"
+                    fi
+                    if [[ "$stopped_state" == "failed" ]]; then
+                        msg="${unit} entered failed state before ${APP_NAME} became ready at ${url}; ${log_hint}."
+                    else
+                        msg="${unit} stopped unexpectedly (inactive) before ${APP_NAME} became ready at ${url}; ${log_hint}."
+                    fi
+                    YOUTUBE_FAILURE_SUMMARY="$msg"
+                    YOUTUBE_FAILURE_LOGGED=1
+                    print_error "$msg"
+                    return 1
+                fi
+                restarts="$(youtube_service_restarts "$unit")"
+                if (( restarts - baselines[i] >= 3 )); then
+                    if youtube_log_service_output "${units[@]}"; then
+                        log_hint="service output is in ${LOGFILE}"
+                    else
+                        log_hint="see ${LOGFILE}"
+                    fi
+                    msg="${unit} exits during startup and systemd keeps restarting it; ${log_hint}."
+                    YOUTUBE_FAILURE_SUMMARY="$msg"
+                    YOUTUBE_FAILURE_LOGGED=1
+                    print_error "$msg"
+                    return 1
+                fi
+            done
+        fi
         sleep 2
     done
-    print_error "${APP_NAME} did not become ready at ${url} after ${attempt} attempts; installation was not marked complete."
+    if (( ${#units[@]} > 0 )) && youtube_log_service_output "${units[@]}"; then
+        log_hint="service output is in ${LOGFILE}"
+    else
+        log_hint="see ${LOGFILE}"
+    fi
+    msg="${APP_NAME} did not become ready at ${url} after ${attempt} attempts; ${log_hint}."
+    YOUTUBE_FAILURE_SUMMARY="$msg"
+    YOUTUBE_FAILURE_LOGGED=1
+    print_error "$msg"
     return 1
 }
 

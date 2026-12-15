@@ -1175,7 +1175,7 @@ class InstallerFixture:
         self.file("etc/shadow", "")
         self.file("etc/resolv.conf", "nameserver 192.0.2.1\n")
         names = (
-            "apt-get dpkg dpkg-deb dpkg-query systemctl id getent chown useradd usermod userdel groupdel "
+            "apt-get dpkg dpkg-deb dpkg-query systemctl journalctl id getent chown useradd usermod userdel groupdel "
             "curl wget jq git npm yarn pnpm node python3 python3.13 python3.12 python3.11 python3.10 python pip pip3 sudo runuser su openssl "
             "gpg wg ip sysctl flock uname hostname netdata pihole pihole-FTL znc rclone qui "
             "htpasswd vncpasswd a2enmod a2dismod a2ensite a2dissite apache2ctl update-alternatives "
