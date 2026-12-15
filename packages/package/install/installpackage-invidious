@@ -40,13 +40,14 @@ RUNTIME_CHANGED=false
 INVIDIOUS_INSTALL_COMPLETED=0
 cleanup_invidious_install() {
     local rc=$?
-    trap - EXIT INT TERM
+    trap - ERR EXIT INT TERM
     set +e
     local runtime_index runtime_path runtime_unit restored=true restore_failed=false
     if [[ "${INVIDIOUS_INSTALL_COMPLETED:-0}" -ne 1 ]]; then
         [[ "$rc" -eq 0 ]] && rc=1
-        if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
-            af_write_failure_receipt "$rc" "${AF_CURRENT_STAGE:-unknown}" "installer" "Invidious installation failed at stage ${AF_CURRENT_STAGE:-unknown}"
+        if [[ "${INSTALL_COMMITTED:-false}" != true && "${AF_FAILURE_RECEIPT_EMITTED:-0}" -ne 1 ]]; then
+            af_write_failure_receipt "$rc" "${AF_CURRENT_STAGE:-unknown}" "installer" "${YOUTUBE_FAILURE_SUMMARY:-Invidious installation failed at stage ${AF_CURRENT_STAGE:-unknown}}"
+            AF_FAILURE_RECEIPT_EMITTED=1
         fi
         if [[ "${INSTALL_COMMITTED:-false}" != true && "$RUNTIME_CHANGED" == true ]]; then
             if ! quiesce_services_for_rollback "${RUNTIME_UNITS[@]}"; then
@@ -56,12 +57,13 @@ cleanup_invidious_install() {
                 restore_postgresql_database "$RUNTIME_BACKUP" invidious || restored=false
                 for runtime_index in "${!RUNTIME_PATHS[@]}"; do
                     runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+                    if [[ "$runtime_path" == /etc/systemd/system/*.service && ! -e "$RUNTIME_BACKUP/$runtime_index" && ! -L "$RUNTIME_BACKUP/$runtime_index" && -e "$runtime_path" ]]; then
+                        af_logged systemctl disable "${runtime_path##*/}" || true
+                    fi
                     safe_restore_path_from_backup "$RUNTIME_BACKUP/$runtime_index" "$runtime_path" || restore_failed=true
                 done
-                for runtime_unit in "${RUNTIME_UNITS[@]}"; do
-                    [[ -f "/etc/systemd/system/$runtime_unit" ]] || af_logged systemctl disable "$runtime_unit" || restore_failed=true
-                done
                 af_logged systemctl daemon-reload || restore_failed=true
+                af_logged systemctl reset-failed "${RUNTIME_UNITS[@]}" || true
                 if [[ "$restored" != true || "$restore_failed" == true ]]; then
                     restore_failed=true
                     print_error "Invidious recovery incomplete; backups retained in $RUNTIME_BACKUP"
@@ -230,11 +232,11 @@ sed -i "s|WorkingDirectory=${DATA_DIR}|WorkingDirectory=${INSTALL_DIR}/source|" 
 af_set_stage "activate" 85
 systemctl daemon-reload
 af_logged systemctl enable af-invidious.service
-systemctl restart af-invidious.service
+YOUTUBE_ACTIVATE_STARTED_AT="$(date +%s)"
+systemctl restart af-invidious-companion.service af-invidious.service
 INVIDIOUS_READY_URL="http://127.0.0.1:${APP_PORT}/"
-youtube_ready "$INVIDIOUS_READY_URL"
-systemctl is-active --quiet af-invidious.service
-systemctl is-active --quiet af-invidious-companion.service
+youtube_ready "$INVIDIOUS_READY_URL" af-invidious.service af-invidious-companion.service
+youtube_require_units_active af-invidious.service af-invidious-companion.service
 OBSIDIAN_VERIFY_ARGS=()
 if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     OBSIDIAN_VERIFY_ARGS=(--check-url "http://127.0.0.1:${APP_PORT}")
