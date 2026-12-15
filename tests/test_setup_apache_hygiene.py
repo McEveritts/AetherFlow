@@ -1,7 +1,9 @@
-"""Regression tests for setup Apache MD5 Digest gating and snakeoil certificate subject hygiene."""
+"""Regression tests for setup Apache MD5 Digest gating, snakeoil certificate subject hygiene,
+and proxy timeouts that libapr 1.7.5/1.7.6 can handle."""
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,6 +13,36 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 PROMPTS_SH = ROOT / "setup/modules/01-prompts.sh"
 SECURITY_SH = ROOT / "setup/modules/04-security.sh"
+SETUP_TEMPLATES = ROOT / "setup/templates"
+
+# libapr 1.7.5 and 1.7.6 (Debian 13 and newer) squeeze socket timeouts into a 32-bit
+# count of microseconds before poll(). Anything longer overflows: 3600 s becomes negative
+# and poll() waits forever, pinning the Apache worker (ASF Bugzilla 69542).
+LIBAPR_MAX_TIMEOUT_SECONDS = (2**31 - 1) / 1_000_000
+
+_TIMEOUT_DIRECTIVE_RE = re.compile(r"^\s*(Timeout|ProxyTimeout|KeepAliveTimeout)\s+(\S+)", re.IGNORECASE)
+_TIMEOUT_PARAMETER_RE = re.compile(r"(?<![\w-])(timeout|connectiontimeout)=(\S+)", re.IGNORECASE)
+_TIMEOUT_VALUE_RE = re.compile(r"^(\d+(?:\.\d+)?)(ms|s|mi|h)?$", re.IGNORECASE)
+_TIMEOUT_UNIT_SECONDS = {"ms": 0.001, "s": 1, "mi": 60, "h": 3600}
+
+
+def apache_socket_timeouts(text: str) -> list[tuple[int, str, float]]:
+    """Return (line number, setting, seconds) for every socket timeout in an Apache config."""
+    found = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue
+        settings = _TIMEOUT_PARAMETER_RE.findall(line)
+        directive = _TIMEOUT_DIRECTIVE_RE.match(line)
+        if directive:
+            settings.insert(0, directive.groups())
+        for setting, raw in settings:
+            value = _TIMEOUT_VALUE_RE.match(raw)
+            if value is None:
+                raise AssertionError(f"line {number}: cannot parse {setting} value {raw!r}")
+            unit = (value.group(2) or "s").lower()
+            found.append((number, setting, float(value.group(1)) * _TIMEOUT_UNIT_SECONDS[unit]))
+    return found
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires POSIX bash")
@@ -222,6 +254,21 @@ class SetupApacheHygieneTests(unittest.TestCase):
                     encoding="utf-8"
                 )
                 self.assertEqual(default_ssl.count("ServerName _"), 2)
+
+    def test_setup_templates_keep_apache_timeouts_within_libapr_limit(self):
+        default_ssl = apache_socket_timeouts(
+            (SETUP_TEMPLATES / "default-ssl.conf.template").read_text(encoding="utf-8")
+        )
+        # ProxyTimeout in both vhosts plus timeout= on both ProxyPass lines: the scan must see them.
+        self.assertEqual(len(default_ssl), 4, default_ssl)
+        for template in sorted(path for path in SETUP_TEMPLATES.rglob("*") if path.is_file()):
+            with self.subTest(template=template.relative_to(ROOT).as_posix()):
+                too_long = [
+                    (line, setting, seconds)
+                    for line, setting, seconds in apache_socket_timeouts(template.read_text(encoding="utf-8"))
+                    if seconds > LIBAPR_MAX_TIMEOUT_SECONDS
+                ]
+                self.assertEqual(too_long, [], "keep Apache timeouts at or below 2147 s")
 
 
 if __name__ == "__main__":
