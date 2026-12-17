@@ -918,8 +918,8 @@
         "update_source": "grafana",
         "update_repo_url": "https://grafana.com/api/grafana/versions",
         "update_package": "grafana",
-        "version_scheme": "semver",
-        "comparable_with_stable": true
+        "version_scheme": "debian",
+        "comparable_with_stable": false
       }
     }
   },
