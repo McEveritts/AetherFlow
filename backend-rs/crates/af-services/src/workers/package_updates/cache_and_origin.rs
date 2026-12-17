@@ -874,6 +874,20 @@ pub fn canonical_update_source_key(github_api_base: &str, pkg: &Package) -> Stri
             }
         }
     };
+    // Leaving Nightly reads a different Stable source (see
+    // `detect_latest_leaving_nightly_stable_version`); never reuse results
+    // across the two.
+    let base_key = match af_models::leaving_nightly_stable_discovery(pkg) {
+        Some(leaving) => {
+            let declared = serde_json::to_string(leaving).unwrap_or_default();
+            format!(
+                "{}|leaving#{}",
+                base_key,
+                sha256_hex_12(declared.as_bytes())
+            )
+        }
+        None => base_key,
+    };
     let channel = normalize_update_channel(&pkg.update_channel);
     let full_key = format!("{}|{}", base_key, channel);
     af_release::lifecycle::sanitize_persisted_lifecycle_text(&full_key)

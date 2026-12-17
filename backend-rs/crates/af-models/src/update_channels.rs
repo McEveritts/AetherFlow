@@ -135,6 +135,115 @@ pub struct PackageChannelSpec {
     /// stable release newer than the one current at switch time.
     #[serde(default)]
     pub comparable_with_stable: bool,
+    /// How to discover Stable releases while this channel's build is still
+    /// installed and the admin has selected Stable again (leaving the
+    /// channel). Needed when Stable's normal discovery reads host state that
+    /// this channel's install replaced, such as local `apt-cache policy` while
+    /// the nightly APT source or pin is still configured. `None` = Stable's
+    /// normal discovery.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub leaving_stable_discovery: Option<LeavingStableDiscovery>,
+}
+
+/// Stable discovery used while leaving a channel; see
+/// [`PackageChannelSpec::leaving_stable_discovery`] and
+/// [`leaving_nightly_stable_discovery`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LeavingStableDiscovery {
+    /// One of [`LEAVING_STABLE_DISCOVERY_SOURCES`]:
+    ///
+    /// * `apt_remote` – the Stable repository's remote APT `Packages` index
+    ///   (`update_repo_url`, `apt_suite`, `apt_component`, `update_package`;
+    ///   `{distro}` / `{codename}` placeholders as for channel specs).
+    /// * `apt` – the host's configured APT sources (`apt-cache madison`),
+    ///   ignoring every entry served from `apt_exclude_origins`.
+    pub update_source: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub update_repo_url: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub apt_suite: String,
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub apt_component: String,
+    /// APT package to read. Empty = the package's `update_package`.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub update_package: String,
+    /// `apt` source: host names whose APT entries are ignored (the channel's
+    /// own repository).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub apt_exclude_origins: Vec<String>,
+}
+
+/// Sources [`LeavingStableDiscovery::update_source`] may name.
+pub const LEAVING_STABLE_DISCOVERY_SOURCES: [&str; 2] = ["apt_remote", "apt"];
+
+impl LeavingStableDiscovery {
+    pub fn validate(&self) -> Result<(), String> {
+        match self.update_source.as_str() {
+            "apt_remote" => {
+                if !self.update_repo_url.trim().starts_with("https://") {
+                    return Err(
+                        "leaving_stable_discovery: apt_remote needs an https update_repo_url"
+                            .to_string(),
+                    );
+                }
+                if self.apt_suite.trim().is_empty() {
+                    return Err("leaving_stable_discovery: apt_remote needs apt_suite".to_string());
+                }
+                if !self.apt_exclude_origins.is_empty() {
+                    return Err(
+                        "leaving_stable_discovery: apt_exclude_origins only applies to apt"
+                            .to_string(),
+                    );
+                }
+            }
+            "apt" => {
+                if self.apt_exclude_origins.is_empty() {
+                    return Err(
+                        "leaving_stable_discovery: apt needs apt_exclude_origins".to_string()
+                    );
+                }
+                for origin in &self.apt_exclude_origins {
+                    let valid = !origin.is_empty()
+                        && origin.len() <= 253
+                        && origin
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                        && !origin.starts_with(['.', '-']);
+                    if !valid {
+                        return Err(format!(
+                            "leaving_stable_discovery: invalid apt_exclude_origins entry '{origin}'"
+                        ));
+                    }
+                }
+                if !self.update_repo_url.is_empty()
+                    || !self.apt_suite.is_empty()
+                    || !self.apt_component.is_empty()
+                {
+                    return Err(
+                        "leaving_stable_discovery: apt reads local sources; drop update_repo_url, apt_suite and apt_component"
+                            .to_string(),
+                    );
+                }
+            }
+            other => {
+                return Err(format!(
+                    "leaving_stable_discovery: unknown update_source '{other}'"
+                ))
+            }
+        }
+        if self
+            .update_package
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+')))
+        {
+            return Err(format!(
+                "leaving_stable_discovery: invalid update_package '{}'",
+                self.update_package
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl PackageChannelSpec {
@@ -185,6 +294,9 @@ impl PackageChannelSpec {
             || self.update_branch.starts_with('-')
         {
             return Err(format!("invalid update_branch '{}'", self.update_branch));
+        }
+        if let Some(leaving) = &self.leaving_stable_discovery {
+            leaving.validate()?;
         }
         Ok(())
     }
@@ -304,6 +416,23 @@ pub fn package_for_installed_probe(package: &Package) -> Package {
     effective
 }
 
+/// The Stable discovery override for `package` while it is leaving Nightly:
+/// Stable is selected, the installed build came from Nightly, and the Nightly
+/// spec declares `leaving_stable_discovery`. Works on the stored package and on
+/// [`package_for_discovery`]'s copy (which keeps `installed_channel`).
+pub fn leaving_nightly_stable_discovery(package: &Package) -> Option<&LeavingStableDiscovery> {
+    let selected = normalize_selected_channel(&package.selected_channel).ok()?;
+    let installed = normalize_selected_channel(&package.installed_channel).ok()?;
+    if selected != UPDATE_CHANNEL_STABLE || installed != UPDATE_CHANNEL_NIGHTLY {
+        return None;
+    }
+    package
+        .update_channels
+        .get(UPDATE_CHANNEL_NIGHTLY)?
+        .leaving_stable_discovery
+        .as_ref()
+}
+
 /// Whether a lifecycle job for `selected` replaces a build that came from a
 /// different channel. Callers pass `installed_channel` only for installed
 /// packages; an unknown installed channel counts as stable.
@@ -420,6 +549,87 @@ mod tests {
         let mut spec = nightly_spec();
         spec.update_channel = "stable".to_string();
         assert!(spec.validate("nightly").is_err());
+    }
+
+    #[test]
+    fn leaving_stable_discovery_applies_only_while_leaving_nightly() {
+        let mut pkg = package();
+        pkg.update_channels
+            .get_mut(UPDATE_CHANNEL_NIGHTLY)
+            .unwrap()
+            .leaving_stable_discovery = Some(LeavingStableDiscovery {
+            update_source: "apt_remote".to_string(),
+            update_repo_url: "https://repo.example.org/{distro}".to_string(),
+            apt_suite: "{codename}".to_string(),
+            apt_component: "main".to_string(),
+            ..LeavingStableDiscovery::default()
+        });
+        for (selected, installed, applies) in [
+            ("stable", "nightly", true),
+            ("", "nightly", true),
+            ("stable", "stable", false),
+            ("stable", "", false),
+            ("nightly", "nightly", false),
+            ("nightly", "stable", false),
+        ] {
+            pkg.selected_channel = selected.to_string();
+            pkg.installed_channel = installed.to_string();
+            assert_eq!(
+                leaving_nightly_stable_discovery(&pkg).is_some(),
+                applies,
+                "selected={selected:?} installed={installed:?}"
+            );
+            // The discovery copy keeps the installed channel.
+            assert_eq!(
+                leaving_nightly_stable_discovery(&package_for_discovery(&pkg)).is_some(),
+                applies,
+                "discovery copy: selected={selected:?} installed={installed:?}"
+            );
+        }
+        pkg.update_channels.clear();
+        pkg.selected_channel = "stable".to_string();
+        pkg.installed_channel = "nightly".to_string();
+        assert!(leaving_nightly_stable_discovery(&pkg).is_none());
+    }
+
+    #[test]
+    fn leaving_stable_discovery_validation() {
+        let mut spec = nightly_spec();
+        spec.leaving_stable_discovery = Some(LeavingStableDiscovery {
+            update_source: "apt".to_string(),
+            apt_exclude_origins: vec!["repository.netdata.cloud".to_string()],
+            ..LeavingStableDiscovery::default()
+        });
+        assert!(spec.validate("nightly").is_ok());
+        for bad in [
+            LeavingStableDiscovery {
+                update_source: "github".to_string(),
+                ..LeavingStableDiscovery::default()
+            },
+            LeavingStableDiscovery {
+                update_source: "apt".to_string(),
+                ..LeavingStableDiscovery::default()
+            },
+            LeavingStableDiscovery {
+                update_source: "apt".to_string(),
+                apt_exclude_origins: vec!["evil host".to_string()],
+                ..LeavingStableDiscovery::default()
+            },
+            LeavingStableDiscovery {
+                update_source: "apt_remote".to_string(),
+                update_repo_url: "http://insecure.example.org".to_string(),
+                apt_suite: "stable".to_string(),
+                ..LeavingStableDiscovery::default()
+            },
+            LeavingStableDiscovery {
+                update_source: "apt_remote".to_string(),
+                update_repo_url: "https://apt.example.org".to_string(),
+                ..LeavingStableDiscovery::default()
+            },
+        ] {
+            spec.leaving_stable_discovery = Some(bad.clone());
+            assert!(spec.validate("nightly").is_err(), "{bad:?}");
+        }
     }
 
     #[test]

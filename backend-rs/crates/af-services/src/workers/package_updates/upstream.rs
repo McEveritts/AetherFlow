@@ -412,6 +412,11 @@ pub(in crate::workers) async fn detect_latest_version(
     if pkg.name.eq_ignore_ascii_case("silo") {
         return detect_latest_silo_oci_revision(client, env::consts::ARCH).await;
     }
+    if let Some(leaving) = af_models::leaving_nightly_stable_discovery(pkg) {
+        // Leaving Nightly: Stable's normal discovery would read the host's
+        // nightly APT configuration, so read the declared Stable source.
+        return detect_latest_leaving_nightly_stable_version(client, pkg, leaving).await;
+    }
     let (update_source, apt_package) = if pkg.active_channel_spec.is_some() {
         let src = pkg.update_source.as_str();
         if src == "github_release" || src == "github" {
@@ -752,6 +757,117 @@ pub(in crate::workers) async fn detect_latest_apt_version(
     }
 
     anyhow::bail!("candidate version not found")
+}
+
+/// Stable discovery while the installed build came from Nightly and Stable is
+/// selected again (see `af_models::LeavingStableDiscovery`).
+pub(in crate::workers) async fn detect_latest_leaving_nightly_stable_version(
+    client: &reqwest::Client,
+    pkg: &Package,
+    leaving: &af_models::LeavingStableDiscovery,
+) -> anyhow::Result<(String, String, String)> {
+    leaving
+        .validate()
+        .map_err(|error| anyhow::anyhow!("{}: {error}", pkg.name))?;
+    let apt_pkg = [
+        leaving.update_package.trim(),
+        pkg.update_package.trim(),
+        pkg.name.trim(),
+    ]
+    .into_iter()
+    .find(|candidate| !candidate.is_empty())
+    .unwrap_or_default()
+    .to_string();
+    match leaving.update_source.as_str() {
+        "apt_remote" => {
+            detect_latest_apt_remote_version(
+                client,
+                &leaving.update_repo_url,
+                &leaving.apt_suite,
+                &leaving.apt_component,
+                &apt_pkg,
+                env::consts::ARCH,
+                Path::new("/etc/os-release"),
+            )
+            .await
+        }
+        "apt" => {
+            let mut command = Command::new("apt-cache");
+            command.args(["madison", apt_pkg.as_str()]);
+            let out = update_probe_output(command, Duration::from_secs(15)).await?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "apt-cache madison exited with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            let version = parse_apt_madison_max_version(
+                &String::from_utf8_lossy(&out.stdout),
+                &apt_pkg,
+                &leaving.apt_exclude_origins,
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no Stable '{}' package in this host's APT sources outside {}; uninstall and install to return to Stable",
+                    apt_pkg,
+                    leaving.apt_exclude_origins.join(", ")
+                )
+            })?;
+            Ok((version, String::new(), Utc::now().to_rfc3339()))
+        }
+        other => anyhow::bail!("unsupported leaving_stable_discovery source '{other}'"),
+    }
+}
+
+/// Highest valid binary-package version in `apt-cache madison <package>`
+/// output, ignoring entries served from any `exclude_origins` host (or its
+/// subdomains) and source-package (`Sources`) entries.
+pub(in crate::workers) fn parse_apt_madison_max_version(
+    output: &str,
+    package: &str,
+    exclude_origins: &[String],
+) -> Option<String> {
+    let excluded = |source: &str| {
+        let Some(url) = source.split_whitespace().next() else {
+            return true;
+        };
+        let host = url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(url)
+            .split(['/', ':'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        exclude_origins.iter().any(|origin| {
+            let origin = origin.trim().to_ascii_lowercase();
+            !origin.is_empty() && (host == origin || host.ends_with(&format!(".{origin}")))
+        })
+    };
+    let mut best: Option<String> = None;
+    for line in output.lines() {
+        let mut fields = line.split('|').map(str::trim);
+        let (Some(name), Some(version), Some(source)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if name != package
+            || source.ends_with("Sources")
+            || excluded(source)
+            || !af_release::lifecycle::validate_exact_apt_version(version)
+        {
+            continue;
+        }
+        let replace = best.as_deref().is_none_or(|current| {
+            compare_debian_versions_str(version, current) == std::cmp::Ordering::Greater
+        });
+        if replace {
+            best = Some(version.to_string());
+        }
+    }
+    best
 }
 
 pub async fn detect_latest_github_release(
@@ -4067,6 +4183,124 @@ mod channel_discovery_fixture_tests {
 
         let _ = fs::remove_file(&os_file);
         server.abort();
+    }
+
+    #[test]
+    fn apt_madison_ignores_excluded_origins_and_source_packages() {
+        let madison = "   netdata | 2.13.0.574.nightly | https://repository.netdata.cloud/repos/edge/ubuntu noble/ Packages
+   netdata | 2.13.0.573.nightly | https://mirror.repository.netdata.cloud/repos/edge/ubuntu noble/ Packages
+   netdata | 1.44.3-2build1 | http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages
+   netdata | 1.44.3-2build2 | http://archive.ubuntu.com/ubuntu noble-updates/universe amd64 Packages
+   netdata | 9.9.9-1 | http://archive.ubuntu.com/ubuntu noble/universe Sources
+   netdata-plugin | 9.9.9-1 | http://archive.ubuntu.com/ubuntu noble/universe amd64 Packages
+";
+        let excluded = vec!["repository.netdata.cloud".to_string()];
+        assert_eq!(
+            parse_apt_madison_max_version(madison, "netdata", &excluded).as_deref(),
+            Some("1.44.3-2build2")
+        );
+        assert_eq!(
+            parse_apt_madison_max_version(madison, "netdata", &[]).as_deref(),
+            Some("2.13.0.574.nightly")
+        );
+        let edge_only = "   netdata | 2.13.0.574.nightly | https://repository.netdata.cloud/repos/edge/ubuntu noble/ Packages\n";
+        assert_eq!(
+            parse_apt_madison_max_version(edge_only, "netdata", &excluded),
+            None
+        );
+    }
+
+    #[test]
+    fn leaving_nightly_apt_apps_use_their_declared_stable_source() {
+        let catalog: std::collections::BTreeMap<String, af_models::PackageAutomation> =
+            serde_json::from_str(crate::EMBEDDED_AUTOMATION_JSON)
+                .expect("EMBEDDED_AUTOMATION_JSON must parse");
+        for (name, source, repo) in [
+            ("grafana", "apt_remote", "https://apt.grafana.com"),
+            (
+                "jellyfin",
+                "apt_remote",
+                "https://repo.jellyfin.org/{distro}",
+            ),
+            (
+                "tailscale",
+                "apt_remote",
+                "https://pkgs.tailscale.com/stable/{distro}",
+            ),
+            ("netdata", "apt", ""),
+        ] {
+            let mut pkg = Package {
+                name: name.to_string(),
+                ..Default::default()
+            };
+            af_models::merge_package_automation(&mut pkg, &catalog[name]);
+            assert_eq!(pkg.update_source, "apt", "{name}: Stable discovers via apt");
+            pkg.selected_channel = af_models::UPDATE_CHANNEL_STABLE.to_string();
+            pkg.installed_channel = af_models::UPDATE_CHANNEL_STABLE.to_string();
+            let stable_key =
+                canonical_update_source_key("https://api.github.com", &pkg_discovery(&pkg));
+            assert!(af_models::leaving_nightly_stable_discovery(&pkg).is_none());
+
+            pkg.installed_channel = af_models::UPDATE_CHANNEL_NIGHTLY.to_string();
+            let discovery = pkg_discovery(&pkg);
+            let leaving = af_models::leaving_nightly_stable_discovery(&discovery)
+                .unwrap_or_else(|| panic!("{name}: leaving override"));
+            assert_eq!(leaving.update_source, source, "{name}");
+            assert_eq!(leaving.update_repo_url, repo, "{name}");
+            leaving.validate().unwrap();
+            let leaving_key = canonical_update_source_key("https://api.github.com", &discovery);
+            assert_ne!(stable_key, leaving_key, "{name}");
+            assert!(leaving_key.contains("|leaving#"), "{name}: {leaving_key}");
+            assert!(
+                !leaving_key.ends_with("|nightly"),
+                "{name}: still a Stable-channel key: {leaving_key}"
+            );
+        }
+    }
+
+    fn pkg_discovery(pkg: &Package) -> Package {
+        af_models::package_for_discovery(pkg)
+    }
+
+    #[tokio::test]
+    #[ignore = "live network probe of the Stable sources used while leaving Nightly; run explicitly with --ignored --nocapture"]
+    async fn live_probe_leaving_nightly_stable_sources() {
+        let catalog: std::collections::BTreeMap<String, af_models::PackageAutomation> =
+            serde_json::from_str(crate::EMBEDDED_AUTOMATION_JSON)
+                .expect("EMBEDDED_AUTOMATION_JSON must parse");
+        let client = build_github_http_client();
+        let mut failures = Vec::new();
+        for (name, automation) in &catalog {
+            let Some(leaving) = automation
+                .channels
+                .get(af_models::UPDATE_CHANNEL_NIGHTLY)
+                .and_then(|spec| spec.leaving_stable_discovery.as_ref())
+            else {
+                continue;
+            };
+            let mut pkg = Package {
+                name: name.clone(),
+                selected_channel: af_models::UPDATE_CHANNEL_STABLE.to_string(),
+                installed_channel: af_models::UPDATE_CHANNEL_NIGHTLY.to_string(),
+                ..Default::default()
+            };
+            af_models::merge_package_automation(&mut pkg, automation);
+            let discovery = af_models::package_for_discovery(&pkg);
+            match detect_latest_version(&client, "https://api.github.com", &discovery).await {
+                Ok((version, url, _)) => {
+                    println!("{name}: {} -> {version} {url}", leaving.update_source)
+                }
+                Err(error) => {
+                    println!("{name}: {} -> ERROR {error}", leaving.update_source);
+                    // `apt` reads this host's own APT sources, which may carry
+                    // no Stable build at all; only remote indexes must resolve.
+                    if leaving.update_source == "apt_remote" {
+                        failures.push((name.clone(), error.to_string()));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[tokio::test]

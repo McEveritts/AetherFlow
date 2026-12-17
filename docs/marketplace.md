@@ -246,6 +246,14 @@ Changing an app's update channel requires administrator privileges, CSRF validat
 - **AetherFlow never auto-downgrades**:
   - **Stable → Nightly**: offered when the latest Nightly build is newer than the installed Stable build (for comparable version schemes), or immediately when the two channels do not share comparable versions (such as commit SHAs or date stamps).
   - **Nightly → Stable**: keeps the installed Nightly build running until a newer Stable release exists. Where versions compare directly across channels (for example `1.1.0-b.2 → 1.1.0` or `35.0.4rc3 → 35.0.4`), AetherFlow waits for a Stable release strictly newer than the installed Nightly build. Where versions do not compare directly across channels (for example git branch commits or Jellyfin unstable date builds), AetherFlow records the Stable release that was current when you switched as a floor and offers the switch once a newer Stable release ships after that floor.
+- **Finding Stable releases while a Nightly build is installed (APT apps)**: a Nightly install of Grafana, Jellyfin, Tailscale, or Netdata replaces the host's APT source for that app, so the host's own `apt-cache` cannot see Stable releases until the switch happens.
+  - **Grafana, Jellyfin, and Tailscale**: AetherFlow reads the official Stable repository index directly (`apt.grafana.com stable`, `repo.jellyfin.org/<distro> <codename> main`, `pkgs.tailscale.com/stable/<distro>`).
+  - **Netdata**: Stable comes from the host's distribution APT sources, so AetherFlow ignores entries served by `repository.netdata.cloud`. If the distribution ships no Netdata package, the update check reports that; uninstall and install to return to Stable.
+- **Reinstall (Repair) never switches channels**: it reinstalls the channel the installed build came from. The only exception is a Nightly build of an app whose Nightly channel was removed from the catalog; Reinstall moves that app to Stable.
+- **Command line**:
+  - `af package update <pkg>` switches channels only when the latest update check allows the switch, and it installs exactly the version that check found. `--channel` must match the app's selected channel; change the selector in Marketplace first.
+  - `af package install <pkg> --channel <stable|nightly>` also selects that channel for the app.
+  - `af package reinstall <pkg>` keeps the installed channel.
 
 ### Returning to Stable immediately
 

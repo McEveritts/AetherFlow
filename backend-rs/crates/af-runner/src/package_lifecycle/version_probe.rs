@@ -1716,4 +1716,31 @@ mod channel_version_probe_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn sabnzbd_catalog_regex_reads_real_version_output_on_both_channels() {
+        // `SABnzbd.py --version` prints a blank line, `SABnzbd.py-<version>`,
+        // then a copyright line whose `2007-2026` must never be taken as the
+        // version.
+        let output = "\nSABnzbd.py-5.2.0RC4\n\n(C) Copyright 2007-2026 by The SABnzbd-Team (sabnzbd.org)\nSABnzbd comes with ABSOLUTELY NO WARRANTY.\n";
+        let stable_output = output.replace("5.2.0RC4", "5.2.0");
+        let pkg = crate::get_runner_package_definition("sabnzbd").expect("sabnzbd in catalog");
+        for (channel, text, expected) in [
+            ("stable", stable_output.as_str(), "5.2.0"),
+            ("nightly", output, "5.2.0RC4"),
+        ] {
+            let mut effective = pkg.clone();
+            af_models::apply_update_channel(&mut effective, channel).unwrap();
+            assert!(
+                !effective.version_regex.is_empty(),
+                "{channel}: sabnzbd must declare a version_regex"
+            );
+            let re = regex::Regex::new(&effective.version_regex).unwrap();
+            let got = re
+                .captures(text)
+                .and_then(|cap| cap.get(1))
+                .map(|m| m.as_str().to_string());
+            assert_eq!(got.as_deref(), Some(expected), "{channel}");
+        }
+    }
 }

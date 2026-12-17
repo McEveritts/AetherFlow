@@ -47,7 +47,14 @@
         "apt_component": "unstable",
         "update_package": "jellyfin",
         "version_scheme": "date",
-        "comparable_with_stable": false
+        "comparable_with_stable": false,
+        "leaving_stable_discovery": {
+          "update_source": "apt_remote",
+          "update_repo_url": "https://repo.jellyfin.org/{distro}",
+          "apt_suite": "{codename}",
+          "apt_component": "main",
+          "update_package": "jellyfin"
+        }
       }
     }
   },
@@ -549,6 +556,7 @@
       "-lc",
       "/opt/SABnzbd/.venv/bin/python /opt/SABnzbd/SABnzbd.py --version 2>/dev/null || python3 /opt/SABnzbd/SABnzbd.py --version 2>/dev/null"
     ],
+    "version_regex": "(?im)^SABnzbd(?:\\.py)?-v?([0-9]+\\.[0-9]+\\.[0-9]+(?:(?:Alpha|Beta|RC)[0-9]+)?)",
     "sandbox_profile": "python",
     "sandbox_rw_paths": [
       "/var/lib/sabnzbd",
@@ -567,7 +575,7 @@
         "label": "Nightly (beta / RC)",
         "description": "SABnzbd beta and release-candidate builds.",
         "tag_pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+((Alpha|Beta|RC)[0-9]+)?$",
-        "version_regex": "(?im)^SABnzbd-v?([0-9]+\\.[0-9]+\\.[0-9]+(?:(?:Alpha|Beta|RC)[0-9]+)?)",
+        "version_regex": "(?im)^SABnzbd(?:\\.py)?-v?([0-9]+\\.[0-9]+\\.[0-9]+(?:(?:Alpha|Beta|RC)[0-9]+)?)",
         "version_scheme": "pep440",
         "comparable_with_stable": true
       }
@@ -816,7 +824,14 @@
         "apt_component": "main",
         "update_package": "tailscale",
         "version_scheme": "debian",
-        "comparable_with_stable": true
+        "comparable_with_stable": true,
+        "leaving_stable_discovery": {
+          "update_source": "apt_remote",
+          "update_repo_url": "https://pkgs.tailscale.com/stable/{distro}",
+          "apt_suite": "{codename}",
+          "apt_component": "main",
+          "update_package": "tailscale"
+        }
       }
     }
   },
@@ -919,7 +934,14 @@
         "update_repo_url": "https://grafana.com/api/grafana/versions",
         "update_package": "grafana",
         "version_scheme": "debian",
-        "comparable_with_stable": false
+        "comparable_with_stable": false,
+        "leaving_stable_discovery": {
+          "update_source": "apt_remote",
+          "update_repo_url": "https://apt.grafana.com",
+          "apt_suite": "stable",
+          "apt_component": "main",
+          "update_package": "grafana"
+        }
       }
     }
   },
@@ -981,7 +1003,14 @@
         "apt_suite": "{codename}",
         "update_package": "netdata",
         "version_scheme": "debian",
-        "comparable_with_stable": true
+        "comparable_with_stable": true,
+        "leaving_stable_discovery": {
+          "update_source": "apt",
+          "update_package": "netdata",
+          "apt_exclude_origins": [
+            "repository.netdata.cloud"
+          ]
+        }
       }
     }
   },
