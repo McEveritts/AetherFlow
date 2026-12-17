@@ -1,3 +1,11 @@
+## Nightly Patch Notes — December 17, 2026 — v4.1.0
+
+- **Per-app Stable / Nightly update channels in AetherMarketplace:** adds shared Bash installer support and Marketplace documentation for per-app **Stable** and **Nightly** update-channel selection across 34 packages with maintained, verifiable upstream pre-release tracks (documented in [docs/marketplace.md](./docs/marketplace.md#update-channels)).
+  - **Shared installer channel helpers:** adds `af_update_channel`, `af_is_nightly`, `af_version_order_python` (one shared SemVer, PEP 440, numeric 4-part, synthetic-commit, and commit-SHA ordering helper), `git_branch_head_commit`, `af_github_latest_release_json` (paging `/releases` up to 3 pages on nightly, skipping drafts, honouring `TAG_REGEX`, and picking the highest version including a newer stable over an older prerelease), and nightly-aware `github_latest_tag` with an optional `TAG_REGEX` argument.
+  - **Scheme-aware receipts & channel-switch APT transitions:** `write_app_version` now supports `AF_VERSION_SCHEME` (`semver`, `pep440`, `synthetic_commit`, `commit`, `debian`, `date`) and `AF_CHANNEL_SWITCH=1` (accepting gated channel switches with a notice while still blocking real downgrades and unrequested SHA↔SemVer transitions), and `prepare_apt_package_transaction` plus the `apt-get` wrapper allow package-manager downgrades (`--allow-downgrades`) for the managed package during `AF_CHANNEL_SWITCH=1`. When none of the new variables is set, installer behaviour is unchanged.
+
+---
+
 ## Nightly Patch Notes — December 14, 2026 — v4.1.0
 
 **Before you upgrade:** nothing to do first. If you plan to turn off hardware decoding in Jellyfin so offloaded jobs can use the item below, upgrade every transcode worker and the controller first: controllers only send those jobs to workers that report they can take them.

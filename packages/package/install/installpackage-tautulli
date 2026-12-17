@@ -34,6 +34,7 @@ exec 9>/run/lock/aetherflow-tautulli.lock
 flock -n 9 || { log_error "Another Tautulli installation is running."; exit 1; }
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 validate_config_paths /var/lib/tautulli/config.ini
 if [[ -f /var/lib/tautulli/config.ini ]]; then
     set_config_file_mode 0600 /var/lib/tautulli/config.ini
@@ -108,11 +109,30 @@ mkdir -p /var/lib/tautulli /opt /var/backups
 report_progress 40 "Cloning Tautulli repository into staging directory..."
 REPO_URL="https://github.com/Tautulli/Tautulli.git"
 BUILD_DIR="$(mktemp -d /opt/.tautulli-build.XXXXXX)"
-git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}"
-test -s "$BUILD_DIR/Tautulli.py" || { log_error "Failed to clone Tautulli repository"; exit 1; }
-TAUTULLI_VERSION="${AF_STAGED_GIT_VERSION#release-}"
-TAUTULLI_VERSION="${TAUTULLI_VERSION#Release-}"
-TAUTULLI_VERSION="${TAUTULLI_VERSION#[vV]}"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        if [[ ! "${AF_TARGET_VERSION}" =~ ^[0-9a-fA-F]{7,40}$ ]] || [[ "${AF_TARGET_VERSION}" =~ ^[0-9]+$ && ${#AF_TARGET_VERSION} -ne 40 ]]; then
+            log_error "Invalid Tautulli nightly target commit: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        TARGET_REV="${AF_TARGET_VERSION,,}"
+    else
+        TARGET_REV="$(git_branch_head_commit "$REPO_URL" "nightly")"
+    fi
+    git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "$TARGET_REV"
+    test -s "$BUILD_DIR/Tautulli.py" || { log_error "Failed to clone Tautulli repository"; exit 1; }
+    if [[ ! "${AF_STAGED_GIT_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        log_error "Unable to verify staged Tautulli nightly commit."
+        exit 1
+    fi
+    TAUTULLI_VERSION="${AF_STAGED_GIT_COMMIT}"
+else
+    git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}"
+    test -s "$BUILD_DIR/Tautulli.py" || { log_error "Failed to clone Tautulli repository"; exit 1; }
+    TAUTULLI_VERSION="${AF_STAGED_GIT_VERSION#release-}"
+    TAUTULLI_VERSION="${TAUTULLI_VERSION#Release-}"
+    TAUTULLI_VERSION="${TAUTULLI_VERSION#[vV]}"
+fi
 
 chown -hRP tautulli:tautulli "$BUILD_DIR"
 
@@ -139,6 +159,74 @@ queue_app_version "/opt/Tautulli/.af-version" "${TAUTULLI_VERSION}" "$BUILD_DIR"
 stop_systemd_unit tautulli
 SERVICE_STOPPED=1
 snapshot_app_state "$BACKUP_DIR" /var/lib/tautulli /etc/tautulli
+TAUTULLI_GIT_BRANCH="master"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    TAUTULLI_GIT_BRANCH="nightly"
+fi
+safe_config_python /var/lib/tautulli/config.ini "$TAUTULLI_GIT_BRANCH" <<'PYEOF'
+import re, sys
+
+path, branch = sys.argv[1], sys.argv[2]
+desired = [
+    ("check_github", "0"),
+    ("check_github_on_startup", "0"),
+    ("plexpy_auto_update", "0"),
+    ("do_not_override_git_branch", "1"),
+    ("git_branch", branch),
+]
+desired_map = dict(desired)
+raw = safe_read_text(path)
+lines = raw.splitlines(keepends=True)
+section_re = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+key_re = re.compile(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.*)$")
+
+out = []
+in_general = False
+found_general = False
+seen = set()
+
+def flush_missing():
+    if out and not out[-1].endswith("\n"):
+        out[-1] += "\n"
+    for key, val in desired:
+        if key not in seen:
+            out.append(f"{key} = {val}\n")
+            seen.add(key)
+
+for line in lines:
+    sec_match = section_re.match(line)
+    if sec_match:
+        if in_general:
+            flush_missing()
+            in_general = False
+        if sec_match.group(1).strip().lower() == "general":
+            in_general = True
+            found_general = True
+        out.append(line)
+        continue
+    if in_general:
+        key_match = key_re.match(line)
+        if key_match:
+            k_lower = key_match.group(2).lower()
+            if k_lower in desired_map:
+                if k_lower not in seen:
+                    out.append(f"{key_match.group(1)}{k_lower} = {desired_map[k_lower]}\n")
+                    seen.add(k_lower)
+                continue
+    out.append(line)
+
+if in_general:
+    flush_missing()
+elif not found_general:
+    if out and not out[-1].endswith("\n"):
+        out[-1] += "\n"
+    if out:
+        out.append("\n")
+    out.append("[General]\n")
+    flush_missing()
+
+safe_write_text(path, "".join(out), 0o600)
+PYEOF
 if [[ -f /etc/systemd/system/tautulli.service ]]; then
     cp -a /etc/systemd/system/tautulli.service "$BACKUP_DIR/tautulli.service"
 fi

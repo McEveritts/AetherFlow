@@ -35,12 +35,26 @@ fi
 if ! declare -F af_logged >/dev/null 2>&1; then
     af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
 fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 FLOOD_TARGET_VER=""
 FLOOD_PACKAGE_NAME="flood"
 FLOOD_PACKAGE="flood"
-if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    FLOOD_PACKAGE_NAME="@jesec/flood"
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        FLOOD_TARGET_VER="$(af_normalize_exact_registry_version npm "${AF_TARGET_VERSION}")" || exit 1
+        if [[ ! "$FLOOD_TARGET_VER" =~ ^0\.0\.0-master\.[0-9a-f]{7,40}$ ]]; then
+            print_error "Flood nightly channel requires a 0.0.0-master.<sha> target version (got ${FLOOD_TARGET_VER})"
+            exit 1
+        fi
+        FLOOD_PACKAGE="${FLOOD_PACKAGE_NAME}@${FLOOD_TARGET_VER}"
+    fi
+elif [[ -n "${AF_TARGET_VERSION:-}" ]]; then
     FLOOD_TARGET_VER="$(af_normalize_exact_registry_version npm "${AF_TARGET_VERSION}")" || exit 1
     if [[ "$FLOOD_TARGET_VER" =~ ^0\.0\.0-master\.[0-9a-f]{6,40}$ ]]; then
         FLOOD_PACKAGE_NAME="@jesec/flood"
@@ -52,6 +66,83 @@ report_progress 15 "Installing Node.js 22 LTS for Flood..."
 
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl gnupg ca-certificates
+
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    FLOOD_NPM_REGISTRY="https://registry.npmjs.org"
+    if [[ -z "$FLOOD_TARGET_VER" ]]; then
+        if ! FLOOD_DIST_TAGS_JSON="$(af_logged_stderr curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+            "${FLOOD_NPM_REGISTRY}/-/package/@jesec%2Fflood/dist-tags")"; then
+            print_error "Failed to fetch npm dist-tags for @jesec/flood"
+            exit 1
+        fi
+        if ! FLOOD_RAW_MASTER="$(python3 -I -c '
+import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, dict):
+    raise SystemExit("Invalid npm dist-tags JSON")
+ver = data.get("master")
+if not isinstance(ver, str) or not ver.strip():
+    raise SystemExit("Missing master dist-tag for @jesec/flood")
+print(ver.strip())
+' <<< "$FLOOD_DIST_TAGS_JSON")"; then
+            print_error "Failed to parse @jesec/flood master dist-tag from npm registry"
+            exit 1
+        fi
+        FLOOD_TARGET_VER="$(af_normalize_exact_registry_version npm "$FLOOD_RAW_MASTER")" || exit 1
+        if [[ ! "$FLOOD_TARGET_VER" =~ ^0\.0\.0-master\.[0-9a-f]{7,40}$ ]]; then
+            print_error "Unexpected @jesec/flood master dist-tag version: ${FLOOD_TARGET_VER}"
+            exit 1
+        fi
+    fi
+    if ! FLOOD_VER_META_JSON="$(af_logged_stderr curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+        "${FLOOD_NPM_REGISTRY}/@jesec%2Fflood/${FLOOD_TARGET_VER}")"; then
+        print_error "Failed to fetch npm version metadata for @jesec/flood@${FLOOD_TARGET_VER}"
+        exit 1
+    fi
+    if ! python3 -I -c '
+import base64, json, re, sys
+
+expected_ver = sys.argv[1]
+meta = json.load(sys.stdin)
+if not isinstance(meta, dict):
+    raise SystemExit("Invalid npm version metadata JSON")
+got_name = meta.get("name")
+got_ver = meta.get("version")
+if got_name != "@jesec/flood" or got_ver != expected_ver:
+    raise SystemExit(
+        f"npm metadata mismatch: expected @jesec/flood@{expected_ver}, got {got_name!r}@{got_ver!r}"
+    )
+dist = meta.get("dist")
+if not isinstance(dist, dict):
+    raise SystemExit("Missing dist object in @jesec/flood npm metadata")
+tarball = dist.get("tarball")
+if not isinstance(tarball, str) or not tarball.startswith("https://registry.npmjs.org/"):
+    raise SystemExit(f"Missing or untrusted dist.tarball in @jesec/flood metadata: {tarball!r}")
+integrity = dist.get("integrity")
+if not isinstance(integrity, str) or not integrity.strip():
+    raise SystemExit("Missing dist.integrity in @jesec/flood metadata")
+expected_lens = {"sha256": 32, "sha384": 48, "sha512": 64}
+valid_sri = False
+for token in integrity.strip().split():
+    match = re.fullmatch(r"(sha256|sha384|sha512)-([A-Za-z0-9+/]+={0,2})", token)
+    if not match:
+        continue
+    alg, b64 = match.groups()
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except Exception:
+        continue
+    if len(raw) == expected_lens[alg]:
+        valid_sri = True
+        break
+if not valid_sri:
+    raise SystemExit(f"Invalid or weak dist.integrity in @jesec/flood metadata: {integrity!r}")
+' "$FLOOD_TARGET_VER" <<< "$FLOOD_VER_META_JSON"; then
+        print_error "Refusing @jesec/flood@${FLOOD_TARGET_VER}: npm registry integrity verification failed"
+        exit 1
+    fi
+    FLOOD_PACKAGE="${FLOOD_PACKAGE_NAME}@${FLOOD_TARGET_VER}"
+fi
 
 ensure_node 22
 NODE_MAJOR="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || echo 0)"

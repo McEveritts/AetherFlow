@@ -34,6 +34,11 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
+LIDARR_BRANCH="master"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    LIDARR_BRANCH="develop"
+fi
 log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 10 "Installing dependencies for Lidarr..."
 
@@ -54,19 +59,146 @@ case "$ARCH" in
     *) print_error "Unsupported architecture: $ARCH"; exit 1 ;;
 esac
 
-report_progress 35 "Downloading Lidarr (${LIDARR_ARCH})..."
-LIDARR_VERSION="$(github_latest_tag "Lidarr/Lidarr" "2.8.2.4493")"
-mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
-TMP_TAR="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/lidarr-XXXXXX.tar.gz")"
-af_logged download_servarr_archive "Lidarr/Lidarr" "$LIDARR_VERSION" "$LIDARR_ARCH" "$TMP_TAR"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    export AF_VERSION_SCHEME="${AF_VERSION_SCHEME:-semver}"
+    report_progress 35 "Downloading Lidarr nightly (${LIDARR_ARCH})..."
+    LIDARR_TARGET=""
+    NIGHTLY_RELEASE_JSON=""
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        LIDARR_TARGET="$(af_strip_version_prefix "$AF_TARGET_VERSION")"
+        if [[ ! "$LIDARR_TARGET" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            print_error "Invalid Lidarr nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        if ! NIGHTLY_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+            "https://api.github.com/repos/Lidarr/Lidarr/releases/tags/v${LIDARR_TARGET}")" || [[ -z "$NIGHTLY_RELEASE_JSON" ]]; then
+            print_error "Failed to fetch Lidarr nightly release metadata for v${LIDARR_TARGET}"
+            exit 1
+        fi
+    else
+        if ! NIGHTLY_RELEASE_JSON="$(af_github_latest_release_json "Lidarr/Lidarr" '^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')" || [[ -z "$NIGHTLY_RELEASE_JSON" ]]; then
+            print_error "Failed to discover latest Lidarr nightly release"
+            exit 1
+        fi
+    fi
+    if ! NIGHTLY_RESOLVED="$(python3 -I -c '
+import json, re, sys
+
+repo, title, stable_branch, arch, expected_version = sys.argv[1:6]
+try:
+    release = json.load(sys.stdin)
+except ValueError:
+    sys.exit("Invalid GitHub release JSON")
+if not isinstance(release, dict):
+    sys.exit("Invalid GitHub release payload")
+if release.get("draft"):
+    sys.exit("Refusing draft GitHub release")
+
+tag = str(release.get("tag_name") or "").strip()
+tag_match = re.fullmatch(r"[vV]?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", tag)
+if not tag_match:
+    sys.exit(f"Invalid {title} release tag: {tag}")
+version = tag_match.group(1)
+if expected_version and version != expected_version:
+    sys.exit(f"Release tag {tag} does not match requested target version {expected_version}")
+
+prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+name_pattern = re.compile(
+    re.escape(title)
+    + r"\.([A-Za-z0-9_.-]{1,64})\."
+    + re.escape(version)
+    + r"\.linux(-core)?-"
+    + re.escape(arch)
+    + r"\.tar\.gz"
+)
+candidates = {}
+for item in release.get("assets") or []:
+    if not isinstance(item, dict):
+        continue
+    name = str(item.get("name") or "")
+    match = name_pattern.fullmatch(name)
+    if not match:
+        continue
+    url = str(item.get("browser_download_url") or "")
+    if url != prefix + name:
+        continue
+    digest = str(item.get("digest") or "").strip()
+    candidates.setdefault(match.group(1), {})[bool(match.group(2))] = (url, digest)
+
+selected = None
+if "develop" in candidates:
+    selected = candidates["develop"]
+elif stable_branch in candidates and not bool(release.get("prerelease", False)):
+    selected = candidates[stable_branch]
+
+if not selected:
+    sys.exit(f"No verified {title} nightly asset found for {version} ({arch})")
+
+url, digest = selected.get(True) or selected[False]
+if not digest.startswith("sha256:"):
+    sys.exit(f"Missing required sha256 digest for {url}")
+sha256 = digest.removeprefix("sha256:").lower()
+if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+    sys.exit(f"Invalid sha256 digest for {url}")
+
+print(f"{version}\t{url}\t{sha256}")
+' "Lidarr/Lidarr" "Lidarr" "master" "$LIDARR_ARCH" "$LIDARR_TARGET" <<< "$NIGHTLY_RELEASE_JSON")"; then
+        print_error "Failed to resolve verified Lidarr nightly release asset"
+        exit 1
+    fi
+    IFS=$'\t' read -r LIDARR_VERSION NIGHTLY_URL NIGHTLY_SHA256 <<< "$NIGHTLY_RESOLVED"
+    if [[ -z "${LIDARR_VERSION:-}" || -z "${NIGHTLY_URL:-}" || -z "${NIGHTLY_SHA256:-}" ]]; then
+        print_error "Failed to resolve verified Lidarr nightly release asset"
+        exit 1
+    fi
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    TMP_TAR="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/lidarr-XXXXXX.tar.gz")"
+    af_logged download_file "$NIGHTLY_URL" "$TMP_TAR" "$PACKAGE_NAME" "$NIGHTLY_SHA256"
+else
+    report_progress 35 "Downloading Lidarr (${LIDARR_ARCH})..."
+    LIDARR_VERSION="$(github_latest_tag "Lidarr/Lidarr" "2.8.2.4493")"
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    TMP_TAR="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/lidarr-XXXXXX.tar.gz")"
+    af_logged download_servarr_archive "Lidarr/Lidarr" "$LIDARR_VERSION" "$LIDARR_ARCH" "$TMP_TAR"
+fi
 
 report_progress 65 "Extracting Lidarr to /opt/Lidarr..."
 stage_app_archive "$TMP_TAR" "/opt/Lidarr" "Lidarr" "/var/lib/lidarr" "${PACKAGE_NAME}"
 rm -f "$TMP_TAR"
-if [[ -n "$LIDARR_VERSION" ]]; then
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ ! -x /opt/Lidarr/Lidarr ]]; then
+        print_error "Lidarr binary /opt/Lidarr/Lidarr missing or not executable"
+        exit 1
+    fi
+    PROBED_VER="$(resolve_installed_binary_version /opt/Lidarr/Lidarr "" || true)"
+    if [[ -n "$PROBED_VER" ]]; then
+        RESOLVED_VER="$PROBED_VER"
+    elif [[ "${AF_ALLOW_VERSION_FALLBACK:-1}" != "0" ]]; then
+        RESOLVED_VER="${LIDARR_VERSION#v}"
+    else
+        print_error "Failed to resolve installed binary version for Lidarr"
+        exit 1
+    fi
+    NORM_RESOLVED="$(af_strip_version_prefix "$RESOLVED_VER")"
+    NORM_LIDARR="$(af_strip_version_prefix "$LIDARR_VERSION")"
+    if [[ "$NORM_RESOLVED" != "$NORM_LIDARR" ]]; then
+        echo "ERROR: Installed Lidarr version '${RESOLVED_VER}' does not match expected version '${LIDARR_VERSION}'" >&2
+        exit 1
+    fi
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        NORM_TARGET="$(af_strip_version_prefix "$AF_TARGET_VERSION")"
+        if [[ "$NORM_RESOLVED" != "$NORM_TARGET" ]]; then
+            echo "ERROR: Installed Lidarr version '${RESOLVED_VER}' does not match requested target version '${AF_TARGET_VERSION}'" >&2
+            exit 1
+        fi
+    fi
+    queue_app_version /opt/Lidarr/.af-version "$RESOLVED_VER"
+elif [[ -n "$LIDARR_VERSION" ]]; then
     queue_app_version /opt/Lidarr/.af-version "$(resolve_installed_binary_version /opt/Lidarr/Lidarr "${LIDARR_VERSION#v}")"
 fi
 set_config_value "/var/lib/lidarr/config.xml" xml "Port" "$APP_PORT" "Config"
+set_config_value "/var/lib/lidarr/config.xml" xml "Branch" "$LIDARR_BRANCH" "Config"
+set_config_value "/var/lib/lidarr/config.xml" xml "UpdateAutomatically" "False" "Config"
 
 chown -hRP lidarr:lidarr /opt/Lidarr /var/lib/lidarr
 

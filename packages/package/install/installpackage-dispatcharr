@@ -20,6 +20,7 @@ else
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 
 PACKAGE_NAME="dispatcharr"
 APP_NAME="dispatcharr"
@@ -355,20 +356,45 @@ printf '%s\n' "${DJANGO_SECRET}" > "${SECRET_FILE}"
 chown root:root "${SECRET_FILE}"
 chmod 600 "${SECRET_FILE}"
 
-report_progress 45 "Fetching ${APP_NAME} release from GitHub..."
-LATEST_TAG="${AF_TARGET_VERSION:-$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/Dispatcharr/Dispatcharr/releases/latest 2>/dev/null | jq -r '.tag_name // empty' || true)}"
-if [[ -z "${LATEST_TAG}" ]]; then
-    if [[ "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
-        LATEST_TAG="v0.33.0"
+DISPATCHARR_REPO_URL="https://github.com/Dispatcharr/Dispatcharr.git"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    report_progress 45 "Fetching ${APP_NAME} dev branch revision from GitHub..."
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        if [[ ! "${AF_TARGET_VERSION}" =~ ^[0-9a-fA-F]{7,40}$ ]] || [[ "${AF_TARGET_VERSION}" =~ ^[0-9]+$ && ${#AF_TARGET_VERSION} -ne 40 ]]; then
+            print_error "Invalid Dispatcharr nightly target commit: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        TARGET_REV="${AF_TARGET_VERSION,,}"
     else
-        print_error "Failed to discover latest GitHub release for Dispatcharr/Dispatcharr"
-        exit 1
+        TARGET_REV="$(git_branch_head_commit "$DISPATCHARR_REPO_URL" "dev")"
     fi
+else
+    report_progress 45 "Fetching ${APP_NAME} release from GitHub..."
+    LATEST_TAG="${AF_TARGET_VERSION:-$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/Dispatcharr/Dispatcharr/releases/latest 2>/dev/null | jq -r '.tag_name // empty' || true)}"
+    if [[ -z "${LATEST_TAG}" ]]; then
+        if [[ "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
+            LATEST_TAG="v0.33.0"
+        else
+            print_error "Failed to discover latest GitHub release for Dispatcharr/Dispatcharr"
+            exit 1
+        fi
+    fi
+    TARGET_REV="${LATEST_TAG}"
 fi
 
 BUILD_DIR="$(mktemp -d "${INSTALL_DIR}.af-build.XXXXXX")"
-git_stage_exact_revision "https://github.com/Dispatcharr/Dispatcharr.git" "${BUILD_DIR}" "${LATEST_TAG}"
-LATEST_TAG="${AF_STAGED_GIT_VERSION}"
+git_stage_exact_revision "$DISPATCHARR_REPO_URL" "${BUILD_DIR}" "${TARGET_REV}"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ ! "${AF_STAGED_GIT_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        print_error "Unable to verify staged Dispatcharr nightly commit."
+        exit 1
+    fi
+    INSTALLED_VERSION="${AF_STAGED_GIT_COMMIT}"
+else
+    LATEST_TAG="${AF_STAGED_GIT_VERSION}"
+    INSTALLED_VERSION="${LATEST_TAG#v}"
+fi
+queue_app_version "${INSTALL_DIR}/.af-version" "${INSTALLED_VERSION}" "${BUILD_DIR}" "${BACKUP_DIR}"
 SERVICES_STOPPED=1
 if [[ "${#ACTIVE_UNITS[@]}" -gt 0 ]]; then
     af_logged systemctl stop "${ACTIVE_UNITS[@]}"
@@ -862,7 +888,6 @@ systemctl is-active --quiet dispatcharr.service
 systemctl is-active --quiet dispatcharr-celery.service
 systemctl is-active --quiet dispatcharr-celerybeat.service
 
-queue_app_version "${INSTALL_DIR}/.af-version" "${LATEST_TAG#v}"
 commit_app_versions
 write_lock "${PACKAGE_NAME}"
 SUCCESS=1

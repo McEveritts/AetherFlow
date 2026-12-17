@@ -39,6 +39,7 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 exec 9>/run/lock/aetherflow-maintainerr.lock
 flock -n 9 || { log_error "Another Maintainerr lifecycle operation is running."; exit 1; }
+UPDATE_CHANNEL="$(af_update_channel)"
 
 BUILD_ROOT=""
 BUILD_DIR=""
@@ -250,14 +251,31 @@ report_progress 10 "Installing Maintainerr native build prerequisites..."
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl git ca-certificates build-essential python3 python3-setuptools xz-utils pkg-config libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev
 
-RELEASE_TAG="$(github_latest_tag "Maintainerr/Maintainerr" "" false)"
-if [[ "$RELEASE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-    RELEASE_TAG="v${RELEASE_TAG}"
-fi
-LATEST_TAG="$RELEASE_TAG"
-if [[ ! "$LATEST_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    log_error "Unable to resolve a stable Maintainerr release."
-    exit 1
+MAINTAINERR_REPO_URL="https://github.com/Maintainerr/Maintainerr.git"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        if [[ ! "${AF_TARGET_VERSION}" =~ ^[0-9a-fA-F]{7,40}$ ]] || [[ "${AF_TARGET_VERSION}" =~ ^[0-9]+$ && ${#AF_TARGET_VERSION} -ne 40 ]]; then
+            log_error "Invalid Maintainerr nightly target commit: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        TARGET_REV="${AF_TARGET_VERSION,,}"
+    else
+        TARGET_REV="$(git_branch_head_commit "$MAINTAINERR_REPO_URL" "development")"
+    fi
+    LATEST_TAG="$TARGET_REV"
+    DISPLAY_VERSION="development-${TARGET_REV:0:7}"
+else
+    RELEASE_TAG="$(github_latest_tag "Maintainerr/Maintainerr" "" false)"
+    if [[ "$RELEASE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+        RELEASE_TAG="v${RELEASE_TAG}"
+    fi
+    LATEST_TAG="$RELEASE_TAG"
+    if [[ ! "$LATEST_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        log_error "Unable to resolve a stable Maintainerr release."
+        exit 1
+    fi
+    TARGET_REV="$LATEST_TAG"
+    DISPLAY_VERSION="$LATEST_TAG"
 fi
 
 if ! id -u maintainerr >/dev/null 2>&1; then
@@ -280,7 +298,7 @@ if [[ ! "$BUILDER_UID" =~ ^[0-9]+$ ]] || [[ ! "$BUILDER_GID" =~ ^[0-9]+$ ]] || (
     exit 1
 fi
 
-report_progress 25 "Fetching Maintainerr ${LATEST_TAG} into an unprivileged build workspace..."
+report_progress 25 "Fetching Maintainerr ${DISPLAY_VERSION} into an unprivileged build workspace..."
 BUILD_ROOT="$(mktemp -d /opt/.maintainerr-build.XXXXXX)"
 BUILD_DIR="$BUILD_ROOT/app"
 python3 - "$BUILD_ROOT" "$BUILDER_UID" "$BUILDER_GID" <<'PY'
@@ -348,13 +366,23 @@ af_validate_tar_archive --allow-intra-symlinks --strip-components=1 "$BUILD_ROOT
 git() {
     run_as_builder git -c core.hooksPath=/dev/null "$@"
 }
-if ! git_stage_exact_revision "https://github.com/Maintainerr/Maintainerr.git" "$BUILD_DIR" "$LATEST_TAG"; then
+if ! git_stage_exact_revision "$MAINTAINERR_REPO_URL" "$BUILD_DIR" "$TARGET_REV"; then
     unset -f git
     quiesce_builder_processes || true
     exit 1
 fi
 unset -f git
 quiesce_builder_processes
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ ! "${AF_STAGED_GIT_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        log_error "Unable to verify staged Maintainerr nightly commit."
+        exit 1
+    fi
+    INSTALLED_VERSION="${AF_STAGED_GIT_COMMIT}"
+    DISPLAY_VERSION="development-${AF_STAGED_GIT_COMMIT:0:7}"
+else
+    INSTALLED_VERSION="${LATEST_TAG#v}"
+fi
 if [[ -L "$BUILD_DIR" || -e "$BUILD_DIR/.runtime" || -L "$BUILD_DIR/.runtime" ]]; then
     log_error "Unexpected .runtime path in Maintainerr source tree."
     exit 1
@@ -366,11 +394,12 @@ rm -f "$BUILD_ROOT/$NODE_ARCHIVE" "$BUILD_ROOT/node-shasums.txt"
 run_as_builder "$BUILD_DIR/.runtime/bin/node" -e 'if (Number(process.versions.node.split(".")[0]) !== 26) process.exit(1)'
 quiesce_builder_processes
 
-read -r YARN_PACKAGE SOURCE_VERSION < <(python3 - "$BUILD_ROOT" "${LATEST_TAG#v}" <<'PY'
+read -r YARN_PACKAGE SOURCE_VERSION < <(python3 - "$BUILD_ROOT" "${LATEST_TAG#v}" "$UPDATE_CHANNEL" <<'PY'
 import json, os, re, stat, sys
 
 build_root = sys.argv[1]
 expected_version = sys.argv[2]
+update_channel = sys.argv[3]
 dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
@@ -399,7 +428,12 @@ try:
             sys.exit(1)
         if any(ch in pm or ch in ver for ch in (" ", "\t", "\n", "\r")):
             sys.exit(1)
-        if not re.fullmatch(r"yarn@4\.[0-9]+\.[0-9]+", pm) or ver != expected_version:
+        version_ok = (
+            bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", ver))
+            if update_channel == "nightly"
+            else ver == expected_version
+        )
+        if not re.fullmatch(r"yarn@4\.[0-9]+\.[0-9]+", pm) or not version_ok:
             print(f"{pm} {ver}")
             sys.exit(0)
         yarn_ver = pm.split("@", 1)[1]
@@ -434,7 +468,12 @@ if [[ ! "$YARN_PACKAGE" =~ ^yarn@4\.[0-9]+\.[0-9]+$ ]]; then
     log_error "Unsupported Maintainerr package manager: ${YARN_PACKAGE}"
     exit 1
 fi
-if [[ "$SOURCE_VERSION" != "${LATEST_TAG#v}" ]]; then
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ ! "$SOURCE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+        log_error "Invalid Maintainerr source package.json version: ${SOURCE_VERSION}"
+        exit 1
+    fi
+elif [[ "$SOURCE_VERSION" != "${LATEST_TAG#v}" ]]; then
     log_error "Maintainerr source version does not match ${LATEST_TAG}."
     exit 1
 fi
@@ -444,7 +483,7 @@ if [[ -L "$YARN_RELEASE" || ! -s "$YARN_RELEASE" ]]; then
     exit 1
 fi
 
-report_progress 45 "Building Maintainerr ${LATEST_TAG} as ${BUILD_USER} while the installed service stays online..."
+report_progress 45 "Building Maintainerr ${DISPLAY_VERSION} as ${BUILD_USER} while the installed service stays online..."
 af_logged run_as_builder /bin/bash -e -c '
     cd "$1"
     printf "\nVITE_BASE_PATH=/\n" >> apps/ui/.env
@@ -463,7 +502,7 @@ if [[ "$BUILD_USER_CREATED" -eq 1 ]]; then
     quiesce_builder_processes
 fi
 
-python3 - "$BUILD_ROOT" "${LATEST_TAG#v}" <<'PY'
+python3 - "$BUILD_ROOT" "${INSTALLED_VERSION}" <<'PY'
 import os, pathlib, stat, sys
 
 build_root = sys.argv[1]
@@ -621,11 +660,11 @@ if [[ "$BUILD_USER_CREATED" -eq 1 ]]; then
     BUILD_USER_CREATED=0
 fi
 
-report_progress 75 "Backing up Maintainerr state and activating ${LATEST_TAG}..."
+report_progress 75 "Backing up Maintainerr state and activating ${DISPLAY_VERSION}..."
 validate_config_paths /var/backups/.af-backup-root
 BACKUP_DIR="$(mktemp -d /var/backups/aetherflow-maintainerr.XXXXXX)"
 chmod 700 "$BACKUP_DIR"
-queue_app_version /opt/maintainerr/.af-version "${LATEST_TAG#v}" "$BUILD_DIR" "$BACKUP_DIR"
+queue_app_version /opt/maintainerr/.af-version "${INSTALLED_VERSION}" "$BUILD_DIR" "$BACKUP_DIR"
 if [[ -f /etc/systemd/system/af-maintainerr.service ]]; then
     cp -a /etc/systemd/system/af-maintainerr.service "$BACKUP_DIR/af-maintainerr.service"
 fi
@@ -653,6 +692,12 @@ rm -rf "$BUILD_ROOT"
 BUILD_ROOT=""
 cd /opt/maintainerr
 
+UNIT_VERSION_TAG="stable"
+UNIT_GIT_SHA_LINE=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    UNIT_VERSION_TAG="development"
+    UNIT_GIT_SHA_LINE=$'\n'"Environment=GIT_SHA=${INSTALLED_VERSION}"
+fi
 UNIT_WRITTEN=1
 cat <<EOF > /etc/systemd/system/af-maintainerr.service
 [Unit]
@@ -671,8 +716,8 @@ Environment=UI_PORT=${APP_PORT}
 Environment=UI_HOSTNAME=127.0.0.1
 Environment=DATA_DIR=/var/lib/maintainerr
 Environment=BASE_PATH=
-Environment=npm_package_version=${LATEST_TAG#v}
-Environment=VERSION_TAG=stable
+Environment=npm_package_version=${SOURCE_VERSION}
+Environment=VERSION_TAG=${UNIT_VERSION_TAG}${UNIT_GIT_SHA_LINE}
 Restart=on-failure
 RestartSec=5
 UMask=0077
@@ -721,5 +766,5 @@ if declare -F af_emit_readiness_record >/dev/null 2>&1; then
     af_emit_readiness_record "af-maintainerr.service" "$MAINTAINERR_READY_URL" false false
 fi
 retain_successful_app_backups "$PACKAGE_NAME" "$BACKUP_DIR" || print_warn "Completed backup retention needs attention; recovery copies remain in /var/backups."
-log_info "Maintainerr ${LATEST_TAG} verified. Previous application and state retained in ${BACKUP_DIR}."
-report_progress 100 "Maintainerr ${LATEST_TAG} installed and verified on port ${APP_PORT}."
+log_info "Maintainerr ${DISPLAY_VERSION} verified. Previous application and state retained in ${BACKUP_DIR}."
+report_progress 100 "Maintainerr ${DISPLAY_VERSION} installed and verified on port ${APP_PORT}."

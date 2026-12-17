@@ -36,6 +36,7 @@ if ! declare -F af_logged_stderr >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 validate_config_paths /etc/gitea/app.ini
 GITEA_DB_CONFIG=(sqlite3 gitea "" "" "" /var/lib/gitea/data/gitea.db)
 GITEA_RETAINED_CONFIG=false
@@ -79,14 +80,138 @@ case "$ARCH" in
 esac
 
 report_progress 40 "Resolving latest Gitea release (${GITEA_ARCH})..."
-GITEA_VERSION="$(github_latest_tag "go-gitea/gitea" "1.22.3")"
-GITEA_URL="https://github.com/go-gitea/gitea/releases/download/v${GITEA_VERSION}/gitea-${GITEA_VERSION}-${GITEA_ARCH}"
-
-report_progress 65 "Downloading Gitea ${GITEA_VERSION} binary..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/gitea-XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
-af_logged download_file "$GITEA_URL" "$TMP_DIR/gitea"
+GITEA_NIGHTLY_SHA256=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    GITEA_EXPECTED_COMMIT=""
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        GITEA_EXPECTED_COMMIT="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$GITEA_EXPECTED_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            print_error "Invalid Gitea nightly target version (expected 40-char commit SHA): ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        GITEA_EXPECTED_COMMIT="${GITEA_EXPECTED_COMMIT,,}"
+    fi
+    GITEA_ASSET_NAME="gitea-main-nightly-${GITEA_ARCH}"
+    GITEA_URL="https://dl.gitea.com/gitea/main-nightly/${GITEA_ASSET_NAME}"
+    if ! af_logged_stderr curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+        "${GITEA_URL}.sigstore.json" -o "$TMP_DIR/gitea.sigstore.json"; then
+        print_error "Failed to fetch Gitea nightly Sigstore bundle from ${GITEA_URL}.sigstore.json"
+        exit 1
+    fi
+    if ! af_logged_stderr curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+        "${GITEA_URL}.sha256" -o "$TMP_DIR/gitea.sha256"; then
+        print_error "Failed to fetch Gitea nightly SHA-256 manifest from ${GITEA_URL}.sha256"
+        exit 1
+    fi
+    if ! GITEA_NIGHTLY_META="$(python3 -I - "$TMP_DIR/gitea.sigstore.json" "$TMP_DIR/gitea.sha256" "$GITEA_ASSET_NAME" <<'PYEOF'
+import base64, json, pathlib, re, sys
+
+sig_path, sha_path, asset_name = sys.argv[1:4]
+bundle = json.loads(pathlib.Path(sig_path).read_text(encoding="utf-8"))
+cert_b64 = bundle.get("verificationMaterial", {}).get("certificate", {}).get("rawBytes")
+if not isinstance(cert_b64, str) or not cert_b64:
+    raise SystemExit("Missing Fulcio certificate in Gitea nightly sigstore bundle")
+cert = base64.b64decode(cert_b64, validate=True)
+expected_id = b"go-gitea/gitea/.github/workflows/release-nightly.yml@refs/heads/main"
+if expected_id not in cert:
+    raise SystemExit("Unexpected Gitea nightly sigstore workflow identity")
+
+oid_shas = set()
+for oid in (
+    b"\x06\x0a\x2b\x06\x01\x04\x01\x83\xbf\x30\x01\x0d",
+    b"\x06\x0a\x2b\x06\x01\x04\x01\x83\xbf\x30\x01\x03",
+):
+    pos = 0
+    while True:
+        idx = cert.find(oid, pos)
+        if idx == -1:
+            break
+        window = cert[idx + len(oid):idx + len(oid) + 64]
+        match = re.search(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])", window)
+        if match:
+            oid_shas.add(match.group(0).decode("ascii").lower())
+        pos = idx + len(oid)
+if oid_shas:
+    if len(oid_shas) != 1:
+        raise SystemExit("Ambiguous commit SHA in Gitea nightly sigstore certificate")
+    commit = next(iter(oid_shas))
+else:
+    shas = {
+        m.decode("ascii").lower()
+        for m in re.findall(rb"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])", cert)
+    }
+    if len(shas) != 1:
+        raise SystemExit("Missing or ambiguous 40-char commit SHA in Gitea nightly sigstore certificate")
+    commit = next(iter(shas))
+
+msg_digest = bundle.get("messageSignature", {}).get("messageDigest", {})
+alg = msg_digest.get("algorithm")
+if alg != "SHA2_256":
+    raise SystemExit(f"Unsupported Gitea nightly sigstore digest algorithm: {alg!r}")
+digest_b64 = msg_digest.get("digest")
+if not isinstance(digest_b64, str) or not digest_b64:
+    raise SystemExit("Missing SHA-256 digest in Gitea nightly sigstore bundle")
+digest_bytes = base64.b64decode(digest_b64, validate=True)
+if len(digest_bytes) != 32:
+    raise SystemExit("Invalid SHA-256 digest length in Gitea nightly sigstore bundle")
+sig_sha256 = digest_bytes.hex().lower()
+
+sha_matches = set()
+for raw_line in pathlib.Path(sha_path).read_text(encoding="utf-8").splitlines():
+    line = raw_line.strip()
+    if not line:
+        continue
+    parts = line.split(None, 1)
+    digest = parts[0]
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        continue
+    if len(parts) == 1:
+        sha_matches.add(digest.lower())
+    else:
+        candidate = parts[1].strip().lstrip("*")
+        if candidate.startswith("./"):
+            candidate = candidate[2:]
+        if candidate == asset_name:
+            sha_matches.add(digest.lower())
+if len(sha_matches) != 1:
+    raise SystemExit(f"Missing or ambiguous SHA-256 entry for {asset_name} in .sha256 manifest")
+file_sha256 = next(iter(sha_matches))
+if file_sha256 != sig_sha256:
+    raise SystemExit(
+        f"Gitea nightly SHA-256 mismatch between .sigstore.json ({sig_sha256}) and .sha256 ({file_sha256})"
+    )
+
+print(f"{commit} {sig_sha256}")
+PYEOF
+    )"; then
+        print_error "Failed to verify Gitea nightly metadata from ${GITEA_URL}.sigstore.json and ${GITEA_URL}.sha256"
+        exit 1
+    fi
+    read -r GITEA_NIGHTLY_COMMIT GITEA_NIGHTLY_SHA256 <<< "$GITEA_NIGHTLY_META"
+    if [[ ! "$GITEA_NIGHTLY_COMMIT" =~ ^[0-9a-f]{40}$ || ! "$GITEA_NIGHTLY_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+        print_error "Invalid verified Gitea nightly commit or SHA-256 metadata"
+        exit 1
+    fi
+    if [[ -n "$GITEA_EXPECTED_COMMIT" && "$GITEA_NIGHTLY_COMMIT" != "$GITEA_EXPECTED_COMMIT" ]]; then
+        print_error "Gitea nightly artifact commit (${GITEA_NIGHTLY_COMMIT}) does not match requested AF_TARGET_VERSION (${AF_TARGET_VERSION})"
+        exit 1
+    fi
+    GITEA_VERSION="$GITEA_NIGHTLY_COMMIT"
+    rm -f -- "$TMP_DIR/gitea.sigstore.json" "$TMP_DIR/gitea.sha256"
+else
+    GITEA_VERSION="$(github_latest_tag "go-gitea/gitea" "1.22.3")"
+    GITEA_URL="https://github.com/go-gitea/gitea/releases/download/v${GITEA_VERSION}/gitea-${GITEA_VERSION}-${GITEA_ARCH}"
+fi
+
+report_progress 65 "Downloading Gitea ${GITEA_VERSION} binary..."
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    af_logged download_file "$GITEA_URL" "$TMP_DIR/gitea" "$PACKAGE_NAME" "$GITEA_NIGHTLY_SHA256"
+else
+    af_logged download_file "$GITEA_URL" "$TMP_DIR/gitea"
+fi
 if [[ "$(od -An -tx1 -N4 "$TMP_DIR/gitea" | tr -d ' \n')" != "7f454c46" ]]; then
     print_error "Gitea download is not an ELF binary"
     exit 1

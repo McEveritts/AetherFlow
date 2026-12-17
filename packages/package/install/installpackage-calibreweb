@@ -38,6 +38,7 @@ exec 9>/run/lock/aetherflow-calibreweb.lock
 flock -n 9 || { log_error "Another Calibre-Web installation is running."; exit 1; }
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 validate_config_paths /var/lib/calibre-web/app.db
 
 if [[ "$APP_PORT" != 8083 ]]; then
@@ -296,12 +297,30 @@ report_progress 35 "Cloning Calibre-Web repository into staging directory..."
 REPO_URL="https://github.com/janeczku/calibre-web.git"
 BUILD_DIR="$(mktemp -d /opt/.calibre-web-build.XXXXXX)"
 chmod 755 "$BUILD_DIR"
-git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}"
-test -s "$BUILD_DIR/cps.py" || { log_error "Failed to clone Calibre-Web repository"; exit 1; }
-
-CALIBREWEB_VERSION="${AF_STAGED_GIT_VERSION#release-}"
-CALIBREWEB_VERSION="${CALIBREWEB_VERSION#Release-}"
-CALIBREWEB_VERSION="${CALIBREWEB_VERSION#[vV]}"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        if [[ ! "${AF_TARGET_VERSION}" =~ ^[0-9a-fA-F]{7,40}$ ]] || [[ "${AF_TARGET_VERSION}" =~ ^[0-9]+$ && ${#AF_TARGET_VERSION} -ne 40 ]]; then
+            log_error "Invalid Calibre-Web nightly target commit: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        TARGET_REV="${AF_TARGET_VERSION,,}"
+    else
+        TARGET_REV="$(git_branch_head_commit "$REPO_URL" "master")"
+    fi
+    git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "$TARGET_REV"
+    test -s "$BUILD_DIR/cps.py" || { log_error "Failed to clone Calibre-Web repository"; exit 1; }
+    if [[ ! "${AF_STAGED_GIT_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        log_error "Unable to verify staged Calibre-Web nightly commit."
+        exit 1
+    fi
+    CALIBREWEB_VERSION="${AF_STAGED_GIT_COMMIT}"
+else
+    git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}"
+    test -s "$BUILD_DIR/cps.py" || { log_error "Failed to clone Calibre-Web repository"; exit 1; }
+    CALIBREWEB_VERSION="${AF_STAGED_GIT_VERSION#release-}"
+    CALIBREWEB_VERSION="${CALIBREWEB_VERSION#Release-}"
+    CALIBREWEB_VERSION="${CALIBREWEB_VERSION#[vV]}"
+fi
 validate_config_paths /var/backups/.af-backup-root
 BACKUP_DIR="$(mktemp -d /var/backups/aetherflow-calibreweb.XXXXXX)"
 chmod 700 "$BACKUP_DIR"

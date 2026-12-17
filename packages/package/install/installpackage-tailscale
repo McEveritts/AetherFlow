@@ -35,18 +35,23 @@ touch "$LOGFILE"
 chmod 600 "$LOGFILE"
 
 require_root
+TS_CHANNEL="$(af_update_channel)"
+TS_TRACK="stable"
+if [[ "$TS_CHANNEL" == "nightly" ]]; then
+    TS_TRACK="unstable"
+fi
 validate_config_paths /etc/apt/keyrings/tailscale-archive-keyring.gpg /etc/tailscale/key
 PACKAGE_NAME="${PACKAGE_NAME:-tailscale}"
 begin_state_transaction "tailscaled.service" "0" "/" "/var/lib/tailscale" "/etc/tailscale" "/etc/default/tailscaled" "/etc/sysctl.d/99-tailscale.conf" "/etc/apt/sources.list.d/tailscale.list" "/etc/apt/keyrings/tailscale-archive-keyring.gpg" "/etc/systemd/system/tailscaled.service" "/usr/bin/tailscale" "/usr/sbin/tailscaled" "/usr/share/tailscale"
 
 prepare_apt_package_transaction /var/lib/tailscale/.af-version tailscale
-log_info "Starting installation for ${PACKAGE_NAME}..."
+log_info "Starting installation for ${PACKAGE_NAME} (channel: ${TS_CHANNEL})..."
 report_progress 15 "Installing prerequisites for Tailscale..."
 
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq curl gnupg ca-certificates apt-transport-https lsb-release iproute2 iptables
 
-report_progress 35 "Configuring official Tailscale APT repository..."
+report_progress 35 "Configuring official Tailscale APT repository (${TS_TRACK})..."
 DISTRO_ID="debian"
 CODENAME="bookworm"
 if [[ -f /etc/os-release ]]; then
@@ -61,11 +66,16 @@ if [[ -f /etc/os-release ]]; then
 fi
 
 install -m 0755 -d /etc/apt/keyrings
-af_logged download_file "https://pkgs.tailscale.com/stable/${DISTRO_ID}/${CODENAME}.noarmor.gpg" /etc/apt/keyrings/tailscale-archive-keyring.gpg
+if [[ "$TS_CHANNEL" == "nightly" ]]; then
+    TS_KEY_SHA256="${AF_TRUSTED_KEY_SHA256:-3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39}"
+    af_logged download_file "https://pkgs.tailscale.com/unstable/${DISTRO_ID}/${CODENAME}.noarmor.gpg" /etc/apt/keyrings/tailscale-archive-keyring.gpg "${PACKAGE_NAME}" "${TS_KEY_SHA256}"
+else
+    af_logged download_file "https://pkgs.tailscale.com/stable/${DISTRO_ID}/${CODENAME}.noarmor.gpg" /etc/apt/keyrings/tailscale-archive-keyring.gpg
+fi
 chmod 0644 /etc/apt/keyrings/tailscale-archive-keyring.gpg
 
 cat <<EOF > /etc/apt/sources.list.d/tailscale.list
-deb [signed-by=/etc/apt/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/${DISTRO_ID} ${CODENAME} main
+deb [signed-by=/etc/apt/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/${TS_TRACK}/${DISTRO_ID} ${CODENAME} main
 EOF
 chmod 0644 /etc/apt/sources.list.d/tailscale.list
 
@@ -106,6 +116,10 @@ if [[ -n "${AUTH_KEY}" ]]; then
     trap 'cleanup_state_transaction $?' EXIT
 fi
 
+if command -v tailscale >/dev/null 2>&1; then
+    af_logged tailscale set --auto-update=false || true
+fi
+
 if af_adguard_dns_ready_for_vpn /opt/AdGuardHome/AdGuardHome.yaml true; then
     TS_ADGUARD_IP="$(af_tailscale_ipv4)"
     if [[ -n "$TS_ADGUARD_IP" ]]; then
@@ -117,7 +131,11 @@ if af_adguard_dns_ready_for_vpn /opt/AdGuardHome/AdGuardHome.yaml true; then
 fi
 
 mkdir -p /var/lib/tailscale
-TS_VERSION="$(resolve_installed_apt_package_version tailscale "1.76.6")"
+if [[ "$TS_CHANNEL" == "nightly" ]]; then
+    TS_VERSION="$(resolve_installed_apt_package_version tailscale)"
+else
+    TS_VERSION="$(resolve_installed_apt_package_version tailscale "1.76.6")"
+fi
 queue_app_version /var/lib/tailscale/.af-version "${TS_VERSION}"
 commit_app_versions
 write_lock "${PACKAGE_NAME}"

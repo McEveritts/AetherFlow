@@ -40,6 +40,311 @@ af_strip_version_prefix() {
     printf '%s\n' "$value"
 }
 
+# Print the active per-app update channel ("stable" or "nightly").
+# Empty or unset AF_UPDATE_CHANNEL means "stable"; any other value fails closed.
+af_update_channel() {
+    local raw="${AF_UPDATE_CHANNEL:-}" msg=""
+    case "$raw" in
+        ""|stable)
+            printf 'stable\n'
+            return 0
+            ;;
+        nightly)
+            printf 'nightly\n'
+            return 0
+            ;;
+        *)
+            msg="Invalid AF_UPDATE_CHANNEL value: ${raw} (expected 'stable' or 'nightly')"
+            if declare -F print_error >/dev/null 2>&1; then
+                print_error "$msg"
+            elif declare -F log_error >/dev/null 2>&1; then
+                log_error "$msg"
+            else
+                printf 'ERROR: %s\n' "$msg" >&2
+            fi
+            return 1
+            ;;
+    esac
+}
+
+# Return 0 iff the active update channel is "nightly". Fails closed on invalid values.
+af_is_nightly() {
+    local channel=""
+    if declare -F af_update_channel >/dev/null 2>&1; then
+        channel="$(af_update_channel)" || return 1
+    else
+        case "${AF_UPDATE_CHANNEL:-}" in
+            ""|stable) channel="stable" ;;
+            nightly) channel="nightly" ;;
+            *)
+                local msg="Invalid AF_UPDATE_CHANNEL value: ${AF_UPDATE_CHANNEL} (expected 'stable' or 'nightly')"
+                if declare -F print_error >/dev/null 2>&1; then
+                    print_error "$msg"
+                elif declare -F log_error >/dev/null 2>&1; then
+                    log_error "$msg"
+                else
+                    printf 'ERROR: %s\n' "$msg" >&2
+                fi
+                return 1
+                ;;
+        esac
+    fi
+    [[ "$channel" == "nightly" ]]
+}
+
+# Emit the shared Python version-ordering helper covering SemVer, PEP 440,
+# numeric 4-part versions, synthetic commit versions, and commit SHAs.
+# Shared by af_github_latest_release_json and write_app_version.
+af_version_order_python() {
+    cat <<'PYHELPER'
+import re
+
+_AF_SEMVER_RE = re.compile(
+    r"^(?:(?P<epoch>[0-9]+):)?"
+    r"(?P<release>[0-9]+(?:\.[0-9]+)+)"
+    r"(?:(?P<sep>[-~_])(?P<pre>[0-9A-Za-z._-]+))?$"
+)
+
+_AF_PEP440_RE = re.compile(
+    r"^(?:(?P<epoch>[0-9]+)!)?"
+    r"(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre_l>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>[0-9]+)?)?"
+    r"(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?"
+    r"(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$",
+    re.IGNORECASE,
+)
+
+_AF_SYNTH_COMMIT_RE = re.compile(
+    r"^(?P<base>[0-9]+(?:\.[0-9]+)+)-"
+    r"(?:(?P<pre>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)\.)?"
+    r"(?P<sha>[0-9a-fA-F]{7,40})$"
+)
+
+def af_strip_version_prefix(raw):
+    value = (raw or "").strip()
+    prev = None
+    while value != prev:
+        prev = value
+        lower = value.lower()
+        if lower.startswith(("release-", "release_", "version-", "version_")):
+            value = value[8:]
+        elif lower.startswith(("rel-", "rel_", "ver-", "ver_")):
+            value = value[4:]
+        elif len(value) >= 2 and value[0] in ("v", "V") and value[1].isdigit():
+            value = value[1:]
+        value = value.strip()
+    return value
+
+def af_is_commit_sha(raw):
+    value = af_strip_version_prefix(raw)
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", value):
+        return False
+    return len(value) == 40 or not value.isdecimal()
+
+def _af_norm_release(release_str):
+    parts = [int(p) for p in release_str.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+def _af_natural_chunks(text):
+    chunks = []
+    for tok in re.findall(r"[0-9]+|[^0-9]+", text.lower()):
+        if tok.isdigit():
+            chunks.append((0, int(tok)))
+        else:
+            chunks.append((1, tok))
+    return tuple(chunks)
+
+def _af_semver_pre_tuple(pre_str):
+    parts = []
+    for part in pre_str.split("."):
+        if not part:
+            continue
+        if part.isdigit():
+            parts.append((0, int(part)))
+        else:
+            parts.append((1, _af_natural_chunks(part)))
+    return tuple(parts)
+
+def _af_parse_pep440_key(clean):
+    if not clean or af_is_commit_sha(clean):
+        return None
+    match = _AF_PEP440_RE.fullmatch(clean)
+    if not match:
+        return None
+    epoch = int(match.group("epoch") or 0)
+    release = _af_norm_release(match.group("release"))
+    pre_l = match.group("pre_l")
+    post_n1 = match.group("post_n1")
+    post_l = match.group("post_l")
+    dev_l = match.group("dev_l")
+    if pre_l:
+        pl = pre_l.lower()
+        if pl in ("a", "alpha"):
+            canon = "a"
+        elif pl in ("b", "beta"):
+            canon = "b"
+        else:
+            canon = "rc"
+        pre_n = int(match.group("pre_n") or 0)
+        pre_detail = ((1, ((1, canon),)), (0, pre_n))
+        stage_rank = 0
+    elif dev_l and not (post_n1 or post_l):
+        pre_detail = ()
+        stage_rank = -1
+    else:
+        pre_detail = ()
+        stage_rank = 1
+    if post_n1 is not None:
+        post_detail = (1, int(post_n1))
+    elif post_l is not None:
+        post_detail = (1, int(match.group("post_n2") or 0))
+    else:
+        post_detail = (0,)
+    if dev_l is not None:
+        dev_detail = (0, int(match.group("dev_n") or 0))
+    else:
+        dev_detail = (1,)
+    return (epoch, release, stage_rank, pre_detail, post_detail, dev_detail)
+
+def _af_parse_semver_key(clean):
+    if not clean:
+        return None
+    no_build = clean.split("+", 1)[0].strip() if "+" in clean else clean
+    if not no_build or af_is_commit_sha(no_build):
+        return None
+    match = _AF_SEMVER_RE.fullmatch(no_build)
+    if not match:
+        return None
+    epoch = int(match.group("epoch") or 0)
+    release = _af_norm_release(match.group("release"))
+    sep = match.group("sep")
+    pre = match.group("pre")
+    if sep == "_":
+        if pre.lower().startswith("stable"):
+            stage_rank = 1
+            pre_detail = ()
+        else:
+            stage_rank = 0
+            pre_detail = _af_semver_pre_tuple(pre.replace("_", "."))
+    elif sep in ("-", "~"):
+        stage_rank = 0
+        pre_detail = _af_semver_pre_tuple(pre)
+    else:
+        stage_rank = 1
+        pre_detail = ()
+    return (epoch, release, stage_rank, pre_detail, (0,), (1,))
+
+def af_parse_version_key(raw, scheme="auto"):
+    clean = af_strip_version_prefix(raw)
+    if not clean or af_is_commit_sha(clean):
+        return None
+    mode = (scheme or "auto").strip().lower()
+    if mode == "pep440":
+        return _af_parse_pep440_key(clean)
+    key = _af_parse_semver_key(clean)
+    if key is not None:
+        return key
+    return _af_parse_pep440_key(clean)
+
+def af_parse_synthetic_commit(raw):
+    clean = af_strip_version_prefix(raw)
+    if not clean or af_is_commit_sha(clean):
+        return None
+    no_build = clean.split("+", 1)[0].strip() if "+" in clean else clean
+    match = _AF_SYNTH_COMMIT_RE.fullmatch(no_build)
+    if match:
+        base_tuple = _af_norm_release(match.group("base"))
+        sha = match.group("sha").lower()
+        return (base_tuple, sha, None)
+    key = af_parse_version_key(no_build, "semver")
+    if key is not None:
+        return (key[1], None, key)
+    return None
+
+def af_compare_versions(left, right, scheme="auto"):
+    kl = af_parse_version_key(left, scheme)
+    kr = af_parse_version_key(right, scheme)
+    if kl is None or kr is None:
+        return None
+    if kl < kr:
+        return -1
+    if kl > kr:
+        return 1
+    return 0
+
+def af_version_allows_transition(old_ver, new_ver, scheme="", deb_ge=None):
+    mode = (scheme or "").strip().lower()
+    if mode == "commit":
+        old_sha = af_is_commit_sha(old_ver)
+        new_sha = af_is_commit_sha(new_ver)
+        if old_sha and new_sha:
+            return True
+        if old_sha != new_sha:
+            return False
+        if deb_ge is not None:
+            return bool(deb_ge(af_strip_version_prefix(new_ver), af_strip_version_prefix(old_ver)))
+        return False
+    if mode == "synthetic_commit":
+        old_sc = af_parse_synthetic_commit(old_ver)
+        new_sc = af_parse_synthetic_commit(new_ver)
+        if old_sc is None or new_sc is None:
+            return False
+        old_base, old_sha, old_key = old_sc
+        new_base, new_sha, new_key = new_sc
+        if new_base > old_base:
+            return True
+        if new_base < old_base:
+            return False
+        if old_sha is not None and new_sha is not None:
+            return True
+        if old_sha is not None and new_sha is None:
+            return True
+        if old_sha is None and new_sha is None:
+            return bool(old_key is not None and new_key is not None and new_key >= old_key)
+        return False
+    if mode in ("semver", "pep440"):
+        cmp_val = af_compare_versions(new_ver, old_ver, mode)
+        return cmp_val is not None and cmp_val >= 0
+    raise ValueError(f"Unsupported AF_VERSION_SCHEME: {scheme}")
+
+def af_pick_highest_github_release(releases, tag_regex="", scheme=""):
+    pattern = None
+    if tag_regex:
+        pattern = re.compile(tag_regex)
+    mode = (scheme or "auto").strip().lower()
+    if mode not in ("", "auto", "semver", "pep440"):
+        mode = "auto"
+    versioned = []
+    fallback = []
+    for idx, item in enumerate(releases):
+        if not isinstance(item, dict):
+            continue
+        if item.get("draft"):
+            continue
+        tag = item.get("tag_name")
+        if not isinstance(tag, str) or not tag.strip():
+            continue
+        if pattern is not None and pattern.search(tag) is None:
+            continue
+        ts = item.get("published_at") or item.get("created_at") or ""
+        if not isinstance(ts, str):
+            ts = ""
+        key = af_parse_version_key(tag, mode)
+        if key is not None:
+            versioned.append((key, ts, -idx, item))
+        elif pattern is not None:
+            fallback.append((ts, -idx, item))
+    if versioned:
+        return max(versioned, key=lambda entry: (entry[0], entry[1], entry[2]))[3]
+    if fallback:
+        return max(fallback, key=lambda entry: (entry[0], entry[1]))[2]
+    return None
+PYHELPER
+}
+
 # Validate and normalize a concrete exact registry target version for npm or pypi.
 # Rejects floating tags, ranges, wildcards, comparators, URLs, and unsafe characters.
 af_normalize_exact_registry_version() {
@@ -257,7 +562,26 @@ write_app_version() {
         print_error "Refusing an empty application version receipt"
         return 1
     fi
-    AF_TX_DIR="${AF_TX_DIR:-}" python3 -I - "$@" <<'PYEOF'
+    local _af_ver_helper=""
+    if [[ -n "${AF_VERSION_SCHEME:-}" && "${AF_ALLOW_DOWNGRADE:-0}" != "1" && "${AF_CHANNEL_SWITCH:-0}" != "1" ]]; then
+        case "${AF_VERSION_SCHEME}" in
+            semver|pep440|synthetic_commit|commit)
+                if declare -F af_version_order_python >/dev/null 2>&1; then
+                    _af_ver_helper="$(af_version_order_python)"
+                else
+                    print_error "AF_VERSION_SCHEME=${AF_VERSION_SCHEME} requires af_version_order_python"
+                    return 1
+                fi
+                ;;
+            debian|date)
+                ;;
+            *)
+                print_error "Unsupported AF_VERSION_SCHEME: ${AF_VERSION_SCHEME}"
+                return 1
+                ;;
+        esac
+    fi
+    AF_TX_DIR="${AF_TX_DIR:-}" _AF_VERSION_ORDER_PY="$_af_ver_helper" python3 -I - "$@" <<'PYEOF'
 import os, pathlib, re, secrets, shutil, stat, subprocess, sys
 def _deb_ge(new_v, old_v):
     if shutil.which('dpkg'):
@@ -337,6 +661,9 @@ try:
         finally:
             os.close(snapshot_directory)
     if os.environ.get('AF_ALLOW_DOWNGRADE') != '1':
+        scheme = os.environ.get('AF_VERSION_SCHEME', '').strip()
+        if scheme and scheme not in ('semver', 'pep440', 'synthetic_commit', 'commit', 'debian', 'date'):
+            raise ValueError(f'Unsupported AF_VERSION_SCHEME: {scheme}')
         previous_directory = directory
         if snapshot is not None and snapshot.exists():
             previous_directory = os.open(snapshot.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -352,14 +679,25 @@ try:
                         raise ValueError('Application version receipt must be a regular file')
                     old_ver = source.read().strip()
                 new_ver = sys.argv[2]
-                old_compare = re.sub(r'^(?:[vV]|release-)+', '', old_ver)
-                new_compare = re.sub(r'^(?:[vV]|release-)+', '', new_ver)
-                old_sha = re.fullmatch(r'[0-9a-fA-F]{7,40}', old_compare)
-                new_sha = re.fullmatch(r'[0-9a-fA-F]{7,40}', new_compare)
-                rejected = bool(old_sha and not old_compare.isdecimal() and not new_sha)
-                if old_compare and old_compare[0].isdigit() and (not old_sha or old_compare.isdecimal()):
-                    rejected = (not new_compare or not new_compare[0].isdigit() or bool(new_sha and not new_compare.isdecimal())
-                                or not _deb_ge(new_compare, old_compare))
+                if os.environ.get('AF_CHANNEL_SWITCH') == '1':
+                    sys.stderr.write(f'[INFO] Channel switch: accepting version transition for {path} from {old_ver} to {new_ver}\n')
+                    rejected = False
+                elif scheme in ('semver', 'pep440', 'synthetic_commit', 'commit'):
+                    helper_code = os.environ.get('_AF_VERSION_ORDER_PY', '')
+                    if not helper_code:
+                        raise ValueError(f'Missing shared version ordering helper for AF_VERSION_SCHEME={scheme}')
+                    helper_ns = {}
+                    exec(helper_code, helper_ns)
+                    rejected = not helper_ns['af_version_allows_transition'](old_ver, new_ver, scheme, _deb_ge)
+                else:
+                    old_compare = re.sub(r'^(?:[vV]|release-)+', '', old_ver)
+                    new_compare = re.sub(r'^(?:[vV]|release-)+', '', new_ver)
+                    old_sha = re.fullmatch(r'[0-9a-fA-F]{7,40}', old_compare)
+                    new_sha = re.fullmatch(r'[0-9a-fA-F]{7,40}', new_compare)
+                    rejected = bool(old_sha and not old_compare.isdecimal() and not new_sha)
+                    if old_compare and old_compare[0].isdigit() and (not old_sha or old_compare.isdecimal()):
+                        rejected = (not new_compare or not new_compare[0].isdigit() or bool(new_sha and not new_compare.isdecimal())
+                                    or not _deb_ge(new_compare, old_compare))
                 if rejected:
                     raise ValueError(f'Refusing to downgrade {path} from {old_ver} to {new_ver}')
         finally:
@@ -382,6 +720,67 @@ finally:
         pass
     os.close(directory)
 PYEOF
+}
+
+# Resolve a remote Git branch head to a validated lowercase 40-hex commit SHA.
+git_branch_head_commit() {
+    local repo_url="${1:-}" branch="${2:-}" output="" sha="" ref="" extra="" line_count=0 msg=""
+    if [[ $# -ne 2 || -z "$repo_url" || "$repo_url" == -* || "$repo_url" =~ [[:space:][:cntrl:]] ]]; then
+        msg="Invalid Git repository URL for git_branch_head_commit: ${repo_url}"
+    else
+        case "${repo_url,,}" in
+            http://*|git://*|ftp://*|ssh://*)
+                msg="Unsupported insecure Git repository URL scheme: ${repo_url}"
+                ;;
+        esac
+    fi
+    if [[ -z "$msg" ]]; then
+        if [[ -z "$branch" || "$branch" == -* || "$branch" == /* || "$branch" == */ || "$branch" == *..* || "$branch" == *'@{'* || "$branch" == *//* || ! "$branch" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            msg="Invalid Git branch name for git_branch_head_commit: ${branch}"
+        fi
+    fi
+    if [[ -n "$msg" ]]; then
+        if declare -F print_error >/dev/null 2>&1; then
+            print_error "$msg"
+        elif declare -F log_error >/dev/null 2>&1; then
+            log_error "$msg"
+        else
+            printf 'ERROR: %s\n' "$msg" >&2
+        fi
+        return 1
+    fi
+    if ! output="$(git ls-remote --exit-code -- "$repo_url" "refs/heads/${branch}")"; then
+        msg="Failed to resolve Git branch '${branch}' from ${repo_url}"
+        if declare -F print_error >/dev/null 2>&1; then
+            print_error "$msg"
+        elif declare -F log_error >/dev/null 2>&1; then
+            log_error "$msg"
+        else
+            printf 'ERROR: %s\n' "$msg" >&2
+        fi
+        return 1
+    fi
+    local line="" matched_line=""
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        line_count=$((line_count + 1))
+        matched_line="$line"
+    done <<< "$output"
+    if [[ "$line_count" -eq 1 ]]; then
+        read -r sha ref extra <<< "$matched_line"
+    fi
+    if [[ "$line_count" -ne 1 || ! "$sha" =~ ^[0-9a-fA-F]{40}$ || "$ref" != "refs/heads/${branch}" || -n "$extra" ]]; then
+        msg="Unexpected git ls-remote output for branch '${branch}' from ${repo_url}"
+        if declare -F print_error >/dev/null 2>&1; then
+            print_error "$msg"
+        elif declare -F log_error >/dev/null 2>&1; then
+            log_error "$msg"
+        else
+            printf 'ERROR: %s\n' "$msg" >&2
+        fi
+        return 1
+    fi
+    printf '%s\n' "${sha,,}"
 }
 
 git_checkout_version() {
@@ -988,7 +1387,7 @@ PYEOF
         if [[ -e "$receipt" || -L "$receipt" ]]; then
             write_app_version "$receipt" "$target" --check || return 1
         fi
-        if [[ "${AF_ALLOW_DOWNGRADE:-0}" != "1" ]]; then
+        if [[ "${AF_ALLOW_DOWNGRADE:-0}" != "1" && "${AF_CHANNEL_SWITCH:-0}" != "1" ]]; then
             local -a downgrade_check_pkgs=("$AF_APT_PRIMARY_PACKAGE")
             if [[ "$lockstep" == true ]]; then
                 downgrade_check_pkgs=("$@")
@@ -1134,7 +1533,8 @@ apt-get() {
                     fi
                 done
             fi
-            if [[ "$primary_selected" == true && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ]]; then
+            if [[ ( "$primary_selected" == true && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ) \
+                || ( "${AF_CHANNEL_SWITCH:-0}" == "1" && ( "$selected" == true || "$primary_selected" == true || "$local_deb" == true ) ) ]]; then
                 local has_allow_downgrades=false
                 for argument in "${rewritten[@]}"; do
                     [[ "$argument" != "--allow-downgrades" ]] || has_allow_downgrades=true
