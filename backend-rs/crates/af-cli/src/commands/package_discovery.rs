@@ -1037,14 +1037,6 @@ fn cli_is_sha256_digest(value: &str) -> bool {
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn cli_valid_servarr_branch(branch: &str) -> bool {
-    !branch.is_empty()
-        && branch.len() <= 64
-        && branch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 fn cli_github_nightly_release_has_verified_host_arch_asset(
     repo: &str,
     rel: &serde_json::Value,
@@ -1075,11 +1067,11 @@ fn cli_github_nightly_release_has_verified_host_arch_asset(
     match repo_lower.as_str() {
         "home-assistant/core" | "thelounge/thelounge" => true,
         "sonarr/sonarr" | "radarr/radarr" | "lidarr/lidarr" | "prowlarr/prowlarr" => {
-            let title = match repo_lower.as_str() {
-                "sonarr/sonarr" => "Sonarr",
-                "radarr/radarr" => "Radarr",
-                "lidarr/lidarr" => "Lidarr",
-                _ => "Prowlarr",
+            let (title, stable_branch) = match repo_lower.as_str() {
+                "sonarr/sonarr" => ("Sonarr", "main"),
+                "radarr/radarr" => ("Radarr", "master"),
+                "lidarr/lidarr" => ("Lidarr", "master"),
+                _ => ("Prowlarr", "master"),
             };
             let servarr_arch = match host_arch {
                 "x86_64" | "amd64" => "x64",
@@ -1087,17 +1079,23 @@ fn cli_github_nightly_release_has_verified_host_arch_asset(
                 "arm" | "armhf" | "armv7" | "armv7l" => "arm",
                 _ => return false,
             };
+            let is_prerelease = rel
+                .get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let prefix = format!("{title}.");
             let suffixes = [
                 format!(".{version}.linux-core-{servarr_arch}.tar.gz"),
                 format!(".{version}.linux-{servarr_arch}.tar.gz"),
             ];
+            let branch_allowed =
+                |branch: &str| branch == "develop" || (branch == stable_branch && !is_prerelease);
             assets.iter().any(|asset| {
                 has_sha(asset)
                     && asset_name(asset).strip_prefix(&prefix).is_some_and(|rest| {
                         suffixes
                             .iter()
-                            .any(|suf| rest.strip_suffix(suf).is_some_and(cli_valid_servarr_branch))
+                            .any(|suf| rest.strip_suffix(suf).is_some_and(branch_allowed))
                     })
             })
         }
@@ -1674,37 +1672,43 @@ fn parse_cli_os_release(path: &Path) -> Result<(String, String), String> {
     Ok((distro, codename))
 }
 
-fn decompress_cli_with_tool(tool: &str, bytes: &[u8], max_bytes: usize) -> Result<String, String> {
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+fn decompress_cli_apt_index(
+    suffix: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read;
 
-    let mut child = Command::new(tool)
-        .arg("-dc")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn {tool} -dc: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(bytes)
-            .map_err(|e| format!("failed writing to {tool} stdin: {e}"))?;
-    }
     let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        stdout
-            .take(max_bytes as u64 + 1)
-            .read_to_end(&mut out)
-            .map_err(|e| format!("failed reading {tool} stdout: {e}"))?;
+    match suffix {
+        ".gz" => {
+            let decoder = flate2::read::GzDecoder::new(bytes);
+            decoder
+                .take(max_bytes.saturating_add(1) as u64)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("gzip decompression failed: {e}"))?;
+        }
+        ".xz" => {
+            let decoder = xz2::read::XzDecoder::new(bytes);
+            decoder
+                .take(max_bytes.saturating_add(1) as u64)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("xz decompression failed: {e}"))?;
+        }
+        "" => {
+            if bytes.len() > max_bytes {
+                return Err(format!("decompressed APT index exceeded {max_bytes} bytes"));
+            }
+            out.extend_from_slice(bytes);
+        }
+        other => {
+            return Err(format!(
+                "unsupported APT index compression suffix {other:?}"
+            ));
+        }
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting on {tool}: {e}"))?;
     if out.len() > max_bytes {
         return Err(format!("decompressed APT index exceeded {max_bytes} bytes"));
-    }
-    if !status.success() {
-        return Err(format!("{tool} -dc failed with status {status}"));
     }
     String::from_utf8(out).map_err(|e| format!("invalid UTF-8 in decompressed APT index: {e}"))
 }
@@ -1863,12 +1867,7 @@ fn discover_cli_apt_remote_with_os_release(
             CLI_APT_INDEX_MAX_HTTP_BYTES,
         ) {
             Ok(bytes) => {
-                let decoded = match suffix {
-                    ".gz" => decompress_cli_with_tool("gzip", &bytes, MAX_DECOMPRESSED_BYTES),
-                    ".xz" => decompress_cli_with_tool("xz", &bytes, MAX_DECOMPRESSED_BYTES),
-                    _ => String::from_utf8(bytes)
-                        .map_err(|e| format!("invalid UTF-8 in APT Packages index: {e}")),
-                };
+                let decoded = decompress_cli_apt_index(suffix, &bytes, MAX_DECOMPRESSED_BYTES);
                 match decoded {
                     Ok(text) => {
                         index_text = Some(text);
@@ -3215,5 +3214,247 @@ mod tests {
             "2026121421+deb12"
         );
         assert!(parse_cli_deb822_max_version(crlf_index, "jellyfin", "armhf").is_err());
+    }
+
+    #[test]
+    fn cli_servarr_nightly_accepts_only_develop_or_non_prerelease_stable_branch() {
+        let valid_sha = format!("sha256:{}", "a".repeat(64));
+        let make_rel = |version: &str, prerelease: bool, asset_name: &str| {
+            serde_json::json!({
+                "tag_name": format!("v{version}"),
+                "prerelease": prerelease,
+                "draft": false,
+                "assets": [{
+                    "name": asset_name,
+                    "digest": valid_sha
+                }]
+            })
+        };
+
+        for (repo, title, stable_branch, wrong_stable_branch) in [
+            ("Sonarr/Sonarr", "Sonarr", "main", "master"),
+            ("Radarr/Radarr", "Radarr", "master", "main"),
+            ("Lidarr/Lidarr", "Lidarr", "master", "main"),
+            ("Prowlarr/Prowlarr", "Prowlarr", "master", "main"),
+        ] {
+            let ver = "4.0.15.3000";
+            let tag = format!("v{ver}");
+            let asset = |branch: &str| format!("{title}.{branch}.{ver}.linux-x64.tar.gz");
+
+            // Prerelease with only `plugins` or `nightly` asset -> rejected
+            assert!(
+                !cli_github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_rel(ver, true, &asset("plugins")),
+                    &tag,
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must reject plugins prerelease"
+            );
+            assert!(
+                !cli_github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_rel(ver, true, &asset("nightly")),
+                    &tag,
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must reject nightly-branch prerelease"
+            );
+
+            // `develop` prerelease -> accepted
+            assert!(
+                cli_github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_rel(ver, true, &asset("develop")),
+                    &tag,
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must accept develop prerelease"
+            );
+
+            // Stable-branch asset on a non-prerelease -> accepted
+            assert!(
+                cli_github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_rel(ver, false, &asset(stable_branch)),
+                    &tag,
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must accept {stable_branch} on non-prerelease"
+            );
+
+            // Stable-branch asset on a prerelease -> rejected
+            assert!(
+                !cli_github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_rel(ver, true, &asset(stable_branch)),
+                    &tag,
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must reject {stable_branch} on prerelease"
+            );
+
+            // Wrong app's stable branch on a non-prerelease -> rejected
+            assert!(
+                !cli_github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_rel(ver, false, &asset(wrong_stable_branch)),
+                    &tag,
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must reject wrong stable branch {wrong_stable_branch}"
+            );
+        }
+
+        // End-to-end CLI nightly discovery ignores higher plugins/nightly/prerelease-master
+        // releases and picks the eligible develop build.
+        let sha_srv = valid_sha.clone();
+        let (base, srv) = spawn_cli_http_mock(2, move |path| {
+            if path.starts_with("/repos/Radarr/Radarr/releases/latest") {
+                return (
+                    200,
+                    serde_json::json!({"tag_name": "v5.18.4.9674"}).to_string(),
+                );
+            }
+            (
+                200,
+                serde_json::json!([
+                    {
+                        "tag_name": "v5.20.0.9902",
+                        "prerelease": true,
+                        "draft": false,
+                        "assets": [{
+                            "name": "Radarr.plugins.5.20.0.9902.linux-core-x64.tar.gz",
+                            "digest": sha_srv
+                        }]
+                    },
+                    {
+                        "tag_name": "v5.20.0.9901",
+                        "prerelease": true,
+                        "draft": false,
+                        "assets": [{
+                            "name": "Radarr.nightly.5.20.0.9901.linux-core-x64.tar.gz",
+                            "digest": sha_srv
+                        }]
+                    },
+                    {
+                        "tag_name": "v5.20.0.9900",
+                        "prerelease": true,
+                        "draft": false,
+                        "assets": [{
+                            "name": "Radarr.master.5.20.0.9900.linux-core-x64.tar.gz",
+                            "digest": sha_srv
+                        }]
+                    },
+                    {
+                        "tag_name": "v5.19.1.9800",
+                        "prerelease": true,
+                        "draft": false,
+                        "assets": [{
+                            "name": "Radarr.develop.5.19.1.9800.linux-core-x64.tar.gz",
+                            "digest": sha_srv
+                        }]
+                    },
+                    {
+                        "tag_name": "v5.18.4.9674",
+                        "prerelease": false,
+                        "draft": false,
+                        "assets": [{
+                            "name": "Radarr.master.5.18.4.9674.linux-core-x64.tar.gz",
+                            "digest": sha_srv
+                        }]
+                    }
+                ])
+                .to_string(),
+            )
+        });
+
+        let nightly_ver = discover_cli_github_release_for_spec_for_arch(
+            &base,
+            "Radarr/Radarr",
+            "nightly",
+            "",
+            "",
+            "semver",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(nightly_ver, "5.19.1.9800");
+
+        let stable_ver = discover_cli_github_release_for_spec_for_arch(
+            &base,
+            "Radarr/Radarr",
+            "stable",
+            "",
+            "",
+            "semver",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(stable_ver, "5.18.4.9674");
+
+        drop(srv);
+    }
+
+    #[test]
+    fn cli_apt_in_process_decompression_handles_large_gzip_and_xz_and_enforces_limit() {
+        // Build a >1 MiB decompressed deb822 payload (far larger than the 64 KiB pipe buffer).
+        let stanza = "Package: grafana\nArchitecture: amd64\nVersion: 13.4.0\nDescription: AetherFlow test stanza padding line for large index\n\n";
+        let repeat_count = (1_200_000 / stanza.len()) + 1;
+        let payload = stanza.repeat(repeat_count);
+        assert!(payload.len() > 1024 * 1024);
+
+        let mut gz_encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz_encoder.write_all(payload.as_bytes()).unwrap();
+        let gz_bytes = gz_encoder.finish().unwrap();
+
+        let mut xz_encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+        xz_encoder.write_all(payload.as_bytes()).unwrap();
+        let xz_bytes = xz_encoder.finish().unwrap();
+
+        let gz_decoded = decompress_cli_apt_index(".gz", &gz_bytes, payload.len())
+            .expect("gzip >1 MiB must decode");
+        assert_eq!(gz_decoded, payload);
+
+        let xz_decoded = decompress_cli_apt_index(".xz", &xz_bytes, payload.len())
+            .expect("xz >1 MiB must decode");
+        assert_eq!(xz_decoded, payload);
+
+        // Enforce byte limit strictly (payload.len() - 1 must fail)
+        let gz_err = decompress_cli_apt_index(".gz", &gz_bytes, payload.len() - 1).unwrap_err();
+        assert!(
+            gz_err.contains("exceeded"),
+            "expected gzip limit error, got: {gz_err}"
+        );
+
+        let xz_err = decompress_cli_apt_index(".xz", &xz_bytes, payload.len() - 1).unwrap_err();
+        assert!(
+            xz_err.contains("exceeded"),
+            "expected xz limit error, got: {xz_err}"
+        );
+
+        // Smaller cap (e.g. 64 KiB) also stops cleanly without decoding the full stream
+        assert!(decompress_cli_apt_index(".gz", &gz_bytes, 64 * 1024)
+            .unwrap_err()
+            .contains("exceeded"));
+        assert!(decompress_cli_apt_index(".xz", &xz_bytes, 64 * 1024)
+            .unwrap_err()
+            .contains("exceeded"));
+
+        // Corrupt compressed bytes fail cleanly
+        assert!(decompress_cli_apt_index(".gz", b"not-valid-gzip", 1024).is_err());
+        assert!(decompress_cli_apt_index(".xz", b"not-valid-xz", 1024).is_err());
     }
 }

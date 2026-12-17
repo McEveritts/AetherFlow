@@ -1295,11 +1295,11 @@ fn github_nightly_release_has_verified_host_arch_asset(
         // Installed from PyPI / npm; GitHub Releases carry zero binary assets.
         "home-assistant/core" | "thelounge/thelounge" => true,
         "sonarr/sonarr" | "radarr/radarr" | "lidarr/lidarr" | "prowlarr/prowlarr" => {
-            let title = match repo_lower.as_str() {
-                "sonarr/sonarr" => "Sonarr",
-                "radarr/radarr" => "Radarr",
-                "lidarr/lidarr" => "Lidarr",
-                _ => "Prowlarr",
+            let (title, stable_branch) = match repo_lower.as_str() {
+                "sonarr/sonarr" => ("Sonarr", "main"),
+                "radarr/radarr" => ("Radarr", "master"),
+                "lidarr/lidarr" => ("Lidarr", "master"),
+                _ => ("Prowlarr", "master"),
             };
             let servarr_arch = match host_arch {
                 "x86_64" | "amd64" => "x64",
@@ -1312,13 +1312,14 @@ fn github_nightly_release_has_verified_host_arch_asset(
                 format!(".{version}.linux-core-{servarr_arch}.tar.gz"),
                 format!(".{version}.linux-{servarr_arch}.tar.gz"),
             ];
+            let branch_allowed =
+                |branch: &str| branch == "develop" || (branch == stable_branch && !rel.prerelease);
             rel.assets.iter().any(|asset| {
                 has_sha(asset)
                     && asset.name.trim().strip_prefix(&prefix).is_some_and(|rest| {
-                        suffixes.iter().any(|suf| {
-                            rest.strip_suffix(suf)
-                                .is_some_and(super::servarr::valid_branch)
-                        })
+                        suffixes
+                            .iter()
+                            .any(|suf| rest.strip_suffix(suf).is_some_and(branch_allowed))
                     })
             })
         }
@@ -4418,6 +4419,198 @@ mod channel_discovery_fixture_tests {
         let _ = fs::remove_file(&os_ok);
         let _ = fs::remove_file(&os_bullseye);
         let _ = fs::remove_file(&os_focal);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn servarr_nightly_accepts_only_develop_or_non_prerelease_stable_branch() {
+        let valid_sha = format!("sha256:{}", "a".repeat(64));
+        let make_release =
+            |version: &str, prerelease: bool, asset_name: &str| GitHubReleaseResponse {
+                tag_name: format!("v{version}"),
+                html_url: String::new(),
+                prerelease,
+                draft: false,
+                created_at: String::new(),
+                published_at: String::new(),
+                assets: vec![GitHubReleaseAsset {
+                    name: asset_name.to_string(),
+                    browser_download_url: String::new(),
+                    digest: Some(valid_sha.clone()),
+                }],
+            };
+
+        for (repo, title, stable_branch, wrong_stable_branch) in [
+            ("Sonarr/Sonarr", "Sonarr", "main", "master"),
+            ("Radarr/Radarr", "Radarr", "master", "main"),
+            ("Lidarr/Lidarr", "Lidarr", "master", "main"),
+            ("Prowlarr/Prowlarr", "Prowlarr", "master", "main"),
+        ] {
+            let ver = "4.0.15.3000";
+            let asset = |branch: &str| format!("{title}.{branch}.{ver}.linux-x64.tar.gz");
+
+            // Prerelease with only `plugins` or `nightly` asset -> rejected
+            assert!(
+                !github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_release(ver, true, &asset("plugins")),
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must reject plugins prerelease"
+            );
+            assert!(
+                !github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_release(ver, true, &asset("nightly")),
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must reject nightly-branch prerelease"
+            );
+
+            // `develop` prerelease -> accepted
+            assert!(
+                github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_release(ver, true, &asset("develop")),
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must accept develop prerelease"
+            );
+
+            // Stable-branch asset on a non-prerelease -> accepted
+            assert!(
+                github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_release(ver, false, &asset(stable_branch)),
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must accept {stable_branch} on non-prerelease"
+            );
+
+            // Stable-branch asset on a prerelease -> rejected
+            assert!(
+                !github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_release(ver, true, &asset(stable_branch)),
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must reject {stable_branch} on prerelease"
+            );
+
+            // Wrong app's stable branch on a non-prerelease -> rejected
+            assert!(
+                !github_nightly_release_has_verified_host_arch_asset(
+                    repo,
+                    &make_release(ver, false, &asset(wrong_stable_branch)),
+                    ver,
+                    None,
+                    "x86_64",
+                ),
+                "{repo} must reject wrong stable branch {wrong_stable_branch}"
+            );
+        }
+
+        // End-to-end nightly discovery skips higher `plugins`/`nightly` and prerelease-`main`
+        // releases and picks the highest valid `develop` or non-prerelease `main` release.
+        let sha_for_srv = valid_sha.clone();
+        let router = Router::new().route(
+            "/repos/Sonarr/Sonarr/releases",
+            get(move || {
+                let s = sha_for_srv.clone();
+                async move {
+                    serde_json::json!([
+                        {
+                            "tag_name": "v4.0.18.3010",
+                            "prerelease": true,
+                            "draft": false,
+                            "assets": [{
+                                "name": "Sonarr.plugins.4.0.18.3010.linux-x64.tar.gz",
+                                "digest": s
+                            }]
+                        },
+                        {
+                            "tag_name": "v4.0.17.3009",
+                            "prerelease": true,
+                            "draft": false,
+                            "assets": [{
+                                "name": "Sonarr.nightly.4.0.17.3009.linux-x64.tar.gz",
+                                "digest": s
+                            }]
+                        },
+                        {
+                            "tag_name": "v4.0.16.3008",
+                            "prerelease": true,
+                            "draft": false,
+                            "assets": [{
+                                "name": "Sonarr.main.4.0.16.3008.linux-x64.tar.gz",
+                                "digest": s
+                            }]
+                        },
+                        {
+                            "tag_name": "v4.0.15.3005",
+                            "prerelease": true,
+                            "draft": false,
+                            "assets": [{
+                                "name": "Sonarr.develop.4.0.15.3005.linux-x64.tar.gz",
+                                "digest": s
+                            }]
+                        },
+                        {
+                            "tag_name": "v4.0.14.2900",
+                            "prerelease": false,
+                            "draft": false,
+                            "assets": [{
+                                "name": "Sonarr.main.4.0.14.2900.linux-x64.tar.gz",
+                                "digest": s
+                            }]
+                        }
+                    ])
+                    .to_string()
+                }
+            }),
+        );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (nightly_ver, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            "Sonarr/Sonarr",
+            "nightly",
+            "",
+            "",
+            "semver",
+            "x86_64",
+        )
+        .await
+        .unwrap();
+        assert_eq!(nightly_ver, "4.0.15.3005");
+
+        // Stable channel discovery still resolves the non-prerelease release unchanged
+        let (stable_ver, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            "Sonarr/Sonarr",
+            "stable",
+            "",
+            "",
+            "semver",
+            "x86_64",
+        )
+        .await
+        .unwrap();
+        assert_eq!(stable_ver, "4.0.14.2900");
+
         server.abort();
     }
 }

@@ -669,6 +669,62 @@ pub(in crate::workers) fn parse_semver(raw: &str) -> Option<SemverVersion> {
     })
 }
 
+fn next_natural_chunk(s: &str) -> Option<(bool, &str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let is_digit = bytes[0].is_ascii_digit();
+    let end = bytes
+        .iter()
+        .position(|b| b.is_ascii_digit() != is_digit)
+        .unwrap_or(bytes.len());
+    Some((is_digit, &s[..end], &s[end..]))
+}
+
+fn compare_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Natural chunk comparison for alphanumeric SemVer prerelease identifiers,
+/// matching bash `_af_natural_chunks` (`packages/lib/versions_apt.sh`).
+fn compare_natural_alpha_identifiers(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut rem_a = a;
+    let mut rem_b = b;
+    loop {
+        match (next_natural_chunk(rem_a), next_natural_chunk(rem_b)) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some((is_dig_a, chunk_a, tail_a)), Some((is_dig_b, chunk_b, tail_b))) => {
+                let ord = match (is_dig_a, is_dig_b) {
+                    (true, true) => {
+                        let ca = chunk_a.trim_start_matches('0');
+                        let cb = chunk_b.trim_start_matches('0');
+                        let ca = if ca.is_empty() { "0" } else { ca };
+                        let cb = if cb.is_empty() { "0" } else { cb };
+                        ca.len().cmp(&cb.len()).then_with(|| ca.cmp(cb))
+                    }
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => compare_ascii_case_insensitive(chunk_a, chunk_b),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                rem_a = tail_a;
+                rem_b = tail_b;
+            }
+        }
+    }
+}
+
 pub(in crate::workers) fn compare_semver_versions(a: &str, b: &str) -> std::cmp::Ordering {
     if let (Some(pa), Some(pb)) = (parse_pep440(a), parse_pep440(b)) {
         if pa.has_suffix() || pb.has_suffix() {
@@ -712,7 +768,7 @@ pub(in crate::workers) fn compare_semver_versions(a: &str, b: &str) -> std::cmp:
                         std::cmp::Ordering::Greater
                     }
                     (PrereleaseIdentifier::Alpha(sa), PrereleaseIdentifier::Alpha(sb)) => {
-                        sa.cmp(sb)
+                        compare_natural_alpha_identifiers(sa, sb)
                     }
                 };
                 if ord != std::cmp::Ordering::Equal {
@@ -1091,5 +1147,75 @@ mod channel_versioning_tests {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "gitea_nightly"
         ));
+    }
+
+    #[test]
+    fn semver_natural_alphanumeric_prerelease_ordering_matches_bash() {
+        use std::cmp::Ordering;
+
+        // paperless-ngx style beta.rcN progression (rc10 > rc9 > rc2 > rc1)
+        let rc_chain = [
+            "2.16.0-beta.rc1",
+            "2.16.0-beta.rc2",
+            "2.16.0-beta.rc9",
+            "2.16.0-beta.rc10",
+            "2.16.0",
+        ];
+        for pair in rc_chain.windows(2) {
+            let (older, newer) = (pair[0], pair[1]);
+            assert_eq!(
+                compare_semver_versions(older, newer),
+                Ordering::Less,
+                "expected {older} < {newer}"
+            );
+            assert_eq!(
+                compare_semver_versions(newer, older),
+                Ordering::Greater,
+                "expected {newer} > {older}"
+            );
+            assert!(
+                is_remote_version_newer(older, newer),
+                "expected {newer} newer than {older}"
+            );
+            assert!(
+                !is_remote_version_newer(newer, older),
+                "expected {older} NOT newer than {newer}"
+            );
+        }
+
+        // Standard SemVer prerelease progression and pure-numeric ordering
+        for (older, newer) in [
+            ("1.0.0-alpha", "1.0.0-beta"),
+            ("1.0.0-beta", "1.0.0-rc.1"),
+            ("1.0.0-rc.1", "1.0.0"),
+            ("1.0.0-beta.2", "1.0.0-beta.11"),
+            ("1.0.0-1", "1.0.0-1a"),
+            ("1.0.0-99", "1.0.0-alpha"),
+            ("1.0.0-1a", "1.0.0-a1"),
+            ("1.0.0-rc", "1.0.0-rc1"),
+            ("1.0.0-rc1", "1.0.0-rc1a"),
+            ("1.0.0-rc2", "1.0.0-RC10"),
+        ] {
+            assert_eq!(
+                compare_semver_versions(older, newer),
+                Ordering::Less,
+                "expected {older} < {newer}"
+            );
+            assert_eq!(
+                compare_semver_versions(newer, older),
+                Ordering::Greater,
+                "expected {newer} > {older}"
+            );
+        }
+
+        // Leading zeros and ASCII case in natural chunks match _af_natural_chunks
+        assert_eq!(
+            compare_semver_versions("2.16.0-beta.rc02", "2.16.0-beta.rc2"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_semver_versions("2.16.0-beta.RC2", "2.16.0-beta.rc2"),
+            Ordering::Equal
+        );
     }
 }
