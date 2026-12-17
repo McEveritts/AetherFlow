@@ -345,6 +345,67 @@ pub fn get_package_update_map() -> HashMap<String, PackageUpdateRecord> {
     result
 }
 
+fn should_track_package_with_discovery(pkg: &Package, discovery_pkg: &Package) -> bool {
+    if should_track_package(pkg) || should_track_package(discovery_pkg) {
+        return true;
+    }
+    matches!(
+        discovery_pkg.update_source.as_str(),
+        "apt_remote" | "grafana" | "npm" | "oci" | "gitea_nightly" | "kasmvnc_preview"
+    )
+}
+
+/// Invalidates a package's cached and persisted `app_updates` entry after an
+/// update-channel change (emptying `source_key` and `latest_version`), and
+/// bumps `package_lifecycle_epoch` so any in-flight probe from the previous
+/// channel cannot write stale results back.
+pub fn invalidate_package_update_for_channel_change(pkg_name: &str) {
+    let clean = pkg_name.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let db_path = af_db::get_db_path();
+    let mut bumped_epoch = None;
+    if let Ok(conn) = af_db::get_conn() {
+        ensure_app_updates_columns_with_connection(&conn);
+        if conn.execute_batch("BEGIN IMMEDIATE").is_ok() {
+            let _ = conn.execute(
+                "UPDATE app_updates
+                 SET source_key = '',
+                     latest_version = '',
+                     update_available = 0,
+                     update_url = '',
+                     last_error = ''
+                 WHERE LOWER(package_name) = LOWER(?1)",
+                params![clean],
+            );
+            let next_epoch = read_package_lifecycle_epoch_on_conn(&conn)
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+                .saturating_add(1)
+                .to_string();
+            let _ = conn.execute(
+                "INSERT INTO system_config (key, value, updated_at)
+                 VALUES ('package_lifecycle_epoch', ?1, CURRENT_TIMESTAMP)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+                params![next_epoch],
+            );
+            if conn.execute_batch("COMMIT").is_ok() {
+                bumped_epoch = Some(next_epoch);
+            } else {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        }
+    }
+    if let Ok(mut cache) = PACKAGE_UPDATE_CACHE.lock() {
+        if let Some(ref epoch) = bumped_epoch {
+            let _ = sync_package_update_cache_generation(&mut cache, &db_path, epoch);
+        }
+        cache.retain(|k, _| !k.eq_ignore_ascii_case(clean));
+    }
+}
+
 /// Refreshes the update status of a single package by ID (`pkg_id`), updating both
 /// [`PACKAGE_UPDATE_CACHE`] and the `app_updates` table in SQLite.
 pub async fn refresh_package_update_by_id(pkg_id: &str) -> Option<PackageUpdateRecord> {
@@ -355,7 +416,8 @@ pub async fn refresh_package_update_by_id(pkg_id: &str) -> Option<PackageUpdateR
 
     let pkgs = crate::get_packages().ok()?;
     let pkg = pkgs.into_iter().find(|p| p.name == trimmed)?;
-    if !package_is_installed(&pkg) || !should_track_package(&pkg) {
+    let discovery_pkg = af_models::package_for_discovery(&pkg);
+    if !package_is_installed(&pkg) || !should_track_package_with_discovery(&pkg, &discovery_pkg) {
         return None;
     }
 
@@ -404,7 +466,8 @@ pub async fn refresh_all_package_updates() -> anyhow::Result<Vec<PackageUpdateRe
 
     for pkg in pkgs {
         let is_installed = package_is_installed(&pkg);
-        if !is_installed || !should_track_package(&pkg) {
+        let discovery_pkg = af_models::package_for_discovery(&pkg);
+        if !is_installed || !should_track_package_with_discovery(&pkg, &discovery_pkg) {
             continue;
         }
 
@@ -738,6 +801,20 @@ pub(in crate::workers) fn persist_and_cache_package_update_for_epoch(
     probe_db_path: &str,
     probe_epoch: &str,
 ) -> bool {
+    persist_and_cache_package_update_with_floor_for_epoch(
+        record,
+        &FloorChange::Keep,
+        probe_db_path,
+        probe_epoch,
+    )
+}
+
+pub(in crate::workers) fn persist_and_cache_package_update_with_floor_for_epoch(
+    record: &PackageUpdateRecord,
+    floor_change: &FloorChange,
+    probe_db_path: &str,
+    probe_epoch: &str,
+) -> bool {
     if af_db::get_db_path() != probe_db_path {
         return false;
     }
@@ -748,6 +825,7 @@ pub(in crate::workers) fn persist_and_cache_package_update_for_epoch(
             return false;
         };
         ensure_app_updates_columns_with_connection(&conn);
+        let _ = af_db::ensure_package_update_channels_schema(&conn);
 
         if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
             return false;
@@ -781,6 +859,29 @@ pub(in crate::workers) fn persist_and_cache_package_update_for_epoch(
             .ok();
 
         if upsert_sanitized_package_update_on_conn(&conn, &safe_record).is_err() {
+            let _ = conn.execute_batch("ROLLBACK");
+            return false;
+        }
+
+        let floor_res = match floor_change {
+            FloorChange::Keep => Ok(()),
+            FloorChange::Set(floor) => {
+                let safe_floor = af_release::lifecycle::sanitize_persisted_lifecycle_text(floor);
+                if safe_floor.trim().is_empty() {
+                    Ok(())
+                } else {
+                    af_db::set_package_stable_floor_with_conn(
+                        &conn,
+                        &safe_record.package_id,
+                        Some(&safe_floor),
+                    )
+                }
+            }
+            FloorChange::Clear => {
+                af_db::set_package_stable_floor_with_conn(&conn, &safe_record.package_id, None)
+            }
+        };
+        if floor_res.is_err() {
             let _ = conn.execute_batch("ROLLBACK");
             return false;
         }
