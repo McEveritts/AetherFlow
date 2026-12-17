@@ -25,9 +25,8 @@ static SAFE_STABLE_VERSION_RE: Lazy<Regex> = Lazy::new(|| {
     )
     .unwrap()
 });
-static BAZARR_VERSION_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)").unwrap()
-});
+static BAZARR_VERSION_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)").unwrap());
 static NEXTCLOUD_VERSION_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"OC_VersionString\s*=\s*'([^']+)'").unwrap());
 static NEXTCLOUD_PRERELEASE_SPACE_RE: Lazy<Regex> = Lazy::new(|| {
@@ -568,8 +567,9 @@ pub fn read_kasmvnc_provenance_nofollow(
 }
 
 /// Enriches a KasmVNC portable nightly dpkg version (`1.5.3-1+portable`) using
-/// `/usr/share/doc/kasmvncserver/provenance.json`, producing `1.5.3-<sha40>`.
-/// Stable dpkg versions (e.g. `1.5.2-1`) are returned unchanged.
+/// `/usr/share/doc/kasmvncserver/provenance.json`, or falls back to
+/// `/var/lib/kasmvnc/.af-version` when `provenance.json` is absent, producing
+/// `1.5.3-<sha40>`. Stable dpkg versions (e.g. `1.5.2-1`) are returned unchanged.
 pub fn enrich_kasmvnc_portable_version(
     dpkg_version: &str,
     rebase_path: &dyn Fn(&str) -> PathBuf,
@@ -582,19 +582,34 @@ pub fn enrich_kasmvnc_portable_version(
         .split_once('-')
         .map(|(base, _)| base)
         .unwrap_or(trimmed);
-    let Some((prov_version, prov_revision)) = read_kasmvnc_provenance_nofollow(rebase_path)? else {
+    if let Some((prov_version, prov_revision)) = read_kasmvnc_provenance_nofollow(rebase_path)? {
+        if prov_version != dpkg_base {
+            return Err(format!(
+                "KasmVNC provenance version '{}' disagrees with dpkg version '{}'",
+                prov_version, trimmed
+            ));
+        }
+        return Ok(format!("{prov_version}-{prov_revision}"));
+    }
+    let receipt_path = rebase_path("/var/lib/kasmvnc/.af-version");
+    if let Some(receipt_raw) = read_text_nofollow(&receipt_path, 64 * 1024)? {
+        let receipt = normalize_stripped_v(receipt_raw);
+        if let Some((rec_base, rec_sha)) = receipt.split_once('-') {
+            if rec_base == dpkg_base {
+                if let Some(valid_sha) = validate_sha40(rec_sha) {
+                    return Ok(format!("{rec_base}-{valid_sha}"));
+                }
+            }
+        }
         return Err(format!(
-            "KasmVNC portable build '{}' is missing /usr/share/doc/kasmvncserver/provenance.json",
-            trimmed
-        ));
-    };
-    if prov_version != dpkg_base {
-        return Err(format!(
-            "KasmVNC provenance version '{}' disagrees with dpkg version '{}'",
-            prov_version, trimmed
+            "KasmVNC portable build '{}' receipt '{}' does not match expected '<base>-<sha40>'",
+            trimmed, receipt
         ));
     }
-    Ok(format!("{prov_version}-{prov_revision}"))
+    Err(format!(
+        "KasmVNC portable build '{}' is missing /usr/share/doc/kasmvncserver/provenance.json and /var/lib/kasmvnc/.af-version",
+        trimmed
+    ))
 }
 
 fn scan_utf16le_and_ascii_versions(bytes: &[u8]) -> (Option<String>, Vec<String>) {
@@ -797,6 +812,27 @@ pub fn extract_static_package_version(
     }
 
     let joined = version_command.join(" ");
+
+    // Nightly pyLoad tracks a git branch (`version_scheme = "commit"`) whose
+    // `.af-version` holds a 40-hex commit SHA while `importlib.metadata` still
+    // reports the static `0.5.0b3` wheel version. Only intercept when the
+    // receipt is a 40-hex SHA so stable PyPI pyLoad continues running python.
+    if package_name.eq_ignore_ascii_case("pyload")
+        && (joined.contains("/opt/pyload") || joined.contains("pyload-ng"))
+    {
+        let receipt = rebase_path("/opt/pyload/.af-version");
+        if let Ok(Some(ver)) = read_text_nofollow(&receipt, 64 * 1024) {
+            if let Some(sha) = validate_sha40(&ver) {
+                if let Some(git_dir) =
+                    find_git_dir_candidate(rebase_path, &["/opt/pyload/source", "/opt/pyload"])
+                {
+                    return Some(resolve_git_head_commit_nofollow(&git_dir));
+                }
+                return Some(Ok(sha));
+            }
+        }
+    }
+
     let is_meta_pattern = joined.contains("node -p")
         || joined.contains("package.json")
         || joined.contains("git -C")
@@ -832,11 +868,14 @@ pub fn extract_static_package_version(
         "jellyseerr" => {
             let receipt = rebase_path("/opt/jellyseerr/.af-version");
             if let Ok(Some(ver)) = read_text_nofollow(&receipt, 64 * 1024) {
-                if validate_sha40(&ver).is_some() {
-                    if let Some(git_dir) = find_git_dir_candidate(rebase_path, &["/opt/jellyseerr"])
-                    {
+                if let Some(sha) = validate_sha40(&ver) {
+                    if let Some(git_dir) = find_git_dir_candidate(
+                        rebase_path,
+                        &["/opt/jellyseerr", "/opt/jellyseerr/source"],
+                    ) {
                         return Some(resolve_git_head_commit_nofollow(&git_dir));
                     }
+                    return Some(Ok(sha));
                 }
             }
             let p = rebase_path("/opt/jellyseerr/package.json");
@@ -876,12 +915,14 @@ pub fn extract_static_package_version(
         "calibreweb" => {
             let receipt = rebase_path("/opt/calibre-web/.af-version");
             if let Ok(Some(ver)) = read_text_nofollow(&receipt, 64 * 1024) {
-                if validate_sha40(&ver).is_some() {
-                    if let Some(git_dir) =
-                        find_git_dir_candidate(rebase_path, &["/opt/calibre-web"])
-                    {
+                if let Some(sha) = validate_sha40(&ver) {
+                    if let Some(git_dir) = find_git_dir_candidate(
+                        rebase_path,
+                        &["/opt/calibre-web", "/opt/calibre-web/source"],
+                    ) {
                         return Some(resolve_git_head_commit_nofollow(&git_dir));
                     }
+                    return Some(Ok(sha));
                 }
             }
             let constants = rebase_path("/opt/calibre-web/cps/constants.py");
@@ -906,12 +947,14 @@ pub fn extract_static_package_version(
         "dispatcharr" => {
             let receipt = rebase_path("/opt/dispatcharr/.af-version");
             if let Ok(Some(ver)) = read_text_nofollow(&receipt, 64 * 1024) {
-                if validate_sha40(&ver).is_some() {
-                    if let Some(git_dir) =
-                        find_git_dir_candidate(rebase_path, &["/opt/dispatcharr"])
-                    {
+                if let Some(sha) = validate_sha40(&ver) {
+                    if let Some(git_dir) = find_git_dir_candidate(
+                        rebase_path,
+                        &["/opt/dispatcharr", "/opt/dispatcharr/source"],
+                    ) {
                         return Some(resolve_git_head_commit_nofollow(&git_dir));
                     }
+                    return Some(Ok(sha));
                 }
             }
             let vp = rebase_path("/opt/dispatcharr/version.py");
@@ -962,9 +1005,7 @@ pub fn extract_static_package_version(
                     .and_then(|opt| {
                         opt.ok_or_else(|| format!("missing receipt {}", receipt.display()))
                     })
-                    .map(|text| {
-                        normalize_stripped_v(text.lines().next().unwrap_or("").to_string())
-                    })
+                    .map(|text| normalize_stripped_v(text.lines().next().unwrap_or("").to_string()))
                     .and_then(|s| {
                         if s.is_empty() {
                             Err(format!("empty receipt {}", receipt.display()))
@@ -977,6 +1018,14 @@ pub fn extract_static_package_version(
         "tautulli" => {
             let receipt = rebase_path("/opt/Tautulli/.af-version");
             if let Ok(Some(ver)) = read_text_nofollow(&receipt, 64 * 1024) {
+                if let Some(sha) = validate_sha40(&ver) {
+                    if let Some(git_dir) =
+                        find_git_dir_candidate(rebase_path, &["/opt/Tautulli", "/opt/tautulli"])
+                    {
+                        return Some(resolve_git_head_commit_nofollow(&git_dir));
+                    }
+                    return Some(Ok(sha));
+                }
                 let normalized = normalize_stripped_v(ver);
                 if !normalized.is_empty() {
                     return Some(Ok(normalized));
@@ -1793,6 +1842,229 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(legacy_fallback, "1.10.6-canary");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bazarr_beta_nextcloud_rc_kasmvnc_and_commit_channel_probes_work() {
+        let root = env::temp_dir().join(format!("af-meta-channels-{}", uuid::Uuid::new_v4()));
+        let rebase = |raw: &str| root.join(raw.trim_start_matches('/'));
+
+        // 1. Bazarr accepts -beta.N without stripping the prerelease suffix
+        fs::create_dir_all(root.join("opt/bazarr")).unwrap();
+        fs::write(root.join("opt/bazarr/VERSION"), "v1.6.4-beta.2\n").unwrap();
+        let bazarr_ver = extract_static_package_version(
+            "bazarr",
+            &[
+                "bash".into(),
+                "-lc".into(),
+                "cat /opt/bazarr/VERSION".into(),
+            ],
+            &rebase,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(bazarr_ver, "1.6.4-beta.2");
+
+        // 2. Nextcloud normalizes `35.0.4 RC3` -> `35.0.4rc3`
+        assert_eq!(
+            normalize_nextcloud_version_string("35.0.4 RC3"),
+            "35.0.4rc3"
+        );
+        assert_eq!(
+            normalize_nextcloud_version_string("35.0.0 beta 4"),
+            "35.0.0beta4"
+        );
+        assert_eq!(normalize_nextcloud_version_string("35.0.4"), "35.0.4");
+        fs::create_dir_all(root.join("var/www/nextcloud")).unwrap();
+        fs::write(
+            root.join("var/www/nextcloud/version.php"),
+            "<?php $OC_VersionString = '35.0.4 RC3';\n",
+        )
+        .unwrap();
+        let nc_ver = extract_static_package_version(
+            "nextcloud",
+            &[
+                "bash".into(),
+                "-lc".into(),
+                "grep OC_VersionString /var/www/nextcloud/version.php".into(),
+            ],
+            &rebase,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(nc_ver, "35.0.4rc3");
+
+        // 3. KasmVNC portable enrichment: provenance.json preferred, receipt fallback when absent
+        let sha = "427f1df01244e072da1e606c1497a2596e9e5081";
+        assert_eq!(
+            enrich_kasmvnc_portable_version("1.5.2-1", &rebase).unwrap(),
+            "1.5.2-1"
+        );
+        assert!(enrich_kasmvnc_portable_version("1.5.3-1+portable", &rebase).is_err());
+
+        fs::create_dir_all(root.join("var/lib/kasmvnc")).unwrap();
+        fs::write(
+            root.join("var/lib/kasmvnc/.af-version"),
+            format!("1.5.3-{sha}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            enrich_kasmvnc_portable_version("1.5.3-1+portable", &rebase).unwrap(),
+            format!("1.5.3-{sha}")
+        );
+
+        let prov_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        fs::create_dir_all(root.join("usr/share/doc/kasmvncserver")).unwrap();
+        fs::write(
+            root.join("usr/share/doc/kasmvncserver/provenance.json"),
+            format!(r#"{{"version":"1.5.3","revision":"{prov_sha}"}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            enrich_kasmvnc_portable_version("1.5.3-1+portable", &rebase).unwrap(),
+            format!("1.5.3-{prov_sha}")
+        );
+
+        // 4. Commit-channel git-branch apps prefer .git/HEAD or .af-version SHA over static versions
+        let commit_a = "1111111111111111111111111111111111111111";
+        let commit_b = "2222222222222222222222222222222222222222";
+
+        // jellyseerr: package.json says 0.1.0, .af-version has commit_a -> prefers commit_a (or .git/HEAD)
+        fs::create_dir_all(root.join("opt/jellyseerr")).unwrap();
+        fs::write(
+            root.join("opt/jellyseerr/package.json"),
+            r#"{"version":"0.1.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("opt/jellyseerr/.af-version"),
+            format!("{commit_a}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_static_package_version(
+                "jellyseerr",
+                &[
+                    "jq".into(),
+                    "-r".into(),
+                    ".version".into(),
+                    "/opt/jellyseerr/package.json".into()
+                ],
+                &rebase,
+            )
+            .unwrap()
+            .unwrap(),
+            commit_a
+        );
+        fs::create_dir_all(root.join("opt/jellyseerr/.git")).unwrap();
+        fs::write(
+            root.join("opt/jellyseerr/.git/HEAD"),
+            format!("{commit_b}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_static_package_version(
+                "jellyseerr",
+                &[
+                    "jq".into(),
+                    "-r".into(),
+                    ".version".into(),
+                    "/opt/jellyseerr/package.json".into()
+                ],
+                &rebase,
+            )
+            .unwrap()
+            .unwrap(),
+            commit_b
+        );
+
+        // calibreweb: constants.py says 0.6.28, .af-version has commit_a -> prefers commit_a
+        fs::create_dir_all(root.join("opt/calibre-web/cps")).unwrap();
+        fs::write(
+            root.join("opt/calibre-web/cps/constants.py"),
+            "STABLE_VERSION = '0.6.28'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("opt/calibre-web/.af-version"),
+            format!("{commit_a}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_static_package_version(
+                "calibreweb",
+                &[
+                    "bash".into(),
+                    "-lc".into(),
+                    "cat /opt/calibre-web/cps/constants.py".into()
+                ],
+                &rebase,
+            )
+            .unwrap()
+            .unwrap(),
+            commit_a
+        );
+
+        // dispatcharr: version.py says 0.34.1, .af-version has commit_a -> prefers commit_a
+        fs::create_dir_all(root.join("opt/dispatcharr")).unwrap();
+        fs::write(
+            root.join("opt/dispatcharr/version.py"),
+            "__version__ = '0.34.1'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("opt/dispatcharr/.af-version"),
+            format!("{commit_a}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_static_package_version(
+                "dispatcharr",
+                &[
+                    "sed".into(),
+                    "-nE".into(),
+                    "s/.*//p".into(),
+                    "/opt/dispatcharr/version.py".into()
+                ],
+                &rebase,
+            )
+            .unwrap()
+            .unwrap(),
+            commit_a
+        );
+
+        // pyload: stable (non-SHA receipt) returns None; nightly (40-hex receipt) prefers .git/HEAD or receipt
+        let pyload_cmd = vec![
+            "/opt/pyload/.venv/bin/python".to_string(),
+            "-I".to_string(),
+            "-c".to_string(),
+            "import importlib.metadata; print(importlib.metadata.version('pyload-ng'))".to_string(),
+        ];
+        fs::create_dir_all(root.join("opt/pyload")).unwrap();
+        fs::write(root.join("opt/pyload/.af-version"), "0.5.0b3.dev102\n").unwrap();
+        assert!(extract_static_package_version("pyload", &pyload_cmd, &rebase).is_none());
+
+        fs::write(root.join("opt/pyload/.af-version"), format!("{commit_a}\n")).unwrap();
+        assert_eq!(
+            extract_static_package_version("pyload", &pyload_cmd, &rebase)
+                .unwrap()
+                .unwrap(),
+            commit_a
+        );
+        fs::create_dir_all(root.join("opt/pyload/source/.git")).unwrap();
+        fs::write(
+            root.join("opt/pyload/source/.git/HEAD"),
+            format!("{commit_b}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_static_package_version("pyload", &pyload_cmd, &rebase)
+                .unwrap()
+                .unwrap(),
+            commit_b
+        );
 
         let _ = fs::remove_dir_all(root);
     }

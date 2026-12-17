@@ -9,8 +9,10 @@ pub(in crate::workers) static DEFAULT_VERSION_RE: Lazy<Regex> = Lazy::new(|| {
         .unwrap()
 });
 pub(in crate::workers) static SYNTHETIC_COMMIT_VERSION_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?:([A-Za-z][A-Za-z0-9_-]*)\.)?([0-9a-fA-F]{7,40})$")
-        .unwrap()
+    Regex::new(
+        r"^v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?:([A-Za-z][A-Za-z0-9_-]*)\.)?([0-9a-fA-F]{7,40})$",
+    )
+    .unwrap()
 });
 
 pub fn strip_trailing_version_punctuation(s: &str) -> &str {
@@ -473,25 +475,18 @@ fn parse_pep440(raw: &str) -> Option<Pep440Version> {
 
     if !rem.is_empty() {
         let candidate = rem.strip_prefix('.').unwrap_or(rem);
-        let matched_pre = if let Some(r) = candidate.strip_prefix("alpha") {
-            Some((Pep440PreKind::Alpha, r))
-        } else if let Some(r) = candidate.strip_prefix("beta") {
-            Some((Pep440PreKind::Beta, r))
-        } else if let Some(r) = candidate.strip_prefix("preview") {
-            Some((Pep440PreKind::Rc, r))
-        } else if let Some(r) = candidate.strip_prefix("pre") {
-            Some((Pep440PreKind::Rc, r))
-        } else if let Some(r) = candidate.strip_prefix("rc") {
-            Some((Pep440PreKind::Rc, r))
-        } else if let Some(r) = candidate.strip_prefix('a') {
-            Some((Pep440PreKind::Alpha, r))
-        } else if let Some(r) = candidate.strip_prefix('b') {
-            Some((Pep440PreKind::Beta, r))
-        } else if let Some(r) = candidate.strip_prefix('c') {
-            Some((Pep440PreKind::Rc, r))
-        } else {
-            None
-        };
+        let matched_pre = [
+            ("alpha", Pep440PreKind::Alpha),
+            ("beta", Pep440PreKind::Beta),
+            ("preview", Pep440PreKind::Rc),
+            ("pre", Pep440PreKind::Rc),
+            ("rc", Pep440PreKind::Rc),
+            ("a", Pep440PreKind::Alpha),
+            ("b", Pep440PreKind::Beta),
+            ("c", Pep440PreKind::Rc),
+        ]
+        .into_iter()
+        .find_map(|(prefix, kind)| candidate.strip_prefix(prefix).map(|r| (kind, r)));
 
         if let Some((kind, after_label)) = matched_pre {
             let after_sep = after_label.strip_prefix('.').unwrap_or(after_label);
@@ -572,7 +567,8 @@ pub(in crate::workers) fn parse_synthetic_commit_pair(token: &str) -> Option<(&s
                     && af_release::lifecycle::is_hex_digits_7_to_40(sha)
                     && !(sha.len() == 8 && sha.bytes().all(|b| b.is_ascii_digit())));
             if is_commit {
-                return Some((base, sha));
+                let prefix_with_label = &s[..s.len() - sha.len() - 1];
+                return Some((prefix_with_label, sha));
             }
         }
     }
@@ -976,14 +972,22 @@ mod channel_versioning_tests {
         for sha in [low_sha, mid_sha, high_sha] {
             assert!(is_newer_version_scalar_for_source("0.34.1", sha, "git"));
             assert!(is_newer_version_scalar_for_source("3.34.0", sha, "git"));
-            assert!(is_newer_version_scalar_for_source("29.0.0", sha, "gitea_nightly"));
+            assert!(is_newer_version_scalar_for_source(
+                "29.0.0",
+                sha,
+                "gitea_nightly"
+            ));
             // On non-commit source (e.g. github): SemVer -> SHA is NOT offered via dpkg
             assert!(!is_newer_version_scalar_for_source("0.34.1", sha, "github"));
             assert!(!is_newer_version_scalar_for_source("3.34.0", sha, "github"));
             // SHA -> SemVer/PEP 440 is always considered newer (never depends on leading digit!)
             assert!(is_newer_version_scalar_for_source(sha, "0.34.1", "github"));
             assert!(is_newer_version_scalar_for_source(sha, "3.34.0", "github"));
-            assert!(is_newer_version_scalar_for_source(sha, "0.5.0b3.dev102", "pypi"));
+            assert!(is_newer_version_scalar_for_source(
+                sha,
+                "0.5.0b3.dev102",
+                "pypi"
+            ));
         }
     }
 
@@ -1041,13 +1045,39 @@ mod channel_versioning_tests {
 
     #[test]
     fn pep440_and_gitea_dev_version_comparison_in_af_services() {
-        assert!(is_newer_version_scalar_for_source("2026.12.0b7", "2026.12.0", "github"));
-        assert!(!is_newer_version_scalar_for_source("2026.12.0", "2026.12.0b7", "github"));
-        assert!(is_newer_version_scalar_for_source("5.2.0Beta2", "5.2.0RC4", "github"));
-        assert!(is_newer_version_scalar_for_source("5.2.0RC4", "5.2.0", "github"));
-        assert!(is_newer_version_scalar_for_source("35.0.4rc3", "35.0.4", "github"));
-        assert!(is_newer_version_scalar_for_source("0.5.0.dev1", "0.5.0a1", "pypi"));
-        assert!(is_newer_version_scalar_for_source("0.5.0b3.dev102", "0.5.0b3", "pypi"));
+        assert!(is_newer_version_scalar_for_source(
+            "2026.12.0b7",
+            "2026.12.0",
+            "github"
+        ));
+        assert!(!is_newer_version_scalar_for_source(
+            "2026.12.0",
+            "2026.12.0b7",
+            "github"
+        ));
+        assert!(is_newer_version_scalar_for_source(
+            "5.2.0Beta2",
+            "5.2.0RC4",
+            "github"
+        ));
+        assert!(is_newer_version_scalar_for_source(
+            "5.2.0RC4", "5.2.0", "github"
+        ));
+        assert!(is_newer_version_scalar_for_source(
+            "35.0.4rc3",
+            "35.0.4",
+            "github"
+        ));
+        assert!(is_newer_version_scalar_for_source(
+            "0.5.0.dev1",
+            "0.5.0a1",
+            "pypi"
+        ));
+        assert!(is_newer_version_scalar_for_source(
+            "0.5.0b3.dev102",
+            "0.5.0b3",
+            "pypi"
+        ));
 
         // Gitea dev build string equals its 40-hex commit SHA (no update loop)
         let sha = "16dd9ee2a243503cec801788c0b041fddb0161d2";

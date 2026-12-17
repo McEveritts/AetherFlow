@@ -423,7 +423,11 @@ fn http_get_text(url: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 from upstream {url}: {e}"))
 }
 
-fn map_cli_oci_arch(host_arch: &str, allow_armv7: bool, label: &str) -> Result<(&'static str, Option<&'static str>), String> {
+fn map_cli_oci_arch(
+    host_arch: &str,
+    allow_armv7: bool,
+    label: &str,
+) -> Result<(&'static str, Option<&'static str>), String> {
     match host_arch {
         "x86_64" | "amd64" => Ok(("amd64", None)),
         "aarch64" | "arm64" => Ok(("arm64", None)),
@@ -469,8 +473,10 @@ fn resolve_cli_oci_image_config(
     let reg_base = format!("{base}/v2/{clean_repo}");
     let manifest_headers = [("Authorization", auth_header.as_str()), ("Accept", accept)];
 
-    let index_bytes =
-        http_get_bytes_with_headers(&format!("{reg_base}/manifests/{clean_tag}"), &manifest_headers)?;
+    let index_bytes = http_get_bytes_with_headers(
+        &format!("{reg_base}/manifests/{clean_tag}"),
+        &manifest_headers,
+    )?;
     let index: serde_json::Value = serde_json::from_slice(&index_bytes)
         .map_err(|e| format!("invalid {label} GHCR manifest JSON: {e}"))?;
 
@@ -534,7 +540,9 @@ fn resolve_cli_oci_image_config(
                     format!("{label} GHCR {clean_tag} image has no linux/{oci_arch} manifest")
                 })?;
             if !is_sha256_digest(plat_digest) {
-                return Err(format!("invalid {label} GHCR manifest digest: {plat_digest}"));
+                return Err(format!(
+                    "invalid {label} GHCR manifest digest: {plat_digest}"
+                ));
             }
             let plat_bytes = http_get_bytes_with_headers(
                 &format!("{reg_base}/manifests/{plat_digest}"),
@@ -553,14 +561,20 @@ fn resolve_cli_oci_image_config(
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("missing config digest in {label} GHCR manifest"))?;
     if !is_sha256_digest(config_digest) {
-        return Err(format!("invalid {label} GHCR config digest: {config_digest}"));
+        return Err(format!(
+            "invalid {label} GHCR config digest: {config_digest}"
+        ));
     }
 
     let config_bytes = http_get_bytes_with_headers(
         &format!("{reg_base}/blobs/{config_digest}"),
         &[("Authorization", auth_header.as_str())],
     )?;
-    verify_sha256_bytes(&config_bytes, config_digest, &format!("{label} GHCR config blob"))?;
+    verify_sha256_bytes(
+        &config_bytes,
+        config_digest,
+        &format!("{label} GHCR config blob"),
+    )?;
     let config: serde_json::Value = serde_json::from_slice(&config_bytes)
         .map_err(|e| format!("invalid {label} OCI config JSON: {e}"))?;
 
@@ -572,7 +586,11 @@ fn resolve_cli_oci_image_config(
     if !img_os.eq_ignore_ascii_case("linux") {
         return Err(format!(
             "unexpected {label} GHCR image OS: {}",
-            if img_os.is_empty() { "<missing>" } else { img_os }
+            if img_os.is_empty() {
+                "<missing>"
+            } else {
+                img_os
+            }
         ));
     }
     let img_arch = config
@@ -583,7 +601,11 @@ fn resolve_cli_oci_image_config(
     if !img_arch.eq_ignore_ascii_case(oci_arch) {
         return Err(format!(
             "unexpected {label} GHCR image arch: {} (expected {oci_arch})",
-            if img_arch.is_empty() { "<missing>" } else { img_arch }
+            if img_arch.is_empty() {
+                "<missing>"
+            } else {
+                img_arch
+            }
         ));
     }
 
@@ -655,14 +677,8 @@ fn discover_cli_oci_image_version(
     host_arch: &str,
 ) -> Result<String, String> {
     let (registry_base, repo_path) = parse_cli_oci_image_reference(image_ref)?;
-    let config = resolve_cli_oci_image_config(
-        &registry_base,
-        &repo_path,
-        tag,
-        host_arch,
-        true,
-        &repo_path,
-    )?;
+    let config =
+        resolve_cli_oci_image_config(&registry_base, &repo_path, tag, host_arch, true, &repo_path)?;
     let raw_ver = config
         .get("config")
         .and_then(|c| c.get("Labels"))
@@ -835,6 +851,7 @@ fn cli_can_stop_release_pagination_early(
     best_version: Option<&str>,
     best_ts: Option<chrono::DateTime<chrono::Utc>>,
     page_last_eligible_version: Option<&str>,
+    version_scheme: &str,
 ) -> bool {
     let (Some(best_ver), Some(best_ts)) = (best_version, best_ts) else {
         return false;
@@ -845,7 +862,7 @@ fn cli_can_stop_release_pagination_early(
     let age_span = best_ts.signed_duration_since(last_ts);
     if age_span >= chrono::Duration::hours(24)
         && page_last_eligible_version.is_some_and(|v| {
-            af_release::lifecycle::compare_versions(v, best_ver) == std::cmp::Ordering::Less
+            compare_cli_versions_for_scheme(v, best_ver, version_scheme) == std::cmp::Ordering::Less
         })
     {
         return true;
@@ -981,6 +998,7 @@ pub(crate) fn discover_listenarr_github_target_for_arch(
             best_candidate.as_ref().map(|(v, _, _)| v.as_str()),
             best_candidate.as_ref().and_then(|(_, _, ts)| *ts),
             page_last_eligible_version.as_deref(),
+            "",
         ) {
             break;
         }
@@ -1012,6 +1030,208 @@ fn compare_cli_versions_for_scheme(a: &str, b: &str, version_scheme: &str) -> st
     }
 }
 
+fn cli_is_sha256_digest(value: &str) -> bool {
+    value
+        .trim()
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn cli_valid_servarr_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 64
+        && branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn cli_github_nightly_release_has_verified_host_arch_asset(
+    repo: &str,
+    rel: &serde_json::Value,
+    tag_name: &str,
+    version: &str,
+    asset_re: Option<&regex::Regex>,
+    host_arch: &str,
+) -> bool {
+    let assets = rel
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_sha = |asset: &serde_json::Value| {
+        asset
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .is_some_and(cli_is_sha256_digest)
+    };
+    fn asset_name(asset: &serde_json::Value) -> &str {
+        asset
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+    }
+    let repo_lower = repo.trim().to_ascii_lowercase();
+    match repo_lower.as_str() {
+        "home-assistant/core" | "thelounge/thelounge" => true,
+        "sonarr/sonarr" | "radarr/radarr" | "lidarr/lidarr" | "prowlarr/prowlarr" => {
+            let title = match repo_lower.as_str() {
+                "sonarr/sonarr" => "Sonarr",
+                "radarr/radarr" => "Radarr",
+                "lidarr/lidarr" => "Lidarr",
+                _ => "Prowlarr",
+            };
+            let servarr_arch = match host_arch {
+                "x86_64" | "amd64" => "x64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "arm",
+                _ => return false,
+            };
+            let prefix = format!("{title}.");
+            let suffixes = [
+                format!(".{version}.linux-core-{servarr_arch}.tar.gz"),
+                format!(".{version}.linux-{servarr_arch}.tar.gz"),
+            ];
+            assets.iter().any(|asset| {
+                has_sha(asset)
+                    && asset_name(asset).strip_prefix(&prefix).is_some_and(|rest| {
+                        suffixes
+                            .iter()
+                            .any(|suf| rest.strip_suffix(suf).is_some_and(cli_valid_servarr_branch))
+                    })
+            })
+        }
+        "morpheus65535/bazarr" => assets
+            .iter()
+            .any(|asset| has_sha(asset) && asset_name(asset) == "bazarr.zip"),
+        "adguardteam/adguardhome" => {
+            let agh_arch = match host_arch {
+                "x86_64" | "amd64" => "amd64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "armv7",
+                _ => return false,
+            };
+            let expected = format!("AdGuardHome_linux_{agh_arch}.tar.gz");
+            assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset_name(asset) == expected)
+        }
+        "duplicati/duplicati" => {
+            let dup_arch = match host_arch {
+                "x86_64" | "amd64" => "linux-x64",
+                "aarch64" | "arm64" => "linux-arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "linux-arm7",
+                _ => return false,
+            };
+            let gui = format!("-{dup_arch}-gui.deb");
+            let cli = format!("-{dup_arch}-cli.deb");
+            assets.iter().any(|asset| {
+                let name = asset_name(asset);
+                has_sha(asset) && (name.ends_with(&gui) || name.ends_with(&cli))
+            })
+        }
+        "mediabrowser/emby.releases" => {
+            let deb_arch = match host_arch {
+                "x86_64" | "amd64" => "amd64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "armhf",
+                _ => return false,
+            };
+            let expected = format!("emby-server-deb_{version}_{deb_arch}.deb");
+            assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset_name(asset) == expected)
+        }
+        "mceveritts/mchub" => {
+            let mh_arch = match host_arch {
+                "x86_64" | "amd64" => "x86_64",
+                "aarch64" | "arm64" => "aarch64",
+                _ => return false,
+            };
+            let expected = format!("mchub-v{version}-linux-{mh_arch}.tar.gz");
+            assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset_name(asset) == expected)
+        }
+        "nextcloud-releases/server" => {
+            let zip_name = format!("nextcloud-{version}.zip");
+            let bz2_name = format!("nextcloud-{version}.tar.bz2");
+            assets.iter().any(|asset| {
+                let name = asset_name(asset);
+                has_sha(asset)
+                    && (name.eq_ignore_ascii_case(&zip_name)
+                        || name.eq_ignore_ascii_case(&bz2_name))
+            })
+        }
+        "nzbgetcom/nzbget" => assets.iter().any(|asset| {
+            has_sha(asset) && asset_re.is_none_or(|re| re.is_match(asset_name(asset)))
+        }),
+        "ombi-app/ombi" => {
+            let ombi_arch = match host_arch {
+                "x86_64" | "amd64" => "x64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "arm",
+                _ => return false,
+            };
+            let expected = format!("linux-{ombi_arch}.tar.gz");
+            assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset_name(asset) == expected)
+        }
+        "paperless-ngx/paperless-ngx" => {
+            let by_tag = format!("paperless-ngx-{tag_name}.tar.xz");
+            let by_ver = format!("paperless-ngx-v{version}.tar.xz");
+            assets.iter().any(|asset| {
+                let name = asset_name(asset);
+                has_sha(asset) && (name == by_tag || name == by_ver)
+            })
+        }
+        "prometheus/prometheus" => {
+            let prom_arch = match host_arch {
+                "x86_64" | "amd64" => "amd64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "armv7",
+                _ => return false,
+            };
+            let expected = format!("prometheus-{version}.linux-{prom_arch}.tar.gz");
+            assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset_name(asset) == expected)
+        }
+        "autobrr/qui" => {
+            let qui_arch = match host_arch {
+                "x86_64" | "amd64" => "linux_x86_64",
+                "aarch64" | "arm64" => "linux_arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "linux_arm",
+                _ => return false,
+            };
+            let expected = format!("qui_{version}_{qui_arch}.tar.gz");
+            assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset_name(asset) == expected)
+        }
+        "sabnzbd/sabnzbd" => {
+            let by_tag = format!("SABnzbd-{tag_name}-src.tar.gz");
+            let by_ver = format!("SABnzbd-{version}-src.tar.gz");
+            assets.iter().any(|asset| {
+                let name = asset_name(asset);
+                has_sha(asset) && (name == by_tag || name == by_ver)
+            })
+        }
+        _ => {
+            if let Some(re) = asset_re {
+                assets
+                    .iter()
+                    .any(|asset| has_sha(asset) && re.is_match(asset_name(asset)))
+            } else if !assets.is_empty() {
+                assets.iter().any(has_sha)
+            } else {
+                true
+            }
+        }
+    }
+}
+
 fn discover_cli_github_release_for_spec(
     api_base: &str,
     repo: &str,
@@ -1019,6 +1239,26 @@ fn discover_cli_github_release_for_spec(
     tag_pattern: &str,
     asset_pattern: &str,
     version_scheme: &str,
+) -> Result<String, String> {
+    discover_cli_github_release_for_spec_for_arch(
+        api_base,
+        repo,
+        channel,
+        tag_pattern,
+        asset_pattern,
+        version_scheme,
+        std::env::consts::ARCH,
+    )
+}
+
+fn discover_cli_github_release_for_spec_for_arch(
+    api_base: &str,
+    repo: &str,
+    channel: &str,
+    tag_pattern: &str,
+    asset_pattern: &str,
+    version_scheme: &str,
+    host_arch: &str,
 ) -> Result<String, String> {
     let eff_channel = channel.trim().to_ascii_lowercase();
     let is_stable = eff_channel.is_empty() || eff_channel == "stable";
@@ -1114,6 +1354,14 @@ fn discover_cli_github_release_for_spec(
                 };
                 if asset_has_version_group {
                     for asset in assets {
+                        if !is_stable
+                            && !asset
+                                .get("digest")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(cli_is_sha256_digest)
+                        {
+                            continue;
+                        }
                         let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
                             continue;
                         };
@@ -1134,6 +1382,11 @@ fn discover_cli_github_release_for_spec(
                             .get("name")
                             .and_then(|v| v.as_str())
                             .is_some_and(|name| re.is_match(name))
+                            && (is_stable
+                                || asset
+                                    .get("digest")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(cli_is_sha256_digest))
                     });
                     if !any_match {
                         continue;
@@ -1166,6 +1419,18 @@ fn discover_cli_github_release_for_spec(
                 if is_stable && is_pre {
                     continue;
                 }
+                if !is_stable
+                    && !cli_github_nightly_release_has_verified_host_arch_asset(
+                        repo,
+                        rel,
+                        tag_name,
+                        &ver,
+                        asset_re.as_ref(),
+                        host_arch,
+                    )
+                {
+                    continue;
+                }
                 page_last_ver = Some(ver.clone());
                 let replace = match &best {
                     None => true,
@@ -1188,6 +1453,7 @@ fn discover_cli_github_release_for_spec(
             best.as_ref().map(|(v, _, _)| v.as_str()),
             best.as_ref().and_then(|(_, _, ts)| *ts),
             page_last_ver.as_deref(),
+            version_scheme,
         ) {
             break;
         }
@@ -1256,7 +1522,9 @@ fn discover_cli_git_tags_for_channel(
             .output()
             .map_err(|e| format!("git ls-remote --tags failed for {repo_url}: {e}"))?;
         if !out.status.success() {
-            return Err(format!("git ls-remote --tags returned error for {repo_url}"));
+            return Err(format!(
+                "git ls-remote --tags returned error for {repo_url}"
+            ));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
@@ -1447,56 +1715,89 @@ fn parse_cli_deb822_max_version(
     deb_arch: &str,
 ) -> Result<String, String> {
     let mut best: Option<String> = None;
-    let mut saw_jellyfin_server = false;
+    let mut stanzas: Vec<(String, String, String)> = Vec::new();
+    let mut cur_pkg = String::new();
+    let mut cur_arch = String::new();
+    let mut cur_ver = String::new();
+    let flush = |pkg: &mut String,
+                 arch: &mut String,
+                 ver: &mut String,
+                 out: &mut Vec<(String, String, String)>| {
+        if !pkg.is_empty() && !arch.is_empty() && !ver.is_empty() {
+            out.push((
+                std::mem::take(pkg),
+                std::mem::take(arch),
+                std::mem::take(ver),
+            ));
+        } else {
+            pkg.clear();
+            arch.clear();
+            ver.clear();
+        }
+    };
 
-    for raw_stanza in index_text.split("\n\n") {
-        let mut pkg_name = "";
-        let mut arch = "";
-        let mut ver = "";
-        for line in raw_stanza.lines() {
-            if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                let v = v.trim();
-                if k.eq_ignore_ascii_case("Package") {
-                    pkg_name = v;
-                } else if k.eq_ignore_ascii_case("Architecture") {
-                    arch = v;
-                } else if k.eq_ignore_ascii_case("Version") {
-                    ver = v;
-                }
-            }
+    for raw_line in index_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            flush(&mut cur_pkg, &mut cur_arch, &mut cur_ver, &mut stanzas);
+            continue;
         }
-        if pkg_name == "jellyfin-server" && arch == deb_arch {
-            saw_jellyfin_server = true;
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
         }
-        if pkg_name == target_package && (arch == deb_arch || arch == "all") && !ver.is_empty() {
-            if !af_release::lifecycle::validate_exact_apt_version(ver) {
-                continue;
-            }
-            let replace = match &best {
-                None => true,
-                Some(cur) => {
-                    af_release::lifecycle::compare_debian_versions_str(ver, cur)
-                        == std::cmp::Ordering::Greater
-                }
-            };
-            if replace {
-                best = Some(ver.to_string());
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("Package") {
+                cur_pkg = v.to_string();
+            } else if k.eq_ignore_ascii_case("Architecture") {
+                cur_arch = v.to_string();
+            } else if k.eq_ignore_ascii_case("Version") {
+                cur_ver = v.to_string();
             }
         }
     }
+    flush(&mut cur_pkg, &mut cur_arch, &mut cur_ver, &mut stanzas);
 
-    if target_package == "jellyfin" && !saw_jellyfin_server {
-        return Err(format!(
-            "jellyfin-server package is missing from APT index for architecture '{deb_arch}'"
-        ));
+    let require_jellyfin_server = target_package == "jellyfin";
+    for (pkg_name, arch, ver) in &stanzas {
+        if pkg_name != target_package {
+            continue;
+        }
+        if arch != deb_arch && arch != "all" {
+            continue;
+        }
+        if require_jellyfin_server
+            && !stanzas
+                .iter()
+                .any(|(p, a, v)| p == "jellyfin-server" && a == deb_arch && v == ver)
+        {
+            continue;
+        }
+        if !af_release::lifecycle::validate_exact_apt_version(ver) {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some(cur) => {
+                af_release::lifecycle::compare_debian_versions_str(ver, cur)
+                    == std::cmp::Ordering::Greater
+            }
+        };
+        if replace {
+            best = Some(ver.clone());
+        }
     }
+
     best.ok_or_else(|| {
-        format!(
-            "package '{target_package}' not found in APT index for architecture '{deb_arch}'"
-        )
+        if require_jellyfin_server {
+            format!(
+                "jellyfin-server package matching jellyfin version is missing from APT index for architecture '{deb_arch}'"
+            )
+        } else {
+            format!(
+                "package '{target_package}' not found in APT index for architecture '{deb_arch}'"
+            )
+        }
     })
 }
 
@@ -1579,9 +1880,8 @@ fn discover_cli_apt_remote_with_os_release(
             Err(e) => last_err = e,
         }
     }
-    let text = index_text.ok_or_else(|| {
-        format!("failed to fetch APT index under {base_prefix}: {last_err}")
-    })?;
+    let text = index_text
+        .ok_or_else(|| format!("failed to fetch APT index under {base_prefix}: {last_err}"))?;
     let ver = parse_cli_deb822_max_version(&text, apt_package.trim(), deb_arch)?;
     validate_cli_discovered_version(&ver)
 }
@@ -1599,28 +1899,41 @@ fn discover_cli_npm_version(
         ));
     }
     let escaped_pkg = clean_pkg.replace('/', "%2F");
-    let url = format!("{}/{escaped_pkg}", registry_base.trim().trim_end_matches('/'));
-    let bytes =
-        http_get_bytes_with_headers(&url, &[("Accept", "application/vnd.npm.install-v1+json")])?;
-    let val: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid npm JSON from {url}: {e}"))?;
-    let ver = val
-        .get("dist-tags")
-        .and_then(|dt| dt.get(clean_tag))
+    let base = registry_base.trim().trim_end_matches('/');
+
+    // Step 1: tiny dist-tags endpoint (`/-/package/<encoded>/dist-tags`)
+    let tags_url = format!("{base}/-/package/{escaped_pkg}/dist-tags");
+    let tags_bytes = http_get_bytes_with_headers(&tags_url, &[("Accept", "application/json")])?;
+    let tags_val: serde_json::Value = serde_json::from_slice(&tags_bytes)
+        .map_err(|e| format!("invalid npm dist-tags JSON from {tags_url}: {e}"))?;
+    let raw_ver = tags_val
+        .get(clean_tag)
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("npm package '{clean_pkg}' missing dist-tag '{clean_tag}'"))?;
-    let dist = val
-        .get("versions")
-        .and_then(|vs| vs.get(ver))
-        .and_then(|entry| entry.get("dist"))
-        .ok_or_else(|| format!("npm package '{clean_pkg}@{ver}' missing versions[].dist metadata"))?;
+    let ver = validate_cli_discovered_version(raw_ver)?;
+
+    // Step 2: single version document (`/<encoded>/<ver>`) to verify dist.integrity & dist.tarball
+    let ver_url = format!("{base}/{escaped_pkg}/{ver}");
+    let ver_bytes = http_get_bytes_with_headers(&ver_url, &[("Accept", "application/json")])?;
+    let ver_val: serde_json::Value = serde_json::from_slice(&ver_bytes)
+        .map_err(|e| format!("invalid npm version JSON from {ver_url}: {e}"))?;
+    if let Some(doc_ver) = ver_val.get("version").and_then(|v| v.as_str()) {
+        if doc_ver.trim() != ver {
+            return Err(format!(
+                "npm version document mismatch for '{clean_pkg}': expected '{ver}', got '{doc_ver}'"
+            ));
+        }
+    }
+    let dist = ver_val
+        .get("dist")
+        .ok_or_else(|| format!("npm package '{clean_pkg}@{ver}' missing dist metadata"))?;
     let integrity = dist
         .get("integrity")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_whitespace()))
         .ok_or_else(|| format!("npm package '{clean_pkg}@{ver}' missing dist.integrity"))?;
     if !integrity.starts_with("sha512-") && !integrity.starts_with("sha256-") {
         return Err(format!(
@@ -1634,7 +1947,7 @@ fn discover_cli_npm_version(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("npm package '{clean_pkg}@{ver}' missing dist.tarball"))?;
     ensure_safe_cli_upstream_url(tarball)?;
-    validate_cli_discovered_version(ver)
+    Ok(ver)
 }
 
 fn discover_cli_grafana_nightly(versions_url: &str, host_arch: &str) -> Result<String, String> {
@@ -1650,15 +1963,15 @@ fn discover_cli_grafana_nightly(versions_url: &str, host_arch: &str) -> Result<S
     };
     let clean_url = versions_url.trim().trim_end_matches('/');
     let body = http_get_text(clean_url)?;
-    let val: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| format!("invalid Grafana versions JSON: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("invalid Grafana versions JSON: {e}"))?;
     let items = val
         .get("items")
         .and_then(|v| v.as_array())
         .or_else(|| val.as_array())
         .ok_or_else(|| "unexpected Grafana versions API JSON shape".to_string())?;
 
-    let mut best: Option<String> = None;
+    let mut candidates: Vec<String> = Vec::new();
     for item in items {
         let is_nightly = item
             .get("channels")
@@ -1676,53 +1989,74 @@ fn discover_cli_grafana_nightly(versions_url: &str, host_arch: &str) -> Result<S
         else {
             continue;
         };
-        if validate_cli_discovered_version(ver).is_err() {
+        if !af_release::lifecycle::validate_exact_apt_version(ver)
+            || validate_cli_discovered_version(ver).is_err()
+        {
             continue;
         }
-        let replace = match &best {
-            None => true,
-            Some(cur) => {
-                af_release::lifecycle::compare_versions(ver, cur) == std::cmp::Ordering::Greater
-            }
-        };
-        if replace {
-            best = Some(ver.to_string());
+        if !candidates.iter().any(|v| v == ver) {
+            candidates.push(ver.to_string());
         }
     }
-    let version = best.ok_or_else(|| "no Grafana nightly version found".to_string())?;
-
-    let packages_url = format!("{clean_url}/{version}/packages");
-    let pkg_body = http_get_text(&packages_url)?;
-    let pkg_val: serde_json::Value = serde_json::from_str(&pkg_body)
-        .map_err(|e| format!("invalid Grafana packages JSON for {version}: {e}"))?;
-    let pkg_items = pkg_val
-        .get("items")
-        .and_then(|v| v.as_array())
-        .or_else(|| pkg_val.as_array())
-        .ok_or_else(|| format!("unexpected Grafana packages JSON shape for {version}"))?;
-    let has_deb = pkg_items.iter().any(|p| {
-        let os_ok = p.get("os").and_then(|v| v.as_str()) == Some("deb");
-        let arch_ok = p
-            .get("arch")
-            .and_then(|v| v.as_str())
-            .is_some_and(|a| a.eq_ignore_ascii_case(grafana_arch));
-        let sha_ok = p
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-        let url_ok = p
-            .get("url")
-            .and_then(|v| v.as_str())
-            .is_some_and(|u| ensure_safe_cli_upstream_url(u).is_ok());
-        os_ok && arch_ok && sha_ok && url_ok
-    });
-    if !has_deb {
-        return Err(format!(
-            "Grafana nightly '{version}' has no verified .deb package for arch '{grafana_arch}'"
-        ));
+    if candidates.is_empty() {
+        return Err("no Grafana nightly version found".to_string());
     }
-    validate_cli_discovered_version(&version)
+    candidates.sort_by(|a, b| af_release::lifecycle::compare_debian_versions_str(b, a));
+
+    let mut last_err = String::new();
+    for version in candidates.into_iter().take(5) {
+        let packages_url = format!("{clean_url}/{version}/packages");
+        let pkg_body = match http_get_text(&packages_url) {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let pkg_val: serde_json::Value = match serde_json::from_str(&pkg_body) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = format!("invalid Grafana packages JSON for {version}: {e}");
+                continue;
+            }
+        };
+        let Some(pkg_items) = pkg_val
+            .get("items")
+            .and_then(|v| v.as_array())
+            .or_else(|| pkg_val.as_array())
+        else {
+            last_err = format!("unexpected Grafana packages JSON shape for {version}");
+            continue;
+        };
+        let has_deb = pkg_items.iter().any(|p| {
+            let os_ok = p.get("os").and_then(|v| v.as_str()) == Some("deb");
+            let arch_ok = p
+                .get("arch")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a.eq_ignore_ascii_case(grafana_arch));
+            let sha_ok = p
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            let url_ok = p
+                .get("url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| ensure_safe_cli_upstream_url(u).is_ok());
+            os_ok && arch_ok && sha_ok && url_ok
+        });
+        if has_deb {
+            return validate_cli_discovered_version(&version);
+        }
+        last_err = format!(
+            "Grafana nightly '{version}' has no verified .deb package for arch '{grafana_arch}'"
+        );
+    }
+    Err(if last_err.is_empty() {
+        format!("no Grafana nightly version had a verified .deb for arch '{grafana_arch}'")
+    } else {
+        last_err
+    })
 }
 
 fn decode_cli_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -1796,7 +2130,9 @@ fn discover_cli_gitea_nightly(base_url: &str, host_arch: &str) -> Result<String,
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Gitea sigstore bundle missing verificationMaterial.certificate.rawBytes".to_string())?;
+        .ok_or_else(|| {
+            "Gitea sigstore bundle missing verificationMaterial.certificate.rawBytes".to_string()
+        })?;
     let cert_der = decode_cli_base64(raw_cert_b64)
         .map_err(|e| format!("invalid base64 in Gitea sigstore certificate: {e}"))?;
     const EXPECTED_IDENTITY: &[u8] =
@@ -1811,27 +2147,49 @@ fn discover_cli_gitea_nightly(base_url: &str, host_arch: &str) -> Result<String,
         );
     }
 
-    if let Some(digest_b64) = val
+    let msg_digest = val
         .get("messageSignature")
         .and_then(|ms| ms.get("messageDigest"))
-        .and_then(|md| md.get("digest"))
-        .and_then(|v| v.as_str())
-    {
-        let digest_bytes = decode_cli_base64(digest_b64)
-            .map_err(|e| format!("invalid base64 in Gitea sigstore messageDigest: {e}"))?;
-        if digest_bytes.len() != 32 {
+        .ok_or_else(|| {
+            "Gitea sigstore bundle missing messageSignature.messageDigest".to_string()
+        })?;
+    if let Some(alg) = msg_digest.get("algorithm").and_then(|v| v.as_str()) {
+        if alg != "SHA2_256" {
             return Err(format!(
-                "invalid Gitea sigstore messageDigest length {}",
-                digest_bytes.len()
+                "Gitea sigstore messageDigest has unsupported algorithm '{alg}'"
             ));
         }
     }
+    let digest_b64 = msg_digest
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Gitea sigstore bundle missing messageSignature.messageDigest.digest".to_string()
+        })?;
+    let digest_bytes = decode_cli_base64(digest_b64)
+        .map_err(|e| format!("invalid base64 in Gitea sigstore messageDigest: {e}"))?;
+    if digest_bytes.len() != 32 {
+        return Err(format!(
+            "invalid Gitea sigstore messageDigest length {}",
+            digest_bytes.len()
+        ));
+    }
 
     // Prefer Fulcio OIDs .1.13 (Source Repository Digest), .1.19 (v2), .1.10 (Build Signer Digest), .1.3 (Workflow SHA)
-    const FULCIO_OID_13: &[u8] = &[0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x0d];
-    const FULCIO_OID_19: &[u8] = &[0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x13];
-    const FULCIO_OID_10: &[u8] = &[0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x0a];
-    const FULCIO_OID_3: &[u8] = &[0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x03];
+    const FULCIO_OID_13: &[u8] = &[
+        0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x0d,
+    ];
+    const FULCIO_OID_19: &[u8] = &[
+        0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x13,
+    ];
+    const FULCIO_OID_10: &[u8] = &[
+        0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x0a,
+    ];
+    const FULCIO_OID_3: &[u8] = &[
+        0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x03,
+    ];
 
     let extract_der_sha40_after_oid = |oid: &[u8]| -> Option<String> {
         let pos = cert_der.windows(oid.len()).position(|w| w == oid)?;
@@ -1881,7 +2239,11 @@ fn discover_cli_gitea_nightly(base_url: &str, host_arch: &str) -> Result<String,
     validate_cli_discovered_version(&commit)
 }
 
-fn discover_cli_kasmvnc_preview(index_url: &str, host_arch: &str) -> Result<String, String> {
+fn discover_cli_kasmvnc_preview_with_os_release(
+    index_url: &str,
+    host_arch: &str,
+    os_release_path: &Path,
+) -> Result<String, String> {
     let kasm_arch = match host_arch {
         "x86_64" | "amd64" => "amd64",
         "aarch64" | "arm64" => "arm64",
@@ -1891,6 +2253,15 @@ fn discover_cli_kasmvnc_preview(index_url: &str, host_arch: &str) -> Result<Stri
             ));
         }
     };
+    if let Ok((distro, codename)) = parse_cli_os_release(os_release_path) {
+        if (distro == "debian" && codename == "bullseye")
+            || (distro == "ubuntu" && codename == "focal")
+        {
+            return Err(format!(
+                "KasmVNC preview builds require OpenSSL 3 and are unsupported on {distro} {codename}"
+            ));
+        }
+    }
     let html = http_get_text(index_url)?;
     let pattern = format!(
         r#"href=["']([^"']*?/kasmvnc/([0-9a-fA-F]{{40}})/(kasmvncserver_portable_([0-9]+\.[0-9]+\.[0-9]+)_master_([0-9a-fA-F]{{6}})_adapters_{}\.deb))["']"#,
@@ -1941,7 +2312,9 @@ fn discover_cli_kasmvnc_preview(index_url: &str, host_arch: &str) -> Result<Stri
             let host = rest.split('/').next().unwrap_or("");
             format!("{scheme}://{host}")
         } else {
-            return Err(format!("cannot resolve relative href '{href}' against '{index_url}'"));
+            return Err(format!(
+                "cannot resolve relative href '{href}' against '{index_url}'"
+            ));
         };
         format!("{origin}{href}")
     } else {
@@ -1951,7 +2324,10 @@ fn discover_cli_kasmvnc_preview(index_url: &str, host_arch: &str) -> Result<Stri
             .unwrap_or(index_url);
         format!("{base_dir}/{href}")
     };
-    let sha_url = format!("{deb_url}.sha256");
+    let sha_base = deb_url
+        .strip_suffix(".deb")
+        .ok_or_else(|| format!("unexpected KasmVNC preview URL '{deb_url}'"))?;
+    let sha_url = format!("{sha_base}.sha256");
     let sha_body = http_get_text(&sha_url)?;
     let sha_valid = sha_body.lines().any(|line| {
         let mut parts = line.split_whitespace();
@@ -2001,10 +2377,7 @@ pub(crate) fn resolve_cli_package_channel(
     pkg_id: &str,
     explicit_channel: Option<&str>,
 ) -> CliResult<String> {
-    let raw_channel = if let Some(ch) = explicit_channel
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let raw_channel = if let Some(ch) = explicit_channel.map(str::trim).filter(|s| !s.is_empty()) {
         ch.to_string()
     } else if let Ok(env_ch) = std::env::var("AF_UPDATE_CHANNEL") {
         let t = env_ch.trim();
@@ -2031,12 +2404,12 @@ pub(crate) fn resolve_cli_package_channel(
             .unwrap_or_else(|| af_models::UPDATE_CHANNEL_STABLE.to_string())
     };
 
-    let normalized = af_models::normalize_selected_channel(&raw_channel)
-        .map_err(CliError::Validation)?;
+    let normalized =
+        af_models::normalize_selected_channel(&raw_channel).map_err(CliError::Validation)?;
     if normalized == af_models::UPDATE_CHANNEL_NIGHTLY {
         if let Ok(raw_spec) = load_package_automation_spec(global, pkg_id) {
-            let automation: af_models::PackageAutomation =
-                serde_json::from_value(raw_spec).map_err(|e| {
+            let automation: af_models::PackageAutomation = serde_json::from_value(raw_spec)
+                .map_err(|e| {
                     CliError::Validation(format!(
                         "invalid package_automation entry for '{pkg_id}': {e}"
                     ))
@@ -2296,7 +2669,17 @@ fn discover_live_upstream_target_version_for_channel(
             if index_url.is_empty() {
                 return Err(format!("missing update_repo_url for '{}'", pkg_id));
             }
-            discover_cli_kasmvnc_preview(index_url, std::env::consts::ARCH)
+            let os_release_path = global
+                .root
+                .as_ref()
+                .map(|r| r.join("etc/os-release"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("/etc/os-release"));
+            discover_cli_kasmvnc_preview_with_os_release(
+                index_url,
+                std::env::consts::ARCH,
+                &os_release_path,
+            )
         }
         "vendor" => Err(format!(
             "package '{}' uses a multi-component vendor installer and does not support exact-version updates; use reinstall or the vendor updater instead",
@@ -2348,12 +2731,13 @@ fn validate_cli_package_target_policy_for_channel(
     channel: &str,
 ) -> CliResult<()> {
     let lock_name = resolve_package_lock_name(pkg_id);
-    let (source, update_package) = match load_effective_cli_package_for_channel(global, pkg_id, channel) {
-        Ok((pkg, _)) => (pkg.update_source, pkg.update_package),
-        Err(_) => resolve_cli_package_definition(global, pkg_id)
-            .map(|package| (package.update_source, package.update_package))
-            .unwrap_or_default(),
-    };
+    let (source, update_package) =
+        match load_effective_cli_package_for_channel(global, pkg_id, channel) {
+            Ok((pkg, _)) => (pkg.update_source, pkg.update_package),
+            Err(_) => resolve_cli_package_definition(global, pkg_id)
+                .map(|package| (package.update_source, package.update_package))
+                .unwrap_or_default(),
+        };
     af_runner::validate_package_target_policy(
         lock_name,
         &source,
@@ -2611,5 +2995,248 @@ mod tests {
             "unexpected error: {err}"
         );
         drop(srv);
+    }
+
+    fn spawn_cli_http_mock(
+        max_reqs: usize,
+        handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_reqs {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (code, body) = handler(path);
+                let reason = if code == 200 { "OK" } else { "Not Found" };
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn cli_github_nightly_never_hits_releases_latest_and_checks_host_arch_digest() {
+        let valid_sha = format!("sha256:{}", "a".repeat(64));
+        let hit_latest = Arc::new(AtomicUsize::new(0));
+        let hit_latest_srv = hit_latest.clone();
+        let sha_srv = valid_sha.clone();
+
+        let (base, srv) = spawn_cli_http_mock(4, move |path| {
+            if path.contains("/releases/latest") {
+                hit_latest_srv.fetch_add(1, Ordering::SeqCst);
+                return (500, "should not query /releases/latest for nightly".into());
+            }
+            if path.starts_with("/repos/nzbgetcom/nzbget/releases") {
+                return (
+                    200,
+                    serde_json::json!([
+                        {
+                            "tag_name": "testing",
+                            "draft": false,
+                            "prerelease": true,
+                            "assets": [
+                                {"name": "nzbget-27.0.0-testing-20261217-bin-linux.run", "digest": null},
+                                {"name": "nzbget-27.0.0-testing-20261216-bin-linux.run", "digest": sha_srv}
+                            ]
+                        }
+                    ])
+                    .to_string(),
+                );
+            }
+            (
+                200,
+                serde_json::json!([
+                    {
+                        "tag_name": "v0.2.3-nightly.26.1",
+                        "draft": false,
+                        "prerelease": true,
+                        "assets": [
+                            {"name": "mchub-v0.2.3-nightly.26.1-linux-x86_64.tar.gz", "digest": sha_srv}
+                        ]
+                    }
+                ])
+                .to_string(),
+            )
+        });
+
+        let nzb = discover_cli_github_release_for_spec_for_arch(
+            &base,
+            "nzbgetcom/nzbget",
+            "nightly",
+            r"^(v[0-9]+\.[0-9]+(\.[0-9]+)?|testing)$",
+            r"^nzbget-(?P<version>[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-testing-[0-9]{8})?)-bin-linux\.run$",
+            "semver",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(nzb, "27.0.0-testing-20261216");
+        assert_eq!(hit_latest.load(Ordering::SeqCst), 0);
+
+        let mc_ok = discover_cli_github_release_for_spec_for_arch(
+            &base,
+            "McEveritts/McHub",
+            "nightly",
+            "",
+            "",
+            "semver",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(mc_ok, "0.2.3-nightly.26.1");
+
+        // armhf lacks host-arch asset -> fails closed
+        assert!(discover_cli_github_release_for_spec_for_arch(
+            &base,
+            "McEveritts/McHub",
+            "nightly",
+            "",
+            "",
+            "semver",
+            "armhf",
+        )
+        .is_err());
+
+        drop(srv);
+    }
+
+    #[test]
+    fn cli_npm_grafana_kasmvnc_and_deb822_discovery_follow_channel_rules() {
+        // 1. npm 2-step dist-tags + version doc
+        let (npm_base, npm_srv) = spawn_cli_http_mock(2, |path| {
+            if path == "/-/package/@jesec%2Fflood/dist-tags" {
+                (
+                    200,
+                    r#"{"latest":"0.0.0-master.01f5a4a","master":"0.0.0-master.a4c37f4"}"#.into(),
+                )
+            } else if path == "/@jesec%2Fflood/0.0.0-master.a4c37f4" {
+                (
+                    200,
+                    serde_json::json!({
+                        "version": "0.0.0-master.a4c37f4",
+                        "dist": {
+                            "integrity": "sha512-xyz==",
+                            "tarball": "https://registry.npmjs.org/@jesec/flood/-/flood-0.0.0-master.a4c37f4.tgz"
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "not found".into())
+            }
+        });
+        assert_eq!(
+            discover_cli_npm_version(&npm_base, "@jesec/flood", "master").unwrap(),
+            "0.0.0-master.a4c37f4"
+        );
+        assert!(discover_cli_npm_version(&npm_base, "@jesec/flood", "latest").is_err());
+        drop(npm_srv);
+
+        // 2. Grafana Debian ordering + fallback
+        let valid_sha = "d".repeat(64);
+        let (gf_base, gf_srv) = spawn_cli_http_mock(3, move |path| {
+            if path == "/api/grafana/versions" {
+                (
+                    200,
+                    serde_json::json!({
+                        "items": [
+                            {"version": "13.4.0-49939552719", "channels": {"nightly": true}},
+                            {"version": "13.4.0-49950000000", "channels": {"nightly": true}},
+                            {"version": "13.5.0-1", "channels": {"nightly": true}}
+                        ]
+                    })
+                    .to_string(),
+                )
+            } else if path == "/api/grafana/versions/13.5.0-1/packages" {
+                (200, r#"{"items":[]}"#.into())
+            } else if path == "/api/grafana/versions/13.4.0-49950000000/packages" {
+                (
+                    200,
+                    serde_json::json!({
+                        "items": [{
+                            "os": "deb",
+                            "arch": "amd64",
+                            "sha256": valid_sha,
+                            "url": "https://dl.grafana.com/oss/release/grafana_13.4.0-49950000000_amd64.deb"
+                        }]
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "not found".into())
+            }
+        });
+        assert_eq!(
+            discover_cli_grafana_nightly(&format!("{gf_base}/api/grafana/versions"), "x86_64")
+                .unwrap(),
+            "13.4.0-49950000000"
+        );
+        drop(gf_srv);
+
+        // 3. KasmVNC sibling .sha256 (not .deb.sha256) + bullseye/focal rejection
+        let sha40 = "427f1df01244e072da1e606c1497a2596e9e5081";
+        let deb_name = format!(
+            "kasmvncserver_portable_1.5.3_master_{}_adapters_amd64.deb",
+            &sha40[..6]
+        );
+        let sha_path = format!(
+            "/kasmvnc/{sha40}/kasmvncserver_portable_1.5.3_master_{}_adapters_amd64.sha256",
+            &sha40[..6]
+        );
+        let html = format!(r#"<a href="/kasmvnc/{sha40}/{deb_name}">amd64</a>"#);
+        let sha_body = format!("{}  {deb_name}\n", "e".repeat(64));
+        let (kasm_base, kasm_srv) = spawn_cli_http_mock(2, move |path| {
+            if path == "/kasmvnc/preview-builds/index.html" {
+                (200, html.clone())
+            } else if path == sha_path {
+                (200, sha_body.clone())
+            } else {
+                (404, "not found".into())
+            }
+        });
+        let os_ok = std::env::temp_dir().join(format!("af-cli-osok-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&os_ok, "ID=debian\nVERSION_CODENAME=bookworm\n").unwrap();
+        assert_eq!(
+            discover_cli_kasmvnc_preview_with_os_release(
+                &format!("{kasm_base}/kasmvnc/preview-builds/index.html"),
+                "x86_64",
+                &os_ok,
+            )
+            .unwrap(),
+            format!("1.5.3-{sha40}")
+        );
+        let os_bull = std::env::temp_dir().join(format!("af-cli-osbull-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&os_bull, "ID=debian\nVERSION_CODENAME=bullseye\n").unwrap();
+        assert!(discover_cli_kasmvnc_preview_with_os_release(
+            &format!("{kasm_base}/kasmvnc/preview-builds/index.html"),
+            "x86_64",
+            &os_bull,
+        )
+        .unwrap_err()
+        .contains("OpenSSL 3"));
+        let _ = std::fs::remove_file(&os_ok);
+        let _ = std::fs::remove_file(&os_bull);
+        drop(kasm_srv);
+
+        // 4. deb822 CRLF + Jellyfin matching jellyfin-server version check
+        let crlf_index = "Package: jellyfin\r\nArchitecture: all\r\nVersion: 2026121421+deb12\r\n\r\nPackage: jellyfin-server\r\nArchitecture: amd64\r\nVersion: 2026121421+deb12\r\n";
+        assert_eq!(
+            parse_cli_deb822_max_version(crlf_index, "jellyfin", "amd64").unwrap(),
+            "2026121421+deb12"
+        );
+        assert!(parse_cli_deb822_max_version(crlf_index, "jellyfin", "armhf").is_err());
     }
 }

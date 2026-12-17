@@ -557,17 +557,19 @@ fn package_version_matches_target_supports_gitea_notifiarr_and_kasmvnc_nightly()
     // Gitea: <ver>+dev-<N>-g<short_sha> <-> 40-hex commit SHA (symmetric)
     let gitea_sha = "16dd9ee2a243503cec801788c0b041fddb0161d2";
     let gitea_dev = "29.0.0+dev-644-g16dd9ee2a2";
-    assert!(package_version_matches_target("gitea", gitea_dev, gitea_sha));
-    assert!(package_version_matches_target("gitea", gitea_sha, gitea_dev));
+    assert!(package_version_matches_target(
+        "gitea", gitea_dev, gitea_sha
+    ));
+    assert!(package_version_matches_target(
+        "gitea", gitea_sha, gitea_dev
+    ));
     assert!(!package_version_matches_target(
         "gitea",
         gitea_dev,
         "deadbeef2a243503cec801788c0b041fddb0161d"
     ));
     assert!(!package_version_matches_target(
-        "gitea",
-        "29.0.0",
-        gitea_sha
+        "gitea", "29.0.0", gitea_sha
     ));
 
     // Notifiarr: <X.Y.Z>-<rev> <-> <X.Y.Z>~<rev> (symmetric)
@@ -590,6 +592,23 @@ fn package_version_matches_target_supports_gitea_notifiarr_and_kasmvnc_nightly()
         "notifiarr",
         "0.10.3-3770",
         "0.10.2~3770"
+    ));
+
+    // Netdata: binary -v `<X.Y.Z>-<N>-nightly` <-> APT `<X.Y.Z>.<N>.nightly`
+    assert!(package_version_matches_target(
+        "netdata",
+        "2.13.0-573-nightly",
+        "2.13.0.573.nightly"
+    ));
+    assert!(package_version_matches_target(
+        "netdata",
+        "2.13.0.573.nightly",
+        "2.13.0-573-nightly"
+    ));
+    assert!(!package_version_matches_target(
+        "netdata",
+        "2.13.0-574-nightly",
+        "2.13.0.573.nightly"
     ));
 
     // KasmVNC: portable with provenance revision <-> synthetic <ver>-<sha40>

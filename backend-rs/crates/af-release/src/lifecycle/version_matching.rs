@@ -634,6 +634,32 @@ pub fn package_version_matches_target(package: &str, achieved: &str, expected: &
         return false;
     }
 
+    if package.eq_ignore_ascii_case("netdata") {
+        fn parse_netdata_nightly(s: &str) -> Option<(&str, &str)> {
+            let digits = |tok: &str| !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit());
+            if let Some(stem) = s.strip_suffix("-nightly") {
+                let (base, rev) = stem.rsplit_once('-')?;
+                if is_three_part_numeric(base) && digits(rev) {
+                    return Some((base, rev));
+                }
+            }
+            if let Some(stem) = s.strip_suffix(".nightly") {
+                let (base, rev) = stem.rsplit_once('.')?;
+                if is_three_part_numeric(base) && digits(rev) {
+                    return Some((base, rev));
+                }
+            }
+            None
+        }
+        if let (Some((a_base, a_rev)), Some((e_base, e_rev))) = (
+            parse_netdata_nightly(norm_ach),
+            parse_netdata_nightly(norm_exp),
+        ) {
+            return a_base == e_base && a_rev == e_rev;
+        }
+        return false;
+    }
+
     if !matches!(package, "kasmvnc" | "notifiarr") {
         return false;
     }
@@ -642,22 +668,14 @@ pub fn package_version_matches_target(package: &str, achieved: &str, expected: &
         if let (Some((a_rel, a_rev)), Some((e_rel, e_rev))) =
             (norm_ach.rsplit_once('-'), norm_exp.rsplit_once('~'))
         {
-            if is_three_part_numeric(a_rel)
-                && digits(a_rev)
-                && a_rel == e_rel
-                && a_rev == e_rev
-            {
+            if is_three_part_numeric(a_rel) && digits(a_rev) && a_rel == e_rel && a_rev == e_rev {
                 return true;
             }
         }
         if let (Some((a_rel, a_rev)), Some((e_rel, e_rev))) =
             (norm_ach.rsplit_once('~'), norm_exp.rsplit_once('-'))
         {
-            if is_three_part_numeric(a_rel)
-                && digits(a_rev)
-                && a_rel == e_rel
-                && a_rev == e_rev
-            {
+            if is_three_part_numeric(a_rel) && digits(a_rev) && a_rel == e_rel && a_rev == e_rev {
                 return true;
             }
         }
@@ -675,7 +693,5 @@ pub fn package_version_matches_target(package: &str, achieved: &str, expected: &
     let Some((release, revision)) = norm_ach.rsplit_once('-') else {
         return false;
     };
-    digits(revision)
-        && is_three_part_numeric(release)
-        && versions_match_target(release, expected)
+    digits(revision) && is_three_part_numeric(release) && versions_match_target(release, expected)
 }

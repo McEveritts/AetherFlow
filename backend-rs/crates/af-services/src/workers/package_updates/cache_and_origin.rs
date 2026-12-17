@@ -706,7 +706,8 @@ pub fn sanitize_source_key_for_persistence(raw_key: &str) -> String {
             {
                 let first = sanitize_api_base_for_source_key(parts[0]);
                 let extra_suffix = if parts.len() >= 2 {
-                    let tail: Vec<String> = parts[1..].iter().map(|p| p.trim().to_string()).collect();
+                    let tail: Vec<String> =
+                        parts[1..].iter().map(|p| p.trim().to_string()).collect();
                     format!("|{}", tail.join("|"))
                 } else {
                     String::new()
@@ -837,7 +838,8 @@ pub fn canonical_update_source_key(github_api_base: &str, pkg: &Package) -> Stri
             format!("npm:{}|{}", npm_pkg, npm_dist_tag.to_ascii_lowercase())
         }
         "oci" => {
-            let repo_url = sanitize_api_base_for_source_key(&pkg.update_repo_url).to_ascii_lowercase();
+            let repo_url =
+                sanitize_api_base_for_source_key(&pkg.update_repo_url).to_ascii_lowercase();
             format!("oci:{}|{}", repo_url, oci_tag)
         }
         "grafana" => {
@@ -1036,7 +1038,8 @@ mod channel_cache_key_tests {
         nightly_gh.active_channel_spec = Some(PackageChannelSpec {
             label: "Nightly".into(),
             tag_pattern: "^testing$".into(),
-            asset_pattern: r"nzbget-(?P<version>[0-9]+\.[0-9]+\.[0-9]+-testing-[0-9]{8})-bin-linux\.run".into(),
+            asset_pattern:
+                r"nzbget-(?P<version>[0-9]+\.[0-9]+\.[0-9]+-testing-[0-9]{8})-bin-linux\.run".into(),
             version_scheme: "semver".into(),
             ..Default::default()
         });
@@ -1098,7 +1101,10 @@ mod channel_cache_key_tests {
         let ka = canonical_update_source_key(api, &apt_a);
         let kb = canonical_update_source_key(api, &apt_b);
         assert_ne!(ka, kb);
-        assert!(ka.starts_with("apt_remote:") && ka.ends_with("|nightly"), "got {ka}");
+        assert!(
+            ka.starts_with("apt_remote:") && ka.ends_with("|nightly"),
+            "got {ka}"
+        );
         assert_eq!(sanitize_source_key_for_persistence(&ka), ka);
 
         let npm_pkg = Package {
@@ -1133,7 +1139,10 @@ mod channel_cache_key_tests {
             ..Default::default()
         };
         let k_oci = canonical_update_source_key(api, &oci_pkg);
-        assert!(k_oci.starts_with("oci:") && k_oci.ends_with("|testing|nightly"), "got {k_oci}");
+        assert!(
+            k_oci.starts_with("oci:") && k_oci.ends_with("|testing|nightly"),
+            "got {k_oci}"
+        );
         assert_eq!(sanitize_source_key_for_persistence(&k_oci), k_oci);
 
         // 4. Cache keys isolate branch and github spec patterns

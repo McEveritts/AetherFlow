@@ -845,6 +845,7 @@ fn can_stop_github_release_pagination_early(
     best_version: Option<&str>,
     best_ts: Option<chrono::DateTime<chrono::Utc>>,
     page_last_eligible_version: Option<&str>,
+    version_scheme: &str,
 ) -> bool {
     let (Some(best_ver), Some(best_ts)) = (best_version, best_ts) else {
         return false;
@@ -855,7 +856,8 @@ fn can_stop_github_release_pagination_early(
     let age_span = best_ts.signed_duration_since(last_ts);
     if age_span >= chrono::Duration::hours(24)
         && page_last_eligible_version.is_some_and(|v| {
-            af_release::lifecycle::compare_versions(v, best_ver) == std::cmp::Ordering::Less
+            compare_versions_for_channel_scheme(v, best_ver, version_scheme)
+                == std::cmp::Ordering::Less
         })
     {
         return true;
@@ -1230,6 +1232,7 @@ pub async fn detect_latest_listenarr_release_for_arch(
             best_candidate.as_ref().map(|(v, _, _, _)| v.as_str()),
             best_candidate.as_ref().and_then(|(_, _, _, ts)| *ts),
             page_last_eligible_version.as_deref(),
+            "",
         )
     })
     .await?;
@@ -1272,6 +1275,186 @@ pub async fn detect_latest_github_release_for_channel(
     detect_latest_github_release_for_spec(client, github_api_base, repo, channel, "", "", "").await
 }
 
+/// Verifies that a non-stable GitHub release carries an official host-arch
+/// artifact with a valid `sha256:<64-hex>` GitHub asset digest before it can
+/// be offered as a nightly update. Source/registry-installed repos that attach
+/// zero GitHub assets (`home-assistant/core`, `thelounge/thelounge`) are exempt.
+fn github_nightly_release_has_verified_host_arch_asset(
+    repo: &str,
+    rel: &GitHubReleaseResponse,
+    version: &str,
+    asset_re: Option<&Regex>,
+    host_arch: &str,
+) -> bool {
+    let has_sha =
+        |asset: &GitHubReleaseAsset| asset.digest.as_deref().is_some_and(is_sha256_digest);
+    let repo_lower = repo.trim().to_ascii_lowercase();
+    let tag = rel.tag_name.trim();
+
+    match repo_lower.as_str() {
+        // Installed from PyPI / npm; GitHub Releases carry zero binary assets.
+        "home-assistant/core" | "thelounge/thelounge" => true,
+        "sonarr/sonarr" | "radarr/radarr" | "lidarr/lidarr" | "prowlarr/prowlarr" => {
+            let title = match repo_lower.as_str() {
+                "sonarr/sonarr" => "Sonarr",
+                "radarr/radarr" => "Radarr",
+                "lidarr/lidarr" => "Lidarr",
+                _ => "Prowlarr",
+            };
+            let servarr_arch = match host_arch {
+                "x86_64" | "amd64" => "x64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "arm",
+                _ => return false,
+            };
+            let prefix = format!("{title}.");
+            let suffixes = [
+                format!(".{version}.linux-core-{servarr_arch}.tar.gz"),
+                format!(".{version}.linux-{servarr_arch}.tar.gz"),
+            ];
+            rel.assets.iter().any(|asset| {
+                has_sha(asset)
+                    && asset.name.trim().strip_prefix(&prefix).is_some_and(|rest| {
+                        suffixes.iter().any(|suf| {
+                            rest.strip_suffix(suf)
+                                .is_some_and(super::servarr::valid_branch)
+                        })
+                    })
+            })
+        }
+        "morpheus65535/bazarr" => rel
+            .assets
+            .iter()
+            .any(|asset| has_sha(asset) && asset.name.trim() == "bazarr.zip"),
+        "adguardteam/adguardhome" => {
+            let agh_arch = match host_arch {
+                "x86_64" | "amd64" => "amd64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "armv7",
+                _ => return false,
+            };
+            let expected = format!("AdGuardHome_linux_{agh_arch}.tar.gz");
+            rel.assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+        }
+        "duplicati/duplicati" => {
+            let dup_arch = match host_arch {
+                "x86_64" | "amd64" => "linux-x64",
+                "aarch64" | "arm64" => "linux-arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "linux-arm7",
+                _ => return false,
+            };
+            let gui = format!("-{dup_arch}-gui.deb");
+            let cli = format!("-{dup_arch}-cli.deb");
+            rel.assets.iter().any(|asset| {
+                let name = asset.name.trim();
+                has_sha(asset) && (name.ends_with(&gui) || name.ends_with(&cli))
+            })
+        }
+        "mediabrowser/emby.releases" => {
+            let deb_arch = match host_arch {
+                "x86_64" | "amd64" => "amd64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "armhf",
+                _ => return false,
+            };
+            let expected = format!("emby-server-deb_{version}_{deb_arch}.deb");
+            rel.assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+        }
+        "mceveritts/mchub" => {
+            let mh_arch = match host_arch {
+                "x86_64" | "amd64" => "x86_64",
+                "aarch64" | "arm64" => "aarch64",
+                _ => return false,
+            };
+            let expected = format!("mchub-v{version}-linux-{mh_arch}.tar.gz");
+            rel.assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+        }
+        "nextcloud-releases/server" => {
+            let zip_name = format!("nextcloud-{version}.zip");
+            let bz2_name = format!("nextcloud-{version}.tar.bz2");
+            rel.assets.iter().any(|asset| {
+                let name = asset.name.trim();
+                has_sha(asset)
+                    && (name.eq_ignore_ascii_case(&zip_name)
+                        || name.eq_ignore_ascii_case(&bz2_name))
+            })
+        }
+        "nzbgetcom/nzbget" => rel.assets.iter().any(|asset| {
+            let name = asset.name.trim();
+            has_sha(asset) && asset_re.is_none_or(|re| re.is_match(name))
+        }),
+        "ombi-app/ombi" => {
+            let ombi_arch = match host_arch {
+                "x86_64" | "amd64" => "x64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "arm",
+                _ => return false,
+            };
+            let expected = format!("linux-{ombi_arch}.tar.gz");
+            rel.assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+        }
+        "paperless-ngx/paperless-ngx" => {
+            let by_tag = format!("paperless-ngx-{tag}.tar.xz");
+            let by_ver = format!("paperless-ngx-v{version}.tar.xz");
+            rel.assets.iter().any(|asset| {
+                let name = asset.name.trim();
+                has_sha(asset) && (name == by_tag || name == by_ver)
+            })
+        }
+        "prometheus/prometheus" => {
+            let prom_arch = match host_arch {
+                "x86_64" | "amd64" => "amd64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "armv7",
+                _ => return false,
+            };
+            let expected = format!("prometheus-{version}.linux-{prom_arch}.tar.gz");
+            rel.assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+        }
+        "autobrr/qui" => {
+            let qui_arch = match host_arch {
+                "x86_64" | "amd64" => "linux_x86_64",
+                "aarch64" | "arm64" => "linux_arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "linux_arm",
+                _ => return false,
+            };
+            let expected = format!("qui_{version}_{qui_arch}.tar.gz");
+            rel.assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+        }
+        "sabnzbd/sabnzbd" => {
+            let by_tag = format!("SABnzbd-{tag}-src.tar.gz");
+            let by_ver = format!("SABnzbd-{version}-src.tar.gz");
+            rel.assets.iter().any(|asset| {
+                let name = asset.name.trim();
+                has_sha(asset) && (name == by_tag || name == by_ver)
+            })
+        }
+        _ => {
+            if let Some(re) = asset_re {
+                rel.assets
+                    .iter()
+                    .any(|asset| has_sha(asset) && re.is_match(asset.name.trim()))
+            } else if !rel.assets.is_empty() {
+                rel.assets.iter().any(has_sha)
+            } else {
+                true
+            }
+        }
+    }
+}
+
 pub async fn detect_latest_github_release_for_spec(
     client: &reqwest::Client,
     github_api_base: &str,
@@ -1280,6 +1463,30 @@ pub async fn detect_latest_github_release_for_spec(
     tag_pattern: &str,
     asset_pattern: &str,
     version_scheme: &str,
+) -> anyhow::Result<(String, String, String)> {
+    detect_latest_github_release_for_spec_for_arch(
+        client,
+        github_api_base,
+        repo,
+        channel,
+        tag_pattern,
+        asset_pattern,
+        version_scheme,
+        env::consts::ARCH,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::workers) async fn detect_latest_github_release_for_spec_for_arch(
+    client: &reqwest::Client,
+    github_api_base: &str,
+    repo: &str,
+    channel: &str,
+    tag_pattern: &str,
+    asset_pattern: &str,
+    version_scheme: &str,
+    host_arch: &str,
 ) -> anyhow::Result<(String, String, String)> {
     if repo.trim().is_empty() {
         anyhow::bail!("missing GitHub repo");
@@ -1312,7 +1519,7 @@ pub async fn detect_latest_github_release_for_spec(
         .as_ref()
         .is_some_and(|re| re.capture_names().any(|n| n == Some("version")));
 
-    let cache_key = github_release_cache_key_for_spec(
+    let mut cache_key = github_release_cache_key_for_spec(
         github_api_base,
         clean_repo,
         effective_channel,
@@ -1320,6 +1527,9 @@ pub async fn detect_latest_github_release_for_spec(
         asset_pattern_trimmed,
         scheme_trimmed,
     );
+    if host_arch != env::consts::ARCH {
+        cache_key.push_str(&format!("|arch={host_arch}"));
+    }
 
     if let Some(cached) = lookup_github_release_cache_or_budget_refresh(
         github_api_base,
@@ -1369,6 +1579,10 @@ pub async fn detect_latest_github_release_for_spec(
                     if asset_has_version_group {
                         let mut best_asset_ver: Option<String> = None;
                         for asset in &rel.assets {
+                            if !is_stable && !asset.digest.as_deref().is_some_and(is_sha256_digest)
+                            {
+                                continue;
+                            }
                             if let Some(caps) = re.captures(asset.name.trim()) {
                                 if let Some(m) = caps.name("version") {
                                     if let Ok(valid_ver) = validate_discovered_version(m.as_str()) {
@@ -1391,7 +1605,10 @@ pub async fn detect_latest_github_release_for_spec(
                         };
                         v
                     } else {
-                        if !rel.assets.iter().any(|a| re.is_match(a.name.trim())) {
+                        if !rel.assets.iter().any(|a| {
+                            re.is_match(a.name.trim())
+                                && (is_stable || a.digest.as_deref().is_some_and(is_sha256_digest))
+                        }) {
                             continue;
                         }
                         extract_version_or_normalized(tag)
@@ -1404,6 +1621,17 @@ pub async fn detect_latest_github_release_for_spec(
                     continue;
                 }
                 if !is_stable && validate_discovered_version(&version).is_err() {
+                    continue;
+                }
+                if !is_stable
+                    && !github_nightly_release_has_verified_host_arch_asset(
+                        clean_repo,
+                        rel,
+                        &version,
+                        asset_re.as_ref(),
+                        host_arch,
+                    )
+                {
                     continue;
                 }
 
@@ -1462,6 +1690,7 @@ pub async fn detect_latest_github_release_for_spec(
                 best_candidate.as_ref().map(|(v, _, _, _)| v.as_str()),
                 best_candidate.as_ref().and_then(|(_, _, _, ts)| *ts),
                 page_last_eligible_version.as_deref(),
+                scheme_trimmed,
             )
         },
     )
@@ -1838,8 +2067,10 @@ async fn resolve_oci_image_config(
                 .get(reqwest::header::WWW_AUTHENTICATE)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| anyhow::anyhow!("{label_ctx} 401 without WWW-Authenticate"))?;
-            let (realm, service, scope) = parse_www_authenticate_bearer(www_auth)
-                .ok_or_else(|| anyhow::anyhow!("{label_ctx} unsupported WWW-Authenticate header"))?;
+            let (realm, service, scope) =
+                parse_www_authenticate_bearer(www_auth).ok_or_else(|| {
+                    anyhow::anyhow!("{label_ctx} unsupported WWW-Authenticate header")
+                })?;
             let mut token_url = ensure_safe_upstream_url(&realm)?;
             {
                 let mut pairs = token_url.query_pairs_mut();
@@ -1849,14 +2080,9 @@ async fn resolve_oci_image_config(
                 let eff_scope = scope.unwrap_or_else(|| format!("repository:{repo_path}:pull"));
                 pairs.append_pair("scope", &eff_scope);
             }
-            let (tok_status, _, tok_body) = fetch_bounded_upstream(
-                client,
-                token_url.as_str(),
-                &[],
-                None,
-                MAX_OCI_JSON_BYTES,
-            )
-            .await?;
+            let (tok_status, _, tok_body) =
+                fetch_bounded_upstream(client, token_url.as_str(), &[], None, MAX_OCI_JSON_BYTES)
+                    .await?;
             anyhow::ensure!(
                 tok_status.is_success(),
                 "OCI token endpoint returned {tok_status} for {repo_path}"
@@ -2150,7 +2376,9 @@ pub async fn detect_latest_oci_image_version(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("OCI image missing org.opencontainers.image.version label"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("OCI image missing org.opencontainers.image.version label")
+        })?;
     let stripped = raw_version
         .strip_prefix('v')
         .or_else(|| raw_version.strip_prefix('V'))
@@ -2306,11 +2534,10 @@ pub(in crate::workers) fn parse_deb822_max_package_version(
     flush(&mut cur_pkg, &mut cur_arch, &mut cur_ver, &mut stanzas);
 
     // Jellyfin unstable's `jellyfin` metapackage is Architecture: all, so it appears even in
-    // binary-armhf/Packages where `jellyfin-server` has no armhf build. When any `jellyfin-server`
-    // or `jellyfin-web` stanza is present or the package is jellyfin on armhf, require matching
-    // arch-specific `jellyfin-server` at the same version so uninstallable arches fail closed.
-    let require_jellyfin_server = package_name == "jellyfin"
-        && (deb_arch == "armhf" || stanzas.iter().any(|(p, _, _)| p == "jellyfin-server"));
+    // binary-armhf/Packages where `jellyfin-server` has no armhf build. Always require a
+    // host-arch `jellyfin-server` stanza matching the exact same Version so uninstallable
+    // architectures fail closed.
+    let require_jellyfin_server = package_name == "jellyfin";
 
     for (pkg, arch, ver) in &stanzas {
         if pkg != package_name {
@@ -2331,9 +2558,9 @@ pub(in crate::workers) fn parse_deb822_max_package_version(
         {
             continue;
         }
-        let replace = best.as_deref().is_none_or(|cur| {
-            compare_debian_versions_str(ver, cur) == std::cmp::Ordering::Greater
-        });
+        let replace = best
+            .as_deref()
+            .is_none_or(|cur| compare_debian_versions_str(ver, cur) == std::cmp::Ordering::Greater);
         if replace {
             best = Some(ver.clone());
         }
@@ -2523,6 +2750,7 @@ pub(in crate::workers) async fn detect_latest_npm_version_from_registry(
     );
     anyhow::ensure!(
         !tag.is_empty()
+            && tag != "latest"
             && tag.len() <= 64
             && tag
                 .chars()
@@ -2532,43 +2760,66 @@ pub(in crate::workers) async fn detect_latest_npm_version_from_registry(
     );
 
     let encoded_pkg = pkg.replace('/', "%2F");
-    let url = format!("{}/{}", registry_base.trim_end_matches('/'), encoded_pkg);
-    let (status, _, body) = fetch_bounded_upstream(
+    let base = registry_base.trim_end_matches('/');
+    // Step 1: fetch the tiny dist-tags map (`/-/package/<encoded>/dist-tags`)
+    // instead of the multi-megabyte full packument.
+    let tags_url = format!("{base}/-/package/{encoded_pkg}/dist-tags");
+    let (tags_status, _, tags_body) = fetch_bounded_upstream(
         client,
-        &url,
-        &[("Accept", "application/vnd.npm.install-v1+json")],
+        &tags_url,
+        &[("Accept", "application/json")],
         None,
         MAX_NPM_METADATA_BYTES,
     )
     .await?;
-    anyhow::ensure!(status.is_success(), "npm registry returned HTTP {status}");
-
-    let meta: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("decode npm JSON: {e}"))?;
-    let raw_version = meta
-        .get("dist-tags")
-        .and_then(|dt| dt.get(tag))
+    anyhow::ensure!(
+        tags_status.is_success(),
+        "npm dist-tags request returned HTTP {tags_status}"
+    );
+    let dist_tags: serde_json::Value = serde_json::from_slice(&tags_body)
+        .map_err(|e| anyhow::anyhow!("decode npm dist-tags JSON: {e}"))?;
+    let raw_version = dist_tags
+        .get(tag)
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("npm dist-tag {:?} not found for {}", tag, pkg))?;
     let version = validate_discovered_version(raw_version)?;
 
-    let dist = meta
-        .get("versions")
-        .and_then(|vs| vs.get(&version))
-        .and_then(|v| v.get("dist"))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "npm registry missing versions[{:?}].dist for {}",
-                version,
-                pkg
-            )
-        })?;
+    // Step 2: fetch only the single version document (`/<encoded>/<version>`)
+    // to verify `dist.integrity` and `dist.tarball`.
+    let ver_url = format!("{base}/{encoded_pkg}/{version}");
+    let (ver_status, ver_headers, ver_body) = fetch_bounded_upstream(
+        client,
+        &ver_url,
+        &[("Accept", "application/json")],
+        None,
+        MAX_NPM_METADATA_BYTES,
+    )
+    .await?;
+    anyhow::ensure!(
+        ver_status.is_success(),
+        "npm version document request returned HTTP {ver_status}"
+    );
+    let ver_doc: serde_json::Value = serde_json::from_slice(&ver_body)
+        .map_err(|e| anyhow::anyhow!("decode npm version JSON: {e}"))?;
+    if let Some(doc_ver) = ver_doc.get("version").and_then(|v| v.as_str()) {
+        anyhow::ensure!(
+            doc_ver.trim() == version,
+            "npm version document mismatch: expected {version}, got {doc_ver}"
+        );
+    }
+    let dist = ver_doc
+        .get("dist")
+        .ok_or_else(|| anyhow::anyhow!("npm registry missing dist metadata for {pkg}@{version}"))?;
     let integrity = dist
         .get("integrity")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_whitespace()))
-        .ok_or_else(|| anyhow::anyhow!("npm version {version} missing dist.integrity"))?;
+        .filter(|s| {
+            !s.is_empty()
+                && !s.chars().any(|c| c.is_whitespace())
+                && (s.starts_with("sha512-") || s.starts_with("sha256-"))
+        })
+        .ok_or_else(|| anyhow::anyhow!("npm version {version} missing valid dist.integrity"))?;
     let _ = integrity;
     let tarball = dist
         .get("tarball")
@@ -2578,15 +2829,8 @@ pub(in crate::workers) async fn detect_latest_npm_version_from_registry(
         .ok_or_else(|| anyhow::anyhow!("npm version {version} missing dist.tarball"))?;
     ensure_safe_upstream_url(tarball)?;
 
-    let observed_at = meta
-        .get("time")
-        .and_then(|t| t.get(&version))
-        .and_then(|v| v.as_str())
-        .or_else(|| meta.get("modified").and_then(|v| v.as_str()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    let observed_at =
+        parse_last_modified_rfc3339(&ver_headers).unwrap_or_else(|| Utc::now().to_rfc3339());
     let release_url = format!("https://www.npmjs.com/package/{pkg}/v/{version}");
     Ok((version, release_url, observed_at))
 }
@@ -2628,7 +2872,7 @@ pub async fn detect_latest_grafana_nightly_version(
         .and_then(|v| v.as_array())
         .ok_or_else(|| anyhow::anyhow!("Grafana versions response missing items array"))?;
 
-    let mut best: Option<(String, String)> = None;
+    let mut candidates: Vec<(String, String)> = Vec::new();
     for item in items {
         let is_nightly = item
             .get("channels")
@@ -2653,66 +2897,85 @@ pub async fn detect_latest_grafana_nightly_version(
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        let replace = best.as_ref().is_none_or(|(cur_ver, _)| {
-            af_release::lifecycle::compare_versions(&ver, cur_ver) == std::cmp::Ordering::Greater
-        });
-        if replace {
-            best = Some((ver, release_date));
+        if !candidates.iter().any(|(v, _)| v == &ver) {
+            candidates.push((ver, release_date));
         }
     }
+    anyhow::ensure!(!candidates.is_empty(), "no Grafana nightly versions found");
+    candidates.sort_by(|(a, _), (b, _)| compare_debian_versions_str(b, a));
 
-    let (version, release_date) =
-        best.ok_or_else(|| anyhow::anyhow!("no Grafana nightly versions found"))?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for (version, release_date) in candidates.into_iter().take(5) {
+        let pkgs_url = format!("{base_url}/{version}/packages");
+        let (pkg_status, _, pkg_body) = match fetch_bounded_upstream(
+            client,
+            &pkgs_url,
+            &[("Accept", "application/json")],
+            None,
+            MAX_GRAFANA_JSON_BYTES,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if !pkg_status.is_success() {
+            last_err = Some(anyhow::anyhow!(
+                "Grafana packages API for {version} returned HTTP {pkg_status}"
+            ));
+            continue;
+        }
+        let pkgs_payload: serde_json::Value = match serde_json::from_slice(&pkg_body) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(anyhow::anyhow!("decode Grafana packages JSON: {e}"));
+                continue;
+            }
+        };
+        let Some(pkg_items) = pkgs_payload.get("items").and_then(|v| v.as_array()) else {
+            last_err = Some(anyhow::anyhow!(
+                "Grafana packages response missing items array for {version}"
+            ));
+            continue;
+        };
 
-    let pkgs_url = format!("{base_url}/{version}/packages");
-    let (pkg_status, _, pkg_body) = fetch_bounded_upstream(
-        client,
-        &pkgs_url,
-        &[("Accept", "application/json")],
-        None,
-        MAX_GRAFANA_JSON_BYTES,
-    )
-    .await?;
-    anyhow::ensure!(
-        pkg_status.is_success(),
-        "Grafana packages API for {version} returned HTTP {pkg_status}"
-    );
-    let pkgs_payload: serde_json::Value = serde_json::from_slice(&pkg_body)
-        .map_err(|e| anyhow::anyhow!("decode Grafana packages JSON: {e}"))?;
-    let pkg_items = pkgs_payload
-        .get("items")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow::anyhow!("Grafana packages response missing items array"))?;
+        let has_verified_deb = pkg_items.iter().any(|p| {
+            let os_ok = p.get("os").and_then(|v| v.as_str()) == Some("deb");
+            let arch_ok = p.get("arch").and_then(|v| v.as_str()) == Some(gf_arch);
+            let sha_ok = p
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            let url_ok = p
+                .get("url")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| ensure_safe_upstream_url(u).is_ok());
+            os_ok && arch_ok && sha_ok && url_ok
+        });
+        if has_verified_deb {
+            let observed_at = if release_date.is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                release_date
+            };
+            return Ok((
+                version,
+                "https://grafana.com/grafana/download?version=nightly".to_string(),
+                observed_at,
+            ));
+        }
+        last_err = Some(anyhow::anyhow!(
+            "Grafana nightly {version} has no verified .deb package with sha256 for arch '{gf_arch}'"
+        ));
+    }
 
-    let has_verified_deb = pkg_items.iter().any(|p| {
-        let os_ok = p.get("os").and_then(|v| v.as_str()) == Some("deb");
-        let arch_ok = p.get("arch").and_then(|v| v.as_str()) == Some(gf_arch);
-        let sha_ok = p
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-        let url_ok = p
-            .get("url")
-            .and_then(|v| v.as_str())
-            .is_some_and(|u| ensure_safe_upstream_url(u).is_ok());
-        os_ok && arch_ok && sha_ok && url_ok
-    });
-    anyhow::ensure!(
-        has_verified_deb,
-        "Grafana nightly {version} has no verified .deb package with sha256 for arch '{gf_arch}'"
-    );
-
-    let observed_at = if release_date.is_empty() {
-        Utc::now().to_rfc3339()
-    } else {
-        release_date
-    };
-    Ok((
-        version,
-        "https://grafana.com/grafana/download?version=nightly".to_string(),
-        observed_at,
-    ))
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!("no Grafana nightly version had a verified .deb for arch '{gf_arch}'")
+    }))
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -2815,7 +3078,9 @@ pub(in crate::workers) fn extract_gitea_nightly_commit_from_sigstore(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            anyhow::anyhow!("Gitea sigstore bundle missing verificationMaterial.certificate.rawBytes")
+            anyhow::anyhow!(
+                "Gitea sigstore bundle missing verificationMaterial.certificate.rawBytes"
+            )
         })?;
     let cert_der = base64::engine::general_purpose::STANDARD
         .decode(cert_b64)
@@ -2826,21 +3091,35 @@ pub(in crate::workers) fn extract_gitea_nightly_commit_from_sigstore(
         "Gitea sigstore certificate missing required release-nightly workflow identity"
     );
 
-    if let Some(digest_b64) = bundle
+    let msg_digest = bundle
         .get("messageSignature")
         .and_then(|m| m.get("messageDigest"))
-        .and_then(|d| d.get("digest"))
-        .and_then(|v| v.as_str())
-    {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(digest_b64.trim())
-            .map_err(|e| anyhow::anyhow!("base64 decode Gitea messageDigest: {e}"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("Gitea sigstore bundle missing messageSignature.messageDigest")
+        })?;
+    if let Some(alg) = msg_digest.get("algorithm").and_then(|v| v.as_str()) {
         anyhow::ensure!(
-            decoded.len() == 32,
-            "Gitea sigstore messageDigest must be 32 bytes (got {})",
-            decoded.len()
+            alg == "SHA2_256",
+            "Gitea sigstore messageDigest has unsupported algorithm {:?}",
+            alg
         );
     }
+    let digest_b64 = msg_digest
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Gitea sigstore bundle missing messageSignature.messageDigest.digest")
+        })?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(digest_b64)
+        .map_err(|e| anyhow::anyhow!("base64 decode Gitea messageDigest: {e}"))?;
+    anyhow::ensure!(
+        decoded.len() == 32,
+        "Gitea sigstore messageDigest must be 32 bytes (got {})",
+        decoded.len()
+    );
 
     let commit = [
         FULCIO_OID_SOURCE_DIGEST,
@@ -2969,6 +3248,23 @@ pub async fn detect_latest_kasmvnc_preview_version(
     update_repo: &str,
     host_arch: &str,
 ) -> anyhow::Result<(String, String, String)> {
+    detect_latest_kasmvnc_preview_version_with_os_release(
+        client,
+        index_url,
+        update_repo,
+        host_arch,
+        Path::new("/etc/os-release"),
+    )
+    .await
+}
+
+pub(in crate::workers) async fn detect_latest_kasmvnc_preview_version_with_os_release(
+    client: &reqwest::Client,
+    index_url: &str,
+    update_repo: &str,
+    host_arch: &str,
+    os_release_path: &Path,
+) -> anyhow::Result<(String, String, String)> {
     let deb_arch = match host_arch {
         "x86_64" | "amd64" => "amd64",
         "aarch64" | "arm64" => "arm64",
@@ -2976,6 +3272,17 @@ pub async fn detect_latest_kasmvnc_preview_version(
             "KasmVNC master preview builds support linux/amd64 and linux/arm64 only (host arch: {other})"
         ),
     };
+    if let Ok(os_info) = parse_os_release_file(os_release_path) {
+        if (os_info.distro == "debian" && os_info.codename == "bullseye")
+            || (os_info.distro == "ubuntu" && os_info.codename == "focal")
+        {
+            anyhow::bail!(
+                "KasmVNC master preview builds require OpenSSL 3 and are unsupported on {} {}",
+                os_info.distro,
+                os_info.codename
+            );
+        }
+    }
     let eff_index_url = if index_url.trim().is_empty() {
         "https://kasmweb-build-artifacts.s3.amazonaws.com/kasmvnc/preview-builds/index.html"
     } else {
@@ -3323,5 +3630,794 @@ mod silo_oci_tests {
             failures.len(),
             failures
         );
+    }
+}
+
+#[cfg(test)]
+mod channel_discovery_fixture_tests {
+    use super::*;
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::get,
+        Router,
+    };
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write as _;
+
+    async fn start_mock_http(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn sha256_prefixed(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    }
+
+    #[tokio::test]
+    async fn github_nightly_supports_patterns_named_version_pep440_and_host_arch_digests() {
+        let valid_sha = format!("sha256:{}", "a".repeat(64));
+        let valid_sha_for_nzb = valid_sha.clone();
+        let valid_sha_for_sab = valid_sha.clone();
+        let valid_sha_for_mc = valid_sha.clone();
+
+        let router = Router::new()
+            .route(
+                "/repos/nzbgetcom/nzbget/releases",
+                get(move || {
+                    let digest = valid_sha_for_nzb.clone();
+                    async move {
+                        serde_json::json!([
+                            {
+                                "tag_name": "testing",
+                                "draft": false,
+                                "prerelease": true,
+                                "html_url": "https://github.com/nzbgetcom/nzbget/releases/tag/testing",
+                                "assets": [
+                                    {
+                                        "name": "nzbget-27.0.0-testing-20261217-bin-linux.run",
+                                        "browser_download_url": "https://github.com/nzbgetcom/nzbget/releases/download/testing/nzbget-27.0.0-testing-20261217-bin-linux.run",
+                                        "digest": null
+                                    },
+                                    {
+                                        "name": "nzbget-27.0.0-testing-20261216-bin-linux.run",
+                                        "browser_download_url": "https://github.com/nzbgetcom/nzbget/releases/download/testing/nzbget-27.0.0-testing-20261216-bin-linux.run",
+                                        "digest": digest
+                                    }
+                                ]
+                            },
+                            {
+                                "tag_name": "v26.3",
+                                "draft": false,
+                                "prerelease": false,
+                                "html_url": "https://github.com/nzbgetcom/nzbget/releases/tag/v26.3",
+                                "assets": [
+                                    {
+                                        "name": "nzbget-26.3-bin-linux.run",
+                                        "browser_download_url": "https://github.com/nzbgetcom/nzbget/releases/download/v26.3/nzbget-26.3-bin-linux.run",
+                                        "digest": digest
+                                    }
+                                ]
+                            }
+                        ])
+                        .to_string()
+                    }
+                }),
+            )
+            .route(
+                "/repos/sabnzbd/sabnzbd/releases",
+                get(move || {
+                    let digest = valid_sha_for_sab.clone();
+                    async move {
+                        serde_json::json!([
+                            {
+                                "tag_name": "5.2.0RC4",
+                                "draft": false,
+                                "prerelease": true,
+                                "assets": [{"name": "SABnzbd-5.2.0RC4-src.tar.gz", "digest": digest}]
+                            },
+                            {
+                                "tag_name": "5.2.0Beta2",
+                                "draft": false,
+                                "prerelease": true,
+                                "assets": [{"name": "SABnzbd-5.2.0Beta2-src.tar.gz", "digest": digest}]
+                            },
+                            {
+                                "tag_name": "5.1.0",
+                                "draft": false,
+                                "prerelease": false,
+                                "assets": [{"name": "SABnzbd-5.1.0-src.tar.gz", "digest": digest}]
+                            }
+                        ])
+                        .to_string()
+                    }
+                }),
+            )
+            .route(
+                "/repos/McEveritts/McHub/releases",
+                get(move || {
+                    let digest = valid_sha_for_mc.clone();
+                    async move {
+                        serde_json::json!([
+                            {
+                                "tag_name": "v0.2.4-nightly.1.1",
+                                "draft": false,
+                                "prerelease": true,
+                                "assets": [{"name": "mchub-v0.2.4-nightly.1.1-linux-x86_64.tar.gz", "digest": null}]
+                            },
+                            {
+                                "tag_name": "v0.2.3-nightly.26.1",
+                                "draft": false,
+                                "prerelease": true,
+                                "assets": [{"name": "mchub-v0.2.3-nightly.26.1-linux-x86_64.tar.gz", "digest": digest}]
+                            }
+                        ])
+                        .to_string()
+                    }
+                }),
+            )
+            .route(
+                "/repos/home-assistant/core/releases",
+                get(|| async {
+                    serde_json::json!([
+                        {"tag_name": "2026.12.0b7", "draft": false, "prerelease": true, "assets": []},
+                        {"tag_name": "2026.11.3", "draft": false, "prerelease": false, "assets": []}
+                    ])
+                    .to_string()
+                }),
+            );
+
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. nzbget: asset_pattern (?P<version>...) skips digest-less 20261217 and picks 20261216
+        let (nzb_ver, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            "nzbgetcom/nzbget",
+            "nightly",
+            r"^(v[0-9]+\.[0-9]+(\.[0-9]+)?|testing)$",
+            r"^nzbget-(?P<version>[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-testing-[0-9]{8})?)-bin-linux\.run$",
+            "semver",
+            "x86_64",
+        )
+        .await
+        .unwrap();
+        assert_eq!(nzb_ver, "27.0.0-testing-20261216");
+
+        // 2. sabnzbd: PEP 440 ordering picks 5.2.0RC4 > 5.2.0Beta2 > 5.1.0 with verified digest
+        let (sab_ver, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            "sabnzbd/sabnzbd",
+            "nightly",
+            r"^[0-9]+\.[0-9]+\.[0-9]+((Alpha|Beta|RC)[0-9]+)?$",
+            "",
+            "pep440",
+            "x86_64",
+        )
+        .await
+        .unwrap();
+        assert_eq!(sab_ver, "5.2.0RC4");
+
+        // 3. mchub: skips v0.2.4-nightly.1.1 (no digest), picks v0.2.3-nightly.26.1 on x86_64,
+        // and rejects armhf where no host-arch asset exists.
+        let (mc_ver, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            "McEveritts/McHub",
+            "nightly",
+            "",
+            "",
+            "semver",
+            "x86_64",
+        )
+        .await
+        .unwrap();
+        assert_eq!(mc_ver, "0.2.3-nightly.26.1");
+
+        assert!(detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            "McEveritts/McHub",
+            "nightly",
+            "",
+            "",
+            "semver",
+            "armhf",
+        )
+        .await
+        .is_err());
+
+        // 4. home-assistant/core: 0-asset PyPI repo is exempt from GitHub asset checks
+        let (ha_ver, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            "home-assistant/core",
+            "nightly",
+            r"^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(b[0-9]+)?$",
+            "",
+            "pep440",
+            "armhf",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ha_ver, "2026.12.0b7");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn git_branch_head_and_git_tags_nightly_work_against_local_repo() {
+        let dir = env::temp_dir().join(format!("af-git-chan-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        fs::write(dir.join("a.txt"), "main1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "main"]);
+        let main_sha = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["tag", "2.5.13"]);
+
+        run_git(&["checkout", "-b", "develop"]);
+        fs::write(dir.join("a.txt"), "dev1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "dev"]);
+        let dev_sha = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["tag", "3.0.0-beta.4"]);
+        run_git(&["checkout", "main"]);
+
+        let repo_url = dir.to_string_lossy().to_string();
+        let (head_main, _, _) = detect_latest_git_head_for_branch(&repo_url, "owner/app", "main")
+            .await
+            .unwrap();
+        let (head_dev, url_dev, _) =
+            detect_latest_git_head_for_branch(&repo_url, "owner/app", "develop")
+                .await
+                .unwrap();
+        assert_eq!(head_main, main_sha);
+        assert_eq!(head_dev, dev_sha);
+        assert_ne!(head_main, head_dev);
+        assert_eq!(url_dev, "https://github.com/owner/app/commits/develop");
+
+        let (tag_stable, _, _) =
+            detect_latest_git_tag_for_spec(&repo_url, "owner/app", "stable", "")
+                .await
+                .unwrap();
+        assert_eq!(tag_stable, "2.5.13");
+        let (tag_nightly, _, _) = detect_latest_git_tag_for_spec(
+            &repo_url,
+            "owner/app",
+            "nightly",
+            r"^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$",
+        )
+        .await
+        .unwrap();
+        assert_eq!(tag_nightly, "3.0.0-beta.4");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apt_remote_supports_gz_xz_id_like_and_rejects_jellyfin_armhf() {
+        let jf_amd64_plain = concat!(
+            "Package: jellyfin\nArchitecture: all\nVersion: 2026121421+deb12\n\n",
+            "Package: jellyfin-server\nArchitecture: amd64\nVersion: 2026121421+deb12\n\n",
+        );
+        let mut jf_amd64_gz = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut jf_amd64_gz, Compression::default());
+            enc.write_all(jf_amd64_plain.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        // armhf index has `jellyfin` (Architecture: all) but NO `jellyfin-server`
+        let jf_armhf_plain = "Package: jellyfin\nArchitecture: all\nVersion: 2026121421+deb12\n\n";
+        let mut jf_armhf_gz = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut jf_armhf_gz, Compression::default());
+            enc.write_all(jf_armhf_plain.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+
+        // Netdata flat suite with .xz only
+        let netdata_plain =
+            "Package: netdata\nArchitecture: amd64\nVersion: 2.13.0.573.nightly\n\n";
+        let mut netdata_xz = Vec::new();
+        {
+            let mut enc = xz2::write::XzEncoder::new(&mut netdata_xz, 1);
+            enc.write_all(netdata_plain.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+
+        // Notifiarr + Tailscale stanzas
+        let notifiarr_plain = "Package: notifiarr\nArchitecture: amd64\nVersion: 0.10.2~3770\n\n";
+        let tailscale_plain = "Package: tailscale\nArchitecture: amd64\nVersion: 1.107.93\n\n";
+
+        let router = Router::new()
+            .route(
+                "/debian/dists/bookworm/unstable/binary-amd64/Packages.gz",
+                get(move || {
+                    let b = jf_amd64_gz.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/debian/dists/bookworm/unstable/binary-armhf/Packages.gz",
+                get(move || {
+                    let b = jf_armhf_gz.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/netdata/debian/bookworm/Packages.xz",
+                get(move || {
+                    let b = netdata_xz.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/notifiarr/dists/focal/main/binary-amd64/Packages",
+                get(move || async move { notifiarr_plain }),
+            )
+            .route(
+                "/tailscale/debian/dists/bookworm/main/binary-amd64/Packages",
+                get(move || async move { tailscale_plain }),
+            );
+
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let os_file = env::temp_dir().join(format!("af-osrel-{}", uuid::Uuid::new_v4()));
+        // Exercise ID_LIKE=debian fallback (e.g. Raspberry Pi OS / LMDE)
+        fs::write(
+            &os_file,
+            "ID=raspbian\nID_LIKE=\"debian\"\nVERSION_CODENAME=bookworm\n",
+        )
+        .unwrap();
+
+        let (jf_ver, _, _) = detect_latest_apt_remote_version(
+            &client,
+            &format!("{base}/{{distro}}"),
+            "{codename}",
+            "unstable",
+            "jellyfin",
+            "x86_64",
+            &os_file,
+        )
+        .await
+        .unwrap();
+        assert_eq!(jf_ver, "2026121421+deb12");
+
+        // armhf MUST fail closed when jellyfin-server is absent
+        assert!(detect_latest_apt_remote_version(
+            &client,
+            &format!("{base}/{{distro}}"),
+            "{codename}",
+            "unstable",
+            "jellyfin",
+            "armhf",
+            &os_file,
+        )
+        .await
+        .is_err());
+
+        // Netdata flat suite via .xz
+        let (nd_ver, _, _) = detect_latest_apt_remote_version(
+            &client,
+            &format!("{base}/netdata"),
+            "{distro}/{codename}",
+            "",
+            "netdata",
+            "x86_64",
+            &os_file,
+        )
+        .await
+        .unwrap();
+        assert_eq!(nd_ver, "2.13.0.573.nightly");
+
+        // Notifiarr tilde dpkg version
+        let (nf_ver, _, _) = detect_latest_apt_remote_version(
+            &client,
+            &format!("{base}/notifiarr"),
+            "focal",
+            "main",
+            "notifiarr",
+            "x86_64",
+            &os_file,
+        )
+        .await
+        .unwrap();
+        assert_eq!(nf_ver, "0.10.2~3770");
+
+        // Tailscale unstable
+        let (ts_ver, _, _) = detect_latest_apt_remote_version(
+            &client,
+            &format!("{base}/tailscale/{{distro}}"),
+            "{codename}",
+            "main",
+            "tailscale",
+            "x86_64",
+            &os_file,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ts_ver, "1.107.93");
+
+        let _ = fs::remove_file(&os_file);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn npm_two_step_discovery_fetches_dist_tags_then_version_doc() {
+        let router = Router::new().fallback(|uri: axum::http::Uri| async move {
+            match uri.path() {
+                "/-/package/@jesec%2Fflood/dist-tags" => (
+                    StatusCode::OK,
+                    r#"{"latest":"0.0.0-master.01f5a4a","master":"0.0.0-master.a4c37f4"}"#
+                        .to_string(),
+                ),
+                "/@jesec%2Fflood/0.0.0-master.a4c37f4" => (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "name": "@jesec/flood",
+                        "version": "0.0.0-master.a4c37f4",
+                        "dist": {
+                            "integrity": "sha512-abc123==",
+                            "tarball": "https://registry.npmjs.org/@jesec/flood/-/flood-0.0.0-master.a4c37f4.tgz"
+                        }
+                    })
+                    .to_string(),
+                ),
+                other => (StatusCode::NOT_FOUND, format!("unexpected path: {other}")),
+            }
+        });
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (ver, url, _) =
+            detect_latest_npm_version_from_registry(&client, &base, "@jesec/flood", "master")
+                .await
+                .unwrap();
+        assert_eq!(ver, "0.0.0-master.a4c37f4");
+        assert_eq!(
+            url,
+            "https://www.npmjs.com/package/@jesec/flood/v/0.0.0-master.a4c37f4"
+        );
+
+        // `latest` dist-tag must be rejected for nightly npm discovery
+        assert!(
+            detect_latest_npm_version_from_registry(&client, &base, "@jesec/flood", "latest")
+                .await
+                .is_err()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oci_vaultwarden_multiarch_and_digest_verification() {
+        let rev = "d181d2a21234567890abcdef1234567890abcdef";
+        let cfg_body = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {
+                "Labels": {
+                    "org.opencontainers.image.version": "1.37.5-d181d2a2",
+                    "org.opencontainers.image.revision": rev,
+                    "org.opencontainers.image.created": "2026-12-16T00:00:00Z"
+                }
+            }
+        })
+        .to_string();
+        let cfg_digest = sha256_prefixed(cfg_body.as_bytes());
+        let plat_body = serde_json::json!({
+            "config": {"digest": cfg_digest},
+            "layers": []
+        })
+        .to_string();
+        let plat_digest = sha256_prefixed(plat_body.as_bytes());
+        let index_body = serde_json::json!({
+            "manifests": [
+                {"digest": plat_digest, "platform": {"os": "linux", "architecture": "amd64"}}
+            ]
+        })
+        .to_string();
+
+        let plat_path = format!("/v2/dani-garcia/vaultwarden/manifests/{plat_digest}");
+        let cfg_path = format!("/v2/dani-garcia/vaultwarden/blobs/{cfg_digest}");
+        let router = Router::new()
+            .route("/token", get(|| async { r#"{"token":"pull-tok"}"# }))
+            .route(
+                "/v2/dani-garcia/vaultwarden/manifests/testing",
+                get(move || {
+                    let b = index_body.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                &plat_path,
+                get(move || {
+                    let b = plat_body.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                &cfg_path,
+                get(move || {
+                    let b = cfg_body.clone();
+                    async move { b }
+                }),
+            );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (ver, url, obs) = detect_latest_oci_image_version(
+            &client,
+            &format!("{base}/dani-garcia/vaultwarden"),
+            "testing",
+            "dani-garcia/vaultwarden",
+            "x86_64",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver, "1.37.5-d181d2a2");
+        assert_eq!(
+            url,
+            format!("https://github.com/dani-garcia/vaultwarden/commit/{rev}")
+        );
+        assert_eq!(obs, "2026-12-16T00:00:00Z");
+
+        // arm64 manifest missing -> fails closed
+        assert!(detect_latest_oci_image_version(
+            &client,
+            &format!("{base}/dani-garcia/vaultwarden"),
+            "testing",
+            "dani-garcia/vaultwarden",
+            "aarch64",
+        )
+        .await
+        .is_err());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn grafana_nightly_sorts_by_debian_order_and_falls_back_when_deb_missing() {
+        let valid_sha = "b".repeat(64);
+        let sha_for_pkg = valid_sha.clone();
+        let router = Router::new()
+            .route(
+                "/api/grafana/versions",
+                get(|| async {
+                    serde_json::json!({
+                        "items": [
+                            {"version": "13.4.0", "channels": {"stable": true}},
+                            {"version": "13.4.0-49939552719", "channels": {"nightly": true}, "releaseDate": "2026-12-15T00:00:00Z"},
+                            {"version": "13.4.0-49950000000", "channels": {"nightly": true}, "releaseDate": "2026-12-16T00:00:00Z"},
+                            {"version": "13.5.0-1", "channels": {"nightly": true}, "releaseDate": "2026-12-17T00:00:00Z"}
+                        ]
+                    })
+                    .to_string()
+                }),
+            )
+            // Newest build 13.5.0-1 has no amd64 deb yet -> must fall back to 13.4.0-49950000000
+            .route(
+                "/api/grafana/versions/13.5.0-1/packages",
+                get(|| async { serde_json::json!({"items": []}).to_string() }),
+            )
+            .route(
+                "/api/grafana/versions/13.4.0-49950000000/packages",
+                get(move || {
+                    let s = sha_for_pkg.clone();
+                    async move {
+                        serde_json::json!({
+                            "items": [
+                                {"os": "deb", "arch": "amd64", "sha256": s, "url": "https://dl.grafana.com/oss/release/grafana_13.4.0-49950000000_amd64.deb"}
+                            ]
+                        })
+                        .to_string()
+                    }
+                }),
+            );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (ver, _, obs) = detect_latest_grafana_nightly_version(
+            &client,
+            &format!("{base}/api/grafana/versions"),
+            "x86_64",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver, "13.4.0-49950000000");
+        assert_eq!(obs, "2026-12-16T00:00:00Z");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gitea_nightly_sends_user_agent_and_verifies_sigstore_cert_and_digest() {
+        let commit = "16dd9ee2a243503cec801788c0b041fddb0161d2";
+        let mut fake_der = Vec::new();
+        fake_der.extend_from_slice(
+            b"go-gitea/gitea/.github/workflows/release-nightly.yml@refs/heads/main",
+        );
+        // Fulcio OID 1.3.6.1.4.1.57264.1.13 + OCTET STRING(42) + UTF8String(40) + commit
+        fake_der.extend_from_slice(&[
+            0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xbf, 0x30, 0x01, 0x0d, 0x04, 0x2a,
+            0x0c, 0x28,
+        ]);
+        fake_der.extend_from_slice(commit.as_bytes());
+        let cert_b64 = base64::engine::general_purpose::STANDARD.encode(&fake_der);
+        let digest_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+
+        let valid_bundle = serde_json::json!({
+            "verificationMaterial": {"certificate": {"rawBytes": cert_b64}},
+            "messageSignature": {
+                "messageDigest": {"algorithm": "SHA2_256", "digest": digest_b64}
+            }
+        })
+        .to_string();
+
+        // Missing messageDigest must fail closed
+        let missing_digest_bundle = serde_json::json!({
+            "verificationMaterial": {"certificate": {"rawBytes": cert_b64}}
+        })
+        .to_string();
+        assert!(
+            extract_gitea_nightly_commit_from_sigstore(missing_digest_bundle.as_bytes()).is_err()
+        );
+
+        let router = Router::new().route(
+            "/gitea/main-nightly/gitea-main-nightly-linux-amd64.sigstore.json",
+            get(move |headers: HeaderMap| {
+                let b = valid_bundle.clone();
+                async move {
+                    let ua = headers
+                        .get(reqwest::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if ua != "AetherFlow-Updater" {
+                        return (StatusCode::FORBIDDEN, "missing UA".to_string());
+                    }
+                    (StatusCode::OK, b)
+                }
+            }),
+        );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (got_commit, url, _) = detect_latest_gitea_nightly_revision(
+            &client,
+            &format!("{base}/gitea/main-nightly"),
+            "go-gitea/gitea",
+            "x86_64",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_commit, commit);
+        assert_eq!(
+            url,
+            format!("https://github.com/go-gitea/gitea/commit/{commit}")
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kasmvnc_preview_verifies_sibling_sha256_and_rejects_bullseye_focal_and_armhf() {
+        let sha40 = "427f1df01244e072da1e606c1497a2596e9e5081";
+        let deb_name = format!(
+            "kasmvncserver_portable_1.5.3_master_{}_adapters_amd64.deb",
+            &sha40[..6]
+        );
+        let html =
+            format!(r#"<html><body><a href="/kasmvnc/{sha40}/{deb_name}">amd64</a></body></html>"#);
+        let sha_manifest = format!("{}  {deb_name}\n", "c".repeat(64));
+        let sha_route = format!(
+            "/kasmvnc/{sha40}/kasmvncserver_portable_1.5.3_master_{}_adapters_amd64.sha256",
+            &sha40[..6]
+        );
+
+        let router = Router::new()
+            .route(
+                "/kasmvnc/preview-builds/index.html",
+                get(move || {
+                    let h = html.clone();
+                    async move { h }
+                }),
+            )
+            .route(
+                &sha_route,
+                get(move || {
+                    let s = sha_manifest.clone();
+                    async move { s }
+                }),
+            );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let index_url = format!("{base}/kasmvnc/preview-builds/index.html");
+
+        let os_ok = env::temp_dir().join(format!("af-kasm-os-ok-{}", uuid::Uuid::new_v4()));
+        fs::write(&os_ok, "ID=debian\nVERSION_CODENAME=bookworm\n").unwrap();
+        let (ver, url, _) = detect_latest_kasmvnc_preview_version_with_os_release(
+            &client,
+            &index_url,
+            "kasmtech/KasmVNC",
+            "x86_64",
+            &os_ok,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver, format!("1.5.3-{sha40}"));
+        assert_eq!(
+            url,
+            format!("https://github.com/kasmtech/KasmVNC/commit/{sha40}")
+        );
+
+        // Reject armhf
+        assert!(detect_latest_kasmvnc_preview_version_with_os_release(
+            &client,
+            &index_url,
+            "kasmtech/KasmVNC",
+            "armhf",
+            &os_ok,
+        )
+        .await
+        .is_err());
+
+        // Reject Debian bullseye and Ubuntu focal before hitting network
+        let os_bullseye = env::temp_dir().join(format!("af-kasm-os-bull-{}", uuid::Uuid::new_v4()));
+        fs::write(&os_bullseye, "ID=debian\nVERSION_CODENAME=bullseye\n").unwrap();
+        let err_bull = detect_latest_kasmvnc_preview_version_with_os_release(
+            &client,
+            &index_url,
+            "kasmtech/KasmVNC",
+            "x86_64",
+            &os_bullseye,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_bull.to_string().contains("OpenSSL 3"));
+
+        let os_focal = env::temp_dir().join(format!("af-kasm-os-focal-{}", uuid::Uuid::new_v4()));
+        fs::write(&os_focal, "ID=ubuntu\nVERSION_CODENAME=focal\n").unwrap();
+        let err_focal = detect_latest_kasmvnc_preview_version_with_os_release(
+            &client,
+            &index_url,
+            "kasmtech/KasmVNC",
+            "x86_64",
+            &os_focal,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_focal.to_string().contains("OpenSSL 3"));
+
+        let _ = fs::remove_file(&os_ok);
+        let _ = fs::remove_file(&os_bullseye);
+        let _ = fs::remove_file(&os_focal);
+        server.abort();
     }
 }

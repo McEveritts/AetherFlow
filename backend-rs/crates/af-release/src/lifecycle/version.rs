@@ -584,25 +584,18 @@ fn parse_pep440(raw: &str) -> Option<Pep440Version> {
 
     if !rem.is_empty() {
         let candidate = rem.strip_prefix('.').unwrap_or(rem);
-        let matched_pre = if let Some(r) = candidate.strip_prefix("alpha") {
-            Some((Pep440PreKind::Alpha, r))
-        } else if let Some(r) = candidate.strip_prefix("beta") {
-            Some((Pep440PreKind::Beta, r))
-        } else if let Some(r) = candidate.strip_prefix("preview") {
-            Some((Pep440PreKind::Rc, r))
-        } else if let Some(r) = candidate.strip_prefix("pre") {
-            Some((Pep440PreKind::Rc, r))
-        } else if let Some(r) = candidate.strip_prefix("rc") {
-            Some((Pep440PreKind::Rc, r))
-        } else if let Some(r) = candidate.strip_prefix('a') {
-            Some((Pep440PreKind::Alpha, r))
-        } else if let Some(r) = candidate.strip_prefix('b') {
-            Some((Pep440PreKind::Beta, r))
-        } else if let Some(r) = candidate.strip_prefix('c') {
-            Some((Pep440PreKind::Rc, r))
-        } else {
-            None
-        };
+        let matched_pre = [
+            ("alpha", Pep440PreKind::Alpha),
+            ("beta", Pep440PreKind::Beta),
+            ("preview", Pep440PreKind::Rc),
+            ("pre", Pep440PreKind::Rc),
+            ("rc", Pep440PreKind::Rc),
+            ("a", Pep440PreKind::Alpha),
+            ("b", Pep440PreKind::Beta),
+            ("c", Pep440PreKind::Rc),
+        ]
+        .into_iter()
+        .find_map(|(prefix, kind)| candidate.strip_prefix(prefix).map(|r| (kind, r)));
 
         if let Some((kind, after_label)) = matched_pre {
             let after_sep = after_label.strip_prefix('.').unwrap_or(after_label);

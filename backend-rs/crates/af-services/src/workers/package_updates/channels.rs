@@ -157,7 +157,9 @@ pub fn is_newer_for_scheme(local: &str, remote: &str, scheme: &str, update_sourc
         "commit" => true,
         "synthetic_commit" => is_remote_version_newer_for_source(local, remote, "git"),
         "debian" | "date" => compare_debian_versions_str(local, remote) == std::cmp::Ordering::Less,
-        "pep440" => af_release::lifecycle::compare_versions(local, remote) == std::cmp::Ordering::Less,
+        "pep440" => {
+            af_release::lifecycle::compare_versions(local, remote) == std::cmp::Ordering::Less
+        }
         _ => {
             let source = if update_source.trim().is_empty()
                 || update_source == "apt_remote"
@@ -339,9 +341,24 @@ mod tests {
     fn is_newer_for_scheme_handles_all_six_schemes_and_gitea_dev_equality() {
         // pep440: .devN < aN < bN.devM < bN < rcN < final
         assert_eq!(pep440_as_semver("0.5.0.dev1"), "0.5.0-dev.1");
-        assert!(is_newer_for_scheme("0.5.0.dev1", "0.5.0a1", "pep440", "github"));
-        assert!(is_newer_for_scheme("0.5.0b3.dev102", "0.5.0b3", "pep440", "github"));
-        assert!(!is_newer_for_scheme("0.5.0b3", "0.5.0b3.dev102", "pep440", "github"));
+        assert!(is_newer_for_scheme(
+            "0.5.0.dev1",
+            "0.5.0a1",
+            "pep440",
+            "github"
+        ));
+        assert!(is_newer_for_scheme(
+            "0.5.0b3.dev102",
+            "0.5.0b3",
+            "pep440",
+            "github"
+        ));
+        assert!(!is_newer_for_scheme(
+            "0.5.0b3",
+            "0.5.0b3.dev102",
+            "pep440",
+            "github"
+        ));
 
         // synthetic_commit: flood master + kasmvnc + vaultwarden
         assert!(is_newer_for_scheme(
@@ -370,8 +387,18 @@ mod tests {
         ));
 
         // debian & date
-        assert!(is_newer_for_scheme("0.10.2~3770", "0.10.2", "debian", "apt_remote"));
-        assert!(!is_newer_for_scheme("0.10.2", "0.10.2~3770", "debian", "apt_remote"));
+        assert!(is_newer_for_scheme(
+            "0.10.2~3770",
+            "0.10.2",
+            "debian",
+            "apt_remote"
+        ));
+        assert!(!is_newer_for_scheme(
+            "0.10.2",
+            "0.10.2~3770",
+            "debian",
+            "apt_remote"
+        ));
         assert!(is_newer_for_scheme(
             "2026121321+deb12",
             "2026121421+deb12",
@@ -407,5 +434,101 @@ mod tests {
             "commit",
             "gitea_nightly"
         ));
+    }
+
+    #[test]
+    fn grafana_debian_scheme_orders_nightly_builds_monotonically() {
+        let chain = [
+            "13.4.0",
+            "13.4.0-49939552719",
+            "13.4.0-49950000000",
+            "13.5.0-1",
+        ];
+        for i in 0..chain.len() {
+            assert!(
+                !is_newer_for_scheme(chain[i], chain[i], "debian", "grafana"),
+                "same version must not be newer: {}",
+                chain[i]
+            );
+            for j in (i + 1)..chain.len() {
+                assert!(
+                    is_newer_for_scheme(chain[i], chain[j], "debian", "grafana"),
+                    "expected {} < {} under debian scheme",
+                    chain[i],
+                    chain[j]
+                );
+                assert!(
+                    !is_newer_for_scheme(chain[j], chain[i], "debian", "grafana"),
+                    "expected {} not < {} under debian scheme",
+                    chain[j],
+                    chain[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grafana_nightly_to_stable_uses_floor_rule() {
+        let grafana_nightly = PackageChannelSpec {
+            label: "Nightly".to_string(),
+            update_source: "grafana".to_string(),
+            update_repo_url: "https://grafana.com/api/grafana/versions".to_string(),
+            update_package: "grafana".to_string(),
+            version_scheme: "debian".to_string(),
+            comparable_with_stable: false,
+            ..PackageChannelSpec::default()
+        };
+
+        // First stable check after switching nightly -> stable records the floor without downgrading.
+        let first = channel_update_decision(ChannelUpdateInput {
+            installed_version: "13.4.0-49939552719",
+            latest_version: "13.4.0",
+            update_source: "apt",
+            selected_channel: "stable",
+            installed_channel: "nightly",
+            nightly: Some(&grafana_nightly),
+            stable_floor: None,
+        });
+        assert!(!first.update_available);
+        assert_eq!(first.floor, FloorChange::Set("13.4.0".to_string()));
+
+        // While stable stays at the floor, still no update offered.
+        let same_floor = channel_update_decision(ChannelUpdateInput {
+            installed_version: "13.4.0-49939552719",
+            latest_version: "13.4.0",
+            update_source: "apt",
+            selected_channel: "stable",
+            installed_channel: "nightly",
+            nightly: Some(&grafana_nightly),
+            stable_floor: Some("13.4.0"),
+        });
+        assert!(!same_floor.update_available);
+        assert_eq!(same_floor.floor, FloorChange::Keep);
+
+        // Once stable advances past the floor, offer the stable upgrade.
+        let newer_stable = channel_update_decision(ChannelUpdateInput {
+            installed_version: "13.4.0-49939552719",
+            latest_version: "13.5.0",
+            update_source: "apt",
+            selected_channel: "stable",
+            installed_channel: "nightly",
+            nightly: Some(&grafana_nightly),
+            stable_floor: Some("13.4.0"),
+        });
+        assert!(newer_stable.update_available);
+        assert_eq!(newer_stable.floor, FloorChange::Keep);
+
+        // Stable -> Nightly is offered because comparable_with_stable is false.
+        let to_nightly = channel_update_decision(ChannelUpdateInput {
+            installed_version: "13.4.0",
+            latest_version: "13.4.0-49939552719",
+            update_source: "grafana",
+            selected_channel: "nightly",
+            installed_channel: "stable",
+            nightly: Some(&grafana_nightly),
+            stable_floor: None,
+        });
+        assert!(to_nightly.update_available);
+        assert_eq!(to_nightly.floor, FloorChange::Clear);
     }
 }

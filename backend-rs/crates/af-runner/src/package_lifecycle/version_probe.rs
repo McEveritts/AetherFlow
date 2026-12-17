@@ -103,10 +103,7 @@ pub fn extract_version_token(raw: &str) -> String {
     trim_version_token(trimmed).to_string()
 }
 
-fn find_package_git_dir(
-    package_id: &str,
-    env_cfg: &crate::PackageExecutionEnv,
-) -> Option<PathBuf> {
+fn find_package_git_dir(package_id: &str, env_cfg: &crate::PackageExecutionEnv) -> Option<PathBuf> {
     let lower = package_id.to_lowercase();
     let mut dirs = Vec::new();
     if lower == "calibreweb" {
@@ -236,15 +233,30 @@ pub fn probe_live_runtime_version_for_package(
         }
     }
 
-    // 0b. When the active channel spec tracks a git branch or commit scheme,
-    // prefer `.git` HEAD (or let the caller fall back to the verified receipt)
-    // over app-reported static version metadata (e.g. dispatcharr `version.py`,
-    // pyload importlib metadata, jellyseerr `package.json`, calibreweb `constants.py`).
-    let prefer_commit_probe = pkg.active_channel_spec.as_ref().is_some_and(|spec| {
+    // 0b. When the active channel spec tracks a git branch or commit scheme
+    // (or the package declares a commit channel and its `.af-version` receipt
+    // holds a 40-hex commit SHA), prefer `.git` HEAD (or let the caller fall
+    // back to the verified receipt) over app-reported static version metadata
+    // (e.g. dispatcharr `version.py`, pyload importlib metadata, jellyseerr
+    // `package.json`, calibreweb `constants.py`).
+    let commit_channel_declared = pkg.update_channels.values().any(|spec| {
         spec.update_source.eq_ignore_ascii_case("git")
             || spec.version_scheme.eq_ignore_ascii_case("commit")
     });
-    if prefer_commit_probe && !package_id.eq_ignore_ascii_case("silo") {
+    let receipt_is_sha40 = commit_channel_declared
+        && read_af_version_receipt(package_id, env_cfg).is_some_and(|r| {
+            let t = r.trim();
+            t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    let prefer_commit_probe = pkg.active_channel_spec.as_ref().is_some_and(|spec| {
+        spec.update_source.eq_ignore_ascii_case("git")
+            || spec.version_scheme.eq_ignore_ascii_case("commit")
+    }) || receipt_is_sha40;
+    if prefer_commit_probe
+        && !package_id.eq_ignore_ascii_case("silo")
+        && !package_id.eq_ignore_ascii_case("gitea")
+        && !pkg.update_source.eq_ignore_ascii_case("gitea_nightly")
+    {
         if let Some(git_dir) = find_package_git_dir(package_id, env_cfg) {
             return match crate::probe_metadata::resolve_git_head_commit_nofollow(&git_dir) {
                 Ok(hash) if !hash.is_empty() => LiveRuntimeProbeOutcome::Verified(hash),
@@ -255,9 +267,7 @@ pub fn probe_live_runtime_version_for_package(
                 )),
             };
         }
-        if !pkg.update_source.eq_ignore_ascii_case("gitea_nightly") {
-            return LiveRuntimeProbeOutcome::NotConfigured;
-        }
+        return LiveRuntimeProbeOutcome::NotConfigured;
     }
 
     let is_apt = pkg.update_source.eq_ignore_ascii_case("apt");
@@ -629,13 +639,50 @@ pub fn probe_live_runtime_version_for_package(
     LiveRuntimeProbeOutcome::NotConfigured
 }
 
+fn custom_package_receipt_dirs(package_id: &str) -> &'static [&'static str] {
+    match package_id.to_ascii_lowercase().as_str() {
+        "filebot" => &["/opt/filebot-node"],
+        "listenarr" => &["/opt/Listenarr"],
+        "paperless-ngx" => &["/opt/paperless"],
+        "calibreweb" => &["/opt/calibre-web"],
+        "tautulli" => &["/opt/Tautulli"],
+        "sabnzbd" => &["/opt/SABnzbd"],
+        "adguardhome" => &["/opt/AdGuardHome"],
+        "emby" => &["/opt/emby-server"],
+        "homeassistant" => &["/srv/homeassistant"],
+        "lidarr" => &["/opt/Lidarr"],
+        "nextcloud" => &["/var/www/nextcloud"],
+        "ombi" => &["/opt/Ombi"],
+        "prowlarr" => &["/opt/Prowlarr"],
+        "radarr" => &["/opt/Radarr"],
+        "sonarr" => &["/opt/Sonarr"],
+        "uptimekuma" => &["/opt/uptime-kuma"],
+        _ => &[],
+    }
+}
+
+fn resolve_safe_receipt_path(
+    env_cfg: &crate::PackageExecutionEnv,
+    logical_path: &str,
+) -> Result<PathBuf, String> {
+    if !is_safe_logical_receipt_path(logical_path) {
+        return Err(format!("unsafe receipt path '{logical_path}'"));
+    }
+    let resolved = env_cfg.resolve_readonly_path(logical_path);
+    crate::package_executor::validate_filesystem_path(&resolved, env_cfg.fs_root.as_deref())
+        .map_err(|e| e.to_string())?;
+    Ok(resolved)
+}
+
 pub fn read_af_version_receipt(
     package_id: &str,
     env_cfg: &crate::PackageExecutionEnv,
 ) -> Option<String> {
     if let Some(recipe) = crate::package_executor::get_declarative_recipe(package_id) {
         if let Some(vf) = crate::package_executor::recipe_version_file_logical_path(&recipe) {
-            if let Ok(p) = env_cfg.resolve_path(&vf) {
+            if let Ok(p) = resolve_safe_receipt_path(env_cfg, &vf)
+                .or_else(|_| env_cfg.resolve_path(&vf).map_err(|e| e.to_string()))
+            {
                 if let Ok(Some(bytes)) = read_receipt_bounded_nofollow(&p) {
                     if let Ok(raw) = String::from_utf8(bytes) {
                         let t = raw.trim().to_string();
@@ -647,57 +694,10 @@ pub fn read_af_version_receipt(
             }
         }
     }
-    if package_id.eq_ignore_ascii_case("filebot") {
-        for candidate in [
-            "/opt/filebot-node/.af-version",
-            "/var/lib/filebot/.af-version",
-            "/etc/filebot/.af-version",
-        ] {
-            if let Ok(p) = env_cfg.resolve_path(candidate) {
-                if let Ok(Some(bytes)) = read_receipt_bounded_nofollow(&p) {
-                    if let Ok(raw) = String::from_utf8(bytes) {
-                        let t = raw.trim().to_string();
-                        if !t.is_empty() {
-                            return Some(t);
-                        }
-                    }
-                }
-            }
-        }
-        return None;
-    }
-    if package_id.eq_ignore_ascii_case("listenarr") {
-        for candidate in [
-            "/opt/Listenarr/.af-version",
-            "/var/lib/listenarr/.af-version",
-            "/etc/listenarr/.af-version",
-        ] {
-            if let Ok(p) = env_cfg.resolve_path(candidate) {
-                if let Ok(Some(bytes)) = read_receipt_bounded_nofollow(&p) {
-                    if let Ok(raw) = String::from_utf8(bytes) {
-                        let t = raw.trim().to_string();
-                        if !t.is_empty() {
-                            return Some(t);
-                        }
-                    }
-                }
-            }
-        }
-        return None;
-    }
-    let custom_opt_receipt = if package_id.eq_ignore_ascii_case("paperless-ngx") {
-        Some("/opt/paperless/.af-version")
-    } else if package_id.eq_ignore_ascii_case("calibreweb") {
-        Some("/opt/calibre-web/.af-version")
-    } else if package_id.eq_ignore_ascii_case("tautulli") {
-        Some("/opt/Tautulli/.af-version")
-    } else if package_id.eq_ignore_ascii_case("sabnzbd") {
-        Some("/opt/SABnzbd/.af-version")
-    } else {
-        None
-    };
-    if let Some(candidate) = custom_opt_receipt {
-        if let Ok(p) = env_cfg.resolve_path(candidate) {
+    let is_filebot = package_id.eq_ignore_ascii_case("filebot");
+    for dir in custom_package_receipt_dirs(package_id) {
+        let candidate = format!("{dir}/.af-version");
+        if let Ok(p) = resolve_safe_receipt_path(env_cfg, &candidate) {
             if let Ok(Some(bytes)) = read_receipt_bounded_nofollow(&p) {
                 if let Ok(raw) = String::from_utf8(bytes) {
                     let t = raw.trim().to_string();
@@ -709,8 +709,11 @@ pub fn read_af_version_receipt(
         }
     }
     for prefix in ["/var/lib", "/etc", "/opt"] {
+        if is_filebot && prefix == "/opt" {
+            continue;
+        }
         let candidate = format!("{}/{}/.af-version", prefix, package_id);
-        if let Ok(p) = env_cfg.resolve_path(&candidate) {
+        if let Ok(p) = resolve_safe_receipt_path(env_cfg, &candidate) {
             if let Ok(Some(bytes)) = read_receipt_bounded_nofollow(&p) {
                 if let Ok(raw) = String::from_utf8(bytes) {
                     let t = raw.trim().to_string();
@@ -728,13 +731,14 @@ fn is_safe_logical_receipt_path(path: &str) -> bool {
     if !path.starts_with('/') || path.contains('\0') || path.contains("//") {
         return false;
     }
-    let min_components = if path.starts_with("/opt/") || path.starts_with("/etc/") {
-        3
-    } else if path.starts_with("/var/lib/") {
-        4
-    } else {
-        return false;
-    };
+    let min_components =
+        if path.starts_with("/opt/") || path.starts_with("/etc/") || path.starts_with("/srv/") {
+            3
+        } else if path.starts_with("/var/lib/") || path.starts_with("/var/www/") {
+            4
+        } else {
+            return false;
+        };
     let p = Path::new(path);
     let mut normal_count = 0usize;
     for comp in p.components() {
@@ -766,22 +770,6 @@ pub fn allowlisted_package_receipt_paths(package_id: &str) -> Result<Vec<String>
     });
 
     let is_filebot = pkg.name.eq_ignore_ascii_case("filebot");
-    let opt_name = if is_filebot {
-        "filebot-node"
-    } else if pkg.name.eq_ignore_ascii_case("listenarr") {
-        "Listenarr"
-    } else if pkg.name.eq_ignore_ascii_case("paperless-ngx") {
-        "paperless"
-    } else if pkg.name.eq_ignore_ascii_case("calibreweb") {
-        "calibre-web"
-    } else if pkg.name.eq_ignore_ascii_case("tautulli") {
-        "Tautulli"
-    } else if pkg.name.eq_ignore_ascii_case("sabnzbd") {
-        "SABnzbd"
-    } else {
-        pkg.name.as_str()
-    };
-
     let mut paths = Vec::new();
     let mut push_unique = |cand: String| {
         if is_safe_logical_receipt_path(&cand) && !paths.contains(&cand) {
@@ -789,15 +777,18 @@ pub fn allowlisted_package_receipt_paths(package_id: &str) -> Result<Vec<String>
         }
     };
 
-    push_unique(format!("/opt/{}/.af-version", opt_name));
-    push_unique(format!("/opt/{}/.af-components.json", opt_name));
-    if !is_filebot && opt_name != pkg.name.as_str() {
+    for dir in custom_package_receipt_dirs(&pkg.name) {
+        push_unique(format!("{dir}/.af-version"));
+        push_unique(format!("{dir}/.af-components.json"));
+    }
+    if !is_filebot {
         push_unique(format!("/opt/{}/.af-version", pkg.name));
         push_unique(format!("/opt/{}/.af-components.json", pkg.name));
     }
     push_unique(format!("/var/lib/{}/.af-version", pkg.name));
     push_unique(format!("/var/lib/{}/.af-components.json", pkg.name));
     push_unique(format!("/etc/{}/.af-version", pkg.name));
+    push_unique(format!("/etc/{}/.af-components.json", pkg.name));
 
     if let Some(recipe) = crate::package_executor::get_declarative_recipe(&pkg.name) {
         if let Some(vf) = crate::package_executor::recipe_version_file_logical_path(&recipe) {
@@ -805,7 +796,11 @@ pub fn allowlisted_package_receipt_paths(package_id: &str) -> Result<Vec<String>
         }
     }
 
-    for token in &pkg.version_command {
+    for token in pkg.version_command.iter().chain(
+        pkg.update_channels
+            .values()
+            .flat_map(|c| c.version_command.iter()),
+    ) {
         for cap in AF_VER_PATH_RE.captures_iter(token) {
             if let Some(m) = cap.get(1) {
                 push_unique(m.as_str().to_string());
@@ -850,7 +845,7 @@ pub fn read_allowlisted_package_receipt(
     };
 
     for logical_path in selected {
-        let resolved = match env_cfg.resolve_path(&logical_path) {
+        let resolved = match resolve_safe_receipt_path(env_cfg, &logical_path) {
             Ok(p) => p,
             Err(err) => {
                 return PackageReceiptReadOutcome::UnsafeOrInvalid(format!(
@@ -1260,45 +1255,54 @@ pub fn has_independent_runtime_evidence(
         }
     }
 
-    // Scan /opt/<pkg> and /opt/<lower_id> for executable regular files (excluding .af-*, *.lock, *.tmp, *.log, *.pid, *.bak)
-    let mut opt_names = vec![package_id, lower_id.as_str()];
-    if lower_id == "listenarr" {
-        opt_names.push("Listenarr");
-    } else if lower_id == "paperless-ngx" {
-        opt_names.push("paperless");
-    } else if lower_id == "calibreweb" {
-        opt_names.push("calibre-web");
-    } else if lower_id == "tautulli" {
-        opt_names.push("Tautulli");
-    } else if lower_id == "sabnzbd" {
-        opt_names.push("SABnzbd");
+    // Scan package install directories for executable regular files (excluding .af-*, *.lock, *.tmp, *.log, *.pid, *.bak)
+    if lower_id == "nextcloud" {
+        let vp = env_cfg.resolve_readonly_path("/var/www/nextcloud/version.php");
+        if crate::package_executor::validate_filesystem_path(&vp, env_cfg.fs_root.as_deref())
+            .is_ok()
+            && std::fs::symlink_metadata(&vp)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        {
+            return true;
+        }
     }
-    for opt_name in opt_names {
+    let mut scan_roots: Vec<String> =
+        vec![format!("/opt/{}", package_id), format!("/opt/{}", lower_id)];
+    for dir in custom_package_receipt_dirs(package_id) {
+        let s = (*dir).to_string();
+        if !scan_roots.contains(&s) {
+            scan_roots.push(s);
+        }
+    }
+    for root_dir in scan_roots {
         for opt_sub in [
-            format!("/opt/{}", opt_name),
-            format!("/opt/{}/bin", opt_name),
-            format!("/opt/{}/.venv/bin", opt_name),
-            format!("/opt/{}/current", opt_name),
-            format!("/opt/{}/current/bin", opt_name),
+            root_dir.clone(),
+            format!("{}/bin", root_dir),
+            format!("{}/.venv/bin", root_dir),
+            format!("{}/current", root_dir),
+            format!("{}/current/bin", root_dir),
         ] {
-            if let Ok(p) = env_cfg.resolve_path(&opt_sub) {
-                if p.is_dir() {
-                    if let Ok(entries) = std::fs::read_dir(&p) {
-                        for entry in entries.flatten() {
-                            let fname = entry.file_name();
-                            let fname_str = fname.to_string_lossy();
-                            if fname_str.starts_with(".af-")
-                                || fname_str.ends_with(".lock")
-                                || fname_str.ends_with(".tmp")
-                                || fname_str.ends_with(".log")
-                                || fname_str.ends_with(".pid")
-                                || fname_str.ends_with(".bak")
-                            {
-                                continue;
-                            }
-                            if is_executable_regular_file(&entry.path()) {
-                                return true;
-                            }
+            let p = env_cfg.resolve_readonly_path(&opt_sub);
+            if crate::package_executor::validate_filesystem_path(&p, env_cfg.fs_root.as_deref())
+                .is_ok()
+                && p.is_dir()
+            {
+                if let Ok(entries) = std::fs::read_dir(&p) {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name();
+                        let fname_str = fname.to_string_lossy();
+                        if fname_str.starts_with(".af-")
+                            || fname_str.ends_with(".lock")
+                            || fname_str.ends_with(".tmp")
+                            || fname_str.ends_with(".log")
+                            || fname_str.ends_with(".pid")
+                            || fname_str.ends_with(".bak")
+                        {
+                            continue;
+                        }
+                        if is_executable_regular_file(&entry.path()) {
+                            return true;
                         }
                     }
                 }
@@ -1435,20 +1439,24 @@ pub fn resolve_verified_installed_version_for_package(
         }
         LiveRuntimeProbeOutcome::Verified(live_ver) => {
             if let Some(receipt_ver) = receipt_opt {
+                let direct_match =
+                    af_release::lifecycle::versions_match_target(&receipt_ver, &live_ver)
+                        || af_release::lifecycle::package_version_matches_target(
+                            package_id,
+                            &live_ver,
+                            &receipt_ver,
+                        );
                 let apt_legacy_compat =
                     af_release::lifecycle::apt_receipt_matches_live_debian_revision(
                         apt_compat_source,
                         &receipt_ver,
                         &live_ver,
                     );
-                if !af_release::lifecycle::versions_match_target(&receipt_ver, &live_ver)
-                    && !af_release::lifecycle::package_version_matches_target(
-                        package_id,
-                        &live_ver,
-                        &receipt_ver,
-                    )
-                    && !apt_legacy_compat
-                {
+                let is_installed_nightly =
+                    pkg.installed_channel.trim().eq_ignore_ascii_case("nightly")
+                        || pkg.active_channel_spec.is_some()
+                        || pkg.update_channel.trim().eq_ignore_ascii_case("nightly");
+                if !direct_match && !apt_legacy_compat {
                     tracing::warn!(
                         package = %package_id,
                         live = %live_ver,
@@ -1456,17 +1464,7 @@ pub fn resolve_verified_installed_version_for_package(
                         "Live runtime probe disagrees with .af-version receipt; treating as stale receipt"
                     );
                     None
-                } else if package_id.eq_ignore_ascii_case("gitea")
-                    && prefer_commit_probe
-                    && receipt_ver.len() == 40
-                    && receipt_ver.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    Some(receipt_ver)
-                } else if package_id.eq_ignore_ascii_case("notifiarr")
-                    && pkg.update_source.eq_ignore_ascii_case("apt_remote")
-                    && receipt_ver.contains('~')
-                    && !live_ver.contains('~')
-                {
+                } else if is_installed_nightly && direct_match && receipt_ver != live_ver {
                     Some(receipt_ver)
                 } else {
                     Some(live_ver)
@@ -1518,24 +1516,38 @@ where
         }
         LiveRuntimeProbeOutcome::Verified(live_ver) => {
             if let Some(receipt_ver) = receipt_opt {
-                let apt_legacy_compat = package_definition(package_id)
-                    .ok()
+                let pkg_def = package_definition(package_id).ok();
+                let apt_legacy_compat = pkg_def
+                    .as_ref()
                     .map(|pkg| {
+                        let compat_source = if matches!(
+                            pkg.update_source.trim().to_ascii_lowercase().as_str(),
+                            "apt" | "apt_remote" | "grafana"
+                        ) {
+                            "apt"
+                        } else {
+                            pkg.update_source.as_str()
+                        };
                         af_release::lifecycle::apt_receipt_matches_live_debian_revision(
-                            &pkg.update_source,
+                            compat_source,
                             &receipt_ver,
                             &live_ver,
                         )
                     })
                     .unwrap_or(false);
-                if !af_release::lifecycle::versions_match_target(&receipt_ver, &live_ver)
-                    && !af_release::lifecycle::package_version_matches_target(
-                        package_id,
-                        &live_ver,
-                        &receipt_ver,
-                    )
-                    && !apt_legacy_compat
-                {
+                let direct_match =
+                    af_release::lifecycle::versions_match_target(&receipt_ver, &live_ver)
+                        || af_release::lifecycle::package_version_matches_target(
+                            package_id,
+                            &live_ver,
+                            &receipt_ver,
+                        );
+                let scoped_nightly = pkg_def.as_ref().is_some_and(|pkg| {
+                    pkg.active_channel_spec.is_some()
+                        || pkg.installed_channel.trim().eq_ignore_ascii_case("nightly")
+                        || pkg.update_channel.trim().eq_ignore_ascii_case("nightly")
+                });
+                if !direct_match && !apt_legacy_compat {
                     tracing::warn!(
                         package = %package_id,
                         live = %live_ver,
@@ -1543,6 +1555,20 @@ where
                         "Live runtime probe disagrees with .af-version receipt; treating as stale receipt"
                     );
                     None
+                } else if direct_match
+                    && receipt_ver != live_ver
+                    && (scoped_nightly
+                        || (package_id.eq_ignore_ascii_case("gitea")
+                            && receipt_ver.len() == 40
+                            && receipt_ver.bytes().all(|b| b.is_ascii_hexdigit()))
+                        || (package_id.eq_ignore_ascii_case("notifiarr")
+                            && receipt_ver.contains('~')
+                            && !live_ver.contains('~'))
+                        || (package_id.eq_ignore_ascii_case("netdata")
+                            && receipt_ver.ends_with(".nightly")
+                            && live_ver.ends_with("-nightly")))
+                {
+                    Some(receipt_ver)
                 } else {
                     Some(live_ver)
                 }
@@ -1567,5 +1593,127 @@ where
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod channel_version_probe_tests {
+    use super::*;
+
+    #[test]
+    fn safe_and_allowlisted_receipt_paths_cover_all_34_nightly_apps() {
+        assert!(is_safe_logical_receipt_path(
+            "/srv/homeassistant/.af-version"
+        ));
+        assert!(is_safe_logical_receipt_path(
+            "/var/www/nextcloud/.af-version"
+        ));
+        assert!(!is_safe_logical_receipt_path("/srv/.af-version"));
+        assert!(!is_safe_logical_receipt_path("/var/www/.af-version"));
+        assert!(!is_safe_logical_receipt_path("/tmp/foo/.af-version"));
+
+        let root =
+            std::env::temp_dir().join(format!("af-vprobe-receipts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let env_cfg = crate::PackageExecutionEnv {
+            fs_root: Some(root.clone()),
+            ..Default::default()
+        };
+
+        let expected: &[(&str, &str)] = &[
+            ("adguardhome", "/opt/AdGuardHome/.af-version"),
+            ("bazarr", "/opt/bazarr/.af-version"),
+            ("calibreweb", "/opt/calibre-web/.af-version"),
+            ("dispatcharr", "/opt/dispatcharr/.af-version"),
+            ("duplicati", "/var/lib/duplicati/.af-version"),
+            ("emby", "/opt/emby-server/.af-version"),
+            ("flood", "/var/lib/flood/.af-version"),
+            ("gitea", "/var/lib/gitea/.af-version"),
+            ("grafana", "/var/lib/grafana/.af-version"),
+            ("homeassistant", "/srv/homeassistant/.af-version"),
+            ("jellyfin", "/var/lib/jellyfin/.af-version"),
+            ("jellyseerr", "/opt/jellyseerr/.af-version"),
+            ("kasmvnc", "/var/lib/kasmvnc/.af-version"),
+            ("lidarr", "/opt/Lidarr/.af-version"),
+            ("maintainerr", "/opt/maintainerr/.af-version"),
+            ("mchub", "/opt/mchub/.af-version"),
+            ("netdata", "/etc/netdata/.af-version"),
+            ("nextcloud", "/var/www/nextcloud/.af-version"),
+            ("notifiarr", "/etc/notifiarr/.af-version"),
+            ("nzbget", "/opt/nzbget/.af-version"),
+            ("ombi", "/opt/Ombi/.af-version"),
+            ("paperless-ngx", "/opt/paperless/.af-version"),
+            ("prometheus", "/etc/prometheus/.af-version"),
+            ("prowlarr", "/opt/Prowlarr/.af-version"),
+            ("pyload", "/opt/pyload/.af-version"),
+            ("qui", "/var/lib/qui/.af-version"),
+            ("radarr", "/opt/Radarr/.af-version"),
+            ("sabnzbd", "/opt/SABnzbd/.af-version"),
+            ("sonarr", "/opt/Sonarr/.af-version"),
+            ("tailscale", "/var/lib/tailscale/.af-version"),
+            ("tautulli", "/opt/Tautulli/.af-version"),
+            ("thelounge", "/var/lib/thelounge/.af-version"),
+            ("uptimekuma", "/opt/uptime-kuma/.af-version"),
+            ("vaultwarden", "/opt/vaultwarden/.af-version"),
+        ];
+
+        for (app, path) in expected {
+            assert!(
+                is_safe_logical_receipt_path(path),
+                "expected safe logical receipt path for {app}: {path}"
+            );
+            let allowed = allowlisted_package_receipt_paths(app)
+                .unwrap_or_else(|e| panic!("allowlisted_package_receipt_paths({app}) failed: {e}"));
+            assert!(
+                allowed.iter().any(|p| p == path),
+                "allowlisted_package_receipt_paths({app}) missing {path}; got {allowed:?}"
+            );
+            let full = root.join(path.trim_start_matches('/'));
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, format!("1.0.0-{app}\n")).unwrap();
+            assert_eq!(
+                read_af_version_receipt(app, &env_cfg).as_deref(),
+                Some(format!("1.0.0-{app}").as_str()),
+                "read_af_version_receipt({app}) failed to read {path}"
+            );
+            assert_eq!(
+                read_allowlisted_package_receipt(app, Some(path), &env_cfg),
+                PackageReceiptReadOutcome::Found {
+                    path: (*path).to_string(),
+                    content: format!("1.0.0-{app}\n"),
+                },
+                "read_allowlisted_package_receipt({app}, Some({path})) failed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_scheme_probe_prefers_git_head_over_static_version_files() {
+        let root = std::env::temp_dir().join(format!("af-vprobe-commit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("opt/jellyseerr/.git")).unwrap();
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        std::fs::write(
+            root.join("opt/jellyseerr/package.json"),
+            r#"{"version":"0.1.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("opt/jellyseerr/.git/HEAD"), format!("{sha}\n")).unwrap();
+        std::fs::write(root.join("opt/jellyseerr/.af-version"), format!("{sha}\n")).unwrap();
+
+        let env_cfg = crate::PackageExecutionEnv {
+            fs_root: Some(root.clone()),
+            ..Default::default()
+        };
+
+        // Even when called through `probe_live_runtime_version` (without DB active_channel_spec),
+        // the 40-hex receipt + declared commit channel steers away from static 0.1.0 to .git/HEAD.
+        assert_eq!(
+            probe_live_runtime_version("jellyseerr", &env_cfg),
+            LiveRuntimeProbeOutcome::Verified(sha.to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
