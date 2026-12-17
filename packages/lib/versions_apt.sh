@@ -1533,7 +1533,8 @@ apt-get() {
                     fi
                 done
             fi
-            if [[ ( "$primary_selected" == true && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ) || "${AF_CHANNEL_SWITCH:-0}" == "1" ]]; then
+            if [[ ( "$primary_selected" == true && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ) \
+                || ( "${AF_CHANNEL_SWITCH:-0}" == "1" && ( "$selected" == true || "$primary_selected" == true || "$local_deb" == true ) ) ]]; then
                 local has_allow_downgrades=false
                 for argument in "${rewritten[@]}"; do
                     [[ "$argument" != "--allow-downgrades" ]] || has_allow_downgrades=true

@@ -78,8 +78,11 @@ def common_functions(*names):
         'apt_package_has_active_or_transitional_payload', 'apt_package_is_lockstep',
         'verify_apt_package_installed', 'resolve_installed_apt_package_version',
         'af_resolve_recovery_root', 'af_prepare_recovery_root', 'af_create_recovery_backup_dir',
+        'af_update_channel', 'af_is_nightly', 'af_version_order_python',
         *names,
     )))
+    if 'github_latest_tag' in names or 'af_github_latest_release_json' in names:
+        names = tuple(dict.fromkeys((*names, 'af_github_latest_release_json')))
     if 'backup_configured_database' in names or 'restore_configured_database' in names:
         names = tuple(dict.fromkeys((*names, 'configured_database_connection', 'configured_postgresql_cleanup',
                                      'validate_config_paths', 'safe_config_python')))
