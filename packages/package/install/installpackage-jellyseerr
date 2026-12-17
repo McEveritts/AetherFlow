@@ -35,6 +35,7 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 exec 9>/run/lock/aetherflow-jellyseerr.lock
 flock -n 9 || { log_error "Another Jellyseerr/Seerr installation is running."; exit 1; }
+UPDATE_CHANNEL="$(af_update_channel)"
 
 BUILD_DIR=""
 BACKUP_DIR=""
@@ -93,15 +94,43 @@ report_progress 10 "Installing Seerr build prerequisites..."
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl git ca-certificates build-essential python3 python3-setuptools pkg-config xz-utils
 
-LATEST_TAG="$(github_latest_tag "seerr-team/seerr" "" false)"
-if [[ ! "$LATEST_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    log_error "Unable to resolve a stable Seerr release."
-    exit 1
+SEERR_REPO_URL="https://github.com/seerr-team/seerr.git"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        if [[ ! "${AF_TARGET_VERSION}" =~ ^[0-9a-fA-F]{7,40}$ ]] || [[ "${AF_TARGET_VERSION}" =~ ^[0-9]+$ && ${#AF_TARGET_VERSION} -ne 40 ]]; then
+            log_error "Invalid Seerr nightly target commit: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        TARGET_REV="${AF_TARGET_VERSION,,}"
+    else
+        TARGET_REV="$(git_branch_head_commit "$SEERR_REPO_URL" "develop")"
+    fi
+    DISPLAY_VERSION="develop-${TARGET_REV:0:7}"
+else
+    LATEST_TAG="$(github_latest_tag "seerr-team/seerr" "" false)"
+    if [[ ! "$LATEST_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        log_error "Unable to resolve a stable Seerr release."
+        exit 1
+    fi
+    TARGET_REV="$LATEST_TAG"
+    DISPLAY_VERSION="$LATEST_TAG"
 fi
 
-report_progress 30 "Fetching Seerr ${LATEST_TAG} into a staging directory..."
+report_progress 30 "Fetching Seerr ${DISPLAY_VERSION} into a staging directory..."
 BUILD_DIR="$(mktemp -d /opt/.jellyseerr-build.XXXXXX)"
-git_stage_exact_revision "https://github.com/seerr-team/seerr.git" "$BUILD_DIR" "$LATEST_TAG"
+git_stage_exact_revision "$SEERR_REPO_URL" "$BUILD_DIR" "$TARGET_REV"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ ! "${AF_STAGED_GIT_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        log_error "Unable to verify staged Seerr nightly commit."
+        exit 1
+    fi
+    INSTALLED_VERSION="${AF_STAGED_GIT_COMMIT}"
+    DISPLAY_VERSION="develop-${AF_STAGED_GIT_COMMIT:0:7}"
+    printf '{"commitTag":"%s"}\n' "$AF_STAGED_GIT_COMMIT" > "$BUILD_DIR/committag.json"
+    chmod 644 "$BUILD_DIR/committag.json"
+else
+    INSTALLED_VERSION="${LATEST_TAG#v}"
+fi
 cd "$BUILD_DIR"
 
 case "$(uname -m)" in
@@ -131,7 +160,7 @@ fi
 af_logged node_build npm install --prefix "$BUILD_DIR/.aetherflow-tools" --no-audit --no-fund --ignore-scripts "$PNPM_PACKAGE"
 export PATH="$BUILD_DIR/.aetherflow-tools/node_modules/.bin:$PATH"
 
-report_progress 55 "Building Seerr ${LATEST_TAG} while the installed service stays online..."
+report_progress 55 "Building Seerr ${DISPLAY_VERSION} while the installed service stays online..."
 export CYPRESS_INSTALL_BINARY=0 NEXT_TELEMETRY_DISABLED=1
 af_logged node_build pnpm install --frozen-lockfile --prod=false
 af_logged node_build pnpm build
@@ -146,12 +175,16 @@ chmod 755 "$BUILD_DIR"
 if [[ -f "$BUILD_DIR/package.json" && ! -L "$BUILD_DIR/package.json" ]]; then
     chmod 644 "$BUILD_DIR/package.json"
 fi
+if [[ -f "$BUILD_DIR/committag.json" && ! -L "$BUILD_DIR/committag.json" ]]; then
+    chmod 644 "$BUILD_DIR/committag.json"
+fi
 
-report_progress 80 "Backing up Jellyseerr state and activating Seerr ${LATEST_TAG}..."
+report_progress 80 "Backing up Jellyseerr state and activating Seerr ${DISPLAY_VERSION}..."
 validate_config_paths /var/backups/.af-backup-root
 mkdir -p /var/backups
 BACKUP_DIR="$(mktemp -d /var/backups/aetherflow-jellyseerr.XXXXXX)"
 chmod 700 "$BACKUP_DIR"
+queue_app_version /opt/jellyseerr/.af-version "${INSTALLED_VERSION}" "$BUILD_DIR" "$BACKUP_DIR"
 if [[ -f /etc/systemd/system/jellyseerr.service ]]; then
     cp -a /etc/systemd/system/jellyseerr.service "$BACKUP_DIR/jellyseerr.service"
 fi
@@ -206,20 +239,32 @@ for attempt in {1..30}; do
         && python3 -c 'import json,sys
 try:
     data=json.load(sys.stdin)
-    sys.exit(0 if isinstance(data, dict) and data.get("version", "").removeprefix("v") == sys.argv[1] else 1)
+    if not isinstance(data, dict):
+        sys.exit(1)
+    if sys.argv[1] == "nightly":
+        expected_sha = sys.argv[2]
+        ver = data.get("version", "")
+        commit_tag = data.get("commitTag", "")
+        ok = (
+            isinstance(ver, str)
+            and isinstance(commit_tag, str)
+            and commit_tag.lower() == expected_sha
+            and ver.lower() == f"develop-{expected_sha}"
+        )
+        sys.exit(0 if ok else 1)
+    sys.exit(0 if data.get("version", "").removeprefix("v") == sys.argv[2] else 1)
 except (ValueError, TypeError, AttributeError):
-    sys.exit(1)' "${LATEST_TAG#v}" <<< "$STATUS_JSON"; then
+    sys.exit(1)' "$UPDATE_CHANNEL" "$INSTALLED_VERSION" <<< "$STATUS_JSON"; then
         HEALTHY=1
         break
     fi
     sleep 2
 done
 if [[ "$HEALTHY" -ne 1 ]]; then
-    log_error "Seerr did not report the expected version ${LATEST_TAG}; rolling back."
+    log_error "Seerr did not report the expected version ${DISPLAY_VERSION}; rolling back."
     exit 1
 fi
 
-queue_app_version /opt/jellyseerr/.af-version "${LATEST_TAG#v}"
 af_logged systemctl enable jellyseerr
 systemctl is-active --quiet jellyseerr
 commit_app_versions
@@ -230,5 +275,5 @@ if declare -F af_emit_readiness_record >/dev/null 2>&1; then
     af_emit_readiness_record "jellyseerr.service" "$JELLYSEERR_READY_URL" false false
 fi
 retain_successful_app_backups "$PACKAGE_NAME" "$BACKUP_DIR" || print_warn "Completed backup retention needs attention; recovery copies remain in /var/backups."
-log_info "Seerr ${LATEST_TAG} verified. Previous application and state retained in ${BACKUP_DIR}."
-report_progress 100 "Seerr ${LATEST_TAG} installed and verified on port ${APP_PORT}."
+log_info "Seerr ${DISPLAY_VERSION} verified. Previous application and state retained in ${BACKUP_DIR}."
+report_progress 100 "Seerr ${DISPLAY_VERSION} installed and verified on port ${APP_PORT}."

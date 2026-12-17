@@ -1802,6 +1802,7 @@
         "label": "Nightly (develop branch)",
         "description": "Every commit on pyLoad's develop branch.",
         "update_source": "git",
+        "update_repo": "pyload/pyload",
         "update_repo_url": "https://github.com/pyload/pyload.git",
         "update_branch": "develop",
         "version_scheme": "commit",
