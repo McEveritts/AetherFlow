@@ -1311,7 +1311,17 @@ pub async fn probe_installed_package_version_strict(pkg: &Package) -> anyhow::Re
     ) && resolve_configured_fs_root().is_none()
         && af_runner::is_runner_available()
     {
-        return af_runner::verified_package_version_via_runner(&pkg.name).await;
+        // Probe the build that is installed, which may differ from the selected channel.
+        let installed_channel = if pkg.installed_channel.trim().is_empty() {
+            pkg.selected_channel.as_str()
+        } else {
+            pkg.installed_channel.as_str()
+        };
+        return af_runner::verified_package_version_via_runner_for_channel(
+            &pkg.name,
+            installed_channel,
+        )
+        .await;
     }
     let receipt_opt = read_af_version_receipt_with_runner_fallback(pkg).await;
     let cmd_only_reads_af_ver = pkg

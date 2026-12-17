@@ -1,7 +1,8 @@
 use super::package_discovery::{
     inspect_cli_package_receipts, inspect_cli_package_receipts_for_def,
-    resolve_cli_package_definition, resolve_cli_package_port, resolve_cli_package_target_version,
-    resolve_install_lock_dir, resolve_swizzin_lock_dir, validate_cli_package_target_policy,
+    resolve_cli_package_definition, resolve_cli_package_port,
+    resolve_cli_package_target_version_for_channel, resolve_install_lock_dir,
+    resolve_swizzin_lock_dir, validate_cli_package_target_policy_for_channel,
 };
 use super::release::ensure_runner_release_dispatch_has_no_local_overrides;
 use crate::cli::{
@@ -115,11 +116,14 @@ pub(crate) fn execute_package_command(
                     effective_channel.as_deref(),
                     channel_switch,
                 )?;
-                validate_cli_package_target_policy(
+                validate_cli_package_target_policy_for_channel(
                     global,
                     pkg,
                     action,
                     req.expected_target_version.as_deref(),
+                    effective_channel
+                        .as_deref()
+                        .unwrap_or(af_models::UPDATE_CHANNEL_STABLE),
                 )?;
                 if action == "reinstall" {
                     req.delete_data = false;
@@ -188,11 +192,14 @@ pub(crate) fn execute_package_command(
                     effective_channel.as_deref(),
                     channel_switch,
                 )?;
-                validate_cli_package_target_policy(
+                validate_cli_package_target_policy_for_channel(
                     global,
                     pkg,
                     "reinstall",
                     req.expected_target_version.as_deref(),
+                    effective_channel
+                        .as_deref()
+                        .unwrap_or(af_models::UPDATE_CHANNEL_STABLE),
                 )?;
                 req.delete_data = false;
                 if global.dry_run {
@@ -366,12 +373,21 @@ pub(crate) fn execute_package_command(
         } => {
             if let Some(ref pkg) = package {
                 let effective_port = resolve_cli_package_port(global, pkg, None);
-                let resolved_target =
-                    resolve_cli_package_target_version(global, pkg, target_version.as_deref())?;
                 let receipt = inspect_cli_package_receipts(global, pkg)?;
                 let explicit_ch = channel_explicit.then(|| channel.as_str());
                 let (effective_channel, channel_switch) =
                     resolve_cli_package_channel(global, pkg, explicit_ch, receipt.is_installed());
+                // Discover the target on the channel this update will install.
+                let resolved_target = resolve_cli_package_target_version_for_channel(
+                    global,
+                    pkg,
+                    target_version.as_deref(),
+                    Some(
+                        effective_channel
+                            .as_deref()
+                            .unwrap_or(af_models::UPDATE_CHANNEL_STABLE),
+                    ),
+                )?;
                 let req = build_package_runner_request_with_channel(
                     "update",
                     pkg,

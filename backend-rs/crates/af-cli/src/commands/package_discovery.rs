@@ -2708,22 +2708,7 @@ fn discover_live_upstream_target_version_for_channel(
     }
 }
 
-pub(crate) fn validate_cli_package_target_policy(
-    global: &GlobalOptions,
-    pkg_id: &str,
-    action: &str,
-    target_version: Option<&str>,
-) -> CliResult<()> {
-    validate_cli_package_target_policy_for_channel(
-        global,
-        pkg_id,
-        action,
-        target_version,
-        af_models::UPDATE_CHANNEL_STABLE,
-    )
-}
-
-fn validate_cli_package_target_policy_for_channel(
+pub(crate) fn validate_cli_package_target_policy_for_channel(
     global: &GlobalOptions,
     pkg_id: &str,
     action: &str,
@@ -2746,14 +2731,6 @@ fn validate_cli_package_target_policy_for_channel(
         target_version,
     )
     .map_err(CliError::Validation)
-}
-
-pub(crate) fn resolve_cli_package_target_version(
-    global: &GlobalOptions,
-    pkg_id: &str,
-    explicit_target: Option<&str>,
-) -> CliResult<String> {
-    resolve_cli_package_target_version_for_channel(global, pkg_id, explicit_target, None)
 }
 
 pub(crate) fn resolve_cli_package_target_version_for_channel(
