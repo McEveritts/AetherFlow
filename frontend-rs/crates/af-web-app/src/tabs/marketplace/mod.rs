@@ -22,6 +22,8 @@ use wasm_bindgen_futures::spawn_local;
 
 mod catalog;
 use catalog::*;
+mod channels;
+use channels::*;
 mod operations;
 use operations::*;
 mod sandbox;
@@ -51,6 +53,8 @@ pub fn MarketplaceTab() -> impl IntoView {
         catalog,
         jobs: RwSignal::new(BTreeMap::new()),
         submitting: RwSignal::new(BTreeSet::new()),
+        saving_channel: RwSignal::new(BTreeSet::new()),
+        confirmed_channels: RwSignal::new(BTreeMap::new()),
         checking: RwSignal::new(BTreeSet::new()),
         ticket: RwSignal::new(0),
         write_epoch: RwSignal::new(0),
@@ -96,8 +100,20 @@ pub fn MarketplaceTab() -> impl IntoView {
     });
     let pending = RwSignal::new(None::<(Value, String)>);
     let confirm = RwSignal::new(false);
+    let channel_pending = RwSignal::new(None::<PendingChannelSwitch>);
+    let channel_confirm = RwSignal::new(false);
     let purge_data = RwSignal::new(false);
     let purge_confirmation = RwSignal::new(String::new());
+    Effect::new(move |was_loading: Option<bool>| {
+        let loading = catalog.loading.get();
+        if was_loading == Some(true) && !loading && catalog.error.with_untracked(Option::is_none) {
+            let settled_rev = catalog.revision.get_untracked();
+            ops.confirmed_channels.update(|map| {
+                map.retain(|_, (target_rev, _)| *target_rev > settled_rev);
+            });
+        }
+        loading
+    });
     Effect::new(move |_| {
         if !confirm.get() {
             purge_data.set(false);
@@ -207,11 +223,15 @@ pub fn MarketplaceTab() -> impl IntoView {
         ops.ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         ops.jobs.set(BTreeMap::new());
         ops.submitting.set(BTreeSet::new());
+        ops.saving_channel.set(BTreeSet::new());
+        ops.confirmed_channels.set(BTreeMap::new());
         ops.checking.set(BTreeSet::new());
         ops.deployment.set(None);
         ops.drawer.set(false);
         pending.set(None);
         confirm.set(false);
+        channel_pending.set(None);
+        channel_confirm.set(false);
         purge_data.set(false);
         purge_confirmation.set(String::new());
     });
@@ -221,12 +241,15 @@ pub fn MarketplaceTab() -> impl IntoView {
                 .update(|epoch| *epoch = epoch.wrapping_add(1));
             ops.ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
             ops.submitting.set(BTreeSet::new());
+            ops.saving_channel.set(BTreeSet::new());
             ops.checking.set(BTreeSet::new());
             ops.jobs.update(|jobs| {
                 jobs.retain(|_, job| job.accepted);
             });
             pending.set(None);
             confirm.set(false);
+            channel_pending.set(None);
+            channel_confirm.set(false);
             purge_data.set(false);
             purge_confirmation.set(String::new());
         }
@@ -488,7 +511,17 @@ pub fn MarketplaceTab() -> impl IntoView {
                                 key=|v| field(v, &["id"])
                                 children=move |package| {
                                     let id = field(&package, &["id"]);
-                                    view! { <PackageCard id rows ops pending confirm /> }
+                                    view! {
+                                        <PackageCard
+                                            id
+                                            rows
+                                            ops
+                                            pending
+                                            confirm
+                                            channel_pending
+                                            channel_confirm
+                                        />
+                                    }
                                 }
                             />
                         </div>
@@ -582,6 +615,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                             let confirm_blocked = move || {
                                 let id = package_id.get_value();
                                 let busy_now = ops.submitting.with(|set| set.contains(&id))
+                                    || ops.saving_channel.with(|set| set.contains(&id))
                                     || ops.jobs.with(|jobs| jobs.get(&id).is_some_and(|job| job.active));
                                 !context.is_admin()
                                     || !context.can_write_area(crate::state::PeerArea::Marketplace)
@@ -763,6 +797,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                         })
                 }}
             </Show>
+            <ChannelSwitchModal rows ops channel_pending channel_confirm />
             <Drawer open=ops.drawer title="Deployment Status">
                 <DeploymentStatus ops />
             </Drawer>
