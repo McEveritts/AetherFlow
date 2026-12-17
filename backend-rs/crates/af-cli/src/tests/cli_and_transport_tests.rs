@@ -152,6 +152,7 @@ fn cli_parser_supports_legacy_af_shorthands_and_rejects_no_arg_tui() {
         AfCommand::Package(PackageCommand::Install {
             packages: vec!["sonarr".to_string(), "radarr".to_string()],
             port: None,
+            channel: None,
         })
     );
 
@@ -161,6 +162,7 @@ fn cli_parser_supports_legacy_af_shorthands_and_rejects_no_arg_tui() {
         AfCommand::Package(PackageCommand::Reinstall {
             packages: vec!["sonarr".to_string()],
             port: Some(18989),
+            channel: None,
         })
     );
 
@@ -170,6 +172,7 @@ fn cli_parser_supports_legacy_af_shorthands_and_rejects_no_arg_tui() {
         AfCommand::Package(PackageCommand::Reinstall {
             packages: vec!["radarr".to_string(), "sonarr".to_string()],
             port: None,
+            channel: None,
         })
     );
 
@@ -192,9 +195,46 @@ fn cli_parser_supports_legacy_af_shorthands_and_rejects_no_arg_tui() {
         AfCommand::Package(PackageCommand::Update {
             package: None,
             channel: ReleaseChannel::Stable,
+            channel_explicit: false,
             target_version: None,
         })
     );
+
+    // Optional --channel flag on install, reinstall, and package update:
+    let nightly_inst = parse_cli_args(["install", "sonarr", "--channel", "nightly"]).unwrap();
+    assert_eq!(
+        nightly_inst.command,
+        AfCommand::Package(PackageCommand::Install {
+            packages: vec!["sonarr".to_string()],
+            port: None,
+            channel: Some("nightly".to_string()),
+        })
+    );
+    let nightly_reinst =
+        parse_cli_args(["package", "reinstall", "sonarr", "--channel=stable"]).unwrap();
+    assert_eq!(
+        nightly_reinst.command,
+        AfCommand::Package(PackageCommand::Reinstall {
+            packages: vec!["sonarr".to_string()],
+            port: None,
+            channel: Some("stable".to_string()),
+        })
+    );
+    let nightly_upd =
+        parse_cli_args(["package", "update", "sonarr", "--channel", "nightly"]).unwrap();
+    assert_eq!(
+        nightly_upd.command,
+        AfCommand::Package(PackageCommand::Update {
+            package: Some("sonarr".to_string()),
+            channel: ReleaseChannel::Nightly,
+            channel_explicit: true,
+            target_version: None,
+        })
+    );
+    // Reject unknown channel and undeclared nightly package.
+    assert!(parse_cli_args(["install", "sonarr", "--channel", "beta"]).is_err());
+    assert!(parse_cli_args(["install", "syncthing", "--channel", "nightly"]).is_err());
+    assert!(parse_cli_args(["update", "syncthing", "--channel", "nightly"]).is_err());
 
     let upg_inv = parse_cli_args(["upgrade", "--channel", "nightly"]).unwrap();
     assert_eq!(

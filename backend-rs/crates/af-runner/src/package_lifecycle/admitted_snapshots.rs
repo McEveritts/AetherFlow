@@ -74,6 +74,36 @@ fn catalog_source(variable: &str, filename: &str, embedded: &str) -> Result<Stri
     Ok(embedded.into())
 }
 
+std::thread_local! {
+    static SCOPED_PACKAGE_CHANNEL: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scopes an update-channel overlay for `package_id` on the current thread so
+/// `package_definition(package_id)` applies `af_models::apply_update_channel`
+/// during post-install verification and runner version probes.
+pub(crate) fn with_scoped_package_channel<R>(
+    package_id: &str,
+    channel: &str,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard(Option<(String, String)>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            SCOPED_PACKAGE_CHANNEL.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let trimmed_pkg = package_id.trim();
+    let trimmed_ch = channel.trim();
+    let next = (!trimmed_pkg.is_empty() && !trimmed_ch.is_empty())
+        .then(|| (trimmed_pkg.to_string(), trimmed_ch.to_string()));
+    let prev = SCOPED_PACKAGE_CHANNEL.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next));
+    let _guard = ResetGuard(prev);
+    f()
+}
+
 pub(super) fn package_definition(name: &str) -> Result<Package> {
     let packages: Vec<Package> = serde_json::from_str(&catalog_source(
         "AETHERFLOW_PACKAGES_CONFIG",
@@ -99,6 +129,15 @@ pub(super) fn package_definition(name: &str) -> Result<Package> {
         .context("Package catalog entry is unavailable")?;
     if let Some(automation) = automation.get(name) {
         af_models::merge_package_automation(&mut package, automation);
+    }
+    let scoped_channel = SCOPED_PACKAGE_CHANNEL.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(pkg, _)| pkg.eq_ignore_ascii_case(name))
+            .map(|(_, ch)| ch.clone())
+    });
+    if let Some(channel) = scoped_channel {
+        af_models::apply_update_channel(&mut package, &channel).map_err(anyhow::Error::msg)?;
     }
     Ok(package)
 }

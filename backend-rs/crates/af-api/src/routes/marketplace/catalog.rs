@@ -156,6 +156,14 @@ fn get_marketplace_apps_blocking_for_peer(
                         serde_json::Value::String(p.web_path),
                     );
                 }
+                let update_channels = af_models::package_channel_options(&p.update_channels);
+                if !update_channels.is_empty() {
+                    map.insert(
+                        "update_channels".to_string(),
+                        serde_json::to_value(&update_channels)
+                            .unwrap_or(serde_json::Value::Array(Vec::new())),
+                    );
+                }
                 map.insert(
                     "inventory_known".to_string(),
                     serde_json::Value::Bool(false),

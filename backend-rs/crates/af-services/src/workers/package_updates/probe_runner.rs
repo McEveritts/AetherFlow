@@ -1,11 +1,279 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+pub(in crate::workers) fn apply_channel_update_decision(
+    pkg: &Package,
+    update_source: &str,
+    selected_channel: &str,
+    installed_channel: &str,
+    stored_floor: Option<&str>,
+    is_installed: bool,
+    installed_confirmed: bool,
+    latest_fresh: bool,
+    has_usable_latest: bool,
+    record: &mut PackageUpdateRecord,
+) -> FloorChange {
+    if !is_installed || !installed_confirmed || !has_usable_latest {
+        return FloorChange::Keep;
+    }
+    if record.installed_version.trim().is_empty()
+        || record.installed_version.eq_ignore_ascii_case("unknown")
+        || record.latest_version.trim().is_empty()
+    {
+        return FloorChange::Keep;
+    }
+    let nightly_spec = pkg.update_channels.get(af_models::UPDATE_CHANNEL_NIGHTLY);
+    let channel_switch = af_models::is_channel_switch(installed_channel, selected_channel);
+    let same_packaged_release = !channel_switch
+        && matches!(update_source, "github" | "github_release")
+        && matches!(pkg.name.as_str(), "kasmvnc" | "notifiarr")
+        && af_release::lifecycle::package_version_matches_target(
+            &pkg.name,
+            &record.installed_version,
+            &record.latest_version,
+        );
+    let decision = channel_update_decision(ChannelUpdateInput {
+        installed_version: &record.installed_version,
+        latest_version: &record.latest_version,
+        update_source,
+        selected_channel,
+        installed_channel,
+        nightly: nightly_spec,
+        stable_floor: stored_floor,
+    });
+    record.update_available = !same_packaged_release && decision.update_available;
+    if latest_fresh {
+        decision.floor
+    } else {
+        // Never record or mutate a persistent stable_floor from a failed or
+        // cached upstream check.
+        FloorChange::Keep
+    }
+}
+
 pub(in crate::workers) async fn check_single_package(
     client: &reqwest::Client,
     github_api_base: &str,
     pkg: &Package,
 ) -> (PackageUpdateRecord, bool) {
-    probe_package_update(client, github_api_base, pkg).await
+    let lifecycle_snapshot = tokio::task::spawn_blocking(capture_package_lifecycle_snapshot)
+        .await
+        .ok();
+    let is_installed = package_is_installed(pkg);
+    let discovery_pkg = af_models::package_for_discovery(pkg);
+    let probe_pkg = af_models::package_for_installed_probe(pkg);
+    let selected_channel = discovery_pkg.selected_channel.clone();
+    let installed_channel = probe_pkg.selected_channel.clone();
+    let is_nightly_selected = selected_channel == af_models::UPDATE_CHANNEL_NIGHTLY;
+    let is_nightly_installed = installed_channel == af_models::UPDATE_CHANNEL_NIGHTLY;
+    let channel_switch =
+        is_installed && af_models::is_channel_switch(&installed_channel, &selected_channel);
+    let skip_servarr = is_nightly_selected || is_nightly_installed || channel_switch;
+
+    let catalog_key = canonical_update_source_key(github_api_base, &discovery_pkg);
+    let pkg_name_for_lookup = pkg.name.clone();
+    let (prev_record, stored_floor) = tokio::task::spawn_blocking(move || {
+        let prev = get_package_update_map().remove(&pkg_name_for_lookup);
+        let floor = af_db::get_package_update_channel(&pkg_name_for_lookup)
+            .ok()
+            .flatten()
+            .and_then(|row| row.stable_floor);
+        (prev, floor)
+    })
+    .await
+    .unwrap_or((None, None));
+
+    let native = if is_installed && !skip_servarr {
+        super::servarr::Servarr::discover(&discovery_pkg).await
+    } else {
+        Ok(None)
+    };
+    let (catalog_source, _) = effective_update_source_and_apt_package(&discovery_pkg);
+    let (installed_res, latest_res, expected_source_key, update_source) =
+        if let Ok(Some(app)) = native {
+            (
+                Ok(app.version().to_owned()),
+                app.latest(client, github_api_base, &discovery_pkg.update_repo)
+                    .await,
+                app.source_key(&catalog_key),
+                "servarr",
+            )
+        } else {
+            let installed = detect_installed_version(&probe_pkg).await;
+            // An offline instance may track a different branch from the catalog default.
+            let native_prefix = format!("servarr:{catalog_key}|");
+            let previous = prev_record.as_ref().filter(|r| {
+                is_installed && !skip_servarr && r.source_key.starts_with(&native_prefix)
+            });
+            if native.is_err() || previous.is_some() {
+                (
+                    installed,
+                    Err(anyhow::anyhow!("App branch unavailable")),
+                    previous
+                        .map(|r| r.source_key.clone())
+                        .unwrap_or(native_prefix),
+                    "servarr",
+                )
+            } else {
+                (
+                    installed,
+                    detect_latest_version(client, github_api_base, &discovery_pkg).await,
+                    catalog_key,
+                    catalog_source,
+                )
+            }
+        };
+
+    let installed_failed_early = installed_res.is_err()
+        || installed_res
+            .as_ref()
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(false);
+    let installed_err_msg = installed_res.as_ref().err().map(|e| e.to_string());
+
+    let observed_at = match &latest_res {
+        Ok((_, _, obs)) => obs.clone(),
+        Err(_) => String::new(),
+    };
+
+    let mut record = build_package_update_record_for_source(
+        github_api_base,
+        update_source,
+        &pkg.name,
+        is_installed,
+        installed_res,
+        latest_res
+            .as_ref()
+            .map(|(v, u, _)| (v.clone(), u.clone()))
+            .map_err(|e| anyhow::anyhow!("{}", e)),
+        prev_record.as_ref(),
+        observed_at,
+        &expected_source_key,
+    );
+
+    let source_matched = prev_record
+        .as_ref()
+        .map(|r| {
+            !r.source_key.trim().is_empty() && r.source_key.trim() == expected_source_key.trim()
+        })
+        .unwrap_or(false);
+
+    let listenarr_arch_unsupported = pkg.name.eq_ignore_ascii_case("listenarr")
+        && af_runner::listenarr_release_asset_suffix_for_arch(env::consts::ARCH).is_err();
+    if record.latest_version.is_empty()
+        && latest_res.is_err()
+        && !listenarr_arch_unsupported
+        && update_source == "github"
+        && !discovery_pkg.update_repo.is_empty()
+        && discovery_pkg.active_channel_spec.is_none()
+    {
+        if let Some((cached_v, cached_u, cached_obs)) = get_cached_github_release_stale_for_channel(
+            github_api_base,
+            &discovery_pkg.update_repo,
+            &discovery_pkg.update_channel,
+        ) {
+            if tag_allowed_by_channel_for_source(
+                &cached_v,
+                &discovery_pkg.update_channel,
+                &discovery_pkg.update_source,
+            ) {
+                record.latest_version = cached_v;
+                if record.release_url.is_empty() {
+                    record.release_url = cached_u;
+                }
+                if prev_record.is_none() || !source_matched {
+                    record.checked_at = cached_obs;
+                }
+            }
+        }
+    }
+
+    let is_retired = matches!(
+        discovery_pkg.update_source.as_str(),
+        "retired" | "legacy" | "pinned"
+    ) || pkg.name == "readarr";
+    let is_readarr_404 = pkg.name == "readarr"
+        && !record.installed_version.is_empty()
+        && match &latest_res {
+            Err(e) => {
+                let msg = e.to_string();
+                msg.contains("404") || msg.contains("not found")
+            }
+            _ => false,
+        };
+
+    let installed_failed = installed_failed_early
+        || record
+            .error
+            .to_ascii_lowercase()
+            .contains("installed version");
+
+    let mut floor_change = FloorChange::Keep;
+    if is_retired || is_readarr_404 {
+        if record.latest_version.is_empty() {
+            if pkg.name == "readarr" {
+                record.latest_version = "0.4.18.2805".to_string();
+            } else if !record.installed_version.is_empty() {
+                record.latest_version = record.installed_version.clone();
+            }
+        }
+        if installed_failed {
+            if let Some(ref e) = installed_err_msg {
+                tracing::warn!(
+                    package = %pkg.name,
+                    error = %e,
+                    "installed version check failed for package"
+                );
+            }
+            record.error = "Installed version could not be confirmed".to_string();
+            record.update_available = false;
+        } else {
+            if !record.installed_version.is_empty() && !record.latest_version.is_empty() {
+                record.update_available = record.installed
+                    && is_remote_version_newer_for_source(
+                        &record.installed_version,
+                        &record.latest_version,
+                        &discovery_pkg.update_source,
+                    );
+            } else {
+                record.update_available = false;
+            }
+            record.error = String::new();
+        }
+    } else {
+        let has_usable_latest =
+            latest_res.is_ok() || (source_matched && !record.latest_version.trim().is_empty());
+        floor_change = apply_channel_update_decision(
+            pkg,
+            update_source,
+            &selected_channel,
+            &installed_channel,
+            stored_floor.as_deref(),
+            is_installed,
+            !installed_failed,
+            latest_res.is_ok(),
+            has_usable_latest,
+            &mut record,
+        );
+    }
+
+    let notify = if let Some((probe_db_path, probe_epoch)) = lifecycle_snapshot {
+        let record_for_persist = record.clone();
+        let floor_for_persist = floor_change.clone();
+        tokio::task::spawn_blocking(move || {
+            persist_and_cache_package_update_with_floor_for_epoch(
+                &record_for_persist,
+                &floor_for_persist,
+                &probe_db_path,
+                &probe_epoch,
+            )
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    (record, notify)
 }
 
 #[cfg(test)]
@@ -69,7 +337,8 @@ pub(in crate::workers) fn build_package_update_record_for_source(
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(pkg_name))
         {
-            canonical_update_source_key(github_api_base, pkg)
+            let effective = af_models::package_for_discovery(pkg);
+            canonical_update_source_key(github_api_base, &effective)
         } else {
             let synth = Package {
                 name: pkg_name.to_string(),
@@ -166,10 +435,12 @@ pub(in crate::workers) fn build_package_update_record_for_source(
                     used_prev_latest = true;
                 } else {
                     if let Ok(pkgs) = crate::get_package_catalog() {
-                        if let Some(pkg) = pkgs.iter().find(|p| p.name == pkg_name) {
+                        if let Some(raw_pkg) = pkgs.iter().find(|p| p.name == pkg_name) {
+                            let pkg = af_models::package_for_discovery(raw_pkg);
                             if (pkg.update_source == "github_release"
                                 || pkg.update_source == "github")
                                 && !pkg.update_repo.is_empty()
+                                && pkg.active_channel_spec.is_none()
                             {
                                 let ch = if !pkg.update_channel.trim().is_empty() {
                                     &pkg.update_channel
@@ -338,7 +609,9 @@ pub(in crate::workers) async fn update_probe_output(
 }
 
 pub(in crate::workers) fn effective_update_source_and_apt_package(pkg: &Package) -> (&str, &str) {
-    if af_runner::select_package_engine(&pkg.name) == af_runner::PackageEngineMode::DeclarativeRust
+    if pkg.active_channel_spec.is_none()
+        && af_runner::select_package_engine(&pkg.name)
+            == af_runner::PackageEngineMode::DeclarativeRust
         && matches!(pkg.name.as_str(), "prometheus" | "netdata" | "mergerfs")
     {
         let apt_pkg = if pkg.update_package.is_empty() {
@@ -537,182 +810,222 @@ pub async fn run_live_version_command(pkg: &Package, budget: Duration) -> anyhow
     }
     let (update_source, apt_package) = effective_update_source_and_apt_package(pkg);
     let fs_root = resolve_configured_fs_root();
-    match update_source {
-        "apt" => {
-            if apt_package.is_empty() {
-                anyhow::bail!("no apt package configured for {}", pkg.name);
-            }
-            let dpkg_prog = resolve_probe_program("dpkg-query", fs_root.as_deref());
-            let mut command = Command::new(&dpkg_prog);
-            let mut dpkg_args: Vec<String> = Vec::new();
-            if let Some(ref root) = fs_root {
-                let dpkg_dir = root.join("var/lib/dpkg");
-                if dpkg_dir.exists() {
-                    dpkg_args.push(format!("--admindir={}", dpkg_dir.display()));
-                }
-            }
-            dpkg_args.push("-W".to_string());
-            dpkg_args.push("-f=${db:Status-Status} ${Version}\n".to_string());
-            dpkg_args.push(apt_package.to_string());
-            let sandbox_spec = af_runner::probe_metadata::ProbeSandboxSpec {
-                drop_to_path_owner: false,
-                fs_root: fs_root.clone(),
-                package_user: None,
-            };
-            af_runner::probe_metadata::configure_sandboxed_tokio_command(
-                &mut command,
-                &dpkg_prog,
-                &dpkg_args,
-                &sandbox_spec,
-            )
-            .map_err(|e| anyhow::anyhow!("probe sandbox validation failed: {}", e))?;
-            command.args(&dpkg_args);
-            let out = update_probe_output(command, budget).await?;
-
-            if !out.status.success() {
-                anyhow::bail!(
-                    "dpkg-query exited with {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let Some(version) = af_release::lifecycle::parse_installed_dpkg_status_version(&stdout)
-            else {
-                anyhow::bail!(
-                    "installed apt package '{}' for {} is not in installed dpkg state or returned invalid version (output: '{}')",
-                    apt_package,
-                    pkg.name,
-                    stdout.trim()
-                );
-            };
-            Ok(version.to_string())
+    let probe_via_dpkg = update_source == "apt"
+        || update_source == "grafana"
+        || (update_source == "apt_remote"
+            && (pkg.version_command.is_empty()
+                || matches!(pkg.name.as_str(), "jellyfin" | "netdata" | "tailscale")));
+    if probe_via_dpkg {
+        let dpkg_pkg = if apt_package.is_empty() {
+            pkg.name.as_str()
+        } else {
+            apt_package
+        };
+        if dpkg_pkg.is_empty() {
+            anyhow::bail!("no apt package configured for {}", pkg.name);
         }
-        _ => {
-            if pkg.version_command.is_empty() {
-                anyhow::bail!("no version command configured");
+        let dpkg_prog = resolve_probe_program("dpkg-query", fs_root.as_deref());
+        let mut command = Command::new(&dpkg_prog);
+        let mut dpkg_args: Vec<String> = Vec::new();
+        if let Some(ref root) = fs_root {
+            let dpkg_dir = root.join("var/lib/dpkg");
+            if dpkg_dir.exists() {
+                dpkg_args.push(format!("--admindir={}", dpkg_dir.display()));
             }
-            if let Some(deps_ver) =
-                extract_dotnet_deps_json_version(&pkg.name, &pkg.version_command, &resolve_fs_path)
-            {
-                return Ok(deps_ver);
-            }
-            if let Some(static_res) = af_runner::probe_metadata::extract_static_package_version(
-                &pkg.name,
-                &pkg.version_command,
-                &resolve_fs_path,
-            ) {
-                let raw = static_res.map_err(|e| anyhow::anyhow!("{}", e))?;
-                if update_source == "git" {
-                    return parse_git_head(&raw);
-                }
-                let extracted = extract_version(&raw, &pkg.version_regex);
-                if !extracted.is_empty() {
-                    return Ok(extracted);
-                }
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() && pkg.version_regex.is_empty() {
-                    return Ok(trimmed.to_string());
-                }
-                anyhow::bail!("unable to parse static version output");
-            }
+        }
+        dpkg_args.push("-W".to_string());
+        dpkg_args.push("-f=${db:Status-Status} ${Version}\n".to_string());
+        dpkg_args.push(dpkg_pkg.to_string());
+        let sandbox_spec = af_runner::probe_metadata::ProbeSandboxSpec {
+            drop_to_path_owner: false,
+            fs_root: fs_root.clone(),
+            package_user: None,
+        };
+        af_runner::probe_metadata::configure_sandboxed_tokio_command(
+            &mut command,
+            &dpkg_prog,
+            &dpkg_args,
+            &sandbox_spec,
+        )
+        .map_err(|e| anyhow::anyhow!("probe sandbox validation failed: {}", e))?;
+        command.args(&dpkg_args);
+        let out = update_probe_output(command, budget).await?;
 
-            let mut version_command = pkg.version_command.clone();
-            if version_command.len() == 3
-                && (version_command[0] == "bash" || version_command[0] == "sh")
-                && (version_command[1] == "-lc" || version_command[1] == "-c")
+        if !out.status.success() {
+            anyhow::bail!(
+                "dpkg-query exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let Some(version) = af_release::lifecycle::parse_installed_dpkg_status_version(&stdout)
+        else {
+            anyhow::bail!(
+                "installed apt package '{}' for {} is not in installed dpkg state or returned invalid version (output: '{}')",
+                dpkg_pkg,
+                pkg.name,
+                stdout.trim()
+            );
+        };
+        return Ok(version.to_string());
+    }
+    if pkg.version_command.is_empty() {
+        anyhow::bail!("no version command configured");
+    }
+    if let Some(deps_ver) =
+        extract_dotnet_deps_json_version(&pkg.name, &pkg.version_command, &resolve_fs_path)
+    {
+        return Ok(deps_ver);
+    }
+    if let Some(static_res) = af_runner::probe_metadata::extract_static_package_version(
+        &pkg.name,
+        &pkg.version_command,
+        &resolve_fs_path,
+    ) {
+        let raw = static_res.map_err(|e| anyhow::anyhow!("{}", e))?;
+        if update_source == "git" {
+            return parse_git_head(&raw);
+        }
+        let extracted = extract_version(&raw, &pkg.version_regex);
+        if !extracted.is_empty() {
+            return Ok(extracted);
+        }
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && pkg.version_regex.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+        anyhow::bail!("unable to parse static version output");
+    }
+
+    let mut version_command = pkg.version_command.clone();
+    if version_command.len() == 3
+        && (version_command[0] == "bash" || version_command[0] == "sh")
+        && (version_command[1] == "-lc" || version_command[1] == "-c")
+    {
+        let script = &version_command[2];
+        if script.contains(".af-version") {
+            let mut clean = script.as_str();
+            if let Some(pos) = clean.rfind("||") {
+                let rhs = clean[pos + 2..].trim();
+                if rhs.starts_with("cat ") && rhs.contains(".af-version") {
+                    clean = clean[..pos].trim();
+                }
+            }
+            if clean.starts_with("if [ -s ")
+                && clean.contains(".af-version")
+                && clean.contains("; else ")
+                && clean.ends_with("; fi")
             {
-                let script = &version_command[2];
-                if script.contains(".af-version") {
-                    let mut clean = script.as_str();
-                    if let Some(pos) = clean.rfind("||") {
-                        let rhs = clean[pos + 2..].trim();
-                        if rhs.starts_with("cat ") && rhs.contains(".af-version") {
-                            clean = clean[..pos].trim();
-                        }
-                    }
-                    if clean.starts_with("if [ -s ")
-                        && clean.contains(".af-version")
-                        && clean.contains("; else ")
-                        && clean.ends_with("; fi")
-                    {
-                        if let Some(idx1) = clean.find("; else ") {
-                            if let Some(idx2) = clean.rfind("; fi") {
-                                if idx1 < idx2 {
-                                    let mut inner = clean[idx1 + 7..idx2].trim();
-                                    if inner.starts_with("bash -lc ") {
-                                        inner =
-                                            inner[9..].trim().trim_matches('\'').trim_matches('"');
-                                    }
-                                    clean = inner;
-                                }
+                if let Some(idx1) = clean.find("; else ") {
+                    if let Some(idx2) = clean.rfind("; fi") {
+                        if idx1 < idx2 {
+                            let mut inner = clean[idx1 + 7..idx2].trim();
+                            if inner.starts_with("bash -lc ") {
+                                inner = inner[9..].trim().trim_matches('\'').trim_matches('"');
                             }
+                            clean = inner;
                         }
                     }
-                    version_command[2] = clean.to_string();
                 }
             }
-            let prog = if pkg.name == "rclone"
-                && version_command[0] == "/opt/AetherFlow/apps/rclone/rclone"
-            {
-                af_runner::probe_metadata::rclone_version_program(fs_root.as_deref())
-                    .map_err(anyhow::Error::msg)?
-            } else {
-                resolve_probe_program(&version_command[0], fs_root.as_deref())
-            };
-            let raw_args: Vec<String> = version_command[1..]
-                .iter()
-                .map(|arg| {
-                    if arg.starts_with('/') {
-                        let rebased = resolve_fs_path(arg);
-                        if rebased.exists() {
-                            return rebased.to_string_lossy().into_owned();
-                        }
-                    }
-                    arg.clone()
-                })
-                .collect();
-            let args = af_runner::probe_metadata::sanitize_probe_shell_args(&prog, &raw_args);
-            let mut command = Command::new(&prog);
-            let sandbox_spec = af_runner::probe_metadata::ProbeSandboxSpec {
-                drop_to_path_owner: false,
-                fs_root: fs_root.clone(),
-                package_user: None,
-            };
-            if let Err(e) = af_runner::probe_metadata::configure_sandboxed_tokio_command(
-                &mut command,
-                &prog,
-                &args,
-                &sandbox_spec,
-            ) {
-                if fs_root.is_none() && af_runner::is_runner_available() {
-                    let raw = af_runner::probe_package_version_via_runner(&pkg.name).await?;
-                    return normalize_live_probe_output(pkg, update_source, &raw, &raw);
-                }
-                anyhow::bail!("probe sandbox validation failed: {}", e);
-            }
-            command.args(&args);
-            let out = update_probe_output(command, budget).await?;
-
-            if !out.status.success() {
-                anyhow::bail!(
-                    "version command exited with {}: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-
-            let stdout_str = String::from_utf8_lossy(&out.stdout);
-            let stderr_str = String::from_utf8_lossy(&out.stderr);
-            let combined = format!("{}\n{}", stdout_str, stderr_str);
-            normalize_live_probe_output(pkg, update_source, &combined, &stdout_str)
+            version_command[2] = clean.to_string();
         }
     }
+    let prog = if pkg.name == "rclone" && version_command[0] == "/opt/AetherFlow/apps/rclone/rclone"
+    {
+        af_runner::probe_metadata::rclone_version_program(fs_root.as_deref())
+            .map_err(anyhow::Error::msg)?
+    } else {
+        resolve_probe_program(&version_command[0], fs_root.as_deref())
+    };
+    let raw_args: Vec<String> = version_command[1..]
+        .iter()
+        .map(|arg| {
+            if arg.starts_with('/') {
+                let rebased = resolve_fs_path(arg);
+                if rebased.exists() {
+                    return rebased.to_string_lossy().into_owned();
+                }
+            }
+            arg.clone()
+        })
+        .collect();
+    let args = af_runner::probe_metadata::sanitize_probe_shell_args(&prog, &raw_args);
+    let mut command = Command::new(&prog);
+    let sandbox_spec = af_runner::probe_metadata::ProbeSandboxSpec {
+        drop_to_path_owner: false,
+        fs_root: fs_root.clone(),
+        package_user: None,
+    };
+    if let Err(e) = af_runner::probe_metadata::configure_sandboxed_tokio_command(
+        &mut command,
+        &prog,
+        &args,
+        &sandbox_spec,
+    ) {
+        if fs_root.is_none() && af_runner::is_runner_available() {
+            let raw = af_runner::probe_package_version_via_runner_for_channel(
+                &pkg.name,
+                &pkg.selected_channel,
+            )
+            .await?;
+            return normalize_live_probe_output(pkg, update_source, &raw, &raw);
+        }
+        anyhow::bail!("probe sandbox validation failed: {}", e);
+    }
+    command.args(&args);
+    let out = update_probe_output(command, budget).await?;
+
+    if !out.status.success() {
+        anyhow::bail!(
+            "version command exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{}\n{}", stdout_str, stderr_str);
+    normalize_live_probe_output(pkg, update_source, &combined, &stdout_str)
 }
 
 pub(in crate::workers) async fn detect_installed_version(pkg: &Package) -> anyhow::Result<String> {
-    probe_installed_package_version_strict(pkg).await
+    if matches!(
+        pkg.name.as_str(),
+        "sonarr"
+            | "radarr"
+            | "lidarr"
+            | "prowlarr"
+            | "flaresolverr"
+            | "requestrr"
+            | "vaultwarden"
+            | "librespeed"
+            | "invidious"
+    ) && resolve_configured_fs_root().is_none()
+        && af_runner::is_runner_available()
+    {
+        return af_runner::verified_package_version_via_runner_for_channel(
+            &pkg.name,
+            &pkg.selected_channel,
+        )
+        .await;
+    }
+    match probe_installed_package_version_strict(pkg).await {
+        Ok(ver) => Ok(ver),
+        Err(err)
+            if pkg.version_command.is_empty()
+                && matches!(pkg.update_source.as_str(), "apt_remote" | "grafana")
+                && err
+                    .to_string()
+                    .contains("no installed version probe configured") =>
+        {
+            run_live_version_command(pkg, Duration::from_secs(10)).await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -766,5 +1079,234 @@ mod tests {
                 assert!(record.error.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn apply_channel_update_decision_sets_and_honors_floor_without_mutating_on_stale_latest() {
+        let mut channels = std::collections::BTreeMap::new();
+        channels.insert(
+            af_models::UPDATE_CHANNEL_NIGHTLY.to_string(),
+            af_models::PackageChannelSpec {
+                label: "Nightly (develop branch)".to_string(),
+                update_source: "git".to_string(),
+                update_repo_url: "https://github.com/example/app.git".to_string(),
+                update_branch: "develop".to_string(),
+                version_scheme: "commit".to_string(),
+                comparable_with_stable: false,
+                ..Default::default()
+            },
+        );
+        let pkg = Package {
+            name: "jellyseerr".to_string(),
+            update_source: "github".to_string(),
+            update_repo: "fallenbagel/jellyseerr".to_string(),
+            update_channels: channels,
+            ..Default::default()
+        };
+
+        let mut rec = PackageUpdateRecord {
+            package_id: "jellyseerr".into(),
+            installed: true,
+            installed_version: "f7c27c70b94841143443fa97562c27c0376e32b1".into(),
+            latest_version: "2.1.0".into(),
+            update_available: true,
+            ..Default::default()
+        };
+
+        // Failed upstream check with retained latest must NOT persist a new floor.
+        let floor_stale = apply_channel_update_decision(
+            &pkg, "github", "stable", "nightly", None, true, true, false, true, &mut rec,
+        );
+        assert_eq!(floor_stale, FloorChange::Keep);
+        assert!(!rec.update_available);
+
+        // Fresh upstream check on nightly->stable incomparable sets stable_floor.
+        let floor_fresh = apply_channel_update_decision(
+            &pkg, "github", "stable", "nightly", None, true, true, true, true, &mut rec,
+        );
+        assert_eq!(floor_fresh, FloorChange::Set("2.1.0".to_string()));
+        assert!(!rec.update_available);
+
+        // Same version as floor stays not available.
+        let floor_same = apply_channel_update_decision(
+            &pkg,
+            "github",
+            "stable",
+            "nightly",
+            Some("2.1.0"),
+            true,
+            true,
+            true,
+            true,
+            &mut rec,
+        );
+        assert_eq!(floor_same, FloorChange::Keep);
+        assert!(!rec.update_available);
+
+        // Newer stable release beyond floor offers update.
+        rec.latest_version = "2.2.0".into();
+        let floor_newer = apply_channel_update_decision(
+            &pkg,
+            "github",
+            "stable",
+            "nightly",
+            Some("2.1.0"),
+            true,
+            true,
+            true,
+            true,
+            &mut rec,
+        );
+        assert_eq!(floor_newer, FloorChange::Keep);
+        assert!(rec.update_available);
+    }
+
+    #[tokio::test]
+    async fn checker_persists_stable_floor_and_honors_channel_selection_in_catalog() {
+        use crate::inventory_regressions::{isolated, Fixture};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if !isolated(
+            "workers::package_updates::probe_runner::tests::checker_persists_stable_floor_and_honors_channel_selection_in_catalog",
+        ) {
+            return;
+        }
+        let sha = "f7c27c70b94841143443fa97562c27c0376e32b1";
+        let fixture = Fixture::new();
+        let bin_dir = fixture.root.join("usr/local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let stable_bin = bin_dir.join("jellyseerr-stable-ver");
+        let nightly_bin = bin_dir.join("jellyseerr-nightly-ver");
+        std::fs::write(&stable_bin, "#!/bin/sh\necho 1.9.0\n").unwrap();
+        std::fs::write(&nightly_bin, format!("#!/bin/sh\necho {sha}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stable_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&nightly_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fixture.write_packages(&[serde_json::json!({
+            "name": "jellyseerr",
+            "label": "Jellyseerr",
+            "description": "test fixture",
+            "lock_file": "/install/.jellyseerr.lock",
+            "category": "media",
+            "service_type": "systemd",
+            "service_name": "jellyseerr"
+        })]);
+        std::fs::write(
+            &fixture.automation,
+            serde_json::to_vec(&serde_json::json!({
+                "jellyseerr": {
+                    "update_source": "github",
+                    "update_repo": "fallenbagel/jellyseerr",
+                    "version_command": ["/usr/local/bin/jellyseerr-stable-ver"],
+                    "channels": {
+                        "nightly": {
+                            "label": "Nightly (develop branch)",
+                            "update_source": "git",
+                            "update_repo_url": "https://github.com/fallenbagel/jellyseerr.git",
+                            "update_branch": "develop",
+                            "version_command": ["/usr/local/bin/jellyseerr-nightly-ver"],
+                            "version_scheme": "commit",
+                            "comparable_with_stable": false
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        af_db::init_db().unwrap();
+        ensure_app_updates_columns();
+
+        // Install jellyseerr lock.
+        let lock_path = fixture.root.join("install/.jellyseerr.lock");
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        std::fs::write(&lock_path, "installed\n").unwrap();
+
+        // Record nightly installed, then switch selection back to stable.
+        af_db::set_selected_package_channel("jellyseerr", "nightly", "admin").unwrap();
+        af_db::record_installed_package_channel("jellyseerr", "nightly", "admin").unwrap();
+        af_db::set_selected_package_channel("jellyseerr", "stable", "admin").unwrap();
+
+        // Catalog fill reads selected_channel and installed_channel from package_update_channels.
+        let catalog = crate::get_package_catalog().unwrap();
+        let jellyseerr = catalog.iter().find(|p| p.name == "jellyseerr").unwrap();
+        assert_eq!(jellyseerr.selected_channel, "stable");
+        assert_eq!(jellyseerr.installed_channel, "nightly");
+
+        // Probe package uses nightly's version_command; discovery package uses stable GitHub.
+        let mut pkg = jellyseerr.clone();
+        if let Some(nightly) = pkg.update_channels.get_mut("nightly") {
+            nightly.update_source = "github".into();
+        }
+
+        // Mock GitHub API returning 2.1.0 first (sets floor), then 2.2.0 (offers update).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for tag in ["v2.1.0", "v2.2.0"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = format!(
+                    r#"{{"tag_name":"{tag}","html_url":"https://github.com/fallenbagel/jellyseerr/releases/tag/{tag}"}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = build_github_http_client();
+        let base = format!("http://{addr}");
+
+        // First check: observes stable 2.1.0 -> records stable_floor = "2.1.0", update_available = false.
+        let (first_rec, first_notify) = check_single_package(&client, &base, &pkg).await;
+        assert_eq!(first_rec.installed_version, sha);
+        assert_eq!(first_rec.latest_version, "2.1.0");
+        assert!(!first_rec.update_available);
+        assert!(!first_notify);
+        let row = af_db::get_package_update_channel("jellyseerr")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.stable_floor.as_deref(), Some("2.1.0"));
+
+        // Clear upstream cache between requests via admin check bypass / cache clear so second hit reaches mock.
+        invalidate_package_update_for_channel_change("jellyseerr");
+        // Verify invalidation emptied source_key and latest_version in app_updates.
+        {
+            let conn = af_db::get_read_conn().unwrap();
+            let (sk, lv): (String, String) = conn
+                .query_row(
+                    "SELECT source_key, latest_version FROM app_updates WHERE package_name = 'jellyseerr'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(sk.is_empty());
+            assert!(lv.is_empty());
+        }
+
+        // Second check (using distinct mock query via fresh base or cleared cache):
+        // Wait: GitHub cache keys by (base, repo, channel); clear GITHUB_RELEASE_CACHE via another port or
+        // test via fresh persist_and_cache_package_update_with_floor_for_epoch + second mock!
+        // Let's clear the in-memory GitHub release cache entry for our test repo so second mock hit happens.
+        {
+            let mut cache = GITHUB_RELEASE_CACHE.lock().unwrap();
+            cache.clear();
+        }
+        let (second_rec, second_notify) = check_single_package(&client, &base, &pkg).await;
+        server.await.unwrap();
+        assert_eq!(second_rec.latest_version, "2.2.0");
+        assert!(second_rec.update_available);
+        assert!(second_notify);
+        let row_after = af_db::get_package_update_channel("jellyseerr")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_after.stable_floor.as_deref(), Some("2.1.0"));
     }
 }

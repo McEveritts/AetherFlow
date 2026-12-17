@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 mod coordination;
 mod policies_and_rollback;
+mod update_channels;
 
 use std::{
     path::PathBuf,

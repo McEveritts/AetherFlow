@@ -28,10 +28,45 @@ pub(in crate::routes) struct PackageLifecycleJobContext {
     pub(in crate::routes) status_label: &'static str,
     pub(in crate::routes) delete_data: bool,
     pub(in crate::routes) expected_target_version: Option<String>,
+    pub(in crate::routes) update_channel: String,
+    pub(in crate::routes) channel_switch: bool,
+    pub(in crate::routes) actor: String,
     pub(in crate::routes) script_name: String,
     pub(in crate::routes) pkg_label: String,
     pub(in crate::routes) pkg_default_port: i32,
     pub(in crate::routes) pkg_lock_file: String,
+}
+
+async fn probe_installed_version_for_channel(
+    pkg: &af_models::Package,
+    update_channel: &str,
+    fs_root_override: Option<&str>,
+) -> Option<String> {
+    let mut probe_pkg = pkg.clone();
+    let _ = af_models::apply_update_channel(&mut probe_pkg, update_channel);
+    let result = if matches!(
+        probe_pkg.name.as_str(),
+        "sonarr"
+            | "radarr"
+            | "lidarr"
+            | "prowlarr"
+            | "flaresolverr"
+            | "requestrr"
+            | "vaultwarden"
+            | "librespeed"
+            | "invidious"
+    ) && fs_root_override.is_none()
+        && af_runner::is_runner_available()
+    {
+        af_runner::verified_package_version_via_runner_for_channel(
+            &probe_pkg.name,
+            &probe_pkg.selected_channel,
+        )
+        .await
+    } else {
+        af_services::workers::probe_installed_package_version_strict(&probe_pkg).await
+    };
+    result.ok().filter(|s| !s.trim().is_empty())
 }
 
 pub(in crate::routes) fn spawn_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
@@ -59,6 +94,9 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
         status_label,
         delete_data,
         expected_target_version,
+        update_channel,
+        channel_switch,
+        actor,
         script_name,
         pkg_label,
         pkg_default_port,
@@ -194,6 +232,7 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
                 let job_id = job_id.clone();
                 let fs_root_override = fs_root_override.clone();
                 let runner_target = expected_target_for_runner.clone();
+                let runner_update_channel = update_channel.clone();
                 let snapshots_slot = snapshots_slot.clone();
                 let blueprint_snapshots_slot = blueprint_snapshots_slot.clone();
                 let vhost_backups_slot = vhost_backups_slot.clone();
@@ -321,13 +360,15 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
                     );
 
                     if can_run_bash && af_runner::is_runner_available() {
-                        af_runner::dispatch_package_action_with_target(
+                        af_runner::dispatch_package_action_with_channel(
                             action,
                             &clean_id,
                             &script_name,
                             resolved_port,
                             delete_data,
                             runner_target,
+                            &runner_update_channel,
+                            channel_switch,
                             |line| {
                                 let (pct, msg) = af_runner::parse_progress_line(&line)
                                     .map(|(p, m)| (p as i32, m))
@@ -678,10 +719,8 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
         let _ = af_services::workers::refresh_package_update_by_id(&clean_id).await;
         let pkgs = af_services::get_packages().unwrap_or_default();
         achieved_ver = if let Some(pkg) = pkgs.into_iter().find(|p| p.name == clean_id) {
-            af_services::workers::probe_installed_package_version_strict(&pkg)
+            probe_installed_version_for_channel(&pkg, &update_channel, fs_root_override.as_deref())
                 .await
-                .ok()
-                .filter(|s| !s.trim().is_empty())
         } else {
             None
         };
@@ -807,10 +846,12 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
                 let _ = af_services::workers::refresh_package_update_by_id(&clean_id).await;
                 let pkgs = af_services::get_packages().unwrap_or_default();
                 let version = if let Some(pkg) = pkgs.into_iter().find(|p| p.name == clean_id) {
-                    af_services::workers::probe_installed_package_version_strict(&pkg)
-                        .await
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
+                    probe_installed_version_for_channel(
+                        &pkg,
+                        &update_channel,
+                        fs_root_override.as_deref(),
+                    )
+                    .await
                 } else {
                     None
                 };
@@ -1066,6 +1107,29 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
         crate::peers::PeerRuntime::global()
             .transcode_state
             .invalidate_local_capabilities_cache();
+    }
+
+    if action == "remove" {
+        if let Err(err) = af_db::clear_installed_package_channel(&clean_id) {
+            tracing::warn!(
+                package = %clean_id,
+                error = %err,
+                "Failed to clear installed_channel after package removal"
+            );
+        }
+    } else if matches!(action, "install" | "reinstall" | "update") {
+        let effective_channel = af_models::normalize_selected_channel(&update_channel)
+            .unwrap_or(af_models::UPDATE_CHANNEL_STABLE);
+        if let Err(err) =
+            af_db::record_installed_package_channel(&clean_id, effective_channel, &actor)
+        {
+            tracing::warn!(
+                package = %clean_id,
+                channel = %effective_channel,
+                error = %err,
+                "Failed to record installed_channel after lifecycle success"
+            );
+        }
     }
 
     finish_package_lifecycle_with_recovery_and_retention(

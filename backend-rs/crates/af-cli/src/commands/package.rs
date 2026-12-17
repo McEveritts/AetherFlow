@@ -5,7 +5,7 @@ use super::package_discovery::{
 };
 use super::release::ensure_runner_release_dispatch_has_no_local_overrides;
 use crate::cli::{
-    build_package_runner_request, build_package_runner_request_with_target,
+    build_package_runner_request, build_package_runner_request_with_channel,
     build_sandbox_runner_request, build_self_update_runner_request, resolve_package_lock_name,
     GlobalOptions, PackageCommand,
 };
@@ -14,6 +14,65 @@ use crate::error::{CliError, CliResponseEnvelope, CliResult};
 use crate::PackageListEntry;
 use af_runner::load_runner_package_definitions_in_root;
 use serde_json::json;
+
+fn load_cli_stored_package_channel(
+    global: &GlobalOptions,
+    pkg: &str,
+) -> Option<af_db::PackageUpdateChannelRow> {
+    let cfg = match global.root.as_deref() {
+        Some(root) => af_release::ReleaseConfig::for_root(root),
+        None => af_release::ReleaseConfig::default(),
+    };
+    let db = af_release::config::try_resolve_db_path(&cfg, None).ok()?;
+    let conn = af_release::fs_security::open_sqlite_isolated_readonly(&db.path).ok()?;
+    let clean = resolve_package_lock_name(pkg);
+    af_db::get_package_update_channel_with_conn(&conn, clean)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            af_db::get_package_update_channel_with_conn(&conn, pkg.trim())
+                .ok()
+                .flatten()
+        })
+}
+
+fn resolve_cli_package_channel(
+    global: &GlobalOptions,
+    pkg: &str,
+    explicit_channel: Option<&str>,
+    is_installed: bool,
+) -> (Option<String>, bool) {
+    let stored = load_cli_stored_package_channel(global, pkg);
+    let selected = if let Some(explicit) = explicit_channel {
+        Some(explicit.to_string())
+    } else if let Some(row) = stored.as_ref() {
+        if row.selected_channel == af_models::UPDATE_CHANNEL_NIGHTLY {
+            let has_nightly = resolve_cli_package_definition(global, pkg).is_some_and(|d| {
+                d.update_channels
+                    .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY)
+            });
+            has_nightly.then(|| af_models::UPDATE_CHANNEL_NIGHTLY.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let selected_effective = selected
+        .as_deref()
+        .unwrap_or(af_models::UPDATE_CHANNEL_STABLE);
+    let installed_ch = if is_installed {
+        stored
+            .as_ref()
+            .and_then(|row| row.installed_channel.as_deref())
+            .unwrap_or(af_models::UPDATE_CHANNEL_STABLE)
+    } else {
+        af_models::UPDATE_CHANNEL_STABLE
+    };
+    let channel_switch =
+        is_installed && af_models::is_channel_switch(installed_ch, selected_effective);
+    (selected, channel_switch)
+}
 
 pub(crate) fn execute_package_command(
     global: &GlobalOptions,
@@ -25,7 +84,11 @@ pub(crate) fn execute_package_command(
     let emit_human_progress = !global.json;
 
     match cmd {
-        PackageCommand::Install { packages, port } => {
+        PackageCommand::Install {
+            packages,
+            port,
+            channel,
+        } => {
             let mut receipts = Vec::new();
             let mut skipped_installed = Vec::new();
             let mut requests = Vec::new();
@@ -42,7 +105,16 @@ pub(crate) fn execute_package_command(
                 } else {
                     "install"
                 };
-                let mut req = build_package_runner_request(action, pkg, effective_port)?;
+                let (effective_channel, channel_switch) =
+                    resolve_cli_package_channel(global, pkg, channel.as_deref(), false);
+                let mut req = build_package_runner_request_with_channel(
+                    action,
+                    pkg,
+                    effective_port,
+                    None,
+                    effective_channel.as_deref(),
+                    channel_switch,
+                )?;
                 validate_cli_package_target_policy(
                     global,
                     pkg,
@@ -91,14 +163,31 @@ pub(crate) fn execute_package_command(
                 })),
             ))
         }
-        PackageCommand::Reinstall { packages, port } => {
+        PackageCommand::Reinstall {
+            packages,
+            port,
+            channel,
+        } => {
             let mut receipts = Vec::new();
             let mut requests = Vec::new();
 
             for pkg in packages {
-                let _receipt = inspect_cli_package_receipts(global, pkg)?;
+                let receipt = inspect_cli_package_receipts(global, pkg)?;
                 let effective_port = resolve_cli_package_port(global, pkg, *port);
-                let mut req = build_package_runner_request("reinstall", pkg, effective_port)?;
+                let (effective_channel, channel_switch) = resolve_cli_package_channel(
+                    global,
+                    pkg,
+                    channel.as_deref(),
+                    receipt.is_installed(),
+                );
+                let mut req = build_package_runner_request_with_channel(
+                    "reinstall",
+                    pkg,
+                    effective_port,
+                    None,
+                    effective_channel.as_deref(),
+                    channel_switch,
+                )?;
                 validate_cli_package_target_policy(
                     global,
                     pkg,
@@ -272,17 +361,24 @@ pub(crate) fn execute_package_command(
         PackageCommand::Update {
             package,
             channel,
+            channel_explicit,
             target_version,
         } => {
             if let Some(ref pkg) = package {
                 let effective_port = resolve_cli_package_port(global, pkg, None);
                 let resolved_target =
                     resolve_cli_package_target_version(global, pkg, target_version.as_deref())?;
-                let req = build_package_runner_request_with_target(
+                let receipt = inspect_cli_package_receipts(global, pkg)?;
+                let explicit_ch = channel_explicit.then(|| channel.as_str());
+                let (effective_channel, channel_switch) =
+                    resolve_cli_package_channel(global, pkg, explicit_ch, receipt.is_installed());
+                let req = build_package_runner_request_with_channel(
                     "update",
                     pkg,
                     effective_port,
                     Some(resolved_target),
+                    effective_channel.as_deref(),
+                    channel_switch,
                 )?;
                 if global.dry_run {
                     return Ok(CliResponseEnvelope::success(
@@ -621,6 +717,7 @@ mod package_cmd_tests {
             &PackageCommand::Install {
                 packages: vec!["sonarr".into()],
                 port: Some(8989),
+                channel: None,
             },
             &transport,
         )
@@ -649,6 +746,52 @@ mod package_cmd_tests {
             transport.hosts_calls.lock().unwrap().is_empty(),
             "CLI must not duplicate /v1/hosts DNS reconciliation outside af-runner coordinator"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_install_and_reinstall_forward_channel_and_channel_switch() {
+        let root = std::env::temp_dir().join(format!("af-cli-ch-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("install")).unwrap();
+        let global = GlobalOptions {
+            json: true,
+            root: Some(root.clone()),
+            ..Default::default()
+        };
+        let transport = RecordingTransport::default();
+
+        // 1. Fresh install with --channel nightly -> update_channel="nightly", channel_switch=false.
+        execute_package_command(
+            &global,
+            &PackageCommand::Install {
+                packages: vec!["sonarr".into()],
+                port: Some(8989),
+                channel: Some("nightly".into()),
+            },
+            &transport,
+        )
+        .unwrap();
+
+        // 2. Installed on stable (no DB row -> default stable), reinstall with --channel nightly -> channel_switch=true.
+        std::fs::write(root.join("install/.sonarr.lock"), "installed\n").unwrap();
+        execute_package_command(
+            &global,
+            &PackageCommand::Reinstall {
+                packages: vec!["sonarr".into()],
+                port: Some(8989),
+                channel: Some("nightly".into()),
+            },
+            &transport,
+        )
+        .unwrap();
+
+        let calls = transport.package_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].update_channel, "nightly");
+        assert!(!calls[0].channel_switch);
+        assert_eq!(calls[1].update_channel, "nightly");
+        assert!(calls[1].channel_switch);
 
         let _ = std::fs::remove_dir_all(&root);
     }

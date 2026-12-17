@@ -4,7 +4,8 @@ use super::parse_ops::{
     parse_sentinel_args, parse_showspace_args, parse_tune_args,
 };
 use super::requests::{
-    build_hosts_runner_request, build_package_runner_request, build_quota_runner_request,
+    build_hosts_runner_request, build_package_runner_request,
+    build_package_runner_request_with_channel, build_quota_runner_request,
     build_sandbox_runner_request, build_self_update_runner_request, validate_service_request,
 };
 use super::{
@@ -374,9 +375,21 @@ fn parse_package_subcommand(args: &[String]) -> CliResult<PackageCommand> {
     }
 }
 
+fn parse_package_channel_value(raw: &str) -> CliResult<String> {
+    let trimmed = raw.trim();
+    if trimmed != af_models::UPDATE_CHANNEL_STABLE && trimmed != af_models::UPDATE_CHANNEL_NIGHTLY {
+        return Err(CliError::Validation(format!(
+            "invalid --channel {:?} (expected 'stable' or 'nightly')",
+            raw
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn parse_package_install_args(args: &[String]) -> CliResult<PackageCommand> {
     let mut packages = Vec::new();
     let mut port: Option<i32> = None;
+    let mut channel: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -396,6 +409,19 @@ fn parse_package_install_args(args: &[String]) -> CliResult<PackageCommand> {
                     CliError::Validation(format!("invalid port number {:?}", raw_port))
                 })?;
                 port = Some(parsed);
+                i += 1;
+            }
+            "--channel" | "-c" => {
+                let raw_ch = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage("--channel requires stable or nightly".to_string())
+                })?;
+                channel = Some(parse_package_channel_value(raw_ch)?);
+                i += 2;
+            }
+            s if s.starts_with("--channel=") => {
+                channel = Some(parse_package_channel_value(
+                    s.trim_start_matches("--channel="),
+                )?);
                 i += 1;
             }
             pkg => {
@@ -414,7 +440,8 @@ fn parse_package_install_args(args: &[String]) -> CliResult<PackageCommand> {
 
     if packages.is_empty() {
         return Err(CliError::Usage(
-            "usage: af [package] install <pkg1> [pkg2...] [--port <port>]".to_string(),
+            "usage: af [package] install <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]"
+                .to_string(),
         ));
     }
 
@@ -424,12 +451,30 @@ fn parse_package_install_args(args: &[String]) -> CliResult<PackageCommand> {
         ));
     }
 
-    Ok(PackageCommand::Install { packages, port })
+    if let Some(ref ch) = channel {
+        for pkg in &packages {
+            let _ = build_package_runner_request_with_channel(
+                "install",
+                pkg,
+                port,
+                None,
+                Some(ch.as_str()),
+                false,
+            )?;
+        }
+    }
+
+    Ok(PackageCommand::Install {
+        packages,
+        port,
+        channel,
+    })
 }
 
 fn parse_package_reinstall_args(args: &[String]) -> CliResult<PackageCommand> {
     let mut packages = Vec::new();
     let mut port: Option<i32> = None;
+    let mut channel: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -451,6 +496,19 @@ fn parse_package_reinstall_args(args: &[String]) -> CliResult<PackageCommand> {
                 port = Some(parsed);
                 i += 1;
             }
+            "--channel" | "-c" => {
+                let raw_ch = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage("--channel requires stable or nightly".to_string())
+                })?;
+                channel = Some(parse_package_channel_value(raw_ch)?);
+                i += 2;
+            }
+            s if s.starts_with("--channel=") => {
+                channel = Some(parse_package_channel_value(
+                    s.trim_start_matches("--channel="),
+                )?);
+                i += 1;
+            }
             pkg => {
                 if pkg.starts_with('-') {
                     return Err(CliError::Usage(format!(
@@ -467,7 +525,8 @@ fn parse_package_reinstall_args(args: &[String]) -> CliResult<PackageCommand> {
 
     if packages.is_empty() {
         return Err(CliError::Usage(
-            "usage: af [package] reinstall <pkg1> [pkg2...] [--port <port>]".to_string(),
+            "usage: af [package] reinstall <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]"
+                .to_string(),
         ));
     }
 
@@ -477,7 +536,24 @@ fn parse_package_reinstall_args(args: &[String]) -> CliResult<PackageCommand> {
         ));
     }
 
-    Ok(PackageCommand::Reinstall { packages, port })
+    if let Some(ref ch) = channel {
+        for pkg in &packages {
+            let _ = build_package_runner_request_with_channel(
+                "reinstall",
+                pkg,
+                port,
+                None,
+                Some(ch.as_str()),
+                false,
+            )?;
+        }
+    }
+
+    Ok(PackageCommand::Reinstall {
+        packages,
+        port,
+        channel,
+    })
 }
 
 fn parse_package_remove_args(args: &[String]) -> CliResult<PackageCommand> {
@@ -526,6 +602,7 @@ fn parse_package_list_args(args: &[String]) -> CliResult<PackageCommand> {
 fn parse_package_update_args(args: &[String]) -> CliResult<PackageCommand> {
     let mut package: Option<String> = None;
     let mut channel = ReleaseChannel::Stable;
+    let mut channel_explicit = false;
     let mut target_version: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -535,10 +612,12 @@ fn parse_package_update_args(args: &[String]) -> CliResult<PackageCommand> {
                     CliError::Usage("--channel requires stable or nightly".to_string())
                 })?;
                 channel = ReleaseChannel::from_str(raw_ch)?;
+                channel_explicit = true;
                 i += 2;
             }
             s if s.starts_with("--channel=") => {
                 channel = ReleaseChannel::from_str(s.trim_start_matches("--channel="))?;
+                channel_explicit = true;
                 i += 1;
             }
             "--target-version" | "-t" => {
@@ -587,9 +666,22 @@ fn parse_package_update_args(args: &[String]) -> CliResult<PackageCommand> {
             "--target-version requires a package identifier (usage: af update <package> --target-version <ver>)".to_string(),
         ));
     }
+    if let Some(ref pkg) = package {
+        if channel_explicit {
+            let _ = build_package_runner_request_with_channel(
+                "update",
+                pkg,
+                None,
+                target_version.clone(),
+                Some(channel.as_str()),
+                false,
+            )?;
+        }
+    }
     Ok(PackageCommand::Update {
         package,
         channel,
+        channel_explicit,
         target_version,
     })
 }

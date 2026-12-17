@@ -101,6 +101,22 @@ pub fn select_package_engine(pkg_id: &str) -> PackageEngineMode {
     select_package_engine_with_flags(pkg_id, rust_enabled, force_bash)
 }
 
+/// Channel-aware variant of [`select_package_engine`].
+///
+/// Declarative Rust recipes do not support non-stable channels or channel
+/// switches; requests targeting `nightly` or switching channels always fall
+/// back to the legacy Bash installer script.
+pub fn select_package_engine_for_channel(
+    pkg_id: &str,
+    update_channel: &str,
+    channel_switch: bool,
+) -> PackageEngineMode {
+    if update_channel.trim() == af_models::UPDATE_CHANNEL_NIGHTLY || channel_switch {
+        return PackageEngineMode::LegacyBashFallback;
+    }
+    select_package_engine(pkg_id)
+}
+
 /// Typed declarative marketplace package executor.
 pub struct DeclarativePackageExecutor<R: CommandRunner = TokioCommandRunner> {
     pub env_cfg: PackageExecutionEnv,

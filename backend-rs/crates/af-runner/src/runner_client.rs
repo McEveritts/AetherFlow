@@ -420,6 +420,35 @@ pub async fn dispatch_package_action_with_target<F>(
     app_port: i32,
     delete_data: bool,
     expected_target_version: Option<String>,
+    on_line: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(String),
+{
+    dispatch_package_action_with_channel(
+        action,
+        pkg_id,
+        script_name,
+        app_port,
+        delete_data,
+        expected_target_version,
+        "",
+        false,
+        on_line,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_package_action_with_channel<F>(
+    action: &str,
+    pkg_id: &str,
+    script_name: &str,
+    app_port: i32,
+    delete_data: bool,
+    expected_target_version: Option<String>,
+    update_channel: &str,
+    channel_switch: bool,
     mut on_line: F,
 ) -> anyhow::Result<()>
 where
@@ -427,6 +456,9 @@ where
 {
     if delete_data && action != "remove" {
         anyhow::bail!("data purge is only valid for package removal");
+    }
+    if channel_switch && action == "remove" {
+        anyhow::bail!("channel_switch is only valid for install, reinstall, or update");
     }
     #[cfg(unix)]
     {
@@ -445,9 +477,8 @@ where
             delete_data,
             expected_target_version,
             achieved_version: None,
-            // Wired by the channel-core change (dispatch passes the channel).
-            update_channel: String::new(),
-            channel_switch: false,
+            update_channel: update_channel.trim().to_string(),
+            channel_switch,
         };
         let body_bytes = serde_json::to_vec(&req_payload)?;
 

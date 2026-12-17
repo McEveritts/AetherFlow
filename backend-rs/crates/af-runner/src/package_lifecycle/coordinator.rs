@@ -240,7 +240,7 @@ impl CoordinatedOperation {
     pub(super) fn admit_scoped(
         mut conn: OwnerScopedConnection,
         mut request: PackageRunnerRequest,
-        package: Package,
+        mut package: Package,
         mut units: Vec<String>,
     ) -> Result<Self> {
         anyhow::ensure!(
@@ -251,6 +251,12 @@ impl CoordinatedOperation {
             !request.delete_data || request.action == "remove",
             "Purge requires removal"
         );
+        let resolved_channel =
+            crate::validate_and_resolve_package_channel_with_pkg(&request, Some(&package))
+                .map_err(anyhow::Error::msg)?;
+        request.update_channel = resolved_channel.channel.to_string();
+        af_models::apply_update_channel(&mut package, resolved_channel.channel)
+            .map_err(anyhow::Error::msg)?;
         if request.secondary_port != 0 {
             anyhow::ensure!(
                 (1..=65535).contains(&request.secondary_port),
@@ -1265,7 +1271,11 @@ impl CoordinatedOperation {
             if env_cfg.fs_root.is_none() {
                 env_cfg.fs_root = self.effective_fs_root();
             }
-            achieved_ver = resolve_verified_installed_version(&self.request.package_id, &env_cfg);
+            achieved_ver = super::admitted_snapshots::with_scoped_package_channel(
+                &self.request.package_id,
+                &self.request.update_channel,
+                || resolve_verified_installed_version(&self.request.package_id, &env_cfg),
+            );
             let matches = achieved_ver
                 .as_deref()
                 .map(|ach| {
@@ -1636,6 +1646,25 @@ impl CoordinatedOperation {
             .map(sanitize_lifecycle_field);
         let sanitized_achieved = achieved_ver.as_deref().map(sanitize_lifecycle_field);
         let finished_at = self.conn.with_db(|conn| {
+            if success {
+                let clean_id = af_models::resolve_package_lock_name(&self.request.package_id);
+                if self.request.action == "remove" {
+                    af_db::clear_installed_package_channel_with_conn(conn, clean_id)?;
+                } else if matches!(
+                    self.request.action.as_str(),
+                    "install" | "reinstall" | "update"
+                ) {
+                    let effective_channel =
+                        af_models::normalize_selected_channel(&self.request.update_channel)
+                            .unwrap_or(af_models::UPDATE_CHANNEL_STABLE);
+                    af_db::record_installed_package_channel_with_conn(
+                        conn,
+                        clean_id,
+                        effective_channel,
+                        "cli",
+                    )?;
+                }
+            }
             lifecycle::finish_job_with_diagnostics(
                 conn,
                 &self.request.package_id,

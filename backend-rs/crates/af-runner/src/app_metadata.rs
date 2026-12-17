@@ -16,9 +16,10 @@ pub(super) use handlers::{
     handle_package_version_probe, handle_verified_package_version,
 };
 pub use handlers::{
-    probe_package_version_via_runner, read_package_receipt_via_runner,
-    verified_package_version_via_runner, PackageReceiptReadResult, PackageReceiptReadRunnerRequest,
-    PackageReceiptRunnerError, PackageVersionProbeRunnerRequest,
+    probe_package_version_via_runner, probe_package_version_via_runner_for_channel,
+    read_package_receipt_via_runner, verified_package_version_via_runner,
+    verified_package_version_via_runner_for_channel, PackageReceiptReadResult,
+    PackageReceiptReadRunnerRequest, PackageReceiptRunnerError, PackageVersionProbeRunnerRequest,
 };
 pub(super) use parsers::{app_metadata_users, resolve_runner_fs_path};
 pub use parsers::{query_app_metadata_sqlite, read_app_metadata_config};

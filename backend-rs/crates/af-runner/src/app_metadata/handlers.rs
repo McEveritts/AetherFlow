@@ -189,6 +189,8 @@ pub(crate) async fn handle_app_meta(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageVersionProbeRunnerRequest {
     pub package_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub update_channel: String,
 }
 
 pub(crate) async fn handle_package_version_probe(
@@ -217,16 +219,53 @@ async fn package_version_response(
             }),
         );
     }
+    let channel = match af_models::normalize_selected_channel(&req.update_channel) {
+        Ok(ch) => ch.to_string(),
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(RunnerResponse {
+                    success: false,
+                    output: String::new(),
+                    error: err,
+                }),
+            );
+        }
+    };
+    if channel == af_models::UPDATE_CHANNEL_NIGHTLY {
+        let clean_id = af_models::resolve_package_lock_name(&req.package_id);
+        let has_nightly = crate::get_runner_package_definition(clean_id)
+            .or_else(|| crate::get_runner_package_definition(req.package_id.trim()))
+            .is_some_and(|pkg| {
+                pkg.update_channels
+                    .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY)
+            });
+        if !has_nightly {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(RunnerResponse {
+                    success: false,
+                    output: String::new(),
+                    error: format!(
+                        "package '{}' does not declare a 'nightly' update channel",
+                        req.package_id
+                    ),
+                }),
+            );
+        }
+    }
     let pkg_id = req.package_id;
     let outcome = tokio::task::spawn_blocking(move || {
-        let env_cfg = package_executor::PackageExecutionEnv::default();
-        if verify_receipt {
-            use package_lifecycle::LiveRuntimeProbeOutcome::{Failed, Verified};
-            return package_lifecycle::resolve_verified_installed_version(&pkg_id, &env_cfg)
-                .map(Verified)
-                .unwrap_or_else(|| Failed("Installed version could not be confirmed".into()));
-        }
-        package_lifecycle::probe_live_runtime_version(&pkg_id, &env_cfg)
+        package_lifecycle::with_scoped_package_channel(&pkg_id, &channel, || {
+            let env_cfg = package_executor::PackageExecutionEnv::default();
+            if verify_receipt {
+                use package_lifecycle::LiveRuntimeProbeOutcome::{Failed, Verified};
+                return package_lifecycle::resolve_verified_installed_version(&pkg_id, &env_cfg)
+                    .map(Verified)
+                    .unwrap_or_else(|| Failed("Installed version could not be confirmed".into()));
+            }
+            package_lifecycle::probe_live_runtime_version(&pkg_id, &env_cfg)
+        })
     })
     .await;
 
@@ -267,11 +306,25 @@ async fn package_version_response(
 }
 
 pub async fn probe_package_version_via_runner(package_id: &str) -> anyhow::Result<String> {
-    request_package_version(package_id, "/v1/package/probe-version").await
+    probe_package_version_via_runner_for_channel(package_id, "").await
+}
+
+pub async fn probe_package_version_via_runner_for_channel(
+    package_id: &str,
+    update_channel: &str,
+) -> anyhow::Result<String> {
+    request_package_version(package_id, update_channel, "/v1/package/probe-version").await
 }
 
 pub async fn verified_package_version_via_runner(package_id: &str) -> anyhow::Result<String> {
-    request_package_version(package_id, "/v1/package/verified-version").await
+    verified_package_version_via_runner_for_channel(package_id, "").await
+}
+
+pub async fn verified_package_version_via_runner_for_channel(
+    package_id: &str,
+    update_channel: &str,
+) -> anyhow::Result<String> {
+    request_package_version(package_id, update_channel, "/v1/package/verified-version").await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -443,9 +496,14 @@ pub async fn read_package_receipt_via_runner(
     }
 }
 
-async fn request_package_version(package_id: &str, route: &str) -> anyhow::Result<String> {
+async fn request_package_version(
+    package_id: &str,
+    update_channel: &str,
+    route: &str,
+) -> anyhow::Result<String> {
     let req = PackageVersionProbeRunnerRequest {
         package_id: package_id.to_string(),
+        update_channel: update_channel.trim().to_string(),
     };
     let result = post_runner_json(route, &req, Duration::from_secs(12)).await?;
     if !result.success {

@@ -19,9 +19,13 @@ pub(super) use catalog::{
 #[cfg(test)]
 pub(crate) use dispatch::dispatch_package_lifecycle;
 #[cfg(test)]
-pub(super) use dispatch::dispatch_package_lifecycle_with_target;
+pub(super) use dispatch::{
+    dispatch_package_lifecycle_with_target, resolve_dispatch_channel_params,
+};
 
-pub(super) use handlers::{install_package, uninstall_package, update_package};
+pub(super) use handlers::{
+    install_package, set_package_channel, uninstall_package, update_package,
+};
 #[cfg(test)]
 pub(super) use handlers::{parse_uninstall_purge, UninstallQuery};
 pub(crate) use handlers::{reinstall_package, PackageActionQuery};

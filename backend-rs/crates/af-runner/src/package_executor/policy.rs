@@ -287,7 +287,7 @@ pub fn validate_package_target_policy_for_arch(
         }
         return Ok(());
     }
-    if src == "apt" {
+    if src == "apt" || src == "apt_remote" {
         if let Some(target) = expected_target_version
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -322,6 +322,84 @@ pub fn validate_package_target_policy_for_arch(
         }
     }
     Ok(())
+}
+
+/// Validated update-channel execution parameters resolved against the runner's
+/// own package catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRunnerChannel {
+    pub channel: &'static str,
+    pub channel_switch: bool,
+    pub version_scheme: Option<String>,
+}
+
+/// Validates `req.update_channel` and `req.channel_switch` against a catalog
+/// entry `pkg_def` (loaded from the runner's own catalog).
+///
+/// Rules:
+/// - `update_channel` must be empty, `stable`, or `nightly`.
+/// - `nightly` must be declared in `pkg_def.update_channels`; otherwise refused.
+/// - `channel_switch` is only valid for `install`, `reinstall`, and `update`.
+/// - `version_scheme` is set to the nightly spec's `version_scheme` when
+///   `channel == nightly`, or when `channel_switch && channel == stable`
+///   (leaving nightly) and the nightly spec is declared.
+pub fn validate_and_resolve_package_channel_with_pkg(
+    req: &PackageRunnerRequest,
+    pkg_def: Option<&af_models::Package>,
+) -> Result<ResolvedRunnerChannel, String> {
+    let action_lower = req.action.trim().to_ascii_lowercase();
+    let is_remove = action_lower == "remove" || action_lower == "uninstall";
+    let channel = af_models::normalize_selected_channel(&req.update_channel)?;
+    if req.channel_switch && is_remove {
+        return Err("channel_switch is only valid for install, reinstall, or update".to_string());
+    }
+    if channel == af_models::UPDATE_CHANNEL_NIGHTLY {
+        let pkg = pkg_def.ok_or_else(|| {
+            format!(
+                "package '{}' is not present in the runner catalog; cannot run nightly channel",
+                req.package_id
+            )
+        })?;
+        let spec = pkg
+            .update_channels
+            .get(af_models::UPDATE_CHANNEL_NIGHTLY)
+            .ok_or_else(|| {
+                format!(
+                    "package '{}' does not declare a 'nightly' update channel",
+                    req.package_id
+                )
+            })?;
+        spec.validate(af_models::UPDATE_CHANNEL_NIGHTLY)?;
+        return Ok(ResolvedRunnerChannel {
+            channel,
+            channel_switch: req.channel_switch,
+            version_scheme: Some(spec.version_scheme.clone()),
+        });
+    }
+    let version_scheme = if req.channel_switch {
+        pkg_def
+            .and_then(|pkg| pkg.update_channels.get(af_models::UPDATE_CHANNEL_NIGHTLY))
+            .filter(|spec| spec.validate(af_models::UPDATE_CHANNEL_NIGHTLY).is_ok())
+            .map(|spec| spec.version_scheme.clone())
+    } else {
+        None
+    };
+    Ok(ResolvedRunnerChannel {
+        channel,
+        channel_switch: req.channel_switch,
+        version_scheme,
+    })
+}
+
+/// Validates `req.update_channel` and `req.channel_switch` against the runner's
+/// own package catalog (`get_runner_package_definition`).
+pub fn validate_and_resolve_package_channel(
+    req: &PackageRunnerRequest,
+) -> Result<ResolvedRunnerChannel, String> {
+    let clean_id = af_models::resolve_package_lock_name(&req.package_id);
+    let pkg_def = crate::get_runner_package_definition(clean_id)
+        .or_else(|| crate::get_runner_package_definition(req.package_id.trim()));
+    validate_and_resolve_package_channel_with_pkg(req, pkg_def.as_ref())
 }
 
 /// Default Quassel IRC core listen port when no custom `app_port` is requested.

@@ -786,6 +786,11 @@ const ALLOWED_RULES: &[AllowedRule] = &[
         ]),
     },
     AllowedRule {
+        method: "PUT",
+        pattern: "/api/v1/admin/packages/:id/channel",
+        requirement: ScopeRequirement::Area(Area::Marketplace, Mode::Write),
+    },
+    AllowedRule {
         method: "POST",
         pattern: "/api/v1/admin/packages/:id/check-update",
         requirement: ScopeRequirement::Area(Area::Marketplace, Mode::Write),
