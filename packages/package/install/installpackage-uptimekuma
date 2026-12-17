@@ -34,13 +34,18 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UK_CHANNEL="$(af_update_channel)"
 log_info "Starting installation for ${PACKAGE_NAME}..."
-report_progress 15 "Installing Git and Node.js 20 LTS for Uptime Kuma..."
-
-DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq git curl gnupg ca-certificates build-essential python3 python3-setuptools
-
-ensure_node 20
+if [[ "$UK_CHANNEL" == "nightly" ]]; then
+    report_progress 15 "Installing Git and build tools for Uptime Kuma (nightly)..."
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq git curl gnupg ca-certificates build-essential python3 python3-setuptools xz-utils
+else
+    report_progress 15 "Installing Git and Node.js 20 LTS for Uptime Kuma..."
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq git curl gnupg ca-certificates build-essential python3 python3-setuptools
+    ensure_node 20
+fi
 
 if ! id -u uptimekuma >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /opt/uptime-kuma --shell /usr/sbin/nologin uptimekuma
@@ -50,14 +55,180 @@ report_progress 40 "Preparing Uptime Kuma update while preserving monitors and h
 REPO_URL="https://github.com/louislam/uptime-kuma.git"
 BUILD_DIR="$(mktemp -d /opt/.uptime-kuma-build.XXXXXX)"
 trap '[[ -z "$BUILD_DIR" ]] || rm -rf "$BUILD_DIR"' EXIT
-git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}"
-UK_VERSION="${AF_STAGED_GIT_VERSION#release-}"
-UK_VERSION="${UK_VERSION#Release-}"
-UK_VERSION="${UK_VERSION#[vV]}"
+NODE_BIN=""
+UK_START_ARGS="server/server.js --port=${APP_PORT}"
+# Uptime Kuma's built-in check-version.js is notification-only (DB setting, no self-updater).
+if [[ "$UK_CHANNEL" == "nightly" ]]; then
+    UK_TARGET="${AF_TARGET_VERSION:-}"
+    if [[ -n "$UK_TARGET" ]]; then
+        if ! {
+            af_version_order_python
+            cat <<'PYVALIDATE'
+import sys
 
-report_progress 65 "Building Uptime Kuma production bundle..."
-cd "$BUILD_DIR"
-af_logged node_build npm run setup
+raw = sys.argv[1].strip()
+if not raw or any(ch.isspace() for ch in raw) or "/" in raw or ".." in raw:
+    sys.exit(1)
+if af_parse_version_key(raw, "semver") is None:
+    sys.exit(1)
+PYVALIDATE
+        } | python3 -I - "$UK_TARGET"; then
+            log_error "Invalid Uptime Kuma nightly target version: ${UK_TARGET}"
+            exit 1
+        fi
+    else
+        report_progress 45 "Resolving latest Uptime Kuma nightly (beta) tag..."
+        if ! UK_REMOTE_TAGS="$(git ls-remote --tags --refs -- "$REPO_URL")"; then
+            log_error "Failed to query Uptime Kuma Git tags from ${REPO_URL}"
+            exit 1
+        fi
+        UK_TAGS_FILE="${BUILD_DIR}/.af-remote-tags"
+        printf '%s\n' "$UK_REMOTE_TAGS" > "$UK_TAGS_FILE"
+        if ! UK_TARGET="$({
+            af_version_order_python
+            cat <<'PYPICK'
+import sys
+
+best = None
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    for line in fh:
+        parts = line.strip().split()
+        if len(parts) < 2 or not parts[1].startswith("refs/tags/"):
+            continue
+        tag = parts[1][len("refs/tags/"):]
+        if not tag or tag.startswith("-") or "/" in tag or ".." in tag:
+            continue
+        key = af_parse_version_key(tag, "semver")
+        if key is None:
+            continue
+        if best is None or (key, tag) > best[0]:
+            best = ((key, tag), tag)
+if best is None:
+    sys.exit(1)
+print(best[1])
+PYPICK
+        } | python3 -I - "$UK_TAGS_FILE")"; then
+            rm -f "$UK_TAGS_FILE"
+            log_error "Failed to discover latest Uptime Kuma nightly tag from ${REPO_URL}"
+            exit 1
+        fi
+        rm -f "$UK_TAGS_FILE"
+    fi
+
+    git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "$UK_TARGET"
+    UK_TAG="${AF_STAGED_GIT_VERSION}"
+    UK_VERSION="${UK_TAG#release-}"
+    UK_VERSION="${UK_VERSION#Release-}"
+    UK_VERSION="${UK_VERSION#[vV]}"
+
+    if [[ ! -f "$BUILD_DIR/package.json" ]]; then
+        log_error "Staged Uptime Kuma revision ${UK_TAG} is missing package.json"
+        exit 1
+    fi
+    UK_PKG_VERSION="$(af_read_npm_package_version "$BUILD_DIR/package.json" 2>/dev/null || true)"
+    if [[ -n "$UK_PKG_VERSION" && "$(af_strip_version_prefix "$UK_PKG_VERSION")" != "$UK_VERSION" ]]; then
+        log_error "Staged Uptime Kuma package.json version (${UK_PKG_VERSION}) does not match tag (${UK_VERSION})"
+        exit 1
+    fi
+
+    UK_REL_URL="https://api.github.com/repos/louislam/uptime-kuma/releases/tags/${UK_TAG}"
+    if ! UK_REL_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "$UK_REL_URL")"; then
+        log_error "Failed to fetch GitHub release metadata for Uptime Kuma ${UK_TAG}"
+        exit 1
+    fi
+    if ! UK_DIST_META="$(python3 -I -c '
+import json, re, sys
+
+rel = json.load(sys.stdin)
+if not isinstance(rel, dict) or rel.get("draft"):
+    sys.exit(1)
+for asset in rel.get("assets", []):
+    if not isinstance(asset, dict) or asset.get("name") != "dist.tar.gz":
+        continue
+    url = str(asset.get("browser_download_url") or "").strip()
+    digest = str(asset.get("digest") or "").strip()
+    if not url.startswith("https://") or not digest.startswith("sha256:"):
+        sys.exit(1)
+    sha = digest.removeprefix("sha256:").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        sys.exit(1)
+    print(url)
+    print(sha)
+    sys.exit(0)
+sys.exit(1)
+' <<< "$UK_REL_JSON")"; then
+        log_error "Refusing Uptime Kuma ${UK_TAG}: missing or invalid SHA-256 digest for dist.tar.gz"
+        exit 1
+    fi
+    {
+        IFS= read -r UK_DIST_URL
+        IFS= read -r UK_DIST_SHA256
+    } <<< "$UK_DIST_META"
+
+    UK_NODE_MAJOR="$(python3 -I - "$BUILD_DIR/package.json" <<'PYEOF'
+import json, re, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+engines = (data.get("engines") or {}).get("node") or ""
+m = re.search(r"([0-9]+)", str(engines))
+print(m.group(1) if m else "20")
+PYEOF
+    )"
+    if (( UK_NODE_MAJOR >= 26 )); then
+        report_progress 55 "Installing private Node.js ${UK_NODE_MAJOR} runtime for Uptime Kuma ${UK_VERSION}..."
+        if [[ -d /opt/uptime-kuma/.runtime && ! -L /opt/uptime-kuma/.runtime && -f /opt/uptime-kuma/.runtime/.af-node-major ]]; then
+            if [[ "$(cat /opt/uptime-kuma/.runtime/.af-node-major 2>/dev/null || true)" == "$UK_NODE_MAJOR" ]]; then
+                cp -a /opt/uptime-kuma/.runtime "$BUILD_DIR/.runtime"
+            fi
+        fi
+        install_private_node_runtime "$UK_NODE_MAJOR" "$BUILD_DIR/.runtime"
+        export PATH="$BUILD_DIR/.runtime/bin:$PATH"
+        hash -r
+        NODE_BIN="/opt/uptime-kuma/.runtime/bin/node"
+    else
+        ensure_node 20
+        NODE_BIN="$(command -v node || echo /usr/bin/node)"
+    fi
+
+    report_progress 65 "Building Uptime Kuma ${UK_VERSION} production dependencies and verified dist bundle..."
+    cd "$BUILD_DIR"
+    af_logged node_build npm ci --omit=dev --no-audit
+
+    UK_DIST_TGZ="${BUILD_DIR}/.af-dist.tar.gz"
+    if ! af_logged download_file "$UK_DIST_URL" "$UK_DIST_TGZ" "$PACKAGE_NAME" "$UK_DIST_SHA256"; then
+        log_error "Failed to download or verify Uptime Kuma dist.tar.gz (${UK_TAG})"
+        exit 1
+    fi
+    af_validate_tar_archive "$UK_DIST_TGZ"
+    rm -rf "$BUILD_DIR/dist"
+    af_logged tar --no-same-owner --no-same-permissions -xzf "$UK_DIST_TGZ" -C "$BUILD_DIR"
+    rm -f "$UK_DIST_TGZ"
+    if [[ ! -s "$BUILD_DIR/dist/index.html" ]]; then
+        log_error "Failed to verify extracted Uptime Kuma dist bundle (${UK_TAG})"
+        exit 1
+    fi
+
+    if python3 -I - "$BUILD_DIR/package.json" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+script = (data.get("scripts") or {}).get("start-server") or ""
+sys.exit(0 if "--import=tsx" in script else 1)
+PYEOF
+    then
+        UK_START_ARGS="--import=tsx ${UK_START_ARGS}"
+    fi
+else
+    git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}"
+    UK_VERSION="${AF_STAGED_GIT_VERSION#release-}"
+    UK_VERSION="${UK_VERSION#Release-}"
+    UK_VERSION="${UK_VERSION#[vV]}"
+
+    report_progress 65 "Building Uptime Kuma production bundle..."
+    cd "$BUILD_DIR"
+    af_logged node_build npm run setup
+    NODE_BIN="$(command -v node || echo /usr/bin/node)"
+fi
 
 queue_app_version "/opt/uptime-kuma/.af-version" "${UK_VERSION}"
 
@@ -82,7 +253,6 @@ BUILD_DIR=""
 cd /opt/uptime-kuma
 
 chown -hRP uptimekuma:uptimekuma /opt/uptime-kuma
-NODE_BIN="$(command -v node || echo /usr/bin/node)"
 
 report_progress 85 "Configuring and starting uptime-kuma.service on port ${APP_PORT}..."
 cat <<EOF > /etc/systemd/system/uptime-kuma.service
@@ -97,7 +267,7 @@ Group=uptimekuma
 WorkingDirectory=/opt/uptime-kuma
 Environment=UPTIME_KUMA_PORT=${APP_PORT}
 Environment=PORT=${APP_PORT}
-ExecStart=${NODE_BIN} server/server.js --port=${APP_PORT}
+ExecStart=${NODE_BIN} ${UK_START_ARGS}
 Restart=on-failure
 RestartSec=5
 

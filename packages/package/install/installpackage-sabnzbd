@@ -34,6 +34,7 @@ exec 9>/run/lock/aetherflow-sabnzbd.lock
 flock -n 9 || { log_error "Another SABnzbd installation is running."; exit 1; }
 
 require_root
+SAB_CHANNEL="$(af_update_channel)"
 validate_config_paths /var/lib/sabnzbd/sabnzbd.ini
 if [[ -f /var/lib/sabnzbd/sabnzbd.ini ]]; then
     set_config_file_mode 0600 /var/lib/sabnzbd/sabnzbd.ini
@@ -130,7 +131,16 @@ fi
 mkdir -p /var/lib/sabnzbd /opt /var/backups
 
 report_progress 35 "Resolving latest SABnzbd release..."
-SAB_VERSION="$(github_latest_tag "sabnzbd/sabnzbd" "4.3.3")"
+if [[ "$SAB_CHANNEL" == "nightly" ]]; then
+    SAB_TAG_REGEX='^[0-9]+\.[0-9]+\.[0-9]+((Alpha|Beta|RC)[0-9]+)?$'
+    SAB_VERSION="$(AF_VERSION_SCHEME="pep440" github_latest_tag "sabnzbd/sabnzbd" "" true "$SAB_TAG_REGEX")"
+    if [[ ! "$SAB_VERSION" =~ $SAB_TAG_REGEX ]]; then
+        log_error "Invalid SABnzbd nightly version: ${SAB_VERSION:-<empty>}"
+        exit 1
+    fi
+else
+    SAB_VERSION="$(github_latest_tag "sabnzbd/sabnzbd" "4.3.3")"
+fi
 SAB_URL="https://github.com/sabnzbd/sabnzbd/releases/download/${SAB_VERSION}/SABnzbd-${SAB_VERSION}-src.tar.gz"
 
 report_progress 55 "Downloading and extracting SABnzbd ${SAB_VERSION} into staging directory..."
@@ -373,6 +383,7 @@ inet_exposure = 0
 host_whitelist = ${SAB_WHITELIST}
 username = ${MASTER_USER}
 password = ${SAB_WEB_PASS}
+check_new_rel = 0
 EOF
     )
 fi
@@ -452,6 +463,7 @@ BUILD_DIR=""
 cd /opt/SABnzbd
 
 set_config_value /var/lib/sabnzbd/sabnzbd.ini ini port "$APP_PORT" misc
+set_config_value /var/lib/sabnzbd/sabnzbd.ini ini check_new_rel 0 misc
 
 report_progress 90 "Configuring and starting sabnzbd.service on port ${APP_PORT}..."
 SAB_BIND_HOST="$(retained_bind_address /var/lib/sabnzbd/sabnzbd.ini '^\s*host\s*=\s*([^\r\n#;]+)')"
