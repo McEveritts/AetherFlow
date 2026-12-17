@@ -29,6 +29,17 @@ pub enum CliExitCode {
 }
 
 impl CliExitCode {
+    /// Complete ordered list of all deterministic `CliExitCode` variants.
+    pub const ALL: [CliExitCode; 7] = [
+        CliExitCode::Ok,
+        CliExitCode::UsageOrValidation,
+        CliExitCode::RunnerIpcFailure,
+        CliExitCode::PreflightOrIntegrityFailure,
+        CliExitCode::PrivilegeRequired,
+        CliExitCode::UnsupportedOperation,
+        CliExitCode::ExecutionFailure,
+    ];
+
     pub const fn as_i32(self) -> i32 {
         self as i32
     }
@@ -42,6 +53,28 @@ impl CliExitCode {
             CliExitCode::PrivilegeRequired => "privilege_required",
             CliExitCode::UnsupportedOperation => "unsupported_operation",
             CliExitCode::ExecutionFailure => "execution_failure",
+        }
+    }
+
+    pub const fn meaning(self) -> &'static str {
+        match self {
+            CliExitCode::Ok => "Operation completed successfully",
+            CliExitCode::UsageOrValidation => {
+                "Invalid CLI syntax, unknown flag, or failed input/path/symlink validation"
+            }
+            CliExitCode::RunnerIpcFailure => {
+                "Privileged runner socket unreachable, timed out, or returned an execution error"
+            }
+            CliExitCode::PreflightOrIntegrityFailure => {
+                "Release, backup, or provisioning preflight, lock contention, or SHA-256 integrity failure"
+            }
+            CliExitCode::PrivilegeRequired => {
+                "Insufficient local privileges (UID != 0) for a direct host operation"
+            }
+            CliExitCode::UnsupportedOperation => {
+                "Operation is intentionally unsupported (e.g., interactive TUI or unconfirmed live restore)"
+            }
+            CliExitCode::ExecutionFailure => "Filesystem, SQLite, or runtime execution error",
         }
     }
 }

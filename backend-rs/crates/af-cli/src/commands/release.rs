@@ -10,7 +10,7 @@ use af_runner::write_self_update_job_status_atomic;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-fn load_release_config(
+pub(crate) fn load_release_config(
     global: &GlobalOptions,
     explicit_conf: Option<&Path>,
     keep_releases_override: Option<usize>,
