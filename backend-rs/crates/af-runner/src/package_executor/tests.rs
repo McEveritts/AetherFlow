@@ -335,5 +335,6 @@ mod recipes_and_security;
 mod reinstall_and_rollback;
 mod snapshot_and_policy;
 mod staging_and_diagnostics;
+mod update_channels;
 
 include!("../native_catalog_regressions.rs");

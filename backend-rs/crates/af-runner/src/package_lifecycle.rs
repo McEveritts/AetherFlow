@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 pub use admitted_snapshots::admitted_lifecycle_snapshot_backup_root;
+pub(crate) use admitted_snapshots::with_scoped_package_channel;
 pub use admitted_snapshots::{
     capture_admitted_lifecycle_snapshot, discard_admitted_lifecycle_snapshot,
     execute_coordinated_package_stream, has_admitted_lifecycle_snapshot, package_service_units,
