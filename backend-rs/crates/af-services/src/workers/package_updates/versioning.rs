@@ -1,15 +1,17 @@
 use super::*;
 
 pub(in crate::workers) static DOTTED_VERSION_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[\s(\[\x22'])(?:v)?((?:\d+:)?\d+\.\d+(?:\.\d+)*(?:(?:a|alpha|b|beta|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?(?:~[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)")
+    Regex::new(r"(?i)(?:^|[\s(\[\x22'])(?:v)?((?:\d+:)?\d+\.\d+(?:\.\d+)*(?:(?:a|alpha|b|beta|c|rc|pre|preview)\d+)?(?:\.post\d+)?(?:\.dev\d+)?(?:~[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)")
         .unwrap()
 });
 pub(in crate::workers) static DEFAULT_VERSION_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:^|[\s(\[\x22'])(?:v)?((?:\d+:)?[0-9]+(?:\.[0-9]+)*(?:~[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)")
         .unwrap()
 });
-pub(in crate::workers) static SYNTHETIC_COMMIT_VERSION_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)-([0-9a-fA-F]{7,40})$").unwrap());
+pub(in crate::workers) static SYNTHETIC_COMMIT_VERSION_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)-(?:([A-Za-z][A-Za-z0-9_-]*)\.)?([0-9a-fA-F]{7,40})$")
+        .unwrap()
+});
 
 pub fn strip_trailing_version_punctuation(s: &str) -> &str {
     let mut trimmed = s.trim_end_matches(|c: char| {
@@ -330,6 +332,254 @@ pub fn compare_debian_versions_str(a: &str, b: &str) -> std::cmp::Ordering {
     dpkg_verrevcmp(a_rev, b_rev)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Pep440PreKind {
+    Alpha,
+    Beta,
+    Rc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pep440Version {
+    epoch: u64,
+    segments: Vec<u64>,
+    pre: Option<(Pep440PreKind, u64)>,
+    post: Option<u64>,
+    dev: Option<u64>,
+}
+
+impl Pep440Version {
+    fn has_suffix(&self) -> bool {
+        self.pre.is_some() || self.post.is_some() || self.dev.is_some()
+    }
+
+    fn cmp_pep440(&self, other: &Self) -> std::cmp::Ordering {
+        let ord = self.epoch.cmp(&other.epoch);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        let max_len = self.segments.len().max(other.segments.len());
+        for i in 0..max_len {
+            let a = self.segments.get(i).copied().unwrap_or(0);
+            let b = other.segments.get(i).copied().unwrap_or(0);
+            let ord = a.cmp(&b);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        self.stage_key().cmp(&other.stage_key())
+    }
+
+    fn stage_key(&self) -> (u8, u8, u64, u8, u64, u8, u64) {
+        match (self.pre, self.post, self.dev) {
+            (None, None, Some(dev)) => (0, 0, 0, 0, 0, 0, dev),
+            (Some((kind, pre_n)), None, Some(dev)) => (1, kind as u8, pre_n, 0, 0, 0, dev),
+            (Some((kind, pre_n)), None, None) => (1, kind as u8, pre_n, 1, 0, 0, 0),
+            (Some((kind, pre_n)), Some(post), Some(dev)) => (1, kind as u8, pre_n, 2, post, 0, dev),
+            (Some((kind, pre_n)), Some(post), None) => (1, kind as u8, pre_n, 2, post, 1, 0),
+            (None, None, None) => (2, 0, 0, 0, 0, 0, 0),
+            (None, Some(post), Some(dev)) => (3, 0, 0, 0, post, 0, dev),
+            (None, Some(post), None) => (3, 0, 0, 0, post, 1, 0),
+        }
+    }
+
+    fn to_semver(&self) -> SemverVersion {
+        let mut ids = Vec::new();
+        if let Some((kind, num)) = self.pre {
+            let tag = match kind {
+                Pep440PreKind::Alpha => "a",
+                Pep440PreKind::Beta => "b",
+                Pep440PreKind::Rc => "rc",
+            };
+            ids.push(PrereleaseIdentifier::Alpha(tag.to_string()));
+            ids.push(PrereleaseIdentifier::Numeric(num.to_string()));
+        }
+        if let Some(dev) = self.dev {
+            if self.pre.is_none() && self.post.is_none() {
+                ids.push(PrereleaseIdentifier::Alpha("dev".to_string()));
+                ids.push(PrereleaseIdentifier::Numeric(dev.to_string()));
+            }
+        }
+        SemverVersion {
+            epoch: self.epoch,
+            segments: self.segments.clone(),
+            prerelease: if ids.is_empty() { None } else { Some(ids) },
+        }
+    }
+}
+
+fn take_ascii_u64(s: &str) -> Option<(u64, &str)> {
+    let digits_end = s
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(s.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let val = s[..digits_end].parse::<u64>().ok()?;
+    Some((val, &s[digits_end..]))
+}
+
+fn parse_pep440(raw: &str) -> Option<Pep440Version> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let s_no_build = match s.split_once('+') {
+        Some((v, _)) => v.trim(),
+        None => s,
+    };
+    let norm = af_release::lifecycle::normalize_version(s_no_build);
+    if norm.is_empty() || norm.contains(['~', '-', '_', ' ']) {
+        return None;
+    }
+
+    let (epoch, rest) = if let Some((ep, rem)) = norm.split_once([':', '!']) {
+        if !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit()) {
+            (ep.parse::<u64>().ok()?, rem)
+        } else {
+            return None;
+        }
+    } else {
+        (0, norm)
+    };
+
+    let mut segments = Vec::new();
+    let mut cur = rest;
+    loop {
+        let (seg, after_digits) = take_ascii_u64(cur)?;
+        segments.push(seg);
+        if let Some(after_dot) = after_digits.strip_prefix('.') {
+            if after_dot.starts_with(|c: char| c.is_ascii_digit()) {
+                cur = after_dot;
+                continue;
+            }
+            cur = after_digits;
+            break;
+        }
+        cur = after_digits;
+        break;
+    }
+
+    if segments.len() < 2 {
+        return None;
+    }
+
+    let lower = cur.to_ascii_lowercase();
+    let mut rem = lower.as_str();
+    let mut pre = None;
+    let mut post = None;
+    let mut dev = None;
+
+    if !rem.is_empty() {
+        let candidate = rem.strip_prefix('.').unwrap_or(rem);
+        let matched_pre = if let Some(r) = candidate.strip_prefix("alpha") {
+            Some((Pep440PreKind::Alpha, r))
+        } else if let Some(r) = candidate.strip_prefix("beta") {
+            Some((Pep440PreKind::Beta, r))
+        } else if let Some(r) = candidate.strip_prefix("preview") {
+            Some((Pep440PreKind::Rc, r))
+        } else if let Some(r) = candidate.strip_prefix("pre") {
+            Some((Pep440PreKind::Rc, r))
+        } else if let Some(r) = candidate.strip_prefix("rc") {
+            Some((Pep440PreKind::Rc, r))
+        } else if let Some(r) = candidate.strip_prefix('a') {
+            Some((Pep440PreKind::Alpha, r))
+        } else if let Some(r) = candidate.strip_prefix('b') {
+            Some((Pep440PreKind::Beta, r))
+        } else if let Some(r) = candidate.strip_prefix('c') {
+            Some((Pep440PreKind::Rc, r))
+        } else {
+            None
+        };
+
+        if let Some((kind, after_label)) = matched_pre {
+            let after_sep = after_label.strip_prefix('.').unwrap_or(after_label);
+            let (num, after_num) = take_ascii_u64(after_sep)?;
+            pre = Some((kind, num));
+            rem = after_num;
+        }
+    }
+
+    if !rem.is_empty() {
+        let candidate = rem.strip_prefix('.').unwrap_or(rem);
+        if let Some(after_post) = candidate.strip_prefix("post") {
+            let after_sep = after_post.strip_prefix('.').unwrap_or(after_post);
+            let (num, after_num) = take_ascii_u64(after_sep)?;
+            post = Some(num);
+            rem = after_num;
+        }
+    }
+
+    if !rem.is_empty() {
+        let candidate = rem.strip_prefix('.').unwrap_or(rem);
+        if let Some(after_dev) = candidate.strip_prefix("dev") {
+            let after_sep = after_dev.strip_prefix('.').unwrap_or(after_dev);
+            let (num, after_num) = take_ascii_u64(after_sep)?;
+            dev = Some(num);
+            rem = after_num;
+        }
+    }
+
+    if !rem.is_empty() {
+        return None;
+    }
+
+    Some(Pep440Version {
+        epoch,
+        segments,
+        pre,
+        post,
+        dev,
+    })
+}
+
+/// Parses synthetic commit versions: `<semver>-<sha>`, `<semver>-<pre>.<sha>`,
+/// and `0.0.0-master.<hex>`. Rejects pure numeric build numbers and dates
+/// (e.g. `13.4.0-49939552719`, `1.39.0-nightly.20261217`).
+pub(in crate::workers) fn parse_synthetic_commit_pair(token: &str) -> Option<(&str, &str)> {
+    let trimmed = token.trim();
+    let s = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(trimmed);
+    let (base, suffix) = s.split_once('-')?;
+    if base.is_empty()
+        || !base
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+
+    // Form 1: <semver>-<sha> (e.g. 1.5.3-427f1df..., 1.37.5-d181d2a2)
+    if !suffix.contains('.') && is_git_commit_sha(suffix) {
+        return Some((base, suffix));
+    }
+
+    // Form 2: <semver>-<pre>.<sha> (e.g. 0.0.0-master.a4c37f4, 0.0.0-master.1234567)
+    if let Some((label, sha)) = suffix.rsplit_once('.') {
+        if !label.is_empty()
+            && !label.starts_with('.')
+            && !label.ends_with('.')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            let is_commit = is_git_commit_sha(sha)
+                || (label.eq_ignore_ascii_case("master")
+                    && af_release::lifecycle::is_hex_digits_7_to_40(sha)
+                    && !(sha.len() == 8 && sha.bytes().all(|b| b.is_ascii_digit())));
+            if is_commit {
+                return Some((base, sha));
+            }
+        }
+    }
+
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::workers) struct SemverVersion {
     epoch: u64,
@@ -378,15 +628,17 @@ pub(in crate::workers) fn parse_semver(raw: &str) -> Option<SemverVersion> {
     };
 
     let mut segments = Vec::new();
+    let mut all_numeric = true;
     for seg in normal_str.split('.') {
         let seg_trim = seg.trim();
         if seg_trim.is_empty() || !seg_trim.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
+            all_numeric = false;
+            break;
         }
         segments.push(seg_trim.parse::<u64>().ok()?);
     }
-    if segments.is_empty() {
-        return None;
+    if !all_numeric || segments.is_empty() {
+        return parse_pep440(raw).map(|v| v.to_semver());
     }
 
     let prerelease = match prerelease_opt {
@@ -422,6 +674,11 @@ pub(in crate::workers) fn parse_semver(raw: &str) -> Option<SemverVersion> {
 }
 
 pub(in crate::workers) fn compare_semver_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    if let (Some(pa), Some(pb)) = (parse_pep440(a), parse_pep440(b)) {
+        if pa.has_suffix() || pb.has_suffix() {
+            return pa.cmp_pep440(&pb);
+        }
+    }
     let (Some(sa), Some(sb)) = (parse_semver(a), parse_semver(b)) else {
         let a_norm = af_release::lifecycle::normalize_version(a);
         let b_norm = af_release::lifecycle::normalize_version(b);
@@ -566,7 +823,10 @@ pub fn is_newer_version_scalar_for_source(local: &str, remote: &str, update_sour
         return false;
     }
 
-    if update_source == "apt" {
+    if matches!(
+        update_source.trim().to_ascii_lowercase().as_str(),
+        "apt" | "apt_remote"
+    ) {
         return compare_debian_versions_str(l_trim, r_trim) == std::cmp::Ordering::Less;
     }
 
@@ -581,18 +841,28 @@ pub fn is_newer_version_scalar_for_source(local: &str, remote: &str, update_sour
         return false;
     }
 
+    let src_lower = update_source.trim().to_ascii_lowercase();
     let is_commit_source = matches!(
-        update_source.trim().to_ascii_lowercase().as_str(),
-        "git" | "git_commit" | "git_head"
+        src_lower.as_str(),
+        "git" | "git_commit" | "git_head" | "gitea_nightly"
     );
+    let is_synthetic_commit_source =
+        is_commit_source || matches!(src_lower.as_str(), "oci" | "npm" | "kasmvnc_preview");
 
-    // 2. Synthetic commit versions (0.1.0-<sha>)
-    let l_synth = parse_synthetic_commit_version(l_trim);
-    let r_synth = parse_synthetic_commit_version(r_trim);
+    // Gitea dev build string (e.g. 29.0.0+dev-644-g16dd9ee2a2) vs 40-hex commit SHA
+    if is_commit_source
+        && af_release::lifecycle::package_version_matches_target("gitea", l_trim, r_trim)
+    {
+        return false;
+    }
+
+    // 2. Synthetic commit versions (0.1.0-<sha>, 1.5.3-<sha40>, 0.0.0-master.<sha>)
+    let l_synth = parse_synthetic_commit_pair(l_trim);
+    let r_synth = parse_synthetic_commit_pair(r_trim);
 
     if let Some((l_base, l_sha)) = l_synth {
         if let Some((r_base, r_sha)) = r_synth {
-            if is_commit_source {
+            if is_synthetic_commit_source {
                 match compare_semver_versions(l_base, r_base) {
                     std::cmp::Ordering::Less => return true,
                     std::cmp::Ordering::Greater => return false,
@@ -623,6 +893,8 @@ pub fn is_newer_version_scalar_for_source(local: &str, remote: &str, update_sour
         af_release::lifecycle::is_hex_digits_7_to_40(r_clean) && !r_clean.contains('.');
     let l_is_sha = is_git_commit_sha(l_clean) && !l_clean.bytes().all(|b| b.is_ascii_digit());
     let r_is_sha = is_git_commit_sha(r_clean) && !r_clean.bytes().all(|b| b.is_ascii_digit());
+    let l_is_commit_sha = is_git_commit_sha(l_clean) && !l_clean.contains('.');
+    let r_is_commit_sha = is_git_commit_sha(r_clean) && !r_clean.contains('.');
 
     let both_all_digits =
         l_clean.bytes().all(|b| b.is_ascii_digit()) && r_clean.bytes().all(|b| b.is_ascii_digit());
@@ -639,9 +911,12 @@ pub fn is_newer_version_scalar_for_source(local: &str, remote: &str, update_sour
         return !af_release::lifecycle::commits_match_prefix(l_clean, r_clean, true);
     }
 
-    // Untagged branch SHA installed on a release-tag-tracked package
-    if l_is_sha && !r_is_sha && parse_semver(r_trim).is_some() {
-        return true;
+    // Never fall through to dpkg_verrevcmp when one side is a commit SHA and the other is SemVer/PEP 440.
+    if l_is_commit_sha && !r_is_commit_sha {
+        return parse_semver(r_trim).is_some() || parse_pep440(r_trim).is_some();
+    }
+    if !l_is_commit_sha && r_is_commit_sha {
+        return is_commit_source;
     }
 
     compare_semver_versions(l_trim, r_trim) == std::cmp::Ordering::Less
@@ -652,7 +927,10 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 pub fn compare_versions_for_source(a: &str, b: &str, update_source: &str) -> std::cmp::Ordering {
-    if update_source == "apt" {
+    if matches!(
+        update_source.trim().to_ascii_lowercase().as_str(),
+        "apt" | "apt_remote"
+    ) {
         return compare_debian_versions_str(a, b);
     }
 
@@ -680,4 +958,108 @@ pub fn compare_versions_for_source(a: &str, b: &str, update_source: &str) -> std
     }
 
     compare_semver_versions(a, b)
+}
+
+#[cfg(test)]
+mod channel_versioning_tests {
+    use super::*;
+
+    #[test]
+    fn semver_vs_sha_never_falls_through_to_dpkg_ordering() {
+        // Leading-zero or lower-digit SHAs compared against SemVer must never
+        // depend on dpkg string/numeric ordering.
+        let low_sha = "0abc27c70b94841143443fa97562c27c0376e32b";
+        let mid_sha = "2c9927c70b94841143443fa97562c27c0376e32b";
+        let high_sha = "f7c27c70b94841143443fa97562c27c0376e32b1";
+
+        // On commit sources (git / gitea_nightly): SemVer -> any SHA is newer
+        for sha in [low_sha, mid_sha, high_sha] {
+            assert!(is_newer_version_scalar_for_source("0.34.1", sha, "git"));
+            assert!(is_newer_version_scalar_for_source("3.34.0", sha, "git"));
+            assert!(is_newer_version_scalar_for_source("29.0.0", sha, "gitea_nightly"));
+            // On non-commit source (e.g. github): SemVer -> SHA is NOT offered via dpkg
+            assert!(!is_newer_version_scalar_for_source("0.34.1", sha, "github"));
+            assert!(!is_newer_version_scalar_for_source("3.34.0", sha, "github"));
+            // SHA -> SemVer/PEP 440 is always considered newer (never depends on leading digit!)
+            assert!(is_newer_version_scalar_for_source(sha, "0.34.1", "github"));
+            assert!(is_newer_version_scalar_for_source(sha, "3.34.0", "github"));
+            assert!(is_newer_version_scalar_for_source(sha, "0.5.0b3.dev102", "pypi"));
+        }
+    }
+
+    #[test]
+    fn synthetic_commit_handles_flood_master_vaultwarden_and_kasmvnc_without_false_positives() {
+        assert_eq!(
+            parse_synthetic_commit_pair("0.0.0-master.a4c37f4"),
+            Some(("0.0.0-master", "a4c37f4"))
+        );
+        assert_eq!(
+            parse_synthetic_commit_pair("1.37.5-d181d2a2"),
+            Some(("1.37.5", "d181d2a2"))
+        );
+        assert_eq!(
+            parse_synthetic_commit_pair("1.5.3-427f1df01244e072da1e606c1497a2596e9e5081"),
+            Some(("1.5.3", "427f1df01244e072da1e606c1497a2596e9e5081"))
+        );
+        // Numeric build numbers / date stamps are NOT synthetic commits
+        assert_eq!(parse_synthetic_commit_pair("13.4.0-49939552719"), None);
+        assert_eq!(parse_synthetic_commit_pair("1.39.0-nightly.20261217"), None);
+        assert_eq!(parse_synthetic_commit_pair("27.0.0-testing-20261216"), None);
+
+        // Ordering on npm / oci / kasmvnc_preview / git
+        assert!(is_newer_version_scalar_for_source(
+            "0.0.0-master.a4c37f4",
+            "0.0.0-master.b5d48e5",
+            "npm"
+        ));
+        assert!(!is_newer_version_scalar_for_source(
+            "0.0.0-master.a4c37f4",
+            "0.0.0-master.a4c37f4",
+            "npm"
+        ));
+        assert!(is_newer_version_scalar_for_source(
+            "1.37.5-d181d2a2",
+            "1.37.6-0000000a",
+            "oci"
+        ));
+        assert!(!is_newer_version_scalar_for_source(
+            "1.37.6-0000000a",
+            "1.37.5-d181d2a2",
+            "oci"
+        ));
+        assert!(!is_newer_version_scalar_for_source(
+            "1.5.3-427f1df0",
+            "1.5.3-427f1df01244e072da1e606c1497a2596e9e5081",
+            "kasmvnc_preview"
+        ));
+        assert!(is_newer_version_scalar_for_source(
+            "1.5.3-427f1df01244e072da1e606c1497a2596e9e5081",
+            "1.5.3-999999901244e072da1e606c1497a2596e9e5081",
+            "kasmvnc_preview"
+        ));
+    }
+
+    #[test]
+    fn pep440_and_gitea_dev_version_comparison_in_af_services() {
+        assert!(is_newer_version_scalar_for_source("2026.12.0b7", "2026.12.0", "github"));
+        assert!(!is_newer_version_scalar_for_source("2026.12.0", "2026.12.0b7", "github"));
+        assert!(is_newer_version_scalar_for_source("5.2.0Beta2", "5.2.0RC4", "github"));
+        assert!(is_newer_version_scalar_for_source("5.2.0RC4", "5.2.0", "github"));
+        assert!(is_newer_version_scalar_for_source("35.0.4rc3", "35.0.4", "github"));
+        assert!(is_newer_version_scalar_for_source("0.5.0.dev1", "0.5.0a1", "pypi"));
+        assert!(is_newer_version_scalar_for_source("0.5.0b3.dev102", "0.5.0b3", "pypi"));
+
+        // Gitea dev build string equals its 40-hex commit SHA (no update loop)
+        let sha = "16dd9ee2a243503cec801788c0b041fddb0161d2";
+        assert!(!is_newer_version_scalar_for_source(
+            "29.0.0+dev-644-g16dd9ee2a2",
+            sha,
+            "gitea_nightly"
+        ));
+        assert!(is_newer_version_scalar_for_source(
+            "29.0.0+dev-644-g16dd9ee2a2",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "gitea_nightly"
+        ));
+    }
 }

@@ -532,21 +532,150 @@ pub fn versions_match_target(achieved: &str, expected: &str) -> bool {
     single_version_matches_target(ach, exp)
 }
 
-/// KasmVNC and Notifiarr publish a three-part GitHub tag but report a numeric
-/// package revision/build after a hyphen. An explicitly requested revision stays exact.
+fn is_three_part_numeric(s: &str) -> bool {
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    s.split('.').count() == 3 && s.split('.').all(digits)
+}
+
+fn extract_gitea_dev_commit(raw: &str) -> Option<&str> {
+    let norm = strip_version_prefix(raw.trim());
+    let (base, meta) = norm.split_once('+')?;
+    if !base.contains('.') || !base.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let rest = meta
+        .strip_prefix("dev-")
+        .or_else(|| meta.strip_prefix("DEV-"))?;
+    let (commits_ahead, sha) = rest.split_once("-g")?;
+    if commits_ahead.is_empty()
+        || !commits_ahead.bytes().all(|b| b.is_ascii_digit())
+        || !is_hex_digits_7_to_40(sha)
+    {
+        return None;
+    }
+    Some(sha)
+}
+
+fn parse_kasmvnc_release_and_commit(raw: &str) -> Option<(&str, &str)> {
+    let norm = strip_version_prefix(raw.trim());
+    // Form 1: <X.Y.Z>-<digits>+portable(+|.| -g)<hex7..=40>
+    if let Some((base_and_rev, portable_rest)) = norm.split_once("+portable") {
+        let (release, rev) = base_and_rev.rsplit_once('-')?;
+        if !is_three_part_numeric(release)
+            || rev.is_empty()
+            || !rev.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let sha = portable_rest
+            .strip_prefix("+g")
+            .or_else(|| portable_rest.strip_prefix("-g"))
+            .or_else(|| portable_rest.strip_prefix('+'))
+            .or_else(|| portable_rest.strip_prefix('.'))?;
+        if is_hex_digits_7_to_40(sha) {
+            return Some((release, sha));
+        }
+        return None;
+    }
+    // Form 2: <X.Y.Z>-<hex7..=40> (canonical synthetic_commit form)
+    let (release, sha) = norm.split_once('-')?;
+    if is_three_part_numeric(release)
+        && is_hex_digits_7_to_40(sha)
+        && (sha.len() == 40 || sha.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F')))
+    {
+        return Some((release, sha));
+    }
+    None
+}
+
+/// Package-specific target matching for formats where the live binary or package
+/// manager reports an equivalent representation of the upstream target:
+/// * `gitea`: `<ver>+dev-<N>-g<short_sha>` ↔ its 40-hex commit SHA (by prefix).
+/// * `notifiarr`: `<X.Y.Z>-<rev>` ↔ `<X.Y.Z>` (stable GitHub tag) and
+///   `<X.Y.Z>-<rev>` ↔ `<X.Y.Z>~<rev>` (nightly Packagecloud `.deb` vs `-v`).
+/// * `kasmvnc`: `<X.Y.Z>-<rev>` ↔ `<X.Y.Z>` (stable GitHub tag),
+///   `<X.Y.Z>-<rev>+portable+<sha>` ↔ `<X.Y.Z>-<sha40>`, and synthetic commit
+///   prefix matching on identical `<X.Y.Z>`.
 pub fn package_version_matches_target(package: &str, achieved: &str, expected: &str) -> bool {
     if versions_match_target(achieved, expected) {
         return true;
     }
+    let ach = achieved.trim();
+    let exp = expected.trim();
+    if !validate_target_version(ach) || !validate_target_version(exp) {
+        return false;
+    }
+
+    let norm_ach = strip_version_prefix(ach);
+    let norm_exp = strip_version_prefix(exp);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+
+    if package.eq_ignore_ascii_case("gitea") {
+        if let Some(short_sha) = extract_gitea_dev_commit(norm_ach) {
+            if is_hex_digits_7_to_40(norm_exp)
+                && (norm_exp.len() == 40
+                    || norm_exp
+                        .bytes()
+                        .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F')))
+            {
+                return commits_match_prefix(short_sha, norm_exp, true);
+            }
+        }
+        if let Some(short_sha) = extract_gitea_dev_commit(norm_exp) {
+            if is_hex_digits_7_to_40(norm_ach)
+                && (norm_ach.len() == 40
+                    || norm_ach
+                        .bytes()
+                        .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F')))
+            {
+                return commits_match_prefix(norm_ach, short_sha, true);
+            }
+        }
+        return false;
+    }
+
     if !matches!(package, "kasmvnc" | "notifiarr") {
         return false;
     }
-    let Some((release, revision)) = strip_version_prefix(achieved.trim()).rsplit_once('-') else {
+
+    if package == "notifiarr" {
+        if let (Some((a_rel, a_rev)), Some((e_rel, e_rev))) =
+            (norm_ach.rsplit_once('-'), norm_exp.rsplit_once('~'))
+        {
+            if is_three_part_numeric(a_rel)
+                && digits(a_rev)
+                && a_rel == e_rel
+                && a_rev == e_rev
+            {
+                return true;
+            }
+        }
+        if let (Some((a_rel, a_rev)), Some((e_rel, e_rev))) =
+            (norm_ach.rsplit_once('~'), norm_exp.rsplit_once('-'))
+        {
+            if is_three_part_numeric(a_rel)
+                && digits(a_rev)
+                && a_rel == e_rel
+                && a_rev == e_rev
+            {
+                return true;
+            }
+        }
+    }
+
+    if package == "kasmvnc" {
+        if let (Some((a_rel, a_sha)), Some((e_rel, e_sha))) = (
+            parse_kasmvnc_release_and_commit(norm_ach),
+            parse_kasmvnc_release_and_commit(norm_exp),
+        ) {
+            return a_rel == e_rel && commits_match_prefix(a_sha, e_sha, true);
+        }
+    }
+
+    let Some((release, revision)) = norm_ach.rsplit_once('-') else {
         return false;
     };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     digits(revision)
-        && release.split('.').count() == 3
-        && release.split('.').all(digits)
+        && is_three_part_numeric(release)
         && versions_match_target(release, expected)
 }

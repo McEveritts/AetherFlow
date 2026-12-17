@@ -47,7 +47,9 @@ fn api_version(pkg: &Package) -> Option<&'static str> {
     };
     (matches!(pkg.update_source.as_str(), "github" | "github_release")
         && pkg.update_repo.eq_ignore_ascii_case(repo)
-        && normalize_update_channel(&pkg.update_channel) == "stable")
+        && normalize_update_channel(&pkg.update_channel) == "stable"
+        && normalize_update_channel(&pkg.selected_channel) == "stable"
+        && pkg.active_channel_spec.is_none())
         .then_some(api)
 }
 
@@ -324,5 +326,40 @@ mod tests {
         .is_err());
         server.abort();
         github_server.abort();
+    }
+
+    #[tokio::test]
+    async fn servarr_discover_never_overrides_nightly_channel() {
+        for mut pkg in [
+            Package {
+                name: "sonarr".into(),
+                update_channel: "nightly".into(),
+                ..Default::default()
+            },
+            Package {
+                name: "radarr".into(),
+                selected_channel: "nightly".into(),
+                ..Default::default()
+            },
+            Package {
+                name: "lidarr".into(),
+                active_channel_spec: Some(af_models::PackageChannelSpec {
+                    label: "Nightly".into(),
+                    version_scheme: "semver".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            pkg.update_source = "github".into();
+            let discovered = Servarr::discover(&pkg)
+                .await
+                .expect("nightly skip must return Ok(None)");
+            assert!(
+                discovered.is_none(),
+                "servarr local-API probe must not override nightly for {}",
+                pkg.name
+            );
+        }
     }
 }

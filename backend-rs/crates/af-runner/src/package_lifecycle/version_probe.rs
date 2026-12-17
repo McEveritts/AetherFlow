@@ -103,10 +103,87 @@ pub fn extract_version_token(raw: &str) -> String {
     trim_version_token(trimmed).to_string()
 }
 
+fn find_package_git_dir(
+    package_id: &str,
+    env_cfg: &crate::PackageExecutionEnv,
+) -> Option<PathBuf> {
+    let lower = package_id.to_lowercase();
+    let mut dirs = Vec::new();
+    if lower == "calibreweb" {
+        dirs.push("/opt/calibre-web".to_string());
+    } else if lower == "tautulli" {
+        dirs.push("/opt/Tautulli".to_string());
+    }
+    dirs.push(format!("/opt/{}/source", package_id));
+    dirs.push(format!("/opt/{}/source", lower));
+    dirs.push(format!("/opt/{}", package_id));
+    dirs.push(format!("/opt/{}", lower));
+
+    for dir_cand in dirs {
+        if let Ok(resolved) = env_cfg.resolve_path(&dir_cand) {
+            let git = resolved.join(".git");
+            if git.exists() {
+                return Some(git);
+            }
+        }
+    }
+    None
+}
+
+fn postprocess_live_version(
+    package_id: &str,
+    raw: String,
+    env_cfg: &crate::PackageExecutionEnv,
+) -> LiveRuntimeProbeOutcome {
+    if package_id.eq_ignore_ascii_case("kasmvnc") {
+        let rebase = |p: &str| {
+            env_cfg
+                .resolve_path(p)
+                .unwrap_or_else(|_| std::path::PathBuf::from(p))
+        };
+        return match crate::probe_metadata::enrich_kasmvnc_portable_version(&raw, &rebase) {
+            Ok(ver) => LiveRuntimeProbeOutcome::Verified(ver),
+            Err(err) => LiveRuntimeProbeOutcome::Failed(err),
+        };
+    }
+    if package_id.eq_ignore_ascii_case("nextcloud") {
+        return LiveRuntimeProbeOutcome::Verified(
+            crate::probe_metadata::normalize_nextcloud_version_string(&raw),
+        );
+    }
+    LiveRuntimeProbeOutcome::Verified(raw)
+}
+
 pub fn probe_live_runtime_version(
     package_id: &str,
     env_cfg: &crate::PackageExecutionEnv,
 ) -> LiveRuntimeProbeOutcome {
+    if package_id.eq_ignore_ascii_case("piped") {
+        let pkg = af_models::Package {
+            name: package_id.to_string(),
+            ..Default::default()
+        };
+        return probe_live_runtime_version_for_package(&pkg, env_cfg);
+    }
+
+    let pkg = match package_definition(package_id) {
+        Ok(pkg) => pkg,
+        Err(e) => {
+            return LiveRuntimeProbeOutcome::Failed(format!(
+                "Failed to load package definition for live probe: {}",
+                e
+            ));
+        }
+    };
+    probe_live_runtime_version_for_package(&pkg, env_cfg)
+}
+
+pub fn probe_live_runtime_version_for_package(
+    pkg: &af_models::Package,
+    env_cfg: &crate::PackageExecutionEnv,
+) -> LiveRuntimeProbeOutcome {
+    let package_id = pkg.name.as_str();
+
     // 0. 3-repo live git probe for piped: check frontend, backend, and proxy sub-repos
     if package_id.eq_ignore_ascii_case("piped") {
         let find_git_dir = |primary_sub: &str, fallback_sub: &str| -> Option<std::path::PathBuf> {
@@ -159,18 +236,33 @@ pub fn probe_live_runtime_version(
         }
     }
 
-    // 1. version_command from package definition
-    let pkg = match package_definition(package_id) {
-        Ok(pkg) => pkg,
-        Err(e) => {
-            return LiveRuntimeProbeOutcome::Failed(format!(
-                "Failed to load package definition for live probe: {}",
-                e
-            ));
+    // 0b. When the active channel spec tracks a git branch or commit scheme,
+    // prefer `.git` HEAD (or let the caller fall back to the verified receipt)
+    // over app-reported static version metadata (e.g. dispatcharr `version.py`,
+    // pyload importlib metadata, jellyseerr `package.json`, calibreweb `constants.py`).
+    let prefer_commit_probe = pkg.active_channel_spec.as_ref().is_some_and(|spec| {
+        spec.update_source.eq_ignore_ascii_case("git")
+            || spec.version_scheme.eq_ignore_ascii_case("commit")
+    });
+    if prefer_commit_probe && !package_id.eq_ignore_ascii_case("silo") {
+        if let Some(git_dir) = find_package_git_dir(package_id, env_cfg) {
+            return match crate::probe_metadata::resolve_git_head_commit_nofollow(&git_dir) {
+                Ok(hash) if !hash.is_empty() => LiveRuntimeProbeOutcome::Verified(hash),
+                Ok(_) => LiveRuntimeProbeOutcome::Failed("Git HEAD resolved to empty hash".into()),
+                Err(e) => LiveRuntimeProbeOutcome::Failed(format!(
+                    "Failed to resolve .git/HEAD cleanly: {}",
+                    e
+                )),
+            };
         }
-    };
+        if !pkg.update_source.eq_ignore_ascii_case("gitea_nightly") {
+            return LiveRuntimeProbeOutcome::NotConfigured;
+        }
+    }
 
     let is_apt = pkg.update_source.eq_ignore_ascii_case("apt");
+    let is_apt_remote_or_grafana = pkg.update_source.eq_ignore_ascii_case("apt_remote")
+        || pkg.update_source.eq_ignore_ascii_case("grafana");
     let fallback_sandbox_spec = crate::probe_metadata::ProbeSandboxSpec {
         drop_to_path_owner: true,
         fs_root: env_cfg.fs_root.clone(),
@@ -193,7 +285,11 @@ pub fn probe_live_runtime_version(
         "dpkg-query".to_string()
     };
 
-    if is_apt {
+    let is_cat_receipt = pkg.version_command.len() == 2
+        && pkg.version_command[0] == "cat"
+        && pkg.version_command[1].ends_with("/.af-version");
+
+    if is_apt || (is_apt_remote_or_grafana && !pkg.update_package.trim().is_empty()) {
         let apt_pkg = if !pkg.update_package.trim().is_empty() {
             pkg.update_package.trim()
         } else {
@@ -223,13 +319,13 @@ pub fn probe_live_runtime_version(
             ));
         }
         cmd.args(&dpkg_args);
-        return match run_bounded_probe_command(&mut cmd, Duration::from_secs(5)) {
+        let dpkg_outcome = match run_bounded_probe_command(&mut cmd, Duration::from_secs(5)) {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if let Some(ver) =
                     af_release::lifecycle::parse_installed_dpkg_status_version(&stdout)
                 {
-                    LiveRuntimeProbeOutcome::Verified(ver.to_string())
+                    postprocess_live_version(package_id, ver.to_string(), env_cfg)
                 } else {
                     LiveRuntimeProbeOutcome::Failed(format!(
                         "Package '{}' APT package '{}' is not in installed dpkg state or has invalid version (output: '{}')",
@@ -248,11 +344,14 @@ pub fn probe_live_runtime_version(
                 package_id, apt_pkg, e
             )),
         };
+        if matches!(dpkg_outcome, LiveRuntimeProbeOutcome::Verified(_))
+            || is_apt
+            || pkg.version_command.is_empty()
+            || is_cat_receipt
+        {
+            return dpkg_outcome;
+        }
     }
-
-    let is_cat_receipt = pkg.version_command.len() == 2
-        && pkg.version_command[0] == "cat"
-        && pkg.version_command[1].ends_with("/.af-version");
 
     if !pkg.version_command.is_empty() && !is_cat_receipt {
         let rebase_static = |raw: &str| {
@@ -266,7 +365,7 @@ pub fn probe_live_runtime_version(
             &rebase_static,
         ) {
             return match static_res {
-                Ok(ver) if !ver.is_empty() => LiveRuntimeProbeOutcome::Verified(ver),
+                Ok(ver) if !ver.is_empty() => postprocess_live_version(package_id, ver, env_cfg),
                 Ok(_) => LiveRuntimeProbeOutcome::Failed(
                     "Static version probe returned empty version".into(),
                 ),
@@ -356,7 +455,7 @@ pub fn probe_live_runtime_version(
                         }
                     }
                     if !extracted.is_empty() {
-                        return LiveRuntimeProbeOutcome::Verified(extracted);
+                        return postprocess_live_version(package_id, extracted, env_cfg);
                     } else {
                         return LiveRuntimeProbeOutcome::Failed(
                             "Version command produced no output matching regex".into(),
@@ -385,22 +484,8 @@ pub fn probe_live_runtime_version(
             || pkg.update_source.eq_ignore_ascii_case("git")
             || !pkg.update_repo_url.is_empty();
 
-        let mut candidates = Vec::new();
-        for dir_cand in [
-            format!("/opt/{}/source", package_id),
-            format!("/opt/{}/source", package_id.to_lowercase()),
-            format!("/opt/{}", package_id),
-            format!("/opt/{}", package_id.to_lowercase()),
-        ] {
-            if let Ok(resolved) = env_cfg.resolve_path(&dir_cand) {
-                let git = resolved.join(".git");
-                if git.exists() && !candidates.contains(&resolved) {
-                    candidates.push(resolved);
-                }
-            }
-        }
-        if let Some(opt_dir) = candidates.into_iter().next() {
-            match crate::probe_metadata::resolve_git_head_commit_nofollow(&opt_dir.join(".git")) {
+        if let Some(git_dir) = find_package_git_dir(package_id, env_cfg) {
+            match crate::probe_metadata::resolve_git_head_commit_nofollow(&git_dir) {
                 Ok(hash) if !hash.is_empty() => return LiveRuntimeProbeOutcome::Verified(hash),
                 Ok(_) => {
                     return LiveRuntimeProbeOutcome::Failed(
@@ -464,7 +549,7 @@ pub fn probe_live_runtime_version(
                 if let Some(ver) =
                     af_release::lifecycle::parse_installed_dpkg_status_version(&stdout)
                 {
-                    return LiveRuntimeProbeOutcome::Verified(ver.to_string());
+                    return postprocess_live_version(package_id, ver.to_string(), env_cfg);
                 }
             }
         }
@@ -600,6 +685,29 @@ pub fn read_af_version_receipt(
         }
         return None;
     }
+    let custom_opt_receipt = if package_id.eq_ignore_ascii_case("paperless-ngx") {
+        Some("/opt/paperless/.af-version")
+    } else if package_id.eq_ignore_ascii_case("calibreweb") {
+        Some("/opt/calibre-web/.af-version")
+    } else if package_id.eq_ignore_ascii_case("tautulli") {
+        Some("/opt/Tautulli/.af-version")
+    } else if package_id.eq_ignore_ascii_case("sabnzbd") {
+        Some("/opt/SABnzbd/.af-version")
+    } else {
+        None
+    };
+    if let Some(candidate) = custom_opt_receipt {
+        if let Ok(p) = env_cfg.resolve_path(candidate) {
+            if let Ok(Some(bytes)) = read_receipt_bounded_nofollow(&p) {
+                if let Ok(raw) = String::from_utf8(bytes) {
+                    let t = raw.trim().to_string();
+                    if !t.is_empty() {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+    }
     for prefix in ["/var/lib", "/etc", "/opt"] {
         let candidate = format!("{}/{}/.af-version", prefix, package_id);
         if let Ok(p) = env_cfg.resolve_path(&candidate) {
@@ -662,6 +770,14 @@ pub fn allowlisted_package_receipt_paths(package_id: &str) -> Result<Vec<String>
         "filebot-node"
     } else if pkg.name.eq_ignore_ascii_case("listenarr") {
         "Listenarr"
+    } else if pkg.name.eq_ignore_ascii_case("paperless-ngx") {
+        "paperless"
+    } else if pkg.name.eq_ignore_ascii_case("calibreweb") {
+        "calibre-web"
+    } else if pkg.name.eq_ignore_ascii_case("tautulli") {
+        "Tautulli"
+    } else if pkg.name.eq_ignore_ascii_case("sabnzbd") {
+        "SABnzbd"
     } else {
         pkg.name.as_str()
     };
@@ -675,6 +791,10 @@ pub fn allowlisted_package_receipt_paths(package_id: &str) -> Result<Vec<String>
 
     push_unique(format!("/opt/{}/.af-version", opt_name));
     push_unique(format!("/opt/{}/.af-components.json", opt_name));
+    if !is_filebot && opt_name != pkg.name.as_str() {
+        push_unique(format!("/opt/{}/.af-version", pkg.name));
+        push_unique(format!("/opt/{}/.af-components.json", pkg.name));
+    }
     push_unique(format!("/var/lib/{}/.af-version", pkg.name));
     push_unique(format!("/var/lib/{}/.af-components.json", pkg.name));
     push_unique(format!("/etc/{}/.af-version", pkg.name));
@@ -1144,11 +1264,20 @@ pub fn has_independent_runtime_evidence(
     let mut opt_names = vec![package_id, lower_id.as_str()];
     if lower_id == "listenarr" {
         opt_names.push("Listenarr");
+    } else if lower_id == "paperless-ngx" {
+        opt_names.push("paperless");
+    } else if lower_id == "calibreweb" {
+        opt_names.push("calibre-web");
+    } else if lower_id == "tautulli" {
+        opt_names.push("Tautulli");
+    } else if lower_id == "sabnzbd" {
+        opt_names.push("SABnzbd");
     }
     for opt_name in opt_names {
         for opt_sub in [
             format!("/opt/{}", opt_name),
             format!("/opt/{}/bin", opt_name),
+            format!("/opt/{}/.venv/bin", opt_name),
             format!("/opt/{}/current", opt_name),
             format!("/opt/{}/current/bin", opt_name),
         ] {
@@ -1183,8 +1312,10 @@ pub fn has_independent_runtime_evidence(
             pkg.update_source.trim().to_ascii_lowercase().as_str(),
             "pinned" | "retired" | "vendor" | "pypi"
         );
-        if pkg.update_source.eq_ignore_ascii_case("apt")
-            || (!non_apt_package_field && !pkg.update_package.is_empty())
+        if matches!(
+            pkg.update_source.trim().to_ascii_lowercase().as_str(),
+            "apt" | "apt_remote" | "grafana"
+        ) || (!non_apt_package_field && !pkg.update_package.is_empty())
         {
             let apt_name = if !pkg.update_package.is_empty() {
                 &pkg.update_package
@@ -1192,6 +1323,12 @@ pub fn has_independent_runtime_evidence(
                 package_id
             };
             let mut cmd = std::process::Command::new("dpkg-query");
+            if let Some(root) = &env_cfg.fs_root {
+                let dpkg_dir = root.join("var/lib/dpkg");
+                if dpkg_dir.exists() {
+                    cmd.arg(format!("--admindir={}", dpkg_dir.display()));
+                }
+            }
             cmd.args(["-W", "-f=${Status}\n", apt_name]);
             if let Ok(output) = run_bounded_probe_command(&mut cmd, Duration::from_secs(5)) {
                 if output.status.success() {
@@ -1254,6 +1391,107 @@ pub fn resolve_verified_installed_version(
         probe_live_runtime_version,
         read_af_version_receipt,
     )
+}
+
+#[allow(dead_code)]
+pub fn resolve_verified_installed_version_for_package(
+    pkg: &af_models::Package,
+    env_cfg: &crate::PackageExecutionEnv,
+) -> Option<String> {
+    let package_id = pkg.name.as_str();
+    let live_outcome = probe_live_runtime_version_for_package(pkg, env_cfg);
+    let receipt_opt = read_af_version_receipt(package_id, env_cfg);
+    let prefer_commit_probe = pkg.active_channel_spec.as_ref().is_some_and(|spec| {
+        spec.update_source.eq_ignore_ascii_case("git")
+            || spec.version_scheme.eq_ignore_ascii_case("commit")
+    });
+    let apt_compat_source = if matches!(
+        pkg.update_source.trim().to_ascii_lowercase().as_str(),
+        "apt" | "apt_remote" | "grafana"
+    ) {
+        "apt"
+    } else {
+        pkg.update_source.as_str()
+    };
+
+    match live_outcome {
+        LiveRuntimeProbeOutcome::Failed(reason) => {
+            if package_id.eq_ignore_ascii_case("gitea") && prefer_commit_probe {
+                if let Some(receipt_ver) = receipt_opt {
+                    if receipt_ver.len() == 40
+                        && receipt_ver.bytes().all(|b| b.is_ascii_hexdigit())
+                        && has_independent_runtime_evidence(package_id, env_cfg)
+                    {
+                        return Some(receipt_ver);
+                    }
+                }
+            }
+            tracing::warn!(
+                package = %package_id,
+                reason = %reason,
+                "Configured live runtime probe failed; refusing to certify installed version"
+            );
+            None
+        }
+        LiveRuntimeProbeOutcome::Verified(live_ver) => {
+            if let Some(receipt_ver) = receipt_opt {
+                let apt_legacy_compat =
+                    af_release::lifecycle::apt_receipt_matches_live_debian_revision(
+                        apt_compat_source,
+                        &receipt_ver,
+                        &live_ver,
+                    );
+                if !af_release::lifecycle::versions_match_target(&receipt_ver, &live_ver)
+                    && !af_release::lifecycle::package_version_matches_target(
+                        package_id,
+                        &live_ver,
+                        &receipt_ver,
+                    )
+                    && !apt_legacy_compat
+                {
+                    tracing::warn!(
+                        package = %package_id,
+                        live = %live_ver,
+                        receipt = %receipt_ver,
+                        "Live runtime probe disagrees with .af-version receipt; treating as stale receipt"
+                    );
+                    None
+                } else if package_id.eq_ignore_ascii_case("gitea")
+                    && prefer_commit_probe
+                    && receipt_ver.len() == 40
+                    && receipt_ver.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    Some(receipt_ver)
+                } else if package_id.eq_ignore_ascii_case("notifiarr")
+                    && pkg.update_source.eq_ignore_ascii_case("apt_remote")
+                    && receipt_ver.contains('~')
+                    && !live_ver.contains('~')
+                {
+                    Some(receipt_ver)
+                } else {
+                    Some(live_ver)
+                }
+            } else {
+                Some(live_ver)
+            }
+        }
+        LiveRuntimeProbeOutcome::NotConfigured => {
+            if let Some(receipt_ver) = receipt_opt {
+                if has_independent_runtime_evidence(package_id, env_cfg) {
+                    Some(receipt_ver)
+                } else {
+                    tracing::warn!(
+                        package = %package_id,
+                        receipt = %receipt_ver,
+                        "Refusing to certify package version based on receipt alone: no independent runtime evidence found on disk"
+                    );
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
 }
 
 pub fn resolve_verified_installed_version_with_prober<FProbe, FReceipt>(

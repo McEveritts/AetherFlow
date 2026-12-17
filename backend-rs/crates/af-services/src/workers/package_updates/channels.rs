@@ -138,6 +138,7 @@ fn same_version(a: &str, b: &str) -> bool {
     let b = af_release::lifecycle::normalize_version(b);
     a.eq_ignore_ascii_case(b)
         || (is_hex(a) && is_hex(b) && af_release::lifecycle::commits_match_prefix(a, b, true))
+        || af_release::lifecycle::package_version_matches_target("gitea", a, b)
 }
 
 fn is_hex(value: &str) -> bool {
@@ -156,13 +157,12 @@ pub fn is_newer_for_scheme(local: &str, remote: &str, scheme: &str, update_sourc
         "commit" => true,
         "synthetic_commit" => is_remote_version_newer_for_source(local, remote, "git"),
         "debian" | "date" => compare_debian_versions_str(local, remote) == std::cmp::Ordering::Less,
-        "pep440" => is_remote_version_newer_for_source(
-            &pep440_as_semver(local),
-            &pep440_as_semver(remote),
-            "github",
-        ),
+        "pep440" => af_release::lifecycle::compare_versions(local, remote) == std::cmp::Ordering::Less,
         _ => {
-            let source = if update_source.trim().is_empty() || update_source == "apt_remote" {
+            let source = if update_source.trim().is_empty()
+                || update_source == "apt_remote"
+                || update_source == "grafana"
+            {
                 "github"
             } else {
                 update_source
@@ -173,7 +173,7 @@ pub fn is_newer_for_scheme(local: &str, remote: &str, scheme: &str, update_sourc
 }
 
 /// Rewrites a PEP 440 / compact prerelease (`2026.12.0b7`, `5.2.0RC4`,
-/// `35.0.4rc3`, `0.5.0b3.dev102`) into SemVer prerelease form
+/// `35.0.4rc3`, `0.5.0b3.dev102`, `0.5.0.dev1`) into SemVer prerelease form
 /// (`2026.12.0-b.7`) so SemVer precedence orders it before the final release.
 pub fn pep440_as_semver(version: &str) -> String {
     let version = version.trim().trim_start_matches(['v', 'V']);
@@ -181,8 +181,8 @@ pub fn pep440_as_semver(version: &str) -> String {
     let bytes = lower.as_bytes();
     let mut split = None;
     for (index, window) in bytes.windows(2).enumerate() {
-        if window[0].is_ascii_digit() && window[1].is_ascii_alphabetic() {
-            split = Some(index + 1);
+        if (window[0].is_ascii_digit() || window[0] == b'.') && window[1].is_ascii_alphabetic() {
+            split = Some(if window[0] == b'.' { index } else { index + 1 });
             break;
         }
     }
@@ -193,7 +193,7 @@ pub fn pep440_as_semver(version: &str) -> String {
     if release.contains('-') {
         return version.to_string();
     }
-    let rest = rest.trim_start_matches('-');
+    let rest = rest.trim_start_matches(['-', '.']);
     let (label, tail) = rest
         .find(|c: char| c.is_ascii_digit())
         .map(|at| rest.split_at(at))
@@ -333,5 +333,79 @@ mod tests {
             decide("1.0.1", "1.0.2", "stable", "stable", &s, Some("1.0.0")).floor,
             FloorChange::Clear
         );
+    }
+
+    #[test]
+    fn is_newer_for_scheme_handles_all_six_schemes_and_gitea_dev_equality() {
+        // pep440: .devN < aN < bN.devM < bN < rcN < final
+        assert_eq!(pep440_as_semver("0.5.0.dev1"), "0.5.0-dev.1");
+        assert!(is_newer_for_scheme("0.5.0.dev1", "0.5.0a1", "pep440", "github"));
+        assert!(is_newer_for_scheme("0.5.0b3.dev102", "0.5.0b3", "pep440", "github"));
+        assert!(!is_newer_for_scheme("0.5.0b3", "0.5.0b3.dev102", "pep440", "github"));
+
+        // synthetic_commit: flood master + kasmvnc + vaultwarden
+        assert!(is_newer_for_scheme(
+            "0.0.0-master.a4c37f4",
+            "0.0.0-master.b5d48e5",
+            "synthetic_commit",
+            "npm"
+        ));
+        assert!(!is_newer_for_scheme(
+            "0.0.0-master.a4c37f4",
+            "0.0.0-master.a4c37f4",
+            "synthetic_commit",
+            "npm"
+        ));
+        assert!(is_newer_for_scheme(
+            "1.5.3-427f1df01244e072da1e606c1497a2596e9e5081",
+            "1.5.4-000000001244e072da1e606c1497a2596e9e5081",
+            "synthetic_commit",
+            "kasmvnc_preview"
+        ));
+        assert!(!is_newer_for_scheme(
+            "1.5.4-000000001244e072da1e606c1497a2596e9e5081",
+            "1.5.3-427f1df01244e072da1e606c1497a2596e9e5081",
+            "synthetic_commit",
+            "kasmvnc_preview"
+        ));
+
+        // debian & date
+        assert!(is_newer_for_scheme("0.10.2~3770", "0.10.2", "debian", "apt_remote"));
+        assert!(!is_newer_for_scheme("0.10.2", "0.10.2~3770", "debian", "apt_remote"));
+        assert!(is_newer_for_scheme(
+            "2026121321+deb12",
+            "2026121421+deb12",
+            "date",
+            "apt_remote"
+        ));
+
+        // semver with grafana source
+        assert!(is_newer_for_scheme(
+            "13.4.0-49939552719",
+            "13.4.0",
+            "semver",
+            "grafana"
+        ));
+        assert!(!is_newer_for_scheme(
+            "13.4.0",
+            "13.4.0-49939552719",
+            "semver",
+            "grafana"
+        ));
+
+        // commit: gitea dev string == its 40-hex commit SHA
+        let sha = "16dd9ee2a243503cec801788c0b041fddb0161d2";
+        assert!(!is_newer_for_scheme(
+            "29.0.0+dev-644-g16dd9ee2a2",
+            sha,
+            "commit",
+            "gitea_nightly"
+        ));
+        assert!(is_newer_for_scheme(
+            "29.0.0+dev-644-g16dd9ee2a2",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "commit",
+            "gitea_nightly"
+        ));
     }
 }
