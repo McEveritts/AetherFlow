@@ -18,6 +18,11 @@ else
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
+DUP_CHANNEL="stable"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    DUP_CHANNEL="canary"
+fi
 validate_config_paths /etc/duplicati/duplicati.env
 
 PACKAGE_NAME="duplicati"
@@ -105,11 +110,36 @@ trap 'exit 143' TERM
 
 
 report_progress 45 "Resolving Duplicati release..."
-if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
-    _target_clean="${AF_TARGET_VERSION#[vV]}"
-    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/${_target_clean}" 2>/dev/null || true)"
+RELEASE_JSON=""
+DUP_EXPECTED_DEB_VER=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    DUP_TAG_PATTERN='^v[0-9]+(\.[0-9]+){3}_canary_[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        _target_clean="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$_target_clean" =~ ^([0-9]+(\.[0-9]+){3})(_canary_[0-9]{4}-[0-9]{2}-[0-9]{2})?$ ]]; then
+            print_error "Invalid Duplicati nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        _target_base="${BASH_REMATCH[1]}"
+        _target_suffix="${BASH_REMATCH[3]:-}"
+        DUP_EXPECTED_DEB_VER="$_target_base"
+        if [[ -n "$_target_suffix" ]]; then
+            RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/${_target_clean}" 2>/dev/null || true)"
+        fi
+        if [[ -z "$RELEASE_JSON" ]]; then
+            _escaped_base="${_target_base//./\\.}"
+            RELEASE_JSON="$(af_github_latest_release_json "duplicati/duplicati" "^v?${_escaped_base}_canary_[0-9]{4}-[0-9]{2}-[0-9]{2}$" 2>/dev/null || true)"
+        fi
+    else
+        RELEASE_JSON="$(af_github_latest_release_json "duplicati/duplicati" "$DUP_TAG_PATTERN" 2>/dev/null || true)"
+    fi
 else
-    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/duplicati/duplicati/releases/latest 2>/dev/null || true)"
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        _target_clean="${AF_TARGET_VERSION#[vV]}"
+        RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/${_target_clean}" 2>/dev/null || true)"
+    else
+        RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/duplicati/duplicati/releases/latest 2>/dev/null || true)"
+    fi
 fi
 LATEST_TAG="$(echo "${RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
 ARCH="$(dpkg --print-architecture)"
@@ -126,12 +156,13 @@ esac
 # The vendor publishes versioned package URLs and SHA-256 digests separately
 # from GitHub. Use its feed when release discovery is unavailable or throttled.
 duplicati_feed_asset() {
-    local target="${AF_TARGET_VERSION:-}" channel=stable manifest=latest-v2.json feed
+    local default_channel="${DUP_CHANNEL:-stable}"
+    local target="${AF_TARGET_VERSION:-}" channel="$default_channel" manifest=latest-v2.json feed
     target="${target#[vV]}"
     if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
         [[ "$target" =~ ^([0-9]+(\.[0-9]+){3})(_(stable|beta|canary|experimental|debug)_[0-9]{4}-[0-9]{2}-[0-9]{2})?$ ]] || return 2
         manifest="latest-v2-${BASH_REMATCH[1]}.json"
-        channel="${BASH_REMATCH[4]:-stable}"
+        channel="${BASH_REMATCH[4]:-$default_channel}"
     fi
     local base="https://updates.duplicati.com/$channel"
     # Only an unavailable feed permits the explicit legacy release fallback.
@@ -173,15 +204,29 @@ if [[ -n "$LATEST_TAG" ]]; then
         print_error "No compatible Duplicati .deb asset found for architecture ${ARCH} (${D_ARCH}) in release ${LATEST_TAG}"
         exit 1
     fi
-elif feed_asset="$(duplicati_feed_asset)"; then
-    read -r LATEST_TAG DEB_URL DEB_SHA256 <<< "$feed_asset"
-    RELEASE_JSON=""
-elif [[ $? == 2 && -z "$RELEASE_JSON" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
-    LATEST_TAG="${AF_TARGET_VERSION:-v2.0.8.1-2.0.8.1_beta_2024-05-07}"
-    DEB_URL="https://github.com/duplicati/duplicati/releases/download/${LATEST_TAG}/duplicati_${LATEST_TAG#v}_all.deb"
+    if [[ "$UPDATE_CHANNEL" == "nightly" && -z "$DUP_EXPECTED_DEB_VER" ]]; then
+        if [[ "$LATEST_TAG" =~ ^v?([0-9]+(\.[0-9]+){3})_canary_[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            DUP_EXPECTED_DEB_VER="${BASH_REMATCH[1]}"
+        fi
+    fi
 else
-    print_error "Could not resolve the requested Duplicati release from GitHub or the Duplicati download feed"
-    exit 1
+    _dup_feed_rc=0
+    feed_asset="$(duplicati_feed_asset)" || _dup_feed_rc=$?
+    if [[ "$_dup_feed_rc" -eq 0 ]]; then
+        read -r LATEST_TAG DEB_URL DEB_SHA256 <<< "$feed_asset"
+        RELEASE_JSON=""
+        if [[ "$UPDATE_CHANNEL" == "nightly" && -z "$DUP_EXPECTED_DEB_VER" ]]; then
+            if [[ "$LATEST_TAG" =~ ^v?([0-9]+(\.[0-9]+){3})_canary_[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+                DUP_EXPECTED_DEB_VER="${BASH_REMATCH[1]}"
+            fi
+        fi
+    elif [[ "$UPDATE_CHANNEL" != "nightly" && "$_dup_feed_rc" -eq 2 && -z "$RELEASE_JSON" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
+        LATEST_TAG="${AF_TARGET_VERSION:-v2.0.8.1-2.0.8.1_beta_2024-05-07}"
+        DEB_URL="https://github.com/duplicati/duplicati/releases/download/${LATEST_TAG}/duplicati_${LATEST_TAG#v}_all.deb"
+    else
+        print_error "Could not resolve the requested Duplicati release from GitHub or the Duplicati download feed"
+        exit 1
+    fi
 fi
 
 report_progress 65 "Downloading Duplicati package (${LATEST_TAG})..."
@@ -201,10 +246,14 @@ for runtime_index in "${!RUNTIME_PATHS[@]}"; do
     fi
 done
 RUNTIME_MUTATED=1
-install_deb_verified "$TMP_DEB" duplicati
+if [[ "$UPDATE_CHANNEL" == "nightly" && -n "$DUP_EXPECTED_DEB_VER" ]]; then
+    install_deb_verified "$TMP_DEB" duplicati "$DUP_EXPECTED_DEB_VER"
+else
+    install_deb_verified "$TMP_DEB" duplicati
+fi
 rm -f "${TMP_DEB}"
 
-AF_SEED_PASS="$ADMIN_PASS" safe_config_python "${CONFIG_DIR}/duplicati.env" "$APP_PORT" <<'PYEOF'
+AF_SEED_PASS="$ADMIN_PASS" safe_config_python "${CONFIG_DIR}/duplicati.env" "$APP_PORT" "$DUP_CHANNEL" <<'PYEOF'
 import shlex, sys
 with ManagedConfig(sys.argv[1]) as config:
     retained = config.read_text() if config.metadata else ''
@@ -215,7 +264,14 @@ with ManagedConfig(sys.argv[1]) as config:
     elif password.startswith(('"', "'")):
         password = shlex.split(password)[0]
     password = password.replace('\\', '\\\\').replace('"', '\\"')
-    config.write_text(f'DUPLICATI__WEBSERVICE_PASSWORD="{password}"\nDUPLICATI_PORT={sys.argv[2]}\n', 0o600)
+    dup_channel = sys.argv[3]
+    config.write_text(
+        f'DUPLICATI__WEBSERVICE_PASSWORD="{password}"\n'
+        f'DUPLICATI_PORT={sys.argv[2]}\n'
+        f'AUTOUPDATER_Duplicati_SKIP_UPDATE=1\n'
+        f'AUTOUPDATER_Duplicati_CHANNEL={dup_channel}\n',
+        0o600,
+    )
 PYEOF
 if [[ -f /etc/default/duplicati ]]; then
     validate_config_paths /etc/default/duplicati

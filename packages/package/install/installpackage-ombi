@@ -34,6 +34,7 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 ADMIN_RETAINED=0
 for database in /etc/Ombi/*.db /var/lib/ombi/*.db; do
     [[ ! -s "$database" ]] || ADMIN_RETAINED=1
@@ -49,6 +50,74 @@ if ! id -u ombi >/dev/null 2>&1; then
 fi
 
 mkdir -p /opt/Ombi /etc/Ombi /var/lib/ombi
+validate_config_paths /etc/Ombi/OmbiSettings.db
+
+sync_ombi_updater_settings() {
+    local db_path="/etc/Ombi/OmbiSettings.db" branch_value="1"
+    [[ "$UPDATE_CHANNEL" != "nightly" ]] || branch_value="0"
+    if [[ -L "$db_path" ]]; then
+        print_error "Refusing symlinked Ombi settings database: $db_path"
+        return 1
+    fi
+    [[ -f "$db_path" && -s "$db_path" ]] || return 0
+    python3 -I - "$db_path" "$branch_value" <<'PYEOF'
+import json, sqlite3, sys
+
+db_path, branch_val = sys.argv[1], int(sys.argv[2])
+conn = sqlite3.connect(db_path, timeout=15)
+try:
+    cur = conn.cursor()
+    row = cur.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='GlobalSettings'"
+    ).fetchone()
+    if row is None:
+        raise SystemExit(0)
+
+    changed = False
+
+    def upsert_json(settings_name, updates):
+        global changed
+        existing = cur.execute(
+            "SELECT Id, Content FROM GlobalSettings WHERE SettingsName = ?",
+            (settings_name,),
+        ).fetchone()
+        if existing is not None:
+            row_id, raw = existing
+            data = json.loads(raw) if raw and raw.strip() else {}
+            if not isinstance(data, dict):
+                data = {}
+        else:
+            row_id = None
+            data = {}
+        updated = dict(data)
+        for key, value in updates.items():
+            for k in list(updated.keys()):
+                if k.lower() == key.lower() and k != key:
+                    updated.pop(k, None)
+            updated[key] = value
+        serialized = json.dumps(updated, separators=(",", ":"))
+        if existing is None:
+            cur.execute(
+                "INSERT INTO GlobalSettings (SettingsName, Content) VALUES (?, ?)",
+                (settings_name, serialized),
+            )
+            changed = True
+        elif updated != data:
+            cur.execute(
+                "UPDATE GlobalSettings SET Content = ? WHERE Id = ?",
+                (serialized, row_id),
+            )
+            changed = True
+
+    upsert_json("UpdateSettings", {"AutoUpdateEnabled": False, "TestMode": False})
+    upsert_json("OmbiSettings", {"Branch": branch_val})
+    if changed:
+        conn.commit()
+        print("changed")
+finally:
+    conn.close()
+PYEOF
+}
 
 ARCH=$(dpkg --print-architecture)
 case "$ARCH" in
@@ -59,17 +128,50 @@ case "$ARCH" in
 esac
 
 report_progress 35 "Resolving latest Ombi release for ${OMBI_ARCH}..."
-OMBI_VERSION="$(github_latest_tag "Ombi-app/Ombi" "4.43.5")"
+OMBI_RELEASE_JSON=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    OMBI_TAG_PATTERN='^v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        OMBI_VERSION="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$OMBI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            print_error "Invalid Ombi nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        OMBI_RELEASE_JSON="$(af_github_latest_release_json "Ombi-app/Ombi" "$OMBI_TAG_PATTERN")"
+        OMBI_VERSION="$(python3 -I -c '
+import json, re, sys
+want_asset, tag_re = sys.argv[1], re.compile(sys.argv[2])
+rel = json.load(sys.stdin)
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag):
+    sys.stderr.write(f"ERROR: Invalid Ombi release tag: {tag}\n")
+    raise SystemExit(1)
+asset = next((a for a in rel.get("assets") or [] if a.get("name") == want_asset), None)
+if not asset:
+    sys.stderr.write(f"ERROR: Ombi release {tag} is missing asset {want_asset}\n")
+    raise SystemExit(1)
+digest = str(asset.get("digest") or "").strip()
+if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+    sys.stderr.write(f"ERROR: Ombi release {tag} asset {want_asset} is missing a valid sha256 digest\n")
+    raise SystemExit(1)
+print(tag.lstrip("vV"))
+' "${OMBI_ARCH}.tar.gz" "$OMBI_TAG_PATTERN" <<< "$OMBI_RELEASE_JSON")"
+    fi
+else
+    OMBI_VERSION="$(github_latest_tag "Ombi-app/Ombi" "4.43.5")"
+fi
 OMBI_URL="https://github.com/Ombi-app/Ombi/releases/download/v${OMBI_VERSION}/${OMBI_ARCH}.tar.gz"
 
 report_progress 60 "Downloading and extracting Ombi ${OMBI_VERSION}..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_TAR=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/ombi-XXXXXX.tar.gz")
-af_logged download_file "$OMBI_URL" "$TMP_TAR"
+RELEASE_JSON="$OMBI_RELEASE_JSON" af_logged download_file "$OMBI_URL" "$TMP_TAR"
 stage_app_archive "$TMP_TAR" "/opt/Ombi" "Ombi" "/var/lib/ombi" "${PACKAGE_NAME}" "." "/etc/Ombi"
 rm -f "$TMP_TAR"
 chmod 0755 /opt/Ombi/Ombi
 queue_app_version /opt/Ombi/.af-version "${OMBI_VERSION#v}"
+sync_ombi_updater_settings >/dev/null
 
 chown -hRP ombi:ombi /opt/Ombi /etc/Ombi /var/lib/ombi
 
@@ -123,6 +225,12 @@ except urllib.error.HTTPError as error:
     if error.code not in (400, 403, 409) or not (retained or exists):
         raise
 PYEOF
+
+if [[ "$(sync_ombi_updater_settings)" == "changed" ]]; then
+    chown -hRP ombi:ombi /etc/Ombi
+    af_logged systemctl restart ombi
+    verify_systemd_service_active ombi
+fi
 
 finish_app_archive_update "${PACKAGE_NAME}" "$APP_PORT" "/api/v1/Status"
 

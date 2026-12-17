@@ -35,6 +35,7 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 validate_config_paths \
     /opt/AdGuardHome/AdGuardHome.yaml \
     /etc/systemd/resolved.conf \
@@ -314,15 +315,43 @@ case "$ARCH" in
 esac
 
 report_progress 35 "Resolving latest AdGuard Home release (${AGH_ARCH})..."
-AGH_VERSION="$(github_latest_tag "AdguardTeam/AdGuardHome" "0.107.56")"
+AGH_RELEASE_JSON=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    AGH_TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(-b\.[0-9]+)?$'
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        AGH_VERSION="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$AGH_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-b\.[0-9]+)?$ ]]; then
+            print_error "Invalid AdGuard Home nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        AGH_RELEASE_JSON="$(af_github_latest_release_json "AdguardTeam/AdGuardHome" "$AGH_TAG_PATTERN")"
+        AGH_VERSION="$(python3 -I -c '
+import json, re, sys
+want_asset, tag_re = sys.argv[1], re.compile(sys.argv[2])
+rel = json.load(sys.stdin)
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag):
+    sys.stderr.write(f"ERROR: Invalid AdGuard Home release tag: {tag}\n")
+    raise SystemExit(1)
+asset = next((a for a in rel.get("assets") or [] if a.get("name") == want_asset), None)
+if not asset:
+    sys.stderr.write(f"ERROR: AdGuard Home release {tag} is missing asset {want_asset}\n")
+    raise SystemExit(1)
+print(tag.lstrip("vV"))
+' "AdGuardHome_${AGH_ARCH}.tar.gz" "$AGH_TAG_PATTERN" <<< "$AGH_RELEASE_JSON")"
+    fi
+else
+    AGH_VERSION="$(github_latest_tag "AdguardTeam/AdGuardHome" "0.107.56")"
+fi
 AGH_URL="https://github.com/AdguardTeam/AdGuardHome/releases/download/v${AGH_VERSION}/AdGuardHome_${AGH_ARCH}.tar.gz"
 
 report_progress 60 "Downloading and extracting AdGuard Home ${AGH_VERSION}..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_TAR="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/agh-XXXXXX.tar.gz")"
 trap 'rm -f -- "$TMP_TAR"' EXIT
-if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
-    af_logged download_file "$AGH_URL" "$TMP_TAR"
+if [[ "$UPDATE_CHANNEL" == "nightly" || -n "${AF_TARGET_VERSION:-}" ]]; then
+    RELEASE_JSON="$AGH_RELEASE_JSON" af_logged download_file "$AGH_URL" "$TMP_TAR"
 else
     STATIC_URL="https://static.adguard.com/adguardhome/release/AdGuardHome_${AGH_ARCH}.tar.gz"
     af_logged download_file "$AGH_URL" "$TMP_TAR" || af_logged download_file "$STATIC_URL" "$TMP_TAR"
@@ -670,7 +699,7 @@ Wants=network-online.target
 [Service]
 StartLimitInterval=5
 StartLimitBurst=10
-ExecStart=/opt/AdGuardHome/AdGuardHome -c /opt/AdGuardHome/AdGuardHome.yaml -w /opt/AdGuardHome
+ExecStart=/opt/AdGuardHome/AdGuardHome --no-check-update -c /opt/AdGuardHome/AdGuardHome.yaml -w /opt/AdGuardHome
 WorkingDirectory=/opt/AdGuardHome
 User=adguardhome
 Group=adguardhome
