@@ -9,6 +9,10 @@ pub(in crate::workers) fn should_track_package(pkg: &Package) -> bool {
     }
     match pkg.update_source.as_str() {
         "apt" => !pkg.update_package.is_empty(),
+        "apt_remote" => !pkg.update_package.is_empty() && !pkg.update_repo_url.is_empty(),
+        "grafana" => true,
+        "npm" => !pkg.update_package.is_empty(),
+        "oci" | "gitea_nightly" | "kasmvnc_preview" => !pkg.update_repo_url.is_empty(),
         "github" | "github_release" | "git_tags" | "git" | "git_commit" | "git_head" => {
             !pkg.version_command.is_empty()
                 && (!pkg.update_repo.is_empty() || !pkg.update_repo_url.is_empty())
@@ -41,30 +45,49 @@ pub async fn probe_package_update(
     let lifecycle_snapshot = tokio::task::spawn_blocking(capture_package_lifecycle_snapshot)
         .await
         .ok();
-    let is_installed = package_is_installed(pkg);
-    let catalog_key = canonical_update_source_key(github_api_base, pkg);
-    let pkg_name_for_lookup = pkg.name.clone();
+    let (discovery_pkg, installed_pkg) =
+        if pkg.active_channel_spec.is_none() && !pkg.update_channels.is_empty() {
+            (
+                af_models::package_for_discovery(pkg),
+                af_models::package_for_installed_probe(pkg),
+            )
+        } else {
+            (pkg.clone(), pkg.clone())
+        };
+    let is_installed = package_is_installed(&discovery_pkg);
+    let catalog_key = canonical_update_source_key(github_api_base, &discovery_pkg);
+    let pkg_name_for_lookup = discovery_pkg.name.clone();
     let prev_record =
         tokio::task::spawn_blocking(move || get_package_update_map().remove(&pkg_name_for_lookup))
             .await
             .ok()
             .flatten();
     let native = if is_installed {
-        super::servarr::Servarr::discover(pkg).await
+        super::servarr::Servarr::discover(&discovery_pkg).await
     } else {
         Ok(None)
     };
-    let (catalog_source, _) = effective_update_source_and_apt_package(pkg);
+    let catalog_source = if discovery_pkg.active_channel_spec.is_some() {
+        let src = discovery_pkg.update_source.as_str();
+        if src == "github_release" || src == "github" {
+            "github"
+        } else {
+            src
+        }
+    } else {
+        effective_update_source_and_apt_package(&discovery_pkg).0
+    };
     let (installed_res, latest_res, expected_source_key, update_source) =
         if let Ok(Some(app)) = native {
             (
                 Ok(app.version().to_owned()),
-                app.latest(client, github_api_base, &pkg.update_repo).await,
+                app.latest(client, github_api_base, &discovery_pkg.update_repo)
+                    .await,
                 app.source_key(&catalog_key),
                 "servarr",
             )
         } else {
-            let installed = detect_installed_version(pkg).await;
+            let installed = detect_installed_version(&installed_pkg).await;
             // An offline instance may track a different branch from the catalog default.
             let native_prefix = format!("servarr:{catalog_key}|");
             let previous = prev_record
@@ -82,7 +105,7 @@ pub async fn probe_package_update(
             } else {
                 (
                     installed,
-                    detect_latest_version(client, github_api_base, pkg).await,
+                    detect_latest_version(client, github_api_base, &discovery_pkg).await,
                     catalog_key,
                     catalog_source,
                 )
@@ -122,21 +145,38 @@ pub async fn probe_package_update(
         })
         .unwrap_or(false);
 
-    let listenarr_arch_unsupported = pkg.name.eq_ignore_ascii_case("listenarr")
+    let listenarr_arch_unsupported = discovery_pkg.name.eq_ignore_ascii_case("listenarr")
         && af_runner::listenarr_release_asset_suffix_for_arch(env::consts::ARCH).is_err();
     if record.latest_version.is_empty()
         && latest_res.is_err()
         && !listenarr_arch_unsupported
         && update_source == "github"
-        && !pkg.update_repo.is_empty()
+        && !discovery_pkg.update_repo.is_empty()
     {
-        if let Some((cached_v, cached_u, cached_obs)) = get_cached_github_release_stale_for_channel(
+        let (tag_pat, asset_pat, scheme) = discovery_pkg
+            .active_channel_spec
+            .as_ref()
+            .map(|s| {
+                (
+                    s.tag_pattern.as_str(),
+                    s.asset_pattern.as_str(),
+                    s.version_scheme.as_str(),
+                )
+            })
+            .unwrap_or(("", "", ""));
+        if let Some((cached_v, cached_u, cached_obs)) = get_cached_github_release_stale_for_spec(
             github_api_base,
-            &pkg.update_repo,
-            &pkg.update_channel,
+            &discovery_pkg.update_repo,
+            &discovery_pkg.update_channel,
+            tag_pat,
+            asset_pat,
+            scheme,
         ) {
-            if tag_allowed_by_channel_for_source(&cached_v, &pkg.update_channel, &pkg.update_source)
-            {
+            if tag_allowed_by_channel_for_source(
+                &cached_v,
+                &discovery_pkg.update_channel,
+                &discovery_pkg.update_source,
+            ) {
                 record.latest_version = cached_v;
                 if record.release_url.is_empty() {
                     record.release_url = cached_u;
@@ -500,32 +540,61 @@ struct CandidateReceiptPath {
     resolved_path: PathBuf,
 }
 
+fn custom_package_receipt_dirs(package_name: &str) -> &'static [&'static str] {
+    match package_name.to_ascii_lowercase().as_str() {
+        "filebot" => &["/opt/filebot-node"],
+        "listenarr" => &["/opt/Listenarr"],
+        "paperless-ngx" => &["/opt/paperless"],
+        "calibreweb" => &["/opt/calibre-web"],
+        "tautulli" => &["/opt/Tautulli"],
+        "sabnzbd" => &["/opt/SABnzbd"],
+        "adguardhome" => &["/opt/AdGuardHome"],
+        "emby" => &["/opt/emby-server"],
+        "homeassistant" => &["/srv/homeassistant"],
+        "lidarr" => &["/opt/Lidarr"],
+        "nextcloud" => &["/var/www/nextcloud"],
+        "ombi" => &["/opt/Ombi"],
+        "prowlarr" => &["/opt/Prowlarr"],
+        "radarr" => &["/opt/Radarr"],
+        "sonarr" => &["/opt/Sonarr"],
+        "uptimekuma" => &["/opt/uptime-kuma"],
+        _ => &[],
+    }
+}
+
 fn candidate_af_version_receipt_paths(pkg: &Package) -> Vec<CandidateReceiptPath> {
     static AF_VER_PATH_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(/[A-Za-z0-9_./-]*/\.(?:af-version|af-components\.json))").unwrap()
     });
     let is_filebot = pkg.name.eq_ignore_ascii_case("filebot");
-    let opt_name = if is_filebot {
-        "filebot-node"
-    } else if pkg.name.eq_ignore_ascii_case("listenarr") {
-        "Listenarr"
-    } else {
-        pkg.name.as_str()
+    let mut logical_paths: Vec<String> = Vec::new();
+    let mut push_logical = |path: String| {
+        if !logical_paths.contains(&path) {
+            logical_paths.push(path);
+        }
     };
 
-    let mut logical_paths = vec![
-        format!("/opt/{}/.af-version", opt_name),
-        format!("/opt/{}/.af-components.json", opt_name),
-        format!("/var/lib/{}/.af-version", pkg.name),
-        format!("/var/lib/{}/.af-components.json", pkg.name),
-    ];
-    for token in &pkg.version_command {
+    for dir in custom_package_receipt_dirs(&pkg.name) {
+        push_logical(format!("{dir}/.af-version"));
+        push_logical(format!("{dir}/.af-components.json"));
+    }
+    if !is_filebot {
+        push_logical(format!("/opt/{}/.af-version", pkg.name));
+        push_logical(format!("/opt/{}/.af-components.json", pkg.name));
+    }
+    push_logical(format!("/var/lib/{}/.af-version", pkg.name));
+    push_logical(format!("/var/lib/{}/.af-components.json", pkg.name));
+    push_logical(format!("/etc/{}/.af-version", pkg.name));
+    push_logical(format!("/etc/{}/.af-components.json", pkg.name));
+
+    for token in pkg.version_command.iter().chain(
+        pkg.update_channels
+            .values()
+            .flat_map(|c| c.version_command.iter()),
+    ) {
         for cap in AF_VER_PATH_RE.captures_iter(token) {
             if let Some(m) = cap.get(1) {
-                let path = m.as_str().to_string();
-                if !logical_paths.contains(&path) {
-                    logical_paths.push(path);
-                }
+                push_logical(m.as_str().to_string());
             }
         }
     }
@@ -727,8 +796,17 @@ pub(in crate::workers) async fn probe_live_git_version(
             None
         }
     } else if pkg.update_source.eq_ignore_ascii_case("git") {
-        resolve_git_dir_for_probe(&format!("/opt/{}/source/.git", pkg.name))
-            .or_else(|| resolve_git_dir_for_probe(&format!("/opt/{}/.git", pkg.name)))
+        let mut git_candidates = Vec::new();
+        if pkg.name.eq_ignore_ascii_case("calibreweb") {
+            git_candidates.push("/opt/calibre-web/.git".to_string());
+        } else if pkg.name.eq_ignore_ascii_case("tautulli") {
+            git_candidates.push("/opt/Tautulli/.git".to_string());
+        }
+        git_candidates.push(format!("/opt/{}/source/.git", pkg.name));
+        git_candidates.push(format!("/opt/{}/.git", pkg.name));
+        git_candidates
+            .iter()
+            .find_map(|p| resolve_git_dir_for_probe(p))
             .map(|git_dir| {
                 af_runner::probe_metadata::resolve_git_head_commit_nofollow(&git_dir)
                     .map_err(|e| anyhow::anyhow!("{}", e))
@@ -1050,7 +1128,7 @@ pub fn is_valid_systemd_service_unit(resolved_unit_path: &Path, pkg: &Package) -
                     update_source.trim().to_ascii_lowercase().as_str(),
                     "pinned" | "retired" | "vendor" | "pypi"
                 );
-                if (update_source == "apt"
+                if (matches!(update_source, "apt" | "apt_remote" | "grafana")
                     || (!non_apt_package_field && !pkg.update_package.is_empty()))
                     && !apt_pkg.is_empty()
                 {
@@ -1141,19 +1219,56 @@ pub(in crate::workers) fn has_independent_runtime_evidence(pkg: &Package) -> boo
     }
 
     // 3. Install directory contains actual runtime files beyond .af-version and .af-components.json
+    if pkg.name.eq_ignore_ascii_case("nextcloud") {
+        let resolved_vp = resolve_fs_path("/var/www/nextcloud/version.php");
+        if fs::symlink_metadata(&resolved_vp)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
     let mut candidate_dirs = vec![
         format!("/opt/{}", pkg.name),
         format!("/opt/{}/bin", pkg.name),
+        format!("/opt/{}/.venv/bin", pkg.name),
         format!("/var/lib/{}", pkg.name),
         format!("/etc/{}", pkg.name),
     ];
-    if pkg.name.eq_ignore_ascii_case("listenarr") {
-        candidate_dirs.push("/opt/Listenarr".to_string());
+    for dir in custom_package_receipt_dirs(&pkg.name) {
+        candidate_dirs.push((*dir).to_string());
+        candidate_dirs.push(format!("{dir}/bin"));
+        candidate_dirs.push(format!("{dir}/.venv/bin"));
     }
     for dir in &candidate_dirs {
         let resolved = resolve_fs_path(dir);
         if dir_has_runtime_files(&resolved) {
             return true;
+        }
+    }
+
+    // 4. Verified dpkg-query installed status for APT-backed sources
+    let (update_source, apt_pkg) = if pkg.active_channel_spec.is_some() {
+        (pkg.update_source.as_str(), pkg.update_package.as_str())
+    } else {
+        effective_update_source_and_apt_package(pkg)
+    };
+    if matches!(update_source, "apt" | "apt_remote" | "grafana") && !apt_pkg.is_empty() {
+        let mut cmd = std::process::Command::new("dpkg-query");
+        if let Some(ref root) = resolve_configured_fs_root() {
+            let dpkg_dir = root.join("var/lib/dpkg");
+            if dpkg_dir.exists() {
+                cmd.arg(format!("--admindir={}", dpkg_dir.display()));
+            }
+        }
+        cmd.args(["-W", "-f=${Status}", apt_pkg]);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let status_str = String::from_utf8_lossy(&out.stdout);
+                if status_str.trim() == "install ok installed" {
+                    return true;
+                }
+            }
         }
     }
 
@@ -1173,6 +1288,13 @@ pub(in crate::workers) fn apt_receipt_matches_live_debian_revision(
 }
 
 pub async fn probe_installed_package_version_strict(pkg: &Package) -> anyhow::Result<String> {
+    let owned_probe_pkg = if pkg.active_channel_spec.is_none() && !pkg.update_channels.is_empty() {
+        Some(af_models::package_for_installed_probe(pkg))
+    } else {
+        None
+    };
+    let pkg = owned_probe_pkg.as_ref().unwrap_or(pkg);
+
     // These packages keep their binaries, Git checkout or receipts in private service trees.
     // Compare the live version and receipt together where both are readable.
     if matches!(
@@ -1220,36 +1342,115 @@ pub async fn probe_installed_package_version_strict(pkg: &Package) -> anyhow::Re
         }
     }
 
-    let (update_source, _) = effective_update_source_and_apt_package(pkg);
+    // When the installed channel's spec uses source `git` or scheme `commit`,
+    // prefer `.git` HEAD (checked above) or the `.af-version` receipt over
+    // app-reported static versions (e.g. dispatcharr `version.py`, pyload
+    // importlib metadata, jellyseerr `package.json`, calibreweb `constants.py`).
+    let prefer_commit_receipt = pkg.active_channel_spec.as_ref().is_some_and(|spec| {
+        spec.update_source.eq_ignore_ascii_case("git")
+            || spec.version_scheme.eq_ignore_ascii_case("commit")
+    });
+    if prefer_commit_receipt && !pkg.update_source.eq_ignore_ascii_case("gitea_nightly") {
+        if let Some(receipt_ver) = receipt_opt {
+            if !has_independent_runtime_evidence(pkg) {
+                anyhow::bail!(
+                    "No independent runtime evidence found alongside .af-version receipt"
+                );
+            }
+            return Ok(receipt_ver);
+        }
+    }
+
+    let (update_source, effective_apt_pkg) = if pkg.active_channel_spec.is_some() {
+        (pkg.update_source.as_str(), pkg.update_package.as_str())
+    } else {
+        effective_update_source_and_apt_package(pkg)
+    };
+    let is_apt_like = matches!(update_source, "apt" | "apt_remote" | "grafana");
     let has_live_command =
-        !cmd_only_reads_af_ver && (!pkg.version_command.is_empty() || update_source == "apt");
+        !cmd_only_reads_af_ver && (!pkg.version_command.is_empty() || is_apt_like);
     let live_res = if has_live_command {
-        Some(run_live_version_command(pkg, Duration::from_secs(10)).await)
+        let raw_live =
+            if matches!(update_source, "apt_remote" | "grafana") && !effective_apt_pkg.is_empty() {
+                let mut dpkg_pkg = pkg.clone();
+                dpkg_pkg.update_source = "apt".to_string();
+                dpkg_pkg.update_package = effective_apt_pkg.to_string();
+                dpkg_pkg.active_channel_spec = None;
+                match run_live_version_command(&dpkg_pkg, Duration::from_secs(10)).await {
+                    Ok(v) => Ok(v),
+                    Err(dpkg_err) if !pkg.version_command.is_empty() && !cmd_only_reads_af_ver => {
+                        run_live_version_command(pkg, Duration::from_secs(10))
+                            .await
+                            .map_err(|_| dpkg_err)
+                    }
+                    Err(dpkg_err) => Err(dpkg_err),
+                }
+            } else {
+                run_live_version_command(pkg, Duration::from_secs(10)).await
+            };
+        let normalized_live = raw_live.and_then(|v| {
+            if pkg.name.eq_ignore_ascii_case("kasmvnc") {
+                af_runner::probe_metadata::enrich_kasmvnc_portable_version(&v, &resolve_fs_path)
+                    .map_err(anyhow::Error::msg)
+            } else if pkg.name.eq_ignore_ascii_case("nextcloud") {
+                Ok(af_runner::probe_metadata::normalize_nextcloud_version_string(&v))
+            } else {
+                Ok(v)
+            }
+        });
+        Some(normalized_live)
     } else {
         None
     };
 
+    let apt_compat_source = if is_apt_like {
+        "apt"
+    } else {
+        pkg.update_source.as_str()
+    };
+
+    let is_installed_nightly = normalize_update_channel(&pkg.installed_channel) == "nightly"
+        || pkg.active_channel_spec.is_some()
+        || normalize_update_channel(&pkg.update_channel) == "nightly";
+
     match (live_res, receipt_opt) {
         (Some(Ok(live_ver)), Some(receipt_ver)) => {
-            if !af_release::lifecycle::versions_match_target(&receipt_ver, &live_ver)
-                && !af_release::lifecycle::package_version_matches_target(
-                    &pkg.name,
-                    &live_ver,
-                    &receipt_ver,
-                )
-                && !apt_receipt_matches_live_debian_revision(
-                    &pkg.update_source,
-                    &receipt_ver,
-                    &live_ver,
-                )
-            {
+            let direct_match =
+                af_release::lifecycle::versions_match_target(&receipt_ver, &live_ver)
+                    || af_release::lifecycle::package_version_matches_target(
+                        &pkg.name,
+                        &live_ver,
+                        &receipt_ver,
+                    );
+            let apt_legacy_match = apt_receipt_matches_live_debian_revision(
+                apt_compat_source,
+                &receipt_ver,
+                &live_ver,
+            );
+            if !direct_match && !apt_legacy_match {
                 anyhow::bail!(
                     "Stale or mismatched .af-version receipt ({receipt_ver}) vs live runtime ({live_ver})"
                 );
             }
+            if is_installed_nightly && direct_match && receipt_ver != live_ver {
+                return Ok(receipt_ver);
+            }
             Ok(live_ver)
         }
         (Some(Ok(live_ver)), None) => Ok(live_ver),
+        (Some(Err(e)), Some(receipt_ver))
+            if pkg.name.eq_ignore_ascii_case("gitea")
+                && prefer_commit_receipt
+                && is_git_commit_sha(&receipt_ver)
+                && has_independent_runtime_evidence(pkg) =>
+        {
+            tracing::debug!(
+                package = %pkg.name,
+                error = %e,
+                "gitea commit-channel live command unavailable; falling back to verified receipt"
+            );
+            Ok(receipt_ver)
+        }
         (Some(Err(e)), _) => Err(e),
         (None, Some(receipt_ver)) => {
             if !has_independent_runtime_evidence(pkg) {
@@ -1684,5 +1885,208 @@ mod installed_probe_tests {
             1,
             "unavailable runner fallback should emit a single WARN"
         );
+    }
+
+    #[test]
+    fn candidate_receipt_paths_cover_all_34_nightly_apps() {
+        let expected: &[(&str, &str)] = &[
+            ("adguardhome", "/opt/AdGuardHome/.af-version"),
+            ("bazarr", "/opt/bazarr/.af-version"),
+            ("calibreweb", "/opt/calibre-web/.af-version"),
+            ("dispatcharr", "/opt/dispatcharr/.af-version"),
+            ("duplicati", "/var/lib/duplicati/.af-version"),
+            ("emby", "/opt/emby-server/.af-version"),
+            ("flood", "/var/lib/flood/.af-version"),
+            ("gitea", "/var/lib/gitea/.af-version"),
+            ("grafana", "/var/lib/grafana/.af-version"),
+            ("homeassistant", "/srv/homeassistant/.af-version"),
+            ("jellyfin", "/var/lib/jellyfin/.af-version"),
+            ("jellyseerr", "/opt/jellyseerr/.af-version"),
+            ("kasmvnc", "/var/lib/kasmvnc/.af-version"),
+            ("lidarr", "/opt/Lidarr/.af-version"),
+            ("maintainerr", "/opt/maintainerr/.af-version"),
+            ("mchub", "/opt/mchub/.af-version"),
+            ("netdata", "/etc/netdata/.af-version"),
+            ("nextcloud", "/var/www/nextcloud/.af-version"),
+            ("notifiarr", "/etc/notifiarr/.af-version"),
+            ("nzbget", "/opt/nzbget/.af-version"),
+            ("ombi", "/opt/Ombi/.af-version"),
+            ("paperless-ngx", "/opt/paperless/.af-version"),
+            ("prometheus", "/etc/prometheus/.af-version"),
+            ("prowlarr", "/opt/Prowlarr/.af-version"),
+            ("pyload", "/opt/pyload/.af-version"),
+            ("qui", "/var/lib/qui/.af-version"),
+            ("radarr", "/opt/Radarr/.af-version"),
+            ("sabnzbd", "/opt/SABnzbd/.af-version"),
+            ("sonarr", "/opt/Sonarr/.af-version"),
+            ("tailscale", "/var/lib/tailscale/.af-version"),
+            ("tautulli", "/opt/Tautulli/.af-version"),
+            ("thelounge", "/var/lib/thelounge/.af-version"),
+            ("uptimekuma", "/opt/uptime-kuma/.af-version"),
+            ("vaultwarden", "/opt/vaultwarden/.af-version"),
+        ];
+        assert_eq!(expected.len(), 34);
+        for (app, expected_receipt) in expected {
+            let pkg = Package {
+                name: (*app).to_string(),
+                ..Default::default()
+            };
+            let candidates = candidate_af_version_receipt_paths(&pkg);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|c| c.logical_path == *expected_receipt),
+                "candidate_af_version_receipt_paths({app}) missing {expected_receipt}; got {:?}",
+                candidates
+                    .iter()
+                    .map(|c| c.logical_path.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_live_git_version_checks_calibreweb_and_tautulli_custom_paths() {
+        if !isolated(
+            "workers::package_updates::installed::installed_probe_tests::probe_live_git_version_checks_calibreweb_and_tautulli_custom_paths",
+        ) {
+            return;
+        }
+        let fixture = Fixture::new();
+        let sha_cw = "1111111111111111111111111111111111111111";
+        let sha_tt = "2222222222222222222222222222222222222222";
+
+        fs::create_dir_all(fixture.root.join("opt/calibre-web/.git/refs/heads")).unwrap();
+        fs::write(
+            fixture.root.join("opt/calibre-web/.git/HEAD"),
+            "ref: refs/heads/master\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.root.join("opt/calibre-web/.git/refs/heads/master"),
+            format!("{sha_cw}\n"),
+        )
+        .unwrap();
+
+        fs::create_dir_all(fixture.root.join("opt/Tautulli/.git/refs/heads")).unwrap();
+        fs::write(
+            fixture.root.join("opt/Tautulli/.git/HEAD"),
+            "ref: refs/heads/nightly\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.root.join("opt/Tautulli/.git/refs/heads/nightly"),
+            format!("{sha_tt}\n"),
+        )
+        .unwrap();
+
+        let cw_pkg = Package {
+            name: "calibreweb".into(),
+            update_source: "git".into(),
+            ..Default::default()
+        };
+        let tt_pkg = Package {
+            name: "tautulli".into(),
+            update_source: "git".into(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            probe_live_git_version(&cw_pkg, Duration::from_secs(5))
+                .await
+                .unwrap()
+                .unwrap(),
+            sha_cw
+        );
+        assert_eq!(
+            probe_live_git_version(&tt_pkg, Duration::from_secs(5))
+                .await
+                .unwrap()
+                .unwrap(),
+            sha_tt
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_installed_probe_prefers_nightly_receipt_for_gitea_and_notifiarr() {
+        if !isolated(
+            "workers::package_updates::installed::installed_probe_tests::strict_installed_probe_prefers_nightly_receipt_for_gitea_and_notifiarr",
+        ) {
+            return;
+        }
+        let fixture = Fixture::new();
+
+        // 1. Notifiarr nightly: binary prints 0.10.2-3770, receipt has 0.10.2~3770 -> returns 0.10.2~3770
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let notif_bin = fixture.root.join("usr/local/bin/notifiarr");
+            fs::create_dir_all(notif_bin.parent().unwrap()).unwrap();
+            fs::write(&notif_bin, "#!/bin/sh\necho 'notifiarr 0.10.2-3770'\n").unwrap();
+            fs::set_permissions(&notif_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::create_dir_all(fixture.root.join("etc/notifiarr")).unwrap();
+            fs::write(
+                fixture.root.join("etc/notifiarr/.af-version"),
+                "0.10.2~3770\n",
+            )
+            .unwrap();
+
+            let notifiarr_pkg = Package {
+                name: "notifiarr".into(),
+                update_source: "apt_remote".into(),
+                update_package: "notifiarr".into(),
+                update_channel: "nightly".into(),
+                installed_channel: "nightly".into(),
+                version_command: vec!["/usr/local/bin/notifiarr".into(), "-v".into()],
+                active_channel_spec: Some(af_models::PackageChannelSpec {
+                    label: "Nightly".into(),
+                    update_source: "apt_remote".into(),
+                    version_scheme: "debian".into(),
+                    comparable_with_stable: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let probed = probe_installed_package_version_strict(&notifiarr_pkg)
+                .await
+                .expect("notifiarr nightly probe should succeed");
+            assert_eq!(probed, "0.10.2~3770");
+
+            // 2. Gitea nightly: binary prints 29.0.0+dev-644-g16dd9ee2a2, receipt has 40-hex SHA
+            let gitea_sha = "16dd9ee2a243503cec801788c0b041fddb0161d2";
+            let gitea_bin = fixture.root.join("usr/local/bin/gitea");
+            fs::write(
+                &gitea_bin,
+                "#!/bin/sh\necho 'Gitea version 29.0.0+dev-644-g16dd9ee2a2'\n",
+            )
+            .unwrap();
+            fs::set_permissions(&gitea_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::create_dir_all(fixture.root.join("var/lib/gitea")).unwrap();
+            fs::write(
+                fixture.root.join("var/lib/gitea/.af-version"),
+                format!("{gitea_sha}\n"),
+            )
+            .unwrap();
+
+            let gitea_pkg = Package {
+                name: "gitea".into(),
+                update_source: "gitea_nightly".into(),
+                update_channel: "nightly".into(),
+                installed_channel: "nightly".into(),
+                version_command: vec!["/usr/local/bin/gitea".into(), "--version".into()],
+                active_channel_spec: Some(af_models::PackageChannelSpec {
+                    label: "Nightly".into(),
+                    update_source: "gitea_nightly".into(),
+                    version_scheme: "commit".into(),
+                    comparable_with_stable: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let gitea_probed = probe_installed_package_version_strict(&gitea_pkg)
+                .await
+                .expect("gitea nightly probe should succeed");
+            assert_eq!(gitea_probed, gitea_sha);
+        }
     }
 }
