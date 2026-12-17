@@ -38,6 +38,7 @@ exec 9>/run/lock/aetherflow-paperless.lock
 flock -n 9 || { log_error "Another Paperless-ngx installation is running."; exit 1; }
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 validate_config_paths /etc/paperless.conf /var/lib/paperless/data/db.sqlite3 /var/lib/paperless/data/db.sqlite3-wal /var/lib/paperless/data/db.sqlite3-shm
 
 BUILD_DIR=""
@@ -143,14 +144,47 @@ mkdir -p /var/lib/paperless/data \
          /opt /var/backups
 
 report_progress 35 "Resolving latest Paperless-ngx release tarball..."
-PNGX_VER="$(github_latest_tag "paperless-ngx/paperless-ngx" "2.14.7")"
+PNGX_RELEASE_JSON=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    PNGX_TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.rc[0-9]+)?$'
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        PNGX_VER="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$PNGX_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.rc[0-9]+)?$ ]]; then
+            print_error "Invalid Paperless-ngx nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        PNGX_RELEASE_JSON="$(af_github_latest_release_json "paperless-ngx/paperless-ngx" "$PNGX_TAG_PATTERN")"
+        PNGX_VER="$(python3 -I -c '
+import json, re, sys
+tag_re = re.compile(sys.argv[1])
+rel = json.load(sys.stdin)
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag):
+    sys.stderr.write(f"ERROR: Invalid Paperless-ngx release tag: {tag}\n")
+    raise SystemExit(1)
+want_asset = f"paperless-ngx-{tag}.tar.xz"
+asset = next((a for a in rel.get("assets") or [] if a.get("name") == want_asset), None)
+if not asset:
+    sys.stderr.write(f"ERROR: Paperless-ngx release {tag} is missing asset {want_asset}\n")
+    raise SystemExit(1)
+digest = str(asset.get("digest") or "").strip()
+if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+    sys.stderr.write(f"ERROR: Paperless-ngx release {tag} asset {want_asset} is missing a valid sha256 digest\n")
+    raise SystemExit(1)
+print(tag.lstrip("vV"))
+' "$PNGX_TAG_PATTERN" <<< "$PNGX_RELEASE_JSON")"
+    fi
+else
+    PNGX_VER="$(github_latest_tag "paperless-ngx/paperless-ngx" "2.14.7")"
+fi
 PNGX_URL="https://github.com/paperless-ngx/paperless-ngx/releases/download/v${PNGX_VER}/paperless-ngx-v${PNGX_VER}.tar.xz"
 
 report_progress 55 "Downloading and extracting Paperless-ngx ${PNGX_VER} in staging directory..."
 BUILD_DIR="$(mktemp -d /opt/.paperless-build.XXXXXX)"
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_XZ=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/paperless-XXXXXX.tar.xz")
-if ! af_logged download_file "$PNGX_URL" "$TMP_XZ"; then
+if ! RELEASE_JSON="$PNGX_RELEASE_JSON" af_logged download_file "$PNGX_URL" "$TMP_XZ"; then
     rm -f "$TMP_XZ"
     log_error "Failed to download or verify SHA-256 for Paperless-ngx ${PNGX_VER}"
     exit 1

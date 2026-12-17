@@ -79,6 +79,7 @@ class McHubInstallerTests(unittest.TestCase):
         self.assertEqual(env["MCHUB_TRUST_PROXY"], "true")
         self.assertEqual(env["MCHUB_TRUSTED_PROXIES"], "127.0.0.0/8,::1/128")
         self.assertEqual(env["MCHUB_DEMO_MODE"], "false")
+        self.assertEqual(env["MCHUB_UPDATE_MODE"], "managed")
         for absent in ("JELLYFIN_URL", "JELLYFIN_PUBLIC_URL", "JELLYSEERR_URL", "MCHUB_SESSION_SECRET"):
             self.assertNotIn(absent, env)
 

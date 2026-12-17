@@ -34,6 +34,7 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 validate_config_paths /var/lib/nzbget/nzbget.conf
 if [[ -f /var/lib/nzbget/nzbget.conf ]]; then
     set_config_file_mode 0600 /var/lib/nzbget/nzbget.conf
@@ -52,13 +53,152 @@ fi
 mkdir -p /opt/nzbget /var/lib/nzbget
 
 report_progress 35 "Resolving latest NZBGet release..."
-NZBGET_VERSION="$(github_latest_tag "nzbgetcom/nzbget" "24.3")"
-NZBGET_URL="https://github.com/nzbgetcom/nzbget/releases/download/v${NZBGET_VERSION}/nzbget-${NZBGET_VERSION}-bin-linux.run"
+NZBGET_RELEASE_JSON=""
+NZBGET_SHA256=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    NZBGET_TAG_PATTERN='^(v[0-9]+\.[0-9]+(\.[0-9]+)?|testing)$'
+    NZBGET_ASSET_PATTERN='^nzbget-(?P<version>[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-testing-[0-9]{8})?)-bin-linux\.run$'
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        NZBGET_VERSION="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$NZBGET_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-testing-[0-9]{8})?$ ]]; then
+            print_error "Invalid NZBGet nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        if [[ "$NZBGET_VERSION" == *-testing-* ]]; then
+            NZBGET_TAG="testing"
+        else
+            NZBGET_TAG="v${NZBGET_VERSION}"
+        fi
+        NZBGET_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+            "https://api.github.com/repos/nzbgetcom/nzbget/releases/tags/${NZBGET_TAG}")"
+        IFS=$'\t' read -r NZBGET_URL NZBGET_SHA256 < <(python3 -I -c '
+import json, re, sys
+tag, ver = sys.argv[1], sys.argv[2]
+rel = json.load(sys.stdin)
+if not isinstance(rel, dict) or rel.get("draft"):
+    sys.stderr.write(f"ERROR: Invalid or draft NZBGet release for tag {tag}\n")
+    raise SystemExit(1)
+want_name = f"nzbget-{ver}-bin-linux.run"
+want_url = f"https://github.com/nzbgetcom/nzbget/releases/download/{tag}/{want_name}"
+asset = next((a for a in rel.get("assets") or [] if a.get("name") == want_name), None)
+if not asset:
+    sys.stderr.write(f"ERROR: NZBGet release {tag} is missing asset {want_name}\n")
+    raise SystemExit(1)
+url = str(asset.get("browser_download_url") or "").strip()
+if url != want_url:
+    sys.stderr.write(f"ERROR: Unexpected NZBGet asset URL for {want_name}: {url}\n")
+    raise SystemExit(1)
+digest = str(asset.get("digest") or "").strip()
+if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+    sys.stderr.write(f"ERROR: NZBGet asset {want_name} is missing a valid sha256 digest\n")
+    raise SystemExit(1)
+sha = digest.removeprefix("sha256:")
+print(f"{url}\t{sha}")
+' "$NZBGET_TAG" "$NZBGET_VERSION" <<< "$NZBGET_RELEASE_JSON")
+        if [[ -z "${NZBGET_URL:-}" || ! "${NZBGET_SHA256:-}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            print_error "Failed to resolve verified NZBGet nightly asset for version ${NZBGET_VERSION}"
+            exit 1
+        fi
+    else
+        NZBGET_PICKED="$(
+            set -euo pipefail
+            NZBGET_RELEASES_TMP="$(mktemp -d "${TMPDIR:-/tmp}/af-nzbget-releases.XXXXXX")"
+            trap 'rm -rf -- "$NZBGET_RELEASES_TMP"' EXIT
+            NZBGET_PAGE_FILES=()
+            _nzb_page=1
+            while (( _nzb_page <= 3 )); do
+                _nzb_page_file="${NZBGET_RELEASES_TMP}/page-${_nzb_page}.json"
+                if ! af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+                    "https://api.github.com/repos/nzbgetcom/nzbget/releases?per_page=100&page=${_nzb_page}" > "$_nzb_page_file"; then
+                    print_error "Failed to query NZBGet GitHub releases page ${_nzb_page}"
+                    exit 1
+                fi
+                _nzb_count="$(python3 -I - "$_nzb_page_file" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, list):
+    raise SystemExit(1)
+print(len(data))
+PYEOF
+)" || { print_error "Invalid NZBGet GitHub releases JSON"; exit 1; }
+                (( _nzb_count > 0 )) || break
+                NZBGET_PAGE_FILES+=("$_nzb_page_file")
+                (( _nzb_count == 100 )) || break
+                _nzb_page=$((_nzb_page + 1))
+            done
+            if (( ${#NZBGET_PAGE_FILES[@]} == 0 )); then
+                print_error "No NZBGet GitHub releases found"
+                exit 1
+            fi
+            {
+                af_version_order_python
+                cat <<'PYEOF'
+import json, re, sys
+
+tag_re = re.compile(sys.argv[1])
+asset_re = re.compile(sys.argv[2])
+digest_re = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+best = None
+for idx_file, path in enumerate(sys.argv[3:]):
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    for idx, rel in enumerate(data):
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        tag = str(rel.get("tag_name") or "").strip()
+        if not tag_re.fullmatch(tag):
+            continue
+        ts = str(rel.get("published_at") or rel.get("created_at") or "")
+        for asset in rel.get("assets") or []:
+            name = str(asset.get("name") or "").strip()
+            m = asset_re.fullmatch(name)
+            if not m:
+                continue
+            ver = m.group("version")
+            url = str(asset.get("browser_download_url") or "").strip()
+            want_url = f"https://github.com/nzbgetcom/nzbget/releases/download/{tag}/{name}"
+            if url != want_url:
+                continue
+            key = af_parse_version_key(ver, "semver")
+            if key is None:
+                continue
+            digest = str(asset.get("digest") or "").strip()
+            cand = (key, ts, -(idx_file * 1000 + idx), ver, url, digest, rel)
+            if best is None or cand[:3] > best[:3]:
+                best = cand
+if best is None:
+    sys.stderr.write("ERROR: No matching NZBGet nightly Linux installer asset found\n")
+    raise SystemExit(1)
+if not digest_re.fullmatch(best[5]):
+    sys.stderr.write(f"ERROR: NZBGet nightly asset for {best[3]} is missing a valid sha256 digest\n")
+    raise SystemExit(1)
+print(best[3])
+print(best[4])
+print(best[5].removeprefix("sha256:"))
+print(json.dumps(best[6], separators=(",", ":")))
+PYEOF
+            } | python3 -I - "$NZBGET_TAG_PATTERN" "$NZBGET_ASSET_PATTERN" "${NZBGET_PAGE_FILES[@]}"
+        )"
+        mapfile -t _nzb_lines <<< "$NZBGET_PICKED"
+        NZBGET_VERSION="${_nzb_lines[0]:-}"
+        NZBGET_URL="${_nzb_lines[1]:-}"
+        NZBGET_SHA256="${_nzb_lines[2]:-}"
+        NZBGET_RELEASE_JSON="${_nzb_lines[3]:-}"
+        if [[ -z "$NZBGET_VERSION" || -z "$NZBGET_URL" || ! "$NZBGET_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            print_error "Failed to resolve verified NZBGet nightly release asset"
+            exit 1
+        fi
+    fi
+else
+    NZBGET_VERSION="$(github_latest_tag "nzbgetcom/nzbget" "24.3")"
+    NZBGET_URL="https://github.com/nzbgetcom/nzbget/releases/download/v${NZBGET_VERSION}/nzbget-${NZBGET_VERSION}-bin-linux.run"
+fi
 
 report_progress 60 "Downloading and installing NZBGet ${NZBGET_VERSION}..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_RUN=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/nzbget-XXXXXX.run")
-af_logged download_file "$NZBGET_URL" "$TMP_RUN"
+RELEASE_JSON="$NZBGET_RELEASE_JSON" af_logged download_file "$NZBGET_URL" "$TMP_RUN" "$PACKAGE_NAME" "$NZBGET_SHA256"
 BUILD_DIR="$(mktemp -d /opt/.nzbget-build.XXXXXX)"
 trap '[[ -z "${BUILD_DIR:-}" ]] || rm -rf -- "$BUILD_DIR"; rm -f -- "$TMP_RUN"' EXIT
 af_logged sh "$TMP_RUN" --destdir "$BUILD_DIR"
@@ -85,6 +225,7 @@ if [[ "$NZBGET_EXISTING_CONFIG" != true || ( -n "${AF_CONFIG_PASS:-}" && "${AF_K
 fi
 set_config_file_mode 0600 /var/lib/nzbget/nzbget.conf
 set_config_value /var/lib/nzbget/nzbget.conf ini ControlPort "$APP_PORT"
+set_config_value /var/lib/nzbget/nzbget.conf ini UpdateCheck none
 
 chown -hRP nzbget:nzbget /opt/nzbget /var/lib/nzbget
 
