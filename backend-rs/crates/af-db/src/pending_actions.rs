@@ -67,6 +67,7 @@ fn map_pending_action_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingActi
 }
 
 pub const MAX_PENDING_ACTIONS: i64 = 50;
+pub const FLOWAI_MAX_PENDING_ACTIONS: i64 = 10;
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +107,7 @@ pub fn queue_action(
     action: &str,
     reason: &str,
 ) -> QueueActionOutcome {
-    queue_action_inner(classification, source, action, reason, false)
+    queue_action_with_source_cap(classification, source, action, reason, false, None)
 }
 
 pub fn queue_action_if_not_pending(
@@ -115,15 +116,16 @@ pub fn queue_action_if_not_pending(
     action: &str,
     reason: &str,
 ) -> QueueActionOutcome {
-    queue_action_inner(classification, source, action, reason, true)
+    queue_action_with_source_cap(classification, source, action, reason, true, None)
 }
 
-fn queue_action_inner(
+pub fn queue_action_with_source_cap(
     classification: &str,
     source: &str,
     action: &str,
     reason: &str,
     deduplicate_pending: bool,
+    source_cap: Option<i64>,
 ) -> QueueActionOutcome {
     if classification == "safe" {
         return QueueActionOutcome::SkippedSafe;
@@ -139,6 +141,7 @@ fn queue_action_inner(
         action,
         reason,
         deduplicate_pending,
+        source_cap,
     )
 }
 
@@ -149,13 +152,15 @@ pub(crate) fn queue_action_with_connection(
     action: &str,
     reason: &str,
     deduplicate_pending: bool,
+    source_cap: Option<i64>,
 ) -> QueueActionOutcome {
     if classification == "safe" {
         return QueueActionOutcome::SkippedSafe;
     }
-    // Invariant: pending count, optional dedup check, and insert share one IMMEDIATE
-    // transaction so competing writers cannot bypass MAX_PENDING_ACTIONS, and Queued
-    // is returned only after commit confirms a positive row ID.
+    // Invariant: optional dedup check, optional per-source cap, global pending count,
+    // and insert share one IMMEDIATE transaction so competing writers cannot bypass
+    // per-source caps or MAX_PENDING_ACTIONS, and Queued is returned only after commit
+    // confirms a positive row ID.
     let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(err) => return QueueActionOutcome::DbError(err.to_string()),
@@ -171,6 +176,22 @@ pub(crate) fn queue_action_with_connection(
         };
         if already_pending {
             return QueueActionOutcome::AlreadyPending;
+        }
+    }
+    if let Some(cap) = source_cap {
+        let source_count = match tx.query_row(
+            "SELECT COUNT(*) FROM pending_actions WHERE COALESCE(status, 'pending') = 'pending' AND source = ?1",
+            params![source],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(count) => count,
+            Err(err) => return QueueActionOutcome::DbError(err.to_string()),
+        };
+        if source_count >= cap {
+            return QueueActionOutcome::CapacityReached {
+                pending_count: source_count,
+                limit: cap,
+            };
         }
     }
     let pending_count = match count_pending_actions_with_connection(&tx) {

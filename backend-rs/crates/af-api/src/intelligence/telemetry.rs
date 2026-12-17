@@ -40,6 +40,112 @@ pub fn get_system_metrics_context() -> String {
     sb
 }
 
+pub(crate) const INSTALLED_SERVICES_GROUNDING_MAX_BYTES: usize = 4096;
+
+fn sanitize_grounding_token(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        fallback.to_string()
+    } else {
+        collapsed
+    }
+}
+
+/// Formats a compact, bounded installed-services snapshot containing only
+/// canonical IDs, status, and control scope (no logs, IPs, URLs, or secrets).
+pub(crate) fn format_installed_services_grounding_context(
+    inventory: &HashMap<String, af_services::ServiceStatusItem>,
+) -> Option<String> {
+    if inventory.is_empty() {
+        return None;
+    }
+
+    let mut entries: Vec<(String, String, String)> = inventory
+        .iter()
+        .filter_map(|(label, item)| {
+            let raw_id = if item.id.trim().is_empty() {
+                label.as_str()
+            } else {
+                item.id.as_str()
+            };
+            let canonical_id =
+                sanitize_grounding_token(&af_services::resolve_canonical_service_id(raw_id), "");
+            if canonical_id.is_empty() {
+                return None;
+            }
+            if canonical_id == "aetherflow-frontend" {
+                return None;
+            }
+            let status = sanitize_grounding_token(&item.status, "unknown");
+            let scope_fallback = if item.managed_by.eq_ignore_ascii_case("embedded") {
+                "embedded"
+            } else {
+                af_services::resolve_service_control_scope(&canonical_id)
+            };
+            let control_scope = sanitize_grounding_token(&item.control_scope, scope_fallback);
+            Some((canonical_id, status, control_scope))
+        })
+        .collect();
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    entries.sort_by(|a, b| {
+        let a_core = af_services::CORE_SERVICE_IDS.contains(&a.0.as_str());
+        let b_core = af_services::CORE_SERVICE_IDS.contains(&b.0.as_str());
+        (!a_core, &a.0).cmp(&(!b_core, &b.0))
+    });
+    entries.dedup_by(|a, b| a.0 == b.0);
+
+    const HEADER: &str = "=== INSTALLED MANAGED SERVICES ===\n";
+    const FOOTER: &str = "=== END INSTALLED MANAGED SERVICES ===";
+    let mut out = String::from(HEADER);
+    let total = entries.len();
+
+    for (idx, (id, status, scope)) in entries.iter().enumerate() {
+        let line = format!("{id}: status={status}, control={scope}\n");
+        let remaining_after = total.saturating_sub(idx + 1);
+        let truncation_reserve = if remaining_after > 0 {
+            format!("... ({remaining_after} more services omitted)\n").len()
+        } else {
+            0
+        };
+        if out.len() + line.len() + truncation_reserve + FOOTER.len()
+            > INSTALLED_SERVICES_GROUNDING_MAX_BYTES
+        {
+            let omitted = total - idx;
+            let notice = format!("... ({omitted} more services omitted)\n");
+            if out.len() + notice.len() + FOOTER.len() <= INSTALLED_SERVICES_GROUNDING_MAX_BYTES {
+                out.push_str(&notice);
+            }
+            break;
+        }
+        out.push_str(&line);
+    }
+
+    out.push_str(FOOTER);
+    Some(out)
+}
+
+/// Reads the live service inventory with a short timeout and formats a compact,
+/// admin-only grounding snapshot for support prompts.
+pub(crate) async fn get_installed_services_grounding_context() -> Option<String> {
+    let inventory = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        crate::routes::read_service_inventory(),
+    )
+    .await
+    .ok()??;
+    tokio::task::spawn_blocking(move || format_installed_services_grounding_context(&inventory))
+        .await
+        .ok()?
+}
+
 fn compute_linear_slope(values: &[f64]) -> f64 {
     let n = values.len();
     if n < 2 {

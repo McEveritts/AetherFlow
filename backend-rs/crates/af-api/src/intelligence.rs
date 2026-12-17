@@ -5,6 +5,7 @@ mod cli_agents;
 mod flowai;
 mod mediaflow;
 mod metadata;
+mod proposals;
 mod scan_cursor;
 mod telemetry;
 
