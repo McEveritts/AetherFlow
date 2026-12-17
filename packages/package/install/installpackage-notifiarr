@@ -283,12 +283,12 @@ PYEOF
         exit 1
     fi
 
-    dpkg-deb --fsys-tarfile "${TMP_ARCHIVE}" | python3 -I - "${TMP_DIR}/notifiarr" <<'PYEOF'
-import io, shutil, sys, tarfile
+    dpkg-deb --fsys-tarfile "${TMP_ARCHIVE}" > "${TMP_APT_DIR}/fsys.tar"
+    python3 -I - "${TMP_APT_DIR}/fsys.tar" "${TMP_DIR}/notifiarr" <<'PYEOF'
+import shutil, sys, tarfile
 
-dest = sys.argv[1]
-data = sys.stdin.buffer.read()
-with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
+tar_path, dest = sys.argv[1], sys.argv[2]
+with tarfile.open(tar_path, mode="r:*") as tf:
     member = next((m for m in tf.getmembers() if m.name in ("./usr/bin/notifiarr", "usr/bin/notifiarr")), None)
     if member is None or not member.isfile():
         raise SystemExit("Notifiarr nightly .deb does not contain a regular usr/bin/notifiarr binary")
@@ -298,8 +298,10 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
     with open(dest, "wb") as out:
         shutil.copyfileobj(src, out)
 PYEOF
-    rm -f -- "${TMP_ARCHIVE}"
+    rm -f -- "${TMP_ARCHIVE}" "${TMP_APT_DIR}/fsys.tar"
     TMP_ARCHIVE=""
+    rm -rf -- "${TMP_APT_DIR}"
+    TMP_APT_DIR=""
     EXTRACTED_BIN="${TMP_DIR}/notifiarr"
     LATEST_TAG="${ACTUAL_DEB_VER}"
     if [[ -n "${EXTRACTED_BIN}" && -f "${EXTRACTED_BIN}" && ! -L "${EXTRACTED_BIN}" && -s "${EXTRACTED_BIN}" ]]; then

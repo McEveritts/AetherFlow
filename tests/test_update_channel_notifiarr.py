@@ -258,7 +258,50 @@ if os.path.exists("/usr/bin/dpkg"):
 sys.exit(0)
 """,
         )
-        write_shim("systemctl", "#!/bin/bash\nexit 0\n")
+        write_shim(
+            "systemctl",
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+svc_path = Path("{root}/svc-state.json")
+svc = json.loads(svc_path.read_text()) if svc_path.exists() else {{}}
+args = sys.argv[1:]
+cmd = args[0] if args else ""
+units = [a.removesuffix(".service") for a in args[1:] if not a.startswith("-") and a != "--"]
+if cmd == "is-active":
+    active = bool(units) and all(svc.get(u, False) for u in units)
+    if "--quiet" not in args:
+        print("active" if active else "inactive")
+    sys.exit(0 if active else 3)
+if cmd == "show":
+    active = bool(units) and all(svc.get(u, False) for u in units)
+    joined = " ".join(args)
+    if "LoadState" in joined and "ActiveState" in joined:
+        print("LoadState=loaded")
+        print("ActiveState=" + ("active" if active else "inactive"))
+        print("MainPID=" + ("1" if active else "0"))
+    elif "LoadState" in joined:
+        print("loaded")
+    elif "SubState" in joined:
+        print("running" if active else "dead")
+    elif "MainPID" in joined:
+        print("1" if active else "0")
+    else:
+        print("active" if active else "inactive")
+    sys.exit(0)
+if cmd == "stop":
+    for u in units:
+        svc[u] = False
+    svc_path.write_text(json.dumps(svc))
+    sys.exit(0)
+if cmd in ("restart", "start") or (cmd == "enable" and "--now" in args):
+    for u in units:
+        svc[u] = True
+    svc_path.write_text(json.dumps(svc))
+    sys.exit(0)
+sys.exit(0)
+""",
+        )
         write_shim("id", "#!/bin/bash\nif [[ \"${1:-}\" == \"-u\" ]]; then echo 0; fi\nexit 0\n")
         for noop in ("chown", "useradd", "dpkg-query"):
             write_shim(noop, "#!/bin/bash\nexit 0\n")
@@ -300,7 +343,6 @@ sys.exit(0)
         inject = r"""
 require_root() { :; }
 wait_for_service_ready() { :; }
-finish_app_archive_update() { :; }
 if ! python3 -c 'import tomlkit' >/dev/null 2>&1; then
     sync_servarr_toml_config() {
         local conf="$2" port="$3" log_dir="$4"
