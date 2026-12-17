@@ -15,9 +15,9 @@ pub use parse::{parse_cli_args, parse_cluster_subcommand, parse_hosts_subcommand
 pub use parse_ops::parse_byte_size_arg;
 pub use requests::{
     build_hosts_runner_request, build_package_runner_request,
-    build_package_runner_request_with_target, build_quota_runner_request,
-    build_release_engine_options, build_sandbox_runner_request, build_self_update_runner_request,
-    resolve_package_lock_name, validate_service_request,
+    build_package_runner_request_with_channel, build_package_runner_request_with_target,
+    build_quota_runner_request, build_release_engine_options, build_sandbox_runner_request,
+    build_self_update_runner_request, resolve_package_lock_name, validate_service_request,
 };
 
 use crate::error::CliResult;
@@ -160,11 +160,15 @@ pub enum PackageCommand {
     Install {
         packages: Vec<String>,
         port: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
     },
     /// Reinstall one or more allowlisted packages in-place via `/v1/package` without skipping existing lockfiles.
     Reinstall {
         packages: Vec<String>,
         port: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
     },
     /// Remove one or more allowlisted packages via `/v1/package`.
     Remove { packages: Vec<String>, purge: bool },
@@ -172,6 +176,8 @@ pub enum PackageCommand {
     Update {
         package: Option<String>,
         channel: ReleaseChannel,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        channel_explicit: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_version: Option<String>,
     },

@@ -82,6 +82,7 @@ pub(super) static RECEIPT_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::n
 mod marketplace_catalog;
 mod marketplace_lifecycle;
 mod marketplace_policies;
+mod marketplace_update_channels;
 mod receipt_snapshots;
 mod rollback_quiesce;
 mod security_and_account;

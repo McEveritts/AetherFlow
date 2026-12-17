@@ -19,8 +19,8 @@ GLOBAL OPTIONS:
   -V, --version         Print version information
 
 LEGACY COMPATIBILITY SHORTHANDS (`packages/system/af`):
-  af install <pkg1> [pkg2...] [--port <port>]
-  af reinstall <pkg1> [pkg2...] [--port <port>]
+  af install <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
+  af reinstall <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
   af remove <pkg1> [pkg2...] [--purge]
   af list [--installed]
   af update [pkg] [--target-version <ver>] [--channel <stable|nightly>]
@@ -48,8 +48,8 @@ NOTE ON UNSUPPORTED INTERACTIVE / DESTRUCTIVE FLOWS:
         .to_string(),
         HelpTopic::Package => "\
 USAGE:
-  af package install <pkg1> [pkg2...] [--port <port>]
-  af package reinstall <pkg1> [pkg2...] [--port <port>]
+  af package install <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
+  af package reinstall <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
   af package remove <pkg1> [pkg2...] [--purge]
   af package update [pkg] [--target-version <ver>] [--channel <stable|nightly>]
   af package upgrade [--channel <stable|nightly>]
@@ -62,8 +62,8 @@ using af-runner's declarative installer primitives and script allowlist.
         .to_string(),
         HelpTopic::Update => "\
 USAGE:
-  af update <package> [--target-version <ver>]
-  af package update <package> [--target-version <ver>]
+  af update <package> [--target-version <ver>] [--channel <stable|nightly>]
+  af package update <package> [--target-version <ver>] [--channel <stable|nightly>]
   af update [--channel <stable|nightly>]
   af release deploy [--channel <stable|nightly>] [--local] [--offline]
 
