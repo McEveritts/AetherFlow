@@ -445,6 +445,9 @@ where
             delete_data,
             expected_target_version,
             achieved_version: None,
+            // Wired by the channel-core change (dispatch passes the channel).
+            update_channel: String::new(),
+            channel_switch: false,
         };
         let body_bytes = serde_json::to_vec(&req_payload)?;
 

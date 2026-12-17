@@ -767,6 +767,7 @@ fn test_apply_legacy_package_environment_sets_persistent_recovery_root_distinct_
         expected_target_version: Some("1.90.0".to_string()),
         achieved_version: None,
         lifecycle_job_id: "job-env-check".to_string(),
+        ..Default::default()
     };
 
     let mut host_cmd = tokio::process::Command::new("/bin/true");

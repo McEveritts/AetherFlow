@@ -33,6 +33,15 @@ pub struct PackageRunnerRequest {
     pub expected_target_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub achieved_version: Option<String>,
+    /// Update channel to install (`stable` or `nightly`; empty = stable). The
+    /// runner validates it against its own catalog and exports it to the
+    /// installer as `AF_UPDATE_CHANNEL`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub update_channel: String,
+    /// True when the installed build came from a different channel than
+    /// `update_channel` (exported as `AF_CHANNEL_SWITCH=1`).
+    #[serde(skip_serializing_if = "crate::is_false", default)]
+    pub channel_switch: bool,
 }
 
 /// Manages a privileged `af-runner` runtime/blueprint/receipt snapshot tied to
