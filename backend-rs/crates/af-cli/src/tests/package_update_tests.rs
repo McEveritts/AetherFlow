@@ -176,6 +176,11 @@ fn query_persisted_ingress_port_reads_retained_config_json_and_aligns_db_precede
 
 #[test]
 fn legacy_receipt_parity_rejects_unsafe_locks_and_honors_custom_catalog_and_retained_ports() {
+    // AETHERFLOW_PACKAGES_CONFIG (set by other tests) overrides the custom
+    // catalog this test writes under `--root`.
+    let _env_lock = super::ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let tmp = TempTestDir::new("legacy-receipt-parity");
     let root = tmp.path();
     let root_str = root.to_string_lossy().to_string();
@@ -886,6 +891,9 @@ fn silo_cli_live_discovery_queries_ghcr_oci_revision_with_sha256_verification() 
             }
         }
     }
+    let _env_lock = super::ENV_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _guard_base = RestoreEnv {
         key: "AETHERFLOW_SILO_GHCR_BASE",
         prev: std::env::var("AETHERFLOW_SILO_GHCR_BASE").ok(),
