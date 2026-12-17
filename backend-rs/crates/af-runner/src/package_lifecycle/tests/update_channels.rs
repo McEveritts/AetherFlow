@@ -19,11 +19,10 @@ fn nightly_package(mut pkg: Package) -> Package {
 
 #[tokio::test]
 async fn coordinated_operation_records_preserves_and_clears_installed_channel() {
-    // 1. Successful nightly install records installed_channel=nightly and clears stable_floor.
+    // 1. Successful nightly install records installed_channel=nightly.
     let (root, path, conn, base_pkg) = fixture();
     af_db::ensure_package_update_channels_schema(&conn).unwrap();
     af_db::set_selected_package_channel_with_conn(&conn, "syncthing", "nightly", "admin").unwrap();
-    af_db::set_package_stable_floor_with_conn(&conn, "syncthing", Some("1.20.0")).unwrap();
 
     let pkg = nightly_package(base_pkg);
     let mut install_req = request("install");
@@ -47,9 +46,18 @@ async fn coordinated_operation_records_preserves_and_clears_installed_channel() 
     assert_eq!(row.installed_channel.as_deref(), Some("nightly"));
     assert_eq!(row.stable_floor, None);
 
-    // 2. Failed switch back to stable leaves installed_channel=nightly unchanged!
+    // 2. Failed switch back to stable leaves installed_channel=nightly and stable_floor unchanged!
     af_db::set_selected_package_channel_with_conn(&check_conn, "syncthing", "stable", "admin")
         .unwrap();
+    af_db::set_package_stable_floor_with_conn(&check_conn, "syncthing", Some("1.20.0")).unwrap();
+    assert_eq!(
+        af_db::get_package_update_channel_with_conn(&check_conn, "syncthing")
+            .unwrap()
+            .unwrap()
+            .stable_floor
+            .as_deref(),
+        Some("1.20.0")
+    );
     let mut fail_req = request("reinstall");
     fail_req.update_channel = "stable".to_string();
     fail_req.channel_switch = true;
@@ -74,6 +82,11 @@ async fn coordinated_operation_records_preserves_and_clears_installed_channel() 
         after_fail.installed_channel.as_deref(),
         Some("nightly"),
         "failed job must not alter installed_channel"
+    );
+    assert_eq!(
+        after_fail.stable_floor.as_deref(),
+        Some("1.20.0"),
+        "failed job must not clear stable_floor"
     );
 
     // 3. Successful remove clears installed_channel to NULL while keeping selected_channel.

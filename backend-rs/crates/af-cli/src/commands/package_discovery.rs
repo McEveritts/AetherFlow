@@ -105,7 +105,7 @@ fn query_selected_channel_from_sqlite(db_path: &Path, pkg_id: &str) -> Option<St
         .map(str::to_string)
 }
 
-fn source_key_matches_channel(source_key: &str, expected_channel: &str) -> bool {
+pub(crate) fn source_key_matches_channel(source_key: &str, expected_channel: &str) -> bool {
     let expected = expected_channel.trim().to_ascii_lowercase();
     let trimmed = source_key.trim();
     if trimmed.is_empty() {

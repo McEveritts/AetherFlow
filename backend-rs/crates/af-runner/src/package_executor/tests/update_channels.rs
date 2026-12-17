@@ -92,6 +92,89 @@ fn channel_validation_rejects_unknown_channel_undeclared_nightly_and_remove_swit
         ..Default::default()
     };
     assert!(validate_and_resolve_package_channel(&remove_switch).is_err());
+
+    // Stable channel_switch on a stable-only package (syncthing) is rejected unless DB says installed_channel=nightly.
+    let stable_only_pkg = crate::get_runner_package_definition("syncthing").unwrap();
+    let stable_only_switch = PackageRunnerRequest {
+        action: "update".into(),
+        package_id: "syncthing".into(),
+        script_name: "updatepackage-syncthing".into(),
+        update_channel: "stable".into(),
+        channel_switch: true,
+        ..Default::default()
+    };
+    assert!(
+        validate_and_resolve_package_channel_with_pkg(
+            &stable_only_switch,
+            Some(&stable_only_pkg),
+            None
+        )
+        .is_err(),
+        "stable-only package with no installed nightly must reject channel_switch=true"
+    );
+    assert!(
+        validate_and_resolve_package_channel_with_pkg(
+            &stable_only_switch,
+            Some(&stable_only_pkg),
+            Some("stable")
+        )
+        .is_err(),
+        "stable-only package installed on stable must reject channel_switch=true"
+    );
+    let empty_channel_switch = PackageRunnerRequest {
+        update_channel: String::new(),
+        ..stable_only_switch.clone()
+    };
+    assert!(
+        validate_and_resolve_package_channel_with_pkg(
+            &empty_channel_switch,
+            Some(&stable_only_pkg),
+            None
+        )
+        .is_err(),
+        "empty channel (stable) with channel_switch=true on stable-only package must be rejected"
+    );
+    let removed_nightly_escape = validate_and_resolve_package_channel_with_pkg(
+        &stable_only_switch,
+        Some(&stable_only_pkg),
+        Some("nightly"),
+    )
+    .expect("leaving a removed nightly channel must be allowed when DB says installed=nightly");
+    assert_eq!(removed_nightly_escape.channel, "stable");
+    assert!(removed_nightly_escape.channel_switch);
+    assert_eq!(removed_nightly_escape.version_scheme, None);
+
+    // Wrapper rejects stable-only channel_switch when DB does not say installed=nightly,
+    // and accepts it when the runner DB records installed_channel=nightly.
+    let tmp_root = std::env::temp_dir().join(format!(
+        "af-runner-ch-switch-guard-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let db_dir = tmp_root.join("var/lib/aetherflow");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db_path = db_dir.join("aetherflow.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        af_db::ensure_package_update_channels_schema(&conn).unwrap();
+        af_db::record_installed_package_channel_with_conn(&conn, "syncthing", "stable", "admin")
+            .unwrap();
+    }
+    assert!(
+        validate_and_resolve_package_channel_in_root(&stable_only_switch, Some(&tmp_root)).is_err(),
+        "wrapper must reject stable channel_switch when DB says installed=stable"
+    );
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        af_db::record_installed_package_channel_with_conn(&conn, "syncthing", "nightly", "admin")
+            .unwrap();
+    }
+    let wrapper_allowed =
+        validate_and_resolve_package_channel_in_root(&stable_only_switch, Some(&tmp_root))
+            .expect("wrapper must allow leaving removed nightly when DB says installed=nightly");
+    assert_eq!(wrapper_allowed.channel, "stable");
+    assert!(wrapper_allowed.channel_switch);
+    assert_eq!(wrapper_allowed.version_scheme, None);
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
 #[test]
@@ -264,4 +347,26 @@ async fn handle_package_refuses_undeclared_nightly_and_invalid_channel_requests(
     )
     .await;
     assert_eq!(remove_switch.status(), StatusCode::BAD_REQUEST);
+
+    // Stable-only package with channel_switch=true must be rejected by handle_package.
+    let tmp_root = std::env::temp_dir().join(format!(
+        "af-runner-handle-pkg-switch-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let _fs_env = EnvVarGuard::new(&[("AETHERFLOW_FS_ROOT", Some(tmp_root.to_str().unwrap()))]);
+    let stable_only_switch = crate::handle_package(
+        None,
+        axum::Json(PackageRunnerRequest {
+            action: "update".into(),
+            package_id: "syncthing".into(),
+            script_name: "updatepackage-syncthing".into(),
+            update_channel: "stable".into(),
+            channel_switch: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(stable_only_switch.status(), StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

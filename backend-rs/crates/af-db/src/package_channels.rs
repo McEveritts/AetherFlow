@@ -209,6 +209,8 @@ pub fn clear_installed_package_channel(package_name: &str) -> anyhow::Result<()>
 }
 
 /// Sets (`Some(version)`) or clears (`None`) the `stable_floor` column for `package_name`.
+/// Setting a floor only updates an existing row where `selected_channel = 'stable'` and
+/// `installed_channel = 'nightly'`; it never inserts a row or writes to other channel states.
 pub fn set_package_stable_floor_with_conn(
     conn: &Connection,
     package_name: &str,
@@ -218,15 +220,23 @@ pub fn set_package_stable_floor_with_conn(
     let now = Utc::now().to_rfc3339();
     match floor.map(str::trim).filter(|s| !s.is_empty()) {
         Some(value) => {
-            ensure_package_update_channels_schema(conn)?;
+            if !has_table(conn)? {
+                return Ok(());
+            }
             conn.execute(
-                "INSERT INTO package_update_channels
-                    (package_name, selected_channel, installed_channel, stable_floor, updated_at, updated_by)
-                 VALUES (?1, ?2, NULL, ?3, ?4, '')
-                 ON CONFLICT(package_name) DO UPDATE SET
-                    stable_floor = excluded.stable_floor,
-                    updated_at = excluded.updated_at",
-                params![clean, UPDATE_CHANNEL_STABLE, value, now],
+                "UPDATE package_update_channels
+                 SET stable_floor = ?2,
+                     updated_at = ?3
+                 WHERE package_name = ?1
+                   AND selected_channel = ?4
+                   AND installed_channel = ?5",
+                params![
+                    clean,
+                    value,
+                    now,
+                    UPDATE_CHANNEL_STABLE,
+                    UPDATE_CHANNEL_NIGHTLY
+                ],
             )?;
         }
         None => {
@@ -341,10 +351,32 @@ mod tests {
         assert_eq!(updated.installed_channel.as_deref(), Some("stable"));
         assert_eq!(updated.stable_floor, None);
 
-        // Switch selection to nightly, set floor, then remove: selection stays nightly,
-        // installed_channel becomes NULL, stable_floor becomes NULL.
-        set_selected_package_channel_with_conn(&conn, "jellyseerr", "nightly", "admin").unwrap();
+        // Re-install nightly, select stable to set a floor, then remove:
+        // installed_channel and stable_floor both become NULL while selection is kept.
+        record_installed_package_channel_with_conn(&conn, "jellyseerr", "nightly", "admin")
+            .unwrap();
+        set_selected_package_channel_with_conn(&conn, "jellyseerr", "stable", "admin").unwrap();
         set_package_stable_floor_with_conn(&conn, "jellyseerr", Some("2.1.0")).unwrap();
+        assert_eq!(
+            get_package_update_channel_with_conn(&conn, "jellyseerr")
+                .unwrap()
+                .unwrap()
+                .stable_floor
+                .as_deref(),
+            Some("2.1.0")
+        );
+        clear_installed_package_channel_with_conn(&conn, "jellyseerr").unwrap();
+        let removed_stable = get_package_update_channel_with_conn(&conn, "jellyseerr")
+            .unwrap()
+            .unwrap();
+        assert_eq!(removed_stable.selected_channel, "stable");
+        assert_eq!(removed_stable.installed_channel, None);
+        assert_eq!(removed_stable.stable_floor, None);
+
+        // Removing a nightly-selected app also keeps selected_channel=nightly and clears installed_channel.
+        set_selected_package_channel_with_conn(&conn, "jellyseerr", "nightly", "admin").unwrap();
+        record_installed_package_channel_with_conn(&conn, "jellyseerr", "nightly", "admin")
+            .unwrap();
         clear_installed_package_channel_with_conn(&conn, "jellyseerr").unwrap();
         let removed = get_package_update_channel_with_conn(&conn, "jellyseerr")
             .unwrap()
@@ -352,6 +384,92 @@ mod tests {
         assert_eq!(removed.selected_channel, "nightly");
         assert_eq!(removed.installed_channel, None);
         assert_eq!(removed.stable_floor, None);
+    }
+
+    #[test]
+    fn stable_floor_only_updates_leaving_nightly_and_never_inserts() {
+        let conn = mem_conn();
+
+        // 1. Missing row: setting floor must NOT insert a row.
+        set_package_stable_floor_with_conn(&conn, "sonarr", Some("4.0.10")).unwrap();
+        assert!(get_package_update_channel_with_conn(&conn, "sonarr")
+            .unwrap()
+            .is_none());
+
+        // 2. selected=stable, installed=NULL: must NOT write floor.
+        set_selected_package_channel_with_conn(&conn, "sonarr", "stable", "admin").unwrap();
+        set_package_stable_floor_with_conn(&conn, "sonarr", Some("4.0.10")).unwrap();
+        assert_eq!(
+            get_package_update_channel_with_conn(&conn, "sonarr")
+                .unwrap()
+                .unwrap()
+                .stable_floor,
+            None
+        );
+
+        // 3. selected=stable, installed=stable: must NOT write floor.
+        record_installed_package_channel_with_conn(&conn, "sonarr", "stable", "admin").unwrap();
+        set_package_stable_floor_with_conn(&conn, "sonarr", Some("4.0.10")).unwrap();
+        assert_eq!(
+            get_package_update_channel_with_conn(&conn, "sonarr")
+                .unwrap()
+                .unwrap()
+                .stable_floor,
+            None
+        );
+
+        // 4. selected=nightly, installed=stable: must NOT write floor.
+        set_selected_package_channel_with_conn(&conn, "sonarr", "nightly", "admin").unwrap();
+        set_package_stable_floor_with_conn(&conn, "sonarr", Some("4.0.10")).unwrap();
+        assert_eq!(
+            get_package_update_channel_with_conn(&conn, "sonarr")
+                .unwrap()
+                .unwrap()
+                .stable_floor,
+            None
+        );
+
+        // 5. selected=nightly, installed=nightly: must NOT write floor.
+        record_installed_package_channel_with_conn(&conn, "sonarr", "nightly", "admin").unwrap();
+        set_package_stable_floor_with_conn(&conn, "sonarr", Some("4.0.10")).unwrap();
+        assert_eq!(
+            get_package_update_channel_with_conn(&conn, "sonarr")
+                .unwrap()
+                .unwrap()
+                .stable_floor,
+            None
+        );
+
+        // 6. selected=stable, installed=nightly: floor IS written, and None clears it.
+        set_selected_package_channel_with_conn(&conn, "sonarr", "stable", "admin").unwrap();
+        set_package_stable_floor_with_conn(&conn, "sonarr", Some("4.0.10")).unwrap();
+        assert_eq!(
+            get_package_update_channel_with_conn(&conn, "sonarr")
+                .unwrap()
+                .unwrap()
+                .stable_floor
+                .as_deref(),
+            Some("4.0.10")
+        );
+        set_package_stable_floor_with_conn(&conn, "sonarr", None).unwrap();
+        assert_eq!(
+            get_package_update_channel_with_conn(&conn, "sonarr")
+                .unwrap()
+                .unwrap()
+                .stable_floor,
+            None
+        );
+
+        // 7. After switching back to nightly, a late probe cannot write a stale floor.
+        set_selected_package_channel_with_conn(&conn, "sonarr", "nightly", "admin").unwrap();
+        set_package_stable_floor_with_conn(&conn, "sonarr", Some("4.0.11")).unwrap();
+        assert_eq!(
+            get_package_update_channel_with_conn(&conn, "sonarr")
+                .unwrap()
+                .unwrap()
+                .stable_floor,
+            None
+        );
     }
 
     #[test]

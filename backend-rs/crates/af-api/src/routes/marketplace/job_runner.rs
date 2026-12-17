@@ -716,7 +716,6 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
             return;
         }
 
-        let _ = af_services::workers::refresh_package_update_by_id(&clean_id).await;
         let pkgs = af_services::get_packages().unwrap_or_default();
         achieved_ver = if let Some(pkg) = pkgs.into_iter().find(|p| p.name == clean_id) {
             probe_installed_version_for_channel(&pkg, &update_channel, fs_root_override.as_deref())
@@ -843,7 +842,6 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
             },
             |unit| af_services::get_systemd_unit_info(unit).0,
             async {
-                let _ = af_services::workers::refresh_package_update_by_id(&clean_id).await;
                 let pkgs = af_services::get_packages().unwrap_or_default();
                 let version = if let Some(pkg) = pkgs.into_iter().find(|p| p.name == clean_id) {
                     probe_installed_version_for_channel(
@@ -991,20 +989,6 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
             );
             af_services::mutators::trigger_apache_cert_sync().await;
         }
-        if achieved_ver.is_none() {
-            if let Ok(conn) = af_db::get_conn() {
-                if let Ok(ver) = conn.query_row(
-                    "SELECT installed_version FROM app_updates WHERE package_name = ?1",
-                    rusqlite::params![&clean_id],
-                    |r| r.get::<_, String>(0),
-                ) {
-                    let trimmed = ver.trim();
-                    if !trimmed.is_empty() {
-                        achieved_ver = Some(trimmed.to_string());
-                    }
-                }
-            }
-        }
     } else if action == "remove" {
         let retained = af_db::get_conn().and_then(|mut conn| {
             let secondary_update =
@@ -1129,6 +1113,29 @@ async fn run_package_lifecycle_job(ctx: PackageLifecycleJobContext) {
                 error = %err,
                 "Failed to record installed_channel after lifecycle success"
             );
+        }
+    }
+
+    af_services::workers::invalidate_package_update_for_channel_change(&clean_id);
+    let refreshed_update = af_services::workers::refresh_package_update_by_id(&clean_id).await;
+    if achieved_ver.is_none() && matches!(action, "install" | "reinstall" | "update") {
+        if let Some(ver) = refreshed_update
+            .as_ref()
+            .map(|rec| rec.installed_version.trim())
+            .filter(|v| !v.is_empty())
+        {
+            achieved_ver = Some(ver.to_string());
+        } else if let Ok(conn) = af_db::get_conn() {
+            if let Ok(ver) = conn.query_row(
+                "SELECT installed_version FROM app_updates WHERE package_name = ?1",
+                rusqlite::params![&clean_id],
+                |r| r.get::<_, String>(0),
+            ) {
+                let trimmed = ver.trim();
+                if !trimmed.is_empty() {
+                    achieved_ver = Some(trimmed.to_string());
+                }
+            }
         }
     }
 
