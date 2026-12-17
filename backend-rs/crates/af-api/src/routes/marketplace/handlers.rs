@@ -337,20 +337,23 @@ pub(in crate::routes) async fn set_package_channel(
                 ));
             }
 
-            let row = af_db::set_selected_package_channel(&pkg.name, &requested_for_db, &actor)
-                .map_err(|err| {
-                    tracing::error!(
-                        package = %pkg.name,
-                        error = %err,
-                        "Failed to persist package update channel"
-                    );
-                    api_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "DATABASE_ERROR",
-                        "Failed to update package channel",
-                    )
-                })?;
-            af_services::workers::invalidate_package_update_for_channel_change(&pkg.name);
+            let row = af_services::workers::set_selected_package_channel_and_invalidate(
+                &pkg.name,
+                &requested_for_db,
+                &actor,
+            )
+            .map_err(|err| {
+                tracing::error!(
+                    package = %pkg.name,
+                    error = %err,
+                    "Failed to persist package update channel"
+                );
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "DATABASE_ERROR",
+                    "Failed to update package channel",
+                )
+            })?;
 
             let installed_channel = if pkg.status == "installed" {
                 row.installed_channel

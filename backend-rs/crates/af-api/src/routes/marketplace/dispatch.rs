@@ -36,14 +36,12 @@ pub(in crate::routes) fn resolve_dispatch_channel_params(
     action: &str,
 ) -> (af_models::Package, String, bool) {
     let is_installed = stored_pkg.status == "installed";
+    let has_nightly = stored_pkg
+        .update_channels
+        .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY);
     let selected_channel = af_models::normalize_selected_channel(&stored_pkg.selected_channel)
         .ok()
-        .filter(|ch| {
-            *ch == af_models::UPDATE_CHANNEL_STABLE
-                || stored_pkg
-                    .update_channels
-                    .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY)
-        })
+        .filter(|ch| *ch == af_models::UPDATE_CHANNEL_STABLE || has_nightly)
         .unwrap_or(af_models::UPDATE_CHANNEL_STABLE)
         .to_string();
     let installed_channel = if is_installed {
@@ -52,15 +50,31 @@ pub(in crate::routes) fn resolve_dispatch_channel_params(
     } else {
         af_models::UPDATE_CHANNEL_STABLE
     };
-    let update_channel = if action == "remove" {
-        String::new()
+    let (update_channel, channel_switch) = if action == "remove" {
+        (String::new(), false)
+    } else if action == "reinstall" && is_installed {
+        if installed_channel == af_models::UPDATE_CHANNEL_NIGHTLY && !has_nightly {
+            // Exception: installed on nightly, but the package no longer declares a nightly channel.
+            (af_models::UPDATE_CHANNEL_STABLE.to_string(), true)
+        } else {
+            // Reinstall (Repair) always keeps the installed channel with no channel switch.
+            (installed_channel.to_string(), false)
+        }
     } else {
-        selected_channel.clone()
+        let sw = is_installed && af_models::is_channel_switch(installed_channel, &selected_channel);
+        (selected_channel.clone(), sw)
     };
-    let channel_switch = action != "remove"
-        && is_installed
-        && af_models::is_channel_switch(installed_channel, &selected_channel);
-    let discovery_pkg = af_models::package_for_discovery(stored_pkg);
+    let discovery_pkg = if action == "remove" {
+        af_models::package_for_discovery(stored_pkg)
+    } else {
+        let mut effective = stored_pkg.clone();
+        if af_models::apply_update_channel(&mut effective, &update_channel).is_err() {
+            effective = stored_pkg.clone();
+            let _ =
+                af_models::apply_update_channel(&mut effective, af_models::UPDATE_CHANNEL_STABLE);
+        }
+        effective
+    };
     (discovery_pkg, update_channel, channel_switch)
 }
 
@@ -139,9 +153,28 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
             )
         }
     };
-    let Some(stored_pkg) = pkgs.into_iter().find(|p| p.name == pkg_id) else {
+    let Some(mut stored_pkg) = pkgs.into_iter().find(|p| p.name == pkg_id) else {
         return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Package not found");
     };
+    if stored_pkg.status == "installed"
+        && !stored_pkg
+            .update_channels
+            .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY)
+    {
+        let clean_lookup = af_models::resolve_package_lock_name(&stored_pkg.name);
+        let raw_installed = af_db::get_package_update_channel(clean_lookup)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                af_db::get_package_update_channel(&stored_pkg.name)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|row| row.installed_channel);
+        if raw_installed.as_deref() == Some(af_models::UPDATE_CHANNEL_NIGHTLY) {
+            stored_pkg.installed_channel = af_models::UPDATE_CHANNEL_NIGHTLY.to_string();
+        }
+    }
     let installed_channel_effective = if stored_pkg.status == "installed" {
         af_models::normalize_selected_channel(&stored_pkg.installed_channel)
             .unwrap_or(af_models::UPDATE_CHANNEL_STABLE)

@@ -251,9 +251,32 @@ impl CoordinatedOperation {
             !request.delete_data || request.action == "remove",
             "Purge requires removal"
         );
-        let resolved_channel =
-            crate::validate_and_resolve_package_channel_with_pkg(&request, Some(&package))
-                .map_err(anyhow::Error::msg)?;
+        let clean_id_for_channel = af_models::resolve_package_lock_name(&request.package_id);
+        let stored_installed_channel = conn
+            .with_db(|c| {
+                Ok(
+                    af_db::get_package_update_channel_with_conn(c, clean_id_for_channel)
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            af_db::get_package_update_channel_with_conn(
+                                c,
+                                request.package_id.trim(),
+                            )
+                            .ok()
+                            .flatten()
+                        })
+                        .and_then(|row| row.installed_channel),
+                )
+            })
+            .ok()
+            .flatten();
+        let resolved_channel = crate::validate_and_resolve_package_channel_with_pkg(
+            &request,
+            Some(&package),
+            stored_installed_channel.as_deref(),
+        )
+        .map_err(anyhow::Error::msg)?;
         request.update_channel = resolved_channel.channel.to_string();
         af_models::apply_update_channel(&mut package, resolved_channel.channel)
             .map_err(anyhow::Error::msg)?;
