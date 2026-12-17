@@ -37,6 +37,7 @@ if ! declare -F af_logged_stderr >/dev/null 2>&1; then
 fi
 
 require_root
+NC_CHANNEL="$(af_update_channel)"
 validate_config_paths /var/www/nextcloud/config/config.php
 EXISTING_INSTALL=0
 NC_DB_CONFIG=(mysql nextcloud localhost "" "" /var/www/nextcloud/data)
@@ -223,13 +224,118 @@ trap 'exit 143' TERM
 report_progress 50 "Downloading and extracting latest Nextcloud Server..."
 BUILD_DIR="$(mktemp -d /var/www/.nextcloud-build.XXXXXX)"
 TMP_ZIP="$BUILD_DIR/nextcloud.zip"
-NEXTCLOUD_URL="https://download.nextcloud.com/server/releases/latest.zip"
-if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
-    NEXTCLOUD_URL="https://download.nextcloud.com/server/releases/nextcloud-${AF_TARGET_VERSION#v}.zip"
+NC_TARGET=""
+if [[ "$NC_CHANNEL" == "nightly" ]]; then
+    NC_TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+((alpha|beta|rc)[0-9]+)?$'
+    NC_VER_REGEX='^[0-9]+\.[0-9]+\.[0-9]+((alpha|beta|rc)[0-9]+)?$'
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        NC_TARGET="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        NC_TARGET="${NC_TARGET,,}"
+    else
+        NC_TARGET="$(AF_VERSION_SCHEME="pep440" github_latest_tag "nextcloud-releases/server" "" true "$NC_TAG_REGEX")"
+        NC_TARGET="${NC_TARGET,,}"
+    fi
+    if [[ ! "$NC_TARGET" =~ $NC_VER_REGEX ]]; then
+        print_error "Invalid Nextcloud nightly version: ${NC_TARGET:-<empty>}"
+        exit 1
+    fi
+    if [[ "$NC_TARGET" =~ (alpha|beta|rc)[0-9]+$ ]]; then
+        NEXTCLOUD_URL="https://download.nextcloud.com/server/prereleases/nextcloud-${NC_TARGET}.zip"
+    else
+        NEXTCLOUD_URL="https://download.nextcloud.com/server/releases/nextcloud-${NC_TARGET}.zip"
+    fi
+else
+    NEXTCLOUD_URL="https://download.nextcloud.com/server/releases/latest.zip"
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        NEXTCLOUD_URL="https://download.nextcloud.com/server/releases/nextcloud-${AF_TARGET_VERSION#v}.zip"
+    fi
 fi
 af_logged download_file "$NEXTCLOUD_URL" "$TMP_ZIP"
 mkdir -p /var/www
 af_logged af_extract_zip_archive "$TMP_ZIP" "$BUILD_DIR"
+if [[ "$EXISTING_INSTALL" -eq 1 && -f /var/www/nextcloud/version.php ]]; then
+    if [[ ! -f "$BUILD_DIR/nextcloud/version.php" ]]; then
+        print_error "Extracted Nextcloud archive is missing version.php"
+        exit 1
+    fi
+    if ! python3 -I - /var/www/nextcloud/version.php "$BUILD_DIR/nextcloud/version.php" "$NC_CHANNEL" "${AF_CHANNEL_SWITCH:-0}" <<'PYEOF'
+import re, sys
+
+old_path, new_path, channel, channel_switch = sys.argv[1:5]
+
+def parse_version_php(path):
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        text = fh.read()
+    oc_ver_match = re.search(r"\$OC_Version\s*=\s*(?:array\s*\(|\[)\s*([0-9,\s]+)\s*(?:\)|\])", text)
+    oc_ver = None
+    if oc_ver_match:
+        nums = [int(x.strip()) for x in oc_ver_match.group(1).split(",") if x.strip()]
+        if len(nums) >= 2:
+            oc_ver = tuple(nums)
+
+    oc_str_match = re.search(r"\$OC_VersionString\s*=\s*'([^']+)'", text)
+    oc_str = re.sub(r"\s+", "", oc_str_match.group(1)).lower() if oc_str_match else ""
+
+    allowed = None
+    if "$OC_VersionCanBeUpgradedFrom" in text:
+        tail = text.split("$OC_VersionCanBeUpgradedFrom", 1)[1]
+        stmt = tail.split(";", 1)[0]
+        nc_match = re.search(r"'nextcloud'\s*=>\s*(?:array\s*\(|\[)(.*?)(?:\)|\])", stmt, re.S | re.I)
+        if nc_match:
+            allowed = set(re.findall(r"'(\d+\.\d+)'\s*=>\s*true", nc_match.group(1), re.I))
+        elif "'owncloud'" not in stmt.lower():
+            allowed = set(re.findall(r"'(\d+\.\d+)'\s*=>\s*true", stmt, re.I))
+
+    return oc_ver, oc_str, allowed
+
+def pep440_key(ver_str):
+    m = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?(?:(alpha|beta|rc)(\d+))?", ver_str)
+    if not m:
+        return None
+    rank = {"alpha": 0, "beta": 1, "rc": 2, None: 3}[m.group(4)]
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), rank, int(m.group(5) or 0))
+
+old_v, old_str, _ = parse_version_php(old_path)
+new_v, new_str, allowed = parse_version_php(new_path)
+
+if old_v is not None and new_v is not None:
+    if new_v < old_v:
+        sys.stderr.write(f"Refusing Nextcloud downgrade from {old_v} to {new_v}\n")
+        sys.exit(1)
+    if allowed is not None:
+        old_mm = f"{old_v[0]}.{old_v[1]}"
+        if old_mm not in allowed:
+            sys.stderr.write(
+                f"Refusing Nextcloud major-version skip ({old_v[0]}.{old_v[1]} -> {new_v[0]}.{new_v[1]}); upgrade sequentially\n"
+            )
+            sys.exit(1)
+    elif new_v[0] > old_v[0] + 1:
+        sys.stderr.write(
+            f"Refusing Nextcloud major-version skip ({old_v[0]}.{old_v[1]} -> {new_v[0]}.{new_v[1]}); upgrade sequentially\n"
+        )
+        sys.exit(1)
+elif channel == "nightly" or channel_switch == "1":
+    old_k = pep440_key(old_str)
+    new_k = pep440_key(new_str)
+    if old_k is None or new_k is None:
+        sys.stderr.write(
+            f"Refusing Nextcloud upgrade: unable to parse version.php ({old_str!r} -> {new_str!r})\n"
+        )
+        sys.exit(1)
+    if new_k < old_k:
+        sys.stderr.write(f"Refusing Nextcloud downgrade from {old_str} to {new_str}\n")
+        sys.exit(1)
+    if new_k[0] > old_k[0] + 1:
+        sys.stderr.write(
+            f"Refusing Nextcloud major-version skip ({old_k[0]}.{old_k[1]} -> {new_k[0]}.{new_k[1]}); upgrade sequentially\n"
+        )
+        sys.exit(1)
+PYEOF
+    then
+        print_error "Nextcloud upgrade preflight check failed; live installation was not modified"
+        exit 1
+    fi
+fi
 for runtime_index in "${!RUNTIME_PATHS[@]}"; do
     runtime_path="${RUNTIME_PATHS[$runtime_index]}"
     case "$runtime_path" in
@@ -344,7 +450,20 @@ af_logged sudo -u www-data "${NC_PHP_BIN}" /var/www/nextcloud/occ config:system:
 af_logged sudo -u www-data "${NC_PHP_BIN}" /var/www/nextcloud/occ config:system:set trusted_proxies 1 --value="::1"
 fi
 
-NC_VER="$(grep -oE "OC_VersionString = '[^']+'" /var/www/nextcloud/version.php 2>/dev/null | cut -d"'" -f2 || true)"
+NC_INAPP_CHANNEL="stable"
+if [[ "$NC_CHANNEL" == "nightly" ]]; then
+    NC_INAPP_CHANNEL="beta"
+fi
+af_logged sudo -u www-data "${NC_PHP_BIN}" /var/www/nextcloud/occ config:system:set updater.release.channel --value="${NC_INAPP_CHANNEL}"
+af_logged sudo -u www-data "${NC_PHP_BIN}" /var/www/nextcloud/occ config:system:set updatechecker --type=boolean --value=false
+
+NC_VER="$(grep -oE "OC_VersionString = '[^']+'" /var/www/nextcloud/version.php 2>/dev/null | cut -d"'" -f2 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+if [[ "$NC_CHANNEL" == "nightly" ]]; then
+    if [[ -z "$NC_VER" || "$NC_VER" != "$NC_TARGET" ]]; then
+        print_error "Installed Nextcloud version (${NC_VER:-empty}) does not match expected nightly version (${NC_TARGET})"
+        exit 1
+    fi
+fi
 if [[ -n "$NC_VER" ]]; then
     queue_app_version /var/www/nextcloud/.af-version "$NC_VER"
 fi
