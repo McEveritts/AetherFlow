@@ -34,28 +34,163 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+GRAFANA_CHANNEL="$(af_update_channel)"
+GF_ARCH=""
+GF_TARGET=""
+if [[ "$GRAFANA_CHANNEL" == "nightly" ]]; then
+    ARCH="$(dpkg --print-architecture)"
+    case "$ARCH" in
+        amd64) GF_ARCH="amd64" ;;
+        arm64) GF_ARCH="arm64" ;;
+        armhf) GF_ARCH="armv7" ;;
+        *)
+            print_error "Unsupported architecture for Grafana nightly: ${ARCH}"
+            exit 1
+            ;;
+    esac
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        GF_TARGET="$(af_validate_exact_apt_version "${AF_TARGET_VERSION#[vV]}")"
+    fi
+fi
+
 validate_config_paths /etc/apt/keyrings/grafana.gpg /var/lib/grafana/.af-version
 PACKAGE_NAME="${PACKAGE_NAME:-grafana}"
 begin_state_transaction "grafana-server" "$APP_PORT" "/api/health" "/var/lib/grafana" "/etc/grafana" "/etc/apt/sources.list.d/grafana.list" "/etc/apt/keyrings/grafana.gpg" "/etc/systemd/system/grafana-server.service" "/usr/share/grafana" "/usr/sbin/grafana-server" "/usr/bin/grafana-server" "/usr/bin/grafana-cli" "/usr/share/grafana-server" "/usr/bin/grafana"
 
-prepare_apt_package_transaction /var/lib/grafana/.af-version grafana
-log_info "Starting installation for ${PACKAGE_NAME}..."
-report_progress 15 "Installing prerequisites for Grafana..."
+if [[ "$GRAFANA_CHANNEL" == "nightly" ]]; then
+    prepare_apt_package_transaction --local-deb /var/lib/grafana/.af-version grafana
+    log_info "Starting installation for ${PACKAGE_NAME} (channel: nightly)..."
+    report_progress 15 "Installing prerequisites for Grafana nightly..."
 
-DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq apt-transport-https curl gnupg ca-certificates
+    rm -f /etc/apt/sources.list.d/grafana.list /etc/apt/keyrings/grafana.gpg
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates adduser
 
-report_progress 35 "Adding official Grafana APT repository..."
-install -m 0755 -d /etc/apt/keyrings
-af_logged install_apt_signing_key https://apt.grafana.com/gpg.key /etc/apt/keyrings/grafana.gpg
-chmod 0644 /etc/apt/keyrings/grafana.gpg
-echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main" > /etc/apt/sources.list.d/grafana.list
-chmod 0644 /etc/apt/sources.list.d/grafana.list
+    report_progress 35 "Resolving verified Grafana nightly package (${GF_ARCH})..."
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    TMP_GF_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/grafana-nightly-XXXXXX")"
+    trap 'status=$?; [[ -z "${TMP_GF_DIR:-}" ]] || rm -rf -- "${TMP_GF_DIR}"; cleanup_state_transaction "$status"' EXIT
 
-report_progress 65 "Installing Grafana server..."
-DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq grafana
-verify_deb_installed grafana
+    GF_VER="${GF_TARGET}"
+    if [[ -z "$GF_VER" ]]; then
+        af_logged curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+            "https://grafana.com/api/grafana/versions" -o "${TMP_GF_DIR}/versions.json"
+        GF_VER="$(_AF_VER_HELPER="$(af_version_order_python)" python3 -I - "${TMP_GF_DIR}/versions.json" <<'PYEOF'
+import json, os, re, sys
+
+helper_ns = {}
+exec(os.environ["_AF_VER_HELPER"], helper_ns)
+parse_key = helper_ns["af_parse_version_key"]
+apt_ver_re = re.compile(r"^(?:[0-9]+:)?[0-9][0-9A-Za-z.+~-]*$")
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    payload = json.load(fh)
+items = payload.get("items", []) if isinstance(payload, dict) else []
+candidates = []
+for idx, item in enumerate(items):
+    if not isinstance(item, dict):
+        continue
+    channels = item.get("channels")
+    if not isinstance(channels, dict) or channels.get("nightly") is not True:
+        continue
+    ver = str(item.get("version") or "").strip()
+    if not ver or not apt_ver_re.fullmatch(ver) or ver.endswith("-"):
+        continue
+    key = parse_key(ver, "semver")
+    if key is None:
+        continue
+    rel_date = str(item.get("releaseDate") or "")
+    candidates.append((key, rel_date, -idx, ver))
+
+if not candidates:
+    raise SystemExit("No Grafana nightly builds found in versions API")
+
+print(max(candidates, key=lambda entry: (entry[0], entry[1], entry[2]))[3])
+PYEOF
+        )"
+        if [[ -z "$GF_VER" ]]; then
+            print_error "Failed to resolve latest Grafana nightly version"
+            exit 1
+        fi
+    fi
+
+    if [[ -e /var/lib/grafana/.af-version || -L /var/lib/grafana/.af-version ]]; then
+        write_app_version /var/lib/grafana/.af-version "$GF_VER" --check
+    fi
+
+    af_logged curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+        "https://grafana.com/api/grafana/versions/${GF_VER}/packages" -o "${TMP_GF_DIR}/packages.json"
+    GF_PKG_META="$(python3 -I - "${TMP_GF_DIR}/packages.json" "$GF_ARCH" "$GF_VER" <<'PYEOF'
+import json, re, sys
+
+pkg_path, arch, ver = sys.argv[1:4]
+with open(pkg_path, "r", encoding="utf-8") as fh:
+    payload = json.load(fh)
+items = payload.get("items", []) if isinstance(payload, dict) else []
+sha_re = re.compile(r"^[0-9a-fA-F]{64}$")
+match = None
+for item in items:
+    if isinstance(item, dict) and item.get("os") == "deb" and item.get("arch") == arch:
+        match = item
+        break
+
+if not match:
+    raise SystemExit(f"No Grafana nightly .deb package found for {ver} ({arch})")
+url = str(match.get("url") or "").strip()
+sha = str(match.get("sha256") or "").strip()
+if not url.startswith("https://dl.grafana.com/") or not url.endswith(".deb") or any(c.isspace() or ord(c) < 0x20 for c in url):
+    raise SystemExit(f"Refusing untrusted Grafana nightly package URL: {url}")
+if not sha_re.fullmatch(sha):
+    raise SystemExit(f"Missing or invalid SHA-256 digest for Grafana nightly {ver} ({arch})")
+print(f"{url}\t{sha.lower()}")
+PYEOF
+    )"
+    IFS=$'\t' read -r GF_URL GF_SHA256 <<< "$GF_PKG_META"
+
+    if [[ -z "${GF_URL:-}" || ! "${GF_SHA256:-}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        print_error "Failed to resolve verified Grafana nightly .deb metadata for ${GF_VER}"
+        exit 1
+    fi
+
+    report_progress 60 "Downloading and installing Grafana nightly (${GF_VER})..."
+    TMP_DEB="${TMP_GF_DIR}/grafana-${GF_VER}.deb"
+    af_logged download_file "$GF_URL" "$TMP_DEB" "$PACKAGE_NAME" "$GF_SHA256"
+
+    ACTUAL_DEB_PKG="$(dpkg-deb -f "$TMP_DEB" Package)"
+    ACTUAL_DEB_VER="$(dpkg-deb -f "$TMP_DEB" Version)"
+    if [[ "$ACTUAL_DEB_PKG" != "grafana" ]]; then
+        print_error "Unexpected Debian package name in Grafana nightly .deb: ${ACTUAL_DEB_PKG:-empty}"
+        exit 1
+    fi
+    if [[ -z "$ACTUAL_DEB_VER" || "$ACTUAL_DEB_VER" != "$GF_VER" ]]; then
+        print_error "Grafana nightly .deb version (${ACTUAL_DEB_VER:-empty}) does not match expected version (${GF_VER})"
+        exit 1
+    fi
+
+    install_deb_verified "$TMP_DEB" grafana "$GF_VER"
+    rm -rf -- "${TMP_GF_DIR}"
+    TMP_GF_DIR=""
+    trap 'cleanup_state_transaction $?' EXIT
+else
+    prepare_apt_package_transaction /var/lib/grafana/.af-version grafana
+    log_info "Starting installation for ${PACKAGE_NAME}..."
+    report_progress 15 "Installing prerequisites for Grafana..."
+
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq apt-transport-https curl gnupg ca-certificates
+
+    report_progress 35 "Adding official Grafana APT repository..."
+    install -m 0755 -d /etc/apt/keyrings
+    af_logged install_apt_signing_key https://apt.grafana.com/gpg.key /etc/apt/keyrings/grafana.gpg
+    chmod 0644 /etc/apt/keyrings/grafana.gpg
+    echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main" > /etc/apt/sources.list.d/grafana.list
+    chmod 0644 /etc/apt/sources.list.d/grafana.list
+
+    report_progress 65 "Installing Grafana server..."
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq grafana
+    verify_deb_installed grafana
+fi
 
 report_progress 85 "Configuring Grafana on port ${APP_PORT} and starting service..."
 GRAFANA_NEW_DB=0
@@ -78,6 +213,19 @@ with ManagedConfig(path) as config:
         if rotate == '1':
             text = re.sub(r"(?m)^;?admin_user\s*=.*$", lambda _: f"admin_user = {user}", text)
             text = re.sub(r"(?m)^;?admin_password\s*=.*$", lambda _: f"admin_password = {pw}", text)
+        section_re = re.compile(r"(?ms)(^\[analytics\]\s*\n)(.*?)(?=^\[|\Z)")
+        m = section_re.search(text)
+        if m:
+            body = m.group(2)
+            if re.search(r"(?m)^;?\s*check_for_updates\s*=", body):
+                new_body = re.sub(r"(?m)^;?\s*check_for_updates\s*=.*$", "check_for_updates = false", body)
+            else:
+                new_body = "check_for_updates = false\n" + body
+            text = text[:m.start(2)] + new_body + text[m.end(2):]
+        else:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += "\n[analytics]\ncheck_for_updates = false\n"
         config.write_text(text)
 PYEOF
 

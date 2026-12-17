@@ -46,6 +46,9 @@ if [[ -f "${LOCK_DIR:-/install}/.silo.lock" ]]; then
         af_logged apt-mark manual "${SILO_FFMPEG_PKGS[@]}" || true
     fi
     DEBIAN_FRONTEND=noninteractive af_logged apt-get "$APT_REMOVE_ACTION" -y -qq jellyfin jellyfin-server jellyfin-web
+    if [[ -f /etc/apt/sources.list.d/jellyfin.sources && ! -L /etc/apt/sources.list.d/jellyfin.sources ]]; then
+        sed -i -E 's/^Components:[[:space:]].*$/Components: main/' /etc/apt/sources.list.d/jellyfin.sources || true
+    fi
 else
     DEBIAN_FRONTEND=noninteractive af_logged apt-get "$APT_REMOVE_ACTION" -y -qq "jellyfin*"
     rm -f /etc/apt/sources.list.d/jellyfin.list /etc/apt/sources.list.d/jellyfin.sources /etc/apt/keyrings/jellyfin.gpg

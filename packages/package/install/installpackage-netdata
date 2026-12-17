@@ -34,29 +34,97 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+NETDATA_CHANNEL="$(af_update_channel)"
+NETDATA_DISTRO="debian"
+NETDATA_CODENAME="bookworm"
+if [[ "$NETDATA_CHANNEL" == "nightly" ]]; then
+    if [[ -f /etc/os-release ]]; then
+        # shellcheck source=/dev/null
+        . /etc/os-release
+        if [[ "${ID:-}" == "ubuntu" ]]; then
+            NETDATA_DISTRO="ubuntu"
+        else
+            NETDATA_DISTRO="debian"
+        fi
+        NETDATA_CODENAME="${VERSION_CODENAME:-$(lsb_release -c -s 2>/dev/null || echo bookworm)}"
+    fi
+    if [[ "$NETDATA_DISTRO" == "debian" && "$NETDATA_CODENAME" == "bullseye" ]]; then
+        print_error "Netdata nightly (edge) APT packages are not published for Debian bullseye."
+        exit 1
+    fi
+fi
+
+validate_config_paths \
+    /etc/apt/keyrings/netdata.gpg \
+    /etc/apt/sources.list.d/netdata.sources \
+    /etc/apt/preferences.d/aetherflow-netdata.pref \
+    /etc/netdata/.af-version
 PACKAGE_NAME="${PACKAGE_NAME:-netdata}"
-begin_state_transaction "netdata" "$APP_PORT" "/api/v1/info" "/var/lib/netdata" "/etc/netdata" "/etc/apt/sources.list.d/netdata.list" "/etc/apt/keyrings/netdata.gpg" "/etc/systemd/system/netdata.service" "/usr/sbin/netdata" "/usr/lib/netdata" "/usr/libexec/netdata" "/usr/share/netdata" "/opt/netdata"
+begin_state_transaction "netdata" "$APP_PORT" "/api/v1/info" "/var/lib/netdata" "/etc/netdata" "/etc/apt/sources.list.d/netdata.list" "/etc/apt/sources.list.d/netdata.sources" "/etc/apt/sources.list.d/netdata-edge.sources" "/etc/apt/preferences.d/aetherflow-netdata.pref" "/etc/apt/keyrings/netdata.gpg" "/etc/systemd/system/netdata.service" "/usr/sbin/netdata" "/usr/lib/netdata" "/usr/libexec/netdata" "/usr/share/netdata" "/opt/netdata"
 
 prepare_apt_package_transaction /etc/netdata/.af-version netdata
-log_info "Starting installation for ${PACKAGE_NAME}..."
+log_info "Starting installation for ${PACKAGE_NAME} (channel: ${NETDATA_CHANNEL})..."
 report_progress 15 "Installing prerequisites for Netdata..."
 
-DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates
-
-report_progress 45 "Installing Netdata from the package repository..."
 NETDATA_USED_BOOTSTRAP=false
-if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq netdata; then
-    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
-        print_error "Could not install the requested Netdata APT version: ${AF_TARGET_VERSION}"
-        exit 1
+if [[ "$NETDATA_CHANNEL" == "nightly" ]]; then
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates gnupg
+
+    report_progress 35 "Configuring official Netdata edge APT repository..."
+    install -m 0755 -d /etc/apt/keyrings /etc/apt/sources.list.d /etc/apt/preferences.d
+    NETDATA_KEY_SHA256="${AF_TRUSTED_KEY_SHA256:-a18bd0303840126254b05a972f20df17c851d1573d28866ff67f55e152762e4f}"
+    (
+        export AF_DOWNLOAD_SHA256="$NETDATA_KEY_SHA256"
+        af_logged install_apt_signing_key "https://repository.netdata.cloud/netdatabot.gpg.key" /etc/apt/keyrings/netdata.gpg
+    )
+    chmod 0644 /etc/apt/keyrings/netdata.gpg
+    rm -f /etc/apt/sources.list.d/netdata.list /etc/apt/sources.list.d/netdata-edge.sources
+    cat <<EOF > /etc/apt/sources.list.d/netdata.sources
+X-Repolib-Name: Netdata edge repository
+Types: deb
+URIs: https://repository.netdata.cloud/repos/edge/${NETDATA_DISTRO}/
+Suites: ${NETDATA_CODENAME}/
+Signed-By: /etc/apt/keyrings/netdata.gpg
+By-Hash: Yes
+Enabled: Yes
+EOF
+    chmod 0644 /etc/apt/sources.list.d/netdata.sources
+    cat <<'EOF' > /etc/apt/preferences.d/aetherflow-netdata.pref
+Package: *
+Pin: origin "repository.netdata.cloud"
+Pin-Priority: 1000
+EOF
+    chmod 0644 /etc/apt/preferences.d/aetherflow-netdata.pref
+
+    report_progress 55 "Installing Netdata nightly (edge) package..."
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq netdata
+    verify_deb_installed netdata
+else
+    if [[ -f /etc/apt/sources.list.d/netdata.sources || -f /etc/apt/sources.list.d/netdata-edge.sources || -f /etc/apt/preferences.d/aetherflow-netdata.pref ]]; then
+        rm -f /etc/apt/sources.list.d/netdata.sources /etc/apt/sources.list.d/netdata-edge.sources /etc/apt/preferences.d/aetherflow-netdata.pref /etc/apt/keyrings/netdata.gpg
     fi
-    if [[ ! "${NETDATA_KICKSTART_SHA256:-}" =~ ^[a-fA-F0-9]{64}$ ]]; then
-        print_error "Netdata APT installation failed; a verified NETDATA_KICKSTART_SHA256 is required for bootstrap."
-        exit 1
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates
+
+    report_progress 45 "Installing Netdata from the package repository..."
+    if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq netdata; then
+        if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+            print_error "Could not install the requested Netdata APT version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        if [[ ! "${NETDATA_KICKSTART_SHA256:-}" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            print_error "Netdata APT installation failed; a verified NETDATA_KICKSTART_SHA256 is required for bootstrap."
+            exit 1
+        fi
+        NETDATA_USED_BOOTSTRAP=true
+        af_logged fetch_and_run "https://get.netdata.cloud/kickstart.sh" "$NETDATA_KICKSTART_SHA256" --non-interactive --stable-channel --disable-telemetry --no-updates
     fi
-    NETDATA_USED_BOOTSTRAP=true
-    af_logged fetch_and_run "https://get.netdata.cloud/kickstart.sh" "$NETDATA_KICKSTART_SHA256" --non-interactive --stable-channel --disable-telemetry
+fi
+
+if [[ -x /usr/libexec/netdata/netdata-updater.sh ]]; then
+    af_logged /usr/libexec/netdata/netdata-updater.sh --disable-auto-updates || true
 fi
 
 NETDATA_BIN="$(command -v netdata || true)"
@@ -77,7 +145,13 @@ af_logged systemctl daemon-reload
 af_logged systemctl enable --now netdata
 af_logged systemctl restart netdata
 systemctl is-active --quiet netdata
-if [[ "$NETDATA_USED_BOOTSTRAP" == true ]]; then
+if [[ "$NETDATA_CHANNEL" == "nightly" ]]; then
+    NETDATA_VERSION="$(resolve_installed_apt_package_version netdata)"
+    if [[ -z "${AF_TARGET_VERSION:-}" && "$NETDATA_VERSION" != *nightly* ]]; then
+        print_error "Netdata nightly (edge) build was not resolved from repository (got ${NETDATA_VERSION})"
+        exit 1
+    fi
+elif [[ "$NETDATA_USED_BOOTSTRAP" == true ]]; then
     NETDATA_VERSION="$("$NETDATA_BIN" -v 2>/dev/null | sed -n 's/^netdata v\{0,1\}//p' | head -n1)"
     [[ -n "$NETDATA_VERSION" ]] || NETDATA_VERSION="$(resolve_installed_apt_package_version netdata)"
 else

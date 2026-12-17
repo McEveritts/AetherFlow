@@ -18,6 +18,7 @@ else
 fi
 
 require_root
+NOTIFIARR_CHANNEL="$(af_update_channel)"
 validate_config_paths \
     /etc/notifiarr/notifiarr.conf \
     /var/lib/sonarr/config.xml \
@@ -63,7 +64,11 @@ ADMIN_PASS="${MASTER_PASS}"
 
 report_progress 20 "Installing dependencies..."
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq python3 python3-tomlkit curl wget jq gzip tar ca-certificates
+if [[ "$NOTIFIARR_CHANNEL" == "nightly" ]]; then
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq python3 python3-tomlkit curl wget jq gzip tar ca-certificates gnupg gpgv
+else
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq python3 python3-tomlkit curl wget jq gzip tar ca-certificates
+fi
 
 if ! id -u "${APP_USER}" >/dev/null 2>&1; then
     useradd --system --user-group --create-home --home-dir "${DATA_DIR}" --shell /usr/sbin/nologin "${APP_USER}" 2>/dev/null || \
@@ -95,85 +100,297 @@ case "${ARCH}" in
         ;;
 esac
 
-report_progress 45 "Resolving latest Notifiarr release from GitHub..."
-if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
-    _target_clean="${AF_TARGET_VERSION#[vV]}"
-    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/Notifiarr/notifiarr/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/Notifiarr/notifiarr/releases/tags/${_target_clean}" 2>/dev/null || true)"
-else
-    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/Notifiarr/notifiarr/releases/latest 2>/dev/null || true)"
-fi
-LATEST_TAG="$(echo "${RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
-if [[ -z "${LATEST_TAG}" ]]; then
-    if [[ "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
-        LATEST_TAG="${AF_TARGET_VERSION:-v0.10.0}"
-    else
-        print_error "Failed to discover latest GitHub release for Notifiarr/notifiarr"
+if [[ "$NOTIFIARR_CHANNEL" == "nightly" ]]; then
+    NOTIFIARR_TARGET=""
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        NOTIFIARR_TARGET="$(af_validate_exact_apt_version "${AF_TARGET_VERSION#[vV]}")"
+    fi
+
+    report_progress 45 "Resolving verified Notifiarr nightly package from Packagecloud..."
+    NOTIFIARR_APT_BASE="https://packagecloud.io/golift/unstable/ubuntu"
+    NOTIFIARR_KEY_URL="https://packagecloud.io/golift/unstable/gpgkey"
+    NOTIFIARR_KEY_SHA256="${AF_TRUSTED_KEY_SHA256:-3df8ee9eef900b6690bd5c7049fcde2f476e8e19d1359da4ec0bdd3153a887c1}"
+
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    TMP_ARCHIVE=""
+    TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/notifiarr-extract-XXXXXX")"
+    TMP_APT_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/notifiarr-apt-XXXXXX")"
+    trap 'rm -f -- "${TMP_ARCHIVE:-}"; [[ -z "${TMP_DIR:-}" ]] || rm -rf -- "${TMP_DIR}"; [[ -z "${TMP_APT_DIR:-}" ]] || rm -rf -- "${TMP_APT_DIR}"' EXIT
+
+    af_logged download_file "$NOTIFIARR_KEY_URL" "${TMP_APT_DIR}/repo.asc" "$PACKAGE_NAME" "$NOTIFIARR_KEY_SHA256"
+    af_logged gpg --batch --dearmor --yes -o "${TMP_APT_DIR}/repo.gpg" "${TMP_APT_DIR}/repo.asc"
+
+    af_logged curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+        "${NOTIFIARR_APT_BASE}/dists/focal/InRelease" -o "${TMP_APT_DIR}/InRelease"
+    af_logged gpgv --keyring "${TMP_APT_DIR}/repo.gpg" --output "${TMP_APT_DIR}/Release.verified" "${TMP_APT_DIR}/InRelease"
+
+    PKG_INDEX_META="$(python3 -I - "${TMP_APT_DIR}/Release.verified" "${ARCH}" <<'PYEOF'
+import re, sys
+
+release_path, arch = sys.argv[1], sys.argv[2]
+candidates = (f"main/binary-{arch}/Packages.gz", f"main/binary-{arch}/Packages")
+in_sha256 = False
+found = {}
+with open(release_path, "r", encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        line = raw.rstrip("\r\n")
+        if line == "SHA256:":
+            in_sha256 = True
+            continue
+        if in_sha256:
+            if not line or not line[0].isspace():
+                in_sha256 = False
+                continue
+            parts = line.split()
+            if len(parts) >= 3 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                found[parts[2]] = parts[0].lower()
+
+for rel in candidates:
+    if rel in found:
+        print(f"{rel}\t{found[rel]}")
+        sys.exit(0)
+raise SystemExit(f"InRelease missing SHA256 entry for Notifiarr Packages index (arch={arch})")
+PYEOF
+    )"
+    IFS=$'\t' read -r PKG_INDEX_REL PKG_INDEX_SHA256 <<< "$PKG_INDEX_META"
+
+    if [[ -z "${PKG_INDEX_REL:-}" || ! "${PKG_INDEX_SHA256:-}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        print_error "Failed to resolve verified Notifiarr nightly Packages index metadata"
         exit 1
     fi
-fi
 
-ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | jq -r \
-    --arg binary "notifiarr.${N_GZ_ARCH}.linux.gz" \
-    --arg legacy "linux.${N_TAR_ARCH}.tar.gz" \
-    '[
-        (.assets[]? | select(.name == $binary) | .browser_download_url),
-        (.assets[]? | select(.name | endswith($legacy)) | .browser_download_url)
-    ][0] // empty' || true)"
-if [[ -z "${ASSET_URL}" ]]; then
-    if [[ -z "${RELEASE_JSON}" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
-        ASSET_URL="https://github.com/Notifiarr/notifiarr/releases/download/${LATEST_TAG}/notifiarr.${N_GZ_ARCH}.linux.gz"
-    else
-        print_error "No supported Linux release asset for ${ARCH} found in Notifiarr ${LATEST_TAG}"
+    PKG_INDEX_FILE="${TMP_APT_DIR}/Packages.raw"
+    af_logged download_file "${NOTIFIARR_APT_BASE}/dists/focal/${PKG_INDEX_REL}" "${PKG_INDEX_FILE}" "$PACKAGE_NAME" "$PKG_INDEX_SHA256"
+
+    DEB_META="$(python3 -I - "${PKG_INDEX_FILE}" "${PKG_INDEX_REL}" "${ARCH}" "${NOTIFIARR_TARGET}" <<'PYEOF'
+import functools, gzip, re, shutil, subprocess, sys
+
+index_path, index_rel, arch, target = sys.argv[1:5]
+raw = open(index_path, "rb").read()
+if index_rel.endswith(".gz"):
+    text = gzip.decompress(raw).decode("utf-8", errors="replace")
+else:
+    text = raw.decode("utf-8", errors="replace")
+
+def _deb_cmp(v1, v2):
+    if v1 == v2:
+        return 0
+    if shutil.which("dpkg"):
+        if subprocess.run(["dpkg", "--compare-versions", v1, "lt", v2]).returncode == 0:
+            return -1
+        if subprocess.run(["dpkg", "--compare-versions", v1, "gt", v2]).returncode == 0:
+            return 1
+        return 0
+    def _split(v):
+        ep = 0
+        if ":" in v:
+            e, r = v.split(":", 1)
+            ep, v = int(e), r
+        return (ep, *(v.rsplit("-", 1) if "-" in v else (v, "")))
+    def _ord(c):
+        return -1 if c == "~" else (ord(c) if ("A" <= c <= "Z" or "a" <= c <= "z") else ord(c) + 256)
+    def _pcmp(a, b):
+        i = j = 0
+        na, nb = len(a), len(b)
+        while i < na or j < nb:
+            while (i < na and not a[i].isdigit()) or (j < nb and not b[j].isdigit()):
+                ca = _ord(a[i]) if i < na and not a[i].isdigit() else 0
+                cb = _ord(b[j]) if j < nb and not b[j].isdigit() else 0
+                if ca != cb:
+                    return -1 if ca < cb else 1
+                if i < na and not a[i].isdigit():
+                    i += 1
+                if j < nb and not b[j].isdigit():
+                    j += 1
+            ia, jb = i, j
+            while i < na and a[i].isdigit():
+                i += 1
+            while j < nb and b[j].isdigit():
+                j += 1
+            da, db = int(a[ia:i] or "0"), int(b[jb:j] or "0")
+            if da != db:
+                return -1 if da < db else 1
+        return 0
+    s1, s2 = _split(v1), _split(v2)
+    return (-1 if s1[0] < s2[0] else (1 if s1[0] > s2[0] else 0)) or _pcmp(s1[1], s2[1]) or _pcmp(s1[2], s2[2])
+
+ver_re = re.compile(r"^(?:[0-9]+:)?[0-9][0-9A-Za-z.+~-]*$")
+fname_re = re.compile(r"^[A-Za-z0-9._/~+-]+\.deb$")
+sha_re = re.compile(r"^[0-9a-fA-F]{64}$")
+
+candidates = []
+for block in re.split(r"\r?\n\r?\n+", text.strip()):
+    fields = {}
+    for line in block.splitlines():
+        if not line or line[0].isspace() or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        fields[key.strip()] = val.strip()
+    if fields.get("Package") != "notifiarr":
+        continue
+    pkg_arch = fields.get("Architecture", "")
+    if pkg_arch not in (arch, "all"):
+        continue
+    ver = fields.get("Version", "")
+    fname = fields.get("Filename", "")
+    sha = fields.get("SHA256", "")
+    if not ver_re.fullmatch(ver) or ver.endswith("-"):
+        continue
+    if not fname_re.fullmatch(fname) or fname.startswith("/") or ".." in fname:
+        continue
+    if not sha_re.fullmatch(sha):
+        continue
+    if target and ver != target:
+        continue
+    candidates.append((ver, fname, sha.lower()))
+
+if not candidates:
+    detail = f"version {target}" if target else "any nightly version"
+    raise SystemExit(f"No verified Notifiarr nightly .deb found for {detail} (arch={arch})")
+
+best = max(candidates, key=functools.cmp_to_key(lambda a, b: _deb_cmp(a[0], b[0])))
+print(f"{best[0]}\t{best[1]}\t{best[2]}")
+PYEOF
+    )"
+    IFS=$'\t' read -r RESOLVED_VER DEB_REL_PATH DEB_SHA256 <<< "$DEB_META"
+
+    if [[ -z "${RESOLVED_VER:-}" || -z "${DEB_REL_PATH:-}" || ! "${DEB_SHA256:-}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        print_error "Failed to select verified Notifiarr nightly .deb from Packages index"
         exit 1
     fi
-fi
-if [[ "${ASSET_URL}" != https://* ]]; then
-    print_error "Refusing non-HTTPS Notifiarr release asset URL: ${ASSET_URL}"
-    exit 1
-fi
-ASSET_PATH="${ASSET_URL%%\?*}"
-case "${ASSET_PATH}" in
-    *.tar.gz)
-        ASSET_FORMAT="tar.gz"
-        TMP_SUFFIX=".tar.gz"
-        ;;
-    *.gz)
-        ASSET_FORMAT="gz"
-        TMP_SUFFIX=".gz"
-        ;;
-    *)
-        print_error "Unsupported Notifiarr release asset format: ${ASSET_URL}"
-        exit 1
-        ;;
-esac
 
-report_progress 65 "Downloading ${APP_NAME} (${LATEST_TAG})..."
-mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
-TMP_ARCHIVE="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/notifiarr-XXXXXX${TMP_SUFFIX}")"
-trap 'rm -f -- "${TMP_ARCHIVE:-}"; [[ -z "${TMP_DIR:-}" ]] || rm -rf -- "${TMP_DIR}"' EXIT
-TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/notifiarr-extract-XXXXXX")"
-af_logged download_file "${ASSET_URL}" "${TMP_ARCHIVE}"
+    if [[ -e "${CONFIG_DIR}/.af-version" || -L "${CONFIG_DIR}/.af-version" ]]; then
+        write_app_version "${CONFIG_DIR}/.af-version" "${RESOLVED_VER}" --check
+    fi
 
-if [[ "${ASSET_FORMAT}" == "tar.gz" ]]; then
-    af_validate_tar_archive "${TMP_ARCHIVE}"
-    af_logged tar --no-same-owner --no-same-permissions -xzf "${TMP_ARCHIVE}" -C "${TMP_DIR}"
-    EXTRACTED_BIN="$(find "${TMP_DIR}" -type f -name "notifiarr" -print -quit)"
-else
-    if ! gzip -dc "${TMP_ARCHIVE}" > "${TMP_DIR}/notifiarr"; then
-        log_error "Failed to decompress notifiarr gzip binary"
+    report_progress 65 "Downloading ${APP_NAME} nightly (${RESOLVED_VER})..."
+    TMP_ARCHIVE="${TMP_APT_DIR}/notifiarr.deb"
+    af_logged download_file "${NOTIFIARR_APT_BASE}/${DEB_REL_PATH}" "${TMP_ARCHIVE}" "$PACKAGE_NAME" "$DEB_SHA256"
+
+    ACTUAL_DEB_PKG="$(dpkg-deb -f "${TMP_ARCHIVE}" Package)"
+    ACTUAL_DEB_VER="$(dpkg-deb -f "${TMP_ARCHIVE}" Version)"
+    ACTUAL_DEB_ARCH="$(dpkg-deb -f "${TMP_ARCHIVE}" Architecture)"
+    if [[ "$ACTUAL_DEB_PKG" != "notifiarr" ]]; then
+        print_error "Unexpected Debian package name in Notifiarr nightly .deb: ${ACTUAL_DEB_PKG:-empty}"
         exit 1
     fi
+    if [[ "$ACTUAL_DEB_ARCH" != "$ARCH" && "$ACTUAL_DEB_ARCH" != "all" ]]; then
+        print_error "Unexpected architecture in Notifiarr nightly .deb: ${ACTUAL_DEB_ARCH:-empty} (expected ${ARCH})"
+        exit 1
+    fi
+    if [[ -z "$ACTUAL_DEB_VER" || "$ACTUAL_DEB_VER" != "$RESOLVED_VER" ]]; then
+        print_error "Notifiarr nightly .deb version (${ACTUAL_DEB_VER:-empty}) does not match Packages index version (${RESOLVED_VER})"
+        exit 1
+    fi
+
+    dpkg-deb --fsys-tarfile "${TMP_ARCHIVE}" | python3 -I - "${TMP_DIR}/notifiarr" <<'PYEOF'
+import io, shutil, sys, tarfile
+
+dest = sys.argv[1]
+data = sys.stdin.buffer.read()
+with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
+    member = next((m for m in tf.getmembers() if m.name in ("./usr/bin/notifiarr", "usr/bin/notifiarr")), None)
+    if member is None or not member.isfile():
+        raise SystemExit("Notifiarr nightly .deb does not contain a regular usr/bin/notifiarr binary")
+    src = tf.extractfile(member)
+    if src is None:
+        raise SystemExit("Failed to extract usr/bin/notifiarr from Notifiarr nightly .deb")
+    with open(dest, "wb") as out:
+        shutil.copyfileobj(src, out)
+PYEOF
+    rm -f -- "${TMP_ARCHIVE}"
+    TMP_ARCHIVE=""
     EXTRACTED_BIN="${TMP_DIR}/notifiarr"
-fi
-rm -f -- "${TMP_ARCHIVE}"
-TMP_ARCHIVE=""
-if [[ -n "${EXTRACTED_BIN}" && -f "${EXTRACTED_BIN}" && ! -L "${EXTRACTED_BIN}" && -s "${EXTRACTED_BIN}" ]]; then
-    chmod 755 "${EXTRACTED_BIN}"
-    stage_app_archive "$TMP_DIR" "$BIN_PATH" "${EXTRACTED_BIN#"$TMP_DIR"/}" "$CONFIG_DIR" "$PACKAGE_NAME" "." "$DATA_DIR" "" binary
-    TMP_DIR=""
+    LATEST_TAG="${ACTUAL_DEB_VER}"
+    if [[ -n "${EXTRACTED_BIN}" && -f "${EXTRACTED_BIN}" && ! -L "${EXTRACTED_BIN}" && -s "${EXTRACTED_BIN}" ]]; then
+        chmod 755 "${EXTRACTED_BIN}"
+        stage_app_archive "$TMP_DIR" "$BIN_PATH" "${EXTRACTED_BIN#"$TMP_DIR"/}" "$CONFIG_DIR" "$PACKAGE_NAME" "." "$DATA_DIR" "" binary
+        TMP_DIR=""
+    else
+        log_error "Failed to extract notifiarr nightly binary"
+        exit 1
+    fi
 else
-    log_error "Failed to extract notifiarr binary"
-    exit 1
+    report_progress 45 "Resolving latest Notifiarr release from GitHub..."
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        _target_clean="${AF_TARGET_VERSION#[vV]}"
+        RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/Notifiarr/notifiarr/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/Notifiarr/notifiarr/releases/tags/${_target_clean}" 2>/dev/null || true)"
+    else
+        RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/Notifiarr/notifiarr/releases/latest 2>/dev/null || true)"
+    fi
+    LATEST_TAG="$(echo "${RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
+    if [[ -z "${LATEST_TAG}" ]]; then
+        if [[ "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
+            LATEST_TAG="${AF_TARGET_VERSION:-v0.10.0}"
+        else
+            print_error "Failed to discover latest GitHub release for Notifiarr/notifiarr"
+            exit 1
+        fi
+    fi
+
+    ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | jq -r \
+        --arg binary "notifiarr.${N_GZ_ARCH}.linux.gz" \
+        --arg legacy "linux.${N_TAR_ARCH}.tar.gz" \
+        '[
+            (.assets[]? | select(.name == $binary) | .browser_download_url),
+            (.assets[]? | select(.name | endswith($legacy)) | .browser_download_url)
+        ][0] // empty' || true)"
+    if [[ -z "${ASSET_URL}" ]]; then
+        if [[ -z "${RELEASE_JSON}" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
+            ASSET_URL="https://github.com/Notifiarr/notifiarr/releases/download/${LATEST_TAG}/notifiarr.${N_GZ_ARCH}.linux.gz"
+        else
+            print_error "No supported Linux release asset for ${ARCH} found in Notifiarr ${LATEST_TAG}"
+            exit 1
+        fi
+    fi
+    if [[ "${ASSET_URL}" != https://* ]]; then
+        print_error "Refusing non-HTTPS Notifiarr release asset URL: ${ASSET_URL}"
+        exit 1
+    fi
+    ASSET_PATH="${ASSET_URL%%\?*}"
+    case "${ASSET_PATH}" in
+        *.tar.gz)
+            ASSET_FORMAT="tar.gz"
+            TMP_SUFFIX=".tar.gz"
+            ;;
+        *.gz)
+            ASSET_FORMAT="gz"
+            TMP_SUFFIX=".gz"
+            ;;
+        *)
+            print_error "Unsupported Notifiarr release asset format: ${ASSET_URL}"
+            exit 1
+            ;;
+    esac
+
+    report_progress 65 "Downloading ${APP_NAME} (${LATEST_TAG})..."
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    TMP_ARCHIVE="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/notifiarr-XXXXXX${TMP_SUFFIX}")"
+    trap 'rm -f -- "${TMP_ARCHIVE:-}"; [[ -z "${TMP_DIR:-}" ]] || rm -rf -- "${TMP_DIR}"' EXIT
+    TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/notifiarr-extract-XXXXXX")"
+    af_logged download_file "${ASSET_URL}" "${TMP_ARCHIVE}"
+
+    if [[ "${ASSET_FORMAT}" == "tar.gz" ]]; then
+        af_validate_tar_archive "${TMP_ARCHIVE}"
+        af_logged tar --no-same-owner --no-same-permissions -xzf "${TMP_ARCHIVE}" -C "${TMP_DIR}"
+        EXTRACTED_BIN="$(find "${TMP_DIR}" -type f -name "notifiarr" -print -quit)"
+    else
+        if ! gzip -dc "${TMP_ARCHIVE}" > "${TMP_DIR}/notifiarr"; then
+            log_error "Failed to decompress notifiarr gzip binary"
+            exit 1
+        fi
+        EXTRACTED_BIN="${TMP_DIR}/notifiarr"
+    fi
+    rm -f -- "${TMP_ARCHIVE}"
+    TMP_ARCHIVE=""
+    if [[ -n "${EXTRACTED_BIN}" && -f "${EXTRACTED_BIN}" && ! -L "${EXTRACTED_BIN}" && -s "${EXTRACTED_BIN}" ]]; then
+        chmod 755 "${EXTRACTED_BIN}"
+        stage_app_archive "$TMP_DIR" "$BIN_PATH" "${EXTRACTED_BIN#"$TMP_DIR"/}" "$CONFIG_DIR" "$PACKAGE_NAME" "." "$DATA_DIR" "" binary
+        TMP_DIR=""
+    else
+        log_error "Failed to extract notifiarr binary"
+        exit 1
+    fi
 fi
 
 queue_app_version "${CONFIG_DIR}/.af-version" "${LATEST_TAG#v}"
@@ -193,6 +410,32 @@ fi
 sync_servarr_toml_config "notifiarr" "${CONFIG_DIR}/notifiarr.conf" "${APP_PORT}" "${LOG_DIR}"
 
 set_config_value "${CONFIG_DIR}/notifiarr.conf" ini bind_addr "\"127.0.0.1:${APP_PORT}\""
+safe_config_python "${CONFIG_DIR}/notifiarr.conf" <<'PYEOF'
+from pathlib import Path
+import re
+import sys
+
+config = Path(sys.argv[1])
+text = safe_read_text(config)
+try:
+    import tomlkit
+except ImportError:
+    tomlkit = None
+
+if tomlkit is not None:
+    doc = tomlkit.parse(text)
+    doc["auto_update"] = "off"
+    safe_write_text(config, tomlkit.dumps(doc), 0o600)
+else:
+    updated, count = re.subn(r'(?m)^auto_update\s*=.*$', 'auto_update = "off"', text)
+    if not count:
+        m = re.search(r'(?m)^\[', text)
+        if m:
+            updated = text[:m.start()] + 'auto_update = "off"\n' + text[m.start():]
+        else:
+            updated = text.rstrip('\n') + '\nauto_update = "off"\n'
+    safe_write_text(config, updated, 0o600)
+PYEOF
 if [[ "$NOTIFIARR_NEW_CONFIG" == true || ( -n "${AF_CONFIG_PASS:-}" && "${AF_KEEP_EXISTING_SECRETS:-1}" != 1 ) ]]; then
     NOTIFIARR_UI_CREDENTIALS="${ADMIN_USER}:${AF_CONFIG_PASS:-$ADMIN_PASS}" safe_config_python "${CONFIG_DIR}/notifiarr.conf" <<'PYEOF'
 import json

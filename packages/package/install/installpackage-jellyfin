@@ -34,18 +34,33 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+JELLYFIN_CHANNEL="$(af_update_channel)"
+ARCH="$(dpkg --print-architecture)"
+JELLYFIN_COMPONENTS="main"
+if [[ "$JELLYFIN_CHANNEL" == "nightly" ]]; then
+    case "$ARCH" in
+        amd64|arm64)
+            JELLYFIN_COMPONENTS="main unstable"
+            ;;
+        *)
+            print_error "Jellyfin nightly (unstable) only provides amd64 and arm64 server packages (unsupported architecture: ${ARCH})"
+            exit 1
+            ;;
+    esac
+fi
+
 validate_config_paths /etc/apt/keyrings/jellyfin.gpg /etc/jellyfin/network.xml
 PACKAGE_NAME="${PACKAGE_NAME:-jellyfin}"
 begin_state_transaction "jellyfin" "$APP_PORT" "/health" "/var/lib/jellyfin" "/etc/jellyfin" "/etc/apt/sources.list.d/jellyfin.list" "/etc/apt/sources.list.d/jellyfin.sources" "/etc/apt/keyrings/jellyfin.gpg" "/etc/systemd/system/jellyfin.service" "/usr/lib/jellyfin" "/usr/share/jellyfin" "/usr/bin/jellyfin"
 
-prepare_apt_package_transaction /var/lib/jellyfin/.af-version jellyfin jellyfin-server jellyfin-web
-log_info "Starting installation for ${PACKAGE_NAME}..."
+prepare_apt_package_transaction --lockstep /var/lib/jellyfin/.af-version jellyfin jellyfin-server jellyfin-web
+log_info "Starting installation for ${PACKAGE_NAME} (channel: ${JELLYFIN_CHANNEL})..."
 report_progress 10 "Installing prerequisites for Jellyfin..."
 
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl gnupg ca-certificates apt-transport-https lsb-release
 
-report_progress 30 "Configuring official Jellyfin APT repository..."
+report_progress 30 "Configuring official Jellyfin APT repository (${JELLYFIN_CHANNEL})..."
 install -m 0755 -d /etc/apt/keyrings
 af_logged install_apt_signing_key https://repo.jellyfin.org/jellyfin_team.gpg.key /etc/apt/keyrings/jellyfin.gpg
 chmod 0644 /etc/apt/keyrings/jellyfin.gpg
@@ -63,13 +78,12 @@ if [[ -f /etc/os-release ]]; then
     fi
     CODENAME="${VERSION_CODENAME:-$(lsb_release -c -s 2>/dev/null || echo bookworm)}"
 fi
-ARCH="$(dpkg --print-architecture)"
 
 cat <<EOF > /etc/apt/sources.list.d/jellyfin.sources
 Types: deb
 URIs: https://repo.jellyfin.org/${DISTRO_ID}
 Suites: ${CODENAME}
-Components: main
+Components: ${JELLYFIN_COMPONENTS}
 Architectures: ${ARCH}
 Signed-By: /etc/apt/keyrings/jellyfin.gpg
 EOF
@@ -78,8 +92,21 @@ rm -f /etc/apt/sources.list.d/jellyfin.list
 
 report_progress 60 "Installing Jellyfin server..."
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -o Dpkg::Options::="--force-confmiss" -y -qq jellyfin
-verify_deb_installed jellyfin
+if [[ "$JELLYFIN_CHANNEL" == "nightly" ]]; then
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -o Dpkg::Options::="--force-confmiss" -y -qq jellyfin jellyfin-server jellyfin-web
+    verify_deb_installed jellyfin
+    JELLYFIN_VER="$(resolve_installed_apt_package_version jellyfin)"
+    if [[ -z "${AF_TARGET_VERSION:-}" && ! "$JELLYFIN_VER" =~ ^[0-9]{8,}([+~.-]|$) ]]; then
+        print_error "Jellyfin nightly (unstable) build was not resolved from repository (got ${JELLYFIN_VER})"
+        exit 1
+    fi
+    verify_deb_installed jellyfin-server "$JELLYFIN_VER"
+    verify_deb_installed jellyfin-web "$JELLYFIN_VER"
+else
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -o Dpkg::Options::="--force-confmiss" -y -qq jellyfin jellyfin-server jellyfin-web
+    verify_deb_installed jellyfin
+    JELLYFIN_VER="$(resolve_installed_apt_package_version jellyfin)"
+fi
 
 report_progress 85 "Starting and enabling Jellyfin service..."
 
@@ -95,7 +122,7 @@ seed_jellyfin_master_user ${APP_PORT}
 
 mkdir -p /var/lib/jellyfin
 VERSION_FILE=/var/lib/jellyfin/.af-version
-queue_app_version "$VERSION_FILE" "$(resolve_installed_apt_package_version jellyfin)"
+queue_app_version "$VERSION_FILE" "$JELLYFIN_VER"
 commit_app_versions
 write_lock "${PACKAGE_NAME}"
 report_progress 100 "Jellyfin installed on port ${APP_PORT}."
