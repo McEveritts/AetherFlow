@@ -18,6 +18,7 @@ else
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 
 PACKAGE_NAME="pyload"
 APP_NAME="pyload"
@@ -47,12 +48,31 @@ report_progress 10 "Preparing ${APP_NAME} installation..."
 load_master_credentials
 
 report_progress 25 "Installing Python build dependencies, libcurl, and OCR tools..."
-DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
-    curl wget jq ca-certificates build-essential \
-    python3 python3-venv python3-dev python3-pip \
-    libcurl4-openssl-dev libssl-dev libffi-dev \
+PYLOAD_APT_PKGS=(
+    curl wget jq ca-certificates build-essential
+    python3 python3-venv python3-dev python3-pip
+    libcurl4-openssl-dev libssl-dev libffi-dev
     tesseract-ocr p7zip-full unrar-free ffmpeg
+)
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    PYLOAD_APT_PKGS+=(git)
+fi
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq "${PYLOAD_APT_PKGS[@]}"
+
+PYLOAD_REPO_URL="https://github.com/pyload/pyload.git"
+PYLOAD_NIGHTLY_COMMIT=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        if [[ ! "${AF_TARGET_VERSION}" =~ ^[0-9a-fA-F]{7,40}$ ]] || [[ "${AF_TARGET_VERSION}" =~ ^[0-9]+$ && ${#AF_TARGET_VERSION} -ne 40 ]]; then
+            print_error "Invalid pyLoad nightly target commit: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        PYLOAD_NIGHTLY_COMMIT="${AF_TARGET_VERSION,,}"
+    else
+        PYLOAD_NIGHTLY_COMMIT="$(git_branch_head_commit "$PYLOAD_REPO_URL" "develop")"
+    fi
+fi
 
 if ! id -u "${APP_USER}" >/dev/null 2>&1; then
     useradd --system --user-group --create-home --home-dir "${DATA_DIR}" --shell /usr/sbin/nologin "${APP_USER}" 2>/dev/null || \
@@ -121,23 +141,47 @@ run_as_pyload_builder() {
 
 af_logged run_as_pyload_builder python3 -m venv "${STAGE_BUILD}/.venv"
 af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --no-cache-dir --upgrade pip setuptools wheel
-if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
-    TARGET_VER="${AF_TARGET_VERSION#v}"
-    af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --no-cache-dir "pyload-ng[plugins]==${TARGET_VER}" || \
-        af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --no-cache-dir "pyload-ng==${TARGET_VER}"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    STAGE_SRC="${STAGE_BUILD}/source"
+    git_stage_exact_revision "$PYLOAD_REPO_URL" "$STAGE_SRC" "$PYLOAD_NIGHTLY_COMMIT"
+    if [[ ! "${AF_STAGED_GIT_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        print_error "Unable to verify staged pyLoad nightly commit."
+        exit 1
+    fi
+    if [[ -n "${AF_TARGET_VERSION:-}" && "${AF_STAGED_GIT_COMMIT}" != "${PYLOAD_NIGHTLY_COMMIT}"* ]]; then
+        print_error "Staged pyLoad commit (${AF_STAGED_GIT_COMMIT}) does not match requested AF_TARGET_VERSION (${AF_TARGET_VERSION})"
+        exit 1
+    fi
+    chown -hRP "${APP_USER}:${APP_USER}" "$STAGE_SRC"
+    af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --no-cache-dir packaging Babel Jinja2
+    af_logged run_as_pyload_builder bash -euo pipefail -c 'cd "$1" && "$2" setup.py build_locale' _ "$STAGE_SRC" "${STAGE_BUILD}/.venv/bin/python"
+    af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --no-cache-dir "${STAGE_SRC}[plugins]" || \
+        af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --no-cache-dir "${STAGE_SRC}"
+    PYLOAD_PKG_VER="$(run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/python" -c "import importlib.metadata; print(importlib.metadata.version('pyload-ng'))" 2>/dev/null || true)"
+    if [[ -z "$PYLOAD_PKG_VER" ]]; then
+        print_error "Failed to extract pyload-ng version from ${STAGE_BUILD}/.venv"
+        exit 1
+    fi
+    PYLOAD_VER="${AF_STAGED_GIT_COMMIT}"
 else
-    af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --upgrade --no-cache-dir "pyload-ng[plugins]" || \
-        af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --upgrade --no-cache-dir pyload-ng
-fi
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        TARGET_VER="${AF_TARGET_VERSION#v}"
+        af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --no-cache-dir "pyload-ng[plugins]==${TARGET_VER}" || \
+            af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --no-cache-dir "pyload-ng==${TARGET_VER}"
+    else
+        af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --upgrade --no-cache-dir "pyload-ng[plugins]" || \
+            af_logged run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/pip" install --upgrade --no-cache-dir pyload-ng
+    fi
 
-PYLOAD_VER="$(run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/python" -c "import importlib.metadata; print(importlib.metadata.version('pyload-ng'))" 2>/dev/null || true)"
-if [[ -z "$PYLOAD_VER" ]]; then
-    print_error "Failed to extract pyload-ng version from ${STAGE_BUILD}/.venv"
-    exit 1
-fi
-if [[ -n "${AF_TARGET_VERSION:-}" && "$PYLOAD_VER" != "${AF_TARGET_VERSION#v}" ]]; then
-    print_error "Installed pyload-ng version ($PYLOAD_VER) does not match requested AF_TARGET_VERSION (${AF_TARGET_VERSION#v})"
-    exit 1
+    PYLOAD_VER="$(run_as_pyload_builder "${STAGE_BUILD}/.venv/bin/python" -c "import importlib.metadata; print(importlib.metadata.version('pyload-ng'))" 2>/dev/null || true)"
+    if [[ -z "$PYLOAD_VER" ]]; then
+        print_error "Failed to extract pyload-ng version from ${STAGE_BUILD}/.venv"
+        exit 1
+    fi
+    if [[ -n "${AF_TARGET_VERSION:-}" && "$PYLOAD_VER" != "${AF_TARGET_VERSION#v}" ]]; then
+        print_error "Installed pyload-ng version ($PYLOAD_VER) does not match requested AF_TARGET_VERSION (${AF_TARGET_VERSION#v})"
+        exit 1
+    fi
 fi
 python3 - "${STAGE_BUILD}/.venv" "${INSTALL_DIR}/.venv" <<'VENV_PYEOF'
 import os, pathlib, stat, sys
@@ -164,7 +208,7 @@ chown -hRP root:root "${STAGE_BUILD}"
 chmod -R go-w,a+rX "${STAGE_BUILD}"
 
 RUNTIME_MUTATED=1
-queue_app_version "${INSTALL_DIR}/.af-version" "${PYLOAD_VER}"
+queue_app_version "${INSTALL_DIR}/.af-version" "${PYLOAD_VER}" "${STAGE_BUILD}" "${RUNTIME_BACKUP}"
 if [[ -e "${INSTALL_DIR}" || -L "${INSTALL_DIR}" ]]; then
     mv -T "${INSTALL_DIR}" "${STAGE_BASE}/prev"
 fi
