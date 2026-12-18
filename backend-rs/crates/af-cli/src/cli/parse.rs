@@ -9,9 +9,9 @@ use super::requests::{
     build_sandbox_runner_request, build_self_update_runner_request, validate_service_request,
 };
 use super::{
-    AfCommand, ClusterCliCommand, GlobalOptions, HelpTopic, HostsCliCommand, PackageCommand,
-    ParsedInvocation, QuotaCommand, ReleaseCliCommand, ReleaseDispatchMode, SandboxCommand,
-    ServiceCommand,
+    AfCommand, ClusterCliCommand, GlobalOptions, HelpTopic, HostsCliCommand, InspectCliCommand,
+    InspectSectionName, PackageCommand, ParsedInvocation, QuotaCommand, ReleaseCliCommand,
+    ReleaseDispatchMode, SandboxCommand, ServiceCommand,
 };
 use crate::error::{CliError, CliResult};
 use af_release::ReleaseChannel;
@@ -180,6 +180,7 @@ where
         "showspace" => AfCommand::Maintenance(parse_showspace_args(rest)?),
         "hosts" | "dns" => AfCommand::Hosts(parse_hosts_subcommand(rest)?),
         "cluster" => AfCommand::Cluster(parse_cluster_subcommand(rest)?),
+        "inspect" => AfCommand::Inspect(parse_inspect_subcommand(rest)?),
 
         unknown => {
             return Err(CliError::Usage(format!(
@@ -194,6 +195,7 @@ where
 
 pub(super) fn parse_help_topic(raw: &str) -> HelpTopic {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "inspect" => HelpTopic::Inspect,
         "package" | "pkg" | "install" | "reinstall" | "remove" | "list" => HelpTopic::Package,
         "update" => HelpTopic::Update,
         "service" | "svc" | "systemctl" => HelpTopic::Service,
@@ -209,6 +211,101 @@ pub(super) fn parse_help_topic(raw: &str) -> HelpTopic {
         "cluster" | "peer" | "peers" => HelpTopic::Cluster,
         _ => HelpTopic::General,
     }
+}
+
+pub fn parse_inspect_subcommand(args: &[String]) -> CliResult<InspectCliCommand> {
+    let mut sections: Vec<InspectSectionName> = Vec::new();
+    let mut db_path: Option<PathBuf> = None;
+
+    let parse_section_list = |raw: &str, out: &mut Vec<InspectSectionName>| -> CliResult<()> {
+        if raw.trim().is_empty() {
+            return Err(CliError::Usage(
+                    "--section requires one or more section names (host, services, packages, cluster, actions, flowai, backups)"
+                        .to_string(),
+                ));
+        }
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                return Err(CliError::Validation(format!(
+                        "empty section entry in --section {:?} (valid sections: host, services, packages, cluster, actions, flowai, backups)",
+                        raw
+                    )));
+            }
+            let parsed = InspectSectionName::parse_name(token).ok_or_else(|| {
+                    CliError::Validation(format!(
+                        "unknown inspect section {:?} (valid sections: host, services, packages, cluster, actions, flowai, backups)",
+                        token
+                    ))
+                })?;
+            if !out.contains(&parsed) {
+                out.push(parsed);
+            }
+        }
+        Ok(())
+    };
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--section" | "-s" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage(
+                        "--section requires one or more section names (host, services, packages, cluster, actions, flowai, backups)"
+                            .to_string(),
+                    )
+                })?;
+                parse_section_list(val, &mut sections)?;
+                i += 2;
+            }
+            s if s.starts_with("--section=") => {
+                let val = s.strip_prefix("--section=").unwrap_or("");
+                parse_section_list(val, &mut sections)?;
+                i += 1;
+            }
+            s if s.starts_with("-s=") => {
+                let val = s.strip_prefix("-s=").unwrap_or("");
+                parse_section_list(val, &mut sections)?;
+                i += 1;
+            }
+            "--db" => {
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage("--db requires a SQLite database path".to_string())
+                })?;
+                if val.trim().is_empty() {
+                    return Err(CliError::Usage("--db path must not be empty".to_string()));
+                }
+                db_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            s if s.starts_with("--db=") => {
+                let val = s.strip_prefix("--db=").unwrap_or("");
+                if val.trim().is_empty() {
+                    return Err(CliError::Usage("--db path must not be empty".to_string()));
+                }
+                db_path = Some(PathBuf::from(val));
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::Usage(format!(
+                    "unknown flag for 'af inspect': {}",
+                    other
+                )));
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument for 'af inspect': {:?} (usage: af inspect [--section <s1[,s2...]>] [--db <path>])",
+                    other
+                )));
+            }
+        }
+    }
+
+    if sections.is_empty() {
+        sections = InspectSectionName::ALL.to_vec();
+    }
+
+    Ok(InspectCliCommand { sections, db_path })
 }
 
 pub fn parse_cluster_subcommand(args: &[String]) -> CliResult<ClusterCliCommand> {
@@ -236,7 +333,7 @@ pub fn parse_cluster_subcommand(args: &[String]) -> CliResult<ClusterCliCommand>
                         i += 2;
                     }
                     s if s.starts_with("--db=") => {
-                        let val = s.trim_start_matches("--db=");
+                        let val = s.strip_prefix("--db=").unwrap_or("");
                         if val.trim().is_empty() {
                             return Err(CliError::Usage("--db path must not be empty".to_string()));
                         }

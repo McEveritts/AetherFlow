@@ -10,8 +10,10 @@ mod parse_backup;
 mod parse_ops;
 mod requests;
 
-pub use help::render_help_text;
-pub use parse::{parse_cli_args, parse_cluster_subcommand, parse_hosts_subcommand};
+pub use help::{build_help_catalog_data, render_help_text};
+pub use parse::{
+    parse_cli_args, parse_cluster_subcommand, parse_hosts_subcommand, parse_inspect_subcommand,
+};
 pub use parse_ops::parse_byte_size_arg;
 pub use requests::{
     build_hosts_runner_request, build_package_runner_request,
@@ -69,6 +71,7 @@ pub struct ParsedInvocation {
 #[serde(rename_all = "snake_case")]
 pub enum HelpTopic {
     General,
+    Inspect,
     Package,
     Update,
     Service,
@@ -82,6 +85,26 @@ pub enum HelpTopic {
     Cluster,
 }
 
+impl HelpTopic {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HelpTopic::General => "general",
+            HelpTopic::Inspect => "inspect",
+            HelpTopic::Package => "package",
+            HelpTopic::Update => "update",
+            HelpTopic::Service => "service",
+            HelpTopic::Quota => "quota",
+            HelpTopic::Sandbox => "sandbox",
+            HelpTopic::Release => "release",
+            HelpTopic::Backup => "backup",
+            HelpTopic::Provision => "provision",
+            HelpTopic::Maintenance => "maintenance",
+            HelpTopic::Hosts => "hosts",
+            HelpTopic::Cluster => "cluster",
+        }
+    }
+}
+
 /// Typed administrative command AST for the `af` CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "domain", rename_all = "snake_case")]
@@ -92,6 +115,8 @@ pub enum AfCommand {
     Version,
     /// Check `/v1/health` on the privileged runner socket.
     Health,
+    /// Read-only host inspection across bounded, partially-degrading sections (`af inspect`).
+    Inspect(InspectCliCommand),
     /// Package management commands (`af install`, `af remove`, `af list`, `af package ...`).
     Package(PackageCommand),
     /// Systemd service control mediated by `af-runner` (`/v1/systemctl`).
@@ -120,6 +145,7 @@ impl AfCommand {
             AfCommand::Help { .. } => "help",
             AfCommand::Version => "version",
             AfCommand::Health => "health",
+            AfCommand::Inspect(_) => "inspect",
             AfCommand::Package(_) => "package",
             AfCommand::Service(_) => "service",
             AfCommand::Quota(_) => "quota",
@@ -138,6 +164,7 @@ impl AfCommand {
             AfCommand::Help { .. } => "help",
             AfCommand::Version => "version",
             AfCommand::Health => "check",
+            AfCommand::Inspect(_) => "inspect",
             AfCommand::Package(cmd) => cmd.action_name(),
             AfCommand::Service(cmd) => cmd.action_name(),
             AfCommand::Quota(cmd) => cmd.action_name(),
@@ -603,4 +630,63 @@ impl ClusterCliCommand {
             ClusterCliCommand::Diagnose { .. } => "diagnose",
         }
     }
+}
+
+/// Canonical section selector for `af inspect [--section <s1[,s2...]>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InspectSectionName {
+    Host,
+    Services,
+    Packages,
+    Cluster,
+    Actions,
+    FlowAi,
+    Backups,
+}
+
+impl InspectSectionName {
+    /// All 7 canonical inspect sections in deterministic order.
+    pub const ALL: [InspectSectionName; 7] = [
+        InspectSectionName::Host,
+        InspectSectionName::Services,
+        InspectSectionName::Packages,
+        InspectSectionName::Cluster,
+        InspectSectionName::Actions,
+        InspectSectionName::FlowAi,
+        InspectSectionName::Backups,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            InspectSectionName::Host => "host",
+            InspectSectionName::Services => "services",
+            InspectSectionName::Packages => "packages",
+            InspectSectionName::Cluster => "cluster",
+            InspectSectionName::Actions => "actions",
+            InspectSectionName::FlowAi => "flowai",
+            InspectSectionName::Backups => "backups",
+        }
+    }
+
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "host" => Some(InspectSectionName::Host),
+            "services" => Some(InspectSectionName::Services),
+            "packages" => Some(InspectSectionName::Packages),
+            "cluster" => Some(InspectSectionName::Cluster),
+            "actions" => Some(InspectSectionName::Actions),
+            "flowai" => Some(InspectSectionName::FlowAi),
+            "backups" => Some(InspectSectionName::Backups),
+            _ => None,
+        }
+    }
+}
+
+/// Read-only host inspection command (`af inspect [--section ...] [--db <path>]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectCliCommand {
+    pub sections: Vec<InspectSectionName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_path: Option<PathBuf>,
 }

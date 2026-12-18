@@ -582,6 +582,7 @@ fn listenarr_cli_discovery_exact_target_and_early_arch_failure() {
 
 #[test]
 fn rclone_cli_reads_camel_case_retained_listen_port_and_forwards_secondary_port() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempTestDir::new("cli-rclone-ports");
     let db_path = tmp.path().join("var/lib/aetherflow/aetherflow.sqlite");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
@@ -598,7 +599,16 @@ fn rclone_cli_reads_camel_case_retained_listen_port_and_forwards_secondary_port(
         Some(17572)
     );
 
-    let saved_api_port = std::env::var_os("RCLONE_API_PORT");
+    struct RestoreRclonePort(Option<std::ffi::OsString>);
+    impl Drop for RestoreRclonePort {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(val) => std::env::set_var("RCLONE_API_PORT", val),
+                None => std::env::remove_var("RCLONE_API_PORT"),
+            }
+        }
+    }
+    let _restore_api_port = RestoreRclonePort(std::env::var_os("RCLONE_API_PORT"));
     std::env::set_var("RCLONE_API_PORT", "17573");
     let ok_req = build_package_runner_request("install", "rclone", Some(17572)).unwrap();
     assert_eq!(ok_req.app_port, 17572);
@@ -615,11 +625,6 @@ fn rclone_cli_reads_camel_case_retained_listen_port_and_forwards_secondary_port(
 
     std::env::set_var("RCLONE_API_PORT", "not-a-port");
     assert!(build_package_runner_request("install", "rclone", Some(17572)).is_err());
-
-    match saved_api_port {
-        Some(val) => std::env::set_var("RCLONE_API_PORT", val),
-        None => std::env::remove_var("RCLONE_API_PORT"),
-    }
 }
 
 #[test]

@@ -110,7 +110,7 @@ pub(crate) mod marketplace;
 mod notifications;
 #[path = "outline.rs"]
 pub(crate) mod outline;
-mod services;
+pub(crate) mod services;
 mod settings;
 mod streaming;
 

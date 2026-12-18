@@ -40445,6 +40445,42 @@ html[data-touch-mode="true"] [data-ui="v2"].af-audit .af-grid tbody tr:not([data
     overflow-wrap: anywhere;
   }
 
+  [data-ui="v2"].af-inbox .af-inbox-untrusted-rationale {
+    display: grid;
+    gap: 4px;
+    padding: 8px 12px;
+    border: 1px solid var(--af-v2-border-subtle);
+    border-radius: var(--af-radius-sm);
+    background-color: var(--af-v2-surface-sunken);
+    max-width: 78ch;
+    min-width: 0;
+  }
+
+  [data-ui="v2"].af-inbox .af-inbox-untrusted-label {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--af-fg-muted);
+  }
+
+  [data-ui="v2"].af-inbox .af-inbox-untrusted-detail {
+    padding: 12px 14px;
+    border: 1px solid var(--af-v2-border-subtle);
+    border-radius: var(--af-radius-md);
+    background-color: var(--af-v2-surface-sunken);
+  }
+
+  [data-ui="v2"].af-inbox .af-inbox-untrusted-note {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--af-fg-muted);
+  }
+
+  [data-ui="v2"].af-inbox .af-inbox-untrusted-text {
+    color: var(--af-fg-muted);
+  }
+
   [data-ui="v2"].af-inbox .af-inbox-break-all {
     overflow-wrap: anywhere;
   }

@@ -4,8 +4,8 @@ FlowAI is AetherFlow's integrated AI operations layer, routing chat and diagnost
 
 ## Key Features
 
-- **Live Telemetry Context**: Injects instantaneous host hardware telemetry for administrator requests and supports diagnostic context modes (including UI-supplied `metrics_snapshot.service_health`) on the admin support endpoint.
-- **Action Approval Gate**: Intercepts AI-proposed service restarts and stops into `pending_actions` (**Approval Inbox**) for explicit administrator review before execution.
+- **Live Telemetry Context**: Injects instantaneous host hardware telemetry for administrator requests and attaches a compact installed-services grounding snapshot (canonical ID, status, and control scope) plus UI-supplied `metrics_snapshot.service_health` on the admin support endpoint (`metrics`/`full` modes).
+- **Action Approval Gate**: Parses strict structured ```` ```af-proposal ```` backtick JSON blocks for AI-proposed service restarts and stops, validates targets against the authoritative service control policy, and queues approved candidates into `pending_actions` (**Approval Inbox**) with per-source pending caps and deduplication.
 - **Multi-Provider Support**: Routes requests to Gemini, OpenAI, Anthropic, local runtimes (LM Studio, Ollama, Anthropic-Local), or a signed-in [subscription CLI](#subscription-cli-providers) (Claude Code, Codex, Gemini or Antigravity over ACP) through a single Rust abstraction layer.
 
 ## Step-by-Step Workflow
@@ -32,7 +32,7 @@ FlowAI is AetherFlow's integrated AI operations layer, routing chat and diagnost
 
 ## Architecture Overview
 
-FlowAI uses a provider-agnostic routing layer in the Rust control plane (`backend-rs/crates/af-api/src/intelligence.rs`, delegating to `intelligence/ai_providers.rs` and `intelligence/flowai.rs`) without vendor SDK lock-in.
+FlowAI uses a provider-agnostic routing layer in the Rust control plane (`backend-rs/crates/af-api/src/intelligence.rs`, delegating to `intelligence/ai_providers.rs`, `intelligence/flowai.rs`, and `intelligence/proposals.rs`) without vendor SDK lock-in.
 
 ```text
 ┌────────────────────────────────────────────────────────────────────┐
@@ -92,29 +92,33 @@ FlowAI exposes two conversation endpoints rather than separate autonomous execut
 - **Access**: Authenticated users (`admin` or standard user). Non-admin requests receive neither host telemetry nor queued `pending_actions` proposals; paid cloud providers (`gemini`, `openai`, cloud `anthropic`) default to **admin-only** (`403 AI_PROVIDER_ADMIN_ONLY`; local runtimes stay open, or set `AF_AI_ALLOW_USER_CLOUD_PROVIDERS=1` / `true`).
 
   > **`v4.0.3` boundary caveat:** `GET /api/v1/auth/mcbrowser/search?ai=true` with `>= 3` whitespace-separated words invokes `call_configured_ai` outside `AI_PROVIDER_ADMIN_ONLY` and `ai_rate_limit_middleware` (`20 req/min/IP`) when an AI provider key is stored (see [Native McBrowser](./mcbrowser.md)). Additionally, admin-only diagnostics (`POST /api/v1/admin/settings/test-ai` and legacy/admin `/api/v1/admin/ai/*` handlers) sit outside `ai_rate_limit_middleware`.
-- **Grounding**: For administrators, `af-api` injects instantaneous host hardware telemetry (CPU, memory, disks, uptime, load average) from `get_system_metrics_context()` (not historical time-series, `journald` streams, or live service status — service health is supplied by the UI inside `metrics_snapshot.service_health` on `/api/v1/auth/ai/support`).
+- **Grounding**: For administrators, `af-api` injects instantaneous host hardware telemetry (CPU, memory, disks, uptime, load average) from `get_system_metrics_context()` (not historical time-series, `journald` streams, or live service status — compact installed-services grounding and UI-supplied `metrics_snapshot.service_health` are attached on `/api/v1/auth/ai/support`).
 
 ### 2. Diagnostic Support (`POST /api/v1/auth/ai/support`)
 
 - **Access**: **Administrator-only** (non-admin callers receive HTTP `403 FORBIDDEN`).
 - **Context Modes**: `full` (metrics + logs), `logs` (logs only), or `metrics` (metrics only).
-- **Grounding**: On `metrics` and `full` modes, `build_support_prompt` unconditionally prepends instantaneous host metrics from `get_system_metrics_context()` and appends any caller-supplied `metrics_snapshot` in addition. For logs (`logs` / `full`), it uses caller-supplied `system_logs` when non-empty and falls back to the latest 25 `admin_audit_log` rows when omitted or empty (the current WASM UI sends an empty `system_logs` array).
+- **Grounding**: On `metrics` and `full` modes (toggled by the UI's **Live telemetry** switch), `build_support_prompt` prepends instantaneous host metrics from `get_system_metrics_context()`, attaches an admin-only compact installed-services grounding snapshot (`{canonical_id}: status={status}, control={scope}`, capped at 4 KiB with logs, IPs, URLs, and secrets omitted) sent to the configured AI provider, and appends any caller-supplied `metrics_snapshot`. For logs (`logs` / `full`), it wraps diagnostic lines with an explicit untrusted-data framing header, uses caller-supplied `system_logs` when non-empty, and falls back to the latest 25 non-`ai_action_proposed` `admin_audit_log` rows when omitted or empty (the current WASM UI sends an empty `system_logs` array).
 
 ---
 
 ## The Action Approval Gate
 
-LLM output is treated as untrusted. FlowAI queues detected service mutations in SQLite for human approval:
+LLM output is treated as untrusted. FlowAI queues validated service mutations in SQLite for human approval across cloud APIs, local runtimes, and tool-less sandboxed subscription CLIs without modifying CLI sandboxes:
 
-1. **Proposal & Detection**: `extract_proposed_action()` (`backend-rs/crates/af-api/src/intelligence/flowai.rs`) inspects admin replies on `chat` and `support`, extracting `restart`/`stop` directives (never `start`) for bare allowlisted names (`aetherflow-api`, `aetherflow-runner`, `apache2`, `nginx`, `postgresql`, `valkey`, `qbittorrent`, `plex`, etc.; prefixed names like `af-plex` do not match).
-   - On approval, `authorize_service_control_target` permits only `CORE_SERVICE_IDS` (`aetherflow-api`, `aetherflow-runner`, `aetherflow-frontend`, `apache2`) and `config/packages.json` catalog IDs (resolving units such as `plex` -> `plexmediaserver`), whereas non-catalog daemons (`nginx`, `postgresql`, `valkey`, `traefik`) fail closed with `403 SERVICE_CONTROL_FORBIDDEN` (`"<name> is not a managed AetherFlow service"`)—reject them in the Approval Inbox and manage them directly on the host.
-2. **Queue**: Detected proposals are inserted into `pending_actions` with `"danger_level": "warn"` and surfaced in the **Approval Inbox** tab.
-3. **Human Review & Execution**: Only when an administrator clicks **Approve & execute** (or **Approve & queue restart** for core control-plane restarts; `POST /api/v1/admin/actions/:id/approve`) does `af-api` dispatch the allowlisted service action over `/run/aetherflow/runner.sock` and record the decision in `admin_audit_log`.
+1. **Structured Proposal Parsing & Validation**: `extract_structured_proposal_detailed()` (`backend-rs/crates/af-api/src/intelligence/proposals.rs`) scans eligible administrator replies on `chat` and `support` for a single backtick-fenced code block (` ```af-proposal `) containing strict JSON (`{"action":"restart"|"stop","service":"<service-id>","reason":"<brief rationale <=280 chars>"}`, rejecting unknown fields, multiple blocks, tilde/quoted fences, and plain prose scraping). The block is stripped from the visible reply text, and when a block is rejected, deduplicated, or capped, a server-written notice is appended so the reply never misleads the administrator.
+   - Every candidate is canonicalized and checked against the shared non-lifecycle service control target validator (`validate_service_control_target` / `authorize_service_control_target`): only active core units (`aetherflow-api`, `aetherflow-runner`, `apache2`) and controllable `config/packages.json` catalog IDs (including apps such as `vaultwarden` and resolving aliases like `apache` -> `apache2` or `plexmediaserver` -> `plex`) are accepted. Unmanaged host daemons (`nginx`, `postgresql`, `valkey`, `traefik`), shared-vhost apps (`nextcloud`, `rutorrent`, `organizr`), and the legacy embedded `aetherflow-frontend` unit are rejected before queueing.
+   - **Core-Service Safety**: `stop` proposals targeting any core service (`aetherflow-api`, `aetherflow-runner`, `apache2`) are unconditionally refused. Core-service `restart` proposals are classified `"critical"` (never `"warn"`), while managed catalog `restart`/`stop` proposals are classified `"warn"`. Titles and impact descriptions are always server-owned; untrusted model rationale is secret-redacted, stripped of control and invisible bidi/format characters, and truncated at `<= 280` UTF-8 characters.
+2. **Queue, Deduplication & Per-Source Pending Cap**: Validated proposals are inserted into `pending_actions` using canonical command strings (`restart_service:<canonical>:systemd` or `stop_service:<canonical>:systemd`) via `queue_action_with_source_cap(..., deduplicate_pending=true, source_cap=Some(10))`.
+   - Duplicate pending `(source, action)` pairs are deduplicated (`AlreadyPending`).
+   - `FlowAI` is capped at **10** concurrent pending actions (`FLOWAI_MAX_PENDING_ACTIONS = 10`) within the global **50**-action ceiling (`MAX_PENDING_ACTIONS = 50`), ensuring FlowAI proposals can never starve automated `af-heal` recovery actions.
+   - Audit rows for `ai_action_proposed` are omitted from support-prompt audit fallbacks and client-supplied `system_logs`, and untrusted diagnostic text neutralizes markdown code fences and prompt section delimiters so prior AI proposals cannot echo back into future prompts.
+3. **Human Review & Execution**: Only when an administrator clicks **Approve & execute** (or **Approve & queue restart** for core control-plane restarts; `POST /api/v1/admin/actions/:id/approve`) does `af-api` re-validate the action with `validate_service_control_request` (including active package lifecycle lock checks), dispatch the allowlisted service action over `/run/aetherflow/runner.sock`, and record the decision in `admin_audit_log`.
 4. **Deferred Core Restarts**: Approving `aetherflow-api` or `aetherflow-runner` restarts queues a deferred transient unit via `af-runner`, records `job_unit` on `pending_actions`, and returns `202 Accepted` (`status: "queued"`; retries return `409 Conflict` permanently).
    - Polling `GET /api/v1/admin/services/restart/status` (by a local admin or `services: write` peer; read-only `services: read` peer grants skip mutation) reconciles `pending_actions` to `executed`, `failed`, or `unavailable` and returns `state`/`status` JSON (or `404`/`503` `UPDATE_STATUS_ERROR`).
 
 > [!WARNING]
-> Confirm the proposed target is an AetherFlow-managed unit before approving (unmanaged host daemons such as `nginx` or `postgresql` return `403 SERVICE_CONTROL_FORBIDDEN`), and expect a brief dashboard disconnect before polling `restart/status` when approving a deferred `aetherflow-api` or `aetherflow-runner` restart.
+> Treat model-supplied rationales in the Approval Inbox as untrusted diagnostic context, confirm the proposed target and impact before approving, and expect a brief dashboard disconnect before polling `restart/status` when approving a deferred `aetherflow-api` or `aetherflow-runner` restart.
 
 ---
 
@@ -346,7 +350,7 @@ Chat and Settings list the same text models, defined in the shared `af-models` c
 | `400 INSECURE_AI_ENDPOINT` | Non-loopback `http://` endpoint paired with an API key | Switch the remote endpoint to `https://`. |
 | `400 AI_SELF_TARGET_REJECTED` | AI endpoint points at `aetherflow-api`'s own host and `PORT` (default `8080`) | Point the local runtime at a distinct port (e.g., `http://127.0.0.1:8081` for `anthropic-local`, `11434` for Ollama, `1234` for LM Studio). |
 | `403 AI_PROVIDER_ADMIN_ONLY` | Non-admin user attempted to dispatch a paid cloud provider (`openai`, `gemini`, or cloud `anthropic`) | Use a local runtime (`ollama`, `lm-studio`, `anthropic-local`) or opt into non-admin cloud access via `AF_AI_ALLOW_USER_CLOUD_PROVIDERS=1`. |
-| Action not queued in Approval Inbox | Non-admin user, unsupported verb (`start`), or non-bare service name (`af-plex`) | Sign in as admin and propose `restart`/`stop` on an allowlisted managed service name (e.g., `jellyfin`, `plex`, `apache2`). |
+| Action not queued in Approval Inbox | Non-admin user, unsupported verb (`start`), core-service `stop`, unmanaged/shared-vhost target, malformed/missing `af-proposal` block, duplicate pending action, or `FlowAI` 10-item cap reached | Sign in as admin, resolve pending items if at cap, and propose `restart`/`stop` (restarts only for core services) on a controllable AetherFlow-managed service. |
 
 ---
 
@@ -372,7 +376,7 @@ Extends the chat request with optional diagnostic fields:
   "message": "string (required)",
   "context_mode": "full | logs | metrics (optional; defaults to 'full')",
   "metrics_snapshot": { "service_health": "optional object/array supplied by WASM UI alongside host telemetry" },
-  "system_logs": ["optional log lines; omitted/empty falls back to latest 25 admin_audit_log rows"]
+  "system_logs": ["optional log lines; omitted/empty falls back to latest 25 non-ai_action_proposed admin_audit_log rows"]
 }
 ```
 
@@ -394,7 +398,7 @@ Both `POST /api/v1/auth/ai/chat` and `POST /api/v1/auth/ai/support` return:
 }
 ```
 
-`proposed_action` is omitted or `null` when no allowlisted admin service `restart`/`stop` directive is detected (`stop` proposals emit `"impact": "Service will become unavailable until manually started."`).
+`proposed_action` is omitted or `null` when no valid structured `af-proposal` block is emitted, when the target/verb is rejected, when an identical FlowAI action is already pending, or when the FlowAI/global inbox cap is reached (`danger_level` is `"critical"` for core-service restarts and `"warn"` for catalog service restarts/stops; `stop` proposals emit `"impact": "Service will become unavailable until manually started."`).
 
 ### `POST /api/v1/admin/settings/test-ai` (Admin Only)
 

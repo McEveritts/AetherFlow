@@ -190,6 +190,46 @@ fn resolve_cli_reinstall_channel(
     Ok((Some(installed_ch.to_string()), false))
 }
 
+pub(crate) fn discover_package_list_entries(
+    global: &GlobalOptions,
+    installed_only: bool,
+) -> CliResult<Vec<PackageListEntry>> {
+    let mut definitions: Vec<_> = load_runner_package_definitions_in_root(global.root.as_deref())
+        .map_err(|err| CliError::PreflightOrIntegrity(err.to_string()))?
+        .collect();
+    definitions.sort_by(|left, right| left.name.cmp(&right.name));
+    definitions.dedup_by(|current, previous| current.name == previous.name);
+    let mut entries = Vec::new();
+    for def in definitions {
+        let lock_name = resolve_package_lock_name(&def.name).to_string();
+        let receipt = inspect_cli_package_receipts_for_def(global, &def.name, Some(&def))?;
+        let installed = receipt.is_installed();
+        if installed_only && !installed {
+            continue;
+        }
+        let retained_lock_path = receipt
+            .retained_receipt_present
+            .then_some(receipt.retained_path);
+        let legacy_lock_path = receipt
+            .legacy_receipt_present
+            .then_some(receipt.legacy_path)
+            .flatten();
+        entries.push(PackageListEntry {
+            package_id: def.name,
+            lock_name,
+            lock_path: receipt.canonical_path,
+            installed,
+            retained_receipt_present: receipt.retained_receipt_present,
+            retained_lock_path,
+            legacy_receipt_present: receipt.legacy_receipt_present,
+            legacy_lock_path,
+            service_name: def.service_name,
+            sandbox_profile: def.sandbox_profile,
+        });
+    }
+    Ok(entries)
+}
+
 pub(crate) fn execute_package_command(
     global: &GlobalOptions,
     cmd: &PackageCommand,
@@ -657,40 +697,7 @@ pub(crate) fn execute_package_command(
             ))
         }
         PackageCommand::List { installed_only } => {
-            let mut definitions: Vec<_> =
-                load_runner_package_definitions_in_root(global.root.as_deref())
-                    .map_err(|err| CliError::PreflightOrIntegrity(err.to_string()))?
-                    .collect();
-            definitions.sort_by(|left, right| left.name.cmp(&right.name));
-            definitions.dedup_by(|current, previous| current.name == previous.name);
-            let mut entries = Vec::new();
-            for def in definitions {
-                let lock_name = resolve_package_lock_name(&def.name).to_string();
-                let receipt = inspect_cli_package_receipts_for_def(global, &def.name, Some(&def))?;
-                let installed = receipt.is_installed();
-                if *installed_only && !installed {
-                    continue;
-                }
-                let retained_lock_path = receipt
-                    .retained_receipt_present
-                    .then_some(receipt.retained_path);
-                let legacy_lock_path = receipt
-                    .legacy_receipt_present
-                    .then_some(receipt.legacy_path)
-                    .flatten();
-                entries.push(PackageListEntry {
-                    package_id: def.name,
-                    lock_name,
-                    lock_path: receipt.canonical_path,
-                    installed,
-                    retained_receipt_present: receipt.retained_receipt_present,
-                    retained_lock_path,
-                    legacy_receipt_present: receipt.legacy_receipt_present,
-                    legacy_lock_path,
-                    service_name: def.service_name,
-                    sandbox_profile: def.sandbox_profile,
-                });
-            }
+            let entries = discover_package_list_entries(global, *installed_only)?;
 
             let installed_count = entries.iter().filter(|e| e.installed).count();
             let mut lines = vec![format!(

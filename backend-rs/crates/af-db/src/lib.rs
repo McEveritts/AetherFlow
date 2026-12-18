@@ -83,8 +83,9 @@ pub use pending_actions::{
     count_pending_actions, finalize_queued_action_by_id, finalize_queued_action_by_job_unit,
     get_pending_action_by_id, list_pending_actions, list_queued_actions_with_receipts,
     mark_action_executed, mark_action_failed, mark_action_queued, mark_action_unavailable,
-    query_pending_actions, queue_action, queue_action_if_not_pending, resolve_action,
-    PendingAction, QueueActionOutcome, MAX_PENDING_ACTIONS,
+    query_pending_actions, queue_action, queue_action_if_not_pending, queue_action_with_source_cap,
+    resolve_action, PendingAction, QueueActionOutcome, FLOWAI_MAX_PENDING_ACTIONS,
+    MAX_PENDING_ACTIONS,
 };
 pub use pool::{
     db_health_check, db_readiness_check, get_conn, get_db_path, get_read_conn,
