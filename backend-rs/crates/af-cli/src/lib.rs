@@ -4,9 +4,9 @@
 //! # Core Responsibilities
 //! 1. **Manual CLI Parser & Legacy Compatibility (`cli`)**:
 //!    Supports both legacy `packages/system/af` shorthands (`af install`, `af remove`, `af list`,
-//!    `af update`, `af upgrade`, `af -h`) and structured domain subcommands (`package`, `service`,
-//!    `quota`, `sandbox`, `release`, `backup`, `provision`, `health`) with `--json`, `--dry-run`,
-//!    `--socket`, and `--root` flags.
+//!    `af update`, `af upgrade`, `af -h`) and structured domain subcommands (`inspect`, `package`,
+//!    `service`, `quota`, `sandbox`, `release`, `backup`, `provision`, `maintenance`, `hosts`,
+//!    `cluster`, `health`) with `--json`, `--dry-run`, `--socket`, and `--root` flags.
 //! 2. **Privileged Runner Unix Socket Client (`client`)**:
 //!    Dispatches validated `af-models` IPC structs (`PackageRunnerRequest`, `SystemctlRequest`,
 //!    `QuotaRunnerRequest`, `SandboxRunnerRequest`, `SelfUpdateRequest`) over `/run/aetherflow/runner.sock`
@@ -14,11 +14,12 @@
 //! 3. **Release Engine & Self-Update Integration**:
 //!    Reuses `af-release` (`ReleaseConfig`, `ReleaseEngine`, `ReleaseOptions`, `validate_self_update_request`)
 //!    and `af-runner`'s `/v1/self-update` contract without inventing custom wire formats.
-//! 4. **Host Backup & Non-Destructive Restore Preflight**:
+//! 4. **Host Backup, Restore Preflight & Confirmed Staged Restore**:
 //!    Reuses `af-host` (`create_host_archive_backup`, `create_sqlite_snapshot_backup`,
 //!    `list_backup_inventory`, `verify_backup_artifact`, `preflight_tar_gz_archive`,
-//!    `preflight_restore_directory`, `plan_restore_from_manifest`, `execute_destructive_restore`)
-//!    while keeping live destructive restore (`af backup restore`) explicitly unsupported.
+//!    `preflight_restore_directory`, `plan_restore_from_manifest`, `execute_destructive_restore`,
+//!    `execute_staged_restore`) — failing closed on unconfirmed `af backup restore` and supporting
+//!    live staged restore only when explicitly confirmed via `--confirm-destructive-restore`.
 //! 5. **Resumable Provisioning Foundation (`provision`)**:
 //!    Persists `# STATE_VERSION=2` step completion (`/install/.aetherflow.state`), atomic key-value
 //!    configuration (`/install/.aetherflow.conf`), PID lockfile (`/var/run/aetherflow-setup.lock`),
@@ -30,22 +31,30 @@ pub mod client;
 mod commands;
 pub mod error;
 pub mod provision;
+pub(crate) mod redact;
 
 pub use cli::{
-    build_hosts_runner_request, build_package_runner_request,
+    build_help_catalog_data, build_hosts_runner_request, build_package_runner_request,
     build_package_runner_request_with_target, build_quota_runner_request,
     build_release_engine_options, build_sandbox_runner_request, build_self_update_runner_request,
-    parse_byte_size_arg, parse_cli_args, parse_cluster_subcommand, render_help_text,
-    resolve_package_lock_name, validate_service_request, AfCommand, BackupCliCommand,
-    BackupCreateKind, ClusterCliCommand, GlobalOptions, HelpTopic, HostsCliCommand,
-    MaintenanceCliCommand, PackageCommand, ParsedInvocation, ProvisionCliCommand, QuotaCommand,
-    ReleaseCliCommand, ReleaseDispatchMode, SandboxCommand, ServiceCommand,
-    ALLOWED_SYSTEMCTL_ACTIONS,
+    parse_byte_size_arg, parse_cli_args, parse_cluster_subcommand, parse_inspect_subcommand,
+    render_help_text, resolve_package_lock_name, validate_service_request, AfCommand,
+    BackupCliCommand, BackupCreateKind, ClusterCliCommand, GlobalOptions, HelpTopic,
+    HostsCliCommand, InspectCliCommand, InspectSectionName, MaintenanceCliCommand, PackageCommand,
+    ParsedInvocation, ProvisionCliCommand, QuotaCommand, ReleaseCliCommand, ReleaseDispatchMode,
+    SandboxCommand, ServiceCommand, ALLOWED_SYSTEMCTL_ACTIONS,
 };
 pub use client::{
     format_human_progress_line, parse_package_stream_body, parse_package_stream_line,
     PackageExecutionReceipt, PackageStreamAccumulator, PackageStreamEvent, RunnerClientTransport,
     UnixSocketRunnerClient, MAX_PACKAGE_STREAM_LINE_CARRY_BYTES, MAX_RETAINED_PACKAGE_LOG_LINES,
+};
+pub use commands::inspect::{
+    ActionsSectionData, BackupsSectionData, ClusterSectionData, FlowAiApiKeysConfigured,
+    FlowAiCliProvidersData, FlowAiSectionData, HostInspectReport, HostSectionData,
+    InspectBackupLatest, InspectPeerLinkSummary, InspectPendingActionItem, InspectSection,
+    InspectSummary, InspectWireGuardSummary, PackagesSectionData, SectionStatus, ServiceUnitStatus,
+    ServicesSectionData, CORE_SERVICE_UNITS, INSPECT_PENDING_ACTIONS_CAP, INSPECT_SCHEMA_VERSION,
 };
 pub use error::{CliError, CliExitCode, CliResponseEnvelope, CliResult};
 pub use provision::{
@@ -73,6 +82,7 @@ pub use af_host::{
 
 use commands::backup::execute_backup_command;
 use commands::cluster::execute_cluster_command;
+use commands::inspect::execute_inspect_command;
 use commands::ops::{
     execute_hosts_command, execute_maintenance_command, execute_quota_command,
     execute_sandbox_command, execute_service_command,
@@ -143,11 +153,12 @@ fn execute_command_inner(
     match command {
         AfCommand::Help { topic } => {
             let text = render_help_text(*topic);
+            let data = build_help_catalog_data(*topic);
             Ok(CliResponseEnvelope::success(
                 "help",
                 "help",
                 text,
-                Some(json!({ "topic": topic })),
+                Some(data),
             ))
         }
         AfCommand::Version => {
@@ -201,6 +212,7 @@ fn execute_command_inner(
                 })),
             ))
         }
+        AfCommand::Inspect(inspect_cmd) => execute_inspect_command(global, inspect_cmd, transport),
         AfCommand::Package(pkg_cmd) => execute_package_command(global, pkg_cmd, transport),
         AfCommand::Service(svc_cmd) => execute_service_command(global, svc_cmd, transport),
         AfCommand::Quota(quota_cmd) => execute_quota_command(global, quota_cmd, transport),

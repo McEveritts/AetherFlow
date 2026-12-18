@@ -1,3 +1,13 @@
+## Nightly Patch Notes — December 17, 2026 — v4.1.0
+
+**Before you upgrade:** nothing to do first.
+
+- **Structured FlowAI service proposals, Approval Inbox sub-caps, and compact service grounding:** replaces regex prose scraping in FlowAI with a strict backtick-fenced `af-proposal` JSON block (`{"action":"restart"|"stop","service":"<id>","reason":"..."}`) validated against AetherFlow's shared service-control target rules (live 82-app catalog + active core units, rejecting unmanaged daemons, shared-vhost apps, and the legacy embedded `aetherflow-frontend` unit). Active core units (`aetherflow-api`, `aetherflow-runner`, `apache2`) refuse `stop` proposals and classify `restart` proposals as `critical` with server-owned title and impact text; FlowAI proposals are deduplicated and capped at 10 of 50 pending Approval Inbox slots so they cannot starve `af-heal`. Support mode excludes `ai_action_proposed` rows from audit-log context and client log snippets, neutralizes markdown fences/section markers in untrusted diagnostic logs, and attaches a compact admin-only installed-services grounding summary when **Live telemetry** is enabled (leaving subscription CLI Landlock/seccomp sandboxes unchanged and tool-less).
+- **Approval Inbox untrusted AI rationale labeling:** reorders Approval Inbox rows and detail views to lead with server-derived action, status, risk, target, and source metadata before displaying rationale, labels `FlowAI` (and future `WebMCP`) rationale explicitly as untrusted plain text across all 6 locales, and verifies canonical `restart_service:<id>:systemd` / `stop_service:<id>:systemd` presentation.
+- **Unified `af inspect --json`, `af help --json` capability catalog, and shared CLI redactor:** adds `af inspect [--section host|services|packages|cluster|actions|flowai|backups] [--db <path>] --json` with per-section graceful degradation (`ok`/`degraded`/`unavailable`/`skipped`), symlink-safe `--root` confinement, WAL-safe `--dry-run`, non-decrypting `enc:v1:` API key detection (without loading `AES_MASTER_KEY`), concise single-line JSON `message`, and omission of untrusted free-text fields (`reason`, `execution_log`, `last_error`, audit `detail`) by default. Enriches `af help --json` with structured `commands`, `global_flags`, and `exit_codes`, and consolidates extended secret redaction (adding emails and provider API key prefixes) across `af cluster diagnose` and `af inspect`.
+
+---
+
 ## Nightly Patch Notes — December 14, 2026 — v4.1.0
 
 **Before you upgrade:** nothing to do first. If you plan to turn off hardware decoding in Jellyfin so offloaded jobs can use the item below, upgrade every transcode worker and the controller first: controllers only send those jobs to workers that report they can take them.

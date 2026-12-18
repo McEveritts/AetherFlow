@@ -34,7 +34,7 @@
 | `--socket <path>` | Override the privileged runner Unix socket path (default: `/run/aetherflow/runner.sock` or `AETHERFLOW_RUNNER_SOCK`) |
 | `--root <dir>` | Override the filesystem root for isolated inspection, testing, backup preflight, or staging |
 | `--dry-run`, `-n` | Validate arguments and compute execution plans without mutating live services or disk state |
-| `-h`, `--help`, `af help [topic]` | Display general or topic-specific usage help |
+| `-h`, `--help`, `af help [topic]` | Display general or topic-specific usage help; with `--json`, emit the structured capability catalog (`topic`, `binary`, `version`, `global_flags`, `commands`, `exit_codes`) |
 | `-V`, `--version`, `af version` | Display binary version and target platform metadata |
 
 ### Deterministic Exit Codes (`CliExitCode`)
@@ -236,6 +236,39 @@ Inspects read-only Peer Clustering state for a peer link matched by exact `id`, 
   - **Transcode worker (`transcode_worker`)**: Shows worker configuration, enabled state, weight, `max_jobs`, FFmpeg version, encoders, render node, `parity_ok`/`parity_error`, and up to 10 recent transcode jobs.
   - **Audit trail (`audit`)**: Includes up to 20 most recent redacted audit entries related to the peer link or its grants.
 
+### 11. Read-Only Host Inspection (`af inspect`) & Capability Catalog (`af help --json`)
+
+```bash
+af inspect [--section <s1[,s2...]>] [--db <path>] [--json] [--socket <path>] [--root <dir>] [--dry-run]
+af help [topic] --json
+```
+
+#### `af inspect`
+
+Collects a bounded, machine-readable read-only snapshot (`HostInspectReport`, `schema_version: 1`) across 7 canonical sections (`host`, `services`, `packages`, `cluster`, `actions`, `flowai`, `backups`), designed for operators and automation wrappers:
+
+- **Section Filtering**: Repeat `--section` / `-s` and/or pass comma-separated values (e.g., `af inspect --section host,actions` or `af inspect -s host -s flowai`). Omitting `--section` runs all 7 sections in canonical order. Unknown or empty section names fail validation with exit code `2`.
+- **Per-Section Partial Degradation**: Each requested section is returned inside an `InspectSection<T>` envelope (`status`: `"ok" | "degraded" | "unavailable" | "skipped"`, optional redacted `reason`, optional typed `data`). Runner socket `EACCES`/offline errors or missing/unreadable SQLite databases degrade only the affected sections instead of failing the entire command (exit code remains `0`).
+- **Concise `--json` Envelope Message**: When `--json` is set, `CliResponseEnvelope.message` is a single-line summary (e.g., `"Host inspection complete: 7/7 ok"` or `"Host inspection complete: 2/7 ok, 1 degraded, 4 unavailable"`), while human mode prints a structured multi-section summary.
+- **Symlink-Safe `--root` Enforcement**: When `--root` (or an isolated root) is active, `--db` and resolved DB paths are validated with `af_models::validate_path_within_isolated_root`, `ensure_no_symlink_ancestors`, and an explicit leaf `fs::symlink_metadata` non-symlink check before opening SQLite; symlink escapes and out-of-root paths fail closed with exit code `2`.
+- **WAL Sidecar Note & `--dry-run`**: Live read-only SQLite inspection (`SQLITE_OPEN_READ_ONLY`) of a WAL-mode database may create or update `-shm`/`-wal` sidecar files; every report includes an explicit `wal_sidecar_note`. Passing `--dry-run` validates and resolves `--db` and `--socket` paths without opening SQLite (zero `-shm`/`-wal` creation) and without contacting the runner socket.
+- **Untrusted Free-Text, Log & Secret Omission**:
+  - `services`: Probes active core units (`aetherflow-api`, `aetherflow-runner`, `apache2`) via `/v1/systemctl` `status`, extracting only a redacted, truncated single-line status (`Active:` summary) with **no raw journal dumps** (excluding the disabled legacy `aetherflow-frontend.service` so current v4 hosts do not report false `degraded` status). There is intentionally **no `af logs` command**.
+  - `cluster`: Reports only `{ id, name, state, internal_state, wg_peer_owned, rtt_ms, consecutive_failures }` plus WireGuard `afpeer0` interface/peer count summary — strictly omitting `last_error`, audit `detail`, tokens, and keys.
+  - `actions`: Reports pending approval-gate counts and up to 50 pending items containing only `{ id, classification, source, action, status, created_at }` — explicitly omitting untrusted free-text `reason` and `execution_log`.
+  - `flowai`: Dynamically inspects `settings` (`id = 1`) via `PRAGMA table_info(settings)` so minimal/older schemas never fail, reporting provider/model/CLI flags and boolean `api_keys_configured` (`gemini`, `openai`, `anthropic`) inferred strictly from non-empty / `enc:v1:` payload presence without ever loading `AES_MASTER_KEY` or decrypting/returning key values.
+  - `packages` & `backups`: Reuse `af-cli`'s package lockfile discovery (`catalog_count`, `installed_count`, sorted `installed_ids`, retained/legacy receipt counts) and `af_host::list_backup_inventory` (`backup_dir`, `count`, `latest`).
+  - Shared redaction (`af_cli::redact`) scrubs emails (preserving systemd template unit names such as `wg-quick@afpeer0.service` and `user@1000.service`), provider API key prefixes (`sk-…`, `AIza…`, `gh[pousr]_…`), WireGuard keys, `afpair1:` strings, Bearer tokens, KV secrets, and 64+ char hex digests from diagnostic errors and summaries.
+
+#### `af help [topic] --json` Capability Catalog
+
+Passing `--json` to `af help` or `af help <topic>` populates `CliResponseEnvelope.data` with a deterministic capability catalog:
+
+- `topic`, `binary` (`"af"`), and `version` (`env!("CARGO_PKG_VERSION")`)
+- `global_flags`: Structured definitions for `--json`, `--socket`, `--root`, `--dry-run`/`-n`, `-h`/`--help`, and `-V`/`--version`
+- `commands`: Structured domain list (all domains for `general`, or filtered to `<topic>` such as `af help inspect --json`), each with `domain`, `aliases`, `summary`, `read_only`, `mutates_host`, and `subcommands`
+- `exit_codes`: Complete list of every `CliExitCode` variant (`code`, `slug`, `meaning`)
+
 ---
 
 ## Remaining Intentional Boundaries
@@ -246,9 +279,11 @@ Inspects read-only Peer Clustering state for a peer link matched by exact `id`, 
    Rust implements 14 of the 34 canonical steps in `af_cli::provision::CANONICAL_ALL_STEPS`; Bash retains the 20 interactive/repository/Apache/TLS/FFmpeg steps (including `repos`, `updates`, `depends`, `apacheconf`, `fix_cert`, `installftpd`, and `ffmpeg`) in `setup/modules/`.
 3. **Unconfirmed Live Root Restore**:
    Live `af backup restore` refuses unconfirmed non-dry-run invocations (`DestructiveRestoreUnsupported`, exit code `6`); see [Section 6](#6-host-backup--coordinated-staged-restore-af-backup).
+4. **No Raw Log Streaming (`af logs` Omitted)**:
+   Raw journal/log dumping is intentionally excluded from `af` to prevent prompt-injection and credential-leakage exposure in automated workflows.
 
 ---
 
 ## Isolated Linux Validation
 
-`cargo test --manifest-path backend-rs/Cargo.toml -p af-cli --locked` validates CLI parsing, runner IPC requests, incremental progress streaming, backup/staged-restore commands, maintenance commands (`tune`, `sentinel`, `clean-logs`, `showspace`), hosts reconciliation, read-only `af cluster diagnose` reporting, and all 14 Rust-native provisioning steps in isolated roots. See also [Testing AetherFlow](./testing.md) and [Privileged Guest Drills](./v4-privileged-testing.md).
+`cargo test --manifest-path backend-rs/Cargo.toml -p af-cli --locked` validates CLI parsing, runner IPC requests, incremental progress streaming, backup/staged-restore commands, maintenance commands (`tune`, `sentinel`, `clean-logs`, `showspace`), hosts reconciliation, read-only `af cluster diagnose` and `af inspect` reporting (including partial degradation, WAL dry-run safety, symlink confinement, and redaction), `af help --json` capability catalog output, and all 14 Rust-native provisioning steps in isolated roots. See also [Testing AetherFlow](./testing.md) and [Privileged Guest Drills](./v4-privileged-testing.md).

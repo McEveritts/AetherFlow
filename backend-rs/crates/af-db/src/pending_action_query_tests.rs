@@ -257,7 +257,15 @@ fn queue_action_enforces_typed_outcomes_hidden_pending_cap_and_write_rejection()
     let mut conn = connection();
 
     assert_eq!(
-        queue_action_with_connection(&mut conn, "safe", "FlowAI", "noop", "safe check", false),
+        queue_action_with_connection(
+            &mut conn,
+            "safe",
+            "FlowAI",
+            "noop",
+            "safe check",
+            false,
+            None,
+        ),
         QueueActionOutcome::SkippedSafe
     );
     assert_eq!(count_pending_actions_with_connection(&conn).unwrap(), 0);
@@ -294,7 +302,8 @@ fn queue_action_enforces_typed_outcomes_hidden_pending_cap_and_write_rejection()
             "FlowAI",
             "Restart apache2",
             "cap blocked",
-            false
+            false,
+            None,
         ),
         QueueActionOutcome::CapacityReached {
             pending_count: MAX_PENDING_ACTIONS,
@@ -315,6 +324,7 @@ fn queue_action_enforces_typed_outcomes_hidden_pending_cap_and_write_rejection()
         "systemctl restart fixture-main",
         "heal",
         true,
+        None,
     );
     let action_id = queued.queued_action_id().expect("expected positive row id");
     assert!(action_id > 0);
@@ -325,7 +335,8 @@ fn queue_action_enforces_typed_outcomes_hidden_pending_cap_and_write_rejection()
             "af-heal",
             "systemctl restart fixture-main",
             "heal dup",
-            true
+            true,
+            None,
         ),
         QueueActionOutcome::AlreadyPending
     );
@@ -336,7 +347,8 @@ fn queue_action_enforces_typed_outcomes_hidden_pending_cap_and_write_rejection()
             "FlowAI",
             "Restart apache2",
             "cap restored",
-            false
+            false,
+            None,
         ),
         QueueActionOutcome::CapacityReached {
             pending_count: MAX_PENDING_ACTIONS,
@@ -362,6 +374,7 @@ fn queue_action_enforces_typed_outcomes_hidden_pending_cap_and_write_rejection()
         "Restart apache2",
         "rejected write",
         false,
+        None,
     );
     assert!(matches!(rejected, QueueActionOutcome::DbError(_)));
     assert_eq!(rejected.queued_action_id(), None);
@@ -381,6 +394,7 @@ fn queue_action_enforces_typed_outcomes_hidden_pending_cap_and_write_rejection()
         "Restart apache2",
         "read only",
         false,
+        None,
     );
     assert!(matches!(ro_err, QueueActionOutcome::DbError(_)));
     assert_eq!(ro_err.queued_action_id(), None);
@@ -449,6 +463,7 @@ fn queue_action_immediate_transaction_enforces_cap_across_competing_writers() {
                 &format!("Restart worker-{idx}"),
                 "concurrent cap test",
                 false,
+                None,
             )
         }));
     }
@@ -489,6 +504,7 @@ fn queue_action_immediate_transaction_enforces_cap_across_competing_writers() {
         "Restart locked",
         "locked test",
         false,
+        None,
     );
     assert!(matches!(busy, QueueActionOutcome::DbError(_)));
     assert_eq!(busy.queued_action_id(), None);
@@ -507,6 +523,120 @@ fn queue_action_immediate_transaction_enforces_cap_across_competing_writers() {
     drop(contender);
     drop(locker);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flowai_source_cap_and_dedup_isolate_af_heal_capacity() {
+    let mut conn = connection();
+
+    // Seed resolved FlowAI rows to confirm history does not count toward FLOWAI_MAX_PENDING_ACTIONS.
+    for idx in 1..=25i64 {
+        conn.execute(
+            "INSERT INTO pending_actions (classification, source, action, reason, status, created_at) \
+             VALUES ('warn', 'FlowAI', ?1, 'resolved history', 'executed', '2026-01-01')",
+            params![format!("restart_service:history-{idx}:systemd")],
+        )
+        .unwrap();
+    }
+
+    // Queue up to FLOWAI_MAX_PENDING_ACTIONS (10) distinct FlowAI proposals.
+    let mut first_id = 0i64;
+    for idx in 1..=FLOWAI_MAX_PENDING_ACTIONS {
+        let action = format!("restart_service:svc-{idx}:systemd");
+        let outcome = queue_action_with_connection(
+            &mut conn,
+            "warn",
+            "FlowAI",
+            &action,
+            "service degraded",
+            true,
+            Some(FLOWAI_MAX_PENDING_ACTIONS),
+        );
+        let id = outcome.queued_action_id().expect("expected queued row id");
+        if idx == 1 {
+            first_id = id;
+        }
+    }
+
+    // Duplicate (source, action) returns AlreadyPending rather than inserting a second row.
+    assert_eq!(
+        queue_action_with_connection(
+            &mut conn,
+            "warn",
+            "FlowAI",
+            "restart_service:svc-1:systemd",
+            "duplicate attempt",
+            true,
+            Some(FLOWAI_MAX_PENDING_ACTIONS),
+        ),
+        QueueActionOutcome::AlreadyPending
+    );
+
+    // 11th distinct FlowAI action hits the FlowAI per-source cap (10/10).
+    assert_eq!(
+        queue_action_with_connection(
+            &mut conn,
+            "warn",
+            "FlowAI",
+            "restart_service:svc-11:systemd",
+            "over flowai cap",
+            true,
+            Some(FLOWAI_MAX_PENDING_ACTIONS),
+        ),
+        QueueActionOutcome::CapacityReached {
+            pending_count: FLOWAI_MAX_PENDING_ACTIONS,
+            limit: FLOWAI_MAX_PENDING_ACTIONS,
+        }
+    );
+
+    // af-heal (source_cap = None) still queues cleanly while FlowAI is capped.
+    let heal_id = queue_action_with_connection(
+        &mut conn,
+        "warn",
+        "af-heal",
+        "restart_service:sonarr:systemd",
+        "automated health check",
+        true,
+        None,
+    )
+    .queued_action_id()
+    .expect("af-heal must not be starved by FlowAI sub-cap");
+    assert!(heal_id > 0);
+    assert_eq!(
+        queue_action_with_connection(
+            &mut conn,
+            "warn",
+            "af-heal",
+            "restart_service:sonarr:systemd",
+            "duplicate heal",
+            true,
+            None,
+        ),
+        QueueActionOutcome::AlreadyPending
+    );
+
+    // Resolving one FlowAI pending row allows both re-queueing that resolved action and freeing a slot.
+    conn.execute(
+        "UPDATE pending_actions SET status = 'rejected' WHERE id = ?1",
+        params![first_id],
+    )
+    .unwrap();
+    let requeued_id = queue_action_with_connection(
+        &mut conn,
+        "warn",
+        "FlowAI",
+        "restart_service:svc-1:systemd",
+        "re-proposed after reject",
+        true,
+        Some(FLOWAI_MAX_PENDING_ACTIONS),
+    )
+    .queued_action_id()
+    .expect("resolved action must be queueable again");
+    assert!(requeued_id > first_id);
+    assert_eq!(
+        count_pending_actions_with_connection(&conn).unwrap(),
+        FLOWAI_MAX_PENDING_ACTIONS + 1
+    );
 }
 
 #[test]

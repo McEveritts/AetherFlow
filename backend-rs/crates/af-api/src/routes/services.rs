@@ -101,17 +101,18 @@ pub(super) async fn get_outline_manager_config(
 }
 
 #[derive(Clone, Deserialize)]
-pub(super) struct ServiceControlReq {
-    pub(super) action: String,
+pub(crate) struct ServiceControlReq {
+    pub(crate) action: String,
     #[serde(default)]
-    pub(super) managed_by: String,
+    pub(crate) managed_by: String,
     #[serde(default)]
-    pub(super) process: String,
+    pub(crate) process: String,
 }
 
-/// Validates a Services control request before any privileged command runs.
-/// Returns the exact target to control, or an `(status, code, message)` error.
-pub(super) fn validate_service_control_request(
+/// Validates a Services control target and manager policy without checking live
+/// package lifecycle jobs. Returns the exact authorized target to control, or an
+/// `(status, code, message)` error.
+pub(crate) fn validate_service_control_target(
     name: &str,
     req: &ServiceControlReq,
 ) -> Result<String, (StatusCode, &'static str, String)> {
@@ -164,6 +165,16 @@ pub(super) fn validate_service_control_request(
     {
         return Err(shared_vhost_error(&target));
     }
+    Ok(target)
+}
+
+/// Validates a Services control request before any privileged command runs.
+/// Returns the exact target to control, or an `(status, code, message)` error.
+pub(super) fn validate_service_control_request(
+    name: &str,
+    req: &ServiceControlReq,
+) -> Result<String, (StatusCode, &'static str, String)> {
+    let target = validate_service_control_target(name, req)?;
     // Lifecycle jobs stop, replace, and restart units themselves. A manual
     // control in the middle would race the installer (for example starting an
     // old binary during an atomic swap or undoing an update pre-stop).

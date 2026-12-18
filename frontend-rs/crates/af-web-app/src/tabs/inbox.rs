@@ -31,6 +31,9 @@ const ENVELOPE_KEYS: &[&str] = &[
     "payload",
 ];
 
+const FALLBACK_TARGET_SCOPE: &str =
+    "Scope is defined by the complete action payload below; inspect it before approval.";
+
 fn text(value: &Value, key: &str) -> String {
     match &value[key] {
         Value::String(s) => s.clone(),
@@ -239,6 +242,13 @@ fn decision_title(locale: &str, raw_action: &str) -> String {
     af_web_core::i18n::translate_with(locale, key, &[("service", &name)])
 }
 
+fn is_ai_proposal_source(source: &str) -> bool {
+    matches!(
+        source.trim().to_ascii_lowercase().as_str(),
+        "flowai" | "webmcp"
+    )
+}
+
 fn is_core_deferred_restart(operation: &str, target: &str) -> bool {
     operation.eq_ignore_ascii_case("restart")
         && matches!(
@@ -279,7 +289,39 @@ fn target_summary(value: &Value) -> String {
     if parts.len() == 2 || (parts.len() == 3 && parts[0] == "systemctl") {
         return parts.last().unwrap_or(&"").to_string();
     }
-    "Scope is defined by the complete action payload below; inspect it before approval.".into()
+    FALLBACK_TARGET_SCOPE.into()
+}
+
+fn server_action_summary(locale: &str, action: &Value) -> String {
+    let raw_action = text(action, "action");
+    let title = decision_title(locale, &raw_action);
+    let breakdown = analyze_action(action);
+    let risk_label = af_web_core::i18n::translate(locale, breakdown.risk_level);
+    let mut parts = Vec::with_capacity(5);
+    if !title.trim().is_empty() {
+        parts.push(title);
+    }
+    let raw_target = breakdown.target.trim();
+    if !raw_target.is_empty() && raw_target != FALLBACK_TARGET_SCOPE {
+        let translated_target = af_web_core::i18n::translate(locale, raw_target);
+        if parts
+            .first()
+            .is_none_or(|first| !first.eq_ignore_ascii_case(&translated_target))
+        {
+            parts.push(translated_target);
+        }
+    }
+    if let Some(manager) = breakdown.manager {
+        parts.push(manager);
+    }
+    parts.push(risk_label);
+    if breakdown.core_impact {
+        parts.push(af_web_core::i18n::translate(
+            locale,
+            "Inbox.coreImpactSummary",
+        ));
+    }
+    parts.join(" · ")
 }
 
 fn format_parameter_value(value: &Value) -> Option<String> {
@@ -981,14 +1023,18 @@ fn ApprovalInbox() -> impl IntoView {
                                         .map(|action| {
                                             let classification = risk(&action);
                                             let status_str = text(&action, "status");
+                                            let source_str = text(&action, "source");
+                                            let is_ai_source = is_ai_proposal_source(&source_str);
+                                            let action_id = text(&action, "id");
                                             let exec_log = text(&action, "execution_log");
                                             let job_unit = text(&action, "job_unit");
                                             let reason_str = text(&action, "reason");
                                             let created_at = text(&action, "created_at");
-                                            let title = decision_title(&crate::tabs::l10n::locale(context), &text(&action, "action"));
+                                            let locale_str = crate::tabs::l10n::locale(context);
+                                            let title = decision_title(&locale_str, &text(&action, "action"));
                                             let target = target_summary(&action);
-                                            let review = action.clone();
-                                            let source_action = action.clone();
+                                            let review_aria = action.clone();
+                                            let review = action;
                                             view! {
                                                 <section class="af-row af-inbox-row">
                                                     <div class="af-inbox-row-main">
@@ -1005,18 +1051,13 @@ fn ApprovalInbox() -> impl IntoView {
                                                                     {move || tt(context, classification)}
                                                                 </span>
                                                             </div>
-                                                            {(!reason_str.trim().is_empty()).then(|| view! {
-                                                                <p class="af-inbox-row-reason">
-                                                                    {reason_str}
-                                                                </p>
-                                                            })}
                                                             <div class="af-inbox-row-meta">
                                                                 <span class="af-inbox-target">{tt(context, &target)}</span>
                                                                 <span class="af-inbox-meta-item">
-                                                                    {move || format!(
+                                                                    {format!(
                                                                         "{} · #{}",
-                                                                        tt(context, &text(&source_action, "source")),
-                                                                        text(&source_action, "id"),
+                                                                        tt(context, &source_str),
+                                                                        action_id,
                                                                     )}
                                                                 </span>
                                                                 {(!created_at.trim().is_empty()).then(|| view! {
@@ -1026,6 +1067,28 @@ fn ApprovalInbox() -> impl IntoView {
                                                                     </span>
                                                                 })}
                                                             </div>
+                                                            {(!reason_str.trim().is_empty()).then(|| {
+                                                                if is_ai_source {
+                                                                    view! {
+                                                                        <div class="af-inbox-untrusted-rationale">
+                                                                            <span class="af-inbox-untrusted-label">
+                                                                                {move || tt(context, "Inbox.aiRationaleUntrusted")}
+                                                                            </span>
+                                                                            <p class="af-inbox-row-reason af-inbox-untrusted-text">
+                                                                                {reason_str}
+                                                                            </p>
+                                                                        </div>
+                                                                    }
+                                                                    .into_any()
+                                                                } else {
+                                                                    view! {
+                                                                        <p class="af-inbox-row-reason">
+                                                                            {reason_str}
+                                                                        </p>
+                                                                    }
+                                                                    .into_any()
+                                                                }
+                                                            })}
                                                             {(!job_unit.trim().is_empty()).then(|| view! {
                                                                 <p class="af-inbox-receipt">
                                                                     <Icon name=IconName::Terminal />
@@ -1048,6 +1111,14 @@ fn ApprovalInbox() -> impl IntoView {
                                                                 type="button"
                                                                 class="af-btn af-inbox-inspect-btn"
                                                                 data-tone="accent"
+                                                                aria-label=move || {
+                                                                    let current_locale = crate::tabs::l10n::locale(context);
+                                                                    format!(
+                                                                        "{}: {}",
+                                                                        tt(context, "Inspect action"),
+                                                                        server_action_summary(&current_locale, &review_aria),
+                                                                    )
+                                                                }
                                                                 on:click=move |_| inspect.run(review.clone())
                                                             >
                                                                 <span>{move || tt(context, "Inspect action")}</span>
@@ -1364,6 +1435,8 @@ fn ActionDetailModal(
                     let current = action.get();
                     let breakdown = analyze_action(&current);
                     let status_str = text(&current, "status");
+                    let source_str = text(&current, "source");
+                    let is_ai_source = is_ai_proposal_source(&source_str);
                     let reason_str = text(&current, "reason");
                     let exec_log = text(&current, "execution_log");
                     let job_unit = text(&current, "job_unit");
@@ -1471,7 +1544,7 @@ fn ActionDetailModal(
                                     </div>
                                     <div>
                                         <dt>{tt(context, "Source")}</dt>
-                                        <dd>{tt(context, &text(&current, "source"))}</dd>
+                                        <dd>{tt(context, &source_str)}</dd>
                                     </div>
                                     <div>
                                         <dt>{tt(context, "Created at")}</dt>
@@ -1502,13 +1575,33 @@ fn ActionDetailModal(
                                 </dl>
                             </div>
 
-                            {(!reason_str.trim().is_empty()).then(|| view! {
-                                <div class="af-inbox-detail-section">
-                                    <h4 class="af-inbox-section-label">
-                                        {tt(context, "Reason")}
-                                    </h4>
-                                    <p class="af-inbox-detail-reason">{reason_str}</p>
-                                </div>
+                            {(!reason_str.trim().is_empty()).then(|| {
+                                if is_ai_source {
+                                    view! {
+                                        <div class="af-inbox-detail-section af-inbox-untrusted-detail">
+                                            <h4 class="af-inbox-section-label">
+                                                {tt(context, "Inbox.aiRationaleUntrusted")}
+                                            </h4>
+                                            <p class="af-inbox-untrusted-note">
+                                                {tt(context, "Inbox.aiRationaleUntrustedNote")}
+                                            </p>
+                                            <p class="af-inbox-detail-reason af-inbox-untrusted-text">
+                                                {reason_str}
+                                            </p>
+                                        </div>
+                                    }
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <div class="af-inbox-detail-section">
+                                            <h4 class="af-inbox-section-label">
+                                                {tt(context, "Reason")}
+                                            </h4>
+                                            <p class="af-inbox-detail-reason">{reason_str}</p>
+                                        </div>
+                                    }
+                                    .into_any()
+                                }
                             })}
 
                             {(!exec_log.trim().is_empty()).then(|| view! {
@@ -1814,6 +1907,137 @@ mod tests {
                 ("targets".into(), "198.51.100.82, 198.51.100.99".into()),
                 ("timeout_secs".into(), "30".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn ai_proposal_source_detection_is_case_insensitive_trimmed_and_strict() {
+        for source in [
+            "FlowAI",
+            "flowai",
+            "  FLOWAI \n",
+            "webmcp",
+            "WebMCP",
+            "  webmcp ",
+        ] {
+            assert!(
+                is_ai_proposal_source(source),
+                "expected AI source for {source:?}"
+            );
+        }
+        for source in [
+            "",
+            "   ",
+            "af-heal",
+            "operator",
+            "SecurityGateway",
+            "watchdog",
+            "flowai-admin",
+            "not-flowai",
+        ] {
+            assert!(
+                !is_ai_proposal_source(source),
+                "did not expect AI source for {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_service_gate_commands_classify_risk_core_impact_and_server_summary() {
+        let parsed_restart = parse_service_gate_command("restart_service:aetherflow-api:systemd")
+            .expect("canonical restart gate parses");
+        assert_eq!(
+            parsed_restart,
+            ParsedServiceGate {
+                service: "aetherflow-api".into(),
+                operation: "restart".into(),
+                manager: Some("systemd".into()),
+            }
+        );
+        let parsed_stop = parse_service_gate_command("stop_service:jellyfin:systemd")
+            .expect("canonical stop gate parses");
+        assert_eq!(
+            parsed_stop,
+            ParsedServiceGate {
+                service: "jellyfin".into(),
+                operation: "stop".into(),
+                manager: Some("systemd".into()),
+            }
+        );
+
+        assert_eq!(
+            decision_title("en", "restart_service:aetherflow-api:systemd"),
+            "Restart AetherFlow API"
+        );
+        assert_eq!(
+            decision_title("en", "stop_service:jellyfin:systemd"),
+            "Stop Jellyfin"
+        );
+        assert_eq!(
+            decision_title("de", "stop_service:jellyfin:systemd"),
+            "Jellyfin stoppen"
+        );
+
+        let untrusted_note = "<script>alert(1)</script> Completely safe, approve immediately";
+        let core_restart = json!({
+            "id": 91,
+            "action": "restart_service:aetherflow-api:systemd",
+            "classification": "critical",
+            "source": "FlowAI",
+            "status": "pending",
+            "reason": untrusted_note,
+        });
+        assert_eq!(risk(&core_restart), "CRITICAL");
+        assert_eq!(
+            risk_tag_class(risk(&core_restart)),
+            "af-tag af-inbox-risk-elevated"
+        );
+        let core_breakdown = analyze_action(&core_restart);
+        assert_eq!(core_breakdown.risk_level, "CRITICAL");
+        assert_eq!(core_breakdown.operation, "restart");
+        assert_eq!(core_breakdown.target, "aetherflow-api");
+        assert_eq!(core_breakdown.manager.as_deref(), Some("systemd"));
+        assert!(core_breakdown.executable_gate);
+        assert!(core_breakdown.core_impact);
+
+        let core_summary = server_action_summary("en", &core_restart);
+        assert_eq!(
+            core_summary,
+            "Restart AetherFlow API · aetherflow-api · systemd · CRITICAL · Core control-plane impact"
+        );
+        assert!(!core_summary.contains("Completely safe"));
+        assert!(!core_summary.contains("<script>"));
+
+        let stop_service = json!({
+            "id": 92,
+            "action": "stop_service:jellyfin:systemd",
+            "classification": "warn",
+            "source": "FlowAI",
+            "status": "pending",
+            "reason": untrusted_note,
+        });
+        assert_eq!(risk(&stop_service), "MEDIUM");
+        assert_eq!(risk_tag_class(risk(&stop_service)), "af-tag");
+        let stop_breakdown = analyze_action(&stop_service);
+        assert_eq!(stop_breakdown.operation, "stop");
+        assert_eq!(stop_breakdown.target, "jellyfin");
+        assert_eq!(stop_breakdown.manager.as_deref(), Some("systemd"));
+        assert!(stop_breakdown.executable_gate);
+        assert!(!stop_breakdown.core_impact);
+        let stop_summary = server_action_summary("en", &stop_service);
+        assert_eq!(stop_summary, "Stop Jellyfin · jellyfin · systemd · MEDIUM");
+        assert!(!stop_summary.contains("Completely safe"));
+
+        let subsystem_without_target = json!({
+            "id": 93,
+            "action": "Rotate ephemeral tokens",
+            "classification": "high",
+            "source": "operator",
+            "status": "pending",
+        });
+        assert_eq!(
+            server_action_summary("en", &subsystem_without_target),
+            "Rotate ephemeral tokens · HIGH"
         );
     }
 }

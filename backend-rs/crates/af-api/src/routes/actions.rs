@@ -565,3 +565,94 @@ pub(super) async fn reject_action(
     }))
     .into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_action_gate_service_command;
+    use crate::routes::services::{validate_service_control_target, ServiceControlReq};
+    use axum::http::StatusCode;
+
+    #[test]
+    fn action_gate_parser_accepts_canonical_and_legacy_service_commands() {
+        let cases = [
+            (
+                "restart_service:vaultwarden:systemd",
+                ("vaultwarden", "restart", "systemd"),
+                "vaultwarden",
+            ),
+            (
+                "stop_service:jellyfin:systemd",
+                ("jellyfin", "stop", "systemd"),
+                "jellyfin",
+            ),
+            (
+                "restart_service:plex:systemd",
+                ("plex", "restart", "systemd"),
+                "plex",
+            ),
+            (
+                "restart_service:apache2:systemd",
+                ("apache2", "restart", "systemd"),
+                "apache2",
+            ),
+            (
+                "restart_service:aetherflow-api:systemd",
+                ("aetherflow-api", "restart", "systemd"),
+                "aetherflow-api",
+            ),
+            (
+                "restart_service:aetherflow-frontend:systemd",
+                ("aetherflow-frontend", "restart", "systemd"),
+                "aetherflow-frontend",
+            ),
+            ("Restart apache2", ("apache2", "restart", ""), "apache2"),
+            (
+                "systemctl restart sonarr",
+                ("sonarr", "restart", "systemd"),
+                "sonarr",
+            ),
+        ];
+
+        for (raw, expected_parsed, expected_target) in cases {
+            let (svc, act, mgr) = parse_action_gate_service_command(raw)
+                .unwrap_or_else(|e| panic!("expected '{raw}' to parse, got: {e}"));
+            assert_eq!(
+                (svc.as_str(), act.as_str(), mgr.as_str()),
+                expected_parsed,
+                "parsed tuple mismatch for '{raw}'"
+            );
+            let req = ServiceControlReq {
+                action: act,
+                managed_by: mgr,
+                process: svc.clone(),
+            };
+            let target = validate_service_control_target(&svc, &req)
+                .unwrap_or_else(|e| panic!("expected '{raw}' target to validate, got: {e:?}"));
+            assert_eq!(target, expected_target, "validated target for '{raw}'");
+        }
+
+        // Unmanaged host daemons and shared-vhost apps still fail closed at target validation.
+        for (raw, expected_status, expected_code) in [
+            (
+                "restart_service:nginx:systemd",
+                StatusCode::FORBIDDEN,
+                "SERVICE_CONTROL_FORBIDDEN",
+            ),
+            (
+                "restart_service:nextcloud:systemd",
+                StatusCode::BAD_REQUEST,
+                "SHARED_VHOST_CONTROL_UNSUPPORTED",
+            ),
+        ] {
+            let (svc, act, mgr) = parse_action_gate_service_command(raw).unwrap();
+            let req = ServiceControlReq {
+                action: act,
+                managed_by: mgr,
+                process: svc.clone(),
+            };
+            let err = validate_service_control_target(&svc, &req).unwrap_err();
+            assert_eq!(err.0, expected_status, "status for '{raw}'");
+            assert_eq!(err.1, expected_code, "code for '{raw}'");
+        }
+    }
+}
