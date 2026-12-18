@@ -156,6 +156,14 @@ fn get_marketplace_apps_blocking_for_peer(
                         serde_json::Value::String(p.web_path),
                     );
                 }
+                let update_channels = af_models::package_channel_options(&p.update_channels);
+                if !update_channels.is_empty() {
+                    map.insert(
+                        "update_channels".to_string(),
+                        serde_json::to_value(&update_channels)
+                            .unwrap_or(serde_json::Value::Array(Vec::new())),
+                    );
+                }
                 map.insert(
                     "inventory_known".to_string(),
                     serde_json::Value::Bool(false),
@@ -309,6 +317,9 @@ fn get_marketplace_apps_blocking_for_peer(
             inventory_authenticated: true,
             inventory_mode: af_models::INVENTORY_MODE_AUTHENTICATED.to_string(),
             retained_data_present,
+            update_channels: af_models::package_channel_options(&p.update_channels),
+            selected_channel: p.selected_channel.clone(),
+            installed_channel: p.installed_channel.clone(),
             last_job: jobs
                 .outcomes
                 .get(&p.name)

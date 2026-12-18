@@ -59,16 +59,16 @@ Preserves supported non-interactive subcommands of `packages/system/af`. The leg
 
 ```bash
 # Legacy top-level shorthands:
-af install <pkg1> [pkg2...] [--port <port>]
-af reinstall <pkg1> [pkg2...] [--port <port>]
+af install <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
+af reinstall <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
 af remove <pkg1> [pkg2...] [--purge]
 af list [--installed]
 af update [pkg] [--target-version <ver>] [--channel <stable|nightly>]
 af upgrade [--channel <stable|nightly>]
 
 # Structured subcommands:
-af package install <pkg1> [pkg2...] [--port <port>]
-af package reinstall <pkg1> [pkg2...] [--port <port>]
+af package install <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
+af package reinstall <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
 af package remove <pkg1> [pkg2...] [--purge]
 af package update [pkg] [--target-version <ver>] [--channel <stable|nightly>]
 af package upgrade [--channel <stable|nightly>]
@@ -83,6 +83,10 @@ af package cancel <pkg>
 - **Purge Ownership Safety & Version Discovery**: `af package remove --purge` invokes `af_runner::inspect_package_purge_state` and fails closed on `AmbiguousMarkerless` (a retained data directory lacking a verified ownership marker or user home ownership).
   - `af update <pkg>` resolves targets via `--target-version`, `AF_TARGET_VERSION` (forwarded as `expected_target_version`), SQLite `app_updates.latest_version`, or upstream probes (`github`, `github_release`, `git_tags`, `pypi`, `git`, `apt`, `pinned`), and forwards `RCLONE_API_PORT` for `rclone` (default `5572`).
   - Arbitrary other caller shell variables (`AF_APACHE_LISTEN_ALL`, `AF_TAILSCALE_AUTHKEY`, etc.) are **not** forwarded over `/run/aetherflow/runner.sock` and must live in `aetherflow-runner.service`'s environment.
+- **Per-app update channels** (see [Update channels](marketplace.md#update-channels)): with a package name, `--channel` selects that app's Stable/Nightly track, not the AetherFlow release channel.
+  - `install --channel <ch>` installs that track and, on success, saves it as the app's selected channel.
+  - `reinstall` always reinstalls the channel the installed build came from; a `--channel` that differs from it is refused.
+  - `update <pkg>` installs the app's selected channel; a `--channel` that differs from the selection is refused. When the selected channel differs from the installed build's channel, the update runs only if the latest update check (`app_updates`) offers it, and only to exactly that version, so the CLI never downgrades.
 - **Rust Package Executor Gate**: In `af-runner`, native Rust package execution is **disabled by default** unless `AETHERFLOW_ENABLE_RUST_PACKAGES=1` is set in the runner environment; `af-cli` never sets or enables that gate automatically. On `af update` / `af upgrade`, omitting `--channel` unconditionally defaults to `stable` without reading `RELEASE_CHANNEL` (unlike `af release deploy`, which honors `RELEASE_CHANNEL`).
 
 ### 2. Systemd Service Control (`af service`)

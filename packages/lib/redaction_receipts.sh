@@ -1596,13 +1596,191 @@ report_progress() {
     log_info "[PROGRESS:$pct] $msg"
 }
 
+af_github_latest_release_json() {
+    local repo="${1:-}" tag_regex="${2:-}" channel="" msg=""
+    if [[ ! "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+        msg="Invalid GitHub repository for af_github_latest_release_json: ${repo}"
+        if declare -F print_error >/dev/null 2>&1; then
+            print_error "$msg"
+        else
+            printf 'ERROR: %s\n' "$msg" >&2
+        fi
+        return 1
+    fi
+    channel="$(af_update_channel)" || return 1
+
+    if [[ "$channel" == "stable" ]]; then
+        local release_json=""
+        if ! release_json="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+            "https://api.github.com/repos/${repo}/releases/latest")"; then
+            msg="Failed to fetch latest GitHub release for ${repo}"
+            if declare -F print_error >/dev/null 2>&1; then
+                print_error "$msg"
+            else
+                printf 'ERROR: %s\n' "$msg" >&2
+            fi
+            return 1
+        fi
+        if ! python3 -I -c '
+import json, sys
+data = json.loads(sys.stdin.read())
+if not isinstance(data, dict) or not isinstance(data.get("tag_name"), str) or not data["tag_name"].strip():
+    sys.exit(1)
+' <<< "$release_json"; then
+            msg="Invalid latest GitHub release JSON for ${repo}"
+            if declare -F print_error >/dev/null 2>&1; then
+                print_error "$msg"
+            else
+                printf 'ERROR: %s\n' "$msg" >&2
+            fi
+            return 1
+        fi
+        printf '%s\n' "$release_json"
+        return 0
+    fi
+
+    if ! declare -F af_version_order_python >/dev/null 2>&1; then
+        msg="af_github_latest_release_json requires af_version_order_python on nightly channel"
+        if declare -F print_error >/dev/null 2>&1; then
+            print_error "$msg"
+        else
+            printf 'ERROR: %s\n' "$msg" >&2
+        fi
+        return 1
+    fi
+
+    (
+        set -euo pipefail
+        local tmp_dir="" page=1 page_file="" count="" rc=0
+        local -a page_files=()
+        tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/af-gh-releases.XXXXXX")"
+        trap 'rm -rf -- "$tmp_dir"' EXIT
+
+        while (( page <= 3 )); do
+            page_file="${tmp_dir}/page-${page}.json"
+            if ! af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+                "https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}" > "$page_file"; then
+                msg="Failed to query GitHub releases page ${page} for ${repo}"
+                if declare -F print_error >/dev/null 2>&1; then
+                    print_error "$msg"
+                else
+                    printf 'ERROR: %s\n' "$msg" >&2
+                fi
+                exit 1
+            fi
+            if ! count="$(python3 -I - "$page_file" <<'PYCOUNT'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, list):
+    sys.exit(1)
+print(len(data))
+PYCOUNT
+            )"; then
+                msg="Invalid GitHub releases JSON on page ${page} for ${repo}"
+                if declare -F print_error >/dev/null 2>&1; then
+                    print_error "$msg"
+                else
+                    printf 'ERROR: %s\n' "$msg" >&2
+                fi
+                exit 1
+            fi
+            if (( count == 0 )); then
+                break
+            fi
+            page_files+=("$page_file")
+            if (( count < 100 )); then
+                break
+            fi
+            page=$((page + 1))
+        done
+
+        if (( ${#page_files[@]} == 0 )); then
+            msg="No GitHub releases found for ${repo}"
+            if declare -F print_error >/dev/null 2>&1; then
+                print_error "$msg"
+            else
+                printf 'ERROR: %s\n' "$msg" >&2
+            fi
+            exit 1
+        fi
+
+        {
+            af_version_order_python
+            cat <<'PYPICK'
+import json, re, sys
+
+tag_regex = sys.argv[1]
+scheme = sys.argv[2]
+releases = []
+for path in sys.argv[3:]:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, list):
+        raise ValueError("Expected GitHub releases JSON array")
+    releases.extend(data)
+try:
+    best = af_pick_highest_github_release(releases, tag_regex=tag_regex, scheme=scheme)
+except re.error as exc:
+    sys.stderr.write(f"Invalid tag regex {tag_regex!r}: {exc}\n")
+    sys.exit(3)
+if best is None:
+    sys.exit(2)
+sys.stdout.write(json.dumps(best, separators=(",", ":")) + "\n")
+PYPICK
+        } | python3 -I - "$tag_regex" "${AF_VERSION_SCHEME:-}" "${page_files[@]}" || rc=$?
+        if (( rc != 0 )); then
+            if (( rc == 3 )); then
+                msg="Invalid TAG_REGEX for ${repo}: ${tag_regex}"
+            else
+                msg="No matching GitHub release found for ${repo}"
+            fi
+            if declare -F print_error >/dev/null 2>&1; then
+                print_error "$msg"
+            else
+                printf 'ERROR: %s\n' "$msg" >&2
+            fi
+            exit 1
+        fi
+    )
+}
+
 github_latest_tag() {
     local repo="$1"
     local fallback="${2:-}"
-    local strip_v="${3:-true}"
-    if [[ "$fallback" == "true" || "$fallback" == "false" ]] && [[ $# -eq 2 ]]; then
-        strip_v="$fallback"
-        fallback=""
+    local strip_v="true"
+    local tag_regex=""
+    if [[ $# -eq 2 ]]; then
+        if [[ "$fallback" == "true" || "$fallback" == "false" ]]; then
+            strip_v="$fallback"
+            fallback=""
+        fi
+    elif [[ $# -eq 3 ]]; then
+        if [[ "$3" == "true" || "$3" == "false" ]]; then
+            strip_v="$3"
+        elif [[ "$fallback" == "true" || "$fallback" == "false" ]]; then
+            strip_v="$fallback"
+            fallback=""
+            tag_regex="$3"
+        elif [[ -n "$3" ]]; then
+            tag_regex="$3"
+        fi
+    elif [[ $# -ge 4 ]]; then
+        strip_v="${3:-true}"
+        tag_regex="${4:-}"
+    fi
+    local channel="stable"
+    if declare -F af_update_channel >/dev/null 2>&1; then
+        channel="$(af_update_channel)" || return 1
+    elif [[ -n "${AF_UPDATE_CHANNEL:-}" ]]; then
+        case "${AF_UPDATE_CHANNEL}" in
+            stable) channel="stable" ;;
+            nightly) channel="nightly" ;;
+            *)
+                print_error "Invalid AF_UPDATE_CHANNEL value: ${AF_UPDATE_CHANNEL} (expected 'stable' or 'nightly')"
+                return 1
+                ;;
+        esac
     fi
     local tag=""
     local eff_url=""
@@ -1624,29 +1802,41 @@ github_latest_tag() {
         return 0
     fi
 
-    eff_url="$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" 2>/dev/null || true)"
-    if [[ "$eff_url" == *"/releases/tag/"* ]]; then
-        tag="${eff_url##*/releases/tag/}"
-        tag="${tag%%\?*}"
-        tag="${tag%%#*}"
-    fi
-
-    if [[ -z "$tag" ]]; then
-        tag="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
-            | grep -oP '"tag_name":\s*"\K[^"]+' | head -n1 || true)"
-    fi
-
-    if [[ -z "$tag" ]]; then
-        if [[ "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" && -n "$fallback" ]]; then
-            if command -v print_warning >/dev/null 2>&1; then
-                print_warning "Failed to query GitHub releases for ${repo}; using explicit opt-in fallback ${fallback}"
-            elif command -v print_warn >/dev/null 2>&1; then
-                print_warn "Failed to query GitHub releases for ${repo}; using explicit opt-in fallback ${fallback}"
-            fi
-            tag="$fallback"
-        else
+    if [[ "$channel" == "nightly" ]]; then
+        local release_json=""
+        if ! release_json="$(af_github_latest_release_json "$repo" "$tag_regex")"; then
             print_error "Failed to discover latest GitHub release for ${repo}"
             return 1
+        fi
+        tag="$(python3 -I -c 'import json,sys; d=json.loads(sys.stdin.read()); t=d.get("tag_name") if isinstance(d,dict) else ""; print(t.strip()) if isinstance(t,str) and t.strip() else sys.exit(1)' <<< "$release_json")" || {
+            print_error "Failed to discover latest GitHub release for ${repo}"
+            return 1
+        }
+    else
+        eff_url="$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest" 2>/dev/null || true)"
+        if [[ "$eff_url" == *"/releases/tag/"* ]]; then
+            tag="${eff_url##*/releases/tag/}"
+            tag="${tag%%\?*}"
+            tag="${tag%%#*}"
+        fi
+
+        if [[ -z "$tag" ]]; then
+            tag="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
+                | grep -oP '"tag_name":\s*"\K[^"]+' | head -n1 || true)"
+        fi
+
+        if [[ -z "$tag" ]]; then
+            if [[ "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" && -n "$fallback" ]]; then
+                if command -v print_warning >/dev/null 2>&1; then
+                    print_warning "Failed to query GitHub releases for ${repo}; using explicit opt-in fallback ${fallback}"
+                elif command -v print_warn >/dev/null 2>&1; then
+                    print_warn "Failed to query GitHub releases for ${repo}; using explicit opt-in fallback ${fallback}"
+                fi
+                tag="$fallback"
+            else
+                print_error "Failed to discover latest GitHub release for ${repo}"
+                return 1
+            fi
         fi
     fi
 

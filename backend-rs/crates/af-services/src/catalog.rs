@@ -176,6 +176,7 @@ pub fn get_package_catalog() -> anyhow::Result<Vec<Package>> {
 
     let mut pkgs: Vec<Package> = serde_json::from_str(&raw_pkgs)?;
     let auto_map: HashMap<String, PackageAutomation> = serde_json::from_str(&raw_auto)?;
+    let channel_rows = af_db::list_package_update_channels().unwrap_or_default();
 
     let mut names = std::collections::HashSet::new();
     for p in &mut pkgs {
@@ -186,6 +187,27 @@ pub fn get_package_catalog() -> anyhow::Result<Vec<Package>> {
         );
         if let Some(auto) = auto_map.get(&p.name) {
             af_models::merge_package_automation(p, auto);
+        }
+        let has_nightly = p
+            .update_channels
+            .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY);
+        if let Some(row) = channel_rows.get(&p.name) {
+            p.selected_channel =
+                if row.selected_channel == af_models::UPDATE_CHANNEL_NIGHTLY && has_nightly {
+                    af_models::UPDATE_CHANNEL_NIGHTLY.to_string()
+                } else {
+                    af_models::UPDATE_CHANNEL_STABLE.to_string()
+                };
+            p.installed_channel = match row.installed_channel.as_deref() {
+                Some(ch) if ch == af_models::UPDATE_CHANNEL_NIGHTLY && has_nightly => {
+                    af_models::UPDATE_CHANNEL_NIGHTLY.to_string()
+                }
+                Some(_) => af_models::UPDATE_CHANNEL_STABLE.to_string(),
+                None => String::new(),
+            };
+        } else {
+            p.selected_channel = af_models::UPDATE_CHANNEL_STABLE.to_string();
+            p.installed_channel.clear();
         }
     }
     Ok(pkgs)
@@ -326,6 +348,9 @@ pub(crate) fn populate_package_core_statuses(
 
         if installed {
             installed_packages.insert(p.name.clone());
+            if p.installed_channel.trim().is_empty() {
+                p.installed_channel = af_models::UPDATE_CHANNEL_STABLE.to_string();
+            }
             if let Some(update) = update_map.get(&p.name) {
                 p.installed_version = update.installed_version.clone();
                 p.latest_version = update.latest_version.clone();
@@ -335,6 +360,7 @@ pub(crate) fn populate_package_core_statuses(
                 p.update_error = workers::public_update_error(&update.error);
             }
         } else {
+            p.installed_channel.clear();
             p.launch_url = None;
             p.launch_scope = Some(af_models::APP_LAUNCH_SCOPE_UNAVAILABLE.into());
         }

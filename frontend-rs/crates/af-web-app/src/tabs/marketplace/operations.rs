@@ -145,6 +145,8 @@ pub(super) struct MarketplaceOps {
     pub(super) catalog: ApiResource,
     pub(super) jobs: RwSignal<BTreeMap<String, PackageJob>>,
     pub(super) submitting: RwSignal<BTreeSet<String>>,
+    pub(super) saving_channel: RwSignal<BTreeSet<String>>,
+    pub(super) confirmed_channels: RwSignal<BTreeMap<String, (u64, String)>>,
     pub(super) checking: RwSignal<BTreeSet<String>>,
     pub(super) ticket: RwSignal<u64>,
     pub(super) write_epoch: RwSignal<u64>,
@@ -172,6 +174,7 @@ impl MarketplaceOps {
             || (action == "install" && retired_uninstalled(&package))
             || retained_purge_blocked
             || self.submitting.with_untracked(|set| set.contains(&id))
+            || self.saving_channel.with_untracked(|set| set.contains(&id))
             || self
                 .jobs
                 .with_untracked(|jobs| jobs.get(&id).is_some_and(|job| job.active))
@@ -334,6 +337,86 @@ impl MarketplaceOps {
                 Err(error) => self.context.toast(tt(self.context, &error.message), true),
             }
             self.catalog.refresh();
+        });
+    }
+    pub(super) fn set_channel(self, package: Value, target_channel: String) {
+        let context = self.context;
+        let id = field(&package, &["id"]);
+        let Ok(body) = channel_request_body(&target_channel) else {
+            return;
+        };
+        let normalized_target = normalized_channel(&target_channel);
+        if !context.is_admin_untracked()
+            || !context.can_write_area_untracked(PeerArea::Marketplace)
+            || id.is_empty()
+            || !is_authenticated_inventory(&package)
+            || self.submitting.with_untracked(|set| set.contains(&id))
+            || self.saving_channel.with_untracked(|set| set.contains(&id))
+            || self
+                .jobs
+                .with_untracked(|jobs| jobs.get(&id).is_some_and(|job| job.active))
+            || has_active_lifecycle_status(package["status"].as_str().unwrap_or_default())
+        {
+            return;
+        }
+        let write_epoch = self.write_epoch.get_untracked();
+        let fence = crate::tabs::busy::AreaFence::capture(
+            context,
+            PeerArea::Marketplace,
+            true,
+            true,
+            self.write_epoch,
+            write_epoch,
+        );
+        self.saving_channel.update(|set| {
+            set.insert(id.clone());
+        });
+        let mut saving_guard = crate::tabs::busy::SetBusyGuard::for_generation(
+            self.saving_channel,
+            id.clone(),
+            self.write_epoch,
+            write_epoch,
+        );
+        let package_name = field(&package, &["name", "id"]);
+        let fallback_options = package_channel_options(&package);
+        spawn_local(async move {
+            let encoded = js_sys::encode_uri_component(&id)
+                .as_string()
+                .unwrap_or_default();
+            let result = ApiClient.put(&channel_path(&encoded), Some(&body)).await;
+            if self.saving_channel.is_disposed() || !fence.is_valid() {
+                return;
+            }
+            saving_guard.release();
+            match result {
+                Ok(payload) => {
+                    let confirmed = payload["selected_channel"]
+                        .as_str()
+                        .and_then(|s| af_web_core::models::normalize_selected_channel(s).ok())
+                        .unwrap_or(normalized_target);
+                    let payload_options = package_channel_options(&payload);
+                    let options = if payload_options.is_empty() {
+                        &fallback_options
+                    } else {
+                        &payload_options
+                    };
+                    let channel_label = localized_channel_label(context, options, confirmed);
+                    self.catalog.refresh();
+                    let target_rev = self.catalog.revision.get_untracked();
+                    self.confirmed_channels.update(|map| {
+                        map.insert(id, (target_rev, confirmed.to_string()));
+                    });
+                    context.toast_with(
+                        "Marketplace.channelSwitched",
+                        &[("name", &package_name), ("channel", &channel_label)],
+                        false,
+                    );
+                }
+                Err(error) => {
+                    context.toast(tt(context, &error.message), true);
+                    self.catalog.refresh();
+                }
+            }
         });
     }
     pub(super) fn poll(self) {

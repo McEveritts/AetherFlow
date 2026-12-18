@@ -31,6 +31,53 @@ pub(crate) async fn dispatch_package_lifecycle(
     .await
 }
 
+pub(in crate::routes) fn resolve_dispatch_channel_params(
+    stored_pkg: &af_models::Package,
+    action: &str,
+) -> (af_models::Package, String, bool) {
+    let is_installed = stored_pkg.status == "installed";
+    let has_nightly = stored_pkg
+        .update_channels
+        .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY);
+    let selected_channel = af_models::normalize_selected_channel(&stored_pkg.selected_channel)
+        .ok()
+        .filter(|ch| *ch == af_models::UPDATE_CHANNEL_STABLE || has_nightly)
+        .unwrap_or(af_models::UPDATE_CHANNEL_STABLE)
+        .to_string();
+    let installed_channel = if is_installed {
+        af_models::normalize_selected_channel(&stored_pkg.installed_channel)
+            .unwrap_or(af_models::UPDATE_CHANNEL_STABLE)
+    } else {
+        af_models::UPDATE_CHANNEL_STABLE
+    };
+    let (update_channel, channel_switch) = if action == "remove" {
+        (String::new(), false)
+    } else if action == "reinstall" && is_installed {
+        if installed_channel == af_models::UPDATE_CHANNEL_NIGHTLY && !has_nightly {
+            // Exception: installed on nightly, but the package no longer declares a nightly channel.
+            (af_models::UPDATE_CHANNEL_STABLE.to_string(), true)
+        } else {
+            // Reinstall (Repair) always keeps the installed channel with no channel switch.
+            (installed_channel.to_string(), false)
+        }
+    } else {
+        let sw = is_installed && af_models::is_channel_switch(installed_channel, &selected_channel);
+        (selected_channel.clone(), sw)
+    };
+    let discovery_pkg = if action == "remove" {
+        af_models::package_for_discovery(stored_pkg)
+    } else {
+        let mut effective = stored_pkg.clone();
+        if af_models::apply_update_channel(&mut effective, &update_channel).is_err() {
+            effective = stored_pkg.clone();
+            let _ =
+                af_models::apply_update_channel(&mut effective, af_models::UPDATE_CHANNEL_STABLE);
+        }
+        effective
+    };
+    (discovery_pkg, update_channel, channel_switch)
+}
+
 pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
     pkg_id: String,
     action: &'static str,
@@ -106,9 +153,36 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
             )
         }
     };
-    let Some(pkg) = pkgs.into_iter().find(|p| p.name == pkg_id) else {
+    let Some(mut stored_pkg) = pkgs.into_iter().find(|p| p.name == pkg_id) else {
         return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Package not found");
     };
+    if stored_pkg.status == "installed"
+        && !stored_pkg
+            .update_channels
+            .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY)
+    {
+        let clean_lookup = af_models::resolve_package_lock_name(&stored_pkg.name);
+        let raw_installed = af_db::get_package_update_channel(clean_lookup)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                af_db::get_package_update_channel(&stored_pkg.name)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|row| row.installed_channel);
+        if raw_installed.as_deref() == Some(af_models::UPDATE_CHANNEL_NIGHTLY) {
+            stored_pkg.installed_channel = af_models::UPDATE_CHANNEL_NIGHTLY.to_string();
+        }
+    }
+    let installed_channel_effective = if stored_pkg.status == "installed" {
+        af_models::normalize_selected_channel(&stored_pkg.installed_channel)
+            .unwrap_or(af_models::UPDATE_CHANNEL_STABLE)
+    } else {
+        af_models::UPDATE_CHANNEL_STABLE
+    };
+    let (pkg, update_channel, channel_switch) =
+        resolve_dispatch_channel_params(&stored_pkg, action);
 
     if matches!(
         pkg.status.as_str(),
@@ -217,7 +291,8 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
     let is_retired = pkg.update_source == "retired" || pkg.name == "readarr";
     let is_pinned = pkg.update_source.eq_ignore_ascii_case("pinned");
     let is_vendor = pkg.update_source.eq_ignore_ascii_case("vendor");
-    let is_apt = pkg.update_source.eq_ignore_ascii_case("apt");
+    let is_apt = pkg.update_source.eq_ignore_ascii_case("apt")
+        || pkg.update_source.eq_ignore_ascii_case("apt_remote");
 
     if let Some(ref target) = expected_target_version {
         if !af_runner::af_release::lifecycle::is_valid_target_version_token(target) {
@@ -379,8 +454,14 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "https://api.github.com".to_string());
-        let expected_source_key =
-            af_services::workers::current_package_update_source_key(&github_api_base, &pkg).await;
+        let skip_servarr = pkg.active_channel_spec.is_some()
+            || channel_switch
+            || installed_channel_effective == af_models::UPDATE_CHANNEL_NIGHTLY;
+        let expected_source_key = if skip_servarr {
+            af_services::workers::canonical_update_source_key(&github_api_base, &pkg)
+        } else {
+            af_services::workers::current_package_update_source_key(&github_api_base, &pkg).await
+        };
 
         if source_key.trim().is_empty() || source_key.trim() != expected_source_key {
             return api_error(
@@ -396,7 +477,9 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
         let installed_confirmed = !db_installed.is_empty()
             && !db_installed.eq_ignore_ascii_case("unknown")
             && !err.to_ascii_lowercase().contains("installed version");
-        let same_packaged_release = matches!(pkg.name.as_str(), "kasmvnc" | "notifiarr")
+        let same_packaged_release = !channel_switch
+            && matches!(pkg.update_source.as_str(), "github" | "github_release")
+            && matches!(pkg.name.as_str(), "kasmvnc" | "notifiarr")
             && af_runner::af_release::lifecycle::package_version_matches_target(
                 &pkg.name,
                 db_installed,
@@ -544,6 +627,9 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
         status_label,
         delete_data,
         expected_target_version,
+        update_channel,
+        channel_switch,
+        actor: auth_user.username.clone(),
         script_name,
         pkg_label,
         pkg_default_port,

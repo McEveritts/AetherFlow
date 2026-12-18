@@ -287,7 +287,7 @@ pub fn validate_package_target_policy_for_arch(
         }
         return Ok(());
     }
-    if src == "apt" {
+    if src == "apt" || src == "apt_remote" {
         if let Some(target) = expected_target_version
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -322,6 +322,168 @@ pub fn validate_package_target_policy_for_arch(
         }
     }
     Ok(())
+}
+
+/// Validated update-channel execution parameters resolved against the runner's
+/// own package catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRunnerChannel {
+    pub channel: &'static str,
+    pub channel_switch: bool,
+    pub version_scheme: Option<String>,
+}
+
+/// Validates `req.update_channel` and `req.channel_switch` against a catalog
+/// entry `pkg_def` (loaded from the runner's own catalog) and the package's
+/// stored `installed_channel` from SQLite (`package_update_channels`).
+///
+/// Rules:
+/// - `update_channel` must be empty, `stable`, or `nightly`.
+/// - `nightly` must be declared in `pkg_def.update_channels`; otherwise refused.
+/// - `channel_switch` is only valid for `install`, `reinstall`, and `update`.
+/// - For `channel != nightly && channel_switch`, accepted only when `pkg_def`
+///   declares a valid nightly channel or `stored_installed_channel` is `nightly`
+///   (leaving a nightly channel that was removed from the catalog).
+/// - `version_scheme` is set to the nightly spec's `version_scheme` when
+///   `channel == nightly`, or when `channel_switch && channel == stable`
+///   (leaving nightly) and the nightly spec is declared.
+pub fn validate_and_resolve_package_channel_with_pkg(
+    req: &PackageRunnerRequest,
+    pkg_def: Option<&af_models::Package>,
+    stored_installed_channel: Option<&str>,
+) -> Result<ResolvedRunnerChannel, String> {
+    let action_lower = req.action.trim().to_ascii_lowercase();
+    let is_remove = action_lower == "remove" || action_lower == "uninstall";
+    let channel = af_models::normalize_selected_channel(&req.update_channel)?;
+    if req.channel_switch && is_remove {
+        return Err("channel_switch is only valid for install, reinstall, or update".to_string());
+    }
+    if channel == af_models::UPDATE_CHANNEL_NIGHTLY {
+        let pkg = pkg_def.ok_or_else(|| {
+            format!(
+                "package '{}' is not present in the runner catalog; cannot run nightly channel",
+                req.package_id
+            )
+        })?;
+        let spec = pkg
+            .update_channels
+            .get(af_models::UPDATE_CHANNEL_NIGHTLY)
+            .ok_or_else(|| {
+                format!(
+                    "package '{}' does not declare a 'nightly' update channel",
+                    req.package_id
+                )
+            })?;
+        spec.validate(af_models::UPDATE_CHANNEL_NIGHTLY)?;
+        return Ok(ResolvedRunnerChannel {
+            channel,
+            channel_switch: req.channel_switch,
+            version_scheme: Some(spec.version_scheme.clone()),
+        });
+    }
+    let version_scheme = if req.channel_switch {
+        let valid_nightly_scheme = pkg_def
+            .and_then(|pkg| pkg.update_channels.get(af_models::UPDATE_CHANNEL_NIGHTLY))
+            .filter(|spec| spec.validate(af_models::UPDATE_CHANNEL_NIGHTLY).is_ok())
+            .map(|spec| spec.version_scheme.clone());
+        let installed_is_nightly = stored_installed_channel
+            .is_some_and(|ch| ch.trim() == af_models::UPDATE_CHANNEL_NIGHTLY);
+        if valid_nightly_scheme.is_none() && !installed_is_nightly {
+            return Err(format!(
+                "package '{}' does not declare a 'nightly' update channel and is not installed on nightly; cannot perform a channel switch",
+                req.package_id
+            ));
+        }
+        valid_nightly_scheme
+    } else {
+        None
+    };
+    Ok(ResolvedRunnerChannel {
+        channel,
+        channel_switch: req.channel_switch,
+        version_scheme,
+    })
+}
+
+fn lookup_runner_installed_channel_in_root(
+    pkg_id: &str,
+    clean_id: &str,
+    explicit_root: Option<&Path>,
+) -> Option<String> {
+    let default_env = crate::PackageExecutionEnv::default();
+    let root = explicit_root.or(default_env.fs_root.as_deref());
+    let lookup_in_path = |db_path: &Path| -> Option<String> {
+        if !db_path.is_file() {
+            return None;
+        }
+        let conn = af_release::fs_security::open_sqlite_isolated_readonly(db_path).ok()?;
+        af_db::get_package_update_channel_with_conn(&conn, clean_id)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                af_db::get_package_update_channel_with_conn(&conn, pkg_id.trim())
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|row| row.installed_channel)
+    };
+    let conf = af_release::resolve_release_manager_conf_for_root(root);
+    if let Ok(cfg) =
+        af_release::ReleaseConfig::load_for_root_from_process_env(root, conf.as_deref())
+    {
+        if let Ok(resolved) = af_release::config::try_resolve_db_path(&cfg, None) {
+            if root.is_none_or(|r| resolved.path.starts_with(r)) {
+                if let Some(ch) = lookup_in_path(&resolved.path) {
+                    return Some(ch);
+                }
+            }
+        }
+    }
+    for db_path in crate::candidate_package_sqlite_dbs(root) {
+        if let Some(ch) = lookup_in_path(&db_path) {
+            return Some(ch);
+        }
+    }
+    None
+}
+
+/// Validates `req.update_channel` and `req.channel_switch` against the runner's
+/// own package catalog and stored `package_update_channels` state confined to
+/// `explicit_root` when provided.
+pub fn validate_and_resolve_package_channel_in_root(
+    req: &PackageRunnerRequest,
+    explicit_root: Option<&Path>,
+) -> Result<ResolvedRunnerChannel, String> {
+    let clean_id = af_models::resolve_package_lock_name(&req.package_id);
+    let pkg_def =
+        crate::get_runner_package_definition_in_root(clean_id, explicit_root).or_else(|| {
+            crate::get_runner_package_definition_in_root(req.package_id.trim(), explicit_root)
+        });
+    let needs_db_lookup = req.channel_switch
+        && af_models::normalize_selected_channel(&req.update_channel)
+            .is_ok_and(|ch| ch != af_models::UPDATE_CHANNEL_NIGHTLY)
+        && !pkg_def
+            .as_ref()
+            .and_then(|pkg| pkg.update_channels.get(af_models::UPDATE_CHANNEL_NIGHTLY))
+            .is_some_and(|spec| spec.validate(af_models::UPDATE_CHANNEL_NIGHTLY).is_ok());
+    let stored_installed_channel = if needs_db_lookup {
+        lookup_runner_installed_channel_in_root(&req.package_id, clean_id, explicit_root)
+    } else {
+        None
+    };
+    validate_and_resolve_package_channel_with_pkg(
+        req,
+        pkg_def.as_ref(),
+        stored_installed_channel.as_deref(),
+    )
+}
+
+/// Validates `req.update_channel` and `req.channel_switch` against the runner's
+/// own package catalog (`get_runner_package_definition`) and runner SQLite DB.
+pub fn validate_and_resolve_package_channel(
+    req: &PackageRunnerRequest,
+) -> Result<ResolvedRunnerChannel, String> {
+    validate_and_resolve_package_channel_in_root(req, None)
 }
 
 /// Default Quassel IRC core listen port when no custom `app_port` is requested.

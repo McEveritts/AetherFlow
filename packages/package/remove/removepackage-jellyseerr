@@ -41,7 +41,7 @@ if [[ "${DELETE_DATA:-false}" == true ]]; then
     purge_system_user "jellyseerr"
 else
     safe_rm_rf /opt/jellyseerr/{.git,.next,.runtime,.yarn,dist,node_modules,public,server,src}
-    rm -f /opt/jellyseerr/{.af-version,package.json,yarn.lock,package-lock.json,pnpm-lock.yaml}
+    rm -f /opt/jellyseerr/{.af-version,committag.json,package.json,yarn.lock,package-lock.json,pnpm-lock.yaml}
 fi
 af_logged systemctl daemon-reload
 

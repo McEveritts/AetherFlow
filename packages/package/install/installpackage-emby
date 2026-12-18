@@ -34,6 +34,7 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 PACKAGE_NAME="${PACKAGE_NAME:-emby}"
 begin_state_transaction "emby-server" "$APP_PORT" "/" "/var/lib/emby" "/var/lib/emby-server" "/etc/emby-server" "/etc/emby" "/opt/emby-server" "/etc/systemd/system/emby-server.service" "/usr/lib/emby-server" "/usr/share/emby-server" "/usr/bin/emby-server"
 
@@ -52,30 +53,81 @@ case "$ARCH" in
 esac
 
 report_progress 30 "Resolving latest Emby release for ${EMBY_ARCH}..."
-EMBY_VERSION="$(github_latest_tag "MediaBrowser/Emby.Releases" "4.8.10.0")"
+EMBY_RELEASE_JSON=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    EMBY_TAG_PATTERN='^[0-9]+(\.[0-9]+){3}$'
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        EMBY_VERSION="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$EMBY_VERSION" =~ $EMBY_TAG_PATTERN ]]; then
+            print_error "Invalid Emby nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        EMBY_RELEASE_JSON="$(af_github_latest_release_json "MediaBrowser/Emby.Releases" "$EMBY_TAG_PATTERN")"
+        EMBY_VERSION="$(python3 -I -c '
+import json, re, sys
+arch, tag_re = sys.argv[1], re.compile(sys.argv[2])
+rel = json.load(sys.stdin)
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag):
+    sys.stderr.write(f"ERROR: Invalid Emby release tag: {tag}\n")
+    raise SystemExit(1)
+want_asset = f"emby-server-deb_{tag}_{arch}.deb"
+asset = next((a for a in rel.get("assets") or [] if a.get("name") == want_asset), None)
+if not asset:
+    sys.stderr.write(f"ERROR: Emby release {tag} is missing asset {want_asset}\n")
+    raise SystemExit(1)
+digest = str(asset.get("digest") or "").strip()
+if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+    sys.stderr.write(f"ERROR: Emby release {tag} asset {want_asset} is missing a valid sha256 digest\n")
+    raise SystemExit(1)
+print(tag)
+' "$EMBY_ARCH" "$EMBY_TAG_PATTERN" <<< "$EMBY_RELEASE_JSON")"
+    fi
+else
+    EMBY_VERSION="$(github_latest_tag "MediaBrowser/Emby.Releases" "4.8.10.0")"
+fi
 EMBY_URL="https://github.com/MediaBrowser/Emby.Releases/releases/download/${EMBY_VERSION}/emby-server-deb_${EMBY_VERSION}_${EMBY_ARCH}.deb"
 
 report_progress 50 "Downloading Emby Server ${EMBY_VERSION}..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_DEB=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/emby-XXXXXX.deb")
-af_logged download_file "$EMBY_URL" "$TMP_DEB"
+RELEASE_JSON="$EMBY_RELEASE_JSON" af_logged download_file "$EMBY_URL" "$TMP_DEB"
 
 report_progress 75 "Installing Emby Server package..."
-install_deb_verified "$TMP_DEB" emby-server
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    install_deb_verified "$TMP_DEB" emby-server "$EMBY_VERSION"
+else
+    install_deb_verified "$TMP_DEB" emby-server
+fi
 rm -f "$TMP_DEB"
 
 mkdir -p /opt/emby-server /var/lib/emby/config
 queue_app_version /opt/emby-server/.af-version "$(dpkg-query -W -f='${Version}' emby-server)"
 
 if [[ -f /var/lib/emby/config/system.xml ]]; then
-    sed -i 's|<HttpServerPortNumber>.*</HttpServerPortNumber>|<HttpServerPortNumber>'"${APP_PORT}"'</HttpServerPortNumber>|g' /var/lib/emby/config/system.xml
-    sed -i 's|<PublicPort>.*</PublicPort>|<PublicPort>'"${APP_PORT}"'</PublicPort>|g' /var/lib/emby/config/system.xml
+    safe_config_python /var/lib/emby/config/system.xml "$APP_PORT" <<'PYEOF'
+import re, sys
+port = sys.argv[2]
+with ManagedConfig(sys.argv[1], create_parents=False) as cfg:
+    text = cfg.read_text()
+    text = re.sub(r'<HttpServerPortNumber>.*?</HttpServerPortNumber>', f'<HttpServerPortNumber>{port}</HttpServerPortNumber>', text)
+    text = re.sub(r'<PublicPort>.*?</PublicPort>', f'<PublicPort>{port}</PublicPort>', text)
+    if re.search(r'<EnableAutoUpdate\s*/>|<EnableAutoUpdate>.*?</EnableAutoUpdate>', text, flags=re.S):
+        text = re.sub(r'<EnableAutoUpdate\s*/>|<EnableAutoUpdate>.*?</EnableAutoUpdate>', '<EnableAutoUpdate>false</EnableAutoUpdate>', text, flags=re.S)
+    elif '</ServerConfiguration>' in text:
+        text = text.replace('</ServerConfiguration>', '  <EnableAutoUpdate>false</EnableAutoUpdate>\n</ServerConfiguration>', 1)
+    else:
+        text = text.rstrip('\n') + '\n<EnableAutoUpdate>false</EnableAutoUpdate>\n'
+    cfg.write_text(text)
+PYEOF
 else
     sed "s/@AF_APP_PORT@/${APP_PORT}/g" <<'EOF' > /var/lib/emby/config/system.xml
 <?xml version="1.0"?>
 <ServerConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <HttpServerPortNumber>@AF_APP_PORT@</HttpServerPortNumber>
   <PublicPort>@AF_APP_PORT@</PublicPort>
+  <EnableAutoUpdate>false</EnableAutoUpdate>
 </ServerConfiguration>
 EOF
 fi

@@ -688,7 +688,9 @@ verify_download_sha256() {
         https://advplyr.github.io/audiobookshelf-ppa/KEY.gpg) expected=813a3777489d1fd4fb26fe8696d5ffc3893ef2699c840bb79a2e18a967d98010 ;;
         https://syncthing.net/release-key.gpg) expected=c38853d2ccb890ae428e1fbf05d8c8fe0ba6f560bd050e161fb4e5324cdb4a9b ;;
         https://apt.mopidy.com/mopidy-archive-keyring.gpg) expected=206f251831e93eefd0886c1902fc1e45838f4ac08a3cc0a8cd52a8746753da26 ;;
-        https://pkgs.tailscale.com/stable/debian/*.noarmor.gpg|https://pkgs.tailscale.com/stable/ubuntu/*.noarmor.gpg) expected=3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39 ;;
+        https://pkgs.tailscale.com/stable/debian/*.noarmor.gpg|https://pkgs.tailscale.com/stable/ubuntu/*.noarmor.gpg|https://pkgs.tailscale.com/unstable/debian/*.noarmor.gpg|https://pkgs.tailscale.com/unstable/ubuntu/*.noarmor.gpg) expected=3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39 ;;
+        https://repository.netdata.cloud/netdatabot.gpg.key) expected=a18bd0303840126254b05a972f20df17c851d1573d28866ff67f55e152762e4f ;;
+        https://packagecloud.io/golift/unstable/gpgkey) expected=3df8ee9eef900b6690bd5c7049fcde2f476e8e19d1359da4ec0bdd3153a887c1 ;;
     esac
     if [[ -n "$expected" ]]; then
         verify_sha256 "$file_path" "${AF_TRUSTED_KEY_SHA256:-$expected}" "$source_url" || return 1

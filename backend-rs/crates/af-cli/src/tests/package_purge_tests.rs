@@ -1,10 +1,11 @@
-use super::{MockRunnerTransport, TempTestDir};
+use super::{MockRunnerTransport, TempTestDir, ENV_TEST_LOCK};
 use crate::*;
 use rusqlite::Connection;
 use std::fs;
 
 #[test]
 fn cli_retained_remove_then_explicit_purge_dry_run_and_live() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempTestDir::new("cli-retained-then-purge");
     let root = tmp.path();
     let root_str = root.to_string_lossy().into_owned();

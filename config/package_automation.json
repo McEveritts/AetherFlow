@@ -36,7 +36,27 @@
     ],
     "sandbox_service_units": [
       "jellyfin.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (unstable)",
+        "description": "Jellyfin's unstable builds from its APT repository.",
+        "update_source": "apt_remote",
+        "update_repo_url": "https://repo.jellyfin.org/{distro}",
+        "apt_suite": "{codename}",
+        "apt_component": "unstable",
+        "update_package": "jellyfin",
+        "version_scheme": "date",
+        "comparable_with_stable": false,
+        "leaving_stable_discovery": {
+          "update_source": "apt_remote",
+          "update_repo_url": "https://repo.jellyfin.org/{distro}",
+          "apt_suite": "{codename}",
+          "apt_component": "main",
+          "update_package": "jellyfin"
+        }
+      }
+    }
   },
   "emby": {
     "update_source": "github",
@@ -59,7 +79,16 @@
     ],
     "sandbox_service_units": [
       "emby-server.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta)",
+        "description": "Emby Server beta releases.",
+        "tag_pattern": "^[0-9]+(\\.[0-9]+){3}$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "sonarr": {
     "update_source": "github",
@@ -83,7 +112,15 @@
     ],
     "sandbox_service_units": [
       "sonarr.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (develop branch)",
+        "description": "Sonarr develop builds.",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "radarr": {
     "update_source": "github",
@@ -107,7 +144,15 @@
     ],
     "sandbox_service_units": [
       "radarr.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (develop branch)",
+        "description": "Radarr develop builds.",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "lidarr": {
     "update_source": "github",
@@ -131,7 +176,15 @@
     ],
     "sandbox_service_units": [
       "lidarr.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (develop branch)",
+        "description": "Lidarr develop builds.",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "readarr": {
     "update_source": "retired",
@@ -176,7 +229,15 @@
     ],
     "sandbox_service_units": [
       "prowlarr.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (develop branch)",
+        "description": "Prowlarr develop builds.",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "bazarr": {
     "update_source": "github",
@@ -199,7 +260,16 @@
     ],
     "sandbox_service_units": [
       "bazarr.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta)",
+        "description": "Bazarr beta releases from the development branch.",
+        "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-beta\\.[0-9]+)?$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "overseerr": {
     "update_source": "git_tags",
@@ -242,7 +312,15 @@
     ],
     "sandbox_service_units": [
       "ombi.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (develop branch)",
+        "description": "Ombi develop builds.",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "maintainerr": {
     "update_source": "github",
@@ -260,7 +338,18 @@
     ],
     "sandbox_service_units": [
       "af-maintainerr.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (development branch)",
+        "description": "Every commit on Maintainerr's development branch.",
+        "update_source": "git",
+        "update_repo_url": "https://github.com/Maintainerr/Maintainerr.git",
+        "update_branch": "development",
+        "version_scheme": "commit",
+        "comparable_with_stable": false
+      }
+    }
   },
   "tautulli": {
     "update_source": "git_tags",
@@ -281,7 +370,18 @@
     ],
     "sandbox_service_units": [
       "tautulli.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (nightly branch)",
+        "description": "Every commit on Tautulli's nightly branch.",
+        "update_source": "git",
+        "update_repo_url": "https://github.com/Tautulli/Tautulli.git",
+        "update_branch": "nightly",
+        "version_scheme": "commit",
+        "comparable_with_stable": false
+      }
+    }
   },
   "jackett": {
     "update_source": "github",
@@ -456,6 +556,7 @@
       "-lc",
       "/opt/SABnzbd/.venv/bin/python /opt/SABnzbd/SABnzbd.py --version 2>/dev/null || python3 /opt/SABnzbd/SABnzbd.py --version 2>/dev/null"
     ],
+    "version_regex": "(?im)^SABnzbd(?:\\.py)?-v?([0-9]+\\.[0-9]+\\.[0-9]+(?:(?:Alpha|Beta|RC)[0-9]+)?)",
     "sandbox_profile": "python",
     "sandbox_rw_paths": [
       "/var/lib/sabnzbd",
@@ -468,7 +569,17 @@
     ],
     "sandbox_service_units": [
       "sabnzbd.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta / RC)",
+        "description": "SABnzbd beta and release-candidate builds.",
+        "tag_pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+((Alpha|Beta|RC)[0-9]+)?$",
+        "version_regex": "(?im)^SABnzbd(?:\\.py)?-v?([0-9]+\\.[0-9]+\\.[0-9]+(?:(?:Alpha|Beta|RC)[0-9]+)?)",
+        "version_scheme": "pep440",
+        "comparable_with_stable": true
+      }
+    }
   },
   "nzbget": {
     "update_source": "github",
@@ -492,7 +603,17 @@
     ],
     "sandbox_service_units": [
       "nzbget.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (testing)",
+        "description": "NZBGet testing builds.",
+        "tag_pattern": "^(v[0-9]+\\.[0-9]+(\\.[0-9]+)?|testing)$",
+        "asset_pattern": "^nzbget-(?P<version>[0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:-testing-[0-9]{8})?)-bin-linux\\.run$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "flood": {
     "update_source": "github",
@@ -515,7 +636,18 @@
     ],
     "sandbox_service_units": [
       "flood.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (master branch)",
+        "description": "Flood builds published from the master branch.",
+        "update_source": "npm",
+        "update_package": "@jesec/flood",
+        "npm_dist_tag": "master",
+        "version_scheme": "synthetic_commit",
+        "comparable_with_stable": false
+      }
+    }
   },
   "autobrr": {
     "update_source": "github",
@@ -561,7 +693,16 @@
     ],
     "sandbox_service_units": [
       "qui.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly",
+        "description": "qui nightly pre-releases.",
+        "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-nightly\\.[0-9]+(\\.[0-9]+)?)?$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "nextcloud": {
     "update_source": "github",
@@ -584,7 +725,22 @@
     ],
     "sandbox_service_units": [
       "apache2.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta / RC)",
+        "description": "Nextcloud beta and release-candidate builds.",
+        "update_repo": "nextcloud-releases/server",
+        "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+((alpha|beta|rc)[0-9]+)?$",
+        "version_command": [
+          "bash",
+          "-lc",
+          "grep -oE \"OC_VersionString = '[^']+'\" /var/www/nextcloud/version.php 2>/dev/null | cut -d\"'\" -f2 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'"
+        ],
+        "version_scheme": "pep440",
+        "comparable_with_stable": true
+      }
+    }
   },
   "syncthing": {
     "update_source": "apt",
@@ -657,7 +813,27 @@
     ],
     "sandbox_service_units": [
       "tailscaled.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (unstable)",
+        "description": "Tailscale's unstable track.",
+        "update_source": "apt_remote",
+        "update_repo_url": "https://pkgs.tailscale.com/unstable/{distro}",
+        "apt_suite": "{codename}",
+        "apt_component": "main",
+        "update_package": "tailscale",
+        "version_scheme": "debian",
+        "comparable_with_stable": true,
+        "leaving_stable_discovery": {
+          "update_source": "apt_remote",
+          "update_repo_url": "https://pkgs.tailscale.com/stable/{distro}",
+          "apt_suite": "{codename}",
+          "apt_component": "main",
+          "update_package": "tailscale"
+        }
+      }
+    }
   },
   "outlinevpn": {
     "update_source": "github",
@@ -724,7 +900,18 @@
     ],
     "sandbox_service_units": [
       "vaultwarden.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (testing)",
+        "description": "Vaultwarden testing images built from main.",
+        "update_source": "oci",
+        "update_repo_url": "ghcr.io/dani-garcia/vaultwarden",
+        "oci_tag": "testing",
+        "version_scheme": "synthetic_commit",
+        "comparable_with_stable": false
+      }
+    }
   },
   "grafana": {
     "update_source": "apt",
@@ -738,7 +925,25 @@
     ],
     "sandbox_service_units": [
       "grafana-server.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly",
+        "description": "Grafana's nightly builds.",
+        "update_source": "grafana",
+        "update_repo_url": "https://grafana.com/api/grafana/versions",
+        "update_package": "grafana",
+        "version_scheme": "debian",
+        "comparable_with_stable": false,
+        "leaving_stable_discovery": {
+          "update_source": "apt_remote",
+          "update_repo_url": "https://apt.grafana.com",
+          "apt_suite": "stable",
+          "apt_component": "main",
+          "update_package": "grafana"
+        }
+      }
+    }
   },
   "prometheus": {
     "update_source": "github",
@@ -758,7 +963,16 @@
     "sandbox_service_units": [
       "prometheus.service",
       "node_exporter.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (release candidates)",
+        "description": "Prometheus release candidates.",
+        "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "netdata": {
     "update_source": "apt",
@@ -779,7 +993,26 @@
     ],
     "sandbox_service_units": [
       "netdata.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (edge)",
+        "description": "Netdata's nightly edge packages.",
+        "update_source": "apt_remote",
+        "update_repo_url": "https://repository.netdata.cloud/repos/edge/{distro}",
+        "apt_suite": "{codename}",
+        "update_package": "netdata",
+        "version_scheme": "debian",
+        "comparable_with_stable": true,
+        "leaving_stable_discovery": {
+          "update_source": "apt",
+          "update_package": "netdata",
+          "apt_exclude_origins": [
+            "repository.netdata.cloud"
+          ]
+        }
+      }
+    }
   },
   "uptimekuma": {
     "update_source": "git_tags",
@@ -799,7 +1032,15 @@
     ],
     "sandbox_service_units": [
       "uptime-kuma.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta)",
+        "description": "Uptime Kuma beta releases (currently the 3.0 line; v3 migration is irreversible).",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "homeassistant": {
     "update_source": "github",
@@ -817,7 +1058,16 @@
     ],
     "sandbox_service_units": [
       "home-assistant@homeassistant.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta)",
+        "description": "Home Assistant's monthly beta releases.",
+        "tag_pattern": "^[0-9]{4}\\.[0-9]{1,2}\\.[0-9]+(b[0-9]+)?$",
+        "version_scheme": "pep440",
+        "comparable_with_stable": true
+      }
+    }
   },
   "jellyseerr": {
     "update_source": "github",
@@ -842,7 +1092,18 @@
     ],
     "sandbox_service_units": [
       "jellyseerr.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (develop branch)",
+        "description": "Every commit on Seerr's develop branch.",
+        "update_source": "git",
+        "update_repo_url": "https://github.com/seerr-team/seerr.git",
+        "update_branch": "develop",
+        "version_scheme": "commit",
+        "comparable_with_stable": false
+      }
+    }
   },
   "mchub": {
     "update_source": "github",
@@ -858,7 +1119,15 @@
     ],
     "sandbox_service_units": [
       "af-mchub.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly",
+        "description": "McHub nightly pre-releases.",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "adguardhome": {
     "update_source": "github",
@@ -875,7 +1144,16 @@
     ],
     "sandbox_service_units": [
       "adguardhome.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta)",
+        "description": "AdGuard Home beta releases.",
+        "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-b\\.[0-9]+)?$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "rtorrent": {
     "update_source": "apt",
@@ -1131,7 +1409,18 @@
     ],
     "sandbox_service_units": [
       "calibreweb.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (master branch)",
+        "description": "Every commit on Calibre-Web's master branch.",
+        "update_source": "git",
+        "update_repo_url": "https://github.com/janeczku/calibre-web.git",
+        "update_branch": "master",
+        "version_scheme": "commit",
+        "comparable_with_stable": false
+      }
+    }
   },
   "librespeed": {
     "update_source": "github",
@@ -1167,7 +1456,16 @@
     ],
     "sandbox_service_units": [
       "thelounge.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (pre-release)",
+        "description": "The Lounge pre-releases.",
+        "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-(pre|rc)\\.[0-9]+)?$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "znc": {
     "update_source": "apt",
@@ -1230,7 +1528,16 @@
       "paperless-webserver.service",
       "paperless-worker.service",
       "paperless-scheduler.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta)",
+        "description": "Paperless-ngx beta releases.",
+        "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-beta\\.rc[0-9]+)?$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "n8n": {
     "update_source": "github",
@@ -1268,7 +1575,17 @@
     ],
     "sandbox_service_units": [
       "gitea.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (main branch)",
+        "description": "Gitea's twice-daily builds of the main branch.",
+        "update_source": "gitea_nightly",
+        "update_repo_url": "https://dl.gitea.com/gitea/main-nightly",
+        "version_scheme": "commit",
+        "comparable_with_stable": false
+      }
+    }
   },
   "gitea-pages": {
     "update_source": "github",
@@ -1332,7 +1649,18 @@
       "dispatcharr.service",
       "dispatcharr-celery.service",
       "dispatcharr-celerybeat.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (dev branch)",
+        "description": "Every commit on Dispatcharr's dev branch.",
+        "update_source": "git",
+        "update_repo_url": "https://github.com/Dispatcharr/Dispatcharr.git",
+        "update_branch": "dev",
+        "version_scheme": "commit",
+        "comparable_with_stable": false
+      }
+    }
   },
   "duplicati": {
     "update_source": "github",
@@ -1357,7 +1685,16 @@
     ],
     "sandbox_service_units": [
       "duplicati.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (canary)",
+        "description": "Duplicati's weekly canary builds.",
+        "tag_pattern": "^v[0-9]+(\\.[0-9]+){3}_canary_[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "filebot": {
     "update_source": "github",
@@ -1428,7 +1765,20 @@
     ],
     "sandbox_service_units": [
       "notifiarr.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (unstable)",
+        "description": "Notifiarr unstable builds from Go Lift's package feed.",
+        "update_source": "apt_remote",
+        "update_repo_url": "https://packagecloud.io/golift/unstable/ubuntu",
+        "apt_suite": "focal",
+        "apt_component": "main",
+        "update_package": "notifiarr",
+        "version_scheme": "debian",
+        "comparable_with_stable": true
+      }
+    }
   },
   "novnc": {
     "update_source": "apt",
@@ -1475,7 +1825,19 @@
     ],
     "sandbox_service_units": [
       "pyload.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (develop branch)",
+        "description": "Every commit on pyLoad's develop branch.",
+        "update_source": "git",
+        "update_repo": "pyload/pyload",
+        "update_repo_url": "https://github.com/pyload/pyload.git",
+        "update_branch": "develop",
+        "version_scheme": "commit",
+        "comparable_with_stable": false
+      }
+    }
   },
   "quassel": {
     "update_source": "apt",
@@ -1584,7 +1946,18 @@
     ],
     "sandbox_service_units": [
       "af-kasmvnc.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (master preview)",
+        "description": "KasmVNC preview builds of every master commit.",
+        "update_source": "kasmvnc_preview",
+        "update_repo_url": "https://kasmweb-build-artifacts.s3.amazonaws.com/kasmvnc/preview-builds/index.html",
+        "update_package": "kasmvncserver",
+        "version_scheme": "synthetic_commit",
+        "comparable_with_stable": true
+      }
+    }
   },
   "palate": {
     "update_source": "git_tags",

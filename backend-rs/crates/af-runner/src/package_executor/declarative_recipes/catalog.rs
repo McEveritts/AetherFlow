@@ -871,7 +871,23 @@ pub(in crate::package_executor) fn build_x2go_recipe() -> DeclarativePackageReci
 }
 
 pub(in crate::package_executor) fn build_netdata_recipe() -> DeclarativePackageRecipe {
+    // A Nightly (edge) install is done by the Bash installer, which adds the
+    // Netdata edge APT source, its signing key and a priority-1000 pin. The
+    // Stable recipe must remove them first, or APT keeps installing edge
+    // builds.
+    let nightly_apt_paths = vec![
+        "/etc/apt/sources.list.d/netdata.sources".to_string(),
+        "/etc/apt/sources.list.d/netdata-edge.sources".to_string(),
+        "/etc/apt/preferences.d/aetherflow-netdata.pref".to_string(),
+        "/etc/apt/keyrings/netdata.gpg".to_string(),
+    ];
     let install_steps = vec![
+        DeclarativeStep::RemovePaths {
+            paths: nightly_apt_paths.clone(),
+            only_if_delete_data: false,
+            progress_pct: 10,
+            description: "Removing the Netdata Nightly (edge) APT source and pin...".to_string(),
+        },
         DeclarativeStep::AptUpdate {
             progress_pct: 15,
             description: "Updating APT package indexes for Netdata...".to_string(),
@@ -961,6 +977,13 @@ pub(in crate::package_executor) fn build_netdata_recipe() -> DeclarativePackageR
                 ignore_errors: true,
                 progress_pct: 55,
                 description: "Removing netdata APT package (purging only with DELETE_DATA=true)..."
+                    .to_string(),
+            },
+            DeclarativeStep::RemovePaths {
+                paths: nightly_apt_paths,
+                only_if_delete_data: false,
+                progress_pct: 60,
+                description: "Removing the Netdata Nightly (edge) APT source and pin..."
                     .to_string(),
             },
             DeclarativeStep::RemovePaths {
@@ -1398,4 +1421,54 @@ pub(in crate::package_executor) fn recipe_primary_apt_package(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn removed_paths(steps: &[DeclarativeStep]) -> Vec<String> {
+        steps
+            .iter()
+            .filter_map(|step| match step {
+                DeclarativeStep::RemovePaths {
+                    paths,
+                    only_if_delete_data: false,
+                    ..
+                } => Some(paths.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn netdata_recipe_drops_nightly_edge_apt_source_on_install_update_and_remove() {
+        let recipe = build_netdata_recipe();
+        let nightly_paths = [
+            "/etc/apt/sources.list.d/netdata.sources",
+            "/etc/apt/sources.list.d/netdata-edge.sources",
+            "/etc/apt/preferences.d/aetherflow-netdata.pref",
+            "/etc/apt/keyrings/netdata.gpg",
+        ];
+        for (phase, steps) in [
+            ("install", &recipe.install_steps),
+            ("update", &recipe.update_steps),
+            ("remove", &recipe.remove_steps),
+        ] {
+            let removed = removed_paths(steps);
+            for path in nightly_paths {
+                assert!(
+                    removed.iter().any(|p| p == path),
+                    "{phase} must remove {path}"
+                );
+            }
+        }
+        // The edge source must be gone before APT resolves `netdata`.
+        assert!(matches!(
+            recipe.install_steps.first(),
+            Some(DeclarativeStep::RemovePaths { .. })
+        ));
+        recipe.validate().expect("netdata recipe stays valid");
+    }
 }

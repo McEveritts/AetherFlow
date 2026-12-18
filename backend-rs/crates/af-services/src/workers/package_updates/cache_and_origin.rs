@@ -653,7 +653,7 @@ pub fn sanitize_source_key_for_persistence(raw_key: &str) -> String {
         return af_release::lifecycle::sanitize_persisted_lifecycle_text(&combined);
     }
 
-    // 2. Canonical src:api_base|remote|repo|channel or similar
+    // 2. Canonical src:api_base|remote|repo|...|channel or similar
     if let Some((src, rest)) = trimmed.split_once(':') {
         let src_lower = src.to_ascii_lowercase();
         let parts: Vec<&str> = rest.split('|').collect();
@@ -662,12 +662,16 @@ pub fn sanitize_source_key_for_persistence(raw_key: &str) -> String {
                 if parts.len() >= 2 {
                     let api_base = sanitize_api_base_for_source_key(parts[0]);
                     let repo = parts[1].trim().to_ascii_lowercase();
-                    let channel_suffix = if parts.len() >= 3 {
-                        format!("|{}", parts[2].trim().to_ascii_lowercase())
+                    let extra_suffix = if parts.len() >= 3 {
+                        let tail: Vec<String> = parts[2..]
+                            .iter()
+                            .map(|p| p.trim().to_ascii_lowercase())
+                            .collect();
+                        format!("|{}", tail.join("|"))
                     } else {
                         String::new()
                     };
-                    let key = format!("{}:{}|{}{}", src, api_base, repo, channel_suffix);
+                    let key = format!("{}:{}|{}{}", src, api_base, repo, extra_suffix);
                     return af_release::lifecycle::sanitize_persisted_lifecycle_text(&key);
                 }
             }
@@ -675,15 +679,40 @@ pub fn sanitize_source_key_for_persistence(raw_key: &str) -> String {
                 let api_base = sanitize_api_base_for_source_key(parts[0]);
                 let norm_remote = normalize_git_remote_url_preserve_path_case(parts[1]);
                 let repo_slug = parts[2].trim();
-                let channel_suffix = if parts.len() >= 4 {
-                    format!("|{}", parts[3].trim().to_ascii_lowercase())
+                let extra_suffix = if parts.len() >= 4 {
+                    let tail: Vec<String> = parts[3..]
+                        .iter()
+                        .map(|p| {
+                            let t = p.trim();
+                            if t.starts_with("branch=") {
+                                t.to_string()
+                            } else {
+                                t.to_ascii_lowercase()
+                            }
+                        })
+                        .collect();
+                    format!("|{}", tail.join("|"))
                 } else {
                     String::new()
                 };
                 let key = format!(
                     "{}:{}|{}|{}{}",
-                    src, api_base, norm_remote, repo_slug, channel_suffix
+                    src, api_base, norm_remote, repo_slug, extra_suffix
                 );
+                return af_release::lifecycle::sanitize_persisted_lifecycle_text(&key);
+            }
+            "apt_remote" | "oci" | "grafana" | "gitea_nightly" | "kasmvnc_preview"
+                if !parts.is_empty() =>
+            {
+                let first = sanitize_api_base_for_source_key(parts[0]);
+                let extra_suffix = if parts.len() >= 2 {
+                    let tail: Vec<String> =
+                        parts[1..].iter().map(|p| p.trim().to_string()).collect();
+                    format!("|{}", tail.join("|"))
+                } else {
+                    String::new()
+                };
+                let key = format!("{}:{}{}", src, first, extra_suffix);
                 return af_release::lifecycle::sanitize_persisted_lifecycle_text(&key);
             }
             _ => {}
@@ -694,13 +723,31 @@ pub fn sanitize_source_key_for_persistence(raw_key: &str) -> String {
 }
 
 pub fn canonical_update_source_key(github_api_base: &str, pkg: &Package) -> String {
-    let (effective_source, effective_apt_pkg) = effective_update_source_and_apt_package(pkg);
+    let (effective_source, effective_apt_pkg) = if pkg.active_channel_spec.is_some() {
+        let src = pkg.update_source.as_str();
+        if src == "github_release" || src == "github" {
+            ("github", pkg.update_package.as_str())
+        } else {
+            (src, pkg.update_package.as_str())
+        }
+    } else {
+        effective_update_source_and_apt_package(pkg)
+    };
     let src = if effective_source.trim().is_empty() && pkg.name == "threadfin" {
         "pinned".to_string()
     } else {
         effective_source.trim().to_ascii_lowercase()
     };
     let api_base = sanitize_api_base_for_source_key(github_api_base);
+    let spec = pkg.active_channel_spec.as_ref();
+    let tag_pattern = spec.map(|s| s.tag_pattern.trim()).unwrap_or("");
+    let asset_pattern = spec.map(|s| s.asset_pattern.trim()).unwrap_or("");
+    let update_branch = spec.map(|s| s.update_branch.trim()).unwrap_or("");
+    let apt_suite = spec.map(|s| s.apt_suite.trim()).unwrap_or("");
+    let apt_component = spec.map(|s| s.apt_component.trim()).unwrap_or("");
+    let npm_dist_tag = spec.map(|s| s.npm_dist_tag.trim()).unwrap_or("");
+    let oci_tag = spec.map(|s| s.oci_tag.trim()).unwrap_or("");
+
     let base_key = match src.as_str() {
         "pinned" => {
             if pkg.name == "threadfin" {
@@ -721,14 +768,31 @@ pub fn canonical_update_source_key(github_api_base: &str, pkg: &Package) -> Stri
             } else {
                 pkg.update_repo.trim()
             };
-            format!("github:{}|{}", api_base, repo.to_ascii_lowercase())
+            let mut key = format!("github:{}|{}", api_base, repo.to_ascii_lowercase());
+            if !tag_pattern.is_empty() {
+                key.push_str(&format!("|tag#{}", sha256_hex_12(tag_pattern.as_bytes())));
+            }
+            if !asset_pattern.is_empty() {
+                key.push_str(&format!(
+                    "|asset#{}",
+                    sha256_hex_12(asset_pattern.as_bytes())
+                ));
+            }
+            key
         }
         "git" | "git_tag" | "git_tags" | "git_commit" | "git_head" => {
             let effective_remote = resolve_git_remote_url(&pkg.update_repo_url, &pkg.update_repo)
                 .map(|url| normalize_git_remote_url_preserve_path_case(&url))
                 .unwrap_or_default();
             let repo_slug = pkg.update_repo.trim();
-            format!("{}:{}|{}|{}", src, api_base, effective_remote, repo_slug)
+            let mut key = format!("{}:{}|{}|{}", src, api_base, effective_remote, repo_slug);
+            if !update_branch.is_empty() {
+                key.push_str(&format!("|branch={}", update_branch));
+            }
+            if !tag_pattern.is_empty() {
+                key.push_str(&format!("|tag#{}", sha256_hex_12(tag_pattern.as_bytes())));
+            }
+            key
         }
         "pypi" => {
             let pypi_pkg = if pkg.name == "pyload" && pkg.update_package.trim().is_empty() {
@@ -750,6 +814,51 @@ pub fn canonical_update_source_key(github_api_base: &str, pkg: &Package) -> Stri
             };
             format!("apt:{}", apt_pkg.to_ascii_lowercase())
         }
+        "apt_remote" => {
+            let repo_url = sanitize_api_base_for_source_key(&pkg.update_repo_url);
+            let apt_pkg = if !pkg.update_package.trim().is_empty() {
+                pkg.update_package.trim().to_ascii_lowercase()
+            } else {
+                pkg.name.trim().to_ascii_lowercase()
+            };
+            format!(
+                "apt_remote:{}|{}|{}|{}",
+                repo_url,
+                apt_suite.to_ascii_lowercase(),
+                apt_component.to_ascii_lowercase(),
+                apt_pkg
+            )
+        }
+        "npm" => {
+            let npm_pkg = if !pkg.update_package.trim().is_empty() {
+                pkg.update_package.trim().to_ascii_lowercase()
+            } else {
+                pkg.name.trim().to_ascii_lowercase()
+            };
+            format!("npm:{}|{}", npm_pkg, npm_dist_tag.to_ascii_lowercase())
+        }
+        "oci" => {
+            let repo_url =
+                sanitize_api_base_for_source_key(&pkg.update_repo_url).to_ascii_lowercase();
+            format!("oci:{}|{}", repo_url, oci_tag)
+        }
+        "grafana" => {
+            let repo_url = sanitize_api_base_for_source_key(&pkg.update_repo_url);
+            let pkg_name = if !pkg.update_package.trim().is_empty() {
+                pkg.update_package.trim().to_ascii_lowercase()
+            } else {
+                pkg.name.trim().to_ascii_lowercase()
+            };
+            format!("grafana:{}|{}", repo_url, pkg_name)
+        }
+        "gitea_nightly" => {
+            let repo_url = sanitize_api_base_for_source_key(&pkg.update_repo_url);
+            format!("gitea_nightly:{}", repo_url)
+        }
+        "kasmvnc_preview" => {
+            let repo_url = sanitize_api_base_for_source_key(&pkg.update_repo_url);
+            format!("kasmvnc_preview:{}", repo_url)
+        }
         _ => {
             if !pkg.update_package.trim().is_empty() {
                 format!("{}:{}", src, pkg.update_package.trim().to_ascii_lowercase())
@@ -764,6 +873,20 @@ pub fn canonical_update_source_key(github_api_base: &str, pkg: &Package) -> Stri
                 format!("{}:{}", src, pkg.name.trim().to_ascii_lowercase())
             }
         }
+    };
+    // Leaving Nightly reads a different Stable source (see
+    // `detect_latest_leaving_nightly_stable_version`); never reuse results
+    // across the two.
+    let base_key = match af_models::leaving_nightly_stable_discovery(pkg) {
+        Some(leaving) => {
+            let declared = serde_json::to_string(leaving).unwrap_or_default();
+            format!(
+                "{}|leaving#{}",
+                base_key,
+                sha256_hex_12(declared.as_bytes())
+            )
+        }
+        None => base_key,
     };
     let channel = normalize_update_channel(&pkg.update_channel);
     let full_key = format!("{}|{}", base_key, channel);
@@ -785,6 +908,10 @@ pub fn git_remote_head_cache(
 }
 
 pub fn git_head_cache_key(repo_url: &str, repo: &str) -> String {
+    git_head_cache_key_for_branch(repo_url, repo, "")
+}
+
+pub fn git_head_cache_key_for_branch(repo_url: &str, repo: &str, branch: &str) -> String {
     let effective_remote_url = if !repo_url.trim().is_empty() {
         normalize_git_remote_url_preserve_path_case(repo_url.trim())
     } else if !repo.trim().is_empty() {
@@ -795,7 +922,17 @@ pub fn git_head_cache_key(repo_url: &str, repo: &str) -> String {
     } else {
         String::new()
     };
-    format!("{}|{}", effective_remote_url, repo.trim())
+    let branch_trimmed = branch.trim();
+    if branch_trimmed.is_empty() {
+        format!("{}|{}", effective_remote_url, repo.trim())
+    } else {
+        format!(
+            "{}|{}|branch={}",
+            effective_remote_url,
+            repo.trim(),
+            branch_trimmed
+        )
+    }
 }
 
 pub fn github_release_cache_key(github_api_base: &str, repo: &str) -> String {
@@ -807,6 +944,17 @@ pub fn github_release_cache_key_for_channel(
     repo: &str,
     channel: &str,
 ) -> String {
+    github_release_cache_key_for_spec(github_api_base, repo, channel, "", "", "")
+}
+
+pub fn github_release_cache_key_for_spec(
+    github_api_base: &str,
+    repo: &str,
+    channel: &str,
+    tag_pattern: &str,
+    asset_pattern: &str,
+    version_scheme: &str,
+) -> String {
     let effective_channel_owned = {
         let t = channel.trim().to_ascii_lowercase();
         if t.is_empty() {
@@ -816,12 +964,25 @@ pub fn github_release_cache_key_for_channel(
         }
     };
     let effective_channel = effective_channel_owned.as_str();
-    format!(
+    let mut key = format!(
         "{}|{}|{}",
         sanitize_api_base_for_source_key(github_api_base),
         repo.trim().to_ascii_lowercase(),
         effective_channel
-    )
+    );
+    let tag_pat = tag_pattern.trim();
+    if !tag_pat.is_empty() {
+        key.push_str(&format!("|tag#{}", sha256_hex_12(tag_pat.as_bytes())));
+    }
+    let asset_pat = asset_pattern.trim();
+    if !asset_pat.is_empty() {
+        key.push_str(&format!("|asset#{}", sha256_hex_12(asset_pat.as_bytes())));
+    }
+    let scheme = version_scheme.trim().to_ascii_lowercase();
+    if !scheme.is_empty() {
+        key.push_str(&format!("|scheme={scheme}"));
+    }
+    key
 }
 
 pub fn get_cached_github_release_stale(
@@ -836,14 +997,31 @@ pub fn get_cached_github_release_stale_for_channel(
     repo: &str,
     channel: &str,
 ) -> Option<(String, String, String)> {
+    get_cached_github_release_stale_for_spec(github_api_base, repo, channel, "", "", "")
+}
+
+pub fn get_cached_github_release_stale_for_spec(
+    github_api_base: &str,
+    repo: &str,
+    channel: &str,
+    tag_pattern: &str,
+    asset_pattern: &str,
+    version_scheme: &str,
+) -> Option<(String, String, String)> {
     let clean_repo = repo.trim().to_ascii_lowercase();
     if clean_repo.is_empty() {
         return None;
     }
     let effective_channel_owned = normalize_update_channel(channel);
     let effective_channel = effective_channel_owned.as_str();
-    let cache_key =
-        github_release_cache_key_for_channel(github_api_base, &clean_repo, effective_channel);
+    let cache_key = github_release_cache_key_for_spec(
+        github_api_base,
+        &clean_repo,
+        effective_channel,
+        tag_pattern,
+        asset_pattern,
+        version_scheme,
+    );
     let cache = github_release_cache();
     if let Some((ver, url, _, obs)) = cache.get(&cache_key) {
         if tag_allowed_by_channel(ver, effective_channel) {
@@ -851,4 +1029,152 @@ pub fn get_cached_github_release_stale_for_channel(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod channel_cache_key_tests {
+    use super::*;
+    use af_models::PackageChannelSpec;
+
+    #[test]
+    fn canonical_source_key_isolates_channel_extras_and_preserves_trailing_channel() {
+        let api = "https://api.github.com";
+
+        // 1. GitHub: stable vs nightly with tag_pattern vs asset_pattern
+        let stable_gh = Package {
+            name: "nzbget".into(),
+            update_source: "github".into(),
+            update_repo: "nzbgetcom/nzbget".into(),
+            ..Default::default()
+        };
+        let mut nightly_gh = stable_gh.clone();
+        nightly_gh.update_channel = "nightly".into();
+        nightly_gh.active_channel_spec = Some(PackageChannelSpec {
+            label: "Nightly".into(),
+            tag_pattern: "^testing$".into(),
+            asset_pattern:
+                r"nzbget-(?P<version>[0-9]+\.[0-9]+\.[0-9]+-testing-[0-9]{8})-bin-linux\.run".into(),
+            version_scheme: "semver".into(),
+            ..Default::default()
+        });
+        let k_stable = canonical_update_source_key(api, &stable_gh);
+        let k_nightly = canonical_update_source_key(api, &nightly_gh);
+        assert_ne!(k_stable, k_nightly);
+        assert!(k_stable.ends_with("|stable"), "got {k_stable}");
+        assert!(k_nightly.ends_with("|nightly"), "got {k_nightly}");
+        assert!(k_nightly.contains("|tag#"), "got {k_nightly}");
+        assert!(k_nightly.contains("|asset#"), "got {k_nightly}");
+        assert_eq!(sanitize_source_key_for_persistence(&k_nightly), k_nightly);
+
+        // 2. Git with branch vs HEAD vs different branch
+        let git_head = Package {
+            name: "dispatcharr".into(),
+            update_source: "git".into(),
+            update_repo: "Dispatcharr/Dispatcharr".into(),
+            update_repo_url: "https://github.com/Dispatcharr/Dispatcharr.git".into(),
+            ..Default::default()
+        };
+        let mut git_dev = git_head.clone();
+        git_dev.update_channel = "nightly".into();
+        git_dev.active_channel_spec = Some(PackageChannelSpec {
+            label: "Nightly".into(),
+            update_source: "git".into(),
+            update_branch: "dev".into(),
+            version_scheme: "commit".into(),
+            ..Default::default()
+        });
+        let mut git_next = git_dev.clone();
+        git_next.active_channel_spec.as_mut().unwrap().update_branch = "next".into();
+        let k_head = canonical_update_source_key(api, &git_head);
+        let k_dev = canonical_update_source_key(api, &git_dev);
+        let k_next = canonical_update_source_key(api, &git_next);
+        assert_ne!(k_head, k_dev);
+        assert_ne!(k_dev, k_next);
+        assert!(k_dev.contains("|branch=dev|nightly"), "got {k_dev}");
+        assert_eq!(sanitize_source_key_for_persistence(&k_dev), k_dev);
+
+        // 3. New sources: apt_remote, npm, oci, grafana, gitea_nightly, kasmvnc_preview
+        let apt_a = Package {
+            name: "jellyfin".into(),
+            update_source: "apt_remote".into(),
+            update_repo_url: "https://repo.jellyfin.org/{distro}".into(),
+            update_package: "jellyfin".into(),
+            update_channel: "nightly".into(),
+            active_channel_spec: Some(PackageChannelSpec {
+                label: "Nightly".into(),
+                update_source: "apt_remote".into(),
+                apt_suite: "{codename}".into(),
+                apt_component: "unstable".into(),
+                version_scheme: "date".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut apt_b = apt_a.clone();
+        apt_b.active_channel_spec.as_mut().unwrap().apt_component = "main".into();
+        let ka = canonical_update_source_key(api, &apt_a);
+        let kb = canonical_update_source_key(api, &apt_b);
+        assert_ne!(ka, kb);
+        assert!(
+            ka.starts_with("apt_remote:") && ka.ends_with("|nightly"),
+            "got {ka}"
+        );
+        assert_eq!(sanitize_source_key_for_persistence(&ka), ka);
+
+        let npm_pkg = Package {
+            name: "flood".into(),
+            update_source: "npm".into(),
+            update_package: "@jesec/flood".into(),
+            update_channel: "nightly".into(),
+            active_channel_spec: Some(PackageChannelSpec {
+                label: "Nightly".into(),
+                update_source: "npm".into(),
+                npm_dist_tag: "master".into(),
+                version_scheme: "synthetic_commit".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let k_npm = canonical_update_source_key(api, &npm_pkg);
+        assert_eq!(k_npm, "npm:@jesec/flood|master|nightly");
+
+        let oci_pkg = Package {
+            name: "vaultwarden".into(),
+            update_source: "oci".into(),
+            update_repo_url: "ghcr.io/dani-garcia/vaultwarden".into(),
+            update_channel: "nightly".into(),
+            active_channel_spec: Some(PackageChannelSpec {
+                label: "Nightly".into(),
+                update_source: "oci".into(),
+                oci_tag: "testing".into(),
+                version_scheme: "synthetic_commit".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let k_oci = canonical_update_source_key(api, &oci_pkg);
+        assert!(
+            k_oci.starts_with("oci:") && k_oci.ends_with("|testing|nightly"),
+            "got {k_oci}"
+        );
+        assert_eq!(sanitize_source_key_for_persistence(&k_oci), k_oci);
+
+        // 4. Cache keys isolate branch and github spec patterns
+        assert_ne!(
+            git_head_cache_key("https://github.com/a/b.git", "a/b"),
+            git_head_cache_key_for_branch("https://github.com/a/b.git", "a/b", "develop")
+        );
+        assert_ne!(
+            git_head_cache_key_for_branch("https://github.com/a/b.git", "a/b", "develop"),
+            git_head_cache_key_for_branch("https://github.com/a/b.git", "a/b", "nightly")
+        );
+        assert_ne!(
+            github_release_cache_key_for_spec(api, "a/b", "nightly", "^v", "", "semver"),
+            github_release_cache_key_for_spec(api, "a/b", "nightly", "^beta", "", "semver")
+        );
+        assert_ne!(
+            github_release_cache_key_for_spec(api, "a/b", "stable", "", "", ""),
+            github_release_cache_key_for_spec(api, "a/b", "nightly", "", "", "semver")
+        );
+    }
 }

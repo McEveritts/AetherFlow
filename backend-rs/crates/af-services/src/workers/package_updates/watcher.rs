@@ -345,6 +345,142 @@ pub fn get_package_update_map() -> HashMap<String, PackageUpdateRecord> {
     result
 }
 
+fn should_track_package_with_discovery(pkg: &Package, discovery_pkg: &Package) -> bool {
+    if should_track_package(pkg) || should_track_package(discovery_pkg) {
+        return true;
+    }
+    matches!(
+        discovery_pkg.update_source.as_str(),
+        "apt_remote" | "grafana" | "npm" | "oci" | "gitea_nightly" | "kasmvnc_preview"
+    )
+}
+
+fn ensure_system_config_table(conn: &rusqlite::Connection) {
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS system_config (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );",
+    );
+}
+
+fn invalidate_app_updates_and_bump_epoch_in_tx(
+    conn: &rusqlite::Connection,
+    clean: &str,
+) -> rusqlite::Result<String> {
+    let lock_alias = af_models::resolve_package_lock_name(clean);
+    conn.execute(
+        "UPDATE app_updates
+         SET source_key = '',
+             latest_version = '',
+             update_available = 0,
+             update_url = '',
+             last_error = ''
+         WHERE LOWER(package_name) IN (LOWER(?1), LOWER(?2))",
+        params![clean, lock_alias],
+    )?;
+    let next_epoch = read_package_lifecycle_epoch_on_conn(conn)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .to_string();
+    conn.execute(
+        "INSERT INTO system_config (key, value, updated_at)
+         VALUES ('package_lifecycle_epoch', ?1, CURRENT_TIMESTAMP)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+        params![next_epoch],
+    )?;
+    Ok(next_epoch)
+}
+
+/// Invalidates a package's cached and persisted `app_updates` entry after an
+/// update-channel change (emptying `source_key` and `latest_version`), and
+/// bumps `package_lifecycle_epoch` so any in-flight probe from the previous
+/// channel cannot write stale results back.
+pub fn invalidate_package_update_for_channel_change(pkg_name: &str) {
+    let clean = pkg_name.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let db_path = af_db::get_db_path();
+    let mut bumped_epoch = None;
+    if let Ok(conn) = af_db::get_conn() {
+        ensure_app_updates_columns_with_connection(&conn);
+        ensure_system_config_table(&conn);
+        if conn.execute_batch("BEGIN IMMEDIATE").is_ok() {
+            match invalidate_app_updates_and_bump_epoch_in_tx(&conn, clean) {
+                Ok(next_epoch) => {
+                    if conn.execute_batch("COMMIT").is_ok() {
+                        bumped_epoch = Some(next_epoch);
+                    } else {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                }
+                Err(_) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+            }
+        }
+    }
+    let lock_alias = af_models::resolve_package_lock_name(clean);
+    if let Ok(mut cache) = PACKAGE_UPDATE_CACHE.lock() {
+        if let Some(ref epoch) = bumped_epoch {
+            let _ = sync_package_update_cache_generation(&mut cache, &db_path, epoch);
+        }
+        cache.retain(|k, _| !k.eq_ignore_ascii_case(clean) && !k.eq_ignore_ascii_case(lock_alias));
+    }
+}
+
+/// Atomically updates `package_update_channels.selected_channel`, invalidates
+/// `app_updates` for `pkg_name`, and bumps `package_lifecycle_epoch` inside a
+/// single `BEGIN IMMEDIATE` transaction on `conn`.
+pub fn set_selected_package_channel_and_invalidate_with_conn(
+    conn: &rusqlite::Connection,
+    pkg_name: &str,
+    channel: &str,
+    updated_by: &str,
+) -> anyhow::Result<(af_db::PackageUpdateChannelRow, String)> {
+    let clean = pkg_name.trim();
+    anyhow::ensure!(!clean.is_empty(), "package_name must not be empty");
+    ensure_app_updates_columns_with_connection(conn);
+    ensure_system_config_table(conn);
+    af_db::ensure_package_update_channels_schema(conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let tx_res = (|| -> anyhow::Result<(af_db::PackageUpdateChannelRow, String)> {
+        let row = af_db::set_selected_package_channel_with_conn(conn, clean, channel, updated_by)?;
+        let next_epoch = invalidate_app_updates_and_bump_epoch_in_tx(conn, clean)?;
+        conn.execute_batch("COMMIT")?;
+        Ok((row, next_epoch))
+    })();
+    if tx_res.is_err() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    tx_res
+}
+
+/// Atomically persists the selected update channel, invalidates `app_updates`,
+/// bumps `package_lifecycle_epoch`, and evicts the in-memory update cache entry.
+pub fn set_selected_package_channel_and_invalidate(
+    pkg_name: &str,
+    channel: &str,
+    updated_by: &str,
+) -> anyhow::Result<af_db::PackageUpdateChannelRow> {
+    let clean = pkg_name.trim();
+    anyhow::ensure!(!clean.is_empty(), "package_name must not be empty");
+    let db_path = af_db::get_db_path();
+    let conn = af_db::get_conn()?;
+    let (row, bumped_epoch) =
+        set_selected_package_channel_and_invalidate_with_conn(&conn, clean, channel, updated_by)?;
+    let lock_alias = af_models::resolve_package_lock_name(clean);
+    if let Ok(mut cache) = PACKAGE_UPDATE_CACHE.lock() {
+        let _ = sync_package_update_cache_generation(&mut cache, &db_path, &bumped_epoch);
+        cache.retain(|k, _| !k.eq_ignore_ascii_case(clean) && !k.eq_ignore_ascii_case(lock_alias));
+    }
+    Ok(row)
+}
+
 /// Refreshes the update status of a single package by ID (`pkg_id`), updating both
 /// [`PACKAGE_UPDATE_CACHE`] and the `app_updates` table in SQLite.
 pub async fn refresh_package_update_by_id(pkg_id: &str) -> Option<PackageUpdateRecord> {
@@ -355,7 +491,8 @@ pub async fn refresh_package_update_by_id(pkg_id: &str) -> Option<PackageUpdateR
 
     let pkgs = crate::get_packages().ok()?;
     let pkg = pkgs.into_iter().find(|p| p.name == trimmed)?;
-    if !package_is_installed(&pkg) || !should_track_package(&pkg) {
+    let discovery_pkg = af_models::package_for_discovery(&pkg);
+    if !package_is_installed(&pkg) || !should_track_package_with_discovery(&pkg, &discovery_pkg) {
         return None;
     }
 
@@ -404,7 +541,8 @@ pub async fn refresh_all_package_updates() -> anyhow::Result<Vec<PackageUpdateRe
 
     for pkg in pkgs {
         let is_installed = package_is_installed(&pkg);
-        if !is_installed || !should_track_package(&pkg) {
+        let discovery_pkg = af_models::package_for_discovery(&pkg);
+        if !is_installed || !should_track_package_with_discovery(&pkg, &discovery_pkg) {
             continue;
         }
 
@@ -738,6 +876,20 @@ pub(in crate::workers) fn persist_and_cache_package_update_for_epoch(
     probe_db_path: &str,
     probe_epoch: &str,
 ) -> bool {
+    persist_and_cache_package_update_with_floor_for_epoch(
+        record,
+        &FloorChange::Keep,
+        probe_db_path,
+        probe_epoch,
+    )
+}
+
+pub(in crate::workers) fn persist_and_cache_package_update_with_floor_for_epoch(
+    record: &PackageUpdateRecord,
+    floor_change: &FloorChange,
+    probe_db_path: &str,
+    probe_epoch: &str,
+) -> bool {
     if af_db::get_db_path() != probe_db_path {
         return false;
     }
@@ -748,6 +900,7 @@ pub(in crate::workers) fn persist_and_cache_package_update_for_epoch(
             return false;
         };
         ensure_app_updates_columns_with_connection(&conn);
+        let _ = af_db::ensure_package_update_channels_schema(&conn);
 
         if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
             return false;
@@ -781,6 +934,29 @@ pub(in crate::workers) fn persist_and_cache_package_update_for_epoch(
             .ok();
 
         if upsert_sanitized_package_update_on_conn(&conn, &safe_record).is_err() {
+            let _ = conn.execute_batch("ROLLBACK");
+            return false;
+        }
+
+        let floor_res = match floor_change {
+            FloorChange::Keep => Ok(()),
+            FloorChange::Set(floor) => {
+                let safe_floor = af_release::lifecycle::sanitize_persisted_lifecycle_text(floor);
+                if safe_floor.trim().is_empty() {
+                    Ok(())
+                } else {
+                    af_db::set_package_stable_floor_with_conn(
+                        &conn,
+                        &safe_record.package_id,
+                        Some(&safe_floor),
+                    )
+                }
+            }
+            FloorChange::Clear => {
+                af_db::set_package_stable_floor_with_conn(&conn, &safe_record.package_id, None)
+            }
+        };
+        if floor_res.is_err() {
             let _ = conn.execute_batch("ROLLBACK");
             return false;
         }
@@ -1087,5 +1263,81 @@ mod watcher_parity_tests {
             &post_update_epoch
         ));
         assert!(!get_package_update_map().contains_key("AutoDLIRSSI"));
+    }
+
+    #[test]
+    fn set_selected_channel_and_invalidate_is_atomic_and_blocks_stale_floor_probe() {
+        if !isolated(
+            "workers::package_updates::watcher::watcher_parity_tests::set_selected_channel_and_invalidate_is_atomic_and_blocks_stale_floor_probe",
+        ) {
+            return;
+        }
+        let _fixture = Fixture::new();
+        af_db::init_db().unwrap();
+        ensure_app_updates_columns();
+
+        // Setup: installed=nightly, selected=stable, cached app_updates row present.
+        af_db::set_selected_package_channel("jellyseerr", "nightly", "admin").unwrap();
+        af_db::record_installed_package_channel("jellyseerr", "nightly", "admin").unwrap();
+        af_db::set_selected_package_channel("jellyseerr", "stable", "admin").unwrap();
+        {
+            let conn = af_db::get_conn().unwrap();
+            conn.execute(
+                "INSERT INTO app_updates (package_name, installed_version, latest_version, update_available, update_url, checked_at, last_error, source_key)
+                 VALUES ('jellyseerr', 'abc1234', '2.0.0', 0, 'https://example.invalid', '2026-12-17T00:00:00Z', '', 'github|fallenbagel/jellyseerr|stable')",
+                [],
+            )
+            .unwrap();
+        }
+        let (probe_db_path, probe_epoch) = capture_package_lifecycle_snapshot();
+        assert!(get_package_update_map().contains_key("jellyseerr"));
+
+        // Admin switches selection back to nightly atomically with invalidation + epoch bump.
+        let updated =
+            set_selected_package_channel_and_invalidate("jellyseerr", "nightly", "admin").unwrap();
+        assert_eq!(updated.selected_channel, "nightly");
+        assert_eq!(updated.installed_channel.as_deref(), Some("nightly"));
+        assert_eq!(updated.stable_floor, None);
+
+        // Verify epoch bumped and app_updates invalidated.
+        let (_, new_epoch) = capture_package_lifecycle_snapshot();
+        assert_ne!(new_epoch, probe_epoch);
+        {
+            let conn = af_db::get_read_conn().unwrap();
+            let (sk, lv, avail): (String, String, i64) = conn
+                .query_row(
+                    "SELECT source_key, latest_version, update_available FROM app_updates WHERE package_name = 'jellyseerr'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert!(sk.is_empty());
+            assert!(lv.is_empty());
+            assert_eq!(avail, 0);
+        }
+
+        // In-flight probe captured before the switch cannot commit app_updates OR a stale floor.
+        let stale_rec = PackageUpdateRecord {
+            package_id: "jellyseerr".to_string(),
+            installed: true,
+            installed_version: "abc1234".to_string(),
+            latest_version: "2.0.0".to_string(),
+            update_available: false,
+            release_url: String::new(),
+            checked_at: "2026-12-17T00:01:00Z".to_string(),
+            error: String::new(),
+            source_key: "github|fallenbagel/jellyseerr|stable".to_string(),
+        };
+        assert!(!persist_and_cache_package_update_with_floor_for_epoch(
+            &stale_rec,
+            &FloorChange::Set("2.0.0".to_string()),
+            &probe_db_path,
+            &probe_epoch,
+        ));
+        let row = af_db::get_package_update_channel("jellyseerr")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.selected_channel, "nightly");
+        assert_eq!(row.stable_floor, None);
     }
 }

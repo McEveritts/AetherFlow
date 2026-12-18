@@ -63,17 +63,20 @@ elif name=='systemctl':
     if args[0]=='show':
         print('LoadState=loaded\nActiveState='+('active' if active.exists() else 'inactive')+'\nMainPID='+('1' if active.exists() else '0')+'\nUnitFileState=enabled')
 elif name=='tailscale':
-    if args[0]!='login':raise RuntimeError(args)
-    arg=next(arg for arg in args if arg.startswith('--auth-key='))
-    assert arg.startswith('--auth-key=file:'), 'key leaked in process arguments'
-    path=Path(arg.removeprefix('--auth-key=file:'))
-    key=path.read_text()
-    assert path.stat().st_mode & 0o777 == 0o600
-    assert 'AF_TAILSCALE_AUTHKEY' not in os.environ
-    assert 'TAILSCALE_AUTHKEY' not in os.environ
-    if failure=='enrollment':
-        print('upstream error with sensitive key '+key,file=sys.stderr)
-        sys.exit(1)
+    if args==['set','--auto-update=false']:
+        pass
+    elif args[0]!='login':raise RuntimeError(args)
+    else:
+        arg=next(arg for arg in args if arg.startswith('--auth-key='))
+        assert arg.startswith('--auth-key=file:'), 'key leaked in process arguments'
+        path=Path(arg.removeprefix('--auth-key=file:'))
+        key=path.read_text()
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert 'AF_TAILSCALE_AUTHKEY' not in os.environ
+        assert 'TAILSCALE_AUTHKEY' not in os.environ
+        if failure=='enrollment':
+            print('upstream error with sensitive key '+key,file=sys.stderr)
+            sys.exit(1)
 else:raise RuntimeError(name)
 '''
 

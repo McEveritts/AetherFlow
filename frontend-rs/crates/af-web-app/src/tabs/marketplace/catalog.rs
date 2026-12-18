@@ -24,6 +24,15 @@ pub(super) fn catalog_row(mut row: Value) -> Value {
         row["latest_version"] = json!(app.latest_version);
         row["update_available"] = json!(app.update_available);
         row["log_line"] = json!(app.log_line);
+        if !app.update_channels.is_empty() {
+            row["update_channels"] = json!(app.update_channels);
+        }
+        if !app.selected_channel.is_empty() {
+            row["selected_channel"] = json!(app.selected_channel);
+        }
+        if !app.installed_channel.is_empty() {
+            row["installed_channel"] = json!(app.installed_channel);
+        }
         // Leave absent inventory capabilities absent for older servers.
     }
     if row["last_job"].is_object() {
@@ -304,6 +313,8 @@ pub(super) fn PackageCard(
     ops: MarketplaceOps,
     pending: RwSignal<Option<(Value, String)>>,
     confirm: RwSignal<bool>,
+    channel_pending: RwSignal<Option<PendingChannelSwitch>>,
+    channel_confirm: RwSignal<bool>,
 ) -> impl IntoView {
     let context = app();
     let retired_reason_id = StoredValue::new(retired_reason_dom_id(&id));
@@ -324,6 +335,8 @@ pub(super) fn PackageCard(
         job.with(|j| j.as_ref().is_some_and(|j| j.active))
             || ops.submitting.with(|set| set.contains(&id.get_value()))
     });
+    let channel_saving =
+        Signal::derive(move || ops.saving_channel.with(|set| set.contains(&id.get_value())));
     let status = Signal::derive(move || {
         if let Some(job) = job
             .get()
@@ -382,7 +395,11 @@ pub(super) fn PackageCard(
             .unwrap_or_default()
     };
     let choose = move |action: &'static str| {
-        if context.is_admin() && can_write_marketplace() && !busy.get_untracked() {
+        if context.is_admin()
+            && can_write_marketplace()
+            && !busy.get_untracked()
+            && !channel_saving.get_untracked()
+        {
             pending.set(Some((package.get_untracked(), action.into())));
             confirm.set(true);
         }
@@ -541,7 +558,7 @@ pub(super) fn PackageCard(
             }.into_any(),
             "update" => view! {
                 <button type="button" class=btn_class data-tone=tone
-                    disabled=move || busy.get() || !can_write_marketplace() || package.with(|p| field(p, &["latest_version"]).is_empty())
+                    disabled=move || busy.get() || channel_saving.get() || !can_write_marketplace() || package.with(|p| field(p, &["latest_version"]).is_empty())
                     title=marketplace_write_reason on:click=move |_| ops.start(package.get_untracked(), "update")>
                     <Icon name=IconName::CircleArrowUp />
                     {move || tt_with(context, "Update {name}", &[("name", &package_name())])}
@@ -549,7 +566,7 @@ pub(super) fn PackageCard(
             }.into_any(),
             "repair" => view! {
                 <button type="button" class=btn_class data-tone=tone
-                    disabled=move || busy.get() || !can_write_marketplace() title=marketplace_write_reason
+                    disabled=move || busy.get() || channel_saving.get() || !can_write_marketplace() title=marketplace_write_reason
                     on:click=move |_| choose("reinstall")>
                     <Icon name=IconName::Wrench />
                     {move || tt(context, "Repair")}
@@ -628,6 +645,7 @@ pub(super) fn PackageCard(
                             <Badge label=Signal::derive(installed_label) tone="muted" />
                         </span>
                     </Show>
+                    <ChannelNightlyBadge package />
                     <Show when=move || package.with(|p| p["update_available"] == true && field(p, &["update_error"]).is_empty())>
                         <crate::tabs::services::ReleaseVersion info=package />
                     </Show>
@@ -644,6 +662,14 @@ pub(super) fn PackageCard(
                     </Show>
                 </Show>
             </div>
+            <ChannelSelector
+                id
+                package
+                ops
+                busy
+                channel_pending
+                channel_confirm
+            />
             <Show when=move || busy.get()>
                 <div class="af-mkt-busy">
                     <div class="af-mkt-busy-ln">
@@ -701,10 +727,10 @@ pub(super) fn PackageCard(
                                 type="button"
                                 class="af-v2-btn af-v2-btn--sm"
                                 data-tone="accent"
-                                disabled=move || busy.get() || !can_write_marketplace()
+                                disabled=move || busy.get() || channel_saving.get() || !can_write_marketplace()
                                 title=marketplace_write_reason
                                 on:click=move |_| {
-                                    if !can_write_marketplace() {
+                                    if !can_write_marketplace() || channel_saving.get_untracked() {
                                         return;
                                     }
                                     let p = package.get_untracked();
@@ -789,7 +815,7 @@ pub(super) fn PackageCard(
                                     type="button"
                                     class="af-btn"
                                     data-tone="danger"
-                                    disabled=move || busy.get() || !can_write_marketplace()
+                                    disabled=move || busy.get() || channel_saving.get() || !can_write_marketplace()
                                     title=marketplace_write_reason
                                     on:click=move |_| choose("purge")
                                 >
@@ -802,7 +828,7 @@ pub(super) fn PackageCard(
                                     type="button"
                                     class="af-btn"
                                     data-tone="danger"
-                                    disabled=move || busy.get() || !can_write_marketplace()
+                                    disabled=move || busy.get() || channel_saving.get() || !can_write_marketplace()
                                     title=marketplace_write_reason
                                     on:click=move |_| choose("uninstall")
                                 >

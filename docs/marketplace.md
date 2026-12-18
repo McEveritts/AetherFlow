@@ -227,6 +227,143 @@ AetherFlow serializes package installations, service mutations, and platform sel
 
 ---
 
+## Update channels
+
+Every Marketplace package installs from its **Stable** channel by default. For **34 packages** whose upstream publishes an official, verifiable pre-release track, administrators see an **Update channel** selector on the package card to choose between **Stable** and **Nightly**. Packages without a maintained, verifiable native pre-release track do not show the selector.
+
+### Stable vs. Nightly
+
+- **Stable**: the upstream's official stable release track — the exact releases AetherFlow has always discovered and installed.
+- **Nightly**: the upstream's official pre-release track (beta, release candidate, canary, develop/nightly branch, unstable/edge APT repository, or verified preview feed). Nightly downloads enforce the same fail-closed integrity rules as Stable (HTTPS only, exact pinned version or commit SHA, and SHA-256 verification or signed APT repositories).
+- Builds installed from Nightly display a **Nightly** badge next to their version in Marketplace. Where an application has its own built-in updater or branch setting, AetherFlow disables it or keeps it synchronized with the selected AetherFlow channel so AetherFlow remains the single update controller.
+
+### Switching channels and no automatic downgrades
+
+Changing an app's update channel requires administrator privileges, CSRF validation, and an audit log entry, and is rejected while a lifecycle job is active for that package.
+
+- **Before installation**: the selected channel decides which track **Install** installs.
+- **While installed**: changing the channel does **not** install, restart, or downgrade the running application. AetherFlow immediately re-checks upstream against the newly selected channel and shows *"Switches on next update"* while the selected channel differs from the installed build's channel.
+- **AetherFlow never auto-downgrades**:
+  - **Stable → Nightly**: offered when the latest Nightly build is newer than the installed Stable build (for comparable version schemes), or immediately when the two channels do not share comparable versions (such as commit SHAs or date stamps).
+  - **Nightly → Stable**: keeps the installed Nightly build running until a newer Stable release exists. Where versions compare directly across channels (for example `1.1.0-b.2 → 1.1.0` or `35.0.4rc3 → 35.0.4`), AetherFlow waits for a Stable release strictly newer than the installed Nightly build. Where versions do not compare directly across channels (for example git branch commits or Jellyfin unstable date builds), AetherFlow records the Stable release that was current when you switched as a floor and offers the switch once a newer Stable release ships after that floor.
+- **Finding Stable releases while a Nightly build is installed (APT apps)**: a Nightly install of Grafana, Jellyfin, Tailscale, or Netdata replaces the host's APT source for that app, so the host's own `apt-cache` cannot see Stable releases until the switch happens.
+  - **Grafana, Jellyfin, and Tailscale**: AetherFlow reads the official Stable repository index directly (`apt.grafana.com stable`, `repo.jellyfin.org/<distro> <codename> main`, `pkgs.tailscale.com/stable/<distro>`).
+  - **Netdata**: Stable comes from the host's distribution APT sources, so AetherFlow ignores entries served by `repository.netdata.cloud`. If the distribution ships no Netdata package, the update check reports that; uninstall and install to return to Stable.
+- **Reinstall (Repair) never switches channels**: it reinstalls the channel the installed build came from. The only exception is a Nightly build of an app whose Nightly channel was removed from the catalog; Reinstall moves that app to Stable.
+- **Command line**:
+  - `af package update <pkg>` switches channels only when the latest update check allows the switch, and it installs exactly the version that check found. `--channel` must match the app's selected channel; change the selector in Marketplace first.
+  - `af package install <pkg> --channel <stable|nightly>` also selects that channel for the app.
+  - `af package reinstall <pkg>` keeps the installed channel.
+
+### Returning to Stable immediately
+
+If you want to leave Nightly immediately instead of waiting for a newer Stable release:
+
+1. Change the app's **Update channel** selector back to **Stable**.
+2. **Uninstall** the application (ordinary uninstall preserves application data by default; use **Permanently purge application data** / `--purge` only if you want a clean slate).
+3. **Install** the application again from Marketplace (it will now install the Stable track).
+
+> [!WARNING]
+> **Data compatibility on immediate revert:** Data, configuration files, or database schemas written by a Nightly or pre-release build may not open in an older Stable release (for example, major-version schema migrations such as Uptime Kuma's 3.0 beta cannot be rolled back to 2.x). Back up application data before moving to Nightly or reverting immediately to Stable; if Stable refuses Nightly state, restore a pre-Nightly backup or purge and start fresh.
+
+### Apps with a Nightly channel (34 Packages)
+
+The table below lists each package's Nightly selector label and upstream track from the `channels.nightly` blocks in [config/package_automation.json](../config/package_automation.json).
+
+| App | Nightly label | Track |
+| :--- | :--- | :--- |
+| **AdGuard Home** (`adguardhome`) | Nightly (beta) | GitHub pre-releases (`AdguardTeam/AdGuardHome`, `-b.N` tags) — AdGuard Home beta releases. |
+| **Bazarr** (`bazarr`) | Nightly (beta) | GitHub pre-releases (`morpheus65535/bazarr`, `-beta.N` tags) — Bazarr beta releases from the development branch. |
+| **Calibre-Web** (`calibreweb`) | Nightly (master branch) | Git branch (`janeczku/calibre-web`, `master`) — Every commit on Calibre-Web's master branch. |
+| **Dispatcharr** (`dispatcharr`) | Nightly (dev branch) | Git branch (`Dispatcharr/Dispatcharr`, `dev`) — Every commit on Dispatcharr's dev branch. |
+| **Duplicati** (`duplicati`) | Nightly (canary) | GitHub pre-releases (`duplicati/duplicati`, `_canary_` tags) — Duplicati's weekly canary builds. |
+| **Emby** (`emby`) | Nightly (beta) | GitHub pre-releases (`MediaBrowser/Emby.Releases`) — Emby Server beta releases. |
+| **Flood** (`flood`) | Nightly (master branch) | npm (`@jesec/flood`, dist-tag `master`) — Flood builds published from the master branch. |
+| **Gitea** (`gitea`) | Nightly (main branch) | Official nightly feed (`dl.gitea.com/gitea/main-nightly`, Sigstore-verified commit) — Gitea's twice-daily builds of the main branch. |
+| **Grafana** (`grafana`) | Nightly | Grafana versions API (`channels.nightly`) — Grafana's nightly builds. |
+| **Home Assistant** (`homeassistant`) | Nightly (beta) | GitHub pre-releases (`home-assistant/core`, `bN` tags) — Home Assistant's monthly beta releases. |
+| **Jellyfin** (`jellyfin`) | Nightly (unstable) | Official APT repository (`repo.jellyfin.org`, `{codename}/unstable`) — Jellyfin's unstable builds from its APT repository. |
+| **Jellyseerr** (`jellyseerr`) | Nightly (develop branch) | Git branch (`seerr-team/seerr`, `develop`) — Every commit on Seerr's develop branch. |
+| **KasmVNC** (`kasmvnc`) | Nightly (master preview) | Official preview builds (`kasmweb-build-artifacts.s3.amazonaws.com/kasmvnc/preview-builds`) — KasmVNC preview builds of every master commit. |
+| **Lidarr** (`lidarr`) | Nightly (develop branch) | GitHub pre-releases (`Lidarr/Lidarr`) — Lidarr develop builds. |
+| **Maintainerr** (`maintainerr`) | Nightly (development branch) | Git branch (`Maintainerr/Maintainerr`, `development`) — Every commit on Maintainerr's development branch. |
+| **McHub** (`mchub`) | Nightly | GitHub pre-releases (`McEveritts/McHub`) — McHub nightly pre-releases. |
+| **Netdata** (`netdata`) | Nightly (edge) | Official APT edge repository (`repository.netdata.cloud/repos/edge`) — Netdata's nightly edge packages. |
+| **Nextcloud** (`nextcloud`) | Nightly (beta / RC) | GitHub pre-releases (`nextcloud-releases/server`, `alpha`/`beta`/`rc` tags) — Nextcloud beta and release-candidate builds. |
+| **Notifiarr** (`notifiarr`) | Nightly (unstable) | Go Lift unstable APT feed (`packagecloud.io/golift/unstable/ubuntu`, `focal/main`) — Notifiarr unstable builds from Go Lift's package feed. |
+| **NZBGet** (`nzbget`) | Nightly (testing) | GitHub `testing` pre-release (`nzbgetcom/nzbget`) — NZBGet testing builds. |
+| **Ombi** (`ombi`) | Nightly (develop branch) | GitHub pre-releases (`Ombi-app/Ombi`) — Ombi develop builds. |
+| **Paperless-ngx** (`paperless-ngx`) | Nightly (beta) | GitHub pre-releases (`paperless-ngx/paperless-ngx`, `-beta.rcN` tags) — Paperless-ngx beta releases. |
+| **Prometheus** (`prometheus`) | Nightly (release candidates) | GitHub pre-releases (`prometheus/prometheus`, `-rc.N` tags) — Prometheus release candidates. |
+| **Prowlarr** (`prowlarr`) | Nightly (develop branch) | GitHub pre-releases (`Prowlarr/Prowlarr`) — Prowlarr develop builds. |
+| **pyLoad** (`pyload`) | Nightly (develop branch) | Git branch (`pyload/pyload`, `develop`) — Every commit on pyLoad's develop branch. |
+| **Qui** (`qui`) | Nightly | GitHub pre-releases (`autobrr/qui`, `-nightly.N` tags) — qui nightly pre-releases. |
+| **Radarr** (`radarr`) | Nightly (develop branch) | GitHub pre-releases (`Radarr/Radarr`) — Radarr develop builds. |
+| **SABnzbd** (`sabnzbd`) | Nightly (beta / RC) | GitHub pre-releases (`sabnzbd/sabnzbd`, `Alpha`/`Beta`/`RC` tags) — SABnzbd beta and release-candidate builds. |
+| **Sonarr** (`sonarr`) | Nightly (develop branch) | GitHub pre-releases (`Sonarr/Sonarr`) — Sonarr develop builds. |
+| **Tailscale** (`tailscale`) | Nightly (unstable) | Official APT unstable repository (`pkgs.tailscale.com/unstable`) — Tailscale's unstable track. |
+| **Tautulli** (`tautulli`) | Nightly (nightly branch) | Git branch (`Tautulli/Tautulli`, `nightly`) — Every commit on Tautulli's nightly branch. |
+| **The Lounge** (`thelounge`) | Nightly (pre-release) | GitHub pre-releases (`thelounge/thelounge`, `-pre.N`/`-rc.N` tags) — The Lounge pre-releases. |
+| **Uptime Kuma** (`uptimekuma`) | Nightly (beta) | Git tags (`louislam/uptime-kuma`) — Uptime Kuma beta releases (currently the 3.0 line; v3 migration is irreversible). |
+| **Vaultwarden** (`vaultwarden`) | Nightly (testing) | GHCR OCI image (`ghcr.io/dani-garcia/vaultwarden:testing`) — Vaultwarden testing images built from main. |
+
+### Apps without a Nightly channel (48 Packages)
+
+The remaining 48 Marketplace packages do not display an **Update channel** selector for the reasons below:
+
+| App | Reason |
+| :--- | :--- |
+| `overseerr` | archived upstream |
+| `plex` | no public beta channel; downloads have SHA-1 checksums only |
+| `flaresolverr` | no pre-release builds |
+| `jackett` | no separate pre-release track |
+| `navidrome` | develop builds are Docker/OCI only |
+| `filebrowser` | archived upstream |
+| `qbittorrent` | no native pre-release builds for our install method |
+| `autobrr` | dormant pre-release track; OCI only |
+| `autoscan` | archived upstream |
+| `outlinevpn` | no maintained release-candidate builds |
+| `recyclarr` | dev builds are OCI only |
+| `pihole` | beta uses the vendor installer with SHA-1 only |
+| `rclone` | beta builds publish no checksums |
+| `rtorrent` | no pre-release builds |
+| `cloudplow` | develop branch inactive since 2023 |
+| `threadfin` | pinned and inactive upstream |
+| `mopidy` | pre-releases stale since April 2026 |
+| `wireguard` | no pre-release track |
+| `deluge` | development PPA stale and Ubuntu-only |
+| `mergerfs` | no pre-releases since 2020 |
+| `rutorrent` | develop branch retired |
+| `kavita` | nightly builds are OCI only |
+| `znc` | nightly builds are source-only without checksums |
+| `scrutiny` | develop builds are OCI only |
+| `gitea-pages` | alpha builds are drafts or OCI only |
+| `audiobookshelf` | edge builds are OCI only |
+| `palate` | no nightly track |
+| `transmission` | nightly PPAs/Jenkins retired |
+| `n8n` | v3 pre-releases are Docker-only; npm beta/next frozen |
+| `novnc` | no APT pre-release track |
+| `mcvnc` | no nightly track |
+| `seedcross` | no pre-release track |
+| `requestrr` | no pre-release track |
+| `quassel` | no pre-release track |
+| `listenarr` | upstream ships pre-releases only; AetherFlow already tracks them |
+| `unpackerr` | unstable feed trails stable and has MD5 checksums only |
+| `syncthing` | AetherFlow stable still tracks the frozen v1 line; v2 nightly can't switch back (one-way DB migration) |
+| `organizr` | v2-develop unchanged since May 2026 and identical to v2-master |
+| `readarr` | retired upstream |
+| `librespeed` | built into AetherFlow |
+| `piped` | stable already builds every upstream commit (no releases exist) |
+| `invidious` | stable already tracks the master branch |
+| `silo` | stable already tracks every main-branch build; nightly tag abandoned |
+| `xrdp` | no pre-release packages for Debian/Ubuntu |
+| `x2go` | nightly repositories inactive since 2024 |
+| `fail2ban` | no pre-release track |
+| `filebot` | beta builds are unversioned rolling overwrites; web UI dev builds need Docker |
+| `unmanic` | staging builds are OCI only |
+
+---
+
 ## System Integration
 
 - **API & Port Allocation**: Marketplace install, reinstall, update, and uninstall call the [package API](./API.md) with the canonical package ID. The API allocates or reuses the application port, dispatches the job to `aetherflow-runner.service`, surfaces live progress in **Deployment Status**, and writes install/remove logs to `/var/log/aetherflow/{install,remove}-<app>.log`. See also [Marketplace Developer Guide](./marketplace-developer-guide.md), [Marketplace Lifecycle Hardening & Repair](./marketplace-repair.md), [Marketplace Lifecycle Log Retention](./marketplace-log-retention.md), and [Jellyseerr / Seerr Upgrades](./seerr-upgrades.md).

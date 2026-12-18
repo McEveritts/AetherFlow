@@ -215,6 +215,209 @@ pub(in crate::routes) async fn update_package(
     .await
 }
 
+#[derive(Debug, Deserialize)]
+pub(in crate::routes) struct PackageChannelPayload {
+    channel: String,
+}
+
+pub(in crate::routes) async fn set_package_channel(
+    Path(id): Path<String>,
+    Extension(auth_user): Extension<AuthUser>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = crate::auth::require_admin(&auth_user) {
+        return *response;
+    }
+
+    let parsed: PackageChannelPayload = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                "Malformed JSON or missing 'channel' field",
+            );
+        }
+    };
+
+    let raw_channel = parsed.channel.trim();
+    if raw_channel != af_models::UPDATE_CHANNEL_STABLE
+        && raw_channel != af_models::UPDATE_CHANNEL_NIGHTLY
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            format!(
+                "Unknown update channel '{}'; expected 'stable' or 'nightly'",
+                raw_channel
+            ),
+        );
+    }
+    let requested_channel = raw_channel.to_string();
+
+    let pkg_id_lookup = id.clone();
+    let actor = auth_user.username.clone();
+    let requested_for_db = requested_channel.clone();
+    #[allow(clippy::result_large_err)]
+    let (pkg_name, pkg_label, update_channels, selected_channel, installed_channel) =
+        match tokio::task::spawn_blocking(move || {
+            let _admission_guard = af_runner::acquire_lifecycle_admission_lock_with_timeout(
+                None,
+                std::time::Duration::from_secs(3),
+            )
+            .map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<af_runner::af_release::ReleaseError>(),
+                    Some(af_runner::af_release::ReleaseError::LockBusy { .. })
+                ) {
+                    api_error(
+                        StatusCode::CONFLICT,
+                        "LIFECYCLE_ADMISSION_UNAVAILABLE",
+                        "Another host operation is in progress. Retry after it finishes.",
+                    )
+                } else {
+                    tracing::error!(%error, "Cannot acquire admission lock for channel change");
+                    api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "STATUS_UNAVAILABLE",
+                        "Cannot update package channel right now; retry shortly",
+                    )
+                }
+            })?;
+
+            af_services::package_job_snapshot()
+                .and_then(|_| af_services::reconcile_package_jobs_under_admission())
+                .map_err(|_| {
+                    api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "STATUS_UNAVAILABLE",
+                        "Lifecycle status could not be reconciled; retry shortly",
+                    )
+                })?;
+
+            let pkgs = af_services::get_packages().map_err(|_| {
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "STATUS_UNAVAILABLE",
+                    "Package catalog and lifecycle status could not be confirmed; retry shortly",
+                )
+            })?;
+            let Some(pkg) = pkgs.into_iter().find(|p| p.name == pkg_id_lookup) else {
+                return Err(api_error(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    "Package not found",
+                ));
+            };
+
+            if requested_for_db == af_models::UPDATE_CHANNEL_NIGHTLY
+                && !pkg
+                    .update_channels
+                    .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY)
+            {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "CHANNEL_UNSUPPORTED",
+                    format!(
+                        "Package '{}' does not declare a 'nightly' update channel",
+                        pkg.name
+                    ),
+                ));
+            }
+
+            if matches!(
+                pkg.status.as_str(),
+                "installing" | "uninstalling" | "updating"
+            ) {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "CONFLICT",
+                    "Cannot change update channel while a lifecycle job is active for this package",
+                ));
+            }
+
+            let row = af_services::workers::set_selected_package_channel_and_invalidate(
+                &pkg.name,
+                &requested_for_db,
+                &actor,
+            )
+            .map_err(|err| {
+                tracing::error!(
+                    package = %pkg.name,
+                    error = %err,
+                    "Failed to persist package update channel"
+                );
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "DATABASE_ERROR",
+                    "Failed to update package channel",
+                )
+            })?;
+
+            let installed_channel = if pkg.status == "installed" {
+                row.installed_channel
+                    .filter(|ch| {
+                        ch == af_models::UPDATE_CHANNEL_STABLE
+                            || (ch == af_models::UPDATE_CHANNEL_NIGHTLY
+                                && pkg
+                                    .update_channels
+                                    .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY))
+                    })
+                    .unwrap_or_else(|| af_models::UPDATE_CHANNEL_STABLE.to_string())
+            } else {
+                String::new()
+            };
+            let update_channels = af_models::package_channel_options(&pkg.update_channels);
+            Ok((
+                pkg.name,
+                pkg.label,
+                update_channels,
+                row.selected_channel,
+                installed_channel,
+            ))
+        })
+        .await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(response)) => return response,
+            Err(_) => {
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "STATUS_UNAVAILABLE",
+                    "Package channel update task failed",
+                );
+            }
+        };
+
+    let ip = crate::ws::extract_client_ip(&headers);
+    let ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let details = format!("{pkg_label} ({selected_channel})");
+    af_db::record_audit(
+        auth_user.user_id,
+        &auth_user.username,
+        "package_channel_update",
+        "package",
+        &pkg_name,
+        &details,
+        &ip,
+        ua,
+    );
+
+    let _ = af_services::workers::refresh_package_update_by_id_for_admin(&pkg_name).await;
+
+    axum::response::Json(serde_json::json!({
+        "package": pkg_name,
+        "selected_channel": selected_channel,
+        "installed_channel": installed_channel,
+        "update_channels": update_channels,
+    }))
+    .into_response()
+}
+
 #[cfg(test)]
 mod peer_update_scope_tests {
     use super::*;

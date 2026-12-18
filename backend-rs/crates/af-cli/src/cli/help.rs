@@ -22,8 +22,8 @@ GLOBAL OPTIONS:
   -V, --version         Print version information
 
 LEGACY COMPATIBILITY SHORTHANDS (`packages/system/af`):
-  af install <pkg1> [pkg2...] [--port <port>]
-  af reinstall <pkg1> [pkg2...] [--port <port>]
+  af install <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
+  af reinstall <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
   af remove <pkg1> [pkg2...] [--purge]
   af list [--installed]
   af update [pkg] [--target-version <ver>] [--channel <stable|nightly>]
@@ -80,8 +80,8 @@ NOTES:
         .to_string(),
         HelpTopic::Package => "\
 USAGE:
-  af package install <pkg1> [pkg2...] [--port <port>]
-  af package reinstall <pkg1> [pkg2...] [--port <port>]
+  af package install <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
+  af package reinstall <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]
   af package remove <pkg1> [pkg2...] [--purge]
   af package update [pkg] [--target-version <ver>] [--channel <stable|nightly>]
   af package upgrade [--channel <stable|nightly>]
@@ -95,8 +95,8 @@ using af-runner's declarative installer primitives and script allowlist.
         .to_string(),
         HelpTopic::Update => "\
 USAGE:
-  af update <package> [--target-version <ver>]
-  af package update <package> [--target-version <ver>]
+  af update <package> [--target-version <ver>] [--channel <stable|nightly>]
+  af package update <package> [--target-version <ver>] [--channel <stable|nightly>]
   af update [--channel <stable|nightly>]
   af release deploy [--channel <stable|nightly>] [--local] [--offline]
 
@@ -282,8 +282,8 @@ fn domain_catalog_entries() -> Vec<Value> {
             "read_only": false,
             "mutates_host": true,
             "subcommands": [
-                subcmd("install", &[], "af package install <pkg1> [pkg2...] [--port <port>]", "Install one or more allowlisted packages via runner", false, true),
-                subcmd("reinstall", &[], "af package reinstall <pkg1> [pkg2...] [--port <port>]", "Reinstall one or more allowlisted packages in-place", false, true),
+                subcmd("install", &[], "af package install <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]", "Install one or more allowlisted packages via runner", false, true),
+                subcmd("reinstall", &[], "af package reinstall <pkg1> [pkg2...] [--port <port>] [--channel <stable|nightly>]", "Reinstall one or more allowlisted packages in-place", false, true),
                 subcmd("remove", &["uninstall"], "af package remove <pkg1> [pkg2...] [--purge]", "Remove (and optionally purge) allowlisted packages", false, true),
                 subcmd("update", &[], "af package update [pkg] [--target-version <ver>] [--channel <stable|nightly>]", "Update a specific package or trigger control-plane self-update", false, true),
                 subcmd("upgrade", &[], "af package upgrade [--channel <stable|nightly>]", "Trigger control-plane self-update on the requested channel", false, true),

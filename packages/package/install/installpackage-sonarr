@@ -34,6 +34,11 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
+SONARR_BRANCH="main"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    SONARR_BRANCH="develop"
+fi
 log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 10 "Installing dependencies for Sonarr..."
 
@@ -54,11 +59,108 @@ case "$ARCH" in
     *) print_error "Unsupported architecture: $ARCH"; exit 1 ;;
 esac
 
-report_progress 35 "Downloading Sonarr v4 (${SONARR_ARCH})..."
-SONARR_VERSION="$(github_latest_tag "Sonarr/Sonarr" "4.0.12.2823")"
-mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
-TMP_TAR=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/sonarr-XXXXXX.tar.gz")
-af_logged download_servarr_archive "Sonarr/Sonarr" "$SONARR_VERSION" "$SONARR_ARCH" "$TMP_TAR"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    export AF_VERSION_SCHEME="${AF_VERSION_SCHEME:-semver}"
+    report_progress 35 "Downloading Sonarr nightly (${SONARR_ARCH})..."
+    SONARR_TARGET=""
+    NIGHTLY_RELEASE_JSON=""
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        SONARR_TARGET="$(af_strip_version_prefix "$AF_TARGET_VERSION")"
+        if [[ ! "$SONARR_TARGET" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            print_error "Invalid Sonarr nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        if ! NIGHTLY_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+            "https://api.github.com/repos/Sonarr/Sonarr/releases/tags/v${SONARR_TARGET}")" || [[ -z "$NIGHTLY_RELEASE_JSON" ]]; then
+            print_error "Failed to fetch Sonarr nightly release metadata for v${SONARR_TARGET}"
+            exit 1
+        fi
+    else
+        if ! NIGHTLY_RELEASE_JSON="$(af_github_latest_release_json "Sonarr/Sonarr" '^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')" || [[ -z "$NIGHTLY_RELEASE_JSON" ]]; then
+            print_error "Failed to discover latest Sonarr nightly release"
+            exit 1
+        fi
+    fi
+    if ! NIGHTLY_RESOLVED="$(python3 -I -c '
+import json, re, sys
+
+repo, title, stable_branch, arch, expected_version = sys.argv[1:6]
+try:
+    release = json.load(sys.stdin)
+except ValueError:
+    sys.exit("Invalid GitHub release JSON")
+if not isinstance(release, dict):
+    sys.exit("Invalid GitHub release payload")
+if release.get("draft"):
+    sys.exit("Refusing draft GitHub release")
+
+tag = str(release.get("tag_name") or "").strip()
+tag_match = re.fullmatch(r"[vV]?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", tag)
+if not tag_match:
+    sys.exit(f"Invalid {title} release tag: {tag}")
+version = tag_match.group(1)
+if expected_version and version != expected_version:
+    sys.exit(f"Release tag {tag} does not match requested target version {expected_version}")
+
+prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+name_pattern = re.compile(
+    re.escape(title)
+    + r"\.([A-Za-z0-9_.-]{1,64})\."
+    + re.escape(version)
+    + r"\.linux(-core)?-"
+    + re.escape(arch)
+    + r"\.tar\.gz"
+)
+candidates = {}
+for item in release.get("assets") or []:
+    if not isinstance(item, dict):
+        continue
+    name = str(item.get("name") or "")
+    match = name_pattern.fullmatch(name)
+    if not match:
+        continue
+    url = str(item.get("browser_download_url") or "")
+    if url != prefix + name:
+        continue
+    digest = str(item.get("digest") or "").strip()
+    candidates.setdefault(match.group(1), {})[bool(match.group(2))] = (url, digest)
+
+selected = None
+if "develop" in candidates:
+    selected = candidates["develop"]
+elif stable_branch in candidates and not bool(release.get("prerelease", False)):
+    selected = candidates[stable_branch]
+
+if not selected:
+    sys.exit(f"No verified {title} nightly asset found for {version} ({arch})")
+
+url, digest = selected.get(True) or selected[False]
+if not digest.startswith("sha256:"):
+    sys.exit(f"Missing required sha256 digest for {url}")
+sha256 = digest.removeprefix("sha256:").lower()
+if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+    sys.exit(f"Invalid sha256 digest for {url}")
+
+print(f"{version}\t{url}\t{sha256}")
+' "Sonarr/Sonarr" "Sonarr" "main" "$SONARR_ARCH" "$SONARR_TARGET" <<< "$NIGHTLY_RELEASE_JSON")"; then
+        print_error "Failed to resolve verified Sonarr nightly release asset"
+        exit 1
+    fi
+    IFS=$'\t' read -r SONARR_VERSION NIGHTLY_URL NIGHTLY_SHA256 <<< "$NIGHTLY_RESOLVED"
+    if [[ -z "${SONARR_VERSION:-}" || -z "${NIGHTLY_URL:-}" || -z "${NIGHTLY_SHA256:-}" ]]; then
+        print_error "Failed to resolve verified Sonarr nightly release asset"
+        exit 1
+    fi
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    TMP_TAR=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/sonarr-XXXXXX.tar.gz")
+    af_logged download_file "$NIGHTLY_URL" "$TMP_TAR" "$PACKAGE_NAME" "$NIGHTLY_SHA256"
+else
+    report_progress 35 "Downloading Sonarr v4 (${SONARR_ARCH})..."
+    SONARR_VERSION="$(github_latest_tag "Sonarr/Sonarr" "4.0.12.2823")"
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    TMP_TAR=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/sonarr-XXXXXX.tar.gz")
+    af_logged download_servarr_archive "Sonarr/Sonarr" "$SONARR_VERSION" "$SONARR_ARCH" "$TMP_TAR"
+fi
 
 report_progress 65 "Extracting Sonarr to /opt/Sonarr..."
 stage_app_archive "$TMP_TAR" "/opt/Sonarr" "Sonarr" "/var/lib/sonarr" "${PACKAGE_NAME}"
@@ -106,6 +208,8 @@ if [[ -n "$RESOLVED_VER" ]]; then
     queue_app_version /opt/Sonarr/.af-version "$RESOLVED_VER"
 fi
 set_config_value "/var/lib/sonarr/config.xml" xml "Port" "$APP_PORT" "Config"
+set_config_value "/var/lib/sonarr/config.xml" xml "Branch" "$SONARR_BRANCH" "Config"
+set_config_value "/var/lib/sonarr/config.xml" xml "UpdateAutomatically" "False" "Config"
 
 chown -hRP sonarr:sonarr /opt/Sonarr /var/lib/sonarr
 

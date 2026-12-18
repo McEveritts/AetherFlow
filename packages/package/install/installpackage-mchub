@@ -53,6 +53,7 @@ if ! declare -F af_logged_stderr >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 
 if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
     print_error "AF_APP_PORT must be between 1024 and 65535."
@@ -140,7 +141,36 @@ DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar python3 ca-certificates
 
 report_progress 30 "Resolving McHub release (linux-${MH_ARCH})..."
-MH_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "0.1.5")"
+MH_RELEASE_JSON=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    MH_TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        MH_VERSION="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$MH_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$MH_VERSION" == *..* ]]; then
+            print_error "Invalid McHub nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        MH_RELEASE_JSON="$(af_github_latest_release_json "${GITHUB_REPOSITORY}" "$MH_TAG_PATTERN")"
+        MH_VERSION="$(python3 -I -c '
+import json, re, sys
+arch, tag_re = sys.argv[1], re.compile(sys.argv[2])
+rel = json.load(sys.stdin)
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag) or ".." in tag:
+    sys.stderr.write(f"ERROR: Invalid McHub release tag: {tag}\n")
+    raise SystemExit(1)
+want_asset = f"mchub-{tag}-linux-{arch}.tar.gz"
+asset = next((a for a in rel.get("assets") or [] if a.get("name") == want_asset), None)
+if not asset:
+    sys.stderr.write(f"ERROR: McHub release {tag} is missing asset {want_asset}\n")
+    raise SystemExit(1)
+print(tag.lstrip("vV"))
+' "$MH_ARCH" "$MH_TAG_PATTERN" <<< "$MH_RELEASE_JSON")"
+    fi
+else
+    MH_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "0.1.5")"
+fi
 MH_VERSION="${MH_VERSION#v}"
 MH_VERSION="${MH_VERSION#V}"
 if [[ -z "$MH_VERSION" || ! "$MH_VERSION" =~ ^[0-9A-Za-z._-]+$ || "$MH_VERSION" == *..* ]]; then
@@ -159,7 +189,7 @@ fi
 mkdir -p "$SCRATCH_DIR"
 TMP_TAR="$(mktemp "${SCRATCH_DIR}/${PACKAGE_NAME}-XXXXXX.tar.gz")"
 trap 'rm -f -- "${TMP_TAR:-}"' EXIT
-af_logged download_file "$MH_URL" "$TMP_TAR"
+RELEASE_JSON="$MH_RELEASE_JSON" af_logged download_file "$MH_URL" "$TMP_TAR"
 af_validate_tar_archive "$TMP_TAR"
 
 # The release must carry both the server binary and the prebuilt WASM frontend.
@@ -339,11 +369,12 @@ with ManagedConfig(env_path) as managed:
     bind_override = os.environ.get("AF_MH_BIND", "").strip()
     bind_host = normalize_bind_host(bind_override) if bind_override else extract_bind_host(existing.get("MCHUB_BIND", ""))
 
-    # Always managed: AetherFlow owns the listener and the on-disk layout.
+    # Always managed: AetherFlow owns the listener, on-disk layout, and updates.
     desired = [
         ("MCHUB_BIND", f"{bind_host}:{app_port}"),
         ("MCHUB_DATA_DIR", data_dir),
         ("MCHUB_DIST_DIR", dist_dir),
+        ("MCHUB_UPDATE_MODE", "managed"),
     ]
 
     # Browser-facing origin. Installer-derived and loopback values are refreshed;
@@ -398,7 +429,7 @@ with ManagedConfig(env_path) as managed:
 
     if not lines:
         lines = [
-            "# Managed by AetherFlow for McHub. MCHUB_BIND, MCHUB_DATA_DIR and MCHUB_DIST_DIR are rewritten",
+            "# Managed by AetherFlow for McHub. MCHUB_BIND, MCHUB_DATA_DIR, MCHUB_DIST_DIR and MCHUB_UPDATE_MODE are rewritten",
             "# on every install or update; other settings you add here are kept.",
             "# Full reference: https://github.com/McEveritts/McHub#configuration-reference",
             "# Optional: JELLYFIN_API_KEY=<key> enables playback diagnostics and the live Admin Pulse.",

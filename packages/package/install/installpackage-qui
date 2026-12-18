@@ -34,6 +34,7 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 validate_config_paths /var/lib/qui/.af-version /var/lib/qui/config.toml /var/lib/qui/qui.db
 log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 15 "Installing dependencies for Qui..."
@@ -56,13 +57,43 @@ case "$ARCH" in
 esac
 
 report_progress 40 "Resolving latest Qui release (${QUI_ARCH})..."
-QUI_VERSION="$(github_latest_tag "autobrr/qui" "1.33.1")"
+QUI_RELEASE_JSON=""
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    QUI_TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(-nightly\.[0-9]+(\.[0-9]+)?)?$'
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        QUI_VERSION="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$QUI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-nightly\.[0-9]+(\.[0-9]+)?)?$ ]]; then
+            print_error "Invalid Qui nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        QUI_RELEASE_JSON="$(af_github_latest_release_json "autobrr/qui" "$QUI_TAG_PATTERN")"
+        QUI_VERSION="$(python3 -I -c '
+import json, re, sys
+arch, tag_re = sys.argv[1], re.compile(sys.argv[2])
+rel = json.load(sys.stdin)
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag):
+    sys.stderr.write(f"ERROR: Invalid Qui release tag: {tag}\n")
+    raise SystemExit(1)
+ver = tag.lstrip("vV")
+want_asset = f"qui_{ver}_{arch}.tar.gz"
+asset = next((a for a in rel.get("assets") or [] if a.get("name") == want_asset), None)
+if not asset:
+    sys.stderr.write(f"ERROR: Qui release {tag} is missing asset {want_asset}\n")
+    raise SystemExit(1)
+print(ver)
+' "$QUI_ARCH" "$QUI_TAG_PATTERN" <<< "$QUI_RELEASE_JSON")"
+    fi
+else
+    QUI_VERSION="$(github_latest_tag "autobrr/qui" "1.33.1")"
+fi
 QUI_URL="https://github.com/autobrr/qui/releases/download/v${QUI_VERSION}/qui_${QUI_VERSION}_${QUI_ARCH}.tar.gz"
 
 report_progress 65 "Downloading and installing Qui ${QUI_VERSION}..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_TAR=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/qui-XXXXXX.tar.gz")
-af_logged download_file "$QUI_URL" "$TMP_TAR"
+RELEASE_JSON="$QUI_RELEASE_JSON" af_logged download_file "$QUI_URL" "$TMP_TAR"
 stage_app_archive "$TMP_TAR" "/usr/local/bin/qui" "qui" "/var/lib/qui" "$PACKAGE_NAME" "." "" "" "binary"
 rm -f "$TMP_TAR"
 chmod 755 /usr/local/bin/qui
@@ -75,6 +106,8 @@ host = "127.0.0.1"
 port = ${APP_PORT}
 logLevel = "INFO"
 sessionSecret = "${SESSION_SECRET}"
+disableSelfUpdate = true
+checkForUpdates = false
 EOF
 fi
 
@@ -87,6 +120,28 @@ elif [[ -n "${AF_CONFIG_PASS:-}" && "${AF_KEEP_EXISTING_SECRETS:-1}" != "1" ]]; 
 fi
 
 set_config_value "/var/lib/qui/config.toml" ini "port" "$APP_PORT" ""
+safe_config_python /var/lib/qui/config.toml <<'PYEOF'
+import re, sys
+with ManagedConfig(sys.argv[1], create_parents=False) as cfg:
+    text = cfg.read_text()
+    lines = text.splitlines(keepends=True)
+    first_table = next((i for i, ln in enumerate(lines) if re.match(r'^\s*\[', ln)), len(lines))
+    head = lines[:first_table]
+    tail = lines[first_table:]
+    for key, val in (("disableSelfUpdate", "true"), ("checkForUpdates", "false")):
+        pat = re.compile(rf'^\s*{re.escape(key)}\s*=')
+        replaced = False
+        for idx, ln in enumerate(head):
+            if pat.match(ln):
+                head[idx] = f'{key} = {val}\n'
+                replaced = True
+                break
+        if not replaced:
+            if head and not head[-1].endswith('\n'):
+                head[-1] += '\n'
+            head.append(f'{key} = {val}\n')
+    cfg.write_text(''.join(head + tail), 0o640)
+PYEOF
 
 chown -hRP qui:qui /var/lib/qui
 chmod 755 /var/lib/qui

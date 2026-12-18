@@ -208,7 +208,7 @@ pub(crate) use marketplace::{
 };
 use marketplace::{
     check_package_updates, check_single_package_update, get_marketplace_apps, install_package,
-    package_progress, uninstall_package, update_package,
+    package_progress, set_package_channel, uninstall_package, update_package,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -715,6 +715,7 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route("/packages/:id/reinstall", post(reinstall_package))
         .route("/packages/:id/uninstall", post(uninstall_package))
         .route("/packages/:id/update", post(update_package))
+        .route("/packages/:id/channel", put(set_package_channel))
         .route(
             "/packages/:id/check-update",
             post(check_single_package_update),

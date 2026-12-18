@@ -5,6 +5,7 @@ pub use constant_time::constant_time_eq;
 mod marketplace;
 pub mod md5;
 pub mod secret_zeroize;
+mod update_channels;
 pub use secret_zeroize::{SecretBytes, SecretString};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod package_receipts;
@@ -30,6 +31,7 @@ pub use marketplace::*;
 pub use paths::*;
 pub use runner::*;
 pub use telemetry::*;
+pub use update_channels::*;
 
 pub(crate) fn is_zero_i32(val: &i32) -> bool {
     *val == 0

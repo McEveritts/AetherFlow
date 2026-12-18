@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::PackageChannelSpec;
 
 /// Ports available for configurable marketplace apps when their default is busy.
 pub const MARKETPLACE_FALLBACK_PORT_RANGE: [i32; 2] = [17000, 19999];
@@ -81,6 +84,21 @@ pub struct Package {
     pub update_url: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub update_error: String,
+
+    /// Non-stable update channels declared in `package_automation.json`
+    /// (`channels`). Empty when the package only has the stable channel.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub update_channels: BTreeMap<String, PackageChannelSpec>,
+    /// Channel the admin selected (`stable` or `nightly`). Empty = stable.
+    /// After `apply_update_channel` it names the applied channel.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub selected_channel: String,
+    /// Channel the installed build came from. Empty = stable/unknown.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub installed_channel: String,
+    /// The applied non-stable channel's spec (set by `apply_update_channel`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub active_channel_spec: Option<PackageChannelSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -115,6 +133,9 @@ pub struct PackageAutomation {
         default
     )]
     pub sandbox_service_ids: Vec<String>,
+    /// Non-stable update channels (only `nightly` is accepted).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub channels: BTreeMap<String, PackageChannelSpec>,
 }
 
 /// Applies the automation policy for a catalog entry, if one is defined.
@@ -130,6 +151,7 @@ pub fn merge_package_automation(package: &mut Package, automation: &PackageAutom
     package.sandbox_profile = automation.sandbox_profile.clone();
     package.sandbox_read_write = automation.sandbox_read_write.clone();
     package.sandbox_service_ids = automation.sandbox_service_ids.clone();
+    package.update_channels = automation.channels.clone();
 }
 
 /// The server resolved the app's launch target and found no usable route.
@@ -200,6 +222,17 @@ pub struct MarketplaceApp {
     /// failure detail is available from the authenticated progress endpoint.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub last_job: Option<MarketplaceJobOutcome>,
+    /// Selectable update channels (`stable` first). Empty when the package has
+    /// no non-stable channel; the UI then hides the channel selector. Catalog
+    /// metadata, served in every inventory mode.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub update_channels: Vec<crate::PackageChannelOption>,
+    /// Channel the admin selected. Authenticated inventory only.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub selected_channel: String,
+    /// Channel the installed build came from. Authenticated inventory only.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub installed_channel: String,
 }
 
 pub const INVENTORY_MODE_AUTHENTICATED: &str = "authenticated";

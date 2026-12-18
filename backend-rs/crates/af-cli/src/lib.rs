@@ -35,14 +35,15 @@ pub(crate) mod redact;
 
 pub use cli::{
     build_help_catalog_data, build_hosts_runner_request, build_package_runner_request,
-    build_package_runner_request_with_target, build_quota_runner_request,
-    build_release_engine_options, build_sandbox_runner_request, build_self_update_runner_request,
-    parse_byte_size_arg, parse_cli_args, parse_cluster_subcommand, parse_inspect_subcommand,
-    render_help_text, resolve_package_lock_name, validate_service_request, AfCommand,
-    BackupCliCommand, BackupCreateKind, ClusterCliCommand, GlobalOptions, HelpTopic,
-    HostsCliCommand, InspectCliCommand, InspectSectionName, MaintenanceCliCommand, PackageCommand,
-    ParsedInvocation, ProvisionCliCommand, QuotaCommand, ReleaseCliCommand, ReleaseDispatchMode,
-    SandboxCommand, ServiceCommand, ALLOWED_SYSTEMCTL_ACTIONS,
+    build_package_runner_request_with_channel, build_package_runner_request_with_target,
+    build_quota_runner_request, build_release_engine_options, build_sandbox_runner_request,
+    build_self_update_runner_request, parse_byte_size_arg, parse_cli_args,
+    parse_cluster_subcommand, parse_inspect_subcommand, render_help_text,
+    resolve_package_lock_name, validate_service_request, AfCommand, BackupCliCommand,
+    BackupCreateKind, ClusterCliCommand, GlobalOptions, HelpTopic, HostsCliCommand,
+    InspectCliCommand, InspectSectionName, MaintenanceCliCommand, PackageCommand, ParsedInvocation,
+    ProvisionCliCommand, QuotaCommand, ReleaseCliCommand, ReleaseDispatchMode, SandboxCommand,
+    ServiceCommand, ALLOWED_SYSTEMCTL_ACTIONS,
 };
 pub use client::{
     format_human_progress_line, parse_package_stream_body, parse_package_stream_line,

@@ -34,6 +34,11 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
+BAZARR_BRANCH="master"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    BAZARR_BRANCH="development"
+fi
 BUILD_DIR=""
 TMP_ZIP=""
 BACKUP_DIR=""
@@ -105,17 +110,94 @@ fi
 
 mkdir -p /opt /var/lib/bazarr /var/backups
 
-report_progress 30 "Downloading official Bazarr release bundle..."
-BAZARR_VERSION="$(github_latest_tag "morpheus65535/bazarr" "1.5.1")"
-if [[ -z "${BAZARR_VERSION:-}" ]]; then
-    print_error "Failed to resolve a pinned Bazarr release version"
-    exit 1
-fi
-BAZARR_URL="https://github.com/morpheus65535/bazarr/releases/download/v${BAZARR_VERSION#v}/bazarr.zip"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    export AF_VERSION_SCHEME="${AF_VERSION_SCHEME:-semver}"
+    report_progress 30 "Downloading official Bazarr nightly release bundle..."
+    BAZARR_TARGET=""
+    NIGHTLY_RELEASE_JSON=""
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        BAZARR_TARGET="$(af_strip_version_prefix "$AF_TARGET_VERSION")"
+        if [[ ! "$BAZARR_TARGET" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+            print_error "Invalid Bazarr nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        if ! NIGHTLY_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+            "https://api.github.com/repos/morpheus65535/bazarr/releases/tags/v${BAZARR_TARGET}")" || [[ -z "$NIGHTLY_RELEASE_JSON" ]]; then
+            print_error "Failed to fetch Bazarr nightly release metadata for v${BAZARR_TARGET}"
+            exit 1
+        fi
+    else
+        if ! NIGHTLY_RELEASE_JSON="$(af_github_latest_release_json "morpheus65535/bazarr" '^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$')" || [[ -z "$NIGHTLY_RELEASE_JSON" ]]; then
+            print_error "Failed to discover latest Bazarr nightly release"
+            exit 1
+        fi
+    fi
+    if ! NIGHTLY_RESOLVED="$(python3 -I -c '
+import json, re, sys
 
-mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
-TMP_ZIP="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/bazarr-XXXXXX.zip")"
-af_logged download_file "$BAZARR_URL" "$TMP_ZIP"
+expected_version = sys.argv[1]
+try:
+    release = json.load(sys.stdin)
+except ValueError:
+    sys.exit("Invalid GitHub release JSON")
+if not isinstance(release, dict):
+    sys.exit("Invalid GitHub release payload")
+if release.get("draft"):
+    sys.exit("Refusing draft GitHub release")
+
+tag = str(release.get("tag_name") or "").strip()
+tag_match = re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?)", tag)
+if not tag_match:
+    sys.exit(f"Invalid Bazarr release tag: {tag}")
+version = tag_match.group(1)
+if expected_version and version != expected_version:
+    sys.exit(f"Release tag {tag} does not match requested target version {expected_version}")
+
+expected_url = f"https://github.com/morpheus65535/bazarr/releases/download/{tag}/bazarr.zip"
+selected = None
+for item in release.get("assets") or []:
+    if not isinstance(item, dict):
+        continue
+    if item.get("name") == "bazarr.zip" and item.get("browser_download_url") == expected_url:
+        selected = (expected_url, str(item.get("digest") or "").strip())
+        break
+
+if not selected:
+    sys.exit(f"No verified bazarr.zip asset found for {tag}")
+
+url, digest = selected
+if not digest.startswith("sha256:"):
+    sys.exit(f"Missing required sha256 digest for {url}")
+sha256 = digest.removeprefix("sha256:").lower()
+if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+    sys.exit(f"Invalid sha256 digest for {url}")
+
+print(f"{version}\t{url}\t{sha256}")
+' "$BAZARR_TARGET" <<< "$NIGHTLY_RELEASE_JSON")"; then
+        print_error "Failed to resolve verified Bazarr nightly release asset"
+        exit 1
+    fi
+    IFS=$'\t' read -r BAZARR_VERSION BAZARR_URL BAZARR_SHA256 <<< "$NIGHTLY_RESOLVED"
+    if [[ -z "${BAZARR_VERSION:-}" || -z "${BAZARR_URL:-}" || -z "${BAZARR_SHA256:-}" ]]; then
+        print_error "Failed to resolve verified Bazarr nightly release asset"
+        exit 1
+    fi
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    TMP_ZIP="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/bazarr-XXXXXX.zip")"
+    af_logged download_file "$BAZARR_URL" "$TMP_ZIP" "$PACKAGE_NAME" "$BAZARR_SHA256"
+else
+    report_progress 30 "Downloading official Bazarr release bundle..."
+    BAZARR_VERSION="$(github_latest_tag "morpheus65535/bazarr" "1.5.1")"
+    if [[ -z "${BAZARR_VERSION:-}" ]]; then
+        print_error "Failed to resolve a pinned Bazarr release version"
+        exit 1
+    fi
+    BAZARR_URL="https://github.com/morpheus65535/bazarr/releases/download/v${BAZARR_VERSION#v}/bazarr.zip"
+
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    TMP_ZIP="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/bazarr-XXXXXX.zip")"
+    af_logged download_file "$BAZARR_URL" "$TMP_ZIP"
+fi
 
 report_progress 55 "Extracting Bazarr and creating isolated Python virtualenv..."
 BUILD_DIR="$(mktemp -d /opt/.bazarr-build.XXXXXX)"
@@ -193,8 +275,12 @@ EOF
 fi
 if [[ -f /var/lib/bazarr/config/config.ini ]]; then
     set_config_value /var/lib/bazarr/config/config.ini ini port "$APP_PORT" general
+    set_config_value /var/lib/bazarr/config/config.ini ini branch "$BAZARR_BRANCH" general
+    set_config_value /var/lib/bazarr/config/config.ini ini auto_update False general
 else
     set_config_value "/var/lib/bazarr/config/config.yaml" yaml "port" "$APP_PORT" "general"
+    set_config_value "/var/lib/bazarr/config/config.yaml" yaml "branch" "$BAZARR_BRANCH" "general"
+    set_config_value "/var/lib/bazarr/config/config.yaml" yaml "auto_update" "false" "general"
 fi
 
 chown -hRP bazarr:bazarr /var/lib/bazarr

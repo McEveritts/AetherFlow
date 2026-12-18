@@ -34,11 +34,17 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 validate_config_paths /etc/systemd/system/thelounge.service /var/lib/thelounge/config.js
 TL_TARGET_VER=""
 TL_PACKAGE="thelounge"
+TL_TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(-(pre|rc)\.[0-9]+)?$'
 if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
     TL_TARGET_VER="$(af_normalize_exact_registry_version npm "${AF_TARGET_VERSION}")" || exit 1
+    if [[ "$UPDATE_CHANNEL" == "nightly" && ! "$TL_TARGET_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(pre|rc)\.[0-9]+)?$ ]]; then
+        print_error "Invalid The Lounge nightly target version: ${AF_TARGET_VERSION}"
+        exit 1
+    fi
     TL_PACKAGE="thelounge@${TL_TARGET_VER}"
 fi
 log_info "Starting installation for ${PACKAGE_NAME}..."
@@ -46,6 +52,22 @@ report_progress 10 "Setting up Node.js runtime and prerequisites for The Lounge.
 
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates build-essential python3 python3-setuptools
+
+if [[ "$UPDATE_CHANNEL" == "nightly" && -z "$TL_TARGET_VER" ]]; then
+    TL_RELEASE_JSON="$(af_github_latest_release_json "thelounge/thelounge" "$TL_TAG_PATTERN")"
+    TL_RESOLVED_VER="$(python3 -I -c '
+import json, re, sys
+tag_re = re.compile(sys.argv[1])
+rel = json.load(sys.stdin)
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag):
+    sys.stderr.write(f"ERROR: Invalid The Lounge release tag: {tag}\n")
+    raise SystemExit(1)
+print(tag.lstrip("vV"))
+' "$TL_TAG_PATTERN" <<< "$TL_RELEASE_JSON")"
+    TL_TARGET_VER="$(af_normalize_exact_registry_version npm "$TL_RESOLVED_VER")" || exit 1
+    TL_PACKAGE="thelounge@${TL_TARGET_VER}"
+fi
 
 ensure_node 22
 

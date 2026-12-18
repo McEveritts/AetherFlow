@@ -271,6 +271,29 @@ pub(crate) fn apply_legacy_package_environment(cmd: &mut Command, req: &PackageR
     } else {
         cmd.env_remove("AF_TARGET_VERSION");
     }
+    let resolved_channel =
+        validate_and_resolve_package_channel(req).unwrap_or(ResolvedRunnerChannel {
+            channel: af_models::UPDATE_CHANNEL_STABLE,
+            channel_switch: false,
+            version_scheme: None,
+        });
+    cmd.env("AF_UPDATE_CHANNEL", resolved_channel.channel).env(
+        "AF_CHANNEL_SWITCH",
+        if resolved_channel.channel_switch {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    if let Some(scheme) = resolved_channel
+        .version_scheme
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        cmd.env("AF_VERSION_SCHEME", scheme.trim());
+    } else {
+        cmd.env_remove("AF_VERSION_SCHEME");
+    }
     let recovery_root = default_env
         .recovery_root
         .clone()
@@ -670,6 +693,14 @@ pub fn execute_package_request_stream(
             return;
         };
 
+        let resolved_channel = match validate_and_resolve_package_channel(&req) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                yield Ok(format!("__RUNNER_EXIT_ERROR__:{}\n", reason));
+                return;
+            }
+        };
+
         let effective_expected_target = req
             .expected_target_version
             .clone()
@@ -677,7 +708,13 @@ pub fn execute_package_request_stream(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        if let Some(pkg_def) = crate::get_runner_package_definition(&req.package_id) {
+        if let Some(mut pkg_def) = crate::get_runner_package_definition(&req.package_id) {
+            if let Err(reason) =
+                af_models::apply_update_channel(&mut pkg_def, resolved_channel.channel)
+            {
+                yield Ok(format!("__RUNNER_EXIT_ERROR__:{}\n", reason));
+                return;
+            }
             if let Err(reason) = validate_package_target_policy(
                 &req.package_id,
                 &pkg_def.update_source,
@@ -701,12 +738,16 @@ pub fn execute_package_request_stream(
             }
         }
 
-        let declarative_recipe =
-            if select_package_engine(&req.package_id) == PackageEngineMode::DeclarativeRust {
-                get_declarative_recipe(&req.package_id)
-            } else {
-                None
-            };
+        let declarative_recipe = if select_package_engine_for_channel(
+            &req.package_id,
+            resolved_channel.channel,
+            resolved_channel.channel_switch,
+        ) == PackageEngineMode::DeclarativeRust
+        {
+            get_declarative_recipe(&req.package_id)
+        } else {
+            None
+        };
         let legacy_script_path = if declarative_recipe.is_none() {
             let Some(p) = resolve_package_script_path(&req.action, &req.script_name) else {
                 yield Ok("__RUNNER_EXIT_ERROR__:package script not found\n".to_string());

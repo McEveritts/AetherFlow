@@ -858,13 +858,26 @@ pub fn script_matches_package_identity(action: &str, package_id: &str, script_na
 /// Resolves whether a `PackageRunnerRequest` can be satisfied by either a built-in
 /// declarative Rust recipe or a legacy Bash script on disk.
 pub fn can_resolve_package_operation(action: &str, pkg_id: &str, script_name: &str) -> bool {
+    can_resolve_package_operation_for_channel(action, pkg_id, script_name, "", false)
+}
+
+/// Channel-aware variant of [`can_resolve_package_operation`].
+pub fn can_resolve_package_operation_for_channel(
+    action: &str,
+    pkg_id: &str,
+    script_name: &str,
+    update_channel: &str,
+    channel_switch: bool,
+) -> bool {
     if PackageAction::parse(action).is_none() {
         return false;
     }
     if !script_matches_package_identity(action, pkg_id, script_name) {
         return false;
     }
-    if select_package_engine(pkg_id) == PackageEngineMode::DeclarativeRust {
+    if select_package_engine_for_channel(pkg_id, update_channel, channel_switch)
+        == PackageEngineMode::DeclarativeRust
+    {
         return true;
     }
     resolve_package_script_path(action, script_name).is_some()

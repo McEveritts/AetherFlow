@@ -4,6 +4,7 @@ mod crypto;
 mod google_oauth;
 mod ingress;
 mod notifications;
+mod package_channels;
 pub mod peers;
 mod pending_actions;
 mod pool;
@@ -67,6 +68,16 @@ pub use notifications::{
     list_notifications_for_user, list_notifications_for_user_with_conn,
     mark_notification_read_for_user, mark_notification_read_for_user_with_conn,
     UserNotificationRow, LIST_NOTIFICATIONS_FOR_USER_SQL, UNREAD_NOTIFICATIONS_COUNT_FOR_USER_SQL,
+};
+pub use package_channels::{
+    clear_installed_package_channel, clear_installed_package_channel_with_conn,
+    ensure_package_update_channels_schema, get_package_update_channel,
+    get_package_update_channel_with_conn, list_package_update_channels,
+    list_package_update_channels_with_conn, record_installed_package_channel,
+    record_installed_package_channel_with_conn, set_package_stable_floor,
+    set_package_stable_floor_with_conn, set_selected_package_channel,
+    set_selected_package_channel_with_conn, PackageUpdateChannelRow,
+    PACKAGE_UPDATE_CHANNELS_SCHEMA,
 };
 pub use pending_actions::{
     count_pending_actions, finalize_queued_action_by_id, finalize_queued_action_by_job_unit,
@@ -958,6 +969,7 @@ pub fn init_db() -> anyhow::Result<()> {
     ensure_mediaflow_schema_invariants(&conn)?;
     conn.execute_batch(ACCOUNT_STORAGE_CLEANUP_SCHEMA)?;
     conn.execute_batch(FILESHARE_PENDING_PUBLISHES_SCHEMA)?;
+    conn.execute_batch(PACKAGE_UPDATE_CHANNELS_SCHEMA)?;
     ensure_column(
         &conn,
         "base_domain_sync_state",

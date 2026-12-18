@@ -119,6 +119,32 @@ pub fn build_package_runner_request_with_target(
     Ok(req)
 }
 
+/// Validates and builds a [`PackageRunnerRequest`] with an explicit target version
+/// and update channel (`stable` or `nightly`).
+pub fn build_package_runner_request_with_channel(
+    action: &str,
+    pkg_id: &str,
+    app_port: Option<i32>,
+    expected_target_version: Option<String>,
+    update_channel: Option<&str>,
+    channel_switch: bool,
+) -> CliResult<PackageRunnerRequest> {
+    let mut req = build_package_runner_request_with_target(
+        action,
+        pkg_id,
+        app_port,
+        expected_target_version,
+    )?;
+    if let Some(raw_ch) = update_channel {
+        let normalized =
+            af_models::normalize_selected_channel(raw_ch).map_err(CliError::Validation)?;
+        req.update_channel = normalized.to_string();
+    }
+    req.channel_switch = channel_switch;
+    af_runner::validate_and_resolve_package_channel(&req).map_err(CliError::Validation)?;
+    Ok(req)
+}
+
 /// Validates and builds a [`SystemctlRequest`] for `/v1/systemctl`.
 pub fn validate_service_request(service: &str, action: &str) -> CliResult<SystemctlRequest> {
     let clean_action = action.trim().to_ascii_lowercase();

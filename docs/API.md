@@ -88,14 +88,27 @@ Controls the lifecycle of the **82 bare-metal applications** (see [AetherMarketp
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/public/marketplace` | Lists all 82 catalog packages and categories. Authenticated callers also receive installation status, update availability, and the resolved app launch target; passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
+| `GET` | `/api/v1/public/marketplace` | Lists all 82 catalog packages and categories, including `update_channels` catalog metadata for apps that declare a `nightly` track. Authenticated callers also receive installation status, `selected_channel`, `installed_channel`, update availability, and the resolved app launch target; unauthenticated responses omit `selected_channel` and `installed_channel`. Passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
 | `GET` | `/api/v1/auth/packages/{id}/progress` | Returns progress or the terminal lifecycle receipt. Pass `?job_id=<id>` to follow a specific operation across later jobs on the same package. |
-| `POST` | `/api/v1/admin/packages/{id}/install` | Starts asynchronous package installation via `af-runner` (locked Bash by default, or opt-in declarative Rust recipes when `AETHERFLOW_ENABLE_RUST_PACKAGES=1`). |
+| `POST` | `/api/v1/admin/packages/{id}/install` | Starts asynchronous package installation via `af-runner` (locked Bash by default, or opt-in declarative Rust recipes when `AETHERFLOW_ENABLE_RUST_PACKAGES=1`; nightly and channel-switch jobs always execute via the Bash installer). |
 | `POST` | `/api/v1/admin/packages/{id}/update` | Performs an in-place package update with service stop/restart and staged backup/rollback support where implemented by the installer or recipe. Over the peer proxy, `updates: write` authorizes `jellyfin` and `jellyfin-ffmpeg*` updates only (`marketplace: write` is required for other packages). |
-| `POST` | `/api/v1/admin/packages/{id}/reinstall` | Repairs or reinstalls an installed package while preserving its service configuration. |
+| `POST` | `/api/v1/admin/packages/{id}/reinstall` | Repairs or reinstalls an installed package while preserving its service configuration. Reinstall keeps the channel the installed build came from (it never switches update channels), except that a Nightly build of a package whose Nightly channel was removed from the catalog is reinstalled on Stable. |
 | `POST` | `/api/v1/admin/packages/{id}/uninstall` | Uninstalls a package (preserving application data unless `?purge=true`). |
+| `PUT` | `/api/v1/admin/packages/{id}/channel` | Selects a package's update channel (`{"channel":"stable"\|"nightly"}`). Requires admin session + CSRF (`marketplace: write` over the peer proxy), records a `package_channel_update` audit entry, invalidates the package's `app_updates` row, and triggers an on-demand update re-check. |
 | `POST` | `/api/v1/admin/packages/updates/check` | Checks upstream versions across installed Marketplace packages. |
 | `POST` | `/api/v1/admin/apps/launch` | Starts the dashboard session exchange for all 11 gateway-protected Marketplace apps (including `rutorrent`) on managed public HTTPS routes (`__Host-aetherflow_app`) and internal HTTP `*.aether.local` routes (`aetherflow_local_app`). |
+
+#### Package update channels
+
+- **Inventory fields (`GET /api/v1/public/marketplace`):**
+  - `update_channels`: array of `{ "id": "stable" | "nightly", "label": "...", "description": "..." }` (Stable first). Included in both public and authenticated responses whenever the package declares a `nightly` channel; omitted for stable-only packages.
+  - `selected_channel`: admin's selected channel (`"stable"` or `"nightly"`). Authenticated inventory only (omitted in public/redacted responses).
+  - `installed_channel`: channel the installed build came from (`"stable"` or `"nightly"`, omitted when uninstalled). Authenticated inventory only (omitted in public/redacted responses).
+- **Selecting a channel (`PUT /api/v1/admin/packages/{id}/channel`):**
+  - Body: `{"channel": "stable" | "nightly"}`.
+  - Errors: `404 NOT_FOUND` for an unknown package, `400 BAD_REQUEST` / `CHANNEL_UNSUPPORTED` for malformed JSON, an unknown channel, or `"nightly"` on a package that does not declare a nightly channel, and `409 CONFLICT` while a lifecycle job is active for that package.
+  - Changing the channel does not install or downgrade the app immediately; it persists the selection, empties the package's `app_updates.source_key` and `latest_version`, and triggers an on-demand re-check against the new channel.
+  - Success (`200 OK`): `{"package": "<id>", "selected_channel": "stable"|"nightly", "installed_channel": "stable"|"nightly"|"", "update_channels": [...]}`.
 
 ### 4. Native McBrowser (`af-files` + `af-api::mcbrowser` — `/api/v1/auth/mcbrowser`)
 

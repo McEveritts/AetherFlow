@@ -48,6 +48,13 @@ if [[ ! "${ID:-}" =~ ^(debian|ubuntu)$ || ! "$ARCH" =~ ^(amd64|arm64)$ || -z "${
     print_error "KasmVNC requires Debian or Ubuntu on amd64 or arm64 with an upstream release asset."
     exit 1
 fi
+UPDATE_CHANNEL="$(af_update_channel)"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ "${ID:-}:${VERSION_CODENAME:-}" =~ ^(debian:(bullseye|buster|stretch)|ubuntu:(focal|bionic|xenial))$ ]]; then
+        print_error "KasmVNC nightly portable builds require OpenSSL 3 (Debian 12+/Ubuntu 22.04+); ${ID} ${VERSION_CODENAME} is unsupported."
+        exit 1
+    fi
+fi
 
 KASMVNC_WAS_ENABLED=false
 if systemctl is-enabled --quiet af-kasmvnc.service; then KASMVNC_WAS_ENABLED=true; fi
@@ -79,35 +86,131 @@ af_logged apt-get install --no-remove -y -qq python3 python3-yaml curl ca-certif
 report_progress 30 "Resolving the matching KasmVNC release..."
 TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_DIR}/kasmvnc.XXXXXX")"
 chmod 755 "$TMP_DIR"
-if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
-    VERSION="${AF_TARGET_VERSION#v}"
-    if ! af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/kasmtech/KasmVNC/releases/tags/v${VERSION}" -o "${TMP_DIR}/release.json" 2>/dev/null && \
-       ! af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/kasmtech/KasmVNC/releases/tags/${VERSION}" -o "${TMP_DIR}/release.json" 2>/dev/null; then
-        print_error "Failed to discover GitHub release for kasmtech/KasmVNC tag ${AF_TARGET_VERSION}"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    KASMVNC_S3_BASE="https://kasmweb-build-artifacts.s3.amazonaws.com"
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        KASMVNC_TARGET_NORM="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$KASMVNC_TARGET_NORM" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-([0-9a-fA-F]{40})$ ]]; then
+            print_error "Invalid KasmVNC nightly target version (expected <semver>-<40-char-sha>): ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+        KASMVNC_VER="${BASH_REMATCH[1]}"
+        KASMVNC_SHA="${BASH_REMATCH[2],,}"
+        VERSION="${KASMVNC_VER}-${KASMVNC_SHA}"
+        ASSET_NAME="kasmvncserver_portable_${KASMVNC_VER}_master_${KASMVNC_SHA:0:6}_adapters_${ARCH}.deb"
+        ASSET_URL="${KASMVNC_S3_BASE}/kasmvnc/${KASMVNC_SHA}/${ASSET_NAME}"
+        SHA_URL="${KASMVNC_S3_BASE}/kasmvnc/${KASMVNC_SHA}/${ASSET_NAME%.deb}.sha256"
+    else
+        if ! curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+            "${KASMVNC_S3_BASE}/kasmvnc/preview-builds/index.html" -o "${TMP_DIR}/preview.html"; then
+            print_error "Failed to fetch KasmVNC nightly preview index"
+            exit 1
+        fi
+        if ! KASMVNC_PREVIEW_META="$(python3 -I - "$ARCH" "$KASMVNC_S3_BASE" "${TMP_DIR}/preview.html" <<'PYEOF'
+import pathlib, re, sys
+
+arch, base, path = sys.argv[1:4]
+html = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+pat = re.compile(
+    rf"""href=["']?(/kasmvnc/([0-9a-f]{{40}})/(kasmvncserver_portable_([0-9]+\.[0-9]+\.[0-9]+)_master_([0-9a-f]{{6}})_adapters_{re.escape(arch)}\.deb))(?=[>"'\s])"""
+)
+unique = []
+seen = set()
+for match in pat.finditer(html):
+    if match.group(5) != match.group(2)[:6]:
+        continue
+    if match.group(1) not in seen:
+        seen.add(match.group(1))
+        unique.append(match)
+if len(unique) != 1:
+    raise SystemExit(f"Expected 1 KasmVNC preview build for {arch}, found {len(unique)}")
+deb_path, sha, deb_name, ver, _ = unique[0].groups()
+print(f"{ver}-{sha} {deb_name} {base}{deb_path} {base}{deb_path[:-4]}.sha256")
+PYEOF
+        )"; then
+            print_error "Failed to resolve KasmVNC nightly preview build for ${ARCH}"
+            exit 1
+        fi
+        read -r VERSION ASSET_NAME ASSET_URL SHA_URL <<< "$KASMVNC_PREVIEW_META"
+    fi
+    if [[ "$ASSET_URL" != "${KASMVNC_S3_BASE}/kasmvnc/"* || "$SHA_URL" != "${KASMVNC_S3_BASE}/kasmvnc/"* ]]; then
+        print_error "KasmVNC nightly release is missing a trusted S3 artifact URL."
         exit 1
     fi
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 \
+        "$SHA_URL" -o "${TMP_DIR}/preview.sha256"; then
+        print_error "Failed to fetch KasmVNC nightly SHA-256 manifest from ${SHA_URL}"
+        exit 1
+    fi
+    if ! EXPECTED_SHA256="$(python3 -I - "$ASSET_NAME" "${TMP_DIR}/preview.sha256" <<'PYEOF'
+import pathlib, re, sys
+
+asset_name, sha_path = sys.argv[1:3]
+matches = set()
+for raw_line in pathlib.Path(sha_path).read_text(encoding="utf-8").splitlines():
+    line = raw_line.strip()
+    if not line:
+        continue
+    parts = line.split(None, 1)
+    if len(parts) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+        continue
+    candidate = parts[1].strip().lstrip("*")
+    if candidate.startswith("./"):
+        candidate = candidate[2:]
+    if candidate == asset_name:
+        matches.add(parts[0].lower())
+if len(matches) != 1:
+    raise SystemExit(f"Missing or ambiguous SHA-256 entry for {asset_name}")
+print(next(iter(matches)))
+PYEOF
+    )"; then
+        print_error "KasmVNC nightly SHA-256 manifest is missing a valid digest for ${ASSET_NAME}."
+        exit 1
+    fi
+    if [[ ! "$EXPECTED_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+        print_error "Invalid SHA-256 digest for ${ASSET_NAME}."
+        exit 1
+    fi
+    ASSET_DIGEST="sha256:${EXPECTED_SHA256}"
 else
-    if ! af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/kasmtech/KasmVNC/releases/latest -o "${TMP_DIR}/release.json" \
-        || ! VERSION="$(jq -er '.tag_name | ltrimstr("v")' "${TMP_DIR}/release.json")" || [[ -z "$VERSION" ]]; then
-        print_error "Failed to discover latest GitHub release for kasmtech/KasmVNC"
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        VERSION="${AF_TARGET_VERSION#v}"
+        if ! af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/kasmtech/KasmVNC/releases/tags/v${VERSION}" -o "${TMP_DIR}/release.json" 2>/dev/null && \
+           ! af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/kasmtech/KasmVNC/releases/tags/${VERSION}" -o "${TMP_DIR}/release.json" 2>/dev/null; then
+            print_error "Failed to discover GitHub release for kasmtech/KasmVNC tag ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        if ! af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/kasmtech/KasmVNC/releases/latest -o "${TMP_DIR}/release.json" \
+            || ! VERSION="$(jq -er '.tag_name | ltrimstr("v")' "${TMP_DIR}/release.json")" || [[ -z "$VERSION" ]]; then
+            print_error "Failed to discover latest GitHub release for kasmtech/KasmVNC"
+            exit 1
+        fi
+    fi
+    ASSET_NAME="kasmvncserver_${ID}_${VERSION_CODENAME}_${VERSION}_${ARCH}.deb"
+    ASSET_URL="$(jq -er --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .browser_download_url' "${TMP_DIR}/release.json")" || {
+        print_error "No upstream KasmVNC package for ${ID} ${VERSION_CODENAME} ${ARCH}."
+        exit 1
+    }
+    ASSET_DIGEST="$(jq -er --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .digest' "${TMP_DIR}/release.json")"
+    if [[ ! "$ASSET_URL" == https://github.com/kasmtech/KasmVNC/releases/download/* || ! "$ASSET_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+        print_error "KasmVNC release is missing a trusted download URL or SHA-256 digest."
         exit 1
     fi
-fi
-ASSET_NAME="kasmvncserver_${ID}_${VERSION_CODENAME}_${VERSION}_${ARCH}.deb"
-ASSET_URL="$(jq -er --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .browser_download_url' "${TMP_DIR}/release.json")" || {
-    print_error "No upstream KasmVNC package for ${ID} ${VERSION_CODENAME} ${ARCH}."
-    exit 1
-}
-ASSET_DIGEST="$(jq -er --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .digest' "${TMP_DIR}/release.json")"
-if [[ ! "$ASSET_URL" == https://github.com/kasmtech/KasmVNC/releases/download/* || ! "$ASSET_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-    print_error "KasmVNC release is missing a trusted download URL or SHA-256 digest."
-    exit 1
 fi
 
 report_progress 50 "Downloading and verifying KasmVNC ${VERSION}..."
 download_file "$ASSET_URL" "${TMP_DIR}/kasmvnc.deb" kasmvnc "${ASSET_DIGEST#sha256:}"
 KASMVNC_DEB_VERSION="$(dpkg-deb -f "${TMP_DIR}/kasmvnc.deb" Version)"
-af_logged apt-get install --no-remove -y "${TMP_DIR}/kasmvnc.deb"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    KASMVNC_APT_EXTRA_ARGS=(-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+    if [[ "$(installed_apt_package_version kasmvncserver)" != "<none>" && "${#AF_APT_REINSTALL_PACKAGES[@]}" -eq 0 ]]; then
+        KASMVNC_APT_EXTRA_ARGS+=(--reinstall)
+    fi
+    af_logged apt-get install --no-remove -y "${KASMVNC_APT_EXTRA_ARGS[@]}" "${TMP_DIR}/kasmvnc.deb"
+else
+    af_logged apt-get install --no-remove -y "${TMP_DIR}/kasmvnc.deb"
+fi
 verify_deb_installed kasmvncserver "$KASMVNC_DEB_VERSION"
 
 if ! id -u af-kasmvnc >/dev/null 2>&1; then
@@ -338,7 +441,37 @@ if [[ "$READY" != "true" ]]; then
 fi
 systemctl is-active --quiet af-kasmvnc.service
 VERSION_FILE=/var/lib/kasmvnc/.af-version
-queue_app_version "$VERSION_FILE" "$(dpkg-query -W -f='${Version}' kasmvncserver)"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    PROV_JSON="/usr/share/doc/kasmvncserver/provenance.json"
+    if [[ -L "$PROV_JSON" || ! -f "$PROV_JSON" ]]; then
+        print_error "KasmVNC nightly package is missing regular provenance metadata at ${PROV_JSON}"
+        exit 1
+    fi
+    if ! RECEIPT_VERSION="$(python3 -I - "$PROV_JSON" <<'PYEOF'
+import json, re, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+ver = data.get("version")
+rev = data.get("revision")
+if not isinstance(ver, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
+    raise SystemExit(f"Invalid provenance version: {ver!r}")
+if not isinstance(rev, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", rev):
+    raise SystemExit(f"Invalid provenance revision: {rev!r}")
+print(f"{ver}-{rev.lower()}")
+PYEOF
+    )"; then
+        print_error "Failed to parse KasmVNC nightly provenance metadata from ${PROV_JSON}"
+        exit 1
+    fi
+    if [[ "$RECEIPT_VERSION" != "$VERSION" ]]; then
+        print_error "Installed KasmVNC nightly provenance (${RECEIPT_VERSION}) does not match expected build (${VERSION})"
+        exit 1
+    fi
+    queue_app_version "$VERSION_FILE" "$RECEIPT_VERSION"
+else
+    queue_app_version "$VERSION_FILE" "$(dpkg-query -W -f='${Version}' kasmvncserver)"
+fi
 commit_app_versions
 write_lock kasmvnc
 if declare -F af_emit_readiness_record >/dev/null 2>&1; then

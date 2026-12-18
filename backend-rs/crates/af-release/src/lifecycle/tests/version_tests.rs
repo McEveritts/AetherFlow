@@ -492,3 +492,153 @@ fn test_exact_apt_version_validation_and_dpkg_status_parsing() {
         "1:0.14.0~rc1-1"
     ));
 }
+
+#[test]
+fn pep440_and_compact_prerelease_ordering_and_classification() {
+    use std::cmp::Ordering;
+
+    // Compact PEP 440 prereleases sort before their final release
+    for (older, newer) in [
+        ("2026.12.0b7", "2026.12.0"),
+        ("2026.12.0b7", "2026.12.0b8"),
+        ("5.2.0Beta2", "5.2.0RC4"),
+        ("5.2.0RC4", "5.2.0"),
+        ("35.0.4rc3", "35.0.4"),
+        ("35.0.4beta2", "35.0.4rc1"),
+        ("0.5.0.dev1", "0.5.0a1.dev2"),
+        ("0.5.0a1.dev2", "0.5.0a1"),
+        ("0.5.0a1", "0.5.0b3.dev102"),
+        ("0.5.0b3.dev102", "0.5.0b3"),
+        ("0.5.0b3", "0.5.0rc1"),
+        ("0.5.0rc1", "0.5.0"),
+        ("0.5.0", "0.5.0.post1"),
+        ("2.4.1.2", "2.4.2.100"),
+        ("27.0.0-testing-20261216", "27.0.0"),
+    ] {
+        assert_eq!(
+            compare_versions(older, newer),
+            Ordering::Less,
+            "expected {older} < {newer}"
+        );
+        assert_eq!(
+            compare_versions(newer, older),
+            Ordering::Greater,
+            "expected {newer} > {older}"
+        );
+    }
+
+    for pre in [
+        "2026.12.0b7",
+        "5.2.0RC4",
+        "5.2.0Beta2",
+        "35.0.4rc3",
+        "0.5.0b3.dev102",
+        "0.5.0.dev1",
+        "1.1.0-b.2",
+        "1.39.0-nightly.20261217",
+        "3.0.0-beta.4",
+    ] {
+        assert!(
+            is_prerelease_version_for_channel_with_source(pre, Some("github")),
+            "expected {pre} to be classified as prerelease"
+        );
+    }
+
+    for stable in ["2026.12.0", "5.2.0", "35.0.4", "0.5.0", "09a1234"] {
+        assert!(
+            !is_prerelease_version_for_channel_with_source(stable, Some("github")),
+            "expected {stable} NOT to be classified as prerelease"
+        );
+    }
+}
+
+#[test]
+fn package_version_matches_target_supports_gitea_notifiarr_and_kasmvnc_nightly() {
+    // Gitea: <ver>+dev-<N>-g<short_sha> <-> 40-hex commit SHA (symmetric)
+    let gitea_sha = "16dd9ee2a243503cec801788c0b041fddb0161d2";
+    let gitea_dev = "29.0.0+dev-644-g16dd9ee2a2";
+    assert!(package_version_matches_target(
+        "gitea", gitea_dev, gitea_sha
+    ));
+    assert!(package_version_matches_target(
+        "gitea", gitea_sha, gitea_dev
+    ));
+    assert!(!package_version_matches_target(
+        "gitea",
+        gitea_dev,
+        "deadbeef2a243503cec801788c0b041fddb0161d"
+    ));
+    assert!(!package_version_matches_target(
+        "gitea", "29.0.0", gitea_sha
+    ));
+
+    // Notifiarr: <X.Y.Z>-<rev> <-> <X.Y.Z>~<rev> (symmetric)
+    assert!(package_version_matches_target(
+        "notifiarr",
+        "0.10.2-3770",
+        "0.10.2~3770"
+    ));
+    assert!(package_version_matches_target(
+        "notifiarr",
+        "0.10.2~3770",
+        "0.10.2-3770"
+    ));
+    assert!(!package_version_matches_target(
+        "notifiarr",
+        "0.10.2-3771",
+        "0.10.2~3770"
+    ));
+    assert!(!package_version_matches_target(
+        "notifiarr",
+        "0.10.3-3770",
+        "0.10.2~3770"
+    ));
+
+    // Netdata: binary -v `<X.Y.Z>-<N>-nightly` <-> APT `<X.Y.Z>.<N>.nightly`
+    assert!(package_version_matches_target(
+        "netdata",
+        "2.13.0-573-nightly",
+        "2.13.0.573.nightly"
+    ));
+    assert!(package_version_matches_target(
+        "netdata",
+        "2.13.0.573.nightly",
+        "2.13.0-573-nightly"
+    ));
+    assert!(!package_version_matches_target(
+        "netdata",
+        "2.13.0-574-nightly",
+        "2.13.0.573.nightly"
+    ));
+
+    // KasmVNC: portable with provenance revision <-> synthetic <ver>-<sha40>
+    let kasm_sha = "427f1df01244e072da1e606c1497a2596e9e5081";
+    let kasm_target = format!("1.5.3-{kasm_sha}");
+    let kasm_portable = format!("1.5.3-1+portable+{kasm_sha}");
+    assert!(package_version_matches_target(
+        "kasmvnc",
+        &kasm_portable,
+        &kasm_target
+    ));
+    assert!(package_version_matches_target(
+        "kasmvnc",
+        &kasm_target,
+        &kasm_portable
+    ));
+    assert!(package_version_matches_target(
+        "kasmvnc",
+        "1.5.3-427f1df0",
+        &kasm_target
+    ));
+    // Bare +portable without provenance revision must fail closed
+    assert!(!package_version_matches_target(
+        "kasmvnc",
+        "1.5.3-1+portable",
+        &kasm_target
+    ));
+    assert!(!package_version_matches_target(
+        "kasmvnc",
+        &format!("1.5.2-1+portable+{kasm_sha}"),
+        &kasm_target
+    ));
+}

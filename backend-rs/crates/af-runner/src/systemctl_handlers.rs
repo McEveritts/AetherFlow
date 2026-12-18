@@ -633,11 +633,28 @@ pub(crate) async fn handle_package(
             .into_response();
     }
 
-    if !can_resolve_package_operation(&req.action, &req.package_id, &req.script_name) {
+    let resolved_channel = match validate_and_resolve_package_channel(&req) {
+        Ok(resolved) => resolved,
+        Err(reason) => {
+            return (StatusCode::BAD_REQUEST, reason).into_response();
+        }
+    };
+
+    if !can_resolve_package_operation_for_channel(
+        &req.action,
+        &req.package_id,
+        &req.script_name,
+        resolved_channel.channel,
+        resolved_channel.channel_switch,
+    ) {
         return (StatusCode::NOT_FOUND, "package script not found").into_response();
     }
 
-    let engine = select_package_engine(&req.package_id);
+    let engine = select_package_engine_for_channel(
+        &req.package_id,
+        resolved_channel.channel,
+        resolved_channel.channel_switch,
+    );
     let stream = package_lifecycle::execute_coordinated_package_stream(req);
 
     let mut resp = Response::new(Body::from_stream(stream));
