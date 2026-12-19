@@ -3,6 +3,8 @@
 **Before you upgrade:** nothing to do first.
 
 - **Servarr update checks no longer fail spuriously under load:** the socket-owner check that runs before AetherFlow sends an app's API key could read `/proc/net/tcp` before the server side of a loopback connection had finished its handshake. Under load this rejected a legitimate Sonarr/Radarr/Lidarr instance with *"App socket owner could not be confirmed"*. The check now briefly re-scans while the connection settles and still rejects a socket owned by another user. The same race broke the nightly release gate for #41.
+- **`af --root` now applies to package channel checks:** `af --root <dir> package install|reinstall|update --channel …` validated the channel against the host's installed catalog instead of the catalog under `--root`. Commands without `--root` are unchanged.
+- **Cancelled package jobs release the maintenance lock promptly:** when a cancelled job's process was reaped, `aetherflow-runner` reported it reaped before dropping its own maintenance-lock handle. A caller that retried immediately could briefly see the lock as busy. The handle is now released first.
 - **Tests stay inside their sandbox on developer hosts:** release-manager rollback and lifecycle smoke tests, the Jellyfin remover test, and several Rust suites (update channels, proxy middleware, maintenance locks, worker sockets) could read or modify a live AetherFlow install on the machine running them, such as `/usr/lib/aetherflow/transcode`, `/var/cache/jellyfin`, or a stale `/opt/AetherFlow` catalog. They now use only their own temporary roots. No change on production hosts.
 - **Release v4.1.0:** promotes `nightly` to `master` as the `v4.1.0` stable release ([release notes](./docs/releases/v4.1.0.md)).
 
