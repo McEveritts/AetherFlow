@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/assets/banner.svg?v=4.0.7" alt="AetherFlow — Self-hosted bare-metal control plane" width="100%">
+<img src="./docs/assets/banner.svg?v=4.1.0" alt="AetherFlow — Self-hosted bare-metal control plane" width="100%">
 
 <br>
 
@@ -30,11 +30,25 @@
 
 ---
 
-## ✨ What's new in v4.0.7
+## ✨ What's new in v4.1.0
 
-v4.0.7 promotes the **UI v2 "Softened A"** dashboard redesign, configurable Google sign-in (OIDC), the Network v2 control plane with Outline VPN access keys and host firewall port automation, Streaming intelligence v2 with scheduled tasks, **Silo Server** (80 Marketplace apps), automatic distributed transcoding self-update migration, FlowAI December 2026 cloud models, and WAL/security hardening to `master` (rolling up the `v4.0.5` and `v4.0.6` nightly milestones). Stable and nightly are back at parity ([`v4.0.4...v4.0.7`](https://github.com/McEveritts/AetherFlow/compare/v4.0.4...v4.0.7)) with no breaking API or CLI changes since `v4.0.4`.
+v4.1.0 brings **per-app Stable / Nightly update channels**, **distributed transcoding for Jellyfin and Silo** with worker fallback and health checks, **structured FlowAI service proposals** with untrusted-rationale labelling in the Approval Inbox, `af inspect --json`, **McHub** and **Gitea Pages** (82 Marketplace apps), and Apache timeout, WebSocket, and update-check reliability fixes to `master`. It rolls up the `v4.0.9` and `v4.1.0-nightly` milestones. Stable and nightly are back at parity ([`v4.0.7...v4.1.0`](https://github.com/McEveritts/AetherFlow/compare/v4.0.7...v4.1.0)), and there are no breaking API or CLI changes since `v4.0.7`.
 
-| | Since v4.0.4 |
+| | Since v4.0.7 |
+| :--- | :--- |
+| 🔀 **Per-app update channels** | **Marketplace → Update channel** picks **Stable** or **Nightly** for 34 apps with verifiable upstream pre-release tracks (also `PUT /api/v1/admin/packages/:id/channel` and `af package … --channel`). Switching back to Stable never downgrades: the nightly build stays until a newer Stable release ships, and Grafana, Jellyfin, Tailscale, and Netdata return to their official stable APT sources. |
+| 🎞️ **Jellyfin + Silo transcoding** | Silo joins Jellyfin for peer offload (**Migration 32** records each job's `source_app`). Workers are checked before the WebSocket upgrade, refuse with `WorkerUnavailable` before `ffmpeg` starts so the controller can fail over or run locally, report `worker_socket_ready`, and back off `60s → 600s`. Self-updates hand Stage 3 reconciliation to the new release. Upgraded workers take software-decode jobs, and two new knobs tune throughput: `AF_TRANSCODE_CPU_PRESET` and `AF_TRANSCODE_VAAPI_BFRAMES`. |
+| 🤖 **FlowAI proposals & `af inspect`** | FlowAI proposes restarts and stops only through validated `af-proposal` JSON blocks. Core units can't be stopped, and FlowAI is capped at 10 of 50 inbox slots. The Approval Inbox leads with server-derived facts and labels AI rationale as untrusted in all 6 locales. `af inspect --json` and `af help --json` give scripts a redacted, per-section view of the host and the CLI. |
+| 📦 **82 Marketplace apps** | Adds **McHub** (Jellyfin community hub) and **Gitea Pages**. Piped logs to journald (fixing `AH00091`), and Piped, Invidious, and Outline VPN installs fail fast with recent service output. **Check for updates** re-queries upstream after one minute within a learned GitHub API budget. |
+| 🛡️ **Reliability** | Apache proxy timeouts drop to 1800 s, avoiding the libapr 1.7.5/1.7.6 bug that let stuck requests exhaust workers. Dashboard WebSockets survive session refreshes. **Settings → Updates** can clear a missing update receipt. `af-runner` rebuilds artifact URLs as HTTPS-only. A race in the Servarr socket-owner check is fixed, and the test suite is 59% leaner. |
+
+Full notes: **[v4.1.0 release notes](./docs/releases/v4.1.0.md)** · **[CHANGELOG](./CHANGELOG.md)** · **[v4.0.7 release notes](./docs/releases/v4.0.7.md)** · **[Upgrading & Rollbacks](./docs/upgrading.md)**
+
+<details>
+<summary><b>Previously in v4.0.7 — UI v2 "Softened A", Google OIDC &amp; Network v2</b></summary>
+<br>
+
+| | Shipped in v4.0.7 (`v4.0.4...v4.0.7`) |
 | :--- | :--- |
 | 🎨 **UI v2 "Softened A"** | All 16 migrated dashboard views (including **Approval Inbox v2** with a KPI strip, filters, keyboard shortcuts, and inline tonal callouts) plus standalone overlays use fill-first flat `.af-v2-panel` surfaces, filled borderless secondary controls, one solid primary CTA per view, zero gradients, 63 Rust `design_contract` tests, `360px`–`2560px` responsive layouts (Touch Mode `44px` targets), and full 6-locale parity (2,457 keys). |
 | 🔐 **Configurable Google OIDC** | **Settings → Single sign-on** configures and clears Google OAuth 2.0 directly (`PUT`/`DELETE /api/v1/admin/oidc/google`, local-admin-only, forbidden over peer grants, audited). Persists in SQLite `google_oauth_config` (additive **Migration 31**) with AES-256-GCM (`enc:v1:`) `client_secret` encryption, preserving saved secrets when omitted and falling back to env vars when cleared. |
@@ -44,7 +58,7 @@ v4.0.7 promotes the **UI v2 "Softened A"** dashboard redesign, configurable Goog
 | 🎞️ **Transcode migration & FlowAI** | Self-updates automatically migrate `/etc/aetherflow/transcode.env` to `/etc/aetherflow-transcode/transcode.env` (`0640 root:jellyfin`) and reconcile managed Jellyfin, worker, API, and runner drop-ins (`#15`); `af cluster diagnose` checks shim permissions, `transcode.env` readability, and running Jellyfin state. FlowAI refreshes December 2026 cloud model presets with a dedicated model picker and *"Custom model ID…"* option. |
 | 🛡️ **WAL lock & RustSec hardening** | Prevents in-process FD closes from stripping kernel SQLite WAL POSIX `fcntl` locks, guards UTF-8 character boundaries in localized meridiem timestamps, hardens live E2E onboarding/telemetry checks (`#19`), and upgrades `serde_json` to `1.0.157` across backend, WASM, and Rust Plugin SDK lockfiles (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`). |
 
-Full notes: **[v4.0.7 release notes](./docs/releases/v4.0.7.md)** · **[CHANGELOG](./CHANGELOG.md)** · **[v4.0.4 release notes](./docs/releases/v4.0.4.md)** · **[Upgrading & Rollbacks](./docs/upgrading.md)**
+</details>
 
 <details>
 <summary><b>Previously in v4.0.4 — Settings overhaul, FlowAI subscription CLIs &amp; distributed transcoding</b></summary>
@@ -125,7 +139,7 @@ Full notes: **[v4.0.7 release notes](./docs/releases/v4.0.7.md)** · **[CHANGELO
 > [!IMPORTANT]
 > **Upgrading a v3.2.x node?** Database Migration 26 permanently removes legacy clustering (`CLUSTER_*` settings and `/api/v1/admin/cluster/*` routes). Create a WAL-safe backup first (`sudo af backup create`), then re-pair servers from the **Cluster** tab after the upgrade.
 >
-> **Upgrading within v4.x:** `v4.0.4` → `v4.0.7` introduces no breaking API or CLI changes; database Migration 31 (`google_oauth_config`) is additive, self-updates automatically migrate `/etc/aetherflow/transcode.env` to `/etc/aetherflow-transcode/transcode.env` (`0640 root:jellyfin`), and `aetherflow-runner` must be restarted with `aetherflow-api` ([before you upgrade](./docs/releases/v4.0.7.md#before-you-upgrade)). Hosts upgrading directly from `<= v4.0.3` on `systemd` older than 257 need one extra API unit line for the FlowAI CLI sandbox ([v4.0.4 checklist](./docs/releases/v4.0.4.md#before-you-upgrade)); hosts upgrading from `v4.0.0` or `v4.0.1` should also review the [v4.0.2 pre-upgrade checklist](./docs/releases/v4.0.2.md#before-you-upgrade) (`JWT_SECRET`, release/plugin ownership, transcode peer UIDs, `TRUSTED_PROXIES`). See [Upgrading & Rollbacks](./docs/upgrading.md).
+> **Upgrading within v4.x:** `v4.0.7` → `v4.1.0` introduces no breaking API or CLI changes. **Migration 32** (`transcode_jobs.source_app`) and the `package_update_channels` table are additive. Existing Apache configs keep their old proxy timeouts; on libapr 1.7.5/1.7.6, lower `3600` to `1800` by hand ([before you upgrade](./docs/releases/v4.1.0.md#before-you-upgrade)). Hosts upgrading directly from `v4.0.4` or earlier should also follow the [v4.0.7 checklist](./docs/releases/v4.0.7.md#before-you-upgrade) (Migration 31, runner restart, `transcode.env` migration). On `systemd` older than 257, hosts coming from `<= v4.0.3` need one extra API unit line for the FlowAI CLI sandbox ([v4.0.4 checklist](./docs/releases/v4.0.4.md#before-you-upgrade)). Hosts on `v4.0.0` or `v4.0.1` should also review the [v4.0.2 pre-upgrade checklist](./docs/releases/v4.0.2.md#before-you-upgrade). See [Upgrading & Rollbacks](./docs/upgrading.md).
 
 ---
 
@@ -414,13 +428,13 @@ Browser suites (Playwright against the real WASM bundle) are covered in [e2e/tes
 
 | Channel | Branch | Cadence |
 | :--- | :--- | :--- |
-| **`stable`** | `master` | Promoted releases (`vX.Y.Z`), currently **v4.0.7** |
+| **`stable`** | `master` | Promoted releases (`vX.Y.Z`), currently **v4.1.0** |
 | **`nightly`** | `nightly` | Continuous prereleases (`v4.1.0-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
 
 Every release artifact ships with `SHA256SUMS` and Sigstore bundles, and the updater verifies both before it switches binaries.
 
 > [!NOTE]
-> In `v4.0.7`, **Check for updates** on `nightly` strips `-nightly.<run>.<attempt>` during version comparisons, so any different release tag sharing `v4.0.7` (including older nightlies) can appear available — confirm `<run>.<attempt>` is newer before applying an update.
+> In `v4.1.0`, **Check for updates** on `nightly` strips `-nightly.<run>.<attempt>` during version comparisons, so any different release tag sharing `v4.1.0` (including older nightlies) can appear available — confirm `<run>.<attempt>` is newer before applying an update.
 
 ---
 

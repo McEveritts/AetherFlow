@@ -1,6 +1,6 @@
 # AetherFlow Documentation
 
-Documentation index for **AetherFlow v4.0.7** — a 12-crate Rust bare-metal control plane (`backend-rs`) paired with a 4-crate Leptos Rust/WASM dashboard (`frontend-rs`, shipped as external `web/dist` assets) managing native Linux services under `systemd` and `Apache2`. See also the [Repository README](../README.md) and [CHANGELOG](../CHANGELOG.md).
+Documentation index for **AetherFlow v4.1.0** — a 12-crate Rust bare-metal control plane (`backend-rs`) paired with a 4-crate Leptos Rust/WASM dashboard (`frontend-rs`, shipped as external `web/dist` assets) managing native Linux services under `systemd` and `Apache2`. See also the [Repository README](../README.md) and [CHANGELOG](../CHANGELOG.md).
 
 ![AetherFlow System Architecture](./assets/architecture.svg)
 
@@ -84,6 +84,7 @@ Documentation index for **AetherFlow v4.0.7** — a 12-crate Rust bare-metal con
 | Document | Description |
 | :--- | :--- |
 | [Testing AetherFlow](./testing.md) | Full verification matrix across `backend-rs` (12 crates), `frontend-rs` (4 crates), Plugin SDK, Python suites, `build_gold.sh`, and Playwright E2E. |
+| [v4.1.0 Release Notes](./releases/v4.1.0.md) | Per-app Stable / Nightly update channels (34 apps), Jellyfin + Silo distributed transcoding with worker fallback and health (Migration 32), structured FlowAI proposals and untrusted-rationale Approval Inbox labels, `af inspect --json`, McHub and Gitea Pages (82 apps), Apache 1800 s proxy timeouts, and WebSocket and update-check reliability fixes. |
 | [v4.0.7 Release Notes](./releases/v4.0.7.md) | UI v2 "Softened A" redesign across 16 migrated views & Approval Inbox v2, configurable Google OIDC (Migration 31), Network v2 with Outline access keys & firewall automation, Streaming v2 & scheduled tasks, Silo Server (80 apps), transcode self-update migration, FlowAI Dec 2026 models, and WAL/RustSec hardening. |
 | [v4.0.4 Release Notes](./releases/v4.0.4.md) | Nine-tab Settings overhaul, FlowAI subscription CLI providers and sandbox, Backups & restore and Single sign-on pages, Outline VPN and Mopidy apps, distributed transcoding fixes, and security fixes. |
 | [v4.0.3 Release Notes](./releases/v4.0.3.md) | One-surface flat dashboard redesign and phone audit, refreshed FlowAI cloud models and chat layout, Marketplace update-check and installer fixes, and CodeQL security fixes. |

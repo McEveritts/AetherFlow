@@ -1,3 +1,35 @@
+## Nightly Patch Notes — December 19, 2026 — v4.1.0
+
+**Before you upgrade:** nothing to do first.
+
+- **Servarr update checks no longer fail spuriously under load:** the socket-owner check that runs before AetherFlow sends an app's API key could read `/proc/net/tcp` before the server side of a loopback connection had finished its handshake. Under load this rejected a legitimate Sonarr/Radarr/Lidarr instance with *"App socket owner could not be confirmed"*. The check now briefly re-scans while the connection settles and still rejects a socket owned by another user. The same race broke the nightly release gate for #41.
+- **Tests stay inside their sandbox on developer hosts:** release-manager rollback and lifecycle smoke tests, the Jellyfin remover test, and several Rust suites (update channels, proxy middleware, maintenance locks, worker sockets) could read or modify a live AetherFlow install on the machine running them, such as `/usr/lib/aetherflow/transcode`, `/var/cache/jellyfin`, or a stale `/opt/AetherFlow` catalog. They now use only their own temporary roots. No change on production hosts.
+- **Release v4.1.0:** promotes `nightly` to `master` as the `v4.1.0` stable release ([release notes](./docs/releases/v4.1.0.md)).
+
+---
+
+## Release v4.1.0 — December 19, 2026
+
+Promotes `v4.1.0` to `stable` (`master`), bringing `stable` and `nightly` back to parity and rolling up the `v4.0.9` and `v4.1.0-nightly.*` milestones. It ships:
+
+- per-app **Stable / Nightly update channels** for 34 Marketplace apps (#41);
+- multi-app distributed transcoding for **Jellyfin + Silo**, with pre-upgrade worker checks, `WorkerUnavailable` fallback, worker health and backoff, Stage 3 reconciler handoff, software-decode offload, and `AF_TRANSCODE_CPU_PRESET` / `AF_TRANSCODE_VAAPI_BFRAMES` (#29, #30, #33, #36, #38);
+- structured FlowAI `af-proposal` validation with untrusted-rationale labelling in the Approval Inbox, plus `af inspect --json` and `af help --json` (#40);
+- **McHub** and **Gitea Pages** (82 native packages) (#28);
+- 1800-second Apache proxy timeouts for libapr 1.7.5/1.7.6 (#37);
+- Piped / Invidious / Outline VPN install hardening (#39);
+- dashboard WebSockets that survive session refresh (#34);
+- fresh **Check for updates** results within a GitHub API budget (#32);
+- HTTPS artifact URL validation;
+- the test-suite purge (#25).
+
+There are no breaking API or CLI changes since `v4.0.7`. **Migration 32** (`transcode_jobs.source_app`) and the `package_update_channels` table are additive.
+
+- **Full release notes:** [docs/releases/v4.1.0.md](./docs/releases/v4.1.0.md)
+- **Full compare:** [v4.0.7...v4.1.0](https://github.com/McEveritts/AetherFlow/compare/v4.0.7...v4.1.0)
+
+---
+
 ## Nightly Patch Notes — December 18, 2026 — v4.1.0
 
 **Before you upgrade:** nothing to do first.
