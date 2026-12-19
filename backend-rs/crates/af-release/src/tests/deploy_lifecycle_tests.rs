@@ -2474,10 +2474,12 @@ fn post_deploy_worker_socket_check_enforces_active_and_warns_enabled_inactive() 
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
-    let sb = TempSandbox::new("worker-sock-post-deploy");
+    // Keep the Unix domain socket path well below Linux SUN_LEN (108 bytes)
+    // even when TMPDIR points to a deeper scratch directory.
+    let sb = TempSandbox::new("wsock");
     let log_file = sb.path().join("deploy.log");
     let fake_systemctl = sb.path().join("systemctl");
-    let sock_path = sb.path().join("worker.sock");
+    let sock_path = sb.path().join("w.sock");
 
     let write_ctl = |active_rc: i32, enabled_state: &str| {
         fs::write(

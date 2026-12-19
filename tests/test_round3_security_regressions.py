@@ -477,7 +477,25 @@ false || cleanup
             (af_opt / "current").symlink_to(cur_rel)
 
             for tool, body in {
-                "systemctl": "#!/bin/sh\nexit 0\n",
+                "systemctl": (
+                    "#!/bin/sh\n"
+                    'case "${1:-}" in\n'
+                    '    is-active)\n'
+                    '        case " $* " in\n'
+                    '            *" af-transcode-worker.service "*) exit 3 ;;\n'
+                    '        esac\n'
+                    '        exit 0\n'
+                    '        ;;\n'
+                    '    is-enabled)\n'
+                    '        case " $* " in\n'
+                    '            *" af-transcode-worker.service "*) echo disabled; exit 1 ;;\n'
+                    '        esac\n'
+                    '        exit 0\n'
+                    '        ;;\n'
+                    'esac\n'
+                    "exit 0\n"
+                ),
+                "pm2": "#!/bin/sh\nexit 0\n",
                 "curl": '#!/bin/sh\nprintf \'{"status":"ok"}\\n200\'\n',
             }.items():
                 p = stub_bin / tool
@@ -490,6 +508,7 @@ false || cleanup
                 f"CURRENT_LINK={af_opt / 'current'}\n"
                 f"REPO_DIR={af_opt}\n"
                 f"LEGACY_OPT_ROOT={af_opt}\n"
+                f"DRY_RUN_ROOT={root / 'tmp/aetherflow-dryrun'}\n"
                 f"DATA_DIR={data_dir}\n"
                 f"AF_DB_PATH={live_db}\n"
                 f"LOG_FILE={log_dir / 'deploy.log'}\n"
@@ -498,14 +517,39 @@ false || cleanup
                 f"SYSTEMD_UNITS_SRC={ROOT / 'deploy/systemd'}\n"
                 f"SYSTEMD_UNITS_DST={systemd_dst}\n"
                 f"CLI_BIN_DIR={bin_dir}\n"
+                f"TRANSCODE_SHIM_PATH={root / 'usr/lib/aetherflow/transcode/ffmpeg'}\n"
                 "HEALTH_RETRIES=1\n"
                 "HEALTH_INTERVAL=0\n",
                 encoding="utf-8",
             )
-            env = {
-                **os.environ,
-                "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
-            }
+            env = os.environ.copy()
+            for leaked_var in (
+                "AETHERFLOW_RELEASE_ROOT",
+                "AETHERFLOW_RELEASE_CONF",
+                "AF_DB_PATH",
+                "DB_PATH",
+                "AETHERFLOW_DB_PATH",
+                "AETHERFLOW_MAINTENANCE_LOCK_PATH",
+                "AETHERFLOW_SELF_UPDATE_STATUS_FILE",
+                "AETHERFLOW_SELF_UPDATE_JOB_UNIT",
+                "TRANSCODE_SHIM_PATH",
+                "TRANSCODE_DISPATCHER_RUNTIME_DIR",
+                "TRANSCODE_WORKER_SOCK",
+                "AF_TRANSCODE_WORKER_SOCK",
+                "TRANSCODE_WORKER_SOCK_WAIT_SECS",
+                "SYS_BIN_DIR",
+                "LEGACY_BIN_ROOT",
+                "DRY_RUN_ROOT",
+            ):
+                env.pop(leaked_var, None)
+            env.update(
+                {
+                    "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "SYS_BIN_DIR": str(root / "usr/bin"),
+                    "LEGACY_BIN_ROOT": str(bin_dir / "AetherFlow"),
+                    "TRANSCODE_DISPATCHER_RUNTIME_DIR": str(root / "run/aetherflow-transcode"),
+                }
+            )
 
             # 1. Unfinished post-swap `.recovery_state.json` MUST block `cleanup` (and `deploy`) until `rollback` runs.
             rec_file = releases / ".recovery_state.json"
