@@ -39,11 +39,14 @@ fn isolated_p6_subprocess(test_fn: &str) -> bool {
     if std::env::var("AF_P6_PROXY_TEST_CHILD").as_deref() == Ok(test_fn) {
         return true;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test_fn, "--nocapture"])
-        .env("AF_P6_PROXY_TEST_CHILD", test_fn)
-        .output()
-        .expect("spawn isolated p6 test subprocess");
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test_fn, "--nocapture"])
+        .env("AF_P6_PROXY_TEST_CHILD", test_fn);
+    let output = crate::test_subprocess::output_command_with_timeout(
+        &mut cmd,
+        test_fn,
+        crate::test_subprocess::DEFAULT_CHILD_TEST_TIMEOUT,
+    );
     if !output.status.success() {
         panic!(
             "isolated p6 subprocess `{test_fn}` failed:\n--- stdout ---\n{}\n--- stderr ---\n{}",

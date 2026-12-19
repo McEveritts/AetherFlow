@@ -112,12 +112,7 @@ fn updates_never_substitute_a_default_for_an_unknown_existing_port() {
 async fn blueprint_http_sync_rejects_removal_without_side_effects_and_reports_callback_failure() {
     const TEST: &str = "routes::http_lifecycle_regressions::blueprint_http_sync_rejects_removal_without_side_effects_and_reports_callback_failure";
     if env::var("AF_HTTP_LIFECYCLE_CHILD").as_deref() != Ok(TEST) {
-        assert!(std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env("AF_HTTP_LIFECYCLE_CHILD", TEST)
-            .status()
-            .unwrap()
-            .success());
+        crate::test_subprocess::run_exact_test(TEST, "AF_HTTP_LIFECYCLE_CHILD", TEST);
         return;
     }
     let root = env::temp_dir().join(format!("af-http-{}", uuid::Uuid::new_v4()));
@@ -231,12 +226,7 @@ async fn blueprint_http_sync_rejects_removal_without_side_effects_and_reports_ca
 async fn blueprint_sync_reports_partial_commit_preserves_custom_tls_and_retries_idempotently() {
     const TEST: &str = "routes::http_lifecycle_regressions::blueprint_sync_reports_partial_commit_preserves_custom_tls_and_retries_idempotently";
     if env::var("AF_HTTP_LIFECYCLE_CHILD").as_deref() != Ok(TEST) {
-        assert!(std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env("AF_HTTP_LIFECYCLE_CHILD", TEST)
-            .status()
-            .unwrap()
-            .success());
+        crate::test_subprocess::run_exact_test(TEST, "AF_HTTP_LIFECYCLE_CHILD", TEST);
         return;
     }
     let root = env::temp_dir().join(format!("af-http-bp-retry-{}", uuid::Uuid::new_v4()));
@@ -409,12 +399,7 @@ async fn marketplace_failed_reinstall_recovery_gate_preserves_failure_and_blocks
 ) {
     const TEST: &str = "routes::http_lifecycle_regressions::marketplace_failed_reinstall_recovery_gate_preserves_failure_and_blocks_incomplete_recovery";
     if env::var("AF_HTTP_LIFECYCLE_CHILD").as_deref() != Ok(TEST) {
-        assert!(std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env("AF_HTTP_LIFECYCLE_CHILD", TEST)
-            .status()
-            .unwrap()
-            .success());
+        crate::test_subprocess::run_exact_test(TEST, "AF_HTTP_LIFECYCLE_CHILD", TEST);
         return;
     }
 
@@ -889,12 +874,7 @@ async fn admin_settings_base_domain_update_handles_partial_failure_same_value_re
 
     const TEST: &str = "routes::http_lifecycle_regressions::admin_settings_base_domain_update_handles_partial_failure_same_value_retry_and_preserves_custom_and_retained_domains";
     if env::var("AF_HTTP_LIFECYCLE_CHILD").as_deref() != Ok(TEST) {
-        assert!(std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env("AF_HTTP_LIFECYCLE_CHILD", TEST)
-            .status()
-            .unwrap()
-            .success());
+        crate::test_subprocess::run_exact_test(TEST, "AF_HTTP_LIFECYCLE_CHILD", TEST);
         return;
     }
 
@@ -1603,6 +1583,7 @@ async fn admin_settings_base_domain_update_handles_partial_failure_same_value_re
     // 6a. Serialize competing fast-path PUT behind an in-flight domain sync.
     let entered_fast = Arc::new(tokio::sync::Notify::new());
     let release_fast = Arc::new(tokio::sync::Notify::new());
+    let release_fast_guard = NotifyOnDrop(release_fast.clone());
     *BASE_DOMAIN_SYNC_STAGE_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some((entered_fast.clone(), release_fast.clone()));
@@ -1611,7 +1592,14 @@ async fn admin_settings_base_domain_update_handles_partial_failure_same_value_re
     let mut sync_task1 = tokio::spawn(async move {
         send_admin_settings_put(&app_sync1, &token_sync1, "serial.example", "sync-prompt-1").await
     });
-    entered_fast.notified().await;
+    wait_for_stage_hook_entry(
+        "6a (fast-path serialization)",
+        &entered_fast,
+        &mut sync_task1,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}"));
 
     let app_fast = app.clone();
     let token_fast = token.clone();
@@ -1633,9 +1621,17 @@ async fn admin_settings_base_domain_update_handles_partial_failure_same_value_re
             .unwrap();
         assert_eq!(prompt, "fast-no-runner");
     }
-    release_fast.notify_one();
-    let (sync1_status, _) = (&mut sync_task1).await.unwrap();
-    let (fast_status, fast_body) = fast_task.await.unwrap();
+    drop(release_fast_guard);
+    let (sync1_status, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut sync_task1)
+            .await
+            .expect("6a: sync_task1 timed out after stage hook release")
+            .unwrap();
+    let (fast_status, fast_body) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), fast_task)
+            .await
+            .expect("6a: fast_task timed out after stage hook release")
+            .unwrap();
     assert_eq!(sync1_status, StatusCode::OK);
     assert_eq!(fast_status, StatusCode::OK);
     assert_eq!(fast_body["data"]["baseDomain"], "serial.example");
@@ -1648,6 +1644,7 @@ async fn admin_settings_base_domain_update_handles_partial_failure_same_value_re
     //     the cleared committed domain as a generated source for a subsequent domain change.
     let entered_blank = Arc::new(tokio::sync::Notify::new());
     let release_blank = Arc::new(tokio::sync::Notify::new());
+    let release_blank_guard = NotifyOnDrop(release_blank.clone());
     *BASE_DOMAIN_SYNC_STAGE_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some((entered_blank.clone(), release_blank.clone()));
@@ -1656,7 +1653,14 @@ async fn admin_settings_base_domain_update_handles_partial_failure_same_value_re
     let mut sync_task2 = tokio::spawn(async move {
         send_admin_settings_put(&app_sync2, &token_sync2, "serial2.example", "sync-prompt-2").await
     });
-    entered_blank.notified().await;
+    wait_for_stage_hook_entry(
+        "6b (blank-domain serialization)",
+        &entered_blank,
+        &mut sync_task2,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{err}"));
 
     let app_blank = app.clone();
     let token_blank = token.clone();
@@ -1669,9 +1673,17 @@ async fn admin_settings_base_domain_update_handles_partial_failure_same_value_re
             .is_err(),
         "blank-domain PUT must wait until the in-flight base-domain sync finishes"
     );
-    release_blank.notify_one();
-    let (sync2_status, _) = (&mut sync_task2).await.unwrap();
-    let (blank_status, blank_body) = blank_task.await.unwrap();
+    drop(release_blank_guard);
+    let (sync2_status, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut sync_task2)
+            .await
+            .expect("6b: sync_task2 timed out after stage hook release")
+            .unwrap();
+    let (blank_status, blank_body) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), blank_task)
+            .await
+            .expect("6b: blank_task timed out after stage hook release")
+            .unwrap();
     assert_eq!(sync2_status, StatusCode::OK);
     assert_eq!(blank_status, StatusCode::OK);
     assert_eq!(blank_body["data"]["baseDomain"], "");
@@ -1746,4 +1758,75 @@ async fn admin_settings_base_domain_update_handles_partial_failure_same_value_re
     }
 
     let _ = std::fs::remove_dir_all(root);
+}
+
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// Waits for a spawned sync task to enter `BASE_DOMAIN_SYNC_STAGE_HOOK`, failing immediately
+/// with the task's outcome if it exits or panics before reaching the hook (for example when its
+/// temp root is removed or preflight fails) rather than hanging forever on `Notify::notified()`.
+async fn wait_for_stage_hook_entry<T: std::fmt::Debug>(
+    stage: &str,
+    entered: &tokio::sync::Notify,
+    sync_task: &mut tokio::task::JoinHandle<T>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    tokio::select! {
+        _ = entered.notified() => Ok(()),
+        result = &mut *sync_task => Err(format!(
+            "{stage}: sync task exited before reaching BASE_DOMAIN_SYNC_STAGE_HOOK: {result:?}"
+        )),
+        _ = tokio::time::sleep(timeout) => Err(format!(
+            "{stage}: timed out after {}ms waiting for sync task to reach BASE_DOMAIN_SYNC_STAGE_HOOK",
+            timeout.as_millis()
+        )),
+    }
+}
+
+#[tokio::test]
+async fn stage_hook_wait_fails_fast_when_sync_task_exits_before_notifying() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let mut early_err_task = tokio::spawn(async {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "code": "BLUEPRINT_SYNC_FAILED", "failed_phase": "preflight" }),
+        )
+    });
+    let err = wait_for_stage_hook_entry(
+        "early-exit",
+        &entered,
+        &mut early_err_task,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect_err("early exit without reaching stage hook must fail fast");
+    assert!(
+        err.contains("exited before reaching BASE_DOMAIN_SYNC_STAGE_HOOK")
+            && err.contains("BLUEPRINT_SYNC_FAILED"),
+        "unexpected error detail: {err}"
+    );
+
+    let entered_timeout = Arc::new(tokio::sync::Notify::new());
+    let mut never_notifies = tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+    let timeout_err = wait_for_stage_hook_entry(
+        "timeout-case",
+        &entered_timeout,
+        &mut never_notifies,
+        std::time::Duration::from_millis(50),
+    )
+    .await
+    .expect_err("stalled sync task must time out instead of hanging");
+    never_notifies.abort();
+    assert!(
+        timeout_err.contains("timed out"),
+        "unexpected timeout error detail: {timeout_err}"
+    );
 }

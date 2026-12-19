@@ -20,15 +20,7 @@ pub(crate) fn run_plugin_test_in_subprocess() -> bool {
     }
     let thread = std::thread::current();
     let test_name = thread.name().expect("named Rust test thread");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test_name, "--nocapture"])
-        .env("AETHERFLOW_PLUGIN_TEST_ISOLATED", "1")
-        .status()
-        .expect("start isolated plugin fixture");
-    assert!(
-        status.success(),
-        "isolated plugin fixture failed: {test_name}"
-    );
+    crate::test_subprocess::run_exact_test(test_name, "AETHERFLOW_PLUGIN_TEST_ISOLATED", "1");
     true
 }
 

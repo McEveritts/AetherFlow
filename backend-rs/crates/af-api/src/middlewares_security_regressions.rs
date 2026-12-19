@@ -65,12 +65,7 @@ fn isolated(name: &str) -> bool {
     if env::var("AF_ROUTING_SECURITY_CHILD").as_deref() == Ok(name) {
         return true;
     }
-    assert!(std::process::Command::new(env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("AF_ROUTING_SECURITY_CHILD", name)
-        .status()
-        .unwrap()
-        .success());
+    crate::test_subprocess::run_exact_test(name, "AF_ROUTING_SECURITY_CHILD", name);
     false
 }
 

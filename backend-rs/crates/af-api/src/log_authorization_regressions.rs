@@ -8,12 +8,7 @@ fn isolated(name: &str) -> bool {
     if std::env::var("AF_LOG_AUTH_CHILD").as_deref() == Ok(name) {
         return true;
     }
-    assert!(std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("AF_LOG_AUTH_CHILD", name)
-        .status()
-        .unwrap()
-        .success());
+    crate::test_subprocess::run_exact_test(name, "AF_LOG_AUTH_CHILD", name);
     false
 }
 

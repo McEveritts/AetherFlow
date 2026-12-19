@@ -148,12 +148,7 @@ async fn mediaflow_scan_approve_rescan_decline_and_legacy_upgrade_end_to_end() {
     let name =
         "intelligence::audit_tests::mediaflow_scan_approve_rescan_decline_and_legacy_upgrade_end_to_end";
     if env::var("AF_MEDIAFLOW_API_E2E_CHILD").as_deref() != Ok(name) {
-        assert!(std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("AF_MEDIAFLOW_API_E2E_CHILD", name)
-            .status()
-            .unwrap()
-            .success());
+        crate::test_subprocess::run_exact_test(name, "AF_MEDIAFLOW_API_E2E_CHILD", name);
         return;
     }
     use http_body_util::BodyExt;
