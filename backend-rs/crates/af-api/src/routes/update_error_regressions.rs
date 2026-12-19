@@ -8,12 +8,7 @@ use tower::ServiceExt;
 async fn raw_and_historical_update_diagnostics_never_reach_status_consumers() {
     let name = "routes::update_error_regressions::raw_and_historical_update_diagnostics_never_reach_status_consumers";
     if env::var("AF_UPDATE_ERROR_CHILD").as_deref() != Ok(name) {
-        assert!(std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("AF_UPDATE_ERROR_CHILD", name)
-            .status()
-            .unwrap()
-            .success());
+        crate::test_subprocess::run_exact_test(name, "AF_UPDATE_ERROR_CHILD", name);
         return;
     }
     let root = env::temp_dir().join(format!("ue-{}", &uuid::Uuid::new_v4().to_string()[..8]));
@@ -167,12 +162,7 @@ async fn admin_check_update_handlers_requery_upstream_past_the_admin_window() {
 
     let name = "routes::update_error_regressions::admin_check_update_handlers_requery_upstream_past_the_admin_window";
     if env::var("AF_UPDATE_ERROR_CHILD").as_deref() != Ok(name) {
-        assert!(std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env("AF_UPDATE_ERROR_CHILD", name)
-            .status()
-            .unwrap()
-            .success());
+        crate::test_subprocess::run_exact_test(name, "AF_UPDATE_ERROR_CHILD", name);
         return;
     }
 

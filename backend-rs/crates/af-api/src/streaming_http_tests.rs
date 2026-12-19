@@ -188,10 +188,11 @@ async fn disposable_streaming_browser_acceptance_server() {
 #[tokio::test]
 async fn mounted_streaming_routes_enforce_scope_approval_backup_and_restore_isolation() {
     if std::env::var("AF_STREAMING_HTTP_CHILD").as_deref() != Ok("1") {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "streaming_http_tests::mounted_streaming_routes_enforce_scope_approval_backup_and_restore_isolation", "--nocapture"])
-            .env("AF_STREAMING_HTTP_CHILD", "1").status().unwrap();
-        assert!(status.success(), "isolated mounted HTTP acceptance failed");
+        crate::test_subprocess::run_exact_test(
+            "streaming_http_tests::mounted_streaming_routes_enforce_scope_approval_backup_and_restore_isolation",
+            "AF_STREAMING_HTTP_CHILD",
+            "1",
+        );
         return;
     }
     let fixture = StreamingHttpFixture::new();

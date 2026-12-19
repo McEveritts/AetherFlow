@@ -881,16 +881,11 @@ async fn test_subdomain_proxy_sends_single_host_header_and_preserves_http_and_ws
 fn external_subdomain_fails_closed_without_explicit_enabled_ingress() {
     const CHILD_ENV: &str = "AF_EXTERNAL_FAIL_CLOSED_TEST_CHILD";
     if env::var(CHILD_ENV).as_deref() != Ok("1") {
-        let status = std::process::Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "middlewares::tests::external_subdomain_fails_closed_without_explicit_enabled_ingress",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        crate::test_subprocess::run_exact_test(
+            "middlewares::tests::external_subdomain_fails_closed_without_explicit_enabled_ingress",
+            CHILD_ENV,
+            "1",
+        );
         return;
     }
 

@@ -102,12 +102,7 @@ async fn csrf_middleware_refuses_csrf_disabled_in_production_and_release() {
     if env::var(CHILD_ENV).as_deref() != Ok("1") {
         let thread = std::thread::current();
         let test_name = thread.name().expect("named Rust test thread");
-        let status = std::process::Command::new(env::current_exe().unwrap())
-            .args(["--exact", test_name, "--nocapture"])
-            .env(CHILD_ENV, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        crate::test_subprocess::run_exact_test(test_name, CHILD_ENV, "1");
         return;
     }
 

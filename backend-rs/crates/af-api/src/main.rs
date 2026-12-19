@@ -30,6 +30,8 @@ pub mod streaming_import;
 pub mod streaming_metadata;
 pub mod streaming_patterns;
 pub mod streaming_portability;
+#[cfg(test)]
+pub(crate) mod test_subprocess;
 pub mod ws;
 
 use axum::extract::Request;
@@ -467,16 +469,11 @@ mod main_isolation_tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         const ENV: &str = "AETHERFLOW_API_DRAIN_TEST";
         if env::var_os(ENV).is_none() {
-            let status = std::process::Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "main_isolation_tests::api_sigterm_drains_inflight_response",
-                    "--nocapture",
-                ])
-                .env(ENV, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
+            crate::test_subprocess::run_exact_test(
+                "main_isolation_tests::api_sigterm_drains_inflight_response",
+                ENV,
+                "1",
+            );
             return;
         }
         let shutdown = af_runner::shutdown_signal().unwrap();
@@ -580,7 +577,8 @@ mod main_isolation_tests {
             return;
         }
 
-        let json_out = std::process::Command::new(env::current_exe().unwrap())
+        let mut json_cmd = std::process::Command::new(env::current_exe().unwrap());
+        json_cmd
             .args([
                 "--exact",
                 "main_isolation_tests::init_tracing_emits_json_and_text_request_id_logs_by_af_log_format",
@@ -588,9 +586,12 @@ mod main_isolation_tests {
             ])
             .env(MODE_ENV, "json")
             .env("AF_LOG_FORMAT", "json")
-            .env_remove("RUST_LOG")
-            .output()
-            .unwrap();
+            .env_remove("RUST_LOG");
+        let json_out = crate::test_subprocess::output_command_with_timeout(
+            &mut json_cmd,
+            "init_tracing_emits_json_and_text_request_id_logs_by_af_log_format[json]",
+            crate::test_subprocess::DEFAULT_CHILD_TEST_TIMEOUT,
+        );
         assert!(
             json_out.status.success(),
             "json subprocess failed: {}",
@@ -617,7 +618,8 @@ mod main_isolation_tests {
             "expected JSON log event with request_id in stdout: {json_stdout}"
         );
 
-        let text_out = std::process::Command::new(env::current_exe().unwrap())
+        let mut text_cmd = std::process::Command::new(env::current_exe().unwrap());
+        text_cmd
             .args([
                 "--exact",
                 "main_isolation_tests::init_tracing_emits_json_and_text_request_id_logs_by_af_log_format",
@@ -625,9 +627,12 @@ mod main_isolation_tests {
             ])
             .env(MODE_ENV, "text")
             .env_remove("AF_LOG_FORMAT")
-            .env_remove("RUST_LOG")
-            .output()
-            .unwrap();
+            .env_remove("RUST_LOG");
+        let text_out = crate::test_subprocess::output_command_with_timeout(
+            &mut text_cmd,
+            "init_tracing_emits_json_and_text_request_id_logs_by_af_log_format[text]",
+            crate::test_subprocess::DEFAULT_CHILD_TEST_TIMEOUT,
+        );
         assert!(
             text_out.status.success(),
             "text subprocess failed: {}",

@@ -115,7 +115,9 @@ struct TransportServer {
 impl TransportServer {
     async fn start(directory: &Path) -> Self {
         use tokio::io::AsyncBufReadExt;
-        let mut child = tokio::process::Command::new(env::current_exe().unwrap())
+        let mut cmd = tokio::process::Command::new(env::current_exe().unwrap());
+        crate::test_subprocess::configure_tokio_command(&mut cmd);
+        let mut child = cmd
             .args([
                 "--ignored",
                 "--exact",

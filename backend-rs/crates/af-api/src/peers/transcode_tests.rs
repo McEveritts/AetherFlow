@@ -1048,43 +1048,24 @@ async fn wait_for_job_count(db: &Arc<StdMutex<Connection>>, expected: usize) -> 
     jobs
 }
 
-/// Global async mutex serializing tests that temporarily mutate process-wide `cwd` and
-/// `TMPDIR` via [`ScopedShimProcessEnv`] so parallel `#[tokio::test]` tasks cannot race.
-static SHIM_PROCESS_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// RAII guard for in-process `run_shim_protocol` tests: temporarily points process `cwd` and
-/// `TMPDIR` at a neutral `/tmp` fixture directory so tests do not fail when the cargo test
-/// runner itself is launched from a checkout under `/home` (or with `TMPDIR` under `/home`).
-struct ScopedShimProcessEnv {
-    prev_cwd: PathBuf,
-    prev_tmpdir: Option<std::ffi::OsString>,
-    // Held across `Drop::drop` (Rust runs `Drop::drop` before dropping struct fields),
-    // ensuring `cwd` and `TMPDIR` are restored before another test can acquire the lock.
-    _guard: tokio::sync::MutexGuard<'static, ()>,
-}
-
-impl ScopedShimProcessEnv {
-    async fn enter(dir: &Path) -> Self {
-        let guard = SHIM_PROCESS_ENV_LOCK.lock().await;
-        let prev_cwd = std::env::current_dir().expect("read current_dir");
-        let prev_tmpdir = std::env::var_os("TMPDIR");
-        std::env::set_current_dir(dir).expect("set neutral test cwd");
-        std::env::set_var("TMPDIR", dir);
-        Self {
-            prev_cwd,
-            prev_tmpdir,
-            _guard: guard,
-        }
-    }
-}
-
-impl Drop for ScopedShimProcessEnv {
-    fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.prev_cwd);
-        match &self.prev_tmpdir {
-            Some(val) => std::env::set_var("TMPDIR", val),
-            None => std::env::remove_var("TMPDIR"),
-        }
+/// Builds a [`ShimConfig`] for in-process `run_shim_protocol` tests with explicit neutral `cwd`
+/// and `TMPDIR` overrides so tests never mutate process-wide `cwd` or `TMPDIR` (which would race
+/// with concurrent libtest threads and leak deleted temp dirs into child test processes).
+fn fixture_shim_config(
+    real_ffmpeg: PathBuf,
+    dispatcher_socket: PathBuf,
+    neutral_dir: &Path,
+) -> ShimConfig {
+    ShimConfig {
+        real_ffmpeg,
+        dispatcher_socket,
+        handshake_timeout: Duration::from_secs(2),
+        frame_write_timeout: Duration::from_secs(5),
+        cwd_override: Some(neutral_dir.to_path_buf()),
+        env_subset_override: Some(vec![(
+            "TMPDIR".to_string(),
+            neutral_dir.to_string_lossy().into_owned(),
+        )]),
     }
 }
 
@@ -1126,7 +1107,6 @@ async fn end_to_end_local_fixture_relay_stdout_stderr_stdin_and_exit_code() {
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_800_910_000);
     let tmp = ShortTempDir::new("e2e");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_a = FakePeerRunner::new(fixture_wg_pubkey(211), ip_a, 51821);
@@ -1207,12 +1187,7 @@ async fn end_to_end_local_fixture_relay_stdout_stderr_stdin_and_exit_code() {
         & 0o777;
     assert_eq!(sock_mode, 0o660);
 
-    let shim_cfg = ShimConfig {
-        real_ffmpeg: fake_ffmpeg,
-        dispatcher_socket: disp_sock,
-        handshake_timeout: Duration::from_secs(2),
-        frame_write_timeout: Duration::from_secs(5),
-    };
+    let shim_cfg = fixture_shim_config(fake_ffmpeg, disp_sock, &tmp.path);
 
     // Successful remote encode with stdin -> stdout echo & stderr capture
     {
@@ -1481,7 +1456,6 @@ async fn pre_start_unreachable_worker_falls_back_locally_or_fails_over() {
     let (ip_a, ip_dead, ip_live) = (ips[0], ips[1], ips[2]);
     let clock = TestClock::new(1_800_950_000);
     let tmp = ShortTempDir::new("failover");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     // Allocate an immediately-closed port on ip_dead so connect() returns ECONNREFUSED instantly.
@@ -1646,12 +1620,7 @@ async fn pre_start_unreachable_worker_falls_back_locally_or_fails_over() {
         .set_dispatcher_socket_override(disp_sock.clone());
     ensure_dispatcher_started(&rt_a).await.unwrap();
 
-    let shim_cfg = ShimConfig {
-        real_ffmpeg: fake_ffmpeg,
-        dispatcher_socket: disp_sock,
-        handshake_timeout: Duration::from_secs(2),
-        frame_write_timeout: Duration::from_secs(5),
-    };
+    let shim_cfg = fixture_shim_config(fake_ffmpeg, disp_sock, &tmp.path);
 
     // Part 1: Only dead worker enabled -> pre-start unreachable -> safe RunLocal + 60s unhealthy
     {
@@ -3149,7 +3118,6 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_801_050_000);
     let tmp = ShortTempDir::new("pol");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_a = FakePeerRunner::new(fixture_wg_pubkey(214), ip_a, 51821);
@@ -3255,12 +3223,7 @@ async fn local_first_and_balanced_dispatch_policies_overflow_and_load_balance() 
         .set_dispatcher_socket_override(disp_sock.clone());
     ensure_dispatcher_started(&rt_a).await.unwrap();
 
-    let shim_cfg = ShimConfig {
-        real_ffmpeg: fake_ffmpeg,
-        dispatcher_socket: disp_sock,
-        handshake_timeout: Duration::from_secs(2),
-        frame_write_timeout: Duration::from_secs(5),
-    };
+    let shim_cfg = fixture_shim_config(fake_ffmpeg, disp_sock, &tmp.path);
 
     // 1. Configure `local_first` with `local_max_jobs = 2` via Admin PUT.
     let (st, body) = call_admin(
@@ -3997,7 +3960,6 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
     let (ip_ctrl, ip_compute_only, ip_vk_video) = (ips[0], ips[1], ips[2]);
     let clock = TestClock::new(1_801_090_000);
     let tmp = ShortTempDir::new("vkv");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_ctrl = FakePeerRunner::new(fixture_wg_pubkey(233), ip_ctrl, 51821);
@@ -4185,12 +4147,7 @@ async fn vulkan_video_decode_and_encode_require_vulkan_video_and_matching_codecs
         .set_dispatcher_socket_override(disp_sock.clone());
     ensure_dispatcher_started(&rt_ctrl).await.unwrap();
 
-    let shim_cfg = ShimConfig {
-        real_ffmpeg: fake_ffmpeg,
-        dispatcher_socket: disp_sock,
-        handshake_timeout: Duration::from_secs(2),
-        frame_write_timeout: Duration::from_secs(5),
-    };
+    let shim_cfg = fixture_shim_config(fake_ffmpeg, disp_sock, &tmp.path);
 
     let vk_decode_args: Vec<String> = vec![
         "-init_hw_device".into(),
@@ -5092,7 +5049,6 @@ async fn so_peercred_attribution_force_local_and_source_app_persistence() {
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_800_985_000);
     let tmp = ShortTempDir::new("cred");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let tc_runner_a = FakePeerTranscodeRunner::new_arc();
@@ -5179,12 +5135,7 @@ async fn so_peercred_attribution_force_local_and_source_app_persistence() {
         .set_dispatcher_socket_override(disp_sock.clone());
     ensure_dispatcher_started(&rt_a).await.unwrap();
 
-    let shim_cfg = ShimConfig {
-        real_ffmpeg: fake_ffmpeg,
-        dispatcher_socket: disp_sock,
-        handshake_timeout: Duration::from_secs(2),
-        frame_write_timeout: Duration::from_secs(5),
-    };
+    let shim_cfg = fixture_shim_config(fake_ffmpeg, disp_sock, &tmp.path);
 
     // 1. Jellyfin peer UID (110) -> remote dispatch + `source_app = "jellyfin"`.
     rt_a.transcode_state.set_peer_uid_override(Some(110));
@@ -7420,7 +7371,6 @@ async fn worker_socket_missing_returns_503_no_101_and_dispatcher_falls_back_loca
     let (ip_a, ip_b) = (ips[0], ips[1]);
     let clock = TestClock::new(1_801_200_000);
     let tmp = ShortTempDir::new("miss503");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_a = FakePeerRunner::new(fixture_wg_pubkey(171), ip_a, 51821);
@@ -7565,12 +7515,7 @@ async fn worker_socket_missing_returns_503_no_101_and_dispatcher_falls_back_loca
         .set_dispatcher_socket_override(disp_sock.clone());
     ensure_dispatcher_started(&rt_a).await.unwrap();
 
-    let shim_cfg = ShimConfig {
-        real_ffmpeg: fake_ffmpeg.clone(),
-        dispatcher_socket: disp_sock,
-        handshake_timeout: Duration::from_secs(2),
-        frame_write_timeout: Duration::from_secs(5),
-    };
+    let shim_cfg = fixture_shim_config(fake_ffmpeg.clone(), disp_sock, &tmp.path);
     {
         let stdin_fd = make_stdin_pipe(b"");
         let mut out = Vec::new();
@@ -7704,7 +7649,6 @@ async fn worker_unavailable_before_spawn_triggers_run_local_and_failover() {
     let (ip_a, ip_unavail, ip_live) = (ips[0], ips[1], ips[2]);
     let clock = TestClock::new(1_801_210_000);
     let tmp = ShortTempDir::new("wunavail");
-    let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
     let fake_ffmpeg = write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
     let runner_a = FakePeerRunner::new(fixture_wg_pubkey(173), ip_a, 51821);
@@ -7850,12 +7794,7 @@ async fn worker_unavailable_before_spawn_triggers_run_local_and_failover() {
         .set_dispatcher_socket_override(disp_sock.clone());
     ensure_dispatcher_started(&rt_a).await.unwrap();
 
-    let shim_cfg = ShimConfig {
-        real_ffmpeg: fake_ffmpeg,
-        dispatcher_socket: disp_sock,
-        handshake_timeout: Duration::from_secs(2),
-        frame_write_timeout: Duration::from_secs(5),
-    };
+    let shim_cfg = fixture_shim_config(fake_ffmpeg, disp_sock, &tmp.path);
 
     // Part 1: Only WorkerUnavailable peer enabled -> safe RunLocal fallback.
     {
@@ -7957,7 +7896,6 @@ async fn ambiguous_post_start_failure_never_emits_run_local() {
         let (ip_a, ip_b) = (ips[0], ips[1]);
         let clock = TestClock::new(1_801_220_000 + (idx as i64) * 1000);
         let tmp = ShortTempDir::new(&format!("ambig{idx}"));
-        let _shim_env = ScopedShimProcessEnv::enter(&tmp.path).await;
         let fake_ffmpeg =
             write_fake_ffmpeg_script(&tmp.path, "ffmpeg", standard_fake_ffmpeg_body());
 
@@ -8059,12 +7997,7 @@ async fn ambiguous_post_start_failure_never_emits_run_local() {
             .set_dispatcher_socket_override(disp_sock.clone());
         ensure_dispatcher_started(&rt_a).await.unwrap();
 
-        let shim_cfg = ShimConfig {
-            real_ffmpeg: fake_ffmpeg,
-            dispatcher_socket: disp_sock,
-            handshake_timeout: Duration::from_secs(2),
-            frame_write_timeout: Duration::from_secs(5),
-        };
+        let shim_cfg = fixture_shim_config(fake_ffmpeg, disp_sock, &tmp.path);
         let stdin_fd = make_stdin_pipe(b"");
         let mut out = Vec::new();
         let mut err = Vec::new();

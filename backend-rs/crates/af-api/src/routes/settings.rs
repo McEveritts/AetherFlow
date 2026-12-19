@@ -1412,7 +1412,8 @@ pub(super) async fn synchronize_base_domain_update(
             .take();
         if let Some((entered, release)) = stage_hook {
             entered.notify_one();
-            release.notified().await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(30), release.notified()).await;
         }
     }
 

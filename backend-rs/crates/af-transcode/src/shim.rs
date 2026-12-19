@@ -31,6 +31,13 @@ pub struct ShimConfig {
     pub dispatcher_socket: PathBuf,
     pub handshake_timeout: Duration,
     pub frame_write_timeout: Duration,
+    /// Optional explicit working directory sent in `Frame::Start` instead of reading
+    /// `std::env::current_dir()`. Allows in-process tests to avoid mutating process-wide `cwd`.
+    pub cwd_override: Option<PathBuf>,
+    /// Optional explicit environment subset sent in `Frame::Start` instead of reading the
+    /// process environment via `collect_allowed_env_subset()`. Allows in-process tests to avoid
+    /// mutating process-wide `TMPDIR` or other environment variables.
+    pub env_subset_override: Option<Vec<(String, String)>>,
 }
 
 impl ShimConfig {
@@ -40,6 +47,8 @@ impl ShimConfig {
             dispatcher_socket: configured_dispatcher_socket_path(),
             handshake_timeout: configured_handshake_timeout(),
             frame_write_timeout: DEFAULT_FRAME_WRITE_TIMEOUT,
+            cwd_override: None,
+            env_subset_override: None,
         }
     }
 }
@@ -334,7 +343,11 @@ pub async fn run_shim_protocol<WOut: Write, WErr: Write>(
         };
     }
 
-    let cwd = match env::current_dir() {
+    let raw_cwd = match &config.cwd_override {
+        Some(dir) => Ok(dir.clone()),
+        None => env::current_dir(),
+    };
+    let cwd = match raw_cwd {
         Ok(dir) => match dir.into_os_string().into_string() {
             Ok(s) => s,
             Err(_) => {
@@ -354,10 +367,15 @@ pub async fn run_shim_protocol<WOut: Write, WErr: Write>(
         }
     };
 
+    let env_subset = match &config.env_subset_override {
+        Some(entries) => entries.clone(),
+        None => collect_allowed_env_subset(),
+    };
+
     let start_frame = Frame::Start(StartRequest {
         args: args.to_vec(),
         cwd,
-        env_subset: collect_allowed_env_subset(),
+        env_subset,
     });
 
     let framed_start = match encode_framed(&start_frame) {
@@ -872,5 +890,85 @@ mod tests {
             ),
             non_utf8
         );
+    }
+
+    #[tokio::test]
+    async fn run_shim_protocol_honors_cwd_and_env_subset_overrides_without_mutating_process_env() {
+        let cwd_before = env::current_dir().expect("read initial cwd");
+        let tmpdir_before = env::var_os("TMPDIR");
+        let sock_dir = PathBuf::from(format!(
+            "/tmp/af-shim-ovr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&sock_dir).expect("create sock dir");
+        let sock_path = sock_dir.join("d.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind test unix socket");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept shim");
+            let frame = read_frame(&mut stream)
+                .await
+                .expect("read Start frame")
+                .expect("expected Start frame");
+            write_frame(&mut stream, &Frame::RunLocal)
+                .await
+                .expect("send RunLocal");
+            frame
+        });
+
+        let config = ShimConfig {
+            real_ffmpeg: PathBuf::from("/usr/bin/ffmpeg"),
+            dispatcher_socket: sock_path,
+            handshake_timeout: Duration::from_secs(2),
+            frame_write_timeout: Duration::from_secs(2),
+            cwd_override: Some(PathBuf::from("/var/cache/jellyfin/transcodes")),
+            env_subset_override: Some(vec![(
+                "TMPDIR".to_string(),
+                "/var/cache/jellyfin/af-tmp".to_string(),
+            )]),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let decision = run_shim_protocol(
+            &[
+                "-i".to_string(),
+                "/srv/media/movie.mkv".to_string(),
+                "out.m3u8".to_string(),
+            ],
+            &config,
+            -1,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(
+            decision,
+            ShimDecision::ExecLocal {
+                reason: LocalFallbackReason::DispatcherRunLocal,
+            }
+        );
+
+        let received = server.await.expect("server task");
+        match received {
+            Frame::Start(start) => {
+                assert_eq!(start.cwd, "/var/cache/jellyfin/transcodes");
+                assert_eq!(
+                    start.env_subset,
+                    vec![(
+                        "TMPDIR".to_string(),
+                        "/var/cache/jellyfin/af-tmp".to_string(),
+                    )]
+                );
+            }
+            other => panic!("expected Frame::Start, got {other:?}"),
+        }
+
+        assert_eq!(env::current_dir().expect("read final cwd"), cwd_before);
+        assert_eq!(env::var_os("TMPDIR"), tmpdir_before);
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }
