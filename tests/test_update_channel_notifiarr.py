@@ -15,7 +15,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.installer_test_helpers import ROOT, read_common_sh_source, replace_paths_once
+from tests.installer_test_helpers import (
+    ROOT,
+    find_unrebased_host_paths,
+    read_common_sh_source,
+    rebase_host_paths,
+)
 
 
 @unittest.skipUnless(
@@ -107,8 +112,11 @@ class NotifiarrUpdateChannelTests(unittest.TestCase):
             "bin",
             "http",
             "install",
+            "etc/Swizzin",
             "etc/notifiarr",
             "etc/systemd/system",
+            "var/backups/aetherflow-recovery",
+            "var/backups/tx-root",
             "var/lib/notifiarr",
             "var/log/notifiarr",
             "var/log/aetherflow",
@@ -123,6 +131,10 @@ class NotifiarrUpdateChannelTests(unittest.TestCase):
             "tmp/scratch",
         ):
             (root / rel).mkdir(parents=True, exist_ok=True)
+        (root / "var").chmod(0o755)
+        (root / "var/backups").chmod(0o755)
+        (root / "var/backups/aetherflow-recovery").chmod(0o700)
+        (root / "var/backups/tx-root").chmod(0o700)
         (root / "tmp/tx-root").chmod(0o700)
 
         # Build two real .deb packages (older + newer)
@@ -307,36 +319,21 @@ sys.exit(0)
             write_shim(noop, "#!/bin/bash\nexit 0\n")
 
         def rebase(text):
-            replacements = {
-                "/etc/notifiarr": f"{root}/etc/notifiarr",
-                "/var/lib/notifiarr": f"{root}/var/lib/notifiarr",
-                "/var/log/notifiarr": f"{root}/var/log/notifiarr",
-                "/var/log/aetherflow": f"{root}/var/log/aetherflow",
-                "/var/lib/aetherflow": f"{root}/var/lib/aetherflow",
-                "/var/lib/sonarr": f"{root}/var/lib/sonarr",
-                "/var/lib/radarr": f"{root}/var/lib/radarr",
-                "/var/lib/lidarr": f"{root}/var/lib/lidarr",
-                "/var/lib/readarr": f"{root}/var/lib/readarr",
-                "/var/lib/prowlarr": f"{root}/var/lib/prowlarr",
-                "/usr/local/bin/notifiarr": f"{root}/usr/local/bin/notifiarr",
-                "/etc/systemd/system/notifiarr.service": f"{root}/etc/systemd/system/notifiarr.service",
-                "/etc/systemd/system": f"{root}/etc/systemd/system",
-                "/install": f"{root}/install",
-            }
-            return replace_paths_once(text, replacements)
+            return rebase_host_paths(text, root)
 
         common_sh = root / "packages/common.sh"
         common_sh.parent.mkdir(parents=True, exist_ok=True)
         common_src = rebase(read_common_sh_source())
         common_src = common_src.replace(
-            'export PATH="/usr/local/nodejs/bin:',
-            f'export PATH="{bin_dir}:/usr/local/nodejs/bin:',
+            f'export PATH="{root}/usr/local/nodejs/bin:',
+            f'export PATH="{bin_dir}:{root}/usr/local/nodejs/bin:',
             1,
         )
         common_sh.write_text(common_src, encoding="utf-8")
 
         raw = (ROOT / "packages/package/install/installpackage-notifiarr").read_text(encoding="utf-8")
         rebased = rebase(raw)
+        self.assertEqual(find_unrebased_host_paths(rebased, root), [])
         script_path = root / "packages/package/install/installpackage-notifiarr"
         script_path.parent.mkdir(parents=True, exist_ok=True)
         # Provide a lightweight sync_servarr_toml_config fallback if python3-tomlkit is absent on test host.
@@ -368,17 +365,29 @@ fi
 
     def _run(self, root: Path, script_path: Path, extra_env=None):
         env = {
-            **os.environ,
-            "PATH": f"{root / 'bin'}:/usr/bin:/bin",
-            "AF_TRANSACTION_ROOT": str(root / "tmp/tx-root"),
-            "AF_JOB_SCRATCH_ROOT": str(root / "tmp/scratch"),
-            "AF_TRUSTED_KEY_SHA256": self.pubkey_sha256,
-            "MASTER_USER": "admin",
-            "MASTER_PASS": "test-pass-1234",
-            "DEBIAN_FRONTEND": "noninteractive",
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("AF_", "AETHERFLOW_"))
+            and k not in ("LOCK_DIR", "LOGFILE", "TEST_ROOT")
         }
-        for key in ("AF_TARGET_VERSION", "AF_ALLOW_DOWNGRADE", "AF_UPDATE_CHANNEL", "AF_CHANNEL_SWITCH", "AF_VERSION_SCHEME"):
-            env.pop(key, None)
+        env.update(
+            {
+                "PATH": f"{root / 'bin'}:/usr/bin:/bin",
+                "AF_TRANSACTION_ROOT": str(root / "var/backups/tx-root"),
+                "AF_RECOVERY_ROOT": str(root / "var/backups/aetherflow-recovery"),
+                "AF_JOB_SCRATCH_ROOT": str(root / "tmp/scratch"),
+                "AF_TRUSTED_KEY_SHA256": self.pubkey_sha256,
+                "AF_FIXTURE_ROOT": str(root),
+                "AF_TEST_DISABLE_DETACHED_HELPERS": "1",
+                "AETHERFLOW_FS_ROOT": str(root),
+                "AETHERFLOW_SKIP_ENV_FILES": "1",
+                "TEST_ROOT": str(root),
+                "LOCK_DIR": str(root / "install"),
+                "MASTER_USER": "admin",
+                "MASTER_PASS": "test-pass-1234",
+                "DEBIAN_FRONTEND": "noninteractive",
+            }
+        )
         if extra_env:
             env.update(extra_env)
         return subprocess.run(

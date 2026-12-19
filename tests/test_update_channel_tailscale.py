@@ -66,18 +66,7 @@ sys.exit(0)
     def _run_tailscale_install(self, env, extra_env=None):
         raw = (ROOT / "packages/package/install/installpackage-tailscale").read_text(encoding="utf-8")
         rebased = env.rebase(raw)
-        for prefix in (
-            "/etc/os-release",
-            "/etc/sysctl.d",
-            "/etc/tailscale",
-            "/etc/default/tailscaled",
-            "/var/lib/tailscale",
-            "/usr/bin/tailscale",
-            "/usr/sbin/tailscaled",
-            "/usr/share/tailscale",
-            "/opt/AdGuardHome",
-        ):
-            rebased = rebased.replace(prefix, f"{env.root}{prefix}")
+        self.assertEqual(env.find_unrebased_paths(rebased), [])
         script_path = env.root / "packages/package/install/installpackage-tailscale"
         script_path.parent.mkdir(parents=True, exist_ok=True)
         inject = "require_root() { :; }\nwait_for_service_ready() { :; }\n"

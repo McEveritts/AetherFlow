@@ -106,7 +106,7 @@ class MarketplaceTeardownTests(unittest.TestCase):
     def rebase(self, source):
         import re
         rebased = replace_paths_once(source, [(prefix, str(self.root) + prefix) for prefix in
-                                              ('/etc/', '/var/', '/opt/', '/home/', '/install/', '/usr/local/', '/usr/bin/', '/run/', '/srv/', '/sys/')])
+                                              ('/etc/', '/var/', '/opt/', '/home/', '/install/', '/usr/local/', '/usr/bin/', '/usr/sbin/', '/usr/share/', '/usr/lib/', '/usr/libexec/', '/run/', '/srv/', '/mnt/', '/sys/')])
         return re.sub(r'(?<![A-Za-z0-9_./-])/data(?=[/"\'\s]|$)', str(self.root) + '/data', rebased)
 
     def run_remove(self, package='syncthing', **environment):

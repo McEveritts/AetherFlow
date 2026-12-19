@@ -8,7 +8,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.installer_test_helpers import ROOT, read_common_sh_source, replace_paths_once
+from tests.installer_test_helpers import (
+    ROOT,
+    find_unrebased_host_paths,
+    read_common_sh_source,
+    rebase_host_paths,
+)
 
 
 APT_AUTOMATION_PATH = ROOT / "config/package_automation.json"
@@ -33,36 +38,57 @@ class SyntheticAptEnvironment:
 
         for rel in (
             "install",
+            "etc/Swizzin",
+            "etc/apt/preferences.d",
             "etc/apt/sources.list.d",
             "etc/apt/keyrings",
             "etc/default",
             "etc/deluge",
+            "etc/grafana",
             "etc/jellyfin",
             "etc/netdata",
             "etc/novnc",
+            "etc/sysctl.d",
             "etc/systemd/system",
+            "etc/tailscale",
             "etc/transmission-daemon",
             "etc/wireguard",
+            "home",
+            "mnt",
             "opt/emby-server",
+            "root",
+            "run",
+            "srv",
+            "var/backups/aetherflow-recovery",
+            "var/backups/tx-root",
+            "var/cache",
             "var/lib/aetherflow/apt-reinstall-required",
             "var/lib/deluge",
             "var/lib/grafana",
             "var/lib/jellyfin",
             "var/lib/kasmvnc",
+            "var/lib/netdata",
             "var/lib/quassel",
+            "var/lib/tailscale",
             "var/lib/transmission",
             "var/lib/transmission-daemon",
             "var/log/aetherflow",
             "var/log/deluge",
             "var/log/quassel",
+            "var/tmp",
             "usr/bin",
             "usr/sbin",
+            "usr/libexec",
+            "usr/local/bin",
+            "usr/local/sbin",
+            "usr/local/nodejs/bin",
             "usr/lib/jellyfin",
             "usr/lib/python3/dist-packages/deluge",
             "usr/lib/quassel",
             "usr/lib/transmission",
             "usr/share/deluge",
             "usr/share/jellyfin",
+            "usr/share/keyrings",
             "usr/share/quassel",
             "usr/share/transmission/web",
             "tmp/tx-root",
@@ -70,6 +96,10 @@ class SyntheticAptEnvironment:
         ):
             (self.root / rel).mkdir(parents=True, exist_ok=True)
 
+        (self.root / "var").chmod(0o755)
+        (self.root / "var/backups").chmod(0o755)
+        (self.root / "var/backups/aetherflow-recovery").chmod(0o700)
+        (self.root / "var/backups/tx-root").chmod(0o700)
         (self.root / "tmp/tx-root").chmod(0o700)
         (self.root / "etc/aetherflow").mkdir(parents=True, exist_ok=True)
 
@@ -89,8 +119,8 @@ class SyntheticAptEnvironment:
         self.common_sh.parent.mkdir(parents=True, exist_ok=True)
         common_text = self.rebase(read_common_sh_source())
         common_text = common_text.replace(
-            'export PATH="/usr/local/nodejs/bin:',
-            f'export PATH="{self.bin_dir}:{self.root / "usr/sbin"}:{self.root / "usr/bin"}:/usr/local/nodejs/bin:',
+            f'export PATH="{self.root}/usr/local/nodejs/bin:',
+            f'export PATH="{self.bin_dir}:{self.root / "usr/sbin"}:{self.root / "usr/bin"}:{self.root}/usr/local/nodejs/bin:',
             1,
         )
         self.common_sh.write_text(common_text)
@@ -104,58 +134,10 @@ class SyntheticAptEnvironment:
         self._tmp.cleanup()
 
     def rebase(self, text):
-        root_str = str(self.root)
-        replacements = {
-            "/var/lib/aetherflow/apt-reinstall-required": f"{root_str}/var/lib/aetherflow/apt-reinstall-required",
-            "/var/lib/aetherflow": f"{root_str}/var/lib/aetherflow",
-            "/var/log/aetherflow": f"{root_str}/var/log/aetherflow",
-            "/var/lib/deluge": f"{root_str}/var/lib/deluge",
-            "/var/log/deluge": f"{root_str}/var/log/deluge",
-            "/var/lib/quassel": f"{root_str}/var/lib/quassel",
-            "/var/log/quassel": f"{root_str}/var/log/quassel",
-            "/var/lib/jellyfin": f"{root_str}/var/lib/jellyfin",
-            "/var/lib/grafana": f"{root_str}/var/lib/grafana",
-            "/var/lib/kasmvnc": f"{root_str}/var/lib/kasmvnc",
-            "/var/lib/transmission-daemon": f"{root_str}/var/lib/transmission-daemon",
-            "/var/lib/transmission": f"{root_str}/var/lib/transmission",
-            "/var/lib/netdata": f"{root_str}/var/lib/netdata",
-            "/etc/deluge": f"{root_str}/etc/deluge",
-            "/etc/netdata": f"{root_str}/etc/netdata",
-            "/etc/jellyfin": f"{root_str}/etc/jellyfin",
-            "/etc/default/quasselcore": f"{root_str}/etc/default/quasselcore",
-            "/etc/transmission-daemon": f"{root_str}/etc/transmission-daemon",
-            "/etc/wireguard": f"{root_str}/etc/wireguard",
-            "/etc/novnc": f"{root_str}/etc/novnc",
-            "/etc/apt/sources.list.d": f"{root_str}/etc/apt/sources.list.d",
-            "/etc/apt/keyrings": f"{root_str}/etc/apt/keyrings",
-            "/etc/aetherflow": f"{root_str}/etc/aetherflow",
-            "/etc/systemd/system": f"{root_str}/etc/systemd/system",
-            "/opt/emby-server": f"{root_str}/opt/emby-server",
-            "/opt/netdata": f"{root_str}/opt/netdata",
-            "/usr/bin/deluged": f"{root_str}/usr/bin/deluged",
-            "/usr/bin/deluge-web": f"{root_str}/usr/bin/deluge-web",
-            "/usr/bin/deluge-console": f"{root_str}/usr/bin/deluge-console",
-            "/usr/lib/python3/dist-packages/deluge": f"{root_str}/usr/lib/python3/dist-packages/deluge",
-            "/usr/share/deluge": f"{root_str}/usr/share/deluge",
-            "/usr/bin/quasselcore": f"{root_str}/usr/bin/quasselcore",
-            "/usr/lib/quassel": f"{root_str}/usr/lib/quassel",
-            "/usr/share/quassel": f"{root_str}/usr/share/quassel",
-            "/usr/bin/jellyfin": f"{root_str}/usr/bin/jellyfin",
-            "/usr/lib/jellyfin": f"{root_str}/usr/lib/jellyfin",
-            "/usr/share/jellyfin": f"{root_str}/usr/share/jellyfin",
-            "/usr/bin/transmission-daemon": f"{root_str}/usr/bin/transmission-daemon",
-            "/usr/bin/transmission-remote": f"{root_str}/usr/bin/transmission-remote",
-            "/usr/share/transmission/web": f"{root_str}/usr/share/transmission/web",
-            "/usr/share/transmission": f"{root_str}/usr/share/transmission",
-            "/usr/lib/transmission": f"{root_str}/usr/lib/transmission",
-            "/usr/sbin/netdata": f"{root_str}/usr/sbin/netdata",
-            "/usr/local/sbin/netdata": f"{root_str}/usr/local/sbin/netdata",
-            "/usr/lib/netdata": f"{root_str}/usr/lib/netdata",
-            "/usr/libexec/netdata": f"{root_str}/usr/libexec/netdata",
-            "/usr/share/netdata": f"{root_str}/usr/share/netdata",
-            "/install": f"{root_str}/install",
-        }
-        return replace_paths_once(text, replacements)
+        return rebase_host_paths(text, self.root)
+
+    def find_unrebased_paths(self, text):
+        return find_unrebased_host_paths(text, self.root)
 
     def write_executable(self, path, body):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -235,7 +217,7 @@ while i < len(args):
 if subcmd == "update":
     sys.exit(0)
 
-if subcmd == "remove":
+if subcmd in ("remove", "purge"):
     fail_remove = set(behavior.get("fail_remove_for", []))
     remove_override = behavior.get("remove_override", {})
     remove_pkgs = [spec.split("=", 1)[0] for spec in specs]
@@ -424,8 +406,19 @@ sys.exit(0)
 """,
         )
 
-        for noop in ("chown", "chmod", "useradd", "lsb_release"):
+        for noop in ("chown", "chmod", "useradd", "usermod", "userdel", "groupdel", "lsb_release"):
             self.write_executable(self.bin_dir / noop, "#!/bin/bash\nexit 0\n")
+
+        self.write_executable(
+            self.bin_dir / "apt-mark",
+            r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+with Path(os.environ["AF_SYNTH_LOG"]).open("a") as fh:
+    fh.write(json.dumps(["apt-mark", *sys.argv[1:]]) + "\n")
+sys.exit(0)
+""",
+        )
 
         self.write_executable(
             self.bin_dir / "git",
@@ -478,20 +471,32 @@ for flag in ("-out", "-keyout"):
 
     def env(self, extra=None):
         env = {
-            **os.environ,
-            "PATH": f"{self.bin_dir}:{self.root / 'usr/sbin'}:{self.root / 'usr/bin'}:/usr/bin:/bin",
-            "AF_SYNTH_DPKG_STATE": str(self.state_path),
-            "AF_SYNTH_APT_REPO": str(self.repo_path),
-            "AF_SYNTH_APT_BEHAVIOR": str(self.behavior_path),
-            "AF_SYNTH_LOG": str(self.log_path),
-            "AF_TRANSACTION_ROOT": str(self.root / "tmp/tx-root"),
-            "AF_JOB_SCRATCH_ROOT": str(self.root / "tmp/scratch"),
-            "MASTER_USER": "admin",
-            "MASTER_PASS": "test-pass-1234",
-            "DEBIAN_FRONTEND": "noninteractive",
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("AF_", "AETHERFLOW_"))
+            and k not in ("LOCK_DIR", "LOGFILE", "TEST_ROOT", "DELETE_DATA")
         }
-        env.pop("AF_TARGET_VERSION", None)
-        env.pop("AF_ALLOW_DOWNGRADE", None)
+        env.update(
+            {
+                "PATH": f"{self.bin_dir}:{self.root / 'usr/sbin'}:{self.root / 'usr/bin'}:/usr/bin:/bin",
+                "AF_SYNTH_DPKG_STATE": str(self.state_path),
+                "AF_SYNTH_APT_REPO": str(self.repo_path),
+                "AF_SYNTH_APT_BEHAVIOR": str(self.behavior_path),
+                "AF_SYNTH_LOG": str(self.log_path),
+                "AF_TRANSACTION_ROOT": str(self.root / "var/backups/tx-root"),
+                "AF_RECOVERY_ROOT": str(self.root / "var/backups/aetherflow-recovery"),
+                "AF_JOB_SCRATCH_ROOT": str(self.root / "tmp/scratch"),
+                "AF_FIXTURE_ROOT": str(self.root),
+                "AF_TEST_DISABLE_DETACHED_HELPERS": "1",
+                "AETHERFLOW_FS_ROOT": str(self.root),
+                "AETHERFLOW_SKIP_ENV_FILES": "1",
+                "TEST_ROOT": str(self.root),
+                "LOCK_DIR": str(self.root / "install"),
+                "MASTER_USER": "admin",
+                "MASTER_PASS": "test-pass-1234",
+                "DEBIAN_FRONTEND": "noninteractive",
+            }
+        )
         if extra:
             env.update(extra)
         return env
@@ -652,6 +657,37 @@ DPKG_LOCK_TIMEOUT=75 rollback_apt_packages
             rollback_cmds = [c for c in cmds[5:] if "--allow-downgrades" in c]
             self.assertTrue(rollback_cmds, f"expected rollback downgrade command in {cmds[5:]}")
             self.assertIn("DPkg::Lock::Timeout=75", rollback_cmds[0])
+
+    def test_synthetic_apt_rebase_is_hermetic_and_idempotent(self):
+        with SyntheticAptEnvironment({}) as env:
+            root_str = str(env.root)
+            common_text = env.common_sh.read_text(encoding="utf-8")
+            self.assertEqual(env.find_unrebased_paths(common_text), [])
+            # Ensure /install inside /var/log/aetherflow/install-*.log was not double-rebased
+            self.assertNotIn(f"{root_str}/var/log/aetherflow{root_str}", common_text)
+            self.assertIn(f'"{root_str}/var/log/aetherflow/install.log"', common_text)
+            # Ensure legacy_swizzin_lock_path stays confined under env.root
+            res = env.run_bash('legacy_swizzin_lock_path jellyfin')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.strip(), f"{root_str}/etc/Swizzin/.jellyfin.lock")
+            # Idempotency even when TMPDIR contains /home/
+            sample = (
+                "#!/usr/bin/env python3\n"
+                'export LOGFILE="/var/log/aetherflow/install-jellyfin.log"\n'
+                'safe_rm_rf /var/cache/jellyfin /var/log/jellyfin /usr/share/jellyfin\n'
+                'mktemp -d /run/aetherflow-tailscale-auth.XXXXXX\n'
+                'rm -f /etc/apt/preferences.d/aetherflow-netdata.pref /usr/share/keyrings/netdata.gpg\n'
+                'if [[ -f /etc/os-release ]]; then . /etc/os-release; fi\n'
+            )
+            once = env.rebase(sample)
+            twice = env.rebase(once)
+            self.assertEqual(once, twice)
+            self.assertEqual(env.find_unrebased_paths(once), [])
+            self.assertIn("#!/usr/bin/env python3", once)
+            self.assertIn(f"{root_str}/var/cache/jellyfin", once)
+            self.assertIn(f"{root_str}/var/log/jellyfin", once)
+            self.assertIn(f"{root_str}/run/aetherflow-tailscale-auth.XXXXXX", once)
+            self.assertNotIn(f"{root_str}{root_str}", once)
 
 
 if __name__ == "__main__":

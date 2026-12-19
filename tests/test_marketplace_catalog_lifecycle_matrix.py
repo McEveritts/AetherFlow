@@ -1257,7 +1257,7 @@ youtube_private_port() {
         return target
 
     def rewrite(self, text):
-        prefixes = ("/usr/local", "/usr/bin", "/usr/sbin", "/usr/share", "/usr/lib", "/opt", "/var", "/etc", "/srv", "/mnt", "/install", "/tmp", "/run", "/home", "/root", "/data")
+        prefixes = ("/usr/local", "/usr/libexec", "/usr/bin", "/usr/sbin", "/usr/share", "/usr/lib", "/opt", "/var", "/etc", "/srv", "/mnt", "/install", "/tmp", "/run", "/home", "/root", "/data")
         pattern = re.compile(r"(?<![\w/.-])(" + "|".join(re.escape(prefix) for prefix in prefixes) + r")(?=/|[^\w.-]|$)")
         return pattern.sub(lambda match: str(self.root) + match.group(0), text)
 

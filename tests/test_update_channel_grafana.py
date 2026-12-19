@@ -148,16 +148,7 @@ sys.exit(0)
     def _run_grafana_install(self, env, extra_env=None):
         raw = (ROOT / "packages/package/install/installpackage-grafana").read_text(encoding="utf-8")
         rebased = env.rebase(raw)
-        for prefix in (
-            "/etc/grafana",
-            "/usr/share/grafana-server",
-            "/usr/share/grafana",
-            "/usr/sbin/grafana-server",
-            "/usr/bin/grafana-server",
-            "/usr/bin/grafana-cli",
-            "/usr/bin/grafana",
-        ):
-            rebased = rebased.replace(prefix, f"{env.root}{prefix}")
+        self.assertEqual(env.find_unrebased_paths(rebased), [])
         script_path = env.root / "packages/package/install/installpackage-grafana"
         script_path.parent.mkdir(parents=True, exist_ok=True)
         inject = (

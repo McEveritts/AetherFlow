@@ -6,7 +6,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from tests.installer_test_helpers import ROOT, replace_paths_once
+from tests.installer_test_helpers import ROOT
 from tests.test_apt_exact_versions import SyntheticAptEnvironment
 
 REMOVE_JELLYFIN = ROOT / "packages/package/remove/removepackage-jellyfin"
@@ -37,7 +37,8 @@ sys.exit(0)
 
     def _run_jellyfin_install(self, env, extra_env=None, use_real_key_helper=False):
         raw = (ROOT / "packages/package/install/installpackage-jellyfin").read_text(encoding="utf-8")
-        rebased = env.rebase(raw).replace("/etc/os-release", f"{env.root}/etc/os-release")
+        rebased = env.rebase(raw)
+        self.assertEqual(env.find_unrebased_paths(rebased), [])
         script_path = env.root / "packages/package/install/installpackage-jellyfin"
         script_path.parent.mkdir(parents=True, exist_ok=True)
         key_stub = (
@@ -65,6 +66,7 @@ sys.exit(0)
     def _run_jellyfin_remove(self, env, extra_env=None):
         raw = REMOVE_JELLYFIN.read_text(encoding="utf-8")
         rebased = env.rebase(raw)
+        self.assertEqual(env.find_unrebased_paths(rebased), [])
         script_path = env.root / "packages/package/remove/removepackage-jellyfin"
         script_path.parent.mkdir(parents=True, exist_ok=True)
         inject = (
@@ -233,6 +235,37 @@ sys.exit(0)
             res2 = self._run_jellyfin_remove(env)
             self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
             self.assertFalse(sources_path.exists())
+
+    def test_remover_operates_strictly_inside_synthetic_root(self):
+        repo = {"jellyfin": ["2026121421+deb12"]}
+        with SyntheticAptEnvironment(repo, installed={"jellyfin": "2026121421+deb12"}) as env:
+            self._configure_env(env)
+            cache_file = env.root / "var/cache/jellyfin/cache.dat"
+            log_file = env.root / "var/log/jellyfin/jellyfin.log"
+            share_file = env.root / "usr/share/jellyfin/web.bin"
+            legacy_lock = env.root / "etc/Swizzin/.jellyfin.lock"
+            backup_file = env.root / "var/backups/aetherflow-jellyfin.abc123/marker"
+            lib_file = env.root / "var/lib/jellyfin/library.db"
+            for path in (cache_file, log_file, share_file, legacy_lock, backup_file, lib_file):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("synthetic\n", encoding="utf-8")
+            (env.root / "install/.jellyfin.lock").write_text("installed\n", encoding="utf-8")
+
+            res = self._run_jellyfin_remove(env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse((env.root / "var/cache/jellyfin").exists())
+            self.assertFalse((env.root / "var/log/jellyfin").exists())
+            self.assertFalse((env.root / "usr/share/jellyfin").exists())
+            self.assertFalse(legacy_lock.exists())
+            self.assertTrue(lib_file.exists())
+            self.assertTrue(backup_file.exists())
+
+            # With DELETE_DATA=true, synthetic data and backup dirs are also purged.
+            res_purge = self._run_jellyfin_remove(env, extra_env={"DELETE_DATA": "true"})
+            self.assertEqual(res_purge.returncode, 0, res_purge.stdout + res_purge.stderr)
+            self.assertFalse((env.root / "var/lib/jellyfin").exists())
+            self.assertFalse((env.root / "etc/jellyfin").exists())
+            self.assertFalse((env.root / "var/backups/aetherflow-jellyfin.abc123").exists())
 
     def test_fail_closed_on_armhf_bad_channel_bad_version_missing_key_digest_and_stable_fallback(self):
         repo = {

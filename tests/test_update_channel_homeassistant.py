@@ -172,9 +172,12 @@ print_warn() {{ printf '%s\\n' "$*" >&2; }}
 report_progress() {{ :; }}
 write_lock() {{ touch "{self.root}/install/.$1.lock"; }}
 '''
-            + installer_common_functions(
-                "github_latest_tag",
-                "set_config_value",
+            + rebase(
+                installer_common_functions(
+                    "github_latest_tag",
+                    "set_config_value",
+                ),
+                self.root,
             ),
             encoding="utf-8",
         )
@@ -210,6 +213,9 @@ write_lock() {{ touch "{self.root}/install/.$1.lock"; }}
                 "PATH": f"{self.root}/mock-bin:/usr/bin:/bin",
                 "TMPDIR": str(self.root / "tmp"),
                 "AF_HA_TEST_ROOT": str(self.root),
+                "TEST_ROOT": str(self.root),
+                "AETHERFLOW_FS_ROOT": str(self.root),
+                "AETHERFLOW_SKIP_ENV_FILES": "1",
             }
         )
         for k, v in extra_env.items():

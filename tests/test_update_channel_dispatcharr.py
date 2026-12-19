@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import ROOT, replace_paths_once, stage_common_sh_into
+from installer_test_helpers import ROOT, find_unrebased_host_paths, rebase_host_paths, stage_common_sh_into
 
 
 INSTALLER = ROOT / "packages/package/install/installpackage-dispatcharr"
@@ -130,14 +130,7 @@ class DispatcharrUpdateChannelTests(unittest.TestCase):
         self._git(self.repo, "commit", "-m", "dev commit 2")
         self.dev_sha_2 = self._git(self.repo, "rev-parse", "HEAD")
 
-        common_sh = stage_common_sh_into(self.root / "packages")
-        replacements = [
-            ("/opt/", str(self.root / "opt") + "/"),
-            ("/etc/", str(self.root / "etc") + "/"),
-            ("/var/", str(self.root / "var") + "/"),
-            ("/data", str(self.root / "data")),
-            (" /install", " " + str(self.root / "install")),
-        ]
+        common_sh = stage_common_sh_into(self.root / "packages", rebase_root=self.root)
         common_sh.write_text(
             common_sh.read_text(encoding="utf-8")
             + f'\nexport PATH="{self.bin_dir}:$PATH"\n'
@@ -151,7 +144,9 @@ class DispatcharrUpdateChannelTests(unittest.TestCase):
         )
         inst_dst = self.root / "packages/package/install/installpackage-dispatcharr"
         inst_dst.parent.mkdir(parents=True, exist_ok=True)
-        inst_dst.write_text(replace_paths_once(INSTALLER.read_text(encoding="utf-8"), replacements), encoding="utf-8")
+        inst_rebased = rebase_host_paths(INSTALLER.read_text(encoding="utf-8"), self.root)
+        self.assertEqual(find_unrebased_host_paths(inst_rebased, self.root), [])
+        inst_dst.write_text(inst_rebased, encoding="utf-8")
         inst_dst.chmod(0o755)
         self.installer_path = inst_dst
 
@@ -185,6 +180,7 @@ class DispatcharrUpdateChannelTests(unittest.TestCase):
             {
                 "PATH": f"{self.bin_dir}:/usr/bin:/bin",
                 "TEST_ROOT": str(self.root),
+                "AETHERFLOW_FS_ROOT": str(self.root),
                 "LOCK_DIR": str(self.root / "install"),
                 "LOGFILE": str(self.root / "var/log/aetherflow/install-dispatcharr.log"),
                 "AETHERFLOW_SKIP_ENV_FILES": "1",
