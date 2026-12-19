@@ -23,6 +23,30 @@
 ###############################################################################
 set -euo pipefail
 
+# Scrub inherited host AetherFlow overrides so smoke phases stay fully hermetic.
+unset \
+    AETHERFLOW_RELEASE_ROOT \
+    AETHERFLOW_RELEASE_CONF \
+    AF_DB_PATH \
+    DB_PATH \
+    AETHERFLOW_DB_PATH \
+    AETHERFLOW_MAINTENANCE_LOCK_PATH \
+    AETHERFLOW_SELF_UPDATE_STATUS_FILE \
+    AETHERFLOW_SELF_UPDATE_JOB_UNIT \
+    AETHERFLOW_BUILD_FROM_SOURCE \
+    BUILD_FROM_SOURCE \
+    build_from_source \
+    AETHERFLOW_RELEASE_CHANNEL \
+    RELEASE_CHANNEL \
+    release_channel \
+    TRANSCODE_SHIM_PATH \
+    TRANSCODE_DISPATCHER_RUNTIME_DIR \
+    TRANSCODE_WORKER_SOCK \
+    AF_TRANSCODE_WORKER_SOCK \
+    TRANSCODE_WORKER_SOCK_WAIT_SECS \
+    SYS_BIN_DIR \
+    LEGACY_BIN_ROOT
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_BASE="${TMPDIR:-/var/tmp}"
 if [[ ! -d "${TMP_BASE}" || ! -w "${TMP_BASE}" ]]; then
@@ -325,10 +349,12 @@ mkdir -p \
     "${RM_ROOT}/deploy" \
     "${RM_ROOT}/releases" \
     "${RM_ROOT}/data" \
-    "${RM_ROOT}/etc" \
+    "${RM_ROOT}/etc/aetherflow" \
     "${RM_ROOT}/systemd" \
     "${RM_ROOT}/state" \
-    "${RM_ROOT}/bin"
+    "${RM_ROOT}/bin" \
+    "${RM_ROOT}/usr/bin" \
+    "${RM_ROOT}/usr/local/bin"
 
 export SMOKE_STATE_DIR="${RM_ROOT}/state"
 export SMOKE_DB_PATH="${RM_ROOT}/data/aetherflow.sqlite"
@@ -340,7 +366,7 @@ cp -f "${ROOT_DIR}/deploy/release-manager.sh" "${RM_ROOT}/deploy/release-manager
 cp -f "${ROOT_DIR}/deploy/verify-provenance.py" "${RM_ROOT}/deploy/verify-provenance.py"
 chmod 0755 "${RM_ROOT}/deploy/release-manager.sh" "${RM_ROOT}/deploy/verify-provenance.py"
 
-cat > "${RM_ROOT}/etc/aetherflow.env" <<EOF
+cat > "${RM_ROOT}/etc/aetherflow/aetherflow.env" <<EOF
 DB_PATH=${SMOKE_DB_PATH}
 AETHERFLOW_DB_PATH=${SMOKE_DB_PATH}
 EOF
@@ -352,6 +378,7 @@ REPO_DIR="${RM_ROOT}/repo"
 LEGACY_OPT_ROOT="${RM_ROOT}/opt/AetherFlow"
 DRY_RUN_ROOT="${RM_ROOT}/dry-run"
 CLI_BIN_DIR="${RM_ROOT}/usr/local/bin"
+TRANSCODE_SHIM_PATH="${RM_ROOT}/usr/lib/aetherflow/transcode/ffmpeg"
 DATA_DIR="${RM_ROOT}/data"
 SQLITE_DB="aetherflow.sqlite"
 LOG_FILE="${RM_ROOT}/deploy.log"
@@ -367,13 +394,13 @@ HEALTH_ENDPOINT="http://127.0.0.1:8080/health/ready"
 HEALTH_RETRIES=2
 HEALTH_INTERVAL=0
 SNAPSHOT_TIMEOUT=10
-ENV_DIR="${RM_ROOT}/etc"
-ENV_FILE="${RM_ROOT}/etc/aetherflow.env"
+ENV_DIR="${RM_ROOT}/etc/aetherflow"
+ENV_FILE="${RM_ROOT}/etc/aetherflow/aetherflow.env"
 SYSTEMD_UNITS_SRC="${RM_ROOT}/current/deploy/systemd"
 SYSTEMD_UNITS_DST="${RM_ROOT}/systemd"
 EOF
 
-# Mock curl, systemctl, runuser, id, chown for deterministic non-root execution
+# Mock curl, systemctl, pm2, runuser, id, chown for deterministic non-root execution
 cat > "${RM_ROOT}/bin/systemctl" <<EOF
 #!/bin/bash
 cmd="\${1:-}"
@@ -386,8 +413,21 @@ case "\${cmd}" in
         fi
         exit 0
         ;;
+    is-active)
+        if [[ " \$* " == *" af-transcode-worker.service "* ]]; then
+            exit 3
+        fi
+        exit 0
+        ;;
+    is-enabled)
+        if [[ " \$* " == *" af-transcode-worker.service "* ]]; then
+            echo "disabled"
+            exit 1
+        fi
+        exit 0
+        ;;
     restart)
-        if [[ -x "${RM_ROOT}/current/aetherflow-api" ]]; then
+        if [[ " \$* " == *" aetherflow-api"* && -x "${RM_ROOT}/current/aetherflow-api" ]]; then
             "${RM_ROOT}/current/aetherflow-api"
         fi
         exit 0
@@ -396,6 +436,11 @@ case "\${cmd}" in
         exit 0
         ;;
 esac
+exit 0
+EOF
+
+cat > "${RM_ROOT}/bin/pm2" <<'EOF'
+#!/bin/bash
 exit 0
 EOF
 
@@ -471,20 +516,27 @@ cat > "${RM_ROOT}/bin/chown" <<'EOF'
 exit 0
 EOF
 
-chmod 0755 "${RM_ROOT}/bin/systemctl" "${RM_ROOT}/bin/curl" "${RM_ROOT}/bin/id" "${RM_ROOT}/bin/runuser" "${RM_ROOT}/bin/chown"
+chmod 0755 "${RM_ROOT}/bin/systemctl" "${RM_ROOT}/bin/pm2" "${RM_ROOT}/bin/curl" "${RM_ROOT}/bin/id" "${RM_ROOT}/bin/runuser" "${RM_ROOT}/bin/chown"
+
+RM_PHASE3_ENV=(
+    "SYS_BIN_DIR=${RM_ROOT}/usr/bin"
+    "LEGACY_BIN_ROOT=${RM_ROOT}/usr/local/bin/AetherFlow"
+    "TRANSCODE_DISPATCHER_RUNTIME_DIR=${RM_ROOT}/run/aetherflow-transcode"
+    "PATH=${RM_ROOT}/bin:${PATH}"
+)
 
 # 3a-0. Fail-closed Sigstore provenance check when unattested
 echo "v4.0.0" > "${SMOKE_STATE_DIR}/release_tag"
 echo '{"attestations":[]}' > "${SMOKE_STATE_DIR}/empty_bundle.json"
 UNATTESTED_RC=0
-AETHERFLOW_PROVENANCE_BUNDLE_FILE="${SMOKE_STATE_DIR}/empty_bundle.json" \
-PATH="${RM_ROOT}/bin:${PATH}" "${RM_ROOT}/deploy/release-manager.sh" deploy --channel stable >/dev/null 2>&1 || UNATTESTED_RC=$?
+env "${RM_PHASE3_ENV[@]}" AETHERFLOW_PROVENANCE_BUNDLE_FILE="${SMOKE_STATE_DIR}/empty_bundle.json" \
+    "${RM_ROOT}/deploy/release-manager.sh" deploy --channel stable >/dev/null 2>&1 || UNATTESTED_RC=$?
 [[ "${UNATTESTED_RC}" -ne 0 ]] || fail "Deploy unexpectedly accepted an unattested v4.0.0 archive without AETHERFLOW_SKIP_PROVENANCE_VERIFY=1"
 pass "Fail-closed Sigstore provenance check rejected unattested v4.0.0 archive"
 
 # 3a. Initial deploy of v4.0.0
 echo "v4.0.0" > "${SMOKE_STATE_DIR}/release_tag"
-AETHERFLOW_SKIP_PROVENANCE_VERIFY="1" PATH="${RM_ROOT}/bin:${PATH}" "${RM_ROOT}/deploy/release-manager.sh" deploy --channel stable >/dev/null
+env "${RM_PHASE3_ENV[@]}" AETHERFLOW_SKIP_PROVENANCE_VERIFY="1" "${RM_ROOT}/deploy/release-manager.sh" deploy --channel stable >/dev/null
 [[ "$(tr -d '[:space:]' < "${RM_ROOT}/current/.version")" == "v4.0.0" ]] || fail "Initial deploy did not activate v4.0.0"
 grep -q 'AetherFlow v4.0.0' "${RM_ROOT}/current/web/dist/index.html" || fail "Initial deploy missing matching external UI"
 check_speedtest_companion "${RM_ROOT}/current" "v4.0.0"
@@ -497,7 +549,7 @@ pass "Stage 1-3 initial deploy of v4.0.0 succeeded"
 # 3b. Atomic upgrade from v4.0.0 -> v4.0.1
 sleep 1
 echo "v4.0.1" > "${SMOKE_STATE_DIR}/release_tag"
-AETHERFLOW_SKIP_PROVENANCE_VERIFY="1" PATH="${RM_ROOT}/bin:${PATH}" "${RM_ROOT}/deploy/release-manager.sh" deploy --channel stable >/dev/null
+env "${RM_PHASE3_ENV[@]}" AETHERFLOW_SKIP_PROVENANCE_VERIFY="1" "${RM_ROOT}/deploy/release-manager.sh" deploy --channel stable >/dev/null
 [[ "$(tr -d '[:space:]' < "${RM_ROOT}/current/.version")" == "v4.0.1" ]] || fail "Upgrade did not activate v4.0.1"
 grep -q 'AetherFlow v4.0.1' "${RM_ROOT}/current/web/dist/index.html" || fail "Upgrade did not activate matching external UI"
 check_speedtest_companion "${RM_ROOT}/current" "v4.0.1"
@@ -510,7 +562,7 @@ pass "Atomic upgrade v4.0.0 -> v4.0.1 succeeded with verified WAL-safe SQLite sn
 sleep 1
 echo "v4.0.2" > "${SMOKE_STATE_DIR}/release_tag"
 BROKEN_RC=0
-AETHERFLOW_SKIP_PROVENANCE_VERIFY="1" PATH="${RM_ROOT}/bin:${PATH}" "${RM_ROOT}/deploy/release-manager.sh" deploy --channel stable >/dev/null 2>&1 || BROKEN_RC=$?
+env "${RM_PHASE3_ENV[@]}" AETHERFLOW_SKIP_PROVENANCE_VERIFY="1" "${RM_ROOT}/deploy/release-manager.sh" deploy --channel stable >/dev/null 2>&1 || BROKEN_RC=$?
 [[ "${BROKEN_RC}" -eq 2 ]] || fail "Expected exit code 2 on failed health probe rollback, got ${BROKEN_RC}"
 [[ "$(tr -d '[:space:]' < "${RM_ROOT}/current/.version")" == "v4.0.1" ]] || fail "Auto-rollback did not revert symlink to v4.0.1"
 grep -q 'AetherFlow v4.0.1' "${RM_ROOT}/current/web/dist/index.html" || fail "Auto-rollback did not restore matching external UI"
@@ -524,7 +576,7 @@ pass "Broken v4.0.2 release triggered automatic Stage 4 symlink rollback to v4.0
 # Point .previous_release to the v4.0.0 release directory and run rollback
 V400_DIR="$(grep -l '^v4\.0\.0$' "${RM_ROOT}/releases/"*/.version | head -n1 | xargs dirname)"
 echo "${V400_DIR}" > "${RM_ROOT}/releases/.previous_release"
-AETHERFLOW_SKIP_PROVENANCE_VERIFY="1" PATH="${RM_ROOT}/bin:${PATH}" "${RM_ROOT}/deploy/release-manager.sh" rollback >/dev/null
+env "${RM_PHASE3_ENV[@]}" AETHERFLOW_SKIP_PROVENANCE_VERIFY="1" "${RM_ROOT}/deploy/release-manager.sh" rollback >/dev/null
 [[ "$(tr -d '[:space:]' < "${RM_ROOT}/current/.version")" == "v4.0.0" ]] || fail "Manual rollback did not revert to v4.0.0"
 grep -q 'AetherFlow v4.0.0' "${RM_ROOT}/current/web/dist/index.html" || fail "Manual rollback did not restore matching external UI"
 check_speedtest_companion "${RM_ROOT}/current" "v4.0.0"
