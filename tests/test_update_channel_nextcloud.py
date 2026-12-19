@@ -207,12 +207,15 @@ restore_configured_database() {{ :; }}
 nextcloud_database_ownership() {{ :; }}
 write_lock() {{ touch "{self.root}/install/.$1.lock"; }}
 '''
-            + installer_common_functions(
-                "github_latest_tag",
-                "af_extract_zip_archive",
-                "read_app_database_config",
-                "replace_app_tree",
-                "write_config_file",
+            + rebase(
+                installer_common_functions(
+                    "github_latest_tag",
+                    "af_extract_zip_archive",
+                    "read_app_database_config",
+                    "replace_app_tree",
+                    "write_config_file",
+                ),
+                self.root,
             ),
             encoding="utf-8",
         )
@@ -274,6 +277,9 @@ write_lock() {{ touch "{self.root}/install/.$1.lock"; }}
                 "PATH": f"{self.root}/mock-bin:/usr/bin:/bin",
                 "TMPDIR": str(self.root / "tmp"),
                 "AF_NC_TEST_ROOT": str(self.root),
+                "TEST_ROOT": str(self.root),
+                "AETHERFLOW_FS_ROOT": str(self.root),
+                "AETHERFLOW_SKIP_ENV_FILES": "1",
                 "AF_RECOVERY_ROOT": str(self.root / "var/backups/aetherflow-recovery"),
             }
         )

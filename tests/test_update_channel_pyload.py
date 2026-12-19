@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import ROOT, replace_paths_once, stage_common_sh_into
+from installer_test_helpers import ROOT, find_unrebased_host_paths, rebase_host_paths, stage_common_sh_into
 
 
 INSTALLER = ROOT / "packages/package/install/installpackage-pyload"
@@ -119,15 +119,7 @@ class PyloadUpdateChannelTests(unittest.TestCase):
         # Leave default HEAD on main to prove nightly explicitly resolves refs/heads/develop!
         self._git(self.repo, "checkout", "main")
 
-        common_sh = stage_common_sh_into(self.root / "packages")
-        replacements = [
-            ("/opt/pyload", str(self.root / "opt/pyload")),
-            ("/opt/.af-pyload-build", str(self.root / "opt/.af-pyload-build")),
-            ("/var/lib/pyload", str(self.root / "var/lib/pyload")),
-            ("/var/log/aetherflow", str(self.root / "var/log/aetherflow")),
-            ("/etc/systemd/system/pyload.service", str(self.root / "etc/systemd/system/pyload.service")),
-            (" /install", " " + str(self.root / "install")),
-        ]
+        common_sh = stage_common_sh_into(self.root / "packages", rebase_root=self.root)
         common_sh.write_text(
             common_sh.read_text(encoding="utf-8")
             + f'\nexport PATH="{self.bin_dir}:$PATH"\n'
@@ -137,7 +129,9 @@ class PyloadUpdateChannelTests(unittest.TestCase):
         )
         inst_dst = self.root / "packages/package/install/installpackage-pyload"
         inst_dst.parent.mkdir(parents=True, exist_ok=True)
-        inst_dst.write_text(replace_paths_once(INSTALLER.read_text(encoding="utf-8"), replacements), encoding="utf-8")
+        inst_rebased = rebase_host_paths(INSTALLER.read_text(encoding="utf-8"), self.root)
+        self.assertEqual(find_unrebased_host_paths(inst_rebased, self.root), [])
+        inst_dst.write_text(inst_rebased, encoding="utf-8")
         inst_dst.chmod(0o755)
         self.installer_path = inst_dst
 
@@ -162,6 +156,7 @@ class PyloadUpdateChannelTests(unittest.TestCase):
             {
                 "PATH": f"{self.bin_dir}:/usr/bin:/bin",
                 "TEST_ROOT": str(self.root),
+                "AETHERFLOW_FS_ROOT": str(self.root),
                 "LOCK_DIR": str(self.root / "install"),
                 "LOGFILE": str(self.root / "var/log/aetherflow/install-pyload.log"),
                 "AETHERFLOW_SKIP_ENV_FILES": "1",

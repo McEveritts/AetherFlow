@@ -42,8 +42,13 @@ def read_common_sh_source(root=ROOT):
     return "\n\n".join(parts)
 
 
-def stage_common_sh_into(dst_packages_dir, root=ROOT):
-    """Copy packages/common.sh and packages/lib/*.sh into a staged packages directory."""
+def stage_common_sh_into(dst_packages_dir, root=ROOT, rebase_root=None):
+    """Copy packages/common.sh and packages/lib/*.sh into a staged packages directory.
+
+    When *rebase_root* is provided, rewrite host filesystem paths in common.sh
+    and every module under lib/*.sh so staged helpers remain strictly confined
+    under *rebase_root*.
+    """
     import shutil
 
     base = Path(root)
@@ -56,6 +61,19 @@ def stage_common_sh_into(dst_packages_dir, root=ROOT):
         if dst_lib.exists():
             shutil.rmtree(dst_lib)
         shutil.copytree(src_lib, dst_lib)
+    if rebase_root is not None:
+        common_dst = dst / "common.sh"
+        common_dst.write_text(
+            rebase_host_paths(common_dst.read_text(encoding="utf-8"), rebase_root),
+            encoding="utf-8",
+        )
+        dst_lib = dst / "lib"
+        if dst_lib.is_dir():
+            for lib_file in sorted(dst_lib.glob("*.sh")):
+                lib_file.write_text(
+                    rebase_host_paths(lib_file.read_text(encoding="utf-8"), rebase_root),
+                    encoding="utf-8",
+                )
     return dst / "common.sh"
 
 
@@ -138,12 +156,115 @@ def common_functions(*names):
     return "\n".join(functions)
 
 
+HOST_SLASH_PREFIXES = (
+    "/usr/local/",
+    "/usr/libexec/",
+    "/usr/share/",
+    "/usr/lib/",
+    "/usr/sbin/",
+    "/usr/bin/",
+    "/etc/",
+    "/var/",
+    "/opt/",
+    "/home/",
+    "/root/",
+    "/run/",
+    "/srv/",
+    "/mnt/",
+    "/install/",
+    "/data/",
+)
+
+HOST_BARE_PREFIXES = (
+    "/etc",
+    "/var",
+    "/opt",
+    "/home",
+    "/root",
+    "/run",
+    "/srv",
+    "/mnt",
+    "/install",
+    "/data",
+)
+
+DEFAULT_PRESERVED_HOST_PATHS = (
+    "/usr/bin/env",
+    "/usr/bin/flock",
+    "/usr/bin/python3",
+    "/usr/sbin/nologin",
+)
+
+
 def replace_paths_once(source, replacements):
     """Rebase fixture paths once, even when TMPDIR itself contains /home/."""
     import re
     mapping = dict(replacements)
     pattern = re.compile("|".join(re.escape(path) for path in sorted(mapping, key=len, reverse=True)))
     return pattern.sub(lambda match: mapping[match.group(0)], source)
+
+
+def rebase_host_paths(source, root, *, preserve_paths=DEFAULT_PRESERVED_HOST_PATHS):
+    """Single-pass, idempotent host-path rebaser for synthetic shell test sandboxes.
+
+    Rewrites every host filesystem prefix (including /var/cache, /var/log, /var/backups,
+    /etc/Swizzin, /etc/os-release, /etc/apt/preferences.d, /usr/share, /usr/libexec,
+    /run, /home, /root, /opt, /srv, /mnt, /install, /data, etc.) under *root* without
+    double-rebasing paths already rooted at *root* (even when TMPDIR contains /home/),
+    without corrupting URLs or glob/suffix patterns (like */install or %/install),
+    and without breaking host runtime interpreters like /usr/bin/env or /usr/bin/python3.
+    """
+    import re
+
+    root_str = str(Path(root)).rstrip("/")
+    preserved_alts = [re.escape(root_str) + r"(?=/|[^A-Za-z0-9_.-]|$)"]
+    for path in sorted(preserve_paths, key=len, reverse=True):
+        if path == "/usr/bin/python3":
+            preserved_alts.append(r"/usr/bin/python3(?:\.[0-9]+)*(?![A-Za-z0-9_.-])")
+        else:
+            preserved_alts.append(re.escape(path) + r"(?![A-Za-z0-9_.-])")
+
+    slash_alt = "|".join(re.escape(prefix) for prefix in HOST_SLASH_PREFIXES)
+    bare_alt = "|".join(re.escape(prefix) for prefix in HOST_BARE_PREFIXES)
+    pattern = re.compile(
+        r"(?P<keep>" + "|".join(preserved_alts) + r")"
+        + r"|(?<![A-Za-z0-9_/.}*?%])(?P<rebase>(?:" + slash_alt + r")|(?:" + bare_alt + r")(?![A-Za-z0-9_./-]))"
+    )
+
+    def _sub(match):
+        if match.group("keep") is not None:
+            return match.group(0)
+        return root_str + match.group("rebase")
+
+    return pattern.sub(_sub, source)
+
+
+def find_unrebased_host_paths(text, root, *, preserve_paths=DEFAULT_PRESERVED_HOST_PATHS):
+    """Return [(line_no, path, line_snippet)] for any host paths left unrebased in *text*."""
+    import re
+
+    root_str = str(Path(root)).rstrip("/")
+    cleaned = text.replace(root_str, "__SYNTH_ROOT__")
+    cleaned = re.sub(r"https?://[^\s\"'<>]+", "", cleaned)
+
+    slash_alt = "|".join(re.escape(prefix) for prefix in HOST_SLASH_PREFIXES)
+    bare_alt = "|".join(re.escape(prefix) for prefix in HOST_BARE_PREFIXES)
+    path_re = re.compile(
+        r"(?<![A-Za-z0-9_/.}*?%])(?:(?:" + slash_alt + r")[A-Za-z0-9_.*{}$-]*(?:/[A-Za-z0-9_.*{}$-]+)*"
+        + r"|(?:" + bare_alt + r")(?![A-Za-z0-9_./-]))"
+    )
+    allowed_exact = set(preserve_paths) | {"/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"}
+
+    leaks = []
+    for idx, line in enumerate(cleaned.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        for match in path_re.finditer(line):
+            candidate = match.group(0)
+            if candidate in allowed_exact or re.fullmatch(r"/usr/bin/python3(?:\.[0-9]+)*", candidate):
+                continue
+            leaks.append((idx, candidate, line.strip()))
+    return leaks
 
 
 def installer_common_functions(*names):

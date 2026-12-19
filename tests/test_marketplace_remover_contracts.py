@@ -234,7 +234,7 @@ class MarketplaceRemoverContractsTests(unittest.TestCase):
 
     def rebase(self, source):
         return replace_paths_once(source, [(prefix, str(self.root) + prefix) for prefix in
-                                          ("/etc/", "/var/", "/opt/", "/home/", "/install/", "/usr/local/", "/usr/bin/", "/usr/share/", "/usr/lib/", "/run/", "/srv/", "/mnt/")])
+                                          ("/etc/", "/var/", "/opt/", "/home/", "/install/", "/usr/local/", "/usr/bin/", "/usr/sbin/", "/usr/share/", "/usr/lib/", "/usr/libexec/", "/run/", "/srv/", "/mnt/")])
 
     def run_shell(self, source, helpers=(), **environment):
         preamble = '''set -euo pipefail

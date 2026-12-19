@@ -210,11 +210,14 @@ derive_app_password() {{ printf 'derived-sab-pass\\n'; }}
 set_config_file_mode() {{ chmod "$1" "$2" 2>/dev/null || true; }}
 write_lock() {{ touch "{self.root}/install/.$1.lock"; }}
 '''
-            + installer_common_functions(
-                "github_latest_tag",
-                "set_config_value",
-                "write_config_file",
-                "retained_bind_address",
+            + rebase(
+                installer_common_functions(
+                    "github_latest_tag",
+                    "set_config_value",
+                    "write_config_file",
+                    "retained_bind_address",
+                ),
+                self.root,
             )
             + "\nwait_for_service_ready() { :; }\n",
             encoding="utf-8",
@@ -259,6 +262,8 @@ write_lock() {{ touch "{self.root}/install/.$1.lock"; }}
                 "AF_SAB_TEST_ROOT": str(self.root),
                 "AF_REAL_PYTHON": sys.executable,
                 "TEST_ROOT": str(self.root),
+                "AETHERFLOW_FS_ROOT": str(self.root),
+                "AETHERFLOW_SKIP_ENV_FILES": "1",
             }
         )
         for k, v in extra_env.items():

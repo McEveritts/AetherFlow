@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import ROOT, replace_paths_once, stage_common_sh_into
+from installer_test_helpers import ROOT, find_unrebased_host_paths, rebase_host_paths, stage_common_sh_into
 
 
 INSTALLER = ROOT / "packages/package/install/installpackage-jellyseerr"
@@ -181,18 +181,7 @@ class JellyseerrUpdateChannelTests(unittest.TestCase):
         self.dev_sha_2 = self._git(self.repo, "rev-parse", "HEAD")
 
         # Stage common.sh + lib/ and rewrite host paths for rootless test execution.
-        common_sh = stage_common_sh_into(self.root / "packages")
-        replacements = [
-            ("/var/backups", str(self.root / "var/backups")),
-            ("/var/lib", str(self.root / "var/lib")),
-            ("/var/log", str(self.root / "var/log")),
-            ("/etc/systemd/system", str(self.root / "etc/systemd/system")),
-            ("/opt/", str(self.root / "opt") + "/"),
-            ("/run/lock", str(self.root / "run/lock")),
-            (" /install", " " + str(self.root / "install")),
-        ]
-        state_lib = self.root / "packages/lib/state_downloads.sh"
-        state_lib.write_text(replace_paths_once(state_lib.read_text(encoding="utf-8"), replacements), encoding="utf-8")
+        common_sh = stage_common_sh_into(self.root / "packages", rebase_root=self.root)
         common_sh.write_text(
             common_sh.read_text(encoding="utf-8")
             + f'\nexport PATH="{self.bin_dir}:$PATH"\nrequire_root() {{ :; }}\n',
@@ -200,13 +189,17 @@ class JellyseerrUpdateChannelTests(unittest.TestCase):
         )
         inst_dst = self.root / "packages/package/install/installpackage-jellyseerr"
         inst_dst.parent.mkdir(parents=True, exist_ok=True)
-        inst_dst.write_text(replace_paths_once(INSTALLER.read_text(encoding="utf-8"), replacements), encoding="utf-8")
+        inst_rebased = rebase_host_paths(INSTALLER.read_text(encoding="utf-8"), self.root)
+        self.assertEqual(find_unrebased_host_paths(inst_rebased, self.root), [])
+        inst_dst.write_text(inst_rebased, encoding="utf-8")
         inst_dst.chmod(0o755)
         self.installer_path = inst_dst
 
         rem_dst = self.root / "packages/package/remove/removepackage-jellyseerr"
         rem_dst.parent.mkdir(parents=True, exist_ok=True)
-        rem_dst.write_text(replace_paths_once(REMOVER.read_text(encoding="utf-8"), replacements), encoding="utf-8")
+        rem_rebased = rebase_host_paths(REMOVER.read_text(encoding="utf-8"), self.root)
+        self.assertEqual(find_unrebased_host_paths(rem_rebased, self.root), [])
+        rem_dst.write_text(rem_rebased, encoding="utf-8")
         rem_dst.chmod(0o755)
         self.remover_path = rem_dst
 
@@ -232,6 +225,7 @@ class JellyseerrUpdateChannelTests(unittest.TestCase):
             {
                 "PATH": f"{self.bin_dir}:/usr/bin:/bin",
                 "TEST_ROOT": str(self.root),
+                "AETHERFLOW_FS_ROOT": str(self.root),
                 "LOCK_DIR": str(self.root / "install"),
                 "LOGFILE": str(self.root / "var/log/aetherflow/install-jellyseerr.log"),
                 "AETHERFLOW_SKIP_ENV_FILES": "1",
@@ -343,8 +337,10 @@ class JellyseerrUpdateChannelTests(unittest.TestCase):
         self.assertEqual(re_nightly.returncode, 0, re_nightly.stdout + re_nightly.stderr)
         self.assertTrue((self.root / "opt/jellyseerr/committag.json").is_file())
 
+        self.assertTrue((self.root / "etc/systemd/system/jellyseerr.service").is_file())
         removed = self._run(self.remover_path, DELETE_DATA="false")
         self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertFalse((self.root / "etc/systemd/system/jellyseerr.service").exists())
         self.assertFalse((self.root / "opt/jellyseerr/committag.json").exists())
         self.assertFalse((self.root / "opt/jellyseerr/.af-version").exists())
 

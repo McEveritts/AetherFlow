@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import read_common_sh_source, replace_paths_once
+from installer_test_helpers import read_common_sh_source, rebase_host_paths, replace_paths_once
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -192,17 +192,7 @@ class GiteaUpdateChannelTests(unittest.TestCase):
         ):
             (self.root / rel).mkdir(parents=True, exist_ok=True)
 
-        common_src = read_common_sh_source()
-        common_src = replace_paths_once(
-            common_src,
-            {
-                "/var/log/aetherflow": str(self.root / "var/log/aetherflow"),
-                "/var/lib/aetherflow": str(self.root / "var/lib/aetherflow"),
-                "/install": str(self.root / "install"),
-                "/etc/systemd/system": str(self.root / "etc/systemd/system"),
-                "/opt/AetherFlow": str(self.root / "opt/AetherFlow"),
-            },
-        )
+        common_src = rebase_host_paths(read_common_sh_source(), self.root)
         (self.root / "packages/real-common.sh").write_text(common_src, encoding="utf-8")
         (self.root / "packages/common.sh").write_text(
             f'''export AF_SKIP_COMMON_INIT=1
@@ -311,6 +301,9 @@ wait_for_service_ready() {{ return 0; }}
             "AF_TEST_HELPERS_DIR": str(ROOT / "tests"),
             "AF_JOB_SCRATCH_ROOT": str(self.root / "var/tmp"),
             "AF_TEST_DISABLE_DETACHED_HELPERS": "1",
+            "TEST_ROOT": str(self.root),
+            "AETHERFLOW_FS_ROOT": str(self.root),
+            "AETHERFLOW_SKIP_ENV_FILES": "1",
             "LOCK_DIR": str(self.root / "install"),
             "TMPDIR": str(self.root / "tmp"),
         }

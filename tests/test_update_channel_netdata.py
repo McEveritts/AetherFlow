@@ -83,8 +83,7 @@ sys.exit(0)
     def _run_netdata_install(self, env, extra_env=None):
         raw = (ROOT / "packages/package/install/installpackage-netdata").read_text(encoding="utf-8")
         rebased = env.rebase(raw)
-        for prefix in ("/etc/os-release", "/etc/apt/preferences.d"):
-            rebased = rebased.replace(prefix, f"{env.root}{prefix}")
+        self.assertEqual(env.find_unrebased_paths(rebased), [])
         script_path = env.root / "packages/package/install/installpackage-netdata"
         script_path.parent.mkdir(parents=True, exist_ok=True)
         inject = "require_root() { :; }\nwait_for_service_ready() { :; }\n"
@@ -105,8 +104,7 @@ sys.exit(0)
     def _run_netdata_remove(self, env, extra_env=None):
         raw = REMOVE_NETDATA.read_text(encoding="utf-8")
         rebased = env.rebase(raw)
-        for prefix in ("/etc/apt/preferences.d", "/usr/share/keyrings", "/var/cache/netdata", "/var/log/netdata"):
-            rebased = rebased.replace(prefix, f"{env.root}{prefix}")
+        self.assertEqual(env.find_unrebased_paths(rebased), [])
         script_path = env.root / "packages/package/remove/removepackage-netdata"
         script_path.parent.mkdir(parents=True, exist_ok=True)
         inject = (
