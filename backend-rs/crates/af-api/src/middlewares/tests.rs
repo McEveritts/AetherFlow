@@ -671,14 +671,23 @@ async fn spawn_strict_kestrel_mock_upstream() -> u16 {
 
 #[tokio::test]
 async fn test_subdomain_proxy_sends_single_host_header_and_preserves_http_and_ws() {
+    use crate::plugins::tests::run_plugin_test_in_subprocess;
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
     let tmp_dir = std::env::temp_dir().join(format!(
         "af-proxy-test-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::env::set_var("AETHERFLOW_FS_ROOT", &tmp_dir);
+    std::env::set_var("AETHERFLOW_RELEASE_ROOT", &tmp_dir);
+    std::env::set_var("AETHERFLOW_DISABLE_HOST_ENV_FILE", "1");
     let db_file = tmp_dir.join("proxy_test.sqlite");
-    std::env::set_var("DB_PATH", &db_file);
+    for key in ["AF_DB_PATH", "DB_PATH", "AETHERFLOW_DB_PATH"] {
+        std::env::set_var(key, &db_file);
+    }
     af_db::init_db().unwrap();
 
     let upstream_port = spawn_strict_kestrel_mock_upstream().await;

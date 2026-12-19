@@ -27,6 +27,21 @@ impl TempSandbox {
         Self { root }
     }
 
+    /// Creates a short-path sandbox so Unix domain socket binds stay well
+    /// below `SUN_LEN` (108 bytes on Linux) even when `TMPDIR` is long.
+    pub(super) fn new_short() -> Self {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let dir_name = format!("afr-{short_id}");
+        let candidate = std::env::temp_dir().join(&dir_name);
+        let root = if candidate.join("worker.sock").as_os_str().len() < 95 {
+            candidate
+        } else {
+            PathBuf::from("/tmp").join(dir_name)
+        };
+        fs::create_dir_all(&root).unwrap();
+        Self { root }
+    }
+
     pub(super) fn path(&self) -> &Path {
         &self.root
     }

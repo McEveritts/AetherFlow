@@ -4,10 +4,7 @@ use axum::http::StatusCode;
 #[test]
 fn channel_validation_rejects_unknown_channel_undeclared_nightly_and_remove_switch() {
     let _guard = TEST_EXECUTION_SERIALIZER.blocking_lock();
-    let _env = EnvVarGuard::new(&[
-        ("AETHERFLOW_PACKAGES_CONFIG", None),
-        ("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG", None),
-    ]);
+    let _catalog = crate::RepoCatalogEnvGuard::pin();
 
     // Stable & empty are allowed for any package.
     let stable_req = PackageRunnerRequest {
@@ -180,10 +177,7 @@ fn channel_validation_rejects_unknown_channel_undeclared_nightly_and_remove_swit
 #[test]
 fn legacy_package_env_exports_channel_switch_and_version_scheme_deterministically() {
     let _guard = TEST_EXECUTION_SERIALIZER.blocking_lock();
-    let _env = EnvVarGuard::new(&[
-        ("AETHERFLOW_PACKAGES_CONFIG", None),
-        ("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG", None),
-    ]);
+    let _catalog = crate::RepoCatalogEnvGuard::pin();
 
     // 1. Stable (no switch): AF_UPDATE_CHANNEL=stable, AF_CHANNEL_SWITCH=0, AF_VERSION_SCHEME removed.
     let env_stable = legacy_env(&PackageRunnerRequest {
@@ -303,10 +297,7 @@ fn declarative_recipes_are_bypassed_for_nightly_and_channel_switches() {
 #[tokio::test]
 async fn handle_package_refuses_undeclared_nightly_and_invalid_channel_requests() {
     let _guard = TEST_EXECUTION_SERIALIZER.lock().await;
-    let _env = EnvVarGuard::new(&[
-        ("AETHERFLOW_PACKAGES_CONFIG", None),
-        ("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG", None),
-    ]);
+    let _catalog = crate::RepoCatalogEnvGuard::pin();
 
     let undeclared = crate::handle_package(
         None,

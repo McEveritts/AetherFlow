@@ -6,10 +6,11 @@ use af_models::{
 };
 use af_release::{ReleaseChannel, ReleaseCommand, ReleaseOptions};
 use af_runner::{
-    get_runner_package_definition, parse_quota_size_to_1k_blocks, validate_hosts_domain,
+    get_runner_package_definition_in_root, parse_quota_size_to_1k_blocks, validate_hosts_domain,
     validate_hosts_ip, HostsUpdateRequest, SAFE_PKG_ID, SAFE_QUOTA_SIZE, SAFE_SERVICE_NAME,
     SAFE_USERNAME,
 };
+use std::path::Path;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Typed Runner Request Builders & Validators
@@ -27,6 +28,15 @@ pub fn build_package_runner_request(
     pkg_id: &str,
     app_port: Option<i32>,
 ) -> CliResult<PackageRunnerRequest> {
+    build_package_runner_request_in_root(action, pkg_id, app_port, None)
+}
+
+pub(crate) fn build_package_runner_request_in_root(
+    action: &str,
+    pkg_id: &str,
+    app_port: Option<i32>,
+    explicit_root: Option<&Path>,
+) -> CliResult<PackageRunnerRequest> {
     let clean_pkg = pkg_id.trim();
     if !SAFE_PKG_ID.is_match(clean_pkg) {
         return Err(CliError::Validation(format!(
@@ -37,8 +47,8 @@ pub fn build_package_runner_request(
 
     // Verify package exists in af-runner's allowlisted package registry (or canonical alias)
     let lookup_id = resolve_package_lock_name(clean_pkg);
-    if get_runner_package_definition(lookup_id).is_none()
-        && get_runner_package_definition(clean_pkg).is_none()
+    if get_runner_package_definition_in_root(lookup_id, explicit_root).is_none()
+        && get_runner_package_definition_in_root(clean_pkg, explicit_root).is_none()
     {
         return Err(CliError::Validation(format!(
             "unknown or unallowlisted package {:?}",
@@ -112,7 +122,23 @@ pub fn build_package_runner_request_with_target(
     app_port: Option<i32>,
     expected_target_version: Option<String>,
 ) -> CliResult<PackageRunnerRequest> {
-    let mut req = build_package_runner_request(action, pkg_id, app_port)?;
+    build_package_runner_request_with_target_in_root(
+        action,
+        pkg_id,
+        app_port,
+        expected_target_version,
+        None,
+    )
+}
+
+pub(crate) fn build_package_runner_request_with_target_in_root(
+    action: &str,
+    pkg_id: &str,
+    app_port: Option<i32>,
+    expected_target_version: Option<String>,
+    explicit_root: Option<&Path>,
+) -> CliResult<PackageRunnerRequest> {
+    let mut req = build_package_runner_request_in_root(action, pkg_id, app_port, explicit_root)?;
     if let Some(target) = expected_target_version.filter(|s| !s.trim().is_empty()) {
         req.expected_target_version = Some(target.trim().to_string());
     }
@@ -129,11 +155,32 @@ pub fn build_package_runner_request_with_channel(
     update_channel: Option<&str>,
     channel_switch: bool,
 ) -> CliResult<PackageRunnerRequest> {
-    let mut req = build_package_runner_request_with_target(
+    build_package_runner_request_with_channel_in_root(
         action,
         pkg_id,
         app_port,
         expected_target_version,
+        update_channel,
+        channel_switch,
+        None,
+    )
+}
+
+pub(crate) fn build_package_runner_request_with_channel_in_root(
+    action: &str,
+    pkg_id: &str,
+    app_port: Option<i32>,
+    expected_target_version: Option<String>,
+    update_channel: Option<&str>,
+    channel_switch: bool,
+    explicit_root: Option<&Path>,
+) -> CliResult<PackageRunnerRequest> {
+    let mut req = build_package_runner_request_with_target_in_root(
+        action,
+        pkg_id,
+        app_port,
+        expected_target_version,
+        explicit_root,
     )?;
     if let Some(raw_ch) = update_channel {
         let normalized =
@@ -141,7 +188,8 @@ pub fn build_package_runner_request_with_channel(
         req.update_channel = normalized.to_string();
     }
     req.channel_switch = channel_switch;
-    af_runner::validate_and_resolve_package_channel(&req).map_err(CliError::Validation)?;
+    af_runner::validate_and_resolve_package_channel_in_root(&req, explicit_root)
+        .map_err(CliError::Validation)?;
     Ok(req)
 }
 

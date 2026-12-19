@@ -9,7 +9,7 @@ use super::package_discovery::{
 };
 use super::release::ensure_runner_release_dispatch_has_no_local_overrides;
 use crate::cli::{
-    build_package_runner_request, build_package_runner_request_with_target,
+    build_package_runner_request_in_root, build_package_runner_request_with_target_in_root,
     build_sandbox_runner_request, build_self_update_runner_request, resolve_package_lock_name,
     GlobalOptions, PackageCommand,
 };
@@ -91,11 +91,12 @@ fn build_cli_package_channel_request(
     update_channel: Option<&str>,
     channel_switch: bool,
 ) -> CliResult<af_models::PackageRunnerRequest> {
-    let mut req = build_package_runner_request_with_target(
+    let mut req = build_package_runner_request_with_target_in_root(
         action,
         pkg_id,
         app_port,
         expected_target_version,
+        global.root.as_deref(),
     )?;
     if let Some(raw_ch) = update_channel {
         let normalized =
@@ -406,7 +407,12 @@ pub(crate) fn execute_package_command(
             // Preflight all requested packages (allowlist, confinement, receipt & retained
             // ownership checks) before executing any live runner mutation.
             for pkg in packages {
-                let mut req = build_package_runner_request("remove", pkg, None)?;
+                let mut req = build_package_runner_request_in_root(
+                    "remove",
+                    pkg,
+                    None,
+                    global.root.as_deref(),
+                )?;
                 req.delete_data = *purge;
 
                 let def = resolve_cli_package_definition(global, pkg);

@@ -431,6 +431,12 @@ pub(crate) fn ensure_shared_test_db() -> &'static PathBuf {
         for key in ["AF_DB_PATH", "DB_PATH", "AETHERFLOW_DB_PATH"] {
             std::env::set_var(key, &db_path);
         }
+        if std::env::var_os("AETHERFLOW_FS_ROOT").is_none() {
+            std::env::set_var("AETHERFLOW_FS_ROOT", &db_dir);
+        }
+        if std::env::var_os("AETHERFLOW_DISABLE_HOST_ENV_FILE").is_none() {
+            std::env::set_var("AETHERFLOW_DISABLE_HOST_ENV_FILE", "1");
+        }
         af_db::init_db().expect("initialize the isolated plugin test database");
         db_path
     })

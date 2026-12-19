@@ -1026,12 +1026,16 @@ pub fn execute_package_request_stream(
         const LEGACY_STREAM_CHANNEL_CAPACITY: usize = 128;
 
         struct ReapNotifyGuard {
-            _lease: Arc<af_release::ReleaseLockGuard>,
+            lease: Option<Arc<af_release::ReleaseLockGuard>>,
             reaped: Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>,
         }
 
         impl Drop for ReapNotifyGuard {
             fn drop(&mut self) {
+                // Drop the supervisor's maintenance-lock handle before signalling
+                // `reaped`, so once the cancelled stream finishes and drops its
+                // own `maintenance_guard`, the lock fd is already closed.
+                drop(self.lease.take());
                 self.reaped
                     .0
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -1101,7 +1105,7 @@ pub fn execute_package_request_stream(
             tokio::sync::Notify::new(),
         ));
         let reap_guard = ReapNotifyGuard {
-            _lease: maintenance_guard.clone(),
+            lease: Some(maintenance_guard.clone()),
             reaped: reaped.clone(),
         };
         let limits = crate::bounded_command::StreamLimits {

@@ -21,6 +21,9 @@ pub use requests::{
     build_quota_runner_request, build_release_engine_options, build_sandbox_runner_request,
     build_self_update_runner_request, resolve_package_lock_name, validate_service_request,
 };
+pub(crate) use requests::{
+    build_package_runner_request_in_root, build_package_runner_request_with_target_in_root,
+};
 
 use crate::error::CliResult;
 use af_host::OverwritePolicy;

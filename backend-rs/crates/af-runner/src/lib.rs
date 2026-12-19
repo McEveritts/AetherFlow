@@ -1313,6 +1313,62 @@ pub(crate) static ENV_TEST_MUTEX: Lazy<tokio::sync::Mutex<()>> =
     Lazy::new(|| tokio::sync::Mutex::new(()));
 
 #[cfg(test)]
+pub(crate) struct RepoCatalogEnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(test)]
+impl RepoCatalogEnvGuard {
+    /// Pins `AETHERFLOW_PACKAGES_CONFIG` and `AETHERFLOW_PACKAGE_AUTOMATION_CONFIG`
+    /// to the workspace's canonical `config/*.json` files (and clears `AF_*` aliases)
+    /// so tests never fall through to a live host install under `/opt/AetherFlow/`.
+    pub(crate) fn pin() -> Self {
+        let config_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../config")
+            .canonicalize()
+            .expect("canonicalize repo config directory");
+        let pkgs = config_dir.join("packages.json");
+        let auto = config_dir.join("package_automation.json");
+        assert!(pkgs.is_file(), "missing repo catalog: {}", pkgs.display());
+        assert!(
+            auto.is_file(),
+            "missing repo automation catalog: {}",
+            auto.display()
+        );
+        let vars: [(&'static str, Option<std::ffi::OsString>); 4] = [
+            ("AETHERFLOW_PACKAGES_CONFIG", Some(pkgs.into_os_string())),
+            (
+                "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+                Some(auto.into_os_string()),
+            ),
+            ("AF_PACKAGES_CONFIG", None),
+            ("AF_PACKAGE_AUTOMATION_CONFIG", None),
+        ];
+        let mut saved = Vec::with_capacity(vars.len());
+        for (key, value) in vars {
+            saved.push((key, env::var_os(key)));
+            match value {
+                Some(val) => env::set_var(key, val),
+                None => env::remove_var(key),
+            }
+        }
+        Self { saved }
+    }
+}
+
+#[cfg(test)]
+impl Drop for RepoCatalogEnvGuard {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.drain(..).rev() {
+            match prev {
+                Some(val) => env::set_var(key, val),
+                None => env::remove_var(key),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
