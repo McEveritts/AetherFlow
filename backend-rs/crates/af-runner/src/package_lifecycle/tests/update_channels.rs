@@ -127,10 +127,7 @@ fn coordinated_operation_admit_rejects_undeclared_nightly_and_scoped_channel_ove
 
     // Verify scoped package channel applies overlay inside scope and restores after exit.
     let _guard = crate::ENV_TEST_MUTEX.blocking_lock();
-    let prev_pkgs = std::env::var("AETHERFLOW_PACKAGES_CONFIG").ok();
-    let prev_auto = std::env::var("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG").ok();
-    std::env::remove_var("AETHERFLOW_PACKAGES_CONFIG");
-    std::env::remove_var("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG");
+    let _catalog = crate::RepoCatalogEnvGuard::pin();
 
     let outside_before = package_definition("jellyseerr").unwrap();
     assert_eq!(outside_before.update_source, "github");
@@ -146,11 +143,4 @@ fn coordinated_operation_admit_rejects_undeclared_nightly_and_scoped_channel_ove
     let outside_after = package_definition("jellyseerr").unwrap();
     assert_eq!(outside_after.update_source, "github");
     assert!(outside_after.active_channel_spec.is_none());
-
-    if let Some(v) = prev_pkgs {
-        std::env::set_var("AETHERFLOW_PACKAGES_CONFIG", v);
-    }
-    if let Some(v) = prev_auto {
-        std::env::set_var("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG", v);
-    }
 }

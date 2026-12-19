@@ -35,6 +35,63 @@ mod release_backup_tests;
 pub(super) static ENV_TEST_LOCK: once_cell::sync::Lazy<Mutex<()>> =
     once_cell::sync::Lazy::new(|| Mutex::new(()));
 
+/// Pins catalog environment overrides to the workspace's canonical `config/*.json`
+/// files so CLI parser tests never fall through to a live host install under
+/// `/opt/AetherFlow/`.
+pub(super) struct RepoCatalogEnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl RepoCatalogEnvGuard {
+    pub(super) fn pin() -> Self {
+        let config_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../config")
+            .canonicalize()
+            .expect("canonicalize repo config directory");
+        let pkgs = config_dir.join("packages.json");
+        let auto = config_dir.join("package_automation.json");
+        assert!(pkgs.is_file(), "missing repo catalog: {}", pkgs.display());
+        assert!(
+            auto.is_file(),
+            "missing repo automation catalog: {}",
+            auto.display()
+        );
+        let vars: [(&'static str, Option<std::ffi::OsString>); 5] = [
+            ("AETHERFLOW_PACKAGES_CONFIG", Some(pkgs.into_os_string())),
+            (
+                "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+                Some(auto.clone().into_os_string()),
+            ),
+            (
+                "AETHERFLOW_PACKAGE_AUTOMATION_PATH",
+                Some(auto.into_os_string()),
+            ),
+            ("AF_PACKAGES_CONFIG", None),
+            ("AF_PACKAGE_AUTOMATION_CONFIG", None),
+        ];
+        let mut saved = Vec::with_capacity(vars.len());
+        for (key, value) in vars {
+            saved.push((key, std::env::var_os(key)));
+            match value {
+                Some(val) => std::env::set_var(key, val),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for RepoCatalogEnvGuard {
+    fn drop(&mut self) {
+        for (key, prev) in self.saved.drain(..).rev() {
+            match prev {
+                Some(val) => std::env::set_var(key, val),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
 /// RAII temporary directory guard under `std::env::temp_dir()` so tests never touch real system paths.
 pub(super) struct TempTestDir {
     path: PathBuf,

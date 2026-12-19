@@ -1,4 +1,4 @@
-use super::{MockRunnerTransport, TempTestDir};
+use super::{MockRunnerTransport, RepoCatalogEnvGuard, TempTestDir, ENV_TEST_LOCK};
 use crate::*;
 use af_release::ReleaseChannel;
 use std::fs;
@@ -140,6 +140,9 @@ fn actual_unix_transport_rejects_eof_after_script_success_without_durable_receip
 }
 #[test]
 fn cli_parser_supports_legacy_af_shorthands_and_rejects_no_arg_tui() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _catalog = RepoCatalogEnvGuard::pin();
+
     // 1. Calling `af` with no arguments returns an explicit Unsupported error for interactive TUI
     let empty_err = parse_cli_args(Vec::<&str>::new()).unwrap_err();
     assert_eq!(empty_err.exit_code(), CliExitCode::UnsupportedOperation);

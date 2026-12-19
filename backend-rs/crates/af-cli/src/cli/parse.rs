@@ -4,8 +4,8 @@ use super::parse_ops::{
     parse_sentinel_args, parse_showspace_args, parse_tune_args,
 };
 use super::requests::{
-    build_hosts_runner_request, build_package_runner_request,
-    build_package_runner_request_with_channel, build_quota_runner_request,
+    build_hosts_runner_request, build_package_runner_request_in_root,
+    build_package_runner_request_with_channel_in_root, build_quota_runner_request,
     build_sandbox_runner_request, build_self_update_runner_request, validate_service_request,
 };
 use super::{
@@ -16,7 +16,7 @@ use super::{
 use crate::error::{CliError, CliResult};
 use af_release::ReleaseChannel;
 use af_runner::{parse_quota_size_to_1k_blocks, SAFE_QUOTA_SIZE, SAFE_USERNAME};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -158,15 +158,21 @@ where
         }
 
         // Legacy `packages/system/af` top-level package shorthands:
-        "install" => AfCommand::Package(parse_package_install_args(rest)?),
-        "reinstall" => AfCommand::Package(parse_package_reinstall_args(rest)?),
-        "remove" | "uninstall" => AfCommand::Package(parse_package_remove_args(rest)?),
+        "install" => AfCommand::Package(parse_package_install_args(rest, global.root.as_deref())?),
+        "reinstall" => {
+            AfCommand::Package(parse_package_reinstall_args(rest, global.root.as_deref())?)
+        }
+        "remove" | "uninstall" => {
+            AfCommand::Package(parse_package_remove_args(rest, global.root.as_deref())?)
+        }
         "list" => AfCommand::Package(parse_package_list_args(rest)?),
-        "update" => AfCommand::Package(parse_package_update_args(rest)?),
+        "update" => AfCommand::Package(parse_package_update_args(rest, global.root.as_deref())?),
         "upgrade" => AfCommand::Package(parse_package_upgrade_args(rest)?),
 
         // Structured domain subcommands:
-        "package" | "pkg" => AfCommand::Package(parse_package_subcommand(rest)?),
+        "package" | "pkg" => {
+            AfCommand::Package(parse_package_subcommand(rest, global.root.as_deref())?)
+        }
         "service" | "svc" | "systemctl" => AfCommand::Service(parse_service_subcommand(rest)?),
         "quota" | "setdisk" => AfCommand::Quota(parse_quota_subcommand(head, rest)?),
         "sandbox" => AfCommand::Sandbox(parse_sandbox_subcommand(rest)?),
@@ -428,7 +434,10 @@ pub fn parse_hosts_subcommand(args: &[String]) -> CliResult<HostsCliCommand> {
     Ok(cmd)
 }
 
-fn parse_package_subcommand(args: &[String]) -> CliResult<PackageCommand> {
+fn parse_package_subcommand(
+    args: &[String],
+    explicit_root: Option<&Path>,
+) -> CliResult<PackageCommand> {
     let Some(sub) = args.first().map(|s| s.as_str()) else {
         return Err(CliError::Usage(
             "missing package subcommand (expected: install, reinstall, remove, update, upgrade, list, info, cancel)"
@@ -437,10 +446,10 @@ fn parse_package_subcommand(args: &[String]) -> CliResult<PackageCommand> {
     };
     let tail = &args[1..];
     match sub {
-        "install" => parse_package_install_args(tail),
-        "reinstall" => parse_package_reinstall_args(tail),
-        "remove" | "uninstall" => parse_package_remove_args(tail),
-        "update" => parse_package_update_args(tail),
+        "install" => parse_package_install_args(tail, explicit_root),
+        "reinstall" => parse_package_reinstall_args(tail, explicit_root),
+        "remove" | "uninstall" => parse_package_remove_args(tail, explicit_root),
+        "update" => parse_package_update_args(tail, explicit_root),
         "upgrade" => parse_package_upgrade_args(tail),
         "list" => parse_package_list_args(tail),
         "info" | "inspect" => {
@@ -449,7 +458,7 @@ fn parse_package_subcommand(args: &[String]) -> CliResult<PackageCommand> {
                     "usage: af package info <package>".to_string(),
                 ));
             }
-            let _ = build_package_runner_request("install", &tail[0], None)?;
+            let _ = build_package_runner_request_in_root("install", &tail[0], None, explicit_root)?;
             Ok(PackageCommand::Info {
                 package: tail[0].trim().to_string(),
             })
@@ -460,7 +469,7 @@ fn parse_package_subcommand(args: &[String]) -> CliResult<PackageCommand> {
                     "usage: af package cancel <package>".to_string(),
                 ));
             }
-            let _ = build_package_runner_request("install", &tail[0], None)?;
+            let _ = build_package_runner_request_in_root("install", &tail[0], None, explicit_root)?;
             Ok(PackageCommand::Cancel {
                 package: tail[0].trim().to_string(),
             })
@@ -483,7 +492,10 @@ fn parse_package_channel_value(raw: &str) -> CliResult<String> {
     Ok(trimmed.to_string())
 }
 
-fn parse_package_install_args(args: &[String]) -> CliResult<PackageCommand> {
+fn parse_package_install_args(
+    args: &[String],
+    explicit_root: Option<&Path>,
+) -> CliResult<PackageCommand> {
     let mut packages = Vec::new();
     let mut port: Option<i32> = None;
     let mut channel: Option<String> = None;
@@ -528,7 +540,7 @@ fn parse_package_install_args(args: &[String]) -> CliResult<PackageCommand> {
                         pkg
                     )));
                 }
-                let _ = build_package_runner_request("install", pkg, port)?;
+                let _ = build_package_runner_request_in_root("install", pkg, port, explicit_root)?;
                 packages.push(pkg.trim().to_string());
                 i += 1;
             }
@@ -550,13 +562,14 @@ fn parse_package_install_args(args: &[String]) -> CliResult<PackageCommand> {
 
     if let Some(ref ch) = channel {
         for pkg in &packages {
-            let _ = build_package_runner_request_with_channel(
+            let _ = build_package_runner_request_with_channel_in_root(
                 "install",
                 pkg,
                 port,
                 None,
                 Some(ch.as_str()),
                 false,
+                explicit_root,
             )?;
         }
     }
@@ -568,7 +581,10 @@ fn parse_package_install_args(args: &[String]) -> CliResult<PackageCommand> {
     })
 }
 
-fn parse_package_reinstall_args(args: &[String]) -> CliResult<PackageCommand> {
+fn parse_package_reinstall_args(
+    args: &[String],
+    explicit_root: Option<&Path>,
+) -> CliResult<PackageCommand> {
     let mut packages = Vec::new();
     let mut port: Option<i32> = None;
     let mut channel: Option<String> = None;
@@ -613,7 +629,8 @@ fn parse_package_reinstall_args(args: &[String]) -> CliResult<PackageCommand> {
                         pkg
                     )));
                 }
-                let _ = build_package_runner_request("reinstall", pkg, port)?;
+                let _ =
+                    build_package_runner_request_in_root("reinstall", pkg, port, explicit_root)?;
                 packages.push(pkg.trim().to_string());
                 i += 1;
             }
@@ -635,13 +652,14 @@ fn parse_package_reinstall_args(args: &[String]) -> CliResult<PackageCommand> {
 
     if let Some(ref ch) = channel {
         for pkg in &packages {
-            let _ = build_package_runner_request_with_channel(
+            let _ = build_package_runner_request_with_channel_in_root(
                 "reinstall",
                 pkg,
                 port,
                 None,
                 Some(ch.as_str()),
                 false,
+                explicit_root,
             )?;
         }
     }
@@ -653,7 +671,10 @@ fn parse_package_reinstall_args(args: &[String]) -> CliResult<PackageCommand> {
     })
 }
 
-fn parse_package_remove_args(args: &[String]) -> CliResult<PackageCommand> {
+fn parse_package_remove_args(
+    args: &[String],
+    explicit_root: Option<&Path>,
+) -> CliResult<PackageCommand> {
     let mut packages = Vec::new();
     let mut purge = false;
     for arg in args {
@@ -667,7 +688,7 @@ fn parse_package_remove_args(args: &[String]) -> CliResult<PackageCommand> {
                 arg
             )));
         }
-        let _ = build_package_runner_request("remove", arg, None)?;
+        let _ = build_package_runner_request_in_root("remove", arg, None, explicit_root)?;
         packages.push(arg.trim().to_string());
     }
 
@@ -696,7 +717,10 @@ fn parse_package_list_args(args: &[String]) -> CliResult<PackageCommand> {
     Ok(PackageCommand::List { installed_only })
 }
 
-fn parse_package_update_args(args: &[String]) -> CliResult<PackageCommand> {
+fn parse_package_update_args(
+    args: &[String],
+    explicit_root: Option<&Path>,
+) -> CliResult<PackageCommand> {
     let mut package: Option<String> = None;
     let mut channel = ReleaseChannel::Stable;
     let mut channel_explicit = false;
@@ -752,7 +776,7 @@ fn parse_package_update_args(args: &[String]) -> CliResult<PackageCommand> {
                         "usage: af [package] update [package_id] [--target-version <ver>] [--channel <channel>]".to_string(),
                     ));
                 }
-                let _ = build_package_runner_request("update", pkg, None)?;
+                let _ = build_package_runner_request_in_root("update", pkg, None, explicit_root)?;
                 package = Some(pkg.trim().to_string());
                 i += 1;
             }
@@ -765,13 +789,14 @@ fn parse_package_update_args(args: &[String]) -> CliResult<PackageCommand> {
     }
     if let Some(ref pkg) = package {
         if channel_explicit {
-            let _ = build_package_runner_request_with_channel(
+            let _ = build_package_runner_request_with_channel_in_root(
                 "update",
                 pkg,
                 None,
                 target_version.clone(),
                 Some(channel.as_str()),
                 false,
+                explicit_root,
             )?;
         }
     }

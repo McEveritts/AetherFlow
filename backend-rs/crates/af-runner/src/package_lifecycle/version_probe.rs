@@ -1719,6 +1719,9 @@ mod channel_version_probe_tests {
 
     #[test]
     fn sabnzbd_catalog_regex_reads_real_version_output_on_both_channels() {
+        let _env_lock = crate::ENV_TEST_MUTEX.blocking_lock();
+        let _catalog = crate::RepoCatalogEnvGuard::pin();
+
         // `SABnzbd.py --version` prints a blank line, `SABnzbd.py-<version>`,
         // then a copyright line whose `2007-2026` must never be taken as the
         // version.
