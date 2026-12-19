@@ -17,15 +17,15 @@ export const navLinks = [
   { label: 'Peer Clustering', href: '#peer-clustering' },
   { label: 'Catalog', href: '#catalog' },
   { label: 'Install', href: '#install' },
-  { label: 'v4.0.7 Notes', href: '#whats-new' },
+  { label: 'v4.1.0 Notes', href: '#whats-new' },
 ] as const;
 
 export const heroContent = {
-  versionPill: 'v4.0.7 • Pure Rust Control Plane & UI v2 "Softened A" WASM UI',
+  versionPill: 'v4.1.0 • Pure Rust Control Plane & UI v2 "Softened A" WASM UI',
   headlineLead: 'Bare-metal Linux infrastructure,',
   headlineAccent: 'orchestrated in pure Rust.',
   subheadline:
-    'AetherFlow v4.0.7 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on the UI v2 "Softened A" flat design system. Provision 82 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
+    'AetherFlow v4.1.0 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on the UI v2 "Softened A" flat design system. Provision 82 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
   primaryCta: {
     label: 'Explore on GitHub',
     href: REPO_URL,
@@ -35,7 +35,7 @@ export const heroContent = {
     href: `${DOCS_BLOB_BASE}/docs/quickstart.md`,
   },
   releasesCta: {
-    label: 'v4.0.7 Releases',
+    label: 'v4.1.0 Releases',
     href: RELEASES_URL,
   },
   trustPills: [
@@ -632,38 +632,38 @@ export interface ChangelogHighlight {
 
 export const whatsNewHighlights: ChangelogHighlight[] = [
   {
-    badge: 'v4.0.7 UI v2 "Softened A"',
-    title: 'Fill-First Flat Dashboard & Approval Inbox v2',
+    badge: 'v4.1.0 Marketplace',
+    title: 'Per-App Stable / Nightly Update Channels',
     summary:
-      'All 16 migrated views and standalone overlays adopt the contract-enforced UI v2 "Softened A" flat design system across 6 locales and 360px–2560px screens.',
+      'Pick Stable or Nightly per app for 34 Marketplace apps with verifiable upstream pre-release tracks, from the UI, the API, or af package --channel.',
     bullets: [
-      'Soft .af-v2-panel fills, borderless secondary controls, one solid primary button per view, and zero gradients',
-      'Approval Inbox v2 adds a 4-tile KPI strip, risk/actor filters, live search, keyboard shortcuts, and inline tonal callouts',
-      'Positive [data-ui="v2"] CSS scoping verified by 63 Rust design_contract tests and 2,457 catalog keys across 6 locales',
+      'No-downgrade switching: leaving Nightly keeps the running build until a newer Stable release ships',
+      'Grafana, Jellyfin, Tailscale, and Netdata return to official stable APT sources when leaving Nightly',
+      'McHub and Gitea Pages join the catalog (82 native apps); Piped, Invidious, and Outline VPN installs fail fast with clear logs',
     ],
     tone: 'violet',
   },
   {
-    badge: 'v4.0.7 Network & SSO',
-    title: 'Network v2, Outline Keys, Firewall & Google OIDC',
+    badge: 'v4.1.0 Transcoding',
+    title: 'Jellyfin + Silo Offload with Worker Fallback',
     summary:
-      'A unified Network control plane pairs Outline VPN access-key management and tagged host firewall automation with UI-configurable Google sign-in.',
+      'Distributed transcoding now serves Silo as well as Jellyfin, falls back cleanly when a worker is down, and survives self-updates.',
     bullets: [
-      'Network → Outline creates (one-time URL + QR), renames, limits, reveals (no-store, audited), and revokes access keys',
-      'Tagged UFW and iptables/ip6tables port rules (AetherFlow: <package>) for Outline VPN, WireGuard, and Quassel Core',
-      'Settings → Single sign-on configures Google OIDC (Migration 31) with AES-256-GCM enc:v1: secret encryption and env fallback',
+      'Pre-upgrade worker socket checks, WorkerUnavailable fallback, worker health, and 60s → 600s exponential backoff',
+      'Software-decode jobs offload to upgraded workers; new AF_TRANSCODE_CPU_PRESET and AF_TRANSCODE_VAAPI_BFRAMES knobs',
+      'Self-updates hand Stage 3 reconciliation to the new release and never prune a release an enabled unit still uses',
     ],
     tone: 'emerald',
   },
   {
-    badge: 'v4.0.7 Streaming, Apps & Hardening',
-    title: 'Streaming v2, 80-App Catalog & WAL Hardening',
+    badge: 'v4.1.0 FlowAI & Reliability',
+    title: 'Structured FlowAI Proposals, af inspect & Steadier Sockets',
     summary:
-      'Rich media pipeline telemetry, Silo Server (80 native packages), automatic transcode self-update migration, FlowAI Dec 2026 models, and RustSec updates.',
+      'FlowAI proposes service actions only through validated af-proposal blocks, and the Approval Inbox labels AI rationale as untrusted text.',
     bullets: [
-      'Full live session pipelines, real video classification (ignoring album cover art), library counts, and one-click scheduled tasks',
-      'Silo Server joins 80 native apps; AdGuard Home pins schema_version: 29; private Node runtimes for Outline (22) & n8n (24)',
-      'Auto-migrates transcode.env to /etc/aetherflow-transcode/transcode.env, protects SQLite WAL POSIX locks, and ships serde_json 1.0.157',
+      'af inspect --json and af help --json give scripts a redacted, per-section view of the host and CLI',
+      'Dashboard WebSockets stay connected across session refreshes; Check for updates finds new releases within a minute',
+      'Apache proxy timeouts drop to 1800 s to avoid the libapr 1.7.5/1.7.6 timeout bug that exhausted workers',
     ],
     tone: 'amber',
   },
@@ -730,7 +730,7 @@ export const footerColumns = [
     heading: 'Project & Security',
     links: [
       { label: 'GitHub Repository', href: REPO_URL },
-      { label: 'GitHub Releases (v4.0.7)', href: RELEASES_URL },
+      { label: 'GitHub Releases (v4.1.0)', href: RELEASES_URL },
       { label: 'Changelog', href: `${DOCS_BLOB_BASE}/CHANGELOG.md` },
       { label: 'Security Policy (SECURITY.md)', href: `${DOCS_BLOB_BASE}/SECURITY.md` },
       { label: 'Threat Model', href: `${DOCS_BLOB_BASE}/docs/threat_model.md` },

@@ -1,6 +1,6 @@
 # Architecture
 
-AetherFlow v4.0.7 runs a 12-crate Rust control plane (`backend-rs` -> `aetherflow-api`) on bare-metal Linux. It serves the 4-crate Leptos WebAssembly dashboard (`frontend-rs`) from `<exe-dir>/web/dist` by default, or from `STATIC_DIR` when explicitly set (failing closed if empty or invalid). A root-owned Unix socket daemon (`aetherflow-runner.service`, invoked as `aetherflow-api runner`, implemented by `af-runner`) isolates privileged operations. Workloads run natively under **systemd** and **Apache2**.
+AetherFlow v4.1.0 runs a 12-crate Rust control plane (`backend-rs` -> `aetherflow-api`) on bare-metal Linux. It serves the 4-crate Leptos WebAssembly dashboard (`frontend-rs`) from `<exe-dir>/web/dist` by default, or from `STATIC_DIR` when explicitly set (failing closed if empty or invalid). A root-owned Unix socket daemon (`aetherflow-runner.service`, invoked as `aetherflow-api runner`, implemented by `af-runner`) isolates privileged operations. Workloads run natively under **systemd** and **Apache2**.
 
 ## System Overview
 

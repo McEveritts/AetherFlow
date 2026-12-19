@@ -5,7 +5,7 @@ AetherFlow is a self-hosted control plane for bare-metal Linux servers running m
 Rather than layering container orchestration over host services, AetherFlow consolidates 82 bare-metal Marketplace applications, capability-scoped tenant file management, real-time hardware and streaming telemetry, peer-to-peer multi-server clustering, subdomain TLS ingress, and human-gated AI diagnostics behind a single Rust control plane.
 
 > [!NOTE]
-> AetherFlow v4.0.7 compiles the 12-crate `backend-rs` workspace into `aetherflow-api` (unprivileged web API + `aetherflow-api runner` root socket daemon), `bin/af` (unified administrative CLI), `bin/speedtest-backend` (native Rust LibreSpeed server), and `bin/af-transcode` (Jellyfin FFmpeg shim and remote transcode worker), paired with the 4-crate Leptos Rust/WASM dashboard (`frontend-rs`) shipped as external `web/dist` assets.
+> AetherFlow v4.1.0 compiles the 12-crate `backend-rs` workspace into `aetherflow-api` (unprivileged web API + `aetherflow-api runner` root socket daemon), `bin/af` (unified administrative CLI), `bin/speedtest-backend` (native Rust LibreSpeed server), and `bin/af-transcode` (Jellyfin FFmpeg shim and remote transcode worker), paired with the 4-crate Leptos Rust/WASM dashboard (`frontend-rs`) shipped as external `web/dist` assets.
 
 ---
 
@@ -69,7 +69,7 @@ A managed catalog of **82 native Linux applications** including Plex, Jellyfin, 
 
 ## Security Controls
 
-AetherFlow v4.0.7 applies defense-in-depth controls across the host ([Security Guide](./security.md), [Threat Model](./threat_model.md)):
+AetherFlow v4.1.0 applies defense-in-depth controls across the host ([Security Guide](./security.md), [Threat Model](./threat_model.md)):
 
 - **TOTP 2FA, Configurable Google OIDC & Built-In OIDC Provider**: Optional per-user TOTP two-factor authentication with bcrypt-hashed recovery codes for enrolled accounts, UI-configurable Google OAuth 2.0 sign-in (**Settings → Single sign-on**, `google_oauth_config`, Migration 31), plus a built-in OIDC provider (authorization code + PKCE + device flow) for downstream SSO.
 - **SQLite-Backed JWT Sessions**: 15-minute HS256 `aetherflow_session` cookies validated uniformly via `verify_active_session_on_conn` (the shared SQLite session verifier) against SQLite `revoked_tokens`, unexpired `active_sessions`, client fingerprint, active user state, and `sessions_revoked_after`.
