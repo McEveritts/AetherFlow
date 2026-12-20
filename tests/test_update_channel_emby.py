@@ -366,7 +366,7 @@ class EmbyUpdateChannelTests(unittest.TestCase):
         self.assertIn(expected_deb_url, curl_urls)
         self.assertFalse(
             any("/releases/tags/" in u for u in curl_urls),
-            f"Expected checksum verification to use RELEASE_JSON_FILE without tag fallback: {curl_urls}",
+            f"Expected checksum verification to use AF_RELEASE_JSON_FILE without tag fallback: {curl_urls}",
         )
 
         # Confirm temp release metadata files are cleaned up.
