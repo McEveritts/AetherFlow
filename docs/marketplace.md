@@ -17,14 +17,14 @@ AetherFlow manages the following packages. The [catalog](../config/packages.json
 
 | Marketplace category | Applications |
 | :--- | :--- |
-| Media | Plex Media Server, Jellyfin, Emby, Silo Server, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Mopidy, Threadfin, Jellyseerr (Seerr), McHub, Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious, MediaMTX, Owncast, Komga, Kapowarr, Houndarr |
+| Media | Plex Media Server, Jellyfin, Emby, Silo Server, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Mopidy, Threadfin, Jellyseerr (Seerr), McHub, Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious, MediaMTX, Owncast, Komga, Kapowarr, Houndarr, Stash, Mylar3 |
 | Downloaders | qBittorrent, Deluge, Transmission, SABnzbd, NZBGet, Flood, Autobrr, Qui, rTorrent, ruTorrent, pyLoad, SeedCross, bitmagnet |
 | Cloud | Nextcloud, Syncthing, File Browser, Rclone, MergerFS, Cloudplow, Paperless-ngx, Duplicati, Radicale, copyparty, Collabora Online (CODE) |
-| Network | WireGuard, Tailscale, Outline VPN, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel, Mumble, Tuwunel |
+| Network | WireGuard, Tailscale, Outline VPN, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel, Mumble, Tuwunel, UpSnap |
 | Security | Fail2ban, Vaultwarden |
 | Monitoring | Grafana, Prometheus, Netdata, Uptime Kuma, Scrutiny, GoAccess, changedetection.io |
 | Automation | Home Assistant, n8n, Node-RED, Dagu, OliveTin |
-| Utilities | Palate, Organizr, Notifiarr, noVNC, KasmVNC, McVNC, XRDP, X2Go, Kiwix, BookStack, Sshwifty, Stirling-PDF, Readeck, HomeBox, Actual Budget, Glance, PufferPanel |
+| Utilities | Palate, Organizr, Notifiarr, noVNC, KasmVNC, McVNC, XRDP, X2Go, Kiwix, BookStack, Sshwifty, Stirling-PDF, Readeck, HomeBox, Actual Budget, Glance, PufferPanel, Trilium Notes |
 | DevOps | Gitea, Gitea Pages, Opengist |
 
 Piped and Invidious are experimental and have [additional installation requirements](./experimental-youtube.md).
@@ -112,6 +112,41 @@ Piped and Invidious are experimental and have [additional installation requireme
 - Music is read from `/srv/music` by default (`[local] media_dir`, also the `[file] media_dirs` browse root). The directory must be readable by the `mopidy` user. `af-mopidy-scan.timer` rescans the library daily, and the installer starts one scan after install. Run `sudo systemctl start af-mopidy-scan.service` after adding music.
 - No web client is bundled, because the popular Iris client does not support Mopidy 4 yet. Control playback from an MPD client, or install a Mopidy 4 compatible web extension yourself. Mopidy starts without an audio device; local playback needs ALSA or PulseAudio access (the sandbox keeps `/dev/snd` reachable). Set `[audio] output` for streaming outputs such as Icecast or Snapcast.
 - AetherFlow keeps your edits to `/etc/mopidy/mopidy.conf` across updates and reinstalls, and rewrites only the HTTP port and bind address. Other managed keys are set only when missing. Ordinary uninstall keeps the configuration, library database, and playlists in `/var/lib/mopidy`. Explicit purge removes `/etc/mopidy`, `/var/lib/mopidy`, `/var/cache/mopidy`, and the `mopidy` account. Music in the media directory is never deleted.
+
+### UpSnap
+
+- Installs the static Linux `upsnap` binary with embedded SvelteKit UI (`amd64` or `arm64`) from `seriousm4x/UpSnap` GitHub Releases, verified fail-closed via GitHub release asset SHA-256 digest / `checksums.txt`. Supports both **Stable** and **Nightly (beta)** (`-beta.N` SemVer pre-releases) update channels. The version receipt lives at `/opt/upsnap/.af-version`.
+- Runs as `af-upsnap.service` under dedicated unprivileged user `upsnap` with `WorkingDirectory=/var/lib/upsnap`, `HOME=/var/lib/upsnap`, and a per-unit `af-systemd-sandbox` exception granting `CapabilityBoundingSet=CAP_NET_RAW`, `AmbientCapabilities=CAP_NET_RAW`, and `AF_PACKET` for privileged ICMP ping and `nmap` LAN discovery while keeping `NoNewPrivileges=yes` and `ProtectSystem=strict`.
+- Binds `127.0.0.1:8100` (or `AF_APP_PORT`) via `UPSNAP_HTTP_LISTEN` in `/etc/upsnap/upsnap.env` (`0640 root:upsnap`). **Open app** lands on `/` and readiness probes `/api/health`. PocketBase realtime updates use Server-Sent Events (`GET /api/realtime`).
+- Fresh installs run `upsnap migrate up --dir=/var/lib/upsnap/pb_data` and seed an initial PocketBase `_superusers` account (`<master_user>@<base_domain>` or `<master_user>@aetherflow.local`, overrideable via `AF_UPSNAP_ADMIN_EMAIL`) directly in SQLite using a bcrypt hash generated over stdin (keeping credentials off `/proc/<pid>/cmdline`; falls back to `derive_app_password upsnap` if password byte length is outside 10–72 bytes).
+- Configuration lives in `/etc/upsnap/upsnap.env` (extra variables are preserved across updates; leave `UPSNAP_INTERVAL`, `UPSNAP_SCAN_RANGE`, and `UPSNAP_WEBSITE_TITLE` unset unless you want them to overwrite UI settings on restart). PocketBase SQLite data lives in `/var/lib/upsnap/pb_data` and is snapshotted before updates for automatic rollback on migration or readiness failure.
+- Ordinary uninstall stops and removes `af-upsnap.service` and `/opt/upsnap` while retaining `/var/lib/upsnap` and `/etc/upsnap`. Explicit purge (`DELETE_DATA=true`) removes `/var/lib/upsnap`, `/etc/upsnap`, archive backups, and the `upsnap` user.
+
+### Stash
+
+- Installs the official static Linux binary (`stash-linux` on `amd64`, `stash-linux-arm64v8` on `arm64`) from [stashapp/stash](https://github.com/stashapp/stash/releases) into `/opt/stash/stash`, verified fail-closed against the GitHub Releases API SHA-256 asset digest (never relying on upstream's SHA-1-only `CHECKSUMS_SHA1`), alongside distribution `ffmpeg`/`ffprobe`. The receipt in `/opt/stash/.af-version` records the installed version.
+- Runs as `af-stash.service` under the dedicated `stash` system user with `ProtectSystem=strict` and `ReadWritePaths=/var/lib/stash` (plus optional media mounts via the production `go` sandbox). Listens on `127.0.0.1:9999` (or the allocated port), configured via `/etc/stash/stash.env` (`STASH_HOST`, `STASH_PORT`, `STASH_CONFIG_FILE`) and `/var/lib/stash/config.yml`; **Open app** lands on `/` with health checks on `/healthz`.
+- First-run admin login is pre-seeded non-interactively in `/var/lib/stash/config.yml` using the AetherFlow master username and a bcrypt hash of the master password (falling back to a derived password via `derive_app_password stash` only if the master password exceeds bcrypt's 72-byte limit), together with generated `jwt_secret_key` and `session_store_key` secrets. This skips the `/setup` wizard and prevents Stash's public-IP HTTP 403 block behind Apache. Leave `ffmpeg_path` and `ffprobe_path` unset so Stash resolves `/usr/bin/ffmpeg` and `/usr/bin/ffprobe` from `PATH`.
+- Mutable state and UI-managed settings live under `/var/lib/stash` (`config.yml`, `stash-go.sqlite`, `blobs`, `generated`, `cache`, `metadata`, `plugins`, `scrapers`, `backups`). Media library directories you add in Stash must be readable by the `stash` user. On Ubuntu 22.04, distribution `ffmpeg 4.4` is below Stash's preferred `ffprobe 5+`, so rotated-video side-data probing logs a warning while core scanning and playback still work.
+- Updates merge `/var/lib/stash/config.yml` without overwriting operator settings or credentials, stop `af-stash.service` to back up `stash-go.sqlite` (`-wal`/`-shm`), and automatically log in over loopback to run Stash's GraphQL `migrate` mutation whenever a release bumps the database schema (`NEEDS_MIGRATION` → `OK`), rolling back both binary and database if migration or readiness fails. If you change your Stash password in the UI, configure an `api_key` in `/var/lib/stash/config.yml` (or pass `AF_STASH_ADMIN_PASSWORD`) so future schema-bumping updates can authenticate automatically.
+- Tracks stable releases only (`latest_develop` is an overwritten rolling tag). Ordinary uninstall removes `/opt/stash` and `af-stash.service` while keeping `/var/lib/stash` and `/etc/stash`; explicit purge (`DELETE_DATA=true`) removes `/var/lib/stash`, `/etc/stash`, rollback backups, and the `stash` system user.
+
+### Mylar3
+
+- **Mylar3** ([MylarComics/mylar3](https://github.com/MylarComics/mylar3)) clones the verified Git release tag (`stable`) or `nightly` branch commit (`git_stage_exact_revision`), strips `.git` while preserving `.LAST_RELEASE`, `requirements.txt`, and `ascii_logo.nfo`, and installs hash-pinned Python dependencies into `/opt/mylar3/.venv` (keeping `pip` in the virtualenv as required by `Mylar.py`; version receipt `/opt/mylar3/.af-version`). Runs under hardened `af-mylar3.service` (`User=mylar3`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `CapabilityBoundingSet=`, `sandbox_profile: python`) with the built-in self-updater disabled.
+- Listens on loopback `127.0.0.1:8092` by default (`AF_APP_PORT`, or AetherFlow's allocated fallback port; upstream `8090` collides with Silo Server). **Open app** targets `/`; readiness checks target `/auth/login`.
+- **Authentication & configuration:** Configuration lives in `/etc/mylar3/config.ini` (`0600 mylar3:mylar3`) and SQLite state/logs/ComicTagger settings (`HOME=/var/lib/mylar3`) live in `/var/lib/mylar3`. Fresh installs enable forms authentication (`[Interface] authentication = 2`) seeded with AetherFlow's master credentials and pre-generate a 32-character `[API] api_key` for Prowlarr/download client integration (Mylar3 encrypts both in `config.ini` on first start). Configure your ComicVine API key in the web UI after installation.
+- **RAR/CBR archives:** Installs `unrar-free` and `unar` from Debian/Ubuntu main repositories and attempts non-free `unrar` when available. On minimal Debian hosts without the `non-free` archive enabled, RAR5 `.cbr` archives require enabling Debian `non-free` and installing `unrar`.
+- **Channels & lifecycle:** Supports **Stable** (tagged releases) and **Nightly** (`nightly` branch commits). Updates snapshot `/var/lib/mylar3`, `/etc/mylar3`, and `/opt/mylar3` before activation, preserve credentials, API key, database, and custom bind hosts, and roll back on readiness failure. Ordinary uninstall removes `/opt/mylar3` and the unit while keeping `/etc/mylar3`, `/var/lib/mylar3`, and the `mylar3` account; explicit purge (`DELETE_DATA=true`) removes them and rollback backups without touching external comic libraries.
+
+### Trilium Notes
+
+- Installs the official Linux server release tarball (`TriliumNotes-Server-v<ver>-linux-{x64,arm64}.tar.xz`, which bundles its own Node.js 24 runtime and portable `better-sqlite3` addon) from [TriliumNext/Trilium](https://github.com/TriliumNext/Trilium) after fail-closed SHA-256 verification against the GitHub release asset digest. Stable discovery filters out non-server `web-clipper-v*` tags and records the installed version in `/opt/trilium/.af-version`.
+- Runs as hardened `af-trilium.service` (`User=trilium`, `ProtectSystem=strict`, `ReadWritePaths=/var/lib/trilium`, sandbox profile `node` without `MemoryDenyWriteExecute` for V8 JIT).
+- Listens on loopback `127.0.0.1:8093` by default (avoiding the AetherFlow API port `8080`, configurable via `AF_APP_PORT`) with `trustedReverseProxy=loopback` in `/etc/trilium/config.ini`. **Open app** lands on `/` and readiness probes `/api/health-check`.
+- On first install, AetherFlow initializes the knowledge base and sets the instance password non-interactively over loopback using your AetherFlow master password (falling back to a deterministic `derive_app_password trilium` secret only if the master password is shorter than 4 characters or contains leading/trailing whitespace) so the subdomain is never exposed unauthenticated. Gateway forward-auth is not required so desktop and mobile sync clients can connect directly.
+- Configuration lives in `/etc/trilium/config.ini` and `/etc/trilium/trilium.env` (`0640 root:trilium`), and the SQLite knowledge base, session secret, and automatic backups live in `/var/lib/trilium`. Updates snapshot `/var/lib/trilium` alongside `/opt/trilium` so a failed migration rolls back cleanly, preserve operator edits in `/etc/trilium/config.ini` (synchronizing `[Network]` `host` and `port`), and retain an existing database and password.
+- Stable channel only (upstream's rolling `nightly` tag overwrites unversioned daily builds and database schema migrations are one-way). Ordinary uninstall removes `/opt/trilium` and `af-trilium.service` while retaining `/var/lib/trilium`, `/etc/trilium`, and the `trilium` user; explicit purge (`DELETE_DATA=true`) removes them and rollback backups.
 
 ### Mesh VPN & Subnet Routing
 
@@ -288,6 +323,7 @@ The table below lists each package's Nightly selector label and upstream track f
 | **Lidarr** (`lidarr`) | Nightly (develop branch) | GitHub pre-releases (`Lidarr/Lidarr`) — Lidarr develop builds. |
 | **Maintainerr** (`maintainerr`) | Nightly (development branch) | Git branch (`Maintainerr/Maintainerr`, `development`) — Every commit on Maintainerr's development branch. |
 | **McHub** (`mchub`) | Nightly | GitHub pre-releases (`McEveritts/McHub`) — McHub nightly pre-releases. |
+| **Mylar3** (`mylar3`) | Nightly (nightly branch) | Git branch (`MylarComics/mylar3`, `nightly`) — Every commit on Mylar3's nightly branch. |
 | **Netdata** (`netdata`) | Nightly (edge) | Official APT edge repository (`repository.netdata.cloud/repos/edge`) — Netdata's nightly edge packages. |
 | **Nextcloud** (`nextcloud`) | Nightly (beta / RC) | GitHub pre-releases (`nextcloud-releases/server`, `alpha`/`beta`/`rc` tags) — Nextcloud beta and release-candidate builds. |
 | **Notifiarr** (`notifiarr`) | Nightly (unstable) | Go Lift unstable APT feed (`packagecloud.io/golift/unstable/ubuntu`, `focal/main`) — Notifiarr unstable builds from Go Lift's package feed. |
@@ -304,6 +340,7 @@ The table below lists each package's Nightly selector label and upstream track f
 | **Tailscale** (`tailscale`) | Nightly (unstable) | Official APT unstable repository (`pkgs.tailscale.com/unstable`) — Tailscale's unstable track. |
 | **Tautulli** (`tautulli`) | Nightly (nightly branch) | Git branch (`Tautulli/Tautulli`, `nightly`) — Every commit on Tautulli's nightly branch. |
 | **The Lounge** (`thelounge`) | Nightly (pre-release) | GitHub pre-releases (`thelounge/thelounge`, `-pre.N`/`-rc.N` tags) — The Lounge pre-releases. |
+| **UpSnap** (`upsnap`) | Nightly (beta) | GitHub pre-releases (`seriousm4x/UpSnap`, `-beta.N` tags) — UpSnap beta pre-releases published ahead of minor releases. |
 | **Uptime Kuma** (`uptimekuma`) | Nightly (beta) | Git tags (`louislam/uptime-kuma`) — Uptime Kuma beta releases (currently the 3.0 line; v3 migration is irreversible). |
 | **Vaultwarden** (`vaultwarden`) | Nightly (testing) | GHCR OCI image (`ghcr.io/dani-garcia/vaultwarden:testing`) — Vaultwarden testing images built from main. |
 
@@ -393,6 +430,8 @@ The remaining 48 Marketplace packages do not display an **Update channel** selec
 | `radicale` | no pre-releases on PyPI or GitHub |
 | `nodered` | pre-releases stale since April 2026 (5.0.0-beta.6; npm `next` = `latest`) |
 | `sshwifty` | upstream ships only `-beta-release-prebuild` tags, which are already its Stable track |
+| `stash` | upstream's only pre-release is the rolling `latest_develop` tag overwritten in place with unversioned assets |
+| `trilium` | the nightly build is an unversioned rolling tag overwritten daily, and database migrations are one-way |
 
 ---
 

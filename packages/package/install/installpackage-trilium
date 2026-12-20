@@ -1,0 +1,641 @@
+#!/bin/bash
+# AetherFlow Package Installer: Trilium Notes (TriliumNext/Trilium)
+# Port: 8093 (default; configurable via AF_APP_PORT)
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="trilium"
+SERVICE_NAME="af-trilium"
+SERVICE_USER="trilium"
+GITHUB_REPOSITORY="TriliumNext/Trilium"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8093}}"
+export AF_APP_PORT="$APP_PORT"
+APP_INSTALL_DIR="/opt/trilium"
+APP_NODE_BIN="${APP_INSTALL_DIR}/node/bin/node"
+APP_ENTRY="${APP_INSTALL_DIR}/main.mjs"
+APP_RECEIPT="${APP_INSTALL_DIR}/.af-version"
+APP_DATA_DIR="/var/lib/trilium"
+APP_CONFIG_DIR="/etc/trilium"
+APP_CONFIG_FILE="${APP_CONFIG_DIR}/config.ini"
+APP_ENV_FILE="${APP_CONFIG_DIR}/trilium.env"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+if declare -F af_update_channel >/dev/null 2>&1; then
+    UPDATE_CHANNEL="$(af_update_channel)"
+    if [[ "$UPDATE_CHANNEL" != "stable" ]]; then
+        print_error "Trilium Notes only supports the stable update channel (got: ${UPDATE_CHANNEL})."
+        exit 1
+    fi
+fi
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) TR_ARCH="x64" ;;
+    arm64) TR_ARCH="arm64" ;;
+    *)
+        print_error "Unsupported architecture for Trilium Notes: ${ARCH} (upstream publishes linux-x64 and linux-arm64 server releases only)."
+        exit 1
+        ;;
+esac
+
+if ! AF_CHECK_BIND="${AF_BIND_ADDRESS:-}" python3 -I - <<'PYEOF'
+import os
+import re
+import sys
+
+bind = os.environ.get("AF_CHECK_BIND", "")
+if bind:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in bind) or not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,253}", bind):
+        sys.stderr.write("ERROR: Invalid AF_BIND_ADDRESS value\n")
+        raise SystemExit(1)
+PYEOF
+then
+    exit 1
+fi
+
+validate_config_paths "$APP_RECEIPT" "$APP_CONFIG_FILE" "$APP_ENV_FILE" "$UNIT_PATH"
+for path in "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$APP_CONFIG_DIR"; do
+    if [[ -L "$path" ]] || { [[ -e "$path" ]] && [[ ! -d "$path" ]]; }; then
+        print_error "Refusing unsafe or non-directory Trilium Notes path: $path"
+        exit 1
+    fi
+done
+if [[ -L "$APP_CONFIG_FILE" || -L "$APP_ENV_FILE" || -L "$APP_RECEIPT" || -L "$UNIT_PATH" ]]; then
+    print_error "Refusing symlinked Trilium Notes configuration path"
+    exit 1
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME}..."
+report_progress 15 "Installing dependencies for Trilium Notes..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar xz-utils python3 ca-certificates
+
+report_progress 30 "Resolving Trilium Notes server release (linux-${TR_ARCH})..."
+TR_RELEASE_JSON=""
+TR_VERSION=""
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    TR_VERSION="${AF_TARGET_VERSION#v}"
+    TR_VERSION="${TR_VERSION#V}"
+    if [[ ! "$TR_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        print_error "Invalid Trilium Notes target version: ${AF_TARGET_VERSION} (expected semantic version X.Y.Z)."
+        exit 1
+    fi
+    if ! TR_RELEASE_JSON="$(af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+        "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/v${TR_VERSION}")"; then
+        print_error "Failed to fetch Trilium Notes release metadata for v${TR_VERSION}."
+        exit 1
+    fi
+    if ! python3 -I -c '
+import json
+import sys
+
+ver, arch = sys.argv[1:3]
+rel = json.load(sys.stdin)
+if not isinstance(rel, dict) or rel.get("draft"):
+    sys.stderr.write(f"ERROR: Trilium Notes release v{ver} is invalid or draft\n")
+    raise SystemExit(1)
+want_asset = f"TriliumNotes-Server-v{ver}-linux-{arch}.tar.xz"
+assets = rel.get("assets") or []
+if not any(isinstance(a, dict) and a.get("name") == want_asset for a in assets):
+    sys.stderr.write(f"ERROR: Trilium Notes release v{ver} is missing asset {want_asset}\n")
+    raise SystemExit(1)
+' "$TR_VERSION" "$TR_ARCH" <<< "$TR_RELEASE_JSON"; then
+        print_error "Trilium Notes release v${TR_VERSION} does not publish a linux-${TR_ARCH} server archive."
+        exit 1
+    fi
+else
+    if ! TR_RELEASES_JSON="$(af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+        "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=50")"; then
+        print_error "Failed to query Trilium Notes GitHub releases for ${GITHUB_REPOSITORY}."
+        exit 1
+    fi
+    TR_PICKED="$(python3 -I -c '
+import json
+import re
+import sys
+
+arch = sys.argv[1]
+tag_re = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+releases = json.load(sys.stdin)
+if not isinstance(releases, list):
+    sys.stderr.write("ERROR: Unexpected GitHub releases payload for TriliumNext/Trilium\n")
+    raise SystemExit(1)
+
+best_key = None
+best_ver = None
+best_rel = None
+for rel in releases:
+    if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+        continue
+    tag = str(rel.get("tag_name") or "").strip()
+    match = tag_re.fullmatch(tag)
+    if not match:
+        continue
+    want_asset = f"TriliumNotes-Server-{tag}-linux-{arch}.tar.xz"
+    assets = rel.get("assets") or []
+    if not any(isinstance(a, dict) and a.get("name") == want_asset for a in assets):
+        continue
+    key = tuple(int(part) for part in match.groups())
+    if best_key is None or key > best_key:
+        best_key = key
+        best_ver = tag[1:]
+        best_rel = rel
+
+if best_rel is None:
+    sys.stderr.write(f"ERROR: No stable Trilium Notes server release found for linux-{arch}\n")
+    raise SystemExit(1)
+
+print(best_ver)
+print(json.dumps(best_rel, separators=(",", ":")))
+' "$TR_ARCH" <<< "$TR_RELEASES_JSON")"
+    TR_VERSION="${TR_PICKED%%$'\n'*}"
+    TR_RELEASE_JSON="${TR_PICKED#*$'\n'}"
+fi
+
+if [[ -z "$TR_VERSION" || ! "$TR_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    print_error "Resolved invalid Trilium Notes version: ${TR_VERSION}"
+    exit 1
+fi
+
+TR_ARCHIVE_ROOT="TriliumNotes-Server-${TR_VERSION}-linux-${TR_ARCH}"
+TR_ASSET="TriliumNotes-Server-v${TR_VERSION}-linux-${TR_ARCH}.tar.xz"
+TR_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${TR_VERSION}/${TR_ASSET}"
+
+report_progress 45 "Downloading and verifying Trilium Notes v${TR_VERSION}..."
+SCRATCH_DIR="/var/tmp"
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    SCRATCH_DIR="${AF_JOB_SCRATCH_ROOT}"
+fi
+mkdir -p "$SCRATCH_DIR"
+TMP_TAR="$(mktemp "${SCRATCH_DIR}/${PACKAGE_NAME}-XXXXXX.tar.xz")"
+PREPARED_DIR=""
+cleanup_trilium_stage() {
+    rm -f -- "${TMP_TAR:-}"
+    if [[ -n "${PREPARED_DIR:-}" && -d "$PREPARED_DIR" ]]; then
+        rm -rf -- "$PREPARED_DIR"
+    fi
+}
+trap cleanup_trilium_stage EXIT
+
+af_logged download_file_with_release_json "$TR_RELEASE_JSON" "$TR_URL" "$TMP_TAR"
+af_validate_tar_archive --allow-intra-symlinks --strip-components=1 "$TMP_TAR"
+
+if ! python3 -I - "$TMP_TAR" "$TR_ARCHIVE_ROOT" <<'PYEOF'
+import sys
+import tarfile
+
+archive, root = sys.argv[1:3]
+required = {
+    f"{root}/node/bin/node",
+    f"{root}/main.mjs",
+    f"{root}/trilium.sh",
+}
+with tarfile.open(archive, "r:xz") as release:
+    for member in release.getmembers():
+        name = member.name.removeprefix("./").rstrip("/")
+        if name in required and member.isfile() and member.size > 0:
+            required.discard(name)
+if required:
+    sys.stderr.write("ERROR: Trilium Notes release archive is missing: " + ", ".join(sorted(required)) + "\n")
+    raise SystemExit(1)
+PYEOF
+then
+    print_error "The Trilium Notes v${TR_VERSION} release archive does not have the expected layout."
+    exit 1
+fi
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+
+mkdir -p -m 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+chown -h "$SERVICE_USER:$SERVICE_USER" "$APP_DATA_DIR"
+chown -h "root:$SERVICE_USER" "$APP_CONFIG_DIR"
+chmod 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+
+report_progress 60 "Staging Trilium Notes v${TR_VERSION} server and bundled Node.js runtime..."
+mkdir -p -m 0755 "$(dirname "$APP_INSTALL_DIR")"
+PREPARED_DIR="$(mktemp -d "${APP_INSTALL_DIR}.af-stage.XXXXXX")"
+chmod 0755 "$PREPARED_DIR"
+(
+    umask 022
+    tar -xJf "$TMP_TAR" --strip-components=1 --no-same-owner --no-same-permissions -C "$PREPARED_DIR"
+)
+rm -f -- "$TMP_TAR"
+TMP_TAR=""
+chmod -R go-w,a+rX "$PREPARED_DIR"
+chmod 0755 "$PREPARED_DIR/node/bin/node" "$PREPARED_DIR/trilium.sh"
+
+# stage_app_archive takes ownership of PREPARED_DIR, stops af-trilium, snapshots /var/lib/trilium (including document.db*)
+# and /etc/trilium alongside /opt/trilium, and installs the rollback EXIT trap.
+stage_app_archive "$PREPARED_DIR" "$APP_INSTALL_DIR" "node/bin/node" "$APP_DATA_DIR" "$SERVICE_NAME" "." "$APP_CONFIG_DIR"
+PREPARED_DIR=""
+chown -hRP "root:root" "$APP_INSTALL_DIR"
+chmod -R go-w,a+rX "$APP_INSTALL_DIR"
+chmod 0755 "$APP_INSTALL_DIR" "$APP_NODE_BIN" "${APP_INSTALL_DIR}/trilium.sh"
+queue_app_version "$APP_RECEIPT" "$TR_VERSION"
+
+report_progress 75 "Configuring Trilium Notes on port ${APP_PORT}..."
+BIND_HOST="$(AF_TR_BIND="${AF_BIND_ADDRESS:-}" safe_config_python "$APP_CONFIG_FILE" "$APP_PORT" <<'PYEOF'
+import os
+import re
+import sys
+
+ini_path, app_port_raw = sys.argv[1:3]
+app_port = int(app_port_raw)
+HOST_RE = re.compile(r"^[A-Za-z0-9_.:\[\]-]{1,253}$")
+SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+KV_RE = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)(\s*=\s*)(.*)$")
+
+
+def normalize_host(raw):
+    host = (raw or "").strip().strip("'\"")
+    if not host or not HOST_RE.fullmatch(host):
+        return "127.0.0.1"
+    if host.startswith("[") and host.endswith("]"):
+        inner = host[1:-1]
+        if ":" in inner:
+            return inner
+    return host
+
+
+def parse_ini_sections(lines):
+    sections = {}
+    current = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        sec_match = SECTION_RE.match(line)
+        if sec_match:
+            sec_name = sec_match.group(1).strip()
+            sec_key = sec_name.lower()
+            if sec_key not in sections:
+                sections[sec_key] = {"header": idx, "end": idx + 1, "keys": {}}
+            current = sec_key
+            continue
+        if current is not None:
+            sections[current]["end"] = idx + 1
+            kv_match = KV_RE.match(line)
+            if kv_match:
+                key = kv_match.group(2).strip()
+                val = kv_match.group(4).strip()
+                sections[current]["keys"][key.lower()] = (idx, key, val)
+    return sections
+
+
+def upsert_key(lines, section_name, key_name, value, only_if_missing=False):
+    sections = parse_ini_sections(lines)
+    sec_key = section_name.lower()
+    if sec_key not in sections:
+        if lines and lines[-1].strip() != "":
+            lines.append("")
+        lines.append(f"[{section_name}]")
+        lines.append(f"{key_name}={value}")
+        return
+    sec = sections[sec_key]
+    existing = sec["keys"].get(key_name.lower())
+    if existing is not None:
+        if only_if_missing:
+            return
+        idx, orig_key, _ = existing
+        lines[idx] = f"{orig_key}={value}"
+        return
+    insert_at = sec["end"]
+    lines.insert(insert_at, f"{key_name}={value}")
+
+
+with ManagedConfig(ini_path) as managed:
+    existing_text = managed.read_text() if managed.metadata is not None else ""
+    lines = existing_text.splitlines() if existing_text else []
+    sections = parse_ini_sections(lines)
+
+    existing_host = ""
+    net_sec = sections.get("network")
+    if net_sec and "host" in net_sec["keys"]:
+        existing_host = net_sec["keys"]["host"][2]
+
+    bind_override = os.environ.get("AF_TR_BIND", "").strip()
+    bind_host = normalize_host(bind_override) if bind_override else normalize_host(existing_host)
+
+    if not lines:
+        lines = [
+            "# Managed by AetherFlow for Trilium Notes.",
+            "# [Network] host and port are synchronized on install/update; other edits are preserved.",
+            "",
+            "[General]",
+            "noAuthentication=false",
+            "noBackup=false",
+            "",
+            "[Network]",
+            f"host={bind_host}",
+            f"port={app_port}",
+            "https=false",
+            "trustedReverseProxy=loopback",
+        ]
+    else:
+        upsert_key(lines, "General", "noAuthentication", "false", only_if_missing=True)
+        upsert_key(lines, "General", "noBackup", "false", only_if_missing=True)
+        upsert_key(lines, "Network", "host", bind_host, only_if_missing=False)
+        upsert_key(lines, "Network", "port", str(app_port), only_if_missing=False)
+        upsert_key(lines, "Network", "https", "false", only_if_missing=True)
+        upsert_key(lines, "Network", "trustedReverseProxy", "loopback", only_if_missing=True)
+
+    managed.write_text("\n".join(lines).rstrip("\n") + "\n", 0o640)
+    print(bind_host)
+PYEOF
+)"
+chown -h "root:${SERVICE_USER}" "$APP_CONFIG_FILE"
+chmod 0640 "$APP_CONFIG_FILE"
+
+safe_config_python "$APP_ENV_FILE" "$APP_DATA_DIR" "$APP_CONFIG_FILE" <<'PYEOF'
+import re
+import sys
+
+env_path, data_dir, config_file = sys.argv[1:4]
+
+
+def parse_env(text):
+    lines = text.splitlines()
+    key_lines = {}
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[7:].strip()
+        if "=" not in stripped:
+            continue
+        key, _ = stripped.split("=", 1)
+        key = key.strip()
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            key_lines[key] = idx
+    return lines, key_lines
+
+
+with ManagedConfig(env_path) as managed:
+    existing_text = managed.read_text() if managed.metadata is not None else ""
+    lines, key_lines = parse_env(existing_text)
+    if not lines:
+        lines = [
+            "# Managed by AetherFlow for Trilium Notes.",
+            "# Network bind host and port live in /etc/trilium/config.ini.",
+        ]
+    for key, value in (
+        ("TRILIUM_DATA_DIR", data_dir),
+        ("TRILIUM_CONFIG_INI_PATH", config_file),
+    ):
+        rendered = f"{key}={value}"
+        if key in key_lines:
+            lines[key_lines[key]] = rendered
+        else:
+            key_lines[key] = len(lines)
+            lines.append(rendered)
+    managed.write_text("\n".join(lines).rstrip("\n") + "\n", 0o640)
+PYEOF
+chown -h "root:${SERVICE_USER}" "$APP_ENV_FILE"
+chmod 0640 "$APP_ENV_FILE"
+
+report_progress 82 "Configuring and starting ${SERVICE_NAME}.service on port ${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=Trilium Notes Knowledge Base Server (AetherFlow Managed)
+Documentation=https://github.com/TriliumNext/Trilium
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${APP_INSTALL_DIR}
+EnvironmentFile=${APP_ENV_FILE}
+ExecStart=${APP_NODE_BIN} ${APP_ENTRY}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+READY_TARGET="/api/health-check"
+BOOTSTRAP_HOST="127.0.0.1"
+case "$BIND_HOST" in
+    127.0.0.1|0.0.0.0|"")
+        READY_TARGET="/api/health-check"
+        BOOTSTRAP_HOST="127.0.0.1"
+        ;;
+    ::|"[::]"|::1|"[::1]")
+        READY_TARGET="http://[::1]:${APP_PORT}/api/health-check"
+        BOOTSTRAP_HOST="[::1]"
+        ;;
+    *:*)
+        READY_TARGET="http://[${BIND_HOST}]:${APP_PORT}/api/health-check"
+        BOOTSTRAP_HOST="[${BIND_HOST}]"
+        ;;
+    *)
+        READY_TARGET="http://${BIND_HOST}:${APP_PORT}/api/health-check"
+        BOOTSTRAP_HOST="${BIND_HOST}"
+        ;;
+esac
+
+report_progress 90 "Waiting for Trilium Notes readiness..."
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READY_TARGET"
+
+report_progress 95 "Ensuring Trilium Notes instance password is initialized..."
+TRILIUM_SEED_PASS="${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}"
+TRILIUM_PASSWORD_SOURCE="master"
+TRILIUM_TRIMMED="$(printf '%s' "$TRILIUM_SEED_PASS" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+if [[ -z "$TRILIUM_TRIMMED" || "${#TRILIUM_TRIMMED}" -lt 4 || "$TRILIUM_TRIMMED" != "$TRILIUM_SEED_PASS" ]]; then
+    TRILIUM_SEED_PASS="$(derive_app_password "$PACKAGE_NAME")"
+    TRILIUM_PASSWORD_SOURCE="derived"
+fi
+
+if [[ -z "$TRILIUM_SEED_PASS" ]]; then
+    print_error "Unable to determine initial password for Trilium Notes."
+    exit 1
+fi
+
+AF_TRILIUM_BOOTSTRAP_HOST="$BOOTSTRAP_HOST" \
+AF_TRILIUM_BOOTSTRAP_PORT="$APP_PORT" \
+AF_TRILIUM_SEED_PASS="$TRILIUM_SEED_PASS" \
+af_logged python3 -I - <<'PYEOF'
+import ipaddress
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def verify_loopback(host_raw):
+    bare = host_raw.strip()
+    if bare.startswith("[") and bare.endswith("]"):
+        bare = bare[1:-1]
+    if bare == "localhost":
+        return
+    try:
+        addr = ipaddress.ip_address(bare)
+    except ValueError as exc:
+        raise SystemExit(f"Refusing non-loopback Trilium bootstrap host: {host_raw}") from exc
+    if not addr.is_loopback:
+        raise SystemExit(f"Refusing non-loopback Trilium bootstrap host: {host_raw}")
+
+
+host = os.environ["AF_TRILIUM_BOOTSTRAP_HOST"]
+port = int(os.environ["AF_TRILIUM_BOOTSTRAP_PORT"])
+password = os.environ["AF_TRILIUM_SEED_PASS"]
+verify_loopback(host)
+
+base_url = f"http://{host}:{port}"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
+
+
+def request_raw(method, path, payload=None, timeout=15):
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base_url + path, data=data, headers=headers, method=method)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as err:
+        body = err.read() if err.fp is not None else b""
+        return err.code, dict(err.headers.items()), body
+
+
+def location_is_login(headers):
+    loc = ""
+    for key, value in headers.items():
+        if key.lower() == "location":
+            loc = value.strip()
+            break
+    return loc in ("login", "./login", "/login") or loc.endswith("/login") or loc.startswith(("login?", "./login?", "/login?"))
+
+
+status_code, _, body = request_raw("GET", "/api/setup/status")
+if status_code != 200:
+    raise SystemExit(f"Trilium /api/setup/status failed with HTTP {status_code}")
+
+status_data = json.loads(body.decode("utf-8"))
+is_initialized = bool(status_data.get("isInitialized"))
+
+if not is_initialized:
+    if status_data.get("hasExistingData") or status_data.get("authRequired"):
+        raise SystemExit(
+            "Trilium reports uninitialized setup with existing data; refusing to overwrite existing knowledge base."
+        )
+    init_code, _, _ = request_raw("POST", "/api/setup/new-document", payload={}, timeout=60)
+    if init_code not in (200, 204):
+        raise SystemExit(f"Trilium /api/setup/new-document failed with HTTP {init_code}")
+
+    for _ in range(20):
+        st_code, _, st_body = request_raw("GET", "/api/setup/status")
+        if st_code == 200 and json.loads(st_body.decode("utf-8")).get("isInitialized"):
+            is_initialized = True
+            break
+        time.sleep(0.5)
+    if not is_initialized:
+        raise SystemExit("Trilium database did not finish initializing after /api/setup/new-document")
+
+probe_code, probe_headers, _ = request_raw("GET", "/set-password")
+if probe_code in (301, 302, 303, 307, 308) and location_is_login(probe_headers):
+    raise SystemExit(0)
+
+set_code, set_headers, _ = request_raw(
+    "POST",
+    "/set-password",
+    payload={"password1": password, "password2": password},
+    timeout=30,
+)
+if set_code not in (200, 204, 301, 302, 303, 307, 308):
+    raise SystemExit(f"Trilium /set-password failed with HTTP {set_code}")
+
+verify_code, verify_headers, _ = request_raw("GET", "/set-password")
+if not (verify_code in (301, 302, 303, 307, 308) and location_is_login(verify_headers)):
+    raise SystemExit(f"Trilium password verification check failed (HTTP {verify_code})")
+PYEOF
+unset TRILIUM_SEED_PASS TRILIUM_TRIMMED
+
+commit_app_versions
+chmod 0644 "$APP_RECEIPT"
+write_lock "$PACKAGE_NAME"
+if [[ "$TRILIUM_PASSWORD_SOURCE" == "derived" ]]; then
+    report_progress 100 "Trilium Notes v${TR_VERSION} installed on ${BIND_HOST}:${APP_PORT} (initialized with derived app password)."
+else
+    report_progress 100 "Trilium Notes v${TR_VERSION} installed on ${BIND_HOST}:${APP_PORT}. Sign in with your AetherFlow master password."
+fi
+log_info "${PACKAGE_NAME} installed successfully"

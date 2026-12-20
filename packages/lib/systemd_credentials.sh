@@ -240,6 +240,10 @@ resolve_app_readiness_path() {
         n8n*) printf '%s\n' /healthz ;;
         mopidy*) printf '%s\n' /mopidy/ ;;
         nextcloud*) printf '%s\n' /status.php ;;
+        upsnap*) printf '%s\n' /api/health ;;
+        stash*) printf '%s\n' /healthz ;;
+        mylar3*) printf '%s\n' /auth/login ;;
+        trilium*) printf '%s\n' /api/health-check ;;
         *) printf '%s\n' "${explicit_path:-/}" ;;
     esac
 }

@@ -1252,5 +1252,49 @@
         "service_name": "af-sshwifty",
         "default_port": 8530,
         "web_path": "/"
+    },
+    {
+        "name": "upsnap",
+        "label": "UpSnap",
+        "description": "Simple Wake-on-LAN dashboard and LAN device status monitor with scheduled ping, port checks, and network discovery.",
+        "lock_file": "/install/.upsnap.lock",
+        "category": "Network",
+        "service_type": "systemd",
+        "service_name": "af-upsnap",
+        "default_port": 8100,
+        "web_path": "/"
+    },
+    {
+        "name": "stash",
+        "label": "Stash",
+        "description": "Self-hosted media organizer and player for local video, image, and gallery collections with metadata scraping, previews, and tagging.",
+        "lock_file": "/install/.stash.lock",
+        "category": "Media",
+        "service_type": "systemd",
+        "service_name": "af-stash",
+        "default_port": 9999,
+        "web_path": "/"
+    },
+    {
+        "name": "mylar3",
+        "label": "Mylar3",
+        "description": "Automated comic book (CBR/CBZ) downloader and library organizer for Usenet and torrents.",
+        "lock_file": "/install/.mylar3.lock",
+        "category": "Media",
+        "service_type": "systemd",
+        "service_name": "af-mylar3",
+        "default_port": 8092,
+        "web_path": "/"
+    },
+    {
+        "name": "trilium",
+        "label": "Trilium Notes",
+        "description": "Self-hosted hierarchical personal knowledge base with rich-text/Markdown notes, encryption, scripting, and desktop/mobile sync.",
+        "lock_file": "/install/.trilium.lock",
+        "category": "Utilities",
+        "service_type": "systemd",
+        "service_name": "af-trilium",
+        "default_port": 8093,
+        "web_path": "/"
     }
 ]

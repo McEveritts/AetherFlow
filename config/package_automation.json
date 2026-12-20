@@ -2748,5 +2748,101 @@
     "sandbox_service_units": [
       "af-changedetection.service"
     ]
+  },
+  "upsnap": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "seriousm4x/UpSnap",
+    "version_command": [
+      "cat",
+      "/opt/upsnap/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/upsnap"
+    ],
+    "sandbox_service_units": [
+      "af-upsnap.service"
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta)",
+        "description": "UpSnap beta pre-releases published ahead of minor releases.",
+        "tag_pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-beta\\.[0-9]+)?$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
+  },
+  "stash": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "stashapp/stash",
+    "version_command": [
+      "cat",
+      "/opt/stash/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/stash",
+      "{{SERVICE_HOME}}",
+      "-/mnt",
+      "-/media",
+      "-/srv",
+      "-/downloads",
+      "-/mnt/unionfs"
+    ],
+    "sandbox_service_units": [
+      "af-stash.service"
+    ]
+  },
+  "mylar3": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "MylarComics/mylar3",
+    "version_command": [
+      "cat",
+      "/opt/mylar3/.af-version"
+    ],
+    "sandbox_profile": "python",
+    "sandbox_rw_paths": [
+      "/var/lib/mylar3",
+      "/etc/mylar3",
+      "-/mnt",
+      "-/media",
+      "-/srv",
+      "-/downloads",
+      "-/mnt/unionfs"
+    ],
+    "sandbox_service_units": [
+      "af-mylar3.service"
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (nightly branch)",
+        "description": "Every commit on Mylar3's nightly branch.",
+        "update_source": "git",
+        "update_repo_url": "https://github.com/MylarComics/mylar3.git",
+        "update_branch": "nightly",
+        "version_scheme": "commit",
+        "comparable_with_stable": false
+      }
+    }
+  },
+  "trilium": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "TriliumNext/Trilium",
+    "version_command": [
+      "cat",
+      "/opt/trilium/.af-version"
+    ],
+    "sandbox_profile": "node",
+    "sandbox_rw_paths": [
+      "/var/lib/trilium"
+    ],
+    "sandbox_service_units": [
+      "af-trilium.service"
+    ]
   }
 }

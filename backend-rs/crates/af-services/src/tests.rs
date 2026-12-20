@@ -720,10 +720,10 @@ async fn test_shared_vhost_stop_rejected_and_supports_dynamic_port_accurate() {
 #[test]
 fn test_gitea_pages_service_metadata_and_blueprint_contract() {
     let catalog: Vec<Package> = serde_json::from_str(EMBEDDED_PACKAGES_JSON).unwrap();
-    assert_eq!(catalog.len(), 118, "expected 118 embedded catalog packages");
+    assert_eq!(catalog.len(), 122, "expected 122 embedded catalog packages");
     let automation: HashMap<String, PackageAutomation> =
         serde_json::from_str(EMBEDDED_AUTOMATION_JSON).unwrap();
-    assert_eq!(automation.len(), 118, "expected 118 automation entries");
+    assert_eq!(automation.len(), 122, "expected 122 automation entries");
 
     let pkg = catalog
         .iter()

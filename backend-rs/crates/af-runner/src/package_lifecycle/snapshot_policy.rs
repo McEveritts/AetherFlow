@@ -116,6 +116,12 @@ impl RuntimeFilter {
                 Self::BulkPayload(&["servers", "backups", "cache", "binaries"])
             }
             ("changedetection", Some("var/lib/changedetection")) => Self::Changedetection,
+            // Regenerable previews/transcodes and scraped image blobs can be many GB;
+            // the installer backs up stash-go.sqlite itself before migrations.
+            ("stash", Some("var/lib/stash")) => Self::BulkPayload(&["generated", "cache", "blobs"]),
+            // Trilium's own rotating database backups duplicate document.db.
+            ("trilium", Some("var/lib/trilium")) => Self::BulkPayload(&["backup", "log"]),
+            ("mylar3", Some("var/lib/mylar3")) => Self::BulkPayload(&["cache", "logs"]),
             _ => Self::None,
         }
     }
@@ -583,6 +589,9 @@ mod tests {
             ("tuwunel", "var/lib/tuwunel", &["CURRENT", "MANIFEST-000005"], &["media/abc123"]),
             ("pufferpanel", "var/lib/pufferpanel", &["database.db", "sftp.key", "config/settings.json"], &["servers/abc/world/level.dat", "backups/abc/1.tar.gz", "cache/x.jar", "binaries/java/bin/java"]),
             ("kiwix", "var/lib/kiwix", &["library.xml"], &["zim/wikipedia_en_all.zim"]),
+            ("stash", "var/lib/stash", &["config.yml", "stash-go.sqlite", "stash-go.sqlite-wal", "plugins/p/p.yml", "scrapers/s.yml"], &["generated/screenshots/a.jpg", "cache/x", "blobs/ab/cd/ef"]),
+            ("trilium", "var/lib/trilium", &["document.db", "document.db-wal", "session_secret.txt"], &["backup/backup-daily.db", "log/trilium-2026-12-20.log"]),
+            ("mylar3", "var/lib/mylar3", &["mylar.db", ".ComicTagger/settings"], &["cache/covers/1.jpg", "logs/mylar.log"]),
             ("mediamtx", "var/lib/mediamtx", &["state.json"], &["recordings/cam/2026-12-17_10-00-00.mp4"]),
             ("bookstack", "var/lib/bookstack", &[".env", "themes/custom/functions.php"], &["storage-uploads/files/a.pdf", "public-uploads/images/a.png", "backups/pre-update-database.sql"]),
             ("bookstack", "var/www/bookstack", &[".env", "themes/custom/functions.php"], &["storage/uploads/files/a.pdf", "public/uploads/images/a.png"]),

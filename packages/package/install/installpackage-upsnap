@@ -1,0 +1,506 @@
+#!/bin/bash
+# AetherFlow Package Installer: UpSnap
+# Port: 8100 (default; configurable via AF_APP_PORT)
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="upsnap"
+SERVICE_NAME="af-upsnap"
+SERVICE_USER="upsnap"
+GITHUB_REPOSITORY="seriousm4x/UpSnap"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8100}}"
+export AF_APP_PORT="$APP_PORT"
+export AF_VERSION_SCHEME="${AF_VERSION_SCHEME:-semver}"
+APP_INSTALL_DIR="/opt/upsnap"
+APP_BINARY="${APP_INSTALL_DIR}/upsnap"
+APP_RECEIPT="${APP_INSTALL_DIR}/.af-version"
+APP_DATA_DIR="/var/lib/upsnap"
+APP_PB_DATA_DIR="${APP_DATA_DIR}/pb_data"
+APP_PB_DB="${APP_PB_DATA_DIR}/data.db"
+APP_CONFIG_DIR="/etc/upsnap"
+APP_ENV_FILE="${APP_CONFIG_DIR}/upsnap.env"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+UPDATE_CHANNEL="$(af_update_channel)"
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) UPSNAP_ARCH="amd64" ;;
+    arm64) UPSNAP_ARCH="arm64" ;;
+    *)
+        print_error "Unsupported architecture for UpSnap: ${ARCH} (upstream publishes linux_amd64 and linux_arm64 releases only)."
+        exit 1
+        ;;
+esac
+
+if ! AF_CHECK_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_CHECK_EMAIL="${AF_UPSNAP_ADMIN_EMAIL:-}" \
+    AF_CHECK_LOG_LEVEL="${AF_UPSNAP_LOG_LEVEL:-}" \
+    python3 -I - <<'PYEOF'
+import os
+import re
+import sys
+
+
+def has_bad_chars(value):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+bind = os.environ.get("AF_CHECK_BIND", "")
+if bind:
+    if has_bad_chars(bind) or not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,253}", bind):
+        sys.stderr.write("ERROR: Invalid AF_BIND_ADDRESS value\n")
+        raise SystemExit(1)
+
+email = os.environ.get("AF_CHECK_EMAIL", "").strip()
+if email:
+    if has_bad_chars(email) or not re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", email):
+        sys.stderr.write("ERROR: Invalid AF_UPSNAP_ADMIN_EMAIL value\n")
+        raise SystemExit(1)
+
+log_level = os.environ.get("AF_CHECK_LOG_LEVEL", "").strip()
+if log_level and log_level.upper() not in ("DEBUG", "INFO", "WARN", "ERROR", "OFF"):
+    sys.stderr.write("ERROR: Invalid AF_UPSNAP_LOG_LEVEL (expected DEBUG, INFO, WARN, ERROR, or OFF)\n")
+    raise SystemExit(1)
+PYEOF
+then
+    exit 1
+fi
+
+validate_config_paths "$APP_RECEIPT" "$APP_ENV_FILE" "$UNIT_PATH" "$APP_PB_DB"
+for path in "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config" "$APP_CONFIG_DIR"; do
+    if [[ -L "$path" ]] || { [[ -e "$path" ]] && [[ ! -d "$path" ]]; }; then
+        print_error "Refusing unsafe or non-directory UpSnap path: $path"
+        exit 1
+    fi
+done
+if [[ -L "$APP_ENV_FILE" || -L "$APP_RECEIPT" || -L "$UNIT_PATH" || -L "$APP_PB_DB" ]]; then
+    print_error "Refusing symlinked UpSnap configuration or database path"
+    exit 1
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME}..."
+report_progress 15 "Installing dependencies for UpSnap..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl python3 ca-certificates apache2-utils nmap
+
+report_progress 30 "Resolving UpSnap release (linux_${UPSNAP_ARCH}, channel=${UPDATE_CHANNEL})..."
+UPSNAP_RELEASE_JSON=""
+UPSNAP_TAG_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$'
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        UPSNAP_VERSION="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$UPSNAP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ || "$UPSNAP_VERSION" == *..* ]]; then
+            print_error "Invalid UpSnap nightly target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        UPSNAP_RELEASE_JSON="$(af_github_latest_release_json "${GITHUB_REPOSITORY}" "$UPSNAP_TAG_PATTERN")"
+        UPSNAP_VERSION="$(python3 -I -c '
+import json, re, sys
+arch, tag_re = sys.argv[1], re.compile(sys.argv[2])
+rel = json.load(sys.stdin)
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag) or ".." in tag:
+    sys.stderr.write(f"ERROR: Invalid UpSnap release tag: {tag}\n")
+    raise SystemExit(1)
+want_asset = f"UpSnap_{tag}_linux_{arch}.zip"
+asset = next((a for a in rel.get("assets") or [] if a.get("name") == want_asset), None)
+if not asset:
+    sys.stderr.write(f"ERROR: UpSnap release {tag} is missing asset {want_asset}\n")
+    raise SystemExit(1)
+print(tag)
+' "$UPSNAP_ARCH" "$UPSNAP_TAG_PATTERN" <<< "$UPSNAP_RELEASE_JSON")"
+    fi
+else
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        UPSNAP_VERSION="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+        if [[ ! "$UPSNAP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$UPSNAP_VERSION" == *..* ]]; then
+            print_error "Invalid UpSnap stable target version: ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        UPSNAP_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "5.7.5")"
+        UPSNAP_VERSION="${UPSNAP_VERSION#v}"
+        UPSNAP_VERSION="${UPSNAP_VERSION#V}"
+        if [[ ! "$UPSNAP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$UPSNAP_VERSION" == *..* ]]; then
+            print_error "Resolved invalid UpSnap version: ${UPSNAP_VERSION}"
+            exit 1
+        fi
+    fi
+fi
+
+UPSNAP_ASSET="UpSnap_${UPSNAP_VERSION}_linux_${UPSNAP_ARCH}.zip"
+UPSNAP_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${UPSNAP_VERSION}/${UPSNAP_ASSET}"
+
+report_progress 45 "Downloading and verifying UpSnap ${UPSNAP_VERSION}..."
+SCRATCH_DIR="/var/tmp"
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    SCRATCH_DIR="${AF_JOB_SCRATCH_ROOT}"
+fi
+mkdir -p "$SCRATCH_DIR"
+TMP_ZIP="$(mktemp "${SCRATCH_DIR}/${PACKAGE_NAME}-XXXXXX.zip")"
+TMP_STAGE="$(mktemp -d "${SCRATCH_DIR}/${PACKAGE_NAME}-extract-XXXXXX")"
+trap 'rm -f -- "${TMP_ZIP:-}"; [[ -z "${TMP_STAGE:-}" ]] || rm -rf -- "${TMP_STAGE}"' EXIT
+if [[ -z "$UPSNAP_RELEASE_JSON" ]]; then
+    UPSNAP_RELEASE_JSON="$(af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 20 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${UPSNAP_VERSION}" || true)"
+fi
+af_logged download_file_with_release_json "$UPSNAP_RELEASE_JSON" "$UPSNAP_URL" "$TMP_ZIP"
+af_extract_zip_archive "$TMP_ZIP" "$TMP_STAGE"
+rm -f -- "$TMP_ZIP"
+TMP_ZIP=""
+if [[ ! -s "${TMP_STAGE}/upsnap" || -L "${TMP_STAGE}/upsnap" ]]; then
+    print_error "The UpSnap ${UPSNAP_VERSION} release archive does not contain the expected upsnap binary."
+    exit 1
+fi
+chmod 0755 "${TMP_STAGE}/upsnap"
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+
+# Pre-create pb_data and .config so StartPocketBase() finds ./pb_data from WorkingDirectory
+# and never attempts to create os.UserConfigDir()/upsnap outside ReadWritePaths.
+mkdir -p -m 0750 "$APP_DATA_DIR" "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config" "$APP_CONFIG_DIR"
+chown -h "$SERVICE_USER:$SERVICE_USER" "$APP_DATA_DIR" "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config"
+chown -h "root:$SERVICE_USER" "$APP_CONFIG_DIR"
+chmod 0750 "$APP_DATA_DIR" "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config" "$APP_CONFIG_DIR"
+
+report_progress 60 "Staging UpSnap ${UPSNAP_VERSION} binary and snapshotting pb_data..."
+stage_app_archive "$TMP_STAGE" "$APP_INSTALL_DIR" "upsnap" "$APP_DATA_DIR" "$SERVICE_NAME" "." "$APP_CONFIG_DIR"
+TMP_STAGE=""
+chown -hRP "root:root" "$APP_INSTALL_DIR"
+chmod -R go-w,a+rX "$APP_INSTALL_DIR"
+chmod 0755 "$APP_INSTALL_DIR" "$APP_BINARY"
+queue_app_version "$APP_RECEIPT" "$UPSNAP_VERSION"
+
+report_progress 70 "Running UpSnap migrations and seeding superuser account..."
+if ! ( cd "$APP_DATA_DIR" && af_logged timeout --kill-after=1s 30s runuser -u "$SERVICE_USER" -- env "HOME=${APP_DATA_DIR}" "XDG_CONFIG_HOME=${APP_DATA_DIR}/.config" "$APP_BINARY" migrate up "--dir=${APP_PB_DATA_DIR}" ); then
+    print_error "UpSnap database migration failed."
+    exit 1
+fi
+
+BASE_DOMAIN="$(get_base_domain || true)"
+UPSNAP_ADMIN_EMAIL="${AF_UPSNAP_ADMIN_EMAIL:-}"
+if [[ -z "$UPSNAP_ADMIN_EMAIL" ]]; then
+    UPSNAP_LOCAL_USER="${MASTER_USER:-admin}"
+    if [[ "$UPSNAP_LOCAL_USER" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+        UPSNAP_ADMIN_EMAIL="$UPSNAP_LOCAL_USER"
+    else
+        UPSNAP_LOCAL_USER="${UPSNAP_LOCAL_USER//[^A-Za-z0-9._-]/}"
+        [[ -n "$UPSNAP_LOCAL_USER" ]] || UPSNAP_LOCAL_USER="admin"
+        if [[ -n "$BASE_DOMAIN" && "$BASE_DOMAIN" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+            UPSNAP_ADMIN_EMAIL="${UPSNAP_LOCAL_USER}@${BASE_DOMAIN}"
+        else
+            UPSNAP_ADMIN_EMAIL="${UPSNAP_LOCAL_USER}@aetherflow.local"
+        fi
+    fi
+fi
+
+# Seed the initial PocketBase superuser directly in SQLite using a bcrypt hash generated
+# over stdin so no password ever appears on process command lines (/proc/<pid>/cmdline).
+UPSNAP_PASS_SOURCE="master"
+UPSNAP_NEED_SEED="$(python3 -I - "$APP_PB_DB" <<'PYEOF'
+import os, sqlite3, sys
+
+db_path = sys.argv[1]
+if not os.path.isfile(db_path):
+    print("missing")
+    raise SystemExit(0)
+conn = sqlite3.connect(db_path)
+try:
+    cur = conn.cursor()
+    exists = cur.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_superusers'"
+    ).fetchone()
+    if not exists:
+        print("missing")
+    else:
+        count = cur.execute(
+            "SELECT COUNT(*) FROM _superusers WHERE email != '__pbinstaller@example.com'"
+        ).fetchone()[0]
+        print("seed" if count == 0 else "present")
+finally:
+    conn.close()
+PYEOF
+)"
+
+if [[ "$UPSNAP_NEED_SEED" == "missing" ]]; then
+    print_error "UpSnap migration did not initialize _superusers in ${APP_PB_DB}."
+    exit 1
+elif [[ "$UPSNAP_NEED_SEED" == "seed" ]]; then
+    UPSNAP_SEED_PASS="${AF_CONFIG_PASS:-${AF_PASS:-$MASTER_PASS}}"
+    UPSNAP_PASS_BYTES="$(LC_ALL=C printf '%s' "$UPSNAP_SEED_PASS" | wc -c)"
+    if (( UPSNAP_PASS_BYTES < 10 || UPSNAP_PASS_BYTES > 72 )); then
+        UPSNAP_SEED_PASS="$(derive_app_password "$PACKAGE_NAME")"
+        UPSNAP_PASS_SOURCE="derived"
+    fi
+    UPSNAP_BCRYPT="$(printf '%s\n' "$UPSNAP_SEED_PASS" | htpasswd -niBC 10 "$UPSNAP_ADMIN_EMAIL" 2>/dev/null | cut -d: -f2- || true)"
+    UPSNAP_BCRYPT="${UPSNAP_BCRYPT/#\$2y\$/\$2a\$}"
+    unset UPSNAP_SEED_PASS
+    if [[ -z "$UPSNAP_BCRYPT" ]]; then
+        print_error "Failed to generate bcrypt password hash for UpSnap superuser."
+        exit 1
+    fi
+    AF_UPSNAP_EMAIL="$UPSNAP_ADMIN_EMAIL" \
+    AF_UPSNAP_BCRYPT="$UPSNAP_BCRYPT" \
+    python3 -I - "$APP_PB_DB" <<'PYEOF'
+import datetime
+import os
+import secrets
+import sqlite3
+import string
+import sys
+
+db_path = sys.argv[1]
+email = os.environ["AF_UPSNAP_EMAIL"]
+password_hash = os.environ["AF_UPSNAP_BCRYPT"]
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + "Z"
+record_id = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(15))
+token_key = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(50))
+
+conn = sqlite3.connect(db_path)
+try:
+    with conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(_superusers)").fetchall()}
+        count = conn.execute(
+            "SELECT COUNT(*) FROM _superusers WHERE email != '__pbinstaller@example.com'"
+        ).fetchone()[0]
+        if count == 0:
+            conn.execute("DELETE FROM _superusers WHERE email = '__pbinstaller@example.com'")
+            values = {
+                "id": record_id,
+                "email": email,
+                "emailVisibility": 0,
+                "password": password_hash,
+                "tokenKey": token_key,
+                "verified": 1,
+                "created": now,
+                "updated": now,
+            }
+            insert_cols = [col for col in values if col in cols]
+            placeholders = ", ".join("?" for _ in insert_cols)
+            col_sql = ", ".join(f'"{col}"' for col in insert_cols)
+            conn.execute(
+                f"INSERT INTO _superusers ({col_sql}) VALUES ({placeholders})",
+                [values[col] for col in insert_cols],
+            )
+finally:
+    conn.close()
+PYEOF
+    unset UPSNAP_BCRYPT
+fi
+
+chown -hRP "${SERVICE_USER}:${SERVICE_USER}" "$APP_DATA_DIR"
+chmod 0750 "$APP_DATA_DIR" "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config"
+
+report_progress 75 "Configuring UpSnap on port ${APP_PORT}..."
+BIND_HOST="$(AF_US_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_US_LOG_LEVEL="${AF_UPSNAP_LOG_LEVEL:-}" \
+    safe_config_python "$APP_ENV_FILE" "$APP_PORT" <<'PYEOF'
+import os
+import re
+import sys
+
+env_path, app_port_raw = sys.argv[1:3]
+app_port = int(app_port_raw)
+HOST_RE = re.compile(r"^[A-Za-z0-9_.:\[\]-]{1,253}$")
+
+
+def parse_env(text):
+    lines = text.splitlines()
+    values = {}
+    key_lines = {}
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[7:].strip()
+        if "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        clean_val = val.strip()
+        if len(clean_val) >= 2 and clean_val[0] == clean_val[-1] and clean_val[0] in ('"', "'"):
+            clean_val = clean_val[1:-1]
+        values[key] = clean_val
+        key_lines[key] = idx
+    return lines, values, key_lines
+
+
+def normalize_bind_host(raw):
+    host = (raw or "").strip()
+    if not host or not HOST_RE.fullmatch(host):
+        return "127.0.0.1"
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
+
+
+def extract_bind_host(addr):
+    raw = (addr or "").strip()
+    if not raw or ":" not in raw:
+        return "127.0.0.1"
+    host_part, port_part = raw.rsplit(":", 1)
+    if not port_part.isdigit():
+        return "127.0.0.1"
+    host_part = host_part.strip()
+    if not host_part or not HOST_RE.fullmatch(host_part):
+        return "127.0.0.1"
+    if ":" in host_part and not (host_part.startswith("[") and host_part.endswith("]")):
+        return "127.0.0.1"
+    return host_part
+
+
+with ManagedConfig(env_path) as managed:
+    existing_text = managed.read_text() if managed.metadata is not None else ""
+    lines, existing, key_lines = parse_env(existing_text)
+
+    bind_override = os.environ.get("AF_US_BIND", "").strip()
+    bind_host = normalize_bind_host(bind_override) if bind_override else extract_bind_host(existing.get("UPSNAP_HTTP_LISTEN", ""))
+
+    desired = [
+        ("UPSNAP_HTTP_LISTEN", f"{bind_host}:{app_port}"),
+    ]
+    log_override = os.environ.get("AF_US_LOG_LEVEL", "").strip().upper()
+    if log_override:
+        desired.append(("UPSNAP_LOG_LEVEL", log_override))
+    elif not existing.get("UPSNAP_LOG_LEVEL"):
+        desired.append(("UPSNAP_LOG_LEVEL", "INFO"))
+
+    if not lines:
+        lines = [
+            "# Managed by AetherFlow for UpSnap.",
+            "# UPSNAP_HTTP_LISTEN is managed by AetherFlow; extra variables you add here are kept.",
+            "# Note: setting UPSNAP_INTERVAL, UPSNAP_SCAN_RANGE or UPSNAP_WEBSITE_TITLE overrides UI settings on every restart.",
+        ]
+
+    for key, value in desired:
+        rendered_line = f"{key}={value}"
+        if key in key_lines:
+            lines[key_lines[key]] = rendered_line
+        else:
+            key_lines[key] = len(lines)
+            lines.append(rendered_line)
+
+    managed.write_text("\n".join(lines).rstrip("\n") + "\n", 0o640)
+    print(bind_host)
+PYEOF
+)"
+chown -h "root:${SERVICE_USER}" "$APP_ENV_FILE"
+chmod 0640 "$APP_ENV_FILE"
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on port ${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=UpSnap Wake-on-LAN Dashboard (AetherFlow Managed)
+Documentation=https://github.com/seriousm4x/UpSnap
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${APP_DATA_DIR}
+Environment=HOME=${APP_DATA_DIR}
+Environment=XDG_CONFIG_HOME=${APP_DATA_DIR}/.config
+EnvironmentFile=${APP_ENV_FILE}
+ExecStart=${APP_BINARY} serve --http=\${UPSNAP_HTTP_LISTEN} --dir=${APP_PB_DATA_DIR}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK AF_PACKET
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+READY_TARGET="/api/health"
+case "$BIND_HOST" in
+    127.0.0.1|0.0.0.0|"") READY_TARGET="/api/health" ;;
+    ::|"[::]") READY_TARGET="http://[::1]:${APP_PORT}/api/health" ;;
+    *) READY_TARGET="http://${BIND_HOST}:${APP_PORT}/api/health" ;;
+esac
+
+report_progress 90 "Waiting for UpSnap readiness..."
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READY_TARGET"
+
+commit_app_versions
+chmod 0644 "$APP_RECEIPT"
+write_lock "$PACKAGE_NAME"
+if [[ "$UPSNAP_NEED_SEED" == "seed" && "$UPSNAP_PASS_SOURCE" == "derived" ]]; then
+    report_progress 100 "UpSnap ${UPSNAP_VERSION} installed on ${BIND_HOST}:${APP_PORT} (superuser ${UPSNAP_ADMIN_EMAIL} seeded with derived password)."
+elif [[ "$UPSNAP_NEED_SEED" == "seed" ]]; then
+    report_progress 100 "UpSnap ${UPSNAP_VERSION} installed on ${BIND_HOST}:${APP_PORT} (superuser ${UPSNAP_ADMIN_EMAIL} seeded from master credentials)."
+else
+    report_progress 100 "UpSnap ${UPSNAP_VERSION} installed on ${BIND_HOST}:${APP_PORT}."
+fi
+log_info "${PACKAGE_NAME} installed successfully"

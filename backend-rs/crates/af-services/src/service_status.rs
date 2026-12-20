@@ -181,6 +181,10 @@ pub(crate) fn resolve_canonical_service_id_with_catalog(
         "af-radicale" => "radicale".to_string(),
         "af-nodered" => "nodered".to_string(),
         "af-sshwifty" => "sshwifty".to_string(),
+        "af-upsnap" => "upsnap".to_string(),
+        "af-stash" => "stash".to_string(),
+        "af-mylar3" => "mylar3".to_string(),
+        "af-trilium" => "trilium".to_string(),
         "deluged" | "deluge-web" => "deluge".to_string(),
         "paperless" | "paperless-webserver" | "paperless-worker" | "paperless-scheduler" => {
             "paperless-ngx".to_string()
@@ -262,6 +266,7 @@ pub fn service_bind_scope_for_id(clean: &str) -> &'static str {
         | "dagu" | "olivetin" | "glance" | "tuwunel" | "pufferpanel" => "loopback",
         "kiwix" | "mediamtx" | "owncast" | "goaccess" | "bookstack" | "radicale" | "nodered"
         | "sshwifty" => "loopback",
+        "upsnap" | "stash" | "mylar3" | "trilium" => "loopback",
         _ => "network",
     }
 }
@@ -608,6 +613,10 @@ pub(crate) fn resolve_service_units_with_catalog(target: &str, catalog: &[Packag
         "radicale" | "af-radicale" => vec!["af-radicale".to_string()],
         "nodered" | "af-nodered" => vec!["af-nodered".to_string()],
         "sshwifty" | "af-sshwifty" => vec!["af-sshwifty".to_string()],
+        "upsnap" | "af-upsnap" => vec!["af-upsnap".to_string()],
+        "stash" | "af-stash" => vec!["af-stash".to_string()],
+        "mylar3" | "af-mylar3" => vec!["af-mylar3".to_string()],
+        "trilium" | "af-trilium" => vec!["af-trilium".to_string()],
         "mysql" | "mariadb" => vec!["mariadb".to_string()],
         "nfs" | "nfs-server" | "nfs-kernel-server" => vec!["nfs-kernel-server".to_string()],
         "samba" | "smbd" => vec!["smbd".to_string()],

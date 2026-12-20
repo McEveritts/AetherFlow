@@ -1,0 +1,681 @@
+#!/bin/bash
+# AetherFlow Package Installer: Stash
+# Port: 9999 (default; configurable via AF_APP_PORT)
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="stash"
+SERVICE_NAME="af-stash"
+SERVICE_USER="stash"
+GITHUB_REPOSITORY="stashapp/stash"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-9999}}"
+export AF_APP_PORT="$APP_PORT"
+APP_INSTALL_DIR="/opt/stash"
+APP_BINARY="${APP_INSTALL_DIR}/stash"
+APP_RECEIPT="${APP_INSTALL_DIR}/.af-version"
+APP_DATA_DIR="/var/lib/stash"
+APP_CONFIG_DIR="/etc/stash"
+APP_ENV_FILE="${APP_CONFIG_DIR}/stash.env"
+APP_CONFIG_FILE="${APP_DATA_DIR}/config.yml"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+
+if declare -F af_update_channel >/dev/null 2>&1; then
+    af_update_channel >/dev/null
+fi
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) STASH_ASSET="stash-linux" ;;
+    arm64) STASH_ASSET="stash-linux-arm64v8" ;;
+    *)
+        print_error "Unsupported architecture for Stash: ${ARCH} (supported: amd64, arm64)."
+        exit 1
+        ;;
+esac
+
+if ! AF_CHECK_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_CHECK_TARGET="${AF_TARGET_VERSION:-}" \
+    python3 -I - <<'PYEOF'
+import os
+import re
+import sys
+
+
+def has_bad_chars(value):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+bind = os.environ.get("AF_CHECK_BIND", "")
+if bind:
+    if has_bad_chars(bind) or not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,253}", bind):
+        sys.stderr.write("ERROR: Invalid AF_BIND_ADDRESS value\n")
+        raise SystemExit(1)
+
+target = os.environ.get("AF_CHECK_TARGET", "").strip()
+if target:
+    clean = target[1:] if target[:1] in ("v", "V") else target
+    if has_bad_chars(target) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", clean):
+        sys.stderr.write(f"ERROR: Invalid Stash target version: {target}\n")
+        raise SystemExit(1)
+PYEOF
+then
+    exit 1
+fi
+
+validate_config_paths "$APP_RECEIPT" "$APP_ENV_FILE" "$APP_CONFIG_FILE" "$UNIT_PATH"
+for path in "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$APP_CONFIG_DIR"; do
+    if [[ -L "$path" ]] || { [[ -e "$path" ]] && [[ ! -d "$path" ]]; }; then
+        print_error "Refusing unsafe or non-directory Stash path: $path"
+        exit 1
+    fi
+done
+if [[ -L "$APP_ENV_FILE" || -L "$APP_CONFIG_FILE" || -L "$APP_RECEIPT" || -L "$UNIT_PATH" ]]; then
+    print_error "Refusing symlinked Stash configuration path"
+    exit 1
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME}..."
+report_progress 15 "Installing dependencies for Stash..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq ffmpeg ca-certificates curl python3 python3-yaml python3-bcrypt
+
+report_progress 30 "Resolving Stash release (${ARCH})..."
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    STASH_VERSION="${AF_TARGET_VERSION#v}"
+    STASH_VERSION="${STASH_VERSION#V}"
+else
+    STASH_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "0.32.1")"
+    STASH_VERSION="${STASH_VERSION#v}"
+    STASH_VERSION="${STASH_VERSION#V}"
+fi
+if [[ -z "$STASH_VERSION" || ! "$STASH_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    print_error "Resolved invalid Stash stable release version: ${STASH_VERSION}"
+    exit 1
+fi
+STASH_TAG="v${STASH_VERSION}"
+
+RELEASE_JSON="$(af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${STASH_TAG}")" || {
+    print_error "Failed to fetch Stash GitHub release metadata for ${STASH_TAG}"
+    exit 1
+}
+
+ASSET_META="$(python3 -I - "$STASH_ASSET" "$GITHUB_REPOSITORY" "$STASH_TAG" 3<<<"$RELEASE_JSON" <<'PYEOF'
+import json
+import os
+import re
+import sys
+
+asset_name, repo, tag = sys.argv[1:4]
+try:
+    with os.fdopen(3, encoding="utf-8") as release_stream:
+        release = json.load(release_stream)
+except Exception as exc:
+    sys.stderr.write(f"ERROR: Invalid GitHub release JSON: {exc}\n")
+    raise SystemExit(1)
+
+if not isinstance(release, dict):
+    sys.stderr.write("ERROR: Unexpected GitHub release payload\n")
+    raise SystemExit(1)
+if release.get("draft") is True or release.get("prerelease") is True:
+    sys.stderr.write(f"ERROR: Refusing draft or prerelease Stash release: {release.get('tag_name')}\n")
+    raise SystemExit(1)
+rel_tag = str(release.get("tag_name") or "").strip()
+if rel_tag and rel_tag != tag:
+    sys.stderr.write(f"ERROR: Stash release tag mismatch: expected {tag}, got {rel_tag}\n")
+    raise SystemExit(1)
+
+expected_prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+for asset in release.get("assets") or []:
+    if not isinstance(asset, dict):
+        continue
+    if asset.get("name") != asset_name:
+        continue
+    url = str(asset.get("browser_download_url") or "").strip()
+    digest = str(asset.get("digest") or "").strip()
+    if not url.startswith(expected_prefix):
+        sys.stderr.write(f"ERROR: Unexpected Stash asset URL: {url}\n")
+        raise SystemExit(1)
+    if not digest.startswith("sha256:"):
+        sys.stderr.write(f"ERROR: Missing required SHA-256 GitHub asset digest for {asset_name}\n")
+        raise SystemExit(1)
+    sha256_hex = digest.removeprefix("sha256:").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256_hex):
+        sys.stderr.write(f"ERROR: Malformed SHA-256 digest for {asset_name}\n")
+        raise SystemExit(1)
+    print(url)
+    print(sha256_hex)
+    raise SystemExit(0)
+
+sys.stderr.write(f"ERROR: Stash release {tag} does not contain expected asset {asset_name}\n")
+raise SystemExit(1)
+PYEOF
+)" || exit 1
+
+STASH_URL="${ASSET_META%%$'\n'*}"
+STASH_SHA256="${ASSET_META#*$'\n'}"
+
+report_progress 45 "Downloading and verifying Stash v${STASH_VERSION} (${STASH_ASSET})..."
+SCRATCH_DIR="/var/tmp"
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    SCRATCH_DIR="${AF_JOB_SCRATCH_ROOT}"
+fi
+mkdir -p "$SCRATCH_DIR"
+TMP_DIR="$(mktemp -d "${SCRATCH_DIR}/${PACKAGE_NAME}-XXXXXX")"
+trap '[[ -z "${TMP_DIR:-}" ]] || rm -rf -- "${TMP_DIR}"' EXIT
+af_logged curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 15 --max-time 900 "$STASH_URL" -o "${TMP_DIR}/stash"
+verify_download_sha256 "${TMP_DIR}/stash" "$PACKAGE_NAME" "$STASH_URL" "$STASH_SHA256"
+chmod 0755 "${TMP_DIR}/stash"
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+
+mkdir -p -m 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR" \
+    "${APP_DATA_DIR}/generated" \
+    "${APP_DATA_DIR}/cache" \
+    "${APP_DATA_DIR}/blobs" \
+    "${APP_DATA_DIR}/metadata" \
+    "${APP_DATA_DIR}/plugins" \
+    "${APP_DATA_DIR}/scrapers" \
+    "${APP_DATA_DIR}/backups"
+chown -h "$SERVICE_USER:$SERVICE_USER" "$APP_DATA_DIR" \
+    "${APP_DATA_DIR}/generated" \
+    "${APP_DATA_DIR}/cache" \
+    "${APP_DATA_DIR}/blobs" \
+    "${APP_DATA_DIR}/metadata" \
+    "${APP_DATA_DIR}/plugins" \
+    "${APP_DATA_DIR}/scrapers" \
+    "${APP_DATA_DIR}/backups"
+chown -h "root:$SERVICE_USER" "$APP_CONFIG_DIR"
+chmod 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+
+# Resolve active SQLite DB path from retained config.yml (if present) before staging/backup.
+STASH_DB_PATH="${APP_DATA_DIR}/stash-go.sqlite"
+if [[ -f "$APP_CONFIG_FILE" ]]; then
+    DETECTED_DB_PATH="$(safe_config_python "$APP_CONFIG_FILE" "$STASH_DB_PATH" <<'PYEOF'
+import os, sys, yaml
+
+cfg_path, default_db = sys.argv[1:3]
+raw = safe_read_text(cfg_path)
+try:
+    data = yaml.safe_load(raw)
+except Exception:
+    data = None
+if isinstance(data, dict):
+    db_val = str(data.get("database") or "").strip()
+    if db_val and not any(ch in db_val for ch in "\r\n\0"):
+        if not os.path.isabs(db_val):
+            db_val = os.path.normpath(os.path.join(os.path.dirname(cfg_path), db_val))
+        print(db_val)
+        raise SystemExit(0)
+print(default_db)
+PYEOF
+)" || exit 1
+    if [[ -n "$DETECTED_DB_PATH" ]]; then
+        STASH_DB_PATH="$DETECTED_DB_PATH"
+    fi
+fi
+validate_config_paths "$STASH_DB_PATH" "${STASH_DB_PATH}-wal" "${STASH_DB_PATH}-shm"
+
+report_progress 60 "Staging Stash v${STASH_VERSION} binary and backing up state..."
+stage_app_archive "$TMP_DIR" "$APP_INSTALL_DIR" "stash" "$APP_CONFIG_FILE" "$SERVICE_NAME" "." "$APP_CONFIG_DIR"
+TMP_DIR=""
+chown -hRP "root:${SERVICE_USER}" "$APP_INSTALL_DIR"
+chmod 0755 "$APP_INSTALL_DIR"
+chmod 0755 "$APP_BINARY"
+queue_app_version "$APP_RECEIPT" "$STASH_VERSION"
+
+# Back up existing SQLite database (+ WAL/SHM) while af-stash.service is stopped by stage_app_archive.
+if [[ -f "$STASH_DB_PATH" ]]; then
+    AF_ARCHIVE_DATABASE_BACKUP="${AF_ARCHIVE_BACKUP}/db-backup"
+    AF_ARCHIVE_DATABASE_CONFIG=(sqlite3 stash "" "" "" "$STASH_DB_PATH")
+    backup_configured_database "$AF_ARCHIVE_DATABASE_BACKUP" "${AF_ARCHIVE_DATABASE_CONFIG[@]}"
+fi
+
+report_progress 72 "Configuring Stash on port ${APP_PORT}..."
+STASH_SEED_USER="${AF_CONFIG_USER:-${MASTER_USER:-admin}}"
+STASH_RAW_PASS="${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}"
+STASH_DERIVED_PASS="$(derive_app_password stash)"
+STASH_SEED_PASS="$STASH_RAW_PASS"
+if [[ -z "$STASH_SEED_PASS" ]]; then
+    STASH_SEED_PASS="$STASH_DERIVED_PASS"
+else
+    # bcrypt truncates/rejects passwords longer than 72 UTF-8 bytes; derive a 32-char fallback if needed.
+    STASH_PASS_LEN="$(AF_PW="$STASH_SEED_PASS" python3 -I -c 'import os; print(len(os.environ["AF_PW"].encode("utf-8")))')"
+    if (( STASH_PASS_LEN > 72 )); then
+        STASH_SEED_PASS="$STASH_DERIVED_PASS"
+    fi
+fi
+
+STASH_KEEP_SECRETS="${AF_KEEP_EXISTING_SECRETS:-0}"
+if declare -F keep_existing_secrets_enabled >/dev/null 2>&1 && keep_existing_secrets_enabled; then
+    STASH_KEEP_SECRETS="1"
+fi
+
+BIND_HOST="$(AF_STASH_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_STASH_SEED_USER="$STASH_SEED_USER" \
+    AF_STASH_SEED_PASS="$STASH_SEED_PASS" \
+    AF_STASH_KEEP_SECRETS="$STASH_KEEP_SECRETS" \
+    AF_STASH_FORCE_ROTATE="${AF_FORCE_PASSWORD_ROTATION:-0}" \
+    AF_STASH_EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}" \
+    safe_config_python "$APP_CONFIG_FILE" "$APP_ENV_FILE" "$APP_DATA_DIR" "$APP_PORT" <<'PYEOF'
+import os
+import re
+import secrets
+import subprocess
+import sys
+import yaml
+
+cfg_path, env_path, data_dir, app_port_raw = sys.argv[1:5]
+app_port = int(app_port_raw)
+HOST_RE = re.compile(r"^[A-Za-z0-9_.:\[\]-]{1,253}$")
+
+
+def normalize_host(raw):
+    host = (raw or "").strip().strip("'\"")
+    if not host or not HOST_RE.fullmatch(host):
+        return "127.0.0.1"
+    return host
+
+
+def parse_env(text):
+    lines = text.splitlines()
+    values = {}
+    key_lines = {}
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[7:].strip()
+        if "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        k = k.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        values[k] = v
+        key_lines[k] = idx
+    return lines, values, key_lines
+
+
+def hash_bcrypt(password, username):
+    try:
+        import bcrypt
+        return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=10)).decode("ascii")
+    except ImportError:
+        proc = subprocess.run(
+            ["htpasswd", "-niBC", "10", username],
+            input=password + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        hashed = proc.stdout.strip().split(":", 1)[-1]
+        if hashed.startswith("$2y$"):
+            hashed = "$2b$" + hashed[4:]
+        if not hashed:
+            raise RuntimeError("Failed to generate bcrypt password hash for Stash")
+        return hashed
+
+
+with ManagedConfig(env_path) as env_cfg:
+    env_text = env_cfg.read_text() if env_cfg.metadata is not None else ""
+    env_lines, env_vals, env_key_lines = parse_env(env_text)
+
+    with ManagedConfig(cfg_path) as yml_cfg:
+        had_config = yml_cfg.metadata is not None
+        raw_yml = yml_cfg.read_text() if had_config else ""
+        if raw_yml.strip():
+            loaded = yaml.safe_load(raw_yml)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Existing Stash config is not a YAML mapping: {cfg_path}")
+            data = dict(loaded)
+        else:
+            data = {}
+
+        bind_override = os.environ.get("AF_STASH_BIND", "").strip()
+        if bind_override:
+            bind_host = normalize_host(bind_override)
+        elif str(data.get("host") or "").strip():
+            bind_host = normalize_host(str(data.get("host")))
+        elif env_vals.get("STASH_HOST"):
+            bind_host = normalize_host(env_vals["STASH_HOST"])
+        else:
+            bind_host = "127.0.0.1"
+
+        data["host"] = bind_host
+        data["port"] = app_port
+        data.setdefault("nobrowser", True)
+
+        default_paths = {
+            "database": os.path.join(data_dir, "stash-go.sqlite"),
+            "generated": os.path.join(data_dir, "generated"),
+            "cache": os.path.join(data_dir, "cache"),
+            "blobs_storage": "FILESYSTEM",
+            "blobs_path": os.path.join(data_dir, "blobs"),
+            "metadata": os.path.join(data_dir, "metadata"),
+            "plugins_path": os.path.join(data_dir, "plugins"),
+            "scrapers_path": os.path.join(data_dir, "scrapers"),
+            "backup_directory_path": os.path.join(data_dir, "backups"),
+        }
+        for key, default_val in default_paths.items():
+            if not str(data.get(key) or "").strip():
+                data[key] = default_val
+
+        if not str(data.get("jwt_secret_key") or "").strip():
+            data["jwt_secret_key"] = secrets.token_hex(16)
+        if not str(data.get("session_store_key") or "").strip():
+            data["session_store_key"] = secrets.token_hex(16)
+
+        keep_secrets = os.environ.get("AF_STASH_KEEP_SECRETS", "0").strip().lower() in ("1", "true", "yes", "on")
+        rotate = (not keep_secrets) and (
+            os.environ.get("AF_STASH_FORCE_ROTATE") == "1"
+            or bool(os.environ.get("AF_STASH_EXPLICIT_PASS"))
+        )
+        has_creds = bool(str(data.get("username") or "").strip() and str(data.get("password") or "").strip())
+        if (not had_config) or (not has_creds and not keep_secrets) or rotate:
+            seed_user = os.environ["AF_STASH_SEED_USER"]
+            seed_pass = os.environ["AF_STASH_SEED_PASS"]
+            data["username"] = seed_user
+            data["password"] = hash_bcrypt(seed_pass, seed_user)
+
+        rendered_yml = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+        yml_cfg.write_text(rendered_yml, 0o640)
+
+    if not env_lines:
+        env_lines = [
+            "# Managed by AetherFlow for Stash.",
+            "# STASH_HOST and STASH_PORT override host/port in config.yml.",
+        ]
+    desired_env = [
+        ("STASH_CONFIG_FILE", cfg_path),
+        ("STASH_HOST", bind_host),
+        ("STASH_PORT", str(app_port)),
+    ]
+    for key, val in desired_env:
+        line = f"{key}={val}"
+        if key in env_key_lines:
+            env_lines[env_key_lines[key]] = line
+        else:
+            env_key_lines[key] = len(env_lines)
+            env_lines.append(line)
+    env_cfg.write_text("\n".join(env_lines).rstrip("\n") + "\n", 0o640)
+
+print(bind_host)
+PYEOF
+)" || exit 1
+
+chown -h "${SERVICE_USER}:${SERVICE_USER}" "$APP_CONFIG_FILE"
+chmod 0640 "$APP_CONFIG_FILE"
+chown -h "root:${SERVICE_USER}" "$APP_ENV_FILE"
+chmod 0640 "$APP_ENV_FILE"
+
+report_progress 82 "Configuring and starting ${SERVICE_NAME}.service on port ${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=Stash Media Organizer (AetherFlow Managed)
+Documentation=https://docs.stashapp.cc/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${APP_DATA_DIR}
+Environment=HOME=${APP_DATA_DIR}
+EnvironmentFile=${APP_ENV_FILE}
+ExecStart=${APP_BINARY} --config ${APP_CONFIG_FILE} --nobrowser
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+PROBE_HOST="$BIND_HOST"
+case "$BIND_HOST" in
+    127.0.0.1|0.0.0.0|"") PROBE_HOST="127.0.0.1" ;;
+    ::|"[::]") PROBE_HOST="[::1]" ;;
+    *:*)
+        if [[ "$BIND_HOST" != \[*\] ]]; then
+            PROBE_HOST="[${BIND_HOST}]"
+        fi
+        ;;
+esac
+PROBE_BASE_URL="http://${PROBE_HOST}:${APP_PORT}"
+READY_TARGET="/healthz"
+if [[ "$PROBE_HOST" != "127.0.0.1" ]]; then
+    READY_TARGET="${PROBE_BASE_URL}/healthz"
+fi
+
+report_progress 88 "Waiting for Stash readiness and verifying schema status..."
+wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READY_TARGET"
+
+# Verify Stash systemStatus over loopback and run the GraphQL migrate mutation when NEEDS_MIGRATION.
+AF_STASH_BASE_URL="$PROBE_BASE_URL" \
+AF_STASH_CONFIG_FILE="$APP_CONFIG_FILE" \
+AF_STASH_PASS_PRIMARY="$STASH_SEED_PASS" \
+AF_STASH_PASS_MASTER="${MASTER_PASS:-}" \
+AF_STASH_PASS_DERIVED="$STASH_DERIVED_PASS" \
+AF_STASH_PASS_OVERRIDE="${AF_STASH_ADMIN_PASSWORD:-}" \
+python3 -I - <<'PYEOF'
+import http.cookiejar
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import yaml
+
+base_url = os.environ["AF_STASH_BASE_URL"].rstrip("/")
+cfg_path = os.environ["AF_STASH_CONFIG_FILE"]
+
+with open(cfg_path, "r", encoding="utf-8") as fh:
+    cfg = yaml.safe_load(fh) or {}
+if not isinstance(cfg, dict):
+    sys.stderr.write("ERROR: Invalid Stash config.yml during schema verification\n")
+    raise SystemExit(1)
+
+username = str(cfg.get("username") or "").strip()
+password_hash = str(cfg.get("password") or "").strip()
+api_key = str(cfg.get("api_key") or "").strip()
+has_creds = bool(username and password_hash)
+
+jar = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPCookieProcessor(jar),
+)
+
+
+def graphql_call(query, variables=None, extra_headers=None):
+    payload = {"query": query}
+    if variables is not None:
+        payload["variables"] = variables
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(
+        f"{base_url}/graphql",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with opener.open(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def login_with_password(user, pw):
+    body = urllib.parse.urlencode({"username": user, "password": pw}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/login",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with opener.open(req, timeout=15) as resp:
+            resp.read()
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            return False
+        raise
+
+
+auth_headers = {}
+if has_creds:
+    authenticated = False
+    if api_key:
+        try:
+            probe = graphql_call("{ systemStatus { status } }", extra_headers={"ApiKey": api_key})
+            if isinstance(probe, dict) and probe.get("data", {}).get("systemStatus"):
+                auth_headers = {"ApiKey": api_key}
+                authenticated = True
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                raise
+    if not authenticated:
+        seen = set()
+        candidates = []
+        for env_key in ("AF_STASH_PASS_OVERRIDE", "AF_STASH_PASS_PRIMARY", "AF_STASH_PASS_MASTER", "AF_STASH_PASS_DERIVED"):
+            val = os.environ.get(env_key, "")
+            if val and val not in seen:
+                seen.add(val)
+                candidates.append(val)
+        for pw in candidates:
+            if login_with_password(username, pw):
+                authenticated = True
+                break
+    if not authenticated:
+        sys.stderr.write(
+            "ERROR: Could not authenticate to local Stash GraphQL API to verify/migrate schema "
+            "(if you changed the Stash password in the UI, configure api_key in config.yml or set AF_STASH_ADMIN_PASSWORD).\n"
+        )
+        raise SystemExit(1)
+
+status_query = "{ systemStatus { status databaseSchema appSchema } }"
+resp = graphql_call(status_query, extra_headers=auth_headers)
+if resp.get("errors"):
+    sys.stderr.write(f"ERROR: Stash systemStatus query failed: {resp['errors']}\n")
+    raise SystemExit(1)
+
+sys_status = (resp.get("data") or {}).get("systemStatus") or {}
+state = sys_status.get("status")
+if state == "OK":
+    sys.exit(0)
+
+if state != "NEEDS_MIGRATION":
+    sys.stderr.write(f"ERROR: Unexpected Stash systemStatus after startup: {state}\n")
+    raise SystemExit(1)
+
+mig_resp = graphql_call('mutation { migrate(input: { backupPath: "" }) }', extra_headers=auth_headers)
+if mig_resp.get("errors"):
+    sys.stderr.write(f"ERROR: Stash migrate mutation failed: {mig_resp['errors']}\n")
+    raise SystemExit(1)
+job_id = (mig_resp.get("data") or {}).get("migrate")
+if not job_id:
+    sys.stderr.write("ERROR: Stash migrate mutation returned no job ID\n")
+    raise SystemExit(1)
+
+poll_query = (
+    "query($id: ID!) { "
+    "systemStatus { status databaseSchema appSchema } "
+    "findJob(input: { id: $id }) { id status error } "
+    "}"
+)
+deadline = time.monotonic() + 180.0
+while time.monotonic() < deadline:
+    poll = graphql_call(poll_query, variables={"id": str(job_id)}, extra_headers=auth_headers)
+    if poll.get("errors"):
+        sys.stderr.write(f"ERROR: Stash migration status poll failed: {poll['errors']}\n")
+        raise SystemExit(1)
+    data = poll.get("data") or {}
+    cur_status = (data.get("systemStatus") or {}).get("status")
+    job_info = data.get("findJob") or {}
+    job_state = job_info.get("status")
+    job_err = job_info.get("error")
+    if job_state in ("FAILED", "CANCELLED") or job_err:
+        sys.stderr.write(f"ERROR: Stash database migration failed (job {job_id}, status={job_state}): {job_err}\n")
+        raise SystemExit(1)
+    if cur_status == "OK":
+        sys.exit(0)
+    time.sleep(1.0)
+
+sys.stderr.write("ERROR: Timed out waiting for Stash database migration to complete\n")
+raise SystemExit(1)
+PYEOF
+
+report_progress 94 "Finalizing Stash v${STASH_VERSION} activation..."
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READY_TARGET"
+
+commit_app_versions
+chmod 0644 "$APP_RECEIPT"
+write_lock "$PACKAGE_NAME"
+report_progress 100 "Stash v${STASH_VERSION} installed on ${BIND_HOST}:${APP_PORT}."
+log_info "${PACKAGE_NAME} installed successfully"

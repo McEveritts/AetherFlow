@@ -1,0 +1,932 @@
+#!/bin/bash
+# AetherFlow Package Installer: Mylar3 (automated comic book downloader)
+# Port: 8092 (default; configurable via AF_APP_PORT; upstream 8090 collides with Silo)
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="mylar3"
+SERVICE_NAME="af-mylar3"
+SERVICE_USER="mylar3"
+REPO_URL="https://github.com/MylarComics/mylar3.git"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8092}}"
+export AF_APP_PORT="$APP_PORT"
+APP_INSTALL_DIR="/opt/mylar3"
+APP_VENV_DIR="${APP_INSTALL_DIR}/.venv"
+APP_PYTHON="${APP_VENV_DIR}/bin/python"
+APP_SCRIPT="${APP_INSTALL_DIR}/Mylar.py"
+APP_RECEIPT="${APP_INSTALL_DIR}/.af-version"
+APP_DATA_DIR="/var/lib/mylar3"
+APP_CONFIG_DIR="/etc/mylar3"
+APP_CONFIG_FILE="${APP_CONFIG_DIR}/config.ini"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+mkdir -p /install /run/lock
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+exec 9>/run/lock/aetherflow-mylar3.lock
+flock -n 9 || { print_error "Another Mylar3 operation is running."; exit 1; }
+
+require_root
+UPDATE_CHANNEL="$(af_update_channel)"
+
+ACTION="${AF_PACKAGE_ACTION:-install}"
+case "$ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION for Mylar3: ${ACTION}"
+        exit 1
+        ;;
+esac
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64|arm64) ;;
+    *)
+        print_error "Unsupported architecture for Mylar3: ${ARCH} (supported architectures: amd64, arm64)."
+        exit 1
+        ;;
+esac
+
+if ! AF_CHECK_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_CHECK_USER="${AF_CONFIG_USER:-}" \
+    python3 -I - <<'PYEOF'
+import os
+import re
+import sys
+
+
+def has_bad_chars(value):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+bind = os.environ.get("AF_CHECK_BIND", "")
+if bind:
+    if has_bad_chars(bind) or not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]{1,253}", bind):
+        sys.stderr.write("ERROR: Invalid AF_BIND_ADDRESS value\n")
+        raise SystemExit(1)
+
+cfg_user = os.environ.get("AF_CHECK_USER", "")
+if cfg_user:
+    if has_bad_chars(cfg_user) or not re.fullmatch(r"[A-Za-z0-9._@-]{1,64}", cfg_user):
+        sys.stderr.write("ERROR: Invalid AF_CONFIG_USER value\n")
+        raise SystemExit(1)
+PYEOF
+then
+    exit 1
+fi
+
+if [[ "$UPDATE_CHANNEL" == "nightly" && -n "${AF_TARGET_VERSION:-}" ]]; then
+    if [[ ! "${AF_TARGET_VERSION}" =~ ^[0-9a-fA-F]{7,40}$ ]] || [[ "${AF_TARGET_VERSION}" =~ ^[0-9]+$ && ${#AF_TARGET_VERSION} -ne 40 ]]; then
+        print_error "Invalid Mylar3 nightly target commit: ${AF_TARGET_VERSION}"
+        exit 1
+    fi
+elif [[ "$UPDATE_CHANNEL" == "stable" && -n "${AF_TARGET_VERSION:-}" ]]; then
+    CLEAN_TARGET="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+    if [[ ! "$CLEAN_TARGET" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+        print_error "Invalid Mylar3 stable target version: ${AF_TARGET_VERSION}"
+        exit 1
+    fi
+fi
+
+validate_config_paths "$APP_RECEIPT" "$APP_CONFIG_FILE" "$UNIT_PATH"
+for path in "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$APP_CONFIG_DIR"; do
+    if [[ -L "$path" ]] || { [[ -e "$path" ]] && [[ ! -d "$path" ]]; }; then
+        print_error "Refusing unsafe or non-directory Mylar3 path: $path"
+        exit 1
+    fi
+done
+if [[ -L "$APP_CONFIG_FILE" || -L "$APP_RECEIPT" || -L "$UNIT_PATH" ]]; then
+    print_error "Refusing symlinked Mylar3 configuration path"
+    exit 1
+fi
+
+log_info "Starting ${ACTION} for ${PACKAGE_NAME} (channel: ${UPDATE_CHANNEL}, port: ${APP_PORT})..."
+report_progress 10 "Installing Python, build, and comic archive prerequisites for Mylar3..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
+    python3 python3-venv python3-pip python3-dev build-essential \
+    libjpeg-dev zlib1g-dev libffi-dev libssl-dev \
+    unrar-free unar curl tar git ca-certificates openssl
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq unrar || true
+
+if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+    print_error "Mylar3 requires Python 3.9 or newer."
+    exit 1
+fi
+
+load_master_credentials
+
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+
+mkdir -p -m 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR" /opt
+chown -h "$SERVICE_USER:$SERVICE_USER" "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+chmod 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+
+SCRATCH_ROOT="/var/tmp"
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT}"
+fi
+mkdir -p "$SCRATCH_ROOT"
+
+STAGE_TMP=""
+STAGE_BUILD=""
+cleanup_staging() {
+    [[ -z "${STAGE_TMP:-}" ]] || rm -rf -- "$STAGE_TMP"
+    [[ -z "${STAGE_BUILD:-}" ]] || rm -rf -- "$STAGE_BUILD"
+}
+trap cleanup_staging EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+STAGE_TMP="$(mktemp -d "${SCRATCH_ROOT}/af-${PACKAGE_NAME}-stage.XXXXXX")"
+chmod 0755 "$STAGE_TMP"
+PIP_CACHE="${STAGE_TMP}/pip-cache"
+WHEEL_DIR="${STAGE_TMP}/wheels"
+BUILD_HOME="${STAGE_TMP}/home"
+REPORT_JSON="${STAGE_TMP}/pip-report.json"
+HASHED_REQ="${STAGE_TMP}/requirements-hashed.txt"
+mkdir -p -m 0755 "$PIP_CACHE" "$WHEEL_DIR"
+mkdir -p -m 0700 "$BUILD_HOME"
+
+STAGE_BUILD="$(mktemp -d /opt/.af-mylar3-build.XXXXXX)"
+chmod 0755 "$STAGE_BUILD"
+
+report_progress 25 "Staging Mylar3 source from Git (${UPDATE_CHANNEL})..."
+MYLAR_GIT_BRANCH="stable"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    MYLAR_GIT_BRANCH="nightly"
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        TARGET_REV="${AF_TARGET_VERSION,,}"
+    else
+        TARGET_REV="$(git_branch_head_commit "$REPO_URL" "nightly")"
+    fi
+    git_stage_exact_revision "$REPO_URL" "$STAGE_BUILD" "$TARGET_REV"
+    if [[ ! "${AF_STAGED_GIT_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        print_error "Unable to verify staged Mylar3 nightly commit."
+        exit 1
+    fi
+    if [[ -n "${AF_TARGET_VERSION:-}" && "${AF_STAGED_GIT_COMMIT}" != "${TARGET_REV}"* ]]; then
+        print_error "Staged Mylar3 commit (${AF_STAGED_GIT_COMMIT}) does not match requested AF_TARGET_VERSION (${AF_TARGET_VERSION})"
+        exit 1
+    fi
+    MYLAR_VER="${AF_STAGED_GIT_COMMIT}"
+    printf ' (HEAD -> nightly)\n%s\n' "${AF_STAGED_GIT_COMMIT}" > "${STAGE_BUILD}/.LAST_RELEASE"
+else
+    git_stage_exact_revision "$REPO_URL" "$STAGE_BUILD" "${AF_TARGET_VERSION:-}"
+    MYLAR_VER="$(af_strip_version_prefix "${AF_STAGED_GIT_VERSION:-}")"
+    if [[ -z "$MYLAR_VER" || ! "$MYLAR_VER" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+        print_error "Resolved invalid Mylar3 stable release tag: ${AF_STAGED_GIT_VERSION:-unknown}"
+        exit 1
+    fi
+    if [[ ! -s "${STAGE_BUILD}/.LAST_RELEASE" ]]; then
+        printf ' (HEAD -> stable, tag: v%s)\n%s\n' "${MYLAR_VER}" "${AF_STAGED_GIT_COMMIT:-}" > "${STAGE_BUILD}/.LAST_RELEASE"
+    fi
+fi
+
+for required_file in Mylar.py requirements.txt ascii_logo.nfo; do
+    if [[ ! -f "${STAGE_BUILD}/${required_file}" || -L "${STAGE_BUILD}/${required_file}" ]]; then
+        print_error "Staged Mylar3 source is missing required file: ${required_file}"
+        exit 1
+    fi
+done
+
+# Strip .git after cryptographic commit verification so built-in git self-updating is disabled.
+rm -rf -- "${STAGE_BUILD}/.git"
+
+if [[ -f "$APP_RECEIPT" && ! -L "$APP_RECEIPT" ]]; then
+    write_app_version "$APP_RECEIPT" "$MYLAR_VER" --check || exit 1
+fi
+
+chown -hRP "${SERVICE_USER}:${SERVICE_USER}" "$STAGE_BUILD" "$STAGE_TMP"
+
+run_as_mylar3_builder() {
+    if [[ -z "${AF_FIXTURE_ROOT:-}" && -z "${TEST_ROOT:-}" && "${EUID:-$(id -u)}" -eq 0 ]]; then
+        local -a env_args=(
+            "PATH=/usr/local/bin:/usr/bin:/bin"
+            "HOME=${BUILD_HOME:-/nonexistent}"
+            "XDG_CONFIG_HOME=${BUILD_HOME:-/nonexistent}/.config"
+            "PIP_CONFIG_FILE=/dev/null"
+            "PIP_DISABLE_PIP_VERSION_CHECK=1"
+            "USER=${SERVICE_USER}"
+            "LOGNAME=${SERVICE_USER}"
+            "LANG=C.UTF-8"
+            "PYTHONNOUSERSITE=1"
+        )
+        local var
+        for var in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY SSL_CERT_FILE REQUESTS_CA_BUNDLE PIP_CERT CURL_CA_BUNDLE; do
+            if [[ -n "${!var:-}" ]]; then
+                env_args+=("${var}=${!var}")
+            fi
+        done
+        runuser -u "${SERVICE_USER}" -- env -i "${env_args[@]}" "$@" 9>&-
+    else
+        "$@" 9>&-
+    fi
+}
+
+resolve_pypi_wheel_meta() {
+    local pkg_name="$1" raw_json=""
+    if ! raw_json="$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 "https://pypi.org/pypi/${pkg_name}/json")"; then
+        print_error "Failed to fetch PyPI release metadata for ${pkg_name}"
+        return 1
+    fi
+    python3 -I -c '
+import json, re, sys
+pkg_name = sys.argv[1]
+data = json.load(sys.stdin)
+ver = str((data.get("info") or {}).get("version") or "").strip()
+for entry in data.get("urls") or []:
+    if not isinstance(entry, dict) or entry.get("yanked") or entry.get("packagetype") != "bdist_wheel":
+        continue
+    url = str(entry.get("url") or "").strip()
+    fn = str(entry.get("filename") or "").strip()
+    sha = str((entry.get("digests") or {}).get("sha256") or "").strip().lower()
+    if url.startswith("https://") and fn.endswith(".whl") and "/" not in fn and ".." not in fn and re.fullmatch(r"[0-9a-f]{64}", sha):
+        print(ver); print(url); print(fn); print(sha)
+        raise SystemExit(0)
+sys.stderr.write(f"ERROR: No valid PyPI wheel for {pkg_name}\n")
+raise SystemExit(1)
+' "$pkg_name" <<< "$raw_json"
+}
+
+report_progress 40 "Creating Python virtualenv and resolving hash-pinned Mylar3 dependencies..."
+af_logged run_as_mylar3_builder python3 -m venv "${STAGE_BUILD}/.venv"
+
+if ! run_as_mylar3_builder "${STAGE_BUILD}/.venv/bin/pip" install --help 2>/dev/null | grep -q -- '--report'; then
+    PIP_META="$(resolve_pypi_wheel_meta "pip")" || exit 1
+    {
+        IFS= read -r PIP_VER
+        IFS= read -r PIP_URL
+        IFS= read -r PIP_FILENAME
+        IFS= read -r PIP_SHA256
+    } <<< "$PIP_META"
+    PIP_WHEEL_FILE="${WHEEL_DIR}/${PIP_FILENAME}"
+    af_logged download_file "$PIP_URL" "$PIP_WHEEL_FILE" "$PACKAGE_NAME" "$PIP_SHA256"
+    chmod 0644 "$PIP_WHEEL_FILE"
+    PIP_REQ="${STAGE_TMP}/pip-upgrade.txt"
+    printf 'pip==%s --hash=sha256:%s\n' "$PIP_VER" "$PIP_SHA256" > "$PIP_REQ"
+    chown -h "${SERVICE_USER}:${SERVICE_USER}" "$PIP_WHEEL_FILE" "$PIP_REQ"
+    af_logged run_as_mylar3_builder "${STAGE_BUILD}/.venv/bin/pip" install \
+        --cache-dir "$PIP_CACHE" \
+        --no-deps \
+        --require-hashes \
+        --only-binary=:all: \
+        --find-links "$WHEEL_DIR" \
+        -r "$PIP_REQ"
+fi
+
+# Mylar3 bundles lib/natsort 5.3.0 which imports distutils.version.StrictVersion;
+# Python 3.12+ removed distutils from stdlib, so include setuptools (distutils-precedence.pth)
+# in the hash-pinned dependency set without modifying upstream's lib/natsort.
+af_logged run_as_mylar3_builder "${STAGE_BUILD}/.venv/bin/pip" install \
+    --cache-dir "$PIP_CACHE" \
+    --dry-run \
+    --ignore-installed \
+    --prefer-binary \
+    --report "$REPORT_JSON" \
+    -r "${STAGE_BUILD}/requirements.txt" \
+    setuptools
+
+run_as_mylar3_builder python3 -I - "$REPORT_JSON" "$HASHED_REQ" <<'PYEOF'
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import urllib.parse
+
+report_path, req_out_path = sys.argv[1:3]
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def norm_pkg(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def extract_sha256_from_item(item, pkg_name, pkg_ver):
+    download_info = item.get("download_info") or {}
+    archive_info = download_info.get("archive_info") or {}
+    hashes = archive_info.get("hashes") or {}
+    sha = str(hashes.get("sha256") or "").strip().lower()
+    if HEX64_RE.fullmatch(sha):
+        return sha
+    legacy_hash = str(archive_info.get("hash") or "").strip()
+    if legacy_hash.lower().startswith(("sha256=", "sha256:")):
+        cand = legacy_hash.split("=", 1)[-1].split(":", 1)[-1].strip().lower()
+        if HEX64_RE.fullmatch(cand):
+            return cand
+    url = str(download_info.get("url") or "").strip()
+    filename = pathlib.PurePosixPath(urllib.parse.urlsplit(url).path).name
+    if not filename:
+        return ""
+    meta_url = f"https://pypi.org/pypi/{urllib.parse.quote(pkg_name)}/{urllib.parse.quote(pkg_ver)}/json"
+    res = subprocess.run(
+        ["curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--connect-timeout", "10", "--max-time", "30", meta_url],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 or not res.stdout:
+        return ""
+    data = json.loads(res.stdout)
+    for entry in data.get("urls") or []:
+        if not isinstance(entry, dict) or entry.get("yanked"):
+            continue
+        if entry.get("filename") == filename:
+            cand = str((entry.get("digests") or {}).get("sha256") or "").strip().lower()
+            if HEX64_RE.fullmatch(cand):
+                return cand
+    return ""
+
+
+report = json.loads(pathlib.Path(report_path).read_text(encoding="utf-8"))
+items = report.get("install")
+if not isinstance(items, list) or not items:
+    sys.stderr.write("ERROR: pip resolution report returned no packages\n")
+    raise SystemExit(1)
+
+seen = {}
+for item in items:
+    if not isinstance(item, dict):
+        continue
+    meta = item.get("metadata") or {}
+    name = str(meta.get("name") or "").strip()
+    ver = str(meta.get("version") or "").strip()
+    if not name or not ver:
+        sys.stderr.write("ERROR: pip resolution entry is missing package name or version\n")
+        raise SystemExit(1)
+    sha = extract_sha256_from_item(item, name, ver)
+    if not HEX64_RE.fullmatch(sha):
+        sys.stderr.write(f"ERROR: Missing or invalid SHA-256 digest for {name}=={ver}\n")
+        raise SystemExit(1)
+    seen[norm_pkg(name)] = (name, ver, sha)
+
+if "setuptools" not in seen:
+    sys.stderr.write("ERROR: Required distutils shim package 'setuptools' is missing from pip resolution report\n")
+    raise SystemExit(1)
+
+lines = [f"{name}=={ver} --hash=sha256:{sha}" for _, (name, ver, sha) in sorted(seen.items())]
+pathlib.Path(req_out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+PYEOF
+
+report_progress 55 "Installing verified Mylar3 Python dependencies..."
+af_logged run_as_mylar3_builder "${STAGE_BUILD}/.venv/bin/pip" install \
+    --cache-dir "$PIP_CACHE" \
+    --no-deps \
+    --require-hashes \
+    --prefer-binary \
+    -r "$HASHED_REQ"
+
+if [[ ! -x "${STAGE_BUILD}/.venv/bin/python" || ! -x "${STAGE_BUILD}/.venv/bin/pip" ]]; then
+    print_error "Mylar3 virtualenv is missing python or pip (Mylar.py requires pip in .venv)."
+    exit 1
+fi
+
+run_as_mylar3_builder python3 -I - "${STAGE_BUILD}/.venv" "${APP_VENV_DIR}" <<'VENV_PYEOF'
+import os
+import pathlib
+import stat
+import sys
+
+old_venv, new_venv = sys.argv[1], sys.argv[2]
+old_bytes, new_bytes = old_venv.encode(), new_venv.encode()
+bin_dir = pathlib.Path(old_venv) / "bin"
+if bin_dir.is_dir():
+    for entry in bin_dir.iterdir():
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        data = entry.read_bytes()
+        updated = data
+        if data.startswith(b"#!") and old_bytes in data.splitlines()[0]:
+            first, sep, rest = data.partition(b"\n")
+            updated = first.replace(old_bytes, new_bytes) + sep + rest
+        elif entry.name.startswith("activate"):
+            updated = data.replace(old_bytes, new_bytes)
+        if updated != data:
+            mode = stat.S_IMODE(entry.stat().st_mode)
+            entry.write_bytes(updated)
+            os.chmod(entry, mode)
+VENV_PYEOF
+
+if [[ -z "${AF_FIXTURE_ROOT:-}" && -z "${TEST_ROOT:-}" && "${EUID:-$(id -u)}" -eq 0 ]]; then
+    python3 -I - "${SERVICE_USER}" "${SERVICE_NAME}.service" <<'PYQUIESCE' || true
+import os
+import pathlib
+import pwd
+import signal
+import sys
+
+user, unit_name = sys.argv[1], sys.argv[2]
+uid = pwd.getpwnam(user).pw_uid
+for entry in pathlib.Path("/proc").iterdir():
+    if not entry.name.isdigit():
+        continue
+    pid = int(entry.name)
+    try:
+        if entry.stat().st_uid != uid:
+            continue
+        cgroup = (entry / "cgroup").read_text(encoding="utf-8", errors="ignore")
+        if f"/{unit_name}" in cgroup:
+            continue
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+PYQUIESCE
+fi
+
+python3 -I - "$STAGE_BUILD" <<'PYRECLAIM'
+import os
+import pathlib
+import stat
+import sys
+
+build_root = os.path.abspath(sys.argv[1])
+is_root = os.geteuid() == 0
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def open_dir_nofollow(path_str):
+    p = pathlib.PurePosixPath(os.path.abspath(path_str))
+    if ".." in p.parts:
+        raise RuntimeError(f"traversal in {path_str}")
+    cur = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try:
+        for part in p.parts[1:]:
+            nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
+
+
+def norm_go_w_a_rx(mode, is_dir):
+    perm = stat.S_IMODE(mode) & 0o755
+    perm |= 0o444
+    if is_dir or (perm & 0o111):
+        perm |= 0o111
+    return perm
+
+
+def verify_relative_target_confined(root_fd, rel_parts, target):
+    if os.path.isabs(target):
+        return False
+    stack = list(rel_parts)
+    for part in pathlib.PurePosixPath(target).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not stack:
+                return False
+            stack.pop()
+        else:
+            stack.append(part)
+    if not stack:
+        return True
+    cur = os.dup(root_fd)
+    try:
+        for comp in stack[:-1]:
+            nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        try:
+            st = os.stat(stack[-1], dir_fd=cur, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)
+    except OSError:
+        return False
+    finally:
+        os.close(cur)
+
+
+def is_allowed_venv_python_symlink(child_rel, target):
+    if len(child_rel) != 3 or child_rel[0] != ".venv" or child_rel[1] != "bin":
+        return False
+    if not child_rel[2].startswith("python"):
+        return False
+    if target.startswith("/usr/bin/python3") and ".." not in pathlib.PurePosixPath(target).parts:
+        try:
+            st = os.lstat(target)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            resolved = os.path.realpath(target)
+            if not resolved.startswith("/usr/bin/python3"):
+                return False
+            rst = os.stat(resolved)
+            return stat.S_ISREG(rst.st_mode) and rst.st_uid == 0 and (rst.st_mode & 0o022) == 0
+        return stat.S_ISREG(st.st_mode) and st.st_uid == 0 and (st.st_mode & 0o022) == 0
+    return target in ("python3", "python") or (target.startswith("python3.") and "/" not in target)
+
+
+def reclaim_tree(root_fd, dfd, rel_parts):
+    if is_root:
+        os.fchown(dfd, 0, 0)
+    dst = os.fstat(dfd)
+    os.fchmod(dfd, norm_go_w_a_rx(dst.st_mode, True))
+    for name in os.listdir(dfd):
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        child_rel = rel_parts + (name,)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(name, dir_fd=dfd)
+            allowed = (
+                is_allowed_venv_python_symlink(child_rel, target)
+                or (child_rel == (".venv", "lib64") and target == "lib")
+                or verify_relative_target_confined(root_fd, rel_parts, target)
+            )
+            if not allowed:
+                raise RuntimeError(f"forbidden symlink in build dir: {'/'.join(child_rel)} -> {target}")
+            if is_root:
+                os.chown(name, 0, 0, dir_fd=dfd, follow_symlinks=False)
+        elif stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dfd)
+            try:
+                reclaim_tree(root_fd, sub_fd, child_rel)
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(st.st_mode):
+            ffd = os.open(name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dfd)
+            try:
+                fst = os.fstat(ffd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+                    raise RuntimeError(f"non-regular or hardlinked file in build dir: {'/'.join(child_rel)}")
+                if is_root:
+                    os.fchown(ffd, 0, 0)
+                os.fchmod(ffd, norm_go_w_a_rx(fst.st_mode, False))
+            finally:
+                os.close(ffd)
+        else:
+            raise RuntimeError(f"forbidden special file in build dir: {'/'.join(child_rel)}")
+
+
+build_fd = open_dir_nofollow(build_root)
+try:
+    reclaim_tree(build_fd, build_fd, ())
+finally:
+    os.close(build_fd)
+PYRECLAIM
+
+chmod 0755 "${STAGE_BUILD}/Mylar.py"
+rm -rf -- "$STAGE_TMP"
+STAGE_TMP=""
+
+report_progress 68 "Activating Mylar3 (${MYLAR_VER}) runtime..."
+stage_app_archive "$STAGE_BUILD" "$APP_INSTALL_DIR" "Mylar.py" "$APP_DATA_DIR" "$SERVICE_NAME" "." "$APP_CONFIG_DIR"
+STAGE_BUILD=""
+chown -h "root:root" "$APP_INSTALL_DIR"
+chmod 0755 "$APP_INSTALL_DIR" "$APP_SCRIPT"
+queue_app_version "$APP_RECEIPT" "$MYLAR_VER"
+
+SEED_USER="${AF_CONFIG_USER:-${MASTER_USER:-admin}}"
+SEED_PASS="${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}"
+if [[ ! "$SEED_USER" =~ ^[A-Za-z0-9._@-]{1,64}$ ]]; then
+    print_error "Invalid Mylar3 seed username."
+    exit 1
+fi
+if [[ -z "$SEED_PASS" || "$SEED_PASS" == *$'\n'* || "$SEED_PASS" == *$'\r'* ]]; then
+    print_error "Refusing empty or malformed Mylar3 seed password."
+    exit 1
+fi
+
+KEEP_SECRETS=0
+if declare -F keep_existing_secrets_enabled >/dev/null 2>&1 && keep_existing_secrets_enabled; then
+    KEEP_SECRETS=1
+elif [[ "${AF_KEEP_EXISTING_SECRETS:-0}" =~ ^([1]|true|TRUE|yes|YES|on|ON)$ ]]; then
+    KEEP_SECRETS=1
+fi
+ROTATE_PASS=0
+if [[ "$KEEP_SECRETS" -eq 0 && ( -n "${AF_CONFIG_PASS:-${AF_PASS:-}}" || "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ) ]]; then
+    ROTATE_PASS=1
+fi
+
+report_progress 75 "Configuring Mylar3 on port ${APP_PORT}..."
+BIND_HOST="$(umask 077; AF_MYLAR_BIND="${AF_BIND_ADDRESS:-}" \
+    AF_MYLAR_USER="$SEED_USER" \
+    AF_MYLAR_PASS="$SEED_PASS" \
+    AF_MYLAR_ROTATE="$ROTATE_PASS" \
+    safe_config_python "$APP_CONFIG_FILE" "$APP_PORT" "$MYLAR_GIT_BRANCH" "$APP_DATA_DIR" <<'PYEOF'
+import os
+import re
+import secrets
+import sys
+
+config_path, app_port_raw, git_branch, data_dir = sys.argv[1:5]
+app_port = int(app_port_raw)
+HOST_RE = re.compile(r"^[A-Za-z0-9_.:\[\]-]{1,253}$")
+SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+KEY_RE = re.compile(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.*)$")
+
+
+def normalize_host(raw):
+    host = (raw or "").strip().strip("'\"")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host or not HOST_RE.fullmatch(host):
+        return "127.0.0.1"
+    return host
+
+
+def parse_sections(lines):
+    sections = {}
+    cur = ""
+    for line in lines:
+        sec_m = SECTION_RE.match(line)
+        if sec_m:
+            cur = sec_m.group(1).strip().lower()
+            sections.setdefault(cur, {})
+            continue
+        key_m = KEY_RE.match(line)
+        if cur and key_m:
+            sections[cur][key_m.group(2).lower()] = key_m.group(4).strip()
+    return sections
+
+
+def upsert_ini_sections(lines, desired_sections):
+    # desired_sections: list of (SectionTitle, [(key, value, always_override), ...])
+    by_lower = {title.lower(): (title, entries) for title, entries in desired_sections}
+    out = []
+    cur_sec_lower = None
+    seen_sections = set()
+    seen_keys = set()
+
+    def flush_section(sec_lower):
+        if sec_lower not in by_lower:
+            return
+        _, entries = by_lower[sec_lower]
+        for key, val, _override in entries:
+            if key.lower() not in seen_keys:
+                if out and not out[-1].endswith("\n"):
+                    out[-1] += "\n"
+                out.append(f"{key} = {val}\n")
+                seen_keys.add(key.lower())
+
+    for line in lines:
+        sec_m = SECTION_RE.match(line)
+        if sec_m:
+            if cur_sec_lower is not None:
+                flush_section(cur_sec_lower)
+            cur_sec_lower = sec_m.group(1).strip().lower()
+            seen_sections.add(cur_sec_lower)
+            seen_keys = set()
+            out.append(line)
+            continue
+        if cur_sec_lower in by_lower:
+            key_m = KEY_RE.match(line)
+            if key_m:
+                k_lower = key_m.group(2).lower()
+                _, entries = by_lower[cur_sec_lower]
+                match_entry = next((e for e in entries if e[0].lower() == k_lower), None)
+                if match_entry is not None:
+                    if k_lower not in seen_keys:
+                        if match_entry[2]:
+                            out.append(f"{key_m.group(1)}{match_entry[0]} = {match_entry[1]}\n")
+                        else:
+                            out.append(line)
+                        seen_keys.add(k_lower)
+                    continue
+        out.append(line)
+
+    if cur_sec_lower is not None:
+        flush_section(cur_sec_lower)
+
+    for title, entries in desired_sections:
+        if title.lower() in seen_sections:
+            continue
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        if out:
+            out.append("\n")
+        out.append(f"[{title}]\n")
+        for key, val, _override in entries:
+            out.append(f"{key} = {val}\n")
+    return "".join(out)
+
+
+with ManagedConfig(config_path) as managed:
+    existing_text = managed.read_text() if managed.metadata is not None else ""
+    lines = existing_text.splitlines(keepends=True)
+    parsed = parse_sections(lines)
+
+    iface = parsed.get("interface", {})
+    api_sec = parsed.get("api", {})
+    meta_sec = parsed.get("metatagging", {})
+
+    bind_override = os.environ.get("AF_MYLAR_BIND", "").strip()
+    if bind_override:
+        bind_host = normalize_host(bind_override)
+    elif iface.get("http_host"):
+        bind_host = normalize_host(iface["http_host"])
+    else:
+        bind_host = "127.0.0.1"
+
+    rotate = os.environ.get("AF_MYLAR_ROTATE") == "1"
+    existing_pass = iface.get("http_password", "").strip()
+    seed_auth = (not existing_pass or existing_pass.lower() == "none") or rotate
+    seed_user = os.environ["AF_MYLAR_USER"]
+    seed_pass = os.environ["AF_MYLAR_PASS"]
+
+    existing_api_key = api_sec.get("api_key", "").strip()
+    need_api_key = (not existing_api_key or existing_api_key.lower() == "none")
+    api_key = secrets.token_hex(16) if need_api_key else existing_api_key
+
+    iface_entries = [
+        ("http_host", bind_host, True),
+        ("http_port", str(app_port), True),
+        ("http_root", "/", not bool(iface.get("http_root", "").strip())),
+    ]
+    if seed_auth:
+        iface_entries.extend([
+            ("authentication", "2", True),
+            ("http_username", seed_user, True),
+            ("http_password", seed_pass, True),
+        ])
+    else:
+        iface_entries.append(("authentication", "2", not bool(iface.get("authentication", "").strip())))
+
+    desired_sections = [
+        ("General", [
+            ("auto_update", "False", True),
+            ("launch_browser", "False", True),
+        ]),
+        ("Interface", iface_entries),
+        ("API", [
+            ("api_enabled", "True", not bool(api_sec.get("api_enabled", "").strip())),
+            ("api_key", api_key, need_api_key),
+        ]),
+        ("Git", [
+            ("git_user", "MylarComics", True),
+            ("git_branch", git_branch, True),
+            ("check_github", "False", True),
+            ("check_github_on_startup", "False", True),
+        ]),
+        ("Metatagging", [
+            ("ct_settingspath", f"{data_dir}/.ComicTagger", not bool(meta_sec.get("ct_settingspath", "").strip())),
+        ]),
+    ]
+
+    rendered = upsert_ini_sections(lines, desired_sections)
+    managed.write_text(rendered, 0o600)
+    print(bind_host)
+PYEOF
+)"
+unset SEED_PASS
+chown -h "${SERVICE_USER}:${SERVICE_USER}" "$APP_CONFIG_FILE"
+chmod 0600 "$APP_CONFIG_FILE"
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on port ${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=Mylar3 Automated Comic Book Downloader (AetherFlow Managed)
+Documentation=https://mylar.nerdfirehurricane.com/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${APP_INSTALL_DIR}
+Environment=HOME=${APP_DATA_DIR}
+Environment=PYTHONUNBUFFERED=1
+ExecStart=${APP_PYTHON} ${APP_SCRIPT} --nolaunch --datadir ${APP_DATA_DIR} --config ${APP_CONFIG_FILE} --port ${APP_PORT}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=${APP_DATA_DIR} ${APP_CONFIG_DIR} -/mnt -/media -/srv -/downloads -/mnt/unionfs
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+BUILD_HOME="$APP_DATA_DIR"
+report_progress 88 "Verifying Mylar3 runtime Python imports before starting ${SERVICE_NAME}.service..."
+IMPORT_CHECK_ERR=""
+if ! IMPORT_CHECK_ERR="$(
+    cd "$APP_INSTALL_DIR" && run_as_mylar3_builder "$APP_PYTHON" -c '
+import importlib, pathlib, sys
+sys.path.insert(1, "lib")
+try:
+    import natsort
+    natsort.natsorted(["a10", "a2"])
+except Exception as exc:
+    sys.stderr.write(f"Mylar3 runtime import check failed for module natsort: {exc}\n")
+    raise SystemExit(1)
+mappings = {
+    "APScheduler": "apscheduler",
+    "beautifulsoup4": "bs4",
+    "Pillow": "PIL",
+    "pycryptodome": "Crypto",
+    "pystun": "stun",
+    "PySocks": "socks",
+}
+ops = ("==", ">=", "<=", "~=", "!=", "<", ">")
+req_file = pathlib.Path("requirements.txt")
+if req_file.is_file():
+    for raw in req_file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        found = [op for op in ops if op in line]
+        if not found:
+            continue
+        mod_key = line.split(found[0], 1)[0].strip()
+        keys = ["requests", "PySocks"] if mod_key == "requests[socks]" else [mod_key]
+        for key in keys:
+            mod_name = mappings.get(key, key)
+            try:
+                try:
+                    importlib.import_module(mod_name)
+                except Exception:
+                    importlib.import_module(mod_name.lower())
+            except Exception as exc:
+                sys.stderr.write(f"Mylar3 runtime import check failed for module {key!r}: {exc}\n")
+                raise SystemExit(1)
+' 2>&1
+)"; then
+    print_error "${IMPORT_CHECK_ERR:-Mylar3 runtime Python import verification failed.}"
+    exit 1
+fi
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+READY_TARGET="/auth/login"
+case "$BIND_HOST" in
+    127.0.0.1|0.0.0.0|"") READY_TARGET="/auth/login" ;;
+    ::) READY_TARGET="http://[::1]:${APP_PORT}/auth/login" ;;
+    *:*) READY_TARGET="http://[${BIND_HOST}]:${APP_PORT}/auth/login" ;;
+    *) READY_TARGET="http://${BIND_HOST}:${APP_PORT}/auth/login" ;;
+esac
+
+report_progress 92 "Waiting for Mylar3 readiness..."
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READY_TARGET"
+
+commit_app_versions
+chmod 0644 "$APP_RECEIPT"
+# Close lock FD 9 across write_lock so detached helpers (e.g. af-certbot-sync)
+# cannot inherit /run/lock/aetherflow-mylar3.lock and block an immediate follow-up run.
+write_lock "$PACKAGE_NAME" 9>&-
+report_progress 100 "Mylar3 ${MYLAR_VER} installed and running on ${BIND_HOST}:${APP_PORT}."
+log_info "${PACKAGE_NAME} installed successfully"

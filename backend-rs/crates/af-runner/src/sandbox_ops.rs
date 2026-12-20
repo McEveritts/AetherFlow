@@ -293,6 +293,23 @@ pub(crate) fn render_systemd_sandbox_dropin_in_root(
         format!("UMask={}", umask),
     ];
 
+    // UpSnap pings hosts over raw ICMP sockets and reads ARP/neighbour data for
+    // Wake-on-LAN discovery; it needs CAP_NET_RAW and AF_PACKET and nothing else.
+    // Mirrors the `af-upsnap.service` case in packages/system/af-systemd-sandbox.
+    if norm_unit == "af-upsnap.service" {
+        for line in lines.iter_mut() {
+            match line.as_str() {
+                "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" => {
+                    *line = "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET"
+                        .to_string();
+                }
+                "CapabilityBoundingSet=" => *line = "CapabilityBoundingSet=CAP_NET_RAW".to_string(),
+                "AmbientCapabilities=" => *line = "AmbientCapabilities=CAP_NET_RAW".to_string(),
+                _ => {}
+            }
+        }
+    }
+
     // Debian 13 / Ubuntu 24.04 ship mumble-server.service with a deny-list
     // (`RestrictAddressFamilies=~AF_PACKET AF_NETLINK`). Merging an allow-list onto a deny-list
     // only removes entries from it, so reset first to make the drop-in's allow-list authoritative.
