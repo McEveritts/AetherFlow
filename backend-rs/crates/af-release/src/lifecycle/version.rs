@@ -9,6 +9,28 @@ pub fn is_hex_digits_7_to_40(s: &str) -> bool {
     s.len() >= 7 && s.len() <= 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Parses a compact `YYMMDD-<hex>` release tag (for example PhotoPrism `261029-963b58c50`).
+pub fn parse_date_commit_release_tag(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim();
+    let (date, sha) = trimmed.split_once('-')?;
+    if date.len() != 6 || !date.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let month = date[2..4].parse::<u8>().ok()?;
+    let day = date[4..6].parse::<u8>().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if !is_hex_digits_7_to_40(sha) {
+        return None;
+    }
+    Some((date, sha))
+}
+
+pub fn is_date_commit_release_tag(s: &str) -> bool {
+    parse_date_commit_release_tag(s).is_some()
+}
+
 pub fn commits_match_prefix(a: &str, b: &str, known_git_context: bool) -> bool {
     if !is_hex_digits_7_to_40(a) || !is_hex_digits_7_to_40(b) {
         return false;
@@ -203,6 +225,9 @@ pub fn is_prerelease_version_for_channel_with_source(
     } else {
         clean
     };
+    if !is_apt && is_date_commit_release_tag(effective_clean) {
+        return false;
+    }
     let lower = effective_clean.to_ascii_lowercase();
 
     if lower.contains('~') {
@@ -791,6 +816,14 @@ fn compare_natural_alpha_identifiers(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn compare_semver_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    // Date-commit tags order by build date only: a different commit on the same
+    // date is never treated as newer.
+    if let (Some((a_date, _)), Some((b_date, _))) = (
+        parse_date_commit_release_tag(a),
+        parse_date_commit_release_tag(b),
+    ) {
+        return a_date.cmp(b_date);
+    }
     if let (Some(pa), Some(pb)) = (parse_pep440(a), parse_pep440(b)) {
         if pa.has_suffix() || pb.has_suffix() {
             return pa.cmp_pep440(&pb);

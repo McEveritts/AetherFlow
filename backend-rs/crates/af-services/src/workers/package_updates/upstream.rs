@@ -1391,6 +1391,25 @@ pub async fn detect_latest_github_release_for_channel(
     detect_latest_github_release_for_spec(client, github_api_base, repo, channel, "", "", "").await
 }
 
+/// Rejects Stable GitHub releases that lack the installer's expected host-arch
+/// binary (e.g. Miniflux tags published before their assets are attached).
+fn github_stable_release_has_required_asset(
+    repo: &str,
+    rel: &GitHubReleaseResponse,
+    host_arch: &str,
+) -> bool {
+    if repo.trim().eq_ignore_ascii_case("miniflux/v2") {
+        let mf_arch = match host_arch {
+            "x86_64" | "amd64" => "amd64",
+            "aarch64" | "arm64" => "arm64",
+            _ => return false,
+        };
+        let expected = format!("miniflux-linux-{mf_arch}");
+        return rel.assets.iter().any(|asset| asset.name.trim() == expected);
+    }
+    true
+}
+
 /// Verifies that a non-stable GitHub release carries an official host-arch
 /// artifact with a valid `sha256:<64-hex>` GitHub asset digest before it can
 /// be offered as a nightly update. Source/registry-installed repos that attach
@@ -1735,6 +1754,11 @@ pub(in crate::workers) async fn detect_latest_github_release_for_spec_for_arch(
                 };
 
                 if version.is_empty() {
+                    continue;
+                }
+                if is_stable
+                    && !github_stable_release_has_required_asset(clean_repo, rel, host_arch)
+                {
                     continue;
                 }
                 if !is_stable && validate_discovered_version(&version).is_err() {
