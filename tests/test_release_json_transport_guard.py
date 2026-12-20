@@ -24,25 +24,37 @@ ROOT = Path(__file__).resolve().parents[1]
 
 _VALUE = r'(?:"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^\s;&|<>()"\']+)'
 _ASSIGN = rf'[A-Za-z_][A-Za-z0-9_]*=(?:{_VALUE})?'
-# An assignment word in command position followed by a command word = env prefix for that command.
+_ASSIGN_WORD = re.compile(rf'(?:(?<=\s)|^)(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>{_VALUE})?')
+# Assignment words in command position followed by a command word = env prefix for that command.
 _ENV_PREFIX = re.compile(
     rf'(?:^|[;&|!({{`]|\b(?:then|do|else|elif|if|while|until|time)\b)\s*'
-    rf'(?:{_ASSIGN}\s+)*'
-    rf'(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>{_VALUE})?\s+(?P<cmd>[A-Za-z0-9_./-][^\s;&|]*)'
+    rf'(?P<assigns>(?:{_ASSIGN}\s+)+)(?P<cmd>(?![A-Za-z_][A-Za-z0-9_]*=)[A-Za-z0-9_./-][^\s;&|]*)'
 )
+_RELEASE_JSON_NAME = re.compile(r'(?i)^(?:[a-z0-9_]*_)?release_json$')
 _RELEASE_JSON_REF = re.compile(r'(?i)\$\{?(?:[a-z0-9_]*_)?release_json\b')
 _ARGV_TRANSPORT = re.compile(
-    r'(?i)(?:^|[\s;&|(`!])(?:python3?|jq|curl|node|perl|ruby|xargs)\b[^|;&]*?'
+    r'(?i)(?:^|[\s;&|(`!])(?:python3?|jq|curl|node|perl|ruby|env|xargs)\b[^|;&]*?'
     r'\$\{?(?:[a-z0-9_]*_)?release_json\b'
 )
-_ENV_COMMAND = re.compile(
-    r'(?:^|[\s;&|(`!])env\s+(?:-\S+\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*?'
-    r'(?:RELEASE_JSON=|[A-Za-z_][A-Za-z0-9_]*=\S*\$\{?[A-Za-z0-9_]*RELEASE_JSON\b)'
-)
+_ENV_COMMAND = re.compile(r'(?:^|[\s;&|(`!])env\b(?P<rest>[^;&|]*)')
 _EXPORT = re.compile(
     r'(?:^|[;&|!({`]|\b(?:then|do|else)\b)\s*(?P<cmd>export|declare|typeset|local|readonly)'
-    r'(?P<opts>(?:\s+[-+][A-Za-z]+)*)\s+(?:[^;&|]*\s)?[A-Za-z0-9_]*RELEASE_JSON\b'
+    r'(?P<opts>(?:\s+[-+][A-Za-z]+)*)(?P<args>\s+[^;&|]*)'
 )
+# Exported names ending in release_json, or exported values that are a release-JSON variable.
+_EXPORTED_RELEASE_JSON = re.compile(
+    r'(?i)(?:^|\s)(?:[a-z0-9_]*_)?release_json(?:[=\s]|$)'
+    r'|=["\']?\$\{?(?:[a-z0-9_]*_)?release_json\b'
+)
+
+
+def _carries_release_json(assignments):
+    """Yield a rule letter for each NAME=value word that puts release JSON in a command's env."""
+    for word in _ASSIGN_WORD.finditer(assignments):
+        if word.group("name") == "RELEASE_JSON":
+            yield "a"
+        elif _RELEASE_JSON_NAME.match(word.group("name")) or _RELEASE_JSON_REF.search(word.group("value") or ""):
+            yield "b"
 _HERE_STRING = re.compile(r'<<<\s*(?:"(?:[^"\\]|\\.)*"|\'[^\']*\'|\S+)')
 _HEREDOC = re.compile(r'<<(?!<)(-?)\s*([\'"]?)([A-Za-z_][A-Za-z0-9_]*)\2')
 _NOT_COMMANDS = {"then", "do", "else", "fi", "done", "esac", "in"}
@@ -75,19 +87,18 @@ def scan_text(text):
         for match in _ENV_PREFIX.finditer(code):
             if match.group("cmd") in _NOT_COMMANDS:
                 continue
-            if match.group("name") == "RELEASE_JSON":
-                hits.append((start, "a", line.strip()))
-            elif _RELEASE_JSON_REF.search(match.group("value") or ""):
+            hits.extend((start, rule, line.strip()) for rule in _carries_release_json(match.group("assigns")))
+        for match in _ENV_COMMAND.finditer(code):
+            # `env` passes NAME=value words (after any options) into the command's environment.
+            if any(_carries_release_json(match.group("rest"))):
                 hits.append((start, "b", line.strip()))
-        if _ENV_COMMAND.search(code):
-            hits.append((start, "b", line.strip()))
         if _ARGV_TRANSPORT.search(code):
             hits.append((start, "c", line.strip()))
         for match in _EXPORT.finditer(code):
             options = match.group("opts").split()
             exported = match.group("cmd") == "export" and "-n" not in options
             exported = exported or any(o.startswith("-") and "x" in o for o in options)
-            if exported:
+            if exported and _EXPORTED_RELEASE_JSON.search(match.group("args")):
                 hits.append((start, "d", line.strip()))
     return hits
 
@@ -139,6 +150,16 @@ UNSAFE = {
     'export APP_RELEASE_JSON': "d",
     'declare -x RELEASE_JSON="$X"': "d",
     'local -rx X_RELEASE_JSON="$1"': "d",
+    # Re-audit gaps: a later prefix word, env options, lowercase names, exported values.
+    'RELEASE_JSON="$X" FOO=1 download_file "$U" "$D"': "a",
+    'FOO=1 META="$X_RELEASE_JSON" BAR=2 helper': "b",
+    'env META="$release_json" python3 -I -': "b",
+    'env -u PYTHONPATH RELEASE_JSON="$X" cmd': "b",
+    'env FOO="a b" RELEASE_JSON="$X" cmd': "b",
+    'env helper "$RELEASE_JSON"': "c",
+    'export release_json="$X"': "d",
+    'export META="$RELEASE_JSON"': "d",
+    'declare -gx META=${X_RELEASE_JSON}': "d",
 }
 SAFE = [
     'af_logged download_file_with_release_json "$EMBY_RELEASE_JSON" "$EMBY_URL" "$TMP_DEB"',
@@ -157,7 +178,13 @@ SAFE = [
     'if [[ -z "$X_RELEASE_JSON" ]]; then',
     'export -n RELEASE_JSON 2>/dev/null || true',
     'while [[ -v RELEASE_JSON ]]; do unset -v RELEASE_JSON 2>/dev/null || break; done',
-    'local release_json="$1" tmp_dir="" tmp=""',
+    'declare -p RELEASE_JSON >/dev/null 2>&1 || break',
+    'unset -v RELEASE_JSON 2>/dev/null || break',
+    'local release_json="$1" tmp_dir="" tmp="" layer',
+    'export TAG="$(jq -r .tag_name <<< "$X_RELEASE_JSON")"',
+    'export AF_RELEASE_JSON_FILE="$tmp"',
+    'env -u RELEASE_JSON cmd',
+    'FOO=1 BAR=2',
     'export AF_RELEASE_JSON_FILE',
     "builtin printf '%s' \"$release_json\" >| \"$tmp\" || return 1",
     'download_file_with_release_json "$release_json" "$url" "$destination"',
