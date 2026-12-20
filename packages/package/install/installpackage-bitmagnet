@@ -1,0 +1,2315 @@
+#!/bin/bash
+# AetherFlow Package Installer: bitmagnet (native static Go binary + local PostgreSQL)
+# Default Web Port: 8453 (loopback-only behind AetherFlow Apache gateway + HTTP Basic auth)
+# Default DHT Protocol Port: 3334 (TCP+UDP, synced via af_firewall_sync_package_ports)
+# Unit: af-bitmagnet.service
+# Lock: /install/.bitmagnet.lock
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="bitmagnet"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="bitmagnet"
+GITHUB_REPOSITORY="bitmagnet-io/bitmagnet"
+FALLBACK_VERSION="0.10.0"
+DEFAULT_APP_PORT="8453"
+DEFAULT_DHT_PORT="3334"
+DEFAULT_MIGRATION_READINESS_ATTEMPTS="600"
+DEFAULT_STEADY_READINESS_ATTEMPTS="30"
+DEFAULT_MAX_AUTO_BACKUP_BYTES="4294967296"
+DEFAULT_RUNNER_BUDGET_SECS="3600"
+DEFAULT_RUNNER_SAFETY_MARGIN_SECS="300"
+
+APP_INSTALL_DIR="/opt/bitmagnet"
+APP_BINARY="${APP_INSTALL_DIR}/bitmagnet"
+APP_VERSION_FILE="${APP_INSTALL_DIR}/.af-version"
+APP_DATA_DIR="/var/lib/bitmagnet"
+CONFIG_DIR="/etc/bitmagnet"
+CONFIG_FILE="${CONFIG_DIR}/bitmagnet.env"
+SCHEMA_VERSION_FILE="${CONFIG_DIR}/.af-schema-version"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+DB_OWNER_FILE="/opt/AetherFlow/logs/bitmagnet_database_owner.json"
+
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+
+ACTION="${AF_PACKAGE_ACTION:-install}"
+case "$ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION for ${APP_LABEL}: ${ACTION} (expected install, update, or reinstall)."
+        exit 1
+        ;;
+esac
+
+EXPLICIT_APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+if [[ -n "$EXPLICIT_APP_PORT" ]]; then
+    if [[ ! "$EXPLICIT_APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$EXPLICIT_APP_PORT < 1024 || 10#$EXPLICIT_APP_PORT > 65535 )); then
+        print_error "AF_APP_PORT must be between 1024 and 65535 (got '${EXPLICIT_APP_PORT}')."
+        exit 1
+    fi
+    EXPLICIT_APP_PORT="$((10#$EXPLICIT_APP_PORT))"
+fi
+
+EXPLICIT_BIND_ADDR="${AF_BIND_ADDRESS:-}"
+if [[ -n "$EXPLICIT_BIND_ADDR" ]]; then
+    if [[ "$EXPLICIT_BIND_ADDR" =~ [[:space:][:cntrl:]] || "$EXPLICIT_BIND_ADDR" == -* ]]; then
+        print_error "Invalid AF_BIND_ADDRESS: ${EXPLICIT_BIND_ADDR}"
+        exit 1
+    fi
+fi
+
+EXPLICIT_DHT_PORT="${AF_BITMAGNET_DHT_PORT:-}"
+if [[ -n "$EXPLICIT_DHT_PORT" ]]; then
+    if [[ ! "$EXPLICIT_DHT_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$EXPLICIT_DHT_PORT < 1024 || 10#$EXPLICIT_DHT_PORT > 65535 )); then
+        print_error "AF_BITMAGNET_DHT_PORT must be between 1024 and 65535 (got '${EXPLICIT_DHT_PORT}')."
+        exit 1
+    fi
+    EXPLICIT_DHT_PORT="$((10#$EXPLICIT_DHT_PORT))"
+fi
+
+EXPLICIT_DHT_CRAWLER=""
+if [[ -n "${AF_BITMAGNET_DHT_CRAWLER:-}" ]]; then
+    case "${AF_BITMAGNET_DHT_CRAWLER,,}" in
+        true|1|yes|on) EXPLICIT_DHT_CRAWLER="true" ;;
+        false|0|no|off) EXPLICIT_DHT_CRAWLER="false" ;;
+        *)
+            print_error "AF_BITMAGNET_DHT_CRAWLER must be true or false (got '${AF_BITMAGNET_DHT_CRAWLER}')."
+            exit 1
+            ;;
+    esac
+fi
+
+if [[ -n "${AF_READINESS_ATTEMPTS:-}" ]]; then
+    if [[ ! "${AF_READINESS_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]] || (( 10#${AF_READINESS_ATTEMPTS} > 3600 )); then
+        print_error "Invalid AF_READINESS_ATTEMPTS: ${AF_READINESS_ATTEMPTS}"
+        exit 1
+    fi
+fi
+
+MAX_AUTO_BACKUP_BYTES="${AF_BITMAGNET_MAX_AUTO_BACKUP_BYTES:-$DEFAULT_MAX_AUTO_BACKUP_BYTES}"
+if [[ ! "$MAX_AUTO_BACKUP_BYTES" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "Invalid AF_BITMAGNET_MAX_AUTO_BACKUP_BYTES: ${MAX_AUTO_BACKUP_BYTES} (expected positive integer byte count)."
+    exit 1
+fi
+
+SKIP_DB_BACKUP=false
+if [[ -n "${AF_BITMAGNET_SKIP_DB_BACKUP:-}" ]]; then
+    case "${AF_BITMAGNET_SKIP_DB_BACKUP}" in
+        1) SKIP_DB_BACKUP=true ;;
+        0) SKIP_DB_BACKUP=false ;;
+        *)
+            print_error "Invalid AF_BITMAGNET_SKIP_DB_BACKUP: ${AF_BITMAGNET_SKIP_DB_BACKUP} (expected 0 or 1)."
+            exit 1
+            ;;
+    esac
+fi
+
+RUNNER_BUDGET_SECS="${AF_BITMAGNET_RUNNER_BUDGET_SECS:-$DEFAULT_RUNNER_BUDGET_SECS}"
+if [[ ! "$RUNNER_BUDGET_SECS" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "Invalid AF_BITMAGNET_RUNNER_BUDGET_SECS: ${RUNNER_BUDGET_SECS}"
+    exit 1
+fi
+
+RUNNER_SAFETY_MARGIN_SECS="${AF_BITMAGNET_SAFETY_MARGIN_SECS:-$DEFAULT_RUNNER_SAFETY_MARGIN_SECS}"
+if [[ ! "$RUNNER_SAFETY_MARGIN_SECS" =~ ^[0-9]+$ ]]; then
+    print_error "Invalid AF_BITMAGNET_SAFETY_MARGIN_SECS: ${RUNNER_SAFETY_MARGIN_SECS}"
+    exit 1
+fi
+
+ELAPSED_SECS_OFFSET="${AF_BITMAGNET_ELAPSED_SECS_OFFSET:-0}"
+if [[ ! "$ELAPSED_SECS_OFFSET" =~ ^[0-9]+$ ]]; then
+    print_error "Invalid AF_BITMAGNET_ELAPSED_SECS_OFFSET: ${ELAPSED_SECS_OFFSET}"
+    exit 1
+fi
+
+bm_remaining_budget_secs() {
+    local elapsed=$(( SECONDS + 10#$ELAPSED_SECS_OFFSET ))
+    local rem=$(( 10#$RUNNER_BUDGET_SECS - 10#$RUNNER_SAFETY_MARGIN_SECS - elapsed ))
+    if (( rem < 0 )); then
+        rem=0
+    fi
+    printf '%s\n' "$rem"
+}
+
+mkdir -p /install /run/lock /opt /var/backups
+exec 9>/run/lock/aetherflow-bitmagnet.lock
+flock -n 9 || { print_error "Another bitmagnet operation is running."; exit 1; }
+
+validate_config_paths "$CONFIG_FILE" "$SCHEMA_VERSION_FILE" "$APP_VERSION_FILE" "$UNIT_PATH" "$DB_OWNER_FILE"
+for _dir_check in "$CONFIG_DIR" "$APP_DATA_DIR" "$APP_INSTALL_DIR" "$(dirname "$DB_OWNER_FILE")"; do
+    if [[ -L "$_dir_check" ]]; then
+        print_error "Refusing symlinked bitmagnet directory path: $_dir_check"
+        exit 1
+    fi
+done
+unset _dir_check
+
+af_bm_safe_chmod_dir() {
+    local mode="$1" target="$2"
+    python3 -I - "$mode" "$target" <<'PYEOF'
+import os, stat, sys
+
+mode = int(sys.argv[1], 8)
+target = sys.argv[2]
+fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"Refusing non-directory path: {target}")
+    os.fchmod(fd, mode)
+finally:
+    os.close(fd)
+PYEOF
+}
+
+bitmagnet_config_has_managed_header() {
+    local cfg_path="$1"
+    validate_config_paths "$cfg_path" || return 1
+    safe_config_python "$cfg_path" <<'PYEOF'
+import sys
+
+raw = safe_read_text(sys.argv[1], max_bytes=262144)
+for line in raw.splitlines():
+    stripped = line.lstrip()
+    if stripped.startswith("#") and "AetherFlow Managed" in stripped:
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+}
+
+parse_bitmagnet_env_config() {
+    local cfg_path="$1"
+    validate_config_paths "$cfg_path" || return 1
+    safe_config_python "$cfg_path" <<'PYEOF'
+import ipaddress, re, sys, urllib.parse
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(1)
+
+def unquote_env_value(raw_val):
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    return val
+
+def parse_libpq_kv(dsn):
+    allowed_keys = {"user", "password", "dbname", "host", "port", "sslmode"}
+    kv = {}
+    i = 0
+    n = len(dsn)
+    while i < n:
+        while i < n and dsn[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        key_start = i
+        while i < n and not dsn[i].isspace() and dsn[i] != "=":
+            i += 1
+        key = dsn[key_start:i]
+        if not key or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ValueError("Malformed keyword/value POSTGRES_DSN in retained bitmagnet configuration")
+        while i < n and dsn[i].isspace():
+            i += 1
+        if i >= n or dsn[i] != "=":
+            raise ValueError("Malformed keyword/value POSTGRES_DSN in retained bitmagnet configuration")
+        i += 1
+        while i < n and dsn[i].isspace():
+            i += 1
+        if i >= n:
+            val = ""
+        elif dsn[i] == "'":
+            i += 1
+            chars = []
+            closed = False
+            while i < n:
+                ch = dsn[i]
+                if ch == "\\":
+                    i += 1
+                    if i >= n:
+                        raise ValueError("Unterminated escape in single-quoted POSTGRES_DSN value")
+                    chars.append(dsn[i])
+                    i += 1
+                elif ch == "'":
+                    i += 1
+                    closed = True
+                    break
+                else:
+                    chars.append(ch)
+                    i += 1
+            if not closed:
+                raise ValueError("Unterminated single-quoted value in POSTGRES_DSN")
+            if i < n and not dsn[i].isspace():
+                raise ValueError("Unexpected trailing characters after closing quote in POSTGRES_DSN")
+            val = "".join(chars)
+        else:
+            chars = []
+            while i < n and not dsn[i].isspace():
+                ch = dsn[i]
+                if ch == "\\":
+                    i += 1
+                    if i >= n:
+                        raise ValueError("Unterminated escape in POSTGRES_DSN value")
+                    chars.append(dsn[i])
+                    i += 1
+                elif ch == "'":
+                    raise ValueError("Unescaped single quote in unquoted POSTGRES_DSN value")
+                else:
+                    chars.append(ch)
+                    i += 1
+            val = "".join(chars)
+        if key not in allowed_keys:
+            raise ValueError(f"Unsupported POSTGRES_DSN parameter '{key}' for automated backup/rollback")
+        if key in kv:
+            raise ValueError(f"Duplicate POSTGRES_DSN parameter: {key}")
+        kv[key] = val
+    if not kv:
+        raise ValueError("Empty POSTGRES_DSN in retained bitmagnet configuration")
+    return kv
+
+try:
+    cfg_path = sys.argv[1]
+    raw = safe_read_text(cfg_path, max_bytes=262144)
+
+    values = {}
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        key = k.strip()
+        val = unquote_env_value(v)
+        if key in values and values[key] != val:
+            if (
+                key.startswith("POSTGRES_")
+                or key.upper().startswith("PG")
+                or key in ("EXTRA_CONFIG_FILES", "XDG_CONFIG_HOME", "HTTP_SERVER_LOCAL_ADDRESS", "DHT_SERVER_PORT", "BITMAGNET_DHT_CRAWLER_ENABLED")
+            ):
+                raise ValueError(f"Ambiguous duplicate {key} entry in retained bitmagnet configuration")
+        values[key] = val
+
+    if values.get("EXTRA_CONFIG_FILES", "").strip():
+        raise ValueError("EXTRA_CONFIG_FILES in bitmagnet.env is unsupported for automated backup, migration, and rollback; configure settings directly in bitmagnet.env")
+
+    if "XDG_CONFIG_HOME" in values:
+        raise ValueError("XDG_CONFIG_HOME in bitmagnet.env is unsupported for automated backup, migration, and rollback; remove XDG_CONFIG_HOME and configure settings directly in bitmagnet.env")
+
+    for env_key in sorted(values):
+        if env_key.upper().startswith("PG"):
+            raise ValueError(f"Refusing libpq override key '{env_key}' in bitmagnet.env; configure PostgreSQL exclusively via POSTGRES_DSN or POSTGRES_* variables")
+
+    if "POSTGRES_HOST" in values and not values["POSTGRES_HOST"].strip():
+        raise ValueError("Empty POSTGRES_HOST in retained bitmagnet configuration is unsupported; set an explicit host or POSTGRES_DSN")
+
+    for forbidden_tls in ("POSTGRES_SSL_CERT_PATH", "POSTGRES_SSL_KEY_PATH", "POSTGRES_SSL_ROOT_CERT_PATH"):
+        if values.get(forbidden_tls, ""):
+            raise ValueError(f"{forbidden_tls} is not supported for automated pre-migration backup/rollback")
+
+    allowed_sslmodes = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+    dsn = values.get("POSTGRES_DSN", "")
+    username = ""
+    password = ""
+    host = ""
+    port = ""
+    dbname = ""
+    sslmode = ""
+
+    if dsn:
+        if any(ch in dsn for ch in ("\r", "\n", "\0")):
+            raise ValueError("Invalid POSTGRES_DSN in retained bitmagnet configuration")
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", dsn):
+            parsed = urllib.parse.urlsplit(dsn)
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in ("postgres", "postgresql"):
+                raise ValueError(f"Unsupported retained bitmagnet database backend: {scheme or 'unknown'}")
+            raw_netloc_host = parsed.hostname or ""
+            if "%2f" in raw_netloc_host.lower():
+                raise ValueError("Unix-socket POSTGRES_DSN is not supported for automated backup/rollback")
+            host = urllib.parse.unquote(raw_netloc_host)
+            username = urllib.parse.unquote(parsed.username or "")
+            password = urllib.parse.unquote(parsed.password or "")
+            try:
+                parsed_port = parsed.port
+            except ValueError as exc:
+                raise ValueError("Invalid retained bitmagnet database port") from exc
+            if parsed_port is not None:
+                port = str(parsed_port)
+            dbname = urllib.parse.unquote((parsed.path or "").lstrip("/"))
+            seen_q = set()
+            allowed_q = {"sslmode", "host", "port", "dbname", "user", "password"}
+            for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+                if qk in seen_q:
+                    raise ValueError(f"Duplicate POSTGRES_DSN query parameter: {qk}")
+                seen_q.add(qk)
+                if qk not in allowed_q:
+                    raise ValueError(f"Unsupported POSTGRES_DSN parameter '{qk}' for automated backup/rollback")
+                if not qv:
+                    raise ValueError(f"Empty POSTGRES_DSN query parameter: {qk}")
+                if qk == "sslmode":
+                    sslmode = qv
+                elif qk == "host":
+                    if host and host != qv:
+                        raise ValueError("Ambiguous host in POSTGRES_DSN")
+                    host = qv
+                elif qk == "port":
+                    if port and port != qv:
+                        raise ValueError("Ambiguous port in POSTGRES_DSN")
+                    port = qv
+                elif qk == "dbname":
+                    if dbname and dbname != qv:
+                        raise ValueError("Ambiguous dbname in POSTGRES_DSN")
+                    dbname = qv
+                elif qk == "user":
+                    if username and username != qv:
+                        raise ValueError("Ambiguous user in POSTGRES_DSN")
+                    username = qv
+                elif qk == "password":
+                    if password and password != qv:
+                        raise ValueError("Ambiguous password in POSTGRES_DSN")
+                    password = qv
+        else:
+            kv = parse_libpq_kv(dsn)
+            username = kv.get("user", "")
+            password = kv.get("password", "")
+            host = kv.get("host", "")
+            port = kv.get("port", "")
+            dbname = kv.get("dbname", "")
+            sslmode = kv.get("sslmode", "")
+    else:
+        host = values.get("POSTGRES_HOST", "") or "localhost"
+        port = values.get("POSTGRES_PORT", "") or "5432"
+        dbname = values.get("POSTGRES_NAME", "") or "bitmagnet"
+        username = values.get("POSTGRES_USER", "")
+        password = values.get("POSTGRES_PASSWORD", "")
+        sslmode = values.get("POSTGRES_SSL_MODE", "")
+
+    if sslmode and sslmode not in allowed_sslmodes:
+        raise ValueError(f"Unsupported PostgreSQL sslmode: {sslmode}")
+    if not host or host.startswith("/") or "/" in host:
+        raise ValueError("Unix-socket or empty PostgreSQL host is not supported for automated backup/rollback")
+    if "," in host or "%" in host or any(ch.isspace() for ch in host):
+        raise ValueError("Unsupported retained bitmagnet database host")
+    if ":" in host:
+        bare_host = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
+        try:
+            host = str(ipaddress.ip_address(bare_host))
+        except ValueError as exc:
+            raise ValueError("Invalid IPv6 retained bitmagnet database host") from exc
+    elif not re.fullmatch(r"[A-Za-z0-9_.-]+", host):
+        raise ValueError("Unsafe retained bitmagnet database host")
+
+    if not port:
+        port = "5432"
+    if not port.isdecimal() or not (1 <= int(port) <= 65535):
+        raise ValueError("Invalid retained bitmagnet database port")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dbname):
+        raise ValueError("Unsafe or missing retained bitmagnet database name")
+    if not username or not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+        raise ValueError("Retained bitmagnet configuration requires an explicit valid POSTGRES_USER")
+    if not password:
+        raise ValueError("Retained bitmagnet configuration without POSTGRES_PASSWORD is not supported for automated backup/rollback")
+
+    if dsn:
+        split_checks = (
+            ("POSTGRES_HOST", host),
+            ("POSTGRES_PORT", port),
+            ("POSTGRES_NAME", dbname),
+            ("POSTGRES_USER", username),
+            ("POSTGRES_PASSWORD", password),
+            ("POSTGRES_SSL_MODE", sslmode),
+        )
+        for skey, expected_val in split_checks:
+            if skey in values:
+                sval = values[skey].strip() if skey != "POSTGRES_PASSWORD" else values[skey]
+                if skey == "POSTGRES_HOST" and ":" in sval:
+                    bare_s = sval[1:-1] if (sval.startswith("[") and sval.endswith("]")) else sval
+                    try:
+                        sval = str(ipaddress.ip_address(bare_s))
+                    except ValueError:
+                        pass
+                if sval != expected_val:
+                    raise ValueError(f"Conflicting {skey} and POSTGRES_DSN in retained bitmagnet configuration")
+
+    host_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    is_local = host in ("localhost", "127.0.0.1", "::1")
+
+    http_host = ""
+    http_port = ""
+    if "HTTP_SERVER_LOCAL_ADDRESS" in values:
+        raw_http = values["HTTP_SERVER_LOCAL_ADDRESS"].strip()
+        if not raw_http:
+            raise ValueError("Invalid empty HTTP_SERVER_LOCAL_ADDRESS in retained bitmagnet configuration")
+        m_v6 = re.fullmatch(r"\[([0-9a-fA-F:]+)\]:([0-9]{1,5})", raw_http)
+        m_v4 = re.fullmatch(r"([A-Za-z0-9._*-]*):([0-9]{1,5})", raw_http)
+        if m_v6:
+            try:
+                http_host = str(ipaddress.IPv6Address(m_v6.group(1)))
+            except ValueError as exc:
+                raise ValueError(f"Invalid IPv6 host in HTTP_SERVER_LOCAL_ADDRESS: {raw_http}") from exc
+            http_port = str(int(m_v6.group(2)))
+        elif m_v4:
+            raw_h = m_v4.group(1)
+            if raw_h in ("", "*"):
+                http_host = "0.0.0.0"
+            else:
+                try:
+                    http_host = str(ipaddress.IPv4Address(raw_h))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid host in HTTP_SERVER_LOCAL_ADDRESS: {raw_http}") from exc
+            http_port = str(int(m_v4.group(2)))
+        else:
+            raise ValueError(f"Invalid HTTP_SERVER_LOCAL_ADDRESS in retained bitmagnet configuration: {raw_http}")
+        if not (1024 <= int(http_port) <= 65535):
+            raise ValueError(f"Invalid HTTP_SERVER_LOCAL_ADDRESS port in retained bitmagnet configuration: {http_port} (must be 1024-65535)")
+
+    dht_port = ""
+    if "DHT_SERVER_PORT" in values:
+        raw_dht = values["DHT_SERVER_PORT"].strip()
+        if not raw_dht.isdecimal() or not (1024 <= int(raw_dht) <= 65535):
+            raise ValueError(f"Invalid DHT_SERVER_PORT in retained bitmagnet configuration: {raw_dht!r} (must be 1024-65535)")
+        dht_port = str(int(raw_dht))
+
+    dht_enabled = ""
+    if "BITMAGNET_DHT_CRAWLER_ENABLED" in values:
+        raw_dht_en = values["BITMAGNET_DHT_CRAWLER_ENABLED"].strip().lower()
+        if raw_dht_en in ("true", "1", "yes", "on"):
+            dht_enabled = "true"
+        elif raw_dht_en in ("false", "0", "no", "off"):
+            dht_enabled = "false"
+        else:
+            raise ValueError(
+                f"Invalid BITMAGNET_DHT_CRAWLER_ENABLED in retained bitmagnet configuration: "
+                f"{values['BITMAGNET_DHT_CRAWLER_ENABLED']!r} (expected true or false)"
+            )
+
+    fields = [
+        "postgres",
+        dbname,
+        host_port,
+        username,
+        password,
+        "1" if is_local else "0",
+        host,
+        port,
+        sslmode,
+        http_host,
+        http_port,
+        dht_port,
+        dht_enabled,
+    ]
+    if any(any(ch in field for ch in ("\r", "\n", "\0")) for field in fields):
+        raise ValueError("Invalid multiline setting in retained bitmagnet configuration")
+    print("\n".join(fields))
+except ValueError as exc:
+    fail(str(exc))
+PYEOF
+}
+
+validate_bitmagnet_bind_address() {
+    local raw_addr="$1"
+    python3 -I - "$raw_addr" <<'PYEOF'
+import ipaddress, sys
+
+raw = sys.argv[1].strip()
+if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in raw) or raw.startswith("-"):
+    sys.stderr.write(f"ERROR: Invalid bitmagnet HTTP bind address: {raw!r}\n")
+    sys.exit(2)
+
+bare = raw[1:-1] if (raw.startswith("[") and raw.endswith("]")) else raw
+if bare == "*":
+    print("0.0.0.0")
+    print("wildcard")
+    sys.exit(0)
+
+try:
+    addr = ipaddress.ip_address(bare)
+except ValueError:
+    sys.stderr.write(f"ERROR: Invalid bitmagnet HTTP bind address (expected IPv4/IPv6 literal): {raw!r}\n")
+    sys.exit(2)
+
+if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+    addr = addr.ipv4_mapped
+
+if addr == ipaddress.IPv4Address("127.0.0.1"):
+    print("127.0.0.1")
+    print("loopback")
+    sys.exit(0)
+
+if addr.is_loopback:
+    sys.stderr.write(
+        f"ERROR: Refusing bitmagnet HTTP bind address {raw!r}: the AetherFlow Apache gateway always proxies to 127.0.0.1, "
+        "so loopback binds must be exactly 127.0.0.1.\n"
+    )
+    sys.exit(2)
+
+if addr in (ipaddress.IPv4Address("0.0.0.0"), ipaddress.IPv6Address("::")):
+    print(str(addr))
+    print("wildcard")
+    sys.exit(0)
+
+sys.stderr.write(
+    f"ERROR: Refusing specific non-loopback bitmagnet HTTP bind address {raw!r}: the AetherFlow Apache gateway always proxies to 127.0.0.1, "
+    "so binding a specific interface IP would cause gateway 502 errors and leave 127.0.0.1 unowned. "
+    "Use 127.0.0.1 (default) or wildcard 0.0.0.0 / [::] with AF_BITMAGNET_ALLOW_PUBLIC_BIND=1.\n"
+)
+sys.exit(2)
+PYEOF
+}
+
+check_bitmagnet_systemd_dropins() {
+    local dropin_dir err_out=""
+    for dropin_dir in \
+        "/etc/systemd/system/${SERVICE_NAME}.service.d" \
+        "/run/systemd/system/${SERVICE_NAME}.service.d" \
+        "/usr/lib/systemd/system/${SERVICE_NAME}.service.d" \
+        "/lib/systemd/system/${SERVICE_NAME}.service.d"; do
+        if [[ ! -e "$dropin_dir" && ! -L "$dropin_dir" ]]; then
+            continue
+        fi
+        if [[ -L "$dropin_dir" || ! -d "$dropin_dir" ]]; then
+            print_error "Refusing unsafe systemd drop-in directory: ${dropin_dir}"
+            return 1
+        fi
+        if ! err_out="$(python3 -I - "$dropin_dir" "$CONFIG_FILE" "$APP_DATA_DIR" <<'PYEOF' 2>&1
+import os, stat, sys
+
+dropin_dir, expected_env_file, expected_data_dir = sys.argv[1:4]
+forbidden_keys = {"Environment", "EnvironmentFile", "PassEnvironment", "UnsetEnvironment", "WorkingDirectory"}
+
+def iter_logical_lines(text):
+    buf = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not buf and (not stripped or stripped.startswith(("#", ";"))):
+            continue
+        if raw_line.endswith("\\"):
+            buf += raw_line[:-1] + " "
+            continue
+        yield buf + raw_line
+        buf = ""
+    if buf:
+        yield buf
+
+try:
+    dfd = os.open(dropin_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.stderr.write(f"Unable to open systemd drop-in directory safely: {dropin_dir}\n")
+    sys.exit(1)
+
+try:
+    for name in sorted(os.listdir(dfd)):
+        if not name.endswith(".conf"):
+            continue
+        conf_path = os.path.join(dropin_dir, name)
+        try:
+            st = os.lstat(name, dir_fd=dfd)
+        except OSError:
+            sys.stderr.write(f"Unable to inspect systemd drop-in: {conf_path}\n")
+            sys.exit(1)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            sys.stderr.write(f"Refusing non-regular or symlinked systemd drop-in: {conf_path}\n")
+            sys.exit(1)
+        try:
+            ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            with os.fdopen(ffd, "rb") as fh:
+                raw = fh.read(262145)
+        except OSError:
+            sys.stderr.write(f"Unable to read systemd drop-in: {conf_path}\n")
+            sys.exit(1)
+        if len(raw) > 262144:
+            sys.stderr.write(f"Refusing oversized systemd drop-in: {conf_path}\n")
+            sys.exit(1)
+        text = raw.decode("utf-8", errors="replace")
+        for line in iter_logical_lines(text):
+            s = line.strip()
+            if not s or s.startswith(("#", ";", "[")) or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            key = k.strip()
+            val = v.strip()
+            if key not in forbidden_keys:
+                continue
+            if key == "EnvironmentFile" and val in (expected_env_file, f"-{expected_env_file}"):
+                continue
+            if key == "Environment" and val in (f"HOME={expected_data_dir}", f'"HOME={expected_data_dir}"'):
+                continue
+            if key == "WorkingDirectory" and val == expected_data_dir:
+                continue
+            sys.stderr.write(
+                f"Refusing systemd drop-in {conf_path} that overrides '{key}='; "
+                f"configure bitmagnet exclusively via {expected_env_file}.\n"
+            )
+            sys.exit(1)
+finally:
+    os.close(dfd)
+PYEOF
+        )"; then
+            print_error "${err_out:-Refusing unsupported systemd drop-in under ${dropin_dir}.}"
+            return 1
+        fi
+    done
+}
+
+check_bitmagnet_yaml_configs() {
+    local yml_path err_out=""
+    for yml_path in "${APP_DATA_DIR}/config.yml" "${APP_DATA_DIR}/.config/bitmagnet/config.yml"; do
+        if [[ ! -e "$yml_path" && ! -L "$yml_path" ]]; then
+            # Still validate no symlinked ancestor directory under APP_DATA_DIR.
+            if ! validate_config_paths "$yml_path"; then
+                print_error "Refusing unsafe symlinked ancestor path for ${yml_path}."
+                return 1
+            fi
+            continue
+        fi
+        if ! validate_config_paths "$yml_path"; then
+            print_error "Refusing unsafe bitmagnet YAML configuration path: ${yml_path}"
+            return 1
+        fi
+        if ! err_out="$(safe_config_python "$yml_path" "$CONFIG_FILE" <<'PYEOF' 2>&1
+import sys
+
+yml_path, env_path = sys.argv[1:3]
+raw = safe_read_text(yml_path, max_bytes=262144)
+
+def check_key(key):
+    k = str(key).strip().lower()
+    if k == "postgres":
+        raise ValueError(
+            f"Refusing bitmagnet YAML config ({yml_path}) containing a 'postgres:' block; "
+            f"configure PostgreSQL settings exclusively in {env_path}."
+        )
+    if k in ("http_server", "dht_server"):
+        raise ValueError(
+            f"Refusing bitmagnet YAML config ({yml_path}) containing a '{k}:' override; "
+            f"configure HTTP and DHT listener settings exclusively in {env_path}."
+        )
+
+try:
+    import yaml
+except ImportError:
+    raise ValueError(
+        f"PyYAML (python3-yaml) is required to safely validate {yml_path}; refusing to proceed without PyYAML."
+    ) from None
+
+try:
+    parsed = yaml.safe_load(raw)
+except Exception:
+    raise ValueError(
+        f"Malformed YAML in {yml_path}; refusing to proceed (fix YAML syntax before retrying)."
+    ) from None
+
+if parsed is not None:
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Unsupported non-mapping YAML root in {yml_path}")
+    for top_key in parsed.keys():
+        check_key(top_key)
+PYEOF
+        )"; then
+            print_error "${err_out:-Refusing unsupported bitmagnet YAML configuration in ${yml_path}.}"
+            return 1
+        fi
+    done
+}
+
+require_bitmagnet_listener_owned() {
+    local context="$1" connect_addr="${BIND_ADDR:-}"
+    # Pass the address readiness connects to (unbracketed; ""/"*" -> none).
+    # For loopback/wildcard binds, af_listener_owned_by_unit uses the default loopback+wildcard set.
+    case "$connect_addr" in
+        ""|"*") connect_addr="" ;;
+        \[*\]) connect_addr="${connect_addr#[}"; connect_addr="${connect_addr%]}" ;;
+    esac
+    if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$APP_PORT" "$connect_addr"; then
+        print_error "Refusing ${context}: port ${APP_PORT} is not exclusively owned by active ${SERVICE_NAME}.service (foreign listener or service not bound)."
+        return 1
+    fi
+}
+
+refuse_foreign_bitmagnet_listener() {
+    local port="$1" bind_addr="${2:-127.0.0.1}"
+    local connect_addr="$bind_addr"
+    case "$connect_addr" in
+        ""|"*") connect_addr="" ;;
+        \[*\]) connect_addr="${connect_addr#[}"; connect_addr="${connect_addr%]}" ;;
+    esac
+    if af_listener_owned_by_unit "${SERVICE_NAME}.service" "$port" "$connect_addr"; then
+        return 0
+    fi
+    local scan_rc=0
+    python3 -I - "$port" "$bind_addr" <<'PYEOF' || scan_rc=$?
+import ipaddress, os, pathlib, struct, sys
+
+try:
+    port = int(sys.argv[1])
+except ValueError:
+    sys.stderr.write("Invalid port\n")
+    raise SystemExit(1)
+
+bind_addr = sys.argv[2].strip()
+if bind_addr.startswith("[") and bind_addr.endswith("]"):
+    bind_addr = bind_addr[1:-1]
+
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+port_hex = f"{port:04X}"
+
+bind_mode = "exact"
+bind_ip = None
+if bind_addr in ("", "*", "0.0.0.0"):
+    bind_mode = "wild4"
+elif bind_addr == "::":
+    bind_mode = "wild6"
+else:
+    try:
+        bind_ip = ipaddress.ip_address(bind_addr.split("%", 1)[0])
+    except ValueError:
+        sys.stderr.write(f"Invalid bind address: {bind_addr}\n")
+        raise SystemExit(1)
+    if isinstance(bind_ip, ipaddress.IPv6Address) and bind_ip.ipv4_mapped is not None:
+        bind_ip = bind_ip.ipv4_mapped
+    if bind_ip == ipaddress.IPv4Address("0.0.0.0"):
+        bind_mode = "wild4"
+        bind_ip = None
+    elif bind_ip == ipaddress.IPv6Address("::"):
+        bind_mode = "wild6"
+        bind_ip = None
+
+def _decode(ip_hex, is_v6):
+    try:
+        if is_v6:
+            if len(ip_hex) != 32:
+                return None
+            raw = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+            ip = ipaddress.IPv6Address(raw)
+            return ip.ipv4_mapped or ip
+        if len(ip_hex) != 8:
+            return None
+        return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+    except ValueError:
+        return None
+
+def _conflicts(ip, is_v6):
+    # Only treat listeners that could accept the gateway/probe connection or collide with bind_addr as conflicts.
+    wildcard_v6 = is_v6 and ip == ipaddress.IPv6Address("::")
+    wildcard_v4 = ip == ipaddress.IPv4Address("0.0.0.0")
+    if bind_mode == "wild6":
+        return True
+    if bind_mode == "wild4":
+        return isinstance(ip, ipaddress.IPv4Address) or wildcard_v6
+    if isinstance(bind_ip, ipaddress.IPv4Address):
+        return ip == bind_ip or wildcard_v4 or wildcard_v6
+    return ip == bind_ip or wildcard_v6
+
+ipv6_absent_on_real_proc = (
+    os.environ.get("AF_PROC_ROOT") is None
+    and not pathlib.Path("/proc/sys/net/ipv6").exists()
+)
+
+for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
+    table_path = proc_root / "net" / table_name
+    try:
+        raw_lines = table_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except FileNotFoundError:
+        if is_v6 and ipv6_absent_on_real_proc and bind_mode != "wild6" and not isinstance(bind_ip, ipaddress.IPv6Address):
+            continue
+        sys.stderr.write(f"Missing /proc/net/{table_name}\n")
+        raise SystemExit(1)
+    except OSError:
+        sys.stderr.write(f"Unreadable /proc/net/{table_name}\n")
+        raise SystemExit(1)
+    if not raw_lines:
+        sys.stderr.write(f"Empty /proc/net/{table_name}\n")
+        raise SystemExit(1)
+    for line in raw_lines[1:]:
+        parts = line.split()
+        if len(parts) < 10 or parts[3].upper() != "0A" or ":" not in parts[1]:
+            continue
+        ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+        if local_port_hex.upper() != port_hex:
+            continue
+        inode = parts[9]
+        if not (inode.isdigit() and inode != "0"):
+            continue
+        ip = _decode(ip_hex.upper(), is_v6)
+        if ip is None:
+            sys.stderr.write(f"Unparseable address in /proc/net/{table_name}\n")
+            raise SystemExit(1)
+        if _conflicts(ip, is_v6):
+            raise SystemExit(2)
+
+raise SystemExit(0)
+PYEOF
+    case "$scan_rc" in
+        0) return 0 ;;
+        2)
+            print_error "Refusing to start ${SERVICE_NAME}.service: a foreign process is already listening on port ${port}."
+            return 1
+            ;;
+        *)
+            print_error "Refusing to start ${SERVICE_NAME}.service: unable to inspect /proc/net TCP listener tables for port ${port} (exit ${scan_rc})."
+            return 1
+            ;;
+    esac
+}
+
+local_postgresql_accepts_connections() {
+    local pg_port="${1:-}"
+    local -a port_args=()
+    [[ -z "$pg_port" ]] || port_args=(-p "$pg_port")
+    runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -XAt "${port_args[@]}" -d postgres -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null 2>&1
+}
+
+verify_postgresql_min_version_13() {
+    local raw_ver="$1" context="$2"
+    local clean_ver="${raw_ver//[[:space:]]/}"
+    if [[ ! "$clean_ver" =~ ^[0-9]+$ ]]; then
+        print_error "Failed to determine PostgreSQL server version (${context}): got '${clean_ver:-empty}'."
+        return 1
+    fi
+    if (( 10#$clean_ver < 130000 )); then
+        print_error "PostgreSQL ${clean_ver} (${context}) is unsupported: bitmagnet requires PostgreSQL 13 or newer (server_version_num >= 130000) so migrations can create trusted extensions (pg_trgm, btree_gin) as the application role."
+        return 1
+    fi
+}
+
+check_bitmagnet_backup_disk_space() {
+    local db_size_bytes="$1" backup_parent="$2" pg_data_dir="${3:-}" max_wal_size_raw="${4:-}"
+    if [[ ! "$db_size_bytes" =~ ^[0-9]+$ ]]; then
+        print_error "Unable to determine bitmagnet PostgreSQL database size (got '${db_size_bytes:-empty}'); refusing to migrate."
+        return 1
+    fi
+
+    local wal_bytes="0" real_pg_data="" real_pg_wal=""
+    local meta_out=""
+    if ! meta_out="$(python3 -I - "$pg_data_dir" "$max_wal_size_raw" <<'PYEOF' 2>&1
+import os, re, sys
+
+pg_data_dir, wal_raw = sys.argv[1:3]
+
+def parse_pg_size(raw):
+    s = (raw or "").strip()
+    if not s:
+        return 1073741824  # 1 GiB fallback if server returned empty
+    m = re.fullmatch(r"([0-9]+)\s*([A-Za-z]*)", s)
+    if not m:
+        raise ValueError(f"Unparseable PostgreSQL max_wal_size value: {raw!r}")
+    val = int(m.group(1))
+    unit = m.group(2).lower()
+    mult = {
+        "": 1024 * 1024,  # PostgreSQL max_wal_size base unit is MB
+        "b": 1,
+        "kb": 1024,
+        "mb": 1024 * 1024,
+        "gb": 1024 * 1024 * 1024,
+        "tb": 1024 * 1024 * 1024 * 1024,
+    }.get(unit)
+    if mult is None:
+        raise ValueError(f"Unsupported PostgreSQL max_wal_size unit: {raw!r}")
+    return val * mult
+
+real_pg_data = ""
+real_pg_wal = ""
+wal_bytes = 0
+if pg_data_dir:
+    if not pg_data_dir.startswith("/") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pg_data_dir):
+        raise ValueError(f"Invalid local PostgreSQL data_directory reported by server: {pg_data_dir!r}")
+    real_pg_data = os.path.realpath(pg_data_dir)
+    if not os.path.isdir(real_pg_data):
+        raise ValueError(f"Resolved local PostgreSQL data_directory is not an accessible directory: {pg_data_dir!r} -> {real_pg_data!r}")
+    pg_wal_candidate = os.path.join(real_pg_data, "pg_wal")
+    if os.path.lexists(pg_wal_candidate):
+        real_pg_wal = os.path.realpath(pg_wal_candidate)
+        if not os.path.isdir(real_pg_wal):
+            raise ValueError(f"Resolved local PostgreSQL pg_wal path is not an accessible directory: {pg_wal_candidate!r} -> {real_pg_wal!r}")
+    else:
+        real_pg_wal = real_pg_data
+    wal_bytes = parse_pg_size(wal_raw)
+
+print(wal_bytes)
+print(real_pg_data)
+print(real_pg_wal)
+PYEOF
+    )"; then
+        print_error "${meta_out:-Unable to inspect local PostgreSQL data_directory/pg_wal before stopping ${SERVICE_NAME}.service.}"
+        return 1
+    fi
+    mapfile -t _bm_disk_meta <<< "$meta_out"
+    wal_bytes="${_bm_disk_meta[0]:-0}"
+    real_pg_data="${_bm_disk_meta[1]:-}"
+    real_pg_wal="${_bm_disk_meta[2]:-}"
+    unset _bm_disk_meta meta_out
+
+    local dump_kb=$(( (db_size_bytes * 2 + 1023) / 1024 ))
+    local pg_rewrite_kb=$(( (db_size_bytes * 2 + 1023) / 1024 ))
+    local wal_kb=$(( (wal_bytes + 1023) / 1024 ))
+    local headroom_kb=65536
+    local db_size_mb=$(( (db_size_bytes + 1048575) / 1048576 ))
+    local wal_mb=$(( (wal_bytes + 1048575) / 1048576 ))
+
+    local backup_dev="" backup_avail_kb=""
+    backup_dev="$(LC_ALL=C stat -Lc '%d' "$backup_parent" 2>/dev/null || true)"
+    backup_dev="${backup_dev//[[:space:]]/}"
+    if [[ ! "$backup_dev" =~ ^[0-9]+$ ]]; then
+        print_error "Unable to determine filesystem device for ${backup_parent} before stopping ${SERVICE_NAME}.service."
+        return 1
+    fi
+    backup_avail_kb="$(LC_ALL=C df -Pk "$backup_parent" 2>/dev/null | awk 'NR==2 {print $4}')" || backup_avail_kb=""
+    if [[ ! "$backup_avail_kb" =~ ^[0-9]+$ ]]; then
+        print_error "Unable to determine free disk space on ${backup_parent} before stopping ${SERVICE_NAME}.service."
+        return 1
+    fi
+
+    local pg_data_dev="" pg_data_avail_kb="" pg_wal_dev="" pg_wal_avail_kb=""
+    if [[ -n "$real_pg_data" ]]; then
+        pg_data_dev="$(LC_ALL=C stat -Lc '%d' "$real_pg_data" 2>/dev/null || true)"
+        pg_data_dev="${pg_data_dev//[[:space:]]/}"
+        if [[ ! "$pg_data_dev" =~ ^[0-9]+$ ]]; then
+            print_error "Unable to determine filesystem device for PostgreSQL data directory (${real_pg_data}) before stopping ${SERVICE_NAME}.service."
+            return 1
+        fi
+        pg_data_avail_kb="$(LC_ALL=C df -Pk "$real_pg_data" 2>/dev/null | awk 'NR==2 {print $4}')" || pg_data_avail_kb=""
+        if [[ ! "$pg_data_avail_kb" =~ ^[0-9]+$ ]]; then
+            print_error "Unable to determine free disk space on PostgreSQL data directory (${real_pg_data}) before stopping ${SERVICE_NAME}.service."
+            return 1
+        fi
+
+        pg_wal_dev="$(LC_ALL=C stat -Lc '%d' "$real_pg_wal" 2>/dev/null || true)"
+        pg_wal_dev="${pg_wal_dev//[[:space:]]/}"
+        if [[ ! "$pg_wal_dev" =~ ^[0-9]+$ ]]; then
+            print_error "Unable to determine filesystem device for PostgreSQL pg_wal directory (${real_pg_wal}) before stopping ${SERVICE_NAME}.service."
+            return 1
+        fi
+        pg_wal_avail_kb="$(LC_ALL=C df -Pk "$real_pg_wal" 2>/dev/null | awk 'NR==2 {print $4}')" || pg_wal_avail_kb=""
+        if [[ ! "$pg_wal_avail_kb" =~ ^[0-9]+$ ]]; then
+            print_error "Unable to determine free disk space on PostgreSQL pg_wal directory (${real_pg_wal}) before stopping ${SERVICE_NAME}.service."
+            return 1
+        fi
+    fi
+
+    # Group disk requirements by st_dev so shared filesystems sum dump + DB rewrite + WAL + headroom.
+    local -A dev_req_kb=()
+    local -A dev_avail_kb=()
+    local -A dev_labels=()
+    local -a dev_order=()
+
+    _bm_add_fs_req() {
+        local dev="$1" req="$2" avail="$3" label="$4"
+        if [[ -z "${dev_req_kb[$dev]+x}" ]]; then
+            dev_order+=("$dev")
+            dev_req_kb["$dev"]="$req"
+            dev_avail_kb["$dev"]="$avail"
+            dev_labels["$dev"]="$label"
+        else
+            dev_req_kb["$dev"]=$(( dev_req_kb[$dev] + req ))
+            if (( avail < dev_avail_kb[$dev] )); then
+                dev_avail_kb["$dev"]="$avail"
+            fi
+            dev_labels["$dev"]="${dev_labels[$dev]} + ${label}"
+        fi
+    }
+
+    _bm_add_fs_req "$backup_dev" "$dump_kb" "$backup_avail_kb" "backup directory (${backup_parent})"
+    if [[ -n "$real_pg_data" ]]; then
+        _bm_add_fs_req "$pg_data_dev" "$pg_rewrite_kb" "$pg_data_avail_kb" "PostgreSQL data directory (${real_pg_data})"
+        _bm_add_fs_req "$pg_wal_dev" "$wal_kb" "$pg_wal_avail_kb" "PostgreSQL pg_wal (${real_pg_wal})"
+    fi
+
+    local dev total_req_kb total_req_mb avail_kb avail_mb label
+    for dev in "${dev_order[@]}"; do
+        total_req_kb=$(( dev_req_kb[$dev] + headroom_kb ))
+        avail_kb="${dev_avail_kb[$dev]}"
+        if (( avail_kb < total_req_kb )); then
+            total_req_mb=$(( (total_req_kb + 1023) / 1024 ))
+            avail_mb=$(( avail_kb / 1024 ))
+            label="${dev_labels[$dev]}"
+            local wal_note=""
+            if [[ -n "$real_pg_data" ]]; then
+                wal_note=", max_wal_size: ${wal_mb} MiB"
+            fi
+            if [[ "$label" == *" + "* ]]; then
+                print_error "Insufficient free disk space on shared filesystem (${label}) for pre-migration ${APP_LABEL} backup and replay (database size: ${db_size_mb} MiB${wal_note}, combined required with headroom: ${total_req_mb} MiB, available: ${avail_mb} MiB). Free disk space or remove old ${APP_INSTALL_DIR}.af-backup.* directories before retrying."
+            else
+                print_error "Insufficient free disk space on ${label} for pre-migration ${APP_LABEL} backup/replay (database size: ${db_size_mb} MiB${wal_note}, required with headroom: ${total_req_mb} MiB, available: ${avail_mb} MiB). Free disk space before retrying."
+            fi
+            return 1
+        fi
+    done
+}
+
+af_bm_safe_remove_db_backup_dir() {
+    local db_dir="$1" backup_root="${2:-${AF_ARCHIVE_BACKUP:-}}" expected_owner="${3:-${SERVICE_NAME}}"
+    [[ -n "$db_dir" && -n "$backup_root" ]] || return 0
+    if [[ "$db_dir" != "${backup_root}/database" ]]; then
+        return 1
+    fi
+    if [[ "$backup_root" != "${APP_INSTALL_DIR}.af-backup."* || "$backup_root" == "${APP_INSTALL_DIR}.af-backup."*/* ]]; then
+        return 1
+    fi
+    python3 -I - "$backup_root" "$expected_owner" <<'PYEOF'
+import os, stat, sys
+
+backup_root, expected_owner = sys.argv[1:3]
+parent = os.path.dirname(backup_root) or "/"
+bname = os.path.basename(backup_root)
+
+def rmtree_fd(dir_fd, name):
+    st = os.lstat(name, dir_fd=dir_fd)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("Refusing non-directory or symlink database backup path")
+    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        for child in os.listdir(sub_fd):
+            cst = os.lstat(child, dir_fd=sub_fd)
+            if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
+                rmtree_fd(sub_fd, child)
+            else:
+                os.unlink(child, dir_fd=sub_fd)
+    finally:
+        os.close(sub_fd)
+    os.rmdir(name, dir_fd=dir_fd)
+
+try:
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(0)
+
+try:
+    try:
+        child_fd = os.open(bname, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except FileNotFoundError:
+        sys.exit(0)
+    try:
+        owner_st = os.lstat(".af-archive-owner", dir_fd=child_fd)
+        if stat.S_ISLNK(owner_st.st_mode) or not stat.S_ISREG(owner_st.st_mode):
+            sys.exit(1)
+        ofd = os.open(".af-archive-owner", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=child_fd)
+        with os.fdopen(ofd, "r", encoding="utf-8", errors="replace") as fh:
+            if fh.read(256).strip() != expected_owner:
+                sys.exit(1)
+        try:
+            os.lstat("database", dir_fd=child_fd)
+        except FileNotFoundError:
+            sys.exit(0)
+        rmtree_fd(child_fd, "database")
+    finally:
+        os.close(child_fd)
+finally:
+    os.close(parent_fd)
+PYEOF
+}
+
+prune_old_bitmagnet_db_dumps() {
+    local destination="$1" expected_owner="$2" keep_backup="${3:-}"
+    [[ -n "$destination" && ! -L "$destination" ]] || return 0
+    python3 -I - "$destination" "$expected_owner" "$keep_backup" <<'PYEOF' || return 0
+import os, stat, sys
+
+destination, expected_owner, keep_backup = sys.argv[1:4]
+parent = os.path.dirname(destination) or "/"
+base = os.path.basename(destination)
+prefix = base + ".af-backup."
+keep_name = os.path.basename(keep_backup) if keep_backup and os.path.dirname(keep_backup) == parent else ""
+
+def rmtree_fd(dir_fd, name):
+    st = os.lstat(name, dir_fd=dir_fd)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return
+    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        for child in os.listdir(sub_fd):
+            cst = os.lstat(child, dir_fd=sub_fd)
+            if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
+                rmtree_fd(sub_fd, child)
+            else:
+                os.unlink(child, dir_fd=sub_fd)
+    finally:
+        os.close(sub_fd)
+    os.rmdir(name, dir_fd=dir_fd)
+
+try:
+    parent_st = os.lstat(parent)
+    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+        sys.exit(0)
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(0)
+
+try:
+    completed = []
+    incomplete = []
+    for name in os.listdir(parent_fd):
+        if not name.startswith(prefix) or len(name) <= len(prefix):
+            continue
+        try:
+            entry_st = os.lstat(name, dir_fd=parent_fd)
+        except OSError:
+            continue
+        if stat.S_ISLNK(entry_st.st_mode) or not stat.S_ISDIR(entry_st.st_mode):
+            continue
+        try:
+            child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError:
+            continue
+        try:
+            try:
+                os.lstat(".af-archive-pending", dir_fd=child_fd)
+                continue
+            except FileNotFoundError:
+                pass
+            try:
+                owner_st = os.lstat(".af-archive-owner", dir_fd=child_fd)
+                if stat.S_ISLNK(owner_st.st_mode) or not stat.S_ISREG(owner_st.st_mode):
+                    continue
+                ofd = os.open(".af-archive-owner", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=child_fd)
+                with os.fdopen(ofd, "r", encoding="utf-8", errors="replace") as fh:
+                    if fh.read(256).strip() != expected_owner:
+                        continue
+            except OSError:
+                continue
+            try:
+                db_st = os.lstat("database", dir_fd=child_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(db_st.st_mode) or not stat.S_ISDIR(db_st.st_mode):
+                continue
+            is_complete = False
+            try:
+                db_fd = os.open("database", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=child_fd)
+                try:
+                    ready_st = os.lstat(".af-database-ready", dir_fd=db_fd)
+                    if not stat.S_ISLNK(ready_st.st_mode) and stat.S_ISREG(ready_st.st_mode):
+                        is_complete = True
+                except FileNotFoundError:
+                    pass
+                finally:
+                    os.close(db_fd)
+            except OSError:
+                continue
+            if is_complete:
+                priority = 1 if name == keep_name else 0
+                completed.append((priority, entry_st.st_mtime_ns, name))
+            else:
+                incomplete.append(name)
+        finally:
+            os.close(child_fd)
+
+    completed.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    to_remove = list(incomplete) + [name for _, _, name in completed[1:]]
+    for name in to_remove:
+        try:
+            child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError:
+            continue
+        try:
+            rmtree_fd(child_fd, "database")
+        except OSError:
+            pass
+        finally:
+            os.close(child_fd)
+finally:
+    os.close(parent_fd)
+PYEOF
+}
+
+query_bitmagnet_schema_version() {
+    local db_name="$1" db_pass="$2" raw=""
+    raw="$(PGPASSWORD="$db_pass" PGCONNECT_TIMEOUT=5 af_logged_stderr psql "${AF_DATABASE_ARGS[@]}" \
+        --no-psqlrc --no-password --quiet --tuples-only --no-align "--dbname=${db_name}" --set=ON_ERROR_STOP=1 \
+        -c "SELECT CASE WHEN to_regclass('public.goose_db_version') IS NULL THEN '' ELSE COALESCE((SELECT max(version_id)::text FROM public.goose_db_version WHERE is_applied), '') END" 2>/dev/null)" || return 1
+    raw="${raw//[[:space:]]/}"
+    if [[ -z "$raw" || "$raw" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$raw"
+        return 0
+    fi
+    return 1
+}
+
+bitmagnet_has_local_postgresql() {
+    if LC_ALL=C dpkg-query -W -f='${Status}\n' postgresql 2>/dev/null | grep -q "install ok installed"; then
+        return 0
+    fi
+    if LC_ALL=C dpkg-query -W -f='${Status}\t${Package}\n' 'postgresql-[0-9]*' 2>/dev/null | grep -Eq '^install ok installed[[:space:]]+postgresql-[0-9]+$'; then
+        return 0
+    fi
+    if command -v pg_lsclusters >/dev/null 2>&1 && [[ -n "$(LC_ALL=C pg_lsclusters -h 2>/dev/null || true)" ]]; then
+        return 0
+    fi
+    if command -v systemctl >/dev/null 2>&1 && { systemctl is-active --quiet postgresql.service 2>/dev/null || systemctl is-enabled --quiet postgresql.service 2>/dev/null; }; then
+        return 0
+    fi
+    return 1
+}
+
+validate_bitmagnet_version() {
+    local raw_ver="$1"
+    if [[ -z "$raw_ver" || "$raw_ver" =~ [[:space:][:cntrl:]] || "$raw_ver" == *..* || "$raw_ver" == */* ]]; then
+        print_error "Invalid version for ${APP_LABEL}: ${raw_ver}"
+        return 1
+    fi
+    local clean_ver="${raw_ver#[vV]}"
+    if [[ ! "$clean_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?$ ]]; then
+        print_error "Invalid semver format for ${APP_LABEL}: ${raw_ver} (expected e.g. 0.10.0)."
+        return 1
+    fi
+}
+
+wait_for_local_postgresql() {
+    local pg_port="${1:-}"
+    local attempts="${AF_PG_READY_ATTEMPTS:-15}"
+    local sleep_secs="${AF_PG_READY_SLEEP:-1}"
+    local attempt
+    local -a port_args=()
+    if [[ ! "$attempts" =~ ^[1-9][0-9]*$ ]]; then
+        attempts=15
+    fi
+    if [[ -n "$pg_port" ]]; then
+        port_args=(-p "$pg_port")
+    fi
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+            psql -XAt "${port_args[@]}" -d postgres -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null; then
+            return 0
+        fi
+        if (( attempt < attempts )); then
+            sleep "$sleep_secs"
+        fi
+    done
+    print_error "Local PostgreSQL did not accept connections${pg_port:+ on port ${pg_port}} within ${attempts} attempts."
+    return 1
+}
+
+drop_local_bitmagnet_db_and_role() {
+    local pg_port="$1" drop_db="$2" drop_role="$3"
+    local server_ver_raw="" server_ver=0
+    if [[ "$drop_db" -eq 1 ]]; then
+        server_ver_raw="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+            psql -XAt -p "$pg_port" -d postgres -v ON_ERROR_STOP=1 -c 'SHOW server_version_num' || true)"
+        server_ver="${server_ver_raw//[[:space:]]/}"
+        if [[ "$server_ver" =~ ^[0-9]+$ ]] && (( 10#$server_ver >= 130000 )); then
+            af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+                psql -Xq -p "$pg_port" -v ON_ERROR_STOP=1 -d postgres <<'SQL' || return 1
+DROP DATABASE IF EXISTS bitmagnet WITH (FORCE);
+SQL
+        else
+            af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+                psql -Xq -p "$pg_port" -v ON_ERROR_STOP=1 -d postgres <<'SQL' || return 1
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'bitmagnet' AND pid <> pg_backend_pid();
+DROP DATABASE IF EXISTS bitmagnet;
+SQL
+        fi
+    fi
+    if [[ "$drop_role" -eq 1 ]]; then
+        af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+            psql -Xq -p "$pg_port" -v ON_ERROR_STOP=1 -d postgres <<'SQL' || return 1
+DROP ROLE IF EXISTS bitmagnet;
+SQL
+    fi
+}
+
+write_bitmagnet_database_ownership() {
+    local filename="$1" database="$2" host="$3" port="$4" username="$5" password="$6"
+    AF_BM_DB_PASS="$password" safe_config_python "$filename" "$database" "$host" "$port" "$username" <<'PYEOF'
+import hashlib, json, os, re, stat, sys
+
+try:
+    filename, database, host, port, username = sys.argv[1:6]
+    password = os.environ.pop("AF_BM_DB_PASS")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("Automatic ownership tracking requires a local PostgreSQL host")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", database) or not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+        raise ValueError("Unsafe bitmagnet database identity")
+    if not port.isdecimal() or not (1 <= int(port) <= 65535):
+        raise ValueError("Unsafe bitmagnet database port")
+
+    record = {
+        "format": 1,
+        "application": "bitmagnet",
+        "backend": "postgres",
+        "database": database,
+        "host": host,
+        "port": port,
+        "username": username,
+        "password_sha256": hashlib.sha256(password.encode("utf-8")).hexdigest(),
+    }
+    with ManagedConfig(filename, create_parents=False) as cfg:
+        directory = os.fstat(cfg.directory)
+        if directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) & 0o022:
+            raise ValueError("bitmagnet database ownership directory is not trusted")
+        if cfg.metadata is not None:
+            raise ValueError("Refusing to replace existing bitmagnet database ownership record")
+        cfg.write_text(json.dumps(record, sort_keys=True) + "\n", 0o600)
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: {exc}\n")
+    sys.exit(1)
+PYEOF
+}
+
+RETAINED_CONFIG=false
+HAD_ACTIVE_INSTALL=false
+if has_lock "$PACKAGE_NAME"; then
+    HAD_ACTIVE_INSTALL=true
+fi
+
+DB_NAME="bitmagnet"
+DB_HOST_PORT=""
+DB_USER="bitmagnet"
+DB_PASSWORD=""
+DB_IS_LOCAL="1"
+DB_RAW_HOST="127.0.0.1"
+DB_RAW_PORT="5432"
+DB_SSLMODE=""
+BITMAGNET_DB_CONFIG=()
+
+RETAINED_HTTP_HOST=""
+RETAINED_HTTP_PORT=""
+RETAINED_DHT_PORT=""
+RETAINED_DHT_CRAWLER=""
+
+if [[ -f "$CONFIG_FILE" ]]; then
+    if ! has_lock "$PACKAGE_NAME" \
+        && [[ ! ( -f "$DB_OWNER_FILE" && ! -L "$DB_OWNER_FILE" ) ]] \
+        && [[ ! ( -f "/install/.${PACKAGE_NAME}.retained" && ! -L "/install/.${PACKAGE_NAME}.retained" ) ]] \
+        && ! bitmagnet_config_has_managed_header "$CONFIG_FILE"; then
+        print_error "Refusing to take over unmanaged ${CONFIG_FILE} (missing AetherFlow-managed header, package lock, or database ownership record). Back up and remove the existing configuration before installing ${APP_LABEL}, or add '# bitmagnet configuration (AetherFlow Managed)' to opt in."
+        exit 1
+    fi
+    RETAINED_CONFIG=true
+    if ! RETAINED_PARSED="$(parse_bitmagnet_env_config "$CONFIG_FILE" 2>&1)"; then
+        print_error "Refusing unsafe or unsupported retained bitmagnet configuration in ${CONFIG_FILE}: ${RETAINED_PARSED#ERROR: }"
+        exit 1
+    fi
+    mapfile -t _bm_fields <<< "$RETAINED_PARSED"
+    DB_NAME="${_bm_fields[1]:-}"
+    DB_HOST_PORT="${_bm_fields[2]:-}"
+    DB_USER="${_bm_fields[3]:-}"
+    DB_PASSWORD="${_bm_fields[4]:-}"
+    DB_IS_LOCAL="${_bm_fields[5]:-0}"
+    DB_RAW_HOST="${_bm_fields[6]:-}"
+    DB_RAW_PORT="${_bm_fields[7]:-5432}"
+    DB_SSLMODE="${_bm_fields[8]:-}"
+    RETAINED_HTTP_HOST="${_bm_fields[9]:-}"
+    RETAINED_HTTP_PORT="${_bm_fields[10]:-}"
+    RETAINED_DHT_PORT="${_bm_fields[11]:-}"
+    RETAINED_DHT_CRAWLER="${_bm_fields[12]:-}"
+    BITMAGNET_DB_CONFIG=("postgres" "$DB_NAME" "$DB_HOST_PORT" "$DB_USER" "$DB_PASSWORD" "")
+    unset _bm_fields RETAINED_PARSED
+else
+    if [[ -e "$DB_OWNER_FILE" || -L "$DB_OWNER_FILE" ]]; then
+        print_error "Refusing fresh ${APP_LABEL} install: stale database ownership record ${DB_OWNER_FILE} already exists without ${CONFIG_FILE}. Verify or drop the recorded PostgreSQL database/role (for example via 'DELETE_DATA=true removepackage-${PACKAGE_NAME}'), or remove ${DB_OWNER_FILE} after confirming no managed database remains."
+        exit 1
+    fi
+fi
+
+# Resolve effective ports and bind address:
+# - Update without explicit AF_APP_PORT retains the configured port.
+# - Explicit AF_APP_PORT overrides the configured port.
+if [[ -n "$EXPLICIT_APP_PORT" ]]; then
+    APP_PORT="$EXPLICIT_APP_PORT"
+elif [[ "$RETAINED_CONFIG" == true && -n "$RETAINED_HTTP_PORT" ]]; then
+    APP_PORT="$RETAINED_HTTP_PORT"
+else
+    APP_PORT="$DEFAULT_APP_PORT"
+fi
+export AF_APP_PORT="$APP_PORT"
+
+if [[ -n "$EXPLICIT_BIND_ADDR" ]]; then
+    BIND_ADDR="$EXPLICIT_BIND_ADDR"
+elif [[ "$RETAINED_CONFIG" == true && -n "$RETAINED_HTTP_HOST" ]]; then
+    BIND_ADDR="$RETAINED_HTTP_HOST"
+else
+    BIND_ADDR="127.0.0.1"
+fi
+
+BIND_VALIDATE_OUT=""
+if ! BIND_VALIDATE_OUT="$(validate_bitmagnet_bind_address "$BIND_ADDR" 2>&1)"; then
+    print_error "${BIND_VALIDATE_OUT#ERROR: }"
+    exit 1
+fi
+mapfile -t _bm_bind_fields <<< "$BIND_VALIDATE_OUT"
+BIND_ADDR="${_bm_bind_fields[0]:-}"
+BIND_KIND="${_bm_bind_fields[1]:-wildcard}"
+unset _bm_bind_fields BIND_VALIDATE_OUT
+
+if [[ "$BIND_KIND" != "loopback" ]]; then
+    if [[ "${AF_BITMAGNET_ALLOW_PUBLIC_BIND:-0}" != "1" ]]; then
+        print_error "Refusing non-loopback wildcard bitmagnet HTTP bind address '${BIND_ADDR}': bitmagnet has no authentication on /graphql, /import, or /debug/pprof. Use 127.0.0.1 behind the AetherFlow gateway, or set AF_BITMAGNET_ALLOW_PUBLIC_BIND=1 to allow wildcard 0.0.0.0 or [::]."
+        exit 1
+    fi
+    print_warn "Allowing non-loopback wildcard bitmagnet HTTP bind address '${BIND_ADDR}' (AF_BITMAGNET_ALLOW_PUBLIC_BIND=1): bitmagnet has no authentication on /graphql, /import, or /debug/pprof; restrict network access externally."
+fi
+
+if [[ "$BIND_ADDR" == *:* && "$BIND_ADDR" != \[*\] ]]; then
+    LISTEN_ADDR_VAL="[${BIND_ADDR}]:${APP_PORT}"
+else
+    LISTEN_ADDR_VAL="${BIND_ADDR}:${APP_PORT}"
+fi
+
+if [[ -n "$EXPLICIT_DHT_PORT" ]]; then
+    DHT_PORT="$EXPLICIT_DHT_PORT"
+elif [[ "$RETAINED_CONFIG" == true && -n "$RETAINED_DHT_PORT" ]]; then
+    DHT_PORT="$RETAINED_DHT_PORT"
+else
+    DHT_PORT="$DEFAULT_DHT_PORT"
+fi
+
+if [[ -n "$EXPLICIT_DHT_CRAWLER" ]]; then
+    DHT_CRAWLER_ENABLED="$EXPLICIT_DHT_CRAWLER"
+elif [[ "$RETAINED_CONFIG" == true && -n "$RETAINED_DHT_CRAWLER" ]]; then
+    DHT_CRAWLER_ENABLED="$RETAINED_DHT_CRAWLER"
+else
+    DHT_CRAWLER_ENABLED="true"
+fi
+
+PREVIOUS_DHT_PORT="${RETAINED_DHT_PORT:-$DEFAULT_DHT_PORT}"
+if [[ "$HAD_ACTIVE_INSTALL" == true && -f "$UNIT_PATH" && ! -L "$UNIT_PATH" ]]; then
+    if LC_ALL=C grep -Eq '^[[:space:]]*ExecStart=.*--keys=dht_crawler([[:space:]]|$)' "$UNIT_PATH"; then
+        PREVIOUS_DHT_CRAWLER="true"
+    else
+        PREVIOUS_DHT_CRAWLER="false"
+    fi
+else
+    PREVIOUS_DHT_CRAWLER="${RETAINED_DHT_CRAWLER:-true}"
+fi
+
+check_bitmagnet_systemd_dropins || exit 1
+
+if [[ "$DHT_CRAWLER_ENABLED" == "true" && "$DHT_PORT" == "$APP_PORT" ]]; then
+    print_error "bitmagnet HTTP port (${APP_PORT}) and DHT port (${DHT_PORT}) must not be identical."
+    exit 1
+fi
+
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    validate_bitmagnet_version "$AF_TARGET_VERSION" || exit 1
+fi
+
+if [[ "$RETAINED_CONFIG" == true && "$DB_IS_LOCAL" == "1" ]]; then
+    if ! bitmagnet_has_local_postgresql; then
+        print_error "Retained ${APP_LABEL} configuration (${CONFIG_FILE}) references local PostgreSQL (${DB_HOST_PORT}/${DB_NAME}), but no local PostgreSQL installation was found; refusing to install a new PostgreSQL cluster."
+        exit 1
+    fi
+fi
+
+if [[ "$RETAINED_CONFIG" == true ]]; then
+    log_info "Updating or reinstalling ${APP_LABEL} (${ACTION}); existing configuration and PostgreSQL database are retained."
+fi
+
+log_info "Starting ${ACTION} for ${PACKAGE_NAME} on ${LISTEN_ADDR_VAL} (dht_crawler=${DHT_CRAWLER_ENABLED}, dht_port=${DHT_PORT})..."
+report_progress 10 "Checking system architecture and dependencies for ${APP_LABEL}..."
+
+ARCH="$(LC_ALL=C dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) BM_ARCH="x86_64" ;;
+    arm64) BM_ARCH="arm64" ;;
+    armhf) BM_ARCH="arm" ;;
+    *)
+        print_error "Unsupported architecture for ${APP_LABEL}: ${ARCH} (supported: amd64, arm64, armhf)."
+        exit 1
+        ;;
+esac
+
+TMP_DL_DIR=""
+STAGE_DIR=""
+PYYAML_PRE_VERSION="$(installed_apt_package_version python3-yaml 2>/dev/null || printf '<none>')"
+PYYAML_INSTALLED_BY_US=false
+
+bitmagnet_prestage_cleanup() {
+    local rc="$1"
+    trap - EXIT INT TERM
+    set +e
+    rm -rf -- "${TMP_DL_DIR:-}" "${STAGE_DIR:-}"
+    if [[ "$rc" -ne 0 && "${PYYAML_INSTALLED_BY_US:-false}" == true && "${PYYAML_PRE_VERSION:-}" == "<none>" ]]; then
+        if apt_package_has_active_or_transitional_payload python3-yaml; then
+            DEBIAN_FRONTEND=noninteractive af_logged command apt-get remove -o "DPkg::Lock::Timeout=$(_af_apt_lock_timeout_value)" -y --no-auto-remove python3-yaml || true
+        fi
+    fi
+    exit "$rc"
+}
+trap 'bitmagnet_prestage_cleanup $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+report_progress 20 "Installing runtime and PostgreSQL dependencies for ${APP_LABEL}..."
+BASE_PKGS=(curl openssl ca-certificates python3 python3-yaml)
+INSTALLED_POSTGRESQL_APT=false
+if [[ "$RETAINED_CONFIG" == false ]]; then
+    if ! bitmagnet_has_local_postgresql; then
+        BASE_PKGS+=(postgresql postgresql-client postgresql-contrib)
+        INSTALLED_POSTGRESQL_APT=true
+    elif ! command -v psql >/dev/null 2>&1 || ! command -v pg_dump >/dev/null 2>&1; then
+        BASE_PKGS+=(postgresql-client)
+    fi
+elif ! command -v psql >/dev/null 2>&1 || ! command -v pg_dump >/dev/null 2>&1; then
+    BASE_PKGS+=(postgresql-client)
+fi
+if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq; then
+    print_error "apt-get update failed while preparing dependencies for ${APP_LABEL}."
+    exit 1
+fi
+if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq "${BASE_PKGS[@]}"; then
+    print_error "apt-get install failed for ${APP_LABEL} dependencies (${BASE_PKGS[*]})."
+    exit 1
+fi
+if [[ "$PYYAML_PRE_VERSION" == "<none>" ]]; then
+    PYYAML_INSTALLED_BY_US=true
+fi
+
+# Validate any operator config.yml files now that python3-yaml has been installed (fail closed if PyYAML is unavailable).
+check_bitmagnet_yaml_configs || exit 1
+
+report_progress 30 "Resolving ${APP_LABEL} release for ${BM_ARCH}..."
+if ! BITMAGNET_VERSION="$(github_latest_tag "$GITHUB_REPOSITORY" "$FALLBACK_VERSION" true)"; then
+    print_error "Failed to resolve ${APP_LABEL} release version from GitHub (${GITHUB_REPOSITORY})."
+    exit 1
+fi
+validate_bitmagnet_version "$BITMAGNET_VERSION" || exit 1
+BITMAGNET_TAG="v${BITMAGNET_VERSION}"
+
+# Reject unintended downgrades before downloading or mutating runtime state.
+INSTALLED_VERSION=""
+if [[ -e "$APP_VERSION_FILE" || -L "$APP_VERSION_FILE" ]]; then
+    write_app_version "$APP_VERSION_FILE" "$BITMAGNET_VERSION" --check
+    if [[ -f "$APP_VERSION_FILE" && ! -L "$APP_VERSION_FILE" ]]; then
+        INSTALLED_VERSION="$(tr -d '[:space:]' < "$APP_VERSION_FILE" || true)"
+        INSTALLED_VERSION="${INSTALLED_VERSION#[vV]}"
+    fi
+fi
+
+VERSION_CHANGED=true
+if [[ -n "$INSTALLED_VERSION" && "$INSTALLED_VERSION" == "$BITMAGNET_VERSION" ]]; then
+    VERSION_CHANGED=false
+fi
+SCHEMA_VERSION_CHANGED=false
+NEED_DB_BACKUP=false
+if [[ "$RETAINED_CONFIG" == true ]]; then
+    if [[ "$VERSION_CHANGED" == true ]]; then
+        if [[ "$SKIP_DB_BACKUP" == true ]]; then
+            print_warn "AF_BITMAGNET_SKIP_DB_BACKUP=1 is set: skipping automated pre-migration PostgreSQL backup and rollback restore for database '${DB_NAME}'. Ensure you have a verified manual pg_dump before proceeding; a failed migration will NOT automatically restore the database."
+        else
+            NEED_DB_BACKUP=true
+        fi
+    else
+        log_info "Installed ${APP_LABEL} version (${INSTALLED_VERSION}) matches target (${BITMAGNET_VERSION}); will verify DB schema version before skipping pre-migration backup."
+    fi
+fi
+
+ASSET_NAME="bitmagnet_${BITMAGNET_VERSION}_linux_${BM_ARCH}.tar.gz"
+CHECKSUMS_NAME="bitmagnet_${BITMAGNET_VERSION}_checksums.txt"
+DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${BITMAGNET_TAG}/${ASSET_NAME}"
+CHECKSUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${BITMAGNET_TAG}/${CHECKSUMS_NAME}"
+
+report_progress 42 "Downloading and verifying ${APP_LABEL} ${BITMAGNET_VERSION}..."
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+if [[ -L "$SCRATCH_ROOT" ]]; then
+    print_error "Refusing symlinked scratch directory: ${SCRATCH_ROOT}"
+    exit 1
+fi
+validate_config_paths "${SCRATCH_ROOT}/.af-scratch-check"
+mkdir -p "$SCRATCH_ROOT"
+if [[ -L "$SCRATCH_ROOT" || ! -d "$SCRATCH_ROOT" ]]; then
+    print_error "Refusing unsafe scratch directory: ${SCRATCH_ROOT}"
+    exit 1
+fi
+TMP_DL_DIR="$(umask 077; mktemp -d "${SCRATCH_ROOT}/bitmagnet-dl-XXXXXX")"
+STAGE_DIR=""
+
+TMP_TAR="${TMP_DL_DIR}/${ASSET_NAME}"
+TMP_CHECKSUMS="${TMP_DL_DIR}/${CHECKSUMS_NAME}"
+
+USE_CHECKSUM_FILE="${AF_DOWNLOAD_CHECKSUM_FILE:-}"
+if [[ -z "$USE_CHECKSUM_FILE" && -z "${AF_DOWNLOAD_SHA256:-}" && -z "${AF_BITMAGNET_SHA256:-}" && -z "${AETHERFLOW_BITMAGNET_SHA256:-}" ]]; then
+    if ! af_logged_stderr curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 "$CHECKSUMS_URL" -o "$TMP_CHECKSUMS"; then
+        print_error "Failed to download upstream SHA-256 checksums manifest (${CHECKSUMS_URL}); refusing unverified installation."
+        exit 1
+    fi
+    if [[ ! -s "$TMP_CHECKSUMS" ]] || LC_ALL=C head -c 512 "$TMP_CHECKSUMS" | grep -aiEq '<!doctype[[:space:]]+html|<html([[:space:]>])'; then
+        print_error "Downloaded checksums manifest (${CHECKSUMS_URL}) is empty or invalid HTML; refusing unverified installation."
+        exit 1
+    fi
+    USE_CHECKSUM_FILE="$TMP_CHECKSUMS"
+fi
+
+if [[ -n "$USE_CHECKSUM_FILE" ]]; then
+    if ! AF_DOWNLOAD_CHECKSUM_FILE="$USE_CHECKSUM_FILE" af_logged download_file "$DOWNLOAD_URL" "$TMP_TAR" "$PACKAGE_NAME"; then
+        print_error "Failed to download or verify ${APP_LABEL} ${BITMAGNET_VERSION} (${DOWNLOAD_URL})."
+        exit 1
+    fi
+else
+    if ! af_logged download_file "$DOWNLOAD_URL" "$TMP_TAR" "$PACKAGE_NAME"; then
+        print_error "Failed to download or verify ${APP_LABEL} ${BITMAGNET_VERSION} (${DOWNLOAD_URL})."
+        exit 1
+    fi
+fi
+rm -f -- "$TMP_CHECKSUMS"
+
+if ! af_logged af_validate_tar_archive "$TMP_TAR"; then
+    print_error "Downloaded ${APP_LABEL} archive failed tar safety validation."
+    exit 1
+fi
+
+mkdir -p "$(dirname "$APP_INSTALL_DIR")"
+STAGE_DIR="$(umask 077; mktemp -d "$(dirname "$APP_INSTALL_DIR")/.${PACKAGE_NAME}-stage.XXXXXX")"
+if ! af_logged_stderr python3 -I - "$TMP_TAR" "$STAGE_DIR" <<'PYEOF'
+import pathlib, sys, tarfile
+
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    if hasattr(tarfile, "data_filter"):
+        archive.extractall(sys.argv[2], filter="data")
+    else:
+        members = archive.getmembers()
+        for member in members:
+            path = pathlib.PurePosixPath(member.name)
+            if path.is_absolute() or ".." in path.parts or not (member.isdir() or member.isfile()):
+                raise ValueError("Unsafe archive member")
+            member.mode &= 0o777
+            member.uid = member.gid = -1
+            member.uname = member.gname = ""
+        if hasattr(tarfile, "fully_trusted_filter"):
+            archive.extractall(sys.argv[2], members=members, filter=tarfile.fully_trusted_filter)
+        else:
+            archive.extractall(sys.argv[2], members=members)
+PYEOF
+then
+    print_error "Failed to extract ${APP_LABEL} ${BITMAGNET_VERSION} archive."
+    exit 1
+fi
+rm -rf -- "$TMP_DL_DIR"
+TMP_DL_DIR=""
+
+if [[ ! -s "${STAGE_DIR}/bitmagnet" || ! -x "${STAGE_DIR}/bitmagnet" || -L "${STAGE_DIR}/bitmagnet" ]]; then
+    print_error "Extracted ${APP_LABEL} archive does not contain an executable bitmagnet binary."
+    exit 1
+fi
+
+report_progress 55 "Preparing ${APP_LABEL} service account, PostgreSQL preflight, and directories..."
+if ! id -u bitmagnet >/dev/null 2>&1; then
+    af_logged useradd --system --user-group --create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin bitmagnet
+fi
+
+mkdir -p "$APP_DATA_DIR" "$CONFIG_DIR" "$(dirname "$APP_INSTALL_DIR")"
+install -d -m 0700 /opt/AetherFlow/logs
+
+if [[ "$RETAINED_CONFIG" == false ]]; then
+    if [[ "$INSTALLED_POSTGRESQL_APT" == true ]] || ! local_postgresql_accepts_connections; then
+        af_logged systemctl enable --now postgresql.service
+        wait_for_local_postgresql
+    else
+        log_info "Local PostgreSQL is already accepting connections; leaving postgresql.service unit state unchanged."
+    fi
+elif [[ "$DB_IS_LOCAL" == "1" ]]; then
+    if ! local_postgresql_accepts_connections "$DB_RAW_PORT"; then
+        af_logged systemctl enable --now postgresql.service
+        wait_for_local_postgresql "$DB_RAW_PORT"
+    else
+        log_info "Local PostgreSQL is already accepting connections on port ${DB_RAW_PORT}; leaving postgresql.service unit state unchanged."
+    fi
+fi
+
+PG_PORT="5432"
+if [[ "$RETAINED_CONFIG" == true ]]; then
+    if [[ -n "$DB_SSLMODE" ]]; then
+        export PGSSLMODE="$DB_SSLMODE"
+    elif [[ "$DB_IS_LOCAL" != "1" ]]; then
+        export PGSSLMODE="require"
+    else
+        unset PGSSLMODE
+    fi
+    configured_database_connection "postgres" "$DB_HOST_PORT" "$DB_USER" || exit 1
+    if ! PG_SERVER_VER_RAW="$(PGPASSWORD="$DB_PASSWORD" PGCONNECT_TIMEOUT=5 af_logged_stderr psql "${AF_DATABASE_ARGS[@]}" --no-psqlrc --no-password --quiet --tuples-only --no-align "--dbname=$DB_NAME" --set=ON_ERROR_STOP=1 -c 'SHOW server_version_num')"; then
+        print_error "Failed to connect to retained bitmagnet PostgreSQL database (${DB_HOST_PORT}/${DB_NAME}) to verify server version."
+        exit 1
+    fi
+    verify_postgresql_min_version_13 "$PG_SERVER_VER_RAW" "retained ${DB_HOST_PORT}/${DB_NAME}" || exit 1
+    unset PG_SERVER_VER_RAW
+
+    if [[ "$VERSION_CHANGED" == false ]]; then
+        RECORDED_SCHEMA_VERSION=""
+        if [[ -f "$SCHEMA_VERSION_FILE" && ! -L "$SCHEMA_VERSION_FILE" ]]; then
+            RECORDED_SCHEMA_VERSION="$(tr -d '[:space:]' < "$SCHEMA_VERSION_FILE" 2>/dev/null || true)"
+            [[ "$RECORDED_SCHEMA_VERSION" =~ ^[0-9]+$ ]] || RECORDED_SCHEMA_VERSION=""
+        fi
+        CURRENT_SCHEMA_VERSION=""
+        if CURRENT_SCHEMA_VERSION="$(query_bitmagnet_schema_version "$DB_NAME" "$DB_PASSWORD")"; then
+            if [[ -n "$RECORDED_SCHEMA_VERSION" && "$CURRENT_SCHEMA_VERSION" != "$RECORDED_SCHEMA_VERSION" ]]; then
+                SCHEMA_VERSION_CHANGED=true
+                log_info "Detected ${APP_LABEL} database schema version change (recorded=${RECORDED_SCHEMA_VERSION}, current=${CURRENT_SCHEMA_VERSION:-none}); treating as migration-capable update."
+                if [[ "$SKIP_DB_BACKUP" == true ]]; then
+                    print_warn "AF_BITMAGNET_SKIP_DB_BACKUP=1 is set: skipping automated pre-migration PostgreSQL backup despite schema version drift for database '${DB_NAME}'."
+                else
+                    NEED_DB_BACKUP=true
+                fi
+            else
+                log_info "Installed ${APP_LABEL} version (${INSTALLED_VERSION}) and DB schema version (${CURRENT_SCHEMA_VERSION:-none}) match last success; skipping pre-migration PostgreSQL backup and preflight replay."
+            fi
+        else
+            log_warn "Unable to query ${APP_LABEL} goose_db_version before same-version reinstall; skipping backup based on matching binary version (${INSTALLED_VERSION})."
+        fi
+        unset RECORDED_SCHEMA_VERSION CURRENT_SCHEMA_VERSION
+    fi
+
+    EST_ROLLBACK_SECS=0
+    if [[ "$NEED_DB_BACKUP" == true ]]; then
+        if ! PG_DB_SIZE_RAW="$(PGPASSWORD="$DB_PASSWORD" PGCONNECT_TIMEOUT=5 af_logged_stderr psql "${AF_DATABASE_ARGS[@]}" --no-psqlrc --no-password --quiet --tuples-only --no-align "--dbname=$DB_NAME" --set=ON_ERROR_STOP=1 -c 'SELECT pg_database_size(current_database())')"; then
+            print_error "Failed to query database size for retained bitmagnet PostgreSQL database (${DB_NAME}) before stopping ${SERVICE_NAME}.service."
+            exit 1
+        fi
+        PG_DB_SIZE_BYTES="${PG_DB_SIZE_RAW//[[:space:]]/}"
+        unset PG_DB_SIZE_RAW
+
+        if [[ ! "$PG_DB_SIZE_BYTES" =~ ^[0-9]+$ ]]; then
+            print_error "Unable to determine bitmagnet PostgreSQL database size (got '${PG_DB_SIZE_BYTES:-empty}'); refusing before stopping ${SERVICE_NAME}.service."
+            exit 1
+        fi
+
+        PG_DB_SIZE_MB=$(( (PG_DB_SIZE_BYTES + 1048575) / 1048576 ))
+        MAX_AUTO_BACKUP_MB=$(( (10#$MAX_AUTO_BACKUP_BYTES + 1048575) / 1048576 ))
+        if (( 10#$PG_DB_SIZE_BYTES > 10#$MAX_AUTO_BACKUP_BYTES )); then
+            print_error "Refusing automated pre-migration backup for ${APP_LABEL} database '${DB_NAME}': database size (${PG_DB_SIZE_MB} MiB) exceeds AF_BITMAGNET_MAX_AUTO_BACKUP_BYTES (${MAX_AUTO_BACKUP_MB} MiB). Large pg_dump + preflight/rollback replays risk exceeding the ${RUNNER_BUDGET_SECS}s runner timeout. Take a manual pg_dump backup first, stop ${SERVICE_NAME}.service, and re-run via direct CLI with AF_BITMAGNET_SKIP_DB_BACKUP=1 (or raise AF_BITMAGNET_MAX_AUTO_BACKUP_BYTES if your host I/O can finish well within ${RUNNER_BUDGET_SECS}s)."
+            exit 1
+        fi
+
+        # Estimate dump (~10 MiB/s) + preflight replay (~5 MiB/s) + rollback replay (~5 MiB/s) against remaining runner budget.
+        EST_DUMP_SECS=$(( (PG_DB_SIZE_MB + 9) / 10 ))
+        EST_REPLAY_SECS=$(( (PG_DB_SIZE_MB + 4) / 5 ))
+        EST_TOTAL_DB_SECS=$(( EST_DUMP_SECS + EST_REPLAY_SECS * 2 ))
+        EST_ROLLBACK_SECS="$EST_REPLAY_SECS"
+        REM_BUDGET_SECS="$(bm_remaining_budget_secs)"
+        MIN_READY_SECS=30
+        if [[ -n "${AF_READINESS_ATTEMPTS:-}" ]] && (( 10#$AF_READINESS_ATTEMPTS < MIN_READY_SECS )); then
+            MIN_READY_SECS=$(( 10#$AF_READINESS_ATTEMPTS ))
+        fi
+        if (( REM_BUDGET_SECS < EST_TOTAL_DB_SECS + MIN_READY_SECS )); then
+            print_error "Insufficient remaining runner time budget (${REM_BUDGET_SECS}s usable of ${RUNNER_BUDGET_SECS}s after ${RUNNER_SAFETY_MARGIN_SECS}s safety margin) for ${APP_LABEL} database backup, preflight replay, and rollback reserve (estimated ${EST_TOTAL_DB_SECS}s + ${MIN_READY_SECS}s minimum readiness for ${PG_DB_SIZE_MB} MiB database). Refusing before stopping ${SERVICE_NAME}.service; take a manual pg_dump and re-run via direct CLI with AF_BITMAGNET_SKIP_DB_BACKUP=1."
+            exit 1
+        fi
+        unset EST_DUMP_SECS EST_REPLAY_SECS EST_TOTAL_DB_SECS REM_BUDGET_SECS MIN_READY_SECS PG_DB_SIZE_MB MAX_AUTO_BACKUP_MB
+
+        # Prune stale/incomplete DB dumps BEFORE measuring free disk space.
+        prune_old_bitmagnet_db_dumps "$APP_INSTALL_DIR" "$SERVICE_NAME"
+
+        PG_LOCAL_DATA_DIR=""
+        PG_LOCAL_MAX_WAL_SIZE=""
+        if [[ "$DB_IS_LOCAL" == "1" ]]; then
+            if ! PG_LOCAL_DATA_DIR_RAW="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+                psql -XAt -p "$DB_RAW_PORT" -d postgres -v ON_ERROR_STOP=1 -c 'SHOW data_directory')"; then
+                print_error "Failed to query local PostgreSQL data_directory on port ${DB_RAW_PORT} before stopping ${SERVICE_NAME}.service."
+                exit 1
+            fi
+            PG_LOCAL_DATA_DIR="$(printf '%s' "$PG_LOCAL_DATA_DIR_RAW" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            unset PG_LOCAL_DATA_DIR_RAW
+
+            if ! PG_LOCAL_MAX_WAL_RAW="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+                psql -XAt -p "$DB_RAW_PORT" -d postgres -v ON_ERROR_STOP=1 -c 'SHOW max_wal_size')"; then
+                print_error "Failed to query local PostgreSQL max_wal_size on port ${DB_RAW_PORT} before stopping ${SERVICE_NAME}.service."
+                exit 1
+            fi
+            PG_LOCAL_MAX_WAL_SIZE="$(printf '%s' "$PG_LOCAL_MAX_WAL_RAW" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            unset PG_LOCAL_MAX_WAL_RAW
+        else
+            print_warn "Retained ${APP_LABEL} database (${DB_HOST_PORT}/${DB_NAME}) is remote: local disk space on $(dirname "$APP_INSTALL_DIR") will be checked for the SQL dump, but remote PostgreSQL disk space, WAL capacity, and preflight replay load on the remote server cannot be checked automatically."
+        fi
+
+        check_bitmagnet_backup_disk_space "$PG_DB_SIZE_BYTES" "$(dirname "$APP_INSTALL_DIR")" "$PG_LOCAL_DATA_DIR" "$PG_LOCAL_MAX_WAL_SIZE" || exit 1
+        unset PG_DB_SIZE_BYTES PG_LOCAL_DATA_DIR PG_LOCAL_MAX_WAL_SIZE
+    fi
+else
+    if ! PG_PORT_RAW="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -XAt -d postgres -v ON_ERROR_STOP=1 -c 'SHOW port')"; then
+        print_error "Failed to query local PostgreSQL port."
+        exit 1
+    fi
+    PG_PORT=""
+    while IFS= read -r _pg_port_line; do
+        _pg_port_line="${_pg_port_line//[[:space:]]/}"
+        [[ -n "$_pg_port_line" ]] || continue
+        if [[ -z "$PG_PORT" ]]; then
+            PG_PORT="$_pg_port_line"
+        elif [[ "$PG_PORT" != "$_pg_port_line" ]]; then
+            PG_PORT="conflicting:${PG_PORT},${_pg_port_line}"
+            break
+        fi
+    done <<< "$PG_PORT_RAW"
+    unset _pg_port_line PG_PORT_RAW
+    if [[ ! "$PG_PORT" =~ ^[0-9]+$ ]] || (( 10#$PG_PORT < 1 || 10#$PG_PORT > 65535 )); then
+        print_error "Invalid local PostgreSQL port reported by server: '${PG_PORT}'."
+        exit 1
+    fi
+
+    if ! PG_SERVER_VER_RAW="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -XAt -p "$PG_PORT" -d postgres -v ON_ERROR_STOP=1 -c 'SHOW server_version_num')"; then
+        print_error "Failed to query local PostgreSQL server version on port ${PG_PORT}."
+        exit 1
+    fi
+    verify_postgresql_min_version_13 "$PG_SERVER_VER_RAW" "local port ${PG_PORT}" || exit 1
+    unset PG_SERVER_VER_RAW
+
+    if ! ROLE_EXISTED="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -XAt -p "$PG_PORT" -d postgres -v ON_ERROR_STOP=1 -c "SELECT 1 FROM pg_roles WHERE rolname = 'bitmagnet'")"; then
+        print_error "Failed to check existing PostgreSQL role 'bitmagnet' on port ${PG_PORT}."
+        exit 1
+    fi
+    ROLE_EXISTED="${ROLE_EXISTED//[[:space:]]/}"
+    if [[ "$ROLE_EXISTED" != "" && "$ROLE_EXISTED" != "1" ]]; then
+        print_error "Unexpected PostgreSQL role existence check output: '${ROLE_EXISTED}'."
+        exit 1
+    fi
+
+    if ! DB_EXISTED="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -XAt -p "$PG_PORT" -d postgres -v ON_ERROR_STOP=1 -c "SELECT 1 FROM pg_database WHERE datname = 'bitmagnet'")"; then
+        print_error "Failed to check existing PostgreSQL database 'bitmagnet' on port ${PG_PORT}."
+        exit 1
+    fi
+    DB_EXISTED="${DB_EXISTED//[[:space:]]/}"
+    if [[ "$DB_EXISTED" != "" && "$DB_EXISTED" != "1" ]]; then
+        print_error "Unexpected PostgreSQL database existence check output: '${DB_EXISTED}'."
+        exit 1
+    fi
+
+    if [[ "$ROLE_EXISTED" == "1" || "$DB_EXISTED" == "1" ]]; then
+        print_error "Pre-existing PostgreSQL role or database 'bitmagnet' found without ${CONFIG_FILE}; refusing to overwrite or adopt unmanaged PostgreSQL state."
+        exit 1
+    fi
+fi
+
+# Refuse early before stopping/staging if a foreign process already holds APP_PORT.
+refuse_foreign_bitmagnet_listener "$APP_PORT" "$BIND_ADDR" || exit 1
+
+DB_CREATED_FRESH=0
+ROLE_CREATED_FRESH=0
+OWNER_RECORD_CREATED_FRESH=0
+FIREWALL_SYNCED=false
+
+bitmagnet_rollback_hook() {
+    local hook_ok=true
+    rm -rf -- "${TMP_DL_DIR:-}"
+    if [[ "${FIREWALL_SYNCED:-false}" == true ]]; then
+        if [[ "${HAD_ACTIVE_INSTALL:-false}" == true && "${PREVIOUS_DHT_CRAWLER:-true}" == "true" ]]; then
+            if ! af_firewall_sync_package_ports "${PACKAGE_NAME}" "${PREVIOUS_DHT_PORT:-3334}/tcp" "${PREVIOUS_DHT_PORT:-3334}/udp"; then
+                print_warn "Failed to restore previous firewall rules for ${PACKAGE_NAME} during rollback."
+                hook_ok=false
+            fi
+        else
+            if ! af_firewall_close_package "${PACKAGE_NAME}"; then
+                print_warn "Failed to close firewall rules for ${PACKAGE_NAME} during rollback."
+                hook_ok=false
+            fi
+        fi
+    fi
+    local pg_drop_ok=true
+    if [[ "${DB_CREATED_FRESH:-0}" -eq 1 || "${ROLE_CREATED_FRESH:-0}" -eq 1 ]]; then
+        if ! drop_local_bitmagnet_db_and_role "${PG_PORT:-5432}" "${DB_CREATED_FRESH:-0}" "${ROLE_CREATED_FRESH:-0}"; then
+            hook_ok=false
+            pg_drop_ok=false
+        fi
+    fi
+    if [[ "${OWNER_RECORD_CREATED_FRESH:-0}" -eq 1 && "$pg_drop_ok" == true ]]; then
+        rm -f -- "$DB_OWNER_FILE" || hook_ok=false
+    fi
+    # rollback_app_archive_update invokes this hook only after restore_configured_database
+    # succeeded (or when the backup never completed), so this failed attempt's dump can be removed.
+    if [[ -n "${AF_ARCHIVE_DATABASE_BACKUP:-}" ]]; then
+        if ! af_bm_safe_remove_db_backup_dir "$AF_ARCHIVE_DATABASE_BACKUP" "${AF_ARCHIVE_BACKUP:-}" "$SERVICE_NAME"; then
+            print_warn "Failed to clean up failed-update database dump at ${AF_ARCHIVE_DATABASE_BACKUP}."
+        fi
+    fi
+    if [[ "${PYYAML_INSTALLED_BY_US:-false}" == true ]]; then
+        rollback_apt_packages || hook_ok=false
+    fi
+    [[ "$hook_ok" == true ]]
+}
+
+report_progress 65 "Staging ${APP_LABEL} ${BITMAGNET_VERSION} binary..."
+stage_app_archive "$STAGE_DIR" "$APP_INSTALL_DIR" "bitmagnet" "$APP_DATA_DIR" "$SERVICE_NAME" "." "$CONFIG_DIR" ""
+STAGE_DIR=""
+AF_ARCHIVE_ROLLBACK_HOOK="bitmagnet_rollback_hook"
+if [[ "${PYYAML_INSTALLED_BY_US:-false}" == true && -n "${AF_TX_DIR:-}" && -d "$AF_TX_DIR" && ! -L "$AF_TX_DIR" ]]; then
+    mkdir -p -m 0700 -- "$AF_TX_DIR/apt-packages"
+    printf '%s\n' "$PYYAML_PRE_VERSION" > "$AF_TX_DIR/apt-packages/python3-yaml"
+fi
+
+# Re-validate directories after stopping the service (prevent symlink swaps).
+for _dir_recheck in "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$CONFIG_DIR"; do
+    if [[ -L "$_dir_recheck" || ! -d "$_dir_recheck" ]]; then
+        print_error "Refusing unsafe bitmagnet directory after staging: $_dir_recheck"
+        exit 1
+    fi
+done
+unset _dir_recheck
+
+af_bm_safe_chmod_dir 0755 "$APP_INSTALL_DIR"
+set_config_file_mode 0755 "$APP_BINARY"
+chown -hRP root:root "$APP_INSTALL_DIR"
+chown -hRP bitmagnet:bitmagnet "$APP_DATA_DIR"
+af_bm_safe_chmod_dir 0750 "$APP_DATA_DIR"
+chown -h root:root "$CONFIG_DIR"
+af_bm_safe_chmod_dir 0700 "$CONFIG_DIR"
+queue_app_version "$APP_VERSION_FILE" "$BITMAGNET_VERSION"
+
+BACKUP_PREFLIGHT_DURATION_SECS=0
+POST_SCHEMA_DB_PASS=""
+report_progress 75 "Configuring PostgreSQL database and ${CONFIG_FILE}..."
+if [[ "$RETAINED_CONFIG" == true ]]; then
+    if [[ "$NEED_DB_BACKUP" == true ]]; then
+        AF_ARCHIVE_DATABASE_BACKUP="${AF_ARCHIVE_BACKUP}/database"
+        AF_ARCHIVE_DATABASE_CONFIG=("${BITMAGNET_DB_CONFIG[@]}")
+        _bm_backup_start_secs="$SECONDS"
+        if ! af_logged backup_configured_database "$AF_ARCHIVE_DATABASE_BACKUP" "${AF_ARCHIVE_DATABASE_CONFIG[@]}"; then
+            print_error "Cannot back up retained bitmagnet PostgreSQL database (${DB_NAME}); refusing to migrate."
+            exit 1
+        fi
+        BACKUP_PREFLIGHT_DURATION_SECS=$(( SECONDS - _bm_backup_start_secs ))
+        unset _bm_backup_start_secs
+    fi
+    POST_SCHEMA_DB_PASS="$DB_PASSWORD"
+
+    if ! safe_config_python "$CONFIG_FILE" "$LISTEN_ADDR_VAL" "$DHT_PORT" "$DHT_CRAWLER_ENABLED" <<'PYEOF'
+import sys
+
+cfg_path, listen_addr, dht_port, dht_enabled = sys.argv[1:5]
+lines = safe_read_text(cfg_path).splitlines()
+seen_http = False
+seen_dht_port = False
+seen_dht_enabled = False
+out = []
+for line in lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and "=" in stripped:
+        key = stripped.split("=", 1)[0].strip()
+        if key == "HTTP_SERVER_LOCAL_ADDRESS":
+            if not seen_http:
+                out.append(f"HTTP_SERVER_LOCAL_ADDRESS={listen_addr}")
+                seen_http = True
+            continue
+        if key == "DHT_SERVER_PORT":
+            if not seen_dht_port:
+                out.append(f"DHT_SERVER_PORT={dht_port}")
+                seen_dht_port = True
+            continue
+        if key == "BITMAGNET_DHT_CRAWLER_ENABLED":
+            if not seen_dht_enabled:
+                out.append(f"BITMAGNET_DHT_CRAWLER_ENABLED={dht_enabled}")
+                seen_dht_enabled = True
+            continue
+    out.append(line)
+if not seen_http:
+    out.append(f"HTTP_SERVER_LOCAL_ADDRESS={listen_addr}")
+if not seen_dht_port:
+    out.append(f"DHT_SERVER_PORT={dht_port}")
+if not seen_dht_enabled:
+    out.append(f"BITMAGNET_DHT_CRAWLER_ENABLED={dht_enabled}")
+safe_write_text(cfg_path, "\n".join(out) + "\n", 0o600)
+PYEOF
+    then
+        print_error "Failed to update retained ${APP_LABEL} configuration (${CONFIG_FILE})."
+        exit 1
+    fi
+    chown -h root:root "$CONFIG_FILE"
+    set_config_file_mode 0600 "$CONFIG_FILE"
+else
+    BITMAGNET_DB_PASSWORD="$(umask 077; openssl rand -hex 32)"
+    if [[ ! "$BITMAGNET_DB_PASSWORD" =~ ^[a-f0-9]{64}$ ]]; then
+        print_error "Failed to generate a valid PostgreSQL password for bitmagnet."
+        exit 1
+    fi
+
+    # Pre-hash with SCRAM-SHA-256 so a shared cluster with log_statement=ddl/all never logs the plaintext password.
+    if ! BITMAGNET_DB_VERIFIER="$(
+        AF_BM_DB_PASS="$BITMAGNET_DB_PASSWORD" python3 -I - <<'PYEOF'
+import base64, hashlib, hmac, os, secrets
+
+password = os.environ.pop("AF_BM_DB_PASS").encode("utf-8")
+iterations = 4096
+salt = secrets.token_bytes(16)
+salted = hashlib.pbkdf2_hmac("sha256", password, salt, iterations)
+client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+stored_key = hashlib.sha256(client_key).digest()
+server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+print(
+    f"SCRAM-SHA-256${iterations}:{base64.b64encode(salt).decode('ascii')}"
+    f"${base64.b64encode(stored_key).decode('ascii')}:{base64.b64encode(server_key).decode('ascii')}"
+)
+PYEOF
+    )"; then
+        unset BITMAGNET_DB_PASSWORD
+        print_error "Failed to compute SCRAM-SHA-256 verifier for bitmagnet PostgreSQL role."
+        exit 1
+    fi
+    if [[ ! "$BITMAGNET_DB_VERIFIER" =~ ^SCRAM-SHA-256\$4096:[A-Za-z0-9+/]+=*\$[A-Za-z0-9+/]+=*:[A-Za-z0-9+/]+=*$ ]]; then
+        unset BITMAGNET_DB_PASSWORD BITMAGNET_DB_VERIFIER
+        print_error "Generated SCRAM-SHA-256 verifier has unexpected format."
+        exit 1
+    fi
+
+    # Pass the SCRAM-SHA-256 verifier via stdin only; capture stderr to a private 0600 file and redact any verifier before logging on failure.
+    _pg_role_err="$(umask 077; mktemp "${AF_ARCHIVE_BACKUP}/pg-create-role.XXXXXX.log")"
+    if ! runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -Xq -p "$PG_PORT" -v ON_ERROR_STOP=1 -d postgres <<SQL >/dev/null 2>"$_pg_role_err"
+CREATE ROLE bitmagnet LOGIN PASSWORD '${BITMAGNET_DB_VERIFIER}';
+SQL
+    then
+        unset BITMAGNET_DB_PASSWORD BITMAGNET_DB_VERIFIER
+        if [[ -s "$_pg_role_err" ]]; then
+            sed -E "s/SCRAM-SHA-256[^'[:space:]]*/[REDACTED]/g; s/PASSWORD[[:space:]]+'[^']*'/PASSWORD '[REDACTED]'/gi" "$_pg_role_err" >> "$LOGFILE" 2>/dev/null || true
+        fi
+        rm -f -- "$_pg_role_err"
+        unset _pg_role_err
+        print_error "Failed to create PostgreSQL role 'bitmagnet' on port ${PG_PORT} (see ${LOGFILE})."
+        exit 1
+    fi
+    rm -f -- "$_pg_role_err"
+    unset _pg_role_err BITMAGNET_DB_VERIFIER
+    ROLE_CREATED_FRESH=1
+
+    if ! af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -Xq -p "$PG_PORT" -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+CREATE DATABASE bitmagnet OWNER bitmagnet TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';
+SQL
+    then
+        unset BITMAGNET_DB_PASSWORD
+        print_error "Failed to create PostgreSQL database 'bitmagnet' on port ${PG_PORT}."
+        exit 1
+    fi
+    DB_CREATED_FRESH=1
+
+    # Assign public schema ownership to bitmagnet, then revoke PUBLIC privileges AS the owner
+    # so datacl/nspacl grantors remain bitmagnet (required by backup_configured_database's owner-grant checks).
+    if ! af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -Xq -p "$PG_PORT" -v ON_ERROR_STOP=1 -d bitmagnet <<'SQL'
+ALTER SCHEMA public OWNER TO bitmagnet;
+SET ROLE bitmagnet;
+REVOKE CONNECT ON DATABASE bitmagnet FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+RESET ROLE;
+SQL
+    then
+        unset BITMAGNET_DB_PASSWORD
+        print_error "Failed to harden schema and database privileges for PostgreSQL database 'bitmagnet'."
+        exit 1
+    fi
+
+    if ! write_bitmagnet_database_ownership "$DB_OWNER_FILE" "bitmagnet" "127.0.0.1" "$PG_PORT" "bitmagnet" "$BITMAGNET_DB_PASSWORD"; then
+        unset BITMAGNET_DB_PASSWORD
+        print_error "Failed to record ${APP_LABEL} PostgreSQL database ownership in ${DB_OWNER_FILE}."
+        exit 1
+    fi
+    OWNER_RECORD_CREATED_FRESH=1
+
+    if ! (
+        umask 077
+        AF_BM_DB_PASS="$BITMAGNET_DB_PASSWORD" \
+            safe_config_python "$CONFIG_FILE" "$LISTEN_ADDR_VAL" "$PG_PORT" "$DHT_PORT" "$DHT_CRAWLER_ENABLED" <<'PYEOF'
+import os, sys
+
+cfg_path, listen_addr, pg_port, dht_port, dht_enabled = sys.argv[1:6]
+db_pass = os.environ.pop("AF_BM_DB_PASS")
+lines = [
+    "# bitmagnet configuration (AetherFlow Managed)",
+    f"HTTP_SERVER_LOCAL_ADDRESS={listen_addr}",
+    f"POSTGRES_DSN=postgres://bitmagnet:{db_pass}@127.0.0.1:{pg_port}/bitmagnet?sslmode=disable",
+    "POSTGRES_HOST=127.0.0.1",
+    f"POSTGRES_PORT={pg_port}",
+    "POSTGRES_NAME=bitmagnet",
+    "POSTGRES_USER=bitmagnet",
+    f"POSTGRES_PASSWORD={db_pass}",
+    "POSTGRES_SSL_MODE=disable",
+    f"DHT_SERVER_PORT={dht_port}",
+    f"BITMAGNET_DHT_CRAWLER_ENABLED={dht_enabled}",
+    "# Optional: configure a personal TMDB API key (or set TMDB_ENABLED=false)",
+    "# TMDB_API_KEY=",
+    "# Optional: reduce DHT crawler bandwidth/concurrency (default 10)",
+    "# DHT_CRAWLER_SCALING_FACTOR=10",
+]
+safe_write_text(cfg_path, "\n".join(lines) + "\n", 0o600)
+PYEOF
+    ); then
+        unset BITMAGNET_DB_PASSWORD
+        print_error "Failed to write ${APP_LABEL} configuration to ${CONFIG_FILE}."
+        exit 1
+    fi
+    POST_SCHEMA_DB_PASS="$BITMAGNET_DB_PASSWORD"
+    unset BITMAGNET_DB_PASSWORD
+    chown -h root:root "$CONFIG_FILE"
+    set_config_file_mode 0600 "$CONFIG_FILE"
+fi
+
+unset DB_PASSWORD BITMAGNET_DB_CONFIG
+
+WORKER_ARGS="--keys=http_server --keys=queue_server"
+if [[ "$DHT_CRAWLER_ENABLED" == "true" ]]; then
+    WORKER_ARGS="${WORKER_ARGS} --keys=dht_crawler"
+fi
+
+UNIT_AFTER="network-online.target"
+UNIT_WANTS="network-online.target"
+if [[ "$DB_IS_LOCAL" == "1" ]]; then
+    UNIT_AFTER="${UNIT_AFTER} postgresql.service"
+    UNIT_WANTS="${UNIT_WANTS} postgresql.service"
+fi
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on ${LISTEN_ADDR_VAL}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=bitmagnet BitTorrent DHT Crawler & Search Engine (AetherFlow Managed)
+Documentation=https://bitmagnet.io/
+After=${UNIT_AFTER}
+Wants=${UNIT_WANTS}
+
+[Service]
+Type=simple
+User=bitmagnet
+Group=bitmagnet
+WorkingDirectory=${APP_DATA_DIR}
+Environment=HOME=${APP_DATA_DIR}
+EnvironmentFile=${CONFIG_FILE}
+ExecStart=${APP_BINARY} worker run ${WORKER_ARGS}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+LimitNOFILE=65536
+Nice=10
+CPUWeight=50
+IOWeight=50
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallFilter=~@resources
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+refuse_foreign_bitmagnet_listener "$APP_PORT" "$BIND_ADDR"
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+report_progress 92 "Waiting for ${APP_LABEL} readiness at /webui/..."
+# The AetherFlow Apache gateway always proxies to 127.0.0.1:${APP_PORT}, and only
+# 127.0.0.1, 0.0.0.0, or dual-stack [::] are accepted; probing /webui/ (127.0.0.1)
+# proves IPv4 gateway reachability as well as startup migration completion.
+READINESS_TARGET="/webui/"
+
+if [[ "$VERSION_CHANGED" == true || "$SCHEMA_VERSION_CHANGED" == true ]]; then
+    DEFAULT_READINESS_ATTEMPTS="$DEFAULT_MIGRATION_READINESS_ATTEMPTS"
+else
+    DEFAULT_READINESS_ATTEMPTS="$DEFAULT_STEADY_READINESS_ATTEMPTS"
+fi
+READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-$DEFAULT_READINESS_ATTEMPTS}"
+
+# Cap readiness attempts against remaining runner time minus safety margin and rollback reserve.
+ROLLBACK_RESERVE_SECS="${EST_ROLLBACK_SECS:-0}"
+if [[ "$NEED_DB_BACKUP" == true ]] && (( BACKUP_PREFLIGHT_DURATION_SECS > ROLLBACK_RESERVE_SECS )); then
+    ROLLBACK_RESERVE_SECS="$BACKUP_PREFLIGHT_DURATION_SECS"
+fi
+REM_FOR_READINESS=$(( $(bm_remaining_budget_secs) - ROLLBACK_RESERVE_SECS ))
+if (( REM_FOR_READINESS < 1 )); then
+    print_error "Remaining runner time budget exhausted before ${APP_LABEL} readiness verification (rollback reserve: ${ROLLBACK_RESERVE_SECS}s, safety margin: ${RUNNER_SAFETY_MARGIN_SECS}s, runner limit: ${RUNNER_BUDGET_SECS}s); aborting to roll back cleanly."
+    exit 1
+fi
+if (( 10#$READINESS_ATTEMPTS > REM_FOR_READINESS )); then
+    print_warn "Capping ${APP_LABEL} readiness attempts from ${READINESS_ATTEMPTS} to ${REM_FOR_READINESS} to preserve rollback budget (${ROLLBACK_RESERVE_SECS}s rollback reserve + ${RUNNER_SAFETY_MARGIN_SECS}s safety margin within ${RUNNER_BUDGET_SECS}s runner limit)."
+    READINESS_ATTEMPTS="$REM_FOR_READINESS"
+fi
+unset ROLLBACK_RESERVE_SECS REM_FOR_READINESS
+
+# Note: /webui/ readiness implies database migrations finished only while
+# HTTP_SERVER_OPTIONS keeps its default '*' (serving the web UI after startup
+# migrations complete).
+if ! AF_EMIT_READINESS_RECORD=0 wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET" "$READINESS_ATTEMPTS"; then
+    print_error "${APP_LABEL} did not become ready at ${READINESS_TARGET} within ${READINESS_ATTEMPTS} attempts."
+    exit 1
+fi
+require_bitmagnet_listener_owned "readiness verification"
+
+if ! finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET"; then
+    print_error "${APP_LABEL} did not remain ready at ${READINESS_TARGET}."
+    exit 1
+fi
+require_bitmagnet_listener_owned "firewall synchronization and lock publication"
+
+if [[ -n "$POST_SCHEMA_DB_PASS" ]]; then
+    if [[ "$RETAINED_CONFIG" != true ]]; then
+        configured_database_connection "postgres" "127.0.0.1:${PG_PORT}" "bitmagnet" || true
+        export PGSSLMODE="disable"
+    fi
+    POST_SCHEMA_VERSION=""
+    if POST_SCHEMA_VERSION="$(query_bitmagnet_schema_version "$DB_NAME" "$POST_SCHEMA_DB_PASS")"; then
+        if [[ -n "$POST_SCHEMA_VERSION" ]]; then
+            printf '%s\n' "$POST_SCHEMA_VERSION" | write_config_file "$SCHEMA_VERSION_FILE" 0600
+            chown -h root:root "$SCHEMA_VERSION_FILE"
+            set_config_file_mode 0600 "$SCHEMA_VERSION_FILE"
+        fi
+    fi
+    unset POST_SCHEMA_VERSION POST_SCHEMA_DB_PASS
+fi
+
+report_progress 97 "Synchronizing firewall rules for ${APP_LABEL}..."
+FIREWALL_SYNCED=true
+if [[ "$DHT_CRAWLER_ENABLED" == "true" ]]; then
+    af_firewall_sync_package_ports "${PACKAGE_NAME}" "${DHT_PORT}/tcp" "${DHT_PORT}/udp"
+else
+    af_firewall_close_package "${PACKAGE_NAME}"
+fi
+
+commit_app_versions
+set_config_file_mode 0644 "$APP_VERSION_FILE"
+write_lock "$PACKAGE_NAME"
+clear_apt_reinstall_markers || true
+if [[ "$NEED_DB_BACKUP" == true && -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
+    prune_app_archive_backups "$APP_INSTALL_DIR" "$SERVICE_NAME" "$AF_ARCHIVE_BACKUP" 1
+    prune_old_bitmagnet_db_dumps "$APP_INSTALL_DIR" "$SERVICE_NAME" "$AF_ARCHIVE_BACKUP"
+else
+    prune_old_bitmagnet_db_dumps "$APP_INSTALL_DIR" "$SERVICE_NAME" ""
+fi
+unset PGSSLMODE AF_ARCHIVE_DATABASE_CONFIG
+report_progress 100 "${APP_LABEL} ${BITMAGNET_VERSION} installed on ${LISTEN_ADDR_VAL}."
+log_info "${PACKAGE_NAME} installation complete."

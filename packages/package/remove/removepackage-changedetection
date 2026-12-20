@@ -1,0 +1,253 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: changedetection.io
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="changedetection"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="changedetection.io"
+APP_USER="changedetection"
+BUILD_USER="changedetection-build"
+BUILD_GROUP="changedetection-build"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+_af_changedetection_is_nonroot_test_harness() {
+    local real_id_bin="" real_uid=""
+    if [[ -x /usr/bin/id ]]; then
+        real_id_bin="/usr/bin/id"
+    elif [[ -x /bin/id ]]; then
+        real_id_bin="/bin/id"
+    else
+        return 1
+    fi
+    real_uid="$("$real_id_bin" -u 2>/dev/null || true)"
+    [[ "$real_uid" =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ -n "${TEST_ROOT:-}" && "$TEST_ROOT" == /var/tmp/af-cdio-test-* ]] || return 1
+    [[ -d "$TEST_ROOT" && ! -L "$TEST_ROOT" ]] || return 1
+    local owner_uid=""
+    owner_uid="$(stat -c '%u' "$TEST_ROOT" 2>/dev/null || true)"
+    [[ -n "$owner_uid" && "$owner_uid" =~ ^[1-9][0-9]*$ && "$owner_uid" == "$real_uid" ]]
+}
+
+kill_build_user_processes() {
+    local target_user="$1"
+    [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 0
+    id -u "$target_user" >/dev/null 2>&1 || return 0
+    local attempt=0
+    if command -v pkill >/dev/null 2>&1; then
+        for ((attempt = 1; attempt <= 10; attempt++)); do
+            pkill -KILL -u "$target_user" >/dev/null 2>&1 || true
+            if command -v pgrep >/dev/null 2>&1; then
+                pgrep -u "$target_user" >/dev/null 2>&1 || return 0
+            else
+                return 0
+            fi
+            sleep 0.2 || true
+        done
+    fi
+}
+
+log_info "Starting removal for ${APP_LABEL}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "$SERVICE_NAME"
+
+report_progress 55 "Removing ${APP_LABEL} application files, virtual environment, and stale build/staging/seed artifacts..."
+safe_rm_rf "$APP_INSTALL_DIR"
+
+# Identify throwaway build user (if leftover from an interrupted install) before sweeping
+# ownership-validated stale directories under /var/tmp, SCRATCH_ROOT, /opt, and APP_DATA_DIR.
+_BUILD_USER_THROWAWAY=0
+_BUILD_UID=""
+if id -u "$BUILD_USER" >/dev/null 2>&1; then
+    _bpw="$(getent passwd "$BUILD_USER" 2>/dev/null || true)"
+    _bhome="$(printf '%s' "$_bpw" | awk -F: '{print $6}')"
+    _bshell="$(printf '%s' "$_bpw" | awk -F: '{print $7}')"
+    if [[ "$_bhome" == "/nonexistent" && ( "$_bshell" == "/usr/sbin/nologin" || "$_bshell" == "/sbin/nologin" || "$_bshell" == "/bin/false" ) ]]; then
+        _BUILD_USER_THROWAWAY=1
+        kill_build_user_processes "$BUILD_USER"
+        _BUILD_UID="$(id -u "$BUILD_USER" 2>/dev/null || true)"
+    else
+        print_warn "Leaving non-throwaway existing account '${BUILD_USER}' untouched (home=${_bhome:-unknown}, shell=${_bshell:-unknown})."
+    fi
+    unset _bpw _bhome _bshell
+fi
+_APP_UID="$(id -u "$APP_USER" 2>/dev/null || true)"
+
+LC_ALL=C python3 -I - \
+    "/var/tmp" \
+    "$SCRATCH_ROOT" \
+    "$(dirname "$APP_INSTALL_DIR")" \
+    "$APP_DATA_DIR" \
+    "$PACKAGE_NAME" \
+    "$_BUILD_UID" \
+    "$_APP_UID" <<'PYSWEEP'
+import os, pathlib, stat, sys
+
+var_tmp, scratch_root, opt_parent, data_dir, pkg_name, build_uid_s, app_uid_s = sys.argv[1:8]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+root_uid = 0 if os.geteuid() == 0 else os.geteuid()
+build_uids = {root_uid}
+if build_uid_s.isdigit() and int(build_uid_s) > 0:
+    build_uids.add(int(build_uid_s))
+seed_uids = set(build_uids)
+if app_uid_s.isdigit() and int(app_uid_s) > 0:
+    seed_uids.add(int(app_uid_s))
+
+def open_dir_nofollow(raw_path):
+    p = pathlib.PurePosixPath(os.path.abspath(raw_path))
+    if not p.is_absolute() or ".." in p.parts:
+        return None
+    cur = os.open("/", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    try:
+        for comp in p.parts[1:]:
+            try:
+                nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur)
+            except (FileNotFoundError, OSError):
+                return None
+            os.close(cur)
+            cur = nxt
+        ret = cur
+        cur = -1
+        return ret
+    finally:
+        if cur != -1:
+            os.close(cur)
+
+def rmtree_nofollow_at(parent_fd, name):
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        return
+    child_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+    try:
+        for entry in list(os.listdir(child_fd)):
+            rmtree_nofollow_at(child_fd, entry)
+    finally:
+        os.close(child_fd)
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+
+def sweep_dir(parent_path, prefixes, allowed_uids, allow_reg_files=False):
+    dfd = open_dir_nofollow(parent_path)
+    if dfd is None:
+        return
+    try:
+        for entry in list(os.listdir(dfd)):
+            if not any(entry.startswith(pref) for pref in prefixes):
+                continue
+            try:
+                st = os.lstat(entry, dir_fd=dfd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if st.st_uid not in allowed_uids:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                rmtree_nofollow_at(dfd, entry)
+            elif allow_reg_files and stat.S_ISREG(st.st_mode):
+                try:
+                    os.unlink(entry, dir_fd=dfd)
+                except FileNotFoundError:
+                    pass
+    finally:
+        os.close(dfd)
+
+sweep_dir(var_tmp, (f"af-{pkg_name}-build.",), build_uids, allow_reg_files=False)
+sweep_dir(scratch_root, (f"{pkg_name}-work.", f"{pkg_name}-post."), {root_uid}, allow_reg_files=False)
+sweep_dir(opt_parent, (f".{pkg_name}-stage.",), {root_uid}, allow_reg_files=False)
+sweep_dir(data_dir, (".af-seed.",), seed_uids, allow_reg_files=True)
+PYSWEEP
+
+# Always remove any leftover throwaway build user (regardless of DELETE_DATA).
+if [[ "$_BUILD_USER_THROWAWAY" -eq 1 ]]; then
+    if command -v crontab >/dev/null 2>&1; then
+        crontab -r -u "$BUILD_USER" >/dev/null 2>&1 || true
+    fi
+    if [[ "$_BUILD_UID" =~ ^[1-9][0-9]*$ && ( -z "$_APP_UID" || "$_BUILD_UID" != "$_APP_UID" ) ]]; then
+        _sweep_roots=(/tmp /var/tmp /dev/shm /run/lock /dev/mqueue /var/crash)
+        if _af_changedetection_is_nonroot_test_harness; then
+            if [[ -n "${AF_CHANGEDETECTION_SWEEP_ROOTS:-}" ]]; then
+                IFS=':' read -r -a _sweep_roots <<< "$AF_CHANGEDETECTION_SWEEP_ROOTS"
+            else
+                _sweep_roots=()
+            fi
+        fi
+        for _sweep_dir in "${_sweep_roots[@]}"; do
+            [[ -n "$_sweep_dir" && -d "$_sweep_dir" && ! -L "$_sweep_dir" ]] || continue
+            find -P "$_sweep_dir" -mindepth 1 -maxdepth 8 -xdev -uid "$_BUILD_UID" -delete 2>/dev/null || true
+        done
+        unset _sweep_roots _sweep_dir
+    fi
+    kill_build_user_processes "$BUILD_USER"
+    if ! userdel "$BUILD_USER" >/dev/null 2>&1; then
+        print_warn "Failed to remove throwaway build user '${BUILD_USER}'; manual cleanup may be required."
+    fi
+    if getent group "$BUILD_GROUP" >/dev/null 2>&1; then
+        groupdel "$BUILD_GROUP" >/dev/null 2>&1 || true
+    fi
+fi
+unset _BUILD_USER_THROWAWAY _BUILD_UID _APP_UID
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 75 "Purging ${APP_LABEL} data, configuration, backups, and user account..."
+    purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"
+    purge_app_archive_backups "$PACKAGE_NAME" "$APP_INSTALL_DIR"
+    purge_app_backups "$PACKAGE_NAME"
+    safe_rm_rf "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+    purge_system_user "$APP_USER"
+else
+    log_info "Retaining ${APP_LABEL} data (${APP_DATA_DIR}), configuration (${APP_CONFIG_DIR}), and user account (${APP_USER}) because DELETE_DATA is not true."
+fi
+
+remove_lock "$PACKAGE_NAME"
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 100 "${APP_LABEL} removed and application data, configuration, backups, and user account purged."
+else
+    report_progress 100 "${APP_LABEL} removed; application data (${APP_DATA_DIR}) and configuration (${APP_CONFIG_DIR}) retained."
+fi
+log_info "${PACKAGE_NAME} removed successfully."

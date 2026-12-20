@@ -508,3 +508,33 @@ esac
 
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn vendor_unit_dropins_written_by_installers_are_runtime_targets() {
+    let scratch =
+        std::env::temp_dir().join(format!("af-test-vendor-dropins-{}", uuid::Uuid::new_v4()));
+    let root = scratch.as_path();
+    let env_cfg = crate::PackageExecutionEnv::isolated(root);
+    for (package, unit, dropin) in [
+        (
+            "collabora",
+            "coolwsd.service",
+            "etc/systemd/system/coolwsd.service.d/20-aetherflow-port.conf",
+        ),
+        (
+            "pufferpanel",
+            "pufferpanel.service",
+            "etc/systemd/system/pufferpanel.service.d/20-aetherflow.conf",
+        ),
+    ] {
+        let path = root.join(dropin);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"[Service]\n").unwrap();
+        let targets = candidate_runtime_targets(package, &[unit.into()], &env_cfg);
+        assert!(
+            targets.iter().any(|(candidate, _)| candidate == &path),
+            "{package}: {dropin}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}

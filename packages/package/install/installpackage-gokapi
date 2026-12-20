@@ -1,0 +1,2186 @@
+#!/bin/bash
+# AetherFlow Package Installer: Gokapi
+# Port: 8401
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="gokapi"
+SERVICE_NAME="af-gokapi"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8401}}"
+export AF_APP_PORT="$APP_PORT"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+BIND_ADDR="${AF_BIND_ADDRESS:-127.0.0.1}"
+if [[ "$BIND_ADDR" == \[*\] ]]; then
+    BIND_HOST="${BIND_ADDR#[}"
+    BIND_HOST="${BIND_HOST%]}"
+    if [[ "$BIND_HOST" != *:* ]]; then
+        print_error "Invalid AF_BIND_ADDRESS value."
+        exit 1
+    fi
+elif [[ "$BIND_ADDR" == *\[* || "$BIND_ADDR" == *\]* ]]; then
+    print_error "Invalid AF_BIND_ADDRESS value."
+    exit 1
+else
+    BIND_HOST="$BIND_ADDR"
+fi
+_bind_host_re='^[A-Za-z0-9._:-]+$'
+if [[ -z "$BIND_HOST" || ! "$BIND_HOST" =~ $_bind_host_re ]]; then
+    print_error "Invalid AF_BIND_ADDRESS value."
+    exit 1
+fi
+if ! _bind_norm="$(python3 -I - "$BIND_HOST" "$APP_PORT" <<'PYEOF'
+import ipaddress, sys
+
+host, port = sys.argv[1], sys.argv[2]
+try:
+    ip = ipaddress.ip_address(host)
+except ValueError:
+    if ":" in host:
+        raise SystemExit(1)
+    print(f"{host}:{port}")
+    print(host)
+else:
+    if ip.version == 6:
+        listen = f"[{ip.compressed}]:{port}"
+        if ip.ipv4_mapped is not None:
+            probe = "127.0.0.1" if ip.ipv4_mapped.is_unspecified else str(ip.ipv4_mapped)
+        elif ip.is_unspecified:
+            probe = "[::1]"
+        else:
+            probe = f"[{ip.compressed}]"
+    else:
+        listen = f"{ip}:{port}"
+        probe = "127.0.0.1" if ip.is_unspecified else str(ip)
+    print(listen)
+    print(probe)
+PYEOF
+)"; then
+    print_error "Invalid AF_BIND_ADDRESS value."
+    exit 1
+fi
+mapfile -t _bind_lines <<< "$_bind_norm"
+LISTEN_ADDR="${_bind_lines[0]:-}"
+PROBE_HOST="${_bind_lines[1]:-}"
+if [[ -z "$LISTEN_ADDR" || -z "$PROBE_HOST" ]]; then
+    print_error "Invalid AF_BIND_ADDRESS value."
+    exit 1
+fi
+PROBE_ADDR="${PROBE_HOST}:${APP_PORT}"
+
+GOKAPI_STATE_DIR="/var/lib/gokapi"
+GOKAPI_CONFIG_DIR="/var/lib/gokapi/config"
+GOKAPI_DATA_DIR="/var/lib/gokapi/data"
+GOKAPI_CONFIG_FILE="${GOKAPI_CONFIG_DIR}/config.json"
+GOKAPI_DEFAULT_SQLITE_DB="${GOKAPI_DATA_DIR}/gokapi.sqlite"
+GOKAPI_SQLITE_DB="$GOKAPI_DEFAULT_SQLITE_DB"
+GOKAPI_ENV_FILE="/etc/gokapi/gokapi.env"
+GOKAPI_SERVER_URL_MARKER="/etc/gokapi/.af-managed-server-url"
+
+gokapi_ensure_dirs_nofollow() {
+    local mode="$1" owner_user="$2" owner_group="$3"
+    shift 3
+    python3 -I - "$mode" "$owner_user" "$owner_group" "$@" <<'PYEOF'
+import grp, os, posixpath, pwd, sys
+
+mode = int(sys.argv[1], 8)
+owner_user, owner_group = sys.argv[2], sys.argv[3]
+is_root = os.geteuid() == 0
+uid = pwd.getpwnam(owner_user).pw_uid if is_root else -1
+gid = grp.getgrnam(owner_group).gr_gid if is_root else -1
+
+for path in sys.argv[4:]:
+    norm = posixpath.normpath(path)
+    parts = [p for p in norm.split("/") if p]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                mk_mode = mode if idx == len(parts) - 1 else 0o755
+                os.mkdir(part, mk_mode, dir_fd=fd)
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.fchmod(nxt, mk_mode)
+            os.close(fd)
+            fd = nxt
+        os.fchmod(fd, mode)
+        if is_root:
+            os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+PYEOF
+    if (( EUID != 0 )); then
+        chown -h "${owner_user}:${owner_group}" "$@"
+    fi
+}
+
+gokapi_compare_versions() {
+    if declare -F deb_compare_versions >/dev/null 2>&1; then
+        deb_compare_versions "$@"
+    else
+        dpkg --compare-versions "$@"
+    fi
+}
+
+gokapi_version_in_supported_seed_range() {
+    local ver="${1#[vV]}"
+    if [[ "$ver" == *$'\n'* || "$ver" == *$'\r'* ]]; then
+        return 1
+    fi
+    if [[ ! "$ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([.-][0-9A-Za-z.-]+)?$ ]]; then
+        return 1
+    fi
+    local major="${BASH_REMATCH[1]}"
+    local minor="${BASH_REMATCH[2]}"
+    [[ "${major}.${minor}" == "2.2" ]] && gokapi_compare_versions "${ver//-/\~}" ge "2.2.3"
+}
+
+# Deterministic admin username normalization for Gokapi internal login:
+# Upstream Authentication.go requires usernames >= 3 chars (lowercased for storage).
+# AetherFlow allows 1-2 char MASTER_USER/AF_CONFIG_USER names; validate allowed characters
+# (^[A-Za-z0-9._@+-]+$, not starting with '-'), lowercase, and if < 3 chars append "-admin"
+# (e.g. "a" -> "a-admin", "jo" -> "jo-admin"). Used identically for fresh seeding and rotation.
+gokapi_normalize_admin_user() {
+    local raw="$1"
+    if [[ -z "$raw" || ! "$raw" =~ ^[A-Za-z0-9._@+-]+$ || "$raw" == -* ]]; then
+        return 1
+    fi
+    local norm="${raw,,}"
+    if [[ ${#norm} -lt 3 ]]; then
+        norm="${norm}-admin"
+    fi
+    printf '%s\n' "$norm"
+}
+
+gokapi_assert_no_symlinks() {
+    local dir_path file_path sqlite_target rel_path cur_path seg
+    for dir_path in /opt/gokapi /etc/gokapi "$GOKAPI_STATE_DIR" "$GOKAPI_CONFIG_DIR" "$GOKAPI_DATA_DIR"; do
+        if [[ -L "$dir_path" ]]; then
+            print_error "Refusing symlinked Gokapi directory: ${dir_path}"
+            return 1
+        fi
+        if [[ -e "$dir_path" && ! -d "$dir_path" ]]; then
+            print_error "Expected directory at Gokapi path: ${dir_path}"
+            return 1
+        fi
+    done
+    for file_path in /opt/gokapi/.af-version "$GOKAPI_CONFIG_FILE" "$GOKAPI_ENV_FILE" "$GOKAPI_SERVER_URL_MARKER" /etc/systemd/system/af-gokapi.service; do
+        if [[ -L "$file_path" ]]; then
+            print_error "Refusing symlinked Gokapi file: ${file_path}"
+            return 1
+        fi
+        if [[ -e "$file_path" && ! -f "$file_path" ]]; then
+            print_error "Expected regular file at Gokapi path: ${file_path}"
+            return 1
+        fi
+    done
+    sqlite_target="${1:-}"
+    if [[ -n "$sqlite_target" ]]; then
+        if [[ "$sqlite_target" != "${GOKAPI_DATA_DIR}/"* ]]; then
+            print_error "Refusing SQLite path outside ${GOKAPI_DATA_DIR}: ${sqlite_target}"
+            return 1
+        fi
+        rel_path="${sqlite_target#"${GOKAPI_DATA_DIR}/"}"
+        cur_path="$GOKAPI_DATA_DIR"
+        local -a _parts=()
+        IFS='/' read -r -a _parts <<< "$rel_path"
+        local _idx=0 _last=$(( ${#_parts[@]} - 1 ))
+        for seg in "${_parts[@]}"; do
+            if [[ -z "$seg" || "$seg" == "." || "$seg" == ".." ]]; then
+                print_error "Refusing unsafe SQLite path component: ${sqlite_target}"
+                return 1
+            fi
+            cur_path="${cur_path}/${seg}"
+            if [[ -L "$cur_path" ]]; then
+                print_error "Refusing symlinked Gokapi SQLite path: ${cur_path}"
+                return 1
+            fi
+            if (( _idx < _last )); then
+                if [[ -e "$cur_path" && ! -d "$cur_path" ]]; then
+                    print_error "Expected directory along Gokapi SQLite path: ${cur_path}"
+                    return 1
+                fi
+            else
+                if [[ -e "$cur_path" && ! -f "$cur_path" ]]; then
+                    print_error "Expected regular file at Gokapi SQLite path: ${cur_path}"
+                    return 1
+                fi
+            fi
+            _idx=$((_idx + 1))
+        done
+        for file_path in "${sqlite_target}-wal" "${sqlite_target}-shm" "${sqlite_target}-journal"; do
+            if [[ -L "$file_path" ]]; then
+                print_error "Refusing symlinked Gokapi SQLite sidecar: ${file_path}"
+                return 1
+            fi
+            if [[ -e "$file_path" && ! -f "$file_path" ]]; then
+                print_error "Expected regular file at Gokapi SQLite sidecar: ${file_path}"
+                return 1
+            fi
+        done
+    fi
+}
+
+gokapi_assert_no_symlinks "$GOKAPI_SQLITE_DB"
+
+validate_config_paths \
+    /opt/gokapi/.af-version \
+    "$GOKAPI_CONFIG_FILE" \
+    "$GOKAPI_SQLITE_DB" \
+    "$GOKAPI_ENV_FILE" \
+    "$GOKAPI_SERVER_URL_MARKER" \
+    /etc/systemd/system/af-gokapi.service
+
+log_info "Starting installation for ${PACKAGE_NAME} (${AF_PACKAGE_ACTION:-install})..."
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling Gokapi; existing configuration, database, uploads, and secrets are retained."
+fi
+
+# Inspect existing config.json (if present). Confine DataDir strictly to /var/lib/gokapi/data
+# and SQLite DatabaseUrl strictly to a file inside it (accepting upstream's relative defaults
+# "data" / "sqlite://data/gokapi.sqlite" resolved against WorkingDirectory=/var/lib/gokapi).
+# Redis DatabaseUrl stays allowed (no local path). Refuse anything else before mutation.
+GOKAPI_CONFIG_EXISTED=false
+GOKAPI_EXTERNAL_DB=false
+GOKAPI_AUTH_METHOD="0"
+GOKAPI_RETAINED_RECEIPT="${LOCK_DIR:-/install}/.${PACKAGE_NAME}.retained"
+if declare -F retained_lock_path >/dev/null 2>&1; then
+    GOKAPI_RETAINED_RECEIPT="$(retained_lock_path "$PACKAGE_NAME")"
+fi
+GOKAPI_IS_INSTALLED=false
+if has_lock "$PACKAGE_NAME" \
+    || [[ -e /opt/gokapi/.af-version || -L /opt/gokapi/.af-version ]] \
+    || [[ -e "$GOKAPI_RETAINED_RECEIPT" || -L "$GOKAPI_RETAINED_RECEIPT" ]]; then
+    GOKAPI_IS_INSTALLED=true
+fi
+if [[ ! -e "$GOKAPI_CONFIG_FILE" && ! -L "$GOKAPI_CONFIG_FILE" && -s "$GOKAPI_DEFAULT_SQLITE_DB" ]]; then
+    print_error "Refusing missing ${GOKAPI_CONFIG_FILE} alongside existing database ${GOKAPI_DEFAULT_SQLITE_DB}: regenerating salts would invalidate existing user passwords. Restore config.json before retrying."
+    exit 1
+fi
+if [[ ! -e "$GOKAPI_CONFIG_FILE" && ! -L "$GOKAPI_CONFIG_FILE" && "$GOKAPI_IS_INSTALLED" == true ]]; then
+    # Covers Redis or custom-filename SQLite installs (including after a retained uninstall),
+    # where the default database check above cannot see the data.
+    print_error "Refusing missing ${GOKAPI_CONFIG_FILE} on an already-installed Gokapi instance (lock, /opt/gokapi/.af-version, or retained-uninstall receipt exists): refusing to re-seed as a fresh setup. Restore config.json before retrying."
+    exit 1
+fi
+if [[ -f "$GOKAPI_CONFIG_FILE" && ! -L "$GOKAPI_CONFIG_FILE" ]]; then
+    if [[ ! -s "$GOKAPI_CONFIG_FILE" ]]; then
+        if [[ -s "$GOKAPI_DEFAULT_SQLITE_DB" ]]; then
+            print_error "Refusing empty ${GOKAPI_CONFIG_FILE} alongside existing database ${GOKAPI_DEFAULT_SQLITE_DB}: regenerating salts would invalidate existing user passwords. Restore config.json before retrying."
+            exit 1
+        fi
+        if [[ "$GOKAPI_IS_INSTALLED" == true ]]; then
+            print_error "Refusing empty ${GOKAPI_CONFIG_FILE} on an already-installed Gokapi instance (lock, /opt/gokapi/.af-version, or retained-uninstall receipt exists): refusing to re-seed as a fresh setup. Restore config.json before retrying."
+            exit 1
+        fi
+        log_info "Found empty ${GOKAPI_CONFIG_FILE} with no existing database; treating as fresh setup."
+    else
+        _parsed_cfg="$(safe_config_python "$GOKAPI_CONFIG_FILE" "$GOKAPI_STATE_DIR" "$GOKAPI_DATA_DIR" <<'PYEOF'
+import json, posixpath, sys
+
+cfg_path, state_dir, allowed_data_dir = sys.argv[1:4]
+state_dir = posixpath.normpath(state_dir)
+allowed_data_dir = posixpath.normpath(allowed_data_dir)
+
+raw = safe_read_text(cfg_path, max_bytes=1024 * 1024)
+if not raw.strip():
+    print("__EMPTY__")
+    sys.exit(0)
+data = json.loads(raw)
+if not isinstance(data, dict):
+    raise ValueError("Gokapi config.json must be a JSON object")
+
+def resolve_confined_path(val, label):
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Empty {label} in config.json")
+    val = val.strip()
+    if any(c in val for c in "\r\n\0") or "\\" in val or "//" in val:
+        raise ValueError(f"Unsafe {label} path in config.json")
+    raw_parts = [p for p in val.split("/") if p]
+    if ".." in raw_parts:
+        raise ValueError(f"Path traversal in {label} in config.json")
+    if posixpath.isabs(val):
+        resolved = posixpath.normpath(val)
+    else:
+        resolved = posixpath.normpath(posixpath.join(state_dir, val))
+    if ".." in resolved.split("/") or "//" in resolved:
+        raise ValueError(f"Unsafe resolved {label} path in config.json")
+    return resolved
+
+data_dir = data.get("DataDir", "")
+if isinstance(data_dir, str) and data_dir.strip():
+    eff_data_dir = resolve_confined_path(data_dir, "DataDir")
+    if eff_data_dir != allowed_data_dir:
+        raise ValueError(
+            f"Refusing DataDir outside {allowed_data_dir}: {eff_data_dir}"
+        )
+elif data_dir not in ("", None):
+    raise ValueError("Invalid DataDir type in config.json")
+
+db_url = data.get("DatabaseUrl")
+if db_url is None:
+    raise ValueError("Empty or missing DatabaseUrl in config.json (expected lowercase sqlite:// or redis://)")
+if not isinstance(db_url, str):
+    raise ValueError("Invalid DatabaseUrl type in config.json")
+stripped = db_url.strip()
+if not stripped:
+    raise ValueError("Empty DatabaseUrl in config.json (expected lowercase sqlite:// or redis://)")
+external_db = "false"
+sqlite_path = ""
+if stripped.startswith("sqlite://"):
+    raw_sqlite = stripped[len("sqlite://"):]
+    if "?" in raw_sqlite or "#" in raw_sqlite:
+        raise ValueError("Unsafe SQLite DatabaseUrl in config.json")
+    sqlite_path = resolve_confined_path(raw_sqlite, "DatabaseUrl")
+    if not sqlite_path.startswith(allowed_data_dir + "/") or sqlite_path == allowed_data_dir:
+        raise ValueError(
+            f"Refusing SQLite DatabaseUrl outside {allowed_data_dir}: {sqlite_path}"
+        )
+elif stripped.startswith("redis://"):
+    external_db = "true"
+    sqlite_path = ""
+else:
+    raise ValueError("Unsupported DatabaseUrl scheme in config.json (expected lowercase sqlite:// or redis://)")
+
+auth = data.get("Authentication") if isinstance(data.get("Authentication"), dict) else {}
+auth_method = auth.get("Method", 0)
+if not isinstance(auth_method, int) or isinstance(auth_method, bool):
+    auth_method = 0
+
+print(sqlite_path)
+print(external_db)
+print(auth_method)
+PYEOF
+        )"
+        if [[ "$_parsed_cfg" == "__EMPTY__" ]]; then
+            if [[ -s "$GOKAPI_DEFAULT_SQLITE_DB" ]]; then
+                print_error "Refusing whitespace-only ${GOKAPI_CONFIG_FILE} alongside existing database ${GOKAPI_DEFAULT_SQLITE_DB}: regenerating salts would invalidate existing user passwords. Restore config.json before retrying."
+                exit 1
+            fi
+            if [[ "$GOKAPI_IS_INSTALLED" == true ]]; then
+                print_error "Refusing whitespace-only ${GOKAPI_CONFIG_FILE} on an already-installed Gokapi instance (lock, /opt/gokapi/.af-version, or retained-uninstall receipt exists): refusing to re-seed as a fresh setup. Restore config.json before retrying."
+                exit 1
+            fi
+            log_info "Found whitespace-only ${GOKAPI_CONFIG_FILE} with no existing database; treating as fresh setup."
+        else
+            GOKAPI_CONFIG_EXISTED=true
+            mapfile -t _cfg_lines <<< "$_parsed_cfg"
+            GOKAPI_SQLITE_DB="${_cfg_lines[0]:-}"
+            GOKAPI_EXTERNAL_DB="${_cfg_lines[1]:-false}"
+            GOKAPI_AUTH_METHOD="${_cfg_lines[2]:-0}"
+        fi
+    fi
+fi
+
+if [[ "$GOKAPI_EXTERNAL_DB" != true && -n "$GOKAPI_SQLITE_DB" ]]; then
+    gokapi_assert_no_symlinks "$GOKAPI_SQLITE_DB"
+    validate_config_paths \
+        "$GOKAPI_SQLITE_DB" \
+        "${GOKAPI_SQLITE_DB}-wal" \
+        "${GOKAPI_SQLITE_DB}-shm" \
+        "${GOKAPI_SQLITE_DB}-journal"
+fi
+
+# Pre-stop read-only SQLite inspection (no-follow/regular-file/single-link checks; always reads a
+# private capped copy made from the verified fd, so /var/lib/gokapi/data is never opened by SQLite or
+# mutated pre-stop). Detects a zero-user v14 DB (e.g. recreated by Gokapi after deletion -> "No user found"
+# crash loop) so it can be repaired by seeding a SuperAdmin, while never touching a DB with >=1 user
+# and refusing unknown schema versions pre-mutation.
+GOKAPI_SQLITE_STATE="absent"
+GOKAPI_SQLITE_USER_VERSION=""
+GOKAPI_ZERO_USER_SEED=false
+if [[ "$GOKAPI_CONFIG_EXISTED" == true && "$GOKAPI_EXTERNAL_DB" != true && "$GOKAPI_AUTH_METHOD" == "0" && -n "$GOKAPI_SQLITE_DB" && -s "$GOKAPI_SQLITE_DB" ]]; then
+    # The private copy of the credential database lives in a fixed root-only directory on disk
+    # (not RAM-backed /run), so copies left by a SIGKILLed earlier run (the runner cancels jobs
+    # with SIGKILL) are swept here and by the remover.
+    GOKAPI_INSPECT_DIR="/var/lib/af-gokapi-inspect"
+    if [[ -L "$GOKAPI_INSPECT_DIR" || ( -e "$GOKAPI_INSPECT_DIR" && ! -d "$GOKAPI_INSPECT_DIR" ) ]]; then
+        print_error "Refusing unsafe Gokapi inspection directory ${GOKAPI_INSPECT_DIR}."
+        exit 1
+    fi
+    if ! mkdir -p -m 0700 -- "$GOKAPI_INSPECT_DIR"; then
+        print_error "Failed to create ${GOKAPI_INSPECT_DIR}."
+        exit 1
+    fi
+    _gi_uid="" _gi_mode=""
+    if ! read -r _gi_uid _gi_mode < <(stat -c '%u %a' -- "$GOKAPI_INSPECT_DIR"); then
+        print_error "Failed to stat ${GOKAPI_INSPECT_DIR}."
+        exit 1
+    fi
+    if [[ -L "$GOKAPI_INSPECT_DIR" || "$_gi_uid" != "${EUID}" || "$_gi_mode" != "700" ]]; then
+        print_error "Refusing ${GOKAPI_INSPECT_DIR}: it must be a directory owned by uid ${EUID} with mode 0700."
+        exit 1
+    fi
+    find "$GOKAPI_INSPECT_DIR" -mindepth 1 -maxdepth 1 -name 'gokapi-ro-*' -exec rm -rf -- {} +
+    gokapi_inspect_sqlite_once() {
+        python3 -I - "$GOKAPI_SQLITE_DB" "$GOKAPI_DATA_DIR" "$GOKAPI_INSPECT_DIR" <<'PYEOF'
+import os, posixpath, signal, sqlite3, stat, sys, tempfile
+
+# SIGTERM/SIGHUP (manual runs) unwind the TemporaryDirectory context; SIGKILLed runs leave the copy
+# in the root-only inspection directory, which the next run sweeps.
+signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(143))
+signal.signal(signal.SIGHUP, lambda _s, _f: sys.exit(129))
+
+db_path, allowed_data_dir, inspect_dir = sys.argv[1:4]
+if "//" in db_path:
+    raise SystemExit(f"Unsafe SQLite path: {db_path}")
+norm_db = posixpath.normpath(db_path)
+norm_data = posixpath.normpath(allowed_data_dir)
+if "//" in norm_db or not norm_db.startswith(norm_data + "/") or norm_db == norm_data:
+    raise SystemExit(f"Refusing SQLite path outside {norm_data}: {norm_db}")
+
+def open_dir_nofollow(path):
+    parts = [p for p in posixpath.normpath(path).split("/") if p]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+def inspect_conn(conn):
+    uv = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+    has_users = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Users'"
+    ).fetchone() is not None
+    if not has_users:
+        return ("no_users_table", uv, 0)
+    count = int(conn.execute("SELECT COUNT(*) FROM Users").fetchone()[0])
+    if count > 0:
+        return ("populated", uv, count)
+    cols = {row[1] for row in conn.execute('PRAGMA table_info("Users")').fetchall()}
+    required_cols = {"Name", "Password", "Permissions", "Userlevel", "LastOnline", "ResetPassword"}
+    if not required_cols.issubset(cols):
+        return ("schema_mismatch", uv, 0)
+    return ("zero_users", uv, 0)
+
+parent_dir = posixpath.dirname(norm_db)
+base_name = posixpath.basename(norm_db)
+
+data_fd = open_dir_nofollow(norm_data)
+os.close(data_fd)
+parent_fd = open_dir_nofollow(parent_dir)
+try:
+    def snapshot():
+        # Identity of every file SQLite would read. -shm is never copied (SQLite rebuilds it), so its
+        # constant mmap updates are ignored. Any change between before/after copy = transient retry.
+        snap = {}
+        for suffix in ("", "-wal", "-journal"):
+            try:
+                st_x = os.lstat(base_name + suffix, dir_fd=parent_fd)
+            except FileNotFoundError:
+                snap[suffix] = None
+                continue
+            snap[suffix] = (st_x.st_mode, st_x.st_ino, st_x.st_size, st_x.st_mtime_ns)
+        return snap
+
+    sidecar_sizes = {}
+    for suffix in ("-wal", "-shm", "-journal"):
+        sc_name = base_name + suffix
+        try:
+            st_sc = os.lstat(sc_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            sidecar_sizes[suffix] = 0
+            continue
+        if stat.S_ISLNK(st_sc.st_mode) or not stat.S_ISREG(st_sc.st_mode) or st_sc.st_nlink > 1:
+            raise SystemExit(f"Refusing unsafe SQLite sidecar: {posixpath.join(parent_dir, sc_name)}")
+        sidecar_sizes[suffix] = st_sc.st_size
+
+    # O_NONBLOCK: a FIFO swapped in by the still-running service must not block root.
+    # SQLite only ever opens the private copy made from this verified fd (never the live path or
+    # /proc/self/fd/N, which SQLite would re-resolve to a path the service can replace).
+    db_fd = os.open(base_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    try:
+        st_db = os.fstat(db_fd)
+        if not stat.S_ISREG(st_db.st_mode) or st_db.st_nlink > 1:
+            raise SystemExit(f"Refusing unsafe SQLite database path: {norm_db}")
+        db_size = st_db.st_size
+
+        if db_size == 0 and st_db.st_nlink == 1:
+            print("empty")
+            print("0")
+            print("0")
+            sys.exit(0)
+
+        total_copy_bytes = db_size + sidecar_sizes["-wal"] + sidecar_sizes["-journal"]
+        try:
+            if st_db.st_nlink == 0:
+                raise OSError("SQLite database was replaced during inspection")
+            # Gokapi keeps only metadata in SQLite (uploads live on disk), so 64 MiB is ample.
+            # Never use more than a quarter of the free space of the root-only inspection fs.
+            vfs = os.statvfs(inspect_dir)
+            copy_cap = min(64 * 1024 * 1024, (vfs.f_bavail * vfs.f_frsize) // 4)
+            if total_copy_bytes > copy_cap:
+                # Never hand SQLite a path it would re-resolve (/proc/self/fd/N is a magic link that
+                # SQLite readlink()s back to a path the service can replace); too big to copy -> skip.
+                raise OSError(f"SQLite files exceed the {copy_cap}-byte inspection copy limit")
+            before = snapshot()
+            if before[""] is None or before[""][1] != st_db.st_ino:
+                raise OSError("SQLite database was replaced during inspection")
+            with tempfile.TemporaryDirectory(prefix="gokapi-ro-", dir=inspect_dir) as tmpd:
+                os.chmod(tmpd, 0o700)
+                budget = copy_cap
+                for suffix in ("", "-wal", "-journal"):
+                    fname = base_name + suffix
+                    if suffix and sidecar_sizes[suffix] <= 0:
+                        continue
+                    if suffix:
+                        try:
+                            src_fd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+                        except FileNotFoundError:
+                            # Checkpoint/commit by the live service between our reads: the main-file
+                            # copy may be stale, so retry the whole inspection.
+                            raise OSError(f"SQLite sidecar {fname} vanished during inspection")
+                        except OSError as exc:
+                            raise SystemExit(f"Refusing unsafe SQLite sidecar: {posixpath.join(parent_dir, fname)} ({exc.strerror})")
+                    else:
+                        src_fd = os.dup(db_fd)
+                        os.lseek(src_fd, 0, os.SEEK_SET)
+                    try:
+                        st_src = os.fstat(src_fd)
+                        if not stat.S_ISREG(st_src.st_mode) or st_src.st_nlink > 1:
+                            raise SystemExit(f"Refusing unsafe SQLite file: {posixpath.join(parent_dir, fname)}")
+                        if st_src.st_nlink == 0:
+                            raise OSError(f"SQLite file {fname} was unlinked during inspection")
+                        with open(os.path.join(tmpd, fname), "wb") as dst_f:
+                            while True:
+                                chunk = os.read(src_fd, min(1024 * 1024, budget + 1))
+                                if not chunk:
+                                    break
+                                budget -= len(chunk)
+                                if budget < 0:
+                                    raise OSError(f"SQLite files grew beyond {copy_cap} bytes during inspection")
+                                dst_f.write(chunk)
+                    finally:
+                        os.close(src_fd)
+                if snapshot() != before:
+                    # A live checkpoint/truncate or a new transaction landed mid-copy: the copy may
+                    # mix states (e.g. a truncated -wal hiding committed users) -> retry.
+                    raise OSError("SQLite files changed during inspection")
+                conn = sqlite3.connect(os.path.join(tmpd, base_name))
+                try:
+                    state, uv, count = inspect_conn(conn)
+                finally:
+                    conn.close()
+        except (sqlite3.DatabaseError, OSError) as exc:
+            # Transient while the service is live (checkpoint race, ENOSPC, growth):
+            # exit 3 so the caller can retry, and finally continue without inspection.
+            print(f"SQLite inspection of {norm_db} failed: {exc}", file=sys.stderr)
+            sys.exit(3)
+    finally:
+        os.close(db_fd)
+
+    print(state)
+    print(uv)
+    print(count)
+finally:
+    os.close(parent_fd)
+PYEOF
+    }
+    # Exit 3 = transient failure while the live service writes (checkpoint race, growth past the
+    # copy cap, ENOSPC): retry, then continue without inspection. Rotation stays refused (needs
+    # user_version 14) and zero-user recovery is skipped; the post-stop path re-verifies anyway.
+    _db_inspect=""
+    _db_rc=0
+    for _db_try in 1 2 3; do
+        _db_rc=0
+        _db_inspect="$(gokapi_inspect_sqlite_once)" || _db_rc=$?
+        [[ $_db_rc -eq 3 && $_db_try -lt 3 ]] || break
+        sleep 1
+    done
+    if [[ $_db_rc -eq 3 ]]; then
+        print_warn "Could not inspect ${GOKAPI_SQLITE_DB} (it kept changing, is too large to copy, or is unreadable); continuing without zero-user recovery (password rotation will be refused)."
+        _db_inspect=$'uninspected\n\n0'
+    elif [[ $_db_rc -ne 0 ]]; then
+        print_error "Failed to inspect existing Gokapi SQLite database ${GOKAPI_SQLITE_DB}."
+        exit 1
+    fi
+    mapfile -t _db_lines <<< "$_db_inspect"
+    GOKAPI_SQLITE_STATE="${_db_lines[0]:-}"
+    GOKAPI_SQLITE_USER_VERSION="${_db_lines[1]:-}"
+    case "$GOKAPI_SQLITE_STATE" in
+        populated|empty|uninspected)
+            ;;
+        zero_users)
+            if [[ "$GOKAPI_SQLITE_USER_VERSION" == "14" ]]; then
+                GOKAPI_ZERO_USER_SEED=true
+                log_info "Detected zero-user Gokapi v14 SQLite database (${GOKAPI_SQLITE_DB}); will seed SuperAdmin account while preserving existing config.json."
+            else
+                print_error "Refusing zero-user Gokapi SQLite database ${GOKAPI_SQLITE_DB}: unsupported schema version '${GOKAPI_SQLITE_USER_VERSION}' (expected PRAGMA user_version = 14)."
+                exit 1
+            fi
+            ;;
+        no_users_table|schema_mismatch)
+            print_error "Refusing Gokapi SQLite database ${GOKAPI_SQLITE_DB}: unsupported or incomplete Users schema (PRAGMA user_version = '${GOKAPI_SQLITE_USER_VERSION}', state = '${GOKAPI_SQLITE_STATE}')."
+            exit 1
+            ;;
+        *)
+            print_error "Unexpected result inspecting Gokapi SQLite database ${GOKAPI_SQLITE_DB}."
+            exit 1
+            ;;
+    esac
+fi
+
+# Resolve and validate admin credentials & rotation policy BEFORE any mutation
+if [[ -z "${MASTER_USER:-}" || -z "${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}" ]]; then
+    if declare -F load_master_credentials >/dev/null 2>&1; then
+        load_master_credentials || true
+    fi
+fi
+
+_keep_raw="${AF_KEEP_EXISTING_SECRETS:-}"
+_keep_raw="${_keep_raw,,}"
+GOKAPI_KEEP_SECRETS=false
+case "$_keep_raw" in
+    1|true|yes|on) GOKAPI_KEEP_SECRETS=true ;;
+esac
+
+GOKAPI_EXPLICIT_USER="${AF_CONFIG_USER:-}"
+GOKAPI_ADMIN_USER="${GOKAPI_EXPLICIT_USER:-${MASTER_USER:-}}"
+GOKAPI_EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+GOKAPI_ADMIN_PASS="${GOKAPI_EXPLICIT_PASS:-${MASTER_PASS:-}}"
+GOKAPI_ROTATE_EXISTING=false
+if [[ "$GOKAPI_KEEP_SECRETS" == false ]] && { [[ -n "$GOKAPI_EXPLICIT_PASS" ]] || [[ "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; }; then
+    GOKAPI_ROTATE_EXISTING=true
+fi
+
+GOKAPI_FRESH_SEED=false
+if [[ "$GOKAPI_CONFIG_EXISTED" != true ]]; then
+    GOKAPI_FRESH_SEED=true
+elif [[ "$GOKAPI_EXTERNAL_DB" != true && "$GOKAPI_AUTH_METHOD" == "0" && ! -s "$GOKAPI_SQLITE_DB" ]]; then
+    GOKAPI_FRESH_SEED=true
+fi
+
+GOKAPI_DO_ROTATE=false
+if [[ "$GOKAPI_FRESH_SEED" != true && "$GOKAPI_ZERO_USER_SEED" != true && "$GOKAPI_EXTERNAL_DB" != true && "$GOKAPI_AUTH_METHOD" == "0" && "$GOKAPI_ROTATE_EXISTING" == true ]]; then
+    GOKAPI_DO_ROTATE=true
+fi
+
+GOKAPI_NEED_CRED_WRITE=false
+if [[ "$GOKAPI_FRESH_SEED" == true || "$GOKAPI_ZERO_USER_SEED" == true || "$GOKAPI_DO_ROTATE" == true ]]; then
+    GOKAPI_NEED_CRED_WRITE=true
+fi
+
+GOKAPI_ADMIN_USER_LC=""
+GOKAPI_EXPLICIT_USER_LC=""
+if [[ "$GOKAPI_NEED_CRED_WRITE" == true ]]; then
+    if [[ -z "$GOKAPI_ADMIN_PASS" ]]; then
+        print_error "Gokapi admin password (MASTER_PASS or AF_CONFIG_PASS) is required."
+        exit 1
+    fi
+    if [[ ${#GOKAPI_ADMIN_PASS} -lt 8 ]]; then
+        print_error "Gokapi admin password must be at least 8 characters."
+        exit 1
+    fi
+    if [[ "$GOKAPI_FRESH_SEED" == true || "$GOKAPI_ZERO_USER_SEED" == true ]]; then
+        if [[ -z "$GOKAPI_ADMIN_USER" ]]; then
+            print_error "Gokapi admin username (MASTER_USER or AF_CONFIG_USER) is required for setup."
+            exit 1
+        fi
+        if ! GOKAPI_ADMIN_USER_LC="$(gokapi_normalize_admin_user "$GOKAPI_ADMIN_USER")"; then
+            print_error "Invalid Gokapi admin username (allowed characters: A-Z, a-z, 0-9, ., _, @, +, -; cannot start with '-')."
+            exit 1
+        fi
+        if [[ "$GOKAPI_ADMIN_USER_LC" != "${GOKAPI_ADMIN_USER,,}" ]]; then
+            log_info "Derived Gokapi admin username '${GOKAPI_ADMIN_USER_LC}' from short AetherFlow username '${GOKAPI_ADMIN_USER}' (upstream requires >= 3 characters)."
+        else
+            log_info "Using Gokapi admin username '${GOKAPI_ADMIN_USER_LC}' for initial setup."
+        fi
+    else
+        if [[ -n "$GOKAPI_EXPLICIT_USER" ]]; then
+            if ! GOKAPI_EXPLICIT_USER_LC="$(gokapi_normalize_admin_user "$GOKAPI_EXPLICIT_USER")"; then
+                print_error "Invalid Gokapi admin username (allowed characters: A-Z, a-z, 0-9, ., _, @, +, -; cannot start with '-')."
+                exit 1
+            fi
+            GOKAPI_ADMIN_USER_LC="$GOKAPI_EXPLICIT_USER_LC"
+            if [[ "$GOKAPI_EXPLICIT_USER_LC" != "${GOKAPI_EXPLICIT_USER,,}" ]]; then
+                log_info "Derived Gokapi admin username '${GOKAPI_EXPLICIT_USER_LC}' from short AF_CONFIG_USER '${GOKAPI_EXPLICIT_USER}' (upstream requires >= 3 characters)."
+            else
+                log_info "Using explicit Gokapi admin username '${GOKAPI_EXPLICIT_USER_LC}' for credential rotation."
+            fi
+        elif [[ -n "$GOKAPI_ADMIN_USER" ]]; then
+            GOKAPI_ADMIN_USER_LC="$(gokapi_normalize_admin_user "$GOKAPI_ADMIN_USER" || true)"
+        fi
+    fi
+fi
+
+# Zero-user DB seeding writes SHA1(pw+SaltAdmin) and Permissions=511 into the existing v14 schema;
+# refuse pre-mutation if installed .af-version is present and outside 2.2.x >= 2.2.3.
+if [[ "$GOKAPI_ZERO_USER_SEED" == true ]]; then
+    if [[ -f /opt/gokapi/.af-version && ! -L /opt/gokapi/.af-version ]]; then
+        GOKAPI_INSTALLED_VERSION="$(tr -d '\r\n' </opt/gokapi/.af-version)"
+        if [[ -n "$GOKAPI_INSTALLED_VERSION" ]] && ! gokapi_version_in_supported_seed_range "$GOKAPI_INSTALLED_VERSION"; then
+            print_error "Refusing zero-user Gokapi SQLite seeding: installed version '${GOKAPI_INSTALLED_VERSION}' is outside the supported 2.2.x >= 2.2.3 schema range."
+            exit 1
+        fi
+    fi
+fi
+
+# Password rotation writes SHA1(pw+SaltAdmin) and Permissions=511 assuming the 2.2.x >= 2.2.3
+# SQLite v14 schema; refuse rotation pre-mutation if installed .af-version is missing/outside range
+# or if the SQLite database PRAGMA user_version is not 14.
+if [[ "$GOKAPI_DO_ROTATE" == true ]]; then
+    GOKAPI_INSTALLED_VERSION=""
+    if [[ -f /opt/gokapi/.af-version && ! -L /opt/gokapi/.af-version ]]; then
+        GOKAPI_INSTALLED_VERSION="$(tr -d '\r\n' </opt/gokapi/.af-version)"
+    fi
+    if [[ -z "$GOKAPI_INSTALLED_VERSION" ]]; then
+        print_error "Refusing Gokapi password rotation: /opt/gokapi/.af-version is missing (for example, after a retained uninstall), so the existing database schema version cannot be verified as 2.2.x >= 2.2.3. Reinstall first with AF_KEEP_EXISTING_SECRETS=1, then rotate credentials."
+        exit 1
+    elif ! gokapi_version_in_supported_seed_range "$GOKAPI_INSTALLED_VERSION"; then
+        print_error "Refusing Gokapi password rotation: installed version '${GOKAPI_INSTALLED_VERSION}' is outside the supported 2.2.x >= 2.2.3 schema range."
+        exit 1
+    fi
+    if [[ "$GOKAPI_SQLITE_USER_VERSION" != "14" ]]; then
+        if [[ "$GOKAPI_SQLITE_STATE" == "uninspected" ]]; then
+            print_error "Refusing Gokapi password rotation: the existing SQLite database could not be inspected while Gokapi was running (see the warning above), so its schema version is not known to be the supported v14 schema."
+        else
+            print_error "Refusing Gokapi password rotation: SQLite database schema version '${GOKAPI_SQLITE_USER_VERSION:-unknown}' is not the supported v14 schema."
+        fi
+        exit 1
+    fi
+fi
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) GOKAPI_GOARCH="amd64" ;;
+    arm64) GOKAPI_GOARCH="arm64" ;;
+    armhf) GOKAPI_GOARCH="arm" ;;
+    i386) GOKAPI_GOARCH="386" ;;
+    riscv64) GOKAPI_GOARCH="riscv64" ;;
+    *) print_error "Unsupported architecture for Gokapi: $ARCH"; exit 1 ;;
+esac
+
+unset RELEASE_JSON
+RELEASE_JSON=""
+GOKAPI_SELECTED_TAG=""
+GOKAPI_SELECTED_ASSET=""
+GOKAPI_SELECTED_URL=""
+
+GOKAPI_DEFAULT_SCRATCH_BASE="/var/tmp"
+GOKAPI_PRIVATE_SCRATCH=""
+GOKAPI_SCRATCH_DIR=""
+GOKAPI_API_ERR_FILE=""
+GOKAPI_API_PY_ERR_FILE=""
+TMP_STAGE=""
+TMP_ZIP=""
+TMP_EXTRACT=""
+
+gokapi_cleanup_scratch() {
+    rm -rf -- \
+        "${GOKAPI_API_ERR_FILE:-}" \
+        "${GOKAPI_API_PY_ERR_FILE:-}" \
+        "${TMP_ZIP:-}" \
+        "${TMP_EXTRACT:-}" \
+        "${TMP_STAGE:-}" \
+        "${GOKAPI_PRIVATE_SCRATCH:-}"
+}
+
+gokapi_ensure_scratch_dir() {
+    if [[ -n "${GOKAPI_SCRATCH_DIR:-}" && -d "$GOKAPI_SCRATCH_DIR" ]]; then
+        return 0
+    fi
+    # Explicit error checks: this helper is reached from functions called inside `if !`,
+    # where set -e is suspended.
+    if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+        local _scratch_root="$AF_JOB_SCRATCH_ROOT"
+        while [[ "$_scratch_root" == */ && "$_scratch_root" != "/" ]]; do
+            _scratch_root="${_scratch_root%/}"
+        done
+        if [[ "$_scratch_root" != /* || "$_scratch_root" == "/" || "$_scratch_root" == *//* \
+            || "/${_scratch_root}/" == */../* || "/${_scratch_root}/" == */./* \
+            || "$_scratch_root" == *$'\n'* || "$_scratch_root" == *$'\r'* ]]; then
+            print_error "Refusing unsafe AF_JOB_SCRATCH_ROOT: ${AF_JOB_SCRATCH_ROOT}"
+            exit 1
+        fi
+        local _scratch_prefix="" _scratch_comp
+        local -a _scratch_comps=()
+        IFS='/' read -r -a _scratch_comps <<< "${_scratch_root#/}"
+        for _scratch_comp in "${_scratch_comps[@]}"; do
+            _scratch_prefix="${_scratch_prefix}/${_scratch_comp}"
+            # Root-owned symlinks (distro layouts) are trusted; anything else could redirect root.
+            if [[ -L "$_scratch_prefix" && "$(stat -c %u -- "$_scratch_prefix" 2>/dev/null)" != "${EUID}" ]]; then
+                print_error "Refusing AF_JOB_SCRATCH_ROOT with a symlinked component not owned by the installing user: ${_scratch_prefix}"
+                exit 1
+            fi
+            [[ -e "$_scratch_prefix" ]] || break
+        done
+        if ! mkdir -p -- "$_scratch_root" || [[ -L "$_scratch_root" || ! -d "$_scratch_root" || ! -w "$_scratch_root" ]]; then
+            print_error "AF_JOB_SCRATCH_ROOT is not a usable directory: ${_scratch_root}"
+            exit 1
+        fi
+        local _scratch_owner="" _scratch_mode=""
+        # Every ancestor must be owned by root or the installing user, and may only be
+        # group/world-writable when sticky (/tmp, /var/tmp); otherwise its owner/writers could
+        # rename the scratch directory away and swap in their own before root uses it.
+        _scratch_prefix=""
+        for _scratch_comp in "${_scratch_comps[@]}"; do
+            if [[ "${_scratch_prefix}/${_scratch_comp}" == "$_scratch_root" ]]; then
+                break
+            fi
+            _scratch_prefix="${_scratch_prefix}/${_scratch_comp}"
+            if ! read -r _scratch_owner _scratch_mode < <(stat -L -c '%u %a' -- "$_scratch_prefix"); then
+                print_error "Failed to stat AF_JOB_SCRATCH_ROOT component ${_scratch_prefix}."
+                exit 1
+            fi
+            if [[ "$_scratch_owner" != 0 && "$_scratch_owner" != "${EUID}" ]] \
+                || { (( 8#${_scratch_mode} & 8#022 )) && ! (( 8#${_scratch_mode} & 8#1000 )); }; then
+                print_error "Refusing AF_JOB_SCRATCH_ROOT ${_scratch_root}: ancestor ${_scratch_prefix} must be owned by root or uid ${EUID} and not group/world-writable unless sticky."
+                exit 1
+            fi
+        done
+        if ! read -r _scratch_owner _scratch_mode < <(stat -c '%u %a' -- "$_scratch_root"); then
+            print_error "Failed to stat AF_JOB_SCRATCH_ROOT ${_scratch_root}."
+            exit 1
+        fi
+        if [[ "$_scratch_owner" != "${EUID}" ]] || (( 8#${_scratch_mode} & 8#022 )); then
+            print_error "Refusing AF_JOB_SCRATCH_ROOT ${_scratch_root}: it must be owned by uid ${EUID} and not group/world-writable."
+            exit 1
+        fi
+        GOKAPI_SCRATCH_DIR="$_scratch_root"
+    else
+        if ! mkdir -p -- "$GOKAPI_DEFAULT_SCRATCH_BASE" \
+            || ! GOKAPI_PRIVATE_SCRATCH="$(mktemp -d "${GOKAPI_DEFAULT_SCRATCH_BASE}/gokapi-work-XXXXXX")" \
+            || [[ -z "$GOKAPI_PRIVATE_SCRATCH" ]] \
+            || ! chmod 0700 "$GOKAPI_PRIVATE_SCRATCH"; then
+            print_error "Failed to create a private Gokapi scratch directory under ${GOKAPI_DEFAULT_SCRATCH_BASE}."
+            exit 1
+        fi
+        GOKAPI_SCRATCH_DIR="$GOKAPI_PRIVATE_SCRATCH"
+    fi
+    trap gokapi_cleanup_scratch EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+
+GOKAPI_FALLBACK_ERROR=""
+
+gokapi_select_supported_release_from_api() {
+    local skipped_latest="$1"
+    local best_patch=-1 best_version="" best_tag="" best_asset="" best_url="" best_json=""
+    local page page_json parsed count cand_patch cand_ver cand_tag cand_asset cand_url cand_json
+    local curl_err="" curl_rc=0
+    local -a _page_lines=()
+    GOKAPI_FALLBACK_ERROR=""
+    gokapi_ensure_scratch_dir
+    trap 'rm -f -- "${GOKAPI_API_ERR_FILE:-}" "${GOKAPI_API_PY_ERR_FILE:-}"; GOKAPI_API_ERR_FILE=""; GOKAPI_API_PY_ERR_FILE=""; trap - RETURN' RETURN
+    for (( page = 1; page <= 10; page++ )); do
+        if ! GOKAPI_API_ERR_FILE="$(mktemp "${GOKAPI_SCRATCH_DIR}/gokapi-api-err-XXXXXX")" || [[ -z "$GOKAPI_API_ERR_FILE" ]]; then
+            GOKAPI_FALLBACK_ERROR="Failed to create a temporary file in ${GOKAPI_SCRATCH_DIR}."
+            return 2
+        fi
+        curl_rc=0
+        page_json="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+            "https://api.github.com/repos/Forceu/Gokapi/releases?per_page=100&page=${page}" 2>"$GOKAPI_API_ERR_FILE")" || curl_rc=$?
+        curl_err=""
+        IFS= read -r -d '' -n 300 curl_err <"$GOKAPI_API_ERR_FILE" || true
+        rm -f -- "$GOKAPI_API_ERR_FILE"
+        GOKAPI_API_ERR_FILE=""
+        curl_err="${curl_err//$'\r'/ }"
+        curl_err="${curl_err//$'\n'/ }"
+        if (( curl_rc != 0 )); then
+            GOKAPI_FALLBACK_ERROR="Failed to fetch GitHub releases list (page ${page}, curl exit ${curl_rc}${curl_err:+: ${curl_err}})."
+            return 2
+        fi
+        if [[ -z "$page_json" ]]; then
+            GOKAPI_FALLBACK_ERROR="Failed to fetch GitHub releases list (page ${page}: empty response)."
+            return 2
+        fi
+        if ! GOKAPI_API_PY_ERR_FILE="$(mktemp "${GOKAPI_SCRATCH_DIR}/gokapi-py-err-XXXXXX")" || [[ -z "$GOKAPI_API_PY_ERR_FILE" ]]; then
+            GOKAPI_FALLBACK_ERROR="Failed to create a temporary file in ${GOKAPI_SCRATCH_DIR}."
+            return 2
+        fi
+        if ! parsed="$(python3 -I - "$GOKAPI_GOARCH" 3<<<"$page_json" 2>"$GOKAPI_API_PY_ERR_FILE" <<'PYEOF'
+import json, os, re, sys
+
+goarch = sys.argv[1]
+with os.fdopen(3, encoding="utf-8") as stream:
+    raw = stream.read()
+try:
+    releases = json.loads(raw) if raw.strip() else []
+except ValueError:
+    sys.stderr.write("Invalid JSON from GitHub releases API\n")
+    raise SystemExit(1)
+if not isinstance(releases, list):
+    msg = releases.get("message") if isinstance(releases, dict) else ""
+    if isinstance(msg, str) and msg.strip():
+        sys.stderr.write(f"GitHub API error: {msg.strip()[:200]}\n")
+    else:
+        sys.stderr.write("Unexpected non-list JSON from GitHub releases API\n")
+    raise SystemExit(1)
+
+ver_re = re.compile(r"2\.2\.([0-9]+)")
+sha256_digest_re = re.compile(r"sha256:[0-9a-fA-F]{64}")
+expected_prefix = "https://github.com/Forceu/Gokapi/releases/download/"
+best_patch = -1
+best_ver = ""
+best_tag = ""
+best_asset = ""
+best_url = ""
+best_rel = None
+for rel in releases:
+    if not isinstance(rel, dict):
+        continue
+    if rel.get("draft") or rel.get("prerelease"):
+        continue
+    tag = rel.get("tag_name")
+    if not isinstance(tag, str) or "\n" in tag or "\r" in tag:
+        continue
+    ver = tag[1:] if tag[:1] in ("v", "V") else tag
+    m = ver_re.fullmatch(ver)
+    if not m:
+        continue
+    patch = int(m.group(1))
+    if patch < 3 or patch <= best_patch:
+        continue
+    assets = rel.get("assets")
+    if not isinstance(assets, list):
+        continue
+    preferred = [
+        f"gokapi-{ver}_linux-{goarch}.zip",
+        f"gokapi-linux_{goarch}.zip",
+    ]
+    by_name = {}
+    for a in assets:
+        if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"] not in by_name:
+            by_name[a["name"]] = a
+    chosen_asset = ""
+    chosen_url = ""
+    for cand in preferred:
+        a = by_name.get(cand)
+        if not a:
+            continue
+        url = a.get("browser_download_url")
+        digest = a.get("digest")
+        if (
+            isinstance(url, str)
+            and url.startswith(expected_prefix)
+            and not any(c in url for c in "\r\n\t ")
+            and isinstance(digest, str)
+            and bool(sha256_digest_re.fullmatch(digest))
+        ):
+            chosen_asset = cand
+            chosen_url = url
+            break
+    if not chosen_asset:
+        continue
+    best_patch = patch
+    best_ver = ver
+    best_tag = tag
+    best_asset = chosen_asset
+    best_url = chosen_url
+    best_rel = rel
+
+print(len(releases))
+print(best_patch)
+print(best_ver)
+print(best_tag)
+print(best_asset)
+print(best_url)
+if best_rel is not None:
+    print(json.dumps(best_rel, separators=(",", ":")))
+PYEOF
+        )"; then
+            curl_err=""
+            IFS= read -r -d '' -n 300 curl_err <"$GOKAPI_API_PY_ERR_FILE" || true
+            rm -f -- "$GOKAPI_API_PY_ERR_FILE"
+            GOKAPI_API_PY_ERR_FILE=""
+            curl_err="${curl_err//$'\r'/ }"
+            curl_err="${curl_err//$'\n'/ }"
+            GOKAPI_FALLBACK_ERROR="Failed to parse GitHub releases list (page ${page}${curl_err:+: ${curl_err}})."
+            return 2
+        fi
+        rm -f -- "$GOKAPI_API_PY_ERR_FILE"
+        GOKAPI_API_PY_ERR_FILE=""
+        mapfile -t _page_lines <<< "$parsed"
+        count="${_page_lines[0]:-0}"
+        cand_patch="${_page_lines[1]:--1}"
+        cand_ver="${_page_lines[2]:-}"
+        cand_tag="${_page_lines[3]:-}"
+        cand_asset="${_page_lines[4]:-}"
+        cand_url="${_page_lines[5]:-}"
+        cand_json="${_page_lines[6]:-}"
+        if [[ -n "$cand_ver" && "$cand_patch" =~ ^[0-9]+$ ]] && (( cand_patch > best_patch )); then
+            best_patch="$cand_patch"
+            best_version="$cand_ver"
+            best_tag="$cand_tag"
+            best_asset="$cand_asset"
+            best_url="$cand_url"
+            best_json="$cand_json"
+        fi
+        if [[ ! "$count" =~ ^[0-9]+$ ]] || (( count < 100 )); then
+            break
+        fi
+    done
+
+    if [[ -z "$best_version" || -z "$best_json" || -z "$best_asset" || -z "$best_url" ]]; then
+        return 1
+    fi
+    GOKAPI_VERSION="$best_version"
+    GOKAPI_SELECTED_TAG="$best_tag"
+    GOKAPI_SELECTED_ASSET="$best_asset"
+    GOKAPI_SELECTED_URL="$best_url"
+    RELEASE_JSON="$best_json"
+    print_warning "Latest Gokapi release ${skipped_latest} is outside the tested fresh-install seeding range (2.2.x >= 2.2.3); selected compatible release ${GOKAPI_VERSION} instead."
+    return 0
+}
+
+gokapi_resolve_and_gate_version() {
+    GOKAPI_VERSION="$(github_latest_tag "Forceu/Gokapi")"
+    GOKAPI_VERSION="${GOKAPI_VERSION#[vV]}"
+    if [[ "$GOKAPI_VERSION" == *$'\n'* || "$GOKAPI_VERSION" == *$'\r'* || ! "$GOKAPI_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)([.-][0-9A-Za-z.-]+)?$ ]]; then
+        print_error "Invalid Gokapi release version resolved: ${GOKAPI_VERSION:-empty}"
+        exit 1
+    fi
+
+    # Fresh-install seeding emits ConfigVersion 22 / SQLite schema v14 / SHA1(pw+SaltAdmin),
+    # verified for Gokapi 2.2.x >= 2.2.3 (2.2.0-2.2.2 used schema v13 and os.Exit(1) on v14).
+    # When AF_TARGET_VERSION is unset and latest is outside the tested range, select the newest
+    # non-draft, non-prerelease 2.2.x >= 2.2.3 from the releases list API and warn; keep hard
+    # refusal for an explicit AF_TARGET_VERSION outside range.
+    if [[ "$GOKAPI_FRESH_SEED" == true ]]; then
+        if ! gokapi_version_in_supported_seed_range "$GOKAPI_VERSION"; then
+            if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+                print_error "Unsupported Gokapi version ${GOKAPI_VERSION} for fresh-install seeding (seeded schema v14 requires 2.2.x >= 2.2.3)."
+                exit 1
+            fi
+            if ! gokapi_select_supported_release_from_api "$GOKAPI_VERSION"; then
+                if [[ -n "${GOKAPI_FALLBACK_ERROR:-}" ]]; then
+                    print_error "Unsupported latest Gokapi version ${GOKAPI_VERSION} for fresh-install seeding; fallback release lookup failed: ${GOKAPI_FALLBACK_ERROR}"
+                else
+                    print_error "Unsupported Gokapi version ${GOKAPI_VERSION} for fresh-install seeding and no compatible 2.2.x >= 2.2.3 release found (seeded schema v14 requires 2.2.x >= 2.2.3)."
+                fi
+                exit 1
+            fi
+        fi
+    fi
+
+    # Zero-user v14 SQLite seeding is version-gated on 2.2.x >= 2.2.3 just like rotation.
+    if [[ "$GOKAPI_ZERO_USER_SEED" == true ]]; then
+        if ! gokapi_version_in_supported_seed_range "$GOKAPI_VERSION"; then
+            print_error "Refusing zero-user Gokapi SQLite seeding: target version '${GOKAPI_VERSION}' is outside the supported 2.2.x >= 2.2.3 schema range. Pin a 2.2.x >= 2.2.3 release via AF_TARGET_VERSION to repair the database before upgrading."
+            exit 1
+        fi
+    fi
+
+    # Password rotation writes SHA1(pw+SaltAdmin) and Permissions=511 assuming the 2.2.x >= 2.2.3 schema.
+    if [[ "$GOKAPI_DO_ROTATE" == true ]]; then
+        if ! gokapi_version_in_supported_seed_range "$GOKAPI_VERSION"; then
+            print_error "Refusing Gokapi password rotation: target version '${GOKAPI_VERSION}' is outside the supported 2.2.x >= 2.2.3 schema range."
+            exit 1
+        fi
+    fi
+
+    # Refuse downgrades before installing deps, downloading, or stopping the running service
+    if [[ -e /opt/gokapi/.af-version || -L /opt/gokapi/.af-version ]]; then
+        write_app_version /opt/gokapi/.af-version "${GOKAPI_VERSION}" --check
+    fi
+}
+
+# type -P: common.sh defines a curl() wrapper, so `command -v curl` is always true.
+if [[ -n "${AF_TARGET_VERSION:-}" ]] || type -P curl >/dev/null 2>&1; then
+    report_progress 10 "Resolving Gokapi release (linux-${GOKAPI_GOARCH})..."
+    gokapi_resolve_and_gate_version
+    report_progress 25 "Installing dependencies for Gokapi..."
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates python3
+else
+    report_progress 10 "Installing dependencies for Gokapi..."
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates python3
+    report_progress 25 "Resolving Gokapi release (linux-${GOKAPI_GOARCH})..."
+    gokapi_resolve_and_gate_version
+fi
+
+GOKAPI_TAG="${GOKAPI_SELECTED_TAG:-v${GOKAPI_VERSION}}"
+
+# Fetch GitHub release metadata into an UNEXPORTED shell variable (never export RELEASE_JSON;
+# large release payloads >128 KiB would trigger E2BIG on subsequent exec calls).
+if [[ -z "${RELEASE_JSON:-}" ]]; then
+    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+        "https://api.github.com/repos/Forceu/Gokapi/releases/tags/${GOKAPI_TAG}" 2>/dev/null || true)"
+fi
+
+# Resolve the exact server ZIP asset (v2.2.4+: gokapi-<ver>_linux-<goarch>.zip;
+# <v2.2.4: gokapi-linux_<goarch>.zip; never gokapi-cli-*). When fallback release selection already
+# chose a digested asset, reuse it verbatim; otherwise apply the same preference order preferring
+# assets with a valid sha256: digest. The program arrives on stdin (heredoc), so RELEASE_JSON is
+# fed on fd 3 — a here-string on stdin would replace the program and be executed as Python.
+GOKAPI_ASSET="${GOKAPI_SELECTED_ASSET:-}"
+GOKAPI_URL="${GOKAPI_SELECTED_URL:-}"
+if [[ ( -z "$GOKAPI_ASSET" || -z "$GOKAPI_URL" ) && -n "$RELEASE_JSON" ]]; then
+    if ! _resolved_asset="$(python3 -I - "$GOKAPI_VERSION" "$GOKAPI_GOARCH" "$GOKAPI_TAG" 3<<<"$RELEASE_JSON" <<'PYEOF'
+import json, os, re, sys
+
+version, goarch, tag = sys.argv[1:4]
+with os.fdopen(3, encoding="utf-8") as release_stream:
+    raw = release_stream.read()
+try:
+    release = json.loads(raw) if raw.strip() else {}
+except ValueError:
+    release = {}
+if not isinstance(release, dict):
+    release = {}
+assets = release.get("assets")
+if not isinstance(assets, list) or not assets:
+    sys.exit(0)
+
+preferred = [
+    f"gokapi-{version}_linux-{goarch}.zip",
+    f"gokapi-linux_{goarch}.zip",
+]
+sha256_digest_re = re.compile(r"sha256:[0-9a-fA-F]{64}")
+expected_prefix = "https://github.com/Forceu/Gokapi/releases/download/"
+
+by_name = {}
+for asset in assets:
+    if not isinstance(asset, dict):
+        continue
+    name = asset.get("name")
+    url = asset.get("browser_download_url")
+    if isinstance(name, str) and isinstance(url, str) and name not in by_name:
+        by_name[name] = asset
+
+matched = []
+for cand in preferred:
+    asset = by_name.get(cand)
+    if asset is None:
+        continue
+    url = asset["browser_download_url"]
+    if not url.startswith(expected_prefix) or any(c in url for c in "\r\n\t "):
+        raise SystemExit(f"Unsafe download URL for {cand}")
+    digest = asset.get("digest")
+    has_digest = isinstance(digest, str) and bool(sha256_digest_re.fullmatch(digest))
+    matched.append((cand, url, has_digest))
+
+if not matched:
+    raise SystemExit(
+        f"Release {tag} does not contain expected Gokapi asset ({' or '.join(preferred)})"
+    )
+
+chosen_cand, chosen_url, _ = next((m for m in matched if m[2]), matched[0])
+print(chosen_cand)
+print(chosen_url)
+PYEOF
+    )"; then
+        print_error "Failed to resolve Gokapi release asset for ${GOKAPI_TAG} (linux-${GOKAPI_GOARCH})."
+        exit 1
+    fi
+    if [[ -n "$_resolved_asset" ]]; then
+        mapfile -t _asset_lines <<< "$_resolved_asset"
+        GOKAPI_ASSET="${_asset_lines[0]:-}"
+        GOKAPI_URL="${_asset_lines[1]:-}"
+    fi
+fi
+
+if [[ -z "$GOKAPI_ASSET" || -z "$GOKAPI_URL" ]]; then
+    if gokapi_compare_versions "${GOKAPI_VERSION//-/\~}" lt "2.2.4"; then
+        GOKAPI_ASSET="gokapi-linux_${GOKAPI_GOARCH}.zip"
+    else
+        GOKAPI_ASSET="gokapi-${GOKAPI_VERSION}_linux-${GOKAPI_GOARCH}.zip"
+    fi
+    GOKAPI_URL="https://github.com/Forceu/Gokapi/releases/download/${GOKAPI_TAG}/${GOKAPI_ASSET}"
+fi
+
+report_progress 40 "Downloading and verifying Gokapi ${GOKAPI_VERSION}..."
+gokapi_ensure_scratch_dir
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    TMP_STAGE="$(mktemp -d "${GOKAPI_SCRATCH_DIR}/gokapi-stage-XXXXXX")"
+else
+    # Reuse the private scratch directory itself as TMP_STAGE after cleaning TMP_ZIP/TMP_EXTRACT
+    # so stage_app_archive atomically moves it into $AF_ARCHIVE_BACKUP/release/prepared (preventing
+    # /var/tmp/gokapi-work-* leaks if stage_app_archive fails after replacing the EXIT trap).
+    TMP_STAGE="$GOKAPI_PRIVATE_SCRATCH"
+fi
+TMP_ZIP="$(mktemp "${GOKAPI_SCRATCH_DIR}/gokapi-XXXXXX.zip")"
+TMP_EXTRACT="$(mktemp -d "${GOKAPI_SCRATCH_DIR}/gokapi-extract-XXXXXX")"
+
+af_logged download_file "$GOKAPI_URL" "$TMP_ZIP"
+af_extract_zip_archive "$TMP_ZIP" "$TMP_EXTRACT"
+
+GOKAPI_EXTRACTED_BIN=""
+for _candidate in \
+    "${TMP_EXTRACT}/gokapi" \
+    "${TMP_EXTRACT}/gokapi-linux_${GOKAPI_GOARCH}" \
+    "${TMP_EXTRACT}/gokapi-${GOKAPI_VERSION}_linux-${GOKAPI_GOARCH}/gokapi"; do
+    if [[ -f "$_candidate" && -s "$_candidate" && ! -L "$_candidate" ]]; then
+        GOKAPI_EXTRACTED_BIN="$_candidate"
+        break
+    fi
+done
+if [[ -z "$GOKAPI_EXTRACTED_BIN" ]]; then
+    print_error "Expected gokapi binary not found in ${GOKAPI_ASSET}"
+    exit 1
+fi
+
+install -m 0755 "$GOKAPI_EXTRACTED_BIN" "${TMP_STAGE}/gokapi"
+rm -rf -- "$TMP_ZIP" "$TMP_EXTRACT"
+TMP_ZIP=""
+TMP_EXTRACT=""
+
+report_progress 55 "Staging Gokapi ${GOKAPI_VERSION} and snapshotting state..."
+if ! id -u gokapi >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /var/lib/gokapi --shell /usr/sbin/nologin gokapi
+fi
+
+# Re-check symlink safety before staging; never chmod/chown state/config/data dirs pre-stop
+# (GNU install -d -m follows symlinks and chmods their target).
+gokapi_assert_no_symlinks "${GOKAPI_SQLITE_DB:-}"
+for _root_dir in /install /opt; do
+    if [[ -L "$_root_dir" ]]; then
+        print_error "Refusing symlinked system directory: ${_root_dir}"
+        exit 1
+    fi
+    if [[ ! -e "$_root_dir" ]]; then
+        mkdir -m 0755 "$_root_dir"
+    elif [[ ! -d "$_root_dir" ]]; then
+        print_error "Expected directory at system path: ${_root_dir}"
+        exit 1
+    fi
+done
+
+# Stage new binary under /opt/gokapi, stop af-gokapi, and snapshot config.json + SQLite DB
+# (excluding potentially large uploaded files under /var/lib/gokapi/data).
+stage_app_archive "$TMP_STAGE" "/opt/gokapi" "gokapi" "$GOKAPI_CONFIG_FILE" "$SERVICE_NAME" "." "$GOKAPI_SQLITE_DB" ""
+TMP_STAGE=""
+if [[ -n "${GOKAPI_PRIVATE_SCRATCH:-}" ]]; then
+    rm -rf -- "$GOKAPI_PRIVATE_SCRATCH"
+    GOKAPI_PRIVATE_SCRATCH=""
+fi
+
+# af-gokapi is now stopped by stage_app_archive; re-verify no symlinks or hard links exist
+# under /var/lib/gokapi and /etc/gokapi to close TOCTOU from while the gokapi process was running.
+gokapi_assert_no_symlinks "${GOKAPI_SQLITE_DB:-}"
+validate_config_paths "$GOKAPI_CONFIG_FILE" "$GOKAPI_ENV_FILE" "$GOKAPI_SERVER_URL_MARKER"
+if [[ "$GOKAPI_EXTERNAL_DB" != true && -n "$GOKAPI_SQLITE_DB" ]]; then
+    validate_config_paths \
+        "$GOKAPI_SQLITE_DB" \
+        "${GOKAPI_SQLITE_DB}-wal" \
+        "${GOKAPI_SQLITE_DB}-shm" \
+        "${GOKAPI_SQLITE_DB}-journal"
+fi
+
+# Snapshot SQLite WAL/SHM/journal sidecars (stage_app_archive only auto-adds -wal/-shm for *.db,
+# whereas Gokapi uses *.sqlite), /etc/gokapi/gokapi.env, and managed ServerUrl marker.
+if [[ "$GOKAPI_EXTERNAL_DB" != true && -n "$GOKAPI_SQLITE_DB" ]]; then
+    if [[ -f "${GOKAPI_SQLITE_DB}-wal" && ! -L "${GOKAPI_SQLITE_DB}-wal" ]]; then
+        cp -a -- "${GOKAPI_SQLITE_DB}-wal" "$AF_ARCHIVE_BACKUP/sqlite-wal"
+    fi
+    if [[ -f "${GOKAPI_SQLITE_DB}-shm" && ! -L "${GOKAPI_SQLITE_DB}-shm" ]]; then
+        cp -a -- "${GOKAPI_SQLITE_DB}-shm" "$AF_ARCHIVE_BACKUP/sqlite-shm"
+    fi
+    if [[ -f "${GOKAPI_SQLITE_DB}-journal" && ! -L "${GOKAPI_SQLITE_DB}-journal" ]]; then
+        cp -a -- "${GOKAPI_SQLITE_DB}-journal" "$AF_ARCHIVE_BACKUP/sqlite-journal"
+    fi
+fi
+if [[ -f "$GOKAPI_ENV_FILE" && ! -L "$GOKAPI_ENV_FILE" ]]; then
+    cp -a -- "$GOKAPI_ENV_FILE" "$AF_ARCHIVE_BACKUP/gokapi.env"
+fi
+if [[ -f "$GOKAPI_SERVER_URL_MARKER" && ! -L "$GOKAPI_SERVER_URL_MARKER" ]]; then
+    cp -a -- "$GOKAPI_SERVER_URL_MARKER" "$AF_ARCHIVE_BACKUP/server-url-marker"
+fi
+
+gokapi_rollback_extras() {
+    local ok=true
+    if [[ "${GOKAPI_EXTERNAL_DB:-false}" != true && -n "${GOKAPI_SQLITE_DB:-}" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/sqlite-wal" "${GOKAPI_SQLITE_DB}-wal" || ok=false
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/sqlite-shm" "${GOKAPI_SQLITE_DB}-shm" || ok=false
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/sqlite-journal" "${GOKAPI_SQLITE_DB}-journal" || ok=false
+    fi
+    safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/gokapi.env" "$GOKAPI_ENV_FILE" || ok=false
+    safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/server-url-marker" "$GOKAPI_SERVER_URL_MARKER" || ok=false
+    [[ "$ok" == true ]]
+}
+AF_ARCHIVE_ROLLBACK_HOOK="gokapi_rollback_extras"
+
+# Create missing state/config/data/etc directories and enforce modes/ownership post-stop
+# via O_DIRECTORY|O_NOFOLLOW + fchmod/fchown (never following symlinks).
+gokapi_ensure_dirs_nofollow 0750 gokapi gokapi "$GOKAPI_STATE_DIR" "$GOKAPI_CONFIG_DIR" "$GOKAPI_DATA_DIR"
+gokapi_ensure_dirs_nofollow 0750 root gokapi /etc/gokapi
+
+chmod 0755 /opt/gokapi /opt/gokapi/gokapi
+chown -h root:root /opt/gokapi /opt/gokapi/gokapi
+
+queue_app_version /opt/gokapi/.af-version "${GOKAPI_VERSION}"
+
+report_progress 68 "Configuring Gokapi environment, config.json, and admin account..."
+BASE_DOMAIN=""
+if declare -F get_base_domain >/dev/null 2>&1; then
+    BASE_DOMAIN="$(get_base_domain 2>/dev/null || true)"
+fi
+if [[ -n "$BASE_DOMAIN" && ( "$BASE_DOMAIN" == *$'\n'* || "$BASE_DOMAIN" == *$'\r'* || ! "$BASE_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ) ]]; then
+    BASE_DOMAIN=""
+fi
+
+if [[ -n "$BASE_DOMAIN" ]]; then
+    GOKAPI_SERVER_URL="https://gokapi.${BASE_DOMAIN}/"
+else
+    GOKAPI_SERVER_URL="http://${PROBE_ADDR}/"
+fi
+# Relative RedirectUrl ("./login") works for public domains, *.aether.local, and loopback
+# (verified in upstream v2.2.4 internal/webserver/web/templates/html_index.tmpl).
+GOKAPI_REDIRECT_URL="./login"
+
+# Reconcile /etc/gokapi/gokapi.env while preserving operator overrides (e.g. GOKAPI_AWS_*, GOKAPI_USE_CLOUDFLARE).
+# Always enforce canonical GOKAPI_CONFIG_DIR / GOKAPI_DATA_DIR / GOKAPI_PORT and strip GOKAPI_CONFIG_FILE
+# so Gokapi can never be redirected away from the pre-seeded config.json into the unauthenticated setup wizard.
+if [[ ! -s "$GOKAPI_ENV_FILE" ]]; then
+    write_config_file "$GOKAPI_ENV_FILE" 0600 <<EOF
+# AetherFlow managed Gokapi environment configuration
+# Runtime bind address and port are authoritative in /var/lib/gokapi/config/config.json ("Port").
+# GOKAPI_PORT is kept in sync for --reconfigure / CLI tooling.
+GOKAPI_CONFIG_DIR=${GOKAPI_CONFIG_DIR}
+GOKAPI_DATA_DIR=${GOKAPI_DATA_DIR}
+GOKAPI_PORT=${APP_PORT}
+GOKAPI_TRUSTED_PROXIES=127.0.0.1,::1
+GOKAPI_DISABLE_DOCKER_TRUSTED_PROXY=true
+GOKAPI_LOG_STDOUT=true
+EOF
+else
+    safe_config_python "$GOKAPI_ENV_FILE" "$GOKAPI_CONFIG_DIR" "$GOKAPI_DATA_DIR" "$APP_PORT" <<'PYEOF'
+import re, sys
+
+env_path, cfg_dir, data_dir, app_port = sys.argv[1:5]
+enforced = {
+    "GOKAPI_CONFIG_DIR": cfg_dir,
+    "GOKAPI_DATA_DIR": data_dir,
+    "GOKAPI_PORT": app_port,
+}
+
+def unquote_env_val(raw_val):
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1].strip()
+    return val
+
+with ManagedConfig(env_path, create_parents=False) as cfg:
+    text = cfg.read_text(max_bytes=512 * 1024)
+    lines = text.splitlines(keepends=True)
+    pattern = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+    # systemd EnvironmentFile is last-wins: locate the LAST GOKAPI_TRUSTED_PROXIES line.
+    last_trusted_idx = None
+    for idx, line in enumerate(lines):
+        m = pattern.match(line.rstrip("\r\n"))
+        if m and m.group(1) == "GOKAPI_TRUSTED_PROXIES":
+            last_trusted_idx = idx
+    new_lines = []
+    seen = set()
+    for idx, line in enumerate(lines):
+        m = pattern.match(line.rstrip("\r\n"))
+        if m:
+            key = m.group(1)
+            val = m.group(2).strip()
+            if key == "GOKAPI_CONFIG_FILE":
+                continue
+            if key in enforced:
+                if key not in seen:
+                    new_lines.append(f"{key}={enforced[key]}\n")
+                    seen.add(key)
+                continue
+            if key == "GOKAPI_TRUSTED_PROXIES":
+                if idx != last_trusted_idx:
+                    continue
+                if unquote_env_val(val) in ("", "127.0.0.1"):
+                    new_lines.append("GOKAPI_TRUSTED_PROXIES=127.0.0.1,::1\n")
+                else:
+                    new_lines.append(line)
+                seen.add(key)
+                continue
+            seen.add(key)
+        new_lines.append(line)
+    if new_lines and not new_lines[-1].endswith("\n"):
+        new_lines[-1] += "\n"
+    for key, val in (
+        ("GOKAPI_CONFIG_DIR", cfg_dir),
+        ("GOKAPI_DATA_DIR", data_dir),
+        ("GOKAPI_PORT", app_port),
+        ("GOKAPI_TRUSTED_PROXIES", "127.0.0.1,::1"),
+    ):
+        if key not in seen:
+            new_lines.append(f"{key}={val}\n")
+    updated = "".join(new_lines)
+    if updated != text:
+        cfg.write_text(updated, 0o600)
+PYEOF
+fi
+if [[ ! -f "$GOKAPI_ENV_FILE" || -L "$GOKAPI_ENV_FILE" ]]; then
+    print_error "Unsafe Gokapi environment file after write: ${GOKAPI_ENV_FILE}"
+    exit 1
+fi
+chown -h root:root "$GOKAPI_ENV_FILE"
+chmod 0600 "$GOKAPI_ENV_FILE"
+
+# Non-interactive pre-seeding of config.json + SQLite v14 database bypasses the first-run web wizard
+# completely (zero unauthenticated setup exposure, zero secrets in argv).
+GOKAPI_HAS_BASE_DOMAIN=false
+if [[ -n "$BASE_DOMAIN" ]]; then
+    GOKAPI_HAS_BASE_DOMAIN=true
+fi
+GOKAPI_EFFECTIVE_ADMIN_USER="$(GOKAPI_SEED_PASSWORD="$GOKAPI_ADMIN_PASS" safe_config_python \
+    "$GOKAPI_CONFIG_FILE" \
+    "$GOKAPI_SQLITE_DB" \
+    "$GOKAPI_STATE_DIR" \
+    "$GOKAPI_DATA_DIR" \
+    "$LISTEN_ADDR" \
+    "$GOKAPI_SERVER_URL" \
+    "$GOKAPI_REDIRECT_URL" \
+    "$GOKAPI_ADMIN_USER_LC" \
+    "$GOKAPI_EXPLICIT_USER_LC" \
+    "$GOKAPI_EXTERNAL_DB" \
+    "$GOKAPI_DO_ROTATE" \
+    "$GOKAPI_SERVER_URL_MARKER" \
+    "$GOKAPI_HAS_BASE_DOMAIN" \
+    "$GOKAPI_DEFAULT_SQLITE_DB" \
+    "$GOKAPI_CONFIG_EXISTED" \
+    "$GOKAPI_AUTH_METHOD" \
+    "$GOKAPI_FRESH_SEED" \
+    "$GOKAPI_ZERO_USER_SEED" <<'PYEOF'
+import hashlib, json, os, posixpath, re, secrets, sqlite3, stat, string, sys
+
+(
+    cfg_path,
+    sqlite_db_path,
+    state_dir,
+    data_dir,
+    listen_addr,
+    server_url,
+    redirect_url,
+    admin_user,
+    explicit_rename_user,
+    external_db_str,
+    do_rotate_str,
+    marker_path,
+    has_base_domain_str,
+    default_sqlite_db,
+    config_existed_str,
+    pre_auth_method_str,
+    fresh_seed_str,
+    zero_user_seed_str,
+) = sys.argv[1:19]
+seed_password = os.environ.pop("GOKAPI_SEED_PASSWORD", "")
+external_db = external_db_str == "true"
+do_rotate = do_rotate_str == "true"
+has_base_domain = has_base_domain_str == "true"
+config_existed = config_existed_str == "true"
+fresh_seed_allowed = fresh_seed_str == "true"
+zero_user_seed_allowed = zero_user_seed_str == "true"
+try:
+    pre_auth_method = int(pre_auth_method_str)
+except ValueError:
+    pre_auth_method = 0
+norm_state_dir = posixpath.normpath(state_dir)
+norm_data_dir = posixpath.normpath(data_dir)
+norm_default_sqlite_db = posixpath.normpath(default_sqlite_db)
+
+ALPHABET = string.ascii_letters + string.digits
+
+LOOPBACK_SERVER_URL_RE = re.compile(
+    r"https?://(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0|\[::\]|::|\[::0\]|::0)(?::[0-9]{1,5})?/?",
+    re.IGNORECASE,
+)
+LOOPBACK_REDIRECT_URL_RE = re.compile(
+    r"(?:\.?/login|https?://(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0|\[::\]|::|\[::0\]|::0)(?::[0-9]{1,5})?/login)",
+    re.IGNORECASE,
+)
+MANAGED_HTTP_HOST_PORT_URL_RE = re.compile(
+    r"http://(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+):[0-9]{1,5}/?",
+    re.IGNORECASE,
+)
+ADMIN_USER_DISPLAY_RE = re.compile(r"[a-z0-9._@+-]{3,64}")
+
+def resolve_confined_path(val, label):
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Empty {label} in config.json")
+    val = val.strip()
+    if any(c in val for c in "\r\n\0") or "\\" in val or "//" in val:
+        raise ValueError(f"Unsafe {label} path in config.json")
+    raw_parts = [p for p in val.split("/") if p]
+    if ".." in raw_parts:
+        raise ValueError(f"Path traversal in {label} in config.json")
+    if posixpath.isabs(val):
+        resolved = posixpath.normpath(val)
+    else:
+        resolved = posixpath.normpath(posixpath.join(norm_state_dir, val))
+    if ".." in resolved.split("/") or "//" in resolved:
+        raise ValueError(f"Unsafe resolved {label} path in config.json")
+    return resolved
+
+def validate_doc_confinement(doc):
+    cfg_data_dir = doc.get("DataDir", "")
+    if isinstance(cfg_data_dir, str) and cfg_data_dir.strip():
+        eff_data_dir = resolve_confined_path(cfg_data_dir, "DataDir")
+        if eff_data_dir != norm_data_dir:
+            raise ValueError(
+                f"Refusing DataDir outside {norm_data_dir}: {eff_data_dir}"
+            )
+    elif cfg_data_dir not in ("", None):
+        raise ValueError("Invalid DataDir type in config.json")
+
+    db_url = doc.get("DatabaseUrl")
+    if db_url is None:
+        raise ValueError("Empty or missing DatabaseUrl in config.json (expected lowercase sqlite:// or redis://)")
+    if not isinstance(db_url, str):
+        raise ValueError("Invalid DatabaseUrl type in config.json")
+    stripped = db_url.strip()
+    if not stripped:
+        raise ValueError("Empty DatabaseUrl in config.json (expected lowercase sqlite:// or redis://)")
+    eff_external = False
+    eff_sqlite = ""
+    if stripped.startswith("sqlite://"):
+        raw_sqlite = stripped[len("sqlite://"):]
+        if "?" in raw_sqlite or "#" in raw_sqlite:
+            raise ValueError("Unsafe SQLite DatabaseUrl in config.json")
+        eff_sqlite = resolve_confined_path(raw_sqlite, "DatabaseUrl")
+        if not eff_sqlite.startswith(norm_data_dir + "/") or eff_sqlite == norm_data_dir:
+            raise ValueError(
+                f"Refusing SQLite DatabaseUrl outside {norm_data_dir}: {eff_sqlite}"
+            )
+    elif stripped.startswith("redis://"):
+        eff_external = True
+        eff_sqlite = ""
+    else:
+        raise ValueError("Unsupported DatabaseUrl scheme in config.json (expected lowercase sqlite:// or redis://)")
+
+    if eff_external != external_db:
+        raise ValueError("Gokapi config.json DatabaseUrl mode changed during staging; aborting")
+    if not eff_external and posixpath.normpath(sqlite_db_path) != eff_sqlite:
+        raise ValueError("Gokapi config.json DatabaseUrl path changed during staging; aborting")
+
+def read_managed_server_url(path):
+    try:
+        with ManagedConfig(path, create_parents=False) as mcfg:
+            return mcfg.read_text(max_bytes=4096).strip()
+    except FileNotFoundError:
+        return ""
+
+def write_managed_server_url(path, url):
+    safe_write_text(path, url.strip() + "\n", 0o600)
+
+def rand_salt(length=30):
+    return "".join(secrets.choice(ALPHABET) for _ in range(length))
+
+def hash_gokapi_password(password, salt):
+    return hashlib.sha1((password + salt).encode("utf-8")).hexdigest()
+
+def open_dir_nofollow(path, create_from=None):
+    norm = posixpath.normpath(path)
+    parts = [p for p in norm.split("/") if p]
+    create_parts = [p for p in posixpath.normpath(create_from).split("/") if p] if create_from else None
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if create_parts is not None and idx >= len(create_parts):
+                    os.mkdir(part, 0o750, dir_fd=fd)
+                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    os.fchmod(nxt, 0o750)
+                else:
+                    raise
+            os.close(fd)
+            fd = nxt
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+def verify_and_open_sqlite_nofollow(db_path, allowed_data_dir):
+    if "//" in db_path:
+        raise ValueError(f"Unsafe SQLite path: {db_path}")
+    norm_db = posixpath.normpath(db_path)
+    norm_data = posixpath.normpath(allowed_data_dir)
+    if "//" in norm_db or not norm_db.startswith(norm_data + "/") or norm_db == norm_data:
+        raise ValueError(f"Refusing SQLite path outside {norm_data}: {norm_db}")
+    parent_dir = posixpath.dirname(norm_db)
+    base_name = posixpath.basename(norm_db)
+    # Walk from / to allowed_data_dir without following symlinks, then create/open subdirs inside data_dir
+    data_fd = open_dir_nofollow(norm_data)
+    os.close(data_fd)
+    parent_fd = open_dir_nofollow(parent_dir, create_from=norm_data)
+    try:
+        for sidecar in (base_name + "-wal", base_name + "-shm", base_name + "-journal"):
+            try:
+                st_sc = os.lstat(sidecar, dir_fd=parent_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st_sc.st_mode) or not stat.S_ISREG(st_sc.st_mode) or st_sc.st_nlink != 1:
+                raise ValueError(f"Refusing unsafe SQLite sidecar: {posixpath.join(parent_dir, sidecar)}")
+        db_fd = os.open(base_name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        try:
+            st = os.fstat(db_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValueError(f"Refusing unsafe SQLite database path: {norm_db}")
+            os.fchmod(db_fd, 0o600)
+            size = st.st_size
+        finally:
+            os.close(db_fd)
+        return size
+    finally:
+        os.close(parent_fd)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS "ApiKeys" (
+    "Id" TEXT NOT NULL UNIQUE,
+    "FriendlyName" TEXT NOT NULL,
+    "LastUsed" INTEGER NOT NULL,
+    "Permissions" INTEGER NOT NULL DEFAULT 0,
+    "Expiry" INTEGER,
+    "IsSystemKey" INTEGER,
+    "UserId" INTEGER NOT NULL,
+    "PublicId" TEXT NOT NULL UNIQUE,
+    "UploadRequestId" TEXT NOT NULL,
+    PRIMARY KEY("Id")
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS "E2EConfig" (
+    "id" INTEGER NOT NULL UNIQUE,
+    "Config" BLOB NOT NULL,
+    "UserId" INTEGER NOT NULL UNIQUE,
+    PRIMARY KEY("id" AUTOINCREMENT)
+);
+CREATE TABLE IF NOT EXISTS "FileMetaData" (
+    "Id" TEXT NOT NULL UNIQUE,
+    "Name" TEXT NOT NULL,
+    "Size" TEXT NOT NULL,
+    "SHA1" TEXT NOT NULL,
+    "ExpireAt" INTEGER NOT NULL,
+    "SizeBytes" INTEGER NOT NULL,
+    "DownloadsRemaining" INTEGER NOT NULL,
+    "DownloadCount" INTEGER NOT NULL,
+    "PasswordHash" TEXT NOT NULL,
+    "HotlinkId" TEXT NOT NULL,
+    "ContentType" TEXT NOT NULL,
+    "AwsBucket" TEXT NOT NULL,
+    "Encryption" BLOB NOT NULL,
+    "UnlimitedDownloads" INTEGER NOT NULL,
+    "UnlimitedTime" INTEGER NOT NULL,
+    "UserId" INTEGER NOT NULL,
+    "UploadDate" INTEGER NOT NULL,
+    "PendingDeletion" INTEGER NOT NULL,
+    "UploadRequestId" TEXT NOT NULL,
+    PRIMARY KEY("Id")
+);
+CREATE TABLE IF NOT EXISTS "Hotlinks" (
+    "Id" TEXT NOT NULL UNIQUE,
+    "FileId" TEXT NOT NULL UNIQUE,
+    PRIMARY KEY("Id")
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS "Sessions" (
+    "Id" TEXT NOT NULL UNIQUE,
+    "RenewAt" INTEGER NOT NULL,
+    "ValidUntil" INTEGER NOT NULL,
+    "UserId" INTEGER NOT NULL,
+    PRIMARY KEY("Id")
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS "Users" (
+    "Id" INTEGER NOT NULL UNIQUE,
+    "Name" TEXT NOT NULL UNIQUE,
+    "Password" TEXT,
+    "Permissions" INTEGER NOT NULL,
+    "Userlevel" INTEGER NOT NULL,
+    "LastOnline" INTEGER NOT NULL DEFAULT 0,
+    "ResetPassword" INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY("Id" AUTOINCREMENT)
+);
+CREATE TABLE IF NOT EXISTS "UploadRequests" (
+    "id" TEXT NOT NULL UNIQUE,
+    "name" TEXT,
+    "userid" INTEGER NOT NULL,
+    "expiry" INTEGER NOT NULL,
+    "maxFiles" INTEGER NOT NULL,
+    "maxSize" INTEGER NOT NULL,
+    "creation" INTEGER NOT NULL,
+    "apiKey" TEXT NOT NULL UNIQUE,
+    "note" TEXT NOT NULL,
+    PRIMARY KEY("id")
+);
+CREATE TABLE IF NOT EXISTS "Statistics" (
+    "id" INTEGER NOT NULL,
+    "type" INTEGER NOT NULL UNIQUE,
+    "value" INTEGER,
+    PRIMARY KEY("id" AUTOINCREMENT)
+);
+"""
+
+os.umask(0o077)
+fresh_config = False
+recorded_server_url = read_managed_server_url(marker_path)
+updated_marker_url = None
+with ManagedConfig(cfg_path, create_parents=True) as cfg:
+    existing_raw = cfg.read_text(max_bytes=1024 * 1024)
+    if not existing_raw.strip():
+        if config_existed:
+            raise ValueError(
+                "Refusing empty or whitespace-only config.json after service stop; "
+                "config.json existed pre-stop and will not be overwritten as a fresh setup"
+            )
+        if not fresh_seed_allowed:
+            raise ValueError(
+                "Refusing unexpected post-stop fresh config seeding: pre-stop fresh-seed gate was not passed"
+            )
+        if not external_db and sqlite_db_path and os.path.isfile(sqlite_db_path) and os.path.getsize(sqlite_db_path) > 0:
+            raise ValueError(
+                "Refusing empty or whitespace-only config.json alongside existing SQLite database; "
+                "regenerating salts would invalidate existing user passwords"
+            )
+        fresh_config = True
+        salt_admin = rand_salt(30)
+        salt_files = rand_salt(30)
+        doc = {
+            "Authentication": {
+                "Method": 0,
+                "SaltAdmin": salt_admin,
+                "SaltFiles": salt_files,
+                "Username": admin_user,
+                "HeaderKey": "",
+                "OauthProvider": "",
+                "OAuthClientId": "",
+                "OAuthClientSecret": "",
+                "OauthGroupScope": "",
+                "OAuthRecheckInterval": 12,
+                "OAuthGroups": [],
+                "OnlyRegisteredUsers": False,
+            },
+            "Port": listen_addr,
+            "ServerUrl": server_url,
+            "RedirectUrl": redirect_url,
+            "PublicName": "Gokapi",
+            "DataDir": data_dir,
+            "DatabaseUrl": "sqlite://" + sqlite_db_path,
+            "ConfigVersion": 22,
+            "MaxFileSizeMB": 102400,
+            "MaxMemory": 50,
+            "ChunkSize": 45,
+            "MaxParallelUploads": 3,
+            "Encryption": {
+                "Level": 0,
+                "Cipher": None,
+                "Salt": "",
+                "Checksum": "",
+                "ChecksumSalt": "",
+            },
+            "UseSsl": False,
+            "PicturesAlwaysLocal": False,
+            "SaveIp": False,
+            "IncludeFilename": False,
+        }
+        cfg.write_text(json.dumps(doc, indent=2) + "\n", 0o600)
+        updated_marker_url = server_url
+    else:
+        if not config_existed:
+            raise ValueError("Gokapi config.json appeared during staging; aborting")
+        doc = json.loads(existing_raw)
+        if not isinstance(doc, dict):
+            raise ValueError("Gokapi config.json must be a JSON object")
+        # Re-validate DataDir / DatabaseUrl confinement post-stop (closes TOCTOU if config.json
+        # was modified by the running gokapi process before stop).
+        validate_doc_confinement(doc)
+        raw_post_method = (
+            doc.get("Authentication", {}).get("Method", 0)
+            if isinstance(doc.get("Authentication"), dict)
+            else 0
+        )
+        post_auth_method = (
+            raw_post_method
+            if (isinstance(raw_post_method, int) and not isinstance(raw_post_method, bool))
+            else 0
+        )
+        if post_auth_method != pre_auth_method:
+            raise ValueError(
+                f"Gokapi config.json Authentication.Method changed during staging ({pre_auth_method} -> {post_auth_method}); aborting"
+            )
+        changed = False
+        if doc.get("Port") != listen_addr:
+            doc["Port"] = listen_addr
+            changed = True
+        cur_server_url_raw = doc.get("ServerUrl")
+        cur_server_url = cur_server_url_raw.strip() if isinstance(cur_server_url_raw, str) else ""
+        cur_is_loopback = bool(cur_server_url and LOOPBACK_SERVER_URL_RE.fullmatch(cur_server_url))
+        cur_matches_recorded = bool(
+            cur_server_url
+            and recorded_server_url
+            and cur_server_url.rstrip("/").lower() == recorded_server_url.rstrip("/").lower()
+        )
+        cur_is_managed_http = bool(cur_server_url and MANAGED_HTTP_HOST_PORT_URL_RE.fullmatch(cur_server_url))
+        should_update_server_url = False
+        if not cur_server_url or cur_is_loopback:
+            should_update_server_url = True
+        elif cur_matches_recorded and (has_base_domain or cur_is_managed_http):
+            # Update a recorded managed URL when BASE_DOMAIN is present OR when the recorded URL
+            # is a plain http://<host>:<port>/ bind URL (tracking bind/port changes without a base domain);
+            # protect a recorded https://gokapi.<domain>/ from downgrade when get_base_domain is empty.
+            should_update_server_url = True
+        if should_update_server_url:
+            if cur_server_url_raw != server_url:
+                doc["ServerUrl"] = server_url
+                changed = True
+            updated_marker_url = server_url
+        cur_redirect_url_raw = doc.get("RedirectUrl")
+        cur_redirect_url = cur_redirect_url_raw.strip() if isinstance(cur_redirect_url_raw, str) else ""
+        managed_login_url = (recorded_server_url.rstrip("/") + "/login").lower() if recorded_server_url else ""
+        if (
+            not cur_redirect_url
+            or LOOPBACK_REDIRECT_URL_RE.fullmatch(cur_redirect_url)
+            or (managed_login_url and cur_redirect_url.lower() == managed_login_url)
+        ):
+            if cur_redirect_url_raw != redirect_url:
+                doc["RedirectUrl"] = redirect_url
+                changed = True
+        auth = doc.get("Authentication")
+        if not isinstance(auth, dict):
+            auth = {}
+            doc["Authentication"] = auth
+            changed = True
+        salt_admin = auth.get("SaltAdmin") or ""
+        if not isinstance(salt_admin, str) or len(salt_admin) < 20:
+            salt_admin = rand_salt(30)
+            auth["SaltAdmin"] = salt_admin
+            changed = True
+        salt_files = auth.get("SaltFiles") or ""
+        if not isinstance(salt_files, str) or len(salt_files) < 20:
+            auth["SaltFiles"] = rand_salt(30)
+            changed = True
+        if do_rotate and not external_db and post_auth_method == 0 and explicit_rename_user:
+            if auth.get("Username") != explicit_rename_user:
+                auth["Username"] = explicit_rename_user
+                changed = True
+        if changed:
+            cfg.write_text(json.dumps(doc, indent=2) + "\n", 0o600)
+
+if updated_marker_url:
+    write_managed_server_url(marker_path, updated_marker_url)
+
+raw_auth_method = doc.get("Authentication", {}).get("Method", 0)
+auth_method = raw_auth_method if (isinstance(raw_auth_method, int) and not isinstance(raw_auth_method, bool)) else 0
+salt_admin = doc["Authentication"]["SaltAdmin"]
+auth_username = doc.get("Authentication", {}).get("Username", "")
+effective_admin_user = auth_username.strip() if isinstance(auth_username, str) else ""
+
+seeded_new_admin = False
+if not external_db and sqlite_db_path and auth_method == 0:
+    if os.path.islink(sqlite_db_path):
+        raise ValueError(f"Refusing symlinked SQLite database path: {sqlite_db_path}")
+    db_exists = os.path.isfile(sqlite_db_path) and os.path.getsize(sqlite_db_path) > 0
+    need_seed = (not db_exists) or fresh_config
+    if need_seed and not fresh_seed_allowed:
+        raise ValueError(
+            "Refusing unexpected post-stop Gokapi SQLite seeding: pre-stop fresh-seed gate was not passed"
+        )
+    if zero_user_seed_allowed and not db_exists:
+        raise ValueError(
+            "Zero-user Gokapi SQLite database disappeared during staging; aborting"
+        )
+    if need_seed or zero_user_seed_allowed or do_rotate:
+        if not seed_password or len(seed_password) < 8:
+            raise ValueError("Admin password (at least 8 characters) is required to seed Gokapi SQLite database")
+        verify_and_open_sqlite_nofollow(sqlite_db_path, data_dir)
+        pw_hash = hash_gokapi_password(seed_password, salt_admin)
+        conn = sqlite3.connect(sqlite_db_path)
+        try:
+            if not db_exists:
+                # Only a brand-new database gets its journal mode set here; an existing one is
+                # left untouched until the post-stop re-checks below have passed.
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.executescript(SCHEMA_SQL)
+                conn.execute("PRAGMA user_version = 14;")
+            elif zero_user_seed_allowed:
+                post_uv = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+                if post_uv != 14:
+                    raise ValueError(
+                        f"Gokapi SQLite schema version changed during staging (expected 14, got {post_uv}); aborting"
+                    )
+                has_users_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Users'"
+                ).fetchone() is not None
+                if not has_users_tbl:
+                    raise ValueError("Gokapi SQLite Users table missing after service stop; aborting")
+                cols = {r[1] for r in conn.execute('PRAGMA table_info("Users")').fetchall()}
+                required_cols = {"Name", "Password", "Permissions", "Userlevel", "LastOnline", "ResetPassword"}
+                if not required_cols.issubset(cols):
+                    raise ValueError("Gokapi SQLite Users table schema mismatch after service stop; aborting")
+                total = int(conn.execute("SELECT COUNT(*) FROM Users").fetchone()[0])
+                if total != 0:
+                    raise ValueError(
+                        "Gokapi SQLite Users table is no longer empty after service stop; refusing to touch populated database"
+                    )
+                if not admin_user:
+                    raise ValueError("Admin username is required to seed Gokapi SQLite database")
+                # Keep per-user rows (API keys, E2E configs, file requests and their uploads): Gokapi
+                # removes orphans itself at startup, and deleting UploadRequests would hide the files
+                # uploaded through them forever. Instead give the new SuperAdmin an Id above every Id
+                # any table (or the AUTOINCREMENT sequence) has ever referenced, so it can never
+                # inherit an old user's keys, sessions or requests.
+                existing_tables = {
+                    r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                user_info = conn.execute('PRAGMA table_info("Users")').fetchall()
+                pk_cols = [r[1] for r in user_info if r[5]]
+                if len(pk_cols) != 1:
+                    raise ValueError("Gokapi SQLite Users table has no single-column primary key; aborting")
+                pk_col = pk_cols[0]
+                max_id = 0
+                if "sqlite_sequence" in existing_tables:
+                    row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'Users'").fetchone()
+                    if row is not None and row[0] is not None:
+                        max_id = max(max_id, int(row[0]))
+                for table in sorted(existing_tables):
+                    if table == "sqlite_sequence" or table.startswith("sqlite_"):
+                        continue
+                    quoted = '"' + table.replace('"', '""') + '"'
+                    for col in conn.execute(f"PRAGMA table_info({quoted})").fetchall():
+                        if col[1].lower() == "userid":
+                            qcol = '"' + col[1].replace('"', '""') + '"'
+                            row = conn.execute(
+                                f"SELECT MAX(CAST({qcol} AS INTEGER)) FROM {quoted}"
+                            ).fetchone()
+                            if row is not None and row[0] is not None:
+                                max_id = max(max_id, int(row[0]))
+                new_id = max_id + 1
+                qpk = '"' + pk_col.replace('"', '""') + '"'
+                conn.execute(
+                    f"INSERT INTO Users ({qpk}, Name, Password, Permissions, Userlevel, LastOnline, ResetPassword) "
+                    "VALUES (?, ?, ?, 511, 0, 0, 0)",
+                    (new_id, admin_user, pw_hash),
+                )
+                # Stale logins are worthless without their users; drop them.
+                if "Sessions" in existing_tables:
+                    conn.execute("DELETE FROM Sessions")
+                effective_admin_user = admin_user
+                seeded_new_admin = True
+            elif do_rotate:
+                post_uv = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+                if post_uv != 14:
+                    raise ValueError(
+                        f"Refusing Gokapi password rotation: SQLite schema version is {post_uv} (expected 14)"
+                    )
+            if not zero_user_seed_allowed:
+                lookup_name = explicit_rename_user or admin_user
+                row = None
+                if lookup_name:
+                    row = conn.execute(
+                        "SELECT Id, Name FROM Users WHERE Userlevel = 0 AND LOWER(Name) = ? ORDER BY Id ASC LIMIT 1",
+                        (lookup_name.lower(),),
+                    ).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        "SELECT Id, Name FROM Users WHERE Userlevel = 0 ORDER BY Id ASC LIMIT 1"
+                    ).fetchone()
+                if row is not None:
+                    if not do_rotate:
+                        raise ValueError(
+                            "Refusing unexpected post-stop Gokapi password rotation: pre-stop rotation gate was not passed"
+                        )
+                    if explicit_rename_user:
+                        conn.execute(
+                            "UPDATE Users SET Name = ?, Password = ?, Permissions = 511, ResetPassword = 0 WHERE Id = ?",
+                            (explicit_rename_user, pw_hash, row[0]),
+                        )
+                        effective_admin_user = explicit_rename_user
+                    else:
+                        conn.execute(
+                            "UPDATE Users SET Password = ?, Permissions = 511, ResetPassword = 0 WHERE Id = ?",
+                            (pw_hash, row[0]),
+                        )
+                        effective_admin_user = row[1]
+                    conn.execute("DELETE FROM Sessions")
+                else:
+                    if not fresh_seed_allowed:
+                        raise ValueError(
+                            "Refusing unexpected post-stop Gokapi SuperAdmin seeding: pre-stop fresh-seed gate was not passed"
+                        )
+                    if not admin_user:
+                        raise ValueError("Admin username is required to seed Gokapi SQLite database")
+                    total = conn.execute("SELECT COUNT(*) FROM Users").fetchone()[0]
+                    if total != 0:
+                        raise ValueError("Database contains users but no SuperAdmin user; aborting")
+                    conn.execute(
+                        "INSERT INTO Users (Name, Password, Permissions, Userlevel, LastOnline, ResetPassword) "
+                        "VALUES (?, ?, 511, 0, 0, 0)",
+                        (admin_user, pw_hash),
+                    )
+                    effective_admin_user = admin_user
+                    seeded_new_admin = True
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        finally:
+            conn.close()
+        os.chmod(sqlite_db_path, 0o600)
+
+if seeded_new_admin and doc.get("Authentication", {}).get("Username") != effective_admin_user:
+    with ManagedConfig(cfg_path, create_parents=False) as cfg:
+        doc["Authentication"]["Username"] = effective_admin_user
+        cfg.write_text(json.dumps(doc, indent=2) + "\n", 0o600)
+
+if effective_admin_user:
+    if ADMIN_USER_DISPLAY_RE.fullmatch(effective_admin_user):
+        print(effective_admin_user)
+    else:
+        print("<custom>")
+else:
+    print("")
+PYEOF
+)"
+
+unset GOKAPI_ADMIN_PASS GOKAPI_EXPLICIT_PASS
+GOKAPI_DISPLAY_ADMIN_USER=""
+if [[ -n "$GOKAPI_EFFECTIVE_ADMIN_USER" ]]; then
+    if [[ "$GOKAPI_EFFECTIVE_ADMIN_USER" != *$'\n'* && "$GOKAPI_EFFECTIVE_ADMIN_USER" != *$'\r'* && "$GOKAPI_EFFECTIVE_ADMIN_USER" =~ ^[a-z0-9._@+-]{3,64}$ ]]; then
+        GOKAPI_DISPLAY_ADMIN_USER="$GOKAPI_EFFECTIVE_ADMIN_USER"
+    else
+        GOKAPI_DISPLAY_ADMIN_USER="<custom>"
+    fi
+    log_info "Configured Gokapi admin user: ${GOKAPI_DISPLAY_ADMIN_USER}"
+fi
+
+gokapi_assert_no_symlinks "${GOKAPI_SQLITE_DB:-}"
+validate_config_paths "$GOKAPI_CONFIG_FILE" "$GOKAPI_ENV_FILE" "$GOKAPI_SERVER_URL_MARKER"
+if [[ "$GOKAPI_EXTERNAL_DB" != true && -n "$GOKAPI_SQLITE_DB" ]]; then
+    validate_config_paths \
+        "$GOKAPI_SQLITE_DB" \
+        "${GOKAPI_SQLITE_DB}-wal" \
+        "${GOKAPI_SQLITE_DB}-shm" \
+        "${GOKAPI_SQLITE_DB}-journal"
+fi
+gokapi_ensure_dirs_nofollow 0750 gokapi gokapi "$GOKAPI_STATE_DIR" "$GOKAPI_CONFIG_DIR" "$GOKAPI_DATA_DIR"
+gokapi_ensure_dirs_nofollow 0750 root gokapi /etc/gokapi
+chown -h gokapi:gokapi "$GOKAPI_CONFIG_FILE"
+chmod 0600 "$GOKAPI_CONFIG_FILE"
+if [[ -f "$GOKAPI_SERVER_URL_MARKER" && ! -L "$GOKAPI_SERVER_URL_MARKER" ]]; then
+    chown -h root:root "$GOKAPI_SERVER_URL_MARKER"
+    chmod 0600 "$GOKAPI_SERVER_URL_MARKER"
+fi
+if [[ "$GOKAPI_EXTERNAL_DB" != true && -n "$GOKAPI_SQLITE_DB" ]]; then
+    _sqlite_parent="$(dirname "$GOKAPI_SQLITE_DB")"
+    while [[ "$_sqlite_parent" != "$GOKAPI_DATA_DIR" && "$_sqlite_parent" == "${GOKAPI_DATA_DIR}/"* ]]; do
+        if [[ -d "$_sqlite_parent" && ! -L "$_sqlite_parent" ]]; then
+            gokapi_ensure_dirs_nofollow 0750 gokapi gokapi "$_sqlite_parent"
+        fi
+        _sqlite_parent="$(dirname "$_sqlite_parent")"
+    done
+    for _db_file in "$GOKAPI_SQLITE_DB" "${GOKAPI_SQLITE_DB}-wal" "${GOKAPI_SQLITE_DB}-shm" "${GOKAPI_SQLITE_DB}-journal"; do
+        if [[ -f "$_db_file" && ! -L "$_db_file" ]]; then
+            chown -h gokapi:gokapi "$_db_file"
+            chmod 0600 "$_db_file"
+        fi
+    done
+fi
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on ${LISTEN_ADDR}..."
+write_config_file /etc/systemd/system/af-gokapi.service 0644 <<EOF
+[Unit]
+Description=Gokapi Self-Hosted File Sharing (AetherFlow Managed)
+Documentation=https://gokapi.readthedocs.io/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gokapi
+Group=gokapi
+WorkingDirectory=/var/lib/gokapi
+EnvironmentFile=/etc/gokapi/gokapi.env
+ExecStartPre=/usr/bin/test -s /var/lib/gokapi/config/config.json
+ExecStart=/opt/gokapi/gokapi
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+LimitNOFILE=10000
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/gokapi
+ReadOnlyPaths=/opt/gokapi
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+report_progress 92 "Waiting for ${SERVICE_NAME} readiness at /login..."
+GOKAPI_READY_TARGET="/login"
+if [[ "$PROBE_HOST" != "127.0.0.1" ]]; then
+    GOKAPI_READY_TARGET="http://${PROBE_ADDR}/login"
+fi
+wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$GOKAPI_READY_TARGET"
+
+# Guard against setup-wizard / maintenance-mode takeover BEFORE finish_app_archive_update
+# prunes older backups: in setup mode, upstream serves "Server is in maintenance mode..." on
+# /login (HTTP 200) and exposes /setup/start (HTTP 200/401). In normal mode, /login serves HTML
+# and /setup/start returns HTTP 404.
+GOKAPI_LOGIN_BODY="$(curl --noproxy '*' -fsS --connect-timeout 2 --max-time 5 "http://${PROBE_ADDR}/login" 2>/dev/null || true)"
+# Pure-bash matching: `printf | grep -q` can fail with SIGPIPE under pipefail on large bodies.
+if [[ -z "$GOKAPI_LOGIN_BODY" || "${GOKAPI_LOGIN_BODY,,}" == *"maintenance mode"* || "${GOKAPI_LOGIN_BODY,,}" != *"<html"* ]]; then
+    print_error "Gokapi readiness check failed: /login returned maintenance/setup mode instead of active login."
+    exit 1
+fi
+GOKAPI_SETUP_STATUS="$(curl --noproxy '*' -sS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "http://${PROBE_ADDR}/setup/start" 2>/dev/null || true)"
+if [[ "$GOKAPI_SETUP_STATUS" != "404" ]]; then
+    print_error "Gokapi readiness check failed: /setup/start returned HTTP ${GOKAPI_SETUP_STATUS:-none} (expected 404; setup wizard must not be active)."
+    exit 1
+fi
+
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$GOKAPI_READY_TARGET"
+
+commit_app_versions
+chmod 0644 /opt/gokapi/.af-version
+write_lock "${PACKAGE_NAME}"
+if [[ -n "${GOKAPI_DISPLAY_ADMIN_USER:-}" ]]; then
+    report_progress 100 "Gokapi ${GOKAPI_VERSION} installed on ${LISTEN_ADDR} (admin user: ${GOKAPI_DISPLAY_ADMIN_USER})."
+else
+    report_progress 100 "Gokapi ${GOKAPI_VERSION} installed on ${LISTEN_ADDR}."
+fi
+log_info "${PACKAGE_NAME} installed successfully"

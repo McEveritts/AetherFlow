@@ -2104,5 +2104,649 @@
     "sandbox_service_units": [
       "af-silo.service"
     ]
+  },
+  "kiwix": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "kiwix/kiwix-tools",
+    "version_command": [
+      "cat",
+      "/opt/kiwix/.af-version"
+    ],
+    "sandbox_profile": "native",
+    "sandbox_rw_paths": [
+      "/var/lib/kiwix"
+    ],
+    "sandbox_service_units": [
+      "af-kiwix.service"
+    ]
+  },
+  "mediamtx": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "bluenviron/mediamtx",
+    "version_command": [
+      "cat",
+      "/opt/mediamtx/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/mediamtx"
+    ],
+    "sandbox_service_units": [
+      "af-mediamtx.service"
+    ]
+  },
+  "owncast": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "owncast/owncast",
+    "version_command": [
+      "cat",
+      "/opt/owncast/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/owncast",
+      "/tmp"
+    ],
+    "sandbox_service_units": [
+      "af-owncast.service"
+    ]
+  },
+  "goaccess": {
+    "update_source": "apt",
+    "require_download_sha256": true,
+    "update_package": "goaccess",
+    "version_command": [
+      "bash",
+      "-lc",
+      "dpkg-query -W -f='${Version}' goaccess 2>/dev/null"
+    ],
+    "sandbox_profile": "native",
+    "sandbox_rw_paths": [
+      "/var/lib/goaccess"
+    ],
+    "sandbox_service_units": [
+      "af-goaccess.service"
+    ]
+  },
+  "bookstack": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "BookStackApp/BookStack",
+    "version_command": [
+      "cat",
+      "/var/www/bookstack/version"
+    ],
+    "sandbox_profile": "privileged",
+    "sandbox_rw_paths": [
+      "/var/www/bookstack",
+      "/var/lib/bookstack"
+    ],
+    "sandbox_service_units": [
+      "apache2.service"
+    ]
+  },
+  "radicale": {
+    "update_source": "pypi",
+    "update_package": "Radicale",
+    "require_download_sha256": true,
+    "version_command": [
+      "/opt/radicale/.venv/bin/python",
+      "-I",
+      "-c",
+      "import importlib.metadata; print(importlib.metadata.version('radicale'))"
+    ],
+    "sandbox_profile": "python",
+    "sandbox_rw_paths": [
+      "/var/lib/radicale"
+    ],
+    "sandbox_service_units": [
+      "af-radicale.service"
+    ]
+  },
+  "nodered": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "node-red/node-red",
+    "version_command": [
+      "cat",
+      "/opt/nodered/.af-version"
+    ],
+    "sandbox_profile": "node",
+    "sandbox_rw_paths": [
+      "/var/lib/nodered"
+    ],
+    "sandbox_service_units": [
+      "af-nodered.service"
+    ]
+  },
+  "sshwifty": {
+    "update_source": "github",
+    "update_channel": "beta",
+    "require_download_sha256": true,
+    "update_repo": "nirui/sshwifty",
+    "version_command": [
+      "cat",
+      "/opt/sshwifty/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/sshwifty"
+    ],
+    "sandbox_service_units": [
+      "af-sshwifty.service"
+    ]
+  },
+  "komga": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "gotson/komga",
+    "version_command": [
+      "cat",
+      "/opt/komga/.af-version"
+    ],
+    "sandbox_profile": "java",
+    "sandbox_rw_paths": [
+      "/var/lib/komga",
+      "/tmp",
+      "-/mnt",
+      "-/media",
+      "-/srv",
+      "-/downloads",
+      "-/mnt/unionfs"
+    ],
+    "sandbox_service_units": [
+      "af-komga.service"
+    ]
+  },
+  "copyparty": {
+    "update_source": "pypi",
+    "update_package": "copyparty",
+    "require_download_sha256": true,
+    "version_command": [
+      "/opt/copyparty/venv/bin/python",
+      "-I",
+      "-c",
+      "import importlib.metadata; print(importlib.metadata.version('copyparty'))"
+    ],
+    "sandbox_profile": "python",
+    "sandbox_rw_paths": [
+      "/var/lib/copyparty",
+      "{{SERVICE_HOME}}",
+      "-/mnt",
+      "-/media",
+      "-/srv",
+      "-/downloads",
+      "-/mnt/unionfs",
+      "/tmp"
+    ],
+    "sandbox_service_units": [
+      "af-copyparty.service"
+    ]
+  },
+  "readeck": {
+    "update_source": "git_tags",
+    "require_download_sha256": true,
+    "update_repo": "readeck/readeck",
+    "update_repo_url": "https://codeberg.org/readeck/readeck.git",
+    "version_command": [
+      "/opt/readeck/readeck",
+      "version"
+    ],
+    "version_regex": "readeck version:\\s*v?([0-9][^\\s]*)",
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/readeck"
+    ],
+    "sandbox_service_units": [
+      "af-readeck.service"
+    ]
+  },
+  "dagu": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "dagucloud/dagu",
+    "version_command": [
+      "cat",
+      "/opt/dagu/.af-version"
+    ],
+    "sandbox_profile": "privileged",
+    "sandbox_rw_paths": [
+      "/var/lib/dagu"
+    ],
+    "sandbox_service_units": [
+      "af-dagu.service"
+    ]
+  },
+  "mumble": {
+    "update_source": "apt",
+    "require_download_sha256": true,
+    "update_package": "mumble-server",
+    "version_command": [
+      "dpkg-query",
+      "-W",
+      "-f=${Version}",
+      "mumble-server"
+    ],
+    "sandbox_profile": "native",
+    "sandbox_rw_paths": [
+      "/var/lib/mumble-server",
+      "/var/log/mumble-server",
+      "-/run/mumble-server",
+      "{{SERVICE_HOME}}"
+    ],
+    "sandbox_service_units": [
+      "mumble-server.service"
+    ]
+  },
+  "ntfy": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "binwiederhier/ntfy",
+    "version_command": [
+      "cat",
+      "/opt/ntfy/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/ntfy",
+      "{{SERVICE_HOME}}"
+    ],
+    "sandbox_service_units": [
+      "af-ntfy.service"
+    ]
+  },
+  "miniflux": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "miniflux/v2",
+    "version_command": [
+      "cat",
+      "/opt/miniflux/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/miniflux",
+      "{{SERVICE_HOME}}"
+    ],
+    "sandbox_service_units": [
+      "af-miniflux.service"
+    ]
+  },
+  "open-webui": {
+    "update_source": "pypi",
+    "require_download_sha256": true,
+    "update_package": "open-webui",
+    "version_command": [
+      "cat",
+      "/opt/open-webui/.af-version"
+    ],
+    "sandbox_profile": "python",
+    "sandbox_rw_paths": [
+      "/var/lib/open-webui",
+      "{{SERVICE_HOME}}"
+    ],
+    "sandbox_service_units": [
+      "af-open-webui.service"
+    ]
+  },
+  "photoprism": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "photoprism/photoprism",
+    "version_command": [
+      "cat",
+      "/opt/photoprism/.af-version"
+    ],
+    "sandbox_profile": "native",
+    "sandbox_rw_paths": [
+      "/var/lib/photoprism",
+      "/tmp",
+      "-/mnt",
+      "-/media",
+      "-/srv",
+      "-/downloads",
+      "-/mnt/unionfs"
+    ],
+    "sandbox_service_units": [
+      "af-photoprism.service"
+    ]
+  },
+  "metube": {
+    "update_source": "git_tags",
+    "require_download_sha256": true,
+    "update_repo": "alexta69/metube",
+    "update_repo_url": "https://github.com/alexta69/metube.git",
+    "version_command": [
+      "cat",
+      "/opt/metube/.af-version"
+    ],
+    "sandbox_profile": "python",
+    "sandbox_rw_paths": [
+      "/var/lib/metube",
+      "-/mnt",
+      "-/media",
+      "-/srv",
+      "-/downloads",
+      "-/mnt/unionfs"
+    ],
+    "sandbox_service_units": [
+      "af-metube.service"
+    ]
+  },
+  "opengist": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "thomiceli/opengist",
+    "version_command": [
+      "cat",
+      "/opt/opengist/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/opengist"
+    ],
+    "sandbox_service_units": [
+      "af-opengist.service"
+    ]
+  },
+  "olivetin": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "OliveTin/OliveTin",
+    "version_command": [
+      "cat",
+      "/opt/olivetin/.af-version"
+    ],
+    "sandbox_profile": "privileged",
+    "sandbox_rw_paths": [
+      "/var/lib/olivetin"
+    ],
+    "sandbox_service_units": [
+      "af-olivetin.service"
+    ]
+  },
+  "stirling-pdf": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "Stirling-Tools/Stirling-PDF",
+    "version_command": [
+      "cat",
+      "/opt/stirling-pdf/.af-version"
+    ],
+    "sandbox_profile": "java",
+    "sandbox_rw_paths": [
+      "/var/lib/stirling-pdf",
+      "/tmp"
+    ],
+    "sandbox_service_units": [
+      "af-stirling-pdf.service"
+    ]
+  },
+  "tuwunel": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "matrix-construct/tuwunel",
+    "version_command": [
+      "cat",
+      "/opt/tuwunel/.af-version"
+    ],
+    "sandbox_profile": "privileged",
+    "sandbox_rw_paths": [
+      "/var/lib/tuwunel"
+    ],
+    "sandbox_service_units": [
+      "af-tuwunel.service"
+    ]
+  },
+  "kapowarr": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "Casvt/Kapowarr",
+    "version_command": [
+      "cat",
+      "/opt/kapowarr/.af-version"
+    ],
+    "sandbox_profile": "python",
+    "sandbox_rw_paths": [
+      "/var/lib/kapowarr",
+      "{{SERVICE_HOME}}",
+      "-/mnt",
+      "-/media",
+      "-/srv",
+      "-/downloads",
+      "-/mnt/unionfs"
+    ],
+    "sandbox_service_units": [
+      "af-kapowarr.service"
+    ]
+  },
+  "gokapi": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "Forceu/Gokapi",
+    "version_command": [
+      "cat",
+      "/opt/gokapi/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/gokapi"
+    ],
+    "sandbox_service_units": [
+      "af-gokapi.service"
+    ]
+  },
+  "vikunja": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "go-vikunja/vikunja",
+    "version_command": [
+      "cat",
+      "/opt/vikunja/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/vikunja"
+    ],
+    "sandbox_service_units": [
+      "af-vikunja.service"
+    ]
+  },
+  "homebox": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "sysadminsmedia/homebox",
+    "version_command": [
+      "cat",
+      "/opt/homebox/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/homebox"
+    ],
+    "sandbox_service_units": [
+      "af-homebox.service"
+    ]
+  },
+  "ollama": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "ollama/ollama",
+    "version_command": [
+      "cat",
+      "/opt/ollama/.af-version"
+    ],
+    "sandbox_profile": "native",
+    "sandbox_rw_paths": [
+      "/var/lib/ollama",
+      "{{SERVICE_HOME}}"
+    ],
+    "sandbox_service_units": [
+      "af-ollama.service"
+    ]
+  },
+  "memos": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "usememos/memos",
+    "version_command": [
+      "cat",
+      "/opt/memos/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/memos",
+      "{{SERVICE_HOME}}"
+    ],
+    "sandbox_service_units": [
+      "af-memos.service"
+    ]
+  },
+  "code-server": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "coder/code-server",
+    "version_command": [
+      "cat",
+      "/opt/code-server/.af-version"
+    ],
+    "sandbox_profile": "node",
+    "sandbox_rw_paths": [
+      "/var/lib/code-server",
+      "{{SERVICE_HOME}}"
+    ],
+    "sandbox_service_units": [
+      "af-code-server.service"
+    ]
+  },
+  "collabora": {
+    "update_source": "apt",
+    "require_download_sha256": true,
+    "update_package": "coolwsd",
+    "version_command": [
+      "dpkg-query",
+      "-W",
+      "-f=${Version}",
+      "coolwsd"
+    ],
+    "sandbox_profile": "privileged",
+    "sandbox_rw_paths": [
+      "/opt/cool",
+      "/var/lib/collabora",
+      "/var/cache/coolwsd",
+      "/var/log/coolwsd",
+      "/etc/coolwsd"
+    ],
+    "sandbox_service_units": [
+      "coolwsd.service"
+    ]
+  },
+  "houndarr": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "av1155/houndarr",
+    "version_command": [
+      "cat",
+      "/opt/houndarr/.af-version"
+    ],
+    "sandbox_profile": "python",
+    "sandbox_rw_paths": [
+      "/var/lib/houndarr",
+      "/tmp"
+    ],
+    "sandbox_service_units": [
+      "af-houndarr.service"
+    ]
+  },
+  "glance": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "glanceapp/glance",
+    "version_command": [
+      "cat",
+      "/opt/glance/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/glance"
+    ],
+    "sandbox_service_units": [
+      "af-glance.service"
+    ]
+  },
+  "bitmagnet": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "bitmagnet-io/bitmagnet",
+    "version_command": [
+      "cat",
+      "/opt/bitmagnet/.af-version"
+    ],
+    "sandbox_profile": "go",
+    "sandbox_rw_paths": [
+      "/var/lib/bitmagnet",
+      "{{SERVICE_HOME}}"
+    ],
+    "sandbox_service_units": [
+      "af-bitmagnet.service"
+    ]
+  },
+  "pufferpanel": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "pufferpanel/pufferpanel",
+    "version_command": [
+      "dpkg-query",
+      "-W",
+      "-f=${Version}",
+      "pufferpanel"
+    ],
+    "sandbox_profile": "privileged",
+    "sandbox_rw_paths": [
+      "/var/lib/pufferpanel",
+      "/etc/pufferpanel",
+      "/var/log/pufferpanel",
+      "/var/www/pufferpanel",
+      "/tmp"
+    ],
+    "sandbox_service_units": [
+      "pufferpanel.service"
+    ]
+  },
+  "actualbudget": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "actualbudget/actual",
+    "version_command": [
+      "cat",
+      "/opt/actualbudget/.af-version"
+    ],
+    "sandbox_profile": "node",
+    "sandbox_rw_paths": [
+      "/var/lib/actualbudget",
+      "/tmp"
+    ],
+    "sandbox_service_units": [
+      "af-actualbudget.service"
+    ]
+  },
+  "changedetection": {
+    "update_source": "pypi",
+    "update_package": "changedetection.io",
+    "require_download_sha256": true,
+    "version_command": [
+      "cat",
+      "/opt/changedetection/.af-version"
+    ],
+    "sandbox_profile": "python",
+    "sandbox_rw_paths": [
+      "/var/lib/changedetection"
+    ],
+    "sandbox_service_units": [
+      "af-changedetection.service"
+    ]
   }
 }

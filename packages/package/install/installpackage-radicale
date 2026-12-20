@@ -1,0 +1,2298 @@
+#!/bin/bash
+#
+# [AetherFlow Install Script - Radicale]
+# Installs Kozea/Radicale CalDAV and CardDAV server into a root-owned isolated
+# Python virtualenv using hash-pinned PyPI wheel requirements (--require-hashes
+# --no-deps --only-binary=:all:) with bcrypt htpasswd authentication.
+#
+# Default Port: 8520 (127.0.0.1 loopback behind AetherFlow Apache subdomain gateway)
+# Service Unit: af-radicale.service
+#
+set -euo pipefail
+
+# Capture caller-supplied credentials and immediately scrub them from the
+# environment BEFORE sourcing common.sh or spawning any subprocess.
+EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+REQUESTED_ADMIN_USER="${AF_CONFIG_USER:-}"
+unset AF_PASS AF_CONFIG_PASS
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+# Load MASTER_USER (if not already set) and immediately scrub master secrets
+# before any subprocess (logfile prep, lock setup, validators, or build) runs.
+if declare -F load_master_credentials >/dev/null 2>&1; then
+    load_master_credentials
+fi
+unset MASTER_PASS MASTER_HA1
+
+PACKAGE_NAME="radicale"
+APP_LABEL="Radicale"
+SERVICE_NAME="af-radicale"
+SERVICE_UNIT="${SERVICE_NAME}.service"
+APP_USER="radicale"
+INSTALL_DIR="/opt/radicale"
+VENV_DIR="${INSTALL_DIR}/.venv"
+CONFIG_DIR="/etc/radicale"
+CONFIG_FILE="${CONFIG_DIR}/config"
+MANAGED_MARKER="${CONFIG_DIR}/.af-managed"
+USERS_FILE="${CONFIG_DIR}/users"
+CREDS_RECEIPT="${CONFIG_DIR}/credentials.txt"
+DATA_DIR="/var/lib/radicale"
+COLLECTIONS_DIR="${DATA_DIR}/collections"
+UNIT_PATH="/etc/systemd/system/${SERVICE_UNIT}"
+AF_RUN_DIR="/run/aetherflow"
+LOCK_DIR_PRIV="${AF_RUN_DIR}/pkg-locks"
+PKG_LOCK_FILE="${LOCK_DIR_PRIV}/radicale.lock"
+
+PORT_EXPLICIT=false
+if [[ -n "${AF_APP_PORT:-}" ]]; then
+    APP_PORT="${AF_APP_PORT}"
+    PORT_EXPLICIT=true
+elif [[ -n "${AETHERFLOW_APP_PORT:-}" ]]; then
+    APP_PORT="${AETHERFLOW_APP_PORT}"
+    PORT_EXPLICIT=true
+else
+    APP_PORT="8520"
+fi
+export AF_APP_PORT="$APP_PORT"
+ACTION="${AF_PACKAGE_ACTION:-install}"
+
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+case "$ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION: ${ACTION} (expected install, update, or reinstall)."
+        exit 1
+        ;;
+esac
+
+# Radicale's port_int() rejects ports > 65534; also reject leading zeros.
+if [[ ! "$APP_PORT" =~ ^[1-9][0-9]{3,4}$ ]] || (( APP_PORT < 1024 || APP_PORT > 65534 )); then
+    print_error "AF_APP_PORT must be an integer between 1024 and 65534 without leading zeros (Radicale rejects port 65535)."
+    exit 1
+fi
+
+CANONICAL_AF_BIND=""
+if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
+    if ! CANONICAL_AF_BIND="$(python3 -I - "${AF_BIND_ADDRESS}" <<'PYBIND'
+from __future__ import annotations
+import ipaddress, sys
+
+raw = sys.argv[1]
+if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+    sys.stderr.write("AF_BIND_ADDRESS must not contain whitespace or control characters.\n")
+    raise SystemExit(1)
+
+if raw.startswith("[") or raw.endswith("]"):
+    sys.stderr.write(
+        f"AF_BIND_ADDRESS must be 127.0.0.1 (the AetherFlow Apache gateway proxies to 127.0.0.1:<port> only): {raw!r}\n"
+    )
+    raise SystemExit(1)
+
+try:
+    addr = ipaddress.ip_address(raw)
+except ValueError:
+    sys.stderr.write(f"AF_BIND_ADDRESS must be 127.0.0.1 (not a hostname or malformed literal): {raw!r}\n")
+    raise SystemExit(1)
+
+if addr.version == 6 and addr.ipv4_mapped is not None:
+    sys.stderr.write(f"Refusing IPv4-mapped IPv6 bind address {raw!r}; AF_BIND_ADDRESS must be 127.0.0.1.\n")
+    raise SystemExit(1)
+
+if addr.version != 4 or str(addr) != "127.0.0.1":
+    sys.stderr.write(
+        f"Refusing bind address {raw!r}; AF_BIND_ADDRESS must be 127.0.0.1 because the AetherFlow Apache gateway proxies to 127.0.0.1:<port> only (add extra loopback listeners like [::1]:<port> in /etc/radicale/config if needed).\n"
+    )
+    raise SystemExit(1)
+
+print("127.0.0.1")
+PYBIND
+    )"; then
+        print_error "Invalid AF_BIND_ADDRESS for Radicale: ${AF_BIND_ADDRESS}"
+        exit 1
+    fi
+fi
+
+RADICALE_READY_ATTEMPTS="${AF_RADICALE_READY_ATTEMPTS:-30}"
+if [[ ! "$RADICALE_READY_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "AF_RADICALE_READY_ATTEMPTS must be a positive integer."
+    exit 1
+fi
+
+# Fail closed if the distro `radicale` apt package is installed or leaves residual
+# config-files state so we never share its system user, /etc/radicale/config, or
+# /var/lib/radicale/collections.
+if command -v dpkg-query >/dev/null 2>&1; then
+    DISTRO_RADICALE_STATUS="$(dpkg-query -W -f='${Status}\n' radicale 2>/dev/null || true)"
+    if [[ "$DISTRO_RADICALE_STATUS" =~ (^|[[:space:]])(installed|unpacked|half-configured|half-installed|triggers-awaited|triggers-pending|config-files)$ ]]; then
+        print_error "Conflicting distro apt package 'radicale' is present (${DISTRO_RADICALE_STATUS}). Purge the distro 'radicale' package first (e.g., 'apt-get purge radicale') before installing AetherFlow Radicale."
+        exit 1
+    fi
+fi
+
+# Acquire a root-only package lock under /run/aetherflow/pkg-locks (never in
+# world-writable /run/lock). af-runner already serializes package operations via
+# /install/.af-package-executor.flock; this lock also serializes direct CLI runs.
+mkdir -p /install
+if [[ ! -e /run && ! -L /run ]]; then
+    mkdir -p -m 0755 /run
+fi
+if ! python3 -I - "$AF_RUN_DIR" "$LOCK_DIR_PRIV" "$PKG_LOCK_FILE" <<'PYLOCKDIR'
+from __future__ import annotations
+import errno, os, pathlib, stat, sys
+from typing import Optional
+
+run_dir = pathlib.PurePath(sys.argv[1])
+lock_dir = pathlib.PurePath(sys.argv[2])
+lock_file = pathlib.PurePath(sys.argv[3])
+is_root = os.geteuid() == 0
+
+def open_dir_nofollow(path: pathlib.PurePath, create_leaf_mode: Optional[int] = None, enforce_mode: Optional[int] = None, require_root_owner: bool = False):
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        parts = path.parts[1:]
+        for idx, comp in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except FileNotFoundError:
+                if create_leaf_mode is None or not is_last:
+                    raise
+                os.mkdir(comp, create_leaf_mode, dir_fd=dfd)
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                if is_root:
+                    os.fchown(nxt, 0, 0)
+                os.fchmod(nxt, create_leaf_mode)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SystemExit(f"Refusing unsafe non-directory or symlink path component while opening {path}: {comp}")
+                raise
+            os.close(dfd)
+            dfd = nxt
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"Refusing non-directory path: {path}")
+        if is_root and require_root_owner and st.st_uid != 0:
+            raise SystemExit(f"Refusing non-root owned lock directory {path} (uid={st.st_uid})")
+        if is_root and (st.st_mode & 0o002):
+            raise SystemExit(f"Refusing world-writable directory {path} (mode={stat.S_IMODE(st.st_mode):04o})")
+        if enforce_mode is not None:
+            if is_root:
+                os.fchown(dfd, 0, 0)
+            os.fchmod(dfd, enforce_mode)
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+# Ensure /run/aetherflow exists (preserve existing 0750 root:aetherflow from af-runner if present).
+rd = open_dir_nofollow(run_dir, create_leaf_mode=0o750, enforce_mode=None, require_root_owner=True)
+os.close(rd)
+# Ensure /run/aetherflow/pkg-locks is strictly 0700 root:root.
+ld = open_dir_nofollow(lock_dir, create_leaf_mode=0o700, enforce_mode=0o700, require_root_owner=True)
+try:
+    try:
+        st = os.stat(lock_file.name, dir_fd=ld, follow_symlinks=False)
+    except FileNotFoundError:
+        fd = os.open(lock_file.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=ld)
+        try:
+            if is_root:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing unsafe lock file: {lock_file}")
+        if is_root and st.st_uid != 0:
+            raise SystemExit(f"Refusing non-root owned lock file: {lock_file}")
+finally:
+    os.close(ld)
+PYLOCKDIR
+then
+    print_error "Failed to prepare root-only Radicale lock directory ${LOCK_DIR_PRIV}."
+    exit 1
+fi
+
+exec 9>"$PKG_LOCK_FILE"
+flock -n 9 || { print_error "Another Radicale operation is running."; exit 1; }
+
+# Under the package lock, safely remove stale Radicale staging/backup directories
+# that strictly match our naming pattern, are root-owned real directories on the
+# same filesystem (never symlinks or mount points), and match our ownership marker.
+cleanup_stale_opt_dirs() {
+    local opt_dir="$1" clean_builds="$2" clean_backups="$3"
+    python3 -I - "$opt_dir" "$PACKAGE_NAME" "$clean_builds" "$clean_backups" <<'PYSTALECLEAN' 9>&-
+from __future__ import annotations
+import errno, os, pathlib, re, shutil, stat, sys
+
+opt_dir = pathlib.PurePath(sys.argv[1])
+pkg_name = sys.argv[2]
+clean_builds = sys.argv[3] == "true"
+clean_backups = sys.argv[4] == "true"
+is_root = os.geteuid() == 0
+
+BUILD_RE = re.compile(r"^\.af-radicale-build\.[A-Za-z0-9_-]+$")
+BACKUP_RE = re.compile(r"^radicale\.af-backup\.[A-Za-z0-9_-]+$")
+
+dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for comp in opt_dir.parts[1:]:
+        try:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        except FileNotFoundError:
+            raise SystemExit(0)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SystemExit(0)
+            raise
+        os.close(dfd)
+        dfd = nxt
+    opt_st = os.fstat(dfd)
+    errors = []
+
+    def _on_rm_err(func, path, exc_info):
+        err = exc_info[1] if isinstance(exc_info, tuple) else exc_info
+        errors.append(path)
+        sys.stderr.write(f"Warning: failed to remove stale Radicale directory entry {path}: {err}\n")
+
+    for name in os.listdir(dfd):
+        is_build = clean_builds and bool(BUILD_RE.fullmatch(name))
+        is_backup = clean_backups and bool(BACKUP_RE.fullmatch(name))
+        if not is_build and not is_backup:
+            continue
+        try:
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_dev != opt_st.st_dev:
+            continue
+        if is_root and st.st_uid != 0:
+            continue
+        try:
+            efd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError:
+            continue
+        owned = False
+        try:
+            est = os.fstat(efd)
+            if not stat.S_ISDIR(est.st_mode) or est.st_dev != opt_st.st_dev:
+                continue
+            if is_root and est.st_uid != 0:
+                continue
+            try:
+                mfd = os.open(".af-archive-owner", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=efd)
+            except FileNotFoundError:
+                # Build dirs may have been SIGKILLed between mktemp -d (0700) and writing
+                # .af-archive-owner; require 0700-or-stricter mode when marker is absent.
+                if is_build and (stat.S_IMODE(est.st_mode) & 0o077) == 0:
+                    owned = True
+            except OSError:
+                owned = False
+            else:
+                try:
+                    mst = os.fstat(mfd)
+                    if stat.S_ISREG(mst.st_mode) and mst.st_nlink == 1 and (not is_root or mst.st_uid == 0):
+                        with os.fdopen(mfd, "r", encoding="utf-8", errors="replace") as fh:
+                            mfd = -1
+                            if fh.read(64).strip() == pkg_name:
+                                owned = True
+                finally:
+                    if mfd >= 0:
+                        os.close(mfd)
+        finally:
+            os.close(efd)
+        if owned:
+            try:
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(str(opt_dir / name), onexc=_on_rm_err)
+                else:
+                    shutil.rmtree(str(opt_dir / name), onerror=_on_rm_err)
+            except OSError as exc:
+                errors.append(str(opt_dir / name))
+                sys.stderr.write(f"Warning: failed to remove stale Radicale directory {opt_dir / name}: {exc}\n")
+    if errors:
+        raise SystemExit(1)
+finally:
+    os.close(dfd)
+PYSTALECLEAN
+}
+
+OPT_PARENT_DIR="$(dirname "$INSTALL_DIR")"
+cleanup_stale_opt_dirs "$OPT_PARENT_DIR" true false || \
+    log_warn "Could not remove one or more stale Radicale staging directories under ${OPT_PARENT_DIR}; continuing."
+
+validate_config_paths \
+    "${INSTALL_DIR}/.af-version" \
+    "$CONFIG_FILE" \
+    "$MANAGED_MARKER" \
+    "$USERS_FILE" \
+    "$CREDS_RECEIPT" \
+    "$UNIT_PATH" \
+    "${DATA_DIR}/.af-data-root"
+
+for managed_path in "$INSTALL_DIR" "$CONFIG_DIR" "$DATA_DIR" "$COLLECTIONS_DIR"; do
+    if [[ -L "$managed_path" ]]; then
+        print_error "Refusing symlinked Radicale path: ${managed_path}"
+        exit 1
+    fi
+done
+
+read_installed_version_nofollow() {
+    python3 -I - "${INSTALL_DIR}/.af-version" <<'PYCURVER' 9>&-
+from __future__ import annotations
+import errno, os, pathlib, stat, sys
+
+p = pathlib.PurePath(sys.argv[1])
+dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for comp in p.parts[1:-1]:
+        try:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        except FileNotFoundError:
+            raise SystemExit(0)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SystemExit(f"Refusing symlink/non-directory component {comp} in {p}")
+            raise
+        os.close(dfd)
+        dfd = nxt
+    try:
+        fd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(f"Refusing symlinked version receipt: {p}")
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing non-regular or hardlinked version receipt: {p}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            val = fh.read().strip()
+            if val and "\n" not in val:
+                print(val)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+finally:
+    os.close(dfd)
+PYCURVER
+}
+
+EXISTING_INSTALLED_VER=""
+if [[ -e "${INSTALL_DIR}/.af-version" || -L "${INSTALL_DIR}/.af-version" ]]; then
+    if ! EXISTING_INSTALLED_VER="$(read_installed_version_nofollow)"; then
+        print_error "Refusing unsafe Radicale version receipt at ${INSTALL_DIR}/.af-version."
+        exit 1
+    fi
+fi
+
+TARGET_VER=""
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    TARGET_VER="$(af_normalize_exact_registry_version pypi "${AF_TARGET_VERSION}")" || exit 1
+elif [[ "$ACTION" == "reinstall" && -n "$EXISTING_INSTALLED_VER" ]]; then
+    TARGET_VER="$(af_normalize_exact_registry_version pypi "$EXISTING_INSTALLED_VER")" || exit 1
+    log_info "Reinstalling currently installed ${APP_LABEL} version ${TARGET_VER} (set AF_TARGET_VERSION to override)."
+fi
+
+if declare -F has_lock >/dev/null 2>&1 && has_lock "$PACKAGE_NAME"; then
+    log_info "Existing ${APP_LABEL} installation detected; collections, configuration edits, and users will be preserved."
+fi
+
+ADMIN_USER="${REQUESTED_ADMIN_USER:-${MASTER_USER:-admin}}"
+# Mirror AetherFlow's master username rule (^[a-z_][a-z0-9_-]{0,31}$ in setup/modules/01-prompts.sh),
+# allowing a leading underscore while also supporting uppercase, non-leading dots, and '@' for CLI overrides.
+if [[ ! "$ADMIN_USER" =~ ^[A-Za-z0-9_][A-Za-z0-9._@-]{0,63}$ || "$ADMIN_USER" == *..* ]]; then
+    print_error "Invalid Radicale username '${ADMIN_USER}' (must match [A-Za-z0-9_][A-Za-z0-9._@-]{0,63} without '..')."
+    exit 1
+fi
+
+if [[ -n "$EXPLICIT_PASS" && ( "$EXPLICIT_PASS" == *$'\n'* || "$EXPLICIT_PASS" == *$'\r'* ) ]]; then
+    print_error "Invalid Radicale password (newlines are not allowed)."
+    exit 1
+fi
+
+# Belt-and-suspenders scrub in case any helper re-exported secret vars.
+unset MASTER_PASS MASTER_HA1 AF_PASS AF_CONFIG_PASS
+
+# Shared Python library for [server] hosts policy validation AND rewriting.
+# Both pre-stop preflight and post-stop config write execute this exact same code
+# (no PEP 604 unions or future imports so it runs identically standalone and inside
+# safe_config_python on Python 3.9–3.14+).
+_radicale_hosts_py_lib() {
+    cat <<'PYHOSTSLIB'
+import configparser, errno, io, ipaddress, json, os, pathlib, posixpath, re, stat, sys
+from typing import List, Optional, Tuple
+
+AF_CONFIG_HEADER_MARKER = "# AetherFlow managed Radicale configuration"
+
+def _normalize_config_text(raw: str) -> Tuple[str, str]:
+    """Separate optional UTF-8 BOM and apply universal-newline translation
+    (\\r\\n and \\r -> \\n), matching Python open(..., encoding='utf-8-sig')."""
+    bom = "\ufeff" if raw.startswith("\ufeff") else ""
+    body = raw[len(bom):].replace("\r\n", "\n").replace("\r", "\n")
+    return bom, body
+
+def _is_within_dir(candidate: str, root_dir: str) -> bool:
+    root_norm = posixpath.normpath(root_dir)
+    cand_norm = posixpath.normpath(candidate)
+    if root_norm == "/":
+        return cand_norm.startswith("/")
+    return cand_norm == root_norm or cand_norm.startswith(root_norm + "/")
+
+def _parse_listener(raw_entry: str):
+    entry = raw_entry.strip()
+    if not entry:
+        raise ValueError("empty listener entry")
+    if entry.startswith("["):
+        m = re.fullmatch(r"\[([^\]]+)\]:([1-9][0-9]{0,4})", entry)
+        if not m:
+            raise ValueError(f"invalid IPv6 listener {entry!r} (expected [ipv6]:port)")
+        host_raw, port_raw = m.group(1), m.group(2)
+        addr = ipaddress.ip_address(host_raw)
+        if addr.version != 6:
+            raise ValueError(f"bracketed non-IPv6 listener {entry!r}")
+        if addr.ipv4_mapped is not None:
+            raise ValueError(f"IPv4-mapped IPv6 listener is not allowed: {entry!r}")
+    else:
+        if ":" not in entry:
+            raise ValueError(f"missing port in listener {entry!r}")
+        host_raw, _, port_raw = entry.rpartition(":")
+        if ":" in host_raw:
+            raise ValueError(f"unbracketed IPv6 listener {entry!r} (must use [ipv6]:port)")
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port_raw):
+            raise ValueError(f"invalid port in listener {entry!r}")
+        addr = ipaddress.ip_address(host_raw)
+        if addr.version != 4:
+            raise ValueError(f"unexpected address family in listener {entry!r}")
+    if addr.is_unspecified or not addr.is_loopback:
+        raise ValueError(
+            f"non-loopback or wildcard listener {entry!r}; Radicale is loopback-only behind the AetherFlow gateway"
+        )
+    port_num = int(port_raw)
+    if port_num < 1024 or port_num > 65534:
+        raise ValueError(f"port {port_num} out of allowed Radicale range 1024..65534 in {entry!r}")
+    formatted = f"[{addr}]:{port_num}" if addr.version == 6 else f"{addr}:{port_num}"
+    return addr, str(addr), port_num, formatted
+
+def _format_host_port(bind_str: str, port_num: int) -> str:
+    addr = ipaddress.ip_address(bind_str)
+    return f"[{addr}]:{port_num}" if addr.version == 6 else f"{addr}:{port_num}"
+
+def _ensure_trailing_newline(out: List[str]) -> None:
+    if out and not out[-1].endswith("\n"):
+        out[-1] += "\n"
+
+def update_hosts_only(existing: str, hosts_value: str) -> str:
+    """Rewrite only [server] hosts using configparser.RawConfigParser's exact line rules."""
+    bom, body = _normalize_config_text(existing)
+    # Split strictly on '\n' (preserving line endings), never str.splitlines(),
+    # so Unicode separators (e.g. NEL U+0085, U+2028, U+2029, \x0c) are parsed
+    # identically to Python's open(..., encoding='utf-8-sig') + RawConfigParser.
+    lines = list(io.StringIO(body, newline="\n"))
+    out: List[str] = []
+    cur_sect: Optional[str] = None
+    cur_opt_indent: Optional[int] = None
+    in_server = False
+    seen_server = False
+    updated_hosts = False
+    skipping_hosts_cont = False
+    pending_interstitial: List[str] = []
+
+    sect_re = configparser.RawConfigParser.SECTCRE
+    opt_re = configparser.RawConfigParser.OPTCRE
+
+    for line in lines:
+        stripped = line.strip()
+        is_comment = stripped.startswith(("#", ";"))
+
+        if not stripped:
+            if skipping_hosts_cont:
+                pending_interstitial.append(line)
+            else:
+                out.append(line)
+            continue
+
+        if is_comment:
+            # Comments do not end multi-line continuations in RawConfigParser.
+            if skipping_hosts_cont:
+                pending_interstitial.append(line)
+            else:
+                out.append(line)
+            continue
+
+        cur_indent = len(line) - len(line.lstrip())
+        is_cont = (
+            cur_sect is not None
+            and cur_opt_indent is not None
+            and cur_indent > cur_opt_indent
+        )
+
+        if is_cont:
+            if skipping_hosts_cont:
+                # Preserve comment lines that appeared inside the replaced continuation,
+                # drop blank lines and the continued value line itself.
+                for item in pending_interstitial:
+                    if item.strip().startswith(("#", ";")):
+                        out.append(item)
+                pending_interstitial.clear()
+            else:
+                out.append(line)
+            continue
+
+        if skipping_hosts_cont:
+            out.extend(pending_interstitial)
+            pending_interstitial.clear()
+            skipping_hosts_cont = False
+
+        sec_m = sect_re.match(stripped)
+        if sec_m is not None:
+            if in_server and not updated_hosts:
+                _ensure_trailing_newline(out)
+                out.append(f"hosts = {hosts_value}\n")
+                updated_hosts = True
+            cur_sect = sec_m.group("header")
+            cur_opt_indent = None
+            in_server = cur_sect == "server"
+            if in_server:
+                seen_server = True
+            out.append(line)
+            continue
+
+        cur_opt_indent = cur_indent
+        if in_server:
+            opt_m = opt_re.match(stripped)
+            if opt_m is not None and opt_m.group("option").strip().lower() == "hosts":
+                skipping_hosts_cont = True
+                pending_interstitial.clear()
+                if not updated_hosts:
+                    leading_ws = line[:cur_indent]
+                    out.append(f"{leading_ws}hosts = {hosts_value}\n")
+                    updated_hosts = True
+                continue
+
+        out.append(line)
+
+    if pending_interstitial:
+        out.extend(pending_interstitial)
+        pending_interstitial.clear()
+
+    if in_server and not updated_hosts:
+        _ensure_trailing_newline(out)
+        out.append(f"hosts = {hosts_value}\n")
+        updated_hosts = True
+
+    if not seen_server:
+        out.insert(0, f"[server]\nhosts = {hosts_value}\n\n")
+
+    result = bom + "".join(out)
+    # Verify the rewritten config parses cleanly with Radicale's RawConfigParser
+    # using the exact same universal-newline normalization and '\n'-only splitting.
+    _res_bom, res_body = _normalize_config_text(result)
+    validator = configparser.RawConfigParser()
+    validator.read_file(io.StringIO(res_body, newline="\n"))
+    if validator.get("server", "hosts").strip() != hosts_value:
+        raise RuntimeError("Rewritten Radicale config [server] hosts mismatch after validation")
+    return result
+PYHOSTSLIB
+}
+
+# Check whether any AetherFlow installation receipt exists for Radicale.
+HAS_AF_OWNERSHIP_RECEIPT=false
+if [[ -f "$UNIT_PATH" || -f "${INSTALL_DIR}/.af-version" ]] || \
+   { declare -F has_lock >/dev/null 2>&1 && has_lock "$PACKAGE_NAME"; } || \
+   [[ -f "${LOCK_DIR:-/install}/.${PACKAGE_NAME}.retained" ]]; then
+    HAS_AF_OWNERSHIP_RECEIPT=true
+fi
+
+# Helper: parse existing /etc/radicale/config [server] hosts with Radicale's own
+# RawConfigParser rules, enforce AetherFlow ownership/adoption policy, enforce
+# 127.0.0.1:<port> as the primary listener, update extra loopback listeners on
+# port changes, and dry-run update_hosts_only() before stopping anything.
+resolve_hosts_policy() {
+    local cfg_path="$1" marker_path="$2" explicit_bind="$3" requested_port="$4" port_is_explicit="$5"
+    local has_receipt="$6" adopt_foreign="$7" data_dir="$8"
+    {
+        _radicale_hosts_py_lib
+        cat <<'PYHOSTPOLICY'
+def _read_regular_nofollow(path: pathlib.PurePath, require_root_owner: bool = False) -> Optional[str]:
+    is_root = os.geteuid() == 0
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for comp in path.parts[1:-1]:
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SystemExit(f"Refusing symlink/non-directory component {comp} while reading {path}")
+                raise
+            os.close(dfd)
+            dfd = nxt
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise SystemExit(f"Refusing symlinked Radicale file: {path}")
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise SystemExit(f"Refusing non-regular or hardlinked Radicale file: {path}")
+            if is_root and require_root_owner and st.st_uid != 0:
+                raise SystemExit(f"Refusing non-root owned ownership marker: {path} (uid={st.st_uid})")
+            # Read raw bytes + decode('utf-8') identically to ManagedConfig.read_text()
+            # so preflight and post-stop see the exact same input before _normalize_config_text().
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                try:
+                    return fh.read().decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise SystemExit(f"Failed to decode {path} as UTF-8: {exc}")
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    finally:
+        os.close(dfd)
+
+cfg_path = pathlib.PurePath(sys.argv[1])
+marker_path = pathlib.PurePath(sys.argv[2])
+explicit_bind = sys.argv[3]
+requested_port = int(sys.argv[4])
+port_is_explicit = sys.argv[5] == "true"
+has_af_receipt = sys.argv[6] == "true"
+adopt_foreign = sys.argv[7] == "1"
+data_dir_norm = posixpath.normpath(sys.argv[8])
+
+existing_raw = _read_regular_nofollow(cfg_path)
+marker_raw = _read_regular_nofollow(marker_path, require_root_owner=True)
+has_managed_marker = bool(marker_raw is not None and marker_raw.strip() == "radicale")
+
+# The AetherFlow Apache gateway always proxies to 127.0.0.1:<port>.
+bind_address = explicit_bind or "127.0.0.1"
+final_port = requested_port
+old_primary_port: Optional[int] = None
+parsed_extras: List[Tuple[object, str, int, str]] = []
+existing_body = _normalize_config_text(existing_raw)[1] if existing_raw is not None else ""
+config_existed = bool(existing_body.strip())
+auth_mismatch_warn = False
+promoted_primary_warn = False
+
+if config_existed:
+    is_af_managed = has_managed_marker or has_af_receipt or (AF_CONFIG_HEADER_MARKER in existing_body)
+    if not is_af_managed and not adopt_foreign:
+        raise SystemExit(
+            f"Refusing to adopt foreign Radicale configuration at {cfg_path} (missing AetherFlow ownership marker {marker_path}). "
+            f"Back up or remove {cfg_path.parent} first, or re-run with AF_ADOPT_EXISTING_CONFIG=1 to explicitly adopt it."
+        )
+
+    parser = configparser.RawConfigParser()
+    try:
+        parser.read_file(io.StringIO(existing_body, newline="\n"))
+    except configparser.Error as exc:
+        raise SystemExit(f"Failed to parse existing {cfg_path}: {exc}")
+
+    if not is_af_managed and adopt_foreign:
+        raw_folder = parser.get("storage", "filesystem_folder", fallback="").strip()
+        if raw_folder:
+            if any(ch in raw_folder for ch in ("\n", "\r", "\x00")):
+                raise SystemExit(f"Refusing to adopt {cfg_path}: invalid [storage] filesystem_folder value.")
+            if raw_folder == "~" or raw_folder.startswith("~/"):
+                expanded = posixpath.join(data_dir_norm, raw_folder[2:] if raw_folder.startswith("~/") else "")
+            elif raw_folder.startswith("~"):
+                raise SystemExit(
+                    f"Refusing to adopt Radicale configuration at {cfg_path}: [storage] filesystem_folder {raw_folder!r} "
+                    f"references another user's home outside {data_dir_norm}."
+                )
+            elif posixpath.isabs(raw_folder):
+                expanded = raw_folder
+            else:
+                expanded = posixpath.join(data_dir_norm, raw_folder)
+            resolved_folder = posixpath.normpath(expanded)
+            if not _is_within_dir(resolved_folder, data_dir_norm):
+                raise SystemExit(
+                    f"Refusing to adopt Radicale configuration at {cfg_path}: [storage] filesystem_folder {raw_folder!r} "
+                    f"resolves to {resolved_folder!r}, which is outside {data_dir_norm} (read-only under af-radicale.service "
+                    f"ProtectSystem=strict / ReadWritePaths={data_dir_norm}). Move collections under {data_dir_norm} and "
+                    f"update [storage] filesystem_folder before adopting."
+                )
+            if os.path.lexists(resolved_folder):
+                real_data = os.path.realpath(data_dir_norm)
+                real_folder = os.path.realpath(resolved_folder)
+                if not _is_within_dir(real_folder, real_data):
+                    raise SystemExit(
+                        f"Refusing to adopt Radicale configuration at {cfg_path}: [storage] filesystem_folder {raw_folder!r} "
+                        f"resolves via symlink to {real_folder!r} outside {real_data}."
+                    )
+
+    if parser.has_option("server", "hosts"):
+        raw_hosts = parser.get("server", "hosts")
+        entries = [part.strip() for part in raw_hosts.split(",") if part.strip()]
+        if entries:
+            try:
+                p_addr, p_host, p_port, p_fmt = _parse_listener(entries[0])
+            except ValueError as exc:
+                raise SystemExit(f"Refusing invalid primary listener in {cfg_path} [server] hosts: {exc}")
+
+            old_primary_port = p_port
+            if not port_is_explicit:
+                final_port = p_port
+
+            # Primary listener must be 127.0.0.1:<port> for Apache gateway compatibility;
+            # preserve any other valid loopback primary (e.g. [::1]:<port>) as an extra listener.
+            if p_addr.version != 4 or p_host != "127.0.0.1":
+                promoted_primary_warn = True
+                parsed_extras.append((p_addr, p_host, p_port, p_fmt))
+
+            for extra_raw in entries[1:]:
+                try:
+                    e_tuple = _parse_listener(extra_raw)
+                except ValueError as exc:
+                    raise SystemExit(f"Refusing invalid extra listener in {cfg_path} [server] hosts: {exc}")
+                parsed_extras.append(e_tuple)
+
+    auth_type = parser.get("auth", "type", fallback="").strip().lower()
+    auth_file = parser.get("auth", "htpasswd_filename", fallback="").strip()
+    if auth_type != "htpasswd" or (auth_file and auth_file != str(cfg_path.parent / "users")):
+        auth_mismatch_warn = True
+
+primary_host_port = _format_host_port(bind_address, final_port)
+extra_listeners: List[str] = []
+for e_addr, e_host, e_port, _e_fmt in parsed_extras:
+    # When AF_APP_PORT changes, move extra loopback listeners that used the old primary port
+    # onto the new port so the previous port is not left occupied.
+    eff_port = final_port if (old_primary_port is not None and e_port == old_primary_port) else e_port
+    eff_fmt = _format_host_port(e_host, eff_port)
+    if eff_fmt != primary_host_port and eff_fmt not in extra_listeners:
+        extra_listeners.append(eff_fmt)
+
+hosts_value = ", ".join([primary_host_port, *extra_listeners])
+
+# Dry-run the exact same rewrite + RawConfigParser verification during preflight so
+# anything accepted before stopping the service is guaranteed rewritable afterwards.
+if config_existed:
+    try:
+        update_hosts_only(existing_raw, hosts_value)
+    except Exception as exc:
+        raise SystemExit(f"Existing {cfg_path} cannot be safely rewritten for [server] hosts: {exc}")
+
+print(json.dumps({
+    "bind_address": bind_address,
+    "port": final_port,
+    "primary_host_port": primary_host_port,
+    "hosts_value": hosts_value,
+    "config_existed": config_existed,
+    "auth_mismatch_warn": auth_mismatch_warn,
+    "promoted_primary_warn": promoted_primary_warn,
+}))
+PYHOSTPOLICY
+    } | python3 -I - "$cfg_path" "$marker_path" "$explicit_bind" "$requested_port" "$port_is_explicit" "$has_receipt" "$adopt_foreign" "$data_dir" 9>&-
+}
+
+# Preflight existing config [server] hosts (including dry-run rewrite) BEFORE apt-get, staging, or stopping the service.
+if ! PREFLIGHT_HOSTS_JSON="$(resolve_hosts_policy "$CONFIG_FILE" "$MANAGED_MARKER" "$CANONICAL_AF_BIND" "$APP_PORT" "$PORT_EXPLICIT" "$HAS_AF_OWNERSHIP_RECEIPT" "${AF_ADOPT_EXISTING_CONFIG:-0}" "$DATA_DIR")"; then
+    print_error "Existing Radicale configuration failed loopback/ownership/rewrite preflight validation."
+    exit 1
+fi
+APP_PORT="$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["port"])' "$PREFLIGHT_HOSTS_JSON" 9>&-)"
+export AF_APP_PORT="$APP_PORT"
+
+TMP_DIR=""
+STAGE_BASE=""
+BACKUP_DIR=""
+APP_BACKUP_DIR=""
+SNAPSHOT_READY=false
+SERVICE_STOPPED=false
+APP_MOVED=false
+APP_ACTIVATED=false
+ENABLE_ATTEMPTED=false
+HAD_PREVIOUS=false
+WAS_ACTIVE=false
+WAS_ENABLED=false
+INSTALL_COMMITTED=false
+CREATED_USER=false
+PREEXISTING_CONFIG_DIR=false
+PREEXISTING_DATA_DIR=false
+PREEXISTING_COLLECTIONS_DIR=false
+DIRS_SETUP_STARTED=false
+
+cleanup() {
+    local status=$? restore_failed=false
+    trap - EXIT INT TERM
+    set +e
+    if [[ "${INSTALL_COMMITTED:-false}" != true && "$status" -ne 0 ]]; then
+        if [[ "$SNAPSHOT_READY" == true ]]; then
+            if ! quiesce_services_for_rollback "$SERVICE_UNIT" 9>&-; then
+                restore_failed=true
+            else
+                if [[ "$ENABLE_ATTEMPTED" == true && "$WAS_ENABLED" == false ]]; then
+                    if ! af_logged systemctl disable "$SERVICE_UNIT" 9>&-; then
+                        systemd_unit_inactive "$SERVICE_UNIT" true 9>&- || restore_failed=true
+                    fi
+                fi
+                if [[ "$APP_ACTIVATED" == true && ( -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ) ]]; then
+                    if [[ "$APP_MOVED" == false || -e "${APP_BACKUP_DIR}/app" || -L "${APP_BACKUP_DIR}/app" ]]; then
+                        safe_rm_rf "$INSTALL_DIR" || restore_failed=true
+                    fi
+                fi
+                if [[ "$APP_MOVED" == true && -n "$APP_BACKUP_DIR" && ( -e "${APP_BACKUP_DIR}/app" || -L "${APP_BACKUP_DIR}/app" ) ]]; then
+                    mv -T -- "${APP_BACKUP_DIR}/app" "$INSTALL_DIR" || restore_failed=true
+                fi
+                if ! restore_app_state "$BACKUP_DIR"; then
+                    restore_failed=true
+                fi
+                # On a failed FRESH install, remove only the dirs/files/user that THIS run created
+                # (pre-existing retained data/config/user are never touched).
+                if [[ "$HAD_PREVIOUS" == false && "$restore_failed" == false ]]; then
+                    if [[ "$PREEXISTING_CONFIG_DIR" == false && ( -e "$CONFIG_DIR" || -L "$CONFIG_DIR" ) ]]; then
+                        safe_rm_rf "$CONFIG_DIR" || restore_failed=true
+                    fi
+                    if [[ "$DIRS_SETUP_STARTED" == true ]]; then
+                        if [[ "$PREEXISTING_DATA_DIR" == false && ( -e "$DATA_DIR" || -L "$DATA_DIR" ) ]]; then
+                            safe_rm_rf "$DATA_DIR" || restore_failed=true
+                        elif [[ "$PREEXISTING_COLLECTIONS_DIR" == false && -d "$COLLECTIONS_DIR" && ! -L "$COLLECTIONS_DIR" ]]; then
+                            rmdir -- "$COLLECTIONS_DIR" 2>/dev/null || true
+                        fi
+                    fi
+                    if [[ "$CREATED_USER" == true ]]; then
+                        DELETE_DATA=true purge_system_user "$APP_USER" --keep-home 9>&- || restore_failed=true
+                    fi
+                fi
+                af_logged systemctl daemon-reload 9>&- || restore_failed=true
+                if [[ "$restore_failed" == false && "$HAD_PREVIOUS" == true && "$WAS_ACTIVE" == true ]]; then
+                    af_logged systemctl start "$SERVICE_UNIT" 9>&- || restore_failed=true
+                fi
+            fi
+        else
+            if [[ "$HAD_PREVIOUS" == false && "$CREATED_USER" == true ]]; then
+                DELETE_DATA=true purge_system_user "$APP_USER" --keep-home 9>&- || restore_failed=true
+            fi
+            if [[ "$SERVICE_STOPPED" == true && "$WAS_ACTIVE" == true ]]; then
+                af_logged systemctl start "$SERVICE_UNIT" 9>&- || restore_failed=true
+            fi
+        fi
+    fi
+    [[ -z "$STAGE_BASE" ]] || rm -rf -- "$STAGE_BASE"
+    [[ -z "$TMP_DIR" ]] || rm -rf -- "$TMP_DIR"
+    if [[ "$restore_failed" == true ]]; then
+        status=1
+        local preserved_msg="Rollback incomplete; recovery backup preserved at ${BACKUP_DIR:-unknown}"
+        if [[ -n "$APP_BACKUP_DIR" && -e "$APP_BACKUP_DIR" ]]; then
+            preserved_msg="${preserved_msg} (app backup: ${APP_BACKUP_DIR})"
+        fi
+        preserved_msg="${preserved_msg} (incomplete-rollback)"
+        print_warn "$preserved_msg"
+        if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+            af_write_failure_receipt "$status" "rollback" "incomplete_rollback" "$preserved_msg"
+        fi
+    else
+        [[ -z "$BACKUP_DIR" || ! -e "$BACKUP_DIR" ]] || rm -rf -- "$BACKUP_DIR"
+        [[ -z "$APP_BACKUP_DIR" || ! -e "$APP_BACKUP_DIR" ]] || rm -rf -- "$APP_BACKUP_DIR"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Build helper: runs as root inside the private 0700 root-owned staging dir with
+# a strictly scrubbed environment (no secrets) and the lock FD closed. When
+# --with-proxies is requested (pip download/install only), allowlisted proxy
+# variables are passed over an anonymous pipe (FD 3) using bash builtins so
+# proxy URLs/credentials NEVER appear on any process command line (argv).
+run_scrubbed_build() {
+    local allow_proxies=false
+    if [[ "${1:-}" == "--with-proxies" ]]; then
+        allow_proxies=true
+        shift
+    fi
+    local has_proxy=false pvar
+    if [[ "$allow_proxies" == true ]]; then
+        for pvar in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
+            if [[ -n "${!pvar:-}" ]]; then
+                has_proxy=true
+                break
+            fi
+        done
+    fi
+    if [[ "$has_proxy" == false ]]; then
+        env -i \
+            PATH="/usr/sbin:/usr/bin:/sbin:/bin" \
+            HOME="${STAGE_HOME}" \
+            TMPDIR="${STAGE_TMP}" \
+            PIP_CACHE_DIR="${STAGE_CACHE}" \
+            PIP_CONFIG_FILE="/dev/null" \
+            PIP_DISABLE_PIP_VERSION_CHECK="1" \
+            PIP_NO_INPUT="1" \
+            LANG="C.UTF-8" \
+            LC_ALL="C.UTF-8" \
+            PYTHONNOUSERSITE="1" \
+            PYTHONSAFEPATH="1" \
+            PYTHONDONTWRITEBYTECODE="1" \
+            "$@" 9>&-
+        return $?
+    fi
+    env -i \
+        PATH="/usr/sbin:/usr/bin:/sbin:/bin" \
+        HOME="${STAGE_HOME}" \
+        TMPDIR="${STAGE_TMP}" \
+        PIP_CACHE_DIR="${STAGE_CACHE}" \
+        PIP_CONFIG_FILE="/dev/null" \
+        PIP_DISABLE_PIP_VERSION_CHECK="1" \
+        PIP_NO_INPUT="1" \
+        LANG="C.UTF-8" \
+        LC_ALL="C.UTF-8" \
+        PYTHONNOUSERSITE="1" \
+        PYTHONSAFEPATH="1" \
+        PYTHONDONTWRITEBYTECODE="1" \
+        bash -c '
+            while IFS= read -r -d "" kv; do
+                case "$kv" in
+                    http_proxy=*|https_proxy=*|no_proxy=*|HTTP_PROXY=*|HTTPS_PROXY=*|NO_PROXY=*)
+                        export -- "$kv"
+                        ;;
+                esac
+            done <&3
+            exec 3<&-
+            exec "$@"
+        ' _ "$@" 3< <(
+            exec 9>&-
+            for pvar in http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY; do
+                if [[ -n "${!pvar:-}" ]]; then
+                    builtin printf '%s=%s\0' "$pvar" "${!pvar}"
+                fi
+            done
+        ) 9>&-
+}
+
+log_info "Starting ${APP_LABEL} ${ACTION} (target port: ${APP_PORT})..."
+report_progress 10 "Installing Python runtime prerequisites for ${APP_LABEL}..."
+
+# python3-venv bootstraps pip inside the isolated venv; system-wide python3-pip is not needed.
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -qq 9>&-
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
+    curl ca-certificates openssl \
+    python3 python3-venv 9>&-
+
+HOST_PY_VER="$(python3 -I -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")' 2>/dev/null 9>&- || true)"
+if [[ ! "$HOST_PY_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    print_error "Unable to determine host Python 3 version."
+    exit 1
+fi
+
+mkdir -p /opt /var/backups
+if ! check_disk_space /opt 256; then
+    if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+        af_write_failure_receipt 28 "preflight_capacity" "Insufficient free disk space on /opt for Radicale staging (requires 256MB)"
+    fi
+    exit 28
+fi
+if ! check_disk_space /var/backups 64; then
+    if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+        af_write_failure_receipt 28 "preflight_capacity" "Insufficient free disk space on /var/backups for Radicale backup snapshot (requires 64MB)"
+    fi
+    exit 28
+fi
+
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-}"
+[[ -n "$SCRATCH_ROOT" ]] || SCRATCH_ROOT="/var/tmp"
+mkdir -p "$SCRATCH_ROOT"
+TMP_DIR="$(mktemp -d "${SCRATCH_ROOT}/radicale-XXXXXX")"
+chmod 0700 "$TMP_DIR"
+REQ_FILE="${TMP_DIR}/requirements.txt"
+
+report_progress 25 "Resolving ${APP_LABEL} and pinned runtime dependencies with PyPI SHA-256 hashes..."
+
+# Resolve Radicale + full transitive runtime dependency closure + bcrypt from
+# PyPI JSON API over HTTPS (https://pypi.org/pypi/<name>/<version>/json).
+# Fails closed if any active runtime dependency is outside the reviewed pinned
+# set, requests transitive extras, uses unsupported marker variables, violates
+# its PEP 440 specifier, lacks wheel SHA-256 hashes, or fails requires_python.
+# Hashes are never computed locally.
+RADICALE_VERSION="$(python3 -I - "$TARGET_VER" "$HOST_PY_VER" "$REQ_FILE" <<'PYRESOLVE' 9>&-
+from __future__ import annotations
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+
+requested_ver = sys.argv[1].strip()
+host_py_full = sys.argv[2].strip()
+req_out_path = sys.argv[3]
+
+py_parts = tuple(int(p) for p in host_py_full.split(".")[:3])
+host_py_short = f"{py_parts[0]}.{py_parts[1]}"
+
+# Reviewed runtime dependency closure for Radicale 3.9.x + bcrypt htpasswd auth.
+# Every package in this set provides prebuilt PyPI wheels (--only-binary=:all:),
+# avoiding sdist/setup.py code execution and working without the removed Python
+# 3.13 stdlib `crypt` module (Debian 13 / Ubuntu 24.04+).
+PINNED_DEPENDENCIES = {
+    "defusedxml": "0.7.1",
+    "passlib": "1.9.6",
+    "vobject": "0.9.12",
+    "python-dateutil": "2.9.0.post0",
+    "six": "1.17.0",
+    "pytz": "2026.6",
+    "tzdata": "2026.6",
+    "bcrypt": "5.1.0" if py_parts >= (3, 11) else "5.0.0",
+}
+
+PEP503_RE = re.compile(r"[-_.]+")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SAFE_VER_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._!+-]*$")
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+PEP440_RE = re.compile(
+    r"^(?:(?P<epoch>[0-9]+)!)?"
+    r"(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre_l>a|alpha|b|beta|c|pre|preview|rc)[-_.]?(?P<pre_n>[0-9]*))?"
+    r"(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]*)))?"
+    r"(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]*))?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$",
+    re.IGNORECASE,
+)
+
+
+def norm_name(name: str) -> str:
+    return PEP503_RE.sub("-", name.strip()).lower()
+
+
+def parse_pep440(raw: str):
+    s = raw.strip().lstrip("vV")
+    m = PEP440_RE.fullmatch(s)
+    if not m:
+        raise ValueError(f"Unsupported PEP 440 version string: {raw!r}")
+    epoch = int(m.group("epoch")) if m.group("epoch") is not None else 0
+    release = [int(x) for x in m.group("release").split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    pre_l = m.group("pre_l")
+    pre_n = int(m.group("pre_n") or "0") if pre_l is not None else 0
+    if m.group("post_n1") is not None:
+        post_n = int(m.group("post_n1"))
+    elif m.group("post_l") is not None:
+        post_n = int(m.group("post_n2") or "0")
+    else:
+        post_n = -1
+    dev_n = int(m.group("dev_n") or "0") if m.group("dev_l") is not None else -1
+
+    if pre_l is None and post_n < 0 and dev_n >= 0:
+        stage = (0, dev_n, 0, 0)
+    elif pre_l is not None:
+        pl = pre_l.lower()
+        if pl in ("a", "alpha"):
+            rank = 1
+        elif pl in ("b", "beta"):
+            rank = 2
+        else:
+            rank = 3
+        if post_n >= 0:
+            stage = (rank, pre_n, 2, post_n, 0 if dev_n >= 0 else 1, dev_n if dev_n >= 0 else 0)
+        elif dev_n >= 0:
+            stage = (rank, pre_n, 0, dev_n)
+        else:
+            stage = (rank, pre_n, 1, 0)
+    elif post_n >= 0:
+        stage = (5, post_n, 0 if dev_n >= 0 else 1, dev_n if dev_n >= 0 else 0)
+    else:
+        stage = (4, 0, 1, 0)
+    return (epoch, tuple(release), stage)
+
+
+def version_satisfies(candidate_raw: str, spec_raw: str) -> bool:
+    if not spec_raw or not spec_raw.strip():
+        return True
+    cand = parse_pep440(candidate_raw)
+    cand_rel_raw = [int(x) for x in re.match(r"^(?:\d+!)?(\d+(?:\.\d+)*)", candidate_raw.strip()).group(1).split(".")]
+    for clause in [c.strip() for c in spec_raw.split(",") if c.strip()]:
+        m = re.fullmatch(r"(===|==|!=|>=|<=|~=|(?<![<>!=~])>|(?<![<>!=~])<)\s*(.+)", clause)
+        if not m:
+            raise ValueError(f"Unsupported PEP 440 specifier clause: {clause!r}")
+        op, rhs_raw = m.group(1), m.group(2).strip()
+        if rhs_raw.endswith(".*") and op in ("==", "!="):
+            prefix = [int(x) for x in rhs_raw[:-2].split(".")]
+            padded = cand_rel_raw + [0] * max(0, len(prefix) - len(cand_rel_raw))
+            matched = padded[: len(prefix)] == prefix
+            ok = matched if op == "==" else not matched
+        elif op == "~=":
+            rhs_nums = [int(x) for x in rhs_raw.split(".")]
+            if len(rhs_nums) < 2:
+                raise ValueError(f"Invalid compatible-release specifier: {clause!r}")
+            rhs = parse_pep440(rhs_raw)
+            upper_nums = rhs_nums[:-1]
+            upper_nums[-1] += 1
+            upper = parse_pep440(".".join(str(x) for x in upper_nums))
+            ok = cand >= rhs and cand < upper
+        elif op == "===":
+            ok = candidate_raw.strip() == rhs_raw
+        else:
+            rhs = parse_pep440(rhs_raw)
+            ok = {
+                "==": cand == rhs,
+                "!=": cand != rhs,
+                ">=": cand >= rhs,
+                "<=": cand <= rhs,
+                ">": cand > rhs,
+                "<": cand < rhs,
+            }[op]
+        if not ok:
+            return False
+    return True
+
+
+MARKER_TOKEN_RE = re.compile(
+    r"""\s*(?:
+        (?P<LPAREN>\()
+      | (?P<RPAREN>\))
+      | (?P<OP>===|==|!=|<=|>=|~=|not\s+in\b|in\b|<|>)
+      | (?P<LOGIC>\band\b|\bor\b)
+      | (?P<STR>'[^']*'|"[^"]*")
+      | (?P<IDENT>[A-Za-z_][A-Za-z0-9_.-]*)
+    )""",
+    re.VERBOSE,
+)
+
+MARKER_VARS = {
+    "python_version": host_py_short,
+    "python_full_version": host_py_full,
+    "implementation_version": host_py_full,
+    "os_name": os.name,
+    "sys_platform": sys.platform,
+    "platform_machine": platform.machine(),
+    "platform_release": platform.release(),
+    "platform_system": platform.system(),
+    "platform_version": platform.version(),
+    "implementation_name": sys.implementation.name,
+    "platform_python_implementation": platform.python_implementation(),
+}
+VERSION_MARKER_VARS = {"python_version", "python_full_version", "implementation_version"}
+
+
+def eval_marker(marker_str: str, extra_val: str) -> bool:
+    tokens = []
+    pos = 0
+    while pos < len(marker_str):
+        if marker_str[pos].isspace():
+            pos += 1
+            continue
+        m = MARKER_TOKEN_RE.match(marker_str, pos)
+        if not m:
+            raise ValueError(f"Unsupported PEP 508 marker syntax near: {marker_str[pos:]!r}")
+        kind = m.lastgroup
+        val = m.group(kind)
+        if kind == "OP":
+            val = re.sub(r"\s+", " ", val)
+        tokens.append((kind, val))
+        pos = m.end()
+
+    idx = 0
+
+    def peek():
+        return tokens[idx] if idx < len(tokens) else (None, None)
+
+    def consume(expected=None):
+        nonlocal idx
+        tok = peek()
+        if expected is not None and tok[0] != expected:
+            raise ValueError(f"Expected {expected} in marker {marker_str!r}, got {tok!r}")
+        idx += 1
+        return tok
+
+    def parse_or():
+        node = parse_and()
+        while peek() == ("LOGIC", "or"):
+            consume("LOGIC")
+            rhs = parse_and()
+            node = ("or", node, rhs)
+        return node
+
+    def parse_and():
+        node = parse_atom()
+        while peek() == ("LOGIC", "and"):
+            consume("LOGIC")
+            rhs = parse_atom()
+            node = ("and", node, rhs)
+        return node
+
+    def parse_atom():
+        if peek()[0] == "LPAREN":
+            consume("LPAREN")
+            node = parse_or()
+            consume("RPAREN")
+            return node
+        lhs_tok = consume()
+        op_tok = consume("OP")
+        rhs_tok = consume()
+        if lhs_tok[0] not in ("STR", "IDENT") or rhs_tok[0] not in ("STR", "IDENT"):
+            raise ValueError(f"Unexpected marker operand in {marker_str!r}: {lhs_tok!r}, {rhs_tok!r}")
+        return ("cmp", lhs_tok, op_tok[1], rhs_tok)
+
+    ast_root = parse_or()
+    if idx != len(tokens):
+        raise ValueError(f"Trailing tokens in PEP 508 marker: {marker_str!r}")
+
+    def resolve_val(tok):
+        kind, raw = tok
+        if kind == "STR":
+            return raw[1:-1], False, False, None
+        if kind == "IDENT":
+            if raw == "extra":
+                return extra_val, False, True, None
+            if raw in MARKER_VARS:
+                return MARKER_VARS[raw], raw in VERSION_MARKER_VARS, False, None
+            return None, False, False, f"Unsupported marker variable {raw!r} in {marker_str!r}"
+        raise ValueError(f"Unexpected marker token {tok!r} in {marker_str!r}")
+
+    def eval_node(node):
+        kind = node[0]
+        if kind == "and":
+            left = eval_node(node[1])
+            right = eval_node(node[2])
+            if left is False or right is False:
+                return False
+            if isinstance(left, tuple):
+                return left
+            if isinstance(right, tuple):
+                return right
+            return True
+        if kind == "or":
+            left = eval_node(node[1])
+            right = eval_node(node[2])
+            if left is True or right is True:
+                return True
+            if isinstance(left, tuple):
+                return left
+            if isinstance(right, tuple):
+                return right
+            return False
+        _, lhs_tok, op, rhs_tok = node
+        lhs_val, lhs_is_ver, lhs_is_extra, lhs_err = resolve_val(lhs_tok)
+        if lhs_err is not None:
+            return ("unknown", lhs_err)
+        rhs_val, rhs_is_ver, rhs_is_extra, rhs_err = resolve_val(rhs_tok)
+        if rhs_err is not None:
+            return ("unknown", rhs_err)
+        if lhs_is_extra or rhs_is_extra:
+            lhs_cmp = norm_name(lhs_val) if lhs_val else ""
+            rhs_cmp = norm_name(rhs_val) if rhs_val else ""
+            if op == "in":
+                return lhs_cmp in rhs_cmp
+            if op == "not in":
+                return lhs_cmp not in rhs_cmp
+            extra_ops = {
+                "==": lhs_cmp == rhs_cmp, "===": lhs_cmp == rhs_cmp, "!=": lhs_cmp != rhs_cmp,
+                "<": lhs_cmp < rhs_cmp, "<=": lhs_cmp <= rhs_cmp, ">": lhs_cmp > rhs_cmp, ">=": lhs_cmp >= rhs_cmp,
+            }
+            if op not in extra_ops:
+                raise ValueError(f"Unsupported extra marker operator {op!r} in {marker_str!r}")
+            return extra_ops[op]
+        if op == "in":
+            return lhs_val in rhs_val
+        if op == "not in":
+            return lhs_val not in rhs_val
+        if lhs_is_ver or rhs_is_ver:
+            if lhs_is_ver and not rhs_is_ver:
+                return version_satisfies(lhs_val, f"{op}{rhs_val}")
+            if rhs_is_ver and not lhs_is_ver:
+                flip = {"==": "==", "===": "===", "!=": "!=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+                if op not in flip:
+                    raise ValueError(f"Unsupported flipped version operator {op!r}")
+                return version_satisfies(rhs_val, f"{flip[op]}{lhs_val}")
+            lv, rv = parse_pep440(lhs_val), parse_pep440(rhs_val)
+            ver_ops = {
+                "==": lv == rv, "===": lhs_val == rhs_val, "!=": lv != rv,
+                "<": lv < rv, "<=": lv <= rv, ">": lv > rv, ">=": lv >= rv,
+            }
+            if op not in ver_ops:
+                raise ValueError(f"Unsupported version marker operator {op!r} in {marker_str!r}")
+            return ver_ops[op]
+        str_ops = {
+            "==": lhs_val == rhs_val, "===": lhs_val == rhs_val, "!=": lhs_val != rhs_val,
+            "<": lhs_val < rhs_val, "<=": lhs_val <= rhs_val, ">": lhs_val > rhs_val, ">=": lhs_val >= rhs_val,
+        }
+        if op not in str_ops:
+            raise ValueError(f"Unsupported marker operator {op!r} in {marker_str!r}")
+        return str_ops[op]
+
+    result = eval_node(ast_root)
+    if isinstance(result, tuple):
+        raise ValueError(result[1])
+    return bool(result)
+
+
+def parse_requires_dist(raw_req: str):
+    if ";" in raw_req:
+        req_part, marker_part = raw_req.split(";", 1)
+        marker_part = marker_part.strip()
+    else:
+        req_part, marker_part = raw_req, ""
+    req_part = req_part.strip()
+    if "@" in req_part:
+        raise ValueError(f"Refusing direct URL dependency in requires_dist: {raw_req!r}")
+    m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([^\]]*)\])?\s*(.*)$", req_part)
+    if not m:
+        raise ValueError(f"Unable to parse requires_dist entry: {raw_req!r}")
+    dep_name = norm_name(m.group(1))
+    extras_raw = m.group(2)
+    dep_extras = [norm_name(e) for e in extras_raw.split(",") if e.strip()] if extras_raw else []
+    spec = m.group(3).strip()
+    if spec.startswith("(") and spec.endswith(")"):
+        spec = spec[1:-1].strip()
+    return dep_name, dep_extras, spec, marker_part
+
+
+def fetch_pypi_json(pkg_name: str, pkg_ver: str = ""):
+    if pkg_ver:
+        url = f"https://pypi.org/pypi/{pkg_name}/{pkg_ver}/json"
+    else:
+        url = f"https://pypi.org/pypi/{pkg_name}/json"
+    proc = subprocess.run(
+        [
+            "curl",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "-fsSL",
+            "--retry", "3",
+            "--connect-timeout", "10",
+            "--max-time", "60",
+            url,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"Failed to fetch PyPI JSON metadata from {url} (curl exit {proc.returncode}): {proc.stderr.strip()}"
+        )
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid JSON from PyPI metadata endpoint {url}: {exc}")
+    if not isinstance(data, dict) or not isinstance(data.get("info"), dict):
+        raise SystemExit(f"Invalid PyPI JSON structure from {url}: missing info object")
+    return data, url
+
+
+def extract_wheel_hashes(data: dict, pkg_label: str, source_url: str) -> list[str]:
+    urls = data.get("urls")
+    if not isinstance(urls, list) or not urls:
+        raise SystemExit(f"PyPI metadata for {pkg_label} ({source_url}) contains no distribution files")
+    hashes = []
+    for entry in urls:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("packagetype") != "bdist_wheel":
+            continue
+        if entry.get("yanked") is True:
+            continue
+        filename = str(entry.get("filename") or "").strip()
+        dl_url = str(entry.get("url") or "").strip()
+        digests = entry.get("digests") if isinstance(entry.get("digests"), dict) else {}
+        sha256 = str(digests.get("sha256") or "").strip().lower()
+        if not filename.endswith(".whl") or ".." in filename or "/" in filename or "\\" in filename:
+            raise SystemExit(f"Unsafe wheel filename in PyPI metadata for {pkg_label}: {filename!r}")
+        if not dl_url.startswith("https://") or any(c in dl_url for c in "\r\n "):
+            raise SystemExit(f"Unsafe wheel URL in PyPI metadata for {pkg_label}: {dl_url!r}")
+        if not SHA256_RE.fullmatch(sha256):
+            raise SystemExit(f"Missing or invalid SHA-256 digest in PyPI metadata for {pkg_label} ({filename})")
+        hashes.append(sha256)
+    unique_hashes = sorted(set(hashes))
+    if not unique_hashes:
+        raise SystemExit(f"No valid bdist_wheel SHA-256 digests found in PyPI metadata for {pkg_label} ({source_url})")
+    return unique_hashes
+
+
+def main():
+    # 1. Fetch and validate Radicale metadata from PyPI JSON API.
+    radicale_data, radicale_url = fetch_pypi_json("Radicale", requested_ver)
+    radicale_info = radicale_data["info"]
+    radicale_ver = str(radicale_info.get("version") or "").strip()
+    if not SAFE_VER_RE.fullmatch(radicale_ver):
+        raise SystemExit(f"Invalid Radicale version in PyPI metadata: {radicale_ver!r}")
+    if requested_ver and radicale_ver != requested_ver:
+        raise SystemExit(
+            f"PyPI returned Radicale {radicale_ver}, which does not match requested AF_TARGET_VERSION {requested_ver}"
+        )
+
+    radicale_req_py = str(radicale_info.get("requires_python") or "").strip()
+    if radicale_req_py and not version_satisfies(host_py_full, radicale_req_py):
+        raise SystemExit(
+            f"Host Python {host_py_full} does not satisfy Radicale {radicale_ver} requires_python ({radicale_req_py})"
+        )
+
+    resolved = {}
+    resolved["radicale"] = {
+        "version": radicale_ver,
+        "hashes": extract_wheel_hashes(radicale_data, f"radicale=={radicale_ver}", radicale_url),
+    }
+
+    # 2. Validate Radicale's runtime dependencies + bcrypt extra against PINNED_DEPENDENCIES.
+    queue = []
+    seen = set()
+
+    def check_and_enqueue_deps(parent_name: str, parent_ver: str, requires_dist, active_extras: tuple[str, ...]):
+        if requires_dist is None:
+            return
+        if not isinstance(requires_dist, list):
+            raise SystemExit(f"Invalid requires_dist metadata for {parent_name}=={parent_ver}")
+        for raw_req in requires_dist:
+            if not isinstance(raw_req, str) or not raw_req.strip():
+                continue
+            dep_name, dep_extras, spec, marker = parse_requires_dist(raw_req)
+            if not SAFE_NAME_RE.fullmatch(dep_name):
+                raise SystemExit(f"Unsafe dependency name in {parent_name}=={parent_ver}: {raw_req!r}")
+            if marker:
+                active = any(eval_marker(marker, ext) for ext in active_extras)
+            else:
+                active = True
+            if not active:
+                continue
+            if dep_extras:
+                raise SystemExit(
+                    f"Unsupported extras [{', '.join(dep_extras)}] requested on active dependency "
+                    f"{dep_name} by {parent_name}=={parent_ver} (from {raw_req!r}); failing closed."
+                )
+            if dep_name not in PINNED_DEPENDENCIES:
+                raise SystemExit(
+                    f"Unpinned runtime dependency required by {parent_name}=={parent_ver}: "
+                    f"{dep_name} (from {raw_req!r}). Refusing to install unreviewed dependency; "
+                    f"update PINNED_DEPENDENCIES in installpackage-radicale after security review."
+                )
+            pinned_ver = PINNED_DEPENDENCIES[dep_name]
+            if spec and not version_satisfies(pinned_ver, spec):
+                raise SystemExit(
+                    f"Pinned dependency {dep_name}=={pinned_ver} does not satisfy "
+                    f"{parent_name}=={parent_ver} constraint ({raw_req!r})."
+                )
+            if dep_name not in seen:
+                seen.add(dep_name)
+                queue.append(dep_name)
+
+    # Include core runtime deps (extra == "") plus Radicale's bcrypt extra (extra == "bcrypt").
+    check_and_enqueue_deps("radicale", radicale_ver, radicale_info.get("requires_dist"), ("", "bcrypt"))
+
+    # Ensure bcrypt is always included for htpasswd_encryption = bcrypt even if a
+    # Radicale release omits the optional bcrypt extra metadata.
+    if "bcrypt" not in seen:
+        seen.add("bcrypt")
+        queue.append("bcrypt")
+
+    # 3. Recursively fetch PyPI JSON + SHA-256 wheel hashes for every transitive dependency.
+    while queue:
+        dep_name = queue.pop(0)
+        dep_ver = PINNED_DEPENDENCIES[dep_name]
+        dep_data, dep_url = fetch_pypi_json(dep_name, dep_ver)
+        dep_info = dep_data["info"]
+        got_ver = str(dep_info.get("version") or "").strip()
+        if got_ver != dep_ver:
+            raise SystemExit(
+                f"PyPI returned {dep_name}=={got_ver}, expected pinned {dep_name}=={dep_ver}"
+            )
+        dep_req_py = str(dep_info.get("requires_python") or "").strip()
+        if dep_req_py and not version_satisfies(host_py_full, dep_req_py):
+            raise SystemExit(
+                f"Host Python {host_py_full} does not satisfy {dep_name}=={dep_ver} requires_python ({dep_req_py})"
+            )
+        resolved[dep_name] = {
+            "version": dep_ver,
+            "hashes": extract_wheel_hashes(dep_data, f"{dep_name}=={dep_ver}", dep_url),
+        }
+        check_and_enqueue_deps(dep_name, dep_ver, dep_info.get("requires_dist"), ("",))
+
+    # 4. Emit hashed requirements file for `pip install --require-hashes --no-deps --only-binary=:all:`.
+    lines = [
+        "# Generated from PyPI JSON API (https://pypi.org/pypi/<name>/<version>/json)",
+        f"# Target: radicale=={radicale_ver} (Python {host_py_full})",
+    ]
+    ordered_names = ["radicale"] + sorted(k for k in resolved if k != "radicale")
+    for pkg in ordered_names:
+        entry = resolved[pkg]
+        hash_lines = " \\\n".join(f"    --hash=sha256:{h}" for h in entry["hashes"])
+        lines.append(f"{pkg}=={entry['version']} \\\n{hash_lines}")
+
+    out_fd = os.open(req_out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    wrapped = False
+    try:
+        os.fchmod(out_fd, 0o600)
+        with os.fdopen(out_fd, "w", encoding="utf-8") as fh:
+            wrapped = True
+            fh.write("\n".join(lines) + "\n")
+    except Exception:
+        if not wrapped:
+            try:
+                os.close(out_fd)
+            except OSError:
+                pass
+        raise
+
+    print(radicale_ver)
+
+
+try:
+    main()
+except ValueError as exc:
+    raise SystemExit(f"Radicale dependency resolution failed: {exc}")
+PYRESOLVE
+)" || {
+    print_error "Failed to resolve and verify Radicale PyPI dependency hashes."
+    exit 1
+}
+
+if [[ -z "$RADICALE_VERSION" || "$RADICALE_VERSION" == *$'\n'* ]]; then
+    print_error "Resolved Radicale version is empty or invalid."
+    exit 1
+fi
+
+# Enforce PEP 440 downgrade guard BEFORE creating the venv or stopping the active service.
+# Uses PEP 440 semantics (so e.g. 3.10.0rc1 -> 3.10.0 is recognized as an upgrade,
+# whereas dpkg --compare-versions wrongly ranks 3.10.0rc1 above 3.10.0).
+if [[ -n "$EXISTING_INSTALLED_VER" && "${AF_ALLOW_DOWNGRADE:-0}" != "1" ]]; then
+    if ! python3 -I - "$EXISTING_INSTALLED_VER" "$RADICALE_VERSION" <<'PYPEP440CMP' 9>&-
+from __future__ import annotations
+import re, sys
+
+PEP440_RE = re.compile(
+    r"^(?:(?P<epoch>[0-9]+)!)?"
+    r"(?P<release>[0-9]+(?:\.[0-9]+)*)"
+    r"(?:[-_.]?(?P<pre_l>a|alpha|b|beta|c|pre|preview|rc)[-_.]?(?P<pre_n>[0-9]*))?"
+    r"(?:(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]*)))?"
+    r"(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]*))?"
+    r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$",
+    re.IGNORECASE,
+)
+
+def parse_pep440(raw: str):
+    s = raw.strip().lstrip("vV")
+    m = PEP440_RE.fullmatch(s)
+    if not m:
+        raise ValueError(f"Unsupported PEP 440 version string: {raw!r}")
+    epoch = int(m.group("epoch")) if m.group("epoch") is not None else 0
+    release = [int(x) for x in m.group("release").split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    pre_l = m.group("pre_l")
+    pre_n = int(m.group("pre_n") or "0") if pre_l is not None else 0
+    if m.group("post_n1") is not None:
+        post_n = int(m.group("post_n1"))
+    elif m.group("post_l") is not None:
+        post_n = int(m.group("post_n2") or "0")
+    else:
+        post_n = -1
+    dev_n = int(m.group("dev_n") or "0") if m.group("dev_l") is not None else -1
+
+    if pre_l is None and post_n < 0 and dev_n >= 0:
+        stage = (0, dev_n, 0, 0)
+    elif pre_l is not None:
+        pl = pre_l.lower()
+        rank = 1 if pl in ("a", "alpha") else (2 if pl in ("b", "beta") else 3)
+        if post_n >= 0:
+            stage = (rank, pre_n, 2, post_n, 0 if dev_n >= 0 else 1, dev_n if dev_n >= 0 else 0)
+        elif dev_n >= 0:
+            stage = (rank, pre_n, 0, dev_n)
+        else:
+            stage = (rank, pre_n, 1, 0)
+    elif post_n >= 0:
+        stage = (5, post_n, 0 if dev_n >= 0 else 1, dev_n if dev_n >= 0 else 0)
+    else:
+        stage = (4, 0, 1, 0)
+    return (epoch, tuple(release), stage)
+
+old_raw, new_raw = sys.argv[1], sys.argv[2]
+try:
+    old_v = parse_pep440(old_raw)
+    new_v = parse_pep440(new_raw)
+except ValueError as exc:
+    sys.stderr.write(f"Version comparison failed: {exc}\n")
+    raise SystemExit(1)
+
+if new_v < old_v:
+    sys.stderr.write(
+        f"Refusing to downgrade Radicale from {old_raw} to {new_raw} under PEP 440 ordering (set AF_ALLOW_DOWNGRADE=1 to override).\n"
+    )
+    raise SystemExit(1)
+PYPEP440CMP
+    then
+        print_error "Refusing to downgrade ${APP_LABEL} from ${EXISTING_INSTALLED_VER} to ${RADICALE_VERSION}."
+        exit 1
+    fi
+elif [[ -n "$EXISTING_INSTALLED_VER" && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ]]; then
+    log_warn "AF_ALLOW_DOWNGRADE=1 set; bypassing PEP 440 downgrade check (${EXISTING_INSTALLED_VER} -> ${RADICALE_VERSION})."
+fi
+
+report_progress 45 "Creating root-owned staged Python virtualenv and installing ${APP_LABEL} ${RADICALE_VERSION} with verified hashes..."
+STAGE_BASE="$(mktemp -d /opt/.af-radicale-build.XXXXXX)"
+chmod 0700 "$STAGE_BASE"
+printf '%s\n' "$PACKAGE_NAME" > "${STAGE_BASE}/.af-archive-owner"
+chmod 0600 "${STAGE_BASE}/.af-archive-owner"
+STAGE_BUILD="${STAGE_BASE}/build"
+STAGE_HOME="${STAGE_BASE}/home"
+STAGE_TMP="${STAGE_BASE}/tmp"
+STAGE_CACHE="${STAGE_BASE}/pip-cache"
+mkdir -p -m 0700 "$STAGE_BUILD" "$STAGE_HOME" "$STAGE_TMP" "$STAGE_CACHE"
+install -m 0600 -- "$REQ_FILE" "${STAGE_BASE}/requirements.txt"
+
+# Build isolated venv as root in a root-only 0700 staging directory with a
+# scrubbed environment and Python -I. With --require-hashes --only-binary=:all:
+# --no-deps, pip unpacks verified prebuilt wheels and runs zero package code.
+af_logged run_scrubbed_build python3 -I -m venv "${STAGE_BUILD}/.venv"
+af_logged run_scrubbed_build --with-proxies "${STAGE_BUILD}/.venv/bin/python" -I -m pip install \
+    --no-cache-dir \
+    --disable-pip-version-check \
+    --require-hashes \
+    --no-deps \
+    --only-binary=:all: \
+    -r "${STAGE_BASE}/requirements.txt"
+
+INSTALLED_VER="$(run_scrubbed_build "${STAGE_BUILD}/.venv/bin/python" -I -c "import importlib.metadata; print(importlib.metadata.version('radicale'))" 2>/dev/null || true)"
+INSTALLED_VER="${INSTALLED_VER%%$'\n'*}"
+INSTALLED_VER="$(af_strip_version_prefix "$INSTALLED_VER")"
+if [[ -z "$INSTALLED_VER" ]]; then
+    print_error "Failed to extract installed radicale version from ${STAGE_BUILD}/.venv."
+    exit 1
+fi
+if [[ "$INSTALLED_VER" != "$RADICALE_VERSION" ]]; then
+    print_error "Installed radicale version (${INSTALLED_VER}) does not match verified PyPI version (${RADICALE_VERSION})."
+    exit 1
+fi
+
+# Relocate staged venv paths (/opt/.af-radicale-build.*/build/.venv -> /opt/radicale/.venv)
+# inside the root-only 0700 stage using O_NOFOLLOW and atomic os.replace.
+python3 -I - "${STAGE_BUILD}/.venv" "${VENV_DIR}" <<'VENV_PYEOF' 9>&-
+from __future__ import annotations
+import os, pathlib, secrets, stat, sys
+
+old_venv, new_venv = sys.argv[1], sys.argv[2]
+old_bytes, new_bytes = old_venv.encode(), new_venv.encode()
+venv_dir = pathlib.PurePath(old_venv)
+
+def open_dir_nofollow(path: pathlib.PurePath) -> int:
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for comp in path.parts[1:]:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nxt
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+def rewrite_regular_atomic(dir_fd: int, name: str, transform):
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        return
+    rfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        rst = os.fstat(rfd)
+        if not stat.S_ISREG(rst.st_mode):
+            return
+        mode = stat.S_IMODE(rst.st_mode)
+        with os.fdopen(rfd, "rb") as fh:
+            rfd = -1
+            data = fh.read()
+    finally:
+        if rfd >= 0:
+            os.close(rfd)
+    updated = transform(data)
+    if updated == data:
+        return
+    tmp_name = f".{name}.af-reloc.{secrets.token_hex(8)}"
+    wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
+    wrapped = False
+    try:
+        os.fchmod(wfd, mode)
+        with os.fdopen(wfd, "wb") as out:
+            wrapped = True
+            out.write(updated)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except Exception:
+        if not wrapped:
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+vfd = open_dir_nofollow(venv_dir)
+try:
+    rewrite_regular_atomic(vfd, "pyvenv.cfg", lambda d: d.replace(old_bytes, new_bytes))
+    try:
+        bfd = os.open("bin", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=vfd)
+    except FileNotFoundError:
+        bfd = -1
+    if bfd >= 0:
+        try:
+            for entry_name in os.listdir(bfd):
+                def _reloc_bin(data, fname=entry_name):
+                    if data.startswith(b"#!") and old_bytes in data.splitlines()[0]:
+                        first, sep, rest = data.partition(b"\n")
+                        return first.replace(old_bytes, new_bytes) + sep + rest
+                    if fname.startswith("activate"):
+                        return data.replace(old_bytes, new_bytes)
+                    return data
+                rewrite_regular_atomic(bfd, entry_name, _reloc_bin)
+        finally:
+            os.close(bfd)
+finally:
+    os.close(vfd)
+VENV_PYEOF
+
+chown -hRP root:root "$STAGE_BUILD"
+chmod -R go-w,a+rX "$STAGE_BUILD"
+
+report_progress 68 "Stopping active service, snapshotting state, and activating ${APP_LABEL} ${RADICALE_VERSION}..."
+if systemctl is-active --quiet "$SERVICE_UNIT" 2>/dev/null 9>&-; then
+    WAS_ACTIVE=true
+fi
+if systemctl is-enabled --quiet "$SERVICE_UNIT" 2>/dev/null 9>&-; then
+    WAS_ENABLED=true
+fi
+if [[ -e "$INSTALL_DIR" || -f "$UNIT_PATH" || "$WAS_ACTIVE" == true ]]; then
+    HAD_PREVIOUS=true
+fi
+
+# Stop the running service BEFORE root touches /var/lib/radicale or /etc/radicale.
+if [[ "$HAD_PREVIOUS" == true ]]; then
+    stop_systemd_unit "$SERVICE_UNIT" 9>&-
+    SERVICE_STOPPED=true
+fi
+
+# Re-validate all managed paths AFTER the service is stopped so a compromised
+# daemon cannot race symlink swaps into /var/lib/radicale or /etc/radicale.
+validate_config_paths \
+    "${INSTALL_DIR}/.af-version" \
+    "$CONFIG_FILE" \
+    "$MANAGED_MARKER" \
+    "$USERS_FILE" \
+    "$CREDS_RECEIPT" \
+    "$UNIT_PATH" \
+    "${DATA_DIR}/.af-data-root"
+
+if ! python3 -I - "$INSTALL_DIR" "$CONFIG_DIR" "$DATA_DIR" "$COLLECTIONS_DIR" <<'PYPOSTSTOP' 9>&-
+from __future__ import annotations
+import errno, os, pathlib, stat, sys
+
+for raw in sys.argv[1:]:
+    p = pathlib.PurePath(raw)
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for comp in p.parts[1:]:
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SystemExit(f"Refusing symlink or non-directory component {comp!r} in managed path {raw}")
+                raise
+            os.close(dfd)
+            dfd = nxt
+    finally:
+        os.close(dfd)
+PYPOSTSTOP
+then
+    print_error "Refusing unsafe or symlinked Radicale path detected after stopping service."
+    exit 1
+fi
+
+# Record pre-existing directories BEFORE snapshotting or mutating so a failed FRESH
+# install cleans up only what THIS run created (never touching pre-existing retained state).
+[[ -e "$CONFIG_DIR" || -L "$CONFIG_DIR" ]] && PREEXISTING_CONFIG_DIR=true
+[[ -e "$DATA_DIR" || -L "$DATA_DIR" ]] && PREEXISTING_DATA_DIR=true
+[[ -e "$COLLECTIONS_DIR" || -L "$COLLECTIONS_DIR" ]] && PREEXISTING_COLLECTIONS_DIR=true
+
+validate_config_paths /var/backups/.af-backup-root
+BACKUP_DIR="$(mktemp -d /var/backups/aetherflow-radicale.XXXXXX)"
+chmod 0700 "$BACKUP_DIR"
+
+# Snapshot /etc/radicale and af-radicale.service for rollback; collections under
+# /var/lib/radicale/collections remain untouched.
+snapshot_app_state "$BACKUP_DIR" "$CONFIG_DIR" "$UNIT_PATH"
+# PEP 440 downgrade check already passed above; pass AF_ALLOW_DOWNGRADE=1 to
+# queue_app_version so dpkg --compare-versions does not reject valid PEP 440
+# pre-release -> final upgrades (e.g. 3.10.0rc1 -> 3.10.0).
+AF_ALLOW_DOWNGRADE=1 queue_app_version "${INSTALL_DIR}/.af-version" "$RADICALE_VERSION" "$STAGE_BUILD" "$BACKUP_DIR"
+SNAPSHOT_READY=true
+
+# Keep app-tree rollback backup on /opt (same filesystem as /opt/radicale) so
+# both swap and rollback are atomic O(1) rename(2) operations.
+if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
+    if [[ -L "$INSTALL_DIR" ]]; then
+        print_error "Refusing symlinked install directory: ${INSTALL_DIR}"
+        exit 1
+    fi
+    APP_BACKUP_DIR="$(mktemp -d /opt/radicale.af-backup.XXXXXX)"
+    chmod 0700 "$APP_BACKUP_DIR"
+    printf '%s\n' "$PACKAGE_NAME" > "${APP_BACKUP_DIR}/.af-archive-owner"
+    chmod 0600 "${APP_BACKUP_DIR}/.af-archive-owner"
+    APP_MOVED=true
+    mv -T -- "$INSTALL_DIR" "${APP_BACKUP_DIR}/app"
+fi
+APP_ACTIVATED=true
+mv -T -- "$STAGE_BUILD" "$INSTALL_DIR"
+rm -rf -- "$STAGE_BASE"
+STAGE_BASE=""
+
+report_progress 78 "Configuring ${APP_LABEL} server, authentication, and storage..."
+
+if ! id -u "$APP_USER" >/dev/null 2>&1 9>&-; then
+    useradd --system --user-group --no-create-home --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$APP_USER" 2>/dev/null 9>&- || \
+    useradd --system --user-group --no-create-home --home-dir "$DATA_DIR" --shell /bin/false "$APP_USER" 9>&-
+    CREATED_USER=true
+fi
+
+# Create/verify /etc/radicale, /var/lib/radicale, and /var/lib/radicale/collections
+# strictly via O_DIRECTORY | O_NOFOLLOW file descriptors (never path-based chown/chmod).
+DIRS_SETUP_STARTED=true
+python3 -I - "$APP_USER" "$CONFIG_DIR" "$DATA_DIR" "$COLLECTIONS_DIR" <<'PYDIRS' 9>&-
+from __future__ import annotations
+import errno, grp, os, pathlib, pwd, stat, sys
+from typing import Tuple
+
+app_user, config_dir, data_dir, collections_dir = sys.argv[1:5]
+is_root = os.geteuid() == 0
+if is_root:
+    pw = pwd.getpwnam(app_user)
+    gr = grp.getgrnam(app_user)
+    app_uid, app_gid = pw.pw_uid, gr.gr_gid
+else:
+    app_uid, app_gid = -1, -1
+
+def ensure_dir_fd(path_str: str, owner_uid: int, owner_gid: int, mode: int, allowed_existing_uids: Tuple[int, ...]):
+    p = pathlib.PurePath(path_str)
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        parts = p.parts[1:]
+        created_leaf = False
+        for idx, comp in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except FileNotFoundError:
+                if not is_last:
+                    raise SystemExit(f"Parent directory missing for {path_str}: {comp}")
+                os.mkdir(comp, mode, dir_fd=dfd)
+                created_leaf = True
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SystemExit(f"Refusing symlink or non-directory component {comp!r} in {path_str}")
+                raise
+            os.close(dfd)
+            dfd = nxt
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"Refusing non-directory path: {path_str}")
+        if is_root and not created_leaf and st.st_uid not in allowed_existing_uids:
+            raise SystemExit(
+                f"Refusing directory {path_str} with unexpected owner uid={st.st_uid} (expected one of {allowed_existing_uids})"
+            )
+        if is_root:
+            os.fchown(dfd, owner_uid, owner_gid)
+        os.fchmod(dfd, mode)
+    finally:
+        os.close(dfd)
+
+ensure_dir_fd(config_dir, 0, app_gid, 0o750, (0,))
+ensure_dir_fd(data_dir, app_uid, app_gid, 0o750, (0, app_uid))
+ensure_dir_fd(collections_dir, app_uid, app_gid, 0o750, (0, app_uid))
+PYDIRS
+
+enforce_safe_file_meta() {
+    local target_file="$1" owner_kind="$2" group_kind="$3" mode_octal="$4"
+    python3 -I - "$target_file" "$APP_USER" "$owner_kind" "$group_kind" "$mode_octal" <<'PYFMETA' 9>&-
+from __future__ import annotations
+import errno, grp, os, pathlib, pwd, stat, sys
+
+path_str, app_user, owner_kind, group_kind, mode_str = sys.argv[1:6]
+mode = int(mode_str, 8)
+is_root = os.geteuid() == 0
+
+p = pathlib.PurePath(path_str)
+dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for comp in p.parts[1:-1]:
+        try:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SystemExit(f"Refusing symlink/non-directory component {comp!r} in {path_str}")
+            raise
+        os.close(dfd)
+        dfd = nxt
+    try:
+        fd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(f"Refusing symlinked managed file: {path_str}")
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing non-regular or hardlinked managed file: {path_str}")
+        if is_root:
+            uid = 0 if owner_kind == "root" else pwd.getpwnam(app_user).pw_uid
+            gid = 0 if group_kind == "root" else grp.getgrnam(app_user).gr_gid
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dfd)
+PYFMETA
+}
+
+# Re-evaluate hosts policy after stop to capture final BIND_ADDRESS, APP_PORT,
+# PRIMARY_HOST_PORT, and HOSTS_VALUE (preserving extra loopback listeners).
+HOSTS_JSON="$(resolve_hosts_policy "$CONFIG_FILE" "$MANAGED_MARKER" "$CANONICAL_AF_BIND" "$APP_PORT" "$PORT_EXPLICIT" "$HAS_AF_OWNERSHIP_RECEIPT" "${AF_ADOPT_EXISTING_CONFIG:-0}" "$DATA_DIR")"
+BIND_ADDRESS="$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["bind_address"])' "$HOSTS_JSON" 9>&-)"
+APP_PORT="$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["port"])' "$HOSTS_JSON" 9>&-)"
+HOST_PORT="$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["primary_host_port"])' "$HOSTS_JSON" 9>&-)"
+HOSTS_VALUE="$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["hosts_value"])' "$HOSTS_JSON" 9>&-)"
+AUTH_MISMATCH_WARN="$(python3 -I -c 'import json,sys; print("true" if json.loads(sys.argv[1])["auth_mismatch_warn"] else "false")' "$HOSTS_JSON" 9>&-)"
+PROMOTED_PRIMARY_WARN="$(python3 -I -c 'import json,sys; print("true" if json.loads(sys.argv[1])["promoted_primary_warn"] else "false")' "$HOSTS_JSON" 9>&-)"
+export AF_APP_PORT="$APP_PORT"
+
+if [[ "$PROMOTED_PRIMARY_WARN" == "true" ]]; then
+    log_warn "Normalized ${CONFIG_FILE} [server] hosts to use primary listener ${HOST_PORT} for AetherFlow Apache gateway compatibility while preserving extra loopback listeners (${HOSTS_VALUE})."
+fi
+if [[ "$AUTH_MISMATCH_WARN" == "true" ]]; then
+    log_warn "Preserved existing ${CONFIG_FILE} whose [auth] section does not point to htpasswd ${USERS_FILE}; managed users in ${USERS_FILE} will only be active if [auth] uses htpasswd with ${USERS_FILE}."
+fi
+
+# Write fresh /etc/radicale/config or rewrite ONLY [server] hosts on update/reinstall
+# using the exact same update_hosts_only() implementation validated during preflight.
+{
+    _radicale_hosts_py_lib
+    cat <<'PYCFG'
+cfg_path = sys.argv[1]
+hosts_value = os.environ["AF_RADICALE_HOSTS_VALUE"]
+users_file = os.environ["AF_RADICALE_USERS_FILE"]
+collections_dir = os.environ["AF_RADICALE_COLLECTIONS_DIR"]
+
+fresh_config = (
+    f"{AF_CONFIG_HEADER_MARKER}\n"
+    "# Bound to loopback behind the AetherFlow Apache2 subdomain gateway.\n"
+    "\n"
+    "[server]\n"
+    f"hosts = {hosts_value}\n"
+    "max_connections = 20\n"
+    "max_content_length = 100000000\n"
+    "timeout = 30\n"
+    "delay_on_error = 1\n"
+    "\n"
+    "[encoding]\n"
+    "request = utf-8\n"
+    "stock = utf-8\n"
+    "\n"
+    "[auth]\n"
+    "type = htpasswd\n"
+    f"htpasswd_filename = {users_file}\n"
+    "htpasswd_encryption = bcrypt\n"
+    "cache_logins = True\n"
+    "delay = 1\n"
+    "failed_auth_delay_min = 0.5\n"
+    "failed_auth_delay_max = 3.0\n"
+    "concurrency_limit_enabled = True\n"
+    "\n"
+    "[rights]\n"
+    "type = owner_only\n"
+    "\n"
+    "[storage]\n"
+    "type = multifilesystem\n"
+    f"filesystem_folder = {collections_dir}\n"
+    "filesystem_fsync = True\n"
+    "\n"
+    "[web]\n"
+    "type = internal\n"
+    "\n"
+    "[logging]\n"
+    "level = info\n"
+    "mask_passwords = True\n"
+)
+
+with ManagedConfig(cfg_path, create_parents=True) as config:
+    if config.metadata is None:
+        config.write_text(fresh_config, 0o640)
+    else:
+        existing = config.read_text()
+        _existing_bom, existing_body = _normalize_config_text(existing)
+        if not existing_body.strip():
+            config.write_text(fresh_config, 0o640)
+        else:
+            config.write_text(update_hosts_only(existing, hosts_value), 0o640)
+PYCFG
+} | AF_RADICALE_HOSTS_VALUE="$HOSTS_VALUE" \
+    AF_RADICALE_USERS_FILE="$USERS_FILE" \
+    AF_RADICALE_COLLECTIONS_DIR="$COLLECTIONS_DIR" \
+    safe_config_python "$CONFIG_FILE" 9>&-
+
+enforce_safe_file_meta "$CONFIG_FILE" root "$APP_USER" 0640
+
+# Record root-only AetherFlow ownership marker in /etc/radicale/.af-managed so
+# future updates and removals recognize this config directory even if operator edits
+# strip the header comment from /etc/radicale/config.
+(
+    umask 077
+    printf '%s\n' "$PACKAGE_NAME" | write_config_file "$MANAGED_MARKER" 0600 9>&-
+)
+enforce_safe_file_meta "$MANAGED_MARKER" root root 0600
+
+# Determine whether /etc/radicale/users already contains user entries.
+USERS_HAS_ENTRIES=false
+if [[ -f "$USERS_FILE" && ! -L "$USERS_FILE" ]]; then
+    if safe_config_python "$USERS_FILE" <<'PYCHK' 9>&-
+import sys
+raw = safe_read_text(sys.argv[1])
+for line in raw.splitlines():
+    s = line.strip()
+    if s and not s.startswith("#") and ":" in s:
+        raise SystemExit(0)
+raise SystemExit(1)
+PYCHK
+    then
+        USERS_HAS_ENTRIES=true
+    fi
+fi
+
+KEEP_SECRETS_RAW="${AF_KEEP_EXISTING_SECRETS:-}"
+KEEP_SECRETS_LOWER="${KEEP_SECRETS_RAW,,}"
+KEEP_SECRETS=false
+case "$KEEP_SECRETS_LOWER" in
+    1|true|yes|on) KEEP_SECRETS=true ;;
+esac
+
+ROTATE_PASSWORD=false
+if [[ "$USERS_HAS_ENTRIES" == false ]]; then
+    if [[ "$AUTH_MISMATCH_WARN" == "true" && -z "$EXPLICIT_PASS" && "${AF_FORCE_PASSWORD_ROTATION:-0}" != "1" ]]; then
+        log_warn "Skipping automatic htpasswd user and credentials.txt provisioning because ${CONFIG_FILE} [auth] does not use htpasswd with ${USERS_FILE}."
+    else
+        ROTATE_PASSWORD=true
+    fi
+elif [[ "$KEEP_SECRETS" == false ]] && { [[ -n "$EXPLICIT_PASS" ]] || [[ "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; }; then
+    ROTATE_PASSWORD=true
+fi
+
+if [[ "$ROTATE_PASSWORD" == true ]]; then
+    GENERATED_PASS=false
+    if [[ -n "$EXPLICIT_PASS" ]]; then
+        RADICALE_PASS="$EXPLICIT_PASS"
+    else
+        # 24 random bytes -> 32 URL-safe chars (~192 bits entropy, within bcrypt's 72-byte limit).
+        RADICALE_PASS="$(umask 077; openssl rand -base64 24 9>&- | tr '+/' '-_' | tr -d '=\r\n')"
+        if [[ -z "$RADICALE_PASS" ]]; then
+            print_error "Failed to generate random Radicale password."
+            exit 1
+        fi
+        GENERATED_PASS=true
+    fi
+
+    # Hash password using the root-owned, hash-verified venv Python with -I and a
+    # scrubbed environment, reading raw password bytes from stdin (never on argv
+    # or in logs). Truncates to 72 UTF-8 bytes to match Radicale's BCRYPT_MAX_PWLEN.
+    BCRYPT_HASH_PY='import sys, bcrypt
+raw = sys.stdin.buffer.read()
+if not raw or any(b in raw for b in (b"\n", b"\r", b"\x00")):
+    raise SystemExit("Invalid Radicale password input")
+if len(raw) > 72:
+    raw = raw[:72]
+digest = bcrypt.hashpw(raw, bcrypt.gensalt(rounds=12)).decode("ascii")
+if not digest.startswith("$2") or len(digest) != 60:
+    raise SystemExit("Unexpected bcrypt hash format")
+sys.stdout.write(digest + "\n")'
+
+    USER_HASH="$(printf '%s' "$RADICALE_PASS" | env -i \
+        PATH="/usr/sbin:/usr/bin:/sbin:/bin" \
+        LANG="C.UTF-8" \
+        LC_ALL="C.UTF-8" \
+        PYTHONNOUSERSITE="1" \
+        PYTHONSAFEPATH="1" \
+        PYTHONDONTWRITEBYTECODE="1" \
+        "${VENV_DIR}/bin/python" -I -c "$BCRYPT_HASH_PY" 9>&-)" || {
+        print_error "Failed to hash Radicale user password with bcrypt."
+        exit 1
+    }
+    if [[ -z "$USER_HASH" || "$USER_HASH" != \$2* ]]; then
+        print_error "Refusing non-bcrypt Radicale htpasswd hash."
+        exit 1
+    fi
+
+    (
+        umask 077
+        AF_RADICALE_USER="$ADMIN_USER" \
+        AF_RADICALE_HASH="$USER_HASH" \
+        safe_config_python "$USERS_FILE" <<'PYUSERS' 9>&-
+import os, sys
+
+users_path = sys.argv[1]
+username = os.environ.pop("AF_RADICALE_USER")
+pw_hash = os.environ.pop("AF_RADICALE_HASH")
+
+with ManagedConfig(users_path, create_parents=True) as config:
+    if config.metadata is None:
+        content = f"# Radicale htpasswd users (bcrypt)\n{username}:{pw_hash}\n"
+    else:
+        existing = config.read_text()
+        lines = existing.splitlines(keepends=True)
+        out = []
+        replaced = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and ":" in stripped:
+                existing_user, _ = stripped.split(":", 1)
+                if existing_user == username:
+                    if not replaced:
+                        out.append(f"{username}:{pw_hash}\n")
+                        replaced = True
+                    continue
+            out.append(line)
+        if not replaced:
+            if out and not out[-1].endswith("\n"):
+                out[-1] += "\n"
+            out.append(f"{username}:{pw_hash}\n")
+        content = "".join(out)
+    config.write_text(content, 0o640)
+PYUSERS
+    )
+
+    if [[ "$GENERATED_PASS" == true ]]; then
+        (
+            umask 077
+            printf 'Radicale Username: %s\nRadicale Password: %s\n' "$ADMIN_USER" "$RADICALE_PASS" \
+                | write_config_file "$CREDS_RECEIPT" 0600 9>&-
+        )
+        enforce_safe_file_meta "$CREDS_RECEIPT" root root 0600
+    elif [[ -f "$CREDS_RECEIPT" && ! -L "$CREDS_RECEIPT" ]]; then
+        # Explicit password was supplied; remove stale generated-password receipt.
+        rm -f -- "$CREDS_RECEIPT"
+    fi
+    unset RADICALE_PASS USER_HASH
+fi
+unset EXPLICIT_PASS
+
+if [[ -e "$USERS_FILE" || -L "$USERS_FILE" ]]; then
+    enforce_safe_file_meta "$USERS_FILE" root "$APP_USER" 0640
+fi
+
+report_progress 86 "Configuring and starting ${SERVICE_UNIT} on ${HOSTS_VALUE}..."
+# Note: MemoryDenyWriteExecute is omitted for the Python sandbox profile.
+write_config_file "$UNIT_PATH" 0644 <<EOF 9>&-
+[Unit]
+Description=Radicale CalDAV and CardDAV Server (AetherFlow Managed)
+Documentation=https://radicale.org/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_USER}
+WorkingDirectory=${DATA_DIR}
+Environment="PYTHONUNBUFFERED=1"
+Environment="RADICALE_LOG_FORMAT=journal"
+ExecStart=${VENV_DIR}/bin/python -I -m radicale --config ${CONFIG_FILE}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ReadWritePaths=${DATA_DIR}
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload 9>&-
+ENABLE_ATTEMPTED=true
+af_logged systemctl enable "$SERVICE_UNIT" 9>&-
+af_logged systemctl restart "$SERVICE_UNIT" 9>&-
+
+# The AetherFlow Apache gateway always proxies to 127.0.0.1:<port>, so readiness
+# always probes 127.0.0.1:<port> even when extra loopback listeners are configured.
+report_progress 92 "Waiting for ${APP_LABEL} readiness at http://127.0.0.1:${APP_PORT}/.web/..."
+wait_for_service_ready "$SERVICE_UNIT" "$APP_PORT" "http://127.0.0.1:${APP_PORT}/.web/" "$RADICALE_READY_ATTEMPTS" 9>&-
+
+AF_ALLOW_DOWNGRADE=1 commit_app_versions
+write_lock "$PACKAGE_NAME"
+INSTALL_COMMITTED=true
+rm -rf -- "$BACKUP_DIR" || log_warn "Could not remove temporary backup directory ${BACKUP_DIR}; installation is committed."
+BACKUP_DIR=""
+if [[ -n "$APP_BACKUP_DIR" && -e "$APP_BACKUP_DIR" ]]; then
+    rm -rf -- "$APP_BACKUP_DIR" || log_warn "Could not remove previous app backup directory ${APP_BACKUP_DIR}; installation is committed."
+fi
+APP_BACKUP_DIR=""
+cleanup_stale_opt_dirs "$OPT_PARENT_DIR" true true || \
+    log_warn "Could not remove one or more stale Radicale staging/backup directories under ${OPT_PARENT_DIR}; installation is committed."
+
+report_progress 100 "${APP_LABEL} ${RADICALE_VERSION} installed and running on ${HOSTS_VALUE}."
+log_info "${PACKAGE_NAME} ${ACTION} completed successfully (version ${RADICALE_VERSION})."

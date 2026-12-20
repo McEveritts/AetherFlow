@@ -1,0 +1,377 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Owncast
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="owncast"
+SERVICE_NAME="af-owncast"
+BOOTSTRAP_UNIT_PREFIX="af-owncast-bootstrap"
+BOOTSTRAP_HOLDER_DIR="/run/af-owncast-bootstrap"
+APP_USER="owncast"
+APP_DIR="/opt/owncast"
+STATE_DIR="/var/lib/owncast"
+CONFIG_DIR="/etc/owncast"
+ACCOUNT_RECEIPT_FILE="${CONFIG_DIR}/.af-account-created"
+GUARD_DIR="/var/lib/aetherflow-guards"
+START_REFUSED_SENTINEL="${GUARD_DIR}/owncast.start-refused"
+# Ignore AF_PROC_ROOT outside isolated test fixtures (R3-7).
+PROC_ROOT="/proc"
+if [[ -n "${AETHERFLOW_INSTALL_ROOT:-}" && "$STATE_DIR" == "${AETHERFLOW_INSTALL_ROOT%/}/"* ]]; then
+    PROC_ROOT="${AF_PROC_ROOT:-/proc}"
+fi
+
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+owncast_stop_bootstrap_units() {
+    local line="" unit="" norm="" attempt=0 stopped=false all_stopped=true
+    local -a candidates=("${BOOTSTRAP_UNIT_PREFIX}.service")
+    local list_out=""
+    list_out="$(systemctl list-units --all --no-legend --plain -- "${BOOTSTRAP_UNIT_PREFIX}*.service" 2>/dev/null || true)"
+    while IFS= read -r line; do
+        unit="${line%% *}"
+        [[ "$unit" == "${BOOTSTRAP_UNIT_PREFIX}"*.service ]] || continue
+        candidates+=("$unit")
+    done <<< "$list_out"
+
+    local seen="|"
+    for unit in "${candidates[@]}"; do
+        [[ -n "$unit" ]] || continue
+        norm="$unit"
+        [[ "$norm" == *.service ]] || norm="${norm}.service"
+        if [[ "$seen" == *"|${norm}|"* ]]; then
+            continue
+        fi
+        seen+="${norm}|"
+        af_logged systemctl stop "$norm" 2>/dev/null || true
+        stopped=false
+        for ((attempt = 1; attempt <= 15; attempt++)); do
+            if ! systemctl is-active --quiet "$norm" 2>/dev/null; then
+                stopped=true
+                break
+            fi
+            sleep 1
+        done
+        if [[ "$stopped" != true ]]; then
+            af_logged systemctl kill -s SIGKILL "$norm" 2>/dev/null || true
+            for ((attempt = 1; attempt <= 15; attempt++)); do
+                if ! systemctl is-active --quiet "$norm" 2>/dev/null; then
+                    stopped=true
+                    break
+                fi
+                sleep 1
+            done
+        fi
+        af_logged systemctl reset-failed "$norm" 2>/dev/null || true
+        if [[ "$stopped" != true ]]; then
+            print_error "Owncast bootstrap unit ${norm} is still active and could not be stopped."
+            all_stopped=false
+        fi
+    done
+    [[ "$all_stopped" == true ]]
+}
+
+owncast_read_pid_stat_info() {
+    local pid="$1" proc_dir="${2:-$PROC_ROOT}"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    python3 -I - "$proc_dir" "$pid" <<'PYEOF'
+import pathlib
+import sys
+
+proc_dir, pid_str = sys.argv[1:3]
+stat_path = pathlib.Path(proc_dir) / pid_str / "stat"
+try:
+    text = stat_path.read_text(encoding="utf-8", errors="replace")
+except OSError:
+    raise SystemExit(1)
+rparen = text.rfind(")")
+if rparen == -1:
+    raise SystemExit(1)
+fields = text[rparen + 2:].split()
+if len(fields) <= 19:
+    raise SystemExit(1)
+state = fields[0]
+starttime = fields[19]
+if not starttime.isdigit():
+    raise SystemExit(1)
+print(f"{state} {starttime}")
+PYEOF
+}
+
+owncast_holder_is_matching_alive() {
+    local pid="$1" expected_starttime="$2" expected_netns="$3"
+    local stat_info="" cur_state="" cur_starttime="" cur_netns="" real_host_ns="" host_ns="" real_stat="" real_state=""
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ "$expected_starttime" =~ ^[0-9]+$ ]] || return 1
+    [[ "$expected_netns" =~ ^net:\[[0-9]+\]$ || "$expected_netns" == "pending" ]] || return 1
+
+    host_ns="$(readlink "${PROC_ROOT}/1/ns/net" 2>/dev/null || true)"
+    real_host_ns="$(readlink /proc/1/ns/net 2>/dev/null || true)"
+    if [[ "$expected_netns" != "pending" && ( ( -n "$host_ns" && "$expected_netns" == "$host_ns" ) || ( -n "$real_host_ns" && "$expected_netns" == "$real_host_ns" ) ) ]]; then
+        return 1
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+        return 1
+    fi
+    if [[ -r "/proc/${pid}/stat" ]]; then
+        real_stat="$(owncast_read_pid_stat_info "$pid" "/proc" 2>/dev/null || true)"
+        real_state="${real_stat%% *}"
+        if [[ "$real_state" == "Z" ]]; then
+            return 1
+        fi
+    fi
+
+    stat_info="$(owncast_read_pid_stat_info "$pid" "$PROC_ROOT" 2>/dev/null || true)"
+    if [[ -z "$stat_info" && "$expected_netns" == "pending" && -r "/proc/${pid}/stat" ]]; then
+        stat_info="$(owncast_read_pid_stat_info "$pid" "/proc" 2>/dev/null || true)"
+    fi
+    [[ -n "$stat_info" ]] || return 1
+    cur_state="${stat_info%% *}"
+    cur_starttime="${stat_info#* }"
+    if [[ "$cur_state" == "Z" || "$cur_starttime" != "$expected_starttime" ]]; then
+        return 1
+    fi
+
+    cur_netns="$(readlink "${PROC_ROOT}/${pid}/ns/net" 2>/dev/null || true)"
+    if [[ "$expected_netns" == "pending" ]]; then
+        if [[ "$cur_netns" =~ ^net:\[[0-9]+\]$ && ( -z "$host_ns" || "$cur_netns" != "$host_ns" ) && ( -z "$real_host_ns" || "$cur_netns" != "$real_host_ns" ) ]]; then
+            return 0
+        fi
+        local cur_cmd=""
+        cur_cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+        if [[ "$cur_cmd" == *"ip_nonlocal_bind"* && ( "$cur_cmd" == *"unshare"* || "$cur_cmd" == *"/bin/sh"* ) ]]; then
+            return 0
+        fi
+        return 1
+    fi
+    if [[ "$cur_netns" != "$expected_netns" ]]; then
+        return 1
+    fi
+    if [[ ( -n "$host_ns" && "$cur_netns" == "$host_ns" ) || ( -n "$real_host_ns" && "$cur_netns" == "$real_host_ns" ) ]]; then
+        return 1
+    fi
+    return 0
+}
+
+owncast_read_holder_meta() {
+    local meta_file="$1"
+    python3 -I - "$meta_file" <<'PYEOF'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+except OSError:
+    raise SystemExit(1)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit(1)
+    if os.geteuid() == 0 and st.st_uid != 0:
+        raise SystemExit(1)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace", closefd=False) as fh:
+        lines = fh.read(4096).splitlines()
+finally:
+    os.close(fd)
+
+vals = {}
+for line in lines:
+    line = line.strip()
+    if "=" in line and not line.startswith("#"):
+        k, v = line.split("=", 1)
+        vals[k.strip()] = v.strip()
+
+pid = vals.get("PID", "")
+starttime = vals.get("STARTTIME", "")
+netns = vals.get("NETNS", "")
+netns_ok = (netns == "pending") or (netns.startswith("net:[") and netns.endswith("]") and netns[5:-1].isdigit())
+if not (pid.isdigit() and starttime.isdigit() and netns_ok):
+    raise SystemExit(1)
+print(f"{pid} {starttime} {netns}")
+PYEOF
+}
+
+owncast_cleanup_bootstrap_holders() {
+    local meta_file="" meta_info="" h_pid="" h_start="" h_ns="" attempt=0 all_cleaned=true
+    [[ -d "$BOOTSTRAP_HOLDER_DIR" && ! -L "$BOOTSTRAP_HOLDER_DIR" ]] || return 0
+    for meta_file in "${BOOTSTRAP_HOLDER_DIR}"/holder-*.meta; do
+        [[ -e "$meta_file" || -L "$meta_file" ]] || continue
+        if [[ -L "$meta_file" || ! -f "$meta_file" ]]; then
+            continue
+        fi
+        meta_info="$(owncast_read_holder_meta "$meta_file" 2>/dev/null || true)"
+        if [[ -z "$meta_info" ]]; then
+            rm -f -- "$meta_file" 2>/dev/null || true
+            continue
+        fi
+        read -r h_pid h_start h_ns <<< "$meta_info"
+        if owncast_holder_is_matching_alive "$h_pid" "$h_start" "$h_ns"; then
+            kill -TERM "$h_pid" 2>/dev/null || true
+            for ((attempt = 1; attempt <= 20; attempt++)); do
+                if ! owncast_holder_is_matching_alive "$h_pid" "$h_start" "$h_ns"; then
+                    break
+                fi
+                sleep 0.05
+            done
+            if owncast_holder_is_matching_alive "$h_pid" "$h_start" "$h_ns"; then
+                kill -KILL "$h_pid" 2>/dev/null || true
+                for ((attempt = 1; attempt <= 20; attempt++)); do
+                    if ! owncast_holder_is_matching_alive "$h_pid" "$h_start" "$h_ns"; then
+                        break
+                    fi
+                    sleep 0.05
+                done
+            fi
+            if owncast_holder_is_matching_alive "$h_pid" "$h_start" "$h_ns"; then
+                print_error "Owncast bootstrap netns holder PID ${h_pid} (${h_ns}) could not be terminated."
+                all_cleaned=false
+                continue
+            fi
+        fi
+        rm -f -- "$meta_file" 2>/dev/null || true
+    done
+    rmdir "$BOOTSTRAP_HOLDER_DIR" 2>/dev/null || true
+    [[ "$all_cleaned" == true ]]
+}
+
+owncast_read_account_receipt() {
+    local receipt_path="$1"
+    python3 -I - "$receipt_path" <<'PYEOF'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+except FileNotFoundError:
+    print("0 0")
+    raise SystemExit(0)
+except OSError:
+    print("0 0")
+    raise SystemExit(0)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        print("0 0")
+        raise SystemExit(0)
+    if os.geteuid() == 0 and st.st_uid != 0:
+        print("0 0")
+        raise SystemExit(0)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace", closefd=False) as fh:
+        lines = fh.read(4096).splitlines()
+finally:
+    os.close(fd)
+
+vals = {}
+for line in lines:
+    line = line.strip()
+    if "=" in line and not line.startswith("#"):
+        k, v = line.split("=", 1)
+        vals[k.strip()] = v.strip()
+
+cu = "1" if vals.get("CREATED_USER") == "1" else "0"
+cg = "1" if vals.get("CREATED_GROUP") == "1" else "0"
+print(f"{cu} {cg}")
+PYEOF
+}
+
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "$SERVICE_NAME"
+BOOTSTRAP_CLEAN=true
+owncast_stop_bootstrap_units || BOOTSTRAP_CLEAN=false
+HOLDERS_CLEAN=true
+owncast_cleanup_bootstrap_holders || HOLDERS_CLEAN=false
+af_firewall_close_package "$PACKAGE_NAME"
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    if [[ "$BOOTSTRAP_CLEAN" != true ]] || ! owncast_stop_bootstrap_units || [[ "$HOLDERS_CLEAN" != true ]] || ! owncast_cleanup_bootstrap_holders; then
+        af_logged systemctl daemon-reload
+        print_error "Refusing DELETE_DATA purge while an Owncast bootstrap unit (${BOOTSTRAP_UNIT_PREFIX}*) or netns holder (${BOOTSTRAP_HOLDER_DIR}) remains active."
+        exit 1
+    fi
+
+    report_progress 55 "Removing Owncast binaries..."
+    safe_rm_rf "$APP_DIR"
+
+    report_progress 80 "Purging Owncast configuration, data, backups, and managed system account..."
+    CREATED_USER_FLAG="0"
+    CREATED_GROUP_FLAG="0"
+    read -r CREATED_USER_FLAG CREATED_GROUP_FLAG <<< "$(owncast_read_account_receipt "$ACCOUNT_RECEIPT_FILE")"
+
+    purge_app_archive_backups "$SERVICE_NAME" "$APP_DIR"
+    purge_app_archive_backups "$PACKAGE_NAME" "$APP_DIR"
+    safe_rm_rf "$STATE_DIR" "$CONFIG_DIR"
+    if [[ -e "$START_REFUSED_SENTINEL" && ! -L "$START_REFUSED_SENTINEL" ]]; then
+        rm -f -- "$START_REFUSED_SENTINEL"
+    fi
+    if [[ -d "$GUARD_DIR" && ! -L "$GUARD_DIR" ]]; then
+        rmdir "$GUARD_DIR" 2>/dev/null || true
+    fi
+
+    if [[ "$CREATED_USER_FLAG" == "1" ]]; then
+        if [[ "$CREATED_GROUP_FLAG" == "1" ]]; then
+            purge_system_user "$APP_USER"
+        else
+            PRE_GROUP_GID=""
+            if _grp_entry="$(getent group "$APP_USER" 2>/dev/null || true)" && [[ -n "$_grp_entry" ]]; then
+                IFS=':' read -r _ _ PRE_GROUP_GID _ <<< "$_grp_entry"
+            fi
+            if getent passwd "$APP_USER" >/dev/null 2>&1; then
+                userdel "$APP_USER" >/dev/null 2>&1 || exit 1
+            fi
+            if [[ "$PRE_GROUP_GID" =~ ^[0-9]+$ ]] && ! getent group "$APP_USER" >/dev/null 2>&1 && command -v groupadd >/dev/null 2>&1; then
+                # Restore pre-existing group if userdel deleted it under USERGROUPS_ENAB yes.
+                groupadd -g "$PRE_GROUP_GID" "$APP_USER" >/dev/null 2>&1 || true
+            fi
+            log_info "Retaining pre-existing group '${APP_USER}' because it was not created by the Owncast installer."
+        fi
+    else
+        log_info "Retaining pre-existing system account '${APP_USER}' because it was not created by the Owncast installer."
+    fi
+else
+    if [[ "$BOOTSTRAP_CLEAN" != true || "$HOLDERS_CLEAN" != true ]]; then
+        af_logged systemctl daemon-reload
+        print_error "Owncast removal incomplete: failed to stop/clean all Owncast bootstrap units (${BOOTSTRAP_UNIT_PREFIX}*) or netns holders (${BOOTSTRAP_HOLDER_DIR}). Retaining lock until cleaned up."
+        exit 1
+    fi
+
+    report_progress 55 "Removing Owncast binaries..."
+    safe_rm_rf "$APP_DIR"
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "$PACKAGE_NAME"
+report_progress 100 "Owncast removed; application data retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

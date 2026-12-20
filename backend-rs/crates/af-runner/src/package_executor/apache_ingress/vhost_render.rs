@@ -260,6 +260,12 @@ pub fn requires_external_app_auth(app: &str) -> bool {
             | "netdata"
             | "autoscan"
             | "mopidy"
+            | "metube"
+            | "kiwix"
+            | "mediamtx"
+            | "goaccess"
+            | "sshwifty"
+            | "bitmagnet"
     )
 }
 
@@ -739,10 +745,27 @@ pub(crate) fn render_managed_apache_vhost(
     } else {
         String::new()
     };
-    let proxy_pass_opts = if req.app_name == "silo" {
+    // Silo, OliveTin (ConnectRPC server-streaming) and Dagu (SSE) stream live output.
+    let proxy_pass_opts = if matches!(req.app_name.as_str(), "silo" | "olivetin" | "dagu") {
         " flushpackets=on"
+    } else if matches!(req.app_name.as_str(), "tuwunel" | "collabora") {
+        // Matrix event IDs and Collabora WOPI source URLs carry %2F; federation
+        // requests are signed over the raw URI.
+        " nocanon"
     } else {
         ""
+    };
+    // Collabora's document websockets embed the URL-encoded WOPI source in the path,
+    // so they bypass the generic mod_rewrite websocket rule and use nocanon proxies.
+    let (ws_rewrite_exclusion, app_ws_proxies) = if req.app_name == "collabora" {
+        (
+            "    RewriteCond %{REQUEST_URI} !^/cool/\n".to_string(),
+            format!(
+                "    ProxyPassMatch \"^/cool/(.*)/ws$\" {ws}://{proxy_addr}/cool/$1/ws nocanon\n    ProxyPass /cool/ws {ws}://{proxy_addr}/cool/ws nocanon\n    ProxyPass /cool/adminws {ws}://{proxy_addr}/cool/adminws\n"
+            ),
+        )
+    } else {
+        (String::new(), String::new())
     };
     out.push_str(&format!(
         "<VirtualHost *:{port}>
@@ -751,8 +774,8 @@ pub(crate) fn render_managed_apache_vhost(
     ProxyRequests Off
     RewriteEngine On
 {guard}{acme_rewrite}    RewriteCond %{{HTTP:Upgrade}} =websocket [NC]
-    RewriteRule /(.*) {ws}://{proxy_addr}/$1 [P,L]
-    ProxyPass / {http}://{proxy_addr}/{proxy_pass_opts}
+{ws_rewrite_exclusion}    RewriteRule /(.*) {ws}://{proxy_addr}/$1 [P,L]
+{app_ws_proxies}    ProxyPass / {http}://{proxy_addr}/{proxy_pass_opts}
     ProxyPassReverse / {http}://{proxy_addr}/
 {native_reverse}{gateway_headers}    RequestHeader unset X-Real-IP
     RequestHeader unset X-Forwarded-Host
@@ -792,6 +815,51 @@ pub(crate) fn render_managed_apache_vhost(
             blocks.push("    LimitRequestBody 0".to_string());
         }
     }
+    // copyparty accepts WebDAV/PUT uploads larger than Apache's 1 GiB default body cap.
+    if req.app_name == "copyparty"
+        && !blocks
+            .iter()
+            .any(|block| block.contains("LimitRequestBody 0"))
+    {
+        blocks.push("    LimitRequestBody 0".to_string());
+    }
+    // Tuwunel, Houndarr and Stirling-PDF (Jetty forwarded customizer) trust the left-most
+    // X-Forwarded-For from loopback/private peers (client IP / login rate limiting),
+    // PufferPanel (Gin) trusts loopback proxies, and coolwsd resolves forwarded hostnames;
+    // drop client-supplied values so mod_proxy appends only the real client address.
+    if matches!(
+        req.app_name.as_str(),
+        "tuwunel" | "collabora" | "houndarr" | "stirling-pdf" | "pufferpanel"
+    ) && !out.contains("RequestHeader unset X-Forwarded-For")
+    {
+        blocks.push("    RequestHeader unset X-Forwarded-For".to_string());
+        blocks.push("    RequestHeader unset Forwarded".to_string());
+    }
+    // PufferPanel marks its `puffer_auth` session cookie Secure only when it terminates
+    // TLS itself; behind Apache TLS termination add the flag so it never travels over http.
+    if req.app_name == "pufferpanel" && port == 443 {
+        blocks.push(
+            r#"    Header edit* Set-Cookie "^((?!.*;\s*[Ss]ecure).*)$" "$1; Secure""#.to_string(),
+        );
+    }
+    // Dagu keys its login rate limiter on True-Client-IP before X-Real-IP and never
+    // limits loopback keys; drop the CDN-style client-IP headers it (and peers) trust.
+    if matches!(
+        req.app_name.as_str(),
+        "dagu" | "tuwunel" | "collabora" | "houndarr"
+    ) && !out.contains("RequestHeader unset True-Client-IP")
+    {
+        blocks.push("    RequestHeader unset True-Client-IP".to_string());
+        blocks.push("    RequestHeader unset CF-Connecting-IP".to_string());
+        blocks.push("    RequestHeader unset X-Client-IP".to_string());
+    }
+    if matches!(req.app_name.as_str(), "tuwunel" | "collabora")
+        && !blocks
+            .iter()
+            .any(|block| block.contains("AllowEncodedSlashes"))
+    {
+        blocks.push("    AllowEncodedSlashes NoDecode".to_string());
+    }
     for block in blocks {
         out.push_str(&block);
         out.push('\n');
@@ -802,6 +870,231 @@ pub(crate) fn render_managed_apache_vhost(
 ",
     );
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn copyparty_apache_vhost_lifts_request_body_cap_for_large_uploads() {
+    let req = af_models::RunnerApacheVhostRequest {
+        app_name: "copyparty".to_string(),
+        listen_port: 8454,
+        internal_domain: Some("copyparty.aether.local".to_string()),
+        public_domain: Some("copyparty.example.com".to_string()),
+        external_access_enabled: true,
+        tls_enabled: false,
+        remove_only: false,
+        reload_apache: false,
+    };
+    let rendered = render_managed_apache_vhost(
+        &req,
+        "copyparty.example.com",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[],
+        &[],
+    )
+    .expect("render copyparty vhost");
+    assert_eq!(rendered.matches("LimitRequestBody 0").count(), 1);
+    assert!(!rendered.contains("flushpackets=on"));
+}
+
+#[cfg(test)]
+#[test]
+fn tuwunel_apache_vhost_preserves_raw_matrix_paths_without_gateway_auth() {
+    let req = af_models::RunnerApacheVhostRequest {
+        app_name: "tuwunel".to_string(),
+        listen_port: 8465,
+        internal_domain: Some("tuwunel.aether.local".to_string()),
+        public_domain: Some("tuwunel.example.com".to_string()),
+        external_access_enabled: true,
+        tls_enabled: false,
+        remove_only: false,
+        reload_apache: false,
+    };
+    let rendered = render_managed_apache_vhost(
+        &req,
+        "tuwunel.example.com",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[],
+        &[],
+    )
+    .expect("render tuwunel vhost");
+    assert!(rendered.contains("ProxyPass / http://127.0.0.1:8465/ nocanon"));
+    assert_eq!(rendered.matches("AllowEncodedSlashes NoDecode").count(), 1);
+    assert_eq!(
+        rendered
+            .matches("RequestHeader unset X-Forwarded-For")
+            .count(),
+        1
+    );
+    assert!(rendered.contains("RequestHeader unset Forwarded\n"));
+    assert!(!requires_external_app_auth("tuwunel"));
+    assert!(!requires_external_app_auth("collabora"));
+    // bitmagnet has no built-in authentication, so the gateway must gate it.
+    assert!(requires_external_app_auth("bitmagnet"));
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_vhost_port_rewrite_updates_proxy_pass_match_targets() {
+    let existing = "<VirtualHost *:80>\n    ServerName collabora.example.com\n    ProxyPassMatch \"^/cool/(.*)/ws$\" ws://127.0.0.1:8456/cool/$1/ws nocanon\n    ProxyPass / http://127.0.0.1:8456/ nocanon\n</VirtualHost>\n";
+    let updated = render_or_update_runner_apache_vhost_with_ca(
+        Some(existing),
+        "",
+        None,
+        9456,
+        None,
+        None,
+        &[],
+    );
+    assert!(
+        updated
+            .contains("ProxyPassMatch \"^/cool/(.*)/ws$\" ws://127.0.0.1:9456/cool/$1/ws nocanon"),
+        "{updated}"
+    );
+    assert!(updated.contains("ProxyPass / http://127.0.0.1:9456/ nocanon"));
+    assert!(!updated.contains(":8456"));
+}
+
+#[cfg(test)]
+#[test]
+fn collabora_apache_vhost_routes_wopi_websockets_without_canonicalising() {
+    let req = af_models::RunnerApacheVhostRequest {
+        app_name: "collabora".to_string(),
+        listen_port: 8456,
+        internal_domain: Some("collabora.aether.local".to_string()),
+        public_domain: Some("collabora.example.com".to_string()),
+        external_access_enabled: true,
+        tls_enabled: false,
+        remove_only: false,
+        reload_apache: false,
+    };
+    let rendered = render_managed_apache_vhost(
+        &req,
+        "collabora.example.com",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[],
+        &[],
+    )
+    .expect("render collabora vhost");
+    let ws_match = rendered
+        .find("ProxyPassMatch \"^/cool/(.*)/ws$\" ws://127.0.0.1:8456/cool/$1/ws nocanon")
+        .expect("collabora websocket proxy");
+    let root_proxy = rendered
+        .find("ProxyPass / http://127.0.0.1:8456/ nocanon")
+        .expect("collabora root proxy");
+    assert!(
+        ws_match < root_proxy,
+        "specific websocket proxy must precede ProxyPass /"
+    );
+    assert!(rendered.contains("RewriteCond %{REQUEST_URI} !^/cool/"));
+    assert!(rendered.contains("ProxyPass /cool/adminws ws://127.0.0.1:8456/cool/adminws"));
+    let compact_ws = rendered
+        .find("ProxyPass /cool/ws ws://127.0.0.1:8456/cool/ws nocanon")
+        .expect("collabora compact websocket proxy");
+    assert!(ws_match < compact_ws && compact_ws < root_proxy);
+    assert!(rendered.contains("RequestHeader unset X-Forwarded-For"));
+    assert_eq!(rendered.matches("AllowEncodedSlashes NoDecode").count(), 1);
+
+    // Houndarr rate-limits logins by the left-most X-Forwarded-For value.
+    let mut houndarr = req.clone();
+    houndarr.app_name = "houndarr".to_string();
+    let rendered_houndarr = render_managed_apache_vhost(
+        &houndarr,
+        "houndarr.example.com",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[],
+        &[],
+    )
+    .expect("render houndarr vhost");
+    assert!(rendered_houndarr.contains("RequestHeader unset X-Forwarded-For"));
+    assert!(rendered_houndarr.contains("RequestHeader unset Forwarded\n"));
+    assert!(!rendered_houndarr.contains("nocanon"));
+    assert_eq!(
+        rendered_houndarr
+            .matches("RequestHeader unset True-Client-IP")
+            .count(),
+        1
+    );
+
+    // Dagu's login limiter trusts True-Client-IP from loopback peers.
+    let mut dagu = req.clone();
+    dagu.app_name = "dagu".to_string();
+    let rendered_dagu = render_managed_apache_vhost(
+        &dagu,
+        "dagu.example.com",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[],
+        &[],
+    )
+    .expect("render dagu vhost");
+    assert!(rendered_dagu.contains("RequestHeader unset True-Client-IP"));
+    assert!(rendered_dagu.contains("RequestHeader unset CF-Connecting-IP"));
+    assert!(rendered_dagu.contains("RequestHeader unset X-Client-IP"));
+
+    let mut stirling = req.clone();
+    stirling.app_name = "stirling-pdf".to_string();
+    let rendered_stirling = render_managed_apache_vhost(
+        &stirling,
+        "stirling-pdf.example.com",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[],
+        &[],
+    )
+    .expect("render stirling-pdf vhost");
+    assert_eq!(
+        rendered_stirling
+            .matches("RequestHeader unset X-Forwarded-For")
+            .count(),
+        1
+    );
+
+    let mut pufferpanel = req.clone();
+    pufferpanel.app_name = "pufferpanel".to_string();
+    let rendered_pufferpanel = render_managed_apache_vhost(
+        &pufferpanel,
+        "pufferpanel.example.com",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[],
+        &[],
+    )
+    .expect("render pufferpanel vhost");
+    assert!(rendered_pufferpanel.contains("RequestHeader unset X-Forwarded-For"));
+    assert!(rendered_pufferpanel.contains("RequestHeader unset Forwarded"));
+    // Plain-HTTP vhosts must not force Secure (browsers would drop the session cookie).
+    assert!(!rendered_pufferpanel.contains("Header edit* Set-Cookie"));
+
+    // Other apps keep the generic websocket rewrite without Collabora-specific routes.
+    let mut other = req.clone();
+    other.app_name = "homebox".to_string();
+    let rendered_other = render_managed_apache_vhost(
+        &other,
+        "homebox.example.com",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[],
+        &[],
+    )
+    .expect("render homebox vhost");
+    assert!(!rendered_other.contains("/cool/"));
+    assert!(!rendered_other.contains("nocanon"));
+    assert!(!rendered_other.contains("AllowEncodedSlashes"));
+    assert!(!rendered_other.contains("RequestHeader unset X-Forwarded-For"));
+    assert!(!rendered_other.contains("RequestHeader unset True-Client-IP"));
 }
 
 pub(crate) fn update_legacy_apache_vhost(
@@ -978,6 +1271,8 @@ pub(in crate::package_executor) fn render_or_update_runner_apache_vhost_with_ca(
                 }
                 if lower.starts_with("proxypass ")
                     || lower.starts_with("proxypass\t")
+                    || lower.starts_with("proxypassmatch ")
+                    || lower.starts_with("proxypassmatch\t")
                     || lower.starts_with("proxypassreverse ")
                     || lower.starts_with("proxypassreverse\t")
                     || lower.starts_with("rewriterule ")

@@ -172,21 +172,49 @@ profile_block() {
     local restrict_namespaces="yes"
     local umask="0077"
     local protect_home="read-only"
+    local proc_subset="pid"
+    local address_families="RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"
 
     case "${unit}" in
         jellyfin*|plex*|emby*|silo*|af-silo*|tdarr*|threadfin*|scrutiny*|dispatcharr*|unmanic*|mopidy.service)
             private_devices="no"
             ;;
-        flaresolverr*)
-            restrict_namespaces="no"
+        # Optional GPU acceleration (/dev/dri, /dev/nvidia*, /dev/kfd) for ML inference.
+        af-photoprism*|af-ollama*)
+            private_devices="no"
             ;;
-        librespeed.service)
-            protect_home="yes"
+    esac
+
+    # Ollama sizes model offload from /proc/meminfo and GPU runtimes read /proc/driver/*;
+    # code-server's integrated terminal needs /proc/{meminfo,stat,cpuinfo} for top/free.
+    # Owncast's hardware metrics collector panics when /proc/meminfo is hidden.
+    # Glance's server-stats widget reads /proc/{meminfo,stat,uptime} via gopsutil.
+    case "${unit}" in
+        af-ollama*|af-code-server*|af-owncast*|af-glance*|af-open-webui*|af-photoprism*)
+            proc_subset="all"
             ;;
     esac
 
     case "${unit}" in
-        qbittorrent*|deluge*|rtorrent*|transmission*|sabnzbd*|nzbget*|pyload*|syncthing*|flood*|sonarr*|radarr*|lidarr*|readarr*|bazarr*|listenarr*|unpackerr*|filebot*|seedcross*|unmanic*|cloudplow*|qui*|autobrr*|autoscan*|recyclarr*|dispatcharr*|jellyfin*|plex*|emby*|silo*|af-silo*|audiobookshelf*|calibreweb*|kavita*|navidrome*)
+        flaresolverr*)
+            restrict_namespaces="no"
+            ;;
+        librespeed.service|af-code-server*|af-sshwifty*|af-nodered*|af-ollama*|af-homebox*|af-opengist*|af-readeck*|af-glance*|af-bitmagnet*|af-actualbudget*|af-owncast*|mumble-server*|af-metube*|af-photoprism*|af-ntfy*|af-gokapi*|af-memos*|af-miniflux*|af-vikunja*|af-open-webui*)
+            protect_home="yes"
+            ;;
+    esac
+
+    # Debian 13 / Ubuntu 24.04 ship mumble-server.service with a deny-list
+    # (RestrictAddressFamilies=~AF_PACKET AF_NETLINK). Merging an allow-list onto a deny-list only
+    # removes entries from it, so reset first to make the drop-in's allow-list authoritative.
+    case "${unit}" in
+        mumble-server*)
+            address_families=$'RestrictAddressFamilies=\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK'
+            ;;
+    esac
+
+    case "${unit}" in
+        qbittorrent*|deluge*|rtorrent*|transmission*|sabnzbd*|nzbget*|pyload*|syncthing*|flood*|sonarr*|radarr*|lidarr*|readarr*|bazarr*|listenarr*|unpackerr*|filebot*|seedcross*|unmanic*|cloudplow*|qui*|autobrr*|autoscan*|recyclarr*|dispatcharr*|jellyfin*|plex*|emby*|silo*|af-silo*|audiobookshelf*|calibreweb*|kavita*|navidrome*|kapowarr*|af-kapowarr*|af-metube*)
             umask="0002"
             ;;
     esac
@@ -203,13 +231,13 @@ ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectProc=invisible
-ProcSubset=pid
+ProcSubset=${proc_subset}
 LockPersonality=yes
 RestrictNamespaces=${restrict_namespaces}
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+${address_families}
 CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=${umask}
@@ -219,7 +247,11 @@ EOF
         node|mono|dotnet|java|python)
             ;;
         *)
-            echo "MemoryDenyWriteExecute=yes"
+            # GPU drivers (CUDA/ROCm) and bundled ML runtimes may need W+X mappings.
+            case "${unit}" in
+                af-photoprism*|af-ollama*) ;;
+                *) echo "MemoryDenyWriteExecute=yes" ;;
+            esac
             ;;
     esac
 }

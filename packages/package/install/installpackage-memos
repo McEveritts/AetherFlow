@@ -1,0 +1,2280 @@
+#!/bin/bash
+# AetherFlow Package Installer: Memos
+# Port: 8402
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="memos"
+SERVICE_NAME="af-memos"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8402}}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+APP_PORT="$((10#$APP_PORT))"
+export AF_APP_PORT="$APP_PORT"
+
+# Upstream server.go constructs the listen address via fmt.Sprintf("%s:%d", Addr, Port),
+# so IPv6 literals MUST be bracketed (e.g. [::1], [::]) in MEMOS_ADDR.
+BIND_ADDR="${AF_BIND_ADDRESS:-127.0.0.1}"
+if ! _parsed_bind="$(python3 -I - "$BIND_ADDR" "$APP_PORT" <<'PYEOF'
+import ipaddress, sys
+
+raw, port = sys.argv[1], sys.argv[2]
+if not raw or raw != raw.strip() or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+    raise SystemExit("Invalid bind address")
+bracketed = raw.startswith("[") and raw.endswith("]")
+inner = raw[1:-1] if bracketed else raw
+if not inner or "%" in inner:
+    raise SystemExit("Invalid bind address")
+try:
+    addr = ipaddress.ip_address(inner)
+except ValueError:
+    raise SystemExit("Invalid IP bind address")
+if bracketed and not isinstance(addr, ipaddress.IPv6Address):
+    raise SystemExit("Square brackets are only valid around IPv6 addresses")
+
+if isinstance(addr, ipaddress.IPv6Address):
+    config_addr = f"[{addr.compressed}]"
+    probe_host = f"[::1]:{port}" if addr.is_unspecified else f"[{addr.compressed}]:{port}"
+else:
+    config_addr = addr.compressed
+    probe_host = f"127.0.0.1:{port}" if addr.is_unspecified else f"{addr.compressed}:{port}"
+is_loopback = "true" if addr.is_loopback else "false"
+print(config_addr)
+print(probe_host)
+print(is_loopback)
+PYEOF
+)"; then
+    print_error "Invalid AF_BIND_ADDRESS value: must be a valid IPv4 or IPv6 literal (IPv6 may be bracketed)."
+    exit 1
+fi
+mapfile -t _bind_lines <<< "$_parsed_bind"
+MEMOS_CONFIG_ADDR="${_bind_lines[0]}"
+MEMOS_PROBE_HOST="${_bind_lines[1]}"
+MEMOS_BIND_IS_LOOPBACK="${_bind_lines[2]}"
+if [[ "$MEMOS_PROBE_HOST" == "127.0.0.1:${APP_PORT}" ]]; then
+    MEMOS_HEALTH_TARGET="/healthz"
+else
+    MEMOS_HEALTH_TARGET="http://${MEMOS_PROBE_HOST}/healthz"
+fi
+
+validate_config_paths \
+    /opt/memos/.af-version \
+    /etc/memos/memos.env \
+    /var/lib/memos/memos_prod.db \
+    /etc/systemd/system/af-memos.service
+
+log_info "Starting installation for ${PACKAGE_NAME} (${AF_PACKAGE_ACTION:-install})..."
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling Memos; existing configuration, database, and accounts are retained."
+fi
+
+# Inspect existing /etc/memos/memos.env (if present) for custom data dir / driver / DSN / demo mode
+MEMOS_CONFIG_EXISTED=false
+MEMOS_DATA_DIR="/var/lib/memos"
+MEMOS_DB_DRIVER="sqlite"
+MEMOS_DB_PATH="/var/lib/memos/memos_prod.db"
+MEMOS_HAS_CUSTOM_DSN=false
+if [[ -f /etc/memos/memos.env && ! -L /etc/memos/memos.env ]]; then
+    MEMOS_CONFIG_EXISTED=true
+    if ! _parsed_env="$(safe_config_python /etc/memos/memos.env /var/lib/memos 2>&1 <<'PYEOF'
+import os, posixpath, re, sys, urllib.parse
+
+cfg_path, default_data_dir = sys.argv[1], sys.argv[2]
+suffix = "/" + "var/lib/memos"
+root_prefix = default_data_dir[:-len(suffix)] if default_data_dir.endswith(suffix) else ""
+
+FORBIDDEN_EXACT = frozenset("/" + p for p in (
+    "", "var", "var/lib", "srv", "data", "mnt", "media",
+))
+# All system trees, ephemeral runtime/tmp dirs, home/root, /opt (reserved for installed
+# software trees rather than persistent data), and shared /var/* subtrees are refused.
+FORBIDDEN_PREFIXES = tuple("/" + p for p in (
+    "etc", "usr", "opt", "run", "var/run", "bin", "sbin", "lib", "lib64", "boot",
+    "dev", "proc", "sys", "tmp", "var/tmp", "home", "root", "install", "snap",
+    "var/log", "var/cache", "var/spool", "var/backups", "var/www",
+    "var/opt", "var/local", "var/mail",
+))
+FORBIDDEN_DIRECT_CHILD_OF = frozenset("/" + p for p in ("mnt", "media", "home"))
+VAR_LIB_PREFIX = "/" + "var/lib/"
+
+def to_logical(p):
+    if root_prefix and (p == root_prefix or p.startswith(root_prefix + "/")):
+        return p[len(root_prefix):] or "/"
+    return p
+
+def check_safe_chars(val, label):
+    if any(c.isspace() or c in "%'\"\\?#" or ord(c) < 0x20 or ord(c) == 0x7F for c in val):
+        raise ValueError(f"Unsafe characters in {label} in /etc/memos/memos.env")
+
+def check_safe_dir(norm_path, label):
+    lp = to_logical(norm_path)
+    if lp in FORBIDDEN_EXACT:
+        raise ValueError(f"Refusing shared root or system directory for {label}: {norm_path}")
+    if posixpath.dirname(lp) in FORBIDDEN_DIRECT_CHILD_OF:
+        raise ValueError(f"Refusing direct child of mount/home root for {label}: {norm_path}")
+    for pref in FORBIDDEN_PREFIXES:
+        if lp == pref or lp.startswith(pref + "/"):
+            raise ValueError(f"Refusing path under restricted directory {pref} for {label}: {norm_path}")
+    if lp.startswith(VAR_LIB_PREFIX):
+        first_comp = lp[len(VAR_LIB_PREFIX):].split("/", 1)[0]
+        if first_comp != "memos" and not first_comp.startswith("memos-"):
+            raise ValueError(f"Refusing path under another application's /var/lib directory for {label}: {norm_path}")
+
+def resolve_abs(val, default, label):
+    if not val:
+        return default
+    check_safe_chars(val, label)
+    if not posixpath.isabs(val):
+        raise ValueError(f"Unsafe or non-absolute {label} path in /etc/memos/memos.env")
+    if "//" in val:
+        raise ValueError(f"Duplicate slashes ('//') are not allowed in {label} in /etc/memos/memos.env")
+    if ".." in val.split("/"):
+        raise ValueError(f"Parent traversal not allowed in {label} in /etc/memos/memos.env")
+    norm = posixpath.normpath(val)
+    if norm.startswith("//") or "//" in norm:
+        raise ValueError(f"Duplicate slashes ('//') are not allowed in {label} in /etc/memos/memos.env")
+    return norm
+
+def validate_env_chars(text):
+    for ch in text:
+        code = ord(ch)
+        if code == 0:
+            raise ValueError("NUL byte is not allowed in /etc/memos/memos.env")
+        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F or ch in ("\u0085", "\u2028", "\u2029"):
+            raise ValueError(
+                f"Unsupported control or Unicode line-separator character (U+{code:04X}) in /etc/memos/memos.env"
+            )
+
+def split_env_lines(text, keepends=False):
+    if not text:
+        return []
+    parts = re.findall(r"[^\r\n]*(?:\r\n|\n|\r|$)", text)
+    if parts and parts[-1] == "":
+        parts.pop()
+    if keepends:
+        return parts
+    return [p.rstrip("\r\n") for p in parts]
+
+def ends_with_unescaped_backslash(s):
+    n = 0
+    for ch in reversed(s):
+        if ch == "\\":
+            n += 1
+        else:
+            break
+    return (n % 2) == 1
+
+def parse_env_value(val, lineno):
+    if not val:
+        return ""
+    if val[0] == "'":
+        if len(val) < 2 or val[-1] != "'" or "'" in val[1:-1]:
+            raise ValueError(f"Unbalanced single quotes on line {lineno} of /etc/memos/memos.env")
+        return val[1:-1]
+    if val[0] == '"':
+        i = 1
+        closed_at = -1
+        while i < len(val):
+            ch = val[i]
+            if ch == "\\":
+                if i + 1 >= len(val):
+                    raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
+                i += 2
+                continue
+            if ch == '"':
+                closed_at = i
+                break
+            i += 1
+        if closed_at != len(val) - 1:
+            raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
+        return val[1:-1]
+    in_quote = None
+    i = 0
+    while i < len(val):
+        ch = val[i]
+        if in_quote is None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+        elif in_quote == "'":
+            if ch == "'":
+                in_quote = None
+        else:
+            if ch == "\\":
+                if i + 1 >= len(val):
+                    raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = None
+        i += 1
+    if in_quote is not None:
+        raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
+    return val
+
+raw = safe_read_text(cfg_path, max_bytes=256 * 1024)
+validate_env_chars(raw)
+values = {}
+for lineno, raw_line in enumerate(split_env_lines(raw, keepends=False), 1):
+    stripped = raw_line.strip(" \t")
+    if ends_with_unescaped_backslash(raw_line) or (stripped and ends_with_unescaped_backslash(stripped)):
+        raise ValueError(
+            f"Unsupported line continuation (trailing backslash) on line {lineno} of /etc/memos/memos.env: "
+            "multiline systemd EnvironmentFile continuations are not supported; put each assignment on a single line."
+        )
+    if not stripped or stripped[0] in ("#", ";"):
+        continue
+    if re.match(r"^export(?:[ \t]|$)", stripped):
+        raise ValueError(
+            f"Unsupported 'export' prefix on line {lineno} of /etc/memos/memos.env: "
+            "systemd EnvironmentFile ignores shell 'export KEY=VALUE' lines; remove 'export ' and retry."
+        )
+    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", stripped)
+    if not match:
+        raise ValueError(
+            f"Unsupported or invalid syntax on line {lineno} of /etc/memos/memos.env: "
+            "each non-comment line must be a valid KEY=VALUE assignment with ASCII key [A-Za-z_][A-Za-z0-9_]*."
+        )
+    key, val = match.group(1), parse_env_value(match.group(2).strip(" \t"), lineno)
+    values[key] = val
+
+if values.get("MEMOS_UNIX_SOCK", "") != "":
+    raise ValueError(
+        "MEMOS_UNIX_SOCK in /etc/memos/memos.env is not supported (including whitespace-only values): "
+        "it overrides TCP listen (MEMOS_ADDR/MEMOS_PORT) and breaks AetherFlow health and admin verification; "
+        "remove MEMOS_UNIX_SOCK and retry."
+    )
+
+for _k in ("MEMOS_DATA", "MEMOS_DRIVER", "MEMOS_DEMO", "MEMOS_DSN"):
+    _v = values.get(_k, "")
+    if _v != _v.strip():
+        raise ValueError(
+            f"Leading or trailing whitespace inside {_k} value in /etc/memos/memos.env is not supported: {_v!r}"
+        )
+
+data_dir = resolve_abs(values.get("MEMOS_DATA", ""), default_data_dir, "MEMOS_DATA")
+check_safe_dir(data_dir, "MEMOS_DATA")
+driver = values.get("MEMOS_DRIVER", "sqlite") or "sqlite"
+
+demo_raw = values.get("MEMOS_DEMO", "")
+if demo_raw in ("", "0", "f", "F", "false", "FALSE", "False"):
+    demo = False
+elif demo_raw in ("1", "t", "T", "true", "TRUE", "True"):
+    demo = True
+else:
+    raise ValueError(f"Invalid MEMOS_DEMO value in /etc/memos/memos.env: {demo_raw!r}")
+
+dsn = values.get("MEMOS_DSN", "")
+db_path = posixpath.join(data_dir, "memos_demo.db" if demo else "memos_prod.db")
+has_custom_dsn = False
+
+if driver == "sqlite" and dsn:
+    has_custom_dsn = True
+    if any(c in dsn for c in "\r\n\0"):
+        raise ValueError("Control characters are not allowed in MEMOS_DSN")
+    if "#" in dsn or "?" in dsn:
+        raise ValueError(
+            "Query parameters ('?') and fragments ('#') are not allowed in SQLite MEMOS_DSN "
+            "(Memos appends its own SQLite pragmas and SQLite treats '#' as a URI fragment terminator)"
+        )
+    lower_dsn = dsn.lower()
+    if lower_dsn == ":memory:" or lower_dsn.startswith("file::memory:"):
+        raise ValueError("In-memory SQLite MEMOS_DSN is not supported for automated backup/rollback")
+    if lower_dsn.startswith("file:") and not dsn.startswith("file:"):
+        raise ValueError("Invalid scheme casing in MEMOS_DSN: SQLite file URI prefix must be exact lowercase 'file:'")
+    if dsn.startswith("file:"):
+        after_scheme = dsn[5:]
+        if after_scheme.startswith("///"):
+            raw_path = "/" + after_scheme[3:]
+            if raw_path.startswith("//"):
+                raise ValueError("Duplicate slashes ('//') are not allowed in file: MEMOS_DSN")
+        elif after_scheme.startswith("//"):
+            raise ValueError("Host authority in file: MEMOS_DSN is not supported; use file:/abs or file:///abs")
+        elif after_scheme.startswith("/"):
+            raw_path = after_scheme
+        else:
+            raise ValueError("Unsafe or non-absolute file: MEMOS_DSN path; use file:/abs or file:///abs")
+        raw_path = urllib.parse.unquote(raw_path)
+        if "#" in raw_path or "?" in raw_path:
+            raise ValueError("Query parameters ('?') and fragments ('#') are not allowed in file: MEMOS_DSN")
+        if not raw_path:
+            raise ValueError("Empty path in file: MEMOS_DSN")
+        db_path = resolve_abs(raw_path, db_path, "MEMOS_DSN")
+    else:
+        db_path = resolve_abs(dsn, db_path, "MEMOS_DSN")
+
+if driver == "sqlite":
+    db_parent = posixpath.dirname(db_path)
+    check_safe_dir(db_parent, "MEMOS_DSN")
+    if os.path.isdir(db_path):
+        raise ValueError(f"MEMOS_DSN points to a directory, not a database file: {db_path}")
+
+print(data_dir)
+print(driver)
+print(db_path)
+print("true" if has_custom_dsn else "false")
+PYEOF
+    )"; then
+        _env_err_line="$(printf '%s\n' "$_parsed_env" | tail -n 1)"
+        print_error "Unsupported or invalid configuration in /etc/memos/memos.env: ${_env_err_line:-validation failed}"
+        exit 1
+    fi
+    mapfile -t _env_lines <<< "$_parsed_env"
+    [[ -n "${_env_lines[0]:-}" ]] && MEMOS_DATA_DIR="${_env_lines[0]}"
+    [[ -n "${_env_lines[1]:-}" ]] && MEMOS_DB_DRIVER="${_env_lines[1]}"
+    [[ -n "${_env_lines[2]:-}" ]] && MEMOS_DB_PATH="${_env_lines[2]}"
+    [[ "${_env_lines[3]:-}" == "true" ]] && MEMOS_HAS_CUSTOM_DSN=true
+fi
+
+if [[ "$MEMOS_DB_DRIVER" != "sqlite" ]]; then
+    print_error "Refusing to manage Memos with non-SQLite database driver '${MEMOS_DB_DRIVER}' in /etc/memos/memos.env: automated database backup and rollback is only supported for SQLite. Back up and upgrade manually or switch to MEMOS_DRIVER=sqlite."
+    exit 1
+fi
+
+MEMOS_DB_PARENT="$(dirname "$MEMOS_DB_PATH")"
+if [[ -e "$MEMOS_DATA_DIR" && ! -d "$MEMOS_DATA_DIR" ]]; then
+    print_error "MEMOS_DATA path '${MEMOS_DATA_DIR}' exists and is not a directory."
+    exit 1
+fi
+if [[ -e "$MEMOS_DB_PARENT" && ! -d "$MEMOS_DB_PARENT" ]]; then
+    print_error "MEMOS_DSN parent path '${MEMOS_DB_PARENT}' exists and is not a directory."
+    exit 1
+fi
+
+memos_check_not_ephemeral_fs() {
+    local target="$1" label="$2"
+    local anc="$target" steps=0 fstype="" fstype_fm=""
+    while [[ -n "$anc" && ! -e "$anc" && "$anc" != "/" && "$steps" -lt 64 ]]; do
+        anc="$(dirname "$anc")"
+        steps=$((steps + 1))
+    done
+    [[ -e "$anc" ]] || anc="/"
+    if command -v stat >/dev/null 2>&1; then
+        fstype="$(stat -f -c '%T' "$anc" 2>/dev/null || true)"
+        fstype="${fstype,,}"
+    fi
+    if command -v findmnt >/dev/null 2>&1; then
+        fstype_fm="$(findmnt -n -o FSTYPE -T "$anc" 2>/dev/null | head -n 1 || true)"
+        fstype_fm="${fstype_fm,,}"
+    fi
+    local matched_fs=""
+    if [[ "$fstype" == "tmpfs" || "$fstype" == "ramfs" ]]; then
+        matched_fs="$fstype"
+    elif [[ "$fstype_fm" == "tmpfs" || "$fstype_fm" == "ramfs" ]]; then
+        matched_fs="$fstype_fm"
+    fi
+    if [[ -n "$matched_fs" ]]; then
+        print_error "Refusing ${label} path '${target}': nearest existing ancestor '${anc}' resides on ephemeral filesystem '${matched_fs}' (tmpfs/ramfs is wiped on reboot)."
+        exit 1
+    fi
+}
+memos_check_not_ephemeral_fs "$MEMOS_DATA_DIR" "MEMOS_DATA"
+if [[ "$MEMOS_DB_PARENT" != "$MEMOS_DATA_DIR" ]]; then
+    memos_check_not_ephemeral_fs "$MEMOS_DB_PARENT" "MEMOS_DSN"
+fi
+
+validate_config_paths \
+    "${MEMOS_DATA_DIR}/.af-state-check" \
+    "${MEMOS_DB_PARENT}/.af-state-check" \
+    "$MEMOS_DB_PATH" "${MEMOS_DB_PATH}-wal" "${MEMOS_DB_PATH}-shm" "${MEMOS_DB_PATH}-journal"
+
+MEMOS_DB_EXISTED=false
+if [[ -s "$MEMOS_DB_PATH" && ! -L "$MEMOS_DB_PATH" ]]; then
+    MEMOS_DB_EXISTED=true
+fi
+
+memos_normalize_username() {
+    python3 -I - "$1" <<'PYEOF'
+import re, sys
+
+raw = sys.argv[1]
+if not raw or not re.fullmatch(r"[A-Za-z0-9_-]+", raw, re.ASCII):
+    raise SystemExit("invalid memos username charset")
+mapped = raw.replace("_", "-")
+mapped = re.sub(r"-+", "-", mapped).strip("-")
+if len(mapped) > 36:
+    mapped = mapped[:36].rstrip("-")
+if not mapped or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,34}[A-Za-z0-9])?", mapped, re.ASCII):
+    raise SystemExit("invalid memos username")
+print(mapped)
+PYEOF
+}
+
+memos_validate_admin_password() {
+    local pass="$1"
+    if [[ -z "$pass" ]]; then
+        print_error "Memos host account password (MASTER_PASS/AF_CONFIG_PASS) is required for initial setup."
+        return 1
+    fi
+    if ! MEMOS_CHECK_PASS="$pass" python3 -I - <<'PYEOF'
+import os
+
+pw = os.environ["MEMOS_CHECK_PASS"]
+raw = pw.encode("utf-8")
+if len(raw) == 0:
+    raise SystemExit("empty password")
+if len(raw) > 72:
+    raise SystemExit("password exceeds 72-byte bcrypt limit")
+if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pw):
+    raise SystemExit("password contains control characters")
+PYEOF
+    then
+        print_error "Invalid Memos host password: must be non-empty, at most 72 UTF-8 bytes (bcrypt limit), and contain no control characters."
+        return 1
+    fi
+    return 0
+}
+
+memos_validate_admin_credentials() {
+    local user="$1" pass="$2"
+    if [[ -z "$user" ]]; then
+        print_error "Memos host account username (MASTER_USER/AF_CONFIG_USER) is required."
+        return 1
+    fi
+    if ! memos_normalize_username "$user" >/dev/null 2>&1; then
+        print_error "Invalid Memos host username '${user}': after mapping '_' to '-' and trimming hyphens, username must be 1-36 ASCII alphanumeric/hyphen characters starting and ending with a letter or digit."
+        return 1
+    fi
+    memos_validate_admin_password "$pass"
+}
+
+memos_validate_version() {
+    local ver="$1"
+    ver="${ver#[vV]}"
+    if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ || "$ver" == *..* ]]; then
+        print_error "Invalid Memos release version resolved: ${ver:-empty}"
+        return 1
+    fi
+    if declare -F deb_compare_versions >/dev/null 2>&1; then
+        if ! deb_compare_versions "$ver" ge "26.10.0"; then
+            print_error "Unsupported Memos version '${ver}': this installer requires Memos >= 26.10.0 (pre-26.10 releases use deprecated /api/v1 routes and --mode flags)."
+            return 1
+        fi
+    elif ! dpkg --compare-versions "$ver" ge "26.10.0"; then
+        print_error "Unsupported Memos version '${ver}': this installer requires Memos >= 26.10.0 (pre-26.10 releases use deprecated /api/v1 routes and --mode flags)."
+        return 1
+    fi
+    if [[ -e /opt/memos/.af-version || -L /opt/memos/.af-version ]]; then
+        write_app_version /opt/memos/.af-version "${ver}" --check || return 1
+    fi
+    return 0
+}
+
+# Check whether an existing SQLite DB already has users via a read-only SQLite URI query
+# executed as the unprivileged 'memos' user so SQLite locking applies and root never opens
+# the live database directly. Returns 0 if seeded or indeterminate, 1 if confirmed empty.
+memos_existing_db_is_seeded() {
+    if ! id -u memos >/dev/null 2>&1; then
+        return 0
+    fi
+    local py_query count
+    py_query='import sqlite3, sys, urllib.parse
+db_path = sys.argv[1]
+uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro"
+conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+try:
+    conn.execute("PRAGMA query_only = ON")
+    cur = conn.execute("SELECT name FROM sqlite_master WHERE type=\x27table\x27 AND name=\x27user\x27")
+    if not cur.fetchone():
+        print("0")
+    else:
+        n = conn.execute("SELECT COUNT(*) FROM user").fetchone()[0]
+        print(str(int(n)))
+finally:
+    conn.close()
+'
+    if count="$(runuser -u memos -- env -i PATH=/usr/bin:/bin python3 -I -c "$py_query" "$MEMOS_DB_PATH" </dev/null 2>/dev/null)"; then
+        if [[ "$count" == "0" ]]; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Validate credentials, password-rotation policy, and pinned version BEFORE apt-get / download / stop
+if [[ -z "${MASTER_USER:-}" || -z "${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}" ]]; then
+    if declare -F load_master_credentials >/dev/null 2>&1; then
+        load_master_credentials || true
+    fi
+fi
+MEMOS_RAW_ADMIN_USER="${AF_CONFIG_USER:-${MASTER_USER:-}}"
+MEMOS_EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+MEMOS_ADMIN_PASS="${MEMOS_EXPLICIT_PASS:-${MASTER_PASS:-}}"
+MEMOS_ADMIN_USER=""
+if [[ -n "$MEMOS_RAW_ADMIN_USER" ]]; then
+    if ! MEMOS_ADMIN_USER="$(memos_normalize_username "$MEMOS_RAW_ADMIN_USER" 2>/dev/null)"; then
+        print_error "Invalid Memos host username '${MEMOS_RAW_ADMIN_USER}': after mapping '_' to '-' and trimming hyphens, username must be 1-36 ASCII alphanumeric/hyphen characters starting and ending with a letter or digit. Set MASTER_USER or AF_CONFIG_USER to a valid username."
+        exit 1
+    fi
+    if [[ "$MEMOS_ADMIN_USER" != "$MEMOS_RAW_ADMIN_USER" ]]; then
+        log_info "Normalized AetherFlow username '${MEMOS_RAW_ADMIN_USER}' to Memos username '${MEMOS_ADMIN_USER}'."
+    fi
+fi
+
+if [[ "$MEMOS_DB_EXISTED" == false ]]; then
+    memos_validate_admin_credentials "$MEMOS_ADMIN_USER" "$MEMOS_ADMIN_PASS" || exit 1
+elif [[ -z "$MEMOS_ADMIN_USER" ]]; then
+    print_error "Memos host account username (MASTER_USER/AF_CONFIG_USER) is required to verify existing Memos installation."
+    exit 1
+fi
+
+_keep_raw="${AF_KEEP_EXISTING_SECRETS:-}"
+_keep_raw="${_keep_raw,,}"
+MEMOS_KEEP_SECRETS=false
+case "$_keep_raw" in
+    1|true|yes|on) MEMOS_KEEP_SECRETS=true ;;
+esac
+_force_rot_raw="${AF_FORCE_PASSWORD_ROTATION:-0}"
+_force_rot_raw="${_force_rot_raw,,}"
+MEMOS_FORCE_ROTATION=false
+case "$_force_rot_raw" in
+    1|true|yes|on) MEMOS_FORCE_ROTATION=true ;;
+esac
+
+# AF_KEEP_EXISTING_SECRETS wins over AF_FORCE_PASSWORD_ROTATION (per developer guide).
+# Refuse impossible force-rotation on an existing seeded DB BEFORE apt-get/download/stop.
+if [[ "$MEMOS_DB_EXISTED" == true && "$MEMOS_KEEP_SECRETS" == false && "$MEMOS_FORCE_ROTATION" == true ]]; then
+    if memos_existing_db_is_seeded; then
+        print_error "Cannot force-rotate the Memos admin password on an existing seeded database (${MEMOS_DB_PATH}): Memos requires authenticating with the current password to call PATCH /api/users/<username>. Change the password inside Memos (Settings -> My Account)."
+        exit 1
+    fi
+fi
+
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    memos_validate_version "$AF_TARGET_VERSION" || exit 1
+fi
+
+report_progress 10 "Installing dependencies for Memos..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar ca-certificates python3
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) MEMOS_ARCH="linux_amd64" ;;
+    arm64) MEMOS_ARCH="linux_arm64" ;;
+    armhf) MEMOS_ARCH="linux_armv7" ;;
+    *) print_error "Unsupported architecture for Memos: $ARCH"; exit 1 ;;
+esac
+
+report_progress 25 "Resolving Memos release (${MEMOS_ARCH})..."
+MEMOS_VERSION="$(github_latest_tag "usememos/memos")"
+MEMOS_VERSION="${MEMOS_VERSION#[vV]}"
+memos_validate_version "$MEMOS_VERSION" || exit 1
+
+MEMOS_ASSET="memos_${MEMOS_VERSION}_${MEMOS_ARCH}.tar.gz"
+# Keep RELEASE_JSON as a plain (non-exported) shell variable so large release metadata
+# (>128 KiB) never causes E2BIG in child processes. verify_download_sha256 reads it in-process.
+RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/usememos/memos/releases/tags/${MEMOS_VERSION}" 2>/dev/null || true)"
+if [[ -z "$RELEASE_JSON" ]]; then
+    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+        "https://api.github.com/repos/usememos/memos/releases/tags/v${MEMOS_VERSION}" 2>/dev/null || true)"
+fi
+
+MEMOS_TAG=""
+MEMOS_URL=""
+if [[ -n "$RELEASE_JSON" ]]; then
+    _resolved_release="$(python3 -I - "$MEMOS_ASSET" 3<<<"$RELEASE_JSON" 2>/dev/null <<'PYEOF' || true
+import json, os, re, sys
+
+asset_name = sys.argv[1]
+try:
+    with os.fdopen(3, "r", encoding="utf-8") as fh:
+        rel = json.load(fh)
+except Exception:
+    sys.exit(0)
+if not isinstance(rel, dict):
+    sys.exit(0)
+tag = str(rel.get("tag_name") or "").strip()
+if not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+    tag = ""
+url = ""
+for asset in rel.get("assets") or []:
+    if isinstance(asset, dict) and asset.get("name") == asset_name:
+        cand = str(asset.get("browser_download_url") or "").strip()
+        if cand.startswith("https://github.com/usememos/memos/releases/download/") and "\n" not in cand and "\r" not in cand:
+            url = cand
+            break
+print(tag)
+print(url)
+PYEOF
+    )"
+    mapfile -t _rel_lines <<< "$_resolved_release"
+    [[ -n "${_rel_lines[0]:-}" ]] && MEMOS_TAG="${_rel_lines[0]}"
+    [[ -n "${_rel_lines[1]:-}" ]] && MEMOS_URL="${_rel_lines[1]}"
+fi
+if [[ -z "$MEMOS_TAG" ]]; then
+    if [[ "${AF_TARGET_VERSION:-}" =~ ^[vV] ]]; then
+        MEMOS_TAG="v${MEMOS_VERSION}"
+    else
+        MEMOS_TAG="${MEMOS_VERSION}"
+    fi
+fi
+if [[ -z "$MEMOS_URL" ]]; then
+    MEMOS_URL="https://github.com/usememos/memos/releases/download/${MEMOS_TAG}/${MEMOS_ASSET}"
+fi
+
+report_progress 40 "Downloading and verifying Memos ${MEMOS_VERSION}..."
+MEMOS_OWNED_SCRATCH_DIR=""
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    MEMOS_SCRATCH_ROOT="$AF_JOB_SCRATCH_ROOT"
+    mkdir -p -m 0700 "$MEMOS_SCRATCH_ROOT"
+    TMP_TAR="$(mktemp "${MEMOS_SCRATCH_ROOT}/memos-XXXXXX.tar.gz")"
+    TMP_EXTRACT="$(mktemp -d "${MEMOS_SCRATCH_ROOT}/memos-extract-XXXXXX")"
+    TMP_STAGE="$(mktemp -d "${MEMOS_SCRATCH_ROOT}/memos-stage-XXXXXX")"
+else
+    DEFAULT_SCRATCH_BASE="/var/tmp"
+    [[ -d "$DEFAULT_SCRATCH_BASE" ]] || af_mkdir_p_0755 "$DEFAULT_SCRATCH_BASE"
+    MEMOS_OWNED_SCRATCH_DIR="$(mktemp -d "${DEFAULT_SCRATCH_BASE}/af-memos-scratch-XXXXXX")"
+    chmod 0700 "$MEMOS_OWNED_SCRATCH_DIR"
+    MEMOS_SCRATCH_ROOT="$MEMOS_OWNED_SCRATCH_DIR"
+    TMP_TAR="$(mktemp "${MEMOS_SCRATCH_ROOT}/memos-XXXXXX.tar.gz")"
+    TMP_EXTRACT="$(mktemp -d "${MEMOS_SCRATCH_ROOT}/memos-extract-XXXXXX")"
+    # Reuse MEMOS_OWNED_SCRATCH_DIR itself as TMP_STAGE once TMP_TAR/TMP_EXTRACT are deleted
+    # so stage_app_archive atomically moves it into $AF_ARCHIVE_BACKUP/release/prepared
+    # (which rollback_app_archive_update always removes even if staging fails mid-flight).
+    TMP_STAGE="$MEMOS_OWNED_SCRATCH_DIR"
+fi
+MEMOS_API_TMPDIR=""
+MEMOS_CREATED_USER=false
+MEMOS_CREATED_ETC_DIR=false
+MEMOS_CREATED_VAR_DIR=false
+MEMOS_CREATED_DATA_DIR=false
+MEMOS_CREATED_DB_DIR=false
+MEMOS_CREATED_CLI_SYMLINK=false
+MEMOS_WAL_EXISTED=false
+MEMOS_SHM_EXISTED=false
+MEMOS_CREATED_DATA_RECEIPT_EXISTED=false
+MEMOS_MANAGED_DSN_RECEIPT_EXISTED=false
+MEMOS_CREATED_PARENTS_RECEIPT_EXISTED=false
+MEMOS_CREATED_LEAF_DIRS=()
+MEMOS_CREATED_PARENT_DIRS=()
+
+memos_cleanup_api_tmpdir() {
+    if [[ -n "${MEMOS_API_TMPDIR:-}" ]]; then
+        rm -rf -- "$MEMOS_API_TMPDIR" 2>/dev/null || true
+        MEMOS_API_TMPDIR=""
+    fi
+}
+
+memos_cleanup_owned_scratch() {
+    if [[ -n "${MEMOS_OWNED_SCRATCH_DIR:-}" ]]; then
+        rm -rf -- "$MEMOS_OWNED_SCRATCH_DIR" 2>/dev/null || true
+        MEMOS_OWNED_SCRATCH_DIR=""
+    fi
+}
+
+# Walk every component from '/' using O_RDONLY|O_DIRECTORY|O_NOFOLLOW for directory
+# components (and O_NOFOLLOW for optional regular file leaves). Returns:
+#   0 = exists with expected kind and no symlink in any component
+#   2 = leaf missing (only when expect_kind == "optional_file") and all parents are real dirs
+#   1 = symlink, non-directory ancestor, wrong leaf type, or invalid path
+memos_verify_path_no_symlinks() {
+    local target="$1" expect_kind="$2"
+    python3 -I - "$target" "$expect_kind" <<'PYEOF'
+import os, pathlib, stat, sys
+
+target, kind = sys.argv[1], sys.argv[2]
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or "//" in target or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    parts = p.parts[1:]
+    parent_parts = parts if kind == "dir" else parts[:-1]
+    for comp in parent_parts:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError:
+            raise SystemExit(1)
+        os.close(dir_fd)
+        dir_fd = child
+    if kind == "dir":
+        raise SystemExit(0)
+    leaf = parts[-1]
+    try:
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise SystemExit(2 if kind == "optional_file" else 1)
+    except OSError:
+        raise SystemExit(1)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(1)
+    finally:
+        os.close(fd)
+    raise SystemExit(0)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+# Unlink a non-directory leaf through an O_NOFOLLOW|O_DIRECTORY parent dir_fd chain from '/'
+# so rollback never follows a symlink in any parent component or in the leaf itself.
+memos_safe_unlink_file() {
+    local target="$1"
+    python3 -I - "$target" <<'PYEOF'
+import os, pathlib, stat, sys
+
+target = sys.argv[1]
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or "//" in target or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            raise SystemExit(0)
+        except OSError:
+            raise SystemExit(1)
+        os.close(dir_fd)
+        dir_fd = child
+    leaf = p.parts[-1]
+    try:
+        st = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    if stat.S_ISDIR(st.st_mode):
+        raise SystemExit(1)
+    os.unlink(leaf, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+memos_rollback_created_resources() {
+    local ok=true idx p
+    for (( idx=${#MEMOS_CREATED_LEAF_DIRS[@]}-1; idx>=0; idx-- )); do
+        p="${MEMOS_CREATED_LEAF_DIRS[$idx]}"
+        if [[ -d "$p" && ! -L "$p" ]]; then
+            safe_rm_rf "$p" || ok=false
+        fi
+    done
+    for (( idx=${#MEMOS_CREATED_PARENT_DIRS[@]}-1; idx>=0; idx-- )); do
+        p="${MEMOS_CREATED_PARENT_DIRS[$idx]}"
+        if [[ -d "$p" && ! -L "$p" ]]; then
+            if memos_verify_path_no_symlinks "$p" dir; then
+                rmdir -- "$p" 2>/dev/null || ok=false
+            else
+                ok=false
+            fi
+        fi
+    done
+    if [[ "${MEMOS_CREATED_USER:-false}" == true ]]; then
+        purge_system_user "memos" --force || ok=false
+    fi
+    [[ "$ok" == true ]]
+}
+
+memos_cleanup_scratch() {
+    local status=$?
+    rm -rf -- "${TMP_TAR:-}" "${TMP_EXTRACT:-}" "${TMP_STAGE:-}"
+    memos_cleanup_api_tmpdir
+    memos_cleanup_owned_scratch
+    if [[ "$status" -ne 0 ]]; then
+        memos_rollback_created_resources || true
+    fi
+}
+trap memos_cleanup_scratch EXIT
+
+af_logged download_file "$MEMOS_URL" "$TMP_TAR"
+unset RELEASE_JSON
+af_validate_tar_archive "$TMP_TAR"
+af_logged tar --no-same-owner --no-same-permissions -xzf "$TMP_TAR" -C "$TMP_EXTRACT"
+
+MEMOS_EXTRACTED_BIN=""
+for _candidate in \
+    "${TMP_EXTRACT}/memos" \
+    "${TMP_EXTRACT}/memos_${MEMOS_VERSION}_${MEMOS_ARCH}/memos"; do
+    if [[ -f "$_candidate" && -s "$_candidate" && ! -L "$_candidate" ]]; then
+        MEMOS_EXTRACTED_BIN="$_candidate"
+        break
+    fi
+done
+if [[ -z "$MEMOS_EXTRACTED_BIN" ]]; then
+    print_error "Expected memos binary not found in ${MEMOS_ASSET}"
+    exit 1
+fi
+
+install -m 0755 "$MEMOS_EXTRACTED_BIN" "${TMP_STAGE}/memos"
+rm -rf -- "$TMP_TAR" "$TMP_EXTRACT"
+TMP_TAR=""
+TMP_EXTRACT=""
+chmod 0755 "$TMP_STAGE"
+
+memos_backup_file_atomic() {
+    local src="$1" dst="$2"
+    local tmp="${dst}.tmp.$$"
+    rm -f -- "$tmp"
+    if ! cp -a -- "$src" "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    mv -f -- "$tmp" "$dst"
+}
+
+memos_rollback_extras() {
+    local ok=true
+    memos_cleanup_api_tmpdir
+    memos_cleanup_owned_scratch
+    if [[ "$MEMOS_DB_PATH" != *.db ]]; then
+        if [[ -e "$AF_ARCHIVE_BACKUP/db-wal" ]]; then
+            safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/db-wal" "${MEMOS_DB_PATH}-wal" || ok=false
+        elif [[ "${MEMOS_WAL_EXISTED:-false}" != true && ( -e "${MEMOS_DB_PATH}-wal" || -L "${MEMOS_DB_PATH}-wal" ) ]]; then
+            memos_safe_unlink_file "${MEMOS_DB_PATH}-wal" || ok=false
+        fi
+        if [[ -e "$AF_ARCHIVE_BACKUP/db-shm" ]]; then
+            safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/db-shm" "${MEMOS_DB_PATH}-shm" || ok=false
+        elif [[ "${MEMOS_SHM_EXISTED:-false}" != true && ( -e "${MEMOS_DB_PATH}-shm" || -L "${MEMOS_DB_PATH}-shm" ) ]]; then
+            memos_safe_unlink_file "${MEMOS_DB_PATH}-shm" || ok=false
+        fi
+    fi
+    if [[ -e "$AF_ARCHIVE_BACKUP/memos.env" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/memos.env" /etc/memos/memos.env || ok=false
+    elif [[ "${MEMOS_CONFIG_EXISTED:-false}" != true && -e /etc/memos/memos.env ]]; then
+        safe_rm_rf /etc/memos/memos.env || ok=false
+    fi
+    if [[ -e "$AF_ARCHIVE_BACKUP/af-created-data-dir" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/af-created-data-dir" /etc/memos/.af-created-data-dir || ok=false
+    elif [[ "${MEMOS_CREATED_DATA_RECEIPT_EXISTED:-false}" != true && -e /etc/memos/.af-created-data-dir && ! -L /etc/memos/.af-created-data-dir ]]; then
+        rm -f -- /etc/memos/.af-created-data-dir || ok=false
+    fi
+    if [[ -e "$AF_ARCHIVE_BACKUP/af-managed-dsn-path" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/af-managed-dsn-path" /etc/memos/.af-managed-dsn-path || ok=false
+    elif [[ "${MEMOS_MANAGED_DSN_RECEIPT_EXISTED:-false}" != true && -e /etc/memos/.af-managed-dsn-path && ! -L /etc/memos/.af-managed-dsn-path ]]; then
+        rm -f -- /etc/memos/.af-managed-dsn-path || ok=false
+    fi
+    if [[ -e "$AF_ARCHIVE_BACKUP/af-created-parent-dirs" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/af-created-parent-dirs" /etc/memos/.af-created-parent-dirs || ok=false
+    elif [[ "${MEMOS_CREATED_PARENTS_RECEIPT_EXISTED:-false}" != true && -e /etc/memos/.af-created-parent-dirs && ! -L /etc/memos/.af-created-parent-dirs ]]; then
+        rm -f -- /etc/memos/.af-created-parent-dirs || ok=false
+    fi
+    if [[ "${MEMOS_CREATED_CLI_SYMLINK:-false}" == true && -L /usr/local/bin/memos && "$(readlink /usr/local/bin/memos 2>/dev/null || true)" == "/opt/memos/memos" ]]; then
+        rm -f -- /usr/local/bin/memos || ok=false
+    fi
+    memos_rollback_created_resources || ok=false
+    [[ "$ok" == true ]]
+}
+
+report_progress 55 "Staging Memos ${MEMOS_VERSION} and snapshotting database..."
+# Create only the parent /opt needed for stage_app_archive; take all extra backups atomically
+# and arm AF_ARCHIVE_ROLLBACK_HOOK before creating the memos user or directories so neither a
+# staging/backup failure nor a post-staging failure leaks state or deletes live WAL/receipts.
+af_mkdir_p_0755 /opt
+
+# Stage new binary under /opt/memos, stop af-memos, and snapshot SQLite DB (+ -wal/-shm for *.db)
+stage_app_archive "$TMP_STAGE" "/opt/memos" "memos" "$MEMOS_DB_PATH" "$SERVICE_NAME" "." "" ""
+if [[ "$MEMOS_OWNED_SCRATCH_DIR" == "$TMP_STAGE" ]]; then
+    MEMOS_OWNED_SCRATCH_DIR=""
+fi
+TMP_STAGE=""
+
+# Re-validate state and DB paths AFTER stage_app_archive has stopped af-memos so a running
+# memos process cannot win a symlink TOCTOU race between preflight validation and root I/O.
+validate_config_paths \
+    "${MEMOS_DATA_DIR}/.af-state-check" \
+    "${MEMOS_DB_PARENT}/.af-state-check" \
+    "$MEMOS_DB_PATH" "${MEMOS_DB_PATH}-wal" "${MEMOS_DB_PATH}-shm" "${MEMOS_DB_PATH}-journal"
+
+# stage_app_archive only auto-snapshots -wal/-shm when state ends in *.db; snapshot them explicitly
+# for any non-.db SQLite path (e.g. .sqlite/.sqlite3) while af-memos is stopped. Take ALL backups
+# atomically (copy to tmp + mv) BEFORE arming AF_ARCHIVE_ROLLBACK_HOOK so an ENOSPC/copy failure
+# never triggers rollback branches that could unlink live WAL/SHM/receipts.
+if [[ "$MEMOS_DB_PATH" != *.db ]]; then
+    if [[ -e "${MEMOS_DB_PATH}-wal" || -L "${MEMOS_DB_PATH}-wal" ]]; then
+        MEMOS_WAL_EXISTED=true
+    fi
+    if [[ -e "${MEMOS_DB_PATH}-wal" && ! -L "${MEMOS_DB_PATH}-wal" ]]; then
+        memos_backup_file_atomic "${MEMOS_DB_PATH}-wal" "$AF_ARCHIVE_BACKUP/db-wal"
+    fi
+    if [[ -e "${MEMOS_DB_PATH}-shm" || -L "${MEMOS_DB_PATH}-shm" ]]; then
+        MEMOS_SHM_EXISTED=true
+    fi
+    if [[ -e "${MEMOS_DB_PATH}-shm" && ! -L "${MEMOS_DB_PATH}-shm" ]]; then
+        memos_backup_file_atomic "${MEMOS_DB_PATH}-shm" "$AF_ARCHIVE_BACKUP/db-shm"
+    fi
+fi
+
+if [[ -f /etc/memos/memos.env && ! -L /etc/memos/memos.env ]]; then
+    MEMOS_CONFIG_EXISTED=true
+    memos_backup_file_atomic /etc/memos/memos.env "$AF_ARCHIVE_BACKUP/memos.env"
+fi
+if [[ -e /etc/memos/.af-created-data-dir || -L /etc/memos/.af-created-data-dir ]]; then
+    MEMOS_CREATED_DATA_RECEIPT_EXISTED=true
+    if [[ -f /etc/memos/.af-created-data-dir && ! -L /etc/memos/.af-created-data-dir ]]; then
+        memos_backup_file_atomic /etc/memos/.af-created-data-dir "$AF_ARCHIVE_BACKUP/af-created-data-dir"
+    fi
+fi
+if [[ -e /etc/memos/.af-managed-dsn-path || -L /etc/memos/.af-managed-dsn-path ]]; then
+    MEMOS_MANAGED_DSN_RECEIPT_EXISTED=true
+    if [[ -f /etc/memos/.af-managed-dsn-path && ! -L /etc/memos/.af-managed-dsn-path ]]; then
+        memos_backup_file_atomic /etc/memos/.af-managed-dsn-path "$AF_ARCHIVE_BACKUP/af-managed-dsn-path"
+    fi
+fi
+if [[ -e /etc/memos/.af-created-parent-dirs || -L /etc/memos/.af-created-parent-dirs ]]; then
+    MEMOS_CREATED_PARENTS_RECEIPT_EXISTED=true
+    if [[ -f /etc/memos/.af-created-parent-dirs && ! -L /etc/memos/.af-created-parent-dirs ]]; then
+        memos_backup_file_atomic /etc/memos/.af-created-parent-dirs "$AF_ARCHIVE_BACKUP/af-created-parent-dirs"
+    fi
+fi
+
+AF_ARCHIVE_ROLLBACK_HOOK="memos_rollback_extras"
+
+[[ -e /etc/memos || -L /etc/memos ]] || MEMOS_CREATED_ETC_DIR=true
+[[ -e /var/lib/memos || -L /var/lib/memos ]] || MEMOS_CREATED_VAR_DIR=true
+if [[ "$MEMOS_DATA_DIR" != "/var/lib/memos" && ! -e "$MEMOS_DATA_DIR" && ! -L "$MEMOS_DATA_DIR" ]]; then
+    MEMOS_CREATED_DATA_DIR=true
+fi
+if [[ "$MEMOS_DB_PARENT" != "/var/lib/memos" && "$MEMOS_DB_PARENT" != "$MEMOS_DATA_DIR" && ! -e "$MEMOS_DB_PARENT" && ! -L "$MEMOS_DB_PARENT" ]]; then
+    MEMOS_CREATED_DB_DIR=true
+fi
+if ! id -u memos >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /var/lib/memos --shell /usr/sbin/nologin memos
+    MEMOS_CREATED_USER=true
+fi
+
+af_ensure_lock_dir /install
+
+# Under umask 077, mkdir -p would create 0700 root-owned intermediate directories that the
+# memos user cannot traverse, and path-based mkdir/chmod/chown can follow service-user symlinks.
+# Walk every component from '/' using O_RDONLY|O_DIRECTORY|O_NOFOLLOW dir_fds, refuse any
+# symlink or non-directory component, create missing levels via os.mkdir(..., dir_fd=),
+# re-open each new directory with O_NOFOLLOW, and apply fchmod/fchown directly on that fd.
+memos_mkdir_owned_with_parents() {
+    local target="$1" leaf_owner="$2" leaf_mode="$3"
+    local lvl promoted=false _py_out="" _py_rc=0 _tag _path _err_msg=""
+    local -a remaining_parents=()
+    if (( ${#MEMOS_CREATED_PARENT_DIRS[@]} > 0 )); then
+        for lvl in "${MEMOS_CREATED_PARENT_DIRS[@]}"; do
+            if [[ "$lvl" == "$target" ]]; then
+                promoted=true
+            else
+                remaining_parents+=("$lvl")
+            fi
+        done
+    fi
+    if [[ "$promoted" == true ]]; then
+        if (( ${#remaining_parents[@]} > 0 )); then
+            MEMOS_CREATED_PARENT_DIRS=("${remaining_parents[@]}")
+        else
+            MEMOS_CREATED_PARENT_DIRS=()
+        fi
+    fi
+
+    _py_out="$(python3 -I - "$target" "$leaf_owner" "$leaf_mode" "$promoted" <<'PYEOF'
+import grp, os, pathlib, pwd, sys
+
+target, leaf_owner, leaf_mode_str, promoted_str = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+promoted = (promoted_str == "true")
+try:
+    leaf_mode = int(leaf_mode_str, 8)
+except ValueError:
+    print(f"ERR\tInvalid directory mode '{leaf_mode_str}' for '{target}'", flush=True)
+    raise SystemExit(1)
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or "//" in target or ".." in p.parts or len(p.parts) < 2:
+    print(f"ERR\tUnsafe directory path '{target}'", flush=True)
+    raise SystemExit(1)
+
+is_root = (os.geteuid() == 0)
+leaf_uid = -1
+leaf_gid = -1
+if is_root:
+    try:
+        if ":" in leaf_owner:
+            u_str, g_str = leaf_owner.split(":", 1)
+        else:
+            u_str, g_str = leaf_owner, ""
+        leaf_uid = int(u_str) if u_str.isdigit() else pwd.getpwnam(u_str).pw_uid
+        if g_str:
+            leaf_gid = int(g_str) if g_str.isdigit() else grp.getgrnam(g_str).gr_gid
+        elif not u_str.isdigit():
+            leaf_gid = pwd.getpwnam(u_str).pw_gid
+    except (KeyError, ValueError) as exc:
+        print(f"ERR\tUnable to resolve owner '{leaf_owner}' for '{target}': {exc}", flush=True)
+        raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    comps = p.parts[1:]
+    cur_path = ""
+    for idx, comp in enumerate(comps):
+        is_leaf = (idx == len(comps) - 1)
+        cur_path = cur_path + "/" + comp
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if is_leaf and promoted:
+                print(f"ERR\tPromoted directory '{target}' disappeared before ownership update.", flush=True)
+                raise SystemExit(1)
+            mode = leaf_mode if is_leaf else 0o755
+            try:
+                os.mkdir(comp, mode, dir_fd=dir_fd)
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError as exc:
+                print(f"ERR\tCannot create directory '{target}': component '{cur_path}' failed ({exc.strerror or exc}).", flush=True)
+                raise SystemExit(1)
+            try:
+                os.fchmod(child, mode)
+                if is_root:
+                    if is_leaf:
+                        os.fchown(child, leaf_uid, leaf_gid)
+                    else:
+                        os.fchown(child, 0, 0)
+            except OSError as exc:
+                os.close(child)
+                tag = "LEAF" if is_leaf else "PARENT"
+                print(f"{tag}\t{cur_path}", flush=True)
+                print(f"ERR\tFailed to set permissions/ownership on '{cur_path}': {exc.strerror or exc}.", flush=True)
+                raise SystemExit(1)
+            tag = "LEAF" if is_leaf else "PARENT"
+            print(f"{tag}\t{cur_path}", flush=True)
+        except OSError as exc:
+            print(f"ERR\tCannot create or traverse directory '{target}': component '{cur_path}' is not a real directory ({exc.strerror or exc}).", flush=True)
+            raise SystemExit(1)
+        else:
+            if is_leaf and promoted:
+                try:
+                    os.fchmod(child, leaf_mode)
+                    if is_root:
+                        os.fchown(child, leaf_uid, leaf_gid)
+                except OSError as exc:
+                    os.close(child)
+                    print(f"ERR\tFailed to update permissions/ownership on promoted directory '{cur_path}': {exc.strerror or exc}.", flush=True)
+                    raise SystemExit(1)
+                print(f"PROMOTED\t{cur_path}", flush=True)
+        os.close(dir_fd)
+        dir_fd = child
+finally:
+    os.close(dir_fd)
+PYEOF
+    )" || _py_rc=$?
+
+    while IFS=$'\t' read -r _tag _path; do
+        [[ -n "${_tag:-}" ]] || continue
+        case "$_tag" in
+            PARENT)
+                MEMOS_CREATED_PARENT_DIRS+=("$_path")
+                if [[ "$EUID" -ne 0 ]]; then
+                    chown -h root:root -- "$_path" || _py_rc=1
+                fi
+                ;;
+            LEAF|PROMOTED)
+                MEMOS_CREATED_LEAF_DIRS+=("$_path")
+                if [[ "$EUID" -ne 0 ]]; then
+                    chown -h "$leaf_owner" -- "$_path" || _py_rc=1
+                fi
+                ;;
+            ERR)
+                _err_msg="$_path"
+                ;;
+        esac
+    done <<< "$_py_out"
+
+    if [[ "$_py_rc" -ne 0 ]]; then
+        print_error "${_err_msg:-Failed to safely create directory '${target}'.}"
+        exit 1
+    fi
+}
+
+# Only create, chown, and chmod directories created by THIS run; create custom leaf
+# directories shallowest-first so nested MEMOS_DATA/MEMOS_DB_PARENT pairs receive leaf ownership.
+if [[ "$MEMOS_CREATED_ETC_DIR" == true ]]; then
+    memos_mkdir_owned_with_parents /etc/memos root:memos 0750
+fi
+if [[ "$MEMOS_CREATED_VAR_DIR" == true ]]; then
+    memos_mkdir_owned_with_parents /var/lib/memos memos:memos 0750
+fi
+if [[ "$MEMOS_CREATED_DATA_DIR" == true && "$MEMOS_CREATED_DB_DIR" == true && ${#MEMOS_DB_PARENT} -lt ${#MEMOS_DATA_DIR} ]]; then
+    memos_mkdir_owned_with_parents "$MEMOS_DB_PARENT" memos:memos 0750
+    memos_mkdir_owned_with_parents "$MEMOS_DATA_DIR" memos:memos 0750
+else
+    if [[ "$MEMOS_CREATED_DATA_DIR" == true ]]; then
+        memos_mkdir_owned_with_parents "$MEMOS_DATA_DIR" memos:memos 0750
+    fi
+    if [[ "$MEMOS_CREATED_DB_DIR" == true ]]; then
+        memos_mkdir_owned_with_parents "$MEMOS_DB_PARENT" memos:memos 0750
+    fi
+fi
+
+# Verify /etc/memos is a real directory (no symlink in any component) and traversable by 'memos':
+# Memos >= 26.10 reads --config-dir (default /etc/memos/config) at startup and treats EACCES as fatal.
+if ! memos_verify_path_no_symlinks /etc/memos dir; then
+    print_error "Expected real directory with no symlink components at '/etc/memos'."
+    exit 1
+fi
+if ! runuser -u memos -- env -i PATH=/usr/bin:/bin test -x /etc/memos </dev/null; then
+    print_error "Directory '/etc/memos' is not traversable by the 'memos' service user (Memos >= 26.10 reads /etc/memos/config at startup and treats permission errors as fatal); grant execute/traversal (+x) access on '/etc/memos' (e.g. root:memos 0750) and retry."
+    exit 1
+fi
+
+# Verify writability (and ancestor traversal) as the memos service user without altering
+# ownership/permissions of pre-existing directories, refusing a symlink in ANY component.
+memos_verify_dir_writable() {
+    local dir="$1"
+    if ! memos_verify_path_no_symlinks "$dir" dir; then
+        print_error "Expected real directory with no symlink components at '${dir}'."
+        exit 1
+    fi
+    if ! runuser -u memos -- env -i PATH=/usr/bin:/bin test -w "$dir" </dev/null; then
+        print_error "Directory '${dir}' is not writable/traversable by the 'memos' service user; grant traversal and write access to 'memos' and retry."
+        exit 1
+    fi
+}
+if [[ "$MEMOS_DATA_DIR" == "/var/lib/memos" ]]; then
+    [[ "$MEMOS_CREATED_VAR_DIR" == true ]] || memos_verify_dir_writable "$MEMOS_DATA_DIR"
+else
+    memos_verify_dir_writable "$MEMOS_DATA_DIR"
+fi
+if [[ "$MEMOS_DB_PARENT" != "$MEMOS_DATA_DIR" ]]; then
+    if [[ "$MEMOS_DB_PARENT" == "/var/lib/memos" ]]; then
+        [[ "$MEMOS_CREATED_VAR_DIR" == true ]] || memos_verify_dir_writable "$MEMOS_DB_PARENT"
+    else
+        memos_verify_dir_writable "$MEMOS_DB_PARENT"
+    fi
+fi
+_db_path_rc=0
+memos_verify_path_no_symlinks "$MEMOS_DB_PATH" optional_file || _db_path_rc=$?
+if [[ "$_db_path_rc" -eq 1 ]]; then
+    print_error "Expected regular database file with no symlink components at '${MEMOS_DB_PATH}'."
+    exit 1
+elif [[ "$_db_path_rc" -eq 0 ]]; then
+    if ! runuser -u memos -- env -i PATH=/usr/bin:/bin test -r "$MEMOS_DB_PATH" </dev/null || \
+       ! runuser -u memos -- env -i PATH=/usr/bin:/bin test -w "$MEMOS_DB_PATH" </dev/null; then
+        print_error "Existing database file '${MEMOS_DB_PATH}' is not readable and writable by the 'memos' service user."
+        exit 1
+    fi
+fi
+for _db_sidecar in "${MEMOS_DB_PATH}-wal" "${MEMOS_DB_PATH}-shm" "${MEMOS_DB_PATH}-journal"; do
+    _sc_rc=0
+    memos_verify_path_no_symlinks "$_db_sidecar" optional_file || _sc_rc=$?
+    if [[ "$_sc_rc" -eq 1 ]]; then
+        print_error "Expected regular SQLite sidecar file with no symlink components at '${_db_sidecar}'."
+        exit 1
+    fi
+done
+
+# Record root-owned 0600 receipts for custom data dirs, created intermediate/DSN-parent dirs,
+# and custom SQLite DSN paths managed by this installer so DELETE_DATA=true purges safely.
+if [[ "$MEMOS_CREATED_DATA_DIR" == true ]]; then
+    printf '%s\n' "$MEMOS_DATA_DIR" | write_config_file /etc/memos/.af-created-data-dir 0600
+    chown root:root /etc/memos/.af-created-data-dir
+    chmod 0600 /etc/memos/.af-created-data-dir
+fi
+if [[ "$MEMOS_HAS_CUSTOM_DSN" == true ]]; then
+    printf '%s\n' "$MEMOS_DB_PATH" | write_config_file /etc/memos/.af-managed-dsn-path 0600
+    chown root:root /etc/memos/.af-managed-dsn-path
+    chmod 0600 /etc/memos/.af-managed-dsn-path
+fi
+_new_parent_receipt_dirs=()
+if (( ${#MEMOS_CREATED_PARENT_DIRS[@]} > 0 )); then
+    for _pd in "${MEMOS_CREATED_PARENT_DIRS[@]}"; do
+        if [[ "$_pd" != "/var/lib/memos" && "$_pd" != "/etc/memos" && "$_pd" != /etc/memos/* ]]; then
+            _new_parent_receipt_dirs+=("$_pd")
+        fi
+    done
+fi
+if [[ "$MEMOS_CREATED_DB_DIR" == true && "$MEMOS_DB_PARENT" != "/var/lib/memos" && "$MEMOS_DB_PARENT" != "$MEMOS_DATA_DIR" ]]; then
+    _new_parent_receipt_dirs+=("$MEMOS_DB_PARENT")
+fi
+if (( ${#MEMOS_CREATED_LEAF_DIRS[@]} > 0 )) && (( ${#_new_parent_receipt_dirs[@]} > 0 )); then
+    _merged_parents="$(python3 -I - /etc/memos/.af-created-parent-dirs "${_new_parent_receipt_dirs[@]}" <<'PYEOF'
+import os, stat, sys
+
+receipt_path = sys.argv[1]
+seen = []
+try:
+    fd = os.open(receipt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and (st.st_mode & 0o022) == 0 and st.st_uid == os.geteuid():
+            with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="strict") as fh:
+                for ln in fh.read(65536).splitlines():
+                    s = ln.strip()
+                    if s and s not in seen:
+                        seen.append(s)
+    finally:
+        os.close(fd)
+except OSError:
+    pass
+for item in sys.argv[2:]:
+    s = item.strip()
+    if s and s not in seen:
+        seen.append(s)
+for s in seen:
+    print(s)
+PYEOF
+    )"
+    if [[ -n "$_merged_parents" ]]; then
+        printf '%s\n' "$_merged_parents" | write_config_file /etc/memos/.af-created-parent-dirs 0600
+        chown root:root /etc/memos/.af-created-parent-dirs
+        chmod 0600 /etc/memos/.af-created-parent-dirs
+    fi
+fi
+
+chmod 0755 /opt/memos /opt/memos/memos
+chown -hRP root:root /opt/memos
+
+if [[ -d /usr/local/bin && ! -L /usr/local/bin ]]; then
+    if [[ ! -e /usr/local/bin/memos && ! -L /usr/local/bin/memos ]]; then
+        ln -s -- /opt/memos/memos /usr/local/bin/memos
+        MEMOS_CREATED_CLI_SYMLINK=true
+    elif [[ -L /usr/local/bin/memos && "$(readlink /usr/local/bin/memos 2>/dev/null || true)" == "/opt/memos/memos" ]]; then
+        :
+    else
+        log_warn "Leaving existing /usr/local/bin/memos untouched because it is not managed by AetherFlow"
+    fi
+fi
+
+queue_app_version /opt/memos/.af-version "${MEMOS_VERSION}"
+
+report_progress 68 "Configuring /etc/memos/memos.env..."
+BASE_DOMAIN=""
+if declare -F get_base_domain >/dev/null 2>&1; then
+    BASE_DOMAIN="$(get_base_domain 2>/dev/null || true)"
+fi
+if [[ -n "$BASE_DOMAIN" && ( "$BASE_DOMAIN" == *$'\n'* || "$BASE_DOMAIN" == *$'\r'* || ! "$BASE_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ) ]]; then
+    BASE_DOMAIN=""
+fi
+
+memos_read_effective_env_var() {
+    local target_key="$1"
+    safe_config_python /etc/memos/memos.env "$target_key" <<'PYEOF'
+import re, sys
+
+def validate_env_chars(text):
+    for ch in text:
+        code = ord(ch)
+        if code == 0:
+            raise ValueError("NUL byte is not allowed in /etc/memos/memos.env")
+        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F or ch in ("\u0085", "\u2028", "\u2029"):
+            raise ValueError(
+                f"Unsupported control or Unicode line-separator character (U+{code:04X}) in /etc/memos/memos.env"
+            )
+
+def split_env_lines(text):
+    if not text:
+        return []
+    parts = re.findall(r"[^\r\n]*(?:\r\n|\n|\r|$)", text)
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [p.rstrip("\r\n") for p in parts]
+
+def ends_with_unescaped_backslash(s):
+    n = 0
+    for ch in reversed(s):
+        if ch == "\\":
+            n += 1
+        else:
+            break
+    return (n % 2) == 1
+
+def parse_env_value(val, lineno):
+    if not val:
+        return ""
+    if val[0] == "'":
+        if len(val) < 2 or val[-1] != "'" or "'" in val[1:-1]:
+            raise ValueError(f"Unbalanced single quotes on line {lineno} of /etc/memos/memos.env")
+        return val[1:-1]
+    if val[0] == '"':
+        i = 1
+        closed_at = -1
+        while i < len(val):
+            ch = val[i]
+            if ch == "\\":
+                if i + 1 >= len(val):
+                    raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
+                i += 2
+                continue
+            if ch == '"':
+                closed_at = i
+                break
+            i += 1
+        if closed_at != len(val) - 1:
+            raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
+        return val[1:-1]
+    in_quote = None
+    i = 0
+    while i < len(val):
+        ch = val[i]
+        if in_quote is None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+        elif in_quote == "'":
+            if ch == "'":
+                in_quote = None
+        else:
+            if ch == "\\":
+                if i + 1 >= len(val):
+                    raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = None
+        i += 1
+    if in_quote is not None:
+        raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
+    return val
+
+raw = safe_read_text(sys.argv[1], max_bytes=256 * 1024)
+validate_env_chars(raw)
+target = sys.argv[2]
+result = ""
+for lineno, raw_line in enumerate(split_env_lines(raw), 1):
+    stripped = raw_line.strip(" \t")
+    if ends_with_unescaped_backslash(raw_line) or (stripped and ends_with_unescaped_backslash(stripped)):
+        raise ValueError(f"Unsupported line continuation (trailing backslash) on line {lineno} of /etc/memos/memos.env")
+    if not stripped or stripped[0] in ("#", ";"):
+        continue
+    if re.match(r"^export(?:[ \t]|$)", stripped):
+        raise ValueError(f"Unsupported 'export' prefix on line {lineno} of /etc/memos/memos.env")
+    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", stripped)
+    if not match:
+        raise ValueError(
+            f"Unsupported or invalid syntax on line {lineno} of /etc/memos/memos.env: "
+            "each non-comment line must be a valid KEY=VALUE assignment with ASCII key [A-Za-z_][A-Za-z0-9_]*."
+        )
+    val = parse_env_value(match.group(2).strip(" \t"), lineno)
+    if match.group(1) != target:
+        continue
+    result = val
+print(result)
+PYEOF
+}
+
+memos_reconcile_env() {
+    local target_addr="$1" target_port="$2" base_domain="${3:-}"
+    local managed_url=""
+    [[ -n "$base_domain" ]] && managed_url="https://memos.${base_domain}"
+
+    if [[ ! -s /etc/memos/memos.env ]]; then
+        if [[ -n "$managed_url" ]]; then
+            write_config_file /etc/memos/memos.env 0640 <<EOF || return 1
+# AetherFlow managed Memos environment configuration
+# Operator edits are preserved across updates (MEMOS_ADDR, MEMOS_PORT, and managed MEMOS_INSTANCE_URL are reconciled).
+# AF_MANAGED_INSTANCE_URL=${managed_url}
+MEMOS_ADDR=${target_addr}
+MEMOS_PORT=${target_port}
+MEMOS_DATA=/var/lib/memos
+MEMOS_DRIVER=sqlite
+MEMOS_INSTANCE_URL=${managed_url}
+EOF
+        else
+            write_config_file /etc/memos/memos.env 0640 <<EOF || return 1
+# AetherFlow managed Memos environment configuration
+# Operator edits are preserved across updates (MEMOS_ADDR, MEMOS_PORT, and managed MEMOS_INSTANCE_URL are reconciled).
+MEMOS_ADDR=${target_addr}
+MEMOS_PORT=${target_port}
+MEMOS_DATA=/var/lib/memos
+MEMOS_DRIVER=sqlite
+# MEMOS_INSTANCE_URL=https://memos.example.com
+EOF
+        fi
+    else
+        # Preserve operator edits; reconcile MEMOS_ADDR, MEMOS_PORT, and AetherFlow-managed MEMOS_INSTANCE_URL
+        safe_config_python /etc/memos/memos.env "$target_addr" "$target_port" "$managed_url" <<'PYEOF' || return 1
+import re, sys
+
+def validate_env_chars(text):
+    for ch in text:
+        code = ord(ch)
+        if code == 0:
+            raise ValueError("NUL byte is not allowed in /etc/memos/memos.env")
+        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F or ch in ("\u0085", "\u2028", "\u2029"):
+            raise ValueError(
+                f"Unsupported control or Unicode line-separator character (U+{code:04X}) in /etc/memos/memos.env"
+            )
+
+def split_env_lines(text):
+    if not text:
+        return []
+    parts = re.findall(r"[^\r\n]*(?:\r\n|\n|\r|$)", text)
+    if parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+def parse_env_value(val, lineno):
+    if not val:
+        return ""
+    if val[0] == "'":
+        if len(val) < 2 or val[-1] != "'" or "'" in val[1:-1]:
+            raise ValueError(f"Unbalanced single quotes on line {lineno} of /etc/memos/memos.env")
+        return val[1:-1]
+    if val[0] == '"':
+        idx = 1
+        closed_at = -1
+        while idx < len(val):
+            if val[idx] == "\\":
+                if idx + 1 >= len(val):
+                    raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
+                idx += 2
+                continue
+            if val[idx] == '"':
+                closed_at = idx
+                break
+            idx += 1
+        if closed_at != len(val) - 1:
+            raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
+        return val[1:-1]
+    iq = None
+    idx = 0
+    while idx < len(val):
+        c = val[idx]
+        if iq is None:
+            if c == "\\":
+                idx += 2
+                continue
+            if c in ('"', "'"):
+                iq = c
+        elif iq == "'":
+            if c == "'":
+                iq = None
+        else:
+            if c == "\\":
+                if idx + 1 >= len(val):
+                    raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
+                idx += 2
+                continue
+            if c == '"':
+                iq = None
+        idx += 1
+    if iq is not None:
+        raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
+    return val
+
+cfg_path, bind_addr, app_port, managed_url = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+updates = {"MEMOS_ADDR": bind_addr, "MEMOS_PORT": app_port}
+with ManagedConfig(cfg_path, create_parents=False) as cfg:
+    text = cfg.read_text(max_bytes=256 * 1024)
+    validate_env_chars(text)
+    lines = split_env_lines(text)
+
+    for lineno, ln in enumerate(lines, 1):
+        raw_ln = ln.rstrip("\r\n")
+        st = raw_ln.strip(" \t")
+        n_bs = 0
+        for ch in reversed(raw_ln):
+            if ch == "\\":
+                n_bs += 1
+            else:
+                break
+        n_bs_st = 0
+        for ch in reversed(st):
+            if ch == "\\":
+                n_bs_st += 1
+            else:
+                break
+        if (n_bs % 2) == 1 or (st and (n_bs_st % 2) == 1):
+            raise ValueError(
+                f"Unsupported line continuation (trailing backslash) on line {lineno} of /etc/memos/memos.env."
+            )
+        if not st or st[0] in ("#", ";"):
+            continue
+        if re.match(r"^export(?:[ \t]|$)", st):
+            raise ValueError(
+                f"Unsupported 'export' prefix on line {lineno} of /etc/memos/memos.env: "
+                "systemd EnvironmentFile does not support shell 'export KEY=VALUE' syntax."
+            )
+        am = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", st)
+        if not am:
+            raise ValueError(
+                f"Unsupported or invalid syntax on line {lineno} of /etc/memos/memos.env: "
+                "each non-comment line must be a valid KEY=VALUE assignment with ASCII key [A-Za-z_][A-Za-z0-9_]*."
+            )
+        parse_env_value(am.group(2).strip(" \t"), lineno)
+
+    prev_managed_url = None
+    is_af_header = any("AetherFlow managed Memos environment configuration" in ln for ln in lines)
+    marker_re = re.compile(r"^[ \t]*#[ \t]*AF_MANAGED_INSTANCE_URL[ \t]*=[ \t]*(\S+)[ \t]*$")
+    url_re = re.compile(r"^([ \t]*)(MEMOS_INSTANCE_URL)=(.*)$")
+    # systemd EnvironmentFile is last-wins: scan all lines and keep the last assignment
+    for ln in lines:
+        mm = marker_re.match(ln.rstrip("\r\n"))
+        if mm:
+            prev_managed_url = mm.group(1).strip()
+
+    existing_url = None
+    for lineno, ln in enumerate(lines, 1):
+        um = url_re.match(ln.rstrip("\r\n"))
+        if um:
+            existing_url = parse_env_value(um.group(3).strip(" \t"), lineno)
+
+    should_update_url = False
+    if managed_url:
+        if existing_url is None or existing_url == "":
+            should_update_url = True
+        elif prev_managed_url is not None and existing_url == prev_managed_url:
+            should_update_url = True
+        elif (
+            prev_managed_url is None
+            and is_af_header
+            and re.fullmatch(
+                r"https://memos\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+",
+                existing_url,
+            )
+        ):
+            should_update_url = True
+
+    seen = set()
+    seen_marker = False
+    new_lines = []
+    pattern = re.compile(r"^([ \t]*)(MEMOS_ADDR|MEMOS_PORT)=.*$")
+    for line in lines:
+        raw_line = line.rstrip("\r\n")
+        if should_update_url and marker_re.match(raw_line):
+            if not seen_marker:
+                new_lines.append(f"# AF_MANAGED_INSTANCE_URL={managed_url}\n")
+                seen_marker = True
+            continue
+        match = pattern.match(raw_line)
+        if match:
+            prefix, key = match.group(1), match.group(2)
+            if key not in seen:
+                new_lines.append(f"{prefix}{key}={updates[key]}\n")
+                seen.add(key)
+            continue
+        if should_update_url:
+            um = url_re.match(raw_line)
+            if um:
+                if "MEMOS_INSTANCE_URL" not in seen:
+                    new_lines.append(f"{um.group(1)}MEMOS_INSTANCE_URL={managed_url}\n")
+                    seen.add("MEMOS_INSTANCE_URL")
+                continue
+        new_lines.append(line)
+
+    for key in ("MEMOS_ADDR", "MEMOS_PORT"):
+        if key not in seen:
+            if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+                new_lines[-1] += "\n"
+            new_lines.append(f"{key}={updates[key]}\n")
+
+    if should_update_url:
+        if not seen_marker:
+            if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+                new_lines[-1] += "\n"
+            new_lines.append(f"# AF_MANAGED_INSTANCE_URL={managed_url}\n")
+        if "MEMOS_INSTANCE_URL" not in seen:
+            if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+                new_lines[-1] += "\n"
+            new_lines.append(f"MEMOS_INSTANCE_URL={managed_url}\n")
+
+    updated = "".join(new_lines)
+    if updated != text:
+        cfg.write_text(updated, 0o640)
+PYEOF
+    fi
+
+    if [[ "${MEMOS_CREATED_ETC_DIR:-false}" == true ]]; then
+        chown -h root:memos -- /etc/memos || return 1
+        chmod 0750 /etc/memos || return 1
+    fi
+    chown -h root:memos -- /etc/memos/memos.env || return 1
+    chmod 0640 /etc/memos/memos.env || return 1
+}
+
+# Close the bootstrap/setup window for BOTH fresh and existing DBs: whenever the requested
+# bind address is non-loopback, ALWAYS start on 127.0.0.1 first, verify profile / seed /
+# admin user roster, then reconcile to MEMOS_CONFIG_ADDR and restart.
+MEMOS_BIND_OVERRIDE=false
+MEMOS_ACTIVE_ADDR="$MEMOS_CONFIG_ADDR"
+MEMOS_ACTIVE_PROBE_HOST="$MEMOS_PROBE_HOST"
+MEMOS_ACTIVE_HEALTH_TARGET="$MEMOS_HEALTH_TARGET"
+if [[ "$MEMOS_BIND_IS_LOOPBACK" != true ]]; then
+    MEMOS_BIND_OVERRIDE=true
+    MEMOS_ACTIVE_ADDR="127.0.0.1"
+    MEMOS_ACTIVE_PROBE_HOST="127.0.0.1:${APP_PORT}"
+    MEMOS_ACTIVE_HEALTH_TARGET="/healthz"
+fi
+
+memos_reconcile_env "$MEMOS_ACTIVE_ADDR" "$APP_PORT" "$BASE_DOMAIN"
+_effective_addr="$(memos_read_effective_env_var MEMOS_ADDR)"
+if [[ "$_effective_addr" != "$MEMOS_ACTIVE_ADDR" ]]; then
+    print_error "Effective MEMOS_ADDR in /etc/memos/memos.env ('${_effective_addr}') did not match expected '${MEMOS_ACTIVE_ADDR}'."
+    exit 1
+fi
+
+RW_PATHS="/var/lib/memos"
+for _rw_dir in "$MEMOS_DATA_DIR" "$MEMOS_DB_PARENT"; do
+    if [[ "$_rw_dir" != "/var/lib/memos" && "$_rw_dir" != /var/lib/memos/* && " ${RW_PATHS} " != *" ${_rw_dir} "* ]]; then
+        RW_PATHS="${RW_PATHS} ${_rw_dir}"
+    fi
+done
+
+memos_write_systemd_unit() {
+    local unit_addr="$1" unit_port="$2"
+    # Defense in depth: pass --addr and --port explicitly on ExecStart so Cobra/Viper CLI
+    # flag precedence overrides any unexpected or hidden EnvironmentFile entry.
+    write_config_file /etc/systemd/system/af-memos.service 0644 <<EOF
+[Unit]
+Description=Memos Privacy-First Note-Taking Service (AetherFlow Managed)
+Documentation=https://www.usememos.com/docs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=memos
+Group=memos
+WorkingDirectory=${MEMOS_DATA_DIR}
+RuntimeDirectory=memos
+RuntimeDirectoryMode=0750
+EnvironmentFile=/etc/memos/memos.env
+ExecStart=/opt/memos/memos --addr=${unit_addr} --port=${unit_port}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+LimitNOFILE=10000
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=${RW_PATHS}
+ReadOnlyPaths=/etc/memos /opt/memos
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+report_progress 78 "Configuring and starting ${SERVICE_NAME}.service on ${MEMOS_ACTIVE_ADDR}:${APP_PORT}..."
+memos_write_systemd_unit "$MEMOS_ACTIVE_ADDR" "$APP_PORT"
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+report_progress 85 "Waiting for ${SERVICE_NAME} readiness at /healthz..."
+wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$MEMOS_ACTIVE_HEALTH_TARGET"
+
+report_progress 90 "Verifying Memos setup state and securing host account..."
+memos_api_fail() {
+    memos_cleanup_api_tmpdir
+    memos_cleanup_owned_scratch
+    unset MEMOS_ADMIN_PASS MEMOS_EXPLICIT_PASS
+    print_error "$1"
+    exit 1
+}
+
+memos_query_needs_setup() {
+    local api_base="$1"
+    local resp_file="${MEMOS_API_TMPDIR}/profile.json"
+    rm -f -- "$resp_file"
+    if ! af_logged_stderr curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        "${api_base}/api/instance/profile" -o "$resp_file"; then
+        return 1
+    fi
+    local parsed
+    if ! parsed="$(python3 -I - "$resp_file" <<'PYEOF'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit("Invalid instance profile payload")
+if "needsSetup" not in data or not isinstance(data["needsSetup"], bool):
+    raise SystemExit("Instance profile missing boolean needsSetup field")
+print("true" if data["needsSetup"] else "false")
+PYEOF
+    )"; then
+        rm -f -- "$resp_file"
+        return 1
+    fi
+    rm -f -- "$resp_file"
+    printf '%s\n' "$parsed"
+}
+
+# Verify configured admin exists in an already-seeded instance via authenticated GET /api/users/{username}
+# (Memos 26.11.3 UserService.GetUser maps GET /api/{name=users/*} to ResolveUserByName).
+# Returns: 0 = verified admin exists;
+#          1 = inconclusive (could not sign in, or GET /api/users/{name} hit a curl transport error or HTTP 5xx;
+#              caller falls back to read-only DB query as memos and still fails closed if DB does not confirm ADMIN);
+#          2 = authenticated API explicitly rejected the configured admin (HTTP 4xx, or 2xx with wrong username,
+#              non-ADMIN role, or non-NORMAL state; fail closed and skip DB fallback).
+memos_verify_existing_admin_via_api() {
+    local api_base="$1" admin_user="$2" admin_pass="$3"
+    [[ -n "$admin_user" && -n "$admin_pass" ]] || return 1
+
+    local signin_body="${MEMOS_API_TMPDIR}/verify-signin.json"
+    local signin_resp="${MEMOS_API_TMPDIR}/verify-signin-resp.json"
+    local signin_headers="${MEMOS_API_TMPDIR}/verify-signin-headers.txt"
+    local auth_cfg="${MEMOS_API_TMPDIR}/verify-auth.curl"
+    local signout_cfg="${MEMOS_API_TMPDIR}/verify-signout.curl"
+    local user_resp="${MEMOS_API_TMPDIR}/verify-user.json"
+
+    if ! MEMOS_VERIFY_USER="$admin_user" MEMOS_VERIFY_PASS="$admin_pass" \
+        python3 -I - "$signin_body" <<'PYEOF'
+import json, os, sys
+
+payload = {
+    "passwordCredentials": {
+        "username": os.environ["MEMOS_VERIFY_USER"],
+        "password": os.environ["MEMOS_VERIFY_PASS"],
+    }
+}
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh)
+PYEOF
+    then
+        rm -f -- "$signin_body"
+        return 1
+    fi
+
+    if ! ( : > "$signin_headers" && chmod 0600 "$signin_headers" ); then
+        rm -f -- "$signin_body" "$signin_headers"
+        return 1
+    fi
+    if ! af_logged_stderr curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        -X POST -H 'Content-Type: application/json' \
+        -D "$signin_headers" \
+        -d "@${signin_body}" \
+        "${api_base}/api/auth/signin" -o "$signin_resp"; then
+        rm -f -- "$signin_body" "$signin_resp" "$signin_headers"
+        return 1
+    fi
+    rm -f -- "$signin_body"
+
+    if ! python3 -I - "$signin_resp" "$signin_headers" "$auth_cfg" "$signout_cfg" <<'PYEOF'
+import json, os, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+token = data.get("accessToken") if isinstance(data, dict) else None
+if not isinstance(token, str) or not token.strip():
+    raise SystemExit("Missing accessToken")
+token = token.strip()
+if any(c in token for c in '\r\n"\\'):
+    raise SystemExit("Unsafe characters in accessToken")
+
+refresh_cookie = ""
+if os.path.isfile(sys.argv[2]):
+    with open(sys.argv[2], "r", encoding="utf-8", errors="replace") as hfh:
+        for line in hfh:
+            if ":" not in line:
+                continue
+            name, _, val = line.partition(":")
+            if name.strip().lower() not in ("grpc-metadata-set-cookie", "set-cookie"):
+                continue
+            first_pair = val.strip().split(";", 1)[0].strip()
+            if first_pair.startswith("memos_refresh=") and len(first_pair) > len("memos_refresh="):
+                if not any(c in first_pair for c in '\r\n"\\'):
+                    refresh_cookie = first_pair
+                    break
+
+fd = os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(f'header = "Authorization: Bearer {token}"\n')
+
+sfd = os.open(sys.argv[4], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(sfd, "w", encoding="utf-8") as sfh:
+    sfh.write(f'header = "Authorization: Bearer {token}"\n')
+    if refresh_cookie:
+        sfh.write(f'header = "Grpc-Metadata-Cookie: {refresh_cookie}"\n')
+PYEOF
+    then
+        rm -f -- "$signin_resp" "$signin_headers" "$auth_cfg" "$signout_cfg"
+        return 1
+    fi
+    rm -f -- "$signin_resp" "$signin_headers"
+
+    local encoded_user="" lookup_rc=1 _curl_rc=0 _http_code=""
+    encoded_user="$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$admin_user" 2>/dev/null || true)"
+    if [[ -n "$encoded_user" ]]; then
+        rm -f -- "$user_resp"
+        _http_code="$(af_logged_stderr curl --noproxy '*' -sS --connect-timeout 5 --max-time 15 \
+            -K "$auth_cfg" -w '%{http_code}' "${api_base}/api/users/${encoded_user}" -o "$user_resp")" || _curl_rc=$?
+        if [[ "$_curl_rc" -ne 0 ]]; then
+            log_warn "GET /api/users/${encoded_user} encountered a curl transport error (exit ${_curl_rc}); falling back to read-only database verification."
+            lookup_rc=1
+        elif [[ "$_http_code" =~ ^5[0-9][0-9]$ ]]; then
+            log_warn "GET /api/users/${encoded_user} returned server error HTTP ${_http_code}; falling back to read-only database verification."
+            lookup_rc=1
+        elif [[ "$_http_code" =~ ^4[0-9][0-9]$ ]]; then
+            lookup_rc=2
+        elif [[ -z "$_http_code" || "$_http_code" =~ ^2[0-9][0-9]$ ]]; then
+            if python3 -I - "$user_resp" "$admin_user" <<'PYEOF'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit("Invalid GetUser response")
+if data.get("username") != sys.argv[2]:
+    raise SystemExit(f"Username mismatch: {data.get('username')!r}")
+role = data.get("role")
+if not isinstance(role, str) or role.upper() != "ADMIN":
+    raise SystemExit(f"Expected ADMIN role, got {role!r}")
+if "state" in data:
+    st = data["state"]
+    if not isinstance(st, str) or st != "NORMAL":
+        raise SystemExit(f"User state is not NORMAL: {st!r}")
+PYEOF
+            then
+                lookup_rc=0
+            else
+                lookup_rc=2
+            fi
+        else
+            log_warn "GET /api/users/${encoded_user} returned unexpected HTTP status '${_http_code}'; falling back to read-only database verification."
+            lookup_rc=1
+        fi
+    fi
+
+    af_logged_stderr curl --noproxy '*' -fsS --connect-timeout 5 --max-time 10 \
+        -K "$signout_cfg" -X POST "${api_base}/api/auth/signout" -o /dev/null || true
+    rm -f -- "$auth_cfg" "$signout_cfg" "$user_resp"
+
+    return "$lookup_rc"
+}
+
+# Fallback read-only SQLite URI admin check executed as the memos service user so SQLite
+# WAL locking applies and root never opens the live database directly. Checks each candidate
+# username in order (mapped username first, then legacy raw username if different) and prints
+# the matched username on stdout.
+memos_verify_existing_admin_via_db_ro() {
+    local py_query matched
+    py_query='import sqlite3, sys, urllib.parse
+db_path = sys.argv[1]
+candidates = sys.argv[2:]
+uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro"
+conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+try:
+    conn.execute("PRAGMA query_only = ON")
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(user)").fetchall()}
+    if "username" not in cols or "role" not in cols:
+        raise SystemExit("user table missing expected columns")
+    for cand in candidates:
+        if not cand:
+            continue
+        if "row_status" in cols:
+            row = conn.execute(
+                "SELECT username, role FROM user WHERE username = ? AND row_status = \x27NORMAL\x27",
+                (cand,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT username, role FROM user WHERE username = ?",
+                (cand,),
+            ).fetchone()
+        if row and isinstance(row[1], str) and row[1].upper() == "ADMIN":
+            print(row[0])
+            sys.exit(0)
+    raise SystemExit("Configured admin not found with ADMIN role")
+finally:
+    conn.close()
+'
+    if matched="$(runuser -u memos -- env -i PATH=/usr/bin:/bin python3 -I -c "$py_query" "$MEMOS_DB_PATH" "$@" </dev/null 2>/dev/null)" && [[ -n "$matched" ]]; then
+        printf '%s\n' "$matched"
+        return 0
+    fi
+    return 1
+}
+
+memos_make_api_tmpdir() {
+    local base
+    if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+        base="$AF_JOB_SCRATCH_ROOT"
+        mkdir -p -m 0700 "$base"
+    else
+        base="/var/tmp"
+        [[ -d "$base" ]] || af_mkdir_p_0755 "$base"
+    fi
+    MEMOS_API_TMPDIR="$(mktemp -d "${base}/memos-api-XXXXXX")"
+    chmod 0700 "$MEMOS_API_TMPDIR"
+}
+
+MEMOS_API_BASE="http://${MEMOS_ACTIVE_PROBE_HOST}"
+MEMOS_VERIFIED_ADMIN_USER="$MEMOS_ADMIN_USER"
+memos_make_api_tmpdir
+
+# Always query /api/instance/profile after readiness so an unseeded DB is never left open
+if ! MEMOS_NEEDS_SETUP="$(memos_query_needs_setup "$MEMOS_API_BASE")"; then
+    memos_api_fail "Failed to verify Memos instance profile (/api/instance/profile missing or invalid needsSetup)."
+fi
+
+if [[ "$MEMOS_NEEDS_SETUP" == "true" ]]; then
+    if ! memos_validate_admin_credentials "$MEMOS_ADMIN_USER" "$MEMOS_ADMIN_PASS"; then
+        memos_api_fail "Valid Memos host credentials are required because the instance still needs initial setup."
+    fi
+
+    # Fail-closed sanity check: initial seeding must only proceed while bound to loopback.
+    _active_env_addr="$(memos_read_effective_env_var MEMOS_ADDR 2>/dev/null || true)"
+    if [[ "$MEMOS_BIND_IS_LOOPBACK" != true && "$_active_env_addr" != "127.0.0.1" && "$_active_env_addr" != "[::1]" ]]; then
+        memos_api_fail "Refusing initial seeding because effective MEMOS_ADDR in /etc/memos/memos.env ('${_active_env_addr}') is not loopback."
+    fi
+
+    # 1. Seed the first (ADMIN) account via POST /api/users with 0600 request body (never argv)
+    CREATE_BODY="${MEMOS_API_TMPDIR}/create-user.json"
+    CREATE_RESP="${MEMOS_API_TMPDIR}/create-user-resp.json"
+    if ! MEMOS_ADMIN_USER="$MEMOS_ADMIN_USER" MEMOS_ADMIN_PASS="$MEMOS_ADMIN_PASS" \
+        python3 -I - "$CREATE_BODY" <<'PYEOF'
+import json, os, sys
+
+payload = {
+    "username": os.environ["MEMOS_ADMIN_USER"],
+    "displayName": os.environ["MEMOS_ADMIN_USER"],
+    "password": os.environ["MEMOS_ADMIN_PASS"],
+    "role": "ADMIN",
+}
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh)
+PYEOF
+    then
+        memos_api_fail "Failed to prepare Memos host account payload."
+    fi
+
+    if ! af_logged_stderr curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        -X POST -H 'Content-Type: application/json' \
+        -d "@${CREATE_BODY}" \
+        "${MEMOS_API_BASE}/api/users" -o "$CREATE_RESP"; then
+        memos_api_fail "Failed to seed initial Memos host account via /api/users."
+    fi
+    rm -f -- "$CREATE_BODY"
+
+    if ! python3 -I - "$CREATE_RESP" "$MEMOS_ADMIN_USER" <<'PYEOF'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit("Invalid CreateUser response")
+role = data.get("role")
+if not isinstance(role, str) or role.upper() != "ADMIN":
+    raise SystemExit(f"Expected seeded user role ADMIN, got {role!r}")
+username = data.get("username")
+if username != sys.argv[2]:
+    raise SystemExit(f"Seeded username mismatch: {username!r}")
+PYEOF
+    then
+        memos_api_fail "Unexpected response while verifying seeded Memos host account."
+    fi
+    rm -f -- "$CREATE_RESP"
+
+    # 2. Authenticate as the newly seeded admin via POST /api/auth/signin (0600 body + 0600 header capture)
+    SIGNIN_BODY="${MEMOS_API_TMPDIR}/signin.json"
+    SIGNIN_RESP="${MEMOS_API_TMPDIR}/signin-resp.json"
+    SIGNIN_HEADERS="${MEMOS_API_TMPDIR}/signin-headers.txt"
+    AUTH_CURL_CFG="${MEMOS_API_TMPDIR}/auth.curl"
+    SIGNOUT_CURL_CFG="${MEMOS_API_TMPDIR}/signout.curl"
+    if ! MEMOS_ADMIN_USER="$MEMOS_ADMIN_USER" MEMOS_ADMIN_PASS="$MEMOS_ADMIN_PASS" \
+        python3 -I - "$SIGNIN_BODY" <<'PYEOF'
+import json, os, sys
+
+payload = {
+    "passwordCredentials": {
+        "username": os.environ["MEMOS_ADMIN_USER"],
+        "password": os.environ["MEMOS_ADMIN_PASS"],
+    }
+}
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh)
+PYEOF
+    then
+        memos_api_fail "Failed to prepare Memos sign-in payload."
+    fi
+    unset MEMOS_ADMIN_PASS MEMOS_EXPLICIT_PASS
+
+    ( : > "$SIGNIN_HEADERS" && chmod 0600 "$SIGNIN_HEADERS" ) || memos_api_fail "Failed to prepare private sign-in header file."
+    if ! af_logged_stderr curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        -X POST -H 'Content-Type: application/json' \
+        -D "$SIGNIN_HEADERS" \
+        -d "@${SIGNIN_BODY}" \
+        "${MEMOS_API_BASE}/api/auth/signin" -o "$SIGNIN_RESP"; then
+        memos_api_fail "Failed to authenticate newly seeded Memos host account via /api/auth/signin."
+    fi
+    rm -f -- "$SIGNIN_BODY"
+
+    if ! python3 -I - "$SIGNIN_RESP" "$SIGNIN_HEADERS" "$AUTH_CURL_CFG" "$SIGNOUT_CURL_CFG" <<'PYEOF'
+import json, os, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+token = data.get("accessToken") if isinstance(data, dict) else None
+if not isinstance(token, str) or not token.strip():
+    raise SystemExit("Missing accessToken in SignIn response")
+token = token.strip()
+if any(c in token for c in '\r\n"\\'):
+    raise SystemExit("Unsafe characters in accessToken")
+
+refresh_cookie = ""
+if os.path.isfile(sys.argv[2]):
+    with open(sys.argv[2], "r", encoding="utf-8", errors="replace") as hfh:
+        for line in hfh:
+            if ":" not in line:
+                continue
+            name, _, val = line.partition(":")
+            if name.strip().lower() not in ("grpc-metadata-set-cookie", "set-cookie"):
+                continue
+            first_pair = val.strip().split(";", 1)[0].strip()
+            if first_pair.startswith("memos_refresh=") and len(first_pair) > len("memos_refresh="):
+                if not any(c in first_pair for c in '\r\n"\\'):
+                    refresh_cookie = first_pair
+                    break
+
+fd = os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(f'header = "Authorization: Bearer {token}"\n')
+
+sfd = os.open(sys.argv[4], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(sfd, "w", encoding="utf-8") as sfh:
+    sfh.write(f'header = "Authorization: Bearer {token}"\n')
+    if refresh_cookie:
+        sfh.write(f'header = "Grpc-Metadata-Cookie: {refresh_cookie}"\n')
+PYEOF
+    then
+        memos_api_fail "Failed to extract Memos access token after host sign-in."
+    fi
+    rm -f -- "$SIGNIN_RESP" "$SIGNIN_HEADERS"
+
+    # 3. Disable public self-registration via PATCH /api/instance/settings/GENERAL (Bearer via 0600 -K config)
+    CURRENT_GEN="${MEMOS_API_TMPDIR}/general-current.json"
+    PATCH_GEN_BODY="${MEMOS_API_TMPDIR}/general-patch.json"
+    PATCH_GEN_RESP="${MEMOS_API_TMPDIR}/general-patch-resp.json"
+    af_logged_stderr curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        -K "$AUTH_CURL_CFG" \
+        "${MEMOS_API_BASE}/api/instance/settings/GENERAL" -o "$CURRENT_GEN" || rm -f -- "$CURRENT_GEN"
+
+    if ! python3 -I - "$CURRENT_GEN" "$PATCH_GEN_BODY" <<'PYEOF'
+import json, os, sys
+
+existing = {}
+if os.path.isfile(sys.argv[1]):
+    try:
+        with open(sys.argv[1], "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+        if isinstance(parsed, dict) and isinstance(parsed.get("generalSetting"), dict):
+            existing = dict(parsed["generalSetting"])
+    except Exception:
+        existing = {}
+existing["disallowUserRegistration"] = True
+payload = {
+    "name": "instance/settings/GENERAL",
+    "generalSetting": existing,
+}
+fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh)
+PYEOF
+    then
+        memos_api_fail "Failed to build Memos general settings patch payload."
+    fi
+    rm -f -- "$CURRENT_GEN"
+
+    if ! af_logged_stderr curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        -K "$AUTH_CURL_CFG" \
+        -X PATCH -H 'Content-Type: application/json' \
+        -d "@${PATCH_GEN_BODY}" \
+        "${MEMOS_API_BASE}/api/instance/settings/GENERAL" -o "$PATCH_GEN_RESP"; then
+        memos_api_fail "Failed to disable public registration via /api/instance/settings/GENERAL."
+    fi
+    rm -f -- "$PATCH_GEN_BODY"
+
+    if ! python3 -I - "$PATCH_GEN_RESP" <<'PYEOF'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit("Invalid UpdateInstanceSetting response")
+gen = data.get("generalSetting")
+if not isinstance(gen, dict) or gen.get("disallowUserRegistration") is not True:
+    raise SystemExit("Server response did not confirm disallowUserRegistration=true")
+PYEOF
+    then
+        memos_api_fail "Memos did not confirm that public user registration is disabled."
+    fi
+    rm -f -- "$PATCH_GEN_RESP"
+
+    # 4. Verify no extra accounts registered during the brief bootstrap window (GET /api/users?pageSize=200)
+    LIST_USERS_RESP="${MEMOS_API_TMPDIR}/list-users-resp.json"
+    if ! af_logged_stderr curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        -K "$AUTH_CURL_CFG" \
+        "${MEMOS_API_BASE}/api/users?pageSize=200" -o "$LIST_USERS_RESP"; then
+        memos_api_fail "Failed to verify user roster via GET /api/users?pageSize=200 after seeding."
+    fi
+
+    if ! python3 -I - "$LIST_USERS_RESP" "$MEMOS_ADMIN_USER" <<'PYEOF'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit("Invalid ListUsers response")
+if data.get("nextPageToken"):
+    raise SystemExit("Unexpected pagination in ListUsers during fresh setup")
+users = data.get("users")
+if not isinstance(users, list) or len(users) != 1:
+    raise SystemExit(f"Expected exactly 1 user after fresh seeding, found {len(users) if isinstance(users, list) else type(users).__name__}")
+user = users[0]
+if not isinstance(user, dict):
+    raise SystemExit("Invalid user entry in ListUsers response")
+if user.get("username") != sys.argv[2]:
+    raise SystemExit(f"Unexpected username in ListUsers: {user.get('username')!r}")
+role = user.get("role")
+if not isinstance(role, str) or role.upper() != "ADMIN":
+    raise SystemExit(f"Unexpected role in ListUsers: {role!r}")
+PYEOF
+    then
+        memos_api_fail "Unexpected user account detected during Memos bootstrap window; aborting and rolling back."
+    fi
+    rm -f -- "$LIST_USERS_RESP"
+
+    # 5. Revoke bootstrap refresh token & sign out via Grpc-Metadata-Cookie, then immediately delete secret tmpdir
+    af_logged_stderr curl --noproxy '*' -fsS --connect-timeout 5 --max-time 10 \
+        -K "$SIGNOUT_CURL_CFG" -X POST "${MEMOS_API_BASE}/api/auth/signout" -o /dev/null || true
+    memos_cleanup_api_tmpdir
+    log_info "Seeded Memos host account '${MEMOS_ADMIN_USER}', disabled public registration, and verified sole admin user."
+else
+    # A fresh database reporting needsSetup=false (for example, when Memos starts with a
+    # declarative configuration directory pre-populating users) intentionally fails closed so
+    # the installer never commits without verifying or controlling the host admin account.
+    if [[ "$MEMOS_DB_EXISTED" == false ]]; then
+        memos_api_fail "Memos reported needsSetup=false on a fresh database before host seeding (e.g. declarative configuration or unexpected pre-populated state); refusing to continue."
+    fi
+
+    # Verify the configured admin exists with ADMIN role via authenticated GET /api/users/{name},
+    # trying the mapped username first and then the legacy raw MASTER_USER if different. If sign-in
+    # fails (e.g. operator changed password in UI), fall back to a read-only SQLite URI query
+    # executed as the memos service user (never opening the live DB as root).
+    _admin_candidates=("$MEMOS_ADMIN_USER")
+    _admin_desc="'${MEMOS_ADMIN_USER}'"
+    if [[ -n "$MEMOS_RAW_ADMIN_USER" && "$MEMOS_RAW_ADMIN_USER" != "$MEMOS_ADMIN_USER" ]]; then
+        _admin_candidates+=("$MEMOS_RAW_ADMIN_USER")
+        _admin_desc="'${MEMOS_ADMIN_USER}' (mapped from '${MEMOS_RAW_ADMIN_USER}', also checked legacy raw '${MEMOS_RAW_ADMIN_USER}')"
+    fi
+    _admin_verified=false
+    _need_db_fallback=false
+    _api_explicit_reject=false
+    for _cand in "${_admin_candidates[@]}"; do
+        _api_verify_rc=0
+        memos_verify_existing_admin_via_api "$MEMOS_API_BASE" "$_cand" "${MEMOS_ADMIN_PASS:-}" || _api_verify_rc=$?
+        if [[ "$_api_verify_rc" -eq 0 ]]; then
+            MEMOS_VERIFIED_ADMIN_USER="$_cand"
+            _admin_verified=true
+            break
+        elif [[ "$_api_verify_rc" -eq 2 ]]; then
+            _api_explicit_reject=true
+        elif [[ "$_api_verify_rc" -eq 1 ]]; then
+            _need_db_fallback=true
+        fi
+    done
+    if [[ "$_admin_verified" != true ]]; then
+        if [[ "$_api_explicit_reject" == true ]]; then
+            memos_api_fail "Configured Memos admin user ${_admin_desc} was explicitly rejected during authenticated GET /api/users/{name} verification; refusing to commit."
+        elif [[ "$_need_db_fallback" == true ]]; then
+            if _matched_db_admin="$(memos_verify_existing_admin_via_db_ro "${_admin_candidates[@]}")"; then
+                MEMOS_VERIFIED_ADMIN_USER="$_matched_db_admin"
+                _admin_verified=true
+            else
+                memos_api_fail "Configured Memos admin user ${_admin_desc} was not found with ADMIN role in existing database (${MEMOS_DB_PATH}); refusing to commit."
+            fi
+        else
+            memos_api_fail "Configured Memos admin user ${_admin_desc} was not verified with ADMIN role via GET /api/users/{name}; refusing to commit."
+        fi
+    fi
+    memos_cleanup_api_tmpdir
+
+    if [[ "$MEMOS_KEEP_SECRETS" == false && "$MEMOS_FORCE_ROTATION" == true ]]; then
+        memos_api_fail "Cannot force-rotate the Memos admin password on an existing seeded database (${MEMOS_DB_PATH}): Memos requires authenticating with the current password to call PATCH /api/users/<username>. Change the password inside Memos (Settings -> My Account)."
+    elif [[ "$MEMOS_KEEP_SECRETS" == false && -n "$MEMOS_EXPLICIT_PASS" ]]; then
+        log_warn "Retaining existing Memos admin password in ${MEMOS_DB_PATH}: automated password rotation is not supported on an already-seeded Memos instance because updating a password via PATCH /api/users/<username> requires the current password. Change the password inside Memos (Settings -> My Account)."
+    else
+        log_info "Retaining existing Memos database and accounts at ${MEMOS_DB_PATH}."
+    fi
+    unset MEMOS_ADMIN_PASS MEMOS_EXPLICIT_PASS
+fi
+
+# If temporarily bound to 127.0.0.1 for profile/seeding/admin verification, reconcile to
+# the requested MEMOS_CONFIG_ADDR, confirm effective MEMOS_ADDR, restart, and wait for readiness.
+if [[ "$MEMOS_BIND_OVERRIDE" == true ]]; then
+    memos_reconcile_env "$MEMOS_CONFIG_ADDR" "$APP_PORT" "$BASE_DOMAIN" || memos_api_fail "Failed to reconcile Memos bind address to ${MEMOS_CONFIG_ADDR}."
+    _final_addr="$(memos_read_effective_env_var MEMOS_ADDR 2>/dev/null || true)"
+    if [[ "$_final_addr" != "$MEMOS_CONFIG_ADDR" ]]; then
+        memos_api_fail "Effective MEMOS_ADDR in /etc/memos/memos.env ('${_final_addr}') did not match requested '${MEMOS_CONFIG_ADDR}'."
+    fi
+    memos_write_systemd_unit "$MEMOS_CONFIG_ADDR" "$APP_PORT" || memos_api_fail "Failed to update ${SERVICE_NAME}.service for ${MEMOS_CONFIG_ADDR}:${APP_PORT}."
+    af_logged systemctl daemon-reload || memos_api_fail "Failed to reload systemd after updating ${SERVICE_NAME}.service."
+    af_logged systemctl restart "$SERVICE_NAME" || memos_api_fail "Failed to restart Memos on ${MEMOS_CONFIG_ADDR}."
+    wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$MEMOS_HEALTH_TARGET" || memos_api_fail "Memos failed readiness on ${MEMOS_CONFIG_ADDR}:${APP_PORT}."
+fi
+
+# After the final start/restart, re-verify /api/instance/profile reports needsSetup=false
+# so an ephemeral data dir wipe or state regression fails closed and rolls back.
+memos_make_api_tmpdir
+if ! _final_needs_setup="$(memos_query_needs_setup "http://${MEMOS_PROBE_HOST}")"; then
+    memos_api_fail "Failed to confirm post-restart Memos instance profile at http://${MEMOS_PROBE_HOST}/api/instance/profile."
+fi
+memos_cleanup_api_tmpdir
+if [[ "$_final_needs_setup" != "false" ]]; then
+    memos_api_fail "Memos still reports needsSetup=true after final restart (data did not persist); aborting and rolling back."
+fi
+
+report_progress 95 "Finalizing Memos activation and verifying readiness..."
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$MEMOS_HEALTH_TARGET"
+
+commit_app_versions
+chmod 0644 /opt/memos/.af-version
+write_lock "${PACKAGE_NAME}"
+memos_cleanup_owned_scratch
+report_progress 100 "Memos ${MEMOS_VERSION} installed on ${MEMOS_CONFIG_ADDR}:${APP_PORT} (admin user: ${MEMOS_VERIFIED_ADMIN_USER})."
+log_info "${PACKAGE_NAME} installed successfully"

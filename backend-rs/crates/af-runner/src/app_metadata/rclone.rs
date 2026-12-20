@@ -218,6 +218,57 @@ pub fn silo_extra_reserved_ports(
     extract_silo_compat_ports_for_root(fs_root)
 }
 
+/// Secondary loopback/protocol listeners of installed packages that are not tracked as the
+/// package's primary port (GoAccess WebSocket, MediaMTX API/WebRTC/RTSP/RTMP/SRT/ICE).
+/// Like Silo's compat ports they must never be handed to another app or to the owner's primary port.
+pub fn auxiliary_listener_reserved_ports(
+    _app_name: &str,
+    fs_root: Option<&Path>,
+) -> std::collections::BTreeSet<i32> {
+    const PACKAGES: &[(&str, &str, &[(&str, i32)])] = &[
+        (
+            "install/.goaccess.lock",
+            "etc/goaccess/aetherflow.env",
+            &[("AF_GOACCESS_WS_PORT", 8511)],
+        ),
+        (
+            "install/.mediamtx.lock",
+            "etc/mediamtx/mediamtx.env",
+            &[
+                ("AF_MEDIAMTX_API_PORT", 8502),
+                ("AF_MEDIAMTX_WEBRTC_HTTP_PORT", 8503),
+                ("AF_MEDIAMTX_RTSP_PORT", 8554),
+                ("AF_MEDIAMTX_RTMP_PORT", 1936),
+                ("AF_MEDIAMTX_SRT_PORT", 8890),
+                ("AF_MEDIAMTX_WEBRTC_UDP_PORT", 8189),
+            ],
+        ),
+    ];
+    let root = fs_root.unwrap_or(Path::new("/"));
+    let mut ports = std::collections::BTreeSet::new();
+    for (lock, env_rel, keys) in PACKAGES {
+        if !root.join(lock).exists() {
+            continue;
+        }
+        let text = crate::open_and_read_regular_config(&root.join(env_rel)).unwrap_or_default();
+        for (key, default_port) in *keys {
+            let configured = text.lines().rev().find_map(|line| {
+                let line = line.trim();
+                let line = line.strip_prefix("export ").unwrap_or(line);
+                let value = line.strip_prefix(key)?.strip_prefix('=')?;
+                value
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|port| (1..=65535).contains(port))
+            });
+            ports.insert(configured.unwrap_or(*default_port));
+        }
+    }
+    ports
+}
+
 pub fn rclone_secondary_port_update_for_root(
     fs_root: Option<&Path>,
     primary_port: i32,

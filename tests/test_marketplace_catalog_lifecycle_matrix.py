@@ -39,6 +39,16 @@ CATALOG_APPS = (
     "n8n", "palate", "gitea", "gitea-pages", "organizr", "dispatcharr", "duplicati", "filebot", "listenarr",
     "notifiarr", "novnc", "kasmvnc", "mcvnc", "pyload", "quassel", "requestrr", "seedcross",
     "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn", "mopidy", "silo", "mchub",
+    "ntfy",
+    "miniflux",
+    "photoprism",
+    "open-webui",
+    "metube",
+    "gokapi",
+    "vikunja",
+    "memos",
+    "code-server",
+    "ollama",
 )
 CATALOG = {entry["name"]: entry for entry in json.loads((ROOT / "config/packages.json").read_text())}
 PORT_CONFIG_EXPECTATIONS = {
@@ -148,6 +158,16 @@ PORT_CONFIG_EXPECTATIONS = {
         ("etc/silo/silo.env", r"(?m)^ABS_PORT=13379$"),
         ("etc/silo/silo.env", r"(?m)^POSTGRES_TUNE=off$"),
     ),
+    "ntfy": (("etc/ntfy/server.yml", r'(?m)^listen-http:\s*"127\.0\.0\.1:{port}"\s*$'), ("etc/ntfy/server.yml", r'(?m)^auth-default-access:\s*"deny-all"\s*$')),
+    "miniflux": (("etc/miniflux/miniflux.conf", r"(?m)^LISTEN_ADDR=127\.0\.0\.1:{port}$"),),
+    "photoprism": (("etc/photoprism/photoprism.env", r"(?m)^PHOTOPRISM_HTTP_PORT={port}$"), ("etc/photoprism/photoprism.env", r"(?m)^PHOTOPRISM_HTTP_HOST=127\.0\.0\.1$")),
+    "open-webui": (("etc/open-webui/open-webui.env", r"(?m)^PORT={port}$"), ("etc/open-webui/open-webui.env", r"(?m)^HOST=127\.0\.0\.1$")),
+    "metube": (("etc/metube/metube.env", r"(?m)^PORT={port}$"), ("etc/metube/metube.env", r"(?m)^HOST=127\.0\.0\.1$")),
+    "gokapi": (("var/lib/gokapi/config/config.json", r'"Port"\s*:\s*"127\.0\.0\.1:{port}"'), ("etc/gokapi/gokapi.env", r"(?m)^GOKAPI_PORT={port}$")),
+    "vikunja": (("etc/vikunja/config.yml", r'(?m)^\s+interface:\s*"127\.0\.0\.1:{port}"\s*$'), ("etc/vikunja/config.yml", r"(?m)^\s+enableregistration:\s*false\s*$")),
+    "memos": (("etc/memos/memos.env", r"(?m)^MEMOS_PORT={port}$"), ("etc/memos/memos.env", r"(?m)^MEMOS_ADDR=127\.0\.0\.1$")),
+    "code-server": (("etc/code-server/config.yaml", r'(?m)^\s*bind-addr:\s*["\']?127\.0\.0\.1:{port}["\']?\s*$'), ("etc/code-server/config.yaml", r"(?m)^\s*auth:\s*password\s*$")),
+    "ollama": (("etc/ollama/ollama.env", r"(?m)^OLLAMA_HOST=127\.0\.0\.1:11434$"),),
 }
 
 VERSION_RECEIPT_EXPECTATIONS = {
@@ -193,6 +213,16 @@ VERSION_RECEIPT_EXPECTATIONS = {
     "invidious": ("opt/invidious/.af-version",), "outlinevpn": ("opt/outlinevpn/.af-version",),
     "silo": ("opt/silo/.af-version",),
     "mchub": ("opt/mchub/.af-version",),
+    "ntfy": ("opt/ntfy/.af-version",),
+    "miniflux": ("opt/miniflux/.af-version",),
+    "photoprism": ("opt/photoprism/.af-version",),
+    "open-webui": ("opt/open-webui/.af-version",),
+    "metube": ("opt/metube/.af-version",),
+    "gokapi": ("opt/gokapi/.af-version",),
+    "vikunja": ("opt/vikunja/.af-version",),
+    "memos": ("opt/memos/.af-version",),
+    "code-server": ("opt/code-server/.af-version",),
+    "ollama": ("opt/ollama/.af-version",),
 }
 
 CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
@@ -343,6 +373,16 @@ CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
         "var/cache/silo/operator-data.sentinel",
         "etc/silo/operator-data.sentinel",
     ),
+    "ntfy": ("var/lib/ntfy/operator-data.sentinel", "etc/ntfy/operator-data.sentinel"),
+    "miniflux": ("var/lib/miniflux/operator-data.sentinel", "etc/miniflux/operator-data.sentinel"),
+    "photoprism": ("var/lib/photoprism/operator-data.sentinel", "etc/photoprism/operator-data.sentinel"),
+    "open-webui": ("var/lib/open-webui/operator-data.sentinel", "etc/open-webui/operator-data.sentinel"),
+    "metube": ("var/lib/metube/operator-data.sentinel", "etc/metube/operator-data.sentinel"),
+    "gokapi": ("var/lib/gokapi/operator-data.sentinel", "etc/gokapi/operator-data.sentinel"),
+    "vikunja": ("var/lib/vikunja/operator-data.sentinel", "etc/vikunja/operator-data.sentinel"),
+    "memos": ("var/lib/memos/operator-data.sentinel", "etc/memos/operator-data.sentinel"),
+    "code-server": ("var/lib/code-server/operator-data.sentinel", "etc/code-server/operator-data.sentinel"),
+    "ollama": ("var/lib/ollama/operator-data.sentinel", "etc/ollama/operator-data.sentinel"),
 }
 
 
@@ -374,7 +414,7 @@ if _env_snapshot_path.exists():
 os.environ.setdefault('AF_FIXTURE_ROOT', str(_snapshot_root))
 root = pathlib.Path(os.environ['AF_FIXTURE_ROOT'])
 command, arguments = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
-if re.fullmatch(r'python3\.1[0-3]', command): command = 'python3'
+if re.fullmatch(r'python3\.1[0-4]', command): command = 'python3'
 app = os.environ['AF_FIXTURE_APP']
 version = os.environ.get('AF_FIXTURE_VERSION', '2.1.0')
 failure = os.environ.get('AF_FIXTURE_FAILURE', '')
@@ -438,6 +478,16 @@ if command == 'systemctl':
         if operation != 'enable' or '--now' in arguments:
             def _mark_active(service_unit):
                 (root / ('active-' + service_unit)).touch()
+                if service_unit == 'af-open-webui.service' and (root / 'etc/open-webui/.bootstrap-admin.env').exists():
+                    import sqlite3
+                    db_path = root / 'var/lib/open-webui/webui.db'
+                    db_path.parent.mkdir(parents=True, exist_ok=True)
+                    conn = sqlite3.connect(db_path)
+                    conn.execute('CREATE TABLE IF NOT EXISTS "user" (id TEXT PRIMARY KEY, email TEXT, name TEXT, role TEXT)')
+                    if conn.execute('SELECT count(*) FROM "user"').fetchone()[0] == 0:
+                        conn.execute('INSERT INTO "user" (id, email, name, role) VALUES (?, ?, ?, ?)', ('1', 'admin@aether.local', 'admin', 'admin'))
+                        conn.commit()
+                    conn.close()
                 if service_unit in ('af-piped-proxy.service', 'piped-proxy.service'):
                     (root / 'proc/123').mkdir(parents=True, exist_ok=True)
                     exe_path = root / 'proc/123/exe'
@@ -482,15 +532,32 @@ if command == 'systemctl':
         if failure == 'missing-unit': sys.exit(4)
         print('[Service]\nExecStart=/fixture/service')
 elif command in ('python3', 'python'):
+    def _af_fd_open(fd):
+        try:
+            os.fstat(fd)
+            return True
+        except OSError:
+            return False
     if arguments[:2] == ['-I', str(root / 'opt/outlinevpn/bin/outlinectl')]:
         sys.exit(1 if failure == 'readiness' else 0)
     if arguments[:2] == ['-m', 'venv']:
         if failure == 'build': sys.exit(74)
         directory = pathlib.Path(arguments[-1]) / 'bin'
-        for name in ('python', 'python3', 'pip', 'pip3', 'gunicorn', 'unmanic', 'pyload', 'cps'):
+        for name in ('python', 'python3', 'pip', 'pip3', 'gunicorn', 'unmanic', 'pyload', 'cps', 'open-webui'):
             install_stub(directory / name)
     elif '-m' in arguments and 'pip' in arguments:
         if failure == 'build': sys.exit(74)
+    elif app == 'open-webui' and '-c' in arguments:
+        c_code = arguments[arguments.index('-c') + 1] if arguments.index('-c') + 1 < len(arguments) else ''
+        if 'sys.version_info.major' in c_code:
+            print(os.environ.get('AF_FIXTURE_PYTHON_VERSION', '3.12.3'))
+        elif 'importlib.metadata' in c_code:
+            print(version)
+        elif 'import venv' in c_code:
+            sys.exit(0)
+        else:
+            real_python = next((p for p in ('/usr/bin/python3.13', '/usr/bin/python3.12', '/usr/bin/python3.11', '/usr/bin/python3') if os.path.isfile(p) and os.access(p, os.X_OK)), '/usr/bin/python3')
+            os.execv(real_python, [real_python, *arguments])
     elif arguments and arguments[0] == '-c' and 'importlib.metadata' in arguments[1]:
         print(version)
     elif any('manage.py' in entry for entry in arguments):
@@ -517,7 +584,9 @@ elif command in ('python3', 'python'):
                     '    _af_os.fchown = lambda *a, **kw: None\n'
                 ) + program
             real_python = next((p for p in ('/usr/bin/python3.13', '/usr/bin/python3.12', '/usr/bin/python3.11', '/usr/bin/python3') if os.path.isfile(p) and os.access(p, os.X_OK)), '/usr/bin/python3')
-            sys.exit(subprocess.run([real_python, *arguments], input=program, text=True).returncode)
+            # Like a real interpreter, keep extra inherited descriptors (e.g. data passed on fd 3).
+            inherited_fds = tuple(fd for fd in range(3, 10) if fd != sys.stdin.fileno() and _af_fd_open(fd))
+            sys.exit(subprocess.run([real_python, *arguments], input=program, text=True, pass_fds=inherited_fds).returncode)
     else:
         real_python = next((p for p in ('/usr/bin/python3.13', '/usr/bin/python3.12', '/usr/bin/python3.11', '/usr/bin/python3') if os.path.isfile(p) and os.access(p, os.X_OK)), '/usr/bin/python3')
         os.execv(real_python, [real_python, *arguments])
@@ -577,6 +646,7 @@ elif command in ('curl', 'wget'):
             node_version = {'latest-v26': '26.12.1', 'latest-v24': '24.23.0'}.get(next((key for key in ('latest-v26', 'latest-v24') if key in source_url), ''), '22.14.0')
             return (hashlib.sha256((root / 'node.tar.xz').read_bytes()).hexdigest() + '  node-v' + node_version + '-linux-x64.tar.xz\n').encode()
         if 'nodejs.org' in source_url and source_url.endswith('.tar.xz'): return (root / 'node.tar.xz').read_bytes()
+        if app == 'ollama' and source_url.endswith('.tar.zst'): return (root / source_url.rsplit('/', 1)[-1]).read_bytes()
         if 'node_exporter' in source_url: return (root / 'node-exporter.tar.gz').read_bytes()
         if 'prometheus-' in source_url: return (root / 'prometheus.tar.gz').read_bytes()
         if 'influxdb2-' in source_url: return (root / 'influxdb2.tar.gz').read_bytes()
@@ -596,7 +666,7 @@ elif command in ('curl', 'wget'):
         if source_url.endswith('.run'):
             return ('#!/bin/sh\nwhile [ "$1" != "--destdir" ]; do shift; done\nshift\nmkdir -p "$1"\ncp "$AF_FIXTURE_ROOT/host-command" "$1/nzbget"\nchmod 755 "$1/nzbget"\nprintf "ControlPort=6789\\nControlUsername=default\\nControlPassword=default\\n" > "$1/nzbget.conf"\n').encode()
         if app == 'gitea': return pathlib.Path('/usr/bin/true').read_bytes()
-        if app in ('threadfin', 'scrutiny'): return (root / 'host-command').read_bytes()
+        if app in ('threadfin', 'scrutiny', 'miniflux'): return (root / 'host-command').read_bytes()
         return (root / 'release.tar.gz').read_bytes()
     def publish(destination, payload, source_url):
         destination = pathlib.Path(destination)
@@ -700,6 +770,113 @@ elif command in ('curl', 'wget'):
             pathlib.Path(target).write_bytes(b'corrupt release' if failure == 'archive' else release)
         else:
             sys.exit(22)
+    elif app == 'memos' and ('://127.0.0.1' in url or '://[::1]' in url):
+        if failure == 'readiness': sys.exit(22)
+        path_only = '/' + url.split('://', 1)[1].split('/', 1)[-1].split('?', 1)[0] if '/' in url.split('://', 1)[1] else '/'
+        memos_db = root / 'var/lib/memos/memos_prod.db'
+        memos_user = os.environ.get('AF_CONFIG_USER') or os.environ.get('MASTER_USER') or 'admin'
+        http_method = 'GET'
+        for idx, arg in enumerate(arguments):
+            if arg in ('-X', '--request') and idx + 1 < len(arguments):
+                http_method = arguments[idx + 1].upper()
+            elif arg in ('-d', '--data', '--data-raw', '--data-binary') and http_method == 'GET':
+                http_method = 'POST'
+        dump_hdr = arguments[arguments.index('-D') + 1] if '-D' in arguments[:-1] else None
+        if path_only == '/api/instance/profile':
+            payload = json.dumps({'version': version, 'needsSetup': not memos_db.exists()})
+        elif path_only == '/api/users' and http_method == 'GET':
+            payload = json.dumps({'users': [{'name': f'users/{memos_user}', 'username': memos_user, 'role': 'ADMIN', 'state': 'NORMAL'}], 'nextPageToken': ''})
+        elif path_only == f'/api/users/{memos_user}' and http_method == 'GET':
+            payload = json.dumps({'name': f'users/{memos_user}', 'username': memos_user, 'role': 'ADMIN', 'state': 'NORMAL'})
+        elif path_only == '/api/users':
+            write_file(memos_db, 'fixture-memos-db')
+            payload = json.dumps({'name': f'users/{memos_user}', 'username': memos_user, 'role': 'ADMIN'})
+        elif path_only == '/api/auth/signin':
+            if dump_hdr:
+                pathlib.Path(dump_hdr).write_text('HTTP/1.1 200 OK\r\nGrpc-Metadata-Set-Cookie: memos_refresh=fixture-refresh-token; Path=/; HttpOnly\r\n\r\n')
+            payload = json.dumps({'accessToken': 'fixture-memos-token'})
+        elif path_only == '/api/instance/settings/GENERAL':
+            payload = json.dumps({'name': 'instance/settings/GENERAL', 'generalSetting': {'disallowUserRegistration': True}})
+        elif path_only in ('/healthz', '/api/auth/signout'):
+            payload = 'Service ready.' if path_only == '/healthz' else '{}'
+        else:
+            sys.exit(22)
+        if target and target != '/dev/null':
+            pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(target).write_text(payload)
+        elif target != '/dev/null':
+            print(payload)
+    elif app == 'open-webui' and url.startswith('https://pypi.org/pypi/open-webui/'):
+        if failure == 'download':
+            sys.exit(22)
+        import io, tarfile
+        req_ver = version
+        m = re.match(r'^https://pypi\.org/pypi/open-webui/([^/]+)/json$', url.split('?', 1)[0])
+        if m:
+            req_ver = m.group(1)
+        whl_name = f'open_webui-{req_ver}-py3-none-any.whl'
+        whl_bytes = (root / 'release.zip').read_bytes()
+        sha = hashlib.sha256(whl_bytes).hexdigest()
+        digests = {} if failure in ('checksum', 'missing-checksum') else {'sha256': ('0' * 64 if failure == 'corrupt-checksum' else sha)}
+        sdist_name = f'open_webui-{req_ver}.tar.gz'
+        sdist_path = root / sdist_name
+        if not sdist_path.exists():
+            lock_bytes = b'uvicorn==0.54.0 --hash=sha256:' + (b'1' * 64) + b'\n'
+            with tarfile.open(sdist_path, 'w:gz') as tf:
+                ti = tarfile.TarInfo(f'open_webui-{req_ver}/backend/requirements.lock')
+                ti.size = len(lock_bytes)
+                tf.addfile(ti, io.BytesIO(lock_bytes))
+        sdist_sha = hashlib.sha256(sdist_path.read_bytes()).hexdigest()
+        sdist_digests = {} if failure in ('checksum', 'missing-checksum') else {'sha256': ('0' * 64 if failure == 'corrupt-checksum' else sdist_sha)}
+        payload = json.dumps({
+            'info': {'name': 'open-webui', 'version': req_ver, 'requires_python': '<3.13.0a1,>=3.11'},
+            'urls': [
+                {'filename': whl_name, 'packagetype': 'bdist_wheel', 'url': f'https://files.pythonhosted.org/packages/fixture/{whl_name}', 'digests': digests},
+                {'filename': sdist_name, 'packagetype': 'sdist', 'url': f'https://files.pythonhosted.org/packages/fixture/{sdist_name}', 'digests': sdist_digests},
+            ],
+        }).encode()
+        if target and target != '/dev/null':
+            pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(target).write_bytes(payload)
+        else:
+            sys.stdout.buffer.write(payload)
+    elif app == 'open-webui' and re.match(r'^https://pypi\.org/pypi/(sympy|mpmath|networkx|jinja2)/([^/]+)/json$', url.split('?', 1)[0]):
+        if failure == 'download':
+            sys.exit(22)
+        m = re.match(r'^https://pypi\.org/pypi/(sympy|mpmath|networkx|jinja2)/([^/]+)/json$', url.split('?', 1)[0])
+        dep_pkg, dep_ver = m.group(1), m.group(2)
+        dep_whl = f'{dep_pkg}-{dep_ver}-py3-none-any.whl'
+        dep_digests = {} if failure in ('checksum', 'missing-checksum') else {'sha256': ('0' * 64 if failure == 'corrupt-checksum' else hashlib.sha256(dep_whl.encode()).hexdigest())}
+        payload = json.dumps({
+            'info': {'name': dep_pkg, 'version': dep_ver},
+            'urls': [{'filename': dep_whl, 'packagetype': 'bdist_wheel', 'url': f'https://files.pythonhosted.org/packages/fixture/{dep_whl}', 'digests': dep_digests}],
+        }).encode()
+        if target and target != '/dev/null':
+            pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(target).write_bytes(payload)
+        else:
+            sys.stdout.buffer.write(payload)
+    elif app == 'open-webui' and url.startswith('https://files.pythonhosted.org/') and target and target != '/dev/null':
+        if failure == 'download':
+            sys.exit(22)
+        fname = url.split('?', 1)[0].rsplit('/', 1)[-1]
+        raw_bytes = (root / fname).read_bytes() if fname.endswith('.tar.gz') and (root / fname).exists() else (root / 'release.zip').read_bytes()
+        publish(target, b'corrupt release' if failure == 'archive' else raw_bytes, url)
+    elif app == 'open-webui' and url.startswith('https://download.pytorch.org/whl/cpu/torch'):
+        if failure == 'download':
+            sys.exit(22)
+        links = [
+            f'<a href="https://download-r2.pytorch.org/whl/cpu/torch-2.9.1%2Bcpu-{cp}-{cp}-manylinux_2_28_{arch_name}.whl#sha256={(hchar * 62) + cp[-2:]}">'
+            f'torch-2.9.1+cpu-{cp}-{cp}-manylinux_2_28_{arch_name}.whl</a>'
+            for cp in ('cp311', 'cp312')
+            for arch_name, hchar in (('x86_64', 'a'), ('aarch64', 'b'))
+        ]
+        payload = ('<!DOCTYPE html><html><body>\n' + '\n'.join(links) + '\n</body></html>\n').encode()
+        if target and target != '/dev/null':
+            pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(target).write_bytes(payload)
+        else:
+            sys.stdout.buffer.write(payload)
     elif target and target != '/dev/null':
         if failure == 'download': sys.exit(22)
         bare = url.split('?', 1)[0]
@@ -741,6 +918,37 @@ elif command in ('curl', 'wget'):
             'name': name, 'digest': 'sha256:' + digest,
             'browser_download_url': 'https://github.com/Notifiarr/notifiarr/releases/download/v' + version + '/' + name,
         }]}))
+    elif app == 'code-server' and '/repos/coder/code-server/releases' in url:
+        asset_name = 'code-server-' + version + '-linux-amd64.tar.gz'
+        digest = hashlib.sha256((root / 'release.tar.gz').read_bytes()).hexdigest()
+        if failure in ('corrupt-checksum', 'corrupt-release-digest'):
+            digest = '0' * 64
+        asset = {'name': asset_name, 'browser_download_url': 'https://github.com/coder/code-server/releases/download/v' + version + '/' + asset_name}
+        if failure not in ('checksum', 'missing-checksum'):
+            asset['digest'] = 'sha256:' + digest
+        print(json.dumps({'tag_name': 'v' + version, 'draft': False, 'prerelease': False, 'assets': [asset]}))
+    elif app == 'ollama' and '/repos/ollama/ollama/releases' in url:
+        assets = []
+        for asset_name in ('ollama-linux-amd64.tar.zst', 'ollama-linux-amd64-rocm.tar.zst'):
+            if (root / asset_name).is_file():
+                digest = hashlib.sha256((root / asset_name).read_bytes()).hexdigest()
+                if failure in ('corrupt-checksum', 'corrupt-release-digest'):
+                    digest = '0' * 64
+                asset = {'name': asset_name, 'browser_download_url': 'https://github.com/ollama/ollama/releases/download/v' + version + '/' + asset_name}
+                if failure not in ('checksum', 'missing-checksum'):
+                    asset['digest'] = 'sha256:' + digest
+                assets.append(asset)
+        print(json.dumps({'tag_name': 'v' + version, 'draft': False, 'prerelease': False, 'assets': assets}))
+    elif app == 'photoprism' and '/repos/photoprism/photoprism/releases' in url:
+        asset_name = 'photoprism_' + version + '-linux-amd64.tar.gz'
+        digest = hashlib.sha256((root / 'release.tar.gz').read_bytes()).hexdigest()
+        if failure in ('corrupt-checksum', 'corrupt-release-digest'):
+            digest = '0' * 64
+        asset = {'name': asset_name, 'browser_download_url': 'https://github.com/photoprism/photoprism/releases/download/' + version + '/' + asset_name}
+        if failure not in ('checksum', 'missing-checksum'):
+            asset['digest'] = 'sha256:' + digest
+        release = {'tag_name': version, 'assets': [asset]}
+        print(json.dumps(release if '/releases/' in url.split('?', 1)[0] and not url.split('?', 1)[0].endswith('/releases') else [release]))
     elif app == 'listenarr' and '/repos/Listenarrs/Listenarr/releases' in url:
         bare_url = url.split('?', 1)[0]
         if os.environ.get('AF_FIXTURE_LISTENARR_RELEASES_FILE'):
@@ -785,6 +993,8 @@ elif command in ('curl', 'wget'):
         bare_url = url.split('?', 1)[0]
         if app == 'rclone' and not config_sources and (bare_url.endswith('/core/version') or bare_url.endswith('/metrics')):
             print('401')
+        elif app == 'gokapi' and bare_url.endswith('/setup/start'):
+            print('404')
         else:
             print('200')
     elif any('127.0.0.1' in entry for entry in arguments):
@@ -794,6 +1004,8 @@ elif command in ('curl', 'wget'):
         elif app == 'prometheus' and url == 'http://127.0.0.1:9100/metrics':
             observed_version = '1.0.0' if failure == 'exporter-version' else '1.8.2'
             print('node_exporter_build_info{version="' + observed_version + '"} 1')
+        elif app == 'gokapi' and url.split('?', 1)[0].endswith('/login'):
+            print('<!doctype html><html lang="en"><body><h1>Login</h1></body></html>')
         else:
             print(json.dumps({'status': 'ok' if app == 'maintainerr' else 'OK', 'database': 'ok', 'version': version, 'apiKey': 'retained-api-key'}))
     elif url.split('?', 1)[0].endswith(('.tar.gz', '.tgz', '.tar.xz', '.zip')):
@@ -871,7 +1083,7 @@ elif command in ('npm', 'yarn', 'pnpm'):
     else:
         directory = pathlib.Path.cwd()
         if directory.is_relative_to(root):
-            for name in ('node_modules/.bin/vite', 'dist/index.html', 'build/index.js'):
+            for name in ('node_modules/.bin/vite', 'dist/index.html', 'build/index.js', 'dist/metube/browser/index.html'):
                 write_file(directory / name, 'built fixture\n', True)
 elif command == 'node':
     if '-v' in arguments or '--version' in arguments: print('v24.1.0')
@@ -881,7 +1093,126 @@ elif command == 'node':
         write_file(root / 'var/lib/thelounge/users' / (username + '.json'), '{"password":"fixture-hash"}\n')
     elif any('thelounge' in entry for entry in arguments) and '-v' in arguments: print(version)
 elif command in ('sudo', 'runuser', 'su'):
+    if app == 'ntfy' and 'user' in arguments and any(pathlib.Path(entry).name == 'ntfy' for entry in arguments):
+        import contextlib, sqlite3
+        user_idx = arguments.index('user')
+        rest = arguments[user_idx + 1:]
+        config_path = os.environ.get('NTFY_CONFIG_FILE', '')
+        filtered = []
+        pos = 0
+        while pos < len(rest):
+            if rest[pos].startswith('--config='):
+                config_path = rest[pos].split('=', 1)[1]
+                pos += 1
+            elif rest[pos] in ('--config', '-c') and pos + 1 < len(rest):
+                config_path = rest[pos + 1]
+                pos += 2
+            else:
+                filtered.append(rest[pos])
+                pos += 1
+        subcmd = filtered[0] if filtered else ''
+        subargs = filtered[1:]
+        auth_file = str(root / 'var/lib/ntfy/user.db')
+        if config_path and pathlib.Path(config_path).is_file():
+            for cfg_line in pathlib.Path(config_path).read_text().splitlines():
+                if cfg_line.startswith((' ', '\t')):
+                    continue
+                m = re.match(r'^auth[-_]file\s*:\s*["\']?([^"\'#]+)["\']?', cfg_line)
+                if m:
+                    auth_file = m.group(1).strip()
+        if not os.path.exists(auth_file):
+            sys.stderr.write('auth-file does not exist; please start the server at least once to create it\n')
+            sys.exit(1)
+        with contextlib.closing(sqlite3.connect(auth_file)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS user (username TEXT PRIMARY KEY, password TEXT NOT NULL, role TEXT NOT NULL)')
+            if subcmd == 'list':
+                for uname, urole in db.execute('SELECT username, role FROM user ORDER BY username').fetchall():
+                    print(f'user {uname} (role: {urole}, tier: none)')
+                print('user * (role: anonymous, tier: none)')
+            elif subcmd == 'add':
+                role = next((a.split('=', 1)[1] for a in subargs if a.startswith('--role=')), 'user')
+                username = next((a for a in subargs if not a.startswith('-')), '')
+                pw = os.environ.get('NTFY_PASSWORD', '')
+                if not username or not pw:
+                    sys.exit(1)
+                if '--ignore-exists' in subargs:
+                    db.execute('INSERT OR IGNORE INTO user(username, password, role) VALUES (?, ?, ?)', (username, pw, role))
+                else:
+                    if db.execute('SELECT 1 FROM user WHERE username=?', (username,)).fetchone():
+                        sys.exit(1)
+                    db.execute('INSERT INTO user(username, password, role) VALUES (?, ?, ?)', (username, pw, role))
+            elif subcmd == 'change-pass':
+                username = next((a for a in subargs if not a.startswith('-')), '')
+                pw = os.environ.get('NTFY_PASSWORD', '')
+                if not username or not pw:
+                    sys.exit(1)
+                db.execute('UPDATE user SET password=? WHERE username=?', (pw, username))
+            elif subcmd == 'change-role':
+                positional = [a for a in subargs if not a.startswith('-')]
+                if len(positional) != 2:
+                    sys.exit(1)
+                db.execute('UPDATE user SET role=? WHERE username=?', (positional[1], positional[0]))
+            else:
+                sys.exit(1)
+        sys.exit(0)
+    if app == 'vikunja' and 'user' in arguments and any(entry in arguments for entry in ('create', 'reset-password')):
+        import contextlib, sqlite3
+        sub = 'create' if 'create' in arguments else 'reset-password'
+        if sub == 'create' and failure in ('account-create', 'account-rotate', 'account-exists'):
+            sys.exit(76)
+        if sub == 'reset-password' and failure == 'account-rotate':
+            sys.exit(77)
+        sys.stdout.write('Enter Password: ')
+        sys.stdout.flush()
+        pw1 = sys.stdin.readline().rstrip('\r\n')
+        sys.stdout.write('\nConfirm Password: ')
+        sys.stdout.flush()
+        pw2 = sys.stdin.readline().rstrip('\r\n')
+        sys.stdout.write('\n')
+        sys.stdout.flush()
+        if pw1 != pw2:
+            sys.stdout.write("CRITICAL Passwords don't match!\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        db_path = root / 'var/lib/vikunja/vikunja.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, email TEXT NOT NULL, password TEXT NOT NULL)')
+            if sub == 'create':
+                cli_args = arguments[arguments.index('create') + 1:]
+                username = cli_args[cli_args.index('-u') + 1] if '-u' in cli_args[:-1] else 'admin'
+                email = cli_args[cli_args.index('-e') + 1] if '-e' in cli_args[:-1] else f'{username}@localhost.localdomain'
+                db.execute('INSERT OR REPLACE INTO users(username, email, password) VALUES (?, ?, ?)', (username, email, pw1))
+                print('User was created successfully.', flush=True)
+            else:
+                username = arguments[-1]
+                db.execute('UPDATE users SET password=? WHERE username=?', (pw1, username))
+                print('Password updated successfully.', flush=True)
+        sys.exit(0)
     program = sys.stdin.read()
+    if app == 'code-server' and any(entry.endswith('/opt/code-server/lib/node') for entry in arguments):
+        import base64
+        if not program:
+            sys.exit(1)
+        salt = base64.b64encode(b'fixture-argon2-salt').decode('ascii').rstrip('=')
+        digest = base64.b64encode(hashlib.sha256(program.encode('utf-8')).digest()).decode('ascii').rstrip('=')
+        print(f'$argon2id$v=19$m=65536,t=3,p=4${salt}${digest}')
+    if app == 'photoprism' and 'migrate' in arguments:
+        import contextlib, sqlite3
+        storage_dir = pathlib.Path(os.environ.get('PHOTOPRISM_STORAGE_PATH') or (root / 'var/lib/photoprism/storage'))
+        dsn = os.environ.get('PHOTOPRISM_DATABASE_DSN', '').strip()
+        if dsn:
+            candidate = dsn.removeprefix('file:').split('?', 1)[0].strip()
+            database_path = pathlib.Path(candidate) if os.path.isabs(candidate) else (storage_dir / candidate)
+        else:
+            database_path = storage_dir / 'index.db'
+        database_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(database_path)) as database, database:
+            database.execute('CREATE TABLE IF NOT EXISTS auth_users (id INTEGER PRIMARY KEY, user_uid TEXT UNIQUE, user_name TEXT, super_admin INTEGER, can_login INTEGER, deleted_at TEXT)')
+            database.execute('CREATE TABLE IF NOT EXISTS passwords (uid TEXT PRIMARY KEY, hash TEXT)')
+            database.execute("INSERT OR IGNORE INTO auth_users (id, user_uid, user_name, super_admin, can_login, deleted_at) VALUES (1, 'u0000000000admin', ?, 1, 1, NULL)", (os.environ.get('PHOTOPRISM_ADMIN_USER', 'admin').strip().lower(),))
+            if os.environ.get('PHOTOPRISM_ADMIN_PASSWORD'):
+                database.execute("INSERT OR IGNORE INTO passwords (uid, hash) VALUES ('u0000000000admin', ?)", ('$2a$12$' + 'a' * 53,))
     if app == 'adguardhome' and arguments[-1:] == ['--version']:
         print('AdGuard Home, version v' + version)
     if command == 'runuser' and 'psql' in arguments and 'SELECT (SELECT count(*) FROM pg_database' in program:
@@ -937,10 +1268,14 @@ elif command in ('sudo', 'runuser', 'su'):
         if inner and inner[0] == 'env':
             inner = inner[1:]
             while inner and (inner[0].startswith('-') or '=' in inner[0]): inner = inner[1:]
+        if app == 'open-webui' and inner and (pathlib.Path(inner[0]).name in ('python3', 'python', 'pip', 'pip3') or re.fullmatch(r'python3\.1[0-4]', pathlib.Path(inner[0]).name)):
+            sys.exit(subprocess.run(inner).returncode)
         if inner and inner[0] in ('git', 'cp', 'mkdir', 'tar'):
             sys.exit(subprocess.run(inner).returncode)
         if app == 'piped' and inner[:3] == ['python3', '-I', '-']:
             sys.exit(subprocess.run([sys.executable, *inner[1:]], input=program, text=True).returncode)
+        if app == 'vikunja' and inner[:3] == ['python3', '-I', '-c']:
+            sys.exit(subprocess.run([sys.executable, *inner[1:]], stdin=subprocess.DEVNULL).returncode)
     if app == 'gitea' and 'create' in arguments and '--random-password' in arguments:
         import contextlib, sqlite3
         database_path = root / 'var/lib/gitea/data/gitea.db'
@@ -1008,8 +1343,11 @@ elif command == 'dpkg':
         sys.exit(dpkg_compare_versions_exit_code(arguments))
     print('amd64' if '--print-architecture' in arguments else '')
 elif command == 'dpkg-deb': print(version)
+elif command == 'apt-cache':
+    if len(arguments) >= 2 and arguments[0] == 'policy' and arguments[1].split(':', 1)[0] in ('libvips42t64', 'libvips42'):
+        print(arguments[1].split(':', 1)[0] + ':\n  Installed: (none)\n  Candidate: 8.16.1-1')
 elif command == 'dpkg-query':
-    selected = '8.16.1-1' if arguments and arguments[-1] in ('libvips42t64', 'libvips42') else version
+    selected = '8.16.1-1' if arguments and arguments[-1].split(':', 1)[0] in ('libvips42t64', 'libvips42') else version
     if os.environ.get('AF_FIXTURE_PERSISTENT_APT') == '1':
         state_file = root / 'dpkg-state.json'
         state = json.loads(state_file.read_text()) if state_file.exists() else {}
@@ -1061,6 +1399,23 @@ elif command == 'rustc':
         print('rustc ' + os.environ.get('AF_FIXTURE_RUST_VERSION', '1.89.0') + ' (fixture)')
 elif command in ('chown', 'usermod', 'useradd', 'userdel', 'groupdel', 'flock', 'sysctl', 'a2enmod', 'a2dismod', 'a2ensite', 'a2dissite', 'apache2ctl', 'update-alternatives', 'setcap', 'mount', 'umount', 'fusermount', 'hostnamectl', 'sleep', 'pip', 'pip3', 'cargo', 'loginctl', 'ufw', 'crontab'):
     if command in ('pip', 'pip3', 'cargo') and failure in ('build', 'pip-build'): sys.exit(74)
+    if app == 'open-webui' and command in ('pip', 'pip3'):
+        venv_dir = pathlib.Path(sys.argv[0]).parent.parent
+        sp_dir = venv_dir / 'lib/python3.12/site-packages'
+        if '-r' in arguments:
+            req_file = pathlib.Path(arguments[arguments.index('-r') + 1])
+            if req_file.is_file():
+                m_torch = re.search(r'(?m)^torch==([^\s\\]+)', req_file.read_text())
+                if m_torch:
+                    torch_ver = m_torch.group(1)
+                    write_file(sp_dir / f'torch-{torch_ver}.dist-info/METADATA', f'Metadata-Version: 2.1\nName: torch\nVersion: {torch_ver}\n')
+        wheel_args = [a for a in arguments if a.endswith('.whl')]
+        if wheel_args:
+            m_ow = re.match(r'^open_webui-([^-]+)-', pathlib.Path(wheel_args[-1]).name)
+            ow_ver = m_ow.group(1) if m_ow else version
+            write_file(sp_dir / f'open_webui-{ow_ver}.dist-info/METADATA', f'Metadata-Version: 2.1\nName: open-webui\nVersion: {ow_ver}\n')
+            write_file(sp_dir / 'open_webui/static/swagger-ui/swagger-ui-bundle.js', '// fixture swagger-ui\n')
+            write_file(sp_dir / 'open_webui/frontend/static/favicon.png', 'fixture-favicon\n')
     if command == 'cargo' and '--manifest-path' in arguments:
         manifest = pathlib.Path(arguments[arguments.index('--manifest-path') + 1])
         write_file(manifest.parent / 'target/release/piped-proxy', 'fixture-proxy\n', True)
@@ -1176,7 +1531,7 @@ class InstallerFixture:
         self.file("etc/resolv.conf", "nameserver 192.0.2.1\n")
         names = (
             "apt-get dpkg dpkg-deb dpkg-query systemctl journalctl id getent chown useradd usermod userdel groupdel "
-            "curl wget jq git npm yarn pnpm node python3 python3.13 python3.12 python3.11 python3.10 python pip pip3 sudo runuser su openssl "
+            "curl wget jq git npm yarn pnpm node python3 python3.14 python3.13 python3.12 python3.11 python3.10 python pip pip3 sudo runuser su openssl "
             "gpg wg ip sysctl flock uname hostname netdata pihole pihole-FTL znc rclone qui "
             "htpasswd vncpasswd a2enmod a2dismod a2ensite a2dissite apache2ctl update-alternatives "
             "setcap mount umount fusermount hostnamectl sleep cargo rustc loginctl ufw crontab install "
@@ -1189,6 +1544,12 @@ class InstallerFixture:
                 (directory / name).chmod(0o755)
         if app == "rutorrent":
             mock_rutorrent_backend(self.commands)
+        if app == "photoprism":
+            # Keep the libvips APT policy check off the host's real apt-cache (other apps keep the
+            # apt-cache-absent fallback they were written against).
+            for directory in (self.commands, self.root / "usr/bin", self.root / "usr/sbin"):
+                shutil.copyfile(self.root / "host-command", directory / "apt-cache")
+                (directory / "apt-cache").chmod(0o755)
         self.file("usr/lib/systemd/system/" + self.metadata["service_name"] + ".service", "[Service]\nExecStart=/fixture/vendor-service\n")
         source = read_common_sh_source()
         names = re.findall(r"(?m)^([a-zA-Z_][a-zA-Z0-9_-]*)\(\) [({]$", source)
@@ -1321,13 +1682,25 @@ youtube_private_port() {
         }
         if self.app == "jackett":
             files["Jackett/jackett.deps.json"] = json.dumps({"libraries": {"jackett/2.1.0": {}}})
+        if self.app == "metube":
+            files["app/main.py"] = "# fixture metube\n"
+            files["ui/package.json"] = json.dumps({"name": "metube", "version": "0.0.0", "packageManager": "pnpm@10.5.0"}) + "\n"
+            files["ui/pnpm-lock.yaml"] = "lockfileVersion: '9.0'\n"
+            files["uv.lock"] = (
+                'version = 1\nrequires-python = ">=3.13"\n\n'
+                '[[package]]\nname = "metube"\nversion = "0.1.0"\nsource = { virtual = "." }\n'
+                'dependencies = [{ name = "aiohttp" }]\n\n'
+                '[[package]]\nname = "aiohttp"\nversion = "3.14.5"\n'
+                'sdist = { url = "https://files.pythonhosted.org/aiohttp-3.14.5.tar.gz", '
+                'hash = "sha256:' + ("a" * 64) + '", size = 1000 }\n'
+            )
         if self.app in ("maintainerr", "jellyseerr"):
             files["package.json"] = json.dumps({"version": "2.1.0", "packageManager": "yarn@4.9.0" if self.app == "maintainerr" else "pnpm@10.5.0"})
             for name in (".yarn/releases/yarn-4.9.0.cjs", "apps/server/dist/main.js", "apps/ui/dist/index.html",
                          "apps/server/dist/ui/index.html", "apps/server/dist/assets/font.ttf", "packages/contracts/dist/index.js",
                          "apps/server/assets/font.ttf", "apps/ui/.env", ".next/BUILD_ID", "dist/server/index.js"):
                 files[name] = "fixture build output\n"
-        flat = ("autobrr", "autobrrctl", "qui", "filebrowser", "navidrome", "notifiarr", "Requestrr.WebApi", "unpackerr", "recyclarr", "recyclarr-server", "autoscan", "librespeed", "speedtest-backend", "vaultwarden", "rclone", "invidious_companion", "gitea-pages")
+        flat = ("autobrr", "autobrrctl", "qui", "filebrowser", "navidrome", "notifiarr", "Requestrr.WebApi", "unpackerr", "recyclarr", "recyclarr-server", "autoscan", "librespeed", "speedtest-backend", "vaultwarden", "rclone", "invidious_companion", "gitea-pages", "ntfy", "gokapi", "memos", "vikunja")
         for name in flat:
             files[name] = executable
         for name in ("Sonarr", "Radarr", "Lidarr", "Readarr", "Prowlarr", "Jackett", "Kavita", "AdGuardHome"):
@@ -1337,6 +1710,25 @@ youtube_private_port() {
         files["flaresolverr/flaresolverr"] = executable
         files["Listenarr.Api"] = executable
         files["usr/local/bin/silo"] = executable
+        files["bin/photoprism"] = executable
+        files["bin/code-server"] = executable
+        if self.app == "code-server":
+            files["lib/node"] = executable
+            files["node_modules/argon2/package.json"] = '{"name":"argon2","version":"0.45.1"}\n'
+        if self.app == "ollama":
+            files["bin/ollama"] = executable
+            for archive_name, entries in (
+                ("ollama-linux-amd64.tar.zst", (("bin/ollama", executable.encode(), 0o755), ("lib/ollama/libggml-base.so", b"fixture\n", 0o644))),
+                ("ollama-linux-amd64-rocm.tar.zst", (("lib/ollama/rocm/libggml-hip.so", b"fixture-rocm\n", 0o644),)),
+            ):
+                buffer = io.BytesIO()
+                with tarfile.open(fileobj=buffer, mode="w") as archive:
+                    for entry_name, payload, entry_mode in entries:
+                        info = tarfile.TarInfo(entry_name)
+                        info.size, info.mode = len(payload), entry_mode
+                        archive.addfile(info, io.BytesIO(payload))
+                compressed = subprocess.run(["zstd", "-q", "-c"], input=buffer.getvalue(), stdout=subprocess.PIPE, check=True).stdout
+                (self.root / archive_name).write_bytes(compressed)
         files["web-vault/index.html"] = "fixture vault\n"
         files["frontend/server/app.js"] = executable
         repository = self.root / "repository"
@@ -1355,6 +1747,13 @@ youtube_private_port() {
                     entry = tarfile.TarInfo(name)
                     entry.size, entry.mode = len(payload), 0o755
                     output.addfile(entry, io.BytesIO(payload))
+        if self.app == "metube":
+            # The installer only trusts a pnpm tarball pinned by SHA-512 SRI in the app's lockfile;
+            # the curl mock serves release.tar.gz for the pnpm registry tarball.
+            import base64
+            pnpm_sri = "sha512-" + base64.b64encode(hashlib.sha512((self.root / "release.tar.gz").read_bytes()).digest()).decode("ascii")
+            self.file("repository/ui/pnpm-lock.yaml", "lockfileVersion: '9.0'\n\npackages:\n"
+                      f"  pnpm@10.5.0:\n    resolution: {{integrity: {pnpm_sri}}}\n")
         with tarfile.open(self.root / "node.tar.xz", "w:xz") as output:
             for name in ("node", "npm"):
                 payload = executable.encode()
@@ -1420,7 +1819,7 @@ youtube_private_port() {
         variables = {
             **os.environ, "PATH": str(self.commands) + ":/usr/bin:/bin",
             "AF_FIXTURE_ROOT": str(self.root), "AF_FIXTURE_APP": self.app,
-            "AF_FIXTURE_VERSION": "2.1.0", "AF_LIFECYCLE_ACTION": action,
+            "AF_FIXTURE_VERSION": {"gokapi": "2.2.4", "memos": "26.11.3", "miniflux": "2.3.6"}.get(self.app, "2.1.0"), "AF_LIFECYCLE_ACTION": action,
             "AF_PACKAGE_ACTION": action,
             "AF_KEEP_EXISTING_SECRETS": "1" if action in ("update", "reinstall") else "0",
             "AF_CONFIG_PASS": "", "AF_CONFIG_USER": "", "AF_DELETE_DATA": "false",
@@ -1560,7 +1959,7 @@ class CatalogLifecycleMatrix(unittest.TestCase):
                     self.verify_version_receipts_removed(fixture)
         with self.subTest(app=app, action="install-after-retained-uninstall"):
             command_offset = len((fixture.root / "commands.jsonl").read_text())
-            reinstall_after_uninstall = fixture.run("install", AF_FIXTURE_VERSION="2.1.0")
+            reinstall_after_uninstall = fixture.run("install", AF_FIXTURE_VERSION={"gokapi": "2.2.4", "memos": "26.11.3", "miniflux": "2.3.6"}.get(app, "2.1.0"))
             self.assertEqual(reinstall_after_uninstall.returncode, 0, reinstall_after_uninstall.stdout + reinstall_after_uninstall.stderr)
             self.verify_active_state(fixture, fixture.metadata, "reinstall", command_offset=command_offset)
             for sentinel in (*retained, unrelated_sentinel):

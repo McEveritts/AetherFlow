@@ -1,0 +1,115 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Open WebUI
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="open-webui"
+APP_USER="open-webui"
+SERVICE_NAME="af-open-webui"
+APP_LABEL="Open WebUI"
+
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+mkdir -p /run/lock
+exec 9>/run/lock/aetherflow-open-webui.lock
+flock -n 9 || { print_error "Another Open WebUI operation is running."; exit 1; }
+
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "${SERVICE_NAME}"
+
+cleanup_stale_staging_dirs() {
+    local stale_dir entry=""
+    stale_dir="$(python3 -I - <<'PYSTALE'
+import os, re, stat
+
+opt_dir = "/opt"
+if not os.path.isdir(opt_dir) or os.path.islink(opt_dir):
+    raise SystemExit(0)
+my_uid = os.geteuid()
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+try:
+    opt_fd = os.open(opt_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+except OSError:
+    raise SystemExit(0)
+try:
+    for name in sorted(os.listdir(opt_fd)):
+        if not re.fullmatch(r"\.af-open-webui-build\.[A-Za-z0-9]{6,}", name):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=opt_fd)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == my_uid:
+            print(f"{opt_dir}/{name}")
+finally:
+    os.close(opt_fd)
+PYSTALE
+    )" || true
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        log_info "Removing stale Open WebUI staging directory: ${entry}"
+        safe_rm_rf "$entry" || true
+    done <<< "$stale_dir"
+}
+
+report_progress 55 "Removing ${APP_LABEL} application tree..."
+safe_rm_rf /opt/open-webui
+cleanup_stale_staging_dirs
+
+if [[ -L /etc/open-webui ]]; then
+    print_error "Refusing symlinked configuration directory: /etc/open-webui"
+    exit 1
+elif [[ -d /etc/open-webui ]]; then
+    validate_config_paths /etc/open-webui/.bootstrap-admin.env
+    safe_rm_rf /etc/open-webui/.bootstrap-admin.env
+fi
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 80 "Purging ${APP_LABEL} persistent data, configuration, backups, and user account..."
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/open-webui"
+    purge_app_backups "${PACKAGE_NAME}"
+    safe_rm_rf /var/lib/open-webui
+    safe_rm_rf /etc/open-webui
+    purge_system_user "${APP_USER}"
+else
+    print_info "Preserved /var/lib/open-webui and /etc/open-webui for reinstall."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "${PACKAGE_NAME}"
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 100 "${APP_LABEL} removed and application data purged."
+else
+    report_progress 100 "${APP_LABEL} removed; persistent data and configuration retained."
+fi
+log_info "${PACKAGE_NAME} removed successfully"

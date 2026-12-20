@@ -1,0 +1,823 @@
+#!/bin/bash
+# AetherFlow Package Installer: code-server
+# Port: 8407
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="code-server"
+SERVICE_NAME="af-code-server"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8407}}"
+export AF_APP_PORT="$APP_PORT"
+_default_logfile="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$_default_logfile}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+BIND_ADDR="${AF_BIND_ADDRESS:-127.0.0.1}"
+_bind_re='^[]A-Za-z0-9._:[-]+$'
+if [[ -z "$BIND_ADDR" || ! "$BIND_ADDR" =~ $_bind_re ]]; then
+    print_error "Invalid AF_BIND_ADDRESS value."
+    exit 1
+fi
+if [[ "$BIND_ADDR" == *:* && "$BIND_ADDR" != \[*\] ]]; then
+    LISTEN_ADDR="[${BIND_ADDR}]:${APP_PORT}"
+else
+    LISTEN_ADDR="${BIND_ADDR}:${APP_PORT}"
+fi
+
+PROBE_HOST="$BIND_ADDR"
+case "$PROBE_HOST" in
+    0.0.0.0|'*'|localhost) PROBE_HOST="127.0.0.1" ;;
+    '::'|'[::]') PROBE_HOST="[::1]" ;;
+    *:*) [[ "$PROBE_HOST" == \[*\] ]] || PROBE_HOST="[${PROBE_HOST}]" ;;
+esac
+
+validate_config_paths \
+    /opt/code-server/.af-version \
+    /etc/code-server/config.yaml \
+    /var/lib/code-server/.af-check \
+    /var/lib/code-server/data/.af-check \
+    /var/lib/code-server/extensions/.af-check \
+    /var/lib/code-server/extensions/extensions.json \
+    /var/lib/code-server/workspace/.af-check \
+    /var/lib/code-server/.config/.af-check \
+    /var/lib/code-server/.local/share/.af-check \
+    /var/lib/code-server/.cache/.af-check \
+    /etc/systemd/system/af-code-server.service
+
+# Resolve and validate credentials BEFORE downloading, installing packages, or stopping the service.
+if [[ -z "${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}" ]]; then
+    if declare -F load_master_credentials >/dev/null 2>&1; then
+        load_master_credentials || true
+    fi
+fi
+
+_keep_raw="${AF_KEEP_EXISTING_SECRETS:-}"
+_keep_raw="${_keep_raw,,}"
+CODE_SERVER_KEEP_SECRETS=false
+case "$_keep_raw" in
+    1|true|yes|on) CODE_SERVER_KEEP_SECRETS=true ;;
+esac
+
+CODE_SERVER_EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+CODE_SERVER_PASS="${CODE_SERVER_EXPLICIT_PASS:-${MASTER_PASS:-}}"
+CODE_SERVER_ROTATE_EXISTING=false
+if [[ "$CODE_SERVER_KEEP_SECRETS" == false ]] && { [[ -n "$CODE_SERVER_EXPLICIT_PASS" ]] || [[ "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; }; then
+    CODE_SERVER_ROTATE_EXISTING=true
+fi
+
+if [[ ! -s /etc/code-server/config.yaml ]]; then
+    if [[ -z "$CODE_SERVER_PASS" ]]; then
+        print_error "code-server password (MASTER_PASS or AF_CONFIG_PASS) is required for initial setup."
+        exit 1
+    fi
+    if [[ "$CODE_SERVER_PASS" == *$'\n'* || "$CODE_SERVER_PASS" == *$'\r'* ]]; then
+        print_error "code-server password cannot contain newline characters."
+        exit 1
+    fi
+elif [[ "$CODE_SERVER_ROTATE_EXISTING" == true ]]; then
+    if [[ -z "$CODE_SERVER_PASS" ]]; then
+        print_error "code-server password is required to rotate the existing password."
+        exit 1
+    fi
+    if [[ "$CODE_SERVER_PASS" == *$'\n'* || "$CODE_SERVER_PASS" == *$'\r'* ]]; then
+        print_error "code-server password cannot contain newline characters."
+        exit 1
+    fi
+fi
+
+# Refuse orphaned /var/lib/code-server when the 'code-server' user does not exist so we
+# neither silently create a mismatched UID nor blindly run recursive chown over orphaned data.
+if [[ -e /var/lib/code-server || -L /var/lib/code-server ]] && ! id -u code-server >/dev/null 2>&1; then
+    print_error "/var/lib/code-server already exists, but the 'code-server' system user does not exist."
+    print_error "Refusing to create a new 'code-server' UID against orphaned state. Recreate the user with the original UID and reconcile ownership (chown -hRP code-server:code-server /var/lib/code-server), or remove /var/lib/code-server before reinstalling."
+    exit 1
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME} (${AF_PACKAGE_ACTION:-install})..."
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling code-server; existing configuration, workspace, user data, and secrets are retained."
+fi
+
+report_progress 10 "Installing dependencies for code-server..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar ca-certificates python3 git openssh-client
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) CODE_SERVER_ARCH="amd64" ;;
+    arm64) CODE_SERVER_ARCH="arm64" ;;
+    *) print_error "Unsupported architecture for code-server: $ARCH"; exit 1 ;;
+esac
+
+report_progress 25 "Resolving code-server release (linux-${CODE_SERVER_ARCH})..."
+CODE_SERVER_VERSION="$(github_latest_tag "coder/code-server")"
+CODE_SERVER_VERSION="${CODE_SERVER_VERSION#[vV]}"
+if [[ ! "$CODE_SERVER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+    print_error "Invalid code-server release version resolved: ${CODE_SERVER_VERSION:-empty}"
+    exit 1
+fi
+
+# Refuse downgrades before downloading or stopping the running service
+if [[ -e /opt/code-server/.af-version || -L /opt/code-server/.af-version ]]; then
+    write_app_version /opt/code-server/.af-version "${CODE_SERVER_VERSION}" --check
+fi
+
+CODE_SERVER_TAG="v${CODE_SERVER_VERSION}"
+CODE_SERVER_ASSET="code-server-${CODE_SERVER_VERSION}-linux-${CODE_SERVER_ARCH}.tar.gz"
+CODE_SERVER_URL="https://github.com/coder/code-server/releases/download/${CODE_SERVER_TAG}/${CODE_SERVER_ASSET}"
+
+# Fetch GitHub release metadata into a plain (non-exported) shell variable so
+# verify_download_sha256 verifies the upstream asset digest fail-closed without
+# risking E2BIG when release JSON exceeds 128 KiB. Clear any caller-inherited export bit.
+declare +x RELEASE_JSON=""
+RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/coder/code-server/releases/tags/${CODE_SERVER_TAG}" 2>/dev/null || true)"
+
+# Disk space preflight before downloading (~224 MB tarball, ~600 MB extracted + backup).
+# Add /var/lib/code-server/data size (no symlink following) because stage_app_archive
+# copies data/ into /opt/code-server.af-backup.* (up to 2 retained).
+_default_scratch="/var/tmp"
+CODE_SERVER_SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$_default_scratch}"
+check_disk_space "$CODE_SERVER_SCRATCH_ROOT" 1024
+CODE_SERVER_OPT_REQUIRED_MB=1536
+if [[ -d /var/lib/code-server/data && ! -L /var/lib/code-server/data ]]; then
+    _data_kb="$(du -skP -- /var/lib/code-server/data 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+    if [[ "$_data_kb" =~ ^[0-9]+$ ]] && (( _data_kb > 0 )); then
+        _data_mb=$(( (_data_kb + 1023) / 1024 ))
+        CODE_SERVER_OPT_REQUIRED_MB=$(( CODE_SERVER_OPT_REQUIRED_MB + _data_mb ))
+    fi
+fi
+if (( CODE_SERVER_OPT_REQUIRED_MB > 100000 )); then
+    check_disk_space "/opt" "$(( CODE_SERVER_OPT_REQUIRED_MB * 1024 ))"
+else
+    check_disk_space "/opt" "$CODE_SERVER_OPT_REQUIRED_MB"
+fi
+
+report_progress 40 "Downloading and verifying code-server ${CODE_SERVER_VERSION}..."
+mkdir -p "$CODE_SERVER_SCRATCH_ROOT"
+# Outside the runner (no root-only AF_JOB_SCRATCH_ROOT), work in a private 0700 directory so
+# other local users cannot pre-plant names next to the download in world-writable /var/tmp.
+CODE_SERVER_PRIVATE_SCRATCH=""
+if [[ -z "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    CODE_SERVER_PRIVATE_SCRATCH="$(mktemp -d "${CODE_SERVER_SCRATCH_ROOT}/af-code-server-XXXXXX")"
+    CODE_SERVER_SCRATCH_ROOT="$CODE_SERVER_PRIVATE_SCRATCH"
+fi
+code_server_cleanup_scratch() {
+    rm -rf -- "${TMP_TAR:-}" "${TMP_EXTRACT:-}" "${CODE_SERVER_PRIVATE_SCRATCH:-}"
+}
+trap code_server_cleanup_scratch EXIT
+TMP_TAR="$(mktemp "${CODE_SERVER_SCRATCH_ROOT}/code-server-XXXXXX.tar.gz")"
+TMP_EXTRACT="$(mktemp -d "${CODE_SERVER_SCRATCH_ROOT}/code-server-extract-XXXXXX")"
+
+AF_DOWNLOAD_MAX_TIME=1800 af_logged download_file "$CODE_SERVER_URL" "$TMP_TAR"
+unset RELEASE_JSON
+
+# Upstream standalone tarballs include internal relative symlinks (e.g. under lib/vscode/ and node_modules/.bin/).
+# Validate all tar members and intra-archive symlinks (rejecting escaping, absolute, or cyclic links).
+af_validate_tar_archive --allow-intra-symlinks "$TMP_TAR"
+
+# Extract under umask 022 so the root-owned /opt/code-server tree is readable/executable by
+# the code-server service user while stripping setuid/setgid/world-write bits.
+( umask 022 && af_logged tar --no-same-owner --no-same-permissions -xzf "$TMP_TAR" -C "$TMP_EXTRACT" )
+
+CODE_SERVER_SRC_DIR=""
+if [[ -f "${TMP_EXTRACT}/code-server-${CODE_SERVER_VERSION}-linux-${CODE_SERVER_ARCH}/bin/code-server" \
+    && ! -L "${TMP_EXTRACT}/code-server-${CODE_SERVER_VERSION}-linux-${CODE_SERVER_ARCH}/bin/code-server" ]]; then
+    CODE_SERVER_SRC_DIR="${TMP_EXTRACT}/code-server-${CODE_SERVER_VERSION}-linux-${CODE_SERVER_ARCH}"
+elif [[ -f "${TMP_EXTRACT}/bin/code-server" && ! -L "${TMP_EXTRACT}/bin/code-server" ]]; then
+    CODE_SERVER_SRC_DIR="${TMP_EXTRACT}"
+else
+    for _candidate_dir in "${TMP_EXTRACT}"/*; do
+        if [[ -d "$_candidate_dir" && ! -L "$_candidate_dir" \
+            && -f "${_candidate_dir}/bin/code-server" && ! -L "${_candidate_dir}/bin/code-server" ]]; then
+            CODE_SERVER_SRC_DIR="$_candidate_dir"
+            break
+        fi
+    done
+fi
+if [[ -z "$CODE_SERVER_SRC_DIR" || ! -s "${CODE_SERVER_SRC_DIR}/bin/code-server" ]]; then
+    print_error "Expected bin/code-server launcher not found in ${CODE_SERVER_ASSET}"
+    exit 1
+fi
+
+chmod 0755 "$CODE_SERVER_SRC_DIR" "$CODE_SERVER_SRC_DIR/bin" "$CODE_SERVER_SRC_DIR/bin/code-server"
+if [[ -d "${CODE_SERVER_SRC_DIR}/lib" && ! -L "${CODE_SERVER_SRC_DIR}/lib" ]]; then
+    chmod 0755 "${CODE_SERVER_SRC_DIR}/lib"
+fi
+if [[ -f "${CODE_SERVER_SRC_DIR}/lib/node" && ! -L "${CODE_SERVER_SRC_DIR}/lib/node" ]]; then
+    chmod 0755 "${CODE_SERVER_SRC_DIR}/lib/node"
+fi
+
+rm -f -- "$TMP_TAR"
+TMP_TAR=""
+
+report_progress 55 "Staging code-server ${CODE_SERVER_VERSION} and snapshotting config and user-data..."
+CODE_SERVER_USER_EXISTED=false
+if id -u code-server >/dev/null 2>&1; then
+    CODE_SERVER_USER_EXISTED=true
+fi
+CODE_SERVER_STATE_DIR_EXISTED=false
+if [[ -e /var/lib/code-server || -L /var/lib/code-server ]]; then
+    CODE_SERVER_STATE_DIR_EXISTED=true
+fi
+CODE_SERVER_ETC_DIR_EXISTED=false
+if [[ -e /etc/code-server || -L /etc/code-server ]]; then
+    CODE_SERVER_ETC_DIR_EXISTED=true
+fi
+
+CODE_SERVER_CREATED_USER=false
+CODE_SERVER_CREATED_STATE_DIR=false
+CODE_SERVER_CREATED_ETC_DIR=false
+CODE_SERVER_CREATED_CLI_SYMLINK=false
+CODE_SERVER_EXT_JSON_SNAPSHOTTED=false
+CODE_SERVER_EXT_JSON_WAS_ABSENT=false
+CODE_SERVER_EXT_JSON_MODE=""
+
+af_mkdir_p_0755 /opt
+if declare -F af_ensure_lock_dir >/dev/null 2>&1; then
+    af_ensure_lock_dir /install
+else
+    af_mkdir_p_0755 /install
+fi
+
+# Pass the extracted source dir directly to stage_app_archive (no /var/tmp temp-name reuse).
+# stage_app_archive stops af-code-server, snapshots /opt/code-server, /var/lib/code-server/data,
+# /etc/code-server/config.yaml, and the unit, and replaces the EXIT trap with rollback_app_archive_update.
+# Use a scoped ERR trap (keeping errexit active inside stage_app_archive!) so a mid-way failure
+# still cleans up TMP_EXTRACT (~600 MiB) before rollback_app_archive_update exits.
+set -o errtrace
+trap code_server_cleanup_scratch ERR
+stage_app_archive "$CODE_SERVER_SRC_DIR" "/opt/code-server" "bin/code-server" "/var/lib/code-server/data" "$SERVICE_NAME" "." "/etc/code-server/config.yaml" ""
+trap - ERR
+set +o errtrace
+code_server_cleanup_scratch
+TMP_EXTRACT=""
+CODE_SERVER_PRIVATE_SCRATCH=""
+
+code_server_rollback_extras() {
+    local ok=true
+    if [[ "${CODE_SERVER_CREATED_CLI_SYMLINK:-false}" == true \
+        && -L /usr/local/bin/code-server \
+        && "$(readlink /usr/local/bin/code-server 2>/dev/null || true)" == "/opt/code-server/bin/code-server" ]]; then
+        rm -f -- /usr/local/bin/code-server || ok=false
+    fi
+    if [[ "${CODE_SERVER_EXT_JSON_SNAPSHOTTED:-false}" == true \
+        && -n "${AF_ARCHIVE_BACKUP:-}" \
+        && -f "${AF_ARCHIVE_BACKUP}/extensions.json" ]]; then
+        if ! python3 -I - /var/lib/code-server/extensions "${AF_ARCHIVE_BACKUP}/extensions.json" "${CODE_SERVER_EXT_JSON_MODE:-0640}" <<'PYEOF'
+import os, pathlib, pwd, secrets, stat, sys
+
+ext_dir_path = pathlib.PurePath(sys.argv[1])
+backup_file = sys.argv[2]
+mode = int(sys.argv[3], 8) & 0o666
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in ext_dir_path.parts[1:]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    with open(backup_file, "rb") as src:
+        data = src.read()
+    tmp_name = ".extensions.json.af-restore." + secrets.token_hex(8)
+    out_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        with os.fdopen(out_fd, "wb") as dst:
+            dst.write(data)
+            dst.flush()
+            os.fsync(dst.fileno())
+            if os.geteuid() == 0:
+                try:
+                    pw = pwd.getpwnam("code-server")
+                except KeyError:
+                    pw = None
+                if pw is not None:
+                    os.fchown(dst.fileno(), pw.pw_uid, pw.pw_gid)
+            os.fchmod(dst.fileno(), mode)
+        os.replace(tmp_name, "extensions.json", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        raise
+finally:
+    os.close(dir_fd)
+PYEOF
+        then
+            ok=false
+        fi
+    elif [[ "${CODE_SERVER_EXT_JSON_WAS_ABSENT:-false}" == true && "${CODE_SERVER_CREATED_STATE_DIR:-false}" != true ]]; then
+        python3 -I - /var/lib/code-server/extensions <<'PYEOF' || ok=false
+import os, pathlib, stat, sys
+
+ext_dir_path = pathlib.PurePath(sys.argv[1])
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in ext_dir_path.parts[1:]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            sys.exit(0)
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        st = os.lstat("extensions.json", dir_fd=dir_fd)
+    except FileNotFoundError:
+        sys.exit(0)
+    if stat.S_ISREG(st.st_mode):
+        os.unlink("extensions.json", dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+    fi
+    if [[ "${CODE_SERVER_CREATED_STATE_DIR:-false}" == true ]]; then
+        safe_rm_rf /var/lib/code-server || ok=false
+    fi
+    if [[ "${CODE_SERVER_CREATED_ETC_DIR:-false}" == true ]]; then
+        safe_rm_rf /etc/code-server || ok=false
+    fi
+    if [[ "${CODE_SERVER_CREATED_USER:-false}" == true ]]; then
+        purge_system_user "code-server" --force || ok=false
+    fi
+    # On a cleanly rolled-back fresh install (no prior app, state, or config), remove the
+    # empty backup directory so failed fresh installs leave no /opt/code-server.af-backup.* behind.
+    if [[ "$ok" == true \
+        && "${AF_ARCHIVE_ORIGINAL_PRESENT:-false}" != true \
+        && "${CODE_SERVER_STATE_DIR_EXISTED:-false}" != true \
+        && "${CODE_SERVER_ETC_DIR_EXISTED:-false}" != true \
+        && -n "${AF_ARCHIVE_BACKUP:-}" \
+        && "$AF_ARCHIVE_BACKUP" == /opt/code-server.af-backup.* \
+        && -d "$AF_ARCHIVE_BACKUP" && ! -L "$AF_ARCHIVE_BACKUP" ]]; then
+        safe_rm_rf "$AF_ARCHIVE_BACKUP" || ok=false
+    fi
+    [[ "$ok" == true ]]
+}
+AF_ARCHIVE_ROLLBACK_HOOK="code_server_rollback_extras"
+
+chown -hRP root:root /opt/code-server
+chmod 0755 /opt/code-server /opt/code-server/bin /opt/code-server/bin/code-server
+if [[ -d /opt/code-server/lib && ! -L /opt/code-server/lib ]]; then
+    chmod 0755 /opt/code-server/lib
+fi
+if [[ -f /opt/code-server/lib/node && ! -L /opt/code-server/lib/node ]]; then
+    chmod 0755 /opt/code-server/lib/node
+fi
+
+if [[ -d /usr/local/bin && ! -L /usr/local/bin ]]; then
+    if [[ ! -e /usr/local/bin/code-server && ! -L /usr/local/bin/code-server ]]; then
+        ln -s -- /opt/code-server/bin/code-server /usr/local/bin/code-server
+        CODE_SERVER_CREATED_CLI_SYMLINK=true
+    elif [[ -L /usr/local/bin/code-server && "$(readlink /usr/local/bin/code-server 2>/dev/null || true)" == "/opt/code-server/bin/code-server" ]]; then
+        :
+    else
+        log_warn "Leaving existing /usr/local/bin/code-server untouched because it is not managed by AetherFlow"
+    fi
+fi
+
+queue_app_version /opt/code-server/.af-version "${CODE_SERVER_VERSION}"
+
+# Create dedicated system user only after rollback is armed (cleaned up on failed fresh install).
+# Debian/Ubuntu useradd and AetherFlow purge_system_user permit lowercase hyphenated system usernames.
+if [[ "$CODE_SERVER_USER_EXISTED" != true ]]; then
+    if [[ "$CODE_SERVER_STATE_DIR_EXISTED" == true ]]; then
+        print_error "/var/lib/code-server already exists, but the 'code-server' system user does not exist; refusing to create a mismatched UID."
+        exit 1
+    fi
+    useradd --system --user-group --no-create-home --home-dir /var/lib/code-server --shell /usr/sbin/nologin code-server
+    CODE_SERVER_CREATED_USER=true
+fi
+
+report_progress 70 "Configuring /etc/code-server/config.yaml and runtime directories..."
+
+# Service is now stopped by stage_app_archive. Re-validate all managed paths and create/fchmod
+# runtime directories fd-based with O_NOFOLLOW|O_DIRECTORY (never following symlinks or recursing
+# into user-writable trees).
+validate_config_paths \
+    /opt/code-server/.af-version \
+    /etc/code-server/config.yaml \
+    /var/lib/code-server/.af-check \
+    /var/lib/code-server/data/.af-check \
+    /var/lib/code-server/extensions/.af-check \
+    /var/lib/code-server/extensions/extensions.json \
+    /var/lib/code-server/workspace/.af-check \
+    /var/lib/code-server/.config/.af-check \
+    /var/lib/code-server/.local/share/.af-check \
+    /var/lib/code-server/.cache/.af-check \
+    /etc/systemd/system/af-code-server.service
+
+if [[ "$CODE_SERVER_STATE_DIR_EXISTED" != true ]]; then
+    CODE_SERVER_CREATED_STATE_DIR=true
+fi
+if [[ "$CODE_SERVER_ETC_DIR_EXISTED" != true ]]; then
+    CODE_SERVER_CREATED_ETC_DIR=true
+fi
+
+python3 -I - /var/lib/code-server /etc/code-server <<'PYEOF'
+import os, pathlib, stat, sys
+
+def ensure_dir_fd_based(abs_path, mode, subdirs=()):
+    path = pathlib.PurePath(abs_path)
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
+        raise ValueError(f"Invalid managed directory path: {abs_path}")
+    cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in path.parts[1:-1]:
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.mkdir(comp, 0o755, dir_fd=cur_fd)
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                os.fchmod(child, 0o755)
+            os.close(cur_fd)
+            cur_fd = child
+        leaf = path.parts[-1]
+        try:
+            root_fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        except FileNotFoundError:
+            os.mkdir(leaf, mode, dir_fd=cur_fd)
+            root_fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = root_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Expected directory: {abs_path}")
+        os.fchmod(cur_fd, mode)
+
+        for rel in subdirs:
+            parts = pathlib.PurePosixPath(rel).parts
+            sub_fd = os.dup(cur_fd)
+            try:
+                for comp in parts:
+                    if comp in ("", ".", "..") or "/" in comp:
+                        raise ValueError(f"Unsafe relative subdir component: {rel}")
+                    try:
+                        next_fd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sub_fd)
+                    except FileNotFoundError:
+                        os.mkdir(comp, mode, dir_fd=sub_fd)
+                        next_fd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=sub_fd)
+                    os.close(sub_fd)
+                    sub_fd = next_fd
+                    sub_st = os.fstat(sub_fd)
+                    if not stat.S_ISDIR(sub_st.st_mode):
+                        raise ValueError(f"Expected directory: {abs_path}/{rel}")
+                    os.fchmod(sub_fd, mode)
+            finally:
+                os.close(sub_fd)
+    finally:
+        os.close(cur_fd)
+
+ensure_dir_fd_based(
+    sys.argv[1],
+    0o750,
+    subdirs=("data", "extensions", "workspace", ".config", ".local", ".local/share", ".cache"),
+)
+ensure_dir_fd_based(sys.argv[2], 0o750)
+PYEOF
+
+chown -h root:code-server /etc/code-server
+chown -h code-server:code-server \
+    /var/lib/code-server \
+    /var/lib/code-server/data \
+    /var/lib/code-server/extensions \
+    /var/lib/code-server/workspace \
+    /var/lib/code-server/.config \
+    /var/lib/code-server/.local \
+    /var/lib/code-server/.local/share \
+    /var/lib/code-server/.cache
+
+# Snapshot /var/lib/code-server/extensions/extensions.json (file only, not the
+# extension tree) inside AF_ARCHIVE_BACKUP so a VS Code version bump that
+# rewrites extension metadata is rolled back on failed activation.
+if [[ -n "${AF_ARCHIVE_BACKUP:-}" && -d "$AF_ARCHIVE_BACKUP" ]]; then
+    _ext_json_mode="$(python3 -I - /var/lib/code-server/extensions "${AF_ARCHIVE_BACKUP}/extensions.json" <<'PYEOF'
+import os, pathlib, stat, sys
+
+ext_dir_path = pathlib.PurePath(sys.argv[1])
+backup_file = sys.argv[2]
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in ext_dir_path.parts[1:]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        src_fd = os.open("extensions.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except FileNotFoundError:
+        print("ABSENT")
+        sys.exit(0)
+    with os.fdopen(src_fd, "rb") as src:
+        st = os.fstat(src.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError("extensions.json must be a single-link regular file")
+        data = src.read(16 * 1024 * 1024 + 1)
+        if len(data) > 16 * 1024 * 1024:
+            raise ValueError("extensions.json exceeds 16 MiB snapshot limit")
+        out_fd = os.open(backup_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(out_fd, "wb") as dst:
+            dst.write(data)
+            dst.flush()
+            os.fsync(dst.fileno())
+        print(f"{(stat.S_IMODE(st.st_mode) & 0o666):04o}")
+finally:
+    os.close(dir_fd)
+PYEOF
+    )"
+    if [[ "$_ext_json_mode" == "ABSENT" ]]; then
+        CODE_SERVER_EXT_JSON_WAS_ABSENT=true
+    else
+        CODE_SERVER_EXT_JSON_SNAPSHOTTED=true
+        CODE_SERVER_EXT_JSON_MODE="$_ext_json_mode"
+    fi
+fi
+
+# Hash password with argon2id using code-server's bundled node+argon2 (matching upstream
+# src/node/util.ts), running unprivileged as code-server from a traversable cwd
+# (/, avoiding EACCES if caller cwd is 0700 /root) with the environment
+# scrubbed BEFORE crossing the privilege boundary (so MASTER_PASS/AF_* never enter a
+# code-server-owned process) and HOME=/nonexistent (excluding $HOME/.node_modules).
+# Reads the password exclusively from stdin (never argv) and fails closed on error.
+code_server_hash_password() {
+    local secret="$1" hashed="" runuser_bin=""
+    if [[ ! -x /opt/code-server/lib/node || -L /opt/code-server/lib/node \
+        || ! -d /opt/code-server/node_modules/argon2 || -L /opt/code-server/node_modules/argon2 ]]; then
+        return 1
+    fi
+    runuser_bin="$(command -v runuser 2>/dev/null || true)"
+    if [[ -z "$runuser_bin" && -x /usr/sbin/runuser ]]; then
+        runuser_bin="/usr/sbin/runuser"
+    elif [[ -z "$runuser_bin" && -x /sbin/runuser ]]; then
+        runuser_bin="/sbin/runuser"
+    fi
+    [[ -n "$runuser_bin" ]] || return 1
+    # cwd / (root-owned, no package.json): node -e resolves require() relative to cwd, and an
+    # IDE-writable /var/lib/code-server/package.json could hijack it via package self-reference.
+    # runuser -u resets HOME from passwd, so scrub again on the service-user side.
+    hashed="$(printf '%s' "$secret" | (
+        cd / && \
+        env -i PATH=/usr/bin:/bin HOME=/nonexistent "$runuser_bin" -u code-server -- \
+            /usr/bin/env -i PATH=/usr/bin:/bin HOME=/nonexistent /opt/code-server/lib/node -e '
+const fs = require("fs");
+const argon2 = require(process.argv[1]);
+const pw = fs.readFileSync(0, "utf8").trim();
+if (!pw) process.exit(1);
+argon2.hash(pw, {
+  hashLength: 32,
+  memoryCost: 1 << 16,
+  parallelism: 4,
+  timeCost: 3,
+  type: argon2.argon2id,
+  version: 0x13,
+}).then((h) => { process.stdout.write(h + "\n"); }).catch(() => process.exit(1));
+' /opt/code-server/node_modules/argon2
+    ) 2>>"${LOGFILE:-/dev/null}" || true)"
+    # argon2 0.45.1 emits m,p,t and 0.45.2 emits m,t,p: accept any parameter order.
+    if [[ "$hashed" =~ ^\$argon2id\$v=19\$[a-z]=[0-9]+(,[a-z]=[0-9]+)*\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+$ ]]; then
+        printf '%s\n' "$hashed"
+        return 0
+    fi
+    return 1
+}
+
+CODE_SERVER_AUTH_KEY=""
+CODE_SERVER_AUTH_VAL=""
+if [[ ! -s /etc/code-server/config.yaml ]]; then
+    if ! CODE_SERVER_AUTH_VAL="$(code_server_hash_password "$CODE_SERVER_PASS")"; then
+        print_error "Failed to hash code-server password using bundled argon2 runtime; refusing to store plaintext password."
+        exit 1
+    fi
+    CODE_SERVER_AUTH_KEY="hashed-password"
+    CODE_SERVER_YAML_AUTH_VALUE="$(AF_CS_SECRET="$CODE_SERVER_AUTH_VAL" python3 -I -c '
+import json, os
+v = os.environ["AF_CS_SECRET"]
+if "\n" in v or "\r" in v or "\x00" in v:
+    raise SystemExit("Unsafe control character in code-server credential")
+print(json.dumps(v))
+')"
+    write_config_file /etc/code-server/config.yaml 0640 <<EOF
+# AetherFlow managed code-server configuration
+# Operator edits are preserved across updates (only bind-addr is reconciled).
+bind-addr: "${LISTEN_ADDR}"
+auth: password
+${CODE_SERVER_AUTH_KEY}: ${CODE_SERVER_YAML_AUTH_VALUE}
+cert: false
+EOF
+    unset CODE_SERVER_YAML_AUTH_VALUE
+else
+    if [[ "$CODE_SERVER_ROTATE_EXISTING" == true ]]; then
+        if ! CODE_SERVER_AUTH_VAL="$(code_server_hash_password "$CODE_SERVER_PASS")"; then
+            print_error "Failed to hash rotated code-server password using bundled argon2 runtime; refusing to store plaintext password."
+            exit 1
+        fi
+        CODE_SERVER_AUTH_KEY="hashed-password"
+    else
+        log_info "Retaining existing code-server credentials in /etc/code-server/config.yaml."
+    fi
+
+    # Preserve operator edits; reconcile top-level (column-0) bind-addr, strip deprecated
+    # top-level host:/port: keys that override bind-addr in upstream cli.ts, and rotate
+    # password/hashed-password only when requested without touching indented block scalars.
+    AF_CS_ROTATE="$CODE_SERVER_ROTATE_EXISTING" \
+    AF_CS_AUTH_KEY="$CODE_SERVER_AUTH_KEY" \
+    AF_CS_AUTH_VAL="$CODE_SERVER_AUTH_VAL" \
+    safe_config_python /etc/code-server/config.yaml "$LISTEN_ADDR" <<'PYEOF'
+import json, os, re, sys
+
+cfg_path, listen_addr = sys.argv[1], sys.argv[2]
+rotate = os.environ.get("AF_CS_ROTATE") == "true"
+auth_key = os.environ.get("AF_CS_AUTH_KEY", "")
+auth_val = os.environ.get("AF_CS_AUTH_VAL", "")
+
+with ManagedConfig(cfg_path, create_parents=False) as cfg:
+    text = cfg.read_text(max_bytes=512 * 1024)
+    # A UTF-8 BOM would hide the first key from the column-0 matchers below.
+    body = text[1:] if text.startswith("\ufeff") else text
+    lines = body.splitlines(keepends=True)
+    # Anchor all top-level YAML keys strictly at column 0 so indented block-scalar lines are never touched.
+    bind_re = re.compile(r"""^(?:bind[-_]addr|"bind[-_]addr"|'bind[-_]addr')\s*:.*$""")
+    deprecated_listener_re = re.compile(r"""^(?:host|port|"host"|"port"|'host'|'port')\s*:.*$""")
+    cred_re = re.compile(r"""^(?:hashed[-_]password|password|"(?:hashed[-_]password|password)"|'(?:hashed[-_]password|password)')\s*:.*$""")
+    auth_re = re.compile(r"""^(?:auth|"auth"|'auth')\s*:.*$""")
+
+    def top_value(line):
+        val = line.split(":", 1)[1].strip()
+        if val.startswith(("'", '"')):
+            return val
+        return re.split(r"\s#", " " + val, 1)[0].strip()
+
+    # Refuse layouts this line-based rewrite cannot edit safely: values continued on the
+    # following indented lines (block scalars, nested mappings) and multi-document files.
+    for idx, line in enumerate(lines):
+        if re.match(r"^\.\.\.\s*(?:#.*)?$", line.rstrip("\r\n")):
+            raise ValueError("Unsupported YAML document-end marker ('...') in code-server config.yaml")
+        managed = bind_re.match(line) or deprecated_listener_re.match(line) or (
+            rotate and (cred_re.match(line) or auth_re.match(line))
+        )
+        if not managed:
+            continue
+        val = top_value(line)
+        nxt = next((l for l in lines[idx + 1:] if l.strip() and not l.lstrip().startswith("#")), "")
+        if not val or val[:1] in ("|", ">") or nxt[:1] in (" ", "\t"):
+            key = line.split(":", 1)[0].strip()
+            raise ValueError(
+                f"Unsupported multi-line value for top-level '{key}' in code-server config.yaml; "
+                "put it on one line (e.g. auth: password) and retry"
+            )
+        if rotate and auth_re.match(line) and val.strip("\"'").lower() != "password":
+            sys.stderr.write(
+                "WARNING: code-server auth is not 'password'; the rotated password is stored but not enforced\n"
+            )
+
+    new_lines = []
+    replaced_bind = False
+    replaced_cred = False
+    cred_line = ""
+    if rotate:
+        if not auth_key or not auth_val or any(c in auth_val for c in "\r\n\0"):
+            raise ValueError("Invalid rotated credential for code-server")
+        cred_line = f"{auth_key}: {json.dumps(auth_val)}\n"
+
+    for line in lines:
+        if deprecated_listener_re.match(line):
+            continue
+        if bind_re.match(line):
+            if not replaced_bind:
+                new_lines.append(f'bind-addr: "{listen_addr}"\n')
+                replaced_bind = True
+            continue
+        if rotate and cred_re.match(line):
+            if not replaced_cred:
+                new_lines.append(cred_line)
+                replaced_cred = True
+            continue
+        new_lines.append(line)
+
+    if not replaced_bind:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+        new_lines.append(f'bind-addr: "{listen_addr}"\n')
+
+    if rotate and not replaced_cred:
+        inserted = False
+        for idx, line in enumerate(new_lines):
+            if auth_re.match(line):
+                if not new_lines[idx].endswith("\n"):
+                    new_lines[idx] += "\n"
+                new_lines.insert(idx + 1, cred_line)
+                inserted = True
+                break
+        if not inserted:
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += "\n"
+            new_lines.append(cred_line)
+
+    updated = "".join(new_lines)
+    if updated != text:
+        cfg.write_text(updated, 0o640)
+PYEOF
+fi
+unset CODE_SERVER_PASS CODE_SERVER_EXPLICIT_PASS CODE_SERVER_AUTH_KEY CODE_SERVER_AUTH_VAL
+
+# Service only needs read access to config.yaml (upstream never writes it when --config exists).
+set_config_file_mode 0640 /etc/code-server/config.yaml
+chown -h root:code-server /etc/code-server/config.yaml
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on ${LISTEN_ADDR}..."
+write_config_file /etc/systemd/system/af-code-server.service 0644 <<EOF
+[Unit]
+Description=code-server Browser IDE (AetherFlow Managed)
+Documentation=https://coder.com/docs/code-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=code-server
+Group=code-server
+WorkingDirectory=/var/lib/code-server/workspace
+Environment=HOME=/var/lib/code-server
+Environment=SHELL=/bin/bash
+Environment=XDG_CONFIG_HOME=/var/lib/code-server/.config
+Environment=XDG_DATA_HOME=/var/lib/code-server/.local/share
+Environment=XDG_CACHE_HOME=/var/lib/code-server/.cache
+# Workspace Trust is intentionally kept enabled (--disable-workspace-trust omitted)
+# so opening untrusted repositories cannot auto-execute tasks or extensions.
+ExecStart=/opt/code-server/bin/code-server --config /etc/code-server/config.yaml --user-data-dir /var/lib/code-server/data --extensions-dir /var/lib/code-server/extensions --disable-telemetry --disable-update-check /var/lib/code-server/workspace
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+LimitNOFILE=65536
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# IDE relaxation: MemoryDenyWriteExecute and strict SystemCallFilter are omitted
+# because the bundled Node.js V8 JIT, WebAssembly extensions, and user compilers/
+# debuggers spawned from the integrated terminal require W+X JIT mappings and
+# general developer syscalls.
+ReadWritePaths=/var/lib/code-server
+ReadOnlyPaths=/etc/code-server /opt/code-server
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+report_progress 92 "Waiting for ${SERVICE_NAME} readiness at /healthz..."
+if [[ "$PROBE_HOST" == "127.0.0.1" ]]; then
+    finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "/healthz"
+else
+    finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "http://${PROBE_HOST}:${APP_PORT}/healthz"
+fi
+
+commit_app_versions
+write_lock "${PACKAGE_NAME}"
+report_progress 100 "code-server ${CODE_SERVER_VERSION} installed on ${LISTEN_ADDR}."
+log_info "${PACKAGE_NAME} installed successfully"

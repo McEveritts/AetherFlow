@@ -1,0 +1,1515 @@
+#!/bin/bash
+# AetherFlow Package Installer: Miniflux (native Go single binary + local PostgreSQL)
+# Default Port: 8403
+# Unit: af-miniflux.service
+# Lock: /install/.miniflux.lock
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="miniflux"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="Miniflux"
+GITHUB_REPOSITORY="miniflux/v2"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8403}}"
+export AF_APP_PORT="$APP_PORT"
+
+APP_INSTALL_DIR="/opt/miniflux"
+APP_BINARY="${APP_INSTALL_DIR}/miniflux"
+APP_VERSION_FILE="${APP_INSTALL_DIR}/.af-version"
+APP_DATA_DIR="/var/lib/miniflux"
+CONFIG_DIR="/etc/miniflux"
+CONFIG_FILE="${CONFIG_DIR}/miniflux.conf"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+DB_OWNER_FILE="/opt/AetherFlow/logs/miniflux_database_owner.json"
+ADMIN_SEED_PARENT="/run"
+DEFAULT_TRUSTED_PROXIES="127.0.0.1/32,::1/128"
+
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535 (got '${APP_PORT}')."
+    exit 1
+fi
+
+BIND_ADDR="${AF_BIND_ADDRESS:-127.0.0.1}"
+_bind_re='^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._:-]+)$'
+if [[ -z "$BIND_ADDR" || ! "$BIND_ADDR" =~ $_bind_re ]]; then
+    print_error "Invalid AF_BIND_ADDRESS: ${BIND_ADDR}"
+    exit 1
+fi
+unset _bind_re
+if [[ "$BIND_ADDR" == *:* && "$BIND_ADDR" != \[*\] ]]; then
+    LISTEN_ADDR_VAL="[${BIND_ADDR}]:${APP_PORT}"
+else
+    LISTEN_ADDR_VAL="${BIND_ADDR}:${APP_PORT}"
+fi
+
+if [[ -n "${AF_READINESS_ATTEMPTS:-}" && ! "${AF_READINESS_ATTEMPTS}" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "Invalid AF_READINESS_ATTEMPTS: ${AF_READINESS_ATTEMPTS}"
+    exit 1
+fi
+
+mkdir -p /run/lock || { print_error "Failed to prepare /run/lock for ${APP_LABEL} (see ${LOGFILE})."; exit 1; }
+exec 9>/run/lock/aetherflow-miniflux.lock
+flock -n 9 || { print_error "Another Miniflux operation is running."; exit 1; }
+
+validate_config_paths "$CONFIG_FILE" "$APP_VERSION_FILE" "$UNIT_PATH" "$DB_OWNER_FILE"
+for _dir_check in "$CONFIG_DIR" "$APP_DATA_DIR" "$APP_INSTALL_DIR" "$(dirname "$DB_OWNER_FILE")" "$ADMIN_SEED_PARENT"; do
+    if [[ -L "$_dir_check" ]]; then
+        print_error "Refusing symlinked Miniflux directory path: $_dir_check"
+        exit 1
+    fi
+done
+unset _dir_check
+
+sweep_stale_miniflux_temp_files() {
+    python3 -I - "$CONFIG_DIR" "$ADMIN_SEED_PARENT" <<'PYEOF'
+import os, stat, sys
+
+config_dir, seed_parent = sys.argv[1:3]
+
+def open_real_dir(path):
+    parts = [p for p in path.split("/") if p]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+cfg_fd = open_real_dir(config_dir)
+if cfg_fd is not None:
+    try:
+        for name in os.listdir(cfg_fd):
+            if not (name.startswith(".af-admin-seed.") or name.startswith(".af-config.")):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=cfg_fd)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                try:
+                    os.unlink(name, dir_fd=cfg_fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(cfg_fd)
+
+run_fd = open_real_dir(seed_parent)
+if run_fd is not None:
+    euid = os.geteuid()
+    try:
+        for name in os.listdir(run_fd):
+            if not name.startswith("miniflux-seed."):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=run_fd)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid:
+                continue
+            try:
+                sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=run_fd)
+            except OSError:
+                continue
+            try:
+                for child in os.listdir(sub_fd):
+                    try:
+                        cst = os.lstat(child, dir_fd=sub_fd)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(cst.st_mode):
+                        try:
+                            os.unlink(child, dir_fd=sub_fd)
+                        except OSError:
+                            pass
+            finally:
+                os.close(sub_fd)
+            try:
+                os.rmdir(name, dir_fd=run_fd)
+            except OSError:
+                pass
+    finally:
+        os.close(run_fd)
+PYEOF
+}
+
+sweep_stale_miniflux_temp_files || { print_error "Failed to sweep stale ${APP_LABEL} temporary files (see ${LOGFILE})."; exit 1; }
+
+cleanup_admin_seed_artifacts() {
+    if [[ -n "${ADMIN_SEED_CONF:-}" && ! -L "$ADMIN_SEED_CONF" ]]; then
+        rm -f -- "$ADMIN_SEED_CONF" || true
+    fi
+    ADMIN_SEED_CONF=""
+    if [[ -n "${ADMIN_SEED_DIR:-}" && "$ADMIN_SEED_DIR" == "${ADMIN_SEED_PARENT}/miniflux-seed."* && ! -L "$ADMIN_SEED_DIR" ]]; then
+        rm -rf -- "$ADMIN_SEED_DIR" || true
+    fi
+    ADMIN_SEED_DIR=""
+}
+
+parse_miniflux_database_config() {
+    local cfg_path="$1"
+    validate_config_paths "$cfg_path" || return 1
+    safe_config_python "$cfg_path" <<'PYEOF'
+import ipaddress, re, sys, urllib.parse
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(1)
+
+def has_disallowed_config_char(text):
+    return any(
+        (ord(ch) < 0x20 and ch != "\t")
+        or 0x7F <= ord(ch) <= 0x9F
+        or (ch.isspace() and ch not in (" ", "\t"))
+        for ch in text
+    )
+
+def has_disallowed_dsn_char(text):
+    return any(
+        ord(ch) < 0x20
+        or 0x7F <= ord(ch) <= 0x9F
+        or (ch.isspace() and ch != " ")
+        for ch in text
+    )
+
+def parse_libpq_kv(dsn):
+    allowed_keys = {"user", "password", "dbname", "host", "port", "sslmode"}
+    kv = {}
+    i = 0
+    n = len(dsn)
+    while i < n:
+        while i < n and dsn[i] == " ":
+            i += 1
+        if i >= n:
+            break
+        key_start = i
+        while i < n and dsn[i] != " " and dsn[i] != "=":
+            i += 1
+        key = dsn[key_start:i]
+        if not key or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ValueError("Malformed keyword/value DATABASE_URL in retained Miniflux configuration")
+        while i < n and dsn[i] == " ":
+            i += 1
+        if i >= n or dsn[i] != "=":
+            raise ValueError("Malformed keyword/value DATABASE_URL in retained Miniflux configuration")
+        i += 1
+        while i < n and dsn[i] == " ":
+            i += 1
+        if i >= n:
+            val = ""
+        elif dsn[i] == "'":
+            i += 1
+            chars = []
+            closed = False
+            while i < n:
+                ch = dsn[i]
+                if ch == "\\":
+                    i += 1
+                    if i >= n:
+                        raise ValueError("Unterminated escape in single-quoted DATABASE_URL value")
+                    esc = dsn[i]
+                    if esc == '"':
+                        raise ValueError(
+                            "Double quotes in key=value DATABASE_URL values are not supported; use single quotes or URI encoding"
+                        )
+                    chars.append(esc)
+                    i += 1
+                elif ch == "'":
+                    i += 1
+                    closed = True
+                    break
+                elif ch == '"':
+                    raise ValueError(
+                        "Double quotes in key=value DATABASE_URL values are not supported; use single quotes or URI encoding"
+                    )
+                else:
+                    chars.append(ch)
+                    i += 1
+            if not closed:
+                raise ValueError("Unterminated single-quoted value in DATABASE_URL")
+            if i < n and dsn[i] != " ":
+                raise ValueError("Unexpected trailing characters after single-quoted value in DATABASE_URL")
+            val = "".join(chars)
+        else:
+            chars = []
+            while i < n and dsn[i] != " ":
+                ch = dsn[i]
+                if ch == '"':
+                    raise ValueError(
+                        "Double quotes in key=value DATABASE_URL values are not supported; use single quotes or URI encoding"
+                    )
+                if ch == "'":
+                    raise ValueError("Unexpected single quote in unquoted DATABASE_URL value")
+                if ch == "\\":
+                    i += 1
+                    if i >= n:
+                        raise ValueError("Unterminated escape in DATABASE_URL value")
+                    esc = dsn[i]
+                    if esc == '"':
+                        raise ValueError(
+                            "Double quotes in key=value DATABASE_URL values are not supported; use single quotes or URI encoding"
+                        )
+                    chars.append(esc)
+                    i += 1
+                else:
+                    chars.append(ch)
+                    i += 1
+            val = "".join(chars)
+        if key not in allowed_keys:
+            raise ValueError(f"Unsupported DATABASE_URL parameter '{key}' for automated backup/rollback")
+        if key in kv:
+            raise ValueError(f"Duplicate DATABASE_URL parameter: {key}")
+        kv[key] = val
+    if not kv:
+        raise ValueError("Empty DATABASE_URL in retained Miniflux configuration")
+    return kv
+
+try:
+    cfg_path = sys.argv[1]
+    raw = safe_read_text(cfg_path, max_bytes=262144)
+
+    db_urls = []
+    for raw_line in raw.split("\n"):
+        if len(raw_line.encode("utf-8")) >= 65536:
+            raise ValueError(
+                "Retained Miniflux configuration line exceeds 65536-byte scanner limit"
+            )
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        stripped = line.strip(" \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if has_disallowed_config_char(line):
+            raise ValueError(
+                "Unsupported control character or non-ASCII whitespace in retained Miniflux configuration"
+            )
+        if "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        k = key.strip(" \t")
+        val = value.strip(" \t")
+        if k == "DATABASE_URL_FILE":
+            raise ValueError(
+                "DATABASE_URL_FILE is not supported for automated Miniflux updates; configure DATABASE_URL directly"
+            )
+        if k == "DATABASE_URL":
+            if (len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'")) or val in ('"', "'"):
+                raise ValueError(
+                    "Quoted DATABASE_URL values are not supported by miniflux -c; remove surrounding quotes"
+                )
+            db_urls.append(val)
+
+    if not db_urls:
+        raise ValueError("Retained Miniflux configuration is missing DATABASE_URL")
+    if len(set(db_urls)) > 1:
+        raise ValueError("Ambiguous DATABASE_URL entries in retained Miniflux configuration")
+
+    dsn = db_urls[-1]
+    if not dsn or has_disallowed_dsn_char(dsn):
+        raise ValueError("Invalid DATABASE_URL in retained Miniflux configuration")
+
+    allowed_sslmodes = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+    username = ""
+    password = ""
+    host = ""
+    port = ""
+    dbname = ""
+    sslmode = ""
+
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", dsn):
+        if not (dsn.startswith("postgres://") or dsn.startswith("postgresql://")):
+            raw_scheme = dsn.split("://", 1)[0]
+            raise ValueError(f"Unsupported retained Miniflux database backend: {raw_scheme or 'unknown'}")
+        parsed = urllib.parse.urlsplit(dsn)
+        netloc_hostport = parsed.netloc.rsplit("@", 1)[-1]
+        raw_netloc_host = parsed.hostname or ""
+        if "%2f" in raw_netloc_host.lower():
+            raise ValueError(
+                "Unix-socket DATABASE_URL is not supported for automated backup/rollback; configure a TCP host"
+            )
+        host = urllib.parse.unquote(raw_netloc_host)
+        username = urllib.parse.unquote(parsed.username or "")
+        password = urllib.parse.unquote(parsed.password or "")
+        try:
+            parsed_port = parsed.port
+        except ValueError as exc:
+            raise ValueError("Invalid retained Miniflux database port") from exc
+        if netloc_hostport.startswith("[") and parsed_port is None:
+            raise ValueError(
+                "Bracketed IPv6 DATABASE_URL host without an explicit port is not supported by lib/pq; specify [host]:port"
+            )
+        if parsed_port is not None:
+            port = str(parsed_port)
+        dbname = urllib.parse.unquote((parsed.path or "").removeprefix("/"))
+
+        seen_query_keys = set()
+        allowed_query_keys = {"sslmode", "host", "port", "dbname", "user", "password"}
+        for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+            if qk in seen_query_keys:
+                raise ValueError(f"Duplicate DATABASE_URL query parameter: {qk}")
+            seen_query_keys.add(qk)
+            if qk not in allowed_query_keys:
+                raise ValueError(f"Unsupported DATABASE_URL parameter '{qk}' for automated backup/rollback")
+            if qk == "sslmode":
+                if not qv:
+                    raise ValueError("Empty sslmode in DATABASE_URL")
+                sslmode = qv
+            elif qk == "host":
+                if "[" in qv or "]" in qv:
+                    raise ValueError("Bracketed DATABASE_URL host is not supported in query parameter")
+                if host and qv and host != qv:
+                    raise ValueError("Ambiguous host in DATABASE_URL")
+                if qv:
+                    host = qv
+            elif qk == "port":
+                if not qv:
+                    raise ValueError("Empty port in DATABASE_URL")
+                if not re.fullmatch(r"[0-9]{1,5}", qv) or not (1 <= int(qv) <= 65535):
+                    raise ValueError("Invalid retained Miniflux database port")
+                qv = str(int(qv))
+                if port and port != qv:
+                    raise ValueError("Ambiguous port in DATABASE_URL")
+                port = qv
+            elif qk == "dbname":
+                if dbname and qv and dbname != qv:
+                    raise ValueError("Ambiguous dbname in DATABASE_URL")
+                if qv:
+                    dbname = qv
+            elif qk == "user":
+                if username and qv and username != qv:
+                    raise ValueError("Ambiguous user in DATABASE_URL")
+                if qv:
+                    username = qv
+            elif qk == "password":
+                if password and qv and password != qv:
+                    raise ValueError("Ambiguous password in DATABASE_URL")
+                if qv:
+                    password = qv
+    else:
+        if ":" in dsn and "=" not in dsn:
+            raise ValueError("Unsupported retained Miniflux database backend")
+        kv = parse_libpq_kv(dsn)
+        if "port" in kv and kv["port"] == "":
+            raise ValueError("Empty port in DATABASE_URL")
+        if "sslmode" in kv and kv["sslmode"] == "":
+            raise ValueError("Empty sslmode in DATABASE_URL")
+        username = kv.get("user", "")
+        password = kv.get("password", "")
+        host = kv.get("host", "")
+        if "[" in host or "]" in host:
+            raise ValueError("Bracketed DATABASE_URL host is not supported in key=value DSN")
+        port = kv.get("port", "")
+        dbname = kv.get("dbname", "")
+        sslmode = kv.get("sslmode", "")
+
+    if any(has_disallowed_dsn_char(v) for v in (host, port, dbname, username, password, sslmode)):
+        raise ValueError("Invalid DATABASE_URL in retained Miniflux configuration")
+
+    if sslmode and sslmode not in allowed_sslmodes:
+        raise ValueError(f"Unsupported DATABASE_URL sslmode: {sslmode}")
+
+    if not host:
+        raise ValueError(
+            "Retained DATABASE_URL without an explicit TCP host is not supported for automated backup/rollback"
+        )
+    if host.startswith("/") or "/" in host:
+        raise ValueError(
+            "Unix-socket DATABASE_URL is not supported for automated backup/rollback; configure a TCP host"
+        )
+    if "[" in host or "]" in host or "," in host or "%" in host or any(ch.isspace() for ch in host):
+        raise ValueError("Unsupported retained Miniflux database host")
+    if ":" in host:
+        try:
+            host = str(ipaddress.ip_address(host))
+        except ValueError as exc:
+            raise ValueError("Invalid IPv6 retained Miniflux database host") from exc
+    elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
+        raise ValueError("Unsafe retained Miniflux database host")
+    elif host.lower() == "localhost":
+        host = "localhost"
+
+    if not port:
+        port = "5432"
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not (1 <= int(port) <= 65535):
+        raise ValueError("Invalid retained Miniflux database port")
+    port = str(int(port))
+
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dbname):
+        raise ValueError("Unsafe or missing retained Miniflux database name")
+    if not username or not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+        raise ValueError(
+            "Retained DATABASE_URL requires an explicit valid username for automated backup/rollback"
+        )
+    if not password:
+        raise ValueError(
+            "Retained DATABASE_URL without an explicit password (peer/trust auth) is not supported for automated backup/rollback"
+        )
+
+    host_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    is_local = host.lower() in ("localhost", "127.0.0.1", "::1")
+
+    fields = ["postgres", dbname, host_port, username, password, "1" if is_local else "0", host, port, sslmode, dsn]
+    if any(has_disallowed_dsn_char(field) for field in fields):
+        raise ValueError("Invalid multiline database setting")
+    print("\n".join(fields))
+except ValueError as exc:
+    fail(str(exc))
+PYEOF
+}
+
+miniflux_config_has_managed_header() {
+    local cfg_path="$1"
+    validate_config_paths "$cfg_path" || return 1
+    safe_config_python "$cfg_path" <<'PYEOF'
+import sys
+
+raw = safe_read_text(sys.argv[1], max_bytes=262144)
+for raw_line in raw.split("\n"):
+    line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+    stripped = line.lstrip(" \t")
+    if stripped.startswith("#") and "AetherFlow Managed" in stripped:
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+}
+
+miniflux_has_local_postgresql() {
+    if dpkg-query -W -f='${Status}\n' postgresql 2>/dev/null | grep -q "install ok installed"; then
+        return 0
+    fi
+    if dpkg-query -W -f='${Status}\t${Package}\n' 'postgresql-[0-9]*' 2>/dev/null | grep -Eq '^install ok installed[[:space:]]+postgresql-[0-9]+$'; then
+        return 0
+    fi
+    if command -v pg_lsclusters >/dev/null 2>&1 && [[ -n "$(pg_lsclusters -h 2>/dev/null || true)" ]]; then
+        return 0
+    fi
+    if command -v systemctl >/dev/null 2>&1 && { systemctl is-active --quiet postgresql.service 2>/dev/null || systemctl is-enabled --quiet postgresql.service 2>/dev/null; }; then
+        return 0
+    fi
+    return 1
+}
+
+validate_miniflux_target_version() {
+    local raw_ver="$1"
+    if [[ "$raw_ver" =~ [[:space:][:cntrl:]] || "$raw_ver" == *..* || "$raw_ver" == */* ]]; then
+        print_error "Invalid AF_TARGET_VERSION for ${APP_LABEL}: ${raw_ver}"
+        return 1
+    fi
+    local clean_ver="${raw_ver#[vV]}"
+    if ! python3 -I - "$clean_ver" <<'PYEOF'
+import re, sys
+
+ver = sys.argv[1]
+m = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z._-]+))?", ver)
+if not m:
+    sys.stderr.write(f"ERROR: Invalid Miniflux AF_TARGET_VERSION format '{ver}' (expected semver such as 2.3.6).\n")
+    sys.exit(1)
+major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+prerelease = m.group(4) or ""
+if (major, minor, patch) < (2, 2, 9) or ((major, minor, patch) == (2, 2, 9) and prerelease):
+    sys.stderr.write(
+        f"ERROR: Unsupported Miniflux version '{ver}': requires >= 2.2.9 (/readiness endpoint was introduced in 2.2.9).\n"
+    )
+    sys.exit(1)
+PYEOF
+    then
+        print_error "Refusing unsupported AF_TARGET_VERSION '${raw_ver}' for ${APP_LABEL} (minimum supported version is 2.2.9)."
+        return 1
+    fi
+}
+
+validate_miniflux_admin_credentials() {
+    local user="$1" pass="$2"
+    AF_MF_ADMIN_USER="$user" AF_MF_ADMIN_PASS="$pass" python3 -I - <<'PYEOF'
+import os, sys
+
+user = os.environ.pop("AF_MF_ADMIN_USER", "")
+pw = os.environ.pop("AF_MF_ADMIN_PASS", "")
+
+if not user or not pw:
+    sys.stderr.write("Miniflux administrator credentials (MASTER_USER / MASTER_PASS) are required for initial setup.\n")
+    sys.exit(1)
+if any(ch in user for ch in ("\r", "\n", "\0")) or any(ch in pw for ch in ("\r", "\n", "\0")):
+    sys.stderr.write("Miniflux administrator credentials must not contain control characters or newlines.\n")
+    sys.exit(1)
+if user != user.strip() or not all(ch.isalpha() or ch.isdigit() or ch in "_-@." for ch in user):
+    sys.stderr.write("Miniflux administrator username may only contain letters, digits, '_', '-', '@', and '.'.\n")
+    sys.exit(1)
+if pw != pw.strip():
+    sys.stderr.write("Miniflux administrator password must not have leading or trailing whitespace.\n")
+    sys.exit(1)
+pw_bytes = pw.encode("utf-8")
+if len(pw) < 6 or len(pw_bytes) < 6:
+    sys.stderr.write("Miniflux administrator password must be at least 6 characters.\n")
+    sys.exit(1)
+if len(pw_bytes) > 72:
+    sys.stderr.write("Miniflux administrator password must not exceed 72 bytes (bcrypt limit).\n")
+    sys.exit(1)
+PYEOF
+}
+
+wait_for_local_postgresql() {
+    local pg_port="${1:-}"
+    local attempts="${AF_PG_READY_ATTEMPTS:-15}"
+    local sleep_secs="${AF_PG_READY_SLEEP:-1}"
+    local attempt
+    local -a port_args=()
+    if [[ ! "$attempts" =~ ^[1-9][0-9]*$ ]]; then
+        attempts=15
+    fi
+    if [[ -n "$pg_port" ]]; then
+        port_args=(--port="$pg_port")
+    fi
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+            psql -XAt "${port_args[@]}" --dbname=postgres -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null; then
+            return 0
+        fi
+        if (( attempt < attempts )); then
+            sleep "$sleep_secs"
+        fi
+    done
+    print_error "Local PostgreSQL did not accept connections${pg_port:+ on port ${pg_port}} within ${attempts} attempts."
+    return 1
+}
+
+drop_local_miniflux_db_and_role() {
+    local pg_port="$1" drop_db="$2" drop_role="$3"
+    local server_ver_raw="" server_ver=0
+    if [[ "$drop_db" -eq 1 ]]; then
+        server_ver_raw="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+            psql -XAt --port="$pg_port" --dbname=postgres -v ON_ERROR_STOP=1 -c 'SHOW server_version_num' || true)"
+        server_ver="${server_ver_raw//[[:space:]]/}"
+        if [[ "$server_ver" =~ ^[0-9]+$ ]] && (( 10#$server_ver >= 130000 )); then
+            af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+                psql -Xq --port="$pg_port" --dbname=postgres -v ON_ERROR_STOP=1 <<'SQL' || return 1
+DROP DATABASE IF EXISTS miniflux WITH (FORCE);
+SQL
+        else
+            af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+                psql -Xq --port="$pg_port" --dbname=postgres -v ON_ERROR_STOP=1 <<'SQL' || return 1
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'miniflux' AND pid <> pg_backend_pid();
+DROP DATABASE IF EXISTS miniflux;
+SQL
+        fi
+    fi
+    if [[ "$drop_role" -eq 1 ]]; then
+        af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+            psql -Xq --port="$pg_port" --dbname=postgres -v ON_ERROR_STOP=1 <<'SQL' || return 1
+DROP ROLE IF EXISTS miniflux;
+SQL
+    fi
+}
+
+query_miniflux_has_users() {
+    # Connect strictly as the configured application role (never postgres superuser) using bash env prefix
+    # only so DB_PASSWORD never appears in argv/env processes, matching backup_configured_database.
+    PGPASSWORD="$DB_PASSWORD" PGCONNECT_TIMEOUT=5 \
+        psql -XAtq --no-password \
+        --host="$DB_RAW_HOST" --port="$DB_RAW_PORT" --username="$DB_USER" --dbname="$DB_NAME" \
+        -v ON_ERROR_STOP=1 --file=- <<'SQL'
+SET search_path = pg_catalog;
+SELECT (pg_catalog.to_regclass('public.users') IS NOT NULL) AS has_users_table \gset
+\if :has_users_table
+SELECT 1 FROM public.users LIMIT 1;
+\endif
+SQL
+}
+
+write_miniflux_database_ownership() {
+    local filename="$1" database="$2" host="$3" port="$4" username="$5" password="$6"
+    AF_MF_DB_PASS="$password" safe_config_python "$filename" "$database" "$host" "$port" "$username" <<'PYEOF'
+import hashlib, json, os, re, stat, sys
+
+try:
+    filename, database, host, port, username = sys.argv[1:6]
+    password = os.environ.pop("AF_MF_DB_PASS")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("Automatic ownership tracking requires a local PostgreSQL host")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", database) or not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+        raise ValueError("Unsafe Miniflux database identity")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not (1 <= int(port) <= 65535):
+        raise ValueError("Unsafe Miniflux database port")
+
+    record = {
+        "format": 1,
+        "application": "miniflux",
+        "backend": "postgres",
+        "database": database,
+        "host": host,
+        "port": port,
+        "username": username,
+        "password_sha256": hashlib.sha256(password.encode("utf-8")).hexdigest(),
+    }
+    with ManagedConfig(filename, create_parents=False) as cfg:
+        directory = os.fstat(cfg.directory)
+        if directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) & 0o022:
+            raise ValueError("Miniflux database ownership directory is not trusted")
+        if cfg.metadata is not None:
+            raise ValueError("Refusing to replace existing Miniflux database ownership record")
+        cfg.write_text(json.dumps(record, sort_keys=True) + "\n", 0o600)
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: {exc}\n")
+    sys.exit(1)
+PYEOF
+}
+
+RETAINED_CONFIG=false
+DB_NAME="miniflux"
+DB_HOST_PORT=""
+DB_USER="miniflux"
+DB_PASSWORD=""
+DB_IS_LOCAL="1"
+DB_RAW_HOST="127.0.0.1"
+DB_RAW_PORT="5432"
+DB_SSLMODE=""
+DB_DSN=""
+MINIFLUX_DB_CONFIG=()
+ADMIN_USER=""
+ADMIN_PASS=""
+
+RETAINED_LOCK_FILE=""
+if declare -F retained_lock_path >/dev/null 2>&1; then
+    RETAINED_LOCK_FILE="$(retained_lock_path "$PACKAGE_NAME")"
+else
+    RETAINED_LOCK_FILE="/install/.${PACKAGE_NAME}.retained"
+fi
+
+if [[ -f "$CONFIG_FILE" ]]; then
+    if ! has_lock "$PACKAGE_NAME" \
+        && [[ ! ( -f "$DB_OWNER_FILE" && ! -L "$DB_OWNER_FILE" ) ]] \
+        && [[ ! ( -f "$RETAINED_LOCK_FILE" && ! -L "$RETAINED_LOCK_FILE" ) ]] \
+        && ! miniflux_config_has_managed_header "$CONFIG_FILE"; then
+        print_error "Refusing to take over unmanaged ${CONFIG_FILE} (missing AetherFlow-managed header, package lock, or database ownership record). Back up and remove the existing configuration before installing ${APP_LABEL}, or add '# Miniflux configuration (AetherFlow Managed)' to opt in."
+        exit 1
+    fi
+    RETAINED_CONFIG=true
+    if ! RETAINED_DB_PARSED="$(parse_miniflux_database_config "$CONFIG_FILE")"; then
+        print_error "Refusing unsafe or unsupported retained Miniflux database configuration in ${CONFIG_FILE}."
+        exit 1
+    fi
+    mapfile -t _mf_db_fields <<< "$RETAINED_DB_PARSED"
+    DB_NAME="${_mf_db_fields[1]:-}"
+    DB_HOST_PORT="${_mf_db_fields[2]:-}"
+    DB_USER="${_mf_db_fields[3]:-}"
+    DB_PASSWORD="${_mf_db_fields[4]:-}"
+    DB_IS_LOCAL="${_mf_db_fields[5]:-0}"
+    DB_RAW_HOST="${_mf_db_fields[6]:-}"
+    DB_RAW_PORT="${_mf_db_fields[7]:-5432}"
+    DB_SSLMODE="${_mf_db_fields[8]:-}"
+    DB_DSN="${_mf_db_fields[9]:-}"
+    MINIFLUX_DB_CONFIG=("postgres" "$DB_NAME" "$DB_HOST_PORT" "$DB_USER" "$DB_PASSWORD" "")
+    unset _mf_db_fields RETAINED_DB_PARSED
+else
+    if [[ -e "$DB_OWNER_FILE" || -L "$DB_OWNER_FILE" ]]; then
+        print_error "Refusing fresh ${APP_LABEL} install: stale database ownership record ${DB_OWNER_FILE} already exists without ${CONFIG_FILE}. Verify or drop the recorded PostgreSQL database/role (for example via 'DELETE_DATA=true removepackage-${PACKAGE_NAME}'), or remove ${DB_OWNER_FILE} after confirming no managed database remains."
+        exit 1
+    fi
+    if [[ -z "${AF_CONFIG_USER:-${MASTER_USER:-}}" || -z "${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}" ]]; then
+        if declare -F load_master_credentials >/dev/null 2>&1; then
+            load_master_credentials || true
+        fi
+    fi
+    ADMIN_USER="${AF_CONFIG_USER:-${MASTER_USER:-}}"
+    ADMIN_PASS="${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}"
+    if ! validate_miniflux_admin_credentials "$ADMIN_USER" "$ADMIN_PASS"; then
+        print_error "Invalid ${APP_LABEL} administrator credentials; refusing to start initial setup."
+        exit 1
+    fi
+fi
+
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    validate_miniflux_target_version "$AF_TARGET_VERSION" || exit 1
+fi
+
+if [[ "$RETAINED_CONFIG" == true && "$DB_IS_LOCAL" == "1" ]]; then
+    if ! miniflux_has_local_postgresql; then
+        print_error "Retained ${APP_LABEL} configuration (${CONFIG_FILE}) references local PostgreSQL (${DB_HOST_PORT}/${DB_NAME}), but no local PostgreSQL installation was found; refusing to install a new PostgreSQL cluster."
+        exit 1
+    fi
+fi
+
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling ${APP_LABEL}; existing configuration and database are retained."
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME} on ${LISTEN_ADDR_VAL}..."
+report_progress 10 "Checking system architecture and dependencies for ${APP_LABEL}..."
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) MINIFLUX_ARCH="amd64" ;;
+    arm64) MINIFLUX_ARCH="arm64" ;;
+    armhf) MINIFLUX_ARCH="armv7" ;;
+    *)
+        print_error "Unsupported architecture for ${APP_LABEL}: ${ARCH} (supported: amd64, arm64, armhf)"
+        exit 1
+        ;;
+esac
+ASSET_NAME="miniflux-linux-${MINIFLUX_ARCH}"
+
+report_progress 20 "Installing runtime and PostgreSQL dependencies for ${APP_LABEL}..."
+BASE_PKGS=(curl openssl ca-certificates python3)
+if [[ "$RETAINED_CONFIG" == false ]]; then
+    if ! miniflux_has_local_postgresql; then
+        BASE_PKGS+=(postgresql postgresql-client)
+    elif ! command -v psql >/dev/null 2>&1 || ! command -v pg_dump >/dev/null 2>&1; then
+        BASE_PKGS+=(postgresql-client)
+    fi
+elif ! command -v psql >/dev/null 2>&1 || ! command -v pg_dump >/dev/null 2>&1; then
+    BASE_PKGS+=(postgresql-client)
+fi
+if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq; then
+    print_error "apt-get update failed while preparing dependencies for ${APP_LABEL}."
+    exit 1
+fi
+if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq "${BASE_PKGS[@]}"; then
+    print_error "apt-get install failed for ${APP_LABEL} dependencies (${BASE_PKGS[*]})."
+    exit 1
+fi
+
+report_progress 30 "Resolving ${APP_LABEL} release (${ASSET_NAME})..."
+mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+TMP_STAGE_DIR=""
+RELEASE_JSON_FILE="$(umask 077; mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/miniflux-release-XXXXXX.json")"
+ADMIN_SEED_DIR=""
+ADMIN_SEED_CONF=""
+trap 'rm -rf -- "${TMP_STAGE_DIR:-}" "${RELEASE_JSON_FILE:-}"; cleanup_admin_seed_artifacts' EXIT
+
+# Clear any inherited export attribute on RELEASE_JSON so large GitHub responses never trigger E2BIG.
+unset RELEASE_JSON
+declare +x RELEASE_JSON=""
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    _target_clean="${AF_TARGET_VERSION#[vV]}"
+    if ! RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${_target_clean}" 2>/dev/null \
+        || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/v${_target_clean}")"; then
+        unset _target_clean
+        print_error "Failed to fetch ${APP_LABEL} release metadata for tag ${AF_TARGET_VERSION} from GitHub."
+        exit 1
+    fi
+    unset _target_clean
+else
+    if ! RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")"; then
+        print_error "Failed to fetch latest ${APP_LABEL} release metadata from GitHub."
+        exit 1
+    fi
+fi
+printf '%s' "$RELEASE_JSON" > "$RELEASE_JSON_FILE"
+
+if ! RELEASE_INFO="$(python3 -I - "$ASSET_NAME" "$GITHUB_REPOSITORY" "$RELEASE_JSON_FILE" <<'PYEOF'
+import json, re, sys
+
+asset_name, repo, rel_path = sys.argv[1:4]
+with open(rel_path, "r", encoding="utf-8") as fh:
+    release = json.load(fh)
+if not isinstance(release, dict):
+    raise SystemExit("Release metadata must be a JSON object")
+tag = str(release.get("tag_name") or "").strip()
+if not tag or any(ch in tag for ch in "\r\n\0/ ") or ".." in tag:
+    raise SystemExit("Release metadata missing valid tag_name")
+
+assets = release.get("assets")
+if assets is None:
+    assets = []
+if not isinstance(assets, list):
+    raise SystemExit("Release metadata has invalid assets field")
+
+expected_prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+expected_url = f"{expected_prefix}{asset_name}"
+url = ""
+digest = ""
+if assets:
+    matched = [a for a in assets if isinstance(a, dict) and a.get("name") == asset_name]
+    if len(matched) != 1:
+        raise SystemExit(f"Release {tag} must contain exactly one {asset_name} asset")
+    asset = matched[0]
+    url = str(asset.get("browser_download_url") or "").strip()
+    if url != expected_url:
+        raise SystemExit(f"Unexpected download URL for {asset_name}: must be {expected_url}")
+    raw_digest = str(asset.get("digest") or "").strip()
+    if raw_digest:
+        if not raw_digest.startswith("sha256:") or not re.fullmatch(r"[0-9a-fA-F]{64}", raw_digest[7:]):
+            raise SystemExit(f"Unsupported digest format for {asset_name}")
+        digest = raw_digest[7:].lower()
+    sidecar_name = f"{asset_name}.sha256"
+    sidecar_matched = [a for a in assets if isinstance(a, dict) and a.get("name") == sidecar_name]
+    if len(sidecar_matched) > 1:
+        raise SystemExit(f"Release {tag} contains duplicate {sidecar_name} assets")
+    if len(sidecar_matched) == 1:
+        sidecar_url = str(sidecar_matched[0].get("browser_download_url") or "").strip()
+        expected_sidecar_url = f"{expected_prefix}{sidecar_name}"
+        if sidecar_url != expected_sidecar_url:
+            raise SystemExit(f"Unexpected sidecar URL for {sidecar_name}: must be {expected_sidecar_url}")
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        aname = str(a.get("name") or "")
+        alower = aname.lower()
+        if "checksum" in alower or "sha256" in alower:
+            aurl = str(a.get("browser_download_url") or "").strip()
+            tail = aurl[len(expected_prefix):] if aurl.startswith(expected_prefix) else ""
+            if not aurl.startswith(expected_prefix) or not tail or any(ch in aurl for ch in "\r\n\0") or "/" in tail or ".." in tail:
+                raise SystemExit(f"Unexpected checksum asset URL for {aname}: must be under {expected_prefix}")
+else:
+    url = expected_url
+
+if url != expected_url or any(ch in url for ch in "\r\n\0"):
+    raise SystemExit("Invalid download URL in release metadata")
+
+print(tag)
+print(url)
+print(digest)
+PYEOF
+)"; then
+    print_error "Failed to parse ${APP_LABEL} release metadata from GitHub."
+    exit 1
+fi
+rm -f -- "$RELEASE_JSON_FILE"
+RELEASE_JSON_FILE=""
+
+mapfile -t _mf_rel_lines <<< "$RELEASE_INFO"
+MINIFLUX_TAG="${_mf_rel_lines[0]:-}"
+DOWNLOAD_URL="${_mf_rel_lines[1]:-}"
+ASSET_DIGEST="${_mf_rel_lines[2]:-}"
+MINIFLUX_VERSION="${MINIFLUX_TAG#[vV]}"
+unset _mf_rel_lines RELEASE_INFO
+
+if [[ -z "$MINIFLUX_VERSION" || -z "$DOWNLOAD_URL" ]]; then
+    print_error "Failed to resolve ${APP_LABEL} release metadata."
+    exit 1
+fi
+if [[ "$DOWNLOAD_URL" != "https://github.com/${GITHUB_REPOSITORY}/releases/download/${MINIFLUX_TAG}/${ASSET_NAME}" ]]; then
+    print_error "Refusing untrusted ${APP_LABEL} download URL: ${DOWNLOAD_URL}"
+    exit 1
+fi
+
+# Reject unintended downgrades before downloading or mutating runtime state.
+if [[ -e "$APP_VERSION_FILE" || -L "$APP_VERSION_FILE" ]]; then
+    write_app_version "$APP_VERSION_FILE" "$MINIFLUX_VERSION" --check
+fi
+
+report_progress 45 "Downloading and verifying ${APP_LABEL} ${MINIFLUX_VERSION}..."
+TMP_STAGE_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/miniflux-stage-XXXXXX")"
+
+if ! af_logged download_file "$DOWNLOAD_URL" "${TMP_STAGE_DIR}/miniflux" "$PACKAGE_NAME" "$ASSET_DIGEST"; then
+    unset RELEASE_JSON
+    print_error "Failed to download or verify ${APP_LABEL} ${MINIFLUX_VERSION} (${DOWNLOAD_URL})."
+    exit 1
+fi
+unset RELEASE_JSON
+if [[ ! -s "${TMP_STAGE_DIR}/miniflux" ]]; then
+    print_error "Downloaded ${APP_LABEL} binary is empty."
+    exit 1
+fi
+chmod 0755 "$TMP_STAGE_DIR" || { print_error "Failed to set permissions on ${APP_LABEL} staging directory (see ${LOGFILE})."; exit 1; }
+chmod 0755 "${TMP_STAGE_DIR}/miniflux" || { print_error "Failed to set permissions on staged ${APP_LABEL} binary (see ${LOGFILE})."; exit 1; }
+
+report_progress 55 "Preparing ${APP_LABEL} service account and directories..."
+if ! id -u miniflux >/dev/null 2>&1; then
+    af_logged useradd --system --user-group --create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin miniflux \
+        || { print_error "Failed to create ${APP_LABEL} system user 'miniflux' (see ${LOGFILE})."; exit 1; }
+fi
+
+mkdir -p /install "$APP_DATA_DIR" "$CONFIG_DIR" || { print_error "Failed to create ${APP_LABEL} runtime directories (see ${LOGFILE})."; exit 1; }
+af_mkdir_p_0755 /opt || { print_error "Failed to prepare /opt for ${APP_LABEL} (see ${LOGFILE})."; exit 1; }
+install -d -m 0700 /opt/AetherFlow/logs || { print_error "Failed to prepare /opt/AetherFlow/logs for ${APP_LABEL} (see ${LOGFILE})."; exit 1; }
+chown -hRP miniflux:miniflux "$APP_DATA_DIR" || { print_error "Failed to set ownership on ${APP_DATA_DIR} (see ${LOGFILE})."; exit 1; }
+chmod 0750 "$APP_DATA_DIR" || { print_error "Failed to set permissions on ${APP_DATA_DIR} (see ${LOGFILE})."; exit 1; }
+chown root:miniflux "$CONFIG_DIR" || { print_error "Failed to set ownership on ${CONFIG_DIR} (see ${LOGFILE})."; exit 1; }
+chmod 0750 "$CONFIG_DIR" || { print_error "Failed to set permissions on ${CONFIG_DIR} (see ${LOGFILE})."; exit 1; }
+
+if [[ "$RETAINED_CONFIG" == false ]]; then
+    af_logged systemctl enable --now postgresql.service \
+        || { print_error "Failed to enable and start postgresql.service for ${APP_LABEL} (see ${LOGFILE})."; exit 1; }
+    wait_for_local_postgresql
+elif [[ "$DB_IS_LOCAL" == "1" ]]; then
+    af_logged systemctl enable --now postgresql.service \
+        || { print_error "Failed to enable and start postgresql.service for ${APP_LABEL} (see ${LOGFILE})."; exit 1; }
+    wait_for_local_postgresql "$DB_RAW_PORT"
+fi
+
+if [[ "$RETAINED_CONFIG" == true ]]; then
+    if [[ -n "$DB_SSLMODE" ]]; then
+        export PGSSLMODE="$DB_SSLMODE"
+    elif [[ "$DB_IS_LOCAL" != "1" ]]; then
+        # Match lib/pq's default sslmode=require on non-local TCP DSNs (libpq defaults to prefer).
+        export PGSSLMODE="require"
+    else
+        unset PGSSLMODE
+    fi
+    if ! has_lock "$PACKAGE_NAME"; then
+        # Pre-validate zero-user admin credentials BEFORE staging/backup/migration so an unlocked
+        # retained install with zero users and missing/invalid credentials refuses without a rollback.
+        if ! PRE_USER_EXISTED="$(af_logged_stderr query_miniflux_has_users)"; then
+            print_error "Failed to check existing ${APP_LABEL} users in PostgreSQL database '${DB_NAME}' (see ${LOGFILE})."
+            exit 1
+        fi
+        PRE_USER_EXISTED="${PRE_USER_EXISTED//[[:space:]]/}"
+        if [[ "$PRE_USER_EXISTED" != "" && "$PRE_USER_EXISTED" != "1" ]]; then
+            print_error "Unexpected ${APP_LABEL} user existence check output: '${PRE_USER_EXISTED}' (see ${LOGFILE})."
+            exit 1
+        fi
+        if [[ -z "$PRE_USER_EXISTED" ]]; then
+            if [[ -z "${AF_CONFIG_USER:-${MASTER_USER:-}}" || -z "${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}" ]]; then
+                if declare -F load_master_credentials >/dev/null 2>&1; then
+                    load_master_credentials || true
+                fi
+            fi
+            ADMIN_USER="${AF_CONFIG_USER:-${MASTER_USER:-}}"
+            ADMIN_PASS="${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}"
+            if ! validate_miniflux_admin_credentials "$ADMIN_USER" "$ADMIN_PASS"; then
+                print_error "Invalid ${APP_LABEL} administrator credentials; refusing to stage/migrate ${APP_LABEL} with zero users."
+                exit 1
+            fi
+        fi
+        unset PRE_USER_EXISTED
+    fi
+fi
+
+DB_CREATED_FRESH=0
+ROLE_CREATED_FRESH=0
+OWNER_RECORD_CREATED_FRESH=0
+PG_PORT="5432"
+
+miniflux_rollback_hook() {
+    local hook_ok=true
+    if [[ -n "${ADMIN_SEED_CONF:-}" && ! -L "$ADMIN_SEED_CONF" ]]; then
+        rm -f -- "$ADMIN_SEED_CONF" || hook_ok=false
+        ADMIN_SEED_CONF=""
+    fi
+    if [[ -n "${ADMIN_SEED_DIR:-}" && "$ADMIN_SEED_DIR" == "${ADMIN_SEED_PARENT}/miniflux-seed."* && ! -L "$ADMIN_SEED_DIR" ]]; then
+        rm -rf -- "$ADMIN_SEED_DIR" || hook_ok=false
+        ADMIN_SEED_DIR=""
+    fi
+    if [[ -n "${RELEASE_JSON_FILE:-}" ]]; then
+        rm -f -- "$RELEASE_JSON_FILE" || hook_ok=false
+        RELEASE_JSON_FILE=""
+    fi
+    local pg_drop_ok=true
+    if [[ "${DB_CREATED_FRESH:-0}" -eq 1 || "${ROLE_CREATED_FRESH:-0}" -eq 1 ]]; then
+        if ! drop_local_miniflux_db_and_role "${PG_PORT:-5432}" "${DB_CREATED_FRESH:-0}" "${ROLE_CREATED_FRESH:-0}"; then
+            hook_ok=false
+            pg_drop_ok=false
+        fi
+    fi
+    # Keep the provenance record while the objects it proves we created still exist.
+    if [[ "${OWNER_RECORD_CREATED_FRESH:-0}" -eq 1 && "$pg_drop_ok" == true ]]; then
+        rm -f -- "$DB_OWNER_FILE" || hook_ok=false
+    fi
+    [[ "$hook_ok" == true ]]
+}
+
+report_progress 65 "Staging ${APP_LABEL} ${MINIFLUX_VERSION} binary..."
+stage_app_archive "$TMP_STAGE_DIR" "$APP_INSTALL_DIR" "miniflux" "$APP_DATA_DIR" "$SERVICE_NAME" "." "$CONFIG_DIR" ""
+TMP_STAGE_DIR=""
+AF_ARCHIVE_ROLLBACK_HOOK="miniflux_rollback_hook"
+chmod 0755 "$APP_INSTALL_DIR" || { print_error "Failed to set permissions on ${APP_INSTALL_DIR} (see ${LOGFILE})."; exit 1; }
+chmod 0755 "$APP_BINARY" || { print_error "Failed to set permissions on ${APP_BINARY} (see ${LOGFILE})."; exit 1; }
+chown -hRP root:root "$APP_INSTALL_DIR" || { print_error "Failed to set ownership on ${APP_INSTALL_DIR} (see ${LOGFILE})."; exit 1; }
+queue_app_version "$APP_VERSION_FILE" "$MINIFLUX_VERSION" || { print_error "Failed to queue ${APP_LABEL} version receipt ${APP_VERSION_FILE} (see ${LOGFILE})."; exit 1; }
+
+report_progress 72 "Configuring PostgreSQL database and ${CONFIG_FILE}..."
+if [[ "$RETAINED_CONFIG" == true ]]; then
+    AF_ARCHIVE_DATABASE_BACKUP="${AF_ARCHIVE_BACKUP}/database"
+    AF_ARCHIVE_DATABASE_CONFIG=("${MINIFLUX_DB_CONFIG[@]}")
+    if ! af_logged backup_configured_database "$AF_ARCHIVE_DATABASE_BACKUP" "${AF_ARCHIVE_DATABASE_CONFIG[@]}"; then
+        print_error "Cannot back up retained Miniflux PostgreSQL database (${DB_NAME}); refusing to migrate."
+        exit 1
+    fi
+
+    NEW_MEDIA_KEY="$(umask 077; openssl rand -hex 32)"
+    if [[ ! "$NEW_MEDIA_KEY" =~ ^[a-f0-9]{64}$ ]]; then
+        print_error "Failed to generate a valid MEDIA_PROXY_PRIVATE_KEY for Miniflux."
+        exit 1
+    fi
+    BASE_DOMAIN="$(get_base_domain || true)"
+
+    # Synchronize LISTEN_ADDR, strip PORT= (which overrides LISTEN_ADDR to :PORT upstream),
+    # and backfill missing or empty managed keys while preserving DATABASE_URL and operator settings.
+    if ! STRIPPED_PORT="$(AF_MF_NEW_MEDIA_KEY="$NEW_MEDIA_KEY" safe_config_python "$CONFIG_FILE" "$LISTEN_ADDR_VAL" "$DEFAULT_TRUSTED_PROXIES" "$BASE_DOMAIN" <<'PYEOF'
+import os, sys
+
+def has_disallowed_config_char(text):
+    return any(
+        (ord(ch) < 0x20 and ch != "\t")
+        or 0x7F <= ord(ch) <= 0x9F
+        or (ch.isspace() and ch not in (" ", "\t"))
+        for ch in text
+    )
+
+cfg_path, listen_addr, default_proxies, base_domain = sys.argv[1:5]
+new_media_key = os.environ.pop("AF_MF_NEW_MEDIA_KEY")
+raw = safe_read_text(cfg_path, max_bytes=262144)
+raw_lines = raw[:-1].split("\n") if raw.endswith("\n") else (raw.split("\n") if raw else [])
+seen_listen = False
+seen_migrations = False
+seen_trusted_proxies = False
+seen_media_key = False
+seen_base_url = False
+stripped_port = False
+out = []
+for raw_line in raw_lines:
+    if len(raw_line.encode("utf-8")) >= 65536:
+        sys.stderr.write("ERROR: Retained Miniflux configuration line exceeds 65536-byte scanner limit\n")
+        sys.exit(1)
+    line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+    stripped = line.strip(" \t")
+    if stripped and not stripped.startswith("#"):
+        if has_disallowed_config_char(line):
+            sys.stderr.write("ERROR: Unsupported control character or non-ASCII whitespace in retained Miniflux configuration\n")
+            sys.exit(1)
+        if "=" in stripped:
+            key, raw_val = stripped.split("=", 1)
+            key = key.strip(" \t")
+            val = raw_val.strip(" \t")
+            if key == "PORT":
+                stripped_port = True
+                continue
+            if key == "LISTEN_ADDR":
+                if not seen_listen:
+                    out.append(f"LISTEN_ADDR={listen_addr}")
+                    seen_listen = True
+                continue
+            if key == "RUN_MIGRATIONS":
+                if not val:
+                    continue
+                seen_migrations = True
+            elif key == "TRUSTED_REVERSE_PROXY_NETWORKS":
+                if not val:
+                    continue
+                seen_trusted_proxies = True
+            elif key == "MEDIA_PROXY_PRIVATE_KEY":
+                if not val:
+                    continue
+                seen_media_key = True
+            elif key == "BASE_URL":
+                if not val:
+                    continue
+                seen_base_url = True
+    out.append(line)
+if not seen_listen:
+    out.append(f"LISTEN_ADDR={listen_addr}")
+if not seen_migrations:
+    out.append("RUN_MIGRATIONS=1")
+if not seen_trusted_proxies:
+    out.append(f"TRUSTED_REVERSE_PROXY_NETWORKS={default_proxies}")
+if not seen_media_key:
+    out.append(f"MEDIA_PROXY_PRIVATE_KEY={new_media_key}")
+if not seen_base_url and base_domain:
+    out.append(f"BASE_URL=https://miniflux.{base_domain}")
+safe_write_text(cfg_path, "\n".join(out) + "\n", 0o600)
+if stripped_port:
+    print("1")
+PYEOF
+    )"; then
+        unset NEW_MEDIA_KEY
+        print_error "Failed to update retained ${APP_LABEL} configuration (${CONFIG_FILE})."
+        exit 1
+    fi
+    unset NEW_MEDIA_KEY
+    if [[ "$STRIPPED_PORT" == "1" ]]; then
+        log_info "Stripped conflicting PORT= entry from ${CONFIG_FILE} so LISTEN_ADDR=${LISTEN_ADDR_VAL} remains authoritative."
+    fi
+    unset STRIPPED_PORT
+    chown root:miniflux "$CONFIG_FILE" || { print_error "Failed to set ownership on ${CONFIG_FILE} (see ${LOGFILE})."; exit 1; }
+    chmod 0640 "$CONFIG_FILE" || { print_error "Failed to set permissions on ${CONFIG_FILE} (see ${LOGFILE})."; exit 1; }
+else
+    if ! PG_PORT_RAW="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -XAt --dbname=postgres -v ON_ERROR_STOP=1 -c 'SHOW port')"; then
+        print_error "Failed to query local PostgreSQL port."
+        exit 1
+    fi
+    PG_PORT=""
+    while IFS= read -r _pg_port_line; do
+        _pg_port_line="${_pg_port_line//[[:space:]]/}"
+        [[ -n "$_pg_port_line" ]] || continue
+        if [[ -z "$PG_PORT" ]]; then
+            PG_PORT="$_pg_port_line"
+        elif [[ "$PG_PORT" != "$_pg_port_line" ]]; then
+            PG_PORT="conflicting:${PG_PORT},${_pg_port_line}"
+            break
+        fi
+    done <<< "$PG_PORT_RAW"
+    unset _pg_port_line PG_PORT_RAW
+    if [[ ! "$PG_PORT" =~ ^[0-9]+$ ]] || (( 10#$PG_PORT < 1 || 10#$PG_PORT > 65535 )); then
+        print_error "Invalid local PostgreSQL port reported by server: '${PG_PORT}'."
+        exit 1
+    fi
+
+    if ! ROLE_EXISTED="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -XAt --port="$PG_PORT" --dbname=postgres -v ON_ERROR_STOP=1 -c "SELECT 1 FROM pg_roles WHERE rolname = 'miniflux'")"; then
+        print_error "Failed to check existing PostgreSQL role 'miniflux' on port ${PG_PORT}."
+        exit 1
+    fi
+    ROLE_EXISTED="${ROLE_EXISTED//[[:space:]]/}"
+    if [[ "$ROLE_EXISTED" != "" && "$ROLE_EXISTED" != "1" ]]; then
+        print_error "Unexpected PostgreSQL role existence check output: '${ROLE_EXISTED}'."
+        exit 1
+    fi
+
+    if ! DB_EXISTED="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -XAt --port="$PG_PORT" --dbname=postgres -v ON_ERROR_STOP=1 -c "SELECT 1 FROM pg_database WHERE datname = 'miniflux'")"; then
+        print_error "Failed to check existing PostgreSQL database 'miniflux' on port ${PG_PORT}."
+        exit 1
+    fi
+    DB_EXISTED="${DB_EXISTED//[[:space:]]/}"
+    if [[ "$DB_EXISTED" != "" && "$DB_EXISTED" != "1" ]]; then
+        print_error "Unexpected PostgreSQL database existence check output: '${DB_EXISTED}'."
+        exit 1
+    fi
+
+    if [[ "$ROLE_EXISTED" == "1" || "$DB_EXISTED" == "1" ]]; then
+        print_error "Pre-existing PostgreSQL role or database 'miniflux' found without ${CONFIG_FILE}; refusing to overwrite or adopt unmanaged PostgreSQL state."
+        exit 1
+    fi
+
+    MINIFLUX_DB_PASSWORD="$(umask 077; openssl rand -hex 32)"
+    if [[ ! "$MINIFLUX_DB_PASSWORD" =~ ^[a-f0-9]{64}$ ]]; then
+        print_error "Failed to generate a valid PostgreSQL password for Miniflux."
+        exit 1
+    fi
+    MINIFLUX_MEDIA_KEY="$(umask 077; openssl rand -hex 32)"
+    if [[ ! "$MINIFLUX_MEDIA_KEY" =~ ^[a-f0-9]{64}$ ]]; then
+        print_error "Failed to generate a valid MEDIA_PROXY_PRIVATE_KEY for Miniflux."
+        exit 1
+    fi
+
+    # Pre-compute a standard PostgreSQL SCRAM-SHA-256 verifier (RFC 7677) and disable session
+    # statement logging so the plaintext role password never reaches PostgreSQL server logs.
+    if ! MINIFLUX_DB_SCRAM="$(AF_MF_DB_PASS="$MINIFLUX_DB_PASSWORD" python3 -I - <<'PYEOF'
+import base64, hashlib, hmac, os
+
+pw = os.environ.pop("AF_MF_DB_PASS").encode("utf-8")
+iterations = 4096
+salt = os.urandom(16)
+salted = hashlib.pbkdf2_hmac("sha256", pw, salt, iterations)
+client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+stored_key = hashlib.sha256(client_key).digest()
+server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+b64 = lambda data: base64.b64encode(data).decode("ascii")
+print(f"SCRAM-SHA-256${iterations}:{b64(salt)}${b64(stored_key)}:{b64(server_key)}")
+PYEOF
+    )"; then
+        print_error "Failed to derive PostgreSQL SCRAM-SHA-256 verifier for Miniflux."
+        exit 1
+    fi
+    _scram_re='^SCRAM-SHA-256\$4096:[A-Za-z0-9+/]+=*\$[A-Za-z0-9+/]+=*:[A-Za-z0-9+/]+=*$'
+    if [[ ! "$MINIFLUX_DB_SCRAM" =~ $_scram_re ]]; then
+        unset _scram_re MINIFLUX_DB_SCRAM
+        print_error "Generated invalid PostgreSQL SCRAM-SHA-256 verifier for Miniflux."
+        exit 1
+    fi
+    unset _scram_re
+
+    # Pass the pre-computed SCRAM-SHA-256 verifier via stdin only, suppress statement logging in this
+    # session, and discard stderr so neither the verifier nor any credential material reaches logs.
+    if ! runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -Xq --port="$PG_PORT" --dbname=postgres -v ON_ERROR_STOP=1 <<SQL >/dev/null 2>/dev/null
+SET log_statement = 'none';
+CREATE ROLE miniflux LOGIN PASSWORD '${MINIFLUX_DB_SCRAM}';
+SQL
+    then
+        unset MINIFLUX_DB_SCRAM
+        print_error "Failed to create PostgreSQL role 'miniflux' on port ${PG_PORT}."
+        exit 1
+    fi
+    unset MINIFLUX_DB_SCRAM
+    ROLE_CREATED_FRESH=1
+
+    if ! af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -Xq --port="$PG_PORT" --dbname=postgres -v ON_ERROR_STOP=1 <<'SQL'
+CREATE DATABASE miniflux OWNER miniflux TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';
+SQL
+    then
+        print_error "Failed to create PostgreSQL database 'miniflux' on port ${PG_PORT}."
+        exit 1
+    fi
+    DB_CREATED_FRESH=1
+
+    if ! af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+        psql -Xq --port="$PG_PORT" --dbname=miniflux -v ON_ERROR_STOP=1 <<'SQL'
+ALTER SCHEMA public OWNER TO miniflux;
+SQL
+    then
+        print_error "Failed to assign public schema ownership for PostgreSQL database 'miniflux'."
+        exit 1
+    fi
+
+    if ! write_miniflux_database_ownership "$DB_OWNER_FILE" "miniflux" "127.0.0.1" "$PG_PORT" "miniflux" "$MINIFLUX_DB_PASSWORD"; then
+        print_error "Failed to record ${APP_LABEL} PostgreSQL database ownership in ${DB_OWNER_FILE}."
+        exit 1
+    fi
+    OWNER_RECORD_CREATED_FRESH=1
+
+    MINIFLUX_DB_URL="postgres://miniflux:${MINIFLUX_DB_PASSWORD}@127.0.0.1:${PG_PORT}/miniflux?sslmode=disable"
+    BASE_DOMAIN="$(get_base_domain || true)"
+
+    if ! (
+        umask 077
+        AF_MF_DB_URL="$MINIFLUX_DB_URL" AF_MF_MEDIA_KEY="$MINIFLUX_MEDIA_KEY" \
+            safe_config_python "$CONFIG_FILE" "$LISTEN_ADDR_VAL" "$DEFAULT_TRUSTED_PROXIES" "$BASE_DOMAIN" <<'PYEOF'
+import os, sys
+
+cfg_path, listen_addr, trusted_proxies, base_domain = sys.argv[1:5]
+db_url = os.environ.pop("AF_MF_DB_URL")
+media_key = os.environ.pop("AF_MF_MEDIA_KEY")
+lines = [
+    "# Miniflux configuration (AetherFlow Managed)",
+    f"LISTEN_ADDR={listen_addr}",
+    f"DATABASE_URL={db_url}",
+    "RUN_MIGRATIONS=1",
+    f"TRUSTED_REVERSE_PROXY_NETWORKS={trusted_proxies}",
+    f"MEDIA_PROXY_PRIVATE_KEY={media_key}",
+]
+if base_domain:
+    lines.append(f"BASE_URL=https://miniflux.{base_domain}")
+safe_write_text(cfg_path, "\n".join(lines) + "\n", 0o600)
+PYEOF
+    ); then
+        unset MINIFLUX_MEDIA_KEY
+        print_error "Failed to write ${APP_LABEL} configuration to ${CONFIG_FILE}."
+        exit 1
+    fi
+    unset MINIFLUX_MEDIA_KEY
+    chown root:miniflux "$CONFIG_FILE" || { print_error "Failed to set ownership on ${CONFIG_FILE} (see ${LOGFILE})."; exit 1; }
+    chmod 0640 "$CONFIG_FILE" || { print_error "Failed to set permissions on ${CONFIG_FILE} (see ${LOGFILE})."; exit 1; }
+fi
+
+report_progress 80 "Running ${APP_LABEL} database migrations..."
+if ! af_logged runuser -u miniflux -- env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$APP_DATA_DIR" LANG="C.UTF-8" \
+    "$APP_BINARY" -c "$CONFIG_FILE" -migrate; then
+    print_error "${APP_LABEL} database migration failed (see ${LOGFILE})."
+    exit 1
+fi
+
+NEED_ADMIN_SEED=false
+SEED_DB_URL=""
+if [[ "$RETAINED_CONFIG" == false ]]; then
+    NEED_ADMIN_SEED=true
+    SEED_DB_URL="$MINIFLUX_DB_URL"
+elif ! has_lock "$PACKAGE_NAME"; then
+    # Recover from an interrupted fresh install that wrote config + migrated DB before seeding any users.
+    if ! USER_EXISTED="$(af_logged_stderr query_miniflux_has_users)"; then
+        print_error "Failed to check existing ${APP_LABEL} users in PostgreSQL database '${DB_NAME}' (see ${LOGFILE})."
+        exit 1
+    fi
+    USER_EXISTED="${USER_EXISTED//[[:space:]]/}"
+    if [[ "$USER_EXISTED" != "" && "$USER_EXISTED" != "1" ]]; then
+        print_error "Unexpected ${APP_LABEL} user existence check output: '${USER_EXISTED}' (see ${LOGFILE})."
+        exit 1
+    fi
+    if [[ -z "$USER_EXISTED" ]]; then
+        if [[ -z "$ADMIN_USER" || -z "$ADMIN_PASS" ]]; then
+            if [[ -z "${AF_CONFIG_USER:-${MASTER_USER:-}}" || -z "${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}" ]]; then
+                if declare -F load_master_credentials >/dev/null 2>&1; then
+                    load_master_credentials || true
+                fi
+            fi
+            ADMIN_USER="${AF_CONFIG_USER:-${MASTER_USER:-}}"
+            ADMIN_PASS="${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}"
+        fi
+        if ! validate_miniflux_admin_credentials "$ADMIN_USER" "$ADMIN_PASS"; then
+            print_error "Invalid ${APP_LABEL} administrator credentials; refusing to leave ${APP_LABEL} with zero users."
+            exit 1
+        fi
+        NEED_ADMIN_SEED=true
+        SEED_DB_URL="$DB_DSN"
+    fi
+    unset USER_EXISTED
+fi
+
+if [[ "$NEED_ADMIN_SEED" == true ]]; then
+    report_progress 84 "Seeding ${APP_LABEL} administrator account..."
+    # Use a private tmpfs directory under /run and signal traps so plaintext credentials never touch persistent
+    # /etc storage and are unlinked immediately on SIGINT/SIGTERM even if rollback restore of /etc/miniflux fails.
+    trap 'cleanup_admin_seed_artifacts; exit 130' INT
+    trap 'cleanup_admin_seed_artifacts; exit 143' TERM
+    if ! ADMIN_SEED_DIR="$(umask 077; mktemp -d "${ADMIN_SEED_PARENT}/miniflux-seed.XXXXXX")"; then
+        ADMIN_SEED_DIR=""
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        print_error "Failed to allocate temporary ${APP_LABEL} admin seed directory (see ${LOGFILE})."
+        exit 1
+    fi
+    ADMIN_SEED_CONF="${ADMIN_SEED_DIR}/seed.conf"
+    if ! (
+        umask 077
+        AF_MF_DB_URL="$SEED_DB_URL" AF_MF_ADMIN_USER="$ADMIN_USER" AF_MF_ADMIN_PASS="$ADMIN_PASS" \
+            safe_config_python "$ADMIN_SEED_CONF" <<'PYEOF'
+import os, sys
+
+seed_path = sys.argv[1]
+db_url = os.environ.pop("AF_MF_DB_URL")
+admin_user = os.environ.pop("AF_MF_ADMIN_USER")
+admin_pass = os.environ.pop("AF_MF_ADMIN_PASS")
+lines = [
+    f"DATABASE_URL={db_url}",
+    "CREATE_ADMIN=1",
+    f"ADMIN_USERNAME={admin_user}",
+    f"ADMIN_PASSWORD={admin_pass}",
+]
+safe_write_text(seed_path, "\n".join(lines) + "\n", 0o600)
+PYEOF
+    ); then
+        cleanup_admin_seed_artifacts
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        print_error "Failed to create temporary ${APP_LABEL} admin seed configuration."
+        exit 1
+    fi
+    if ! chown root:miniflux "$ADMIN_SEED_DIR" "$ADMIN_SEED_CONF" || ! chmod 0750 "$ADMIN_SEED_DIR" || ! chmod 0640 "$ADMIN_SEED_CONF"; then
+        cleanup_admin_seed_artifacts
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        print_error "Failed to secure temporary ${APP_LABEL} admin seed configuration (see ${LOGFILE})."
+        exit 1
+    fi
+
+    # Run a bounded CLI command that executes CREATE_ADMIN=1 and exits cleanly without starting the HTTP daemon.
+    if ! af_logged runuser -u miniflux -- env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$APP_DATA_DIR" LANG="C.UTF-8" \
+        "$APP_BINARY" -c "$ADMIN_SEED_CONF" -run-cleanup-tasks; then
+        cleanup_admin_seed_artifacts
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        print_error "Failed to seed ${APP_LABEL} administrator account (see ${LOGFILE})."
+        exit 1
+    fi
+
+    cleanup_admin_seed_artifacts
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    unset ADMIN_USER ADMIN_PASS MINIFLUX_DB_URL MINIFLUX_DB_PASSWORD
+fi
+
+unset DB_PASSWORD DB_DSN SEED_DB_URL NEED_ADMIN_SEED MINIFLUX_DB_CONFIG
+
+report_progress 88 "Configuring and starting ${SERVICE_NAME}.service on ${LISTEN_ADDR_VAL}..."
+if ! write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=${APP_LABEL} RSS Reader (AetherFlow Managed)
+Documentation=https://miniflux.app/docs/
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=miniflux
+Group=miniflux
+WorkingDirectory=${APP_DATA_DIR}
+Environment=HOME=${APP_DATA_DIR}
+ExecStart=${APP_BINARY} -c ${CONFIG_FILE}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallFilter=~@resources
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+then
+    print_error "Failed to write systemd unit ${UNIT_PATH} (see ${LOGFILE})."
+    exit 1
+fi
+
+af_logged systemctl daemon-reload || { print_error "Failed to reload systemd configuration for ${SERVICE_NAME} (see ${LOGFILE})."; exit 1; }
+af_logged systemctl enable "$SERVICE_NAME" || { print_error "Failed to enable ${SERVICE_NAME}.service (see ${LOGFILE})."; exit 1; }
+af_logged systemctl restart "$SERVICE_NAME" || { print_error "Failed to start ${SERVICE_NAME}.service (see ${LOGFILE})."; exit 1; }
+
+report_progress 95 "Waiting for ${APP_LABEL} readiness at /readiness..."
+case "$BIND_ADDR" in
+    "0.0.0.0"|"127.0.0.1"|"localhost")
+        READINESS_TARGET="/readiness"
+        ;;
+    "::"|"[::]"|"::1"|"[::1]")
+        READINESS_TARGET="http://[::1]:${APP_PORT}/readiness"
+        ;;
+    *)
+        if [[ "$BIND_ADDR" == *:* && "$BIND_ADDR" != \[*\] ]]; then
+            READINESS_TARGET="http://[${BIND_ADDR}]:${APP_PORT}/readiness"
+        else
+            READINESS_TARGET="http://${BIND_ADDR}:${APP_PORT}/readiness"
+        fi
+        ;;
+esac
+if [[ -n "${AF_READINESS_ATTEMPTS:-}" ]]; then
+    if ! wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET" "$AF_READINESS_ATTEMPTS"; then
+        print_error "${APP_LABEL} did not become ready at ${READINESS_TARGET} within ${AF_READINESS_ATTEMPTS} attempts."
+        exit 1
+    fi
+    if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
+        rm -rf -- "$AF_ARCHIVE_BACKUP/release"
+        log_info "Previous application and state retained privately in $AF_ARCHIVE_BACKUP"
+        prune_app_archive_backups "${AF_ARCHIVE_DESTINATION:-}" "${AF_ARCHIVE_UNIT:-$SERVICE_NAME}" "$AF_ARCHIVE_BACKUP" 2
+    fi
+else
+    if ! finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET"; then
+        print_error "${APP_LABEL} did not become ready at ${READINESS_TARGET}."
+        exit 1
+    fi
+fi
+
+commit_app_versions || { print_error "Failed to commit ${APP_LABEL} version receipt ${APP_VERSION_FILE} (see ${LOGFILE})."; exit 1; }
+chmod 0644 "$APP_VERSION_FILE" || { print_error "Failed to set permissions on ${APP_VERSION_FILE} (see ${LOGFILE})."; exit 1; }
+# fd 9 holds the package flock; detached helpers spawned by write_lock (af-certbot-sync) must not inherit it.
+write_lock "$PACKAGE_NAME" 9>&-
+# Rollback (until write_lock commits) restores the database with the configured sslmode.
+unset PGSSLMODE
+report_progress 100 "${APP_LABEL} ${MINIFLUX_VERSION} installed on ${LISTEN_ADDR_VAL}."
+log_info "${PACKAGE_NAME} installation complete."

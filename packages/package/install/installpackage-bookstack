@@ -1,0 +1,4104 @@
+#!/bin/bash
+# AetherFlow Package Installer: BookStack
+# Port: 8515 (shared Apache VirtualHost on 127.0.0.1:<port>)
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="bookstack"
+BS_BUILD_USER="bookstack-build"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8515}}"
+if [[ ! "$APP_PORT" =~ ^[0-9]+$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "BookStack port must be an integer between 1024 and 65535 (got: ${APP_PORT})"
+    exit 1
+fi
+export AF_APP_PORT="$APP_PORT"
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+bookstack_kill_build_user_processes() {
+    [[ "${BS_BUILD_USER:-}" == "bookstack-build" ]] || return 1
+    getent passwd "$BS_BUILD_USER" >/dev/null 2>&1 || return 0
+    if command_exists pkill; then
+        pkill -TERM -u "$BS_BUILD_USER" >/dev/null 2>&1 || true
+    fi
+    if command_exists pgrep; then
+        local attempt=0
+        while pgrep -u "$BS_BUILD_USER" >/dev/null 2>&1 && (( attempt < 5 )); do
+            sleep 0.2
+            attempt=$(( attempt + 1 ))
+        done
+        if pgrep -u "$BS_BUILD_USER" >/dev/null 2>&1 && command_exists pkill; then
+            pkill -KILL -u "$BS_BUILD_USER" >/dev/null 2>&1 || true
+            attempt=0
+            while pgrep -u "$BS_BUILD_USER" >/dev/null 2>&1 && (( attempt < 5 )); do
+                sleep 0.2
+                attempt=$(( attempt + 1 ))
+            done
+        fi
+        if pgrep -u "$BS_BUILD_USER" >/dev/null 2>&1; then
+            print_error "Processes owned by ${BS_BUILD_USER} survived SIGKILL; refusing to read build workspace"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+bookstack_manage_deny_files() {
+    # R4-2 / R5-3: Deny cron/at access for bookstack-build via O_NOFOLLOW fds without creating missing deny files
+    # (creating /etc/at.deny when absent widens `at` from root-only to all users).
+    # - If /etc/{cron,at}.allow exists: remove bookstack-build if listed and do not touch *.deny.
+    # - Else if /etc/{cron,at}.deny exists: append bookstack-build idempotently.
+    # - If neither exists: leave absent (root-only for `at`).
+    local action="${1:-}"
+    [[ "$action" == "add" || "$action" == "remove" ]] || return 1
+    python3 -I - "$action" "$BS_BUILD_USER" <<'PYEOF'
+import contextlib, errno, os, pathlib, secrets, stat, sys
+
+action, user = sys.argv[1], sys.argv[2]
+PAIRS = (
+    ("/etc/cron.allow", "/etc/cron.deny"),
+    ("/etc/at.allow", "/etc/at.deny"),
+)
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+is_root = os.geteuid() == 0
+
+def open_parent_dir(raw_path, *, missing_ok=False):
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts or not p.name:
+        raise SystemExit(f"ERROR: Invalid scheduler access file path: {raw_path}")
+    dir_fd = os.open("/", DIR_FLAGS)
+    try:
+        for part in p.parts[1:-1]:
+            try:
+                nxt = os.open(part, DIR_FLAGS, dir_fd=dir_fd)
+            except FileNotFoundError:
+                if missing_ok:
+                    os.close(dir_fd)
+                    return None, p.name
+                raise SystemExit(f"ERROR: Missing parent directory for {raw_path}")
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SystemExit(f"ERROR: Refusing symlink or non-directory parent for {raw_path}")
+                raise
+            os.close(dir_fd)
+            dir_fd = nxt
+        return dir_fd, p.name
+    except BaseException:
+        os.close(dir_fd)
+        raise
+
+def read_existing_regular(dir_fd, name, raw_path):
+    try:
+        fd = os.open(name, FILE_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(f"ERROR: Refusing symlink at {raw_path}")
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"ERROR: Refusing non-regular or hardlinked file at {raw_path}")
+        raw = os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="surrogateescape").read()
+        return raw.splitlines(), stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid
+    finally:
+        os.close(fd)
+
+def atomic_rewrite(dir_fd, name, lines, mode, uid, gid):
+    payload = ("\n".join(lines) + "\n") if lines else ""
+    tmp_name = f".af-bs-deny.{secrets.token_hex(10)}"
+    try:
+        dfd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            data = payload.encode("utf-8", errors="surrogateescape")
+            view = memoryview(data)
+            while view:
+                w = os.write(dfd, view)
+                if w <= 0:
+                    raise OSError("short write")
+                view = view[w:]
+            if is_root:
+                os.fchown(dfd, uid, gid)
+            os.fchmod(dfd, mode)
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+
+for allow_path, deny_path in PAIRS:
+    dir_fd, allow_name = open_parent_dir(allow_path, missing_ok=(action == "remove"))
+    if dir_fd is None:
+        continue
+    try:
+        deny_name = pathlib.PurePosixPath(deny_path).name
+        if action == "add":
+            allow_info = read_existing_regular(dir_fd, allow_name, allow_path)
+            if allow_info is not None:
+                lines, mode, uid, gid = allow_info
+                if user in lines:
+                    new_lines = [line for line in lines if line != user]
+                    atomic_rewrite(dir_fd, allow_name, new_lines, mode, uid, gid)
+                continue
+            deny_info = read_existing_regular(dir_fd, deny_name, deny_path)
+            if deny_info is None:
+                # Never create /etc/cron.deny or /etc/at.deny when absent.
+                continue
+            lines, mode, uid, gid = deny_info
+            if user not in lines:
+                atomic_rewrite(dir_fd, deny_name, [*lines, user], mode, uid, gid)
+        else:
+            for name, raw_path in ((deny_name, deny_path), (allow_name, allow_path)):
+                info = read_existing_regular(dir_fd, name, raw_path)
+                if info is None:
+                    continue
+                lines, mode, uid, gid = info
+                if user in lines:
+                    new_lines = [line for line in lines if line != user]
+                    atomic_rewrite(dir_fd, name, new_lines, mode, uid, gid)
+    finally:
+        os.close(dir_fd)
+PYEOF
+}
+
+bookstack_harden_build_account() {
+    # R4-2: Ensure bookstack-build cannot persist across runs via background processes, cron/at, or a writable HOME.
+    if ! getent passwd "$BS_BUILD_USER" >/dev/null 2>&1; then
+        af_logged useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --user-group "$BS_BUILD_USER"
+    else
+        local passwd_entry=""
+        passwd_entry="$(getent passwd "$BS_BUILD_USER" 2>/dev/null || true)"
+        if [[ -n "$passwd_entry" ]]; then
+            local IFS=':'
+            local -a pw_fields=()
+            read -r -a pw_fields <<< "$passwd_entry"
+            if (( ${#pw_fields[@]} >= 7 )) && [[ "${pw_fields[5]}" != "/nonexistent" || "${pw_fields[6]}" != "/usr/sbin/nologin" ]]; then
+                if command_exists usermod; then
+                    af_logged usermod --home /nonexistent --shell /usr/sbin/nologin "$BS_BUILD_USER" || true
+                fi
+            fi
+        fi
+    fi
+    bookstack_manage_deny_files add
+    if command_exists crontab; then
+        crontab -r -u "$BS_BUILD_USER" >/dev/null 2>&1 || true
+    fi
+    bookstack_kill_build_user_processes
+}
+
+bookstack_write_secret_file() {
+    local target_path="$1" mode="${2:-0600}"
+    (
+        umask 077
+        safe_config_python "$target_path" "$mode" <<'PYEOF'
+import os, sys
+safe_write_text(sys.argv[1], os.environ["AF_SECRET_PAYLOAD"], int(sys.argv[2], 8))
+PYEOF
+    )
+}
+
+bookstack_ensure_private_root_dir() {
+    python3 -I - "$1" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+target = pathlib.PurePosixPath(sys.argv[1])
+if not target.is_absolute() or ".." in target.parts:
+    raise SystemExit(f"ERROR: Invalid private root directory path: {target}")
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+cur_fd = os.open("/", DIR_FLAGS)
+try:
+    parts = target.parts[1:]
+    for idx, part in enumerate(parts):
+        is_leaf = (idx == len(parts) - 1)
+        try:
+            os.mkdir(part, 0o700 if is_leaf else 0o755, dir_fd=cur_fd)
+        except FileExistsError:
+            pass
+        try:
+            nxt_fd = os.open(part, DIR_FLAGS, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SystemExit(f"ERROR: Refusing symlink or non-directory at {target}")
+            raise
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+        if is_leaf:
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise SystemExit(f"ERROR: Expected directory at {target}")
+            if os.geteuid() == 0:
+                os.fchown(cur_fd, 0, 0)
+            os.fchmod(cur_fd, 0o700)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+bookstack_verify_private_root_file() {
+    python3 -I - "$1" <<'PYEOF'
+import os, pathlib, stat, sys
+
+target = pathlib.PurePosixPath(sys.argv[1])
+if not target.is_absolute() or ".." in target.parts or not target.name:
+    raise SystemExit(1)
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+euid = os.geteuid()
+
+cur_fd = os.open("/", DIR_FLAGS)
+try:
+    for part in target.parts[1:-1]:
+        try:
+            nxt_fd = os.open(part, DIR_FLAGS, dir_fd=cur_fd)
+        except OSError:
+            raise SystemExit(1)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    dir_st = os.fstat(cur_fd)
+    if dir_st.st_uid != euid or (stat.S_IMODE(dir_st.st_mode) & 0o077) != 0:
+        raise SystemExit(1)
+    try:
+        ffd = os.open(target.name, FILE_FLAGS, dir_fd=cur_fd)
+    except OSError:
+        raise SystemExit(1)
+    try:
+        fst = os.fstat(ffd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+            raise SystemExit(1)
+        if fst.st_uid != euid or (stat.S_IMODE(fst.st_mode) & 0o077) != 0:
+            raise SystemExit(1)
+    finally:
+        os.close(ffd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+bookstack_copy_regular_file_atomic() {
+    python3 -I - "$1" "$2" "$3" "${4:-root}" <<'PYEOF'
+import contextlib, grp, os, pathlib, secrets, stat, sys
+
+src_path, dst_path, mode_str, group_name = sys.argv[1:5]
+mode = int(mode_str, 8)
+dst = pathlib.PurePosixPath(dst_path)
+if not dst.is_absolute() or ".." in dst.parts or not dst.name:
+    raise SystemExit(f"ERROR: Invalid destination path: {dst_path}")
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+is_root = os.geteuid() == 0
+gid = 0 if (not is_root or group_name == "root") else grp.getgrnam(group_name).gr_gid
+
+sfd = os.open(src_path, FILE_FLAGS)
+try:
+    sst = os.fstat(sfd)
+    if not stat.S_ISREG(sst.st_mode) or sst.st_nlink != 1:
+        raise SystemExit(f"ERROR: Source must be a single-link regular file: {src_path}")
+    dir_fd = os.open("/", DIR_FLAGS)
+    try:
+        for part in dst.parts[1:-1]:
+            nxt = os.open(part, DIR_FLAGS, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+        try:
+            existing = os.lstat(dst.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1):
+            raise SystemExit(f"ERROR: Refusing non-regular or hardlinked target file: {dst_path}")
+        tmp_name = ".af-bs-copy." + secrets.token_hex(12)
+        try:
+            dfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+            try:
+                if is_root:
+                    os.fchown(dfd, 0, gid)
+                os.fchmod(dfd, mode)
+                while True:
+                    chunk = os.read(sfd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    view = memoryview(chunk)
+                    while view:
+                        written = os.write(dfd, view)
+                        if written <= 0:
+                            raise OSError("short write")
+                        view = view[written:]
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+            os.replace(tmp_name, dst.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+finally:
+    os.close(sfd)
+PYEOF
+}
+
+bookstack_read_env_database_config() {
+    validate_config_paths "$1" || return 1
+    safe_config_python "$1" <<'PYEOF'
+import ipaddress, re, sys
+
+filename = sys.argv[1]
+raw = safe_read_text(filename)
+
+db_keys = {"DB_CONNECTION", "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD", "DATABASE_URL", "DB_SOCKET"}
+parsed = {}
+
+for lineno, line in enumerate(raw.splitlines(), 1):
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    if stripped.startswith("export "):
+        stripped = stripped[7:].lstrip()
+    if "=" not in stripped:
+        continue
+    key, value = stripped.split("=", 1)
+    key = key.strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        continue
+    value = value.strip()
+    if value and value[0] in ("'", '"'):
+        quote = value[0]
+        if len(value) < 2:
+            raise ValueError(f"Unterminated quoted value for {key} on line {lineno}")
+        if quote == "'":
+            end = value.find("'", 1)
+            if end == -1:
+                raise ValueError(f"Unterminated single-quoted value for {key} on line {lineno}")
+            trailing = value[end + 1:].strip()
+            if trailing and not trailing.startswith("#"):
+                raise ValueError(f"Invalid trailing content after {key} on line {lineno}")
+            decoded = value[1:end]
+        else:
+            out = []
+            idx = 1
+            closed = False
+            while idx < len(value):
+                ch = value[idx]
+                if ch == "\\":
+                    if idx + 1 >= len(value):
+                        raise ValueError(f"Dangling escape in {key} on line {lineno}")
+                    nxt = value[idx + 1]
+                    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
+                    out.append(escapes.get(nxt, "\\" + nxt))
+                    idx += 2
+                    continue
+                if ch == '"':
+                    trailing = value[idx + 1:].strip()
+                    if trailing and not trailing.startswith("#"):
+                        raise ValueError(f"Invalid trailing content after {key} on line {lineno}")
+                    closed = True
+                    break
+                if ch == "$" and idx + 1 < len(value) and value[idx + 1] == "{":
+                    raise ValueError(f"Dynamic environment interpolation is unsupported for {key}")
+                out.append(ch)
+                idx += 1
+            if not closed:
+                raise ValueError(f"Unterminated double-quoted value for {key} on line {lineno}")
+            decoded = "".join(out)
+    else:
+        if " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        if "${" in value:
+            raise ValueError(f"Dynamic environment interpolation is unsupported for {key}")
+        decoded = value
+
+    if key in db_keys and key in parsed and parsed[key] != decoded:
+        raise ValueError(f"Ambiguous duplicate database key in .env: {key}")
+    parsed[key] = decoded
+
+if parsed.get("DATABASE_URL") or parsed.get("DB_SOCKET"):
+    raise ValueError("Unsupported BookStack database configuration (DATABASE_URL or DB_SOCKET)")
+
+# Upstream BookStack app/Config/database.php only defines the 'mysql' production connection.
+backend = (parsed.get("DB_CONNECTION") or "mysql").strip().lower()
+if backend != "mysql":
+    raise ValueError(f"Unsupported retained BookStack database backend: {backend} (BookStack requires DB_CONNECTION=mysql)")
+
+database = parsed.get("DB_DATABASE", "")
+raw_host = parsed.get("DB_HOST", "localhost") or "localhost"
+raw_port = parsed.get("DB_PORT", "")
+username = parsed.get("DB_USERNAME", "")
+password = parsed.get("DB_PASSWORD", "")
+
+if not re.fullmatch(r"[A-Za-z0-9_]+", database):
+    raise ValueError("Unsafe or missing retained BookStack DB_DATABASE")
+if not username:
+    raise ValueError("Missing retained BookStack DB_USERNAME")
+if raw_port:
+    if not raw_port.isdecimal() or not (1 <= int(raw_port) <= 65535):
+        raise ValueError(f"Invalid retained BookStack DB_PORT: {raw_port}")
+
+# Normalize host and port consistently with BookStack app/Config/database.php and configured_database_connection().
+# Upstream splits unbracketed DB_HOST on ':', so unbracketed IPv6 literals are invalid in BookStack and rejected.
+if raw_host.startswith("["):
+    m = re.fullmatch(r"\[([0-9a-fA-F:]+)\](?::([0-9]+))?", raw_host)
+    if not m:
+        raise ValueError(f"Invalid bracketed IPv6 DB_HOST: {raw_host}")
+    ipv6_inner, inline_port = m.group(1), m.group(2) or ""
+    try:
+        ipaddress.IPv6Address(ipv6_inner)
+    except ValueError as exc:
+        raise ValueError(f"Invalid IPv6 DB_HOST: {raw_host}") from exc
+    if inline_port:
+        if not (1 <= int(inline_port) <= 65535):
+            raise ValueError(f"Invalid port in DB_HOST: {raw_host}")
+        eff_port = inline_port
+    else:
+        eff_port = raw_port
+    norm_host = f"[{ipv6_inner}]"
+    endpoint = f"[{ipv6_inner}]:{eff_port}" if eff_port else f"[{ipv6_inner}]"
+elif raw_host.count(":") > 1:
+    raise ValueError(f"Unbracketed IPv6 DB_HOST is unsupported by BookStack (use [{raw_host}]): {raw_host}")
+elif ":" in raw_host:
+    m = re.fullmatch(r"([A-Za-z0-9_.-]+):([0-9]+)", raw_host)
+    if not m:
+        raise ValueError(f"Invalid DB_HOST: {raw_host}")
+    norm_host, inline_port = m.group(1), m.group(2)
+    if not (1 <= int(inline_port) <= 65535):
+        raise ValueError(f"Invalid port in DB_HOST: {raw_host}")
+    eff_port = inline_port
+    endpoint = norm_host if (norm_host == "localhost" and eff_port == "3306") else f"{norm_host}:{eff_port}"
+else:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", raw_host):
+        raise ValueError(f"Invalid DB_HOST: {raw_host}")
+    norm_host = raw_host
+    eff_port = raw_port
+    if eff_port and not (norm_host == "localhost" and eff_port == "3306"):
+        endpoint = f"{norm_host}:{eff_port}"
+    else:
+        endpoint = norm_host
+
+values = [backend, database, norm_host, eff_port, username, password, endpoint]
+if any(any(ch in text for ch in "\r\n\0") for text in values):
+    raise ValueError("Invalid multiline BookStack database setting")
+
+print("\n".join(values + ["__AF_ENV_END__"]))
+PYEOF
+}
+
+bookstack_database_ownership() (
+    safe_config_python "$@" <<'PYEOF'
+import hashlib, json, os, re, stat, sys
+
+operation, filename, backend, database, host, port, username, data_directory = sys.argv[1:]
+password = os.environ.get("AF_BOOKSTACK_DB_PASS", "")
+if operation not in ("create", "verify"):
+    raise ValueError("Unsupported BookStack database ownership operation")
+norm_port = port or "3306"
+if backend != "mysql" or host != "localhost" or norm_port != "3306":
+    raise ValueError("Automatic purge requires an installer-provisioned local MariaDB/MySQL database on localhost:3306")
+if not re.fullmatch(r"[A-Za-z0-9_]+", database) or not re.fullmatch(r"[A-Za-z0-9_]+", username):
+    raise ValueError("Unsafe BookStack database identity")
+
+expected = {
+    "format": 1,
+    "application": "bookstack",
+    "backend": backend,
+    "database": database,
+    "host": host,
+    "port": norm_port,
+    "username": username,
+    "password_sha256": hashlib.sha256(password.encode("utf-8")).hexdigest(),
+    "data_directory": data_directory,
+}
+
+with ManagedConfig(filename, create_parents=False) as config:
+    directory = os.fstat(config.directory)
+    if directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) & 0o022:
+        raise ValueError("BookStack database ownership directory is not trusted")
+    if operation == "create":
+        if config.metadata is not None:
+            raise ValueError("Refusing to replace existing BookStack database ownership")
+        config.write_text(json.dumps(expected, sort_keys=True) + "\n", 0o600)
+    else:
+        if config.metadata is None:
+            raise ValueError("BookStack database ownership is unproven; configuration retained for operator cleanup")
+        if config.metadata.st_uid != os.geteuid() or stat.S_IMODE(config.metadata.st_mode) & 0o077:
+            raise ValueError("BookStack database ownership file is not trusted")
+        if json.loads(config.read_text()) != expected:
+            raise ValueError("Configured BookStack database does not match installer ownership; purge refused")
+PYEOF
+)
+
+bookstack_validate_live_tree_no_symlinks() {
+    python3 -I - "$1" "$2" <<'PYEOF'
+import os, stat, sys
+
+app_root, lib_root = sys.argv[1], sys.argv[2]
+is_root = os.geteuid() == 0
+
+def check_not_symlink(path, must_be_dir=False, must_be_reg=False):
+    if not os.path.lexists(path):
+        return
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise SystemExit(f"ERROR: Refusing symlink at BookStack path: {path}")
+    if must_be_dir and not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"ERROR: Expected directory at BookStack path: {path}")
+    if must_be_reg and not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"ERROR: Expected regular file at BookStack path: {path}")
+
+def check_expected_link_or_real(path, expected_target, expect_dir=True):
+    if not os.path.lexists(path):
+        return
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        target = os.readlink(path)
+        if target != expected_target:
+            raise SystemExit(
+                f"ERROR: Refusing unexpected symlink at BookStack path: {path} -> {target!r} (expected {expected_target!r})"
+            )
+        if is_root and st.st_uid != 0:
+            raise SystemExit(f"ERROR: Refusing non-root-owned symlink at BookStack path: {path}")
+        return
+    if expect_dir and not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"ERROR: Expected directory or managed symlink at BookStack path: {path}")
+    if (not expect_dir) and not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"ERROR: Expected regular file or managed symlink at BookStack path: {path}")
+
+check_not_symlink(lib_root, must_be_dir=True)
+check_not_symlink(os.path.join(lib_root, "backups"), must_be_dir=True)
+check_not_symlink(os.path.join(lib_root, "storage-uploads"), must_be_dir=True)
+check_not_symlink(os.path.join(lib_root, "public-uploads"), must_be_dir=True)
+check_not_symlink(os.path.join(lib_root, "themes"), must_be_dir=True)
+check_not_symlink(os.path.join(lib_root, ".env"), must_be_reg=True)
+
+if os.path.lexists(app_root):
+    check_not_symlink(app_root, must_be_dir=True)
+    for rel, is_dir in (
+        (".af-version", False),
+        ("version", False),
+        ("public", True),
+        ("storage", True),
+        ("storage/app", True),
+        ("storage/backups", True),
+        ("storage/clockwork", True),
+        ("storage/fonts", True),
+        ("storage/framework", True),
+        ("storage/logs", True),
+        ("bootstrap", True),
+        ("bootstrap/cache", True),
+    ):
+        check_not_symlink(os.path.join(app_root, rel), must_be_dir=is_dir)
+    check_expected_link_or_real(os.path.join(app_root, ".env"), os.path.join(lib_root, ".env"), expect_dir=False)
+    check_expected_link_or_real(os.path.join(app_root, "storage", "uploads"), os.path.join(lib_root, "storage-uploads"), expect_dir=True)
+    check_expected_link_or_real(os.path.join(app_root, "public", "uploads"), os.path.join(lib_root, "public-uploads"), expect_dir=True)
+    check_expected_link_or_real(os.path.join(app_root, "themes"), os.path.join(lib_root, "themes"), expect_dir=True)
+PYEOF
+}
+
+bookstack_prepare_and_harden_tree() {
+    python3 -I - "$1" "$2" <<'PYEOF'
+import errno, grp, os, pwd, stat, sys
+
+app_root, lib_root = sys.argv[1], sys.argv[2]
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+MAX_DEPTH = 64
+MAX_ENTRIES = 200000
+is_root = os.geteuid() == 0
+
+if is_root:
+    www_pw = pwd.getpwnam("www-data")
+    www_uid = www_pw.pw_uid
+    www_gid = grp.getgrnam("www-data").gr_gid
+else:
+    www_uid = -1
+    www_gid = -1
+
+def open_dir_nofollow(path, dir_fd=None):
+    try:
+        return os.open(path, DIR_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise SystemExit(f"ERROR: Refusing symlink or non-directory in BookStack tree: {path}")
+        raise
+
+def apply_owner(fd, uid, gid):
+    if is_root:
+        os.fchown(fd, uid, gid)
+
+def ensure_subdir_nofollow(root_fd, rel_parts, mode, uid, gid):
+    cur_fd = os.dup(root_fd)
+    try:
+        for idx, part in enumerate(rel_parts):
+            is_leaf = (idx == len(rel_parts) - 1)
+            try:
+                os.mkdir(part, mode if is_leaf else 0o755, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            nxt_fd = open_dir_nofollow(part, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        apply_owner(cur_fd, uid, gid)
+        os.fchmod(cur_fd, mode)
+    finally:
+        os.close(cur_fd)
+
+def harden_tree_iterative(root_fd, start_prefix, dir_mode, file_mode, uid, gid, *, preserve_exec=False, skip_rel_paths=(), is_writable_subtree=False, max_entries=MAX_ENTRIES):
+    skip_set = frozenset(skip_rel_paths)
+    seen_entries = 0
+    # R4-5: Stream directory entries via open os.scandir iterators (never hold whole dir lists in RAM).
+    # Bounds open FDs to <= MAX_DEPTH + 1; max_entries=None for user-data upload trees so large wikis never fail.
+    stack = []
+    try:
+        top_fd = os.dup(root_fd)
+        try:
+            apply_owner(top_fd, uid, gid)
+            os.fchmod(top_fd, dir_mode)
+            top_it = os.scandir(top_fd)
+        except BaseException:
+            os.close(top_fd)
+            raise
+        stack.append((top_fd, start_prefix, 0, top_it))
+
+        while stack:
+            cur_fd, rel_prefix, depth, it = stack[-1]
+            try:
+                entry = next(it)
+            except StopIteration:
+                stack.pop()
+                it.close()
+                os.close(cur_fd)
+                continue
+            name = entry.name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if rel in skip_set:
+                continue
+            seen_entries += 1
+            if max_entries is not None and seen_entries > max_entries:
+                raise SystemExit(
+                    f"ERROR: BookStack tree entry count exceeds safety limit ({max_entries}) while hardening: {rel}"
+                )
+            try:
+                lst = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(lst.st_mode):
+                if depth + 1 > MAX_DEPTH:
+                    raise SystemExit(
+                        f"ERROR: BookStack directory nesting exceeds safety limit ({MAX_DEPTH}) at: {rel}"
+                    )
+                child_fd = open_dir_nofollow(name, dir_fd=cur_fd)
+                try:
+                    apply_owner(child_fd, uid, gid)
+                    os.fchmod(child_fd, dir_mode)
+                    child_it = os.scandir(child_fd)
+                except BaseException:
+                    os.close(child_fd)
+                    raise
+                stack.append((child_fd, rel, depth + 1, child_it))
+            elif stat.S_ISREG(lst.st_mode):
+                try:
+                    fd = os.open(name, FILE_FLAGS, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOENT):
+                        sys.stderr.write(f"WARNING: Skipping symlink or vanished entry in BookStack tree: {rel}\n")
+                        continue
+                    raise
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        sys.stderr.write(f"WARNING: Skipping non-regular entry in BookStack tree: {rel}\n")
+                        continue
+                    if fst.st_nlink > 1:
+                        sys.stderr.write(
+                            f"WARNING: Skipping hardlinked file (st_nlink={fst.st_nlink}) in BookStack tree: {rel}\n"
+                        )
+                        continue
+                    apply_owner(fd, uid, gid)
+                    target_mode = file_mode
+                    if preserve_exec and (fst.st_mode & 0o111):
+                        target_mode = file_mode | 0o111
+                    os.fchmod(fd, target_mode)
+                finally:
+                    os.close(fd)
+            else:
+                if is_writable_subtree or not stat.S_ISLNK(lst.st_mode):
+                    sys.stderr.write(f"WARNING: Skipping non-regular/non-directory entry in BookStack tree: {rel}\n")
+    finally:
+        while stack:
+            fd_to_close, _, _, it_to_close = stack.pop()
+            it_to_close.close()
+            os.close(fd_to_close)
+
+# 1. Harden permanent data root /var/lib/bookstack (root:www-data 0755; backups/ root:root 0700;
+#    .env root:www-data 0640; storage-uploads, public-uploads, themes www-data:www-data).
+lib_fd = open_dir_nofollow(lib_root)
+try:
+    apply_owner(lib_fd, 0, www_gid)
+    os.fchmod(lib_fd, 0o755)
+    try:
+        backups_st = os.lstat("backups", dir_fd=lib_fd)
+    except FileNotFoundError:
+        backups_st = None
+    if backups_st is not None:
+        backups_fd = open_dir_nofollow("backups", dir_fd=lib_fd)
+        try:
+            apply_owner(backups_fd, 0, 0)
+            os.fchmod(backups_fd, 0o700)
+        finally:
+            os.close(backups_fd)
+
+    for rel_dir, mode in (
+        (("storage-uploads",), 0o750),
+        (("storage-uploads", "files"), 0o750),
+        (("storage-uploads", "images"), 0o750),
+        (("public-uploads",), 0o755),
+        (("themes",), 0o755),
+    ):
+        ensure_subdir_nofollow(lib_fd, rel_dir, mode, www_uid, www_gid)
+
+    for sub_name, d_mode, f_mode in (
+        ("storage-uploads", 0o750, 0o640),
+        ("public-uploads", 0o755, 0o644),
+        ("themes", 0o755, 0o644),
+    ):
+        sub_fd = open_dir_nofollow(sub_name, dir_fd=lib_fd)
+        try:
+            # R4-5: User upload/theme trees must NOT have a 200k entry cap (keep depth limit + O_NOFOLLOW + streaming).
+            harden_tree_iterative(
+                sub_fd,
+                f"{lib_root}/{sub_name}",
+                d_mode,
+                f_mode,
+                www_uid,
+                www_gid,
+                preserve_exec=False,
+                is_writable_subtree=True,
+                max_entries=None,
+            )
+        finally:
+            os.close(sub_fd)
+
+    # Enforce /var/lib/bookstack/.env as single-link regular file, mode 0640 (root:www-data).
+    env_fd = os.open(".env", FILE_FLAGS, dir_fd=lib_fd)
+    try:
+        st = os.fstat(env_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit("ERROR: BookStack .env must be a single-link regular file")
+        apply_owner(env_fd, 0, www_gid)
+        os.fchmod(env_fd, 0o640)
+    finally:
+        os.close(env_fd)
+finally:
+    os.close(lib_fd)
+
+# 2. Harden code tree /var/www/bookstack:
+#    - Root-owned (root:www-data 0755/0644) including storage/, public/, bootstrap/ so www-data
+#      cannot unlink or retarget the 4 root-owned symlinks (.env, storage/uploads, public/uploads, themes).
+#    - Ephemeral runtime subdirs (storage/{app,backups,clockwork,fonts,framework,logs}, bootstrap/cache)
+#      are owned by www-data:www-data 0750/0640.
+app_fd = open_dir_nofollow(app_root)
+try:
+    for rel_dir, mode, uid, gid in (
+        (("storage",), 0o755, 0, www_gid),
+        (("storage", "app"), 0o750, www_uid, www_gid),
+        (("storage", "backups"), 0o750, www_uid, www_gid),
+        (("storage", "clockwork"), 0o750, www_uid, www_gid),
+        (("storage", "fonts"), 0o750, www_uid, www_gid),
+        (("storage", "framework"), 0o750, www_uid, www_gid),
+        (("storage", "framework", "cache"), 0o750, www_uid, www_gid),
+        (("storage", "framework", "cache", "data"), 0o750, www_uid, www_gid),
+        (("storage", "framework", "sessions"), 0o750, www_uid, www_gid),
+        (("storage", "framework", "testing"), 0o750, www_uid, www_gid),
+        (("storage", "framework", "views"), 0o750, www_uid, www_gid),
+        (("storage", "logs"), 0o750, www_uid, www_gid),
+        (("bootstrap",), 0o755, 0, www_gid),
+        (("bootstrap", "cache"), 0o750, www_uid, www_gid),
+        (("public",), 0o755, 0, www_gid),
+    ):
+        ensure_subdir_nofollow(app_fd, rel_dir, mode, uid, gid)
+
+    # Verify the 4 managed root-owned symlinks point to exact /var/lib/bookstack targets.
+    expected_links = (
+        ((".env",), os.path.join(lib_root, ".env")),
+        (("storage", "uploads"), os.path.join(lib_root, "storage-uploads")),
+        (("public", "uploads"), os.path.join(lib_root, "public-uploads")),
+        (("themes",), os.path.join(lib_root, "themes")),
+    )
+    for rel_parts, expected_target in expected_links:
+        parent_fd = os.dup(app_fd)
+        try:
+            for part in rel_parts[:-1]:
+                nxt = open_dir_nofollow(part, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = nxt
+            leaf = rel_parts[-1]
+            lst = os.lstat(leaf, dir_fd=parent_fd)
+            if not stat.S_ISLNK(lst.st_mode):
+                raise SystemExit(f"ERROR: Expected managed symlink at {app_root}/{'/'.join(rel_parts)}")
+            actual_target = os.readlink(leaf, dir_fd=parent_fd)
+            if actual_target != expected_target:
+                raise SystemExit(
+                    f"ERROR: Managed symlink {app_root}/{'/'.join(rel_parts)} points to {actual_target!r} instead of {expected_target!r}"
+                )
+            if is_root and lst.st_uid != 0:
+                raise SystemExit(f"ERROR: Managed symlink {app_root}/{'/'.join(rel_parts)} is not root-owned")
+        finally:
+            os.close(parent_fd)
+
+    ephemeral_writable = (
+        ("storage", "app"),
+        ("storage", "backups"),
+        ("storage", "clockwork"),
+        ("storage", "fonts"),
+        ("storage", "framework"),
+        ("storage", "logs"),
+        ("bootstrap", "cache"),
+    )
+    skip_code_paths = (
+        ".env",
+        "themes",
+        "public/uploads",
+        "storage/uploads",
+        "bootstrap/cache",
+        "storage/app",
+        "storage/backups",
+        "storage/clockwork",
+        "storage/fonts",
+        "storage/framework",
+        "storage/logs",
+    )
+
+    harden_tree_iterative(
+        app_fd,
+        "",
+        0o755,
+        0o644,
+        0,
+        www_gid,
+        preserve_exec=True,
+        skip_rel_paths=skip_code_paths,
+        is_writable_subtree=False,
+    )
+
+    for rel_parts in ephemeral_writable:
+        cur_fd = os.dup(app_fd)
+        try:
+            for part in rel_parts:
+                nxt_fd = open_dir_nofollow(part, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt_fd
+            harden_tree_iterative(
+                cur_fd,
+                "/".join(rel_parts),
+                0o750,
+                0o640,
+                www_uid,
+                www_gid,
+                preserve_exec=False,
+                is_writable_subtree=True,
+                max_entries=None,
+            )
+        finally:
+            os.close(cur_fd)
+finally:
+    os.close(app_fd)
+PYEOF
+}
+
+bookstack_resolve_github_latest_release_tag() {
+    # R5-5: When AF_TARGET_VERSION is unset, root resolves the latest stable (non-draft, non-prerelease)
+    # release tag directly over HTTPS from GitHub's Releases API instead of trusting bookstack-build's ls-remote.
+    local api_url="https://api.github.com/repos/BookStackApp/BookStack/releases/latest"
+    local rel_json=""
+    if ! rel_json="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+        -H "Accept: application/vnd.github+json" \
+        "$api_url")" || [[ -z "$rel_json" ]]; then
+        print_error "Failed to resolve latest BookStack release via GitHub HTTPS API (note: unauthenticated requests are rate-limited to 60/hour; set AF_GITHUB_TOKEN if rate-limited)"
+        return 1
+    fi
+    AF_BS_API_JSON="$rel_json" python3 -I - <<'PYEOF'
+import json, os, re, sys
+try:
+    data = json.loads(os.environ.get("AF_BS_API_JSON", ""))
+except Exception as exc:
+    sys.stderr.write(f"ERROR: Malformed JSON from GitHub latest release API: {exc}\n")
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.stderr.write("ERROR: GitHub latest release API returned non-object JSON\n")
+    sys.exit(1)
+if data.get("draft") is True or data.get("prerelease") is True:
+    sys.stderr.write("ERROR: GitHub latest release API returned a draft or prerelease; refusing\n")
+    sys.exit(1)
+tag_name = str(data.get("tag_name", "")).strip()
+if (
+    not tag_name
+    or tag_name.startswith("-")
+    or ".." in tag_name
+    or not re.fullmatch(r"[A-Za-z0-9._+-]+", tag_name)
+):
+    sys.stderr.write(f"ERROR: GitHub latest release API returned invalid tag_name: {tag_name!r}\n")
+    sys.exit(1)
+norm = re.sub(r"^(?:[rR]elease-)", "", tag_name)
+norm = re.sub(r"^[vV]", "", norm)
+if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", norm):
+    sys.stderr.write(f"ERROR: GitHub latest release API tag {tag_name!r} is not a stable semantic release\n")
+    sys.exit(1)
+print(tag_name)
+PYEOF
+}
+
+bookstack_resolve_github_tag_commit() {
+    # R4-2: Root independently resolves the release tag to a commit SHA over HTTPS from GitHub's Git Data API
+    # (GET /repos/BookStackApp/BookStack/git/ref/tags/<tag>, dereferencing annotated tags via /git/tags/<sha>).
+    # The trust anchor never depends on bookstack-build.
+    local tag_name="${1:-}"
+    if [[ -z "$tag_name" || "$tag_name" == -* || "$tag_name" == *".."* || ! "$tag_name" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+        print_error "Invalid BookStack release tag name for GitHub API verification: ${tag_name:-<empty>}"
+        return 1
+    fi
+    local api_base="https://api.github.com/repos/BookStackApp/BookStack"
+    local ref_json=""
+    if ! ref_json="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+        -H "Accept: application/vnd.github+json" \
+        "${api_base}/git/ref/tags/${tag_name}")" || [[ -z "$ref_json" ]]; then
+        print_error "Failed to independently resolve BookStack tag '${tag_name}' via GitHub HTTPS API (note: unauthenticated requests are rate-limited to 60/hour; set AF_GITHUB_TOKEN if rate-limited)"
+        return 1
+    fi
+
+    local parsed="" obj_type="" obj_sha="" hop=0
+    if ! parsed="$(AF_BS_API_JSON="$ref_json" python3 -I - "$tag_name" <<'PYEOF'
+import json, os, re, sys
+tag_name = sys.argv[1]
+try:
+    data = json.loads(os.environ.get("AF_BS_API_JSON", ""))
+except Exception as exc:
+    sys.stderr.write(f"ERROR: Malformed JSON from GitHub tag ref API: {exc}\n")
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("ref") != f"refs/tags/{tag_name}":
+    sys.stderr.write(f"ERROR: GitHub tag ref API returned unexpected ref: {data.get('ref') if isinstance(data, dict) else type(data).__name__}\n")
+    sys.exit(1)
+obj = data.get("object")
+if not isinstance(obj, dict):
+    sys.stderr.write("ERROR: GitHub tag ref API response missing object\n")
+    sys.exit(1)
+otype = str(obj.get("type", "")).strip()
+osha = str(obj.get("sha", "")).strip().lower()
+if otype not in ("commit", "tag") or not re.fullmatch(r"[0-9a-f]{40}", osha):
+    sys.stderr.write(f"ERROR: GitHub tag ref API returned unsupported object: type={otype!r} sha={osha!r}\n")
+    sys.exit(1)
+print(otype)
+print(osha)
+PYEOF
+    )"; then
+        return 1
+    fi
+    {
+        IFS= read -r obj_type
+        IFS= read -r obj_sha
+    } <<< "$parsed"
+
+    while [[ "$obj_type" == "tag" ]]; do
+        hop=$(( hop + 1 ))
+        if (( hop > 5 )); then
+            print_error "BookStack GitHub annotated tag '${tag_name}' exceeded maximum dereference depth"
+            return 1
+        fi
+        local tag_json=""
+        if ! tag_json="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+            -H "Accept: application/vnd.github+json" \
+            "${api_base}/git/tags/${obj_sha}")" || [[ -z "$tag_json" ]]; then
+            print_error "Failed to dereference annotated BookStack tag '${tag_name}' (${obj_sha}) via GitHub HTTPS API (note: unauthenticated requests are rate-limited to 60/hour; set AF_GITHUB_TOKEN if rate-limited)"
+            return 1
+        fi
+        if ! parsed="$(AF_BS_API_JSON="$tag_json" python3 -I - "$obj_sha" <<'PYEOF'
+import json, os, re, sys
+expected_tag_sha = sys.argv[1].lower()
+try:
+    data = json.loads(os.environ.get("AF_BS_API_JSON", ""))
+except Exception as exc:
+    sys.stderr.write(f"ERROR: Malformed JSON from GitHub annotated tag API: {exc}\n")
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.stderr.write("ERROR: GitHub annotated tag API returned non-object JSON\n")
+    sys.exit(1)
+if "sha" in data and str(data["sha"]).strip().lower() != expected_tag_sha:
+    sys.stderr.write(f"ERROR: GitHub annotated tag SHA mismatch: expected {expected_tag_sha}, got {data['sha']!r}\n")
+    sys.exit(1)
+obj = data.get("object")
+if not isinstance(obj, dict):
+    sys.stderr.write("ERROR: GitHub annotated tag API response missing object\n")
+    sys.exit(1)
+otype = str(obj.get("type", "")).strip()
+osha = str(obj.get("sha", "")).strip().lower()
+if otype not in ("commit", "tag") or not re.fullmatch(r"[0-9a-f]{40}", osha):
+    sys.stderr.write(f"ERROR: GitHub annotated tag dereferenced to unsupported object: type={otype!r} sha={osha!r}\n")
+    sys.exit(1)
+print(otype)
+print(osha)
+PYEOF
+        )"; then
+            return 1
+        fi
+        {
+            IFS= read -r obj_type
+            IFS= read -r obj_sha
+        } <<< "$parsed"
+    done
+
+    if [[ "$obj_type" != "commit" || ! "$obj_sha" =~ ^[0-9a-f]{40}$ ]]; then
+        print_error "BookStack GitHub tag '${tag_name}' did not resolve to a commit SHA (type=${obj_type:-unknown})"
+        return 1
+    fi
+    printf '%s\n' "$obj_sha"
+}
+
+bookstack_export_verified_git_commit() {
+    # Root-only clean object-store extraction (R3-1, R3-5, R4-1, R4-6, R4-7):
+    # - NEVER runs git inside a build-account-owned repository.
+    # - Copies ONLY objects/ (pack/*.{pack,idx,rev} and loose [0-9a-f]{2}/[0-9a-f]{38,62}) into a private
+    #   root-owned bare repo — NEVER packed-refs, refs/, info/, grafts, shallow, alternates, config, or hooks.
+    # - Root writes its own HEAD, refs/heads/af-clean, config (useReplaceRefs=false), and shallow (<sha>).
+    # - Runs git with GIT_NO_REPLACE_OBJECTS=1, --no-replace-objects, -c core.useReplaceRefs=false,
+    #   GIT_GRAFT_FILE=/dev/null, GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, core.hooksPath=/dev/null,
+    #   and protocol.allow=never: cat-file -e <sha>^{commit}, fsck --full --no-dangling <sha>, git archive <sha>.
+    # - Keeps STAGED_DIR (app mode) 0700 root:root until post-autoloader finalization.
+    python3 -I - "$1" "$2" "$3" "$4" /var/www <<'PYEOF'
+import errno, grp, os, re, shutil, stat, subprocess, sys, tarfile, tempfile
+
+src_repo_dir, expected_commit, dst_dir, mode, bare_parent = sys.argv[1:6]
+expected_commit = expected_commit.strip().lower()
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+MAX_DEPTH = 64
+MAX_ENTRIES = 200000
+is_root = os.geteuid() == 0
+www_gid = grp.getgrnam("www-data").gr_gid if is_root else -1
+
+CRITICAL_NO_SYMLINK = frozenset({
+    "public",
+    "public/uploads",
+    "storage",
+    "storage/uploads",
+    "themes",
+    "bootstrap",
+    "bootstrap/cache",
+    "app",
+    "config",
+    "vendor",
+    ".env",
+    "version",
+    ".af-version",
+    "composer.lock",
+    "composer.json",
+    "artisan",
+})
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(1)
+
+if mode not in ("app", "vendor"):
+    fail(f"Unsupported git export mode: {mode}")
+if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", expected_commit):
+    fail(f"Expected commit SHA is invalid: {expected_commit!r}")
+
+def open_dir_nofollow(path, dir_fd=None, label="directory"):
+    try:
+        return os.open(path, DIR_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            fail(f"Refusing symlink or non-directory {label}: {path}")
+        if exc.errno == errno.ENOENT:
+            fail(f"Missing expected {label}: {path}")
+        fail(f"Failed to open {label} {path}: {exc.strerror}")
+
+def copy_single_link_file(src_dir_fd, src_name, dst_dir_fd, dst_name, dst_mode=0o600):
+    try:
+        sfd = os.open(src_name, FILE_FLAGS, dir_fd=src_dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            fail(f"Refusing symlink in git object store: {src_name}")
+        fail(f"Failed to open git object file {src_name}: {exc.strerror}")
+    try:
+        sst = os.fstat(sfd)
+        if not stat.S_ISREG(sst.st_mode) or sst.st_nlink != 1:
+            fail(f"Refusing non-regular or hardlinked file in git object store: {src_name}")
+        dfd = os.open(dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), dst_mode, dir_fd=dst_dir_fd)
+        try:
+            while True:
+                chunk = os.read(sfd, 1024 * 1024)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(dfd, view)
+                    if written <= 0:
+                        raise OSError("short write")
+                    view = view[written:]
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(sfd)
+
+# Strictly reject symlinked or non-directory repo/.git (including gitfile '.git'!)
+repo_fd = open_dir_nofollow(src_repo_dir, label="source repository")
+try:
+    try:
+        git_lst = os.lstat(".git", dir_fd=repo_fd)
+    except FileNotFoundError:
+        fail(f"Missing .git directory in repository: {src_repo_dir}")
+    if stat.S_ISLNK(git_lst.st_mode) or not stat.S_ISDIR(git_lst.st_mode):
+        fail(f"Refusing non-directory or symlinked .git (gitfile rejected) in {src_repo_dir}")
+    git_fd = open_dir_nofollow(".git", dir_fd=repo_fd, label=".git directory")
+finally:
+    os.close(repo_fd)
+
+bare_dir = tempfile.mkdtemp(prefix=".af-bs-bare.", dir=bare_parent)
+try:
+    os.chmod(bare_dir, 0o700)
+    bare_fd = open_dir_nofollow(bare_dir, label="clean bare repo")
+    try:
+        os.mkdir("objects", 0o700, dir_fd=bare_fd)
+        os.mkdir("refs", 0o700, dir_fd=bare_fd)
+        refs_fd = open_dir_nofollow("refs", dir_fd=bare_fd)
+        try:
+            os.mkdir("heads", 0o700, dir_fd=refs_fd)
+            os.mkdir("tags", 0o700, dir_fd=refs_fd)
+            heads_fd = open_dir_nofollow("heads", dir_fd=refs_fd)
+            try:
+                # R4-1: Root creates the exact ref it needs itself from the trusted commit SHA.
+                # NEVER copy packed-refs, refs/, info/, grafts, shallow, alternates, config, or hooks from build user.
+                rfd = os.open("af-clean", os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=heads_fd)
+                try:
+                    os.write(rfd, (expected_commit + "\n").encode("utf-8"))
+                finally:
+                    os.close(rfd)
+            finally:
+                os.close(heads_fd)
+        finally:
+            os.close(refs_fd)
+
+        # Write minimal root-owned bare config, HEAD, and shallow boundary at expected_commit.
+        for fname, text in (
+            ("HEAD", "ref: refs/heads/af-clean\n"),
+            ("config", "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n\tuseReplaceRefs = false\n\thooksPath = /dev/null\n"),
+            ("shallow", expected_commit + "\n"),
+        ):
+            fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=bare_fd)
+            try:
+                os.write(fd, text.encode("utf-8"))
+            finally:
+                os.close(fd)
+
+        # Copy ONLY objects/pack/*.{pack,idx,rev} and loose objects/[0-9a-f]{2}/[0-9a-f]{38,62}.
+        # Explicitly NEVER copy packed-refs, refs/, info/, grafts, shallow, or objects/info (alternates/commit-graph).
+        src_obj_fd = open_dir_nofollow("objects", dir_fd=git_fd, label=".git/objects")
+        dst_obj_fd = open_dir_nofollow("objects", dir_fd=bare_fd, label="bare objects")
+        copied_objects = 0
+        try:
+            with os.scandir(src_obj_fd) as top_entries:
+                top_names = [e.name for e in top_entries]
+            for name in top_names:
+                if name == "pack":
+                    src_pack_fd = open_dir_nofollow("pack", dir_fd=src_obj_fd, label="objects/pack")
+                    os.mkdir("pack", 0o700, dir_fd=dst_obj_fd)
+                    dst_pack_fd = open_dir_nofollow("pack", dir_fd=dst_obj_fd, label="bare objects/pack")
+                    try:
+                        with os.scandir(src_pack_fd) as pack_entries:
+                            for pe in pack_entries:
+                                pname = pe.name
+                                if not (pname.endswith(".pack") or pname.endswith(".idx") or pname.endswith(".rev")):
+                                    continue
+                                copied_objects += 1
+                                if copied_objects > MAX_ENTRIES:
+                                    fail(f"Git object store entry count exceeds safety limit ({MAX_ENTRIES})")
+                                copy_single_link_file(src_pack_fd, pname, dst_pack_fd, pname, 0o600)
+                    finally:
+                        os.close(src_pack_fd)
+                        os.close(dst_pack_fd)
+                elif re.fullmatch(r"[0-9a-f]{2}", name):
+                    src_fan_fd = open_dir_nofollow(name, dir_fd=src_obj_fd, label=f"objects/{name}")
+                    os.mkdir(name, 0o700, dir_fd=dst_obj_fd)
+                    dst_fan_fd = open_dir_nofollow(name, dir_fd=dst_obj_fd, label=f"bare objects/{name}")
+                    try:
+                        with os.scandir(src_fan_fd) as fan_entries:
+                            for fe in fan_entries:
+                                fname = fe.name
+                                if not re.fullmatch(r"[0-9a-f]{38,62}", fname):
+                                    continue
+                                copied_objects += 1
+                                if copied_objects > MAX_ENTRIES:
+                                    fail(f"Git object store entry count exceeds safety limit ({MAX_ENTRIES})")
+                                copy_single_link_file(src_fan_fd, fname, dst_fan_fd, fname, 0o600)
+                    finally:
+                        os.close(src_fan_fd)
+                        os.close(dst_fan_fd)
+        finally:
+            os.close(src_obj_fd)
+            os.close(dst_obj_fd)
+    finally:
+        os.close(bare_fd)
+        os.close(git_fd)
+
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_GRAFT_FILE": "/dev/null",
+        "HOME": "/nonexistent",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "LC_ALL": "C",
+    }
+    git_base = [
+        "git",
+        "--no-replace-objects",
+        "-c", "core.useReplaceRefs=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "protocol.allow=never",
+        "-c", "advice.graftFileDeprecated=false",
+        f"--git-dir={bare_dir}",
+    ]
+
+    # 1. Verify expected commit object exists in the clean bare repo.
+    res_cat = subprocess.run(
+        [*git_base, "cat-file", "-e", f"{expected_commit}^{{commit}}"],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res_cat.returncode != 0:
+        fail(f"Expected commit {expected_commit} not found in clean bare object store for {src_repo_dir}")
+
+    # 2. Cryptographically verify object hashes and tree reachability from expected_commit (bounded by root's shallow file).
+    res_fsck = subprocess.run(
+        [*git_base, "fsck", "--full", "--no-dangling", expected_commit],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res_fsck.returncode != 0:
+        detail = (res_fsck.stderr or res_fsck.stdout).strip().splitlines()[:3]
+        fail(f"Git object integrity check (fsck) failed for {src_repo_dir}@{expected_commit}: {'; '.join(detail)}")
+
+    # 3. Export EXACTLY expected_commit via git archive into dst_dir using O_NOFOLLOW fds.
+    # R4-7: In app mode keep STAGED_DIR 0700 root:root throughout vendor export and composer dump-autoload
+    # (widened to 0755 root:www-data only right before replace_app_tree).
+    os.makedirs(dst_dir, mode=0o700 if mode == "app" else 0o755, exist_ok=True)
+    dst_root_fd = open_dir_nofollow(dst_dir, label="staging destination")
+    created_symlinks = []
+    try:
+        if mode == "app":
+            if is_root:
+                os.fchown(dst_root_fd, 0, 0)
+            os.fchmod(dst_root_fd, 0o700)
+        else:
+            if is_root:
+                os.fchown(dst_root_fd, 0, www_gid)
+            os.fchmod(dst_root_fd, 0o755)
+
+        def ensure_parent_dir_fd(parts):
+            cur = os.dup(dst_root_fd)
+            try:
+                for p in parts:
+                    try:
+                        os.mkdir(p, 0o755, dir_fd=cur)
+                    except FileExistsError:
+                        pass
+                    nxt = open_dir_nofollow(p, dir_fd=cur, label="staging subdir")
+                    os.close(cur)
+                    cur = nxt
+                    if is_root:
+                        os.fchown(cur, 0, www_gid)
+                    os.fchmod(cur, 0o755)
+                return cur
+            except BaseException:
+                os.close(cur)
+                raise
+
+        proc = subprocess.Popen(
+            [*git_base, "archive", "--format=tar", expected_commit],
+            env=clean_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        extracted_count = 0
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                for member in tf:
+                    raw_name = member.name
+                    if "\x00" in raw_name:
+                        fail("Refusing NUL byte in git archive path")
+                    clean_name = raw_name
+                    while clean_name.startswith("./"):
+                        clean_name = clean_name[2:]
+                    clean_name = clean_name.rstrip("/")
+                    if not clean_name or clean_name == ".":
+                        continue
+                    if clean_name.startswith("/"):
+                        fail(f"Refusing absolute path in git archive: {raw_name!r}")
+                    parts = clean_name.split("/")
+                    if any(p in ("", ".", "..") for p in parts):
+                        fail(f"Refusing unsafe path segment in git archive: {raw_name!r}")
+                    if len(parts) > MAX_DEPTH:
+                        fail(f"Git archive path depth exceeds safety limit ({MAX_DEPTH}): {clean_name}")
+                    extracted_count += 1
+                    if extracted_count > MAX_ENTRIES:
+                        fail(f"Git archive entry count exceeds safety limit ({MAX_ENTRIES})")
+
+                    # Never export .git or stale bootstrap cache PHP files.
+                    if ".git" in parts:
+                        continue
+                    if mode == "app" and len(parts) == 3 and parts[0] == "bootstrap" and parts[1] == "cache" and parts[2].endswith(".php"):
+                        continue
+
+                    if member.islnk():
+                        fail(f"Refusing hardlink in git archive: {clean_name}")
+                    if member.isdev() or member.isfifo():
+                        fail(f"Refusing special file (device/fifo) in git archive: {clean_name}")
+
+                    if member.isdir():
+                        d_fd = ensure_parent_dir_fd(parts)
+                        os.close(d_fd)
+                    elif member.isreg():
+                        parent_fd = ensure_parent_dir_fd(parts[:-1])
+                        try:
+                            leaf = parts[-1]
+                            dst_mode = 0o755 if (member.mode & 0o111) else 0o644
+                            dfd = os.open(
+                                leaf,
+                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                                0o600,
+                                dir_fd=parent_fd,
+                            )
+                            try:
+                                src_stream = tf.extractfile(member)
+                                if src_stream is not None:
+                                    while True:
+                                        chunk = src_stream.read(1024 * 1024)
+                                        if not chunk:
+                                            break
+                                        view = memoryview(chunk)
+                                        while view:
+                                            written = os.write(dfd, view)
+                                            if written <= 0:
+                                                raise OSError("short write")
+                                            view = view[written:]
+                                if is_root:
+                                    os.fchown(dfd, 0, www_gid)
+                                os.fchmod(dfd, dst_mode)
+                            finally:
+                                os.close(dfd)
+                        finally:
+                            os.close(parent_fd)
+                    elif member.issym():
+                        if mode == "app" and clean_name in CRITICAL_NO_SYMLINK:
+                            fail(f"Refusing symlink at critical BookStack path: {clean_name}")
+                        target = member.linkname
+                        if not target or "\x00" in target or os.path.isabs(target):
+                            fail(f"Refusing absolute or empty symlink in git archive: {clean_name} -> {target!r}")
+                        rel_parent = "/".join(parts[:-1])
+                        norm_rel = os.path.normpath(os.path.join(rel_parent, target)) if rel_parent else os.path.normpath(target)
+                        if norm_rel == ".." or norm_rel.startswith("../") or os.path.isabs(norm_rel):
+                            fail(f"Refusing escaping symlink in git archive: {clean_name} -> {target!r}")
+                        parent_fd = ensure_parent_dir_fd(parts[:-1])
+                        try:
+                            os.symlink(target, parts[-1], dir_fd=parent_fd)
+                        finally:
+                            os.close(parent_fd)
+                        created_symlinks.append((clean_name, target))
+                    else:
+                        fail(f"Refusing unsupported tar member type in git archive: {clean_name}")
+        finally:
+            stderr_bytes = proc.stderr.read() if proc.stderr else b""
+            proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        if proc.returncode != 0:
+            fail(f"git archive failed for {src_repo_dir}@{expected_commit}: {stderr_bytes.decode('utf-8', 'replace').strip()}")
+
+        # Post-verify any exported relative symlinks stay inside dst_dir and do not point to directories.
+        real_dst = os.path.realpath(dst_dir)
+        for rel_link, target in created_symlinks:
+            link_full = os.path.join(dst_dir, rel_link)
+            real_target = os.path.realpath(link_full)
+            try:
+                common = os.path.commonpath([real_dst, real_target])
+            except ValueError:
+                fail(f"Refusing escaping symlink in exported tree: {rel_link} -> {target!r}")
+            if common != real_dst:
+                fail(f"Refusing escaping symlink in exported tree: {rel_link} -> {target!r}")
+            if os.path.isdir(real_target):
+                fail(f"Refusing directory symlink in exported tree: {rel_link} -> {target!r}")
+    finally:
+        os.close(dst_root_fd)
+finally:
+    shutil.rmtree(bare_dir, ignore_errors=True)
+PYEOF
+}
+
+bookstack_migrate_legacy_data_to_var_lib() {
+    # One-time safe migration from legacy /var/www/bookstack/{storage/uploads,public/uploads,themes,.env}
+    # and any orphaned /var/www/.bookstack-payload-{hold,rb}.* directories into permanent /var/lib/bookstack/
+    # (R3-2, R3-3, R4-3, R4-4, R4-5):
+    #   1. Pre-scan (streaming O_NOFOLLOW, depth-capped, NO 200k entry cap): reject symlinks, special files,
+    #      mount points, and non-www-data hardlinks BEFORE copying or switching anything.
+    #   2. Copy (hardlinked www-data regular files copied as independent regular files; never overwrite
+    #      non-identical existing destination files; zero silent skips; streaming O_NOFOLLOW).
+    #   3. Verify (streaming second pass checking every dir + file byte size + SHA-256 on disk; no RAM list).
+    #   4. Switch (move legacy live paths into private OLD_MIGRATED_DIR and install root-owned symlinks).
+    #   5. On every run, detect/report leftover .bookstack-migrated-old.* dirs (marking ONLY verifiably fully
+    #      migrated ones for post-commit cleanup; never deleting unverified data) and sweep stray .af-bs-mig.*/.af-bs-env.* temps.
+    python3 -I - "$1" "$2" "$3" <<'PYEOF'
+import contextlib, errno, glob, grp, hashlib, json, os, pwd, re, secrets, stat, sys, tempfile
+
+app_root, lib_root, www_root = sys.argv[1:4]
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+MAX_DEPTH = 64
+TEMP_MIG_RE = re.compile(r"^\.af-bs-mig\.[0-9a-f]{20}$")
+TEMP_ENV_RE = re.compile(r"^\.af-bs-env\.[0-9a-f]{20}$")
+is_root = os.geteuid() == 0
+
+if is_root:
+    www_uid = pwd.getpwnam("www-data").pw_uid
+    www_gid = grp.getgrnam("www-data").gr_gid
+else:
+    www_uid = www_gid = -1
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(1)
+
+def unescape_mountinfo(path):
+    out = []
+    i = 0
+    while i < len(path):
+        if path[i] == "\\" and i + 3 < len(path) and all(c in "01234567" for c in path[i + 1:i + 4]):
+            out.append(chr(int(path[i + 1:i + 4], 8)))
+            i += 4
+        else:
+            out.append(path[i])
+            i += 1
+    return "".join(out)
+
+def load_mountinfo_points():
+    # R5-2: Parse /proc/self/mountinfo to detect same-filesystem bind mounts (which keep st_dev unchanged).
+    points = []
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="surrogateescape") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                points.append(unescape_mountinfo(parts[4]).rstrip("/") or "/")
+    except OSError:
+        pass
+    return points
+
+def find_mount_at_or_under(target_path, mount_points):
+    canon = os.path.realpath(target_path).rstrip("/") or "/"
+    for mp in mount_points:
+        if mp == canon or mp.startswith(canon + "/"):
+            return mp
+    return None
+
+mount_points = load_mountinfo_points()
+
+def open_dir_nofollow(path, dir_fd=None):
+    try:
+        return os.open(path, DIR_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            fail(f"Refusing symlink or non-directory during BookStack migration: {path}")
+        raise
+
+def ensure_dir_chain(root_fd, rel_parts, mode, uid, gid):
+    cur_fd = os.dup(root_fd)
+    try:
+        for part in rel_parts:
+            try:
+                os.mkdir(part, mode, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            nxt_fd = open_dir_nofollow(part, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            if is_root:
+                os.fchown(cur_fd, uid, gid)
+            os.fchmod(cur_fd, mode)
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+def hash_regular_file_fd(fd):
+    h = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = os.read(fd, 1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        h.update(chunk)
+    return total, h.hexdigest()
+
+def hash_existing_file(dir_fd, name):
+    ffd = os.open(name, FILE_FLAGS, dir_fd=dir_fd)
+    try:
+        fst = os.fstat(ffd)
+        if not stat.S_ISREG(fst.st_mode):
+            fail(f"Destination path is not a regular file: {name}")
+        return hash_regular_file_fd(ffd)
+    finally:
+        os.close(ffd)
+
+def sweep_stray_migration_temps(lib_fd):
+    # R4-4: Report and sweep stray .af-bs-env.* and .af-bs-mig.* single-link regular temp files left by interrupted runs.
+    with os.scandir(lib_fd) as top_it:
+        for entry in top_it:
+            if not TEMP_ENV_RE.fullmatch(entry.name):
+                continue
+            try:
+                lst = os.lstat(entry.name, dir_fd=lib_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(lst.st_mode) and lst.st_nlink == 1:
+                sys.stderr.write(f"WARNING: Removing leftover BookStack migration temporary file: {lib_root}/{entry.name}\n")
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(entry.name, dir_fd=lib_fd)
+
+    for lib_sub in ("storage-uploads", "public-uploads", "themes"):
+        try:
+            sub_fd = open_dir_nofollow(lib_sub, dir_fd=lib_fd)
+        except FileNotFoundError:
+            continue
+        stack = []
+        try:
+            stack.append((sub_fd, f"{lib_root}/{lib_sub}", 0, os.scandir(sub_fd)))
+            while stack:
+                cur_fd, rel_prefix, depth, it = stack[-1]
+                try:
+                    entry = next(it)
+                except StopIteration:
+                    stack.pop()
+                    it.close()
+                    os.close(cur_fd)
+                    continue
+                name = entry.name
+                try:
+                    lst = os.lstat(name, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(lst.st_mode):
+                    if depth + 1 > MAX_DEPTH:
+                        continue
+                    try:
+                        cfd = os.open(name, DIR_FLAGS, dir_fd=cur_fd)
+                    except OSError:
+                        continue
+                    try:
+                        cit = os.scandir(cfd)
+                    except BaseException:
+                        os.close(cfd)
+                        raise
+                    stack.append((cfd, f"{rel_prefix}/{name}", depth + 1, cit))
+                elif stat.S_ISREG(lst.st_mode) and lst.st_nlink == 1 and TEMP_MIG_RE.fullmatch(name):
+                    sys.stderr.write(f"WARNING: Removing leftover BookStack migration temporary file: {rel_prefix}/{name}\n")
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=cur_fd)
+        finally:
+            while stack:
+                fd_c, _, _, it_c = stack.pop()
+                it_c.close()
+                os.close(fd_c)
+
+# Ensure /var/lib/bookstack and permanent subdirs exist via O_NOFOLLOW fds.
+os.makedirs(lib_root, mode=0o755, exist_ok=True)
+lib_fd = open_dir_nofollow(lib_root)
+try:
+    if is_root:
+        os.fchown(lib_fd, 0, www_gid)
+    os.fchmod(lib_fd, 0o755)
+    for rel_parts, mode in (
+        (("storage-uploads",), 0o750),
+        (("storage-uploads", "files"), 0o750),
+        (("storage-uploads", "images"), 0o750),
+        (("public-uploads",), 0o755),
+        (("themes",), 0o755),
+    ):
+        d = ensure_dir_chain(lib_fd, rel_parts, mode, www_uid, www_gid)
+        os.close(d)
+
+    # R4-4: Sweep any stray migration temp files from prior killed runs before copying.
+    sweep_stray_migration_temps(lib_fd)
+
+    PAYLOAD_SPECS = (
+        ("storage/uploads", "storage-uploads", 0o750, 0o640),
+        ("public/uploads", "public-uploads", 0o755, 0o644),
+        ("themes", "themes", 0o755, 0o644),
+    )
+
+    # Discover legacy live directories/file in /var/www/bookstack and orphaned hold dirs in /var/www/.bookstack-payload-*.
+    legacy_live_dirs = []
+    legacy_live_env = False
+    if os.path.lexists(app_root):
+        app_st = os.lstat(app_root)
+        if stat.S_ISLNK(app_st.st_mode) or not stat.S_ISDIR(app_st.st_mode):
+            fail(f"Refusing symlink or non-directory at {app_root}")
+        for rel_src, lib_sub, d_mode, f_mode in PAYLOAD_SPECS:
+            p = os.path.join(app_root, rel_src)
+            if os.path.lexists(p):
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode):
+                    expected_target = os.path.join(lib_root, lib_sub)
+                    actual_target = os.readlink(p)
+                    if actual_target != expected_target:
+                        fail(f"Refusing unexpected symlink at {p} -> {actual_target!r}")
+                elif stat.S_ISDIR(st.st_mode):
+                    if os.path.ismount(p) or st.st_dev != app_st.st_dev:
+                        fail(f"Refusing legacy migration across mount point at {p}; unmount or migrate manually before updating")
+                    legacy_live_dirs.append((p, rel_src, lib_sub, d_mode, f_mode))
+                else:
+                    fail(f"Unexpected non-directory at {p}")
+        env_p = os.path.join(app_root, ".env")
+        if os.path.lexists(env_p):
+            est = os.lstat(env_p)
+            if stat.S_ISLNK(est.st_mode):
+                expected_env = os.path.join(lib_root, ".env")
+                actual_env = os.readlink(env_p)
+                if actual_env != expected_env:
+                    fail(f"Refusing unexpected symlink at {env_p} -> {actual_env!r}")
+            elif stat.S_ISREG(est.st_mode):
+                legacy_live_env = True
+            else:
+                fail(f"Unexpected non-regular file at {env_p}")
+
+    orphan_hold_dirs = []
+    for pattern in (".bookstack-payload-hold.*", ".bookstack-payload-rb.*"):
+        for cand in sorted(glob.glob(os.path.join(www_root, pattern))):
+            try:
+                cst = os.lstat(cand)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+                continue
+            orphan_hold_dirs.append(cand)
+
+    # Discover leftover .bookstack-migrated-old.* directories from prior failed/interrupted runs (R4-4).
+    stale_migrated_old_dirs = []
+    for cand in sorted(glob.glob(os.path.join(www_root, ".bookstack-migrated-old.*"))):
+        try:
+            cst = os.lstat(cand)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+            continue
+        stale_migrated_old_dirs.append(cand)
+
+    def prescan_source_tree(src_root_path):
+        # R4-3, R4-5, R5-2: Streaming pre-scan (NO 200k cap) rejecting symlinks, special files, mount points
+        # (including same-filesystem bind mounts via /proc/self/mountinfo), excessive depth, and unsafe
+        # non-www-data hardlinks BEFORE copying or switching anything.
+        mp = find_mount_at_or_under(src_root_path, mount_points)
+        if mp is not None:
+            fail(
+                f"Refusing legacy migration: mounted filesystem detected at {mp} (under {src_root_path}); "
+                "unmount or migrate manually before updating"
+            )
+        src_root_fd = open_dir_nofollow(src_root_path)
+        root_dev = os.fstat(src_root_fd).st_dev
+        stack = []
+        try:
+            stack.append((src_root_fd, "", 0, os.scandir(src_root_fd)))
+            while stack:
+                cur_fd, rel_prefix, depth, it = stack[-1]
+                try:
+                    entry = next(it)
+                except StopIteration:
+                    stack.pop()
+                    it.close()
+                    os.close(cur_fd)
+                    continue
+                name = entry.name
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                lst = os.lstat(name, dir_fd=cur_fd)
+                if stat.S_ISLNK(lst.st_mode):
+                    fail(
+                        f"Refusing symlink inside BookStack upload/theme tree before migration switch: "
+                        f"{src_root_path}/{rel} (resolve or replace symlink manually before updating)"
+                    )
+                if stat.S_ISDIR(lst.st_mode):
+                    if lst.st_dev != root_dev:
+                        fail(
+                            f"Refusing mount point inside BookStack upload/theme tree before migration switch: "
+                            f"{src_root_path}/{rel} (unmount or migrate manually before updating)"
+                        )
+                    if depth + 1 > MAX_DEPTH:
+                        fail(f"BookStack data migration directory depth exceeds safety limit ({MAX_DEPTH}) at {src_root_path}/{rel}")
+                    cfd = open_dir_nofollow(name, dir_fd=cur_fd)
+                    try:
+                        if os.fstat(cfd).st_dev != root_dev:
+                            fail(f"Refusing mount point inside BookStack upload/theme tree: {src_root_path}/{rel}")
+                        cit = os.scandir(cfd)
+                    except BaseException:
+                        os.close(cfd)
+                        raise
+                    stack.append((cfd, rel, depth + 1, cit))
+                elif stat.S_ISREG(lst.st_mode):
+                    if is_root and lst.st_nlink > 1 and lst.st_uid != www_uid:
+                        fail(
+                            f"Refusing hardlinked file not owned by www-data during BookStack migration: "
+                            f"{src_root_path}/{rel} (st_nlink={lst.st_nlink}, uid={lst.st_uid})"
+                        )
+                else:
+                    fail(
+                        f"Refusing non-regular/non-directory entry inside BookStack upload/theme tree before migration switch: "
+                        f"{src_root_path}/{rel}"
+                    )
+        finally:
+            while stack:
+                fd_c, _, _, it_c = stack.pop()
+                it_c.close()
+                os.close(fd_c)
+
+    def copy_tree_streaming(src_root_path, lib_sub, d_mode, f_mode):
+        # R4-3 & R4-5: Streaming O_NOFOLLOW copy with NO 200k entry cap and ZERO silent skips.
+        # Hardlinked regular files (e.g. deduplicated uploads) are copied as independent regular files.
+        copied_files = 0
+        src_root_fd = open_dir_nofollow(src_root_path)
+        dst_root_fd = open_dir_nofollow(lib_sub, dir_fd=lib_fd)
+        root_dev = os.fstat(src_root_fd).st_dev
+        stack = []
+        try:
+            stack.append((src_root_fd, dst_root_fd, "", 0, os.scandir(src_root_fd)))
+            while stack:
+                cur_src_fd, cur_dst_fd, rel_prefix, depth, it = stack[-1]
+                try:
+                    entry = next(it)
+                except StopIteration:
+                    os.fsync(cur_dst_fd)
+                    stack.pop()
+                    it.close()
+                    os.close(cur_src_fd)
+                    os.close(cur_dst_fd)
+                    continue
+                name = entry.name
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                lst = os.lstat(name, dir_fd=cur_src_fd)
+                if stat.S_ISLNK(lst.st_mode):
+                    fail(f"Refusing symlink inside BookStack upload/theme tree: {src_root_path}/{rel}")
+                if stat.S_ISDIR(lst.st_mode):
+                    if lst.st_dev != root_dev:
+                        fail(f"Refusing mount point inside BookStack upload/theme tree: {src_root_path}/{rel}")
+                    if depth + 1 > MAX_DEPTH:
+                        fail(f"BookStack data migration directory depth exceeds safety limit ({MAX_DEPTH}) at {src_root_path}/{rel}")
+                    c_src_fd = open_dir_nofollow(name, dir_fd=cur_src_fd)
+                    try:
+                        if os.fstat(c_src_fd).st_dev != root_dev:
+                            fail(f"Refusing mount point inside BookStack upload/theme tree: {src_root_path}/{rel}")
+                        try:
+                            os.mkdir(name, d_mode, dir_fd=cur_dst_fd)
+                        except FileExistsError:
+                            pass
+                        c_dst_fd = open_dir_nofollow(name, dir_fd=cur_dst_fd)
+                        try:
+                            if is_root:
+                                os.fchown(c_dst_fd, www_uid, www_gid)
+                            os.fchmod(c_dst_fd, d_mode)
+                            c_it = os.scandir(c_src_fd)
+                        except BaseException:
+                            os.close(c_dst_fd)
+                            raise
+                    except BaseException:
+                        os.close(c_src_fd)
+                        raise
+                    stack.append((c_src_fd, c_dst_fd, rel, depth + 1, c_it))
+                elif stat.S_ISREG(lst.st_mode):
+                    sfd = os.open(name, FILE_FLAGS, dir_fd=cur_src_fd)
+                    try:
+                        sst = os.fstat(sfd)
+                        if not stat.S_ISREG(sst.st_mode):
+                            fail(f"Refusing non-regular entry during BookStack migration: {src_root_path}/{rel}")
+                        if is_root and sst.st_nlink > 1 and sst.st_uid != www_uid:
+                            fail(
+                                f"Refusing hardlinked file not owned by www-data during BookStack migration: "
+                                f"{src_root_path}/{rel} (st_nlink={sst.st_nlink}, uid={sst.st_uid})"
+                            )
+                        try:
+                            existing_dst = os.lstat(name, dir_fd=cur_dst_fd)
+                        except FileNotFoundError:
+                            existing_dst = None
+                        if existing_dst is not None:
+                            if not stat.S_ISREG(existing_dst.st_mode):
+                                fail(f"Migration conflict: {lib_root}/{lib_sub}/{rel} exists and is not a regular file")
+                            src_size, src_sha = hash_regular_file_fd(sfd)
+                            dst_size, dst_sha = hash_existing_file(cur_dst_fd, name)
+                            if src_size != dst_size or src_sha != dst_sha:
+                                fail(
+                                    f"Migration conflict: {lib_root}/{lib_sub}/{rel} differs from {src_root_path}/{rel}; refusing to overwrite user data"
+                                )
+                            copied_files += 1
+                        else:
+                            tmp_name = ".af-bs-mig." + secrets.token_hex(10)
+                            try:
+                                dfd = os.open(
+                                    tmp_name,
+                                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                                    0o600,
+                                    dir_fd=cur_dst_fd,
+                                )
+                                try:
+                                    while True:
+                                        chunk = os.read(sfd, 1024 * 1024)
+                                        if not chunk:
+                                            break
+                                        view = memoryview(chunk)
+                                        while view:
+                                            written = os.write(dfd, view)
+                                            if written <= 0:
+                                                raise OSError("short write")
+                                            view = view[written:]
+                                    if is_root:
+                                        os.fchown(dfd, www_uid, www_gid)
+                                    os.fchmod(dfd, f_mode)
+                                    os.fsync(dfd)
+                                finally:
+                                    os.close(dfd)
+                                os.replace(tmp_name, name, src_dir_fd=cur_dst_fd, dst_dir_fd=cur_dst_fd)
+                                copied_files += 1
+                            finally:
+                                with contextlib.suppress(FileNotFoundError):
+                                    os.unlink(tmp_name, dir_fd=cur_dst_fd)
+                    finally:
+                        os.close(sfd)
+                else:
+                    fail(f"Refusing non-regular/non-directory entry during BookStack migration: {src_root_path}/{rel}")
+        finally:
+            while stack:
+                sfd_c, dfd_c, _, _, it_c = stack.pop()
+                it_c.close()
+                os.close(sfd_c)
+                os.close(dfd_c)
+        return copied_files
+
+    def verify_tree_streaming(src_root_path, lib_sub, *, strict_fail=True):
+        # R4-3, R4-4, R4-5: Streaming second pass comparing every source dir + regular file (size + SHA-256)
+        # against /var/lib/bookstack/<lib_sub> with O(depth) memory and NO 200k entry cap.
+        verified_files = 0
+        try:
+            src_root_fd = open_dir_nofollow(src_root_path)
+        except SystemExit:
+            if strict_fail:
+                raise
+            return None
+        try:
+            dst_root_fd = open_dir_nofollow(lib_sub, dir_fd=lib_fd)
+        except SystemExit:
+            os.close(src_root_fd)
+            if strict_fail:
+                raise
+            return None
+        root_dev = os.fstat(src_root_fd).st_dev
+        stack = []
+        try:
+            stack.append((src_root_fd, dst_root_fd, "", 0, os.scandir(src_root_fd)))
+            while stack:
+                cur_src_fd, cur_dst_fd, rel_prefix, depth, it = stack[-1]
+                try:
+                    entry = next(it)
+                except StopIteration:
+                    stack.pop()
+                    it.close()
+                    os.close(cur_src_fd)
+                    os.close(cur_dst_fd)
+                    continue
+                name = entry.name
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                lst = os.lstat(name, dir_fd=cur_src_fd)
+                if stat.S_ISLNK(lst.st_mode):
+                    if strict_fail:
+                        fail(f"Refusing symlink during migration verification: {src_root_path}/{rel}")
+                    return None
+                if stat.S_ISDIR(lst.st_mode):
+                    if lst.st_dev != root_dev or depth + 1 > MAX_DEPTH:
+                        if strict_fail:
+                            fail(f"Unsafe directory or mount during migration verification: {src_root_path}/{rel}")
+                        return None
+                    try:
+                        c_src_fd = os.open(name, DIR_FLAGS, dir_fd=cur_src_fd)
+                    except OSError:
+                        if strict_fail:
+                            fail(f"Failed to open source dir during verification: {src_root_path}/{rel}")
+                        return None
+                    try:
+                        c_dst_fd = os.open(name, DIR_FLAGS, dir_fd=cur_dst_fd)
+                    except OSError:
+                        os.close(c_src_fd)
+                        if strict_fail:
+                            fail(f"Missing destination directory during verification: {lib_root}/{lib_sub}/{rel}")
+                        return None
+                    try:
+                        c_it = os.scandir(c_src_fd)
+                    except BaseException:
+                        os.close(c_src_fd)
+                        os.close(c_dst_fd)
+                        raise
+                    stack.append((c_src_fd, c_dst_fd, rel, depth + 1, c_it))
+                elif stat.S_ISREG(lst.st_mode):
+                    try:
+                        sfd = os.open(name, FILE_FLAGS, dir_fd=cur_src_fd)
+                    except OSError:
+                        if strict_fail:
+                            fail(f"Failed to open source file during verification: {src_root_path}/{rel}")
+                        return None
+                    try:
+                        sst = os.fstat(sfd)
+                        if not stat.S_ISREG(sst.st_mode):
+                            if strict_fail:
+                                fail(f"Source entry changed to non-regular during verification: {src_root_path}/{rel}")
+                            return None
+                        src_size, src_sha = hash_regular_file_fd(sfd)
+                    finally:
+                        os.close(sfd)
+                    try:
+                        dfd = os.open(name, FILE_FLAGS, dir_fd=cur_dst_fd)
+                    except OSError:
+                        if strict_fail:
+                            fail(f"Missing destination file during verification: {lib_root}/{lib_sub}/{rel}")
+                        return None
+                    try:
+                        dst_st = os.fstat(dfd)
+                        if not stat.S_ISREG(dst_st.st_mode):
+                            if strict_fail:
+                                fail(f"Destination path is not a regular file: {lib_root}/{lib_sub}/{rel}")
+                            return None
+                        dst_size, dst_sha = hash_regular_file_fd(dfd)
+                    finally:
+                        os.close(dfd)
+                    if dst_size != src_size or dst_sha != src_sha:
+                        if strict_fail:
+                            fail(
+                                f"Migration verification failed for {lib_root}/{lib_sub}/{rel} "
+                                f"(expected size={src_size} sha256={src_sha}, got size={dst_size} sha256={dst_sha})"
+                            )
+                        return None
+                    verified_files += 1
+                else:
+                    if strict_fail:
+                        fail(f"Refusing special file during migration verification: {src_root_path}/{rel}")
+                    return None
+        finally:
+            while stack:
+                sfd_c, dfd_c, _, _, it_c = stack.pop()
+                it_c.close()
+                os.close(sfd_c)
+                os.close(dfd_c)
+        return verified_files
+
+    def is_migrated_old_fully_verified(old_dir):
+        # R4-4 / R5-2: Return True ONLY if no mount point exists at or under old_dir and every single entry
+        # inside old_dir belongs to the known legacy slots (.env, storage/uploads, public/uploads, themes)
+        # and matches /var/lib/bookstack byte-for-byte.
+        if find_mount_at_or_under(old_dir, mount_points) is not None:
+            return False
+        try:
+            old_fd = os.open(old_dir, DIR_FLAGS)
+        except OSError:
+            return False
+        try:
+            old_dev = os.fstat(old_fd).st_dev
+            with os.scandir(old_fd) as it:
+                top_names = [e.name for e in it]
+            allowed_top = {".env", "storage", "public", "themes"}
+            for name in top_names:
+                if name not in allowed_top:
+                    return False
+                lst = os.lstat(name, dir_fd=old_fd)
+                if stat.S_ISLNK(lst.st_mode):
+                    return False
+                if name == ".env":
+                    if not stat.S_ISREG(lst.st_mode):
+                        return False
+                    try:
+                        sfd = os.open(".env", FILE_FLAGS, dir_fd=old_fd)
+                    except OSError:
+                        return False
+                    try:
+                        src_size, src_sha = hash_regular_file_fd(sfd)
+                    finally:
+                        os.close(sfd)
+                    try:
+                        dst_size, dst_sha = hash_existing_file(lib_fd, ".env")
+                    except (OSError, SystemExit):
+                        return False
+                    if src_size != dst_size or src_sha != dst_sha:
+                        return False
+                elif name == "themes":
+                    if not stat.S_ISDIR(lst.st_mode) or lst.st_dev != old_dev:
+                        return False
+                    if verify_tree_streaming(os.path.join(old_dir, "themes"), "themes", strict_fail=False) is None:
+                        return False
+                elif name in ("storage", "public"):
+                    if not stat.S_ISDIR(lst.st_mode) or lst.st_dev != old_dev:
+                        return False
+                    try:
+                        sub_fd = os.open(name, DIR_FLAGS, dir_fd=old_fd)
+                    except OSError:
+                        return False
+                    try:
+                        with os.scandir(sub_fd) as sit:
+                            sub_names = [e.name for e in sit]
+                        for sname in sub_names:
+                            if sname != "uploads":
+                                return False
+                            slst = os.lstat(sname, dir_fd=sub_fd)
+                            if stat.S_ISLNK(slst.st_mode) or not stat.S_ISDIR(slst.st_mode) or slst.st_dev != old_dev:
+                                return False
+                            lib_sub = "storage-uploads" if name == "storage" else "public-uploads"
+                            if verify_tree_streaming(os.path.join(old_dir, name, "uploads"), lib_sub, strict_fail=False) is None:
+                                return False
+                    finally:
+                        os.close(sub_fd)
+            return True
+        finally:
+            os.close(old_fd)
+
+    # Phase 0 (R4-3 / R5-2): Pre-scan ALL legacy live paths BEFORE copying or switching anything.
+    if legacy_live_env:
+        env_mp = find_mount_at_or_under(os.path.join(app_root, ".env"), mount_points)
+        if env_mp is not None:
+            fail(
+                f"Refusing legacy migration: mounted filesystem detected at {env_mp} (under {app_root}/.env); "
+                "unmount or migrate manually before updating"
+            )
+    for src_path, _rel_src, _lib_sub, _d_mode, _f_mode in legacy_live_dirs:
+        prescan_source_tree(src_path)
+
+    # Phase 1 & 2: Copy -> Verify for legacy live .env, legacy live dirs, and orphaned hold dirs.
+    if legacy_live_env:
+        src_env_path = os.path.join(app_root, ".env")
+        sfd = os.open(src_env_path, FILE_FLAGS)
+        try:
+            sst = os.fstat(sfd)
+            if not stat.S_ISREG(sst.st_mode) or sst.st_nlink != 1:
+                fail(f"Legacy BookStack .env must be a single-link regular file: {src_env_path}")
+            src_size, src_sha = hash_regular_file_fd(sfd)
+            try:
+                existing_lib_env = os.lstat(".env", dir_fd=lib_fd)
+            except FileNotFoundError:
+                existing_lib_env = None
+            if existing_lib_env is not None:
+                if not stat.S_ISREG(existing_lib_env.st_mode) or existing_lib_env.st_nlink != 1:
+                    fail(f"Target {lib_root}/.env is not a single-link regular file")
+                dst_size, dst_sha = hash_existing_file(lib_fd, ".env")
+                if dst_size != src_size or dst_sha != src_sha:
+                    fail(f"Migration conflict: {lib_root}/.env differs from {src_env_path}; refusing to overwrite")
+            else:
+                os.lseek(sfd, 0, os.SEEK_SET)
+                tmp_name = ".af-bs-env." + secrets.token_hex(10)
+                try:
+                    dfd = os.open(
+                        tmp_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                        dir_fd=lib_fd,
+                    )
+                    try:
+                        while True:
+                            chunk = os.read(sfd, 1024 * 1024)
+                            if not chunk:
+                                break
+                            view = memoryview(chunk)
+                            while view:
+                                written = os.write(dfd, view)
+                                if written <= 0:
+                                    raise OSError("short write")
+                                view = view[written:]
+                        if is_root:
+                            os.fchown(dfd, 0, www_gid)
+                        os.fchmod(dfd, 0o640)
+                        os.fsync(dfd)
+                    finally:
+                        os.close(dfd)
+                    os.replace(tmp_name, ".env", src_dir_fd=lib_fd, dst_dir_fd=lib_fd)
+                    os.fsync(lib_fd)
+                finally:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(tmp_name, dir_fd=lib_fd)
+            # Verify .env in /var/lib/bookstack
+            v_size, v_sha = hash_existing_file(lib_fd, ".env")
+            if v_size != src_size or v_sha != src_sha:
+                fail(f"Migration verification failed for {lib_root}/.env")
+        finally:
+            os.close(sfd)
+
+    for src_path, rel_src, lib_sub, d_mode, f_mode in legacy_live_dirs:
+        copied_count = copy_tree_streaming(src_path, lib_sub, d_mode, f_mode)
+        verified_count = verify_tree_streaming(src_path, lib_sub, strict_fail=True)
+        if verified_count != copied_count:
+            fail(f"Migration verified file count mismatch for {src_path}: {verified_count} != {copied_count}")
+        sys.stderr.write(
+            f"INFO: Migrated and verified {verified_count} file(s) from {src_path} to {lib_root}/{lib_sub}\n"
+        )
+
+    verified_hold_dirs = []
+    for hold_dir in orphan_hold_dirs:
+        sys.stderr.write(f"WARNING: Recovering stranded BookStack uploads from orphaned hold directory: {hold_dir}\n")
+        hold_clean_to_remove = True
+        for rel_src, lib_sub, d_mode, f_mode in PAYLOAD_SPECS:
+            sub_p = os.path.join(hold_dir, rel_src)
+            if not os.path.lexists(sub_p):
+                continue
+            st = os.lstat(sub_p)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                hold_clean_to_remove = False
+                continue
+            prescan_source_tree(sub_p)
+            copied_count = copy_tree_streaming(sub_p, lib_sub, d_mode, f_mode)
+            verified_count = verify_tree_streaming(sub_p, lib_sub, strict_fail=True)
+            if verified_count != copied_count:
+                fail(f"Orphan hold verified file count mismatch for {sub_p}: {verified_count} != {copied_count}")
+            sys.stderr.write(
+                f"INFO: Recovered and verified {verified_count} file(s) from {sub_p} to {lib_root}/{lib_sub}\n"
+            )
+        if hold_clean_to_remove:
+            verified_hold_dirs.append(hold_dir)
+
+    # R4-4: Detect & report leftover .bookstack-migrated-old.* dirs on every run; mark ONLY verifiably
+    # fully migrated ones for post-commit cleanup and preserve any unverified leftovers with a warning.
+    verified_stale_migrated_dirs = []
+    for stale_dir in stale_migrated_old_dirs:
+        sys.stderr.write(f"WARNING: Detected leftover BookStack legacy migration directory: {stale_dir}\n")
+        if is_migrated_old_fully_verified(stale_dir):
+            sys.stderr.write(
+                f"INFO: Leftover migration directory {stale_dir} is verifiably fully migrated into {lib_root}; scheduled for post-commit cleanup\n"
+            )
+            verified_stale_migrated_dirs.append(stale_dir)
+        else:
+            sys.stderr.write(
+                f"WARNING: Preserving unverified leftover BookStack migration directory (manual review required): {stale_dir}\n"
+            )
+
+    # Phase 3: Switch legacy live paths to symlinks, preserving old copies in OLD_MIGRATED_DIR until commit.
+    # Rename directories before .env and roll back any partial switch cleanly on OSError (R5-2).
+    old_migrated_dir = ""
+    if legacy_live_dirs or legacy_live_env:
+        old_migrated_dir = tempfile.mkdtemp(prefix=".bookstack-migrated-old.", dir=www_root)
+        os.chmod(old_migrated_dir, 0o700)
+        switched_dirs = []
+        switched_env = False
+        created_parents = []
+        try:
+            for src_path, rel_src, lib_sub, _d_mode, _f_mode in legacy_live_dirs:
+                dst_old = os.path.join(old_migrated_dir, rel_src)
+                dst_parent = os.path.dirname(dst_old)
+                if dst_parent != old_migrated_dir and not os.path.exists(dst_parent):
+                    os.makedirs(dst_parent, mode=0o700, exist_ok=True)
+                    created_parents.append(dst_parent)
+                os.rename(src_path, dst_old)
+                try:
+                    os.symlink(os.path.join(lib_root, lib_sub), src_path)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.rename(dst_old, src_path)
+                    raise
+                switched_dirs.append((src_path, dst_old))
+            if legacy_live_env:
+                src_env = os.path.join(app_root, ".env")
+                dst_env = os.path.join(old_migrated_dir, ".env")
+                os.rename(src_env, dst_env)
+                try:
+                    os.symlink(os.path.join(lib_root, ".env"), src_env)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.rename(dst_env, src_env)
+                    raise
+                switched_env = True
+        except OSError as exc:
+            if switched_env:
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(app_root, ".env"))
+                    os.rename(os.path.join(old_migrated_dir, ".env"), os.path.join(app_root, ".env"))
+            for src_path, dst_old in reversed(switched_dirs):
+                with contextlib.suppress(OSError):
+                    os.unlink(src_path)
+                    os.rename(dst_old, src_path)
+            for parent in reversed(created_parents):
+                with contextlib.suppress(OSError):
+                    os.rmdir(parent)
+            with contextlib.suppress(OSError):
+                os.rmdir(old_migrated_dir)
+            fail(f"Failed to switch legacy BookStack path to /var/lib symlink ({exc}); legacy paths restored")
+
+    print(json.dumps({
+        "old_migrated_dir": old_migrated_dir,
+        "verified_hold_dirs": verified_hold_dirs,
+        "verified_stale_migrated_dirs": verified_stale_migrated_dirs,
+    }))
+finally:
+    os.close(lib_fd)
+PYEOF
+}
+
+require_root
+BS_LIB_ROOT="/var/lib/bookstack"
+BS_APP_ROOT="/var/www/bookstack"
+BS_ENV_FILE="${BS_LIB_ROOT}/.env"
+BS_LEGACY_ENV_FILE="${BS_APP_ROOT}/.env"
+BS_DB_OWNER_FILE="/opt/AetherFlow/logs/bookstack_database_owner.json"
+BS_CREDS_FILE="/opt/AetherFlow/logs/bookstack_credentials.txt"
+BS_SCHEMA_VERSION_FILE="${BS_LIB_ROOT}/.af-schema-version"
+BS_SOURCE_COMMIT_FILE="${BS_LIB_ROOT}/.af-source-commit"
+BS_BACKUPS_DIR="${BS_LIB_ROOT}/backups"
+BS_LAST_PREUPDATE_DB_DUMP="${BS_BACKUPS_DIR}/pre-update-database.sql"
+BS_LAST_PREUPDATE_META="${BS_BACKUPS_DIR}/pre-update-metadata.txt"
+BS_ENV_RECOVERY_FILE="${BS_BACKUPS_DIR}/.env.recovery"
+BS_COMPOSER_CACHE_ROOT="/var/cache/bookstack-composer"
+
+# R3-10: Reject raw commit-SHA targets upfront (tags only) so downgrade checks and schema markers
+# are never driven by an unresolved commit SHA.
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    BS_TRIMMED_TARGET="$(printf '%s' "${AF_TARGET_VERSION}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [[ "$BS_TRIMMED_TARGET" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
+        print_error "BookStack AF_TARGET_VERSION must be a release tag (e.g. v26.12.1 or 26.12.1), not a commit SHA: ${AF_TARGET_VERSION}"
+        exit 1
+    fi
+fi
+
+validate_config_paths \
+    "$BS_ENV_FILE" \
+    "$BS_DB_OWNER_FILE" \
+    "$BS_CREDS_FILE" \
+    /var/www/bookstack/.af-directory-check \
+    /var/lib/bookstack/.af-directory-check \
+    "${BS_BACKUPS_DIR}/.af-directory-check" \
+    "${BS_COMPOSER_CACHE_ROOT}/.af-cache-check" \
+    "$BS_SCHEMA_VERSION_FILE" \
+    "$BS_SOURCE_COMMIT_FILE"
+
+EXISTING_INSTALL=0
+BS_RECOVERED_ENV_FROM_BACKUP=false
+BS_DB_CONFIG=(mysql bookstack localhost 3306 bookstack "" localhost "__AF_ENV_END__")
+
+# Resolve active .env from permanent /var/lib/bookstack/.env (new layout) or legacy /var/www/bookstack/.env.
+BS_ACTIVE_ENV_SOURCE=""
+if [[ -f "$BS_ENV_FILE" && ! -L "$BS_ENV_FILE" ]]; then
+    BS_ACTIVE_ENV_SOURCE="$BS_ENV_FILE"
+    if [[ -f "$BS_LEGACY_ENV_FILE" && ! -L "$BS_LEGACY_ENV_FILE" ]]; then
+        if ! cmp -s -- "$BS_ENV_FILE" "$BS_LEGACY_ENV_FILE"; then
+            print_error "Conflicting BookStack .env files found at ${BS_ENV_FILE} and legacy ${BS_LEGACY_ENV_FILE}; resolve manually before updating"
+            exit 1
+        fi
+    elif [[ -L "$BS_LEGACY_ENV_FILE" ]]; then
+        bs_env_link_target="$(readlink -- "$BS_LEGACY_ENV_FILE" 2>/dev/null || true)"
+        if [[ "$bs_env_link_target" != "$BS_ENV_FILE" ]]; then
+            print_error "Refusing unexpected symlink at ${BS_LEGACY_ENV_FILE} -> ${bs_env_link_target} (expected ${BS_ENV_FILE})"
+            exit 1
+        fi
+    fi
+elif [[ -f "$BS_LEGACY_ENV_FILE" && ! -L "$BS_LEGACY_ENV_FILE" ]]; then
+    validate_config_paths "$BS_LEGACY_ENV_FILE"
+    BS_ACTIVE_ENV_SOURCE="$BS_LEGACY_ENV_FILE"
+elif [[ -L "$BS_LEGACY_ENV_FILE" ]]; then
+    bs_env_link_target="$(readlink -- "$BS_LEGACY_ENV_FILE" 2>/dev/null || true)"
+    if [[ "$bs_env_link_target" != "$BS_ENV_FILE" ]]; then
+        print_error "Refusing unexpected symlink at ${BS_LEGACY_ENV_FILE} -> ${bs_env_link_target} (expected ${BS_ENV_FILE})"
+        exit 1
+    fi
+fi
+
+if [[ -n "$BS_ACTIVE_ENV_SOURCE" ]]; then
+    EXISTING_INSTALL=1
+    BS_RETAINED_DATABASE="$(bookstack_read_env_database_config "$BS_ACTIVE_ENV_SOURCE")" || exit 1
+    mapfile -t BS_DB_CONFIG <<< "$BS_RETAINED_DATABASE"
+    if (( ${#BS_DB_CONFIG[@]} != 8 )) || [[ "${BS_DB_CONFIG[7]:-}" != "__AF_ENV_END__" ]]; then
+        print_error "Failed to parse retained BookStack .env database configuration"
+        exit 1
+    fi
+elif [[ "${AF_PACKAGE_ACTION:-install}" == update ]]; then
+    print_error "Existing BookStack .env configuration is missing; refusing to reinitialize its database"
+    exit 1
+elif [[ ! -e "$BS_ENV_FILE" && ! -L "$BS_ENV_FILE" && ! -e /var/www/bookstack && ! -L /var/www/bookstack && -f "$BS_DB_OWNER_FILE" && ! -L "$BS_DB_OWNER_FILE" && -f "$BS_ENV_RECOVERY_FILE" && ! -L "$BS_ENV_RECOVERY_FILE" ]]; then
+    # Converge cleanly after a post-script af-runner fresh-install failure that restored /var/www/bookstack
+    # (and possibly .env) to absent while leaving the installer-provisioned database, ownership record, and verified .env recovery copy.
+    if bookstack_verify_private_root_file "$BS_ENV_RECOVERY_FILE" && \
+        BS_RECOVERED_DATABASE="$(bookstack_read_env_database_config "$BS_ENV_RECOVERY_FILE" 2>/dev/null)"; then
+        mapfile -t BS_REC_CONFIG <<< "$BS_RECOVERED_DATABASE"
+        if (( ${#BS_REC_CONFIG[@]} == 8 )) && [[ "${BS_REC_CONFIG[7]:-}" == "__AF_ENV_END__" ]] && \
+            AF_BOOKSTACK_DB_PASS="${BS_REC_CONFIG[5]}" bookstack_database_ownership verify \
+                "$BS_DB_OWNER_FILE" "${BS_REC_CONFIG[0]}" "${BS_REC_CONFIG[1]}" "${BS_REC_CONFIG[2]}" \
+                "${BS_REC_CONFIG[3]:-3306}" "${BS_REC_CONFIG[4]}" /var/lib/bookstack 2>/dev/null; then
+            log_info "Recovering BookStack .env from verified installer recovery copy after interrupted post-install rollback"
+            BS_DB_CONFIG=("${BS_REC_CONFIG[@]}")
+            EXISTING_INSTALL=1
+            BS_RECOVERED_ENV_FROM_BACKUP=true
+        fi
+    fi
+fi
+
+BS_DB_TYPE="${BS_DB_CONFIG[0]}"
+BS_DB_NAME="${BS_DB_CONFIG[1]}"
+BS_DB_HOST="${BS_DB_CONFIG[2]}"
+BS_DB_PORT="${BS_DB_CONFIG[3]}"
+BS_DB_USER="${BS_DB_CONFIG[4]}"
+BS_DB_PASSWORD="${BS_DB_CONFIG[5]}"
+BS_DB_ENDPOINT="${BS_DB_CONFIG[6]}"
+
+install -d -m 0700 /opt/AetherFlow/logs
+if [[ "$EXISTING_INSTALL" == 0 && ( -e "$BS_DB_OWNER_FILE" || -L "$BS_DB_OWNER_FILE" ) ]]; then
+    print_error "BookStack database ownership exists without .env; restore its configuration before installing"
+    exit 1
+fi
+
+# Resolve BASE_DOMAIN early so admin email/name validation can run upfront before any host mutation.
+BASE_DOMAIN=""
+if declare -F get_base_domain >/dev/null 2>&1; then
+    BASE_DOMAIN="$(get_base_domain 2>/dev/null || true)"
+fi
+if [[ -n "$BASE_DOMAIN" && ( "$BASE_DOMAIN" == *$'\n'* || "$BASE_DOMAIN" == *$'\r'* || ! "$BASE_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ) ]]; then
+    BASE_DOMAIN=""
+fi
+if [[ -n "$BASE_DOMAIN" ]]; then
+    BS_APP_URL="https://bookstack.${BASE_DOMAIN}"
+    BS_EMAIL_DOMAIN="${BASE_DOMAIN}"
+else
+    BS_APP_URL="http://127.0.0.1:${APP_PORT}"
+    BS_EMAIL_DOMAIN="bookstack.local"
+fi
+
+# Match sibling installers' credential contract (AF_CONFIG_USER / AF_CONFIG_PASS / AF_PASS / MASTER_USER / MASTER_PASS).
+if [[ -z "${MASTER_USER:-}" || -z "${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}" ]]; then
+    if declare -F load_master_credentials >/dev/null 2>&1; then
+        load_master_credentials || true
+    fi
+fi
+
+BS_ADMIN_EMAIL=""
+BS_ADMIN_NAME=""
+if [[ "$EXISTING_INSTALL" == 0 ]]; then
+    BS_RESOLVED_ADMIN="$(
+        AF_BS_CHECK_USER="${AF_CONFIG_USER:-}" \
+        AF_BS_MASTER_USER="${MASTER_USER:-}" \
+        AF_BS_EMAIL_DOMAIN="${BS_EMAIL_DOMAIN}" \
+        AF_BS_CHECK_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}" \
+        python3 -I - <<'PYEOF'
+import os, re, sys
+
+explicit_user = os.environ.get("AF_BS_CHECK_USER", "")
+master_user = os.environ.get("AF_BS_MASTER_USER", "")
+email_domain = os.environ.get("AF_BS_EMAIL_DOMAIN", "bookstack.local")
+pwd = os.environ.get("AF_BS_CHECK_PASS", "")
+
+EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+)
+
+def has_ctrl_or_space(val):
+    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val)
+
+def is_valid_email(val):
+    if not val or len(val) < 5 or has_ctrl_or_space(val):
+        return False
+    if val.lower() == "admin@admin.com":
+        return False
+    return bool(EMAIL_RE.fullmatch(val))
+
+def sanitize_name(raw):
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
+    return cleaned if len(cleaned) >= 2 else "Admin"
+
+if pwd:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in pwd):
+        sys.stderr.write("ERROR: BookStack admin password must not contain control characters or newlines\n")
+        sys.exit(1)
+    if not pwd.strip():
+        sys.stderr.write("ERROR: BookStack admin password must not be all whitespace\n")
+        sys.exit(1)
+    if len(pwd) < 8:
+        sys.stderr.write("ERROR: BookStack requires an admin password of at least 8 characters\n")
+        sys.exit(1)
+    if pwd.lower() in ("password", "adminadmin"):
+        sys.stderr.write("ERROR: Refusing to configure BookStack with an insecure default password\n")
+        sys.exit(1)
+
+if explicit_user:
+    if has_ctrl_or_space(explicit_user):
+        sys.stderr.write("ERROR: BookStack AF_CONFIG_USER must not contain whitespace or control characters\n")
+        sys.exit(1)
+    if explicit_user.lower() == "admin@admin.com":
+        sys.stderr.write("ERROR: Refusing to configure BookStack with the insecure default admin email (admin@admin.com)\n")
+        sys.exit(1)
+    if "@" in explicit_user:
+        if not is_valid_email(explicit_user):
+            sys.stderr.write("ERROR: BookStack AF_CONFIG_USER is not a valid email address (minimum 5 characters)\n")
+            sys.exit(1)
+        admin_email = explicit_user
+        admin_name = sanitize_name(explicit_user.split("@", 1)[0])
+    else:
+        local = re.sub(r"[^A-Za-z0-9._+-]", "", explicit_user).strip(".")
+        local = re.sub(r"\.{2,}", ".", local)
+        candidate = f"{local}@{email_domain}" if local else ""
+        if not is_valid_email(candidate):
+            sys.stderr.write("ERROR: BookStack AF_CONFIG_USER cannot form a valid admin email address\n")
+            sys.exit(1)
+        admin_email = candidate
+        admin_name = sanitize_name(explicit_user)
+elif master_user:
+    if "@" in master_user:
+        if is_valid_email(master_user):
+            admin_email = master_user
+            admin_name = sanitize_name(master_user.split("@", 1)[0])
+        else:
+            sys.stderr.write(
+                f"WARNING: MASTER_USER-derived BookStack admin email is invalid; falling back to admin@{email_domain}\n"
+            )
+            admin_email = f"admin@{email_domain}"
+            admin_name = "Admin"
+    else:
+        if has_ctrl_or_space(master_user):
+            sys.stderr.write(
+                f"WARNING: MASTER_USER contains whitespace/control characters; falling back to admin@{email_domain}\n"
+            )
+            admin_email = f"admin@{email_domain}"
+            admin_name = "Admin"
+        else:
+            local = re.sub(r"[^A-Za-z0-9._+-]", "", master_user).strip(".")
+            local = re.sub(r"\.{2,}", ".", local)
+            candidate = f"{local}@{email_domain}" if local else ""
+            if is_valid_email(candidate):
+                admin_email = candidate
+                admin_name = sanitize_name(master_user)
+            else:
+                sys.stderr.write(
+                    f"WARNING: MASTER_USER-derived BookStack admin email is invalid; falling back to admin@{email_domain}\n"
+                )
+                admin_email = f"admin@{email_domain}"
+                admin_name = "Admin"
+else:
+    admin_email = f"admin@{email_domain}"
+    admin_name = "Admin"
+
+if not is_valid_email(admin_email):
+    admin_email = "admin@bookstack.local"
+if len(admin_name) < 2 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in admin_name):
+    admin_name = "Admin"
+
+print(admin_email)
+print(admin_name)
+PYEOF
+    )" || exit 1
+    mapfile -t BS_ADMIN_PARTS <<< "$BS_RESOLVED_ADMIN"
+    if (( ${#BS_ADMIN_PARTS[@]} != 2 )) || [[ -z "${BS_ADMIN_PARTS[0]:-}" || -z "${BS_ADMIN_PARTS[1]:-}" ]]; then
+        print_error "Failed to validate BookStack initial admin identity"
+        exit 1
+    fi
+    BS_ADMIN_EMAIL="${BS_ADMIN_PARTS[0]}"
+    BS_ADMIN_NAME="${BS_ADMIN_PARTS[1]}"
+fi
+
+# Preflight disk headroom check BEFORE mutating any host packages, DB, or runtime files (R3-7, R3-12, R4-5, R4-6, R5-4).
+# Measure live code size (excluding symlinked/legacy uploads/themes and www-data-writable ephemeral runtime dirs)
+# and any legacy data awaiting one-time migration into /var/lib/bookstack using streaming O_NOFOLLOW walks
+# (200k cap on code only; ephemeral runtime dirs skipped and user data uncapped so www-data cannot DoS updates).
+BS_SIZE_LINES="$(python3 -I - /var/www/bookstack /var/www <<'PYEOF'
+import errno, glob, math, os, stat, sys
+
+app_root, www_root = sys.argv[1], sys.argv[2]
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+MAX_DEPTH = 64
+MAX_ENTRIES = 200000
+
+def iterative_dir_bytes(root_path, excluded_rel=(), *, max_entries=MAX_ENTRIES):
+    if not os.path.lexists(root_path):
+        return 0
+    rst = os.lstat(root_path)
+    if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+        return 0
+    excluded = frozenset(excluded_rel)
+    total = 0
+    seen = 0
+    root_fd = os.open(root_path, DIR_FLAGS)
+    stack = []
+    try:
+        stack.append((root_fd, "", 0, os.scandir(root_fd)))
+        while stack:
+            cur_fd, rel_prefix, depth, it = stack[-1]
+            try:
+                entry = next(it)
+            except StopIteration:
+                stack.pop()
+                it.close()
+                os.close(cur_fd)
+                continue
+            name = entry.name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if rel in excluded:
+                continue
+            seen += 1
+            if max_entries is not None and seen > max_entries:
+                raise SystemExit(f"ERROR: BookStack tree entry count exceeds safety limit ({max_entries}) during disk sizing at: {rel}")
+            try:
+                lst = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(lst.st_mode):
+                if depth + 1 > MAX_DEPTH:
+                    raise SystemExit(f"ERROR: BookStack directory nesting exceeds safety limit ({MAX_DEPTH}) during disk sizing at: {rel}")
+                try:
+                    cfd = os.open(name, DIR_FLAGS, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+                        continue
+                    raise
+                try:
+                    cit = os.scandir(cfd)
+                except BaseException:
+                    os.close(cfd)
+                    raise
+                stack.append((cfd, rel, depth + 1, cit))
+            elif stat.S_ISREG(lst.st_mode):
+                total += lst.st_size
+    finally:
+        while stack:
+            fd_c, _, _, it_c = stack.pop()
+            it_c.close()
+            os.close(fd_c)
+    return total
+
+ephemeral_rel = (
+    "storage/app",
+    "storage/backups",
+    "storage/clockwork",
+    "storage/fonts",
+    "storage/framework",
+    "storage/logs",
+    "bootstrap/cache",
+)
+code_bytes = iterative_dir_bytes(
+    app_root,
+    excluded_rel=("storage/uploads", "public/uploads", "themes") + ephemeral_rel,
+    max_entries=MAX_ENTRIES,
+)
+migrate_bytes = 0
+for rel in ("storage/uploads", "public/uploads", "themes"):
+    p = os.path.join(app_root, rel)
+    if os.path.lexists(p):
+        st = os.lstat(p)
+        if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode):
+            migrate_bytes += iterative_dir_bytes(p, max_entries=None)
+for pattern in (".bookstack-payload-hold.*", ".bookstack-payload-rb.*"):
+    for cand in sorted(glob.glob(os.path.join(www_root, pattern))):
+        migrate_bytes += iterative_dir_bytes(cand, max_entries=None)
+
+def to_mb(b):
+    return math.ceil(b / (1024 * 1024)) if b > 0 else 0
+
+print(to_mb(code_bytes))
+print(to_mb(migrate_bytes))
+PYEOF
+)" || exit 1
+mapfile -t BS_SIZE_ARR <<< "$BS_SIZE_LINES"
+BS_LIVE_NON_UPLOAD_MB="${BS_SIZE_ARR[0]:-0}"
+BS_LEGACY_MIGRATE_MB="${BS_SIZE_ARR[1]:-0}"
+[[ "$BS_LIVE_NON_UPLOAD_MB" =~ ^[0-9]+$ ]] || BS_LIVE_NON_UPLOAD_MB=0
+[[ "$BS_LEGACY_MIGRATE_MB" =~ ^[0-9]+$ ]] || BS_LEGACY_MIGRATE_MB=0
+
+# Query BookStack DB size estimate (information_schema.TABLES) on existing installs for dump headroom (R3-7).
+BS_DB_ESTIMATE_MB=0
+if [[ "$EXISTING_INSTALL" == 1 ]] && command_exists mysql; then
+    if configured_database_connection "$BS_DB_TYPE" "$BS_DB_ENDPOINT" "$BS_DB_USER" 2>/dev/null; then
+        bs_raw_db_mb="$(MYSQL_PWD="$BS_DB_PASSWORD" mysql "${AF_DATABASE_ARGS[@]}" -Nse \
+            "SELECT COALESCE(CEIL(SUM(data_length + index_length) / 1048576), 0) FROM information_schema.TABLES WHERE table_schema='${BS_DB_NAME}';" 2>/dev/null | head -n 1 || true)"
+        bs_raw_db_mb="${bs_raw_db_mb%%.*}"
+        if [[ "$bs_raw_db_mb" =~ ^[0-9]+$ ]]; then
+            BS_DB_ESTIMATE_MB="$bs_raw_db_mb"
+        fi
+    fi
+fi
+
+# R4-6 / R5-6: Account for shallow app+vendor fetches and staging in preflight (no persistent Composer cache).
+BS_RECOVERY_ROOT="$(af_resolve_recovery_root)"
+BS_MIN_FREE_MB=$(( 1024 + BS_LIVE_NON_UPLOAD_MB * 2 ))
+if ! check_disk_space /var/www "$BS_MIN_FREE_MB"; then
+    if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+        af_write_failure_receipt 28 "preflight_capacity" "Insufficient free disk space on /var/www for BookStack source build and staging (requires >= ${BS_MIN_FREE_MB} MiB)"
+    fi
+    print_error "BookStack requires at least ${BS_MIN_FREE_MB} MiB free disk space on /var/www for staging and shallow vendor fetch"
+    exit 1
+fi
+BS_RECOVERY_MIN_FREE_MB=$(( BS_LIVE_NON_UPLOAD_MB + BS_DB_ESTIMATE_MB * 2 + 256 ))
+if ! check_disk_space "$BS_RECOVERY_ROOT" "$BS_RECOVERY_MIN_FREE_MB"; then
+    if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+        af_write_failure_receipt 28 "preflight_capacity" "Insufficient free disk space on ${BS_RECOVERY_ROOT} for BookStack recovery backup (requires >= ${BS_RECOVERY_MIN_FREE_MB} MiB)"
+    fi
+    print_error "BookStack requires at least ${BS_RECOVERY_MIN_FREE_MB} MiB free disk space on ${BS_RECOVERY_ROOT} for recovery backup and database dump"
+    exit 1
+fi
+BS_VARLIB_MIN_FREE_MB=$(( BS_DB_ESTIMATE_MB * 2 + BS_LEGACY_MIGRATE_MB + 128 ))
+if ! check_disk_space /var/lib/bookstack "$BS_VARLIB_MIN_FREE_MB"; then
+    if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+        af_write_failure_receipt 28 "preflight_capacity" "Insufficient free disk space on /var/lib/bookstack for BookStack data/dumps (requires >= ${BS_VARLIB_MIN_FREE_MB} MiB)"
+    fi
+    print_error "BookStack requires at least ${BS_VARLIB_MIN_FREE_MB} MiB free disk space on /var/lib/bookstack for persistent data and database backup copies"
+    exit 1
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME}..."
+report_progress 10 "Installing Apache, database client/server, Composer, and PHP >= 8.3 extensions for BookStack..."
+
+# Detect whether a MySQL/MariaDB/Percona server is already installed so we never apt-replace it.
+BS_EXISTING_DB_SERVER=false
+BS_DB_SERVICE=""
+for db_pkg in mariadb-server mariadb-server-core mysql-server mysql-server-8.0 mysql-server-8.4 mysql-community-server percona-server-server default-mysql-server; do
+    if command_exists dpkg-query; then
+        pkg_status="$(dpkg-query -W -f='${Status}\n' "$db_pkg" 2>/dev/null || true)"
+        if [[ "$pkg_status" == "install ok installed" ]]; then
+            BS_EXISTING_DB_SERVER=true
+            case "$db_pkg" in
+                mariadb-*) BS_DB_SERVICE="mariadb" ;;
+                mysql-*|percona-*) BS_DB_SERVICE="mysql" ;;
+            esac
+            break
+        fi
+    fi
+done
+if [[ "$BS_EXISTING_DB_SERVER" == false && ( -x /usr/sbin/mysqld || -x /usr/sbin/mariadbd ) ]]; then
+    BS_EXISTING_DB_SERVER=true
+    if [[ -x /usr/sbin/mariadbd ]]; then
+        BS_DB_SERVICE="mariadb"
+    else
+        BS_DB_SERVICE="mysql"
+    fi
+fi
+
+BS_DB_APT_PKGS=()
+if [[ "$BS_EXISTING_DB_SERVER" == false ]]; then
+    BS_DB_APT_PKGS=(mariadb-server)
+    BS_DB_SERVICE="mariadb"
+elif ! command_exists mysql; then
+    BS_DB_APT_PKGS=(default-mysql-client)
+fi
+
+# BookStack v26.12.1 composer.json requires "php": "^8.3.0" (supports PHP 8.3-8.5).
+BS_PHP_VER=""
+BS_PHP_BIN="php"
+BS_PHP_USE_FPM=false
+for candidate_ver in 8.4 8.5 8.3; do
+    if [[ -x "/usr/bin/php${candidate_ver}" ]]; then
+        BS_PHP_VER="$candidate_ver"
+        break
+    fi
+done
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+if [[ -z "$BS_PHP_VER" ]] && command_exists apt-cache; then
+    for candidate_ver in 8.4 8.5 8.3; do
+        candidate_pkg="$(apt-cache policy "php${candidate_ver}-cli" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+        if [[ -n "$candidate_pkg" && "$candidate_pkg" != "(none)" ]]; then
+            BS_PHP_VER="$candidate_ver"
+            break
+        fi
+    done
+    if [[ -z "$BS_PHP_VER" ]]; then
+        default_php_candidate="$(apt-cache policy php-cli 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+        if [[ -z "$default_php_candidate" || "$default_php_candidate" == "(none)" ]]; then
+            print_error "BookStack requires PHP ^8.3.0, but no php-cli candidate was found via APT"
+            exit 1
+        fi
+        default_php_no_epoch="${default_php_candidate#*:}"
+        if [[ "$default_php_no_epoch" =~ ^([0-9]+)\.([0-9]+) ]]; then
+            if (( 10#${BASH_REMATCH[1]} != 8 || 10#${BASH_REMATCH[2]} < 3 )); then
+                print_error "BookStack requires PHP ^8.3.0 (PHP 8.3-8.5), but APT only offers php-cli ${default_php_candidate}; enable a PHP 8.3+ repository before installing"
+                exit 1
+            fi
+        fi
+    fi
+fi
+
+BS_OTHER_MOD_PHP=false
+for mod_php_load in /etc/apache2/mods-enabled/php*.load; do
+    [[ -e "$mod_php_load" ]] || continue
+    if [[ -z "$BS_PHP_VER" || "${mod_php_load##*/}" != "php${BS_PHP_VER}.load" ]]; then
+        BS_OTHER_MOD_PHP=true
+        break
+    fi
+done
+
+if [[ -n "$BS_PHP_VER" ]]; then
+    if [[ "$BS_OTHER_MOD_PHP" == true || -e /etc/apache2/mods-enabled/mpm_event.load || -e /etc/apache2/mods-enabled/mpm_worker.load || -e "/etc/apache2/conf-enabled/php${BS_PHP_VER}-fpm.conf" || -x "/usr/sbin/php-fpm${BS_PHP_VER}" || -S "/run/php/php${BS_PHP_VER}-fpm.sock" ]]; then
+        BS_PHP_USE_FPM=true
+    elif command_exists apt-cache; then
+        fpm_candidate="$(apt-cache policy "php${BS_PHP_VER}-fpm" 2>/dev/null | awk '/Candidate:/ {print $2; exit}' || true)"
+        if [[ -n "$fpm_candidate" && "$fpm_candidate" != "(none)" && ! -e /etc/apache2/mods-enabled/mpm_prefork.load ]]; then
+            BS_PHP_USE_FPM=true
+        fi
+    fi
+    BS_PHP_SAPI_PKG="libapache2-mod-php${BS_PHP_VER}"
+    if [[ "$BS_PHP_USE_FPM" == true ]]; then
+        BS_PHP_SAPI_PKG="php${BS_PHP_VER}-fpm"
+    fi
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
+        apache2 ${BS_DB_APT_PKGS[@]+"${BS_DB_APT_PKGS[@]}"} "${BS_PHP_SAPI_PKG}" \
+        "php${BS_PHP_VER}-cli" "php${BS_PHP_VER}-mysql" "php${BS_PHP_VER}-gd" \
+        "php${BS_PHP_VER}-curl" "php${BS_PHP_VER}-zip" "php${BS_PHP_VER}-xml" \
+        "php${BS_PHP_VER}-mbstring" "php${BS_PHP_VER}-intl" "php${BS_PHP_VER}-ldap" \
+        composer git unzip curl openssl ca-certificates
+    if [[ -x "/usr/bin/php${BS_PHP_VER}" ]]; then
+        BS_PHP_BIN="/usr/bin/php${BS_PHP_VER}"
+    fi
+else
+    if [[ "$BS_OTHER_MOD_PHP" == true || -e /etc/apache2/mods-enabled/mpm_event.load || -e /etc/apache2/mods-enabled/mpm_worker.load ]]; then
+        BS_PHP_USE_FPM=true
+        BS_PHP_SAPI_PKG="php-fpm"
+    else
+        BS_PHP_SAPI_PKG="libapache2-mod-php"
+    fi
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
+        apache2 ${BS_DB_APT_PKGS[@]+"${BS_DB_APT_PKGS[@]}"} "${BS_PHP_SAPI_PKG}" \
+        php php-cli php-mysql php-gd php-curl php-zip php-xml php-mbstring php-intl php-ldap \
+        composer git unzip curl openssl ca-certificates
+fi
+
+BS_PHP_V_OUT="$("${BS_PHP_BIN}" -v 2>/dev/null | head -n 1 || true)"
+if [[ ! "$BS_PHP_V_OUT" =~ ^PHP[[:space:]]+([0-9]+)\.([0-9]+) ]]; then
+    print_error "Unable to parse PHP version from '${BS_PHP_BIN} -v' (output: '${BS_PHP_V_OUT:-<empty>}'); BookStack requires PHP ^8.3.0; aborting before staging BookStack"
+    exit 1
+fi
+BS_PHP_MAJOR="${BASH_REMATCH[1]}"
+BS_PHP_MINOR="${BASH_REMATCH[2]}"
+if (( 10#$BS_PHP_MAJOR != 8 || 10#$BS_PHP_MINOR < 3 )); then
+    print_error "BookStack requires PHP ^8.3.0 (found ${BS_PHP_V_OUT}); aborting before staging BookStack"
+    exit 1
+fi
+# Always align BS_PHP_VER with the actual CLI PHP that runs Composer and artisan migrations.
+BS_PHP_VER="${BS_PHP_MAJOR}.${BS_PHP_MINOR}"
+
+# Re-derive the web PHP handler for the current host state on every install/update.
+BS_OTHER_MOD_PHP=false
+for mod_php_load in /etc/apache2/mods-enabled/php*.load; do
+    [[ -e "$mod_php_load" ]] || continue
+    if [[ "${mod_php_load##*/}" != "php${BS_PHP_VER}.load" ]]; then
+        BS_OTHER_MOD_PHP=true
+        break
+    fi
+done
+if [[ "$BS_OTHER_MOD_PHP" == true || -e /etc/apache2/mods-enabled/mpm_event.load || -e /etc/apache2/mods-enabled/mpm_worker.load || -e "/etc/apache2/conf-enabled/php${BS_PHP_VER}-fpm.conf" || -x "/usr/sbin/php-fpm${BS_PHP_VER}" || -S "/run/php/php${BS_PHP_VER}-fpm.sock" ]]; then
+    BS_PHP_USE_FPM=true
+elif [[ -e "/etc/apache2/mods-enabled/php${BS_PHP_VER}.load" && -e /etc/apache2/mods-enabled/mpm_prefork.load ]]; then
+    BS_PHP_USE_FPM=false
+fi
+
+if ! command_exists composer; then
+    print_error "Composer is required to install BookStack dependencies but was not found after APT installation"
+    exit 1
+fi
+COMPOSER_BIN="$(command -v composer)"
+
+# Do NOT enable global /etc/apache2/conf-enabled/phpX.Y-fpm.conf (it would alter PHP routing for other vhosts);
+# scope the FPM SetHandler strictly to the BookStack VirtualHost, and prefer reload over restart of php-fpm.
+if [[ "$BS_PHP_USE_FPM" == true && -n "$BS_PHP_VER" && -x "/usr/sbin/php-fpm${BS_PHP_VER}" ]]; then
+    af_logged a2enmod proxy_fcgi setenvif
+    if systemctl is-active --quiet "php${BS_PHP_VER}-fpm"; then
+        af_logged systemctl enable "php${BS_PHP_VER}-fpm" || true
+        af_logged systemctl reload "php${BS_PHP_VER}-fpm"
+    else
+        af_logged systemctl enable --now "php${BS_PHP_VER}-fpm"
+    fi
+fi
+
+if [[ "$BS_EXISTING_DB_SERVER" == true ]]; then
+    if [[ -n "$BS_DB_SERVICE" ]] && systemctl is-active --quiet "$BS_DB_SERVICE" 2>/dev/null; then
+        :
+    elif systemctl is-active --quiet mariadb 2>/dev/null || systemctl is-active --quiet mysql 2>/dev/null; then
+        :
+    elif [[ -n "$BS_DB_SERVICE" ]]; then
+        af_logged systemctl enable --now "$BS_DB_SERVICE"
+    else
+        af_logged systemctl enable --now mysql || af_logged systemctl enable --now mariadb
+    fi
+else
+    af_logged systemctl enable --now mariadb
+fi
+af_logged systemctl enable --now apache2
+
+report_progress 25 "Checking MariaDB/MySQL state for BookStack..."
+if [[ "$EXISTING_INSTALL" == 0 ]]; then
+    if ! bs_existing_db="$(mysql -u root --host=localhost --protocol=SOCKET -Nse "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='bookstack';")"; then
+        print_error "Cannot query MariaDB/MySQL as root over local socket; aborting before staging BookStack"
+        exit 1
+    fi
+    if [[ -n "$bs_existing_db" ]]; then
+        print_error "BookStack database already exists without .env; restore its configuration before installing"
+        exit 1
+    fi
+    if ! bs_existing_user="$(mysql -u root --host=localhost --protocol=SOCKET -Nse "SELECT User FROM mysql.user WHERE User='bookstack';")"; then
+        print_error "Cannot query MariaDB/MySQL accounts as root over local socket; aborting before staging BookStack"
+        exit 1
+    fi
+    if [[ -n "$bs_existing_user" ]]; then
+        print_error "BookStack database account already exists without .env; refusing to adopt or reset it"
+        exit 1
+    fi
+fi
+
+# Dedicated unprivileged build user for git fetching (never www-data; removed on DELETE_DATA=true purge).
+# R4-2: Harden build account BEFORE the first fetch (kill any surviving processes, clear crontab,
+# add to /etc/cron.deny and /etc/at.deny, enforce /nonexistent home + nologin shell).
+bookstack_harden_build_account
+
+# R4-2 / R4-6: Remove any legacy persistent Composer VCS mirror cache (shallow fetches eliminate both
+# its ~1.2 GiB footprint and its mirror-hook persistence vector).
+if [[ -d "$BS_COMPOSER_CACHE_ROOT" && ! -L "$BS_COMPOSER_CACHE_ROOT" ]]; then
+    safe_rm_rf "$BS_COMPOSER_CACHE_ROOT"
+fi
+
+RUNTIME_BACKUP="$(af_create_recovery_backup_dir "af-web-runtime-bookstack-")"
+# User data (/var/lib/bookstack/{storage-uploads,public-uploads,themes}) and DB backups (/var/lib/bookstack/backups)
+# are NEVER included in RUNTIME_PATHS, so code swaps and rollbacks NEVER copy, move, or delete user uploads.
+RUNTIME_PATHS=(
+    "/var/www/bookstack"
+    "/etc/apache2/sites-available/bookstack.conf"
+    "/etc/apache2/sites-enabled/bookstack.conf"
+    "/etc/apache2/conf-available/aetherflow-bookstack-listen.conf"
+    "/etc/apache2/conf-enabled/aetherflow-bookstack-listen.conf"
+    "$BS_ENV_FILE"
+    "$BS_SCHEMA_VERSION_FILE"
+    "$BS_SOURCE_COMMIT_FILE"
+    "$BS_ENV_RECOVERY_FILE"
+    "$BS_CREDS_FILE"
+    "$BS_DB_OWNER_FILE"
+)
+APACHE_CONFIG_BACKED_UP=false
+RUNTIME_CHANGED=false
+INSTALL_COMMITTED=false
+CREATED_FRESH_DB=false
+CREATED_FRESH_DB_USER=false
+BUILD_PARENT=""
+BUILD_DIR=""
+STAGED_DIR=""
+ROOT_COMPOSER_HOME=""
+BS_OLD_MIGRATED_DIR=""
+BS_RECOVERED_HOLD_DIRS=()
+BS_VERIFIED_STALE_MIGRATED_DIRS=()
+BS_PREVIOUS_VERSION=""
+BOOKSTACK_VERSION=""
+ADMIN_SECRET_DIR=""
+APACHE_STOPPED=false
+RUNTIME_STOPPED=false
+AF_APACHE_QUIESCE_MODE=""
+AF_APACHE_IN_MAINTENANCE=false
+AF_APACHE_ACTIVATED_NEW_VHOST=false
+
+rollback_web_runtime() {
+    local status="$?" runtime_index runtime_path restore_failed=false quiesce_failed=false
+    trap - EXIT INT TERM
+    set +e
+    [[ -z "${ADMIN_SECRET_DIR:-}" ]] || rm -rf -- "$ADMIN_SECRET_DIR"
+    [[ -z "${ROOT_COMPOSER_HOME:-}" ]] || rm -rf -- "$ROOT_COMPOSER_HOME"
+    bookstack_kill_build_user_processes >/dev/null 2>&1 || true
+    if [[ "${INSTALL_COMMITTED:-false}" != true && "$status" -ne 0 && "$RUNTIME_CHANGED" == true ]]; then
+        if ! apache_app_quiesce_for_rollback "${PACKAGE_NAME}" "$APP_PORT" "/login" "$RUNTIME_BACKUP"; then
+            quiesce_failed=true
+            restore_failed=true
+            print_error "BookStack rollback quiesce failed (incomplete-rollback); recovery backup preserved at $RUNTIME_BACKUP"
+        fi
+        if [[ "$quiesce_failed" == false ]]; then
+            # User uploads live permanently in /var/lib/bookstack/{storage-uploads,public-uploads,themes},
+            # completely outside RUNTIME_PATHS; restoring /var/www/bookstack only restores code + symlinks.
+            for runtime_index in "${!RUNTIME_PATHS[@]}"; do
+                runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+                # If a legacy migration just switched .env into /var/lib/bookstack/.env before failure,
+                # preserve /var/lib/bookstack/.env if RUNTIME_BACKUP had no prior copy (so the switched symlink works).
+                if [[ "$runtime_path" == "$BS_ENV_FILE" && -n "${BS_OLD_MIGRATED_DIR:-}" && ! -e "$RUNTIME_BACKUP/$runtime_index" && -f "$BS_ENV_FILE" ]]; then
+                    continue
+                fi
+                safe_restore_path_from_backup "$RUNTIME_BACKUP/$runtime_index" "$runtime_path" || restore_failed=true
+            done
+            if [[ -f "$RUNTIME_BACKUP/database/.af-database-ready" ]]; then
+                if ! restore_configured_database "$RUNTIME_BACKUP/database" "$BS_DB_TYPE" "$BS_DB_NAME" "$BS_DB_ENDPOINT" "$BS_DB_USER" "$BS_DB_PASSWORD" ""; then
+                    restore_failed=true
+                    print_error "BookStack database recovery failed (incomplete-rollback); recovery backup preserved at $RUNTIME_BACKUP"
+                fi
+            fi
+            if [[ "$restore_failed" == false ]]; then
+                apache_app_resume_after_rollback "${PACKAGE_NAME}" "$RUNTIME_BACKUP" || restore_failed=true
+            fi
+        fi
+    elif [[ "${INSTALL_COMMITTED:-false}" != true && "$status" -ne 0 && ( "$APACHE_CONFIG_BACKED_UP" == true || "$APACHE_STOPPED" == true ) ]]; then
+        if [[ "$APACHE_CONFIG_BACKED_UP" == true ]]; then
+            for runtime_index in "${!RUNTIME_PATHS[@]}"; do
+                runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+                case "$runtime_path" in
+                    */etc/apache2/sites-*|*/etc/apache2/conf-*)
+                        safe_restore_path_from_backup "$RUNTIME_BACKUP/$runtime_index" "$runtime_path" || restore_failed=true
+                        ;;
+                esac
+            done
+        fi
+        if [[ "$restore_failed" == false ]]; then
+            apache_app_resume_after_rollback "${PACKAGE_NAME}" "$RUNTIME_BACKUP" || restore_failed=true
+        fi
+    fi
+    if [[ "${INSTALL_COMMITTED:-false}" != true && "$CREATED_FRESH_DB" == true ]]; then
+        af_logged mysql -u root --host=localhost --protocol=SOCKET -e 'DROP DATABASE IF EXISTS bookstack;' || restore_failed=true
+    fi
+    if [[ "${INSTALL_COMMITTED:-false}" != true && "$CREATED_FRESH_DB_USER" == true ]]; then
+        af_logged mysql -u root --host=localhost --protocol=SOCKET -e "DROP USER IF EXISTS 'bookstack'@'localhost';" || restore_failed=true
+    fi
+    [[ -z "${BUILD_PARENT:-}" ]] || rm -rf -- "$BUILD_PARENT"
+    [[ -z "${STAGED_DIR:-}" ]] || rm -rf -- "$STAGED_DIR"
+    if [[ "${INSTALL_COMMITTED:-false}" != true && -n "${BS_OLD_MIGRATED_DIR:-}" && -d "$BS_OLD_MIGRATED_DIR" ]]; then
+        print_warn "Previous legacy BookStack data copy preserved at ${BS_OLD_MIGRATED_DIR}; verified data also remains under ${BS_LIB_ROOT}"
+    fi
+    if [[ "$restore_failed" == true ]]; then
+        status=1
+        # Mark preserved recovery tree so automatic cleanups never delete it (R3-4),
+        # and copy any pre-update DB dump under /var/lib/bookstack/backups/ with a unique name.
+        if [[ -d "$RUNTIME_BACKUP" && ! -L "$RUNTIME_BACKUP" ]]; then
+            printf 'incomplete-rollback utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RUNTIME_BACKUP/.af-incomplete-rollback" 2>/dev/null || true
+            chmod 0600 "$RUNTIME_BACKUP/.af-incomplete-rollback" 2>/dev/null || true
+        fi
+        if [[ -f "$RUNTIME_BACKUP/database/database.sql" && ! -L "$RUNTIME_BACKUP/database/database.sql" ]]; then
+            local ir_ts ir_dump ir_meta
+            ir_ts="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+            ir_dump="${BS_BACKUPS_DIR}/incomplete-rollback-${ir_ts}-database.sql"
+            ir_meta="${BS_BACKUPS_DIR}/incomplete-rollback-${ir_ts}-metadata.txt"
+            bookstack_ensure_private_root_dir "$BS_BACKUPS_DIR" >/dev/null 2>&1 || true
+            bookstack_copy_regular_file_atomic "$RUNTIME_BACKUP/database/database.sql" "$ir_dump" 0600 root >/dev/null 2>&1 || true
+            AF_SECRET_PAYLOAD="$(printf 'timestamp_utc=%s\nprevious_version=%s\ntarget_version=%s\ndatabase=%s\nrecovery_dir=%s\n' \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${BS_PREVIOUS_VERSION:-unknown}" "${BOOKSTACK_VERSION:-unknown}" "${BS_DB_NAME:-unknown}" "$RUNTIME_BACKUP")"$'\n' \
+                bookstack_write_secret_file "$ir_meta" 0600 >/dev/null 2>&1 || true
+        fi
+        if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+            af_write_failure_receipt "$status" "rollback" "incomplete_rollback" \
+                "Rollback incomplete; recovery backup preserved at ${RUNTIME_BACKUP} (incomplete-rollback)"
+        fi
+        print_warn "Rollback incomplete; recovery backup preserved at ${RUNTIME_BACKUP} (incomplete-rollback)"
+    else
+        # Remove ONLY this run's recovery directory; NEVER auto-delete older recovery trees (R3-4).
+        if ! rm -rf -- "$RUNTIME_BACKUP"; then
+            status=1
+            if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+                af_write_failure_receipt "$status" "rollback" "incomplete_rollback" \
+                    "Rollback incomplete; recovery backup preserved at ${RUNTIME_BACKUP} (incomplete-rollback)"
+            fi
+            print_warn "Rollback incomplete; recovery backup preserved at ${RUNTIME_BACKUP} (incomplete-rollback)"
+        fi
+    fi
+    exit "$status"
+}
+trap rollback_web_runtime EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+bookstack_run_build_git() {
+    # R3-11 / R4-2: Run build-account git from / with non-writable HOME=/nonexistent,
+    # no global/system gitconfig, no hooks, no replace refs, and HTTPS-only protocol.
+    (
+        cd / && sudo -u "$BS_BUILD_USER" -- env \
+            "HOME=/nonexistent" \
+            "GIT_CONFIG_GLOBAL=/dev/null" \
+            "GIT_CONFIG_NOSYSTEM=1" \
+            "GIT_ATTR_NOSYSTEM=1" \
+            "GIT_NO_REPLACE_OBJECTS=1" \
+            "GIT_GRAFT_FILE=/dev/null" \
+            "GIT_CONFIG_COUNT=5" \
+            "GIT_CONFIG_KEY_0=core.hooksPath" \
+            "GIT_CONFIG_VALUE_0=/dev/null" \
+            "GIT_CONFIG_KEY_1=core.useReplaceRefs" \
+            "GIT_CONFIG_VALUE_1=false" \
+            "GIT_CONFIG_KEY_2=protocol.allow" \
+            "GIT_CONFIG_VALUE_2=never" \
+            "GIT_CONFIG_KEY_3=protocol.https.allow" \
+            "GIT_CONFIG_VALUE_3=always" \
+            "GIT_CONFIG_KEY_4=advice.graftFileDeprecated" \
+            "GIT_CONFIG_VALUE_4=false" \
+            git -c core.hooksPath=/dev/null "$@"
+    )
+}
+
+bookstack_stage_git_as_build_user() {
+    local rc=0
+    git() {
+        bookstack_run_build_git "$@"
+    }
+    git_stage_exact_revision "$@" || rc=$?
+    unset -f git
+    return "$rc"
+}
+
+report_progress 40 "Fetching BookStack release tag as ${BS_BUILD_USER}..."
+REPO_URL="https://github.com/BookStackApp/BookStack.git"
+mkdir -p /var/www
+# Root-owned parent (0750 root:bookstack-build) so www-data can never traverse or write into the build workspace.
+BUILD_PARENT="$(mktemp -d /var/www/.bookstack-build-parent.XXXXXX)"
+chown root:"$BS_BUILD_USER" "$BUILD_PARENT"
+chmod 0750 "$BUILD_PARENT"
+BUILD_DIR="${BUILD_PARENT}/src"
+install -d -m 0700 -o "$BS_BUILD_USER" -g "$BS_BUILD_USER" "$BUILD_DIR"
+
+BS_RESOLVED_TARGET=""
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    BS_RESOLVED_TARGET="$BS_TRIMMED_TARGET"
+else
+    # R5-5: Root resolves the latest stable release tag directly over HTTPS from GitHub API
+    # instead of trusting bookstack-build's ls-remote to pick the tag.
+    BS_RESOLVED_TARGET="$(bookstack_resolve_github_latest_release_tag)" || exit 1
+fi
+
+bookstack_stage_git_as_build_user "$REPO_URL" "$BUILD_DIR" "$BS_RESOLVED_TARGET"
+
+# R3-10: Require a resolved release tag (never an unresolved commit SHA).
+if [[ "${AF_STAGED_GIT_REF:-}" != refs/tags/* ]]; then
+    print_error "BookStack must be installed from a release tag (resolved ref '${AF_STAGED_GIT_REF:-unknown}' is not a tag)"
+    exit 1
+fi
+BS_TAG_NAME="${AF_STAGED_GIT_REF#refs/tags/}"
+if [[ -z "$BS_TAG_NAME" || "$BS_TAG_NAME" == -* || "$BS_TAG_NAME" == *".."* || ! "$BS_TAG_NAME" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+    print_error "Resolved BookStack release tag name is invalid: ${BS_TAG_NAME:-<empty>}"
+    exit 1
+fi
+BOOKSTACK_VERSION="${AF_STAGED_GIT_VERSION#release-}"
+BOOKSTACK_VERSION="${BOOKSTACK_VERSION#Release-}"
+BOOKSTACK_VERSION="${BOOKSTACK_VERSION#[vV]}"
+if [[ ! "$BOOKSTACK_VERSION" =~ ^[0-9]+(\.[0-9]+)+([._~+-][A-Za-z0-9.+~-]+)?$ ]]; then
+    print_error "Resolved BookStack release tag '${AF_STAGED_GIT_VERSION:-unknown}' did not yield a valid semantic version"
+    exit 1
+fi
+BS_REQ_NORM="${BS_RESOLVED_TARGET#release-}"
+BS_REQ_NORM="${BS_REQ_NORM#Release-}"
+BS_REQ_NORM="${BS_REQ_NORM#[vV]}"
+if [[ "$BS_TAG_NAME" != "$BS_RESOLVED_TARGET" && "$BOOKSTACK_VERSION" != "$BS_REQ_NORM" ]]; then
+    print_error "Resolved BookStack tag '${BS_TAG_NAME}' does not match expected target '${BS_RESOLVED_TARGET}'"
+    exit 1
+fi
+BS_STAGED_BUILD_COMMIT="${AF_STAGED_GIT_COMMIT,,}"
+if [[ ! "$BS_STAGED_BUILD_COMMIT" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    print_error "Resolved BookStack tag commit SHA is invalid: ${AF_STAGED_GIT_COMMIT:-unknown}"
+    exit 1
+fi
+
+# R4-2: Root independently resolves the release tag to its commit SHA over HTTPS via GitHub API
+# (dereferencing annotated tags) so the trust anchor NEVER depends on bookstack-build.
+BS_EXPECTED_APP_COMMIT="$(bookstack_resolve_github_tag_commit "$BS_TAG_NAME")" || exit 1
+if [[ "$BS_EXPECTED_APP_COMMIT" != "$BS_STAGED_BUILD_COMMIT" ]]; then
+    print_error "BookStack GitHub API tag '${BS_TAG_NAME}' resolved to ${BS_EXPECTED_APP_COMMIT}, which does not match build-staged commit ${BS_STAGED_BUILD_COMMIT}; aborting"
+    exit 1
+fi
+log_info "Verified BookStack ${BOOKSTACK_VERSION} (ref=${AF_STAGED_GIT_REF}, github_commit=${BS_EXPECTED_APP_COMMIT})"
+
+# Enforce downgrade protection against retained schema marker (survives retained uninstall)
+# and against any currently installed version (R5-5).
+if [[ "${AF_ALLOW_DOWNGRADE:-0}" != "1" ]]; then
+    if [[ -f "$BS_SCHEMA_VERSION_FILE" && ! -L "$BS_SCHEMA_VERSION_FILE" ]]; then
+        BS_RETAINED_SCHEMA_VER="$(safe_config_python "$BS_SCHEMA_VERSION_FILE" <<'PYEOF'
+import sys
+print(safe_read_text(sys.argv[1]).strip())
+PYEOF
+        )"
+        if [[ -n "$BS_RETAINED_SCHEMA_VER" ]] && ! deb_compare_versions "${BOOKSTACK_VERSION}" ge "${BS_RETAINED_SCHEMA_VER}"; then
+            print_error "Refusing to downgrade BookStack from retained schema version ${BS_RETAINED_SCHEMA_VER} to ${BOOKSTACK_VERSION}; set AF_ALLOW_DOWNGRADE=1 to override"
+            exit 1
+        fi
+    fi
+    BS_INSTALLED_VER=""
+    if [[ -f /var/www/bookstack/.af-version && ! -L /var/www/bookstack/.af-version ]]; then
+        BS_INSTALLED_VER="$(safe_config_python /var/www/bookstack/.af-version <<'PYEOF' || true
+import sys
+print(safe_read_text(sys.argv[1]).strip())
+PYEOF
+        )"
+    elif [[ -f /var/www/bookstack/version && ! -L /var/www/bookstack/version ]]; then
+        BS_INSTALLED_VER="$(safe_config_python /var/www/bookstack/version <<'PYEOF' || true
+import sys
+print(safe_read_text(sys.argv[1]).strip())
+PYEOF
+        )"
+        BS_INSTALLED_VER="${BS_INSTALLED_VER#release-}"
+        BS_INSTALLED_VER="${BS_INSTALLED_VER#Release-}"
+        BS_INSTALLED_VER="${BS_INSTALLED_VER#[vV]}"
+    fi
+    if [[ "$BS_INSTALLED_VER" =~ ^[0-9]+(\.[0-9]+)+([._~+-][A-Za-z0-9.+~-]+)?$ ]] && \
+        ! deb_compare_versions "${BOOKSTACK_VERSION}" ge "${BS_INSTALLED_VER}"; then
+        print_error "Refusing to downgrade BookStack from installed version ${BS_INSTALLED_VER} to ${BOOKSTACK_VERSION}; set AF_ALLOW_DOWNGRADE=1 to override"
+        exit 1
+    fi
+fi
+
+# R3-1 / R3-5 / R4-1: Kill all build-account processes and lock BUILD_PARENT before root touches the object store.
+# Root NEVER runs git inside BUILD_DIR; it copies ONLY objects/ into a fresh root-owned bare repo,
+# verifies commit + fsck with replace refs disabled, and exports exact commit bytes into 0700 root:root STAGED_DIR.
+bookstack_kill_build_user_processes
+chown root:root "$BUILD_PARENT"
+chmod 0700 "$BUILD_PARENT"
+
+STAGED_DIR="$(mktemp -d /var/www/.bookstack-stage.XXXXXX)"
+chmod 0700 "$STAGED_DIR"
+
+bookstack_export_verified_git_commit "$BUILD_DIR" "$BS_EXPECTED_APP_COMMIT" "$STAGED_DIR" "app"
+
+# Record composer.lock SHA-256 and validate composer.json + all production packages strictly from the root-exported
+# STAGED_DIR (NEVER from build-user-writable BUILD_DIR).
+BS_ROOT_LOCK_SHA256="$(python3 -I - "$STAGED_DIR" <<'PYEOF'
+import hashlib, json, os, re, stat, sys
+
+staged_dir = sys.argv[1]
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(1)
+
+for req_file in ("composer.lock", "composer.json"):
+    p = os.path.join(staged_dir, req_file)
+    if not os.path.lexists(p):
+        fail(f"Exported BookStack release is missing {req_file}; refusing unpinned Composer install")
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        fail(f"Exported BookStack release {req_file} must be a single-link regular file")
+
+# Defense-in-depth: ensure composer.json does not redirect vendor-dir outside STAGED_DIR before root dump-autoload.
+cjson_path = os.path.join(staged_dir, "composer.json")
+cfd = os.open(cjson_path, FILE_FLAGS)
+try:
+    cst = os.fstat(cfd)
+    if not stat.S_ISREG(cst.st_mode) or cst.st_nlink != 1:
+        fail("Exported composer.json changed during open")
+    cjson = json.loads(os.fdopen(cfd, "rb").read().decode("utf-8"))
+except SystemExit:
+    raise
+except Exception as exc:
+    fail(f"Failed to parse exported composer.json: {exc}")
+if isinstance(cjson, dict):
+    cfg = cjson.get("config")
+    if isinstance(cfg, dict):
+        vdir = cfg.get("vendor-dir")
+        if vdir is not None and vdir != "vendor":
+            fail(f"Refusing non-default composer.json config.vendor-dir: {vdir!r}")
+
+lock_path = os.path.join(staged_dir, "composer.lock")
+lfd = os.open(lock_path, FILE_FLAGS)
+try:
+    fst = os.fstat(lfd)
+    if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+        fail("Exported composer.lock changed during open")
+    lock_bytes = os.fdopen(lfd, "rb").read()
+except SystemExit:
+    raise
+except Exception as exc:
+    fail(f"Failed to read exported composer.lock: {exc}")
+
+try:
+    lock = json.loads(lock_bytes.decode("utf-8"))
+except Exception as exc:
+    fail(f"Failed to parse exported composer.lock: {exc}")
+
+packages = lock.get("packages")
+if not isinstance(packages, list) or not packages:
+    fail("Exported composer.lock contains no production packages")
+
+pkg_name_re = re.compile(r"^[a-z0-9](?:[_.-]?[a-z0-9]+)*/[a-z0-9](?:[_.-]?[a-z0-9]+)*$")
+seen_names = set()
+for pkg in packages:
+    name = str(pkg.get("name", ""))
+    if not pkg_name_re.fullmatch(name):
+        fail(f"composer.lock contains unsafe package name: {name!r}")
+    if name in seen_names:
+        fail(f"composer.lock contains duplicate package entry: {name!r}")
+    seen_names.add(name)
+    source = pkg.get("source") or {}
+    if source.get("type") != "git":
+        fail(f"composer.lock entry {name} is not git-sourced")
+    ref = str(source.get("reference", ""))
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+        fail(f"composer.lock entry {name} lacks a pinned 40-char git source.reference")
+    url = str(source.get("url", ""))
+    if not url.startswith("https://") or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        fail(f"composer.lock entry {name} has non-HTTPS or unsafe source.url: {url!r}")
+
+print(hashlib.sha256(lock_bytes).hexdigest())
+PYEOF
+)" || exit 1
+if [[ ! "$BS_ROOT_LOCK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    print_error "Failed to compute composer.lock SHA-256 from exported BookStack tree"
+    exit 1
+fi
+log_info "Verified BookStack exported composer.lock sha256=${BS_ROOT_LOCK_SHA256}"
+
+# R4-6: Extract locked vendor specs strictly from root-exported STAGED_DIR/composer.lock,
+# then fetch each locked vendor commit shallowly (`git fetch --no-tags --depth=1 <url> <locked-sha>`)
+# as bookstack-build without full-history Composer clones or persistent VCS mirror caches.
+BS_VENDOR_SPECS="$(python3 -I - "$STAGED_DIR" "$BS_ROOT_LOCK_SHA256" <<'PYEOF'
+import hashlib, json, os, stat, sys
+
+staged_dir, expected_sha = sys.argv[1:3]
+lock_path = os.path.join(staged_dir, "composer.lock")
+fd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit("ERROR: Exported composer.lock is not a single-link regular file")
+    raw = os.fdopen(fd, "rb").read()
+except SystemExit:
+    raise
+if hashlib.sha256(raw).hexdigest() != expected_sha:
+    raise SystemExit("ERROR: Exported composer.lock SHA-256 mismatch before vendor fetch")
+lock = json.loads(raw.decode("utf-8"))
+for pkg in lock["packages"]:
+    ver = str(pkg.get("version", "")).replace("\t", "").replace("\n", "").replace("\r", "")
+    print(f"{pkg['name']}\t{pkg['source']['url']}\t{pkg['source']['reference'].lower()}\t{ver}")
+PYEOF
+)" || exit 1
+
+rm -rf -- "$BUILD_DIR"
+install -d -m 0700 -o "$BS_BUILD_USER" -g "$BS_BUILD_USER" "$BUILD_DIR" "${BUILD_DIR}/vendor"
+chown root:"$BS_BUILD_USER" "$BUILD_PARENT"
+chmod 0750 "$BUILD_PARENT"
+
+report_progress 55 "Shallow-fetching locked BookStack vendor commits as ${BS_BUILD_USER}..."
+while IFS=$'\t' read -r bs_pkg_name bs_pkg_url bs_pkg_ref bs_pkg_ver; do
+    [[ -n "$bs_pkg_name" ]] || continue
+    bs_vendor_src="${BUILD_DIR}/vendor/${bs_pkg_name}"
+    if ! af_logged bookstack_run_build_git init -q "$bs_vendor_src"; then
+        print_error "Failed to initialize shallow vendor fetch repo for ${bs_pkg_name}"
+        exit 1
+    fi
+    # R5-6: Bounded retry (3 attempts with backoff) on transient network errors per vendor fetch.
+    bs_fetch_ok=false
+    bs_fetch_attempt=1
+    while (( bs_fetch_attempt <= 3 )); do
+        if af_logged bookstack_run_build_git -C "$bs_vendor_src" fetch --no-tags --depth=1 -- "$bs_pkg_url" "$bs_pkg_ref"; then
+            bs_fetch_ok=true
+            break
+        fi
+        if [[ -n "$bs_pkg_ver" && "$bs_pkg_ver" != -* && "$bs_pkg_ver" != *".."* && "$bs_pkg_ver" =~ ^[A-Za-z0-9._+-]+$ ]] && \
+            af_logged bookstack_run_build_git -C "$bs_vendor_src" fetch --no-tags --depth=1 -- "$bs_pkg_url" "refs/tags/${bs_pkg_ver}"; then
+            bs_fetch_ok=true
+            break
+        fi
+        if (( bs_fetch_attempt < 3 )); then
+            print_warn "Transient failure shallow-fetching BookStack vendor ${bs_pkg_name}@${bs_pkg_ref} (attempt ${bs_fetch_attempt}/3); retrying..."
+            sleep "$bs_fetch_attempt"
+        fi
+        bs_fetch_attempt=$(( bs_fetch_attempt + 1 ))
+    done
+    if [[ "$bs_fetch_ok" != true ]]; then
+        print_error "Failed to shallow-fetch locked vendor commit ${bs_pkg_name}@${bs_pkg_ref} from ${bs_pkg_url} after 3 attempts"
+        exit 1
+    fi
+done <<< "$BS_VENDOR_SPECS"
+
+# Immediately kill all build-account processes and lock out bookstack-build from BUILD_PARENT
+# BEFORE root reads any vendor object store.
+bookstack_kill_build_user_processes
+chown root:root "$BUILD_PARENT"
+chmod 0700 "$BUILD_PARENT"
+
+# R3-1 / R3-5 / R4-1 / R4-6: For every vendor package pinned in STAGED_DIR/composer.lock, copy ONLY objects/
+# into a clean root-owned bare repo with root-written shallow=<locked-sha>, verify cat-file -e + fsck with
+# replace refs disabled, and export EXACTLY source.reference via git archive into STAGED_DIR/vendor/<name>.
+report_progress 62 "Verifying and exporting locked vendor commits into root-owned staging tree..."
+BS_VENDOR_EXPORT_SPECS="$(python3 -I - "$STAGED_DIR" "$BS_ROOT_LOCK_SHA256" <<'PYEOF'
+import hashlib, json, os, stat, sys
+
+staged_dir, expected_sha = sys.argv[1:3]
+lock_path = os.path.join(staged_dir, "composer.lock")
+fd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit("ERROR: Exported composer.lock is not a single-link regular file")
+    raw = os.fdopen(fd, "rb").read()
+except SystemExit:
+    raise
+if hashlib.sha256(raw).hexdigest() != expected_sha:
+    raise SystemExit("ERROR: Exported composer.lock SHA-256 mismatch before vendor export")
+lock = json.loads(raw.decode("utf-8"))
+for pkg in lock["packages"]:
+    print(f"{pkg['name']}\t{pkg['source']['reference'].lower()}")
+PYEOF
+)" || exit 1
+
+while IFS=$'\t' read -r bs_pkg_name bs_pkg_ref; do
+    [[ -n "$bs_pkg_name" ]] || continue
+    bs_vendor_src="${BUILD_DIR}/vendor/${bs_pkg_name}"
+    bs_vendor_dst="${STAGED_DIR}/vendor/${bs_pkg_name}"
+    if [[ ! -d "${bs_vendor_src}/.git" || -L "${bs_vendor_src}/.git" ]]; then
+        print_error "Vendor package ${bs_pkg_name} is missing a real vendor/${bs_pkg_name}/.git directory (symlink or gitfile rejected)"
+        exit 1
+    fi
+    bookstack_export_verified_git_commit "$bs_vendor_src" "$bs_pkg_ref" "$bs_vendor_dst" "vendor"
+done <<< "$BS_VENDOR_EXPORT_SPECS"
+
+# Delete build workspace completely now that every verified commit has been exported into STAGED_DIR.
+rm -rf -- "$BUILD_PARENT"
+BUILD_PARENT=""
+BUILD_DIR=""
+
+COMPOSER_CMD=("$COMPOSER_BIN")
+if head -n 1 "$COMPOSER_BIN" 2>/dev/null | grep -Eq 'php'; then
+    COMPOSER_CMD=("$BS_PHP_BIN" "$COMPOSER_BIN")
+fi
+
+# Write STAGED_DIR/vendor/composer/installed.json deterministically from the verified STAGED_DIR/composer.lock,
+# then run `composer dump-autoload --no-dev --optimize --no-plugins --no-scripts` inside root-owned STAGED_DIR.
+# Justification for running dump-autoload as root:
+#   - STAGED_DIR is 0700 root:root and contains exclusively cryptographically verified git-archive exports.
+#   - --no-plugins --no-scripts --no-interaction + COMPOSER_DISABLE_NETWORK=1 + empty root-owned COMPOSER_HOME
+#     ensures zero package code is executed (Composer only parses JSON and statically tokenizes PHP classmaps).
+#   - Running inside 0700 root:root STAGED_DIR prevents any unprivileged user from modifying generated autoloaders.
+python3 -I - "$STAGED_DIR" "$BS_ROOT_LOCK_SHA256" <<'PYEOF'
+import grp, hashlib, json, os, stat, sys
+
+staged_dir, expected_sha = sys.argv[1:3]
+is_root = os.geteuid() == 0
+www_gid = grp.getgrnam("www-data").gr_gid if is_root else -1
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+lock_path = os.path.join(staged_dir, "composer.lock")
+lfd = os.open(lock_path, FILE_FLAGS)
+try:
+    st = os.fstat(lfd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit("ERROR: Exported composer.lock is not a single-link regular file")
+    lock_bytes = os.fdopen(lfd, "rb").read()
+except SystemExit:
+    raise
+if hashlib.sha256(lock_bytes).hexdigest() != expected_sha:
+    raise SystemExit("ERROR: Exported composer.lock SHA-256 mismatch before writing installed.json")
+
+lock = json.loads(lock_bytes.decode("utf-8"))
+installed_packages = []
+for pkg in lock["packages"]:
+    entry = dict(pkg)
+    entry["installation-source"] = "source"
+    entry["install-path"] = f"../{pkg['name']}"
+    installed_packages.append(entry)
+
+composer_meta_dir = os.path.join(staged_dir, "vendor", "composer")
+os.makedirs(composer_meta_dir, mode=0o755, exist_ok=True)
+if is_root:
+    os.chown(os.path.join(staged_dir, "vendor"), 0, www_gid)
+    os.chown(composer_meta_dir, 0, www_gid)
+
+installed_path = os.path.join(composer_meta_dir, "installed.json")
+payload = (json.dumps({"packages": installed_packages, "dev": False, "dev-package-names": []}, indent=4) + "\n").encode("utf-8")
+dfd = os.open(installed_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+try:
+    view = memoryview(payload)
+    while view:
+        w = os.write(dfd, view)
+        if w <= 0:
+            raise OSError("short write")
+        view = view[w:]
+    if is_root:
+        os.fchown(dfd, 0, www_gid)
+    os.fchmod(dfd, 0o644)
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PYEOF
+
+mkdir -p /var/cache
+ROOT_COMPOSER_HOME="$(mktemp -d /var/cache/.af-bookstack-composer.XXXXXX)"
+chmod 0700 "$ROOT_COMPOSER_HOME"
+(
+    cd / && af_logged env \
+        "HOME=${ROOT_COMPOSER_HOME}" \
+        "COMPOSER_HOME=${ROOT_COMPOSER_HOME}" \
+        "COMPOSER_CACHE_DIR=${ROOT_COMPOSER_HOME}/cache" \
+        "COMPOSER_ALLOW_SUPERUSER=1" \
+        "COMPOSER_NO_INTERACTION=1" \
+        "COMPOSER_DISABLE_NETWORK=1" \
+        "COMPOSER_ROOT_VERSION=${BOOKSTACK_VERSION}" \
+        "GIT_CEILING_DIRECTORIES=/var/www" \
+        "${COMPOSER_CMD[@]}" dump-autoload \
+            --no-dev \
+            --optimize \
+            --no-plugins \
+            --no-scripts \
+            --no-interaction \
+            --working-dir="$STAGED_DIR" </dev/null
+)
+rm -rf -- "$ROOT_COMPOSER_HOME"
+ROOT_COMPOSER_HOME=""
+
+# Verify generated autoloader and wire the 4 permanent root-owned symlinks into STAGED_DIR
+# pointing to /var/lib/bookstack/{.env,storage-uploads,public-uploads,themes}.
+python3 -I - "$STAGED_DIR" "$BS_LIB_ROOT" <<'PYEOF'
+import grp, os, shutil, stat, sys
+
+staged_dir, lib_root = sys.argv[1:3]
+is_root = os.geteuid() == 0
+www_gid = grp.getgrnam("www-data").gr_gid if is_root else -1
+
+def assert_reg(path):
+    if not os.path.lexists(path):
+        raise SystemExit(f"ERROR: Missing expected Composer autoload artifact: {path}")
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit(f"ERROR: Unsafe Composer autoload artifact: {path}")
+
+assert_reg(os.path.join(staged_dir, "vendor", "autoload.php"))
+assert_reg(os.path.join(staged_dir, "vendor", "composer", "installed.json"))
+
+# Ensure parent directories inside STAGED_DIR exist before placing managed symlinks.
+for rel in ("storage", "public", "bootstrap", "bootstrap/cache"):
+    p = os.path.join(staged_dir, rel)
+    os.makedirs(p, mode=0o755, exist_ok=True)
+    if is_root:
+        os.chown(p, 0, www_gid)
+    os.chmod(p, 0o755)
+
+# Replace any empty upstream placeholder files/dirs at the 4 persistent mount points with root-owned symlinks.
+for rel, target in (
+    (".env", os.path.join(lib_root, ".env")),
+    ("storage/uploads", os.path.join(lib_root, "storage-uploads")),
+    ("public/uploads", os.path.join(lib_root, "public-uploads")),
+    ("themes", os.path.join(lib_root, "themes")),
+):
+    full = os.path.join(staged_dir, rel)
+    if os.path.lexists(full):
+        st = os.lstat(full)
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            shutil.rmtree(full)
+        else:
+            os.unlink(full)
+    os.symlink(target, full)
+
+if is_root:
+    os.chown(staged_dir, 0, www_gid)
+os.chmod(staged_dir, 0o755)
+PYEOF
+
+queue_app_version /var/www/bookstack/.af-version "${BOOKSTACK_VERSION}" "$STAGED_DIR" "$RUNTIME_BACKUP"
+
+report_progress 70 "Backing up current BookStack state and preparing database..."
+for runtime_index in "${!RUNTIME_PATHS[@]}"; do
+    runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+    case "$runtime_path" in
+        */etc/apache2/sites-*|*/etc/apache2/conf-*)
+            if [[ -e "$runtime_path" || -L "$runtime_path" ]]; then
+                cp -a -- "$runtime_path" "$RUNTIME_BACKUP/$runtime_index"
+            fi
+            ;;
+    esac
+done
+APACHE_CONFIG_BACKED_UP=true
+apache_app_enter_maintenance "${PACKAGE_NAME}" "$APP_PORT" "/login" "$RUNTIME_BACKUP"
+
+bookstack_validate_live_tree_no_symlinks /var/www/bookstack /var/lib/bookstack
+
+# One-time safe migration from legacy layout (/var/www/bookstack/{storage/uploads,public/uploads,themes,.env}
+# and any orphaned /var/www/.bookstack-payload-* hold dirs) into permanent /var/lib/bookstack/.
+# Runs copy -> verify (counts + sizes + SHA-256) -> switch (old copy preserved in BS_OLD_MIGRATED_DIR until commit).
+BS_MIG_JSON="$(bookstack_migrate_legacy_data_to_var_lib /var/www/bookstack /var/lib/bookstack /var/www)" || exit 1
+BS_OLD_MIGRATED_DIR="$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1]).get("old_migrated_dir",""))' "$BS_MIG_JSON")"
+mapfile -t BS_RECOVERED_HOLD_DIRS < <(python3 -I -c 'import json,sys
+for p in json.loads(sys.argv[1]).get("verified_hold_dirs", []):
+    print(p)' "$BS_MIG_JSON")
+mapfile -t BS_VERIFIED_STALE_MIGRATED_DIRS < <(python3 -I -c 'import json,sys
+for p in json.loads(sys.argv[1]).get("verified_stale_migrated_dirs", []):
+    print(p)' "$BS_MIG_JSON")
+
+for runtime_index in "${!RUNTIME_PATHS[@]}"; do
+    runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+    case "$runtime_path" in
+        */etc/apache2/sites-*|*/etc/apache2/conf-*) continue ;;
+    esac
+    if [[ -e "$runtime_path" || -L "$runtime_path" ]]; then
+        cp -a -- "$runtime_path" "$RUNTIME_BACKUP/$runtime_index"
+    fi
+done
+RUNTIME_CHANGED=true
+install -d -m 0755 /var/lib/bookstack
+
+if [[ -f /var/www/bookstack/.af-version && ! -L /var/www/bookstack/.af-version ]]; then
+    BS_PREVIOUS_VERSION="$(safe_config_python /var/www/bookstack/.af-version <<'PYEOF' || true
+import sys
+print(safe_read_text(sys.argv[1]).strip())
+PYEOF
+    )"
+fi
+
+if [[ "$EXISTING_INSTALL" -eq 1 ]]; then
+    if ! af_logged_stderr backup_configured_database "$RUNTIME_BACKUP/database" "$BS_DB_TYPE" "$BS_DB_NAME" "$BS_DB_ENDPOINT" "$BS_DB_USER" "$BS_DB_PASSWORD" ""; then
+        print_error "Cannot back up BookStack database; refusing to migrate"
+        exit 1
+    fi
+else
+    DB_PASS="$(python3 -I -c 'import secrets; print(secrets.token_hex(24))')"
+    APP_KEY="base64:$(python3 -I -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())')"
+    af_logged mysql -u root --host=localhost --protocol=SOCKET -e 'CREATE DATABASE bookstack CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'
+    CREATED_FRESH_DB=true
+    af_logged mysql -u root --host=localhost --protocol=SOCKET <<EOF
+CREATE USER 'bookstack'@'localhost' IDENTIFIED BY '${DB_PASS}';
+EOF
+    CREATED_FRESH_DB_USER=true
+    af_logged mysql -u root --host=localhost --protocol=SOCKET <<EOF
+GRANT ALL PRIVILEGES ON bookstack.* TO 'bookstack'@'localhost';
+FLUSH PRIVILEGES;
+EOF
+    AF_BOOKSTACK_DB_PASS="$DB_PASS" bookstack_database_ownership create \
+        "$BS_DB_OWNER_FILE" mysql bookstack localhost 3306 bookstack /var/lib/bookstack
+fi
+
+# Atomic code-only swap: user data lives permanently under /var/lib/bookstack and STAGED_DIR already
+# contains the 4 root-owned symlinks, so replace_app_tree never copies or moves user uploads.
+replace_app_tree "$STAGED_DIR" /var/www/bookstack
+STAGED_DIR=""
+
+# Keep at most ONE previous application code tree backup (contains only symlinks, never user uploads).
+prune_app_archive_backups /var/www/bookstack "" "" 1
+
+if [[ "$EXISTING_INSTALL" == 0 ]]; then
+    BS_ENV_CONTENT="$(cat <<EOF
+APP_ENV=production
+APP_DEBUG=false
+APP_KEY=${APP_KEY}
+APP_URL=${BS_APP_URL}
+APP_PROXIES=127.0.0.1,::1
+
+DB_CONNECTION=mysql
+DB_HOST=localhost
+DB_PORT=3306
+DB_DATABASE=bookstack
+DB_USERNAME=bookstack
+DB_PASSWORD=${DB_PASS}
+
+STORAGE_TYPE=local
+MAIL_DRIVER=sendmail
+MAIL_FROM_NAME="BookStack"
+MAIL_FROM=bookstack@${BS_EMAIL_DOMAIN}
+EOF
+)"
+    AF_SECRET_PAYLOAD="${BS_ENV_CONTENT}"$'\n' bookstack_write_secret_file "$BS_ENV_FILE" 0640
+    # Save a private root-only copy alongside the database ownership record so a retry after an
+    # interrupted post-script af-runner fresh-install rollback can converge without stranding the DB.
+    bookstack_ensure_private_root_dir "$BS_BACKUPS_DIR"
+    AF_SECRET_PAYLOAD="${BS_ENV_CONTENT}"$'\n' bookstack_write_secret_file "$BS_ENV_RECOVERY_FILE" 0600
+    unset BS_ENV_CONTENT
+elif [[ "$BS_RECOVERED_ENV_FROM_BACKUP" == true ]]; then
+    bookstack_copy_regular_file_atomic "$BS_ENV_RECOVERY_FILE" "$BS_ENV_FILE" 0640 www-data
+fi
+
+if [[ "$EXISTING_INSTALL" == 1 && -n "$BASE_DOMAIN" ]]; then
+    # On update/reinstall, upgrade APP_URL from loopback/localhost fallback to https://bookstack.<domain>,
+    # while never overriding an operator-customized APP_URL.
+    safe_config_python "$BS_ENV_FILE" "$BS_APP_URL" <<'PYEOF'
+import re, sys
+
+env_path, target_url = sys.argv[1], sys.argv[2]
+existing = safe_read_text(env_path)
+lines = existing.splitlines(keepends=True)
+changed = False
+loopback_re = re.compile(r"^https?://(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?/?$", re.IGNORECASE)
+
+for idx, line in enumerate(lines):
+    m = re.match(r"^(\s*(?:export\s+)?APP_URL\s*=\s*)(.*?)(\r?\n)?$", line)
+    if not m:
+        continue
+    prefix, raw_val, nl = m.group(1), m.group(2).strip(), m.group(3) or "\n"
+    val = raw_val
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        val = val[1:-1]
+    elif " #" in val:
+        val = val.split(" #", 1)[0].rstrip()
+    if loopback_re.fullmatch(val):
+        lines[idx] = f"{prefix}{target_url}{nl}"
+        changed = True
+
+if changed:
+    safe_write_text(env_path, "".join(lines), 0o640)
+PYEOF
+fi
+
+# Ownership & permission hardening via iterative fd-based O_NOFOLLOW helper (depth/entry capped):
+# - Code tree, receipts, /var/lib/bookstack, and symlink parent dirs are root:www-data (not writable by www-data).
+# - /var/lib/bookstack/.env is 0640 root:www-data (readable by PHP, immutable to www-data).
+# - Permanent data dirs (/var/lib/bookstack/{storage-uploads,public-uploads,themes}) and ephemeral runtime
+#   subdirs (storage/{app,backups,clockwork,fonts,framework,logs}, bootstrap/cache) are www-data:www-data.
+bookstack_prepare_and_harden_tree /var/www/bookstack /var/lib/bookstack
+
+report_progress 80 "Running BookStack package discovery and database migrations..."
+( cd / && af_logged sudo -u www-data "${BS_PHP_BIN}" /var/www/bookstack/artisan package:discover --no-interaction </dev/null )
+( cd / && af_logged sudo -u www-data "${BS_PHP_BIN}" /var/www/bookstack/artisan migrate --force --no-interaction </dev/null )
+
+if [[ "$EXISTING_INSTALL" == 0 ]]; then
+    ADMIN_EMAIL="$BS_ADMIN_EMAIL"
+    ADMIN_NAME="$BS_ADMIN_NAME"
+
+    BS_EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+    if [[ -n "$BS_EXPLICIT_PASS" ]]; then
+        ADMIN_PASS="$BS_EXPLICIT_PASS"
+    elif [[ -n "${MASTER_PASS:-}" ]] && AF_BS_MASTER_PASS="${MASTER_PASS}" python3 -I - <<'PYEOF'
+import os, sys
+p = os.environ.get("AF_BS_MASTER_PASS", "")
+if (
+    len(p) >= 8
+    and p.strip()
+    and p.lower() not in ("password", "adminadmin")
+    and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in p)
+):
+    sys.exit(0)
+sys.exit(1)
+PYEOF
+    then
+        ADMIN_PASS="${MASTER_PASS}"
+    else
+        ADMIN_PASS="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))')"
+    fi
+    unset BS_EXPLICIT_PASS
+
+    ADMIN_SECRET_DIR="$(mktemp -d /tmp/af-bookstack-secret.XXXXXX)"
+    chmod 0700 "$ADMIN_SECRET_DIR"
+    ADMIN_SECRET_FILE="${ADMIN_SECRET_DIR}/admin.pass"
+    AF_SECRET_PAYLOAD="${ADMIN_PASS}" bookstack_write_secret_file "$ADMIN_SECRET_FILE" 0600
+    chown -hRP www-data:www-data "$ADMIN_SECRET_DIR"
+
+    ( cd / && af_logged sudo -u www-data "${BS_PHP_BIN}" -- "$ADMIN_SECRET_FILE" "$ADMIN_NAME" "$ADMIN_EMAIL" <<'PHPEOF'
+<?php
+$secretFile = $argv[1] ?? '';
+$adminName = $argv[2] ?? 'Admin';
+$adminEmail = $argv[3] ?? 'admin@bookstack.local';
+$password = @file_get_contents($secretFile);
+@unlink($secretFile);
+if ($password === false || trim($password) === '') {
+    fwrite(STDERR, "ERROR: Missing BookStack admin password secret\n");
+    exit(1);
+}
+$_SERVER['argv'] = [
+    '/var/www/bookstack/artisan',
+    'bookstack:create-admin',
+    '--initial',
+    '--no-interaction',
+    '--name=' . $adminName,
+    '--email=' . $adminEmail,
+    '--password=' . $password,
+];
+$_SERVER['argc'] = count($_SERVER['argv']);
+$argv = $_SERVER['argv'];
+$argc = $_SERVER['argc'];
+require '/var/www/bookstack/artisan';
+PHPEOF
+    )
+
+    rm -rf -- "$ADMIN_SECRET_DIR"
+    ADMIN_SECRET_DIR=""
+
+    BS_CREDS_CONTENT="$(cat <<EOF
+BookStack Admin Email: ${ADMIN_EMAIL}
+BookStack Admin Name: ${ADMIN_NAME}
+BookStack Admin Password: ${ADMIN_PASS}
+BookStack URL: ${BS_APP_URL}
+EOF
+)"
+    AF_SECRET_PAYLOAD="${BS_CREDS_CONTENT}"$'\n' bookstack_write_secret_file "$BS_CREDS_FILE" 0600
+    unset BS_CREDS_CONTENT ADMIN_PASS
+fi
+
+( cd / && af_logged sudo -u www-data "${BS_PHP_BIN}" /var/www/bookstack/artisan view:clear --no-interaction </dev/null )
+( cd / && af_logged sudo -u www-data "${BS_PHP_BIN}" /var/www/bookstack/artisan cache:clear --no-interaction </dev/null )
+
+report_progress 90 "Configuring Apache VirtualHost on port ${APP_PORT}..."
+configure_apache_app_listener "$PACKAGE_NAME" "$APP_PORT"
+
+BS_VHOST_HOST="127.0.0.1"
+if [[ "${AF_APACHE_LISTEN_ALL:-0}" == "1" ]]; then
+    BS_VHOST_HOST="0.0.0.0"
+fi
+BS_FPM_HANDLER_LINE=""
+if [[ "$BS_PHP_USE_FPM" == true && -n "$BS_PHP_VER" ]]; then
+    BS_FPM_HANDLER_LINE="SetHandler \"proxy:unix:/run/php/php${BS_PHP_VER}-fpm.sock|fcgi://localhost\""
+fi
+
+validate_config_paths /etc/apache2/sites-available/bookstack.conf
+if [[ -s /etc/apache2/sites-available/bookstack.conf ]]; then
+    safe_config_python /etc/apache2/sites-available/bookstack.conf "${BS_VHOST_HOST}" "${APP_PORT}" "${BS_FPM_HANDLER_LINE}" /var/www/bookstack/public /var/lib/bookstack/public-uploads <<'BS_VHOST_PYEOF'
+import re, sys
+path, vhost_host, port, fpm_handler, public_dir, lib_public_uploads = sys.argv[1:7]
+existing = safe_read_text(path)
+
+def _replace_vhost(match):
+    host, current_port = match.group(1), match.group(2)
+    if current_port == "443":
+        return match.group(0)
+    new_host = vhost_host if host in ("*", "0.0.0.0", "127.0.0.1") else host
+    return f"<VirtualHost {new_host}:{port}>"
+
+updated = re.sub(r"<VirtualHost\s+([^:>]+):([0-9]+)>", _replace_vhost, existing)
+if "ProxyFCGISetEnvIf" not in updated and "<VirtualHost" in updated:
+    fcgi_block = (
+        "    <IfModule proxy_fcgi_module>\n"
+        "        ProxyFCGIBackendType FPM\n"
+        '        ProxyFCGISetEnvIf "true" !PATH_TRANSLATED\n'
+        "    </IfModule>\n"
+    )
+    updated = re.sub(
+        r"(<VirtualHost\s+[^>]+>\r?\n)",
+        r"\1" + fcgi_block,
+        updated,
+        count=1,
+    )
+
+if fpm_handler:
+    handler_block = (
+        "        # BEGIN AF-BOOKSTACK-PHP-HANDLER\n"
+        "        <IfModule proxy_fcgi_module>\n"
+        '            <FilesMatch "\\.php$">\n'
+        f"                {fpm_handler}\n"
+        "            </FilesMatch>\n"
+        "        </IfModule>\n"
+        "        # END AF-BOOKSTACK-PHP-HANDLER\n"
+    )
+else:
+    handler_block = (
+        "        # BEGIN AF-BOOKSTACK-PHP-HANDLER\n"
+        "        # Using Apache mod_php handler\n"
+        "        # END AF-BOOKSTACK-PHP-HANDLER\n"
+    )
+
+marked_re = re.compile(
+    r"[ \t]*# BEGIN AF-BOOKSTACK-PHP-HANDLER\r?\n.*?# END AF-BOOKSTACK-PHP-HANDLER[ \t]*\r?\n?",
+    re.DOTALL,
+)
+legacy_fpm_re = re.compile(
+    r"[ \t]*<IfModule\s+proxy_fcgi_module>(?:(?!</IfModule>).)*?proxy:unix:[^\s\"']*php[0-9.]+-fpm\.sock(?:(?!</IfModule>).)*?</IfModule>[ \t]*\r?\n?",
+    re.DOTALL,
+)
+pub_dir_re = re.compile(
+    r"(<Directory\s+" + re.escape(public_dir) + r">)(.*?)(</Directory>)",
+    re.DOTALL,
+)
+
+if marked_re.search(updated):
+    updated = marked_re.sub(lambda _m: handler_block, updated, count=1)
+elif pub_dir_re.search(updated):
+    def _update_pub_dir(m):
+        head, body, tail = m.group(1), m.group(2), m.group(3)
+        if legacy_fpm_re.search(body):
+            body = legacy_fpm_re.sub(lambda _x: handler_block, body, count=1)
+        else:
+            body = "\n" + handler_block + body.lstrip("\r\n")
+        return head + body + tail
+    updated = pub_dir_re.sub(_update_pub_dir, updated, count=1)
+elif legacy_fpm_re.search(updated):
+    updated = legacy_fpm_re.sub(lambda _m: handler_block, updated, count=1)
+
+# R5-1: Options +FollowSymLinks on <Directory /var/www/bookstack/public> governs resolving the single
+# managed root-owned symlink public/uploads -> /var/lib/bookstack/public-uploads in Apache ap_directory_walk
+# (SymLinksIfOwnerMatch fails because symlink uid 0 != target uid www-data). <Directory .../public/uploads>
+# and <Directory .../public/uploads/*> both disable FollowSymLinks so symlinks planted anywhere inside
+# www-data-owned public-uploads (including its top level) are never followed.
+# Remove any legacy ineffective <Directory /var/lib/bookstack/public-uploads> block (Apache matches
+# <Directory> against the request path, not the symlink target; R4-7).
+pub_uploads_dir = public_dir + "/uploads"
+pub_uploads_sub = pub_uploads_dir + "/*"
+inert_lib_re = re.compile(
+    r"[ \t]*<Directory\s+" + re.escape(lib_public_uploads) + r">.*?</Directory>[ \t]*\r?\n?",
+    re.DOTALL,
+)
+updated = inert_lib_re.sub("", updated)
+
+if pub_uploads_dir not in updated and "</VirtualHost>" in updated:
+    uploads_block = (
+        f"    <Directory {pub_uploads_dir}>\n"
+        "        Options -Indexes -ExecCGI -FollowSymLinks\n"
+        "        AllowOverride None\n"
+        '        <FilesMatch "\\.ph(ar|p|tml|ps)$">\n'
+        "            SetHandler none\n"
+        "            Require all denied\n"
+        "        </FilesMatch>\n"
+        "        <IfModule mod_php.c>\n"
+        "            php_flag engine off\n"
+        "        </IfModule>\n"
+        "        <IfModule mod_php7.c>\n"
+        "            php_flag engine off\n"
+        "        </IfModule>\n"
+        "    </Directory>\n"
+    )
+    updated = updated.replace("</VirtualHost>", uploads_block + "</VirtualHost>", 1)
+else:
+    if "<IfModule mod_php8.c>" in updated:
+        updated = re.sub(
+            r"([ \t]*)<IfModule mod_php8\.c>\r?\n([ \t]*)php_flag engine off\r?\n[ \t]*</IfModule>",
+            r"\1<IfModule mod_php.c>\n\2php_flag engine off\n\1</IfModule>\n\1<IfModule mod_php7.c>\n\2php_flag engine off\n\1</IfModule>",
+            updated,
+        )
+    pub_up_re = re.compile(
+        r"(<Directory\s+" + re.escape(pub_uploads_dir) + r">)(.*?)(</Directory>)",
+        re.DOTALL,
+    )
+    def _ensure_no_follow_symlinks(m):
+        head, body, tail = m.group(1), m.group(2), m.group(3)
+        if "Options -Indexes -ExecCGI +FollowSymLinks\n" in body:
+            body = body.replace(
+                "Options -Indexes -ExecCGI +FollowSymLinks\n",
+                "Options -Indexes -ExecCGI -FollowSymLinks\n",
+                1,
+            )
+        elif "Options -Indexes -ExecCGI\n" in body:
+            body = body.replace(
+                "Options -Indexes -ExecCGI\n",
+                "Options -Indexes -ExecCGI -FollowSymLinks\n",
+                1,
+            )
+        return head + body + tail
+    updated = pub_up_re.sub(_ensure_no_follow_symlinks, updated, count=1)
+
+if pub_uploads_sub not in updated and "</VirtualHost>" in updated:
+    uploads_sub_block = (
+        f"    <Directory {pub_uploads_sub}>\n"
+        "        Options -FollowSymLinks -Indexes -ExecCGI\n"
+        "        AllowOverride None\n"
+        "    </Directory>\n"
+    )
+    updated = updated.replace("</VirtualHost>", uploads_sub_block + "</VirtualHost>", 1)
+
+if "LocationMatch" not in updated and "</VirtualHost>" in updated:
+    loc_block = (
+        '    <LocationMatch "(?i)^/uploads/.*\\.ph(ar|p|tml|ps)$">\n'
+        "        SetHandler none\n"
+        "        Require all denied\n"
+        "    </LocationMatch>\n"
+    )
+    updated = updated.replace("</VirtualHost>", loc_block + "</VirtualHost>", 1)
+
+if updated != existing:
+    safe_write_text(path, updated, 0o644)
+BS_VHOST_PYEOF
+else
+    if [[ -n "$BS_FPM_HANDLER_LINE" ]]; then
+        BS_PHP_HANDLER_BLOCK="$(cat <<EOF
+        # BEGIN AF-BOOKSTACK-PHP-HANDLER
+        <IfModule proxy_fcgi_module>
+            <FilesMatch "\.php$">
+                ${BS_FPM_HANDLER_LINE}
+            </FilesMatch>
+        </IfModule>
+        # END AF-BOOKSTACK-PHP-HANDLER
+EOF
+)"
+    else
+        BS_PHP_HANDLER_BLOCK="$(cat <<'EOF'
+        # BEGIN AF-BOOKSTACK-PHP-HANDLER
+        # Using Apache mod_php handler
+        # END AF-BOOKSTACK-PHP-HANDLER
+EOF
+)"
+    fi
+    # Options +FollowSymLinks on /var/www/bookstack/public governs resolving the single root-owned managed
+    # symlink public/uploads -> /var/lib/bookstack/public-uploads in Apache ap_directory_walk
+    # (SymLinksIfOwnerMatch fails because symlink uid 0 != target uid www-data).
+    # Both <Directory /var/www/bookstack/public/uploads> and <Directory /var/www/bookstack/public/uploads/*>
+    # disable FollowSymLinks so symlinks planted anywhere inside www-data-owned public-uploads (including its
+    # top level) are never followed (R5-1). PHP execution denial is enforced at two active layers:
+    # <Directory /var/www/bookstack/public/uploads> and <LocationMatch> (merged after <Directory>/<FilesMatch>).
+    write_config_file /etc/apache2/sites-available/bookstack.conf 0644 <<EOF
+<VirtualHost ${BS_VHOST_HOST}:${APP_PORT}>
+    DocumentRoot /var/www/bookstack/public
+    <IfModule proxy_fcgi_module>
+        ProxyFCGIBackendType FPM
+        ProxyFCGISetEnvIf "true" !PATH_TRANSLATED
+    </IfModule>
+    <Directory /var/www/bookstack/public>
+        Options -Indexes +FollowSymLinks
+        AllowOverride None
+        Require all granted
+${BS_PHP_HANDLER_BLOCK}
+        <IfModule mod_rewrite.c>
+            <IfModule mod_negotiation.c>
+                Options -MultiViews -Indexes
+            </IfModule>
+
+            RewriteEngine On
+
+            # Handle Authorization Header
+            RewriteCond %{HTTP:Authorization} .
+            RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+            # Redirect Trailing Slashes If Not A Folder...
+            RewriteCond %{REQUEST_FILENAME} !-d
+            RewriteCond %{REQUEST_URI} (.+)/$
+            RewriteRule ^ %1 [L,R=301]
+
+            # Handle Front Controller...
+            RewriteCond %{REQUEST_FILENAME} !-d
+            RewriteCond %{REQUEST_FILENAME} !-f
+            RewriteRule ^ index.php [L]
+        </IfModule>
+    </Directory>
+    <Directory /var/www/bookstack/public/uploads>
+        Options -Indexes -ExecCGI -FollowSymLinks
+        AllowOverride None
+        <FilesMatch "\.ph(ar|p|tml|ps)$">
+            SetHandler none
+            Require all denied
+        </FilesMatch>
+        <IfModule mod_php.c>
+            php_flag engine off
+        </IfModule>
+        <IfModule mod_php7.c>
+            php_flag engine off
+        </IfModule>
+    </Directory>
+    <Directory /var/www/bookstack/public/uploads/*>
+        Options -FollowSymLinks -Indexes -ExecCGI
+        AllowOverride None
+    </Directory>
+    <LocationMatch "(?i)^/uploads/.*\.ph(ar|p|tml|ps)$">
+        SetHandler none
+        Require all denied
+    </LocationMatch>
+</VirtualHost>
+EOF
+fi
+
+apache_app_activate_vhost "${PACKAGE_NAME}" "$RUNTIME_BACKUP"
+
+systemctl is-active --quiet apache2
+wait_for_apache_app_ready "${PACKAGE_NAME}" "$APP_PORT" "/login"
+if [[ -f /var/www/bookstack/app/Settings/StatusController.php && ! -L /var/www/bookstack/app/Settings/StatusController.php ]]; then
+    wait_for_apache_app_ready "${PACKAGE_NAME}" "$APP_PORT" "/status"
+fi
+
+# On successful update, retain the latest pre-update DB dump in root-only 0700 /var/lib/bookstack/backups
+# (mode 0600). Any incomplete-rollback-*-database.sql dumps from earlier incomplete rollbacks remain untouched (R3-4).
+if [[ "$EXISTING_INSTALL" == 1 && -f "$RUNTIME_BACKUP/database/database.sql" && ! -L "$RUNTIME_BACKUP/database/database.sql" ]]; then
+    bookstack_ensure_private_root_dir "$BS_BACKUPS_DIR"
+    bookstack_copy_regular_file_atomic "$RUNTIME_BACKUP/database/database.sql" "$BS_LAST_PREUPDATE_DB_DUMP" 0600 root
+    BS_PREUPDATE_META_TEXT="$(cat <<EOF
+timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+previous_version=${BS_PREVIOUS_VERSION:-unknown}
+target_version=${BOOKSTACK_VERSION}
+database=${BS_DB_NAME}
+host=${BS_DB_ENDPOINT}
+EOF
+)"
+    AF_SECRET_PAYLOAD="${BS_PREUPDATE_META_TEXT}"$'\n' bookstack_write_secret_file "$BS_LAST_PREUPDATE_META" 0600
+    unset BS_PREUPDATE_META_TEXT
+    log_info "Retained pre-update BookStack database backup at ${BS_LAST_PREUPDATE_DB_DUMP} (0600)"
+fi
+
+# Keep .env.recovery synchronized only when .env still matches installer database ownership; remove if stale.
+if [[ "$EXISTING_INSTALL" == 1 && -f "$BS_ENV_RECOVERY_FILE" && ! -L "$BS_ENV_RECOVERY_FILE" ]]; then
+    if [[ -f "$BS_DB_OWNER_FILE" && ! -L "$BS_DB_OWNER_FILE" ]] && \
+        AF_BOOKSTACK_DB_PASS="$BS_DB_PASSWORD" bookstack_database_ownership verify \
+            "$BS_DB_OWNER_FILE" "$BS_DB_TYPE" "$BS_DB_NAME" "$BS_DB_HOST" "${BS_DB_PORT:-3306}" "$BS_DB_USER" /var/lib/bookstack 2>/dev/null; then
+        bookstack_ensure_private_root_dir "$BS_BACKUPS_DIR"
+        bookstack_copy_regular_file_atomic "$BS_ENV_FILE" "$BS_ENV_RECOVERY_FILE" 0600 root
+    else
+        rm -f -- "$BS_ENV_RECOVERY_FILE"
+    fi
+fi
+
+commit_app_versions
+# Never lower .af-schema-version below the highest schema version ever applied (even under AF_ALLOW_DOWNGRADE=1),
+# and only write from a resolved semantic release tag version (R3-10).
+if [[ "$BOOKSTACK_VERSION" =~ ^[0-9]+(\.[0-9]+)+([._~+-][A-Za-z0-9.+~-]+)?$ ]]; then
+    BS_CURRENT_SCHEMA_VER=""
+    if [[ -f "$BS_SCHEMA_VERSION_FILE" && ! -L "$BS_SCHEMA_VERSION_FILE" ]]; then
+        BS_CURRENT_SCHEMA_VER="$(safe_config_python "$BS_SCHEMA_VERSION_FILE" <<'PYEOF' || true
+import sys
+print(safe_read_text(sys.argv[1]).strip())
+PYEOF
+        )"
+    fi
+    if [[ -z "$BS_CURRENT_SCHEMA_VER" ]] || deb_compare_versions "${BOOKSTACK_VERSION}" ge "${BS_CURRENT_SCHEMA_VER}"; then
+        printf '%s\n' "${BOOKSTACK_VERSION}" | write_config_file "$BS_SCHEMA_VERSION_FILE" 0644
+    fi
+fi
+if [[ -n "${BS_EXPECTED_APP_COMMIT:-}" ]]; then
+    printf '%s\n' "${BS_EXPECTED_APP_COMMIT}" | write_config_file "$BS_SOURCE_COMMIT_FILE" 0644
+fi
+write_lock "${PACKAGE_NAME}"
+INSTALL_COMMITTED=true
+RUNTIME_CHANGED=false
+
+# Only AFTER commit succeeds, remove old legacy copies that were copy+hash-verified into /var/lib/bookstack
+# using --one-file-system (R4-3, R4-4). Unverified leftovers are never deleted.
+if [[ -d "${BS_LIB_ROOT}/storage-uploads" && ! -L "${BS_LIB_ROOT}/storage-uploads" && \
+      -d "${BS_LIB_ROOT}/public-uploads" && ! -L "${BS_LIB_ROOT}/public-uploads" && \
+      -d "${BS_LIB_ROOT}/themes" && ! -L "${BS_LIB_ROOT}/themes" && \
+      -f "$BS_ENV_FILE" && ! -L "$BS_ENV_FILE" ]]; then
+    if [[ -n "${BS_OLD_MIGRATED_DIR:-}" && -d "$BS_OLD_MIGRATED_DIR" && ! -L "$BS_OLD_MIGRATED_DIR" ]]; then
+        if rm -rf --one-file-system -- "$BS_OLD_MIGRATED_DIR"; then
+            BS_OLD_MIGRATED_DIR=""
+        else
+            print_warn "Failed to remove migrated legacy BookStack directory ${BS_OLD_MIGRATED_DIR}; inspect for mounts or permissions and clean up manually."
+        fi
+    fi
+    if (( ${#BS_RECOVERED_HOLD_DIRS[@]} > 0 )); then
+        for bs_hold in "${BS_RECOVERED_HOLD_DIRS[@]}"; do
+            [[ -n "$bs_hold" && -d "$bs_hold" && ! -L "$bs_hold" ]] || continue
+            if rm -rf --one-file-system -- "$bs_hold"; then
+                log_info "Removed recovered BookStack hold directory: ${bs_hold}"
+            else
+                print_warn "Failed to remove recovered BookStack hold directory ${bs_hold}; inspect for mounts or permissions and clean up manually."
+            fi
+        done
+    fi
+    if (( ${#BS_VERIFIED_STALE_MIGRATED_DIRS[@]} > 0 )); then
+        for bs_stale in "${BS_VERIFIED_STALE_MIGRATED_DIRS[@]}"; do
+            [[ -n "$bs_stale" && -d "$bs_stale" && ! -L "$bs_stale" ]] || continue
+            if rm -rf --one-file-system -- "$bs_stale"; then
+                log_info "Removed verifiably migrated leftover BookStack directory: ${bs_stale}"
+            else
+                print_warn "Failed to remove leftover BookStack migration directory ${bs_stale}; inspect for mounts or permissions and clean up manually."
+            fi
+        done
+    fi
+fi
+
+if [[ "$EXISTING_INSTALL" == 0 ]]; then
+    report_progress 100 "BookStack installed on port ${APP_PORT}. Initial admin credentials saved to ${BS_CREDS_FILE}."
+else
+    report_progress 100 "BookStack updated on port ${APP_PORT}."
+fi
+log_info "${PACKAGE_NAME} installed successfully"

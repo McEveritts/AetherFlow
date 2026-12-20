@@ -593,7 +593,7 @@ af_emit_readiness_record() {
 }
 
 af_syncthing_listener_owned_by_unit() {
-    local unit="$1" port="$2" show_out="" main_pid="" cgroup="" line=""
+    local unit="$1" port="$2" connect_addr="${3:-}" show_out="" main_pid="" cgroup="" line=""
     systemctl is-active --quiet "$unit" || return 1
     show_out="$(systemctl show --property=MainPID --property=ControlGroup -- "$unit" 2>/dev/null || true)"
     while IFS= read -r line; do
@@ -602,12 +602,14 @@ af_syncthing_listener_owned_by_unit() {
             ControlGroup=*) cgroup="${line#ControlGroup=}" ;;
         esac
     done <<< "$show_out"
-    python3 -I - "$port" "$main_pid" "$cgroup" <<'PYEOF'
+    python3 -I - "$port" "$main_pid" "$cgroup" "$connect_addr" <<'PYEOF'
+import ipaddress
 import os
 import pathlib
+import struct
 import sys
 
-port_str, main_pid_str, cgroup = sys.argv[1:4]
+port_str, main_pid_str, cgroup, connect_addr = sys.argv[1:5]
 try:
     port = int(port_str)
 except ValueError:
@@ -662,26 +664,53 @@ if not allowed_pids:
     raise SystemExit(1)
 
 port_hex = f"{port:04X}"
-allowed_v4_hex = {"0100007F", "00000000"}
-allowed_v6_hex = (
-    "00000000000000000000000001000000",
-    "00000000000000000000000000000000",
-    "0000000000000000FFFF00000100007F",
-    "0000000000000000FFFF000000000000",
-)
 
-def _is_loopback_or_wildcard(ip_hex, is_v6):
-    upper = ip_hex.upper()
-    if is_v6:
-        if upper in allowed_v6_hex:
-            return True
-        if upper.startswith("0000000000000000FFFF0000") and upper.endswith("7F"):
-            return True
+# Optional 3rd argument: the address the caller will connect to. Without it (or for a
+# loopback / wildcard address) the relevant listeners are every loopback and wildcard
+# socket on the port. For a specific non-loopback IP they are the sockets that can
+# accept a connection to that IP: an exact match, a wildcard of the same family, the
+# IPv6 wildcard (dual-stack) and the IPv4-mapped form. Hostnames other than localhost
+# are refused (resolve first and pass the IP).
+target_ip = None
+addr = connect_addr.strip()
+if addr.startswith("[") and addr.endswith("]"):
+    addr = addr[1:-1]
+if addr and addr.lower() != "localhost":
+    try:
+        target_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        raise SystemExit(1)
+    if isinstance(target_ip, ipaddress.IPv6Address) and target_ip.ipv4_mapped is not None:
+        target_ip = target_ip.ipv4_mapped
+    if target_ip.is_loopback or target_ip.is_unspecified:
+        target_ip = None
+
+def _decode(ip_hex, is_v6):
+    # /proc/net/tcp{,6} prints each 32-bit word in host byte order.
+    try:
+        if is_v6:
+            if len(ip_hex) != 32:
+                return None
+            raw = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+            ip = ipaddress.IPv6Address(raw)
+            return ip.ipv4_mapped or ip
+        if len(ip_hex) != 8:
+            return None
+        return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+    except ValueError:
+        return None
+
+def _relevant(ip_hex, is_v6):
+    ip = _decode(ip_hex, is_v6)
+    if ip is None:
         return False
-    if upper in allowed_v4_hex:
+    wildcard_v6 = is_v6 and ip == ipaddress.IPv6Address("::")
+    if target_ip is None:
+        return ip.is_loopback or ip.is_unspecified
+    if ip == target_ip or wildcard_v6:
         return True
-    # Little-endian 127.0.0.0/8 on x86/arm64 Linux (/proc/net/tcp)
-    return len(upper) == 8 and (upper.endswith("7F") or upper.startswith("7F"))
+    # 0.0.0.0 (also as ::ffff:0.0.0.0) accepts any IPv4 destination.
+    return isinstance(target_ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("0.0.0.0")
 
 listener_inodes = set()
 for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
@@ -699,7 +728,7 @@ for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
         ip_hex, local_port_hex = parts[1].rsplit(":", 1)
         if local_port_hex.upper() != port_hex:
             continue
-        if not _is_loopback_or_wildcard(ip_hex, is_v6):
+        if not _relevant(ip_hex.upper(), is_v6):
             continue
         inode = parts[9]
         if inode.isdigit() and inode != "0":
@@ -709,6 +738,11 @@ if not listener_inodes:
     raise SystemExit(1)
 
 expected_targets = {f"socket:[{inode}]" for inode in listener_inodes}
+# AF_LISTENER_STRICT=1 (set by af_listener_owned_by_unit): every loopback/wildcard
+# listener on the port must belong to the unit, so a foreign process that also
+# listens there (e.g. a local user squatting the port) fails the check.
+strict = os.environ.get("AF_LISTENER_STRICT") == "1"
+owned_targets = set()
 for pid in allowed_pids:
     fd_dir = proc_root / str(pid) / "fd"
     try:
@@ -721,10 +755,27 @@ for pid in allowed_pids:
         except OSError:
             continue
         if target in expected_targets:
-            raise SystemExit(0)
+            if not strict:
+                raise SystemExit(0)
+            owned_targets.add(target)
 
+if strict and owned_targets and owned_targets == expected_targets:
+    raise SystemExit(0)
 raise SystemExit(1)
 PYEOF
+}
+
+# Generic, strict listener-ownership check for any unit:
+#   af_listener_owned_by_unit <unit> <port> [connect_addr]
+# Succeeds only when the unit is active and every TCP listener on <port> that could
+# accept the caller's connection is held by the unit's MainPID, its descendants or its
+# cgroup. Without connect_addr (or for a loopback/wildcard one) that is every
+# loopback/wildcard listener; for a specific non-loopback IP it is the exact-IP,
+# same-family wildcard and [::] listeners. Hostnames other than localhost fail (pass the
+# IP). Call it before sending credentials to the app over TCP and before publishing a
+# lock/receipt. AF_PROC_ROOT may point at a fake /proc for hermetic tests.
+af_listener_owned_by_unit() {
+    AF_LISTENER_STRICT=1 af_syncthing_listener_owned_by_unit "$@"
 }
 
 wait_for_service_ready() {

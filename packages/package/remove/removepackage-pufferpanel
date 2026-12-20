@@ -1,0 +1,525 @@
+#!/bin/bash
+#
+# [AetherFlow Remove Script - PufferPanel]
+# Removes the native PufferPanel Debian package and systemd drop-in while
+# preserving /etc/pufferpanel, /var/lib/pufferpanel (database + game servers),
+# /etc/aetherflow-pufferpanel, and the pufferpanel system user unless
+# DELETE_DATA=true is explicitly set.
+#
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="pufferpanel"
+APP_LABEL="PufferPanel"
+SERVICE_NAME="pufferpanel"
+SERVICE_UNIT="${SERVICE_NAME}.service"
+APP_USER="pufferpanel"
+CONFIG_DIR="/etc/pufferpanel"
+DATA_DIR="/var/lib/pufferpanel"
+LOG_DIR="/var/log/pufferpanel"
+WEB_DIR="/var/www/pufferpanel"
+DEB_BACKUP_DIR="/var/backups/aetherflow-pufferpanel"
+INITIAL_CREDS_DIR="/etc/aetherflow-pufferpanel"
+VERSION_RECEIPT="${INITIAL_CREDS_DIR}/.af-version"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# Normalize DELETE_DATA via ${var,,} so downstream helpers (remove_lock, purge_system_user) see true/false.
+DELETE_DATA_RAW="${DELETE_DATA:-false}"
+case "${DELETE_DATA_RAW,,}" in
+    1|true|yes|on) DELETE_DATA="true" ;;
+    *) DELETE_DATA="false" ;;
+esac
+export DELETE_DATA
+
+validate_receipt_path_safe() {
+    local target="$1"
+    python3 -I - "$target" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+target = sys.argv[1]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    sys.stderr.write(f"ERROR: Refusing unsafe version receipt path: {target}\n")
+    raise SystemExit(1)
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+cur_path = ""
+try:
+    for comp in p.parent.parts[1:]:
+        cur_path += "/" + comp
+        try:
+            nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise SystemExit(0)
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"ERROR: Refusing symlinked or non-directory ancestor for version receipt: {cur_path}\n")
+                raise SystemExit(1)
+            sys.stderr.write(f"ERROR: Cannot inspect {cur_path}: {exc.strerror}\n")
+            raise SystemExit(1)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    try:
+        st = os.lstat(p.name, dir_fd=cur_fd)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        sys.stderr.write(f"ERROR: Refusing symlinked or non-regular version receipt: {target}\n")
+        raise SystemExit(1)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+# Before running vendor `apt-get purge` (whose postrm runs raw `rm -rf` across
+# /etc/pufferpanel, /var/lib/pufferpanel, /var/log/pufferpanel, /var/www/pufferpanel),
+# verify every purge target has no symlinked path or ancestor, is not a mountpoint,
+# and has no mountpoints mounted beneath it.
+validate_purge_targets_safe() {
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, posixpath, re, stat, sys
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+def unescape_mountinfo(field: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+mountinfo_path = os.environ.get("AF_MOUNTINFO_PATH") or ""
+if not mountinfo_path:
+    proc_root = os.environ.get("AF_PROC_ROOT") or ""
+    candidate = os.path.join(proc_root, "self", "mountinfo") if proc_root else ""
+    if candidate and os.path.isfile(candidate):
+        mountinfo_path = candidate
+    else:
+        mountinfo_path = "/proc/self/mountinfo"
+
+try:
+    raw_mountinfo = pathlib.Path(mountinfo_path).read_text(encoding="utf-8", errors="replace")
+except OSError as exc:
+    sys.stderr.write(f"ERROR: Cannot read mount table {mountinfo_path} before DELETE_DATA purge: {exc.strerror}\n")
+    raise SystemExit(1)
+
+mountpoints = []
+for line in raw_mountinfo.splitlines():
+    parts = line.split()
+    if len(parts) < 5:
+        continue
+    mp = posixpath.normpath(unescape_mountinfo(parts[4]))
+    mountpoints.append(mp)
+
+for raw_target in sys.argv[1:]:
+    if not raw_target:
+        continue
+    p = pathlib.PurePosixPath(raw_target)
+    if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+        sys.stderr.write(f"ERROR: Refusing unsafe DELETE_DATA purge path: {raw_target}\n")
+        raise SystemExit(1)
+    norm_target = posixpath.normpath(raw_target)
+
+    # 1. Walk from '/' verifying no symlinked ancestor and no symlinked/non-dir target.
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    cur_path = ""
+    try:
+        for idx, comp in enumerate(p.parts[1:]):
+            cur_path += "/" + comp
+            is_leaf = idx == (len(p.parts) - 2)
+            try:
+                st = os.lstat(comp, dir_fd=cur_fd)
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(st.st_mode):
+                sys.stderr.write(f"ERROR: Refusing DELETE_DATA purge across symlinked path: {cur_path}\n")
+                raise SystemExit(1)
+            if not stat.S_ISDIR(st.st_mode):
+                kind = "target" if is_leaf else "ancestor"
+                sys.stderr.write(f"ERROR: Refusing DELETE_DATA purge across non-directory {kind}: {cur_path}\n")
+                raise SystemExit(1)
+            try:
+                nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"ERROR: Refusing DELETE_DATA purge across symlinked path: {cur_path}\n")
+                    raise SystemExit(1)
+                sys.stderr.write(f"ERROR: Cannot inspect {cur_path} before DELETE_DATA purge: {exc.strerror}\n")
+                raise SystemExit(1)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+    finally:
+        os.close(cur_fd)
+
+    # 2. Check mountinfo: target must NOT be a mountpoint and must have NO mountpoints beneath it.
+    prefix = norm_target + "/"
+    for mp in mountpoints:
+        if mp == norm_target:
+            sys.stderr.write(f"ERROR: Refusing DELETE_DATA purge of mountpoint: {norm_target}\n")
+            raise SystemExit(1)
+        if mp.startswith(prefix):
+            sys.stderr.write(f"ERROR: Refusing DELETE_DATA purge because mountpoint {mp} exists beneath {norm_target}\n")
+            raise SystemExit(1)
+PYEOF
+}
+
+# Lock shell and clear any crontab / at jobs for pufferpanel before sweeping
+# processes during purge so background jobs cannot respawn or race rm -rf.
+clear_pufferpanel_schedules_if_purging() {
+    [[ "$DELETE_DATA" == "true" ]] || return 0
+    id -u "$APP_USER" >/dev/null 2>&1 || return 0
+
+    if command -v usermod >/dev/null 2>&1; then
+        af_logged usermod -s /usr/sbin/nologin "$APP_USER" || print_warn "Could not set ${APP_USER} shell to /usr/sbin/nologin before purge."
+    fi
+
+    if command -v crontab >/dev/null 2>&1; then
+        local cron_rc=0
+        LC_ALL=C crontab -u "$APP_USER" -l >/dev/null 2>&1 || cron_rc=$?
+        if [[ "$cron_rc" -eq 0 ]]; then
+            print_warn "Found scheduled crontab for ${APP_USER}; removing it before purge."
+            af_logged crontab -u "$APP_USER" -r || { print_error "Failed to remove crontab for ${APP_USER}."; return 1; }
+        fi
+    fi
+
+    if command -v atq >/dev/null 2>&1; then
+        local atq_out="" line="" job_id="" job_user=""
+        local -a at_ids=()
+        atq_out="$(LC_ALL=C atq 2>/dev/null || true)"
+        while IFS= read -r line; do
+            [[ -n "${line//[[:space:]]/}" ]] || continue
+            job_id="$(printf '%s\n' "$line" | awk '{print $1}')"
+            job_user="$(printf '%s\n' "$line" | awk '{print $NF}')"
+            if [[ "$job_user" == "$APP_USER" && "$job_id" =~ ^[0-9]+$ ]]; then
+                at_ids+=("$job_id")
+            fi
+        done <<< "$atq_out"
+        if (( ${#at_ids[@]} > 0 )); then
+            print_warn "Found queued at job(s) (${at_ids[*]}) for ${APP_USER}; removing them before purge."
+            if ! command -v atrm >/dev/null 2>&1 || ! af_logged atrm "${at_ids[@]}"; then
+                print_error "Failed to remove queued at job(s) (${at_ids[*]}) for ${APP_USER}."
+                return 1
+            fi
+        fi
+    fi
+    return 0
+}
+
+# Scan /proc/*/status for any process carrying pufferpanel's uid or gid in ANY
+# Uid/Gid/Groups slot, pidfd-verify and SIGKILL them, rescan, and fail closed
+# if any surviving processes remain.
+terminate_pufferpanel_processes() {
+    local pw_entry="" gr_entry="" pw_rc=0 gr_rc=0
+    local uid_val="" pgid_val="" ggid_val=""
+    pw_entry="$(LC_ALL=C getent passwd "$APP_USER" 2>/dev/null)" || pw_rc=$?
+    gr_entry="$(LC_ALL=C getent group "$APP_USER" 2>/dev/null)" || gr_rc=$?
+    if [[ "$pw_rc" -ne 0 && "$pw_rc" -ne 2 ]]; then
+        print_error "Failed to query passwd entry for ${APP_USER} (rc=${pw_rc})."
+        return 1
+    fi
+    if [[ "$gr_rc" -ne 0 && "$gr_rc" -ne 2 ]]; then
+        print_error "Failed to query group entry for ${APP_USER} (rc=${gr_rc})."
+        return 1
+    fi
+    if [[ -z "$pw_entry" && -z "$gr_entry" ]]; then
+        return 0
+    fi
+    if [[ -n "$pw_entry" ]]; then
+        uid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $3}')"
+        pgid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $4}')"
+    fi
+    if [[ -n "$gr_entry" ]]; then
+        ggid_val="$(printf '%s\n' "$gr_entry" | awk -F: 'NR==1 {print $3}')"
+    fi
+    local target_uids="$uid_val"
+    local target_gids=""
+    if [[ -n "$pgid_val" && -n "$ggid_val" && "$pgid_val" != "$ggid_val" ]]; then
+        target_gids="${pgid_val},${ggid_val}"
+    elif [[ -n "$pgid_val" ]]; then
+        target_gids="$pgid_val"
+    elif [[ -n "$ggid_val" ]]; then
+        target_gids="$ggid_val"
+    fi
+
+    local sweep_err=""
+    if ! sweep_err="$(python3 -I - "$target_uids" "$target_gids" <<'PYEOF' 2>&1
+import errno, os, pathlib, signal, sys, time
+
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+target_uids = {int(x) for x in sys.argv[1].split(",") if x.strip().isdigit()}
+target_gids = {int(x) for x in sys.argv[2].split(",") if x.strip().isdigit()}
+
+if 0 in target_uids or 0 in target_gids:
+    sys.stderr.write("ERROR: Refusing process sweep targeting uid/gid 0.\n")
+    raise SystemExit(1)
+if not target_uids and not target_gids:
+    raise SystemExit(0)
+
+if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+    sys.stderr.write("ERROR: Python pidfd_open/pidfd_send_signal unavailable for verified process sweep.\n")
+    raise SystemExit(1)
+
+self_pids = {os.getpid(), os.getppid()}
+is_real_proc = os.path.normpath(str(proc_root)) == "/proc"
+
+def parse_status(status_path):
+    try:
+        text = status_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    state = ""
+    uids = set()
+    gids = set()
+    for line in text.splitlines():
+        if line.startswith("State:"):
+            val = line.split(":", 1)[1].strip()
+            state = val[:1]
+        elif line.startswith("Uid:"):
+            for tok in line.split(":", 1)[1].split():
+                if tok.isdigit():
+                    uids.add(int(tok))
+        elif line.startswith("Gid:") or line.startswith("Groups:"):
+            for tok in line.split(":", 1)[1].split():
+                if tok.isdigit():
+                    gids.add(int(tok))
+    return state, uids, gids
+
+def matches_target(info):
+    if info is None:
+        return False
+    state, uids, gids = info
+    if state == "Z":
+        return False
+    return bool((uids & target_uids) or (gids & target_gids))
+
+def scan_matching_pids():
+    matched = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError as exc:
+        sys.stderr.write(f"ERROR: Cannot scan process table {proc_root}: {exc.strerror}\n")
+        raise SystemExit(1)
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid in self_pids:
+            continue
+        info = parse_status(entry / "status")
+        if matches_target(info):
+            matched.append(pid)
+    return sorted(matched)
+
+def verify_pidfd_identity(pidfd, pid):
+    if not is_real_proc:
+        return True
+    try:
+        fdinfo = pathlib.Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in fdinfo.splitlines():
+        if line.startswith("Pid:"):
+            return line.split(":", 1)[1].strip() == str(pid)
+    return False
+
+def kill_pid_verified(pid):
+    try:
+        pidfd = os.pidfd_open(pid, 0)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return
+        sys.stderr.write(f"ERROR: pidfd_open failed for pid {pid}: {exc.strerror}\n")
+        return
+    try:
+        if not verify_pidfd_identity(pidfd, pid):
+            return
+        info = parse_status(proc_root / str(pid) / "status")
+        if not matches_target(info):
+            return
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            if exc.errno != errno.ESRCH:
+                sys.stderr.write(f"ERROR: pidfd_send_signal(SIGKILL) failed for pid {pid}: {exc.strerror}\n")
+    finally:
+        os.close(pidfd)
+
+for _ in range(5):
+    pids = scan_matching_pids()
+    if not pids:
+        raise SystemExit(0)
+    for pid in pids:
+        kill_pid_verified(pid)
+    time.sleep(0.15)
+
+remaining = scan_matching_pids()
+if remaining:
+    sys.stderr.write(
+        f"ERROR: Surviving pufferpanel process(es) remain after SIGKILL: {', '.join(str(p) for p in remaining)}\n"
+    )
+    raise SystemExit(1)
+PYEOF
+    )"; then
+        print_error "${sweep_err#ERROR: }"
+        return 1
+    fi
+    return 0
+}
+
+report_progress 0 "Starting ${APP_LABEL} removal..."
+log_info "Removing ${APP_LABEL} (DELETE_DATA=${DELETE_DATA})..."
+
+# Validate receipt path and (when purging) all purge targets BEFORE mutating service or dpkg state.
+_val_err=""
+if ! _val_err="$(validate_receipt_path_safe "$VERSION_RECEIPT" 2>&1)"; then
+    print_error "${_val_err#ERROR: }"
+    exit 1
+fi
+if [[ "$DELETE_DATA" == "true" ]]; then
+    if ! _val_err="$(validate_purge_targets_safe \
+        "$CONFIG_DIR" \
+        "$DATA_DIR" \
+        "$LOG_DIR" \
+        "$WEB_DIR" \
+        "$DEB_BACKUP_DIR" \
+        "$INITIAL_CREDS_DIR" 2>&1)"; then
+        print_error "${_val_err#ERROR: }"
+        exit 1
+    fi
+fi
+
+report_progress 15 "Stopping and disabling ${SERVICE_UNIT}..."
+purge_systemd_unit "$SERVICE_NAME"
+af_logged systemctl unmask --runtime "$SERVICE_UNIT" || true
+clear_pufferpanel_schedules_if_purging
+terminate_pufferpanel_processes
+
+report_progress 35 "Closing any AetherFlow firewall rules for ${APP_LABEL}..."
+af_firewall_close_package "$PACKAGE_NAME"
+
+# Re-sweep processes and re-validate after service stop (TOCTOU guard) before apt-get or receipt unlink.
+terminate_pufferpanel_processes
+if ! _val_err="$(validate_receipt_path_safe "$VERSION_RECEIPT" 2>&1)"; then
+    print_error "${_val_err#ERROR: }"
+    exit 1
+fi
+if [[ "$DELETE_DATA" == "true" ]]; then
+    if ! _val_err="$(validate_purge_targets_safe \
+        "$CONFIG_DIR" \
+        "$DATA_DIR" \
+        "$LOG_DIR" \
+        "$WEB_DIR" \
+        "$DEB_BACKUP_DIR" \
+        "$INITIAL_CREDS_DIR" 2>&1)"; then
+        print_error "${_val_err#ERROR: }"
+        exit 1
+    fi
+fi
+unset _val_err
+
+report_progress 55 "Removing ${APP_LABEL} Debian package..."
+PKG_STATUS="$(LC_ALL=C apt_package_raw_status "$PACKAGE_NAME" 2>/dev/null || printf 'not-installed')"
+if [[ "$DELETE_DATA" == "true" ]]; then
+    if [[ "$PKG_STATUS" != "not-installed" ]]; then
+        DEBIAN_FRONTEND=noninteractive af_logged apt-get purge -y -qq --no-auto-remove "$PACKAGE_NAME"
+    else
+        log_info "Debian package ${PACKAGE_NAME} is not present in dpkg status; skipping apt-get purge."
+    fi
+else
+    case "$PKG_STATUS" in
+        installed|unpacked|half-installed|half-configured|triggers-awaited|triggers-pending)
+            DEBIAN_FRONTEND=noninteractive af_logged apt-get remove -y -qq --no-auto-remove "$PACKAGE_NAME"
+            ;;
+        *)
+            log_info "Debian package ${PACKAGE_NAME} has no active payload (status=${PKG_STATUS}); skipping apt-get remove."
+            ;;
+    esac
+fi
+
+safe_unlink_receipt_file() {
+    local target="$1"
+    python3 -I - "$target" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+target = sys.argv[1]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(1)
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for comp in p.parent.parts[1:]:
+        try:
+            nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise SystemExit(0)
+            raise SystemExit(1)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    try:
+        st = os.lstat(p.name, dir_fd=cur_fd)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SystemExit(1)
+    os.unlink(p.name, dir_fd=cur_fd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+if [[ -e "$VERSION_RECEIPT" || -L "$VERSION_RECEIPT" ]]; then
+    safe_unlink_receipt_file "$VERSION_RECEIPT"
+fi
+af_logged systemctl daemon-reload
+
+report_progress 80 "Applying ${APP_LABEL} data retention policy..."
+if [[ "$DELETE_DATA" == "true" ]]; then
+    log_info "DELETE_DATA=true: Purging ${DATA_DIR}, ${CONFIG_DIR}, ${LOG_DIR}, ${WEB_DIR}, ${DEB_BACKUP_DIR}, ${INITIAL_CREDS_DIR}, and user ${APP_USER}..."
+    safe_rm_rf "$DATA_DIR" "$CONFIG_DIR" "$LOG_DIR" "$WEB_DIR" "$DEB_BACKUP_DIR" "$INITIAL_CREDS_DIR"
+    if ! purge_system_user "$APP_USER"; then
+        print_warn "Failed to remove system account/group '${APP_USER}' during purge (manual cleanup may be required); continuing to finalize removal and clean lock/backups."
+    fi
+else
+    log_info "Retaining ${APP_LABEL} configuration (${CONFIG_DIR}), database and game server data (${DATA_DIR}), credentials record (${INITIAL_CREDS_DIR}), and account (${APP_USER}) because DELETE_DATA is not true."
+fi
+
+remove_lock "$PACKAGE_NAME"
+report_progress 100 "${APP_LABEL} removed."
+log_info "${PACKAGE_NAME} removed successfully (DELETE_DATA=${DELETE_DATA})"

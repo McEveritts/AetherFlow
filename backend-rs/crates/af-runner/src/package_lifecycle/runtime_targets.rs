@@ -229,6 +229,8 @@ pub(super) fn candidate_runtime_targets(
             dir_candidates.extend(["/opt/Ombi".into(), "/etc/Ombi".into()]);
         }
         "organizr" => dir_candidates.push("/var/www/organizr".into()),
+        "bookstack" => dir_candidates.push("/var/www/bookstack".into()),
+        "nodered" => dir_candidates.push("/opt/nodered-runtime".into()),
         "paperless-ngx" => {
             dir_candidates.extend(["/opt/paperless".into(), "/var/lib/paperless".into()]);
         }
@@ -257,6 +259,14 @@ pub(super) fn candidate_runtime_targets(
         "prowlarr" => dir_candidates.push("/opt/Prowlarr".into()),
         "qbittorrent" => dir_candidates.push("/usr/lib/qbittorrent".into()),
         "quassel" => dir_candidates.push("/usr/lib/quassel".into()),
+        "mumble" => dir_candidates.extend([
+            "/etc/mumble".into(),
+            "/var/lib/mumble-server".into(),
+            "/usr/share/mumble-server".into(),
+            "/var/lib/aetherflow/mumble".into(),
+        ]),
+        // /opt/cool holds regenerable jail roots and the systemplate; keep config only.
+        "collabora" => dir_candidates.push("/etc/coolwsd".into()),
         "radarr" => dir_candidates.push("/opt/Radarr".into()),
         "readarr" => dir_candidates.push("/opt/Readarr".into()),
         "rutorrent" => dir_candidates.push("/var/www/rutorrent".into()),
@@ -329,6 +339,8 @@ pub(super) fn candidate_runtime_targets(
             "prometheus-node-exporter.service".into(),
         ]),
         "quassel" => all_units.push("quasselcore.service".into()),
+        "mumble" => all_units.push("mumble-server.service".into()),
+        "collabora" => all_units.push("coolwsd.service".into()),
         "rclone" => all_units.push("rclone-vfs.service".into()),
         "recyclarr" => all_units.extend(["recyclarr.service".into(), "recyclarr.timer".into()]),
         "scrutiny" => all_units.extend([
@@ -478,6 +490,18 @@ pub(super) fn candidate_runtime_targets(
             "/etc/default/quasselcore".into(),
             "/usr/bin/quasselcore".into(),
         ]),
+        "mumble" => file_candidates.extend([
+            "/etc/mumble-server.ini".into(),
+            "/etc/default/mumble-server".into(),
+            "/usr/bin/mumble-server".into(),
+            "/usr/sbin/murmurd".into(),
+            "/opt/AetherFlow/logs/mumble_credentials.txt".into(),
+        ]),
+        // Port / hardening drop-ins written by the installers for vendor units.
+        "collabora" => file_candidates
+            .push("/etc/systemd/system/coolwsd.service.d/20-aetherflow-port.conf".into()),
+        "pufferpanel" => file_candidates
+            .push("/etc/systemd/system/pufferpanel.service.d/20-aetherflow.conf".into()),
         "rutorrent" => file_candidates.extend([
             "/etc/aetherflow/rutorrent-proxy-token".into(),
             "/etc/aetherflow/rutorrent-proxy-token.conf".into(),

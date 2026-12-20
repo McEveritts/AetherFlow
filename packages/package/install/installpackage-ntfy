@@ -1,0 +1,2227 @@
+#!/bin/bash
+# AetherFlow Package Installer: ntfy
+# Port: 8400
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="ntfy"
+SERVICE_NAME="af-ntfy"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8400}}"
+export AF_APP_PORT="$APP_PORT"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+if [[ -n "${AF_READINESS_ATTEMPTS:-}" ]]; then
+    if [[ ! "$AF_READINESS_ATTEMPTS" =~ ^[1-9][0-9]{0,3}$ ]] || (( 10#$AF_READINESS_ATTEMPTS < 1 || 10#$AF_READINESS_ATTEMPTS > 3600 )); then
+        print_error "AF_READINESS_ATTEMPTS must be an integer between 1 and 3600."
+        exit 1
+    fi
+fi
+
+ntfy_validate_bind_address() {
+    local raw_addr="$1" port="$2"
+    python3 -I - "$raw_addr" "$port" <<'PYEOF'
+import ipaddress, re, sys
+
+raw, port = sys.argv[1], sys.argv[2]
+bracketed = False
+if raw.startswith("[") and raw.endswith("]"):
+    host = raw[1:-1]
+    bracketed = True
+elif "[" in raw or "]" in raw:
+    raise SystemExit(1)
+else:
+    host = raw
+
+if not host or "[" in host or "]" in host or "%" in host:
+    raise SystemExit(1)
+
+try:
+    ip = ipaddress.ip_address(host)
+except ValueError:
+    if bracketed or ":" in host:
+        raise SystemExit(1)
+    labels = host.split(".")
+    if len(host) > 253 or any(
+        not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", lbl)
+        for lbl in labels
+    ):
+        raise SystemExit(1)
+    if all(lbl.isdigit() for lbl in labels):
+        raise SystemExit(1)
+    listen = f"{host}:{port}"
+    norm_bind_host = host.lower()
+    if host.lower() == "localhost":
+        probe = "/v1/health"
+        gateway_mode = "direct"
+    else:
+        probe = f"http://{host}:{port}/v1/health"
+        gateway_mode = "unreachable"
+else:
+    if getattr(ip, "scope_id", None):
+        raise SystemExit(1)
+    if ip.version == 6:
+        listen = f"[{ip.compressed}]:{port}"
+        norm_bind_host = f"[{ip.compressed}]"
+        if ip.ipv4_mapped is not None:
+            v4 = ip.ipv4_mapped
+            if v4.is_unspecified or str(v4) == "127.0.0.1":
+                probe = "/v1/health"
+                gateway_mode = "direct"
+            else:
+                probe = f"http://{v4}:{port}/v1/health"
+                gateway_mode = "unreachable"
+        elif ip.is_unspecified:
+            probe = f"http://[::1]:{port}/v1/health"
+            gateway_mode = "dual_probe"
+        else:
+            probe = f"http://[{ip.compressed}]:{port}/v1/health"
+            gateway_mode = "unreachable"
+    else:
+        if bracketed:
+            raise SystemExit(1)
+        listen = f"{ip}:{port}"
+        norm_bind_host = str(ip)
+        if ip.is_unspecified or str(ip) == "127.0.0.1":
+            probe = "/v1/health"
+            gateway_mode = "direct"
+        else:
+            probe = f"http://{ip}:{port}/v1/health"
+            gateway_mode = "unreachable"
+
+print(listen)
+print(probe)
+print(gateway_mode)
+print(norm_bind_host)
+PYEOF
+}
+
+if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
+    if ! ntfy_validate_bind_address "$AF_BIND_ADDRESS" "$APP_PORT" >/dev/null 2>&1; then
+        print_error "Invalid AF_BIND_ADDRESS value."
+        exit 1
+    fi
+fi
+
+ntfy_validate_dir_path() {
+    local dir_path
+    local -a checks=()
+    for dir_path in "$@"; do
+        [[ -n "$dir_path" ]] || continue
+        dir_path="${dir_path%/}"
+        if [[ -z "$dir_path" || "$dir_path" != /* || -L "$dir_path" || ( -e "$dir_path" && ! -d "$dir_path" ) ]]; then
+            print_error "Unsafe symlink or non-directory path: ${dir_path:-/}"
+            exit 1
+        fi
+        checks+=("${dir_path}/.af-dir-check")
+    done
+    if (( ${#checks[@]} > 0 )); then
+        validate_config_paths "${checks[@]}"
+    fi
+}
+
+ntfy_validate_file_path() {
+    local file_path
+    local -a checks=()
+    for file_path in "$@"; do
+        [[ -n "$file_path" ]] || continue
+        if [[ "$file_path" != /* || -L "$file_path" || ( -e "$file_path" && ! -f "$file_path" ) ]]; then
+            print_error "Unsafe symlink or non-regular file path: ${file_path}"
+            exit 1
+        fi
+        checks+=("$file_path")
+    done
+    if (( ${#checks[@]} > 0 )); then
+        validate_config_paths "${checks[@]}"
+    fi
+}
+
+ntfy_utf8_byte_len() {
+    (
+        LC_ALL=C
+        printf '%d\n' "${#1}"
+    )
+}
+
+ntfy_has_retained_receipt() {
+    local rp="" lock_parent=""
+    if declare -F retained_lock_path >/dev/null 2>&1; then
+        rp="$(retained_lock_path "$PACKAGE_NAME")"
+    else
+        rp="/install/.${PACKAGE_NAME}.retained"
+    fi
+    lock_parent="${rp%/*}"
+    [[ ! -L "$lock_parent" && -d "$lock_parent" && ! -L "$rp" && -f "$rp" ]]
+}
+
+# Run the ntfy user-management CLI as the ntfy user with an allowlisted environment. `runuser -u`
+# keeps the caller's environment (-w only applies with --login), so un-export everything except a
+# small allowlist (shell variables such as LOGFILE stay usable by af_logged) and pass the admin
+# password only via NTFY_PASSWORD (never argv). Root's HOME/TMPDIR are not inherited.
+ntfy_user_cli() {
+    local capture=false
+    if [[ "${1:-}" == "--capture" ]]; then
+        capture=true
+        shift
+    fi
+    (
+        _ntfy_cli_pw="${NTFY_ADMIN_PASS:-}"
+        while IFS= read -r _ntfy_cli_var; do
+            case "$_ntfy_cli_var" in
+                PATH|LANG|LC_*|TZ|TERM|TEST_ROOT) ;;
+                *) export -n "$_ntfy_cli_var" 2>/dev/null || unset "$_ntfy_cli_var" 2>/dev/null || true ;;
+            esac
+        done < <(compgen -e)
+        export HOME=/var/lib/ntfy NTFY_CONFIG_FILE=/etc/ntfy/server.yml
+        case "${1:-}" in
+            add|change-pass)
+                if [[ "$capture" == true ]]; then
+                    unset NTFY_PASSWORD 2>/dev/null || true
+                else
+                    export NTFY_PASSWORD="$_ntfy_cli_pw"
+                fi
+                ;;
+            *)
+                unset NTFY_PASSWORD 2>/dev/null || true
+                ;;
+        esac
+        unset _ntfy_cli_pw
+        cd /var/lib/ntfy 2>/dev/null || cd /
+        if [[ "$capture" == true ]]; then
+            runuser -u ntfy -- /opt/ntfy/ntfy user --config=/etc/ntfy/server.yml "$@" </dev/null
+        else
+            af_logged runuser -u ntfy -- /opt/ntfy/ntfy user --config=/etc/ntfy/server.yml "$@" </dev/null
+        fi
+    )
+}
+
+ntfy_safe_chmod_dir() {
+    local mode="$1"
+    shift
+    safe_config_python "$mode" "$@" <<'PYEOF'
+import os, sys
+
+mode = int(sys.argv[1], 8)
+for raw_dir in sys.argv[2:]:
+    target = raw_dir.rstrip("/")
+    if not target:
+        raise ValueError("Refusing to chmod root directory")
+    dir_fd, _ = config_directory(target + "/.af-chmod-dir", create=False)
+    try:
+        os.fchmod(dir_fd, mode)
+    finally:
+        os.close(dir_fd)
+PYEOF
+}
+
+ntfy_create_auth_db_atomic() {
+    local db_path="$1" ntfy_uid="" ntfy_gid=""
+    ntfy_uid="$(id -u ntfy)"
+    ntfy_gid="$(id -g ntfy)"
+    safe_config_python "$db_path" "$ntfy_uid" "$ntfy_gid" <<'PYEOF'
+import contextlib, os, sys
+
+db_path = sys.argv[1]
+uid = int(sys.argv[2])
+gid = int(sys.argv[3])
+dir_fd, name = config_directory(db_path, create=False)
+try:
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        if os.geteuid() == 0 or (uid == os.getuid() and gid == os.getgid()):
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=dir_fd)
+        raise
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+ntfy_ensure_internal_dirs() {
+    local ntfy_uid="" ntfy_gid=""
+    ntfy_uid="$(id -u ntfy)"
+    ntfy_gid="$(id -g ntfy)"
+    safe_config_python /var/lib/ntfy "$ntfy_uid" "$ntfy_gid" "$@" <<'PYEOF'
+import contextlib, os, posixpath, stat, sys
+
+state_root = posixpath.normpath(sys.argv[1])
+uid = int(sys.argv[2])
+gid = int(sys.argv[3])
+is_root = os.geteuid() == 0
+can_chown = is_root or (uid == os.getuid() and gid == os.getgid())
+
+created = []
+try:
+    for raw_dir in sys.argv[4:]:
+        if not raw_dir:
+            continue
+        norm = posixpath.normpath(raw_dir)
+        if norm == state_root or not norm.startswith(state_root + "/"):
+            raise ValueError(f"Directory {raw_dir} is outside {state_root}")
+        rel_parts = [p for p in norm[len(state_root) + 1:].split("/") if p]
+        dir_fd, _ = config_directory(state_root + "/.af-internal-root", create=False)
+        cur_path = state_root
+        try:
+            for part in rel_parts:
+                cur_path = cur_path + "/" + part
+                try:
+                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    os.mkdir(part, 0o750, dir_fd=dir_fd)
+                    created.append(cur_path)
+                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                try:
+                    st = os.fstat(nxt)
+                    if not stat.S_ISDIR(st.st_mode):
+                        raise ValueError(f"Configured ntfy path {cur_path} is not a directory")
+                    os.fchmod(nxt, 0o750)
+                    if can_chown:
+                        os.fchown(nxt, uid, gid)
+                except BaseException:
+                    os.close(nxt)
+                    raise
+                os.close(dir_fd)
+                dir_fd = nxt
+        finally:
+            os.close(dir_fd)
+except BaseException:
+    for path in reversed(created):
+        with contextlib.suppress(OSError):
+            os.rmdir(path)
+    raise
+
+for path in created:
+    print(path)
+PYEOF
+}
+
+ntfy_assert_owned_by_ntfy() {
+    local kind="$1"
+    shift
+    local ntfy_uid=""
+    ntfy_uid="$(id -u ntfy 2>/dev/null || true)"
+    if [[ ! "$ntfy_uid" =~ ^[0-9]+$ ]]; then
+        print_error "Configured ntfy paths outside /var/lib/ntfy require the ntfy system user to already exist and own them."
+        exit 1
+    fi
+    safe_config_python "$kind" "$ntfy_uid" "$@" <<'PYEOF'
+import os, stat, sys
+
+kind = sys.argv[1]
+expected_uid = int(sys.argv[2])
+for raw_path in sys.argv[3:]:
+    if not raw_path:
+        continue
+    if kind == "dir":
+        target = raw_path.rstrip("/")
+        dir_fd, _ = config_directory(target + "/.af-owner-check", create=False)
+        try:
+            st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Configured ntfy directory {target} is not a real directory")
+            if st.st_uid != expected_uid:
+                raise ValueError(
+                    f"Configured ntfy directory {target} outside /var/lib/ntfy is not owned by ntfy (uid {expected_uid}); refusing to adopt or re-own it"
+                )
+        finally:
+            os.close(dir_fd)
+    elif kind == "file":
+        dir_fd, name = config_directory(raw_path, create=False)
+        try:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    raise ValueError(f"Configured ntfy file {raw_path} must be a single-link regular file")
+                if st.st_uid != expected_uid:
+                    raise ValueError(
+                        f"Pre-existing ntfy file {raw_path} outside /var/lib/ntfy is not owned by ntfy (uid {expected_uid}); refusing to re-own it"
+                    )
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dir_fd)
+PYEOF
+}
+
+ntfy_validate_dir_path \
+    /opt/ntfy \
+    /etc/ntfy \
+    /var/lib/ntfy \
+    /var/lib/ntfy/attachments
+
+ntfy_validate_file_path \
+    /opt/ntfy/.af-version \
+    /etc/ntfy/server.yml \
+    /etc/ntfy/.af-adopted-force \
+    /etc/ntfy/.af-allow-non-gateway-bind \
+    /etc/systemd/system/af-ntfy.service
+
+# Refuse before any mutation if an upstream ntfy.service (e.g. from the upstream .deb) is active or enabled
+if systemctl is-active --quiet ntfy.service 2>/dev/null || systemctl is-enabled --quiet ntfy.service 2>/dev/null; then
+    print_error "Upstream ntfy.service is active or enabled (for example from an upstream .deb package). Stop and disable ntfy.service before installing or updating AetherFlow's af-ntfy.service."
+    exit 1
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME} (${AF_PACKAGE_ACTION:-install})..."
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling ntfy; existing configuration, databases, and secrets are retained."
+fi
+
+# Inspect existing server.yml (if present) for custom state paths, database-url, bind address, and config ownership
+NTFY_CONFIG_EXISTED=false
+NTFY_CONFIG_HAS_HEADER=false
+NTFY_AUTH_FILE_EXPLICIT=false
+NTFY_AUTH_DEFAULT_ACCESS=""
+NTFY_ENABLE_SIGNUP=""
+EXISTING_BIND_ADDR=""
+NTFY_RAW_LISTEN_HTTP=""
+NTFY_MULTI_LISTEN_HTTP=false
+NTFY_EXTRA_LISTENERS=""
+NTFY_HAS_AUTH_USERS=false
+NTFY_HAS_AUTH_TOKENS=false
+NTFY_HAS_WILDCARD_AUTH_ACCESS=false
+NTFY_HAS_UNKNOWN_AUTH_ACCESS=false
+NTFY_BLOCKER_TOKENS_CSV=""
+CACHE_DB="/var/lib/ntfy/cache.db"
+AUTH_DB="/var/lib/ntfy/user.db"
+NTFY_DB_URL_CONFIGURED=false
+LOCAL_ATTACHMENT_DIR=""
+WEB_PUSH_DB=""
+BAN_FILE=""
+LOG_FILE=""
+
+if [[ -s /etc/ntfy/server.yml && -f /etc/ntfy/server.yml && ! -L /etc/ntfy/server.yml ]]; then
+    NTFY_CONFIG_EXISTED=true
+    _parsed_cfg="$(safe_config_python /etc/ntfy/server.yml <<'PYEOF'
+import hashlib, posixpath, re, sys
+
+# Derive fake-root prefix dynamically so forbidden-prefix checks apply identically on real hosts
+# and under fake-root test harnesses whose temp roots live under /var/tmp.
+# Build logical suffix/prefix tuples without leading-slash literals so test-harness prefix
+# rewriting only rewrites _DEFAULT_STATE_DIR while leaving logical names intact.
+_DEFAULT_STATE_DIR = "/var/lib/ntfy"
+_LOGICAL_STATE_SUFFIX = "/" + "var/lib/ntfy"
+_ROOT_PREFIX = (
+    _DEFAULT_STATE_DIR[:-len(_LOGICAL_STATE_SUFFIX)]
+    if _DEFAULT_STATE_DIR.endswith(_LOGICAL_STATE_SUFFIX)
+    else ""
+)
+
+FORBIDDEN_PREFIXES = tuple(
+    "/" + rel
+    for rel in (
+        "opt/ntfy",
+        "etc/ntfy",
+        "etc",
+        "opt",
+        "usr",
+        "root",
+        "bin",
+        "sbin",
+        "lib",
+        "lib64",
+        "boot",
+        "proc",
+        "sys",
+        "dev",
+        "tmp",
+        "var/tmp",
+        "home",
+    )
+)
+FORBIDDEN_EXACT_DIRS = {"/"} | {
+    "/" + rel
+    for rel in ("var", "var/lib", "var/log", "var/cache", "var/www", "srv", "mnt", "data")
+}
+FORBIDDEN_PATH_CHARS = set('%"\'\\#')
+MANAGED_HEADER = "# AetherFlow managed ntfy server configuration"
+# Upstream binwiederhier/ntfy v2.38.4 cmd/serve.go single-letter flag/YAML aliases
+SINGLE_LETTER_ALIASES = {"l", "L", "U", "H", "C", "B", "p"}
+PATH_KEYS = {"cache-file", "auth-file", "attachment-cache-dir", "web-push-file", "ban-file", "log-file"}
+EXTRA_LISTENER_KEYS = (
+    "listen-https",
+    "listen-unix",
+    "smtp-server-listen",
+    "metrics-listen-http",
+    "profile-listen-http",
+    "experimental-listen-admin-unix",
+    "experimental-cluster-listen",
+)
+MULTILINE_FORBIDDEN_KEYS = (
+    PATH_KEYS
+    | {"database-url", "enable-signup", "auth-default-access", "listen-http", "base-url"}
+    | set(EXTRA_LISTENER_KEYS)
+)
+AUTH_LIST_KEYS = {"auth-users", "auth-tokens", "auth-access"}
+# Complete upstream binwiederhier/ntfy v2.38.4 StringSliceFlag list keys (cmd/serve.go + cmd/app.go)
+ALL_LIST_KEYS = AUTH_LIST_KEYS | {
+    "disallowed-topics",
+    "ban-weights",
+    "log-level-overrides",
+    "database-replica-urls",
+}
+INSPECTED_KEYS = MULTILINE_FORBIDDEN_KEYS | AUTH_LIST_KEYS
+FORBIDDEN_VAL_PREFIXES = ("!", "&", "*", "|", ">", "?", "%", "{")
+PLAIN_KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:[ \t]+(.*)|[ \t]*)$")
+TRAILING_COMMENT_RE = re.compile(r"^[ \t]*(?:[ \t]+#.*)?$")
+# Upstream user/types.go ParsePermission + user/util.go AllowedUsername
+AUTH_ACCESS_ENTRY_RE = re.compile(
+    r"^(?P<user>[A-Za-z0-9._@+-]+|\*|everyone):(?P<topic>[^:\s]+):(?P<perm>rw|read-write|ro|read-only|read|wo|write-only|write|deny|deny-all|none)$",
+    re.IGNORECASE,
+)
+
+
+def strip_unquoted_comment(text):
+    in_q = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_q == '"':
+            if ch == '"':
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_q = None
+        else:
+            if ch in ('"', "'"):
+                in_q = ch
+            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+                return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
+def next_significant_line_is_indented_or_seq(lines_list, start_idx):
+    for j in range(start_idx + 1, len(lines_list)):
+        nxt = lines_list[j]
+        s = nxt.strip()
+        if not s or s.startswith("#"):
+            continue
+        if nxt.startswith((" ", "\t")):
+            return True
+        if re.match(r"^-(?:[ \t]|$)", nxt):
+            return True
+        return False
+    return False
+
+
+def parse_scalar_value(raw_val, *, key="", strict_path=False):
+    v = raw_val.strip()
+    if not v or v.startswith("#"):
+        return ""
+    if v[0] in FORBIDDEN_VAL_PREFIXES or v[0] in ("[", "]", "}"):
+        raise ValueError(f"Unsupported YAML value syntax for '{key}' in /etc/ntfy/server.yml.")
+    if v[0] == '"':
+        end = -1
+        for idx_c in range(1, len(v)):
+            ch = v[idx_c]
+            if ch == "\\":
+                raise ValueError(
+                    f"Unsupported backslash escape in double-quoted value for '{key}' in /etc/ntfy/server.yml."
+                )
+            if ch == '"':
+                end = idx_c
+                break
+        if end == -1:
+            if strict_path:
+                raise ValueError(f"Unterminated quoted {key} path in /etc/ntfy/server.yml")
+            raise ValueError(f"Unterminated double-quoted value for '{key}' in /etc/ntfy/server.yml.")
+        trailing = v[end + 1:]
+        if trailing and not TRAILING_COMMENT_RE.fullmatch(trailing):
+            if strict_path:
+                raise ValueError(f"Malformed quoted {key} path in /etc/ntfy/server.yml")
+            raise ValueError(f"Malformed trailing content after double-quoted value for '{key}' in /etc/ntfy/server.yml.")
+        return v[1:end]
+    if v[0] == "'":
+        out = []
+        i = 1
+        n = len(v)
+        closed = False
+        while i < n:
+            if v[i] == "'":
+                if i + 1 < n and v[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                closed = True
+                i += 1
+                break
+            out.append(v[i])
+            i += 1
+        if not closed:
+            if strict_path:
+                raise ValueError(f"Unterminated quoted {key} path in /etc/ntfy/server.yml")
+            raise ValueError(f"Unterminated single-quoted value for '{key}' in /etc/ntfy/server.yml.")
+        trailing = v[i:]
+        if trailing and not TRAILING_COMMENT_RE.fullmatch(trailing):
+            if strict_path:
+                raise ValueError(f"Malformed quoted {key} path in /etc/ntfy/server.yml")
+            raise ValueError(f"Malformed trailing content after single-quoted value for '{key}' in /etc/ntfy/server.yml.")
+        return "".join(out)
+    val = strip_unquoted_comment(v).strip()
+    if re.match(r"^-[ \t]", val):
+        raise ValueError(f"Unsupported YAML sequence indicator in scalar value for '{key}' in /etc/ntfy/server.yml.")
+    if re.search(r":(?:[ \t]|$)", val):
+        raise ValueError(f"Unsupported mapping indicator in plain value for '{key}' in /etc/ntfy/server.yml.")
+    return val
+
+
+def parse_strict_flow_sequence(lines_list, start_idx, first_text, key):
+    items = []
+    need_comma_or_close = False
+    closed = False
+    last_idx = start_idx
+
+    for j in range(start_idx, len(lines_list)):
+        seg = first_text if j == start_idx else lines_list[j]
+        if j > start_idx:
+            s = seg.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("%"):
+                raise ValueError("Unsupported YAML directive in /etc/ntfy/server.yml.")
+            if not seg.startswith((" ", "\t")) and (
+                re.match(r"^(?:---|\.\.\.)(?:[ \t]|$)", seg)
+                or PLAIN_KEY_RE.match(seg)
+            ):
+                raise ValueError(f"Unclosed flow sequence for '{key}' in /etc/ntfy/server.yml.")
+        i = 1 if j == start_idx else 0
+        n = len(seg)
+        while i < n:
+            while i < n and seg[i] in (" ", "\t"):
+                i += 1
+            if i >= n:
+                break
+            if seg[i] == "#" and (i == 0 or seg[i - 1] in (" ", "\t")):
+                break
+            if seg[i] == "]":
+                trailing = seg[i + 1:]
+                if trailing and not TRAILING_COMMENT_RE.fullmatch(trailing):
+                    raise ValueError(f"Malformed trailing content after flow sequence for '{key}' in /etc/ntfy/server.yml.")
+                closed = True
+                last_idx = j
+                break
+            if need_comma_or_close:
+                if seg[i] != ",":
+                    raise ValueError(f"Malformed flow sequence for '{key}' in /etc/ntfy/server.yml.")
+                i += 1
+                need_comma_or_close = False
+                continue
+            if seg[i] == ",":
+                raise ValueError(f"Empty item in flow sequence for '{key}' in /etc/ntfy/server.yml.")
+            if seg[i] in FORBIDDEN_VAL_PREFIXES or seg[i] in ("[", "}"):
+                raise ValueError(f"Unsupported YAML syntax in flow sequence for '{key}' in /etc/ntfy/server.yml.")
+            if seg[i] == '"':
+                start_q = i + 1
+                end_q = -1
+                for k in range(start_q, n):
+                    if seg[k] == "\\":
+                        raise ValueError(
+                            f"Unsupported backslash escape in double-quoted flow item for '{key}' in /etc/ntfy/server.yml."
+                        )
+                    if seg[k] == '"':
+                        end_q = k
+                        break
+                if end_q == -1:
+                    raise ValueError(f"Unterminated double-quoted item in flow sequence for '{key}' in /etc/ntfy/server.yml.")
+                items.append(seg[start_q:end_q])
+                i = end_q + 1
+                need_comma_or_close = True
+            elif seg[i] == "'":
+                buf = []
+                i += 1
+                q_closed = False
+                while i < n:
+                    if seg[i] == "'":
+                        if i + 1 < n and seg[i + 1] == "'":
+                            buf.append("'")
+                            i += 2
+                            continue
+                        q_closed = True
+                        i += 1
+                        break
+                    buf.append(seg[i])
+                    i += 1
+                if not q_closed:
+                    raise ValueError(f"Unterminated single-quoted item in flow sequence for '{key}' in /etc/ntfy/server.yml.")
+                items.append("".join(buf))
+                need_comma_or_close = True
+            else:
+                start_p = i
+                while i < n:
+                    ch = seg[i]
+                    if ch in (",", "]"):
+                        break
+                    if ch == "#" and i > 0 and seg[i - 1] in (" ", "\t"):
+                        break
+                    if ch in ("[", "{", "}", '"', "'"):
+                        raise ValueError(f"Unsupported character in plain flow item for '{key}' in /etc/ntfy/server.yml.")
+                    i += 1
+                tok = seg[start_p:i].strip()
+                if not tok or tok[0] in FORBIDDEN_VAL_PREFIXES or re.match(r"^-[ \t]", tok) or re.search(r":(?:[ \t]|$)", tok):
+                    raise ValueError(f"Unsupported plain item in flow sequence for '{key}' in /etc/ntfy/server.yml.")
+                items.append(tok)
+                need_comma_or_close = True
+        if closed:
+            break
+    if not closed:
+        raise ValueError(f"Unclosed flow sequence for '{key}' in /etc/ntfy/server.yml.")
+    return items, last_idx
+
+
+def collect_strict_yaml_list(lines_list, idx, raw_val, key):
+    v = raw_val.strip()
+    if v and not v.startswith("#"):
+        if v[0] in FORBIDDEN_VAL_PREFIXES or v[0] in ("]", "}"):
+            raise ValueError(f"Unsupported YAML value syntax for '{key}' in /etc/ntfy/server.yml.")
+        if v.startswith("["):
+            return parse_strict_flow_sequence(lines_list, idx, v, key)
+        if next_significant_line_is_indented_or_seq(lines_list, idx):
+            raise ValueError(f"Unsupported multiline YAML value for {key} in /etc/ntfy/server.yml; specify a single-line value.")
+        scalar = parse_scalar_value(v, key=key)
+        if not scalar or scalar.lower() in ("null", "~"):
+            return [], idx
+        raise ValueError(f"Unsupported non-sequence YAML value for list key '{key}' in /etc/ntfy/server.yml.")
+
+    items = []
+    last_idx = idx
+    j = idx + 1
+    while j < len(lines_list):
+        nxt = lines_list[j]
+        s = nxt.strip()
+        if not s or s.startswith("#"):
+            j += 1
+            continue
+        if s.startswith("%"):
+            raise ValueError("Unsupported YAML directive in /etc/ntfy/server.yml.")
+        is_indented = nxt.startswith((" ", "\t"))
+        if not is_indented and re.match(r"^(?:---|\.\.\.)(?:[ \t]|$)", nxt):
+            raise ValueError("Unsupported YAML document marker in /etc/ntfy/server.yml.")
+        if is_indented:
+            if not items and s.startswith("["):
+                return parse_strict_flow_sequence(lines_list, j, s, key)
+            m_ind = re.match(r"^[ \t]+-(?:[ \t]+(.*)|[ \t]*)$", nxt)
+            if not m_ind:
+                raise ValueError(f"Unsupported indented YAML line under '{key}' in /etc/ntfy/server.yml.")
+            item_raw = (m_ind.group(1) or "").strip()
+            if not item_raw or item_raw.startswith("#"):
+                raise ValueError(f"Unsupported empty sequence item for '{key}' in /etc/ntfy/server.yml.")
+            items.append(parse_scalar_value(item_raw, key=key))
+            last_idx = j
+            j += 1
+            continue
+        m_zero = re.match(r"^-(?:[ \t]+(.*)|[ \t]*)$", nxt)
+        if m_zero:
+            item_raw = (m_zero.group(1) or "").strip()
+            if not item_raw or item_raw.startswith("#"):
+                raise ValueError(f"Unsupported empty sequence item for '{key}' in /etc/ntfy/server.yml.")
+            items.append(parse_scalar_value(item_raw, key=key))
+            last_idx = j
+            j += 1
+            continue
+        break
+    return items, last_idx
+
+
+raw = safe_read_text(sys.argv[1], max_bytes=512 * 1024)
+if raw.startswith("\ufeff"):
+    raise ValueError("Unsupported UTF-8 BOM in /etc/ntfy/server.yml.")
+if any(ch in raw for ch in ("\x00", "\x85", "\u2028", "\u2029")):
+    raise ValueError("Unsupported control or Unicode line-break character in /etc/ntfy/server.yml.")
+
+raw_lines = re.split(r"\r\n|\n|\r", raw)
+has_header = False
+values = {}
+list_values = {}
+seen_keys = set()
+consumed_until = -1
+seen_significant = False
+
+for idx, line in enumerate(raw_lines):
+    if idx <= consumed_until:
+        continue
+    stripped = line.strip()
+    if not line.startswith((" ", "\t")) and stripped == MANAGED_HEADER:
+        has_header = True
+    if not stripped or stripped.startswith("#"):
+        continue
+    if stripped.startswith("%"):
+        raise ValueError("Unsupported YAML directive in /etc/ntfy/server.yml.")
+    if not line.startswith((" ", "\t")) and re.match(r"^\.\.\.(?:[ \t]|$)", line):
+        raise ValueError("Unsupported YAML document end marker '...' in /etc/ntfy/server.yml.")
+    if not line.startswith((" ", "\t")) and re.match(r"^---(?:[ \t]|$)", line):
+        if seen_significant:
+            raise ValueError("Unsupported YAML multi-document marker '---' in /etc/ntfy/server.yml.")
+        after_doc = strip_unquoted_comment(line[3:]).strip()
+        if after_doc:
+            raise ValueError("Unsupported trailing content on YAML '---' line in /etc/ntfy/server.yml.")
+        seen_significant = True
+        continue
+    if not seen_significant and line.startswith((" ", "\t")):
+        raise ValueError("Unsupported indented root mapping in /etc/ntfy/server.yml.")
+    seen_significant = True
+    if line.startswith((" ", "\t")):
+        raise ValueError(f"Unsupported indented YAML line at line {idx + 1} in /etc/ntfy/server.yml.")
+    if re.match(r"^-(?:[ \t]|$)", line):
+        raise ValueError(f"Unsupported top-level YAML sequence item at line {idx + 1} in /etc/ntfy/server.yml.")
+    if re.match(r"^<<\s*:", line):
+        raise ValueError("Unsupported YAML merge key '<<' in /etc/ntfy/server.yml.")
+    if line.startswith(('"', "'")):
+        raise ValueError(
+            "Unsupported quoted top-level YAML key in /etc/ntfy/server.yml; use unquoted canonical keys."
+        )
+    if re.match(r"^\?(?:[ \t]|$)", line):
+        raise ValueError("Unsupported explicit YAML key '?' in /etc/ntfy/server.yml.")
+    match = PLAIN_KEY_RE.match(line)
+    if not match:
+        raise ValueError(
+            f"Unsupported YAML syntax at line {idx + 1} in /etc/ntfy/server.yml; only plain top-level 'key: value' entries are supported."
+        )
+    raw_key = match.group(1)
+    # Refuse ntfy single-letter aliases case-sensitively BEFORE lower-casing
+    if raw_key in SINGLE_LETTER_ALIASES:
+        raise ValueError(
+            f"Unsupported ntfy short alias key '{raw_key}' in /etc/ntfy/server.yml; use the canonical hyphenated key name."
+        )
+    key = raw_key.lower().replace("_", "-")
+    if key in INSPECTED_KEYS:
+        if "_" in raw_key:
+            raise ValueError(
+                f"Unsupported underscore key spelling '{raw_key}' in /etc/ntfy/server.yml; use the canonical hyphenated key '{key}'."
+            )
+        if raw_key != key:
+            raise ValueError(
+                f"Unsupported non-canonical key spelling '{raw_key}' in /etc/ntfy/server.yml; use the canonical lowercase key '{key}'."
+            )
+    if key in seen_keys:
+        raise ValueError(
+            f"Duplicate key '{key}' in /etc/ntfy/server.yml; specify each key at most once."
+        )
+    seen_keys.add(key)
+    raw_val = (match.group(2) or "").strip()
+    if key in ALL_LIST_KEYS:
+        list_values[key], consumed_until = collect_strict_yaml_list(raw_lines, idx, raw_val, key)
+        continue
+    if next_significant_line_is_indented_or_seq(raw_lines, idx):
+        raise ValueError(
+            f"Unsupported multiline YAML value for {key} in /etc/ntfy/server.yml; specify a single-line value."
+        )
+    val = parse_scalar_value(raw_val, key=key, strict_path=(key in PATH_KEYS))
+    values[key] = val
+
+
+def to_logical_path(norm):
+    if _ROOT_PREFIX and (norm == _ROOT_PREFIX or norm.startswith(_ROOT_PREFIX + "/")):
+        logical = norm[len(_ROOT_PREFIX):]
+        return logical or "/"
+    return norm
+
+
+def is_under_forbidden_prefix(logical):
+    return any(logical == p or logical.startswith(p + "/") for p in FORBIDDEN_PREFIXES)
+
+
+def validate_raw_path(key, val, *, allow_trailing_slash=False):
+    if not val:
+        raise ValueError(f"Empty {key} path in /etc/ntfy/server.yml")
+    if any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159 or c in FORBIDDEN_PATH_CHARS for c in val):
+        raise ValueError(f"Unsafe character in {key} path in /etc/ntfy/server.yml")
+    if not posixpath.isabs(val):
+        raise ValueError(f"Non-absolute {key} path in /etc/ntfy/server.yml")
+    check_val = val.rstrip("/") if allow_trailing_slash else val
+    if not check_val:
+        raise ValueError(f"Unsafe root {key} path in /etc/ntfy/server.yml")
+    if not allow_trailing_slash and val.endswith("/"):
+        raise ValueError(f"Unsafe trailing slash in {key} path in /etc/ntfy/server.yml")
+    if "//" in val:
+        raise ValueError(f"Unsafe repeated slash in {key} path in /etc/ntfy/server.yml")
+    raw_segments = check_val.split("/")
+    if ".." in raw_segments or "." in raw_segments:
+        raise ValueError(f"Unsafe dot segment in {key} path in /etc/ntfy/server.yml")
+    return posixpath.normpath(check_val)
+
+
+def resolve_file(key, default=""):
+    val = values.get(key, "").strip()
+    if not val:
+        return default
+    norm = validate_raw_path(key, val, allow_trailing_slash=False)
+    logical = to_logical_path(norm)
+    logical_parent = posixpath.dirname(logical)
+    if (
+        is_under_forbidden_prefix(logical)
+        or is_under_forbidden_prefix(logical_parent)
+        or logical in FORBIDDEN_EXACT_DIRS
+        or logical_parent in FORBIDDEN_EXACT_DIRS
+    ):
+        if key in ("log-file", "ban-file") and logical_parent == ("/" + "var/log"):
+            raise ValueError(
+                f"Unsafe {key} path ({norm}) in /etc/ntfy/server.yml: do not place {key} directly under {'/' + 'var/log'}; "
+                f"use {'/' + 'var/log/ntfy/<file>'} in a directory owned by ntfy."
+            )
+        raise ValueError(f"Unsafe {key} path ({norm}) in /etc/ntfy/server.yml")
+    return norm
+
+
+def resolve_local_dir(key):
+    val = values.get(key, "").strip()
+    if not val:
+        return ""
+    if val.lower().startswith("s3://"):
+        return ""
+    norm = validate_raw_path(key, val, allow_trailing_slash=True)
+    logical = to_logical_path(norm)
+    if is_under_forbidden_prefix(logical) or logical in FORBIDDEN_EXACT_DIRS:
+        raise ValueError(f"Unsafe {key} path ({norm}) in /etc/ntfy/server.yml")
+    return norm
+
+
+def blocker_hash_token(prefix, value):
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"{prefix}:sha256:{digest}"
+
+
+cache_db = resolve_file("cache-file", "/var/lib/ntfy/cache.db")
+auth_db = resolve_file("auth-file", "/var/lib/ntfy/user.db")
+db_url_val = values.get("database-url", "").strip()
+db_url_configured = "true" if (db_url_val and db_url_val.lower() not in ("null", "~")) else "false"
+local_attach_dir = resolve_local_dir("attachment-cache-dir")
+web_push_db = resolve_file("web-push-file", "")
+ban_file = resolve_file("ban-file", "")
+log_file = resolve_file("log-file", "")
+auth_file_explicit = "true" if values.get("auth-file", "").strip() else "false"
+auth_default_access = values.get("auth-default-access", "").strip().lower()
+enable_signup = values.get("enable-signup", "").strip().lower()
+
+extra_listeners = []
+blocker_tokens = []
+for listener_key in EXTRA_LISTENER_KEYS:
+    lval = values.get(listener_key, "").strip()
+    if not lval or lval.lower() in ("null", "~"):
+        continue
+    if listener_key == "experimental-listen-admin-unix" and lval == "-":
+        continue
+    extra_listeners.append(listener_key)
+    blocker_tokens.append(blocker_hash_token(f"listener:{listener_key}", lval))
+
+has_auth_users = False
+for entry in list_values.get("auth-users", []):
+    has_auth_users = True
+    blocker_tokens.append(blocker_hash_token("auth-users", entry))
+
+has_auth_tokens = False
+for entry in list_values.get("auth-tokens", []):
+    has_auth_tokens = True
+    blocker_tokens.append(blocker_hash_token("auth-tokens", entry))
+
+has_wildcard_auth_access = False
+has_unknown_auth_access = False
+for entry in list_values.get("auth-access", []):
+    s = entry.strip()
+    m_acc = AUTH_ACCESS_ENTRY_RE.fullmatch(s)
+    if not m_acc:
+        has_wildcard_auth_access = True
+        has_unknown_auth_access = True
+        blocker_tokens.append(blocker_hash_token("auth-access", f"<unknown-access-entry>:{entry}"))
+        continue
+    user_part = m_acc.group("user").lower()
+    topic_part = m_acc.group("topic")
+    perm_part = m_acc.group("perm").lower()
+    if user_part in ("*", "everyone") and perm_part not in ("deny", "deny-all", "none"):
+        has_wildcard_auth_access = True
+        blocker_tokens.append(blocker_hash_token("auth-access", f"{user_part}:{topic_part}:{perm_part}"))
+
+blocker_tokens = sorted(set(blocker_tokens))
+
+existing_bind = ""
+raw_listen = values.get("listen-http", "").strip()
+multi_listen = "true" if "," in raw_listen else "false"
+if raw_listen and "," not in raw_listen:
+    m_v6 = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\]:[0-9]{1,5}", raw_listen)
+    m_v4 = re.fullmatch(r"([A-Za-z0-9._-]+):[0-9]{1,5}", raw_listen)
+    if m_v6:
+        existing_bind = m_v6.group(1)
+    elif m_v4:
+        existing_bind = m_v4.group(1)
+
+print(cache_db)
+print(auth_db)
+print(db_url_configured)
+print(local_attach_dir)
+print(web_push_db)
+print(ban_file)
+print(log_file)
+print("true" if has_header else "false")
+print(auth_file_explicit)
+print(auth_default_access)
+print(enable_signup)
+print(existing_bind)
+print(",".join(extra_listeners))
+print("true" if has_auth_users else "false")
+print("true" if has_auth_tokens else "false")
+print("true" if has_wildcard_auth_access else "false")
+print(raw_listen)
+print(multi_listen)
+print(",".join(blocker_tokens))
+print("true" if has_unknown_auth_access else "false")
+PYEOF
+    )"
+    mapfile -t _cfg_lines <<< "$_parsed_cfg"
+    if [[ -n "${_cfg_lines[0]:-}" ]]; then CACHE_DB="${_cfg_lines[0]}"; fi
+    if [[ -n "${_cfg_lines[1]:-}" ]]; then AUTH_DB="${_cfg_lines[1]}"; fi
+    NTFY_DB_URL_CONFIGURED="${_cfg_lines[2]:-false}"
+    LOCAL_ATTACHMENT_DIR="${_cfg_lines[3]:-}"
+    WEB_PUSH_DB="${_cfg_lines[4]:-}"
+    BAN_FILE="${_cfg_lines[5]:-}"
+    LOG_FILE="${_cfg_lines[6]:-}"
+    NTFY_CONFIG_HAS_HEADER="${_cfg_lines[7]:-false}"
+    NTFY_AUTH_FILE_EXPLICIT="${_cfg_lines[8]:-false}"
+    NTFY_AUTH_DEFAULT_ACCESS="${_cfg_lines[9]:-}"
+    NTFY_ENABLE_SIGNUP="${_cfg_lines[10]:-}"
+    EXISTING_BIND_ADDR="${_cfg_lines[11]:-}"
+    NTFY_EXTRA_LISTENERS="${_cfg_lines[12]:-}"
+    NTFY_HAS_AUTH_USERS="${_cfg_lines[13]:-false}"
+    NTFY_HAS_AUTH_TOKENS="${_cfg_lines[14]:-false}"
+    NTFY_HAS_WILDCARD_AUTH_ACCESS="${_cfg_lines[15]:-false}"
+    NTFY_RAW_LISTEN_HTTP="${_cfg_lines[16]:-}"
+    NTFY_MULTI_LISTEN_HTTP="${_cfg_lines[17]:-false}"
+    NTFY_BLOCKER_TOKENS_CSV="${_cfg_lines[18]:-}"
+    NTFY_HAS_UNKNOWN_AUTH_ACCESS="${_cfg_lines[19]:-false}"
+fi
+
+# Resolve listen address: explicit AF_BIND_ADDRESS wins; otherwise retain existing config bind ONLY when
+# /etc/ntfy/server.yml has the AetherFlow managed header. Never retain wildcard/non-loopback binds from
+# an unmanaged adopted config unless AF_BIND_ADDRESS is set explicitly.
+if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
+    BIND_ADDR="$AF_BIND_ADDRESS"
+elif [[ "$NTFY_CONFIG_HAS_HEADER" == true && -n "$EXISTING_BIND_ADDR" ]]; then
+    BIND_ADDR="$EXISTING_BIND_ADDR"
+else
+    BIND_ADDR="127.0.0.1"
+    if [[ "$NTFY_CONFIG_EXISTED" == true && "$NTFY_CONFIG_HAS_HEADER" != true && -n "$NTFY_RAW_LISTEN_HTTP" && "$EXISTING_BIND_ADDR" != "127.0.0.1" ]]; then
+        log_warn "Not keeping listen-http address '${NTFY_RAW_LISTEN_HTTP}' from unmanaged /etc/ntfy/server.yml; binding to 127.0.0.1:${APP_PORT} instead (set AF_BIND_ADDRESS explicitly to override)."
+    fi
+fi
+if ! _bind_resolved="$(ntfy_validate_bind_address "$BIND_ADDR" "$APP_PORT" 2>/dev/null)"; then
+    print_error "Invalid ntfy bind address value."
+    exit 1
+fi
+mapfile -t _bind_lines <<< "$_bind_resolved"
+LISTEN_HTTP="${_bind_lines[0]:-}"
+READINESS_TARGET="${_bind_lines[1]:-}"
+NTFY_BIND_GATEWAY_MODE="${_bind_lines[2]:-}"
+NTFY_NORMALIZED_BIND_HOST="${_bind_lines[3]:-}"
+if [[ -z "$LISTEN_HTTP" || -z "$READINESS_TARGET" || -z "$NTFY_BIND_GATEWAY_MODE" || -z "$NTFY_NORMALIZED_BIND_HOST" ]]; then
+    print_error "Invalid ntfy bind address value."
+    exit 1
+fi
+
+NTFY_WRITE_ALLOW_NON_GW_RECEIPT=false
+NTFY_CLEAR_ALLOW_NON_GW_RECEIPT=false
+if [[ "$NTFY_BIND_GATEWAY_MODE" == "unreachable" ]]; then
+    _allow_non_gw_raw="${AF_ALLOW_NON_GATEWAY_BIND:-0}"
+    _allow_non_gw_raw="${_allow_non_gw_raw,,}"
+    case "$_allow_non_gw_raw" in
+        1|true|yes|on)
+            log_warn "Binding ntfy to ${LISTEN_HTTP} as explicitly requested (AF_ALLOW_NON_GATEWAY_BIND); AetherFlow's Apache gateway proxies to 127.0.0.1:${APP_PORT} and cannot reach this bind."
+            NTFY_WRITE_ALLOW_NON_GW_RECEIPT=true
+            ;;
+        *)
+            _bind_prior_install=false
+            if has_lock "$PACKAGE_NAME" || ntfy_has_retained_receipt; then
+                _bind_prior_install=true
+            fi
+            if [[ "$_bind_prior_install" == true && -f /etc/ntfy/.af-allow-non-gateway-bind && ! -L /etc/ntfy/.af-allow-non-gateway-bind ]]; then
+                _bind_receipt_rc=0
+                safe_config_python /etc/ntfy/.af-allow-non-gateway-bind "$NTFY_NORMALIZED_BIND_HOST" <<'PYEOF' || _bind_receipt_rc=$?
+import os, stat, sys
+
+receipt_path = sys.argv[1]
+expected_bind = sys.argv[2]
+expected_uid = 0 if os.geteuid() == 0 else os.getuid()
+dir_fd, name = config_directory(receipt_path, create=False)
+try:
+    dir_st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise ValueError("non-gateway bind receipt parent is not a directory")
+    if dir_st.st_uid != expected_uid:
+        raise ValueError(f"non-gateway bind receipt parent is not owned by root (uid {expected_uid})")
+    if (dir_st.st_mode & 0o022) != 0:
+        raise ValueError("non-gateway bind receipt parent is group/world-writable")
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError("non-gateway bind receipt is not a single-link regular file")
+        if st.st_uid != expected_uid:
+            raise ValueError(f"non-gateway bind receipt is not owned by root (uid {expected_uid})")
+        if (st.st_mode & 0o022) != 0:
+            raise ValueError("non-gateway bind receipt is group/world-writable")
+        with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="strict") as f:
+            raw = f.read(4096)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+
+entries = [line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
+if entries == [f"bind={expected_bind}"]:
+    sys.exit(0)
+sys.exit(2)
+PYEOF
+                if (( _bind_receipt_rc == 0 )); then
+                    log_warn "Binding ntfy to ${LISTEN_HTTP} using previously accepted AF_ALLOW_NON_GATEWAY_BIND receipt (/etc/ntfy/.af-allow-non-gateway-bind); AetherFlow's Apache gateway proxies to 127.0.0.1:${APP_PORT} and cannot reach this bind."
+                    NTFY_WRITE_ALLOW_NON_GW_RECEIPT=true
+                elif (( _bind_receipt_rc == 2 )); then
+                    print_error "Refusing bind address '${BIND_ADDR}' (${LISTEN_HTTP}): bind changed from previously accepted /etc/ntfy/.af-allow-non-gateway-bind receipt. Use 127.0.0.1 (or a dual-stack wildcard), or set AF_ALLOW_NON_GATEWAY_BIND=1 to re-confirm explicitly."
+                    exit 1
+                else
+                    print_error "Refusing bind address '${BIND_ADDR}' (${LISTEN_HTTP}): failed to verify /etc/ntfy/.af-allow-non-gateway-bind receipt. Use 127.0.0.1 (or a dual-stack wildcard), or set AF_ALLOW_NON_GATEWAY_BIND=1 to override explicitly."
+                    exit 1
+                fi
+            else
+                print_error "Refusing bind address '${BIND_ADDR}' (${LISTEN_HTTP}) because AetherFlow's Apache gateway proxies to 127.0.0.1:${APP_PORT} and cannot reach it. Use 127.0.0.1 (or a dual-stack wildcard), or set AF_ALLOW_NON_GATEWAY_BIND=1 to override explicitly."
+                exit 1
+            fi
+            ;;
+    esac
+elif [[ -f /etc/ntfy/.af-allow-non-gateway-bind && ! -L /etc/ntfy/.af-allow-non-gateway-bind ]]; then
+    NTFY_CLEAR_ALLOW_NON_GW_RECEIPT=true
+fi
+
+# Fail closed before any mutation if an operator configured external PostgreSQL database-url
+if [[ "$NTFY_DB_URL_CONFIGURED" == true ]]; then
+    print_error "Refusing automated ntfy ${AF_PACKAGE_ACTION:-install} while PostgreSQL database-url is configured in /etc/ntfy/server.yml because AetherFlow only manages SQLite-backed ntfy installs and does not snapshot or roll back external PostgreSQL databases. Back up your PostgreSQL database manually or remove database-url before proceeding."
+    exit 1
+fi
+
+NTFY_WRITE_ADOPT_FORCE_RECEIPT=false
+NTFY_CLEAR_ADOPT_FORCE_RECEIPT=false
+NTFY_ADOPT_FORCE_TOKENS=()
+
+# Refuse adopting an unmanaged pre-existing /etc/ntfy/server.yml (e.g. upstream .deb) unless opted in and safe
+if [[ "$NTFY_CONFIG_EXISTED" == true && "$NTFY_CONFIG_HAS_HEADER" != true ]]; then
+    # A config adopted earlier (lock or retained receipt present) stays adoptable on later runs as long as it is still safe.
+    _adopt_reason=""
+    _adopt_force=false
+    _has_prior_install=false
+    if has_lock "$PACKAGE_NAME" || ntfy_has_retained_receipt; then
+        _has_prior_install=true
+    fi
+    if [[ "${AF_NTFY_ADOPT_CONFIG:-0}" == "force" ]]; then
+        _adopt_reason="AF_NTFY_ADOPT_CONFIG=force"
+        _adopt_force=true
+    elif [[ "${AF_NTFY_ADOPT_CONFIG:-0}" == "1" ]]; then
+        _adopt_reason="AF_NTFY_ADOPT_CONFIG=1"
+    elif has_lock "$PACKAGE_NAME"; then
+        _adopt_reason="existing installation lock"
+    elif ntfy_has_retained_receipt; then
+        _adopt_reason="existing retained installation receipt"
+    fi
+    if [[ -z "$_adopt_reason" ]]; then
+        print_error "Existing /etc/ntfy/server.yml does not have the AetherFlow managed header. Refusing to adopt an unmanaged config; set AF_NTFY_ADOPT_CONFIG=1 (with auth-file and auth-default-access: \"deny-all\" configured and enable-signup disabled; use AF_NTFY_ADOPT_CONFIG=force if extra listeners or declarative auth-users/auth-tokens/auth-access are intentionally configured) or back up and remove /etc/ntfy/server.yml first."
+        exit 1
+    fi
+    if [[ "$NTFY_AUTH_FILE_EXPLICIT" != true ]]; then
+        print_error "Refusing to adopt unmanaged /etc/ntfy/server.yml: auth-file must be explicitly configured."
+        exit 1
+    fi
+    case "$NTFY_AUTH_DEFAULT_ACCESS" in
+        deny-all|deny|none) ;;
+        *)
+            print_error "Refusing to adopt unmanaged /etc/ntfy/server.yml: auth-default-access must be explicitly set to \"deny-all\" (or upstream alias \"deny\"/\"none\")."
+            exit 1
+            ;;
+    esac
+    case "$NTFY_ENABLE_SIGNUP" in
+        ""|false|no|off|n) ;;
+        *)
+            print_error "Refusing to adopt unmanaged /etc/ntfy/server.yml: enable-signup must not be enabled."
+            exit 1
+            ;;
+    esac
+    _adopt_blockers=()
+    _adopt_blocker_tokens=()
+    if [[ -n "$NTFY_EXTRA_LISTENERS" ]]; then
+        _adopt_blockers+=("additional listener(s) configured (${NTFY_EXTRA_LISTENERS})")
+    fi
+    if [[ "$NTFY_HAS_WILDCARD_AUTH_ACCESS" == true ]]; then
+        if [[ "$NTFY_HAS_UNKNOWN_AUTH_ACCESS" == true ]]; then
+            _adopt_blockers+=("auth-access grants anonymous ('*'/'everyone') access or contains unrecognized entries (<unknown-access-entry>)")
+        else
+            _adopt_blockers+=("auth-access grants anonymous ('*'/'everyone') access")
+        fi
+    fi
+    if [[ "$NTFY_HAS_AUTH_USERS" == true ]]; then
+        _adopt_blockers+=("declarative auth-users configured")
+    fi
+    if [[ "$NTFY_HAS_AUTH_TOKENS" == true ]]; then
+        _adopt_blockers+=("declarative auth-tokens configured")
+    fi
+    if [[ -n "$NTFY_BLOCKER_TOKENS_CSV" ]]; then
+        IFS=',' read -r -a _adopt_blocker_tokens <<< "$NTFY_BLOCKER_TOKENS_CSV"
+    fi
+    if (( ${#_adopt_blockers[@]} > 0 )); then
+        _blocker_msg="$(IFS='; '; printf '%s' "${_adopt_blockers[*]}")"
+        if [[ "$_adopt_force" == true ]]; then
+            log_warn "Adopting unmanaged /etc/ntfy/server.yml with AF_NTFY_ADOPT_CONFIG=force despite: ${_blocker_msg}."
+            NTFY_WRITE_ADOPT_FORCE_RECEIPT=true
+            NTFY_ADOPT_FORCE_TOKENS=("${_adopt_blocker_tokens[@]}")
+        elif [[ "$_has_prior_install" == true && -f /etc/ntfy/.af-adopted-force && ! -L /etc/ntfy/.af-adopted-force ]]; then
+            _receipt_rc=0
+            _missing_blockers=""
+            _missing_blockers="$(safe_config_python /etc/ntfy/.af-adopted-force "${_adopt_blocker_tokens[@]}" <<'PYEOF'
+import os, stat, sys
+
+receipt_path = sys.argv[1]
+required = [tok for tok in sys.argv[2:] if tok]
+expected_uid = 0 if os.geteuid() == 0 else os.getuid()
+dir_fd, name = config_directory(receipt_path, create=False)
+try:
+    dir_st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise ValueError("force-adoption receipt parent is not a directory")
+    if dir_st.st_uid != expected_uid:
+        raise ValueError(f"force-adoption receipt parent is not owned by root (uid {expected_uid})")
+    if (dir_st.st_mode & 0o022) != 0:
+        raise ValueError("force-adoption receipt parent is group/world-writable")
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError("force-adoption receipt is not a single-link regular file")
+        if st.st_uid != expected_uid:
+            raise ValueError(f"force-adoption receipt is not owned by root (uid {expected_uid})")
+        if (st.st_mode & 0o022) != 0:
+            raise ValueError("force-adoption receipt is group/world-writable")
+        with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="strict") as f:
+            raw = f.read(65536)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+
+accepted = set()
+for line in raw.splitlines():
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    accepted.add(s)
+
+missing = [tok for tok in required if tok not in accepted]
+if missing:
+    print(",".join(missing))
+    sys.exit(2)
+sys.exit(0)
+PYEOF
+            )" || _receipt_rc=$?
+            if (( _receipt_rc == 0 )); then
+                log_warn "Adopting unmanaged /etc/ntfy/server.yml (${_adopt_reason}) using previously accepted AF_NTFY_ADOPT_CONFIG=force receipt (/etc/ntfy/.af-adopted-force) for: ${_blocker_msg}."
+                # Rewrite the receipt with the current active blocker set after readiness to prune removed blockers.
+                NTFY_WRITE_ADOPT_FORCE_RECEIPT=true
+                NTFY_ADOPT_FORCE_TOKENS=("${_adopt_blocker_tokens[@]}")
+            elif (( _receipt_rc == 2 )); then
+                print_error "Refusing to adopt unmanaged /etc/ntfy/server.yml: new or changed blocker(s) not present in /etc/ntfy/.af-adopted-force (${_missing_blockers}). Remove these settings or re-confirm with AF_NTFY_ADOPT_CONFIG=force."
+                exit 1
+            else
+                print_error "Refusing to adopt unmanaged /etc/ntfy/server.yml: ${_blocker_msg} (failed to verify /etc/ntfy/.af-adopted-force receipt). Remove these settings or explicitly override with AF_NTFY_ADOPT_CONFIG=force."
+                exit 1
+            fi
+        else
+            print_error "Refusing to adopt unmanaged /etc/ntfy/server.yml: ${_blocker_msg}. Remove these settings or explicitly override with AF_NTFY_ADOPT_CONFIG=force."
+            exit 1
+        fi
+    elif [[ -f /etc/ntfy/.af-adopted-force && ! -L /etc/ntfy/.af-adopted-force ]]; then
+        NTFY_CLEAR_ADOPT_FORCE_RECEIPT=true
+    fi
+    log_info "Adopting existing /etc/ntfy/server.yml (${_adopt_reason}; verified auth-file, auth-default-access: ${NTFY_AUTH_DEFAULT_ACCESS}, and enable-signup disabled)."
+elif [[ -f /etc/ntfy/.af-adopted-force && ! -L /etc/ntfy/.af-adopted-force ]]; then
+    NTFY_CLEAR_ADOPT_FORCE_RECEIPT=true
+fi
+
+ntfy_validate_configured_paths() {
+    local _ntfy_cfg_dir="" _ntfy_ext_file=""
+    ntfy_validate_dir_path "$(dirname "$CACHE_DB")" "$(dirname "$AUTH_DB")"
+    # Operator-configured locations outside /var/lib/ntfy become ReadWritePaths=; systemd refuses to start
+    # (226/NAMESPACE) when they are missing, and we refuse to re-own non-ntfy directories or files outside /var/lib/ntfy.
+    _ntfy_ext_dirs=()
+    _ntfy_int_dirs=()
+    for _ntfy_cfg_dir in "$(dirname "$CACHE_DB")" "$(dirname "$AUTH_DB")" "${LOCAL_ATTACHMENT_DIR%/}" \
+        "${WEB_PUSH_DB:+$(dirname "$WEB_PUSH_DB")}" "${BAN_FILE:+$(dirname "$BAN_FILE")}" \
+        "${LOG_FILE:+$(dirname "$LOG_FILE")}"; do
+        [[ -z "$_ntfy_cfg_dir" || "$_ntfy_cfg_dir" == /var/lib/ntfy ]] && continue
+        if [[ "$_ntfy_cfg_dir" == /var/lib/ntfy/* ]]; then
+            [[ "$_ntfy_cfg_dir" == /var/lib/ntfy/attachments ]] && continue
+            _ntfy_int_dirs+=("$_ntfy_cfg_dir")
+            continue
+        fi
+        if [[ -L "$_ntfy_cfg_dir" || ! -d "$_ntfy_cfg_dir" ]]; then
+            print_error "Configured ntfy directory ${_ntfy_cfg_dir} (from /etc/ntfy/server.yml) must already exist as a real directory; create it (owned by ntfy) or change the path."
+            exit 1
+        fi
+        _ntfy_ext_dirs+=("$_ntfy_cfg_dir")
+    done
+    if (( ${#_ntfy_ext_dirs[@]} > 0 )); then
+        ntfy_assert_owned_by_ntfy dir "${_ntfy_ext_dirs[@]}"
+    fi
+
+    ntfy_validate_file_path \
+        "$CACHE_DB" "${CACHE_DB}-wal" "${CACHE_DB}-shm" "${CACHE_DB}-journal" \
+        "$AUTH_DB" "${AUTH_DB}-wal" "${AUTH_DB}-shm" "${AUTH_DB}-journal"
+
+    if [[ -n "$LOCAL_ATTACHMENT_DIR" ]]; then
+        ntfy_validate_dir_path "$LOCAL_ATTACHMENT_DIR"
+    fi
+    if [[ -n "$WEB_PUSH_DB" ]]; then
+        ntfy_validate_dir_path "$(dirname "$WEB_PUSH_DB")"
+        ntfy_validate_file_path "$WEB_PUSH_DB" "${WEB_PUSH_DB}-wal" "${WEB_PUSH_DB}-shm" "${WEB_PUSH_DB}-journal"
+    fi
+    if [[ -n "$BAN_FILE" ]]; then
+        ntfy_validate_dir_path "$(dirname "$BAN_FILE")"
+        ntfy_validate_file_path "$BAN_FILE"
+    fi
+    if [[ -n "$LOG_FILE" ]]; then
+        ntfy_validate_dir_path "$(dirname "$LOG_FILE")"
+        ntfy_validate_file_path "$LOG_FILE"
+    fi
+
+    _ntfy_ext_files=()
+    for _ntfy_ext_file in \
+        "$CACHE_DB" "${CACHE_DB}-wal" "${CACHE_DB}-shm" "${CACHE_DB}-journal" \
+        "$AUTH_DB" "${AUTH_DB}-wal" "${AUTH_DB}-shm" "${AUTH_DB}-journal" \
+        ${WEB_PUSH_DB:+"$WEB_PUSH_DB" "${WEB_PUSH_DB}-wal" "${WEB_PUSH_DB}-shm" "${WEB_PUSH_DB}-journal"} \
+        ${BAN_FILE:+"$BAN_FILE"} \
+        ${LOG_FILE:+"$LOG_FILE"}; do
+        [[ -z "$_ntfy_ext_file" || "$_ntfy_ext_file" == /var/lib/ntfy/* ]] && continue
+        if [[ -e "$_ntfy_ext_file" || -L "$_ntfy_ext_file" ]]; then
+            _ntfy_ext_files+=("$_ntfy_ext_file")
+        fi
+    done
+    if (( ${#_ntfy_ext_files[@]} > 0 )); then
+        ntfy_assert_owned_by_ntfy file "${_ntfy_ext_files[@]}"
+    fi
+}
+
+ntfy_validate_configured_paths
+
+# Resolve and validate admin credentials before any mutation (including bcrypt's 72-byte UTF-8 limit)
+if [[ -z "${MASTER_USER:-}" || -z "${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}" ]]; then
+    if declare -F load_master_credentials >/dev/null 2>&1; then
+        load_master_credentials || true
+    fi
+fi
+
+_keep_raw="${AF_KEEP_EXISTING_SECRETS:-}"
+_keep_raw="${_keep_raw,,}"
+NTFY_KEEP_SECRETS=false
+case "$_keep_raw" in
+    1|true|yes|on) NTFY_KEEP_SECRETS=true ;;
+esac
+
+NTFY_ADMIN_USER="${AF_CONFIG_USER:-${MASTER_USER:-}}"
+NTFY_EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+NTFY_ADMIN_PASS="${NTFY_EXPLICIT_PASS:-${MASTER_PASS:-}}"
+NTFY_ROTATE_EXISTING=false
+if [[ "$NTFY_KEEP_SECRETS" == false ]] && { [[ -n "$NTFY_EXPLICIT_PASS" ]] || [[ "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; }; then
+    NTFY_ROTATE_EXISTING=true
+fi
+
+if [[ ! -s "$AUTH_DB" || "$NTFY_ROTATE_EXISTING" == true ]]; then
+    if [[ -z "$NTFY_ADMIN_USER" || -z "$NTFY_ADMIN_PASS" ]]; then
+        if [[ ! -s "$AUTH_DB" ]]; then
+            print_error "ntfy admin credentials (MASTER_USER and MASTER_PASS/AF_CONFIG_PASS) are required for initial setup."
+        else
+            print_error "ntfy admin credentials are required to rotate the existing admin password."
+        fi
+        exit 1
+    fi
+    if [[ ! "$NTFY_ADMIN_USER" =~ ^[A-Za-z0-9._@+-]+$ || "$NTFY_ADMIN_USER" == -* || "$NTFY_ADMIN_USER" == "everyone" ]]; then
+        print_error "Invalid ntfy admin username."
+        exit 1
+    fi
+    if (( $(ntfy_utf8_byte_len "$NTFY_ADMIN_PASS") > 72 )); then
+        print_error "ntfy admin password exceeds bcrypt's 72-byte UTF-8 limit; please use a password of at most 72 UTF-8 bytes."
+        exit 1
+    fi
+fi
+
+report_progress 10 "Installing dependencies for ntfy..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar ca-certificates python3
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) NTFY_ARCH="linux_amd64" ;;
+    arm64) NTFY_ARCH="linux_arm64" ;;
+    armhf) NTFY_ARCH="linux_armv7" ;;
+    *) print_error "Unsupported architecture for ntfy: $ARCH"; exit 1 ;;
+esac
+
+report_progress 25 "Resolving ntfy release (${NTFY_ARCH})..."
+NTFY_VERSION="$(github_latest_tag "binwiederhier/ntfy")"
+NTFY_VERSION="${NTFY_VERSION#[vV]}"
+if [[ ! "$NTFY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+    print_error "Invalid ntfy release version resolved: ${NTFY_VERSION:-empty}"
+    exit 1
+fi
+
+# Refuse downgrades before downloading or stopping the running service
+if [[ -e /opt/ntfy/.af-version || -L /opt/ntfy/.af-version ]]; then
+    write_app_version /opt/ntfy/.af-version "${NTFY_VERSION}" --check
+fi
+
+NTFY_TAG="v${NTFY_VERSION}"
+NTFY_ASSET="ntfy_${NTFY_VERSION}_${NTFY_ARCH}.tar.gz"
+NTFY_URL="https://github.com/binwiederhier/ntfy/releases/download/${NTFY_TAG}/${NTFY_ASSET}"
+
+# Fetch GitHub release metadata so verify_download_sha256 can verify the upstream asset digest
+# and/or release checksums.txt without trusting unverified bytes.
+declare +x RELEASE_JSON
+RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/binwiederhier/ntfy/releases/tags/${NTFY_TAG}" 2>/dev/null || true)"
+# Deliberately NOT exported: release JSON can exceed MAX_ARG_STRLEN (128 KiB) and would make every
+# child process fail with E2BIG. download_file/verify_download_sha256 read it as a shell variable.
+
+report_progress 40 "Downloading and verifying ntfy ${NTFY_VERSION}..."
+NTFY_OWNED_SCRATCH_DIR=""
+TMP_TAR=""
+TMP_EXTRACT=""
+TMP_STAGE=""
+ntfy_cleanup_scratch() {
+    rm -rf -- "${TMP_TAR:-}" "${TMP_EXTRACT:-}" "${TMP_STAGE:-}" "${NTFY_OWNED_SCRATCH_DIR:-}"
+}
+trap ntfy_cleanup_scratch EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    NTFY_SCRATCH_ROOT="$AF_JOB_SCRATCH_ROOT"
+    mkdir -p -m 0700 -- "$NTFY_SCRATCH_ROOT"
+    TMP_TAR="$(mktemp "${NTFY_SCRATCH_ROOT}/ntfy-XXXXXX.tar.gz")"
+    TMP_EXTRACT="$(mktemp -d "${NTFY_SCRATCH_ROOT}/ntfy-extract-XXXXXX")"
+    TMP_STAGE="$(mktemp -d "${NTFY_SCRATCH_ROOT}/ntfy-stage-XXXXXX")"
+else
+    _ntfy_scratch_base="/var/tmp"
+    if [[ ! -d "$_ntfy_scratch_base" || -L "$_ntfy_scratch_base" ]]; then
+        print_error "Required scratch directory ${_ntfy_scratch_base} does not exist or is a symlink; refusing to create it."
+        exit 1
+    fi
+    NTFY_OWNED_SCRATCH_DIR="$(mktemp -d "${_ntfy_scratch_base}/af-ntfy-scratch-XXXXXX")"
+    chmod 0700 -- "$NTFY_OWNED_SCRATCH_DIR"
+    NTFY_SCRATCH_ROOT="$NTFY_OWNED_SCRATCH_DIR"
+    TMP_TAR="$(mktemp "${NTFY_SCRATCH_ROOT}/ntfy-XXXXXX.tar.gz")"
+    TMP_EXTRACT="$(mktemp -d "${NTFY_SCRATCH_ROOT}/ntfy-extract-XXXXXX")"
+    # Reuse NTFY_OWNED_SCRATCH_DIR as TMP_STAGE once TMP_TAR and TMP_EXTRACT are deleted so
+    # stage_app_archive atomically moves it into $AF_ARCHIVE_BACKUP/release/prepared (cleaned on exit/rollback).
+    TMP_STAGE="$NTFY_OWNED_SCRATCH_DIR"
+fi
+
+af_logged download_file "$NTFY_URL" "$TMP_TAR"
+unset RELEASE_JSON
+af_validate_tar_archive "$TMP_TAR"
+af_logged tar --no-same-owner --no-same-permissions -xzf "$TMP_TAR" -C "$TMP_EXTRACT"
+
+NTFY_EXTRACTED_BIN=""
+for _candidate in \
+    "${TMP_EXTRACT}/ntfy_${NTFY_VERSION}_${NTFY_ARCH}/ntfy" \
+    "${TMP_EXTRACT}/ntfy"; do
+    if [[ -f "$_candidate" && -s "$_candidate" && ! -L "$_candidate" ]]; then
+        NTFY_EXTRACTED_BIN="$_candidate"
+        break
+    fi
+done
+if [[ -z "$NTFY_EXTRACTED_BIN" ]]; then
+    print_error "Expected ntfy binary not found in ${NTFY_ASSET}"
+    exit 1
+fi
+
+install -m 0755 "$NTFY_EXTRACTED_BIN" "${TMP_STAGE}/ntfy"
+rm -rf -- "$TMP_TAR" "$TMP_EXTRACT"
+TMP_TAR=""
+TMP_EXTRACT=""
+
+report_progress 55 "Staging ntfy ${NTFY_VERSION} and snapshotting databases..."
+mkdir -p /install
+if declare -F af_mkdir_p_0755 >/dev/null 2>&1; then
+    af_mkdir_p_0755 /opt
+else
+    ( umask 022 && mkdir -p /opt )
+    chmod 0755 /opt
+fi
+
+NTFY_CREATED_CLI_SYMLINK=false
+NTFY_CREATED_USER=false
+NTFY_CREATED_STATE_DIR=false
+NTFY_CREATED_ATTACH_DIR=false
+NTFY_CREATED_ETC_DIR=false
+NTFY_CREATED_INTERNAL_DIRS=()
+
+# Stage new binary under /opt/ntfy, stop af-ntfy, snapshot cache.db/user.db (+ -wal/-shm), and arm rollback
+stage_app_archive "$TMP_STAGE" "/opt/ntfy" "ntfy" "$CACHE_DB" "$SERVICE_NAME" "." "$AUTH_DB" ""
+TMP_STAGE=""
+NTFY_OWNED_SCRATCH_DIR=""
+
+ntfy_rollback_extras() {
+    local ok=true _ri=0 _rd=""
+    if [[ -e "$AF_ARCHIVE_BACKUP/server.yml" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/server.yml" /etc/ntfy/server.yml || ok=false
+    elif [[ "${NTFY_CONFIG_EXISTED:-false}" != true && -e /etc/ntfy/server.yml ]]; then
+        safe_rm_rf /etc/ntfy/server.yml || ok=false
+    fi
+    if [[ -e "$AF_ARCHIVE_BACKUP/adopted-force" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/adopted-force" /etc/ntfy/.af-adopted-force || ok=false
+    elif [[ -e /etc/ntfy/.af-adopted-force || -L /etc/ntfy/.af-adopted-force ]]; then
+        safe_rm_rf /etc/ntfy/.af-adopted-force || ok=false
+    fi
+    if [[ -e "$AF_ARCHIVE_BACKUP/allow-non-gateway-bind" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/allow-non-gateway-bind" /etc/ntfy/.af-allow-non-gateway-bind || ok=false
+    elif [[ -e /etc/ntfy/.af-allow-non-gateway-bind || -L /etc/ntfy/.af-allow-non-gateway-bind ]]; then
+        safe_rm_rf /etc/ntfy/.af-allow-non-gateway-bind || ok=false
+    fi
+    if [[ -n "${CACHE_DB:-}" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/cache-journal" "${CACHE_DB}-journal" || ok=false
+        if [[ "$CACHE_DB" != *.db ]]; then
+            safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/cache-wal" "${CACHE_DB}-wal" || ok=false
+            safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/cache-shm" "${CACHE_DB}-shm" || ok=false
+        fi
+    fi
+    if [[ -n "${AUTH_DB:-}" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/auth-journal" "${AUTH_DB}-journal" || ok=false
+        if [[ "$AUTH_DB" != *.db ]]; then
+            safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/auth-wal" "${AUTH_DB}-wal" || ok=false
+            safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/auth-shm" "${AUTH_DB}-shm" || ok=false
+        fi
+    fi
+    if [[ -n "${WEB_PUSH_DB:-}" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/webpush-db" "$WEB_PUSH_DB" || ok=false
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/webpush-wal" "${WEB_PUSH_DB}-wal" || ok=false
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/webpush-shm" "${WEB_PUSH_DB}-shm" || ok=false
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/webpush-journal" "${WEB_PUSH_DB}-journal" || ok=false
+    fi
+    if [[ "${NTFY_CREATED_CLI_SYMLINK:-false}" == true && -L /usr/local/bin/ntfy && "$(readlink /usr/local/bin/ntfy 2>/dev/null || true)" == "/opt/ntfy/ntfy" ]]; then
+        rm -f -- /usr/local/bin/ntfy || ok=false
+    fi
+    # On a failed run, clean up empty dirs (deepest first) and system user only if created by this run
+    for (( _ri = ${#NTFY_CREATED_INTERNAL_DIRS[@]} - 1; _ri >= 0; _ri-- )); do
+        _rd="${NTFY_CREATED_INTERNAL_DIRS[$_ri]}"
+        if [[ -n "$_rd" && -d "$_rd" && ! -L "$_rd" ]]; then
+            rmdir -- "$_rd" 2>/dev/null || true
+        fi
+    done
+    if [[ "${NTFY_CREATED_ATTACH_DIR:-false}" == true && -d /var/lib/ntfy/attachments && ! -L /var/lib/ntfy/attachments ]]; then
+        rmdir -- /var/lib/ntfy/attachments 2>/dev/null || true
+    fi
+    if [[ "${NTFY_CREATED_STATE_DIR:-false}" == true && -d /var/lib/ntfy && ! -L /var/lib/ntfy ]]; then
+        rmdir -- /var/lib/ntfy 2>/dev/null || true
+    fi
+    if [[ "${NTFY_CREATED_ETC_DIR:-false}" == true && -d /etc/ntfy && ! -L /etc/ntfy ]]; then
+        rmdir -- /etc/ntfy 2>/dev/null || true
+    fi
+    if [[ "${NTFY_CREATED_USER:-false}" == true ]]; then
+        purge_system_user "ntfy" --force || true
+    fi
+    [[ "$ok" == true ]]
+}
+AF_ARCHIVE_ROLLBACK_HOOK="ntfy_rollback_extras"
+
+# Re-validate all configured paths now that af-ntfy is stopped (defends against TOCTOU symlink/ownership swaps before cp -a)
+ntfy_validate_configured_paths
+
+if [[ -f /etc/ntfy/server.yml && ! -L /etc/ntfy/server.yml ]]; then
+    cp -a -- /etc/ntfy/server.yml "$AF_ARCHIVE_BACKUP/server.yml"
+fi
+if [[ -f /etc/ntfy/.af-adopted-force && ! -L /etc/ntfy/.af-adopted-force ]]; then
+    cp -a -- /etc/ntfy/.af-adopted-force "$AF_ARCHIVE_BACKUP/adopted-force"
+fi
+if [[ -f /etc/ntfy/.af-allow-non-gateway-bind && ! -L /etc/ntfy/.af-allow-non-gateway-bind ]]; then
+    cp -a -- /etc/ntfy/.af-allow-non-gateway-bind "$AF_ARCHIVE_BACKUP/allow-non-gateway-bind"
+fi
+# ntfy's SQLite stores default to journal_mode=DELETE (-journal rollback journal); stage_app_archive
+# only snapshots -wal/-shm for *.db. Always snapshot -journal for all DBs (both .db and non-.db),
+# plus -wal/-shm explicitly for non-.db names and web-push-file.
+if [[ -f "${CACHE_DB}-journal" && ! -L "${CACHE_DB}-journal" ]]; then
+    cp -a -- "${CACHE_DB}-journal" "$AF_ARCHIVE_BACKUP/cache-journal"
+fi
+if [[ -f "${AUTH_DB}-journal" && ! -L "${AUTH_DB}-journal" ]]; then
+    cp -a -- "${AUTH_DB}-journal" "$AF_ARCHIVE_BACKUP/auth-journal"
+fi
+if [[ "$CACHE_DB" != *.db ]]; then
+    if [[ -f "${CACHE_DB}-wal" && ! -L "${CACHE_DB}-wal" ]]; then
+        cp -a -- "${CACHE_DB}-wal" "$AF_ARCHIVE_BACKUP/cache-wal"
+    fi
+    if [[ -f "${CACHE_DB}-shm" && ! -L "${CACHE_DB}-shm" ]]; then
+        cp -a -- "${CACHE_DB}-shm" "$AF_ARCHIVE_BACKUP/cache-shm"
+    fi
+fi
+if [[ "$AUTH_DB" != *.db ]]; then
+    if [[ -f "${AUTH_DB}-wal" && ! -L "${AUTH_DB}-wal" ]]; then
+        cp -a -- "${AUTH_DB}-wal" "$AF_ARCHIVE_BACKUP/auth-wal"
+    fi
+    if [[ -f "${AUTH_DB}-shm" && ! -L "${AUTH_DB}-shm" ]]; then
+        cp -a -- "${AUTH_DB}-shm" "$AF_ARCHIVE_BACKUP/auth-shm"
+    fi
+fi
+if [[ -n "$WEB_PUSH_DB" ]]; then
+    if [[ -f "$WEB_PUSH_DB" && ! -L "$WEB_PUSH_DB" ]]; then
+        cp -a -- "$WEB_PUSH_DB" "$AF_ARCHIVE_BACKUP/webpush-db"
+    fi
+    if [[ -f "${WEB_PUSH_DB}-wal" && ! -L "${WEB_PUSH_DB}-wal" ]]; then
+        cp -a -- "${WEB_PUSH_DB}-wal" "$AF_ARCHIVE_BACKUP/webpush-wal"
+    fi
+    if [[ -f "${WEB_PUSH_DB}-shm" && ! -L "${WEB_PUSH_DB}-shm" ]]; then
+        cp -a -- "${WEB_PUSH_DB}-shm" "$AF_ARCHIVE_BACKUP/webpush-shm"
+    fi
+    if [[ -f "${WEB_PUSH_DB}-journal" && ! -L "${WEB_PUSH_DB}-journal" ]]; then
+        cp -a -- "${WEB_PUSH_DB}-journal" "$AF_ARCHIVE_BACKUP/webpush-journal"
+    fi
+fi
+
+# Create user and directories only after rollback is armed; validate against symlinks before mutating
+if ! id -u ntfy >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /var/lib/ntfy --shell /usr/sbin/nologin ntfy
+    NTFY_CREATED_USER=true
+fi
+
+ntfy_validate_dir_path /var/lib/ntfy /var/lib/ntfy/attachments /etc/ntfy
+if [[ ! -e /var/lib/ntfy ]]; then NTFY_CREATED_STATE_DIR=true; fi
+if [[ ! -e /var/lib/ntfy/attachments ]]; then NTFY_CREATED_ATTACH_DIR=true; fi
+if [[ ! -e /etc/ntfy ]]; then NTFY_CREATED_ETC_DIR=true; fi
+mkdir -p /var/lib/ntfy /etc/ntfy
+ntfy_validate_dir_path /var/lib/ntfy /etc/ntfy
+ntfy_safe_chmod_dir 0750 /var/lib/ntfy /etc/ntfy
+chown -h ntfy:ntfy /var/lib/ntfy
+chown -h root:ntfy /etc/ntfy
+ntfy_ensure_internal_dirs /var/lib/ntfy/attachments >/dev/null
+if (( EUID != 0 )); then
+    chown -h ntfy:ntfy /var/lib/ntfy/attachments
+fi
+if (( ${#_ntfy_int_dirs[@]} > 0 )); then
+    _created_int_out="$(ntfy_ensure_internal_dirs "${_ntfy_int_dirs[@]}")"
+    while IFS= read -r _created_int_dir; do
+        [[ -n "$_created_int_dir" ]] || continue
+        NTFY_CREATED_INTERNAL_DIRS+=("$_created_int_dir")
+    done <<< "$_created_int_out"
+    if (( EUID != 0 )); then
+        chown -h ntfy:ntfy "${_ntfy_int_dirs[@]}"
+    fi
+fi
+
+ntfy_validate_dir_path /opt/ntfy
+ntfy_validate_file_path /opt/ntfy/ntfy
+ntfy_safe_chmod_dir 0755 /opt/ntfy
+set_config_file_mode 0755 /opt/ntfy/ntfy
+chown -hRP root:root /opt/ntfy
+
+if [[ -d /usr/local/bin && ! -L /usr/local/bin ]]; then
+    if [[ ! -e /usr/local/bin/ntfy && ! -L /usr/local/bin/ntfy ]]; then
+        ln -s -- /opt/ntfy/ntfy /usr/local/bin/ntfy
+        NTFY_CREATED_CLI_SYMLINK=true
+    elif [[ -L /usr/local/bin/ntfy && "$(readlink /usr/local/bin/ntfy 2>/dev/null || true)" == "/opt/ntfy/ntfy" ]]; then
+        :
+    else
+        log_warn "Leaving existing /usr/local/bin/ntfy untouched because it is not managed by AetherFlow"
+    fi
+fi
+
+queue_app_version /opt/ntfy/.af-version "${NTFY_VERSION}"
+
+report_progress 68 "Configuring /etc/ntfy/server.yml..."
+BASE_DOMAIN=""
+if declare -F get_base_domain >/dev/null 2>&1; then
+    BASE_DOMAIN="$(get_base_domain 2>/dev/null || true)"
+fi
+if [[ -n "$BASE_DOMAIN" ]]; then
+    _base_lc="${BASE_DOMAIN,,}"
+    if [[ "$BASE_DOMAIN" == *$'\n'* || "$BASE_DOMAIN" == *$'\r'* || \
+          "$_base_lc" == "localhost" || "$_base_lc" == *.localhost || "$_base_lc" == *.local || \
+          "$_base_lc" =~ ^[0-9.]+$ || \
+          ! "$BASE_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]; then
+        BASE_DOMAIN=""
+    fi
+fi
+
+if [[ ! -s /etc/ntfy/server.yml ]]; then
+    if [[ -n "$BASE_DOMAIN" ]]; then
+        write_config_file /etc/ntfy/server.yml 0640 <<EOF
+# AetherFlow managed ntfy server configuration
+# Operator edits are preserved across updates (listen-http is reconciled; managed base-url/attachment-cache-dir are reconciled only while the af-managed-base-url marker is present).
+# af-managed-base-url: https://ntfy.${BASE_DOMAIN}
+listen-http: "${LISTEN_HTTP}"
+base-url: "https://ntfy.${BASE_DOMAIN}"
+behind-proxy: true
+cache-file: "/var/lib/ntfy/cache.db"
+auth-file: "/var/lib/ntfy/user.db"
+auth-default-access: "deny-all"
+attachment-cache-dir: "/var/lib/ntfy/attachments"
+enable-signup: false
+enable-login: true
+EOF
+    else
+        write_config_file /etc/ntfy/server.yml 0640 <<EOF
+# AetherFlow managed ntfy server configuration
+# Operator edits are preserved across updates (listen-http is reconciled; managed base-url/attachment-cache-dir are reconciled only while the af-managed-base-url marker is present).
+# af-managed-base-url: pending
+# Note: base-url is omitted because no base domain resolved during install.
+# ntfy requires base-url to be set whenever attachment-cache-dir is enabled, so
+# uncomment both lines below once your domain is configured:
+# base-url: "https://ntfy.example.com"
+# attachment-cache-dir: "/var/lib/ntfy/attachments"
+listen-http: "${LISTEN_HTTP}"
+behind-proxy: true
+cache-file: "/var/lib/ntfy/cache.db"
+auth-file: "/var/lib/ntfy/user.db"
+auth-default-access: "deny-all"
+enable-signup: false
+enable-login: true
+EOF
+    fi
+else
+    if [[ "$NTFY_MULTI_LISTEN_HTTP" == true ]]; then
+        log_warn "Reconciling /etc/ntfy/server.yml collapsed multiple comma-separated listen-http addresses ('${NTFY_RAW_LISTEN_HTTP}') to '${LISTEN_HTTP}'."
+    fi
+    # Preserve operator edits; reconcile top-level listen-http / listen_http and (on AetherFlow-managed
+    # configs when get_base_domain resolves) reconcile base-url + attachment-cache-dir together ONLY
+    # when the config still carries '# af-managed-base-url: pending' (both absent) OR when base-url
+    # still matches the recorded '# af-managed-base-url:' value and attachment-cache-dir is the default.
+    safe_config_python /etc/ntfy/server.yml "$LISTEN_HTTP" "$BASE_DOMAIN" "/var/lib/ntfy/attachments" "$NTFY_CONFIG_HAS_HEADER" <<'PYEOF'
+import re, sys
+
+cfg_path, listen_http, base_domain, default_attach_dir, has_header_str = sys.argv[1:6]
+reconcile_domain = (has_header_str == "true") and bool(base_domain)
+desired_base_url = f"https://ntfy.{base_domain}" if reconcile_domain else ""
+
+MANAGED_HEADER = "# AetherFlow managed ntfy server configuration"
+MARKER_PREFIX = "# af-managed-base-url:"
+key_re = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:[ \t]+(.*)|[ \t]*)$")
+listen_pattern = re.compile(r"^(listen-http):(?:[ \t].*|[ \t]*)$")
+
+
+def strip_unquoted_comment(text):
+    in_q = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_q == '"':
+            if ch == '"':
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_q = None
+        else:
+            if ch in ('"', "'"):
+                in_q = ch
+            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+                return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
+def extract_scalar(raw_val):
+    val = raw_val.strip()
+    if val and val[0] == '"':
+        end = val.find('"', 1)
+        return val[1:end] if end != -1 else val.strip('"')
+    if val and val[0] == "'":
+        out = []
+        i = 1
+        while i < len(val):
+            if val[i] == "'":
+                if i + 1 < len(val) and val[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                return "".join(out)
+            out.append(val[i])
+            i += 1
+        return "".join(out)
+    return strip_unquoted_comment(val).strip()
+
+
+def set_managed_marker(lines_list, url):
+    marker_line = f"{MARKER_PREFIX} {url}\n"
+    out = []
+    replaced = False
+    for ln in lines_list:
+        if not ln.startswith((" ", "\t")) and ln.startswith(MARKER_PREFIX):
+            if not replaced:
+                out.append(marker_line)
+                replaced = True
+            continue
+        out.append(ln)
+    if replaced:
+        return out
+    inserted = []
+    did_insert = False
+    for ln in out:
+        inserted.append(ln)
+        if not did_insert and not ln.startswith((" ", "\t")) and ln.strip() == MANAGED_HEADER:
+            inserted.append(marker_line)
+            did_insert = True
+    if not did_insert:
+        inserted.insert(0, marker_line)
+    return inserted
+
+
+with ManagedConfig(cfg_path, create_parents=False) as cfg:
+    text = cfg.read_text(max_bytes=512 * 1024)
+    if text.startswith("\ufeff"):
+        raise ValueError("Unsupported UTF-8 BOM in /etc/ntfy/server.yml.")
+    lines = text.splitlines(keepends=True)
+    for line in lines:
+        if not line.startswith((" ", "\t")) and re.match(r"^\.\.\.(?:[ \t\r\n]|$)", line):
+            raise ValueError("Unsupported YAML document end marker '...' in /etc/ntfy/server.yml.")
+
+    # First pass: reconcile top-level listen-http
+    new_lines = []
+    replaced_listen = False
+    for line in lines:
+        raw_line = line.rstrip("\r\n")
+        if not raw_line.startswith((" ", "\t")) and listen_pattern.match(raw_line):
+            if not replaced_listen:
+                new_lines.append(f'listen-http: "{listen_http}"\n')
+                replaced_listen = True
+            continue
+        new_lines.append(line)
+    if not replaced_listen:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+        new_lines.append(f'listen-http: "{listen_http}"\n')
+
+    # Second pass: reconcile base-url + attachment-cache-dir together only when safe
+    if reconcile_domain:
+        active_base_url = None
+        active_attach_dir = None
+        recorded_managed_base_url = None
+        for line in new_lines:
+            raw_line = line.rstrip("\r\n")
+            if raw_line.startswith((" ", "\t")):
+                continue
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(MARKER_PREFIX):
+                recorded_managed_base_url = stripped[len(MARKER_PREFIX):].strip()
+                continue
+            if stripped.startswith("#"):
+                continue
+            m = key_re.match(raw_line)
+            if not m:
+                continue
+            k = m.group(1).lower().replace("_", "-")
+            if k == "base-url":
+                active_base_url = extract_scalar(m.group(2) or "")
+            elif k == "attachment-cache-dir":
+                active_attach_dir = extract_scalar(m.group(2) or "")
+
+        can_add_initial_domain = (
+            active_base_url is None
+            and active_attach_dir is None
+            and recorded_managed_base_url == "pending"
+        )
+        both_managed = (
+            recorded_managed_base_url is not None
+            and recorded_managed_base_url != "pending"
+            and active_base_url is not None
+            and active_attach_dir is not None
+            and active_base_url == recorded_managed_base_url
+            and active_attach_dir == default_attach_dir
+        )
+
+        if can_add_initial_domain:
+            reconciled = []
+            inserted_base = False
+            inserted_attach = False
+            base_placeholder = '# base-url: "https://ntfy.example.com"'
+            attach_placeholder = f'# attachment-cache-dir: "{default_attach_dir}"'
+            for line in new_lines:
+                s = line.strip()
+                if not line.startswith((" ", "\t")) and s == base_placeholder and not inserted_base:
+                    reconciled.append(f'base-url: "{desired_base_url}"\n')
+                    inserted_base = True
+                    continue
+                if not line.startswith((" ", "\t")) and s == attach_placeholder and not inserted_attach:
+                    reconciled.append(f'attachment-cache-dir: "{default_attach_dir}"\n')
+                    inserted_attach = True
+                    continue
+                reconciled.append(line)
+            if reconciled and not reconciled[-1].endswith("\n"):
+                reconciled[-1] += "\n"
+            if not inserted_base:
+                reconciled.append(f'base-url: "{desired_base_url}"\n')
+            if not inserted_attach:
+                reconciled.append(f'attachment-cache-dir: "{default_attach_dir}"\n')
+            new_lines = set_managed_marker(reconciled, desired_base_url)
+        elif both_managed:
+            reconciled = []
+            replaced_base = False
+            replaced_attach = False
+            for line in new_lines:
+                raw_line = line.rstrip("\r\n")
+                if not raw_line.startswith((" ", "\t")):
+                    stripped = raw_line.strip()
+                    if stripped and not stripped.startswith("#"):
+                        m = key_re.match(raw_line)
+                        if m:
+                            k = m.group(1).lower().replace("_", "-")
+                            if k == "base-url":
+                                if not replaced_base:
+                                    reconciled.append(f'base-url: "{desired_base_url}"\n')
+                                    replaced_base = True
+                                continue
+                            if k == "attachment-cache-dir":
+                                if not replaced_attach:
+                                    reconciled.append(f'attachment-cache-dir: "{default_attach_dir}"\n')
+                                    replaced_attach = True
+                                continue
+                reconciled.append(line)
+            new_lines = set_managed_marker(reconciled, desired_base_url)
+
+    updated = "".join(new_lines)
+    if updated != text:
+        cfg.write_text(updated, 0o640)
+PYEOF
+fi
+
+ntfy_validate_dir_path /etc/ntfy
+ntfy_validate_file_path /etc/ntfy/server.yml
+chown -h root:ntfy /etc/ntfy /etc/ntfy/server.yml
+ntfy_safe_chmod_dir 0750 /etc/ntfy
+set_config_file_mode 0640 /etc/ntfy/server.yml
+
+report_progress 78 "Ensuring ntfy admin account..."
+ntfy_validate_dir_path "$(dirname "$AUTH_DB")"
+ntfy_validate_file_path "$AUTH_DB" "${AUTH_DB}-wal" "${AUTH_DB}-shm" "${AUTH_DB}-journal"
+
+NTFY_VERIFY_ADMIN=false
+if [[ ! -s "$AUTH_DB" ]]; then
+    # Upstream ntfy cmd/user.go (createUserManager) fails if auth-file does not exist on disk yet,
+    # whereas NewSQLiteManager -> schema.Migrate initializes a pre-created empty 0600 SQLite file.
+    if [[ ! -e "$AUTH_DB" && ! -L "$AUTH_DB" ]]; then
+        ntfy_create_auth_db_atomic "$AUTH_DB"
+    else
+        ntfy_validate_file_path "$AUTH_DB"
+        if [[ "$AUTH_DB" == /var/lib/ntfy/* ]]; then
+            chown -h ntfy:ntfy "$AUTH_DB"
+        else
+            ntfy_assert_owned_by_ntfy file "$AUTH_DB"
+        fi
+        set_config_file_mode 0600 "$AUTH_DB"
+    fi
+    ntfy_user_cli add --role=admin "$NTFY_ADMIN_USER"
+    NTFY_VERIFY_ADMIN=true
+elif [[ "$NTFY_ROTATE_EXISTING" == true ]]; then
+    for _auth_f in "$AUTH_DB" "${AUTH_DB}-wal" "${AUTH_DB}-shm" "${AUTH_DB}-journal"; do
+        if [[ -e "$_auth_f" || -L "$_auth_f" ]]; then
+            ntfy_validate_file_path "$_auth_f"
+            if [[ "$_auth_f" == /var/lib/ntfy/* ]]; then
+                chown -h ntfy:ntfy "$_auth_f"
+            else
+                ntfy_assert_owned_by_ntfy file "$_auth_f"
+            fi
+            set_config_file_mode 0600 "$_auth_f"
+        fi
+    done
+    ntfy_user_cli add --role=admin --ignore-exists "$NTFY_ADMIN_USER"
+    ntfy_user_cli change-pass "$NTFY_ADMIN_USER"
+    ntfy_user_cli change-role "$NTFY_ADMIN_USER" admin
+    NTFY_VERIFY_ADMIN=true
+else
+    for _auth_f in "$AUTH_DB" "${AUTH_DB}-wal" "${AUTH_DB}-shm" "${AUTH_DB}-journal"; do
+        if [[ -e "$_auth_f" || -L "$_auth_f" ]]; then
+            ntfy_validate_file_path "$_auth_f"
+            if [[ "$_auth_f" == /var/lib/ntfy/* ]]; then
+                chown -h ntfy:ntfy "$_auth_f"
+            else
+                ntfy_assert_owned_by_ntfy file "$_auth_f"
+            fi
+            set_config_file_mode 0600 "$_auth_f"
+        fi
+    done
+    _ntfy_keep_list="$(af_logged_stderr ntfy_user_cli --capture list)"
+    _keep_check_rc=0
+    python3 -I - "$NTFY_ADMIN_USER" 3<<<"$_ntfy_keep_list" <<'PYEOF' || _keep_check_rc=$?
+import os, re, sys
+
+target = sys.argv[1]
+with os.fdopen(3, "r", encoding="utf-8", errors="replace") as stream:
+    output = stream.read()
+
+pattern = re.compile(r"^user\s+(\S+)\s+\(role:\s*([^,\s)]+)")
+target_non_admin_role = None
+for line in output.splitlines():
+    m = pattern.match(line.strip())
+    if not m or m.group(1) == "*":
+        continue
+    if m.group(2) == "admin":
+        sys.exit(0)
+    if target and m.group(1) == target:
+        target_non_admin_role = m.group(2)
+if target_non_admin_role is not None:
+    sys.exit(2)
+sys.exit(1)
+PYEOF
+    if (( _keep_check_rc == 0 )); then
+        log_info "Retaining existing ntfy user database credentials at ${AUTH_DB}."
+    elif (( _keep_check_rc == 2 )); then
+        print_error "Existing ntfy user database at ${AUTH_DB} has no admin user, and '${NTFY_ADMIN_USER}' already exists as a non-admin user (refusing to silently promote or overwrite password under AF_KEEP_EXISTING_SECRETS). Promote '${NTFY_ADMIN_USER}' with 'ntfy user change-role ${NTFY_ADMIN_USER} admin', specify a different AF_CONFIG_USER, or re-run with AF_KEEP_EXISTING_SECRETS=0 and AF_CONFIG_PASS set."
+        exit 1
+    else
+        if [[ -z "$NTFY_ADMIN_USER" || -z "$NTFY_ADMIN_PASS" ]]; then
+            print_error "Existing ntfy user database at ${AUTH_DB} has no admin user; MASTER_USER and MASTER_PASS/AF_CONFIG_PASS are required to seed an admin account."
+            exit 1
+        fi
+        if [[ ! "$NTFY_ADMIN_USER" =~ ^[A-Za-z0-9._@+-]+$ || "$NTFY_ADMIN_USER" == -* || "$NTFY_ADMIN_USER" == "everyone" ]]; then
+            print_error "Invalid ntfy admin username."
+            exit 1
+        fi
+        if (( $(ntfy_utf8_byte_len "$NTFY_ADMIN_PASS") > 72 )); then
+            print_error "ntfy admin password exceeds bcrypt's 72-byte UTF-8 limit; please use a password of at most 72 UTF-8 bytes."
+            exit 1
+        fi
+        log_info "Existing ntfy user database at ${AUTH_DB} has no admin user; seeding '${NTFY_ADMIN_USER}' without rotating existing passwords."
+        ntfy_user_cli add --role=admin --ignore-exists "$NTFY_ADMIN_USER"
+        NTFY_VERIFY_ADMIN=true
+    fi
+fi
+unset NTFY_ADMIN_PASS NTFY_EXPLICIT_PASS
+
+# Verify the seeded/rotated admin account actually exists with role admin before activation & write_lock.
+if [[ "$NTFY_VERIFY_ADMIN" == true ]]; then
+    _ntfy_user_list="$(af_logged_stderr ntfy_user_cli --capture list)"
+    if ! python3 -I - "$NTFY_ADMIN_USER" 3<<<"$_ntfy_user_list" <<'PYEOF'
+import os, re, sys
+
+target = sys.argv[1]
+with os.fdopen(3, "r", encoding="utf-8", errors="replace") as stream:
+    output = stream.read()
+
+# Upstream cmd/access.go: "user <name> (role: <role>, tier: <tier>[, server config])"
+pattern = re.compile(r"^user\s+(\S+)\s+\(role:\s*([^,\s)]+)")
+for line in output.splitlines():
+    m = pattern.match(line.strip())
+    if m and m.group(1) == target and m.group(2) == "admin":
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+    then
+        print_error "Failed to verify ntfy admin account '${NTFY_ADMIN_USER}' with role admin via 'ntfy user list'."
+        exit 1
+    fi
+fi
+
+ntfy_validate_dir_path /var/lib/ntfy /var/lib/ntfy/attachments
+chown -h ntfy:ntfy /var/lib/ntfy /var/lib/ntfy/attachments
+ntfy_safe_chmod_dir 0750 /var/lib/ntfy /var/lib/ntfy/attachments
+
+_db_files=(
+    "$CACHE_DB" "${CACHE_DB}-wal" "${CACHE_DB}-shm" "${CACHE_DB}-journal"
+    "$AUTH_DB" "${AUTH_DB}-wal" "${AUTH_DB}-shm" "${AUTH_DB}-journal"
+)
+if [[ -n "$WEB_PUSH_DB" ]]; then
+    _db_files+=("$WEB_PUSH_DB" "${WEB_PUSH_DB}-wal" "${WEB_PUSH_DB}-shm" "${WEB_PUSH_DB}-journal")
+fi
+_internal_db_files=()
+_external_db_files=()
+for _db_file in "${_db_files[@]}"; do
+    if [[ -L "$_db_file" ]]; then
+        print_error "Unsafe symlink at database path: ${_db_file}"
+        exit 1
+    fi
+    if [[ -e "$_db_file" ]]; then
+        if [[ "$_db_file" == /var/lib/ntfy/* ]]; then
+            _internal_db_files+=("$_db_file")
+        else
+            _external_db_files+=("$_db_file")
+        fi
+    fi
+done
+if (( ${#_internal_db_files[@]} > 0 )); then
+    ntfy_validate_file_path "${_internal_db_files[@]}"
+    chown -h ntfy:ntfy "${_internal_db_files[@]}"
+    set_config_file_mode 0600 "${_internal_db_files[@]}"
+fi
+if (( ${#_external_db_files[@]} > 0 )); then
+    ntfy_validate_file_path "${_external_db_files[@]}"
+    ntfy_assert_owned_by_ntfy file "${_external_db_files[@]}"
+    set_config_file_mode 0600 "${_external_db_files[@]}"
+fi
+
+# Re-validate all configured paths and external ownership right before writing ReadWritePaths=
+ntfy_validate_configured_paths
+
+RW_PATHS="/var/lib/ntfy"
+ntfy_add_rw_path() {
+    local dir_path="${1%/}"
+    if [[ -n "$dir_path" && "$dir_path" != "/var/lib/ntfy" && "$dir_path" != /var/lib/ntfy/* && " ${RW_PATHS} " != *" ${dir_path} "* ]]; then
+        RW_PATHS="${RW_PATHS} ${dir_path}"
+    fi
+}
+ntfy_add_rw_path "$(dirname "$CACHE_DB")"
+ntfy_add_rw_path "$(dirname "$AUTH_DB")"
+if [[ -n "$LOCAL_ATTACHMENT_DIR" ]]; then
+    ntfy_add_rw_path "$LOCAL_ATTACHMENT_DIR"
+fi
+if [[ -n "$WEB_PUSH_DB" ]]; then
+    ntfy_add_rw_path "$(dirname "$WEB_PUSH_DB")"
+fi
+if [[ -n "$BAN_FILE" ]]; then
+    ntfy_add_rw_path "$(dirname "$BAN_FILE")"
+fi
+if [[ -n "$LOG_FILE" ]]; then
+    ntfy_add_rw_path "$(dirname "$LOG_FILE")"
+fi
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on ${LISTEN_HTTP}..."
+write_config_file /etc/systemd/system/af-ntfy.service 0644 <<EOF
+[Unit]
+Description=ntfy Push Notification Server (AetherFlow Managed)
+Documentation=https://docs.ntfy.sh/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ntfy
+Group=ntfy
+WorkingDirectory=/var/lib/ntfy
+RuntimeDirectory=ntfy
+RuntimeDirectoryMode=0750
+ExecStart=/opt/ntfy/ntfy serve --config /etc/ntfy/server.yml --no-log-dates
+ExecReload=/bin/kill --signal HUP \$MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+LimitNOFILE=10000
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=${RW_PATHS}
+ReadOnlyPaths=/etc/ntfy /opt/ntfy
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+report_progress 92 "Waiting for ${SERVICE_NAME} readiness at /v1/health..."
+if [[ "$NTFY_BIND_GATEWAY_MODE" == "dual_probe" ]]; then
+    # Verify both the configured listener (e.g. [::1]) and 127.0.0.1 (where the Apache gateway proxies)
+    wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET" "${AF_READINESS_ATTEMPTS:-30}"
+    if [[ -n "${AF_READINESS_ATTEMPTS:-}" ]]; then
+        wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "/v1/health" "$AF_READINESS_ATTEMPTS"
+        if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
+            rm -rf -- "$AF_ARCHIVE_BACKUP/release"
+            log_info "Previous application and state retained privately in $AF_ARCHIVE_BACKUP"
+            prune_app_archive_backups "${AF_ARCHIVE_DESTINATION:-}" "${AF_ARCHIVE_UNIT:-$SERVICE_NAME}" "$AF_ARCHIVE_BACKUP" 2
+        fi
+    else
+        finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "/v1/health"
+    fi
+elif [[ -n "${AF_READINESS_ATTEMPTS:-}" ]]; then
+    wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET" "$AF_READINESS_ATTEMPTS"
+    if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
+        rm -rf -- "$AF_ARCHIVE_BACKUP/release"
+        log_info "Previous application and state retained privately in $AF_ARCHIVE_BACKUP"
+        prune_app_archive_backups "${AF_ARCHIVE_DESTINATION:-}" "${AF_ARCHIVE_UNIT:-$SERVICE_NAME}" "$AF_ARCHIVE_BACKUP" 2
+    fi
+else
+    finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET"
+fi
+
+if [[ "$NTFY_WRITE_ADOPT_FORCE_RECEIPT" == true ]]; then
+    ntfy_validate_file_path /etc/ntfy/.af-adopted-force
+    {
+        printf '# AetherFlow accepted AF_NTFY_ADOPT_CONFIG=force blockers\n'
+        printf '%s\n' "${NTFY_ADOPT_FORCE_TOKENS[@]}" | LC_ALL=C sort -u
+    } | write_config_file /etc/ntfy/.af-adopted-force 0600
+    chown -h root:root /etc/ntfy/.af-adopted-force
+    set_config_file_mode 0600 /etc/ntfy/.af-adopted-force
+elif [[ "$NTFY_CLEAR_ADOPT_FORCE_RECEIPT" == true && -f /etc/ntfy/.af-adopted-force && ! -L /etc/ntfy/.af-adopted-force ]]; then
+    rm -f -- /etc/ntfy/.af-adopted-force
+fi
+
+if [[ "$NTFY_WRITE_ALLOW_NON_GW_RECEIPT" == true ]]; then
+    ntfy_validate_file_path /etc/ntfy/.af-allow-non-gateway-bind
+    {
+        printf '# AetherFlow accepted AF_ALLOW_NON_GATEWAY_BIND override\n'
+        printf 'bind=%s\n' "$NTFY_NORMALIZED_BIND_HOST"
+    } | write_config_file /etc/ntfy/.af-allow-non-gateway-bind 0600
+    chown -h root:root /etc/ntfy/.af-allow-non-gateway-bind
+    set_config_file_mode 0600 /etc/ntfy/.af-allow-non-gateway-bind
+elif [[ "$NTFY_CLEAR_ALLOW_NON_GW_RECEIPT" == true && -f /etc/ntfy/.af-allow-non-gateway-bind && ! -L /etc/ntfy/.af-allow-non-gateway-bind ]]; then
+    rm -f -- /etc/ntfy/.af-allow-non-gateway-bind
+fi
+
+commit_app_versions
+set_config_file_mode 0644 /opt/ntfy/.af-version
+write_lock "${PACKAGE_NAME}"
+report_progress 100 "ntfy ${NTFY_VERSION} installed on ${LISTEN_HTTP}."
+log_info "${PACKAGE_NAME} installed successfully"

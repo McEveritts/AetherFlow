@@ -1,0 +1,180 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: GoAccess
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="goaccess"
+SERVICE_NAME="af-goaccess"
+CHECKPOINT_SERVICE_NAME="af-goaccess-checkpoint"
+LEGACY_ROTATE_SERVICE_NAME="af-goaccess-rotate"
+APP_USER="af-goaccess"
+DATA_DIR="/var/lib/goaccess"
+HTML_DIR="${DATA_DIR}/html"
+CONFIG_DIR="/etc/goaccess"
+ENV_FILE="${CONFIG_DIR}/aetherflow.env"
+LEGACY_ENV_FILE="${CONFIG_DIR}/goaccess.env"
+VERSION_RECEIPT="${DATA_DIR}/.af-version"
+APT_OWNED_RECEIPT="${DATA_DIR}/.af-apt-owned"
+WS_HELPER_JS="${DATA_DIR}/af-ws.js"
+if [[ -n "${AETHERFLOW_APACHE_ROOT:-}" ]]; then
+    APACHE_ROOT="${AETHERFLOW_APACHE_ROOT}"
+else
+    APACHE_ROOT="/etc/apache2"
+fi
+APACHE_VHOST_NAME="aetherflow-${PACKAGE_NAME}-backend.conf"
+APACHE_VHOST_PATH="${APACHE_ROOT}/sites-available/${APACHE_VHOST_NAME}"
+APACHE_SITE_LINK="${APACHE_ROOT}/sites-enabled/${APACHE_VHOST_NAME}"
+LEGACY_APACHE_VHOST_PATH="${APACHE_ROOT}/sites-available/${PACKAGE_NAME}.conf"
+LEGACY_APACHE_SITE_LINK="${APACHE_ROOT}/sites-enabled/${PACKAGE_NAME}.conf"
+MAINT_VHOST_PATH="${APACHE_ROOT}/sites-available/aetherflow-${PACKAGE_NAME}-maintenance.conf"
+VHOST_MARKER="# Managed by AetherFlow GoAccess installer"
+
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+af_prepare_logfile_path "$LOGFILE"
+require_root
+
+is_managed_legacy_goaccess_vhost() {
+    local path="$1"
+    [[ -f "$path" && ! -L "$path" ]] || return 1
+    safe_config_python "$path" "$VHOST_MARKER" "$HTML_DIR" <<'PYEOF'
+import sys
+
+path, marker, html_dir = sys.argv[1:4]
+text = safe_read_text(path, max_bytes=65536)
+if marker in text:
+    raise SystemExit(0)
+if (
+    f"DocumentRoot {html_dir}" in text
+    and '<LocationMatch "^/(?!$|index\\.html$|ws(?:/|$))">' in text
+    and "ProxyPass /ws " in text
+):
+    raise SystemExit(0)
+raise SystemExit(1)
+PYEOF
+}
+
+validate_config_paths \
+    "$VERSION_RECEIPT" \
+    "$APT_OWNED_RECEIPT" \
+    "$WS_HELPER_JS" \
+    "$ENV_FILE" \
+    "$LEGACY_ENV_FILE" \
+    "$APACHE_VHOST_PATH" \
+    "$MAINT_VHOST_PATH" \
+    "${APACHE_ROOT}/conf-available/aetherflow-${PACKAGE_NAME}-listen.conf"
+
+# Read APT ownership receipt before any data removal (only apt-remove/purge goaccess if we installed it).
+APT_OWNED_BY_AF="0"
+if [[ -f "$APT_OWNED_RECEIPT" && ! -L "$APT_OWNED_RECEIPT" ]]; then
+    _owned_val="$(safe_config_python "$APT_OWNED_RECEIPT" <<'PYEOF'
+import sys
+print(safe_read_text(sys.argv[1], max_bytes=64).strip())
+PYEOF
+)" || _owned_val="0"
+    if [[ "$_owned_val" == "1" ]]; then
+        APT_OWNED_BY_AF="1"
+    fi
+fi
+
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Stopping and disabling GoAccess systemd units..."
+
+purge_systemd_unit \
+    "${CHECKPOINT_SERVICE_NAME}.timer" \
+    "${CHECKPOINT_SERVICE_NAME}.service" \
+    "${LEGACY_ROTATE_SERVICE_NAME}.timer" \
+    "${LEGACY_ROTATE_SERVICE_NAME}.service" \
+    "${SERVICE_NAME}.service"
+
+report_progress 40 "Removing GoAccess Apache VirtualHost and listener..."
+if command -v a2dissite >/dev/null 2>&1; then
+    af_logged a2dissite -q "${APACHE_VHOST_NAME}" || true
+fi
+if [[ ! -L "${APACHE_ROOT}/sites-enabled" ]]; then
+    rm -f -- "$APACHE_SITE_LINK"
+fi
+rm -f -- "$APACHE_VHOST_PATH" "$MAINT_VHOST_PATH"
+
+if is_managed_legacy_goaccess_vhost "$LEGACY_APACHE_VHOST_PATH"; then
+    validate_config_paths "$LEGACY_APACHE_VHOST_PATH"
+    if command -v a2dissite >/dev/null 2>&1; then
+        af_logged a2dissite -q "${PACKAGE_NAME}.conf" || true
+    fi
+    if [[ ! -L "${APACHE_ROOT}/sites-enabled" ]]; then
+        rm -f -- "$LEGACY_APACHE_SITE_LINK"
+    fi
+    rm -f -- "$LEGACY_APACHE_VHOST_PATH"
+fi
+
+remove_apache_app_listener "$PACKAGE_NAME"
+
+# Detach GoAccess from Apache without letting an unrelated broken vhost abort removal.
+if command -v apache2ctl >/dev/null 2>&1; then
+    if af_logged apache2ctl configtest; then
+        if systemctl is-active --quiet apache2 2>/dev/null; then
+            af_logged systemctl reload apache2 || log_warn "Failed to reload Apache after removing GoAccess vhost; continuing uninstall."
+        fi
+    else
+        print_warn "apache2ctl configtest failed (possibly due to an unrelated site config); GoAccess Apache config was removed, skipping Apache reload."
+    fi
+elif systemctl is-active --quiet apache2 2>/dev/null; then
+    af_logged systemctl reload apache2 || log_warn "Failed to reload Apache after removing GoAccess vhost; continuing uninstall."
+fi
+
+report_progress 65 "Checking GoAccess APT package ownership..."
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    rm -f -- "$ENV_FILE" "$LEGACY_ENV_FILE"
+fi
+if [[ "$APT_OWNED_BY_AF" == "1" ]]; then
+    APT_REMOVE_ACTION=remove
+    if [[ "${DELETE_DATA:-false}" == true ]]; then
+        APT_REMOVE_ACTION=purge
+    fi
+    _pkg_status="$(apt_package_raw_status goaccess)"
+    if [[ "$APT_REMOVE_ACTION" == "remove" && "$_pkg_status" != "not-installed" && "$_pkg_status" != "config-files" ]]; then
+        DEBIAN_FRONTEND=noninteractive af_logged apt-get remove -y -qq goaccess
+    elif [[ "$APT_REMOVE_ACTION" == "purge" && "$_pkg_status" != "not-installed" ]]; then
+        DEBIAN_FRONTEND=noninteractive af_logged apt-get purge -y -qq goaccess
+    else
+        log_info "APT package goaccess is already ${_pkg_status}; skipping apt-get ${APT_REMOVE_ACTION}."
+    fi
+    # Reset APT ownership receipt after removing goaccess (or when already absent) so a later
+    # operator-installed package cannot be mistakenly treated as AetherFlow-owned on reinstall.
+    rm -f -- "$APT_OWNED_RECEIPT"
+else
+    _pkg_status="$(apt_package_raw_status goaccess)"
+    if [[ "$_pkg_status" == "not-installed" || "$_pkg_status" == "config-files" ]]; then
+        rm -f -- "$APT_OWNED_RECEIPT"
+    fi
+    log_info "Leaving pre-existing or externally managed goaccess APT package installed."
+fi
+
+rm -f -- "$VERSION_RECEIPT" "$WS_HELPER_JS"
+
+report_progress 85 "Cleaning up GoAccess state (Apache logs untouched)..."
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    rmdir -- "$CONFIG_DIR" 2>/dev/null || true
+    safe_rm_rf "$DATA_DIR"
+    purge_system_user "$APP_USER"
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "$PACKAGE_NAME"
+
+report_progress 100 "GoAccess removed; analytics database and configuration retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

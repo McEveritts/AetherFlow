@@ -572,6 +572,26 @@ fn collect_disk_ownership_evidence(
                 evidence.push(format!("nextcloud_db_owner:{}", marker.display()));
             }
         }
+        "bookstack" => {
+            let marker = resolve_path_for_fs_root(
+                "/opt/AetherFlow/logs/bookstack_database_owner.json",
+                fs_root,
+            );
+            if matches!(inspect_receipt_file(&marker, fs_root), Ok(true)) {
+                evidence.push(format!("bookstack_db_owner:{}", marker.display()));
+            }
+        }
+        "miniflux" => {
+            // Written by installpackage-miniflux when it creates the PostgreSQL role/database;
+            // it survives a failed fresh install whose database drop also failed.
+            let marker = resolve_path_for_fs_root(
+                "/opt/AetherFlow/logs/miniflux_database_owner.json",
+                fs_root,
+            );
+            if matches!(inspect_receipt_file(&marker, fs_root), Ok(true)) {
+                evidence.push(format!("miniflux_db_owner:{}", marker.display()));
+            }
+        }
         "fail2ban" => {
             let marker =
                 resolve_path_for_fs_root("/etc/fail2ban/jail.d/10-aetherflow.local", fs_root);
@@ -727,6 +747,44 @@ mod tests {
         let dir = env::temp_dir().join(format!("af-purge-{label}-{}-{id}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn miniflux_database_owner_record_is_ownership_evidence() {
+        let root = temp_root("miniflux-owner");
+        fs::create_dir_all(root.join("etc/miniflux")).unwrap();
+        fs::write(
+            root.join("etc/miniflux/miniflux.conf"),
+            b"LISTEN_ADDR=127.0.0.1:8403\n",
+        )
+        .unwrap();
+        let without =
+            inspect_package_purge_state("miniflux", Some("/install/.miniflux.lock"), Some(&root))
+                .unwrap();
+        assert!(!without
+            .ownership_evidence
+            .iter()
+            .any(|e| e.starts_with("miniflux_db_owner:")));
+
+        fs::create_dir_all(root.join("opt/AetherFlow/logs")).unwrap();
+        fs::write(
+            root.join("opt/AetherFlow/logs/miniflux_database_owner.json"),
+            b"{\"role\":\"miniflux\",\"database\":\"miniflux\"}\n",
+        )
+        .unwrap();
+        let with =
+            inspect_package_purge_state("miniflux", Some("/install/.miniflux.lock"), Some(&root))
+                .unwrap();
+        assert!(
+            with.ownership_evidence
+                .iter()
+                .any(|e| e.starts_with("miniflux_db_owner:")),
+            "{:?}",
+            with.ownership_evidence
+        );
+        assert!(with.allows_purge(), "{:?}", with.eligibility);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

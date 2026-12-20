@@ -1,0 +1,67 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Komga
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="komga"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="Komga"
+APP_USER="komga"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+log_info "Starting removal for ${APP_LABEL}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "$SERVICE_NAME"
+
+report_progress 55 "Removing ${APP_LABEL} application files..."
+safe_rm_rf "$APP_INSTALL_DIR"
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 75 "Purging ${APP_LABEL} data, configuration, backups, and user account..."
+    purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"
+    purge_app_archive_backups "$PACKAGE_NAME" "$APP_INSTALL_DIR"
+    safe_rm_rf "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+    purge_system_user "$APP_USER"
+else
+    log_info "Retaining ${APP_LABEL} data (${APP_DATA_DIR}), configuration (${APP_CONFIG_DIR}), and user account (${APP_USER}) because DELETE_DATA is not true."
+fi
+
+remove_lock "$PACKAGE_NAME"
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 100 "${APP_LABEL} removed and application data purged."
+else
+    report_progress 100 "${APP_LABEL} removed; application data retained."
+fi
+log_info "${PACKAGE_NAME} removed successfully."

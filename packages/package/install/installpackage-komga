@@ -1,0 +1,1100 @@
+#!/bin/bash
+# AetherFlow Package Installer: Komga
+# Native bare-metal installer for Komga (gotson/komga) on Debian/Ubuntu.
+# Default Port: 8450 | Service: af-komga.service
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="komga"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="Komga"
+APP_USER="komga"
+APP_GROUP="komga"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
+ENV_FILE="${APP_CONFIG_DIR}/komga.env"
+APP_YML_FILE="${APP_DATA_DIR}/application.yml"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+GITHUB_REPOSITORY="gotson/komga"
+KOMGA_FALLBACK_VERSION="1.30.3"
+KOMGA_MIN_JAVA_MAJOR=17
+KOMGA_DEFAULT_JAVA_OPTS="-Djava.awt.headless=true -Xmx1g"
+KOMGA_DEFAULT_PORT=8450
+KOMGA_DEFAULT_READINESS_ATTEMPTS=180
+KOMGA_SYSTEM_JAVA_BIN="${AF_KOMGA_SYSTEM_JAVA_BIN:-/usr/bin/java}"
+KOMGA_JVM_DIR="${AF_KOMGA_JVM_DIR:-/usr/lib/jvm}"
+
+AF_PACKAGE_ACTION="${AF_PACKAGE_ACTION:-install}"
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+case "$AF_PACKAGE_ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION for ${APP_LABEL}: ${AF_PACKAGE_ACTION} (expected install, update, or reinstall)."
+        exit 1
+        ;;
+esac
+
+validate_config_paths \
+    "${APP_DATA_DIR}/.af-dir-check" \
+    "${APP_CONFIG_DIR}/.af-dir-check" \
+    "${APP_INSTALL_DIR}/.af-version" \
+    "$ENV_FILE" \
+    "$APP_YML_FILE" \
+    "$UNIT_PATH" \
+    "${APP_DATA_DIR}/database.sqlite" \
+    "${APP_DATA_DIR}/database.sqlite-wal" \
+    "${APP_DATA_DIR}/database.sqlite-shm"
+
+read_komga_env_key() {
+    local env_path="$1" key_name="$2"
+    python3 -I - "$env_path" "$key_name" <<'PYENV' 2>/dev/null || true
+import os, pathlib, stat, sys
+
+env_path = os.path.abspath(sys.argv[1])
+key_name = sys.argv[2]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(env_path)
+if ".." in p.parts or not p.name:
+    raise SystemExit(0)
+try:
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+except OSError:
+    raise SystemExit(0)
+try:
+    for part in p.parts[1:-1]:
+        nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt
+    fd = os.open(p.name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cur_fd)
+except OSError:
+    os.close(cur_fd)
+    raise SystemExit(0)
+os.close(cur_fd)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 65536:
+        raise SystemExit(0)
+    raw = os.read(fd, 65537)
+    if len(raw) > 65536:
+        raise SystemExit(0)
+finally:
+    os.close(fd)
+
+val = ""
+for line in raw.decode("utf-8", errors="replace").splitlines():
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    if s.startswith("export "):
+        s = s[7:].strip()
+    if "=" not in s:
+        continue
+    k, v = s.split("=", 1)
+    if k.strip() == key_name:
+        v = v.strip().strip("\r\n")
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        val = v
+if val:
+    print(val)
+PYENV
+}
+
+EXISTING_PORT=""
+EXISTING_BIND_ADDRESS=""
+if [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]]; then
+    EXISTING_PORT="$(read_komga_env_key "$ENV_FILE" "SERVER_PORT")"
+    EXISTING_BIND_ADDRESS="$(read_komga_env_key "$ENV_FILE" "SERVER_ADDRESS")"
+fi
+REQUESTED_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+APP_PORT="${REQUESTED_PORT:-${EXISTING_PORT:-$KOMGA_DEFAULT_PORT}}"
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "Invalid ${APP_LABEL} port: ${APP_PORT} (must be between 1024 and 65535)."
+    exit 1
+fi
+export AF_APP_PORT="$APP_PORT"
+
+BIND_OVERRIDE=""
+if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
+    if [[ ! "${AF_BIND_ADDRESS}" =~ ^[][A-Za-z0-9_.:-]+$ ]]; then
+        print_error "Invalid AF_BIND_ADDRESS for ${APP_LABEL}: ${AF_BIND_ADDRESS}"
+        exit 1
+    fi
+    BIND_OVERRIDE="${AF_BIND_ADDRESS}"
+fi
+EARLY_BIND_ADDRESS="${BIND_OVERRIDE:-${EXISTING_BIND_ADDRESS:-127.0.0.1}}"
+
+JAVA_OPTS_OVERRIDE=""
+_RAW_JAVA_OPTS_OVERRIDE="${AF_KOMGA_JAVA_OPTS:-${AF_KOMGA_JAVA_TOOL_OPTIONS:-}}"
+if [[ -n "$_RAW_JAVA_OPTS_OVERRIDE" ]]; then
+    if [[ "$_RAW_JAVA_OPTS_OVERRIDE" == *$'\n'* || "$_RAW_JAVA_OPTS_OVERRIDE" == *$'\r'* ]]; then
+        print_error "AF_KOMGA_JAVA_OPTS / AF_KOMGA_JAVA_TOOL_OPTIONS must be a single line."
+        exit 1
+    fi
+    JAVA_OPTS_OVERRIDE="$_RAW_JAVA_OPTS_OVERRIDE"
+fi
+
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Action '${AF_PACKAGE_ACTION}' for ${APP_LABEL}; existing data, configuration, and users will be retained."
+fi
+
+detect_java_major() {
+    local java_bin="${1:-}" out="" ver="" major="" line=""
+    [[ -n "$java_bin" && -x "$java_bin" ]] || return 1
+    out="$(JAVA_TOOL_OPTIONS= _JAVA_OPTIONS= JDK_JAVA_OPTIONS= "$java_bin" -version 2>&1 || true)"
+    while IFS= read -r line; do
+        if [[ "$line" =~ version[[:space:]]+\"([^\"]+)\" ]]; then
+            ver="${BASH_REMATCH[1]}"
+            break
+        fi
+    done <<< "$out"
+    if [[ "$ver" =~ ^1\.([0-9]+) ]]; then
+        major="${BASH_REMATCH[1]}"
+    elif [[ "$ver" =~ ^([0-9]+) ]]; then
+        major="${BASH_REMATCH[1]}"
+    fi
+    [[ "$major" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$major"
+}
+
+java_bin_accessible_by_app_user() {
+    local candidate="${1:-}"
+    [[ -n "$candidate" && -x "$candidate" ]] || return 1
+    python3 -I - "$candidate" "$APP_USER" <<'PYEOF'
+import grp, os, pwd, stat, sys
+
+path, user = sys.argv[1], sys.argv[2]
+if not path.startswith("/"):
+    sys.exit(1)
+norm = os.path.normpath(path)
+real = os.path.realpath(path)
+for p in (norm, real):
+    if p == "/root" or p.startswith("/root/"):
+        sys.exit(1)
+try:
+    st = os.stat(real)
+except OSError:
+    sys.exit(1)
+if not stat.S_ISREG(st.st_mode):
+    sys.exit(1)
+
+uid = None
+gids = set()
+try:
+    pw = pwd.getpwnam(user)
+    uid = pw.pw_uid
+    gids.add(pw.pw_gid)
+    for g in grp.getgrall():
+        if user in g.gr_mem:
+            gids.add(g.gr_gid)
+except KeyError:
+    pass
+
+def can_exec(st_obj):
+    mode = st_obj.st_mode
+    if uid is not None and st_obj.st_uid == uid:
+        return bool(mode & stat.S_IXUSR)
+    if gids and st_obj.st_gid in gids:
+        return bool(mode & stat.S_IXGRP)
+    return bool(mode & stat.S_IXOTH)
+
+for target in (norm, real):
+    cur = "/"
+    parts = [part for part in target.split("/") if part]
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        try:
+            dst = os.stat(cur)
+        except OSError:
+            sys.exit(1)
+        if not stat.S_ISDIR(dst.st_mode) or not can_exec(dst):
+            sys.exit(1)
+
+if not can_exec(st):
+    sys.exit(1)
+PYEOF
+}
+
+find_suitable_java_bin() {
+    local candidate="" major="" path_java=""
+    local -a candidates=()
+    local -A seen=()
+
+    if [[ -n "$KOMGA_SYSTEM_JAVA_BIN" && -x "$KOMGA_SYSTEM_JAVA_BIN" ]]; then
+        candidates+=("$KOMGA_SYSTEM_JAVA_BIN")
+        seen["$KOMGA_SYSTEM_JAVA_BIN"]=1
+    fi
+
+    if [[ -d "$KOMGA_JVM_DIR" ]]; then
+        while IFS= read -r candidate; do
+            [[ -n "$candidate" ]] || continue
+            if [[ -z "${seen[$candidate]:-}" ]]; then
+                seen["$candidate"]=1
+                candidates+=("$candidate")
+            fi
+        done < <(python3 -I - "$KOMGA_JVM_DIR" "$KOMGA_MIN_JAVA_MAJOR" <<'PYEOF'
+import glob, os, re, sys
+
+jvm_dir, min_major = sys.argv[1], int(sys.argv[2])
+pattern = os.path.join(jvm_dir, "java-*-openjdk-*", "bin", "java")
+matched = []
+for path in glob.glob(pattern):
+    if not os.access(path, os.X_OK):
+        continue
+    base = os.path.basename(os.path.dirname(os.path.dirname(path)))
+    m = re.match(r"^java-([0-9]+)-openjdk-", base)
+    if not m:
+        continue
+    ver = int(m.group(1))
+    if ver >= min_major:
+        matched.append((ver, path))
+matched.sort(key=lambda item: (-item[0], item[1]))
+for _, path in matched:
+    print(path)
+PYEOF
+        )
+        candidate="${KOMGA_JVM_DIR}/default-java/bin/java"
+        if [[ -x "$candidate" && -z "${seen[$candidate]:-}" ]]; then
+            seen["$candidate"]=1
+            candidates+=("$candidate")
+        fi
+    fi
+
+    if path_java="$(command -v java 2>/dev/null || true)" && [[ -n "$path_java" && -x "$path_java" && -z "${seen[$path_java]:-}" ]]; then
+        seen["$path_java"]=1
+        candidates+=("$path_java")
+    fi
+
+    for candidate in "${candidates[@]}"; do
+        if ! java_bin_accessible_by_app_user "$candidate"; then
+            continue
+        fi
+        major="$(detect_java_major "$candidate" || true)"
+        if [[ "$major" =~ ^[0-9]+$ ]] && (( 10#$major >= KOMGA_MIN_JAVA_MAJOR )); then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+apt_package_available() {
+    local pkg="$1" cand=""
+    if command -v apt-cache >/dev/null 2>&1; then
+        cand="$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
+        [[ -n "$cand" && "$cand" != "(none)" ]]
+        return $?
+    fi
+    return 1
+}
+
+apt_default_jre_supports_min_java() {
+    local deps="" line="" dep_major=""
+    command -v apt-cache >/dev/null 2>&1 || return 1
+    deps="$(LC_ALL=C apt-cache depends default-jre-headless 2>/dev/null || true)"
+    while IFS= read -r line; do
+        if [[ "$line" =~ [[:space:]\|]*Depends:[[:space:]]*openjdk-([0-9]+)-jre ]]; then
+            dep_major="${BASH_REMATCH[1]}"
+            if (( 10#$dep_major >= KOMGA_MIN_JAVA_MAJOR )); then
+                return 0
+            fi
+        fi
+    done <<< "$deps"
+    return 1
+}
+
+ensure_komga_java() {
+    local java_bin="" jre_pkg="" candidate="" major=""
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates python3
+
+    java_bin="$(find_suitable_java_bin || true)"
+    if [[ -z "$java_bin" ]]; then
+        for candidate in openjdk-21-jre-headless openjdk-17-jre-headless default-jre-headless; do
+            if ! apt_package_available "$candidate"; then
+                continue
+            fi
+            if [[ "$candidate" == "default-jre-headless" ]] && ! apt_default_jre_supports_min_java; then
+                log_warn "Skipping default-jre-headless because it does not depend on OpenJDK ${KOMGA_MIN_JAVA_MAJOR}+."
+                continue
+            fi
+            jre_pkg="$candidate"
+            break
+        done
+        if [[ -z "$jre_pkg" ]]; then
+            print_error "No suitable Java ${KOMGA_MIN_JAVA_MAJOR}+ headless JRE package (openjdk-21-jre-headless, openjdk-17-jre-headless, or Java ${KOMGA_MIN_JAVA_MAJOR}+ default-jre-headless) is available in APT repositories. Komga requires Java ${KOMGA_MIN_JAVA_MAJOR} or newer."
+            return 1
+        fi
+        log_info "Installing Java runtime package ${jre_pkg} for ${APP_LABEL}..."
+        DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq "$jre_pkg"
+        java_bin="$(find_suitable_java_bin || true)"
+    fi
+
+    if [[ -z "$java_bin" ]]; then
+        major="$(detect_java_major "$KOMGA_SYSTEM_JAVA_BIN" || detect_java_major "$(command -v java 2>/dev/null || true)" || true)"
+        print_error "${APP_LABEL} requires Java ${KOMGA_MIN_JAVA_MAJOR} or newer, but no compatible Java runtime was found (detected: ${major:-none}). Install openjdk-21-jre-headless or openjdk-17-jre-headless and retry."
+        return 1
+    fi
+
+    major="$(detect_java_major "$java_bin")"
+    log_info "Using Java ${major} runtime at ${java_bin} for ${APP_LABEL}."
+    JAVA_BIN="$java_bin"
+}
+
+curl_escape_config_value() {
+    local val="$1"
+    val="${val//\\/\\\\}"
+    val="${val//\"/\\\"}"
+    printf '%s' "$val"
+}
+
+validate_komga_claim_password() {
+    local pw="$1" reason=""
+    reason="$(printf '%s' "$pw" | python3 -I -c '
+import sys
+data = sys.stdin.buffer.read()
+try:
+    text = data.decode("ascii")
+except UnicodeDecodeError:
+    print("non_ascii")
+    sys.exit(0)
+if any(ord(c) < 0x20 or ord(c) > 0x7E for c in text):
+    print("control")
+    sys.exit(0)
+if text != text.strip():
+    print("whitespace")
+    sys.exit(0)
+print("ok")
+')" || reason="invalid"
+    case "$reason" in
+        ok) return 0 ;;
+        whitespace)
+            print_error "${APP_LABEL} admin password cannot have leading or trailing whitespace (HTTP header claim restriction)."
+            return 1
+            ;;
+        *)
+            print_error "${APP_LABEL} admin password must contain only printable ASCII characters (HTTP header claim restriction)."
+            return 1
+            ;;
+    esac
+}
+
+resolve_komga_probe_addr() {
+    local addr="${1:-127.0.0.1}"
+    addr="${addr#[}"
+    addr="${addr%]}"
+    case "${addr,,}" in
+        ""|"*"|"0.0.0.0"|"localhost") printf '%s\n' "127.0.0.1" ;;
+        "::") printf '%s\n' "::1" ;;
+        *) printf '%s\n' "$addr" ;;
+    esac
+}
+
+require_komga_listener_owned() {
+    local context="$1" connect_addr="${2:-${PROBE_CONNECT_ADDR:-}}"
+    if [[ -z "$connect_addr" ]]; then
+        connect_addr="$(resolve_komga_probe_addr "${EFFECTIVE_BIND_ADDRESS:-127.0.0.1}")"
+    fi
+    if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$APP_PORT" "$connect_addr"; then
+        print_error "Refusing ${context}: listener for ${connect_addr} on port ${APP_PORT} is not exclusively owned by active ${SERVICE_NAME}.service (foreign or wildcard listener, unsupported bind address, or service not bound)."
+        return 1
+    fi
+}
+
+refuse_foreign_komga_listener() {
+    local port="$1" bind_addr="${2:-127.0.0.1}" phase="${3:-to start ${SERVICE_NAME}.service}"
+    local connect_addr="" scan_rc=0
+    connect_addr="$(resolve_komga_probe_addr "$bind_addr")"
+    if af_listener_owned_by_unit "${SERVICE_NAME}.service" "$port" "$connect_addr"; then
+        return 0
+    fi
+    python3 -I - "$port" "$connect_addr" <<'PYEOF' || scan_rc=$?
+import ipaddress, os, pathlib, struct, sys
+
+try:
+    port = int(sys.argv[1])
+except ValueError:
+    raise SystemExit(2)
+if not (1 <= port <= 65535):
+    raise SystemExit(2)
+
+addr = sys.argv[2].strip()
+if addr.startswith("[") and addr.endswith("]"):
+    addr = addr[1:-1]
+
+target_ip = None
+connect_is_v6 = False
+if addr and addr.lower() != "localhost":
+    try:
+        parsed_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        raise SystemExit(2)
+    connect_is_v6 = isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is None
+    if isinstance(parsed_ip, ipaddress.IPv6Address) and parsed_ip.ipv4_mapped is not None:
+        parsed_ip = parsed_ip.ipv4_mapped
+    if not (parsed_ip.is_loopback or parsed_ip.is_unspecified):
+        target_ip = parsed_ip
+
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+port_hex = f"{port:04X}"
+
+def _decode(ip_hex, is_v6):
+    # /proc/net/tcp{,6} prints each 32-bit word in host byte order.
+    try:
+        if is_v6:
+            if len(ip_hex) != 32:
+                return None
+            raw = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+            ip = ipaddress.IPv6Address(raw)
+            return ip.ipv4_mapped or ip
+        if len(ip_hex) != 8:
+            return None
+        return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+    except ValueError:
+        return None
+
+def _relevant(ip_hex, is_v6):
+    ip = _decode(ip_hex, is_v6)
+    if ip is None:
+        return False
+    wildcard_v6 = is_v6 and ip == ipaddress.IPv6Address("::")
+    if target_ip is None:
+        return ip.is_loopback or ip.is_unspecified
+    if ip == target_ip or wildcard_v6:
+        return True
+    # 0.0.0.0 (also as ::ffff:0.0.0.0) accepts any IPv4 destination.
+    return isinstance(target_ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("0.0.0.0")
+
+tables_read = 0
+for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
+    table_path = proc_root / "net" / table_name
+    try:
+        raw_lines = table_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except FileNotFoundError:
+        if not is_v6 or connect_is_v6:
+            raise SystemExit(2)
+        continue
+    except OSError:
+        raise SystemExit(2)
+    if not raw_lines:
+        raise SystemExit(2)
+    tables_read += 1
+    for line in raw_lines[1:]:
+        parts = line.split()
+        if len(parts) < 10 or parts[3].upper() != "0A" or ":" not in parts[1]:
+            continue
+        ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+        if local_port_hex.upper() != port_hex:
+            continue
+        inode = parts[9]
+        if not (inode.isdigit() and inode != "0"):
+            continue
+        if _relevant(ip_hex.upper(), is_v6):
+            raise SystemExit(10)
+
+if tables_read == 0:
+    raise SystemExit(2)
+raise SystemExit(0)
+PYEOF
+    case "$scan_rc" in
+        0) return 0 ;;
+        10)
+            print_error "Refusing ${phase}: a foreign process is already listening on port ${port} (${connect_addr})."
+            return 1
+            ;;
+        *)
+            print_error "Refusing ${phase}: unable to verify TCP listeners for ${connect_addr} on port ${port} (proc scan failed or unsupported bind address)."
+            return 1
+            ;;
+    esac
+}
+
+seed_komga_admin() {
+    local base_url="$1" connect_addr="${2:-${PROBE_CONNECT_ADDR:-127.0.0.1}}"
+    local claim_url="${base_url}/api/v1/claim"
+    local users_me_url="${base_url}/api/v2/users/me"
+    local claim_status_json="" is_claimed="" admin_user="" admin_email="" admin_pass=""
+    local escaped_email="" escaped_pass="" claim_body_file="" verify_body_file=""
+    local http_status="" verify_status="" claim_body=""
+
+    require_komga_listener_owned "claim status check" "$connect_addr" || return 1
+    claim_status_json="$(curl --disable --noproxy '*' -fsS --connect-timeout 2 --max-time 10 "$claim_url" 2>/dev/null || true)"
+    if [[ -z "$claim_status_json" ]]; then
+        print_error "Unable to query ${APP_LABEL} claim status at ${claim_url}."
+        return 1
+    fi
+
+    is_claimed="$(python3 -I - "$claim_status_json" <<'PYEOF'
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+val = data.get("isClaimed")
+if not isinstance(val, bool):
+    sys.exit(1)
+print("true" if val else "false")
+PYEOF
+    )" || {
+        print_error "Invalid JSON returned by ${APP_LABEL} claim status endpoint."
+        return 1
+    }
+
+    if [[ "$is_claimed" == "true" ]]; then
+        print_error "${APP_LABEL} server reported already claimed during a fresh installation without an existing database; refusing to adopt an unknown admin account."
+        return 1
+    fi
+
+    admin_user="${MASTER_USER:-admin}"
+    if [[ "$admin_user" == *@* ]]; then
+        admin_email="$admin_user"
+    else
+        admin_email="${admin_user}@aetherflow.local"
+    fi
+
+    if [[ "$admin_email" == *$'\n'* || "$admin_email" == *$'\r'* || ! "$admin_email" =~ ^[^[:space:]@:]+@[^[:space:]@:]+\.[^[:space:]@:]+$ ]]; then
+        print_error "Invalid ${APP_LABEL} admin email derived from MASTER_USER: ${admin_email}"
+        return 1
+    fi
+
+    admin_pass="${AF_CONFIG_PASS:-${MASTER_PASS:-}}"
+    if [[ -z "$admin_pass" ]]; then
+        log_warn "No initial admin password available (AF_CONFIG_PASS/MASTER_PASS unset); leaving ${APP_LABEL} first-run claim to the web UI."
+        return 0
+    fi
+    validate_komga_claim_password "$admin_pass" || return 1
+
+    escaped_email="$(curl_escape_config_value "$admin_email")"
+    escaped_pass="$(curl_escape_config_value "$admin_pass")"
+
+    require_komga_listener_owned "admin claim request" "$connect_addr" || return 1
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    claim_body_file="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/komga-claim-XXXXXX.json")"
+    http_status="$(
+        printf 'header = "X-Komga-Email: %s"\nheader = "X-Komga-Password: %s"\n' \
+            "$escaped_email" "$escaped_pass" \
+        | curl --disable --noproxy '*' -K - -sS -X POST \
+            --connect-timeout 2 --max-time 15 \
+            -o "$claim_body_file" -w '%{http_code}' \
+            "$claim_url" 2>/dev/null || true
+    )"
+    claim_body="$(cat -- "$claim_body_file" 2>/dev/null || true)"
+    rm -f -- "$claim_body_file"
+
+    case "$http_status" in
+        200|201)
+            require_komga_listener_owned "admin ownership verification request" "$connect_addr" || return 1
+            verify_body_file="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/komga-verify-XXXXXX.json")"
+            verify_status="$(
+                printf 'user = "%s:%s"\n' "$escaped_email" "$escaped_pass" \
+                | curl --disable --noproxy '*' -K - -sS \
+                    --connect-timeout 2 --max-time 15 \
+                    -o "$verify_body_file" -w '%{http_code}' \
+                    "$users_me_url" 2>/dev/null || true
+            )"
+            if [[ "$verify_status" != "200" ]] || ! python3 -I - "$verify_body_file" "$admin_email" <<'PYEOF'
+import json, sys
+
+path, expected_email = sys.argv[1], sys.argv[2].lower()
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+actual_email = str(data.get("email") or "").strip().lower()
+if actual_email != expected_email:
+    sys.exit(1)
+roles = data.get("roles")
+if not isinstance(roles, list) or "ADMIN" not in [str(r).upper() for r in roles]:
+    sys.exit(1)
+PYEOF
+            then
+                rm -f -- "$verify_body_file"
+                print_error "Failed to verify ${APP_LABEL} admin ownership via /api/v2/users/me (HTTP ${verify_status:-000})."
+                return 1
+            fi
+            rm -f -- "$verify_body_file"
+            log_info "Claimed and verified ${APP_LABEL} initial admin account with login email: ${admin_email}"
+            return 0
+            ;;
+        400)
+            if [[ "${claim_body,,}" == *"already been claimed"* || "${claim_body,,}" == *"already claimed"* ]]; then
+                print_error "${APP_LABEL} server was already claimed during a fresh installation without an existing database; aborting."
+                return 1
+            fi
+            print_error "Failed to claim ${APP_LABEL} server (HTTP 400)."
+            return 1
+            ;;
+        *)
+            print_error "Failed to claim ${APP_LABEL} server (HTTP ${http_status:-000})."
+            return 1
+            ;;
+    esac
+}
+
+KOMGA_STATE_PATHS=()
+komga_collect_state_paths() {
+    local -A seen=()
+    local p=""
+    KOMGA_STATE_PATHS=()
+    for p in \
+        "${APP_YML_FILE}" \
+        "${APP_DATA_DIR}/database.sqlite" \
+        "${APP_DATA_DIR}/database.sqlite-wal" \
+        "${APP_DATA_DIR}/database.sqlite-shm" \
+        "${APP_DATA_DIR}/tasks.sqlite" \
+        "${APP_DATA_DIR}/tasks.sqlite-wal" \
+        "${APP_DATA_DIR}/tasks.sqlite-shm" \
+        "${APP_DATA_DIR}/sessions.sqlite" \
+        "${APP_DATA_DIR}/sessions.sqlite-wal" \
+        "${APP_DATA_DIR}/sessions.sqlite-shm"; do
+        seen["$p"]=1
+        KOMGA_STATE_PATHS+=("$p")
+    done
+    if [[ -d "$APP_DATA_DIR" && ! -L "$APP_DATA_DIR" ]]; then
+        local shopt_nullglob=0
+        shopt -q nullglob && shopt_nullglob=1
+        shopt -s nullglob
+        local db=""
+        for db in "${APP_DATA_DIR}"/*.sqlite; do
+            # Record WAL/SHM sidecars even when absent so rollback removes ones the new
+            # version creates instead of replaying them into the restored database.
+            for p in "$db" "${db}-wal" "${db}-shm"; do
+                if [[ -z "${seen[$p]:-}" ]]; then
+                    seen["$p"]=1
+                    KOMGA_STATE_PATHS+=("$p")
+                fi
+            done
+        done
+        (( shopt_nullglob == 1 )) || shopt -u nullglob
+    fi
+}
+
+komga_backup_required_disk_arg() {
+    local total_kb=0 path="" sz="" req_mb=0 req_kb=0
+    local -a measure_paths=("$TMP_JAR")
+    [[ -e "$APP_CONFIG_DIR" && ! -L "$APP_CONFIG_DIR" ]] && measure_paths+=("$APP_CONFIG_DIR")
+    for path in "${KOMGA_STATE_PATHS[@]}"; do
+        [[ -e "$path" && ! -L "$path" ]] && measure_paths+=("$path")
+    done
+    if (( ${#measure_paths[@]} > 0 )); then
+        sz="$(du -skc -- "${measure_paths[@]}" 2>/dev/null | awk 'END {print $1}')"
+        if [[ "$sz" =~ ^[0-9]+$ ]]; then
+            total_kb="$sz"
+        fi
+    fi
+    req_mb=$(( (total_kb + 1023) / 1024 + 64 ))
+    if (( req_mb < 200 )); then
+        req_mb=200
+    fi
+    if (( req_mb > 100000 )); then
+        req_kb=$(( req_mb * 1024 ))
+        printf '%s\n' "$req_kb"
+    else
+        printf '%s\n' "$req_mb"
+    fi
+}
+
+komga_rollback_state() {
+    restore_app_state "${AF_ARCHIVE_BACKUP:-}"
+}
+
+log_info "Starting ${APP_LABEL} (${AF_PACKAGE_ACTION}) on port ${APP_PORT}..."
+refuse_foreign_komga_listener "$APP_PORT" "$EARLY_BIND_ADDRESS" "to ${AF_PACKAGE_ACTION} ${APP_LABEL}"
+report_progress 10 "Checking and installing Java ${KOMGA_MIN_JAVA_MAJOR}+ runtime dependencies..."
+JAVA_BIN=""
+ensure_komga_java
+
+report_progress 25 "Resolving ${APP_LABEL} release version..."
+KOMGA_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "${KOMGA_FALLBACK_VERSION}" "true")"
+if [[ ! "$KOMGA_VERSION" =~ ^[0-9]+(\.[0-9]+)+([+-][0-9A-Za-z._-]+)?$ ]]; then
+    print_error "Invalid ${APP_LABEL} version resolved: ${KOMGA_VERSION}"
+    exit 1
+fi
+
+if [[ -f "${APP_INSTALL_DIR}/.af-version" && ! -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+    write_app_version "${APP_INSTALL_DIR}/.af-version" "$KOMGA_VERSION" --check
+fi
+
+KOMGA_JAR_NAME="komga-${KOMGA_VERSION}.jar"
+KOMGA_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${KOMGA_VERSION}/${KOMGA_JAR_NAME}"
+KOMGA_CHECKSUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${KOMGA_VERSION}/checksums_sha256.txt"
+
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+mkdir -p "$SCRATCH_ROOT"
+check_disk_space "$SCRATCH_ROOT" 256
+WORK_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-work-XXXXXX")"
+STAGE_DIR=""
+cleanup_pre_stage() {
+    rm -rf -- "${WORK_DIR:-}" "${STAGE_DIR:-}"
+}
+trap cleanup_pre_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+report_progress 35 "Fetching ${APP_LABEL} ${KOMGA_VERSION} checksum metadata..."
+KOMGA_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 30 \
+    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${KOMGA_VERSION}" 2>/dev/null || true)"
+
+API_SHA256=""
+if [[ -n "$KOMGA_RELEASE_JSON" ]]; then
+    API_SHA256="$(python3 -I -c '
+import json, re, sys
+url, name = sys.argv[1], sys.argv[2]
+try:
+    release = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if not isinstance(release, dict):
+    sys.exit(0)
+assets = release.get("assets")
+if not isinstance(assets, list):
+    sys.exit(0)
+for asset in assets:
+    if not isinstance(asset, dict):
+        continue
+    if asset.get("browser_download_url") == url or asset.get("name") == name:
+        digest = asset.get("digest") or ""
+        if digest:
+            if not isinstance(digest, str) or not digest.startswith("sha256:"):
+                raise SystemExit("Unsupported GitHub release asset digest algorithm")
+            val = digest.removeprefix("sha256:").lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", val):
+                raise SystemExit("Malformed GitHub release asset digest")
+            print(val)
+        break
+' "$KOMGA_URL" "$KOMGA_JAR_NAME" <<< "$KOMGA_RELEASE_JSON")"
+fi
+
+CHECKSUMS_FILE="${WORK_DIR}/checksums_sha256.txt"
+MANIFEST_SHA256=""
+if af_logged curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
+    "$KOMGA_CHECKSUMS_URL" -o "$CHECKSUMS_FILE"; then
+    MANIFEST_SHA256="$(python3 -I - "$CHECKSUMS_FILE" "$KOMGA_JAR_NAME" <<'PYEOF'
+import re, sys
+path, target = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].lower(), parts[1].strip().lstrip("*").removeprefix("./")
+        if name == target:
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise SystemExit("Malformed SHA-256 entry in checksums_sha256.txt")
+            print(digest)
+            break
+PYEOF
+    )"
+fi
+
+if [[ -n "$MANIFEST_SHA256" && -n "$API_SHA256" && "${MANIFEST_SHA256,,}" != "${API_SHA256,,}" ]]; then
+    print_error "SHA-256 mismatch between checksums_sha256.txt and GitHub release asset digest for ${KOMGA_JAR_NAME}."
+    exit 1
+fi
+
+EXPECTED_SHA256="${MANIFEST_SHA256:-${API_SHA256:-${AF_DOWNLOAD_SHA256:-${AF_KOMGA_SHA256:-${AETHERFLOW_KOMGA_SHA256:-}}}}}"
+if [[ -z "$EXPECTED_SHA256" ]]; then
+    print_error "No authoritative SHA-256 checksum available for ${KOMGA_JAR_NAME}; refusing to download."
+    exit 1
+fi
+
+report_progress 45 "Downloading and verifying ${APP_LABEL} ${KOMGA_VERSION}..."
+TMP_JAR="${WORK_DIR}/${KOMGA_JAR_NAME}"
+af_logged download_file "$KOMGA_URL" "$TMP_JAR" "$PACKAGE_NAME" "$EXPECTED_SHA256"
+
+python3 -I - "$TMP_JAR" <<'PYEOF'
+import sys, zipfile
+if not zipfile.is_zipfile(sys.argv[1]):
+    raise SystemExit("Downloaded Komga artifact is not a valid JAR/ZIP archive")
+PYEOF
+
+report_progress 60 "Staging ${APP_LABEL} ${KOMGA_VERSION}..."
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+fi
+
+af_mkdir_p_0755 "$(dirname "$APP_INSTALL_DIR")"
+komga_collect_state_paths
+BACKUP_REQUIRED_SPACE="$(komga_backup_required_disk_arg)"
+check_disk_space "$(dirname "$APP_INSTALL_DIR")" "$BACKUP_REQUIRED_SPACE"
+
+KOMGA_HAD_EXISTING_DB=false
+if [[ -s "${APP_DATA_DIR}/database.sqlite" ]]; then
+    KOMGA_HAD_EXISTING_DB=true
+fi
+
+STAGE_DIR="$(mktemp -d "$(dirname "$APP_INSTALL_DIR")/.${PACKAGE_NAME}-stage.XXXXXX")"
+chmod 0755 "$STAGE_DIR"
+install -m 0644 -- "$TMP_JAR" "${STAGE_DIR}/komga.jar"
+{
+    printf '#!/bin/bash\nset -euo pipefail\n'
+    printf 'DEFAULT_JAVA_BIN=%q\n' "$JAVA_BIN"
+    printf 'KOMGA_JAR=%q\n' "${APP_INSTALL_DIR}/komga.jar"
+    cat <<'EOF'
+JAVA_BIN="${KOMGA_JAVA_BIN:-${DEFAULT_JAVA_BIN}}"
+declare -a JAVA_OPTS=()
+if [[ -n "${KOMGA_JAVA_OPTS:-}" ]]; then
+    read -r -a JAVA_OPTS <<< "${KOMGA_JAVA_OPTS}"
+fi
+exec "$JAVA_BIN" ${JAVA_OPTS[@]+"${JAVA_OPTS[@]}"} -jar "$KOMGA_JAR" "$@"
+EOF
+} > "${STAGE_DIR}/komga"
+chmod 0755 "${STAGE_DIR}/komga"
+
+rm -rf -- "$WORK_DIR"
+WORK_DIR=""
+
+refuse_foreign_komga_listener "$APP_PORT" "$EARLY_BIND_ADDRESS" "to stage ${APP_LABEL}"
+stage_app_archive "$STAGE_DIR" "$APP_INSTALL_DIR" "komga" "$APP_CONFIG_DIR" "$SERVICE_NAME" "." ""
+STAGE_DIR=""
+
+# Snapshot only Komga's rollback-essential state (application.yml and SQLite DBs + WAL/SHM sidecars),
+# excluding logs/ and lucene/ (which Komga rebuilds automatically).
+komga_collect_state_paths
+snapshot_app_state "$AF_ARCHIVE_BACKUP" "${KOMGA_STATE_PATHS[@]}"
+AF_ARCHIVE_ROLLBACK_HOOK="komga_rollback_state"
+
+mkdir -p -m 0750 "$APP_DATA_DIR"
+mkdir -p -m 0700 "$APP_CONFIG_DIR"
+
+chmod 0755 "${APP_INSTALL_DIR}" "${APP_INSTALL_DIR}/komga"
+chmod 0644 "${APP_INSTALL_DIR}/komga.jar"
+queue_app_version "${APP_INSTALL_DIR}/.af-version" "$KOMGA_VERSION"
+
+report_progress 72 "Configuring ${APP_LABEL} environment and systemd service..."
+EFFECTIVE_BIND_ADDRESS="$(safe_config_python \
+    "$ENV_FILE" \
+    "$APP_DATA_DIR" \
+    "$JAVA_BIN" \
+    "$APP_PORT" \
+    "$BIND_OVERRIDE" \
+    "$JAVA_OPTS_OVERRIDE" \
+    "$KOMGA_DEFAULT_JAVA_OPTS" <<'PYEOF'
+import re, sys
+
+env_file, data_dir, java_bin, app_port, bind_override, java_opts_override, default_java_opts = sys.argv[1:8]
+
+def unquote_env_val(raw_val):
+    v = raw_val.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        v = v[1:-1]
+    return v
+
+existing_text = ""
+try:
+    with ManagedConfig(env_file, create_parents=True) as cfg:
+        if cfg.descriptor is not None:
+            existing_text = cfg.read_text()
+except FileNotFoundError:
+    existing_text = ""
+
+existing_lines = existing_text.splitlines() if existing_text else []
+existing_values = {}
+for line in existing_lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        continue
+    if stripped.startswith("export "):
+        stripped = stripped[7:].strip()
+        if "=" not in stripped:
+            continue
+    k, v = stripped.split("=", 1)
+    existing_values[k.strip()] = unquote_env_val(v)
+
+effective_bind = bind_override or existing_values.get("SERVER_ADDRESS") or "127.0.0.1"
+if not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]+", effective_bind):
+    raise ValueError(f"Unsafe retained SERVER_ADDRESS in {env_file}: {effective_bind!r}")
+
+effective_fwd = existing_values.get("SERVER_FORWARD_HEADERS_STRATEGY") or "framework"
+
+migrated_legacy_java_tool_opts = False
+if "KOMGA_JAVA_OPTS" in existing_values:
+    effective_java_opts = java_opts_override or existing_values.get("KOMGA_JAVA_OPTS") or default_java_opts
+elif "JAVA_TOOL_OPTIONS" in existing_values:
+    effective_java_opts = java_opts_override or existing_values.get("JAVA_TOOL_OPTIONS") or default_java_opts
+    migrated_legacy_java_tool_opts = True
+else:
+    effective_java_opts = java_opts_override or default_java_opts
+
+managed = {
+    "KOMGA_CONFIGDIR": data_dir,
+    "KOMGA_JAVA_BIN": java_bin,
+    "SERVER_PORT": app_port,
+    "SERVER_ADDRESS": effective_bind,
+    "SERVER_FORWARD_HEADERS_STRATEGY": effective_fwd,
+    "KOMGA_JAVA_OPTS": effective_java_opts,
+}
+
+if not existing_lines:
+    out_lines = [
+        "# Managed by AetherFlow for Komga (af-komga.service)",
+        "# Edit KOMGA_JAVA_OPTS (e.g. -Djava.awt.headless=true -Xmx2g) or add Spring Boot env vars;",
+        "# custom settings are preserved across updates (KOMGA_CONFIGDIR is always managed).",
+    ] + [f"{k}={v}" for k, v in managed.items()]
+else:
+    seen = set()
+    out_lines = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            out_lines.append(line)
+            continue
+        key_part = stripped[7:].strip() if stripped.startswith("export ") else stripped
+        if "=" not in key_part:
+            out_lines.append(line)
+            continue
+        k = key_part.split("=", 1)[0].strip()
+        if migrated_legacy_java_tool_opts and k == "JAVA_TOOL_OPTIONS":
+            continue
+        if k in managed:
+            if k not in seen:
+                out_lines.append(f"{k}={managed[k]}")
+                seen.add(k)
+        else:
+            out_lines.append(line)
+    for k, v in managed.items():
+        if k not in seen:
+            out_lines.append(f"{k}={v}")
+
+safe_write_text(env_file, "\n".join(out_lines) + "\n", 0o600)
+print(effective_bind)
+PYEOF
+)"
+
+if [[ ! -e "$APP_YML_FILE" ]]; then
+    write_config_file "$APP_YML_FILE" 0600 <<EOF
+# Managed initial defaults for Komga (AetherFlow).
+# Runtime port, bind address, config directory, and JVM heap live in ${ENV_FILE}
+# (Spring Boot environment variables override this file).
+# Custom Spring/Komga properties added here are preserved across updates.
+server:
+  forward-headers-strategy: framework
+EOF
+fi
+
+chown -hRP root:root "$APP_INSTALL_DIR"
+chown -hRP "${APP_USER}:${APP_GROUP}" "$APP_DATA_DIR"
+chmod 0750 "$APP_DATA_DIR"
+chown root:root "$APP_CONFIG_DIR" "$ENV_FILE"
+chmod 0700 "$APP_CONFIG_DIR"
+chmod 0600 "$ENV_FILE"
+
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=${APP_LABEL} Media Server (AetherFlow Managed)
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_GROUP}
+WorkingDirectory=${APP_DATA_DIR}
+EnvironmentFile=${ENV_FILE}
+ExecStart=${APP_INSTALL_DIR}/komga
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+KillMode=control-group
+SuccessExitStatus=143
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+report_progress 82 "Starting ${SERVICE_NAME}.service on ${EFFECTIVE_BIND_ADDRESS}:${APP_PORT}..."
+af_logged systemctl daemon-reload
+refuse_foreign_komga_listener "$APP_PORT" "$EFFECTIVE_BIND_ADDRESS" "to start ${SERVICE_NAME}.service"
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+PROBE_CONNECT_ADDR="$(resolve_komga_probe_addr "$EFFECTIVE_BIND_ADDRESS")"
+PROBE_HOST="$PROBE_CONNECT_ADDR"
+if [[ "$PROBE_HOST" == *:* ]]; then
+    PROBE_HOST="[${PROBE_HOST}]"
+fi
+PROBE_BASE_URL="http://${PROBE_HOST}:${APP_PORT}"
+READINESS_URL="${PROBE_BASE_URL}/actuator/health"
+KOMGA_READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-$KOMGA_DEFAULT_READINESS_ATTEMPTS}"
+
+report_progress 88 "Waiting for ${APP_LABEL} readiness at ${READINESS_URL}..."
+wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READINESS_URL" "$KOMGA_READINESS_ATTEMPTS"
+require_komga_listener_owned "readiness verification" "$PROBE_CONNECT_ADDR"
+
+# Seed whenever no database exists (any action): an unclaimed Komga lets the first visitor claim it.
+if [[ "$KOMGA_HAD_EXISTING_DB" != true ]]; then
+    report_progress 93 "Seeding initial ${APP_LABEL} admin user..."
+    seed_komga_admin "$PROBE_BASE_URL" "$PROBE_CONNECT_ADDR"
+else
+    log_info "Preserving existing ${APP_LABEL} users; skipping initial admin claim."
+fi
+
+report_progress 96 "Finalizing ${APP_LABEL} activation..."
+require_komga_listener_owned "activation finalization" "$PROBE_CONNECT_ADDR"
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READINESS_URL"
+require_komga_listener_owned "version receipt and lock publication" "$PROBE_CONNECT_ADDR"
+
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+report_progress 100 "${APP_LABEL} ${KOMGA_VERSION} installed and ready on ${EFFECTIVE_BIND_ADDRESS}:${APP_PORT}."
+log_info "${APP_LABEL} (${AF_PACKAGE_ACTION}) completed successfully."

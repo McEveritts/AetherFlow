@@ -1,0 +1,2981 @@
+#!/bin/bash
+# AetherFlow Package Installer: HomeBox
+# Native bare-metal installer for HomeBox (sysadminsmedia/homebox) on Debian/Ubuntu.
+# Default Port: 8459 | Service: af-homebox.service
+
+set -euo pipefail
+umask 077
+
+# Capture caller-supplied credentials and whether a host master-creds store
+# already existed BEFORE sourcing common.sh (load_master_credentials otherwise
+# synthesizes a random password and default 'admin' user when unset).
+CALLER_CONFIG_USER="${AF_CONFIG_USER:-}"
+CALLER_MASTER_USER="${MASTER_USER:-}"
+CALLER_MASTER_PASS="${MASTER_PASS:-}"
+CALLER_CONFIG_PASS="${AF_CONFIG_PASS:-}"
+CALLER_AF_PASS="${AF_PASS:-}"
+# Immediately drop exported password overrides before sourcing common.sh.
+unset AF_CONFIG_PASS AF_PASS
+_AF_MASTER_CREDS_PREEXISTED=0
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
+    _AF_MASTER_CREDS_PREEXISTED=1
+elif [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" ]]; then
+    for _af_cred_candidate in /opt/AetherFlow/backend/data/.master.creds /install/.aetherflow.conf; do
+        if [[ -f "$_af_cred_candidate" && ! -L "$_af_cred_candidate" ]]; then
+            _AF_MASTER_CREDS_PREEXISTED=1
+            break
+        fi
+    done
+    unset _af_cred_candidate
+fi
+unset _AF_PRIMARY_CREDS_FILE
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+# Capture credentials loaded by load_master_credentials into private shell
+# variables and immediately unset exported secrets so no child process inherits them.
+LOADED_MASTER_USER="${MASTER_USER:-}"
+LOADED_MASTER_PASS="${MASTER_PASS:-}"
+unset MASTER_PASS MASTER_HA1 AF_CONFIG_PASS AF_PASS
+
+PACKAGE_NAME="homebox"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="HomeBox"
+APP_USER="homebox"
+APP_GROUP="homebox"
+DEFAULT_PORT="8459"
+AF_PACKAGE_ACTION="${AF_PACKAGE_ACTION:-install}"
+READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-30}"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+APP_BINARY="${APP_INSTALL_DIR}/homebox"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+APP_STORAGE_DIR="${APP_DATA_DIR}/data"
+APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
+ENV_FILE="${APP_CONFIG_DIR}/homebox.env"
+MANAGED_PATHS_FILE="${APP_CONFIG_DIR}/.af-managed-paths"
+DEFAULT_DB_FILE="${APP_DATA_DIR}/homebox.db"
+SEED_SOCKET_BASE="/run/af-homebox-seed"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+GITHUB_REPOSITORY="sysadminsmedia/homebox"
+HOMEBOX_FALLBACK_VERSION="0.27.1"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# --- Safe O_NOFOLLOW filesystem, process & network helpers ---
+
+parse_go_bool() {
+    # Match Go strconv.ParseBool exactly (case-sensitive).
+    case "${1:-}" in
+        1|t|T|TRUE|true|True)    printf 'true\n'; return 0 ;;
+        0|f|F|FALSE|false|False) printf 'false\n'; return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_homebox_existing_dirs_no_symlinks() {
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, posixpath, sys
+
+for raw_path in sys.argv[1:]:
+    if not raw_path:
+        continue
+    if raw_path.startswith("//") or "//" in raw_path:
+        sys.stderr.write(f"Refusing non-canonical duplicate-slash directory path: {raw_path}\n")
+        raise SystemExit(1)
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts or posixpath.normpath(raw_path) != raw_path:
+        sys.stderr.write(f"Invalid managed directory path: {raw_path}\n")
+        raise SystemExit(1)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in p.parts[1:]:
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at managed path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+validate_homebox_data_dir_no_symlink_entries() {
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, posixpath, stat, sys
+
+for raw_path in sys.argv[1:]:
+    if not raw_path:
+        continue
+    if raw_path.startswith("//") or "//" in raw_path:
+        sys.stderr.write(f"Refusing non-canonical duplicate-slash data directory path: {raw_path}\n")
+        raise SystemExit(1)
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts or posixpath.normpath(raw_path) != raw_path:
+        sys.stderr.write(f"Invalid data directory path: {raw_path}\n")
+        raise SystemExit(1)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    missing = False
+    try:
+        for comp in p.parts[1:]:
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                missing = True
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at data path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+        if missing:
+            continue
+        for name in os.listdir(fd):
+            try:
+                st = os.lstat(name, dir_fd=fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                sys.stderr.write(f"Refusing symlinked entry inside HomeBox data directory: {raw_path}/{name}\n")
+                raise SystemExit(1)
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+ensure_homebox_dirs_safe() {
+    # Args: "<path>|<owner>|<group>|<octal_mode>"
+    python3 -I - "$@" <<'PYEOF'
+import errno, grp, os, pathlib, posixpath, pwd, stat, sys
+
+is_root = os.geteuid() == 0
+
+for spec in sys.argv[1:]:
+    raw_path, owner, group, mode_str = spec.split("|", 3)
+    mode = int(mode_str, 8)
+    if raw_path.startswith("//") or "//" in raw_path:
+        sys.stderr.write(f"Refusing non-canonical duplicate-slash directory path: {raw_path}\n")
+        raise SystemExit(1)
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts or posixpath.normpath(raw_path) != raw_path:
+        sys.stderr.write(f"Invalid managed directory path: {raw_path}\n")
+        raise SystemExit(1)
+    uid = -1
+    gid = -1
+    if is_root:
+        uid = pwd.getpwnam(owner).pw_uid
+        gid = grp.getgrnam(group).gr_gid
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parts = p.parts[1:]
+        for idx, comp in enumerate(parts):
+            is_leaf = idx == len(parts) - 1
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                create_mode = mode if is_leaf else 0o755
+                os.mkdir(comp, create_mode, dir_fd=fd)
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                if not is_leaf:
+                    os.fchmod(child, 0o755)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at managed path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.stderr.write(f"Managed path is not a directory: {raw_path}\n")
+            raise SystemExit(1)
+        if is_root:
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+create_homebox_custom_dir_safe() {
+    # Args: "<path>" "<owner>" "<group>" "<octal_mode>"
+    # Creates missing intermediate parents and the leaf directory using O_NOFOLLOW,
+    # emitting "<kind>\t<st_dev>\t<st_ino>\t<abs_path>" for every directory created.
+    python3 -I - "$1" "$2" "$3" "$4" <<'PYEOF'
+import errno, grp, os, pathlib, posixpath, pwd, stat, sys
+
+raw_path, owner, group, mode_str = sys.argv[1:5]
+mode = int(mode_str, 8)
+if raw_path.startswith("//") or "//" in raw_path:
+    sys.stderr.write(f"Refusing non-canonical duplicate-slash custom directory path: {raw_path}\n")
+    raise SystemExit(1)
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts or "." in p.parts or posixpath.normpath(raw_path) != raw_path:
+    sys.stderr.write(f"Invalid custom directory path: {raw_path}\n")
+    raise SystemExit(1)
+
+is_root = os.geteuid() == 0
+uid = -1
+gid = -1
+if is_root:
+    uid = pwd.getpwnam(owner).pw_uid
+    gid = grp.getgrnam(group).gr_gid
+
+created = []
+fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    parts = p.parts[1:]
+    cur_path = ""
+    for idx, comp in enumerate(parts):
+        is_leaf = idx == len(parts) - 1
+        cur_path = f"{cur_path}/{comp}"
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            create_mode = mode if is_leaf else 0o755
+            os.mkdir(comp, create_mode, dir_fd=fd)
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            if is_leaf:
+                if is_root:
+                    os.fchown(child, uid, gid)
+                os.fchmod(child, mode)
+                cst = os.fstat(child)
+                created.append(("dir", cst.st_dev, cst.st_ino, cur_path))
+            else:
+                os.fchmod(child, 0o755)
+                cst = os.fstat(child)
+                created.append(("parent", cst.st_dev, cst.st_ino, cur_path))
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"Refusing symlink or non-directory at custom path: {raw_path}\n")
+                raise SystemExit(1)
+            raise
+        os.close(fd)
+        fd = child
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        sys.stderr.write(f"Custom path is not a directory: {raw_path}\n")
+        raise SystemExit(1)
+finally:
+    os.close(fd)
+
+for kind, dev, ino, path_str in created:
+    print(f"{kind}\t{dev}\t{ino}\t{path_str}")
+PYEOF
+}
+
+homebox_dir_matches_dev_ino() {
+    # Args: "<path>" "<dev>" "<ino>"
+    python3 -I - "$1" "$2" "$3" <<'PYEOF'
+import os, stat, sys
+
+path_str, dev_raw, ino_raw = sys.argv[1:4]
+try:
+    expected_dev = int(dev_raw, 10)
+    expected_ino = int(ino_raw, 10)
+    st = os.lstat(path_str)
+except (ValueError, OSError):
+    raise SystemExit(1)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit(1)
+if st.st_dev != expected_dev or st.st_ino != expected_ino:
+    raise SystemExit(1)
+PYEOF
+}
+
+ensure_homebox_file_perms_safe() {
+    # Args: "<path>" "<owner>" "<group>" "<octal_mode>"
+    python3 -I - "$1" "$2" "$3" "$4" <<'PYEOF'
+import errno, grp, os, pathlib, posixpath, pwd, stat, sys
+
+raw_path, owner, group, mode_str = sys.argv[1:5]
+mode = int(mode_str, 8)
+if raw_path.startswith("//") or "//" in raw_path:
+    sys.stderr.write(f"Refusing non-canonical duplicate-slash file path: {raw_path}\n")
+    raise SystemExit(1)
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts or "." in p.parts or not p.name or posixpath.normpath(raw_path) != raw_path:
+    sys.stderr.write(f"Invalid managed file path: {raw_path}\n")
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"Refusing symlink ancestor for managed file: {raw_path}\n")
+                raise SystemExit(1)
+            raise
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        fd = os.open(p.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            sys.stderr.write(f"Refusing symlinked managed file: {raw_path}\n")
+            raise SystemExit(1)
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            sys.stderr.write(f"Refusing non-regular or hardlinked file: {raw_path}\n")
+            raise SystemExit(1)
+        if os.geteuid() == 0:
+            uid = pwd.getpwnam(owner).pw_uid
+            gid = grp.getgrnam(group).gr_gid
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+is_loopback_bind_host() {
+    local raw="${1:-}"
+    raw="${raw#[}"
+    raw="${raw%]}"
+    case "${raw,,}" in
+        localhost|::1) return 0 ;;
+    esac
+    if [[ "$raw" =~ ^127\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        local o2="${BASH_REMATCH[1]}" o3="${BASH_REMATCH[2]}" o4="${BASH_REMATCH[3]}"
+        if (( 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 )); then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+is_loopback_or_wildcard_bind_host() {
+    local raw="${1:-}"
+    raw="${raw#[}"
+    raw="${raw%]}"
+    case "${raw,,}" in
+        ""|"*"|0.0.0.0|::|localhost|::1) return 0 ;;
+    esac
+    is_loopback_bind_host "$raw"
+}
+
+homebox_probe_host_parts() {
+    # Emits two lines:
+    #   line 1: HTTP URL host (bracketed IPv6 if needed; localhost -> 127.0.0.1 for curl)
+    #   line 2: connect_addr for af_listener_owned_by_unit / homebox_port_has_listener
+    local raw="${1:-}" lower="" unbracketed=""
+    lower="${raw,,}"
+    case "$lower" in
+        ""|"*"|"0.0.0.0"|"localhost")
+            printf '127.0.0.1\n127.0.0.1\n'
+            ;;
+        "::"|"[::]"|"::1"|"[::1]")
+            printf '[::1]\n::1\n'
+            ;;
+        *)
+            unbracketed="${raw#[}"
+            unbracketed="${unbracketed%]}"
+            if [[ "$unbracketed" == *:* ]]; then
+                printf '[%s]\n%s\n' "$unbracketed" "$unbracketed"
+            else
+                printf '%s\n%s\n' "$unbracketed" "$unbracketed"
+            fi
+            ;;
+    esac
+}
+
+homebox_port_has_listener() {
+    # Exit 0: a relevant TCP listener exists for <port> [connect_addr].
+    # Exit 1: no relevant TCP listener exists.
+    # Exit 2: connect_addr is an unsupported non-localhost hostname (fail closed).
+    local port="$1" connect_addr="${2:-}"
+    python3 -I - "$port" "$connect_addr" <<'PYEOF'
+import ipaddress, os, pathlib, struct, sys
+
+try:
+    port = int(sys.argv[1], 10)
+except ValueError:
+    raise SystemExit(1)
+if not (1 <= port <= 65535):
+    raise SystemExit(1)
+
+connect_addr = sys.argv[2] if len(sys.argv) > 2 else ""
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+port_hex = f"{port:04X}"
+
+target_ip = None
+addr = connect_addr.strip()
+if addr.startswith("[") and addr.endswith("]"):
+    addr = addr[1:-1]
+if addr and addr.lower() != "localhost":
+    try:
+        target_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        raise SystemExit(2)
+    if isinstance(target_ip, ipaddress.IPv6Address) and target_ip.ipv4_mapped is not None:
+        target_ip = target_ip.ipv4_mapped
+    if target_ip.is_loopback or target_ip.is_unspecified:
+        target_ip = None
+
+def _decode(ip_hex, is_v6):
+    try:
+        if is_v6:
+            if len(ip_hex) != 32:
+                return None
+            raw = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+            ip = ipaddress.IPv6Address(raw)
+            return ip.ipv4_mapped or ip
+        if len(ip_hex) != 8:
+            return None
+        return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+    except ValueError:
+        return None
+
+def _relevant(ip_hex, is_v6):
+    ip = _decode(ip_hex, is_v6)
+    if ip is None:
+        return False
+    wildcard_v6 = is_v6 and ip == ipaddress.IPv6Address("::")
+    if target_ip is None:
+        return ip.is_loopback or ip.is_unspecified
+    if ip == target_ip or wildcard_v6:
+        return True
+    return isinstance(target_ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("0.0.0.0")
+
+for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
+    table_path = proc_root / "net" / table_name
+    try:
+        lines = table_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+    except OSError:
+        continue
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 10 or parts[3].upper() != "0A" or ":" not in parts[1]:
+            continue
+        ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+        if local_port_hex.upper() != port_hex:
+            continue
+        if _relevant(ip_hex.upper(), is_v6):
+            raise SystemExit(0)
+raise SystemExit(1)
+PYEOF
+}
+
+run_as_homebox() {
+    local _priv_bin=""
+    if ! _priv_bin="$(command -v setpriv 2>/dev/null)" || [[ -z "$_priv_bin" ]]; then
+        print_error "Required utility 'setpriv' (util-linux) is missing; cannot run commands as '${APP_USER}'."
+        return 1
+    fi
+    local _hb_uid="" _hb_gid=""
+    _hb_uid="$(id -u "$APP_USER")"
+    _hb_gid="$(id -g "$APP_USER")"
+    if [[ ! "$_hb_uid" =~ ^[0-9]+$ || ! "$_hb_gid" =~ ^[0-9]+$ ]] || (( 10#$_hb_uid == 0 || 10#$_hb_gid == 0 )); then
+        print_error "Refusing to run commands as '${APP_USER}' with invalid or root UID/GID (${_hb_uid:-empty}:${_hb_gid:-empty})."
+        return 1
+    fi
+    env -i PATH="/usr/sbin:/usr/bin:/sbin:/bin" LC_ALL="C" \
+        "$_priv_bin" --reuid="$_hb_uid" --regid="$_hb_gid" --clear-groups --no-new-privs -- "$@"
+}
+
+validate_existing_homebox_account() {
+    local _id_uid="" _id_rc=0 _pw_line="" _pw_rc=0 _gr_line="" _pg_line="" _id_gids="" _id_gids_rc=0
+    _id_uid="$(id -u "$APP_USER" 2>/dev/null)" || _id_rc=$?
+    _pw_line="$(getent passwd "$APP_USER" 2>/dev/null)" || _pw_rc=$?
+
+    if (( _id_rc != 0 )) && (( _pw_rc == 2 )); then
+        return 0
+    fi
+    if (( _id_rc != 0 )); then
+        print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: existing '${APP_USER}' account lookup failed inconsistently (id -u failed while getent passwd returned rc ${_pw_rc})."
+        return 1
+    fi
+    if [[ ! "$_id_uid" =~ ^[0-9]+$ ]] || (( 10#$_id_uid == 0 )); then
+        print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: existing '${APP_USER}' account has invalid or root UID (${_id_uid:-empty})."
+        return 1
+    fi
+    if (( _pw_rc != 0 )) || [[ -z "$_pw_line" ]]; then
+        print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: could not inspect passwd entry for existing '${APP_USER}' account (uid ${_id_uid})."
+        return 1
+    fi
+    _id_gids="$(id -G "$APP_USER" 2>/dev/null)" || _id_gids_rc=$?
+    if (( _id_gids_rc != 0 )) || [[ -z "$_id_gids" ]]; then
+        print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: could not inspect group memberships (id -G) for existing '${APP_USER}' account."
+        return 1
+    fi
+
+    _gr_line="$(getent group "$APP_GROUP" 2>/dev/null || true)"
+    local _pw_gid=""
+    _pw_gid="$(printf '%s\n' "$_pw_line" | awk -F: 'NR==1 {print $4}')"
+    if [[ "$_pw_gid" =~ ^[0-9]+$ ]]; then
+        _pg_line="$(getent group "$_pw_gid" 2>/dev/null || true)"
+    fi
+
+    local _val_err=""
+    if ! _val_err="$(python3 -I - "$APP_USER" "$APP_GROUP" "$_id_uid" "$_pw_line" "$_gr_line" "$_pg_line" "$_id_gids" "/etc/login.defs" 2>&1 <<'PYEOF'
+import sys
+
+app_user, app_group, id_uid_s, pw_line, gr_line, pg_line, id_gids_s, login_defs_path = sys.argv[1:9]
+
+sys_uid_min = None
+sys_uid_max = None
+uid_min = None
+sys_gid_min = None
+sys_gid_max = None
+gid_min = None
+try:
+    with open(login_defs_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                continue
+            key, val = parts[0], int(parts[1], 10)
+            if key == "SYS_UID_MIN":
+                sys_uid_min = val
+            elif key == "SYS_UID_MAX":
+                sys_uid_max = val
+            elif key == "UID_MIN":
+                uid_min = val
+            elif key == "SYS_GID_MIN":
+                sys_gid_min = val
+            elif key == "SYS_GID_MAX":
+                sys_gid_max = val
+            elif key == "GID_MIN":
+                gid_min = val
+except OSError:
+    pass
+
+if sys_uid_min is None:
+    sys_uid_min = 100
+if sys_uid_max is None:
+    sys_uid_max = (uid_min - 1) if (uid_min is not None and uid_min > 1) else 999
+if sys_gid_min is None:
+    sys_gid_min = 100
+if sys_gid_max is None:
+    sys_gid_max = (gid_min - 1) if (gid_min is not None and gid_min > 1) else 999
+
+if sys_uid_min < 1 or sys_uid_max < sys_uid_min:
+    sys_uid_min, sys_uid_max = 100, 999
+if sys_gid_min < 1 or sys_gid_max < sys_gid_min:
+    sys_gid_min, sys_gid_max = 100, 999
+
+pw_fields = pw_line.split(":")
+if len(pw_fields) < 7:
+    sys.stderr.write(f"Malformed passwd entry for '{app_user}'\n")
+    raise SystemExit(1)
+
+pw_name, _, pw_uid_s, pw_gid_s, _, _pw_home, pw_shell = pw_fields[:7]
+if pw_name != app_user or not pw_uid_s.isdigit() or not pw_gid_s.isdigit():
+    sys.stderr.write(f"Malformed passwd identity fields for '{app_user}'\n")
+    raise SystemExit(1)
+
+id_uid = int(id_uid_s, 10)
+pw_uid = int(pw_uid_s, 10)
+pw_gid = int(pw_gid_s, 10)
+
+if id_uid == 0 or pw_uid == 0:
+    sys.stderr.write(f"Existing '{app_user}' account has root UID 0\n")
+    raise SystemExit(1)
+if id_uid != pw_uid:
+    sys.stderr.write(f"Existing '{app_user}' account UID mismatch (id={id_uid}, passwd={pw_uid})\n")
+    raise SystemExit(1)
+if not (sys_uid_min <= pw_uid <= sys_uid_max):
+    sys.stderr.write(
+        f"Existing '{app_user}' account UID {pw_uid} is outside the system UID range {sys_uid_min}..{sys_uid_max}\n"
+    )
+    raise SystemExit(1)
+
+if pw_gid == 0:
+    sys.stderr.write(f"Existing '{app_user}' account has root primary GID 0\n")
+    raise SystemExit(1)
+if not (sys_gid_min <= pw_gid <= sys_gid_max):
+    sys.stderr.write(
+        f"Existing '{app_user}' account primary GID {pw_gid} is outside the system GID range {sys_gid_min}..{sys_gid_max}\n"
+    )
+    raise SystemExit(1)
+
+gr_fields = gr_line.split(":") if gr_line else []
+if len(gr_fields) < 3 or gr_fields[0] != app_group or not gr_fields[2].isdigit():
+    sys.stderr.write(f"Existing '{app_user}' account is missing dedicated system group '{app_group}'\n")
+    raise SystemExit(1)
+app_gr_gid = int(gr_fields[2], 10)
+if pw_gid != app_gr_gid:
+    pg_name = pg_line.split(":", 1)[0] if pg_line else str(pw_gid)
+    sys.stderr.write(
+        f"Existing '{app_user}' account primary group '{pg_name}' (gid {pw_gid}) does not match system group '{app_group}' (gid {app_gr_gid})\n"
+    )
+    raise SystemExit(1)
+
+gid_tokens = id_gids_s.split()
+if not gid_tokens or any(not tok.isdigit() for tok in gid_tokens):
+    sys.stderr.write(f"Malformed group membership list (id -G) for '{app_user}': {id_gids_s!r}\n")
+    raise SystemExit(1)
+id_gids = {int(tok, 10) for tok in gid_tokens}
+if id_gids != {pw_gid}:
+    extra_gids = sorted(g for g in id_gids if g != pw_gid)
+    sys.stderr.write(
+        f"Existing '{app_user}' account has supplementary or mismatched group memberships "
+        f"(id -G: {' '.join(str(g) for g in sorted(id_gids))}; expected primary GID {pw_gid} only"
+        + (f", unexpected GIDs: {', '.join(str(g) for g in extra_gids)}" if extra_gids else "")
+        + ")\n"
+    )
+    raise SystemExit(1)
+
+allowed_shells = {
+    "/usr/sbin/nologin",
+    "/sbin/nologin",
+    "/bin/false",
+    "/usr/bin/false",
+}
+if pw_shell not in allowed_shells:
+    sys.stderr.write(
+        f"Existing '{app_user}' account has non-system or interactive login shell '{pw_shell}' (expected one of: {', '.join(sorted(allowed_shells))})\n"
+    )
+    raise SystemExit(1)
+PYEOF
+    )"; then
+        print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: ${_val_err:-existing account '${APP_USER}' is not a valid system account}."
+        return 1
+    fi
+    return 0
+}
+
+homebox_user_pids_action() {
+    local _hb_uid="$1" _action="${2:-list}" _mode="proc" _candidates="" _pgrep_rc=0
+    local -a _cand_args=()
+    if command -v pgrep >/dev/null 2>&1; then
+        _candidates="$(pgrep -u "$_hb_uid" 2>/dev/null)" || _pgrep_rc=$?
+        if (( _pgrep_rc == 0 )); then
+            _mode="pgrep"
+            local _p=""
+            while IFS= read -r _p; do
+                [[ "$_p" =~ ^[0-9]+$ ]] && _cand_args+=("$_p")
+            done <<< "$_candidates"
+            if (( ${#_cand_args[@]} == 0 )); then
+                return 0
+            fi
+        elif (( _pgrep_rc == 1 )); then
+            return 0
+        else
+            # pgrep exit 2/3 (or other error): fall back to scanning /proc directly.
+            _mode="proc"
+            _cand_args=()
+        fi
+    fi
+    python3 -I - "$_hb_uid" "$APP_BINARY" "$APP_INSTALL_DIR" "$_mode" "$_action" ${_cand_args[@]+"${_cand_args[@]}"} <<'PYEOF'
+import errno, os, posixpath, re, signal, sys
+
+target_uid = int(sys.argv[1], 10)
+if target_uid <= 0:
+    raise SystemExit(1)
+
+app_binary = posixpath.normpath(sys.argv[2])
+app_install_dir = posixpath.normpath(sys.argv[3])
+mode = sys.argv[4]
+action = sys.argv[5]
+candidate_strs = sys.argv[6:]
+
+sig_map = {
+    "list": None,
+    "TERM": signal.SIGTERM,
+    "KILL": signal.SIGKILL,
+}
+if action not in sig_map:
+    raise SystemExit(1)
+sig_num = sig_map[action]
+
+proc_root = os.environ.get("AF_PROC_ROOT") or "/proc"
+self_pid = os.getpid()
+has_pidfd = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+
+# Only match processes in the host PID namespace; fail closed on read error.
+try:
+    host_pid_ns = os.readlink(os.path.join(proc_root, "self", "ns", "pid"))
+except OSError:
+    raise SystemExit(0)
+
+backup_exe_re = re.compile(
+    r"^" + re.escape(app_install_dir) + r"\.af-backup\.[^/]+/(?:app|release)/homebox$"
+)
+
+def is_homebox_exe(exe_target: str) -> bool:
+    cleaned = exe_target
+    if cleaned.endswith(" (deleted)"):
+        cleaned = cleaned[: -len(" (deleted)")]
+    if cleaned == app_binary:
+        return True
+    return bool(backup_exe_re.match(cleaned))
+
+def pid_matches_uid(proc_dir: str) -> bool:
+    status_path = os.path.join(proc_dir, "status")
+    try:
+        with open(status_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Uid:"):
+                    parts = line.split()[1:]
+                    uids = {int(x, 10) for x in parts if x.isdigit()}
+                    return target_uid in uids
+    except OSError:
+        pass
+    try:
+        st = os.stat(proc_dir)
+    except OSError:
+        return False
+    return st.st_uid == target_uid
+
+def is_live_non_zombie(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            st_text = fh.read()
+        rparen = st_text.rfind(")")
+        if rparen != -1:
+            fields = st_text[rparen + 2:].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except OSError:
+        return False
+    return True
+
+def is_matching_homebox_pid(pid: int) -> bool:
+    if pid <= 1 or pid == self_pid:
+        return False
+    proc_dir = os.path.join(proc_root, str(pid))
+    try:
+        pid_ns = os.readlink(os.path.join(proc_dir, "ns", "pid"))
+    except OSError:
+        return False
+    if pid_ns != host_pid_ns:
+        return False
+    try:
+        exe_target = os.readlink(os.path.join(proc_dir, "exe"))
+    except OSError:
+        return False
+    if not is_homebox_exe(exe_target):
+        return False
+    if not pid_matches_uid(proc_dir):
+        return False
+    return is_live_non_zombie(pid)
+
+def check_and_maybe_signal(pid: int) -> bool:
+    if pid <= 1 or pid == self_pid:
+        return False
+    if sig_num is None:
+        return is_matching_homebox_pid(pid)
+    pidfd = None
+    if has_pidfd:
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES, errno.EINVAL, errno.ENOTSUP):
+                pidfd = None
+            else:
+                return False
+    try:
+        if not is_matching_homebox_pid(pid):
+            return False
+        try:
+            if pidfd is not None:
+                signal.pidfd_send_signal(pidfd, sig_num)
+            else:
+                if not is_matching_homebox_pid(pid):
+                    return False
+                os.kill(pid, sig_num)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+matched = []
+if mode == "pgrep":
+    seen = set()
+    for raw in candidate_strs:
+        if not raw.isdigit():
+            continue
+        pid = int(raw, 10)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if check_and_maybe_signal(pid):
+            matched.append(pid)
+else:
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        entries = []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name, 10)
+        if check_and_maybe_signal(pid):
+            matched.append(pid)
+
+for pid in sorted(matched):
+    print(pid)
+PYEOF
+}
+
+find_homebox_user_pids() {
+    homebox_user_pids_action "$1" list
+}
+
+stop_homebox_user_processes() {
+    local _hb_uid=""
+    if ! _hb_uid="$(id -u "$APP_USER" 2>/dev/null)"; then
+        return 0
+    fi
+    if [[ ! "$_hb_uid" =~ ^[0-9]+$ ]] || (( 10#$_hb_uid == 0 )); then
+        print_error "Refusing to signal processes for invalid or root UID (${_hb_uid:-empty}) for '${APP_USER}'."
+        return 1
+    fi
+    local _pids="" _w=0
+    _pids="$(homebox_user_pids_action "$_hb_uid" TERM)"
+    if [[ -z "$_pids" ]]; then
+        return 0
+    fi
+    for (( _w = 0; _w < 50; _w++ )); do
+        _pids="$(find_homebox_user_pids "$_hb_uid")"
+        [[ -n "$_pids" ]] || return 0
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    # Re-discover and atomically verify (pidfd_open -> /proc check -> pidfd_send_signal) immediately before SIGKILL.
+    _pids="$(homebox_user_pids_action "$_hb_uid" KILL)"
+    if [[ -z "$_pids" ]]; then
+        return 0
+    fi
+    for (( _w = 0; _w < 25; _w++ )); do
+        _pids="$(find_homebox_user_pids "$_hb_uid")"
+        [[ -n "$_pids" ]] || return 0
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    _pids="$(find_homebox_user_pids "$_hb_uid")"
+    if [[ -n "$_pids" ]]; then
+        print_error "HomeBox processes owned by '${APP_USER}' (uid ${_hb_uid}) remained running after SIGKILL."
+        return 1
+    fi
+    return 0
+}
+
+cleanup_stale_homebox_seed_dirs() {
+    if [[ -L "$SEED_SOCKET_BASE" ]]; then
+        print_error "Refusing symlinked Unix-socket seeding parent directory: ${SEED_SOCKET_BASE}"
+        return 1
+    fi
+    if [[ -d "$SEED_SOCKET_BASE" ]]; then
+        local _stale=""
+        for _stale in "${SEED_SOCKET_BASE}"/s.*; do
+            [[ -e "$_stale" || -L "$_stale" ]] || continue
+            if [[ -L "$_stale" ]]; then
+                if ! rm -f -- "$_stale"; then
+                    print_error "Failed to remove stale ${APP_LABEL} seeding symlink: ${_stale}"
+                    return 1
+                fi
+            else
+                if ! safe_rm_rf "$_stale"; then
+                    print_error "Failed to safely remove stale ${APP_LABEL} seeding directory: ${_stale}"
+                    return 1
+                fi
+            fi
+        done
+        rmdir -- "$SEED_SOCKET_BASE" 2>/dev/null || true
+    fi
+}
+
+verify_homebox_seed_socket_owner() {
+    local sock_path="$1"
+    python3 -I - "$sock_path" "$APP_USER" <<'PYEOF'
+import os, pwd, stat, sys
+
+sock_path, app_user = sys.argv[1:3]
+try:
+    st = os.lstat(sock_path)
+except OSError:
+    raise SystemExit(1)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+    raise SystemExit(1)
+if os.geteuid() == 0:
+    try:
+        expected_uid = pwd.getpwnam(app_user).pw_uid
+    except KeyError:
+        raise SystemExit(1)
+    if st.st_uid != expected_uid:
+        raise SystemExit(1)
+PYEOF
+}
+
+validate_homebox_custom_dir_path() {
+    # Args: <app_data_dir> <app_install_dir> <app_user> <check_ownership:0|1> <path>...
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, posixpath, pwd, stat, sys
+
+app_data_raw, app_install_raw, app_user, check_owner_raw = sys.argv[1:5]
+check_owner = check_owner_raw == "1"
+if app_data_raw.startswith("//") or "//" in app_data_raw:
+    sys.stderr.write(f"Refusing non-canonical HomeBox data directory: {app_data_raw}\n")
+    raise SystemExit(1)
+app_data_norm = posixpath.normpath(app_data_raw)
+if app_data_norm.startswith("//") or app_data_norm != app_data_raw:
+    sys.stderr.write(f"Refusing non-canonical HomeBox data directory: {app_data_raw}\n")
+    raise SystemExit(1)
+app_install_norm = posixpath.normpath(app_install_raw)
+if app_install_norm.startswith("//") or app_install_norm != app_install_raw:
+    sys.stderr.write(f"Refusing non-canonical HomeBox install directory: {app_install_raw}\n")
+    raise SystemExit(1)
+
+# Derive optional test-harness root prefix when APP_DATA_DIR is rebased under a temp dir.
+# In production APP_DATA_DIR is literally /var/lib/homebox so root_prefix is always "".
+_CANON_DATA_SUFFIX = "/" + "var/" + "lib/homebox"
+if app_data_norm.endswith(_CANON_DATA_SUFFIX) and app_data_norm != _CANON_DATA_SUFFIX:
+    root_prefix = app_data_norm[: -len(_CANON_DATA_SUFFIX)]
+else:
+    root_prefix = ""
+
+def to_logical(path_str: str) -> str:
+    if path_str.startswith("//") or "//" in path_str:
+        raise ValueError(f"Non-canonical duplicate-slash path: {path_str}")
+    norm = posixpath.normpath(path_str)
+    if norm.startswith("//"):
+        raise ValueError(f"Non-canonical leading double-slash path: {path_str}")
+    if root_prefix and (norm == root_prefix or norm.startswith(root_prefix + "/")):
+        norm = norm[len(root_prefix):] or "/"
+    return norm.rstrip("/") or "/"
+
+PROTECTED_EXACT = {
+    to_logical(p)
+    for p in (
+        "/", "/bin", "/boot", "/data", "/dev", "/etc", "/home", "/install",
+        "/lib", "/lib32", "/lib64", "/libx32", "/media", "/mnt", "/opt",
+        "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr",
+        "/var", "/var/backups", "/var/cache", "/var/lib", "/var/lib/aetherflow",
+        "/var/local", "/var/log", "/var/log/aetherflow", "/var/mail",
+        "/var/opt", "/var/run", "/var/spool", "/var/tmp", "/var/www",
+    )
+}
+
+PROTECTED_PREFIXES = tuple(
+    to_logical(p)
+    for p in (
+        "/bin", "/boot", "/dev", "/etc", "/home", "/install", "/lib", "/lib32",
+        "/lib64", "/libx32", "/opt/AetherFlow", "/opt/homebox", "/proc", "/root",
+        "/run", "/sbin", "/sys", "/tmp", "/usr", "/var/backups", "/var/cache",
+        "/var/lib/aetherflow", "/var/log", "/var/run", "/var/tmp",
+    )
+)
+INSTALL_BACKUP_PREFIX = to_logical(app_install_norm) + ".af-backup."
+
+expected_uid = None
+if check_owner and os.geteuid() == 0:
+    try:
+        expected_uid = pwd.getpwnam(app_user).pw_uid
+    except KeyError:
+        expected_uid = -1
+
+for raw_path in sys.argv[5:]:
+    if not raw_path:
+        continue
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        sys.stderr.write(f"Refusing HomeBox path containing whitespace or control characters: {raw_path!r}\n")
+        raise SystemExit(1)
+    if raw_path.startswith("//") or "//" in raw_path:
+        sys.stderr.write(f"Refusing non-canonical HomeBox path with duplicate slashes: {raw_path}\n")
+        raise SystemExit(1)
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts:
+        sys.stderr.write(f"Refusing non-absolute or traversal HomeBox path: {raw_path}\n")
+        raise SystemExit(1)
+    norm = posixpath.normpath(raw_path)
+    if norm.startswith("//") or norm != raw_path:
+        sys.stderr.write(f"Refusing non-canonical HomeBox path: {raw_path}\n")
+        raise SystemExit(1)
+
+    is_custom = not (norm == app_data_norm or norm.startswith(app_data_norm + "/"))
+    if is_custom:
+        logical = to_logical(norm)
+        if logical.startswith(INSTALL_BACKUP_PREFIX):
+            sys.stderr.write(
+                f"Refusing HomeBox custom path under archive backup prefix '{INSTALL_BACKUP_PREFIX}*': {raw_path}\n"
+            )
+            raise SystemExit(1)
+        if logical in PROTECTED_EXACT:
+            sys.stderr.write(f"Refusing protected system/shared path for HomeBox: {raw_path}\n")
+            raise SystemExit(1)
+        for pref in PROTECTED_PREFIXES:
+            if logical == pref or logical.startswith(pref + "/"):
+                sys.stderr.write(f"Refusing HomeBox custom path under protected tree '{pref}': {raw_path}\n")
+                raise SystemExit(1)
+        depth_parts = [c for c in logical.split("/") if c]
+        if len(depth_parts) < 3:
+            sys.stderr.write(
+                f"Refusing shallow custom HomeBox path '{raw_path}' (depth {len(depth_parts)} < 3); "
+                "use a dedicated subdirectory at least 3 levels deep (e.g. /srv/homebox/data).\n"
+            )
+            raise SystemExit(1)
+
+    # Walk existing ancestors with O_NOFOLLOW to reject symlinks/non-directories and check ownership if existing.
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    exists = True
+    try:
+        for comp in pathlib.PurePosixPath(norm).parts[1:]:
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                exists = False
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at HomeBox path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+        if is_custom and exists and expected_uid is not None:
+            st = os.fstat(fd)
+            if expected_uid < 0 or st.st_uid != expected_uid:
+                sys.stderr.write(
+                    f"Refusing pre-existing custom HomeBox directory not owned by '{app_user}': {raw_path}\n"
+                )
+                raise SystemExit(1)
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+# --- Early input & state validation (before any download or state mutation) ---
+
+case "$AF_PACKAGE_ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION for ${APP_LABEL}: ${AF_PACKAGE_ACTION}"
+        exit 1
+        ;;
+esac
+
+if [[ ! "$READINESS_ATTEMPTS" =~ ^[0-9]+$ ]] || (( 10#$READINESS_ATTEMPTS < 1 || 10#$READINESS_ATTEMPTS > 300 )); then
+    print_error "AF_READINESS_ATTEMPTS must be an integer between 1 and 300 (got: ${READINESS_ATTEMPTS})."
+    exit 1
+fi
+READINESS_ATTEMPTS="$((10#$READINESS_ATTEMPTS))"
+
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    TARGET_CLEAN="${AF_TARGET_VERSION#[vV]}"
+    if [[ -z "$TARGET_CLEAN" || ! "$TARGET_CLEAN" =~ ^[0-9]+(\.[0-9]+)+([-.][0-9A-Za-z.]+)?$ ]]; then
+        print_error "Invalid AF_TARGET_VERSION for ${APP_LABEL}: ${AF_TARGET_VERSION}"
+        exit 1
+    fi
+fi
+
+ALLOW_REG_OVERRIDE=""
+if [[ -n "${AF_HOMEBOX_ALLOW_REGISTRATION:-}" ]]; then
+    if ! ALLOW_REG_OVERRIDE="$(parse_go_bool "$AF_HOMEBOX_ALLOW_REGISTRATION")"; then
+        print_error "Invalid AF_HOMEBOX_ALLOW_REGISTRATION value: ${AF_HOMEBOX_ALLOW_REGISTRATION} (must be a Go strconv.ParseBool value: 1, t, T, TRUE, true, True, 0, f, F, FALSE, false, False)."
+        exit 1
+    fi
+fi
+
+RECREATE_MISSING=0
+if [[ -n "${AF_HOMEBOX_RECREATE_MISSING:-}" ]]; then
+    _recreate_bool=""
+    if ! _recreate_bool="$(parse_go_bool "$AF_HOMEBOX_RECREATE_MISSING")"; then
+        print_error "Invalid AF_HOMEBOX_RECREATE_MISSING value: ${AF_HOMEBOX_RECREATE_MISSING} (must be a Go strconv.ParseBool value, e.g. 1 or 0)."
+        exit 1
+    fi
+    if [[ "$_recreate_bool" == "true" ]]; then
+        RECREATE_MISSING=1
+    fi
+    unset _recreate_bool
+fi
+
+ARCH="$(LC_ALL=C dpkg --print-architecture)"
+case "$ARCH" in
+    amd64)   HOMEBOX_ARCH="x86_64" ;;
+    arm64)   HOMEBOX_ARCH="arm64" ;;
+    riscv64) HOMEBOX_ARCH="riscv64" ;;
+    *)
+        print_error "Unsupported architecture for ${APP_LABEL}: ${ARCH} (supported: amd64, arm64, riscv64)"
+        exit 1
+        ;;
+esac
+
+if ! command -v setpriv >/dev/null 2>&1; then
+    print_error "Required utility 'setpriv' (util-linux) is missing; refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}."
+    exit 1
+fi
+if ! command -v setsid >/dev/null 2>&1; then
+    print_error "Required utility 'setsid' (util-linux) is missing; refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}."
+    exit 1
+fi
+
+if ! validate_existing_homebox_account; then
+    exit 1
+fi
+
+if ! validate_homebox_existing_dirs_no_symlinks "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$APP_STORAGE_DIR" "$APP_CONFIG_DIR" "$SEED_SOCKET_BASE"; then
+    print_error "Refusing symlinked or unsafe ${APP_LABEL} runtime directory."
+    exit 1
+fi
+if ! systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    if ! stop_homebox_user_processes; then
+        print_error "Failed to stop leftover ${APP_LABEL} processes during preflight."
+        exit 1
+    fi
+fi
+if ! cleanup_stale_homebox_seed_dirs; then
+    print_error "Failed to clean up stale ${APP_LABEL} Unix-socket seeding directories under ${SEED_SOCKET_BASE}."
+    exit 1
+fi
+if ! validate_homebox_data_dir_no_symlink_entries "$APP_DATA_DIR" "$APP_STORAGE_DIR"; then
+    print_error "Refusing symlinked entry inside ${APP_LABEL} data directory."
+    exit 1
+fi
+
+validate_config_paths \
+    "${APP_INSTALL_DIR}/.af-version" \
+    "$APP_BINARY" \
+    "${APP_DATA_DIR}/.af-dir-check" \
+    "${APP_STORAGE_DIR}/.af-dir-check" \
+    "$DEFAULT_DB_FILE" \
+    "${DEFAULT_DB_FILE}-wal" \
+    "${DEFAULT_DB_FILE}-shm" \
+    "$ENV_FILE" \
+    "$MANAGED_PATHS_FILE" \
+    "$UNIT_PATH"
+
+ENV_EXISTED=0
+CONFIGURED_PORT=""
+CONFIGURED_HOST=""
+CONFIGURED_DB_DRIVER="sqlite3"
+CONFIGURED_SQLITE_PATH=""
+CONFIGURED_STORAGE_BASE=""
+CONFIGURED_STORAGE_PATH=""
+CONFIGURED_ALLOW_REG=""
+CONFIGURED_TRUST_PROXY=""
+HAS_API_KEY_PEPPER=0
+
+if [[ -s "$ENV_FILE" ]]; then
+    ENV_EXISTED=1
+    if ! ENV_META="$(safe_config_python "$ENV_FILE" "$APP_DATA_DIR" <<'PYEOF'
+import pathlib, posixpath, sys
+from urllib.parse import unquote, urlparse
+
+raw = safe_read_text(sys.argv[1], max_bytes=262144)
+app_data_raw = sys.argv[2]
+if app_data_raw.startswith("//") or "//" in app_data_raw:
+    raise ValueError(f"Non-canonical APP_DATA_DIR: {app_data_raw!r}")
+app_data_dir = posixpath.normpath(app_data_raw)
+if app_data_dir.startswith("//") or app_data_dir != app_data_raw:
+    raise ValueError(f"Non-canonical APP_DATA_DIR: {app_data_raw!r}")
+
+vals = {}
+for line in raw.splitlines():
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        continue
+    key, val = stripped.split("=", 1)
+    key = key.strip()
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1]
+    vals[key] = val
+
+GO_TRUE = frozenset(("1", "t", "T", "TRUE", "true", "True"))
+GO_FALSE = frozenset(("0", "f", "F", "FALSE", "false", "False"))
+
+def parse_go_bool(val, label):
+    if val in GO_TRUE:
+        return "true"
+    if val in GO_FALSE:
+        return "false"
+    raise ValueError(f"Invalid Go boolean for {label}: {val!r}")
+
+def clean_line(text):
+    if any(ch in text for ch in "\r\n\0"):
+        raise ValueError("Invalid control character in homebox.env")
+    return text
+
+def validate_no_ws_or_ctrl(text, label):
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"Invalid whitespace or control character in {label}")
+
+def validate_canonical_abs_path(path_text, label):
+    validate_no_ws_or_ctrl(path_text, label)
+    if not path_text.startswith("/") or path_text.startswith("//") or "//" in path_text or "\\" in path_text:
+        raise ValueError(f"Unsafe or non-canonical path in {label}: {path_text!r}")
+    p = pathlib.PurePosixPath(path_text)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts:
+        raise ValueError(f"Path traversal or dot segment in {label}: {path_text!r}")
+    norm = posixpath.normpath(path_text)
+    if norm.startswith("//") or norm != path_text:
+        raise ValueError(f"Non-canonical path in {label}: {path_text!r}")
+    return norm
+
+port = clean_line(vals.get("HBOX_WEB_PORT", ""))
+host = clean_line(vals.get("HBOX_WEB_HOST", ""))
+driver = clean_line(vals.get("HBOX_DATABASE_DRIVER", "sqlite3")).lower() or "sqlite3"
+
+sqlite_file = ""
+storage_base = ""
+storage_path = ""
+if driver in ("sqlite3", "sqlite"):
+    sqlite_raw = clean_line(vals.get("HBOX_DATABASE_SQLITE_PATH", ""))
+    if sqlite_raw:
+        raw_db = sqlite_raw.split("?", 1)[0].strip()
+        validate_no_ws_or_ctrl(raw_db, "HBOX_DATABASE_SQLITE_PATH")
+        if (
+            not raw_db
+            or raw_db == ":memory:"
+            or raw_db.lower().startswith("file:")
+            or "\\" in raw_db
+            or raw_db.endswith("/")
+            or "//" in raw_db
+        ):
+            raise ValueError(f"Unsupported or unsafe HBOX_DATABASE_SQLITE_PATH: {sqlite_raw!r}")
+        if ".." in pathlib.PurePosixPath(raw_db).parts:
+            raise ValueError(f"Path traversal in HBOX_DATABASE_SQLITE_PATH: {sqlite_raw!r}")
+        if raw_db.startswith("/"):
+            sqlite_file = validate_canonical_abs_path(raw_db, "HBOX_DATABASE_SQLITE_PATH")
+        else:
+            sqlite_file = validate_canonical_abs_path(
+                posixpath.normpath(posixpath.join(app_data_dir, raw_db)),
+                "HBOX_DATABASE_SQLITE_PATH",
+            )
+    else:
+        # Upstream HomeBox conf_database.go default: ./.data/homebox.db relative to process cwd.
+        sqlite_file = posixpath.join(app_data_dir, ".data", "homebox.db")
+
+    # Mirror upstream HomeBox v0.27.x conf_database.go + setup.go + repo_item_attachments.go:
+    # Default ConnString is "file:///./" (relative to process cwd = WorkingDirectory = APP_DATA_DIR);
+    # default PrefixPath is ".data". Refuse unknown/malformed forms instead of guessing.
+    storage_conn = clean_line(vals.get("HBOX_STORAGE_CONN_STRING", "")) or "file:///./"
+    storage_prefix = clean_line(vals.get("HBOX_STORAGE_PREFIX_PATH", "")) or ".data"
+    validate_no_ws_or_ctrl(storage_conn, "HBOX_STORAGE_CONN_STRING")
+    validate_no_ws_or_ctrl(storage_prefix, "HBOX_STORAGE_PREFIX_PATH")
+    if "\\" in storage_conn or "\\" in storage_prefix:
+        raise ValueError("Backslashes are not permitted in HomeBox storage paths")
+
+    if storage_conn.startswith("file:///./"):
+        rel = storage_conn[len("file:///./"):]
+        if "?" in rel or "#" in rel or rel.startswith("/") or "//" in rel:
+            raise ValueError(f"Unsupported HBOX_STORAGE_CONN_STRING relative URL: {storage_conn!r}")
+        rel_parts = pathlib.PurePosixPath(rel).parts if rel else ()
+        if ".." in rel_parts or "." in rel_parts:
+            raise ValueError(f"Path traversal in HBOX_STORAGE_CONN_STRING: {storage_conn!r}")
+        storage_base = (
+            validate_canonical_abs_path(posixpath.normpath(posixpath.join(app_data_dir, rel)), "HBOX_STORAGE_CONN_STRING")
+            if rel
+            else app_data_dir
+        )
+    elif storage_conn.startswith("file:///"):
+        parsed = urlparse(storage_conn)
+        if parsed.scheme != "file" or parsed.netloc != "" or parsed.fragment != "":
+            raise ValueError(f"Unsupported HBOX_STORAGE_CONN_STRING URL form: {storage_conn!r}")
+        raw_path = unquote(parsed.path or "")
+        storage_base = validate_canonical_abs_path(raw_path, "HBOX_STORAGE_CONN_STRING")
+    else:
+        raise ValueError(f"Unsupported or unrecognized HBOX_STORAGE_CONN_STRING: {storage_conn!r}")
+
+    if storage_prefix.startswith("/") or "//" in storage_prefix or ".." in pathlib.PurePosixPath(storage_prefix).parts or "." in pathlib.PurePosixPath(storage_prefix).parts:
+        raise ValueError(f"Unsafe HBOX_STORAGE_PREFIX_PATH (must be a relative subdirectory): {storage_prefix!r}")
+    norm_prefix = storage_prefix.strip("/")
+    storage_path = (
+        validate_canonical_abs_path(posixpath.normpath(posixpath.join(storage_base, norm_prefix)), "HBOX_STORAGE_PREFIX_PATH")
+        if norm_prefix
+        else storage_base
+    )
+    if storage_path != storage_base and not storage_path.startswith(storage_base + "/"):
+        raise ValueError(f"HBOX_STORAGE_PREFIX_PATH escapes storage base: {storage_prefix!r}")
+
+allow_reg_raw = clean_line(vals.get("HBOX_OPTIONS_ALLOW_REGISTRATION", ""))
+if not allow_reg_raw:
+    allow_reg = ""
+else:
+    allow_reg = parse_go_bool(allow_reg_raw, "HBOX_OPTIONS_ALLOW_REGISTRATION")
+
+trust_proxy_raw = clean_line(vals.get("HBOX_OPTIONS_TRUST_PROXY", ""))
+if not trust_proxy_raw:
+    trust_proxy = ""
+else:
+    trust_proxy = parse_go_bool(trust_proxy_raw, "HBOX_OPTIONS_TRUST_PROXY")
+
+pepper_ok = "1" if len(vals.get("HBOX_AUTH_API_KEY_PEPPER", "")) >= 32 else "0"
+
+print(port)
+print(host)
+print(driver)
+print(sqlite_file)
+print(storage_base)
+print(storage_path)
+print(allow_reg)
+print(trust_proxy)
+print(pepper_ok)
+PYEOF
+    )"; then
+        print_error "Failed to parse or validate existing ${APP_LABEL} configuration at ${ENV_FILE}."
+        exit 1
+    fi
+    {
+        IFS= read -r CONFIGURED_PORT || true
+        IFS= read -r CONFIGURED_HOST || true
+        IFS= read -r CONFIGURED_DB_DRIVER || true
+        IFS= read -r CONFIGURED_SQLITE_PATH || true
+        IFS= read -r CONFIGURED_STORAGE_BASE || true
+        IFS= read -r CONFIGURED_STORAGE_PATH || true
+        IFS= read -r CONFIGURED_ALLOW_REG || true
+        IFS= read -r CONFIGURED_TRUST_PROXY || true
+        IFS= read -r HAS_API_KEY_PEPPER || true
+    } <<< "$ENV_META"
+fi
+
+# Refuse non-SQLite database backends (e.g. PostgreSQL): AetherFlow only manages
+# and snapshots SQLite HomeBox installations safely.
+if [[ "$ENV_EXISTED" -eq 1 ]]; then
+    if [[ "$CONFIGURED_DB_DRIVER" != "sqlite3" && "$CONFIGURED_DB_DRIVER" != "sqlite" && -n "$CONFIGURED_DB_DRIVER" ]]; then
+        print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: configured HBOX_DATABASE_DRIVER='${CONFIGURED_DB_DRIVER}' in ${ENV_FILE} is not SQLite. Back up and upgrade external database deployments manually."
+        exit 1
+    fi
+elif [[ -n "${HBOX_DATABASE_DRIVER:-}" ]]; then
+    _env_driver="${HBOX_DATABASE_DRIVER,,}"
+    if [[ "$_env_driver" != "sqlite3" && "$_env_driver" != "sqlite" ]]; then
+        print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: non-SQLite HBOX_DATABASE_DRIVER='${HBOX_DATABASE_DRIVER}' is not supported by the AetherFlow installer."
+        exit 1
+    fi
+    unset _env_driver
+fi
+
+DB_FILE="$DEFAULT_DB_FILE"
+if [[ -n "$CONFIGURED_SQLITE_PATH" ]]; then
+    DB_FILE="$CONFIGURED_SQLITE_PATH"
+fi
+if [[ "$DB_FILE" != /* || "$DB_FILE" == //* || "$DB_FILE" == *"//"* || "$DB_FILE" == *"/../"* || "$DB_FILE" == */.. || "$DB_FILE" == *"/./"* || "$DB_FILE" == */. || -L "$DB_FILE" ]]; then
+    print_error "Refusing unsafe or non-canonical ${APP_LABEL} SQLite database path: ${DB_FILE}"
+    exit 1
+fi
+DB_BASENAME="$(basename "$DB_FILE")"
+if [[ "$DB_BASENAME" != *.db || "$DB_BASENAME" == ".db" ]]; then
+    print_error "Refusing ${APP_LABEL} SQLite database path '${DB_FILE}': filename must end with '.db' so AetherFlow rollback snapshots include SQLite -wal/-shm sidecars."
+    exit 1
+fi
+unset DB_BASENAME
+DB_PARENT="$(dirname "$DB_FILE")"
+if ! validate_homebox_custom_dir_path "$APP_DATA_DIR" "$APP_INSTALL_DIR" "$APP_USER" 1 "$DB_PARENT"; then
+    print_error "Refusing unsafe, protected, or foreign-owned ${APP_LABEL} SQLite database directory: ${DB_PARENT}"
+    exit 1
+fi
+validate_config_paths "$DB_FILE" "${DB_FILE}-wal" "${DB_FILE}-shm"
+
+STORAGE_BASE_DIR="$APP_DATA_DIR"
+EFFECTIVE_STORAGE_DIR="$APP_STORAGE_DIR"
+if [[ -n "$CONFIGURED_STORAGE_BASE" ]]; then
+    STORAGE_BASE_DIR="$CONFIGURED_STORAGE_BASE"
+fi
+if [[ -n "$CONFIGURED_STORAGE_PATH" ]]; then
+    EFFECTIVE_STORAGE_DIR="$CONFIGURED_STORAGE_PATH"
+fi
+if [[ "$STORAGE_BASE_DIR" != /* || "$STORAGE_BASE_DIR" == //* || "$STORAGE_BASE_DIR" == *"//"* || "$STORAGE_BASE_DIR" == *"/../"* || "$STORAGE_BASE_DIR" == */.. || "$STORAGE_BASE_DIR" == *"/./"* || "$STORAGE_BASE_DIR" == */. || -L "$STORAGE_BASE_DIR" ]]; then
+    print_error "Refusing unsafe or non-canonical ${APP_LABEL} storage base path: ${STORAGE_BASE_DIR}"
+    exit 1
+fi
+if [[ "$EFFECTIVE_STORAGE_DIR" != /* || "$EFFECTIVE_STORAGE_DIR" == //* || "$EFFECTIVE_STORAGE_DIR" == *"//"* || "$EFFECTIVE_STORAGE_DIR" == *"/../"* || "$EFFECTIVE_STORAGE_DIR" == */.. || "$EFFECTIVE_STORAGE_DIR" == *"/./"* || "$EFFECTIVE_STORAGE_DIR" == */. || -L "$EFFECTIVE_STORAGE_DIR" ]]; then
+    print_error "Refusing unsafe or non-canonical ${APP_LABEL} storage path: ${EFFECTIVE_STORAGE_DIR}"
+    exit 1
+fi
+if ! validate_homebox_custom_dir_path "$APP_DATA_DIR" "$APP_INSTALL_DIR" "$APP_USER" 1 "$STORAGE_BASE_DIR" "$EFFECTIVE_STORAGE_DIR"; then
+    print_error "Refusing unsafe, protected, or foreign-owned ${APP_LABEL} storage directory: ${EFFECTIVE_STORAGE_DIR}"
+    exit 1
+fi
+
+EXPLICIT_PORT_SET=0
+if [[ -n "${AF_APP_PORT:-}" ]]; then
+    APP_PORT="$AF_APP_PORT"
+    EXPLICIT_PORT_SET=1
+elif [[ -n "${AETHERFLOW_APP_PORT:-}" ]]; then
+    APP_PORT="$AETHERFLOW_APP_PORT"
+    EXPLICIT_PORT_SET=1
+elif [[ -n "$CONFIGURED_PORT" ]]; then
+    APP_PORT="$CONFIGURED_PORT"
+else
+    APP_PORT="$DEFAULT_PORT"
+fi
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535 (got: ${APP_PORT})."
+    exit 1
+fi
+# Normalise leading zeros (e.g. 08459 -> 8459).
+APP_PORT="$((10#$APP_PORT))"
+export AF_APP_PORT="$APP_PORT"
+
+EXPLICIT_BIND_SET=0
+if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
+    BIND_HOST_RAW="$AF_BIND_ADDRESS"
+    EXPLICIT_BIND_SET=1
+elif [[ -n "$CONFIGURED_HOST" ]]; then
+    BIND_HOST_RAW="$CONFIGURED_HOST"
+else
+    BIND_HOST_RAW="127.0.0.1"
+fi
+
+BIND_HOST_RE='^[][A-Za-z0-9_.:-]+$'
+if [[ -z "$BIND_HOST_RAW" || ! "$BIND_HOST_RAW" =~ $BIND_HOST_RE ]]; then
+    print_error "Invalid AF_BIND_ADDRESS for ${APP_LABEL}: ${BIND_HOST_RAW}"
+    exit 1
+fi
+# HomeBox builds http.Server.Addr via fmt.Sprintf("%s:%s", Web.Host, Web.Port),
+# so bare IPv6 literals must be bracketed.
+if [[ "$BIND_HOST_RAW" == *:* && "$BIND_HOST_RAW" != \[*\] ]]; then
+    BIND_HOST="[${BIND_HOST_RAW}]"
+else
+    BIND_HOST="$BIND_HOST_RAW"
+fi
+
+if is_loopback_bind_host "$BIND_HOST"; then
+    TRUST_PROXY_VALUE="true"
+else
+    TRUST_PROXY_VALUE="false"
+fi
+
+# Preflight foreign-listener check: refuse to proceed if a foreign process already
+# occupies the target port/address before stopping or modifying state.
+PREFLIGHT_PROBE_HOST=""
+PREFLIGHT_CONNECT_ADDR=""
+{
+    IFS= read -r PREFLIGHT_PROBE_HOST
+    IFS= read -r PREFLIGHT_CONNECT_ADDR
+} < <(homebox_probe_host_parts "$BIND_HOST")
+_preflight_listener_rc=0
+homebox_port_has_listener "$APP_PORT" "$PREFLIGHT_CONNECT_ADDR" || _preflight_listener_rc=$?
+if (( _preflight_listener_rc == 2 )); then
+    print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: AF_BIND_ADDRESS '${BIND_HOST}' is not a literal IP address, wildcard, or localhost (cannot verify listener ownership)."
+    exit 1
+elif (( _preflight_listener_rc == 0 )); then
+    if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$APP_PORT" "$PREFLIGHT_CONNECT_ADDR"; then
+        print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: port ${APP_PORT} (${PREFLIGHT_CONNECT_ADDR}) already has a foreign listener not owned by ${SERVICE_NAME}.service."
+        exit 1
+    fi
+fi
+unset _preflight_listener_rc
+
+DB_EXISTED=0
+if [[ -s "$DB_FILE" ]]; then
+    DB_EXISTED=1
+fi
+
+EXISTING_CONFIG_OR_LOCK=0
+if [[ "$ENV_EXISTED" -eq 1 ]] || has_lock "$PACKAGE_NAME"; then
+    EXISTING_CONFIG_OR_LOCK=1
+fi
+
+# Data-integrity guard: when homebox.env or the package lock already exists, a
+# missing configured custom directory or missing SQLite database usually indicates
+# an unmounted data volume. Fail closed before stopping anything unless the
+# operator explicitly passes AF_HOMEBOX_RECREATE_MISSING=1 via root CLI.
+if [[ "$EXISTING_CONFIG_OR_LOCK" -eq 1 ]]; then
+    for _chk_custom in "$DB_PARENT" "$STORAGE_BASE_DIR" "$EFFECTIVE_STORAGE_DIR"; do
+        [[ -n "$_chk_custom" ]] || continue
+        if [[ "$_chk_custom" == "$APP_DATA_DIR" || "$_chk_custom" == "${APP_DATA_DIR}/"* ]]; then
+            continue
+        fi
+        if [[ ! -d "$_chk_custom" ]]; then
+            if [[ "$RECREATE_MISSING" -ne 1 ]]; then
+                print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: configured custom directory '${_chk_custom}' does not exist while existing configuration or lock state is present (is an external storage volume not mounted?). Mount the volume or explicitly set AF_HOMEBOX_RECREATE_MISSING=1 (root CLI only) to recreate missing directories."
+                exit 1
+            fi
+            print_warn "AF_HOMEBOX_RECREATE_MISSING=1: missing configured custom ${APP_LABEL} directory '${_chk_custom}' will be recreated."
+        fi
+    done
+    unset _chk_custom
+
+    if [[ "$DB_EXISTED" -eq 0 ]]; then
+        if [[ "$RECREATE_MISSING" -ne 1 ]]; then
+            print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: configured SQLite database '${DB_FILE}' is missing or empty while existing configuration or lock state is present (is a data volume not mounted?). Restore '${DB_FILE}' or mount the volume, or explicitly set AF_HOMEBOX_RECREATE_MISSING=1 (root CLI only) to allow recreating/reseeding."
+            exit 1
+        fi
+        print_warn "AF_HOMEBOX_RECREATE_MISSING=1: missing or empty ${APP_LABEL} SQLite database '${DB_FILE}' will be recreated/reseeded."
+    fi
+fi
+
+FRESH_INSTALL=0
+if [[ "$AF_PACKAGE_ACTION" != "update" && "$ENV_EXISTED" -eq 0 && "$DB_EXISTED" -eq 0 ]] && ! has_lock "$PACKAGE_NAME"; then
+    FRESH_INSTALL=1
+fi
+
+SEED_ADMIN=0
+SEED_SKIP_REASON=""
+ADMIN_EMAIL=""
+ADMIN_NAME=""
+ADMIN_PASS=""
+ADMIN_CRED_SOURCE=""
+if [[ "$DB_EXISTED" -eq 0 ]]; then
+    if [[ "$FRESH_INSTALL" -eq 0 ]]; then
+        print_warn "Existing ${APP_LABEL} state detected (${AF_PACKAGE_ACTION}), but SQLite database '${DB_FILE}' is missing or empty."
+    fi
+    # Pair username and password from the same credential source so an ambient
+    # AF_PASS never silently overrides the runner's MASTER_USER/MASTER_PASS pair.
+    ADMIN_USER_RAW=""
+    if [[ -n "$CALLER_CONFIG_USER" ]]; then
+        ADMIN_USER_RAW="$CALLER_CONFIG_USER"
+        ADMIN_PASS="$CALLER_CONFIG_PASS"
+        ADMIN_CRED_SOURCE="AF_CONFIG_USER/AF_CONFIG_PASS"
+        if [[ -z "$ADMIN_PASS" ]]; then
+            SEED_SKIP_REASON="AF_CONFIG_USER is set without AF_CONFIG_PASS"
+        fi
+    elif [[ -n "$CALLER_CONFIG_PASS" ]]; then
+        if [[ -n "$CALLER_MASTER_USER" ]]; then
+            ADMIN_USER_RAW="$CALLER_MASTER_USER"
+            ADMIN_PASS="$CALLER_CONFIG_PASS"
+            ADMIN_CRED_SOURCE="MASTER_USER/AF_CONFIG_PASS"
+        elif [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 && -n "$LOADED_MASTER_USER" ]]; then
+            ADMIN_USER_RAW="$LOADED_MASTER_USER"
+            ADMIN_PASS="$CALLER_CONFIG_PASS"
+            ADMIN_CRED_SOURCE="AetherFlow master credentials user/AF_CONFIG_PASS"
+        else
+            ADMIN_PASS="$CALLER_CONFIG_PASS"
+            SEED_SKIP_REASON="MASTER_USER is unset"
+        fi
+    elif [[ -n "$CALLER_MASTER_USER" && -n "$CALLER_MASTER_PASS" ]]; then
+        ADMIN_USER_RAW="$CALLER_MASTER_USER"
+        ADMIN_PASS="$CALLER_MASTER_PASS"
+        ADMIN_CRED_SOURCE="MASTER_USER/MASTER_PASS"
+    elif [[ -n "$CALLER_MASTER_USER" && -n "$CALLER_AF_PASS" ]]; then
+        ADMIN_USER_RAW="$CALLER_MASTER_USER"
+        ADMIN_PASS="$CALLER_AF_PASS"
+        ADMIN_CRED_SOURCE="MASTER_USER/AF_PASS"
+    elif [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 && -n "$LOADED_MASTER_USER" && -n "$LOADED_MASTER_PASS" ]]; then
+        ADMIN_USER_RAW="$LOADED_MASTER_USER"
+        ADMIN_PASS="$LOADED_MASTER_PASS"
+        ADMIN_CRED_SOURCE="AetherFlow master credentials store"
+    elif [[ -n "$CALLER_MASTER_USER" ]]; then
+        ADMIN_USER_RAW="$CALLER_MASTER_USER"
+    elif [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 && -n "$LOADED_MASTER_USER" ]]; then
+        ADMIN_USER_RAW="$LOADED_MASTER_USER"
+    fi
+    unset CALLER_CONFIG_USER CALLER_MASTER_USER CALLER_MASTER_PASS CALLER_CONFIG_PASS CALLER_AF_PASS LOADED_MASTER_USER LOADED_MASTER_PASS
+
+    if [[ "$ADMIN_PASS" == *$'\n'* || "$ADMIN_PASS" == *$'\r'* ]]; then
+        print_error "Refusing ${APP_LABEL} admin password containing newline characters."
+        exit 1
+    fi
+
+    if [[ -n "$SEED_SKIP_REASON" ]]; then
+        :
+    elif [[ -z "$ADMIN_USER_RAW" ]]; then
+        SEED_SKIP_REASON="MASTER_USER is unset"
+    elif [[ -z "$ADMIN_PASS" ]]; then
+        SEED_SKIP_REASON="no admin password provided (AF_CONFIG_PASS / MASTER_PASS unset)"
+    elif (( ${#ADMIN_PASS} < 6 )); then
+        SEED_SKIP_REASON="admin password must be at least 6 characters"
+    else
+        EMAIL_CHECK_OUT=""
+        if EMAIL_CHECK_OUT="$(python3 -I - "$ADMIN_USER_RAW" 2>&1 <<'PYEOF'
+import re, sys
+
+raw = sys.argv[1]
+if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+    sys.stderr.write("MASTER_USER contains whitespace or control characters\n")
+    raise SystemExit(1)
+
+if "@" in raw:
+    email = raw
+    name = raw.split("@", 1)[0] or "HomeBox Admin"
+else:
+    email = f"{raw}@aetherflow.local"
+    name = raw
+
+if len(email) > 255:
+    sys.stderr.write(f"derived admin email exceeds 255 characters ({len(email)})\n")
+    raise SystemExit(1)
+
+if len(name) > 255:
+    name = name[:255]
+
+parts = email.split("@")
+if len(parts) != 2:
+    sys.stderr.write(f"derived admin email '{email}' is not a valid email address\n")
+    raise SystemExit(1)
+
+local_part, domain_part = parts
+if not (1 <= len(local_part) <= 64) or local_part.startswith(".") or local_part.endswith(".") or ".." in local_part:
+    sys.stderr.write(f"derived admin email '{email}' has an invalid local part\n")
+    raise SystemExit(1)
+
+if not (3 <= len(domain_part) <= 253) or "." not in domain_part or ".." in domain_part:
+    sys.stderr.write(f"derived admin email '{email}' has an invalid domain\n")
+    raise SystemExit(1)
+
+if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+", local_part):
+    sys.stderr.write(f"derived admin email '{email}' has invalid characters in local part\n")
+    raise SystemExit(1)
+
+label_re = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+for label in domain_part.split("."):
+    if not label_re.fullmatch(label):
+        sys.stderr.write(f"derived admin email '{email}' has an invalid domain label\n")
+        raise SystemExit(1)
+
+print(email)
+print(name)
+PYEOF
+        )"; then
+            {
+                IFS= read -r ADMIN_EMAIL
+                IFS= read -r ADMIN_NAME
+            } <<< "$EMAIL_CHECK_OUT"
+            SEED_ADMIN=1
+            print_info "Seeding ${APP_LABEL} initial admin account '${ADMIN_EMAIL}' using credential source: ${ADMIN_CRED_SOURCE}."
+            if [[ "$FRESH_INSTALL" -eq 0 ]]; then
+                print_warn "Reseeding missing ${APP_LABEL} database '${DB_FILE}' with initial account '${ADMIN_EMAIL}'."
+            fi
+        else
+            SEED_SKIP_REASON="${EMAIL_CHECK_OUT%%$'\n'*}"
+        fi
+    fi
+
+    if [[ "$SEED_ADMIN" -eq 0 ]]; then
+        unset ADMIN_PASS
+        if [[ "${ALLOW_REG_OVERRIDE:-}" != "true" ]]; then
+            if [[ "$FRESH_INSTALL" -eq 1 ]]; then
+                print_error "Cannot seed initial ${APP_LABEL} admin account on fresh install: ${SEED_SKIP_REASON}. Supply valid MASTER_USER and AF_CONFIG_PASS/MASTER_PASS credentials, or explicitly set AF_HOMEBOX_ALLOW_REGISTRATION=true to leave public registration open."
+            else
+                print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: SQLite database '${DB_FILE}' is missing or empty despite existing configuration/lock state, and cannot reseed (${SEED_SKIP_REASON}). Restore '${DB_FILE}' from backup, supply valid MASTER_USER and AF_CONFIG_PASS/MASTER_PASS credentials to reseed, or explicitly set AF_HOMEBOX_ALLOW_REGISTRATION=true."
+            fi
+            exit 1
+        fi
+    fi
+else
+    if [[ -n "$CALLER_CONFIG_PASS" ]]; then
+        print_info "Ignoring AF_CONFIG_PASS because an existing ${APP_LABEL} SQLite database is present at ${DB_FILE} (password rotation is disabled by policy)."
+    fi
+    unset CALLER_CONFIG_USER CALLER_MASTER_USER CALLER_MASTER_PASS CALLER_CONFIG_PASS CALLER_AF_PASS LOADED_MASTER_USER LOADED_MASTER_PASS ADMIN_PASS
+fi
+
+log_info "Starting ${AF_PACKAGE_ACTION} for ${PACKAGE_NAME} (${HOMEBOX_ARCH}, ${BIND_HOST}:${APP_PORT})..."
+if has_lock "$PACKAGE_NAME" || [[ "$ENV_EXISTED" -eq 1 || "$DB_EXISTED" -eq 1 ]]; then
+    log_info "Existing ${APP_LABEL} installation or retained state detected; database, attachments, configuration, and API key pepper will be preserved."
+fi
+
+report_progress 10 "Installing ${APP_LABEL} dependencies..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar ca-certificates openssl python3
+
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+if [[ -L "$SCRATCH_ROOT" || ( -e "$SCRATCH_ROOT" && ! -d "$SCRATCH_ROOT" ) ]]; then
+    print_error "Refusing symlinked or non-directory scratch path: ${SCRATCH_ROOT}"
+    exit 1
+fi
+if [[ ! -d "$SCRATCH_ROOT" ]]; then
+    mkdir -p -m 0700 "$SCRATCH_ROOT"
+fi
+
+DB_BACKUP_MB=0
+if [[ -f "$DB_FILE" && ! -L "$DB_FILE" ]]; then
+    DB_BACKUP_MB="$(python3 -I - "$DB_FILE" <<'PYEOF'
+import os, sys
+base = sys.argv[1]
+total = 0
+for p in (base, base + "-wal", base + "-shm"):
+    try:
+        total += os.lstat(p).st_size
+    except FileNotFoundError:
+        pass
+print((total + (1024 * 1024) - 1) // (1024 * 1024))
+PYEOF
+    )"
+fi
+INSTALL_REQ_MB=$(( 256 + DB_BACKUP_MB ))
+
+if ! LC_ALL=C check_disk_space "$SCRATCH_ROOT" 128; then
+    print_error "Insufficient disk space in download scratch directory: ${SCRATCH_ROOT}"
+    exit 1
+fi
+if ! LC_ALL=C check_disk_space "$(dirname "$APP_INSTALL_DIR")" "$INSTALL_REQ_MB"; then
+    print_error "Insufficient disk space for ${APP_LABEL} staging and rollback backup in $(dirname "$APP_INSTALL_DIR")"
+    exit 1
+fi
+if ! LC_ALL=C check_disk_space "$(dirname "$APP_DATA_DIR")" 64; then
+    print_error "Insufficient disk space for ${APP_LABEL} data directory in $(dirname "$APP_DATA_DIR")"
+    exit 1
+fi
+if ! LC_ALL=C check_disk_space "$(dirname "$APP_CONFIG_DIR")" 16; then
+    print_error "Insufficient disk space for ${APP_LABEL} configuration directory in $(dirname "$APP_CONFIG_DIR")"
+    exit 1
+fi
+
+report_progress 25 "Resolving ${APP_LABEL} release (${HOMEBOX_ARCH})..."
+HOMEBOX_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "${HOMEBOX_FALLBACK_VERSION}" "true")"
+if [[ ! "$HOMEBOX_VERSION" =~ ^[0-9]+(\.[0-9]+)+([+-][0-9A-Za-z._-]+)?$ ]]; then
+    print_error "Invalid ${APP_LABEL} version resolved: ${HOMEBOX_VERSION:-empty}"
+    exit 1
+fi
+
+# Enforce downgrade protection before stopping the running service or modifying state.
+if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+    write_app_version "${APP_INSTALL_DIR}/.af-version" "$HOMEBOX_VERSION" --check
+fi
+
+HOMEBOX_TAG="v${HOMEBOX_VERSION}"
+HOMEBOX_ASSET="homebox_Linux_${HOMEBOX_ARCH}.tar.gz"
+HOMEBOX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${HOMEBOX_TAG}/${HOMEBOX_ASSET}"
+HOMEBOX_CHECKSUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${HOMEBOX_TAG}/checksums.txt"
+
+WORK_DIR=""
+STAGED_TAR=""
+DATA_DIR_EXISTED_BEFORE=false
+[[ ! -e "$APP_DATA_DIR" ]] || DATA_DIR_EXISTED_BEFORE=true
+CONFIG_DIR_EXISTED_BEFORE=false
+[[ ! -e "$APP_CONFIG_DIR" ]] || CONFIG_DIR_EXISTED_BEFORE=true
+CREATED_APP_USER=false
+CREATED_CUSTOM_ENTRIES=()
+
+homebox_pre_stage_exit() {
+    local status="$1"
+    [[ -n "${WORK_DIR:-}" ]] && rm -rf -- "$WORK_DIR" 2>/dev/null || true
+    [[ -n "${STAGED_TAR:-}" ]] && rm -f -- "$STAGED_TAR" 2>/dev/null || true
+    exit "$status"
+}
+
+homebox_rollback_hook() {
+    [[ -n "${WORK_DIR:-}" ]] && rm -rf -- "$WORK_DIR" 2>/dev/null || true
+    [[ -n "${STAGED_TAR:-}" ]] && rm -f -- "$STAGED_TAR" 2>/dev/null || true
+    cleanup_stale_homebox_seed_dirs 2>/dev/null || true
+    # Stop any remaining homebox-owned processes (e.g. a lingering seed instance)
+    # after the systemd unit has been quiesced, before removing dirs or userdel.
+    stop_homebox_user_processes || return 1
+    local _idx _entry _kind _dev _ino _cdir
+    for (( _idx = ${#CREATED_CUSTOM_ENTRIES[@]} - 1; _idx >= 0; _idx-- )); do
+        _entry="${CREATED_CUSTOM_ENTRIES[$_idx]}"
+        IFS=$'\t' read -r _kind _dev _ino _cdir <<< "$_entry"
+        [[ -n "$_cdir" && "$_cdir" == /* && "$_cdir" != //* && "$_cdir" != *"//"* ]] || continue
+        if [[ ! -e "$_cdir" && ! -L "$_cdir" ]]; then
+            continue
+        fi
+        if ! homebox_dir_matches_dev_ino "$_cdir" "$_dev" "$_ino"; then
+            print_warn "Rollback skipping custom ${APP_LABEL} directory whose identity (dev/ino) changed: ${_cdir}"
+            continue
+        fi
+        if [[ "$_kind" == "dir" ]]; then
+            safe_rm_rf "$_cdir" || return 1
+        elif [[ "$_kind" == "parent" ]]; then
+            case "${_cdir%/}" in
+                ""|/|/bin|/boot|/data|/dev|/etc|/home|/install|/lib|/lib32|/lib64|/libx32|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|/var/lib|/var/www) ;;
+                *)
+                    if ! mountpoint -q -- "$_cdir" 2>/dev/null; then
+                        rmdir -- "$_cdir" 2>/dev/null || true
+                    fi
+                    ;;
+            esac
+        fi
+    done
+    if [[ "${DATA_DIR_EXISTED_BEFORE:-false}" != true && ( -e "$APP_DATA_DIR" || -L "$APP_DATA_DIR" ) ]]; then
+        safe_rm_rf "$APP_DATA_DIR" || return 1
+    fi
+    if [[ "${CONFIG_DIR_EXISTED_BEFORE:-false}" != true && ( -e "$APP_CONFIG_DIR" || -L "$APP_CONFIG_DIR" ) ]]; then
+        safe_rm_rf "$APP_CONFIG_DIR" || return 1
+    fi
+    if [[ "${CREATED_APP_USER:-false}" == true ]]; then
+        DELETE_DATA=true purge_system_user "$APP_USER" --keep-home || return 1
+    fi
+}
+
+homebox_post_stage_exit() {
+    local status="$1"
+    [[ -n "${WORK_DIR:-}" ]] && rm -rf -- "$WORK_DIR" 2>/dev/null || true
+    [[ -n "${STAGED_TAR:-}" ]] && rm -f -- "$STAGED_TAR" 2>/dev/null || true
+    rollback_app_archive_update "$status"
+}
+
+WORK_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-work-XXXXXX")"
+chmod 0700 "$WORK_DIR"
+DOWNLOAD_DIR="${WORK_DIR}/dl"
+mkdir -m 0700 "$DOWNLOAD_DIR"
+TMP_TAR="${DOWNLOAD_DIR}/${HOMEBOX_ASSET}"
+trap 'homebox_pre_stage_exit $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+report_progress 35 "Fetching ${APP_LABEL} ${HOMEBOX_VERSION} checksum metadata..."
+# Store GitHub release JSON in a private temp file (never argv/env) to avoid E2BIG on large responses.
+RELEASE_JSON_FILE="${WORK_DIR}/release.json"
+API_SHA256=""
+if af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 30 \
+    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${HOMEBOX_TAG}" -o "$RELEASE_JSON_FILE"; then
+    if [[ -s "$RELEASE_JSON_FILE" ]]; then
+        if ! API_SHA256="$(python3 -I - "$RELEASE_JSON_FILE" "$HOMEBOX_URL" "$HOMEBOX_ASSET" <<'PYEOF'
+import json, re, sys
+
+json_path, url, name = sys.argv[1:4]
+with open(json_path, "r", encoding="utf-8", errors="replace") as fh:
+    release = json.load(fh)
+if not isinstance(release, dict):
+    raise SystemExit("Unexpected GitHub release metadata JSON structure")
+for asset in release.get("assets", []):
+    if not isinstance(asset, dict):
+        continue
+    if asset.get("browser_download_url") == url or asset.get("name") == name:
+        digest = asset.get("digest") or ""
+        if digest:
+            if not isinstance(digest, str) or not digest.startswith("sha256:"):
+                raise SystemExit("Unsupported GitHub release asset digest algorithm")
+            val = digest.removeprefix("sha256:").lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", val):
+                raise SystemExit("Malformed GitHub release asset digest")
+            print(val)
+        break
+PYEOF
+        )"; then
+            print_error "Failed to parse GitHub release metadata for ${HOMEBOX_TAG}."
+            exit 1
+        fi
+    fi
+fi
+
+CHECKSUMS_FILE="${WORK_DIR}/checksums.txt"
+MANIFEST_SHA256=""
+if af_logged_stderr curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
+    "$HOMEBOX_CHECKSUMS_URL" -o "$CHECKSUMS_FILE"; then
+    if [[ -s "$CHECKSUMS_FILE" ]]; then
+        if LC_ALL=C head -c 512 "$CHECKSUMS_FILE" | LC_ALL=C grep -aiEq '<!doctype[[:space:]]+html|<html([[:space:]>])'; then
+            print_error "Downloaded checksums.txt for ${HOMEBOX_TAG} is HTML instead of a checksum manifest."
+            exit 1
+        fi
+        if ! MANIFEST_SHA256="$(python3 -I - "$CHECKSUMS_FILE" "$HOMEBOX_ASSET" <<'PYEOF'
+import re, sys
+
+path, target = sys.argv[1:3]
+matches = []
+with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].lower(), parts[1].strip().lstrip("*").removeprefix("./")
+        if name == target:
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise SystemExit("Malformed SHA-256 entry in checksums.txt")
+            matches.append(digest)
+if len(set(matches)) > 1:
+    raise SystemExit("Conflicting SHA-256 entries in checksums.txt")
+if matches:
+    print(matches[0])
+PYEOF
+        )"; then
+            print_error "Failed to parse checksums.txt for ${HOMEBOX_TAG}."
+            exit 1
+        fi
+    fi
+fi
+
+if [[ -n "$MANIFEST_SHA256" && -n "$API_SHA256" && "${MANIFEST_SHA256,,}" != "${API_SHA256,,}" ]]; then
+    print_error "SHA-256 mismatch between checksums.txt and GitHub release asset digest for ${HOMEBOX_ASSET}."
+    exit 1
+fi
+
+EXPECTED_SHA256="${MANIFEST_SHA256:-$API_SHA256}"
+if [[ -z "$EXPECTED_SHA256" || ! "$EXPECTED_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    print_error "No valid 64-hex SHA-256 checksum available for ${HOMEBOX_ASSET} from checksums.txt or GitHub release metadata; refusing unverified download."
+    exit 1
+fi
+
+report_progress 45 "Downloading and verifying ${APP_LABEL} ${HOMEBOX_VERSION} (${HOMEBOX_ARCH})..."
+if ! af_logged download_file "$HOMEBOX_URL" "$TMP_TAR" "$PACKAGE_NAME" "$EXPECTED_SHA256"; then
+    print_error "Verified download failed for ${HOMEBOX_URL}"
+    exit 1
+fi
+
+af_validate_tar_archive "$TMP_TAR"
+
+# Move the verified archive to a single private scratch file and remove WORK_DIR
+# before stage_app_archive replaces the EXIT trap (stage_app_archive and
+# rollback_app_archive_update remove STAGED_TAR on both success and failure).
+chmod 0600 "$TMP_TAR"
+STAGED_TAR="$(mktemp "${SCRATCH_ROOT}/${PACKAGE_NAME}-archive.XXXXXX")"
+chmod 0600 "$STAGED_TAR"
+mv -f -- "$TMP_TAR" "$STAGED_TAR"
+TMP_TAR=""
+rm -rf -- "$WORK_DIR"
+WORK_DIR=""
+
+af_mkdir_p_0755 "$(dirname "$APP_INSTALL_DIR")"
+
+report_progress 60 "Staging ${APP_LABEL} ${HOMEBOX_VERSION}..."
+# Scoped rollback snapshot: snapshot ONLY the SQLite database (+ -wal/-shm sidecars)
+# and homebox.env so large attachment trees under /var/lib/homebox/data are never copied.
+stage_app_archive "$STAGED_TAR" "$APP_INSTALL_DIR" "homebox" "$DB_FILE" "$SERVICE_NAME" "." "$ENV_FILE"
+STAGED_TAR=""
+AF_ARCHIVE_ROLLBACK_HOOK="homebox_rollback_hook"
+trap 'homebox_post_stage_exit $?' EXIT
+
+WORK_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-post-XXXXXX")"
+chmod 0700 "$WORK_DIR"
+
+# Sweep any leftover host-namespace HomeBox processes (e.g. an orphaned seed
+# instance that existed while af-homebox.service was active during preflight)
+# and stale seed dirs now that stage_app_archive has stopped af-homebox.service.
+if ! stop_homebox_user_processes; then
+    print_error "Failed to stop leftover ${APP_LABEL} processes after ${SERVICE_NAME}.service stopped."
+    exit 1
+fi
+if ! cleanup_stale_homebox_seed_dirs; then
+    print_error "Failed to clean up stale ${APP_LABEL} Unix-socket seeding directories after ${SERVICE_NAME}.service stopped."
+    exit 1
+fi
+
+ensure_homebox_dirs_safe "${APP_INSTALL_DIR}|root|root|0755"
+ensure_homebox_file_perms_safe "$APP_BINARY" root root 0755
+chown -hRP root:root "$APP_INSTALL_DIR"
+queue_app_version "${APP_INSTALL_DIR}/.af-version" "$HOMEBOX_VERSION"
+
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+    CREATED_APP_USER=true
+fi
+
+# Re-validate all runtime directories AFTER service stop and enforce permissions with O_NOFOLLOW.
+DB_PARENT="$(dirname "$DB_FILE")"
+if ! validate_homebox_existing_dirs_no_symlinks "$APP_INSTALL_DIR" "$APP_CONFIG_DIR" "$APP_DATA_DIR" "$APP_STORAGE_DIR" "$DB_PARENT" "$STORAGE_BASE_DIR" "$EFFECTIVE_STORAGE_DIR"; then
+    print_error "Refusing symlinked or unsafe ${APP_LABEL} directory after service stop."
+    exit 1
+fi
+if ! validate_homebox_custom_dir_path "$APP_DATA_DIR" "$APP_INSTALL_DIR" "$APP_USER" 1 "$DB_PARENT" "$STORAGE_BASE_DIR" "$EFFECTIVE_STORAGE_DIR"; then
+    print_error "Refusing protected, shallow, or foreign-owned custom ${APP_LABEL} directory after service stop."
+    exit 1
+fi
+if ! validate_homebox_data_dir_no_symlink_entries "$APP_DATA_DIR" "$APP_STORAGE_DIR"; then
+    print_error "Refusing symlinked entry inside ${APP_LABEL} data directory after service stop."
+    exit 1
+fi
+if [[ "$EFFECTIVE_STORAGE_DIR" != "$APP_STORAGE_DIR" ]]; then
+    if ! validate_homebox_data_dir_no_symlink_entries "$EFFECTIVE_STORAGE_DIR"; then
+        print_error "Refusing symlinked entry inside configured ${APP_LABEL} storage directory after service stop."
+        exit 1
+    fi
+fi
+
+ensure_homebox_dirs_safe \
+    "${APP_CONFIG_DIR}|root|root|0750" \
+    "${APP_DATA_DIR}|${APP_USER}|${APP_GROUP}|0750" \
+    "${APP_STORAGE_DIR}|${APP_USER}|${APP_GROUP}|0750"
+
+# Ensure subdirectories strictly inside APP_DATA_DIR exist (e.g. upstream default ./.data).
+for _in_data_dir in "$DB_PARENT" "$STORAGE_BASE_DIR" "$EFFECTIVE_STORAGE_DIR"; do
+    if [[ "$_in_data_dir" == "${APP_DATA_DIR}/"* ]]; then
+        ensure_homebox_dirs_safe "${_in_data_dir}|${APP_USER}|${APP_GROUP}|0750"
+    fi
+done
+unset _in_data_dir
+
+# For custom directories outside APP_DATA_DIR, only create & chown directories that
+# do not exist yet, recording ONLY installer-created directories for rollback/purge.
+# Pre-existing custom directories (already verified non-protected, depth >= 3, and
+# homebox-owned when running as root) are never chowned or recorded for deletion.
+_CUSTOM_CANDIDATES=()
+for _cand in "$DB_PARENT" "$STORAGE_BASE_DIR" "$EFFECTIVE_STORAGE_DIR"; do
+    [[ -n "$_cand" ]] || continue
+    if [[ "$_cand" == "$APP_DATA_DIR" || "$_cand" == "${APP_DATA_DIR}/"* ]]; then
+        continue
+    fi
+    _dup=0
+    for _seen in ${_CUSTOM_CANDIDATES[@]+"${_CUSTOM_CANDIDATES[@]}"}; do
+        if [[ "$_seen" == "$_cand" ]]; then
+            _dup=1
+            break
+        fi
+    done
+    if [[ "$_dup" -eq 0 ]]; then
+        _CUSTOM_CANDIDATES+=("$_cand")
+    fi
+done
+unset _cand _seen _dup
+
+# Order custom directories shallowest-first (parents before children) so a parent
+# directory is created and chowned as APP_USER before any child directory under it.
+if (( ${#_CUSTOM_CANDIDATES[@]} > 1 )); then
+    _SORTED_CANDS=()
+    while IFS= read -r _sc; do
+        [[ -n "$_sc" ]] && _SORTED_CANDS+=("$_sc")
+    done < <(python3 -I - "${_CUSTOM_CANDIDATES[@]}" <<'PYEOF'
+import sys
+for item in sorted(sys.argv[1:], key=lambda s: (len(s), s)):
+    print(item)
+PYEOF
+    )
+    _CUSTOM_CANDIDATES=("${_SORTED_CANDS[@]}")
+    unset _SORTED_CANDS _sc
+fi
+
+for _cdir in ${_CUSTOM_CANDIDATES[@]+"${_CUSTOM_CANDIDATES[@]}"}; do
+    [[ -n "$_cdir" ]] || continue
+    if [[ ! -e "$_cdir" ]]; then
+        _created_out=""
+        _created_out="$(create_homebox_custom_dir_safe "$_cdir" "$APP_USER" "$APP_GROUP" 0750)"
+        chown -h "${APP_USER}:${APP_GROUP}" "$_cdir"
+        while IFS= read -r _cline; do
+            [[ -n "$_cline" ]] && CREATED_CUSTOM_ENTRIES+=("$_cline")
+        done <<< "$_created_out"
+        unset _created_out _cline
+    else
+        if [[ "$_cdir" == "$DB_PARENT" || "$_cdir" == "$EFFECTIVE_STORAGE_DIR" ]]; then
+            if ! run_as_homebox test -w "$_cdir"; then
+                print_error "Pre-existing custom ${APP_LABEL} directory is not writable by '${APP_USER}': ${_cdir}"
+                exit 1
+            fi
+        else
+            if ! run_as_homebox test -x "$_cdir"; then
+                print_error "Pre-existing custom ${APP_LABEL} directory is not traversable by '${APP_USER}': ${_cdir}"
+                exit 1
+            fi
+        fi
+    fi
+done
+unset _cdir
+
+chown -hRP "${APP_USER}:${APP_GROUP}" "$APP_DATA_DIR"
+chown -h root:root "$APP_CONFIG_DIR"
+
+report_progress 70 "Configuring ${APP_LABEL} on ${BIND_HOST}:${APP_PORT}..."
+
+FINAL_ALLOW_REG=""
+INTENDED_ALLOW_REG=""
+if [[ "$ENV_EXISTED" -eq 0 ]]; then
+    API_KEY_PEPPER="$(openssl rand -base64 48 | tr -d '\r\n')"
+    if (( ${#API_KEY_PEPPER} < 32 )); then
+        print_error "Failed to generate HBOX_AUTH_API_KEY_PEPPER for ${APP_LABEL}."
+        exit 1
+    fi
+
+    if [[ "$FRESH_INSTALL" -eq 0 && "$SEED_ADMIN" -eq 0 && "$DB_EXISTED" -eq 1 ]]; then
+        # Env file was lost while existing DB/install state was retained:
+        # default registration to false and warn that pepper had to be regenerated.
+        print_warn "Regenerated HBOX_AUTH_API_KEY_PEPPER because ${ENV_FILE} was missing while existing ${APP_LABEL} state was retained; previously issued HomeBox API keys will be invalidated."
+        FINAL_ALLOW_REG="${ALLOW_REG_OVERRIDE:-false}"
+        if [[ "$FINAL_ALLOW_REG" == "true" ]]; then
+            print_warn "AF_HOMEBOX_ALLOW_REGISTRATION=true: public registration is enabled in regenerated ${ENV_FILE}."
+        fi
+    elif [[ "$SEED_ADMIN" -eq 1 ]]; then
+        if [[ "$FRESH_INSTALL" -eq 0 ]]; then
+            print_warn "Regenerated HBOX_AUTH_API_KEY_PEPPER because ${ENV_FILE} was missing."
+        fi
+        FINAL_ALLOW_REG="${ALLOW_REG_OVERRIDE:-false}"
+        if [[ "$FINAL_ALLOW_REG" == "true" ]]; then
+            print_warn "AF_HOMEBOX_ALLOW_REGISTRATION=true: public registration will remain OPEN after seeding '${ADMIN_EMAIL}'."
+        fi
+    else
+        # Missing DB without seedable credentials (only reachable when AF_HOMEBOX_ALLOW_REGISTRATION=true).
+        FINAL_ALLOW_REG="true"
+        print_warn "Skipping initial ${APP_LABEL} user seeding (${SEED_SKIP_REASON}); AF_HOMEBOX_ALLOW_REGISTRATION=true leaves public registration OPEN and public until disabled in ${ENV_FILE}."
+    fi
+    INTENDED_ALLOW_REG="$FINAL_ALLOW_REG"
+
+    if [[ "$TRUST_PROXY_VALUE" == "false" ]]; then
+        print_warn "Binding ${APP_LABEL} to non-loopback address '${BIND_HOST}'; setting HBOX_OPTIONS_TRUST_PROXY=false to prevent proxy-header spoofing."
+    fi
+
+    # Omit HBOX_OPTIONS_HOSTNAME so HomeBox relies on HBOX_OPTIONS_TRUST_PROXY +
+    # X-Forwarded-Host from the gateway when bound to loopback, staying synced across domain changes.
+    write_config_file "$ENV_FILE" 0600 <<EOF
+# Managed by AetherFlow (HomeBox). Preserved across updates and reinstalls.
+HBOX_MODE=production
+HBOX_LOG_LEVEL=info
+HBOX_LOG_FORMAT=text
+HBOX_WEB_HOST=${BIND_HOST}
+HBOX_WEB_PORT=${APP_PORT}
+HBOX_STORAGE_CONN_STRING=file://${APP_DATA_DIR}?no_tmp_dir=true
+HBOX_STORAGE_PREFIX_PATH=data
+HBOX_DATABASE_DRIVER=sqlite3
+HBOX_DATABASE_SQLITE_PATH=${DEFAULT_DB_FILE}?_pragma=busy_timeout=2000&_pragma=journal_mode=WAL&_fk=1&_time_format=sqlite
+HBOX_AUTH_API_KEY_PEPPER=${API_KEY_PEPPER}
+HBOX_OPTIONS_ALLOW_REGISTRATION=${FINAL_ALLOW_REG}
+HBOX_OPTIONS_ALLOW_LOCAL_LOGIN=true
+HBOX_OPTIONS_TRUST_PROXY=${TRUST_PROXY_VALUE}
+HBOX_OPTIONS_ALLOW_ANALYTICS=false
+HBOX_OPTIONS_GITHUB_RELEASE_CHECK=false
+HBOX_OTEL_ENABLED=false
+HBOX_DEBUG_ENABLED=false
+HBOX_DEMO=false
+EOF
+    unset API_KEY_PEPPER
+else
+    if [[ "$EXPLICIT_PORT_SET" -eq 1 || -z "$CONFIGURED_PORT" || "$CONFIGURED_PORT" != "$APP_PORT" ]]; then
+        set_config_value "$ENV_FILE" env "HBOX_WEB_PORT" "$APP_PORT"
+    fi
+    if [[ "$EXPLICIT_BIND_SET" -eq 1 || -z "$CONFIGURED_HOST" ]]; then
+        set_config_value "$ENV_FILE" env "HBOX_WEB_HOST" "$BIND_HOST"
+        set_config_value "$ENV_FILE" env "HBOX_OPTIONS_TRUST_PROXY" "$TRUST_PROXY_VALUE"
+        if [[ "$TRUST_PROXY_VALUE" == "false" ]]; then
+            print_warn "Binding ${APP_LABEL} to non-loopback address '${BIND_HOST}'; setting HBOX_OPTIONS_TRUST_PROXY=false to prevent proxy-header spoofing."
+        fi
+    elif [[ "$TRUST_PROXY_VALUE" == "false" && "$CONFIGURED_TRUST_PROXY" == "true" ]]; then
+        print_warn "${APP_LABEL} is bound to non-loopback address '${BIND_HOST}' with HBOX_OPTIONS_TRUST_PROXY=true in ${ENV_FILE}; consider setting HBOX_OPTIONS_TRUST_PROXY=false unless fronted exclusively by a trusted proxy."
+    fi
+    if [[ "$HAS_API_KEY_PEPPER" -eq 0 ]]; then
+        API_KEY_PEPPER="$(openssl rand -base64 48 | tr -d '\r\n')"
+        if (( ${#API_KEY_PEPPER} < 32 )); then
+            print_error "Failed to generate HBOX_AUTH_API_KEY_PEPPER for ${APP_LABEL}."
+            exit 1
+        fi
+        set_config_value "$ENV_FILE" env "HBOX_AUTH_API_KEY_PEPPER" "$API_KEY_PEPPER"
+        unset API_KEY_PEPPER
+        print_warn "Regenerated missing or weak HBOX_AUTH_API_KEY_PEPPER in ${ENV_FILE}; previously issued HomeBox API keys will be invalidated."
+    fi
+    if [[ -n "$ALLOW_REG_OVERRIDE" ]]; then
+        set_config_value "$ENV_FILE" env "HBOX_OPTIONS_ALLOW_REGISTRATION" "$ALLOW_REG_OVERRIDE"
+        INTENDED_ALLOW_REG="$ALLOW_REG_OVERRIDE"
+        if [[ "$ALLOW_REG_OVERRIDE" == "true" ]]; then
+            if [[ "$DB_EXISTED" -eq 0 && "$SEED_ADMIN" -eq 0 ]]; then
+                print_warn "SQLite database '${DB_FILE}' is missing and AF_HOMEBOX_ALLOW_REGISTRATION=true; public registration is OPEN until disabled in ${ENV_FILE}."
+            else
+                print_warn "AF_HOMEBOX_ALLOW_REGISTRATION=true: public registration enabled in ${ENV_FILE}."
+            fi
+        fi
+    elif [[ -z "$CONFIGURED_ALLOW_REG" ]]; then
+        # Upstream defaults HBOX_OPTIONS_ALLOW_REGISTRATION to true when omitted;
+        # write an explicit false on update to prevent unintended open registration.
+        set_config_value "$ENV_FILE" env "HBOX_OPTIONS_ALLOW_REGISTRATION" "false"
+        INTENDED_ALLOW_REG="false"
+        print_warn "HBOX_OPTIONS_ALLOW_REGISTRATION was missing from ${ENV_FILE} (upstream defaults to true); explicitly set HBOX_OPTIONS_ALLOW_REGISTRATION=false."
+    else
+        INTENDED_ALLOW_REG="$CONFIGURED_ALLOW_REG"
+    fi
+fi
+ensure_homebox_file_perms_safe "$ENV_FILE" root root 0600
+chown -h root:root "$ENV_FILE"
+
+# Record ONLY custom directories (and newly created intermediate parent dirs)
+# outside APP_DATA_DIR that the installer itself created, together with their
+# st_dev/st_ino identity, retaining valid previously recorded entries that are
+# still active for this deployment (without overwriting original dev/ino).
+CUSTOM_PATHS_LIST="$(python3 -I - "$APP_DATA_DIR" "$APP_INSTALL_DIR" "$MANAGED_PATHS_FILE" "${#_CUSTOM_CANDIDATES[@]}" ${_CUSTOM_CANDIDATES[@]+"${_CUSTOM_CANDIDATES[@]}"} ${CREATED_CUSTOM_ENTRIES[@]+"${CREATED_CUSTOM_ENTRIES[@]}"} <<'PYEOF'
+import os, pathlib, posixpath, stat, sys
+
+app_data_raw = sys.argv[1]
+app_install_raw = sys.argv[2]
+if app_data_raw.startswith("//") or "//" in app_data_raw:
+    raise SystemExit(1)
+app_data_norm = posixpath.normpath(app_data_raw)
+if app_data_norm.startswith("//") or app_data_norm != app_data_raw:
+    raise SystemExit(1)
+app_install_norm = posixpath.normpath(app_install_raw)
+if app_install_norm.startswith("//") or app_install_norm != app_install_raw:
+    raise SystemExit(1)
+
+manifest_path = sys.argv[3]
+cand_count = int(sys.argv[4])
+active_cands = [posixpath.normpath(p) for p in sys.argv[5 : 5 + cand_count] if p]
+newly_created_raw = sys.argv[5 + cand_count :]
+
+_CANON_DATA_SUFFIX = "/" + "var/" + "lib/homebox"
+if app_data_norm.endswith(_CANON_DATA_SUFFIX) and app_data_norm != _CANON_DATA_SUFFIX:
+    root_prefix = app_data_norm[: -len(_CANON_DATA_SUFFIX)]
+else:
+    root_prefix = ""
+
+def to_logical(path_str: str) -> str:
+    if path_str.startswith("//") or "//" in path_str:
+        raise ValueError(f"Non-canonical duplicate-slash path: {path_str}")
+    norm = posixpath.normpath(path_str)
+    if norm.startswith("//"):
+        raise ValueError(f"Non-canonical path: {path_str}")
+    if root_prefix and (norm == root_prefix or norm.startswith(root_prefix + "/")):
+        norm = norm[len(root_prefix):] or "/"
+    return norm.rstrip("/") or "/"
+
+PROTECTED_EXACT = {
+    to_logical(p)
+    for p in (
+        "/", "/bin", "/boot", "/data", "/dev", "/etc", "/home", "/install",
+        "/lib", "/lib32", "/lib64", "/libx32", "/media", "/mnt", "/opt",
+        "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr",
+        "/var", "/var/backups", "/var/cache", "/var/lib", "/var/lib/aetherflow",
+        "/var/local", "/var/log", "/var/log/aetherflow", "/var/mail",
+        "/var/opt", "/var/run", "/var/spool", "/var/tmp", "/var/www",
+    )
+}
+PROTECTED_PREFIXES = tuple(
+    to_logical(p)
+    for p in (
+        "/bin", "/boot", "/dev", "/etc", "/home", "/install", "/lib", "/lib32",
+        "/lib64", "/libx32", "/opt/AetherFlow", "/opt/homebox", "/proc", "/root",
+        "/run", "/sbin", "/sys", "/tmp", "/usr", "/var/backups", "/var/cache",
+        "/var/lib/aetherflow", "/var/log", "/var/run", "/var/tmp",
+    )
+)
+INSTALL_BACKUP_PREFIX = to_logical(app_install_norm) + ".af-backup."
+
+def is_safe_recordable(kind: str, path_str: str) -> bool:
+    if kind not in ("dir", "parent"):
+        return False
+    if not path_str or path_str.startswith("//") or "//" in path_str:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in path_str):
+        return False
+    p = pathlib.PurePosixPath(path_str)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts:
+        return False
+    norm = posixpath.normpath(path_str)
+    if norm.startswith("//") or norm != path_str:
+        return False
+    if norm == app_data_norm or norm.startswith(app_data_norm + "/"):
+        return False
+    logical = to_logical(norm)
+    if logical.startswith(INSTALL_BACKUP_PREFIX):
+        return False
+    if logical in PROTECTED_EXACT:
+        return False
+    if any(logical == pref or logical.startswith(pref + "/") for pref in PROTECTED_PREFIXES):
+        return False
+    depth = len([c for c in logical.split("/") if c])
+    if kind == "dir":
+        return depth >= 3
+    return depth >= 2
+
+def parse_record(line: str):
+    parts = line.rstrip("\r\n").split("\t")
+    if len(parts) != 4:
+        return None
+    kind, dev_s, ino_s, path_str = parts
+    if kind not in ("dir", "parent"):
+        return None
+    if not dev_s.isdigit() or not ino_s.isdigit():
+        return None
+    if not is_safe_recordable(kind, path_str):
+        return None
+    return (kind, dev_s, ino_s, path_str)
+
+previous = []
+try:
+    mp = pathlib.PurePosixPath(manifest_path)
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in mp.parts[1:-1]:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nxt
+        fd = os.open(mp.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+        with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as fh:
+            st = os.fstat(fh.fileno())
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and (os.geteuid() != 0 or st.st_uid == 0):
+                for line in fh.read(65536).splitlines():
+                    rec = parse_record(line)
+                    if rec is not None:
+                        previous.append(rec)
+    finally:
+        os.close(dfd)
+except (OSError, UnicodeDecodeError):
+    pass
+
+# Keep previously recorded dir entries that are still active (preserving original dev/ino),
+# plus newly created dir entries.
+dirs_by_path = {}
+for kind, dev_s, ino_s, path_str in previous:
+    if kind != "dir":
+        continue
+    if any(c == path_str or c.startswith(path_str + "/") for c in active_cands):
+        dirs_by_path.setdefault(path_str, (dev_s, ino_s))
+
+newly_created = []
+for raw_line in newly_created_raw:
+    rec = parse_record(raw_line)
+    if rec is not None:
+        newly_created.append(rec)
+
+for kind, dev_s, ino_s, path_str in newly_created:
+    if kind == "dir":
+        dirs_by_path.setdefault(path_str, (dev_s, ino_s))
+
+# Collapse child dir entries whose ancestor is already recorded as a dir entry.
+sorted_dir_paths = sorted(dirs_by_path.keys(), key=lambda s: (len(s), s))
+final_dirs = []
+for path_str in sorted_dir_paths:
+    if any(path_str.startswith(parent + "/") for parent in final_dirs):
+        continue
+    final_dirs.append(path_str)
+final_dir_set = set(final_dirs)
+
+# Keep parent entries (preserving original dev/ino) that are strict ancestors of a final dir entry.
+parents_by_path = {}
+for kind, dev_s, ino_s, path_str in previous:
+    if kind != "parent" or path_str in final_dir_set:
+        continue
+    if any(d.startswith(path_str + "/") for d in final_dirs):
+        parents_by_path.setdefault(path_str, (dev_s, ino_s))
+
+for kind, dev_s, ino_s, path_str in newly_created:
+    if kind != "parent" or path_str in final_dir_set:
+        continue
+    if any(d.startswith(path_str + "/") for d in final_dirs):
+        parents_by_path.setdefault(path_str, (dev_s, ino_s))
+
+for path_str in sorted(final_dirs):
+    dev_s, ino_s = dirs_by_path[path_str]
+    print(f"dir\t{dev_s}\t{ino_s}\t{path_str}")
+for path_str in sorted(parents_by_path.keys(), key=lambda s: (-len(s), s)):
+    dev_s, ino_s = parents_by_path[path_str]
+    print(f"parent\t{dev_s}\t{ino_s}\t{path_str}")
+PYEOF
+)"
+unset _CUSTOM_CANDIDATES
+
+if [[ -n "$CUSTOM_PATHS_LIST" ]]; then
+    printf '%s\n' "$CUSTOM_PATHS_LIST" | write_config_file "$MANAGED_PATHS_FILE" 0600
+    ensure_homebox_file_perms_safe "$MANAGED_PATHS_FILE" root root 0600
+    chown -h root:root "$MANAGED_PATHS_FILE"
+elif [[ -f "$MANAGED_PATHS_FILE" && ! -L "$MANAGED_PATHS_FILE" ]]; then
+    rm -f -- "$MANAGED_PATHS_FILE"
+fi
+
+# Seed initial admin via a short-lived HomeBox process bound exclusively to a
+# private 0700 Unix domain socket (HBOX_WEB_HOST="unix?path=<sock>&mode=600";
+# supported upstream via go.balki.me/anyhttp in backend/app/api/main.go
+# activationListener()). This eliminates any TCP open-registration race window.
+seed_homebox_initial_user_via_unix_socket() {
+    # Run in a subshell so its EXIT trap never disturbs rollback_app_archive_update.
+    (
+        set -euo pipefail
+        set +m
+        umask 077
+
+        local seed_root_dir="" seed_sock_dir="" seed_sock="" seed_env_json=""
+        local payload_file="" status_file="" resp_file="" server_log=""
+        local seed_pid=""
+
+        stop_seed_process_group() {
+            local pid="${1:-}"
+            [[ -n "$pid" ]] || return 0
+            local _has_pkill=0 _has_pgrep=0
+            command -v pkill >/dev/null 2>&1 && _has_pkill=1
+            command -v pgrep >/dev/null 2>&1 && _has_pgrep=1
+
+            _reap_if_zombie() {
+                local _zpid="$1" _st=""
+                [[ -r "/proc/${_zpid}/stat" ]] || return 1
+                _st="$(cat "/proc/${_zpid}/stat" 2>/dev/null || true)"
+                _st="${_st##*) }"
+                if [[ "${_st%% *}" == "Z" ]]; then
+                    wait "$_zpid" 2>/dev/null || true
+                    return 0
+                fi
+                return 1
+            }
+
+            _seed_session_alive() {
+                _reap_if_zombie "$pid" || true
+                kill -0 -- -"$pid" 2>/dev/null && return 0
+                kill -0 "$pid" 2>/dev/null && return 0
+                if (( _has_pgrep == 1 )) && pgrep -s "$pid" >/dev/null 2>&1; then
+                    return 0
+                fi
+                return 1
+            }
+
+            if _seed_session_alive; then
+                kill -TERM -- -"$pid" 2>/dev/null || true
+                kill -TERM "$pid" 2>/dev/null || true
+                if (( _has_pkill == 1 )); then
+                    pkill -TERM -s "$pid" 2>/dev/null || true
+                fi
+                local w=0
+                for (( w = 0; w < 50; w++ )); do
+                    if ! _seed_session_alive; then
+                        break
+                    fi
+                    sleep 0.2 2>/dev/null || sleep 1
+                done
+                if _seed_session_alive; then
+                    kill -KILL -- -"$pid" 2>/dev/null || true
+                    kill -KILL "$pid" 2>/dev/null || true
+                    if (( _has_pkill == 1 )); then
+                        pkill -KILL -s "$pid" 2>/dev/null || true
+                    fi
+                    for (( w = 0; w < 25; w++ )); do
+                        if ! _seed_session_alive; then
+                            break
+                        fi
+                        sleep 0.2 2>/dev/null || sleep 1
+                    done
+                fi
+            fi
+            wait "$pid" 2>/dev/null || true
+            if _seed_session_alive; then
+                print_error "Temporary ${APP_LABEL} seeding process (pid ${pid}) survived SIGKILL."
+                return 1
+            fi
+            return 0
+        }
+
+        cleanup_seed_subshell() {
+            if [[ -n "${seed_pid:-}" ]]; then
+                stop_seed_process_group "$seed_pid" || true
+                seed_pid=""
+            fi
+            stop_homebox_user_processes || true
+            [[ -z "${seed_sock_dir:-}" ]] || rm -rf -- "$seed_sock_dir"
+            rmdir -- "$SEED_SOCKET_BASE" 2>/dev/null || true
+            [[ -z "${seed_root_dir:-}" ]] || rm -rf -- "$seed_root_dir"
+        }
+        trap cleanup_seed_subshell EXIT
+
+        seed_root_dir="$(mktemp -d "${WORK_DIR}/seed-root.XXXXXX")"
+        chmod 0700 "$seed_root_dir"
+
+        # Place the Unix seeding socket under a dedicated root-owned 0711 directory
+        # (/run/af-homebox-seed), never under AF_JOB_SCRATCH_ROOT (which af-runner
+        # creates root 0700 and the unprivileged homebox user cannot traverse).
+        if ! validate_homebox_existing_dirs_no_symlinks "$SEED_SOCKET_BASE"; then
+            print_error "Refusing symlinked or unsafe Unix-socket seeding parent directory: ${SEED_SOCKET_BASE}"
+            exit 1
+        fi
+        ensure_homebox_dirs_safe "${SEED_SOCKET_BASE}|root|root|0711"
+        chown -h root:root "$SEED_SOCKET_BASE"
+
+        seed_sock_dir="$(mktemp -d "${SEED_SOCKET_BASE}/s.XXXXXX")"
+        ensure_homebox_dirs_safe "${seed_sock_dir}|${APP_USER}|${APP_GROUP}|0700"
+        chown -h "${APP_USER}:${APP_GROUP}" "$seed_sock_dir"
+        if ! run_as_homebox test -w "$seed_sock_dir"; then
+            print_error "Service user '${APP_USER}' cannot traverse or write to Unix-socket seeding directory: ${seed_sock_dir}"
+            exit 1
+        fi
+        seed_sock="${seed_sock_dir}/s.sock"
+        if (( ${#seed_sock} >= 104 )); then
+            print_error "Unix socket path for ${APP_LABEL} seeding exceeds Linux AF_UNIX limit: ${seed_sock}"
+            exit 1
+        fi
+
+        seed_env_json="${seed_root_dir}/seed-env.json"
+        payload_file="${seed_root_dir}/register.json"
+        status_file="${seed_root_dir}/status.json"
+        resp_file="${seed_root_dir}/response.txt"
+        server_log="${seed_root_dir}/server.log"
+
+        # Build isolated HomeBox environment JSON directly from homebox.env (O_NOFOLLOW),
+        # overriding only the listener (private unix socket) and registration flag.
+        python3 -I - "$ENV_FILE" "$seed_env_json" "$APP_DATA_DIR" "$seed_sock" <<'PYEOF'
+import json, os, stat, sys
+
+env_path, out_path, data_dir, sock_path = sys.argv[1:5]
+fd_in = os.open(env_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+try:
+    st = os.fstat(fd_in)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit("Refusing unsafe homebox.env")
+    with os.fdopen(fd_in, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+except BaseException:
+    raise
+
+env_map = {
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": data_dir,
+    "LC_ALL": "C",
+}
+for line in raw.splitlines():
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        continue
+    k, v = stripped.split("=", 1)
+    k = k.strip()
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+        v = v[1:-1]
+    if k.startswith("HBOX_"):
+        env_map[k] = v
+
+env_map["HBOX_WEB_HOST"] = f"unix?path={sock_path}&mode=600"
+env_map["HBOX_OPTIONS_ALLOW_REGISTRATION"] = "true"
+env_map["HBOX_OPTIONS_ALLOW_LOCAL_LOGIN"] = "true"
+env_map["HBOX_OPTIONS_TRUST_PROXY"] = "false"
+
+fd_out = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd_out, "w", encoding="utf-8") as fh:
+    json.dump(env_map, fh)
+    fh.flush()
+    os.fsync(fh.fileno())
+PYEOF
+
+        # Launch temporary HomeBox directly (no shell-function wrapper around '&')
+        # under setsid (new session/pgrp, detached from root's controlling terminal)
+        # and env -i BEFORE privilege drop so $! IS the HomeBox PID, PGID, and SID.
+        # After privilege drop and before execve, set prctl(PR_SET_PDEATHSIG, SIGKILL)
+        # and re-check getppid() so SIGKILLing the installer immediately kills the seed.
+        local _priv_bin="" _setsid_bin="" _hb_uid="" _hb_gid=""
+        local _py_exec='import ctypes, json, os, signal, sys; libc = ctypes.CDLL(None, use_errno=True); libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]; libc.prctl.restype = ctypes.c_int; (libc.prctl(1, int(signal.SIGKILL), 0, 0, 0) == 0) or sys.exit(1); (os.getppid() == int(sys.argv[3], 10)) or sys.exit(1); e = json.load(sys.stdin); d = os.open(os.devnull, os.O_RDONLY); os.dup2(d, 0); os.close(d); os.chdir(sys.argv[2]); os.execve(sys.argv[1], [sys.argv[1]], e)'
+        if ! _setsid_bin="$(command -v setsid 2>/dev/null)" || [[ -z "$_setsid_bin" ]]; then
+            print_error "Required utility 'setsid' (util-linux) is missing; cannot start temporary ${APP_LABEL} seeding instance."
+            exit 1
+        fi
+        if ! _priv_bin="$(command -v setpriv 2>/dev/null)" || [[ -z "$_priv_bin" ]]; then
+            print_error "Required utility 'setpriv' (util-linux) is missing; cannot start temporary ${APP_LABEL} seeding instance."
+            exit 1
+        fi
+        _hb_uid="$(id -u "$APP_USER")"
+        _hb_gid="$(id -g "$APP_USER")"
+        if [[ ! "$_hb_uid" =~ ^[0-9]+$ || ! "$_hb_gid" =~ ^[0-9]+$ ]] || (( 10#$_hb_uid == 0 || 10#$_hb_gid == 0 )); then
+            print_error "Refusing to start temporary ${APP_LABEL} seeding instance with invalid or root UID/GID (${_hb_uid:-empty}:${_hb_gid:-empty})."
+            exit 1
+        fi
+        local _parent_pid="$BASHPID"
+        "$_setsid_bin" env -i \
+            PATH="/usr/sbin:/usr/bin:/sbin:/bin" \
+            HOME="$APP_DATA_DIR" \
+            LC_ALL="C" \
+            "$_priv_bin" --reuid="$_hb_uid" --regid="$_hb_gid" --clear-groups --no-new-privs -- \
+            python3 -I -c "$_py_exec" "$APP_BINARY" "$APP_DATA_DIR" "$_parent_pid" \
+            < "$seed_env_json" >"$server_log" 2>&1 &
+        seed_pid=$!
+
+        local max_ticks=$(( READINESS_ATTEMPTS * 5 ))
+        (( max_ticks >= 20 )) || max_ticks=20
+        local tick=0 ready=0
+        for (( tick = 1; tick <= max_ticks; tick++ )); do
+            if ! kill -0 "$seed_pid" 2>/dev/null; then
+                if [[ -s "$server_log" ]]; then
+                    af_logged cat "$server_log"
+                fi
+                print_error "Temporary ${APP_LABEL} Unix-socket seeding instance exited before becoming ready; rolling back."
+                exit 1
+            fi
+            if [[ -L "$seed_sock" ]]; then
+                print_error "Refusing symlinked ${APP_LABEL} Unix seeding socket: ${seed_sock}; rolling back."
+                exit 1
+            fi
+            if [[ -S "$seed_sock" && ! -L "$seed_sock" ]]; then
+                if ! verify_homebox_seed_socket_owner "$seed_sock"; then
+                    print_error "Refusing ${APP_LABEL} Unix seeding socket with unexpected owner or type: ${seed_sock}; rolling back."
+                    exit 1
+                fi
+                if curl --disable --noproxy '*' --unix-socket "$seed_sock" \
+                    -fsS --connect-timeout 2 --max-time 5 \
+                    "http://localhost/api/v1/status" -o "$status_file" 2>/dev/null; then
+                    if python3 -I - "$status_file" <<'PYEOF'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit(1)
+if data.get("health") is not True:
+    raise SystemExit(1)
+if str(data.get("title", "")).lower() != "homebox":
+    raise SystemExit(1)
+if data.get("allowRegistration") is not True:
+    raise SystemExit(1)
+PYEOF
+                    then
+                        ready=1
+                        break
+                    fi
+                fi
+            fi
+            sleep 0.2 2>/dev/null || sleep 1
+        done
+
+        rm -f -- "$seed_env_json"
+
+        if [[ "$ready" -ne 1 ]]; then
+            if [[ -s "$server_log" ]]; then
+                af_logged cat "$server_log"
+            fi
+            print_error "Temporary ${APP_LABEL} Unix-socket seeding instance did not become ready after ${READINESS_ATTEMPTS} attempts; rolling back."
+            exit 1
+        fi
+
+        if [[ ! -S "$seed_sock" || -L "$seed_sock" ]] || ! verify_homebox_seed_socket_owner "$seed_sock"; then
+            print_error "Refusing ${APP_LABEL} Unix seeding socket before registration (missing, symlinked, or unexpected owner): ${seed_sock}; rolling back."
+            exit 1
+        fi
+
+        AF_HB_NAME="$ADMIN_NAME" AF_HB_EMAIL="$ADMIN_EMAIL" AF_HB_PASS="$ADMIN_PASS" \
+            python3 -I - "$payload_file" <<'PYEOF'
+import json, os, sys
+
+payload = {
+    "name": os.environ.pop("AF_HB_NAME"),
+    "email": os.environ.pop("AF_HB_EMAIL"),
+    "password": os.environ.pop("AF_HB_PASS"),
+}
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh)
+    fh.flush()
+    os.fsync(fh.fileno())
+PYEOF
+
+        local http_code="" curl_rc=0
+        http_code="$(curl --disable --noproxy '*' --unix-socket "$seed_sock" \
+            -sS --connect-timeout 5 --max-time 15 \
+            -X POST -H 'Content-Type: application/json' \
+            --data-binary "@${payload_file}" \
+            -o "$resp_file" -w '%{http_code}' \
+            "http://localhost/api/v1/users/register" 2>/dev/null)" || curl_rc=$?
+
+        rm -f -- "$payload_file"
+
+        if [[ "$curl_rc" -ne 0 ]]; then
+            print_error "Failed to reach ${APP_LABEL} Unix-socket registration endpoint during seeding (curl exit ${curl_rc}); rolling back."
+            exit 1
+        fi
+        case "$http_code" in
+            200|201|204)
+                log_info "Registered initial ${APP_LABEL} account '${ADMIN_EMAIL}' over private Unix socket."
+                ;;
+            403)
+                print_error "${APP_LABEL} registration endpoint returned HTTP 403 during seeding (registration unexpectedly closed); rolling back."
+                exit 1
+                ;;
+            409)
+                print_error "${APP_LABEL} registration endpoint returned HTTP 409 during seeding (user already exists); rolling back."
+                exit 1
+                ;;
+            500)
+                print_error "${APP_LABEL} registration endpoint returned HTTP 500 during seeding (duplicate user or registration failure); rolling back."
+                exit 1
+                ;;
+            *)
+                print_error "${APP_LABEL} initial user registration failed during seeding (HTTP ${http_code}); rolling back."
+                exit 1
+                ;;
+        esac
+
+        # Stop temporary seeding process group cleanly so SQLite flushes before verification,
+        # and fail closed if the seed process or any homebox-owned process survives.
+        if ! stop_seed_process_group "$seed_pid"; then
+            seed_pid=""
+            exit 1
+        fi
+        seed_pid=""
+        if ! stop_homebox_user_processes; then
+            print_error "Processes owned by '${APP_USER}' remained running after stopping temporary ${APP_LABEL} seeding instance; rolling back."
+            exit 1
+        fi
+
+        if [[ -s "$server_log" ]]; then
+            af_logged cat "$server_log"
+        fi
+    )
+}
+
+verify_homebox_seeded_db() {
+    local db_path="$1" expected_email="$2"
+    if ! python3 -I - "$db_path" "$expected_email" <<'PYEOF'
+import os, sqlite3, stat, sys
+from urllib.parse import quote
+
+db_path, expected_email = sys.argv[1:3]
+st = os.lstat(db_path)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0:
+    raise SystemExit(f"Unsafe or empty HomeBox SQLite database after seeding: {db_path}")
+
+uri = "file:" + quote(db_path, safe="/") + "?mode=ro"
+conn = sqlite3.connect(uri, uri=True, timeout=10)
+try:
+    cur = conn.cursor()
+    tbl = cur.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+    ).fetchone()
+    if tbl is None:
+        raise SystemExit("HomeBox SQLite database missing 'users' table after seeding")
+    total = cur.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    matched = cur.execute(
+        "SELECT COUNT(*) FROM users WHERE lower(email) = lower(?)",
+        (expected_email,),
+    ).fetchone()[0]
+    if total != 1 or matched != 1:
+        raise SystemExit(
+            f"Post-seeding DB verification failed: expected users count=1 matching {expected_email!r}, found total={total}, matched={matched}"
+        )
+finally:
+    conn.close()
+PYEOF
+    then
+        print_error "Post-seeding SQLite verification failed for ${APP_LABEL} database at ${db_path}; rolling back."
+        exit 1
+    fi
+}
+
+if [[ "$SEED_ADMIN" -eq 1 ]]; then
+    report_progress 75 "Seeding initial ${APP_LABEL} account (${ADMIN_EMAIL}) over private Unix socket..."
+    seed_homebox_initial_user_via_unix_socket
+    unset ADMIN_PASS
+
+    verify_homebox_seeded_db "$DB_FILE" "$ADMIN_EMAIL"
+
+    for _db_part in "$DB_FILE" "${DB_FILE}-wal" "${DB_FILE}-shm"; do
+        if [[ -e "$_db_part" || -L "$_db_part" ]]; then
+            ensure_homebox_file_perms_safe "$_db_part" "$APP_USER" "$APP_GROUP" 0600
+        fi
+    done
+    unset _db_part
+else
+    unset ADMIN_PASS
+fi
+
+RW_PATHS="$APP_DATA_DIR"
+for _rw_cand in "$DB_PARENT" "$STORAGE_BASE_DIR" "$EFFECTIVE_STORAGE_DIR"; do
+    [[ -n "$_rw_cand" ]] || continue
+    if [[ "$_rw_cand" == "$APP_DATA_DIR" || "$_rw_cand" == "${APP_DATA_DIR}/"* ]]; then
+        continue
+    fi
+    if [[ "$_rw_cand" == "${STORAGE_BASE_DIR}/"* && " ${RW_PATHS} " == *" ${STORAGE_BASE_DIR} "* ]]; then
+        continue
+    fi
+    if [[ " ${RW_PATHS} " != *" ${_rw_cand} "* ]]; then
+        RW_PATHS="${RW_PATHS} ${_rw_cand}"
+    fi
+done
+unset _rw_cand
+
+report_progress 80 "Installing and starting ${SERVICE_NAME}.service on ${BIND_HOST}:${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=${APP_LABEL} Home Inventory and Asset Tracker (AetherFlow Managed)
+Documentation=https://homebox.software
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_GROUP}
+WorkingDirectory=${APP_DATA_DIR}
+EnvironmentFile=${ENV_FILE}
+ExecStart=${APP_BINARY}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+DevicePolicy=closed
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=${RW_PATHS}
+ReadOnlyPaths=${APP_INSTALL_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Before starting the service, ensure no foreign process is listening on our target port/address.
+_prestart_listener_rc=0
+homebox_port_has_listener "$APP_PORT" "$PREFLIGHT_CONNECT_ADDR" || _prestart_listener_rc=$?
+if (( _prestart_listener_rc != 1 )); then
+    print_error "Refusing to start ${SERVICE_NAME}.service: a foreign process is already listening on ${PREFLIGHT_CONNECT_ADDR}:${APP_PORT}; rolling back."
+    exit 1
+fi
+unset _prestart_listener_rc
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+EFFECTIVE_NET="$(safe_config_python "$ENV_FILE" "$APP_PORT" <<'PYEOF'
+import re, sys
+
+raw = safe_read_text(sys.argv[1], max_bytes=262144)
+fallback_port = sys.argv[2]
+host = "127.0.0.1"
+port = fallback_port
+# Mirror upstream HomeBox conf.go default (AllowRegistration defaults to true when omitted).
+allow_reg = "true"
+GO_TRUE = frozenset(("1", "t", "T", "TRUE", "true", "True"))
+GO_FALSE = frozenset(("0", "f", "F", "FALSE", "false", "False"))
+for line in raw.splitlines():
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in stripped:
+        continue
+    k, v = stripped.split("=", 1)
+    k = k.strip()
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+        v = v[1:-1]
+    if k == "HBOX_WEB_HOST" and v:
+        host = v
+    elif k == "HBOX_WEB_PORT" and v:
+        port = v
+    elif k == "HBOX_OPTIONS_ALLOW_REGISTRATION" and v:
+        if v in GO_TRUE:
+            allow_reg = "true"
+        elif v in GO_FALSE:
+            allow_reg = "false"
+        else:
+            raise ValueError("Invalid configured HomeBox HBOX_OPTIONS_ALLOW_REGISTRATION")
+
+if not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]+", host):
+    raise ValueError("Invalid configured HomeBox HBOX_WEB_HOST")
+if not re.fullmatch(r"[0-9]{1,5}", port):
+    raise ValueError("Invalid configured HomeBox HBOX_WEB_PORT")
+port_num = int(port, 10)
+if not (1024 <= port_num <= 65535):
+    raise ValueError("Invalid configured HomeBox HBOX_WEB_PORT")
+print(host)
+print(port_num)
+print(allow_reg)
+PYEOF
+)"
+{
+    IFS= read -r EFFECTIVE_HOST
+    IFS= read -r EFFECTIVE_PORT
+    IFS= read -r EFFECTIVE_ALLOW_REG
+} <<< "$EFFECTIVE_NET"
+export AF_APP_PORT="$EFFECTIVE_PORT"
+
+PROBE_HOST=""
+PROBE_CONNECT_ADDR=""
+{
+    IFS= read -r PROBE_HOST
+    IFS= read -r PROBE_CONNECT_ADDR
+} < <(homebox_probe_host_parts "$EFFECTIVE_HOST")
+
+if [[ "$PROBE_HOST" == "127.0.0.1" ]]; then
+    READINESS_TARGET="/api/v1/status"
+else
+    READINESS_TARGET="http://${PROBE_HOST}:${EFFECTIVE_PORT}/api/v1/status"
+fi
+
+report_progress 90 "Waiting for ${APP_LABEL} readiness..."
+wait_for_service_ready "$SERVICE_NAME" "$EFFECTIVE_PORT" "$READINESS_TARGET" "$READINESS_ATTEMPTS"
+
+# Verify strict listener ownership (every TCP listener that could accept
+# PROBE_CONNECT_ADDR:EFFECTIVE_PORT belongs exclusively to af-homebox.service)
+# before trusting live /api/v1/status responses.
+if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$EFFECTIVE_PORT" "$PROBE_CONNECT_ADDR"; then
+    print_error "Refusing ${APP_LABEL} live status verification: listener on ${PROBE_CONNECT_ADDR}:${EFFECTIVE_PORT} is not exclusively owned by ${SERVICE_NAME}.service (foreign listener detected); rolling back."
+    exit 1
+fi
+
+# Always verify registration lockdown against the live /api/v1/status endpoint
+# whenever the intended registration policy is false (fresh install, update, or reinstall).
+VERIFY_LOCKDOWN=0
+if [[ "$INTENDED_ALLOW_REG" == "false" || "$EFFECTIVE_ALLOW_REG" == "false" ]]; then
+    VERIFY_LOCKDOWN=1
+fi
+
+LIVE_STATUS_FILE="${WORK_DIR}/live-status.json"
+if ! curl --disable --noproxy '*' -fsS --connect-timeout 5 --max-time 10 \
+    "http://${PROBE_HOST}:${EFFECTIVE_PORT}/api/v1/status" -o "$LIVE_STATUS_FILE" 2>/dev/null; then
+    print_error "Failed to query ${APP_LABEL} /api/v1/status on ${PROBE_HOST}:${EFFECTIVE_PORT} after service start; rolling back."
+    exit 1
+fi
+LIVE_ALLOW_REG=""
+if ! LIVE_ALLOW_REG="$(python3 -I - "$LIVE_STATUS_FILE" "$VERIFY_LOCKDOWN" <<'PYEOF'
+import json, sys
+
+status_path, verify_lockdown_raw = sys.argv[1:3]
+verify_lockdown = verify_lockdown_raw == "1"
+
+with open(status_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit("Unexpected /api/v1/status payload (not a JSON object)")
+if data.get("health") is not True:
+    raise SystemExit(f"HomeBox /api/v1/status reported unhealthy: {data.get('health')!r}")
+if str(data.get("title", "")).lower() != "homebox":
+    raise SystemExit(f"Unexpected service responding on HomeBox port: title={data.get('title')!r}")
+if "allowRegistration" not in data or not isinstance(data.get("allowRegistration"), bool):
+    raise SystemExit(
+        f"Missing or non-boolean allowRegistration in /api/v1/status: {data.get('allowRegistration')!r}"
+    )
+live_allow_reg = data["allowRegistration"]
+if verify_lockdown and live_allow_reg is not False:
+    raise SystemExit(
+        f"Expected allowRegistration=false on live HomeBox status, got {live_allow_reg!r}"
+    )
+print("true" if live_allow_reg else "false")
+PYEOF
+)"; then
+    print_error "Live ${APP_LABEL} /api/v1/status verification failed (expected healthy HomeBox with registration lockdown=${VERIFY_LOCKDOWN}); rolling back."
+    exit 1
+fi
+
+finish_app_archive_update "$SERVICE_NAME" "$EFFECTIVE_PORT" "$READINESS_TARGET"
+
+# Re-verify strict listener ownership right before publishing version receipts and lock.
+if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$EFFECTIVE_PORT" "$PROBE_CONNECT_ADDR"; then
+    print_error "Refusing to finalize ${APP_LABEL} install: listener on ${PROBE_CONNECT_ADDR}:${EFFECTIVE_PORT} is not exclusively owned by ${SERVICE_NAME}.service (foreign listener detected); rolling back."
+    exit 1
+fi
+
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+rm -rf -- "${WORK_DIR:-}"
+WORK_DIR=""
+
+if [[ "$SEED_ADMIN" -eq 1 ]]; then
+    _seed_verb="installed"
+    [[ "$FRESH_INSTALL" -eq 1 ]] || _seed_verb="reseeded"
+    if [[ "$LIVE_ALLOW_REG" == "true" ]]; then
+        report_progress 100 "${APP_LABEL} ${HOMEBOX_VERSION} ${_seed_verb} on ${EFFECTIVE_HOST}:${EFFECTIVE_PORT} (login email: ${ADMIN_EMAIL}; live registration=true [OPEN] — set HBOX_OPTIONS_ALLOW_REGISTRATION=false in ${ENV_FILE} and restart ${SERVICE_NAME} to close)."
+    else
+        report_progress 100 "${APP_LABEL} ${HOMEBOX_VERSION} ${_seed_verb} on ${EFFECTIVE_HOST}:${EFFECTIVE_PORT} (login email: ${ADMIN_EMAIL}; live registration=false — set HBOX_OPTIONS_ALLOW_REGISTRATION=true in ${ENV_FILE} and restart ${SERVICE_NAME} to open)."
+    fi
+    unset _seed_verb
+elif [[ "$FRESH_INSTALL" -eq 1 ]]; then
+    report_progress 100 "${APP_LABEL} ${HOMEBOX_VERSION} installed on ${EFFECTIVE_HOST}:${EFFECTIVE_PORT} (live registration=${LIVE_ALLOW_REG} [OPEN]; register the first user in the web UI, then set HBOX_OPTIONS_ALLOW_REGISTRATION=false in ${ENV_FILE} and restart ${SERVICE_NAME})."
+else
+    report_progress 100 "${APP_LABEL} ${HOMEBOX_VERSION} ${AF_PACKAGE_ACTION} complete on ${EFFECTIVE_HOST}:${EFFECTIVE_PORT} (live registration=${LIVE_ALLOW_REG}; manage via HBOX_OPTIONS_ALLOW_REGISTRATION in ${ENV_FILE} and restart ${SERVICE_NAME})."
+fi
+log_info "${PACKAGE_NAME} (${HOMEBOX_VERSION}) ${AF_PACKAGE_ACTION} complete."

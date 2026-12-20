@@ -1,0 +1,264 @@
+#!/bin/bash
+#
+# [AetherFlow Remove Script - Houndarr]
+# Stops and removes af-houndarr.service and /opt/houndarr while retaining
+# /var/lib/houndarr, /etc/houndarr, backups, and the houndarr system account
+# unless DELETE_DATA=true is explicitly set.
+#
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="houndarr"
+APP_LABEL="Houndarr"
+SERVICE_NAME="af-houndarr"
+APP_USER="houndarr"
+BUILD_USER="houndarr-build"
+INSTALL_DIR="/opt/houndarr"
+DATA_DIR="/var/lib/houndarr"
+CONFIG_DIR="/etc/houndarr"
+LOCK_PATH="/run/lock/aetherflow-houndarr.lock"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# Acquire the same mutex lock used by installpackage-houndarr.
+if [[ -L /run/lock || -L "$LOCK_PATH" ]]; then
+    print_error "Refusing symlinked lock path: ${LOCK_PATH}"
+    exit 1
+fi
+mkdir -p /run/lock
+exec 9>"$LOCK_PATH"
+flock -n 9 || { print_error "Another Houndarr operation is running."; exit 1; }
+
+log_info "Starting ${APP_LABEL} removal (DELETE_DATA=${DELETE_DATA:-false})..."
+report_progress 15 "Stopping and removing ${SERVICE_NAME}.service..."
+purge_systemd_unit "$SERVICE_NAME" 9>&-
+
+report_progress 50 "Removing ${APP_LABEL} application tree and virtualenv..."
+safe_rm_rf "$INSTALL_DIR"
+
+# Remove any orphaned root-owned (non-symlink) staging/build directories left by interrupted installs.
+LC_ALL=C python3 -I - "$(dirname "$INSTALL_DIR")" <<'PYSWEEP' 9>&-
+import os, shutil, stat, sys
+
+parent = os.path.abspath(sys.argv[1])
+if not os.path.isdir(parent) or os.path.islink(parent):
+    raise SystemExit(0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+expected_uid = 0 if os.geteuid() == 0 else os.geteuid()
+fd = os.open(parent, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+try:
+    for entry in os.listdir(fd):
+        if not (entry.startswith(".houndarr-build.") or entry.startswith(".houndarr-stage.")):
+            continue
+        try:
+            st = os.lstat(entry, dir_fd=fd)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != expected_uid:
+            continue
+        shutil.rmtree(os.path.join(parent, entry))
+finally:
+    os.close(fd)
+PYSWEEP
+
+VERIFIED_BUILD_UID=""
+resolve_verified_build_user_uid() {
+    VERIFIED_BUILD_UID=""
+    local target_user="$1"
+    if [[ -z "$target_user" || "$target_user" == "root" || "$target_user" == "$APP_USER" ]]; then
+        print_warn "Skipping build-user cleanup for invalid username '${target_user}'."
+        return 1
+    fi
+    local id_uid="" app_uid="" pw_entry="" out=""
+    id_uid="$(id -u "$target_user" 2>/dev/null || true)"
+    app_uid="$(id -u "$APP_USER" 2>/dev/null || true)"
+    pw_entry="$(getent passwd "$target_user" 2>/dev/null || true)"
+    local check_py='
+import sys
+
+target_user, app_user, id_uid_s, app_uid_s, pw_entry, login_defs_path = sys.argv[1:7]
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    raise SystemExit(1)
+
+if not pw_entry or not id_uid_s.isdigit():
+    fail(f"could not resolve numeric UID for build user {target_user!r}")
+
+pw_lines = [ln for ln in pw_entry.splitlines() if ln.strip()]
+if len(pw_lines) != 1:
+    fail(f"ambiguous getent passwd entry for build user {target_user!r}")
+
+fields = pw_lines[0].split(":")
+if len(fields) < 7 or fields[0] != target_user or not fields[2].isdigit():
+    fail(f"malformed passwd entry for build user {target_user!r}")
+
+uid = int(fields[2], 10)
+if int(id_uid_s, 10) != uid:
+    fail(f"UID mismatch for build user {target_user!r} (id={id_uid_s}, passwd={uid})")
+
+if uid == 0:
+    fail(f"refusing root UID 0 for build user {target_user!r}")
+if uid == 65534:
+    fail(f"refusing nobody UID 65534 for build user {target_user!r}")
+if app_uid_s.isdigit() and uid == int(app_uid_s, 10):
+    fail(f"refusing build user {target_user!r} sharing UID {uid} with {app_user!r}")
+
+sys_uid_min = None
+sys_uid_max = None
+uid_min = None
+try:
+    with open(login_defs_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                continue
+            k, v = parts[0], int(parts[1], 10)
+            if k == "SYS_UID_MIN":
+                sys_uid_min = v
+            elif k == "SYS_UID_MAX":
+                sys_uid_max = v
+            elif k == "UID_MIN":
+                uid_min = v
+except OSError:
+    pass
+
+if sys_uid_min is None:
+    sys_uid_min = 100
+if sys_uid_max is None:
+    sys_uid_max = (uid_min - 1) if (uid_min is not None and uid_min > 1) else 999
+if sys_uid_min < 1 or sys_uid_max < sys_uid_min:
+    sys_uid_min, sys_uid_max = 100, 999
+
+if not (sys_uid_min <= uid <= sys_uid_max):
+    fail(f"UID {uid} for build user {target_user!r} is outside SYS_UID_MIN..SYS_UID_MAX ({sys_uid_min}..{sys_uid_max})")
+
+matching_users = []
+for raw in sys.stdin.read().splitlines():
+    if not raw.strip():
+        continue
+    parts = raw.split(":")
+    if len(parts) >= 3 and parts[2].isdigit() and int(parts[2], 10) == uid:
+        matching_users.append(parts[0])
+
+if len(matching_users) != 1 or matching_users[0] != target_user:
+    fail(f"UID {uid} for build user {target_user!r} is not unique in getent passwd (matches: {matching_users})")
+
+print(uid)
+'
+    if ! out="$(getent passwd 2>/dev/null | LC_ALL=C python3 -I -c "$check_py" "$target_user" "$APP_USER" "$id_uid" "$app_uid" "$pw_entry" "/etc/login.defs" 2>&1)"; then
+        print_warn "Skipping build-user process kill/sweep for '${target_user}': ${out}"
+        return 1
+    fi
+    if [[ ! "$out" =~ ^[1-9][0-9]*$ ]]; then
+        print_warn "Skipping build-user process kill/sweep for '${target_user}': invalid resolved UID '${out}'."
+        return 1
+    fi
+    VERIFIED_BUILD_UID="$out"
+    return 0
+}
+
+kill_build_user_by_uid() {
+    local target_uid="$1" attempt=0
+    [[ "$target_uid" =~ ^[1-9][0-9]*$ ]] || return 0
+    if command -v pkill >/dev/null 2>&1; then
+        for ((attempt = 1; attempt <= 10; attempt++)); do
+            pkill -KILL -U "$target_uid" >/dev/null 2>&1 9>&- || true
+            pkill -KILL -u "$target_uid" >/dev/null 2>&1 9>&- || true
+            if command -v pgrep >/dev/null 2>&1; then
+                if ! pgrep -U "$target_uid" >/dev/null 2>&1 9>&- && ! pgrep -u "$target_uid" >/dev/null 2>&1 9>&-; then
+                    return 0
+                fi
+            else
+                return 0
+            fi
+            sleep 0.2 9>&- || true
+        done
+    fi
+}
+
+# Always clean up any leftover throwaway CSS build user (regardless of DELETE_DATA),
+# strictly verifying it matches the throwaway profile and safe system UID constraints
+# before removing processes, crontabs, temp files, and the account itself.
+if id -u "$BUILD_USER" >/dev/null 2>&1; then
+    _build_pw="$(getent passwd "$BUILD_USER" 2>/dev/null || true)"
+    _build_home="$(printf '%s' "$_build_pw" | awk -F: '{print $6}')"
+    _build_shell="$(printf '%s' "$_build_pw" | awk -F: '{print $7}')"
+    if [[ "$_build_home" == "/nonexistent" && ( "$_build_shell" == "/usr/sbin/nologin" || "$_build_shell" == "/sbin/nologin" || "$_build_shell" == "/bin/false" ) ]]; then
+        if resolve_verified_build_user_uid "$BUILD_USER"; then
+            _build_uid="$VERIFIED_BUILD_UID"
+            kill_build_user_by_uid "$_build_uid"
+            if command -v crontab >/dev/null 2>&1; then
+                crontab -r -u "$BUILD_USER" >/dev/null 2>&1 9>&- || true
+            fi
+            _sweep_roots=(/tmp /var/tmp /dev/shm /run/lock /dev/mqueue /var/crash)
+            for _sweep_dir in "${_sweep_roots[@]}"; do
+                [[ -n "$_sweep_dir" && -d "$_sweep_dir" && ! -L "$_sweep_dir" ]] || continue
+                find -P "$_sweep_dir" -mindepth 1 -maxdepth 8 -xdev -uid "$_build_uid" -delete 2>/dev/null 9>&- || true
+            done
+            unset _sweep_roots
+            kill_build_user_by_uid "$_build_uid"
+            if ! userdel "$BUILD_USER" >/dev/null 2>&1 9>&-; then
+                print_warn "Failed to remove throwaway build user '${BUILD_USER}'; manual cleanup may be required."
+            fi
+            groupdel "$BUILD_USER" >/dev/null 2>&1 9>&- || true
+        fi
+    fi
+    unset _build_pw _build_home _build_shell _build_uid _sweep_dir
+fi
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 75 "Purging ${APP_LABEL} data, configuration, backups, and system user..."
+    log_info "DELETE_DATA=true: Purging ${DATA_DIR}, ${CONFIG_DIR}, backups, and account ${APP_USER}."
+    if declare -F purge_app_archive_backups >/dev/null 2>&1; then
+        purge_app_archive_backups "$SERVICE_NAME" "$INSTALL_DIR"
+        purge_app_archive_backups "$PACKAGE_NAME" "$INSTALL_DIR"
+    fi
+    if declare -F purge_app_backups >/dev/null 2>&1; then
+        purge_app_backups "$PACKAGE_NAME"
+    fi
+    safe_rm_rf "$DATA_DIR" "$CONFIG_DIR"
+    purge_system_user "$APP_USER"
+else
+    report_progress 75 "Retaining ${APP_LABEL} data, configuration, and account..."
+    log_info "Retaining ${DATA_DIR}, ${CONFIG_DIR}, backups, and account ${APP_USER} (DELETE_DATA!=true)."
+fi
+
+af_logged systemctl daemon-reload 9>&-
+
+report_progress 90 "Updating installation lock state..."
+remove_lock "$PACKAGE_NAME" 9>&-
+exec 9>&-
+
+report_progress 100 "${APP_LABEL} removed."
+log_info "${PACKAGE_NAME} removed successfully."

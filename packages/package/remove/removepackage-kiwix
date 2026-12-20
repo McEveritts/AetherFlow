@@ -1,0 +1,182 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Kiwix
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="kiwix"
+SERVICE_NAME="af-kiwix"
+export LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "${SERVICE_NAME}"
+
+report_progress 55 "Removing Kiwix runtime binaries..."
+safe_rm_rf /opt/kiwix
+
+kiwix_purge_state_dir() {
+    local target="$1" preserved_output="" line="" mount_path=""
+    if [[ ! -e "$target" && ! -L "$target" ]]; then
+        return 0
+    fi
+    validate_config_paths "$(dirname "$target")/.af-remove-check" || return 1
+    if [[ -L "$target" ]]; then
+        safe_rm_rf "$target"
+        return $?
+    fi
+    if ! command -v mountpoint >/dev/null 2>&1; then
+        print_error "mountpoint command unavailable; refusing to purge ${target}."
+        return 1
+    fi
+    if mountpoint -q -- "$target"; then
+        print_warn "Leaving mount point ${target} and its contents untouched during purge."
+        return 0
+    fi
+
+    preserved_output="$(python3 -I - "$target" <<'PYEOF'
+import os, pathlib, stat, subprocess, sys
+
+raw_target = sys.argv[1].rstrip("/")
+p = pathlib.PurePosixPath(raw_target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Refusing unsafe purge path: {raw_target}")
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+DIR_FLAGS = os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+
+def is_mount_point(path, st=None, parent_dev=None):
+    if st is not None and parent_dev is not None and st.st_dev != parent_dev:
+        return True
+    res = subprocess.run(
+        ["mountpoint", "-q", "--", path],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # util-linux mountpoint returns 0 if the path is a mountpoint, and non-zero
+    # (1 on older versions, 32 on util-linux >= 2.39) if it is not a mountpoint.
+    return res.returncode == 0
+
+preserved_mounts = []
+
+def purge_dir(dir_fd, dir_path, dir_dev):
+    has_preserved = False
+    for name in sorted(os.listdir(dir_fd)):
+        child_path = f"{dir_path}/{name}"
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            os.unlink(name, dir_fd=dir_fd)
+            continue
+        if is_mount_point(child_path, st=st, parent_dev=dir_dev):
+            preserved_mounts.append(child_path)
+            has_preserved = True
+            continue
+        child_fd = os.open(name, DIR_FLAGS, dir_fd=dir_fd)
+        try:
+            child_st = os.fstat(child_fd)
+            if is_mount_point(child_path, st=child_st, parent_dev=dir_dev):
+                preserved_mounts.append(child_path)
+                has_preserved = True
+                continue
+            child_has_preserved = purge_dir(child_fd, child_path, child_st.st_dev)
+        finally:
+            os.close(child_fd)
+        if child_has_preserved:
+            has_preserved = True
+        else:
+            os.rmdir(name, dir_fd=dir_fd)
+    return has_preserved
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    parts = [part for part in p.parts[1:] if part and part != "."]
+    for part in parts[:-1]:
+        nxt_fd = os.open(part, DIR_FLAGS, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    leaf = parts[-1]
+    parent_st = os.fstat(cur_fd)
+    try:
+        leaf_st = os.lstat(leaf, dir_fd=cur_fd)
+    except FileNotFoundError:
+        sys.exit(0)
+    if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISDIR(leaf_st.st_mode):
+        os.unlink(leaf, dir_fd=cur_fd)
+        sys.exit(0)
+    if is_mount_point(raw_target, st=leaf_st, parent_dev=parent_st.st_dev):
+        print(f"PRESERVED:{raw_target}")
+        sys.exit(0)
+    target_fd = os.open(leaf, DIR_FLAGS, dir_fd=cur_fd)
+    try:
+        target_st = os.fstat(target_fd)
+        if is_mount_point(raw_target, st=target_st, parent_dev=parent_st.st_dev):
+            print(f"PRESERVED:{raw_target}")
+            sys.exit(0)
+        has_preserved = purge_dir(target_fd, raw_target, target_st.st_dev)
+    finally:
+        os.close(target_fd)
+    if not has_preserved:
+        os.rmdir(leaf, dir_fd=cur_fd)
+    for mp in preserved_mounts:
+        print(f"PRESERVED:{mp}")
+finally:
+    os.close(cur_fd)
+PYEOF
+    )" || return 1
+
+    while IFS= read -r line; do
+        [[ "$line" == PRESERVED:* ]] || continue
+        mount_path="${line#PRESERVED:}"
+        print_warn "Leaving mount point ${mount_path} and its contents untouched during purge; parent directory ${target} retained."
+    done <<< "$preserved_output"
+}
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging Kiwix data, configuration, backups, and system user (external ZIM directories and mount points untouched)..."
+    purge_app_archive_backups "${SERVICE_NAME}" "/opt/kiwix"
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/kiwix"
+    # Only purge AetherFlow-owned /var/lib/kiwix and /etc/kiwix; NEVER delete an
+    # operator-provided external AF_KIWIX_LIBRARY_DIR outside /var/lib/kiwix or
+    # descend into/delete any mount point under /var/lib/kiwix (such as /var/lib/kiwix/zim).
+    kiwix_purge_state_dir /var/lib/kiwix
+    safe_rm_rf /etc/kiwix
+    purge_system_user "kiwix" --keep-home
+else
+    report_progress 80 "Retaining /var/lib/kiwix (including ZIM files) and /etc/kiwix (DELETE_DATA!=true)..."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "Kiwix removed; library data and configuration retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

@@ -237,6 +237,84 @@ async fn runner_shutdown_drains_inflight_response_before_exiting() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn selfhosted_gap_units_keep_their_sandbox_hardening() {
+    use crate::sandbox_ops::render_systemd_sandbox_dropin;
+    let native_dropin = render_systemd_sandbox_dropin("native", "plexmediaserver", &[]);
+    let ollama_dropin = render_systemd_sandbox_dropin("native", "af-ollama.service", &[]);
+    assert!(ollama_dropin.contains("PrivateDevices=no"));
+    assert!(!ollama_dropin.contains("MemoryDenyWriteExecute=yes"));
+    assert!(ollama_dropin.contains("ProcSubset=all"));
+    assert!(ollama_dropin.contains("ProtectHome=yes"));
+
+    let photoprism_dropin = render_systemd_sandbox_dropin("native", "af-photoprism.service", &[]);
+    assert!(photoprism_dropin.contains("PrivateDevices=no"));
+    assert!(!photoprism_dropin.contains("MemoryDenyWriteExecute=yes"));
+    assert!(photoprism_dropin.contains("ProcSubset=all"));
+
+    let code_server_dropin = render_systemd_sandbox_dropin("node", "af-code-server.service", &[]);
+    assert!(code_server_dropin.contains("ProtectHome=yes"));
+    assert!(code_server_dropin.contains("ProcSubset=all"));
+    assert!(native_dropin.contains("ProtectHome=read-only"));
+    for unit in [
+        "af-homebox.service",
+        "af-opengist.service",
+        "af-readeck.service",
+        "af-glance.service",
+        "af-bitmagnet.service",
+        "af-actualbudget.service",
+    ] {
+        let dropin = render_systemd_sandbox_dropin("go", unit, &[]);
+        assert!(dropin.contains("ProtectHome=yes"), "{unit}");
+    }
+
+    // mumble-server: reset the vendor deny-list before the allow-list and keep ProtectHome=yes.
+    let mumble_dropin = render_systemd_sandbox_dropin("native", "mumble-server.service", &[]);
+    assert!(mumble_dropin.contains(
+        "\nRestrictAddressFamilies=\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n"
+    ));
+    assert!(mumble_dropin.contains("ProtectHome=yes"));
+    assert_eq!(
+        native_dropin.matches("RestrictAddressFamilies=").count(),
+        1,
+        "other units keep a single allow-list line"
+    );
+
+    let glance_dropin = render_systemd_sandbox_dropin("go", "af-glance.service", &[]);
+    assert!(glance_dropin.contains("ProcSubset=all"));
+    assert!(glance_dropin.contains("ProtectHome=yes"));
+
+    let owncast_dropin = render_systemd_sandbox_dropin("go", "af-owncast.service", &[]);
+    assert!(owncast_dropin.contains("ProcSubset=all"));
+    assert!(owncast_dropin.contains("MemoryDenyWriteExecute=yes"));
+    assert!(owncast_dropin.contains("ProtectHome=yes"));
+
+    let open_webui_dropin = render_systemd_sandbox_dropin("python", "af-open-webui.service", &[]);
+    assert!(open_webui_dropin.contains("ProcSubset=all"));
+
+    // MeTube, PhotoPrism and the other Tier 1 units set ProtectHome=true; the drop-in must not
+    // downgrade it.
+    for unit in [
+        "af-metube.service",
+        "af-photoprism.service",
+        "af-ntfy.service",
+        "af-gokapi.service",
+        "af-memos.service",
+        "af-miniflux.service",
+        "af-vikunja.service",
+        "af-open-webui.service",
+    ] {
+        let dropin = render_systemd_sandbox_dropin("native", unit, &[]);
+        assert!(dropin.contains("ProtectHome=yes"), "{unit}");
+    }
+
+    for unit in ["af-sshwifty.service", "af-nodered.service"] {
+        let dropin = render_systemd_sandbox_dropin("go", unit, &[]);
+        assert!(dropin.contains("ProtectHome=yes"), "{unit}");
+        assert!(dropin.contains("ProcSubset=pid"), "{unit}");
+    }
+}
+
 #[tokio::test]
 async fn test_handle_app_meta_extracts_retained_url_bases_and_rejects_malformed() {
     const ISOLATION_ENV: &str = "AF_RUNNER_URL_BASE_TEST_ISOLATED";
@@ -1424,6 +1502,22 @@ fn sandbox_dropin_writes_only_canonical_10_conf_removes_legacy_and_propagates_er
     }
 
     let _ = fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn selfhosted_gap_shared_media_units_get_group_writable_umask() {
+    use crate::sandbox_ops::render_systemd_sandbox_dropin;
+    for unit in ["af-kapowarr.service", "af-metube.service"] {
+        let rendered = render_systemd_sandbox_dropin("native", unit, &["/var/lib/app".into()]);
+        assert!(
+            rendered.contains("UMask=0002\n"),
+            "expected shared-media unit {unit} to get UMask=0002, got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("UMask=0077"),
+            "shared-media unit {unit} must not use UMask=0077"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -2621,5 +2715,36 @@ fn mchub_managed_unit_and_version_probe_certify_receipt_without_cli_flag() {
     let verified = resolve_verified_installed_version("mchub", &env_cfg);
     assert_eq!(verified.as_deref(), Some("0.1.5"));
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn auxiliary_listener_ports_reserve_goaccess_ws_and_mediamtx_protocol_ports() {
+    let root = env::temp_dir().join(format!("af-runner-aux-ports-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("install")).unwrap();
+    fs::create_dir_all(root.join("etc/goaccess")).unwrap();
+    fs::create_dir_all(root.join("etc/mediamtx")).unwrap();
+
+    // Nothing installed: nothing reserved, even if stale env files exist.
+    fs::write(
+        root.join("etc/goaccess/aetherflow.env"),
+        "AF_GOACCESS_WS_PORT=9511\n",
+    )
+    .unwrap();
+    assert!(crate::auxiliary_listener_reserved_ports("radarr", Some(&root)).is_empty());
+
+    // Installed GoAccess with a persisted override; MediaMTX installed with partial env.
+    fs::write(root.join("install/.goaccess.lock"), "").unwrap();
+    fs::write(root.join("install/.mediamtx.lock"), "").unwrap();
+    fs::write(
+        root.join("etc/mediamtx/mediamtx.env"),
+        "AF_MEDIAMTX_API_PORT=\"9502\"\nexport AF_MEDIAMTX_RTSP_PORT=9554\nAF_MEDIAMTX_SRT_PORT=99999\n",
+    )
+    .unwrap();
+    let ports = crate::auxiliary_listener_reserved_ports("radarr", Some(&root));
+    assert_eq!(
+        ports,
+        std::collections::BTreeSet::from([1936, 8189, 8503, 8890, 9502, 9511, 9554])
+    );
     let _ = fs::remove_dir_all(&root);
 }

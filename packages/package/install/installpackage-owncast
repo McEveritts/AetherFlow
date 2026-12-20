@@ -1,0 +1,3675 @@
+#!/bin/bash
+# AetherFlow Package Installer: Owncast
+# Web/Admin Port: 8505 (loopback 127.0.0.1 behind Apache gateway)
+# RTMP Ingest Port: 1935/tcp (0.0.0.0 or preserved operator bind + firewall open when
+#   AF_OWNCAST_EXPOSE_RTMP=1; 127.0.0.1 + firewall closed when AF_OWNCAST_EXPOSE_RTMP=0;
+#   configurable via AF_OWNCAST_RTMP_PORT and AF_OWNCAST_EXPOSE_RTMP=0|1)
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="owncast"
+SERVICE_NAME="af-owncast"
+BOOTSTRAP_UNIT_PREFIX="af-owncast-bootstrap"
+BOOTSTRAP_HOLDER_DIR="/run/af-owncast-bootstrap"
+BOOTSTRAP_SERVICE_NAME="${BOOTSTRAP_UNIT_PREFIX}-${$}"
+APP_USER="owncast"
+APP_DIR="/opt/owncast"
+APP_BINARY="${APP_DIR}/owncast"
+STATE_DIR="/var/lib/owncast"
+DATA_DIR="/var/lib/owncast/data"
+DB_FILE="${DATA_DIR}/owncast.db"
+CONFIG_DIR="/etc/owncast"
+ENV_FILE="${CONFIG_DIR}/owncast.env"
+CREDS_FILE="${CONFIG_DIR}/credentials"
+ACCOUNT_RECEIPT_FILE="${CONFIG_DIR}/.af-account-created"
+GUARD_DIR="/var/lib/aetherflow-guards"
+START_REFUSED_SENTINEL="${GUARD_DIR}/owncast.start-refused"
+LEGACY_START_REFUSED_SENTINEL="${CONFIG_DIR}/.af-start-refused"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+GITHUB_REPOSITORY="owncast/owncast"
+DEFAULT_WEB_PORT=8505
+DEFAULT_RTMP_PORT=1935
+WEB_HOST="127.0.0.1"
+# Ignore AF_PROC_ROOT / AF_CGROUP_ROOT outside isolated test fixtures (R3-7).
+PROC_ROOT="/proc"
+CGROUP_ROOT="/sys/fs/cgroup"
+if [[ -n "${AETHERFLOW_INSTALL_ROOT:-}" && "$STATE_DIR" == "${AETHERFLOW_INSTALL_ROOT%/}/"* ]]; then
+    PROC_ROOT="${AF_PROC_ROOT:-/proc}"
+    CGROUP_ROOT="${AF_CGROUP_ROOT:-/sys/fs/cgroup}"
+fi
+
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# Package-local GitHub curl wrapper ensuring `--disable` is ALWAYS the first curl
+# argument even when AF_GITHUB_TOKEN or GITHUB_TOKEN is set.
+owncast_github_curl() {
+    local _gh_token="${AF_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
+    if [[ -n "$_gh_token" && "$_gh_token" != *$'\n'* && "$_gh_token" != *$'\r'* && "$_gh_token" != *'"'* && "$_gh_token" != *'\\'* ]]; then
+        printf 'header = "Authorization: Bearer %s"\n' "$_gh_token" | curl --disable -K - "$@"
+    else
+        curl --disable "$@"
+    fi
+}
+
+owncast_validate_paths() {
+    local _path=""
+    for _path in \
+        "$APP_DIR" \
+        "$APP_BINARY" \
+        "$STATE_DIR" \
+        "$DATA_DIR" \
+        "$DB_FILE" \
+        "$CONFIG_DIR" \
+        "$ENV_FILE" \
+        "$CREDS_FILE" \
+        "$ACCOUNT_RECEIPT_FILE" \
+        "$GUARD_DIR" \
+        "$START_REFUSED_SENTINEL" \
+        "$LEGACY_START_REFUSED_SENTINEL" \
+        "$BOOTSTRAP_HOLDER_DIR" \
+        "$UNIT_PATH" \
+        "${UNIT_PATH}.d"; do
+        if [[ -L "$_path" ]]; then
+            print_error "Refusing symlinked Owncast path: ${_path}"
+            return 1
+        fi
+    done
+
+    validate_config_paths \
+        "${APP_DIR}/.af-version" \
+        "$ENV_FILE" \
+        "$CREDS_FILE" \
+        "$ACCOUNT_RECEIPT_FILE" \
+        "$START_REFUSED_SENTINEL" \
+        "$LEGACY_START_REFUSED_SENTINEL" \
+        "${BOOTSTRAP_HOLDER_DIR}/.af-dir-check" \
+        "$UNIT_PATH" \
+        "${STATE_DIR}/.af-dir-check" \
+        "${DATA_DIR}/.af-dir-check" \
+        "$DB_FILE" || return 1
+}
+
+owncast_validate_paths || exit 1
+
+valid_unprivileged_port() {
+    [[ "${1:-}" =~ ^[1-9][0-9]{3,4}$ ]] && (( 10#$1 >= 1024 && 10#$1 <= 65535 ))
+}
+
+owncast_parse_bool() {
+    local label="$1" raw="$2"
+    case "${raw,,}" in
+        1|true|yes|y|on) printf '1\n'; return 0 ;;
+        0|false|no|n|off) printf '0\n'; return 0 ;;
+        *)
+            print_error "Invalid ${label} value: ${raw} (expected 0/1 or false/true)."
+            return 1
+            ;;
+    esac
+}
+
+owncast_validate_password_quiet() {
+    local val="${1:-}"
+    OWNCAST_PW_CHECK="$val" python3 -I - <<'PYEOF'
+import os
+
+pw = os.environ.pop("OWNCAST_PW_CHECK", "")
+if not pw.strip():
+    raise SystemExit(1)
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in pw):
+    raise SystemExit(1)
+if pw in ("abc123", "adminadmin"):
+    raise SystemExit(1)
+PYEOF
+}
+
+owncast_validate_password() {
+    local label="$1" val="${2:-}"
+    if ! owncast_validate_password_quiet "$val"; then
+        print_error "${label} must be a non-empty, single-line password without control characters and cannot be a weak default ('abc123' or 'adminadmin')."
+        return 1
+    fi
+}
+
+owncast_validate_stream_key_quiet() {
+    local val="${1:-}"
+    OWNCAST_KEY_CHECK="$val" python3 -I - <<'PYEOF'
+import os
+
+key = os.environ.pop("OWNCAST_KEY_CHECK", "")
+if not key.strip():
+    raise SystemExit(1)
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+    raise SystemExit(1)
+if key == "abc123":
+    raise SystemExit(1)
+PYEOF
+}
+
+# Read a key from an environment file (e.g. owncast.env), stripping optional
+# `export `, surrounding whitespace, and matching single/double quotes.
+read_env_kv_value() {
+    local file="$1" key="$2"
+    [[ -f "$file" && ! -L "$file" ]] || return 0
+    python3 -I - "$file" "$key" <<'PYEOF'
+import os
+import stat
+import sys
+
+path, target_key = sys.argv[1:3]
+try:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+except FileNotFoundError:
+    raise SystemExit(0)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit(1)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace", closefd=False) as fh:
+        raw_lines = fh.read(262144).splitlines()
+finally:
+    os.close(fd)
+
+found = None
+for raw_line in raw_lines:
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("export "):
+        line = line[7:].strip()
+    if "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    if k.strip() != target_key:
+        continue
+    val = v.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1]
+    found = val
+
+if found is not None:
+    sys.stdout.write(found + "\n")
+PYEOF
+}
+
+# Read a raw credential value verbatim from the private 0600 credentials file
+# (preserving quotes or punctuation that may appear in strong passwords).
+read_creds_kv_value() {
+    local file="$1" key="$2"
+    [[ -f "$file" && ! -L "$file" ]] || return 0
+    python3 -I - "$file" "$key" <<'PYEOF'
+import os
+import stat
+import sys
+
+path, target_key = sys.argv[1:3]
+try:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+except FileNotFoundError:
+    raise SystemExit(0)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit(1)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace", closefd=False) as fh:
+        raw_lines = fh.read(65536).splitlines()
+finally:
+    os.close(fd)
+
+prefix = target_key + "="
+found = None
+for line in raw_lines:
+    if line.startswith(prefix):
+        found = line[len(prefix):].rstrip("\r")
+
+if found is not None:
+    sys.stdout.write(found + "\n")
+PYEOF
+}
+
+RETAINED_WEB_PORT=""
+RETAINED_RTMP_PORT=""
+RETAINED_EXPOSE_RTMP=""
+if [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]]; then
+    _retained_env_vals="$(python3 -I - "$ENV_FILE" <<'PYEOF'
+import os, stat, sys
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+except FileNotFoundError:
+    raise SystemExit(0)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit(1)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace", closefd=False) as fh:
+        raw_lines = fh.read(262144).splitlines()
+finally:
+    os.close(fd)
+wanted = {"AF_OWNCAST_WEB_PORT": "", "AF_OWNCAST_RTMP_PORT": "", "AF_OWNCAST_EXPOSE_RTMP": ""}
+for raw_line in raw_lines:
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("export "):
+        line = line[7:].strip()
+    if "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    k = k.strip()
+    if k not in wanted:
+        continue
+    val = v.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1]
+    wanted[k] = val
+print(wanted["AF_OWNCAST_WEB_PORT"])
+print(wanted["AF_OWNCAST_RTMP_PORT"])
+print(wanted["AF_OWNCAST_EXPOSE_RTMP"])
+PYEOF
+    )"
+    RETAINED_WEB_PORT="$(printf '%s\n' "$_retained_env_vals" | sed -n '1p')"
+    RETAINED_RTMP_PORT="$(printf '%s\n' "$_retained_env_vals" | sed -n '2p')"
+    RETAINED_EXPOSE_RTMP="$(printf '%s\n' "$_retained_env_vals" | sed -n '3p')"
+    unset _retained_env_vals
+fi
+
+PREV_RTMP_PORT="$RETAINED_RTMP_PORT"
+PREV_EXPOSE_RTMP=""
+if [[ -n "$RETAINED_EXPOSE_RTMP" ]]; then
+    PREV_EXPOSE_RTMP="$(owncast_parse_bool "retained AF_OWNCAST_EXPOSE_RTMP" "$RETAINED_EXPOSE_RTMP" 2>/dev/null || true)"
+fi
+
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-${RETAINED_WEB_PORT:-$DEFAULT_WEB_PORT}}}"
+if ! valid_unprivileged_port "$APP_PORT"; then
+    print_error "AF_APP_PORT must be an unprivileged port between 1024 and 65535 without leading zeros (got: ${APP_PORT})."
+    exit 1
+fi
+export AF_APP_PORT="$APP_PORT"
+
+RTMP_PORT="${AF_OWNCAST_RTMP_PORT:-${RETAINED_RTMP_PORT:-$DEFAULT_RTMP_PORT}}"
+if ! valid_unprivileged_port "$RTMP_PORT"; then
+    print_error "AF_OWNCAST_RTMP_PORT must be an unprivileged port between 1024 and 65535 without leading zeros (got: ${RTMP_PORT})."
+    exit 1
+fi
+if (( 10#$RTMP_PORT == 10#$APP_PORT )); then
+    print_error "AF_OWNCAST_RTMP_PORT (${RTMP_PORT}) must differ from AF_APP_PORT (${APP_PORT})."
+    exit 1
+fi
+
+EXPOSE_RTMP_RAW="${AF_OWNCAST_EXPOSE_RTMP:-${RETAINED_EXPOSE_RTMP:-1}}"
+EXPOSE_RTMP="$(owncast_parse_bool "AF_OWNCAST_EXPOSE_RTMP" "$EXPOSE_RTMP_RAW")" || exit 1
+if [[ "$EXPOSE_RTMP" == "1" ]]; then
+    DEFAULT_RTMP_BIND="0.0.0.0"
+else
+    DEFAULT_RTMP_BIND="127.0.0.1"
+fi
+EFFECTIVE_RTMP_BIND="$DEFAULT_RTMP_BIND"
+
+KEEP_SECRETS="$(owncast_parse_bool "AF_KEEP_EXISTING_SECRETS" "${AF_KEEP_EXISTING_SECRETS:-1}")" || exit 1
+FORCE_PASSWORD_ROTATION="$(owncast_parse_bool "AF_FORCE_PASSWORD_ROTATION" "${AF_FORCE_PASSWORD_ROTATION:-0}")" || exit 1
+RESET_CREDENTIALS="$(owncast_parse_bool "AF_OWNCAST_RESET_CREDENTIALS" "${AF_OWNCAST_RESET_CREDENTIALS:-0}")" || exit 1
+
+EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+if [[ -n "${AF_CONFIG_PASS:-}" ]]; then
+    owncast_validate_password "AF_CONFIG_PASS" "${AF_CONFIG_PASS}" || exit 1
+elif [[ -n "${AF_PASS:-}" ]]; then
+    owncast_validate_password "AF_PASS" "${AF_PASS}" || exit 1
+fi
+
+READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-30}"
+if [[ ! "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]{0,2}$ ]] || (( 10#$READINESS_ATTEMPTS > 300 )); then
+    READINESS_ATTEMPTS=30
+fi
+# Derive bounded bootstrap timeouts strictly in order (N5-7):
+#   holder sleep > bootstrap RuntimeMaxSec > max bootstrap readiness wait.
+BOOTSTRAP_READINESS_ATTEMPTS="$READINESS_ATTEMPTS"
+if (( 10#$BOOTSTRAP_READINESS_ATTEMPTS > 100 )); then
+    BOOTSTRAP_READINESS_ATTEMPTS=100
+fi
+BOOTSTRAP_READINESS_MAX_WAIT_SEC=$(( 10#$BOOTSTRAP_READINESS_ATTEMPTS * 6 ))
+BOOTSTRAP_RUNTIME_MAX_SEC=$(( BOOTSTRAP_READINESS_MAX_WAIT_SEC + 120 ))
+if (( BOOTSTRAP_RUNTIME_MAX_SEC < 300 )); then
+    BOOTSTRAP_RUNTIME_MAX_SEC=300
+fi
+BOOTSTRAP_HOLDER_SLEEP_SEC=$(( BOOTSTRAP_RUNTIME_MAX_SEC + 300 ))
+if (( BOOTSTRAP_HOLDER_SLEEP_SEC < 900 )); then
+    BOOTSTRAP_HOLDER_SLEEP_SEC=900
+fi
+
+# Close every inherited file descriptor above 2 in the current subshell so
+# long-lived or unprivileged helpers (netns holder, SQLite validator) never
+# inherit AF_MAINTENANCE_GUARD_FD, PACKAGE_LOCK_FD, or other caller fds (N5-3).
+owncast_close_all_extra_fds() {
+    local fd_path="" fd_num=""
+    if declare -F close_all_extra_fds >/dev/null 2>&1; then
+        close_all_extra_fds
+    elif [[ -d /proc/self/fd ]]; then
+        for fd_path in /proc/self/fd/*; do
+            fd_num="${fd_path##*/}"
+            [[ "$fd_num" =~ ^[0-9]+$ ]] || continue
+            (( fd_num <= 2 )) && continue
+            [[ -e "/proc/self/fd/$fd_num" ]] || continue
+            exec {fd_num}>&- || true
+        done
+    else
+        for fd_num in "${PACKAGE_LOCK_FD:-}" "${AF_MAINTENANCE_GUARD_FD:-}" "${BOOTSTRAP_NETNS_FD:-}"; do
+            if [[ "$fd_num" =~ ^[0-9]+$ ]] && (( fd_num > 2 )); then
+                exec {fd_num}>&- || true
+            fi
+        done
+    fi
+    unset AF_MAINTENANCE_GUARD_FD PACKAGE_LOCK_FD
+}
+
+DBCHECK_TMP_DIR=""
+
+TARGET_VERSION_CLEAN=""
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    _target_raw="${AF_TARGET_VERSION#"${AF_TARGET_VERSION%%[![:space:]]*}"}"
+    _target_raw="${_target_raw%"${_target_raw##*[![:space:]]}"}"
+    if [[ -z "$_target_raw" || ${#_target_raw} -gt 128 || "$_target_raw" =~ [[:space:][:cntrl:]] || "$_target_raw" == *..* || "$_target_raw" == */* || "$_target_raw" == *\\* ]]; then
+        print_error "Invalid Owncast target version: ${AF_TARGET_VERSION}"
+        exit 1
+    fi
+    TARGET_VERSION_CLEAN="$(af_strip_version_prefix "$_target_raw")"
+    case "${TARGET_VERSION_CLEAN,,}" in
+        ""|latest|next|canary|prerelease|stable|beta|alpha|rc|nightly|edge|dev|devel|unknown|none|null|undefined|current|installed|pending|default|auto|head|main|master|release|true|false)
+            print_error "Refusing non-concrete Owncast target version: ${AF_TARGET_VERSION}"
+            exit 1
+            ;;
+    esac
+    if [[ ! "$TARGET_VERSION_CLEAN" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z._-]+)?$ ]]; then
+        print_error "Invalid Owncast target version: ${AF_TARGET_VERSION}"
+        exit 1
+    fi
+    # Preflight downgrade check before apt-get, download, or any service mutation.
+    if [[ -e "${APP_DIR}/.af-version" || -L "${APP_DIR}/.af-version" ]]; then
+        write_app_version "${APP_DIR}/.af-version" "${TARGET_VERSION_CLEAN}" --check
+    fi
+fi
+
+# Validate any persisted rtmp_bind_address in Owncast's SQLite datastore before
+# staging/bootstrap (N4-4, N5-1, N5-2, N5-6):
+# - Copies owncast.db (plus -wal / -shm / -journal if present) via O_NOFOLLOW +
+#   fstat regular-file + nlink==1 + 512 MiB size cap into a private 0700 temp dir,
+#   failing closed on symlinked, non-regular, hardlinked, or oversized files.
+# - Runs the SQLite query bounded by `timeout --kill-after=3 10` (and as an
+#   unprivileged user via `setpriv --no-new-privs` when running as real root),
+#   opening the copy with `mode=ro`, `PRAGMA trusted_schema=OFF`, `PRAGMA query_only=ON`,
+#   a VM-step + deadline `set_progress_handler`, strict `sqlite_master`/`table_list`/
+#   `table_xinfo` checks verifying `datastore` is a real table (never a view/virtual
+#   table/generated column), and `set_authorizer` allowing only direct reads of
+#   `main.datastore.(key, value)`.
+# - Accepts only absent/empty values or raw bare literal IPv4/IPv6 addresses with
+#   no leading/trailing/embedded whitespace, control chars, brackets, or '%' zone IDs;
+#   fails closed on unparseable gob/DB payloads (N5-2, N5-6).
+# Text derived from the owncast-writable database is untrusted: never print it raw (N6-1).
+# Addresses keep only IP characters; diagnostics keep a short, marker-free ASCII subset.
+owncast_safe_addr() {
+    # Replace (never drop) anything outside a hostname/IP charset with '?', so the operator
+    # sees where the bad characters are, then neutralize runner markers.
+    printf '%s' "${1:-}" | head -c 128 | LC_ALL=C tr -c 'A-Za-z0-9.:%[]-' '?' | head -c 64 \
+        | sed -E 's/AF[?_][A-Za-z0-9?]*/[filtered]/g; s/[Ii]ncomplete[?-]*[Rr]ollback/[filtered]/g'
+}
+owncast_safe_diag() {
+    local text
+    text="$(printf '%s' "${1:-}" | head -n 3 | LC_ALL=C tr -c 'A-Za-z0-9 .,:/()_-' ' ' | head -c 240)"
+    text="$(printf '%s' "$text" | sed -E 's/AF_[A-Za-z0-9_]*/[filtered]/g; s/[Ii]ncomplete[ _-]*[Rr]ollback/[filtered]/g; s/[Ff]ailed to stop/[filtered]/g; s/[Rr]ecovery backup preserved/[filtered]/g')"
+    printf '%s' "$text"
+}
+
+owncast_validate_stored_rtmp_bind() {
+    if [[ -L "$DB_FILE" ]]; then
+        print_error "Refusing symlinked Owncast database: ${DB_FILE}"
+        return 1
+    fi
+    if [[ ! -e "$DB_FILE" ]]; then
+        return 0
+    fi
+
+    local tmp_parent="/var/tmp"
+    mkdir -p "$tmp_parent"
+    local tmp_dir=""
+    tmp_dir="$(mktemp -d "${tmp_parent}/owncast-dbcheck-XXXXXX")" || {
+        print_error "Failed to create private temporary directory for Owncast database validation."
+        return 1
+    }
+    chmod 0700 "$tmp_dir"
+    DBCHECK_TMP_DIR="$tmp_dir"
+
+    local drop_uid="" drop_gid="" drop_entry="" drop_user=""
+    if [[ "${EUID:-1}" -eq 0 ]] && command -v setpriv >/dev/null 2>&1; then
+        for drop_user in "$APP_USER"; do
+            drop_entry="$(getent passwd "$drop_user" 2>/dev/null || true)"
+            if [[ -n "$drop_entry" ]]; then
+                local _u="" _g=""
+                IFS=':' read -r _ _ _u _g _ <<< "$drop_entry"
+                if [[ "$_u" =~ ^[1-9][0-9]*$ && "$_g" =~ ^[1-9][0-9]*$ ]] && \
+                   setpriv --reuid="$_u" --regid="$_g" --clear-groups --no-new-privs -- test -x "$tmp_parent" 2>/dev/null; then
+                    drop_uid="$_u"
+                    drop_gid="$_g"
+                    break
+                fi
+            fi
+        done
+    fi
+
+    local copy_out="" copy_rc=0
+    copy_out="$(python3 -I - "$DB_FILE" "$tmp_dir" "${drop_uid:-}" "${drop_gid:-}" 2>&1 <<'PYEOF'
+import errno
+import os
+import pathlib
+import stat
+import sys
+
+db_path_str, tmp_dir, drop_uid_str, drop_gid_str = sys.argv[1:5]
+MAX_MAIN_BYTES = 512 * 1024 * 1024
+SIDECARS = (
+    ("-wal", 512 * 1024 * 1024),
+    ("-shm", 64 * 1024 * 1024),
+    ("-journal", 512 * 1024 * 1024),
+)
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(db_path_str)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    sys.stderr.write(f"Invalid database path: {db_path_str}\n")
+    raise SystemExit(3)
+
+drop_uid = int(drop_uid_str) if drop_uid_str.isdigit() else None
+drop_gid = int(drop_gid_str) if drop_gid_str.isdigit() else None
+do_chown = (os.geteuid() == 0 and drop_uid is not None and drop_gid is not None)
+
+
+def copy_one(parent_fd: int, src_name: str, dst_dir_fd: int, dst_name: str, max_bytes: int, required: bool) -> int | None:
+    try:
+        sfd = os.open(src_name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if required:
+            return None
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            sys.stderr.write(f"Refusing symlinked Owncast SQLite file: {src_name}\n")
+        else:
+            sys.stderr.write(f"Refusing unreadable Owncast SQLite file {src_name}: {exc}\n")
+        raise SystemExit(3)
+    try:
+        st = os.fstat(sfd)
+        if not stat.S_ISREG(st.st_mode):
+            sys.stderr.write(f"Refusing non-regular Owncast SQLite file: {src_name}\n")
+            raise SystemExit(3)
+        if st.st_nlink != 1:
+            sys.stderr.write(f"Refusing hardlinked Owncast SQLite file: {src_name} (nlink={st.st_nlink})\n")
+            raise SystemExit(3)
+        if st.st_size > max_bytes:
+            sys.stderr.write(
+                f"Owncast SQLite file {src_name} exceeds maximum validation size ({st.st_size} > {max_bytes} bytes)\n"
+            )
+            raise SystemExit(3)
+        dfd = os.open(dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600, dir_fd=dst_dir_fd)
+        try:
+            total = 0
+            while True:
+                chunk = os.read(sfd, 1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    sys.stderr.write(
+                        f"Owncast SQLite file {src_name} grew beyond maximum validation size ({max_bytes} bytes)\n"
+                    )
+                    raise SystemExit(3)
+                view = memoryview(chunk)
+                while view:
+                    n = os.write(dfd, view)
+                    view = view[n:]
+            os.fchmod(dfd, 0o600)
+            if do_chown:
+                os.fchown(dfd, drop_uid, drop_gid)
+            return total
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(sfd)
+
+
+parent_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for part in p.parent.parts[1:]:
+        try:
+            nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+        except FileNotFoundError:
+            print("EMPTY")
+            raise SystemExit(0)
+        except OSError as exc:
+            sys.stderr.write(f"Refusing unsafe Owncast database parent component {part!r}: {exc}\n")
+            raise SystemExit(3)
+        os.close(parent_fd)
+        parent_fd = nxt_fd
+
+    dst_dir_fd = os.open(tmp_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    try:
+        leaf = p.parts[-1]
+        main_bytes = copy_one(parent_fd, leaf, dst_dir_fd, "owncast.db", MAX_MAIN_BYTES, required=True)
+        if main_bytes is None:
+            print("EMPTY")
+            raise SystemExit(0)
+        sidecar_present = False
+        for suffix, cap in SIDECARS:
+            copied = copy_one(parent_fd, leaf + suffix, dst_dir_fd, "owncast.db" + suffix, cap, required=False)
+            if copied is not None:
+                sidecar_present = True
+        if main_bytes == 0 and not sidecar_present:
+            print("EMPTY")
+            raise SystemExit(0)
+        os.fchmod(dst_dir_fd, 0o700)
+        if do_chown:
+            os.fchown(dst_dir_fd, drop_uid, drop_gid)
+        print("READY")
+    finally:
+        os.close(dst_dir_fd)
+finally:
+    os.close(parent_fd)
+PYEOF
+    )" || copy_rc=$?
+
+    if [[ "$copy_rc" -ne 0 ]]; then
+        rm -rf --one-file-system -- "$tmp_dir" 2>/dev/null || true
+        DBCHECK_TMP_DIR=""
+        print_error "Cannot verify stored Owncast RTMP bind address in ${DB_FILE}: $(owncast_safe_diag "${copy_out:-unsafe database or sidecar file}")"
+        return 1
+    fi
+    if [[ "$copy_out" == "EMPTY" ]]; then
+        rm -rf --one-file-system -- "$tmp_dir" 2>/dev/null || true
+        DBCHECK_TMP_DIR=""
+        return 0
+    fi
+
+    local -a priv_cmd=()
+    if [[ -n "$drop_uid" && -n "$drop_gid" ]]; then
+        priv_cmd=(setpriv --reuid="$drop_uid" --regid="$drop_gid" --clear-groups --no-new-privs --)
+    fi
+
+    local check_out="" check_rc=0
+    check_out="$(
+        owncast_close_all_extra_fds
+        exec env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+            timeout --kill-after=3 10 "${priv_cmd[@]}" python3 -I - "${tmp_dir}/owncast.db" 2>&1 <<'PYEOF'
+import ipaddress
+import re
+import sqlite3
+import sys
+import time
+from urllib.parse import quote
+
+db_copy = sys.argv[1]
+
+
+def decode_gob_string(blob):
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        return None
+    data = bytes(blob)
+    if not data:
+        return ""
+    if len(data) > 4096:
+        return None
+    pos = 0
+    n = len(data)
+
+    def read_uint():
+        nonlocal pos
+        if pos >= n:
+            return None
+        b = data[pos]
+        pos += 1
+        if b <= 0x7F:
+            return b
+        nbytes = 256 - b
+        if nbytes == 0 or nbytes > 8 or pos + nbytes > n:
+            return None
+        val = int.from_bytes(data[pos:pos + nbytes], "big")
+        pos += nbytes
+        return val
+
+    msg_len = read_uint()
+    if msg_len is None or pos + msg_len != n:
+        return None
+    type_id = read_uint()
+    if type_id != 12:  # Go encoding/gob built-in string type id 6 (zigzag 12)
+        return None
+    if pos >= n or data[pos] != 0:
+        return None
+    pos += 1
+    str_len = read_uint()
+    if str_len is None or pos + str_len != n:
+        return None
+    try:
+        return data[pos:pos + str_len].decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+
+
+try:
+    conn = sqlite3.connect(f"file:{quote(db_copy, safe='/')}?mode=ro", uri=True, timeout=2.0)
+except sqlite3.Error as exc:
+    sys.stderr.write(f"Unable to open Owncast SQLite database copy: {exc}\n")
+    raise SystemExit(3)
+
+try:
+    step_checks = [0]
+    max_step_checks = 2000  # 2,000,000 SQLite VM steps max
+    deadline = time.monotonic() + 5.0
+
+    def _progress():
+        step_checks[0] += 1
+        if step_checks[0] > max_step_checks or time.monotonic() > deadline:
+            return 1
+        return 0
+
+    conn.set_progress_handler(_progress, 1000)
+    conn.execute("PRAGMA trusted_schema=OFF")
+    conn.execute("PRAGMA query_only=ON")
+
+    master_rows = conn.execute(
+        "SELECT type, sql FROM sqlite_master WHERE lower(name) = 'datastore'"
+    ).fetchall()
+    if not master_rows:
+        # Valid SQLite DB without a datastore table yet -> rtmp_bind_address is absent.
+        raise SystemExit(0)
+    if len(master_rows) != 1:
+        sys.stderr.write("Unexpected duplicate datastore definitions in sqlite_master\n")
+        raise SystemExit(3)
+    obj_type, obj_sql = master_rows[0]
+    if (
+        obj_type != "table"
+        or not isinstance(obj_sql, str)
+        or not re.match(r"^\s*CREATE\s+TABLE\b", obj_sql, re.IGNORECASE)
+    ):
+        sys.stderr.write(f"Refusing non-table datastore object in SQLite schema (type={obj_type!r})\n")
+        raise SystemExit(3)
+
+    # Confirm via PRAGMA table_list (SQLite >= 3.37) that datastore is a plain table, not virtual/view.
+    try:
+        tl_rows = conn.execute("PRAGMA table_list('datastore')").fetchall()
+        main_tl = [r for r in tl_rows if r[0] == "main" and str(r[1]).lower() == "datastore"]
+        if main_tl and main_tl[0][2] != "table":
+            sys.stderr.write(f"Refusing datastore object with table_list type={main_tl[0][2]!r}\n")
+            raise SystemExit(3)
+    except sqlite3.Error:
+        pass
+
+    # Confirm key/value columns exist and are not generated/virtual columns.
+    xinfo = conn.execute("PRAGMA table_xinfo('datastore')").fetchall()
+    col_hidden = {str(r[1]).lower(): int(r[6]) for r in xinfo if len(r) >= 7}
+    if col_hidden.get("key") != 0 or col_hidden.get("value") != 0:
+        sys.stderr.write("Refusing datastore table with missing or generated key/value columns\n")
+        raise SystemExit(3)
+
+    # Lock down SQLite authorizer to direct reads of main.datastore.(key, value) only.
+    def _authorizer(action, arg1, arg2, dbname, source):
+        if action == sqlite3.SQLITE_SELECT:
+            return sqlite3.SQLITE_OK
+        if (
+            action == sqlite3.SQLITE_READ
+            and dbname == "main"
+            and source is None
+            and isinstance(arg1, str)
+            and arg1.lower() == "datastore"
+            and isinstance(arg2, str)
+            and arg2.lower() in ("key", "value")
+        ):
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    conn.set_authorizer(_authorizer)
+    row = conn.execute(
+        "SELECT value FROM main.datastore WHERE key = 'rtmp_bind_address' LIMIT 1"
+    ).fetchone()
+except sqlite3.Error as exc:
+    sys.stderr.write(f"SQLite validation error: {exc}\n")
+    raise SystemExit(3)
+finally:
+    conn.close()
+
+if not row or row[0] is None:
+    raise SystemExit(0)
+
+addr = decode_gob_string(row[0])
+if addr is None:
+    sys.stderr.write("Stored rtmp_bind_address value is not a valid single Go gob string\n")
+    raise SystemExit(3)
+if addr == "":
+    raise SystemExit(0)
+
+# Reject ANY leading, trailing, or embedded whitespace or control characters without trimming (N5-2).
+if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in addr):
+    print(repr(addr) if any(ord(ch) < 32 or ord(ch) == 127 for ch in addr) else addr)
+    raise SystemExit(2)
+
+if "%" in addr or "[" in addr or "]" in addr:
+    print(addr)
+    raise SystemExit(2)
+
+try:
+    ipaddress.ip_address(addr)
+except ValueError:
+    print(addr)
+    raise SystemExit(2)
+PYEOF
+    )" || check_rc=$?
+
+    rm -rf --one-file-system -- "$tmp_dir" 2>/dev/null || true
+    DBCHECK_TMP_DIR=""
+
+    if [[ "$check_rc" -eq 2 ]]; then
+        print_error "Unsupported Owncast RTMP bind address (sanitized: '$(owncast_safe_addr "$check_out")') stored in ${DB_FILE}. AetherFlow requires a literal IPv4 or IPv6 address without whitespace, brackets, or '%' zone IDs (e.g., 0.0.0.0, 127.0.0.1, 10.8.0.1, fd00::1). Update the RTMP server address in the Owncast Admin UI to a literal IP address and retry."
+        return 1
+    elif [[ "$check_rc" -eq 124 || "$check_rc" -eq 137 ]]; then
+        print_error "Timed out inspecting stored Owncast RTMP bind address in ${DB_FILE}; refusing to proceed."
+        return 1
+    elif [[ "$check_rc" -ne 0 ]]; then
+        print_error "Cannot verify stored Owncast RTMP bind address in ${DB_FILE} ($(owncast_safe_diag "${check_out:-unparseable or unsafe database}")); refusing to proceed."
+        return 1
+    fi
+}
+
+# Preflight State 3 (DB present but admin credentials missing/unparseable/default)
+# before any download or service stop. Note: a receipt with a valid admin password
+# and OWNCAST_STREAM_KEY=abc123 is allowed into isolated bootstrap where it is
+# treated as unproven and rotated safely (N7).
+if [[ -s "$DB_FILE" && "$RESET_CREDENTIALS" != "1" ]]; then
+    _preflight_pass=""
+    _preflight_key=""
+    if [[ -s "$CREDS_FILE" ]]; then
+        _preflight_pass="$(read_creds_kv_value "$CREDS_FILE" OWNCAST_ADMIN_PASSWORD)"
+        _preflight_key="$(read_creds_kv_value "$CREDS_FILE" OWNCAST_STREAM_KEY)"
+    fi
+    if [[ -z "$_preflight_pass" || -z "$_preflight_key" ]] || ! owncast_validate_password_quiet "$_preflight_pass"; then
+        print_error "Existing Owncast database found at ${DB_FILE}, but ${CREDS_FILE} is missing, unparseable, or contains default admin credentials. Recovery options: (1) restore ${CREDS_FILE} (mode 0600, root:root) with valid OWNCAST_ADMIN_PASSWORD and OWNCAST_STREAM_KEY; (2) if the database still uses default 'abc123' credentials, re-run with AF_OWNCAST_RESET_CREDENTIALS=1 to rotate them inside an isolated network namespace; or (3) uninstall with DELETE_DATA=true and reinstall cleanly."
+        exit 1
+    fi
+    unset _preflight_pass _preflight_key
+fi
+
+# Preflight stored RTMP bind address validation before apt-get, download, or stopping anything (N4-4).
+# Temporary traps remove the private DB copy (stream keys, private keys) if interrupted (N6-5);
+# the main cleanup traps are installed later.
+trap '[[ -z "${DBCHECK_TMP_DIR:-}" ]] || rm -rf --one-file-system -- "$DBCHECK_TMP_DIR" 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+owncast_validate_stored_rtmp_bind || exit 1
+trap - EXIT INT TERM
+
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling Owncast; existing configuration, credentials, and data are retained."
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME} (web: ${WEB_HOST}:${APP_PORT}, rtmp: ${DEFAULT_RTMP_BIND}:${RTMP_PORT}/tcp, expose_rtmp: ${EXPOSE_RTMP})..."
+report_progress 10 "Installing Owncast dependencies..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ffmpeg ca-certificates python3 iproute2
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) OC_ARCH="linux-64bit" ;;
+    arm64) OC_ARCH="linux-arm64" ;;
+    armhf) OC_ARCH="linux-arm7" ;;
+    i386)  OC_ARCH="linux-32bit" ;;
+    *)
+        print_error "Unsupported architecture for Owncast: ${ARCH}"
+        exit 1
+        ;;
+esac
+
+report_progress 25 "Resolving Owncast release (${OC_ARCH})..."
+if [[ -n "$TARGET_VERSION_CLEAN" ]]; then
+    if ! RELEASE_JSON="$(owncast_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/v${TARGET_VERSION_CLEAN}" 2>/dev/null)" &&
+       ! RELEASE_JSON="$(owncast_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TARGET_VERSION_CLEAN}" 2>/dev/null)"; then
+        print_error "Requested Owncast release '${AF_TARGET_VERSION}' was not found in ${GITHUB_REPOSITORY}."
+        exit 1
+    fi
+else
+    if ! RELEASE_JSON="$(owncast_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")"; then
+        print_error "Failed to query latest Owncast release from ${GITHUB_REPOSITORY}."
+        exit 1
+    fi
+fi
+
+RELEASE_META="$(OWNCAST_RELEASE_JSON="$RELEASE_JSON" python3 -I - "$OC_ARCH" "$GITHUB_REPOSITORY" <<'PYEOF'
+import json
+import os
+import re
+import sys
+
+oc_arch, repo = sys.argv[1:3]
+raw = os.environ.get("OWNCAST_RELEASE_JSON", "")
+try:
+    release = json.loads(raw)
+except Exception as exc:
+    sys.stderr.write(f"Invalid GitHub release JSON for {repo}: {exc}\n")
+    raise SystemExit(1)
+
+if not isinstance(release, dict):
+    sys.stderr.write(f"Unexpected GitHub release payload for {repo}\n")
+    raise SystemExit(1)
+
+tag = str(release.get("tag_name") or "").strip()
+if not tag or any(ch in tag for ch in "\r\n\0/\\") or not re.fullmatch(r"[vV]?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z._-]+)?", tag):
+    sys.stderr.write(f"Invalid Owncast release tag: {tag!r}\n")
+    raise SystemExit(1)
+
+version = tag[1:] if tag[:1] in ("v", "V") else tag
+suffix = f"-{oc_arch}.zip"
+expected_prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+assets = release.get("assets")
+
+if not isinstance(assets, list) or not assets:
+    sys.stderr.write(f"Owncast release {tag} contains no downloadable assets\n")
+    raise SystemExit(1)
+
+exact_name = f"owncast-{version}-{oc_arch}.zip"
+exact = [a for a in assets if isinstance(a, dict) and str(a.get("name") or "") == exact_name]
+matching = exact if exact else [
+    a for a in assets
+    if isinstance(a, dict) and str(a.get("name") or "").endswith(suffix)
+]
+if len(matching) != 1:
+    sys.stderr.write(f"Expected exactly one {suffix} asset in release {tag}, found {len(matching)}\n")
+    raise SystemExit(1)
+
+asset = matching[0]
+download_url = str(asset.get("browser_download_url") or "").strip()
+if not download_url.startswith(expected_prefix) or any(ch in download_url for ch in "\r\n\0"):
+    sys.stderr.write(f"Untrusted Owncast download URL: {download_url!r}\n")
+    raise SystemExit(1)
+
+sha256_hex = ""
+raw_digest = asset.get("digest")
+if raw_digest is not None and str(raw_digest).strip() != "":
+    digest_str = str(raw_digest).strip()
+    m = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", digest_str)
+    if not m:
+        sys.stderr.write(f"Malformed Owncast release asset digest: {digest_str!r}\n")
+        raise SystemExit(1)
+    sha256_hex = m.group(1).lower()
+
+print(tag)
+print(version)
+print(download_url)
+print(sha256_hex)
+PYEOF
+)" || {
+    print_error "Failed to resolve Owncast release metadata for ${OC_ARCH}."
+    exit 1
+}
+
+mapfile -t _owncast_meta <<< "$RELEASE_META"
+OWNCAST_TAG="${_owncast_meta[0]:-}"
+OWNCAST_VERSION="${_owncast_meta[1]:-}"
+DOWNLOAD_URL="${_owncast_meta[2]:-}"
+ASSET_SHA256="${_owncast_meta[3]:-}"
+
+if [[ -z "$OWNCAST_TAG" || -z "$OWNCAST_VERSION" || -z "$DOWNLOAD_URL" ]]; then
+    print_error "Incomplete Owncast release metadata."
+    exit 1
+fi
+
+if [[ -n "$TARGET_VERSION_CLEAN" && "$OWNCAST_VERSION" != "$TARGET_VERSION_CLEAN" ]]; then
+    print_error "Resolved Owncast release version '${OWNCAST_VERSION}' does not match requested AF_TARGET_VERSION '${TARGET_VERSION_CLEAN}'."
+    exit 1
+fi
+
+if [[ -e "${APP_DIR}/.af-version" || -L "${APP_DIR}/.af-version" ]]; then
+    write_app_version "${APP_DIR}/.af-version" "${OWNCAST_VERSION}" --check
+fi
+
+SCRATCH_ROOT="/var/tmp"
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    SCRATCH_ROOT="$AF_JOB_SCRATCH_ROOT"
+fi
+mkdir -p "$SCRATCH_ROOT"
+TMP_ZIP="$(mktemp "${SCRATCH_ROOT}/owncast-XXXXXX.zip")"
+TMP_EXTRACT="$(mktemp -d "${SCRATCH_ROOT}/owncast-extract-XXXXXX")"
+chmod 0755 "$TMP_EXTRACT"
+
+CREATED_APP_USER=false
+CREATED_APP_GROUP=false
+FW_SYNC_TOUCHED=false
+FW_SYNC_REVERTED=false
+FW_SYNC_CLOSED=false
+PRE_RUN_SERVICE_ACTIVE=false
+PRE_RUN_DB_PRESENT=false
+PRE_RUN_CREDS_VALID=false
+PRE_RUN_REFUSED_SENTINEL=false
+PRE_RUN_DB_KNOWN_UNSAFE=false
+OWNCAST_PRE_RUN_DB_PROVEN=false
+OWNCAST_REFUSAL_PATH=false
+OWNCAST_REFUSAL_REASON=""
+OWNCAST_IN_ON_EXIT=false
+BOOTSTRAP_UNIT_STARTED=false
+BOOTSTRAP_HOLDER_PID=""
+BOOTSTRAP_HOLDER_STARTTIME=""
+BOOTSTRAP_HOLDER_META_FILE=""
+BOOTSTRAP_NETNS_PATH=""
+BOOTSTRAP_PID=""
+BOOTSTRAP_NETNS_FD=""
+BOOTSTRAP_NETNS_ID=""
+EXPECTED_BOOTSTRAP_NETNS_ID=""
+HOST_NETNS_ID=""
+
+owncast_close_pinned_netns() {
+    if [[ "${BOOTSTRAP_NETNS_FD:-}" =~ ^[0-9]+$ ]]; then
+        # Never put 2>/dev/null on a bare exec builtin, or fd 2 is permanently redirected (N4-2).
+        exec {BOOTSTRAP_NETNS_FD}<&- || true
+    fi
+    BOOTSTRAP_NETNS_FD=""
+    BOOTSTRAP_NETNS_ID=""
+}
+
+# Read "<state> <starttime>" from <proc_dir>/<pid>/stat safely even if comm contains spaces/parens.
+owncast_read_pid_stat_info() {
+    local pid="$1" proc_dir="${2:-$PROC_ROOT}"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    python3 -I - "$proc_dir" "$pid" <<'PYEOF'
+import pathlib
+import sys
+
+proc_dir, pid_str = sys.argv[1:3]
+stat_path = pathlib.Path(proc_dir) / pid_str / "stat"
+try:
+    text = stat_path.read_text(encoding="utf-8", errors="replace")
+except OSError:
+    raise SystemExit(1)
+rparen = text.rfind(")")
+if rparen == -1:
+    raise SystemExit(1)
+fields = text[rparen + 2:].split()
+if len(fields) <= 19:
+    raise SystemExit(1)
+state = fields[0]
+starttime = fields[19]
+if not starttime.isdigit():
+    raise SystemExit(1)
+print(f"{state} {starttime}")
+PYEOF
+}
+
+# Returns 0 iff <pid> is alive (non-zombie), matches <expected_starttime>, and
+# either matches <expected_netns> (when net:[<ino>]) or (when <expected_netns> == "pending"
+# from a provisional pre-readiness meta) is in a non-host netns or still executing
+# the owncast netns holder command, and NEVER shares the host network namespace (N4-1, N5-3).
+owncast_holder_is_matching_alive() {
+    local pid="$1" expected_starttime="$2" expected_netns="$3"
+    local stat_info="" cur_state="" cur_starttime="" cur_netns="" real_host_ns="" real_stat="" real_state=""
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ "$expected_starttime" =~ ^[0-9]+$ ]] || return 1
+    [[ "$expected_netns" =~ ^net:\[[0-9]+\]$ || "$expected_netns" == "pending" ]] || return 1
+
+    if [[ "$expected_netns" != "pending" && -n "${HOST_NETNS_ID:-}" && "$expected_netns" == "$HOST_NETNS_ID" ]]; then
+        return 1
+    fi
+    real_host_ns="$(readlink /proc/1/ns/net 2>/dev/null || true)"
+    if [[ "$expected_netns" != "pending" && -n "$real_host_ns" && "$expected_netns" == "$real_host_ns" ]]; then
+        return 1
+    fi
+
+    if ! kill -0 "$pid" 2>/dev/null; then
+        return 1
+    fi
+    if [[ -r "/proc/${pid}/stat" ]]; then
+        real_stat="$(owncast_read_pid_stat_info "$pid" "/proc" 2>/dev/null || true)"
+        real_state="${real_stat%% *}"
+        if [[ "$real_state" == "Z" ]]; then
+            if [[ "$pid" == "${BOOTSTRAP_HOLDER_PID:-}" ]]; then
+                wait "$pid" 2>/dev/null || true
+            fi
+            return 1
+        fi
+    fi
+
+    stat_info="$(owncast_read_pid_stat_info "$pid" "$PROC_ROOT" 2>/dev/null || true)"
+    if [[ -z "$stat_info" && "$expected_netns" == "pending" && -r "/proc/${pid}/stat" ]]; then
+        stat_info="$(owncast_read_pid_stat_info "$pid" "/proc" 2>/dev/null || true)"
+    fi
+    [[ -n "$stat_info" ]] || return 1
+    cur_state="${stat_info%% *}"
+    cur_starttime="${stat_info#* }"
+    if [[ "$cur_state" == "Z" || "$cur_starttime" != "$expected_starttime" ]]; then
+        return 1
+    fi
+
+    cur_netns="$(readlink "${PROC_ROOT}/${pid}/ns/net" 2>/dev/null || true)"
+    if [[ "$expected_netns" == "pending" ]]; then
+        # Provisional meta (installer killed between fork and readiness):
+        # Match if starttime matches AND either netns already diverged from host
+        # OR cmdline is still our unshare/ip_nonlocal_bind holder command.
+        if [[ "$cur_netns" =~ ^net:\[[0-9]+\]$ && "$cur_netns" != "${HOST_NETNS_ID:-}" && ( -z "$real_host_ns" || "$cur_netns" != "$real_host_ns" ) ]]; then
+            return 0
+        fi
+        local cur_cmd=""
+        cur_cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+        if [[ "$cur_cmd" == *"ip_nonlocal_bind"* && ( "$cur_cmd" == *"unshare"* || "$cur_cmd" == *"/bin/sh"* ) ]]; then
+            return 0
+        fi
+        return 1
+    fi
+
+    if [[ "$cur_netns" != "$expected_netns" ]]; then
+        return 1
+    fi
+    if [[ ( -n "${HOST_NETNS_ID:-}" && "$cur_netns" == "$HOST_NETNS_ID" ) || ( -n "$real_host_ns" && "$cur_netns" == "$real_host_ns" ) ]]; then
+        return 1
+    fi
+    return 0
+}
+
+owncast_kill_holder_verified() {
+    local pid="$1" expected_starttime="$2" expected_netns="$3" attempt=0
+    if ! owncast_holder_is_matching_alive "$pid" "$expected_starttime" "$expected_netns"; then
+        if [[ "$pid" == "${BOOTSTRAP_HOLDER_PID:-}" ]]; then
+            wait "$pid" 2>/dev/null || true
+        fi
+        return 0
+    fi
+
+    kill -TERM "$pid" 2>/dev/null || true
+    for ((attempt = 1; attempt <= 20; attempt++)); do
+        if ! owncast_holder_is_matching_alive "$pid" "$expected_starttime" "$expected_netns"; then
+            if [[ "$pid" == "${BOOTSTRAP_HOLDER_PID:-}" ]]; then
+                wait "$pid" 2>/dev/null || true
+            fi
+            return 0
+        fi
+        sleep 0.05
+    done
+
+    # Re-verify starttime + netns right before SIGKILL to prevent PID-reuse kills.
+    if owncast_holder_is_matching_alive "$pid" "$expected_starttime" "$expected_netns"; then
+        kill -KILL "$pid" 2>/dev/null || true
+        for ((attempt = 1; attempt <= 20; attempt++)); do
+            if ! owncast_holder_is_matching_alive "$pid" "$expected_starttime" "$expected_netns"; then
+                break
+            fi
+            sleep 0.05
+        done
+    fi
+    if [[ "$pid" == "${BOOTSTRAP_HOLDER_PID:-}" ]]; then
+        wait "$pid" 2>/dev/null || true
+    fi
+    ! owncast_holder_is_matching_alive "$pid" "$expected_starttime" "$expected_netns"
+}
+
+owncast_read_holder_meta() {
+    local meta_file="$1"
+    python3 -I - "$meta_file" <<'PYEOF'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+except OSError:
+    raise SystemExit(1)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit(1)
+    if os.geteuid() == 0 and st.st_uid != 0:
+        raise SystemExit(1)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace", closefd=False) as fh:
+        lines = fh.read(4096).splitlines()
+finally:
+    os.close(fd)
+
+vals = {}
+for line in lines:
+    line = line.strip()
+    if "=" in line and not line.startswith("#"):
+        k, v = line.split("=", 1)
+        vals[k.strip()] = v.strip()
+
+pid = vals.get("PID", "")
+starttime = vals.get("STARTTIME", "")
+netns = vals.get("NETNS", "")
+netns_ok = (netns == "pending") or (netns.startswith("net:[") and netns.endswith("]") and netns[5:-1].isdigit())
+if not (pid.isdigit() and starttime.isdigit() and netns_ok):
+    raise SystemExit(1)
+print(f"{pid} {starttime} {netns}")
+PYEOF
+}
+
+owncast_teardown_bootstrap_netns() {
+    local rc=0
+    if [[ -n "${BOOTSTRAP_HOLDER_PID:-}" ]]; then
+        if [[ -n "${BOOTSTRAP_HOLDER_STARTTIME:-}" && -n "${EXPECTED_BOOTSTRAP_NETNS_ID:-}" ]]; then
+            owncast_kill_holder_verified "$BOOTSTRAP_HOLDER_PID" "$BOOTSTRAP_HOLDER_STARTTIME" "$EXPECTED_BOOTSTRAP_NETNS_ID" || rc=1
+        else
+            # Un-waited direct child before handshake completed: PID cannot be reused until wait.
+            kill -TERM "$BOOTSTRAP_HOLDER_PID" 2>/dev/null || true
+            if kill -0 "$BOOTSTRAP_HOLDER_PID" 2>/dev/null; then
+                sleep 0.05
+                kill -KILL "$BOOTSTRAP_HOLDER_PID" 2>/dev/null || true
+            fi
+            wait "$BOOTSTRAP_HOLDER_PID" 2>/dev/null || true
+        fi
+    fi
+    if [[ "$rc" -eq 0 ]]; then
+        if [[ -n "${BOOTSTRAP_HOLDER_META_FILE:-}" && -e "$BOOTSTRAP_HOLDER_META_FILE" && ! -L "$BOOTSTRAP_HOLDER_META_FILE" ]]; then
+            rm -f -- "$BOOTSTRAP_HOLDER_META_FILE" 2>/dev/null || true
+        fi
+        BOOTSTRAP_HOLDER_PID=""
+        BOOTSTRAP_HOLDER_STARTTIME=""
+        BOOTSTRAP_HOLDER_META_FILE=""
+        BOOTSTRAP_NETNS_PATH=""
+        EXPECTED_BOOTSTRAP_NETNS_ID=""
+    fi
+    return "$rc"
+}
+
+owncast_stop_unit_with_escalation() {
+    local unit="$1" attempt=0 stopped=false
+    [[ -n "$unit" ]] || return 0
+    af_logged systemctl stop "$unit" 2>/dev/null || true
+    for ((attempt = 1; attempt <= 15; attempt++)); do
+        if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+            stopped=true
+            break
+        fi
+        sleep 1
+    done
+    if [[ "$stopped" != true ]]; then
+        af_logged systemctl kill -s SIGKILL "$unit" 2>/dev/null || true
+        for ((attempt = 1; attempt <= 15; attempt++)); do
+            if ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+                stopped=true
+                break
+            fi
+            sleep 1
+        done
+    fi
+    af_logged systemctl reset-failed "$unit" 2>/dev/null || true
+    [[ "$stopped" == true ]]
+}
+
+owncast_stop_bootstrap_unit() {
+    local rc=0
+    owncast_close_pinned_netns
+    BOOTSTRAP_PID=""
+    if [[ "${BOOTSTRAP_UNIT_STARTED:-false}" == true ]]; then
+        if owncast_stop_unit_with_escalation "$BOOTSTRAP_SERVICE_NAME"; then
+            BOOTSTRAP_UNIT_STARTED=false
+        else
+            rc=1
+        fi
+    fi
+    if ! owncast_teardown_bootstrap_netns; then
+        rc=1
+    fi
+    return "$rc"
+}
+
+owncast_cleanup_leftover_holders() {
+    local meta_file="" meta_info="" h_pid="" h_start="" h_ns="" failed=false
+    [[ -d "$BOOTSTRAP_HOLDER_DIR" && ! -L "$BOOTSTRAP_HOLDER_DIR" ]] || return 0
+    for meta_file in "${BOOTSTRAP_HOLDER_DIR}"/holder-*.meta; do
+        [[ -e "$meta_file" || -L "$meta_file" ]] || continue
+        if [[ -L "$meta_file" || ! -f "$meta_file" ]]; then
+            log_warn "Ignoring unexpected non-regular holder metadata entry: ${meta_file}"
+            continue
+        fi
+        meta_info="$(owncast_read_holder_meta "$meta_file" 2>/dev/null || true)"
+        if [[ -z "$meta_info" ]]; then
+            rm -f -- "$meta_file" 2>/dev/null || true
+            continue
+        fi
+        read -r h_pid h_start h_ns <<< "$meta_info"
+        if owncast_holder_is_matching_alive "$h_pid" "$h_start" "$h_ns"; then
+            log_warn "Stopping leftover Owncast bootstrap netns holder PID ${h_pid} (${h_ns}) before staging."
+            if ! owncast_kill_holder_verified "$h_pid" "$h_start" "$h_ns"; then
+                print_error "Leftover Owncast bootstrap netns holder PID ${h_pid} (${h_ns}) could not be terminated."
+                failed=true
+                continue
+            fi
+        fi
+        rm -f -- "$meta_file" 2>/dev/null || true
+    done
+    [[ "$failed" != true ]]
+}
+
+owncast_cleanup_leftover_bootstraps() {
+    local unit="" line="" leftover="" failed=false
+    local -a candidates=("${BOOTSTRAP_UNIT_PREFIX}.service")
+    local list_out=""
+    list_out="$(systemctl list-units --all --no-legend --plain -- "${BOOTSTRAP_UNIT_PREFIX}*.service" 2>/dev/null || true)"
+    while IFS= read -r line; do
+        unit="${line%% *}"
+        [[ "$unit" == "${BOOTSTRAP_UNIT_PREFIX}"*.service ]] || continue
+        candidates+=("$unit")
+    done <<< "$list_out"
+
+    local seen="|"
+    for leftover in "${candidates[@]}"; do
+        [[ -n "$leftover" ]] || continue
+        local norm="$leftover"
+        [[ "$norm" == *.service ]] || norm="${norm}.service"
+        if [[ "$seen" == *"|${norm}|"* ]]; then
+            continue
+        fi
+        seen+="${norm}|"
+        if systemctl is-active --quiet "$norm" 2>/dev/null; then
+            log_warn "Stopping leftover Owncast bootstrap unit ${norm} before staging."
+            if ! owncast_stop_unit_with_escalation "$norm"; then
+                print_error "Leftover Owncast bootstrap unit ${norm} could not be stopped."
+                failed=true
+            fi
+        else
+            af_logged systemctl reset-failed "$norm" 2>/dev/null || true
+        fi
+    done
+    if ! owncast_cleanup_leftover_holders; then
+        failed=true
+    fi
+    [[ "$failed" != true ]]
+}
+
+cleanup_prestage() {
+    local rc="$?"
+    trap - EXIT
+    trap '' INT TERM
+    set +e
+    owncast_stop_bootstrap_unit || true
+    [[ -z "${DBCHECK_TMP_DIR:-}" ]] || rm -rf --one-file-system -- "$DBCHECK_TMP_DIR" 2>/dev/null || true
+    [[ -z "${TMP_ZIP:-}" ]] || rm -f -- "$TMP_ZIP"
+    [[ -z "${TMP_EXTRACT:-}" ]] || rm -rf -- "$TMP_EXTRACT"
+    exit "$rc"
+}
+trap cleanup_prestage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+report_progress 45 "Downloading and verifying Owncast ${OWNCAST_VERSION} (${OC_ARCH})..."
+RELEASE_JSON="$RELEASE_JSON" af_logged download_file "$DOWNLOAD_URL" "$TMP_ZIP" "$PACKAGE_NAME" "$ASSET_SHA256"
+
+report_progress 55 "Extracting Owncast ${OWNCAST_VERSION}..."
+af_logged af_extract_zip_archive "$TMP_ZIP" "$TMP_EXTRACT"
+rm -f -- "$TMP_ZIP"
+TMP_ZIP=""
+
+STAGE_SRC="$TMP_EXTRACT"
+if [[ ! -f "${STAGE_SRC}/owncast" || -L "${STAGE_SRC}/owncast" ]]; then
+    mapfile -t _release_dirs < <(find "$TMP_EXTRACT" -mindepth 1 -maxdepth 1 -type d)
+    if [[ "${#_release_dirs[@]}" -eq 1 && -f "${_release_dirs[0]}/owncast" && ! -L "${_release_dirs[0]}/owncast" ]]; then
+        STAGE_SRC="${_release_dirs[0]}"
+    fi
+fi
+
+if [[ ! -s "${STAGE_SRC}/owncast" || -L "${STAGE_SRC}/owncast" ]]; then
+    print_error "Owncast release archive is missing the expected owncast binary."
+    exit 1
+fi
+chmod 0755 "${STAGE_SRC}/owncast"
+
+mkdir -p /opt /var/lib /etc
+
+# Clean up any leftover bootstrap units and netns from a previously killed run BEFORE staging.
+owncast_cleanup_leftover_bootstraps || exit 1
+
+# Capture pre-run service/DB/credential/sentinel state BEFORE stage_app_archive stops the unit (R3-2, R3-4).
+if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    PRE_RUN_SERVICE_ACTIVE=true
+fi
+if [[ -s "$DB_FILE" ]]; then
+    PRE_RUN_DB_PRESENT=true
+fi
+if [[ -e "$START_REFUSED_SENTINEL" || -e "$LEGACY_START_REFUSED_SENTINEL" ]]; then
+    PRE_RUN_REFUSED_SENTINEL=true
+fi
+if [[ -s "$CREDS_FILE" ]]; then
+    _pre_pass="$(read_creds_kv_value "$CREDS_FILE" OWNCAST_ADMIN_PASSWORD 2>/dev/null || true)"
+    _pre_key="$(read_creds_kv_value "$CREDS_FILE" OWNCAST_STREAM_KEY 2>/dev/null || true)"
+    if [[ -n "$_pre_pass" && -n "$_pre_key" ]] && owncast_validate_password_quiet "$_pre_pass" && owncast_validate_stream_key_quiet "$_pre_key"; then
+        PRE_RUN_CREDS_VALID=true
+    fi
+    unset _pre_pass _pre_key
+fi
+
+# Create /var/lib/aetherflow-guards ONCE as 0700 root:root if absent; if it already
+# exists, verify it is a real directory owned by root with no group/other write and
+# NEVER chmod an existing directory (N5-8).
+owncast_ensure_guard_dir() {
+    python3 -I - "$GUARD_DIR" <<'PYEOF'
+import errno
+import os
+import pathlib
+import stat
+import sys
+
+target = sys.argv[1]
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    sys.stderr.write(f"Invalid guard directory path: {target}\n")
+    raise SystemExit(1)
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+is_root = os.geteuid() == 0
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for part in p.parent.parts[1:]:
+        try:
+            nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except FileNotFoundError:
+            os.mkdir(part, 0o755, dir_fd=cur_fd)
+            nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+
+    leaf = p.parts[-1]
+    created = False
+    try:
+        dir_fd = os.open(leaf, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+    except FileNotFoundError:
+        try:
+            os.mkdir(leaf, 0o700, dir_fd=cur_fd)
+            created = True
+        except FileExistsError:
+            pass
+        dir_fd = os.open(leaf, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            sys.stderr.write(f"Refusing symlinked guard directory: {target}\n")
+        else:
+            sys.stderr.write(f"Refusing unsafe guard directory {target}: {exc}\n")
+        raise SystemExit(1)
+
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.stderr.write(f"Guard path is not a directory: {target}\n")
+            raise SystemExit(1)
+        if created:
+            if is_root:
+                os.fchown(dir_fd, 0, 0)
+            os.fchmod(dir_fd, 0o700)
+        else:
+            if is_root and st.st_uid != 0:
+                sys.stderr.write(f"Refusing non-root-owned guard directory {target} (uid={st.st_uid})\n")
+                raise SystemExit(1)
+            if (st.st_mode & 0o022) != 0:
+                sys.stderr.write(f"Refusing group/world-writable guard directory {target} (mode={oct(st.st_mode & 0o7777)})\n")
+                raise SystemExit(1)
+    finally:
+        os.close(dir_fd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+# Persist the start-refusal sentinel at a root-owned path outside every runner-snapshotted
+# target (/opt/owncast, /etc/owncast, /var/lib/owncast) so neither stage_app_archive nor
+# af-runner snapshot restoration can erase the veto before systemctl start (N4-3, N5-8).
+owncast_write_start_refused_sentinel() {
+    local reason="${1:-credential_refusal}"
+    if [[ -L "$GUARD_DIR" || -L "$START_REFUSED_SENTINEL" ]]; then
+        print_error "Refusing symlinked start-refusal guard path: ${START_REFUSED_SENTINEL}"
+        return 1
+    fi
+    owncast_ensure_guard_dir || {
+        print_error "Refusing unsafe start-refusal guard directory: ${GUARD_DIR}"
+        return 1
+    }
+    (umask 077
+    printf 'REFUSED_REASON=%s\nREMEDIATION=Restore %s with the current admin password, re-run with AF_OWNCAST_RESET_CREDENTIALS=1 if default abc123 credentials are active, or uninstall with DELETE_DATA=true and reinstall.\n' \
+        "$reason" "$CREDS_FILE" | write_config_file "$START_REFUSED_SENTINEL" 0600
+    ) 2>/dev/null || return 1
+    owncast_fchown_nofollow root root 0 "$START_REFUSED_SENTINEL" 2>/dev/null || true
+}
+
+owncast_clear_start_refused_sentinel() {
+    local sentinel=""
+    for sentinel in "$START_REFUSED_SENTINEL" "$LEGACY_START_REFUSED_SENTINEL"; do
+        if [[ -e "$sentinel" && ! -L "$sentinel" ]]; then
+            rm -f -- "$sentinel"
+        fi
+    done
+}
+
+owncast_rollback_is_unsafe_veto() {
+    local post_restore="${1:-false}"
+    [[ "${OWNCAST_REFUSAL_PATH:-false}" != true ]] || return 0
+    # Sticky flag: if bootstrap EVER observed default abc123 admin/stream credentials in the
+    # pre-run DB, rolling back to that pre-run DB is NEVER safe to restart (N4-3b).
+    [[ "${PRE_RUN_DB_KNOWN_UNSAFE:-false}" != true ]] || return 0
+    if [[ "${PRE_RUN_REFUSED_SENTINEL:-false}" == true && "${OWNCAST_PRE_RUN_DB_PROVEN:-false}" != true ]]; then
+        return 0
+    fi
+    if [[ "$post_restore" == true ]]; then
+        [[ -s "$DB_FILE" && -s "$CREDS_FILE" && ! -e "$START_REFUSED_SENTINEL" && ! -e "$LEGACY_START_REFUSED_SENTINEL" ]] || return 0
+    else
+        [[ "${PRE_RUN_DB_PRESENT:-false}" == true ]] || return 0
+    fi
+    return 1
+}
+
+owncast_rollback_is_safe_to_restart() {
+    local post_restore="${1:-false}"
+    [[ "${AF_ARCHIVE_ORIGINAL_PRESENT:-false}" == true ]] || return 1
+    if owncast_rollback_is_unsafe_veto "$post_restore"; then
+        return 1
+    fi
+    if [[ "${OWNCAST_PRE_RUN_DB_PROVEN:-false}" == true ]]; then
+        return 0
+    fi
+    # Healthy existing active install that failed before credential proof without
+    # hitting any refusal path: restore and restart previous state (R3-2).
+    if [[ "${PRE_RUN_SERVICE_ACTIVE:-false}" == true && "${PRE_RUN_DB_PRESENT:-false}" == true && "${PRE_RUN_CREDS_VALID:-false}" == true ]]; then
+        return 0
+    fi
+    return 1
+}
+
+owncast_revert_firewall_for_rollback() {
+    local allow_reopen="${1:-false}" post_restore="${2:-false}"
+    if [[ "$allow_reopen" == true ]]; then
+        [[ "${FW_SYNC_REVERTED:-false}" != true ]] || return 0
+    else
+        [[ "${FW_SYNC_CLOSED:-false}" != true ]] || return 0
+    fi
+    if [[ "$allow_reopen" == true && "${AF_ARCHIVE_ORIGINAL_PRESENT:-false}" == true ]]; then
+        local restore_rtmp_port="${PREV_RTMP_PORT:-}" restore_expose="${PREV_EXPOSE_RTMP:-}" restore_expose_raw=""
+        if [[ "$post_restore" == true ]]; then
+            [[ -n "$restore_rtmp_port" ]] || restore_rtmp_port="$(read_env_kv_value "$ENV_FILE" AF_OWNCAST_RTMP_PORT 2>/dev/null || true)"
+            if [[ -z "$restore_expose" ]]; then
+                restore_expose_raw="$(read_env_kv_value "$ENV_FILE" AF_OWNCAST_EXPOSE_RTMP 2>/dev/null || true)"
+                if [[ -n "$restore_expose_raw" ]]; then
+                    restore_expose="$(owncast_parse_bool "restored AF_OWNCAST_EXPOSE_RTMP" "$restore_expose_raw" 2>/dev/null || true)"
+                fi
+            fi
+        fi
+        if [[ "$restore_expose" == "1" ]] && valid_unprivileged_port "$restore_rtmp_port"; then
+            af_firewall_sync_package_ports "$PACKAGE_NAME" "${restore_rtmp_port}/tcp" || return 1
+            FW_SYNC_CLOSED=false
+        else
+            af_firewall_close_package "$PACKAGE_NAME" || return 1
+            FW_SYNC_CLOSED=true
+        fi
+    else
+        af_firewall_close_package "$PACKAGE_NAME" || return 1
+        FW_SYNC_CLOSED=true
+    fi
+    FW_SYNC_REVERTED=true
+}
+
+# Wrapper EXIT handler installed both via rollback_app_archive_update wrapping (before
+# stage_app_archive, R3-4) and on EXIT afterwards so bootstrap/netns cleanup, refusal
+# sentinel persistence, and firewall revert ALWAYS run FIRST (N3, R3-2, R3-3, R3-4, R3-8).
+owncast_on_exit() {
+    local rc="$1"
+    if [[ "${OWNCAST_IN_ON_EXIT:-false}" == true ]]; then
+        exit "$rc"
+    fi
+    OWNCAST_IN_ON_EXIT=true
+    trap - EXIT
+    trap '' INT TERM
+    set +e
+    owncast_stop_bootstrap_unit || true
+    [[ -z "${DBCHECK_TMP_DIR:-}" ]] || rm -rf --one-file-system -- "$DBCHECK_TMP_DIR" 2>/dev/null || true
+    [[ -z "${TMP_ZIP:-}" ]] || rm -f -- "$TMP_ZIP"
+    [[ -z "${TMP_EXTRACT:-}" ]] || rm -rf -- "$TMP_EXTRACT"
+
+    if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
+        # Ensure our rollback hook runs even if failure occurred inside stage_app_archive (R3-4).
+        # shellcheck disable=SC2034
+        AF_ARCHIVE_ROLLBACK_HOOK="owncast_rollback_cleanup"
+        if [[ "${OWNCAST_REFUSAL_PATH:-false}" == true || "${PRE_RUN_DB_KNOWN_UNSAFE:-false}" == true ]]; then
+            owncast_write_start_refused_sentinel "${OWNCAST_REFUSAL_REASON:-pre_run_db_known_unsafe}" || true
+        fi
+
+        if [[ "${AF_ARCHIVE_ORIGINAL_PRESENT:-false}" != true ]]; then
+            # Fresh install rollback: never start, disable/stop if written, close firewall if touched.
+            AF_ARCHIVE_STOPPED=false
+            if [[ -e "$UNIT_PATH" ]]; then
+                af_logged systemctl disable --now "$SERVICE_NAME" 2>/dev/null || af_logged systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+            fi
+            if [[ "${FW_SYNC_TOUCHED:-false}" == true ]]; then
+                owncast_revert_firewall_for_rollback false || true
+            fi
+        elif owncast_rollback_is_unsafe_veto false; then
+            # Unsafe/refused or missing-DB state: veto restart immediately, disable, and close firewall (N2, R3-3, R3-4).
+            AF_ARCHIVE_STOPPED=false
+            af_logged systemctl disable --now "$SERVICE_NAME" 2>/dev/null || af_logged systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+            owncast_revert_firewall_for_rollback false || true
+        elif owncast_rollback_is_safe_to_restart false; then
+            # Healthy active existing install or proven DB: allow rollback to restore & restart previous state (R3-2).
+            if [[ "${FW_SYNC_TOUCHED:-false}" == true ]]; then
+                owncast_revert_firewall_for_rollback true || true
+            fi
+        else
+            # Existing install was stopped before this run and hit no refusal path: keep it stopped without disabling.
+            AF_ARCHIVE_STOPPED=false
+            if [[ "${FW_SYNC_TOUCHED:-false}" == true ]]; then
+                owncast_revert_firewall_for_rollback true || true
+            fi
+        fi
+
+        if declare -F _owncast_orig_rollback_app_archive_update >/dev/null 2>&1; then
+            _owncast_orig_rollback_app_archive_update "$rc"
+        fi
+        exit "$rc"
+    fi
+    exit "$rc"
+}
+
+owncast_rollback_cleanup() {
+    trap '' INT TERM
+    owncast_stop_bootstrap_unit || true
+    [[ -z "${TMP_EXTRACT:-}" ]] || rm -rf -- "$TMP_EXTRACT"
+
+    if [[ "${OWNCAST_REFUSAL_PATH:-false}" == true || "${PRE_RUN_DB_KNOWN_UNSAFE:-false}" == true ]]; then
+        owncast_write_start_refused_sentinel "${OWNCAST_REFUSAL_REASON:-pre_run_db_known_unsafe}" || true
+    fi
+
+    if [[ "${AF_ARCHIVE_ORIGINAL_PRESENT:-false}" != true ]]; then
+        AF_ARCHIVE_STOPPED=false
+        if [[ "${FW_SYNC_TOUCHED:-false}" == true ]]; then
+            owncast_revert_firewall_for_rollback false || return 1
+        fi
+    elif owncast_rollback_is_unsafe_veto true; then
+        # Never restart af-owncast.service when restored state lacks a DB or hit a refusal path (N2, R3-3, N4-3).
+        AF_ARCHIVE_STOPPED=false
+        af_logged systemctl disable --now "$SERVICE_NAME" 2>/dev/null || af_logged systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+        owncast_revert_firewall_for_rollback false || return 1
+        if [[ "${OWNCAST_REFUSAL_PATH:-false}" == true || "${PRE_RUN_DB_KNOWN_UNSAFE:-false}" == true || -e "$START_REFUSED_SENTINEL" || -e "$LEGACY_START_REFUSED_SENTINEL" ]]; then
+            local _veto_reason="${OWNCAST_REFUSAL_REASON:-pre_run_db_known_unsafe}"
+            local _veto_msg="Start veto active for ${SERVICE_NAME}.service (reason: ${_veto_reason}): leaving service stopped/disabled and RTMP firewall closed, blocked by ConditionPathExists=!${START_REFUSED_SENTINEL} (systemd ConditionResult=no will refuse start/af-heal/runner restart until resolved). Fix ${CREDS_FILE}, re-run with AF_OWNCAST_RESET_CREDENTIALS=1 to prove non-default credentials and clear ${START_REFUSED_SENTINEL} automatically, or purge with DELETE_DATA=true."
+            print_warn "$_veto_msg"
+            if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+                af_write_failure_receipt 1 "start_veto" "start_veto" "$_veto_msg" || true
+            fi
+        else
+            print_warn "Start veto active for ${SERVICE_NAME}.service: leaving service stopped/disabled and RTMP firewall closed after rollback because the restored Owncast database (${DB_FILE}) is missing or empty (blocked by ConditionFileNotEmpty=${DB_FILE}). Inspect ${DB_FILE} and ${CREDS_FILE}, or reinstall cleanly."
+        fi
+    elif owncast_rollback_is_safe_to_restart true; then
+        if [[ "${FW_SYNC_TOUCHED:-false}" == true && "${FW_SYNC_REVERTED:-false}" != true ]]; then
+            owncast_revert_firewall_for_rollback true true || return 1
+        fi
+    else
+        # Existing install was previously stopped and DB is intact: keep it stopped without disabling.
+        AF_ARCHIVE_STOPPED=false
+        if [[ "${FW_SYNC_TOUCHED:-false}" == true && "${FW_SYNC_REVERTED:-false}" != true ]]; then
+            owncast_revert_firewall_for_rollback true true || return 1
+        fi
+    fi
+
+    if [[ "${AF_ARCHIVE_ORIGINAL_PRESENT:-false}" != true && "${CREATED_APP_USER:-false}" == true ]]; then
+        local pre_gid=""
+        if [[ "${CREATED_APP_GROUP:-false}" != true ]]; then
+            pre_gid="$(owncast_resolve_gid "$APP_USER" 2>/dev/null || true)"
+        fi
+        userdel "$APP_USER" >/dev/null 2>&1 || true
+        if [[ "${CREATED_APP_GROUP:-false}" == true ]]; then
+            if getent group "$APP_USER" >/dev/null 2>&1; then
+                groupdel "$APP_USER" >/dev/null 2>&1 || true
+            fi
+        elif [[ "$pre_gid" =~ ^[0-9]+$ ]] && ! getent group "$APP_USER" >/dev/null 2>&1 && command -v groupadd >/dev/null 2>&1; then
+            # Restore pre-existing group if userdel removed it under USERGROUPS_ENAB yes.
+            groupadd -g "$pre_gid" "$APP_USER" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [[ "${AF_ARCHIVE_ORIGINAL_PRESENT:-false}" != true && -n "${AF_ARCHIVE_BACKUP:-}" && -d "$AF_ARCHIVE_BACKUP" && ! -L "$AF_ARCHIVE_BACKUP" ]]; then
+        if [[ ! -e "$AF_ARCHIVE_BACKUP/app" && ! -e "$AF_ARCHIVE_BACKUP/unit" && ! -e "$AF_ARCHIVE_BACKUP/data-0" && ! -e "$AF_ARCHIVE_BACKUP/data-1" ]]; then
+            rm -rf -- "$AF_ARCHIVE_BACKUP"
+        fi
+    fi
+}
+
+owncast_prune_empty_backups() {
+    local backup="" owner=""
+    for backup in "${APP_DIR}".af-backup.*; do
+        [[ -d "$backup" && ! -L "$backup" ]] || continue
+        [[ ! -e "$backup/.af-archive-pending" ]] || continue
+        [[ -f "$backup/.af-archive-owner" && ! -L "$backup/.af-archive-owner" ]] || continue
+        owner="$(cat -- "$backup/.af-archive-owner" 2>/dev/null || true)"
+        [[ "$owner" == "$SERVICE_NAME" ]] || continue
+        if [[ ! -e "$backup/app" && ! -e "$backup/unit" && ! -e "$backup/data-0" && ! -e "$backup/data-1" ]]; then
+            rm -rf -- "$backup"
+        fi
+    done
+}
+
+# Create/verify directories and permissions strictly via O_NOFOLLOW + fchmod
+# so root never creates or chmods through service-writable symlinks.
+owncast_ensure_safe_dirs() {
+    python3 -I - "$@" <<'PYEOF'
+import os
+import pathlib
+import stat
+import sys
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+for spec in sys.argv[1:]:
+    mode_str, target = spec.split(":", 1)
+    mode = int(mode_str, 8)
+    p = pathlib.PurePosixPath(target)
+    if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+        raise SystemExit(f"Invalid directory path: {target}")
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try:
+        for idx, part in enumerate(p.parts[1:]):
+            is_last = idx == len(p.parts) - 2
+            try:
+                nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.mkdir(part, mode if is_last else 0o755, dir_fd=cur_fd)
+                nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"Expected directory at {target}")
+        os.fchmod(cur_fd, mode)
+    finally:
+        os.close(cur_fd)
+PYEOF
+}
+
+owncast_fchmod_nofollow() {
+    local mode="$1" target="$2"
+    python3 -I - "$mode" "$target" <<'PYEOF'
+import os
+import pathlib
+import stat
+import sys
+
+mode = int(sys.argv[1], 8)
+target = sys.argv[2]
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Invalid path: {target}")
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for part in p.parent.parts[1:]:
+        nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    fd = os.open(p.parts[-1], os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cur_fd)
+    try:
+        st = os.fstat(fd)
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise SystemExit(f"Refusing non-regular/non-dir target: {target}")
+        if stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+            raise SystemExit(f"Refusing hardlinked target: {target}")
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+owncast_resolve_uid() {
+    local name="$1"
+    if [[ "$name" == "root" ]]; then
+        printf '0\n'
+        return 0
+    fi
+    id -u "$name" 2>/dev/null
+}
+
+owncast_resolve_gid() {
+    local name="$1" entry="" gid=""
+    if [[ "$name" == "root" ]]; then
+        printf '0\n'
+        return 0
+    fi
+    entry="$(getent group "$name" 2>/dev/null || true)"
+    if [[ -n "$entry" ]]; then
+        IFS=':' read -r _ _ gid _ <<< "$entry"
+        if [[ "$gid" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$gid"
+            return 0
+        fi
+    fi
+    id -g "$name" 2>/dev/null
+}
+
+# FD-based O_NOFOLLOW ownership walk (single path or recursive tree).
+# Never follows symlinks and safely skips cross-device mounts, special files, and
+# hardlinked files (st_nlink != 1) with warnings so service-writable trees cannot
+# redirect root ownership or cause a denial of service on updates (R3-5).
+owncast_fchown_nofollow() {
+    local owner="$1" group="$2" recursive="$3"
+    shift 3
+    local uid="" gid="" walk_warnings="" warn_line=""
+    uid="$(owncast_resolve_uid "$owner")" || {
+        print_error "Failed to resolve UID for '${owner}'."
+        return 1
+    }
+    gid="$(owncast_resolve_gid "$group")" || {
+        print_error "Failed to resolve GID for '${group}'."
+        return 1
+    }
+    [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || {
+        print_error "Invalid numeric UID/GID resolved for ${owner}:${group}."
+        return 1
+    }
+
+    walk_warnings="$(python3 -I - "$uid" "$gid" "$recursive" "$@" <<'PYEOF'
+import os
+import pathlib
+import stat
+import sys
+
+uid = int(sys.argv[1])
+gid = int(sys.argv[2])
+recursive = sys.argv[3] == "1"
+targets = sys.argv[4:]
+is_root = os.geteuid() == 0
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def walk_dir_fd(dir_fd: int, display_path: str, root_dev: int) -> None:
+    try:
+        entries = os.listdir(dir_fd)
+    except OSError as exc:
+        print(f"Skipping unreadable directory during ownership walk: {display_path} ({exc})")
+        return
+    for entry in entries:
+        entry_path = f"{display_path}/{entry}"
+        try:
+            lst = os.lstat(entry, dir_fd=dir_fd)
+        except OSError as exc:
+            print(f"Skipping disappearing/unreadable entry during ownership walk: {entry_path} ({exc})")
+            continue
+        if stat.S_ISLNK(lst.st_mode):
+            # Never follow or chown symlinks inside managed trees.
+            continue
+        if stat.S_ISDIR(lst.st_mode):
+            try:
+                sub_fd = os.open(entry, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dir_fd)
+            except OSError as exc:
+                print(f"Skipping directory during ownership walk: {entry_path} ({exc})")
+                continue
+            try:
+                st = os.fstat(sub_fd)
+                if not stat.S_ISDIR(st.st_mode):
+                    print(f"Skipping entry whose type changed during ownership walk: {entry_path}")
+                    continue
+                if st.st_dev != root_dev:
+                    print(f"Skipping cross-device mount inside managed tree: {entry_path}")
+                    continue
+                if is_root:
+                    os.fchown(sub_fd, uid, gid)
+                walk_dir_fd(sub_fd, entry_path, root_dev)
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(lst.st_mode):
+            try:
+                f_fd = os.open(entry, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dir_fd)
+            except OSError as exc:
+                print(f"Skipping file during ownership walk: {entry_path} ({exc})")
+                continue
+            try:
+                st = os.fstat(f_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    print(f"Skipping entry whose type changed during ownership walk: {entry_path}")
+                    continue
+                if st.st_dev != root_dev:
+                    print(f"Skipping cross-device file inside managed tree: {entry_path}")
+                    continue
+                if st.st_nlink != 1:
+                    print(f"Skipping hardlinked file inside managed tree: {entry_path} (nlink={st.st_nlink})")
+                    continue
+                if is_root:
+                    os.fchown(f_fd, uid, gid)
+            finally:
+                os.close(f_fd)
+        else:
+            print(f"Skipping special file inside managed tree: {entry_path}")
+
+
+for target in targets:
+    p = pathlib.PurePosixPath(target)
+    if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+        raise SystemExit(f"Invalid ownership path: {target}")
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try:
+        for part in p.parent.parts[1:]:
+            nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        leaf = p.parts[-1]
+        lst = os.lstat(leaf, dir_fd=cur_fd)
+        if stat.S_ISLNK(lst.st_mode):
+            raise SystemExit(f"Refusing symlink ownership target: {target}")
+        flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        if stat.S_ISDIR(lst.st_mode):
+            flags |= O_DIRECTORY
+        fd = os.open(leaf, flags, dir_fd=cur_fd)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                if st.st_nlink != 1:
+                    raise SystemExit(f"Refusing hardlinked target: {target} (nlink={st.st_nlink})")
+                if is_root:
+                    os.fchown(fd, uid, gid)
+            elif stat.S_ISDIR(st.st_mode):
+                if is_root:
+                    os.fchown(fd, uid, gid)
+                if recursive:
+                    walk_dir_fd(fd, target, st.st_dev)
+            else:
+                raise SystemExit(f"Refusing non-regular/non-dir target: {target}")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(cur_fd)
+PYEOF
+    )" || return 1
+    if [[ -n "$walk_warnings" ]]; then
+        while IFS= read -r warn_line; do
+            [[ -n "$warn_line" ]] || continue
+            print_warn "$warn_line"
+        done <<< "$walk_warnings"
+    fi
+}
+
+# Preserve operator edits/comments in /etc/owncast/owncast.env; only update managed keys.
+owncast_sync_env_file() {
+    OWNCAST_ENV_WEB_HOST="$WEB_HOST" \
+    OWNCAST_ENV_WEB_PORT="$APP_PORT" \
+    OWNCAST_ENV_RTMP_PORT="$RTMP_PORT" \
+    OWNCAST_ENV_EXPOSE_RTMP="$EXPOSE_RTMP" \
+    safe_config_python "$ENV_FILE" <<'PYEOF'
+import os
+import re
+import sys
+
+env_path = sys.argv[1]
+managed = [
+    ("AF_OWNCAST_WEB_HOST", os.environ["OWNCAST_ENV_WEB_HOST"]),
+    ("AF_OWNCAST_WEB_PORT", os.environ["OWNCAST_ENV_WEB_PORT"]),
+    ("AF_OWNCAST_RTMP_PORT", os.environ["OWNCAST_ENV_RTMP_PORT"]),
+    ("AF_OWNCAST_EXPOSE_RTMP", os.environ["OWNCAST_ENV_EXPOSE_RTMP"]),
+]
+managed_map = dict(managed)
+key_re = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+with ManagedConfig(env_path, create_parents=True) as cfg:
+    existing = cfg.read_text(max_bytes=262144)
+    seen = set()
+    out_lines = []
+    for raw_line in existing.splitlines():
+        m = key_re.match(raw_line)
+        if m and m.group(1) in managed_map:
+            key = m.group(1)
+            if key not in seen:
+                out_lines.append(f"{key}={managed_map[key]}")
+                seen.add(key)
+            # Drop duplicate copies of managed keys if any existed.
+            continue
+        out_lines.append(raw_line)
+    for key, val in managed:
+        if key not in seen:
+            out_lines.append(f"{key}={val}")
+    rendered = "\n".join(out_lines) + "\n"
+    cfg.write_text(rendered, 0o640)
+PYEOF
+}
+
+report_progress 65 "Staging Owncast ${OWNCAST_VERSION}..."
+# Wrap rollback_app_archive_update BEFORE stage_app_archive so even a failure or
+# signal inside stage_app_archive (e.g. ENOSPC during cp -a) runs owncast_on_exit
+# first, never restarting af-owncast without a DB and never leaving RTMP open (R3-4),
+# and keeps INT/TERM ignored throughout the generic archive restore (R3-8, N5-5).
+if declare -F rollback_app_archive_update >/dev/null 2>&1 && ! declare -F _owncast_orig_rollback_app_archive_update >/dev/null 2>&1; then
+    _owncast_orig_rollback_raw="$(declare -f rollback_app_archive_update)"
+    _owncast_trap_needle="trap - EXIT INT TERM"
+    _owncast_trap_rep="trap - EXIT; trap '' INT TERM"
+    if [[ "$_owncast_orig_rollback_raw" != *"$_owncast_trap_needle"* ]]; then
+        print_error "Internal error: shared rollback_app_archive_update no longer contains expected '${_owncast_trap_needle}'; refusing to stage without signal-safe rollback."
+        exit 1
+    fi
+    _owncast_orig_rollback_def="${_owncast_orig_rollback_raw//$_owncast_trap_needle/$_owncast_trap_rep}"
+    if [[ "$_owncast_orig_rollback_def" == "$_owncast_orig_rollback_raw" || "$_owncast_orig_rollback_def" != *"$_owncast_trap_rep"* ]]; then
+        print_error "Internal error: failed to rewrite signal traps in shared rollback_app_archive_update; refusing to stage."
+        exit 1
+    fi
+    eval "_owncast_orig_${_owncast_orig_rollback_def}"
+    unset _owncast_orig_rollback_raw _owncast_orig_rollback_def _owncast_trap_needle _owncast_trap_rep
+    rollback_app_archive_update() {
+        owncast_on_exit "${1:-1}"
+    }
+fi
+stage_app_archive "$STAGE_SRC" "$APP_DIR" "owncast" "$STATE_DIR" "$SERVICE_NAME" "." "$CONFIG_DIR"
+# Register our wrapper EXIT/INT/TERM trap immediately after stage_app_archive as well.
+trap 'owncast_on_exit $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# shellcheck disable=SC2034 # Used by rollback_app_archive_update in packages/lib/config_database.sh
+AF_ARCHIVE_ROLLBACK_HOOK="owncast_rollback_cleanup"
+if [[ -n "${TMP_EXTRACT:-}" && -d "$TMP_EXTRACT" ]]; then
+    rm -rf -- "$TMP_EXTRACT"
+fi
+TMP_EXTRACT=""
+queue_app_version "${APP_DIR}/.af-version" "${OWNCAST_VERSION}"
+
+# Re-verify paths AFTER stage_app_archive has stopped af-owncast.service (closes TOCTOU window).
+owncast_validate_paths || exit 1
+
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    if getent group "$APP_USER" >/dev/null 2>&1; then
+        useradd --system -g "$APP_USER" --no-create-home --home-dir "$STATE_DIR" --shell /usr/sbin/nologin "$APP_USER"
+        CREATED_APP_USER=true
+        CREATED_APP_GROUP=false
+    else
+        useradd --system --user-group --no-create-home --home-dir "$STATE_DIR" --shell /usr/sbin/nologin "$APP_USER"
+        CREATED_APP_USER=true
+        CREATED_APP_GROUP=true
+    fi
+fi
+
+report_progress 72 "Configuring Owncast on ${WEB_HOST}:${APP_PORT} (RTMP ${DEFAULT_RTMP_BIND}:${RTMP_PORT}/tcp)..."
+owncast_ensure_safe_dirs "0750:${STATE_DIR}" "0750:${DATA_DIR}" "0750:${CONFIG_DIR}"
+owncast_sync_env_file
+
+# Record whether this installer created the owncast account/group so purge
+# never deletes a pre-existing account it did not create (Opus-9 / N9).
+# Preserve an existing receipt across updates, reinstalls, and retained reinstalls.
+# Apply all directory/file ownership and modes in a single fd-based O_NOFOLLOW Python pass.
+owncast_apply_managed_ownership() {
+    local app_uid="" app_gid="" walk_warnings="" warn_line=""
+    app_uid="$(owncast_resolve_uid "$APP_USER")" || {
+        print_error "Failed to resolve UID for '${APP_USER}'."
+        return 1
+    }
+    app_gid="$(owncast_resolve_gid "$APP_USER")" || {
+        print_error "Failed to resolve GID for '${APP_USER}'."
+        return 1
+    }
+    [[ "$app_uid" =~ ^[0-9]+$ && "$app_gid" =~ ^[0-9]+$ ]] || {
+        print_error "Invalid numeric UID/GID resolved for ${APP_USER}."
+        return 1
+    }
+
+    walk_warnings="$(python3 -I - "$app_uid" "$app_gid" "$APP_DIR" "$APP_BINARY" "$STATE_DIR" "$CONFIG_DIR" "$ENV_FILE" "$ACCOUNT_RECEIPT_FILE" "$CREDS_FILE" "$START_REFUSED_SENTINEL" <<'PYEOF'
+import os
+import pathlib
+import stat
+import sys
+
+app_uid = int(sys.argv[1])
+app_gid = int(sys.argv[2])
+app_dir, app_binary, state_dir, config_dir, env_file, acct_file, creds_file, refused_file = sys.argv[3:11]
+is_root = os.geteuid() == 0
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def walk_dir_fd(dir_fd: int, display_path: str, root_dev: int, uid: int, gid: int) -> None:
+    try:
+        entries = os.listdir(dir_fd)
+    except OSError as exc:
+        print(f"Skipping unreadable directory during ownership walk: {display_path} ({exc})")
+        return
+    for entry in entries:
+        entry_path = f"{display_path}/{entry}"
+        try:
+            lst = os.lstat(entry, dir_fd=dir_fd)
+        except OSError as exc:
+            print(f"Skipping disappearing/unreadable entry during ownership walk: {entry_path} ({exc})")
+            continue
+        if stat.S_ISLNK(lst.st_mode):
+            continue
+        if stat.S_ISDIR(lst.st_mode):
+            try:
+                sub_fd = os.open(entry, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dir_fd)
+            except OSError as exc:
+                print(f"Skipping directory during ownership walk: {entry_path} ({exc})")
+                continue
+            try:
+                st = os.fstat(sub_fd)
+                if not stat.S_ISDIR(st.st_mode):
+                    print(f"Skipping entry whose type changed during ownership walk: {entry_path}")
+                    continue
+                if st.st_dev != root_dev:
+                    print(f"Skipping cross-device mount inside managed tree: {entry_path}")
+                    continue
+                if is_root:
+                    os.fchown(sub_fd, uid, gid)
+                walk_dir_fd(sub_fd, entry_path, root_dev, uid, gid)
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(lst.st_mode):
+            try:
+                f_fd = os.open(entry, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dir_fd)
+            except OSError as exc:
+                print(f"Skipping file during ownership walk: {entry_path} ({exc})")
+                continue
+            try:
+                st = os.fstat(f_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    print(f"Skipping entry whose type changed during ownership walk: {entry_path}")
+                    continue
+                if st.st_dev != root_dev:
+                    print(f"Skipping cross-device file inside managed tree: {entry_path}")
+                    continue
+                if st.st_nlink != 1:
+                    print(f"Skipping hardlinked file inside managed tree: {entry_path} (nlink={st.st_nlink})")
+                    continue
+                if is_root:
+                    os.fchown(f_fd, uid, gid)
+            finally:
+                os.close(f_fd)
+        else:
+            print(f"Skipping special file inside managed tree: {entry_path}")
+
+
+def apply_one(target: str, uid: int, gid: int, recursive: bool, mode: int | None = None, optional: bool = False) -> None:
+    p = pathlib.PurePosixPath(target)
+    if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+        raise SystemExit(f"Invalid ownership path: {target}")
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try:
+        for part in p.parent.parts[1:]:
+            try:
+                nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if optional:
+                    return
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        leaf = p.parts[-1]
+        try:
+            lst = os.lstat(leaf, dir_fd=cur_fd)
+        except FileNotFoundError:
+            if optional:
+                return
+            raise
+        if stat.S_ISLNK(lst.st_mode):
+            raise SystemExit(f"Refusing symlink ownership target: {target}")
+        flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        if stat.S_ISDIR(lst.st_mode):
+            flags |= O_DIRECTORY
+        fd = os.open(leaf, flags, dir_fd=cur_fd)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                if st.st_nlink != 1:
+                    raise SystemExit(f"Refusing hardlinked target: {target} (nlink={st.st_nlink})")
+                if is_root:
+                    os.fchown(fd, uid, gid)
+                if mode is not None:
+                    os.fchmod(fd, mode)
+            elif stat.S_ISDIR(st.st_mode):
+                if is_root:
+                    os.fchown(fd, uid, gid)
+                if mode is not None:
+                    os.fchmod(fd, mode)
+                if recursive:
+                    walk_dir_fd(fd, target, st.st_dev, uid, gid)
+            else:
+                raise SystemExit(f"Refusing non-regular/non-dir target: {target}")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(cur_fd)
+
+
+apply_one(app_dir, 0, 0, True, 0o755)
+apply_one(app_binary, 0, 0, False, 0o755)
+apply_one(state_dir, app_uid, app_gid, True)
+apply_one(config_dir, 0, app_gid, False, 0o750)
+apply_one(env_file, 0, app_gid, False, 0o640)
+apply_one(acct_file, 0, 0, False, 0o600)
+apply_one(creds_file, 0, 0, False, 0o600, optional=True)
+apply_one(refused_file, 0, 0, False, 0o600, optional=True)
+PYEOF
+    )" || return 1
+    if [[ -n "$walk_warnings" ]]; then
+        while IFS= read -r warn_line; do
+            [[ -n "$warn_line" ]] || continue
+            print_warn "$warn_line"
+        done <<< "$walk_warnings"
+    fi
+}
+
+if [[ "$CREATED_APP_USER" == true ]]; then
+    _created_grp_flag="0"
+    [[ "$CREATED_APP_GROUP" == true ]] && _created_grp_flag="1"
+    (umask 077
+    printf 'CREATED_USER=1\nCREATED_GROUP=%s\n' "$_created_grp_flag" | write_config_file "$ACCOUNT_RECEIPT_FILE" 0600
+    ) || exit 1
+elif [[ ! -e "$ACCOUNT_RECEIPT_FILE" ]]; then
+    (umask 077
+    printf 'CREATED_USER=0\nCREATED_GROUP=0\n' | write_config_file "$ACCOUNT_RECEIPT_FILE" 0600
+    ) || exit 1
+fi
+
+owncast_apply_managed_ownership
+
+# Classify the (db present?, credentials present?) states explicitly while service is stopped.
+DB_PRESENT=false
+CREDS_PRESENT=false
+CREDS_PASS_VALID=false
+CREDS_KEY_VALID=false
+CREDS_STREAM_KEY_DEFAULT=false
+STORED_ADMIN_PASS=""
+STORED_STREAM_KEY=""
+
+if [[ -s "$DB_FILE" ]]; then
+    DB_PRESENT=true
+fi
+if [[ -s "$CREDS_FILE" ]]; then
+    CREDS_PRESENT=true
+    STORED_ADMIN_PASS="$(read_creds_kv_value "$CREDS_FILE" OWNCAST_ADMIN_PASSWORD)"
+    STORED_STREAM_KEY="$(read_creds_kv_value "$CREDS_FILE" OWNCAST_STREAM_KEY)"
+    if [[ -n "$STORED_ADMIN_PASS" ]] && owncast_validate_password_quiet "$STORED_ADMIN_PASS"; then
+        CREDS_PASS_VALID=true
+    fi
+    if [[ "$STORED_STREAM_KEY" == "abc123" ]]; then
+        CREDS_STREAM_KEY_DEFAULT=true
+    elif [[ -n "$STORED_STREAM_KEY" ]] && owncast_validate_stream_key_quiet "$STORED_STREAM_KEY"; then
+        CREDS_KEY_VALID=true
+    fi
+fi
+
+if [[ "$DB_PRESENT" == false && "$CREDS_PRESENT" == false ]]; then
+    CRED_STATE="fresh"
+elif [[ "$DB_PRESENT" == false && "$CREDS_PRESENT" == true ]]; then
+    CRED_STATE="stale_creds_no_db"
+    log_warn "Credentials file ${CREDS_FILE} exists without an Owncast database (${DB_FILE}); treating as fresh initialization inside isolated bootstrap."
+elif [[ "$DB_PRESENT" == true && "$CREDS_PASS_VALID" == true && ( "$CREDS_KEY_VALID" == true || "$CREDS_STREAM_KEY_DEFAULT" == true ) ]]; then
+    CRED_STATE="existing_verified"
+    if [[ "$CREDS_STREAM_KEY_DEFAULT" == true ]]; then
+        log_warn "Credentials file ${CREDS_FILE} contains default stream key 'abc123'; treating as unproven and rotating inside isolated bootstrap."
+    fi
+elif [[ "$DB_PRESENT" == true ]]; then
+    if [[ "$RESET_CREDENTIALS" == "1" ]]; then
+        CRED_STATE="db_reset_credentials"
+        log_warn "Existing Owncast database found without valid ${CREDS_FILE}; AF_OWNCAST_RESET_CREDENTIALS=1 requested safe isolated bootstrap recovery."
+    else
+        OWNCAST_REFUSAL_PATH=true
+        OWNCAST_REFUSAL_REASON="missing_or_invalid_credentials_file"
+        owncast_write_start_refused_sentinel "$OWNCAST_REFUSAL_REASON" || true
+        print_error "Start veto engaged (${START_REFUSED_SENTINEL}): existing Owncast database found at ${DB_FILE}, but ${CREDS_FILE} is missing, unparseable, or contains default admin credentials. Restore ${CREDS_FILE} (0600 root:root) with valid credentials, re-run with AF_OWNCAST_RESET_CREDENTIALS=1 if the database still uses default 'abc123' credentials, or uninstall with DELETE_DATA=true and reinstall."
+        exit 1
+    fi
+fi
+
+# Write the permanent systemd unit now, but DO NOT start af-owncast.service until
+# isolated NetworkNamespacePath bootstrap completes credential rotation/verification and RTMP bind setup.
+# ConditionFileNotEmpty + ConditionPathExists make the "never start unsafe state" veto durable across
+# af-heal, UI Start, and failed data-volume mounts at boot (R3-3).
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=Owncast Live Streaming and Chat Server (AetherFlow Managed)
+Documentation=https://owncast.online/docs/
+After=network-online.target
+Wants=network-online.target
+ConditionFileNotEmpty=${DB_FILE}
+ConditionPathExists=!${START_REFUSED_SENTINEL}
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_USER}
+WorkingDirectory=${STATE_DIR}
+EnvironmentFile=${ENV_FILE}
+ExecStart=${APP_BINARY} -webserverip ${WEB_HOST} -webserverport ${APP_PORT} -rtmpport ${RTMP_PORT}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+LimitNOFILE=65535
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=all
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=${STATE_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Execute a command inside the pinned isolated bootstrap network namespace.
+# Uses the pinned /proc/self/fd/<fd> handle and re-verifies its inode identity
+# against both EXPECTED_BOOTSTRAP_NETNS_ID, HOST_NETNS_ID, and literal /proc/1/ns/net
+# before every nsenter call so PID reuse or env spoofing can never redirect traffic to host netns (N1, R3-7).
+owncast_nsenter_exec() {
+    local fd_target="" fd_netns="" real_host_ns=""
+    [[ "${BOOTSTRAP_NETNS_FD:-}" =~ ^[0-9]+$ ]] || return 1
+    [[ -n "${BOOTSTRAP_NETNS_ID:-}" && -n "${HOST_NETNS_ID:-}" && "$BOOTSTRAP_NETNS_ID" != "$HOST_NETNS_ID" ]] || return 1
+    fd_target="$(readlink "/proc/self/fd/${BOOTSTRAP_NETNS_FD}" 2>/dev/null || true)"
+    fd_netns="${fd_target##*/}"
+    if [[ -z "$fd_netns" || "$fd_netns" != "$BOOTSTRAP_NETNS_ID" || "$fd_netns" == "$HOST_NETNS_ID" ]]; then
+        print_error "Pinned Owncast bootstrap network namespace verification failed (expected ${BOOTSTRAP_NETNS_ID}, got ${fd_netns:-missing})."
+        return 1
+    fi
+    if [[ -n "${EXPECTED_BOOTSTRAP_NETNS_ID:-}" && "$fd_netns" != "$EXPECTED_BOOTSTRAP_NETNS_ID" ]]; then
+        print_error "Pinned Owncast bootstrap netns (${fd_netns}) does not match created netns (${EXPECTED_BOOTSTRAP_NETNS_ID})."
+        return 1
+    fi
+    real_host_ns="$(readlink /proc/1/ns/net 2>/dev/null || true)"
+    if [[ -n "$real_host_ns" && ( "$fd_netns" == "$real_host_ns" || "$BOOTSTRAP_NETNS_ID" == "$real_host_ns" ) ]]; then
+        print_error "Refusing nsenter: pinned Owncast bootstrap netns matches live host /proc/1/ns/net (${real_host_ns})."
+        return 1
+    fi
+    nsenter --net="/proc/self/fd/${BOOTSTRAP_NETNS_FD}" -- "$@"
+}
+
+# Owncast Admin API helpers: executed exclusively inside the isolated bootstrap unit's
+# pinned private network namespace via nsenter. Credentials and JSON bodies travel via
+# curl's stdin `-K -` config so secrets never appear on argv, in ps, or in logs.
+owncast_admin_api_request() {
+    local method="$1" endpoint="$2" auth_password="$3" payload_json="${4:-}" raw_output="" body=""
+    [[ "${BOOTSTRAP_NETNS_FD:-}" =~ ^[0-9]+$ ]] || return 1
+    raw_output="$(
+        OWNCAST_API_METHOD="$method" \
+        OWNCAST_API_PASS="$auth_password" \
+        OWNCAST_API_BODY="$payload_json" \
+        python3 -I - <<'PYEOF' | owncast_nsenter_exec curl --disable --noproxy '*' -sS --connect-timeout 5 --max-time 15 -w '\n%{http_code}' -K - "http://127.0.0.1:${APP_PORT}${endpoint}"
+import base64
+import os
+import sys
+
+method = os.environ["OWNCAST_API_METHOD"]
+password = os.environ["OWNCAST_API_PASS"]
+body = os.environ.get("OWNCAST_API_BODY", "")
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in password):
+    raise SystemExit("Admin password cannot contain control characters")
+token = base64.b64encode(f"admin:{password}".encode("utf-8")).decode("ascii")
+sys.stdout.write(f'request = "{method}"\n')
+sys.stdout.write(f'header = "Authorization: Basic {token}"\n')
+sys.stdout.write('header = "X-Owncast-CSRF-Protection: 1"\n')
+if body:
+    escaped = body.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+    sys.stdout.write('header = "Content-Type: application/json"\n')
+    sys.stdout.write(f'data = "{escaped}"\n')
+PYEOF
+    )" || return 1
+
+    body="$(
+        OWNCAST_API_METHOD="$method" \
+        OWNCAST_API_RAW="$raw_output" \
+        python3 -I - <<'PYEOF'
+import json
+import os
+import sys
+
+raw = os.environ.get("OWNCAST_API_RAW", "")
+method = os.environ.get("OWNCAST_API_METHOD", "GET").upper()
+if "\n" in raw:
+    body, status = raw.rsplit("\n", 1)
+else:
+    body, status = "", raw
+status = status.strip()
+if status != "200":
+    sys.stderr.write(f"Owncast admin API returned HTTP {status!r} (expected 200)\n")
+    raise SystemExit(1)
+body_stripped = body.strip()
+if not body_stripped:
+    sys.stderr.write("Empty response body from Owncast admin API\n")
+    raise SystemExit(1)
+try:
+    data = json.loads(body_stripped)
+except Exception as exc:
+    sys.stderr.write(f"Non-JSON response from Owncast admin API: {exc}\n")
+    raise SystemExit(1)
+if not isinstance(data, dict):
+    sys.stderr.write("Unexpected non-object JSON response from Owncast admin API\n")
+    raise SystemExit(1)
+if data.get("success") is False:
+    sys.stderr.write("Owncast admin API rejected request (success=false)\n")
+    raise SystemExit(1)
+if method == "POST" and data.get("success") is not True:
+    sys.stderr.write("Owncast admin API POST did not confirm success=true\n")
+    raise SystemExit(1)
+sys.stdout.write(body_stripped + "\n")
+PYEOF
+    )" || return 1
+
+    printf '%s\n' "$body"
+}
+
+owncast_admin_api_probe_status() {
+    local endpoint="$1" auth_password="$2" status=""
+    [[ "${BOOTSTRAP_NETNS_FD:-}" =~ ^[0-9]+$ ]] || return 1
+    status="$(
+        OWNCAST_API_PASS="$auth_password" \
+        python3 -I - <<'PYEOF' | owncast_nsenter_exec curl --disable --noproxy '*' -sS --connect-timeout 5 --max-time 15 -o /dev/null -w '%{http_code}' -K - "http://127.0.0.1:${APP_PORT}${endpoint}"
+import base64
+import os
+import sys
+
+password = os.environ["OWNCAST_API_PASS"]
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in password):
+    raise SystemExit("Admin password cannot contain control characters")
+token = base64.b64encode(f"admin:{password}".encode("utf-8")).decode("ascii")
+sys.stdout.write('request = "GET"\n')
+sys.stdout.write(f'header = "Authorization: Basic {token}"\n')
+sys.stdout.write('header = "X-Owncast-CSRF-Protection: 1"\n')
+PYEOF
+    )" || return 1
+    [[ "$status" =~ ^[0-9]{3}$ ]] || return 1
+    printf '%s\n' "$status"
+}
+
+# Resolve desired RTMP bind address (N5, N4-4, N5-2):
+# - EXPOSE_RTMP=0: always enforce 127.0.0.1.
+# - EXPOSE_RTMP=1: set 0.0.0.0 when current value is empty, default (0.0.0.0),
+#   or loopback (127.0.0.0/8, ::1); preserve any valid operator-set custom
+#   non-loopback bare IP literal (no whitespace, control chars, brackets, or zone IDs).
+#   Fails closed on whitespace-padded or non-literal addresses instead of silently trimming.
+owncast_resolve_rtmp_bind() {
+    local expose="$1" current_bind="${2:-}"
+    OWNCAST_EXPOSE="$expose" OWNCAST_CUR_BIND="$current_bind" python3 -I - <<'PYEOF'
+import ipaddress
+import os
+import sys
+
+expose = os.environ.get("OWNCAST_EXPOSE", "1")
+current = os.environ.get("OWNCAST_CUR_BIND", "")
+
+if expose != "1":
+    print("127.0.0.1")
+    raise SystemExit(0)
+
+if current == "" or current == "0.0.0.0":
+    print("0.0.0.0")
+    raise SystemExit(0)
+
+if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in current) or "%" in current or "[" in current or "]" in current:
+    sys.stderr.write(f"Unsupported Owncast RTMP bind address: {current!r}\n")
+    raise SystemExit(1)
+
+try:
+    ip = ipaddress.ip_address(current)
+except ValueError:
+    sys.stderr.write(f"Unsupported Owncast RTMP bind address: {current!r}\n")
+    raise SystemExit(1)
+
+if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+    ip = ip.ipv4_mapped
+if ip.is_loopback:
+    print("0.0.0.0")
+    raise SystemExit(0)
+
+print(current)
+PYEOF
+}
+
+# Build updated streamKeys payload preserving operator-added keys (N7).
+# Always drops 'abc123'; when drop_managed=1 also drops old_managed_key and any
+# previous AetherFlow-managed key entry, then appends the new CSPRNG managed key.
+owncast_build_merged_streamkeys_json() {
+    local current_cfg_json="$1" new_key="$2" old_managed_key="${3:-}" drop_managed="${4:-0}"
+    OWNCAST_CFG="$current_cfg_json" \
+    OWNCAST_NEW_KEY="$new_key" \
+    OWNCAST_OLD_KEY="$old_managed_key" \
+    OWNCAST_DROP_MANAGED="$drop_managed" \
+    python3 -I - <<'PYEOF'
+import json
+import os
+
+raw_cfg = os.environ.get("OWNCAST_CFG", "").strip()
+new_key = os.environ["OWNCAST_NEW_KEY"]
+old_key = os.environ.get("OWNCAST_OLD_KEY", "")
+drop_managed = os.environ.get("OWNCAST_DROP_MANAGED", "0") == "1"
+
+MANAGED_COMMENT = "AetherFlow default stream key"
+kept = []
+seen_keys = set()
+
+if raw_cfg:
+    data = json.loads(raw_cfg)
+    stream_keys = data.get("streamKeys")
+    if isinstance(stream_keys, list):
+        for entry in stream_keys:
+            if not isinstance(entry, dict):
+                continue
+            k = entry.get("key")
+            if not isinstance(k, str) or not k:
+                continue
+            comment = entry.get("comment")
+            if not isinstance(comment, str):
+                comment = ""
+            if k == "abc123":
+                continue
+            if drop_managed and ((old_key and k == old_key) or comment == MANAGED_COMMENT):
+                continue
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            kept.append({"key": k, "comment": comment})
+
+if new_key not in seen_keys:
+    kept.append({"key": new_key, "comment": MANAGED_COMMENT})
+
+print(json.dumps({"value": kept}))
+PYEOF
+}
+
+owncast_verify_serverconfig() {
+    local cfg_json="$1" expected_rtmp_bind="$2" expected_stream_key="${3:-}"
+    OWNCAST_VERIFY_CFG="$cfg_json" \
+    OWNCAST_EXPECTED_RTMP_BIND="$expected_rtmp_bind" \
+    OWNCAST_EXPECTED_KEY="$expected_stream_key" \
+    python3 -I - <<'PYEOF' || return 1
+import json
+import os
+import sys
+
+try:
+    data = json.loads(os.environ["OWNCAST_VERIFY_CFG"])
+except Exception as exc:
+    sys.stderr.write(f"Invalid serverconfig JSON: {exc}\n")
+    raise SystemExit(1)
+if not isinstance(data, dict):
+    sys.stderr.write("Unexpected non-object serverconfig response\n")
+    raise SystemExit(1)
+
+stream_keys = data.get("streamKeys")
+if not isinstance(stream_keys, list) or not stream_keys:
+    sys.stderr.write("Missing or empty streamKeys in /api/admin/serverconfig response\n")
+    raise SystemExit(1)
+keys = []
+for entry in stream_keys:
+    if not isinstance(entry, dict) or not isinstance(entry.get("key"), str) or not entry["key"]:
+        sys.stderr.write("Malformed streamKeys entry in /api/admin/serverconfig response\n")
+        raise SystemExit(1)
+    keys.append(entry["key"])
+if "abc123" in keys:
+    sys.stderr.write("Default Owncast stream key abc123 still present\n")
+    raise SystemExit(1)
+expected_key = os.environ.get("OWNCAST_EXPECTED_KEY", "")
+if expected_key and expected_key not in keys:
+    sys.stderr.write("Expected Owncast stream key not active after rotation\n")
+    raise SystemExit(1)
+
+rtmp_bind = data.get("rtmpServerAddress")
+expected_bind = os.environ["OWNCAST_EXPECTED_RTMP_BIND"]
+if not isinstance(rtmp_bind, str) or not rtmp_bind:
+    sys.stderr.write("Missing rtmpServerAddress in /api/admin/serverconfig response\n")
+    raise SystemExit(1)
+if rtmp_bind != expected_bind:
+    sys.stderr.write(f"Owncast rtmpServerAddress mismatch: expected {expected_bind!r}, got {rtmp_bind!r}\n")
+    raise SystemExit(1)
+PYEOF
+}
+
+owncast_write_credentials_receipt() {
+    local admin_pass="$1" stream_key="$2"
+    (umask 077
+    printf 'OWNCAST_ADMIN_USER=admin\nOWNCAST_ADMIN_PASSWORD=%s\nOWNCAST_STREAM_KEY=%s\n' \
+        "$admin_pass" "$stream_key" | write_config_file "$CREDS_FILE" 0600
+    ) || return 1
+    owncast_fchown_nofollow root root 0 "$CREDS_FILE" || return 1
+    set_config_file_mode 0600 "$CREDS_FILE" || return 1
+}
+
+owncast_random_secret() {
+    python3 -I -c 'import secrets; print(secrets.token_hex(24))'
+}
+
+owncast_select_admin_password() {
+    if [[ -n "$EXPLICIT_PASS" ]]; then
+        printf '%s\n' "$EXPLICIT_PASS"
+        return 0
+    fi
+    if [[ -n "${MASTER_PASS:-}" ]] && owncast_validate_password_quiet "${MASTER_PASS}"; then
+        printf '%s\n' "${MASTER_PASS}"
+        return 0
+    fi
+    owncast_random_secret
+}
+
+owncast_json_value() {
+    OWNCAST_JSON_VAL="$1" python3 -I - <<'PYEOF'
+import json
+import os
+
+print(json.dumps({"value": os.environ["OWNCAST_JSON_VAL"]}))
+PYEOF
+}
+
+# Create and configure a dedicated loopback-only network namespace held by a bounded
+# holder process for the isolated Owncast bootstrap (N4-1, N4-5, N4-6, R3-1, R3-6, R3-7).
+# - Unlike `ip netns add` (whose /run/netns bind mount is invisible to PID1 when
+#   aetherflow-runner.service executes installers in a private mount namespace),
+#   /proc/<holder-pid>/ns/net is visible from every mount namespace.
+# - Writing /proc/sys/net/ipv{4,6}/ip_nonlocal_bind directly inside the holder's
+#   private netns avoids any procps/sysctl dependency (N4-6) and lets Owncast bind
+#   operator-configured custom RTMP IP literals without fatal EADDRNOTAVAIL and
+#   without ever exposing a host listener.
+# - The holder exits automatically after 900s (`exec sleep 900`, N4-5), is tracked
+#   by (PID, starttime, netns inode) to prevent PID-reuse kills, and is killed on
+#   every exit path.
+owncast_setup_bootstrap_netns() {
+    local host_ns="" real_host_ns="" rand_tag="" ready_fd="" ready_line=""
+    local holder_stat="" holder_state="" holder_start="" holder_ns=""
+    local holder_fs_type="" holder_stat_ino="" expected_ino=""
+
+    host_ns="$(readlink "${PROC_ROOT}/1/ns/net" 2>/dev/null || true)"
+    real_host_ns="$(readlink /proc/1/ns/net 2>/dev/null || true)"
+    if [[ "$PROC_ROOT" == "/proc" && -n "$real_host_ns" ]]; then
+        host_ns="$real_host_ns"
+    fi
+    if [[ ! "$host_ns" =~ ^net:\[[0-9]+\]$ ]]; then
+        print_error "Owncast cannot be safely initialized on this host: unable to read host network namespace (${PROC_ROOT}/1/ns/net)."
+        return 1
+    fi
+    HOST_NETNS_ID="$host_ns"
+
+    owncast_ensure_safe_dirs "0700:${BOOTSTRAP_HOLDER_DIR}" || {
+        print_error "Owncast cannot be safely initialized on this host: failed to prepare ${BOOTSTRAP_HOLDER_DIR}."
+        return 1
+    }
+    owncast_fchown_nofollow root root 0 "$BOOTSTRAP_HOLDER_DIR" || return 1
+
+    rand_tag="$(python3 -I -c 'import secrets; print(secrets.token_hex(4))')" || return 1
+    BOOTSTRAP_HOLDER_META_FILE="${BOOTSTRAP_HOLDER_DIR}/holder-${$}-${rand_tag}.meta"
+
+    local holder_sleep="${BOOTSTRAP_HOLDER_SLEEP_SEC:-900}"
+    if [[ ! "$holder_sleep" =~ ^[1-9][0-9]*$ ]]; then
+        holder_sleep=900
+    fi
+
+    # Launch holder in a new network namespace via a private handshake pipe so readiness
+    # does not depend on external `sleep` and the holder closes ALL inherited fds > 2
+    # (including AF_MAINTENANCE_GUARD_FD and lock fds) before exec (N5-3).
+    exec {ready_fd}< <(
+        if declare -F owncast_close_all_extra_fds >/dev/null 2>&1; then
+            owncast_close_all_extra_fds
+        else
+            if [[ -d /proc/self/fd ]]; then
+                for _fd_path in /proc/self/fd/*; do
+                    _fd_num="${_fd_path##*/}"
+                    [[ "$_fd_num" =~ ^[0-9]+$ ]] || continue
+                    (( _fd_num <= 2 )) && continue
+                    [[ -e "/proc/self/fd/$_fd_num" ]] || continue
+                    exec {_fd_num}>&- || true
+                done
+            fi
+            unset AF_MAINTENANCE_GUARD_FD PACKAGE_LOCK_FD
+        fi
+        exec unshare --net -- /bin/sh -c '
+            set -e
+            if command -v timeout >/dev/null 2>&1; then
+                timeout --kill-after=2 5 ip link set lo up >&2
+            else
+                ip link set lo up >&2
+            fi
+            printf "1\n" > /proc/sys/net/ipv4/ip_nonlocal_bind
+            if [ -e /proc/sys/net/ipv6/ip_nonlocal_bind ]; then
+                printf "1\n" > /proc/sys/net/ipv6/ip_nonlocal_bind
+            fi
+            printf "ready\n"
+            exec >/dev/null
+            exec sleep '"${holder_sleep}"'
+        ' </dev/null 2>>"${LOGFILE:-/dev/null}"
+    )
+    BOOTSTRAP_HOLDER_PID=$!
+
+    # Immediately record provisional holder tracking metadata right after fork so
+    # an installer SIGKILL before readiness never leaves an untracked holder (N5-3).
+    local prov_stat="" prov_start=""
+    prov_stat="$(owncast_read_pid_stat_info "$BOOTSTRAP_HOLDER_PID" "$PROC_ROOT" 2>/dev/null || owncast_read_pid_stat_info "$BOOTSTRAP_HOLDER_PID" "/proc" 2>/dev/null || true)"
+    prov_start="${prov_stat#* }"
+    if [[ ! "$prov_start" =~ ^[0-9]+$ ]]; then
+        prov_start="0"
+    fi
+    (umask 077
+    printf 'PID=%s\nSTARTTIME=%s\nNETNS=pending\n' \
+        "$BOOTSTRAP_HOLDER_PID" "$prov_start" \
+        | write_config_file "$BOOTSTRAP_HOLDER_META_FILE" 0600
+    ) || {
+        exec {ready_fd}<&- || true
+        owncast_teardown_bootstrap_netns || true
+        print_error "Failed to record provisional Owncast bootstrap netns holder metadata."
+        return 1
+    }
+    owncast_fchown_nofollow root root 0 "$BOOTSTRAP_HOLDER_META_FILE" 2>/dev/null || true
+
+    IFS= read -r -t 10 ready_line <&"$ready_fd" || true
+    exec {ready_fd}<&- || true
+
+    if [[ "$ready_line" != "ready" ]]; then
+        owncast_teardown_bootstrap_netns || true
+        print_error "Owncast cannot be safely initialized on this host: isolated network namespace holder failed to initialize (CLONE_NEWNET, loopback, or ip_nonlocal_bind unavailable)."
+        return 1
+    fi
+
+    BOOTSTRAP_NETNS_PATH="${PROC_ROOT}/${BOOTSTRAP_HOLDER_PID}/ns/net"
+    if [[ ! -e "$BOOTSTRAP_NETNS_PATH" ]]; then
+        owncast_teardown_bootstrap_netns || true
+        print_error "Owncast cannot be safely initialized on this host: holder network namespace path missing at ${BOOTSTRAP_NETNS_PATH}."
+        return 1
+    fi
+
+    holder_stat="$(owncast_read_pid_stat_info "$BOOTSTRAP_HOLDER_PID" "$PROC_ROOT" 2>/dev/null || true)"
+    holder_state="${holder_stat%% *}"
+    holder_start="${holder_stat#* }"
+    if [[ -z "$holder_stat" || "$holder_state" == "Z" || ! "$holder_start" =~ ^[0-9]+$ ]]; then
+        owncast_teardown_bootstrap_netns || true
+        print_error "Owncast cannot be safely initialized on this host: unable to read start time for netns holder PID ${BOOTSTRAP_HOLDER_PID}."
+        return 1
+    fi
+
+    holder_ns="$(readlink "$BOOTSTRAP_NETNS_PATH" 2>/dev/null || true)"
+    if [[ ! "$holder_ns" =~ ^net:\[[0-9]+\]$ || "$holder_ns" == "$host_ns" || ( -n "$real_host_ns" && "$holder_ns" == "$real_host_ns" ) ]]; then
+        owncast_teardown_bootstrap_netns || true
+        print_error "Owncast cannot be safely initialized on this host: holder network namespace did not diverge from host netns (holder=${holder_ns:-unavailable}, host=${host_ns})."
+        return 1
+    fi
+
+    if [[ "$PROC_ROOT" == "/proc" ]]; then
+        holder_fs_type="$(stat -L -f -c '%T' "$BOOTSTRAP_NETNS_PATH" 2>/dev/null || true)"
+        holder_stat_ino="$(stat -L -c '%i' "$BOOTSTRAP_NETNS_PATH" 2>/dev/null || true)"
+        expected_ino="${holder_ns#net:[}"
+        expected_ino="${expected_ino%]}"
+        if [[ "$holder_fs_type" != "nsfs" || "$holder_stat_ino" != "$expected_ino" ]]; then
+            owncast_teardown_bootstrap_netns || true
+            print_error "Owncast cannot be safely initialized on this host: ${BOOTSTRAP_NETNS_PATH} is not a verified nsfs handle (fstype=${holder_fs_type:-unknown}, ino=${holder_stat_ino:-unknown}, expected=${expected_ino})."
+            return 1
+        fi
+    fi
+
+    BOOTSTRAP_HOLDER_STARTTIME="$holder_start"
+    EXPECTED_BOOTSTRAP_NETNS_ID="$holder_ns"
+
+    (umask 077
+    printf 'PID=%s\nSTARTTIME=%s\nNETNS=%s\n' \
+        "$BOOTSTRAP_HOLDER_PID" "$BOOTSTRAP_HOLDER_STARTTIME" "$EXPECTED_BOOTSTRAP_NETNS_ID" \
+        | write_config_file "$BOOTSTRAP_HOLDER_META_FILE" 0600
+    ) || {
+        owncast_teardown_bootstrap_netns || true
+        print_error "Failed to record Owncast bootstrap netns holder metadata."
+        return 1
+    }
+    owncast_fchown_nofollow root root 0 "$BOOTSTRAP_HOLDER_META_FILE" 2>/dev/null || true
+
+    # Final pre-launch identity check on the holder before returning.
+    if ! owncast_holder_is_matching_alive "$BOOTSTRAP_HOLDER_PID" "$BOOTSTRAP_HOLDER_STARTTIME" "$EXPECTED_BOOTSTRAP_NETNS_ID"; then
+        owncast_teardown_bootstrap_netns || true
+        print_error "Owncast bootstrap netns holder PID ${BOOTSTRAP_HOLDER_PID} exited or changed identity during setup."
+        return 1
+    fi
+}
+
+# Verify MainPID identity (owncast exe + comm, owncast UID, bootstrap unit cgroup,
+# netns == EXPECTED_BOOTSTRAP_NETNS_ID, and netns != /proc/1/ns/net) and return:
+#   0 = verified isolated (stdout prints pid_netns)
+#   2 = transient startup (process still execing / not ready yet -> retry)
+#   1 = hard failure (isolation absent or wrong process/owner -> fail closed immediately)
+owncast_inspect_bootstrap_pid() {
+    local pid="$1" expected_unit="$2" expected_cgroup="${3:-}" expected_uid="" expected_exe=""
+    expected_uid="$(owncast_resolve_uid "$APP_USER" 2>/dev/null || true)"
+    [[ "$expected_uid" =~ ^[1-9][0-9]*$ ]] || return 1
+    expected_exe="$(readlink -f -- "$APP_BINARY" 2>/dev/null || printf '%s' "$APP_BINARY")"
+
+    python3 -I - "$PROC_ROOT" "$pid" "$expected_exe" "$expected_uid" "${expected_unit}.service" "$expected_cgroup" "$HOST_NETNS_ID" "${EXPECTED_BOOTSTRAP_NETNS_ID:-}" <<'PYEOF'
+import os
+import pathlib
+import re
+import sys
+
+proc_root_str, pid_str, expected_exe, expected_uid, unit_suffix, expected_cgroup, host_netns, expected_bs_netns = sys.argv[1:9]
+proc_root = pathlib.Path(proc_root_str)
+pid_dir = proc_root / pid_str
+if not pid_dir.is_dir():
+    raise SystemExit(2)
+
+netns_re = re.compile(r"^net:\[[0-9]+\]$")
+try:
+    cur_host_ns = os.readlink(proc_root / "1" / "ns" / "net")
+except OSError:
+    sys.stderr.write("Unable to read host /proc/1/ns/net\n")
+    raise SystemExit(1)
+if not netns_re.match(cur_host_ns) or (host_netns and cur_host_ns != host_netns):
+    sys.stderr.write(f"Invalid host netns: {cur_host_ns!r}\n")
+    raise SystemExit(1)
+
+try:
+    literal_host_ns = os.readlink("/proc/1/ns/net")
+except OSError:
+    literal_host_ns = ""
+
+try:
+    pid_ns = os.readlink(pid_dir / "ns" / "net")
+except OSError:
+    raise SystemExit(2)
+if not netns_re.match(pid_ns):
+    sys.stderr.write(f"Invalid bootstrap netns: {pid_ns!r}\n")
+    raise SystemExit(1)
+
+try:
+    exe_link = os.readlink(pid_dir / "exe")
+    comm = (pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+    status_text = (pid_dir / "status").read_text(encoding="utf-8", errors="replace")
+    cgroup_text = (pid_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
+except OSError:
+    raise SystemExit(2)
+
+# Check cgroup membership first
+cgroup_paths = []
+for line in cgroup_text.splitlines():
+    parts = line.split(":", 2)
+    if len(parts) == 3:
+        cgroup_paths.append(parts[2].strip())
+expected_suffix = "/" + unit_suffix
+cgroup_ok = any(p.endswith(expected_suffix) for p in cgroup_paths)
+
+# Check UID lines (real, effective, saved, fs UID must all equal owncast UID)
+uids = []
+for line in status_text.splitlines():
+    if line.startswith("Uid:"):
+        uids = line.split()[1:5]
+        break
+uid_ok = len(uids) == 4 and all(u == expected_uid for u in uids)
+
+exe_ok = (exe_link == expected_exe) and (comm == "owncast")
+
+# If the process is still systemd-executor before execve into owncast, wait briefly.
+if not exe_ok or not uid_ok:
+    if (pid_ns == cur_host_ns or (literal_host_ns and pid_ns == literal_host_ns)) and (comm == "owncast" or exe_link == expected_exe):
+        sys.stderr.write(
+            f"Owncast bootstrap PID {pid_str} is running in host netns ({pid_ns}) without isolation\n"
+        )
+        raise SystemExit(1)
+    # Give systemd-executor a moment only if cgroup matches and exe isn't owncast yet
+    if cgroup_ok and ("systemd" in exe_link or "executor" in comm):
+        raise SystemExit(2)
+    sys.stderr.write(
+        f"Bootstrap PID {pid_str} identity mismatch (exe={exe_link!r}, comm={comm!r}, uids={uids!r}, cgroup={cgroup_paths!r})\n"
+    )
+    raise SystemExit(1)
+
+if not cgroup_ok:
+    sys.stderr.write(
+        f"Bootstrap PID {pid_str} is not in expected unit cgroup {expected_suffix!r} (got {cgroup_paths!r})\n"
+    )
+    raise SystemExit(1)
+
+if pid_ns == cur_host_ns or (literal_host_ns and pid_ns == literal_host_ns):
+    sys.stderr.write(
+        f"Owncast cannot be safely initialized on this host: bootstrap PID {pid_str} shares host netns {pid_ns}\n"
+    )
+    raise SystemExit(1)
+
+if expected_bs_netns and pid_ns != expected_bs_netns:
+    sys.stderr.write(
+        f"Owncast cannot be safely initialized on this host: bootstrap PID {pid_str} netns {pid_ns} != created netns {expected_bs_netns}\n"
+    )
+    raise SystemExit(1)
+
+print(pid_ns)
+PYEOF
+}
+
+owncast_verify_and_pin_bootstrap_isolation() {
+    local pid="$1" expected_cgroup="${2:-}"
+    local pid_netns="" inspect_rc=0 fd_target="" fd_netns="" real_host_ns=""
+
+    pid_netns="$(owncast_inspect_bootstrap_pid "$pid" "$BOOTSTRAP_SERVICE_NAME" "$expected_cgroup")" || inspect_rc=$?
+    if [[ "$inspect_rc" -ne 0 ]]; then
+        return "$inspect_rc"
+    fi
+
+    # Pin the isolated netns fd ONCE so PID reuse can never redirect nsenter (N1).
+    owncast_close_pinned_netns
+    if ! exec {BOOTSTRAP_NETNS_FD}<"${PROC_ROOT}/${pid}/ns/net"; then
+        print_error "Failed to pin isolated network namespace fd for Owncast bootstrap PID ${pid}."
+        return 1
+    fi
+
+    fd_target="$(readlink "/proc/self/fd/${BOOTSTRAP_NETNS_FD}" 2>/dev/null || true)"
+    fd_netns="${fd_target##*/}"
+    real_host_ns="$(readlink /proc/1/ns/net 2>/dev/null || true)"
+    if [[ -z "$fd_netns" || "$fd_netns" != "$pid_netns" || "$fd_netns" == "$HOST_NETNS_ID" || ( -n "$real_host_ns" && "$fd_netns" == "$real_host_ns" ) || ( -n "${EXPECTED_BOOTSTRAP_NETNS_ID:-}" && "$fd_netns" != "$EXPECTED_BOOTSTRAP_NETNS_ID" ) ]]; then
+        owncast_close_pinned_netns
+        print_error "Pinned Owncast bootstrap netns fd mismatch (expected ${pid_netns}, got ${fd_netns:-missing})."
+        return 1
+    fi
+
+    # Re-verify PID netns & exe AFTER opening the fd to close any TOCTOU window.
+    local expected_exe="" cur_netns="" cur_exe=""
+    expected_exe="$(readlink -f -- "$APP_BINARY" 2>/dev/null || printf '%s' "$APP_BINARY")"
+    cur_netns="$(readlink "${PROC_ROOT}/${pid}/ns/net" 2>/dev/null || true)"
+    cur_exe="$(readlink "${PROC_ROOT}/${pid}/exe" 2>/dev/null || true)"
+    if [[ "$cur_netns" != "$fd_netns" || "$cur_exe" != "$expected_exe" ]]; then
+        owncast_close_pinned_netns
+        print_error "Owncast bootstrap PID ${pid} changed identity or network namespace during pinning."
+        return 1
+    fi
+
+    BOOTSTRAP_NETNS_ID="$fd_netns"
+    BOOTSTRAP_PID="$pid"
+    return 0
+}
+
+owncast_start_bootstrap_unit() {
+    local attempt=0 show_out="" line="" pid="" cgroup="" pin_rc=0 pinned=false
+    local unit_result="" exec_main_status=""
+    owncast_stop_bootstrap_unit || true
+
+    # Re-validate persisted RTMP bind address after service stop before launching bootstrap (N4-4).
+    owncast_validate_stored_rtmp_bind || return 1
+
+    # Start isolated netns holder with lo up and ip_nonlocal_bind=1 before launching Owncast (N4-1, N4-5, N4-6).
+    owncast_setup_bootstrap_netns || return 1
+
+    # Verify holder identity right before handing /proc/<holder-pid>/ns/net to systemd-run.
+    if ! owncast_holder_is_matching_alive "$BOOTSTRAP_HOLDER_PID" "$BOOTSTRAP_HOLDER_STARTTIME" "$EXPECTED_BOOTSTRAP_NETNS_ID"; then
+        owncast_stop_bootstrap_unit || true
+        print_error "Owncast bootstrap netns holder PID ${BOOTSTRAP_HOLDER_PID} exited before unit launch."
+        return 1
+    fi
+
+    # Launch transient bootstrap unit with --collect (R3-10), RuntimeMaxSec derived
+    # strictly above max readiness wait (N4-5, N5-7), NetworkNamespacePath=/proc/<holder-pid>/ns/net
+    # (N4-1, visible across mount namespaces), and full hardening matching af-owncast.service
+    # + runner go sandbox drop-in (N4).
+    BOOTSTRAP_UNIT_STARTED=true
+    af_logged systemd-run \
+        --collect \
+        --unit="$BOOTSTRAP_SERVICE_NAME" \
+        --quiet \
+        --service-type=simple \
+        --working-directory="$STATE_DIR" \
+        --property="NetworkNamespacePath=${BOOTSTRAP_NETNS_PATH}" \
+        --property="RuntimeMaxSec=${BOOTSTRAP_RUNTIME_MAX_SEC}" \
+        --property="User=${APP_USER}" \
+        --property="Group=${APP_USER}" \
+        --property="EnvironmentFile=${ENV_FILE}" \
+        --property=TimeoutStopSec=30 \
+        --property=KillMode=control-group \
+        --property=UMask=0077 \
+        --property=LimitNOFILE=65535 \
+        --property=NoNewPrivileges=yes \
+        --property=PrivateTmp=yes \
+        --property=PrivateDevices=yes \
+        --property=ProtectSystem=strict \
+        --property=ProtectHome=yes \
+        --property=ProtectClock=yes \
+        --property=ProtectControlGroups=yes \
+        --property=ProtectKernelLogs=yes \
+        --property=ProtectKernelModules=yes \
+        --property=ProtectKernelTunables=yes \
+        --property=ProtectProc=invisible \
+        --property=ProcSubset=all \
+        --property=LockPersonality=yes \
+        --property=RestrictNamespaces=yes \
+        --property=RestrictRealtime=yes \
+        --property=RestrictSUIDSGID=yes \
+        --property=SystemCallArchitectures=native \
+        --property="RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" \
+        --property=MemoryDenyWriteExecute=yes \
+        --property=CapabilityBoundingSet= \
+        --property=AmbientCapabilities= \
+        --property="ReadWritePaths=${STATE_DIR}" \
+        -- \
+        "$APP_BINARY" -webserverip "$WEB_HOST" -webserverport "$APP_PORT" -rtmpport "$RTMP_PORT" || {
+        owncast_stop_bootstrap_unit || true
+        print_error "Failed to launch isolated Owncast bootstrap unit (${BOOTSTRAP_SERVICE_NAME})."
+        return 1
+    }
+
+    # Tight verification/pinning loop (100ms intervals) to verify identity & pin netns fd
+    # without a 1s retry window (R3-6) and fail fast if the unit crashes on startup.
+    local pin_attempts=50 active_state=""
+    for ((attempt = 1; attempt <= pin_attempts; attempt++)); do
+        show_out="$(systemctl show --property=ActiveState --property=MainPID --property=ControlGroup --property=Result --property=ExecMainStatus -- "$BOOTSTRAP_SERVICE_NAME" 2>/dev/null || true)"
+        active_state=""
+        pid=""
+        cgroup=""
+        unit_result=""
+        exec_main_status=""
+        while IFS= read -r line; do
+            case "$line" in
+                ActiveState=*) active_state="${line#ActiveState=}" ;;
+                MainPID=*) pid="${line#MainPID=}" ;;
+                ControlGroup=*) cgroup="${line#ControlGroup=}" ;;
+                Result=*) unit_result="${line#Result=}" ;;
+                ExecMainStatus=*) exec_main_status="${line#ExecMainStatus=}" ;;
+            esac
+        done <<< "$show_out"
+        if [[ "$active_state" == "failed" ]]; then
+            owncast_stop_bootstrap_unit || true
+            print_error "Isolated Owncast bootstrap unit (${BOOTSTRAP_SERVICE_NAME}) failed during startup (Result=${unit_result:-unknown}, ExecMainStatus=${exec_main_status:-unknown})."
+            return 1
+        fi
+        if systemctl is-active --quiet "$BOOTSTRAP_SERVICE_NAME" 2>/dev/null; then
+            if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+                pin_rc=0
+                owncast_verify_and_pin_bootstrap_isolation "$pid" "$cgroup" || pin_rc=$?
+                if [[ "$pin_rc" -eq 0 ]]; then
+                    pinned=true
+                    break
+                elif [[ "$pin_rc" -eq 1 ]]; then
+                    # Hard isolation/identity failure: stop bootstrap AT ONCE and fail closed (N1).
+                    owncast_stop_bootstrap_unit || true
+                    print_error "Owncast cannot be safely initialized on this host: isolated bootstrap verification failed for ${BOOTSTRAP_SERVICE_NAME}."
+                    return 1
+                fi
+            fi
+        fi
+        if (( attempt < pin_attempts )); then
+            sleep 0.1
+        fi
+    done
+
+    if [[ "$pinned" != true ]]; then
+        owncast_stop_bootstrap_unit || true
+        print_error "Owncast cannot be safely initialized on this host: failed to verify isolated network namespace for ${BOOTSTRAP_SERVICE_NAME} (ActiveState=${active_state:-unknown}, Result=${unit_result:-unknown}, ExecMainStatus=${exec_main_status:-unknown})."
+        return 1
+    fi
+
+    for ((attempt = 1; attempt <= BOOTSTRAP_READINESS_ATTEMPTS; attempt++)); do
+        if ! systemctl is-active --quiet "$BOOTSTRAP_SERVICE_NAME" 2>/dev/null; then
+            break
+        fi
+        if owncast_nsenter_exec curl --disable --noproxy '*' -fsS --connect-timeout 2 --max-time 5 "http://127.0.0.1:${APP_PORT}/api/status" >/dev/null 2>&1; then
+            return 0
+        fi
+        if (( attempt < BOOTSTRAP_READINESS_ATTEMPTS )); then
+            sleep 1
+        fi
+    done
+
+    owncast_stop_bootstrap_unit || true
+    print_error "Isolated Owncast bootstrap unit (${BOOTSTRAP_SERVICE_NAME}) did not become ready on ${WEB_HOST}:${APP_PORT}."
+    return 1
+}
+
+owncast_rotate_defaults_in_bootstrap() {
+    local current_cfg="" current_rtmp_bind="" target_rtmp_bind=""
+    local new_admin_pass="" new_stream_key="" stream_keys_json="" rtmp_bind_json="" admin_pass_json="" verify_cfg="" default_probe=""
+
+    # When rotating defaults on an existing database (e.g. AF_OWNCAST_RESET_CREDENTIALS=1),
+    # read current serverconfig first so we preserve any operator-added stream keys (N7)
+    # and custom non-loopback RTMP bind address when EXPOSE_RTMP=1 (N5).
+    if [[ "${DB_PRESENT:-false}" == true ]]; then
+        current_cfg="$(owncast_admin_api_request GET "/api/admin/serverconfig" "abc123")" || {
+            print_error "Failed to read existing Owncast serverconfig before credential rotation."
+            return 1
+        }
+        current_rtmp_bind="$(OWNCAST_CFG="$current_cfg" python3 -I - <<'PYEOF'
+import json, os, sys
+data = json.loads(os.environ["OWNCAST_CFG"])
+addr = data.get("rtmpServerAddress")
+if addr is None or addr == "":
+    raise SystemExit(0)
+if not isinstance(addr, str) or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in addr):
+    sys.stderr.write(f"Unsupported rtmpServerAddress in Owncast serverconfig: {addr!r}\n")
+    raise SystemExit(1)
+print(addr)
+PYEOF
+        )" || {
+            print_error "Refusing unsupported or whitespace-padded RTMP bind address returned by Owncast serverconfig."
+            return 1
+        }
+    fi
+    target_rtmp_bind="$(owncast_resolve_rtmp_bind "$EXPOSE_RTMP" "$current_rtmp_bind")" || return 1
+    EFFECTIVE_RTMP_BIND="$target_rtmp_bind"
+
+    new_admin_pass="$(owncast_select_admin_password)" || return 1
+    new_stream_key="$(owncast_random_secret)" || return 1
+    if ! owncast_validate_password_quiet "$new_admin_pass" || ! owncast_validate_stream_key_quiet "$new_stream_key"; then
+        print_error "Failed to generate secure Owncast credentials."
+        return 1
+    fi
+
+    stream_keys_json="$(owncast_build_merged_streamkeys_json "$current_cfg" "$new_stream_key" "${STORED_STREAM_KEY:-}" "1")" || return 1
+    rtmp_bind_json="$(owncast_json_value "$target_rtmp_bind")" || return 1
+    admin_pass_json="$(owncast_json_value "$new_admin_pass")" || return 1
+
+    owncast_admin_api_request POST "/api/admin/config/streamkeys" "abc123" "$stream_keys_json" >/dev/null || {
+        print_error "Failed to rotate Owncast default stream key inside isolated bootstrap."
+        return 1
+    }
+    if [[ "$EXPOSE_RTMP" != "1" || "$target_rtmp_bind" == "0.0.0.0" || "$current_rtmp_bind" != "$target_rtmp_bind" ]]; then
+        owncast_admin_api_request POST "/api/admin/config/rtmpserverbindaddress" "abc123" "$rtmp_bind_json" >/dev/null || {
+            print_error "Failed to configure Owncast RTMP bind address (${target_rtmp_bind}) inside isolated bootstrap."
+            return 1
+        }
+    else
+        log_info "Preserving operator-configured Owncast RTMP bind address '${target_rtmp_bind}' (AF_OWNCAST_EXPOSE_RTMP=1)."
+    fi
+    owncast_admin_api_request POST "/api/admin/config/adminpass" "abc123" "$admin_pass_json" >/dev/null || {
+        print_error "Failed to rotate Owncast default admin password inside isolated bootstrap."
+        return 1
+    }
+
+    verify_cfg="$(owncast_admin_api_request GET "/api/admin/serverconfig" "$new_admin_pass")" || {
+        print_error "Failed to verify rotated Owncast admin credentials inside isolated bootstrap."
+        return 1
+    }
+    owncast_verify_serverconfig "$verify_cfg" "$target_rtmp_bind" "$new_stream_key" || {
+        print_error "Owncast serverconfig verification failed after credential rotation."
+        return 1
+    }
+
+    default_probe="$(owncast_admin_api_probe_status "/api/admin/serverconfig" "abc123")" || {
+        print_error "Failed to verify default Owncast password rejection."
+        return 1
+    }
+    if [[ "$default_probe" != "401" ]]; then
+        print_error "Default Owncast admin password was not rejected after rotation (HTTP ${default_probe})."
+        return 1
+    fi
+
+    owncast_write_credentials_receipt "$new_admin_pass" "$new_stream_key" || return 1
+    log_info "Rotated Owncast default admin password and stream key inside isolated bootstrap; configured RTMP bind ${target_rtmp_bind}; saved private receipt to ${CREDS_FILE}."
+}
+
+owncast_bootstrap_actions() {
+    local default_probe="" current_cfg="" parsed_cfg="" current_rtmp_bind="" target_rtmp_bind=""
+    local has_default_stream_key="" stored_key_present="" repair_stream_key=""
+    local active_admin_pass="" active_stream_key="" rotated_admin_pass="" rotated_pass_json="" rtmp_bind_json="" verify_cfg=""
+
+    case "$CRED_STATE" in
+        fresh|stale_creds_no_db)
+            owncast_rotate_defaults_in_bootstrap || return 1
+            ;;
+        db_reset_credentials)
+            default_probe="$(owncast_admin_api_probe_status "/api/admin/serverconfig" "abc123")" || {
+                print_error "Failed to probe Owncast admin API during credential reset."
+                return 1
+            }
+            if [[ "$default_probe" == "200" ]]; then
+                # Sticky: pre-run DB accepts abc123, so any later rollback MUST NOT restart it (N4-3b).
+                PRE_RUN_DB_KNOWN_UNSAFE=true
+                OWNCAST_REFUSAL_PATH=true
+                OWNCAST_REFUSAL_REASON="default_admin_password_reset_failed"
+                owncast_rotate_defaults_in_bootstrap || return 1
+                OWNCAST_REFUSAL_PATH=false
+                OWNCAST_REFUSAL_REASON=""
+                owncast_clear_start_refused_sentinel
+                return 0
+            else
+                OWNCAST_REFUSAL_PATH=true
+                OWNCAST_REFUSAL_REASON="reset_unknown_nondefault_password"
+                owncast_write_start_refused_sentinel "$OWNCAST_REFUSAL_REASON" || true
+                print_error "Start veto engaged (${START_REFUSED_SENTINEL}): cannot reset credentials with AF_OWNCAST_RESET_CREDENTIALS=1 because the existing database does not use default 'abc123' credentials (HTTP ${default_probe}) and Owncast cannot reset an unknown password without argv secrets. Restore ${CREDS_FILE} with the current password or uninstall with DELETE_DATA=true."
+                return 1
+            fi
+            ;;
+        existing_verified)
+            default_probe="$(owncast_admin_api_probe_status "/api/admin/serverconfig" "abc123")" || {
+                print_error "Failed to probe default Owncast credentials inside isolated bootstrap."
+                return 1
+            }
+            if [[ "$default_probe" == "200" ]]; then
+                # Sticky: pre-run DB accepts abc123, so any later rollback MUST NOT restart it (N4-3b).
+                PRE_RUN_DB_KNOWN_UNSAFE=true
+                if [[ "$RESET_CREDENTIALS" == "1" ]]; then
+                    log_warn "Existing Owncast database still accepts default 'abc123' credentials; rotating under AF_OWNCAST_RESET_CREDENTIALS=1."
+                    OWNCAST_REFUSAL_PATH=true
+                    OWNCAST_REFUSAL_REASON="default_admin_password_reset_failed"
+                    owncast_rotate_defaults_in_bootstrap || return 1
+                    OWNCAST_REFUSAL_PATH=false
+                    OWNCAST_REFUSAL_REASON=""
+                    owncast_clear_start_refused_sentinel
+                    return 0
+                fi
+                OWNCAST_REFUSAL_PATH=true
+                OWNCAST_REFUSAL_REASON="default_admin_password_accepted"
+                owncast_write_start_refused_sentinel "$OWNCAST_REFUSAL_REASON" || true
+                print_error "Start veto engaged (${START_REFUSED_SENTINEL}): existing Owncast database still accepts default 'abc123' admin credentials despite ${CREDS_FILE}. Refusing to expose default credentials; re-run with AF_OWNCAST_RESET_CREDENTIALS=1 to rotate them safely."
+                return 1
+            fi
+            if [[ "$default_probe" != "401" ]]; then
+                OWNCAST_REFUSAL_PATH=true
+                OWNCAST_REFUSAL_REASON="unexpected_default_probe_status_${default_probe}"
+                owncast_write_start_refused_sentinel "$OWNCAST_REFUSAL_REASON" || true
+                print_error "Start veto engaged (${START_REFUSED_SENTINEL}): unexpected HTTP ${default_probe} when verifying default Owncast password rejection."
+                return 1
+            fi
+
+            current_cfg="$(owncast_admin_api_request GET "/api/admin/serverconfig" "$STORED_ADMIN_PASS")" || {
+                OWNCAST_REFUSAL_PATH=true
+                OWNCAST_REFUSAL_REASON="stored_credentials_rejected"
+                owncast_write_start_refused_sentinel "$OWNCAST_REFUSAL_REASON" || true
+                print_error "Start veto engaged (${START_REFUSED_SENTINEL}): stored credentials in ${CREDS_FILE} were rejected by the Owncast database. If you changed the admin password in the Owncast Web UI, update OWNCAST_ADMIN_PASSWORD in ${CREDS_FILE} (mode 0600 root:root) to match and re-run."
+                return 1
+            }
+
+            parsed_cfg="$(OWNCAST_CFG="$current_cfg" OWNCAST_STORED_KEY="$STORED_STREAM_KEY" python3 -I - <<'PYEOF'
+import json
+import os
+import sys
+
+data = json.loads(os.environ["OWNCAST_CFG"])
+stored_key = os.environ.get("OWNCAST_STORED_KEY", "")
+stream_keys = data.get("streamKeys")
+if not isinstance(stream_keys, list) or not stream_keys:
+    sys.stderr.write("Missing or empty streamKeys in existing Owncast serverconfig\n")
+    raise SystemExit(1)
+keys = []
+managed_nondefault = ""
+first_nondefault = ""
+for entry in stream_keys:
+    if not isinstance(entry, dict) or not isinstance(entry.get("key"), str) or not entry["key"]:
+        sys.stderr.write("Malformed streamKeys entry in existing Owncast serverconfig\n")
+        raise SystemExit(1)
+    k = entry["key"]
+    keys.append(k)
+    if k != "abc123":
+        if not first_nondefault:
+            first_nondefault = k
+        if not managed_nondefault and entry.get("comment") == "AetherFlow default stream key":
+            managed_nondefault = k
+rtmp_addr = data.get("rtmpServerAddress")
+if not isinstance(rtmp_addr, str) or not rtmp_addr:
+    sys.stderr.write("Missing rtmpServerAddress in existing Owncast serverconfig\n")
+    raise SystemExit(1)
+if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in rtmp_addr):
+    sys.stderr.write(f"Unsupported whitespace/control characters in rtmpServerAddress: {rtmp_addr!r}\n")
+    raise SystemExit(1)
+has_default = "1" if "abc123" in keys else "0"
+stored_in_db = "1" if (stored_key and stored_key in keys) else "0"
+repair_key = managed_nondefault or first_nondefault
+print(has_default)
+print(rtmp_addr)
+print(stored_in_db)
+print(repair_key)
+PYEOF
+            )" || {
+                print_error "Failed to parse existing Owncast serverconfig."
+                return 1
+            }
+            has_default_stream_key="$(printf '%s\n' "$parsed_cfg" | sed -n '1p')"
+            current_rtmp_bind="$(printf '%s\n' "$parsed_cfg" | sed -n '2p')"
+            stored_key_present="$(printf '%s\n' "$parsed_cfg" | sed -n '3p')"
+            repair_stream_key="$(printf '%s\n' "$parsed_cfg" | sed -n '4p')"
+
+            # Pre-run DB credentials are proven safe for rollback ONLY when abc123 admin
+            # was rejected (401), stored admin pass worked (200), DB has no abc123 stream key,
+            # and the receipt itself did not contain default stream key abc123 (N2, N7).
+            if [[ "$has_default_stream_key" == "0" && "$CREDS_STREAM_KEY_DEFAULT" != true && "$CREDS_KEY_VALID" == true ]]; then
+                OWNCAST_PRE_RUN_DB_PROVEN=true
+            fi
+
+            active_admin_pass="$STORED_ADMIN_PASS"
+            active_stream_key="$STORED_STREAM_KEY"
+
+            if [[ "$has_default_stream_key" == "1" ]]; then
+                # Sticky: pre-run DB contains default abc123 stream key, so any later rollback MUST NOT restart it (N4-3b).
+                PRE_RUN_DB_KNOWN_UNSAFE=true
+            fi
+
+            if [[ "$CREDS_STREAM_KEY_DEFAULT" == true ]]; then
+                # Credentials file had OWNCAST_STREAM_KEY=abc123: treat as unproven -> rotate
+                # while keeping any operator-added non-default keys (N7).
+                OWNCAST_REFUSAL_PATH=true
+                OWNCAST_REFUSAL_REASON="default_stream_key_rotation_failed"
+                active_stream_key="$(owncast_random_secret)" || return 1
+                local replacement_keys_json=""
+                replacement_keys_json="$(owncast_build_merged_streamkeys_json "$current_cfg" "$active_stream_key" "" "1")" || return 1
+                owncast_admin_api_request POST "/api/admin/config/streamkeys" "$active_admin_pass" "$replacement_keys_json" >/dev/null || {
+                    print_error "Failed to rotate default stream key in Owncast database."
+                    return 1
+                }
+                owncast_write_credentials_receipt "$active_admin_pass" "$active_stream_key" || return 1
+                print_warn "Rotated default 'abc123' stream key from ${CREDS_FILE} inside isolated bootstrap while preserving operator-added keys."
+            elif [[ "$has_default_stream_key" == "1" ]]; then
+                if [[ "$RESET_CREDENTIALS" == "1" ]]; then
+                    OWNCAST_REFUSAL_PATH=true
+                    OWNCAST_REFUSAL_REASON="default_stream_key_reset_failed"
+                    active_stream_key="$(owncast_random_secret)" || return 1
+                    local replacement_keys_json=""
+                    replacement_keys_json="$(owncast_build_merged_streamkeys_json "$current_cfg" "$active_stream_key" "$STORED_STREAM_KEY" "1")" || return 1
+                    owncast_admin_api_request POST "/api/admin/config/streamkeys" "$active_admin_pass" "$replacement_keys_json" >/dev/null || {
+                        print_error "Failed to replace default stream key 'abc123' in existing Owncast database."
+                        return 1
+                    }
+                    owncast_write_credentials_receipt "$active_admin_pass" "$active_stream_key" || return 1
+                    print_warn "Replaced default stream key 'abc123' and managed key in existing Owncast database while preserving operator-added keys."
+                else
+                    OWNCAST_REFUSAL_PATH=true
+                    OWNCAST_REFUSAL_REASON="default_stream_key_present"
+                    owncast_write_start_refused_sentinel "$OWNCAST_REFUSAL_REASON" || true
+                    print_error "Start veto engaged (${START_REFUSED_SENTINEL}): existing Owncast database still contains default stream key 'abc123'. Refusing to start; re-run with AF_OWNCAST_RESET_CREDENTIALS=1 to replace it."
+                    return 1
+                fi
+            elif [[ "$RESET_CREDENTIALS" == "1" ]]; then
+                active_stream_key="$(owncast_random_secret)" || return 1
+                local replacement_keys_json=""
+                replacement_keys_json="$(owncast_build_merged_streamkeys_json "$current_cfg" "$active_stream_key" "$STORED_STREAM_KEY" "1")" || return 1
+                owncast_admin_api_request POST "/api/admin/config/streamkeys" "$active_admin_pass" "$replacement_keys_json" >/dev/null || {
+                    print_error "Failed to reset managed Owncast stream key inside isolated bootstrap."
+                    return 1
+                }
+                owncast_write_credentials_receipt "$active_admin_pass" "$active_stream_key" || return 1
+                log_info "Reset managed Owncast stream key under AF_OWNCAST_RESET_CREDENTIALS=1 while preserving operator-added keys."
+            elif [[ "$stored_key_present" != "1" ]]; then
+                # Stale stream key in credentials file: repair from active non-default DB key (N7).
+                if [[ -z "$repair_stream_key" ]] || ! owncast_validate_stream_key_quiet "$repair_stream_key"; then
+                    print_error "Stream key in ${CREDS_FILE} is stale and no valid non-default stream key was found in Owncast database."
+                    return 1
+                fi
+                active_stream_key="$repair_stream_key"
+                owncast_write_credentials_receipt "$active_admin_pass" "$active_stream_key" || return 1
+                print_warn "Detected stale OWNCAST_STREAM_KEY in ${CREDS_FILE} (not active in Owncast database); repaired ${CREDS_FILE} with active stream key from database."
+            fi
+
+            # Reconcile RTMP bind address (N5): EXPOSE_RTMP=1 preserves operator-set
+            # custom non-loopback addresses; EXPOSE_RTMP=0 always enforces 127.0.0.1.
+            target_rtmp_bind="$(owncast_resolve_rtmp_bind "$EXPOSE_RTMP" "$current_rtmp_bind")" || return 1
+            EFFECTIVE_RTMP_BIND="$target_rtmp_bind"
+            if [[ "$current_rtmp_bind" != "$target_rtmp_bind" ]]; then
+                rtmp_bind_json="$(owncast_json_value "$target_rtmp_bind")" || return 1
+                owncast_admin_api_request POST "/api/admin/config/rtmpserverbindaddress" "$active_admin_pass" "$rtmp_bind_json" >/dev/null || {
+                    print_error "Failed to update Owncast RTMP bind address to ${target_rtmp_bind}."
+                    return 1
+                }
+            elif [[ "$EXPOSE_RTMP" == "1" && "$target_rtmp_bind" != "0.0.0.0" ]]; then
+                log_info "Preserving operator-configured Owncast RTMP bind address '${target_rtmp_bind}' (AF_OWNCAST_EXPOSE_RTMP=1)."
+            fi
+
+            if [[ "$KEEP_SECRETS" == "0" ]] && { [[ -n "$EXPLICIT_PASS" ]] || [[ "$FORCE_PASSWORD_ROTATION" == "1" ]]; }; then
+                rotated_admin_pass="$(owncast_select_admin_password)" || return 1
+                owncast_validate_password "rotated Owncast admin password" "$rotated_admin_pass" || return 1
+                rotated_pass_json="$(owncast_json_value "$rotated_admin_pass")" || return 1
+                owncast_admin_api_request POST "/api/admin/config/adminpass" "$active_admin_pass" "$rotated_pass_json" >/dev/null || {
+                    print_error "Failed to rotate Owncast admin password inside isolated bootstrap."
+                    return 1
+                }
+                active_admin_pass="$rotated_admin_pass"
+                owncast_write_credentials_receipt "$active_admin_pass" "$active_stream_key" || return 1
+                log_info "Rotated Owncast admin password inside isolated bootstrap and updated ${CREDS_FILE}; stream key preserved."
+            else
+                log_info "Verified and preserved existing Owncast credentials."
+            fi
+
+            verify_cfg="$(owncast_admin_api_request GET "/api/admin/serverconfig" "$active_admin_pass")" || {
+                print_error "Failed to verify Owncast configuration inside isolated bootstrap."
+                return 1
+            }
+            owncast_verify_serverconfig "$verify_cfg" "$target_rtmp_bind" "$active_stream_key" || {
+                print_error "Owncast configuration verification failed inside isolated bootstrap."
+                return 1
+            }
+            default_probe="$(owncast_admin_api_probe_status "/api/admin/serverconfig" "abc123")" || {
+                print_error "Failed to confirm default Owncast password remains rejected."
+                return 1
+            }
+            if [[ "$default_probe" != "401" ]]; then
+                PRE_RUN_DB_KNOWN_UNSAFE=true
+                OWNCAST_REFUSAL_PATH=true
+                OWNCAST_REFUSAL_REASON="default_admin_password_accepted_post_verify"
+                owncast_write_start_refused_sentinel "$OWNCAST_REFUSAL_REASON" || true
+                print_error "Start veto engaged (${START_REFUSED_SENTINEL}): default Owncast admin password was unexpectedly accepted (HTTP ${default_probe})."
+                return 1
+            fi
+            ;;
+        *)
+            print_error "Internal error: unknown Owncast credential state '${CRED_STATE}'."
+            return 1
+            ;;
+    esac
+
+    # Credential verification succeeded inside isolated bootstrap: clear refusal state & sentinel (R3-3).
+    OWNCAST_REFUSAL_PATH=false
+    OWNCAST_REFUSAL_REASON=""
+    owncast_clear_start_refused_sentinel
+}
+
+owncast_run_in_bootstrap() {
+    local rc=0
+    owncast_start_bootstrap_unit || {
+        owncast_stop_bootstrap_unit || true
+        return 1
+    }
+    owncast_bootstrap_actions || rc=$?
+    if ! owncast_stop_bootstrap_unit; then
+        print_error "Isolated Owncast bootstrap unit (${BOOTSTRAP_SERVICE_NAME}) failed to stop cleanly."
+        [[ "$rc" -ne 0 ]] || rc=1
+    fi
+    return "$rc"
+}
+
+# Verify that the TCP listener on 127.0.0.1:<port> belongs to af-owncast.service's
+# MainPID/cgroup via ss -ltnp (with /proc socket-inode fallback) before trusting readiness (N6).
+# Return codes:
+#   0 = verified listener owned by unit
+#   2 = not listening yet (retry in readiness loop)
+#   3 = foreign/squatter PID holds the port (fail closed immediately)
+#   1 = unit inactive or verification error
+owncast_check_real_listener_once() {
+    local unit="$1" port="$2" show_out="" main_pid="" cgroup="" line="" ss_out="" have_ss="0"
+    systemctl is-active --quiet "$unit" 2>/dev/null || return 1
+    show_out="$(systemctl show --property=MainPID --property=ControlGroup -- "$unit" 2>/dev/null || true)"
+    while IFS= read -r line; do
+        case "$line" in
+            MainPID=*) main_pid="${line#MainPID=}" ;;
+            ControlGroup=*) cgroup="${line#ControlGroup=}" ;;
+        esac
+    done <<< "$show_out"
+    [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] || return 2
+
+    if command -v ss >/dev/null 2>&1; then
+        have_ss="1"
+        ss_out="$(ss -Hltnp "sport = :${port}" 2>/dev/null || true)"
+    fi
+
+    OWNCAST_SS_OUT="$ss_out" python3 -I - "$port" "$main_pid" "$cgroup" "${unit}.service" "$have_ss" "$PROC_ROOT" "$CGROUP_ROOT" <<'PYEOF'
+import os
+import pathlib
+import re
+import sys
+
+port = int(sys.argv[1])
+main_pid_str, cgroup, unit_suffix, have_ss_str, proc_root_str, cgroup_root_str = sys.argv[2:8]
+have_ss = have_ss_str == "1"
+ss_out = os.environ.get("OWNCAST_SS_OUT", "")
+proc_root = pathlib.Path(proc_root_str)
+cgroup_root = pathlib.Path(cgroup_root_str)
+
+allowed_pids = set()
+if main_pid_str.isdigit() and int(main_pid_str) > 1:
+    allowed_pids.add(int(main_pid_str))
+
+if cgroup and cgroup.startswith("/") and ".." not in pathlib.PurePosixPath(cgroup).parts:
+    cg_procs = cgroup_root / cgroup.lstrip("/") / "cgroup.procs"
+    try:
+        for raw_pid in cg_procs.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw_pid.strip()
+            if s.isdigit() and int(s) > 1:
+                allowed_pids.add(int(s))
+    except OSError:
+        pass
+
+if main_pid_str.isdigit() and int(main_pid_str) > 1 and (proc_root / main_pid_str).is_dir():
+    root_pid = int(main_pid_str)
+    children_by_ppid = {}
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid_val = int(entry.name)
+            try:
+                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat_text[rparen + 2:].split()
+            if len(fields) >= 2 and fields[1].isdigit():
+                children_by_ppid.setdefault(int(fields[1]), []).append(pid_val)
+    except OSError:
+        pass
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        for child in children_by_ppid.get(cur, ()):
+            if child not in allowed_pids:
+                allowed_pids.add(child)
+                stack.append(child)
+
+if not allowed_pids:
+    raise SystemExit(2)
+
+
+def _pid_cgroup_ok(pid_val: int) -> bool:
+    cg_file = proc_root / str(pid_val) / "cgroup"
+    if not cg_file.is_file():
+        return False
+    try:
+        text = cg_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    paths = [line.split(":", 2)[2].strip() for line in text.splitlines() if len(line.split(":", 2)) == 3]
+    if not paths:
+        return False
+    expected_suffix = "/" + unit_suffix
+    return any(p.endswith(expected_suffix) or (cgroup and p == cgroup) for p in paths)
+
+
+def _is_loopback_endpoint(token: str) -> bool:
+    if ":" not in token:
+        return False
+    host, p_str = token.rsplit(":", 1)
+    if p_str != str(port):
+        return False
+    host = host.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if "%" in host:
+        host = host.split("%", 1)[0]
+    return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "*", "::")
+
+
+if have_ss:
+    matched_lines = []
+    for raw_line in ss_out.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        cols = line.split()
+        if len(cols) < 4:
+            continue
+        state_idx = 1 if cols[0].lower() in ("tcp", "tcp6") else 0
+        local_idx = state_idx + 3
+        if local_idx >= len(cols):
+            continue
+        if cols[state_idx].upper() != "LISTEN":
+            continue
+        if _is_loopback_endpoint(cols[local_idx]):
+            matched_lines.append(line)
+
+    if not matched_lines:
+        raise SystemExit(2)
+
+    found_pids = []
+    for line in matched_lines:
+        for m in re.findall(r"\bpid=(\d+)\b", line):
+            found_pids.append(int(m))
+
+    if found_pids:
+        foreign = [p for p in found_pids if p not in allowed_pids or not _pid_cgroup_ok(p)]
+        if foreign:
+            sys.stderr.write(
+                f"Listener on 127.0.0.1:{port} is owned by unexpected PID(s) {foreign} "
+                f"(expected {unit_suffix} MainPID={main_pid_str})\n"
+            )
+            raise SystemExit(3)
+        raise SystemExit(0)
+    # ss had no pid= attribution; fall through to /proc socket-inode verification.
+
+# /proc/net/tcp{,6} + /proc/<pid>/fd socket inode verification fallback
+port_hex = f"{port:04X}"
+allowed_v4_hex = {"0100007F", "00000000"}
+allowed_v6_hex = {
+    "00000000000000000000000001000000",
+    "00000000000000000000000000000000",
+    "0000000000000000FFFF00000100007F",
+    "0000000000000000FFFF000000000000",
+}
+
+listener_inodes = set()
+for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
+    table_path = proc_root / "net" / table_name
+    try:
+        lines = table_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+    except OSError:
+        continue
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 10 or parts[3].upper() != "0A" or ":" not in parts[1]:
+            continue
+        ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+        if local_port_hex.upper() != port_hex:
+            continue
+        upper = ip_hex.upper()
+        if is_v6:
+            if upper not in allowed_v6_hex and not (upper.startswith("0000000000000000FFFF0000") and upper.endswith("7F")):
+                continue
+        else:
+            if upper not in allowed_v4_hex and not (len(upper) == 8 and (upper.endswith("7F") or upper.startswith("7F"))):
+                continue
+        inode = parts[9]
+        if inode.isdigit() and inode != "0":
+            listener_inodes.add(inode)
+
+if not listener_inodes:
+    raise SystemExit(2)
+
+owned_inodes = set()
+for pid in allowed_pids:
+    if not _pid_cgroup_ok(pid):
+        continue
+    fd_dir = proc_root / str(pid) / "fd"
+    try:
+        entries = list(fd_dir.iterdir())
+    except OSError:
+        continue
+    for fd_entry in entries:
+        try:
+            target = os.readlink(fd_entry)
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            owned_inodes.add(target[8:-1])
+
+if listener_inodes.issubset(owned_inodes):
+    raise SystemExit(0)
+
+sys.stderr.write(
+    f"Listener on 127.0.0.1:{port} is not owned by {unit_suffix} (MainPID={main_pid_str})\n"
+)
+raise SystemExit(3)
+PYEOF
+}
+
+owncast_wait_for_owned_listener() {
+    local unit="$1" port="$2" attempts="$3" attempt=0 check_rc=0
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        check_rc=0
+        owncast_check_real_listener_once "$unit" "$port" || check_rc=$?
+        if [[ "$check_rc" -eq 0 ]]; then
+            return 0
+        elif [[ "$check_rc" -eq 3 ]]; then
+            print_error "Refusing readiness: 127.0.0.1:${port} is held by a process outside ${unit}.service."
+            return 1
+        fi
+        if (( attempt < attempts )); then
+            sleep 1
+        fi
+    done
+    print_error "Service ${unit}.service did not own a verified listener on 127.0.0.1:${port}."
+    return 1
+}
+
+report_progress 80 "Bootstrapping and verifying Owncast in isolated network namespace..."
+if ! owncast_run_in_bootstrap; then
+    exit 1
+fi
+unset STORED_ADMIN_PASS STORED_STREAM_KEY EXPLICIT_PASS
+
+report_progress 88 "Starting ${SERVICE_NAME}.service on ${WEB_HOST}:${APP_PORT}..."
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+# Verify 127.0.0.1:<port> listener belongs to af-owncast.service before readiness probes (N6).
+owncast_wait_for_owned_listener "$SERVICE_NAME" "$APP_PORT" "$READINESS_ATTEMPTS"
+
+wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "/api/status" "$READINESS_ATTEMPTS"
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "/api/status"
+
+# Re-verify listener ownership right after readiness before committing versions/firewall/lock.
+owncast_check_real_listener_once "$SERVICE_NAME" "$APP_PORT" || {
+    print_error "Listener ownership check for ${SERVICE_NAME}.service on 127.0.0.1:${APP_PORT} failed after readiness."
+    exit 1
+}
+
+commit_app_versions
+set_config_file_mode 0644 "${APP_DIR}/.af-version"
+
+report_progress 95 "Synchronizing Owncast RTMP firewall policy..."
+FW_SYNC_TOUCHED=true
+if [[ "$EXPOSE_RTMP" == "1" ]]; then
+    af_firewall_sync_package_ports "$PACKAGE_NAME" "${RTMP_PORT}/tcp"
+else
+    af_firewall_close_package "$PACKAGE_NAME"
+fi
+
+write_lock "$PACKAGE_NAME"
+owncast_prune_empty_backups
+report_progress 100 "Owncast ${OWNCAST_VERSION} installed on ${WEB_HOST}:${APP_PORT} (RTMP ${EFFECTIVE_RTMP_BIND}:${RTMP_PORT}/tcp)."
+log_info "${PACKAGE_NAME} installed successfully"

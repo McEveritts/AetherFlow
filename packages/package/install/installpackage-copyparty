@@ -1,0 +1,1628 @@
+#!/bin/bash
+#
+# [AetherFlow Install Script - copyparty]
+# Installs copyparty portable file server into a Python virtualenv from a
+# SHA-256 verified PyPI wheel with apt-provided Jinja2 and Pillow.
+#
+set -euo pipefail
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-copyparty.log}"
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="copyparty"
+APP_LABEL="copyparty"
+SERVICE_NAME="af-copyparty"
+SERVICE_UNIT="${SERVICE_NAME}.service"
+APP_USER="copyparty"
+INSTALL_DIR="/opt/copyparty"
+VENV_DIR="${INSTALL_DIR}/venv"
+DATA_DIR="/var/lib/copyparty"
+FILES_DIR="${DATA_DIR}/files"
+HIST_DIR="${DATA_DIR}/hist"
+XDG_CONFIG_DIR="${DATA_DIR}/.config"
+CONFIG_DIR="/etc/copyparty"
+CONFIG_FILE="${CONFIG_DIR}/copyparty.conf"
+UNIT_PATH="/etc/systemd/system/${SERVICE_UNIT}"
+
+EXPLICIT_PORT=0
+if [[ -n "${AF_APP_PORT:-}" || -n "${AETHERFLOW_APP_PORT:-}" ]]; then
+    EXPLICIT_PORT=1
+fi
+EXPLICIT_BIND=0
+if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
+    EXPLICIT_BIND=1
+fi
+
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8454}}"
+BIND_ADDRESS="${AF_BIND_ADDRESS:-127.0.0.1}"
+ACTION="${AF_PACKAGE_ACTION:-install}"
+
+# Pinned fallback release verified against PyPI JSON API (https://pypi.org/pypi/copyparty/1.20.29/json).
+COPYPARTY_FALLBACK_VERSION="1.20.29"
+COPYPARTY_FALLBACK_WHEEL_FILENAME="copyparty-1.20.29-py3-none-any.whl"
+COPYPARTY_FALLBACK_WHEEL_URL="https://files.pythonhosted.org/packages/64/73/73d377a15551c11a98ae4aaebab1bc462210dc069142d0b8f1122f90b715/copyparty-1.20.29-py3-none-any.whl"
+COPYPARTY_FALLBACK_WHEEL_SHA256="688bbb0e0452409a3e4f165f7e8aba126ea3cb57bf82866366ee9d0f6c5f4d71"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+case "$ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION: ${ACTION} (expected install, update, or reinstall)."
+        exit 1
+        ;;
+esac
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be an integer between 1024 and 65535."
+    exit 1
+fi
+
+normalize_ip_address() {
+    python3 -I - "$1" <<'PYEOF'
+import ipaddress, sys
+
+raw = sys.argv[1].strip()
+if not raw:
+    sys.stderr.write("Empty bind address\n")
+    raise SystemExit(1)
+
+bracketed = raw.startswith("[") and raw.endswith("]")
+inner = raw[1:-1] if bracketed else raw
+try:
+    addr = ipaddress.ip_address(inner)
+except ValueError as exc:
+    sys.stderr.write(f"Invalid IP bind address {raw!r}: {exc}\n")
+    raise SystemExit(1)
+
+if bracketed and not isinstance(addr, ipaddress.IPv6Address):
+    sys.stderr.write(f"Square brackets are only valid around IPv6 addresses: {raw!r}\n")
+    raise SystemExit(1)
+
+print(str(addr))
+PYEOF
+}
+
+if ! BIND_ADDRESS="$(normalize_ip_address "$BIND_ADDRESS")"; then
+    print_error "AF_BIND_ADDRESS must be a valid IPv4 or IPv6 address (brackets allowed only around IPv6)."
+    exit 1
+fi
+
+COPYPARTY_TARGET_VER=""
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    COPYPARTY_TARGET_VER="$(af_normalize_exact_registry_version pypi "${AF_TARGET_VERSION}")" || exit 1
+fi
+
+validate_config_paths "${INSTALL_DIR}/.af-version" "$CONFIG_FILE" "$UNIT_PATH" "${DATA_DIR}/.af-data-root"
+
+if declare -F load_master_credentials >/dev/null 2>&1; then
+    load_master_credentials
+fi
+
+ADMIN_USER="${AF_CONFIG_USER:-${MASTER_USER:-admin}}"
+if [[ ! "$ADMIN_USER" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then
+    print_error "Invalid copyparty admin username: must match ^[A-Za-z0-9_.-]{1,64}$."
+    exit 1
+fi
+
+# Determine whether credentials will be written on this run so invalid passwords fail early.
+# Only rotate credentials on an existing/kept config when explicitly requested via
+# AF_FORCE_PASSWORD_ROTATION=1 or AF_CONFIG_PASS (never silently from ambient AF_PASS).
+KEEP_SECRETS_RAW="${AF_KEEP_EXISTING_SECRETS:-}"
+KEEP_SECRETS_NORM="${KEEP_SECRETS_RAW,,}"
+ROTATE_SECRET=0
+case "$KEEP_SECRETS_NORM" in
+    1|true|yes|on) ROTATE_SECRET=0 ;;
+    *)
+        if [[ "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" || -n "${AF_CONFIG_PASS:-}" ]]; then
+            ROTATE_SECRET=1
+        fi
+        ;;
+esac
+
+CONFIG_PREEXISTED=0
+if [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" && -s "$CONFIG_FILE" ]]; then
+    CONFIG_PREEXISTED=1
+fi
+
+inspect_existing_config() {
+    EXISTING_HAS_CONFIG=0
+    EXISTING_AH_ALG=""
+    EXISTING_AH_SALT=""
+    EXISTING_USERNAMES=1
+    if [[ ! -f "$CONFIG_FILE" || -L "$CONFIG_FILE" || ! -s "$CONFIG_FILE" ]]; then
+        return 0
+    fi
+    local cfg_inspect=""
+    cfg_inspect="$(safe_config_python "$CONFIG_FILE" <<'PYEOF'
+import sys
+
+def parse_section(line):
+    code = line.split("  #", 1)[0].strip()
+    if code.startswith("[") and code.endswith("]:"):
+        code = code[:-1]
+    if code.startswith("[") and code.endswith("]"):
+        return code[1:-1].strip().lower()
+    return None
+
+def parse_global_items(line):
+    code = line.split("  #", 1)[0].strip()
+    if not code or code.startswith("#"):
+        return {}
+    ret = {}
+    while True:
+        code = code.strip()
+        if not code:
+            break
+        ofs_sep = code.find(",") + 1
+        ofs_var = code.find(":") + 1
+        if not ofs_sep and not ofs_var:
+            ret[code.lstrip("-").lower()] = True
+            break
+        if ofs_sep and (ofs_sep < ofs_var or not ofs_var):
+            k, code = code.split(",", 1)
+            ret[k.strip().lstrip("-").lower()] = True
+        else:
+            k, val = code.split(":", 1)
+            ret[k.strip().lstrip("-").lower()] = val.strip()
+            break
+    return ret
+
+with ManagedConfig(sys.argv[1], create_parents=False) as cfg:
+    text = cfg.read_text(max_bytes=1048576) if cfg.descriptor is not None else ""
+
+if not text.strip():
+    print("0")
+    print("")
+    print("")
+    print("1")
+    sys.exit(0)
+
+section = None
+ah_alg = ""
+ah_salt = ""
+usernames = False
+for line in text.splitlines():
+    sec = parse_section(line)
+    if sec is not None:
+        section = sec
+        continue
+    if section == "global":
+        items = parse_global_items(line)
+        if "ah-alg" in items and isinstance(items["ah-alg"], str):
+            ah_alg = items["ah-alg"]
+        if "ah-salt" in items and isinstance(items["ah-salt"], str):
+            ah_salt = items["ah-salt"]
+        if "usernames" in items:
+            usernames = True
+
+print("1")
+print(ah_alg)
+print(ah_salt)
+print("1" if usernames else "0")
+PYEOF
+    )"
+    {
+        IFS= read -r EXISTING_HAS_CONFIG
+        IFS= read -r EXISTING_AH_ALG
+        IFS= read -r EXISTING_AH_SALT
+        IFS= read -r EXISTING_USERNAMES
+    } < <(printf '%s\n' "$cfg_inspect")
+}
+
+ah_alg_requires_argon2() {
+    local alg_norm="${1,,}"
+    [[ "$alg_norm" == "argon2" || "$alg_norm" == argon2,* ]]
+}
+
+EXISTING_HAS_CONFIG=0
+EXISTING_AH_ALG=""
+EXISTING_AH_SALT=""
+EXISTING_USERNAMES=1
+NEED_ARGON2_PKG=0
+if [[ "$CONFIG_PREEXISTED" -eq 1 ]]; then
+    inspect_existing_config
+    if ah_alg_requires_argon2 "$EXISTING_AH_ALG"; then
+        NEED_ARGON2_PKG=1
+    fi
+fi
+
+ADMIN_PASS=""
+if [[ "$CONFIG_PREEXISTED" -eq 0 || "$ROTATE_SECRET" -eq 1 ]]; then
+    ADMIN_PASS="${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}"
+    if [[ -z "$ADMIN_PASS" ]]; then
+        ADMIN_PASS="$(openssl rand -hex 24)"
+    fi
+    if [[ "$ADMIN_PASS" == *$'\n'* || "$ADMIN_PASS" == *$'\r'* ]]; then
+        print_error "Invalid copyparty admin password (newlines are not allowed)."
+        exit 1
+    fi
+    if [[ "$ADMIN_PASS" =~ ^[[:space:]] || "$ADMIN_PASS" =~ [[:space:]]$ ]]; then
+        print_error "Invalid copyparty admin password (leading or trailing whitespace is not allowed)."
+        exit 1
+    fi
+    if (( ${#ADMIN_USER} + 1 + ${#ADMIN_PASS} > 255 )); then
+        print_error "Invalid copyparty admin password (combined username:password exceeds 255 characters)."
+        exit 1
+    fi
+fi
+
+log_info "Starting ${APP_LABEL} ${ACTION} (bind: ${BIND_ADDRESS}:${APP_PORT})..."
+report_progress 5 "Preparing ${APP_LABEL} ${ACTION}..."
+
+if declare -F has_lock >/dev/null 2>&1 && has_lock "$PACKAGE_NAME"; then
+    log_info "Existing ${APP_LABEL} installation detected; configuration, accounts, and data will be preserved."
+fi
+
+report_progress 15 "Installing Python runtime, Jinja2, and Pillow thumbnail dependencies..."
+APT_PACKAGES=(
+    curl ca-certificates openssl
+    python3 python3-venv python3-jinja2 python3-pil
+)
+if [[ "$NEED_ARGON2_PKG" -eq 1 ]]; then
+    APT_PACKAGES+=(python3-argon2)
+fi
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq --no-install-recommends \
+    "${APT_PACKAGES[@]}"
+
+if ! id -u "${APP_USER}" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "${DATA_DIR}" --shell /usr/sbin/nologin "${APP_USER}" 2>/dev/null || \
+    useradd --system --user-group --no-create-home --home-dir "${DATA_DIR}" --shell /bin/false "${APP_USER}"
+fi
+
+INSTALL_COMMITTED=0
+WORK_TMP_DIR=""
+HASH_TMP_DIR=""
+STAGE_BASE=""
+RUNTIME_BACKUP=""
+RUNTIME_PATHS=("$INSTALL_DIR" "$CONFIG_FILE" "$UNIT_PATH" "$XDG_CONFIG_DIR")
+RUNTIME_HAD_PREVIOUS=false
+RUNTIME_WAS_ACTIVE=0
+RUNTIME_WAS_ENABLED=0
+RUNTIME_QUIESCE_STARTED=0
+RUNTIME_MUTATED=0
+RUNTIME_ENABLE_ATTEMPTED=0
+CREATED_CONFIG_DIR=0
+CREATED_DATA_DIR=0
+CREATED_FILES_DIR=0
+CREATED_HIST_DIR=0
+CREATED_XDG_CONFIG_DIR=0
+
+restore_hist_db_snapshot() {
+    local backup_root="$1" hist_dir="$2" app_user="${3:-$APP_USER}"
+    local manifest="${backup_root}/hist-db-manifest.json"
+    local snap_dir="${backup_root}/hist-db"
+    [[ -f "$manifest" ]] || return 0
+    python3 -I - "$manifest" "$snap_dir" "$hist_dir" "$app_user" <<'PYEOF'
+import errno, json, os, pathlib, pwd, shutil, stat, sys
+
+manifest_path, snap_dir, hist_dir = sys.argv[1:4]
+app_user = sys.argv[4] if len(sys.argv) > 4 else ""
+with open(manifest_path, "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+
+if not manifest.get("existed"):
+    sys.exit(0)
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+root_meta = manifest.get("root_meta") or {}
+dir_meta = manifest.get("dir_meta") or {}
+file_meta = manifest.get("file_meta") or {}
+
+default_uid = root_meta.get("uid")
+default_gid = root_meta.get("gid")
+if (default_uid is None or default_gid is None) and app_user:
+    try:
+        pw = pwd.getpwnam(app_user)
+        if default_uid is None:
+            default_uid = pw.pw_uid
+        if default_gid is None:
+            default_gid = pw.pw_gid
+    except KeyError:
+        pass
+if default_uid is None:
+    default_uid = os.geteuid()
+if default_gid is None:
+    default_gid = os.getegid()
+
+def open_abs_dir_nofollow(path_str, create_leaf=False, leaf_meta=None):
+    p = pathlib.PurePosixPath(path_str)
+    if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+        raise RuntimeError(f"Unsafe restore directory path: {path_str}")
+    parts = p.parts[1:]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    cur = ""
+    try:
+        for idx, comp in enumerate(parts):
+            cur = f"{cur}/{comp}"
+            is_last = idx == len(parts) - 1
+            try:
+                nfd = os.open(comp, dir_flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    if not (create_leaf and is_last):
+                        os.close(fd)
+                        return None
+                    os.mkdir(comp, 0o700, dir_fd=fd)
+                    nfd = os.open(comp, dir_flags, dir_fd=fd)
+                    meta = leaf_meta or {}
+                    os.fchown(nfd, meta.get("uid", default_uid), meta.get("gid", default_gid))
+                    os.fchmod(nfd, meta.get("mode", 0o750))
+                elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(f"Refusing to restore hist DB snapshot into non-directory or symlink: {cur}")
+                else:
+                    raise
+            os.close(fd)
+            fd = nfd
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+def open_rel_dir_nofollow(base_dfd, rel_dir, create_missing=False):
+    fd = os.dup(base_dfd)
+    try:
+        if rel_dir and rel_dir != ".":
+            cur_rel = ""
+            for comp in rel_dir.split("/"):
+                if not comp or comp in (".", ".."):
+                    raise RuntimeError(f"Unsafe relative path component: {rel_dir!r}")
+                cur_rel = comp if not cur_rel else f"{cur_rel}/{comp}"
+                try:
+                    nfd = os.open(comp, dir_flags, dir_fd=fd)
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT:
+                        if not create_missing:
+                            os.close(fd)
+                            return None
+                        os.mkdir(comp, 0o700, dir_fd=fd)
+                        nfd = os.open(comp, dir_flags, dir_fd=fd)
+                        meta = dir_meta.get(cur_rel) or {}
+                        os.fchown(nfd, meta.get("uid", default_uid), meta.get("gid", default_gid))
+                        os.fchmod(nfd, meta.get("mode", 0o750))
+                    elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise RuntimeError(f"Refusing symlink/non-dir during hist DB restore: {cur_rel}")
+                    else:
+                        raise
+                os.close(fd)
+                fd = nfd
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+hist_dfd = open_abs_dir_nofollow(hist_dir, create_leaf=True, leaf_meta=root_meta)
+if hist_dfd is None:
+    raise RuntimeError(f"Parent directory missing for hist DB restore: {hist_dir}")
+
+try:
+    restored_by_dir = {}
+    for rel_file in manifest.get("files", []):
+        rel_dir = os.path.dirname(rel_file) or "."
+        fname = os.path.basename(rel_file)
+        restored_by_dir.setdefault(rel_dir, set()).add(fname)
+
+    # Remove stale SQLite sidecars (e.g. -wal/-shm/-journal) via dir_fd + O_NOFOLLOW.
+    for rel_dir in manifest.get("db_dirs", []):
+        expected_names = restored_by_dir.get(rel_dir, set())
+        dfd = open_rel_dir_nofollow(hist_dfd, rel_dir, create_missing=False)
+        if dfd is None:
+            continue
+        try:
+            for entry in os.listdir(dfd):
+                if (entry == "up2k.snap" or entry.startswith("up2k.db")) and entry not in expected_names:
+                    est = os.lstat(entry, dir_fd=dfd)
+                    if stat.S_ISLNK(est.st_mode):
+                        continue
+                    if stat.S_ISREG(est.st_mode):
+                        os.unlink(entry, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+
+    for rel_file in manifest.get("files", []):
+        src = os.path.join(snap_dir, rel_file)
+        rel_dir = os.path.dirname(rel_file) or "."
+        fname = os.path.basename(rel_file)
+        fmeta = file_meta.get(rel_file) or {}
+        f_uid = fmeta.get("uid", default_uid)
+        f_gid = fmeta.get("gid", default_gid)
+        f_mode = fmeta.get("mode", 0o600)
+        dfd = open_rel_dir_nofollow(hist_dfd, rel_dir, create_missing=True)
+        try:
+            try:
+                existing_st = os.lstat(fname, dir_fd=dfd)
+                if stat.S_ISLNK(existing_st.st_mode) or not stat.S_ISREG(existing_st.st_mode):
+                    raise RuntimeError(f"Refusing to overwrite symlink/non-file during hist restore: {rel_file}")
+            except FileNotFoundError:
+                pass
+            tmp_name = f".{fname}.af-restore.{os.getpid()}"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+            with open(src, "rb") as sfh:
+                tfd = os.open(tmp_name, flags, 0o600, dir_fd=dfd)
+                try:
+                    with os.fdopen(tfd, "wb") as dfh:
+                        shutil.copyfileobj(sfh, dfh)
+                        dfh.flush()
+                        os.fchown(dfh.fileno(), f_uid, f_gid)
+                        os.fchmod(dfh.fileno(), f_mode)
+                        os.fsync(dfh.fileno())
+                    os.replace(tmp_name, fname, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    raise
+        finally:
+            os.close(dfd)
+finally:
+    os.close(hist_dfd)
+PYEOF
+}
+
+cleanup_fresh_created_dirs() {
+    local d
+    for d in \
+        "${CREATED_FILES_DIR}:${FILES_DIR}" \
+        "${CREATED_HIST_DIR}:${HIST_DIR}" \
+        "${CREATED_XDG_CONFIG_DIR}:${XDG_CONFIG_DIR}" \
+        "${CREATED_DATA_DIR}:${DATA_DIR}" \
+        "${CREATED_CONFIG_DIR}:${CONFIG_DIR}"; do
+        local created="${d%%:*}"
+        local path="${d#*:}"
+        if [[ "$created" -eq 1 && ( -e "$path" || -L "$path" ) ]]; then
+            safe_rm_rf "$path" || return 1
+        fi
+    done
+}
+
+rollback_runtime() {
+    local status="$?" runtime_index runtime_path restore_failed=false
+    trap - EXIT INT TERM
+    set +e
+    if [[ "${INSTALL_COMMITTED:-0}" -ne 1 && "$status" -ne 0 && "$RUNTIME_MUTATED" -eq 1 ]]; then
+        quiesce_services_for_rollback "$SERVICE_UNIT" || { restore_failed=true; }
+        if [[ "$restore_failed" == false ]]; then
+            if [[ "$RUNTIME_ENABLE_ATTEMPTED" -eq 1 && "$RUNTIME_WAS_ENABLED" -eq 0 ]]; then
+                if ! af_logged systemctl disable "$SERVICE_UNIT"; then
+                    systemd_unit_inactive "$SERVICE_UNIT" true || restore_failed=true
+                fi
+            fi
+            for runtime_index in "${!RUNTIME_PATHS[@]}"; do
+                runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+                safe_restore_path_from_backup "${RUNTIME_BACKUP}/${runtime_index}" "$runtime_path" || restore_failed=true
+            done
+            if [[ -n "${RUNTIME_BACKUP:-}" ]]; then
+                restore_hist_db_snapshot "$RUNTIME_BACKUP" "$HIST_DIR" "$APP_USER" || restore_failed=true
+            fi
+            if [[ "$RUNTIME_HAD_PREVIOUS" == false ]]; then
+                cleanup_fresh_created_dirs || restore_failed=true
+            fi
+            af_logged systemctl daemon-reload || restore_failed=true
+            if [[ "$RUNTIME_HAD_PREVIOUS" == true ]]; then
+                if [[ "$restore_failed" == false && "$RUNTIME_WAS_ACTIVE" -eq 1 ]]; then
+                    af_logged systemctl restart "$SERVICE_UNIT" || restore_failed=true
+                fi
+            else
+                systemd_unit_inactive "$SERVICE_UNIT" true || restore_failed=true
+            fi
+        fi
+    elif [[ "${INSTALL_COMMITTED:-0}" -ne 1 && "$status" -ne 0 && "$RUNTIME_MUTATED" -eq 0 ]]; then
+        if [[ "$RUNTIME_HAD_PREVIOUS" == false ]]; then
+            cleanup_fresh_created_dirs || restore_failed=true
+        elif [[ "$RUNTIME_WAS_ACTIVE" -eq 1 && "$RUNTIME_QUIESCE_STARTED" -eq 1 ]]; then
+            af_logged systemctl restart "$SERVICE_UNIT" || restore_failed=true
+        fi
+    fi
+    [[ -z "${STAGE_BASE:-}" ]] || rm -rf -- "$STAGE_BASE"
+    [[ -z "${HASH_TMP_DIR:-}" ]] || rm -rf -- "$HASH_TMP_DIR"
+    [[ -z "${WORK_TMP_DIR:-}" ]] || rm -rf -- "$WORK_TMP_DIR"
+    if [[ -n "${RUNTIME_BACKUP:-}" ]]; then
+        if [[ "$restore_failed" == true ]]; then
+            status=1
+            print_warn "Rollback incomplete; recovery backup preserved at ${RUNTIME_BACKUP}"
+        else
+            rm -rf -- "$RUNTIME_BACKUP" || status=1
+        fi
+    fi
+    exit "$status"
+}
+trap rollback_runtime EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+WORK_TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/copyparty-work.XXXXXX")"
+chmod 0700 "$WORK_TMP_DIR"
+PYPI_JSON_FILE="${WORK_TMP_DIR}/pypi.json"
+
+report_progress 30 "Resolving ${APP_LABEL} wheel and SHA-256 digest from PyPI..."
+USED_PINNED_FALLBACK=false
+if [[ -n "$COPYPARTY_TARGET_VER" ]]; then
+    PYPI_META_URL="https://pypi.org/pypi/copyparty/${COPYPARTY_TARGET_VER}/json"
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 -o "$PYPI_JSON_FILE" "$PYPI_META_URL"; then
+        print_error "Failed to fetch PyPI release metadata for copyparty ${COPYPARTY_TARGET_VER} from ${PYPI_META_URL}"
+        exit 1
+    fi
+else
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 -o "$PYPI_JSON_FILE" "https://pypi.org/pypi/copyparty/json" 2>/dev/null; then
+        # Any fallback away from "latest" is gated on update, whichever metadata source then answers.
+        if [[ "$ACTION" == "update" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" != "1" ]]; then
+            print_error "PyPI latest-release metadata unreachable during update; refusing to fall back to pinned copyparty ${COPYPARTY_FALLBACK_VERSION} (set AF_ALLOW_RELEASE_FALLBACK=1 to allow fallback)."
+            exit 1
+        fi
+        if ! curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 -o "$PYPI_JSON_FILE" "https://pypi.org/pypi/copyparty/${COPYPARTY_FALLBACK_VERSION}/json" 2>/dev/null; then
+            if [[ "$ACTION" == "update" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" != "1" ]]; then
+                print_error "PyPI JSON API unreachable during update; refusing to silently fall back to pinned copyparty ${COPYPARTY_FALLBACK_VERSION} (set AF_ALLOW_RELEASE_FALLBACK=1 to allow fallback)."
+                exit 1
+            fi
+            print_warn "PyPI JSON API unreachable; falling back to pinned copyparty ${COPYPARTY_FALLBACK_VERSION} wheel metadata."
+            USED_PINNED_FALLBACK=true
+        fi
+    fi
+fi
+
+if [[ "$USED_PINNED_FALLBACK" == true ]]; then
+    COPYPARTY_VERSION="$COPYPARTY_FALLBACK_VERSION"
+    WHEEL_FILENAME="$COPYPARTY_FALLBACK_WHEEL_FILENAME"
+    WHEEL_URL="$COPYPARTY_FALLBACK_WHEEL_URL"
+    WHEEL_SHA256="$COPYPARTY_FALLBACK_WHEEL_SHA256"
+else
+    PYPI_PARSE_ERR="${WORK_TMP_DIR}/pypi-parse.err"
+    if ! WHEEL_META="$(python3 -I - "$PYPI_JSON_FILE" "$COPYPARTY_TARGET_VER" 2>"$PYPI_PARSE_ERR" <<'PYEOF'
+import json, re, sys, urllib.parse
+
+json_path, expected_ver = sys.argv[1], sys.argv[2]
+with open(json_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise RuntimeError("Invalid PyPI JSON payload")
+info = data.get("info")
+version = str(info.get("version", "")).strip() if isinstance(info, dict) else ""
+if not version or any(ch in version for ch in "\r\n\t "):
+    raise RuntimeError("PyPI metadata missing valid version")
+if expected_ver and version != expected_ver:
+    raise RuntimeError(f"PyPI version {version} does not match requested target {expected_ver}")
+
+urls = data.get("urls")
+if not isinstance(urls, list):
+    raise RuntimeError("PyPI metadata missing urls array")
+
+wheels = [
+    entry for entry in urls
+    if isinstance(entry, dict)
+    and entry.get("packagetype") == "bdist_wheel"
+    and not entry.get("yanked", False)
+    and isinstance(entry.get("filename"), str)
+    and entry["filename"].endswith("-py3-none-any.whl")
+]
+if not wheels:
+    raise RuntimeError(f"No non-yanked py3-none-any bdist_wheel artifact published on PyPI for copyparty {version}")
+
+selected = wheels[0]
+filename = selected.get("filename", "")
+url = selected.get("url", "")
+digests = selected.get("digests") if isinstance(selected.get("digests"), dict) else {}
+sha256 = str(digests.get("sha256", "")).strip().lower()
+
+if not re.fullmatch(r"[A-Za-z0-9._-]+-py3-none-any\.whl", filename) or ".." in filename:
+    raise RuntimeError(f"Unsafe wheel filename: {filename!r}")
+if not isinstance(url, str) or any(ch in url for ch in "\r\n"):
+    raise RuntimeError(f"Invalid wheel download URL: {url!r}")
+parsed = urllib.parse.urlparse(url)
+if parsed.scheme != "https" or parsed.netloc != "files.pythonhosted.org" or not parsed.path.endswith("/" + filename):
+    raise RuntimeError(f"Wheel URL must be HTTPS on files.pythonhosted.org: {url!r}")
+if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+    raise RuntimeError(f"Missing or malformed PyPI SHA-256 digest for {filename}")
+
+print(version)
+print(filename)
+print(url)
+print(sha256)
+PYEOF
+    )"; then
+        PARSE_REASON="$(tail -n 1 "$PYPI_PARSE_ERR" 2>/dev/null || true)"
+        print_error "Failed to parse verified PyPI wheel metadata for copyparty: ${PARSE_REASON:-invalid metadata}"
+        exit 1
+    fi
+    {
+        IFS= read -r COPYPARTY_VERSION
+        IFS= read -r WHEEL_FILENAME
+        IFS= read -r WHEEL_URL
+        IFS= read -r WHEEL_SHA256
+    } <<< "$WHEEL_META"
+fi
+
+if [[ -z "${COPYPARTY_VERSION:-}" || -z "${WHEEL_FILENAME:-}" || -z "${WHEEL_URL:-}" || ! "${WHEEL_SHA256:-}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    print_error "Incomplete verified PyPI wheel metadata for copyparty."
+    exit 1
+fi
+
+# Enforce downgrade protection BEFORE downloading artifacts or stopping the running service.
+if [[ -e "${INSTALL_DIR}/.af-version" || -L "${INSTALL_DIR}/.af-version" ]]; then
+    if ! write_app_version "${INSTALL_DIR}/.af-version" "${COPYPARTY_VERSION}" --check; then
+        print_error "Refusing to downgrade ${APP_LABEL} to ${COPYPARTY_VERSION} (set AF_ALLOW_DOWNGRADE=1 to override)."
+        exit 1
+    fi
+fi
+
+report_progress 45 "Downloading and verifying copyparty ${COPYPARTY_VERSION} wheel..."
+TMP_WHEEL="${WORK_TMP_DIR}/${WHEEL_FILENAME}"
+af_logged download_file "$WHEEL_URL" "$TMP_WHEEL" "$PACKAGE_NAME" "$WHEEL_SHA256"
+
+report_progress 55 "Staging isolated Python virtualenv at ${INSTALL_DIR}..."
+mkdir -p "$(dirname "$INSTALL_DIR")"
+STAGE_BASE="$(mktemp -d /opt/.af-copyparty-build.XXXXXX)"
+chmod 0755 "$STAGE_BASE"
+STAGE_BUILD="${STAGE_BASE}/app"
+mkdir -p -m 0755 "$STAGE_BUILD"
+
+(
+    umask 022
+    af_logged python3 -m venv --system-site-packages "${STAGE_BUILD}/venv"
+    af_logged "${STAGE_BUILD}/venv/bin/pip" install --no-cache-dir --no-deps --no-index "$TMP_WHEEL"
+) || {
+    print_error "Failed to create Python virtualenv or install copyparty ${COPYPARTY_VERSION} wheel."
+    exit 1
+}
+
+INSTALLED_VER="$("${STAGE_BUILD}/venv/bin/python" -I -c "import importlib.metadata; print(importlib.metadata.version('copyparty'))" 2>/dev/null || true)"
+INSTALLED_VER="${INSTALLED_VER%%$'\n'*}"
+if [[ -z "$INSTALLED_VER" ]]; then
+    print_error "Failed to determine installed copyparty distribution version from staged virtualenv."
+    exit 1
+fi
+if [[ "$INSTALLED_VER" != "$COPYPARTY_VERSION" ]]; then
+    print_error "Staged copyparty version (${INSTALLED_VER}) does not match expected wheel version (${COPYPARTY_VERSION})."
+    exit 1
+fi
+if ! "${STAGE_BUILD}/venv/bin/python" -I -c "import jinja2" >/dev/null 2>&1; then
+    print_error "Jinja2 runtime dependency is not importable inside the staged copyparty virtualenv."
+    exit 1
+fi
+if [[ "$NEED_ARGON2_PKG" -eq 1 ]]; then
+    if ! "${STAGE_BUILD}/venv/bin/python" -I -c "import argon2" >/dev/null 2>&1; then
+        print_error "Existing copyparty config uses ah-alg ${EXISTING_AH_ALG}, but python3-argon2 (argon2) is not importable inside the staged virtualenv."
+        exit 1
+    fi
+fi
+if [[ ! -x "${STAGE_BUILD}/venv/bin/copyparty" ]]; then
+    print_error "Staged copyparty virtualenv is missing executable ${STAGE_BUILD}/venv/bin/copyparty."
+    exit 1
+fi
+
+# Default new configurations to stdlib scrypt (never opportunistic argon2) so
+# accounts cannot lock out if an optional package is later removed.
+DETECTED_HASH_ALG="$("${STAGE_BUILD}/venv/bin/python" -I - <<'PYEOF'
+import hashlib
+
+try:
+    hashlib.scrypt(b"probe", salt=b"probe-salt", n=16, r=1, p=1, dklen=16)
+    alg = "scrypt"
+except Exception:
+    alg = "sha2"
+
+print(alg)
+PYEOF
+)"
+DETECTED_HASH_ALG="${DETECTED_HASH_ALG%%$'\n'*}"
+if [[ "$DETECTED_HASH_ALG" != "scrypt" && "$DETECTED_HASH_ALG" != "sha2" ]]; then
+    DETECTED_HASH_ALG="sha2"
+fi
+
+python3 -I - "${STAGE_BUILD}/venv" "${VENV_DIR}" <<'VENV_PYEOF'
+import os, pathlib, stat, sys
+
+old_venv, new_venv = sys.argv[1], sys.argv[2]
+old_bytes, new_bytes = old_venv.encode(), new_venv.encode()
+bin_dir = pathlib.Path(old_venv) / "bin"
+if bin_dir.is_dir():
+    for entry in bin_dir.iterdir():
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        data = entry.read_bytes()
+        updated = data
+        if data.startswith(b"#!") and old_bytes in data.splitlines()[0]:
+            first, sep, rest = data.partition(b"\n")
+            updated = first.replace(old_bytes, new_bytes) + sep + rest
+        elif entry.name.startswith("activate"):
+            updated = data.replace(old_bytes, new_bytes)
+        if updated != data:
+            mode = stat.S_IMODE(entry.stat().st_mode)
+            entry.write_bytes(updated)
+            os.chmod(entry, mode)
+VENV_PYEOF
+
+chown -hRP root:root "${STAGE_BUILD}"
+chmod -R go-w,a+rX "${STAGE_BUILD}"
+rm -f -- "$TMP_WHEEL"
+
+report_progress 70 "Snapshotting state and activating copyparty ${COPYPARTY_VERSION}..."
+if systemctl is-active --quiet "$SERVICE_UNIT" 2>/dev/null; then
+    RUNTIME_WAS_ACTIVE=1
+fi
+if systemctl is-enabled --quiet "$SERVICE_UNIT" 2>/dev/null; then
+    RUNTIME_WAS_ENABLED=1
+fi
+if [[ -e "$INSTALL_DIR" || -f "$UNIT_PATH" || "$RUNTIME_WAS_ACTIVE" -eq 1 ]]; then
+    RUNTIME_HAD_PREVIOUS=true
+fi
+
+RUNTIME_BACKUP="$(af_create_recovery_backup_dir "af-copyparty-")"
+if [[ "$RUNTIME_HAD_PREVIOUS" == true ]]; then
+    RUNTIME_QUIESCE_STARTED=1
+    stop_systemd_unit "$SERVICE_UNIT"
+fi
+
+# Re-validate all managed paths AFTER the service is stopped so a compromised
+# service user cannot redirect root chown/chmod/mkdir/snapshot via symlinks.
+validate_managed_paths_nofollow() {
+    python3 -I - \
+        "dir:${INSTALL_DIR}" \
+        "dir:${CONFIG_DIR}" \
+        "file:${CONFIG_FILE}" \
+        "file:${UNIT_PATH}" \
+        "dir:${DATA_DIR}" \
+        "dir:${FILES_DIR}" \
+        "dir:${HIST_DIR}" \
+        "dir:${XDG_CONFIG_DIR}" \
+        "dir:${XDG_CONFIG_DIR}/copyparty" \
+        "file:${XDG_CONFIG_DIR}/copyparty/ah-salt.txt" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+def check_path(kind, target):
+    p = pathlib.PurePosixPath(target)
+    if not p.is_absolute() or ".." in p.parts:
+        raise RuntimeError(f"Unsafe managed path: {target}")
+    parts = p.parts[1:]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    cur = ""
+    try:
+        for idx, comp in enumerate(parts):
+            cur = f"{cur}/{comp}"
+            is_last = idx == len(parts) - 1
+            try:
+                st = os.lstat(comp, dir_fd=fd)
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(st.st_mode):
+                raise RuntimeError(f"Refusing symlink at managed path: {cur}")
+            if is_last and kind == "file":
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError(f"Expected regular file at managed path: {cur}")
+                return
+            if not stat.S_ISDIR(st.st_mode):
+                raise RuntimeError(f"Expected directory at managed path: {cur}")
+            try:
+                nfd = os.open(comp, dir_flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(f"Refusing symlink or non-directory at managed path: {cur}")
+                raise
+            os.close(fd)
+            fd = nfd
+    finally:
+        os.close(fd)
+
+for spec in sys.argv[1:]:
+    kind, target = spec.split(":", 1)
+    check_path(kind, target)
+PYEOF
+}
+
+if ! PATH_ERR="$(validate_managed_paths_nofollow 2>&1)"; then
+    print_error "Managed path validation failed: ${PATH_ERR}"
+    exit 1
+fi
+
+# Calculate required backup space for only what we snapshot (never files/, hist/**/th/, hist/**/ac/).
+SNAPSHOT_REQUIRED_MB="$(python3 -I - "$INSTALL_DIR" "$CONFIG_FILE" "$UNIT_PATH" "$XDG_CONFIG_DIR" "$HIST_DIR" <<'PYEOF'
+import math, os, stat, sys
+
+install_dir, config_file, unit_path, xdg_dir, hist_dir = sys.argv[1:6]
+total = 0
+
+def add_tree(path):
+    global total
+    if not os.path.lexists(path):
+        return
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISREG(st.st_mode):
+        total += st.st_size
+        return
+    if stat.S_ISDIR(st.st_mode):
+        for root, dirs, files in os.walk(path, followlinks=False):
+            for fname in files:
+                fp = os.path.join(root, fname)
+                try:
+                    fst = os.lstat(fp)
+                    if stat.S_ISREG(fst.st_mode):
+                        total += fst.st_size
+                except OSError:
+                    pass
+
+for p in (install_dir, config_file, unit_path, xdg_dir):
+    add_tree(p)
+
+if os.path.isdir(hist_dir) and not os.path.islink(hist_dir):
+    for root, dirs, files in os.walk(hist_dir, followlinks=False):
+        dirs[:] = [
+            d for d in dirs
+            if d not in ("th", "ac") and not os.path.islink(os.path.join(root, d))
+        ]
+        for fname in files:
+            if fname == "up2k.snap" or fname.startswith("up2k.db"):
+                fp = os.path.join(root, fname)
+                try:
+                    fst = os.lstat(fp)
+                    if stat.S_ISREG(fst.st_mode):
+                        total += fst.st_size
+                except OSError:
+                    pass
+
+required_mb = max(32, int(math.ceil((total * 1.25) / (1024 * 1024))) + 16)
+print(required_mb)
+PYEOF
+)"
+
+if ! check_disk_space "$RUNTIME_BACKUP" "$SNAPSHOT_REQUIRED_MB"; then
+    print_error "Insufficient disk space to create copyparty recovery snapshot in ${RUNTIME_BACKUP}."
+    exit 1
+fi
+
+for runtime_index in "${!RUNTIME_PATHS[@]}"; do
+    runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+    if [[ -e "$runtime_path" ]]; then
+        if [[ -L "$runtime_path" ]]; then
+            print_error "Refusing to snapshot symlinked path: ${runtime_path}"
+            exit 1
+        fi
+        cp -a -- "$runtime_path" "${RUNTIME_BACKUP}/${runtime_index}"
+    fi
+done
+
+# Snapshot only hist/**/up2k.db* and up2k.snap (never th/ thumbnails or ac/ transcodes)
+# using dir_fd + O_NOFOLLOW, recording uid/gid/mode in the manifest for faithful restore.
+snapshot_hist_db() {
+    python3 -I - "$1" "$2" <<'PYEOF'
+import errno, json, os, pathlib, shutil, stat, sys
+
+hist_dir, backup_root = sys.argv[1:3]
+snap_dir = os.path.join(backup_root, "hist-db")
+manifest_path = os.path.join(backup_root, "hist-db-manifest.json")
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+
+def open_dir_nofollow(path_str):
+    p = pathlib.PurePosixPath(path_str)
+    if not p.is_absolute() or ".." in p.parts:
+        raise RuntimeError(f"Unsafe hist path: {path_str}")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    cur = ""
+    try:
+        for comp in p.parts[1:]:
+            cur = f"{cur}/{comp}"
+            try:
+                nfd = os.open(comp, dir_flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    os.close(fd)
+                    return None
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(f"Refusing non-directory or symlink hist dir: {cur}")
+                raise
+            os.close(fd)
+            fd = nfd
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+manifest = {
+    "existed": False,
+    "root_meta": None,
+    "dir_meta": {},
+    "file_meta": {},
+    "files": [],
+    "db_dirs": [],
+}
+
+root_dfd = open_dir_nofollow(hist_dir)
+if root_dfd is not None:
+    try:
+        rst = os.fstat(root_dfd)
+        manifest["existed"] = True
+        manifest["root_meta"] = {
+            "uid": rst.st_uid,
+            "gid": rst.st_gid,
+            "mode": stat.S_IMODE(rst.st_mode),
+        }
+        db_dirs = set()
+
+        def walk_dir(dfd, rel_dir, ancestry):
+            for entry in sorted(os.listdir(dfd)):
+                try:
+                    est = os.lstat(entry, dir_fd=dfd)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    if entry in ("th", "ac"):
+                        continue
+                    try:
+                        sub_dfd = os.open(entry, dir_flags, dir_fd=dfd)
+                    except OSError as exc:
+                        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                            continue
+                        raise
+                    try:
+                        sub_st = os.fstat(sub_dfd)
+                        sub_rel = entry if rel_dir == "." else f"{rel_dir}/{entry}"
+                        sub_meta = {
+                            "uid": sub_st.st_uid,
+                            "gid": sub_st.st_gid,
+                            "mode": stat.S_IMODE(sub_st.st_mode),
+                        }
+                        walk_dir(sub_dfd, sub_rel, ancestry + [(sub_rel, sub_meta)])
+                    finally:
+                        os.close(sub_dfd)
+                elif stat.S_ISREG(est.st_mode) and (entry == "up2k.snap" or entry.startswith("up2k.db")):
+                    try:
+                        ffd = os.open(entry, file_flags, dir_fd=dfd)
+                    except OSError as exc:
+                        if exc.errno in (errno.ENOENT, errno.ELOOP):
+                            continue
+                        raise
+                    try:
+                        fst = os.fstat(ffd)
+                        if not stat.S_ISREG(fst.st_mode):
+                            continue
+                        rel_file = entry if rel_dir == "." else f"{rel_dir}/{entry}"
+                        dst = os.path.join(snap_dir, rel_file)
+                        os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
+                        with os.fdopen(ffd, "rb") as sfh, open(dst, "wb") as dfh:
+                            ffd = -1
+                            shutil.copyfileobj(sfh, dfh)
+                        os.chmod(dst, 0o600)
+                        manifest["files"].append(rel_file)
+                        manifest["file_meta"][rel_file] = {
+                            "uid": fst.st_uid,
+                            "gid": fst.st_gid,
+                            "mode": stat.S_IMODE(fst.st_mode),
+                        }
+                        for anc_rel, anc_meta in ancestry:
+                            manifest["dir_meta"][anc_rel] = anc_meta
+                        db_dirs.add(rel_dir)
+                    finally:
+                        if ffd >= 0:
+                            os.close(ffd)
+
+        walk_dir(root_dfd, ".", [])
+        manifest["db_dirs"] = sorted(db_dirs)
+    finally:
+        os.close(root_dfd)
+
+with open(manifest_path, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh)
+os.chmod(manifest_path, 0o600)
+PYEOF
+}
+
+if ! SNAP_ERR="$(snapshot_hist_db "$HIST_DIR" "$RUNTIME_BACKUP" 2>&1)"; then
+    print_error "Failed to snapshot copyparty hist database files: ${SNAP_ERR}"
+    exit 1
+fi
+
+queue_app_version "${INSTALL_DIR}/.af-version" "${COPYPARTY_VERSION}" "${STAGE_BUILD}" "${RUNTIME_BACKUP}"
+
+# Track which directories did not exist prior to this run so a failed fresh
+# install cleans up everything it created without touching retained user data.
+[[ -e "$CONFIG_DIR" || -L "$CONFIG_DIR" ]] || CREATED_CONFIG_DIR=1
+[[ -e "$DATA_DIR" || -L "$DATA_DIR" ]] || CREATED_DATA_DIR=1
+[[ -e "$FILES_DIR" || -L "$FILES_DIR" ]] || CREATED_FILES_DIR=1
+[[ -e "$HIST_DIR" || -L "$HIST_DIR" ]] || CREATED_HIST_DIR=1
+[[ -e "$XDG_CONFIG_DIR" || -L "$XDG_CONFIG_DIR" ]] || CREATED_XDG_CONFIG_DIR=1
+
+RUNTIME_MUTATED=1
+if [[ -e "${INSTALL_DIR}" || -L "${INSTALL_DIR}" ]]; then
+    mv -T "${INSTALL_DIR}" "${STAGE_BASE}/prev"
+fi
+mv -T "${STAGE_BUILD}" "${INSTALL_DIR}"
+rm -rf -- "${STAGE_BASE}"
+STAGE_BASE=""
+
+report_progress 80 "Configuring ${APP_LABEL}..."
+
+# Safely create missing managed directories and set modes via O_NOFOLLOW + fchmod.
+# Preserve operator-customized mode/ownership on files/ when it already existed.
+ensure_managed_dirs_nofollow() {
+    local files_policy="enforce"
+    if [[ "$CREATED_FILES_DIR" -eq 0 ]]; then
+        files_policy="create_only"
+    fi
+    python3 -I - \
+        "${CONFIG_DIR}:0750:enforce" \
+        "${DATA_DIR}:0750:enforce" \
+        "${FILES_DIR}:0750:${files_policy}" \
+        "${HIST_DIR}:0750:enforce" \
+        "${XDG_CONFIG_DIR}:0700:enforce" \
+        "${XDG_CONFIG_DIR}/copyparty:0700:enforce" <<'PYEOF'
+import errno, os, pathlib, sys
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+def ensure_dir(target, mode, policy):
+    p = pathlib.PurePosixPath(target)
+    if not p.is_absolute() or ".." in p.parts:
+        raise RuntimeError(f"Unsafe directory path: {target}")
+    parts = p.parts[1:]
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    cur = ""
+    try:
+        for idx, comp in enumerate(parts):
+            cur = f"{cur}/{comp}"
+            is_last = idx == len(parts) - 1
+            created = False
+            try:
+                nfd = os.open(comp, dir_flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    os.mkdir(comp, mode if is_last else 0o755, dir_fd=fd)
+                    nfd = os.open(comp, dir_flags, dir_fd=fd)
+                    created = True
+                elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(f"Refusing symlink or non-directory at {cur}")
+                else:
+                    raise
+            os.close(fd)
+            fd = nfd
+            if is_last and (policy == "enforce" or created):
+                os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+for spec in sys.argv[1:]:
+    target, mode_str, policy = spec.rsplit(":", 2)
+    ensure_dir(target, int(mode_str, 8), policy)
+PYEOF
+}
+
+if ! DIR_ERR="$(ensure_managed_dirs_nofollow 2>&1)"; then
+    print_error "Failed to safely prepare copyparty directories: ${DIR_ERR}"
+    exit 1
+fi
+
+for managed_dir in "$CONFIG_DIR" "$DATA_DIR" "$FILES_DIR" "$HIST_DIR" "$XDG_CONFIG_DIR" "${XDG_CONFIG_DIR}/copyparty"; do
+    if [[ -L "$managed_dir" || ! -d "$managed_dir" ]]; then
+        print_error "Refusing unsafe directory before ownership update: ${managed_dir}"
+        exit 1
+    fi
+done
+chown -h root:"${APP_USER}" "$CONFIG_DIR"
+chown -h "${APP_USER}:${APP_USER}" "$DATA_DIR" "$HIST_DIR" "$XDG_CONFIG_DIR" "${XDG_CONFIG_DIR}/copyparty"
+if [[ "$CREATED_FILES_DIR" -eq 1 ]]; then
+    chown -h "${APP_USER}:${APP_USER}" "$FILES_DIR"
+fi
+
+# Re-inspect existing config post-quiesce for password hashing settings so updates
+# remain compatible with existing accounts and salts.
+inspect_existing_config
+if ah_alg_requires_argon2 "$EXISTING_AH_ALG" && [[ "$NEED_ARGON2_PKG" -eq 0 ]]; then
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq --no-install-recommends python3-argon2
+    NEED_ARGON2_PKG=1
+fi
+
+EFFECTIVE_HASH_ALG=""
+STORED_ADMIN_CRED=""
+NEED_CRED_WRITE=0
+if [[ "$EXISTING_HAS_CONFIG" -eq 0 ]]; then
+    NEED_CRED_WRITE=1
+    EFFECTIVE_HASH_ALG="$DETECTED_HASH_ALG"
+    USE_USERNAMES_FOR_HASH=1
+elif [[ "$ROTATE_SECRET" -eq 1 ]]; then
+    NEED_CRED_WRITE=1
+    USE_USERNAMES_FOR_HASH="$EXISTING_USERNAMES"
+    if [[ -n "$EXISTING_AH_ALG" && "${EXISTING_AH_ALG,,}" != "none" ]]; then
+        EFFECTIVE_HASH_ALG="$EXISTING_AH_ALG"
+    else
+        EFFECTIVE_HASH_ALG=""
+    fi
+fi
+
+# Safely read or atomically create ah-salt.txt via dir_fd + O_NOFOLLOW without
+# touching any other entry (such as iphash or other *-salt.txt) in .config/copyparty.
+ensure_or_read_ah_salt() {
+    python3 -I - "${XDG_CONFIG_DIR}/copyparty" "${APP_USER}" <<'PYEOF'
+import base64, errno, os, pathlib, pwd, stat, sys
+
+cfg_dir, app_user = sys.argv[1], sys.argv[2]
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+read_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+def open_dir_nofollow(path_str):
+    p = pathlib.PurePosixPath(path_str)
+    if not p.is_absolute() or ".." in p.parts:
+        raise RuntimeError(f"Unsafe state dir path: {path_str}")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    cur = ""
+    try:
+        for comp in p.parts[1:]:
+            cur = f"{cur}/{comp}"
+            try:
+                nfd = os.open(comp, dir_flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise RuntimeError(f"Refusing symlink or non-directory at {cur}")
+                raise
+            os.close(fd)
+            fd = nfd
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+uid = gid = None
+if os.geteuid() == 0:
+    pw = pwd.getpwnam(app_user)
+    uid, gid = pw.pw_uid, pw.pw_gid
+
+dfd = open_dir_nofollow(cfg_dir)
+try:
+    os.fchmod(dfd, 0o700)
+    try:
+        ffd = os.open("ah-salt.txt", read_flags, dir_fd=dfd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError(f"Refusing symlink at {cfg_dir}/ah-salt.txt")
+        if exc.errno != errno.ENOENT:
+            raise
+        salt = base64.b64encode(os.urandom(18)).decode("ascii")
+        cfd = os.open("ah-salt.txt", create_flags, 0o600, dir_fd=dfd)
+        try:
+            if uid is not None:
+                os.fchown(cfd, uid, gid)
+            os.fchmod(cfd, 0o600)
+            with os.fdopen(cfd, "wb") as fh:
+                cfd = -1
+                fh.write((salt + "\n").encode("ascii"))
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if cfd >= 0:
+                os.close(cfd)
+        print(salt)
+    else:
+        try:
+            st = os.fstat(ffd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"Refusing non-regular file at {cfg_dir}/ah-salt.txt")
+            # O_NOFOLLOW does not stop hardlinks: refuse multiply-linked inodes and
+            # foreign owners BEFORE touching metadata or trusting the content.
+            if st.st_nlink != 1:
+                raise RuntimeError(f"Refusing hardlinked file at {cfg_dir}/ah-salt.txt")
+            allowed_owners = {0, os.geteuid()} | ({uid} if uid is not None else set())
+            if st.st_uid not in allowed_owners:
+                raise RuntimeError(f"Refusing unexpected owner of {cfg_dir}/ah-salt.txt")
+            data = os.read(ffd, 4096)
+            salt = data.decode("utf-8", errors="strict").strip()
+            if not salt or "\n" in salt or "\r" in salt:
+                raise RuntimeError(f"Invalid or empty salt in {cfg_dir}/ah-salt.txt")
+            if uid is not None and (st.st_uid, st.st_gid) != (uid, gid):
+                os.fchown(ffd, uid, gid)
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                os.fchmod(ffd, 0o600)
+        finally:
+            if ffd >= 0:
+                os.close(ffd)
+        print(salt)
+finally:
+    os.close(dfd)
+PYEOF
+}
+
+# Hash password unprivileged as the copyparty service user inside a private
+# disposable directory with a scrubbed env (env -i) and explicit salt config,
+# so copyparty never touches .config/copyparty or inherits root env variables.
+hash_copyparty_password() {
+    local alg="$1" effective_salt="$2" secret_input="$3" hash_dir="$4"
+    local raw_out="" hash_line="" temp_hash_conf="${hash_dir}/ah-hash.conf"
+    if [[ "$alg" == *$'\n'* || "$alg" == *$'\r'* || "$effective_salt" == *$'\n'* || "$effective_salt" == *$'\r'* || -z "$effective_salt" ]]; then
+        return 1
+    fi
+    (
+        umask 077
+        printf '[global]\n  ah-alg: %s\n  ah-salt: %s\n' "$alg" "$effective_salt" > "$temp_hash_conf"
+    )
+    chown -h "${APP_USER}:${APP_USER}" "$temp_hash_conf" "$hash_dir"
+    raw_out="$(
+        cd "$hash_dir" && \
+        printf '%s\n' "$secret_input" | \
+        runuser -u "$APP_USER" -- env -i \
+            PATH=/usr/bin:/bin \
+            LC_ALL=C \
+            HOME="$hash_dir" \
+            XDG_CONFIG_HOME="$hash_dir" \
+            "${VENV_DIR}/bin/copyparty" -c "$temp_hash_conf" --ah-gen - \
+            2>/dev/null
+    )" || return 1
+    hash_line="$(printf '%s\n' "$raw_out" | grep -E '^\+[A-Za-z0-9_-]{32}$' | tail -n 1 || true)"
+    if [[ -z "$hash_line" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$hash_line"
+}
+
+if [[ "$NEED_CRED_WRITE" -eq 1 ]]; then
+    if [[ -z "$ADMIN_PASS" ]]; then
+        ADMIN_PASS="$(openssl rand -hex 24)"
+    fi
+    if [[ -n "$EFFECTIVE_HASH_ALG" ]]; then
+        EFFECTIVE_AH_SALT="$EXISTING_AH_SALT"
+        if [[ -z "$EFFECTIVE_AH_SALT" ]]; then
+            if ! EFFECTIVE_AH_SALT="$(ensure_or_read_ah_salt 2>"${WORK_TMP_DIR}/ah-salt.err")"; then
+                SALT_REASON="$(tail -n 1 "${WORK_TMP_DIR}/ah-salt.err" 2>/dev/null || true)"
+                print_error "Failed to safely prepare copyparty ah-salt.txt: ${SALT_REASON:-salt error}"
+                exit 1
+            fi
+        fi
+        if [[ "$USE_USERNAMES_FOR_HASH" -eq 1 ]]; then
+            HASH_PAYLOAD="${ADMIN_USER}:${ADMIN_PASS}"
+        else
+            HASH_PAYLOAD="${ADMIN_PASS}"
+        fi
+        HASH_TMP_DIR="$(mktemp -d /var/tmp/af-copyparty-hash.XXXXXX)"
+        chmod 0700 "$HASH_TMP_DIR"
+        if ! STORED_ADMIN_CRED="$(hash_copyparty_password "$EFFECTIVE_HASH_ALG" "$EFFECTIVE_AH_SALT" "$HASH_PAYLOAD" "$HASH_TMP_DIR")"; then
+            rm -rf -- "$HASH_TMP_DIR"
+            HASH_TMP_DIR=""
+            unset HASH_PAYLOAD EFFECTIVE_AH_SALT
+            print_error "Failed to hash copyparty admin password using copyparty --ah-alg ${EFFECTIVE_HASH_ALG} --ah-gen -."
+            exit 1
+        fi
+        rm -rf -- "$HASH_TMP_DIR"
+        HASH_TMP_DIR=""
+        unset HASH_PAYLOAD EFFECTIVE_AH_SALT
+    else
+        if [[ "$ADMIN_PASS" == *"#"* ]]; then
+            print_error "Invalid copyparty admin password for unhashed legacy config ('#' is not allowed when ah-alg is disabled)."
+            exit 1
+        fi
+        # The config is readable by the copyparty service user: never store the shared
+        # AetherFlow master password there in plaintext, only an explicitly chosen one.
+        if [[ -z "${AF_CONFIG_PASS:-}" ]]; then
+            print_error "Refusing to write the AetherFlow master password in plaintext into ${CONFIG_FILE} (the existing config has no ah-alg). Add 'ah-alg: scrypt' under [global] and re-run, or supply an explicit AF_CONFIG_PASS for this legacy unhashed config."
+            exit 1
+        fi
+        STORED_ADMIN_CRED="$ADMIN_PASS"
+    fi
+fi
+
+EFFECTIVE_LISTENER="$(
+    umask 077
+    AF_COPYPARTY_USER="$ADMIN_USER" \
+    AF_COPYPARTY_HASH_ALG="$EFFECTIVE_HASH_ALG" \
+    AF_COPYPARTY_BIND="$BIND_ADDRESS" \
+    AF_COPYPARTY_PORT="$APP_PORT" \
+    AF_COPYPARTY_EXPLICIT_BIND="$EXPLICIT_BIND" \
+    AF_COPYPARTY_EXPLICIT_PORT="$EXPLICIT_PORT" \
+    AF_COPYPARTY_FILES="$FILES_DIR" \
+    AF_COPYPARTY_HIST="$HIST_DIR" \
+    AF_COPYPARTY_ROTATE="$ROTATE_SECRET" \
+    safe_config_python "$CONFIG_FILE" 3< <(printf '%s' "$STORED_ADMIN_CRED") <<'PYEOF'
+import ipaddress, os, re, sys
+
+config_path = sys.argv[1]
+admin_user = os.environ["AF_COPYPARTY_USER"]
+with os.fdopen(3, "rb") as cred_fh:
+    admin_cred = cred_fh.read().decode("utf-8")
+hash_alg = os.environ["AF_COPYPARTY_HASH_ALG"]
+bind_addr = os.environ["AF_COPYPARTY_BIND"]
+app_port = os.environ["AF_COPYPARTY_PORT"]
+explicit_bind = os.environ.get("AF_COPYPARTY_EXPLICIT_BIND") == "1"
+explicit_port = os.environ.get("AF_COPYPARTY_EXPLICIT_PORT") == "1"
+files_dir = os.environ["AF_COPYPARTY_FILES"]
+hist_dir = os.environ["AF_COPYPARTY_HIST"]
+rotate_secret = os.environ.get("AF_COPYPARTY_ROTATE") == "1"
+
+fresh_template = (
+    "# AetherFlow managed copyparty configuration\n"
+    "# Local loopback listener behind the AetherFlow Apache2 subdomain gateway.\n"
+    "[global]\n"
+    "  name: copyparty\n"
+    f"  i: {bind_addr}\n"
+    f"  p: {app_port}\n"
+    "  http-only\n"
+    "  no-crt\n"
+    "  rproxy: -1\n"
+    f"  hist: {hist_dir}\n"
+    "  e2dsa\n"
+    "  usernames\n"
+    f"  ah-alg: {hash_alg}\n"
+    "  no-robots\n"
+    "\n"
+    "[accounts]\n"
+    f"  {admin_user}: {admin_cred}\n"
+    "\n"
+    "[/]\n"
+    f"  {files_dir}\n"
+    "  accs:\n"
+    f"    rwmda: {admin_user}\n"
+)
+
+def split_inline_comment(line):
+    eol = ""
+    body = line
+    if body.endswith("\r\n"):
+        body, eol = body[:-2], "\r\n"
+    elif body.endswith("\n"):
+        body, eol = body[:-1], "\n"
+    idx = body.find("  #")
+    if idx != -1:
+        return body[:idx], body[idx:], eol
+    return body, "", eol
+
+def parse_section_header(line):
+    code, _, _ = split_inline_comment(line)
+    stripped = code.strip()
+    if stripped.startswith("[") and stripped.endswith("]:"):
+        stripped = stripped[:-1]
+    if stripped.startswith("[") and stripped.endswith("]"):
+        return stripped[1:-1].strip().lower()
+    return None
+
+def ensure_trailing_newline(out_list):
+    if out_list and not out_list[-1].endswith("\n"):
+        out_list[-1] += "\n"
+
+def update_existing_config(existing_text):
+    lines = existing_text.splitlines(keepends=True)
+    out = []
+    section = None
+    seen_global = False
+    seen_i = False
+    seen_p = False
+    seen_accounts = False
+    seen_admin = False
+    eff_bind = bind_addr
+    eff_port = app_port
+
+    def flush_global():
+        nonlocal seen_i, seen_p
+        if not seen_i:
+            ensure_trailing_newline(out)
+            out.append(f"  i: {bind_addr}\n")
+            seen_i = True
+        if not seen_p:
+            ensure_trailing_newline(out)
+            out.append(f"  p: {app_port}\n")
+            seen_p = True
+
+    def flush_accounts():
+        nonlocal seen_admin
+        if rotate_secret and not seen_admin:
+            ensure_trailing_newline(out)
+            out.append(f"  {admin_user}: {admin_cred}\n")
+            seen_admin = True
+
+    # Matches either "  i: val" / "  --i: val" or "  e2dsa, p: 8454"
+    opt_re = re.compile(r"^(\s*(?:[^:#]+,\s*)?)-*([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+    acct_re = re.compile(r"^(\s*)([^:#\s][^:]*?)\s*:\s*(.*)$")
+
+    for line in lines:
+        hdr = parse_section_header(line)
+        if hdr is not None:
+            if section == "global":
+                flush_global()
+            elif section == "accounts":
+                flush_accounts()
+            ensure_trailing_newline(out)
+            section = hdr
+            if section == "global":
+                seen_global = True
+            elif section == "accounts":
+                seen_accounts = True
+            out.append(line)
+            continue
+
+        code, comment, eol = split_inline_comment(line)
+        stripped = code.strip()
+        if section == "global" and stripped and not stripped.startswith("#"):
+            m_opt = opt_re.match(code)
+            if m_opt:
+                prefix, key, raw_val = m_opt.group(1), m_opt.group(2).lower(), m_opt.group(3).strip()
+                if key == "i":
+                    seen_i = True
+                    if explicit_bind:
+                        eff_bind = bind_addr
+                        out.append(f"{prefix}i: {bind_addr}{comment}{eol or chr(10)}")
+                        continue
+                    if raw_val:
+                        eff_bind = raw_val
+                    out.append(line)
+                    continue
+                if key == "p":
+                    seen_p = True
+                    if explicit_port:
+                        eff_port = app_port
+                        out.append(f"{prefix}p: {app_port}{comment}{eol or chr(10)}")
+                        continue
+                    if raw_val:
+                        eff_port = raw_val
+                    out.append(line)
+                    continue
+        elif section == "accounts" and rotate_secret and stripped and not stripped.startswith("#"):
+            m_acct = acct_re.match(code)
+            if m_acct and m_acct.group(2).strip() == admin_user:
+                out.append(f"{m_acct.group(1)}{admin_user}: {admin_cred}{comment}{eol or chr(10)}")
+                seen_admin = True
+                continue
+
+        out.append(line)
+
+    if section == "global":
+        flush_global()
+    elif section == "accounts":
+        flush_accounts()
+
+    if not seen_global:
+        out = [f"[global]\n  i: {bind_addr}\n  p: {app_port}\n\n"] + out
+    if rotate_secret and not seen_accounts:
+        ensure_trailing_newline(out)
+        out.append(f"\n[accounts]\n  {admin_user}: {admin_cred}\n")
+
+    rendered = "".join(out)
+    if not rendered.endswith("\n"):
+        rendered += "\n"
+    return rendered, eff_bind, eff_port
+
+with ManagedConfig(config_path, create_parents=True) as cfg:
+    existing = cfg.read_text(max_bytes=1048576) if cfg.descriptor is not None else ""
+    if not existing.strip():
+        cfg.write_text(fresh_template, 0o600)
+        eff_bind, eff_port = bind_addr, app_port
+    else:
+        rendered, eff_bind, eff_port = update_existing_config(existing)
+        cfg.write_text(rendered, 0o600)
+
+# Extract primary probe address/port from effective config (handles comma-separated lists).
+primary_bind = eff_bind.split(",", 1)[0].strip()
+primary_port = eff_port.split(",", 1)[0].strip()
+if primary_bind.startswith("[") and primary_bind.endswith("]"):
+    primary_bind = primary_bind[1:-1]
+try:
+    primary_bind = str(ipaddress.ip_address(primary_bind))
+except ValueError:
+    primary_bind = bind_addr
+if not primary_port.isdigit() or not (1 <= int(primary_port) <= 65535):
+    primary_port = app_port
+
+print(primary_bind)
+print(primary_port)
+PYEOF
+)"
+{
+    IFS= read -r EFFECTIVE_BIND
+    IFS= read -r EFFECTIVE_PORT
+} <<< "$EFFECTIVE_LISTENER"
+unset ADMIN_PASS STORED_ADMIN_CRED
+
+if [[ -L "$CONFIG_FILE" || ! -f "$CONFIG_FILE" ]]; then
+    print_error "Refusing unsafe copyparty configuration file: ${CONFIG_FILE}"
+    exit 1
+fi
+chown -h "root:${APP_USER}" "$CONFIG_FILE"
+set_config_file_mode 0640 "$CONFIG_FILE"
+
+export AF_APP_PORT="$EFFECTIVE_PORT"
+
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=copyparty File Server (AetherFlow Managed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_USER}
+WorkingDirectory=${DATA_DIR}
+Environment=HOME=${DATA_DIR}
+Environment=XDG_CONFIG_HOME=${XDG_CONFIG_DIR}
+Environment=PYTHONUNBUFFERED=1
+ExecStart=${VENV_DIR}/bin/copyparty -c ${CONFIG_FILE}
+ExecReload=/bin/kill -s USR1 \$MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+SyslogIdentifier=${SERVICE_NAME}
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+ReadWritePaths=${DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+RUNTIME_ENABLE_ATTEMPTED=1
+af_logged systemctl enable "$SERVICE_UNIT"
+if ! af_logged systemctl restart "$SERVICE_UNIT"; then
+    print_error "Failed to start/restart ${SERVICE_UNIT}."
+    exit 1
+fi
+
+READY_HOST="$(python3 -I - "$EFFECTIVE_BIND" <<'PYEOF'
+import ipaddress, sys
+
+addr = ipaddress.ip_address(sys.argv[1].strip())
+if isinstance(addr, ipaddress.IPv6Address):
+    if addr.is_unspecified:
+        print("[::1]")
+    else:
+        print(f"[{addr}]")
+else:
+    if addr.is_unspecified:
+        print("127.0.0.1")
+    else:
+        print(str(addr))
+PYEOF
+)"
+
+report_progress 90 "Waiting for ${APP_LABEL} HTTP readiness on ${READY_HOST}:${EFFECTIVE_PORT}..."
+if ! wait_for_service_ready "$SERVICE_UNIT" "$EFFECTIVE_PORT" "http://${READY_HOST}:${EFFECTIVE_PORT}/" "${AF_READINESS_ATTEMPTS:-30}"; then
+    print_error "${APP_LABEL} failed HTTP readiness verification on http://${READY_HOST}:${EFFECTIVE_PORT}/."
+    exit 1
+fi
+
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+INSTALL_COMMITTED=1
+report_progress 100 "${APP_LABEL} ${COPYPARTY_VERSION} installed and running on ${EFFECTIVE_BIND}:${EFFECTIVE_PORT}."
+log_info "${PACKAGE_NAME} (${ACTION}) completed successfully."

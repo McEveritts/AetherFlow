@@ -1,0 +1,570 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Glance
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="glance"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="Glance"
+APP_USER="glance"
+APP_GROUP="glance"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+APP_BINARY="${APP_INSTALL_DIR}/glance"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
+
+# Never keep master credentials exported in remover child environments.
+unset MASTER_PASS MASTER_HA1 AF_CONFIG_PASS AF_PASS
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+validate_existing_glance_account() {
+    local _id_uid="" _id_rc=0 _pw_line="" _pw_rc=0 _gr_line="" _gr_rc=0 _pg_line="" _id_gids="" _id_gids_rc=0
+    _id_uid="$(id -u "$APP_USER" 2>/dev/null)" || _id_rc=$?
+    _pw_line="$(getent passwd "$APP_USER" 2>/dev/null)" || _pw_rc=$?
+    _gr_line="$(getent group "$APP_GROUP" 2>/dev/null)" || _gr_rc=$?
+
+    if (( _id_rc != 0 )) && (( _pw_rc == 2 )); then
+        if (( _gr_rc == 2 )) || [[ -z "$_gr_line" ]]; then
+            return 0
+        fi
+        local _grp_err=""
+        if ! _grp_err="$(python3 -I - "$APP_GROUP" "$_gr_line" "/etc/login.defs" 2>&1 <<'PYEOF'
+import sys
+
+app_group, gr_line, login_defs_path = sys.argv[1:4]
+sys_gid_min = None
+sys_gid_max = None
+gid_min = None
+try:
+    with open(login_defs_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                continue
+            key, val = parts[0], int(parts[1], 10)
+            if key == "SYS_GID_MIN":
+                sys_gid_min = val
+            elif key == "SYS_GID_MAX":
+                sys_gid_max = val
+            elif key == "GID_MIN":
+                gid_min = val
+except OSError:
+    pass
+
+if sys_gid_min is None:
+    sys_gid_min = 100
+if sys_gid_max is None:
+    sys_gid_max = (gid_min - 1) if (gid_min is not None and gid_min > 1) else 999
+if sys_gid_min < 1 or sys_gid_max < sys_gid_min:
+    sys_gid_min, sys_gid_max = 100, 999
+
+gr_fields = gr_line.split(":")
+if len(gr_fields) < 3 or gr_fields[0] != app_group or not gr_fields[2].isdigit():
+    sys.stderr.write(f"Malformed group entry for '{app_group}'\n")
+    raise SystemExit(1)
+gr_gid = int(gr_fields[2], 10)
+if gr_gid == 0 or not (sys_gid_min <= gr_gid <= sys_gid_max):
+    sys.stderr.write(
+        f"Existing group '{app_group}' GID {gr_gid} is outside the system GID range {sys_gid_min}..{sys_gid_max}\n"
+    )
+    raise SystemExit(1)
+PYEOF
+        )"; then
+            print_warn "Refusing to purge '${APP_GROUP}' group: ${_grp_err:-existing group '${APP_GROUP}' is not a valid system group}."
+            return 1
+        fi
+        return 0
+    fi
+    if (( _id_rc != 0 )); then
+        print_warn "Refusing to purge '${APP_USER}' account: account lookup failed inconsistently (id -u failed while getent passwd returned rc ${_pw_rc})."
+        return 1
+    fi
+    if [[ ! "$_id_uid" =~ ^[0-9]+$ ]] || (( 10#$_id_uid == 0 )); then
+        print_warn "Refusing to purge '${APP_USER}' account: existing account has invalid or root UID (${_id_uid:-empty})."
+        return 1
+    fi
+    if (( _pw_rc != 0 )) || [[ -z "$_pw_line" ]]; then
+        print_warn "Refusing to purge '${APP_USER}' account: could not inspect passwd entry for uid ${_id_uid}."
+        return 1
+    fi
+    _id_gids="$(id -G "$APP_USER" 2>/dev/null)" || _id_gids_rc=$?
+    if (( _id_gids_rc != 0 )) || [[ -z "$_id_gids" ]]; then
+        print_warn "Refusing to purge '${APP_USER}' account: could not inspect group memberships (id -G)."
+        return 1
+    fi
+
+    local _pw_gid=""
+    _pw_gid="$(printf '%s\n' "$_pw_line" | awk -F: 'NR==1 {print $4}')"
+    if [[ "$_pw_gid" =~ ^[0-9]+$ ]]; then
+        _pg_line="$(getent group "$_pw_gid" 2>/dev/null || true)"
+    fi
+
+    local _val_err=""
+    if ! _val_err="$(python3 -I - "$APP_USER" "$APP_GROUP" "$_id_uid" "$_pw_line" "$_gr_line" "$_pg_line" "$_id_gids" "/etc/login.defs" 2>&1 <<'PYEOF'
+import sys
+
+app_user, app_group, id_uid_s, pw_line, gr_line, pg_line, id_gids_s, login_defs_path = sys.argv[1:9]
+
+sys_uid_min = None
+sys_uid_max = None
+uid_min = None
+sys_gid_min = None
+sys_gid_max = None
+gid_min = None
+try:
+    with open(login_defs_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                continue
+            key, val = parts[0], int(parts[1], 10)
+            if key == "SYS_UID_MIN":
+                sys_uid_min = val
+            elif key == "SYS_UID_MAX":
+                sys_uid_max = val
+            elif key == "UID_MIN":
+                uid_min = val
+            elif key == "SYS_GID_MIN":
+                sys_gid_min = val
+            elif key == "SYS_GID_MAX":
+                sys_gid_max = val
+            elif key == "GID_MIN":
+                gid_min = val
+except OSError:
+    pass
+
+if sys_uid_min is None:
+    sys_uid_min = 100
+if sys_uid_max is None:
+    sys_uid_max = (uid_min - 1) if (uid_min is not None and uid_min > 1) else 999
+if sys_gid_min is None:
+    sys_gid_min = 100
+if sys_gid_max is None:
+    sys_gid_max = (gid_min - 1) if (gid_min is not None and gid_min > 1) else 999
+
+if sys_uid_min < 1 or sys_uid_max < sys_uid_min:
+    sys_uid_min, sys_uid_max = 100, 999
+if sys_gid_min < 1 or sys_gid_max < sys_gid_min:
+    sys_gid_min, sys_gid_max = 100, 999
+
+pw_fields = pw_line.split(":")
+if len(pw_fields) < 7:
+    sys.stderr.write(f"Malformed passwd entry for '{app_user}'\n")
+    raise SystemExit(1)
+
+pw_name, _, pw_uid_s, pw_gid_s, _, _pw_home, pw_shell = pw_fields[:7]
+if pw_name != app_user or not pw_uid_s.isdigit() or not pw_gid_s.isdigit():
+    sys.stderr.write(f"Malformed passwd identity fields for '{app_user}'\n")
+    raise SystemExit(1)
+
+id_uid = int(id_uid_s, 10)
+pw_uid = int(pw_uid_s, 10)
+pw_gid = int(pw_gid_s, 10)
+
+if id_uid == 0 or pw_uid == 0:
+    sys.stderr.write(f"Existing '{app_user}' account has root UID 0\n")
+    raise SystemExit(1)
+if id_uid != pw_uid:
+    sys.stderr.write(f"Existing '{app_user}' account UID mismatch (id={id_uid}, passwd={pw_uid})\n")
+    raise SystemExit(1)
+if not (sys_uid_min <= pw_uid <= sys_uid_max):
+    sys.stderr.write(
+        f"Existing '{app_user}' account UID {pw_uid} is outside the system UID range {sys_uid_min}..{sys_uid_max}\n"
+    )
+    raise SystemExit(1)
+
+if pw_gid == 0:
+    sys.stderr.write(f"Existing '{app_user}' account has root primary GID 0\n")
+    raise SystemExit(1)
+if not (sys_gid_min <= pw_gid <= sys_gid_max):
+    sys.stderr.write(
+        f"Existing '{app_user}' account primary GID {pw_gid} is outside the system GID range {sys_gid_min}..{sys_gid_max}\n"
+    )
+    raise SystemExit(1)
+
+gr_fields = gr_line.split(":") if gr_line else []
+if len(gr_fields) < 3 or gr_fields[0] != app_group or not gr_fields[2].isdigit():
+    sys.stderr.write(f"Existing '{app_user}' account is missing dedicated system group '{app_group}'\n")
+    raise SystemExit(1)
+app_gr_gid = int(gr_fields[2], 10)
+if pw_gid != app_gr_gid:
+    pg_name = pg_line.split(":", 1)[0] if pg_line else str(pw_gid)
+    sys.stderr.write(
+        f"Existing '{app_user}' account primary group '{pg_name}' (gid {pw_gid}) does not match system group '{app_group}' (gid {app_gr_gid})\n"
+    )
+    raise SystemExit(1)
+
+gid_tokens = id_gids_s.split()
+if not gid_tokens or any(not tok.isdigit() for tok in gid_tokens):
+    sys.stderr.write(f"Malformed group membership list (id -G) for '{app_user}': {id_gids_s!r}\n")
+    raise SystemExit(1)
+id_gids = {int(tok, 10) for tok in gid_tokens}
+if id_gids != {pw_gid}:
+    extra_gids = sorted(g for g in id_gids if g != pw_gid)
+    sys.stderr.write(
+        f"Existing '{app_user}' account has supplementary or mismatched group memberships "
+        f"(id -G: {' '.join(str(g) for g in sorted(id_gids))}; expected primary GID {pw_gid} only"
+        + (f", unexpected GIDs: {', '.join(str(g) for g in extra_gids)}" if extra_gids else "")
+        + ")\n"
+    )
+    raise SystemExit(1)
+
+allowed_shells = {
+    "/usr/sbin/nologin",
+    "/sbin/nologin",
+    "/bin/false",
+    "/usr/bin/false",
+}
+if pw_shell not in allowed_shells:
+    sys.stderr.write(
+        f"Existing '{app_user}' account has non-system or interactive login shell '{pw_shell}' (expected one of: {', '.join(sorted(allowed_shells))})\n"
+    )
+    raise SystemExit(1)
+PYEOF
+    )"; then
+        print_warn "Refusing to purge '${APP_USER}' account: ${_val_err:-existing account '${APP_USER}' is not a valid system account}."
+        return 1
+    fi
+    return 0
+}
+
+glance_user_pids_action() {
+    local _gl_uid="$1" _action="${2:-list}" _mode="proc" _candidates="" _pgrep_rc=0
+    local -a _cand_args=()
+    if command -v pgrep >/dev/null 2>&1; then
+        _candidates="$(pgrep -u "$_gl_uid" 2>/dev/null)" || _pgrep_rc=$?
+        if (( _pgrep_rc == 0 )); then
+            _mode="pgrep"
+            local _p=""
+            while IFS= read -r _p; do
+                [[ "$_p" =~ ^[0-9]+$ ]] && _cand_args+=("$_p")
+            done <<< "$_candidates"
+            if (( ${#_cand_args[@]} == 0 )); then
+                return 0
+            fi
+        elif (( _pgrep_rc == 1 )); then
+            return 0
+        else
+            # pgrep exit 2/3 (or other error): fall back to scanning /proc directly.
+            _mode="proc"
+            _cand_args=()
+        fi
+    fi
+    python3 -I - "$_gl_uid" "$APP_BINARY" "$APP_INSTALL_DIR" "$_mode" "$_action" ${_cand_args[@]+"${_cand_args[@]}"} <<'PYEOF'
+import errno, os, posixpath, re, signal, sys
+
+target_uid = int(sys.argv[1], 10)
+if target_uid <= 0:
+    raise SystemExit(1)
+
+app_binary = posixpath.normpath(sys.argv[2])
+app_install_dir = posixpath.normpath(sys.argv[3])
+mode = sys.argv[4]
+action = sys.argv[5]
+candidate_strs = sys.argv[6:]
+
+sig_map = {
+    "list": None,
+    "TERM": signal.SIGTERM,
+    "KILL": signal.SIGKILL,
+}
+if action not in sig_map:
+    raise SystemExit(1)
+sig_num = sig_map[action]
+
+proc_root = os.environ.get("AF_PROC_ROOT") or "/proc"
+self_pid = os.getpid()
+has_pidfd = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+
+# Only match processes in the host PID namespace; fail closed on read error.
+try:
+    host_pid_ns = os.readlink(os.path.join(proc_root, "self", "ns", "pid"))
+except OSError:
+    raise SystemExit(0)
+
+backup_exe_re = re.compile(
+    r"^" + re.escape(app_install_dir) + r"\.af-backup\.[^/]+(?:/(?:app|release))?/glance$"
+)
+
+def is_glance_exe(exe_target: str) -> bool:
+    cleaned = exe_target
+    if cleaned.endswith(" (deleted)"):
+        cleaned = cleaned[: -len(" (deleted)")]
+    if cleaned == app_binary:
+        return True
+    return bool(backup_exe_re.match(cleaned))
+
+def pid_matches_uid(proc_dir: str) -> bool:
+    status_path = os.path.join(proc_dir, "status")
+    try:
+        with open(status_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Uid:"):
+                    parts = line.split()[1:]
+                    uids = {int(x, 10) for x in parts if x.isdigit()}
+                    return target_uid in uids
+    except OSError:
+        pass
+    try:
+        st = os.stat(proc_dir)
+    except OSError:
+        return False
+    return st.st_uid == target_uid
+
+def is_live_non_zombie(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        with open(os.path.join(proc_root, str(pid), "stat"), "r", encoding="utf-8", errors="ignore") as fh:
+            st_text = fh.read()
+        rparen = st_text.rfind(")")
+        if rparen != -1:
+            fields = st_text[rparen + 2:].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except OSError:
+        return False
+    return True
+
+def is_matching_glance_pid(pid: int) -> bool:
+    if pid <= 1 or pid == self_pid:
+        return False
+    proc_dir = os.path.join(proc_root, str(pid))
+    try:
+        pid_ns = os.readlink(os.path.join(proc_dir, "ns", "pid"))
+    except OSError:
+        return False
+    if pid_ns != host_pid_ns:
+        return False
+    try:
+        exe_target = os.readlink(os.path.join(proc_dir, "exe"))
+    except OSError:
+        return False
+    if not is_glance_exe(exe_target):
+        return False
+    if not pid_matches_uid(proc_dir):
+        return False
+    return is_live_non_zombie(pid)
+
+def check_and_maybe_signal(pid: int) -> bool:
+    if pid <= 1 or pid == self_pid:
+        return False
+    if sig_num is None:
+        return is_matching_glance_pid(pid)
+    pidfd = None
+    if has_pidfd:
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES, errno.EINVAL, errno.ENOTSUP):
+                pidfd = None
+            else:
+                return False
+    try:
+        if not is_matching_glance_pid(pid):
+            return False
+        try:
+            if pidfd is not None:
+                signal.pidfd_send_signal(pidfd, sig_num)
+            else:
+                if not is_matching_glance_pid(pid):
+                    return False
+                os.kill(pid, sig_num)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+matched = []
+if mode == "pgrep":
+    seen = set()
+    for raw in candidate_strs:
+        if not raw.isdigit():
+            continue
+        pid = int(raw, 10)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if check_and_maybe_signal(pid):
+            matched.append(pid)
+else:
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        entries = []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name, 10)
+        if check_and_maybe_signal(pid):
+            matched.append(pid)
+
+for pid in sorted(matched):
+    print(pid)
+PYEOF
+}
+
+find_glance_user_pids() {
+    glance_user_pids_action "$1" list
+}
+
+stop_glance_user_processes() {
+    local _gl_uid=""
+    if ! _gl_uid="$(id -u "$APP_USER" 2>/dev/null)"; then
+        return 0
+    fi
+    if [[ ! "$_gl_uid" =~ ^[0-9]+$ ]] || (( 10#$_gl_uid == 0 )); then
+        print_warn "Refusing to signal processes for invalid or root UID (${_gl_uid:-empty}) for '${APP_USER}'."
+        return 1
+    fi
+    local _pids="" _w=0
+    _pids="$(glance_user_pids_action "$_gl_uid" TERM)"
+    if [[ -z "$_pids" ]]; then
+        return 0
+    fi
+    for (( _w = 0; _w < 50; _w++ )); do
+        _pids="$(find_glance_user_pids "$_gl_uid")"
+        [[ -n "$_pids" ]] || return 0
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    # Re-discover and atomically verify (pidfd_open -> /proc check -> pidfd_send_signal) immediately before SIGKILL.
+    _pids="$(glance_user_pids_action "$_gl_uid" KILL)"
+    if [[ -z "$_pids" ]]; then
+        return 0
+    fi
+    for (( _w = 0; _w < 25; _w++ )); do
+        _pids="$(find_glance_user_pids "$_gl_uid")"
+        [[ -n "$_pids" ]] || return 0
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    _pids="$(find_glance_user_pids "$_gl_uid")"
+    if [[ -n "$_pids" ]]; then
+        print_warn "${APP_LABEL} processes owned by '${APP_USER}' (uid ${_gl_uid}) remained running after SIGKILL."
+        return 1
+    fi
+    return 0
+}
+
+DELETE_DATA_RAW="${DELETE_DATA:-false}"
+case "${DELETE_DATA_RAW,,}" in
+    1|true|yes|on) DELETE_DATA="true" ;;
+    *)             DELETE_DATA="false" ;;
+esac
+export DELETE_DATA
+
+log_info "Starting removal for ${PACKAGE_NAME} (DELETE_DATA=${DELETE_DATA})..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+if ! purge_systemd_unit "$SERVICE_NAME"; then
+    if systemd_unit_inactive "${SERVICE_NAME}.service" && [[ ! -e "/etc/systemd/system/${SERVICE_NAME}.service" ]]; then
+        print_warn "purge_systemd_unit returned non-zero (e.g. systemctl daemon-reload failed) after ${SERVICE_NAME}.service was stopped and removed; continuing so package lock is cleared."
+    else
+        print_error "Failed to stop or purge ${SERVICE_NAME}.service; refusing teardown and data deletion."
+        exit 1
+    fi
+fi
+
+# Stop any remaining stray Glance processes owned by the dedicated glance user.
+if ! stop_glance_user_processes; then
+    print_warn "Some processes owned by '${APP_USER}' remained running after ${SERVICE_NAME}.service stopped; continuing removal."
+fi
+
+if ! af_firewall_close_package "$PACKAGE_NAME"; then
+    print_warn "Failed to close firewall rules for ${PACKAGE_NAME}; continuing removal so package lock is cleared."
+fi
+
+report_progress 55 "Removing ${APP_LABEL} application binaries..."
+if [[ -e "$APP_INSTALL_DIR" || -L "$APP_INSTALL_DIR" ]]; then
+    if ! safe_rm_rf "$APP_INSTALL_DIR"; then
+        print_warn "Skipping ${APP_LABEL} install directory refused or failed by safe_rm_rf: ${APP_INSTALL_DIR}; continuing removal so package lock is cleared."
+    fi
+fi
+
+if [[ "$DELETE_DATA" == "true" ]]; then
+    report_progress 75 "Purging ${APP_LABEL} data, configuration, backups, and user account..."
+    if ! purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"; then
+        print_warn "Failed to purge some ${SERVICE_NAME} archive backups under ${APP_INSTALL_DIR}.af-backup.*; continuing removal."
+    fi
+    if ! purge_app_archive_backups "$PACKAGE_NAME" "$APP_INSTALL_DIR"; then
+        print_warn "Failed to purge some ${PACKAGE_NAME} archive backups under ${APP_INSTALL_DIR}.af-backup.*; continuing removal."
+    fi
+    if ! purge_app_backups "$PACKAGE_NAME"; then
+        print_warn "Failed to purge some ${PACKAGE_NAME} legacy backups; continuing removal."
+    fi
+    for _purge_dir in "$APP_DATA_DIR" "$APP_CONFIG_DIR"; do
+        [[ -e "$_purge_dir" || -L "$_purge_dir" ]] || continue
+        if ! safe_rm_rf "$_purge_dir"; then
+            print_warn "Skipping ${APP_LABEL} directory refused by safe_rm_rf: ${_purge_dir}"
+        fi
+    done
+    unset _purge_dir
+
+    if validate_existing_glance_account; then
+        if ! stop_glance_user_processes; then
+            print_warn "Processes owned by '${APP_USER}' remained running before account removal; attempting purge_system_user anyway."
+        fi
+        # Pass --keep-home so /home/glance is never touched (APP_DATA_DIR=/var/lib/glance is purged above).
+        if ! purge_system_user "$APP_USER" --keep-home; then
+            print_warn "Failed to purge system account '${APP_USER}' (account may still be busy); continuing removal so package lock is cleared."
+        fi
+    else
+        print_warn "Skipping account purge for '${APP_USER}' because it is not a validated ${APP_LABEL} system account; continuing removal so package lock is cleared."
+    fi
+fi
+
+if ! af_logged systemctl daemon-reload; then
+    print_warn "systemctl daemon-reload returned non-zero during ${APP_LABEL} removal; continuing so package lock is cleared."
+fi
+
+remove_lock "$PACKAGE_NAME"
+if [[ "$DELETE_DATA" == "true" ]]; then
+    report_progress 100 "${APP_LABEL} removed and application data, configuration, backups, and user purged."
+else
+    report_progress 100 "${APP_LABEL} removed; application data and configuration retained."
+fi
+log_info "${PACKAGE_NAME} removed successfully."

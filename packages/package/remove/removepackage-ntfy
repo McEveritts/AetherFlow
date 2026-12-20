@@ -1,0 +1,714 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: ntfy
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="ntfy"
+SERVICE_NAME="af-ntfy"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "${SERVICE_NAME}"
+
+report_progress 55 "Removing ntfy runtime binaries..."
+if [[ -L /usr/local/bin/ntfy && "$(readlink /usr/local/bin/ntfy 2>/dev/null || true)" == "/opt/ntfy/ntfy" ]]; then
+    rm -f -- /usr/local/bin/ntfy
+fi
+safe_rm_rf /opt/ntfy
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging ntfy data, configuration, backups, and system user..."
+    if [[ -d /etc/ntfy && ! -L /etc/ntfy && -s /etc/ntfy/server.yml && -f /etc/ntfy/server.yml && ! -L /etc/ntfy/server.yml ]]; then
+        _ntfy_uid="$(id -u ntfy 2>/dev/null || true)"
+        _purge_plan=""
+        if _purge_plan="$(safe_config_python /etc/ntfy/server.yml "$_ntfy_uid" <<'PYEOF'
+import os, posixpath, re, stat, sys
+
+_DEFAULT_STATE_DIR = "/var/lib/ntfy"
+_ETC_DIR = "/etc/ntfy"
+_LOGICAL_STATE_SUFFIX = "/" + "var/lib/ntfy"
+_ROOT_PREFIX = (
+    _DEFAULT_STATE_DIR[:-len(_LOGICAL_STATE_SUFFIX)]
+    if _DEFAULT_STATE_DIR.endswith(_LOGICAL_STATE_SUFFIX)
+    else ""
+)
+
+FORBIDDEN_PREFIXES = tuple(
+    "/" + rel
+    for rel in (
+        "opt/ntfy",
+        "etc/ntfy",
+        "etc",
+        "opt",
+        "usr",
+        "root",
+        "bin",
+        "sbin",
+        "lib",
+        "lib64",
+        "boot",
+        "proc",
+        "sys",
+        "dev",
+        "tmp",
+        "var/tmp",
+        "home",
+    )
+)
+FORBIDDEN_EXACT_DIRS = {"/"} | {
+    "/" + rel
+    for rel in ("var", "var/lib", "var/log", "var/cache", "var/www", "srv", "mnt", "data")
+}
+FORBIDDEN_PATH_CHARS = set('%"\'\\#')
+SINGLE_LETTER_ALIASES = {"l", "L", "U", "H", "C", "B", "p"}
+PATH_KEYS = {"cache-file", "auth-file", "attachment-cache-dir", "web-push-file", "ban-file", "log-file"}
+EXTRA_LISTENER_KEYS = (
+    "listen-https",
+    "listen-unix",
+    "smtp-server-listen",
+    "metrics-listen-http",
+    "profile-listen-http",
+    "experimental-listen-admin-unix",
+    "experimental-cluster-listen",
+)
+MULTILINE_FORBIDDEN_KEYS = (
+    PATH_KEYS
+    | {"database-url", "enable-signup", "auth-default-access", "listen-http", "base-url"}
+    | set(EXTRA_LISTENER_KEYS)
+)
+AUTH_LIST_KEYS = {"auth-users", "auth-tokens", "auth-access"}
+ALL_LIST_KEYS = AUTH_LIST_KEYS | {
+    "disallowed-topics",
+    "ban-weights",
+    "log-level-overrides",
+    "database-replica-urls",
+}
+INSPECTED_KEYS = MULTILINE_FORBIDDEN_KEYS | AUTH_LIST_KEYS
+FORBIDDEN_VAL_PREFIXES = ("!", "&", "*", "|", ">", "?", "%", "{")
+PLAIN_KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:[ \t]+(.*)|[ \t]*)$")
+TRAILING_COMMENT_RE = re.compile(r"^[ \t]*(?:[ \t]+#.*)?$")
+
+cfg_path = sys.argv[1]
+uid_raw = sys.argv[2] if len(sys.argv) > 2 else ""
+expected_uid = int(uid_raw) if uid_raw.isdigit() else None
+
+
+def to_logical_path(norm):
+    if _ROOT_PREFIX and (norm == _ROOT_PREFIX or norm.startswith(_ROOT_PREFIX + "/")):
+        logical = norm[len(_ROOT_PREFIX):]
+        return logical or "/"
+    return norm
+
+
+def is_under_forbidden_prefix(logical):
+    return any(logical == p or logical.startswith(p + "/") for p in FORBIDDEN_PREFIXES)
+
+
+def is_inside_default_state(norm):
+    return norm == _DEFAULT_STATE_DIR or norm.startswith(_DEFAULT_STATE_DIR + "/")
+
+
+def strip_unquoted_comment(text):
+    in_q = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_q == '"':
+            if ch == '"':
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_q = None
+        else:
+            if ch in ('"', "'"):
+                in_q = ch
+            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+                return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
+def next_significant_line_is_indented_or_seq(lines_list, start_idx):
+    for j in range(start_idx + 1, len(lines_list)):
+        nxt = lines_list[j]
+        s = nxt.strip()
+        if not s or s.startswith("#"):
+            continue
+        if nxt.startswith((" ", "\t")):
+            return True
+        if re.match(r"^-(?:[ \t]|$)", nxt):
+            return True
+        return False
+    return False
+
+
+def parse_scalar_value(raw_val, *, key=""):
+    v = raw_val.strip()
+    if not v or v.startswith("#"):
+        return ""
+    if v[0] in FORBIDDEN_VAL_PREFIXES or v[0] in ("[", "]", "}"):
+        raise ValueError(f"Unsupported YAML value syntax for '{key}' in /etc/ntfy/server.yml")
+    if v[0] == '"':
+        end = -1
+        for idx_c in range(1, len(v)):
+            ch = v[idx_c]
+            if ch == "\\":
+                raise ValueError(f"Unsupported backslash escape in double-quoted value for '{key}' in /etc/ntfy/server.yml")
+            if ch == '"':
+                end = idx_c
+                break
+        if end == -1:
+            raise ValueError(f"Unterminated double-quoted value for '{key}' in /etc/ntfy/server.yml")
+        trailing = v[end + 1:]
+        if trailing and not TRAILING_COMMENT_RE.fullmatch(trailing):
+            raise ValueError(f"Malformed trailing content after double-quoted value for '{key}' in /etc/ntfy/server.yml")
+        return v[1:end]
+    if v[0] == "'":
+        out = []
+        i = 1
+        n = len(v)
+        closed = False
+        while i < n:
+            if v[i] == "'":
+                if i + 1 < n and v[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                closed = True
+                i += 1
+                break
+            out.append(v[i])
+            i += 1
+        if not closed:
+            raise ValueError(f"Unterminated single-quoted value for '{key}' in /etc/ntfy/server.yml")
+        trailing = v[i:]
+        if trailing and not TRAILING_COMMENT_RE.fullmatch(trailing):
+            raise ValueError(f"Malformed trailing content after single-quoted value for '{key}' in /etc/ntfy/server.yml")
+        return "".join(out)
+    val = strip_unquoted_comment(v).strip()
+    if re.match(r"^-[ \t]", val):
+        raise ValueError(f"Unsupported YAML sequence indicator in scalar value for '{key}' in /etc/ntfy/server.yml")
+    if re.search(r":(?:[ \t]|$)", val):
+        raise ValueError(f"Unsupported mapping indicator in plain value for '{key}' in /etc/ntfy/server.yml")
+    return val
+
+
+def parse_strict_flow_sequence(lines_list, start_idx, first_text, key):
+    items = []
+    need_comma_or_close = False
+    closed = False
+    last_idx = start_idx
+
+    for j in range(start_idx, len(lines_list)):
+        seg = first_text if j == start_idx else lines_list[j]
+        if j > start_idx:
+            s = seg.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("%"):
+                raise ValueError("Unsupported YAML directive in /etc/ntfy/server.yml")
+            if not seg.startswith((" ", "\t")) and (
+                re.match(r"^(?:---|\.\.\.)(?:[ \t]|$)", seg)
+                or PLAIN_KEY_RE.match(seg)
+            ):
+                raise ValueError(f"Unclosed flow sequence for '{key}' in /etc/ntfy/server.yml")
+        i = 1 if j == start_idx else 0
+        n = len(seg)
+        while i < n:
+            while i < n and seg[i] in (" ", "\t"):
+                i += 1
+            if i >= n:
+                break
+            if seg[i] == "#" and (i == 0 or seg[i - 1] in (" ", "\t")):
+                break
+            if seg[i] == "]":
+                trailing = seg[i + 1:]
+                if trailing and not TRAILING_COMMENT_RE.fullmatch(trailing):
+                    raise ValueError(f"Malformed trailing content after flow sequence for '{key}' in /etc/ntfy/server.yml")
+                closed = True
+                last_idx = j
+                break
+            if need_comma_or_close:
+                if seg[i] != ",":
+                    raise ValueError(f"Malformed flow sequence for '{key}' in /etc/ntfy/server.yml")
+                i += 1
+                need_comma_or_close = False
+                continue
+            if seg[i] == ",":
+                raise ValueError(f"Empty item in flow sequence for '{key}' in /etc/ntfy/server.yml")
+            if seg[i] in FORBIDDEN_VAL_PREFIXES or seg[i] in ("[", "}"):
+                raise ValueError(f"Unsupported YAML syntax in flow sequence for '{key}' in /etc/ntfy/server.yml")
+            if seg[i] == '"':
+                start_q = i + 1
+                end_q = -1
+                for k in range(start_q, n):
+                    if seg[k] == "\\":
+                        raise ValueError(
+                            f"Unsupported backslash escape in double-quoted flow item for '{key}' in /etc/ntfy/server.yml"
+                        )
+                    if seg[k] == '"':
+                        end_q = k
+                        break
+                if end_q == -1:
+                    raise ValueError(f"Unterminated double-quoted item in flow sequence for '{key}' in /etc/ntfy/server.yml")
+                items.append(seg[start_q:end_q])
+                i = end_q + 1
+                need_comma_or_close = True
+            elif seg[i] == "'":
+                buf = []
+                i += 1
+                q_closed = False
+                while i < n:
+                    if seg[i] == "'":
+                        if i + 1 < n and seg[i + 1] == "'":
+                            buf.append("'")
+                            i += 2
+                            continue
+                        q_closed = True
+                        i += 1
+                        break
+                    buf.append(seg[i])
+                    i += 1
+                if not q_closed:
+                    raise ValueError(f"Unterminated single-quoted item in flow sequence for '{key}' in /etc/ntfy/server.yml")
+                items.append("".join(buf))
+                need_comma_or_close = True
+            else:
+                start_p = i
+                while i < n:
+                    ch = seg[i]
+                    if ch in (",", "]"):
+                        break
+                    if ch == "#" and i > 0 and seg[i - 1] in (" ", "\t"):
+                        break
+                    if ch in ("[", "{", "}", '"', "'"):
+                        raise ValueError(f"Unsupported character in plain flow item for '{key}' in /etc/ntfy/server.yml")
+                    i += 1
+                tok = seg[start_p:i].strip()
+                if not tok or tok[0] in FORBIDDEN_VAL_PREFIXES or re.match(r"^-[ \t]", tok) or re.search(r":(?:[ \t]|$)", tok):
+                    raise ValueError(f"Unsupported plain item in flow sequence for '{key}' in /etc/ntfy/server.yml")
+                items.append(tok)
+                need_comma_or_close = True
+        if closed:
+            break
+    if not closed:
+        raise ValueError(f"Unclosed flow sequence for '{key}' in /etc/ntfy/server.yml")
+    return items, last_idx
+
+
+def collect_strict_yaml_list(lines_list, idx, raw_val, key):
+    v = raw_val.strip()
+    if v and not v.startswith("#"):
+        if v[0] in FORBIDDEN_VAL_PREFIXES or v[0] in ("]", "}"):
+            raise ValueError(f"Unsupported YAML value syntax for '{key}' in /etc/ntfy/server.yml")
+        if v.startswith("["):
+            return parse_strict_flow_sequence(lines_list, idx, v, key)
+        if next_significant_line_is_indented_or_seq(lines_list, idx):
+            raise ValueError(f"Unsupported multiline YAML value for {key} in /etc/ntfy/server.yml")
+        scalar = parse_scalar_value(v, key=key)
+        if not scalar or scalar.lower() in ("null", "~"):
+            return [], idx
+        raise ValueError(f"Unsupported non-sequence YAML value for list key '{key}' in /etc/ntfy/server.yml")
+
+    items = []
+    last_idx = idx
+    j = idx + 1
+    while j < len(lines_list):
+        nxt = lines_list[j]
+        s = nxt.strip()
+        if not s or s.startswith("#"):
+            j += 1
+            continue
+        if s.startswith("%"):
+            raise ValueError("Unsupported YAML directive in /etc/ntfy/server.yml")
+        is_indented = nxt.startswith((" ", "\t"))
+        if not is_indented and re.match(r"^(?:---|\.\.\.)(?:[ \t]|$)", nxt):
+            raise ValueError("Unsupported YAML document marker in /etc/ntfy/server.yml")
+        if is_indented:
+            if not items and s.startswith("["):
+                return parse_strict_flow_sequence(lines_list, j, s, key)
+            m_ind = re.match(r"^[ \t]+-(?:[ \t]+(.*)|[ \t]*)$", nxt)
+            if not m_ind:
+                raise ValueError(f"Unsupported indented YAML line under '{key}' in /etc/ntfy/server.yml")
+            item_raw = (m_ind.group(1) or "").strip()
+            if not item_raw or item_raw.startswith("#"):
+                raise ValueError(f"Unsupported empty sequence item for '{key}' in /etc/ntfy/server.yml")
+            items.append(parse_scalar_value(item_raw, key=key))
+            last_idx = j
+            j += 1
+            continue
+        m_zero = re.match(r"^-(?:[ \t]+(.*)|[ \t]*)$", nxt)
+        if m_zero:
+            item_raw = (m_zero.group(1) or "").strip()
+            if not item_raw or item_raw.startswith("#"):
+                raise ValueError(f"Unsupported empty sequence item for '{key}' in /etc/ntfy/server.yml")
+            items.append(parse_scalar_value(item_raw, key=key))
+            last_idx = j
+            j += 1
+            continue
+        break
+    return items, last_idx
+
+
+def validate_raw_path(key, val, *, allow_trailing_slash=False):
+    if not val:
+        raise ValueError(f"Empty {key} path")
+    if any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159 or c in FORBIDDEN_PATH_CHARS for c in val):
+        raise ValueError(f"Unsafe character in {key} path")
+    if not posixpath.isabs(val):
+        raise ValueError(f"Non-absolute {key} path")
+    check_val = val.rstrip("/") if allow_trailing_slash else val
+    if not check_val:
+        raise ValueError(f"Unsafe root {key} path")
+    if not allow_trailing_slash and val.endswith("/"):
+        raise ValueError(f"Unsafe trailing slash in {key} path")
+    if "//" in val:
+        raise ValueError(f"Unsafe repeated slash in {key} path")
+    raw_segments = check_val.split("/")
+    if ".." in raw_segments or "." in raw_segments:
+        raise ValueError(f"Unsafe dot segment in {key} path")
+    return posixpath.normpath(check_val)
+
+
+actions = []
+seen_purge = set()
+
+try:
+    raw = safe_read_text(cfg_path, max_bytes=512 * 1024)
+except Exception as exc:
+    actions.append(f"WARN:Could not read /etc/ntfy/server.yml for external path cleanup ({exc}); retaining any external paths.")
+    for line in actions:
+        print(line)
+    sys.exit(0)
+
+values = {}
+parse_errors = {}
+seen_keys = set()
+global_yaml_abort = None
+
+try:
+    if raw.startswith("\ufeff"):
+        raise ValueError("Unsupported UTF-8 BOM in /etc/ntfy/server.yml")
+    if any(ch in raw for ch in ("\x00", "\x85", "\u2028", "\u2029")):
+        raise ValueError("Unsupported control or Unicode line-break character in /etc/ntfy/server.yml")
+    raw_lines = re.split(r"\r\n|\n|\r", raw)
+    consumed_until = -1
+    seen_significant = False
+    for idx, line in enumerate(raw_lines):
+        if idx <= consumed_until:
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("%"):
+            raise ValueError("Unsupported YAML directive in /etc/ntfy/server.yml")
+        if not line.startswith((" ", "\t")) and re.match(r"^\.\.\.(?:[ \t]|$)", line):
+            raise ValueError("Unsupported YAML document end marker '...' in /etc/ntfy/server.yml")
+        if not line.startswith((" ", "\t")) and re.match(r"^---(?:[ \t]|$)", line):
+            if seen_significant:
+                raise ValueError("Unsupported YAML multi-document marker '---' in /etc/ntfy/server.yml")
+            after_doc = strip_unquoted_comment(line[3:]).strip()
+            if after_doc:
+                raise ValueError("Unsupported trailing content on YAML '---' line in /etc/ntfy/server.yml")
+            seen_significant = True
+            continue
+        if not seen_significant and line.startswith((" ", "\t")):
+            raise ValueError("Unsupported indented root mapping in /etc/ntfy/server.yml")
+        seen_significant = True
+        if line.startswith((" ", "\t")):
+            raise ValueError(f"Unsupported indented YAML line at line {idx + 1} in /etc/ntfy/server.yml")
+        if re.match(r"^-(?:[ \t]|$)", line):
+            raise ValueError(f"Unsupported top-level YAML sequence item at line {idx + 1} in /etc/ntfy/server.yml")
+        if re.match(r"^<<\s*:", line):
+            raise ValueError("Unsupported YAML merge key '<<' in /etc/ntfy/server.yml")
+        if line.startswith(('"', "'")):
+            raise ValueError("Unsupported quoted top-level YAML key in /etc/ntfy/server.yml")
+        if re.match(r"^\?(?:[ \t]|$)", line):
+            raise ValueError("Unsupported explicit YAML key '?' in /etc/ntfy/server.yml")
+        match = PLAIN_KEY_RE.match(line)
+        if not match:
+            raise ValueError(f"Unsupported YAML syntax at line {idx + 1} in /etc/ntfy/server.yml")
+        raw_key = match.group(1)
+        if raw_key in SINGLE_LETTER_ALIASES:
+            raise ValueError(f"Unsupported ntfy short alias key '{raw_key}' in /etc/ntfy/server.yml")
+        key = raw_key.lower().replace("_", "-")
+        if key in INSPECTED_KEYS:
+            if "_" in raw_key:
+                raise ValueError(f"Unsupported underscore key spelling '{raw_key}' in /etc/ntfy/server.yml")
+            if raw_key != key:
+                raise ValueError(f"Unsupported non-canonical key spelling '{raw_key}' in /etc/ntfy/server.yml")
+        if key in seen_keys:
+            raise ValueError(f"Duplicate key '{key}' in /etc/ntfy/server.yml")
+        seen_keys.add(key)
+        raw_val = (match.group(2) or "").strip()
+        if key in ALL_LIST_KEYS:
+            _, consumed_until = collect_strict_yaml_list(raw_lines, idx, raw_val, key)
+            continue
+        if next_significant_line_is_indented_or_seq(raw_lines, idx):
+            raise ValueError(f"Unsupported multiline YAML value for {key} in /etc/ntfy/server.yml")
+        val = parse_scalar_value(raw_val, key=key)
+        values[key] = val
+except ValueError as exc:
+    global_yaml_abort = str(exc)
+
+if global_yaml_abort:
+    actions.append(f"WARN:{global_yaml_abort}; aborting external purge plan and retaining any external paths outside /var/lib/ntfy.")
+    for line in actions:
+        print(line)
+    sys.exit(0)
+
+
+purged_dirs = []
+
+
+def emit_purge(path, *, is_dir=False):
+    if path not in seen_purge:
+        seen_purge.add(path)
+        if is_dir:
+            purged_dirs.append(path)
+        actions.append(f"PURGE:{path}")
+
+
+def is_inside_purged_dir(norm):
+    if is_inside_default_state(norm):
+        return True
+    if norm == _ETC_DIR or norm.startswith(_ETC_DIR + "/"):
+        return True
+    return any(norm == d or norm.startswith(d + "/") for d in purged_dirs)
+
+
+def check_external_db_file(key):
+    if key in parse_errors:
+        actions.append(f"WARN:Retaining external {key}: {parse_errors[key]}.")
+        return
+    val = values.get(key, "").strip()
+    if not val:
+        return
+    try:
+        norm = validate_raw_path(key, val, allow_trailing_slash=False)
+    except ValueError as exc:
+        actions.append(f"WARN:Retaining external {key} ({val}): {exc}.")
+        return
+    if is_inside_default_state(norm):
+        return
+    logical = to_logical_path(norm)
+    logical_parent = posixpath.dirname(logical)
+    if (
+        is_under_forbidden_prefix(logical)
+        or is_under_forbidden_prefix(logical_parent)
+        or logical in FORBIDDEN_EXACT_DIRS
+        or logical_parent in FORBIDDEN_EXACT_DIRS
+    ):
+        actions.append(f"WARN:Retaining external {key} ({norm}) because it is under a refused path prefix.")
+        return
+
+    for candidate in (norm, norm + "-wal", norm + "-shm", norm + "-journal"):
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            actions.append(f"WARN:Retaining external {key} file {candidate}: {exc}.")
+            continue
+        if expected_uid is None:
+            actions.append(f"WARN:Retaining external {key} file {candidate}: ntfy system user does not exist to verify ownership.")
+            continue
+        try:
+            dir_fd, name = config_directory(candidate, create=False)
+        except Exception as exc:
+            actions.append(f"WARN:Retaining external {key} file {candidate}: unsafe ancestor path ({exc}).")
+            continue
+        try:
+            parent_dev = os.fstat(dir_fd).st_dev
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError as exc:
+                actions.append(f"WARN:Retaining external {key} file {candidate}: refused non-regular or symlink file ({exc}).")
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    actions.append(f"WARN:Retaining external {key} file {candidate}: not a single-link regular file.")
+                    continue
+                if os.path.ismount(candidate) or st.st_dev != parent_dev:
+                    actions.append(f"WARN:Retaining external {key} file {candidate}: path is a mountpoint or crosses filesystem boundary.")
+                    continue
+                if st.st_uid != expected_uid:
+                    actions.append(f"WARN:Retaining external {key} file {candidate}: not owned by ntfy (uid {expected_uid}).")
+                    continue
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dir_fd)
+        emit_purge(candidate)
+
+
+def check_external_attach_dir():
+    key = "attachment-cache-dir"
+    if key in parse_errors:
+        actions.append(f"WARN:Retaining external {key}: {parse_errors[key]}.")
+        return
+    val = values.get(key, "").strip()
+    if not val or val.lower().startswith("s3://"):
+        return
+    try:
+        norm = validate_raw_path(key, val, allow_trailing_slash=True)
+    except ValueError as exc:
+        actions.append(f"WARN:Retaining external {key} ({val}): {exc}.")
+        return
+    if is_inside_default_state(norm):
+        return
+    logical = to_logical_path(norm)
+    if is_under_forbidden_prefix(logical) or logical in FORBIDDEN_EXACT_DIRS:
+        actions.append(f"WARN:Retaining external {key} ({norm}) because it is under a refused path prefix.")
+        return
+    try:
+        os.lstat(norm)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        actions.append(f"WARN:Retaining external {key} ({norm}): {exc}.")
+        return
+    if expected_uid is None:
+        actions.append(f"WARN:Retaining external {key} ({norm}): ntfy system user does not exist to verify ownership.")
+        return
+    if os.path.ismount(norm):
+        actions.append(f"WARN:Retaining external {key} ({norm}): path is a mountpoint.")
+        return
+    try:
+        dir_fd, _ = config_directory(norm + "/.af-purge-dir", create=False)
+    except Exception as exc:
+        actions.append(f"WARN:Retaining external {key} ({norm}): unsafe directory or symlink ancestor ({exc}).")
+        return
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            actions.append(f"WARN:Retaining external {key} ({norm}): not a real directory.")
+            return
+        if st.st_uid != expected_uid:
+            actions.append(f"WARN:Retaining external {key} ({norm}): not owned by ntfy (uid {expected_uid}).")
+            return
+        root_dev = st.st_dev
+    finally:
+        os.close(dir_fd)
+
+    # Refuse recursive purge if traversal errors occur, any entry crosses a mount/filesystem
+    # boundary (different st_dev / os.path.ismount), or any entry is not owned by ntfy.
+    walk_error = None
+
+    def _on_walk_error(exc):
+        nonlocal walk_error
+        if walk_error is None:
+            walk_error = f"{getattr(exc, 'filename', norm)} ({exc})"
+
+    foreign_entry = None
+    for walk_root, dirnames, filenames in os.walk(norm, followlinks=False, onerror=_on_walk_error):
+        if walk_error:
+            break
+        for entry_name in list(dirnames) + list(filenames):
+            full = os.path.join(walk_root, entry_name)
+            try:
+                est = os.lstat(full)
+            except OSError as exc:
+                foreign_entry = f"{full} ({exc})"
+                break
+            if est.st_dev != root_dev or os.path.ismount(full):
+                foreign_entry = f"{full} (crosses mountpoint/filesystem boundary)"
+                break
+            if est.st_uid != expected_uid:
+                foreign_entry = f"{full} (uid {est.st_uid})"
+                break
+        if foreign_entry:
+            break
+    if walk_error:
+        actions.append(f"WARN:Retaining external {key} ({norm}): could not traverse directory ({walk_error}).")
+        return
+    if foreign_entry:
+        actions.append(f"WARN:Retaining external {key} ({norm}): contains unsafe or foreign entry ({foreign_entry}).")
+        return
+    emit_purge(norm, is_dir=True)
+
+
+for db_key in ("auth-file", "web-push-file", "cache-file"):
+    check_external_db_file(db_key)
+check_external_attach_dir()
+
+for aux_key in ("ban-file", "log-file"):
+    if aux_key in parse_errors:
+        actions.append(f"WARN:Retaining external {aux_key}: {parse_errors[aux_key]}.")
+        continue
+    val = values.get(aux_key, "").strip()
+    if not val:
+        continue
+    try:
+        norm = validate_raw_path(aux_key, val, allow_trailing_slash=False)
+    except ValueError:
+        actions.append(f"WARN:Retaining external {aux_key} ({val}): invalid path.")
+        continue
+    if not is_inside_purged_dir(norm) and os.path.lexists(norm):
+        actions.append(f"WARN:Retaining external {aux_key} ({norm}); remove manually if no longer needed.")
+
+for line in actions:
+    print(line)
+PYEOF
+        )"; then
+            while IFS= read -r _plan_line; do
+                case "$_plan_line" in
+                    PURGE:*)
+                        _purge_target="${_plan_line#PURGE:}"
+                        safe_rm_rf "$_purge_target" || log_warn "Could not purge external ntfy path ${_purge_target}; continuing uninstall."
+                        ;;
+                    WARN:*)
+                        log_warn "${_plan_line#WARN:}"
+                        ;;
+                esac
+            done <<< "$_purge_plan"
+        else
+            log_warn "Failed to inspect /etc/ntfy/server.yml for external paths; retaining any external data outside /var/lib/ntfy."
+        fi
+    fi
+    purge_app_archive_backups "${SERVICE_NAME}" "/opt/ntfy"
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/ntfy"
+    safe_rm_rf /var/lib/ntfy || log_warn "Could not completely purge /var/lib/ntfy (for example a mount point is inside); continuing uninstall."
+    safe_rm_rf /etc/ntfy || log_warn "Could not completely purge /etc/ntfy (for example a mount point is inside); continuing uninstall."
+    purge_system_user "ntfy"
+else
+    report_progress 80 "Retaining /var/lib/ntfy and /etc/ntfy (DELETE_DATA!=true)..."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "ntfy removed; application data retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

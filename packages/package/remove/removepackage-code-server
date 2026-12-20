@@ -1,0 +1,61 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: code-server
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="code-server"
+SERVICE_NAME="af-code-server"
+_default_logfile="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$_default_logfile}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "${SERVICE_NAME}"
+
+report_progress 55 "Removing code-server runtime binaries..."
+if [[ -L /usr/local/bin/code-server && "$(readlink /usr/local/bin/code-server 2>/dev/null || true)" == "/opt/code-server/bin/code-server" ]]; then
+    rm -f -- /usr/local/bin/code-server
+fi
+safe_rm_rf /opt/code-server
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging code-server data, configuration, backups, and system user..."
+    purge_app_archive_backups "${SERVICE_NAME}" "/opt/code-server"
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/code-server"
+    safe_rm_rf /var/lib/code-server
+    safe_rm_rf /etc/code-server
+    purge_system_user "code-server"
+else
+    report_progress 80 "Retaining /var/lib/code-server and /etc/code-server (DELETE_DATA!=true)..."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "code-server removed; application data retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

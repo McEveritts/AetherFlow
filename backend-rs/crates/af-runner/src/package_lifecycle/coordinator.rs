@@ -341,6 +341,10 @@ impl CoordinatedOperation {
                 &request.package_id,
                 fs_root.as_deref(),
             ));
+            reserved.extend(crate::auxiliary_listener_reserved_ports(
+                &request.package_id,
+                fs_root.as_deref(),
+            ));
             let candidate_port = if request.app_port > 0 {
                 Some(request.app_port)
             } else {
@@ -622,6 +626,10 @@ impl CoordinatedOperation {
             &self.request.package_id,
             fs_root.as_deref(),
         ));
+        extra_reserved.extend(crate::auxiliary_listener_reserved_ports(
+            &self.request.package_id,
+            fs_root.as_deref(),
+        ));
         let pre_runtime_port = if self.request.action == "update" || installed_or_legacy {
             backend.runtime_port(&self.request.package_id)
         } else {
@@ -681,7 +689,7 @@ impl CoordinatedOperation {
             || self.package.service_type == "pm2"
             || matches!(
                 self.package.name.as_str(),
-                "nextcloud" | "rutorrent" | "organizr" | "maintainerr"
+                "nextcloud" | "rutorrent" | "organizr" | "maintainerr" | "bookstack"
             )
         {
             return Vec::new();
@@ -717,7 +725,7 @@ impl CoordinatedOperation {
         ) || self.package.service_type == "pm2"
             || matches!(
                 self.package.name.as_str(),
-                "nextcloud" | "rutorrent" | "organizr" | "maintainerr"
+                "nextcloud" | "rutorrent" | "organizr" | "maintainerr" | "bookstack"
             )
         {
             return Vec::new();

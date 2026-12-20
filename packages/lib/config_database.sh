@@ -512,8 +512,10 @@ SQL
             ;;
         sqlite|sqlite3)
             [[ "$sqlite_path" == /* && ( ! -e "$sqlite_path" || -f "$sqlite_path" ) ]] || return 1
-            validate_config_paths "$sqlite_path" "${sqlite_path}-wal" "${sqlite_path}-shm" || return 1
-            snapshot_app_state "$backup" "$sqlite_path" "${sqlite_path}-wal" "${sqlite_path}-shm" || return 1
+            # Include the rollback journal so a restore never leaves a stale hot journal that
+            # SQLite would replay over the restored database (default journal_mode=DELETE).
+            validate_config_paths "$sqlite_path" "${sqlite_path}-wal" "${sqlite_path}-shm" "${sqlite_path}-journal" || return 1
+            snapshot_app_state "$backup" "$sqlite_path" "${sqlite_path}-wal" "${sqlite_path}-shm" "${sqlite_path}-journal" || return 1
             ;;
         *) return 1 ;;
     esac
@@ -995,6 +997,41 @@ replace_app_tree() {
     fi
 }
 
+# Refuse archive state paths whose ancestors include a symlink not owned by root or the installing
+# user, or which are themselves symlinks. Missing paths are fine (nothing to copy).
+af_archive_state_paths_nofollow_ok() {
+    [[ "$#" -gt 0 ]] || return 0
+    python3 -I - "$@" <<'PYEOF'
+import os, stat, sys
+
+trusted = {0, os.geteuid()}
+bad = False
+for raw in sys.argv[1:]:
+    if not raw.startswith("/"):
+        print(f"Refusing non-absolute application state path: {raw}", file=sys.stderr)
+        bad = True
+        continue
+    parts = [p for p in raw.split("/") if p]
+    cur = ""
+    for index, part in enumerate(parts):
+        cur = cur + "/" + part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        if not stat.S_ISLNK(st.st_mode):
+            continue
+        if index == len(parts) - 1:
+            print(f"Refusing symlinked application state path after service stop: {cur}", file=sys.stderr)
+            bad = True
+        elif st.st_uid not in trusted:
+            print(f"Refusing application state path with an untrusted symlinked component after service stop: {cur}", file=sys.stderr)
+            bad = True
+        break
+sys.exit(1 if bad else 0)
+PYEOF
+}
+
 stage_app_archive() {
     local archive="$1" destination="$2" executable="$3" state="$4" unit="$5"
     local archive_root="${6:-${executable%%|*}}" candidate found=false relative entry state_index extracted backup
@@ -1132,6 +1169,12 @@ PYEOF
     fi
     stop_systemd_unit "$unit"
     AF_ARCHIVE_STOPPED=true
+    # Additive (Tier 1 lead): re-check state paths now that the service is stopped and before root
+    # copies them. A still-running service user could have swapped an ancestor directory (or a
+    # -wal/-shm sidecar) for a symlink after the pre-stop checks; cp -a would then follow it as root
+    # and the later restore would fail. Symlinks owned by root (or the installing user) are trusted
+    # operator layout; nothing has been activated yet, so a refusal rolls back cleanly.
+    af_archive_state_paths_nofollow_ok "${AF_ARCHIVE_STATE_PATHS[@]}" || return 1
     for state_index in "${!AF_ARCHIVE_STATE_PATHS[@]}"; do
         entry="${AF_ARCHIVE_STATE_PATHS[$state_index]}"
         if [[ -e "$entry" || -L "$entry" ]]; then
@@ -1253,7 +1296,13 @@ rollback_app_archive_update() {
             af_logged systemctl restart "$AF_ARCHIVE_TIMER_UNIT" || restored=false
         fi
     fi
-    rm -f -- "${AF_ARCHIVE_ARCHIVE:-}"
+    # A staged release directory is only moved into the backup at the end of stage_app_archive;
+    # if staging failed earlier, remove that directory too (rm -f cannot).
+    if [[ -n "${AF_ARCHIVE_ARCHIVE:-}" && -d "$AF_ARCHIVE_ARCHIVE" && ! -L "$AF_ARCHIVE_ARCHIVE" ]]; then
+        safe_rm_rf "$AF_ARCHIVE_ARCHIVE" || true
+    else
+        rm -f -- "${AF_ARCHIVE_ARCHIVE:-}"
+    fi
     rm -rf -- "${AF_ARCHIVE_BACKUP:-}/release"
     if [[ "$restored" != true ]]; then
         if declare -F af_write_failure_receipt >/dev/null 2>&1; then

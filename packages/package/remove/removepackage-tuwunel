@@ -1,0 +1,61 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Tuwunel
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="tuwunel"
+SERVICE_NAME="af-tuwunel"
+APP_LABEL="Tuwunel"
+APP_USER="tuwunel"
+APP_INSTALL_DIR="/opt/tuwunel"
+APP_DATA_DIR="/var/lib/tuwunel"
+APP_CONFIG_DIR="/etc/tuwunel"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 25 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "$SERVICE_NAME"
+
+report_progress 60 "Removing ${APP_LABEL} binaries..."
+safe_rm_rf "$APP_INSTALL_DIR"
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging ${APP_LABEL} database, configuration, backups, and service account..."
+    purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"
+    purge_app_archive_backups "$PACKAGE_NAME" "$APP_INSTALL_DIR"
+    safe_rm_rf "$APP_DATA_DIR"
+    safe_rm_rf "$APP_CONFIG_DIR"
+    purge_system_user "$APP_USER"
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "$PACKAGE_NAME"
+report_progress 100 "${APP_LABEL} removed; database and configuration retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully."

@@ -1,0 +1,4457 @@
+#!/bin/bash
+# AetherFlow Package Installer: Dagu
+# Default Port: 8462
+# Systemd Unit: af-dagu.service
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="dagu"
+SERVICE_NAME="af-dagu"
+APP_LABEL="Dagu"
+APP_USER="dagu"
+APP_GROUP="dagu"
+APP_INSTALL_DIR="/opt/dagu"
+APP_BINARY="${APP_INSTALL_DIR}/dagu"
+APP_CONFIG_DIR="/etc/dagu"
+CONFIG_FILE="${APP_CONFIG_DIR}/config.yaml"
+TOKEN_SECRET_FILE="${APP_CONFIG_DIR}/token.secret"
+INITIAL_ADMIN_PASS_FILE="${APP_CONFIG_DIR}/.initial-admin.password"
+ACCOUNT_MARKER="${APP_CONFIG_DIR}/.af-account-created"
+ROLLBACK_MASK_MARKER="${APP_CONFIG_DIR}/.af-rollback-masked"
+AUTH_STATE_SNAPSHOT_SUBDIR="dagu-auth-state"
+APP_DATA_DIR="/var/lib/dagu"
+APP_DAGS_DIR="${APP_DATA_DIR}/dags"
+APP_RUNTIME_DATA_DIR="${APP_DATA_DIR}/data"
+APP_LOGS_DIR="${APP_DATA_DIR}/logs"
+LEGACY_CONFIG_FILE="${APP_DATA_DIR}/config.yaml"
+LEGACY_TOKEN_SECRET_FILE="${APP_DATA_DIR}/token.secret"
+LEGACY_ADMIN_PASS_FILE="${APP_DATA_DIR}/initial-admin.password"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+GITHUB_REPOSITORY="dagucloud/dagu"
+DAGU_FALLBACK_VERSION="2.30.1"
+
+ACTION="${AF_PACKAGE_ACTION:-install}"
+EXPLICIT_APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+EXPLICIT_BIND_HOST="${AF_BIND_ADDRESS:-}"
+EXPLICIT_READINESS_ATTEMPTS="${AF_DAGU_READINESS_ATTEMPTS:-${AF_READINESS_ATTEMPTS:-}}"
+READINESS_ATTEMPTS="${EXPLICIT_READINESS_ATTEMPTS:-60}"
+DAGU_REQUIRE_YAML=0
+SETUP_VERIFICATION_OPEN=false
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# --- Safe helper functions (O_NOFOLLOW, strict validation, no secrets in argv/env) ---
+
+normalize_dagu_bind_host() {
+    python3 -I - "$1" <<'PYEOF'
+import ipaddress, re, sys
+
+raw = sys.argv[1]
+if not raw or any(ord(c) < 32 or c.isspace() for c in raw):
+    raise SystemExit("empty or whitespace")
+
+if raw.startswith("[") or raw.endswith("]"):
+    if not (raw.startswith("[") and raw.endswith("]")):
+        raise SystemExit("unbalanced brackets")
+    inner = raw[1:-1]
+    try:
+        addr = ipaddress.IPv6Address(inner)
+    except ValueError:
+        raise SystemExit("bracketed address must be a valid IPv6 literal")
+    print(addr.compressed)
+    raise SystemExit(0)
+
+try:
+    addr = ipaddress.ip_address(raw)
+    print(addr.compressed)
+    raise SystemExit(0)
+except ValueError:
+    pass
+
+if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", raw) and len(raw) <= 253:
+    print(raw)
+    raise SystemExit(0)
+
+raise SystemExit("invalid bind host")
+PYEOF
+}
+
+validate_dagu_existing_dirs_no_symlinks() {
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+for raw_path in sys.argv[1:]:
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"Invalid managed directory path: {raw_path}\n")
+        raise SystemExit(1)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in p.parts[1:]:
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at managed path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+ensure_dagu_dirs_safe() {
+    # Args: pairs of "<path>|<owner>|<group>|<octal_mode>"
+    python3 -I - "$@" <<'PYEOF'
+import errno, grp, os, pathlib, pwd, stat, sys
+
+is_root = os.geteuid() == 0
+
+for spec in sys.argv[1:]:
+    raw_path, owner, group, mode_str = spec.split("|", 3)
+    mode = int(mode_str, 8)
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"Invalid managed directory path: {raw_path}\n")
+        raise SystemExit(1)
+    uid = -1
+    gid = -1
+    if is_root:
+        uid = pwd.getpwnam(owner).pw_uid
+        gid = grp.getgrnam(group).gr_gid
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parts = p.parts[1:]
+        for idx, comp in enumerate(parts):
+            is_leaf = idx == len(parts) - 1
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                create_mode = mode if is_leaf else 0o755
+                os.mkdir(comp, create_mode, dir_fd=fd)
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at managed path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.stderr.write(f"Managed path is not a directory: {raw_path}\n")
+            raise SystemExit(1)
+        if is_root:
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+ensure_dagu_file_perms_safe() {
+    # Args: "<path>" "<owner>" "<group>" "<octal_mode>"
+    python3 -I - "$1" "$2" "$3" "$4" <<'PYEOF'
+import errno, grp, os, pathlib, pwd, stat, sys
+
+raw_path, owner, group, mode_str = sys.argv[1:5]
+mode = int(mode_str, 8)
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    sys.stderr.write(f"Invalid managed file path: {raw_path}\n")
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    fd = os.open(p.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            sys.stderr.write(f"Refusing non-regular or hardlinked file: {raw_path}\n")
+            raise SystemExit(1)
+        if os.geteuid() == 0:
+            uid = pwd.getpwnam(owner).pw_uid
+            gid = grp.getgrnam(group).gr_gid
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+write_dagu_file_from_stdin() {
+    # Args: "<path>" "<owner>" "<group>" "<octal_mode>"
+    # Reads file content from stdin so secrets never appear in argv or env.
+    python3 -I -c '
+import contextlib, grp, os, pathlib, pwd, secrets, stat, sys
+
+raw_path, owner, group, mode_str = sys.argv[1:5]
+mode = int(mode_str, 8)
+content = sys.stdin.buffer.read()
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    sys.stderr.write(f"Invalid managed file path: {raw_path}\n")
+    raise SystemExit(1)
+
+is_root = os.geteuid() == 0
+uid = pwd.getpwnam(owner).pw_uid if is_root else -1
+gid = grp.getgrnam(group).gr_gid if is_root else -1
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        existing_st = os.stat(p.name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None and (not stat.S_ISREG(existing_st.st_mode) or existing_st.st_nlink != 1):
+        sys.stderr.write(f"Refusing non-regular or hardlinked target file: {raw_path}\n")
+        raise SystemExit(1)
+    tmp_name = ".af-dagu." + secrets.token_hex(12)
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            if is_root:
+                os.fchown(fd, uid, gid)
+            os.fchmod(fd, mode)
+            view = memoryview(content)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+' "$1" "$2" "$3" "$4"
+}
+
+read_dagu_config_setting() {
+    # Args: "<config_file>" "<setting: port|port_present|host|host_info|auth_mode|auth_mode_explicit|ui_base_path|api_mount_path|headless|data_dir|users_dir|apikeys_dir|workspaces_dir>" "<default_runtime_data_dir>"
+    safe_config_python "$1" "$2" "$3" "${DAGU_REQUIRE_YAML:-0}" <<'PYEOF'
+import ipaddress, posixpath, re, sys
+
+cfg_path, setting, default_data_dir, require_yaml_flag = sys.argv[1:5]
+text = safe_read_text(cfg_path, max_bytes=1024 * 1024)
+
+MANAGED_TOP_KEYS = {
+    "host",
+    "port",
+    "base_path",
+    "api_base_path",
+    "api_base_url",
+    "headless",
+    "auth",
+    "paths",
+    "dags",
+    "dags_dir",
+    "data_dir",
+    "log_dir",
+}
+
+def strip_quotes(val):
+    val = val.strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        return val[1:-1].strip()
+    return val
+
+def check_no_flow_block(raw_text, section_name):
+    if re.search(rf'(?mi)^{re.escape(section_name)}\s*:\s*\{{', raw_text):
+        raise ValueError(
+            f"Refusing flow-style YAML block for '{section_name}:' in {cfg_path}; convert to block-style YAML."
+        )
+
+def check_case_variant_yaml_keys(doc):
+    def check_nested(mapping, prefix):
+        if not isinstance(mapping, dict):
+            return
+        for k, v in mapping.items():
+            if isinstance(k, str) and k != k.lower():
+                raise ValueError(
+                    f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase '{prefix}.{k.lower()}') in {cfg_path}"
+                )
+            if isinstance(v, dict):
+                check_nested(v, f"{prefix}.{k}")
+
+    for k, v in doc.items():
+        if isinstance(k, str) and k.lower() in MANAGED_TOP_KEYS and k != k.lower():
+            raise ValueError(
+                f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {cfg_path}"
+            )
+    if isinstance(doc.get("paths"), dict):
+        check_nested(doc["paths"], "paths")
+    if isinstance(doc.get("auth"), dict):
+        check_nested(doc["auth"], "auth")
+
+def check_case_variant_text_keys(raw_text):
+    active_section = None
+    for line in raw_text.splitlines():
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        if not line[0].isspace():
+            active_section = None
+            m = re.match(r'^([A-Za-z0-9_-]+)\s*:', line)
+            if m:
+                key = m.group(1)
+                low = key.lower()
+                if low in MANAGED_TOP_KEYS and key != low:
+                    raise ValueError(
+                        f"Refusing case-variant YAML key {key!r} (expected lowercase {low!r}) in {cfg_path}"
+                    )
+                if low in ("auth", "paths"):
+                    active_section = low
+        elif active_section in ("auth", "paths"):
+            m = re.match(r'^[ \t]+([A-Za-z0-9_-]+)\s*:', line)
+            if m:
+                key = m.group(1)
+                if key != key.lower():
+                    raise ValueError(
+                        f"Refusing case-variant YAML key '{active_section}.{key}' (expected lowercase '{active_section}.{key.lower()}') in {cfg_path}"
+                    )
+
+def extract_yaml_section(raw_text, section_name):
+    check_no_flow_block(raw_text, section_name)
+    lines = raw_text.splitlines()
+    in_section = False
+    out = []
+    header_re = re.compile(rf"^{re.escape(section_name)}\s*:\s*(?:#.*)?$")
+    for line in lines:
+        stripped = line.strip()
+        if not in_section:
+            if header_re.match(line):
+                in_section = True
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line[0].isspace():
+            break
+        out.append(line)
+    return "\n".join(out)
+
+yaml_doc = None
+try:
+    import yaml
+except ImportError as exc:
+    if require_yaml_flag == "1":
+        raise RuntimeError(
+            "PyYAML (python3-yaml) is required to safely parse and validate Dagu YAML configuration."
+        ) from exc
+    yaml = None
+
+if yaml is not None:
+    class UniqueKeySafeLoader(yaml.SafeLoader):
+        pass
+    def construct_mapping(loader, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return loader.construct_mapping(node, deep=deep)
+    UniqueKeySafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        construct_mapping,
+    )
+    try:
+        loaded = yaml.load(text, Loader=UniqueKeySafeLoader)
+    except Exception as exc:
+        raise ValueError(f"Invalid YAML in {cfg_path}: {exc}") from exc
+    if loaded is None:
+        yaml_doc = {}
+    elif isinstance(loaded, dict):
+        yaml_doc = loaded
+        check_case_variant_yaml_keys(yaml_doc)
+    else:
+        raise ValueError(f"Expected YAML mapping at top level of {cfg_path}")
+else:
+    check_case_variant_text_keys(text)
+
+def yaml_str_field(mapping, key):
+    if not isinstance(mapping, dict) or key not in mapping or mapping[key] is None:
+        return ""
+    val = mapping[key]
+    if isinstance(val, (dict, list, bool)):
+        raise ValueError(f"Invalid non-scalar value for '{key}' in {cfg_path}")
+    return str(val).strip()
+
+def validate_configured_path(raw_val, field_name):
+    if not raw_val:
+        return ""
+    if any(ord(c) < 32 for c in raw_val):
+        raise ValueError(f"Invalid control character in {field_name} in {cfg_path}")
+    if raw_val.startswith("~") or "$" in raw_val:
+        raise ValueError(
+            f"Refusing unsupported tilde or variable-expanded path for {field_name} in {cfg_path}: {raw_val!r}"
+        )
+    if not raw_val.startswith("/"):
+        raise ValueError(
+            f"Refusing unsupported relative path for {field_name} in {cfg_path}: {raw_val!r}"
+        )
+    parts = [part for part in raw_val.split("/") if part]
+    if ".." in parts:
+        raise ValueError(
+            f"Refusing parent-traversal path for {field_name} in {cfg_path}: {raw_val!r}"
+        )
+    return posixpath.normpath(raw_val)
+
+def validate_url_path_segment(raw_val, field_name):
+    if not raw_val:
+        return ""
+    if any(ord(c) < 32 or c.isspace() for c in raw_val):
+        raise ValueError(f"Invalid whitespace or control character in {field_name} in {cfg_path}: {raw_val!r}")
+    if "://" in raw_val or "?" in raw_val or "#" in raw_val or "\\" in raw_val:
+        raise ValueError(f"Invalid URL path for {field_name} in {cfg_path}: {raw_val!r}")
+    segs = [seg for seg in raw_val.strip("/").split("/") if seg]
+    if any(seg in (".", "..") for seg in segs):
+        raise ValueError(f"Invalid dot segment in {field_name} in {cfg_path}: {raw_val!r}")
+    return "/".join(segs)
+
+def parse_host(raw_text):
+    if yaml_doc is not None:
+        if "host" not in yaml_doc:
+            return {
+                "present": False,
+                "raw": "",
+                "normalized": "127.0.0.1",
+                "is_wildcard": True,
+                "is_bracketed": False,
+                "is_loopback": True,
+            }
+        raw = yaml_str_field(yaml_doc, "host")
+    else:
+        m = re.search(r'(?m)^host\s*:\s*([^\r\n#]*)', raw_text)
+        if not m:
+            return {
+                "present": False,
+                "raw": "",
+                "normalized": "127.0.0.1",
+                "is_wildcard": True,
+                "is_bracketed": False,
+                "is_loopback": True,
+            }
+        raw = strip_quotes(m.group(1))
+    if not raw:
+        return {
+            "present": True,
+            "raw": "",
+            "normalized": "127.0.0.1",
+            "is_wildcard": True,
+            "is_bracketed": False,
+            "is_loopback": True,
+        }
+    if raw == "*":
+        return {
+            "present": True,
+            "raw": "*",
+            "normalized": "*",
+            "is_wildcard": True,
+            "is_bracketed": False,
+            "is_loopback": False,
+        }
+    candidate = raw
+    if raw.startswith("[") or raw.endswith("]"):
+        if not (raw.startswith("[") and raw.endswith("]")):
+            raise ValueError(f"Invalid retained host in {cfg_path}: {raw!r}")
+        try:
+            addr = ipaddress.IPv6Address(raw[1:-1])
+        except ValueError as exc:
+            raise ValueError(f"Invalid retained bracketed IPv6 host in {cfg_path}: {raw!r}") from exc
+        return {
+            "present": True,
+            "raw": raw,
+            "normalized": addr.compressed,
+            "is_wildcard": addr.is_unspecified,
+            "is_bracketed": True,
+            "is_loopback": addr.is_loopback,
+        }
+    try:
+        addr = ipaddress.ip_address(candidate)
+        return {
+            "present": True,
+            "raw": raw,
+            "normalized": addr.compressed,
+            "is_wildcard": addr.is_unspecified,
+            "is_bracketed": False,
+            "is_loopback": addr.is_loopback,
+        }
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", candidate) or len(candidate) > 253:
+            raise ValueError(f"Invalid retained host in {cfg_path}: {raw!r}")
+        return {
+            "present": True,
+            "raw": raw,
+            "normalized": candidate,
+            "is_wildcard": False,
+            "is_bracketed": False,
+            "is_loopback": candidate.lower() == "localhost",
+        }
+
+if setting == "port":
+    if yaml_doc is not None:
+        raw = yaml_str_field(yaml_doc, "port") if "port" in yaml_doc else ""
+    else:
+        m = re.search(r'(?m)^port\s*:\s*([^\r\n#]*)', text)
+        raw = strip_quotes(m.group(1)) if m else ""
+    if not raw:
+        print("8462")
+        raise SystemExit(0)
+    if not raw.isdigit() or not (1024 <= int(raw) <= 65535):
+        raise ValueError(f"Invalid retained port in {cfg_path}: {raw!r}")
+    print(str(int(raw)))
+elif setting == "port_present":
+    if yaml_doc is not None:
+        raw = yaml_str_field(yaml_doc, "port") if "port" in yaml_doc else ""
+    else:
+        m = re.search(r'(?m)^port\s*:\s*([^\r\n#]*)', text)
+        raw = strip_quotes(m.group(1)) if m else ""
+    print("true" if raw else "false")
+elif setting == "host":
+    info = parse_host(text)
+    print(info["normalized"])
+elif setting == "host_info":
+    info = parse_host(text)
+    print(f"present={'true' if info['present'] else 'false'}")
+    print(f"raw={info['raw']}")
+    print(f"normalized={info['normalized']}")
+    print(f"is_wildcard={'true' if info['is_wildcard'] else 'false'}")
+    print(f"is_bracketed={'true' if info['is_bracketed'] else 'false'}")
+    print(f"is_loopback={'true' if info['is_loopback'] else 'false'}")
+elif setting in ("auth_mode", "auth_mode_explicit"):
+    check_no_flow_block(text, "auth")
+    mode_val = ""
+    if yaml_doc is not None:
+        auth_obj = yaml_doc.get("auth")
+        if auth_obj is not None and not isinstance(auth_obj, dict):
+            raise ValueError(f"Invalid non-mapping 'auth:' section in {cfg_path}")
+        if isinstance(auth_obj, dict):
+            mode_val = yaml_str_field(auth_obj, "mode")
+    else:
+        block = extract_yaml_section(text, "auth")
+        block_lines = [ln for ln in block.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        min_indent = min((len(ln) - len(ln.lstrip(" \t")) for ln in block_lines), default=0)
+        for ln in block_lines:
+            if len(ln) - len(ln.lstrip(" \t")) != min_indent:
+                continue
+            m = re.match(r'^[ \t]+mode\s*:\s*([^\r\n#]*)', ln)
+            if m:
+                mode_val = strip_quotes(m.group(1))
+                break
+    if setting == "auth_mode" and not mode_val:
+        # Upstream Dagu v2.30+ defaults an omitted auth: or auth.mode to "builtin".
+        mode_val = "builtin"
+    print(mode_val)
+elif setting == "api_mount_path":
+    # Match upstream internal/cmn/config/loader.go: api_base_url is applied AFTER api_base_path (api_base_url wins).
+    if yaml_doc is not None:
+        base_raw = yaml_str_field(yaml_doc, "base_path")
+        api_path_raw = yaml_str_field(yaml_doc, "api_base_path")
+        api_url_raw = yaml_str_field(yaml_doc, "api_base_url")
+    else:
+        bm = re.search(r'(?m)^base_path\s*:\s*([^\r\n#]*)', text)
+        am = re.search(r'(?m)^api_base_path\s*:\s*([^\r\n#]*)', text)
+        um = re.search(r'(?m)^api_base_url\s*:\s*([^\r\n#]*)', text)
+        base_raw = strip_quotes(bm.group(1)) if bm else ""
+        api_path_raw = strip_quotes(am.group(1)) if am else ""
+        api_url_raw = strip_quotes(um.group(1)) if um else ""
+    base_clean = validate_url_path_segment(base_raw, "base_path")
+    if api_path_raw:
+        validate_url_path_segment(api_path_raw, "api_base_path")
+    if api_url_raw:
+        api_raw = api_url_raw
+        api_field = "api_base_url"
+    elif api_path_raw:
+        api_raw = api_path_raw
+        api_field = "api_base_path"
+    else:
+        api_raw = "/api/v1"
+        api_field = "api_base_path"
+    api_clean = validate_url_path_segment(api_raw, api_field)
+    if not api_clean:
+        api_clean = "api/v1"
+    mounted = f"/{base_clean}/{api_clean}" if base_clean else f"/{api_clean}"
+    print(mounted)
+elif setting == "ui_base_path":
+    if yaml_doc is not None:
+        base_raw = yaml_str_field(yaml_doc, "base_path")
+    else:
+        bm = re.search(r'(?m)^base_path\s*:\s*([^\r\n#]*)', text)
+        base_raw = strip_quotes(bm.group(1)) if bm else ""
+    base_clean = validate_url_path_segment(base_raw, "base_path")
+    print(f"/{base_clean}" if base_clean else "")
+elif setting == "headless":
+    if yaml_doc is not None:
+        val = yaml_doc.get("headless")
+        if val is None:
+            print("false")
+        elif isinstance(val, bool):
+            print("true" if val else "false")
+        elif isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("true", "1", "yes", "on"):
+                print("true")
+            elif low in ("false", "0", "no", "off", ""):
+                print("false")
+            else:
+                raise ValueError(f"Invalid boolean value for 'headless' in {cfg_path}: {val!r}")
+        else:
+            raise ValueError(f"Invalid non-boolean value for 'headless' in {cfg_path}: {val!r}")
+    else:
+        hm = re.search(r'(?m)^headless\s*:\s*([^\r\n#]*)', text)
+        raw = strip_quotes(hm.group(1)).lower() if hm else ""
+        if raw in ("true", "1", "yes", "on"):
+            print("true")
+        elif raw in ("false", "0", "no", "off", ""):
+            print("false")
+        else:
+            raise ValueError(f"Invalid boolean value for 'headless' in {cfg_path}: {raw!r}")
+elif setting in ("data_dir", "users_dir", "apikeys_dir", "workspaces_dir"):
+    # Match upstream internal/cmn/config/loader.go: flat legacy data_dir is applied AFTER paths.data_dir (flat wins).
+    check_no_flow_block(text, "paths")
+    if yaml_doc is not None:
+        paths_obj = yaml_doc.get("paths")
+        if paths_obj is not None and not isinstance(paths_obj, dict):
+            raise ValueError(f"Invalid non-mapping 'paths:' section in {cfg_path}")
+        paths_map = paths_obj if isinstance(paths_obj, dict) else {}
+        nested_data_dir = yaml_str_field(paths_map, "data_dir")
+        flat_data_dir = yaml_str_field(yaml_doc, "data_dir")
+        raw_users_dir = yaml_str_field(paths_map, "users_dir")
+        raw_apikeys_dir = yaml_str_field(paths_map, "api_keys_dir")
+        raw_workspaces_dir = yaml_str_field(paths_map, "workspaces_dir")
+    else:
+        block = extract_yaml_section(text, "paths")
+        dm = re.search(r'(?m)^[ \t]+data_dir\s*:\s*([^\r\n#]*)', block)
+        nested_data_dir = strip_quotes(dm.group(1)) if dm else ""
+        flat_dm = re.search(r'(?m)^data_dir\s*:\s*([^\r\n#]*)', text)
+        flat_data_dir = strip_quotes(flat_dm.group(1)) if flat_dm else ""
+        um = re.search(r'(?m)^[ \t]+users_dir\s*:\s*([^\r\n#]*)', block)
+        raw_users_dir = strip_quotes(um.group(1)) if um else ""
+        am = re.search(r'(?m)^[ \t]+api_keys_dir\s*:\s*([^\r\n#]*)', block)
+        raw_apikeys_dir = strip_quotes(am.group(1)) if am else ""
+        wm = re.search(r'(?m)^[ \t]+workspaces_dir\s*:\s*([^\r\n#]*)', block)
+        raw_workspaces_dir = strip_quotes(wm.group(1)) if wm else ""
+    if nested_data_dir:
+        validate_configured_path(nested_data_dir, "paths.data_dir")
+    if flat_data_dir:
+        data_dir = validate_configured_path(flat_data_dir, "data_dir")
+    elif nested_data_dir:
+        data_dir = validate_configured_path(nested_data_dir, "paths.data_dir")
+    else:
+        data_dir = default_data_dir
+    if setting == "data_dir":
+        print(data_dir)
+    elif setting == "users_dir":
+        val = validate_configured_path(raw_users_dir, "paths.users_dir") if raw_users_dir else ""
+        print(val if val else posixpath.join(data_dir, "users"))
+    elif setting == "apikeys_dir":
+        val = validate_configured_path(raw_apikeys_dir, "paths.api_keys_dir") if raw_apikeys_dir else ""
+        print(val if val else posixpath.join(data_dir, "apikeys"))
+    else:
+        val = validate_configured_path(raw_workspaces_dir, "paths.workspaces_dir") if raw_workspaces_dir else ""
+        print(val if val else posixpath.join(data_dir, "workspaces"))
+else:
+    raise ValueError(f"Unknown setting: {setting}")
+PYEOF
+}
+
+validate_legacy_dagu_paths_are_default() {
+    # Args: "<legacy_cfg>" "<default_dags_dir>" "<default_data_dir>" "<default_logs_dir>"
+    # Refuses automatic migration when the service-writable legacy config sets any
+    # path override (nested paths.* or flat legacy dags/dags_dir/data_dir/log_dir)
+    # that differs from the canonical AetherFlow defaults.
+    safe_config_python "$1" "$2" "$3" "$4" "${DAGU_REQUIRE_YAML:-0}" <<'PYEOF'
+import posixpath, re, sys
+
+cfg_path, def_dags, def_data, def_logs, require_yaml_flag = sys.argv[1:6]
+text = safe_read_text(cfg_path, max_bytes=1024 * 1024)
+if not text.strip():
+    raise ValueError(f"Refusing empty legacy Dagu configuration file: {cfg_path}")
+
+for sec in ("auth", "paths", "ui"):
+    if re.search(rf"(?mi)^{sec}\s*:\s*\{{", text):
+        raise ValueError(f"Refusing flow-style YAML block for '{sec}:' in {cfg_path}; convert to block-style YAML.")
+
+MANAGED_TOP_KEYS = {
+    "host",
+    "port",
+    "base_path",
+    "api_base_path",
+    "api_base_url",
+    "headless",
+    "auth",
+    "paths",
+    "dags",
+    "dags_dir",
+    "data_dir",
+    "log_dir",
+}
+
+def check_case_variant_yaml_keys(doc):
+    def check_nested(mapping, prefix):
+        if not isinstance(mapping, dict):
+            return
+        for k, v in mapping.items():
+            if isinstance(k, str) and k != k.lower():
+                raise ValueError(
+                    f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase '{prefix}.{k.lower()}') in {cfg_path}"
+                )
+            if isinstance(v, dict):
+                check_nested(v, f"{prefix}.{k}")
+
+    for k in doc.keys():
+        if isinstance(k, str) and k.lower() in MANAGED_TOP_KEYS and k != k.lower():
+            raise ValueError(
+                f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {cfg_path}"
+            )
+    if isinstance(doc.get("paths"), dict):
+        check_nested(doc["paths"], "paths")
+    if isinstance(doc.get("auth"), dict):
+        check_nested(doc["auth"], "auth")
+
+def check_case_variant_text_keys(raw_text):
+    active_section = None
+    for line in raw_text.splitlines():
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        if not line[0].isspace():
+            active_section = None
+            m = re.match(r'^([A-Za-z0-9_-]+)\s*:', line)
+            if m:
+                key = m.group(1)
+                low = key.lower()
+                if low in MANAGED_TOP_KEYS and key != low:
+                    raise ValueError(
+                        f"Refusing case-variant YAML key {key!r} (expected lowercase {low!r}) in {cfg_path}"
+                    )
+                if low in ("auth", "paths"):
+                    active_section = low
+        elif active_section in ("auth", "paths"):
+            m = re.match(r'^[ \t]+([A-Za-z0-9_-]+)\s*:', line)
+            if m:
+                key = m.group(1)
+                if key != key.lower():
+                    raise ValueError(
+                        f"Refusing case-variant YAML key '{active_section}.{key}' (expected lowercase '{active_section}.{key.lower()}') in {cfg_path}"
+                    )
+
+def strip_quotes(val):
+    val = val.strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        return val[1:-1].strip()
+    return val
+
+def norm_checked_path(raw_val, field_name):
+    if not raw_val:
+        return ""
+    if any(ord(c) < 32 for c in raw_val):
+        raise ValueError(f"Invalid control character in {field_name} in {cfg_path}")
+    if raw_val.startswith("~") or "$" in raw_val:
+        raise ValueError(f"Refusing unsupported tilde or variable-expanded path for {field_name} in {cfg_path}: {raw_val!r}")
+    if not raw_val.startswith("/"):
+        raise ValueError(f"Refusing unsupported relative path for {field_name} in {cfg_path}: {raw_val!r}")
+    parts = [part for part in raw_val.split("/") if part]
+    if ".." in parts:
+        raise ValueError(f"Refusing parent-traversal path for {field_name} in {cfg_path}: {raw_val!r}")
+    return posixpath.normpath(raw_val)
+
+try:
+    import yaml
+except ImportError as exc:
+    if require_yaml_flag == "1":
+        raise RuntimeError(
+            "PyYAML (python3-yaml) is required to safely parse and validate Dagu YAML configuration."
+        ) from exc
+    yaml = None
+
+parsed = None
+if yaml is not None:
+    class UniqueKeySafeLoader(yaml.SafeLoader):
+        pass
+    def construct_mapping(loader, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return loader.construct_mapping(node, deep=deep)
+    UniqueKeySafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        construct_mapping,
+    )
+    try:
+        parsed = yaml.load(text, Loader=UniqueKeySafeLoader)
+    except Exception as exc:
+        raise ValueError(f"Invalid YAML in {cfg_path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected YAML mapping at top level of {cfg_path}")
+    check_case_variant_yaml_keys(parsed)
+else:
+    check_case_variant_text_keys(text)
+
+def get_scalar(mapping, key):
+    if not isinstance(mapping, dict) or key not in mapping or mapping[key] is None:
+        return ""
+    v = mapping[key]
+    if isinstance(v, (dict, list, bool)):
+        raise ValueError(f"Invalid non-scalar path value for '{key}' in {cfg_path}")
+    return str(v).strip()
+
+expected = {
+    "paths.dags_dir": posixpath.normpath(def_dags),
+    "dags": posixpath.normpath(def_dags),
+    "dags_dir": posixpath.normpath(def_dags),
+    "paths.data_dir": posixpath.normpath(def_data),
+    "data_dir": posixpath.normpath(def_data),
+    "paths.log_dir": posixpath.normpath(def_logs),
+    "log_dir": posixpath.normpath(def_logs),
+    "paths.users_dir": posixpath.normpath(posixpath.join(def_data, "users")),
+    "paths.api_keys_dir": posixpath.normpath(posixpath.join(def_data, "apikeys")),
+    "paths.workspaces_dir": posixpath.normpath(posixpath.join(def_data, "workspaces")),
+}
+
+found = {}
+if parsed is not None:
+    paths_obj = parsed.get("paths")
+    if paths_obj is not None and not isinstance(paths_obj, dict):
+        raise ValueError(f"Invalid non-mapping 'paths:' section in {cfg_path}")
+    paths_map = paths_obj if isinstance(paths_obj, dict) else {}
+    for k in ("dags_dir", "data_dir", "log_dir", "users_dir", "api_keys_dir", "workspaces_dir"):
+        val = get_scalar(paths_map, k)
+        if val:
+            found[f"paths.{k}"] = val
+    for k in ("dags", "dags_dir", "data_dir", "log_dir"):
+        val = get_scalar(parsed, k)
+        if val:
+            found[k] = val
+else:
+    in_paths = False
+    for line in text.splitlines():
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        if not line[0].isspace():
+            in_paths = bool(re.match(r"^paths\s*:\s*(?:#.*)?$", line))
+            if not in_paths:
+                m = re.match(r"^(dags|dags_dir|data_dir|log_dir)\s*:\s*([^\r\n#]*)", line)
+                if m:
+                    v = strip_quotes(m.group(2))
+                    if v:
+                        found[m.group(1)] = v
+        elif in_paths:
+            m = re.match(r"^[ \t]+(dags_dir|data_dir|log_dir|users_dir|api_keys_dir|workspaces_dir)\s*:\s*([^\r\n#]*)", line)
+            if m:
+                v = strip_quotes(m.group(2))
+                if v:
+                    found[f"paths.{m.group(1)}"] = v
+
+for key, raw_val in sorted(found.items()):
+    norm_val = norm_checked_path(raw_val, key)
+    if norm_val != expected[key]:
+        raise ValueError(
+            f"Refusing to migrate legacy Dagu configuration ({cfg_path}): {key}={norm_val!r} differs from default {expected[key]!r}. "
+            f"Migrate your custom paths into /etc/dagu/config.yaml manually before updating."
+        )
+PYEOF
+}
+
+validate_dagu_confined_paths() {
+    # Args: "<confined_root>" "<path1>" ["<path2>" ...]
+    # Requires strict subpaths inside confined_root that do not overlap logs/ or dags/.
+    python3 -I - "$@" <<'PYEOF'
+import pathlib, posixpath, sys
+
+root_raw = sys.argv[1]
+root_norm = posixpath.normpath(root_raw)
+forbidden_dirs = (
+    posixpath.join(root_norm, "logs"),
+    posixpath.join(root_norm, "dags"),
+)
+for raw in sys.argv[2:]:
+    if not raw or any(ord(c) < 32 for c in raw):
+        sys.stderr.write(f"Refusing empty or control-char Dagu path: {raw!r}\n")
+        raise SystemExit(1)
+    if raw.startswith("~") or "$" in raw:
+        sys.stderr.write(f"Refusing tilde or variable-expanded Dagu path: {raw!r}\n")
+        raise SystemExit(1)
+    p = pathlib.PurePosixPath(raw)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"Refusing relative or traversal Dagu path: {raw!r}\n")
+        raise SystemExit(1)
+    norm = posixpath.normpath(raw)
+    if norm == root_norm:
+        sys.stderr.write(
+            f"Refusing Dagu auth/data path equal to root {root_norm} (strict subpath required): {raw}\n"
+        )
+        raise SystemExit(1)
+    if not norm.startswith(root_norm + "/"):
+        sys.stderr.write(
+            f"Refusing Dagu auth/data path outside {root_norm}: {raw}\n"
+        )
+        raise SystemExit(1)
+    for fdir in forbidden_dirs:
+        if norm == fdir or norm.startswith(fdir + "/") or fdir.startswith(norm + "/"):
+            sys.stderr.write(
+                f"Refusing Dagu auth/data path overlapping {fdir}: {raw}\n"
+            )
+            raise SystemExit(1)
+PYEOF
+}
+
+parse_dagu_host_info() {
+    # Sets HOST_PRESENT, HOST_RAW, HOST_NORMALIZED, HOST_IS_WILDCARD, HOST_IS_BRACKETED, HOST_IS_LOOPBACK
+    local cfg_file="$1" info_out="" key="" val=""
+    HOST_PRESENT=false
+    HOST_RAW=""
+    HOST_NORMALIZED=""
+    HOST_IS_WILDCARD=false
+    HOST_IS_BRACKETED=false
+    HOST_IS_LOOPBACK=false
+    if ! info_out="$(read_dagu_config_setting "$cfg_file" host_info "$APP_RUNTIME_DATA_DIR")"; then
+        return 1
+    fi
+    while IFS='=' read -r key val; do
+        case "$key" in
+            present) HOST_PRESENT="$val" ;;
+            raw) HOST_RAW="$val" ;;
+            normalized) HOST_NORMALIZED="$val" ;;
+            is_wildcard) HOST_IS_WILDCARD="$val" ;;
+            is_bracketed) HOST_IS_BRACKETED="$val" ;;
+            is_loopback) HOST_IS_LOOPBACK="$val" ;;
+        esac
+    done <<< "$info_out"
+}
+
+check_dagu_users_exist() {
+    # Pre-check matching upstream Dagu v2.30.1 (internal/persis/file/collection.go +
+    # internal/cmn/dirlock/dirlock.go + internal/persis/store/user.go): recursively walks
+    # users_dir with O_DIRECTORY|O_NOFOLLOW, skipping only upstream's lock directories
+    # (.dagu_record_locks, .dagu_lock, and .dagu_lock.releasing.*), refusing symlinks and
+    # oversized (>16 MiB) records fail-closed, and counting any .json file that decodes
+    # into Go's auth.UserForStorage (including {} / null / empty id, validating RFC3339
+    # timestamps for created_at/updated_at/password_changed_at when present, and skipping
+    # corrupt JSON, non-object/non-null JSON values, and wrong field types).
+    # Prints "true" if >=1 decodable record exists, "false" otherwise.
+    python3 -I - "$1" <<'PYEOF'
+import datetime, errno, json, os, pathlib, re, stat, sys
+
+raw_path = sys.argv[1]
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts:
+    sys.stderr.write(f"Invalid users directory path: {raw_path}\n")
+    raise SystemExit(1)
+
+MAX_USER_RECORD_BYTES = 16 * 1024 * 1024
+
+STR_FIELDS = {
+    "id",
+    "username",
+    "password_hash",
+    "role",
+    "auth_provider",
+    "oidc_issuer",
+    "oidc_subject",
+    "trusted_proxy_source",
+    "trusted_proxy_user",
+}
+TIME_FIELDS = {
+    "created_at",
+    "updated_at",
+    "password_changed_at",
+}
+RFC3339_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$"
+)
+
+def is_upstream_lock_dir(name):
+    return (
+        name == ".dagu_record_locks"
+        or name == ".dagu_lock"
+        or name.startswith(".dagu_lock.releasing.")
+    )
+
+def is_valid_rfc3339(val):
+    if not isinstance(val, str):
+        return False
+    m = RFC3339_RE.match(val)
+    if not m:
+        return False
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    tz = m.group(8)
+    if tz != "Z":
+        if int(tz[1:3]) > 23 or int(tz[4:6]) > 59:
+            return False
+    try:
+        datetime.datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        return False
+    return True
+
+def decodes_as_user_for_storage(raw_bytes):
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    # Go json.Unmarshal([]byte("null"), &UserForStorage{}) succeeds as a no-op.
+    if doc is None:
+        return True
+    if not isinstance(doc, dict):
+        return False
+    for k, v in doc.items():
+        lk = k.lower()
+        if v is None:
+            continue
+        if lk in STR_FIELDS:
+            if not isinstance(v, str):
+                return False
+        elif lk in TIME_FIELDS:
+            if not is_valid_rfc3339(v):
+                return False
+        elif lk == "is_disabled":
+            if not isinstance(v, bool):
+                return False
+        elif lk == "workspace_access":
+            if not isinstance(v, dict):
+                return False
+        elif lk == "project_grants":
+            if not isinstance(v, list):
+                return False
+    return True
+
+root_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        except FileNotFoundError:
+            print("false")
+            raise SystemExit(0)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"Refusing symlink or non-directory in users path: {raw_path}\n")
+                raise SystemExit(1)
+            raise
+        os.close(root_fd)
+        root_fd = child
+
+    def open_rel_dir(rel_parts):
+        cur = os.dup(root_fd)
+        try:
+            for comp in rel_parts:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                os.close(cur)
+                cur = nxt
+            return cur
+        except Exception:
+            os.close(cur)
+            raise
+
+    stack = [()]
+    while stack:
+        rel_parts = stack.pop()
+        dir_fd = open_rel_dir(rel_parts)
+        try:
+            sub_dirs = []
+            for name in sorted(os.listdir(dir_fd)):
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    sys.stderr.write(f"Refusing symlink inside users path {raw_path}: {name}\n")
+                    raise SystemExit(1)
+                if stat.S_ISDIR(st.st_mode):
+                    if is_upstream_lock_dir(name):
+                        continue
+                    sub_dirs.append(rel_parts + (name,))
+                    continue
+                if not stat.S_ISREG(st.st_mode) or not name.endswith(".json"):
+                    continue
+                try:
+                    ufd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        sys.stderr.write(f"Refusing symlink user record in {raw_path}: {name}\n")
+                        raise SystemExit(1)
+                    continue
+                try:
+                    fst = os.fstat(ufd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        continue
+                    if fst.st_size > MAX_USER_RECORD_BYTES:
+                        sys.stderr.write(
+                            f"Refusing oversized user record (> {MAX_USER_RECORD_BYTES} bytes) in {raw_path}: {name}\n"
+                        )
+                        raise SystemExit(1)
+                    with os.fdopen(os.dup(ufd), "rb") as fh:
+                        raw_bytes = fh.read(MAX_USER_RECORD_BYTES + 1)
+                    if len(raw_bytes) > MAX_USER_RECORD_BYTES:
+                        sys.stderr.write(
+                            f"Refusing oversized user record (> {MAX_USER_RECORD_BYTES} bytes) in {raw_path}: {name}\n"
+                        )
+                        raise SystemExit(1)
+                    if decodes_as_user_for_storage(raw_bytes):
+                        print("true")
+                        raise SystemExit(0)
+                finally:
+                    os.close(ufd)
+            stack.extend(reversed(sub_dirs))
+        finally:
+            os.close(dir_fd)
+    print("false")
+finally:
+    os.close(root_fd)
+PYEOF
+}
+
+verify_dagu_admin_user_exists() {
+    # Args: "<users_dir>" "<expected_username>" "<expect_single: true|false>"
+    python3 -I - "$1" "$2" "$3" <<'PYEOF'
+import datetime, errno, json, os, pathlib, re, stat, sys
+
+raw_path, expected_user, expect_single = sys.argv[1:4]
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts:
+    sys.stderr.write(f"Invalid users directory path: {raw_path}\n")
+    raise SystemExit(1)
+
+MAX_USER_RECORD_BYTES = 16 * 1024 * 1024
+
+STR_FIELDS = {
+    "id",
+    "username",
+    "password_hash",
+    "role",
+    "auth_provider",
+    "oidc_issuer",
+    "oidc_subject",
+    "trusted_proxy_source",
+    "trusted_proxy_user",
+}
+TIME_FIELDS = {
+    "created_at",
+    "updated_at",
+    "password_changed_at",
+}
+RFC3339_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$"
+)
+
+def is_upstream_lock_dir(name):
+    return (
+        name == ".dagu_record_locks"
+        or name == ".dagu_lock"
+        or name.startswith(".dagu_lock.releasing.")
+    )
+
+def is_valid_rfc3339(val):
+    if not isinstance(val, str):
+        return False
+    m = RFC3339_RE.match(val)
+    if not m:
+        return False
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    tz = m.group(8)
+    if tz != "Z":
+        if int(tz[1:3]) > 23 or int(tz[4:6]) > 59:
+            return False
+    try:
+        datetime.datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        return False
+    return True
+
+def decode_user_for_storage(raw_bytes):
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+    except (ValueError, UnicodeDecodeError):
+        return False, None
+    if doc is None:
+        return True, None
+    if not isinstance(doc, dict):
+        return False, None
+    for k, v in doc.items():
+        lk = k.lower()
+        if v is None:
+            continue
+        if lk in STR_FIELDS:
+            if not isinstance(v, str):
+                return False, None
+        elif lk in TIME_FIELDS:
+            if not is_valid_rfc3339(v):
+                return False, None
+        elif lk == "is_disabled":
+            if not isinstance(v, bool):
+                return False, None
+        elif lk == "workspace_access":
+            if not isinstance(v, dict):
+                return False, None
+        elif lk == "project_grants":
+            if not isinstance(v, list):
+                return False, None
+    return True, doc
+
+root_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        except FileNotFoundError:
+            sys.stderr.write(f"Dagu users directory was not created after startup: {raw_path}\n")
+            raise SystemExit(1)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"Refusing symlink or non-directory in users path: {raw_path}\n")
+                raise SystemExit(1)
+            raise
+        os.close(root_fd)
+        root_fd = child
+
+    def open_rel_dir(rel_parts):
+        cur = os.dup(root_fd)
+        try:
+            for comp in rel_parts:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                os.close(cur)
+                cur = nxt
+            return cur
+        except Exception:
+            os.close(cur)
+            raise
+
+    user_count = 0
+    matched = False
+    stack = [()]
+    while stack:
+        rel_parts = stack.pop()
+        dir_fd = open_rel_dir(rel_parts)
+        try:
+            sub_dirs = []
+            for name in sorted(os.listdir(dir_fd)):
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    sys.stderr.write(f"Refusing symlink inside users path {raw_path}: {name}\n")
+                    raise SystemExit(1)
+                if stat.S_ISDIR(st.st_mode):
+                    if is_upstream_lock_dir(name):
+                        continue
+                    sub_dirs.append(rel_parts + (name,))
+                    continue
+                if not stat.S_ISREG(st.st_mode) or not name.endswith(".json"):
+                    continue
+                try:
+                    ufd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        sys.stderr.write(f"Refusing symlink user record in {raw_path}: {name}\n")
+                        raise SystemExit(1)
+                    continue
+                try:
+                    fst = os.fstat(ufd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        continue
+                    if fst.st_size > MAX_USER_RECORD_BYTES:
+                        sys.stderr.write(
+                            f"Refusing oversized user record (> {MAX_USER_RECORD_BYTES} bytes) in {raw_path}: {name}\n"
+                        )
+                        raise SystemExit(1)
+                    with os.fdopen(os.dup(ufd), "rb") as fh:
+                        raw_bytes = fh.read(MAX_USER_RECORD_BYTES + 1)
+                    if len(raw_bytes) > MAX_USER_RECORD_BYTES:
+                        sys.stderr.write(
+                            f"Refusing oversized user record (> {MAX_USER_RECORD_BYTES} bytes) in {raw_path}: {name}\n"
+                        )
+                        raise SystemExit(1)
+                    ok, doc = decode_user_for_storage(raw_bytes)
+                    if not ok:
+                        continue
+                    user_count += 1
+                    if isinstance(doc, dict):
+                        uid_val = doc.get("id")
+                        uname_val = doc.get("username")
+                        if (
+                            isinstance(uid_val, str)
+                            and uid_val.strip()
+                            and uname_val == expected_user
+                            and doc.get("role") == "admin"
+                        ):
+                            matched = True
+                finally:
+                    os.close(ufd)
+            stack.extend(reversed(sub_dirs))
+        finally:
+            os.close(dir_fd)
+
+    if not matched:
+        sys.stderr.write(
+            f"Initial Dagu admin user '{expected_user}' was not provisioned in {raw_path} (found {user_count} decodable user records).\n"
+        )
+        raise SystemExit(1)
+    if expect_single == "true" and user_count != 1:
+        sys.stderr.write(
+            f"Expected exactly 1 provisioned Dagu admin user in {raw_path}, found {user_count} (an administrator account may have already existed).\n"
+        )
+        raise SystemExit(1)
+finally:
+    os.close(root_fd)
+PYEOF
+}
+
+clean_dagu_config_atomic() {
+    # Args: "<src_path>" "<dst_path>" "<legacy_token>" "<new_token>" "<group>"
+    # Reads src_path safely, strips any initial_admin block, rewrites legacy
+    # token.secret path if provided, validates YAML (no syntax errors or
+    # duplicate keys when PyYAML is available), and atomically writes dst_path.
+    safe_config_python "$1" "$2" "$3" "$4" "$5" <<'PYEOF'
+import contextlib, grp, os, pathlib, pwd, re, secrets, stat, sys
+
+src_path, dst_path, legacy_token, new_token, group_name = sys.argv[1:6]
+raw_text = safe_read_text(src_path, max_bytes=1024 * 1024)
+if not raw_text.strip():
+    raise ValueError(f"Refusing empty Dagu configuration file: {src_path}")
+
+def validate_yaml_mapping(yaml_text, label):
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyYAML (python3-yaml) is required to safely parse and validate Dagu YAML configuration."
+        ) from exc
+    class UniqueKeySafeLoader(yaml.SafeLoader):
+        pass
+    def construct_mapping(loader, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return loader.construct_mapping(node, deep=deep)
+    UniqueKeySafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        construct_mapping,
+    )
+    try:
+        parsed = yaml.load(yaml_text, Loader=UniqueKeySafeLoader)
+    except Exception as exc:
+        raise ValueError(f"Invalid YAML in {label}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected YAML mapping at top level of {label}")
+    managed_top = {
+        "host", "port", "base_path", "api_base_path", "api_base_url", "headless",
+        "auth", "paths", "dags", "dags_dir", "data_dir", "log_dir",
+    }
+    def check_nested(mapping, prefix):
+        if not isinstance(mapping, dict):
+            return
+        for k, v in mapping.items():
+            if isinstance(k, str) and k != k.lower():
+                raise ValueError(f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase) in {label}")
+            if isinstance(v, dict):
+                check_nested(v, f"{prefix}.{k}")
+    for k in parsed.keys():
+        if isinstance(k, str) and k.lower() in managed_top and k != k.lower():
+            raise ValueError(f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {label}")
+    check_nested(parsed.get("paths"), "paths")
+    check_nested(parsed.get("auth"), "auth")
+
+# Validate source YAML before modifying so unreadable/corrupt input never replaces dst_path.
+validate_yaml_mapping(raw_text, src_path)
+for sec in ("auth", "paths"):
+    if re.search(rf"(?mi)^{sec}\s*:\s*\{{", raw_text):
+        raise ValueError(f"Refusing flow-style YAML block for '{sec}:' in {src_path}; convert to block-style YAML.")
+if re.search(r"(?mi)^[ \t]+builtin\s*:\s*\{", raw_text):
+    raise ValueError(f"Refusing flow-style YAML block for 'auth.builtin:' in {src_path}; convert to block-style YAML.")
+
+lines = raw_text.splitlines(keepends=True)
+out = []
+skip_indent = None
+for line in lines:
+    stripped = line.strip()
+    if skip_indent is not None:
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" \t"))
+        if indent > skip_indent:
+            continue
+        skip_indent = None
+    m = re.match(r"^([ \t]*)initial_admin\s*:(.*)$", line)
+    if m:
+        rest = m.group(2).strip()
+        if not rest or rest.startswith("#"):
+            skip_indent = len(m.group(1))
+        continue
+    if legacy_token and new_token:
+        line = re.sub(
+            r"^([ \t]*secret_file\s*:\s*)(?:[\"\x27]?)" + re.escape(legacy_token) + r"(?:[\"\x27]?)([ \t]*(?:#.*)?)$",
+            lambda mm: f"{mm.group(1)}\"{new_token}\"{mm.group(2)}",
+            line,
+        )
+    out.append(line)
+
+updated = "".join(out)
+if not updated.strip():
+    raise ValueError(f"Refusing empty output while rewriting {dst_path}")
+validate_yaml_mapping(updated, dst_path)
+
+p = pathlib.PurePosixPath(dst_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    raise ValueError(f"Invalid destination path: {dst_path}")
+is_root = os.geteuid() == 0
+uid = pwd.getpwnam("root").pw_uid if is_root else -1
+gid = grp.getgrnam(group_name).gr_gid if is_root else -1
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        existing_st = os.stat(p.name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None and (not stat.S_ISREG(existing_st.st_mode) or existing_st.st_nlink != 1):
+        raise ValueError(f"Refusing non-regular or hardlinked target file: {dst_path}")
+    tmp_name = ".af-dagu." + secrets.token_hex(12)
+    content = updated.encode("utf-8")
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            if is_root:
+                os.fchown(fd, uid, gid)
+            os.fchmod(fd, 0o640)
+            view = memoryview(content)
+            while view:
+                w = os.write(fd, view)
+                if w <= 0:
+                    raise OSError("short write")
+                view = view[w:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+inject_dagu_initial_admin_atomic() {
+    # Args: "<config_file>" "<username>" "<password_file>" "<token_secret_file>" "<group>"
+    # Reads config_file safely, refuses flow-style auth:/builtin: blocks,
+    # validates auth.mode is builtin (or omitted, which Dagu defaults to builtin),
+    # injects auth.builtin.initial_admin, validates YAML (no duplicate keys),
+    # and atomically replaces config_file.
+    safe_config_python "$1" "$2" "$3" "$4" "$5" <<'PYEOF'
+import contextlib, grp, json, os, pathlib, pwd, re, secrets, stat, sys
+
+cfg_path, username, password_file, token_secret_file, group_name = sys.argv[1:6]
+raw_text = safe_read_text(cfg_path, max_bytes=1024 * 1024)
+if not raw_text.strip():
+    raise ValueError(f"Refusing empty Dagu configuration file: {cfg_path}")
+
+def validate_yaml_mapping(yaml_text, label):
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError(
+            "PyYAML (python3-yaml) is required to safely parse and validate Dagu YAML configuration."
+        ) from exc
+    class UniqueKeySafeLoader(yaml.SafeLoader):
+        pass
+    def construct_mapping(loader, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return loader.construct_mapping(node, deep=deep)
+    UniqueKeySafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        construct_mapping,
+    )
+    try:
+        parsed = yaml.load(yaml_text, Loader=UniqueKeySafeLoader)
+    except Exception as exc:
+        raise ValueError(f"Invalid YAML in {label}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected YAML mapping at top level of {label}")
+    managed_top = {
+        "host", "port", "base_path", "api_base_path", "api_base_url", "headless",
+        "auth", "paths", "dags", "dags_dir", "data_dir", "log_dir",
+    }
+    def check_nested(mapping, prefix):
+        if not isinstance(mapping, dict):
+            return
+        for k, v in mapping.items():
+            if isinstance(k, str) and k != k.lower():
+                raise ValueError(f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase) in {label}")
+            if isinstance(v, dict):
+                check_nested(v, f"{prefix}.{k}")
+    for k in parsed.keys():
+        if isinstance(k, str) and k.lower() in managed_top and k != k.lower():
+            raise ValueError(f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {label}")
+    check_nested(parsed.get("paths"), "paths")
+    check_nested(parsed.get("auth"), "auth")
+
+validate_yaml_mapping(raw_text, cfg_path)
+
+if re.search(r"(?mi)^auth\s*:\s*\{", raw_text):
+    raise ValueError(f"Refusing flow-style YAML block for 'auth:' in {cfg_path}; convert to block-style YAML.")
+
+lines = raw_text.splitlines(keepends=True)
+
+# 1. Strip any existing initial_admin block first.
+cleaned = []
+skip_indent = None
+for line in lines:
+    stripped = line.strip()
+    if skip_indent is not None:
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip(" \t"))
+        if indent > skip_indent:
+            continue
+        skip_indent = None
+    m = re.match(r"^([ \t]*)initial_admin\s*:(.*)$", line)
+    if m:
+        rest = m.group(2).strip()
+        if not rest or rest.startswith("#"):
+            skip_indent = len(m.group(1))
+        continue
+    cleaned.append(line)
+
+# 2. Locate top-level auth: block boundaries, auth.mode, and builtin: line.
+auth_start = None
+auth_end = len(cleaned)
+builtin_idx = None
+builtin_indent = ""
+auth_child_indent = "  "
+auth_mode = ""
+
+for idx, line in enumerate(cleaned):
+    stripped = line.strip()
+    if auth_start is None:
+        if re.match(r"^auth\s*:\s*(?:#.*)?$", line):
+            auth_start = idx
+        continue
+    if not stripped or stripped.startswith("#"):
+        continue
+    if not line[0].isspace():
+        auth_end = idx
+        break
+    if re.match(r"^[ \t]+builtin\s*:\s*\{", line):
+        raise ValueError(f"Refusing flow-style YAML block for 'auth.builtin:' in {cfg_path}; convert to block-style YAML.")
+    mm = re.match(r"^([ \t]+)mode\s*:\s*([^\r\n#]*)", line)
+    if mm and not auth_mode:
+        auth_child_indent = mm.group(1)
+        val = mm.group(2).strip()
+        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+            val = val[1:-1].strip()
+        auth_mode = val
+    bm = re.match(r"^([ \t]+)builtin\s*:\s*(?:#.*)?$", line)
+    if bm and builtin_idx is None:
+        builtin_idx = idx
+        builtin_indent = bm.group(1)
+        auth_child_indent = bm.group(1)
+
+effective_mode = auth_mode if auth_mode else "builtin"
+if effective_mode != "builtin":
+    raise ValueError(f'Refusing to inject initial_admin: auth.mode is {auth_mode!r}, expected "builtin"')
+
+if cleaned and not cleaned[-1].endswith("\n"):
+    cleaned[-1] += "\n"
+
+u_val = json.dumps(username)
+p_val = json.dumps(password_file)
+t_val = json.dumps(token_secret_file)
+
+if auth_start is None:
+    # Omitted auth: defaults to builtin in Dagu v2.30+; append a complete block.
+    snippet = [
+        "\nauth:\n",
+        '  mode: "builtin"\n',
+        "  builtin:\n",
+        "    token:\n",
+        f"      secret_file: {t_val}\n",
+        "    initial_admin:\n",
+        f"      username: {u_val}\n",
+        f"      password_file: {p_val}\n",
+    ]
+    cleaned.extend(snippet)
+elif builtin_idx is not None:
+    if not cleaned[builtin_idx].endswith("\n"):
+        cleaned[builtin_idx] += "\n"
+    ia_indent = builtin_indent + "  "
+    for follow in cleaned[builtin_idx + 1 : auth_end]:
+        fstripped = follow.strip()
+        if not fstripped or fstripped.startswith("#"):
+            continue
+        flead = follow[: len(follow) - len(follow.lstrip(" \t"))]
+        if len(flead) > len(builtin_indent):
+            ia_indent = flead
+        break
+    field_indent = ia_indent + "  "
+    snippet = [
+        f"{ia_indent}initial_admin:\n",
+        f"{field_indent}username: {u_val}\n",
+        f"{field_indent}password_file: {p_val}\n",
+    ]
+    cleaned[builtin_idx + 1 : builtin_idx + 1] = snippet
+else:
+    ia_indent = auth_child_indent + "  "
+    field_indent = ia_indent + "  "
+    snippet = [
+        f"{auth_child_indent}builtin:\n",
+        f"{ia_indent}token:\n",
+        f"{field_indent}secret_file: {t_val}\n",
+        f"{ia_indent}initial_admin:\n",
+        f"{field_indent}username: {u_val}\n",
+        f"{field_indent}password_file: {p_val}\n",
+    ]
+    cleaned[auth_end:auth_end] = snippet
+
+updated = "".join(cleaned)
+validate_yaml_mapping(updated, cfg_path)
+
+p = pathlib.PurePosixPath(cfg_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    raise ValueError(f"Invalid config path: {cfg_path}")
+is_root = os.geteuid() == 0
+uid = pwd.getpwnam("root").pw_uid if is_root else -1
+gid = grp.getgrnam(group_name).gr_gid if is_root else -1
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        existing_st = os.stat(p.name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None and (not stat.S_ISREG(existing_st.st_mode) or existing_st.st_nlink != 1):
+        raise ValueError(f"Refusing non-regular or hardlinked target file: {cfg_path}")
+    tmp_name = ".af-dagu." + secrets.token_hex(12)
+    content = updated.encode("utf-8")
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            if is_root:
+                os.fchown(fd, uid, gid)
+            os.fchmod(fd, 0o640)
+            view = memoryview(content)
+            while view:
+                w = os.write(fd, view)
+                if w <= 0:
+                    raise OSError("short write")
+                view = view[w:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+migrate_legacy_dagu_config_atomic() {
+    # Args: "<legacy_cfg>" "<dst_cfg>" "<token_secret_file>" "<dags_dir>" "<data_dir>" "<logs_dir>" "<group>"
+    # Parses the service-writable legacy config and writes a canonical /etc/dagu/config.yaml
+    # retaining ONLY an allowlist of safe operator keys (host, port, base_path, public_url,
+    # tz, log_format, safe UI display fields), dropping coordinator/tunnel/remote_nodes/
+    # non-builtin auth/paths.* and printing dropped key names to stdout for warning.
+    safe_config_python "$1" "$2" "$3" "$4" "$5" "$6" "$7" <<'PYEOF'
+import contextlib, grp, ipaddress, json, os, pathlib, posixpath, pwd, re, secrets, stat, sys
+
+legacy_path, dst_path, token_file, dags_dir, data_dir, logs_dir, group_name = sys.argv[1:8]
+raw_text = safe_read_text(legacy_path, max_bytes=1024 * 1024)
+if not raw_text.strip():
+    raise ValueError(f"Refusing empty legacy Dagu configuration file: {legacy_path}")
+
+for sec in ("auth", "paths", "ui"):
+    if re.search(rf"(?mi)^{sec}\s*:\s*\{{", raw_text):
+        raise ValueError(f"Refusing flow-style YAML block for '{sec}:' in {legacy_path}; convert to block-style YAML.")
+
+try:
+    import yaml
+except ImportError as exc:
+    raise RuntimeError(
+        "PyYAML (python3-yaml) is required to safely parse and validate Dagu YAML configuration."
+    ) from exc
+
+def validate_yaml_mapping(yaml_text, label):
+    class UniqueKeySafeLoader(yaml.SafeLoader):
+        pass
+    def construct_mapping(loader, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            seen.add(key)
+        return loader.construct_mapping(node, deep=deep)
+    UniqueKeySafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        construct_mapping,
+    )
+    try:
+        parsed = yaml.load(yaml_text, Loader=UniqueKeySafeLoader)
+    except Exception as exc:
+        raise ValueError(f"Invalid YAML in {label}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected YAML mapping at top level of {label}")
+    managed_top = {
+        "host", "port", "base_path", "api_base_path", "api_base_url", "headless",
+        "auth", "paths", "dags", "dags_dir", "data_dir", "log_dir",
+    }
+    def check_nested(mapping, prefix):
+        if not isinstance(mapping, dict):
+            return
+        for k, v in mapping.items():
+            if isinstance(k, str) and k != k.lower():
+                raise ValueError(f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase) in {label}")
+            if isinstance(v, dict):
+                check_nested(v, f"{prefix}.{k}")
+    for k in parsed.keys():
+        if isinstance(k, str) and k.lower() in managed_top and k != k.lower():
+            raise ValueError(f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {label}")
+    check_nested(parsed.get("paths"), "paths")
+    check_nested(parsed.get("auth"), "auth")
+    return parsed
+
+parsed = validate_yaml_mapping(raw_text, legacy_path)
+
+# Refuse legacy migration if any nested paths.* or flat path override differs from defaults.
+def _norm_legacy_path(raw_val, field_name):
+    if any(ord(c) < 32 for c in raw_val):
+        raise ValueError(f"Invalid control character in {field_name} in {legacy_path}")
+    if raw_val.startswith("~") or "$" in raw_val:
+        raise ValueError(f"Refusing unsupported tilde or variable-expanded path for {field_name} in {legacy_path}: {raw_val!r}")
+    if not raw_val.startswith("/"):
+        raise ValueError(f"Refusing unsupported relative path for {field_name} in {legacy_path}: {raw_val!r}")
+    if ".." in [part for part in raw_val.split("/") if part]:
+        raise ValueError(f"Refusing parent-traversal path for {field_name} in {legacy_path}: {raw_val!r}")
+    return posixpath.normpath(raw_val)
+
+expected_legacy_paths = {
+    "paths.dags_dir": posixpath.normpath(dags_dir),
+    "dags": posixpath.normpath(dags_dir),
+    "dags_dir": posixpath.normpath(dags_dir),
+    "paths.data_dir": posixpath.normpath(data_dir),
+    "data_dir": posixpath.normpath(data_dir),
+    "paths.log_dir": posixpath.normpath(logs_dir),
+    "log_dir": posixpath.normpath(logs_dir),
+    "paths.users_dir": posixpath.normpath(posixpath.join(data_dir, "users")),
+    "paths.api_keys_dir": posixpath.normpath(posixpath.join(data_dir, "apikeys")),
+    "paths.workspaces_dir": posixpath.normpath(posixpath.join(data_dir, "workspaces")),
+}
+paths_obj = parsed.get("paths")
+if paths_obj is not None and not isinstance(paths_obj, dict):
+    raise ValueError(f"Invalid non-mapping 'paths:' section in {legacy_path}")
+paths_map = paths_obj if isinstance(paths_obj, dict) else {}
+for pk in ("dags_dir", "data_dir", "log_dir", "users_dir", "api_keys_dir", "workspaces_dir"):
+    pv = paths_map.get(pk)
+    if pv is not None and str(pv).strip():
+        nv = _norm_legacy_path(str(pv).strip(), f"paths.{pk}")
+        if nv != expected_legacy_paths[f"paths.{pk}"]:
+            raise ValueError(
+                f"Refusing to migrate legacy Dagu configuration ({legacy_path}): paths.{pk}={nv!r} differs from default {expected_legacy_paths[f'paths.{pk}']!r}."
+            )
+for fk in ("dags", "dags_dir", "data_dir", "log_dir"):
+    fv = parsed.get(fk)
+    if fv is not None and str(fv).strip():
+        nv = _norm_legacy_path(str(fv).strip(), fk)
+        if nv != expected_legacy_paths[fk]:
+            raise ValueError(
+                f"Refusing to migrate legacy Dagu configuration ({legacy_path}): {fk}={nv!r} differs from default {expected_legacy_paths[fk]!r}."
+            )
+
+# Verify auth.mode == "builtin" explicitly on legacy config.
+auth_obj = parsed.get("auth")
+auth_mode = ""
+if isinstance(auth_obj, dict) and auth_obj.get("mode") is not None:
+    auth_mode = str(auth_obj.get("mode")).strip()
+if auth_mode != "builtin":
+    raise ValueError(
+        f'Refusing to migrate legacy Dagu configuration ({legacy_path}): auth.mode must be "builtin" (got {auth_mode!r}).'
+    )
+
+SAFE_TOP_KEYS = {
+    "host",
+    "port",
+    "base_path",
+    "public_url",
+    "tz",
+    "log_format",
+    "navbar_color",
+    "navbar_title",
+    "max_dashboard_page_limit",
+    "latest_status_today",
+    "log_encoding_charset",
+    "ui",
+}
+SAFE_FLAT_UI_KEYS = {
+    "navbar_color",
+    "navbar_title",
+    "max_dashboard_page_limit",
+    "latest_status_today",
+    "log_encoding_charset",
+}
+# Upstream UIDef (internal/cmn/config/definition.go) does NOT include latest_status_today.
+SAFE_UI_KEYS = {
+    "navbar_color",
+    "navbar_title",
+    "max_dashboard_page_limit",
+    "log_encoding_charset",
+}
+EXPECTED_MANAGED_KEYS = {
+    "auth",
+    "paths",
+    "check_updates",
+    "allow_web_upgrade",
+    "skip_examples",
+    "ip_access",
+}
+
+dropped_keys = []
+for key in parsed.keys():
+    if key not in SAFE_TOP_KEYS and key not in EXPECTED_MANAGED_KEYS:
+        dropped_keys.append(str(key))
+if isinstance(auth_obj, dict):
+    for akey in auth_obj.keys():
+        if akey not in ("mode", "builtin"):
+            dropped_keys.append(f"auth.{akey}")
+    builtin_obj = auth_obj.get("builtin")
+    if isinstance(builtin_obj, dict):
+        for bkey in builtin_obj.keys():
+            if bkey not in ("token", "initial_admin"):
+                dropped_keys.append(f"auth.builtin.{bkey}")
+if isinstance(parsed.get("paths"), dict):
+    for pkey in parsed["paths"].keys():
+        if pkey not in ("dags_dir", "data_dir", "log_dir"):
+            dropped_keys.append(f"paths.{pkey}")
+
+# Sanitize allowlisted fields
+raw_host = str(parsed.get("host", "") or "").strip()
+host_val = "127.0.0.1"
+if raw_host:
+    cand = raw_host[1:-1] if (raw_host.startswith("[") and raw_host.endswith("]")) else raw_host
+    try:
+        addr = ipaddress.ip_address(cand)
+        host_val = addr.compressed if addr.is_loopback else "127.0.0.1"
+    except ValueError:
+        if cand.lower() == "localhost":
+            host_val = "localhost"
+        else:
+            host_val = "127.0.0.1"
+
+raw_port = parsed.get("port")
+port_val = 8462
+if raw_port is not None and str(raw_port).strip() != "":
+    pstr = str(raw_port).strip()
+    if not pstr.isdigit() or not (1024 <= int(pstr) <= 65535):
+        raise ValueError(f"Invalid port in legacy config {legacy_path}: {raw_port!r}")
+    port_val = int(pstr)
+
+out_lines = [
+    "# Migrated and managed by AetherFlow (dagu) from allowlisted legacy settings.",
+    f"host: {json.dumps(host_val)}",
+    f"port: {port_val}",
+]
+
+raw_base_path = str(parsed.get("base_path", "") or "").strip()
+if raw_base_path:
+    if any(ord(c) < 32 or c.isspace() for c in raw_base_path) or "://" in raw_base_path or "?" in raw_base_path or "#" in raw_base_path or ".." in raw_base_path.split("/"):
+        dropped_keys.append("base_path")
+        out_lines.append('base_path: ""')
+    else:
+        norm_bp = "/" + "/".join(seg for seg in raw_base_path.strip("/").split("/") if seg)
+        if norm_bp == "/":
+            norm_bp = ""
+        out_lines.append(f"base_path: {json.dumps(norm_bp)}")
+else:
+    out_lines.append('base_path: ""')
+
+raw_pub = str(parsed.get("public_url", "") or "").strip()
+if raw_pub:
+    if re.fullmatch(r"https?://[^\s\x00-\x1f]{1,512}", raw_pub):
+        out_lines.append(f"public_url: {json.dumps(raw_pub)}")
+    else:
+        dropped_keys.append("public_url")
+
+raw_tz = str(parsed.get("tz", "") or "").strip()
+if raw_tz:
+    if re.fullmatch(r"[A-Za-z0-9._/+-]{1,64}", raw_tz):
+        out_lines.append(f"tz: {json.dumps(raw_tz)}")
+    else:
+        dropped_keys.append("tz")
+
+raw_lf = str(parsed.get("log_format", "") or "").strip()
+if raw_lf in ("json", "text"):
+    out_lines.append(f"log_format: {json.dumps(raw_lf)}")
+elif raw_lf:
+    dropped_keys.append("log_format")
+
+def sanitize_ui_value(key, val):
+    if val is None:
+        return None
+    if key == "max_dashboard_page_limit":
+        s = str(val).strip()
+        if s.isdigit() and 1 <= int(s) <= 1000:
+            return str(int(s))
+        return None
+    if key == "latest_status_today":
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        s = str(val).strip().lower()
+        if s in ("true", "false"):
+            return s
+        return None
+    s = str(val).strip()
+    if not s or len(s) > 128 or any(ord(c) < 32 for c in s):
+        return None
+    return json.dumps(s)
+
+for flat_ui_key in sorted(SAFE_FLAT_UI_KEYS):
+    if flat_ui_key in parsed:
+        rendered = sanitize_ui_value(flat_ui_key, parsed[flat_ui_key])
+        if rendered is not None:
+            out_lines.append(f"{flat_ui_key}: {rendered}")
+
+ui_obj = parsed.get("ui")
+if isinstance(ui_obj, dict):
+    ui_lines = []
+    for ukey, uval in ui_obj.items():
+        if ukey not in SAFE_UI_KEYS:
+            dropped_keys.append(f"ui.{ukey}")
+            continue
+        rendered = sanitize_ui_value(ukey, uval)
+        if rendered is not None:
+            ui_lines.append(f"  {ukey}: {rendered}")
+    if ui_lines:
+        out_lines.append("ui:")
+        out_lines.extend(ui_lines)
+
+out_lines.extend([
+    "check_updates: false",
+    "allow_web_upgrade: false",
+    "skip_examples: true",
+    "",
+    "paths:",
+    f"  dags_dir: {json.dumps(dags_dir)}",
+    f"  data_dir: {json.dumps(data_dir)}",
+    f"  log_dir: {json.dumps(logs_dir)}",
+    "",
+    "ip_access:",
+    "  trusted_proxies:",
+    '    - "127.0.0.1"',
+    '    - "::1"',
+    "",
+    "coordinator:",
+    "  enabled: false",
+    "",
+    "auth:",
+    '  mode: "builtin"',
+    "  builtin:",
+    "    token:",
+    f"      secret_file: {json.dumps(token_file)}",
+])
+
+updated = "\n".join(out_lines) + "\n"
+validate_yaml_mapping(updated, dst_path)
+
+p = pathlib.PurePosixPath(dst_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    raise ValueError(f"Invalid destination path: {dst_path}")
+is_root = os.geteuid() == 0
+uid = pwd.getpwnam("root").pw_uid if is_root else -1
+gid = grp.getgrnam(group_name).gr_gid if is_root else -1
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        existing_st = os.stat(p.name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None and (not stat.S_ISREG(existing_st.st_mode) or existing_st.st_nlink != 1):
+        raise ValueError(f"Refusing non-regular or hardlinked target file: {dst_path}")
+    tmp_name = ".af-dagu." + secrets.token_hex(12)
+    content = updated.encode("utf-8")
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            if is_root:
+                os.fchown(fd, uid, gid)
+            os.fchmod(fd, 0o640)
+            view = memoryview(content)
+            while view:
+                w = os.write(fd, view)
+                if w <= 0:
+                    raise OSError("short write")
+                view = view[w:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+
+for dk in sorted(set(dropped_keys)):
+    print(dk)
+PYEOF
+}
+
+chown_dagu_data_tree_safe() {
+    # Iteratively sets ownership on APP_DATA_DIR using O_DIRECTORY|O_NOFOLLOW traversal
+    # with O(1) open file descriptors (no RecursionError or EMFILE on deep trees) and
+    # skips symlinks, special files, and hardlinked regular files (st_nlink > 1).
+    # Prints the number of skipped hardlinked files to stdout.
+    python3 -I - "$1" "$2" "$3" <<'PYEOF'
+import errno, grp, os, pathlib, pwd, stat, sys
+
+root_path, owner, group = sys.argv[1:4]
+p = pathlib.PurePosixPath(root_path)
+if not p.is_absolute() or ".." in p.parts:
+    sys.stderr.write(f"Invalid data directory path: {root_path}\n")
+    raise SystemExit(1)
+
+is_root = os.geteuid() == 0
+uid = pwd.getpwnam(owner).pw_uid if is_root else -1
+gid = grp.getgrnam(group).gr_gid if is_root else -1
+
+root_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"Refusing symlink or non-directory in data tree: {root_path}\n")
+                raise SystemExit(1)
+            raise
+        os.close(root_fd)
+        root_fd = child
+
+    skipped_hardlinks = []
+
+    def open_rel_dir_nofollow(rel_parts):
+        cur = os.dup(root_fd)
+        try:
+            for comp in rel_parts:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                os.close(cur)
+                cur = nxt
+            return cur
+        except Exception:
+            os.close(cur)
+            raise
+
+    # Explicit iterative stack of relative path tuples (keeps <= 3 FDs open at any depth).
+    stack = [()]
+    while stack:
+        rel_parts = stack.pop()
+        try:
+            dir_fd = open_rel_dir_nofollow(rel_parts)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+                continue
+            raise
+        try:
+            if is_root:
+                os.fchown(dir_fd, uid, gid)
+            rel_prefix = "/".join(rel_parts)
+            entries = os.listdir(dir_fd)
+            sub_dirs = []
+            for name in entries:
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    sub_dirs.append(rel_parts + (name,))
+                elif stat.S_ISREG(st.st_mode):
+                    if st.st_nlink > 1:
+                        skipped_hardlinks.append(rel)
+                        continue
+                    try:
+                        ffd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+                    except OSError as exc:
+                        if exc.errno in (errno.ELOOP, errno.ENOENT):
+                            continue
+                        raise
+                    try:
+                        fst = os.fstat(ffd)
+                        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                            if stat.S_ISREG(fst.st_mode) and fst.st_nlink > 1:
+                                skipped_hardlinks.append(rel)
+                            continue
+                        if is_root:
+                            os.fchown(ffd, uid, gid)
+                    finally:
+                        os.close(ffd)
+            stack.extend(reversed(sub_dirs))
+        finally:
+            os.close(dir_fd)
+
+    for item in skipped_hardlinks:
+        sys.stderr.write(f"Skipped hardlinked regular file in {root_path}: {item}\n")
+    print(len(skipped_hardlinks))
+finally:
+    os.close(root_fd)
+PYEOF
+}
+
+measure_dagu_auth_state_kb() {
+    # Measures total KB of existing auth state subtrees without following symlinks.
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+total_bytes = 0
+seen = set()
+for raw_path in sys.argv[1:]:
+    if not raw_path or raw_path in seen:
+        continue
+    seen.add(raw_path)
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"Invalid auth state path: {raw_path}\n")
+        raise SystemExit(1)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        missing = False
+        for comp in p.parts[1:]:
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                missing = True
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory in auth state path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+        if missing:
+            continue
+        stack = [fd]
+        fd = -1
+        while stack:
+            cur = stack.pop()
+            try:
+                for name in os.listdir(cur):
+                    st = os.stat(name, dir_fd=cur, follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode):
+                        sys.stderr.write(f"Refusing symlink inside auth state subtree: {raw_path}/{name}\n")
+                        raise SystemExit(1)
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur))
+                    elif stat.S_ISREG(st.st_mode):
+                        total_bytes += st.st_size
+            finally:
+                os.close(cur)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+print((total_bytes + 1023) // 1024)
+PYEOF
+}
+
+snapshot_dagu_auth_state() {
+    # Args: "<snapshot_dir>" "<confined_root>" "<subtree1>" ["<subtree2>" ...]
+    # Snapshots small auth subtrees (data/users, data/auth, data/apikeys) with
+    # O_NOFOLLOW, refusing any path outside confined_root, and records
+    # ownership/modes in manifest.json.
+    python3 -I - "$@" <<'PYEOF'
+import errno, json, os, pathlib, posixpath, shutil, stat, sys
+
+snapshot_dir = pathlib.Path(sys.argv[1])
+confined_root = posixpath.normpath(sys.argv[2])
+targets = []
+for raw in sys.argv[3:]:
+    if raw and raw not in targets:
+        p = pathlib.PurePosixPath(raw)
+        norm = posixpath.normpath(raw)
+        if not p.is_absolute() or ".." in p.parts or norm == confined_root or not norm.startswith(confined_root + "/"):
+            raise ValueError(f"Refusing auth state snapshot path outside {confined_root}: {raw}")
+        targets.append(raw)
+
+snapshot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+os.chmod(snapshot_dir, 0o700)
+
+manifest = {"subtrees": []}
+
+def open_dir_nofollow_with_parents(raw_path):
+    p = pathlib.PurePosixPath(raw_path)
+    root_p = pathlib.PurePosixPath(confined_root)
+    if not p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Invalid auth state path: {raw_path}")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    parent_metas = []
+    root_len = len(root_p.parts)
+    try:
+        parts = p.parts
+        for idx, comp in enumerate(parts[1:], start=1):
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                os.close(fd)
+                return None, parent_metas
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"Refusing symlink or non-directory at {raw_path}") from exc
+                raise
+            os.close(fd)
+            fd = child
+            # Record metadata for interior parent dirs strictly between confined_root and target leaf.
+            if root_len <= idx < len(parts) - 1:
+                pst = os.fstat(fd)
+                parent_metas.append({
+                    "name": comp,
+                    "mode": stat.S_IMODE(pst.st_mode),
+                    "uid": pst.st_uid,
+                    "gid": pst.st_gid,
+                })
+        return fd, parent_metas
+    except Exception:
+        os.close(fd)
+        raise
+
+def copy_tree_nofollow(src_fd, dst_path, rel_prefix, entries):
+    dst_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name in sorted(os.listdir(src_fd)):
+        rel = f"{rel_prefix}/{name}" if rel_prefix else name
+        st = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink inside auth state subtree: {rel}")
+        if stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd)
+            try:
+                fst = os.fstat(sub_fd)
+                entries.append({
+                    "rel": rel,
+                    "kind": "dir",
+                    "mode": stat.S_IMODE(fst.st_mode),
+                    "uid": fst.st_uid,
+                    "gid": fst.st_gid,
+                })
+                copy_tree_nofollow(sub_fd, dst_path / name, rel, entries)
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(st.st_mode):
+            if st.st_nlink > 1:
+                raise ValueError(f"Refusing hardlinked file inside auth state subtree: {rel}")
+            ffd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=src_fd)
+            try:
+                fst = os.fstat(ffd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
+                    raise ValueError(f"Refusing non-regular or hardlinked file inside auth state subtree: {rel}")
+                out_file = dst_path / name
+                with os.fdopen(os.dup(ffd), "rb") as src_fh:
+                    ofd = os.open(str(out_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    try:
+                        with os.fdopen(ofd, "wb") as dst_fh:
+                            shutil.copyfileobj(src_fh, dst_fh)
+                            dst_fh.flush()
+                            os.fsync(dst_fh.fileno())
+                    except Exception:
+                        raise
+                entries.append({
+                    "rel": rel,
+                    "kind": "file",
+                    "mode": stat.S_IMODE(fst.st_mode),
+                    "uid": fst.st_uid,
+                    "gid": fst.st_gid,
+                })
+            finally:
+                os.close(ffd)
+
+for idx, target in enumerate(targets):
+    src_fd, parent_metas = open_dir_nofollow_with_parents(target)
+    if src_fd is None:
+        manifest["subtrees"].append({
+            "index": idx,
+            "target": target,
+            "existed": False,
+        })
+        continue
+    try:
+        root_st = os.fstat(src_fd)
+        entries = []
+        dst_sub = snapshot_dir / f"subtree-{idx}"
+        copy_tree_nofollow(src_fd, dst_sub, "", entries)
+        manifest["subtrees"].append({
+            "index": idx,
+            "target": target,
+            "existed": True,
+            "mode": stat.S_IMODE(root_st.st_mode),
+            "uid": root_st.st_uid,
+            "gid": root_st.st_gid,
+            "parents": parent_metas,
+            "entries": entries,
+        })
+    finally:
+        os.close(src_fd)
+
+manifest_path = snapshot_dir / "manifest.json"
+mfd = os.open(str(manifest_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(mfd, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+except Exception:
+    raise
+PYEOF
+}
+
+restore_dagu_auth_state() {
+    # Args: "<snapshot_dir>" "<confined_root>"
+    # Restores snapshotted auth subtrees preserving ownership and permissions,
+    # refusing any manifest target outside confined_root.
+    python3 -I - "$1" "$2" <<'PYEOF'
+import contextlib, errno, json, os, pathlib, posixpath, secrets, shutil, stat, sys
+
+snapshot_dir = pathlib.Path(sys.argv[1])
+confined_root = posixpath.normpath(sys.argv[2])
+manifest_path = snapshot_dir / "manifest.json"
+if not manifest_path.is_file():
+    raise SystemExit(0)
+
+is_root = os.geteuid() == 0
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+def open_parent_nofollow(target_path, create_missing=False, parent_metas=None):
+    p = pathlib.PurePosixPath(target_path)
+    root_p = pathlib.PurePosixPath(confined_root)
+    if not p.is_absolute() or ".." in p.parts or not p.name:
+        raise ValueError(f"Invalid restore target: {target_path}")
+    norm = posixpath.normpath(target_path)
+    if norm == confined_root or not norm.startswith(confined_root + "/"):
+        raise ValueError(f"Refusing auth state restore target outside {confined_root}: {target_path}")
+    root_parts = root_p.parts[1:]
+    rel_parent_parts = p.parts[len(root_p.parts) : -1]
+    meta_list = list(parent_metas or [])
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # Walk up to confined_root strictly without creating missing ancestors.
+        for comp in root_parts:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        # Walk interior parents inside confined_root.
+        for idx, comp in enumerate(rel_parent_parts):
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if not create_missing:
+                    raise
+                if idx >= len(meta_list) or meta_list[idx].get("name") != comp:
+                    raise ValueError(
+                        f"Refusing to create missing parent directory '{comp}' for {target_path} without recorded ownership/mode metadata."
+                    )
+                pmeta = meta_list[idx]
+                os.mkdir(comp, 0o700, dir_fd=fd)
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    if is_root:
+                        os.fchown(child, int(pmeta["uid"]), int(pmeta["gid"]))
+                    os.fchmod(child, int(pmeta["mode"]))
+                except Exception:
+                    os.close(child)
+                    raise
+            os.close(fd)
+            fd = child
+        return fd, p.name
+    except Exception:
+        os.close(fd)
+        raise
+
+def safe_rmtree_dirfd(parent_fd, name):
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        os.unlink(name, dir_fd=parent_fd)
+        return
+    dfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        for child in os.listdir(dfd):
+            safe_rmtree_dirfd(dfd, child)
+    finally:
+        os.close(dfd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+for item in manifest.get("subtrees", []):
+    target = item["target"]
+    p = pathlib.PurePosixPath(target)
+    if not item.get("existed", False):
+        # Subtree did not exist before update; remove if created during failed update
+        # without ever creating missing parent directories.
+        try:
+            parent_fd, leaf = open_parent_nofollow(target, create_missing=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+        try:
+            safe_rmtree_dirfd(parent_fd, leaf)
+        finally:
+            os.close(parent_fd)
+        continue
+
+    src_sub = snapshot_dir / f"subtree-{item['index']}"
+    parent_fd, leaf = open_parent_nofollow(target, create_missing=True, parent_metas=item.get("parents"))
+    stage_name = f".{leaf}.af-restore.{secrets.token_hex(8)}"
+    prev_name = f".{leaf}.af-prev.{secrets.token_hex(8)}"
+    try:
+        os.mkdir(stage_name, 0o700, dir_fd=parent_fd)
+        stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            # Create directories first, then copy files, preserving mode and ownership.
+            entries = item.get("entries", [])
+            for ent in entries:
+                if ent["kind"] != "dir":
+                    continue
+                rel_parts = pathlib.PurePosixPath(ent["rel"]).parts
+                cur = stage_fd
+                opened = []
+                try:
+                    for comp in rel_parts[:-1]:
+                        nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                        opened.append(nxt)
+                        cur = nxt
+                    os.mkdir(rel_parts[-1], 0o700, dir_fd=cur)
+                    dfd = os.open(rel_parts[-1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                    try:
+                        if is_root:
+                            os.fchown(dfd, ent["uid"], ent["gid"])
+                        os.fchmod(dfd, ent["mode"])
+                    finally:
+                        os.close(dfd)
+                finally:
+                    for ofd in reversed(opened):
+                        os.close(ofd)
+
+            for ent in entries:
+                if ent["kind"] != "file":
+                    continue
+                rel_parts = pathlib.PurePosixPath(ent["rel"]).parts
+                cur = stage_fd
+                opened = []
+                try:
+                    for comp in rel_parts[:-1]:
+                        nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                        opened.append(nxt)
+                        cur = nxt
+                    src_file = src_sub.joinpath(*rel_parts)
+                    data = src_file.read_bytes()
+                    ffd = os.open(rel_parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=cur)
+                    try:
+                        view = memoryview(data)
+                        while view:
+                            w = os.write(ffd, view)
+                            if w <= 0:
+                                raise OSError("short write")
+                            view = view[w:]
+                        if is_root:
+                            os.fchown(ffd, ent["uid"], ent["gid"])
+                        os.fchmod(ffd, ent["mode"])
+                        os.fsync(ffd)
+                    finally:
+                        os.close(ffd)
+                finally:
+                    for ofd in reversed(opened):
+                        os.close(ofd)
+
+            if is_root:
+                os.fchown(stage_fd, item["uid"], item["gid"])
+            os.fchmod(stage_fd, item["mode"])
+        finally:
+            os.close(stage_fd)
+
+        had_existing = False
+        try:
+            os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+            had_existing = True
+        except FileNotFoundError:
+            had_existing = False
+
+        if had_existing:
+            os.rename(leaf, prev_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        try:
+            os.rename(stage_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except Exception:
+            if had_existing:
+                with contextlib.suppress(OSError):
+                    os.rename(prev_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            raise
+        if had_existing:
+            safe_rmtree_dirfd(parent_fd, prev_name)
+    except Exception:
+        with contextlib.suppress(OSError):
+            safe_rmtree_dirfd(parent_fd, stage_name)
+        raise
+    finally:
+        os.close(parent_fd)
+PYEOF
+}
+
+safe_unlink_regular_file() {
+    python3 -I - "$1" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+raw_path = sys.argv[1]
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    sys.stderr.write(f"Invalid unlink path: {raw_path}\n")
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            raise SystemExit(0)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"Refusing symlink ancestor while scrubbing: {raw_path}\n")
+                raise SystemExit(1)
+            raise
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        st = os.stat(p.name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        sys.stderr.write(f"Refusing to unlink non-regular file or symlink: {raw_path}\n")
+        raise SystemExit(1)
+    os.unlink(p.name, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+validate_dagu_group_exclusive() {
+    local group_name="$1" gid="$2" allowed_user="${3:-}"
+    local group_entry members member passwd_all p_user p_gid
+    group_entry="$(LC_ALL=C getent group "$group_name" 2>/dev/null || true)"
+    if [[ -z "$group_entry" ]]; then
+        return 0
+    fi
+    members="$(printf '%s\n' "$group_entry" | cut -d: -f4)"
+    if [[ -n "$members" ]]; then
+        local IFS=','
+        for member in $members; do
+            [[ -n "$member" ]] || continue
+            if [[ -z "$allowed_user" || "$member" != "$allowed_user" ]]; then
+                print_error "Refusing to adopt pre-existing group '${group_name}': group already has member '${member}'."
+                exit 1
+            fi
+        done
+    fi
+    if ! passwd_all="$(LC_ALL=C getent passwd 2>/dev/null)"; then
+        print_error "Refusing to adopt pre-existing group '${group_name}': unable to enumerate passwd entries to verify primary-group ownership."
+        exit 1
+    fi
+    while IFS=: read -r p_user _ _ p_gid _; do
+        [[ -n "$p_user" ]] || continue
+        if [[ "$p_gid" == "$gid" && ( -z "$allowed_user" || "$p_user" != "$allowed_user" ) ]]; then
+            print_error "Refusing to adopt pre-existing group '${group_name}' (gid=${gid}): it is the primary group of user '${p_user}'."
+            exit 1
+        fi
+    done <<< "$passwd_all"
+}
+
+validate_existing_dagu_account() {
+    local passwd_entry uid gid group_entry primary_group all_groups
+    ACCOUNT_PREEXISTED=false
+    GROUP_PREEXISTED=false
+    passwd_entry="$(LC_ALL=C getent passwd "$APP_USER" 2>/dev/null || true)"
+    if [[ -z "$passwd_entry" ]]; then
+        group_entry="$(LC_ALL=C getent group "$APP_GROUP" 2>/dev/null || true)"
+        if [[ -n "$group_entry" ]]; then
+            GROUP_PREEXISTED=true
+            gid="$(printf '%s\n' "$group_entry" | cut -d: -f3)"
+            if [[ ! "$gid" =~ ^[0-9]+$ ]] || (( 10#$gid < 1 || 10#$gid > 999 )); then
+                print_error "Refusing to adopt pre-existing non-system group '${APP_GROUP}' (gid=${gid:-unknown})."
+                exit 1
+            fi
+            validate_dagu_group_exclusive "$APP_GROUP" "$gid" ""
+        fi
+        return 0
+    fi
+
+    ACCOUNT_PREEXISTED=true
+    uid="$(printf '%s\n' "$passwd_entry" | cut -d: -f3)"
+    if [[ ! "$uid" =~ ^[0-9]+$ ]] || (( 10#$uid < 1 || 10#$uid > 999 )); then
+        print_error "Refusing to adopt pre-existing non-system account '${APP_USER}' (uid=${uid:-unknown}; system uid 1-999 required)."
+        exit 1
+    fi
+    group_entry="$(LC_ALL=C getent group "$APP_GROUP" 2>/dev/null || true)"
+    if [[ -z "$group_entry" ]]; then
+        print_error "Refusing to adopt existing account '${APP_USER}': required group '${APP_GROUP}' does not exist."
+        exit 1
+    fi
+    GROUP_PREEXISTED=true
+    gid="$(printf '%s\n' "$group_entry" | cut -d: -f3)"
+    if [[ ! "$gid" =~ ^[0-9]+$ ]] || (( 10#$gid < 1 || 10#$gid > 999 )); then
+        print_error "Refusing to adopt existing account '${APP_USER}': group '${APP_GROUP}' is not a system group (gid=${gid:-unknown})."
+        exit 1
+    fi
+    validate_dagu_group_exclusive "$APP_GROUP" "$gid" "$APP_USER"
+    primary_group="$(LC_ALL=C id -gn "$APP_USER" 2>/dev/null || true)"
+    if [[ "$primary_group" != "$APP_GROUP" ]]; then
+        print_error "Refusing to adopt existing account '${APP_USER}': primary group is '${primary_group:-unknown}', expected '${APP_GROUP}'."
+        exit 1
+    fi
+    all_groups="$(LC_ALL=C id -Gn "$APP_USER" 2>/dev/null || true)"
+    if [[ "$all_groups" != "$APP_GROUP" ]]; then
+        print_error "Refusing to adopt existing account '${APP_USER}': unexpected supplementary groups (${all_groups:-unknown})."
+        exit 1
+    fi
+}
+
+check_no_conflicting_upstream_dagu() {
+    # Refuse silently adopting an upstream Dagu installation (deb package,
+    # upstream dagu.service, or any other systemd unit referencing /var/lib/dagu).
+    if LC_ALL=C dpkg -s dagu >/dev/null 2>&1; then
+        print_error "Refusing to adopt an upstream Debian/Ubuntu 'dagu' package (dpkg -s dagu succeeded). Remove/purge the upstream package before installing AetherFlow-managed Dagu."
+        exit 1
+    fi
+
+    local show_out="" load_state="" active_state="" line=""
+    show_out="$(LC_ALL=C systemctl show --property=LoadState --property=ActiveState -- dagu.service 2>/dev/null || true)"
+    while IFS= read -r line; do
+        case "$line" in
+            LoadState=*) load_state="${line#LoadState=}" ;;
+            ActiveState=*) active_state="${line#ActiveState=}" ;;
+        esac
+    done <<< "$show_out"
+    if [[ "$load_state" == "loaded" || "$active_state" == "active" || "$active_state" == "activating" ]]; then
+        print_error "Refusing to adopt an existing upstream Dagu systemd unit (dagu.service is ${load_state:-unknown}/${active_state:-unknown}). Remove or migrate upstream dagu.service before installing AetherFlow-managed Dagu."
+        exit 1
+    fi
+
+    local search_dirs="${AF_DAGU_UNIT_SEARCH_DIRS:-/etc/systemd/system:/run/systemd/system:/usr/local/lib/systemd/system:/usr/lib/systemd/system:/lib/systemd/system}"
+    local conflict_unit=""
+    if ! conflict_unit="$(python3 -I - "$APP_DATA_DIR" "${SERVICE_NAME}.service" "$search_dirs" <<'PYEOF'
+import os, pathlib, re, stat, sys
+
+data_dir, own_unit, search_dirs_raw = sys.argv[1:4]
+own_dropin = own_unit + ".d"
+pattern = re.compile(rf'(?:^|[=\s:"\x27])-?{re.escape(data_dir)}(?:/|$|[\s:"\x27])')
+
+def scan_file(path_obj):
+    try:
+        st = os.lstat(path_obj)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return False
+        with open(path_obj, "r", encoding="utf-8", errors="ignore") as fh:
+            content = fh.read(131072)
+    except OSError:
+        return False
+    for raw_ln in content.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith(("#", ";")):
+            continue
+        if pattern.search(ln):
+            return True
+    return False
+
+for d in search_dirs_raw.split(":"):
+    if not d:
+        continue
+    base = pathlib.Path(d)
+    if not base.is_dir():
+        continue
+    try:
+        entries = sorted(base.iterdir())
+    except OSError:
+        continue
+    for entry in entries:
+        name = entry.name
+        if name == own_unit or name == own_dropin:
+            continue
+        if name.endswith(".service") and scan_file(entry):
+            print(str(entry))
+            raise SystemExit(2)
+        if name.endswith(".service.d") and entry.is_dir() and not entry.is_symlink():
+            try:
+                dropins = sorted(entry.iterdir())
+            except OSError:
+                continue
+            for sub in dropins:
+                if sub.name.endswith(".conf") and scan_file(sub):
+                    print(str(sub))
+                    raise SystemExit(2)
+PYEOF
+    )"; then
+        print_error "Refusing to adopt ${APP_DATA_DIR}: another systemd unit (${conflict_unit:-unknown}) already references ${APP_DATA_DIR}. Stop and remove the conflicting unit before installing AetherFlow-managed Dagu."
+        exit 1
+    fi
+}
+
+verify_dagu_listener_and_stability() {
+    # Args: "<unit>" "<port>" "<effective_host>"
+    # Proves the unit is active with NRestarts==0 and owns the TCP LISTEN socket
+    # on <port> (preventing a foreign listener on loopback from spoofing readiness).
+    # Prints the verified connect IP address (e.g. 127.0.0.1, ::1, or exact bound IP)
+    # to stdout so subsequent auth API calls never rely on DNS.
+    local unit="$1" port="$2" effective_host="${3:-127.0.0.1}"
+    local show_out="" main_pid="" cgroup="" n_restarts="" line="" verified_ip=""
+    if ! systemctl is-active --quiet "$unit"; then
+        print_error "Service ${unit} is not active after readiness verification."
+        return 1
+    fi
+    show_out="$(LC_ALL=C systemctl show --property=MainPID --property=ControlGroup --property=NRestarts -- "$unit" 2>/dev/null || true)"
+    while IFS= read -r line; do
+        case "$line" in
+            MainPID=*) main_pid="${line#MainPID=}" ;;
+            ControlGroup=*) cgroup="${line#ControlGroup=}" ;;
+            NRestarts=*) n_restarts="${line#NRestarts=}" ;;
+        esac
+    done <<< "$show_out"
+    if [[ ! "$n_restarts" =~ ^[0-9]+$ || "$n_restarts" != "0" ]]; then
+        print_error "Service ${unit} restarted unexpectedly during startup (NRestarts=${n_restarts:-unknown})."
+        return 1
+    fi
+    if [[ ! "$main_pid" =~ ^[0-9]+$ ]] || (( 10#$main_pid <= 1 )); then
+        print_error "Service ${unit} has invalid MainPID=${main_pid:-missing} after readiness verification."
+        return 1
+    fi
+    if ! verified_ip="$(python3 -I - "$port" "$main_pid" "$cgroup" "$effective_host" <<'PYEOF'
+import ipaddress, os, pathlib, struct, sys
+
+port_str, main_pid_str, cgroup, effective_host = sys.argv[1:5]
+port = int(port_str)
+if not (1 <= port <= 65535):
+    raise SystemExit(1)
+
+proc_env = os.environ.get("AF_PROC_ROOT")
+proc_root = pathlib.Path(proc_env if proc_env else "/proc")
+cgroup_env = os.environ.get("AF_CGROUP_ROOT")
+allowed_pids = set()
+
+if cgroup and cgroup.startswith("/") and ".." not in pathlib.PurePosixPath(cgroup).parts:
+    if cgroup_env or not proc_env or proc_env == "/proc":
+        cg_base = pathlib.Path(cgroup_env if cgroup_env else "/sys/fs/cgroup")
+        cg_procs = cg_base / cgroup.lstrip("/") / "cgroup.procs"
+        try:
+            for raw in cg_procs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = raw.strip()
+                if s.isdigit() and int(s) > 1:
+                    allowed_pids.add(int(s))
+        except OSError:
+            pass
+
+root_pid = int(main_pid_str)
+if (proc_root / str(root_pid)).is_dir():
+    allowed_pids.add(root_pid)
+    children_by_ppid = {}
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid_val = int(entry.name)
+            try:
+                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat_text[rparen + 2 :].split()
+            if len(fields) >= 2 and fields[1].isdigit():
+                children_by_ppid.setdefault(int(fields[1]), []).append(pid_val)
+    except OSError:
+        pass
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        for child in children_by_ppid.get(cur, ()):
+            if child not in allowed_pids:
+                allowed_pids.add(child)
+                stack.append(child)
+
+if not allowed_pids:
+    sys.stderr.write(f"No live process found for MainPID={root_pid} under {proc_root}\n")
+    raise SystemExit(1)
+
+port_hex = f"{port:04X}"
+expected_addr = None
+accept_any_addr = False
+accept_loopback = False
+
+host_clean = effective_host.strip("[]") if effective_host else "127.0.0.1"
+if host_clean in ("", "*", "0.0.0.0", "::", "localhost"):
+    accept_loopback = True
+else:
+    try:
+        expected_addr = ipaddress.ip_address(host_clean)
+        if expected_addr.is_unspecified or expected_addr.is_loopback:
+            accept_loopback = True
+    except ValueError:
+        accept_any_addr = True
+
+def parse_proc_ip(ip_hex, is_v6):
+    try:
+        if not is_v6:
+            if len(ip_hex) != 8:
+                return None
+            return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+        if len(ip_hex) != 32:
+            return None
+        words = [int(ip_hex[i : i + 8], 16) for i in range(0, 32, 8)]
+        return ipaddress.IPv6Address(struct.pack("=4I", *words))
+    except ValueError:
+        return None
+
+def canonical_addr(addr):
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+def addr_matches(addr):
+    canon = canonical_addr(addr)
+    if accept_any_addr:
+        return True
+    if canon.is_unspecified:
+        return True
+    if expected_addr is not None and canon == expected_addr:
+        return True
+    if accept_loopback and canon.is_loopback:
+        return True
+    return False
+
+def connect_ip_for(addr):
+    canon = canonical_addr(addr)
+    if canon.is_unspecified:
+        return "::1" if isinstance(canon, ipaddress.IPv6Address) else "127.0.0.1"
+    return canon.compressed
+
+listener_by_inode = {}
+for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
+    table_path = proc_root / "net" / table_name
+    try:
+        lines = table_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+    except OSError:
+        continue
+    for raw_ln in lines:
+        parts = raw_ln.split()
+        if len(parts) < 10 or parts[3].upper() != "0A" or ":" not in parts[1]:
+            continue
+        ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+        if local_port_hex.upper() != port_hex:
+            continue
+        parsed_addr = parse_proc_ip(ip_hex, is_v6)
+        if parsed_addr is None or not addr_matches(parsed_addr):
+            continue
+        inode = parts[9]
+        if inode.isdigit() and inode != "0":
+            listener_by_inode[inode] = connect_ip_for(parsed_addr)
+
+if not listener_by_inode:
+    sys.stderr.write(f"No matching LISTEN socket found for {effective_host}:{port} under {proc_root}/net\n")
+    raise SystemExit(1)
+
+expected_targets = {f"socket:[{inode}]": ip_str for inode, ip_str in listener_by_inode.items()}
+matched_ips = []
+for pid in sorted(allowed_pids):
+    fd_dir = proc_root / str(pid) / "fd"
+    try:
+        entries = list(fd_dir.iterdir())
+    except OSError:
+        continue
+    for fd_entry in entries:
+        try:
+            target = os.readlink(fd_entry)
+        except OSError:
+            continue
+        if target in expected_targets:
+            matched_ips.append(expected_targets[target])
+
+if matched_ips:
+    # Prefer IPv4/IPv6 loopback when multiple listeners exist.
+    for pref in ("127.0.0.1", "::1"):
+        if pref in matched_ips:
+            print(pref)
+            raise SystemExit(0)
+    for ip_str in matched_ips:
+        if ipaddress.ip_address(ip_str).is_loopback:
+            print(ip_str)
+            raise SystemExit(0)
+    print(matched_ips[0])
+    raise SystemExit(0)
+
+sys.stderr.write(
+    f"TCP listener on {effective_host}:{port} is not owned by unit MainPID={root_pid} (foreign listener detected).\n"
+)
+raise SystemExit(1)
+PYEOF
+    )"; then
+        print_error "Listener ownership verification failed for ${unit} on ${effective_host}:${port}."
+        return 1
+    fi
+    printf '%s\n' "$verified_ip"
+}
+
+is_dagu_unit_masked() {
+    [[ -L "$UNIT_PATH" && "$(readlink "$UNIT_PATH" 2>/dev/null || true)" == "/dev/null" ]]
+}
+
+verify_dagu_rollback_mask_marker() {
+    # Args: "<marker_path>" "<service_name>"
+    # Returns 0 only if marker_path is a root-owned 0600 single-link regular file
+    # written by AetherFlow's rollback hook for service_name.
+    python3 -I - "$1" "$2" <<'PYEOF'
+import os, pathlib, stat, sys
+
+marker_path, expected_unit = sys.argv[1:3]
+p = pathlib.PurePosixPath(marker_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    fd = os.open(p.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(1)
+        if os.geteuid() == 0 and st.st_uid != 0:
+            raise SystemExit(1)
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise SystemExit(1)
+        with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="strict") as fh:
+            lines = {line.strip() for line in fh.read(4096).splitlines() if line.strip()}
+        if f"unit={expected_unit}" not in lines or "masked_by=aetherflow-rollback" not in lines:
+            raise SystemExit(1)
+    finally:
+        os.close(fd)
+except OSError:
+    raise SystemExit(1)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+rotate_dagu_bootstrap_password() {
+    # Args: "<api_base_url>" "<api_mount_path>" "<admin_user>" "[curl_resolve_opt]"
+    # Reads BOOTSTRAP_PASS and ADMIN_PASS from shell variables and rotates the
+    # initial admin password over the verified loopback/listener IP via
+    # POST /auth/login + POST /auth/change-password. Request JSON is piped via
+    # stdin (--data-binary @-) from a local shell variable so neither password
+    # ever appears in argv, env, or any file on disk.
+    local api_base="$1" api_mount="$2" admin_user="$3" resolve_opt="${4:-}"
+    local login_url="${api_base}${api_mount}/auth/login"
+    local change_url="${api_base}${api_mount}/auth/change-password"
+    local login_code="" change_code="" login_payload="" change_payload=""
+    local -a resolve_args=()
+    if [[ -n "$resolve_opt" ]]; then
+        resolve_args=(--resolve "$resolve_opt")
+    fi
+
+    AUTH_TMP_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-auth.XXXXXX")"
+    chmod 0700 "$AUTH_TMP_DIR"
+    local login_resp="${AUTH_TMP_DIR}/login.json"
+    local hdr_cfg="${AUTH_TMP_DIR}/auth.curl"
+    local change_resp="${AUTH_TMP_DIR}/change.json"
+
+    if ! login_payload="$(
+        printf '%s\0%s' "$admin_user" "$BOOTSTRAP_PASS" | python3 -I -c '
+import json, sys
+raw = sys.stdin.buffer.read()
+u_b, p_b = raw.split(b"\0", 1)
+sys.stdout.write(json.dumps({"username": u_b.decode("utf-8"), "password": p_b.decode("utf-8")}))
+'
+    )"; then
+        unset login_payload
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        print_error "Failed to encode ${APP_LABEL} login JSON payload (credentials must be valid UTF-8)."
+        return 1
+    fi
+
+    if ! login_code="$(
+        printf '%s' "$login_payload" | curl --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
+            -X POST -H 'Content-Type: application/json' \
+            --data-binary @- \
+            -o "$login_resp" -w '%{http_code}' "$login_url"
+    )"; then
+        unset login_payload
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        print_error "Failed to connect to ${APP_LABEL} login API at ${login_url}."
+        return 1
+    fi
+    unset login_payload
+
+    if [[ "$login_code" != "200" ]]; then
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        print_error "${APP_LABEL} bootstrap login failed with HTTP ${login_code:-unknown} at ${login_url}."
+        return 1
+    fi
+
+    if ! python3 -I - "$login_resp" "$hdr_cfg" <<'PYEOF'
+import json, os, re, sys
+
+login_resp_path, hdr_cfg_path = sys.argv[1:3]
+with open(login_resp_path, "r", encoding="utf-8", errors="strict") as fh:
+    doc = json.loads(fh.read(65536))
+token = doc.get("token") if isinstance(doc, dict) else None
+if not isinstance(token, str) or not token or not re.fullmatch(r"[A-Za-z0-9._-]{8,8192}", token):
+    sys.stderr.write("Missing or invalid JWT token in Dagu login response.\n")
+    raise SystemExit(1)
+
+fd = os.open(hdr_cfg_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.write(f'header = "Authorization: Bearer {token}"\n')
+        out.flush()
+finally:
+    pass
+PYEOF
+    then
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        print_error "Failed to parse authentication token from ${APP_LABEL} login response."
+        return 1
+    fi
+    rm -f -- "$login_resp"
+
+    if ! change_payload="$(
+        printf '%s\0%s' "$BOOTSTRAP_PASS" "$ADMIN_PASS" | python3 -I -c '
+import json, sys
+raw = sys.stdin.buffer.read()
+cur_b, new_b = raw.split(b"\0", 1)
+sys.stdout.write(json.dumps({"currentPassword": cur_b.decode("utf-8"), "newPassword": new_b.decode("utf-8")}))
+'
+    )"; then
+        unset change_payload
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        print_error "Failed to encode ${APP_LABEL} change-password JSON payload (passwords must be valid UTF-8)."
+        return 1
+    fi
+
+    if ! change_code="$(
+        printf '%s' "$change_payload" | curl --noproxy '*' "${resolve_args[@]}" -K "$hdr_cfg" -sS --connect-timeout 5 --max-time 15 \
+            -X POST -H 'Content-Type: application/json' \
+            --data-binary @- \
+            -o "$change_resp" -w '%{http_code}' "$change_url"
+    )"; then
+        unset change_payload
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        print_error "Failed to connect to ${APP_LABEL} change-password API at ${change_url}."
+        return 1
+    fi
+    unset change_payload
+
+    rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+    AUTH_TMP_DIR=""
+
+    if [[ "$change_code" != "200" ]]; then
+        print_error "${APP_LABEL} change-password API failed with HTTP ${change_code:-unknown} at ${change_url}."
+        return 1
+    fi
+}
+
+cleanup_dagu_probe_user() {
+    # Args: "<users_dir>" "<probe_username>"
+    # Walks users_dir with O_DIRECTORY|O_NOFOLLOW (skipping upstream lock dirs)
+    # and unlinks any regular .json record whose username equals probe_username.
+    # Prints the number of removed records to stdout.
+    python3 -I - "$1" "$2" <<'PYEOF'
+import errno, json, os, pathlib, stat, sys
+
+raw_path, probe_user = sys.argv[1:3]
+if not raw_path or not probe_user:
+    print("0")
+    raise SystemExit(0)
+
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts:
+    print("0")
+    raise SystemExit(0)
+
+MAX_USER_RECORD_BYTES = 16 * 1024 * 1024
+
+def is_upstream_lock_dir(name):
+    return (
+        name == ".dagu_record_locks"
+        or name == ".dagu_lock"
+        or name.startswith(".dagu_lock.releasing.")
+    )
+
+root_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+removed = 0
+try:
+    for comp in p.parts[1:]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        except OSError:
+            print("0")
+            raise SystemExit(0)
+        os.close(root_fd)
+        root_fd = child
+
+    def open_rel_dir(rel_parts):
+        cur = os.dup(root_fd)
+        try:
+            for comp in rel_parts:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                os.close(cur)
+                cur = nxt
+            return cur
+        except Exception:
+            os.close(cur)
+            raise
+
+    stack = [()]
+    while stack:
+        rel_parts = stack.pop()
+        try:
+            dir_fd = open_rel_dir(rel_parts)
+        except OSError:
+            continue
+        try:
+            sub_dirs = []
+            for name in sorted(os.listdir(dir_fd)):
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if is_upstream_lock_dir(name):
+                        continue
+                    sub_dirs.append(rel_parts + (name,))
+                    continue
+                if not stat.S_ISREG(st.st_mode) or not name.endswith(".json"):
+                    continue
+                try:
+                    ufd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                is_match = False
+                try:
+                    fst = os.fstat(ufd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_USER_RECORD_BYTES:
+                        continue
+                    with os.fdopen(os.dup(ufd), "rb") as fh:
+                        raw_bytes = fh.read(MAX_USER_RECORD_BYTES + 1)
+                    if len(raw_bytes) <= MAX_USER_RECORD_BYTES:
+                        try:
+                            doc = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+                        except (ValueError, UnicodeDecodeError):
+                            doc = None
+                        if isinstance(doc, dict) and doc.get("username") == probe_user:
+                            is_match = True
+                finally:
+                    os.close(ufd)
+                if is_match:
+                    try:
+                        # Re-verify non-symlink regular file immediately before unlink.
+                        st2 = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                        if stat.S_ISREG(st2.st_mode) and not stat.S_ISLNK(st2.st_mode):
+                            os.unlink(name, dir_fd=dir_fd)
+                            removed += 1
+                    except OSError:
+                        pass
+            stack.extend(reversed(sub_dirs))
+        finally:
+            os.close(dir_fd)
+    print(removed)
+finally:
+    os.close(root_fd)
+PYEOF
+}
+
+verify_dagu_setup_closed() {
+    # Args: "<api_base_url>" "<ui_base_path>" "<api_mount_path>" "<expected_auth_mode>" "<is_headless>" "<users_dir>" "[curl_resolve_opt]"
+    # Primary read-only check: GET <base_path>/ with --resolve pinning, requiring HTTP 200,
+    # exactly one setupRequired: "false" marker, and authMode: "<expected_auth_mode>".
+    # If setupRequired is "true", fails closed immediately WITHOUT ever POSTing.
+    # Fallback POST to /auth/setup runs ONLY when headless: true or UI markers are absent:
+    # uses a random username suffix + random >72-byte password in a private 0600 file (never logged),
+    # requires HTTP 403 with JSON code "forbidden" and mode-matching message (dropping 409).
+    # On any non-closed result (other than a connection error), sets SETUP_VERIFICATION_OPEN=true
+    # (and on POST failure, stops the unit and unlinks any created probe user via O_NOFOLLOW).
+    local api_base="$1" ui_base="$2" api_mount="$3" expected_mode="$4" is_headless="$5" users_dir="$6" resolve_opt="${7:-}"
+    local ui_url="${api_base}${ui_base}/"
+    local setup_url="${api_base}${api_mount}/auth/setup"
+    local ui_code="" setup_code="" ui_verdict="" probe_user="" post_verdict="" removed_count="0"
+    local need_post_fallback=false
+    local -a resolve_args=()
+    if [[ -n "$resolve_opt" ]]; then
+        resolve_args=(--resolve "$resolve_opt")
+    fi
+
+    SETUP_VERIFICATION_OPEN=false
+    AUTH_TMP_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-setup.XXXXXX")"
+    chmod 0700 "$AUTH_TMP_DIR"
+    local ui_resp="${AUTH_TMP_DIR}/ui.html"
+    local probe_req="${AUTH_TMP_DIR}/probe-req.json"
+    local probe_resp="${AUTH_TMP_DIR}/probe-resp.json"
+
+    if [[ "$is_headless" == "true" ]]; then
+        need_post_fallback=true
+    else
+        if ! ui_code="$(
+            curl --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
+                -o "$ui_resp" -w '%{http_code}' "$ui_url"
+        )"; then
+            rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+            AUTH_TMP_DIR=""
+            print_error "Post-readiness setup verification failed: unable to connect to ${APP_LABEL} UI at ${ui_url}."
+            return 1
+        fi
+        # Dagu uses chi middleware.RedirectSlashes, which 301-redirects /<base_path>/ to /<base_path>.
+        if [[ -n "$ui_base" && ( "$ui_code" == "301" || "$ui_code" == "308" ) ]]; then
+            ui_url="${api_base}${ui_base}"
+            if ! ui_code="$(
+                curl --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
+                    -o "$ui_resp" -w '%{http_code}' "$ui_url"
+            )"; then
+                rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+                AUTH_TMP_DIR=""
+                print_error "Post-readiness setup verification failed: unable to connect to ${APP_LABEL} UI at ${ui_url}."
+                return 1
+            fi
+        fi
+        if [[ "$ui_code" == "000" || -z "$ui_code" ]]; then
+            rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+            AUTH_TMP_DIR=""
+            print_error "Post-readiness setup verification failed: connection error querying ${APP_LABEL} UI at ${ui_url}."
+            return 1
+        fi
+
+        ui_verdict="$(python3 -I - "$ui_code" "$ui_resp" "$expected_mode" <<'PYEOF'
+import re, sys
+
+code, resp_path, expected_mode = sys.argv[1:4]
+try:
+    with open(resp_path, "rb") as fh:
+        raw = fh.read(2 * 1024 * 1024)
+    body = raw.decode("utf-8", errors="replace")
+except OSError:
+    print("fail:unable to read UI response body")
+    raise SystemExit(0)
+
+if code == "404":
+    print("fallback:ui_404")
+    raise SystemExit(0)
+if code == "403":
+    if "headless" in body.lower():
+        print("fallback:ui_headless_403")
+        raise SystemExit(0)
+    print("fail:UI returned HTTP 403 (non-headless)")
+    raise SystemExit(0)
+if code != "200":
+    print(f"fail:UI returned unexpected HTTP {code}")
+    raise SystemExit(0)
+
+setup_keys = re.findall(r'\bsetupRequired\s*:', body)
+setup_vals = re.findall(r'\bsetupRequired\s*:\s*"(true|false)"(?:\s*===\s*"true")?', body)
+auth_keys = re.findall(r'\bauthMode\s*:', body)
+auth_vals = re.findall(r'\bauthMode\s*:\s*"([A-Za-z0-9_-]*)"', body)
+
+# If setupRequired is true anywhere in the UI template, fail closed WITHOUT ever POSTing.
+if "true" in setup_vals:
+    print('open:UI template reported setupRequired="true"')
+    raise SystemExit(0)
+
+if len(setup_keys) == 0 or len(auth_keys) == 0:
+    print("fallback:markers_missing")
+    raise SystemExit(0)
+
+if len(setup_keys) != 1 or len(setup_vals) != 1 or setup_vals[0] != "false":
+    print(f"fail:expected exactly one setupRequired=\"false\" marker (keys={len(setup_keys)}, vals={len(setup_vals)})")
+    raise SystemExit(0)
+
+if len(auth_keys) != 1 or len(auth_vals) != 1:
+    print(f"fail:expected exactly one authMode marker (keys={len(auth_keys)}, vals={len(auth_vals)})")
+    raise SystemExit(0)
+
+if auth_vals[0] != expected_mode:
+    print(f'fail:UI reported authMode="{auth_vals[0]}", expected "{expected_mode}"')
+    raise SystemExit(0)
+
+print("closed")
+PYEOF
+        )"
+
+        case "$ui_verdict" in
+            closed)
+                rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+                AUTH_TMP_DIR=""
+                return 0
+                ;;
+            fallback:*)
+                need_post_fallback=true
+                ;;
+            open:*|fail:*)
+                SETUP_VERIFICATION_OPEN=true
+                rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+                AUTH_TMP_DIR=""
+                print_error "Post-readiness setup verification failed at ${ui_url}: ${ui_verdict#*:}."
+                return 1
+                ;;
+            *)
+                SETUP_VERIFICATION_OPEN=true
+                rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+                AUTH_TMP_DIR=""
+                print_error "Post-readiness setup verification failed at ${ui_url}: unable to verify UI markers."
+                return 1
+                ;;
+        esac
+    fi
+
+    if [[ "$need_post_fallback" != true ]]; then
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        return 0
+    fi
+
+    # Fallback POST check (headless mode or missing UI markers): generate random username suffix
+    # and random password > 72 bytes into a private 0600 file; never log credentials or tokens.
+    if ! probe_user="$(python3 -I - "$probe_req" <<'PYEOF'
+import json, os, secrets, sys
+
+req_path = sys.argv[1]
+probe_user = f"_af_setup_probe_{secrets.token_hex(8)}"
+probe_pass = secrets.token_hex(48)  # 96 ASCII bytes (> 72-byte bcrypt ceiling)
+payload = json.dumps({"username": probe_user, "password": probe_pass}).encode("utf-8")
+fd = os.open(req_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    view = memoryview(payload)
+    while view:
+        w = os.write(fd, view)
+        if w <= 0:
+            raise OSError("short write")
+        view = view[w:]
+    os.fsync(fd)
+finally:
+    os.close(fd)
+print(probe_user)
+PYEOF
+    )"; then
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        print_error "Post-readiness setup verification failed: unable to create private setup probe payload."
+        return 1
+    fi
+
+    if ! setup_code="$(
+        curl --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
+            -X POST -H 'Content-Type: application/json' \
+            --data-binary "@${probe_req}" \
+            -o "$probe_resp" -w '%{http_code}' "$setup_url"
+    )"; then
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        print_error "Post-readiness setup verification failed: unable to query ${APP_LABEL} setup endpoint at ${setup_url}."
+        return 1
+    fi
+    rm -f -- "$probe_req"
+
+    if [[ "$setup_code" == "000" || -z "$setup_code" ]]; then
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        print_error "Post-readiness setup verification failed: connection error querying ${APP_LABEL} setup endpoint at ${setup_url}."
+        return 1
+    fi
+
+    post_verdict="$(python3 -I - "$setup_code" "$probe_resp" "$expected_mode" <<'PYEOF'
+import json, sys
+
+code, resp_path, expected_mode = sys.argv[1:4]
+expected_msg = (
+    "Setup has already been completed"
+    if expected_mode == "builtin"
+    else "Authentication is not enabled"
+)
+if code != "403":
+    print(f"fail:HTTP {code} (expected HTTP 403 confirming setup is closed)")
+    raise SystemExit(0)
+try:
+    with open(resp_path, "rb") as fh:
+        raw = fh.read(65536)
+    doc = json.loads(raw.decode("utf-8", errors="strict"))
+except Exception:
+    print("fail:HTTP 403 returned non-JSON or unreadable response body")
+    raise SystemExit(0)
+if not isinstance(doc, dict):
+    print("fail:HTTP 403 returned non-object JSON response")
+    raise SystemExit(0)
+actual_code = doc.get("code")
+actual_msg = doc.get("message")
+if actual_code != "forbidden" or actual_msg != expected_msg:
+    safe_code = actual_code if isinstance(actual_code, str) and len(actual_code) <= 64 else type(actual_code).__name__
+    safe_msg = actual_msg if isinstance(actual_msg, str) and len(actual_msg) <= 128 else type(actual_msg).__name__
+    print(f"fail:HTTP 403 body mismatch (code={safe_code!r}, message={safe_msg!r}; expected code='forbidden', message={expected_msg!r})")
+    raise SystemExit(0)
+print("closed")
+PYEOF
+    )"
+
+    rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+    AUTH_TMP_DIR=""
+
+    if [[ "$post_verdict" == "closed" ]]; then
+        return 0
+    fi
+
+    # Non-closed POST fallback result: stop unit, scan users_dir for any created probe user
+    # and unlink it with O_NOFOLLOW, then mark setup open so rollback disables and masks the unit.
+    af_logged systemctl stop "$SERVICE_NAME" || true
+    removed_count="$(cleanup_dagu_probe_user "$users_dir" "$probe_user" 2>/dev/null || printf '0')"
+    if [[ "${removed_count:-0}" =~ ^[1-9][0-9]*$ ]]; then
+        print_warn "Removed ${removed_count} stray setup-probe user record(s) from ${users_dir} after failed setup verification."
+    fi
+    SETUP_VERIFICATION_OPEN=true
+    print_error "Post-readiness setup verification failed: ${APP_LABEL} /auth/setup at ${setup_url}: ${post_verdict#*:}."
+    return 1
+}
+
+# --- Early input & state validation (before any mutation or download) ---
+
+case "$ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION: ${ACTION} (expected install, update, or reinstall)"
+        exit 1
+        ;;
+esac
+
+if [[ ! "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "AF_DAGU_READINESS_ATTEMPTS must be a positive integer."
+    exit 1
+fi
+
+if [[ -n "$EXPLICIT_APP_PORT" ]]; then
+    if [[ ! "$EXPLICIT_APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$EXPLICIT_APP_PORT < 1024 || 10#$EXPLICIT_APP_PORT > 65535 )); then
+        print_error "AF_APP_PORT must be an integer between 1024 and 65535."
+        exit 1
+    fi
+fi
+
+if [[ -n "$EXPLICIT_BIND_HOST" ]]; then
+    if ! APP_BIND_HOST="$(normalize_dagu_bind_host "$EXPLICIT_BIND_HOST" 2>/dev/null)"; then
+        print_error "AF_BIND_ADDRESS is invalid: ${EXPLICIT_BIND_HOST}"
+        exit 1
+    fi
+else
+    APP_BIND_HOST="127.0.0.1"
+fi
+
+KEEP_EXISTING_SECRETS=true
+case "${AF_KEEP_EXISTING_SECRETS:-1}" in
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) KEEP_EXISTING_SECRETS=false ;;
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]|"") KEEP_EXISTING_SECRETS=true ;;
+    *)
+        print_error "Invalid AF_KEEP_EXISTING_SECRETS value: ${AF_KEEP_EXISTING_SECRETS}"
+        exit 1
+        ;;
+esac
+
+# Validate ADMIN_USER unconditionally (install, update, and reinstall).
+ADMIN_USER="${AF_CONFIG_USER:-${MASTER_USER:-admin}}"
+if [[ -z "${ADMIN_USER//[[:space:]]/}" || "$ADMIN_USER" =~ [[:cntrl:]] || "$ADMIN_USER" =~ [[:space:]] ]]; then
+    print_error "Dagu admin username is missing or contains invalid whitespace or control characters."
+    exit 1
+fi
+
+EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+ADMIN_PASS="${EXPLICIT_PASS:-${MASTER_PASS:-}}"
+BOOTSTRAP_PASS=""
+
+# Refuse silently adopting an upstream Dagu install (deb package, dagu.service,
+# or another systemd unit referencing /var/lib/dagu).
+check_no_conflicting_upstream_dagu
+
+# Pre-flight symlink and path validation.
+validate_dagu_existing_dirs_no_symlinks \
+    "$APP_INSTALL_DIR" \
+    "$APP_CONFIG_DIR" \
+    "$APP_DATA_DIR" \
+    "$APP_DAGS_DIR" \
+    "$APP_RUNTIME_DATA_DIR" \
+    "$APP_LOGS_DIR" \
+    "$(dirname "$UNIT_PATH")"
+
+validate_config_paths \
+    "${APP_INSTALL_DIR}/.af-version" \
+    "$CONFIG_FILE" \
+    "$TOKEN_SECRET_FILE" \
+    "$INITIAL_ADMIN_PASS_FILE" \
+    "$ACCOUNT_MARKER" \
+    "$ROLLBACK_MASK_MARKER"
+
+if is_dagu_unit_masked; then
+    if ! verify_dagu_rollback_mask_marker "$ROLLBACK_MASK_MARKER" "$SERVICE_NAME"; then
+        print_error "Refusing ${ACTION}: ${SERVICE_NAME}.service is masked without a valid AetherFlow rollback marker (${ROLLBACK_MASK_MARKER}). Unmask it manually (systemctl unmask ${SERVICE_NAME}) before retrying."
+        exit 1
+    fi
+else
+    validate_config_paths "$UNIT_PATH"
+fi
+
+if [[ -e "$LEGACY_CONFIG_FILE" || -L "$LEGACY_CONFIG_FILE" ]]; then
+    validate_config_paths "$LEGACY_CONFIG_FILE"
+fi
+if [[ -e "$LEGACY_TOKEN_SECRET_FILE" || -L "$LEGACY_TOKEN_SECRET_FILE" ]]; then
+    validate_config_paths "$LEGACY_TOKEN_SECRET_FILE"
+fi
+if [[ -e "$LEGACY_ADMIN_PASS_FILE" || -L "$LEGACY_ADMIN_PASS_FILE" ]]; then
+    validate_config_paths "$LEGACY_ADMIN_PASS_FILE"
+fi
+
+# Determine active config (current /etc/dagu or legacy /var/lib/dagu) and effective port/auth mode.
+ACTIVE_CONFIG_FILE=""
+if [[ -s "$CONFIG_FILE" ]]; then
+    ACTIVE_CONFIG_FILE="$CONFIG_FILE"
+elif [[ -s "$LEGACY_CONFIG_FILE" ]]; then
+    ACTIVE_CONFIG_FILE="$LEGACY_CONFIG_FILE"
+fi
+
+ACTIVE_AUTH_MODE="builtin"
+if [[ -n "$ACTIVE_CONFIG_FILE" ]]; then
+    if ! parse_dagu_host_info "$ACTIVE_CONFIG_FILE"; then
+        print_error "Failed to read valid bind host from existing configuration: ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+    if [[ "$ACTIVE_CONFIG_FILE" == "$LEGACY_CONFIG_FILE" ]]; then
+        LEGACY_AUTH_MODE="$(read_dagu_config_setting "$LEGACY_CONFIG_FILE" auth_mode_explicit "$APP_RUNTIME_DATA_DIR")"
+        if [[ "$LEGACY_AUTH_MODE" != "builtin" ]]; then
+            print_error "Refusing to migrate legacy Dagu configuration (${LEGACY_CONFIG_FILE}): auth.mode must be \"builtin\" (got '${LEGACY_AUTH_MODE:-missing}')."
+            exit 1
+        fi
+        ACTIVE_AUTH_MODE="builtin"
+    else
+        if ! ACTIVE_AUTH_MODE="$(read_dagu_config_setting "$CONFIG_FILE" auth_mode "$APP_RUNTIME_DATA_DIR")"; then
+            print_error "Failed to read auth.mode from existing configuration: ${CONFIG_FILE}"
+            exit 1
+        fi
+        case "$ACTIVE_AUTH_MODE" in
+            builtin) ;;
+            basic|none)
+                print_warn "Retained ${CONFIG_FILE} uses auth.mode=${ACTIVE_AUTH_MODE}; preserving configured authentication mode and skipping builtin admin provisioning."
+                ;;
+            *)
+                print_error "Unsupported auth.mode '${ACTIVE_AUTH_MODE:-empty}' in ${CONFIG_FILE} (expected builtin, basic, or none)."
+                exit 1
+                ;;
+        esac
+    fi
+fi
+
+if [[ -n "$EXPLICIT_APP_PORT" ]]; then
+    APP_PORT="$EXPLICIT_APP_PORT"
+elif [[ -n "$ACTIVE_CONFIG_FILE" ]]; then
+    if ! APP_PORT="$(read_dagu_config_setting "$ACTIVE_CONFIG_FILE" port "$APP_RUNTIME_DATA_DIR")"; then
+        print_error "Failed to read valid port from existing configuration: ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+else
+    APP_PORT="8462"
+fi
+export AF_APP_PORT="$APP_PORT"
+
+if [[ -n "$ACTIVE_CONFIG_FILE" ]]; then
+    if ! ACTIVE_DATA_DIR="$(read_dagu_config_setting "$ACTIVE_CONFIG_FILE" data_dir "$APP_RUNTIME_DATA_DIR")"; then
+        print_error "Failed to resolve data directory from existing configuration: ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+    if ! APP_USERS_DIR="$(read_dagu_config_setting "$ACTIVE_CONFIG_FILE" users_dir "$APP_RUNTIME_DATA_DIR")"; then
+        print_error "Failed to resolve users directory from existing configuration: ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+    if ! APP_APIKEYS_DIR="$(read_dagu_config_setting "$ACTIVE_CONFIG_FILE" apikeys_dir "$APP_RUNTIME_DATA_DIR")"; then
+        print_error "Failed to resolve API keys directory from existing configuration: ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+    if ! APP_WORKSPACES_DIR="$(read_dagu_config_setting "$ACTIVE_CONFIG_FILE" workspaces_dir "$APP_RUNTIME_DATA_DIR")"; then
+        print_error "Failed to resolve workspaces directory from existing configuration: ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+else
+    ACTIVE_DATA_DIR="$APP_RUNTIME_DATA_DIR"
+    APP_USERS_DIR="${APP_RUNTIME_DATA_DIR}/users"
+    APP_APIKEYS_DIR="${APP_RUNTIME_DATA_DIR}/apikeys"
+    APP_WORKSPACES_DIR="${APP_RUNTIME_DATA_DIR}/workspaces"
+fi
+APP_AUTH_DIR="${ACTIVE_DATA_DIR}/auth"
+APP_SERVICE_ACCOUNTS_DIR="${ACTIVE_DATA_DIR}/service-accounts"
+
+if ! validate_dagu_confined_paths "$APP_DATA_DIR" "$ACTIVE_DATA_DIR" "$APP_USERS_DIR" "$APP_AUTH_DIR" "$APP_APIKEYS_DIR" "$APP_SERVICE_ACCOUNTS_DIR" "$APP_WORKSPACES_DIR"; then
+    print_error "Refusing Dagu auth/data paths outside ${APP_DATA_DIR}."
+    exit 1
+fi
+
+if [[ "$ACTIVE_CONFIG_FILE" == "$LEGACY_CONFIG_FILE" ]]; then
+    if ! validate_legacy_dagu_paths_are_default "$LEGACY_CONFIG_FILE" "$APP_DAGS_DIR" "$APP_RUNTIME_DATA_DIR" "$APP_LOGS_DIR"; then
+        print_error "Refusing to migrate legacy Dagu configuration (${LEGACY_CONFIG_FILE}) with custom non-default paths."
+        exit 1
+    fi
+fi
+
+if ! EXISTING_USERS="$(check_dagu_users_exist "$APP_USERS_DIR")"; then
+    print_error "Refusing unsafe Dagu users directory: ${APP_USERS_DIR}"
+    exit 1
+fi
+PREFLIGHT_EXISTING_USERS="$EXISTING_USERS"
+
+PASSWORD_ROTATION_REQUESTED=false
+if [[ "$KEEP_EXISTING_SECRETS" == false && ( -n "$EXPLICIT_PASS" || "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ) ]]; then
+    PASSWORD_ROTATION_REQUESTED=true
+fi
+
+if [[ "$PASSWORD_ROTATION_REQUESTED" == true ]]; then
+    if [[ "$ACTIVE_AUTH_MODE" != "builtin" ]]; then
+        print_error "Refusing password rotation: retained ${CONFIG_FILE} uses auth.mode=${ACTIVE_AUTH_MODE} rather than builtin."
+        exit 1
+    fi
+    if [[ "$EXISTING_USERS" == true ]]; then
+        print_error "Dagu does not provide an offline password reset CLI and stores bcrypt hashes in its user store; refusing password rotation on an existing installation. Change the password in the Dagu web UI (or via POST /api/v1/auth/change-password), or purge with DELETE_DATA=true and reinstall."
+        exit 1
+    fi
+fi
+
+if [[ "$ACTIVE_AUTH_MODE" == "builtin" && "$EXISTING_USERS" == false ]]; then
+    if [[ -z "$ADMIN_PASS" || -z "${ADMIN_PASS//[[:space:]]/}" ]]; then
+        print_error "Dagu initial admin password is required and must not be whitespace-only."
+        exit 1
+    fi
+    if [[ "$ADMIN_PASS" == *$'\n'* || "$ADMIN_PASS" == *$'\r'* ]]; then
+        print_error "Dagu initial admin password must be single-line."
+        exit 1
+    fi
+    if (( ${#ADMIN_PASS} < 8 )); then
+        print_error "Dagu builtin auth requires an initial admin password of at least 8 characters."
+        exit 1
+    fi
+    ADMIN_PASS_BYTES="$( LC_ALL=C; printf '%d\n' "${#ADMIN_PASS}" )"
+    if (( ADMIN_PASS_BYTES > 72 )); then
+        print_error "Dagu builtin auth uses bcrypt and rejects passwords exceeding 72 UTF-8 bytes (got ${ADMIN_PASS_BYTES} bytes)."
+        exit 1
+    fi
+fi
+
+ACCOUNT_PREEXISTED=false
+GROUP_PREEXISTED=false
+CREATED_APP_USER=false
+CREATED_APP_GROUP=false
+validate_existing_dagu_account
+
+log_info "Starting ${ACTION} for ${PACKAGE_NAME} on ${APP_BIND_HOST}:${APP_PORT}..."
+if has_lock "$PACKAGE_NAME" || [[ "$ACTION" != "install" ]]; then
+    log_info "Preserving existing ${APP_LABEL} DAGs, run history, configuration, and secrets."
+fi
+
+report_progress 10 "Installing ${APP_LABEL} dependencies..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar openssl ca-certificates python3 python3-yaml
+DAGU_REQUIRE_YAML=1
+
+ARCH="$(LC_ALL=C dpkg --print-architecture)"
+case "$ARCH" in
+    amd64)   DAGU_ARCH="linux_amd64" ;;
+    arm64)
+        DAGU_ARCH="linux_arm64"
+        if [[ -z "$EXPLICIT_READINESS_ATTEMPTS" ]]; then
+            READINESS_ATTEMPTS=90
+        fi
+        ;;
+    armhf)
+        HOST_MACHINE="$(LC_ALL=C uname -m)"
+        case "$HOST_MACHINE" in
+            armv7l|armv8l|aarch64) DAGU_ARCH="linux_armv7" ;;
+            armv6l)                DAGU_ARCH="linux_armv6" ;;
+            *)
+                print_error "Unsupported armhf CPU architecture for ${APP_LABEL}: ${HOST_MACHINE} (expected armv6l or armv7l+)"
+                exit 1
+                ;;
+        esac
+        if [[ -z "$EXPLICIT_READINESS_ATTEMPTS" ]]; then
+            READINESS_ATTEMPTS=90
+        fi
+        ;;
+    armel)
+        print_error "Unsupported architecture for ${APP_LABEL}: armel (upstream releases require ARMv6/ARMv7 and do not publish ARMv5/armel binaries)"
+        exit 1
+        ;;
+    i386)    DAGU_ARCH="linux_386" ;;
+    ppc64el) DAGU_ARCH="linux_ppc64le" ;;
+    s390x)   DAGU_ARCH="linux_s390x" ;;
+    *)
+        print_error "Unsupported architecture for ${APP_LABEL}: ${ARCH}"
+        exit 1
+        ;;
+esac
+
+# Preflight disk space checks for download scratch, binary staging/backup, data, and config.
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+if [[ -L "$SCRATCH_ROOT" ]]; then
+    print_error "Refusing symlinked scratch directory: ${SCRATCH_ROOT}"
+    exit 1
+fi
+mkdir -p -m 0755 "$SCRATCH_ROOT"
+if ! LC_ALL=C check_disk_space "$SCRATCH_ROOT" 256; then
+    print_error "Insufficient disk space in download scratch directory: ${SCRATCH_ROOT}"
+    exit 1
+fi
+if ! LC_ALL=C check_disk_space "$(dirname "$APP_INSTALL_DIR")" 768; then
+    print_error "Insufficient disk space for ${APP_LABEL} staging and rollback backup in $(dirname "$APP_INSTALL_DIR")"
+    exit 1
+fi
+if ! LC_ALL=C check_disk_space "$(dirname "$APP_DATA_DIR")" 128; then
+    print_error "Insufficient disk space for ${APP_LABEL} data directory in $(dirname "$APP_DATA_DIR")"
+    exit 1
+fi
+if ! LC_ALL=C check_disk_space "$(dirname "$APP_CONFIG_DIR")" 32; then
+    print_error "Insufficient disk space for ${APP_LABEL} configuration directory in $(dirname "$APP_CONFIG_DIR")"
+    exit 1
+fi
+
+report_progress 25 "Resolving ${APP_LABEL} release (${DAGU_ARCH})..."
+if ! DAGU_VERSION="$(github_latest_tag "$GITHUB_REPOSITORY" "$DAGU_FALLBACK_VERSION")"; then
+    print_error "Failed to resolve ${APP_LABEL} release version from ${GITHUB_REPOSITORY}."
+    exit 1
+fi
+DAGU_VERSION="${DAGU_VERSION#v}"
+if [[ ! "$DAGU_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+    print_error "Resolved invalid ${APP_LABEL} release version: ${DAGU_VERSION:-empty}"
+    exit 1
+fi
+
+if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+    write_app_version "${APP_INSTALL_DIR}/.af-version" "$DAGU_VERSION" --check
+fi
+
+ASSET_NAME="dagu_${DAGU_VERSION}_${DAGU_ARCH}.tar.gz"
+DAGU_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${DAGU_VERSION}/${ASSET_NAME}"
+
+WORK_DIR=""
+AUTH_TMP_DIR=""
+STAGED_TAR=""
+DATA_DIR_EXISTED_BEFORE=false
+[[ ! -e "$APP_DATA_DIR" ]] || DATA_DIR_EXISTED_BEFORE=true
+
+dagu_pre_stage_exit() {
+    local status="$1"
+    rm -rf -- "${WORK_DIR:-}" "${AUTH_TMP_DIR:-}" 2>/dev/null || true
+    rm -f -- "${STAGED_TAR:-}" 2>/dev/null || true
+    exit "$status"
+}
+
+dagu_rollback_hook() {
+    rm -rf -- "${WORK_DIR:-}" "${AUTH_TMP_DIR:-}" 2>/dev/null || true
+    rm -f -- "${STAGED_TAR:-}" 2>/dev/null || true
+    if [[ -e "$INITIAL_ADMIN_PASS_FILE" || -L "$INITIAL_ADMIN_PASS_FILE" ]]; then
+        safe_unlink_regular_file "$INITIAL_ADMIN_PASS_FILE" 2>/dev/null || true
+    fi
+    if [[ "${DATA_DIR_EXISTED_BEFORE:-false}" != true && ( -e "$APP_DATA_DIR" || -L "$APP_DATA_DIR" ) ]]; then
+        safe_rm_rf "$APP_DATA_DIR" || return 1
+    elif [[ -n "${AF_ARCHIVE_BACKUP:-}" && -f "${AF_ARCHIVE_BACKUP}/${AUTH_STATE_SNAPSHOT_SUBDIR}/manifest.json" ]]; then
+        restore_dagu_auth_state "${AF_ARCHIVE_BACKUP}/${AUTH_STATE_SNAPSHOT_SUBDIR}" "$APP_DATA_DIR" || return 1
+    fi
+    if [[ "${CREATED_APP_USER:-false}" == true ]]; then
+        if [[ "${CREATED_APP_GROUP:-false}" == true ]]; then
+            DELETE_DATA=true purge_system_user "$APP_USER" --keep-home || return 1
+        else
+            if LC_ALL=C getent passwd "$APP_USER" >/dev/null 2>&1; then
+                userdel "$APP_USER" >/dev/null 2>&1 || return 1
+            fi
+        fi
+    fi
+    if [[ ( ( "${ACTIVE_AUTH_MODE:-builtin}" == "builtin" && "${PREFLIGHT_EXISTING_USERS:-true}" == false ) || "${SETUP_VERIFICATION_OPEN:-false}" == true ) && "${AF_ARCHIVE_PREVIOUS:-false}" == true ]]; then
+        # Do not restart the old unit over an empty user store or after a non-closed
+        # setup verification result: doing so could expose unauthenticated /api/v1/auth/setup.
+        # Disable and persistently mask the unit (removing the restored unit file while
+        # keeping the copy in AF_ARCHIVE_BACKUP/unit), record a root-only 0600 rollback mask
+        # marker only when masking succeeds, and emit an "incomplete rollback" error so
+        # af-runner keeps its pre-operation snapshot and will not restart the pre-stopped unit.
+        local rb_reason=""
+        if [[ "${SETUP_VERIFICATION_OPEN:-false}" == true ]]; then
+            rb_reason="because post-readiness verification could not confirm /api/v1/auth/setup is closed"
+        else
+            rb_reason="because the pre-update user store was empty (restarting would expose unauthenticated /api/v1/auth/setup)"
+        fi
+        AF_ARCHIVE_PREVIOUS=false
+        af_logged systemctl disable "$SERVICE_NAME" || true
+        if [[ -f "$UNIT_PATH" && ! -L "$UNIT_PATH" ]]; then
+            safe_unlink_regular_file "$UNIT_PATH" 2>/dev/null || rm -f -- "$UNIT_PATH" || true
+        fi
+        af_logged systemctl mask "$SERVICE_NAME" || true
+        af_logged systemctl daemon-reload || true
+        if is_dagu_unit_masked; then
+            if [[ ! -e "$APP_CONFIG_DIR" && ! -L "$APP_CONFIG_DIR" ]]; then
+                mkdir -m 0750 "$APP_CONFIG_DIR" 2>/dev/null || true
+            fi
+            if [[ -d "$APP_CONFIG_DIR" && ! -L "$APP_CONFIG_DIR" ]]; then
+                printf 'unit=%s\nmasked_by=aetherflow-rollback\n' "$SERVICE_NAME" | write_dagu_file_from_stdin "$ROLLBACK_MASK_MARKER" root root 0600 2>/dev/null || true
+            fi
+            print_error "Incomplete rollback: restored previous ${APP_LABEL} files, but stopped, disabled, and masked ${SERVICE_NAME}.service ${rb_reason}. To recover: re-run the update/install with valid initial admin credentials (which automatically unmasks ${SERVICE_NAME}.service when ${ROLLBACK_MASK_MARKER} is present), or verify ${APP_USERS_DIR} and ${CONFIG_FILE} before unmasking and starting ${SERVICE_NAME}.service manually."
+        else
+            safe_unlink_regular_file "$ROLLBACK_MASK_MARKER" 2>/dev/null || true
+            print_error "Incomplete rollback: restored previous ${APP_LABEL} files and stopped/disabled ${SERVICE_NAME}.service, but FAILED to mask ${SERVICE_NAME}.service ${rb_reason}. Verify ${APP_USERS_DIR} and ${CONFIG_FILE} and manually mask or disable ${SERVICE_NAME}.service before starting it."
+        fi
+    fi
+}
+
+dagu_post_stage_exit() {
+    local status="$1"
+    rm -rf -- "${WORK_DIR:-}" "${AUTH_TMP_DIR:-}" 2>/dev/null || true
+    rm -f -- "${STAGED_TAR:-}" 2>/dev/null || true
+    # Always scrub the short-lived bootstrap password file regardless of rollback outcome.
+    if [[ -e "$INITIAL_ADMIN_PASS_FILE" || -L "$INITIAL_ADMIN_PASS_FILE" ]]; then
+        safe_unlink_regular_file "$INITIAL_ADMIN_PASS_FILE" 2>/dev/null || true
+    fi
+    rollback_app_archive_update "$status"
+}
+
+report_progress 40 "Downloading and verifying ${APP_LABEL} ${DAGU_VERSION}..."
+WORK_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-work.XXXXXX")"
+chmod 0700 "$WORK_DIR"
+trap 'dagu_pre_stage_exit $?' EXIT
+
+TMP_TAR="${WORK_DIR}/${ASSET_NAME}"
+if ! af_logged download_file "$DAGU_URL" "$TMP_TAR" "$PACKAGE_NAME"; then
+    print_error "Failed to download or verify ${APP_LABEL} ${DAGU_VERSION} from ${DAGU_URL}"
+    exit 1
+fi
+af_validate_tar_archive "$TMP_TAR"
+
+# Move verified tarball out of WORK_DIR and remove WORK_DIR before stage_app_archive
+# installs its own EXIT trap, preventing WORK_DIR leaks if stage_app_archive fails mid-way.
+# stage_app_archive tracks AF_ARCHIVE_ARCHIVE=$STAGED_TAR and deletes it on success or rollback.
+STAGED_TAR="$(mktemp "${SCRATCH_ROOT}/${PACKAGE_NAME}-archive.XXXXXX")"
+chmod 0600 "$STAGED_TAR"
+mv -f -- "$TMP_TAR" "$STAGED_TAR"
+rm -rf -- "$WORK_DIR"
+WORK_DIR=""
+
+# Remove any stale bootstrap password file left by an earlier interrupted run
+# BEFORE stage_app_archive snapshots /etc/dagu so it never enters backups.
+if [[ -e "$INITIAL_ADMIN_PASS_FILE" || -L "$INITIAL_ADMIN_PASS_FILE" ]]; then
+    if ! safe_unlink_regular_file "$INITIAL_ADMIN_PASS_FILE"; then
+        print_error "Refusing stale or unsafe bootstrap password file: ${INITIAL_ADMIN_PASS_FILE}"
+        exit 1
+    fi
+fi
+
+mkdir -p -m 0755 "$(dirname "$APP_INSTALL_DIR")"
+report_progress 55 "Staging ${APP_LABEL} ${DAGU_VERSION}..."
+# Pass /etc/dagu as state path so updates snapshot config/secrets needed for
+# rollback; small auth subtrees (data/users, data/auth, data/apikeys) are
+# snapshotted separately with disk-space checks below without copying bulk logs.
+stage_app_archive "$STAGED_TAR" "$APP_INSTALL_DIR" "dagu" "$APP_CONFIG_DIR" "$SERVICE_NAME" "."
+STAGED_TAR=""
+AF_ARCHIVE_ROLLBACK_HOOK="dagu_rollback_hook"
+trap 'dagu_post_stage_exit $?' EXIT
+
+chmod 0755 "$APP_INSTALL_DIR" "$APP_BINARY"
+queue_app_version "${APP_INSTALL_DIR}/.af-version" "$DAGU_VERSION"
+
+if [[ "$ACCOUNT_PREEXISTED" == false ]]; then
+    if [[ "$GROUP_PREEXISTED" == true ]] || LC_ALL=C getent group "$APP_GROUP" >/dev/null 2>&1; then
+        useradd --system --gid "$APP_GROUP" --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+        CREATED_APP_USER=true
+        CREATED_APP_GROUP=false
+    else
+        useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+        CREATED_APP_USER=true
+        CREATED_APP_GROUP=true
+    fi
+fi
+
+report_progress 70 "Configuring ${APP_LABEL} on ${APP_BIND_HOST}:${APP_PORT}..."
+# af-dagu.service is now stopped by stage_app_archive; re-validate all managed
+# directories and create/chmod/fchown with O_DIRECTORY|O_NOFOLLOW.
+ensure_dagu_dirs_safe \
+    "${APP_CONFIG_DIR}|root|${APP_GROUP}|0750" \
+    "${APP_DATA_DIR}|${APP_USER}|${APP_GROUP}|0750" \
+    "${APP_DAGS_DIR}|${APP_USER}|${APP_GROUP}|0750" \
+    "${APP_RUNTIME_DATA_DIR}|${APP_USER}|${APP_GROUP}|0750" \
+    "${APP_LOGS_DIR}|${APP_USER}|${APP_GROUP}|0750"
+
+# Re-resolve and re-validate confined auth/data paths after service stop
+# (closing any TOCTOU window on a service-writable legacy config).
+if [[ -n "$ACTIVE_CONFIG_FILE" && -s "$ACTIVE_CONFIG_FILE" ]]; then
+    if ! ACTIVE_DATA_DIR="$(read_dagu_config_setting "$ACTIVE_CONFIG_FILE" data_dir "$APP_RUNTIME_DATA_DIR")"; then
+        print_error "Failed to resolve data directory after service stop from ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+    if ! APP_USERS_DIR="$(read_dagu_config_setting "$ACTIVE_CONFIG_FILE" users_dir "$APP_RUNTIME_DATA_DIR")"; then
+        print_error "Failed to resolve users directory after service stop from ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+    if ! APP_APIKEYS_DIR="$(read_dagu_config_setting "$ACTIVE_CONFIG_FILE" apikeys_dir "$APP_RUNTIME_DATA_DIR")"; then
+        print_error "Failed to resolve API keys directory after service stop from ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+    if ! APP_WORKSPACES_DIR="$(read_dagu_config_setting "$ACTIVE_CONFIG_FILE" workspaces_dir "$APP_RUNTIME_DATA_DIR")"; then
+        print_error "Failed to resolve workspaces directory after service stop from ${ACTIVE_CONFIG_FILE}"
+        exit 1
+    fi
+    APP_AUTH_DIR="${ACTIVE_DATA_DIR}/auth"
+    APP_SERVICE_ACCOUNTS_DIR="${ACTIVE_DATA_DIR}/service-accounts"
+    if ! validate_dagu_confined_paths "$APP_DATA_DIR" "$ACTIVE_DATA_DIR" "$APP_USERS_DIR" "$APP_AUTH_DIR" "$APP_APIKEYS_DIR" "$APP_SERVICE_ACCOUNTS_DIR" "$APP_WORKSPACES_DIR"; then
+        print_error "Refusing Dagu auth/data paths outside ${APP_DATA_DIR} after service stop."
+        exit 1
+    fi
+fi
+
+# Re-check user store after unit stop; abort if state flipped since pre-flight
+# (e.g., true->false skipping password validation or false->true racing seeding).
+if ! POST_STOP_EXISTING_USERS="$(check_dagu_users_exist "$APP_USERS_DIR")"; then
+    print_error "Refusing unsafe Dagu users directory after service stop: ${APP_USERS_DIR}"
+    exit 1
+fi
+if [[ "$ACTIVE_AUTH_MODE" == "builtin" && "$POST_STOP_EXISTING_USERS" != "$PREFLIGHT_EXISTING_USERS" ]]; then
+    print_error "Dagu user store state changed during ${ACTION} (before service stop: ${PREFLIGHT_EXISTING_USERS}, after stop: ${POST_STOP_EXISTING_USERS}); aborting so credentials can be re-validated safely."
+    exit 1
+fi
+EXISTING_USERS="$POST_STOP_EXISTING_USERS"
+
+# Snapshot small auth/control-plane subtrees (data/users, data/auth, data/apikeys,
+# data/service-accounts, data/workspaces) with explicit disk-space verification so
+# rollbacks restore them preserving ownership.
+if [[ "$DATA_DIR_EXISTED_BEFORE" == true && -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
+    if ! AUTH_STATE_KB="$(measure_dagu_auth_state_kb "$APP_USERS_DIR" "$APP_AUTH_DIR" "$APP_APIKEYS_DIR" "$APP_SERVICE_ACCOUNTS_DIR" "$APP_WORKSPACES_DIR")"; then
+        print_error "Failed to inspect Dagu auth state subtrees for rollback snapshot."
+        exit 1
+    fi
+    AUTH_STATE_REQUIRED_MB=$(( AUTH_STATE_KB / 1024 + 16 ))
+    if ! LC_ALL=C check_disk_space "$AF_ARCHIVE_BACKUP" "$AUTH_STATE_REQUIRED_MB"; then
+        print_error "Insufficient disk space in ${AF_ARCHIVE_BACKUP} to snapshot Dagu auth state (${AUTH_STATE_REQUIRED_MB}MB required)."
+        exit 1
+    fi
+    if ! snapshot_dagu_auth_state "${AF_ARCHIVE_BACKUP}/${AUTH_STATE_SNAPSHOT_SUBDIR}" "$APP_DATA_DIR" "$APP_USERS_DIR" "$APP_AUTH_DIR" "$APP_APIKEYS_DIR" "$APP_SERVICE_ACCOUNTS_DIR" "$APP_WORKSPACES_DIR"; then
+        print_error "Failed to snapshot Dagu auth state subtrees for rollback."
+        exit 1
+    fi
+fi
+
+if [[ "$CREATED_APP_USER" == true ]]; then
+    GROUP_CREATED_FLAG=0
+    [[ "$CREATED_APP_GROUP" != true ]] || GROUP_CREATED_FLAG=1
+    printf 'account=%s\ncreated_by=aetherflow\ngroup_created=%s\n' "$APP_USER" "$GROUP_CREATED_FLAG" | write_dagu_file_from_stdin "$ACCOUNT_MARKER" root root 0600
+fi
+
+MIGRATED_LEGACY_TOKEN=false
+MIGRATED_LEGACY_CONFIG=false
+
+if [[ ! -s "$TOKEN_SECRET_FILE" ]]; then
+    if [[ -s "$LEGACY_TOKEN_SECRET_FILE" ]]; then
+        validate_config_paths "$LEGACY_TOKEN_SECRET_FILE"
+        LEGACY_TOKEN_CONTENT="$(safe_config_python "$LEGACY_TOKEN_SECRET_FILE" <<'PYEOF'
+import sys
+sys.stdout.write(safe_read_text(sys.argv[1], max_bytes=4096))
+PYEOF
+        )"
+        if [[ -z "${LEGACY_TOKEN_CONTENT//[[:space:]]/}" ]]; then
+            print_error "Refusing empty legacy token secret file: ${LEGACY_TOKEN_SECRET_FILE}"
+            exit 1
+        fi
+        printf '%s\n' "$LEGACY_TOKEN_CONTENT" | write_dagu_file_from_stdin "$TOKEN_SECRET_FILE" root "$APP_GROUP" 0640
+        unset LEGACY_TOKEN_CONTENT
+        MIGRATED_LEGACY_TOKEN=true
+    else
+        openssl rand -hex 32 | write_dagu_file_from_stdin "$TOKEN_SECRET_FILE" root "$APP_GROUP" 0640
+    fi
+else
+    ensure_dagu_file_perms_safe "$TOKEN_SECRET_FILE" root "$APP_GROUP" 0640
+fi
+
+RETAINED_OR_MIGRATED_CONFIG=false
+if [[ ! -s "$CONFIG_FILE" ]]; then
+    if [[ -s "$LEGACY_CONFIG_FILE" ]]; then
+        validate_config_paths "$LEGACY_CONFIG_FILE"
+        # Re-validate auth.mode and host after service stop (legacy config was service-writable).
+        LEGACY_AUTH_MODE="$(read_dagu_config_setting "$LEGACY_CONFIG_FILE" auth_mode_explicit "$APP_RUNTIME_DATA_DIR")"
+        if [[ "$LEGACY_AUTH_MODE" != "builtin" ]]; then
+            print_error "Refusing to migrate legacy Dagu configuration (${LEGACY_CONFIG_FILE}): auth.mode must be \"builtin\" (got '${LEGACY_AUTH_MODE:-missing}')."
+            exit 1
+        fi
+        if ! parse_dagu_host_info "$LEGACY_CONFIG_FILE"; then
+            print_error "Refusing to migrate legacy Dagu configuration (${LEGACY_CONFIG_FILE}): invalid bind host."
+            exit 1
+        fi
+        if [[ -z "$EXPLICIT_BIND_HOST" ]]; then
+            if [[ "$HOST_IS_WILDCARD" == true ]]; then
+                print_warn "Rewriting empty or wildcard bind host (${HOST_RAW:-missing}) in legacy ${LEGACY_CONFIG_FILE} to 127.0.0.1; set AF_BIND_ADDRESS explicitly to bind on all interfaces."
+            elif [[ "$HOST_IS_LOOPBACK" != true ]]; then
+                print_warn "Rewriting non-loopback bind host (${HOST_RAW}) from service-writable legacy config ${LEGACY_CONFIG_FILE} to 127.0.0.1; set AF_BIND_ADDRESS explicitly to bind non-loopback."
+            elif [[ "$HOST_IS_BRACKETED" == true ]]; then
+                print_warn "Normalizing bracketed IPv6 bind host (${HOST_RAW}) in legacy ${LEGACY_CONFIG_FILE} to ${HOST_NORMALIZED} for Dagu compatibility."
+            fi
+        fi
+        DROPPED_LEGACY_KEYS="$(migrate_legacy_dagu_config_atomic "$LEGACY_CONFIG_FILE" "$CONFIG_FILE" "$TOKEN_SECRET_FILE" "$APP_DAGS_DIR" "$APP_RUNTIME_DATA_DIR" "$APP_LOGS_DIR" "$APP_GROUP")"
+        if [[ -n "$DROPPED_LEGACY_KEYS" ]]; then
+            DROPPED_SUMMARY="$(printf '%s\n' "$DROPPED_LEGACY_KEYS" | paste -sd ', ' -)"
+            print_warn "Stripped non-allowlisted key(s) while migrating service-writable legacy config ${LEGACY_CONFIG_FILE}: ${DROPPED_SUMMARY}"
+        fi
+        MIGRATED_LEGACY_CONFIG=true
+        RETAINED_OR_MIGRATED_CONFIG=true
+    else
+        BASE_DOMAIN="$(get_base_domain 2>/dev/null || true)"
+        PUBLIC_URL_LINE=""
+        if [[ -n "$BASE_DOMAIN" ]]; then
+            PUBLIC_URL_LINE=$'\n'"public_url: \"https://${PACKAGE_NAME}.${BASE_DOMAIN}\""
+        fi
+        write_dagu_file_from_stdin "$CONFIG_FILE" root "$APP_GROUP" 0640 <<EOF
+# Managed by AetherFlow (dagu). Existing settings outside port/bind updates are preserved.
+host: "${APP_BIND_HOST}"
+port: ${APP_PORT}
+base_path: ""${PUBLIC_URL_LINE}
+check_updates: false
+allow_web_upgrade: false
+skip_examples: true
+
+paths:
+  dags_dir: "${APP_DAGS_DIR}"
+  data_dir: "${APP_RUNTIME_DATA_DIR}"
+  log_dir: "${APP_LOGS_DIR}"
+
+ip_access:
+  trusted_proxies:
+    - "127.0.0.1"
+    - "::1"
+
+coordinator:
+  enabled: false
+
+auth:
+  mode: "builtin"
+  builtin:
+    token:
+      secret_file: "${TOKEN_SECRET_FILE}"
+EOF
+    fi
+else
+    # Clean any stray initial_admin block atomically while validating YAML and
+    # preserving operator settings (never truncating config.yaml on read/parse failure).
+    clean_dagu_config_atomic "$CONFIG_FILE" "$CONFIG_FILE" "$LEGACY_TOKEN_SECRET_FILE" "$TOKEN_SECRET_FILE" "$APP_GROUP"
+    RETAINED_OR_MIGRATED_CONFIG=true
+fi
+
+if [[ "$RETAINED_OR_MIGRATED_CONFIG" == true ]]; then
+    # Ensure port is explicitly written when AF_APP_PORT was passed or when port:
+    # was omitted/empty (Dagu defaults an omitted port to 8080, not 8462).
+    PORT_PRESENT="$(read_dagu_config_setting "$CONFIG_FILE" port_present "$APP_RUNTIME_DATA_DIR")"
+    if [[ -n "$EXPLICIT_APP_PORT" || "$PORT_PRESENT" != true ]]; then
+        if [[ -z "$EXPLICIT_APP_PORT" && "$PORT_PRESENT" != true ]]; then
+            print_warn "Retained ${CONFIG_FILE} omitted 'port:'; writing explicit 'port: ${APP_PORT}' so Dagu does not fall back to default port 8080."
+        fi
+        set_config_value "$CONFIG_FILE" yaml "port" "$APP_PORT" ""
+    fi
+
+    # Apply explicit AF_BIND_ADDRESS, or sanitize retained/migrated host:
+    # - Rewrite empty/wildcard ("", *, 0.0.0.0, ::, [::]) to 127.0.0.1 with warning
+    #   because Dagu's net.JoinHostPort("", port) binds all interfaces.
+    # - Normalize bracketed IPv6 (e.g. [::1] -> ::1) so Dagu does not try [[::1]]:port.
+    if [[ -n "$EXPLICIT_BIND_HOST" ]]; then
+        set_config_value "$CONFIG_FILE" yaml "host" "\"${APP_BIND_HOST}\"" ""
+    else
+        if ! parse_dagu_host_info "$CONFIG_FILE"; then
+            print_error "Failed to parse bind host from ${CONFIG_FILE}."
+            exit 1
+        fi
+        if [[ "$HOST_IS_WILDCARD" == true ]]; then
+            print_warn "Rewriting empty or wildcard bind host (${HOST_RAW:-missing}) in ${CONFIG_FILE} to 127.0.0.1; set AF_BIND_ADDRESS explicitly to bind on all interfaces."
+            set_config_value "$CONFIG_FILE" yaml "host" "\"127.0.0.1\"" ""
+        elif [[ "$HOST_IS_BRACKETED" == true ]]; then
+            print_warn "Normalizing bracketed IPv6 bind host (${HOST_RAW}) in ${CONFIG_FILE} to ${HOST_NORMALIZED} for Dagu compatibility."
+            set_config_value "$CONFIG_FILE" yaml "host" "\"${HOST_NORMALIZED}\"" ""
+        fi
+    fi
+    ensure_dagu_file_perms_safe "$CONFIG_FILE" root "$APP_GROUP" 0640
+fi
+
+# Re-read effective paths, auth mode, and user store state from the FINAL
+# /etc/dagu/config.yaml before deciding whether to provision initial_admin.
+if ! ACTIVE_DATA_DIR="$(read_dagu_config_setting "$CONFIG_FILE" data_dir "$APP_RUNTIME_DATA_DIR")"; then
+    print_error "Failed to resolve data directory from final configuration: ${CONFIG_FILE}"
+    exit 1
+fi
+if ! APP_USERS_DIR="$(read_dagu_config_setting "$CONFIG_FILE" users_dir "$APP_RUNTIME_DATA_DIR")"; then
+    print_error "Failed to resolve users directory from final configuration: ${CONFIG_FILE}"
+    exit 1
+fi
+if ! APP_APIKEYS_DIR="$(read_dagu_config_setting "$CONFIG_FILE" apikeys_dir "$APP_RUNTIME_DATA_DIR")"; then
+    print_error "Failed to resolve API keys directory from final configuration: ${CONFIG_FILE}"
+    exit 1
+fi
+if ! APP_WORKSPACES_DIR="$(read_dagu_config_setting "$CONFIG_FILE" workspaces_dir "$APP_RUNTIME_DATA_DIR")"; then
+    print_error "Failed to resolve workspaces directory from final configuration: ${CONFIG_FILE}"
+    exit 1
+fi
+APP_AUTH_DIR="${ACTIVE_DATA_DIR}/auth"
+APP_SERVICE_ACCOUNTS_DIR="${ACTIVE_DATA_DIR}/service-accounts"
+if ! validate_dagu_confined_paths "$APP_DATA_DIR" "$ACTIVE_DATA_DIR" "$APP_USERS_DIR" "$APP_AUTH_DIR" "$APP_APIKEYS_DIR" "$APP_SERVICE_ACCOUNTS_DIR" "$APP_WORKSPACES_DIR"; then
+    print_error "Refusing Dagu auth/data paths outside ${APP_DATA_DIR} in final configuration."
+    exit 1
+fi
+if ! CONFIG_AUTH_MODE="$(read_dagu_config_setting "$CONFIG_FILE" auth_mode "$APP_RUNTIME_DATA_DIR")"; then
+    print_error "Failed to read auth.mode from final configuration: ${CONFIG_FILE}"
+    exit 1
+fi
+if [[ "$CONFIG_AUTH_MODE" != "$ACTIVE_AUTH_MODE" ]]; then
+    print_error "Dagu auth.mode changed unexpectedly during ${ACTION} (preflight: ${ACTIVE_AUTH_MODE}, final: ${CONFIG_AUTH_MODE}); aborting."
+    exit 1
+fi
+if ! EXISTING_USERS="$(check_dagu_users_exist "$APP_USERS_DIR")"; then
+    print_error "Refusing unsafe Dagu users directory in final configuration: ${APP_USERS_DIR}"
+    exit 1
+fi
+if [[ "$CONFIG_AUTH_MODE" == "builtin" && "$EXISTING_USERS" != "$PREFLIGHT_EXISTING_USERS" ]]; then
+    print_error "Dagu user store state changed after finalizing ${CONFIG_FILE} (preflight: ${PREFLIGHT_EXISTING_USERS}, final: ${EXISTING_USERS}); aborting so credentials can be re-validated safely."
+    exit 1
+fi
+
+# Provision the initial administrator via Dagu v2.30+ auth.builtin.initial_admin +
+# short-lived password_file containing ONLY a random one-time bootstrap password
+# (NEVER MASTER_PASS/AF_CONFIG_PASS, because DAG steps run as dagu and can read
+# 0640 root:dagu files). After readiness + listener verification, we rotate to
+# ADMIN_PASS over the verified loopback/listener IP via POST <api_mount>/auth/login +
+# /auth/change-password.
+PROVISIONED_INITIAL_ADMIN=false
+if [[ "$CONFIG_AUTH_MODE" == "builtin" && "$EXISTING_USERS" == false ]]; then
+    BOOTSTRAP_PASS="Af1!$(openssl rand -hex 24)"
+    printf '%s' "$BOOTSTRAP_PASS" | write_dagu_file_from_stdin "$INITIAL_ADMIN_PASS_FILE" root "$APP_GROUP" 0640
+    inject_dagu_initial_admin_atomic "$CONFIG_FILE" "$ADMIN_USER" "$INITIAL_ADMIN_PASS_FILE" "$TOKEN_SECRET_FILE" "$APP_GROUP"
+    ensure_dagu_file_perms_safe "$CONFIG_FILE" root "$APP_GROUP" 0640
+    PROVISIONED_INITIAL_ADMIN=true
+else
+    unset BOOTSTRAP_PASS ADMIN_PASS EXPLICIT_PASS
+fi
+
+chown -hRP root:root "$APP_INSTALL_DIR"
+chmod -R go-w,a+rX "$APP_INSTALL_DIR"
+chmod 0755 "$APP_BINARY"
+SKIPPED_HARDLINKS="$(chown_dagu_data_tree_safe "$APP_DATA_DIR" "$APP_USER" "$APP_GROUP")"
+if [[ "${SKIPPED_HARDLINKS:-0}" =~ ^[1-9][0-9]*$ ]]; then
+    print_warn "Skipped ${SKIPPED_HARDLINKS} hardlinked regular file(s) while setting ownership under ${APP_DATA_DIR}."
+fi
+ensure_dagu_dirs_safe "${APP_CONFIG_DIR}|root|${APP_GROUP}|0750"
+ensure_dagu_file_perms_safe "$CONFIG_FILE" root "$APP_GROUP" 0640
+ensure_dagu_file_perms_safe "$TOKEN_SECRET_FILE" root "$APP_GROUP" 0640
+if [[ "$PROVISIONED_INITIAL_ADMIN" == true ]]; then
+    ensure_dagu_file_perms_safe "$INITIAL_ADMIN_PASS_FILE" root "$APP_GROUP" 0640
+fi
+if [[ -f "$ACCOUNT_MARKER" ]]; then
+    ensure_dagu_file_perms_safe "$ACCOUNT_MARKER" root root 0600
+fi
+
+report_progress 80 "Installing and starting ${SERVICE_NAME}.service..."
+# Automatically unmask the unit ONLY when AetherFlow's own rollback mask marker is verified;
+# never undo an operator's deliberate `systemctl mask af-dagu`.
+if is_dagu_unit_masked; then
+    if ! verify_dagu_rollback_mask_marker "$ROLLBACK_MASK_MARKER" "$SERVICE_NAME"; then
+        print_error "Refusing to unmask ${SERVICE_NAME}.service: missing valid AetherFlow rollback marker (${ROLLBACK_MASK_MARKER}). Unmask it manually (systemctl unmask ${SERVICE_NAME}) before retrying."
+        exit 1
+    fi
+    af_logged systemctl unmask "$SERVICE_NAME"
+    if is_dagu_unit_masked; then
+        rm -f -- "$UNIT_PATH"
+    fi
+    safe_unlink_regular_file "$ROLLBACK_MASK_MARKER"
+elif [[ -e "$ROLLBACK_MASK_MARKER" || -L "$ROLLBACK_MASK_MARKER" ]]; then
+    safe_unlink_regular_file "$ROLLBACK_MASK_MARKER" 2>/dev/null || true
+fi
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=${APP_LABEL} Workflow Engine (AetherFlow Managed)
+Documentation=https://docs.dagu.sh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_GROUP}
+WorkingDirectory=${APP_DATA_DIR}
+Environment=DAGU_HOME=${APP_DATA_DIR}
+ExecStart=${APP_BINARY} start-all --config ${CONFIG_FILE}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadOnlyPaths=${APP_CONFIG_DIR}
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+if ! parse_dagu_host_info "$CONFIG_FILE"; then
+    print_error "Failed to read effective bind host from ${CONFIG_FILE}."
+    exit 1
+fi
+if ! API_MOUNT_PATH="$(read_dagu_config_setting "$CONFIG_FILE" api_mount_path "$APP_RUNTIME_DATA_DIR")"; then
+    print_error "Failed to read base_path/api_base_path from ${CONFIG_FILE}."
+    exit 1
+fi
+if ! UI_BASE_PATH="$(read_dagu_config_setting "$CONFIG_FILE" ui_base_path "$APP_RUNTIME_DATA_DIR")"; then
+    print_error "Failed to read base_path from ${CONFIG_FILE}."
+    exit 1
+fi
+if ! DAGU_HEADLESS="$(read_dagu_config_setting "$CONFIG_FILE" headless "$APP_RUNTIME_DATA_DIR")"; then
+    print_error "Failed to read headless setting from ${CONFIG_FILE}."
+    exit 1
+fi
+EFFECTIVE_HOST="$HOST_NORMALIZED"
+case "$EFFECTIVE_HOST" in
+    ""|"*"|0.0.0.0|127.0.0.1|localhost)
+        API_BASE_URL="http://127.0.0.1:${APP_PORT}"
+        READINESS_TARGET="${API_MOUNT_PATH}/health"
+        ;;
+    ::|"[::]")
+        API_BASE_URL="http://[::1]:${APP_PORT}"
+        READINESS_TARGET="${API_BASE_URL}${API_MOUNT_PATH}/health"
+        ;;
+    *:*)
+        API_BASE_URL="http://[${EFFECTIVE_HOST}]:${APP_PORT}"
+        READINESS_TARGET="${API_BASE_URL}${API_MOUNT_PATH}/health"
+        ;;
+    *)
+        API_BASE_URL="http://${EFFECTIVE_HOST}:${APP_PORT}"
+        READINESS_TARGET="${API_BASE_URL}${API_MOUNT_PATH}/health"
+        ;;
+esac
+
+report_progress 90 "Waiting for ${APP_LABEL} readiness..."
+wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET" "$READINESS_ATTEMPTS"
+if ! VERIFIED_LISTENER_IP="$(verify_dagu_listener_and_stability "$SERVICE_NAME" "$APP_PORT" "$EFFECTIVE_HOST")"; then
+    exit 1
+fi
+if [[ -z "$VERIFIED_LISTENER_IP" ]]; then
+    print_error "Listener ownership verification did not return a verified IP address for ${SERVICE_NAME} on ${EFFECTIVE_HOST}:${APP_PORT}."
+    exit 1
+fi
+
+# Never allow password rotation or setup probes to depend on DNS resolution for
+# hostname bind addresses: always connect directly to the verified listener IP
+# (using curl --resolve host:port:<verified_ip> when EFFECTIVE_HOST is a hostname).
+API_RESOLVE_OPT=""
+case "$EFFECTIVE_HOST" in
+    ""|"*"|0.0.0.0|127.0.0.1|::|"[::]"|*:*)
+        # API_BASE_URL already uses an IP literal.
+        ;;
+    localhost)
+        if [[ "$VERIFIED_LISTENER_IP" == *:* ]]; then
+            API_BASE_URL="http://[${VERIFIED_LISTENER_IP}]:${APP_PORT}"
+        else
+            API_BASE_URL="http://${VERIFIED_LISTENER_IP}:${APP_PORT}"
+        fi
+        ;;
+    *)
+        if [[ ! "$EFFECTIVE_HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            if [[ "$VERIFIED_LISTENER_IP" == *:* ]]; then
+                API_RESOLVE_OPT="${EFFECTIVE_HOST}:${APP_PORT}:[${VERIFIED_LISTENER_IP}]"
+            else
+                API_RESOLVE_OPT="${EFFECTIVE_HOST}:${APP_PORT}:${VERIFIED_LISTENER_IP}"
+            fi
+        fi
+        ;;
+esac
+
+if ! APP_USERS_DIR="$(read_dagu_config_setting "$CONFIG_FILE" users_dir "$APP_RUNTIME_DATA_DIR")"; then
+    print_error "Failed to resolve users directory from final configuration before post-readiness checks: ${CONFIG_FILE}"
+    exit 1
+fi
+
+if [[ "$PROVISIONED_INITIAL_ADMIN" == true ]]; then
+    report_progress 94 "Verifying initial ${APP_LABEL} administrator account and setting password..."
+    if ! verify_dagu_admin_user_exists "$APP_USERS_DIR" "$ADMIN_USER" "true"; then
+        print_error "Initial ${APP_LABEL} administrator account verification failed in ${APP_USERS_DIR}."
+        exit 1
+    fi
+    # Order matters: remove initial_admin from config.yaml BEFORE deleting the
+    # short-lived bootstrap password file so future service restarts never reference it.
+    clean_dagu_config_atomic "$CONFIG_FILE" "$CONFIG_FILE" "" "" "$APP_GROUP"
+    ensure_dagu_file_perms_safe "$CONFIG_FILE" root "$APP_GROUP" 0640
+    safe_unlink_regular_file "$INITIAL_ADMIN_PASS_FILE"
+    if ! rotate_dagu_bootstrap_password "$API_BASE_URL" "$API_MOUNT_PATH" "$ADMIN_USER" "$API_RESOLVE_OPT"; then
+        print_error "Failed to rotate initial ${APP_LABEL} bootstrap password via verified listener API."
+        exit 1
+    fi
+    unset BOOTSTRAP_PASS ADMIN_PASS EXPLICIT_PASS
+else
+    unset BOOTSTRAP_PASS ADMIN_PASS EXPLICIT_PASS
+fi
+
+# Authoritatively verify with the live Dagu server that initial setup is closed
+# (primary read-only UI marker check on GET <base_path>/; hardened random-credential
+# POST fallback to /auth/setup only when headless or UI markers are absent).
+if ! verify_dagu_setup_closed "$API_BASE_URL" "$UI_BASE_PATH" "$API_MOUNT_PATH" "$CONFIG_AUTH_MODE" "$DAGU_HEADLESS" "$APP_USERS_DIR" "$API_RESOLVE_OPT"; then
+    exit 1
+fi
+
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET"
+
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+
+# Unconditionally scrub any bootstrap password file post-commit (defense in depth).
+if [[ -e "$INITIAL_ADMIN_PASS_FILE" || -L "$INITIAL_ADMIN_PASS_FILE" ]]; then
+    if ! safe_unlink_regular_file "$INITIAL_ADMIN_PASS_FILE"; then
+        print_warn "Failed to scrub bootstrap password file ${INITIAL_ADMIN_PASS_FILE}; remove it manually."
+    fi
+fi
+
+# Scrub legacy plaintext password file and migrated legacy config/secret copies
+# ONLY AFTER commit (write_lock) so any earlier failure rolls back with legacy
+# files intact for the restored unit. Post-commit scrub failures warn only.
+if [[ -e "$LEGACY_ADMIN_PASS_FILE" || -L "$LEGACY_ADMIN_PASS_FILE" ]]; then
+    if ! safe_unlink_regular_file "$LEGACY_ADMIN_PASS_FILE"; then
+        print_warn "Failed to scrub legacy plaintext password file ${LEGACY_ADMIN_PASS_FILE}; remove it manually."
+    fi
+fi
+if [[ "$MIGRATED_LEGACY_CONFIG" == true && ( -e "$LEGACY_CONFIG_FILE" || -L "$LEGACY_CONFIG_FILE" ) ]]; then
+    if ! safe_unlink_regular_file "$LEGACY_CONFIG_FILE"; then
+        print_warn "Failed to scrub migrated legacy config file ${LEGACY_CONFIG_FILE}; remove it manually."
+    fi
+fi
+if [[ "$MIGRATED_LEGACY_TOKEN" == true && ( -e "$LEGACY_TOKEN_SECRET_FILE" || -L "$LEGACY_TOKEN_SECRET_FILE" ) ]]; then
+    if ! safe_unlink_regular_file "$LEGACY_TOKEN_SECRET_FILE"; then
+        print_warn "Failed to scrub migrated legacy token secret file ${LEGACY_TOKEN_SECRET_FILE}; remove it manually."
+    fi
+fi
+
+report_progress 100 "${APP_LABEL} ${DAGU_VERSION} installed on ${EFFECTIVE_HOST}:${APP_PORT}."
+log_info "${PACKAGE_NAME} ${ACTION} complete."

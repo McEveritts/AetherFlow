@@ -1,0 +1,225 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Ollama
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="ollama"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="Ollama"
+APP_USER="ollama"
+
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-${DEFAULT_LOGFILE}}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME} (DELETE_DATA=${DELETE_DATA:-false})..."
+
+# Detect any configured custom OLLAMA_MODELS path outside /var/lib/ollama before mutations
+# so retention can be logged explicitly regardless of DELETE_DATA.
+CUSTOM_OLLAMA_MODELS=""
+if [[ ! -L /etc/ollama && -f /etc/ollama/ollama.env && ! -L /etc/ollama/ollama.env ]]; then
+    CUSTOM_OLLAMA_MODELS="$(python3 -I - /etc/ollama/ollama.env /var/lib/ollama <<'PYEOF' 2>/dev/null || true
+import os
+import posixpath
+import re
+import stat
+import sys
+
+env_file, data_dir = sys.argv[1], posixpath.normpath(sys.argv[2])
+try:
+    fd = os.open(env_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0))
+except OSError:
+    sys.exit(0)
+fh = None
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        sys.exit(0)
+    fh = os.fdopen(fd, "r", encoding="utf-8", errors="ignore")
+finally:
+    if fh is None:
+        os.close(fd)
+with fh:
+    raw = fh.read(262144)
+val = ""
+for line in raw.splitlines():
+    s = line.strip()
+    if not s or s.startswith("#"):
+        continue
+    s = re.sub(r"^export\s+", "", s, count=1)
+    if "=" not in s:
+        continue
+    k, v = s.split("=", 1)
+    if k.strip() == "OLLAMA_MODELS":
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        if v.strip():
+            val = v.strip()
+if val:
+    # normpath keeps a leading "//"; collapse it so the /var/lib/ollama comparison holds.
+    norm = posixpath.normpath("/" + val.lstrip("/")) if val.startswith("/") else posixpath.normpath(val)
+    if norm != data_dir and not norm.startswith(data_dir + "/"):
+        print(norm)
+PYEOF
+)"
+fi
+
+# Pre-check mountpoints under /var/lib/ollama and /etc/ollama BEFORE any mutation
+# when DELETE_DATA=true, because safe_rm_rf (--one-file-system) would fail mid-removal.
+# Prefer a single pass over /proc/self/mountinfo (unescaping \040 etc.) without traversing
+# service-writable directories; fall back to mountpoint -q only if mountinfo is unreadable.
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    _mp_out=""
+    _mp_rc=0
+    _mp_out="$(python3 -I - /var/lib/ollama /etc/ollama <<'PYEOF' 2>/dev/null
+import os
+import posixpath
+import re
+import sys
+
+slash = chr(47)
+in_test = bool(os.environ.get("TEST_ROOT") or os.environ.get("AF_FIXTURE_ROOT"))
+mountinfo_path = (
+    os.environ.get("AF_TEST_MOUNTINFO")
+    if (in_test and os.environ.get("AF_TEST_MOUNTINFO"))
+    else "/proc/self/mountinfo"
+)
+
+def norm_abs(p):
+    if not p:
+        return ""
+    if p.startswith(slash):
+        return posixpath.normpath(slash + p.lstrip(slash))
+    return posixpath.normpath(p)
+
+roots = [norm_abs(arg) for arg in sys.argv[1:] if arg]
+try:
+    with open(mountinfo_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
+        lines = fh.readlines()
+except OSError:
+    raise SystemExit(2)
+
+found = []
+for raw_line in lines:
+    line = raw_line.rstrip("\n")
+    if not line:
+        continue
+    fields = line.split(" ")
+    if len(fields) < 5:
+        continue
+    mp_raw = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+    mp = norm_abs(mp_raw)
+    for root in roots:
+        if mp == root or mp.startswith(root.rstrip(slash) + slash):
+            found.append(mp)
+            break
+
+if found:
+    print(found[0])
+    raise SystemExit(3)
+raise SystemExit(0)
+PYEOF
+    )" || _mp_rc=$?
+    if [[ "$_mp_rc" -eq 3 ]]; then
+        print_error "Refusing DELETE_DATA=true removal because ${_mp_out} is a mounted filesystem. Unmount ${_mp_out} first or re-run removal with DELETE_DATA=false."
+        exit 1
+    elif [[ "$_mp_rc" -eq 2 ]]; then
+        if ! command -v mountpoint >/dev/null 2>&1; then
+            print_error "Cannot safely purge ${APP_LABEL} data because /proc/self/mountinfo is unreadable and 'mountpoint' is unavailable."
+            exit 1
+        fi
+        for _purge_root in /var/lib/ollama /etc/ollama; do
+            if [[ -d "$_purge_root" && ! -L "$_purge_root" ]]; then
+                while IFS= read -r -d '' _candidate_dir; do
+                    [[ ! -L "$_candidate_dir" ]] || continue
+                    if mountpoint -q -- "$_candidate_dir"; then
+                        print_error "Refusing DELETE_DATA=true removal because ${_candidate_dir} is a mounted filesystem. Unmount ${_candidate_dir} first or re-run removal with DELETE_DATA=false."
+                        exit 1
+                    fi
+                done < <(find -P "$_purge_root" -xdev -type d -print0 2>/dev/null)
+            fi
+        done
+    elif [[ "$_mp_rc" -ne 0 ]]; then
+        print_error "Failed to verify mount points before purging ${APP_LABEL} data."
+        exit 1
+    fi
+fi
+
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "$SERVICE_NAME"
+
+report_progress 50 "Removing ${APP_LABEL} binaries and runtime tree..."
+if [[ -L /usr/local/bin/ollama ]]; then
+    _cli_target="$(readlink -- /usr/local/bin/ollama 2>/dev/null || true)"
+    if [[ "$_cli_target" == /opt/ollama/bin/ollama ]]; then
+        rm -f -- /usr/local/bin/ollama
+    fi
+fi
+
+if [[ -e /opt/ollama || -L /opt/ollama ]]; then
+    safe_rm_rf /opt/ollama
+fi
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 75 "Purging ${APP_LABEL} models, configuration, backups, and service account..."
+    purge_app_archive_backups "$SERVICE_NAME" "/opt/ollama"
+    purge_app_archive_backups "$PACKAGE_NAME" "/opt/ollama"
+    safe_rm_rf /var/lib/ollama
+    safe_rm_rf /etc/ollama
+    purge_system_user "$APP_USER" --keep-home
+    if [[ -n "$CUSTOM_OLLAMA_MODELS" ]]; then
+        print_info "Retained custom OLLAMA_MODELS directory outside /var/lib/ollama: ${CUSTOM_OLLAMA_MODELS} (remove manually if no longer needed)."
+    fi
+else
+    report_progress 75 "Preserving ${APP_LABEL} models and configuration (/var/lib/ollama, /etc/ollama)..."
+    log_info "Preserved /var/lib/ollama and /etc/ollama because DELETE_DATA is not true."
+    if [[ -n "$CUSTOM_OLLAMA_MODELS" ]]; then
+        print_info "Preserved custom OLLAMA_MODELS directory because DELETE_DATA is not true: ${CUSTOM_OLLAMA_MODELS}"
+    fi
+    _retained_backups=()
+    _prev_nullglob=0
+    shopt -q nullglob && _prev_nullglob=1
+    shopt -s nullglob
+    for _backup_entry in /opt/ollama.af-backup.*; do
+        [[ -e "$_backup_entry" || -L "$_backup_entry" ]] || continue
+        _retained_backups+=("$_backup_entry")
+    done
+    if [[ "$_prev_nullglob" -eq 0 ]]; then
+        shopt -u nullglob
+    fi
+    if [[ "${#_retained_backups[@]}" -gt 0 ]]; then
+        print_info "Preserved rollback backup(s) because DELETE_DATA is not true: ${_retained_backups[*]}"
+    fi
+fi
+
+remove_lock "$PACKAGE_NAME"
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 100 "${APP_LABEL} removed and models/configuration purged."
+else
+    report_progress 100 "${APP_LABEL} removed; models and configuration retained unless DELETE_DATA=true."
+fi
+log_info "${PACKAGE_NAME} removed successfully."

@@ -1,0 +1,3434 @@
+#!/bin/bash
+# AetherFlow Package Installer: Open WebUI
+# Category: Automation
+# Default Port: 8405
+# Service Unit: af-open-webui.service
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="open-webui"
+APP_USER="open-webui"
+SERVICE_NAME="af-open-webui"
+APP_LABEL="Open WebUI"
+SECONDS=0
+# Runner enforces a 3600 s hard cap (SIGKILL of the process group, no cleanup trap).
+# Size downloads, apt/pip steps, and the pre-activation gate so the entire run fits
+# inside 3600 s with enough reserve left for both readiness waits and rollback.
+OPEN_WEBUI_TOTAL_BUDGET_SECS=3600
+OPEN_WEBUI_MIN_DOWNLOAD_BUDGET_SECS=300
+OPEN_WEBUI_WHEEL_PLANNED_BUDGET_SECS=600
+OPEN_WEBUI_SDIST_PLANNED_BUDGET_SECS=300
+OPEN_WEBUI_PBS_PLANNED_BUDGET_SECS=300
+OPEN_WEBUI_PIP_RESERVE_SECS=450
+OPEN_WEBUI_PIP_SOCKET_TIMEOUT_SECS=60
+OPEN_WEBUI_MIN_PIP_STEP_SECS=120
+OPEN_WEBUI_MIN_APT_STEP_SECS=60
+# wait_for_service_ready worst case is curl --max-time 5 + sleep 1 = 6 s/attempt.
+OPEN_WEBUI_READY_SECS_PER_ATTEMPT=6
+OPEN_WEBUI_POST_BOOTSTRAP_READY_CAP=60
+OPEN_WEBUI_MIN_WAIT1_ATTEMPTS_CAP=90
+OPEN_WEBUI_MIN_WAIT2_ATTEMPTS_CAP=30
+OPEN_WEBUI_SNAPSHOT_OVERHEAD_SECS=120
+OPEN_WEBUI_ROLLBACK_RESERVE_SECS=180
+OPEN_WEBUI_TORCH_DEP_SPECS=(
+    "sympy==1.14.0"
+    "mpmath==1.3.0"
+    "networkx==3.6.1"
+    "jinja2==3.1.6"
+)
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+normalize_bind_address() {
+    python3 -I - "$1" <<'PYBIND'
+import ipaddress, sys
+
+raw = sys.argv[1].strip()
+if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+    raise SystemExit(1)
+if raw.startswith("[") and raw.endswith("]"):
+    inner = raw[1:-1]
+    try:
+        ip = ipaddress.ip_address(inner)
+    except ValueError:
+        raise SystemExit(1)
+    if ip.version != 6:
+        raise SystemExit(1)
+    print(str(ip))
+    raise SystemExit(0)
+if raw == "localhost":
+    print("localhost")
+    raise SystemExit(0)
+try:
+    ip = ipaddress.ip_address(raw)
+except ValueError:
+    raise SystemExit(1)
+print(str(ip))
+PYBIND
+}
+
+readiness_url_for_bind() {
+    local bind_addr="$1" port="$2" host=""
+    case "$bind_addr" in
+        0.0.0.0|\*) host="127.0.0.1" ;;
+        ::|\[::\]) host="[::1]" ;;
+        *:*) host="[${bind_addr}]" ;;
+        *) host="$bind_addr" ;;
+    esac
+    printf 'http://%s:%s/health\n' "$host" "$port"
+}
+
+check_open_webui_min_version() {
+    # Exit 0 if >= 0.14.0, exit 1 if < 0.14.0, exit 2 if version format is unsupported.
+    # Open WebUI >= 0.14.0 is the minimum supported/tested baseline (ships
+    # backend/requirements.lock for hash-pinned binary installs and WEBUI_ADMIN_* seeding).
+    # Accepts PEP 440 epoch, release, pre, post, dev, and local segments consistently
+    # with af_normalize_exact_registry_version pypi.
+    python3 -I - "$1" <<'PYVER'
+import re, sys
+
+raw = sys.argv[1].strip()
+m = re.fullmatch(
+    r"(?:([1-9]\d*)!)?(\d+(?:\.\d+)*)(?:(a|b|rc)(\d+))?(?:\.post(\d+))?(?:\.dev(\d+))?(?:\+([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?",
+    raw,
+    re.ASCII,
+)
+if not m:
+    raise SystemExit(2)
+epoch = int(m.group(1) or 0)
+rel = [int(p) for p in m.group(2).split(".")]
+while len(rel) < 3:
+    rel.append(0)
+pre_tag = m.group(3)
+pre_num = int(m.group(4)) if m.group(4) is not None else 0
+post_num = int(m.group(5)) if m.group(5) is not None else -1
+dev_num = int(m.group(6)) if m.group(6) is not None else -1
+local_str = m.group(7)
+if dev_num >= 0 and pre_tag is None and post_num < 0:
+    stage = (0, dev_num, 0)
+elif pre_tag is not None:
+    stage = ({"a": 1, "b": 2, "rc": 3}[pre_tag], pre_num, -1 if dev_num >= 0 else 0)
+elif post_num >= 0:
+    stage = (5, post_num, -1 if dev_num >= 0 else 0)
+else:
+    stage = (4, 0, 1 if local_str else 0)
+ver = (epoch, tuple(rel), stage)
+min_ver = (0, (0, 14, 0), (4, 0, 0))
+if ver < min_ver:
+    raise SystemExit(1)
+PYVER
+}
+
+# Single shared EnvironmentFile validator + reader matching systemd src/basic/env-file.c
+# semantics (fail-closed across the whole file so validation and reading can never diverge).
+open_webui_env_file_helper() {
+    local mode="$1" env_path="$2" key_name="${3:-}"
+    python3 -I - "$mode" "$env_path" "$key_name" <<'PYENV'
+import os, pathlib, stat, sys
+
+mode = sys.argv[1]
+env_path = os.path.abspath(sys.argv[2])
+req_key = sys.argv[3] if len(sys.argv) > 3 else ""
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+DUMP_KEYS = (
+    "DATA_DIR",
+    "STATIC_DIR",
+    "DATABASE_TYPE",
+    "DATABASE_URL",
+    "DATABASE_MIGRATION_URL",
+    "ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS",
+    "WEBUI_SECRET_KEY",
+    "HOST",
+    "PORT",
+)
+MANAGED_KEYS = set(DUMP_KEYS)
+NON_EMPTY_KEYS = {"DATABASE_URL", "DATABASE_MIGRATION_URL", "DATABASE_TYPE"}
+
+def fail(msg: str) -> None:
+    sys.stderr.write(msg + "\n")
+    raise SystemExit(1)
+
+p = pathlib.PurePosixPath(env_path)
+if ".." in p.parts or not p.name:
+    fail(f"Refusing unsafe environment file path: {env_path}")
+try:
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+except OSError as exc:
+    fail(f"Unable to open / for environment file check: {exc}")
+try:
+    for part in p.parts[1:-1]:
+        nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt
+    fd = os.open(p.name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cur_fd)
+except FileNotFoundError:
+    os.close(cur_fd)
+    if mode == "dump":
+        for _k in DUMP_KEYS:
+            print("VAL:")
+    raise SystemExit(0)
+except OSError as exc:
+    os.close(cur_fd)
+    fail(f"Refusing unsafe environment file {env_path}: {exc}")
+os.close(cur_fd)
+
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 262144:
+        fail(f"Refusing non-regular, hardlinked, or oversized environment file: {env_path}")
+    raw = os.read(fd, 262145)
+    if len(raw) > 262144:
+        fail(f"Refusing oversized environment file: {env_path}")
+finally:
+    os.close(fd)
+
+if b"\x00" in raw:
+    fail(f"Refusing {env_path}: NUL byte present.")
+
+text = raw.decode("utf-8", errors="replace")
+values = {}
+seen_managed = set()
+
+for lineno, raw_line in enumerate(text.split("\n"), 1):
+    # Allow consistent CRLF line endings; refuse bare CR anywhere in the file.
+    line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+    if "\r" in line:
+        fail(f"Refusing {env_path}: line {lineno} contains a bare carriage return (CR).")
+    # systemd joins any line ending in an unescaped trailing backslash with the next line.
+    trailing_bs = len(line) - len(line.rstrip("\\"))
+    if trailing_bs % 2 == 1:
+        fail(
+            f"Refusing {env_path}: line {lineno} ends in an unescaped backslash "
+            "(systemd line continuation is unsupported)."
+        )
+    stripped_lead = line.lstrip(" \t")
+    if not stripped_lead or stripped_lead.startswith(("#", ";")):
+        continue
+    if "=" not in line:
+        continue
+    # Refuse leading whitespace on assignment lines so set_config_value (^KEY=) and
+    # systemd EnvironmentFile parsing cannot diverge.
+    if line != stripped_lead:
+        fail(f"Refusing {env_path}: line {lineno} has disallowed leading whitespace on an assignment line.")
+    k_raw, v_raw = line.split("=", 1)
+    if k_raw != k_raw.rstrip(" \t"):
+        fail(f"Refusing {env_path}: line {lineno} has disallowed whitespace before '='.")
+    key = k_raw
+    if key in MANAGED_KEYS:
+        if key in seen_managed:
+            fail(f"Refusing {env_path}: duplicate occurrence of managed/protected key {key} on line {lineno}.")
+        seen_managed.add(key)
+        if v_raw != v_raw.lstrip(" \t"):
+            fail(f"Refusing {env_path}: {key} on line {lineno} has disallowed whitespace after '='.")
+        if any(ch in v_raw for ch in ("\\", "$", "`")):
+            fail(
+                f"Refusing {env_path}: {key} on line {lineno} contains a disallowed "
+                "escape or expansion character ('\\', '$', or '`')."
+            )
+
+    v = v_raw.strip(" \t")
+    state = "NORMAL"
+    idx = 0
+    vlen = len(v)
+    quote_segments = 0
+    has_unquoted_before_quote = False
+    has_chars_after_close = False
+    quote_char_inside = False
+    parsed_chars = []
+
+    while idx < vlen:
+        ch = v[idx]
+        if state == "NORMAL":
+            if ch == "\\":
+                if idx + 1 >= vlen:
+                    fail(f"Refusing {env_path}: line {lineno} ends in an unescaped backslash.")
+                parsed_chars.append(v[idx + 1])
+                if quote_segments > 0:
+                    has_chars_after_close = True
+                else:
+                    has_unquoted_before_quote = True
+                idx += 2
+                continue
+            if ch == "'":
+                quote_segments += 1
+                state = "SQ"
+                idx += 1
+                continue
+            if ch == '"':
+                quote_segments += 1
+                state = "DQ"
+                idx += 1
+                continue
+            parsed_chars.append(ch)
+            if quote_segments > 0:
+                has_chars_after_close = True
+            else:
+                has_unquoted_before_quote = True
+            idx += 1
+        elif state == "SQ":
+            if ch == "'":
+                state = "NORMAL"
+                idx += 1
+                continue
+            if ch == '"':
+                quote_char_inside = True
+            parsed_chars.append(ch)
+            idx += 1
+        elif state == "DQ":
+            if ch == "\\":
+                if idx + 1 >= vlen:
+                    fail(f"Refusing {env_path}: {key} on line {lineno} has an unclosed double quote.")
+                nxt = v[idx + 1]
+                if nxt in ('"', "'"):
+                    quote_char_inside = True
+                parsed_chars.append(nxt)
+                idx += 2
+                continue
+            if ch == '"':
+                state = "NORMAL"
+                idx += 1
+                continue
+            if ch == "'":
+                quote_char_inside = True
+            parsed_chars.append(ch)
+            idx += 1
+
+    if state != "NORMAL":
+        fail(
+            f"Refusing {env_path}: {key} on line {lineno} has a quote that is not closed "
+            "on the same line (multi-line quoted values are unsupported)."
+        )
+    if quote_segments > 1:
+        fail(
+            f"Refusing {env_path}: {key} on line {lineno} contains multiple/concatenated "
+            "quoted segments (unsupported)."
+        )
+    if quote_segments > 0 and (has_unquoted_before_quote or has_chars_after_close):
+        fail(
+            f"Refusing {env_path}: {key} on line {lineno} mixes unquoted text with quoted "
+            "segments or has trailing characters after the closing quote."
+        )
+    if key in MANAGED_KEYS and quote_char_inside:
+        fail(
+            f"Refusing {env_path}: managed/protected key {key} on line {lineno} contains "
+            "a quote character inside a quoted value."
+        )
+
+    parsed_val = "".join(parsed_chars).strip(" \t")
+    if key in NON_EMPTY_KEYS and not parsed_val:
+        fail(f"Refusing {env_path}: {key} on line {lineno} is explicitly empty.")
+    values[key] = parsed_val
+
+if mode == "validate":
+    raise SystemExit(0)
+if mode == "get":
+    val = values.get(req_key, "")
+    if val:
+        print(val)
+    raise SystemExit(0)
+if mode == "dump":
+    for k in DUMP_KEYS:
+        print(f"VAL:{values.get(k, '')}")
+    raise SystemExit(0)
+fail(f"Unknown env file helper mode: {mode}")
+PYENV
+}
+
+EXISTING_PORT=""
+if [[ -f /etc/open-webui/open-webui.env && ! -L /etc/open-webui/open-webui.env ]]; then
+    EXISTING_PORT="$(open_webui_env_file_helper get /etc/open-webui/open-webui.env PORT 2>/dev/null || true)"
+fi
+REQUESTED_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+APP_PORT="${REQUESTED_PORT:-${EXISTING_PORT:-8405}}"
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535 (got: ${APP_PORT})."
+    exit 1
+fi
+export AF_APP_PORT="$APP_PORT"
+
+NORMALIZED_AF_BIND=""
+if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
+    if ! NORMALIZED_AF_BIND="$(normalize_bind_address "$AF_BIND_ADDRESS" 2>/dev/null)"; then
+        print_error "AF_BIND_ADDRESS is not a valid IP address or localhost: ${AF_BIND_ADDRESS}"
+        exit 1
+    fi
+fi
+
+OPEN_WEBUI_READY_ATTEMPTS="${AF_OPEN_WEBUI_READY_ATTEMPTS:-180}"
+if [[ ! "$OPEN_WEBUI_READY_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "AF_OPEN_WEBUI_READY_ATTEMPTS must be a positive integer."
+    exit 1
+fi
+OPEN_WEBUI_POST_BOOTSTRAP_READY_ATTEMPTS=$(( 10#$OPEN_WEBUI_READY_ATTEMPTS < OPEN_WEBUI_POST_BOOTSTRAP_READY_CAP ? 10#$OPEN_WEBUI_READY_ATTEMPTS : OPEN_WEBUI_POST_BOOTSTRAP_READY_CAP ))
+OPEN_WEBUI_MIN_WAIT1_ATTEMPTS=$(( 10#$OPEN_WEBUI_READY_ATTEMPTS < OPEN_WEBUI_MIN_WAIT1_ATTEMPTS_CAP ? 10#$OPEN_WEBUI_READY_ATTEMPTS : OPEN_WEBUI_MIN_WAIT1_ATTEMPTS_CAP ))
+OPEN_WEBUI_MIN_WAIT2_ATTEMPTS=$(( OPEN_WEBUI_POST_BOOTSTRAP_READY_ATTEMPTS < OPEN_WEBUI_MIN_WAIT2_ATTEMPTS_CAP ? OPEN_WEBUI_POST_BOOTSTRAP_READY_ATTEMPTS : OPEN_WEBUI_MIN_WAIT2_ATTEMPTS_CAP ))
+# Reserve enough wall-clock time before stopping/mutating the live service at the
+# true 6 s/attempt worst case of wait_for_service_ready (curl --max-time 5 + sleep 1)
+# to cover guaranteed floors for both waits plus snapshot/chown overhead and rollback
+# headroom (scaled from measured data size and measured snapshot duration). Each
+# individual wait is also dynamically bounded against remaining wall-clock budget minus
+# OPEN_WEBUI_ROLLBACK_RESERVE_SECS to preserve rollback headroom under the 3600 s cap.
+af_open_webui_recompute_activation_reserve() {
+    OPEN_WEBUI_ACTIVATION_RESERVE_SECS=$(( (OPEN_WEBUI_MIN_WAIT1_ATTEMPTS + OPEN_WEBUI_MIN_WAIT2_ATTEMPTS) * OPEN_WEBUI_READY_SECS_PER_ATTEMPT + OPEN_WEBUI_SNAPSHOT_OVERHEAD_SECS + OPEN_WEBUI_ROLLBACK_RESERVE_SECS ))
+    if (( 10#$OPEN_WEBUI_READY_ATTEMPTS * OPEN_WEBUI_READY_SECS_PER_ATTEMPT + OPEN_WEBUI_ROLLBACK_RESERVE_SECS >= OPEN_WEBUI_TOTAL_BUDGET_SECS || OPEN_WEBUI_ACTIVATION_RESERVE_SECS >= OPEN_WEBUI_TOTAL_BUDGET_SECS - OPEN_WEBUI_PIP_RESERVE_SECS )); then
+        print_error "AF_OPEN_WEBUI_READY_ATTEMPTS (${OPEN_WEBUI_READY_ATTEMPTS}) at ${OPEN_WEBUI_READY_SECS_PER_ATTEMPT}s/attempt cannot fit inside the ${OPEN_WEBUI_TOTAL_BUDGET_SECS}s wall-clock cap with ${OPEN_WEBUI_ROLLBACK_RESERVE_SECS}s rollback reserve (activation_reserve=${OPEN_WEBUI_ACTIVATION_RESERVE_SECS}s)."
+        return 1
+    fi
+    return 0
+}
+af_open_webui_recompute_activation_reserve || exit 1
+
+af_open_webui_elapsed_secs() {
+    local elapsed="$SECONDS" raw_file_val=""
+    if [[ -n "${TEST_ROOT:-}${AF_FIXTURE_ROOT:-}" ]]; then
+        if [[ "${AF_OPEN_WEBUI_TEST_ELAPSED_OVERRIDE_SECONDS:-0}" == "1" ]]; then
+            elapsed=0
+        fi
+        if [[ -n "${AF_OPEN_WEBUI_TEST_ELAPSED_SECS:-}" && "${AF_OPEN_WEBUI_TEST_ELAPSED_SECS}" =~ ^[0-9]+$ ]]; then
+            elapsed=$(( elapsed + 10#${AF_OPEN_WEBUI_TEST_ELAPSED_SECS} ))
+        fi
+        if [[ -n "${AF_OPEN_WEBUI_TEST_ELAPSED_FILE:-}" && -f "${AF_OPEN_WEBUI_TEST_ELAPSED_FILE}" && ! -L "${AF_OPEN_WEBUI_TEST_ELAPSED_FILE}" ]]; then
+            raw_file_val="$(tr -d '[:space:]' < "${AF_OPEN_WEBUI_TEST_ELAPSED_FILE}" 2>/dev/null || true)"
+            if [[ "$raw_file_val" =~ ^[0-9]+$ ]]; then
+                elapsed=$(( elapsed + 10#${raw_file_val} ))
+            fi
+        fi
+    fi
+    printf '%s\n' "$elapsed"
+}
+
+af_open_webui_compute_download_budget() {
+    local planned="$1" remaining_downloads="$2" label="$3"
+    local elapsed=0 remaining=0 max_safe=0 budget=0
+    elapsed="$(af_open_webui_elapsed_secs)"
+    remaining=$(( OPEN_WEBUI_TOTAL_BUDGET_SECS - elapsed - OPEN_WEBUI_ACTIVATION_RESERVE_SECS - OPEN_WEBUI_PIP_RESERVE_SECS ))
+    # download_file uses --max-time B --retry-max-time B, so worst-case wall time per
+    # download is < 2*B. Divide remaining download window across all remaining downloads.
+    max_safe=$(( remaining / (2 * remaining_downloads) ))
+    budget="$planned"
+    if (( max_safe < budget )); then
+        budget="$max_safe"
+    fi
+    if (( budget < OPEN_WEBUI_MIN_DOWNLOAD_BUDGET_SECS )); then
+        print_error "Insufficient remaining wall-clock budget for ${label} download (elapsed=${elapsed}s, remaining_before_reserves=$(( OPEN_WEBUI_TOTAL_BUDGET_SECS - elapsed ))s, activation_reserve=${OPEN_WEBUI_ACTIVATION_RESERVE_SECS}s, pip_reserve=${OPEN_WEBUI_PIP_RESERVE_SECS}s, safe_per_attempt=${max_safe}s < ${OPEN_WEBUI_MIN_DOWNLOAD_BUDGET_SECS}s minimum)."
+        return 1
+    fi
+    printf '%s\n' "$budget"
+}
+
+af_open_webui_compute_step_budget() {
+    local min_secs="$1" cap_secs="$2" label="$3" extra_reserve="${4:-0}"
+    local elapsed=0 remaining=0 budget=0
+    elapsed="$(af_open_webui_elapsed_secs)"
+    remaining=$(( OPEN_WEBUI_TOTAL_BUDGET_SECS - elapsed - OPEN_WEBUI_ACTIVATION_RESERVE_SECS - extra_reserve ))
+    if (( remaining < min_secs )); then
+        print_error "Insufficient remaining wall-clock budget for ${label} (elapsed=${elapsed}s, remaining_before_reserves=${remaining}s < ${min_secs}s minimum, activation_reserve=${OPEN_WEBUI_ACTIVATION_RESERVE_SECS}s, extra_reserve=${extra_reserve}s)."
+        return 1
+    fi
+    budget="$remaining"
+    if (( cap_secs > 0 && budget > cap_secs )); then
+        budget="$cap_secs"
+    fi
+    printf '%s\n' "$budget"
+}
+
+af_open_webui_require_activation_budget() {
+    local elapsed=0 remaining=0
+    elapsed="$(af_open_webui_elapsed_secs)"
+    remaining=$(( OPEN_WEBUI_TOTAL_BUDGET_SECS - elapsed ))
+    if (( remaining < OPEN_WEBUI_ACTIVATION_RESERVE_SECS )); then
+        print_error "Insufficient remaining wall-clock budget before service stop/activation (elapsed=${elapsed}s, remaining=${remaining}s < ${OPEN_WEBUI_ACTIVATION_RESERVE_SECS}s required for readiness waits and rollback); aborting cleanly without mutating the running service."
+        return 1
+    fi
+    return 0
+}
+
+af_open_webui_bound_ready_attempts() {
+    local desired="$1" extra_reserve="$2" label="$3"
+    local elapsed=0 remaining=0 max_attempts=0 bounded=0
+    elapsed="$(af_open_webui_elapsed_secs)"
+    remaining=$(( OPEN_WEBUI_TOTAL_BUDGET_SECS - elapsed - extra_reserve ))
+    if (( remaining < OPEN_WEBUI_READY_SECS_PER_ATTEMPT )); then
+        print_error "Insufficient remaining wall-clock budget for ${label} readiness wait (elapsed=${elapsed}s, remaining_before_reserve=${remaining}s < ${OPEN_WEBUI_READY_SECS_PER_ATTEMPT}s, reserved=${extra_reserve}s); aborting to preserve rollback window."
+        return 1
+    fi
+    max_attempts=$(( remaining / OPEN_WEBUI_READY_SECS_PER_ATTEMPT ))
+    bounded=$(( 10#$desired ))
+    if (( max_attempts < bounded )); then
+        bounded="$max_attempts"
+        print_warn "Capping ${label} readiness wait from ${desired} to ${bounded} attempts (${remaining}s left before ${extra_reserve}s reserve at ${OPEN_WEBUI_READY_SECS_PER_ATTEMPT}s/attempt)."
+    fi
+    printf '%s\n' "$bounded"
+}
+
+if [[ -n "${AF_PYTHON_STANDALONE_TAG:-}" ]]; then
+    if [[ ! "$AF_PYTHON_STANDALONE_TAG" =~ ^[0-9A-Za-z._-]+$ || "$AF_PYTHON_STANDALONE_TAG" == *..* ]]; then
+        print_error "AF_PYTHON_STANDALONE_TAG contains unsupported characters."
+        exit 1
+    fi
+fi
+
+# Mirror upstream Dockerfile: pin exact CPU torch 2.9.1 to avoid multi-GB CUDA wheels
+# and torch 2.10.0 aarch64 SIGILL on ARM devices (open-webui#21349).
+OPEN_WEBUI_TORCH_VERSION="${AF_OPEN_WEBUI_TORCH_VERSION:-}"
+if [[ -z "$OPEN_WEBUI_TORCH_VERSION" && -n "${AF_OPEN_WEBUI_TORCH_SPEC:-}" ]]; then
+    if [[ "$AF_OPEN_WEBUI_TORCH_SPEC" =~ ^torch==([0-9]+(\.[0-9]+)+)(\+cpu)?$ ]]; then
+        OPEN_WEBUI_TORCH_VERSION="${BASH_REMATCH[1]}"
+    else
+        print_error "AF_OPEN_WEBUI_TORCH_SPEC must pin an exact CPU version (e.g. torch==2.9.1+cpu), or set AF_OPEN_WEBUI_TORCH_VERSION."
+        exit 1
+    fi
+fi
+: "${OPEN_WEBUI_TORCH_VERSION:=2.9.1}"
+if [[ ! "$OPEN_WEBUI_TORCH_VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+    print_error "AF_OPEN_WEBUI_TORCH_VERSION must be a numeric release version (e.g. 2.9.1)."
+    exit 1
+fi
+
+OPEN_WEBUI_OPT_MB_OVERRIDE="${AF_OPEN_WEBUI_MIN_OPT_MB:-}"
+if [[ -n "$OPEN_WEBUI_OPT_MB_OVERRIDE" && ! "$OPEN_WEBUI_OPT_MB_OVERRIDE" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "AF_OPEN_WEBUI_MIN_OPT_MB must be a positive integer."
+    exit 1
+fi
+
+OPEN_WEBUI_MIN_BACKUP_MB="${AF_OPEN_WEBUI_MIN_BACKUP_MB:-512}"
+if [[ ! "$OPEN_WEBUI_MIN_BACKUP_MB" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "AF_OPEN_WEBUI_MIN_BACKUP_MB must be a positive integer."
+    exit 1
+fi
+
+TARGET_VER=""
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    TARGET_VER="$(af_normalize_exact_registry_version pypi "${AF_TARGET_VERSION}")" || exit 1
+    _min_ver_rc=0
+    check_open_webui_min_version "$TARGET_VER" 2>/dev/null || _min_ver_rc=$?
+    if (( _min_ver_rc == 1 )); then
+        print_error "Open WebUI version ${TARGET_VER} is unsupported: minimum supported baseline is 0.14.0 (tested release series with backend/requirements.lock hash-pinned binary installs)."
+        exit 1
+    elif (( _min_ver_rc != 0 )); then
+        print_error "Open WebUI version ${TARGET_VER} has an unsupported version format."
+        exit 1
+    fi
+fi
+
+mkdir -p /install /run/lock
+exec 9>/run/lock/aetherflow-open-webui.lock
+flock -n 9 || { print_error "Another Open WebUI installation is running."; exit 1; }
+
+validate_config_paths \
+    /opt/open-webui/.af-version \
+    /etc/open-webui/open-webui.env \
+    /etc/open-webui/.bootstrap-admin.env \
+    /etc/systemd/system/af-open-webui.service \
+    /var/lib/open-webui/webui.db \
+    /var/lib/open-webui/webui.db-wal \
+    /var/lib/open-webui/webui.db-shm \
+    /var/lib/open-webui/static/.af-static-check
+
+for managed_dir in /opt/open-webui /var/lib/open-webui /etc/open-webui /var/lib/open-webui/static; do
+    if [[ -L "$managed_dir" ]]; then
+        print_error "Refusing symlinked Open WebUI path: ${managed_dir}"
+        exit 1
+    fi
+done
+
+# Delete any stale one-shot bootstrap password file left by a prior SIGKILLed run
+# BEFORE inspecting state or creating a rollback snapshot.
+if [[ -d /etc/open-webui && ! -L /etc/open-webui && ( -e /etc/open-webui/.bootstrap-admin.env || -L /etc/open-webui/.bootstrap-admin.env ) ]]; then
+    safe_rm_rf /etc/open-webui/.bootstrap-admin.env
+fi
+
+validate_in_tree_dir() {
+    local candidate="$1" allow_root="${2:-0}"
+    python3 -I - "$candidate" /var/lib/open-webui "$allow_root" <<'PYPATH'
+import pathlib, posixpath, sys
+
+raw = sys.argv[1].strip()
+data_root = posixpath.normpath(sys.argv[2])
+allow_root = sys.argv[3] == "1"
+
+if not raw or not raw.startswith("/") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+    raise SystemExit(1)
+if "//" in raw:
+    raise SystemExit(1)
+if ".." in pathlib.PurePosixPath(raw).parts:
+    raise SystemExit(1)
+norm = posixpath.normpath(raw)
+if allow_root and norm == data_root:
+    print(norm)
+    raise SystemExit(0)
+if norm.startswith(data_root + "/"):
+    print(norm)
+    raise SystemExit(0)
+raise SystemExit(1)
+PYPATH
+}
+
+validate_sqlite_db_url() {
+    local url_val="$1"
+    AF_CHECK_DB_URL="$url_val" python3 -I - /var/lib/open-webui <<'PYDB'
+import os, pathlib, posixpath, sys, urllib.parse
+
+url = os.environ.pop("AF_CHECK_DB_URL").strip()
+data_root = posixpath.normpath(sys.argv[1])
+if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+    print("UNSUPPORTED:control-chars")
+    sys.exit(0)
+parsed = urllib.parse.urlsplit(url)
+scheme = (parsed.scheme or "").lower()
+if scheme in ("sqlite", "sqlite+aiosqlite", "sqlite+pysqlite", "sqlite+sqlite3"):
+    if parsed.netloc:
+        print("UNSUPPORTED:sqlite-nonempty-netloc")
+        sys.exit(0)
+    if not url.lower().startswith(scheme + ":///"):
+        print("UNSUPPORTED:sqlite-missing-triple-slash")
+        sys.exit(0)
+    if parsed.fragment:
+        print("UNSUPPORTED:sqlite-fragment")
+        sys.exit(0)
+    if parsed.query:
+        q_unquoted = urllib.parse.unquote(parsed.query)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in q_unquoted):
+            print("UNSUPPORTED:sqlite-control-chars")
+            sys.exit(0)
+        for qk, _qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+            if qk.strip().lower() == "uri":
+                print("UNSUPPORTED:sqlite-uri-param")
+                sys.exit(0)
+    raw_path = urllib.parse.unquote(parsed.path)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
+        print("UNSUPPORTED:sqlite-control-chars")
+        sys.exit(0)
+    if raw_path.startswith("//"):
+        # 4-slash SQLite URL: sqlite:////abs/path.db -> absolute path
+        abs_raw = raw_path[1:]
+        if "//" in abs_raw:
+            print("UNSUPPORTED:sqlite-double-slash")
+            sys.exit(0)
+        if abs_raw.lstrip("/").lower().startswith("file:"):
+            print("UNSUPPORTED:sqlite-file-uri")
+            sys.exit(0)
+        if not abs_raw.startswith("/") or abs_raw in ("/", "/:memory:"):
+            print("UNSUPPORTED:sqlite-invalid-absolute")
+            sys.exit(0)
+        if ".." in pathlib.PurePosixPath(abs_raw).parts:
+            print("UNSUPPORTED:sqlite-dotdot")
+            sys.exit(0)
+        db_path = posixpath.normpath(abs_raw)
+    elif raw_path.startswith("/"):
+        # 3-slash SQLite URL: sqlite:///rel.db -> relative to WorkingDirectory (/var/lib/open-webui)
+        rel_raw = raw_path[1:]
+        if "//" in rel_raw:
+            print("UNSUPPORTED:sqlite-double-slash")
+            sys.exit(0)
+        if rel_raw.lower().startswith("file:"):
+            print("UNSUPPORTED:sqlite-file-uri")
+            sys.exit(0)
+        if not rel_raw or rel_raw == ":memory:" or rel_raw.startswith("/"):
+            print("UNSUPPORTED:sqlite-invalid-relative")
+            sys.exit(0)
+        if ".." in pathlib.PurePosixPath(rel_raw).parts:
+            print("UNSUPPORTED:sqlite-dotdot")
+            sys.exit(0)
+        db_path = posixpath.normpath(posixpath.join(data_root, rel_raw))
+    else:
+        print("UNSUPPORTED:sqlite-empty-path")
+        sys.exit(0)
+    if db_path == data_root or not db_path.startswith(data_root + "/"):
+        print("OUT_OF_TREE:" + db_path)
+        sys.exit(0)
+    top_component = db_path[len(data_root) + 1:].split("/", 1)[0]
+    if top_component in ("cache", "uploads"):
+        print("UNSUPPORTED:sqlite-in-excluded-dir")
+        sys.exit(0)
+    print("SQLITE:" + db_path)
+elif "sqlcipher" in scheme:
+    print("SQLCIPHER:" + scheme)
+else:
+    print("EXTERNAL:" + (scheme or "unknown"))
+PYDB
+}
+
+EFFECTIVE_DATA_DIR="/var/lib/open-webui"
+EFFECTIVE_STATIC_DIR="/var/lib/open-webui/static"
+EFFECTIVE_SQLITE_DB="/var/lib/open-webui/webui.db"
+RETAINED_DATA_DIR=""
+RETAINED_STATIC_DIR=""
+RETAINED_HOST_RAW=""
+RETAINED_ENABLE_FRONTMATTER=""
+RETAINED_SECRET_KEY=""
+BIND_ADDRESS="127.0.0.1"
+
+if [[ -f /etc/open-webui/open-webui.env ]]; then
+    if ! ENV_DUMP="$(open_webui_env_file_helper dump /etc/open-webui/open-webui.env)"; then
+        print_error "Refusing to update/reinstall Open WebUI: /etc/open-webui/open-webui.env failed systemd EnvironmentFile validation."
+        exit 1
+    fi
+    {
+        IFS= read -r _v_data_dir || _v_data_dir="VAL:"
+        IFS= read -r _v_static_dir || _v_static_dir="VAL:"
+        IFS= read -r _v_db_type || _v_db_type="VAL:"
+        IFS= read -r _v_db_url || _v_db_url="VAL:"
+        IFS= read -r _v_db_mig_url || _v_db_mig_url="VAL:"
+        IFS= read -r _v_frontmatter || _v_frontmatter="VAL:"
+        IFS= read -r _v_secret_key || _v_secret_key="VAL:"
+        IFS= read -r _v_host || _v_host="VAL:"
+        IFS= read -r _v_port || _v_port="VAL:"
+    } <<< "$ENV_DUMP"
+    RETAINED_DATA_DIR="${_v_data_dir#VAL:}"
+    RETAINED_STATIC_DIR="${_v_static_dir#VAL:}"
+    RETAINED_DB_TYPE="${_v_db_type#VAL:}"
+    RETAINED_DB_URL="${_v_db_url#VAL:}"
+    RETAINED_DB_MIGRATION_URL="${_v_db_mig_url#VAL:}"
+    RETAINED_ENABLE_FRONTMATTER="${_v_frontmatter#VAL:}"
+    RETAINED_SECRET_KEY="${_v_secret_key#VAL:}"
+    RETAINED_HOST_RAW="${_v_host#VAL:}"
+
+    if [[ -n "$RETAINED_DATA_DIR" ]]; then
+        if ! EFFECTIVE_DATA_DIR="$(validate_in_tree_dir "$RETAINED_DATA_DIR" 1 2>/dev/null)"; then
+            print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures DATA_DIR outside /var/lib/open-webui (or with '..' traversal), which is outside ReadWritePaths and local rollback scope."
+            exit 1
+        fi
+        validate_config_paths "${EFFECTIVE_DATA_DIR}/.af-data-check"
+    fi
+    if [[ -n "$RETAINED_STATIC_DIR" ]]; then
+        if ! EFFECTIVE_STATIC_DIR="$(validate_in_tree_dir "$RETAINED_STATIC_DIR" 0 2>/dev/null)"; then
+            print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures STATIC_DIR outside /var/lib/open-webui (or with '..' traversal)."
+            exit 1
+        fi
+        validate_config_paths "${EFFECTIVE_STATIC_DIR}/.af-static-check"
+    fi
+
+    if [[ -n "$RETAINED_DB_TYPE" ]]; then
+        case "${RETAINED_DB_TYPE,,}" in
+            sqlite|sqlite3) ;;
+            *sqlcipher*)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures encrypted SQLite DATABASE_TYPE=${RETAINED_DB_TYPE}, which is unsupported by AetherFlow's local SQLite admin probe and migration rollback."
+                exit 1
+                ;;
+            *)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures external DATABASE_TYPE=${RETAINED_DB_TYPE}, which is outside local SQLite rollback scope."
+                exit 1
+                ;;
+        esac
+    fi
+    if [[ -n "$RETAINED_DB_URL" ]]; then
+        DB_URL_CHECK="$(validate_sqlite_db_url "$RETAINED_DB_URL")"
+        case "$DB_URL_CHECK" in
+            SQLITE:*)
+                EFFECTIVE_SQLITE_DB="${DB_URL_CHECK#SQLITE:}"
+                validate_config_paths "$EFFECTIVE_SQLITE_DB" "${EFFECTIVE_SQLITE_DB}-wal" "${EFFECTIVE_SQLITE_DB}-shm"
+                ;;
+            OUT_OF_TREE:*)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures SQLite DATABASE_URL outside /var/lib/open-webui (outside ReadWritePaths and local rollback scope)."
+                exit 1
+                ;;
+            SQLCIPHER:*)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures encrypted SQLite DATABASE_URL (${DB_URL_CHECK#SQLCIPHER:}), which is unsupported by AetherFlow's local SQLite admin probe and migration rollback."
+                exit 1
+                ;;
+            EXTERNAL:*)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures external DATABASE_URL (${DB_URL_CHECK#EXTERNAL:}); back up and migrate external databases manually."
+                exit 1
+                ;;
+            *)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env has an unsupported DATABASE_URL (${DB_URL_CHECK#UNSUPPORTED:})."
+                exit 1
+                ;;
+        esac
+    else
+        EFFECTIVE_SQLITE_DB="${EFFECTIVE_DATA_DIR}/webui.db"
+        if [[ "$EFFECTIVE_SQLITE_DB" == /var/lib/open-webui/cache/* || "$EFFECTIVE_SQLITE_DB" == /var/lib/open-webui/uploads/* ]]; then
+            print_error "Refusing to update/reinstall Open WebUI: retained DATA_DIR places webui.db inside an excluded snapshot directory (cache/uploads)."
+            exit 1
+        fi
+        validate_config_paths "$EFFECTIVE_SQLITE_DB" "${EFFECTIVE_SQLITE_DB}-wal" "${EFFECTIVE_SQLITE_DB}-shm"
+    fi
+
+    if [[ -n "$RETAINED_DB_MIGRATION_URL" ]]; then
+        MIG_URL_CHECK="$(validate_sqlite_db_url "$RETAINED_DB_MIGRATION_URL")"
+        case "$MIG_URL_CHECK" in
+            SQLITE:*)
+                MIG_SQLITE_DB="${MIG_URL_CHECK#SQLITE:}"
+                if [[ "$MIG_SQLITE_DB" != "$EFFECTIVE_SQLITE_DB" ]]; then
+                    print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures DATABASE_MIGRATION_URL targeting a different SQLite path than DATABASE_URL/DATA_DIR."
+                    exit 1
+                fi
+                ;;
+            OUT_OF_TREE:*)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures SQLite DATABASE_MIGRATION_URL outside /var/lib/open-webui (outside ReadWritePaths and local rollback scope)."
+                exit 1
+                ;;
+            SQLCIPHER:*)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures encrypted SQLite DATABASE_MIGRATION_URL (${MIG_URL_CHECK#SQLCIPHER:}), which is unsupported by AetherFlow's local SQLite migration rollback."
+                exit 1
+                ;;
+            EXTERNAL:*)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env configures external DATABASE_MIGRATION_URL (${MIG_URL_CHECK#EXTERNAL:}); back up and migrate external databases manually."
+                exit 1
+                ;;
+            *)
+                print_error "Refusing to update/reinstall Open WebUI: retained /etc/open-webui/open-webui.env has an unsupported DATABASE_MIGRATION_URL (${MIG_URL_CHECK#UNSUPPORTED:})."
+                exit 1
+                ;;
+        esac
+    fi
+
+    # Upstream open_webui/config.py deletes every top-level file in STATIC_DIR on startup.
+    # Allow ONLY /var/lib/open-webui/static or <DATA_DIR>/static (refusing uploads, vector_db,
+    # cache, etc.), and still refuse if STATIC_DIR equals or contains DATA_DIR, the SQLite DB's
+    # directory, or /var/lib/open-webui.
+    if ! python3 -I - /var/lib/open-webui "$EFFECTIVE_DATA_DIR" "$EFFECTIVE_STATIC_DIR" "$EFFECTIVE_SQLITE_DB" <<'PYOVERLAP'
+import posixpath, sys
+
+data_root = posixpath.normpath(sys.argv[1])
+data_dir = posixpath.normpath(sys.argv[2])
+static_dir = posixpath.normpath(sys.argv[3])
+db_dir = posixpath.dirname(posixpath.normpath(sys.argv[4]))
+
+def equals_or_contains(parent: str, target: str) -> bool:
+    return target == parent or target.startswith(parent + "/")
+
+allowed_static = {
+    posixpath.join(data_root, "static"),
+    posixpath.join(data_dir, "static"),
+}
+if static_dir not in allowed_static:
+    raise SystemExit(1)
+if static_dir == data_root or equals_or_contains(static_dir, data_dir) or equals_or_contains(static_dir, db_dir):
+    raise SystemExit(1)
+PYOVERLAP
+    then
+        print_error "Refusing to update/reinstall Open WebUI: STATIC_DIR (${EFFECTIVE_STATIC_DIR}) must be /var/lib/open-webui/static or ${EFFECTIVE_DATA_DIR}/static and must not overlap DATA_DIR (${EFFECTIVE_DATA_DIR}) or the SQLite DB directory (${EFFECTIVE_SQLITE_DB%/*}); Open WebUI deletes top-level files in STATIC_DIR on startup."
+        exit 1
+    fi
+fi
+
+# Read-only lstat pre-check for planted symlinks / non-directories inside /var/lib/open-webui
+# before stopping the service or mutating anything (kept alongside the post-stop O_NOFOLLOW walker).
+check_data_subdirs_no_symlinks_ro() {
+    python3 -I - /var/lib/open-webui "$EFFECTIVE_DATA_DIR" "$EFFECTIVE_STATIC_DIR" <<'PYDATARO'
+import os, pathlib, posixpath, stat, sys
+
+data_root = posixpath.normpath(sys.argv[1])
+effective_data = posixpath.normpath(sys.argv[2])
+effective_static = posixpath.normpath(sys.argv[3])
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+try:
+    st_root = os.lstat(data_root)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError as exc:
+    sys.stderr.write(f"Unable to inspect {data_root}: {exc}\n")
+    raise SystemExit(1)
+
+if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+    sys.stderr.write(f"Refusing symlinked or non-directory data root: {data_root}\n")
+    raise SystemExit(1)
+
+rel_targets = [
+    ("static",),
+    ("cache",),
+    ("cache", "huggingface"),
+    ("cache", "huggingface", "hub"),
+    ("cache", "sentence_transformers"),
+    ("cache", "tiktoken"),
+    ("cache", "whisper"),
+    ("cache", "whisper", "models"),
+    ("cache", "torch"),
+]
+for extra in (effective_data, effective_static):
+    if extra != data_root and extra.startswith(data_root + "/"):
+        parts = pathlib.PurePosixPath(posixpath.relpath(extra, data_root)).parts
+        if parts and parts not in rel_targets:
+            rel_targets.append(parts)
+
+slash_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    cur_fd = slash_fd
+    for part in pathlib.PurePosixPath(data_root).parts[1:]:
+        nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        if cur_fd != slash_fd:
+            os.close(cur_fd)
+        cur_fd = nxt
+    data_fd = cur_fd if cur_fd != slash_fd else os.dup(slash_fd)
+except OSError as exc:
+    sys.stderr.write(f"Refusing unsafe path component in {data_root}: {exc}\n")
+    raise SystemExit(1)
+finally:
+    os.close(slash_fd)
+
+try:
+    for rel_parts in rel_targets:
+        cur = os.dup(data_fd)
+        walked = []
+        try:
+            for part in rel_parts:
+                walked.append(part)
+                joined = f"{data_root}/{'/'.join(walked)}"
+                try:
+                    st = os.lstat(part, dir_fd=cur)
+                except FileNotFoundError:
+                    break
+                except OSError as exc:
+                    sys.stderr.write(f"Unable to inspect {joined}: {exc}\n")
+                    raise SystemExit(1)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    sys.stderr.write(f"Refusing symlink or non-directory inside {data_root}: {joined}\n")
+                    raise SystemExit(1)
+                try:
+                    nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur)
+                except FileNotFoundError:
+                    break
+                except OSError as exc:
+                    sys.stderr.write(f"Refusing symlink or non-directory inside {data_root}: {joined} ({exc.strerror or exc})\n")
+                    raise SystemExit(1)
+                os.close(cur)
+                cur = nxt
+        finally:
+            os.close(cur)
+finally:
+    os.close(data_fd)
+PYDATARO
+}
+
+check_data_subdirs_no_symlinks_ro || exit 1
+
+if [[ -n "$NORMALIZED_AF_BIND" ]]; then
+    BIND_ADDRESS="$NORMALIZED_AF_BIND"
+elif [[ -n "$RETAINED_HOST_RAW" ]]; then
+    if ! BIND_ADDRESS="$(normalize_bind_address "$RETAINED_HOST_RAW" 2>/dev/null)"; then
+        print_error "Retained HOST in /etc/open-webui/open-webui.env is not a valid IP address or localhost: ${RETAINED_HOST_RAW}"
+        exit 1
+    fi
+else
+    BIND_ADDRESS="127.0.0.1"
+fi
+
+open_webui_db_query_nonzero() {
+    local db_path="$1" sql="$2"
+    [[ -f "$db_path" && ! -L "$db_path" ]] || return 1
+    if id -u "$APP_USER" >/dev/null 2>&1; then
+        # Query directly as the unprivileged service user with mode=ro so WAL
+        # frames are visible and root never touches -shm/-wal in the live dir.
+        runuser -u "$APP_USER" -- env -i \
+            "PATH=/usr/local/bin:/usr/bin:/bin" \
+            "LANG=C.UTF-8" \
+            "LC_ALL=C.UTF-8" \
+            python3 -I -c '
+import os, sqlite3, stat, sys, urllib.parse
+db_path, sql = sys.argv[1], sys.argv[2]
+try:
+    st = os.lstat(db_path)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    quoted = urllib.parse.quote(db_path, safe="/")
+    uri = f"file:{quoted}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        conn.execute("PRAGMA trusted_schema = OFF;")
+        conn.execute("PRAGMA query_only = ON;")
+        row = conn.execute(sql).fetchone()
+        sys.exit(0 if row and int(row[0]) > 0 else 1)
+    finally:
+        conn.close()
+except (OSError, sqlite3.Error, ValueError):
+    sys.exit(1)
+' "$db_path" "$sql"
+        return $?
+    fi
+
+    # Before the service user exists: copy only webui.db + -wal (never -shm)
+    # via O_NOFOLLOW fds into a private temp dir and query the copy read-only
+    # with PRAGMA trusted_schema = OFF and PRAGMA query_only = ON.
+    python3 -I - "$db_path" "$sql" <<'PYEOF'
+import os, pathlib, sqlite3, stat, sys, tempfile, urllib.parse
+
+db_path = os.path.abspath(sys.argv[1])
+sql = sys.argv[2]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(db_path)
+if ".." in p.parts or not p.name:
+    sys.exit(1)
+
+def open_parent_nofollow(path_obj: pathlib.PurePosixPath) -> int:
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try:
+        for part in path_obj.parts[1:-1]:
+            nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        raise
+
+def copy_regular_nofollow(dir_fd: int, src_name: str, dst_path: str, required: bool) -> bool:
+    try:
+        src_fd = os.open(src_name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return not required
+    except OSError:
+        return False
+    try:
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        dst_fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        try:
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                off = 0
+                while off < len(view):
+                    off += os.write(dst_fd, view[off:])
+        finally:
+            os.close(dst_fd)
+        return True
+    finally:
+        os.close(src_fd)
+
+try:
+    parent_fd = open_parent_nofollow(p)
+except OSError:
+    sys.exit(1)
+
+try:
+    with tempfile.TemporaryDirectory(prefix="af-owui-ro-") as tmp_dir:
+        tmp_db = os.path.join(tmp_dir, "webui.db")
+        if not copy_regular_nofollow(parent_fd, p.name, tmp_db, required=True):
+            sys.exit(1)
+        # Copy -wal if present; never copy live -shm (SQLite reconstructs -shm in tmp_dir).
+        if not copy_regular_nofollow(parent_fd, p.name + "-wal", tmp_db + "-wal", required=False):
+            sys.exit(1)
+        try:
+            quoted_tmp = urllib.parse.quote(tmp_db, safe="/")
+            if os.path.exists(tmp_db + "-wal"):
+                # Keep mode=ro (without immutable=1) when -wal is present so SQLite replays
+                # uncheckpointed WAL frames while remaining read-only on the DB copy.
+                uri = f"file:{quoted_tmp}?mode=ro"
+            else:
+                uri = f"file:{quoted_tmp}?mode=ro&immutable=1"
+            conn = sqlite3.connect(uri, uri=True)
+            try:
+                conn.execute("PRAGMA trusted_schema = OFF;")
+                conn.execute("PRAGMA query_only = ON;")
+                row = conn.execute(sql).fetchone()
+                sys.exit(0 if row and int(row[0]) > 0 else 1)
+            finally:
+                conn.close()
+        except (sqlite3.Error, ValueError):
+            sys.exit(1)
+finally:
+    os.close(parent_fd)
+PYEOF
+}
+
+open_webui_db_has_users() {
+    open_webui_db_query_nonzero "${1:-$EFFECTIVE_SQLITE_DB}" 'SELECT count(*) FROM "user"'
+}
+
+open_webui_db_has_admin() {
+    open_webui_db_query_nonzero "${1:-$EFFECTIVE_SQLITE_DB}" "SELECT count(*) FROM \"user\" WHERE lower(role) = 'admin'"
+}
+
+validate_admin_credentials() {
+    AF_SEED_NAME="$1" AF_SEED_EMAIL="$2" AF_SEED_PASS="$3" python3 -I - <<'PYCRED'
+import os, sys
+
+name = os.environ.pop("AF_SEED_NAME", "")
+email = os.environ.pop("AF_SEED_EMAIL", "")
+password = os.environ.pop("AF_SEED_PASS", "")
+
+if not name or not email or not password:
+    sys.stderr.write("Open WebUI admin credentials (MASTER_USER / AF_CONFIG_PASS or MASTER_PASS) are required for initial setup.\n")
+    sys.exit(1)
+for label, value in (("name", name), ("email", email), ("password", password)):
+    if any(ch in value for ch in "\r\n\0"):
+        sys.stderr.write(f"Open WebUI admin {label} contains invalid control characters.\n")
+        sys.exit(1)
+pw_bytes = len(password.encode("utf-8"))
+if pw_bytes > 72:
+    sys.stderr.write(
+        f"Open WebUI admin password exceeds bcrypt's 72-byte UTF-8 limit ({pw_bytes} bytes); "
+        "shorten AF_CONFIG_PASS or MASTER_PASS to 72 UTF-8 bytes or fewer.\n"
+    )
+    sys.exit(1)
+PYCRED
+}
+
+load_master_credentials
+
+ADMIN_NAME="${MASTER_USER:-admin}"
+ADMIN_PASS="${AF_CONFIG_PASS:-${MASTER_PASS:-}}"
+ADMIN_EMAIL_OVERRIDE="${AF_OPEN_WEBUI_ADMIN_EMAIL:-${AF_ADMIN_EMAIL:-}}"
+if [[ -n "$ADMIN_EMAIL_OVERRIDE" ]]; then
+    ADMIN_EMAIL="$ADMIN_EMAIL_OVERRIDE"
+elif [[ "$ADMIN_NAME" == *@* ]]; then
+    ADMIN_EMAIL="$ADMIN_NAME"
+else
+    ADMIN_EMAIL="${ADMIN_NAME}@aether.local"
+fi
+
+# Validate initial admin credentials (including bcrypt's 72-byte UTF-8 limit) BEFORE mutating anything.
+if ! open_webui_db_has_users "$EFFECTIVE_SQLITE_DB"; then
+    if ! validate_admin_credentials "$ADMIN_NAME" "$ADMIN_EMAIL" "$ADMIN_PASS"; then
+        exit 1
+    fi
+fi
+
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling ${APP_LABEL}; existing configuration, secrets, and data are retained."
+fi
+
+# Clean up stale staging directories in /opt owned by our UID before capacity preflight.
+cleanup_stale_staging_dirs() {
+    local stale_dir entry=""
+    stale_dir="$(python3 -I - <<'PYSTALE'
+import os, re, stat
+
+opt_dir = "/opt"
+if not os.path.isdir(opt_dir) or os.path.islink(opt_dir):
+    raise SystemExit(0)
+my_uid = os.geteuid()
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+try:
+    opt_fd = os.open(opt_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+except OSError:
+    raise SystemExit(0)
+try:
+    for name in sorted(os.listdir(opt_fd)):
+        if not re.fullmatch(r"\.af-open-webui-build\.[A-Za-z0-9]{6,}", name):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=opt_fd)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_uid == my_uid:
+            print(f"{opt_dir}/{name}")
+finally:
+    os.close(opt_fd)
+PYSTALE
+    )" || true
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        log_info "Removing stale Open WebUI staging directory: ${entry}"
+        safe_rm_rf "$entry" || true
+    done <<< "$stale_dir"
+}
+
+measure_opt_required_mb() {
+    if [[ -n "$OPEN_WEBUI_OPT_MB_OVERRIDE" ]]; then
+        printf '%s\n' "$OPEN_WEBUI_OPT_MB_OVERRIDE"
+        return 0
+    fi
+    # Staged venv (~2.3 GiB unpacked + .pyc) + pip temp + margin; scale up if an
+    # existing /opt/open-webui tree is larger so upgrades never run out of /opt space.
+    local required_mb=6144 existing_mb=0 scaled_mb=0
+    if [[ -d /opt/open-webui && ! -L /opt/open-webui ]]; then
+        existing_mb="$(du -sm /opt/open-webui 2>/dev/null | awk 'NR==1 {print $1}')" || existing_mb=0
+        [[ "$existing_mb" =~ ^[0-9]+$ ]] || existing_mb=0
+        scaled_mb=$(( existing_mb + 2048 ))
+        if (( scaled_mb > required_mb )); then
+            required_mb="$scaled_mb"
+        fi
+    fi
+    printf '%s\n' "$required_mb"
+}
+
+measure_snapshot_data_mb() {
+    # Measure only what snapshot_open_webui_data + snapshot_app_state actually copy:
+    # /var/lib/open-webui excluding top-level cache/ and uploads/, plus /etc/open-webui.
+    if [[ -n "${TEST_ROOT:-}${AF_FIXTURE_ROOT:-}" && -n "${AF_OPEN_WEBUI_TEST_DATA_MB:-}" && "${AF_OPEN_WEBUI_TEST_DATA_MB}" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$(( 10#${AF_OPEN_WEBUI_TEST_DATA_MB} ))"
+        return 0
+    fi
+    local data_mb
+    data_mb="$(python3 -I - /var/lib/open-webui /etc/open-webui <<'PYDU' 2>/dev/null || printf '0\n'
+import os, sys
+
+total_bytes = 0
+data_root = sys.argv[1]
+etc_root = sys.argv[2]
+
+def walk_bytes(path, exclude_top=()):
+    global total_bytes
+    if not os.path.isdir(path) or os.path.islink(path):
+        return
+    try:
+        entries = os.scandir(path)
+    except OSError:
+        return
+    with entries as it:
+        for ent in it:
+            if ent.name in exclude_top:
+                continue
+            try:
+                if ent.is_symlink():
+                    continue
+                st = ent.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if ent.is_dir(follow_symlinks=False):
+                for root_p, _dirs, files in os.walk(ent.path, followlinks=False):
+                    for fname in files:
+                        try:
+                            fst = os.lstat(os.path.join(root_p, fname))
+                            total_bytes += max(fst.st_size, getattr(fst, "st_blocks", 0) * 512)
+                        except OSError:
+                            pass
+            else:
+                total_bytes += max(st.st_size, getattr(st, "st_blocks", 0) * 512)
+
+walk_bytes(data_root, exclude_top=("cache", "uploads"))
+walk_bytes(etc_root)
+print((total_bytes + 1048575) // 1048576)
+PYDU
+    )"
+    [[ "$data_mb" =~ ^[0-9]+$ ]] || data_mb=0
+    printf '%s\n' "$data_mb"
+}
+
+measure_backup_required_mb() {
+    local data_mb="${1:-}"
+    if [[ -z "$data_mb" || ! "$data_mb" =~ ^[0-9]+$ ]]; then
+        data_mb="$(measure_snapshot_data_mb)"
+    fi
+    local needed_mb=$(( data_mb + 256 ))
+    if (( needed_mb < OPEN_WEBUI_MIN_BACKUP_MB )); then
+        needed_mb="$OPEN_WEBUI_MIN_BACKUP_MB"
+    fi
+    printf '%s\n' "$needed_mb"
+}
+
+# Report leftover backups from prior killed/failed runs, and clean those that are
+# root-owned, non-symlink directories older than 2 hours (7200 s) before disk preflight.
+# Backups marked with .af-incomplete-rollback or .af-in-progress (from a failed rollback
+# or a killed mid-transaction run) are NEVER deleted automatically and block further
+# install/update runs until recovered/cleared. Fails closed on any scan error.
+cleanup_stale_backups() {
+    local report_lines="" action="" age="" entry="" marker_name=""
+    local -a incomplete_entries=()
+    if ! report_lines="$(python3 -I - <<'PYBKUP'
+import os, re, stat, sys, time
+
+now = time.time()
+my_uid = os.geteuid()
+if my_uid != 0 and (os.environ.get("TEST_ROOT") or os.environ.get("AF_FIXTURE_ROOT")):
+    allow_uid = my_uid
+else:
+    allow_uid = 0
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+specs = (
+    ("/opt", re.compile(r"^open-webui\.af-backup\.[A-Za-z0-9]{6,}$")),
+    ("/var/backups", re.compile(r"^aetherflow-open-webui\.[A-Za-z0-9]{6,}$")),
+)
+
+for parent, pat in specs:
+    try:
+        pst = os.lstat(parent)
+    except FileNotFoundError:
+        continue
+    except OSError as exc:
+        sys.stderr.write(f"Failed to inspect backup parent directory {parent}: {exc}\n")
+        raise SystemExit(1)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+        sys.stderr.write(f"Refusing symlinked or non-directory backup parent: {parent}\n")
+        raise SystemExit(1)
+    try:
+        pfd = os.open(parent, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    except OSError as exc:
+        sys.stderr.write(f"Failed to open backup parent directory {parent}: {exc}\n")
+        raise SystemExit(1)
+    try:
+        try:
+            names = sorted(os.listdir(pfd))
+        except OSError as exc:
+            sys.stderr.write(f"Failed to list backup parent directory {parent}: {exc}\n")
+            raise SystemExit(1)
+        for name in names:
+            if not pat.fullmatch(name):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=pfd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                sys.stderr.write(f"Failed to lstat backup entry {parent}/{name}: {exc}\n")
+                raise SystemExit(1)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                continue
+            if st.st_uid != allow_uid:
+                continue
+            age = int(max(0, now - st.st_mtime))
+            full_path = f"{parent}/{name}"
+            marker_found = None
+            try:
+                bfd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=pfd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                # Unreadable backup directory counts as INCOMPLETE (fail closed; never delete).
+                marker_found = "unreadable-backup-dir"
+                bfd = -1
+            if bfd >= 0:
+                try:
+                    for mname in (".af-incomplete-rollback", ".af-in-progress"):
+                        try:
+                            os.lstat(mname, dir_fd=bfd)
+                            marker_found = mname
+                            break
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            # Non-FileNotFoundError OSError on marker lstat counts as INCOMPLETE.
+                            marker_found = f"{mname}(lstat-error)"
+                            break
+                finally:
+                    os.close(bfd)
+            if marker_found is not None:
+                print(f"INCOMPLETE|{age}|{full_path}|{marker_found}")
+            elif age > 7200:
+                print(f"CLEAN|{age}|{full_path}|")
+            else:
+                print(f"KEEP|{age}|{full_path}|")
+    finally:
+        os.close(pfd)
+PYBKUP
+    )"; then
+        print_error "Failed to scan Open WebUI backup directories; refusing to proceed."
+        return 1
+    fi
+    while IFS='|' read -r action age entry marker_name; do
+        [[ -n "$action" && -n "$entry" ]] || continue
+        if [[ "$action" == "INCOMPLETE" ]]; then
+            print_error "Preserved Open WebUI incomplete-rollback/in-progress recovery backup detected (age ${age}s, marker=${marker_name}; skipping cleanup): ${entry}"
+            incomplete_entries+=("$entry")
+        fi
+    done <<< "$report_lines"
+    if (( ${#incomplete_entries[@]} > 0 )); then
+        print_error "Refusing to proceed while preserved incomplete-rollback or in-progress recovery backup(s) exist: ${incomplete_entries[*]}. Inspect /var/lib/open-webui, /etc/open-webui, and /opt/open-webui against the preserved backup(s) (restore data-state/entries or app if needed), then remove the .af-incomplete-rollback/.af-in-progress marker or delete the backup directory/directories (or run removepackage-open-webui with DELETE_DATA=true to purge) before re-running this installer."
+        return 1
+    fi
+    while IFS='|' read -r action age entry marker_name; do
+        [[ -n "$action" && -n "$entry" ]] || continue
+        if [[ "$action" == "CLEAN" ]]; then
+            print_warn "Cleaning leftover Open WebUI backup from prior killed run (age ${age}s > 7200s): ${entry}"
+            safe_rm_rf "$entry" || true
+        elif [[ "$action" == "KEEP" ]]; then
+            print_warn "Found recent leftover Open WebUI backup (age ${age}s <= 7200s; retaining for recovery, auto-cleaned after 2h): ${entry}"
+        fi
+    done <<< "$report_lines"
+}
+
+mkdir -p /opt /var/backups
+cleanup_stale_staging_dirs
+cleanup_stale_backups || exit 1
+
+# Scale snapshot overhead and rollback reserve from measured persistent data size
+# (excluding cache/ and uploads/, at a conservative 20 MB/s copy estimate) BEFORE
+# downloads and activation so large databases never starve rollback under 3600 s.
+OPEN_WEBUI_SNAPSHOT_DATA_MB="$(measure_snapshot_data_mb)"
+OPEN_WEBUI_EST_SNAPSHOT_COPY_SECS=$(( (OPEN_WEBUI_SNAPSHOT_DATA_MB + 19) / 20 ))
+OPEN_WEBUI_SNAPSHOT_OVERHEAD_SECS=$(( 120 + OPEN_WEBUI_EST_SNAPSHOT_COPY_SECS ))
+OPEN_WEBUI_ROLLBACK_RESERVE_SECS=$(( 180 + 2 * OPEN_WEBUI_EST_SNAPSHOT_COPY_SECS ))
+af_open_webui_recompute_activation_reserve || exit 1
+
+if declare -F af_prepare_job_scratch >/dev/null 2>&1; then
+    af_prepare_job_scratch "$PACKAGE_NAME" 1024 8192 >/dev/null
+else
+    _fallback_scratch_root="/var/tmp"
+    [[ -z "${AF_JOB_SCRATCH_ROOT:-}" ]] || _fallback_scratch_root="$AF_JOB_SCRATCH_ROOT"
+    mkdir -p -m 0700 "$_fallback_scratch_root"
+    AF_JOB_SCRATCH_DIR="$(mktemp -d "${_fallback_scratch_root}/${PACKAGE_NAME}.XXXXXXXXXX")"
+    chmod 0700 "$AF_JOB_SCRATCH_DIR"
+    export AF_JOB_SCRATCH_DIR
+fi
+
+OPEN_WEBUI_REQUIRED_OPT_MB="$(measure_opt_required_mb)"
+if ! check_disk_space /opt "$OPEN_WEBUI_REQUIRED_OPT_MB"; then
+    if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+        af_write_failure_receipt 28 "preflight_capacity" "Insufficient free disk space on /opt for Open WebUI (requires ${OPEN_WEBUI_REQUIRED_OPT_MB}MB)"
+    fi
+    print_error "Insufficient free disk space on /opt for Open WebUI (requires ${OPEN_WEBUI_REQUIRED_OPT_MB}MB)."
+    exit 28
+fi
+
+# Preflight /var/backups directly (where BACKUP_DIR is created below), not AF_BACKUP_ROOT.
+OPEN_WEBUI_REQUIRED_BACKUP_MB="$(measure_backup_required_mb "$OPEN_WEBUI_SNAPSHOT_DATA_MB")"
+if ! check_disk_space /var/backups "$OPEN_WEBUI_REQUIRED_BACKUP_MB"; then
+    if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+        af_write_failure_receipt 28 "preflight_capacity" "Insufficient free disk space on /var/backups for Open WebUI backup snapshot (requires ${OPEN_WEBUI_REQUIRED_BACKUP_MB}MB)"
+    fi
+    print_error "Insufficient free disk space on /var/backups for Open WebUI backup snapshot (requires ${OPEN_WEBUI_REQUIRED_BACKUP_MB}MB)."
+    exit 28
+fi
+
+STAGE_BASE=""
+BACKUP_DIR=""
+APP_BACKUP_DIR=""
+SNAPSHOT_READY=false
+DATA_SNAPSHOTTED=false
+SERVICE_STOPPED=false
+APP_MOVED=false
+APP_ACTIVATED=false
+ENABLE_ATTEMPTED=false
+HAD_PREVIOUS=false
+WAS_ACTIVE=false
+WAS_ENABLED=false
+INSTALL_COMMITTED=false
+EMPTY_USER_TABLE_FAILURE=false
+
+snapshot_open_webui_data() {
+    local backup="$1"
+    local data_root="/var/lib/open-webui"
+    mkdir -p -m 0700 "$backup/data-state" || return 1
+    if [[ -L "$data_root" ]]; then
+        print_error "Refusing symlinked data directory: ${data_root}"
+        return 1
+    fi
+    if [[ ! -d "$data_root" ]]; then
+        printf 'absent\n' > "$backup/data-state/presence"
+        touch "$backup/data-state/complete"
+        return 0
+    fi
+    printf 'present\n' > "$backup/data-state/presence"
+    mkdir -p -m 0700 "$backup/data-state/entries" || return 1
+    # Copy all non-cache/non-uploads entries (excluding volatile SQLite *-shm files)
+    # into the backup snapshot so rollback can restore .db + -wal state cleanly.
+    local entry base
+    while IFS= read -r -d '' entry; do
+        base="$(basename "$entry")"
+        # Exclude re-downloadable model/embedding caches, user uploads (matches runner
+        # snapshot policy; DB migrations never mutate uploads/), and volatile SQLite
+        # WAL-index *-shm files (SQLite reconstructs -shm from .db + -wal on open;
+        # restoring a stale or mismatched -shm is unsafe).
+        [[ "$base" == "cache" || "$base" == "uploads" || "$base" == *-shm ]] && continue
+        cp -a -- "$entry" "$backup/data-state/entries/$base" || return 1
+    done < <(find "$data_root" -mindepth 1 -maxdepth 1 -print0)
+    # Strip any nested volatile SQLite *-shm files from copied subdirectories.
+    find "$backup/data-state/entries" -type f -name '*-shm' -delete || return 1
+    touch "$backup/data-state/complete"
+}
+
+restore_open_webui_data() {
+    local backup="$1"
+    local data_root="/var/lib/open-webui"
+    [[ -n "$backup" && -f "$backup/data-state/complete" ]] || return 0
+    local presence
+    presence="$(cat "$backup/data-state/presence" 2>/dev/null || true)"
+    if [[ "$presence" == "absent" ]]; then
+        if [[ -e "$data_root" || -L "$data_root" ]]; then
+            safe_rm_rf "$data_root" || return 1
+        fi
+        return 0
+    fi
+    if [[ "$presence" != "present" ]]; then
+        return 1
+    fi
+    if [[ -L "$data_root" ]]; then
+        return 1
+    fi
+    install -d -m 0750 "$data_root" || return 1
+    # Remove all non-cache/non-uploads entries (including any post-migration *-shm files)
+    # before restoring snapshotted .db + -wal state so SQLite rebuilds a clean WAL-index.
+    local entry base
+    while IFS= read -r -d '' entry; do
+        base="$(basename "$entry")"
+        [[ "$base" == "cache" || "$base" == "uploads" ]] && continue
+        safe_rm_rf "$entry" || return 1
+    done < <(find "$data_root" -mindepth 1 -maxdepth 1 -print0)
+    if [[ -d "$backup/data-state/entries" ]]; then
+        while IFS= read -r -d '' entry; do
+            base="$(basename "$entry")"
+            cp -aT -- "$entry" "$data_root/$base" || return 1
+        done < <(find "$backup/data-state/entries" -mindepth 1 -maxdepth 1 -print0)
+    fi
+}
+
+write_backup_marker() {
+    local dir="$1" marker_name="$2" reason="${3:-incomplete_rollback=1}"
+    [[ -n "$dir" && -d "$dir" && ! -L "$dir" ]] || return 1
+    python3 -I - "$dir" "$marker_name" "$reason" <<'PYMARK'
+import os, stat, sys, time
+
+target, marker_name, reason = sys.argv[1], sys.argv[2], sys.argv[3]
+if not marker_name or "/" in marker_name or marker_name in (".", ".."):
+    raise SystemExit("Invalid backup marker name")
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+dfd = os.open(target, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+try:
+    fd = os.open(
+        marker_name,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+        0o600,
+        dir_fd=dfd,
+    )
+    try:
+        payload = f"{reason}\ntimestamp={int(time.time())}\n".encode("utf-8")
+        view = memoryview(payload)
+        off = 0
+        while off < len(view):
+            off += os.write(fd, view[off:])
+        os.fchmod(fd, 0o600)
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+    st = os.lstat(marker_name, dir_fd=dfd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"Marker {marker_name} is not a regular file")
+finally:
+    os.close(dfd)
+PYMARK
+}
+
+clear_backup_marker() {
+    local dir="$1" marker_name="$2"
+    [[ -n "$dir" && -d "$dir" && ! -L "$dir" ]] || return 0
+    python3 -I - "$dir" "$marker_name" <<'PYUNMARK' 2>/dev/null || true
+import os, sys
+
+target, marker_name = sys.argv[1], sys.argv[2]
+if not marker_name or "/" in marker_name or marker_name in (".", ".."):
+    raise SystemExit(0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+dfd = os.open(target, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+try:
+    try:
+        os.unlink(marker_name, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+finally:
+    os.close(dfd)
+PYUNMARK
+}
+
+cleanup() {
+    local status=$? restore_failed=false
+    trap - EXIT INT TERM
+    set +e
+    if [[ -d /etc/open-webui && ! -L /etc/open-webui ]]; then
+        safe_rm_rf /etc/open-webui/.bootstrap-admin.env 2>/dev/null || true
+    fi
+    if [[ "${INSTALL_COMMITTED:-false}" != true && "$status" -ne 0 ]]; then
+        if [[ "$SNAPSHOT_READY" == true ]]; then
+            if ! quiesce_services_for_rollback "${SERVICE_NAME}.service"; then
+                restore_failed=true
+            else
+                if [[ "$ENABLE_ATTEMPTED" == true && "$WAS_ENABLED" == false ]]; then
+                    if ! af_logged systemctl disable "${SERVICE_NAME}.service"; then
+                        systemd_unit_inactive "${SERVICE_NAME}.service" true || restore_failed=true
+                    fi
+                fi
+                # Rename /opt/open-webui aside on the same filesystem (/opt) instead of rm -rf
+                # before restoring the prior app tree; delete the aside copy only after restore succeeds.
+                local app_aside_dir="" app_aside_cleanup="" app_restore_ok=true
+                if [[ "$APP_ACTIVATED" == true && ( -e /opt/open-webui || -L /opt/open-webui ) ]]; then
+                    if [[ -n "$APP_BACKUP_DIR" && -d "$APP_BACKUP_DIR" && ! -L "$APP_BACKUP_DIR" ]]; then
+                        app_aside_dir="${APP_BACKUP_DIR}/failed-app"
+                        app_aside_cleanup="$app_aside_dir"
+                    else
+                        app_aside_cleanup="$(mktemp -d /opt/.af-open-webui-build.XXXXXX 2>/dev/null || true)"
+                        if [[ -n "$app_aside_cleanup" ]]; then
+                            chmod 0700 "$app_aside_cleanup" 2>/dev/null || true
+                            app_aside_dir="${app_aside_cleanup}/failed-app"
+                        fi
+                    fi
+                    if [[ -n "$app_aside_dir" ]] && mv -T -- /opt/open-webui "$app_aside_dir"; then
+                        :
+                    else
+                        restore_failed=true
+                        app_restore_ok=false
+                        app_aside_dir=""
+                    fi
+                fi
+                if [[ "$APP_MOVED" == true ]]; then
+                    if [[ "$app_restore_ok" == true && -n "$APP_BACKUP_DIR" && -e "${APP_BACKUP_DIR}/app" ]]; then
+                        if ! mv -T -- "${APP_BACKUP_DIR}/app" /opt/open-webui; then
+                            restore_failed=true
+                            app_restore_ok=false
+                        fi
+                    else
+                        restore_failed=true
+                        app_restore_ok=false
+                    fi
+                fi
+                if [[ "$app_restore_ok" == true && -n "$app_aside_cleanup" && -e "$app_aside_cleanup" ]]; then
+                    safe_rm_rf "$app_aside_cleanup" || true
+                fi
+                if ! restore_app_state "$BACKUP_DIR"; then
+                    restore_failed=true
+                fi
+                # Ensure rollback restoration can never resurrect a stale bootstrap password file.
+                if [[ -d /etc/open-webui && ! -L /etc/open-webui ]]; then
+                    safe_rm_rf /etc/open-webui/.bootstrap-admin.env 2>/dev/null || true
+                fi
+                if [[ "$DATA_SNAPSHOTTED" == true ]] && ! restore_open_webui_data "$BACKUP_DIR"; then
+                    restore_failed=true
+                fi
+                af_logged systemctl daemon-reload || restore_failed=true
+                if [[ "$restore_failed" == false && "$EMPTY_USER_TABLE_FAILURE" != true && "$HAD_PREVIOUS" == true && "$WAS_ACTIVE" == true ]]; then
+                    af_logged systemctl start "${SERVICE_NAME}.service" || restore_failed=true
+                fi
+            fi
+        elif [[ "$SERVICE_STOPPED" == true && "$WAS_ACTIVE" == true ]]; then
+            af_logged systemctl start "${SERVICE_NAME}.service" || restore_failed=true
+        fi
+    fi
+    [[ -z "$STAGE_BASE" ]] || rm -rf -- "$STAGE_BASE"
+    if declare -F af_cleanup_job_scratch >/dev/null 2>&1; then
+        af_cleanup_job_scratch "$status" || true
+    elif [[ -n "${AF_JOB_SCRATCH_DIR:-}" && -d "${AF_JOB_SCRATCH_DIR:-}" ]]; then
+        rm -rf -- "$AF_JOB_SCRATCH_DIR"
+    fi
+    if [[ "$restore_failed" == true || "$EMPTY_USER_TABLE_FAILURE" == true ]]; then
+        status=1
+        af_logged systemctl stop "${SERVICE_NAME}.service" || true
+        local marker_reason="incomplete_rollback=1"
+        if [[ "$EMPTY_USER_TABLE_FAILURE" == true && "$restore_failed" == false ]]; then
+            marker_reason="incomplete_rollback=1"$'\n'"reason=empty_user_table_after_update"
+        fi
+        local _bdir="" all_marked=true any_backup=false
+        local -a preserved_dirs=()
+        local -a unmarked_dirs=()
+        for _bdir in "$BACKUP_DIR" "$APP_BACKUP_DIR"; do
+            [[ -n "$_bdir" && -d "$_bdir" && ! -L "$_bdir" ]] || continue
+            any_backup=true
+            preserved_dirs+=("$_bdir")
+            if ! write_backup_marker "$_bdir" ".af-incomplete-rollback" "$marker_reason"; then
+                print_warn "Failed to write .af-incomplete-rollback marker in ${_bdir}."
+                all_marked=false
+                unmarked_dirs+=("$_bdir")
+            elif [[ ! -f "${_bdir}/.af-incomplete-rollback" || -L "${_bdir}/.af-incomplete-rollback" ]]; then
+                print_warn "Verification of .af-incomplete-rollback marker failed in ${_bdir}."
+                all_marked=false
+                unmarked_dirs+=("$_bdir")
+            fi
+        done
+        local backup_list="unknown"
+        if (( ${#preserved_dirs[@]} > 0 )); then
+            backup_list="${preserved_dirs[0]}"
+            if (( ${#preserved_dirs[@]} > 1 )); then
+                backup_list="${preserved_dirs[0]} and ${preserved_dirs[1]}"
+            fi
+        fi
+        local marker_note=""
+        if [[ "$any_backup" == true && "$all_marked" == true ]]; then
+            marker_note="marked with .af-incomplete-rollback; incomplete-rollback"
+        elif [[ "$any_backup" == true ]]; then
+            marker_note="WARNING: failed to write .af-incomplete-rollback marker in ${unmarked_dirs[*]}; inspect immediately; incomplete-rollback"
+        else
+            marker_note="no backup directory preserved; incomplete-rollback"
+        fi
+        local preserved_msg="" receipt_category="incomplete_rollback"
+        if [[ "$EMPTY_USER_TABLE_FAILURE" == true && "$restore_failed" == false ]]; then
+            receipt_category="empty_user_table_rollback"
+            preserved_msg="Open WebUI user table was empty after update; previous state restored, ${SERVICE_NAME}.service left stopped (NOT auto-restarted with the same environment), and recovery backup preserved at ${backup_list} (${marker_note}). Inspect /etc/open-webui/open-webui.env (DATA_DIR, STATIC_DIR, DATABASE_URL) and /var/lib/open-webui/webui.db against ${backup_list}, confirm user rows exist, clear the backup directory/marker, and start ${SERVICE_NAME}.service manually."
+        else
+            preserved_msg="Open WebUI rollback incomplete; recovery backup preserved at ${backup_list} (${marker_note})"
+        fi
+        if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+            af_write_failure_receipt "$status" "rollback" "$receipt_category" "$preserved_msg"
+        else
+            printf 'AF_DIAG_FAILURE={"stage":"rollback","exit_code":%d,"category":"%s","summary":"%s"}\n' "$status" "$receipt_category" "$preserved_msg" >&2
+        fi
+        print_warn "$preserved_msg"
+    else
+        clear_backup_marker "$BACKUP_DIR" ".af-in-progress"
+        clear_backup_marker "$APP_BACKUP_DIR" ".af-in-progress"
+        [[ -z "$BACKUP_DIR" || ! -e "$BACKUP_DIR" ]] || rm -rf -- "$BACKUP_DIR"
+        [[ -z "$APP_BACKUP_DIR" || ! -e "$APP_BACKUP_DIR" ]] || rm -rf -- "$APP_BACKUP_DIR"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+python_version_satisfies_spec() {
+    local candidate_ver="$1" spec="$2"
+    [[ -n "$spec" ]] || return 0
+    python3 -I - "$candidate_ver" "$spec" <<'PYEOF'
+import re, sys
+
+candidate_raw, spec_raw = sys.argv[1].strip(), sys.argv[2].strip()
+
+def parse_ver(raw):
+    m = re.fullmatch(
+        r"(?:([1-9]\d*)!)?(\d+(?:\.\d+)*)(?:(a|b|rc)(\d+))?(?:\.post(\d+))?(?:\.dev(\d+))?(?:\+([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?",
+        raw.strip(),
+        re.ASCII,
+    )
+    if not m:
+        raise ValueError(f"Unsupported Python version string: {raw}")
+    epoch = int(m.group(1) or 0)
+    rel = [int(p) for p in m.group(2).split(".")]
+    while len(rel) < 3:
+        rel.append(0)
+    pre_tag = m.group(3)
+    pre_num = int(m.group(4)) if m.group(4) is not None else 0
+    post_num = int(m.group(5)) if m.group(5) is not None else -1
+    dev_num = int(m.group(6)) if m.group(6) is not None else -1
+    local_str = m.group(7)
+    # Ordering: dev < a < b < rc < final < post
+    if dev_num >= 0 and pre_tag is None and post_num < 0:
+        stage = (0, dev_num, 0)
+    elif pre_tag is not None:
+        rank = {"a": 1, "b": 2, "rc": 3}[pre_tag]
+        stage = (rank, pre_num, -1 if dev_num >= 0 else 0)
+    elif post_num >= 0:
+        stage = (5, post_num, -1 if dev_num >= 0 else 0)
+    else:
+        stage = (4, 0, 1 if local_str else 0)
+    return (epoch, tuple(rel), stage)
+
+cand = parse_ver(candidate_raw)
+for clause in [c.strip() for c in spec_raw.split(",") if c.strip()]:
+    m = re.fullmatch(r"(==|!=|>=|<=|~=|===|>|<)\s*(.+)", clause)
+    if not m:
+        raise ValueError(f"Unsupported requires-python clause: {clause}")
+    op, rhs_raw = m.group(1), m.group(2).strip()
+    if rhs_raw.endswith(".*") and op in ("==", "!="):
+        prefix = tuple(int(p) for p in rhs_raw[:-2].split("."))
+        matched = cand[0] == 0 and cand[1][:len(prefix)] == prefix
+        ok = matched if op == "==" else not matched
+    elif op == "~=":
+        base_ver = re.match(r"^(?:([1-9]\d*)!)?(\d+(?:\.\d+)*)", rhs_raw)
+        if not base_ver:
+            raise ValueError(f"Invalid ~= clause: {clause}")
+        epoch = int(base_ver.group(1) or 0)
+        parts = [int(p) for p in base_ver.group(2).split(".")]
+        rhs = parse_ver(rhs_raw)
+        if len(parts) < 2:
+            raise ValueError(f"Invalid ~= clause: {clause}")
+        # PEP 440: ~=X.Y -> >=X.Y, ==X.* ; ~=X.Y.Z -> >=X.Y.Z, ==X.Y.*
+        if len(parts) == 2:
+            upper = (epoch, (parts[0] + 1, 0, 0), (0, 0, 0))
+        else:
+            upper = (epoch, (parts[0], parts[1] + 1, 0), (0, 0, 0))
+        ok = cand >= rhs and cand < upper
+    else:
+        rhs = parse_ver(rhs_raw)
+        if op in ("==", "==="):
+            ok = cand == rhs
+        elif op == "!=":
+            ok = cand != rhs
+        elif op == ">=":
+            ok = cand >= rhs
+        elif op == "<=":
+            ok = cand <= rhs
+        elif op == ">":
+            ok = cand > rhs
+        elif op == "<":
+            ok = cand < rhs
+        else:
+            ok = False
+    if not ok:
+        sys.exit(1)
+sys.exit(0)
+PYEOF
+}
+
+run_as_open_webui_builder() {
+    local step_budget=""
+    if [[ "${1:-}" == --budget=* ]]; then
+        step_budget="${1#--budget=}"
+        shift
+    fi
+    local build_path="/usr/local/bin:/usr/bin:/bin"
+    if [[ -d "${STAGE_BUILD}/python/bin" ]]; then
+        build_path="${STAGE_BUILD}/python/bin:${build_path}"
+    fi
+    local -a timeout_prefix=()
+    if [[ -n "$step_budget" ]] && command -v timeout >/dev/null 2>&1; then
+        timeout_prefix=(timeout --kill-after=30 "$step_budget")
+    fi
+    "${timeout_prefix[@]}" runuser -u "$APP_USER" -- env -i \
+        "PATH=${build_path}" \
+        "HOME=${STAGE_HOME}" \
+        "USER=${APP_USER}" \
+        "LOGNAME=${APP_USER}" \
+        "LANG=C.UTF-8" \
+        "LC_ALL=C.UTF-8" \
+        "PIP_CACHE_DIR=${STAGE_BASE}/pip-cache" \
+        "PIP_CONFIG_FILE=/dev/null" \
+        "PIP_NO_INPUT=1" \
+        "PIP_DISABLE_PIP_VERSION_CHECK=1" \
+        "TMPDIR=${STAGE_BASE}/tmp" \
+        "$@"
+}
+
+probe_system_python_for_spec() {
+    local spec="$1" candidate="" candidate_path="" candidate_ver=""
+    VENV_PYTHON=""
+    VENV_PYTHON_VER=""
+    if [[ "${AF_OPEN_WEBUI_FORCE_STANDALONE_PYTHON:-0}" == "1" ]]; then
+        return 1
+    fi
+    for candidate in python3.12 python3; do
+        candidate_path="$(command -v "$candidate" 2>/dev/null || true)"
+        [[ -n "$candidate_path" && -x "$candidate_path" ]] || continue
+        candidate_ver="$("$candidate_path" -I -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")' 2>/dev/null || true)"
+        [[ "$candidate_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+        if python_version_satisfies_spec "$candidate_ver" "$spec"; then
+            if "$candidate_path" -I -c 'import venv, ensurepip' >/dev/null 2>&1; then
+                VENV_PYTHON="$candidate_path"
+                VENV_PYTHON_VER="$candidate_ver"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+log_info "Starting installation for ${PACKAGE_NAME} (target port: ${APP_PORT})..."
+
+# Download and verify the open-webui wheel, lockfile sdist, and (when needed) standalone
+# CPython BEFORE running apt-get so slow apt/dpkg transactions on fresh Debian 12/13 hosts
+# cannot exhaust the pre-download wall-clock floor. Only curl and python3 are required here.
+for _prereq in curl python3; do
+    if ! command -v "$_prereq" >/dev/null 2>&1; then
+        print_error "Required host prerequisite '${_prereq}' is missing; install ${_prereq} before running this installer."
+        exit 1
+    fi
+done
+
+report_progress 10 "Resolving ${APP_LABEL} release metadata from PyPI..."
+if [[ -n "$TARGET_VER" ]]; then
+    PYPI_JSON_URL="https://pypi.org/pypi/open-webui/${TARGET_VER}/json"
+else
+    PYPI_JSON_URL="https://pypi.org/pypi/open-webui/json"
+fi
+
+PYPI_META_TIMEOUT="$(af_open_webui_compute_step_budget 15 60 "PyPI open-webui metadata")" || exit 1
+PYPI_JSON_FILE="${AF_JOB_SCRATCH_DIR}/pypi.json"
+curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time "$PYPI_META_TIMEOUT" --retry-max-time "$PYPI_META_TIMEOUT" \
+    -o "$PYPI_JSON_FILE" "$PYPI_JSON_URL" || {
+    print_error "Failed to fetch Open WebUI metadata from ${PYPI_JSON_URL}"
+    exit 1
+}
+chmod 0600 "$PYPI_JSON_FILE"
+
+PYPI_META="$(python3 -I - "$TARGET_VER" "$PYPI_JSON_FILE" <<'PYEOF'
+import json, re, sys
+
+requested = sys.argv[1].strip()
+json_path = sys.argv[2]
+with open(json_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+info = data.get("info")
+if not isinstance(info, dict):
+    raise SystemExit("Invalid PyPI metadata: missing info object")
+
+version = str(info.get("version") or "").strip()
+if not version or any(c in version for c in "\r\n\t /\\"):
+    raise SystemExit(f"Invalid PyPI version: {version!r}")
+if requested and version != requested:
+    raise SystemExit(f"PyPI version ({version}) does not match requested target ({requested})")
+
+requires_python = str(info.get("requires_python") or "").strip()
+if any(c in requires_python for c in "\r\n"):
+    raise SystemExit("Invalid requires_python metadata")
+
+urls = data.get("urls")
+if not isinstance(urls, list) or not urls:
+    raise SystemExit("PyPI metadata contains no release distribution files")
+
+wheels = [
+    entry for entry in urls
+    if isinstance(entry, dict)
+    and entry.get("packagetype") == "bdist_wheel"
+    and isinstance(entry.get("filename"), str)
+    and entry["filename"].endswith(".whl")
+]
+if not wheels:
+    raise SystemExit(f"No wheel distribution found in PyPI metadata for open-webui {version}")
+
+selected = next((w for w in wheels if w["filename"].endswith("-py3-none-any.whl")), wheels[0])
+filename = selected.get("filename", "").strip()
+download_url = str(selected.get("url") or "").strip()
+digests = selected.get("digests") if isinstance(selected.get("digests"), dict) else {}
+sha256 = str(digests.get("sha256") or "").strip().lower()
+
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+!-]*\.whl", filename) or ".." in filename:
+    raise SystemExit(f"Unsafe wheel filename in PyPI metadata: {filename!r}")
+if not download_url.startswith("https://") or any(c in download_url for c in "\r\n "):
+    raise SystemExit(f"Unsafe wheel download URL in PyPI metadata: {download_url!r}")
+if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+    raise SystemExit(f"Missing or invalid SHA-256 digest in PyPI metadata for {filename}")
+
+sdists = [
+    entry for entry in urls
+    if isinstance(entry, dict)
+    and entry.get("packagetype") == "sdist"
+    and isinstance(entry.get("filename"), str)
+    and entry["filename"].endswith((".tar.gz", ".tgz"))
+]
+sdist_filename = ""
+sdist_sha256 = ""
+sdist_url = ""
+if sdists:
+    sel_sdist = sdists[0]
+    sdist_filename = sel_sdist.get("filename", "").strip()
+    sdist_url = str(sel_sdist.get("url") or "").strip()
+    sdist_digests = sel_sdist.get("digests") if isinstance(sel_sdist.get("digests"), dict) else {}
+    sdist_sha256 = str(sdist_digests.get("sha256") or "").strip().lower()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+!-]*\.(?:tar\.gz|tgz)", sdist_filename) or ".." in sdist_filename:
+        raise SystemExit(f"Unsafe sdist filename in PyPI metadata: {sdist_filename!r}")
+    if not sdist_url.startswith("https://") or any(c in sdist_url for c in "\r\n "):
+        raise SystemExit(f"Unsafe sdist download URL in PyPI metadata: {sdist_url!r}")
+    if not re.fullmatch(r"[0-9a-f]{64}", sdist_sha256):
+        raise SystemExit(f"Missing or invalid SHA-256 digest in PyPI metadata for {sdist_filename}")
+
+print(version)
+print(requires_python)
+print(filename)
+print(sha256)
+print(download_url)
+print(sdist_filename)
+print(sdist_sha256)
+print(sdist_url)
+PYEOF
+)" || {
+    print_error "Failed to validate Open WebUI PyPI release metadata and SHA-256 digest."
+    exit 1
+}
+
+{
+    IFS= read -r OPEN_WEBUI_VERSION
+    IFS= read -r REQUIRES_PYTHON
+    IFS= read -r WHEEL_FILENAME
+    IFS= read -r WHEEL_SHA256
+    IFS= read -r WHEEL_URL
+    IFS= read -r SDIST_FILENAME || SDIST_FILENAME=""
+    IFS= read -r SDIST_SHA256 || SDIST_SHA256=""
+    IFS= read -r SDIST_URL || SDIST_URL=""
+} <<< "$PYPI_META"
+
+_resolved_min_ver_rc=0
+check_open_webui_min_version "$OPEN_WEBUI_VERSION" 2>/dev/null || _resolved_min_ver_rc=$?
+if (( _resolved_min_ver_rc == 1 )); then
+    print_error "Resolved Open WebUI version ${OPEN_WEBUI_VERSION} is unsupported: minimum supported baseline is 0.14.0 (tested release series with backend/requirements.lock hash-pinned binary installs)."
+    exit 1
+elif (( _resolved_min_ver_rc != 0 )); then
+    print_error "Resolved Open WebUI version ${OPEN_WEBUI_VERSION} has an unsupported version format."
+    exit 1
+fi
+
+if [[ -z "$SDIST_URL" ]]; then
+    print_error "Open WebUI ${OPEN_WEBUI_VERSION} PyPI metadata has no sdist archive for backend/requirements.lock; refusing unhashed dependency installation."
+    exit 1
+fi
+
+if [[ -e /opt/open-webui/.af-version || -L /opt/open-webui/.af-version ]]; then
+    write_app_version /opt/open-webui/.af-version "$OPEN_WEBUI_VERSION" --check || exit 1
+fi
+
+# Upstream backend/requirements.lock pins packages (e.g. numpy>=2.5, scipy>=1.18)
+# that ship only CPython 3.12+ binary wheels. Intersect requires_python with
+# CPython 3.12.x and probe for a usable system Python 3.12 (venv+ensurepip) BEFORE
+# downloading the wheel so REMAINING_DL_COUNT is sized accurately (2 vs 3).
+PYTHON_RUNTIME_SPEC="$REQUIRES_PYTHON"
+if [[ -n "$PYTHON_RUNTIME_SPEC" ]]; then
+    PYTHON_RUNTIME_SPEC="${PYTHON_RUNTIME_SPEC},>=3.12,<3.13"
+else
+    PYTHON_RUNTIME_SPEC=">=3.12,<3.13"
+fi
+
+VENV_PYTHON=""
+VENV_PYTHON_VER=""
+if probe_system_python_for_spec "$PYTHON_RUNTIME_SPEC"; then
+    REMAINING_DL_COUNT=2
+    log_info "Detected compatible system Python ${VENV_PYTHON_VER} (${VENV_PYTHON}) with venv+ensurepip; sizing download budget for ${REMAINING_DL_COUNT} downloads."
+else
+    REMAINING_DL_COUNT=3
+    log_info "No compatible system Python 3.12 with venv+ensurepip detected for '${PYTHON_RUNTIME_SPEC}'; sizing download budget for ${REMAINING_DL_COUNT} downloads (including standalone CPython)."
+fi
+
+report_progress 20 "Downloading and verifying ${APP_LABEL} ${OPEN_WEBUI_VERSION} wheel..."
+WHEEL_PATH="${AF_JOB_SCRATCH_DIR}/${WHEEL_FILENAME}"
+WHEEL_DL_BUDGET="$(af_open_webui_compute_download_budget "$OPEN_WEBUI_WHEEL_PLANNED_BUDGET_SECS" "$REMAINING_DL_COUNT" "open-webui wheel")" || exit 1
+(
+    unset RELEASE_JSON AF_DOWNLOAD_CHECKSUM_FILE
+    AF_DOWNLOAD_MAX_TIME="$WHEEL_DL_BUDGET" af_logged download_file "$WHEEL_URL" "$WHEEL_PATH" "$PACKAGE_NAME" "$WHEEL_SHA256"
+)
+
+STAGE_BASE="$(mktemp -d /opt/.af-open-webui-build.XXXXXX)"
+chmod 0755 "$STAGE_BASE"
+STAGE_BUILD="${STAGE_BASE}/build"
+STAGE_WHEEL_DIR="${STAGE_BASE}/wheel"
+STAGE_HOME="${STAGE_BASE}/home"
+mkdir -p -m 0755 "$STAGE_BUILD" "$STAGE_WHEEL_DIR" "$STAGE_HOME" "${STAGE_BASE}/pip-cache" "${STAGE_BASE}/tmp"
+install -m 0644 -- "$WHEEL_PATH" "${STAGE_WHEEL_DIR}/${WHEEL_FILENAME}"
+
+REQUIREMENTS_LOCK=""
+report_progress 28 "Downloading and verifying ${APP_LABEL} ${OPEN_WEBUI_VERSION} lockfile sdist..."
+SDIST_PATH="${AF_JOB_SCRATCH_DIR}/${SDIST_FILENAME}"
+SDIST_REMAINING_DL=$(( REMAINING_DL_COUNT - 1 ))
+SDIST_DL_BUDGET="$(af_open_webui_compute_download_budget "$OPEN_WEBUI_SDIST_PLANNED_BUDGET_SECS" "$SDIST_REMAINING_DL" "open-webui sdist")" || exit 1
+(
+    unset RELEASE_JSON AF_DOWNLOAD_SHA256 AF_DOWNLOAD_CHECKSUM_FILE
+    AF_DOWNLOAD_MAX_TIME="$SDIST_DL_BUDGET" af_logged download_file "$SDIST_URL" "$SDIST_PATH" "open-webui-sdist" "$SDIST_SHA256"
+)
+LOCK_EXTRACT_STATUS="$(python3 -I - "$SDIST_PATH" "${STAGE_BASE}/requirements.lock" <<'PYLOCK'
+import os, pathlib, re, sys, tarfile
+
+sdist_path, dst_path = sys.argv[1], sys.argv[2]
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+def is_safe_top_component(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in name)
+
+matches = []
+with tarfile.open(sdist_path, mode="r:*") as tf:
+    for member in tf.getmembers():
+        raw_name = member.name
+        if raw_name.startswith(("/", "\\")) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_name):
+            continue
+        cleaned = raw_name[2:] if raw_name.startswith("./") else raw_name
+        parts = pathlib.PurePosixPath(cleaned).parts
+        if ".." in parts:
+            if len(parts) >= 2 and parts[-2:] == ("backend", "requirements.lock"):
+                raise SystemExit("Unsafe path traversal in sdist lockfile member")
+            continue
+        if len(parts) == 3 and is_safe_top_component(parts[0]) and parts[1] == "backend" and parts[2] == "requirements.lock":
+            if not member.isfile() or member.issym() or member.islnk():
+                raise SystemExit("Refusing non-regular or linked backend/requirements.lock in sdist")
+            if member.size <= 0 or member.size > 16 * 1024 * 1024:
+                raise SystemExit(f"Unexpected backend/requirements.lock size: {member.size}")
+            matches.append(member)
+
+if not matches:
+    print("ABSENT")
+    sys.exit(0)
+if len(matches) != 1:
+    raise SystemExit("Multiple backend/requirements.lock entries found in sdist")
+
+with tarfile.open(sdist_path, mode="r:*") as tf:
+    fh = tf.extractfile(matches[0])
+    if fh is None:
+        raise SystemExit("Unable to read backend/requirements.lock from sdist")
+    raw_bytes = fh.read(16 * 1024 * 1024 + 1)
+    if len(raw_bytes) > 16 * 1024 * 1024:
+        raise SystemExit("backend/requirements.lock exceeds size limit")
+
+text = raw_bytes.decode("utf-8")
+if any((ord(c) < 0x20 and c not in ("\t", "\r", "\n")) or ord(c) == 0x7F for c in text):
+    raise SystemExit("Control character in backend/requirements.lock")
+if any(c in ("\x0b", "\x0c", "\u0085", "\u2028", "\u2029") for c in text):
+    raise SystemExit("Disallowed line separator in backend/requirements.lock")
+norm_text = text.replace("\r\n", "\n")
+if "\r" in norm_text:
+    raise SystemExit("Disallowed bare CR in backend/requirements.lock")
+
+pkg_re = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+ver_re = (
+    r"(?:[1-9]\d*!)?\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?"
+    r"(?:\.post\d+)?(?:\.dev\d+)?(?:\+[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?"
+)
+hash_re = r"--hash=sha256:[0-9a-fA-F]{64}"
+req_re = re.compile(
+    rf"^(?P<pkg>{pkg_re})==(?P<ver>{ver_re})"
+    rf"(?:\s*;\s*(?P<marker>[^#\\]+?))?"
+    rf"(?P<hashes>(?:\s+{hash_re})+)?$",
+    re.ASCII,
+)
+cont_hash_re = re.compile(rf"^{hash_re}(?:\s+{hash_re})*$", re.ASCII)
+cont_end_re = re.compile(r"\s\\$", re.ASCII)
+hash_find_re = re.compile(hash_re, re.ASCII)
+marker_vars = {
+    "os_name", "sys_platform", "platform_machine", "platform_python_implementation",
+    "platform_release", "platform_system", "platform_version", "python_version",
+    "python_full_version", "implementation_name", "implementation_version", "extra",
+}
+marker_token_re = re.compile(
+    r"\s*(?:(?P<lparen>\()|(?P<rparen>\))|(?P<op>===|==|!=|<=|>=|~=|<|>)"
+    r"|(?P<str>\"[A-Za-z0-9._+*<>= -]*\"|'[A-Za-z0-9._+*<>= -]*')"
+    r"|(?P<word>[A-Za-z_][A-Za-z0-9_]*))",
+    re.ASCII,
+)
+
+def valid_marker(expr: str) -> bool:
+    if not expr or "--" in expr or ":" in expr or "\\" in expr:
+        return False
+    pos = 0
+    depth = 0
+    count = 0
+    while pos < len(expr):
+        if expr[pos] in (" ", "\t"):
+            pos += 1
+            continue
+        m = marker_token_re.match(expr, pos)
+        if not m:
+            return False
+        if m.group("lparen"):
+            depth += 1
+        elif m.group("rparen"):
+            depth -= 1
+            if depth < 0:
+                return False
+        elif m.group("word"):
+            w = m.group("word")
+            if w not in marker_vars and w not in ("and", "or", "in", "not"):
+                return False
+        pos = m.end()
+        count += 1
+    return depth == 0 and count >= 3
+
+in_continuation = False
+req_count = 0
+hash_count = 0
+
+for lineno, raw_line in enumerate(norm_text.split("\n"), 1):
+    stripped = raw_line.strip(" \t")
+    if in_continuation:
+        if not stripped:
+            raise SystemExit(f"Blank line inside continuation at line {lineno} of backend/requirements.lock")
+        has_cont = bool(cont_end_re.search(stripped))
+        body = stripped[:-1].rstrip(" \t") if has_cont else stripped
+        if not cont_hash_re.fullmatch(body):
+            raise SystemExit(f"Disallowed continuation line {lineno} in backend/requirements.lock: {stripped[:80]}")
+        hash_count += len(hash_find_re.findall(body))
+        in_continuation = has_cont
+        continue
+
+    if not stripped:
+        continue
+    if stripped.startswith("#"):
+        if stripped.endswith("\\"):
+            raise SystemExit(f"Disallowed line continuation on comment line {lineno} in backend/requirements.lock")
+        continue
+
+    has_cont = bool(cont_end_re.search(stripped))
+    body = stripped[:-1].rstrip(" \t") if has_cont else stripped
+    m = req_re.fullmatch(body)
+    if not m:
+        raise SystemExit(f"Disallowed line {lineno} in backend/requirements.lock: {stripped[:80]}")
+    marker = m.group("marker")
+    if marker is not None and not valid_marker(marker.strip(" \t")):
+        raise SystemExit(f"Disallowed environment marker on line {lineno} in backend/requirements.lock: {stripped[:80]}")
+    inline_hashes = m.group("hashes") or ""
+    if inline_hashes:
+        hash_count += len(hash_find_re.findall(inline_hashes))
+    req_count += 1
+    if has_cont:
+        in_continuation = True
+    elif not inline_hashes:
+        raise SystemExit(f"Requirement on line {lineno} of backend/requirements.lock is missing --hash=sha256: pins")
+
+if in_continuation:
+    raise SystemExit("Dangling line continuation at EOF in backend/requirements.lock")
+if req_count == 0 or hash_count == 0:
+    raise SystemExit("backend/requirements.lock does not contain --hash=sha256: pins")
+
+fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+try:
+    view = memoryview(raw_bytes)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+    os.fchmod(fd, 0o644)
+finally:
+    os.close(fd)
+print("EXTRACTED")
+PYLOCK
+)" || {
+    print_error "Failed to safely extract backend/requirements.lock from verified sdist."
+    exit 1
+}
+rm -f -- "$SDIST_PATH"
+if [[ "$LOCK_EXTRACT_STATUS" != "EXTRACTED" ]]; then
+    print_error "Open WebUI ${OPEN_WEBUI_VERSION} sdist does not ship backend/requirements.lock; refusing unhashed dependency installation."
+    exit 1
+fi
+REQUIREMENTS_LOCK="${STAGE_BASE}/requirements.lock"
+log_info "Extracted verified backend/requirements.lock from ${SDIST_FILENAME}."
+
+report_progress 35 "Selecting compatible Python runtime (${PYTHON_RUNTIME_SPEC:-any})..."
+HOST_DPKG_ARCH="$(dpkg --print-architecture)"
+case "$HOST_DPKG_ARCH" in
+    amd64)
+        PBS_ARCH="x86_64-unknown-linux-gnu"
+        TORCH_ARCH="x86_64"
+        ;;
+    arm64)
+        PBS_ARCH="aarch64-unknown-linux-gnu"
+        TORCH_ARCH="aarch64"
+        ;;
+    *)
+        print_error "Unsupported architecture for Open WebUI runtime: ${HOST_DPKG_ARCH}"
+        exit 1
+        ;;
+esac
+
+if [[ -n "$VENV_PYTHON" ]]; then
+    log_info "Using system Python ${VENV_PYTHON_VER} (${VENV_PYTHON}) for ${APP_LABEL}."
+fi
+
+if [[ -z "$VENV_PYTHON" ]]; then
+    log_info "System Python does not satisfy '${PYTHON_RUNTIME_SPEC}' with venv+ensurepip; installing checksum-verified standalone CPython into /opt/open-webui/python."
+
+    if [[ -n "${AF_PYTHON_STANDALONE_TAG:-}" ]]; then
+        PBS_API_URL="https://api.github.com/repos/astral-sh/python-build-standalone/releases/tags/${AF_PYTHON_STANDALONE_TAG}"
+    else
+        PBS_API_URL="https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
+    fi
+    PBS_META_TIMEOUT="$(af_open_webui_compute_step_budget 15 60 "python-build-standalone metadata")" || exit 1
+    PBS_JSON_FILE="${AF_JOB_SCRATCH_DIR}/pbs-release.json"
+    af_github_curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time "$PBS_META_TIMEOUT" --retry-max-time "$PBS_META_TIMEOUT" \
+        -o "$PBS_JSON_FILE" "$PBS_API_URL" || {
+        print_error "Failed to fetch python-build-standalone release metadata."
+        exit 1
+    }
+    chmod 0600 "$PBS_JSON_FILE"
+
+    PBS_META="$(python3 -I - "$PBS_ARCH" "$PYTHON_RUNTIME_SPEC" "$PBS_JSON_FILE" <<'PYEOF'
+import json, re, sys
+
+arch, spec_raw, json_path = sys.argv[1], sys.argv[2].strip(), sys.argv[3]
+with open(json_path, "r", encoding="utf-8") as fh:
+    release = json.load(fh)
+assets = release.get("assets")
+if not isinstance(assets, list) or not assets:
+    raise SystemExit("python-build-standalone release has no assets")
+
+def parse_ver(raw):
+    m = re.fullmatch(
+        r"(?:([1-9]\d*)!)?(\d+(?:\.\d+)*)(?:(a|b|rc)(\d+))?(?:\.post(\d+))?(?:\.dev(\d+))?(?:\+([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?",
+        raw.strip(),
+        re.ASCII,
+    )
+    if not m:
+        raise ValueError(f"Unsupported version: {raw}")
+    epoch = int(m.group(1) or 0)
+    rel = [int(p) for p in m.group(2).split(".")]
+    while len(rel) < 3:
+        rel.append(0)
+    pre_tag = m.group(3)
+    pre_num = int(m.group(4)) if m.group(4) is not None else 0
+    post_num = int(m.group(5)) if m.group(5) is not None else -1
+    dev_num = int(m.group(6)) if m.group(6) is not None else -1
+    local_str = m.group(7)
+    if dev_num >= 0 and pre_tag is None and post_num < 0:
+        stage = (0, dev_num, 0)
+    elif pre_tag is not None:
+        stage = ({"a": 1, "b": 2, "rc": 3}[pre_tag], pre_num, -1 if dev_num >= 0 else 0)
+    elif post_num >= 0:
+        stage = (5, post_num, -1 if dev_num >= 0 else 0)
+    else:
+        stage = (4, 0, 1 if local_str else 0)
+    return (epoch, tuple(rel), stage)
+
+def satisfies(ver_str):
+    if not spec_raw:
+        return True
+    cand = parse_ver(ver_str)
+    for clause in [c.strip() for c in spec_raw.split(",") if c.strip()]:
+        m = re.fullmatch(r"(==|!=|>=|<=|~=|===|>|<)\s*(.+)", clause)
+        if not m:
+            raise ValueError(f"Unsupported requires-python clause: {clause}")
+        op, rhs_raw = m.group(1), m.group(2).strip()
+        if rhs_raw.endswith(".*") and op in ("==", "!="):
+            prefix = tuple(int(p) for p in rhs_raw[:-2].split("."))
+            matched = cand[0] == 0 and cand[1][:len(prefix)] == prefix
+            ok = matched if op == "==" else not matched
+        elif op == "~=":
+            base_ver = re.match(r"^(?:([1-9]\d*)!)?(\d+(?:\.\d+)*)", rhs_raw)
+            if not base_ver:
+                raise ValueError(f"Invalid ~= clause: {clause}")
+            epoch = int(base_ver.group(1) or 0)
+            parts = [int(p) for p in base_ver.group(2).split(".")]
+            rhs = parse_ver(rhs_raw)
+            if len(parts) < 2:
+                raise ValueError(f"Invalid ~= clause: {clause}")
+            if len(parts) == 2:
+                upper = (epoch, (parts[0] + 1, 0, 0), (0, 0, 0))
+            else:
+                upper = (epoch, (parts[0], parts[1] + 1, 0), (0, 0, 0))
+            ok = cand >= rhs and cand < upper
+        else:
+            rhs = parse_ver(rhs_raw)
+            ok = {
+                "==": cand == rhs, "===": cand == rhs, "!=": cand != rhs,
+                ">=": cand >= rhs, "<=": cand <= rhs, ">": cand > rhs, "<": cand < rhs,
+            }[op]
+        if not ok:
+            return False
+    return True
+
+pattern = re.compile(
+    r"^cpython-(\d+\.\d+\.\d+)\+[^-]+-" + re.escape(arch) + r"-install_only(_stripped)?\.tar\.gz$"
+)
+candidates = []
+for asset in assets:
+    if not isinstance(asset, dict):
+        continue
+    name = str(asset.get("name") or "")
+    m = pattern.match(name)
+    if not m:
+        continue
+    ver_str = m.group(1)
+    if not satisfies(ver_str):
+        continue
+    url = str(asset.get("browser_download_url") or "")
+    digest = str(asset.get("digest") or "")
+    if not url.startswith("https://") or any(c in url for c in "\r\n "):
+        continue
+    if not digest.startswith("sha256:"):
+        raise SystemExit(f"Missing required sha256 digest on python-build-standalone asset {name}")
+    sha = digest.removeprefix("sha256:").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise SystemExit(f"Invalid sha256 digest on python-build-standalone asset {name}")
+    is_stripped = 1 if m.group(2) else 0
+    parts = tuple(int(p) for p in ver_str.split("."))
+    # Prefer highest compatible Python version, then stripped variant
+    candidates.append((parts, is_stripped, name, sha, url))
+
+if not candidates:
+    raise SystemExit(f"No compatible python-build-standalone asset found for {arch} ({spec_raw})")
+
+candidates.sort(reverse=True)
+_, _, name, sha, url = candidates[0]
+print(name)
+print(sha)
+print(url)
+PYEOF
+)" || {
+        print_error "Failed to resolve a checksum-verified standalone CPython runtime."
+        exit 1
+    }
+
+    {
+        IFS= read -r PBS_ASSET_NAME
+        IFS= read -r PBS_SHA256
+        IFS= read -r PBS_URL
+    } <<< "$PBS_META"
+
+    PBS_TAR="${AF_JOB_SCRATCH_DIR}/${PBS_ASSET_NAME}"
+    PBS_DL_BUDGET="$(af_open_webui_compute_download_budget "$OPEN_WEBUI_PBS_PLANNED_BUDGET_SECS" 1 "standalone CPython")" || exit 1
+    (
+        unset RELEASE_JSON AF_DOWNLOAD_SHA256 AF_DOWNLOAD_CHECKSUM_FILE
+        AF_DOWNLOAD_MAX_TIME="$PBS_DL_BUDGET" af_logged download_file "$PBS_URL" "$PBS_TAR" "python-standalone" "$PBS_SHA256"
+    )
+    af_validate_tar_archive --allow-intra-symlinks --strip-components=1 "$PBS_TAR"
+
+    mkdir -p -m 0755 "${STAGE_BUILD}/python"
+    tar --no-same-owner --no-same-permissions -xzf "$PBS_TAR" --strip-components=1 -C "${STAGE_BUILD}/python"
+    rm -f -- "$PBS_TAR"
+
+    if [[ ! -x "${STAGE_BUILD}/python/bin/python3" ]]; then
+        print_error "Extracted standalone CPython runtime is missing bin/python3."
+        exit 1
+    fi
+    PBS_ACTUAL_VER="$("${STAGE_BUILD}/python/bin/python3" -I -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")' 2>/dev/null || true)"
+    if [[ ! "$PBS_ACTUAL_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! python_version_satisfies_spec "$PBS_ACTUAL_VER" "$PYTHON_RUNTIME_SPEC"; then
+        print_error "Extracted standalone CPython (${PBS_ACTUAL_VER:-unknown}) does not satisfy '${PYTHON_RUNTIME_SPEC}'."
+        exit 1
+    fi
+    if ! "${STAGE_BUILD}/python/bin/python3" -I -c 'import venv, ensurepip' >/dev/null 2>&1; then
+        print_error "Extracted standalone CPython (${PBS_ACTUAL_VER}) lacks venv/ensurepip."
+        exit 1
+    fi
+    chmod -R go-w,a+rX "${STAGE_BUILD}/python"
+    VENV_PYTHON="${STAGE_BUILD}/python/bin/python3"
+    VENV_PYTHON_VER="$PBS_ACTUAL_VER"
+    log_info "Staged standalone CPython ${PBS_ACTUAL_VER} (${PBS_ASSET_NAME})."
+fi
+
+report_progress 42 "Installing system dependencies for ${APP_LABEL}..."
+# All large downloads (wheel, lockfile sdist, optional standalone CPython) are already
+# verified on disk, so apt-get only needs to reserve the pip + activation budgets.
+APT_EXTRA_RESERVE="$OPEN_WEBUI_PIP_RESERVE_SECS"
+APT_LOCK_TIMEOUT="${DPKG_LOCK_TIMEOUT:-120}"
+[[ "$APT_LOCK_TIMEOUT" =~ ^[0-9]+$ ]] || APT_LOCK_TIMEOUT=120
+APT_COMMON_OPTS=(
+    -o "DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT}"
+    -o "Acquire::http::Timeout=60"
+    -o "Acquire::https::Timeout=60"
+    -o "Acquire::Retries=3"
+)
+# Compiler toolchains (build-essential, python3-dev, libffi-dev, libssl-dev) and system
+# python3-pip are intentionally omitted: every Python dependency installs strictly as a
+# hash-pinned prebuilt wheel (--only-binary=:all:) via the venv's ensurepip-bootstrapped pip.
+OPEN_WEBUI_APT_PACKAGES=(
+    curl ca-certificates openssl sqlite3
+    python3 python3-venv ffmpeg
+)
+
+APT_UPDATE_BUDGET="$(af_open_webui_compute_step_budget "$OPEN_WEBUI_MIN_APT_STEP_SECS" 300 "apt-get update" "$APT_EXTRA_RESERVE")" || exit 1
+if command -v timeout >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive af_logged timeout --kill-after=30 "$APT_UPDATE_BUDGET" \
+        apt-get update "${APT_COMMON_OPTS[@]}" -y -qq
+else
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update "${APT_COMMON_OPTS[@]}" -y -qq
+fi
+# Bound only the network download phase (--download-only) with timeout --kill-after;
+# run the local dpkg unpack/configure phase without timeout --kill-after so an active
+# dpkg transaction is never SIGKILLed mid-unpack.
+APT_INSTALL_BUDGET="$(af_open_webui_compute_step_budget "$OPEN_WEBUI_MIN_APT_STEP_SECS" 600 "apt-get download" "$APT_EXTRA_RESERVE")" || exit 1
+if command -v timeout >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive af_logged timeout --kill-after=30 "$APT_INSTALL_BUDGET" \
+        apt-get install "${APT_COMMON_OPTS[@]}" --download-only -y -qq "${OPEN_WEBUI_APT_PACKAGES[@]}"
+else
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install "${APT_COMMON_OPTS[@]}" --download-only -y -qq "${OPEN_WEBUI_APT_PACKAGES[@]}"
+fi
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install "${APT_COMMON_OPTS[@]}" -y -qq "${OPEN_WEBUI_APT_PACKAGES[@]}"
+
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /var/lib/open-webui --shell /usr/sbin/nologin "$APP_USER" 2>/dev/null || \
+    useradd --system --user-group --no-create-home --home-dir /var/lib/open-webui --shell /bin/false "$APP_USER"
+fi
+
+# Resolve exact per-arch/ABI SHA-256 hash for CPU torch from download.pytorch.org's
+# PEP 503 simple index #sha256= fragment (never computed from downloaded bytes).
+TORCH_CP_TAG="cp${VENV_PYTHON_VER%%.*}$(printf '%s' "$VENV_PYTHON_VER" | cut -d. -f2)"
+PYTORCH_INDEX_TIMEOUT="$(af_open_webui_compute_step_budget 15 60 "PyTorch CPU wheel index")" || exit 1
+PYTORCH_INDEX_FILE="${AF_JOB_SCRATCH_DIR}/pytorch-torch-index.html"
+curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time "$PYTORCH_INDEX_TIMEOUT" --retry-max-time "$PYTORCH_INDEX_TIMEOUT" \
+    -o "$PYTORCH_INDEX_FILE" "https://download.pytorch.org/whl/cpu/torch/" || {
+    print_error "Failed to fetch PyTorch CPU wheel index from https://download.pytorch.org/whl/cpu/torch/"
+    exit 1
+}
+chmod 0600 "$PYTORCH_INDEX_FILE"
+
+TORCH_HASH_META="$(python3 -I - "$PYTORCH_INDEX_FILE" "$OPEN_WEBUI_TORCH_VERSION" "$TORCH_CP_TAG" "$TORCH_ARCH" <<'PYTORCH'
+import html.parser, re, sys, urllib.parse
+
+index_path, torch_ver, cp_tag, arch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+with open(index_path, "r", encoding="utf-8", errors="replace") as fh:
+    doc = fh.read()
+
+class LinkParser(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hrefs = []
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "a":
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    self.hrefs.append(v)
+
+parser = LinkParser()
+parser.feed(doc)
+
+# Match exact CPU wheel for this Python ABI and Linux arch (e.g. torch-2.9.1+cpu-cp312-cp312-manylinux_2_28_x86_64.whl)
+fname_re = re.compile(
+    r"^torch-" + re.escape(torch_ver) + r"\+cpu-"
+    + re.escape(cp_tag) + r"-" + re.escape(cp_tag)
+    + r"-(?:manylinux_(\d+)_(\d+)|manylinux2014|linux)_" + re.escape(arch) + r"\.whl$"
+)
+matches = []
+for href in parser.hrefs:
+    split = urllib.parse.urlsplit(href)
+    frag = split.fragment or ""
+    if not frag.lower().startswith("sha256="):
+        continue
+    sha = frag.split("=", 1)[1].strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        continue
+    raw_name = urllib.parse.unquote(split.path.rsplit("/", 1)[-1])
+    m = fname_re.fullmatch(raw_name)
+    if not m:
+        continue
+    # Prefer manylinux wheels over generic linux tags; deterministic ordering.
+    prio = (1, int(m.group(1)), int(m.group(2))) if m.group(1) else (0, 0, 0)
+    matches.append((prio, raw_name, sha))
+
+if not matches:
+    raise SystemExit(
+        f"No PyTorch CPU wheel with #sha256= digest found for torch=={torch_ver}+cpu ({cp_tag}, {arch})"
+    )
+
+matches.sort(reverse=True)
+seen_hashes = set()
+for _, fname, sha in matches:
+    if sha in seen_hashes:
+        continue
+    seen_hashes.add(sha)
+    print(f"{fname}\t{sha}")
+PYTORCH
+)" || {
+    print_error "Failed to resolve verified #sha256= digest for torch==${OPEN_WEBUI_TORCH_VERSION}+cpu (${TORCH_CP_TAG}, ${TORCH_ARCH}) from PyTorch CPU index."
+    exit 1
+}
+
+TORCH_WHEEL_NAMES=""
+while IFS=$'\t' read -r _tw_name _tw_sha; do
+    [[ -n "$_tw_name" && -n "$_tw_sha" ]] || continue
+    TORCH_WHEEL_NAMES="${TORCH_WHEEL_NAMES:+${TORCH_WHEEL_NAMES}, }${_tw_name}"
+done <<< "$TORCH_HASH_META"
+log_info "Resolved CPU PyTorch wheel(s): ${TORCH_WHEEL_NAMES} (index sha256 verified)."
+
+TORCH_LOCK_FILE="${STAGE_BASE}/torch.lock"
+python3 -I - "$TORCH_LOCK_FILE" "$OPEN_WEBUI_TORCH_VERSION" 3<<<"$TORCH_HASH_META" <<'PYTLOCK'
+import os, re, sys
+
+dst, ver = sys.argv[1], sys.argv[2]
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+hashes = []
+with os.fdopen(3, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            raise SystemExit(f"Invalid torch hash entry: {line!r}")
+        sha = parts[1].strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise SystemExit(f"Invalid torch SHA-256 digest: {sha!r}")
+        if sha not in hashes:
+            hashes.append(sha)
+if not hashes:
+    raise SystemExit("Empty torch.lock hash list")
+
+lines = [f"torch=={ver}+cpu \\"]
+for idx, sha in enumerate(hashes):
+    suffix = " \\" if idx + 1 < len(hashes) else ""
+    lines.append(f"    --hash=sha256:{sha}{suffix}")
+content = ("\n".join(lines) + "\n").encode("utf-8")
+
+fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+try:
+    view = memoryview(content)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+    os.fchmod(fd, 0o644)
+finally:
+    os.close(fd)
+PYTLOCK
+
+# Resolve exact SHA-256 digests for torch's pure-Python runtime dependencies omitted
+# from upstream backend/requirements.lock (sympy, mpmath, networkx, jinja2) from PyPI JSON
+# metadata (never computed locally) so every pip step runs with --require-hashes --no-deps.
+TORCH_DEPS_LOCK_FILE="${STAGE_BASE}/torch-deps.lock"
+TORCH_DEPS_LINES=""
+for dep_spec in "${OPEN_WEBUI_TORCH_DEP_SPECS[@]}"; do
+    dep_pkg="${dep_spec%%==*}"
+    dep_ver="${dep_spec#*==}"
+    dep_meta_timeout="$(af_open_webui_compute_step_budget 15 60 "PyPI metadata for ${dep_spec}")" || exit 1
+    dep_json_file="${AF_JOB_SCRATCH_DIR}/pypi-${dep_pkg}.json"
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time "$dep_meta_timeout" --retry-max-time "$dep_meta_timeout" \
+        -o "$dep_json_file" "https://pypi.org/pypi/${dep_pkg}/${dep_ver}/json" || {
+        print_error "Failed to fetch PyPI metadata for torch dependency ${dep_spec}."
+        exit 1
+    }
+    chmod 0600 "$dep_json_file"
+    dep_sha="$(python3 -I - "$dep_pkg" "$dep_ver" "$dep_json_file" <<'PYTDEP'
+import json, re, sys
+
+pkg, req_ver, json_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(json_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+info = data.get("info")
+if not isinstance(info, dict):
+    raise SystemExit(f"Invalid PyPI metadata for {pkg}=={req_ver}: missing info")
+actual_ver = str(info.get("version") or "").strip()
+if actual_ver != req_ver:
+    raise SystemExit(f"PyPI version mismatch for {pkg}: expected {req_ver}, got {actual_ver}")
+urls = data.get("urls")
+if not isinstance(urls, list) or not urls:
+    raise SystemExit(f"No distribution files in PyPI metadata for {pkg}=={req_ver}")
+wheels = [
+    u for u in urls
+    if isinstance(u, dict)
+    and u.get("packagetype") == "bdist_wheel"
+    and isinstance(u.get("filename"), str)
+    and u["filename"].endswith("-py3-none-any.whl")
+]
+if not wheels:
+    raise SystemExit(f"No pure-Python py3-none-any wheel found in PyPI metadata for {pkg}=={req_ver}")
+digests = wheels[0].get("digests") if isinstance(wheels[0].get("digests"), dict) else {}
+sha = str(digests.get("sha256") or "").strip().lower()
+if not re.fullmatch(r"[0-9a-f]{64}", sha):
+    raise SystemExit(f"Missing or invalid SHA-256 digest in PyPI metadata for {pkg}=={req_ver}")
+print(sha)
+PYTDEP
+    )" || {
+        print_error "Failed to verify SHA-256 digest in PyPI metadata for torch dependency ${dep_spec}."
+        exit 1
+    }
+    TORCH_DEPS_LINES+="${dep_pkg}==${dep_ver} --hash=sha256:${dep_sha}"$'\n'
+done
+
+python3 -I - "$TORCH_DEPS_LOCK_FILE" 3<<<"$TORCH_DEPS_LINES" <<'PYTDEPLOCK'
+import os, sys
+
+dst = sys.argv[1]
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+with os.fdopen(3, "r", encoding="utf-8") as fh:
+    content = fh.read().encode("utf-8")
+if not content.strip():
+    raise SystemExit("Empty torch-deps.lock content")
+fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+try:
+    view = memoryview(content)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+    os.fchmod(fd, 0o644)
+finally:
+    os.close(fd)
+PYTDEPLOCK
+
+report_progress 50 "Creating isolated Python virtualenv and installing ${APP_LABEL} ${OPEN_WEBUI_VERSION}..."
+chown -hRP "$APP_USER:$APP_USER" "$STAGE_BUILD" "$STAGE_HOME" "${STAGE_BASE}/pip-cache" "${STAGE_BASE}/tmp"
+if [[ -d "${STAGE_BUILD}/python" ]]; then
+    chown -hRP root:root "${STAGE_BUILD}/python"
+    chmod -R go-w,a+rX "${STAGE_BUILD}/python"
+fi
+
+VENV_STEP_BUDGET="$(af_open_webui_compute_step_budget "$OPEN_WEBUI_MIN_PIP_STEP_SECS" 300 "python venv creation")" || exit 1
+af_logged run_as_open_webui_builder --budget="$VENV_STEP_BUDGET" "$VENV_PYTHON" -m venv "${STAGE_BUILD}/.venv"
+
+TORCH_PIP_BUDGET="$(af_open_webui_compute_step_budget "$OPEN_WEBUI_MIN_PIP_STEP_SECS" 900 "CPU PyTorch pip install")" || exit 1
+af_logged run_as_open_webui_builder --budget="$TORCH_PIP_BUDGET" "${STAGE_BUILD}/.venv/bin/pip" install \
+    --no-cache-dir \
+    --timeout "$OPEN_WEBUI_PIP_SOCKET_TIMEOUT_SECS" \
+    --retries 3 \
+    --index-url https://download.pytorch.org/whl/cpu \
+    --only-binary=:all: \
+    --require-hashes \
+    --no-deps \
+    -r "$TORCH_LOCK_FILE"
+
+TORCH_DEPS_PIP_BUDGET="$(af_open_webui_compute_step_budget "$OPEN_WEBUI_MIN_PIP_STEP_SECS" 300 "torch dependencies pip install")" || exit 1
+af_logged run_as_open_webui_builder --budget="$TORCH_DEPS_PIP_BUDGET" "${STAGE_BUILD}/.venv/bin/pip" install \
+    --no-cache-dir \
+    --timeout "$OPEN_WEBUI_PIP_SOCKET_TIMEOUT_SECS" \
+    --retries 3 \
+    --only-binary=:all: \
+    --require-hashes \
+    --no-deps \
+    -r "$TORCH_DEPS_LOCK_FILE"
+
+LOCK_PIP_BUDGET="$(af_open_webui_compute_step_budget "$OPEN_WEBUI_MIN_PIP_STEP_SECS" 1200 "requirements.lock pip install")" || exit 1
+af_logged run_as_open_webui_builder --budget="$LOCK_PIP_BUDGET" "${STAGE_BUILD}/.venv/bin/pip" install \
+    --no-cache-dir \
+    --timeout "$OPEN_WEBUI_PIP_SOCKET_TIMEOUT_SECS" \
+    --retries 3 \
+    --require-hashes \
+    --no-deps \
+    --only-binary=:all: \
+    -r "$REQUIREMENTS_LOCK"
+WHEEL_PIP_BUDGET="$(af_open_webui_compute_step_budget "$OPEN_WEBUI_MIN_PIP_STEP_SECS" 300 "open-webui wheel pip install")" || exit 1
+af_logged run_as_open_webui_builder --budget="$WHEEL_PIP_BUDGET" "${STAGE_BUILD}/.venv/bin/pip" install \
+    --no-cache-dir \
+    --timeout "$OPEN_WEBUI_PIP_SOCKET_TIMEOUT_SECS" \
+    --retries 3 \
+    --no-index \
+    --no-deps \
+    "${STAGE_WHEEL_DIR}/${WHEEL_FILENAME}"
+
+# Lock down ownership to root BEFORE root inspects metadata or relocates venv files.
+if [[ -L "$STAGE_BUILD" || ! -d "$STAGE_BUILD" ]]; then
+    print_error "Staged Open WebUI build directory is invalid or symlinked."
+    exit 1
+fi
+chown -hRP root:root "$STAGE_BUILD"
+chmod -R go-w,a+rX "$STAGE_BUILD"
+
+if [[ -L "${STAGE_BUILD}/.venv" || ! -d "${STAGE_BUILD}/.venv" || -L "${STAGE_BUILD}/.venv/bin" || ! -d "${STAGE_BUILD}/.venv/bin" ]]; then
+    print_error "Staged Open WebUI virtualenv structure is invalid or symlinked."
+    exit 1
+fi
+
+# Read installed open-webui and torch versions from dist-info METADATA using the
+# system python3 -I (NEVER execute staged venv Python as root; .pth hooks run even with -I).
+STAGED_META="$(python3 -I - "${STAGE_BUILD}/.venv" <<'PYMETA'
+import email.parser, os, re, stat, sys
+
+venv_dir = sys.argv[1]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+def norm_name(raw: str) -> str:
+    return re.sub(r"[-_.]+", "-", raw.strip()).lower()
+
+versions = {}
+venv_fd = os.open(venv_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+try:
+    try:
+        lib_fd = os.open("lib", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=venv_fd)
+    except OSError:
+        lib_fd = -1
+    if lib_fd >= 0:
+        try:
+            for py_dir in sorted(os.listdir(lib_fd)):
+                if not py_dir.startswith("python"):
+                    continue
+                try:
+                    py_fd = os.open(py_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=lib_fd)
+                except OSError:
+                    continue
+                try:
+                    try:
+                        sp_fd = os.open("site-packages", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=py_fd)
+                    except OSError:
+                        continue
+                    try:
+                        for entry in sorted(os.listdir(sp_fd)):
+                            if not entry.endswith(".dist-info"):
+                                continue
+                            try:
+                                di_fd = os.open(entry, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=sp_fd)
+                            except OSError:
+                                continue
+                            try:
+                                try:
+                                    mf_fd = os.open("METADATA", os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC, dir_fd=di_fd)
+                                except OSError:
+                                    continue
+                                try:
+                                    st = os.fstat(mf_fd)
+                                    if not stat.S_ISREG(st.st_mode) or st.st_size > 1048576:
+                                        continue
+                                    raw = os.read(mf_fd, 1048577)
+                                    if len(raw) > 1048576:
+                                        continue
+                                finally:
+                                    os.close(mf_fd)
+                                msg = email.parser.HeaderParser().parsestr(raw.decode("utf-8", errors="replace"))
+                                name = msg.get("Name")
+                                ver = msg.get("Version")
+                                if name and ver:
+                                    n = norm_name(name)
+                                    if n in ("open-webui", "torch") and n not in versions:
+                                        versions[n] = ver.strip()
+                            finally:
+                                os.close(di_fd)
+                    finally:
+                        os.close(sp_fd)
+                finally:
+                    os.close(py_fd)
+        finally:
+            os.close(lib_fd)
+finally:
+    os.close(venv_fd)
+
+print(versions.get("open-webui", ""))
+print(versions.get("torch", ""))
+PYMETA
+)" || {
+    print_error "Failed to inspect staged Open WebUI dist-info METADATA."
+    exit 1
+}
+
+{
+    IFS= read -r INSTALLED_VER || INSTALLED_VER=""
+    IFS= read -r INSTALLED_TORCH_VER || INSTALLED_TORCH_VER=""
+} <<< "$STAGED_META"
+
+INSTALLED_VER="${INSTALLED_VER%%$'\n'*}"
+INSTALLED_VER="$(af_strip_version_prefix "$INSTALLED_VER")"
+if [[ -z "$INSTALLED_VER" ]]; then
+    print_error "Failed to read installed open-webui version from staging dist-info METADATA."
+    exit 1
+fi
+if [[ "$INSTALLED_VER" != "$OPEN_WEBUI_VERSION" ]]; then
+    print_error "Installed open-webui version (${INSTALLED_VER}) does not match verified wheel (${OPEN_WEBUI_VERSION})."
+    exit 1
+fi
+if [[ -z "$INSTALLED_TORCH_VER" || "$INSTALLED_TORCH_VER" != *+cpu ]]; then
+    print_error "Installed torch version (${INSTALLED_TORCH_VER:-missing}) does not end with '+cpu'; refusing non-CPU PyTorch build."
+    exit 1
+fi
+if [[ "$INSTALLED_TORCH_VER" != "${OPEN_WEBUI_TORCH_VERSION}+cpu" ]]; then
+    print_error "Installed torch version (${INSTALLED_TORCH_VER}) does not match pinned CPU version (${OPEN_WEBUI_TORCH_VERSION}+cpu)."
+    exit 1
+fi
+if [[ ! -x "${STAGE_BUILD}/.venv/bin/open-webui" ]]; then
+    print_error "Open WebUI installation did not provide executable ${STAGE_BUILD}/.venv/bin/open-webui."
+    exit 1
+fi
+
+# Relocate staged virtualenv paths (/opt/.af-open-webui-build.*/build -> /opt/open-webui)
+# without following symlinks on reads or writes.
+python3 -I - "$STAGE_BUILD" "/opt/open-webui" <<'VENV_PYEOF'
+import os, secrets, stat, sys
+
+old_base, new_base = sys.argv[1], sys.argv[2]
+old_bytes, new_bytes = old_base.encode(), new_base.encode()
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+def atomic_replace_nofollow(dir_fd: int, name: str, content: bytes, mode: int) -> None:
+    for _ in range(16):
+        tmp_name = f".af-reloc-{secrets.token_hex(6)}.tmp"
+        try:
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600,
+                dir_fd=dir_fd,
+            )
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise RuntimeError(f"Failed to allocate temp file for relocating {name}")
+    try:
+        view = memoryview(content)
+        written = 0
+        while written < len(view):
+            written += os.write(tmp_fd, view[written:])
+        os.fchmod(tmp_fd, mode)
+    except Exception:
+        os.close(tmp_fd)
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    os.close(tmp_fd)
+    try:
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+def read_regular_nofollow(dir_fd: int, name: str):
+    fd = os.open(name, os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None, None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks), stat.S_IMODE(st.st_mode)
+    finally:
+        os.close(fd)
+
+base_fd = os.open(old_base, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+try:
+    venv_fd = os.open(".venv", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=base_fd)
+    try:
+        try:
+            cfg_data, cfg_mode = read_regular_nofollow(venv_fd, "pyvenv.cfg")
+        except OSError:
+            cfg_data, cfg_mode = None, None
+        if cfg_data is not None:
+            updated_cfg = cfg_data.replace(old_bytes, new_bytes)
+            if updated_cfg != cfg_data:
+                atomic_replace_nofollow(venv_fd, "pyvenv.cfg", updated_cfg, cfg_mode)
+
+        bin_fd = os.open("bin", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=venv_fd)
+        try:
+            for name in os.listdir(bin_fd):
+                try:
+                    lst = os.lstat(name, dir_fd=bin_fd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode):
+                    target = os.readlink(name, dir_fd=bin_fd)
+                    if target.startswith(old_base + "/"):
+                        new_target = new_base + target[len(old_base):]
+                        tmp_link = f".af-link-{secrets.token_hex(6)}.tmp"
+                        os.symlink(new_target, tmp_link, dir_fd=bin_fd)
+                        os.replace(tmp_link, name, src_dir_fd=bin_fd, dst_dir_fd=bin_fd)
+                    continue
+                if not stat.S_ISREG(lst.st_mode):
+                    continue
+                try:
+                    data, mode = read_regular_nofollow(bin_fd, name)
+                except OSError:
+                    continue
+                if data is None:
+                    continue
+                updated = data
+                if data.startswith(b"#!") and old_bytes in data.splitlines()[0]:
+                    first, sep, rest = data.partition(b"\n")
+                    updated = first.replace(old_bytes, new_bytes) + sep + rest
+                elif name.startswith("activate"):
+                    updated = data.replace(old_bytes, new_bytes)
+                if updated != data:
+                    atomic_replace_nofollow(bin_fd, name, updated, mode)
+        finally:
+            os.close(bin_fd)
+    finally:
+        os.close(venv_fd)
+finally:
+    os.close(base_fd)
+VENV_PYEOF
+
+chown -hRP root:root "$STAGE_BUILD"
+chmod -R go-w,a+rX "$STAGE_BUILD"
+
+# Re-run the read-only lstat symlink check on /var/lib/open-webui subdirs BEFORE
+# stopping the running service (post-stop O_NOFOLLOW walker still enforces TOCTOU safety).
+check_data_subdirs_no_symlinks_ro || exit 1
+
+# Require enough wall-clock budget for both readiness waits and rollback BEFORE stopping
+# the running service or mutating any live files, so the runner's 3600 s hard cap cannot
+# SIGKILL the installer mid-activation and leave the service stopped.
+af_open_webui_require_activation_budget || exit 1
+
+report_progress 70 "Snapshotting existing state and activating ${APP_LABEL} ${OPEN_WEBUI_VERSION}..."
+validate_config_paths /var/backups/.af-backup-root
+BACKUP_DIR="$(mktemp -d /var/backups/aetherflow-open-webui.XXXXXX)"
+chmod 0700 "$BACKUP_DIR"
+if ! write_backup_marker "$BACKUP_DIR" ".af-in-progress" "in_progress=1"; then
+    print_error "Failed to write .af-in-progress marker in ${BACKUP_DIR}; aborting before stopping service."
+    exit 1
+fi
+
+if systemctl is-active --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
+    WAS_ACTIVE=true
+fi
+if systemctl is-enabled --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
+    WAS_ENABLED=true
+fi
+if [[ -e /opt/open-webui || -f /etc/systemd/system/af-open-webui.service || "$WAS_ACTIVE" == true ]]; then
+    HAD_PREVIOUS=true
+fi
+
+if [[ "$HAD_PREVIOUS" == true ]]; then
+    stop_systemd_unit "${SERVICE_NAME}.service"
+    SERVICE_STOPPED=true
+fi
+
+# Snapshot /etc/open-webui, systemd unit, and /var/lib/open-webui (excluding
+# /var/lib/open-webui/{cache,uploads}) before activation/migrations, and measure
+# snapshot duration so the rollback reserve scales to at least 180 s + 2x snapshot time.
+SNAPSHOT_PATHS=(/etc/open-webui /etc/systemd/system/af-open-webui.service)
+SNAPSHOT_START_SECS="$(af_open_webui_elapsed_secs)"
+snapshot_app_state "$BACKUP_DIR" "${SNAPSHOT_PATHS[@]}"
+snapshot_open_webui_data "$BACKUP_DIR"
+SNAPSHOT_END_SECS="$(af_open_webui_elapsed_secs)"
+DATA_SNAPSHOTTED=true
+
+MEASURED_SNAPSHOT_SECS=$(( SNAPSHOT_END_SECS > SNAPSHOT_START_SECS ? SNAPSHOT_END_SECS - SNAPSHOT_START_SECS : 0 ))
+if [[ -n "${TEST_ROOT:-}${AF_FIXTURE_ROOT:-}" && -n "${AF_OPEN_WEBUI_TEST_SNAPSHOT_SECS:-}" && "${AF_OPEN_WEBUI_TEST_SNAPSHOT_SECS}" =~ ^[0-9]+$ ]]; then
+    MEASURED_SNAPSHOT_SECS=$(( 10#${AF_OPEN_WEBUI_TEST_SNAPSHOT_SECS} ))
+fi
+MEASURED_ROLLBACK_RESERVE=$(( 180 + 2 * MEASURED_SNAPSHOT_SECS ))
+if (( MEASURED_ROLLBACK_RESERVE > OPEN_WEBUI_ROLLBACK_RESERVE_SECS )); then
+    OPEN_WEBUI_ROLLBACK_RESERVE_SECS="$MEASURED_ROLLBACK_RESERVE"
+    log_info "Adjusted rollback reserve to ${OPEN_WEBUI_ROLLBACK_RESERVE_SECS}s based on measured snapshot duration (${MEASURED_SNAPSHOT_SECS}s)."
+fi
+
+queue_app_version /opt/open-webui/.af-version "$OPEN_WEBUI_VERSION" "$STAGE_BUILD" "$BACKUP_DIR"
+SNAPSHOT_READY=true
+
+# Keep the old app tree backup on /opt (${dest}.af-backup.XXXXXX) to avoid copying
+# multi-GB virtualenvs across filesystems into /var/backups.
+if [[ -e /opt/open-webui || -L /opt/open-webui ]]; then
+    APP_BACKUP_DIR="$(mktemp -d /opt/open-webui.af-backup.XXXXXX)"
+    chmod 0700 "$APP_BACKUP_DIR"
+    if ! write_backup_marker "$APP_BACKUP_DIR" ".af-in-progress" "in_progress=1"; then
+        print_error "Failed to write .af-in-progress marker in ${APP_BACKUP_DIR}; rolling back."
+        exit 1
+    fi
+    printf '%s\n' "$PACKAGE_NAME" > "${APP_BACKUP_DIR}/.af-archive-owner"
+    chmod 0600 "${APP_BACKUP_DIR}/.af-archive-owner"
+    mv -T -- /opt/open-webui "${APP_BACKUP_DIR}/app"
+    APP_MOVED=true
+fi
+mv -T -- "$STAGE_BUILD" /opt/open-webui
+APP_ACTIVATED=true
+rm -rf -- "$STAGE_BASE"
+STAGE_BASE=""
+
+report_progress 78 "Configuring ${APP_LABEL} environment and persistent storage..."
+# Only use install -d on the root-owned-parent base directories themselves.
+for base_dir in /var/lib/open-webui /etc/open-webui; do
+    if [[ -L "$base_dir" ]]; then
+        print_error "Refusing symlinked base directory: ${base_dir}"
+        exit 1
+    fi
+done
+install -d -m 0750 /var/lib/open-webui /etc/open-webui
+
+# Create static + cache tree (and any custom in-tree DATA_DIR / STATIC_DIR) AFTER
+# the service is stopped using a dir_fd + O_NOFOLLOW|O_DIRECTORY walker so root
+# never follows service-user-planted symlinks inside /var/lib/open-webui.
+python3 -I - /var/lib/open-webui "$APP_USER" "$EFFECTIVE_DATA_DIR" "$EFFECTIVE_STATIC_DIR" <<'PYDATADIRS'
+import os, pathlib, posixpath, pwd, stat, sys
+
+data_root = posixpath.normpath(sys.argv[1])
+app_user = sys.argv[2]
+effective_data = posixpath.normpath(sys.argv[3])
+effective_static = posixpath.normpath(sys.argv[4])
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+uid = gid = None
+if os.geteuid() == 0:
+    try:
+        pw = pwd.getpwnam(app_user)
+        uid, gid = pw.pw_uid, pw.pw_gid
+    except KeyError:
+        uid = gid = None
+
+def open_or_create_dir_nofollow(root_fd: int, rel_parts, allow_create: bool, enforce_perms: bool, base_label: str) -> int:
+    cur_fd = os.dup(root_fd)
+    walked = []
+    try:
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part:
+                raise SystemExit(f"Unsafe path component under {base_label}: {part!r}")
+            walked.append(part)
+            joined = f"{base_label}/{'/'.join(walked)}" if base_label != "/" else "/" + "/".join(walked)
+            try:
+                nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not allow_create:
+                    raise SystemExit(f"Required directory missing: {joined}")
+                os.mkdir(part, 0o750, dir_fd=cur_fd)
+                nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                raise SystemExit(f"Refusing symlink or non-directory inside {base_label}: {joined} ({exc.strerror or exc})")
+            st = os.fstat(nxt)
+            if not stat.S_ISDIR(st.st_mode):
+                os.close(nxt)
+                raise SystemExit(f"Refusing non-directory inside {base_label}: {joined}")
+            if enforce_perms:
+                os.fchmod(nxt, 0o750)
+                if uid is not None:
+                    os.fchown(nxt, uid, gid)
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+rel_targets = [
+    ("static",),
+    ("cache",),
+    ("cache", "huggingface"),
+    ("cache", "huggingface", "hub"),
+    ("cache", "sentence_transformers"),
+    ("cache", "tiktoken"),
+    ("cache", "whisper"),
+    ("cache", "whisper", "models"),
+    ("cache", "torch"),
+]
+for extra in (effective_data, effective_static):
+    if extra != data_root and extra.startswith(data_root + "/"):
+        parts = pathlib.PurePosixPath(posixpath.relpath(extra, data_root)).parts
+        if parts and parts not in rel_targets:
+            rel_targets.append(parts)
+
+slash_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    data_parts = pathlib.PurePosixPath(data_root).parts[1:]
+    data_fd = open_or_create_dir_nofollow(slash_fd, data_parts, allow_create=False, enforce_perms=False, base_label="/")
+finally:
+    os.close(slash_fd)
+
+try:
+    for rel_parts in rel_targets:
+        tfd = open_or_create_dir_nofollow(data_fd, rel_parts, allow_create=True, enforce_perms=True, base_label=data_root)
+        os.close(tfd)
+finally:
+    os.close(data_fd)
+PYDATADIRS
+
+if [[ -f /etc/open-webui/open-webui.env ]]; then
+    set_config_value /etc/open-webui/open-webui.env env PORT "$APP_PORT"
+    if [[ -n "$NORMALIZED_AF_BIND" || -z "$RETAINED_HOST_RAW" || "$RETAINED_HOST_RAW" != "$BIND_ADDRESS" ]]; then
+        set_config_value /etc/open-webui/open-webui.env env HOST "$BIND_ADDRESS"
+    fi
+    if [[ -z "$RETAINED_DATA_DIR" ]]; then
+        set_config_value /etc/open-webui/open-webui.env env DATA_DIR "$EFFECTIVE_DATA_DIR"
+    fi
+    if [[ -z "$RETAINED_STATIC_DIR" ]]; then
+        set_config_value /etc/open-webui/open-webui.env env STATIC_DIR "$EFFECTIVE_STATIC_DIR"
+    fi
+    if [[ -z "$RETAINED_ENABLE_FRONTMATTER" ]]; then
+        set_config_value /etc/open-webui/open-webui.env env ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS false
+    fi
+    if [[ -z "$RETAINED_SECRET_KEY" ]]; then
+        GENERATED_SECRET="$(umask 077; openssl rand -hex 32)"
+        [[ -n "$GENERATED_SECRET" ]] || { print_error "Failed to generate WEBUI_SECRET_KEY"; exit 1; }
+        set_config_value /etc/open-webui/open-webui.env env WEBUI_SECRET_KEY "$GENERATED_SECRET"
+    fi
+else
+    WEBUI_SECRET_KEY="$(umask 077; openssl rand -hex 32)"
+    [[ -n "$WEBUI_SECRET_KEY" ]] || { print_error "Failed to generate WEBUI_SECRET_KEY"; exit 1; }
+    (
+        umask 077
+        write_config_file /etc/open-webui/open-webui.env 0600 <<EOF
+HOST=${BIND_ADDRESS}
+PORT=${APP_PORT}
+DATA_DIR=/var/lib/open-webui
+STATIC_DIR=/var/lib/open-webui/static
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY}
+ENABLE_SIGNUP=false
+ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS=false
+SCARF_NO_ANALYTICS=true
+DO_NOT_TRACK=true
+ANONYMIZED_TELEMETRY=false
+FORWARDED_ALLOW_IPS=127.0.0.1
+HF_HOME=/var/lib/open-webui/cache/huggingface
+HUGGINGFACE_HUB_CACHE=/var/lib/open-webui/cache/huggingface/hub
+SENTENCE_TRANSFORMERS_HOME=/var/lib/open-webui/cache/sentence_transformers
+TIKTOKEN_CACHE_DIR=/var/lib/open-webui/cache/tiktoken
+WHISPER_MODEL_DIR=/var/lib/open-webui/cache/whisper/models
+TORCH_HOME=/var/lib/open-webui/cache/torch
+XDG_CACHE_HOME=/var/lib/open-webui/cache
+EOF
+    )
+fi
+
+chown -h root:root /etc/open-webui/open-webui.env
+set_config_file_mode 0600 /etc/open-webui/open-webui.env
+
+# Seed writable STATIC_DIR from the wheel's static directories so Open WebUI never needs
+# write access to /opt/open-webui/.venv under ProtectSystem=strict:
+# 1) open_webui/static first (contains swagger-ui/* and backend defaults)
+# 2) open_webui/frontend/static overlaid second
+# Writes use dir_fd + O_NOFOLLOW + atomic os.replace (root writing into open-webui-writable tree).
+validate_config_paths "${EFFECTIVE_STATIC_DIR}/.af-static-check"
+python3 -I - "/opt/open-webui/.venv" "$EFFECTIVE_STATIC_DIR" /var/lib/open-webui <<'PYSTATIC'
+import os, pathlib, posixpath, secrets, stat, sys
+
+venv_dir = pathlib.Path(sys.argv[1])
+dest_raw = sys.argv[2]
+data_root = posixpath.normpath(sys.argv[3])
+
+dest_parts = pathlib.PurePosixPath(dest_raw).parts
+if not dest_raw.startswith("/") or "//" in dest_raw or ".." in dest_parts:
+    raise SystemExit("Refusing unsafe STATIC_DIR path")
+dest_norm = posixpath.normpath(dest_raw)
+if not dest_norm.startswith(data_root + "/"):
+    raise SystemExit("Refusing out-of-tree STATIC_DIR path")
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+def open_or_create_dir_nofollow(root_fd: int, rel_parts, allow_create: bool) -> int:
+    cur_fd = os.dup(root_fd)
+    try:
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part:
+                raise SystemExit(f"Unsafe path component in STATIC_DIR: {part!r}")
+            try:
+                nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not allow_create:
+                    raise
+                os.mkdir(part, 0o750, dir_fd=cur_fd)
+                nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+                os.fchmod(nxt, 0o750)
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+def atomic_copy_to_dirfd(src_path: pathlib.Path, dst_dir_fd: int, fname: str) -> None:
+    src_fd = os.open(str(src_path), os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    try:
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return
+        for _ in range(16):
+            tmp_name = f".af-static-{secrets.token_hex(6)}.tmp"
+            try:
+                tmp_fd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    0o644,
+                    dir_fd=dst_dir_fd,
+                )
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise RuntimeError(f"Failed to allocate temp file for static asset {fname}")
+        try:
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                off = 0
+                while off < len(view):
+                    off += os.write(tmp_fd, view[off:])
+            os.fchmod(tmp_fd, 0o644)
+        except Exception:
+            os.close(tmp_fd)
+            try:
+                os.unlink(tmp_name, dir_fd=dst_dir_fd)
+            except OSError:
+                pass
+            raise
+        os.close(tmp_fd)
+        try:
+            os.replace(tmp_name, fname, src_dir_fd=dst_dir_fd, dst_dir_fd=dst_dir_fd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=dst_dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(src_fd)
+
+# Collect source trees in strict order: open_webui/static first, then open_webui/frontend/static overlay.
+source_dirs = []
+for pattern in ("lib/python*/site-packages/open_webui/static", "lib/python*/site-packages/open_webui/frontend/static"):
+    for candidate in sorted(venv_dir.glob(pattern)):
+        if candidate.is_dir() and not candidate.is_symlink():
+            source_dirs.append(candidate)
+            break
+
+if not source_dirs:
+    raise SystemExit(0)
+
+# Traverse from / to data_root without following symlinks, then create/open dest subpath inside data_root.
+slash_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    data_parts = pathlib.PurePosixPath(data_root).parts[1:]
+    data_fd = open_or_create_dir_nofollow(slash_fd, data_parts, allow_create=False)
+finally:
+    os.close(slash_fd)
+
+try:
+    rel_dest = pathlib.PurePosixPath(posixpath.relpath(dest_norm, data_root)).parts
+    dest_fd = open_or_create_dir_nofollow(data_fd, rel_dest, allow_create=True)
+finally:
+    os.close(data_fd)
+
+try:
+    for source_dir in source_dirs:
+        for root_path, dirs, files in os.walk(source_dir, followlinks=False):
+            rel_root = pathlib.Path(root_path).relative_to(source_dir)
+            dirs[:] = [d for d in dirs if not (pathlib.Path(root_path) / d).is_symlink()]
+            rel_parts = () if str(rel_root) == "." else rel_root.parts
+            sub_fd = open_or_create_dir_nofollow(dest_fd, rel_parts, allow_create=True)
+            try:
+                for fname in files:
+                    src_file = pathlib.Path(root_path) / fname
+                    if src_file.is_symlink() or not src_file.is_file():
+                        continue
+                    atomic_copy_to_dirfd(src_file, sub_fd, fname)
+            finally:
+                os.close(sub_fd)
+finally:
+    os.close(dest_fd)
+PYSTATIC
+
+chown -hRP "$APP_USER:$APP_USER" /var/lib/open-webui
+if [[ -L /var/lib/open-webui || ! -d /var/lib/open-webui || -L /etc/open-webui || ! -d /etc/open-webui ]]; then
+    print_error "Refusing symlinked or non-directory /var/lib/open-webui or /etc/open-webui."
+    exit 1
+fi
+chmod 0750 /var/lib/open-webui /etc/open-webui
+chown -h root:"$APP_USER" /etc/open-webui
+
+NEEDS_ADMIN_SEED=false
+if ! open_webui_db_has_users "$EFFECTIVE_SQLITE_DB"; then
+    NEEDS_ADMIN_SEED=true
+    if ! validate_admin_credentials "$ADMIN_NAME" "$ADMIN_EMAIL" "$ADMIN_PASS"; then
+        exit 1
+    fi
+    (
+        umask 077
+        AF_SEED_NAME="$ADMIN_NAME" \
+        AF_SEED_EMAIL="$ADMIN_EMAIL" \
+        AF_SEED_PASS="$ADMIN_PASS" \
+        safe_config_python /etc/open-webui/.bootstrap-admin.env <<'PYEOF'
+import os, sys
+
+def quote_env(value: str) -> str:
+    if any(ch in value for ch in "\r\n\0"):
+        raise ValueError("Invalid control character in admin credential")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+    return f'"{escaped}"'
+
+name = os.environ.pop("AF_SEED_NAME")
+email = os.environ.pop("AF_SEED_EMAIL")
+password = os.environ.pop("AF_SEED_PASS")
+content = (
+    f"WEBUI_ADMIN_NAME={quote_env(name)}\n"
+    f"WEBUI_ADMIN_EMAIL={quote_env(email)}\n"
+    f"WEBUI_ADMIN_PASSWORD={quote_env(password)}\n"
+)
+safe_write_text(sys.argv[1], content, 0o600)
+PYEOF
+    )
+    chown -h root:root /etc/open-webui/.bootstrap-admin.env
+    set_config_file_mode 0600 /etc/open-webui/.bootstrap-admin.env
+else
+    safe_rm_rf /etc/open-webui/.bootstrap-admin.env
+fi
+
+READINESS_URL="$(readiness_url_for_bind "$BIND_ADDRESS" "$APP_PORT")"
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on ${BIND_ADDRESS}:${APP_PORT}..."
+# Note: MemoryDenyWriteExecute is intentionally omitted because Python ML/embedding
+# native extensions (ONNX Runtime / PyTorch / CFFI) may allocate W+X JIT mappings.
+# After=af-ollama.service is ordering-only (not Requires=/Wants=) so Open WebUI
+# starts cleanly even when the sibling ollama package is not installed.
+write_config_file /etc/systemd/system/af-open-webui.service 0644 <<'EOF'
+[Unit]
+Description=Open WebUI (AetherFlow Managed)
+Documentation=https://github.com/open-webui/open-webui
+After=network-online.target af-ollama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=open-webui
+Group=open-webui
+WorkingDirectory=/var/lib/open-webui
+EnvironmentFile=/etc/open-webui/open-webui.env
+EnvironmentFile=-/etc/open-webui/.bootstrap-admin.env
+ExecStart=/opt/open-webui/.venv/bin/open-webui serve --host ${HOST} --port ${PORT}
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=300
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/open-webui
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+ENABLE_ATTEMPTED=true
+af_logged systemctl enable "${SERVICE_NAME}.service"
+af_logged systemctl restart "${SERVICE_NAME}.service"
+
+WAIT1_EXTRA_RESERVE="$OPEN_WEBUI_ROLLBACK_RESERVE_SECS"
+if [[ "$NEEDS_ADMIN_SEED" == true ]]; then
+    WAIT1_EXTRA_RESERVE=$(( OPEN_WEBUI_ROLLBACK_RESERVE_SECS + OPEN_WEBUI_MIN_WAIT2_ATTEMPTS * OPEN_WEBUI_READY_SECS_PER_ATTEMPT ))
+fi
+FIRST_READY_ATTEMPTS="$(af_open_webui_bound_ready_attempts "$OPEN_WEBUI_READY_ATTEMPTS" "$WAIT1_EXTRA_RESERVE" "initial service")" || exit 1
+
+report_progress 90 "Waiting for ${APP_LABEL} readiness at ${READINESS_URL}..."
+wait_for_service_ready "${SERVICE_NAME}.service" "$APP_PORT" "$READINESS_URL" "$FIRST_READY_ATTEMPTS"
+
+if [[ "$NEEDS_ADMIN_SEED" == true ]]; then
+    if ! open_webui_db_has_admin "$EFFECTIVE_SQLITE_DB"; then
+        print_error "Open WebUI became ready but no admin account was created in ${EFFECTIVE_SQLITE_DB}; rolling back."
+        exit 1
+    fi
+    # Delete the one-shot bootstrap env file and restart so WEBUI_ADMIN_PASSWORD
+    # does not persist in the running service process environment.
+    validate_config_paths /etc/open-webui/.bootstrap-admin.env
+    safe_rm_rf /etc/open-webui/.bootstrap-admin.env
+    report_progress 95 "Clearing one-shot bootstrap credentials and verifying ${APP_LABEL} restart..."
+    af_logged systemctl restart "${SERVICE_NAME}.service"
+    SECOND_READY_ATTEMPTS="$(af_open_webui_bound_ready_attempts "$OPEN_WEBUI_POST_BOOTSTRAP_READY_ATTEMPTS" "$OPEN_WEBUI_ROLLBACK_RESERVE_SECS" "post-bootstrap restart")" || exit 1
+    wait_for_service_ready "${SERVICE_NAME}.service" "$APP_PORT" "$READINESS_URL" "$SECOND_READY_ATTEMPTS"
+else
+    safe_rm_rf /etc/open-webui/.bootstrap-admin.env
+    # Defence in depth on updates/reinstalls: confirm existing users survived startup/migrations.
+    if ! open_webui_db_has_users "$EFFECTIVE_SQLITE_DB"; then
+        EMPTY_USER_TABLE_FAILURE=true
+        print_error "Open WebUI became ready after update/reinstall, but the user table in ${EFFECTIVE_SQLITE_DB} is now empty; restoring previous state, leaving ${SERVICE_NAME}.service stopped (not auto-restarting with the same environment), and preserving/marking recovery backup(s)."
+        exit 1
+    fi
+fi
+
+commit_app_versions
+# Close package flock fd 9 so detached helpers launched by write_lock (af-certbot-sync)
+# do not inherit the flock and block subsequent update/remove operations.
+write_lock "${PACKAGE_NAME}" 9>&-
+INSTALL_COMMITTED=true
+SNAPSHOT_READY=false
+clear_backup_marker "$BACKUP_DIR" ".af-in-progress"
+clear_backup_marker "$APP_BACKUP_DIR" ".af-in-progress"
+[[ -z "$BACKUP_DIR" || ! -e "$BACKUP_DIR" ]] || rm -rf -- "$BACKUP_DIR"
+BACKUP_DIR=""
+[[ -z "$APP_BACKUP_DIR" || ! -e "$APP_BACKUP_DIR" ]] || rm -rf -- "$APP_BACKUP_DIR"
+APP_BACKUP_DIR=""
+
+if [[ "$NEEDS_ADMIN_SEED" == true ]]; then
+    report_progress 100 "${APP_LABEL} installed on ${BIND_ADDRESS}:${APP_PORT} (admin login email: ${ADMIN_EMAIL})."
+    log_info "${PACKAGE_NAME} installed successfully (admin login email: ${ADMIN_EMAIL})"
+else
+    report_progress 100 "${APP_LABEL} installed on ${BIND_ADDRESS}:${APP_PORT} (existing users retained)."
+    log_info "${PACKAGE_NAME} installed successfully (existing users retained)"
+fi

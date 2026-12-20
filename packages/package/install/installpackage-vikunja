@@ -1,0 +1,2814 @@
+#!/bin/bash
+# AetherFlow Package Installer: Vikunja
+# Port: 8404
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="vikunja"
+SERVICE_NAME="af-vikunja"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8404}}"
+_default_logfile="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$_default_logfile}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+APP_PORT="$((10#$APP_PORT))"
+export AF_APP_PORT="$APP_PORT"
+
+BIND_ADDR="${AF_BIND_ADDRESS:-127.0.0.1}"
+_bind_re='^[]A-Za-z0-9._:[-]+$'
+if [[ ! "$BIND_ADDR" =~ $_bind_re ]]; then
+    print_error "Invalid AF_BIND_ADDRESS value."
+    exit 1
+fi
+if [[ "$BIND_ADDR" == *:* && "$BIND_ADDR" != \[*\] ]]; then
+    LISTEN_ADDR="[${BIND_ADDR}]:${APP_PORT}"
+else
+    LISTEN_ADDR="${BIND_ADDR}:${APP_PORT}"
+fi
+
+# Normalize readiness probe host for wildcard/IPv6 bind addresses.
+if [[ "$BIND_ADDR" == "0.0.0.0" ]]; then
+    PROBE_HOST="127.0.0.1"
+elif [[ "$BIND_ADDR" == "::" || "$BIND_ADDR" == "[::]" ]]; then
+    PROBE_HOST="[::1]"
+elif [[ "$BIND_ADDR" == *:* && "$BIND_ADDR" != \[*\] ]]; then
+    PROBE_HOST="[${BIND_ADDR}]"
+else
+    PROBE_HOST="$BIND_ADDR"
+fi
+if [[ "$PROBE_HOST" == "127.0.0.1" ]]; then
+    VIKUNJA_READY_TARGET="/api/v1/info"
+else
+    VIKUNJA_READY_TARGET="http://${PROBE_HOST}:${APP_PORT}/api/v1/info"
+fi
+
+VIKUNJA_READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-120}"
+if [[ ! "$VIKUNJA_READINESS_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || (( 10#$VIKUNJA_READINESS_ATTEMPTS > 3600 )); then
+    print_error "AF_READINESS_ATTEMPTS must be an integer between 1 and 3600."
+    exit 1
+fi
+
+VIKUNJA_PTY_TIMEOUT="${AF_VIKUNJA_PTY_TIMEOUT:-300}"
+if [[ ! "$VIKUNJA_PTY_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || (( 10#$VIKUNJA_PTY_TIMEOUT < 1 || 10#$VIKUNJA_PTY_TIMEOUT > 1800 )); then
+    print_error "AF_VIKUNJA_PTY_TIMEOUT must be an integer between 1 and 1800."
+    exit 1
+fi
+
+for _guarded in /opt/vikunja /etc/vikunja /etc/vikunja/config.yml /var/lib/vikunja /var/lib/vikunja/vikunja.db /var/lib/vikunja/files; do
+    if [[ -L "$_guarded" ]]; then
+        print_error "Refusing symlinked Vikunja path: ${_guarded}"
+        exit 1
+    fi
+done
+
+validate_config_paths \
+    /opt/vikunja/.af-version \
+    /etc/vikunja/config.yml \
+    /var/lib/vikunja/vikunja.db \
+    /var/lib/vikunja/files/.af-dir-check \
+    /etc/systemd/system/af-vikunja.service
+
+log_info "Starting installation for ${PACKAGE_NAME} (${AF_PACKAGE_ACTION:-install})..."
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling Vikunja; existing configuration, database, files, and secrets are retained."
+fi
+
+# Inspect existing /etc/vikunja/config.yml (if non-empty) for operator-configured DB/files/rootpath/mailer settings.
+VIKUNJA_CONFIG_EXISTED=false
+VIKUNJA_CONFIG_REGENERATE=false
+VIKUNJA_DB_TYPE="sqlite"
+VIKUNJA_DB="/var/lib/vikunja/vikunja.db"
+VIKUNJA_FILES_TYPE="local"
+VIKUNJA_FILES_DIR="/var/lib/vikunja/files"
+VIKUNJA_ROOTPATH="/var/lib/vikunja"
+VIKUNJA_ROOTPATH_EXPLICIT=false
+VIKUNJA_MAILER_ENABLED=false
+VIKUNJA_DB_NAME="vikunja"
+VIKUNJA_DB_HOST="localhost"
+VIKUNJA_DB_USER="vikunja"
+VIKUNJA_DB_PASS=""
+
+if [[ -f /etc/vikunja/config.yml && ! -L /etc/vikunja/config.yml ]]; then
+    VIKUNJA_CONFIG_EXISTED=true
+fi
+
+if [[ -s /etc/vikunja/config.yml && ! -L /etc/vikunja/config.yml ]]; then
+    _parsed_cfg="$(safe_config_python /etc/vikunja/config.yml <<'PYEOF'
+import posixpath, re, sys
+
+cfg_path = sys.argv[1]
+config_dir = posixpath.dirname(cfg_path) or "/etc/vikunja"
+raw = safe_read_text(cfg_path, max_bytes=512 * 1024)
+if raw.startswith("\ufeff"):
+    raw = raw[1:]
+
+# Treat whitespace/comment-only config files as empty so they are cleanly regenerated.
+has_content = any(
+    line.strip() and not line.lstrip(" \t").startswith("#")
+    for line in raw.splitlines()
+)
+if not has_content:
+    print("REGENERATE")
+    sys.exit(0)
+
+def parse_yaml_scalar_strict(raw_val, label):
+    val = raw_val.strip(" \t")
+    if not val:
+        return ""
+    first = val[0]
+    if first == '"':
+        out = []
+        i = 1
+        n = len(val)
+        closed = False
+        escapes = {
+            '"': '"',
+            "\\": "\\",
+            "/": "/",
+            "0": "\0",
+            "a": "\a",
+            "b": "\b",
+            "t": "\t",
+            "\t": "\t",
+            "n": "\n",
+            "v": "\v",
+            "f": "\f",
+            "r": "\r",
+            "e": "\x1b",
+            " ": " ",
+        }
+        while i < n:
+            ch = val[i]
+            if ch == '"':
+                closed = True
+                i += 1
+                break
+            if ch == "\\":
+                i += 1
+                if i >= n:
+                    raise ValueError(f"Unterminated escape in {label} in {cfg_path}")
+                esc = val[i]
+                if esc in escapes:
+                    out.append(escapes[esc])
+                    i += 1
+                elif esc == "x" and i + 2 < n:
+                    hex_str = val[i + 1:i + 3]
+                    if not re.fullmatch(r"[0-9A-Fa-f]{2}", hex_str):
+                        raise ValueError(f"Invalid \\x escape in {label} in {cfg_path}")
+                    out.append(chr(int(hex_str, 16)))
+                    i += 3
+                elif esc == "u" and i + 4 < n:
+                    hex_str = val[i + 1:i + 5]
+                    if not re.fullmatch(r"[0-9A-Fa-f]{4}", hex_str):
+                        raise ValueError(f"Invalid \\u escape in {label} in {cfg_path}")
+                    out.append(chr(int(hex_str, 16)))
+                    i += 5
+                elif esc == "U" and i + 8 < n:
+                    hex_str = val[i + 1:i + 9]
+                    if not re.fullmatch(r"[0-9A-Fa-f]{8}", hex_str):
+                        raise ValueError(f"Invalid \\U escape in {label} in {cfg_path}")
+                    out.append(chr(int(hex_str, 16)))
+                    i += 9
+                else:
+                    raise ValueError(f"Unsupported YAML escape '\\{esc}' in {label} in {cfg_path}")
+            else:
+                out.append(ch)
+                i += 1
+        if not closed:
+            raise ValueError(f"Unterminated double-quoted YAML value for {label} in {cfg_path}")
+        tail = val[i:].strip(" \t")
+        if tail and not tail.startswith("#"):
+            raise ValueError(f"Unexpected trailing characters after quoted {label} in {cfg_path}")
+        return "".join(out)
+    if first == "'":
+        out = []
+        i = 1
+        n = len(val)
+        closed = False
+        while i < n:
+            ch = val[i]
+            if ch == "'":
+                if i + 1 < n and val[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                closed = True
+                i += 1
+                break
+            out.append(ch)
+            i += 1
+        if not closed:
+            raise ValueError(f"Unterminated single-quoted YAML value for {label} in {cfg_path}")
+        tail = val[i:].strip(" \t")
+        if tail and not tail.startswith("#"):
+            raise ValueError(f"Unexpected trailing characters after quoted {label} in {cfg_path}")
+        return "".join(out)
+    if first in "{[|>&*!%@`":
+        raise ValueError(f"Unsupported YAML construct for {label} in {cfg_path}")
+    # YAML plain scalar: '#' starts a comment only at start or after whitespace.
+    comment_idx = None
+    for idx, ch in enumerate(val):
+        if ch == "#" and (idx == 0 or val[idx - 1] in (" ", "\t")):
+            comment_idx = idx
+            break
+    if comment_idx is not None:
+        val = val[:comment_idx].rstrip(" \t")
+    else:
+        val = val.rstrip(" \t")
+    if ": " in val or ":\t" in val or val.endswith(":"):
+        raise ValueError(f"Ambiguous unquoted YAML mapping value for {label} in {cfg_path}")
+    if val == "~" or val.lower() == "null":
+        return ""
+    return val
+
+SECTIONS_STRICT = {"database", "service", "files", "mailer"}
+PARSED_KEYS = {
+    "service": {"rootpath", "interface", "publicurl"},
+    "files": {"type", "basepath"},
+    "mailer": {"enabled"},
+}
+sections = {}
+current_section = None
+child_indent = None
+last_key = None
+seen_top_keys = set()
+seen_child_keys = set()
+
+seen_document_marker = False
+seen_content = False
+for line in raw.splitlines():
+    if not line.strip() or line.lstrip(" \t").startswith("#"):
+        continue
+    if line.strip() != line.strip(" \t\r"):
+        # Non-ASCII/other whitespace (e.g. NBSP) is part of the key for YAML but not for str.strip().
+        raise ValueError(f"Unsupported whitespace characters in {cfg_path}")
+    indent = len(line) - len(line.lstrip(" \t"))
+    stripped = line.strip()
+    if indent == 0 and (stripped == "---" or re.match(r"^---[ \t]+#", stripped)):
+        # A single leading document marker is fine; a second document is not.
+        if seen_document_marker or seen_content:
+            raise ValueError(f"Multiple YAML documents are not supported in {cfg_path}")
+        seen_document_marker = True
+        continue
+    if indent == 0 and (stripped == "..." or re.match(r"^\.\.\.[ \t]+#", stripped)):
+        break
+    seen_content = True
+    if indent == 0:
+        m_sec = re.match(r"^([A-Za-z0-9_.-]+)\s*:(.*)$", stripped)
+        if not m_sec:
+            raise ValueError(f"Unsupported top-level YAML syntax in {cfg_path}")
+        sec_name = m_sec.group(1).lower()
+        if sec_name in seen_top_keys:
+            # viper lower-cases keys while iterating a Go map, so case-variant duplicates race.
+            raise ValueError(f"Duplicate top-level YAML key '{sec_name}' (case-insensitive) in {cfg_path}")
+        seen_top_keys.add(sec_name)
+        sec_after = m_sec.group(2)
+        sec_rest = sec_after.strip(" \t")
+        is_comment_only = not sec_rest or (
+            sec_after[:1] in (" ", "\t") and sec_rest.startswith("#")
+        )
+        # Empty inline values (`mailer: {}`, `mailer: ~`, `mailer: null`) are an empty section.
+        if (sec_after[:1] in (" ", "\t") or sec_rest.startswith("{")) and re.fullmatch(
+            r"(?:\{\s*\}|~|null)(?:[ \t]+#.*)?", sec_rest, re.IGNORECASE
+        ):
+            is_comment_only = True
+        if any(sec_name.startswith(prefix + ".") for prefix in SECTIONS_STRICT):
+            raise ValueError(f"Unsupported dotted top-level key '{sec_name}' in {cfg_path}")
+        if not is_comment_only and sec_name in SECTIONS_STRICT:
+            raise ValueError(
+                f"Unsupported inline YAML mapping/value on top-level '{sec_name}' in {cfg_path}"
+            )
+        current_section = sec_name
+        child_indent = None
+        last_key = None
+        sections.setdefault(current_section, {})
+        continue
+    if current_section is None:
+        raise ValueError(f"Unsupported indented top-level YAML syntax in {cfg_path}")
+    if child_indent is None:
+        child_indent = indent
+    elif indent != child_indent:
+        if current_section == "database":
+            raise ValueError(
+                f"Unsupported nested YAML mapping under database.{last_key or 'unknown'} in {cfg_path}"
+            )
+        if current_section in PARSED_KEYS and last_key in PARSED_KEYS[current_section]:
+            raise ValueError(
+                f"Unsupported nested YAML mapping under {current_section}.{last_key} in {cfg_path}"
+            )
+        continue
+    m_kv = re.match(r"^([A-Za-z0-9_.-]+)\s*:(.*)$", stripped)
+    if not m_kv:
+        if current_section == "database":
+            raise ValueError(f"Unsupported YAML syntax under database section in {cfg_path}")
+        if current_section in PARSED_KEYS:
+            # Quoted keys, flow mappings, merge keys (<<), "? key" entries, anchors/tags on keys:
+            # any of them could set a parsed setting invisibly to this parser.
+            raise ValueError(f"Unsupported YAML syntax under {current_section} section in {cfg_path}")
+        continue
+    key = m_kv.group(1).lower()
+    raw_val = m_kv.group(2)
+    last_key = key
+    if current_section in SECTIONS_STRICT:
+        if (current_section, key) in seen_child_keys:
+            raise ValueError(f"Duplicate YAML key '{current_section}.{key}' (case-insensitive) in {cfg_path}")
+        seen_child_keys.add((current_section, key))
+    if current_section == "database":
+        if "." in key or key.endswith(".file"):
+            raise ValueError(f"Unsupported nested/file database key 'database.{key}' in {cfg_path}")
+        val = parse_yaml_scalar_strict(raw_val, f"database.{key}")
+        sections[current_section][key] = val
+    elif current_section in PARSED_KEYS:
+        base_key = key.split(".", 1)[0]
+        if "." in key:
+            if base_key in PARSED_KEYS[current_section]:
+                raise ValueError(f"Unsupported nested/file key '{current_section}.{key}' in {cfg_path}")
+            continue
+        if key in PARSED_KEYS[current_section]:
+            val = parse_yaml_scalar_strict(raw_val, f"{current_section}.{key}")
+            sections[current_section][key] = val
+
+FORBIDDEN_DIRS = {
+    "/", "/etc", "/etc/vikunja", "/opt", "/opt/vikunja", "/usr", "/usr/local",
+    "/root", "/var", "/var/lib", "/var/log", "/var/www", "/tmp", "/run",
+    "/home", "/mnt", "/media", "/bin", "/sbin", "/lib", "/lib64",
+    "/proc", "/sys", "/dev", "/boot", "/srv",
+}
+FORBIDDEN_PREFIXES = (
+    "/etc", "/opt", "/usr", "/root", "/home", "/var/log", "/var/www",
+    "/tmp", "/run", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev", "/boot",
+)
+
+def check_raw_path(raw_val, label, require_abs=False):
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_val):
+        raise ValueError(
+            f"Unsafe {label} path (control characters) in {cfg_path}"
+        )
+    val = raw_val.strip()
+    if any(c in val for c in "%\"'\\") or any(c.isspace() for c in val):
+        raise ValueError(
+            f"Unsafe {label} path (whitespace, control, quote, backslash, or '%' specifier characters) in {cfg_path}"
+        )
+    if ".." in val.split("/"):
+        raise ValueError(f"Unsafe {label} path (parent traversal '..') in {cfg_path}")
+    # posixpath.normpath keeps a leading double slash, which would skip every
+    # single-slash refusal prefix below; refuse repeated slashes outright.
+    if "//" in val:
+        raise ValueError(f"Unsafe {label} path (repeated '/') in {cfg_path}")
+    if require_abs and not posixpath.isabs(val):
+        raise ValueError(f"{label} must be an absolute path in {cfg_path}")
+    return val
+
+def check_not_forbidden_dir(norm_dir, label):
+    trimmed = norm_dir.rstrip("/") or "/"
+    if trimmed in FORBIDDEN_DIRS:
+        raise ValueError(f"Refusing system directory {trimmed} for {label} in {cfg_path}")
+    if trimmed.startswith("/var/lib/") and trimmed != "/var/lib/vikunja" and not trimmed.startswith("/var/lib/vikunja/"):
+        raise ValueError(f"Refusing foreign state directory {trimmed} for {label} in {cfg_path}")
+    for pref in FORBIDDEN_PREFIXES:
+        if trimmed == pref or trimmed.startswith(pref + "/"):
+            raise ValueError(f"Refusing protected system path {trimmed} for {label} in {cfg_path}")
+
+svc = sections.get("service", {})
+db = sections.get("database", {})
+files = sections.get("files", {})
+mailer = sections.get("mailer", {})
+
+# Mirror upstream anchorRootpathToConfigFile(): when --config is passed, an omitted
+# service.rootpath defaults to config_dir (/etc/vikunja), and a relative service.rootpath
+# is anchored to config_dir.
+raw_rootpath = (svc.get("rootpath", "") or "").strip()
+if raw_rootpath:
+    rootpath_explicit = "true"
+    val_rp = check_raw_path(raw_rootpath, "service.rootpath", require_abs=False)
+    if not posixpath.isabs(val_rp):
+        val_rp = posixpath.join(config_dir, val_rp)
+    rootpath = posixpath.normpath(val_rp)
+    if not posixpath.isabs(rootpath):
+        raise ValueError(f"Unsafe service.rootpath in {cfg_path}")
+    check_not_forbidden_dir(rootpath, "service.rootpath")
+else:
+    rootpath_explicit = "false"
+    rootpath = config_dir
+
+# Upstream Vikunja v2.8.0 accepts exact database.type values: sqlite, postgres, mysql.
+db_type = (db.get("type", "") or "sqlite").strip()
+if db_type not in ("sqlite", "postgres", "mysql"):
+    raise ValueError(f"Unsupported Vikunja database.type '{db_type}' in {cfg_path} (expected sqlite, postgres, or mysql)")
+
+if db_type == "sqlite":
+    # Mirror upstream anchorPathsToRootpath(): database.path defaults to <rootpath>/vikunja.db
+    raw_db_path = (db.get("path", "") or "").strip()
+    if raw_db_path.lower() in ("memory", ":memory:") or raw_db_path.lower().startswith("file::memory:"):
+        raise ValueError(
+            f"Refusing {cfg_path}: in-memory SQLite database.path '{raw_db_path}' is not supported"
+        )
+    if raw_db_path:
+        val_db = check_raw_path(raw_db_path, "database.path", require_abs=False)
+        if not posixpath.isabs(val_db):
+            val_db = posixpath.join(rootpath, val_db)
+        db_path = posixpath.normpath(val_db)
+    else:
+        db_path = posixpath.normpath(posixpath.join(rootpath, "vikunja.db"))
+    if not posixpath.isabs(db_path):
+        raise ValueError(f"Unsafe database.path in {cfg_path}")
+    if db_path == config_dir or db_path.startswith(config_dir + "/"):
+        raise ValueError(
+            f"Refusing {cfg_path}: with --config, Vikunja resolves SQLite database.path to "
+            f"{db_path} inside read-only {config_dir}; set explicit service.rootpath or absolute database.path"
+        )
+    check_not_forbidden_dir(posixpath.dirname(db_path), "database.path parent")
+    db_name = "vikunja"
+    db_host = "localhost"
+    db_user = "vikunja"
+    db_pass = ""
+else:
+    db_path = "/var/lib/vikunja/vikunja.db"
+    db_name = (db.get("database", "") or "vikunja").strip()
+    db_host = (db.get("host", "") or "localhost").strip()
+    db_user = (db.get("user", "") or "vikunja").strip()
+    db_pass = db.get("password", "") or ""
+    db_passfile = (db.get("passwordfile", "") or "").strip()
+    db_sslmode = (db.get("sslmode", "") or "").strip().lower()
+    db_tls = (db.get("tls", "") or "").strip().lower()
+    db_sslcert = (db.get("sslcert", "") or "").strip()
+    db_sslkey = (db.get("sslkey", "") or "").strip()
+    db_sslrootcert = (db.get("sslrootcert", "") or "").strip()
+    for field_name, field_val in (
+        ("database.database", db_name),
+        ("database.host", db_host),
+        ("database.user", db_user),
+        ("database.password", db_pass),
+    ):
+        if any(c in field_val for c in "\r\n\0"):
+            raise ValueError(f"Invalid multiline {field_name} in {cfg_path}")
+    if db_passfile:
+        raise ValueError(
+            f"Refusing {cfg_path}: database.passwordfile is not supported for automated pre-migration backup"
+        )
+    if db_sslcert or db_sslkey or db_sslrootcert:
+        raise ValueError(
+            f"Refusing {cfg_path}: database SSL client certificates are not supported for automated pre-migration backup"
+        )
+    if db_type == "postgres" and db_sslmode not in ("", "disable"):
+        raise ValueError(
+            f"Refusing {cfg_path}: database.sslmode={db_sslmode} is not supported for automated pre-migration backup"
+        )
+    if db_type == "mysql" and db_tls not in ("", "false", "0"):
+        raise ValueError(
+            f"Refusing {cfg_path}: database.tls={db_tls} is not supported for automated pre-migration backup"
+        )
+    if db_type == "mysql" and db_host.startswith("/"):
+        raise ValueError(
+            f"Refusing {cfg_path}: MySQL Unix socket database.host '{db_host}' is not supported for automated pre-migration backup"
+        )
+    if db_type == "postgres" and db_host.startswith("/") and ":" in db_host:
+        raise ValueError(
+            f"Refusing {cfg_path}: PostgreSQL Unix socket with explicit port in database.host '{db_host}' is not supported for automated pre-migration backup"
+        )
+    if not re.fullmatch(r"[A-Za-z0-9_]+", db_name):
+        raise ValueError(f"Unsafe database.database name '{db_name}' in {cfg_path}")
+    if db_host and (
+        db_host.startswith("-")
+        or not re.fullmatch(r"(\[[A-Fa-f0-9:]+\](:[0-9]+)?|[A-Za-z0-9_./:-]+)", db_host)
+    ):
+        raise ValueError(f"Unsupported database.host in {cfg_path}")
+
+# Honor files.type (case-sensitive, matching upstream InitStorageBackend: exact 'local' or 's3').
+# Upstream defaults files.basepath to "files" resolved against service.rootpath.
+files_type = (files.get("type", "") or "local").strip()
+if files_type not in ("local", "s3"):
+    raise ValueError(f"Unsupported Vikunja files.type '{files_type}' in {cfg_path} (expected local or s3)")
+
+if files_type == "s3":
+    files_dir = ""
+else:
+    raw_files_dir = (files.get("basepath", "") or "").strip()
+    if raw_files_dir:
+        val_files = check_raw_path(raw_files_dir, "files.basepath", require_abs=False)
+        if not posixpath.isabs(val_files):
+            val_files = posixpath.join(rootpath, val_files)
+        files_dir = posixpath.normpath(val_files)
+    else:
+        files_dir = posixpath.normpath(posixpath.join(rootpath, "files"))
+    if not posixpath.isabs(files_dir):
+        raise ValueError(f"Unsafe files.basepath in {cfg_path}")
+    if files_dir == config_dir or files_dir.startswith(config_dir + "/"):
+        raise ValueError(
+            f"Refusing {cfg_path}: with --config, Vikunja resolves files.basepath to "
+            f"{files_dir} inside read-only {config_dir}; set explicit service.rootpath, absolute files.basepath, or files.type: s3"
+        )
+    check_not_forbidden_dir(files_dir, "files.basepath")
+
+# Match viper/cast.ToBool on yaml.v3 bool/numeric/string forms (yes/on are strings -> false;
+# any non-zero decimal/hex/octal/binary int, non-zero float, .inf, or .nan -> true).
+def is_yaml_truthy_bool(raw_val):
+    val = (raw_val or "").strip()
+    if not val:
+        return False
+    if val in ("true", "True", "TRUE", "1", "t", "T"):
+        return True
+    num = val.replace("_", "")
+    if re.fullmatch(r"[+-]?[0-9]+", num):
+        return int(num, 10) != 0
+    if re.fullmatch(r"[+-]?(?:0[xX][0-9A-Fa-f]+|0[oO][0-7]+|0[bB][01]+)", num):
+        return int(num, 0) != 0
+    if re.fullmatch(r"[+-]?\.(?:inf|Inf|INF|nan|NaN|NAN)", val):
+        return True
+    if re.fullmatch(
+        r"[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+[eE][+-]?[0-9]+|[0-9]+\.[0-9]*[eE][+-]?[0-9]+|\.[0-9]+[eE][+-]?[0-9]+)",
+        num,
+    ):
+        try:
+            return float(num) != 0.0
+        except ValueError:
+            return False
+    return False
+
+mailer_enabled = "true" if is_yaml_truthy_bool(mailer.get("enabled", "")) else "false"
+
+print("PARSED")
+print(db_type)
+print(db_path)
+print(files_type)
+print(files_dir)
+print(rootpath)
+print(rootpath_explicit)
+print(mailer_enabled)
+print(db_name)
+print(db_host)
+print(db_user)
+print(db_pass)
+PYEOF
+    )"
+    mapfile -t _cfg_lines <<< "$_parsed_cfg"
+    if [[ "${_cfg_lines[0]:-}" == "REGENERATE" ]]; then
+        VIKUNJA_CONFIG_REGENERATE=true
+    else
+        [[ -n "${_cfg_lines[1]:-}" ]] && VIKUNJA_DB_TYPE="${_cfg_lines[1]}"
+        [[ -n "${_cfg_lines[2]:-}" ]] && VIKUNJA_DB="${_cfg_lines[2]}"
+        [[ -n "${_cfg_lines[3]:-}" ]] && VIKUNJA_FILES_TYPE="${_cfg_lines[3]}"
+        VIKUNJA_FILES_DIR="${_cfg_lines[4]:-}"
+        [[ -n "${_cfg_lines[5]:-}" ]] && VIKUNJA_ROOTPATH="${_cfg_lines[5]}"
+        [[ -n "${_cfg_lines[6]:-}" ]] && VIKUNJA_ROOTPATH_EXPLICIT="${_cfg_lines[6]}"
+        [[ -n "${_cfg_lines[7]:-}" ]] && VIKUNJA_MAILER_ENABLED="${_cfg_lines[7]}"
+        [[ -n "${_cfg_lines[8]:-}" ]] && VIKUNJA_DB_NAME="${_cfg_lines[8]}"
+        [[ -n "${_cfg_lines[9]:-}" ]] && VIKUNJA_DB_HOST="${_cfg_lines[9]}"
+        [[ -n "${_cfg_lines[10]:-}" ]] && VIKUNJA_DB_USER="${_cfg_lines[10]}"
+        VIKUNJA_DB_PASS="${_cfg_lines[11]:-}"
+    fi
+    unset _parsed_cfg _cfg_lines
+elif [[ "$VIKUNJA_CONFIG_EXISTED" == true ]]; then
+    VIKUNJA_CONFIG_REGENERATE=true
+fi
+
+# Validate custom directories pre-mutation: reject symlinks/ancestor symlinks, and never
+# retarget pre-existing operator-custom directories outside /var/lib/vikunja (only directories
+# absent at pre-flight and created by this run are chowned/chmodded).
+VIKUNJA_INIT_CUSTOM_DIRS=()
+vikunja_preflight_custom_dir() {
+    local dir="$1" label="$2"
+    if [[ -L "$dir" ]]; then
+        print_error "Refusing symlinked Vikunja ${label}: ${dir}"
+        exit 1
+    fi
+    validate_config_paths "${dir}/.af-dir-check"
+    if [[ "$dir" == "/var/lib/vikunja" || "$dir" == /var/lib/vikunja/* ]]; then
+        return 0
+    fi
+    if [[ -e "$dir" ]]; then
+        if [[ ! -d "$dir" ]]; then
+            print_error "Refusing non-directory Vikunja ${label}: ${dir}"
+            exit 1
+        fi
+        local dir_uid="" vik_uid=""
+        dir_uid="$(stat -c '%u' -- "$dir" 2>/dev/null || true)"
+        vik_uid="$(id -u vikunja 2>/dev/null || true)"
+        if [[ -z "$vik_uid" || "$dir_uid" != "$vik_uid" ]]; then
+            print_error "Refusing pre-existing operator-custom directory '${dir}' (${label}) outside /var/lib/vikunja not owned by user 'vikunja'; chown it to vikunja:vikunja or use a new directory path."
+            exit 1
+        fi
+        return 0
+    fi
+    local existing_entry
+    for existing_entry in "${VIKUNJA_INIT_CUSTOM_DIRS[@]}"; do
+        [[ "$existing_entry" == "$dir" ]] && return 0
+    done
+    VIKUNJA_INIT_CUSTOM_DIRS+=("$dir")
+}
+
+if [[ "$VIKUNJA_ROOTPATH_EXPLICIT" == true ]]; then
+    vikunja_preflight_custom_dir "$VIKUNJA_ROOTPATH" "service.rootpath"
+fi
+if [[ "$VIKUNJA_FILES_TYPE" == "local" && -n "$VIKUNJA_FILES_DIR" ]]; then
+    vikunja_preflight_custom_dir "$VIKUNJA_FILES_DIR" "files.basepath"
+fi
+
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    for _db_chk in "$VIKUNJA_DB" "${VIKUNJA_DB}-wal" "${VIKUNJA_DB}-shm"; do
+        if [[ -L "$_db_chk" ]]; then
+            print_error "Refusing symlinked Vikunja SQLite path: ${_db_chk}"
+            exit 1
+        fi
+    done
+    validate_config_paths "$VIKUNJA_DB" "${VIKUNJA_DB}-wal" "${VIKUNJA_DB}-shm"
+    vikunja_preflight_custom_dir "$(dirname "$VIKUNJA_DB")" "database.path parent"
+elif [[ "$VIKUNJA_DB_TYPE" == "postgres" ]]; then
+    if ! command -v pg_dump >/dev/null 2>&1 || ! command -v psql >/dev/null 2>&1; then
+        print_error "Configured Vikunja postgres database requires pg_dump and psql for pre-migration backup; refusing to update without a recoverable backup."
+        exit 1
+    fi
+elif [[ "$VIKUNJA_DB_TYPE" == "mysql" ]]; then
+    if ! command -v mysqldump >/dev/null 2>&1 || ! command -v mysql >/dev/null 2>&1; then
+        print_error "Configured Vikunja mysql database requires mysqldump and mysql for pre-migration backup; refusing to update without a recoverable backup."
+        exit 1
+    fi
+else
+    print_error "Unsupported Vikunja database.type: ${VIKUNJA_DB_TYPE}"
+    exit 1
+fi
+
+# Read-only SQLite inspection: returns "<total_users>\n<target_user_exists_0_or_1>".
+# Fails closed on symlinks or corrupt/unreadable SQLite databases.
+# Always queries live DB directly as user vikunja via WAL-concurrent file:<db>?mode=ro (with
+# SQLITE_BUSY retries; never opens a live DB as root) when require_vikunja_user=true (post-seed /
+# post-readiness) or when user vikunja exists and either owns the DB or af-vikunja is active.
+# Falls back to a private 0700 copy of DB + -wal (never -shm) under ${AF_JOB_SCRATCH_ROOT:-/var/tmp}
+# via O_NOFOLLOW fds ONLY pre-flight when user vikunja does not exist yet or af-vikunja is stopped
+# and the DB is not owned by vikunja yet.
+vikunja_sqlite_user_stats() {
+    local db_file="$1" target_user="${2:-}" require_vikunja_user="${3:-false}"
+    if [[ -L "$db_file" || -L "${db_file}-wal" || -L "${db_file}-shm" ]]; then
+        print_error "Refusing symlinked Vikunja SQLite path: ${db_file}"
+        return 1
+    fi
+    if [[ ! -e "$db_file" || ! -s "$db_file" ]]; then
+        printf '0\n0\n'
+        return 0
+    fi
+    local vik_uid="" db_uid="" use_vikunja_user=false
+    vik_uid="$(id -u vikunja 2>/dev/null || true)"
+    if [[ "$require_vikunja_user" == true ]]; then
+        if [[ -z "$vik_uid" ]]; then
+            print_error "Refusing to inspect live Vikunja SQLite database at ${db_file}: user vikunja does not exist."
+            return 1
+        fi
+        use_vikunja_user=true
+    elif [[ -n "$vik_uid" ]]; then
+        db_uid="$(stat -c '%u' -- "$db_file" 2>/dev/null || true)"
+        if [[ "$db_uid" == "$vik_uid" ]] || systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+            use_vikunja_user=true
+        fi
+    fi
+    if [[ "$use_vikunja_user" == true ]]; then
+        local _live_out=""
+        if ! _live_out="$(cd / && runuser -u vikunja -- env -i PATH=/usr/bin:/bin HOME=/nonexistent python3 -I -c '
+import errno, os, pathlib, sqlite3, stat, sys, time, urllib.parse
+
+db_path, target_user = sys.argv[1], sys.argv[2]
+p = pathlib.PurePosixPath(db_path)
+if not db_path.startswith("/") or "//" in db_path or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Unsafe Vikunja SQLite path: {db_path}")
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+
+cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+cur_path = ""
+try:
+    for comp in p.parts[1:-1]:
+        cur_path = f"{cur_path}/{comp}"
+        try:
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                try:
+                    is_lnk = stat.S_ISLNK(os.lstat(comp, dir_fd=cur_fd).st_mode)
+                except OSError:
+                    is_lnk = (exc.errno == errno.ELOOP)
+                if is_lnk:
+                    raise SystemExit(f"Refusing symlinked Vikunja SQLite parent directory: {cur_path}")
+                raise SystemExit(f"Refusing non-directory Vikunja SQLite parent: {cur_path}")
+            raise
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    base = p.parts[-1]
+    for suffix, req in (("", True), ("-wal", False), ("-shm", False)):
+        check_path = db_path + suffix
+        try:
+            fd = os.open(base + suffix, file_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            if req:
+                raise
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise SystemExit(f"Refusing symlinked Vikunja SQLite path: {check_path}")
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise SystemExit(f"Refusing non-regular Vikunja SQLite path: {check_path}")
+        finally:
+            os.close(fd)
+finally:
+    os.close(cur_fd)
+
+uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro"
+last_err = None
+for attempt in range(6):
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type=? AND name=? LIMIT 1",
+            ("table", "users"),
+        ).fetchone()
+        if not has_table:
+            print(0)
+            print(0)
+            sys.exit(0)
+        total = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        exists = 0
+        if target_user:
+            row = conn.execute(
+                "SELECT 1 FROM users WHERE username = ? LIMIT 1",
+                (target_user,),
+            ).fetchone()
+            exists = 1 if row else 0
+        print(total)
+        print(exists)
+        sys.exit(0)
+    except sqlite3.OperationalError as exc:
+        last_err = exc
+        msg = str(exc).lower()
+        if any(tok in msg for tok in ("locked", "busy")) and attempt < 5:
+            time.sleep(0.2 * (attempt + 1))
+            continue
+        raise SystemExit(f"Failed to inspect Vikunja SQLite database {db_path}: {exc}")
+    finally:
+        if conn is not None:
+            conn.close()
+raise SystemExit(f"Timed out inspecting Vikunja SQLite database {db_path}: {last_err}")
+' "$db_file" "$target_user")"; then
+            print_error "Failed to inspect live Vikunja SQLite database at ${db_file} as user vikunja."
+            return 1
+        fi
+        local -a _live_lines=()
+        mapfile -t _live_lines <<< "$_live_out"
+        if [[ "${#_live_lines[@]}" -lt 2 || ! "${_live_lines[0]}" =~ ^[0-9]+$ || ! "${_live_lines[1]}" =~ ^[0-9]+$ ]]; then
+            print_error "Unexpected output while inspecting Vikunja SQLite database at ${db_file}."
+            return 1
+        fi
+        printf '%s\n%s\n' "${_live_lines[0]}" "${_live_lines[1]}"
+        return 0
+    fi
+
+    local scratch_base="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+    python3 -I - "$db_file" "$target_user" "$scratch_base" <<'PYEOF'
+import errno, os, pathlib, shutil, sqlite3, stat, sys, tempfile
+
+db_path, target_user, scratch_base = sys.argv[1], sys.argv[2], sys.argv[3] or "/var/tmp"
+p = pathlib.PurePosixPath(db_path)
+if not db_path.startswith("/") or "//" in db_path or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Unsafe Vikunja SQLite path: {db_path}")
+
+DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+
+def open_parent_nofollow(path_obj):
+    cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    cur_path = ""
+    try:
+        for comp in path_obj.parts[1:-1]:
+            cur_path = f"{cur_path}/{comp}"
+            try:
+                nxt_fd = os.open(comp, DIR_FLAGS, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    try:
+                        is_lnk = stat.S_ISLNK(os.lstat(comp, dir_fd=cur_fd).st_mode)
+                    except OSError:
+                        is_lnk = (exc.errno == errno.ELOOP)
+                    if is_lnk:
+                        raise SystemExit(f"Refusing symlinked Vikunja SQLite parent directory: {cur_path}")
+                    raise SystemExit(f"Refusing non-directory Vikunja SQLite parent: {cur_path}")
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+def open_reg_nofollow(parent_fd, name, full_path, required=True):
+    try:
+        fd = os.open(name, FILE_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if required:
+            raise
+        return None, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(f"Refusing symlinked Vikunja SQLite path: {full_path}")
+        raise
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise SystemExit(f"Refusing non-regular Vikunja SQLite path: {full_path}")
+    return fd, st
+
+def copy_fd_to_file(src_fd, dst_path):
+    dst_fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(src_fd, "rb", closefd=True) as src, os.fdopen(dst_fd, "wb", closefd=True) as dst:
+        shutil.copyfileobj(src, dst, 1024 * 1024)
+
+parent_fd = open_parent_nofollow(p)
+base_name = p.parts[-1]
+db_fd = wal_fd = shm_fd = None
+try:
+    db_fd, db_st = open_reg_nofollow(parent_fd, base_name, db_path, required=True)
+    wal_fd, wal_st = open_reg_nofollow(parent_fd, base_name + "-wal", db_path + "-wal", required=False)
+    shm_fd, _ = open_reg_nofollow(parent_fd, base_name + "-shm", db_path + "-shm", required=False)
+    if shm_fd is not None:
+        os.close(shm_fd)
+        shm_fd = None
+finally:
+    os.close(parent_fd)
+
+has_active_wal = bool(wal_fd is not None and wal_st is not None and wal_st.st_size > 0)
+tmpdir = None
+conn = None
+try:
+    # Always copy from the verified O_NOFOLLOW fd into a private 0700 directory so root
+    # never re-opens a live DB by path (and never passes /proc/self/fd/N to SQLite).
+    if not os.path.isdir(scratch_base):
+        os.makedirs(scratch_base, mode=0o700, exist_ok=True)
+    tmpdir = tempfile.mkdtemp(prefix="af-vikunja-dbstat-", dir=scratch_base)
+    os.chmod(tmpdir, 0o700)
+    copy_db = os.path.join(tmpdir, "vikunja.db")
+    copy_fd_to_file(db_fd, copy_db)
+    db_fd = None
+    if has_active_wal:
+        copy_fd_to_file(wal_fd, copy_db + "-wal")
+        wal_fd = None
+    elif wal_fd is not None:
+        os.close(wal_fd)
+        wal_fd = None
+    conn = sqlite3.connect(copy_db, timeout=5.0)
+
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type=? AND name=? LIMIT 1",
+        ("table", "users"),
+    ).fetchone()
+    if not has_table:
+        print(0)
+        print(0)
+        sys.exit(0)
+    total = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+    exists = 0
+    if target_user:
+        row = conn.execute(
+            "SELECT 1 FROM users WHERE username = ? LIMIT 1", (target_user,)
+        ).fetchone()
+        exists = 1 if row else 0
+    print(total)
+    print(exists)
+finally:
+    for fd in (db_fd, wal_fd):
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if conn is not None:
+        conn.close()
+    if tmpdir is not None:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+PYEOF
+}
+
+# Validate Vikunja admin credentials before download/mutation.
+# Reads password from stdin (fd 0) so the secret never appears in argv or /proc/pid/environ.
+vikunja_validate_credentials() {
+    local mode="$1" username="$2" email="${3:-}"
+    python3 -I -c '
+import re, sys
+
+mode, username, email = sys.argv[1], sys.argv[2], sys.argv[3]
+password = sys.stdin.read()
+
+if mode != "email":
+    if not username or not password:
+        sys.stderr.write("Vikunja admin credentials (MASTER_USER and MASTER_PASS/AF_CONFIG_PASS) are required.\n")
+        sys.exit(1)
+
+    # The 3-character minimum applies only to the Vikunja HTTP registration; the CLI and User model
+    # accept 1-250 characters, and AetherFlow usernames may be 1-2 characters long.
+    if not re.fullmatch(r"[A-Za-z0-9._@+-]{1,250}", username) or username.startswith("-"):
+        sys.stderr.write("Invalid Vikunja admin username (must be 1-250 safe characters and not start with -).\n")
+        sys.exit(1)
+
+    if re.fullmatch(r"[+-]?[0-9]+", username):
+        sys.stderr.write("Invalid Vikunja admin username (numeric usernames conflict with Vikunja CLI user IDs).\n")
+        sys.exit(1)
+
+    lower_user = username.lower()
+    if lower_user.startswith("bot-"):
+        sys.stderr.write("Invalid Vikunja admin username (bot- prefix is reserved by Vikunja).\n")
+        sys.exit(1)
+
+    if re.fullmatch(r"link-share-[0-9]+", lower_user):
+        sys.stderr.write("Invalid Vikunja admin username (link-share-<digits> is reserved by Vikunja).\n")
+        sys.exit(1)
+
+    if password != password.strip():
+        sys.stderr.write("Invalid Vikunja admin password (leading or trailing whitespace is not supported).\n")
+        sys.exit(1)
+
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in password):
+        sys.stderr.write("Invalid Vikunja admin password (control characters are not supported).\n")
+        sys.exit(1)
+
+    if len(password.encode("utf-8")) > 72:
+        sys.stderr.write("Invalid Vikunja admin password (exceeds bcrypt 72-byte UTF-8 limit).\n")
+        sys.exit(1)
+
+if mode in ("seed", "email"):
+    if not email or len(email) > 250:
+        sys.stderr.write("Invalid Vikunja admin email address.\n")
+        sys.exit(1)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in email):
+        sys.stderr.write("Invalid Vikunja admin email address.\n")
+        sys.exit(1)
+    if email.count("@") != 1:
+        sys.stderr.write("Invalid Vikunja admin email address.\n")
+        sys.exit(1)
+    local_part, domain = email.split("@", 1)
+    domain_labels = domain.split(".") if domain else []
+    if (
+        not local_part
+        or len(local_part) > 64
+        or local_part.startswith(".")
+        or local_part.endswith(".")
+        or ".." in local_part
+        or not domain
+        or len(domain) > 253
+        or len(domain_labels) < 2
+        or not re.fullmatch(r"[A-Za-z0-9.!#$%&*+/=?^_`{|}~-]+", local_part)
+        or any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", lbl) for lbl in domain_labels)
+        or not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z]", domain_labels[-1])
+    ):
+        sys.stderr.write("Invalid Vikunja admin email address.\n")
+        sys.exit(1)
+' "$mode" "$username" "$email"
+}
+
+vikunja_resolve_admin_email() {
+    local _is_placeholder=false
+    if [[ -n "${AF_ADMIN_EMAIL:-}" ]]; then
+        VIKUNJA_ADMIN_EMAIL="${AF_ADMIN_EMAIL}"
+    elif [[ "$VIKUNJA_ADMIN_USER" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
+        VIKUNJA_ADMIN_EMAIL="$VIKUNJA_ADMIN_USER"
+    elif [[ "$VIKUNJA_ADMIN_USER" == *@* ]]; then
+        print_error "Vikunja admin username contains '@' without a dotted domain; set AF_ADMIN_EMAIL explicitly."
+        return 1
+    else
+        # Vikunja validates email via govalidator.IsEmail, which requires a dotted domain.
+        _is_placeholder=true
+        VIKUNJA_ADMIN_EMAIL="${VIKUNJA_ADMIN_USER}@localhost.localdomain"
+    fi
+    if [[ "$VIKUNJA_MAILER_ENABLED" == true && "$_is_placeholder" == true ]]; then
+        print_error "Refusing to seed Vikunja admin with a placeholder email while mailer.enabled is true; set AF_ADMIN_EMAIL (or use an email MASTER_USER)."
+        return 1
+    fi
+}
+
+# Pre-flight credential & SQLite user inspection BEFORE apt-get, download, or any mutation.
+VIKUNJA_NEED_SEED=false
+VIKUNJA_ROTATE_EXISTING=false
+VIKUNJA_SKIP_MISSING_ROTATION=false
+VIKUNJA_ADMIN_USER=""
+VIKUNJA_ADMIN_EMAIL=""
+VIKUNJA_EXPLICIT_PASS=""
+VIKUNJA_ADMIN_PASS=""
+
+if [[ -z "${MASTER_USER:-}" || -z "${AF_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}" ]]; then
+    if declare -F load_master_credentials >/dev/null 2>&1; then
+        load_master_credentials || true
+    fi
+fi
+
+VIKUNJA_ADMIN_USER="${AF_CONFIG_USER:-${MASTER_USER:-}}"
+
+_keep_raw="${AF_KEEP_EXISTING_SECRETS:-}"
+_keep_raw="${_keep_raw,,}"
+VIKUNJA_KEEP_SECRETS=false
+case "$_keep_raw" in
+    1|true|yes|on) VIKUNJA_KEEP_SECRETS=true ;;
+esac
+
+VIKUNJA_EXPLICIT_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+VIKUNJA_ADMIN_PASS="${VIKUNJA_EXPLICIT_PASS:-${MASTER_PASS:-}}"
+if [[ "$VIKUNJA_KEEP_SECRETS" == false ]] && { [[ -n "$VIKUNJA_EXPLICIT_PASS" ]] || [[ "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; }; then
+    VIKUNJA_ROTATE_EXISTING=true
+fi
+
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    _pre_stats="$(vikunja_sqlite_user_stats "$VIKUNJA_DB" "$VIKUNJA_ADMIN_USER")"
+    mapfile -t _pre_stat_lines <<< "$_pre_stats"
+    _pre_total_users="${_pre_stat_lines[0]:-0}"
+    _pre_target_exists="${_pre_stat_lines[1]:-0}"
+
+    if (( 10#${_pre_total_users} == 0 )); then
+        VIKUNJA_NEED_SEED=true
+        vikunja_resolve_admin_email || exit 1
+        if ! vikunja_validate_credentials seed "$VIKUNJA_ADMIN_USER" "$VIKUNJA_ADMIN_EMAIL" < <(printf '%s' "$VIKUNJA_ADMIN_PASS"); then
+            exit 1
+        fi
+    elif [[ "$VIKUNJA_ROTATE_EXISTING" == true ]]; then
+        if (( 10#${_pre_target_exists} == 1 )); then
+            if ! vikunja_validate_credentials rotate "$VIKUNJA_ADMIN_USER" "" < <(printf '%s' "$VIKUNJA_ADMIN_PASS"); then
+                exit 1
+            fi
+        else
+            VIKUNJA_SKIP_MISSING_ROTATION=true
+        fi
+    fi
+else
+    if [[ -n "${AF_ADMIN_EMAIL:-}" ]]; then
+        if ! vikunja_validate_credentials email "" "$AF_ADMIN_EMAIL" </dev/null; then
+            exit 1
+        fi
+    fi
+    if [[ "$VIKUNJA_ROTATE_EXISTING" == true ]]; then
+        if ! vikunja_validate_credentials rotate "$VIKUNJA_ADMIN_USER" "" < <(printf '%s' "$VIKUNJA_ADMIN_PASS"); then
+            exit 1
+        fi
+    fi
+fi
+
+report_progress 10 "Installing dependencies for Vikunja..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates python3
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) VIKUNJA_ARCH="linux-amd64" ;;
+    arm64) VIKUNJA_ARCH="linux-arm64" ;;
+    armhf) VIKUNJA_ARCH="linux-arm-7" ;;
+    *) print_error "Unsupported architecture for Vikunja: $ARCH"; exit 1 ;;
+esac
+
+report_progress 25 "Resolving Vikunja release (${VIKUNJA_ARCH})..."
+VIKUNJA_VERSION="$(github_latest_tag "go-vikunja/vikunja")"
+VIKUNJA_VERSION="${VIKUNJA_VERSION#[vV]}"
+if [[ ! "$VIKUNJA_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+    print_error "Invalid Vikunja release version resolved: ${VIKUNJA_VERSION:-empty}"
+    exit 1
+fi
+
+# Refuse downgrades before downloading or stopping the running service
+if [[ -e /opt/vikunja/.af-version || -L /opt/vikunja/.af-version ]]; then
+    write_app_version /opt/vikunja/.af-version "${VIKUNJA_VERSION}" --check
+fi
+
+VIKUNJA_TAG="v${VIKUNJA_VERSION}"
+VIKUNJA_ASSET="vikunja-${VIKUNJA_TAG}-${VIKUNJA_ARCH}-full.zip"
+VIKUNJA_URL="https://github.com/go-vikunja/vikunja/releases/download/${VIKUNJA_TAG}/${VIKUNJA_ASSET}"
+
+# Fetch GitHub release metadata into a plain (NEVER exported) shell variable so
+# verify_download_sha256 reads it in-process without hitting Linux MAX_ARG_STRLEN (E2BIG).
+declare +x RELEASE_JSON=""
+RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/go-vikunja/vikunja/releases/tags/${VIKUNJA_TAG}" 2>/dev/null || true)"
+
+report_progress 40 "Downloading and verifying Vikunja ${VIKUNJA_VERSION}..."
+_vikunja_scratch_base="/var/tmp"
+if [[ -n "${AF_JOB_SCRATCH_ROOT:-}" ]]; then
+    _vikunja_scratch_base="${AF_JOB_SCRATCH_ROOT}"
+    mkdir -p -m 0700 -- "$_vikunja_scratch_base"
+fi
+TMP_WORK="$(mktemp -d "${_vikunja_scratch_base}/vikunja-work-XXXXXX")"
+chmod 0700 "$TMP_WORK"
+TMP_ZIP="${TMP_WORK}/vikunja.zip"
+TMP_EXTRACT="${TMP_WORK}/extract"
+mkdir -m 0700 -- "$TMP_EXTRACT"
+vikunja_cleanup_scratch() {
+    rm -rf -- "${TMP_WORK:-}"
+}
+trap vikunja_cleanup_scratch EXIT
+
+af_logged download_file "$VIKUNJA_URL" "$TMP_ZIP"
+unset RELEASE_JSON
+af_extract_zip_archive "$TMP_ZIP" "$TMP_EXTRACT"
+
+VIKUNJA_EXTRACTED_BIN=""
+for _candidate in \
+    "${TMP_EXTRACT}/vikunja-${VIKUNJA_TAG}-${VIKUNJA_ARCH}" \
+    "${TMP_EXTRACT}/vikunja-${VIKUNJA_VERSION}-${VIKUNJA_ARCH}" \
+    "${TMP_EXTRACT}/vikunja"; do
+    if [[ -f "$_candidate" && -s "$_candidate" && ! -L "$_candidate" ]]; then
+        VIKUNJA_EXTRACTED_BIN="$_candidate"
+        break
+    fi
+done
+if [[ -z "$VIKUNJA_EXTRACTED_BIN" ]]; then
+    print_error "Expected Vikunja binary not found in ${VIKUNJA_ASSET}"
+    exit 1
+fi
+
+install -m 0755 "$VIKUNJA_EXTRACTED_BIN" "${TMP_WORK}/vikunja"
+rm -rf -- "$TMP_ZIP" "$TMP_EXTRACT"
+TMP_ZIP=""
+TMP_EXTRACT=""
+chmod 0755 "$TMP_WORK"
+
+vikunja_is_init_custom_dir() {
+    local target="$1" entry
+    for entry in "${VIKUNJA_INIT_CUSTOM_DIRS[@]}"; do
+        [[ "$entry" == "$target" ]] && return 0
+    done
+    return 1
+}
+
+# Walk/create a directory component-by-component with dir_fd + O_NOFOLLOW|O_DIRECTORY so root
+# never follows a service-user symlink (leaf or intermediate) during mkdir/chmod/chown.
+# Uses fd-based fchown whenever euid==0, falling back to pathname `chown -h` only when euid!=0.
+# Records every directory created in this run (for reverse-order rmdir on rollback) and every
+# run-created intermediate directory outside /var/lib/vikunja (for post-install receipt/remover).
+# Must be called AFTER af-vikunja is stopped for any path under /var/lib/vikunja or custom dirs.
+# Args: <dir_path> <create_missing:true|false> <apply_leaf:true|false> <leaf_mode_octal> [owner_spec]
+VIKUNJA_RUN_CREATED_DIRS=()
+VIKUNJA_RUN_CREATED_INTERMEDIATE_DIRS=()
+vikunja_ensure_dir_nofollow() {
+    local target_dir="$1" create_missing="$2" apply_leaf="$3" leaf_mode="$4" owner_spec="${5:-}"
+    local managed_root="${VIKUNJA_MANAGED_ROOT:-/var/lib/vikunja}"
+    local _out="" _line="" _chown_path=""
+    local -a _chown_paths=()
+    if ! _out="$(python3 -I - "$target_dir" "$create_missing" "$apply_leaf" "$leaf_mode" "$owner_spec" "$managed_root" <<'PYEOF'
+import errno, grp, os, pathlib, posixpath, pwd, stat, sys
+
+target = sys.argv[1]
+create_missing = (sys.argv[2] == "true")
+apply_leaf = (sys.argv[3] == "true")
+leaf_mode = int(sys.argv[4], 8)
+owner_spec = sys.argv[5]
+managed_root = posixpath.normpath(sys.argv[6])
+
+if not target.startswith("/") or "//" in target or any(ord(c) < 0x20 or ord(c) == 0x7F for c in target):
+    raise SystemExit(f"Unsafe Vikunja directory path: {target}")
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Unsafe Vikunja directory path: {target}")
+
+use_fchown = bool(owner_spec) and os.geteuid() == 0
+uid = gid = -1
+if use_fchown:
+    u_name, _, g_name = owner_spec.partition(":")
+    g_name = g_name or u_name
+    uid = int(u_name) if u_name.isdigit() else pwd.getpwnam(u_name).pw_uid
+    gid = int(g_name) if g_name.isdigit() else grp.getgrnam(g_name).gr_gid
+
+dir_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+root_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+created_dirs = []
+created_intermediates = []
+need_chown_paths = []
+old_umask = os.umask(0o022)
+cur_fd = os.open("/", root_flags)
+cur_path = ""
+
+def cleanup_created_on_error(paths):
+    for dpath in reversed(paths):
+        dp = pathlib.PurePosixPath(dpath)
+        if len(dp.parts) < 2:
+            continue
+        pfd = os.open("/", root_flags)
+        try:
+            ok = True
+            for comp in dp.parts[1:-1]:
+                try:
+                    nfd = os.open(comp, dir_flags, dir_fd=pfd)
+                except OSError:
+                    ok = False
+                    break
+                os.close(pfd)
+                pfd = nfd
+            if ok:
+                try:
+                    os.rmdir(dp.parts[-1], dir_fd=pfd)
+                except OSError:
+                    pass
+        finally:
+            os.close(pfd)
+
+try:
+    parts = p.parts[1:]
+    for idx, comp in enumerate(parts):
+        is_leaf = (idx == len(parts) - 1)
+        cur_path = f"{cur_path}/{comp}"
+        in_managed = (cur_path == managed_root or cur_path.startswith(managed_root + "/"))
+        created_here = False
+        try:
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                try:
+                    is_lnk = stat.S_ISLNK(os.lstat(comp, dir_fd=cur_fd).st_mode)
+                except OSError:
+                    is_lnk = (exc.errno == errno.ELOOP)
+                if is_lnk:
+                    raise SystemExit(f"Refusing symlinked Vikunja directory component: {cur_path}")
+                raise SystemExit(f"Refusing non-directory Vikunja path component: {cur_path}")
+            if exc.errno != errno.ENOENT or not create_missing:
+                raise SystemExit(f"Cannot safely open Vikunja directory component {cur_path}: {exc}")
+            mk_mode = leaf_mode if (is_leaf or in_managed) else 0o755
+            try:
+                os.mkdir(comp, mk_mode, dir_fd=cur_fd)
+                created_here = True
+            except FileExistsError:
+                pass
+            try:
+                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            except OSError as exc2:
+                if exc2.errno in (errno.ELOOP, errno.ENOTDIR):
+                    try:
+                        is_lnk = stat.S_ISLNK(os.lstat(comp, dir_fd=cur_fd).st_mode)
+                    except OSError:
+                        is_lnk = (exc2.errno == errno.ELOOP)
+                    if is_lnk:
+                        raise SystemExit(f"Refusing symlinked Vikunja directory component: {cur_path}")
+                    raise SystemExit(f"Refusing non-directory Vikunja path component: {cur_path}")
+                raise SystemExit(f"Cannot safely open Vikunja directory component {cur_path}: {exc2}")
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"Refusing non-directory Vikunja path component: {cur_path}")
+        if created_here:
+            created_dirs.append(cur_path)
+            if not is_leaf and not in_managed:
+                created_intermediates.append(cur_path)
+            mk_mode = leaf_mode if (is_leaf or in_managed) else 0o755
+            os.fchmod(cur_fd, mk_mode)
+            if in_managed and not is_leaf and owner_spec:
+                if use_fchown:
+                    os.fchown(cur_fd, uid, gid)
+                else:
+                    need_chown_paths.append(cur_path)
+    if apply_leaf:
+        os.fchmod(cur_fd, leaf_mode)
+        if owner_spec:
+            if use_fchown:
+                os.fchown(cur_fd, uid, gid)
+            else:
+                need_chown_paths.append(cur_path)
+except BaseException:
+    cleanup_created_on_error(created_dirs)
+    raise
+finally:
+    os.close(cur_fd)
+    os.umask(old_umask)
+
+for d_out in created_dirs:
+    print(f"CREATED_DIR:{d_out}")
+for i_out in created_intermediates:
+    print(f"CREATED_INTERMEDIATE:{i_out}")
+for p_out in need_chown_paths:
+    print(f"CHOWN:{p_out}")
+PYEOF
+    )"; then
+        return 1
+    fi
+    if [[ -n "$_out" ]]; then
+        while IFS= read -r _line; do
+            case "$_line" in
+                CREATED_DIR:*)
+                    VIKUNJA_RUN_CREATED_DIRS+=("${_line#CREATED_DIR:}")
+                    ;;
+                CREATED_INTERMEDIATE:*)
+                    VIKUNJA_RUN_CREATED_INTERMEDIATE_DIRS+=("${_line#CREATED_INTERMEDIATE:}")
+                    ;;
+                CHOWN:*)
+                    _chown_paths+=("${_line#CHOWN:}")
+                    ;;
+            esac
+        done <<< "$_out"
+    fi
+    if (( ${#_chown_paths[@]} > 0 )) && [[ -n "$owner_spec" ]]; then
+        for _chown_path in "${_chown_paths[@]}"; do
+            [[ -n "$_chown_path" ]] || continue
+            chown -h -- "$owner_spec" "$_chown_path"
+        done
+    fi
+}
+
+vikunja_prepare_managed_dir() {
+    local dir="$1"
+    if [[ "$dir" == "/var/lib/vikunja" || "$dir" == /var/lib/vikunja/* ]]; then
+        vikunja_ensure_dir_nofollow "$dir" true true 0750 "vikunja:vikunja"
+    elif vikunja_is_init_custom_dir "$dir"; then
+        vikunja_ensure_dir_nofollow "$dir" true true 0750 "vikunja:vikunja"
+    else
+        vikunja_ensure_dir_nofollow "$dir" false false 0750 ""
+    fi
+}
+
+# Remove empty directories created during this run in reverse creation order via dir_fd + O_NOFOLLOW.
+# Never follows symlinks and never touches pre-existing or non-empty directories.
+vikunja_rmdir_empty_nofollow() {
+    (( $# > 0 )) || return 0
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+dir_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+root_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+for target in reversed(sys.argv[1:]):
+    if not target or not target.startswith("/") or "//" in target:
+        continue
+    p = pathlib.PurePosixPath(target)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+        continue
+    cur_fd = os.open("/", root_flags)
+    try:
+        ok = True
+        for comp in p.parts[1:-1]:
+            try:
+                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            except OSError:
+                ok = False
+                break
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        if not ok:
+            continue
+        leaf = p.parts[-1]
+        try:
+            st = os.lstat(leaf, dir_fd=cur_fd)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        try:
+            os.rmdir(leaf, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY):
+                continue
+            raise
+    finally:
+        os.close(cur_fd)
+PYEOF
+}
+
+# Read-only O_NOFOLLOW verification pass over ALL configured directories and SQLite DB/-wal/-shm
+# files. Called AFTER af-vikunja is stopped and BEFORE stage_app_archive so stage_app_archive's
+# cp -a can never follow a raced symlink into an outside file or directory.
+# Args: <sqlite_db_or_empty> <dir_spec>...  where dir_spec is "<allow_missing:0|1>:<abs_dir>"
+vikunja_verify_paths_nofollow() {
+    local sqlite_db="$1"
+    shift
+    python3 -I - "$sqlite_db" "$@" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+sqlite_db = sys.argv[1]
+dir_specs = sys.argv[2:]
+
+dir_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+file_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+root_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+def verify_dir(target, allow_missing):
+    if not target.startswith("/") or "//" in target or any(ord(c) < 0x20 or ord(c) == 0x7F for c in target):
+        raise SystemExit(f"Unsafe Vikunja directory path: {target}")
+    p = pathlib.PurePosixPath(target)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+        raise SystemExit(f"Unsafe Vikunja directory path: {target}")
+    cur_fd = os.open("/", root_flags)
+    cur_path = ""
+    try:
+        for comp in p.parts[1:]:
+            cur_path = f"{cur_path}/{comp}"
+            try:
+                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    try:
+                        is_lnk = stat.S_ISLNK(os.lstat(comp, dir_fd=cur_fd).st_mode)
+                    except OSError:
+                        is_lnk = (exc.errno == errno.ELOOP)
+                    if is_lnk:
+                        raise SystemExit(f"Refusing symlinked Vikunja directory component: {cur_path}")
+                    raise SystemExit(f"Refusing non-directory Vikunja path component: {cur_path}")
+                if exc.errno == errno.ENOENT and allow_missing:
+                    return
+                raise SystemExit(f"Cannot safely open Vikunja directory component {cur_path}: {exc}")
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                raise SystemExit(f"Refusing non-directory Vikunja path component: {cur_path}")
+    finally:
+        os.close(cur_fd)
+
+dir_allow_map = {}
+for spec in dir_specs:
+    flag, _, dpath = spec.partition(":")
+    allow_missing = (flag == "1")
+    dir_allow_map[dpath] = allow_missing
+    verify_dir(dpath, allow_missing)
+
+if sqlite_db:
+    if not sqlite_db.startswith("/") or "//" in sqlite_db or any(ord(c) < 0x20 or ord(c) == 0x7F for c in sqlite_db):
+        raise SystemExit(f"Unsafe Vikunja SQLite path: {sqlite_db}")
+    p = pathlib.PurePosixPath(sqlite_db)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+        raise SystemExit(f"Unsafe Vikunja SQLite path: {sqlite_db}")
+    parent_str = str(p.parent)
+    allow_missing_parent = dir_allow_map.get(parent_str, False)
+    cur_fd = os.open("/", root_flags)
+    cur_path = ""
+    parent_exists = True
+    try:
+        for comp in p.parts[1:-1]:
+            cur_path = f"{cur_path}/{comp}"
+            try:
+                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    try:
+                        is_lnk = stat.S_ISLNK(os.lstat(comp, dir_fd=cur_fd).st_mode)
+                    except OSError:
+                        is_lnk = (exc.errno == errno.ELOOP)
+                    if is_lnk:
+                        raise SystemExit(f"Refusing symlinked Vikunja SQLite parent directory: {cur_path}")
+                    raise SystemExit(f"Refusing non-directory Vikunja SQLite parent: {cur_path}")
+                if exc.errno == errno.ENOENT and allow_missing_parent:
+                    parent_exists = False
+                    break
+                raise SystemExit(f"Cannot safely open Vikunja SQLite parent {cur_path}: {exc}")
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        if parent_exists:
+            base = p.parts[-1]
+            for suffix in ("", "-wal", "-shm"):
+                fpath = sqlite_db + suffix
+                try:
+                    ffd = os.open(base + suffix, file_flags, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise SystemExit(f"Refusing symlinked Vikunja SQLite path: {fpath}")
+                    raise SystemExit(f"Cannot safely open Vikunja SQLite path {fpath}: {exc}")
+                try:
+                    st = os.fstat(ffd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise SystemExit(f"Refusing non-regular Vikunja SQLite path: {fpath}")
+                    if st.st_nlink != 1:
+                        raise SystemExit(f"Refusing multi-linked Vikunja SQLite path: {fpath}")
+                finally:
+                    os.close(ffd)
+    finally:
+        os.close(cur_fd)
+PYEOF
+}
+
+# Validate (and optionally tighten to 0600 vikunja:vikunja) SQLite DB and -wal/-shm files
+# via dir_fd + O_NOFOLLOW|O_DIRECTORY, refusing symlinks, non-regular files, and hardlinks.
+# Uses fd-based fchown whenever euid==0, falling back to pathname `chown -h` only when euid!=0.
+# Args: <db_path> <apply_perms:true|false> [owner_spec]
+vikunja_secure_sqlite_files_nofollow() {
+    local db_file="$1" apply_perms="$2" owner_spec="${3:-vikunja:vikunja}"
+    local _out="" _chown_path=""
+    local -a _chown_paths=()
+    if ! _out="$(python3 -I - "$db_file" "$apply_perms" "$owner_spec" <<'PYEOF'
+import errno, grp, os, pathlib, pwd, stat, sys
+
+db_path = sys.argv[1]
+apply_perms = (sys.argv[2] == "true")
+owner_spec = sys.argv[3]
+
+if not db_path.startswith("/") or "//" in db_path or any(ord(c) < 0x20 or ord(c) == 0x7F for c in db_path):
+    raise SystemExit(f"Unsafe Vikunja SQLite path: {db_path}")
+p = pathlib.PurePosixPath(db_path)
+if not p.is_absolute() or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Unsafe Vikunja SQLite path: {db_path}")
+
+use_fchown = apply_perms and bool(owner_spec) and os.geteuid() == 0
+uid = gid = -1
+if use_fchown:
+    u_name, _, g_name = owner_spec.partition(":")
+    g_name = g_name or u_name
+    uid = int(u_name) if u_name.isdigit() else pwd.getpwnam(u_name).pw_uid
+    gid = int(g_name) if g_name.isdigit() else grp.getgrnam(g_name).gr_gid
+
+dir_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+file_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+need_chown_paths = []
+cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+cur_path = ""
+try:
+    for comp in p.parts[1:-1]:
+        cur_path = f"{cur_path}/{comp}"
+        try:
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                try:
+                    is_lnk = stat.S_ISLNK(os.lstat(comp, dir_fd=cur_fd).st_mode)
+                except OSError:
+                    is_lnk = (exc.errno == errno.ELOOP)
+                if is_lnk:
+                    raise SystemExit(f"Refusing symlinked Vikunja SQLite parent directory: {cur_path}")
+                raise SystemExit(f"Refusing non-directory Vikunja SQLite parent: {cur_path}")
+            raise SystemExit(f"Cannot safely open Vikunja SQLite parent {cur_path}: {exc}")
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    base = p.parts[-1]
+    for suffix in ("", "-wal", "-shm"):
+        fpath = db_path + suffix
+        try:
+            ffd = os.open(base + suffix, file_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise SystemExit(f"Refusing symlinked Vikunja SQLite path: {fpath}")
+            raise SystemExit(f"Cannot safely open Vikunja SQLite path {fpath}: {exc}")
+        try:
+            st = os.fstat(ffd)
+            if not stat.S_ISREG(st.st_mode):
+                raise SystemExit(f"Refusing non-regular Vikunja SQLite path: {fpath}")
+            if st.st_nlink != 1:
+                raise SystemExit(f"Refusing multi-linked Vikunja SQLite path: {fpath}")
+            if apply_perms:
+                os.fchmod(ffd, 0o600)
+                if use_fchown:
+                    os.fchown(ffd, uid, gid)
+                else:
+                    need_chown_paths.append(fpath)
+        finally:
+            os.close(ffd)
+finally:
+    os.close(cur_fd)
+
+for p_out in need_chown_paths:
+    print(p_out)
+PYEOF
+    )"; then
+        return 1
+    fi
+    if [[ -n "$_out" && -n "$owner_spec" ]]; then
+        mapfile -t _chown_paths <<< "$_out"
+        for _chown_path in "${_chown_paths[@]}"; do
+            [[ -n "$_chown_path" ]] || continue
+            chown -h -- "$owner_spec" "$_chown_path"
+        done
+    fi
+}
+
+# Snapshot custom non-.db SQLite -wal/-shm sidecars via dir_fd + O_NOFOLLOW (never follows symlinks).
+vikunja_backup_sqlite_sidecars_nofollow() {
+    local db_file="$1" backup_dir="$2"
+    python3 -I - "$db_file" "$backup_dir" <<'PYEOF'
+import errno, os, pathlib, shutil, stat, sys
+
+db_path, backup_dir = sys.argv[1], sys.argv[2]
+p = pathlib.PurePosixPath(db_path)
+if not db_path.startswith("/") or "//" in db_path or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Unsafe Vikunja SQLite path: {db_path}")
+
+dir_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+file_flags = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+dst_flags = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+cur_path = ""
+try:
+    for comp in p.parts[1:-1]:
+        cur_path = f"{cur_path}/{comp}"
+        try:
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                try:
+                    is_lnk = stat.S_ISLNK(os.lstat(comp, dir_fd=cur_fd).st_mode)
+                except OSError:
+                    is_lnk = (exc.errno == errno.ELOOP)
+                if is_lnk:
+                    raise SystemExit(f"Refusing symlinked Vikunja SQLite parent directory: {cur_path}")
+                raise SystemExit(f"Refusing non-directory Vikunja SQLite parent: {cur_path}")
+            raise SystemExit(f"Cannot safely open Vikunja SQLite parent {cur_path}: {exc}")
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    base = p.parts[-1]
+    for suffix, dst_name in (("-wal", "custom-db-wal"), ("-shm", "custom-db-shm")):
+        src_path = db_path + suffix
+        try:
+            src_fd = os.open(base + suffix, file_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise SystemExit(f"Refusing symlinked Vikunja SQLite sidecar: {src_path}")
+            raise SystemExit(f"Cannot safely open Vikunja SQLite sidecar {src_path}: {exc}")
+        dst_fd = None
+        try:
+            st = os.fstat(src_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise SystemExit(f"Refusing unsafe Vikunja SQLite sidecar: {src_path}")
+            dst_path = os.path.join(backup_dir, dst_name)
+            dst_fd = os.open(dst_path, dst_flags, 0o600)
+            with os.fdopen(src_fd, "rb", closefd=False) as src_fh, os.fdopen(dst_fd, "wb", closefd=False) as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh, 1024 * 1024)
+                dst_fh.flush()
+                os.fsync(dst_fd)
+            os.fchmod(dst_fd, stat.S_IMODE(st.st_mode))
+            if os.geteuid() == 0:
+                os.fchown(dst_fd, st.st_uid, st.st_gid)
+            os.utime(dst_fd, ns=(st.st_atime_ns, st.st_mtime_ns))
+        finally:
+            os.close(src_fd)
+            if dst_fd is not None:
+                os.close(dst_fd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+report_progress 55 "Staging Vikunja ${VIKUNJA_VERSION} and snapshotting database..."
+if ! id -u vikunja >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /var/lib/vikunja --shell /usr/sbin/nologin vikunja
+fi
+
+# Create ONLY root-parented base directories before stage_app_archive stops the service.
+# Anything inside /var/lib/vikunja or custom data dirs is handled AFTER the service is stopped
+# via dir_fd + O_NOFOLLOW|O_DIRECTORY so a running service user cannot race root via symlinks.
+(umask 022 && mkdir -p -- /install /opt /var/lib/vikunja /etc/vikunja)
+for _base_dir in /var/lib/vikunja /etc/vikunja; do
+    if [[ ! -d "$_base_dir" || -L "$_base_dir" ]]; then
+        print_error "Refusing unsafe Vikunja base directory: ${_base_dir}"
+        exit 1
+    fi
+done
+chmod 0750 /var/lib/vikunja /etc/vikunja
+chown -h vikunja:vikunja /var/lib/vikunja
+chown -h root:vikunja /etc/vikunja
+
+# Before calling stage_app_archive:
+# 1) Confirm /opt/vikunja is not a symlink and there is no pending interrupted archive.
+# 2) Record whether af-vikunja is active and stop it under a pre-stage trap that cleans
+#    TMP_WORK and restarts af-vikunja if anything fails before stage_app_archive takes over.
+# 3) Run a read-only O_NOFOLLOW verification pass over ALL configured directories and
+#    SQLite DB/-wal/-shm files so stage_app_archive's cp -a can never follow a raced symlink.
+if [[ -L /opt/vikunja ]]; then
+    print_error "Refusing symlinked Vikunja path: /opt/vikunja"
+    exit 1
+fi
+for _pending_bk in /opt/vikunja.af-backup.??????; do
+    [[ -d "$_pending_bk" && ! -L "$_pending_bk" && -f "$_pending_bk/.af-archive-owner" && ! -L "$_pending_bk/.af-archive-owner" ]] || continue
+    if [[ "$(cat "$_pending_bk/.af-archive-owner")" == "$SERVICE_NAME" && -e "$_pending_bk/.af-archive-pending" ]]; then
+        print_error "An interrupted application update needs recovery before retrying: ${_pending_bk}"
+        exit 1
+    fi
+done
+
+VIKUNJA_WAS_ACTIVE_PRE_STAGE=false
+VIKUNJA_STOPPED_PRE_STAGE=false
+if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    VIKUNJA_WAS_ACTIVE_PRE_STAGE=true
+fi
+vikunja_pre_stage_cleanup() {
+    local _rc=$?
+    trap - EXIT INT TERM
+    set +e
+    rm -rf -- "${TMP_WORK:-}"
+    if [[ "${VIKUNJA_STOPPED_PRE_STAGE:-false}" == true && "${VIKUNJA_WAS_ACTIVE_PRE_STAGE:-false}" == true ]]; then
+        af_logged systemctl restart "$SERVICE_NAME" || true
+    fi
+    exit "$_rc"
+}
+trap vikunja_pre_stage_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+stop_systemd_unit "$SERVICE_NAME"
+VIKUNJA_STOPPED_PRE_STAGE=true
+
+# Collect all configured managed directories deduplicated and sorted shortest-path-first
+# (parents before children) so a shared parent that is itself a managed target is always
+# created with vikunja ownership before any deeper child path.
+_raw_managed_dirs=("/var/lib/vikunja")
+if [[ "$VIKUNJA_ROOTPATH_EXPLICIT" == true ]]; then
+    _raw_managed_dirs+=("$VIKUNJA_ROOTPATH")
+fi
+if [[ "$VIKUNJA_FILES_TYPE" == "local" && -n "$VIKUNJA_FILES_DIR" ]]; then
+    _raw_managed_dirs+=("$VIKUNJA_FILES_DIR")
+fi
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    _raw_managed_dirs+=("$(dirname "$VIKUNJA_DB")")
+fi
+mapfile -t VIKUNJA_ORDERED_MANAGED_DIRS < <(python3 -I - "${_raw_managed_dirs[@]}" <<'PYEOF'
+import pathlib, sys
+uniq = list(dict.fromkeys(p for p in sys.argv[1:] if p))
+uniq.sort(key=lambda s: (len(pathlib.PurePosixPath(s).parts), len(s), s))
+for p in uniq:
+    print(p)
+PYEOF
+)
+unset _raw_managed_dirs
+
+_verify_dir_specs=()
+for _mdir in "${VIKUNJA_ORDERED_MANAGED_DIRS[@]}"; do
+    if [[ "$_mdir" == "/var/lib/vikunja" ]]; then
+        _verify_dir_specs+=("0:${_mdir}")
+    elif [[ "$_mdir" == /var/lib/vikunja/* ]] || vikunja_is_init_custom_dir "$_mdir"; then
+        _verify_dir_specs+=("1:${_mdir}")
+    else
+        _verify_dir_specs+=("0:${_mdir}")
+    fi
+done
+_verify_sqlite_db=""
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    _verify_sqlite_db="$VIKUNJA_DB"
+fi
+vikunja_verify_paths_nofollow "$_verify_sqlite_db" "${_verify_dir_specs[@]}"
+unset _verify_dir_specs _verify_sqlite_db _mdir
+
+# Stage new binary under /opt/vikunja (af-vikunja is already stopped) and snapshot SQLite DB (+ -wal/-shm).
+# Define vikunja_rollback_extras before staging and register it immediately after stage_app_archive so
+# any failure during directory creation still cleans up empty run-created dirs in reverse order.
+STAGE_DB_PATH=""
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    STAGE_DB_PATH="$VIKUNJA_DB"
+fi
+AF_ARCHIVE_DATABASE_BACKUP=""
+AF_ARCHIVE_DATABASE_CONFIG=()
+VIKUNJA_CREATED_CLI_SYMLINK=false
+VIKUNJA_CUSTOM_SIDECARS_CAPTURED=false
+
+vikunja_rollback_extras() {
+    local ok=true
+    # Defensive only: TMP_WORK is normally consumed (moved) by stage_app_archive and cleared
+    # before this hook is registered; the shared rollback also removes an unmoved staged dir.
+    if [[ -n "${TMP_WORK:-}" ]]; then
+        rm -rf -- "$TMP_WORK" || ok=false
+    fi
+    if [[ -e "$AF_ARCHIVE_BACKUP/config.yml" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/config.yml" /etc/vikunja/config.yml || ok=false
+    elif [[ "${VIKUNJA_CONFIG_EXISTED:-false}" != true && -e /etc/vikunja/config.yml ]]; then
+        safe_rm_rf /etc/vikunja/config.yml || ok=false
+    fi
+    if [[ "${VIKUNJA_CUSTOM_SIDECARS_CAPTURED:-false}" == true && "${VIKUNJA_DB_TYPE:-sqlite}" == "sqlite" && "${VIKUNJA_DB:-}" != *.db && -n "${VIKUNJA_DB:-}" ]]; then
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/custom-db-wal" "${VIKUNJA_DB}-wal" || ok=false
+        safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/custom-db-shm" "${VIKUNJA_DB}-shm" || ok=false
+    fi
+    if [[ "${VIKUNJA_CREATED_CLI_SYMLINK:-false}" == true && -L /usr/local/bin/vikunja && "$(readlink /usr/local/bin/vikunja 2>/dev/null || true)" == "/opt/vikunja/vikunja" ]]; then
+        rm -f -- /usr/local/bin/vikunja || ok=false
+    fi
+    if (( ${#VIKUNJA_RUN_CREATED_DIRS[@]} > 0 )); then
+        vikunja_rmdir_empty_nofollow "${VIKUNJA_RUN_CREATED_DIRS[@]}" || ok=false
+    fi
+    [[ "$ok" == true ]]
+}
+
+vikunja_stage_err_cleanup() {
+    rm -rf -- "${TMP_WORK:-}"
+    if [[ "${AF_ARCHIVE_STOPPED:-false}" != true && "${VIKUNJA_STOPPED_PRE_STAGE:-false}" == true && "${VIKUNJA_WAS_ACTIVE_PRE_STAGE:-false}" == true ]]; then
+        VIKUNJA_STOPPED_PRE_STAGE=false
+        af_logged systemctl restart "$SERVICE_NAME" || true
+    fi
+}
+
+_had_errtrace=false
+[[ $- == *E* ]] && _had_errtrace=true
+set -E
+trap 'vikunja_stage_err_cleanup' ERR
+stage_app_archive "$TMP_WORK" "/opt/vikunja" "vikunja" "$STAGE_DB_PATH" "$SERVICE_NAME" "." "" ""
+trap - ERR
+[[ "$_had_errtrace" == true ]] || set +E
+VIKUNJA_STOPPED_PRE_STAGE=false
+rm -rf -- "${TMP_WORK:-}"
+TMP_WORK=""
+AF_ARCHIVE_ROLLBACK_HOOK="vikunja_rollback_extras"
+
+# Service is stopped and pre-stage O_NOFOLLOW verification passed. Create managed directories
+# shortest-path-first (parents before children) via dir_fd + O_NOFOLLOW|O_DIRECTORY, handing
+# run-created custom dirs to vikunja immediately and recording created dirs for rollback.
+for _mdir in "${VIKUNJA_ORDERED_MANAGED_DIRS[@]}"; do
+    vikunja_prepare_managed_dir "$_mdir"
+done
+unset _mdir
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    vikunja_secure_sqlite_files_nofollow "$VIKUNJA_DB" false
+fi
+
+# For operator-configured PostgreSQL/MySQL databases, back up the configured target while
+# the service is stopped so rollback_app_archive_update restores it atomically on failure.
+if [[ "$VIKUNJA_DB_TYPE" != "sqlite" ]]; then
+    AF_ARCHIVE_DATABASE_CONFIG=("$VIKUNJA_DB_TYPE" "$VIKUNJA_DB_NAME" "$VIKUNJA_DB_HOST" "$VIKUNJA_DB_USER" "$VIKUNJA_DB_PASS" "")
+    AF_ARCHIVE_DATABASE_BACKUP="${AF_ARCHIVE_BACKUP}/database"
+    if ! af_logged backup_configured_database "$AF_ARCHIVE_DATABASE_BACKUP" "${AF_ARCHIVE_DATABASE_CONFIG[@]}"; then
+        print_error "Cannot back up configured Vikunja ${VIKUNJA_DB_TYPE} database; refusing to migrate."
+        exit 1
+    fi
+fi
+unset VIKUNJA_DB_PASS
+
+if [[ -f /etc/vikunja/config.yml && ! -L /etc/vikunja/config.yml ]]; then
+    cp -a -- /etc/vikunja/config.yml "$AF_ARCHIVE_BACKUP/config.yml"
+fi
+# stage_app_archive automatically snapshots -wal/-shm when the DB path ends in .db;
+# snapshot them explicitly via O_NOFOLLOW fds as well if an operator configured a non-.db SQLite filename.
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" && "$VIKUNJA_DB" != *.db ]]; then
+    vikunja_backup_sqlite_sidecars_nofollow "$VIKUNJA_DB" "$AF_ARCHIVE_BACKUP"
+    VIKUNJA_CUSTOM_SIDECARS_CAPTURED=true
+fi
+
+chmod 0755 /opt/vikunja /opt/vikunja/vikunja
+chown -hRP root:root /opt/vikunja
+
+if [[ -d /usr/local/bin && ! -L /usr/local/bin ]]; then
+    if [[ ! -e /usr/local/bin/vikunja && ! -L /usr/local/bin/vikunja ]]; then
+        ln -s -- /opt/vikunja/vikunja /usr/local/bin/vikunja
+        VIKUNJA_CREATED_CLI_SYMLINK=true
+    elif [[ -L /usr/local/bin/vikunja && "$(readlink /usr/local/bin/vikunja 2>/dev/null || true)" == "/opt/vikunja/vikunja" ]]; then
+        :
+    else
+        log_warn "Leaving existing /usr/local/bin/vikunja untouched because it is not managed by AetherFlow"
+    fi
+fi
+
+queue_app_version /opt/vikunja/.af-version "${VIKUNJA_VERSION}"
+
+report_progress 68 "Configuring /etc/vikunja/config.yml..."
+BASE_DOMAIN=""
+if declare -F get_base_domain >/dev/null 2>&1; then
+    BASE_DOMAIN="$(get_base_domain 2>/dev/null || true)"
+fi
+if [[ -n "$BASE_DOMAIN" && ( "$BASE_DOMAIN" == *$'\n'* || "$BASE_DOMAIN" == *$'\r'* || ! "$BASE_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ) ]]; then
+    BASE_DOMAIN=""
+fi
+
+if [[ ! -s /etc/vikunja/config.yml || "$VIKUNJA_CONFIG_REGENERATE" == true ]]; then
+    # Generate service.secret directly inside Python under umask 077 so the secret
+    # never appears in process argv, environment variables, or installer logs.
+    safe_config_python /etc/vikunja/config.yml "$LISTEN_ADDR" "$BASE_DOMAIN" <<'PYEOF'
+import sys
+
+cfg_path, listen_addr, base_domain = sys.argv[1], sys.argv[2], sys.argv[3]
+jwt_secret = secrets.token_hex(32)
+
+if base_domain:
+    public_url = f"https://vikunja.{base_domain}/"
+    content = (
+        "# AetherFlow managed Vikunja configuration\n"
+        "# Operator edits are preserved across updates (service.interface and managed publicurl are reconciled).\n"
+        "service:\n"
+        f'  interface: "{listen_addr}"\n'
+        f'  publicurl: "{public_url}"  # aetherflow-managed {public_url}\n'
+        "  # service.secret replaces deprecated service.jwtsecret in Vikunja v2.x\n"
+        f'  secret: "{jwt_secret}"\n'
+        '  rootpath: "/var/lib/vikunja"\n'
+        "  enableregistration: false\n"
+        "\n"
+        "database:\n"
+        '  type: "sqlite"\n'
+        '  path: "/var/lib/vikunja/vikunja.db"\n'
+        "\n"
+        "files:\n"
+        '  basepath: "/var/lib/vikunja/files"\n'
+        "\n"
+        "sentry:\n"
+        "  enabled: false\n"
+        "  frontendenabled: false\n"
+        "\n"
+        "metrics:\n"
+        "  enabled: false\n"
+    )
+else:
+    content = (
+        "# AetherFlow managed Vikunja configuration\n"
+        "# Operator edits are preserved across updates (service.interface and managed publicurl are reconciled).\n"
+        "# Note: publicurl is omitted and cors.enable is false because no base domain\n"
+        "# resolved during install (Vikunja requires service.publicurl whenever cors.enable is true).\n"
+        "# Once your domain is configured, uncomment publicurl and set cors.enable to true:\n"
+        "service:\n"
+        f'  interface: "{listen_addr}"\n'
+        '  # publicurl: "https://vikunja.example.com/"\n'
+        "  # service.secret replaces deprecated service.jwtsecret in Vikunja v2.x\n"
+        f'  secret: "{jwt_secret}"\n'
+        '  rootpath: "/var/lib/vikunja"\n'
+        "  enableregistration: false\n"
+        "\n"
+        "cors:\n"
+        "  enable: false  # aetherflow-managed\n"
+        "\n"
+        "database:\n"
+        '  type: "sqlite"\n'
+        '  path: "/var/lib/vikunja/vikunja.db"\n'
+        "\n"
+        "files:\n"
+        '  basepath: "/var/lib/vikunja/files"\n'
+        "\n"
+        "sentry:\n"
+        "  enabled: false\n"
+        "  frontendenabled: false\n"
+        "\n"
+        "metrics:\n"
+        "  enabled: false\n"
+    )
+
+safe_write_text(cfg_path, content, 0o600)
+PYEOF
+else
+    # Preserve operator edits (including service.secret/jwtsecret, custom publicurl, DB, etc.);
+    # reconcile service.interface, and reconcile service.publicurl (+ managed cors.enable) when
+    # publicurl is absent/empty or still matches its AetherFlow-managed value.
+    safe_config_python /etc/vikunja/config.yml "$LISTEN_ADDR" "$BASE_DOMAIN" <<'PYEOF'
+import re, sys
+
+cfg_path, listen_addr, base_domain = sys.argv[1], sys.argv[2], sys.argv[3]
+desired_publicurl = f"https://vikunja.{base_domain}/" if base_domain else ""
+MANAGED_URL_RE = re.compile(r"#\s*aetherflow-managed\s+(\S+)\s*$")
+MANAGED_FLAG_RE = re.compile(r"#\s*aetherflow-managed(?:\s|$)")
+
+def parse_yaml_scalar(raw_val):
+    val = raw_val.strip(" \t")
+    comment = ""
+    if val and val[0] == '"':
+        out = []
+        i = 1
+        n = len(val)
+        while i < n:
+            ch = val[i]
+            if ch == '"':
+                comment = val[i + 1:].strip()
+                return "".join(out), comment
+            if ch == "\\" and i + 1 < n:
+                out.append(val[i + 1])
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out), ""
+    if val and val[0] == "'":
+        out = []
+        i = 1
+        n = len(val)
+        while i < n:
+            ch = val[i]
+            if ch == "'":
+                if i + 1 < n and val[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                comment = val[i + 1:].strip()
+                return "".join(out), comment
+            out.append(ch)
+            i += 1
+        return "".join(out), ""
+    for idx, ch in enumerate(val):
+        if ch == "#" and (idx == 0 or val[idx - 1] in (" ", "\t")):
+            comment = val[idx:].strip()
+            val = val[:idx].rstrip(" \t")
+            break
+    # Unquoted YAML nulls read as "" in yaml.v3/viper (matches parse_yaml_scalar_strict).
+    if val == "~" or val.lower() == "null":
+        val = ""
+    return val, comment
+
+def ensure_nl(lines_list, idx):
+    if 0 <= idx < len(lines_list) and not lines_list[idx].endswith("\n"):
+        lines_list[idx] += "\n"
+
+def is_doc_start(stripped):
+    return stripped == "---" or bool(re.match(r"^---[ \t]+#", stripped))
+
+def is_doc_end(stripped):
+    return stripped == "..." or bool(re.match(r"^\.\.\.[ \t]+#", stripped))
+
+def match_top_section(stripped):
+    m_sec = re.match(r"^([A-Za-z0-9_-]+)\s*:(.*)$", stripped)
+    if not m_sec:
+        return None, None, False, ""
+    orig_key = m_sec.group(1)
+    sec_name = orig_key.lower()
+    sec_after = m_sec.group(2)
+    sec_rest = sec_after.strip(" \t")
+    if not sec_rest or (sec_after[:1] in (" ", "\t") and sec_rest.startswith("#")):
+        return sec_name, orig_key, False, ""
+    if sec_after[:1] in (" ", "\t") or sec_rest.startswith("{"):
+        m_empty = re.fullmatch(r"(?:\{\s*\}|~|null)(?:([ \t]+#.*))?", sec_rest, re.IGNORECASE)
+        if m_empty:
+            return sec_name, orig_key, True, m_empty.group(1) or ""
+    return None, None, False, ""
+
+with ManagedConfig(cfg_path, create_parents=False) as cfg:
+    text = cfg.read_text(max_bytes=512 * 1024)
+    body_text = text[1:] if text.startswith("\ufeff") else text
+    lines = body_text.splitlines(keepends=True)
+
+    # Pass 1: inspect existing publicurl and cors.enable state
+    existing_publicurl = None
+    existing_publicurl_marker = None
+    existing_cors_enable = None
+    existing_cors_managed = False
+
+    cur_sec = None
+    cur_indent = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent_len = len(line) - len(line.lstrip(" \t"))
+        if indent_len == 0:
+            if is_doc_end(stripped):
+                break
+            if is_doc_start(stripped):
+                cur_sec = None
+                cur_indent = None
+                continue
+            cur_sec, _, _, _ = match_top_section(stripped)
+            cur_indent = None
+            continue
+        if cur_sec is None:
+            continue
+        if cur_indent is None:
+            cur_indent = indent_len
+        elif indent_len != cur_indent:
+            continue
+        m_kv = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", stripped)
+        if not m_kv:
+            continue
+        key = m_kv.group(1).lower()
+        val, comment = parse_yaml_scalar(m_kv.group(2))
+        if cur_sec == "service" and key == "publicurl" and existing_publicurl is None:
+            existing_publicurl = val
+            m_mark = MANAGED_URL_RE.search(comment)
+            if m_mark:
+                existing_publicurl_marker = m_mark.group(1)
+        elif cur_sec == "cors" and key == "enable" and existing_cors_enable is None:
+            existing_cors_enable = val.lower()
+            if MANAGED_FLAG_RE.search(comment):
+                existing_cors_managed = True
+
+    reconcile_publicurl = False
+    if desired_publicurl:
+        if existing_publicurl is None or existing_publicurl == "":
+            reconcile_publicurl = True
+        elif existing_publicurl_marker is not None and existing_publicurl == existing_publicurl_marker:
+            if existing_publicurl != desired_publicurl:
+                reconcile_publicurl = True
+
+    reconcile_cors_enable = (
+        reconcile_publicurl
+        and existing_cors_enable == "false"
+        and existing_cors_managed
+    )
+
+    # Pass 2: transform lines safely
+    new_lines = []
+    cur_sec = None
+    service_found = False
+    service_header_idx = None
+    service_indent = "  "
+    child_indent_len = None
+    iface_replaced = False
+    pub_replaced = False
+    cors_replaced = False
+    doc_end_idx = None
+
+    def flush_service_insertions():
+        global iface_replaced, pub_replaced
+        if service_header_idx is None:
+            return
+        ensure_nl(new_lines, service_header_idx)
+        insert_at = service_header_idx + 1
+        if not iface_replaced:
+            new_lines.insert(insert_at, f'{service_indent}interface: "{listen_addr}"\n')
+            insert_at += 1
+            iface_replaced = True
+        if reconcile_publicurl and not pub_replaced:
+            new_lines.insert(insert_at, f'{service_indent}publicurl: "{desired_publicurl}"  # aetherflow-managed {desired_publicurl}\n')
+            pub_replaced = True
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        is_content = bool(stripped) and not stripped.startswith("#")
+        indent_len = len(line) - len(line.lstrip(" \t")) if is_content else None
+
+        if is_content and indent_len == 0:
+            if is_doc_end(stripped):
+                doc_end_idx = idx
+                break
+            if cur_sec == "service":
+                flush_service_insertions()
+            if is_doc_start(stripped):
+                cur_sec = None
+                child_indent_len = None
+                new_lines.append(line)
+                continue
+            sec_name, orig_key, is_empty_inline, comment_tail = match_top_section(stripped)
+            cur_sec = sec_name
+            child_indent_len = None
+            if cur_sec == "service":
+                service_found = True
+                service_header_idx = len(new_lines)
+                if is_empty_inline:
+                    eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                    line = f"{orig_key}:{comment_tail}{eol}"
+            new_lines.append(line)
+            continue
+
+        if cur_sec == "service" and is_content and indent_len > 0:
+            if child_indent_len is None:
+                child_indent_len = indent_len
+                service_indent = line[:indent_len]
+            if indent_len == child_indent_len and re.match(r"^interface\s*:", stripped, re.IGNORECASE):
+                if not iface_replaced:
+                    new_lines.append(f'{line[:indent_len]}interface: "{listen_addr}"\n')
+                    iface_replaced = True
+                continue
+            if reconcile_publicurl and indent_len == child_indent_len and re.match(r"^publicurl\s*:", stripped, re.IGNORECASE):
+                if not pub_replaced:
+                    new_lines.append(f'{line[:indent_len]}publicurl: "{desired_publicurl}"  # aetherflow-managed {desired_publicurl}\n')
+                    pub_replaced = True
+                continue
+
+        if cur_sec == "cors" and reconcile_cors_enable and is_content and indent_len > 0:
+            if child_indent_len is None:
+                child_indent_len = indent_len
+            if indent_len == child_indent_len and re.match(r"^enable\s*:", stripped, re.IGNORECASE):
+                if not cors_replaced:
+                    new_lines.append(f"{line[:indent_len]}enable: true  # aetherflow-managed\n")
+                    cors_replaced = True
+                continue
+
+        new_lines.append(line)
+
+    if cur_sec == "service":
+        flush_service_insertions()
+    elif not service_found:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+        if new_lines and new_lines[-1].strip():
+            new_lines.append("\n")
+        new_lines.append("service:\n")
+        new_lines.append(f'  interface: "{listen_addr}"\n')
+        if desired_publicurl:
+            new_lines.append(f'  publicurl: "{desired_publicurl}"  # aetherflow-managed {desired_publicurl}\n')
+
+    if doc_end_idx is not None:
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+        new_lines.extend(lines[doc_end_idx:])
+
+    updated = "".join(new_lines)
+    if updated != text:
+        cfg.write_text(updated, 0o640)
+PYEOF
+fi
+
+# Set ownership and permissions BEFORE invoking the Vikunja CLI as the vikunja service user.
+if [[ ! -d /etc/vikunja || -L /etc/vikunja || ! -f /etc/vikunja/config.yml || -L /etc/vikunja/config.yml ]]; then
+    print_error "Refusing unsafe Vikunja configuration path under /etc/vikunja."
+    exit 1
+fi
+chown -h root:vikunja /etc/vikunja /etc/vikunja/config.yml
+chmod 0750 /etc/vikunja
+chmod 0640 /etc/vikunja/config.yml
+
+if [[ ! -d /var/lib/vikunja || -L /var/lib/vikunja ]]; then
+    print_error "Refusing unsafe Vikunja state directory: /var/lib/vikunja"
+    exit 1
+fi
+chown -hRP vikunja:vikunja /var/lib/vikunja
+vikunja_ensure_dir_nofollow "/var/lib/vikunja" false true 0750 "vikunja:vikunja"
+if [[ "$VIKUNJA_FILES_TYPE" == "local" && -n "$VIKUNJA_FILES_DIR" && ( "$VIKUNJA_FILES_DIR" == "/var/lib/vikunja" || "$VIKUNJA_FILES_DIR" == /var/lib/vikunja/* ) ]]; then
+    vikunja_ensure_dir_nofollow "$VIKUNJA_FILES_DIR" false true 0750 "vikunja:vikunja"
+fi
+# Never chown -R outside /var/lib/vikunja; only set non-recursive ownership/mode on custom
+# directories that did not exist at pre-flight and were created by this run.
+if (( ${#VIKUNJA_INIT_CUSTOM_DIRS[@]} > 0 )); then
+    for _custom_dir in "${VIKUNJA_INIT_CUSTOM_DIRS[@]}"; do
+        vikunja_ensure_dir_nofollow "$_custom_dir" false true 0750 "vikunja:vikunja"
+    done
+fi
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    vikunja_secure_sqlite_files_nofollow "$VIKUNJA_DB" true
+fi
+
+# Invoke Vikunja user CLI commands that prompt via golang.org/x/term.ReadPassword
+# as the vikunja service user under an isolated PTY and minimal allowlist environment.
+# Password is read from fd 3 so it never appears in argv, process env, or logs.
+vikunja_run_password_cli() {
+    local expected_success="$1" timeout_secs="$2"
+    shift 2
+    local -a _env_args=(
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        "HOME=/var/lib/vikunja"
+        "TMPDIR=/tmp"
+    )
+    if [[ -n "${LANG:-}" ]]; then
+        _env_args+=("LANG=${LANG}")
+    elif [[ -z "${LC_ALL:-}" ]]; then
+        _env_args+=("LANG=C.UTF-8")
+    fi
+    [[ -n "${LC_ALL:-}" ]] && _env_args+=("LC_ALL=${LC_ALL}")
+    [[ -n "${TZ:-}" ]] && _env_args+=("TZ=${TZ}")
+
+    python3 -I - "$expected_success" "$timeout_secs" \
+        runuser -u vikunja -- env -i "${_env_args[@]}" "$@" 3< <(printf '%s' "${VIKUNJA_ADMIN_PASS:-}") <<'PYEOF'
+import errno, os, pty, select, signal, subprocess, sys, termios, time
+
+with os.fdopen(3, "rb") as pw_fd:
+    password = pw_fd.read().decode("utf-8")
+
+if (
+    not password
+    or password != password.strip()
+    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in password)
+    or len(password.encode("utf-8")) > 72
+):
+    sys.stderr.write("Invalid Vikunja admin password for PTY provisioning.\n")
+    sys.exit(1)
+
+expected_success = sys.argv[1]
+timeout_secs = float(sys.argv[2])
+cmd = sys.argv[3:]
+if not expected_success or not cmd:
+    sys.exit(1)
+
+# Minimal allowlist env for runuser (vikunja itself also runs under env -i).
+popen_env = {
+    "PATH": os.environ.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/var/lib/vikunja",
+    "TMPDIR": "/tmp",
+}
+for key in ("LANG", "LC_ALL", "TZ"):
+    val = os.environ.get(key)
+    if val:
+        popen_env[key] = val
+if "LANG" not in popen_env and "LC_ALL" not in popen_env:
+    popen_env["LANG"] = "C.UTF-8"
+
+master_fd, slave_fd = pty.openpty()
+try:
+    attrs = termios.tcgetattr(slave_fd)
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+except termios.error:
+    pass
+
+proc = subprocess.Popen(
+    cmd,
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    cwd="/var/lib/vikunja",
+    close_fds=True,
+    start_new_session=True,
+    env=popen_env,
+)
+os.close(slave_fd)
+
+buf = ""
+raw_out = ""
+sent = 0
+deadline = time.monotonic() + timeout_secs
+
+def consume_chunk(chunk):
+    global buf, raw_out, sent
+    text = chunk.decode("utf-8", errors="replace")
+    redacted = text.replace(password, "[REDACTED]")
+    sys.stdout.write(redacted)
+    sys.stdout.flush()
+    raw_out = (raw_out + text)[-65536:]
+    buf = (buf + text)[-4096:]
+    lower_buf = buf.lower()
+    if sent == 0 and "enter password" in lower_buf:
+        os.write(master_fd, (password + "\n").encode("utf-8"))
+        sent = 1
+        buf = ""
+    elif sent == 1 and "confirm password" in lower_buf:
+        os.write(master_fd, (password + "\n").encode("utf-8"))
+        sent = 2
+        buf = ""
+
+def kill_proc_group(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        try:
+            p.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+try:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            kill_proc_group(proc)
+            sys.stderr.write("Timed out waiting for Vikunja CLI password prompt.\n")
+            sys.exit(1)
+        rlist, _, _ = select.select([master_fd], [], [], min(0.25, remaining))
+        if rlist:
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            consume_chunk(chunk)
+        elif proc.poll() is not None:
+            # Drain any trailing output already buffered in the PTY before closing.
+            while True:
+                rlist2, _, _ = select.select([master_fd], [], [], 0.05)
+                if not rlist2:
+                    break
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                consume_chunk(chunk)
+            break
+    # The PTY reports EIO as soon as the child closes stdio, which can be before it has exited
+    # (runuser/PAM session close, CLI shutdown hooks). Let it finish before any kill.
+    try:
+        proc.wait(timeout=max(1.0, min(10.0, deadline - time.monotonic())))
+    except subprocess.TimeoutExpired:
+        kill_proc_group(proc)
+        sys.stderr.write("Timed out waiting for Vikunja CLI to exit.\n")
+        sys.exit(1)
+finally:
+    if proc.poll() is None:
+        kill_proc_group(proc)
+    try:
+        os.close(master_fd)
+    except OSError:
+        pass
+
+rc = proc.wait(timeout=10)
+lower_out = raw_out.lower()
+mismatch = "passwords don't match" in lower_out
+success_seen = expected_success.lower() in lower_out
+if rc != 0 or sent != 2 or mismatch or not success_seen:
+    sys.stderr.write(
+        f"Vikunja CLI password provisioning failed "
+        f"(rc={rc}, prompts_answered={sent}, mismatch={mismatch}, success_seen={success_seen}).\n"
+    )
+    sys.exit(1)
+sys.exit(0)
+PYEOF
+}
+
+# Verify external-DB users via `vikunja user list` as the vikunja service user under env -i.
+# Returns "<total_users>\n<target_user_exists_0_or_1>".
+vikunja_cli_user_stats() {
+    local target_user="${1:-}" timeout_secs="$VIKUNJA_PTY_TIMEOUT"
+    local -a _env_args=(
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        "HOME=/var/lib/vikunja"
+        "TMPDIR=/tmp"
+    )
+    if [[ -n "${LANG:-}" ]]; then
+        _env_args+=("LANG=${LANG}")
+    elif [[ -z "${LC_ALL:-}" ]]; then
+        _env_args+=("LANG=C.UTF-8")
+    fi
+    [[ -n "${LC_ALL:-}" ]] && _env_args+=("LC_ALL=${LC_ALL}")
+    [[ -n "${TZ:-}" ]] && _env_args+=("TZ=${TZ}")
+
+    python3 -I - "$target_user" "$timeout_secs" \
+        runuser -u vikunja -- env -i "${_env_args[@]}" \
+        /opt/vikunja/vikunja --config /etc/vikunja/config.yml user list <<'PYEOF'
+import os, signal, subprocess, sys
+
+target_user = sys.argv[1]
+timeout_secs = float(sys.argv[2])
+cmd = sys.argv[3:]
+
+popen_env = {
+    "PATH": os.environ.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/var/lib/vikunja",
+    "TMPDIR": "/tmp",
+}
+for key in ("LANG", "LC_ALL", "TZ"):
+    val = os.environ.get(key)
+    if val:
+        popen_env[key] = val
+if "LANG" not in popen_env and "LC_ALL" not in popen_env:
+    popen_env["LANG"] = "C.UTF-8"
+
+proc = subprocess.Popen(
+    cmd,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    cwd="/var/lib/vikunja",
+    close_fds=True,
+    start_new_session=True,
+    env=popen_env,
+)
+try:
+    stdout_bytes, stderr_bytes = proc.communicate(timeout=timeout_secs)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    sys.stderr.write("Timed out running 'vikunja user list'.\n")
+    sys.exit(1)
+
+if proc.returncode != 0:
+    err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
+    if not err_txt:
+        out_lines = [
+            ln.strip() for ln in stdout_bytes.decode("utf-8", errors="replace").splitlines()
+            if ln.strip()
+        ]
+        err_txt = " | ".join(out_lines[-5:])[-500:]
+    sys.stderr.write(f"vikunja user list failed (rc={proc.returncode}): {err_txt}\n")
+    sys.exit(1)
+
+output = stdout_bytes.decode("utf-8", errors="replace")
+header_seen = False
+total = 0
+exists = 0
+for raw_line in output.splitlines():
+    sep = "│" if "│" in raw_line else ("|" if "|" in raw_line else None)
+    if not sep:
+        continue
+    parts = [p.strip() for p in raw_line.split(sep)]
+    if parts and parts[0] == "":
+        parts = parts[1:]
+    if parts and parts[-1] == "":
+        parts = parts[:-1]
+    if len(parts) < 2:
+        continue
+    if not header_seen:
+        if parts[0].lower() == "id" and parts[1].lower() == "username":
+            header_seen = True
+        continue
+    if parts[0].isdigit() and parts[1]:
+        total += 1
+        if target_user and parts[1] == target_user:
+            exists = 1
+
+if not header_seen:
+    sys.stderr.write("vikunja user list produced unexpected output (missing ID/Username table header).\n")
+    sys.exit(1)
+
+print(total)
+print(exists)
+PYEOF
+}
+
+report_progress 78 "Ensuring Vikunja admin account..."
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    if [[ "$VIKUNJA_NEED_SEED" == true ]]; then
+        af_logged vikunja_run_password_cli "User was created successfully." "$VIKUNJA_PTY_TIMEOUT" \
+            /opt/vikunja/vikunja --config /etc/vikunja/config.yml \
+            user create -u "$VIKUNJA_ADMIN_USER" -e "$VIKUNJA_ADMIN_EMAIL"
+        _seed_stats="$(vikunja_sqlite_user_stats "$VIKUNJA_DB" "$VIKUNJA_ADMIN_USER" true)"
+        mapfile -t _seed_stat_lines <<< "$_seed_stats"
+        if (( 10#${_seed_stat_lines[0]:-0} < 1 || 10#${_seed_stat_lines[1]:-0} != 1 )); then
+            print_error "Vikunja admin user '${VIKUNJA_ADMIN_USER}' was not found in ${VIKUNJA_DB} after CLI seeding."
+            exit 1
+        fi
+    elif [[ "$VIKUNJA_ROTATE_EXISTING" == true ]]; then
+        if [[ "$VIKUNJA_SKIP_MISSING_ROTATION" == true ]]; then
+            log_warn "Vikunja user '${VIKUNJA_ADMIN_USER}' does not exist in ${VIKUNJA_DB}; skipping password rotation."
+        else
+            af_logged vikunja_run_password_cli "Password updated successfully." "$VIKUNJA_PTY_TIMEOUT" \
+                /opt/vikunja/vikunja --config /etc/vikunja/config.yml \
+                user reset-password --direct "$VIKUNJA_ADMIN_USER"
+        fi
+    else
+        log_info "Retaining existing Vikunja database credentials at ${VIKUNJA_DB}."
+    fi
+else
+    if ! _ext_pre_stats="$(vikunja_cli_user_stats "$VIKUNJA_ADMIN_USER")"; then
+        print_error "Failed to inspect existing users in configured ${VIKUNJA_DB_TYPE} database via 'vikunja user list'."
+        exit 1
+    fi
+    mapfile -t _ext_pre_lines <<< "$_ext_pre_stats"
+    _ext_pre_total="${_ext_pre_lines[0]:-0}"
+    _ext_pre_target="${_ext_pre_lines[1]:-0}"
+    if (( 10#${_ext_pre_total} == 0 )); then
+        VIKUNJA_NEED_SEED=true
+        vikunja_resolve_admin_email || exit 1
+        if ! vikunja_validate_credentials seed "$VIKUNJA_ADMIN_USER" "$VIKUNJA_ADMIN_EMAIL" < <(printf '%s' "$VIKUNJA_ADMIN_PASS"); then
+            exit 1
+        fi
+        af_logged vikunja_run_password_cli "User was created successfully." "$VIKUNJA_PTY_TIMEOUT" \
+            /opt/vikunja/vikunja --config /etc/vikunja/config.yml \
+            user create -u "$VIKUNJA_ADMIN_USER" -e "$VIKUNJA_ADMIN_EMAIL"
+        if ! _ext_seed_stats="$(vikunja_cli_user_stats "$VIKUNJA_ADMIN_USER")"; then
+            print_error "Failed to verify seeded Vikunja admin user in ${VIKUNJA_DB_TYPE} database via 'vikunja user list'."
+            exit 1
+        fi
+        mapfile -t _ext_seed_lines <<< "$_ext_seed_stats"
+        if (( 10#${_ext_seed_lines[0]:-0} < 1 || 10#${_ext_seed_lines[1]:-0} != 1 )); then
+            print_error "Vikunja admin user '${VIKUNJA_ADMIN_USER}' was not found in ${VIKUNJA_DB_TYPE} database after CLI seeding."
+            exit 1
+        fi
+    elif [[ "$VIKUNJA_ROTATE_EXISTING" == true ]]; then
+        if (( 10#${_ext_pre_target} == 1 )); then
+            af_logged vikunja_run_password_cli "Password updated successfully." "$VIKUNJA_PTY_TIMEOUT" \
+                /opt/vikunja/vikunja --config /etc/vikunja/config.yml \
+                user reset-password --direct "$VIKUNJA_ADMIN_USER"
+        else
+            log_warn "Vikunja user '${VIKUNJA_ADMIN_USER}' does not exist in ${VIKUNJA_DB_TYPE} database; skipping password rotation."
+        fi
+    else
+        log_info "Retaining existing Vikunja ${VIKUNJA_DB_TYPE} database credentials."
+    fi
+fi
+unset VIKUNJA_ADMIN_PASS VIKUNJA_EXPLICIT_PASS
+
+# Ensure SQLite DB files created by seeding are strictly 0600 vikunja:vikunja via dir_fd + O_NOFOLLOW.
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    vikunja_secure_sqlite_files_nofollow "$VIKUNJA_DB" true
+fi
+
+RW_PATHS="/var/lib/vikunja"
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    _db_dir="$(dirname "$VIKUNJA_DB")"
+    if [[ "$_db_dir" != "/var/lib/vikunja" && "$_db_dir" != /var/lib/vikunja/* && " ${RW_PATHS} " != *" ${_db_dir} "* ]]; then
+        RW_PATHS="${RW_PATHS} ${_db_dir}"
+    fi
+fi
+if [[ "$VIKUNJA_FILES_TYPE" == "local" && -n "$VIKUNJA_FILES_DIR" && "$VIKUNJA_FILES_DIR" != "/var/lib/vikunja" && "$VIKUNJA_FILES_DIR" != /var/lib/vikunja/* && " ${RW_PATHS} " != *" ${VIKUNJA_FILES_DIR} "* ]]; then
+    RW_PATHS="${RW_PATHS} ${VIKUNJA_FILES_DIR}"
+fi
+if [[ "$VIKUNJA_ROOTPATH_EXPLICIT" == true && "$VIKUNJA_ROOTPATH" != "/var/lib/vikunja" && "$VIKUNJA_ROOTPATH" != /var/lib/vikunja/* && " ${RW_PATHS} " != *" ${VIKUNJA_ROOTPATH} "* ]]; then
+    RW_PATHS="${RW_PATHS} ${VIKUNJA_ROOTPATH}"
+fi
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on ${LISTEN_ADDR}..."
+write_config_file /etc/systemd/system/af-vikunja.service 0644 <<EOF
+[Unit]
+Description=Vikunja To-Do and Project Management Server (AetherFlow Managed)
+Documentation=https://vikunja.io/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vikunja
+Group=vikunja
+WorkingDirectory=/var/lib/vikunja
+RuntimeDirectory=vikunja
+RuntimeDirectoryMode=0750
+ExecStart=/opt/vikunja/vikunja --config /etc/vikunja/config.yml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+LimitNOFILE=65536
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=${RW_PATHS}
+ReadOnlyPaths=/etc/vikunja /opt/vikunja
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+report_progress 92 "Waiting for ${SERVICE_NAME} readiness at /api/v1/info..."
+# Suppress duplicate __AF_READINESS_PROBE__ emission here; finish_app_archive_update emits
+# the single authoritative readiness record once account verification succeeds.
+AF_EMIT_READINESS_RECORD=0 wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$VIKUNJA_READY_TARGET" "$VIKUNJA_READINESS_ATTEMPTS"
+
+# Prove at least one user (and the seeded admin when freshly seeded) exists in the database
+# BEFORE committing version receipts and writing the install lock.
+if [[ "$VIKUNJA_DB_TYPE" == "sqlite" ]]; then
+    _final_stats="$(vikunja_sqlite_user_stats "$VIKUNJA_DB" "$VIKUNJA_ADMIN_USER" true)"
+    mapfile -t _final_stat_lines <<< "$_final_stats"
+    _final_total="${_final_stat_lines[0]:-0}"
+    _final_target="${_final_stat_lines[1]:-0}"
+    if (( 10#${_final_total} < 1 )) || { [[ "$VIKUNJA_NEED_SEED" == true ]] && (( 10#${_final_target} != 1 )); }; then
+        print_error "Refusing to finalize Vikunja install: admin account verification failed in ${VIKUNJA_DB}."
+        exit 1
+    fi
+else
+    if ! _ext_stats="$(vikunja_cli_user_stats "$VIKUNJA_ADMIN_USER")"; then
+        print_error "Refusing to finalize Vikunja install: failed to verify users in ${VIKUNJA_DB_TYPE} database via 'vikunja user list'."
+        exit 1
+    fi
+    mapfile -t _ext_stat_lines <<< "$_ext_stats"
+    _ext_total="${_ext_stat_lines[0]:-0}"
+    _ext_target="${_ext_stat_lines[1]:-0}"
+    if (( 10#${_ext_total} < 1 )) || { [[ "$VIKUNJA_NEED_SEED" == true ]] && (( 10#${_ext_target} != 1 )); }; then
+        print_error "Refusing to finalize Vikunja install: admin account verification failed in configured ${VIKUNJA_DB_TYPE} database."
+        exit 1
+    fi
+    if [[ -n "$VIKUNJA_ADMIN_USER" ]] && (( 10#${_ext_target} == 1 )); then
+        log_info "Verified Vikunja admin user '${VIKUNJA_ADMIN_USER}' exists in ${VIKUNJA_DB_TYPE} database."
+    else
+        log_info "Verified ${_ext_total} existing Vikunja user(s) in ${VIKUNJA_DB_TYPE} database."
+    fi
+fi
+
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$VIKUNJA_READY_TARGET"
+
+# Record any run-created intermediate directories outside /var/lib/vikunja so removepackage-vikunja
+# can report them when DELETE_DATA=true leaves them behind.
+if (( ${#VIKUNJA_RUN_CREATED_INTERMEDIATE_DIRS[@]} > 0 )) && [[ -d /etc/vikunja && ! -L /etc/vikunja ]]; then
+    python3 -I - /etc/vikunja/.af-created-intermediate-dirs "${VIKUNJA_RUN_CREATED_INTERMEDIATE_DIRS[@]}" <<'PYEOF'
+import os, pathlib, stat, sys, tempfile
+
+receipt_path = sys.argv[1]
+new_dirs = sys.argv[2:]
+p = pathlib.PurePosixPath(receipt_path)
+if not receipt_path.startswith("/") or "//" in receipt_path or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+    sys.exit(0)
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+
+cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+try:
+    for comp in p.parts[1:-1]:
+        nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    existing = []
+    try:
+        rfd = os.open(p.parts[-1], file_flags, dir_fd=cur_fd)
+    except FileNotFoundError:
+        rfd = None
+    except OSError:
+        sys.exit(0)
+    if rfd is not None:
+        try:
+            st = os.fstat(rfd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(rfd)
+                sys.exit(0)
+            with os.fdopen(rfd, "rb", closefd=True) as fh:
+                for ln in fh.read(65536).decode("utf-8", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if ln.startswith("/") and "//" not in ln:
+                        existing.append(ln)
+        except OSError:
+            pass
+    merged = list(dict.fromkeys(existing + [d for d in new_dirs if d.startswith("/") and "//" not in d]))
+    if not merged:
+        sys.exit(0)
+    parent_dir = str(p.parent)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".af-intermediate-", dir=parent_dir)
+    try:
+        os.fchmod(tmp_fd, 0o600)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8", closefd=True) as tf:
+            for item in merged:
+                tf.write(item + "\n")
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_name, receipt_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+finally:
+    os.close(cur_fd)
+PYEOF
+fi
+
+commit_app_versions
+chmod 0644 /opt/vikunja/.af-version
+write_lock "${PACKAGE_NAME}"
+AF_ARCHIVE_DATABASE_CONFIG=()
+AF_ARCHIVE_DATABASE_BACKUP=""
+report_progress 100 "Vikunja ${VIKUNJA_VERSION} installed on ${LISTEN_ADDR}."
+log_info "${PACKAGE_NAME} installed successfully"
