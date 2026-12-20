@@ -897,16 +897,17 @@ if ! RELEASE_JSON="$(owncast_trim_release_json "$RELEASE_JSON")"; then
     exit 1
 fi
 
-RELEASE_META="$(OWNCAST_RELEASE_JSON="$RELEASE_JSON" python3 -I - "$OC_ARCH" "$GITHUB_REPOSITORY" <<'PYEOF'
+# Release metadata arrives on fd 3 (never the environment or argv); the heredoc is the program.
+RELEASE_META="$(python3 -I - "$OC_ARCH" "$GITHUB_REPOSITORY" 3<<<"$RELEASE_JSON" <<'PYEOF'
 import json
 import os
 import re
 import sys
 
 oc_arch, repo = sys.argv[1:3]
-raw = os.environ.get("OWNCAST_RELEASE_JSON", "")
 try:
-    release = json.loads(raw)
+    with os.fdopen(3, encoding="utf-8") as fh:
+        release = json.load(fh)
 except Exception as exc:
     sys.stderr.write(f"Invalid GitHub release JSON for {repo}: {exc}\n")
     raise SystemExit(1)
