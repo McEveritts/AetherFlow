@@ -585,6 +585,23 @@ def _install_composer_and_real_git(fixture):
         git_dst.symlink_to(REAL_GIT)
 
 
+def _clear_matrix_git_seed(fixture):
+    """Drop the shared lifecycle matrix's BookStack git seed so this module's own repos are used.
+
+    InstallerFixture("bookstack") seeds vendor-repos/, upstream-bookstack-*/ and app-repos.json
+    for the catalog lifecycle contract; these tests build their own repos at the same paths.
+    """
+    root = fixture.root
+    for name in ("vendor-repos", "upstream-bookstack-2.1.0", "upstream-bookstack-2.2.0"):
+        path = root / name
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+    for name in ("app-repos.json", "app-commits.json"):
+        (root / name).unlink(missing_ok=True)
+
+
 def _seed_real_git_fixture(
     fixture,
     *,
@@ -710,6 +727,7 @@ class BookStackInstallerTests(unittest.TestCase):
         app_symlinks=None,
         vendor_symlinks=None,
     ):
+        _clear_matrix_git_seed(fixture)
         _install_composer_and_real_git(fixture)
         fixture.file("mock-bin/mysql", MYSQL_RECORDER).chmod(0o755)
         fixture.file("mock-bin/mysqldump", MYSQLDUMP_RECORDER).chmod(0o755)
