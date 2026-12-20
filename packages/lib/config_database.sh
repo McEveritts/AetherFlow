@@ -1005,6 +1005,10 @@ af_archive_state_paths_nofollow_ok() {
 import os, stat, sys
 
 trusted = {0, os.geteuid()}
+# Test-only seam (the runner strips TEST_ROOT/AF_FIXTURE_ROOT from real jobs): treat the
+# unprivileged test user like an untrusted service user, as production (always root) does.
+if (os.environ.get("TEST_ROOT") or os.environ.get("AF_FIXTURE_ROOT")) and os.environ.get("AF_TEST_ARCHIVE_UNTRUSTED_EUID") == "1":
+    trusted = {0}
 bad = False
 for raw in sys.argv[1:]:
     if not raw.startswith("/"):
@@ -1017,17 +1021,23 @@ for raw in sys.argv[1:]:
         cur = cur + "/" + part
         try:
             st = os.lstat(cur)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
+            break
+        except OSError as exc:
+            print(f"Refusing application state path that cannot be inspected after service stop: {cur}: {exc.strerror}", file=sys.stderr)
+            bad = True
             break
         if not stat.S_ISLNK(st.st_mode):
             continue
         if index == len(parts) - 1:
             print(f"Refusing symlinked application state path after service stop: {cur}", file=sys.stderr)
             bad = True
-        elif st.st_uid not in trusted:
+            break
+        if st.st_uid not in trusted:
             print(f"Refusing application state path with an untrusted symlinked component after service stop: {cur}", file=sys.stderr)
             bad = True
-        break
+            break
+        # Trusted (operator-owned) ancestor symlink: keep checking the components below it.
 sys.exit(1 if bad else 0)
 PYEOF
 }
