@@ -482,6 +482,45 @@ def _sha(tag: str) -> str:
 
 
 # Exact 37-entry requires_dist from real PyPI Radicale 3.9.3 metadata.
+# Real PyPI requires_dist of Radicale 3.9.2 (3.9.0-3.9.2 depend on libpass, 3.9.3 on passlib).
+REAL_RADICALE_392_REQUIRES_DIST = [
+    "defusedxml",
+    "libpass>=1.9.3",
+    "vobject>=0.9.6",
+    "pytest>=7; extra == \"test\"",
+    "waitress; extra == \"test\"",
+    "bcrypt; extra == \"test\"",
+    "argon2-cffi; extra == \"test\"",
+    "pam; extra == \"test\"",
+    "ldap3; extra == \"test\"",
+    "hypercorn>=0.17; extra == \"test\"",
+    "cheroot>=8.5.0; extra == \"test\"",
+    "pika>=1.1.0; extra == \"test\"",
+    "requests; extra == \"test\"",
+    "hypercorn>=0.17; extra == \"h2\"",
+    "cheroot>=8.5.0; extra == \"cheroot\"",
+    "bcrypt; extra == \"bcrypt\"",
+    "argon2-cffi; extra == \"argon2\"",
+    "ldap3; extra == \"ldap\"",
+    "python_ldap; extra == \"python-ldap\"",
+    "pam; extra == \"pam\"",
+    "pika>=1.1.0; extra == \"rabbitmq\"",
+    "requests; extra == \"oauth2\"",
+    "flake8; extra == \"dev\"",
+    "isort; extra == \"dev\"",
+    "mypy; extra == \"dev\"",
+    "pytest; extra == \"dev\"",
+    "pytest-playwright; extra == \"dev\"",
+    "html5validator; extra == \"dev\"",
+    "requests; extra == \"dev\"",
+    "pytest>=7; extra == \"caldav-test\"",
+    "caldav==3.5.0; python_version >= \"3.10\" and extra == \"caldav-test\"",
+    "caldav-server-tester==1.4.0; python_version >= \"3.10\" and extra == \"caldav-test\"",
+    "icalendar==7.3.0; python_version >= \"3.10\" and extra == \"caldav-test\"",
+    "icalendar-searcher==1.2.0; python_version >= \"3.10\" and extra == \"caldav-test\"",
+    "recurring-ical-events==3.8.2; python_version >= \"3.10\" and extra == \"caldav-test\"",
+]
+
 REAL_RADICALE_393_REQUIRES_DIST = [
     "defusedxml",
     "passlib>=1.9.6",
@@ -567,7 +606,7 @@ def build_default_pypi_catalog(
 ) -> dict:
     """Build deterministic mocked PyPI JSON matching real Radicale 3.9.3 & full closure metadata."""
     rad_vers = {
-        "3.9.2": make_pypi_release("Radicale", "3.9.2", REAL_RADICALE_393_REQUIRES_DIST, ["radicale-3.9.2-py3-none-any.whl"], ">=3.9.0"),
+        "3.9.2": make_pypi_release("Radicale", "3.9.2", REAL_RADICALE_392_REQUIRES_DIST, ["radicale-3.9.2-py3-none-any.whl"], ">=3.9.0"),
         "3.9.3": make_pypi_release("Radicale", "3.9.3", REAL_RADICALE_393_REQUIRES_DIST, ["radicale-3.9.3-py3-none-any.whl"], ">=3.9.0"),
         "3.9.4": make_pypi_release("Radicale", "3.9.4", REAL_RADICALE_393_REQUIRES_DIST, ["radicale-3.9.4-py3-none-any.whl"], ">=3.9.0"),
         "3.10.0rc1": make_pypi_release("Radicale", "3.10.0rc1", REAL_RADICALE_393_REQUIRES_DIST, ["radicale-3.10.0rc1-py3-none-any.whl"], ">=3.9.0"),
@@ -599,6 +638,17 @@ def build_default_pypi_catalog(
                         'cryptography>=43.0.1; extra == "totp"',
                     ],
                     ["passlib-1.9.6-py3-none-any.whl"],
+                    ">=3.9",
+                )
+            },
+        },
+        "libpass": {
+            "latest": "1.9.6",
+            "versions": {
+                "1.9.6": make_pypi_release(
+                    "libpass", "1.9.6",
+                    ["passlib==1.9.6"],
+                    ["libpass-1.9.6-py3-none-any.whl"],
                     ">=3.9",
                 )
             },
@@ -1056,6 +1106,11 @@ class RadicaleInstallerTests(unittest.TestCase):
         with RadicaleFixture() as fx:
             res1 = fx.run_script("install", {"AF_TARGET_VERSION": "3.9.2"})
             self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+            # Real 3.9.2 metadata requires libpass>=1.9.3: the reviewed libpass shim pin resolves
+            # to passlib 1.9.6 (VM drill 20261220-155055-radicale-31207 failed before the pin).
+            req_392 = (fx.root / "last-requirements.txt").read_text(encoding="utf-8")
+            self.assertIn("libpass==1.9.6", req_392)
+            self.assertIn("passlib==1.9.6", req_392)
 
             # Create a root-only 0700 sentinel dir outside /var/lib/radicale.
             sentinel = fx.root / "secret-root-only"
