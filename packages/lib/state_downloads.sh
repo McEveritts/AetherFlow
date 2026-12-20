@@ -762,7 +762,7 @@ verify_download_sha256() {
             print_error "Release metadata file is empty: $AF_RELEASE_JSON_FILE"
             return 1
         fi
-    elif [[ -n "${RELEASE_JSON:-}" ]]; then
+    elif [[ ! -v AF_RELEASE_JSON_FILE && -n "${RELEASE_JSON:-}" ]]; then
         release_metadata="$RELEASE_JSON"
     fi
     if [[ -z "$release_metadata" && "$found" == false && "$source_url" == https://github.com/*/releases/download/* ]]; then
@@ -921,31 +921,41 @@ download_file() {
 # exec in the download (af_logged's python3, curl, sha256sum) fail with E2BIG.
 # Runs in a subshell so its cleanup traps and variable scrubbing stay private.
 download_file_with_release_json() (
-    local release_json="$1" tmp_dir="" tmp=""
+    local release_json="$1" tmp_dir="" tmp="" layer
     shift
-    # Drop every visible layer of the legacy variable: a stale or exported caller
-    # value must be neither read as metadata nor inherited by child processes.
-    while [[ -v RELEASE_JSON ]]; do unset -v RELEASE_JSON 2>/dev/null || break; done
+    # Drop every layer of the legacy variable, including a value-less `local` that
+    # still lets an exported outer value through: a stale or oversized caller value
+    # must not be inherited by child processes. (The set-but-empty
+    # AF_RELEASE_JSON_FILE below also stops download_file reading it.)
+    shopt -u localvar_unset 2>/dev/null || true
+    for layer in 1 2 3 4 5 6 7 8; do
+        declare -p RELEASE_JSON >/dev/null 2>&1 || break
+        unset -v RELEASE_JSON 2>/dev/null || break
+    done
     if [[ -z "$release_json" ]]; then
         AF_RELEASE_JSON_FILE="" download_file "$@"
         return
     fi
+    # Remove the temp file on any exit. On INT/TERM, clean up and re-raise so the
+    # caller sees a signal death, not an ordinary failure it might handle and continue.
     trap 'rm -f -- "${tmp:-}"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap 'trap - EXIT INT TERM; rm -f -- "${tmp:-}"; kill -INT "$BASHPID"' INT
+    trap 'trap - EXIT INT TERM; rm -f -- "${tmp:-}"; kill -TERM "$BASHPID"' TERM
     if [[ -n "${AF_JOB_SCRATCH_DIR:-}" ]]; then
         tmp_dir="$AF_JOB_SCRATCH_DIR"
     else
         tmp_dir="${AF_JOB_SCRATCH_ROOT:-${TMPDIR:-/tmp}}"
-        if [[ ! -e "$tmp_dir" && ! -L "$tmp_dir" ]]; then
-            ( umask 077 && mkdir -p -- "$tmp_dir" ) || return 1
-        fi
+    fi
+    # A trailing slash makes [[ -L ]] look through a symlink, so strip it first.
+    while [[ "$tmp_dir" == */ && "$tmp_dir" != / ]]; do tmp_dir="${tmp_dir%/}"; done
+    if [[ -z "${AF_JOB_SCRATCH_DIR:-}" && ! -e "$tmp_dir" && ! -L "$tmp_dir" ]]; then
+        ( umask 077 && mkdir -p -- "$tmp_dir" ) || return 1
     fi
     if [[ -L "$tmp_dir" || ! -d "$tmp_dir" ]]; then
         print_error "Refusing unsafe scratch directory for release metadata: $tmp_dir"
         return 1
     fi
-    tmp="$(umask 077 && mktemp "${tmp_dir%/}/af-release-json.XXXXXX")" || return 1
+    tmp="$(umask 077 && mktemp -- "${tmp_dir%/}/af-release-json.XXXXXX")" || return 1
     builtin printf '%s' "$release_json" >| "$tmp" || return 1
     AF_RELEASE_JSON_FILE="$tmp" download_file "$@"
 )
