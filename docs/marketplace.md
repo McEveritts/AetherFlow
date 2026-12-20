@@ -361,6 +361,30 @@ The remaining 48 Marketplace packages do not display an **Update channel** selec
 | `fail2ban` | no pre-release track |
 | `filebot` | beta builds are unversioned rolling overwrites; web UI dev builds need Docker |
 | `unmanic` | staging builds are OCI only |
+| `ntfy` | no pre-release builds |
+| `gokapi` | beta track stale since May 2025 (v2.0.0-beta2) |
+| `miniflux` | no pre-release builds; nightly builds are OCI only |
+| `vikunja` | GitHub pre-releases stale since January 2026 (v1.0.0-rc4) |
+| `ollama` | release-candidate tags have no published release assets |
+| `open-webui` | no pre-releases on GitHub; PyPI dev builds are sporadic |
+| `photoprism` | no pre-release builds; preview builds are OCI only |
+| `code-server` | no pre-release builds |
+| `metube` | no pre-release builds |
+| `komga` | no pre-release builds |
+| `kapowarr` | pre-releases stale since January 2024 (`V1.0.0-beta-4`) |
+| `houndarr` | no pre-release builds |
+| `copyparty` | no pre-releases on PyPI or GitHub |
+| `stirling-pdf` | no pre-release builds |
+| `collabora` | CODE APT repository only; no public nightly repository |
+| `readeck` | no pre-releases on Codeberg |
+| `opengist` | no pre-release builds |
+| `changedetection` | no pre-releases on PyPI or GitHub |
+| `dagu` | no server pre-release track (`desktop-stable` is the desktop app) |
+| `olivetin` | pre-releases stale since January 2026 (3000.9.0-beta.3; Stable is at 3000.24) |
+| `glance` | pre-releases stale since August 2024 (`v0.6.0-beta.2`) |
+| `mumble` | distribution APT package; no pre-release track |
+| `tuwunel` | no pre-release builds |
+| `pufferpanel` | v3 release-candidate track ended December 2025; Stable v3.0.x is ahead |
 | `kiwix` | nightly builds are dated tarballs without published checksums |
 | `mediamtx` | no pre-release builds |
 | `owncast` | no pre-release builds |
