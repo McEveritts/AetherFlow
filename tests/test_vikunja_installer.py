@@ -717,11 +717,25 @@ if subcmd == 'list':
             data = [{'id': 1, 'username': 'admin', 'email': 'admin@localhost.localdomain', 'password': 'ext-initial-password'}]
         for item in data:
             rows.append((str(item['id']), item['username'], item['email']))
+    wrap_cols = snap.get('TEST_WRAP_USER_LIST', '') == '1'
     print('┌────┬──────────┬─────────────────────────────┬────────┬────────┬─────────┬──────────────────────┬──────────────────────┐')
     print('│ ID │ USERNAME │ EMAIL                       │ STATUS │ ISSUER │ SUBJECT │ CREATED              │ UPDATED              │')
     print('├────┼──────────┼─────────────────────────────┼────────┼────────┼─────────┼──────────────────────┼──────────────────────┤')
     for uid, uname, uemail in rows:
-        print(f'│ {uid} │ {uname} │ {uemail} │ active │ local │ │ 2026-01-01T00:00:00Z │ 2026-01-01T00:00:00Z │')
+        if wrap_cols and (len(uname) > 30 or len(uemail) > 30):
+            u_chunks = [uname[k:k + 30] for k in range(0, len(uname), 30)] or ['']
+            e_chunks = [uemail[k:k + 30] for k in range(0, len(uemail), 30)] or ['']
+            n_lines = max(len(u_chunks), len(e_chunks))
+            for idx_line in range(n_lines):
+                id_cell = uid if idx_line == 0 else ''
+                u_cell = u_chunks[idx_line] if idx_line < len(u_chunks) else ''
+                e_cell = e_chunks[idx_line] if idx_line < len(e_chunks) else ''
+                st_cell = 'active' if idx_line == 0 else ''
+                is_cell = 'local' if idx_line == 0 else ''
+                ts_cell = '2026-01-01T00:00:00Z' if idx_line == 0 else ''
+                print(f'│ {id_cell:<2} │ {u_cell:<30} │ {e_cell:<30} │ {st_cell:<6} │ {is_cell:<5} │ │ {ts_cell:<20} │ {ts_cell:<20} │')
+        else:
+            print(f'│ {uid} │ {uname} │ {uemail} │ active │ local │ │ 2026-01-01T00:00:00Z │ 2026-01-01T00:00:00Z │')
     print('└────┴──────────┴─────────────────────────────┴────────┴────────┴─────────┴──────────────────────┴──────────────────────┘')
     sys.exit(0)
 
@@ -1048,6 +1062,7 @@ get_base_domain() { printf '%s\n' "${TEST_BASE_DOMAIN-}"; }
             'TEST_PLANT_SYMLINK_SPEC': '',
             'TEST_FAIL_CHOWN_TARGET': '',
             'TEST_FAIL_CHOWN_TOUCH_FILE': '',
+            'TEST_WRAP_USER_LIST': '',
             'MASTER_USER': 'admin',
             'MASTER_PASS': 'initial-master-secret-123',
             'AF_PACKAGE_ACTION': action,
@@ -3735,6 +3750,8 @@ class VikunjaInstallerTests(unittest.TestCase):
         # and reported by removepackage-vikunja on DELETE_DATA=true without purging them.
         fx = VikunjaFixture()
         try:
+            # Mirror real Linux hosts where /srv pre-exists so only inter1 and inter2 are run-created.
+            (fx.root / 'srv').mkdir(mode=0o755, exist_ok=True)
             inter1 = fx.root / 'srv/vk-inter-parent'
             inter2 = inter1 / 'nested'
             custom_files = inter2 / 'files'
@@ -3774,6 +3791,51 @@ class VikunjaInstallerTests(unittest.TestCase):
             self.assertFalse((fx.root / 'etc/vikunja').exists())
         finally:
             fx.close()
+
+        # Round 9 item 3 & 4 assertions: receipt is written AFTER commit_app_versions + write_lock 9>&-
+        # via dir_fd + os.replace(..., src_dir_fd=..., dst_dir_fd=...) and is non-fatal on failure.
+        installer_src = (ROOT / 'packages/package/install/installpackage-vikunja').read_text()
+        self.assertIn('write_lock "${PACKAGE_NAME}" 9>&-', installer_src)
+        idx_commit = installer_src.index('commit_app_versions')
+        idx_lock = installer_src.index('write_lock "${PACKAGE_NAME}" 9>&-')
+        idx_receipt = installer_src.index('/etc/vikunja/.af-created-intermediate-dirs')
+        self.assertLess(idx_commit, idx_lock)
+        self.assertLess(idx_lock, idx_receipt)
+        receipt_block = installer_src[idx_receipt:]
+        self.assertIn('src_dir_fd=cur_fd, dst_dir_fd=cur_fd', receipt_block)
+        self.assertNotIn('tempfile.mkstemp', receipt_block)
+
+        # Non-fatal receipt write failure: pre-planted symlink at .af-created-intermediate-dirs
+        # must warn, leave decoy untouched, and NOT fail or roll back the committed install.
+        fx_warn = VikunjaFixture()
+        try:
+            (fx_warn.root / 'srv').mkdir(mode=0o755, exist_ok=True)
+            inter_dir = fx_warn.root / 'srv/vk-inter-nonfatal'
+            custom_files = inter_dir / 'files'
+            decoy = fx_warn.root / 'tmp/decoy-receipt-target.txt'
+            decoy.write_text('untouched-decoy\n')
+            etc_dir = fx_warn.root / 'etc/vikunja'
+            etc_dir.mkdir(parents=True, exist_ok=True)
+            (etc_dir / '.af-created-intermediate-dirs').symlink_to(decoy)
+            (etc_dir / 'config.yml').write_text(
+                'service:\n'
+                '  interface: "127.0.0.1:8404"\n'
+                '  secret: "' + ('a' * 64) + '"\n'
+                f'  rootpath: "{fx_warn.root}/var/lib/vikunja"\n'
+                'database:\n'
+                '  type: "sqlite"\n'
+                f'  path: "{fx_warn.root}/var/lib/vikunja/vikunja.db"\n'
+                'files:\n'
+                f'  basepath: "{custom_files}"\n'
+            )
+            r_in = fx_warn.run('install')
+            self.assertEqual(r_in.returncode, 0, r_in.stdout + r_in.stderr)
+            self.assertTrue((fx_warn.root / 'install/.vikunja.lock').exists())
+            self.assertEqual((fx_warn.root / 'opt/vikunja/.af-version').read_text().strip(), '2.8.0')
+            self.assertIn('Could not record run-created intermediate directories', r_in.stderr)
+            self.assertEqual(decoy.read_text(), 'untouched-decoy\n')
+        finally:
+            fx_warn.close()
 
         # Symlinked .af-created-intermediate-dirs must not be followed by the remover
         fx_sym = VikunjaFixture()
@@ -3821,10 +3883,291 @@ class VikunjaInstallerTests(unittest.TestCase):
             r = fx.run('install', MASTER_USER='newadmin', MASTER_PASS='unused-pass-123')
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             users = fx.vikunja_users()
-            self.assertEqual([u[0] for u in users], ['existingadmin'])
+            self.assertEqual(users, {'existingadmin': ('existing@example.test', 'hash')})
             self.assertFalse(list((fx.root / 'tmp/scratch').glob('af-vikunja-dbstat-*')))
         finally:
             fx.close()
+
+    def test_round9_sigterm_during_stage_app_archive_restarts_active_service(self):
+        # Round 9 item 1 (L1): SIGTERM delivered inside stage_app_archive after its trap swap
+        # and before its own stop_systemd_unit must restart a previously active af-vikunja
+        # (via AF_ARCHIVE_PRESTOPPED=true) and leave the previous release intact; when af-vikunja
+        # was inactive before the update, SIGTERM must NOT start it.
+        real_mv = shutil.which('mv', path='/usr/bin:/bin')
+        self.assertIsNotNone(real_mv)
+
+        # Sub-case A: active af-vikunja receives SIGTERM during stage_app_archive -> restarted.
+        fx = VikunjaFixture()
+        try:
+            r1 = fx.run('install', TEST_VERSION='2.7.1')
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertTrue((fx.root / 'systemd-state/af-vikunja.active').exists())
+            self.assertEqual((fx.root / 'opt/vikunja/.af-version').read_text().strip(), '2.7.1')
+
+            mock_mv = fx.root / 'mock-bin/mv'
+            mock_mv.write_text(
+                '#!/usr/bin/python3\n'
+                'import os, signal, sys\n'
+                'args = sys.argv[1:]\n'
+                'if "-T" in args and any(a.endswith("/release/prepared") for a in args):\n'
+                '    os.kill(os.getppid(), signal.SIGTERM)\n'
+                '    sys.exit(0)\n'
+                f'os.execv({real_mv!r}, [{real_mv!r}, *args])\n'
+            )
+            mock_mv.chmod(0o755)
+
+            r_sig = fx.run('update', TEST_VERSION='2.8.0')
+            self.assertEqual(r_sig.returncode, 143, r_sig.stdout + r_sig.stderr)
+            self.assertTrue(
+                (fx.root / 'systemd-state/af-vikunja.active').exists(),
+                'Active af-vikunja was left stopped after SIGTERM during stage_app_archive',
+            )
+            self.assertEqual((fx.root / 'opt/vikunja/.af-version').read_text().strip(), '2.7.1')
+            self.assertTrue((fx.root / 'opt/vikunja/vikunja').is_file())
+            self.assertFalse(list((fx.root / 'opt').glob('vikunja.af-backup.*/.af-archive-pending')))
+            self.assertFalse(list((fx.root / 'tmp/scratch').glob('vikunja-work-*')))
+        finally:
+            fx.close()
+
+        # Sub-case B: inactive af-vikunja receives SIGTERM during stage_app_archive -> stays stopped.
+        fx_inact = VikunjaFixture()
+        try:
+            r1 = fx_inact.run('install', TEST_VERSION='2.7.1')
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            (fx_inact.root / 'systemd-state/af-vikunja.active').unlink()
+
+            mock_mv = fx_inact.root / 'mock-bin/mv'
+            mock_mv.write_text(
+                '#!/usr/bin/python3\n'
+                'import os, signal, sys\n'
+                'args = sys.argv[1:]\n'
+                'if "-T" in args and any(a.endswith("/release/prepared") for a in args):\n'
+                '    os.kill(os.getppid(), signal.SIGTERM)\n'
+                '    sys.exit(0)\n'
+                f'os.execv({real_mv!r}, [{real_mv!r}, *args])\n'
+            )
+            mock_mv.chmod(0o755)
+
+            r_sig = fx_inact.run('update', TEST_VERSION='2.8.0')
+            self.assertEqual(r_sig.returncode, 143, r_sig.stdout + r_sig.stderr)
+            self.assertFalse(
+                (fx_inact.root / 'systemd-state/af-vikunja.active').exists(),
+                'Previously inactive af-vikunja must NOT be started on SIGTERM during stage_app_archive',
+            )
+            self.assertEqual((fx_inact.root / 'opt/vikunja/.af-version').read_text().strip(), '2.7.1')
+            self.assertFalse(list((fx_inact.root / 'opt').glob('vikunja.af-backup.*/.af-archive-pending')))
+            self.assertFalse(list((fx_inact.root / 'tmp/scratch').glob('vikunja-work-*')))
+        finally:
+            fx_inact.close()
+
+    def test_round9b_sigterm_during_pre_stage_stop_restarts_active_service(self):
+        # Lead r9 (audit L1): a signal delivered while the pre-stage stop_systemd_unit is
+        # stopping an active af-vikunja must still restart it (the flag is set before the stop).
+        fx = VikunjaFixture()
+        try:
+            r1 = fx.run('install', TEST_VERSION='2.7.1')
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertTrue((fx.root / 'systemd-state/af-vikunja.active').exists())
+            orig_dir = fx.root / 'mock-bin-orig'
+            orig_dir.mkdir()
+            orig = orig_dir / 'systemctl'
+            shutil.copy2(fx.root / 'mock-bin/systemctl', orig)
+            marker = fx.root / 'stop-signalled'
+            (fx.root / 'mock-bin/systemctl').write_text(
+                '#!/usr/bin/python3\n'
+                'import os, pathlib, signal, sys\n'
+                'args = sys.argv[1:]\n'
+                f'marker = pathlib.Path({str(marker)!r})\n'
+                'units = [a for a in args[1:] if not a.startswith("-")]\n'
+                'if args[:1] == ["stop"] and units and units[0].startswith("af-vikunja") and not marker.exists():\n'
+                '    marker.touch()\n'
+                f'    pathlib.Path({str(fx.root / "systemd-state/af-vikunja.active")!r}).unlink(missing_ok=True)\n'
+                '    os.kill(os.getppid(), signal.SIGTERM)\n'
+                '    sys.exit(0)\n'
+                f'os.execv({str(orig)!r}, [{str(orig)!r}, *args])\n'
+            )
+            r_sig = fx.run('update', TEST_VERSION='2.8.0')
+            self.assertTrue(marker.exists(), 'the mocked stop was never reached')
+            self.assertEqual(r_sig.returncode, 143, r_sig.stdout + r_sig.stderr)
+            self.assertTrue(
+                (fx.root / 'systemd-state/af-vikunja.active').exists(),
+                'Active af-vikunja was left stopped after SIGTERM during the pre-stage stop',
+            )
+            self.assertEqual((fx.root / 'opt/vikunja/.af-version').read_text().strip(), '2.7.1')
+        finally:
+            fx.close()
+
+    def test_round9_rollback_rmdir_nonempty_warns_without_incomplete_rollback(self):
+        # Round 9 item 2 (Opus L2): a run-created directory made non-empty before rollback
+        # causes vikunja_rmdir_empty_nofollow to report it; vikunja_rollback_extras must warn
+        # with the leftover path and keep ok=true so rollback completes and restarts af-vikunja.
+        fx = VikunjaFixture()
+        try:
+            r1 = fx.run('install', TEST_VERSION='2.7.1')
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertTrue((fx.root / 'systemd-state/af-vikunja.active').exists())
+
+            (fx.root / 'srv').mkdir(mode=0o755, exist_ok=True)
+            vk_parent = fx.root / 'srv/vk-r9-ne'
+            vk_child = vk_parent / 'files'
+            marker = vk_parent / 'keep.txt'
+            cfg = fx.root / 'etc/vikunja/config.yml'
+            cfg.write_text(
+                'service:\n'
+                '  interface: "127.0.0.1:8404"\n'
+                '  secret: "' + ('b' * 64) + '"\n'
+                f'  rootpath: "{vk_parent}"\n'
+                'database:\n'
+                '  type: "sqlite"\n'
+                f'  path: "{fx.root}/var/lib/vikunja/vikunja.db"\n'
+                'files:\n'
+                f'  basepath: "{vk_child}"\n'
+            )
+            r_fail = fx.run(
+                'update',
+                TEST_VERSION='2.8.0',
+                TEST_FAIL_CHOWN_TARGET=str(vk_child),
+                TEST_FAIL_CHOWN_TOUCH_FILE=str(marker),
+            )
+            self.assertNotEqual(r_fail.returncode, 0)
+            combined = r_fail.stdout + r_fail.stderr
+            self.assertNotIn('incomplete_rollback', combined)
+            self.assertNotIn('incomplete-rollback', combined)
+            self.assertIn('[WARN]', r_fail.stderr)
+            self.assertIn(str(vk_parent), r_fail.stderr)
+            self.assertFalse(list((fx.root / 'opt').glob('vikunja.af-backup.*/.af-archive-pending')))
+            self.assertTrue(
+                (fx.root / 'systemd-state/af-vikunja.active').exists(),
+                'af-vikunja must be restarted after complete rollback even when a run-created dir is non-empty',
+            )
+            self.assertEqual((fx.root / 'opt/vikunja/.af-version').read_text().strip(), '2.7.1')
+            self.assertFalse(vk_child.exists())
+            self.assertTrue(vk_parent.is_dir())
+            self.assertTrue(marker.is_file())
+        finally:
+            fx.close()
+
+    def test_round9_cleanup_restart_warning_and_ambient_release_json_file(self):
+        # Round 9 item 5 (Opus N2): cleanup restart failure logs a warning instead of silent || true.
+        fx_warn = VikunjaFixture()
+        try:
+            r1 = fx_warn.run('install', TEST_VERSION='2.7.1')
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            outside = fx_warn.root / 'tmp/r9-outside'
+            outside.mkdir(parents=True, exist_ok=True)
+            r_fail = fx_warn.run(
+                'update',
+                TEST_VERSION='2.8.0',
+                TEST_FAILURE='restart',
+                TEST_PLANT_SYMLINK_SPEC=f"{fx_warn.root / 'var/lib/vikunja/files'}->{outside}",
+            )
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertIn(
+                'Could not restart af-vikunja; start it manually with: systemctl start af-vikunja',
+                r_fail.stderr,
+            )
+        finally:
+            fx_warn.close()
+
+        # Round 9 item 6 (Gemini L3): ambient RELEASE_JSON_FILE / AF_RELEASE_JSON_FILE in caller env
+        # must not override or poison checksum verification.
+        fx_rel = VikunjaFixture()
+        try:
+            poison = fx_rel.root / 'tmp/poison-release.json'
+            poison.write_text(json.dumps({
+                'tag_name': 'v2.8.0',
+                'assets': [{
+                    'name': 'vikunja-v2.8.0-linux-amd64-full.zip',
+                    'browser_download_url': 'https://github.com/go-vikunja/vikunja/releases/download/v2.8.0/vikunja-v2.8.0-linux-amd64-full.zip',
+                    'digest': 'sha256:' + ('0' * 64),
+                }],
+            }))
+            r_ok = fx_rel.run(
+                'install',
+                RELEASE_JSON_FILE=str(poison),
+                AF_RELEASE_JSON_FILE=str(poison),
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertTrue((fx_rel.root / 'install/.vikunja.lock').exists())
+        finally:
+            fx_rel.close()
+
+    def test_round9_external_db_wrapped_long_username_and_remover_double_slash(self):
+        # Round 9 item 9 (Gemini N3): vikunja user list tablewriter wrapping usernames > 30 chars
+        # across continuation rows must still be matched accurately on external DBs.
+        fx_wrap = VikunjaFixture()
+        try:
+            long_user = 'very_long_operator_username_for_vikunja_extdb'
+            self.assertGreater(len(long_user), 30)
+            (fx_wrap.root / 'external-users.json').write_text('[]')
+            cfg = fx_wrap.root / 'etc/vikunja/config.yml'
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(
+                'service:\n'
+                '  interface: "127.0.0.1:8404"\n'
+                '  secret: "' + ('c' * 64) + '"\n'
+                f'  rootpath: "{fx_wrap.root}/var/lib/vikunja"\n'
+                'database:\n'
+                '  type: "postgres"\n'
+                '  host: "127.0.0.1:5432"\n'
+                '  database: "vikunja_wrap"\n'
+                '  user: "vikunja"\n'
+                '  password: "pg-wrap-password"\n'
+            )
+            r_in = fx_wrap.run(
+                'install',
+                MASTER_USER=long_user,
+                MASTER_PASS='wrap-test-pass-123',
+                TEST_WRAP_USER_LIST='1',
+            )
+            self.assertEqual(r_in.returncode, 0, r_in.stdout + r_in.stderr)
+            self.assertTrue((fx_wrap.root / 'install/.vikunja.lock').exists())
+            ext_users = json.loads((fx_wrap.root / 'external-users.json').read_text())
+            self.assertEqual([u['username'] for u in ext_users], [long_user])
+        finally:
+            fx_wrap.close()
+
+        # Round 9 item 10 (Gemini N2): removepackage-vikunja normalizes leading '//' in
+        # is_under_managed_state so '//var/lib/vikunja/files' is not misreported as outside state.
+        fx_rm = VikunjaFixture()
+        try:
+            cfg = fx_rm.root / 'etc/vikunja/config.yml'
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(
+                'service:\n'
+                f'  rootpath: "/{fx_rm.root}/srv/vikunja-dbl-slash"\n'
+                'database:\n'
+                '  type: "sqlite"\n'
+                f'  path: "/{fx_rm.root}/var/lib/vikunja/vikunja.db"\n'
+                'files:\n'
+                f'  basepath: "/{fx_rm.root}/var/lib/vikunja/files"\n'
+            )
+            r_rm = fx_rm.run('remove', DELETE_DATA='true')
+            self.assertEqual(r_rm.returncode, 0, r_rm.stdout + r_rm.stderr)
+            self.assertNotIn('custom files.basepath=', r_rm.stdout)
+            self.assertNotIn('custom SQLite database.path=', r_rm.stdout)
+            self.assertIn(f'custom service.rootpath={fx_rm.root}/srv/vikunja-dbl-slash', r_rm.stdout)
+        finally:
+            fx_rm.close()
+
+
+class VikunjaCatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "vikunja")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
 
 
 if __name__ == '__main__':

@@ -141,8 +141,14 @@ for line in raw.splitlines():
     if key in ("rootpath", "type", "path", "database", "host", "basepath"):
         sections[cur][key] = unquote(m.group(2))
 
-def is_under_managed_state(path):
+def norm_abs_path(path):
     norm = posixpath.normpath(path)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return norm
+
+def is_under_managed_state(path):
+    norm = norm_abs_path(path)
     return norm == "/var/lib/vikunja" or norm.startswith("/var/lib/vikunja/")
 
 svc = sections.get("service", {})
@@ -151,7 +157,7 @@ files = sections.get("files", {})
 
 raw_rp = svc.get("rootpath", "")
 if raw_rp:
-    rp = posixpath.normpath(raw_rp if posixpath.isabs(raw_rp) else posixpath.join(config_dir, raw_rp))
+    rp = norm_abs_path(raw_rp if posixpath.isabs(raw_rp) else posixpath.join(config_dir, raw_rp))
     if not is_under_managed_state(rp):
         print(f"custom service.rootpath={rp}")
 else:
@@ -161,7 +167,7 @@ files_type = files.get("type", "") or "local"
 if files_type != "s3":
     raw_fb = files.get("basepath", "")
     if raw_fb:
-        fb = posixpath.normpath(raw_fb if posixpath.isabs(raw_fb) else posixpath.join(rp, raw_fb))
+        fb = norm_abs_path(raw_fb if posixpath.isabs(raw_fb) else posixpath.join(rp, raw_fb))
         if not is_under_managed_state(fb):
             print(f"custom files.basepath={fb}")
 
@@ -169,7 +175,7 @@ db_type = db.get("type", "") or "sqlite"
 if db_type == "sqlite":
     raw_dbp = db.get("path", "")
     if raw_dbp:
-        dbp = posixpath.normpath(raw_dbp if posixpath.isabs(raw_dbp) else posixpath.join(rp, raw_dbp))
+        dbp = norm_abs_path(raw_dbp if posixpath.isabs(raw_dbp) else posixpath.join(rp, raw_dbp))
         if not is_under_managed_state(dbp):
             print(f"custom SQLite database.path={dbp}")
 else:

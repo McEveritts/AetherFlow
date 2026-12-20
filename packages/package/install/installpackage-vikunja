@@ -1107,8 +1107,9 @@ VIKUNJA_TAG="v${VIKUNJA_VERSION}"
 VIKUNJA_ASSET="vikunja-${VIKUNJA_TAG}-${VIKUNJA_ARCH}-full.zip"
 VIKUNJA_URL="https://github.com/go-vikunja/vikunja/releases/download/${VIKUNJA_TAG}/${VIKUNJA_ASSET}"
 
-# Fetch GitHub release metadata into a plain (NEVER exported) shell variable so
-# verify_download_sha256 reads it in-process without hitting Linux MAX_ARG_STRLEN (E2BIG).
+# Fetch GitHub release metadata into a plain (NEVER exported) shell variable and pass it
+# to download_file_with_release_json (private temp file) so neither E2BIG nor any ambient
+# RELEASE_JSON_FILE / AF_RELEASE_JSON_FILE can interfere with SHA-256 verification.
 declare +x RELEASE_JSON=""
 RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
     "https://api.github.com/repos/go-vikunja/vikunja/releases/tags/${VIKUNJA_TAG}" 2>/dev/null || true)"
@@ -1129,7 +1130,8 @@ vikunja_cleanup_scratch() {
 }
 trap vikunja_cleanup_scratch EXIT
 
-af_logged download_file "$VIKUNJA_URL" "$TMP_ZIP"
+unset RELEASE_JSON_FILE AF_RELEASE_JSON_FILE
+af_logged download_file_with_release_json "$RELEASE_JSON" "$VIKUNJA_URL" "$TMP_ZIP" "$PACKAGE_NAME"
 unset RELEASE_JSON
 af_extract_zip_archive "$TMP_ZIP" "$TMP_EXTRACT"
 
@@ -1357,10 +1359,12 @@ vikunja_prepare_managed_dir() {
 
 # Remove empty directories created during this run in reverse creation order via dir_fd + O_NOFOLLOW.
 # Never follows symlinks and never touches pre-existing or non-empty directories.
+# Prints any run-created directory paths that could not be removed (e.g. non-empty or OS error)
+# and returns non-zero when any path is left behind so callers can emit a non-fatal warning.
 vikunja_rmdir_empty_nofollow() {
     (( $# > 0 )) || return 0
     python3 -I - "$@" <<'PYEOF'
-import errno, os, pathlib, stat, sys
+import os, pathlib, stat, sys
 
 dir_flags = (
     os.O_RDONLY
@@ -1374,6 +1378,7 @@ root_flags = (
     | getattr(os, "O_CLOEXEC", 0)
 )
 
+left_behind = []
 for target in reversed(sys.argv[1:]):
     if not target or not target.startswith("/") or "//" in target:
         continue
@@ -1383,31 +1388,48 @@ for target in reversed(sys.argv[1:]):
     cur_fd = os.open("/", root_flags)
     try:
         ok = True
+        missing_parent = False
         for comp in p.parts[1:-1]:
             try:
                 nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                ok = False
+                missing_parent = True
+                break
             except OSError:
                 ok = False
                 break
             os.close(cur_fd)
             cur_fd = nxt_fd
         if not ok:
+            if not missing_parent:
+                left_behind.append(target)
             continue
         leaf = p.parts[-1]
         try:
             st = os.lstat(leaf, dir_fd=cur_fd)
+        except FileNotFoundError:
+            continue
         except OSError:
+            left_behind.append(target)
             continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            left_behind.append(target)
             continue
         try:
             os.rmdir(leaf, dir_fd=cur_fd)
-        except OSError as exc:
-            if exc.errno in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY):
-                continue
-            raise
+        except FileNotFoundError:
+            continue
+        except OSError:
+            left_behind.append(target)
+            continue
     finally:
         os.close(cur_fd)
+
+if left_behind:
+    for item in left_behind:
+        print(item)
+    sys.exit(1)
 PYEOF
 }
 
@@ -1775,7 +1797,7 @@ vikunja_pre_stage_cleanup() {
     set +e
     rm -rf -- "${TMP_WORK:-}"
     if [[ "${VIKUNJA_STOPPED_PRE_STAGE:-false}" == true && "${VIKUNJA_WAS_ACTIVE_PRE_STAGE:-false}" == true ]]; then
-        af_logged systemctl restart "$SERVICE_NAME" || true
+        af_logged systemctl restart "$SERVICE_NAME" || print_warn "Could not restart ${SERVICE_NAME}; start it manually with: systemctl start ${SERVICE_NAME}"
     fi
     exit "$_rc"
 }
@@ -1783,8 +1805,10 @@ trap vikunja_pre_stage_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-stop_systemd_unit "$SERVICE_NAME"
+# Mark before stopping: a signal or failure while the stop (or reset-failed) runs must still
+# restart a unit that was active.
 VIKUNJA_STOPPED_PRE_STAGE=true
+stop_systemd_unit "$SERVICE_NAME"
 
 # Collect all configured managed directories deduplicated and sorted shortest-path-first
 # (parents before children) so a shared parent that is itself a managed target is always
@@ -1858,24 +1882,36 @@ vikunja_rollback_extras() {
         rm -f -- /usr/local/bin/vikunja || ok=false
     fi
     if (( ${#VIKUNJA_RUN_CREATED_DIRS[@]} > 0 )); then
-        vikunja_rmdir_empty_nofollow "${VIKUNJA_RUN_CREATED_DIRS[@]}" || ok=false
+        local _leftover_dirs=""
+        if ! _leftover_dirs="$(vikunja_rmdir_empty_nofollow "${VIKUNJA_RUN_CREATED_DIRS[@]}")"; then
+            if [[ -n "$_leftover_dirs" ]]; then
+                _leftover_dirs="${_leftover_dirs//$'\n'/, }"
+                print_warn "Could not remove run-created Vikunja directories during rollback (left behind): ${_leftover_dirs}"
+            else
+                print_warn "Could not remove run-created Vikunja directories during rollback: ${VIKUNJA_RUN_CREATED_DIRS[*]}"
+            fi
+        fi
     fi
     [[ "$ok" == true ]]
 }
 
 vikunja_stage_err_cleanup() {
+    # set -E also fires this in command-substitution subshells; act only in the installer shell.
+    (( BASHPID == $$ )) || return 0
     rm -rf -- "${TMP_WORK:-}"
-    if [[ "${AF_ARCHIVE_STOPPED:-false}" != true && "${VIKUNJA_STOPPED_PRE_STAGE:-false}" == true && "${VIKUNJA_WAS_ACTIVE_PRE_STAGE:-false}" == true ]]; then
+    if [[ ( "${AF_ARCHIVE_STOPPED:-false}" != true || "${AF_ARCHIVE_PREVIOUS:-false}" != true ) && "${VIKUNJA_STOPPED_PRE_STAGE:-false}" == true && "${VIKUNJA_WAS_ACTIVE_PRE_STAGE:-false}" == true ]]; then
         VIKUNJA_STOPPED_PRE_STAGE=false
-        af_logged systemctl restart "$SERVICE_NAME" || true
+        af_logged systemctl restart "$SERVICE_NAME" || print_warn "Could not restart ${SERVICE_NAME}; start it manually with: systemctl start ${SERVICE_NAME}"
     fi
 }
 
+AF_ARCHIVE_PRESTOPPED="$VIKUNJA_WAS_ACTIVE_PRE_STAGE"
 _had_errtrace=false
 [[ $- == *E* ]] && _had_errtrace=true
 set -E
 trap 'vikunja_stage_err_cleanup' ERR
 stage_app_archive "$TMP_WORK" "/opt/vikunja" "vikunja" "$STAGE_DB_PATH" "$SERVICE_NAME" "." "" ""
+AF_ARCHIVE_PRESTOPPED=false
 trap - ERR
 [[ "$_had_errtrace" == true ]] || set +E
 VIKUNJA_STOPPED_PRE_STAGE=false
@@ -2545,9 +2581,21 @@ output = stdout_bytes.decode("utf-8", errors="replace")
 header_seen = False
 total = 0
 exists = 0
+cur_user = None
+
+def finish_row():
+    global total, exists, cur_user
+    if cur_user is not None:
+        total += 1
+        if target_user and cur_user == target_user:
+            exists = 1
+        cur_user = None
+
 for raw_line in output.splitlines():
     sep = "│" if "│" in raw_line else ("|" if "|" in raw_line else None)
     if not sep:
+        if header_seen and cur_user is not None:
+            finish_row()
         continue
     parts = [p.strip() for p in raw_line.split(sep)]
     if parts and parts[0] == "":
@@ -2561,9 +2609,16 @@ for raw_line in output.splitlines():
             header_seen = True
         continue
     if parts[0].isdigit() and parts[1]:
-        total += 1
-        if target_user and parts[1] == target_user:
-            exists = 1
+        finish_row()
+        cur_user = parts[1]
+    elif parts[0] == "" and cur_user is not None:
+        # Continuation row for wrapped cells (e.g. tablewriter wrapping usernames > 30 chars).
+        if parts[1]:
+            cur_user += parts[1]
+    else:
+        finish_row()
+
+finish_row()
 
 if not header_seen:
     sys.stderr.write("vikunja user list produced unexpected output (missing ID/Username table header).\n")
@@ -2740,20 +2795,43 @@ fi
 
 finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$VIKUNJA_READY_TARGET"
 
-# Record any run-created intermediate directories outside /var/lib/vikunja so removepackage-vikunja
-# can report them when DELETE_DATA=true leaves them behind.
-if (( ${#VIKUNJA_RUN_CREATED_INTERMEDIATE_DIRS[@]} > 0 )) && [[ -d /etc/vikunja && ! -L /etc/vikunja ]]; then
-    python3 -I - /etc/vikunja/.af-created-intermediate-dirs "${VIKUNJA_RUN_CREATED_INTERMEDIATE_DIRS[@]}" <<'PYEOF'
-import os, pathlib, stat, sys, tempfile
+commit_app_versions
+chmod 0644 /opt/vikunja/.af-version
+write_lock "${PACKAGE_NAME}" 9>&-
+
+# Record any run-created intermediate directories outside /var/lib/vikunja AFTER commit and lock
+# (non-fatal, warning on failure) so removepackage-vikunja can report them on DELETE_DATA=true.
+# Uses an O_NOFOLLOW|O_DIRECTORY fd on /etc/vikunja and fd-relative os.replace (no pathname replace).
+if (( ${#VIKUNJA_RUN_CREATED_INTERMEDIATE_DIRS[@]} > 0 )); then
+    if ! python3 -I - /etc/vikunja/.af-created-intermediate-dirs "${VIKUNJA_RUN_CREATED_INTERMEDIATE_DIRS[@]}" <<'PYEOF'
+import os, pathlib, secrets, stat, sys
 
 receipt_path = sys.argv[1]
+
+
+def _oserror_hook(etype, exc, tb):
+    if issubclass(etype, OSError):
+        sys.stderr.write(f"Cannot safely update {receipt_path}: {exc.strerror or exc}\n")
+        return
+    sys.__excepthook__(etype, exc, tb)
+
+
+sys.excepthook = _oserror_hook
 new_dirs = sys.argv[2:]
 p = pathlib.PurePosixPath(receipt_path)
 if not receipt_path.startswith("/") or "//" in receipt_path or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
-    sys.exit(0)
+    raise SystemExit(f"Unsafe intermediate-dir receipt path: {receipt_path}")
 
 dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+tmp_flags = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+leaf_name = p.parts[-1]
 
 cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
 try:
@@ -2762,52 +2840,75 @@ try:
         os.close(cur_fd)
         cur_fd = nxt_fd
     existing = []
+    rfd = None
     try:
-        rfd = os.open(p.parts[-1], file_flags, dir_fd=cur_fd)
+        rfd = os.open(leaf_name, file_flags, dir_fd=cur_fd)
     except FileNotFoundError:
         rfd = None
-    except OSError:
-        sys.exit(0)
     if rfd is not None:
         try:
             st = os.fstat(rfd)
             if not stat.S_ISREG(st.st_mode):
-                os.close(rfd)
-                sys.exit(0)
+                raise SystemExit(f"Refusing non-regular receipt path: {receipt_path}")
             with os.fdopen(rfd, "rb", closefd=True) as fh:
+                rfd = None
                 for ln in fh.read(65536).decode("utf-8", errors="replace").splitlines():
                     ln = ln.strip()
                     if ln.startswith("/") and "//" not in ln:
                         existing.append(ln)
-        except OSError:
-            pass
+        finally:
+            if rfd is not None:
+                os.close(rfd)
     merged = list(dict.fromkeys(existing + [d for d in new_dirs if d.startswith("/") and "//" not in d]))
     if not merged:
         sys.exit(0)
-    parent_dir = str(p.parent)
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".af-intermediate-", dir=parent_dir)
+    tmp_name = None
+    tmp_fd = None
+    for _ in range(32):
+        cand = f".af-intermediate-{secrets.token_hex(8)}"
+        try:
+            tmp_fd = os.open(cand, tmp_flags, 0o600, dir_fd=cur_fd)
+            tmp_name = cand
+            break
+        except FileExistsError:
+            continue
+    if tmp_fd is None or tmp_name is None:
+        raise SystemExit("Could not allocate temporary intermediate-dir receipt file")
     try:
         os.fchmod(tmp_fd, 0o600)
+        if os.geteuid() == 0:
+            os.fchown(tmp_fd, 0, 0)
         with os.fdopen(tmp_fd, "w", encoding="utf-8", closefd=True) as tf:
+            tmp_fd = None
             for item in merged:
                 tf.write(item + "\n")
             tf.flush()
             os.fsync(tf.fileno())
-        os.replace(tmp_name, receipt_path)
-    except BaseException:
+        os.replace(tmp_name, leaf_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+        tmp_name = None
         try:
-            os.unlink(tmp_name)
+            os.fsync(cur_fd)
         except OSError:
             pass
-        raise
+    finally:
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=cur_fd)
+            except OSError:
+                pass
 finally:
     os.close(cur_fd)
 PYEOF
+    then
+        print_warn "Could not record run-created intermediate directories in /etc/vikunja/.af-created-intermediate-dirs: ${VIKUNJA_RUN_CREATED_INTERMEDIATE_DIRS[*]}"
+    fi
 fi
 
-commit_app_versions
-chmod 0644 /opt/vikunja/.af-version
-write_lock "${PACKAGE_NAME}"
 AF_ARCHIVE_DATABASE_CONFIG=()
 AF_ARCHIVE_DATABASE_BACKUP=""
 report_progress 100 "Vikunja ${VIKUNJA_VERSION} installed on ${LISTEN_ADDR}."
