@@ -323,6 +323,7 @@ The table below lists each package's Nightly selector label and upstream track f
 | **Lidarr** (`lidarr`) | Nightly (develop branch) | GitHub pre-releases (`Lidarr/Lidarr`) — Lidarr develop builds. |
 | **Maintainerr** (`maintainerr`) | Nightly (development branch) | Git branch (`Maintainerr/Maintainerr`, `development`) — Every commit on Maintainerr's development branch. |
 | **McHub** (`mchub`) | Nightly | GitHub pre-releases (`McEveritts/McHub`) — McHub nightly pre-releases. |
+| **Memos** (`memos`) | Nightly (release candidates) | GitHub pre-releases (`usememos/memos`, `-rc.N` tags) — Memos release candidates. |
 | **Mylar3** (`mylar3`) | Nightly (nightly branch) | Git branch (`MylarComics/mylar3`, `nightly`) — Every commit on Mylar3's nightly branch. |
 | **Netdata** (`netdata`) | Nightly (edge) | Official APT edge repository (`repository.netdata.cloud/repos/edge`) — Netdata's nightly edge packages. |
 | **Nextcloud** (`nextcloud`) | Nightly (beta / RC) | GitHub pre-releases (`nextcloud-releases/server`, `alpha`/`beta`/`rc` tags) — Nextcloud beta and release-candidate builds. |
