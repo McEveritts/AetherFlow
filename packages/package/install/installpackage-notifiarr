@@ -316,11 +316,11 @@ else
     report_progress 45 "Resolving latest Notifiarr release from GitHub..."
     if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
         _target_clean="${AF_TARGET_VERSION#[vV]}"
-        RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/Notifiarr/notifiarr/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/Notifiarr/notifiarr/releases/tags/${_target_clean}" 2>/dev/null || true)"
+        NOTIFIARR_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/Notifiarr/notifiarr/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/Notifiarr/notifiarr/releases/tags/${_target_clean}" 2>/dev/null || true)"
     else
-        RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/Notifiarr/notifiarr/releases/latest 2>/dev/null || true)"
+        NOTIFIARR_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/Notifiarr/notifiarr/releases/latest 2>/dev/null || true)"
     fi
-    LATEST_TAG="$(echo "${RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
+    LATEST_TAG="$(echo "${NOTIFIARR_RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
     if [[ -z "${LATEST_TAG}" ]]; then
         if [[ "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
             LATEST_TAG="${AF_TARGET_VERSION:-v0.10.0}"
@@ -330,7 +330,7 @@ else
         fi
     fi
 
-    ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | jq -r \
+    ASSET_URL="$(printf '%s\n' "$NOTIFIARR_RELEASE_JSON" | jq -r \
         --arg binary "notifiarr.${N_GZ_ARCH}.linux.gz" \
         --arg legacy "linux.${N_TAR_ARCH}.tar.gz" \
         '[
@@ -338,7 +338,7 @@ else
             (.assets[]? | select(.name | endswith($legacy)) | .browser_download_url)
         ][0] // empty' || true)"
     if [[ -z "${ASSET_URL}" ]]; then
-        if [[ -z "${RELEASE_JSON}" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
+        if [[ -z "${NOTIFIARR_RELEASE_JSON}" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
             ASSET_URL="https://github.com/Notifiarr/notifiarr/releases/download/${LATEST_TAG}/notifiarr.${N_GZ_ARCH}.linux.gz"
         else
             print_error "No supported Linux release asset for ${ARCH} found in Notifiarr ${LATEST_TAG}"
@@ -370,7 +370,7 @@ else
     TMP_ARCHIVE="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/notifiarr-XXXXXX${TMP_SUFFIX}")"
     trap 'rm -f -- "${TMP_ARCHIVE:-}"; [[ -z "${TMP_DIR:-}" ]] || rm -rf -- "${TMP_DIR}"' EXIT
     TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/notifiarr-extract-XXXXXX")"
-    af_logged download_file "${ASSET_URL}" "${TMP_ARCHIVE}"
+    af_logged download_file_with_release_json "${NOTIFIARR_RELEASE_JSON}" "${ASSET_URL}" "${TMP_ARCHIVE}"
 
     if [[ "${ASSET_FORMAT}" == "tar.gz" ]]; then
         af_validate_tar_archive "${TMP_ARCHIVE}"

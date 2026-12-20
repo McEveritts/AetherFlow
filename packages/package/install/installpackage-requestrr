@@ -71,19 +71,19 @@ esac
 report_progress 45 "Resolving latest ${APP_NAME} release from GitHub..."
 if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
     _target_clean="${AF_TARGET_VERSION#[vV]}"
-    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/thomst08/requestrr/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/thomst08/requestrr/releases/tags/${_target_clean}" 2>/dev/null || true)"
+    REQUESTRR_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/thomst08/requestrr/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/thomst08/requestrr/releases/tags/${_target_clean}" 2>/dev/null || true)"
 else
-    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/thomst08/requestrr/releases/latest 2>/dev/null || true)"
+    REQUESTRR_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/thomst08/requestrr/releases/latest 2>/dev/null || true)"
 fi
-LATEST_TAG="$(echo "${RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
+LATEST_TAG="$(echo "${REQUESTRR_RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
 if [[ -z "${LATEST_TAG}" ]]; then
     print_error "Failed to discover latest GitHub release for thomst08/requestrr"
     exit 1
 fi
-ASSET_URL="$(echo "${RELEASE_JSON}" | jq -r --arg name "requestrr-${R_ARCH}.tar.gz" '.assets[]? | select(.name == $name) | .browser_download_url' | head -n1 || true)"
+ASSET_URL="$(echo "${REQUESTRR_RELEASE_JSON}" | jq -r --arg name "requestrr-${R_ARCH}.tar.gz" '.assets[]? | select(.name == $name) | .browser_download_url' | head -n1 || true)"
 
 if [[ -z "${ASSET_URL}" ]]; then
-    ASSET_URL="$(echo "${RELEASE_JSON}" | jq -r --arg arch "${R_ARCH}" '.assets[]? | select(.name | test($arch + ".*\\.(tar\\.gz|zip)$")) | .browser_download_url' | head -n1 || true)"
+    ASSET_URL="$(echo "${REQUESTRR_RELEASE_JSON}" | jq -r --arg arch "${R_ARCH}" '.assets[]? | select(.name | test($arch + ".*\\.(tar\\.gz|zip)$")) | .browser_download_url' | head -n1 || true)"
 fi
 
 if [[ -z "${ASSET_URL}" ]]; then
@@ -108,7 +108,7 @@ case "${ASSET_PATH,,}" in
         ;;
 esac
 report_progress 65 "Downloading ${APP_NAME} (${LATEST_TAG})..."
-if ! af_logged download_file "${ASSET_URL}" "${TMP_ARCHIVE}"; then
+if ! af_logged download_file_with_release_json "${REQUESTRR_RELEASE_JSON}" "${ASSET_URL}" "${TMP_ARCHIVE}"; then
     rm -rf -- "${TMP_ARCHIVE}" "${TMP_EXTRACT}"
     exit 1
 fi

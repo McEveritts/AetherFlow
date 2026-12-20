@@ -166,7 +166,7 @@ OMBI_URL="https://github.com/Ombi-app/Ombi/releases/download/v${OMBI_VERSION}/${
 report_progress 60 "Downloading and extracting Ombi ${OMBI_VERSION}..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_TAR=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/ombi-XXXXXX.tar.gz")
-RELEASE_JSON="$OMBI_RELEASE_JSON" af_logged download_file "$OMBI_URL" "$TMP_TAR"
+af_logged download_file_with_release_json "$OMBI_RELEASE_JSON" "$OMBI_URL" "$TMP_TAR"
 stage_app_archive "$TMP_TAR" "/opt/Ombi" "Ombi" "/var/lib/ombi" "${PACKAGE_NAME}" "." "/etc/Ombi"
 rm -f "$TMP_TAR"
 chmod 0755 /opt/Ombi/Ombi

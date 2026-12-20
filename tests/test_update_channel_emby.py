@@ -185,7 +185,13 @@ class EmbyUpdateChannelTests(unittest.TestCase):
         deb.write_bytes(payload)
         return deb, hashlib.sha256(payload).hexdigest()
 
-    def _build_releases(self, *, omit_nightly_digest: bool = False):
+    def _build_releases(
+        self,
+        *,
+        omit_nightly_digest: bool = False,
+        nightly_body: str = "",
+        corrupt_nightly_digest: bool = False,
+    ):
         releases = []
         asset_files = {}
         specs = [
@@ -205,15 +211,20 @@ class EmbyUpdateChannelTests(unittest.TestCase):
                 "browser_download_url": f"https://github.com/{REPO}/releases/download/{tag}/{asset_name}",
             }
             if include_digest:
+                if corrupt_nightly_digest and tag == NIGHTLY_VER:
+                    sha = "0" * 64 if sha != "0" * 64 else "1" * 64
                 asset["digest"] = f"sha256:{sha}"
-            releases.append({
+            release_entry = {
                 "tag_name": tag,
                 "name": name,
                 "prerelease": prerelease,
                 "draft": draft,
                 "published_at": published_at,
                 "assets": [asset],
-            })
+            }
+            if nightly_body and tag == NIGHTLY_VER:
+                release_entry["body"] = nightly_body
+            releases.append(release_entry)
         self.fixture.file("mock-github.json", json.dumps({
             "repo": REPO,
             "latest_tag": STABLE_VER,
@@ -314,6 +325,65 @@ class EmbyUpdateChannelTests(unittest.TestCase):
         )
         self.assertNotEqual(no_digest_pinned.returncode, 0)
         self.assertFalse((self.root / "opt/emby-server/.af-version").exists())
+
+    def test_nightly_large_release_json_over_128kib_passes_download_and_checksum(self):
+        # Emby nightly GitHub release payloads exceed Linux MAX_ARG_STRLEN (128 KiB).
+        # Pad the release body past 180 KiB so env-passing RELEASE_JSON="$EMBY_RELEASE_JSON"
+        # would fail with E2BIG when af_logged execs python3 against the real logfile.
+        chunk = "Emby nightly changelog entry with fixes and metadata - "
+        padded_body = (chunk * ((190_000 // len(chunk)) + 1))[:190_000]
+        self._build_releases(nightly_body=padded_body)
+
+        mock_state = json.loads((self.root / "mock-github.json").read_text(encoding="utf-8"))
+        nightly_release = next(r for r in mock_state["releases"] if r["tag_name"] == NIGHTLY_VER)
+        self.assertGreater(
+            len(json.dumps(nightly_release).encode("utf-8")),
+            131_072,
+            "Mocked nightly release JSON must exceed Linux MAX_ARG_STRLEN (131072 bytes)",
+        )
+
+        # Explicitly omit AF_TARGET_VERSION so installpackage-emby selects the latest nightly release.
+        res = self.run_install(
+            AF_UPDATE_CHANNEL="nightly",
+            AF_VERSION_SCHEME="semver",
+            AF_TARGET_VERSION=None,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.receipt(), NIGHTLY_VER)
+
+        # Confirm LOGFILE pointed at a real regular file (af_logged exec'd python3).
+        logfile = self.root / "var/log/aetherflow/install-emby.log"
+        self.assertTrue(logfile.is_file(), "Expected install-emby.log to exist as a real logfile")
+
+        # Confirm the .deb was downloaded and verified using the >128 KiB metadata (no /releases/tags fallback).
+        cmds = [
+            json.loads(line)
+            for line in (self.root / "commands.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        expected_deb_url = f"https://github.com/{REPO}/releases/download/{NIGHTLY_VER}/emby-server-deb_{NIGHTLY_VER}_amd64.deb"
+        curl_urls = [arg for cmd in cmds if cmd and cmd[0] == "curl" for arg in cmd[1:] if arg.startswith("http")]
+        self.assertIn(expected_deb_url, curl_urls)
+        self.assertFalse(
+            any("/releases/tags/" in u for u in curl_urls),
+            f"Expected checksum verification to use RELEASE_JSON_FILE without tag fallback: {curl_urls}",
+        )
+
+        # Confirm temp release metadata files are cleaned up.
+        scratch_dir = self.root / "tmp/aetherflow-scratch"
+        self.assertEqual(list(scratch_dir.glob("af-release-json.*")), [])
+
+        # Negative verification check: wrong digest in the >128 KiB release JSON must fail closed.
+        self._build_releases(nightly_body=padded_body, corrupt_nightly_digest=True)
+        bad = self.run_install(
+            AF_UPDATE_CHANNEL="nightly",
+            AF_VERSION_SCHEME="semver",
+            AF_TARGET_VERSION=None,
+        )
+        self.assertNotEqual(bad.returncode, 0, "Mismatched sha256 digest in >128 KiB release JSON must fail closed")
+        combined = bad.stdout + bad.stderr + logfile.read_text(encoding="utf-8")
+        self.assertIn("SHA-256 digest mismatch", combined)
+        self.assertEqual(list(scratch_dir.glob("af-release-json.*")), [])
 
 
 if __name__ == "__main__":

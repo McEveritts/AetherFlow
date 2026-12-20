@@ -92,7 +92,7 @@ EMBY_URL="https://github.com/MediaBrowser/Emby.Releases/releases/download/${EMBY
 report_progress 50 "Downloading Emby Server ${EMBY_VERSION}..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_DEB=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/emby-XXXXXX.deb")
-RELEASE_JSON="$EMBY_RELEASE_JSON" af_logged download_file "$EMBY_URL" "$TMP_DEB"
+af_logged download_file_with_release_json "$EMBY_RELEASE_JSON" "$EMBY_URL" "$TMP_DEB"
 
 report_progress 75 "Installing Emby Server package..."
 if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then

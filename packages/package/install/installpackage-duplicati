@@ -110,7 +110,7 @@ trap 'exit 143' TERM
 
 
 report_progress 45 "Resolving Duplicati release..."
-RELEASE_JSON=""
+DUP_RELEASE_JSON=""
 DUP_EXPECTED_DEB_VER=""
 if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
     DUP_TAG_PATTERN='^v[0-9]+(\.[0-9]+){3}_canary_[0-9]{4}-[0-9]{2}-[0-9]{2}$'
@@ -124,24 +124,24 @@ if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
         _target_suffix="${BASH_REMATCH[3]:-}"
         DUP_EXPECTED_DEB_VER="$_target_base"
         if [[ -n "$_target_suffix" ]]; then
-            RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/${_target_clean}" 2>/dev/null || true)"
+            DUP_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/${_target_clean}" 2>/dev/null || true)"
         fi
-        if [[ -z "$RELEASE_JSON" ]]; then
+        if [[ -z "$DUP_RELEASE_JSON" ]]; then
             _escaped_base="${_target_base//./\\.}"
-            RELEASE_JSON="$(af_github_latest_release_json "duplicati/duplicati" "^v?${_escaped_base}_canary_[0-9]{4}-[0-9]{2}-[0-9]{2}$" 2>/dev/null || true)"
+            DUP_RELEASE_JSON="$(af_github_latest_release_json "duplicati/duplicati" "^v?${_escaped_base}_canary_[0-9]{4}-[0-9]{2}-[0-9]{2}$" 2>/dev/null || true)"
         fi
     else
-        RELEASE_JSON="$(af_github_latest_release_json "duplicati/duplicati" "$DUP_TAG_PATTERN" 2>/dev/null || true)"
+        DUP_RELEASE_JSON="$(af_github_latest_release_json "duplicati/duplicati" "$DUP_TAG_PATTERN" 2>/dev/null || true)"
     fi
 else
     if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
         _target_clean="${AF_TARGET_VERSION#[vV]}"
-        RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/${_target_clean}" 2>/dev/null || true)"
+        DUP_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/duplicati/duplicati/releases/tags/${_target_clean}" 2>/dev/null || true)"
     else
-        RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/duplicati/duplicati/releases/latest 2>/dev/null || true)"
+        DUP_RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 https://api.github.com/repos/duplicati/duplicati/releases/latest 2>/dev/null || true)"
     fi
 fi
-LATEST_TAG="$(echo "${RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
+LATEST_TAG="$(echo "${DUP_RELEASE_JSON}" | jq -r '.tag_name // empty' || true)"
 ARCH="$(dpkg --print-architecture)"
 case "${ARCH}" in
     amd64) D_ARCH="linux-x64" ;;
@@ -199,7 +199,7 @@ if [[ -n "$LATEST_TAG" ]]; then
             (.assets[]? | select(.name | endswith($arch + "-cli.deb"))),
             (.assets[]? | select(.name | endswith("_all.deb")))
         ).browser_download_url // empty
-    ' <<< "$RELEASE_JSON")"
+    ' <<< "$DUP_RELEASE_JSON")"
     if [[ -z "$DEB_URL" ]]; then
         print_error "No compatible Duplicati .deb asset found for architecture ${ARCH} (${D_ARCH}) in release ${LATEST_TAG}"
         exit 1
@@ -214,13 +214,13 @@ else
     feed_asset="$(duplicati_feed_asset)" || _dup_feed_rc=$?
     if [[ "$_dup_feed_rc" -eq 0 ]]; then
         read -r LATEST_TAG DEB_URL DEB_SHA256 <<< "$feed_asset"
-        RELEASE_JSON=""
+        DUP_RELEASE_JSON=""
         if [[ "$UPDATE_CHANNEL" == "nightly" && -z "$DUP_EXPECTED_DEB_VER" ]]; then
             if [[ "$LATEST_TAG" =~ ^v?([0-9]+(\.[0-9]+){3})_canary_[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
                 DUP_EXPECTED_DEB_VER="${BASH_REMATCH[1]}"
             fi
         fi
-    elif [[ "$UPDATE_CHANNEL" != "nightly" && "$_dup_feed_rc" -eq 2 && -z "$RELEASE_JSON" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
+    elif [[ "$UPDATE_CHANNEL" != "nightly" && "$_dup_feed_rc" -eq 2 && -z "$DUP_RELEASE_JSON" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
         LATEST_TAG="${AF_TARGET_VERSION:-v2.0.8.1-2.0.8.1_beta_2024-05-07}"
         DEB_URL="https://github.com/duplicati/duplicati/releases/download/${LATEST_TAG}/duplicati_${LATEST_TAG#v}_all.deb"
     else
@@ -232,7 +232,7 @@ fi
 report_progress 65 "Downloading Duplicati package (${LATEST_TAG})..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_DEB="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/duplicati-XXXXXX.deb")"
-af_logged download_file "$DEB_URL" "$TMP_DEB" "$PACKAGE_NAME" "$DEB_SHA256"
+af_logged download_file_with_release_json "$DUP_RELEASE_JSON" "$DEB_URL" "$TMP_DEB" "$PACKAGE_NAME" "$DEB_SHA256"
 
 report_progress 75 "Installing Duplicati deb package..."
 if [[ "$RUNTIME_HAD_PREVIOUS" -eq 1 ]]; then
