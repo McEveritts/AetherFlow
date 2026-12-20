@@ -124,8 +124,9 @@ def common_functions(*names):
         names = tuple(dict.fromkeys((*names, 'prune_app_archive_backups')))
     if 'stop_systemd_unit' in names:
         names = tuple(dict.fromkeys((*names, 'quiesce_services_for_rollback', 'retained_bind_address')))
-    if 'download_file' in names:
-        names = tuple(dict.fromkeys((*names, 'af_prepare_logfile_path', 'af_validate_tar_archive')))
+    if 'download_file' in names or 'download_servarr_archive' in names:
+        names = tuple(dict.fromkeys((*names, 'download_file_with_release_json',
+                                     'af_prepare_logfile_path', 'af_validate_tar_archive')))
     if 'git_checkout_version' in names:
         names = tuple(dict.fromkeys((*names, 'git_stage_exact_revision')))
     if 'af_emit_readiness_record' in names or 'safe_config_python' in names:
