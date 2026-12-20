@@ -1094,6 +1094,10 @@ stage_app_archive() {
     trap 'rollback_app_archive_update $?' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    # Additive (Tier 1 lead): a caller that already stopped "$unit" before staging sets
+    # AF_ARCHIVE_PRESTOPPED=true, so a failure or signal before the stop below still restarts
+    # the previous release on rollback (gated on AF_ARCHIVE_PREVIOUS like the normal path).
+    [[ "${AF_ARCHIVE_PRESTOPPED:-false}" != true ]] || AF_ARCHIVE_STOPPED=true
     export AF_TX_DIR="$AF_ARCHIVE_BACKUP"
     mkdir -m 0700 -- "$AF_TX_DIR/pre_versions" || return 1
     for entry in "$destination" "${AF_ARCHIVE_STATE_PATHS[@]}"; do
