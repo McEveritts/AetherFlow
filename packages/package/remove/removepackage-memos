@@ -449,14 +449,18 @@ for c in raw:
             line += 1
     elif state == COMMENT_ESCAPE:
         # Before systemd v254 (e.g. Debian 12 = v252, Ubuntu 22.04 = v249), a comment
-        # ending in '\' continues onto the next line. Conservatively ignore the next line
-        # on every systemd version and warn (ignoring only ever retains data).
+        # ending in '\' continues onto the next line; on systemd >= 254 it does not (so
+        # the next line can open a multiline quote that swallows later keys). Stop parsing
+        # the remainder of the file for destructive actions and warn so custom data is retained.
         if c in NEWLINE:
             print(
-                f"ENV_WARN\tline {line}\tcomment line ending in backslash continues onto next line on systemd < 254; ignoring continued line"
+                f"ENV_WARN\tline {line}\tcomment line ending in backslash has version-dependent continuation semantics across systemd versions; stopping parse of remaining lines and retaining custom data"
             )
-            state = COMMENT
-            line += 1
+            state = PRE_KEY
+            # A key set above may be overridden below; drop everything so no custom path
+            # from this file is acted on (custom data and databases are retained).
+            values.clear()
+            break
         else:
             state = COMMENT
 
@@ -483,9 +487,12 @@ if raw_data:
     norm_data, err = validate_path(raw_data)
     if err:
         data_actions.append(f"DATA_WARN\t{clean_log(raw_data)}\t{err}")
-    elif norm_data == default_data_dir or norm_data.startswith(default_data_dir + "/"):
+    elif norm_data == default_data_dir:
         pass
     else:
+        # Also emit DATA_PURGE_* for custom MEMOS_DATA under /var/lib/memos/<sub> (not equal
+        # to /var/lib/memos) so it is still purged when /var/lib/memos is a mount point or
+        # contains a nested mount.
         derr = validate_dir(norm_data)
         if derr:
             data_actions.append(f"DATA_WARN\t{clean_log(norm_data)}\t{derr}")
