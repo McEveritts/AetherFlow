@@ -1465,7 +1465,11 @@ launch_detached_helper() (
     if [[ -n "$fd_dir" ]]; then
         set +f
         shopt -u failglob 2>/dev/null || true
-        unset GLOBIGNORE
+        local glob_layer
+        for glob_layer in 1 2 3 4 5 6 7 8; do
+            [[ -v GLOBIGNORE ]] || break
+            unset -v GLOBIGNORE 2>/dev/null || break
+        done
         for fd_path in "$fd_dir"/*; do
             fd_num="${fd_path##*/}"
             if [[ "$fd_num" =~ ^[1-9][0-9]*$ && "$fd_num" -gt 2 ]]; then
