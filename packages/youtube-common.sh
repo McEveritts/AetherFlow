@@ -489,7 +489,7 @@ youtube_asset() {
         print_error "Missing trusted download URL or SHA-256 digest for ${asset}."
         return 1
     }
-    RELEASE_JSON="${metadata:-}" download_file "$url" "$output" "${APP_NAME:-${PACKAGE_NAME:-youtube}}" "${digest#sha256:}"
+    download_file_with_release_json "${metadata:-}" "$url" "$output" "${APP_NAME:-${PACKAGE_NAME:-youtube}}" "${digest#sha256:}"
 }
 
 youtube_unit() {

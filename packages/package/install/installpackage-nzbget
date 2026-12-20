@@ -198,7 +198,7 @@ fi
 report_progress 60 "Downloading and installing NZBGet ${NZBGET_VERSION}..."
 mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_RUN=$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/nzbget-XXXXXX.run")
-RELEASE_JSON="$NZBGET_RELEASE_JSON" af_logged download_file "$NZBGET_URL" "$TMP_RUN" "$PACKAGE_NAME" "$NZBGET_SHA256"
+af_logged download_file_with_release_json "$NZBGET_RELEASE_JSON" "$NZBGET_URL" "$TMP_RUN" "$PACKAGE_NAME" "$NZBGET_SHA256"
 BUILD_DIR="$(mktemp -d /opt/.nzbget-build.XXXXXX)"
 trap '[[ -z "${BUILD_DIR:-}" ]] || rm -rf -- "$BUILD_DIR"; rm -f -- "$TMP_RUN"' EXIT
 af_logged sh "$TMP_RUN" --destdir "$BUILD_DIR"

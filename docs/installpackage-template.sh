@@ -56,15 +56,15 @@ ASSET_SUFFIX="linux-${APP_ARCH}.tar.gz"
 report_progress 25 "Resolving the current ${APP_LABEL} release..."
 if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
     _target_clean="${AF_TARGET_VERSION#[vV]}"
-    RELEASE_JSON="$(af_github_curl -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${_target_clean}")"
+    APP_RELEASE_JSON="$(af_github_curl -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/v${_target_clean}" 2>/dev/null || af_github_curl -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${_target_clean}")"
 else
-    RELEASE_JSON="$(af_github_curl -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")"
+    APP_RELEASE_JSON="$(af_github_curl -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")"
 fi
-RELEASE_INFO="$(python3 - "$RELEASE_JSON" "$ASSET_SUFFIX" <<'PYEOF'
+RELEASE_INFO="$(python3 -I -c '
 import json, sys
-release = json.loads(sys.argv[1])
+release = json.load(sys.stdin)
 version = release.get("tag_name")
-assets = [asset for asset in release.get("assets", []) if asset.get("name", "").endswith(sys.argv[2])]
+assets = [asset for asset in release.get("assets", []) if asset.get("name", "").endswith(sys.argv[1])]
 if not version or len(assets) != 1:
     raise RuntimeError("Release must have a version and exactly one matching architecture asset")
 url = assets[0].get("browser_download_url", "")
@@ -72,8 +72,7 @@ if not url.startswith("https://") or any(character in url + version for characte
     raise RuntimeError("Invalid release metadata")
 print(version)
 print(url)
-PYEOF
-)"
+' "$ASSET_SUFFIX" <<< "$APP_RELEASE_JSON")"
 APP_VERSION="${RELEASE_INFO%%$'\n'*}"
 DOWNLOAD_URL="${RELEASE_INFO#*$'\n'}"
 
@@ -85,7 +84,7 @@ mkdir -p "$APP_DATA_DIR" "$(dirname "$APP_INSTALL_DIR")" "${AF_JOB_SCRATCH_ROOT:
 TMP_TAR="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/${PACKAGE_NAME}-XXXXXX.tar.gz")"
 trap 'rm -f -- "$TMP_TAR"' EXIT
 report_progress 40 "Downloading and staging ${APP_LABEL}..."
-af_logged download_file "$DOWNLOAD_URL" "$TMP_TAR"
+af_logged download_file_with_release_json "$APP_RELEASE_JSON" "$DOWNLOAD_URL" "$TMP_TAR"
 stage_app_archive "$TMP_TAR" "$APP_INSTALL_DIR" "$APP_LABEL" "$APP_DATA_DIR" "$SERVICE_NAME" "$APP_LABEL"
 chmod 0755 "$APP_BINARY"
 queue_app_version "$APP_INSTALL_DIR/.af-version" "${APP_VERSION#v}"

@@ -189,7 +189,7 @@ fi
 mkdir -p "$SCRATCH_DIR"
 TMP_TAR="$(mktemp "${SCRATCH_DIR}/${PACKAGE_NAME}-XXXXXX.tar.gz")"
 trap 'rm -f -- "${TMP_TAR:-}"' EXIT
-RELEASE_JSON="$MH_RELEASE_JSON" af_logged download_file "$MH_URL" "$TMP_TAR"
+af_logged download_file_with_release_json "$MH_RELEASE_JSON" "$MH_URL" "$TMP_TAR"
 af_validate_tar_archive "$TMP_TAR"
 
 # The release must carry both the server binary and the prebuilt WASM frontend.
