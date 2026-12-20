@@ -509,7 +509,7 @@ BS_DB_USER=""
 BS_APACHE_DETACH_BACKUP=""
 
 cleanup_remove_temp() {
-    [[ -z "${BS_APACHE_DETACH_BACKUP:-}" ]] || rm -rf -- "$BS_APACHE_DETACH_BACKUP"
+    [[ -z "${BS_APACHE_DETACH_BACKUP:-}" ]] || safe_rm_rf "$BS_APACHE_DETACH_BACKUP" || true
 }
 trap cleanup_remove_temp EXIT
 
@@ -754,13 +754,16 @@ PYEOF
         if [[ "$BS_HAS_LEGACY_DATA" == false ]]; then
             safe_rm_rf /var/www/bookstack
         else
-            find -P /var/www/bookstack -mindepth 1 -maxdepth 1 \
-                ! -name .env ! -name storage ! -name public ! -name themes \
-                -exec rm -rf -- {} +
+            # safe_rm_rf per entry keeps the mount-point and symlink-parent refusals.
+            while IFS= read -r -d '' _bs_entry; do
+                safe_rm_rf "$_bs_entry"
+            done < <(find -P /var/www/bookstack -mindepth 1 -maxdepth 1 \
+                ! -name .env ! -name storage ! -name public ! -name themes -print0)
             if [[ -d /var/www/bookstack/public && ! -L /var/www/bookstack/public ]]; then
-                find -P /var/www/bookstack/public -mindepth 1 -maxdepth 1 \
-                    ! -name uploads \
-                    -exec rm -rf -- {} +
+                while IFS= read -r -d '' _bs_entry; do
+                    safe_rm_rf "$_bs_entry"
+                done < <(find -P /var/www/bookstack/public -mindepth 1 -maxdepth 1 \
+                    ! -name uploads -print0)
             fi
         fi
     fi
