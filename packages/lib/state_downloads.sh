@@ -749,15 +749,19 @@ verify_download_sha256() {
         fi
     done
     local release_metadata="" release_repository release_tag
-    if [[ -n "${RELEASE_JSON_FILE:-}" ]]; then
-        if [[ -L "$RELEASE_JSON_FILE" || ! -f "$RELEASE_JSON_FILE" || ! -r "$RELEASE_JSON_FILE" ]]; then
-            print_error "Release metadata file is unavailable: $RELEASE_JSON_FILE"
+    if [[ -n "${AF_RELEASE_JSON_FILE:-}" ]]; then
+        if [[ -L "$AF_RELEASE_JSON_FILE" || ! -f "$AF_RELEASE_JSON_FILE" || ! -r "$AF_RELEASE_JSON_FILE" ]]; then
+            print_error "Release metadata file is unavailable: $AF_RELEASE_JSON_FILE"
             return 1
         fi
-        release_metadata="$(<"$RELEASE_JSON_FILE")" || {
-            print_error "Failed to read release metadata file: $RELEASE_JSON_FILE"
+        release_metadata="$(<"$AF_RELEASE_JSON_FILE")" || {
+            print_error "Failed to read release metadata file: $AF_RELEASE_JSON_FILE"
             return 1
         }
+        if [[ ! "$release_metadata" =~ [^[:space:]] ]]; then
+            print_error "Release metadata file is empty: $AF_RELEASE_JSON_FILE"
+            return 1
+        fi
     elif [[ -n "${RELEASE_JSON:-}" ]]; then
         release_metadata="$RELEASE_JSON"
     fi
@@ -911,39 +915,40 @@ download_file() {
     fi
 }
 
-# Pass GitHub release metadata to download_file via a private temp file instead
-# of a RELEASE_JSON=... env assignment: Linux caps each env entry at
-# MAX_ARG_STRLEN (128 KiB), so large release JSONs trigger E2BIG when external
-# commands (such as af_logged's python3, curl, or sha256sum) exec.
-download_file_with_release_json() {
-    local release_json="$1"
+# Pass GitHub release metadata to download_file through a private temp file
+# (AF_RELEASE_JSON_FILE), never through the environment or argv: Linux caps each
+# env/argv string at MAX_ARG_STRLEN (128 KiB), and larger release JSON makes every
+# exec in the download (af_logged's python3, curl, sha256sum) fail with E2BIG.
+# Runs in a subshell so its cleanup traps and variable scrubbing stay private.
+download_file_with_release_json() (
+    local release_json="$1" tmp_dir="" tmp=""
     shift
-    local +x RELEASE_JSON=""
-    local rc=0
+    # Drop every visible layer of the legacy variable: a stale or exported caller
+    # value must be neither read as metadata nor inherited by child processes.
+    while [[ -v RELEASE_JSON ]]; do unset -v RELEASE_JSON 2>/dev/null || break; done
     if [[ -z "$release_json" ]]; then
-        RELEASE_JSON_FILE="" download_file "$@" || rc=$?
-        return "$rc"
+        AF_RELEASE_JSON_FILE="" download_file "$@"
+        return
     fi
-    local tmp_dir tmp
-    if [[ -n "${AF_JOB_SCRATCH_DIR:-}" && ! -L "${AF_JOB_SCRATCH_DIR}" && -d "${AF_JOB_SCRATCH_DIR}" ]]; then
+    trap 'rm -f -- "${tmp:-}"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ -n "${AF_JOB_SCRATCH_DIR:-}" ]]; then
         tmp_dir="$AF_JOB_SCRATCH_DIR"
     else
         tmp_dir="${AF_JOB_SCRATCH_ROOT:-${TMPDIR:-/tmp}}"
-        if [[ ! -d "$tmp_dir" ]]; then
+        if [[ ! -e "$tmp_dir" && ! -L "$tmp_dir" ]]; then
             ( umask 077 && mkdir -p -- "$tmp_dir" ) || return 1
         fi
     fi
-    tmp_dir="${tmp_dir%/}"
-    [[ -n "$tmp_dir" ]] || tmp_dir="/"
-    tmp="$(umask 077 && mktemp "${tmp_dir}/af-release-json.XXXXXX")" || return 1
-    if ! builtin printf '%s' "$release_json" > "$tmp"; then
-        rm -f -- "$tmp"
+    if [[ -L "$tmp_dir" || ! -d "$tmp_dir" ]]; then
+        print_error "Refusing unsafe scratch directory for release metadata: $tmp_dir"
         return 1
     fi
-    RELEASE_JSON_FILE="$tmp" download_file "$@" || rc=$?
-    rm -f -- "$tmp"
-    return "$rc"
-}
+    tmp="$(umask 077 && mktemp "${tmp_dir%/}/af-release-json.XXXXXX")" || return 1
+    builtin printf '%s' "$release_json" >| "$tmp" || return 1
+    AF_RELEASE_JSON_FILE="$tmp" download_file "$@"
+)
 
 download_servarr_archive() {
     local repo="$1" version="${2#v}" arch="$3" destination="$4"
