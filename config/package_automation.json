@@ -2145,7 +2145,7 @@
       "cat",
       "/opt/owncast/.af-version"
     ],
-    "sandbox_profile": "go",
+    "sandbox_profile": "node",
     "sandbox_rw_paths": [
       "/var/lib/owncast",
       "/tmp"
