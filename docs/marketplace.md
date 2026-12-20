@@ -361,6 +361,14 @@ The remaining 48 Marketplace packages do not display an **Update channel** selec
 | `fail2ban` | no pre-release track |
 | `filebot` | beta builds are unversioned rolling overwrites; web UI dev builds need Docker |
 | `unmanic` | staging builds are OCI only |
+| `kiwix` | nightly builds are dated tarballs without published checksums |
+| `mediamtx` | no pre-release builds |
+| `owncast` | no pre-release builds |
+| `goaccess` | distribution APT package; no pre-release track |
+| `bookstack` | no pre-release builds |
+| `radicale` | no pre-releases on PyPI or GitHub |
+| `nodered` | pre-releases stale since April 2026 (5.0.0-beta.6; npm `next` = `latest`) |
+| `sshwifty` | upstream ships only `-beta-release-prebuild` tags, which are already its Stable track |
 
 ---
 
