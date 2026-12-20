@@ -4,13 +4,16 @@ Linux caps one environment string or argv string at MAX_ARG_STRLEN (128 KiB). Re
 regularly exceeds that (Emby's is ~180 KB), and once it does every command started with it in
 its environment or argv fails with E2BIG ("Argument list too long"). Pass it on stdin
 (`<<< "$X_RELEASE_JSON"`) or with `download_file_with_release_json`, which hands
-`download_file` a private temp file through RELEASE_JSON_FILE.
+`download_file` a private temp file through AF_RELEASE_JSON_FILE.
 
 The scan is deliberately simple and line-based (continuations joined, heredoc bodies and
-comment lines skipped). It flags three shapes:
+comment lines skipped). It flags four shapes:
   a) `RELEASE_JSON=<value> cmd ...`           prefix assignment, exported for the call;
-  b) `NAME="$X_RELEASE_JSON" cmd ...`         any env prefix that carries release JSON;
-  c) `python3|jq|curl|... "$X_RELEASE_JSON"`  release JSON as a command-line argument.
+  b) `NAME="$X_RELEASE_JSON" cmd ...`         any env prefix (or `env NAME=...`) carrying release JSON;
+  c) `python3|jq|curl|... "$X_RELEASE_JSON"`  release JSON as a command-line argument;
+  d) `export|declare -x|local -x ...RELEASE_JSON`  release JSON exported for every later command.
+Known limit: an argument on the closing line of a multi-line `python3 -c '...'` is not tied
+back to its command; keep release JSON on stdin there too.
 """
 
 from pathlib import Path
@@ -27,10 +30,18 @@ _ENV_PREFIX = re.compile(
     rf'(?:{_ASSIGN}\s+)*'
     rf'(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>{_VALUE})?\s+(?P<cmd>[A-Za-z0-9_./-][^\s;&|]*)'
 )
-_RELEASE_JSON_REF = re.compile(r'\$\{?[A-Za-z_][A-Za-z0-9_]*RELEASE_JSON\b|\$\{?RELEASE_JSON\b')
+_RELEASE_JSON_REF = re.compile(r'(?i)\$\{?(?:[a-z0-9_]*_)?release_json\b')
 _ARGV_TRANSPORT = re.compile(
-    r'(?:^|[\s;&|(`!])(?:python3?|jq|curl|node|perl|ruby|env|xargs)\b[^|;&]*?'
-    r'(?:\$\{?[A-Za-z_][A-Za-z0-9_]*RELEASE_JSON\b|\$\{?RELEASE_JSON\b)'
+    r'(?i)(?:^|[\s;&|(`!])(?:python3?|jq|curl|node|perl|ruby|xargs)\b[^|;&]*?'
+    r'\$\{?(?:[a-z0-9_]*_)?release_json\b'
+)
+_ENV_COMMAND = re.compile(
+    r'(?:^|[\s;&|(`!])env\s+(?:-\S+\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*?'
+    r'(?:RELEASE_JSON=|[A-Za-z_][A-Za-z0-9_]*=\S*\$\{?[A-Za-z0-9_]*RELEASE_JSON\b)'
+)
+_EXPORT = re.compile(
+    r'(?:^|[;&|!({`]|\b(?:then|do|else)\b)\s*(?P<cmd>export|declare|typeset|local|readonly)'
+    r'(?P<opts>(?:\s+[-+][A-Za-z]+)*)\s+(?:[^;&|]*\s)?[A-Za-z0-9_]*RELEASE_JSON\b'
 )
 _HERE_STRING = re.compile(r'<<<\s*(?:"(?:[^"\\]|\\.)*"|\'[^\']*\'|\S+)')
 _HEREDOC = re.compile(r'<<(?!<)(-?)\s*([\'"]?)([A-Za-z_][A-Za-z0-9_]*)\2')
@@ -68,8 +79,16 @@ def scan_text(text):
                 hits.append((start, "a", line.strip()))
             elif _RELEASE_JSON_REF.search(match.group("value") or ""):
                 hits.append((start, "b", line.strip()))
+        if _ENV_COMMAND.search(code):
+            hits.append((start, "b", line.strip()))
         if _ARGV_TRANSPORT.search(code):
             hits.append((start, "c", line.strip()))
+        for match in _EXPORT.finditer(code):
+            options = match.group("opts").split()
+            exported = match.group("cmd") == "export" and "-n" not in options
+            exported = exported or any(o.startswith("-") and "x" in o for o in options)
+            if exported:
+                hits.append((start, "d", line.strip()))
     return hits
 
 
@@ -113,11 +132,18 @@ UNSAFE = {
     'RELEASE_INFO="$(python3 - "$RELEASE_JSON" "$ASSET_SUFFIX" <<\'PYEOF\'': "c",
     'jq -n --argjson release "$APP_RELEASE_JSON" \'.release.tag_name\'': "c",
     'RELEASE_JSON="$X" \\\n    af_logged download_file "$URL" "$DEST"': "a",
+    'env RELEASE_JSON="$X" af_logged download_file "$URL" "$DEST"': "b",
+    'META="$release_json" python3 -I - "$URL"': "b",
+    'python3 -I -c "import sys" "$release_json"': "c",
+    'export RELEASE_JSON="$EMBY_RELEASE_JSON"': "d",
+    'export APP_RELEASE_JSON': "d",
+    'declare -x RELEASE_JSON="$X"': "d",
+    'local -rx X_RELEASE_JSON="$1"': "d",
 }
 SAFE = [
     'af_logged download_file_with_release_json "$EMBY_RELEASE_JSON" "$EMBY_URL" "$TMP_DEB"',
     'if ! af_logged download_file_with_release_json "$PNGX_RELEASE_JSON" "$PNGX_URL" "$TMP_XZ"; then',
-    'RELEASE_JSON_FILE="$tmp" download_file "$@" || rc=$?',
+    'AF_RELEASE_JSON_FILE="$tmp" download_file "$@" || rc=$?',
     'local +x RELEASE_JSON=""',
     'local release_metadata="${RELEASE_JSON:-}" release_repository release_tag',
     'RELEASE_JSON="$(af_github_curl -fsSL --max-time 60 "https://api.github.com/repos/${REPO}/releases/latest")"',
@@ -129,6 +155,12 @@ SAFE = [
     "# RELEASE_JSON=\"$X\" af_logged download_file  (comment)",
     "python3 -I - <<'PYEOF'\nAF=\"$RELEASE_JSON\" foo\nrelease = os.environ['X'] + \"$X_RELEASE_JSON\"\nPYEOF",
     'if [[ -z "$X_RELEASE_JSON" ]]; then',
+    'export -n RELEASE_JSON 2>/dev/null || true',
+    'while [[ -v RELEASE_JSON ]]; do unset -v RELEASE_JSON 2>/dev/null || break; done',
+    'local release_json="$1" tmp_dir="" tmp=""',
+    'export AF_RELEASE_JSON_FILE',
+    "builtin printf '%s' \"$release_json\" >| \"$tmp\" || return 1",
+    'download_file_with_release_json "$release_json" "$url" "$destination"',
 ]
 
 
