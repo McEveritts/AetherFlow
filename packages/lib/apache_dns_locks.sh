@@ -1452,6 +1452,26 @@ launch_detached_helper() (
         exec {maintenance_fd}>&-
     fi
     unset AF_MAINTENANCE_GUARD_FD
+    # Close every inherited fd above 2 before detaching so installer lock fds
+    # (such as flock fd 9) cannot outlive the installer and block later runs.
+    local fd_dir="" fd_path="" fd_num=""
+    if [[ -n "${BASHPID:-}" && -d "/proc/${BASHPID}/fd" ]]; then
+        fd_dir="/proc/${BASHPID}/fd"
+    elif [[ -d /proc/self/fd ]]; then
+        fd_dir="/proc/self/fd"
+    elif [[ -d /dev/fd ]]; then
+        fd_dir="/dev/fd"
+    fi
+    if [[ -n "$fd_dir" ]]; then
+        set +f
+        shopt -u failglob 2>/dev/null || true
+        for fd_path in "$fd_dir"/*; do
+            fd_num="${fd_path##*/}"
+            if [[ "$fd_num" =~ ^[1-9][0-9]*$ && "$fd_num" -gt 2 ]]; then
+                exec {fd_num}>&- || true
+            fi
+        done
+    fi
     if command -v setsid >/dev/null 2>&1; then
         setsid -w /bin/bash -c '"$@" </dev/null >/dev/null 2>&1 &' _ "$@" </dev/null >/dev/null 2>&1
     else
