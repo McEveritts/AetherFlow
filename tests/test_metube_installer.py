@@ -1929,6 +1929,7 @@ seed_jellyfin_master_user() { :; }
 
         # 3e. R4-9: If systemd-run STARTS the unit and the inner build fails (pnpm), do NOT fall back to runuser!
         self.reset_logs()
+        (self.root / "var/log/aetherflow/install-metube.log").unlink(missing_ok=True)
         r_inner_fail = self.run_script(
             "reinstall",
             {"AF_TARGET_VERSION": "2026.12.14", "AF_APP_PORT": "18408", "AF_FAIL_STAGE": "pnpm"},
@@ -1936,6 +1937,12 @@ seed_jellyfin_master_user() { :; }
         self.assertNotEqual(r_inner_fail.returncode, 0)
         self.assertEqual(len(self._read_jsonl("systemd-run-invocations.jsonl")), 1)
         self.assertEqual(len(self.runuser_invocations()), 0)
+        # Lead r7 audit: the root-side reader must forward the unit's build output to the install log.
+        inner_log = (self.root / "var/log/aetherflow/install-metube.log").read_text(encoding="utf-8", errors="replace")
+        inner_out = r_inner_fail.stdout + r_inner_fail.stderr + inner_log
+        self.assertIn("injected pnpm failure", inner_log)
+        self.assertIn("MeTube build step in transient unit", inner_out)
+        self.assertIn("failed (exit 1)", inner_out)
 
         # 3f. R5-1: Signal-terminated systemd-run (sr_rc >= 128) before start marker MUST stop unit, abort, and NOT fall back to runuser!
         self.reset_logs()
@@ -1964,8 +1971,10 @@ seed_jellyfin_master_user() { :; }
         self.assertNotIn("falling back to runuser", r_wipe.stdout + r_wipe.stderr)
         wipe_log = (self.root / "var/log/aetherflow/install-metube.log").read_text(encoding="utf-8", errors="replace")
         self.assertNotIn("AF_METUBE_UNIT_STARTED_", wipe_log, "Root-side reader must strip the nonce line from output")
+        self.assertIn("injected pnpm tmpdir wipe + failure", wipe_log)
+        self.assertIn("MeTube build step in transient unit", r_wipe.stdout + r_wipe.stderr + wipe_log)
 
-        # 3h. R6-9: systemd-run exit codes 200-243 report 'systemd unit setup failure (code N)' (not signal), abort, no fallback.
+        # 3h. R6-9: systemd-run exit codes 200-246 report 'systemd unit setup failure (code N)' (not signal), abort, no fallback.
         self.reset_logs()
         r_203 = self.run_script(
             "reinstall",
@@ -2656,6 +2665,8 @@ seed_jellyfin_master_user() { :; }
         # Lead r7: an entry nested deeper (e.g. a mount at downloads/tv, which rm --one-file-system
         # skips and reports as a failure) must not abort the DELETE_DATA teardown. Simulated with an
         # unremovable directory, since tests cannot mount.
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0500 does not stop removal as root (CAP_DAC_OVERRIDE)")
         shutil.rmtree(data_dir, ignore_errors=True)
         r_ins = self.run_script("install", {"AF_APP_PORT": "18408"})
         self.assertEqual(r_ins.returncode, 0, r_ins.stdout + r_ins.stderr)
@@ -2669,7 +2680,9 @@ seed_jellyfin_master_user() { :; }
         nested.chmod(0o755)
         out_nested = r_nested.stdout + r_nested.stderr
         self.assertEqual(r_nested.returncode, 0, out_nested)
-        self.assertIn("possibly nested mount points", out_nested)
+        self.assertIn("could not be removed", out_nested)
+        self.assertIn("preserved for operator review", out_nested)
+        self.assertIn(["chown", "-h", "root:root", "--", str(data_dir)], self.commands())
         self.assertTrue((nested / "episode.mkv").is_file())
         self.assertFalse((self.root / "etc/metube").exists())
         self.assertFalse((self.root / "user_metube_exists").exists())
@@ -3177,6 +3190,59 @@ seed_jellyfin_master_user() { :; }
         cmds_hl = self.commands()
         self.assertFalse(any(c[0] == "chown" and "-hRP" in c and str(st_dir) in c for c in cmds_hl))
         self.assertFalse(any(c[0] == "systemctl" and len(c) > 1 and c[1] == "restart" for c in cmds_hl))
+
+
+class MeTubeSystemdRunReaderTests(unittest.TestCase):
+    """Lead r7 audit (Opus L2): the root-side systemd-run reader must find the start nonce even when
+    bytes without a newline precede it, forward that prefix, strip the nonce and keep forwarding."""
+
+    def _reader_src(self):
+        text = (ROOT / "packages/package/install/installpackage-metube").read_text(encoding="utf-8")
+        match = re.search(r"^METUBE_SR_READER_SRC='\n(.*?)^'$", text, re.S | re.M)
+        self.assertIsNotNone(match, "METUBE_SR_READER_SRC not found")
+        return match.group(1)
+
+    def _run(self, payload):
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = Path(tmp) / "flag"
+            result = subprocess.run(
+                ["python3", "-I", "-c", self._reader_src(), "AF_NONCE_X", str(flag)],
+                input=payload, capture_output=True, timeout=30,
+            )
+            return result, flag.exists()
+
+    def test_nonce_detected_after_partial_line_prefix(self):
+        result, flagged = self._run(b"a\npartial-no-newlineAF_NONCE_X\nb\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(flagged)
+        self.assertEqual(result.stdout, b"a\npartial-no-newline\nb\n")
+
+    def test_plain_nonce_line_stripped_and_missing_nonce_leaves_no_flag(self):
+        result, flagged = self._run(b"x\nAF_NONCE_X\ny")
+        self.assertTrue(flagged)
+        self.assertEqual(result.stdout, b"x\ny")
+        result, flagged = self._run(b"no nonce here\n")
+        self.assertFalse(flagged)
+        self.assertEqual(result.stdout, b"no nonce here\n")
+
+
+class MeTubeCatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "metube")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
 
 
 if __name__ == "__main__":
