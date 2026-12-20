@@ -1990,6 +1990,9 @@ elif command == 'mysql':
     if 'DROP DATABASE IF EXISTS nextcloud' in query: database.unlink(missing_ok=True)
 elif command in ('mysqldump', 'pg_dump'):
     print('-- fixture database backup')
+elif command == 'psql' and app == 'miniflux':
+    sql_input = sys.stdin.read() if '--file=-' in arguments else ' '.join(arguments)
+    print('1' if 'FROM public.users' in sql_input else version)
 elif command == 'htpasswd': print('admin:fixture-password-hash')
 elif command == 'vncpasswd':
     sys.stdin.read()
