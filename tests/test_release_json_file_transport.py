@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -102,9 +104,9 @@ class ReleaseJsonFileTransportTests(unittest.TestCase):
         record_lines = ""
         if record_meta:
             record_lines = r'''
-    printf '%s\n' "${RELEASE_JSON_FILE:-}" > "$META_PATH_RECORD"
-    if [[ -n "${RELEASE_JSON_FILE:-}" && -e "$RELEASE_JSON_FILE" ]]; then
-        stat -c '%a' "$RELEASE_JSON_FILE" > "$META_MODE_RECORD"
+    printf '%s\n' "${AF_RELEASE_JSON_FILE:-}" > "$META_PATH_RECORD"
+    if [[ -n "${AF_RELEASE_JSON_FILE:-}" && -e "$AF_RELEASE_JSON_FILE" ]]; then
+        stat -c '%a' "$AF_RELEASE_JSON_FILE" > "$META_MODE_RECORD"
     else
         printf 'NONE\n' > "$META_MODE_RECORD"
     fi
@@ -417,11 +419,11 @@ download_file_with_release_json "$BIG_JSON" "https://github.com/example/repo/rel
         for label, bad_path in cases:
             with self.subTest(case=label):
                 dest = self.out_dir / f"fail-{label}.deb"
-                # Even with a valid 4th-arg SHA-256, an invalid RELEASE_JSON_FILE must fail closed.
+                # Even with a valid 4th-arg SHA-256, an invalid AF_RELEASE_JSON_FILE must fail closed.
                 res = self._run_bash(
                     self._curl_stub_snippet()
                     + r'''
-RELEASE_JSON_FILE="$BAD_META_FILE" download_file "$TARGET_URL" "$DEST_FILE" "emby" "$VALID_SHA"
+AF_RELEASE_JSON_FILE="$BAD_META_FILE" download_file "$TARGET_URL" "$DEST_FILE" "emby" "$VALID_SHA"
 ''',
                     env_overrides={
                         "BAD_META_FILE": str(bad_path),
@@ -431,7 +433,7 @@ RELEASE_JSON_FILE="$BAD_META_FILE" download_file "$TARGET_URL" "$DEST_FILE" "emb
                         "VALID_SHA": self.fixture_sha256,
                     },
                 )
-                self.assertNotEqual(res.returncode, 0, f"RELEASE_JSON_FILE={label} must fail closed")
+                self.assertNotEqual(res.returncode, 0, f"AF_RELEASE_JSON_FILE={label} must fail closed")
                 self.assertIn("Release metadata file is unavailable", res.stderr)
 
     def test_download_servarr_archive_with_large_tag_json(self):
@@ -503,7 +505,7 @@ af_logged download_servarr_archive "Radarr/Radarr" "7.0.3.10918" "x64" "$DEST_FI
         self.assertNotEqual(res_bad.returncode, 0)
         self.assertEqual(list(self.scratch_root.glob("af-release-json.*")), [])
 
-        # 3. Unresolved asset clears release metadata (RELEASE_JSON_FILE is empty during download_file).
+        # 3. Unresolved asset clears release metadata (AF_RELEASE_JSON_FILE is empty during download_file).
         dest_unres = self.out_dir / "radarr-unresolved.tar.gz"
         meta_path = self.root / "servarr-unres-meta-path"
         meta_mode = self.root / "servarr-unres-meta-mode"
@@ -576,11 +578,11 @@ RELEASE_JSON="$(<"$STALE_JSON_FIXTURE")"
 '''
                     + export_stmt
                     + r'''
-RELEASE_JSON_FILE="/nonexistent/stale-path.json"
+AF_RELEASE_JSON_FILE="/nonexistent/stale-path.json"
 af_logged download_file_with_release_json "" "$TARGET_URL" "$DEST_FILE" "emby"
 # Caller's global variables must remain intact afterwards.
 [[ "$RELEASE_JSON" == "$(<"$STALE_JSON_FIXTURE")" ]] || { echo "STALE_GLOBAL_MUTATED" >&2; exit 1; }
-[[ "$RELEASE_JSON_FILE" == "/nonexistent/stale-path.json" ]] || { echo "STALE_FILE_VAR_MUTATED" >&2; exit 1; }
+[[ "$AF_RELEASE_JSON_FILE" == "/nonexistent/stale-path.json" ]] || { echo "STALE_FILE_VAR_MUTATED" >&2; exit 1; }
 ''',
                     env_overrides={
                         "LOGFILE": str(self.log_dir / f"stale-{int(export_stale)}.log"),
@@ -593,6 +595,146 @@ af_logged download_file_with_release_json "" "$TARGET_URL" "$DEST_FILE" "emby"
                 )
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertEqual(dest.read_bytes(), self.fixture_bytes)
+
+    def test_installer_owned_release_json_file_global_is_not_the_handoff(self):
+        # Installers may keep their own RELEASE_JSON_FILE global (a fetched release.json that is
+        # deleted early, or a releases *list*). download_file must only read the namespaced
+        # AF_RELEASE_JSON_FILE handoff, so neither shape may break a verified download.
+        list_file = self.root / "releases-list.json"
+        list_file.write_text(json.dumps([{"tag_name": "4.10.3.0", "assets": []}]), encoding="utf-8")
+        for label, installer_value in (("deleted", str(self.root / "deleted-release.json")),
+                                       ("list", str(list_file))):
+            for export_var in (False, True):
+                with self.subTest(file=label, exported=export_var):
+                    dest = self.out_dir / f"installer-global-{label}-{int(export_var)}.deb"
+                    res = self._run_bash(
+                        self._curl_stub_snippet()
+                        + 'RELEASE_JSON_FILE="$INSTALLER_RELEASE_JSON_FILE"\n'
+                        + ("export RELEASE_JSON_FILE\n" if export_var else "")
+                        + 'af_logged download_file "$TARGET_URL" "$DEST_FILE" "emby" "$VALID_SHA"\n'
+                        + 'af_logged download_file_with_release_json "" "$TARGET_URL" "$DEST_FILE.2" "emby" "$VALID_SHA"\n',
+                        env_overrides={
+                            "LOGFILE": str(self.log_dir / f"installer-global-{label}-{int(export_var)}.log"),
+                            "INSTALLER_RELEASE_JSON_FILE": installer_value,
+                            "FIXTURE_FILE": str(self.fixture_file),
+                            "TARGET_URL": SAMPLE_URL,
+                            "DEST_FILE": str(dest),
+                            "VALID_SHA": self.fixture_sha256,
+                        },
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertEqual(dest.read_bytes(), self.fixture_bytes)
+
+    def test_exported_oversized_legacy_release_json_never_reaches_children(self):
+        # A caller that exported an oversized RELEASE_JSON must not break the helper: every
+        # layer is dropped inside its subshell, so mktemp/curl/sha256sum never inherit it.
+        good_json = self.root / "exported-good.json"
+        good_json.write_text(_build_large_release_json(SAMPLE_URL, SAMPLE_ASSET, self.fixture_sha256), encoding="utf-8")
+        meta_env = self.root / "exported-meta-env"
+        for release_arg, sha_arg in (('"$GOOD_JSON"', '""'), ('""', '"$VALID_SHA"')):
+            with self.subTest(release_arg=release_arg):
+                dest = self.out_dir / f"exported-{len(release_arg)}.deb"
+                res = self._run_bash(
+                    self._curl_stub_snippet(record_meta=True)
+                    + 'export RELEASE_JSON="$(head -c 140000 /dev/zero | tr "\\0" x)"\n'
+                    + 'GOOD_JSON="$(<"$JSON_FIXTURE")"\n'
+                    + f'download_file_with_release_json {release_arg} "$TARGET_URL" "$DEST_FILE" "emby" {sha_arg}\n'
+                    + '[[ ${#RELEASE_JSON} -eq 140000 ]] || { echo "CALLER_GLOBAL_CHANGED" >&2; exit 9; }\n',
+                    env_overrides={
+                        "JSON_FIXTURE": str(good_json),
+                        "FIXTURE_FILE": str(self.fixture_file),
+                        "TARGET_URL": SAMPLE_URL,
+                        "DEST_FILE": str(dest),
+                        "VALID_SHA": self.fixture_sha256,
+                        "META_PATH_RECORD": str(self.root / "exported-meta-path"),
+                        "META_MODE_RECORD": str(self.root / "exported-meta-mode"),
+                        "META_ENV_RECORD": str(meta_env),
+                    },
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertNotIn("Argument list too long", res.stderr)
+                self.assertEqual(meta_env.read_text(encoding="utf-8").strip(), "ABSENT")
+                self.assertEqual(dest.read_bytes(), self.fixture_bytes)
+
+    def test_sigterm_during_download_removes_temp_file(self):
+        good_json = self.root / "sigterm-good.json"
+        good_json.write_text(_build_large_release_json(SAMPLE_URL, SAMPLE_ASSET, self.fixture_sha256), encoding="utf-8")
+        started = self.root / "sigterm-started"
+        script = (
+            "set -euo pipefail\n"
+            f'source "{LOGGING_LIB}"\nsource "{STATE_DOWNLOADS_LIB}"\n'
+            "trap 'exit 143' TERM\n"
+            'curl() { : > "$STARTED_MARKER"; sleep 30; }\n'
+            'BIG_JSON="$(<"$JSON_FIXTURE")"\n'
+            'download_file_with_release_json "$BIG_JSON" "$TARGET_URL" "$DEST_FILE" "emby"\n'
+        )
+        env = self._hermetic_env(
+            JSON_FIXTURE=str(good_json), TARGET_URL=SAMPLE_URL, STARTED_MARKER=str(started),
+            DEST_FILE=str(self.out_dir / "sigterm.deb"), LOGFILE="/dev/null",
+        )
+        proc = subprocess.Popen(["bash", "-c", script], env=env, start_new_session=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 20
+            while not started.exists() and time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(started.exists(), "download never started")
+            self.assertEqual(len(list(self.scratch_root.glob("af-release-json.*"))), 1)
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.communicate(timeout=20)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+        self.assertEqual(proc.returncode, 143)
+        self.assertEqual(list(self.scratch_root.glob("af-release-json.*")), [])
+
+    def test_empty_or_whitespace_release_json_file_fails_closed(self):
+        for label, content in (("empty", ""), ("newlines", "\n\n"), ("blank", " \t\n")):
+            with self.subTest(content=label):
+                meta = self.root / f"meta-{label}.json"
+                meta.write_text(content, encoding="utf-8")
+                res = self._run_bash(
+                    self._curl_stub_snippet()
+                    + 'AF_RELEASE_JSON_FILE="$META_FILE" download_file "$TARGET_URL" "$DEST_FILE" "emby" "$VALID_SHA"\n',
+                    env_overrides={
+                        "META_FILE": str(meta),
+                        "FIXTURE_FILE": str(self.fixture_file),
+                        "TARGET_URL": SAMPLE_URL,
+                        "DEST_FILE": str(self.out_dir / f"meta-{label}.deb"),
+                        "VALID_SHA": self.fixture_sha256,
+                    },
+                )
+                self.assertNotEqual(res.returncode, 0, f"{label} metadata file must fail closed")
+
+    def test_symlinked_scratch_root_is_refused_and_noclobber_is_tolerated(self):
+        good_json = self.root / "scratch-guard.json"
+        good_json.write_text(_build_large_release_json(SAMPLE_URL, SAMPLE_ASSET, self.fixture_sha256), encoding="utf-8")
+        target = self.root / "symlink-target"
+        target.mkdir()
+        link = self.root / "scratch-link"
+        link.symlink_to(target)
+        common = {
+            "JSON_FIXTURE": str(good_json),
+            "FIXTURE_FILE": str(self.fixture_file),
+            "TARGET_URL": SAMPLE_URL,
+        }
+        for variable in ("AF_JOB_SCRATCH_ROOT", "AF_JOB_SCRATCH_DIR"):
+            with self.subTest(symlinked=variable):
+                res = self._run_bash(
+                    self._curl_stub_snippet()
+                    + 'download_file_with_release_json "$(<"$JSON_FIXTURE")" "$TARGET_URL" "$DEST_FILE" "emby"\n',
+                    env_overrides={**common, variable: str(link), "DEST_FILE": str(self.out_dir / f"{variable}.deb")},
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(list(target.iterdir()), [])
+        res = self._run_bash(
+            self._curl_stub_snippet()
+            + 'set -C\n'
+            + 'download_file_with_release_json "$(<"$JSON_FIXTURE")" "$TARGET_URL" "$DEST_FILE" "emby"\n',
+            env_overrides={**common, "DEST_FILE": str(self.out_dir / "noclobber.deb")},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
     def test_scratch_dir_precedence_and_auto_creation(self):
         good_json = self.root / "scratch-good.json"
