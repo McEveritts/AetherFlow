@@ -49,6 +49,14 @@ CATALOG_APPS = (
     "memos",
     "code-server",
     "ollama",
+    "kiwix",
+    "mediamtx",
+    "owncast",
+    "goaccess",
+    "bookstack",
+    "radicale",
+    "nodered",
+    "sshwifty",
 )
 CATALOG = {entry["name"]: entry for entry in json.loads((ROOT / "config/packages.json").read_text())}
 PORT_CONFIG_EXPECTATIONS = {
@@ -168,6 +176,46 @@ PORT_CONFIG_EXPECTATIONS = {
     "memos": (("etc/memos/memos.env", r"(?m)^MEMOS_PORT={port}$"), ("etc/memos/memos.env", r"(?m)^MEMOS_ADDR=127\.0\.0\.1$")),
     "code-server": (("etc/code-server/config.yaml", r'(?m)^\s*bind-addr:\s*["\']?127\.0\.0\.1:{port}["\']?\s*$'), ("etc/code-server/config.yaml", r"(?m)^\s*auth:\s*password\s*$")),
     "ollama": (("etc/ollama/ollama.env", r"(?m)^OLLAMA_HOST=127\.0\.0\.1:11434$"),),
+    "kiwix": (
+        ("etc/systemd/system/af-kiwix.service", r"--address=127\.0\.0\.1 --port={port} --library --monitorLibrary"),
+        ("etc/kiwix/kiwix.env", r"(?m)^KIWIX_LIBRARY_DIR=.+/var/lib/kiwix/zim$"),
+    ),
+    "mediamtx": (
+        ("etc/mediamtx/mediamtx.yml", '(?m)^hlsAddress:\\s*[\'\\"]?127\\.0\\.0\\.1:{port}[\'\\"]?\\s*$'),
+        ("etc/mediamtx/mediamtx.yml", '(?m)^apiAddress:\\s*[\'\\"]?127\\.0\\.0\\.1:8502[\'\\"]?\\s*$'),
+        ("etc/mediamtx/mediamtx.yml", '(?m)^rtspAddress:\\s*[\'\\"]?127\\.0\\.0\\.1:8554[\'\\"]?\\s*$'),
+        ("etc/mediamtx/mediamtx.yml", '(?m)^rtmpAddress:\\s*[\'\\"]?127\\.0\\.0\\.1:1936[\'\\"]?\\s*$'),
+        ("etc/mediamtx/mediamtx.yml", '(?m)^srtAddress:\\s*[\'\\"]?127\\.0\\.0\\.1:8890[\'\\"]?\\s*$'),
+    ),
+    "owncast": (
+        ("etc/systemd/system/af-owncast.service", r"-webserverip 127\.0\.0\.1 -webserverport {port}\b"),
+        ("etc/owncast/owncast.env", r"(?m)^AF_OWNCAST_WEB_PORT={port}$"),
+        ("etc/owncast/owncast.env", r"(?m)^AF_OWNCAST_RTMP_PORT=1935$"),
+    ),
+    "goaccess": (
+        ("etc/apache2/conf-available/aetherflow-goaccess-listen.conf", r"(?m)^Listen 127\.0\.0\.1:{port}$"),
+        ("etc/apache2/sites-available/aetherflow-goaccess-backend.conf", r"(?m)^<VirtualHost 127\.0\.0\.1:{port}>$"),
+        ("etc/apache2/sites-available/aetherflow-goaccess-backend.conf", r"(?m)^\s*ProxyPass /ws ws://127\.0\.0\.1:8511/$"),
+        ("etc/systemd/system/af-goaccess.service", r"(?m)^Environment=AF_GOACCESS_HTTP_PORT={port}$"),
+        ("etc/systemd/system/af-goaccess.service", r"--addr=127\.0\.0\.1 --port=8511\b"),
+    ),
+    "bookstack": (
+        ("etc/apache2/conf-available/aetherflow-bookstack-listen.conf", r"(?m)^Listen 127\.0\.0\.1:{port}$"),
+    ),
+    "radicale": (
+        ("etc/radicale/config", r"(?ms)^\[server\]\n(?:(?!^\[).)*^hosts\s*=\s*127\.0\.0\.1:{port}\s*$"),
+        ("etc/radicale/config", r"(?ms)^\[auth\]\n(?:(?!^\[).)*^type\s*=\s*htpasswd\s*$"),
+        ("etc/radicale/config", r"(?ms)^\[auth\]\n(?:(?!^\[).)*^htpasswd_encryption\s*=\s*bcrypt\s*$"),
+    ),
+    "nodered": (
+        ("etc/nodered/aetherflow-settings.json", r'\"uiPort\"\s*:\s*{port}\b'),
+        ("etc/nodered/aetherflow-settings.json", r'\"uiHost\"\s*:\s*\"127\.0\.0\.1\"'),
+    ),
+    "sshwifty": (
+        ("etc/sshwifty/sshwifty.conf.json", r'"ListenInterface"\s*:\s*"127\.0\.0\.1"'),
+        ("etc/sshwifty/sshwifty.conf.json", r'"ListenPort"\s*:\s*{port}\b'),
+        ("etc/sshwifty/sshwifty.conf.json", r'"OnlyAllowPresetRemotes"\s*:\s*true\b'),
+    ),
 }
 
 VERSION_RECEIPT_EXPECTATIONS = {
@@ -223,6 +271,14 @@ VERSION_RECEIPT_EXPECTATIONS = {
     "memos": ("opt/memos/.af-version",),
     "code-server": ("opt/code-server/.af-version",),
     "ollama": ("opt/ollama/.af-version",),
+    "kiwix": ("opt/kiwix/.af-version",),
+    "mediamtx": ("opt/mediamtx/.af-version",),
+    "owncast": ("opt/owncast/.af-version",),
+    "goaccess": ("var/lib/goaccess/.af-version",),
+    "bookstack": ("var/www/bookstack/.af-version",),
+    "radicale": ("opt/radicale/.af-version",),
+    "nodered": ("opt/nodered/.af-version",),
+    "sshwifty": ("opt/sshwifty/.af-version",),
 }
 
 CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
@@ -383,6 +439,40 @@ CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
     "memos": ("var/lib/memos/operator-data.sentinel", "etc/memos/operator-data.sentinel"),
     "code-server": ("var/lib/code-server/operator-data.sentinel", "etc/code-server/operator-data.sentinel"),
     "ollama": ("var/lib/ollama/operator-data.sentinel", "etc/ollama/operator-data.sentinel"),
+    "kiwix": (
+        "var/lib/kiwix/operator-data.sentinel",
+        "var/lib/kiwix/zim/operator-data.sentinel",
+        "etc/kiwix/operator-data.sentinel",
+    ),
+    "mediamtx": (
+        "var/lib/mediamtx/operator-data.sentinel",
+        "etc/mediamtx/operator-data.sentinel",
+    ),
+    "owncast": (
+        "var/lib/owncast/operator-data.sentinel",
+        "etc/owncast/operator-data.sentinel",
+    ),
+    "goaccess": (
+        "var/lib/goaccess/operator-data.sentinel",
+    ),
+    "bookstack": (
+        "var/lib/bookstack/operator-data.sentinel",
+        "var/lib/bookstack/storage-uploads/operator-data.sentinel",
+        "var/lib/bookstack/public-uploads/operator-data.sentinel",
+        "var/lib/bookstack/themes/operator-data.sentinel",
+    ),
+    "radicale": (
+        "var/lib/radicale/operator-data.sentinel",
+        "etc/radicale/operator-data.sentinel",
+    ),
+    "nodered": (
+        "var/lib/nodered/operator-data.sentinel",
+        "etc/nodered/operator-data.sentinel",
+    ),
+    "sshwifty": (
+        "var/lib/sshwifty/operator-data.sentinel",
+        "etc/sshwifty/operator-data.sentinel",
+    ),
 }
 
 
@@ -494,6 +584,38 @@ if command == 'systemctl':
                     if exe_path.is_symlink() or exe_path.exists():
                         exe_path.unlink()
                     exe_path.symlink_to(root / 'opt/piped/piped-proxy')
+                if app == 'owncast' and service_unit == 'af-owncast.service':
+                    _oc_unit_file = root / 'etc/systemd/system/af-owncast.service'
+                    _oc_cond_ok = True
+                    if _oc_unit_file.is_file():
+                        for _oc_raw in _oc_unit_file.read_text().splitlines():
+                            _oc_s = _oc_raw.strip()
+                            if _oc_s.startswith('ConditionFileNotEmpty='):
+                                _oc_cp = pathlib.Path(_oc_s.split('=', 1)[1].strip())
+                                if not (_oc_cp.is_file() and _oc_cp.stat().st_size > 0):
+                                    _oc_cond_ok = False
+                            elif _oc_s.startswith('ConditionPathExists=!'):
+                                _oc_cp = pathlib.Path(_oc_s.split('=!', 1)[1].strip())
+                                if _oc_cp.exists() or _oc_cp.is_symlink():
+                                    _oc_cond_ok = False
+                    if not _oc_cond_ok:
+                        (root / 'active-af-owncast.service').unlink(missing_ok=True)
+                    else:
+                        _oc_port = int(os.environ.get('AF_APP_PORT', '8505'))
+                        _oc_pdir = root / 'proc/51515'
+                        (_oc_pdir / 'fd').mkdir(parents=True, exist_ok=True)
+                        (_oc_pdir / 'cgroup').write_text('0::/system.slice/af-owncast.service\n')
+                        (_oc_pdir / 'stat').write_text('51515 (owncast) S 1 51515 51515 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n')
+                        _oc_fd = _oc_pdir / 'fd/7'
+                        if _oc_fd.is_symlink() or _oc_fd.exists():
+                            _oc_fd.unlink()
+                        _oc_fd.symlink_to('socket:[88888]')
+                        _oc_cg = root / 'sys/fs/cgroup/system.slice/af-owncast.service'
+                        _oc_cg.mkdir(parents=True, exist_ok=True)
+                        (_oc_cg / 'cgroup.procs').write_text('51515\n')
+                        (root / 'proc/net').mkdir(parents=True, exist_ok=True)
+                        _oc_hdr = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+                        (root / 'proc/net/tcp').write_text(_oc_hdr + f'   0: 0100007F:{_oc_port:04X} 00000000:0000 0A 00000000:00000000 00000000 00000000  1000        0 88888 1 0 100 0 0 10 0\n')
             for unit in names:
                 _mark_active(unit)
                 path = root / 'etc/systemd/system' / unit
@@ -507,6 +629,9 @@ if command == 'systemctl':
             (root / ('active-' + unit)).unlink(missing_ok=True)
             if unit in ('af-piped-proxy.service', 'piped-proxy.service'):
                 (root / 'proc/123/exe').unlink(missing_ok=True)
+            if app == 'owncast' and unit == 'af-owncast.service':
+                shutil.rmtree(root / 'proc/51515', ignore_errors=True)
+                (root / 'proc/net/tcp').unlink(missing_ok=True)
     elif operation == 'is-active':
         is_up = failure != 'readiness' and all((root / ('active-' + unit)).exists() for unit in names)
         if '--quiet' not in arguments and '-q' not in arguments:
@@ -514,8 +639,47 @@ if command == 'systemctl':
         sys.exit(0 if is_up else 3)
     elif operation == 'is-enabled':
         sys.exit(0 if all((root / ('enabled-' + unit)).exists() for unit in names) else 1)
+    elif app == 'owncast' and operation == 'list-units':
+        _oc_seen = set()
+        for _oc_af in sorted(root.glob('active-af-owncast-bootstrap*.service')):
+            _oc_u = _oc_af.name.removeprefix('active-')
+            _oc_seen.add(_oc_u)
+            print(f'{_oc_u} loaded active running Owncast Bootstrap')
+        for _oc_ff in sorted(root.glob('failed-af-owncast-bootstrap*.service')):
+            _oc_u = _oc_ff.name.removeprefix('failed-')
+            if _oc_u not in _oc_seen:
+                print(f'{_oc_u} loaded failed failed Owncast Bootstrap')
+    elif app == 'owncast' and operation == 'reset-failed':
+        for unit in names:
+            (root / ('failed-' + unit)).unlink(missing_ok=True)
+    elif app == 'owncast' and operation == 'is-failed':
+        sys.exit(0 if any((root / ('failed-' + unit)).exists() for unit in names) else 1)
+    elif app == 'owncast' and operation == 'kill':
+        for unit in names:
+            if unit.startswith('af-owncast-bootstrap'):
+                (root / ('active-' + unit)).unlink(missing_ok=True)
     elif operation == 'show':
         active = any((root / ('active-' + unit)).exists() for unit in names)
+        if app == 'owncast' and names and names[0].startswith('af-owncast-bootstrap'):
+            _oc_unit = names[0]
+            _oc_bs_path = root / 'owncast-bootstrap-state.json'
+            _oc_bs = json.loads(_oc_bs_path.read_text()) if _oc_bs_path.exists() else {}
+            _oc_is_active = (root / ('active-' + _oc_unit)).exists()
+            _oc_is_failed = (root / ('failed-' + _oc_unit)).exists()
+            _oc_pid = str(_oc_bs.get('pid', '0')) if (_oc_is_active and _oc_bs.get('unit') == _oc_unit) else '0'
+            _oc_state = 'failed' if _oc_is_failed else ('active' if _oc_is_active else 'inactive')
+            print(f'ActiveState={_oc_state}')
+            print(f'MainPID={_oc_pid}')
+            print(f'ControlGroup=/system.slice/{_oc_unit}')
+            print('Result=' + ('exit-code' if _oc_is_failed else 'success'))
+            print('ExecMainStatus=' + ('1' if _oc_is_failed else '0'))
+            sys.exit(0)
+        if app == 'owncast' and names == ['af-owncast.service']:
+            _oc_is_active = (root / 'active-af-owncast.service').exists()
+            print('ActiveState=' + ('active' if _oc_is_active else 'inactive'))
+            print('MainPID=' + ('51515' if _oc_is_active else '0'))
+            print('ControlGroup=/system.slice/af-owncast.service')
+            sys.exit(0)
         if names == ['rtorrent.service'] and '--property=KillMode' in arguments:
             print('LoadState=loaded\nKillMode=control-group\nExecStop=\nExecStopPost=')
         elif names == ['rtorrent.service'] and '--property=ControlGroup' in arguments:
@@ -540,7 +704,10 @@ elif command in ('python3', 'python'):
             return False
     if arguments[:2] == ['-I', str(root / 'opt/outlinevpn/bin/outlinectl')]:
         sys.exit(1 if failure == 'readiness' else 0)
-    if arguments[:2] == ['-m', 'venv']:
+    if app == 'owncast':
+        real_python = next((p for p in ('/usr/bin/python3.13', '/usr/bin/python3.12', '/usr/bin/python3.11', '/usr/bin/python3') if os.path.isfile(p) and os.access(p, os.X_OK)), '/usr/bin/python3')
+        os.execv(real_python, [real_python, *arguments])
+    if arguments[:2] == ['-m', 'venv'] or arguments[:3] == ['-I', '-m', 'venv']:
         if failure == 'build': sys.exit(74)
         directory = pathlib.Path(arguments[-1]) / 'bin'
         for name in ('python', 'python3', 'pip', 'pip3', 'gunicorn', 'unmanic', 'pyload', 'cps', 'open-webui'):
@@ -558,8 +725,15 @@ elif command in ('python3', 'python'):
         else:
             real_python = next((p for p in ('/usr/bin/python3.13', '/usr/bin/python3.12', '/usr/bin/python3.11', '/usr/bin/python3') if os.path.isfile(p) and os.access(p, os.X_OK)), '/usr/bin/python3')
             os.execv(real_python, [real_python, *arguments])
-    elif arguments and arguments[0] == '-c' and 'importlib.metadata' in arguments[1]:
+    elif '-c' in arguments and arguments.index('-c') + 1 < len(arguments) and 'importlib.metadata' in arguments[arguments.index('-c') + 1]:
         print(version)
+    elif app == 'radicale' and '-c' in arguments and arguments.index('-c') + 1 < len(arguments) and 'import sys, bcrypt' in arguments[arguments.index('-c') + 1]:
+        raw_pw = sys.stdin.buffer.read()
+        if not raw_pw: sys.exit(1)
+        _abc = './ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+        _dig = hashlib.sha512(b'fixture-bcrypt:' + raw_pw[:72]).digest()
+        print('$2b$12$' + ''.join(_abc[b % len(_abc)] for b in _dig[:53]))
+        sys.exit(0)
     elif any('manage.py' in entry for entry in arguments):
         if failure == 'migration': sys.exit(75)
     elif '-' in arguments:
@@ -599,11 +773,12 @@ elif command in ('curl', 'wget'):
             config_sources.append(argument.split('=', 1)[1])
         elif argument.startswith('-K') and len(argument) > 2:
             config_sources.append(argument[2:])
+    curl_config_text = ''
     for config_source in config_sources:
         if config_source == '-':
-            sys.stdin.read()
+            curl_config_text += sys.stdin.read()
         else:
-            pathlib.Path(config_source).read_text()
+            curl_config_text += pathlib.Path(config_source).read_text()
     target = None
     for option in ('-o', '-O', '-qO', '--output'):
         if option in arguments: target = arguments[arguments.index(option) + 1]
@@ -678,6 +853,18 @@ elif command in ('curl', 'wget'):
         pathlib.Path(str(destination) + '.sha256').write_text(hashlib.sha256(payload).hexdigest() + '\n')
     vaultwarden_registry = 'https://ghcr.io/v2/dani-garcia/vaultwarden/'
     silo_registry = 'https://ghcr.io/v2/silo-server/silo-server/'
+    kiwix_registry = 'https://ghcr.io/v2/kiwix/kiwix-tools/'
+    if app == 'bookstack' and url == 'https://api.github.com/repos/BookStackApp/BookStack/releases/latest':
+        print(json.dumps({'tag_name': f'v{version}', 'prerelease': False, 'draft': False}))
+        sys.exit(0)
+    if app == 'bookstack' and url.startswith('https://api.github.com/repos/BookStackApp/BookStack/git/ref/tags/'):
+        tag = url.removeprefix('https://api.github.com/repos/BookStackApp/BookStack/git/ref/tags/')
+        ver = tag[1:] if tag.startswith(('v', 'V')) else tag
+        commits = json.loads((root / 'app-commits.json').read_text()) if (root / 'app-commits.json').is_file() else {}
+        sha = commits.get(ver) or commits.get(tag)
+        if not sha: sys.exit(22)
+        print(json.dumps({'ref': f'refs/tags/{tag}', 'object': {'type': 'commit', 'sha': sha}}))
+        sys.exit(0)
     if app == 'vaultwarden' and url.startswith(vaultwarden_registry):
         resource = url.removeprefix(vaultwarden_registry)
         release = (root / 'release.tar.gz').read_bytes()
@@ -770,6 +957,37 @@ elif command in ('curl', 'wget'):
             pathlib.Path(target).write_bytes(b'corrupt release' if failure == 'archive' else release)
         else:
             sys.exit(22)
+    elif app == 'kiwix' and url.startswith(kiwix_registry):
+        resource = url.removeprefix(kiwix_registry)
+        release = (root / 'release.tar.gz').read_bytes()
+        layer_digest = 'sha256:' + hashlib.sha256(release).hexdigest()
+        config = json.dumps({'os': 'linux', 'architecture': 'amd64', 'config': {}}).encode()
+        config_digest = 'sha256:' + hashlib.sha256(config).hexdigest()
+        manifest = json.dumps({
+            'schemaVersion': 2,
+            'config': {'digest': config_digest, 'size': len(config)},
+            'layers': [{'digest': layer_digest, 'size': len(release)}],
+        }).encode()
+        manifest_digest = 'sha256:' + hashlib.sha256(manifest).hexdigest()
+        if failure == 'download':
+            sys.exit(22)
+        if resource == 'manifests/' + version:
+            out_bytes = json.dumps({
+                'schemaVersion': 2,
+                'manifests': [{'digest': manifest_digest, 'size': len(manifest), 'platform': {'architecture': 'amd64', 'os': 'linux'}}],
+            }).encode()
+        elif resource == 'manifests/' + manifest_digest:
+            out_bytes = manifest
+        elif resource == 'blobs/' + config_digest:
+            out_bytes = config
+        elif resource == 'blobs/' + layer_digest:
+            out_bytes = b'corrupt release' if failure == 'archive' else release
+        else:
+            sys.exit(22)
+        if target and target != '/dev/null':
+            pathlib.Path(target).write_bytes(out_bytes)
+        else:
+            sys.stdout.buffer.write(out_bytes)
     elif app == 'memos' and ('://127.0.0.1' in url or '://[::1]' in url):
         if failure == 'readiness': sys.exit(22)
         path_only = '/' + url.split('://', 1)[1].split('/', 1)[-1].split('?', 1)[0] if '/' in url.split('://', 1)[1] else '/'
@@ -806,6 +1024,130 @@ elif command in ('curl', 'wget'):
             pathlib.Path(target).write_text(payload)
         elif target != '/dev/null':
             print(payload)
+    elif app == 'owncast' and url.startswith('https://api.github.com/repos/owncast/owncast/releases/'):
+        if failure == 'download':
+            sys.exit(22)
+        _oc_bare = url.split('?', 1)[0]
+        if '/releases/tags/' in _oc_bare:
+            _oc_tag = _oc_bare.split('/releases/tags/', 1)[1]
+            _oc_ver = _oc_tag[1:] if _oc_tag.startswith(('v', 'V')) else _oc_tag
+        else:
+            _oc_tag = 'v' + version
+            _oc_ver = version
+        _oc_asset_name = f'owncast-{_oc_ver}-linux-64bit.zip'
+        _oc_sha = hashlib.sha256((root / 'release.zip').read_bytes()).hexdigest()
+        if failure in ('corrupt-checksum', 'corrupt-release-digest'):
+            _oc_sha = '0' * 64
+        _oc_asset = {
+            'name': _oc_asset_name,
+            'browser_download_url': f'https://github.com/owncast/owncast/releases/download/{_oc_tag}/{_oc_asset_name}',
+        }
+        if failure not in ('checksum', 'missing-checksum'):
+            _oc_asset['digest'] = 'sha256:' + _oc_sha
+        _oc_payload = json.dumps({'tag_name': _oc_tag, 'draft': False, 'prerelease': False, 'assets': [_oc_asset]})
+        if target and target != '/dev/null':
+            pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(target).write_text(_oc_payload)
+        else:
+            print(_oc_payload)
+    elif app == 'owncast' and ('://127.0.0.1' in url or '://[::1]' in url):
+        _oc_in_bs = os.environ.get('AF_IN_BOOTSTRAP_NS') == '1'
+        _oc_wo = ''
+        _oc_fail_http = False
+        for _oc_i, _oc_a in enumerate(arguments):
+            if _oc_a in ('-w', '--write-out') and _oc_i + 1 < len(arguments):
+                _oc_wo = arguments[_oc_i + 1]
+            elif _oc_a == '--fail' or (_oc_a.startswith('-') and not _oc_a.startswith('--') and 'f' in _oc_a[1:]):
+                _oc_fail_http = True
+        def _oc_emit(_code, _body):
+            if target != '/dev/null':
+                if target:
+                    _dst = pathlib.Path(target)
+                    _dst.parent.mkdir(parents=True, exist_ok=True)
+                    _dst.write_text(_body)
+                else:
+                    sys.stdout.write(_body)
+            if _oc_wo:
+                sys.stdout.write(_oc_wo.replace('\\n', '\n').replace('%{http_code}', str(_code)))
+            if _oc_fail_http and _code >= 400:
+                sys.exit(22)
+            sys.exit(0)
+        _oc_host_and_path = url.split('://', 1)[1]
+        _oc_path = ('/' + _oc_host_and_path.split('/', 1)[1]).split('?', 1)[0] if '/' in _oc_host_and_path else '/'
+        if _oc_path == '/api/status':
+            if _oc_in_bs:
+                if failure == 'bootstrap-readiness':
+                    sys.exit(22)
+            else:
+                if failure == 'readiness' or not (root / 'active-af-owncast.service').exists():
+                    sys.exit(22)
+            _oc_emit(200, json.dumps({'online': False, 'versionNumber': version}))
+        elif _oc_path.startswith('/api/admin/'):
+            if not _oc_in_bs:
+                sys.stderr.write('Admin API must only be called inside isolated bootstrap namespace\n')
+                sys.exit(22)
+            _oc_method = 'GET'
+            _oc_headers = {}
+            _oc_body = ''
+            for _oc_line in curl_config_text.splitlines():
+                _oc_line = _oc_line.strip()
+                if not _oc_line or _oc_line.startswith('#'):
+                    continue
+                _oc_m = re.match(r'^([a-zA-Z0-9_-]+)\s*=\s*"(.*)"$', _oc_line)
+                if not _oc_m:
+                    continue
+                _oc_k, _oc_v = _oc_m.group(1), _oc_m.group(2)
+                _oc_v = re.sub(r'\\(.)', lambda _mm: {'"': '"', '\\': '\\', 'n': '\n', 'r': '\r'}.get(_mm.group(1), _mm.group(0)), _oc_v)
+                if _oc_k == 'request':
+                    _oc_method = _oc_v.upper()
+                elif _oc_k == 'header' and ':' in _oc_v:
+                    _oc_hk, _oc_hv = _oc_v.split(':', 1)
+                    _oc_headers[_oc_hk.strip().lower()] = _oc_hv.strip()
+                elif _oc_k in ('data', 'data-raw', 'data-binary'):
+                    _oc_body = _oc_v
+            if _oc_headers.get('x-owncast-csrf-protection') != '1':
+                _oc_emit(403, json.dumps({'success': False, 'message': 'missing CSRF header'}))
+            if _oc_method == 'POST' and _oc_headers.get('content-type') != 'application/json':
+                _oc_emit(400, json.dumps({'success': False, 'message': 'missing content-type'}))
+            _oc_auth = _oc_headers.get('authorization', '')
+            if not _oc_auth.startswith('Basic '):
+                _oc_emit(401, 'Unauthorized')
+            _oc_decoded = base64.b64decode(_oc_auth[6:]).decode('utf-8')
+            _oc_state_path = root / 'owncast-api-state.json'
+            _oc_state = json.loads(_oc_state_path.read_text()) if _oc_state_path.exists() else {
+                'admin_password': 'abc123',
+                'stream_keys': [{'key': 'abc123', 'comment': 'Default stream key'}],
+                'rtmp_bind_address': '0.0.0.0',
+            }
+            if _oc_decoded != 'admin:' + _oc_state['admin_password']:
+                _oc_emit(401, 'Unauthorized')
+            if _oc_path == '/api/admin/config/streamkeys' and _oc_method == 'POST':
+                _oc_val = json.loads(_oc_body).get('value')
+                if not isinstance(_oc_val, list) or not _oc_val:
+                    _oc_emit(200, json.dumps({'success': False, 'message': 'empty'}))
+                _oc_state['stream_keys'] = _oc_val
+                _oc_state_path.write_text(json.dumps(_oc_state))
+                _oc_emit(200, json.dumps({'success': True, 'message': 'changed'}))
+            elif _oc_path == '/api/admin/config/rtmpserverbindaddress' and _oc_method == 'POST':
+                _oc_val = json.loads(_oc_body).get('value')
+                if not isinstance(_oc_val, str) or not _oc_val:
+                    _oc_emit(200, json.dumps({'success': False, 'message': 'empty bind'}))
+                _oc_state['rtmp_bind_address'] = _oc_val
+                _oc_state_path.write_text(json.dumps(_oc_state))
+                _oc_emit(200, json.dumps({'success': True, 'message': 'rtmp address set'}))
+            elif _oc_path == '/api/admin/config/adminpass' and _oc_method == 'POST':
+                _oc_val = json.loads(_oc_body).get('value')
+                if not isinstance(_oc_val, str) or not _oc_val:
+                    _oc_emit(200, json.dumps({'success': False, 'message': 'empty'}))
+                _oc_state['admin_password'] = _oc_val
+                _oc_state_path.write_text(json.dumps(_oc_state))
+                _oc_emit(200, json.dumps({'success': True, 'message': 'changed'}))
+            elif _oc_path == '/api/admin/serverconfig' and _oc_method == 'GET':
+                _oc_emit(200, json.dumps({'streamKeys': _oc_state['stream_keys'], 'rtmpServerAddress': _oc_state['rtmp_bind_address']}))
+            else:
+                _oc_emit(404, json.dumps({'success': False, 'message': 'not found'}))
+        else:
+            sys.exit(22)
     elif app == 'open-webui' and url.startswith('https://pypi.org/pypi/open-webui/'):
         if failure == 'download':
             sys.exit(22)
@@ -904,6 +1246,12 @@ elif command in ('curl', 'wget'):
             name = name[:-len('.sha256')] if name.endswith('.sha256') else name[:-len('.sha256sum')]
             pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
             pathlib.Path(target).write_text(digest + '\n' + digest + '  ' + name + '\n')
+        elif app == 'sshwifty' and checksum_name == 'SUM.sha512':
+            asset_name = 'sshwifty_' + version + '-beta-release_linux_amd64.tar.gz'
+            tar_bytes = (root / 'release.tar.gz').read_bytes()
+            sha512 = 'f' * 128 if failure in ('corrupt-checksum', 'corrupt-release-digest') else hashlib.sha512(tar_bytes).hexdigest()
+            pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
+            pathlib.Path(target).write_text(sha512 + '  ./' + asset_name + '\n')
         elif failure == 'archive':
             pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
             pathlib.Path(target).write_text('corrupt release')
@@ -988,6 +1336,27 @@ elif command in ('curl', 'wget'):
                 print(json.dumps(_make_listenarr_release(req_tag)))
             else:
                 print(json.dumps([_make_listenarr_release('v' + version)]))
+    elif app == 'sshwifty' and '/repos/nirui/sshwifty/releases' in url:
+        asset_name = 'sshwifty_' + version + '-beta-release_linux_amd64.tar.gz'
+        tag = version + '-beta-release-prebuild'
+        tar_bytes = (root / 'release.tar.gz').read_bytes()
+        digest = hashlib.sha256(tar_bytes).hexdigest()
+        sum_text = (hashlib.sha512(tar_bytes).hexdigest() + '  ./' + asset_name + '\n').encode()
+        sum_digest = hashlib.sha256(sum_text).hexdigest()
+        if failure in ('corrupt-checksum', 'corrupt-release-digest'):
+            digest = '0' * 64
+        asset = {
+            'name': asset_name,
+            'browser_download_url': 'https://github.com/nirui/sshwifty/releases/download/' + tag + '/' + asset_name,
+        }
+        sum_asset = {
+            'name': 'SUM.sha512',
+            'browser_download_url': 'https://github.com/nirui/sshwifty/releases/download/' + tag + '/SUM.sha512',
+        }
+        if failure not in ('checksum', 'missing-checksum'):
+            asset['digest'] = 'sha256:' + digest
+            sum_asset['digest'] = 'sha256:' + sum_digest
+        print(json.dumps({'tag_name': tag, 'prerelease': False, 'draft': False, 'assets': [asset, sum_asset]}))
     elif any('ifconfig.me' in entry for entry in arguments): print('192.0.2.2')
     elif any('http_code' in entry for entry in arguments):
         bare_url = url.split('?', 1)[0]
@@ -1008,6 +1377,15 @@ elif command in ('curl', 'wget'):
             print('<!doctype html><html lang="en"><body><h1>Login</h1></body></html>')
         else:
             print(json.dumps({'status': 'ok' if app == 'maintainerr' else 'OK', 'database': 'ok', 'version': version, 'apiKey': 'retained-api-key'}))
+    elif app == 'radicale' and url.startswith('https://pypi.org/pypi/'):
+        _m = re.match(r'^https://pypi\.org/pypi/([^/]+)(?:/([^/]+))?/json$', url.split('?', 1)[0])
+        if not _m: sys.exit(22)
+        _pkg = re.sub(r'[-_.]+', '-', _m.group(1)).lower()
+        _ver = _m.group(2) or version
+        _deps = {'radicale': ['defusedxml', 'passlib>=1.9.6', 'vobject>=0.9.6'], 'vobject': ['python-dateutil>=2.7.0', 'pytz', 'six', 'tzdata'], 'python-dateutil': ['six>=1.5']}.get(_pkg, [])
+        _fn = _pkg.replace('-', '_') + '-' + _ver + '-py3-none-any.whl'
+        _sha = hashlib.sha256((_pkg + '==' + _ver).encode()).hexdigest()
+        print(json.dumps({'info': {'name': _m.group(1), 'version': _ver, 'requires_python': '>=3.9', 'requires_dist': _deps}, 'urls': [{'packagetype': 'bdist_wheel', 'filename': _fn, 'url': 'https://files.pythonhosted.org/packages/fixture/' + _fn, 'digests': {'sha256': _sha}}]}))
     elif url.split('?', 1)[0].endswith(('.tar.gz', '.tgz', '.tar.xz', '.zip')):
         sys.stdout.buffer.write(artifact_bytes(url))
     else:
@@ -1055,6 +1433,8 @@ elif command == 'jq':
     elif '.name' in query: print('fixture.tar.gz')
     else:
         sys.exit(subprocess.run(['/usr/bin/jq', *arguments], input=incoming, text=True).returncode)
+elif command == 'git' and app == 'bookstack':
+    os.execv('/usr/bin/git', ['/usr/bin/git', *arguments])
 elif command == 'git':
     if 'clone' in arguments:
         if failure in ('clone', 'build'): sys.exit(76)
@@ -1080,6 +1460,29 @@ elif command in ('npm', 'yarn', 'pnpm'):
         for name in ('n8n', 'thelounge', 'pnpm', 'flood'):
             install_stub(directory / '.bin' / name)
             install_stub(directory / name / 'bin' / name)
+        if app == 'nodered':
+            usercfg = os.environ.get('NPM_CONFIG_USERCONFIG') or os.environ.get('npm_config_userconfig') or ''
+            globalcfg = os.environ.get('NPM_CONFIG_GLOBALCONFIG') or os.environ.get('npm_config_globalconfig') or ''
+            if usercfg and globalcfg and os.path.realpath(usercfg) == os.path.realpath(globalcfg):
+                sys.stderr.write('npm error double-loading config\n')
+                sys.exit(1)
+            pkg_spec = arguments[-1] if arguments else ''
+            nr_ver = pkg_spec.split('@', 1)[1] if pkg_spec.startswith('node-red@') else version
+            install_stub(directory / '.bin' / 'node-red')
+            install_stub(directory / 'node-red' / 'red.js')
+            write_file(directory / 'node-red' / 'package.json', json.dumps({'name': 'node-red', 'version': nr_ver}) + '\n')
+            write_file(directory.parent / 'package-lock.json', json.dumps({
+                'name': 'nodered',
+                'lockfileVersion': 3,
+                'packages': {
+                    '': {'name': 'nodered', 'dependencies': {'node-red': nr_ver}},
+                    'node_modules/node-red': {
+                        'version': nr_ver,
+                        'resolved': f'https://registry.npmjs.org/node-red/-/node-red-{nr_ver}.tgz',
+                        'integrity': 'sha512-fixtureVerifiedMatrixIntegrity==',
+                    },
+                },
+            }) + '\n')
     else:
         directory = pathlib.Path.cwd()
         if directory.is_relative_to(root):
@@ -1088,6 +1491,12 @@ elif command in ('npm', 'yarn', 'pnpm'):
 elif command == 'node':
     if '-v' in arguments or '--version' in arguments: print('v24.1.0')
     elif '-p' in arguments: print('pnpm@10.5.0' if 'packageManager' in arguments[-1] else version)
+    elif app == 'nodered' and any('bcryptjs' in entry for entry in arguments):
+        pw = sys.stdin.read()
+        if not pw: sys.exit(2)
+        print('$2b$10$' + (hashlib.sha256(pw.encode()).hexdigest() + 'A' * 53)[:53])
+    elif app == 'nodered' and any('httpAdminRoot' in entry for entry in arguments):
+        sys.exit(0)
     elif any('process.argv' in entry for entry in arguments) and arguments:
         username = arguments[-1]
         write_file(root / 'var/lib/thelounge/users' / (username + '.json'), '{"password":"fixture-hash"}\n')
@@ -1265,17 +1674,36 @@ elif command in ('sudo', 'runuser', 'su'):
         write_file(root / 'var/lib/syncthing/config.xml', '<configuration><gui><user>admin</user><password>fixture-hash</password></gui></configuration>\n')
     if '--' in arguments:
         inner = arguments[arguments.index('--') + 1:]
-        if inner and inner[0] == 'env':
+        if inner and pathlib.Path(inner[0]).name == 'timeout':
+            inner = inner[1:]
+            while inner and inner[0].startswith('-'):
+                tok = inner[0]
+                inner = inner[2:] if tok in ('-k', '-s', '--kill-after', '--signal') else inner[1:]
+            if inner: inner = inner[1:]
+        if inner and pathlib.Path(inner[0]).name == 'env':
             inner = inner[1:]
             while inner and (inner[0].startswith('-') or '=' in inner[0]): inner = inner[1:]
         if app == 'open-webui' and inner and (pathlib.Path(inner[0]).name in ('python3', 'python', 'pip', 'pip3') or re.fullmatch(r'python3\.1[0-4]', pathlib.Path(inner[0]).name)):
             sys.exit(subprocess.run(inner).returncode)
+        if app == 'bookstack' and inner and inner[0] == 'git':
+            rmap = json.loads((root / 'app-repos.json').read_text())
+            local_repo = rmap.get(version) or rmap['default']
+            rewritten = []
+            for a in inner[1:]:
+                if a == 'https://github.com/BookStackApp/BookStack.git': rewritten.append(f'file://{local_repo}')
+                elif a == 'https://github.com/laravel/framework.git': rewritten.append(f'file://{root / "vendor-repos/laravel/framework"}')
+                else: rewritten.append(a)
+            if failure == 'build' and 'fetch' in rewritten and any('vendor-repos' in a for a in rewritten): sys.exit(74)
+            env = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_ATTR_NOSYSTEM': '1'}
+            sys.exit(subprocess.run(['/usr/bin/git', '-c', 'protocol.file.allow=always', *rewritten], env=env).returncode)
         if inner and inner[0] in ('git', 'cp', 'mkdir', 'tar'):
             sys.exit(subprocess.run(inner).returncode)
         if app == 'piped' and inner[:3] == ['python3', '-I', '-']:
             sys.exit(subprocess.run([sys.executable, *inner[1:]], input=program, text=True).returncode)
         if app == 'vikunja' and inner[:3] == ['python3', '-I', '-c']:
             sys.exit(subprocess.run([sys.executable, *inner[1:]], stdin=subprocess.DEVNULL).returncode)
+        if app == 'nodered' and inner and pathlib.Path(inner[0]).name == 'node':
+            sys.exit(subprocess.run(inner, input=program, text=True).returncode)
     if app == 'gitea' and 'create' in arguments and '--random-password' in arguments:
         import contextlib, sqlite3
         database_path = root / 'var/lib/gitea/data/gitea.db'
@@ -1359,12 +1787,22 @@ elif command == 'uname': print('x86_64')
 elif command == 'id':
     if arguments and arguments[-1] == 'af-maintainerr-build' and not (root / 'builder-user').exists(): sys.exit(1)
     print('1000')
-elif command == 'getent': sys.exit(2)
+elif command == 'getent':
+    if app == 'bookstack' and len(arguments) >= 2 and arguments[1] == 'bookstack-build' and (root / f'bookstack-build-{arguments[0]}').exists():
+        print('bookstack-build:x:999:')
+        sys.exit(0)
+    sys.exit(2)
 elif command in ('pgrep', 'pkill'): sys.exit(1)
 elif command == 'useradd':
     if arguments[-1] == 'af-maintainerr-build': (root / 'builder-user').touch()
+    if arguments[-1] == 'bookstack-build':
+        (root / 'bookstack-build-passwd').touch()
+        (root / 'bookstack-build-group').touch()
 elif command == 'userdel':
     if arguments[-1] == 'af-maintainerr-build': (root / 'builder-user').unlink(missing_ok=True)
+    if arguments[-1] == 'bookstack-build': (root / 'bookstack-build-passwd').unlink(missing_ok=True)
+elif command == 'groupdel':
+    if arguments and arguments[-1] == 'bookstack-build': (root / 'bookstack-build-group').unlink(missing_ok=True)
 elif command == 'openssl':
     for option in ('-keyout', '-out'):
         if option in arguments:
@@ -1454,6 +1892,183 @@ elif command in ('autobrr', 'autobrrctl'):
         write_file(root / 'var/lib/autobrr/autobrr.db', 'fixture-user-database')
         write_file(root / 'var/lib/autobrr/operator-password.txt', sys.stdin.read())
     print(version)
+elif command == 'php' and app == 'bookstack' and '-v' in arguments:
+    print('PHP 8.4.5 (cli) (built: Jan 01 2026 00:00:00) (NTS)')
+elif command == 'composer' and app == 'bookstack' and 'dump-autoload' in arguments:
+    wd = next((pathlib.Path(a.split('=', 1)[1]) for a in arguments if a.startswith('--working-dir=')), None)
+    if wd:
+        (wd / 'vendor' / 'autoload.php').write_text('<?php\n')
+        (wd / 'vendor' / 'composer').mkdir(parents=True, exist_ok=True)
+        (wd / 'vendor' / 'composer' / 'autoload_real.php').write_text('<?php\n')
+elif command == 'unshare' and app == 'owncast':
+    import signal, time
+    if '--net' not in arguments and '-n' not in arguments:
+        sys.stderr.write('unshare stub requires --net\n')
+        sys.exit(1)
+    _oc_pid = os.getpid()
+    _oc_pid_str = str(_oc_pid)
+    try:
+        _oc_real_host_ns = os.readlink('/proc/1/ns/net')
+    except OSError:
+        _oc_real_host_ns = ''
+    _oc_ns_id = 'net:[4026539998]' if _oc_real_host_ns == 'net:[4026539999]' else 'net:[4026539999]'
+    try:
+        _oc_real_stat = pathlib.Path(f'/proc/{_oc_pid}/stat').read_text()
+    except OSError:
+        _oc_real_stat = f'{_oc_pid} (sleep) S 1 {_oc_pid} {_oc_pid} 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 123456 0 0\n'
+    _oc_pdir = root / 'proc' / _oc_pid_str
+    _oc_ns_dir = _oc_pdir / 'ns'
+    _oc_ns_dir.mkdir(parents=True, exist_ok=True)
+    (_oc_ns_dir / _oc_ns_id).write_text('holder-netns\n')
+    _oc_net_link = _oc_ns_dir / 'net'
+    if _oc_net_link.is_symlink() or _oc_net_link.exists():
+        _oc_net_link.unlink()
+    _oc_net_link.symlink_to(_oc_ns_id)
+    (_oc_pdir / 'stat').write_text(_oc_real_stat)
+    _oc_payload = ' '.join(arguments)
+    _oc_hs_path = root / 'owncast-holder-state.json'
+    _oc_hs = json.loads(_oc_hs_path.read_text()) if _oc_hs_path.exists() else {}
+    _oc_hs[_oc_pid_str] = {
+        'pid': _oc_pid,
+        'ns_id': _oc_ns_id,
+        'lo_up': 'ip link set lo up' in _oc_payload,
+        'sysctls': {
+            'net.ipv4.ip_nonlocal_bind': '1' if '/proc/sys/net/ipv4/ip_nonlocal_bind' in _oc_payload else '0',
+            'net.ipv6.ip_nonlocal_bind': '1' if '/proc/sys/net/ipv6/ip_nonlocal_bind' in _oc_payload else '0',
+        },
+    }
+    _oc_hs_path.write_text(json.dumps(_oc_hs))
+    def _oc_on_term(_signum, _frame):
+        shutil.rmtree(_oc_pdir, ignore_errors=True)
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, _oc_on_term)
+    sys.stdout.write('ready\n')
+    sys.stdout.flush()
+    _oc_devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(_oc_devnull, 1)
+    os.close(_oc_devnull)
+    _oc_end = time.monotonic() + 60.0
+    while time.monotonic() < _oc_end:
+        time.sleep(0.05)
+    shutil.rmtree(_oc_pdir, ignore_errors=True)
+    sys.exit(0)
+elif command == 'systemd-run' and app == 'owncast':
+    import sqlite3
+    _oc_unit = ''
+    _oc_props = []
+    _oc_inner = arguments[arguments.index('--') + 1:] if '--' in arguments else []
+    for _oc_i, _oc_a in enumerate(arguments):
+        if _oc_a == '--':
+            break
+        if _oc_a.startswith('--unit='):
+            _oc_unit = _oc_a.split('=', 1)[1]
+        elif _oc_a == '--unit' and _oc_i + 1 < len(arguments):
+            _oc_unit = arguments[_oc_i + 1]
+        elif _oc_a.startswith('--property='):
+            _oc_props.append(_oc_a.split('=', 1)[1])
+        elif _oc_a == '--property' and _oc_i + 1 < len(arguments):
+            _oc_props.append(arguments[_oc_i + 1])
+    if not _oc_unit.endswith('.service'):
+        _oc_unit = _oc_unit + '.service'
+    _oc_netns_prop = next((p.split('=', 1)[1] for p in _oc_props if p.startswith('NetworkNamespacePath=')), '')
+    _oc_m = re.match(r'^' + re.escape(str(root / 'proc')) + r'/([1-9][0-9]*)/ns/net$', _oc_netns_prop)
+    if not _oc_m or not pathlib.Path(_oc_netns_prop).exists():
+        sys.stderr.write(f'Invalid or missing NetworkNamespacePath={_oc_netns_prop}\n')
+        sys.exit(1)
+    _oc_holder_pid = _oc_m.group(1)
+    try:
+        os.kill(int(_oc_holder_pid), 0)
+    except OSError:
+        sys.stderr.write(f'Holder PID {_oc_holder_pid} is not alive\n')
+        sys.exit(1)
+    _oc_hs_path = root / 'owncast-holder-state.json'
+    _oc_hs = json.loads(_oc_hs_path.read_text()) if _oc_hs_path.exists() else {}
+    _oc_ns_id = _oc_hs.get(_oc_holder_pid, {}).get('ns_id', 'net:[4026539999]')
+    _oc_db_path = root / 'var/lib/owncast/data/owncast.db'
+    if not (_oc_db_path.exists() and _oc_db_path.stat().st_size > 0):
+        _oc_db_path.parent.mkdir(parents=True, exist_ok=True)
+        _oc_conn = sqlite3.connect(str(_oc_db_path))
+        try:
+            _oc_conn.execute('CREATE TABLE IF NOT EXISTS datastore (key TEXT PRIMARY KEY, value BLOB)')
+            _oc_conn.commit()
+        finally:
+            _oc_conn.close()
+        (root / 'owncast-api-state.json').write_text(json.dumps({
+            'admin_password': 'abc123',
+            'stream_keys': [{'key': 'abc123', 'comment': 'Default stream key'}],
+            'rtmp_bind_address': '0.0.0.0',
+        }))
+    _oc_bs_pid = '42424'
+    _oc_pdir = root / 'proc' / _oc_bs_pid
+    _oc_ns_dir = _oc_pdir / 'ns'
+    _oc_ns_dir.mkdir(parents=True, exist_ok=True)
+    (_oc_ns_dir / _oc_ns_id).write_text('netns-inode\n')
+    _oc_net_link = _oc_ns_dir / 'net'
+    if _oc_net_link.is_symlink() or _oc_net_link.exists():
+        _oc_net_link.unlink()
+    _oc_net_link.symlink_to(_oc_ns_id)
+    _oc_exe_target = pathlib.Path(_oc_inner[0] if _oc_inner else str(root / 'opt/owncast/owncast')).resolve()
+    _oc_exe_link = _oc_pdir / 'exe'
+    if _oc_exe_link.is_symlink() or _oc_exe_link.exists():
+        _oc_exe_link.unlink()
+    _oc_exe_link.symlink_to(_oc_exe_target)
+    (_oc_pdir / 'comm').write_text('owncast\n')
+    (_oc_pdir / 'status').write_text('Name:\towncast\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n')
+    (_oc_pdir / 'cgroup').write_text(f'0::/system.slice/{_oc_unit}\n')
+    (root / ('failed-' + _oc_unit)).unlink(missing_ok=True)
+    (root / ('active-' + _oc_unit)).touch()
+    (root / 'owncast-bootstrap-state.json').write_text(json.dumps({
+        'unit': _oc_unit,
+        'pid': _oc_bs_pid,
+        'netns': _oc_ns_id,
+        'holder_pid': _oc_holder_pid,
+    }))
+    sys.exit(0)
+elif command == 'nsenter' and app == 'owncast':
+    _oc_net_arg = ''
+    _oc_cmd = []
+    _oc_i = 0
+    while _oc_i < len(arguments):
+        _oc_a = arguments[_oc_i]
+        if _oc_a == '--':
+            _oc_cmd = arguments[_oc_i + 1:]
+            break
+        elif _oc_a.startswith('--net='):
+            _oc_net_arg = _oc_a.split('=', 1)[1]
+        elif _oc_a in ('-n', '--net') and _oc_i + 1 < len(arguments) and not arguments[_oc_i + 1].startswith('-'):
+            _oc_net_arg = arguments[_oc_i + 1]
+            _oc_i += 2
+            continue
+        _oc_i += 1
+    if not _oc_net_arg.startswith('/proc/self/fd/') or not _oc_cmd:
+        sys.stderr.write('nsenter stub requires pinned --net=/proc/self/fd/<fd> and command\n')
+        sys.exit(1)
+    try:
+        _oc_resolved = os.readlink(_oc_net_arg)
+    except OSError as _exc:
+        sys.stderr.write(f'Pinned netns fd {_oc_net_arg} unreadable: {_exc}\n')
+        sys.exit(1)
+    _oc_bs_path = root / 'owncast-bootstrap-state.json'
+    _oc_bs = json.loads(_oc_bs_path.read_text()) if _oc_bs_path.exists() else {}
+    _oc_expected_ns = _oc_bs.get('netns', 'net:[4026539999]')
+    if pathlib.Path(_oc_resolved).name != _oc_expected_ns or pathlib.Path(_oc_resolved).name == 'net:[4026531992]':
+        sys.stderr.write(f'Pinned netns fd {_oc_net_arg} resolved to {_oc_resolved!r}, expected {_oc_expected_ns!r}\n')
+        sys.exit(1)
+    _oc_unit = _oc_bs.get('unit', '')
+    if not _oc_unit or not (root / ('active-' + _oc_unit)).exists():
+        sys.stderr.write(f'Bootstrap unit {_oc_unit!r} is not active during nsenter\n')
+        sys.exit(1)
+    _oc_env = {**os.environ, 'AF_IN_BOOTSTRAP_NS': '1'}
+    sys.exit(subprocess.run(_oc_cmd, env=_oc_env).returncode)
+elif command == 'ss' and app == 'owncast':
+    _oc_port = os.environ.get('AF_APP_PORT', '8505')
+    for _oc_a in arguments:
+        _oc_m = re.search(r'sport\s*=\s*:([0-9]+)', _oc_a)
+        if _oc_m:
+            _oc_port = _oc_m.group(1)
+    if (root / 'active-af-owncast.service').exists() and failure != 'readiness':
+        print(f'LISTEN 0 4096 127.0.0.1:{_oc_port} 0.0.0.0:* users:(("owncast",pid=51515,fd=7))')
+    sys.exit(0)
 else:
     print(version)
 '''
@@ -1544,6 +2159,11 @@ class InstallerFixture:
                 (directory / name).chmod(0o755)
         if app == "rutorrent":
             mock_rutorrent_backend(self.commands)
+        # Tier 3 marketplace packages: extra host commands their installers invoke.
+        for name in {'kiwix': ('kiwix-serve', 'kiwix-manage', 'kiwix-search'), 'owncast': ('systemd-run', 'nsenter', 'ss', 'unshare'), 'bookstack': ('composer',)}.get(app, ()):
+            for directory in (self.commands, self.root / "usr/bin", self.root / "usr/sbin"):
+                shutil.copyfile(self.root / "host-command", directory / name)
+                (directory / name).chmod(0o755)
         if app == "photoprism":
             # Keep the libvips APT policy check off the host's real apt-cache (other apps keep the
             # apt-cache-absent fallback they were written against).
@@ -1600,6 +2220,16 @@ youtube_private_port() {
         if app == "outlinevpn":
             asset = Path("packages/package/assets/outlinevpn/outlinectl")
             self.file(asset, self.rewrite((ROOT / asset).read_text()))
+        if app == "owncast":
+            ns1 = self.root / "proc/1/ns"
+            ns1.mkdir(parents=True, exist_ok=True)
+            (ns1 / "net:[4026531992]").write_text("host-netns\n")
+            link1 = ns1 / "net"
+            if link1.is_symlink() or link1.exists():
+                link1.unlink()
+            link1.symlink_to("net:[4026531992]")
+            (self.root / "proc/net").mkdir(parents=True, exist_ok=True)
+            (self.root / "sys/fs/cgroup").mkdir(parents=True, exist_ok=True)
         self.prepare_release()
 
     def __enter__(self):
@@ -1609,6 +2239,18 @@ youtube_private_port() {
         self.close()
 
     def close(self):
+        if self.app == "owncast":
+            holder_state = self.root / "owncast-holder-state.json"
+            if holder_state.exists():
+                try:
+                    for pid_str in json.loads(holder_state.read_text()).keys():
+                        if pid_str.isdigit():
+                            try:
+                                os.kill(int(pid_str), 9)
+                            except OSError:
+                                pass
+                except Exception:
+                    pass
         self.temporary.cleanup()
 
     def file(self, relative, content):
@@ -1680,6 +2322,31 @@ youtube_private_port() {
             "bin/node": executable, "bin/npm": executable,
             "api/config/default.php": "<?php $version = '2.1.0';\n",
         }
+        if self.app == "bookstack":
+            real_git = "/usr/bin/git"
+            git_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": "/nonexistent", "GIT_ATTR_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "Matrix", "GIT_AUTHOR_EMAIL": "m@af.invalid", "GIT_COMMITTER_NAME": "Matrix", "GIT_COMMITTER_EMAIL": "m@af.invalid"}
+            def _mkrepo(rdir, rfiles, rtags=()):
+                rdir.mkdir(parents=True, exist_ok=True)
+                subprocess.run([real_git, "-C", str(rdir), "init", "-q"], env=git_env, check=True)
+                for rk, rv in rfiles.items():
+                    rp = rdir / rk; rp.parent.mkdir(parents=True, exist_ok=True); rp.write_text(rv)
+                subprocess.run([real_git, "-C", str(rdir), "add", "-A"], env=git_env, check=True)
+                subprocess.run([real_git, "-C", str(rdir), "commit", "-qm", "fixture"], env=git_env, check=True)
+                sha = subprocess.check_output([real_git, "-C", str(rdir), "rev-parse", "HEAD"], env=git_env, text=True).strip()
+                for rt in rtags: subprocess.run([real_git, "-C", str(rdir), "tag", rt], env=git_env, check=True)
+                return sha
+            vsha = _mkrepo(self.root / "vendor-repos/laravel/framework", {"composer.json": '{"name":"laravel/framework"}\n', "src/Framework.php": "<?php\nclass Framework {}\n"})
+            bpkgs = [{"name": "laravel/framework", "version": "v13.35.0", "type": "library", "source": {"type": "git", "url": "https://github.com/laravel/framework.git", "reference": vsha}, "dist": {"type": "zip", "url": f"https://api.github.com/repos/laravel/framework/zipball/{vsha}", "reference": vsha, "shasum": ""}}]
+            arepos = {}
+            acommits = {}
+            for bver in ("2.1.0", "2.2.0"):
+                bdir = self.root / f"upstream-bookstack-{bver}"
+                bsha = _mkrepo(bdir, {"composer.json": json.dumps({"name": "bookstackapp/bookstack", "require": {"php": "^8.3.0"}}) + "\n", "composer.lock": json.dumps({"packages": bpkgs}) + "\n", "version": f"v{bver}\n", "artisan": "#!/usr/bin/env php\n<?php\n", "public/index.php": "<?php echo 'bookstack';\n", "app/Settings/StatusController.php": "<?php\nclass StatusController {}\n"}, rtags=(f"v{bver}",))
+                arepos[bver] = str(bdir)
+                acommits[bver] = bsha
+            arepos["default"] = arepos["2.1.0"]
+            self.file("app-repos.json", json.dumps(arepos) + "\n")
+            self.file("app-commits.json", json.dumps(acommits) + "\n")
         if self.app == "jackett":
             files["Jackett/jackett.deps.json"] = json.dumps({"libraries": {"jackett/2.1.0": {}}})
         if self.app == "metube":
@@ -1700,7 +2367,7 @@ youtube_private_port() {
                          "apps/server/dist/ui/index.html", "apps/server/dist/assets/font.ttf", "packages/contracts/dist/index.js",
                          "apps/server/assets/font.ttf", "apps/ui/.env", ".next/BUILD_ID", "dist/server/index.js"):
                 files[name] = "fixture build output\n"
-        flat = ("autobrr", "autobrrctl", "qui", "filebrowser", "navidrome", "notifiarr", "Requestrr.WebApi", "unpackerr", "recyclarr", "recyclarr-server", "autoscan", "librespeed", "speedtest-backend", "vaultwarden", "rclone", "invidious_companion", "gitea-pages", "ntfy", "gokapi", "memos", "vikunja")
+        flat = ("autobrr", "autobrrctl", "qui", "filebrowser", "navidrome", "notifiarr", "Requestrr.WebApi", "unpackerr", "recyclarr", "recyclarr-server", "autoscan", "librespeed", "speedtest-backend", "vaultwarden", "rclone", "invidious_companion", "gitea-pages", "ntfy", "gokapi", "memos", "vikunja", "kiwix-serve", "kiwix-manage", "kiwix-search", "mediamtx", "owncast", "sshwifty_linux_amd64")
         for name in flat:
             files[name] = executable
         for name in ("Sonarr", "Radarr", "Lidarr", "Readarr", "Prowlarr", "Jackett", "Kavita", "AdGuardHome"):
@@ -1710,6 +2377,8 @@ youtube_private_port() {
         files["flaresolverr/flaresolverr"] = executable
         files["Listenarr.Api"] = executable
         files["usr/local/bin/silo"] = executable
+        for name in ("kiwix-serve", "kiwix-manage", "kiwix-search"):
+            files[f"usr/local/bin/{name}"] = executable
         files["bin/photoprism"] = executable
         files["bin/code-server"] = executable
         if self.app == "code-server":
@@ -1837,6 +2506,8 @@ youtube_private_port() {
             "AETHERFLOW_SKIP_PROVENANCE_VERIFY": "1",
             "DELETE_DATA": "false", **environment,
         }
+        if self.app == "owncast":
+            variables.setdefault("AF_CGROUP_ROOT", str(self.root / "sys/fs/cgroup"))
         if self.app == "readarr":
             archive_path = self.root / "release.tar.gz"
             if archive_path.is_file() and "AF_READARR_VERIFIED_ARCHIVE" not in environment:
