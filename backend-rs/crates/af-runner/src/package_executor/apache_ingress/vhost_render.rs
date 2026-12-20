@@ -745,12 +745,17 @@ pub(crate) fn render_managed_apache_vhost(
     } else {
         String::new()
     };
-    // Silo, OliveTin (ConnectRPC server-streaming) and Dagu (SSE) stream live output.
-    let proxy_pass_opts = if matches!(req.app_name.as_str(), "silo" | "olivetin" | "dagu") {
+    // Silo, OliveTin (ConnectRPC server-streaming), Dagu (SSE) and UpSnap (PocketBase
+    // realtime SSE) stream live output.
+    let proxy_pass_opts = if matches!(
+        req.app_name.as_str(),
+        "silo" | "olivetin" | "dagu" | "upsnap"
+    ) {
         " flushpackets=on"
-    } else if matches!(req.app_name.as_str(), "tuwunel" | "collabora") {
+    } else if matches!(req.app_name.as_str(), "tuwunel" | "collabora" | "trilium") {
         // Matrix event IDs and Collabora WOPI source URLs carry %2F; federation
-        // requests are signed over the raw URI.
+        // requests are signed over the raw URI. Trilium note paths and sync API
+        // routes carry encoded slashes too.
         " nocanon"
     } else {
         ""
@@ -853,7 +858,7 @@ pub(crate) fn render_managed_apache_vhost(
         blocks.push("    RequestHeader unset CF-Connecting-IP".to_string());
         blocks.push("    RequestHeader unset X-Client-IP".to_string());
     }
-    if matches!(req.app_name.as_str(), "tuwunel" | "collabora")
+    if matches!(req.app_name.as_str(), "tuwunel" | "collabora" | "trilium")
         && !blocks
             .iter()
             .any(|block| block.contains("AllowEncodedSlashes"))
@@ -900,6 +905,50 @@ fn copyparty_apache_vhost_lifts_request_body_cap_for_large_uploads() {
 }
 
 #[cfg(test)]
+#[test]
+fn selfhosted_gap_vhosts_keep_trilium_encoded_slashes_and_flush_upsnap_sse() {
+    let render = |app: &str, port: i32| {
+        let req = af_models::RunnerApacheVhostRequest {
+            app_name: app.to_string(),
+            listen_port: port,
+            internal_domain: Some(format!("{app}.aether.local")),
+            public_domain: None,
+            external_access_enabled: false,
+            tls_enabled: false,
+            remove_only: false,
+            reload_apache: false,
+        };
+        render_managed_apache_vhost(
+            &req,
+            &format!("{app}.aether.local"),
+            false,
+            &LibreSpeedUpstreamTlsConfig::default(),
+            None,
+            &[],
+            &[],
+        )
+        .unwrap_or_else(|err| panic!("render {app} vhost: {err}"))
+    };
+    let trilium = render("trilium", 8093);
+    assert!(trilium.contains("ProxyPass / http://127.0.0.1:8093/ nocanon"));
+    assert_eq!(trilium.matches("AllowEncodedSlashes NoDecode").count(), 1);
+    assert!(!requires_external_app_auth("trilium"));
+
+    let upsnap = render("upsnap", 8100);
+    assert!(upsnap.contains("ProxyPass / http://127.0.0.1:8100/ flushpackets=on"));
+    assert!(!upsnap.contains("AllowEncodedSlashes"));
+
+    for (app, port) in [("stash", 9999), ("mylar3", 8092)] {
+        let rendered = render(app, port);
+        assert!(
+            rendered.contains(&format!("ProxyPass / http://127.0.0.1:{port}/\n")),
+            "{app}"
+        );
+        assert!(!rendered.contains("AllowEncodedSlashes"), "{app}");
+        assert!(!requires_external_app_auth(app), "{app}");
+    }
+}
+
 #[test]
 fn tuwunel_apache_vhost_preserves_raw_matrix_paths_without_gateway_auth() {
     let req = af_models::RunnerApacheVhostRequest {

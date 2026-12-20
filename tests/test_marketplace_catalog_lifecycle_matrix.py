@@ -39,6 +39,10 @@ CATALOG_APPS = (
     "n8n", "palate", "gitea", "gitea-pages", "organizr", "dispatcharr", "duplicati", "filebot", "listenarr",
     "notifiarr", "novnc", "kasmvnc", "mcvnc", "pyload", "quassel", "requestrr", "seedcross",
     "unmanic", "xrdp", "x2go", "piped", "invidious", "outlinevpn", "mopidy", "silo", "mchub",
+    "mylar3",
+    "upsnap",
+    "stash",
+    "trilium",
     "ntfy",
     "miniflux",
     "photoprism",
@@ -153,9 +157,24 @@ PORT_CONFIG_EXPECTATIONS = {
     "seedcross": (("opt/seedcross/start-seedcross.sh", r"--bind 127\.0\.0\.1:{port}\b"),),
     "unmanic": (("var/lib/unmanic/.unmanic/config/settings.json", r"\"ui_port\"\s*:\s*{port}\b"),),
     "xrdp": (("etc/xrdp/startwm.sh", r"(?m)^exec dbus-run-session -- startxfce4$"),),
+    "mylar3": (
+        ("etc/mylar3/config.ini", r"(?ms)^\[Interface\]\n(?:(?!^\[).)*^http_port\s*=\s*{port}\s*$"),
+        ("etc/mylar3/config.ini", r"(?ms)^\[Interface\]\n(?:(?!^\[).)*^http_host\s*=\s*127\.0\.0\.1\s*$"),
+        ("etc/systemd/system/af-mylar3.service", r"--port {port}\b"),
+    ),
     "x2go": (("commands.jsonl", r"\"systemctl\", \"enable\", \"--now\", \"x2goserver\.service\""),),
     "piped": (("etc/piped/httpd.conf", r"(?m)^Listen 127\.0\.0\.1:{port}$"),),
     "invidious": (("etc/invidious/config.yml", r"(?m)^port:\s*{port}\s*$"),),
+    "upsnap": (("etc/upsnap/upsnap.env", r"(?m)^UPSNAP_HTTP_LISTEN=127\.0\.0\.1:{port}$"),),
+    "stash": (
+        ("etc/stash/stash.env", r"(?m)^STASH_PORT={port}$"),
+        ("etc/stash/stash.env", r"(?m)^STASH_HOST=127\.0\.0\.1$"),
+        ("var/lib/stash/config.yml", r"(?m)^port:\s*{port}\s*$"),
+    ),
+    "trilium": (
+        ("etc/trilium/config.ini", r"(?ms)^\[Network\]\n(?:(?!^\[).)*^host=127\.0\.0\.1$"),
+        ("etc/trilium/config.ini", r"(?ms)^\[Network\]\n(?:(?!^\[).)*^port={port}$"),
+    ),
     "outlinevpn": (
         ("etc/outlinevpn/outlinevpn.env", r"(?m)^SB_API_PORT=28441$"),
         ("var/lib/outlinevpn/shadowbox_server_config.json", r"\"portForNewAccessKeys\": 28442\b"),
@@ -228,6 +247,7 @@ VERSION_RECEIPT_EXPECTATIONS = {
     "tautulli": ("opt/Tautulli/.af-version",), "jackett": ("opt/Jackett/.af-version",),
     "flaresolverr": ("opt/flaresolverr/.af-version",), "navidrome": ("opt/navidrome/.af-version",),
     "mopidy": ("etc/mopidy/.af-version",),
+    "mylar3": ("opt/mylar3/.af-version",),
     "threadfin": ("var/lib/threadfin/.af-version",), "qbittorrent": ("var/lib/qbittorrent/.af-version",),
     "deluge": ("var/lib/deluge/.af-version",), "transmission": ("var/lib/transmission-daemon/.af-version",),
     "sabnzbd": ("opt/SABnzbd/.af-version",), "nzbget": ("opt/nzbget/.af-version",),
@@ -241,6 +261,9 @@ VERSION_RECEIPT_EXPECTATIONS = {
     "uptimekuma": ("opt/uptime-kuma/.af-version",), "homeassistant": ("srv/homeassistant/.af-version",),
     "jellyseerr": ("opt/jellyseerr/.af-version",), "adguardhome": ("opt/AdGuardHome/.af-version",),
     "rtorrent": ("var/lib/rtorrent/.af-version",), "rutorrent": ("var/www/rutorrent/.af-version",),
+    "upsnap": ("opt/upsnap/.af-version",),
+    "stash": ("opt/stash/.af-version",),
+    "trilium": ("opt/trilium/.af-version",),
     "rclone": ("var/lib/rclone/.af-version",), "mergerfs": ("var/lib/mergerfs/.af-version",),
     "cloudplow": ("opt/cloudplow/.af-version",), "unpackerr": ("opt/unpackerr/.af-version",),
     "autoscan": ("opt/autoscan/.af-version",), "recyclarr": ("opt/recyclarr/.af-version",),
@@ -399,6 +422,10 @@ CANONICAL_APP_STATE_SENTINELS: dict[str, tuple[str, ...]] = {
         "var/www/organizr/api/db/operator-data.sentinel",
     ),
     "dispatcharr": ("var/lib/dispatcharr/operator-data.sentinel",),
+    "mylar3": ("var/lib/mylar3/operator-data.sentinel", "etc/mylar3/operator-data.sentinel"),
+    "upsnap": ("var/lib/upsnap/operator-data.sentinel", "etc/upsnap/operator-data.sentinel"),
+    "stash": ("var/lib/stash/operator-data.sentinel", "etc/stash/operator-data.sentinel"),
+    "trilium": ("var/lib/trilium/operator-data.sentinel", "etc/trilium/operator-data.sentinel"),
     "duplicati": ("var/lib/duplicati/operator-data.sentinel",),
     "filebot": ("var/lib/filebot/operator-data.sentinel",),
     "listenarr": ("var/lib/listenarr/operator-data.sentinel",),
@@ -712,6 +739,11 @@ elif command in ('python3', 'python'):
         directory = pathlib.Path(arguments[-1]) / 'bin'
         for name in ('python', 'python3', 'pip', 'pip3', 'gunicorn', 'unmanic', 'pyload', 'cps', 'open-webui'):
             install_stub(directory / name)
+    elif app == 'mylar3' and arguments and arguments[0] == '-c' and 'import natsort' in arguments[1]:
+        if failure == 'import-check':
+            sys.stderr.write("Mylar3 runtime import check failed for module natsort: No module named 'distutils'\n")
+            sys.exit(74)
+        sys.exit(0)
     elif '-m' in arguments and 'pip' in arguments:
         if failure == 'build': sys.exit(74)
     elif app == 'open-webui' and '-c' in arguments:
@@ -809,6 +841,29 @@ elif command in ('curl', 'wget'):
         elif source_url.endswith('.sha256sum'): source_url = source_url[:-len('.sha256sum')]
         if app == 'mchub' and '/McEveritts/McHub/releases/download/' in source_url and source_url.endswith('.tar.gz'):
             return mchub_release_bytes(source_url.rsplit('/', 1)[-1][:-len('.tar.gz')])
+        if app == 'trilium' and '/TriliumNext/Trilium/releases/download/' in source_url and source_url.endswith('.tar.xz'):
+            import io, tarfile
+            asset_name = source_url.rsplit('/', 1)[-1]
+            archive_root = asset_name[:-len('.tar.xz')].replace('-v', '-', 1)
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode='w:xz') as release:
+                for directory in (archive_root, archive_root + '/node', archive_root + '/node/bin', archive_root + '/assets', archive_root + '/public'):
+                    entry = tarfile.TarInfo(directory)
+                    entry.type, entry.mode, entry.mtime = tarfile.DIRTYPE, 0o755, 0
+                    release.addfile(entry)
+                members = [
+                    ('node/bin/node', (root / 'host-command').read_bytes(), 0o755),
+                    ('trilium.sh', b'#!/bin/sh\nexec ./node/bin/node main.mjs\n', 0o755),
+                    ('assets/config-sample.ini', b'[Network]\nport=8080\n', 0o644),
+                    ('public/index.html', b'<!doctype html><title>Trilium</title>\n', 0o644),
+                ]
+                if failure != 'trilium-layout':
+                    members.append(('main.mjs', b'console.log("trilium fixture");\n', 0o644))
+                for name, payload, mode in members:
+                    entry = tarfile.TarInfo(archive_root + '/' + name)
+                    entry.size, entry.mode, entry.mtime = len(payload), mode, 0
+                    release.addfile(entry, io.BytesIO(payload))
+            return buffer.getvalue()
         if source_url == 'https://raw.githubusercontent.com/pi-hole/pi-hole/f7c0220e63e753c664a1ec08d42d6b647b86005d/automated%20install/basic-install.sh': return (root / 'pihole-bootstrap.sh').read_bytes()
         if source_url.startswith('https://deb.nodesource.com/setup_') or source_url in (
             'https://raw.githubusercontent.com/nodesource/distributions/42da07fa46a3e9649f47416743a5563f9f19028f/scripts/deb/setup_20.x',
@@ -841,6 +896,7 @@ elif command in ('curl', 'wget'):
         if source_url.endswith('.run'):
             return ('#!/bin/sh\nwhile [ "$1" != "--destdir" ]; do shift; done\nshift\nmkdir -p "$1"\ncp "$AF_FIXTURE_ROOT/host-command" "$1/nzbget"\nchmod 755 "$1/nzbget"\nprintf "ControlPort=6789\\nControlUsername=default\\nControlPassword=default\\n" > "$1/nzbget.conf"\n').encode()
         if app == 'gitea': return pathlib.Path('/usr/bin/true').read_bytes()
+        if app == 'stash': return (root / 'host-command').read_bytes()
         if app in ('threadfin', 'scrutiny', 'miniflux'): return (root / 'host-command').read_bytes()
         return (root / 'release.tar.gz').read_bytes()
     def publish(destination, payload, source_url):
@@ -1357,6 +1413,47 @@ elif command in ('curl', 'wget'):
             asset['digest'] = 'sha256:' + digest
             sum_asset['digest'] = 'sha256:' + sum_digest
         print(json.dumps({'tag_name': tag, 'prerelease': False, 'draft': False, 'assets': [asset, sum_asset]}))
+    elif app == 'stash' and '/repos/stashapp/stash/releases/tags/' in url:
+        req_tag = url.split('?', 1)[0].split('/releases/tags/', 1)[1]
+        if failure == 'missing-release':
+            sys.exit(22)
+        payload = (root / 'host-command').read_bytes()
+        digest = '0' * 64 if failure in ('corrupt-checksum', 'corrupt-release-digest') else hashlib.sha256(payload).hexdigest()
+        assets = []
+        for asset_name in ('stash-linux', 'stash-linux-arm64v8'):
+            item = {'name': asset_name, 'browser_download_url': 'https://github.com/stashapp/stash/releases/download/' + req_tag + '/' + asset_name}
+            if failure not in ('checksum', 'missing-checksum'):
+                item['digest'] = 'sha256:' + digest
+            assets.append(item)
+        print(json.dumps({'tag_name': req_tag, 'draft': False, 'prerelease': failure == 'prerelease', 'assets': assets}))
+    elif app == 'trilium' and '/repos/TriliumNext/Trilium/releases' in url:
+        bare_url = url.split('?', 1)[0]
+        if failure == 'download':
+            sys.exit(22)
+        def _make_trilium_release(rel_tag):
+            assets = []
+            for tr_arch in ('x64', 'arm64'):
+                asset_name = 'TriliumNotes-Server-' + rel_tag + '-linux-' + tr_arch + '.tar.xz'
+                asset_url = 'https://github.com/TriliumNext/Trilium/releases/download/' + rel_tag + '/' + asset_name
+                asset = {'name': asset_name, 'browser_download_url': asset_url}
+                if failure in ('corrupt-checksum', 'corrupt-release-digest'):
+                    asset['digest'] = 'sha256:' + ('0' * 64)
+                elif failure not in ('checksum', 'missing-checksum'):
+                    asset['digest'] = 'sha256:' + hashlib.sha256(artifact_bytes(asset_url)).hexdigest()
+                assets.append(asset)
+            return {'tag_name': rel_tag, 'prerelease': False, 'draft': False, 'assets': assets}
+        if '/releases/tags/' in bare_url:
+            import urllib.parse
+            req_tag = urllib.parse.unquote(bare_url.split('/releases/tags/', 1)[1])
+            if req_tag == os.environ.get('AF_FIXTURE_MISSING_TAG', 'v99.99.99'):
+                sys.exit(22)
+            print(json.dumps(_make_trilium_release(req_tag)))
+        else:
+            print(json.dumps([
+                {'tag_name': 'web-clipper-v1.1.1', 'prerelease': False, 'draft': False, 'assets': []},
+                {'tag_name': 'v99.0.0-rc.1', 'prerelease': True, 'draft': False, 'assets': []},
+                _make_trilium_release('v' + version),
+            ]))
     elif any('ifconfig.me' in entry for entry in arguments): print('192.0.2.2')
     elif any('http_code' in entry for entry in arguments):
         bare_url = url.split('?', 1)[0]
@@ -1672,6 +1769,14 @@ elif command in ('sudo', 'runuser', 'su'):
         write_file(root / 'var/lib/thelounge/users/admin.json', '{"password":"fixture-hash"}\n')
     if any('syncthing' in entry for entry in arguments) and 'generate' in arguments:
         write_file(root / 'var/lib/syncthing/config.xml', '<configuration><gui><user>admin</user><password>fixture-hash</password></gui></configuration>\n')
+    if app == 'upsnap' and 'migrate' in arguments:
+        import sqlite3
+        db_path = root / 'var/lib/upsnap/pb_data/data.db'
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        conn.execute('CREATE TABLE IF NOT EXISTS _superusers (id TEXT PRIMARY KEY, email TEXT UNIQUE, emailVisibility INTEGER, password TEXT, tokenKey TEXT UNIQUE, verified INTEGER, created TEXT, updated TEXT)')
+        conn.commit()
+        conn.close()
     if '--' in arguments:
         inner = arguments[arguments.index('--') + 1:]
         if inner and pathlib.Path(inner[0]).name == 'timeout':
@@ -1835,6 +1940,26 @@ elif command == 'pihole':
 elif command == 'rustc':
     if '--version' in arguments:
         print('rustc ' + os.environ.get('AF_FIXTURE_RUST_VERSION', '1.89.0') + ' (fixture)')
+elif app == 'mylar3' and command in ('pip', 'pip3'):
+    if failure in ('build', 'pip-build'): sys.exit(74)
+    if '--help' in arguments:
+        print('--report')
+    elif '--report' in arguments:
+        report_path = pathlib.Path(arguments[arguments.index('--report') + 1])
+        dep_sha = hashlib.sha256(b'fixture-mylar3-dep').hexdigest()
+        install_items = [
+            {'metadata': {'name': 'CherryPy', 'version': '18.10.0'}, 'download_info': {'url': 'https://files.pythonhosted.org/packages/fixture/cherrypy-18.10.0-py2.py3-none-any.whl', 'archive_info': {'hashes': {'sha256': dep_sha}}}},
+            {'metadata': {'name': 'Mako', 'version': '1.3.10'}, 'download_info': {'url': 'https://files.pythonhosted.org/packages/fixture/mako-1.3.10-py3-none-any.whl', 'archive_info': {'hashes': {'sha256': dep_sha}}}},
+        ]
+        if any(arg == 'setuptools' or arg.startswith('setuptools=') for arg in arguments):
+            install_items.append({'metadata': {'name': 'setuptools', 'version': '84.2.1'}, 'download_info': {'url': 'https://files.pythonhosted.org/packages/fixture/setuptools-84.2.1-py3-none-any.whl', 'archive_info': {'hashes': {'sha256': dep_sha}}}})
+        write_file(report_path, json.dumps({'version': '1', 'install': install_items}))
+    elif '-r' in arguments:
+        req_file = pathlib.Path(arguments[arguments.index('-r') + 1])
+        req_lines = [line.strip() for line in req_file.read_text().splitlines() if line.strip() and not line.strip().startswith('#')]
+        if '--require-hashes' in arguments and not all('--hash=sha256:' in line for line in req_lines):
+            sys.exit(74)
+        write_file(root / 'mylar3-hashed-reqs.txt', '\n'.join(req_lines) + '\n')
 elif command in ('chown', 'usermod', 'useradd', 'userdel', 'groupdel', 'flock', 'sysctl', 'a2enmod', 'a2dismod', 'a2ensite', 'a2dissite', 'apache2ctl', 'update-alternatives', 'setcap', 'mount', 'umount', 'fusermount', 'hostnamectl', 'sleep', 'pip', 'pip3', 'cargo', 'loginctl', 'ufw', 'crontab'):
     if command in ('pip', 'pip3', 'cargo') and failure in ('build', 'pip-build'): sys.exit(74)
     if app == 'open-webui' and command in ('pip', 'pip3'):
@@ -2349,6 +2474,10 @@ youtube_private_port() {
             self.file("app-commits.json", json.dumps(acommits) + "\n")
         if self.app == "jackett":
             files["Jackett/jackett.deps.json"] = json.dumps({"libraries": {"jackett/2.1.0": {}}})
+        if self.app == "mylar3":
+            files["Mylar.py"] = executable
+            files["ascii_logo.nfo"] = "MYLAR3\n"
+            files[".LAST_RELEASE"] = " (HEAD -> stable, tag: v2.1.0)\nabcdef123456\n"
         if self.app == "metube":
             files["app/main.py"] = "# fixture metube\n"
             files["ui/package.json"] = json.dumps({"name": "metube", "version": "0.0.0", "packageManager": "pnpm@10.5.0"}) + "\n"
@@ -2368,6 +2497,7 @@ youtube_private_port() {
                          "apps/server/assets/font.ttf", "apps/ui/.env", ".next/BUILD_ID", "dist/server/index.js"):
                 files[name] = "fixture build output\n"
         flat = ("autobrr", "autobrrctl", "qui", "filebrowser", "navidrome", "notifiarr", "Requestrr.WebApi", "unpackerr", "recyclarr", "recyclarr-server", "autoscan", "librespeed", "speedtest-backend", "vaultwarden", "rclone", "invidious_companion", "gitea-pages", "ntfy", "gokapi", "memos", "vikunja", "kiwix-serve", "kiwix-manage", "kiwix-search", "mediamtx", "owncast", "sshwifty_linux_amd64")
+        flat += ("upsnap",) if self.app == "upsnap" else ()
         for name in flat:
             files[name] = executable
         for name in ("Sonarr", "Radarr", "Lidarr", "Readarr", "Prowlarr", "Jackett", "Kavita", "AdGuardHome"):

@@ -1429,6 +1429,17 @@ fn github_nightly_release_has_verified_host_arch_asset(
     match repo_lower.as_str() {
         // Installed from PyPI / npm; GitHub Releases carry zero binary assets.
         "home-assistant/core" | "thelounge/thelounge" => true,
+        "seriousm4x/upsnap" => {
+            let upsnap_arch = match host_arch {
+                "x86_64" | "amd64" => "amd64",
+                "aarch64" | "arm64" => "arm64",
+                _ => return false,
+            };
+            let expected = format!("UpSnap_{tag}_linux_{upsnap_arch}.zip");
+            rel.assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+        }
         "sonarr/sonarr" | "radarr/radarr" | "lidarr/lidarr" | "prowlarr/prowlarr" => {
             let (title, stable_branch) = match repo_lower.as_str() {
                 "sonarr/sonarr" => ("Sonarr", "main"),
@@ -4870,5 +4881,256 @@ mod channel_discovery_fixture_tests {
         assert_eq!(stable_ver, "4.0.14.2900");
 
         server.abort();
+    }
+
+    fn load_selfhosted_gap_discovery_package(app: &str, channel: &str) -> Package {
+        let automation: std::collections::BTreeMap<String, af_models::PackageAutomation> =
+            serde_json::from_str(crate::EMBEDDED_AUTOMATION_JSON)
+                .expect("EMBEDDED_AUTOMATION_JSON must parse");
+        let entry = automation
+            .get(app)
+            .unwrap_or_else(|| panic!("missing automation entry for {app}"));
+        let mut pkg = Package {
+            name: app.to_string(),
+            selected_channel: channel.to_string(),
+            ..Default::default()
+        };
+        af_models::merge_package_automation(&mut pkg, entry);
+        af_models::package_for_discovery(&pkg)
+    }
+
+    #[tokio::test]
+    async fn stable_discovery_skips_non_server_rolling_and_asset_less_selfhosted_gap_tags() {
+        let valid_sha = format!("sha256:{}", "a".repeat(64));
+        let github_cases: Vec<(&str, &str, serde_json::Value, &str)> = vec![
+            (
+                "trilium",
+                "TriliumNext/Trilium",
+                serde_json::json!([
+                    // web-clipper releases carry a higher SemVer (1.1.1 > 0.108.1).
+                    {"tag_name": "web-clipper-v1.1.1", "prerelease": false, "draft": false, "published_at": "2026-12-15T00:00:00Z",
+                     "assets": [{"name": "trilium-web-clipper-chrome-1.1.1.zip", "digest": valid_sha}]},
+                    {"tag_name": "nightly", "prerelease": false, "draft": false, "published_at": "2026-12-19T00:00:00Z", "assets": []},
+                    {"tag_name": "v0.108.1", "prerelease": false, "draft": false, "published_at": "2026-12-12T00:00:00Z",
+                     "assets": [{"name": "TriliumNotes-Server-v0.108.1-linux-x64.tar.xz", "digest": valid_sha}]},
+                    {"tag_name": "v0.108.0-rc.1", "prerelease": true, "draft": false, "published_at": "2026-12-01T00:00:00Z", "assets": []},
+                    {"tag_name": "v0.108.0", "prerelease": false, "draft": false, "published_at": "2026-12-05T00:00:00Z", "assets": []}
+                ]),
+                "0.108.1",
+            ),
+            (
+                "stash",
+                "stashapp/stash",
+                serde_json::json!([
+                    // The rolling latest_develop tag must never be Stable, even if mis-flagged.
+                    {"tag_name": "latest_develop", "prerelease": false, "draft": false, "published_at": "2026-12-19T00:00:00Z",
+                     "assets": [{"name": "stash-linux", "digest": valid_sha}]},
+                    {"tag_name": "v0.32.1", "prerelease": false, "draft": false, "published_at": "2026-11-01T00:00:00Z",
+                     "assets": [{"name": "stash-linux", "digest": valid_sha}]},
+                    {"tag_name": "v0.32.0", "prerelease": false, "draft": false, "published_at": "2026-10-01T00:00:00Z", "assets": []}
+                ]),
+                "0.32.1",
+            ),
+            (
+                "upsnap",
+                "seriousm4x/UpSnap",
+                serde_json::json!([
+                    {"tag_name": "5.8.0-beta.0", "prerelease": true, "draft": false, "assets": []},
+                    {"tag_name": "5.7.5", "prerelease": false, "draft": false, "published_at": "2026-11-12T00:00:00Z",
+                     "assets": [{"name": "UpSnap_5.7.5_linux_amd64.zip", "digest": valid_sha}]},
+                    {"tag_name": "5.7.4", "prerelease": false, "draft": false, "published_at": "2026-10-12T00:00:00Z", "assets": []}
+                ]),
+                "5.7.5",
+            ),
+            (
+                "mylar3",
+                "MylarComics/mylar3",
+                serde_json::json!([
+                    {"tag_name": "v0.11.0", "prerelease": false, "draft": false, "published_at": "2026-10-10T00:00:00Z", "assets": []},
+                    {"tag_name": "v0.10.0", "prerelease": false, "draft": false, "published_at": "2026-08-10T00:00:00Z", "assets": []}
+                ]),
+                "0.11.0",
+            ),
+            (
+                "photoprism",
+                "photoprism/photoprism",
+                serde_json::json!([
+                    // An older build date published later must not win.
+                    {"tag_name": "261007-65faaae5d", "prerelease": false, "draft": false, "published_at": "2026-11-05T00:00:00Z",
+                     "assets": [{"name": "photoprism_261007-65faaae5d-linux-amd64.tar.gz", "digest": valid_sha}]},
+                    {"tag_name": "preview", "prerelease": false, "draft": false, "published_at": "2026-12-01T00:00:00Z", "assets": []},
+                    {"tag_name": "261029-963b58c50", "prerelease": false, "draft": false, "published_at": "2026-10-29T00:00:00Z",
+                     "assets": [{"name": "photoprism_261029-963b58c50-linux-amd64.tar.gz", "digest": valid_sha}]},
+                    {"tag_name": "251130-b3068414c", "prerelease": false, "draft": false, "published_at": "2025-11-30T00:00:00Z", "assets": []}
+                ]),
+                "261029-963b58c50",
+            ),
+            (
+                "miniflux",
+                "miniflux/v2",
+                serde_json::json!([
+                    // Go module mirror tag v2.3.8 and asset-less 2.3.7 must both be skipped.
+                    {"tag_name": "v2.3.8", "prerelease": false, "draft": false, "published_at": "2026-12-16T00:00:00Z",
+                     "assets": [{"name": "miniflux-linux-amd64", "digest": valid_sha}, {"name": "miniflux-linux-arm64", "digest": valid_sha}]},
+                    {"tag_name": "2.3.7", "prerelease": false, "draft": false, "published_at": "2026-12-15T00:00:00Z", "assets": []},
+                    {"tag_name": "2.3.6", "prerelease": false, "draft": false, "published_at": "2026-12-10T00:00:00Z",
+                     "assets": [{"name": "miniflux-linux-amd64", "digest": valid_sha}, {"name": "miniflux-linux-arm64", "digest": valid_sha}]}
+                ]),
+                "2.3.6",
+            ),
+        ];
+
+        let mut router = Router::new();
+        for (_, repo, payload, _) in &github_cases {
+            let body = payload.to_string();
+            router = router.route(
+                &format!("/repos/{repo}/releases"),
+                get(move || {
+                    let body = body.clone();
+                    async move { body }
+                }),
+            );
+        }
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for (app, expected_repo, _, expected_ver) in &github_cases {
+            let discovery = load_selfhosted_gap_discovery_package(app, "stable");
+            assert_eq!(discovery.update_source, "github", "{app}");
+            assert_eq!(discovery.update_repo, *expected_repo, "{app}");
+            let (ver, _, _) = detect_latest_version(&client, &base, &discovery)
+                .await
+                .unwrap_or_else(|err| panic!("stable discovery failed for {app}: {err}"));
+            assert_eq!(ver, *expected_ver, "wrong stable version for {app}");
+        }
+
+        assert!(
+            crate::workers::package_updates::versioning::is_newer_version_scalar_for_source(
+                "261007-65faaae5d",
+                "261029-963b58c50",
+                "github"
+            )
+        );
+        assert!(
+            !crate::workers::package_updates::versioning::is_newer_version_scalar_for_source(
+                "261029-963b58c50",
+                "261007-65faaae5d",
+                "github"
+            )
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn upsnap_nightly_channel_selects_beta_with_verified_host_arch_zip() {
+        let discovery = load_selfhosted_gap_discovery_package("upsnap", "nightly");
+        assert_eq!(discovery.update_source, "github");
+        assert_eq!(discovery.update_repo, "seriousm4x/UpSnap");
+        let spec = discovery
+            .active_channel_spec
+            .as_ref()
+            .expect("upsnap nightly spec");
+
+        let valid_sha = format!("sha256:{}", "b".repeat(64));
+        let router = Router::new().route(
+            "/repos/seriousm4x/UpSnap/releases",
+            get(move || {
+                let s = valid_sha.clone();
+                async move {
+                    serde_json::json!([
+                        // A higher beta without a host-arch digest must be skipped.
+                        {"tag_name": "5.9.0-beta.0", "prerelease": true, "draft": false,
+                         "assets": [{"name": "UpSnap_5.9.0-beta.0_linux_amd64.zip"}]},
+                        // A beta whose only digested asset is for another arch must be skipped.
+                        {"tag_name": "5.8.1-beta.0", "prerelease": true, "draft": false,
+                         "assets": [{"name": "UpSnap_5.8.1-beta.0_linux_arm64.zip", "digest": s}]},
+                        {"tag_name": "5.8.0-beta.0", "prerelease": true, "draft": false,
+                         "assets": [{"name": "UpSnap_5.8.0-beta.0_linux_amd64.zip", "digest": s}]},
+                        {"tag_name": "5.7.5", "prerelease": false, "draft": false,
+                         "assets": [{"name": "UpSnap_5.7.5_linux_amd64.zip", "digest": s}]}
+                    ])
+                    .to_string()
+                }
+            }),
+        );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (ver, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            &discovery.update_repo,
+            &discovery.update_channel,
+            &spec.tag_pattern,
+            &spec.asset_pattern,
+            &spec.version_scheme,
+            "x86_64",
+        )
+        .await
+        .expect("upsnap nightly discovery should succeed");
+        assert_eq!(ver, "5.8.0-beta.0");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mylar3_nightly_channel_selects_git_nightly_branch_head() {
+        let discovery = load_selfhosted_gap_discovery_package("mylar3", "nightly");
+        assert_eq!(discovery.update_source, "git");
+        assert_eq!(
+            discovery.update_repo_url,
+            "https://github.com/MylarComics/mylar3.git"
+        );
+        let spec = discovery
+            .active_channel_spec
+            .as_ref()
+            .expect("mylar3 nightly spec");
+        assert_eq!(spec.update_branch, "nightly");
+        assert_eq!(spec.version_scheme, "commit");
+
+        let repo_dir =
+            std::env::temp_dir().join(format!("af-mylar3-nightly-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .expect("git must execute");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run_git(&["init", "-b", "master"]);
+        std::fs::write(repo_dir.join("README.md"), "mylar3 master\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "master commit"]);
+        let master_sha = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["checkout", "-b", "nightly"]);
+        std::fs::write(repo_dir.join("README.md"), "mylar3 nightly\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "nightly commit"]);
+        let nightly_sha = run_git(&["rev-parse", "HEAD"]);
+        assert_ne!(master_sha, nightly_sha);
+
+        let local_url = format!("file://{}", repo_dir.display());
+        let (ver, _, _) = detect_latest_git_head_for_branch(
+            &local_url,
+            "MylarComics/mylar3",
+            &spec.update_branch,
+        )
+        .await
+        .expect("mylar3 git nightly branch discovery should succeed");
+        assert_eq!(ver, nightly_sha);
+        let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }

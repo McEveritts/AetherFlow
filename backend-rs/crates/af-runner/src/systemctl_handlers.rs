@@ -207,6 +207,14 @@ pub fn is_managed_runner_systemd_unit(raw_unit: &str) -> bool {
             | "af-nodered"
             | "sshwifty"
             | "af-sshwifty"
+            | "upsnap"
+            | "af-upsnap"
+            | "stash"
+            | "af-stash"
+            | "mylar3"
+            | "af-mylar3"
+            | "trilium"
+            | "af-trilium"
     ) {
         return true;
     }

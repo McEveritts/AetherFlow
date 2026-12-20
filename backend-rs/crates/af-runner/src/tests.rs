@@ -269,6 +269,24 @@ fn selfhosted_gap_units_keep_their_sandbox_hardening() {
     }
 
     // mumble-server: reset the vendor deny-list before the allow-list and keep ProtectHome=yes.
+    // UpSnap alone gets CAP_NET_RAW and AF_PACKET (ICMP ping and ARP discovery).
+    let upsnap_dropin = render_systemd_sandbox_dropin("go", "af-upsnap.service", &[]);
+    assert!(upsnap_dropin
+        .contains("\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET\n"));
+    assert!(upsnap_dropin.contains("\nCapabilityBoundingSet=CAP_NET_RAW\n"));
+    assert!(upsnap_dropin.contains("\nAmbientCapabilities=CAP_NET_RAW\n"));
+    assert!(upsnap_dropin.contains("NoNewPrivileges=yes"));
+    for unit in [
+        "af-glance.service",
+        "af-stash.service",
+        "af-upsnap-helper.service",
+    ] {
+        let dropin = render_systemd_sandbox_dropin("go", unit, &[]);
+        assert!(dropin.contains("\nCapabilityBoundingSet=\n"), "{unit}");
+        assert!(dropin.contains("\nAmbientCapabilities=\n"), "{unit}");
+        assert!(!dropin.contains("AF_PACKET"), "{unit}");
+    }
+
     let mumble_dropin = render_systemd_sandbox_dropin("native", "mumble-server.service", &[]);
     assert!(mumble_dropin.contains(
         "\nRestrictAddressFamilies=\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n"
