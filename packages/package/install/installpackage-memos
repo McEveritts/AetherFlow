@@ -39,6 +39,9 @@ if ! declare -F af_logged_stderr >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
+export AF_VERSION_SCHEME="${AF_VERSION_SCHEME:-semver}"
+MEMOS_NIGHTLY_TAG_PATTERN='^v?[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
 
 if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
     print_error "AF_APP_PORT must be between 1024 and 65535."
@@ -103,6 +106,217 @@ if has_lock "$PACKAGE_NAME"; then
     log_info "Updating or reinstalling Memos; existing configuration, database, and accounts are retained."
 fi
 
+# Shared strict systemd EnvironmentFile parser (ported from systemd src/basic/env-file.c)
+# reused by preflight parsing, memos_read_effective_env_var, and memos_reconcile_env.
+memos_env_parser_python() {
+    cat <<'PYENVPARSER'
+import re
+
+_ENV_COMMENTS = "#;"
+_ENV_NEWLINE = "\n\r"
+_ENV_WHITESPACE = " \t\n\r"
+_ENV_SHELL_NEED_ESCAPE = "\"\\`$"
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_EXPORT_RE = re.compile(r"^export(?:[ \t]|$)")
+
+_ST_PRE_KEY = 0
+_ST_KEY = 1
+_ST_PRE_VALUE = 2
+_ST_VALUE = 3
+_ST_VALUE_ESCAPE = 4
+_ST_SINGLE_QUOTE_VALUE = 5
+_ST_DOUBLE_QUOTE_VALUE = 6
+_ST_DOUBLE_QUOTE_VALUE_ESCAPE = 7
+_ST_COMMENT = 8
+_ST_COMMENT_ESCAPE = 9
+
+def validate_env_chars(text):
+    for ch in text:
+        code = ord(ch)
+        if code == 0:
+            raise ValueError("NUL byte is not allowed in /etc/memos/memos.env")
+        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F or ch in ("\u0085", "\u2028", "\u2029"):
+            raise ValueError(
+                f"Unsupported control or Unicode line-separator character (U+{code:04X}) in /etc/memos/memos.env"
+            )
+
+def split_env_lines(text, keepends=False):
+    if not text:
+        return []
+    parts = re.findall(r"[^\r\n]*(?:\r\n|\n|\r|$)", text)
+    if parts and parts[-1] == "":
+        parts.pop()
+    if keepends:
+        return parts
+    return [p.rstrip("\r\n") for p in parts]
+
+def parse_systemd_env_file(text):
+    validate_env_chars(text)
+    raw = text.replace("\r\n", "\n")
+    values = {}
+    state = _ST_PRE_KEY
+    line = 1
+    stmt_line = 1
+    key_chars = []
+    val_chars = []
+    last_value_whitespace = None
+
+    def finish_assignment(is_value_state):
+        nonlocal key_chars, val_chars, last_value_whitespace
+        if is_value_state and last_value_whitespace is not None:
+            del val_chars[last_value_whitespace:]
+        key_str = "".join(key_chars)
+        val_str = "".join(val_chars)
+        if _ENV_EXPORT_RE.match(key_str):
+            raise ValueError(
+                f"Unsupported 'export' prefix on line {stmt_line} of /etc/memos/memos.env: "
+                "systemd EnvironmentFile ignores shell 'export KEY=VALUE' lines; remove 'export ' and retry."
+            )
+        if not _ENV_KEY_RE.fullmatch(key_str):
+            raise ValueError(
+                f"Unsupported or invalid syntax on line {stmt_line} of /etc/memos/memos.env: "
+                "each non-comment line must be a valid KEY=VALUE assignment with ASCII key [A-Za-z_][A-Za-z0-9_]*."
+            )
+        values[key_str] = val_str
+        key_chars = []
+        val_chars = []
+        last_value_whitespace = None
+
+    for c in raw:
+        if state == _ST_PRE_KEY:
+            if c in _ENV_COMMENTS:
+                state = _ST_COMMENT
+            elif c in _ENV_NEWLINE:
+                line += 1
+            elif c not in _ENV_WHITESPACE:
+                state = _ST_KEY
+                stmt_line = line
+                key_chars = [c]
+                val_chars = []
+                last_value_whitespace = None
+        elif state == _ST_KEY:
+            if c in _ENV_NEWLINE:
+                raise ValueError(
+                    f"Unsupported or invalid syntax (missing '=') on line {stmt_line} of /etc/memos/memos.env: "
+                    "each non-comment line must be a valid KEY=VALUE assignment with ASCII key [A-Za-z_][A-Za-z0-9_]*."
+                )
+            elif c == "=":
+                state = _ST_PRE_VALUE
+                last_value_whitespace = None
+            else:
+                key_chars.append(c)
+        elif state == _ST_PRE_VALUE:
+            if c in _ENV_NEWLINE:
+                finish_assignment(False)
+                state = _ST_PRE_KEY
+                line += 1
+            elif c == "'":
+                state = _ST_SINGLE_QUOTE_VALUE
+            elif c == '"':
+                state = _ST_DOUBLE_QUOTE_VALUE
+            elif c == "\\":
+                state = _ST_VALUE_ESCAPE
+            elif c not in _ENV_WHITESPACE:
+                state = _ST_VALUE
+                last_value_whitespace = None
+                val_chars.append(c)
+        elif state == _ST_VALUE:
+            if c in _ENV_NEWLINE:
+                finish_assignment(True)
+                state = _ST_PRE_KEY
+                line += 1
+            elif c == "\\":
+                state = _ST_VALUE_ESCAPE
+                last_value_whitespace = None
+            else:
+                if c not in _ENV_WHITESPACE:
+                    last_value_whitespace = None
+                elif last_value_whitespace is None:
+                    last_value_whitespace = len(val_chars)
+                val_chars.append(c)
+        elif state == _ST_VALUE_ESCAPE:
+            state = _ST_VALUE
+            if c in _ENV_NEWLINE:
+                raise ValueError(
+                    f"Unsupported line continuation (trailing backslash) on line {line} of /etc/memos/memos.env: "
+                    "multiline systemd EnvironmentFile continuations are not supported; put each assignment on a single line."
+                )
+            last_value_whitespace = None
+            val_chars.append(c)
+        elif state == _ST_SINGLE_QUOTE_VALUE:
+            if c == "'":
+                state = _ST_PRE_VALUE
+                last_value_whitespace = None
+            elif c in _ENV_NEWLINE:
+                raise ValueError(
+                    f"Unsupported multiline single-quoted value on line {stmt_line} of /etc/memos/memos.env: "
+                    "put each assignment on a single line."
+                )
+            else:
+                val_chars.append(c)
+        elif state == _ST_DOUBLE_QUOTE_VALUE:
+            if c == '"':
+                state = _ST_PRE_VALUE
+                last_value_whitespace = None
+            elif c == "\\":
+                state = _ST_DOUBLE_QUOTE_VALUE_ESCAPE
+            elif c in _ENV_NEWLINE:
+                raise ValueError(
+                    f"Unsupported multiline double-quoted value on line {stmt_line} of /etc/memos/memos.env: "
+                    "put each assignment on a single line."
+                )
+            else:
+                val_chars.append(c)
+        elif state == _ST_DOUBLE_QUOTE_VALUE_ESCAPE:
+            state = _ST_DOUBLE_QUOTE_VALUE
+            if c in _ENV_SHELL_NEED_ESCAPE:
+                val_chars.append(c)
+            elif c in _ENV_NEWLINE:
+                raise ValueError(
+                    f"Unsupported line continuation (trailing backslash) inside double quotes on line {line} of /etc/memos/memos.env: "
+                    "put each assignment on a single line."
+                )
+            else:
+                val_chars.append("\\")
+                val_chars.append(c)
+        elif state == _ST_COMMENT:
+            if c == "\\":
+                state = _ST_COMMENT_ESCAPE
+            elif c in _ENV_NEWLINE:
+                state = _ST_PRE_KEY
+                line += 1
+        elif state == _ST_COMMENT_ESCAPE:
+            if c in _ENV_NEWLINE:
+                raise ValueError(
+                    f"Unsupported comment line continuation (trailing backslash) on line {line} of /etc/memos/memos.env: "
+                    "comments ending in '\\' have version-dependent continuation semantics across systemd versions."
+                )
+            state = _ST_COMMENT
+
+    if state in (_ST_PRE_VALUE, _ST_VALUE):
+        finish_assignment(state == _ST_VALUE)
+    elif state == _ST_VALUE_ESCAPE:
+        raise ValueError(
+            f"Unsupported line continuation (trailing backslash) at EOF on line {line} of /etc/memos/memos.env: "
+            "put each assignment on a single line."
+        )
+    elif state == _ST_COMMENT_ESCAPE:
+        raise ValueError(
+            f"Unsupported comment line continuation (trailing backslash) at EOF on line {line} of /etc/memos/memos.env."
+        )
+    elif state in (_ST_SINGLE_QUOTE_VALUE, _ST_DOUBLE_QUOTE_VALUE, _ST_DOUBLE_QUOTE_VALUE_ESCAPE):
+        raise ValueError(
+            f"Unclosed quote on line {stmt_line} of /etc/memos/memos.env."
+        )
+    elif state == _ST_KEY:
+        raise ValueError(
+            f"Unsupported or invalid syntax (missing '=') on line {stmt_line} of /etc/memos/memos.env: "
+            "each non-comment line must be a valid KEY=VALUE assignment with ASCII key [A-Za-z_][A-Za-z0-9_]*."
+        )
+    return values
+PYENVPARSER
+}
+
 # Inspect existing /etc/memos/memos.env (if present) for custom data dir / driver / DSN / demo mode
 MEMOS_CONFIG_EXISTED=false
 MEMOS_DATA_DIR="/var/lib/memos"
@@ -111,8 +325,10 @@ MEMOS_DB_PATH="/var/lib/memos/memos_prod.db"
 MEMOS_HAS_CUSTOM_DSN=false
 if [[ -f /etc/memos/memos.env && ! -L /etc/memos/memos.env ]]; then
     MEMOS_CONFIG_EXISTED=true
-    if ! _parsed_env="$(safe_config_python /etc/memos/memos.env /var/lib/memos 2>&1 <<'PYEOF'
-import os, posixpath, re, sys, urllib.parse
+    if ! _parsed_env="$({
+        memos_env_parser_python
+        cat <<'PYEOF'
+import os, posixpath, sys, urllib.parse
 
 cfg_path, default_data_dir = sys.argv[1], sys.argv[2]
 suffix = "/" + "var/lib/memos"
@@ -170,110 +386,8 @@ def resolve_abs(val, default, label):
         raise ValueError(f"Duplicate slashes ('//') are not allowed in {label} in /etc/memos/memos.env")
     return norm
 
-def validate_env_chars(text):
-    for ch in text:
-        code = ord(ch)
-        if code == 0:
-            raise ValueError("NUL byte is not allowed in /etc/memos/memos.env")
-        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F or ch in ("\u0085", "\u2028", "\u2029"):
-            raise ValueError(
-                f"Unsupported control or Unicode line-separator character (U+{code:04X}) in /etc/memos/memos.env"
-            )
-
-def split_env_lines(text, keepends=False):
-    if not text:
-        return []
-    parts = re.findall(r"[^\r\n]*(?:\r\n|\n|\r|$)", text)
-    if parts and parts[-1] == "":
-        parts.pop()
-    if keepends:
-        return parts
-    return [p.rstrip("\r\n") for p in parts]
-
-def ends_with_unescaped_backslash(s):
-    n = 0
-    for ch in reversed(s):
-        if ch == "\\":
-            n += 1
-        else:
-            break
-    return (n % 2) == 1
-
-def parse_env_value(val, lineno):
-    if not val:
-        return ""
-    if val[0] == "'":
-        if len(val) < 2 or val[-1] != "'" or "'" in val[1:-1]:
-            raise ValueError(f"Unbalanced single quotes on line {lineno} of /etc/memos/memos.env")
-        return val[1:-1]
-    if val[0] == '"':
-        i = 1
-        closed_at = -1
-        while i < len(val):
-            ch = val[i]
-            if ch == "\\":
-                if i + 1 >= len(val):
-                    raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
-                i += 2
-                continue
-            if ch == '"':
-                closed_at = i
-                break
-            i += 1
-        if closed_at != len(val) - 1:
-            raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
-        return val[1:-1]
-    in_quote = None
-    i = 0
-    while i < len(val):
-        ch = val[i]
-        if in_quote is None:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch in ('"', "'"):
-                in_quote = ch
-        elif in_quote == "'":
-            if ch == "'":
-                in_quote = None
-        else:
-            if ch == "\\":
-                if i + 1 >= len(val):
-                    raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
-                i += 2
-                continue
-            if ch == '"':
-                in_quote = None
-        i += 1
-    if in_quote is not None:
-        raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
-    return val
-
 raw = safe_read_text(cfg_path, max_bytes=256 * 1024)
-validate_env_chars(raw)
-values = {}
-for lineno, raw_line in enumerate(split_env_lines(raw, keepends=False), 1):
-    stripped = raw_line.strip(" \t")
-    if ends_with_unescaped_backslash(raw_line) or (stripped and ends_with_unescaped_backslash(stripped)):
-        raise ValueError(
-            f"Unsupported line continuation (trailing backslash) on line {lineno} of /etc/memos/memos.env: "
-            "multiline systemd EnvironmentFile continuations are not supported; put each assignment on a single line."
-        )
-    if not stripped or stripped[0] in ("#", ";"):
-        continue
-    if re.match(r"^export(?:[ \t]|$)", stripped):
-        raise ValueError(
-            f"Unsupported 'export' prefix on line {lineno} of /etc/memos/memos.env: "
-            "systemd EnvironmentFile ignores shell 'export KEY=VALUE' lines; remove 'export ' and retry."
-        )
-    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", stripped)
-    if not match:
-        raise ValueError(
-            f"Unsupported or invalid syntax on line {lineno} of /etc/memos/memos.env: "
-            "each non-comment line must be a valid KEY=VALUE assignment with ASCII key [A-Za-z_][A-Za-z0-9_]*."
-        )
-    key, val = match.group(1), parse_env_value(match.group(2).strip(" \t"), lineno)
-    values[key] = val
+values = parse_systemd_env_file(raw)
 
 if values.get("MEMOS_UNIX_SOCK", "") != "":
     raise ValueError(
@@ -351,7 +465,7 @@ print(driver)
 print(db_path)
 print("true" if has_custom_dsn else "false")
 PYEOF
-    )"; then
+    } | safe_config_python /etc/memos/memos.env /var/lib/memos 2>&1)"; then
         _env_err_line="$(printf '%s\n' "$_parsed_env" | tail -n 1)"
         print_error "Unsupported or invalid configuration in /etc/memos/memos.env: ${_env_err_line:-validation failed}"
         exit 1
@@ -478,11 +592,30 @@ memos_validate_admin_credentials() {
 memos_validate_version() {
     local ver="$1"
     ver="${ver#[vV]}"
-    if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ || "$ver" == *..* ]]; then
-        print_error "Invalid Memos release version resolved: ${ver:-empty}"
-        return 1
+    if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+        if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ || "$ver" == *..* ]]; then
+            print_error "Invalid Memos nightly release version resolved: ${ver:-empty} (expected X.Y.Z or X.Y.Z-rc.N)"
+            return 1
+        fi
+    else
+        if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$ver" == *..* ]]; then
+            print_error "Invalid Memos stable release version resolved: ${ver:-empty} (expected X.Y.Z)"
+            return 1
+        fi
     fi
-    if declare -F deb_compare_versions >/dev/null 2>&1; then
+    if declare -F af_version_order_python >/dev/null 2>&1; then
+        if ! {
+            af_version_order_python
+            cat <<'PYEOF'
+import sys
+cmp_val = af_compare_versions(sys.argv[1], "26.10.0", "semver")
+raise SystemExit(0 if cmp_val is not None and cmp_val >= 0 else 1)
+PYEOF
+        } | python3 -I - "$ver"; then
+            print_error "Unsupported Memos version '${ver}': this installer requires Memos >= 26.10.0 (pre-26.10 releases use deprecated /api/v1 routes and --mode flags)."
+            return 1
+        fi
+    elif declare -F deb_compare_versions >/dev/null 2>&1; then
         if ! deb_compare_versions "$ver" ge "26.10.0"; then
             print_error "Unsupported Memos version '${ver}': this installer requires Memos >= 26.10.0 (pre-26.10 releases use deprecated /api/v1 routes and --mode flags)."
             return 1
@@ -593,25 +726,105 @@ case "$ARCH" in
     *) print_error "Unsupported architecture for Memos: $ARCH"; exit 1 ;;
 esac
 
-report_progress 25 "Resolving Memos release (${MEMOS_ARCH})..."
-MEMOS_VERSION="$(github_latest_tag "usememos/memos")"
-MEMOS_VERSION="${MEMOS_VERSION#[vV]}"
-memos_validate_version "$MEMOS_VERSION" || exit 1
-
-MEMOS_ASSET="memos_${MEMOS_VERSION}_${MEMOS_ARCH}.tar.gz"
+report_progress 25 "Resolving Memos release (${MEMOS_ARCH}, channel: ${UPDATE_CHANNEL})..."
 # Keep RELEASE_JSON as a plain (non-exported) shell variable so large release metadata
-# (>128 KiB) never causes E2BIG in child processes. verify_download_sha256 reads it in-process.
-RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
-    "https://api.github.com/repos/usememos/memos/releases/tags/${MEMOS_VERSION}" 2>/dev/null || true)"
-if [[ -z "$RELEASE_JSON" ]]; then
-    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
-        "https://api.github.com/repos/usememos/memos/releases/tags/v${MEMOS_VERSION}" 2>/dev/null || true)"
-fi
-
+# (>128 KiB) never causes E2BIG in child processes.
+declare +x RELEASE_JSON=""
+MEMOS_VERSION=""
 MEMOS_TAG=""
 MEMOS_URL=""
-if [[ -n "$RELEASE_JSON" ]]; then
-    _resolved_release="$(python3 -I - "$MEMOS_ASSET" 3<<<"$RELEASE_JSON" 2>/dev/null <<'PYEOF' || true
+MEMOS_ASSET=""
+
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+        MEMOS_VERSION="${AF_TARGET_VERSION#[vV]}"
+        memos_validate_version "$MEMOS_VERSION" || exit 1
+        MEMOS_ASSET="memos_${MEMOS_VERSION}_${MEMOS_ARCH}.tar.gz"
+        if [[ "${AF_TARGET_VERSION}" =~ ^[vV] ]]; then
+            RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+                "https://api.github.com/repos/usememos/memos/releases/tags/v${MEMOS_VERSION}" 2>/dev/null || true)"
+            if [[ -z "$RELEASE_JSON" ]]; then
+                RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+                    "https://api.github.com/repos/usememos/memos/releases/tags/${MEMOS_VERSION}" 2>/dev/null || true)"
+            fi
+        else
+            RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+                "https://api.github.com/repos/usememos/memos/releases/tags/${MEMOS_VERSION}" 2>/dev/null || true)"
+            if [[ -z "$RELEASE_JSON" ]]; then
+                RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+                    "https://api.github.com/repos/usememos/memos/releases/tags/v${MEMOS_VERSION}" 2>/dev/null || true)"
+            fi
+        fi
+        if [[ -z "$RELEASE_JSON" ]]; then
+            print_error "Failed to fetch GitHub release metadata for Memos nightly target ${AF_TARGET_VERSION}"
+            exit 1
+        fi
+    else
+        if ! RELEASE_JSON="$(af_github_latest_release_json "usememos/memos" "$MEMOS_NIGHTLY_TAG_PATTERN")"; then
+            print_error "Failed to discover latest Memos nightly release from usememos/memos"
+            exit 1
+        fi
+    fi
+
+    if ! _resolved_nightly="$(python3 -I - "$MEMOS_ARCH" "$MEMOS_NIGHTLY_TAG_PATTERN" "${AF_TARGET_VERSION:-}" 3<<<"$RELEASE_JSON" 2>&1 <<'PYEOF'
+import json, os, re, sys
+
+arch, tag_re, target_raw = sys.argv[1], re.compile(sys.argv[2]), sys.argv[3]
+with os.fdopen(3, "r", encoding="utf-8") as fh:
+    rel = json.load(fh)
+if not isinstance(rel, dict):
+    raise SystemExit("Invalid GitHub release JSON")
+if rel.get("draft"):
+    raise SystemExit("Refusing a draft Memos release")
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag):
+    raise SystemExit(f"Invalid Memos nightly release tag: {tag!r}")
+ver = tag[1:] if tag.startswith(("v", "V")) else tag
+if target_raw:
+    want_ver = target_raw[1:] if target_raw.startswith(("v", "V")) else target_raw
+    if ver != want_ver:
+        raise SystemExit(f"Resolved Memos nightly release tag {tag!r} does not match requested target {target_raw!r}")
+asset_name = f"memos_{ver}_{arch}.tar.gz"
+asset = next((a for a in (rel.get("assets") or []) if isinstance(a, dict) and a.get("name") == asset_name), None)
+if not asset:
+    raise SystemExit(f"Memos release {tag} is missing asset {asset_name}")
+url = str(asset.get("browser_download_url") or "").strip()
+if not url.startswith("https://github.com/usememos/memos/releases/download/") or "\n" in url or "\r" in url:
+    raise SystemExit(f"Invalid browser_download_url for Memos release {tag} asset {asset_name}")
+digest = str(asset.get("digest") or "").strip()
+if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+    raise SystemExit(f"Memos nightly release {tag} asset {asset_name} is missing a required GitHub sha256 digest")
+print(tag)
+print(ver)
+print(asset_name)
+print(url)
+PYEOF
+    )"; then
+        _nightly_err="$(printf '%s\n' "$_resolved_nightly" | tail -n 1)"
+        print_error "${_nightly_err:-Failed to resolve Memos nightly release metadata}"
+        exit 1
+    fi
+    mapfile -t _nightly_lines <<< "$_resolved_nightly"
+    MEMOS_TAG="${_nightly_lines[0]:-}"
+    MEMOS_VERSION="${_nightly_lines[1]:-}"
+    MEMOS_ASSET="${_nightly_lines[2]:-}"
+    MEMOS_URL="${_nightly_lines[3]:-}"
+    memos_validate_version "$MEMOS_VERSION" || exit 1
+else
+    MEMOS_VERSION="$(github_latest_tag "usememos/memos")"
+    MEMOS_VERSION="${MEMOS_VERSION#[vV]}"
+    memos_validate_version "$MEMOS_VERSION" || exit 1
+
+    MEMOS_ASSET="memos_${MEMOS_VERSION}_${MEMOS_ARCH}.tar.gz"
+    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+        "https://api.github.com/repos/usememos/memos/releases/tags/${MEMOS_VERSION}" 2>/dev/null || true)"
+    if [[ -z "$RELEASE_JSON" ]]; then
+        RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+            "https://api.github.com/repos/usememos/memos/releases/tags/v${MEMOS_VERSION}" 2>/dev/null || true)"
+    fi
+
+    if [[ -n "$RELEASE_JSON" ]]; then
+        _resolved_release="$(python3 -I - "$MEMOS_ASSET" 3<<<"$RELEASE_JSON" 2>/dev/null <<'PYEOF' || true
 import json, os, re, sys
 
 asset_name = sys.argv[1]
@@ -635,20 +848,21 @@ for asset in rel.get("assets") or []:
 print(tag)
 print(url)
 PYEOF
-    )"
-    mapfile -t _rel_lines <<< "$_resolved_release"
-    [[ -n "${_rel_lines[0]:-}" ]] && MEMOS_TAG="${_rel_lines[0]}"
-    [[ -n "${_rel_lines[1]:-}" ]] && MEMOS_URL="${_rel_lines[1]}"
-fi
-if [[ -z "$MEMOS_TAG" ]]; then
-    if [[ "${AF_TARGET_VERSION:-}" =~ ^[vV] ]]; then
-        MEMOS_TAG="v${MEMOS_VERSION}"
-    else
-        MEMOS_TAG="${MEMOS_VERSION}"
+        )"
+        mapfile -t _rel_lines <<< "$_resolved_release"
+        [[ -n "${_rel_lines[0]:-}" ]] && MEMOS_TAG="${_rel_lines[0]}"
+        [[ -n "${_rel_lines[1]:-}" ]] && MEMOS_URL="${_rel_lines[1]}"
     fi
-fi
-if [[ -z "$MEMOS_URL" ]]; then
-    MEMOS_URL="https://github.com/usememos/memos/releases/download/${MEMOS_TAG}/${MEMOS_ASSET}"
+    if [[ -z "$MEMOS_TAG" ]]; then
+        if [[ "${AF_TARGET_VERSION:-}" =~ ^[vV] ]]; then
+            MEMOS_TAG="v${MEMOS_VERSION}"
+        else
+            MEMOS_TAG="${MEMOS_VERSION}"
+        fi
+    fi
+    if [[ -z "$MEMOS_URL" ]]; then
+        MEMOS_URL="https://github.com/usememos/memos/releases/download/${MEMOS_TAG}/${MEMOS_ASSET}"
+    fi
 fi
 
 report_progress 40 "Downloading and verifying Memos ${MEMOS_VERSION}..."
@@ -819,7 +1033,11 @@ memos_cleanup_scratch() {
 }
 trap memos_cleanup_scratch EXIT
 
-af_logged download_file "$MEMOS_URL" "$TMP_TAR"
+if declare -F download_file_with_release_json >/dev/null 2>&1; then
+    af_logged download_file_with_release_json "$RELEASE_JSON" "$MEMOS_URL" "$TMP_TAR"
+else
+    af_logged download_file "$MEMOS_URL" "$TMP_TAR"
+fi
 unset RELEASE_JSON
 af_validate_tar_archive "$TMP_TAR"
 af_logged tar --no-same-owner --no-same-permissions -xzf "$TMP_TAR" -C "$TMP_EXTRACT"
@@ -990,17 +1208,9 @@ memos_mkdir_owned_with_parents() {
         for lvl in "${MEMOS_CREATED_PARENT_DIRS[@]}"; do
             if [[ "$lvl" == "$target" ]]; then
                 promoted=true
-            else
-                remaining_parents+=("$lvl")
+                break
             fi
         done
-    fi
-    if [[ "$promoted" == true ]]; then
-        if (( ${#remaining_parents[@]} > 0 )); then
-            MEMOS_CREATED_PARENT_DIRS=("${remaining_parents[@]}")
-        else
-            MEMOS_CREATED_PARENT_DIRS=()
-        fi
     fi
 
     _py_out="$(python3 -I - "$target" "$leaf_owner" "$leaf_mode" "$promoted" <<'PYEOF'
@@ -1053,9 +1263,17 @@ try:
             mode = leaf_mode if is_leaf else 0o755
             try:
                 os.mkdir(comp, mode, dir_fd=dir_fd)
-                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
             except OSError as exc:
                 print(f"ERR\tCannot create directory '{target}': component '{cur_path}' failed ({exc.strerror or exc}).", flush=True)
+                raise SystemExit(1)
+            # Record immediately after mkdir so rollback still removes the created directory
+            # even if the O_NOFOLLOW re-open or fchmod/fchown fails.
+            tag = "LEAF" if is_leaf else "PARENT"
+            print(f"{tag}\t{cur_path}", flush=True)
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError as exc:
+                print(f"ERR\tCannot re-open created directory '{target}': component '{cur_path}' failed ({exc.strerror or exc}).", flush=True)
                 raise SystemExit(1)
             try:
                 os.fchmod(child, mode)
@@ -1066,17 +1284,17 @@ try:
                         os.fchown(child, 0, 0)
             except OSError as exc:
                 os.close(child)
-                tag = "LEAF" if is_leaf else "PARENT"
-                print(f"{tag}\t{cur_path}", flush=True)
                 print(f"ERR\tFailed to set permissions/ownership on '{cur_path}': {exc.strerror or exc}.", flush=True)
                 raise SystemExit(1)
-            tag = "LEAF" if is_leaf else "PARENT"
-            print(f"{tag}\t{cur_path}", flush=True)
         except OSError as exc:
             print(f"ERR\tCannot create or traverse directory '{target}': component '{cur_path}' is not a real directory ({exc.strerror or exc}).", flush=True)
             raise SystemExit(1)
         else:
             if is_leaf and promoted:
+                # Emit PROMOTED before fchmod/fchown so the directory remains tracked for
+                # rollback even if fchmod/fchown fails (and if open failed earlier, it stayed
+                # in MEMOS_CREATED_PARENT_DIRS).
+                print(f"PROMOTED\t{cur_path}", flush=True)
                 try:
                     os.fchmod(child, leaf_mode)
                     if is_root:
@@ -1085,7 +1303,6 @@ try:
                     os.close(child)
                     print(f"ERR\tFailed to update permissions/ownership on promoted directory '{cur_path}': {exc.strerror or exc}.", flush=True)
                     raise SystemExit(1)
-                print(f"PROMOTED\t{cur_path}", flush=True)
         os.close(dir_fd)
         dir_fd = child
 finally:
@@ -1098,13 +1315,30 @@ PYEOF
         case "$_tag" in
             PARENT)
                 MEMOS_CREATED_PARENT_DIRS+=("$_path")
-                if [[ "$EUID" -ne 0 ]]; then
+                if [[ "$EUID" -ne 0 && "$_py_rc" -eq 0 ]]; then
                     chown -h root:root -- "$_path" || _py_rc=1
                 fi
                 ;;
-            LEAF|PROMOTED)
+            LEAF)
                 MEMOS_CREATED_LEAF_DIRS+=("$_path")
-                if [[ "$EUID" -ne 0 ]]; then
+                if [[ "$EUID" -ne 0 && "$_py_rc" -eq 0 ]]; then
+                    chown -h "$leaf_owner" -- "$_path" || _py_rc=1
+                fi
+                ;;
+            PROMOTED)
+                remaining_parents=()
+                if (( ${#MEMOS_CREATED_PARENT_DIRS[@]} > 0 )); then
+                    for lvl in "${MEMOS_CREATED_PARENT_DIRS[@]}"; do
+                        [[ "$lvl" == "$_path" ]] || remaining_parents+=("$lvl")
+                    done
+                fi
+                if (( ${#remaining_parents[@]} > 0 )); then
+                    MEMOS_CREATED_PARENT_DIRS=("${remaining_parents[@]}")
+                else
+                    MEMOS_CREATED_PARENT_DIRS=()
+                fi
+                MEMOS_CREATED_LEAF_DIRS+=("$_path")
+                if [[ "$EUID" -ne 0 && "$_py_rc" -eq 0 ]]; then
                     chown -h "$leaf_owner" -- "$_path" || _py_rc=1
                 fi
                 ;;
@@ -1201,12 +1435,12 @@ done
 # and custom SQLite DSN paths managed by this installer so DELETE_DATA=true purges safely.
 if [[ "$MEMOS_CREATED_DATA_DIR" == true ]]; then
     printf '%s\n' "$MEMOS_DATA_DIR" | write_config_file /etc/memos/.af-created-data-dir 0600
-    chown root:root /etc/memos/.af-created-data-dir
+    chown -h root:root -- /etc/memos/.af-created-data-dir
     chmod 0600 /etc/memos/.af-created-data-dir
 fi
 if [[ "$MEMOS_HAS_CUSTOM_DSN" == true ]]; then
     printf '%s\n' "$MEMOS_DB_PATH" | write_config_file /etc/memos/.af-managed-dsn-path 0600
-    chown root:root /etc/memos/.af-managed-dsn-path
+    chown -h root:root -- /etc/memos/.af-managed-dsn-path
     chmod 0600 /etc/memos/.af-managed-dsn-path
 fi
 _new_parent_receipt_dirs=()
@@ -1250,7 +1484,7 @@ PYEOF
     )"
     if [[ -n "$_merged_parents" ]]; then
         printf '%s\n' "$_merged_parents" | write_config_file /etc/memos/.af-created-parent-dirs 0600
-        chown root:root /etc/memos/.af-created-parent-dirs
+        chown -h root:root -- /etc/memos/.af-created-parent-dirs
         chmod 0600 /etc/memos/.af-created-parent-dirs
     fi
 fi
@@ -1282,110 +1516,16 @@ fi
 
 memos_read_effective_env_var() {
     local target_key="$1"
-    safe_config_python /etc/memos/memos.env "$target_key" <<'PYEOF'
-import re, sys
-
-def validate_env_chars(text):
-    for ch in text:
-        code = ord(ch)
-        if code == 0:
-            raise ValueError("NUL byte is not allowed in /etc/memos/memos.env")
-        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F or ch in ("\u0085", "\u2028", "\u2029"):
-            raise ValueError(
-                f"Unsupported control or Unicode line-separator character (U+{code:04X}) in /etc/memos/memos.env"
-            )
-
-def split_env_lines(text):
-    if not text:
-        return []
-    parts = re.findall(r"[^\r\n]*(?:\r\n|\n|\r|$)", text)
-    if parts and parts[-1] == "":
-        parts.pop()
-    return [p.rstrip("\r\n") for p in parts]
-
-def ends_with_unescaped_backslash(s):
-    n = 0
-    for ch in reversed(s):
-        if ch == "\\":
-            n += 1
-        else:
-            break
-    return (n % 2) == 1
-
-def parse_env_value(val, lineno):
-    if not val:
-        return ""
-    if val[0] == "'":
-        if len(val) < 2 or val[-1] != "'" or "'" in val[1:-1]:
-            raise ValueError(f"Unbalanced single quotes on line {lineno} of /etc/memos/memos.env")
-        return val[1:-1]
-    if val[0] == '"':
-        i = 1
-        closed_at = -1
-        while i < len(val):
-            ch = val[i]
-            if ch == "\\":
-                if i + 1 >= len(val):
-                    raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
-                i += 2
-                continue
-            if ch == '"':
-                closed_at = i
-                break
-            i += 1
-        if closed_at != len(val) - 1:
-            raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
-        return val[1:-1]
-    in_quote = None
-    i = 0
-    while i < len(val):
-        ch = val[i]
-        if in_quote is None:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch in ('"', "'"):
-                in_quote = ch
-        elif in_quote == "'":
-            if ch == "'":
-                in_quote = None
-        else:
-            if ch == "\\":
-                if i + 1 >= len(val):
-                    raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
-                i += 2
-                continue
-            if ch == '"':
-                in_quote = None
-        i += 1
-    if in_quote is not None:
-        raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
-    return val
+    {
+        memos_env_parser_python
+        cat <<'PYEOF'
+import sys
 
 raw = safe_read_text(sys.argv[1], max_bytes=256 * 1024)
-validate_env_chars(raw)
-target = sys.argv[2]
-result = ""
-for lineno, raw_line in enumerate(split_env_lines(raw), 1):
-    stripped = raw_line.strip(" \t")
-    if ends_with_unescaped_backslash(raw_line) or (stripped and ends_with_unescaped_backslash(stripped)):
-        raise ValueError(f"Unsupported line continuation (trailing backslash) on line {lineno} of /etc/memos/memos.env")
-    if not stripped or stripped[0] in ("#", ";"):
-        continue
-    if re.match(r"^export(?:[ \t]|$)", stripped):
-        raise ValueError(f"Unsupported 'export' prefix on line {lineno} of /etc/memos/memos.env")
-    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", stripped)
-    if not match:
-        raise ValueError(
-            f"Unsupported or invalid syntax on line {lineno} of /etc/memos/memos.env: "
-            "each non-comment line must be a valid KEY=VALUE assignment with ASCII key [A-Za-z_][A-Za-z0-9_]*."
-        )
-    val = parse_env_value(match.group(2).strip(" \t"), lineno)
-    if match.group(1) != target:
-        continue
-    result = val
-print(result)
+values = parse_systemd_env_file(raw)
+print(values.get(sys.argv[2], ""))
 PYEOF
+    } | safe_config_python /etc/memos/memos.env "$target_key"
 }
 
 memos_reconcile_env() {
@@ -1418,116 +1558,17 @@ EOF
         fi
     else
         # Preserve operator edits; reconcile MEMOS_ADDR, MEMOS_PORT, and AetherFlow-managed MEMOS_INSTANCE_URL
-        safe_config_python /etc/memos/memos.env "$target_addr" "$target_port" "$managed_url" <<'PYEOF' || return 1
+        {
+            memos_env_parser_python
+            cat <<'PYEOF'
 import re, sys
-
-def validate_env_chars(text):
-    for ch in text:
-        code = ord(ch)
-        if code == 0:
-            raise ValueError("NUL byte is not allowed in /etc/memos/memos.env")
-        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F or ch in ("\u0085", "\u2028", "\u2029"):
-            raise ValueError(
-                f"Unsupported control or Unicode line-separator character (U+{code:04X}) in /etc/memos/memos.env"
-            )
-
-def split_env_lines(text):
-    if not text:
-        return []
-    parts = re.findall(r"[^\r\n]*(?:\r\n|\n|\r|$)", text)
-    if parts and parts[-1] == "":
-        parts.pop()
-    return parts
-
-def parse_env_value(val, lineno):
-    if not val:
-        return ""
-    if val[0] == "'":
-        if len(val) < 2 or val[-1] != "'" or "'" in val[1:-1]:
-            raise ValueError(f"Unbalanced single quotes on line {lineno} of /etc/memos/memos.env")
-        return val[1:-1]
-    if val[0] == '"':
-        idx = 1
-        closed_at = -1
-        while idx < len(val):
-            if val[idx] == "\\":
-                if idx + 1 >= len(val):
-                    raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
-                idx += 2
-                continue
-            if val[idx] == '"':
-                closed_at = idx
-                break
-            idx += 1
-        if closed_at != len(val) - 1:
-            raise ValueError(f"Unbalanced double quotes on line {lineno} of /etc/memos/memos.env")
-        return val[1:-1]
-    iq = None
-    idx = 0
-    while idx < len(val):
-        c = val[idx]
-        if iq is None:
-            if c == "\\":
-                idx += 2
-                continue
-            if c in ('"', "'"):
-                iq = c
-        elif iq == "'":
-            if c == "'":
-                iq = None
-        else:
-            if c == "\\":
-                if idx + 1 >= len(val):
-                    raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
-                idx += 2
-                continue
-            if c == '"':
-                iq = None
-        idx += 1
-    if iq is not None:
-        raise ValueError(f"Unbalanced quotes on line {lineno} of /etc/memos/memos.env")
-    return val
 
 cfg_path, bind_addr, app_port, managed_url = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 updates = {"MEMOS_ADDR": bind_addr, "MEMOS_PORT": app_port}
 with ManagedConfig(cfg_path, create_parents=False) as cfg:
     text = cfg.read_text(max_bytes=256 * 1024)
-    validate_env_chars(text)
-    lines = split_env_lines(text)
-
-    for lineno, ln in enumerate(lines, 1):
-        raw_ln = ln.rstrip("\r\n")
-        st = raw_ln.strip(" \t")
-        n_bs = 0
-        for ch in reversed(raw_ln):
-            if ch == "\\":
-                n_bs += 1
-            else:
-                break
-        n_bs_st = 0
-        for ch in reversed(st):
-            if ch == "\\":
-                n_bs_st += 1
-            else:
-                break
-        if (n_bs % 2) == 1 or (st and (n_bs_st % 2) == 1):
-            raise ValueError(
-                f"Unsupported line continuation (trailing backslash) on line {lineno} of /etc/memos/memos.env."
-            )
-        if not st or st[0] in ("#", ";"):
-            continue
-        if re.match(r"^export(?:[ \t]|$)", st):
-            raise ValueError(
-                f"Unsupported 'export' prefix on line {lineno} of /etc/memos/memos.env: "
-                "systemd EnvironmentFile does not support shell 'export KEY=VALUE' syntax."
-            )
-        am = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", st)
-        if not am:
-            raise ValueError(
-                f"Unsupported or invalid syntax on line {lineno} of /etc/memos/memos.env: "
-                "each non-comment line must be a valid KEY=VALUE assignment with ASCII key [A-Za-z_][A-Za-z0-9_]*."
-            )
-        parse_env_value(am.group(2).strip(" \t"), lineno)
+    values = parse_systemd_env_file(text)
+    lines = split_env_lines(text, keepends=True)
 
     prev_managed_url = None
     is_af_header = any("AetherFlow managed Memos environment configuration" in ln for ln in lines)
@@ -1539,11 +1580,7 @@ with ManagedConfig(cfg_path, create_parents=False) as cfg:
         if mm:
             prev_managed_url = mm.group(1).strip()
 
-    existing_url = None
-    for lineno, ln in enumerate(lines, 1):
-        um = url_re.match(ln.rstrip("\r\n"))
-        if um:
-            existing_url = parse_env_value(um.group(3).strip(" \t"), lineno)
+    existing_url = values.get("MEMOS_INSTANCE_URL")
 
     should_update_url = False
     if managed_url:
@@ -1608,6 +1645,7 @@ with ManagedConfig(cfg_path, create_parents=False) as cfg:
     if updated != text:
         cfg.write_text(updated, 0o640)
 PYEOF
+        } | safe_config_python /etc/memos/memos.env "$target_addr" "$target_port" "$managed_url" || return 1
     fi
 
     if [[ "${MEMOS_CREATED_ETC_DIR:-false}" == true ]]; then
@@ -1744,10 +1782,11 @@ PYEOF
 # Verify configured admin exists in an already-seeded instance via authenticated GET /api/users/{username}
 # (Memos 26.11.3 UserService.GetUser maps GET /api/{name=users/*} to ResolveUserByName).
 # Returns: 0 = verified admin exists;
-#          1 = inconclusive (could not sign in, or GET /api/users/{name} hit a curl transport error or HTTP 5xx;
-#              caller falls back to read-only DB query as memos and still fails closed if DB does not confirm ADMIN);
-#          2 = authenticated API explicitly rejected the configured admin (HTTP 4xx, or 2xx with wrong username,
-#              non-ADMIN role, or non-NORMAL state; fail closed and skip DB fallback).
+#          1 = inconclusive (could not sign in, or GET /api/users/{name} hit a curl transport error,
+#              HTTP 408/429 transient status, or HTTP 5xx; caller falls back to read-only DB query
+#              as memos and still fails closed if DB does not confirm ADMIN);
+#          2 = authenticated API explicitly rejected the configured admin (non-transient HTTP 4xx,
+#              or 2xx with wrong username, non-ADMIN role, or non-NORMAL state; fail closed and skip DB fallback).
 memos_verify_existing_admin_via_api() {
     local api_base="$1" admin_user="$2" admin_pass="$3"
     [[ -n "$admin_user" && -n "$admin_pass" ]] || return 1
@@ -1846,6 +1885,9 @@ PYEOF
             lookup_rc=1
         elif [[ "$_http_code" =~ ^5[0-9][0-9]$ ]]; then
             log_warn "GET /api/users/${encoded_user} returned server error HTTP ${_http_code}; falling back to read-only database verification."
+            lookup_rc=1
+        elif [[ "$_http_code" == "408" || "$_http_code" == "429" ]]; then
+            log_warn "GET /api/users/${encoded_user} returned transient HTTP ${_http_code}; falling back to read-only database verification."
             lookup_rc=1
         elif [[ "$_http_code" =~ ^4[0-9][0-9]$ ]]; then
             lookup_rc=2
@@ -2274,7 +2316,7 @@ finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$MEMOS_HEALTH_TARGET"
 
 commit_app_versions
 chmod 0644 /opt/memos/.af-version
-write_lock "${PACKAGE_NAME}"
+write_lock "${PACKAGE_NAME}" 9>&-
 memos_cleanup_owned_scratch
 report_progress 100 "Memos ${MEMOS_VERSION} installed on ${MEMOS_CONFIG_ADDR}:${APP_PORT} (admin user: ${MEMOS_VERIFIED_ADMIN_USER})."
 log_info "${PACKAGE_NAME} installed successfully"

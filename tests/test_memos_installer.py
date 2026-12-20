@@ -710,6 +710,18 @@ elif command == 'curl':
                 if write_out == '%{http_code}':
                     print('404')
                 sys.exit(0)
+            if failure == 'get_user_429':
+                if fail_on_http:
+                    sys.exit(22)
+                if write_out == '%{http_code}':
+                    print('429')
+                sys.exit(0)
+            if failure == 'get_user_408':
+                if fail_on_http:
+                    sys.exit(22)
+                if write_out == '%{http_code}':
+                    print('408')
+                sys.exit(0)
             if not auth_header.startswith('Authorization: Bearer mock-jwt-token-for-'):
                 if fail_on_http:
                     sys.exit(22)
@@ -844,55 +856,99 @@ elif command == 'curl':
 
         sys.exit(22)
 
-    # github_latest_tag redirect probe
-    if url == 'https://github.com/usememos/memos/releases/latest' and '%{url_effective}' in write_out:
-        tag_prefix = cfg('TEST_TAG_PREFIX', '')
-        print(f'https://github.com/usememos/memos/releases/tag/{tag_prefix}{version}')
-        sys.exit(0)
-
-    # GitHub Releases API
-    if url.startswith('https://api.github.com/repos/usememos/memos/releases/'):
-        tag_prefix = cfg('TEST_TAG_PREFIX', '')
-        expected_tag = f'{tag_prefix}{version}'
-        if '/releases/tags/' in url:
-            req_tag = url.rsplit('/releases/tags/', 1)[1].split('?', 1)[0]
-            if req_tag != expected_tag:
-                sys.exit(22)
-        tag = expected_tag
+    def build_mock_release_payload(spec):
+        tag = spec['tag_name']
         clean_ver = tag[1:] if tag.startswith(('v', 'V')) else tag
         asset_name = f'memos_{clean_ver}_{memos_arch}.tar.gz'
         archive_path = root / f'releases/{asset_name}'
         if not archive_path.is_file():
             archive_path = root / 'releases/release.tar.gz'
-        digest_mode = cfg('TEST_DIGEST_MODE', 'release_json')
-        digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-        custom_url = cfg('TEST_CUSTOM_ASSET_URL', '')
+        dmode = spec.get('digest_mode', cfg('TEST_DIGEST_MODE', 'release_json'))
+        digest = hashlib.sha256(archive_path.read_bytes()).hexdigest() if archive_path.is_file() else ('0' * 64)
+        custom_url = spec.get('custom_asset_url', cfg('TEST_CUSTOM_ASSET_URL', ''))
         dl_url = custom_url or f'https://github.com/usememos/memos/releases/download/{tag}/{asset_name}'
-        asset = {
-            'name': asset_name,
-            'browser_download_url': dl_url,
-        }
-        if digest_mode == 'release_json':
-            asset['digest'] = 'sha256:' + digest
-        elif digest_mode == 'bad_release_json':
-            asset['digest'] = 'sha256:' + ('0' * 64)
-        assets = [asset]
-        if digest_mode in ('checksums_txt', 'bad_checksums_txt'):
+        assets = []
+        if not spec.get('missing_asset'):
+            asset = {
+                'name': asset_name,
+                'browser_download_url': dl_url,
+            }
+            if dmode == 'release_json':
+                asset['digest'] = 'sha256:' + digest
+            elif dmode == 'bad_release_json':
+                asset['digest'] = 'sha256:' + ('0' * 64)
+            assets.append(asset)
+        if dmode in ('checksums_txt', 'bad_checksums_txt'):
             assets.append({
                 'name': 'checksums.txt',
                 'browser_download_url': f'https://github.com/usememos/memos/releases/download/{tag}/checksums.txt',
             })
         payload = {
             'tag_name': tag,
-            'draft': False,
-            'prerelease': False,
+            'draft': bool(spec.get('draft', False)),
+            'prerelease': bool(spec.get('prerelease', False)),
+            'published_at': spec.get('published_at', '2026-12-20T00:00:00Z'),
             'author': None,
             'assets': assets,
         }
-        pad_kb = int(cfg('TEST_RELEASE_JSON_PADDING_KB', '0') or '0')
+        pad_kb = int(spec.get('padding_kb', cfg('TEST_RELEASE_JSON_PADDING_KB', '0')) or '0')
         if pad_kb > 0:
             payload['body'] = 'A' * (pad_kb * 1024)
-        print(json.dumps(payload))
+        return payload
+
+    releases_list_file = cfg('TEST_RELEASES_JSON_FILE', '')
+    mock_releases = None
+    if releases_list_file and Path(releases_list_file).is_file():
+        mock_releases = json.loads(Path(releases_list_file).read_text())
+
+    # github_latest_tag redirect probe
+    if url == 'https://github.com/usememos/memos/releases/latest' and '%{url_effective}' in write_out:
+        if mock_releases is not None:
+            stable = next((r for r in mock_releases if not r.get('draft') and not r.get('prerelease')), None)
+            if not stable:
+                sys.exit(22)
+            print(f"https://github.com/usememos/memos/releases/tag/{stable['tag_name']}")
+            sys.exit(0)
+        tag_prefix = cfg('TEST_TAG_PREFIX', '')
+        print(f'https://github.com/usememos/memos/releases/tag/{tag_prefix}{version}')
+        sys.exit(0)
+
+    # GitHub Releases List API (used by af_github_latest_release_json on nightly channel)
+    if url.startswith('https://api.github.com/repos/usememos/memos/releases?'):
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        page_num = int((q.get('page') or ['1'])[0])
+        if page_num > 1:
+            print('[]')
+            sys.exit(0)
+        if mock_releases is not None:
+            print(json.dumps([build_mock_release_payload(r) for r in mock_releases]))
+            sys.exit(0)
+        tag_prefix = cfg('TEST_TAG_PREFIX', '')
+        print(json.dumps([build_mock_release_payload({'tag_name': f'{tag_prefix}{version}'})]))
+        sys.exit(0)
+
+    # GitHub Releases API (latest / tags)
+    if url.startswith('https://api.github.com/repos/usememos/memos/releases/'):
+        if mock_releases is not None:
+            if '/releases/tags/' in url:
+                req_tag = url.rsplit('/releases/tags/', 1)[1].split('?', 1)[0]
+                match = next((r for r in mock_releases if r.get('tag_name') == req_tag), None)
+                if not match:
+                    sys.exit(22)
+                print(json.dumps(build_mock_release_payload(match)))
+                sys.exit(0)
+            stable = next((r for r in mock_releases if not r.get('draft') and not r.get('prerelease')), None)
+            if not stable:
+                sys.exit(22)
+            print(json.dumps(build_mock_release_payload(stable)))
+            sys.exit(0)
+        tag_prefix = cfg('TEST_TAG_PREFIX', '')
+        expected_tag = f'{tag_prefix}{version}'
+        if '/releases/tags/' in url:
+            req_tag = url.rsplit('/releases/tags/', 1)[1].split('?', 1)[0]
+            if req_tag != expected_tag:
+                sys.exit(22)
+        print(json.dumps(build_mock_release_payload({'tag_name': expected_tag})))
         sys.exit(0)
 
     # Download targets
@@ -1081,6 +1137,7 @@ get_base_domain() { printf '%s\n' "${TEST_BASE_DOMAIN-}"; }
             'TEST_FAIL_CP_MATCH': '',
             'TEST_FAIL_RM_ONEFS_TARGETS': '',
             'TEST_GET_USER_STATE': '__UNSET__',
+            'TEST_RELEASES_JSON_FILE': '',
             'MASTER_USER': 'admin',
             'MASTER_PASS': 'initial-memos-secret-123',
             'AF_PACKAGE_ACTION': action,
@@ -2740,7 +2797,10 @@ class MemosInstallerTests(unittest.TestCase):
             ('unbalanced_double_quote', 'MEMOS_LOG_LEVEL="debug\n'),
             ('unbalanced_single_quote', "MEMOS_LOG_LEVEL='debug\n"),
             ('escaped_closing_quote', 'MEMOS_LOG_LEVEL="debug\\"\n'),
-            ('trailing_after_quote', 'MEMOS_LOG_LEVEL="debug" extra\n'),
+            ('multiline_double_quote', 'MEMOS_LOG_LEVEL="debug\nMEMOS_DATA={root}/srv/cont-keep\n"\n'),
+            ('multiline_single_quote', "MEMOS_LOG_LEVEL='debug\nMEMOS_DATA={root}/srv/cont-keep\n'\n"),
+            ('closing_quote_continuation', 'MEMOS_LOG_LEVEL="debug"\\\nMEMOS_DATA={root}/srv/cont-keep\n'),
+            ('comment_continuation', '# comment \\\nMEMOS_DATA={root}/srv/cont-keep\n'),
             ('unbalanced_data_quote', 'MEMOS_DATA="{root}/srv/cont-keep\n'),
         )
         for label, tpl in bad_env_cases:
@@ -3543,6 +3603,453 @@ class MemosInstallerTests(unittest.TestCase):
         self.assertIn('explicitly rejected', res_404.stdout + res_404.stderr)
         runuser_py_404 = [c['args'] for c in fx_404.commands() if c['cmd'] == 'runuser' and 'python3' in c['args']]
         self.assertEqual(runuser_py_404, [], 'HTTP 404 explicit rejection (rc=2) must skip DB fallback')
+
+    def test_stage_app_archive_symlink_race_closed_with_untrusted_euid(self):
+        # Round 8 Item 1 (Opus M2): prove stage_app_archive's af_archive_state_paths_nofollow_ok
+        # catches a post-stop symlink swap of an ancestor of nested custom MEMOS_DATA under
+        # AF_TEST_ARCHIVE_UNTRUSTED_EUID=1 before cp -a copies outside SECRET files into backup.
+        race_base = self.fx.root / 'srv/race-base'
+        nested_data = race_base / 'sub/nested'
+        env_p = self.fx.root / 'etc/memos/memos.env'
+        env_p.parent.mkdir(parents=True, exist_ok=True)
+        env_p.write_text(
+            f'MEMOS_ADDR=127.0.0.1\nMEMOS_PORT=8402\nMEMOS_DATA={nested_data}\nMEMOS_DRIVER=sqlite\n'
+        )
+        res_init = self.fx.run('install')
+        self.assertEqual(res_init.returncode, 0, res_init.stdout + res_init.stderr)
+        self.assertTrue((nested_data / 'memos_prod.db').is_file())
+
+        outside = self.fx.root / 'srv/outside-secret'
+        (outside / 'nested').mkdir(parents=True, exist_ok=True)
+        outside.chmod(0o750)
+        self.fx.set_owner(outside, 'root', 'root')
+        outside_db = outside / 'nested/memos_prod.db'
+        outside_wal = outside / 'nested/memos_prod.db-wal'
+        outside_keep = outside / 'keep.txt'
+        outside_db.write_bytes(b'SECRET-DB-CONTENT')
+        outside_wal.write_bytes(b'SECRET-WAL-CONTENT')
+        outside_keep.write_text('outside-untouched\n')
+
+        restarts_before = len(self.fx.restarts())
+        res_upd = self.fx.run(
+            'update',
+            AF_TEST_ARCHIVE_UNTRUSTED_EUID='1',
+            TEST_PLANT_SYMLINK_ON_STOP=f'{race_base}/sub={outside}',
+        )
+        self.assertNotEqual(res_upd.returncode, 0)
+        combined = res_upd.stdout + res_upd.stderr
+        self.assertIn('untrusted symlinked component', combined)
+
+        # No SECRET file anywhere under /opt/memos.af-backup.* and no .af-archive-pending left
+        opt_dir = self.fx.root / 'opt'
+        for backup_dir in opt_dir.glob('memos.af-backup.*'):
+            self.assertFalse(
+                (backup_dir / '.af-archive-pending').exists(),
+                f'Pending marker must not be left in {backup_dir}',
+            )
+            for p in backup_dir.rglob('*'):
+                if p.is_file() and not p.is_symlink():
+                    self.assertNotIn(
+                        b'SECRET',
+                        p.read_bytes(),
+                        f'Backup file {p} leaked outside SECRET content',
+                    )
+
+        # Old service was restarted by rollback and remains active
+        self.assertGreater(len(self.fx.restarts()), restarts_before, 'Rollback must restart old af-memos service')
+        self.assertTrue((self.fx.root / 'systemd-state/af-memos.active').exists())
+
+        # Outside dir completely unchanged
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(self.fx.owners().get(str(outside)), ['root', 'root'])
+        self.assertEqual(outside_db.read_bytes(), b'SECRET-DB-CONTENT')
+        self.assertEqual(outside_wal.read_bytes(), b'SECRET-WAL-CONTENT')
+        self.assertEqual(outside_keep.read_text(), 'outside-untouched\n')
+
+    def test_installer_env_parser_systemd_parity_accepted_and_refused(self):
+        # Round 8 Item 2: installer uses systemd env-file.c state machine, accepting values
+        # systemd accepts with systemd's resulting values while refusing continuations,
+        # multiline/unclosed quotes, export, and invalid keys pre-mutation.
+        env_p = self.fx.root / 'etc/memos/memos.env'
+        env_p.parent.mkdir(parents=True, exist_ok=True)
+        env_p.write_text(
+            '# AF_MANAGED_INSTANCE_URL=https://memos.example.test\n'
+            'MEMOS_DRIVER=sqlite\n'
+            "MEMOS_TITLE=Alice's Notes\n"
+            'MEMOS_SUBTITLE=Notes\\ \n'
+            'MEMOS_LOG_LEVEL="debug" extra\n'
+            'MEMOS_INSTANCE_URL="https://memos."example.test\n'
+        )
+        # Reconcile with a new base domain: because "https://memos."example.test evaluates
+        # to https://memos.example.test (matching AF_MANAGED_INSTANCE_URL), the reconciler
+        # proves it decoded systemd's resulting value by updating MEMOS_INSTANCE_URL.
+        res = self.fx.run('install', TEST_BASE_DOMAIN='newdomain.test')
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        env_text = env_p.read_text()
+        self.assertIn("MEMOS_TITLE=Alice's Notes\n", env_text)
+        self.assertIn('MEMOS_SUBTITLE=Notes\\ \n', env_text)
+        self.assertIn('MEMOS_LOG_LEVEL="debug" extra\n', env_text)
+        self.assertIn('MEMOS_INSTANCE_URL=https://memos.newdomain.test\n', env_text)
+
+        # Updating again keeps those accepted operator values intact
+        res2 = self.fx.run('update', TEST_BASE_DOMAIN='newdomain.test')
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        env_text2 = env_p.read_text()
+        self.assertIn("MEMOS_TITLE=Alice's Notes\n", env_text2)
+        self.assertIn('MEMOS_SUBTITLE=Notes\\ \n', env_text2)
+
+        # Prove trailing escaped space actually decodes to a space character: MEMOS_DATA ending in '\ '
+        # yields trailing whitespace in the parsed value and is refused pre-mutation.
+        fx_sp = MemosFixture()
+        self.addCleanup(fx_sp.close)
+        env_sp = fx_sp.root / 'etc/memos/memos.env'
+        env_sp.parent.mkdir(parents=True, exist_ok=True)
+        env_sp.write_text(f'MEMOS_DATA={fx_sp.root}/srv/escaped-space\\ \nMEMOS_DRIVER=sqlite\n')
+        r_sp = fx_sp.run('update')
+        self.assertNotEqual(r_sp.returncode, 0)
+        self.assertIn('whitespace', r_sp.stdout + r_sp.stderr)
+        cmds_sp = (fx_sp.root / 'commands.jsonl').read_text() if (fx_sp.root / 'commands.jsonl').exists() else ''
+        self.assertNotIn('"apt-get"', cmds_sp)
+
+        # Explicit refusals (fail closed pre-mutation)
+        refusal_cases = (
+            ('unquoted_continuation', 'MEMOS_TITLE=foo\\\nbar\n'),
+            ('post_quote_continuation', 'MEMOS_TITLE="foo"\\\nbar\n'),
+            ('double_quoted_continuation', 'MEMOS_TITLE="foo\\\nbar"\n'),
+            ('comment_continuation', '# note \\\nMEMOS_DRIVER=sqlite\n'),
+            ('eof_backslash', 'MEMOS_TITLE=foo\\'),
+            ('multiline_double_quote', 'MEMOS_TITLE="line1\nline2"\n'),
+            ('multiline_single_quote', "MEMOS_TITLE='line1\nline2'\n"),
+            ('unclosed_double_quote', 'MEMOS_TITLE="unclosed\n'),
+            ('unclosed_single_quote', "MEMOS_TITLE='unclosed\n"),
+            ('export_prefix', 'export MEMOS_TITLE=foo\n'),
+            ('invalid_key_hyphen', 'BAD-KEY=1\n'),
+            ('missing_equals', 'BARE_LINE\n'),
+        )
+        for label, body in refusal_cases:
+            with self.subTest(refusal=label):
+                fx_bad = MemosFixture()
+                self.addCleanup(fx_bad.close)
+                ep = fx_bad.root / 'etc/memos/memos.env'
+                ep.parent.mkdir(parents=True, exist_ok=True)
+                ep.write_text(body)
+                rb = fx_bad.run('update')
+                self.assertNotEqual(rb.returncode, 0, f'Expected installer refusal for {label}')
+                cmds_b = (fx_bad.root / 'commands.jsonl').read_text() if (fx_bad.root / 'commands.jsonl').exists() else ''
+                self.assertNotIn('"apt-get"', cmds_b)
+                self.assertNotIn('"curl"', cmds_b)
+
+    def test_remover_comment_escape_stops_parsing_rest_of_file(self):
+        # Round 8 Item 3: after a comment line ending in '\', stop parsing the rest of the file
+        # for destructive purposes (warn, retain data), preventing systemd>=254 quote divergence.
+        (self.fx.root / 'users/memos').touch()
+        keep_dir = self.fx.root / 'srv/memos-old'
+        keep_dir.mkdir(parents=True, exist_ok=True)
+        (keep_dir / 'memos_prod.db').write_bytes(b'old-db')
+        self.fx.set_owner(keep_dir, 'memos', 'memos')
+        self.fx.set_owner(keep_dir / 'memos_prod.db', 'memos', 'memos')
+        env_p = self.fx.root / 'etc/memos/memos.env'
+        env_p.parent.mkdir(parents=True, exist_ok=True)
+        env_p.write_text(
+            '# note \\\n'
+            'NOTE="x\n'
+            f'MEMOS_DATA={keep_dir}\n'
+            '"\n'
+        )
+        rcpt = self.fx.root / 'etc/memos/.af-created-data-dir'
+        rcpt.write_text(f'{keep_dir}\n')
+        rcpt.chmod(0o600)
+        (self.fx.root / 'install/.memos.lock').touch()
+
+        res = self.fx.run('remove', DELETE_DATA='true')
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((keep_dir / 'memos_prod.db').is_file(), 'No DATA_PURGE allowed after comment ending in backslash')
+        self.assertFalse((self.fx.root / 'etc/memos').exists())
+        self.assertFalse((self.fx.root / 'install/.memos.lock').exists())
+        log_text = (self.fx.root / 'var/log/aetherflow/remove-memos.log').read_text()
+        self.assertIn('comment line ending in backslash', log_text)
+
+    def test_remover_comment_escape_ignores_values_set_before_the_comment(self):
+        # Lead r8 (audit L1): a MEMOS_DATA set above a comment ending in '\\' can be overridden
+        # below it, so the earlier value must not be purged either.
+        (self.fx.root / 'users/memos').touch()
+        old_dir = self.fx.root / 'srv/memos-before'
+        old_dir.mkdir(parents=True, exist_ok=True)
+        (old_dir / 'memos_prod.db').write_bytes(b'old-db')
+        self.fx.set_owner(old_dir, 'memos', 'memos')
+        self.fx.set_owner(old_dir / 'memos_prod.db', 'memos', 'memos')
+        env_p = self.fx.root / 'etc/memos/memos.env'
+        env_p.parent.mkdir(parents=True, exist_ok=True)
+        env_p.write_text(
+            f'MEMOS_DATA={old_dir}\n'
+            '# note \\\n'
+            'NOTE=something\n'
+            f'MEMOS_DATA={self.fx.root / "srv/memos-real"}\n'
+        )
+        rcpt = self.fx.root / 'etc/memos/.af-created-data-dir'
+        rcpt.write_text(f'{old_dir}\n')
+        rcpt.chmod(0o600)
+        (self.fx.root / 'install/.memos.lock').touch()
+
+        res = self.fx.run('remove', DELETE_DATA='true')
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((old_dir / 'memos_prod.db').is_file(), 'A value set before the comment must not be purged')
+        log_text = (self.fx.root / 'var/log/aetherflow/remove-memos.log').read_text()
+        self.assertIn('comment line ending in backslash', log_text)
+
+    def test_remover_custom_memos_data_under_var_lib_memos_purged_on_mountpoint_and_nested_mount(self):
+        # Round 8 Item 4: custom MEMOS_DATA under /var/lib/memos/<sub> must be purged with
+        # DELETE_DATA=true even when /var/lib/memos is a mount point or has a nested mount.
+        for label, extra_env_key in (
+            ('var_lib_mountpoint', 'TEST_MOUNTPOINTS'),
+            ('var_lib_nested_mount', 'TEST_FAIL_RM_ONEFS_TARGETS'),
+        ):
+            # Case A: installer-created custom subdir (matching receipt) -> full purge of subdir + custom DSN
+            with self.subTest(case=label, mode='with_receipt'):
+                fx = MemosFixture()
+                self.addCleanup(fx.close)
+                (fx.root / 'users/memos').touch()
+                var_dir = fx.root / 'var/lib/memos'
+                sub_dir = var_dir / 'sub'
+                sub_dir.mkdir(parents=True, exist_ok=True)
+                fx.set_owner(var_dir, 'memos', 'memos')
+                fx.set_owner(sub_dir, 'memos', 'memos')
+                sub_db = sub_dir / 'memos_prod.db'
+                sub_dsn = sub_dir / 'custom.sqlite'
+                sub_db.write_bytes(b'sub-db')
+                sub_dsn.write_bytes(b'sub-dsn')
+                fx.set_owner(sub_db, 'memos', 'memos')
+                fx.set_owner(sub_dsn, 'memos', 'memos')
+                keep_root = var_dir / 'operator-keep.txt'
+                keep_root.write_text('keep\n')
+
+                env_p = fx.root / 'etc/memos/memos.env'
+                env_p.parent.mkdir(parents=True, exist_ok=True)
+                env_p.write_text(f'MEMOS_DATA={sub_dir}\nMEMOS_DRIVER=sqlite\nMEMOS_DSN={sub_dsn}\n')
+                rcpt_d = fx.root / 'etc/memos/.af-created-data-dir'
+                rcpt_d.write_text(f'{sub_dir}\n')
+                rcpt_d.chmod(0o600)
+                rcpt_s = fx.root / 'etc/memos/.af-managed-dsn-path'
+                rcpt_s.write_text(f'{sub_dsn}\n')
+                rcpt_s.chmod(0o600)
+                (fx.root / 'install/.memos.lock').touch()
+
+                res = fx.run('remove', DELETE_DATA='true', **{extra_env_key: str(var_dir)})
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertFalse(sub_dir.exists(), f'{label}: receipt-backed /var/lib/memos/sub must be purged')
+                self.assertFalse(sub_dsn.exists(), f'{label}: custom DSN under /var/lib/memos/sub must be purged')
+                self.assertTrue(keep_root.is_file(), f'{label}: unrelated file in /var/lib/memos must survive')
+                self.assertFalse((fx.root / 'install/.memos.lock').exists())
+
+            # Case B: pre-existing subdir without receipt -> memos-owned app files purged, root/non-memos survive
+            with self.subTest(case=label, mode='files_only_no_receipt'):
+                fx2 = MemosFixture()
+                self.addCleanup(fx2.close)
+                (fx2.root / 'users/memos').touch()
+                var_dir = fx2.root / 'var/lib/memos'
+                sub_dir = var_dir / 'shared-sub'
+                (sub_dir / 'assets').mkdir(parents=True, exist_ok=True)
+                fx2.set_owner(var_dir, 'memos', 'memos')
+                fx2.set_owner(sub_dir, 'memos', 'memos')
+                fx2.set_owner(sub_dir / 'assets', 'memos', 'memos')
+                (sub_dir / 'assets/img.png').write_bytes(b'png')
+                memos_db = sub_dir / 'memos_prod.db'
+                memos_db.write_bytes(b'db')
+                fx2.set_owner(memos_db, 'memos', 'memos')
+                root_db = sub_dir / 'memos_root.db'
+                root_db.write_bytes(b'root-db')
+                fx2.set_owner(root_db, 'root', 'root')
+                op_file = sub_dir / 'operator.txt'
+                op_file.write_text('keep\n')
+
+                env_p = fx2.root / 'etc/memos/memos.env'
+                env_p.parent.mkdir(parents=True, exist_ok=True)
+                env_p.write_text(f'MEMOS_DATA={sub_dir}\nMEMOS_DRIVER=sqlite\n')
+                (fx2.root / 'install/.memos.lock').touch()
+
+                res2 = fx2.run('remove', DELETE_DATA='true', **{extra_env_key: str(var_dir)})
+                self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+                self.assertFalse(memos_db.exists(), f'{label}: memos-owned DB in /var/lib/memos/shared-sub must be purged')
+                self.assertFalse((sub_dir / 'assets').exists(), f'{label}: memos-owned assets in /var/lib/memos/shared-sub must be purged')
+                self.assertTrue(root_db.is_file(), f'{label}: root-owned DB must survive ownership check')
+                self.assertTrue(op_file.is_file(), f'{label}: non-Memos file must survive')
+
+    def test_round8_nits_http_408_429_transient_and_exported_release_json_safe(self):
+        # Round 8 Item 5 N5: HTTP 429 and 408 on GET /api/users/{name} are transient (rc=1 -> DB fallback),
+        # never claiming "explicitly rejected", while still failing closed if DB does not confirm ADMIN.
+        for label, fail_mode, expected_warn in (
+            ('http_429', 'get_user_429', 'transient HTTP 429'),
+            ('http_408', 'get_user_408', 'transient HTTP 408'),
+        ):
+            with self.subTest(fail_closed=label):
+                fx = MemosFixture()
+                self.addCleanup(fx.close)
+                db_p = fx.root / 'var/lib/memos/memos_prod.db'
+                db_p.parent.mkdir(parents=True, exist_ok=True)
+                fx.set_owner(db_p.parent, 'memos', 'memos')
+                (fx.root / 'users/memos').touch()
+                conn = sqlite3.connect(db_p)
+                conn.execute("CREATE TABLE user (username TEXT PRIMARY KEY, display_name TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL, row_status TEXT NOT NULL DEFAULT 'NORMAL')")
+                conn.execute('CREATE TABLE instance_setting (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
+                conn.execute('CREATE TABLE refresh_token (token TEXT PRIMARY KEY, username TEXT NOT NULL)')
+                conn.execute("INSERT INTO user(username, display_name, password, role, row_status) VALUES ('admin', 'Admin', 'initial-memos-secret-123', 'USER', 'NORMAL')")
+                conn.commit()
+                conn.close()
+                fx.set_owner(db_p, 'memos', 'memos')
+
+                res = fx.run('update', TEST_FAILURE=fail_mode)
+                self.assertNotEqual(res.returncode, 0)
+                combined = res.stdout + res.stderr
+                self.assertNotIn('explicitly rejected', combined)
+                self.assertIn('was not found with ADMIN role in existing database', combined)
+                log_text = (fx.root / 'var/log/aetherflow/install-memos.log').read_text()
+                self.assertIn(expected_warn, log_text)
+
+            with self.subTest(db_fallback_ok=label):
+                fx_ok = MemosFixture()
+                self.addCleanup(fx_ok.close)
+                self.assertEqual(fx_ok.run('install').returncode, 0)
+                res_ok = fx_ok.run('update', TEST_FAILURE=fail_mode)
+                self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+                log_ok = (fx_ok.root / 'var/log/aetherflow/install-memos.log').read_text()
+                self.assertIn(expected_warn, log_ok)
+
+        # Round 8 Item 5 N3: pre-exported RELEASE_JSON in caller environment is unexported (declare +x)
+        # so >140 KiB release JSON never causes E2BIG in child processes.
+        fx_env = MemosFixture()
+        self.addCleanup(fx_env.close)
+        r_env = fx_env.run(
+            'install',
+            RELEASE_JSON='{"stale": true}',
+            TEST_RELEASE_JSON_PADDING_KB='160',
+        )
+        self.assertEqual(r_env.returncode, 0, r_env.stdout + r_env.stderr)
+        self.assertEqual((fx_env.root / 'opt/memos/.af-version').read_text().strip(), '26.11.3')
+
+    def test_update_channels_stable_and_nightly(self):
+        # Round 8 Item 6: Stable vs Nightly update channels with mocked GitHub API.
+        def write_releases(fx, specs):
+            p = fx.root / 'mock-releases.json'
+            p.write_text(json.dumps(specs))
+            return str(p)
+
+        # 1. Stable ignores prereleases; Nightly picks a newer RC
+        fx1 = MemosFixture()
+        self.addCleanup(fx1.close)
+        fx1.build_release('26.12.0-rc.1', arch='linux_amd64', wrapped=False)
+        fx1.build_release('26.12.0-rc.2', arch='linux_amd64', wrapped=False)
+        rel_file_1 = write_releases(fx1, [
+            {'tag_name': '26.12.0-rc.1', 'prerelease': True, 'published_at': '2026-12-20T12:00:00Z'},
+            {'tag_name': '26.11.3', 'prerelease': False, 'published_at': '2026-12-19T12:00:00Z'},
+        ])
+        r_stable = fx1.run('install', AF_UPDATE_CHANNEL='stable', TEST_RELEASES_JSON_FILE=rel_file_1)
+        self.assertEqual(r_stable.returncode, 0, r_stable.stdout + r_stable.stderr)
+        self.assertEqual((fx1.root / 'opt/memos/.af-version').read_text().strip(), '26.11.3')
+
+        r_nightly = fx1.run('update', AF_UPDATE_CHANNEL='nightly', TEST_RELEASES_JSON_FILE=rel_file_1)
+        self.assertEqual(r_nightly.returncode, 0, r_nightly.stdout + r_nightly.stderr)
+        self.assertEqual((fx1.root / 'opt/memos/.af-version').read_text().strip(), '26.12.0-rc.1')
+
+        # 2. Nightly picks stable when stable is the newest (and upgrades RC -> stable via semver ordering)
+        fx1.build_release('26.12.0', arch='linux_amd64', wrapped=False)
+        rel_file_2 = write_releases(fx1, [
+            {'tag_name': '26.12.0', 'prerelease': False, 'published_at': '2026-12-21T12:00:00Z'},
+            {'tag_name': '26.12.0-rc.2', 'prerelease': True, 'published_at': '2026-12-20T18:00:00Z'},
+            {'tag_name': '26.12.0-rc.1', 'prerelease': True, 'published_at': '2026-12-20T12:00:00Z'},
+        ])
+        r_nightly_stable = fx1.run('update', AF_UPDATE_CHANNEL='nightly', TEST_RELEASES_JSON_FILE=rel_file_2)
+        self.assertEqual(r_nightly_stable.returncode, 0, r_nightly_stable.stdout + r_nightly_stable.stderr)
+        self.assertEqual((fx1.root / 'opt/memos/.af-version').read_text().strip(), '26.12.0')
+
+        # 3. Nightly with AF_TARGET_VERSION (including v-prefixed RC tag) + channel pattern validation
+        fx2 = MemosFixture()
+        self.addCleanup(fx2.close)
+        fx2.build_release('26.12.0-rc.1', arch='linux_amd64', wrapped=False)
+        fx2.build_release('26.12.0-rc.2', arch='linux_amd64', wrapped=False)
+        fx2.build_release('26.12.0-rc.3', arch='linux_amd64', wrapped=False)
+        rel_file_3 = write_releases(fx2, [
+            {'tag_name': 'v26.12.0-rc.3', 'prerelease': True, 'published_at': '2026-12-20T20:00:00Z'},
+            {'tag_name': '26.12.0-rc.2', 'prerelease': True, 'published_at': '2026-12-20T18:00:00Z'},
+            {'tag_name': '26.12.0-rc.1', 'prerelease': True, 'published_at': '2026-12-20T12:00:00Z'},
+        ])
+        r_pin = fx2.run(
+            'install',
+            AF_UPDATE_CHANNEL='nightly',
+            AF_TARGET_VERSION='26.12.0-rc.1',
+            TEST_RELEASES_JSON_FILE=rel_file_3,
+        )
+        self.assertEqual(r_pin.returncode, 0, r_pin.stdout + r_pin.stderr)
+        self.assertEqual((fx2.root / 'opt/memos/.af-version').read_text().strip(), '26.12.0-rc.1')
+
+        r_pin_v = fx2.run(
+            'update',
+            AF_UPDATE_CHANNEL='nightly',
+            AF_TARGET_VERSION='v26.12.0-rc.3',
+            TEST_RELEASES_JSON_FILE=rel_file_3,
+        )
+        self.assertEqual(r_pin_v.returncode, 0, r_pin_v.stdout + r_pin_v.stderr)
+        self.assertEqual((fx2.root / 'opt/memos/.af-version').read_text().strip(), '26.12.0-rc.3')
+
+        # RC target version refused on stable channel pre-mutation; non-RC prerelease refused on nightly
+        for label, ch, bad_target in (
+            ('rc_on_stable', 'stable', '26.12.0-rc.1'),
+            ('beta_on_nightly', 'nightly', '26.12.0-beta.1'),
+            ('invalid_channel', 'beta', '26.11.3'),
+        ):
+            with self.subTest(bad_channel_target=label):
+                fx_bad = MemosFixture()
+                self.addCleanup(fx_bad.close)
+                rb = fx_bad.run('install', AF_UPDATE_CHANNEL=ch, AF_TARGET_VERSION=bad_target)
+                self.assertNotEqual(rb.returncode, 0, f'{label} must fail closed')
+                cmds_b = (fx_bad.root / 'commands.jsonl').read_text() if (fx_bad.root / 'commands.jsonl').exists() else ''
+                self.assertNotIn('"apt-get"', cmds_b)
+
+        # 4. Nightly asset without a GitHub digest is refused before download/mutation
+        fx3 = MemosFixture()
+        self.addCleanup(fx3.close)
+        fx3.build_release('26.12.0-rc.1', arch='linux_amd64', wrapped=False)
+        rel_no_digest = write_releases(fx3, [
+            {'tag_name': '26.12.0-rc.1', 'prerelease': True, 'digest_mode': 'missing_digest'},
+        ])
+        r_nodig = fx3.run('install', AF_UPDATE_CHANNEL='nightly', TEST_RELEASES_JSON_FILE=rel_no_digest)
+        self.assertNotEqual(r_nodig.returncode, 0)
+        self.assertIn('missing a required GitHub sha256 digest', r_nodig.stdout + r_nodig.stderr)
+        self.assertFalse((fx3.root / 'opt/memos').exists())
+        self.assertFalse((fx3.root / 'install/.memos.lock').exists())
+
+        # 5. Tags outside the Nightly regex pattern are ignored
+        fx4 = MemosFixture()
+        self.addCleanup(fx4.close)
+        fx4.build_release('26.12.0-rc.1', arch='linux_amd64', wrapped=False)
+        fx4.build_release('26.13.0-beta.1', arch='linux_amd64', wrapped=False)
+        rel_mixed = write_releases(fx4, [
+            {'tag_name': '26.13.0-beta.1', 'prerelease': True, 'published_at': '2026-12-22T12:00:00Z'},
+            {'tag_name': 'nightly-20261222', 'prerelease': True, 'published_at': '2026-12-22T12:00:00Z'},
+            {'tag_name': '26.12.0-rc.1', 'prerelease': True, 'published_at': '2026-12-20T12:00:00Z'},
+            {'tag_name': '26.11.3', 'prerelease': False, 'published_at': '2026-12-19T12:00:00Z'},
+        ])
+        r_pat = fx4.run('install', AF_UPDATE_CHANNEL='nightly', TEST_RELEASES_JSON_FILE=rel_mixed)
+        self.assertEqual(r_pat.returncode, 0, r_pat.stdout + r_pat.stderr)
+        self.assertEqual((fx4.root / 'opt/memos/.af-version').read_text().strip(), '26.12.0-rc.1')
+
+
+class MemosCatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "memos")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
 
 
 if __name__ == '__main__':
