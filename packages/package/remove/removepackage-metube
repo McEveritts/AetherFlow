@@ -349,7 +349,7 @@ PYSTATE
             elif mountpoint -q -- "$_metube_mp_child"; then
                 print_warning "Refusing to remove mount-point subdirectory inside /var/lib/metube: ${_metube_mp_child}"
             else
-                rm -rf --one-file-system -- "$_metube_mp_child" || print_warning "Some entries under ${_metube_mp_child} could not be removed (possibly a nested mount point)."
+                safe_rm_rf "$_metube_mp_child" || print_warning "Some entries under ${_metube_mp_child} could not be removed (possibly a nested mount point)."
             fi
         done
         if [[ "$_data_dir_is_mp" -eq 1 ]]; then
@@ -365,13 +365,21 @@ PYSTATE
                 print_warning "Leftover entries (including mount points) remain under /var/lib/metube; directory ownership reset to root:root."
             fi
         fi
-    elif ! safe_rm_rf /var/lib/metube; then
-        # rm --one-file-system skips (and fails on) mounts nested deeper inside the data dir, e.g.
-        # downloads/tv; everything else is already gone, so finish the teardown and say so.
-        if [[ -d /var/lib/metube && ! -L /var/lib/metube ]]; then
-            chown -h root:root -- /var/lib/metube || print_warning "Could not reset ownership of /var/lib/metube to root:root."
+    else
+        # Run safe_rm_rf's fail-closed pre-checks here first, so the warn-and-continue branch below
+        # only ever handles a partial delete (e.g. a mount nested deeper inside, like downloads/tv).
+        validate_config_paths "/var/lib/.af-remove-check"
+        if ! command -v mountpoint >/dev/null; then
+            print_error "mountpoint is required to purge /var/lib/metube safely; aborting before removal."
+            exit 1
         fi
-        print_warning "Some entries under /var/lib/metube could not be removed (possibly nested mount points); they are preserved for operator review."
+        if ! safe_rm_rf /var/lib/metube; then
+            _metube_leftover="$(find /var/lib/metube -xdev -mindepth 1 -print -quit 2>/dev/null || true)"
+            if [[ -d /var/lib/metube && ! -L /var/lib/metube ]]; then
+                chown -h root:root -- /var/lib/metube || print_warning "Could not reset ownership of /var/lib/metube to root:root."
+            fi
+            print_warning "Some entries under /var/lib/metube could not be removed${_metube_leftover:+ (first: ${_metube_leftover})}; they are preserved for operator review."
+        fi
     fi
     safe_rm_rf /etc/metube
     for backup_entry in /var/backups/aetherflow-metube.*; do

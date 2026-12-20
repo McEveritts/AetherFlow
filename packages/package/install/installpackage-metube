@@ -1552,21 +1552,25 @@ while True:
     line = in_buf.readline()
     if not line:
         break
-    if not seen and line == nonce:
+    if not seen and line.endswith(nonce):
+        # Match at the end of the line: bytes written without a newline just before the nonce
+        # must not hide it. Forward any such prefix as its own line.
         seen = True
         if flag_path:
             fd = os.open(flag_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             os.close(fd)
+        line = line[:-len(nonce)]
+        if not line:
+            continue
+        line += b"\n"
+    if out_buf is None:
+        # Keep draining (and keep looking for the nonce) so the build never sees EPIPE.
         continue
     try:
         out_buf.write(line)
         out_buf.flush()
     except BrokenPipeError:
-        # Keep draining so the build never sees EPIPE; just stop forwarding.
         out_buf = None
-        while in_buf.readline():
-            pass
-        break
 '
 
 run_as_metube_runuser() {
