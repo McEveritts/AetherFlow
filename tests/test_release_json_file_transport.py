@@ -564,10 +564,10 @@ download_servarr_archive "Radarr/Radarr" "7.0.3.10918" "x64" "$DEST_FILE"
         fallback_file = self.root / "fallback-good.json"
         fallback_file.write_text(good_fallback_json, encoding="utf-8")
 
-        for export_stale in (False, True):
-            with self.subTest(export_stale=export_stale):
+        # readonly: the helper cannot unset it, so download_file must still ignore it.
+        for export_stale, export_stmt in enumerate(("", "export RELEASE_JSON\n", "readonly RELEASE_JSON\n")):
+            with self.subTest(stale=export_stmt.strip() or "plain"):
                 dest = self.out_dir / f"stale-ignored-{int(export_stale)}.deb"
-                export_stmt = "export RELEASE_JSON\n" if export_stale else ""
                 res = self._run_bash(
                     self._curl_stub_snippet()
                     + r'''
@@ -631,14 +631,24 @@ af_logged download_file_with_release_json "" "$TARGET_URL" "$DEST_FILE" "emby"
         good_json = self.root / "exported-good.json"
         good_json.write_text(_build_large_release_json(SAMPLE_URL, SAMPLE_ASSET, self.fixture_sha256), encoding="utf-8")
         meta_env = self.root / "exported-meta-env"
-        for release_arg, sha_arg in (('"$GOOD_JSON"', '""'), ('""', '"$VALID_SHA"')):
-            with self.subTest(release_arg=release_arg):
-                dest = self.out_dir / f"exported-{len(release_arg)}.deb"
+        cases = [
+            (release_arg, sha_arg, shadow)
+            for release_arg, sha_arg in (('"$GOOD_JSON"', '""'), ('""', '"$VALID_SHA"'))
+            # shadow: call from a function whose value-less `local RELEASE_JSON` hides the
+            # exported global from [[ -v ]] while bash still exports the global to children.
+            for shadow in (False, True)
+        ]
+        for index, (release_arg, sha_arg, shadow) in enumerate(cases):
+            with self.subTest(release_arg=release_arg, shadow=shadow):
+                dest = self.out_dir / f"exported-{index}.deb"
+                call = f'download_file_with_release_json {release_arg} "$TARGET_URL" "$DEST_FILE" "emby" {sha_arg}'
+                if shadow:
+                    call = f'shadowed() {{ local RELEASE_JSON; {call}; }}\nshadowed'
                 res = self._run_bash(
                     self._curl_stub_snippet(record_meta=True)
                     + 'export RELEASE_JSON="$(head -c 140000 /dev/zero | tr "\\0" x)"\n'
                     + 'GOOD_JSON="$(<"$JSON_FIXTURE")"\n'
-                    + f'download_file_with_release_json {release_arg} "$TARGET_URL" "$DEST_FILE" "emby" {sha_arg}\n'
+                    + call + '\n'
                     + '[[ ${#RELEASE_JSON} -eq 140000 ]] || { echo "CALLER_GLOBAL_CHANGED" >&2; exit 9; }\n',
                     env_overrides={
                         "JSON_FIXTURE": str(good_json),
@@ -689,6 +699,42 @@ af_logged download_file_with_release_json "" "$TARGET_URL" "$DEST_FILE" "emby"
         self.assertEqual(proc.returncode, 143)
         self.assertEqual(list(self.scratch_root.glob("af-release-json.*")), [])
 
+    def test_sigint_is_reraised_so_untrapped_caller_stops(self):
+        # Exiting 130 from an INT trap makes bash treat the interrupt as handled, so an
+        # untrapped `if ! download_file_with_release_json ...` caller would carry on.
+        good_json = self.root / "sigint-good.json"
+        good_json.write_text(_build_large_release_json(SAMPLE_URL, SAMPLE_ASSET, self.fixture_sha256), encoding="utf-8")
+        started = self.root / "sigint-started"
+        script = (
+            f'source "{LOGGING_LIB}"\nsource "{STATE_DOWNLOADS_LIB}"\n'
+            'curl() { : > "$STARTED_MARKER"; sleep 30; }\n'
+            'BIG_JSON="$(<"$JSON_FIXTURE")"\n'
+            'if ! download_file_with_release_json "$BIG_JSON" "$TARGET_URL" "$DEST_FILE" "emby"; then\n'
+            '    echo CALLER_CONTINUED\n'
+            'fi\n'
+            'echo CALLER_CONTINUED\n'
+        )
+        env = self._hermetic_env(
+            JSON_FIXTURE=str(good_json), TARGET_URL=SAMPLE_URL, STARTED_MARKER=str(started),
+            DEST_FILE=str(self.out_dir / "sigint.deb"), LOGFILE="/dev/null",
+        )
+        proc = subprocess.Popen(["bash", "-c", script], env=env, start_new_session=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 20
+            while not started.exists() and time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(started.exists(), "download never started")
+            os.killpg(proc.pid, signal.SIGINT)
+            out, _ = proc.communicate(timeout=20)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+        self.assertEqual(proc.returncode, -signal.SIGINT)
+        self.assertNotIn("CALLER_CONTINUED", out)
+        self.assertEqual(list(self.scratch_root.glob("af-release-json.*")), [])
+
     def test_empty_or_whitespace_release_json_file_fails_closed(self):
         for label, content in (("empty", ""), ("newlines", "\n\n"), ("blank", " \t\n")):
             with self.subTest(content=label):
@@ -719,15 +765,24 @@ af_logged download_file_with_release_json "" "$TARGET_URL" "$DEST_FILE" "emby"
             "FIXTURE_FILE": str(self.fixture_file),
             "TARGET_URL": SAMPLE_URL,
         }
-        for variable in ("AF_JOB_SCRATCH_ROOT", "AF_JOB_SCRATCH_DIR"):
-            with self.subTest(symlinked=variable):
-                res = self._run_bash(
-                    self._curl_stub_snippet()
-                    + 'download_file_with_release_json "$(<"$JSON_FIXTURE")" "$TARGET_URL" "$DEST_FILE" "emby"\n',
-                    env_overrides={**common, variable: str(link), "DEST_FILE": str(self.out_dir / f"{variable}.deb")},
-                )
-                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
-                self.assertEqual(list(target.iterdir()), [])
+        # A trailing slash makes [[ -L ]] follow the link, so test it explicitly.
+        for variable in ("AF_JOB_SCRATCH_ROOT", "AF_JOB_SCRATCH_DIR", "TMPDIR"):
+            for suffix in ("", "/", "//"):
+                with self.subTest(symlinked=variable, suffix=suffix):
+                    res = self._run_bash(
+                        self._curl_stub_snippet()
+                        + 'unset AF_JOB_SCRATCH_ROOT AF_JOB_SCRATCH_DIR\n'
+                        + 'export "$SCRATCH_VAR=$SCRATCH_VALUE"\n'
+                        + 'download_file_with_release_json "$(<"$JSON_FIXTURE")" "$TARGET_URL" "$DEST_FILE" "emby"\n',
+                        env_overrides={
+                            **common,
+                            "SCRATCH_VAR": variable,
+                            "SCRATCH_VALUE": str(link) + suffix,
+                            "DEST_FILE": str(self.out_dir / f"{variable}{len(suffix)}.deb"),
+                        },
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertEqual(list(target.iterdir()), [])
         res = self._run_bash(
             self._curl_stub_snippet()
             + 'set -C\n'
