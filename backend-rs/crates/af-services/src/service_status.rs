@@ -258,10 +258,8 @@ pub fn service_bind_scope_for_id(clean: &str) -> &'static str {
         "ntfy" | "gokapi" | "memos" | "miniflux" | "vikunja" | "ollama" | "open-webui"
         | "photoprism" | "code-server" | "metube" => "loopback",
         "komga" | "kapowarr" | "houndarr" | "bitmagnet" | "copyparty" | "stirling-pdf"
-        | "collabora" | "readeck" | "opengist" | "homebox" | "actualbudget"
-        | "changedetection" | "dagu" | "olivetin" | "glance" | "tuwunel" | "pufferpanel" => {
-            "loopback"
-        }
+        | "collabora" | "readeck" | "opengist" | "homebox" | "actualbudget" | "changedetection"
+        | "dagu" | "olivetin" | "glance" | "tuwunel" | "pufferpanel" => "loopback",
         "kiwix" | "mediamtx" | "owncast" | "goaccess" | "bookstack" | "radicale" | "nodered"
         | "sshwifty" => "loopback",
         _ => "network",
