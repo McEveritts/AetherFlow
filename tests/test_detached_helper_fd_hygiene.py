@@ -240,6 +240,20 @@ class DetachedHelperFdHygieneTests(unittest.TestCase):
         self._run_fd_hygiene_case(use_setsid=False)
 
     def test_detached_helper_handles_noglob_failglob_and_caller_fd_close_workaround(self):
+        self._run_glob_options_case(
+            "GLOBIGNORE='*'\n",
+            'launch_detached_helper "$3" "$4" "$5" "$6" 9>&-\n',
+        )
+
+    def test_detached_helper_handles_globignore_shadowed_by_caller_local(self):
+        # One `unset` only drops the caller's local and re-exposes the exported '*'.
+        self._run_glob_options_case(
+            "export GLOBIGNORE='*'\n"
+            "caller() { local GLOBIGNORE='*.txt'; launch_detached_helper \"$@\"; }\n",
+            'caller "$3" "$4" "$5" "$6"\n',
+        )
+
+    def _run_glob_options_case(self, glob_setup, call_line):
         helper_src = common_functions("launch_detached_helper")
         with tempfile.TemporaryDirectory(prefix="af-detached-fd-opts-") as tmp:
             root = Path(tmp)
@@ -256,11 +270,11 @@ class DetachedHelperFdHygieneTests(unittest.TestCase):
                 + "\n"
                 + "set -f\n"
                 + "shopt -s failglob\n"
-                + "GLOBIGNORE='*'\n"
+                + glob_setup
                 + 'exec 9>"$1"\n'
                 + "flock -n 9\n"
                 + 'exec 7<"$2"\n'
-                + 'launch_detached_helper "$3" "$4" "$5" "$6" 9>&-\n'
+                + call_line
             )
 
             probe_pid = None
