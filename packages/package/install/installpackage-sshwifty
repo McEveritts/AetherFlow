@@ -1130,13 +1130,15 @@ if ! RELEASE_JSON="$(sshwifty_trim_release_json "$RELEASE_JSON")"; then
     exit 1
 fi
 
-RELEASE_META="$(AF_SSHWIFTY_RELEASE_JSON="$RELEASE_JSON" python3 -I - "$SSHWIFTY_ARCH" "$GITHUB_REPOSITORY" "$ACCEPTED_TAGS" <<'PYEOF'
+# Release metadata arrives on fd 3 (never the environment or argv); the heredoc is the program.
+RELEASE_META="$(python3 -I - "$SSHWIFTY_ARCH" "$GITHUB_REPOSITORY" "$ACCEPTED_TAGS" 3<<<"$RELEASE_JSON" <<'PYEOF'
 import json, os, re, sys
 
 arch, repo, accepted_raw = sys.argv[1:4]
 accepted = {line.strip() for line in accepted_raw.splitlines() if line.strip()}
 try:
-    release = json.loads(os.environ.get("AF_SSHWIFTY_RELEASE_JSON", ""))
+    with os.fdopen(3, encoding="utf-8") as fh:
+        release = json.load(fh)
 except Exception as exc:
     sys.stderr.write(f"Invalid GitHub release JSON: {exc}\n")
     raise SystemExit(1)

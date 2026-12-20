@@ -501,10 +501,12 @@ mkdir -m 0755 "$TMP_STAGE"
 
 CHECKSUMS_META=""
 if [[ -n "$RELEASE_JSON" ]]; then
-    CHECKSUMS_META="$(AF_RELEASE_JSON="$RELEASE_JSON" python3 -I - <<'PYEOF' || true
+    # Release metadata arrives on fd 3 (never the environment or argv); the heredoc is the program.
+    CHECKSUMS_META="$(python3 -I - 3<<<"$RELEASE_JSON" <<'PYEOF' || true
 import json, os
 try:
-    release = json.loads(os.environ.get("AF_RELEASE_JSON", ""))
+    with os.fdopen(3, encoding="utf-8") as fh:
+        release = json.load(fh)
 except ValueError:
     raise SystemExit(0)
 for asset in release.get("assets", []):
