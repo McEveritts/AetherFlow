@@ -748,7 +748,19 @@ verify_download_sha256() {
             return 1
         fi
     done
-    local release_metadata="${RELEASE_JSON:-}" release_repository release_tag
+    local release_metadata="" release_repository release_tag
+    if [[ -n "${RELEASE_JSON_FILE:-}" ]]; then
+        if [[ -L "$RELEASE_JSON_FILE" || ! -f "$RELEASE_JSON_FILE" || ! -r "$RELEASE_JSON_FILE" ]]; then
+            print_error "Release metadata file is unavailable: $RELEASE_JSON_FILE"
+            return 1
+        fi
+        release_metadata="$(<"$RELEASE_JSON_FILE")" || {
+            print_error "Failed to read release metadata file: $RELEASE_JSON_FILE"
+            return 1
+        }
+    elif [[ -n "${RELEASE_JSON:-}" ]]; then
+        release_metadata="$RELEASE_JSON"
+    fi
     if [[ -z "$release_metadata" && "$found" == false && "$source_url" == https://github.com/*/releases/download/* ]]; then
         release_repository="${source_url#https://github.com/}"
         release_repository="${release_repository%%/releases/download/*}"
@@ -874,6 +886,7 @@ download_file() {
         fi
         return 0
     fi
+    export -n RELEASE_JSON 2>/dev/null || true
     local source_url="$1" file_path="$2" app_id="${3:-${PACKAGE_NAME:-}}"
     local -a proto_args=()
     [[ "$source_url" == https://* ]] && proto_args=(--proto '=https' --proto-redir '=https')
@@ -888,9 +901,43 @@ download_file() {
     fi
 }
 
+# Pass GitHub release metadata to download_file via a private temp file instead
+# of a RELEASE_JSON=... env assignment: Linux caps each env entry at
+# MAX_ARG_STRLEN (128 KiB), so large release JSONs trigger E2BIG when external
+# commands (such as af_logged's python3, curl, or sha256sum) exec.
+download_file_with_release_json() {
+    local release_json="$1"
+    shift
+    local +x RELEASE_JSON=""
+    local rc=0
+    if [[ -z "$release_json" ]]; then
+        RELEASE_JSON_FILE="" download_file "$@" || rc=$?
+        return "$rc"
+    fi
+    local tmp_dir tmp
+    if [[ -n "${AF_JOB_SCRATCH_DIR:-}" && ! -L "${AF_JOB_SCRATCH_DIR}" && -d "${AF_JOB_SCRATCH_DIR}" ]]; then
+        tmp_dir="$AF_JOB_SCRATCH_DIR"
+    else
+        tmp_dir="${AF_JOB_SCRATCH_ROOT:-${TMPDIR:-/tmp}}"
+        if [[ ! -d "$tmp_dir" ]]; then
+            ( umask 077 && mkdir -p -- "$tmp_dir" ) || return 1
+        fi
+    fi
+    tmp_dir="${tmp_dir%/}"
+    [[ -n "$tmp_dir" ]] || tmp_dir="/"
+    tmp="$(umask 077 && mktemp "${tmp_dir}/af-release-json.XXXXXX")" || return 1
+    if ! builtin printf '%s' "$release_json" > "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    RELEASE_JSON_FILE="$tmp" download_file "$@" || rc=$?
+    rm -f -- "$tmp"
+    return "$rc"
+}
+
 download_servarr_archive() {
     local repo="$1" version="${2#v}" arch="$3" destination="$4"
-    local +x RELEASE_JSON=""
+    local release_json=""
     local title="${repo##*/}" tag="v$version" prefix asset url resolved
     prefix="https://github.com/$repo/releases/download/$tag/"
     asset="$title.master.$version.linux-core-$arch.tar.gz"
@@ -899,7 +946,7 @@ download_servarr_archive() {
     fi
     url="$prefix$asset"
 
-    if RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/$repo/releases/tags/$tag")" && [[ -n "$RELEASE_JSON" ]]; then
+    if release_json="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 15 "https://api.github.com/repos/$repo/releases/tags/$tag")" && [[ -n "$release_json" ]]; then
         if resolved="$(python3 -I -c '
 import json, re, sys
 
@@ -921,17 +968,19 @@ if len(branches) > 1:
 if branches:
     urls = next(iter(branches.values()))
     print(urls.get(True) or urls[False])
-' "$prefix" "$title" "$version" "$arch" <<< "$RELEASE_JSON")"; then
+' "$prefix" "$title" "$version" "$arch" <<< "$release_json")"; then
             if [[ -n "$resolved" ]]; then
                 url="$resolved"
             else
-                RELEASE_JSON=""
+                release_json=""
             fi
         else
             return 1
         fi
+    else
+        release_json=""
     fi
-    download_file "$url" "$destination"
+    download_file_with_release_json "$release_json" "$url" "$destination"
 }
 
 install_apt_signing_key() (
