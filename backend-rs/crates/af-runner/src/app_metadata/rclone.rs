@@ -218,6 +218,9 @@ pub fn silo_extra_reserved_ports(
     extract_silo_compat_ports_for_root(fs_root)
 }
 
+/// (install lock, env file, [(env key, default port)]) for packages with auxiliary listeners.
+type AuxiliaryListenerSpec = (&'static str, &'static str, &'static [(&'static str, i32)]);
+
 /// Secondary loopback/protocol listeners of installed packages that are not tracked as the
 /// package's primary port (GoAccess WebSocket, MediaMTX API/WebRTC/RTSP/RTMP/SRT/ICE).
 /// Like Silo's compat ports they must never be handed to another app or to the owner's primary port.
@@ -225,7 +228,7 @@ pub fn auxiliary_listener_reserved_ports(
     _app_name: &str,
     fs_root: Option<&Path>,
 ) -> std::collections::BTreeSet<i32> {
-    const PACKAGES: &[(&str, &str, &[(&str, i32)])] = &[
+    const PACKAGES: &[AuxiliaryListenerSpec] = &[
         (
             "install/.goaccess.lock",
             "etc/goaccess/aetherflow.env",
