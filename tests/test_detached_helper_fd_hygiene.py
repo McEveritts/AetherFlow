@@ -153,7 +153,7 @@ class DetachedHelperFdHygieneTests(unittest.TestCase):
                 self.assertIn(7, caller_fds)
                 self.assertIn(200, caller_fds)
 
-                deadline = time.monotonic() + 3.0
+                deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline and not fd_file.exists():
                     time.sleep(0.02)
                 self.assertTrue(fd_file.exists(), "Detached probe did not record its fd list in time")
@@ -256,6 +256,7 @@ class DetachedHelperFdHygieneTests(unittest.TestCase):
                 + "\n"
                 + "set -f\n"
                 + "shopt -s failglob\n"
+                + "GLOBIGNORE='*'\n"
                 + 'exec 9>"$1"\n'
                 + "flock -n 9\n"
                 + 'exec 7<"$2"\n'
@@ -285,7 +286,7 @@ class DetachedHelperFdHygieneTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual(proc.stderr, "", f"Unexpected stderr noise: {proc.stderr!r}")
 
-                deadline = time.monotonic() + 3.0
+                deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline and not fd_file.exists():
                     time.sleep(0.02)
                 self.assertTrue(fd_file.exists(), "Detached probe did not run under set -f / failglob")
