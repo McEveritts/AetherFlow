@@ -351,7 +351,7 @@ mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
 TMP_TAR="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/agh-XXXXXX.tar.gz")"
 trap 'rm -f -- "$TMP_TAR"' EXIT
 if [[ "$UPDATE_CHANNEL" == "nightly" || -n "${AF_TARGET_VERSION:-}" ]]; then
-    RELEASE_JSON="$AGH_RELEASE_JSON" af_logged download_file "$AGH_URL" "$TMP_TAR"
+    af_logged download_file_with_release_json "$AGH_RELEASE_JSON" "$AGH_URL" "$TMP_TAR"
 else
     STATIC_URL="https://static.adguard.com/adguardhome/release/AdGuardHome_${AGH_ARCH}.tar.gz"
     af_logged download_file "$AGH_URL" "$TMP_TAR" || af_logged download_file "$STATIC_URL" "$TMP_TAR"
