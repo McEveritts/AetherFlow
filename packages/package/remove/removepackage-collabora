@@ -1,0 +1,578 @@
+#!/bin/bash
+#
+# [AetherFlow Remove Script - Collabora Online Development Edition (CODE)]
+#
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="collabora"
+APP_NAME="Collabora Online (CODE)"
+SERVICE_NAME="coolwsd"
+SERVICE_UNIT="${SERVICE_NAME}.service"
+CONFIG_DIR="/etc/coolwsd"
+STATE_DIR="/var/lib/collabora"
+VERSION_RECEIPT="${STATE_DIR}/.af-version"
+NC_INTEGRATION_RECEIPT="/var/lib/aetherflow/collabora/nextcloud-integration.json"
+NC_INTEGRATION_RECEIPT_CORRUPT="${NC_INTEGRATION_RECEIPT}.corrupt"
+LEGACY_NC_INTEGRATION_RECEIPT="${STATE_DIR}/nextcloud-integration.json"
+APT_OWNED_PKGS_RECEIPT="/var/lib/aetherflow/collabora/apt-installed-packages.json"
+LEGACY_APT_OWNED_PKGS_RECEIPT="${STATE_DIR}/apt-installed-packages.json"
+APT_KEYRING="/etc/apt/keyrings/collaboraonline-release-keyring.gpg"
+APT_SOURCES="/etc/apt/sources.list.d/collaboraonline.sources"
+APT_LEGACY_LIST="/etc/apt/sources.list.d/collaboraonline.list"
+APPARMOR_LOCAL_OVERRIDE="/etc/apparmor.d/local/usr.bin.coolwsd"
+NC_REVERT_FAILED=false
+KEPT_NC_RECEIPT=""
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# Normalize DELETE_DATA boolean via ${var,,} so downstream helpers (remove_lock, purge_system_user) see true/false.
+DELETE_DATA_RAW="${DELETE_DATA:-false}"
+case "${DELETE_DATA_RAW,,}" in
+    1|true|yes|on) DELETE_DATA="true" ;;
+    *) DELETE_DATA="false" ;;
+esac
+export DELETE_DATA
+
+detect_nextcloud_php_bin() {
+    local candidate=""
+    for candidate in /usr/bin/php8.4 /usr/bin/php8.5 /usr/bin/php8.3; do
+        if [[ -x "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    if command -v php >/dev/null 2>&1; then
+        command -v php
+        return 0
+    fi
+    return 1
+}
+
+run_nextcloud_occ() {
+    local php_bin="$1" nc_dir="$2"
+    shift 2
+    if command -v sudo >/dev/null 2>&1; then
+        timeout 300 sudo -u www-data -- env -i \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            HOME=/var/www \
+            LANG=C.UTF-8 \
+            "${php_bin}" "${nc_dir}/occ" "$@"
+    else
+        timeout 300 runuser -u www-data -- env -i \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            HOME=/var/www \
+            LANG=C.UTF-8 \
+            "${php_bin}" "${nc_dir}/occ" "$@"
+    fi
+}
+
+format_manual_nc_revert_commands() {
+    local php_bin="$1" nc_dir="$2" app_enabled_flag="$3"
+    shift 3
+    local env_prefix="sudo -u www-data -- env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/var/www LANG=C.UTF-8"
+    local q_php="" q_occ="" q_key="" q_val_opt=""
+    printf -v q_php '%q' "${php_bin}"
+    printf -v q_occ '%q' "${nc_dir}/occ"
+    local -a cmds=()
+    local item key prev_val
+    for item in "$@"; do
+        key="${item%%$'\x1f'*}"
+        prev_val="${item#*$'\x1f'}"
+        printf -v q_key '%q' "${key}"
+        if [[ -n "${prev_val}" ]]; then
+            printf -v q_val_opt '%q' "--value=${prev_val}"
+            cmds+=("${env_prefix} ${q_php} ${q_occ} config:app:set richdocuments ${q_key} ${q_val_opt}")
+        else
+            cmds+=("${env_prefix} ${q_php} ${q_occ} config:app:delete richdocuments ${q_key}")
+        fi
+    done
+    if [[ "${app_enabled_flag}" == "true" ]]; then
+        cmds+=("${env_prefix} ${q_php} ${q_occ} app:disable richdocuments")
+    fi
+    local joined="" cmd=""
+    for cmd in "${cmds[@]}"; do
+        if [[ -n "${joined}" ]]; then
+            joined+="; ${cmd}"
+        else
+            joined="${cmd}"
+        fi
+    done
+    printf '%s' "${joined}"
+}
+
+# Always invoke directly (never inside $(...)) so NC_REVERT_FAILED and KEPT_NC_RECEIPT
+# propagate to the caller shell.
+preserve_failed_nc_receipt() {
+    local active_receipt="$1"
+    NC_REVERT_FAILED=true
+    KEPT_NC_RECEIPT="${active_receipt}"
+    # If the receipt only existed in the legacy /var/lib/collabora path and DELETE_DATA=true
+    # will purge /var/lib/collabora, copy it to the non-purged /var/lib/aetherflow/collabora path.
+    if [[ "${active_receipt}" == "${LEGACY_NC_INTEGRATION_RECEIPT}" && "${DELETE_DATA}" == "true" ]]; then
+        if safe_config_python "${LEGACY_NC_INTEGRATION_RECEIPT}" "${NC_INTEGRATION_RECEIPT}" <<'PYEOF'
+import sys
+
+legacy_path, new_path = sys.argv[1], sys.argv[2]
+with ManagedConfig(legacy_path, create_parents=False) as old_cfg:
+    raw = old_cfg.read_text()
+with ManagedConfig(new_path, create_parents=True) as new_cfg:
+    new_cfg.write_text(raw, 0o600)
+PYEOF
+        then
+            KEPT_NC_RECEIPT="${NC_INTEGRATION_RECEIPT}"
+            return 0
+        fi
+    fi
+    return 0
+}
+
+read_nextcloud_richdocuments_config() {
+    local php_bin="$1" nc_dir="$2"
+    local rc_json=""
+    rc_json="$(run_nextcloud_occ "${php_bin}" "${nc_dir}" config:list richdocuments --output=json 2>/dev/null)" || return 1
+    python3 -I -c '
+import json, sys
+
+data = json.load(sys.stdin)
+if not isinstance(data, dict):
+    raise SystemExit(1)
+apps = data.get("apps")
+if not isinstance(apps, dict) or "richdocuments" not in apps:
+    raise SystemExit(1)
+rc = apps["richdocuments"]
+if rc == []:
+    rc = {}
+if not isinstance(rc, dict):
+    raise SystemExit(1)
+for key in ("wopi_url", "public_wopi_url", "wopi_allowlist", "wopi_callback_url"):
+    val = rc.get(key, "")
+    if val is None:
+        val = ""
+    val = str(val).replace("\r", "").replace("\n", "").replace("\x1f", "")
+    print(f"{key}\x1f{val}")
+' <<< "${rc_json}" 2>/dev/null
+}
+
+undo_nextcloud_integration() {
+    local active_receipt=""
+    if [[ -f "${NC_INTEGRATION_RECEIPT}" && ! -L "${NC_INTEGRATION_RECEIPT}" ]]; then
+        active_receipt="${NC_INTEGRATION_RECEIPT}"
+    elif [[ -f "${LEGACY_NC_INTEGRATION_RECEIPT}" && ! -L "${LEGACY_NC_INTEGRATION_RECEIPT}" ]]; then
+        active_receipt="${LEGACY_NC_INTEGRATION_RECEIPT}"
+    else
+        log_info "No Collabora Nextcloud integration receipt found; leaving Nextcloud untouched."
+        return 0
+    fi
+
+    local parsed=""
+    if ! parsed="$(safe_config_python "${active_receipt}" <<'PYEOF'
+import json, sys
+
+with ManagedConfig(sys.argv[1], create_parents=False) as cfg:
+    data = json.loads(cfg.read_text())
+
+if not isinstance(data, dict) or data.get("managed_by") != "collabora":
+    raise ValueError("Invalid Collabora Nextcloud receipt")
+
+nc_dir = str(data.get("nextcloud_dir") or "/var/www/nextcloud")
+app_enabled = "true" if data.get("app_enabled_by_installer") else "false"
+settings = data.get("settings", {}) if isinstance(data.get("settings"), dict) else {}
+
+print(f"NC_DIR\x1f{nc_dir}")
+print(f"APP_ENABLED\x1f{app_enabled}")
+for key in ("wopi_url", "public_wopi_url", "wopi_allowlist", "wopi_callback_url"):
+    entry = settings.get(key)
+    if isinstance(entry, dict) and "set" in entry:
+        prev = str(entry.get("previous") or "").replace("\x1f", " ").replace("\n", "")
+        set_v = str(entry.get("set") or "").replace("\x1f", " ").replace("\n", "")
+        print(f"SETTING\x1f{key}\x1f{prev}\x1f{set_v}")
+PYEOF
+    )"; then
+        preserve_failed_nc_receipt "${active_receipt}"
+        print_warn "Could not parse ${KEPT_NC_RECEIPT}; keeping receipt and leaving Nextcloud untouched."
+        return 0
+    fi
+
+    local nc_dir="/var/www/nextcloud" app_enabled_by_us="false"
+    local -a setting_keys=() setting_prevs=() setting_sets=() manual_items=()
+    local kind f1 f2 f3
+    while IFS=$'\x1f' read -r kind f1 f2 f3; do
+        case "${kind}" in
+            NC_DIR) nc_dir="${f1}" ;;
+            APP_ENABLED) app_enabled_by_us="${f1}" ;;
+            SETTING)
+                setting_keys+=("${f1}")
+                setting_prevs+=("${f2}")
+                setting_sets+=("${f3}")
+                manual_items+=("${f1}"$'\x1f'"${f2}")
+                ;;
+        esac
+    done <<< "${parsed}"
+
+    if [[ ! -f "${nc_dir}/occ" || ! -f "${nc_dir}/config/config.php" ]]; then
+        log_info "Nextcloud is no longer present at ${nc_dir}; clearing integration receipt."
+        rm -f -- "${NC_INTEGRATION_RECEIPT}" "${LEGACY_NC_INTEGRATION_RECEIPT}"
+        rmdir /var/lib/aetherflow/collabora 2>/dev/null || true
+        return 0
+    fi
+
+    local php_bin=""
+    if ! php_bin="$(detect_nextcloud_php_bin)"; then
+        preserve_failed_nc_receipt "${active_receipt}"
+        print_warn "No PHP CLI binary available to undo Nextcloud richdocuments settings; keeping receipt at ${KEPT_NC_RECEIPT}. Manual revert: $(format_manual_nc_revert_commands "php" "${nc_dir}" "${app_enabled_by_us}" "${manual_items[@]}")"
+        return 0
+    fi
+
+    if ! run_nextcloud_occ "${php_bin}" "${nc_dir}" status >/dev/null 2>&1; then
+        preserve_failed_nc_receipt "${active_receipt}"
+        print_warn "Nextcloud 'occ status' probe failed (Nextcloud may be unavailable or in maintenance mode); keeping receipt at ${KEPT_NC_RECEIPT}. Manual revert: $(format_manual_nc_revert_commands "${php_bin}" "${nc_dir}" "${app_enabled_by_us}" "${manual_items[@]}")"
+        return 0
+    fi
+
+    local rc_cfg_lines=""
+    if ! rc_cfg_lines="$(read_nextcloud_richdocuments_config "${php_bin}" "${nc_dir}")"; then
+        preserve_failed_nc_receipt "${active_receipt}"
+        print_warn "Failed to query Nextcloud richdocuments configuration via 'occ config:list richdocuments --output=json'; keeping receipt at ${KEPT_NC_RECEIPT}. Manual revert: $(format_manual_nc_revert_commands "${php_bin}" "${nc_dir}" "${app_enabled_by_us}" "${manual_items[@]}")"
+        return 0
+    fi
+
+    local cur_wopi_url="" cur_public_wopi_url="" cur_allowlist="" cur_callback_url=""
+    local cfg_k="" cfg_v=""
+    while IFS=$'\x1f' read -r cfg_k cfg_v; do
+        case "${cfg_k}" in
+            wopi_url) cur_wopi_url="${cfg_v}" ;;
+            public_wopi_url) cur_public_wopi_url="${cfg_v}" ;;
+            wopi_allowlist) cur_allowlist="${cfg_v}" ;;
+            wopi_callback_url) cur_callback_url="${cfg_v}" ;;
+        esac
+    done <<< "${rc_cfg_lines}"
+
+    local idx key prev_val set_val cur_val wopi_reverted=false any_error=false
+    local has_recorded_wopi=false recorded_wopi_set=""
+    for idx in "${!setting_keys[@]}"; do
+        if [[ "${setting_keys[$idx]}" == "wopi_url" ]]; then
+            has_recorded_wopi=true
+            recorded_wopi_set="${setting_sets[$idx]}"
+            break
+        fi
+    done
+
+    # Gate the whole related richdocuments key set (public_wopi_url, wopi_allowlist,
+    # wopi_callback_url, and app:disable) on wopi_url still matching what we recorded:
+    # if the operator switched wopi_url to another Collabora/WOPI server, leave every
+    # related key untouched so we do not break their active integration.
+    if [[ "${has_recorded_wopi}" == true ]] && [[ -z "${cur_wopi_url}" || "${cur_wopi_url}" != "${recorded_wopi_set}" ]]; then
+        print_info "Nextcloud richdocuments.wopi_url was modified externally; leaving related richdocuments settings (public_wopi_url, wopi_allowlist, wopi_callback_url) and app state untouched."
+        rm -f -- "${NC_INTEGRATION_RECEIPT}" "${LEGACY_NC_INTEGRATION_RECEIPT}"
+        rmdir /var/lib/aetherflow/collabora 2>/dev/null || true
+        return 0
+    fi
+
+    local -a failed_manual_items=()
+    for idx in "${!setting_keys[@]}"; do
+        key="${setting_keys[$idx]}"
+        prev_val="${setting_prevs[$idx]}"
+        set_val="${setting_sets[$idx]}"
+        cur_val=""
+        case "${key}" in
+            wopi_url) cur_val="${cur_wopi_url}" ;;
+            public_wopi_url) cur_val="${cur_public_wopi_url}" ;;
+            wopi_allowlist) cur_val="${cur_allowlist}" ;;
+            wopi_callback_url) cur_val="${cur_callback_url}" ;;
+        esac
+        if [[ -z "${cur_val}" || "${cur_val}" != "${set_val}" ]]; then
+            log_info "Nextcloud richdocuments.${key} was modified externally; preserving current value."
+            continue
+        fi
+        if [[ -n "${prev_val}" ]]; then
+            if ! af_logged run_nextcloud_occ "${php_bin}" "${nc_dir}" config:app:set richdocuments "${key}" --value="${prev_val}"; then
+                any_error=true
+                failed_manual_items+=("${key}"$'\x1f'"${prev_val}")
+                continue
+            fi
+        else
+            if ! af_logged run_nextcloud_occ "${php_bin}" "${nc_dir}" config:app:delete richdocuments "${key}"; then
+                any_error=true
+                failed_manual_items+=("${key}"$'\x1f'"${prev_val}")
+                continue
+            fi
+        fi
+        if [[ "${key}" == "wopi_url" ]]; then
+            wopi_reverted=true
+        fi
+    done
+
+    local failed_disable_app="false"
+    if [[ "${app_enabled_by_us}" == "true" && "${wopi_reverted}" == true ]]; then
+        if ! af_logged run_nextcloud_occ "${php_bin}" "${nc_dir}" app:disable richdocuments; then
+            any_error=true
+            failed_disable_app="true"
+        fi
+    fi
+
+    if [[ "${any_error}" == true ]]; then
+        preserve_failed_nc_receipt "${active_receipt}"
+        local manual_cmds=""
+        if (( ${#failed_manual_items[@]} > 0 )) || [[ "${failed_disable_app}" == "true" ]]; then
+            manual_cmds="$(format_manual_nc_revert_commands "${php_bin}" "${nc_dir}" "${failed_disable_app}" "${failed_manual_items[@]}")"
+        else
+            manual_cmds="$(format_manual_nc_revert_commands "${php_bin}" "${nc_dir}" "${app_enabled_by_us}" "${manual_items[@]}")"
+        fi
+        print_warn "Some Nextcloud richdocuments undo commands failed; keeping receipt at ${KEPT_NC_RECEIPT}. Manual revert: ${manual_cmds}"
+    else
+        rm -f -- "${NC_INTEGRATION_RECEIPT}" "${LEGACY_NC_INTEGRATION_RECEIPT}"
+        rmdir /var/lib/aetherflow/collabora 2>/dev/null || true
+        print_info "Reverted AetherFlow-managed Nextcloud Office (richdocuments) settings."
+    fi
+    return 0
+}
+
+select_collabora_packages_for_removal() {
+    local mode="$1"
+    local dpkg_dump="" dpkg_rc=0
+    dpkg_dump="$(LC_ALL=C dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Depends}\t${Pre-Depends}\t${Provides}\n' 2>/dev/null)" || dpkg_rc=$?
+    if (( dpkg_rc > 1 )); then
+        return 1
+    fi
+
+    local recorded_pkgs_csv="" receipt_path="" receipt_csv=""
+    for receipt_path in "${APT_OWNED_PKGS_RECEIPT}" "${LEGACY_APT_OWNED_PKGS_RECEIPT}"; do
+        if [[ -f "${receipt_path}" && ! -L "${receipt_path}" ]]; then
+            if receipt_csv="$(safe_config_python "${receipt_path}" <<'PYEOF'
+import json, re, sys
+
+with ManagedConfig(sys.argv[1], create_parents=False) as cfg:
+    raw = cfg.read_text()
+if not raw.strip():
+    raise SystemExit(0)
+data = json.loads(raw)
+if not isinstance(data, dict) or data.get("managed_by") != "collabora":
+    raise ValueError("Invalid Collabora APT ownership receipt")
+pkgs = [
+    p for p in data.get("packages", [])
+    if isinstance(p, str) and re.fullmatch(r"collaboraoffice[a-z0-9+.-]*", p)
+]
+print(",".join(sorted(set(pkgs))))
+PYEOF
+            )"; then
+                if [[ -n "${receipt_csv}" ]]; then
+                    recorded_pkgs_csv="${recorded_pkgs_csv:+${recorded_pkgs_csv},}${receipt_csv}"
+                fi
+            else
+                print_warn "Could not parse Collabora APT ownership receipt at ${receipt_path}; falling back to apt-mark showauto for collaboraoffice* package selection."
+            fi
+        fi
+    done
+
+    local auto_pkgs_csv=""
+    if command -v apt-mark >/dev/null 2>&1; then
+        auto_pkgs_csv="$(LC_ALL=C apt-mark showauto 'collaboraoffice*' 2>/dev/null | tr '\n' ',' || true)"
+    fi
+
+    python3 -I -c '
+import re, sys
+
+mode = sys.argv[1]
+recorded_raw = sys.argv[2]
+auto_raw = sys.argv[3]
+
+active_states = {
+    "installed",
+    "unpacked",
+    "half-installed",
+    "half-configured",
+    "triggers-awaited",
+    "triggers-pending",
+}
+present_states = active_states | {"config-files"}
+target_states = active_states if mode == "remove" else present_states
+
+def parse_pkg_csv(raw):
+    out = set()
+    for item in (raw or "").split(","):
+        tok = item.strip()
+        if re.fullmatch(r"collaboraoffice[a-z0-9+.-]*", tok):
+            out.add(tok)
+    return out
+
+recorded_co = parse_pkg_csv(recorded_raw)
+auto_co = parse_pkg_csv(auto_raw)
+eligible_co = recorded_co | auto_co
+
+def parse_dep_names(raw):
+    names = set()
+    for part in re.split(r"[,|]", raw or ""):
+        token = part.strip()
+        if not token:
+            continue
+        token = token.split("(", 1)[0].strip()
+        token = token.split(":", 1)[0].strip()
+        if token:
+            names.add(token)
+    return names
+
+packages = {}
+provides_map = {}
+
+for line in sys.stdin.read().splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("\t")
+    if len(parts) < 2:
+        continue
+    status = parts[0].strip()
+    pkg = parts[1].strip()
+    if not pkg:
+        continue
+    deps = parse_dep_names(parts[2] if len(parts) > 2 else "")
+    deps |= parse_dep_names(parts[3] if len(parts) > 3 else "")
+    provides = parse_dep_names(parts[4] if len(parts) > 4 else "")
+    packages[pkg] = {"status": status, "deps": deps, "provides": provides}
+    for prov in provides:
+        provides_map.setdefault(prov, set()).add(pkg)
+
+# Only coolwsd, code-brand, and installer-tracked / apt-mark auto collaboraoffice*
+# packages are candidates for removal/purge. Every other active package (including
+# any manually installed Collabora Office desktop package) is treated as a root
+# whose dependencies must be protected.
+candidate_set = {"coolwsd", "code-brand"} | {
+    pkg for pkg in packages
+    if pkg.startswith("collaboraoffice") and pkg in eligible_co
+}
+
+protected = set()
+queue = []
+for pkg, info in packages.items():
+    if info["status"] not in active_states or pkg in candidate_set:
+        continue
+    for dep in info["deps"]:
+        for target in ({dep} | provides_map.get(dep, set())):
+            if target.startswith("collaboraoffice") and target in packages and target not in protected:
+                protected.add(target)
+                queue.append(target)
+
+while queue:
+    cur = queue.pop()
+    for dep in packages.get(cur, {}).get("deps", set()):
+        for target in ({dep} | provides_map.get(dep, set())):
+            if target.startswith("collaboraoffice") and target in packages and target not in protected:
+                protected.add(target)
+                queue.append(target)
+
+selected = []
+for name in ("coolwsd", "code-brand"):
+    info = packages.get(name)
+    if info and info["status"] in target_states:
+        selected.append(name)
+
+for pkg in sorted(packages):
+    if not pkg.startswith("collaboraoffice"):
+        continue
+    if pkg not in eligible_co:
+        continue
+    if pkg in protected:
+        continue
+    if packages[pkg]["status"] in target_states:
+        selected.append(pkg)
+
+for pkg in selected:
+    print(pkg)
+' "${mode}" "${recorded_pkgs_csv}" "${auto_pkgs_csv}" <<< "${dpkg_dump}"
+}
+
+log_info "Removing ${APP_NAME} (DELETE_DATA=${DELETE_DATA})..."
+APT_REMOVE_ACTION="remove"
+if [[ "${DELETE_DATA}" == "true" ]]; then
+    APT_REMOVE_ACTION="purge"
+fi
+
+# Determine APT packages BEFORE stopping systemd or modifying Nextcloud so any selection
+# failure aborts cleanly without leaving partial teardown.
+PKGS_RAW=""
+if ! PKGS_RAW="$(select_collabora_packages_for_removal "${APT_REMOVE_ACTION}")"; then
+    print_error "Failed to determine Collabora APT packages to ${APT_REMOVE_ACTION}; aborting removal."
+    exit 1
+fi
+PKGS_TO_REMOVE=()
+if [[ -n "${PKGS_RAW}" ]]; then
+    mapfile -t PKGS_TO_REMOVE <<< "${PKGS_RAW}"
+fi
+
+report_progress 15 "Stopping and disabling ${SERVICE_UNIT}..."
+purge_systemd_unit "${SERVICE_NAME}"
+af_logged systemctl unmask --runtime "${SERVICE_UNIT}" || true
+
+report_progress 35 "Reverting AetherFlow-managed Nextcloud integration (if configured)..."
+undo_nextcloud_integration || true
+
+report_progress 55 "Removing Collabora Online APT packages and signed repository..."
+if (( ${#PKGS_TO_REMOVE[@]} > 0 )); then
+    log_info "Executing apt-get ${APT_REMOVE_ACTION} for Collabora packages: ${PKGS_TO_REMOVE[*]}"
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get "${APT_REMOVE_ACTION}" -y -qq "${PKGS_TO_REMOVE[@]}"
+else
+    log_info "No Collabora APT packages remain in dpkg status for ${APT_REMOVE_ACTION}; skipping apt-get."
+fi
+
+# Always remove the third-party APT repository and signing key on uninstall so
+# future host `apt-get update` runs do not keep fetching an unused vendor repo;
+# reinstalling Collabora cleanly re-provisions the pinned key and .sources file.
+rm -f -- "${APT_SOURCES}" "${APT_LEGACY_LIST}" "${APT_KEYRING}"
+rm -f -- "${VERSION_RECEIPT}"
+af_logged systemctl daemon-reload
+
+report_progress 80 "Applying ${APP_NAME} data retention policy..."
+if [[ "${DELETE_DATA}" == "true" ]]; then
+    log_info "DELETE_DATA=true: Purging ${STATE_DIR}, ${CONFIG_DIR}, /opt/cool, caches, logs, and cool user..."
+    safe_rm_rf "${STATE_DIR}" "${CONFIG_DIR}" /opt/cool /var/cache/coolwsd /var/log/coolwsd
+    rm -f -- /etc/apt/apt.conf.d/25coolwsd "${APT_OWNED_PKGS_RECEIPT}"
+    if [[ -e "${NC_INTEGRATION_RECEIPT_CORRUPT}" || -L "${NC_INTEGRATION_RECEIPT_CORRUPT}" ]]; then
+        if validate_config_paths "${NC_INTEGRATION_RECEIPT_CORRUPT}" 2>/dev/null; then
+            rm -f -- "${NC_INTEGRATION_RECEIPT_CORRUPT}"
+        else
+            print_warn "Refusing to remove unsafe path ${NC_INTEGRATION_RECEIPT_CORRUPT} during purge."
+        fi
+    fi
+    # coolwsd's vendor postinst (dh_apparmor) creates an empty /etc/apparmor.d/local/usr.bin.coolwsd
+    # that coolwsd.postrm does not remove on purge; clean it up ONLY if it is an untouched empty
+    # regular file so operator-written AppArmor rules are preserved.
+    if [[ -f "${APPARMOR_LOCAL_OVERRIDE}" && ! -L "${APPARMOR_LOCAL_OVERRIDE}" && ! -s "${APPARMOR_LOCAL_OVERRIDE}" ]]; then
+        rm -f -- "${APPARMOR_LOCAL_OVERRIDE}"
+    fi
+    purge_system_user "cool"
+    if [[ "${NC_REVERT_FAILED}" == true ]]; then
+        print_warn "Retaining Nextcloud integration receipt at ${KEPT_NC_RECEIPT:-${NC_INTEGRATION_RECEIPT}} after purge because automatic Nextcloud revert did not complete."
+    else
+        rmdir /var/lib/aetherflow/collabora 2>/dev/null || true
+    fi
+else
+    log_info "Retaining Collabora configuration (${CONFIG_DIR}), state (${STATE_DIR}), /opt/cool, and /var/cache/coolwsd because DELETE_DATA is not true."
+fi
+
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "${APP_NAME} removed."
+log_info "${PACKAGE_NAME} removed successfully"

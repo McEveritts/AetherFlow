@@ -1,0 +1,727 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: bitmagnet
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="bitmagnet"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_DATA_DIR="/var/lib/bitmagnet"
+CONFIG_DIR="/etc/bitmagnet"
+CONFIG_FILE="${CONFIG_DIR}/bitmagnet.env"
+DB_OWNER_FILE="/opt/AetherFlow/logs/bitmagnet_database_owner.json"
+
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+
+mkdir -p /run/lock
+exec 9>/run/lock/aetherflow-bitmagnet.lock
+flock -n 9 || { print_error "Another bitmagnet operation is running."; exit 1; }
+
+wait_for_local_postgresql() {
+    local pg_port="${1:-5432}"
+    local attempts="${AF_PG_READY_ATTEMPTS:-10}"
+    local sleep_secs="${AF_PG_READY_SLEEP:-1}"
+    local attempt
+    if [[ ! "$attempts" =~ ^[1-9][0-9]*$ ]]; then
+        attempts=10
+    fi
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+            psql -XAt -p "$pg_port" -d postgres -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null; then
+            return 0
+        fi
+        if (( attempt < attempts )); then
+            sleep "$sleep_secs"
+        fi
+    done
+    print_error "Local PostgreSQL did not accept connections on port ${pg_port} within ${attempts} attempts."
+    return 1
+}
+
+ensure_local_postgresql_ready_for_purge() {
+    local pg_port="$1"
+    if ! command -v psql >/dev/null 2>&1; then
+        print_error "Cannot drop bitmagnet PostgreSQL database: psql is unavailable."
+        return 1
+    fi
+
+    # Confirm PostgreSQL is active and reachable BEFORE removing unit/binary/config/data so a retry can succeed cleanly.
+    if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet postgresql.service 2>/dev/null; then
+        if systemctl list-unit-files postgresql.service >/dev/null 2>&1 || [[ -e /lib/systemd/system/postgresql.service || -e /usr/lib/systemd/system/postgresql.service || -e /etc/systemd/system/postgresql.service ]] || command -v psql >/dev/null 2>&1 || id -u postgres >/dev/null 2>&1; then
+            if ! af_logged systemctl start postgresql.service; then
+                print_error "Failed to start PostgreSQL (postgresql.service) for bitmagnet database purge; unit and files left intact so purge can be retried."
+                return 1
+            fi
+        fi
+    fi
+    if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet postgresql.service 2>/dev/null; then
+        print_error "PostgreSQL service is not active; refusing bitmagnet purge before removing unit/files so purge can be retried once PostgreSQL is available."
+        return 1
+    fi
+    if ! wait_for_local_postgresql "$pg_port"; then
+        print_error "PostgreSQL is not reachable on port ${pg_port}; refusing bitmagnet purge before removing unit/files so purge can be retried."
+        return 1
+    fi
+}
+
+check_bitmagnet_systemd_dropins_for_purge() {
+    local dropin_dir err_out=""
+    for dropin_dir in \
+        "/etc/systemd/system/${SERVICE_NAME}.service.d" \
+        "/run/systemd/system/${SERVICE_NAME}.service.d" \
+        "/usr/lib/systemd/system/${SERVICE_NAME}.service.d" \
+        "/lib/systemd/system/${SERVICE_NAME}.service.d"; do
+        if [[ ! -e "$dropin_dir" && ! -L "$dropin_dir" ]]; then
+            continue
+        fi
+        if [[ -L "$dropin_dir" || ! -d "$dropin_dir" ]]; then
+            print_error "Refusing purge due to unsafe systemd drop-in directory: ${dropin_dir}"
+            return 1
+        fi
+        if ! err_out="$(python3 -I - "$dropin_dir" "$CONFIG_FILE" "$APP_DATA_DIR" <<'PYEOF' 2>&1
+import os, stat, sys
+
+dropin_dir, expected_env_file, expected_data_dir = sys.argv[1:4]
+forbidden_keys = {"Environment", "EnvironmentFile", "PassEnvironment", "UnsetEnvironment", "WorkingDirectory"}
+
+def iter_logical_lines(text):
+    buf = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not buf and (not stripped or stripped.startswith(("#", ";"))):
+            continue
+        if raw_line.endswith("\\"):
+            buf += raw_line[:-1] + " "
+            continue
+        yield buf + raw_line
+        buf = ""
+    if buf:
+        yield buf
+
+try:
+    dfd = os.open(dropin_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.stderr.write(f"Unable to open systemd drop-in directory safely; purge refused: {dropin_dir}\n")
+    sys.exit(1)
+
+try:
+    for name in sorted(os.listdir(dfd)):
+        if not name.endswith(".conf"):
+            continue
+        conf_path = os.path.join(dropin_dir, name)
+        try:
+            st = os.lstat(name, dir_fd=dfd)
+        except OSError:
+            sys.stderr.write(f"Unable to inspect systemd drop-in; purge refused: {conf_path}\n")
+            sys.exit(1)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            sys.stderr.write(f"Refusing purge due to non-regular or symlinked systemd drop-in: {conf_path}\n")
+            sys.exit(1)
+        try:
+            ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            with os.fdopen(ffd, "rb") as fh:
+                raw = fh.read(262145)
+        except OSError:
+            sys.stderr.write(f"Unable to read systemd drop-in; purge refused: {conf_path}\n")
+            sys.exit(1)
+        if len(raw) > 262144:
+            sys.stderr.write(f"Refusing purge due to oversized systemd drop-in: {conf_path}\n")
+            sys.exit(1)
+        text = raw.decode("utf-8", errors="replace")
+        for line in iter_logical_lines(text):
+            s = line.strip()
+            if not s or s.startswith(("#", ";", "[")) or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            key = k.strip()
+            val = v.strip()
+            if key not in forbidden_keys:
+                continue
+            if key == "EnvironmentFile" and val in (expected_env_file, f"-{expected_env_file}"):
+                continue
+            if key == "Environment" and val in (f"HOME={expected_data_dir}", f'"HOME={expected_data_dir}"'):
+                continue
+            if key == "WorkingDirectory" and val == expected_data_dir:
+                continue
+            sys.stderr.write(
+                f"Refusing purge due to systemd drop-in {conf_path} that overrides '{key}='; "
+                "remove custom drop-in overrides before purging.\n"
+            )
+            sys.exit(1)
+finally:
+    os.close(dfd)
+PYEOF
+        )"; then
+            print_error "${err_out:-Refusing purge due to unsupported systemd drop-in under ${dropin_dir}.}"
+            return 1
+        fi
+    done
+}
+
+check_bitmagnet_yaml_configs_for_purge() {
+    local yml_path err_out=""
+    for yml_path in "${APP_DATA_DIR}/config.yml" "${APP_DATA_DIR}/.config/bitmagnet/config.yml"; do
+        if [[ ! -e "$yml_path" && ! -L "$yml_path" ]]; then
+            if ! validate_config_paths "$yml_path"; then
+                print_error "Refusing purge due to unsafe symlinked ancestor path for ${yml_path}."
+                return 1
+            fi
+            continue
+        fi
+        if ! validate_config_paths "$yml_path"; then
+            print_error "Refusing purge due to unsafe bitmagnet YAML configuration path: ${yml_path}"
+            return 1
+        fi
+        if ! err_out="$(safe_config_python "$yml_path" <<'PYEOF' 2>&1
+import sys
+
+yml_path = sys.argv[1]
+raw = safe_read_text(yml_path, max_bytes=262144)
+
+def check_key(key):
+    if str(key).strip().lower() == "postgres":
+        raise ValueError(
+            f"bitmagnet YAML config ({yml_path}) defines a 'postgres:' block that may override bitmagnet.env; purge refused"
+        )
+
+try:
+    import yaml
+except ImportError:
+    raise ValueError(
+        f"PyYAML (python3-yaml) is required to safely validate {yml_path}; purge refused without PyYAML"
+    ) from None
+
+try:
+    parsed = yaml.safe_load(raw)
+except Exception:
+    raise ValueError(
+        f"Malformed YAML in {yml_path}; purge refused (fix YAML syntax before retrying)"
+    ) from None
+
+if parsed is not None:
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Unsupported non-mapping YAML root in {yml_path}; purge refused")
+    for top_key in parsed.keys():
+        check_key(top_key)
+PYEOF
+        )"; then
+            print_error "${err_out:-Refusing purge due to unsupported bitmagnet YAML configuration in ${yml_path}.}"
+            return 1
+        fi
+    done
+}
+
+verify_bitmagnet_database_ownership() {
+    local cfg_path="$1" owner_path="$2"
+    validate_config_paths "$cfg_path" "$owner_path" || return 1
+    safe_config_python "$cfg_path" "$owner_path" <<'PYEOF'
+import hashlib, ipaddress, json, os, re, stat, sys, urllib.parse
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(1)
+
+def unquote_env_value(raw_val):
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        return val[1:-1]
+    return val
+
+def parse_libpq_kv(dsn):
+    allowed_keys = {"user", "password", "dbname", "host", "port", "sslmode"}
+    kv = {}
+    i = 0
+    n = len(dsn)
+    while i < n:
+        while i < n and dsn[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        key_start = i
+        while i < n and not dsn[i].isspace() and dsn[i] != "=":
+            i += 1
+        key = dsn[key_start:i]
+        if not key or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ValueError("Malformed keyword/value POSTGRES_DSN; purge refused")
+        while i < n and dsn[i].isspace():
+            i += 1
+        if i >= n or dsn[i] != "=":
+            raise ValueError("Malformed keyword/value POSTGRES_DSN; purge refused")
+        i += 1
+        while i < n and dsn[i].isspace():
+            i += 1
+        if i >= n:
+            val = ""
+        elif dsn[i] == "'":
+            i += 1
+            chars = []
+            closed = False
+            while i < n:
+                ch = dsn[i]
+                if ch == "\\":
+                    i += 1
+                    if i >= n:
+                        raise ValueError("Unterminated escape in single-quoted POSTGRES_DSN; purge refused")
+                    chars.append(dsn[i])
+                    i += 1
+                elif ch == "'":
+                    i += 1
+                    closed = True
+                    break
+                else:
+                    chars.append(ch)
+                    i += 1
+            if not closed:
+                raise ValueError("Unterminated single-quoted POSTGRES_DSN; purge refused")
+            if i < n and not dsn[i].isspace():
+                raise ValueError("Unexpected trailing characters after closing quote in POSTGRES_DSN; purge refused")
+            val = "".join(chars)
+        else:
+            chars = []
+            while i < n and not dsn[i].isspace():
+                ch = dsn[i]
+                if ch == "\\":
+                    i += 1
+                    if i >= n:
+                        raise ValueError("Unterminated escape in POSTGRES_DSN; purge refused")
+                    chars.append(dsn[i])
+                    i += 1
+                elif ch == "'":
+                    raise ValueError("Unescaped single quote in unquoted POSTGRES_DSN value; purge refused")
+                else:
+                    chars.append(ch)
+                    i += 1
+            val = "".join(chars)
+        if key not in allowed_keys:
+            raise ValueError(f"Unsupported POSTGRES_DSN parameter '{key}'; purge refused")
+        if key in kv:
+            raise ValueError(f"Duplicate POSTGRES_DSN parameter '{key}'; purge refused")
+        kv[key] = val
+    if not kv:
+        raise ValueError("Empty POSTGRES_DSN; purge refused")
+    return kv
+
+try:
+    cfg_path, owner_path = sys.argv[1:3]
+    raw = safe_read_text(cfg_path, max_bytes=262144)
+
+    values = {}
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        key = k.strip()
+        val = unquote_env_value(v)
+        if key in values and values[key] != val and (key.startswith("POSTGRES_") or key.upper().startswith("PG") or key in ("EXTRA_CONFIG_FILES", "XDG_CONFIG_HOME")):
+            raise ValueError(f"Ambiguous duplicate {key} in bitmagnet configuration; purge refused")
+        values[key] = val
+
+    if values.get("EXTRA_CONFIG_FILES", "").strip():
+        raise ValueError("EXTRA_CONFIG_FILES is set in bitmagnet configuration; purge refused")
+
+    if "XDG_CONFIG_HOME" in values:
+        raise ValueError("XDG_CONFIG_HOME is set in bitmagnet configuration; purge refused")
+
+    for env_key in sorted(values):
+        if env_key.upper().startswith("PG"):
+            raise ValueError(f"Refusing libpq override key '{env_key}' in bitmagnet configuration; purge refused")
+
+    if "POSTGRES_HOST" in values and not values["POSTGRES_HOST"].strip():
+        raise ValueError("Empty POSTGRES_HOST in bitmagnet configuration; purge refused")
+
+    for forbidden_tls in ("POSTGRES_SSL_CERT_PATH", "POSTGRES_SSL_KEY_PATH", "POSTGRES_SSL_ROOT_CERT_PATH"):
+        if values.get(forbidden_tls, ""):
+            raise ValueError(f"{forbidden_tls} is not supported for automated purge; purge refused")
+
+    allowed_sslmodes = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+    dsn = values.get("POSTGRES_DSN", "")
+    username = password = host = port = dbname = sslmode = ""
+    if dsn:
+        if any(ch in dsn for ch in ("\r", "\n", "\0")):
+            raise ValueError("Invalid control character in POSTGRES_DSN; purge refused")
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", dsn):
+            parsed = urllib.parse.urlsplit(dsn)
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in ("postgres", "postgresql"):
+                raise ValueError("Unsupported bitmagnet database backend; purge refused")
+            raw_netloc_host = parsed.hostname or ""
+            if "%2f" in raw_netloc_host.lower():
+                raise ValueError("Unix-socket POSTGRES_DSN is not supported for automated purge; purge refused")
+            host = urllib.parse.unquote(raw_netloc_host)
+            username = urllib.parse.unquote(parsed.username or "")
+            password = urllib.parse.unquote(parsed.password or "")
+            try:
+                parsed_port = parsed.port
+            except ValueError as exc:
+                raise ValueError("Invalid bitmagnet database port; purge refused") from exc
+            port = str(parsed_port) if parsed_port is not None else ""
+            dbname = urllib.parse.unquote((parsed.path or "").lstrip("/"))
+            seen_q = set()
+            allowed_q = {"sslmode", "host", "port", "dbname", "user", "password"}
+            for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+                if qk in seen_q:
+                    raise ValueError(f"Duplicate POSTGRES_DSN query parameter '{qk}'; purge refused")
+                seen_q.add(qk)
+                if qk not in allowed_q:
+                    raise ValueError(f"Unsupported POSTGRES_DSN query parameter '{qk}'; purge refused")
+                if not qv:
+                    raise ValueError(f"Empty POSTGRES_DSN query parameter '{qk}'; purge refused")
+                if qk == "sslmode":
+                    sslmode = qv
+                elif qk == "host":
+                    if host and host != qv:
+                        raise ValueError("Ambiguous host override in POSTGRES_DSN; purge refused")
+                    host = qv
+                elif qk == "port":
+                    if port and port != qv:
+                        raise ValueError("Ambiguous port override in POSTGRES_DSN; purge refused")
+                    port = qv
+                elif qk == "dbname":
+                    if dbname and dbname != qv:
+                        raise ValueError("Ambiguous dbname override in POSTGRES_DSN; purge refused")
+                    dbname = qv
+                elif qk == "user":
+                    if username and username != qv:
+                        raise ValueError("Ambiguous user override in POSTGRES_DSN; purge refused")
+                    username = qv
+                elif qk == "password":
+                    if password and password != qv:
+                        raise ValueError("Ambiguous password override in POSTGRES_DSN; purge refused")
+                    password = qv
+        else:
+            kv = parse_libpq_kv(dsn)
+            username = kv.get("user", "")
+            password = kv.get("password", "")
+            host = kv.get("host", "")
+            port = kv.get("port", "")
+            dbname = kv.get("dbname", "")
+            sslmode = kv.get("sslmode", "")
+    else:
+        host = values.get("POSTGRES_HOST", "") or "localhost"
+        port = values.get("POSTGRES_PORT", "") or "5432"
+        dbname = values.get("POSTGRES_NAME", "") or "bitmagnet"
+        username = values.get("POSTGRES_USER", "")
+        password = values.get("POSTGRES_PASSWORD", "")
+        sslmode = values.get("POSTGRES_SSL_MODE", "")
+
+    if sslmode and sslmode not in allowed_sslmodes:
+        raise ValueError(f"Unsupported PostgreSQL sslmode '{sslmode}'; purge refused")
+    if any(any(ch in f for ch in ("\r", "\n", "\0")) for f in (host, port, dbname, username, password, sslmode)):
+        raise ValueError("Invalid control character in bitmagnet database configuration; purge refused")
+    if not host or host.startswith("/") or "/" in host:
+        raise ValueError("Non-TCP bitmagnet database host; purge refused")
+    if "," in host or "%" in host or any(ch.isspace() for ch in host):
+        raise ValueError("Unsupported bitmagnet database host; purge refused")
+    if ":" in host:
+        bare_host = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
+        try:
+            host = str(ipaddress.ip_address(bare_host))
+        except ValueError as exc:
+            raise ValueError("Invalid IPv6 bitmagnet database host; purge refused") from exc
+    elif not re.fullmatch(r"[A-Za-z0-9_.-]+", host):
+        raise ValueError("Unsafe bitmagnet database host; purge refused")
+    if not port:
+        port = "5432"
+    if not port.isdecimal() or not (1 <= int(port) <= 65535):
+        raise ValueError("Invalid bitmagnet database port; purge refused")
+    if not password:
+        raise ValueError("bitmagnet configuration without POSTGRES_PASSWORD; purge refused")
+    if dsn:
+        split_checks = (
+            ("POSTGRES_HOST", host),
+            ("POSTGRES_PORT", port),
+            ("POSTGRES_NAME", dbname),
+            ("POSTGRES_USER", username),
+            ("POSTGRES_PASSWORD", password),
+            ("POSTGRES_SSL_MODE", sslmode),
+        )
+        for skey, expected_val in split_checks:
+            if skey in values:
+                sval = values[skey].strip() if skey != "POSTGRES_PASSWORD" else values[skey]
+                if skey == "POSTGRES_HOST" and ":" in sval:
+                    bare_s = sval[1:-1] if (sval.startswith("[") and sval.endswith("]")) else sval
+                    try:
+                        sval = str(ipaddress.ip_address(bare_s))
+                    except ValueError:
+                        pass
+                if sval != expected_val:
+                    raise ValueError(f"Conflicting {skey} and POSTGRES_DSN in bitmagnet configuration; purge refused")
+    if host not in ("127.0.0.1", "localhost", "::1") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dbname) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", username):
+        raise ValueError("Configured bitmagnet database is not a local installer-owned database; purge refused")
+
+    expected = {
+        "format": 1,
+        "application": "bitmagnet",
+        "backend": "postgres",
+        "database": dbname,
+        "host": host,
+        "port": port,
+        "username": username,
+        "password_sha256": hashlib.sha256(password.encode("utf-8")).hexdigest(),
+    }
+
+    with ManagedConfig(owner_path, create_parents=False) as owner:
+        directory = os.fstat(owner.directory)
+        if directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) & 0o022:
+            raise ValueError("bitmagnet database ownership directory is not trusted; purge refused")
+        if owner.metadata is None:
+            raise ValueError("bitmagnet database ownership is unproven; configuration and database retained for operator cleanup")
+        if owner.metadata.st_uid != os.geteuid() or stat.S_IMODE(owner.metadata.st_mode) & 0o077:
+            raise ValueError("bitmagnet database ownership file permissions are not trusted; purge refused")
+        record = json.loads(owner.read_text())
+        if record != expected:
+            raise ValueError("Configured bitmagnet database does not match installer ownership; purge refused")
+
+    print(record["database"])
+    print(record["username"])
+    print(record["port"])
+except (ValueError, json.JSONDecodeError) as exc:
+    fail(str(exc))
+PYEOF
+}
+
+verify_bitmagnet_ownership_record_only() {
+    local owner_path="$1"
+    validate_config_paths "$owner_path" || return 1
+    safe_config_python "$owner_path" <<'PYEOF'
+import json, os, re, stat, sys
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.exit(1)
+
+try:
+    owner_path = sys.argv[1]
+    with ManagedConfig(owner_path, create_parents=False) as owner:
+        directory = os.fstat(owner.directory)
+        if directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) & 0o022:
+            raise ValueError("bitmagnet database ownership directory is not trusted; purge refused")
+        if owner.metadata is None:
+            raise ValueError("bitmagnet database ownership file is missing; purge refused")
+        if owner.metadata.st_uid != os.geteuid() or stat.S_IMODE(owner.metadata.st_mode) & 0o077:
+            raise ValueError("bitmagnet database ownership file permissions are not trusted; purge refused")
+        record = json.loads(owner.read_text())
+
+    expected_keys = {"format", "application", "backend", "database", "host", "port", "username", "password_sha256"}
+    if not isinstance(record, dict) or set(record.keys()) != expected_keys:
+        raise ValueError("Malformed bitmagnet database ownership record; purge refused")
+    if record["format"] != 1 or record["application"] != "bitmagnet" or record["backend"] != "postgres":
+        raise ValueError("Unsupported bitmagnet database ownership record metadata; purge refused")
+    host = record["host"]
+    port = record["port"]
+    dbname = record["database"]
+    username = record["username"]
+    pw_hash = record["password_sha256"]
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("Recorded bitmagnet database host is not local; purge refused")
+    if not isinstance(port, str) or not port.isdecimal() or not (1 <= int(port) <= 65535):
+        raise ValueError("Recorded bitmagnet database port is invalid; purge refused")
+    if not isinstance(dbname, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dbname):
+        raise ValueError("Recorded bitmagnet database name is invalid; purge refused")
+    if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", username):
+        raise ValueError("Recorded bitmagnet database username is invalid; purge refused")
+    if not isinstance(pw_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", pw_hash):
+        raise ValueError("Recorded bitmagnet database password digest is invalid; purge refused")
+
+    print(dbname)
+    print(username)
+    print(port)
+except (ValueError, json.JSONDecodeError) as exc:
+    fail(str(exc))
+PYEOF
+}
+
+drop_bitmagnet_pg_objects() {
+    local pg_port="$1" db_name="$2" db_user="$3"
+    local server_ver_raw="" server_ver=0
+    if ! server_ver_raw="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -XAt -p "$pg_port" -d postgres -v ON_ERROR_STOP=1 -c 'SHOW server_version_num')"; then
+        print_error "Failed to query PostgreSQL server version on port ${pg_port}."
+        return 1
+    fi
+    server_ver="${server_ver_raw//[[:space:]]/}"
+    if [[ "$server_ver" =~ ^[0-9]+$ ]] && (( 10#$server_ver >= 130000 )); then
+        af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+            psql -Xq -p "$pg_port" --dbname=postgres -v ON_ERROR_STOP=1 <<SQL || return 1
+DROP DATABASE IF EXISTS ${db_name} WITH (FORCE);
+DROP ROLE IF EXISTS ${db_user};
+SQL
+    else
+        af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+            psql -Xq -p "$pg_port" --dbname=postgres -v ON_ERROR_STOP=1 <<SQL || return 1
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${db_name}' AND pid <> pg_backend_pid();
+DROP DATABASE IF EXISTS ${db_name};
+DROP ROLE IF EXISTS ${db_user};
+SQL
+    fi
+}
+
+BITMAGNET_PURGE_PG=false
+PURGE_DB_NAME=""
+PURGE_DB_USER=""
+PURGE_DB_PORT="5432"
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    validate_config_paths "$CONFIG_FILE" "$DB_OWNER_FILE"
+    check_bitmagnet_systemd_dropins_for_purge || exit 1
+    check_bitmagnet_yaml_configs_for_purge || exit 1
+    if [[ -f "$CONFIG_FILE" ]]; then
+        if ! VERIFIED_OWNERSHIP="$(verify_bitmagnet_database_ownership "$CONFIG_FILE" "$DB_OWNER_FILE" 2>&1)"; then
+            print_error "Refusing bitmagnet database/data purge without verified installer ownership: ${VERIFIED_OWNERSHIP#ERROR: }"
+            exit 1
+        fi
+        mapfile -t _bm_own_fields <<< "$VERIFIED_OWNERSHIP"
+        PURGE_DB_NAME="${_bm_own_fields[0]:-}"
+        PURGE_DB_USER="${_bm_own_fields[1]:-}"
+        PURGE_DB_PORT="${_bm_own_fields[2]:-5432}"
+        unset _bm_own_fields VERIFIED_OWNERSHIP
+
+        if [[ ! "$PURGE_DB_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || ! "$PURGE_DB_USER" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || ! "$PURGE_DB_PORT" =~ ^[0-9]+$ ]] || (( 10#$PURGE_DB_PORT < 1 || 10#$PURGE_DB_PORT > 65535 )); then
+            print_error "Invalid verified bitmagnet PostgreSQL ownership metadata; purge refused."
+            exit 1
+        fi
+
+        if ! ensure_local_postgresql_ready_for_purge "$PURGE_DB_PORT"; then
+            exit 1
+        fi
+
+        BITMAGNET_PURGE_PG=true
+    elif [[ -e "$DB_OWNER_FILE" || -L "$DB_OWNER_FILE" ]]; then
+        if ! VERIFIED_OWNERSHIP="$(verify_bitmagnet_ownership_record_only "$DB_OWNER_FILE")"; then
+            print_error "bitmagnet configuration is missing and database ownership record ${DB_OWNER_FILE} is invalid or untrusted; purge refused."
+            exit 1
+        fi
+        mapfile -t _bm_own_fields <<< "$VERIFIED_OWNERSHIP"
+        PURGE_DB_NAME="${_bm_own_fields[0]:-}"
+        PURGE_DB_USER="${_bm_own_fields[1]:-}"
+        PURGE_DB_PORT="${_bm_own_fields[2]:-5432}"
+        unset _bm_own_fields VERIFIED_OWNERSHIP
+
+        if [[ ! "$PURGE_DB_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || ! "$PURGE_DB_USER" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || ! "$PURGE_DB_PORT" =~ ^[0-9]+$ ]] || (( 10#$PURGE_DB_PORT < 1 || 10#$PURGE_DB_PORT > 65535 )); then
+            print_error "Invalid verified bitmagnet PostgreSQL ownership record metadata; purge refused."
+            exit 1
+        fi
+
+        if ! ensure_local_postgresql_ready_for_purge "$PURGE_DB_PORT"; then
+            exit 1
+        fi
+
+        if ! PG_OWNERSHIP_CHECK="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+            psql -XAt -F '|' -p "$PURGE_DB_PORT" --dbname=postgres -v ON_ERROR_STOP=1 <<SQL
+SELECT COALESCE((SELECT r.rolname FROM pg_database d JOIN pg_roles r ON d.datdba = r.oid WHERE d.datname = '${PURGE_DB_NAME}'), ''),
+       (SELECT count(*) FROM pg_database WHERE datname = '${PURGE_DB_NAME}'),
+       (SELECT count(*) FROM pg_roles WHERE rolname = '${PURGE_DB_USER}'),
+       (SELECT count(*) FROM pg_database d JOIN pg_roles r ON d.datdba = r.oid WHERE r.rolname = '${PURGE_DB_USER}' AND d.datname <> '${PURGE_DB_NAME}');
+SQL
+        )"; then
+            print_error "Failed to verify PostgreSQL database ownership against ${DB_OWNER_FILE}; purge refused."
+            exit 1
+        fi
+        IFS='|' read -r _pg_actual_owner _pg_db_cnt _pg_role_cnt _pg_other_dbs <<< "${PG_OWNERSHIP_CHECK//$'\r'/}"
+        _pg_actual_owner="${_pg_actual_owner//[[:space:]]/}"
+        _pg_db_cnt="${_pg_db_cnt//[[:space:]]/}"
+        _pg_role_cnt="${_pg_role_cnt//[[:space:]]/}"
+        _pg_other_dbs="${_pg_other_dbs//[[:space:]]/}"
+        unset PG_OWNERSHIP_CHECK
+
+        if [[ ! "$_pg_db_cnt" =~ ^[0-9]+$ || ! "$_pg_role_cnt" =~ ^[0-9]+$ || ! "$_pg_other_dbs" =~ ^[0-9]+$ ]]; then
+            print_error "Unexpected PostgreSQL ownership verification output for ${PURGE_DB_NAME}; purge refused."
+            exit 1
+        fi
+        if [[ "$_pg_db_cnt" != "0" && "$_pg_actual_owner" != "$PURGE_DB_USER" ]]; then
+            print_error "PostgreSQL database '${PURGE_DB_NAME}' is owned by '${_pg_actual_owner:-unknown}', not recorded role '${PURGE_DB_USER}'; refusing purge from ${DB_OWNER_FILE} without ${CONFIG_FILE}."
+            exit 1
+        fi
+        if [[ "$_pg_other_dbs" != "0" ]]; then
+            print_error "Recorded PostgreSQL role '${PURGE_DB_USER}' owns ${_pg_other_dbs} other database(s); refusing purge from ${DB_OWNER_FILE} without ${CONFIG_FILE}."
+            exit 1
+        fi
+        unset _pg_actual_owner _pg_db_cnt _pg_role_cnt _pg_other_dbs
+
+        log_info "Purging bitmagnet PostgreSQL database (${PURGE_DB_NAME}) and role (${PURGE_DB_USER}) from verified provenance record ${DB_OWNER_FILE} (config missing)."
+        BITMAGNET_PURGE_PG=true
+    else
+        print_warn "bitmagnet configuration (${CONFIG_FILE}) is missing and no database ownership provenance exists; skipping PostgreSQL drop (any unmanaged database/role is left behind)."
+    fi
+fi
+
+log_info "Starting removal for ${PACKAGE_NAME}..."
+
+if [[ "${DELETE_DATA:-false}" == "true" && "$BITMAGNET_PURGE_PG" == "true" ]]; then
+    report_progress 20 "Stopping ${SERVICE_NAME}.service before PostgreSQL database purge..."
+    stop_systemd_unit "$SERVICE_NAME"
+
+    report_progress 40 "Dropping installer-owned bitmagnet PostgreSQL database (${PURGE_DB_NAME}) and role (${PURGE_DB_USER})..."
+    if ! drop_bitmagnet_pg_objects "$PURGE_DB_PORT" "$PURGE_DB_NAME" "$PURGE_DB_USER"; then
+        print_error "Failed to drop PostgreSQL database/role (${PURGE_DB_NAME}/${PURGE_DB_USER}); unit, configuration, data, and provenance record were preserved so purge can be retried."
+        exit 1
+    fi
+    REMAINING_PG="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" LC_ALL="C" \
+        psql -Xq -p "$PURGE_DB_PORT" --dbname=postgres -v ON_ERROR_STOP=1 -tA <<SQL
+SELECT (SELECT count(*) FROM pg_database WHERE datname = '${PURGE_DB_NAME}') + (SELECT count(*) FROM pg_roles WHERE rolname = '${PURGE_DB_USER}');
+SQL
+    )" || { print_error "Failed to verify PostgreSQL database/role removal for ${PURGE_DB_NAME}; unit, configuration, data, and provenance record were preserved for retry."; exit 1; }
+    REMAINING_PG="${REMAINING_PG//[[:space:]]/}"
+    if [[ "$REMAINING_PG" != "0" ]]; then
+        print_error "PostgreSQL database or role verification failed for ${PURGE_DB_NAME} (remaining=${REMAINING_PG:-empty}); unit, configuration, data, and provenance record were preserved for retry."
+        exit 1
+    fi
+    BITMAGNET_DB_PURGED=true
+fi
+
+report_progress 55 "Removing ${SERVICE_NAME}.service, firewall rules, and bitmagnet application binary..."
+purge_systemd_unit "$SERVICE_NAME"
+af_firewall_close_package "${PACKAGE_NAME}"
+safe_rm_rf /opt/bitmagnet
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 80 "Purging bitmagnet configuration and persistent state..."
+    purge_app_archive_backups "${SERVICE_NAME}" "/opt/bitmagnet"
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/bitmagnet"
+    safe_rm_rf /var/lib/bitmagnet
+    safe_rm_rf /etc/bitmagnet
+    if [[ "${BITMAGNET_DB_PURGED:-false}" == true ]]; then
+        rm -f -- "$DB_OWNER_FILE"
+    fi
+    purge_system_user "bitmagnet"
+else
+    print_info "Preserved /var/lib/bitmagnet, /etc/bitmagnet, and bitmagnet PostgreSQL database for reinstall."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "${PACKAGE_NAME}"
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 100 "bitmagnet removed and application data purged."
+else
+    report_progress 100 "bitmagnet removed; application data and PostgreSQL database retained unless DELETE_DATA=true."
+fi
+log_info "${PACKAGE_NAME} removed successfully"

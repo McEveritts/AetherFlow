@@ -1606,7 +1606,9 @@ rollback_apt_packages() {
     done
 
     if (( ${#downgrade_specs[@]} > 1 )); then
-        DEBIAN_FRONTEND=noninteractive af_logged command apt-get install -o "DPkg::Lock::Timeout=${lock_timeout}" -y --allow-downgrades --reinstall "${downgrade_specs[@]}" || true
+        # Keep locally modified conffiles without prompting (stdin is not a TTY under the runner);
+        # options are appended so existing command-line expectations stay stable.
+        DEBIAN_FRONTEND=noninteractive af_logged command apt-get install -o "DPkg::Lock::Timeout=${lock_timeout}" -y --allow-downgrades --reinstall "${downgrade_specs[@]}" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold || true
     fi
     for idx in "${!downgrade_pkgs[@]}"; do
         package="${downgrade_pkgs[$idx]}"
@@ -1614,7 +1616,7 @@ rollback_apt_packages() {
         reconciled=true
         installed="$(installed_apt_package_version "$package")"
         if [[ "$installed" != "$previous" ]]; then
-            DEBIAN_FRONTEND=noninteractive af_logged command apt-get install -o "DPkg::Lock::Timeout=${lock_timeout}" -y --allow-downgrades --reinstall "${package}=${previous}" || reconciled=false
+            DEBIAN_FRONTEND=noninteractive af_logged command apt-get install -o "DPkg::Lock::Timeout=${lock_timeout}" -y --allow-downgrades --reinstall "${package}=${previous}" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold || reconciled=false
             installed="$(installed_apt_package_version "$package")"
         fi
         if [[ "$reconciled" != true || "$installed" != "$previous" ]]; then

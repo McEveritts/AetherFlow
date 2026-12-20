@@ -1,0 +1,740 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Memos
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="memos"
+SERVICE_NAME="af-memos"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "${SERVICE_NAME}"
+
+report_progress 55 "Removing Memos runtime binaries..."
+if [[ -L /usr/local/bin/memos && "$(readlink /usr/local/bin/memos 2>/dev/null || true)" == "/opt/memos/memos" ]]; then
+    rm -f -- /usr/local/bin/memos
+fi
+safe_rm_rf /opt/memos
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging Memos data, configuration, backups, and system user..."
+    purge_app_archive_backups "${SERVICE_NAME}" "/opt/memos"
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/memos"
+
+    # Resolve memos uid BEFORE any file/dir purge so app-files-only cleanup can enforce
+    # memos ownership checks even when /etc/memos/memos.env is absent (e.g. /var/lib/memos mount point).
+    _memos_uid="$(id -u memos 2>/dev/null || true)"
+
+    memos_is_owned_by_memos_uid() {
+        local target="$1"
+        [[ -n "${_memos_uid:-}" && "$_memos_uid" =~ ^[0-9]+$ ]] || return 1
+        [[ ! -L "$target" ]] || return 1
+        local uid
+        uid="$(stat -c '%u' -- "$target" 2>/dev/null || true)"
+        [[ -n "$uid" && "$uid" == "$_memos_uid" ]]
+    }
+
+    # Read root-owned receipts and /etc/memos/memos.env BEFORE deleting /etc/memos so safe
+    # custom MEMOS_DATA / MEMOS_DSN SQLite paths are purged while unsafe, shared, unowned,
+    # or mountpoint directories are never recursively removed.
+    memos_purge_only_app_files_in_dir() {
+        local dir="$1" is_mnt="${2:-false}" allow_rmdir="${3:-false}"
+        if [[ ! -d "$dir" || -L "$dir" ]]; then
+            return 0
+        fi
+        if ! validate_config_paths "${dir}/.af-purge-check" 2>/dev/null; then
+            log_warn "Refusing to purge Memos files inside '${dir}' during DELETE_DATA=true (failed path safety validation); remove manually if intended."
+            return 0
+        fi
+        local _f
+        shopt -s nullglob
+        for _f in \
+            "${dir}"/memos_*.db \
+            "${dir}"/memos_*.db-wal \
+            "${dir}"/memos_*.db-shm \
+            "${dir}"/memos_*.db-journal; do
+            if [[ -L "$_f" ]]; then
+                log_warn "Skipping '${_f}' during DELETE_DATA=true (is a symlink); remove manually if intended."
+            elif [[ -f "$_f" ]]; then
+                if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$_f" 2>/dev/null; then
+                    log_warn "Skipping '${_f}' during DELETE_DATA=true (is a mount point); remove manually if intended."
+                elif ! memos_is_owned_by_memos_uid "$_f"; then
+                    log_warn "Skipping '${_f}' during DELETE_DATA=true (not owned by memos uid '${_memos_uid:-unknown}'); remove manually if intended."
+                else
+                    rm -f -- "$_f" || log_warn "Failed to remove Memos database file '${_f}'; remove manually."
+                fi
+            fi
+        done
+        shopt -u nullglob
+        local _sub _subpath
+        for _sub in assets .thumbnail_cache .motion_cache; do
+            _subpath="${dir}/${_sub}"
+            if [[ -L "$_subpath" ]]; then
+                log_warn "Skipping '${_subpath}' during DELETE_DATA=true (is a symlink); remove manually if intended."
+            elif [[ -d "$_subpath" ]]; then
+                if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$_subpath" 2>/dev/null; then
+                    log_warn "Skipping '${_subpath}' during DELETE_DATA=true because it is a mount point; remove manually if intended."
+                elif ! memos_is_owned_by_memos_uid "$_subpath"; then
+                    log_warn "Skipping '${_subpath}' during DELETE_DATA=true (not owned by memos uid '${_memos_uid:-unknown}'); remove manually if intended."
+                else
+                    safe_rm_rf "$_subpath" || log_warn "Failed to remove '${_subpath}'; remove manually if intended."
+                fi
+            fi
+        done
+        if [[ "$is_mnt" != true && "$allow_rmdir" == true ]]; then
+            rmdir -- "$dir" 2>/dev/null || true
+        fi
+        if [[ -d "$dir" ]]; then
+            local _leftover=""
+            _leftover="$(python3 -I - "$dir" 2>/dev/null <<'PYEOF' || true
+import os, sys
+
+try:
+    entries = sorted(os.listdir(sys.argv[1]))
+except OSError:
+    entries = []
+safe = ["".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in e) for e in entries[:20]]
+if len(entries) > 20:
+    safe.append(f"... (+{len(entries) - 20} more)")
+print(", ".join(safe))
+PYEOF
+            )"
+            if [[ -n "$_leftover" ]]; then
+                log_warn "Retained directory '${dir}' (left untouched: ${_leftover})."
+            else
+                log_warn "Retained directory '${dir}'."
+            fi
+        fi
+    }
+
+    memos_read_trusted_receipt() {
+        local receipt_path="$1" mode="${2:-single}"
+        if [[ ! -e "$receipt_path" && ! -L "$receipt_path" ]]; then
+            return 0
+        fi
+        if [[ -L "$receipt_path" ]]; then
+            log_warn "Ignoring ${receipt_path}: is a symlink."
+            return 0
+        fi
+        local _stat_uid
+        _stat_uid="$(stat -c '%u' -- "$receipt_path" 2>/dev/null || true)"
+        if [[ "$_stat_uid" != "0" ]]; then
+            log_warn "Ignoring ${receipt_path}: not owned by root (uid=${_stat_uid:-unknown})."
+            return 0
+        fi
+        local _out="" _rc=0
+        _out="$(python3 -I - "$receipt_path" "$mode" 2>&1 <<'PYEOF'
+import os, pathlib, stat, sys
+
+path, mode = sys.argv[1], sys.argv[2]
+p = pathlib.PurePosixPath(path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    raise SystemExit("unsafe receipt path")
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    fd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit("not a regular file")
+        if os.geteuid() == 0 and st.st_uid != 0:
+            raise SystemExit(f"not owned by root (uid={st.st_uid})")
+        if st.st_uid != os.geteuid():
+            raise SystemExit(f"unexpected owner uid={st.st_uid}")
+        if st.st_nlink != 1:
+            raise SystemExit(f"hardlinked receipt (st_nlink={st.st_nlink})")
+        if (st.st_mode & 0o022) != 0:
+            raise SystemExit(f"group/world writable mode (0o{stat.S_IMODE(st.st_mode):04o})")
+        with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="strict") as fh:
+            data = fh.read(65536)
+    finally:
+        os.close(fd)
+except OSError as exc:
+    raise SystemExit(f"open/stat failed: {exc.strerror or exc}")
+finally:
+    os.close(dir_fd)
+
+lines = [ln.strip() for ln in data.splitlines() if ln.strip()]
+if mode == "single":
+    if lines:
+        print(lines[0])
+else:
+    for ln in lines:
+        print(ln)
+PYEOF
+        )" || _rc=$?
+        if [[ "$_rc" -ne 0 ]]; then
+            log_warn "Ignoring ${receipt_path}: ${_out:-untrusted receipt}."
+            return 0
+        fi
+        printf '%s' "$_out"
+    }
+
+    _created_data_receipt="$(memos_read_trusted_receipt /etc/memos/.af-created-data-dir single)"
+    _managed_dsn_receipt="$(memos_read_trusted_receipt /etc/memos/.af-managed-dsn-path single)"
+    _created_parents_receipt="$(memos_read_trusted_receipt /etc/memos/.af-created-parent-dirs multi)"
+
+    if [[ -f /etc/memos/memos.env && ! -L /etc/memos/memos.env ]]; then
+        if _purge_plan="$(safe_config_python /etc/memos/memos.env /var/lib/memos "$_created_data_receipt" "$_managed_dsn_receipt" "$_created_parents_receipt" <<'PYEOF'
+import os, posixpath, re, sys, urllib.parse
+
+cfg_path, default_data_dir, created_data_receipt, managed_dsn_receipt, created_parents_raw = (
+    sys.argv[1], sys.argv[2], sys.argv[3].strip(), sys.argv[4].strip(), sys.argv[5]
+)
+suffix = "/" + "var/lib/memos"
+root_prefix = default_data_dir[:-len(suffix)] if default_data_dir.endswith(suffix) else ""
+
+FORBIDDEN_EXACT = frozenset("/" + p for p in (
+    "", "var", "var/lib", "srv", "data", "mnt", "media",
+))
+FORBIDDEN_PREFIXES = tuple("/" + p for p in (
+    "etc", "usr", "opt", "run", "var/run", "bin", "sbin", "lib", "lib64", "boot",
+    "dev", "proc", "sys", "tmp", "var/tmp", "home", "root", "install", "snap",
+    "var/log", "var/cache", "var/spool", "var/backups", "var/www",
+    "var/opt", "var/local", "var/mail",
+))
+FORBIDDEN_DIRECT_CHILD_OF = frozenset("/" + p for p in ("mnt", "media", "home"))
+VAR_LIB_PREFIX = "/" + "var/lib/"
+MEMOS_DB_NAME_RE = re.compile(r"^memos_[A-Za-z0-9._-]+\.db$")
+
+def to_logical(p):
+    if root_prefix and (p == root_prefix or p.startswith(root_prefix + "/")):
+        return p[len(root_prefix):] or "/"
+    return p
+
+def clean_log(s):
+    return "".join(ch if 0x20 <= ord(ch) < 0x7F and ch != "\t" else " " for ch in s)
+
+def validate_path(val):
+    if any(c.isspace() or c in "%'\"\\?#" or ord(c) < 0x20 or ord(c) == 0x7F for c in val):
+        return None, "contains unsafe characters"
+    if not posixpath.isabs(val):
+        return None, "is not an absolute path"
+    if "//" in val:
+        return None, "contains duplicate slashes ('//')"
+    if ".." in val.split("/"):
+        return None, "contains parent traversal"
+    norm = posixpath.normpath(val)
+    if norm.startswith("//") or "//" in norm:
+        return None, "contains duplicate slashes ('//')"
+    return norm, None
+
+def validate_dir(norm_path):
+    lp = to_logical(norm_path)
+    if lp in FORBIDDEN_EXACT:
+        return "is a shared root or system directory"
+    if posixpath.dirname(lp) in FORBIDDEN_DIRECT_CHILD_OF:
+        return "is a direct child of a shared mount/home root"
+    for pref in FORBIDDEN_PREFIXES:
+        if lp == pref or lp.startswith(pref + "/"):
+            return f"is under restricted directory {pref}"
+    if lp.startswith(VAR_LIB_PREFIX):
+        first_comp = lp[len(VAR_LIB_PREFIX):].split("/", 1)[0]
+        if first_comp != "memos" and not first_comp.startswith("memos-"):
+            return "is under another application's /var/lib directory"
+    return None
+
+COMMENTS = "#;"
+NEWLINE = "\n\r"
+WHITESPACE = " \t\n\r"
+SHELL_NEED_ESCAPE = "\"\\`$"
+KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+EXPORT_RE = re.compile(r"^export(?:[ \t]|$)")
+
+PRE_KEY = 0
+KEY = 1
+PRE_VALUE = 2
+VALUE = 3
+VALUE_ESCAPE = 4
+SINGLE_QUOTE_VALUE = 5
+DOUBLE_QUOTE_VALUE = 6
+DOUBLE_QUOTE_VALUE_ESCAPE = 7
+COMMENT = 8
+COMMENT_ESCAPE = 9
+
+raw = safe_read_text(cfg_path, max_bytes=256 * 1024)
+if "\x00" in raw:
+    print(
+        "ENV_WARN\tfile\tNUL byte encountered in /etc/memos/memos.env; stopping parse at first NUL (matching systemd)"
+    )
+    raw = raw.split("\x00", 1)[0]
+raw = raw.replace("\r\n", "\n")
+
+values = {}
+state = PRE_KEY
+line = 1
+stmt_line = 1
+key_chars = []
+val_chars = []
+last_value_whitespace = None
+had_continuation = False
+had_multiline_quote = False
+
+def reset_stmt():
+    global key_chars, val_chars, last_value_whitespace, had_continuation, had_multiline_quote
+    key_chars = []
+    val_chars = []
+    last_value_whitespace = None
+    had_continuation = False
+    had_multiline_quote = False
+
+def finish_assignment(is_value_state):
+    if is_value_state and last_value_whitespace is not None:
+        del val_chars[last_value_whitespace:]
+    key_str = "".join(key_chars)
+    val_str = "".join(val_chars)
+    key_trimmed = key_str.rstrip(" \t")
+    if had_multiline_quote:
+        print(
+            f"ENV_WARN\tline {stmt_line}\tunsupported multiline quoted value in /etc/memos/memos.env; discarding assignment"
+        )
+        if KEY_RE.fullmatch(key_trimmed):
+            values.pop(key_trimmed, None)
+    elif had_continuation:
+        print(
+            f"ENV_WARN\tline {stmt_line}\tunsupported line continuation (trailing backslash) in /etc/memos/memos.env; discarding assignment"
+        )
+        if KEY_RE.fullmatch(key_trimmed):
+            values.pop(key_trimmed, None)
+    elif EXPORT_RE.match(key_str):
+        print(
+            f"ENV_WARN\tline {stmt_line}\tunsupported 'export' prefix in /etc/memos/memos.env "
+            "(systemd EnvironmentFile ignores shell export syntax); discarding assignment"
+        )
+    elif not KEY_RE.fullmatch(key_str):
+        print(
+            f"ENV_WARN\tline {stmt_line}\tunsupported or invalid syntax in /etc/memos/memos.env; discarding assignment"
+        )
+        if KEY_RE.fullmatch(key_trimmed):
+            values.pop(key_trimmed, None)
+    else:
+        values[key_str] = val_str
+    reset_stmt()
+
+# Character-level state machine ported from systemd src/basic/env-file.c
+# (PRE_KEY, KEY, PRE_VALUE, VALUE, VALUE_ESCAPE, SINGLE_QUOTE_VALUE,
+# DOUBLE_QUOTE_VALUE, DOUBLE_QUOTE_VALUE_ESCAPE, COMMENT, COMMENT_ESCAPE).
+for c in raw:
+    if state == PRE_KEY:
+        if c in COMMENTS:
+            state = COMMENT
+        elif c in NEWLINE:
+            line += 1
+        elif c not in WHITESPACE:
+            state = KEY
+            stmt_line = line
+            key_chars = [c]
+            val_chars = []
+            last_value_whitespace = None
+            had_continuation = False
+            had_multiline_quote = False
+    elif state == KEY:
+        if c in NEWLINE:
+            print(
+                f"ENV_WARN\tline {stmt_line}\tunsupported or invalid syntax (missing '=') in /etc/memos/memos.env; ignoring line"
+            )
+            reset_stmt()
+            state = PRE_KEY
+            line += 1
+        elif c == "=":
+            state = PRE_VALUE
+            last_value_whitespace = None
+        else:
+            key_chars.append(c)
+    elif state == PRE_VALUE:
+        if c in NEWLINE:
+            finish_assignment(False)
+            state = PRE_KEY
+            line += 1
+        elif c == "'":
+            state = SINGLE_QUOTE_VALUE
+        elif c == '"':
+            state = DOUBLE_QUOTE_VALUE
+        elif c == "\\":
+            state = VALUE_ESCAPE
+        elif c not in WHITESPACE:
+            state = VALUE
+            last_value_whitespace = None
+            val_chars.append(c)
+    elif state == VALUE:
+        if c in NEWLINE:
+            finish_assignment(True)
+            state = PRE_KEY
+            line += 1
+        elif c == "\\":
+            state = VALUE_ESCAPE
+            last_value_whitespace = None
+        else:
+            if c not in WHITESPACE:
+                last_value_whitespace = None
+            elif last_value_whitespace is None:
+                last_value_whitespace = len(val_chars)
+            val_chars.append(c)
+    elif state == VALUE_ESCAPE:
+        state = VALUE
+        if c in NEWLINE:
+            had_continuation = True
+            line += 1
+        else:
+            last_value_whitespace = None
+            val_chars.append(c)
+    elif state == SINGLE_QUOTE_VALUE:
+        if c == "'":
+            state = PRE_VALUE
+            last_value_whitespace = None
+        else:
+            if c in NEWLINE:
+                had_multiline_quote = True
+                line += 1
+            val_chars.append(c)
+    elif state == DOUBLE_QUOTE_VALUE:
+        if c == '"':
+            state = PRE_VALUE
+            last_value_whitespace = None
+        elif c == "\\":
+            state = DOUBLE_QUOTE_VALUE_ESCAPE
+        else:
+            if c in NEWLINE:
+                had_multiline_quote = True
+                line += 1
+            val_chars.append(c)
+    elif state == DOUBLE_QUOTE_VALUE_ESCAPE:
+        state = DOUBLE_QUOTE_VALUE
+        if c in SHELL_NEED_ESCAPE:
+            val_chars.append(c)
+        elif c in NEWLINE:
+            had_continuation = True
+            line += 1
+        else:
+            val_chars.append("\\")
+            val_chars.append(c)
+    elif state == COMMENT:
+        if c == "\\":
+            state = COMMENT_ESCAPE
+        elif c in NEWLINE:
+            state = PRE_KEY
+            line += 1
+    elif state == COMMENT_ESCAPE:
+        # Before systemd v254 (e.g. Debian 12 = v252, Ubuntu 22.04 = v249), a comment
+        # ending in '\' continues onto the next line. Conservatively ignore the next line
+        # on every systemd version and warn (ignoring only ever retains data).
+        if c in NEWLINE:
+            print(
+                f"ENV_WARN\tline {line}\tcomment line ending in backslash continues onto next line on systemd < 254; ignoring continued line"
+            )
+            state = COMMENT
+            line += 1
+        else:
+            state = COMMENT
+
+if state in (PRE_VALUE, VALUE):
+    finish_assignment(state == VALUE)
+elif state == VALUE_ESCAPE:
+    had_continuation = True
+    finish_assignment(False)
+elif state in (SINGLE_QUOTE_VALUE, DOUBLE_QUOTE_VALUE, DOUBLE_QUOTE_VALUE_ESCAPE):
+    print(
+        f"ENV_WARN\tline {stmt_line}\tunclosed quote at EOF in /etc/memos/memos.env; discarding assignment"
+    )
+    key_trimmed = "".join(key_chars).rstrip(" \t")
+    if KEY_RE.fullmatch(key_trimmed):
+        values.pop(key_trimmed, None)
+elif state == KEY:
+    print(
+        f"ENV_WARN\tline {stmt_line}\tunsupported or invalid syntax (missing '=') in /etc/memos/memos.env; ignoring line"
+    )
+
+data_actions = []
+raw_data = values.get("MEMOS_DATA", "")
+if raw_data:
+    norm_data, err = validate_path(raw_data)
+    if err:
+        data_actions.append(f"DATA_WARN\t{clean_log(raw_data)}\t{err}")
+    elif norm_data == default_data_dir or norm_data.startswith(default_data_dir + "/"):
+        pass
+    else:
+        derr = validate_dir(norm_data)
+        if derr:
+            data_actions.append(f"DATA_WARN\t{clean_log(norm_data)}\t{derr}")
+        elif created_data_receipt and created_data_receipt == norm_data:
+            data_actions.append(f"DATA_PURGE_FULL\t{norm_data}\t")
+        else:
+            data_actions.append(
+                f"DATA_PURGE_MEMOS_ONLY\t{norm_data}\t"
+                "was not created by the AetherFlow Memos installer (no matching receipt)"
+            )
+
+raw_demo = values.get("MEMOS_DEMO", "")
+if raw_demo != raw_demo.strip():
+    print(
+        f"ENV_WARN\tMEMOS_DEMO\tleading or trailing whitespace inside value in /etc/memos/memos.env; ignoring"
+    )
+
+db_actions = []
+raw_driver = values.get("MEMOS_DRIVER", "")
+raw_dsn = values.get("MEMOS_DSN", "")
+if raw_driver != raw_driver.strip():
+    db_actions.append(
+        f"DB_WARN\tMEMOS_DRIVER={clean_log(raw_driver)}\tcontains leading or trailing whitespace"
+    )
+    driver = raw_driver
+else:
+    driver = raw_driver or "sqlite"
+
+if raw_dsn != raw_dsn.strip():
+    db_actions.append(
+        f"DB_WARN\t{clean_log(raw_dsn)}\tcontains leading or trailing whitespace"
+    )
+    dsn = ""
+else:
+    dsn = raw_dsn
+if driver != "sqlite":
+    if dsn:
+        db_actions.append(
+            f"DB_WARN\tMEMOS_DRIVER={clean_log(driver)}\tnon-SQLite external database is not automatically purged"
+        )
+elif dsn:
+    lower_dsn = dsn.lower()
+    dsn_err = None
+    raw_db_path = None
+    if any(c in dsn for c in "\r\n\0"):
+        dsn_err = "contains control characters"
+    elif "#" in dsn or "?" in dsn:
+        dsn_err = "contains query ('?') or fragment ('#') characters"
+    elif lower_dsn == ":memory:" or lower_dsn.startswith("file::memory:"):
+        dsn_err = "in-memory SQLite DSN"
+    elif lower_dsn.startswith("file:") and not dsn.startswith("file:"):
+        dsn_err = "invalid scheme casing (must be exact lowercase 'file:')"
+    elif dsn.startswith("file:"):
+        after_scheme = dsn[5:]
+        if after_scheme.startswith("///"):
+            cand = "/" + after_scheme[3:]
+            if cand.startswith("//"):
+                dsn_err = "contains duplicate slashes ('//')"
+            else:
+                raw_db_path = urllib.parse.unquote(cand)
+        elif after_scheme.startswith("//"):
+            dsn_err = "host authority in file: DSN is not supported"
+        elif after_scheme.startswith("/"):
+            raw_db_path = urllib.parse.unquote(after_scheme)
+        else:
+            dsn_err = "non-absolute or empty path in file: DSN"
+        if not dsn_err and raw_db_path and ("#" in raw_db_path or "?" in raw_db_path):
+            dsn_err = "contains query ('?') or fragment ('#') characters"
+        if not dsn_err and not raw_db_path:
+            dsn_err = "empty path in file: DSN"
+    else:
+        raw_db_path = dsn
+
+    if dsn_err:
+        db_actions.append(f"DB_WARN\t{clean_log(dsn)}\t{dsn_err}")
+    else:
+        norm_db, perr = validate_path(raw_db_path)
+        if perr:
+            db_actions.append(f"DB_WARN\t{clean_log(raw_db_path)}\t{perr}")
+        else:
+            # Emit DB_PURGE for custom DSN paths under /var/lib/memos/ too so they are still
+            # purged when /var/lib/memos is a mount point or contains a nested mount.
+            parent_err = validate_dir(posixpath.dirname(norm_db))
+            if parent_err:
+                db_actions.append(f"DB_WARN\t{clean_log(norm_db)}\tparent directory {parent_err}")
+            elif os.path.isdir(norm_db):
+                db_actions.append(f"DB_WARN\t{clean_log(norm_db)}\tpoints to a directory, not a database file")
+            else:
+                base = posixpath.basename(norm_db)
+                if MEMOS_DB_NAME_RE.fullmatch(base) or (managed_dsn_receipt and norm_db == managed_dsn_receipt):
+                    db_actions.append(f"DB_PURGE\t{norm_db}\t")
+                else:
+                    db_actions.append(
+                        f"DB_WARN\t{clean_log(norm_db)}\t"
+                        "basename does not match Memos database naming (memos_*.db) and path is not recorded in /etc/memos/.af-managed-dsn-path"
+                    )
+
+parent_dirs = []
+for raw_p in created_parents_raw.splitlines():
+    s = raw_p.strip()
+    if not s:
+        continue
+    norm_p, perr = validate_path(s)
+    if perr or norm_p == default_data_dir:
+        continue
+    if validate_dir(norm_p) is not None:
+        continue
+    if norm_p not in parent_dirs:
+        parent_dirs.append(norm_p)
+parent_dirs.sort(key=lambda p: (p.count("/"), len(p)), reverse=True)
+
+# Emit DB actions first, then DATA actions, then deepest-first rmdir for installer-created parent dirs.
+for act in db_actions:
+    print(act)
+for act in data_actions:
+    print(act)
+for p in parent_dirs:
+    print(f"DIR_RMDIR_IF_EMPTY\t{p}\t")
+PYEOF
+        )"; then
+            while IFS=$'\t' read -r _action _target _reason; do
+                [[ -n "${_action:-}" ]] || continue
+                case "$_action" in
+                    ENV_WARN)
+                        log_warn "Refusing ${_target} in /etc/memos/memos.env during DELETE_DATA=true (${_reason})."
+                        ;;
+                    DATA_PURGE_FULL)
+                        if [[ -L "$_target" ]]; then
+                            log_warn "Refusing to purge custom MEMOS_DATA path '${_target}' during DELETE_DATA=true (is a symlink); remove manually if intended."
+                        elif [[ -e "$_target" ]]; then
+                            if [[ ! -d "$_target" ]]; then
+                                log_warn "Refusing to purge custom MEMOS_DATA path '${_target}' during DELETE_DATA=true (is not a directory); remove manually if intended."
+                            elif command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$_target" 2>/dev/null; then
+                                log_warn "Skipping recursive removal of custom MEMOS_DATA '${_target}' during DELETE_DATA=true (is a mount point); removing only Memos files inside."
+                                memos_purge_only_app_files_in_dir "$_target" true false
+                            elif ! validate_config_paths "${_target}/.af-purge-check" 2>/dev/null; then
+                                log_warn "Refusing to purge custom MEMOS_DATA path '${_target}' during DELETE_DATA=true (failed path safety validation); remove manually if intended."
+                            else
+                                _dir_owner="$(stat -c '%U' -- "$_target" 2>/dev/null || true)"
+                                _dir_uid="$(stat -c '%u' -- "$_target" 2>/dev/null || true)"
+                                if [[ "$_dir_owner" == "memos" || ( -n "$_memos_uid" && "$_dir_uid" == "$_memos_uid" ) ]]; then
+                                    if ! safe_rm_rf "$_target"; then
+                                        log_warn "Recursive removal of custom MEMOS_DATA '${_target}' did not succeed; removing only Memos files inside."
+                                        memos_purge_only_app_files_in_dir "$_target" false true
+                                    fi
+                                else
+                                    log_warn "Refusing recursive removal of custom MEMOS_DATA '${_target}' during DELETE_DATA=true (owned by '${_dir_owner:-unknown}', not 'memos'); removing only Memos files inside."
+                                    memos_purge_only_app_files_in_dir "$_target" false false
+                                fi
+                            fi
+                        fi
+                        ;;
+                    DATA_PURGE_MEMOS_ONLY)
+                        if [[ -L "$_target" ]]; then
+                            log_warn "Refusing to purge custom MEMOS_DATA path '${_target}' during DELETE_DATA=true (is a symlink); remove manually if intended."
+                        elif [[ -d "$_target" ]]; then
+                            _is_mnt=false
+                            if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$_target" 2>/dev/null; then
+                                _is_mnt=true
+                                log_warn "Skipping recursive removal of custom MEMOS_DATA '${_target}' during DELETE_DATA=true (is a mount point); removing only Memos files inside."
+                            else
+                                log_warn "Not recursively removing custom MEMOS_DATA '${_target}' during DELETE_DATA=true (${_reason}); removing only Memos files inside."
+                            fi
+                            memos_purge_only_app_files_in_dir "$_target" "$_is_mnt" false
+                        fi
+                        ;;
+                    DATA_WARN)
+                        log_warn "Refusing to purge custom MEMOS_DATA path '${_target}' during DELETE_DATA=true (${_reason}); remove manually if intended."
+                        ;;
+                    DB_PURGE)
+                        _db_parent="$(dirname -- "$_target")"
+                        if validate_config_paths "${_db_parent}/.af-purge-check" 2>/dev/null; then
+                            for _db_file in "$_target" "${_target}-wal" "${_target}-shm" "${_target}-journal"; do
+                                if [[ -L "$_db_file" ]]; then
+                                    log_warn "Skipping custom MEMOS_DSN database file '${_db_file}' during DELETE_DATA=true (is a symlink); remove manually if intended."
+                                elif [[ ! -e "$_db_file" ]]; then
+                                    continue
+                                elif ! validate_config_paths "$_db_file" 2>/dev/null; then
+                                    log_warn "Skipping custom MEMOS_DSN database file '${_db_file}' during DELETE_DATA=true (failed path safety validation); remove manually if intended."
+                                elif [[ -f "$_db_file" ]]; then
+                                    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$_db_file" 2>/dev/null; then
+                                        log_warn "Skipping custom MEMOS_DSN database file '${_db_file}' during DELETE_DATA=true (is a mount point); remove manually if intended."
+                                    elif ! memos_is_owned_by_memos_uid "$_db_file"; then
+                                        log_warn "Skipping custom MEMOS_DSN database file '${_db_file}' during DELETE_DATA=true (not owned by memos uid '${_memos_uid:-unknown}'); remove manually if intended."
+                                    else
+                                        rm -f -- "$_db_file" || log_warn "Failed to remove custom MEMOS_DSN database file '${_db_file}'; remove manually."
+                                    fi
+                                fi
+                            done
+                        else
+                            log_warn "Refusing to purge custom MEMOS_DSN database '${_target}' during DELETE_DATA=true (parent directory failed path safety validation); remove manually if intended."
+                        fi
+                        ;;
+                    DB_WARN)
+                        log_warn "Refusing to purge custom MEMOS_DSN database '${_target}' during DELETE_DATA=true (${_reason}); remove manually if intended."
+                        ;;
+                    DIR_RMDIR_IF_EMPTY)
+                        if [[ -d "$_target" && ! -L "$_target" ]]; then
+                            if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$_target" 2>/dev/null; then
+                                log_warn "Skipping rmdir of recorded parent directory '${_target}' during DELETE_DATA=true (is a mount point)."
+                            elif validate_config_paths "${_target}/.af-purge-check" 2>/dev/null; then
+                                rmdir -- "$_target" 2>/dev/null || true
+                            fi
+                        fi
+                        ;;
+                esac
+            done <<< "$_purge_plan"
+        else
+            log_warn "Could not inspect /etc/memos/memos.env before purge; any custom MEMOS_DATA or MEMOS_DSN paths must be removed manually."
+        fi
+    fi
+
+    if [[ -d /var/lib/memos && ! -L /var/lib/memos ]] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- /var/lib/memos 2>/dev/null; then
+        log_warn "Skipping recursive removal of /var/lib/memos during DELETE_DATA=true (is a mount point); removing only Memos files inside."
+        memos_purge_only_app_files_in_dir /var/lib/memos true false
+    else
+        _var_rm_rc=0
+        safe_rm_rf /var/lib/memos || _var_rm_rc=$?
+        if [[ "$_var_rm_rc" -ne 0 ]]; then
+            log_warn "Recursive removal of /var/lib/memos did not succeed (e.g. nested mount point); removing only Memos files inside."
+            memos_purge_only_app_files_in_dir /var/lib/memos true false
+        fi
+    fi
+    _etc_rm_rc=0
+    safe_rm_rf /etc/memos || _etc_rm_rc=$?
+    if [[ "$_etc_rm_rc" -ne 0 ]]; then
+        log_warn "Recursive removal of /etc/memos did not succeed (e.g. nested mount point); removing managed Memos config files inside."
+        for _etc_f in \
+            /etc/memos/memos.env \
+            /etc/memos/.af-created-data-dir \
+            /etc/memos/.af-managed-dsn-path \
+            /etc/memos/.af-created-parent-dirs; do
+            if [[ -L "$_etc_f" ]]; then
+                log_warn "Skipping '${_etc_f}' during DELETE_DATA=true (is a symlink); remove manually if intended."
+            elif [[ -f "$_etc_f" ]]; then
+                if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$_etc_f" 2>/dev/null; then
+                    log_warn "Skipping '${_etc_f}' during DELETE_DATA=true (is a mount point); remove manually if intended."
+                else
+                    rm -f -- "$_etc_f" || log_warn "Failed to remove '${_etc_f}'; remove manually."
+                fi
+            fi
+        done
+    fi
+    purge_system_user "memos"
+else
+    report_progress 80 "Retaining /var/lib/memos and /etc/memos (DELETE_DATA!=true)..."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "Memos removed; application data retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

@@ -1,0 +1,2566 @@
+#!/bin/bash
+#
+# [AetherFlow Install Script - Collabora Online Development Edition (CODE)]
+# Installs native Collabora Online (coolwsd + code-brand) from Collabora's
+# official signed APT repository on bare-metal Debian/Ubuntu, configures
+# loopback-only reverse proxy operation, and optionally wires Nextcloud Office
+# (richdocuments) when a public base domain and Nextcloud are configured.
+#
+set -euo pipefail
+
+# Capture and immediately unset explicit admin password env vars before sourcing
+# common.sh or spawning any child process.
+EXPLICIT_ADMIN_PASS_SET=false
+EXPLICIT_ADMIN_PASS=""
+if [[ -n "${AF_CONFIG_PASS:-}" ]]; then
+    EXPLICIT_ADMIN_PASS_SET=true
+    EXPLICIT_ADMIN_PASS="${AF_CONFIG_PASS}"
+elif [[ -n "${AF_PASS:-}" ]]; then
+    EXPLICIT_ADMIN_PASS_SET=true
+    EXPLICIT_ADMIN_PASS="${AF_PASS}"
+fi
+unset AF_CONFIG_PASS AF_PASS
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="collabora"
+APP_NAME="Collabora Online (CODE)"
+SERVICE_NAME="coolwsd"
+SERVICE_UNIT="${SERVICE_NAME}.service"
+DEFAULT_PORT="8456"
+CONFIG_DIR="/etc/coolwsd"
+CONFIG_FILE="${CONFIG_DIR}/coolwsd.xml"
+STATE_DIR="/var/lib/collabora"
+VERSION_RECEIPT="${STATE_DIR}/.af-version"
+PORT_RECEIPT="${STATE_DIR}/port"
+NC_INTEGRATION_RECEIPT="/var/lib/aetherflow/collabora/nextcloud-integration.json"
+NC_INTEGRATION_RECEIPT_CORRUPT="${NC_INTEGRATION_RECEIPT}.corrupt"
+LEGACY_NC_INTEGRATION_RECEIPT="${STATE_DIR}/nextcloud-integration.json"
+APT_OWNED_PKGS_RECEIPT="/var/lib/aetherflow/collabora/apt-installed-packages.json"
+LEGACY_APT_OWNED_PKGS_RECEIPT="${STATE_DIR}/apt-installed-packages.json"
+MANAGED_STATE_RECEIPT="${STATE_DIR}/wopi-managed.json"
+ADMIN_PASS_FILE="${STATE_DIR}/admin-console.password"
+DROPIN_DIR="/etc/systemd/system/${SERVICE_UNIT}.d"
+PORT_DROPIN="${DROPIN_DIR}/20-aetherflow-port.conf"
+APT_KEYRING_DIR="/etc/apt/keyrings"
+APT_KEYRING="${APT_KEYRING_DIR}/collaboraonline-release-keyring.gpg"
+APT_SOURCES="/etc/apt/sources.list.d/collaboraonline.sources"
+APT_LEGACY_LIST="/etc/apt/sources.list.d/collaboraonline.list"
+KEY_URL="${AF_COLLABORA_KEY_URL:-https://collaboraoffice.com/downloads/gpg/collaboraonline-release-keyring.gpg}"
+EXPECTED_KEY_SHA256="${AF_COLLABORA_KEY_SHA256:-b77f959916c0ec2072b72860d80f9c066910d9bddd2f69534b488f4b4d5ca4dd}"
+EXPECTED_KEY_FPR="${AF_COLLABORA_KEY_FPR:-7EB1530818B7683284483B7BD8915E456E7C440E}"
+REPO_URI="${AF_COLLABORA_REPO_URI:-https://www.collaboraoffice.com/repos/CollaboraOnline/CODE-deb}"
+MEMINFO_PATH="${AF_PROC_MEMINFO:-/proc/meminfo}"
+NEXTCLOUD_DIR="/var/www/nextcloud"
+ACTION="${AF_PACKAGE_ACTION:-install}"
+
+# Memory thresholds (~2 GB VPS typically reports ~1900-2000 MiB MemTotal after kernel reservation)
+MIN_TOTAL_RAM_KB=1843200        # 1800 MiB usable MemTotal floor
+MIN_AVAIL_RAM_KB=1048576        # 1024 MiB (1 GiB) MemAvailable hard floor
+WARN_AVAIL_RAM_KB=1572864       # 1536 MiB (1.5 GiB) MemAvailable warning
+LOW_MEM_PRESPAWN_KB=4194304     # 4 GiB threshold for num_prespawn_children=1
+HOST_MEM_TOTAL_KB=0
+LOW_MEM_HOST=false
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# Resolve admin console username after common.sh loads master credentials.
+ADMIN_USER="${MASTER_USER:-admin}"
+
+case "${ACTION}" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION: ${ACTION} (expected install, update, or reinstall)."
+        exit 1
+        ;;
+esac
+
+# Validate HTTPS repository and signing key URLs before touching system state (prevent DEB822 stanza injection).
+validate_https_url() {
+    local label="$1" url="$2"
+    if [[ -z "${url}" || "${url}" =~ [[:space:][:cntrl:]] || ! "${url}" =~ ^https://[A-Za-z0-9._-]+(:[0-9]{1,5})?(/.*)?$ ]]; then
+        print_error "Invalid ${label}: must be a single-line https:// URL with no whitespace or control characters."
+        return 1
+    fi
+    return 0
+}
+
+validate_https_url "AF_COLLABORA_REPO_URI" "${REPO_URI}"
+validate_https_url "AF_COLLABORA_KEY_URL" "${KEY_URL}"
+
+RAW_PORT_OVERRIDE="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+if [[ -n "${RAW_PORT_OVERRIDE}" ]]; then
+    if [[ ! "${RAW_PORT_OVERRIDE}" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#${RAW_PORT_OVERRIDE} < 1024 || 10#${RAW_PORT_OVERRIDE} > 65535 )); then
+        print_error "AF_APP_PORT must be an integer between 1024 and 65535 (got: ${RAW_PORT_OVERRIDE})."
+        exit 1
+    fi
+fi
+
+# Validate explicit WOPI allow-list override (if provided) before touching system state.
+VALIDATED_WOPI_ALLOWLIST=""
+if [[ -n "${AF_COLLABORA_WOPI_ALLOWLIST:-}" ]]; then
+    if ! VALIDATED_WOPI_ALLOWLIST="$(python3 -I -c '
+import ipaddress, sys
+
+raw = sys.stdin.read().strip()
+if not raw:
+    raise SystemExit(0)
+if "\n" in raw or "\r" in raw or "\x00" in raw:
+    sys.stderr.write("ERROR: AF_COLLABORA_WOPI_ALLOWLIST must be a single-line comma-separated CIDR list.\n")
+    raise SystemExit(1)
+
+entries = []
+for part in raw.split(","):
+    item = part.strip()
+    if not item:
+        sys.stderr.write("ERROR: AF_COLLABORA_WOPI_ALLOWLIST contains an empty entry.\n")
+        raise SystemExit(1)
+    try:
+        net = ipaddress.ip_network(item, strict=False)
+    except ValueError:
+        sys.stderr.write(f"ERROR: Invalid IP/CIDR entry in AF_COLLABORA_WOPI_ALLOWLIST: {item}\n")
+        raise SystemExit(1)
+    if net.prefixlen == 0:
+        sys.stderr.write(f"ERROR: Refusing allow-all CIDR in AF_COLLABORA_WOPI_ALLOWLIST: {item}\n")
+        raise SystemExit(1)
+    canon = str(net)
+    if canon not in entries:
+        entries.append(canon)
+
+print(",".join(entries))
+' <<< "${AF_COLLABORA_WOPI_ALLOWLIST}"
+    )"; then
+        print_error "Invalid AF_COLLABORA_WOPI_ALLOWLIST: expected comma-separated IP/CIDR entries (never 0.0.0.0/0 or ::/0)."
+        exit 1
+    fi
+fi
+
+# Normalize boolean flags via ${var,,}.
+ADMIN_CONSOLE_RAW="${AF_COLLABORA_ENABLE_ADMIN_CONSOLE:-}"
+case "${ADMIN_CONSOLE_RAW,,}" in
+    "") ADMIN_CONSOLE_MODE="unset" ;;
+    1|true|yes|on) ADMIN_CONSOLE_MODE="enable" ;;
+    0|false|no|off) ADMIN_CONSOLE_MODE="disable" ;;
+    *)
+        print_error "Invalid AF_COLLABORA_ENABLE_ADMIN_CONSOLE value: ${AF_COLLABORA_ENABLE_ADMIN_CONSOLE} (expected 1/0/true/false/yes/no/on/off)."
+        exit 1
+        ;;
+esac
+
+KEEP_SECRETS_RAW="${AF_KEEP_EXISTING_SECRETS:-0}"
+KEEP_SECRETS=false
+case "${KEEP_SECRETS_RAW,,}" in
+    1|true|yes|on) KEEP_SECRETS=true ;;
+esac
+
+FORCE_ROTATION_RAW="${AF_FORCE_PASSWORD_ROTATION:-0}"
+FORCE_ROTATION=false
+case "${FORCE_ROTATION_RAW,,}" in
+    1|true|yes|on) FORCE_ROTATION=true ;;
+esac
+
+# Validate architecture before touching system state.
+ARCH="$(LC_ALL=C dpkg --print-architecture)"
+case "${ARCH}" in
+    amd64|arm64|ppc64el) ;;
+    *)
+        print_error "Collabora Online (CODE) does not publish official APT packages for architecture '${ARCH}' (supported: amd64, arm64, ppc64el)."
+        exit 1
+        ;;
+esac
+
+# Validate host RAM before mutating system state.
+check_collabora_memory() {
+    local mem_total_kb="" mem_avail_kb="" mem_total_mb=0 mem_avail_mb=0
+    local ignore_ram_raw="${AF_COLLABORA_IGNORE_RAM:-0}" ignore_ram=false
+    case "${ignore_ram_raw,,}" in
+        1|true|yes|on) ignore_ram=true ;;
+    esac
+
+    if [[ ! -r "${MEMINFO_PATH}" ]]; then
+        print_warn "Unable to read ${MEMINFO_PATH}; skipping Collabora Online RAM preflight check."
+        return 0
+    fi
+
+    mem_total_kb="$(LC_ALL=C awk '/^MemTotal:/ {print $2; exit}' "${MEMINFO_PATH}" 2>/dev/null || true)"
+    mem_avail_kb="$(LC_ALL=C awk '/^MemAvailable:/ {print $2; exit}' "${MEMINFO_PATH}" 2>/dev/null || true)"
+
+    if [[ "${mem_total_kb}" =~ ^[0-9]+$ ]]; then
+        HOST_MEM_TOTAL_KB="${mem_total_kb}"
+        if (( mem_total_kb > 0 && mem_total_kb < LOW_MEM_PRESPAWN_KB )); then
+            LOW_MEM_HOST=true
+        fi
+        mem_total_mb=$(( mem_total_kb / 1024 ))
+        if (( mem_total_kb < MIN_TOTAL_RAM_KB )); then
+            if [[ "${ACTION}" == "update" || "${ACTION}" == "reinstall" ]]; then
+                print_warn "Host total RAM (${mem_total_mb} MiB) is below the recommended ~2 GB (1800 MiB usable) minimum for Collabora Online; continuing ${ACTION} for existing installation."
+            elif [[ "${ignore_ram}" == true ]]; then
+                print_warn "Host total RAM (${mem_total_mb} MiB) is below the recommended ~2 GB (1800 MiB usable) minimum for Collabora Online; continuing because AF_COLLABORA_IGNORE_RAM=${AF_COLLABORA_IGNORE_RAM}."
+            else
+                print_error "Collabora Online (CODE) requires at least ~2 GB of RAM (detected ${mem_total_mb} MiB total RAM, minimum 1800 MiB usable). Set AF_COLLABORA_IGNORE_RAM=1 to override."
+                return 1
+            fi
+        fi
+    fi
+
+    if [[ "${mem_avail_kb}" =~ ^[0-9]+$ ]]; then
+        mem_avail_mb=$(( mem_avail_kb / 1024 ))
+        if (( mem_avail_kb < MIN_AVAIL_RAM_KB )); then
+            if [[ "${ACTION}" == "update" || "${ACTION}" == "reinstall" ]]; then
+                print_warn "Host available RAM (${mem_avail_mb} MiB) is below the 1024 MiB install floor (coolwsd may currently hold memory); continuing ${ACTION}."
+            elif [[ "${ignore_ram}" == true ]]; then
+                print_warn "Host available RAM (${mem_avail_mb} MiB) is below the 1024 MiB minimum for Collabora Online; continuing because AF_COLLABORA_IGNORE_RAM=${AF_COLLABORA_IGNORE_RAM}."
+            else
+                print_error "Collabora Online (CODE) requires at least 1024 MiB of available RAM (detected ${mem_avail_mb} MiB available). Free memory or set AF_COLLABORA_IGNORE_RAM=1 to override."
+                return 1
+            fi
+        elif (( mem_avail_kb < WARN_AVAIL_RAM_KB )); then
+            print_warn "Low available memory detected (${mem_avail_mb} MiB available); Collabora Online recommends ~2 GB of RAM for smooth document editing."
+        fi
+    fi
+    return 0
+}
+
+check_collabora_memory
+
+mkdir -p "${LOCK_DIR:-/install}"
+validate_config_paths \
+    "${APT_KEYRING}" \
+    "${APT_SOURCES}" \
+    "${APT_LEGACY_LIST}" \
+    "${CONFIG_FILE}" \
+    "${VERSION_RECEIPT}" \
+    "${PORT_RECEIPT}" \
+    "${NC_INTEGRATION_RECEIPT}" \
+    "${NC_INTEGRATION_RECEIPT_CORRUPT}" \
+    "${LEGACY_NC_INTEGRATION_RECEIPT}" \
+    "${APT_OWNED_PKGS_RECEIPT}" \
+    "${LEGACY_APT_OWNED_PKGS_RECEIPT}" \
+    "${MANAGED_STATE_RECEIPT}" \
+    "${ADMIN_PASS_FILE}" \
+    "${PORT_DROPIN}"
+
+detect_existing_collabora_port() {
+    local candidate=""
+    # 1. Check systemd port drop-in (authoritative runtime port for coolwsd --port=...).
+    if [[ -f "${PORT_DROPIN}" && ! -L "${PORT_DROPIN}" ]]; then
+        candidate="$(LC_ALL=C sed -nE 's/^[[:space:]]*ExecStart=.*--port(=|[[:space:]]+)([0-9]{1,5})([[:space:]]|$).*/\2/p' "${PORT_DROPIN}" 2>/dev/null | tail -n 1 || true)"
+        if [[ "${candidate}" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#${candidate} >= 1024 && 10#${candidate} <= 65535 )); then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    fi
+
+    # 2. Check retained port receipt under /var/lib/collabora/port.
+    if [[ -f "${PORT_RECEIPT}" && ! -L "${PORT_RECEIPT}" ]]; then
+        candidate="$(tr -d '[:space:]' < "${PORT_RECEIPT}" 2>/dev/null || true)"
+        if [[ "${candidate}" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#${candidate} >= 1024 && 10#${candidate} <= 65535 )); then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    fi
+
+    # 3. Check coolwsd.xml if an operator or test configured <net><port> or <port>.
+    if [[ -f "${CONFIG_FILE}" && ! -L "${CONFIG_FILE}" ]]; then
+        candidate="$(safe_config_python "${CONFIG_FILE}" <<'PYEOF' 2>/dev/null || true
+import sys, xml.etree.ElementTree as ET
+raw = safe_read_text(sys.argv[1])
+if not raw.strip():
+    raise SystemExit(0)
+root = ET.fromstring(raw)
+for path in ("./net/port", "./port"):
+    elem = root.find(path)
+    if elem is not None and elem.text:
+        val = elem.text.strip()
+        if val.isdecimal() and 1024 <= int(val) <= 65535:
+            print(int(val))
+            raise SystemExit(0)
+PYEOF
+)"
+        if [[ "${candidate}" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#${candidate} >= 1024 && 10#${candidate} <= 65535 )); then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    fi
+    return 0
+}
+
+has_existing_admin_secure_password() {
+    if [[ ! -f "${CONFIG_FILE}" || -L "${CONFIG_FILE}" ]]; then
+        return 1
+    fi
+    safe_config_python "${CONFIG_FILE}" <<'PYEOF' >/dev/null 2>&1
+import sys, xml.etree.ElementTree as ET
+raw = safe_read_text(sys.argv[1])
+if not raw.strip():
+    raise SystemExit(1)
+root = ET.fromstring(raw)
+sec = root.find("./admin_console/secure_password")
+if sec is not None and (sec.text or "").strip():
+    raise SystemExit(0)
+raise SystemExit(1)
+PYEOF
+}
+
+PRE_EXISTING_STATE=false
+RETAINED_RECEIPT="${LOCK_DIR:-/install}/.${PACKAGE_NAME}.retained"
+if declare -F retained_lock_path >/dev/null 2>&1; then
+    RETAINED_RECEIPT="$(retained_lock_path "${PACKAGE_NAME}")"
+fi
+if { declare -F has_lock >/dev/null 2>&1 && has_lock "${PACKAGE_NAME}"; } \
+    || [[ -f "${RETAINED_RECEIPT}" ]] \
+    || [[ -f "${CONFIG_FILE}" ]] \
+    || [[ -f "${VERSION_RECEIPT}" ]] \
+    || [[ -f "${PORT_RECEIPT}" ]]; then
+    PRE_EXISTING_STATE=true
+fi
+
+CONFIG_EXISTED_BEFORE_APT=false
+if [[ -f "${CONFIG_FILE}" && ! -L "${CONFIG_FILE}" && -s "${CONFIG_FILE}" ]]; then
+    CONFIG_EXISTED_BEFORE_APT=true
+fi
+
+# Pre-flight admin console credential check BEFORE apt-get so invalid inputs fail fast.
+# (AF_CONFIG_PASS/AF_PASS were captured and unset at startup before common.sh or any child command ran.)
+EXISTING_ADMIN_HASH=false
+if has_existing_admin_secure_password; then
+    EXISTING_ADMIN_HASH=true
+fi
+
+ROTATE_ADMIN_PASS=false
+if [[ "${ADMIN_CONSOLE_MODE}" == "enable" ]]; then
+    if [[ "${EXISTING_ADMIN_HASH}" != true ]]; then
+        ROTATE_ADMIN_PASS=true
+    elif [[ "${KEEP_SECRETS}" != true ]] && { [[ "${EXPLICIT_ADMIN_PASS_SET}" == true ]] || [[ "${FORCE_ROTATION}" == true ]]; }; then
+        ROTATE_ADMIN_PASS=true
+    fi
+    if [[ "${ROTATE_ADMIN_PASS}" == true && "${EXPLICIT_ADMIN_PASS_SET}" == true ]]; then
+        if ! python3 -I -c '
+import sys
+raw = sys.stdin.read()
+# Trim the single trailing newline added by bash here-string.
+if raw.endswith("\n"):
+    raw = raw[:-1]
+if not raw.strip():
+    raise SystemExit(1)
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+    raise SystemExit(1)
+' <<< "${EXPLICIT_ADMIN_PASS}"
+        then
+            print_error "AF_COLLABORA_ENABLE_ADMIN_CONSOLE=1 received an invalid AF_CONFIG_PASS/AF_PASS (must be non-empty without newlines or control characters)."
+            exit 1
+        fi
+    fi
+fi
+
+EXISTING_PORT="$(detect_existing_collabora_port || true)"
+if [[ -n "${RAW_PORT_OVERRIDE}" ]]; then
+    APP_PORT="${RAW_PORT_OVERRIDE}"
+elif [[ -n "${EXISTING_PORT}" ]]; then
+    APP_PORT="${EXISTING_PORT}"
+else
+    APP_PORT="${DEFAULT_PORT}"
+fi
+export AF_APP_PORT="${APP_PORT}"
+
+detect_vendor_coolwsd_execstart() {
+    local unit_file="" line="" default_exec="/usr/bin/coolwsd --version --o:sys_template_path=/opt/cool/systemplate --o:child_root_path=/opt/cool/child-roots --o:file_server_root_path=/usr/share/coolwsd --o:cache_files.path=/opt/cool/cache"
+    for unit_file in \
+        "/usr/lib/systemd/system/${SERVICE_UNIT}" \
+        "/lib/systemd/system/${SERVICE_UNIT}"; do
+        if [[ -f "${unit_file}" && ! -L "${unit_file}" ]]; then
+            line="$(LC_ALL=C awk '/^[[:space:]]*ExecStart=[[:space:]]*[^[:space:]]/{sub(/^[[:space:]]*ExecStart=[[:space:]]*/, ""); print; exit}' "${unit_file}" 2>/dev/null || true)"
+            if [[ -n "${line}" ]]; then
+                # Strip any existing --port flag to prevent duplicates.
+                line="$(printf '%s' "${line}" | LC_ALL=C sed -E 's/[[:space:]]+--port(=|[[:space:]]+)[0-9]+//g')"
+                printf '%s\n' "${line}"
+                return 0
+            fi
+        fi
+    done
+    printf '%s\n' "${default_exec}"
+}
+
+install_collabora_signing_key() {
+    local expected_fpr="${EXPECTED_KEY_FPR^^}"
+    expected_fpr="${expected_fpr// /}"
+    if [[ ! "${expected_fpr}" =~ ^[0-9A-F]{40}$ ]]; then
+        print_error "Invalid expected Collabora GPG fingerprint: ${EXPECTED_KEY_FPR}"
+        return 1
+    fi
+
+    local tmp_dir=""
+    tmp_dir="$(mktemp -d)" || return 1
+    mkdir -m 0700 "${tmp_dir}/gnupg"
+
+    if ! download_file "${KEY_URL}" "${tmp_dir}/keyring.raw" "${PACKAGE_NAME}" "${EXPECTED_KEY_SHA256}"; then
+        rm -rf -- "${tmp_dir}"
+        return 1
+    fi
+
+    if LC_ALL=C grep -q -- "BEGIN PGP PUBLIC KEY BLOCK" "${tmp_dir}/keyring.raw" 2>/dev/null; then
+        if ! GNUPGHOME="${tmp_dir}/gnupg" gpg --batch --dearmor --yes -o "${tmp_dir}/keyring.gpg" "${tmp_dir}/keyring.raw"; then
+            print_error "Failed to dearmor Collabora signing key from ${KEY_URL}."
+            rm -rf -- "${tmp_dir}"
+            return 1
+        fi
+    else
+        cp -- "${tmp_dir}/keyring.raw" "${tmp_dir}/keyring.gpg"
+    fi
+
+    local gpg_colons=""
+    if ! gpg_colons="$(LC_ALL=C GNUPGHOME="${tmp_dir}/gnupg" gpg --batch --no-default-keyring --show-keys --with-fingerprint --with-colons "${tmp_dir}/keyring.gpg" 2>/dev/null)"; then
+        print_error "Failed to inspect Collabora signing key fingerprint with gpg."
+        rm -rf -- "${tmp_dir}"
+        return 1
+    fi
+
+    if ! python3 -I -c '
+import sys
+
+expected = sys.argv[1].strip().upper()
+raw = sys.stdin.read()
+primary_fprs = []
+in_pub = False
+for line in raw.splitlines():
+    fields = line.split(":")
+    if not fields:
+        continue
+    rec = fields[0]
+    if rec == "pub":
+        in_pub = True
+    elif rec in ("sub", "uid", "uat", "ssb"):
+        in_pub = False
+    elif rec == "fpr" and in_pub and len(fields) >= 10:
+        fpr = fields[9].strip().upper()
+        if fpr:
+            primary_fprs.append(fpr)
+        in_pub = False
+
+if not primary_fprs:
+    sys.stderr.write("ERROR: No primary OpenPGP key found in downloaded Collabora keyring.\n")
+    raise SystemExit(1)
+
+unexpected = [f for f in primary_fprs if f != expected]
+if unexpected or expected not in primary_fprs:
+    sys.stderr.write(
+        f"ERROR: Collabora signing key fingerprint mismatch (got {primary_fprs}, expected {expected}).\n"
+    )
+    raise SystemExit(1)
+' "${expected_fpr}" <<< "${gpg_colons}"
+    then
+        print_error "Collabora APT signing key failed GPG fingerprint verification (expected ${expected_fpr})."
+        rm -rf -- "${tmp_dir}"
+        return 1
+    fi
+
+    install -d -m 0755 "${APT_KEYRING_DIR}"
+    install -m 0644 -- "${tmp_dir}/keyring.gpg" "${APT_KEYRING}"
+    rm -rf -- "${tmp_dir}"
+    return 0
+}
+
+wait_for_collabora_ready() {
+    local unit="$1" port="$2" attempts="${3:-${AF_READINESS_ATTEMPTS:-45}}" attempt
+    if [[ ! "${attempts}" =~ ^[1-9][0-9]{0,2}$ ]] || (( attempts > 300 )); then
+        attempts=45
+    fi
+    local probe_dir="${TMPDIR:-/tmp}" body_file="" http_status=""
+    mkdir -p "${probe_dir}" || return 1
+    body_file="$(mktemp "${probe_dir}/af-collabora-ready.XXXXXX")" || return 1
+
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if systemctl is-active --quiet "${unit}"; then
+            : > "${body_file}"
+            http_status="$(curl --disable --noproxy '*' -sS --connect-timeout 2 --max-time 5 \
+                -o "${body_file}" -w '%{http_code}' "http://127.0.0.1:${port}/hosting/discovery" 2>/dev/null || true)"
+            if [[ "${http_status}" == "200" ]] && [[ -s "${body_file}" ]]; then
+                if python3 -I - "${body_file}" <<'PYEOF'
+import sys, xml.etree.ElementTree as ET
+
+with open(sys.argv[1], "rb") as fh:
+    raw = fh.read(512 * 1024)
+try:
+    text = raw.decode("utf-8", errors="strict")
+except UnicodeDecodeError:
+    raise SystemExit(1)
+lower = text.lstrip().lower()
+if lower.startswith("<!doctype html") or lower.startswith("<html"):
+    raise SystemExit(1)
+if "<!doctype" in lower or "<!entity" in lower:
+    raise SystemExit(1)
+try:
+    root = ET.fromstring(text)
+except ET.ParseError:
+    raise SystemExit(1)
+tag = root.tag.rsplit("}", 1)[-1]
+if tag != "wopi-discovery":
+    raise SystemExit(1)
+PYEOF
+                then
+                    rm -f -- "${body_file}"
+                    return 0
+                fi
+            fi
+        fi
+        if (( attempt < attempts )); then
+            sleep 1
+        fi
+    done
+
+    rm -f -- "${body_file}"
+    print_error "Service ${unit} did not return valid wopi-discovery XML at http://127.0.0.1:${port}/hosting/discovery."
+    return 1
+}
+
+detect_nextcloud_php_bin() {
+    local candidate=""
+    for candidate in /usr/bin/php8.4 /usr/bin/php8.5 /usr/bin/php8.3; do
+        if [[ -x "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    if command -v php >/dev/null 2>&1; then
+        command -v php
+        return 0
+    fi
+    return 1
+}
+
+run_nextcloud_occ() {
+    local php_bin="$1"
+    shift
+    if command -v sudo >/dev/null 2>&1; then
+        timeout 300 sudo -u www-data -- env -i \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            HOME=/var/www \
+            LANG=C.UTF-8 \
+            "${php_bin}" "${NEXTCLOUD_DIR}/occ" "$@"
+    else
+        timeout 300 runuser -u www-data -- env -i \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            HOME=/var/www \
+            LANG=C.UTF-8 \
+            "${php_bin}" "${NEXTCLOUD_DIR}/occ" "$@"
+    fi
+}
+
+format_manual_nc_cmd() {
+    local php_bin="$1"
+    shift
+    local env_prefix="sudo -u www-data -- env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/var/www LANG=C.UTF-8"
+    local q_php="" q_occ="" out="" arg="" q_arg=""
+    printf -v q_php '%q' "${php_bin}"
+    printf -v q_occ '%q' "${NEXTCLOUD_DIR}/occ"
+    out="${env_prefix} ${q_php} ${q_occ}"
+    for arg in "$@"; do
+        printf -v q_arg '%q' "${arg}"
+        out+=" ${q_arg}"
+    done
+    printf '%s' "${out}"
+}
+
+migrate_legacy_nc_receipt() {
+    if [[ -f "${NC_INTEGRATION_RECEIPT}" && ! -L "${NC_INTEGRATION_RECEIPT}" ]]; then
+        return 0
+    fi
+    if [[ ! -f "${LEGACY_NC_INTEGRATION_RECEIPT}" || -L "${LEGACY_NC_INTEGRATION_RECEIPT}" ]]; then
+        return 0
+    fi
+    safe_config_python "${LEGACY_NC_INTEGRATION_RECEIPT}" "${NC_INTEGRATION_RECEIPT}" <<'PYEOF' || return 1
+import json, sys
+
+legacy_path, new_path = sys.argv[1], sys.argv[2]
+with ManagedConfig(legacy_path, create_parents=False) as old_cfg:
+    raw = old_cfg.read_text()
+if not raw.strip():
+    raise SystemExit(0)
+loaded = json.loads(raw)
+if not isinstance(loaded, dict) or loaded.get("managed_by") != "collabora":
+    raise ValueError("Invalid legacy Collabora Nextcloud receipt")
+with ManagedConfig(new_path, create_parents=True) as new_cfg:
+    new_cfg.write_text(json.dumps(loaded, indent=2, sort_keys=True) + "\n", 0o600)
+PYEOF
+    rm -f -- "${LEGACY_NC_INTEGRATION_RECEIPT}"
+    return 0
+}
+
+read_nextcloud_richdocuments_config() {
+    local php_bin="$1"
+    local rc_json=""
+    rc_json="$(run_nextcloud_occ "${php_bin}" config:list richdocuments --output=json 2>/dev/null)" || return 1
+    python3 -I -c '
+import json, sys
+
+data = json.load(sys.stdin)
+if not isinstance(data, dict):
+    raise SystemExit(1)
+apps = data.get("apps")
+if not isinstance(apps, dict) or "richdocuments" not in apps:
+    raise SystemExit(1)
+rc = apps["richdocuments"]
+if rc == []:
+    rc = {}
+if not isinstance(rc, dict):
+    raise SystemExit(1)
+for key in ("wopi_url", "public_wopi_url", "wopi_allowlist", "wopi_callback_url"):
+    val = rc.get(key, "")
+    if val is None:
+        val = ""
+    val = str(val).replace("\r", "").replace("\n", "").replace("\x1f", "")
+    print(f"{key}\x1f{val}")
+' <<< "${rc_json}" 2>/dev/null
+}
+
+configure_nextcloud_integration() {
+    local base_domain="$1"
+    local nc_lock="${LOCK_DIR:-/install}/.nextcloud.lock"
+    local wopi_url="http://127.0.0.1:${APP_PORT}"
+
+    # Migrate any legacy receipt out of snapshotted /var/lib/collabora before checking state.
+    if ! migrate_legacy_nc_receipt; then
+        print_warn "Could not migrate legacy Nextcloud integration receipt from ${LEGACY_NC_INTEGRATION_RECEIPT} to ${NC_INTEGRATION_RECEIPT}; skipping automatic richdocuments configuration."
+        return 0
+    fi
+
+    # Nextcloud Office requires a public base domain + external TLS ingress for both apps.
+    if [[ -z "${base_domain}" ]]; then
+        local m_install="" m_wopi="" m_pub="" m_act=""
+        m_install="$(format_manual_nc_cmd php app:install richdocuments)"
+        m_wopi="$(format_manual_nc_cmd php config:app:set richdocuments wopi_url "--value=${wopi_url}")"
+        m_pub="$(format_manual_nc_cmd php config:app:set richdocuments public_wopi_url "--value=https://collabora.<base-domain>")"
+        m_act="$(format_manual_nc_cmd php richdocuments:activate-config "--callback-url=https://nextcloud.<base-domain>")"
+        print_warn "No public base domain configured; skipping automatic Nextcloud Office (richdocuments) integration. Enable external access with TLS for both collabora.<base-domain> and nextcloud.<base-domain>, then re-run Collabora update or configure Nextcloud manually: ${m_install} && ${m_wopi} && ${m_pub} && ${m_act}"
+        return 0
+    fi
+
+    local public_wopi_url="https://collabora.${base_domain}"
+    local desired_callback_url="https://nextcloud.${base_domain}"
+
+    if [[ ! -f "${nc_lock}" || ! -f "${NEXTCLOUD_DIR}/occ" || ! -f "${NEXTCLOUD_DIR}/config/config.php" ]]; then
+        print_info "Nextcloud is not installed (${nc_lock} absent); skipped automatic richdocuments setup. WOPI allow-list is ready for nextcloud.${base_domain}. Enable external access with TLS for both collabora.${base_domain} and nextcloud.${base_domain}, install Nextcloud, and point Nextcloud Office to wopi_url=${wopi_url} / public_wopi_url=${public_wopi_url} (or re-run Collabora update)."
+        return 0
+    fi
+
+    local php_bin=""
+    if ! php_bin="$(detect_nextcloud_php_bin)"; then
+        print_warn "Nextcloud detected at ${NEXTCLOUD_DIR}, but no PHP CLI binary was found; skipping automatic richdocuments configuration."
+        return 0
+    fi
+
+    if ! run_nextcloud_occ "${php_bin}" status >/dev/null 2>&1; then
+        print_warn "Nextcloud 'occ status' probe failed (Nextcloud may be in maintenance mode or unavailable); skipping automatic richdocuments configuration. Collabora Online itself is installed and running."
+        return 0
+    fi
+
+    local desired_allowlist="${VALIDATED_WOPI_ALLOWLIST}"
+
+    local app_list_json="" app_state=""
+    if ! app_list_json="$(run_nextcloud_occ "${php_bin}" app:list --output=json 2>/dev/null)"; then
+        print_warn "Nextcloud 'occ app:list --output=json' failed; aborting automatic richdocuments integration without modifying Nextcloud."
+        return 0
+    fi
+    if ! app_state="$(python3 -I -c '
+import json, sys
+
+data = json.load(sys.stdin)
+if not isinstance(data, dict):
+    raise SystemExit(1)
+enabled = data.get("enabled")
+disabled = data.get("disabled")
+if not isinstance(enabled, (dict, list)) or (disabled is not None and not isinstance(disabled, (dict, list))):
+    raise SystemExit(1)
+enabled_set = set(enabled.keys()) if isinstance(enabled, dict) else set(enabled)
+disabled_set = set(disabled.keys()) if isinstance(disabled, dict) else (set(disabled) if isinstance(disabled, list) else set())
+if "richdocuments" in enabled_set:
+    print("enabled")
+elif "richdocuments" in disabled_set:
+    print("disabled")
+else:
+    print("absent")
+' <<< "${app_list_json}" 2>/dev/null)" || [[ -z "${app_state}" ]]; then
+        print_warn "Could not parse Nextcloud 'occ app:list --output=json' output; aborting automatic richdocuments integration without modifying Nextcloud."
+        return 0
+    fi
+
+    local rc_cfg_lines=""
+    if ! rc_cfg_lines="$(read_nextcloud_richdocuments_config "${php_bin}")"; then
+        print_warn "Nextcloud 'occ config:list richdocuments --output=json' failed; aborting automatic richdocuments integration without modifying Nextcloud."
+        return 0
+    fi
+
+    local cur_wopi_url="" cur_public_wopi_url="" cur_allowlist="" cur_callback_url=""
+    local cfg_key="" cfg_val=""
+    while IFS=$'\x1f' read -r cfg_key cfg_val; do
+        case "${cfg_key}" in
+            wopi_url) cur_wopi_url="${cfg_val}" ;;
+            public_wopi_url) cur_public_wopi_url="${cfg_val}" ;;
+            wopi_allowlist) cur_allowlist="${cfg_val}" ;;
+            wopi_callback_url) cur_callback_url="${cfg_val}" ;;
+        esac
+    done <<< "${rc_cfg_lines}"
+
+    local had_prior_receipt=false
+    if [[ -f "${NC_INTEGRATION_RECEIPT}" && ! -L "${NC_INTEGRATION_RECEIPT}" ]]; then
+        had_prior_receipt=true
+    fi
+
+    # Inspect prior receipt (if any) and decide which settings may be mutated without overwriting operator edits.
+    local plan_out=""
+    if ! plan_out="$(safe_config_python \
+        "${NC_INTEGRATION_RECEIPT}" \
+        "${ACTION}" \
+        "${cur_wopi_url}" "${wopi_url}" \
+        "${cur_public_wopi_url}" "${public_wopi_url}" \
+        "${cur_allowlist}" "${desired_allowlist}" \
+        "${cur_callback_url}" "${desired_callback_url}" <<'PYEOF'
+import json, sys
+
+(
+    receipt_path,
+    action,
+    cur_wopi, desired_wopi,
+    cur_pub, desired_pub,
+    cur_allow, desired_allow,
+    cur_cb, desired_cb,
+) = sys.argv[1:11]
+
+existing = {}
+receipt_corrupt = False
+try:
+    with ManagedConfig(receipt_path, create_parents=False) as cfg:
+        raw = cfg.read_text()
+        if raw.strip():
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict) and loaded.get("managed_by") == "collabora":
+                existing = loaded
+            else:
+                receipt_corrupt = True
+except FileNotFoundError:
+    existing = {}
+except json.JSONDecodeError:
+    existing = {}
+    receipt_corrupt = True
+
+prev_settings = existing.get("settings", {}) if isinstance(existing.get("settings"), dict) else {}
+
+def should_apply(key, cur_val, desired_val, optional=False):
+    if optional and not desired_val:
+        return False
+    # Empty value or already equal to desired target: safe to set/manage.
+    if not cur_val or cur_val == desired_val:
+        return True
+    # Matches the value previously written by this installer's receipt: safe to update.
+    entry = prev_settings.get(key)
+    if isinstance(entry, dict) and "set" in entry and cur_val == str(entry["set"]):
+        return True
+    # Existing operator-configured value: preserve without clobbering.
+    return False
+
+apply_wopi_b = should_apply("wopi_url", cur_wopi, desired_wopi)
+# Gate public_wopi_url, wopi_allowlist, and wopi_callback_url on apply_wopi_b so we
+# never take over related richdocuments keys when wopi_url points at another Collabora server.
+apply_pub_b = apply_wopi_b and should_apply("public_wopi_url", cur_pub, desired_pub)
+apply_allow_b = apply_wopi_b and should_apply("wopi_allowlist", cur_allow, desired_allow, optional=True)
+cb_entry = prev_settings.get("wopi_callback_url")
+cb_owned_by_us = isinstance(cb_entry, dict) and "set" in cb_entry and cur_cb == str(cb_entry["set"])
+# Only set/manage wopi_callback_url when wiring WOPI to AetherFlow's Collabora and
+# the current value is empty or matches what this installer previously set.
+apply_cb_b = apply_wopi_b and (not cur_cb or cb_owned_by_us)
+
+print(f"HAD_VALID_RECEIPT={'true' if existing else 'false'}")
+print(f"RECEIPT_CORRUPT={'true' if receipt_corrupt else 'false'}")
+print(f"APPLY_WOPI={'true' if apply_wopi_b else 'false'}")
+print(f"APPLY_PUB={'true' if apply_pub_b else 'false'}")
+print(f"APPLY_ALLOW={'true' if apply_allow_b else 'false'}")
+print(f"APPLY_CALLBACK={'true' if apply_cb_b else 'false'}")
+PYEOF
+    )"; then
+        print_warn "Could not plan Nextcloud Office (richdocuments) configuration safely; aborting automatic integration without modifying Nextcloud."
+        return 0
+    fi
+
+    local had_valid_receipt=false receipt_corrupt=false apply_wopi=false apply_pub=false apply_allow=false apply_callback=false
+    local line=""
+    while IFS= read -r line; do
+        case "${line}" in
+            HAD_VALID_RECEIPT=true) had_valid_receipt=true ;;
+            RECEIPT_CORRUPT=true) receipt_corrupt=true ;;
+            APPLY_WOPI=true) apply_wopi=true ;;
+            APPLY_PUB=true) apply_pub=true ;;
+            APPLY_ALLOW=true) apply_allow=true ;;
+            APPLY_CALLBACK=true) apply_callback=true ;;
+        esac
+    done <<< "${plan_out}"
+
+    if [[ "${receipt_corrupt}" == true ]]; then
+        if safe_config_python "${NC_INTEGRATION_RECEIPT}" "${NC_INTEGRATION_RECEIPT_CORRUPT}" <<'PYEOF'
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with ManagedConfig(src_path, create_parents=False) as src_cfg:
+    corrupt_raw = src_cfg.read_text()
+with ManagedConfig(dst_path, create_parents=True) as dst_cfg:
+    dst_cfg.write_text(corrupt_raw, 0o600)
+PYEOF
+        then
+            print_warn "Nextcloud integration receipt at ${NC_INTEGRATION_RECEIPT} is corrupt; preserved a 0600 backup copy at ${NC_INTEGRATION_RECEIPT_CORRUPT}."
+        else
+            print_warn "Nextcloud integration receipt at ${NC_INTEGRATION_RECEIPT} is corrupt and could not be backed up to ${NC_INTEGRATION_RECEIPT_CORRUPT}; aborting automatic integration without modifying Nextcloud."
+            return 0
+        fi
+    fi
+
+    # Respect operator disabling/uninstalling richdocuments on update or after prior integration.
+    if [[ "${app_state}" == "disabled" ]] && { [[ "${ACTION}" == "update" ]] || [[ "${had_valid_receipt}" == true ]]; }; then
+        print_info "Nextcloud Office (richdocuments) app is disabled; respecting operator preference and not re-enabling it."
+        return 0
+    fi
+    if [[ "${app_state}" == "absent" && "${ACTION}" == "update" && "${had_valid_receipt}" == true ]]; then
+        print_info "Nextcloud Office (richdocuments) app was removed externally; respecting operator preference on update."
+        return 0
+    fi
+
+    local will_enable_app="false"
+    if [[ "${app_state}" != "enabled" ]]; then
+        if [[ "${apply_wopi}" == true || "${apply_pub}" == true || "${apply_allow}" == true || "${apply_callback}" == true ]]; then
+            will_enable_app="true"
+        fi
+    fi
+
+    # Write receipt with original prior values BEFORE mutating anything in Nextcloud so partial failures remain revertible.
+    local prior_receipt_backup=""
+    if [[ "${had_prior_receipt}" == true ]]; then
+        prior_receipt_backup="$(cat -- "${NC_INTEGRATION_RECEIPT}" 2>/dev/null || true)"
+    fi
+
+    write_nc_receipt() {
+        local enable_flag="$1"
+        local set_wopi_val="$2"
+        local set_pub_val="$3"
+        local set_allow_val="$4"
+        local set_cb_val="$5"
+        safe_config_python \
+            "${NC_INTEGRATION_RECEIPT}" \
+            "${NEXTCLOUD_DIR}" \
+            "${enable_flag}" \
+            "${apply_wopi}" "${cur_wopi_url}" "${set_wopi_val}" \
+            "${apply_pub}" "${cur_public_wopi_url}" "${set_pub_val}" \
+            "${apply_allow}" "${cur_allowlist}" "${set_allow_val}" \
+            "${apply_callback}" "${cur_callback_url}" "${set_cb_val}" <<'PYEOF'
+import json, sys
+
+(
+    receipt_path,
+    nc_dir,
+    enabled_by_us_raw,
+    apply_wopi_raw, prev_wopi, set_wopi,
+    apply_pub_raw, prev_pub, set_pub,
+    apply_allow_raw, prev_allow, set_allow,
+    apply_cb_raw, prev_cb, set_cb,
+) = sys.argv[1:16]
+
+existing = {}
+with ManagedConfig(receipt_path, create_parents=True) as cfg:
+    raw = cfg.read_text()
+    if raw.strip():
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict) and loaded.get("managed_by") == "collabora":
+                existing = loaded
+        except json.JSONDecodeError:
+            existing = {}
+
+    prev_settings = existing.get("settings", {}) if isinstance(existing.get("settings"), dict) else {}
+    orig_enabled = bool(existing.get("app_enabled_by_installer", False)) or (enabled_by_us_raw == "true")
+
+    new_settings = dict(prev_settings)
+
+    def record_setting(key, apply_flag, prev_val, set_val):
+        if apply_flag != "true":
+            return
+        old_entry = prev_settings.get(key)
+        if isinstance(old_entry, dict) and "previous" in old_entry:
+            original_prev = str(old_entry["previous"])
+        else:
+            original_prev = prev_val
+        new_settings[key] = {"previous": original_prev, "set": set_val}
+
+    record_setting("wopi_url", apply_wopi_raw, prev_wopi, set_wopi)
+    record_setting("public_wopi_url", apply_pub_raw, prev_pub, set_pub)
+    record_setting("wopi_allowlist", apply_allow_raw, prev_allow, set_allow)
+    record_setting("wopi_callback_url", apply_cb_raw, prev_cb, set_cb)
+
+    doc = {
+        "version": 1,
+        "managed_by": "collabora",
+        "nextcloud_dir": nc_dir,
+        "app_enabled_by_installer": orig_enabled,
+        "settings": new_settings,
+    }
+    cfg.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", 0o600)
+PYEOF
+    }
+
+    if [[ "${will_enable_app}" == "true" || "${apply_wopi}" == true || "${apply_pub}" == true || "${apply_allow}" == true || "${apply_callback}" == true ]]; then
+        if ! write_nc_receipt "${will_enable_app}" "${wopi_url}" "${public_wopi_url}" "${desired_allowlist}" "${desired_callback_url}"; then
+            print_warn "Failed to write Nextcloud integration receipt at ${NC_INTEGRATION_RECEIPT}; aborting automatic integration before modifying Nextcloud."
+            return 0
+        fi
+    else
+        print_info "Nextcloud Office (richdocuments) settings appear operator-customized; preserving existing values."
+        return 0
+    fi
+
+    local effective_callback_url="${desired_callback_url}"
+    if [[ "${apply_callback}" != true && -n "${cur_callback_url}" ]]; then
+        effective_callback_url="${cur_callback_url}"
+    fi
+
+    if [[ "${will_enable_app}" == "true" ]]; then
+        if ! af_logged run_nextcloud_occ "${php_bin}" app:enable richdocuments \
+            && ! af_logged run_nextcloud_occ "${php_bin}" app:install richdocuments; then
+            # Nothing was mutated yet; restore prior receipt state cleanly.
+            if [[ "${had_prior_receipt}" == true && "${receipt_corrupt}" != true && -n "${prior_receipt_backup}" ]]; then
+                printf '%s\n' "${prior_receipt_backup}" | write_config_file "${NC_INTEGRATION_RECEIPT}" 0600 || true
+            else
+                rm -f -- "${NC_INTEGRATION_RECEIPT}"
+            fi
+            local m_install_fail="" m_wopi_fail="" m_pub_fail="" m_act_fail=""
+            m_install_fail="$(format_manual_nc_cmd "${php_bin}" app:install richdocuments)"
+            m_wopi_fail="$(format_manual_nc_cmd "${php_bin}" config:app:set richdocuments wopi_url "--value=${wopi_url}")"
+            m_pub_fail="$(format_manual_nc_cmd "${php_bin}" config:app:set richdocuments public_wopi_url "--value=${public_wopi_url}")"
+            m_act_fail="$(format_manual_nc_cmd "${php_bin}" richdocuments:activate-config "--callback-url=${effective_callback_url}")"
+            print_warn "Could not install/enable Nextcloud 'richdocuments' app via occ. Collabora Online itself is installed and running; configure Nextcloud Office manually: ${m_install_fail} && ${m_wopi_fail} && ${m_pub_fail} && ${m_act_fail}"
+            return 0
+        fi
+    fi
+
+    local mutate_failed=false
+    if [[ "${apply_wopi}" == true ]]; then
+        if ! af_logged run_nextcloud_occ "${php_bin}" config:app:set richdocuments wopi_url --value="${wopi_url}"; then
+            mutate_failed=true
+        fi
+    fi
+    if [[ "${mutate_failed}" == false && "${apply_pub}" == true ]]; then
+        if ! af_logged run_nextcloud_occ "${php_bin}" config:app:set richdocuments public_wopi_url --value="${public_wopi_url}"; then
+            mutate_failed=true
+        fi
+    fi
+    if [[ "${mutate_failed}" == false && "${apply_allow}" == true ]]; then
+        if ! af_logged run_nextcloud_occ "${php_bin}" config:app:set richdocuments wopi_allowlist --value="${desired_allowlist}"; then
+            mutate_failed=true
+        fi
+    fi
+    if [[ "${mutate_failed}" == false && "${apply_callback}" == true ]]; then
+        if ! af_logged run_nextcloud_occ "${php_bin}" config:app:set richdocuments wopi_callback_url --value="${desired_callback_url}"; then
+            mutate_failed=true
+        fi
+    fi
+
+    if [[ "${mutate_failed}" == true ]]; then
+        print_warn "Failed to apply one or more Nextcloud richdocuments settings via occ; prior values remain recorded in ${NC_INTEGRATION_RECEIPT}. Collabora Online is installed and running; verify Nextcloud Office settings manually."
+        return 0
+    fi
+
+    # Do not run activate-config on updates (it resets wopi_callback_url unless passed and probes external TLS).
+    # Run it only when wiring a fresh integration (not ACTION=update with an existing receipt), always passing
+    # --callback-url so CLI occ does not fall back to overwrite.cli.url=http://localhost (rejected by coolwsd).
+    local run_activate=false
+    if [[ "${apply_wopi}" == true ]]; then
+        if [[ "${ACTION}" != "update" || "${had_valid_receipt}" != true ]]; then
+            run_activate=true
+        fi
+    fi
+
+    local final_public_wopi_url="${public_wopi_url}"
+    if [[ "${apply_pub}" != true ]]; then
+        final_public_wopi_url="${cur_public_wopi_url:-<empty>}"
+    fi
+    if [[ "${run_activate}" == true ]]; then
+        local -a activate_cmd=(richdocuments:activate-config "--callback-url=${effective_callback_url}")
+        if af_logged run_nextcloud_occ "${php_bin}" "${activate_cmd[@]}"; then
+            local post_cfg_lines="" observed_pub="" post_k="" post_v=""
+            if post_cfg_lines="$(read_nextcloud_richdocuments_config "${php_bin}")"; then
+                while IFS=$'\x1f' read -r post_k post_v; do
+                    if [[ "${post_k}" == "public_wopi_url" ]]; then
+                        observed_pub="${post_v}"
+                    fi
+                done <<< "${post_cfg_lines}"
+            fi
+            if [[ "${apply_pub}" != true && -n "${cur_public_wopi_url}" ]]; then
+                # activate-config's autoConfigurePublicUrl() may overwrite public_wopi_url from
+                # discovery; restore an operator-customized URL that does not belong to our receipt.
+                if [[ "${observed_pub}" != "${cur_public_wopi_url}" ]]; then
+                    if af_logged run_nextcloud_occ "${php_bin}" config:app:set richdocuments public_wopi_url --value="${cur_public_wopi_url}"; then
+                        final_public_wopi_url="${cur_public_wopi_url}"
+                    else
+                        print_warn "Nextcloud richdocuments:activate-config changed operator-customized public_wopi_url (${cur_public_wopi_url}) to ${observed_pub:-<empty>} and restoring it failed."
+                        final_public_wopi_url="${observed_pub:-<empty>}"
+                    fi
+                else
+                    final_public_wopi_url="${cur_public_wopi_url}"
+                fi
+            elif [[ -n "${observed_pub}" ]]; then
+                final_public_wopi_url="${observed_pub}"
+                if [[ "${apply_pub}" == true && "${final_public_wopi_url}" != "${public_wopi_url}" ]]; then
+                    write_nc_receipt "${will_enable_app}" "${wopi_url}" "${final_public_wopi_url}" "${desired_allowlist}" "${desired_callback_url}" \
+                        || print_warn "Could not update recorded public_wopi_url in ${NC_INTEGRATION_RECEIPT} after activate-config."
+                fi
+            fi
+        else
+            local manual_activate=""
+            manual_activate="$(format_manual_nc_cmd "${php_bin}" "${activate_cmd[@]}")"
+            print_warn "Nextcloud richdocuments:activate-config did not complete (Nextcloud's WOPI callback URL ${effective_callback_url} must be reachable with valid TLS from this host for Collabora connectivity verification). Collabora settings were saved; once ${effective_callback_url} is reachable with valid TLS, run: ${manual_activate}"
+        fi
+    fi
+
+    local final_wopi_url="${wopi_url}"
+    if [[ "${apply_wopi}" != true ]]; then
+        final_wopi_url="${cur_wopi_url:-<empty>}"
+    fi
+    local final_allowlist=""
+    if [[ "${apply_allow}" == true ]]; then
+        final_allowlist="${desired_allowlist}"
+    elif [[ -n "${cur_allowlist}" ]]; then
+        final_allowlist="${cur_allowlist}"
+    fi
+    local cb_log=""
+    if [[ "${apply_callback}" == true ]]; then
+        cb_log=", wopi_callback_url=${desired_callback_url}"
+    elif [[ -n "${cur_callback_url}" ]]; then
+        cb_log=", wopi_callback_url=${cur_callback_url} (preserved)"
+    fi
+    if [[ -n "${final_allowlist}" ]]; then
+        if [[ "${apply_allow}" == true ]]; then
+            print_info "Configured Nextcloud Office (richdocuments) with wopi_url=${final_wopi_url}, public_wopi_url=${final_public_wopi_url}${cb_log} (WOPI allow-list: ${final_allowlist})."
+        else
+            print_info "Configured Nextcloud Office (richdocuments) with wopi_url=${final_wopi_url}, public_wopi_url=${final_public_wopi_url}${cb_log} (WOPI allow-list preserved: ${final_allowlist})."
+        fi
+    else
+        print_info "Configured Nextcloud Office (richdocuments) with wopi_url=${final_wopi_url}, public_wopi_url=${final_public_wopi_url}${cb_log} (WOPI proof key authentication; wopi_allowlist left empty)."
+    fi
+    return 0
+}
+
+migrate_legacy_apt_owned_receipt() {
+    if [[ ! -f "${LEGACY_APT_OWNED_PKGS_RECEIPT}" || -L "${LEGACY_APT_OWNED_PKGS_RECEIPT}" ]]; then
+        return 0
+    fi
+    if ! safe_config_python "${LEGACY_APT_OWNED_PKGS_RECEIPT}" "${APT_OWNED_PKGS_RECEIPT}" <<'PYEOF'
+import json, re, sys
+
+legacy_path, new_path = sys.argv[1], sys.argv[2]
+with ManagedConfig(legacy_path, create_parents=False) as old_cfg:
+    old_raw = old_cfg.read_text()
+if not old_raw.strip():
+    raise SystemExit(0)
+old_data = json.loads(old_raw)
+if not isinstance(old_data, dict) or old_data.get("managed_by") != "collabora":
+    raise ValueError("Invalid legacy Collabora APT ownership receipt")
+merged = {
+    p for p in old_data.get("packages", [])
+    if isinstance(p, str) and re.fullmatch(r"collaboraoffice[a-z0-9+.-]*", p)
+}
+with ManagedConfig(new_path, create_parents=True) as new_cfg:
+    cur_raw = new_cfg.read_text()
+    if cur_raw.strip():
+        try:
+            cur_data = json.loads(cur_raw)
+            if isinstance(cur_data, dict) and cur_data.get("managed_by") == "collabora":
+                for p in cur_data.get("packages", []):
+                    if isinstance(p, str) and re.fullmatch(r"collaboraoffice[a-z0-9+.-]*", p):
+                        merged.add(p)
+        except json.JSONDecodeError:
+            pass
+    doc = {
+        "version": 1,
+        "managed_by": "collabora",
+        "packages": sorted(merged),
+    }
+    new_cfg.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", 0o600)
+PYEOF
+    then
+        print_warn "Could not migrate legacy Collabora APT ownership receipt from ${LEGACY_APT_OWNED_PKGS_RECEIPT} to ${APT_OWNED_PKGS_RECEIPT}."
+        return 1
+    fi
+    rm -f -- "${LEGACY_APT_OWNED_PKGS_RECEIPT}"
+    return 0
+}
+
+detect_collabora_upgrade_packages() {
+    local dpkg_dump="" owned_csv=""
+    dpkg_dump="$(LC_ALL=C dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Depends}\t${Pre-Depends}\t${Provides}\n' 2>/dev/null || true)"
+    if [[ -f "${APT_OWNED_PKGS_RECEIPT}" && ! -L "${APT_OWNED_PKGS_RECEIPT}" ]]; then
+        if ! owned_csv="$(safe_config_python "${APT_OWNED_PKGS_RECEIPT}" <<'PYEOF'
+import json, re, sys
+
+with ManagedConfig(sys.argv[1], create_parents=False) as cfg:
+    raw = cfg.read_text()
+if not raw.strip():
+    raise SystemExit(0)
+data = json.loads(raw)
+if not isinstance(data, dict) or data.get("managed_by") != "collabora":
+    raise ValueError("Invalid Collabora APT ownership receipt")
+pkgs = [
+    p for p in data.get("packages", [])
+    if isinstance(p, str) and re.fullmatch(r"collaboraoffice[a-z0-9+.-]*", p)
+]
+print(",".join(sorted(set(pkgs))))
+PYEOF
+        )"; then
+            print_warn "Could not parse Collabora APT ownership receipt at ${APT_OWNED_PKGS_RECEIPT}; detecting coolwsd collaboraoffice* dependencies from dpkg status."
+            owned_csv=""
+        fi
+    fi
+
+    python3 -I -c '
+import re, sys
+
+owned_raw = sys.argv[1]
+owned = {
+    tok.strip()
+    for tok in (owned_raw or "").split(",")
+    if re.fullmatch(r"collaboraoffice[a-z0-9+.-]*", tok.strip())
+}
+
+def parse_dep_names(raw):
+    names = set()
+    for part in re.split(r"[,|]", raw or ""):
+        token = part.strip()
+        if not token:
+            continue
+        token = token.split("(", 1)[0].strip()
+        token = token.split(":", 1)[0].strip()
+        if token:
+            names.add(token)
+    return names
+
+installed_pkgs = {}
+provides_map = {}
+for line in sys.stdin.read().splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("\t")
+    if len(parts) < 2:
+        continue
+    status = parts[0].strip()
+    pkg = parts[1].strip()
+    if status != "installed" or not pkg:
+        continue
+    deps = parse_dep_names(parts[2] if len(parts) > 2 else "")
+    deps |= parse_dep_names(parts[3] if len(parts) > 3 else "")
+    provides = parse_dep_names(parts[4] if len(parts) > 4 else "")
+    installed_pkgs[pkg] = deps
+    for prov in provides:
+        provides_map.setdefault(prov, set()).add(pkg)
+
+selected = {pkg for pkg in owned if pkg in installed_pkgs}
+
+visited = set()
+queue = [root for root in ("coolwsd", "code-brand") if root in installed_pkgs]
+while queue:
+    cur = queue.pop()
+    if cur in visited:
+        continue
+    visited.add(cur)
+    for dep in installed_pkgs.get(cur, set()):
+        for target in ({dep} | provides_map.get(dep, set())):
+            if target in installed_pkgs and target.startswith("collaboraoffice"):
+                selected.add(target)
+                if target not in visited:
+                    queue.append(target)
+
+for pkg in sorted(selected):
+    print(pkg)
+' "${owned_csv}" <<< "${dpkg_dump}"
+}
+
+restore_collabora_auto_marks() {
+    if ! command -v apt-mark >/dev/null 2>&1 || (( ${#PRE_AUTO_CO_PKGS[@]} == 0 )); then
+        return 0
+    fi
+    local -a still_installed=()
+    local pkg="" status=""
+    for pkg in "${PRE_AUTO_CO_PKGS[@]}"; do
+        status="$(LC_ALL=C apt_package_raw_status "${pkg}" 2>/dev/null || true)"
+        if [[ "${status}" == "installed" ]]; then
+            still_installed+=("${pkg}")
+        fi
+    done
+    if (( ${#still_installed[@]} > 0 )); then
+        af_logged apt-mark auto "${still_installed[@]}" \
+            || print_warn "Could not restore apt-mark auto state for Collabora packages: ${still_installed[*]}"
+    fi
+    return 0
+}
+
+resolve_collabora_repo_install_specs() {
+    local target_ver="$1"
+    local allow_downgrade="$2"
+    local include_brand="$3"
+    shift 3
+    local -a req_pkgs=("$@")
+
+    local -a query_pkgs=(coolwsd code-brand collaboraofficebasis-core)
+    local p=""
+    for p in "${req_pkgs[@]}"; do
+        if [[ "${p}" != "coolwsd" && "${p}" != "code-brand" && "${p}" != "collaboraofficebasis-core" ]]; then
+            query_pkgs+=("${p}")
+        fi
+    done
+
+    local madison_out=""
+    if command -v apt-cache >/dev/null 2>&1; then
+        madison_out="$(LC_ALL=C apt-cache madison "${query_pkgs[@]}" 2>/dev/null || true)"
+    fi
+
+    local installed_lines=""
+    installed_lines="$(LC_ALL=C dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Version}\n' "${query_pkgs[@]}" 2>/dev/null || true)"
+
+    python3 -I -c '
+import re, sys
+
+repo_uri = sys.argv[1].rstrip("/")
+target_ver = sys.argv[2].strip()
+allow_downgrade = sys.argv[3].strip() == "1"
+include_brand = sys.argv[4].strip() == "1"
+installed_raw = sys.argv[5]
+req_pkgs = sys.argv[6:]
+
+def _deb_split(v):
+    ep = 0
+    if ":" in v:
+        e, r = v.split(":", 1)
+        if not e.isdigit():
+            return None
+        ep, v = int(e), r
+    return (ep, *(v.rsplit("-", 1) if "-" in v else (v, "")))
+
+def _deb_ord(c):
+    return -1 if c == "~" else (ord(c) if ("A" <= c <= "Z" or "a" <= c <= "z") else ord(c) + 256)
+
+def _deb_pcmp(a, b):
+    i = j = 0
+    na, nb = len(a), len(b)
+    while i < na or j < nb:
+        while (i < na and not a[i].isdigit()) or (j < nb and not b[j].isdigit()):
+            ca = _deb_ord(a[i]) if i < na and not a[i].isdigit() else 0
+            cb = _deb_ord(b[j]) if j < nb and not b[j].isdigit() else 0
+            if ca != cb:
+                return -1 if ca < cb else 1
+            if i < na and not a[i].isdigit():
+                i += 1
+            if j < nb and not b[j].isdigit():
+                j += 1
+        ia, jb = i, j
+        while i < na and a[i].isdigit():
+            i += 1
+        while j < nb and b[j].isdigit():
+            j += 1
+        da, db = int(a[ia:i] or "0"), int(b[jb:j] or "0")
+        if da != db:
+            return -1 if da < db else 1
+    return 0
+
+def deb_cmp(v1, v2):
+    s1, s2 = _deb_split(v1), _deb_split(v2)
+    if s1 is None or s2 is None:
+        return -1 if v1 < v2 else (1 if v1 > v2 else 0)
+    return (-1 if s1[0] < s2[0] else (1 if s1[0] > s2[0] else 0)) or _deb_pcmp(s1[1], s2[1]) or _deb_pcmp(s1[2], s2[2])
+
+def pick_highest(versions):
+    best = versions[0]
+    for v in versions[1:]:
+        if deb_cmp(v, best) > 0:
+            best = v
+    return best
+
+def resolve_coupled_version(target, available):
+    if not available:
+        return None, False
+    if target in available:
+        return target, False
+    m4 = re.fullmatch(r"([0-9]+:)?([0-9]+\.[0-9]+\.[0-9]+)\.([0-9]+)(?:-.*)?", target)
+    if m4:
+        epoch = m4.group(1) or ""
+        series = m4.group(2)
+        patch = m4.group(3)
+        direct = f"{epoch}{series}-{patch}"
+        if direct in available:
+            return direct, False
+        series_re = re.compile(r"^" + re.escape(epoch + series) + r"(?:-[^-]+)?$")
+        matches = [v for v in available if series_re.fullmatch(v)]
+        if matches:
+            return pick_highest(matches), True
+        return None, False
+    m3 = re.fullmatch(r"([0-9]+:)?([0-9]+\.[0-9]+\.[0-9]+)(?:-.*)?", target)
+    if m3:
+        epoch = m3.group(1) or ""
+        series = m3.group(2)
+        series_re = re.compile(r"^" + re.escape(epoch + series) + r"(?:-[^-]+)?$")
+        matches = [v for v in available if series_re.fullmatch(v)]
+        if matches:
+            return pick_highest(matches), True
+    return None, False
+
+installed = {}
+for line in installed_raw.splitlines():
+    parts = line.split("\t")
+    if len(parts) >= 3 and parts[0].strip() == "installed" and parts[1].strip() and parts[2].strip():
+        installed[parts[1].strip()] = parts[2].strip()
+
+repo_versions = {}
+for line in sys.stdin.read().splitlines():
+    parts = [p.strip() for p in line.split("|")]
+    if len(parts) < 3:
+        continue
+    pkg, ver, src = parts[0], parts[1], parts[2]
+    if not pkg or not ver or not src:
+        continue
+    src_tokens = src.split()
+    if not src_tokens or "Packages" not in src_tokens:
+        continue
+    if src_tokens[0].rstrip("/") != repo_uri:
+        continue
+    vers = repo_versions.setdefault(pkg, [])
+    if ver not in vers:
+        vers.append(ver)
+
+if "coolwsd" not in repo_versions:
+    if target_ver:
+        print(f"ERROR\tCould not query available versions from {repo_uri} via apt-cache madison; refusing pinned AF_TARGET_VERSION={target_ver}.")
+        raise SystemExit(0)
+    if req_pkgs:
+        print(f"WARNING\tCould not read Collabora repository candidates from {repo_uri} via apt-cache madison; keeping detected upgrade package list.")
+    if include_brand:
+        print("BRAND\tcode-brand")
+    for pkg in req_pkgs:
+        print(f"SPEC\t{pkg}")
+    raise SystemExit(0)
+
+if target_ver and target_ver not in repo_versions["coolwsd"]:
+    print(f"ERROR\tRequested AF_TARGET_VERSION={target_ver} for coolwsd is not available in {repo_uri}.")
+    raise SystemExit(0)
+
+brand_spec = "code-brand"
+brand_pin = None
+if include_brand and target_ver:
+    brand_avail = repo_versions.get("code-brand", [])
+    cur_brand = installed.get("code-brand")
+    cand_brand, _brand_fb = resolve_coupled_version(target_ver, brand_avail)
+    if cand_brand is not None and deb_cmp(cand_brand, target_ver) > 0:
+        cand_brand = None
+    if cand_brand is not None:
+        if allow_downgrade or not cur_brand or deb_cmp(cand_brand, cur_brand) >= 0:
+            brand_spec = f"code-brand={cand_brand}"
+            brand_pin = cand_brand
+        else:
+            brand_spec = "<keep>"
+            brand_pin = cur_brand
+            print(f"WARNING\tInstalled code-brand ({cur_brand}) is newer than target-matched build ({cand_brand}) for AF_TARGET_VERSION={target_ver}; keeping installed code-brand without downgrading.")
+    else:
+        le_target = [v for v in brand_avail if deb_cmp(v, target_ver) <= 0]
+        if cur_brand:
+            if le_target:
+                best_le = pick_highest(le_target)
+                if allow_downgrade or deb_cmp(best_le, cur_brand) >= 0:
+                    brand_spec = f"code-brand={best_le}"
+                    brand_pin = best_le
+                    print(f"WARNING\tNo exact code-brand build matches AF_TARGET_VERSION={target_ver} in {repo_uri}; pinning code-brand={best_le} (newest build <= target).")
+                else:
+                    brand_spec = "<keep>"
+                    brand_pin = cur_brand
+                    print(f"WARNING\tNo exact code-brand build matches AF_TARGET_VERSION={target_ver} in {repo_uri} and installed code-brand ({cur_brand}) is newer than {best_le}; keeping installed code-brand without downgrading.")
+            else:
+                brand_spec = "<keep>"
+                brand_pin = cur_brand
+                print(f"WARNING\tNo code-brand build <= AF_TARGET_VERSION={target_ver} exists in {repo_uri}; keeping installed code-brand ({cur_brand}) instead of upgrading past target.")
+        else:
+            if le_target:
+                best_le = pick_highest(le_target)
+                brand_spec = f"code-brand={best_le}"
+                brand_pin = best_le
+                print(f"WARNING\tNo exact code-brand build matches AF_TARGET_VERSION={target_ver} in {repo_uri}; pinning code-brand={best_le} (newest build <= target).")
+            else:
+                print(f"ERROR\tNo code-brand build <= AF_TARGET_VERSION={target_ver} is available in {repo_uri}; refusing to install code-brand newer than target.")
+                raise SystemExit(0)
+
+core_pin = None
+if target_ver:
+    core_pin, _core_fb = resolve_coupled_version(target_ver, repo_versions.get("collaboraofficebasis-core", []))
+
+specs = []
+pinned = []
+missing_candidates = []
+unpinnable = []
+downgrade_errors = []
+
+for pkg in req_pkgs:
+    avail = repo_versions.get(pkg, [])
+    if not avail:
+        if target_ver:
+            missing_candidates.append(pkg)
+        else:
+            print(f"WARNING\tInstalled Collabora package '\''{pkg}'\'' is no longer available in {repo_uri}; omitting it from explicit upgrade list.")
+        continue
+    if not target_ver:
+        specs.append(pkg)
+        continue
+    if pkg.startswith("coolwsd-"):
+        pin_ver = target_ver if target_ver in avail else None
+        used_series_fallback = False
+    else:
+        pin_ver, used_series_fallback = resolve_coupled_version(target_ver, avail)
+        if pin_ver is not None and used_series_fallback and core_pin is not None and deb_cmp(pin_ver, core_pin) < 0:
+            pin_ver = None
+    if pin_ver is None:
+        unpinnable.append(pkg)
+        continue
+    cur_ver = installed.get(pkg)
+    if not allow_downgrade and cur_ver and deb_cmp(pin_ver, cur_ver) < 0:
+        downgrade_errors.append(f"{pkg} ({cur_ver} -> {pin_ver})")
+        continue
+    specs.append(f"{pkg}={pin_ver}")
+    pinned.append((pkg, pin_ver))
+
+if missing_candidates:
+    joined_miss = ", ".join(missing_candidates)
+    rm_cmd = "apt-get remove " + " ".join(missing_candidates)
+    label = "Pre-installed Collabora package(s)" if all(p in installed for p in missing_candidates) else "Collabora package(s)"
+    print(
+        f"ERROR\t{label} ({joined_miss}) have no installation candidate in {repo_uri} "
+        f"for AF_TARGET_VERSION={target_ver}; refusing update before modifying packages. "
+        f"Remove them (`{rm_cmd}`) or choose another target version."
+    )
+    raise SystemExit(0)
+
+if downgrade_errors:
+    joined_dg = ", ".join(downgrade_errors)
+    print(f"ERROR\tRefusing to downgrade coupled Collabora package(s) ({joined_dg}) for AF_TARGET_VERSION={target_ver} without AF_ALLOW_DOWNGRADE=1.")
+    raise SystemExit(0)
+
+if unpinnable:
+    joined_unpin = ", ".join(unpinnable)
+    rm_cmd = "apt-get remove " + " ".join(unpinnable)
+    print(
+        f"ERROR\tCannot pin coupled Collabora package(s) (core, dictionaries/language packs, or coolwsd-* extras: {joined_unpin}) "
+        f"for AF_TARGET_VERSION={target_ver} in {repo_uri}; refusing to install an unpinned or incompatible build. "
+        f"Remove optional incompatible package(s) (`{rm_cmd}`) or choose another target version."
+    )
+    raise SystemExit(0)
+
+if include_brand:
+    print(f"BRAND\t{brand_spec}")
+    if brand_pin is not None:
+        print(f"PINNED\tcode-brand\t{brand_pin}")
+for spec in specs:
+    print(f"SPEC\t{spec}")
+for pkg, ver in pinned:
+    print(f"PINNED\t{pkg}\t{ver}")
+' "${REPO_URI}" "${target_ver}" "${allow_downgrade}" "${include_brand}" "${installed_lines}" "${req_pkgs[@]}" <<< "${madison_out}"
+}
+
+COOLWSD_PRE_INSTALL_STATUS="$(LC_ALL=C apt_package_raw_status coolwsd)"
+COOLWSD_RUNTIME_MASKED=false
+HAD_PRE_OWNED_RECEIPT=false
+ADMIN_PASS_TMP_DIR=""
+NEWLY_INSTALLED_CO_PKGS=()
+PRE_AUTO_CO_PKGS=()
+CO_UPGRADE_PKGS=()
+PRE_INSTALLED_COOL_EXTRA_PKGS=()
+declare -A PRE_ROLLBACK_VERSIONS=()
+
+migrate_legacy_apt_owned_receipt || true
+if [[ -f "${APT_OWNED_PKGS_RECEIPT}" && ! -L "${APT_OWNED_PKGS_RECEIPT}" ]]; then
+    HAD_PRE_OWNED_RECEIPT=true
+fi
+
+# Capture pre-install Collabora-family packages, versions, and apt-mark auto flags BEFORE apt-get runs.
+mapfile -t PRE_INSTALLED_CO_PKGS < <(
+    LC_ALL=C dpkg-query -W -f='${db:Status-Status}\t${Package}\n' 'collaboraoffice*' 2>/dev/null \
+        | LC_ALL=C awk -F'\t' '$1 == "installed" && $2 ~ /^[a-z0-9][a-z0-9+.-]*$/ {print $2}' || true
+)
+mapfile -t PRE_INSTALLED_COOL_EXTRA_PKGS < <(
+    LC_ALL=C dpkg-query -W -f='${db:Status-Status}\t${Package}\n' 'coolwsd-*' 2>/dev/null \
+        | LC_ALL=C awk -F'\t' '$1 == "installed" && $2 ~ /^[a-z0-9][a-z0-9+.-]*$/ {print $2}' || true
+)
+while IFS=$'\t' read -r _pre_st _pre_name _pre_ver; do
+    if [[ "${_pre_st}" == "installed" && -n "${_pre_name}" && -n "${_pre_ver}" ]]; then
+        PRE_ROLLBACK_VERSIONS["${_pre_name}"]="${_pre_ver}"
+    fi
+done < <(
+    LC_ALL=C dpkg-query -W -f='${db:Status-Status}\t${Package}\t${Version}\n' coolwsd code-brand 'coolwsd-*' 'collaboraoffice*' 2>/dev/null || true
+)
+if command -v apt-mark >/dev/null 2>&1; then
+    mapfile -t PRE_AUTO_CO_PKGS < <(
+        LC_ALL=C apt-mark showauto 'collaboraoffice*' 'coolwsd-*' 2>/dev/null \
+            | LC_ALL=C awk '/^(collaboraoffice|coolwsd-)[a-z0-9+.-]*$/ {print}' || true
+    )
+fi
+mapfile -t CO_UPGRADE_PKGS < <(detect_collabora_upgrade_packages || true)
+
+begin_state_transaction "${SERVICE_UNIT}" "${APP_PORT}" "/hosting/discovery" \
+    "${STATE_DIR}" \
+    "${CONFIG_DIR}" \
+    "${APT_SOURCES}" \
+    "${APT_LEGACY_LIST}" \
+    "${APT_KEYRING}" \
+    "${PORT_DROPIN}"
+
+collabora_cleanup_exit() {
+    local status="$1"
+    trap - EXIT INT TERM
+    set +e
+    # Always remove temporary explicit admin password staging dir BEFORE cleanup_state_transaction.
+    if [[ -n "${ADMIN_PASS_TMP_DIR:-}" && -d "${ADMIN_PASS_TMP_DIR}" && ! -L "${ADMIN_PASS_TMP_DIR}" ]]; then
+        rm -rf -- "${ADMIN_PASS_TMP_DIR}" || true
+        ADMIN_PASS_TMP_DIR=""
+    fi
+    cleanup_state_transaction "${status}" return
+    status=$?
+    # On a failed fresh install where coolwsd did not exist before and no prior config
+    # existed, purge any residual config-files state left by rollback_apt_packages's
+    # `apt-get remove` so dpkg does not retain an admin-deleted conffile record for
+    # /etc/coolwsd/coolwsd.xml (never purge pre-existing operator config files).
+    if [[ "${INSTALL_COMMITTED:-false}" != true && "${COOLWSD_PRE_INSTALL_STATUS:-}" == "not-installed" && "${CONFIG_EXISTED_BEFORE_APT:-false}" != true ]]; then
+        local cur_cool_status=""
+        cur_cool_status="$(LC_ALL=C apt_package_raw_status coolwsd 2>/dev/null || true)"
+        if [[ "${cur_cool_status}" == "config-files" ]]; then
+            DEBIAN_FRONTEND=noninteractive af_logged command apt-get purge -y --no-auto-remove coolwsd || true
+        fi
+    fi
+    # Unmask coolwsd.service AFTER cleanup_state_transaction and any residual dpkg purge finish
+    # so rollback_apt_packages cannot start coolwsd prematurely mid-rollback.
+    if [[ "${COOLWSD_RUNTIME_MASKED:-false}" == true ]]; then
+        af_logged systemctl unmask --runtime "${SERVICE_UNIT}" || true
+        af_logged systemctl daemon-reload || true
+        COOLWSD_RUNTIME_MASKED=false
+    fi
+    if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
+        restore_collabora_auto_marks || true
+        # Verify and log that all pre-installed Collabora-family packages (including operator-installed
+        # language packs/dictionaries) remain installed at their prior recorded versions after rollback.
+        if (( ${#PRE_ROLLBACK_VERSIONS[@]} > 0 )); then
+            local -a rb_restored=() rb_mismatched=()
+            local _rb_pkg="" _rb_expected="" _rb_cur=""
+            while IFS= read -r _rb_pkg; do
+                [[ -n "${_rb_pkg}" ]] || continue
+                _rb_expected="${PRE_ROLLBACK_VERSIONS[$_rb_pkg]}"
+                _rb_cur="$(LC_ALL=C installed_apt_package_version "${_rb_pkg}" 2>/dev/null || true)"
+                if [[ "${_rb_cur}" == "${_rb_expected}" ]]; then
+                    rb_restored+=("${_rb_pkg}=${_rb_cur}")
+                else
+                    rb_mismatched+=("${_rb_pkg}(expected=${_rb_expected},got=${_rb_cur:-<none>})")
+                fi
+            done < <(printf '%s\n' "${!PRE_ROLLBACK_VERSIONS[@]}" | LC_ALL=C sort)
+            if (( ${#rb_restored[@]} > 0 )); then
+                log_info "Rollback preserved pre-installed Collabora packages at prior versions: ${rb_restored[*]}"
+            fi
+            if (( ${#rb_mismatched[@]} > 0 )); then
+                print_warn "Rollback could not restore all pre-installed Collabora packages to their prior versions: ${rb_mismatched[*]}"
+            fi
+        fi
+        # Prune newly installed packages that rollback cleanly removed from the non-snapshotted
+        # APT ownership receipt so rolled-back fresh installs leave no stale ownership claims.
+        if (( ${#NEWLY_INSTALLED_CO_PKGS[@]} > 0 )) && [[ -f "${APT_OWNED_PKGS_RECEIPT}" && ! -L "${APT_OWNED_PKGS_RECEIPT}" ]]; then
+            local -a removed_new_pkgs=()
+            local _np="" _nst=""
+            for _np in "${NEWLY_INSTALLED_CO_PKGS[@]}"; do
+                _nst="$(LC_ALL=C apt_package_raw_status "${_np}" 2>/dev/null || true)"
+                if [[ "${_nst}" == "not-installed" ]]; then
+                    removed_new_pkgs+=("${_np}")
+                fi
+            done
+            if (( ${#removed_new_pkgs[@]} > 0 )); then
+                safe_config_python "${APT_OWNED_PKGS_RECEIPT}" "${HAD_PRE_OWNED_RECEIPT}" "${removed_new_pkgs[@]}" <<'PYEOF' || true
+import json, os, re, sys
+
+receipt_path = sys.argv[1]
+had_pre = sys.argv[2] == "true"
+removed = set(sys.argv[3:])
+with ManagedConfig(receipt_path, create_parents=False) as cfg:
+    raw = cfg.read_text()
+    if not raw.strip():
+        raise SystemExit(0)
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.get("managed_by") != "collabora":
+        raise SystemExit(0)
+    kept = sorted(
+        p for p in data.get("packages", [])
+        if isinstance(p, str) and re.fullmatch(r"collaboraoffice[a-z0-9+.-]*", p) and p not in removed
+    )
+    if not kept and not had_pre:
+        pass
+    else:
+        data["packages"] = kept
+        cfg.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", 0o600)
+        raise SystemExit(0)
+os.unlink(receipt_path)
+PYEOF
+                rmdir /var/lib/aetherflow/collabora 2>/dev/null || true
+            fi
+        fi
+    fi
+    exit "${status}"
+}
+trap 'collabora_cleanup_exit $?' EXIT
+
+# Track coolwsd and code-brand in the APT version transaction, and record EVERY pre-installed
+# Collabora-family package (including operator-installed dictionaries/language packs that APT may
+# upgrade as a side effect of upgrading core) for rollback so failed updates downgrade them together
+# instead of letting APT remove them.
+prepare_apt_package_transaction "${VERSION_RECEIPT}" coolwsd code-brand
+if (( ${#PRE_INSTALLED_CO_PKGS[@]} > 0 )); then
+    record_apt_package_for_rollback "${PRE_INSTALLED_CO_PKGS[@]}"
+fi
+if (( ${#PRE_INSTALLED_COOL_EXTRA_PKGS[@]} > 0 )); then
+    record_apt_package_for_rollback "${PRE_INSTALLED_COOL_EXTRA_PKGS[@]}"
+fi
+
+log_info "Starting ${APP_NAME} ${ACTION} (port=${APP_PORT}, arch=${ARCH}, pre_existing=${PRE_EXISTING_STATE})..."
+report_progress 10 "Installing APT repository prerequisites for ${APP_NAME}..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl gnupg ca-certificates apt-transport-https
+
+report_progress 25 "Installing and verifying Collabora Online signing key..."
+install_collabora_signing_key
+
+DISTRO_DESC="debian/ubuntu"
+if [[ -f /etc/os-release ]]; then
+    # shellcheck source=/dev/null
+    . /etc/os-release
+    DISTRO_DESC="${ID:-linux} ${VERSION_ID:-unknown} (${VERSION_CODENAME:-unknown})"
+fi
+log_info "Configuring official Collabora CODE DEB822 repository (${REPO_URI}) for ${DISTRO_DESC} [${ARCH}]."
+
+write_config_file "${APT_SOURCES}" 0644 <<EOF
+Types: deb
+URIs: ${REPO_URI}
+Suites: ./
+Architectures: ${ARCH}
+Signed-By: ${APT_KEYRING}
+EOF
+rm -f -- "${APT_LEGACY_LIST}"
+
+report_progress 40 "Refreshing APT package index and installing coolwsd + code-brand..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+
+# Filter explicit upgrade packages against the configured repo candidate list (warning on dropped
+# packages), include installed coolwsd-* extras, and when AF_TARGET_VERSION is set pin EVERY
+# pre-installed collaboraoffice* package (including operator-installed dictionaries/language packs)
+# and coolwsd-* extra so APT's resolver cannot silently remove coupled packages.
+RESOLVE_REQ_PKGS=()
+declare -A _RESOLVE_SEEN=()
+for _rp in "${CO_UPGRADE_PKGS[@]}" "${PRE_INSTALLED_COOL_EXTRA_PKGS[@]}"; do
+    [[ -n "${_rp}" && -z "${_RESOLVE_SEEN[$_rp]+x}" ]] || continue
+    _RESOLVE_SEEN["${_rp}"]=1
+    RESOLVE_REQ_PKGS+=("${_rp}")
+done
+if [[ -n "${AF_APT_TARGET_VERSION:-}" ]]; then
+    for _rp in "${PRE_INSTALLED_CO_PKGS[@]}"; do
+        [[ -n "${_rp}" && -z "${_RESOLVE_SEEN[$_rp]+x}" ]] || continue
+        _RESOLVE_SEEN["${_rp}"]=1
+        RESOLVE_REQ_PKGS+=("${_rp}")
+    done
+fi
+if (( ${#RESOLVE_REQ_PKGS[@]} > 1 )); then
+    mapfile -t RESOLVE_REQ_PKGS < <(printf '%s\n' "${RESOLVE_REQ_PKGS[@]}" | LC_ALL=C sort)
+fi
+
+CODE_BRAND_SPECS=(code-brand)
+CO_INSTALL_SPECS=()
+PINNED_VERIFY_PKGS=()
+PINNED_VERIFY_VERS=()
+REPO_RESOLVE_OUT="$(resolve_collabora_repo_install_specs "${AF_APT_TARGET_VERSION:-}" "${AF_ALLOW_DOWNGRADE:-0}" "1" "${RESOLVE_REQ_PKGS[@]}")"
+while IFS=$'\t' read -r _rk _rv1 _rv2; do
+    case "${_rk}" in
+        WARNING) print_warn "${_rv1}" ;;
+        ERROR)
+            print_error "${_rv1}"
+            exit 1
+            ;;
+        BRAND)
+            if [[ "${_rv1}" == "<keep>" || -z "${_rv1}" ]]; then
+                CODE_BRAND_SPECS=()
+                # Prevent the shared apt-get wrapper from re-appending bare `code-brand --reinstall`
+                # (e.g. from a reinstall marker or missing receipt), which would upgrade past target.
+                if [[ -v AF_APT_REINSTALL_PACKAGES ]] && (( ${#AF_APT_REINSTALL_PACKAGES[@]} > 0 )); then
+                    _filtered_reinstall=()
+                    _removed_brand_reinstall=false
+                    for _re_pkg in "${AF_APT_REINSTALL_PACKAGES[@]}"; do
+                        if [[ "${_re_pkg}" == "code-brand" ]]; then
+                            _removed_brand_reinstall=true
+                        else
+                            _filtered_reinstall+=("${_re_pkg}")
+                        fi
+                    done
+                    if [[ "${_removed_brand_reinstall}" == true ]]; then
+                        if (( ${#_filtered_reinstall[@]} > 0 )); then
+                            AF_APT_REINSTALL_PACKAGES=("${_filtered_reinstall[@]}")
+                        else
+                            AF_APT_REINSTALL_PACKAGES=()
+                        fi
+                        print_warn "Removed code-brand from pending APT reinstall set while keeping installed code-brand for AF_TARGET_VERSION=${AF_APT_TARGET_VERSION:-unknown} (preventing upgrade past target)."
+                    fi
+                fi
+            else
+                CODE_BRAND_SPECS=("${_rv1}")
+            fi
+            ;;
+        SPEC) CO_INSTALL_SPECS+=("${_rv1}") ;;
+        PINNED)
+            PINNED_VERIFY_PKGS+=("${_rv1}")
+            PINNED_VERIFY_VERS+=("${_rv2}")
+            ;;
+    esac
+done <<< "${REPO_RESOLVE_OUT}"
+
+# Mirror the shared apt-get() wrapper's exact argument rewriting so `command apt-get install -s`
+# simulates the exact package list and flags (coolwsd=<target>, --reinstall extras, --allow-downgrades)
+# that the real install will execute.
+build_collabora_sim_args() {
+    SIM_FINAL_ARGS=(-y)
+    local sim_cool="coolwsd"
+    if [[ -n "${AF_APT_TARGET_VERSION:-}" ]]; then
+        sim_cool="coolwsd=${AF_APT_TARGET_VERSION}"
+    fi
+    local -a sim_pkgs=("${sim_cool}" "${CODE_BRAND_SPECS[@]}" "${CO_INSTALL_SPECS[@]}")
+    local -a sim_extra=()
+    local _rp_re="" _sp_chk="" _re_present=false
+    if [[ -v AF_APT_REINSTALL_PACKAGES ]] && (( ${#AF_APT_REINSTALL_PACKAGES[@]} > 0 )); then
+        SIM_FINAL_ARGS+=(--reinstall)
+        for _rp_re in "${AF_APT_REINSTALL_PACKAGES[@]}"; do
+            _re_present=false
+            for _sp_chk in "${sim_pkgs[@]}"; do
+                if [[ "${_sp_chk}" == "${_rp_re}" || "${_sp_chk}" == "${_rp_re}="* ]]; then
+                    _re_present=true
+                    break
+                fi
+            done
+            if [[ "${_re_present}" != true ]]; then
+                if [[ "${_rp_re}" == "coolwsd" && -n "${AF_APT_TARGET_VERSION:-}" ]]; then
+                    sim_extra+=("${_rp_re}=${AF_APT_TARGET_VERSION}")
+                else
+                    sim_extra+=("${_rp_re}")
+                fi
+            fi
+        done
+    fi
+    if [[ -n "${AF_APT_TARGET_VERSION:-}" && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ]]; then
+        SIM_FINAL_ARGS+=(--allow-downgrades)
+    fi
+    SIM_FINAL_ARGS+=("${sim_pkgs[@]}" "${sim_extra[@]}")
+}
+
+# On a fresh install (coolwsd not installed beforehand), simulate the install first so newly
+# pulled collaboraoffice* packages are registered for removal in the APT rollback transaction
+# (and pinned to the matching version when AF_TARGET_VERSION is set).
+# On an upgrade (coolwsd already installed), do NOT record newly pulled packages as <none>:
+# rollback_apt_packages runs removals before downgrades, which could cascade-remove code-brand.
+if [[ "${COOLWSD_PRE_INSTALL_STATUS}" != "installed" ]]; then
+    build_collabora_sim_args
+    SIM_OUTPUT=""
+    if SIM_OUTPUT="$(DEBIAN_FRONTEND=noninteractive LC_ALL=C command apt-get install -s "${SIM_FINAL_ARGS[@]}" 2>/dev/null)"; then
+        mapfile -t SIM_CO_PKGS < <(
+            printf '%s\n' "${SIM_OUTPUT}" \
+                | LC_ALL=C awk '$1 == "Inst" && $2 ~ /^collaboraoffice[a-z0-9+.-]*$/ {print $2}' \
+                | sort -u || true
+        )
+        if (( ${#SIM_CO_PKGS[@]} > 0 )); then
+            record_apt_package_for_rollback "${SIM_CO_PKGS[@]}"
+            if [[ -n "${AF_APT_TARGET_VERSION:-}" ]]; then
+                local_new_sim=()
+                for _sp in "${SIM_CO_PKGS[@]}"; do
+                    _already_spec=false
+                    for _es in "${CO_INSTALL_SPECS[@]}"; do
+                        if [[ "${_es%%=*}" == "${_sp}" ]]; then
+                            _already_spec=true
+                            break
+                        fi
+                    done
+                    if [[ "${_already_spec}" == false ]]; then
+                        local_new_sim+=("${_sp}")
+                    fi
+                done
+                if (( ${#local_new_sim[@]} > 0 )); then
+                    SIM_RESOLVE_OUT="$(resolve_collabora_repo_install_specs "${AF_APT_TARGET_VERSION}" "${AF_ALLOW_DOWNGRADE:-0}" "0" "${local_new_sim[@]}")"
+                    while IFS=$'\t' read -r _sk _sv1 _sv2; do
+                        case "${_sk}" in
+                            WARNING) print_warn "${_sv1}" ;;
+                            ERROR)
+                                print_error "${_sv1}"
+                                exit 1
+                                ;;
+                            SPEC)
+                                CO_INSTALL_SPECS+=("${_sv1}")
+                                _sp_name="${_sv1%%=*}"
+                                _sp_was_pre=false
+                                for _pre_p in "${PRE_INSTALLED_CO_PKGS[@]}"; do
+                                    if [[ "${_pre_p}" == "${_sp_name}" ]]; then
+                                        _sp_was_pre=true
+                                        break
+                                    fi
+                                done
+                                if [[ "${_sp_was_pre}" == false ]]; then
+                                    PRE_AUTO_CO_PKGS+=("${_sp_name}")
+                                fi
+                                ;;
+                            PINNED)
+                                if [[ "${_sv1}" != "code-brand" ]]; then
+                                    PINNED_VERIFY_PKGS+=("${_sv1}")
+                                    PINNED_VERIFY_VERS+=("${_sv2}")
+                                fi
+                                ;;
+                        esac
+                    done <<< "${SIM_RESOLVE_OUT}"
+                fi
+            fi
+        fi
+    fi
+fi
+
+# Before touching the host (masking or running real apt-get install), simulate the EXACT final
+# argument list whenever pre-installed Collabora packages exist (always on updates/reinstalls)
+# and refuse if APT would remove any pre-installed Collabora package (preventing upgrade-then-rollback
+# cycles or half-upgraded hosts when old versions are missing from the index).
+if (( ${#PRE_ROLLBACK_VERSIONS[@]} > 0 )); then
+    build_collabora_sim_args
+    PRE_SIM_OUT=""
+    PRE_SIM_RC=0
+    PRE_SIM_OUT="$(DEBIAN_FRONTEND=noninteractive LC_ALL=C command apt-get install -s "${SIM_FINAL_ARGS[@]}" 2>&1)" || PRE_SIM_RC=$?
+    mapfile -t PRE_SIM_REMV_ALL < <(
+        printf '%s\n' "${PRE_SIM_OUT}" \
+            | LC_ALL=C awk '$1 == "Remv" { p = $2; sub(/:.*/, "", p); if (p ~ /^(collaboraoffice[a-z0-9+.-]*|coolwsd-[a-z0-9+.-]*|code-brand|coolwsd)$/) print p }' \
+            | LC_ALL=C sort -u || true
+    )
+    PRE_SIM_REMV_MATCHED=()
+    for _rm_p in "${PRE_SIM_REMV_ALL[@]}"; do
+        if [[ -n "${PRE_ROLLBACK_VERSIONS[$_rm_p]+x}" ]]; then
+            PRE_SIM_REMV_MATCHED+=("${_rm_p}")
+        fi
+    done
+    if (( ${#PRE_SIM_REMV_MATCHED[@]} > 0 )); then
+        log_error "APT install simulation would remove pre-installed Collabora package(s): ${PRE_SIM_REMV_MATCHED[*]}"
+        print_error "Refusing Collabora ${ACTION} before modifying packages: APT simulation would remove pre-installed Collabora package(s) (${PRE_SIM_REMV_MATCHED[*]}) due to dependency constraints. Remove them manually (apt-get remove ${PRE_SIM_REMV_MATCHED[*]}) or choose another target version."
+        exit 1
+    fi
+    if (( PRE_SIM_RC != 0 )); then
+        log_error "APT install simulation failed (exit ${PRE_SIM_RC}): $(printf '%s' "${PRE_SIM_OUT}" | tr '\n' ' ')"
+        print_error "APT install simulation failed (exit ${PRE_SIM_RC}) before modifying packages; see ${LOGFILE} for dependency details."
+        exit 1
+    fi
+fi
+
+# Mask coolwsd.service for the duration of apt-get install so the vendor postinst
+# does not start coolwsd with the stock config (port 9980, listen=any, allow-all WOPI).
+if af_logged systemctl mask --runtime "${SERVICE_UNIT}"; then
+    COOLWSD_RUNTIME_MASKED=true
+else
+    print_warn "Could not apply runtime mask to ${SERVICE_UNIT} before apt-get install; vendor postinst may briefly start coolwsd before AetherFlow applies loopback hardening."
+fi
+
+# Always preserve existing local edits (--force-confdef/--force-confold); only pass
+# --force-confmiss when /etc/coolwsd/coolwsd.xml was missing before apt ran so a deleted
+# conffile is restored before coolwsd.postinst runs `chown cool: /etc/coolwsd/coolwsd.xml`.
+APT_DPKG_OPTS=(
+    -o Dpkg::Options::=--force-confdef
+    -o Dpkg::Options::=--force-confold
+)
+if [[ "${CONFIG_EXISTED_BEFORE_APT}" != true ]]; then
+    APT_DPKG_OPTS+=(-o Dpkg::Options::=--force-confmiss)
+fi
+
+# Include repo-available owned / coolwsd-dep collaboraoffice* packages and installed coolwsd-*
+# extras (plus every pre-installed collaboraoffice* package when AF_TARGET_VERSION is set).
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
+    "${APT_DPKG_OPTS[@]}" \
+    coolwsd "${CODE_BRAND_SPECS[@]}" "${CO_INSTALL_SPECS[@]}"
+restore_collabora_auto_marks
+LC_ALL=C verify_apt_package_installed coolwsd
+LC_ALL=C verify_deb_installed code-brand
+for _pidx in "${!PINNED_VERIFY_PKGS[@]}"; do
+    LC_ALL=C verify_apt_package_installed "${PINNED_VERIFY_PKGS[$_pidx]}" "${PINNED_VERIFY_VERS[$_pidx]}"
+done
+
+# Fail closed (triggering APT rollback) if apt-get silently removed any pre-installed
+# Collabora-family package (for example an operator-installed dictionary or language pack).
+if (( ${#PRE_ROLLBACK_VERSIONS[@]} > 0 )); then
+    MISSING_PRE_CO_PKGS=()
+    while IFS= read -r _pre_chk_pkg; do
+        [[ -n "${_pre_chk_pkg}" ]] || continue
+        _pre_chk_st="$(LC_ALL=C apt_package_raw_status "${_pre_chk_pkg}" 2>/dev/null || true)"
+        if [[ "${_pre_chk_st}" != "installed" ]]; then
+            MISSING_PRE_CO_PKGS+=("${_pre_chk_pkg}")
+        fi
+    done < <(printf '%s\n' "${!PRE_ROLLBACK_VERSIONS[@]}" | LC_ALL=C sort)
+    if (( ${#MISSING_PRE_CO_PKGS[@]} > 0 )); then
+        print_error "APT install removed pre-installed Collabora package(s) (${MISSING_PRE_CO_PKGS[*]}); aborting and rolling back."
+        exit 1
+    fi
+fi
+
+if [[ ! -f "${CONFIG_FILE}" || -L "${CONFIG_FILE}" || ! -s "${CONFIG_FILE}" ]]; then
+    if [[ "${CONFIG_EXISTED_BEFORE_APT}" != true ]]; then
+        print_error "Required Collabora configuration file ${CONFIG_FILE} is missing after --force-confmiss install; refusing to continue without vendor coolwsd.xml."
+    else
+        print_error "Required Collabora configuration file ${CONFIG_FILE} is missing after apt-get install; refusing to continue without vendor coolwsd.xml."
+    fi
+    exit 1
+fi
+
+# Compute newly installed collaboraoffice* packages via dpkg status diff for rollback & remover ownership.
+mapfile -t POST_INSTALLED_CO_PKGS < <(
+    LC_ALL=C dpkg-query -W -f='${db:Status-Status}\t${Package}\n' 'collaboraoffice*' 2>/dev/null \
+        | LC_ALL=C awk -F'\t' '$1 == "installed" && $2 ~ /^[a-z0-9][a-z0-9+.-]*$/ {print $2}' || true
+)
+NEWLY_INSTALLED_CO_PKGS=()
+for _post_pkg in "${POST_INSTALLED_CO_PKGS[@]}"; do
+    _was_pre=false
+    for _pre_pkg in "${PRE_INSTALLED_CO_PKGS[@]}"; do
+        if [[ "${_post_pkg}" == "${_pre_pkg}" ]]; then
+            _was_pre=true
+            break
+        fi
+    done
+    if [[ "${_was_pre}" == false ]]; then
+        NEWLY_INSTALLED_CO_PKGS+=("${_post_pkg}")
+        # Only record newly pulled packages for removal on a fresh install (when coolwsd was
+        # not installed before); on updates let the downgrade path handle pre-existing packages.
+        if [[ "${COOLWSD_PRE_INSTALL_STATUS}" != "installed" && -n "${AF_TX_DIR:-}" && -d "${AF_TX_DIR}/apt-packages" && ! -e "${AF_TX_DIR}/apt-packages/${_post_pkg}" ]]; then
+            if apt_reinstall_marker_path "${_post_pkg}" >/dev/null 2>&1; then
+                printf '%s\n' '<none>' > "${AF_TX_DIR}/apt-packages/${_post_pkg}"
+            fi
+        fi
+    fi
+done
+
+safe_config_python "${APT_OWNED_PKGS_RECEIPT}" "${NEWLY_INSTALLED_CO_PKGS[@]}" <<'PYEOF'
+import json, re, sys
+
+receipt_path = sys.argv[1]
+newly_installed = [p for p in sys.argv[2:] if re.fullmatch(r"collaboraoffice[a-z0-9+.-]*", p)]
+
+existing_pkgs = set()
+with ManagedConfig(receipt_path, create_parents=True) as cfg:
+    raw = cfg.read_text()
+    if raw.strip():
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict) and loaded.get("managed_by") == "collabora":
+                for item in loaded.get("packages", []):
+                    if isinstance(item, str) and re.fullmatch(r"collaboraoffice[a-z0-9+.-]*", item):
+                        existing_pkgs.add(item)
+        except json.JSONDecodeError:
+            pass
+    merged = sorted(existing_pkgs | set(newly_installed))
+    doc = {
+        "version": 1,
+        "managed_by": "collabora",
+        "packages": merged,
+    }
+    cfg.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", 0o600)
+PYEOF
+
+# Stop service cleanly while editing coolwsd.xml and port drop-in.
+af_logged systemctl stop "${SERVICE_UNIT}" || true
+
+report_progress 65 "Configuring ${CONFIG_FILE} and loopback port ${APP_PORT}..."
+BASE_DOMAIN=""
+if declare -F get_base_domain >/dev/null 2>&1; then
+    BASE_DOMAIN="$(get_base_domain || true)"
+fi
+
+FRESH_CONFIG=false
+if [[ "${PRE_EXISTING_STATE}" != true || "${CONFIG_EXISTED_BEFORE_APT}" != true ]]; then
+    FRESH_CONFIG=true
+fi
+
+mkdir -p -m 0755 "${CONFIG_DIR}"
+mkdir -p -m 0750 "${STATE_DIR}"
+
+# Ensure WOPI proof key exists (normally generated by coolwsd postinst).
+if [[ ! -f "${CONFIG_DIR}/proof_key" ]] && command -v coolconfig >/dev/null 2>&1; then
+    af_logged coolconfig generate-proof-key || print_warn "Could not generate Collabora WOPI proof key via coolconfig."
+fi
+
+# Prepare admin console password via a private 0700 temp dir OUTSIDE $AF_TX_DIR (never in the
+# recovery backup, never via env/argv, and never reusing MASTER_PASS).
+ADMIN_PASS_INPUT_FILE=""
+GENERATED_ADMIN_PASS=false
+if [[ "${ADMIN_CONSOLE_MODE}" == "enable" && "${ROTATE_ADMIN_PASS}" == true ]]; then
+    if [[ "${EXPLICIT_ADMIN_PASS_SET}" == true ]]; then
+        ADMIN_PASS_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-collabora-admin.XXXXXX")"
+        chmod 0700 "${ADMIN_PASS_TMP_DIR}"
+        ADMIN_PASS_INPUT_FILE="${ADMIN_PASS_TMP_DIR}/admin-pass.tmp"
+        python3 -I -c '
+import os, sys
+raw = sys.stdin.read()
+if raw.endswith("\n"):
+    raw = raw[:-1]
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    os.fchmod(fh.fileno(), 0o600)
+    fh.write(raw)
+' "${ADMIN_PASS_INPUT_FILE}" <<< "${EXPLICIT_ADMIN_PASS}"
+    else
+        safe_config_python "${ADMIN_PASS_FILE}" <<'PYEOF'
+import secrets, sys
+pw = secrets.token_urlsafe(24)
+with ManagedConfig(sys.argv[1], create_parents=True) as cfg:
+    cfg.write_text(pw + "\n", 0o600)
+PYEOF
+        ADMIN_PASS_INPUT_FILE="${ADMIN_PASS_FILE}"
+        GENERATED_ADMIN_PASS=true
+    fi
+fi
+unset EXPLICIT_ADMIN_PASS
+
+XML_CONFIG_OUT="$(safe_config_python \
+    "${CONFIG_FILE}" \
+    "${MANAGED_STATE_RECEIPT}" \
+    "${BASE_DOMAIN}" \
+    "${FRESH_CONFIG}" \
+    "${LOW_MEM_HOST}" \
+    "${ADMIN_CONSOLE_MODE}" \
+    "${ROTATE_ADMIN_PASS}" \
+    "${ADMIN_USER}" \
+    "${ADMIN_PASS_INPUT_FILE}" <<'PYEOF'
+import hashlib
+import json
+import re
+import secrets
+import sys
+import xml.etree.ElementTree as ET
+
+(
+    config_path,
+    managed_state_path,
+    base_domain,
+    fresh_config_raw,
+    low_mem_host_raw,
+    admin_mode,
+    rotate_admin_raw,
+    admin_user,
+    admin_pass_file,
+) = sys.argv[1:10]
+
+fresh_config = fresh_config_raw == "true"
+low_mem_host = low_mem_host_raw == "true"
+rotate_admin = rotate_admin_raw == "true"
+admin_user = admin_user or "admin"
+
+STOCK_POST_ALLOW = frozenset({
+    "192.168.0.0/16",
+    "127.0.0.1/32",
+    "::1/128",
+    "172.16.0.0/12",
+    "10.0.0.0/8",
+})
+STOCK_RFC1918 = frozenset({"192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8"})
+
+def ensure_child(parent, tag, attrib=None):
+    child = parent.find(tag)
+    if child is None:
+        child = ET.SubElement(parent, tag, attrib or {})
+    elif attrib:
+        for k, v in attrib.items():
+            child.set(k, v)
+    return child
+
+def set_text_path(root, parts, value, attrib=None):
+    node = root
+    for part in parts[:-1]:
+        node = ensure_child(node, part)
+    leaf = ensure_child(node, parts[-1], attrib)
+    leaf.text = value
+    return leaf
+
+POSIX_CHAR_CLASSES = {
+    "alnum": "A-Za-z0-9",
+    "alpha": "A-Za-z",
+    "ascii": r"\x00-\x7f",
+    "blank": r" \t",
+    "cntrl": r"\x00-\x1f\x7f",
+    "digit": "0-9",
+    "graph": r"\x21-\x7e",
+    "lower": "a-z",
+    "print": r"\x20-\x7e",
+    "punct": r"!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~",
+    "space": r" \t\r\n\v\f",
+    "upper": "A-Z",
+    "word": "A-Za-z0-9_",
+    "xdigit": "0-9A-Fa-f",
+}
+
+def _translate_pcre_quote(expr):
+    out = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        if expr[i] == "\\" and i + 1 < n:
+            nxt = expr[i + 1]
+            if nxt == "Q":
+                end = expr.find(r"\E", i + 2)
+                if end == -1:
+                    out.append(re.escape(expr[i + 2:]))
+                    i = n
+                else:
+                    out.append(re.escape(expr[i + 2:end]))
+                    i = end + 2
+                continue
+            if nxt == "E":
+                i += 2
+                continue
+            out.append(expr[i:i + 2])
+            i += 2
+            continue
+        out.append(expr[i])
+        i += 1
+    return "".join(out)
+
+def _expand_posix_classes(expr):
+    expr = _translate_pcre_quote(expr)
+    out = []
+    i = 0
+    n = len(expr)
+    in_class = False
+    class_start = -1
+    while i < n:
+        ch = expr[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(expr[i:i + 2])
+            i += 2
+            continue
+        if not in_class:
+            if ch == "[":
+                in_class = True
+                class_start = i
+                out.append(ch)
+                i += 1
+                if i < n and expr[i] == "^":
+                    out.append("^")
+                    i += 1
+                if i < n and expr[i] == "]":
+                    out.append("]")
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "]":
+            in_class = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "[" and i + 1 < n and expr[i + 1] in (":", ".", "="):
+            delim = expr[i + 1]
+            if delim == ":":
+                m = re.match(r"\[:([A-Za-z0-9_]+):\]", expr[i:])
+                if m:
+                    name = m.group(1)
+                    if name in POSIX_CHAR_CLASSES:
+                        out.append(POSIX_CHAR_CLASSES[name])
+                        i += m.end()
+                        continue
+                    raise re.error(f"Unsupported POSIX character class [:{name}:]")
+                raise re.error("Unsupported POSIX bracket expression")
+            raise re.error("Unsupported POSIX bracket expression")
+        out.append(ch)
+        i += 1
+    if in_class:
+        raise re.error(f"Unterminated character class at position {class_start}")
+    return "".join(out)
+
+def classify_wopi_pattern(pattern):
+    text = (pattern or "").strip()
+    if not text:
+        return True, "empty"
+    # Strip optional scheme, optional trailing wildcard path, and optional trailing port.
+    host_part = re.sub(r"^\^?(?:https?\??|\(https?\)|http\(s\)\?)://", "", text, flags=re.IGNORECASE)
+    host_part = re.sub(r"/(?:\.\*|\.\+|\*)?\$?$", "", host_part)
+    host_part = re.sub(r":(?:\*|\.\*|\.\+|[0-9]{1,5}|\[0-9\]\+|\(\?:[0-9]+\)|\\d\+|\([0-9|]+\))\$?$", "", host_part)
+    host_part = host_part.strip()
+    if host_part in ("*", ".*", ".+", "^.*$", "^.+$", "^.*", ".*$", "^.+", ".+$", "[^/]+", ".*\\..*", "."):
+        return True, "allow-all"
+
+    host_sentinels = ("alpha-wopi-probe.invalid", "bravoprobe.test", "charliehost.example")
+    alpha_sentinels = ("evilprobe.invalid", "bravoprobe.test", "charliehost.example")
+    ip_sentinels = ("127.0.0.1", "192.0.2.1", "198.51.100.1")
+    https_sentinels = tuple(f"https://{h}:443" for h in host_sentinels)
+    http_sentinels = tuple(f"http://{h}:80" for h in host_sentinels)
+    https_noport = tuple(f"https://{h}" for h in host_sentinels)
+    http_noport = tuple(f"http://{h}" for h in host_sentinels)
+    alpha_https_sentinels = tuple(f"https://{h}:443" for h in alpha_sentinels)
+    alpha_http_sentinels = tuple(f"http://{h}:80" for h in alpha_sentinels)
+    alpha_https_noport = tuple(f"https://{h}" for h in alpha_sentinels)
+    alpha_http_noport = tuple(f"http://{h}" for h in alpha_sentinels)
+
+    def matches_any_group(rx, groups):
+        return any(all(rx.fullmatch(s) is not None for s in grp) for grp in groups)
+
+    try:
+        rx_raw = re.compile(_expand_posix_classes(text), re.IGNORECASE)
+    except re.error:
+        return True, "invalid_regex"
+    if matches_any_group(
+        rx_raw,
+        (
+            host_sentinels,
+            alpha_sentinels,
+            ip_sentinels,
+            https_sentinels,
+            http_sentinels,
+            https_noport,
+            http_noport,
+            alpha_https_sentinels,
+            alpha_http_sentinels,
+            alpha_https_noport,
+            alpha_http_noport,
+        ),
+    ):
+        return True, "allow-all"
+
+    if host_part and host_part != text:
+        try:
+            rx_host = re.compile(_expand_posix_classes(host_part), re.IGNORECASE)
+        except re.error:
+            return True, "invalid_regex"
+        if matches_any_group(rx_host, (host_sentinels, alpha_sentinels, ip_sentinels)):
+            return True, "allow-all"
+    return False, ""
+
+strip_warnings = []
+
+def record_strip_warning(section, pattern, reason, stock_default=False):
+    if stock_default and fresh_config and (pattern or "").strip() == ".*" and reason == "allow-all":
+        return
+    clean_pat = (pattern or "").replace("\r", "").replace("\n", "").replace("\t", " ")
+    if reason == "invalid_regex":
+        strip_warnings.append(
+            f"Stripped unparseable/unsupported WOPI/LOK regex pattern '{clean_pat}' from {section} (fail-closed)."
+        )
+    elif reason == "allow-all":
+        strip_warnings.append(
+            f"Stripped allow-all wildcard pattern '{clean_pat}' from {section}."
+        )
+
+def escape_wopi_host(hostname):
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", hostname):
+        raise ValueError(f"Unsafe WOPI hostname: {hostname}")
+    return hostname.replace(".", r"\.")
+
+def pbkdf2_hash_coolwsd(password):
+    # Matches upstream Collabora tools/Config.cpp (AdminConfig defaults:
+    # salt=128 bytes, iterations=10000, dklen=128 bytes, SHA-512).
+    iterations = 10000
+    salt = secrets.token_bytes(128)
+    dk = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, iterations, dklen=128)
+    return f"pbkdf2.sha512.{iterations}.{salt.hex()}.{dk.hex()}"
+
+prev_state = {}
+try:
+    with ManagedConfig(managed_state_path, create_parents=False) as mcfg:
+        mraw = mcfg.read_text()
+        if mraw.strip():
+            loaded = json.loads(mraw)
+            if isinstance(loaded, dict):
+                prev_state = loaded
+except (FileNotFoundError, json.JSONDecodeError):
+    prev_state = {}
+
+prev_managed_hosts = set(
+    str(h) for h in prev_state.get("managed_hosts", []) if isinstance(h, str) and h
+)
+prev_managed_sn = str(prev_state.get("managed_server_name") or "").strip()
+prev_post_allow_managed = bool(prev_state.get("post_allow_managed", False))
+
+with ManagedConfig(config_path, create_parents=False) as cfg:
+    raw = cfg.read_text()
+    if not raw.strip():
+        raise ValueError("coolwsd.xml is missing or empty; refusing to synthesize a fallback configuration")
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    root = ET.fromstring(raw, parser=parser)
+    if root.tag != "config":
+        raise ValueError(f"Unexpected coolwsd.xml root tag: {root.tag}")
+
+    # 1. Loopback-only IPv4 bind (net.proto=IPv4 + net.listen=loopback ensures 127.0.0.1).
+    net = ensure_child(root, "net")
+    set_text_path(root, ["net", "proto"], "IPv4")
+    set_text_path(root, ["net", "listen"], "loopback")
+
+    # 2. Restrict net.post_allow to loopback only on fresh config (or untouched stock RFC1918 defaults).
+    post_allow = net.find("post_allow")
+    existing_post_hosts = [
+        (el.text or "").strip()
+        for el in (post_allow.findall("host") if post_allow is not None else [])
+        if (el.text or "").strip()
+    ]
+    is_stock_post_allow = (
+        bool(existing_post_hosts)
+        and set(existing_post_hosts).issubset(STOCK_POST_ALLOW)
+        and bool(set(existing_post_hosts) & STOCK_RFC1918)
+    )
+    if fresh_config or post_allow is None or (not prev_post_allow_managed and is_stock_post_allow):
+        if post_allow is None:
+            post_allow = ET.SubElement(net, "post_allow", {"desc": "Allow/deny client IP address for POST(REST)."})
+        else:
+            for child in list(post_allow.findall("host")):
+                post_allow.remove(child)
+        h4 = ET.SubElement(post_allow, "host", {"desc": "The IPv4 loopback (localhost) address."})
+        h4.text = "127.0.0.1/32"
+        h6 = ET.SubElement(post_allow, "host", {"desc": "The IPv6 loopback (localhost) address."})
+        h6.text = "::1/128"
+
+    # 3. Ensure net.lok_allow is always present (in 26.04 an absent section allows every host;
+    #    a present section denies all hosts except WOPI hosts/aliases and explicit entries).
+    lok_allow = net.find("lok_allow")
+    if lok_allow is None:
+        lok_allow = ET.SubElement(
+            net,
+            "lok_allow",
+            {"desc": "Allowed hosts as an external data source inside edited files."},
+        )
+    for lok_host in list(lok_allow.findall("host")):
+        should_strip, reason = classify_wopi_pattern(lok_host.text)
+        if should_strip:
+            record_strip_warning("net.lok_allow", lok_host.text, reason)
+            lok_allow.remove(lok_host)
+
+    # 4. TLS terminated at the AetherFlow Apache2 Subdomain Gateway only when a base domain exists.
+    set_text_path(root, ["ssl", "enable"], "false")
+    set_text_path(root, ["ssl", "termination"], "true" if base_domain else "false")
+
+    # 5. External server_name: set on fresh config or when previously empty/installer-managed; preserve custom values.
+    #    When the base domain is removed, clear server_name if it still matches the previously managed value.
+    sn_elem = ensure_child(root, "server_name")
+    existing_sn = (sn_elem.text or "").strip()
+    new_managed_sn = prev_managed_sn
+    if base_domain:
+        desired_sn = f"collabora.{base_domain}"
+        if fresh_config or not existing_sn or (prev_managed_sn and existing_sn == prev_managed_sn):
+            sn_elem.text = desired_sn
+            new_managed_sn = desired_sn
+    else:
+        if prev_managed_sn and existing_sn == prev_managed_sn:
+            sn_elem.text = ""
+        new_managed_sn = ""
+
+    # 6. Storage / WOPI host allow-list: escaped regexes, no loopback entries, single managed group,
+    #    prune stale managed entries, preserve operator groups, strip allow-all wildcards.
+    storage = ensure_child(root, "storage")
+    ensure_child(storage, "filesystem", {"allow": "false"})
+    wopi = ensure_child(storage, "wopi", {"allow": "true"})
+
+    for legacy_host in list(wopi.findall("host")):
+        should_strip, reason = classify_wopi_pattern(legacy_host.text)
+        if should_strip:
+            record_strip_warning("storage.wopi.host", legacy_host.text, reason, stock_default=True)
+            wopi.remove(legacy_host)
+
+    alias_groups = ensure_child(wopi, "alias_groups", {"mode": "groups"})
+    alias_groups.set("mode", "groups")
+
+    for grp in list(alias_groups.findall("group")):
+        host_el = grp.find("host")
+        if host_el is None or not (host_el.text or "").strip():
+            alias_groups.remove(grp)
+            continue
+        htext = host_el.text.strip()
+        hdesc = (host_el.attrib.get("desc") or "").strip()
+        should_strip, reason = classify_wopi_pattern(htext)
+        if should_strip:
+            record_strip_warning("storage.wopi.alias_groups.group.host", htext, reason)
+            alias_groups.remove(grp)
+            continue
+        # Prune previous AetherFlow-managed groups (including legacy loopback/old-domain entries).
+        if htext in prev_managed_hosts or hdesc == "AetherFlow managed WOPI host":
+            alias_groups.remove(grp)
+            continue
+        # Strip any wildcard or unparseable <alias> entries inside preserved operator groups.
+        for alias_el in list(grp.findall("alias")):
+            a_strip, a_reason = classify_wopi_pattern(alias_el.text)
+            if a_strip:
+                record_strip_warning("storage.wopi.alias_groups.group.alias", alias_el.text, a_reason)
+                grp.remove(alias_el)
+
+    managed_hosts = []
+    managed_aliases = []
+    if base_domain:
+        primary_host = f"https://{escape_wopi_host(f'nextcloud.{base_domain}')}:443"
+        local_alias = f"http://{escape_wopi_host('nextcloud.aether.local')}:80"
+        grp = ET.SubElement(alias_groups, "group")
+        host_el = ET.SubElement(grp, "host", {"allow": "true", "desc": "AetherFlow managed WOPI host"})
+        host_el.text = primary_host
+        alias_el = ET.SubElement(grp, "alias", {"desc": "AetherFlow managed WOPI alias"})
+        alias_el.text = local_alias
+        managed_hosts.append(primary_host)
+        managed_aliases.append(local_alias)
+    else:
+        local_host = f"http://{escape_wopi_host('nextcloud.aether.local')}:80"
+        grp = ET.SubElement(alias_groups, "group")
+        host_el = ET.SubElement(grp, "host", {"allow": "true", "desc": "AetherFlow managed WOPI host"})
+        host_el.text = local_host
+        managed_hosts.append(local_host)
+
+    # 7. Admin console: disabled by default on fresh config; preserved when AF_COLLABORA_ENABLE_ADMIN_CONSOLE is unset on update.
+    admin = ensure_child(root, "admin_console")
+    if admin_mode == "enable":
+        set_text_path(root, ["admin_console", "enable"], "true")
+        set_text_path(root, ["admin_console", "enable_pam"], "false")
+        plain_pw = ensure_child(admin, "password")
+        plain_pw.text = ""
+        user_el = ensure_child(admin, "username")
+        sec_el = admin.find("secure_password")
+        has_existing_hash = sec_el is not None and bool((sec_el.text or "").strip())
+        if rotate_admin or not has_existing_hash:
+            if not admin_pass_file:
+                raise ValueError("Admin console enabled without password input file")
+            with open(admin_pass_file, "r", encoding="utf-8") as pfh:
+                admin_pass = pfh.read().rstrip("\r\n")
+            if not admin_pass.strip():
+                raise ValueError("Admin console enabled with empty password")
+            user_el.text = admin_user
+            sec_el = ensure_child(
+                admin,
+                "secure_password",
+                {"desc": "Salt and password hash combination generated using PBKDF2 with SHA512 digest."},
+            )
+            sec_el.text = pbkdf2_hash_coolwsd(admin_pass)
+    elif admin_mode == "disable":
+        set_text_path(root, ["admin_console", "enable"], "false")
+        plain_pw = ensure_child(admin, "password")
+        plain_pw.text = ""
+    elif fresh_config:
+        set_text_path(root, ["admin_console", "enable"], "false")
+        set_text_path(root, ["admin_console", "enable_pam"], "false")
+        plain_pw = ensure_child(admin, "password")
+        plain_pw.text = ""
+
+    # 8. Fresh-config-only defaults (never clobber operator customizations on update/reinstall).
+    if fresh_config:
+        set_text_path(root, ["fetch_update_check"], "0")
+        set_text_path(root, ["allow_update_popup"], "false")
+        set_text_path(root, ["home_mode", "enable"], "true")
+        feedback = root.find("feedback")
+        if feedback is not None:
+            show_el = feedback.find("show")
+            if show_el is not None:
+                show_el.text = "false"
+        set_text_path(root, ["languagetool", "enabled"], "false")
+        set_text_path(root, ["deepl", "enabled"], "false")
+        remote_font = root.find("remote_font_config")
+        if remote_font is not None:
+            url_el = remote_font.find("url")
+            if url_el is not None:
+                url_el.text = ""
+        if low_mem_host:
+            set_text_path(root, ["num_prespawn_children"], "1")
+
+    if hasattr(ET, "indent"):
+        ET.indent(root, space="    ")
+    xml_out = '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+    cfg.write_text(xml_out, 0o600)
+
+with ManagedConfig(managed_state_path, create_parents=True) as mcfg:
+    state_doc = {
+        "version": 1,
+        "managed_hosts": managed_hosts,
+        "managed_aliases": managed_aliases,
+        "managed_server_name": new_managed_sn,
+        "post_allow_managed": True,
+    }
+    mcfg.write_text(json.dumps(state_doc, indent=2, sort_keys=True) + "\n", 0o600)
+
+for msg in strip_warnings:
+    print(f"WARN\t{msg}")
+PYEOF
+)"
+if [[ -n "${XML_CONFIG_OUT}" ]]; then
+    while IFS=$'\t' read -r _xk _xmsg; do
+        if [[ "${_xk}" == "WARN" && -n "${_xmsg}" ]]; then
+            print_warn "${_xmsg}"
+        fi
+    done <<< "${XML_CONFIG_OUT}"
+fi
+
+if [[ -n "${ADMIN_PASS_TMP_DIR}" && -d "${ADMIN_PASS_TMP_DIR}" && ! -L "${ADMIN_PASS_TMP_DIR}" ]]; then
+    rm -rf -- "${ADMIN_PASS_TMP_DIR}"
+    ADMIN_PASS_TMP_DIR=""
+elif [[ -n "${ADMIN_PASS_INPUT_FILE}" && "${ADMIN_PASS_INPUT_FILE}" != "${ADMIN_PASS_FILE}" ]]; then
+    rm -f -- "${ADMIN_PASS_INPUT_FILE}"
+fi
+
+COOL_USER="cool"
+COOL_GROUP="cool"
+if id -u "${COOL_USER}" >/dev/null 2>&1; then
+    COOL_GROUP="$(id -gn "${COOL_USER}" 2>/dev/null || printf '%s' "${COOL_USER}")"
+    chown -h "${COOL_USER}:${COOL_GROUP}" "${CONFIG_FILE}"
+fi
+
+# Configure systemd drop-in so coolwsd listens on the AetherFlow allocated port.
+VENDOR_EXEC_START="$(detect_vendor_coolwsd_execstart)"
+mkdir -p -m 0755 "${DROPIN_DIR}"
+write_config_file "${PORT_DROPIN}" 0644 <<EOF
+# Managed by AetherFlow Collabora Online installer
+[Service]
+ExecStart=
+ExecStart=${VENDOR_EXEC_START} --port=${APP_PORT}
+EOF
+
+printf '%s\n' "${APP_PORT}" | write_config_file "${PORT_RECEIPT}" 0640
+
+INSTALLED_VER="$(LC_ALL=C resolve_installed_apt_package_version coolwsd)"
+queue_app_version "${VERSION_RECEIPT}" "${INSTALLED_VER}"
+
+report_progress 80 "Enabling and starting ${SERVICE_UNIT} on 127.0.0.1:${APP_PORT}..."
+if [[ "${COOLWSD_RUNTIME_MASKED}" == true ]]; then
+    af_logged systemctl unmask --runtime "${SERVICE_UNIT}"
+    COOLWSD_RUNTIME_MASKED=false
+fi
+af_logged systemctl daemon-reload
+af_logged systemctl enable "${SERVICE_UNIT}"
+af_logged systemctl restart "${SERVICE_UNIT}"
+
+report_progress 88 "Waiting for ${APP_NAME} WOPI discovery readiness on 127.0.0.1:${APP_PORT}..."
+wait_for_collabora_ready "${SERVICE_UNIT}" "${APP_PORT}"
+
+commit_app_versions
+write_lock "${PACKAGE_NAME}"
+
+if [[ "${GENERATED_ADMIN_PASS}" == true ]]; then
+    print_info "Collabora admin console password stored at ${ADMIN_PASS_FILE} (mode 0600)."
+fi
+
+report_progress 94 "Checking optional Nextcloud Office (richdocuments) integration..."
+if ! configure_nextcloud_integration "${BASE_DOMAIN}"; then
+    print_warn "Optional Nextcloud integration encountered an error; Collabora Online installation remains active and committed."
+fi
+
+report_progress 100 "${APP_NAME} installed and ready on 127.0.0.1:${APP_PORT}."
+log_info "${PACKAGE_NAME} installed successfully (port=${APP_PORT}, version=${INSTALLED_VER}, base_domain=${BASE_DOMAIN:-none})"

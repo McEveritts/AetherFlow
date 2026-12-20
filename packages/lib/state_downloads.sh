@@ -877,10 +877,20 @@ download_file() {
     local source_url="$1" file_path="$2" app_id="${3:-${PACKAGE_NAME:-}}"
     local -a proto_args=()
     [[ "$source_url" == https://* ]] && proto_args=(--proto '=https' --proto-redir '=https')
+    # Multi-GB release assets (e.g. Ollama runtimes) may set AF_DOWNLOAD_MAX_TIME (seconds, 300-14400).
+    local max_time="${AF_DOWNLOAD_MAX_TIME:-300}"
+    if [[ ! "$max_time" =~ ^[0-9]{3,5}$ ]] || (( 10#$max_time < 300 || 10#$max_time > 14400 )); then
+        max_time=300
+    fi
+    max_time=$((10#$max_time))
+    # curl resets --max-time on every retry and retries timeouts, so a budgeted
+    # download also caps the retry window: no new attempt starts after max_time.
+    local -a retry_args=(--retry 3)
+    [[ -n "${AF_DOWNLOAD_MAX_TIME:-}" ]] && retry_args+=(--retry-max-time "$max_time")
     if declare -F curl >/dev/null; then
-        curl "${proto_args[@]}" -fsSL --retry 3 --connect-timeout 10 --max-time 300 "$source_url" -o "$file_path" || return $?
+        curl "${proto_args[@]}" -fsSL "${retry_args[@]}" --connect-timeout 10 --max-time "$max_time" "$source_url" -o "$file_path" || return $?
     else
-        download_file --transport "${proto_args[@]}" -fsSL --retry 3 --connect-timeout 10 --max-time 300 "$source_url" -o "$file_path" || return $?
+        download_file --transport "${proto_args[@]}" -fsSL "${retry_args[@]}" --connect-timeout 10 --max-time "$max_time" "$source_url" -o "$file_path" || return $?
     fi
     if ! verify_download_sha256 "$file_path" "$app_id" "$source_url" "${4:-}"; then
         print_error "Refusing unverified download from $source_url"

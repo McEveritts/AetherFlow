@@ -383,3 +383,32 @@ fn test_canonical_update_source_key_and_persistence_scrub_secrets() {
         }
     }
 }
+
+#[test]
+fn sshwifty_beta_prebuild_tags_are_selected_by_beta_channel_and_ordered() {
+    // Upstream nirui/sshwifty only publishes `<semver>-beta-release-prebuild` tags.
+    assert!(!tag_allowed_by_channel(
+        "0.4.15-beta-release-prebuild",
+        "stable"
+    ));
+    assert!(tag_allowed_by_channel(
+        "0.4.15-beta-release-prebuild",
+        "beta"
+    ));
+    assert!(tag_allowed_by_channel(
+        "v0.4.15-beta-release-prebuild",
+        "beta"
+    ));
+    assert!(is_remote_version_newer(
+        "0.4.14-beta-release-prebuild",
+        "0.4.15-beta-release-prebuild"
+    ));
+    assert!(!is_remote_version_newer(
+        "0.4.15-beta-release-prebuild",
+        "0.4.15-beta-release-prebuild"
+    ));
+    assert!(!is_remote_version_newer(
+        "0.4.15-beta-release-prebuild",
+        "0.4.9-beta-release-prebuild"
+    ));
+}

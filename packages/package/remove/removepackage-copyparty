@@ -1,0 +1,84 @@
+#!/bin/bash
+#
+# [AetherFlow Remove Script - copyparty]
+# Stops and removes af-copyparty.service and /opt/copyparty while retaining
+# configuration, user data, and the system account unless DELETE_DATA=true.
+#
+set -euo pipefail
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-copyparty.log}"
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="copyparty"
+APP_LABEL="copyparty"
+SERVICE_UNIT="af-copyparty.service"
+APP_USER="copyparty"
+INSTALL_DIR="/opt/copyparty"
+DATA_DIR="/var/lib/copyparty"
+CONFIG_DIR="/etc/copyparty"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+log_info "Starting ${APP_LABEL} removal (DELETE_DATA=${DELETE_DATA:-false})..."
+report_progress 15 "Stopping and removing ${SERVICE_UNIT}..."
+purge_systemd_unit "$SERVICE_UNIT"
+
+report_progress 50 "Removing ${APP_LABEL} virtualenv and binaries..."
+safe_rm_rf "$INSTALL_DIR"
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 75 "Purging ${APP_LABEL} data, configuration, backups, and system user..."
+    log_info "DELETE_DATA=true: Purging ${DATA_DIR}, ${CONFIG_DIR}, backups, and user ${APP_USER}."
+    safe_rm_rf "$DATA_DIR"
+    safe_rm_rf "$CONFIG_DIR"
+    if declare -F purge_app_archive_backups >/dev/null 2>&1; then
+        purge_app_archive_backups "$PACKAGE_NAME" "$INSTALL_DIR"
+    fi
+    if declare -F purge_app_backups >/dev/null 2>&1; then
+        purge_app_backups "$PACKAGE_NAME"
+    fi
+    recovery_root="/var/backups/aetherflow-recovery"
+    if declare -F af_resolve_recovery_root >/dev/null 2>&1; then
+        recovery_root="$(af_resolve_recovery_root)"
+    fi
+    if [[ -d "$recovery_root" && ! -L "$recovery_root" ]]; then
+        for rec_dir in "${recovery_root}/af-${PACKAGE_NAME}-"*; do
+            [[ -e "$rec_dir" && ! -L "$rec_dir" ]] || continue
+            safe_rm_rf "$rec_dir"
+        done
+    fi
+    purge_system_user "$APP_USER"
+else
+    report_progress 75 "Retaining ${APP_LABEL} data and configuration..."
+    log_info "Retaining ${DATA_DIR}, ${CONFIG_DIR}, and user ${APP_USER} (DELETE_DATA!=true)."
+fi
+
+report_progress 90 "Updating installation lock state..."
+remove_lock "$PACKAGE_NAME"
+
+report_progress 100 "${APP_LABEL} removed."
+log_info "${PACKAGE_NAME} removed successfully."

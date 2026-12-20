@@ -485,6 +485,7 @@ fn managed_apache_vhost_routes_protected_apps_through_the_gateway() {
         "netdata",
         "autoscan",
         "mopidy",
+        "metube",
     ] {
         let req = af_models::RunnerApacheVhostRequest {
             app_name: app.into(),
@@ -547,6 +548,33 @@ fn managed_apache_vhost_routes_protected_apps_through_the_gateway() {
             );
         }
     }
+    // PufferPanel only marks `puffer_auth` Secure when it terminates TLS itself, so
+    // TLS vhosts add the flag (once, also when re-rendered from the existing vhost).
+    let pufferpanel = af_models::RunnerApacheVhostRequest {
+        app_name: "pufferpanel".into(),
+        listen_port: 8466,
+        public_domain: Some(domain.into()),
+        external_access_enabled: true,
+        tls_enabled: true,
+        ..Default::default()
+    };
+    let body =
+        render_managed_apache_vhost(&pufferpanel, domain, false, &options, Some(&root), &[], &[])
+            .unwrap();
+    let (_, tls) = body.split_once("<VirtualHost *:443>").unwrap();
+    let cookie_rule = r#"Header edit* Set-Cookie "^((?!.*;\s*[Ss]ecure).*)$" "$1; Secure""#;
+    assert_eq!(tls.matches(cookie_rule).count(), 1);
+    let rerendered = render_managed_apache_vhost(
+        &pufferpanel,
+        domain,
+        false,
+        &options,
+        Some(&root),
+        &[&body],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rerendered, body);
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -1,0 +1,1883 @@
+#!/bin/bash
+# AetherFlow Package Installer: MediaMTX
+# HLS Gateway Port: 8501 (loopback); API Port: 8502 (loopback)
+# Protocol Ports (loopback by default; opt-in via AF_MEDIAMTX_EXPOSE):
+#   RTSP 8554/tcp (TCP transport only), RTMP 1936/tcp, SRT 8890/udp,
+#   WebRTC (disabled unless exposed) HTTP 127.0.0.1:8503 + ICE UDP 8189/udp
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="mediamtx"
+SERVICE_NAME="af-mediamtx"
+APP_DIR="/opt/mediamtx"
+APP_BINARY="${APP_DIR}/mediamtx"
+STATE_DIR="/var/lib/mediamtx"
+CONFIG_DIR="/etc/mediamtx"
+CONFIG_FILE="${CONFIG_DIR}/mediamtx.yml"
+ENV_FILE="${CONFIG_DIR}/mediamtx.env"
+CREDS_FILE="${CONFIG_DIR}/credentials"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+GITHUB_REPOSITORY="bluenviron/mediamtx"
+MIN_SUPPORTED_VERSION="1.22.0"
+
+DEFAULT_HLS_PORT=8501
+DEFAULT_API_PORT=8502
+DEFAULT_WEBRTC_HTTP_PORT=8503
+DEFAULT_RTSP_PORT=8554
+DEFAULT_RTMP_PORT=1936
+DEFAULT_SRT_PORT=8890
+DEFAULT_WEBRTC_UDP_PORT=8189
+
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+for _path in "$APP_DIR" "$STATE_DIR" "$CONFIG_DIR"; do
+    if [[ -L "$_path" ]]; then
+        print_error "Refusing symlinked MediaMTX path: ${_path}"
+        exit 1
+    fi
+    if [[ -e "$_path" && ! -d "$_path" ]]; then
+        print_error "Refusing non-directory MediaMTX path: ${_path}"
+        exit 1
+    fi
+done
+
+validate_config_paths \
+    "${APP_DIR}/.af-version" \
+    "${STATE_DIR}/.af-state-check" \
+    "$CONFIG_FILE" \
+    "$ENV_FILE" \
+    "$CREDS_FILE" \
+    "$UNIT_PATH"
+
+valid_unprivileged_port() {
+    local val="${1:-}"
+    [[ "$val" != *$'\n'* && "$val" != *$'\r'* && "$val" =~ ^[1-9][0-9]{3,4}$ ]] \
+        && (( 10#$val >= 1024 && 10#$val <= 65535 ))
+}
+
+read_kv_file_value() {
+    local file="$1" key="$2" line=""
+    [[ -f "$file" && ! -L "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == "${key}="* ]] || continue
+        printf '%s\n' "${line#*=}"
+        return 0
+    done < "$file"
+}
+
+kv_file_has_key() {
+    local file="$1" key="$2" line=""
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == "${key}="* ]] && return 0
+    done < "$file"
+    return 1
+}
+
+read_env_file_value() {
+    # Matches af-runner's auxiliary_listener_reserved_ports parsing:
+    # last occurrence wins; optional leading 'export '; optional surrounding single/double quotes.
+    local file="$1" key="$2" line="" trimmed="" val="" found=false
+    [[ -f "$file" && ! -L "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        [[ -n "$trimmed" && "$trimmed" != \#* ]] || continue
+        if [[ "$trimmed" == export[[:space:]]* ]]; then
+            trimmed="${trimmed#export}"
+            trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+        fi
+        [[ "$trimmed" == "${key}="* ]] || continue
+        val="${trimmed#*=}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        if (( ${#val} >= 2 )); then
+            if [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]] || [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+                val="${val:1:${#val}-2}"
+                val="${val#"${val%%[![:space:]]*}"}"
+                val="${val%"${val##*[![:space:]]}"}"
+            fi
+        fi
+        found=true
+    done < "$file"
+    if [[ "$found" == true ]]; then
+        printf '%s\n' "$val"
+    fi
+}
+
+mediamtx_compute_fw_ports_from_env_file() {
+    local env_path="$1"
+    MTX_COMPUTED_FW_PORTS=()
+    [[ -f "$env_path" && ! -L "$env_path" ]] || return 0
+    local expose_val rtsp_p rtmp_p srt_p webrtc_udp_p tok raw_tok
+    local ex_rtsp=false ex_rtmp=false ex_srt=false ex_webrtc=false
+    expose_val="$(read_env_file_value "$env_path" AF_MEDIAMTX_EXPOSE)"
+    [[ -n "$expose_val" && "$expose_val" != *$'\n'* && "$expose_val" != *$'\r'* ]] || return 0
+    rtsp_p="$(read_env_file_value "$env_path" AF_MEDIAMTX_RTSP_PORT)"
+    rtmp_p="$(read_env_file_value "$env_path" AF_MEDIAMTX_RTMP_PORT)"
+    srt_p="$(read_env_file_value "$env_path" AF_MEDIAMTX_SRT_PORT)"
+    webrtc_udp_p="$(read_env_file_value "$env_path" AF_MEDIAMTX_WEBRTC_UDP_PORT)"
+    rtsp_p="${rtsp_p:-$DEFAULT_RTSP_PORT}"
+    rtmp_p="${rtmp_p:-$DEFAULT_RTMP_PORT}"
+    srt_p="${srt_p:-$DEFAULT_SRT_PORT}"
+    webrtc_udp_p="${webrtc_udp_p:-$DEFAULT_WEBRTC_UDP_PORT}"
+    local -a tokens=()
+    IFS=',' read -r -a tokens <<< "$expose_val"
+    for raw_tok in "${tokens[@]}"; do
+        tok="${raw_tok#"${raw_tok%%[![:space:]]*}"}"
+        tok="${tok%"${tok##*[![:space:]]}"}"
+        tok="${tok,,}"
+        case "$tok" in
+            rtsp) ex_rtsp=true ;;
+            rtmp) ex_rtmp=true ;;
+            srt) ex_srt=true ;;
+            webrtc) ex_webrtc=true ;;
+        esac
+    done
+    if [[ "$ex_rtsp" == true ]] && valid_unprivileged_port "$rtsp_p"; then
+        MTX_COMPUTED_FW_PORTS+=("${rtsp_p}/tcp")
+    fi
+    if [[ "$ex_rtmp" == true ]] && valid_unprivileged_port "$rtmp_p"; then
+        MTX_COMPUTED_FW_PORTS+=("${rtmp_p}/tcp")
+    fi
+    if [[ "$ex_srt" == true ]] && valid_unprivileged_port "$srt_p"; then
+        MTX_COMPUTED_FW_PORTS+=("${srt_p}/udp")
+    fi
+    if [[ "$ex_webrtc" == true ]] && valid_unprivileged_port "$webrtc_udp_p"; then
+        MTX_COMPUTED_FW_PORTS+=("${webrtc_udp_p}/udp")
+    fi
+}
+
+# Resolve effective HLS port: explicit env overrides persisted mediamtx.env (and legacy mediamtx.yml hlsAddress).
+if [[ -n "${AF_APP_PORT:-}" ]]; then
+    APP_PORT="$AF_APP_PORT"
+elif [[ -n "${AETHERFLOW_APP_PORT:-}" ]]; then
+    APP_PORT="$AETHERFLOW_APP_PORT"
+else
+    APP_PORT="$(read_env_file_value "$ENV_FILE" AF_APP_PORT)"
+    if [[ -z "$APP_PORT" && -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
+        APP_PORT="$(python3 -I - "$CONFIG_FILE" <<'PYEOF' 2>/dev/null || true
+import sys, yaml
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh.read(4 * 1024 * 1024))
+except Exception:
+    raise SystemExit(0)
+if isinstance(data, dict):
+    addr = str(data.get("hlsAddress") or "").strip()
+    if ":" in addr:
+        port = addr.rsplit(":", 1)[1].strip()
+        if port.isdigit():
+            print(port)
+PYEOF
+        )"
+    fi
+    APP_PORT="${APP_PORT:-$DEFAULT_HLS_PORT}"
+fi
+
+if ! valid_unprivileged_port "$APP_PORT"; then
+    print_error "AF_APP_PORT must be a canonical port between 1024 and 65535 without leading zeros (got: ${APP_PORT})."
+    exit 1
+fi
+export AF_APP_PORT="$APP_PORT"
+
+API_PORT="${AF_MEDIAMTX_API_PORT:-$(read_env_file_value "$ENV_FILE" AF_MEDIAMTX_API_PORT)}"
+API_PORT="${API_PORT:-$DEFAULT_API_PORT}"
+WEBRTC_HTTP_PORT="${AF_MEDIAMTX_WEBRTC_HTTP_PORT:-$(read_env_file_value "$ENV_FILE" AF_MEDIAMTX_WEBRTC_HTTP_PORT)}"
+WEBRTC_HTTP_PORT="${WEBRTC_HTTP_PORT:-$DEFAULT_WEBRTC_HTTP_PORT}"
+RTSP_PORT="${AF_MEDIAMTX_RTSP_PORT:-$(read_env_file_value "$ENV_FILE" AF_MEDIAMTX_RTSP_PORT)}"
+RTSP_PORT="${RTSP_PORT:-$DEFAULT_RTSP_PORT}"
+RTMP_PORT="${AF_MEDIAMTX_RTMP_PORT:-$(read_env_file_value "$ENV_FILE" AF_MEDIAMTX_RTMP_PORT)}"
+RTMP_PORT="${RTMP_PORT:-$DEFAULT_RTMP_PORT}"
+SRT_PORT="${AF_MEDIAMTX_SRT_PORT:-$(read_env_file_value "$ENV_FILE" AF_MEDIAMTX_SRT_PORT)}"
+SRT_PORT="${SRT_PORT:-$DEFAULT_SRT_PORT}"
+WEBRTC_UDP_PORT="${AF_MEDIAMTX_WEBRTC_UDP_PORT:-$(read_env_file_value "$ENV_FILE" AF_MEDIAMTX_WEBRTC_UDP_PORT)}"
+WEBRTC_UDP_PORT="${WEBRTC_UDP_PORT:-$DEFAULT_WEBRTC_UDP_PORT}"
+
+for _port_pair in \
+    "AF_MEDIAMTX_API_PORT:${API_PORT}" \
+    "AF_MEDIAMTX_WEBRTC_HTTP_PORT:${WEBRTC_HTTP_PORT}" \
+    "AF_MEDIAMTX_RTSP_PORT:${RTSP_PORT}" \
+    "AF_MEDIAMTX_RTMP_PORT:${RTMP_PORT}" \
+    "AF_MEDIAMTX_SRT_PORT:${SRT_PORT}" \
+    "AF_MEDIAMTX_WEBRTC_UDP_PORT:${WEBRTC_UDP_PORT}"; do
+    _pname="${_port_pair%%:*}"
+    _pval="${_port_pair#*:}"
+    if ! valid_unprivileged_port "$_pval"; then
+        print_error "${_pname} must be a canonical port between 1024 and 65535 without leading zeros (got: ${_pval})."
+        exit 1
+    fi
+done
+
+# Ensure no TCP ports collide with each other and no UDP ports collide with each other.
+_tcp_ports=("$APP_PORT" "$API_PORT" "$WEBRTC_HTTP_PORT" "$RTSP_PORT" "$RTMP_PORT")
+for ((_i = 0; _i < ${#_tcp_ports[@]}; _i++)); do
+    for ((_j = _i + 1; _j < ${#_tcp_ports[@]}; _j++)); do
+        if (( 10#${_tcp_ports[$_i]} == 10#${_tcp_ports[$_j]} )); then
+            print_error "MediaMTX TCP ports must be distinct (duplicate port: ${_tcp_ports[$_i]})."
+            exit 1
+        fi
+    done
+done
+if (( 10#$SRT_PORT == 10#$WEBRTC_UDP_PORT )); then
+    print_error "MediaMTX UDP ports (SRT and WebRTC ICE) must be distinct (duplicate port: ${SRT_PORT})."
+    exit 1
+fi
+
+# Resolve exposure opt-in: unset inherits persisted setting from mediamtx.env;
+# an explicit value (including empty string "") replaces the persisted choice.
+EXPOSE_RAW="${AF_MEDIAMTX_EXPOSE-$(read_env_file_value "$ENV_FILE" AF_MEDIAMTX_EXPOSE)}"
+if [[ "$EXPOSE_RAW" == *$'\n'* || "$EXPOSE_RAW" == *$'\r'* ]]; then
+    print_error "AF_MEDIAMTX_EXPOSE must be a single-line comma-separated subset of: rtsp,rtmp,srt,webrtc."
+    exit 1
+fi
+EXPOSE_RTSP=false
+EXPOSE_RTMP=false
+EXPOSE_SRT=false
+EXPOSE_WEBRTC=false
+_expose_trimmed="${EXPOSE_RAW#"${EXPOSE_RAW%%[![:space:]]*}"}"
+_expose_trimmed="${_expose_trimmed%"${_expose_trimmed##*[![:space:]]}"}"
+if [[ -n "$_expose_trimmed" ]]; then
+    IFS=',' read -r -a _expose_tokens <<< "$_expose_trimmed"
+    for _raw_tok in "${_expose_tokens[@]}"; do
+        _tok="${_raw_tok#"${_raw_tok%%[![:space:]]*}"}"
+        _tok="${_tok%"${_tok##*[![:space:]]}"}"
+        _tok="${_tok,,}"
+        case "$_tok" in
+            rtsp) EXPOSE_RTSP=true ;;
+            rtmp) EXPOSE_RTMP=true ;;
+            srt) EXPOSE_SRT=true ;;
+            webrtc) EXPOSE_WEBRTC=true ;;
+            *)
+                print_error "Invalid AF_MEDIAMTX_EXPOSE protocol '${_tok}' (allowed comma list subset of: rtsp,rtmp,srt,webrtc)."
+                exit 1
+                ;;
+        esac
+    done
+fi
+_expose_list=()
+[[ "$EXPOSE_RTSP" == true ]] && _expose_list+=("rtsp")
+[[ "$EXPOSE_RTMP" == true ]] && _expose_list+=("rtmp")
+[[ "$EXPOSE_SRT" == true ]] && _expose_list+=("srt")
+[[ "$EXPOSE_WEBRTC" == true ]] && _expose_list+=("webrtc")
+EXPOSE_CANONICAL="$(IFS=','; printf '%s' "${_expose_list[*]-}")"
+
+# Resolve anonymous loopback reader setting (default 1 = loopback-anonymous read/playback;
+# set AF_MEDIAMTX_ANON_READ=0 to require viewer/custom credentials even from loopback).
+ANON_READ_RAW="${AF_MEDIAMTX_ANON_READ-$(read_env_file_value "$ENV_FILE" AF_MEDIAMTX_ANON_READ)}"
+if [[ "$ANON_READ_RAW" == *$'\n'* || "$ANON_READ_RAW" == *$'\r'* ]]; then
+    print_error "AF_MEDIAMTX_ANON_READ must be 0 or 1 (single-line)."
+    exit 1
+fi
+_anon_trimmed="${ANON_READ_RAW#"${ANON_READ_RAW%%[![:space:]]*}"}"
+_anon_trimmed="${_anon_trimmed%"${_anon_trimmed##*[![:space:]]}"}"
+_anon_trimmed="${_anon_trimmed,,}"
+case "${_anon_trimmed:-1}" in
+    1|true|yes|on)
+        ANON_READ=true
+        ANON_READ_CANONICAL="1"
+        ;;
+    0|false|no|off)
+        ANON_READ=false
+        ANON_READ_CANONICAL="0"
+        ;;
+    *)
+        print_error "Invalid AF_MEDIAMTX_ANON_READ value '${ANON_READ_RAW}' (expected 0 or 1)."
+        exit 1
+        ;;
+esac
+
+# Compute desired firewall port set up front.
+MTX_FW_PORTS=()
+[[ "$EXPOSE_RTSP" == true ]] && MTX_FW_PORTS+=("${RTSP_PORT}/tcp")
+[[ "$EXPOSE_RTMP" == true ]] && MTX_FW_PORTS+=("${RTMP_PORT}/tcp")
+[[ "$EXPOSE_SRT" == true ]] && MTX_FW_PORTS+=("${SRT_PORT}/udp")
+[[ "$EXPOSE_WEBRTC" == true ]] && MTX_FW_PORTS+=("${WEBRTC_UDP_PORT}/udp")
+
+MTX_HAD_LOCK=false
+if has_lock "$PACKAGE_NAME"; then
+    MTX_HAD_LOCK=true
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME} (${AF_PACKAGE_ACTION:-install})..."
+if [[ "$ANON_READ" == false ]]; then
+    print_warning "AF_MEDIAMTX_ANON_READ=0 disables browser/gateway HLS playback at https://mediamtx.<domain> because the AetherFlow external gateway strips the Authorization header; direct/loopback clients and internal mediamtx.aether.local clients authenticating with viewer or custom credentials still work."
+fi
+if [[ "$MTX_HAD_LOCK" == true ]]; then
+    log_info "Updating or reinstalling MediaMTX; existing configuration, operator paths, and credentials are retained."
+elif [[ -z "${AF_MEDIAMTX_EXPOSE+x}" && -f "$ENV_FILE" && ! -L "$ENV_FILE" && ${#MTX_FW_PORTS[@]} -gt 0 ]]; then
+    _retained_ports_csv="$(IFS=', '; printf '%s' "${MTX_FW_PORTS[*]}")"
+    print_warning "Retained ${ENV_FILE} requests exposing MediaMTX ports (${_retained_ports_csv}); these firewall ports will be reopened after readiness. Set AF_MEDIAMTX_EXPOSE=\"\" to keep loopback-only."
+    report_progress 5 "WARNING: Retained configuration will reopen MediaMTX firewall ports: ${_retained_ports_csv}."
+fi
+
+# Resolve gateway origin for hlsAllowOrigins (strict fallback to empty list if unavailable).
+BASE_DOMAIN=""
+if declare -F get_base_domain >/dev/null 2>&1; then
+    BASE_DOMAIN="$(get_base_domain 2>/dev/null || true)"
+    BASE_DOMAIN="${BASE_DOMAIN%%$'\n'*}"
+    BASE_DOMAIN="${BASE_DOMAIN%$'\r'}"
+    BASE_DOMAIN="${BASE_DOMAIN#"${BASE_DOMAIN%%[![:space:]]*}"}"
+    BASE_DOMAIN="${BASE_DOMAIN%"${BASE_DOMAIN##*[![:space:]]}"}"
+fi
+HLS_ALLOW_ORIGIN=""
+if [[ -n "$BASE_DOMAIN" && "$BASE_DOMAIN" == *.* && "${BASE_DOMAIN,,}" != "localhost" \
+    && "$BASE_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+    HLS_ALLOW_ORIGIN="https://mediamtx.${BASE_DOMAIN}"
+fi
+
+report_progress 10 "Installing dependencies for MediaMTX..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar ca-certificates python3 python3-yaml iproute2
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) MTX_ARCH="linux_amd64" ;;
+    arm64) MTX_ARCH="linux_arm64" ;;
+    armhf) MTX_ARCH="linux_armv7" ;;
+    *) print_error "Unsupported architecture for MediaMTX: ${ARCH}"; exit 1 ;;
+esac
+
+report_progress 25 "Resolving MediaMTX release (${MTX_ARCH})..."
+MTX_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}")"
+MTX_VERSION="${MTX_VERSION#[vV]}"
+if [[ ! "$MTX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+    print_error "Invalid MediaMTX release version resolved: ${MTX_VERSION:-empty}"
+    exit 1
+fi
+if dpkg --compare-versions "$MTX_VERSION" lt "$MIN_SUPPORTED_VERSION"; then
+    print_error "MediaMTX version ${MTX_VERSION} is below minimum supported version ${MIN_SUPPORTED_VERSION}."
+    exit 1
+fi
+
+# Refuse downgrades before downloading or stopping the running service.
+if [[ -e "${APP_DIR}/.af-version" || -L "${APP_DIR}/.af-version" ]]; then
+    write_app_version "${APP_DIR}/.af-version" "${MTX_VERSION}" --check
+fi
+
+MTX_TAG="v${MTX_VERSION}"
+MTX_ASSET="mediamtx_${MTX_TAG}_${MTX_ARCH}.tar.gz"
+MTX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${MTX_TAG}/${MTX_ASSET}"
+
+RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${MTX_TAG}" 2>/dev/null || true)"
+export RELEASE_JSON
+
+report_progress 40 "Downloading and verifying MediaMTX ${MTX_VERSION}..."
+TMP_WORK=""
+TMP_STAGE=""
+TMP_VALIDATE_DIR=""
+TMP_CANDIDATE_CFG=""
+
+MTX_CREATED_USER=false
+MTX_CREATED_GROUP=false
+MTX_CREATED_STATE_DIR=false
+MTX_CREATED_CONFIG_DIR=false
+MTX_FW_TOUCHED=false
+
+mediamtx_cleanup_created_user() {
+    if [[ "${MTX_CREATED_USER:-false}" == true ]]; then
+        if [[ "${MTX_CREATED_GROUP:-false}" == true ]]; then
+            purge_system_user "mediamtx" --force || true
+        else
+            userdel mediamtx >/dev/null 2>&1 || true
+        fi
+        MTX_CREATED_USER=false
+        MTX_CREATED_GROUP=false
+    fi
+}
+
+mediamtx_cleanup_scratch() {
+    rm -rf -- "${TMP_WORK:-}" "${TMP_VALIDATE_DIR:-}" "${TMP_STAGE:-}"
+    if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
+        mediamtx_cleanup_created_user
+    fi
+}
+
+mediamtx_rollback_cleanup() {
+    local ok=true
+    rm -rf -- "${TMP_WORK:-}" "${TMP_VALIDATE_DIR:-}" "${TMP_STAGE:-}"
+    if [[ "${MTX_FW_TOUCHED:-false}" == true ]]; then
+        if [[ "${MTX_HAD_LOCK:-false}" == true ]]; then
+            mediamtx_compute_fw_ports_from_env_file "$ENV_FILE"
+            if (( ${#MTX_COMPUTED_FW_PORTS[@]} > 0 )); then
+                af_firewall_sync_package_ports "${PACKAGE_NAME}" "${MTX_COMPUTED_FW_PORTS[@]}" || ok=false
+            else
+                af_firewall_close_package "${PACKAGE_NAME}" || ok=false
+            fi
+        else
+            af_firewall_close_package "${PACKAGE_NAME}" || ok=false
+        fi
+    fi
+    if [[ "${MTX_CREATED_CONFIG_DIR:-false}" == true && -d "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]]; then
+        safe_rm_rf "$CONFIG_DIR" || ok=false
+    fi
+    if [[ "${MTX_CREATED_STATE_DIR:-false}" == true && -d "$STATE_DIR" && ! -L "$STATE_DIR" ]]; then
+        safe_rm_rf "$STATE_DIR" || ok=false
+    fi
+    mediamtx_cleanup_created_user
+    if [[ "${AF_ARCHIVE_ORIGINAL_PRESENT:-false}" != true && -n "${AF_ARCHIVE_BACKUP:-}" && -d "$AF_ARCHIVE_BACKUP" && ! -L "$AF_ARCHIVE_BACKUP" ]]; then
+        if [[ ! -e "$AF_ARCHIVE_BACKUP/app" && ! -e "$AF_ARCHIVE_BACKUP/unit" && ! -e "$AF_ARCHIVE_BACKUP/data-0" && ! -e "$AF_ARCHIVE_BACKUP/data-1" ]]; then
+            rm -rf -- "$AF_ARCHIVE_BACKUP"
+        fi
+    fi
+    [[ "$ok" == true ]]
+}
+
+# Arm cleanup traps BEFORE creating scratch directories, validation dir, or system user.
+trap mediamtx_cleanup_scratch EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+TMP_WORK="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/mediamtx-work-XXXXXX")"
+chmod 0700 "$TMP_WORK"
+TMP_DL="${TMP_WORK}/dl"
+mkdir -m 0700 "$TMP_DL"
+TMP_TAR="${TMP_DL}/${MTX_ASSET}"
+TMP_CHECKSUMS="${TMP_DL}/checksums.sha256"
+TMP_EXTRACT="${TMP_WORK}/extract"
+mkdir -m 0700 "$TMP_EXTRACT"
+TMP_STAGE="${TMP_WORK}/stage"
+mkdir -m 0755 "$TMP_STAGE"
+
+CHECKSUMS_META=""
+if [[ -n "$RELEASE_JSON" ]]; then
+    CHECKSUMS_META="$(AF_RELEASE_JSON="$RELEASE_JSON" python3 -I - <<'PYEOF' || true
+import json, os
+try:
+    release = json.loads(os.environ.get("AF_RELEASE_JSON", ""))
+except ValueError:
+    raise SystemExit(0)
+for asset in release.get("assets", []):
+    name = str(asset.get("name", ""))
+    if name == "checksums.sha256":
+        url = str(asset.get("browser_download_url", ""))
+        digest = str(asset.get("digest", "") or "")
+        if url.startswith("https://") and "\n" not in url and "\r" not in url:
+            print(url)
+            print(digest)
+            break
+PYEOF
+    )"
+fi
+
+CHECKSUMS_URL=""
+CHECKSUMS_DIGEST=""
+if [[ -n "$CHECKSUMS_META" ]]; then
+    CHECKSUMS_URL="${CHECKSUMS_META%%$'\n'*}"
+    if [[ "$CHECKSUMS_META" == *$'\n'* ]]; then
+        CHECKSUMS_DIGEST="${CHECKSUMS_META#*$'\n'}"
+    fi
+fi
+
+# Verify against published checksums.sha256 AND GitHub release asset digest (via RELEASE_JSON).
+if [[ -n "$CHECKSUMS_URL" ]]; then
+    if ! af_logged curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 "$CHECKSUMS_URL" -o "$TMP_CHECKSUMS"; then
+        print_error "Failed to download MediaMTX checksums.sha256 from ${CHECKSUMS_URL}"
+        exit 1
+    fi
+    if [[ -n "$CHECKSUMS_DIGEST" ]]; then
+        if [[ "$CHECKSUMS_DIGEST" != sha256:* ]]; then
+            print_error "Unsupported digest format for MediaMTX checksums.sha256"
+            exit 1
+        fi
+        verify_sha256 "$TMP_CHECKSUMS" "${CHECKSUMS_DIGEST#sha256:}" "MediaMTX checksums.sha256"
+    fi
+    AF_DOWNLOAD_CHECKSUM_FILE="$TMP_CHECKSUMS" af_logged download_file "$MTX_URL" "$TMP_TAR"
+elif [[ -z "$RELEASE_JSON" ]]; then
+    # GitHub API unavailable (e.g. rate-limited); fetch upstream checksums.sha256 directly.
+    DIRECT_CHECKSUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${MTX_TAG}/checksums.sha256"
+    if af_logged curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 "$DIRECT_CHECKSUMS_URL" -o "$TMP_CHECKSUMS" && [[ -s "$TMP_CHECKSUMS" ]]; then
+        AF_DOWNLOAD_CHECKSUM_FILE="$TMP_CHECKSUMS" af_logged download_file "$MTX_URL" "$TMP_TAR"
+    else
+        af_logged download_file "$MTX_URL" "$TMP_TAR"
+    fi
+else
+    af_logged download_file "$MTX_URL" "$TMP_TAR"
+fi
+
+af_validate_tar_archive "$TMP_TAR"
+af_logged tar --no-same-owner --no-same-permissions -xzf "$TMP_TAR" -C "$TMP_EXTRACT"
+
+MTX_EXTRACTED_BIN="${TMP_EXTRACT}/mediamtx"
+if [[ ! -f "$MTX_EXTRACTED_BIN" || ! -s "$MTX_EXTRACTED_BIN" || -L "$MTX_EXTRACTED_BIN" ]]; then
+    print_error "Expected mediamtx binary not found in ${MTX_ASSET}"
+    exit 1
+fi
+
+chmod 0755 "$TMP_STAGE"
+install -m 0755 "$MTX_EXTRACTED_BIN" "${TMP_STAGE}/mediamtx"
+rm -rf -- "$TMP_DL" "$TMP_EXTRACT"
+
+# Ensure the mediamtx service user exists (handling a pre-existing mediamtx group cleanly).
+if ! id -u mediamtx >/dev/null 2>&1; then
+    if getent group mediamtx >/dev/null 2>&1; then
+        useradd --system -g mediamtx --no-create-home --home-dir "$STATE_DIR" --shell /usr/sbin/nologin mediamtx
+    else
+        useradd --system --user-group --no-create-home --home-dir "$STATE_DIR" --shell /usr/sbin/nologin mediamtx
+        MTX_CREATED_GROUP=true
+    fi
+    MTX_CREATED_USER=true
+fi
+
+# Resolve or generate MediaMTX internal auth credentials in memory (never logged or passed on argv).
+_keep_raw="${AF_KEEP_EXISTING_SECRETS:-1}"
+_keep_raw="${_keep_raw,,}"
+MTX_KEEP_SECRETS=true
+case "$_keep_raw" in
+    0|false|no|n|off) MTX_KEEP_SECRETS=false ;;
+esac
+MTX_ROTATE_CREDS=false
+if [[ "$MTX_KEEP_SECRETS" == false && "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; then
+    MTX_ROTATE_CREDS=true
+fi
+
+PUBLISHER_USER="publisher"
+VIEWER_USER="viewer"
+ADMIN_USER="admin"
+PUBLISHER_PASS=""
+VIEWER_PASS=""
+ADMIN_PASS=""
+
+if [[ -e "$CREDS_FILE" ]]; then
+    if [[ ! -f "$CREDS_FILE" || -L "$CREDS_FILE" ]]; then
+        print_error "Refusing unsafe MediaMTX credentials path: ${CREDS_FILE}"
+        exit 1
+    fi
+    PUBLISHER_PASS="$(read_kv_file_value "$CREDS_FILE" MEDIAMTX_PUBLISHER_PASS)"
+    VIEWER_PASS="$(read_kv_file_value "$CREDS_FILE" MEDIAMTX_VIEWER_PASS)"
+    ADMIN_PASS="$(read_kv_file_value "$CREDS_FILE" MEDIAMTX_ADMIN_PASS)"
+    if [[ -z "$PUBLISHER_PASS" || -z "$ADMIN_PASS" ]]; then
+        print_error "Existing MediaMTX credentials file ${CREDS_FILE} is incomplete; restore it before retrying."
+        exit 1
+    fi
+    if kv_file_has_key "$CREDS_FILE" MEDIAMTX_VIEWER_USER && [[ -z "$VIEWER_PASS" ]]; then
+        print_error "Existing MediaMTX credentials file ${CREDS_FILE} is incomplete (missing MEDIAMTX_VIEWER_PASS); restore it before retrying."
+        exit 1
+    fi
+fi
+
+if [[ -z "$PUBLISHER_PASS" || "$MTX_ROTATE_CREDS" == true ]]; then
+    PUBLISHER_PASS="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))')"
+fi
+if [[ -z "$VIEWER_PASS" || "$MTX_ROTATE_CREDS" == true ]]; then
+    VIEWER_PASS="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))')"
+fi
+if [[ -z "$ADMIN_PASS" || "$MTX_ROTATE_CREDS" == true ]]; then
+    ADMIN_PASS="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))')"
+fi
+for _secret_val in "$PUBLISHER_PASS" "$VIEWER_PASS" "$ADMIN_PASS"; do
+    if [[ -z "$_secret_val" || "$_secret_val" == *$'\n'* || "$_secret_val" == *$'\r'* ]]; then
+        print_error "Failed to prepare MediaMTX internal credentials (empty or contains CR/LF)."
+        exit 1
+    fi
+done
+
+mediamtx_sanitize_error() {
+    local raw_err="${1:-}"
+    MEDIAMTX_RAW_ERR="$raw_err" \
+    MEDIAMTX_PUBLISHER_PASS="$PUBLISHER_PASS" \
+    MEDIAMTX_VIEWER_PASS="$VIEWER_PASS" \
+    MEDIAMTX_ADMIN_PASS="$ADMIN_PASS" \
+    python3 -I - <<'PYEOF'
+import os, re
+
+raw = os.environ.pop("MEDIAMTX_RAW_ERR", "")
+secrets = [
+    os.environ.pop("MEDIAMTX_PUBLISHER_PASS", ""),
+    os.environ.pop("MEDIAMTX_VIEWER_PASS", ""),
+    os.environ.pop("MEDIAMTX_ADMIN_PASS", ""),
+]
+out_lines = []
+for line in raw.splitlines():
+    s = line.strip()
+    if not s:
+        continue
+    for sec in secrets:
+        if sec:
+            s = s.replace(sec, "[REDACTED]")
+    # Redact everything after URI schemes (e.g., rtsp://user:pass@host/...)
+    s = re.sub(r"://.*", "://[REDACTED]", s)
+    # Redact truncated user:pass@host fragments even if scheme was truncated away
+    s = re.sub(r"[^\s:/]+:[^\s@]+@", "[REDACTED]@", s)
+    # Redact password hashes
+    s = re.sub(r"\b(?:sha256|argon2|bcrypt):[^\s'\",}\]]+", "[REDACTED]", s, flags=re.IGNORECASE)
+    # Redact key=value or key: value fragments for credential-like keys
+    s = re.sub(
+        r"(?i)(\b[A-Za-z0-9_.-]*(?:pass(?:word)?|user(?:name)?|secret|token|key|auth|cred)[A-Za-z0-9_.-]*\s*[:=]\s*).*",
+        r"\1[REDACTED]",
+        s,
+    )
+    out_lines.append(s)
+    if len(out_lines) >= 5:
+        break
+joined = " | ".join(out_lines) if out_lines else "validation returned non-zero exit code"
+if len(joined) > 480:
+    joined = joined[:477] + "..."
+print(joined)
+PYEOF
+}
+
+# Reconcile and validate candidate configuration BEFORE stopping the running service.
+report_progress 50 "Validating candidate MediaMTX ${MTX_VERSION} configuration..."
+mkdir -p /install /opt
+TMP_VALIDATE_DIR="$(mktemp -d "${APP_DIR}.af-validate.XXXXXX")"
+chown root:mediamtx "$TMP_VALIDATE_DIR"
+chmod 0750 "$TMP_VALIDATE_DIR"
+TMP_VALIDATE_BIN="${TMP_VALIDATE_DIR}/mediamtx"
+TMP_VALIDATE_CFG="${TMP_VALIDATE_DIR}/mediamtx.yml"
+install -m 0750 -o root -g mediamtx "${TMP_STAGE}/mediamtx" "$TMP_VALIDATE_BIN"
+
+RECONCILE_WARNINGS=""
+RECONCILE_WARNINGS="$(
+MEDIAMTX_PUBLISHER_PASS="$PUBLISHER_PASS" \
+MEDIAMTX_VIEWER_PASS="$VIEWER_PASS" \
+MEDIAMTX_ADMIN_PASS="$ADMIN_PASS" \
+safe_config_python \
+    "$CONFIG_FILE" \
+    "$TMP_VALIDATE_CFG" \
+    "$APP_PORT" \
+    "$API_PORT" \
+    "$WEBRTC_HTTP_PORT" \
+    "$RTSP_PORT" \
+    "$RTMP_PORT" \
+    "$SRT_PORT" \
+    "$WEBRTC_UDP_PORT" \
+    "$EXPOSE_RTSP" \
+    "$EXPOSE_RTMP" \
+    "$EXPOSE_SRT" \
+    "$EXPOSE_WEBRTC" \
+    "$ANON_READ" \
+    "$HLS_ALLOW_ORIGIN" \
+    "$PUBLISHER_USER" \
+    "$VIEWER_USER" \
+    "$ADMIN_USER" \
+    "$STATE_DIR" \
+    "$MTX_ROTATE_CREDS" <<'PYEOF'
+import base64
+import hashlib
+import os
+import posixpath
+import sys
+
+import yaml
+
+(
+    existing_cfg_path,
+    candidate_cfg_path,
+    hls_port,
+    api_port,
+    webrtc_http_port,
+    rtsp_port,
+    rtmp_port,
+    srt_port,
+    webrtc_udp_port,
+    expose_rtsp,
+    expose_rtmp,
+    expose_srt,
+    expose_webrtc,
+    anon_read,
+    hls_allow_origin,
+    pub_user,
+    viewer_user,
+    admin_user,
+    state_dir,
+    rotate_creds_raw,
+) = sys.argv[1:21]
+
+pub_pass = os.environ.pop("MEDIAMTX_PUBLISHER_PASS", "")
+viewer_pass = os.environ.pop("MEDIAMTX_VIEWER_PASS", "")
+admin_pass = os.environ.pop("MEDIAMTX_ADMIN_PASS", "")
+if not pub_pass or not viewer_pass or not admin_pass:
+    raise SystemExit("MediaMTX credentials missing in configuration environment")
+
+
+def hash_password(secret: str) -> str:
+    digest = hashlib.sha256(secret.encode("utf-8")).digest()
+    return "sha256:" + base64.b64encode(digest).decode("ascii")
+
+
+def is_nonempty_legacy_auth_value(val) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (list, tuple, set, dict)):
+        return len(val) > 0
+    return True
+
+
+def normalize_permissions(perms) -> list[tuple[str, str]]:
+    if not isinstance(perms, list):
+        return []
+    out = []
+    for item in perms:
+        if isinstance(item, dict):
+            out.append((str(item.get("action") or ""), str(item.get("path") or "")))
+    return out
+
+
+is_rtsp_exposed = expose_rtsp == "true"
+is_rtmp_exposed = expose_rtmp == "true"
+is_srt_exposed = expose_srt == "true"
+is_webrtc_exposed = expose_webrtc == "true"
+allow_anon_read = anon_read == "true"
+is_rotating_creds = rotate_creds_raw == "true"
+
+# Read existing operator config safely (read-only) without mutating it yet.
+raw = ""
+if os.path.lexists(existing_cfg_path):
+    with ManagedConfig(existing_cfg_path, create_parents=False) as existing_cfg:
+        raw = existing_cfg.read_text(max_bytes=4 * 1024 * 1024)
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """SafeLoader that refuses duplicate mapping keys (upstream MediaMTX rejects them too);
+    silently keeping only the last duplicate would drop operator settings on update."""
+
+
+def _construct_unique_mapping(loader, node, deep=False):
+    # Check only keys written explicitly in this mapping (before "<<" merge flattening), so
+    # overriding a merged anchor key stays legal, as in YAML/MediaMTX.
+    seen = set()
+    for key_node, _value_node in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue
+        key = loader.construct_object(key_node, deep=True)
+        try:
+            duplicate = key in seen
+        except TypeError:
+            continue
+        if duplicate:
+            raise SystemExit(
+                f"Existing {existing_cfg_path} has a duplicate key {key!r} "
+                f"(line {key_node.start_mark.line + 1}); MediaMTX rejects duplicate keys. "
+                "Merge the duplicated blocks and retry."
+            )
+        seen.add(key)
+    loader.flatten_mapping(node)
+    return loader.construct_mapping(node, deep=deep)
+
+
+_UniqueKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+if raw.strip():
+    try:
+        loaded = yaml.load(raw, Loader=_UniqueKeySafeLoader)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        if mark is not None:
+            raise SystemExit(
+                f"Existing {existing_cfg_path} is not valid YAML (line {mark.line + 1}, column {mark.column + 1})"
+            ) from None
+        raise SystemExit(f"Existing {existing_cfg_path} is not valid YAML") from None
+    if not isinstance(loaded, dict):
+        raise SystemExit(f"Existing {existing_cfg_path} is not a valid YAML mapping")
+    data = dict(loaded)
+else:
+    data = {
+        "logLevel": "info",
+        "logDestinations": ["stdout"],
+    }
+
+# Strip deprecated top-level keys that alias AetherFlow-managed listener, exposure,
+# CORS, or authentication settings (derived from upstream MediaMTX v1.22.1 internal/conf/conf.go).
+deprecated_top_level = (
+    "externalAuthenticationURL",
+    "authJWTInHTTPQuery",
+    "apiAllowOrigin",
+    "apiAllowOrigins",
+    "metricsAllowOrigin",
+    "metricsAllowOrigins",
+    "pprofAllowOrigin",
+    "pprofAllowOrigins",
+    "playbackAllowOrigin",
+    "hlsAllowOrigin",
+    "webrtcAllowOrigin",
+    "rtspDisable",
+    "protocols",
+    "encryption",
+    "authMethods",
+    "serverKey",
+    "serverCert",
+    "rtmpDisable",
+    "hlsDisable",
+    "webrtcDisable",
+    "webrtcICEUDPMuxAddress",
+    "webrtcICETCPMuxAddress",
+    "moqHTTPS2Address",
+    "moqHTTPS3Address",
+)
+deprecated_path_auth = (
+    "publishUser",
+    "publishPass",
+    "publishIPs",
+    "readUser",
+    "readPass",
+    "readIPs",
+)
+
+removed_keys = []
+for dep_key in deprecated_top_level:
+    if dep_key in data:
+        data.pop(dep_key, None)
+        removed_keys.append(dep_key)
+
+# Never silently widen access on legacy per-path credentials or IP restrictions.
+# MediaMTX authInternalUsers is an additive allow-list (OR) and AetherFlow manages
+# global publisher/viewer/loopback entries with path: "", so translating legacy per-path
+# restrictions into authInternalUsers cannot preserve exclusive path restrictions.
+# Refuse non-empty legacy per-path auth keys before stopping the service; strip only
+# empty/unset placeholder keys (None, "", []) that confer no restriction.
+blocking_legacy_path_auth = []
+path_defaults = data.get("pathDefaults")
+if isinstance(path_defaults, dict):
+    for dep_key in deprecated_path_auth:
+        if dep_key in path_defaults:
+            if is_nonempty_legacy_auth_value(path_defaults.get(dep_key)):
+                blocking_legacy_path_auth.append(f"pathDefaults.{dep_key}")
+            else:
+                path_defaults.pop(dep_key, None)
+                removed_keys.append(f"pathDefaults.{dep_key}")
+
+paths_map = data.get("paths")
+if isinstance(paths_map, dict):
+    for pname, pval in paths_map.items():
+        if isinstance(pval, dict):
+            for dep_key in deprecated_path_auth:
+                if dep_key in pval:
+                    if is_nonempty_legacy_auth_value(pval.get(dep_key)):
+                        blocking_legacy_path_auth.append(f"paths.{pname}.{dep_key}")
+                    else:
+                        pval.pop(dep_key, None)
+                        removed_keys.append(f"paths.{pname}.{dep_key}")
+
+if blocking_legacy_path_auth:
+    raise SystemExit(
+        "Refusing update to avoid widening stream access: legacy per-path authentication/IP "
+        "restriction keys found (" + ", ".join(blocking_legacy_path_auth) + "). "
+        "MediaMTX v1.22+ cannot combine per-path credentials with authInternalUsers, and "
+        "per-path exclusive restrictions are not supported under AetherFlow-managed authentication "
+        "because MediaMTX ORs authInternalUsers rules and AetherFlow always reconciles global "
+        "publisher (publish all paths) and viewer (read/playback all paths) accounts (replacing "
+        "managed accounts is not supported). Supported controls are: (1) set "
+        "AF_MEDIAMTX_ANON_READ=0 in /etc/mediamtx/mediamtx.env to require authentication for all "
+        "readers, and (2) add custom distinct-username authInternalUsers entries to issue "
+        "least-privilege per-client credentials without sharing the global publisher/viewer "
+        "passwords (they do not restrict the global accounts). Remove the legacy per-path keys "
+        "once you have confirmed this access model is acceptable (or isolate restricted paths on "
+        "an unmanaged instance) before retrying."
+    )
+
+warnings = []
+if removed_keys:
+    warnings.append("Stripped deprecated/conflicting MediaMTX config keys: " + ", ".join(removed_keys))
+
+prev_auth_method = data.get("authMethod")
+if prev_auth_method is not None and str(prev_auth_method) != "internal":
+    warnings.append("Reset managed authMethod back to 'internal' (AetherFlow manages MediaMTX authentication)")
+
+managed_auth = [
+    {
+        "user": pub_user,
+        "pass": hash_password(pub_pass),
+        "ips": [],
+        "permissions": [
+            {"action": "publish", "path": ""},
+        ],
+    },
+    {
+        "user": viewer_user,
+        "pass": hash_password(viewer_pass),
+        "ips": [],
+        "permissions": [
+            {"action": "read", "path": ""},
+            {"action": "playback", "path": ""},
+        ],
+    },
+]
+if allow_anon_read:
+    managed_auth.append({
+        "user": "any",
+        "pass": "",
+        "ips": ["127.0.0.1", "::1"],
+        "permissions": [
+            {"action": "read", "path": ""},
+            {"action": "playback", "path": ""},
+        ],
+    })
+managed_auth.append({
+    "user": admin_user,
+    "pass": hash_password(admin_pass),
+    "ips": ["127.0.0.1", "::1"],
+    "permissions": [
+        {"action": "api"},
+        {"action": "metrics"},
+        {"action": "pprof"},
+    ],
+})
+
+# Preserve any operator-added custom named users (excluding AetherFlow-managed users
+# and excluding any extra anonymous 'any' entries so anonymous publish is impossible).
+# Warn (account names only) if an operator-customized or duplicate entry under a
+# managed name (publisher/viewer/admin) is replaced.
+managed_named = {entry["user"]: entry for entry in managed_auth if entry["user"] != "any"}
+managed_users = set(managed_named.keys()) | {"any"}
+existing_users = data.get("authInternalUsers")
+custom_users = []
+extra_any_count = 0
+seen_managed_counts = {}
+replaced_managed = []
+if isinstance(existing_users, list):
+    for entry in existing_users:
+        if isinstance(entry, dict):
+            uname = str(entry.get("user", "") or "").strip()
+            if uname == "any":
+                extra_any_count += 1
+            elif uname in managed_named:
+                seen_managed_counts[uname] = seen_managed_counts.get(uname, 0) + 1
+                exp = managed_named[uname]
+                ips_raw = entry.get("ips")
+                same_ips = (ips_raw is None and exp["ips"] == []) or (isinstance(ips_raw, list) and ips_raw == exp["ips"])
+                same_perms = normalize_permissions(entry.get("permissions")) == normalize_permissions(exp["permissions"])
+                same_pass = is_rotating_creds or (str(entry.get("pass") or "") == exp["pass"])
+                extra_fields = set(entry.keys()) - {"user", "pass", "ips", "permissions"}
+                if (
+                    seen_managed_counts[uname] > 1
+                    or not same_ips
+                    or not same_perms
+                    or not same_pass
+                    or extra_fields
+                ):
+                    if uname not in replaced_managed:
+                        replaced_managed.append(uname)
+            elif uname:
+                custom_users.append(entry)
+
+if replaced_managed:
+    warnings.append(
+        "Replaced operator-modified or duplicate managed authInternalUsers entries "
+        "(use distinct custom usernames for custom rules): " + ", ".join(replaced_managed)
+    )
+
+if (allow_anon_read and extra_any_count > 1) or (not allow_anon_read and extra_any_count > 0):
+    warnings.append("Stripped custom/duplicate anonymous 'any' entries from authInternalUsers")
+
+# Ensure default recordPath resolves explicitly under /var/lib/mediamtx/recordings
+# (matching upstream's relative ./recordings/%path/%Y-%m-%d_%H-%M-%S-%f_%z under
+# WorkingDirectory=/var/lib/mediamtx) while preserving any operator-set recordPath.
+# Warn if an operator-configured recordPath resolves outside recordings/ (snapshotted
+# under /var/lib/mediamtx) or outside /var/lib/mediamtx (blocked by ProtectSystem=strict).
+if path_defaults is None:
+    path_defaults = {}
+    data["pathDefaults"] = path_defaults
+if isinstance(path_defaults, dict):
+    if "recordPath" not in path_defaults or path_defaults["recordPath"] is None:
+        path_defaults["recordPath"] = f"{state_dir}/recordings/%path/%Y-%m-%d_%H-%M-%S-%f_%z"
+
+state_norm = posixpath.normpath(state_dir)
+recordings_norm = posixpath.normpath(posixpath.join(state_norm, "recordings"))
+
+
+def check_record_path(key_label: str, raw_rp) -> None:
+    if not isinstance(raw_rp, str):
+        return
+    rp = raw_rp.strip()
+    if not rp:
+        return
+    resolved = posixpath.normpath(rp if posixpath.isabs(rp) else posixpath.join(state_norm, rp))
+    if resolved == recordings_norm or resolved.startswith(recordings_norm + "/"):
+        return
+    if resolved == state_norm or resolved.startswith(state_norm + "/"):
+        warnings.append(
+            f"{key_label} resolves under {state_norm} outside {recordings_norm}; "
+            f"AetherFlow snapshots {state_norm} (excluding only {recordings_norm}), "
+            f"so recordings stored there are snapshotted and may hit update size limits. "
+            f"Keep recordPath under {recordings_norm}."
+        )
+    else:
+        warnings.append(
+            f"{key_label} resolves outside {state_norm}; af-mediamtx.service enforces "
+            f"ProtectSystem=strict with ReadWritePaths={state_norm}, so MediaMTX cannot "
+            f"write recordings there unless you add a systemd drop-in extending ReadWritePaths=."
+        )
+
+
+if isinstance(path_defaults, dict) and "recordPath" in path_defaults:
+    check_record_path("pathDefaults.recordPath", path_defaults.get("recordPath"))
+if isinstance(paths_map, dict):
+    for pname, pval in paths_map.items():
+        if isinstance(pval, dict) and "recordPath" in pval:
+            check_record_path(f"paths.{pname}.recordPath", pval.get("recordPath"))
+
+hls_origins = [hls_allow_origin] if hls_allow_origin else []
+
+managed_keys = {
+    "authMethod": "internal",
+    "authInternalUsers": managed_auth + custom_users,
+    # Control API: loopback only
+    "api": True,
+    "apiAddress": f"127.0.0.1:{api_port}",
+    "apiEncryption": False,
+    "apiTrustedProxies": [],
+    # Disabled subsystems (explicitly cleared so defaults cannot collide)
+    "metrics": False,
+    "metricsAddress": "",
+    "metricsEncryption": False,
+    "pprof": False,
+    "pprofAddress": "",
+    "pprofEncryption": False,
+    "playback": False,
+    "playbackAddress": "",
+    "playbackEncryption": False,
+    "playbackAllowOrigins": [],
+    # RTSP: TCP-only transport (no UDP RTP/RTCP ports)
+    "rtsp": True,
+    "rtspTransports": ["tcp"],
+    "rtspEncryption": "no",
+    "rtspAuthMethods": ["basic"],
+    "rtspAddress": f":{rtsp_port}" if is_rtsp_exposed else f"127.0.0.1:{rtsp_port}",
+    "rtspsAddress": "",
+    "rtpAddress": "",
+    "rtcpAddress": "",
+    "srtpAddress": "",
+    "srtcpAddress": "",
+    "rtspTrustedProxies": [],
+    # RTMP: port 1936 default (avoids 1935 reserved for Owncast)
+    "rtmp": True,
+    "rtmpEncryption": "no",
+    "rtmpAddress": f":{rtmp_port}" if is_rtmp_exposed else f"127.0.0.1:{rtmp_port}",
+    "rtmpsAddress": "",
+    "rtmpTrustedProxies": [],
+    # HLS: gateway target on loopback only; restrict CORS to gateway origin (or none)
+    "hls": True,
+    "hlsAddress": f"127.0.0.1:{hls_port}",
+    "hlsEncryption": False,
+    "hlsAllowOrigins": hls_origins,
+    "hlsTrustedProxies": [],
+    # WebRTC: disabled by default; HTTP signaling stays loopback even when exposed
+    "webrtc": is_webrtc_exposed,
+    "webrtcAddress": f"127.0.0.1:{webrtc_http_port}",
+    "webrtcEncryption": False,
+    "webrtcAllowOrigins": [],
+    "webrtcLocalUDPAddress": f":{webrtc_udp_port}" if is_webrtc_exposed else f"127.0.0.1:{webrtc_udp_port}",
+    "webrtcLocalTCPAddress": "",
+    "webrtcTrustedProxies": [],
+    # SRT: UDP listener
+    "srt": True,
+    "srtAddress": f":{srt_port}" if is_srt_exposed else f"127.0.0.1:{srt_port}",
+    # MoQ: disabled by default (upstream v1.22+ enables :8892/:8893 with auto certs)
+    "moq": False,
+    "moqHTTP2Address": "",
+    "moqHTTP3Address": "",
+    "moqQUICAddress": "",
+    "moqAllowOrigins": [],
+}
+
+for k, v in managed_keys.items():
+    data[k] = v
+
+if "paths" not in data or data["paths"] is None:
+    data["paths"] = {"all_others": None}
+
+header = (
+    "# AetherFlow managed MediaMTX configuration.\n"
+    "# Listener, exposure, CORS, and internal auth keys are reconciled on update.\n"
+    "# Operator edits under paths:, pathDefaults:, and custom global keys are preserved.\n"
+)
+rendered = header + yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
+with ManagedConfig(candidate_cfg_path, create_parents=False) as candidate_cfg:
+    candidate_cfg.write_text(rendered, 0o640)
+
+for msg in warnings:
+    print(msg)
+PYEOF
+)"
+
+if [[ -n "$RECONCILE_WARNINGS" ]]; then
+    while IFS= read -r _warn_line; do
+        [[ -n "$_warn_line" ]] || continue
+        print_warning "$_warn_line"
+    done <<< "$RECONCILE_WARNINGS"
+fi
+
+chown root:mediamtx "$TMP_VALIDATE_CFG"
+chmod 0640 "$TMP_VALIDATE_CFG"
+
+_validate_out=""
+if ! _validate_out="$(runuser -u mediamtx -- env -i \
+    PATH="/usr/local/bin:/usr/bin:/bin" \
+    HOME="$TMP_VALIDATE_DIR" \
+    LANG="C.UTF-8" \
+    "$TMP_VALIDATE_BIN" "--validate-conf=${TMP_VALIDATE_CFG}" </dev/null 2>&1)"; then
+    _sanitized_err="$(mediamtx_sanitize_error "$_validate_out")"
+    print_error "MediaMTX rejected candidate configuration (existing service untouched): ${_sanitized_err}"
+    exit 1
+fi
+log_info "MediaMTX candidate configuration validated cleanly as user mediamtx."
+TMP_CANDIDATE_CFG="${TMP_WORK}/mediamtx.yml"
+install -m 0600 -o root -g root "$TMP_VALIDATE_CFG" "$TMP_CANDIDATE_CFG"
+rm -rf -- "$TMP_VALIDATE_DIR"
+TMP_VALIDATE_DIR=""
+
+# Helper: pre-check that managed TCP and UDP ports have no active listener/squatter
+# (SO_REUSEADDR on TCP avoids TIME_WAIT false positives; omitted on UDP so reuseaddr squatters are caught).
+mediamtx_check_ports_free() {
+    local rtsp_bind="127.0.0.1" rtmp_bind="127.0.0.1" srt_bind="127.0.0.1"
+    [[ "$EXPOSE_RTSP" == true ]] && rtsp_bind="0.0.0.0"
+    [[ "$EXPOSE_RTMP" == true ]] && rtmp_bind="0.0.0.0"
+    [[ "$EXPOSE_SRT" == true ]] && srt_bind="0.0.0.0"
+    local -a specs=(
+        "tcp|HLS|AF_APP_PORT|127.0.0.1|${APP_PORT}"
+        "tcp|API|AF_MEDIAMTX_API_PORT|127.0.0.1|${API_PORT}"
+        "tcp|RTSP|AF_MEDIAMTX_RTSP_PORT|${rtsp_bind}|${RTSP_PORT}"
+        "tcp|RTMP|AF_MEDIAMTX_RTMP_PORT|${rtmp_bind}|${RTMP_PORT}"
+        "udp|SRT|AF_MEDIAMTX_SRT_PORT|${srt_bind}|${SRT_PORT}"
+    )
+    if [[ "$EXPOSE_WEBRTC" == true ]]; then
+        specs+=(
+            "tcp|WebRTC HTTP|AF_MEDIAMTX_WEBRTC_HTTP_PORT|127.0.0.1|${WEBRTC_HTTP_PORT}"
+            "udp|WebRTC ICE|AF_MEDIAMTX_WEBRTC_UDP_PORT|0.0.0.0|${WEBRTC_UDP_PORT}"
+        )
+    fi
+    local check_err=""
+    if ! check_err="$(python3 -I - "$ENV_FILE" "${specs[@]}" <<'PYEOF' 2>&1
+import errno
+import socket
+import sys
+
+env_file = sys.argv[1]
+for raw in sys.argv[2:]:
+    proto, label, env_key, bind_addr, port_s = raw.split("|", 4)
+    port = int(port_s)
+    addrs = ("0.0.0.0", "127.0.0.1") if bind_addr == "0.0.0.0" else (bind_addr,)
+    sock_type = socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM
+    for addr in addrs:
+        sock = socket.socket(socket.AF_INET, sock_type)
+        try:
+            if proto == "tcp":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((addr, port))
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                print(
+                    f"{label} {proto.upper()} port {addr}:{port} is already in use by another service "
+                    f"(set {env_key}=<free_port> in {env_file} and retry)"
+                )
+                raise SystemExit(1)
+            raise
+        finally:
+            sock.close()
+PYEOF
+    )"; then
+        print_error "MediaMTX free-port pre-check failed: ${check_err}"
+        return 1
+    fi
+    return 0
+}
+
+# On fresh installs (or when the service is currently stopped), verify managed TCP/UDP ports are free
+# BEFORE mutating /opt, /etc, or systemd.
+if ! systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    mediamtx_check_ports_free
+fi
+
+report_progress 60 "Staging MediaMTX ${MTX_VERSION}..."
+if [[ ! -e "$STATE_DIR" ]]; then
+    MTX_CREATED_STATE_DIR=true
+fi
+if [[ ! -e "$CONFIG_DIR" ]]; then
+    MTX_CREATED_CONFIG_DIR=true
+fi
+
+mediamtx_prune_empty_backups() {
+    local backup="" owner=""
+    for backup in "${APP_DIR}".af-backup.*; do
+        [[ -d "$backup" && ! -L "$backup" ]] || continue
+        [[ ! -e "$backup/.af-archive-pending" ]] || continue
+        [[ -f "$backup/.af-archive-owner" && ! -L "$backup/.af-archive-owner" ]] || continue
+        owner="$(cat -- "$backup/.af-archive-owner" 2>/dev/null || true)"
+        [[ "$owner" == "$SERVICE_NAME" ]] || continue
+        if [[ ! -e "$backup/app" && ! -e "$backup/unit" && ! -e "$backup/data-0" && ! -e "$backup/data-1" ]]; then
+            rm -rf -- "$backup"
+        fi
+    done
+}
+
+# Back up ONLY the managed application binary (/opt/mediamtx), unit, and config dir (/etc/mediamtx).
+# Exclude /var/lib/mediamtx so recordings and operator media are never copied into /opt backups.
+# The rollback_app_archive_update wrapper is what guarantees mediamtx_rollback_cleanup runs on a
+# mid-staging failure or SIGINT/SIGTERM: stage_app_archive installs its own EXIT/INT/TERM traps
+# (replacing the ones below), and those call rollback_app_archive_update. The ERR/INT/TERM traps
+# below only cover the short window before stage_app_archive arms its own traps.
+if declare -F rollback_app_archive_update >/dev/null 2>&1 \
+    && ! declare -F _mediamtx_orig_rollback_app_archive_update >/dev/null 2>&1; then
+    eval "_mediamtx_orig_$(declare -f rollback_app_archive_update)"
+    rollback_app_archive_update() {
+        if [[ -z "${AF_ARCHIVE_ROLLBACK_HOOK:-}" ]]; then
+            # shellcheck disable=SC2034 # Used by _mediamtx_orig_rollback_app_archive_update
+            AF_ARCHIVE_ROLLBACK_HOOK="mediamtx_rollback_cleanup"
+        fi
+        _mediamtx_orig_rollback_app_archive_update "$@"
+    }
+fi
+set -E
+trap 'AF_ARCHIVE_ROLLBACK_HOOK="mediamtx_rollback_cleanup"' ERR
+trap 'AF_ARCHIVE_ROLLBACK_HOOK="mediamtx_rollback_cleanup"; exit 130' INT
+trap 'AF_ARCHIVE_ROLLBACK_HOOK="mediamtx_rollback_cleanup"; exit 143' TERM
+stage_app_archive "$TMP_STAGE" "$APP_DIR" "mediamtx" "$CONFIG_DIR" "$SERVICE_NAME" "." "" ""
+TMP_STAGE=""
+# shellcheck disable=SC2034 # Used by rollback_app_archive_update in packages/lib/config_database.sh
+AF_ARCHIVE_ROLLBACK_HOOK="mediamtx_rollback_cleanup"
+trap - ERR
+set +E
+
+chmod 0755 "$APP_DIR" "$APP_BINARY"
+chown -hRP root:root "$APP_DIR"
+queue_app_version "${APP_DIR}/.af-version" "${MTX_VERSION}"
+
+report_progress 72 "Installing MediaMTX configuration on 127.0.0.1:${APP_PORT}..."
+install -d -m 0750 "$STATE_DIR" "$CONFIG_DIR"
+
+(umask 077; write_config_file "$CREDS_FILE" 0600 <<EOF
+# AetherFlow MediaMTX credentials (keep private - mode 0600)
+# Publisher: publish-only access on all paths over RTSP, RTMP, SRT, or WebRTC.
+# Viewer: read and playback access on all paths (used on exposed protocols or when AF_MEDIAMTX_ANON_READ=0).
+# Admin: Control API access on loopback (http://127.0.0.1:${API_PORT}).
+MEDIAMTX_PUBLISHER_USER=${PUBLISHER_USER}
+MEDIAMTX_PUBLISHER_PASS=${PUBLISHER_PASS}
+MEDIAMTX_VIEWER_USER=${VIEWER_USER}
+MEDIAMTX_VIEWER_PASS=${VIEWER_PASS}
+MEDIAMTX_ADMIN_USER=${ADMIN_USER}
+MEDIAMTX_ADMIN_PASS=${ADMIN_PASS}
+EOF
+)
+
+(umask 077; write_config_file "$ENV_FILE" 0600 <<EOF
+# AetherFlow MediaMTX persisted listener, exposure, and reader settings.
+# To change exposure via the Marketplace runner, edit AF_MEDIAMTX_EXPOSE here and run Update.
+AF_APP_PORT=${APP_PORT}
+AF_MEDIAMTX_EXPOSE=${EXPOSE_CANONICAL}
+AF_MEDIAMTX_ANON_READ=${ANON_READ_CANONICAL}
+AF_MEDIAMTX_API_PORT=${API_PORT}
+AF_MEDIAMTX_WEBRTC_HTTP_PORT=${WEBRTC_HTTP_PORT}
+AF_MEDIAMTX_RTSP_PORT=${RTSP_PORT}
+AF_MEDIAMTX_RTMP_PORT=${RTMP_PORT}
+AF_MEDIAMTX_SRT_PORT=${SRT_PORT}
+AF_MEDIAMTX_WEBRTC_UDP_PORT=${WEBRTC_UDP_PORT}
+EOF
+)
+
+write_config_file "$CONFIG_FILE" 0640 < "$TMP_CANDIDATE_CFG"
+rm -rf -- "$TMP_WORK"
+TMP_WORK=""
+TMP_CANDIDATE_CFG=""
+
+chown mediamtx:mediamtx "$STATE_DIR"
+chmod 0750 "$STATE_DIR"
+chown root:mediamtx "$CONFIG_DIR" "$CONFIG_FILE"
+chmod 0750 "$CONFIG_DIR"
+set_config_file_mode 0640 "$CONFIG_FILE"
+chown root:root "$ENV_FILE" "$CREDS_FILE"
+set_config_file_mode 0600 "$ENV_FILE" "$CREDS_FILE"
+
+report_progress 82 "Configuring and starting ${SERVICE_NAME}.service..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=MediaMTX Live Media Server (AetherFlow Managed)
+Documentation=https://mediamtx.org/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mediamtx
+Group=mediamtx
+WorkingDirectory=${STATE_DIR}
+ExecStart=${APP_BINARY} ${CONFIG_FILE}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+LimitNOFILE=65535
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=${STATE_DIR}
+ReadOnlyPaths=${CONFIG_DIR} ${APP_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Verify managed TCP/UDP ports are free now that any previous af-mediamtx instance is stopped.
+mediamtx_check_ports_free
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+mediamtx_wait_ready() {
+    local attempts="${AF_READINESS_ATTEMPTS:-30}" attempt hls_code=""
+    if [[ ! "$attempts" =~ ^[1-9][0-9]{0,2}$ ]] || (( attempts > 300 )); then
+        attempts=30
+    fi
+    local escaped_creds="${ADMIN_USER}:${ADMIN_PASS}"
+    escaped_creds="${escaped_creds//\\/\\\\}"
+    escaped_creds="${escaped_creds//\"/\\\"}"
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if systemctl is-active --quiet "$SERVICE_NAME"; then
+            if printf 'user = "%s"\n' "$escaped_creds" \
+                | curl --disable --noproxy '*' --proto '=http' -K - -fsS \
+                    --connect-timeout 2 --max-time 5 \
+                    "http://127.0.0.1:${API_PORT}/v3/config/global/get" >/dev/null 2>&1; then
+                hls_code="$(curl --disable --noproxy '*' --proto '=http' -sS \
+                    --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' \
+                    "http://127.0.0.1:${APP_PORT}/" 2>/dev/null || true)"
+                if [[ "$hls_code" =~ ^[234][0-9]{2}$ ]]; then
+                    if declare -F af_emit_readiness_record >/dev/null 2>&1; then
+                        af_emit_readiness_record "$SERVICE_NAME" "http://127.0.0.1:${API_PORT}/v3/config/global/get" true false
+                    fi
+                    return 0
+                fi
+            fi
+        fi
+        if (( attempt < attempts )); then
+            sleep 1
+        fi
+    done
+    return 1
+}
+
+mediamtx_verify_listeners() {
+    if ! command -v ss >/dev/null 2>&1; then
+        print_warning "Skipping post-start MediaMTX socket audit because 'ss' is unavailable."
+        return 0
+    fi
+    local show_out="" main_pid="" cgroup="" line="" ss_tcp="" ss_udp=""
+    show_out="$(systemctl show --property=MainPID --property=ControlGroup -- "$SERVICE_NAME" 2>/dev/null || true)"
+    while IFS= read -r line; do
+        case "$line" in
+            MainPID=*) main_pid="${line#MainPID=}" ;;
+            ControlGroup=*) cgroup="${line#ControlGroup=}" ;;
+        esac
+    done <<< "$show_out"
+
+    ss_tcp="$(ss -H -ltnp 2>/dev/null || true)"
+    ss_udp="$(ss -H -lunp 2>/dev/null || true)"
+
+    local -a allowed_ports=(
+        "tcp:${APP_PORT}"
+        "tcp:${API_PORT}"
+        "tcp:${RTSP_PORT}"
+        "tcp:${RTMP_PORT}"
+        "udp:${SRT_PORT}"
+    )
+    if [[ "$EXPOSE_WEBRTC" == true ]]; then
+        allowed_ports+=("tcp:${WEBRTC_HTTP_PORT}" "udp:${WEBRTC_UDP_PORT}")
+    fi
+
+    local -a exposed_ports=()
+    [[ "$EXPOSE_RTSP" == true ]] && exposed_ports+=("tcp:${RTSP_PORT}")
+    [[ "$EXPOSE_RTMP" == true ]] && exposed_ports+=("tcp:${RTMP_PORT}")
+    [[ "$EXPOSE_SRT" == true ]] && exposed_ports+=("udp:${SRT_PORT}")
+    [[ "$EXPOSE_WEBRTC" == true ]] && exposed_ports+=("udp:${WEBRTC_UDP_PORT}")
+
+    local allowed_csv="" exposed_csv="" disabled_udp_csv=""
+    allowed_csv="$(IFS=','; printf '%s' "${allowed_ports[*]-}")"
+    exposed_csv="$(IFS=','; printf '%s' "${exposed_ports[*]-}")"
+    if [[ "$EXPOSE_WEBRTC" != true ]]; then
+        disabled_udp_csv="${WEBRTC_UDP_PORT}"
+    fi
+
+    local audit_err=""
+    if ! audit_err="$(
+        MTX_SS_TCP="$ss_tcp" \
+        MTX_SS_UDP="$ss_udp" \
+        python3 -I - "$main_pid" "$cgroup" "$allowed_csv" "$exposed_csv" "$disabled_udp_csv" "$CONFIG_FILE" "$ENV_FILE" <<'PYEOF' 2>&1
+import ipaddress
+import os
+import pathlib
+import re
+import sys
+import urllib.parse
+
+import yaml
+
+main_pid_str, cgroup, allowed_csv, exposed_csv, disabled_udp_csv, config_path, env_path = sys.argv[1:8]
+ss_tcp = os.environ.get("MTX_SS_TCP", "")
+ss_udp = os.environ.get("MTX_SS_UDP", "")
+
+allowed_ports = {x for x in allowed_csv.split(",") if x}
+exposed_ports = {x for x in exposed_csv.split(",") if x}
+
+# Known upstream MediaMTX default listener ports (RTP/RTCP, multicast, SRTP/SRTCP,
+# WebRTC ICE, SRT, MoQ HTTP3/QUIC, plus RTSP/RTMP/HLS/WebRTC defaults if ever bound on UDP).
+known_upstream_udp_ports = {
+    1935, 1936,
+    8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007,
+    8189, 8322, 8554, 8888, 8889, 8890, 8892, 8893,
+}
+for tok in disabled_udp_csv.split(","):
+    if tok.isdigit():
+        known_upstream_udp_ports.add(int(tok))
+
+unit_pids = set()
+main_pid_val = None
+if main_pid_str.isdigit() and int(main_pid_str) > 1:
+    main_pid_val = int(main_pid_str)
+    unit_pids.add(main_pid_val)
+
+if cgroup and cgroup.startswith("/") and ".." not in pathlib.PurePosixPath(cgroup).parts:
+    cg_procs = pathlib.Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "cgroup.procs"
+    try:
+        for raw in cg_procs.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if s.isdigit() and int(s) > 1:
+                unit_pids.add(int(s))
+    except OSError:
+        pass
+
+# Only honour AF_PROC_ROOT when explicitly running in test mode (AF_MEDIAMTX_TEST_MODE=1).
+test_mode = os.environ.get("AF_MEDIAMTX_TEST_MODE") == "1"
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc") if test_mode else pathlib.Path("/proc")
+if main_pid_val is not None and (proc_root / main_pid_str).is_dir():
+    children_by_ppid = {}
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid_val = int(entry.name)
+            try:
+                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat_text[rparen + 2:].split()
+            if len(fields) >= 2 and fields[1].isdigit():
+                children_by_ppid.setdefault(int(fields[1]), []).append(pid_val)
+    except OSError:
+        pass
+    stack = [main_pid_val]
+    while stack:
+        cur = stack.pop()
+        for child in children_by_ppid.get(cur, ()):
+            if child not in unit_pids:
+                unit_pids.add(child)
+                stack.append(child)
+
+if not unit_pids:
+    # Fail closed: after readiness the service must have a MainPID; 0/empty means it is
+    # restarting or gone, and an unaudited service must not be reported as healthy.
+    raise SystemExit("Socket audit could not determine af-mediamtx MainPID (service not running?)")
+
+# Read kernel ephemeral port range so outbound/client UDP sockets (e.g. gortsplib
+# RTP/RTCP client pairs for RTSP camera pulls, DNS, pion ICE) are not misflagged.
+ephem_low, ephem_high = 32768, 60999
+try:
+    range_parts = (proc_root / "sys/net/ipv4/ip_local_port_range").read_text(
+        encoding="utf-8", errors="ignore"
+    ).split()
+    if len(range_parts) >= 2 and range_parts[0].isdigit() and range_parts[1].isdigit():
+        lo_val, hi_val = int(range_parts[0]), int(range_parts[1])
+        if 1 <= lo_val <= hi_val <= 65535:
+            ephem_low, ephem_high = lo_val, hi_val
+except OSError:
+    pass
+
+
+def is_ephemeral_port(port: int) -> bool:
+    return (ephem_low <= port <= ephem_high) or (32768 <= port <= 60999)
+
+
+def parse_local_endpoint(token: str):
+    if ":" not in token:
+        return None, None
+    host_raw, port_raw = token.rsplit(":", 1)
+    if not port_raw.isdigit():
+        return None, None
+    port = int(port_raw)
+    host = host_raw.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if "%" in host:
+        host = host.split("%", 1)[0]
+    return host, port
+
+
+def parse_ip(host: str):
+    if not host or host in ("*", "0.0.0.0", "::"):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def is_loopback_host(host: str) -> bool:
+    ip = parse_ip(host)
+    return bool(ip is not None and ip.is_loopback)
+
+
+# Derive operator-configured UDP ports, port ranges, and multicast settings from the
+# effective rendered mediamtx.yml so legitimate operator config is never rejected.
+operator_udp_ports = {}
+operator_udp_ranges = []
+operator_multicast_nets = []
+has_multicast_rtsp_transport = False
+
+managed_addr_keys = {
+    "hlsAddress", "apiAddress", "rtspAddress", "rtmpAddress", "webrtcAddress",
+    "srtAddress", "webrtcLocalUDPAddress", "webrtcLocalTCPAddress",
+    "metricsAddress", "pprofAddress", "playbackAddress",
+    "rtspsAddress", "rtpAddress", "rtcpAddress", "srtpAddress", "srtcpAddress",
+    "rtmpsAddress", "moqHTTP2Address", "moqHTTP3Address", "moqQUICAddress",
+}
+
+
+def add_operator_udp_port(port: int, allow_non_loopback: bool = True) -> None:
+    if 1 <= port <= 65535:
+        operator_udp_ports[port] = operator_udp_ports.get(port, False) or allow_non_loopback
+
+
+def parse_operator_port_range(val) -> None:
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        try:
+            lo_p, hi_p = int(val[0]), int(val[1])
+        except (TypeError, ValueError):
+            return
+        if 1 <= lo_p <= hi_p <= 65535:
+            operator_udp_ranges.append((lo_p, hi_p))
+    elif isinstance(val, str):
+        m = re.fullmatch(r"\s*(\d+)\s*[-:,]\s*(\d+)\s*", val)
+        if m:
+            lo_p, hi_p = int(m.group(1)), int(m.group(2))
+            if 1 <= lo_p <= hi_p <= 65535:
+                operator_udp_ranges.append((lo_p, hi_p))
+
+
+def parse_operator_addr_or_port(val) -> None:
+    if isinstance(val, bool) or val is None:
+        return
+    if isinstance(val, int):
+        add_operator_udp_port(val, True)
+        return
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            parse_operator_addr_or_port(item)
+        return
+    if not isinstance(val, str):
+        return
+    s = val.strip()
+    if not s:
+        return
+    if s.isdigit():
+        add_operator_udp_port(int(s), True)
+        return
+    host, port = parse_local_endpoint(s)
+    if port is not None:
+        allow_nl = not (host.lower() == "localhost" or is_loopback_host(host))
+        add_operator_udp_port(port, allow_nl)
+
+
+def parse_operator_source_url(val) -> None:
+    if not isinstance(val, str) or "://" not in val:
+        return
+    scheme = val.split("://", 1)[0].strip().lower()
+    if not (scheme == "udp" or scheme.startswith("udp+") or scheme == "rtp" or scheme.startswith("rtp+")):
+        return
+    host = ""
+    port = None
+    try:
+        parsed = urllib.parse.urlsplit(val.strip())
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        pass
+    if port is None:
+        netloc = val.strip().split("://", 1)[1].split("/", 1)[0].split("?", 1)[0]
+        if "@" in netloc:
+            netloc = netloc.rsplit("@", 1)[1]
+        h_raw, p_raw = parse_local_endpoint(netloc)
+        if p_raw is not None:
+            host, port = h_raw or "", p_raw
+    if port is None:
+        return
+    allow_nl = not (host.lower() == "localhost" or is_loopback_host(host))
+    add_operator_udp_port(port, allow_nl)
+    if scheme in ("udp+rtp", "rtp") or scheme.startswith("rtp+"):
+        add_operator_udp_port(port + 1, allow_nl)
+
+
+def parse_operator_rtp_sdp(val) -> None:
+    if not isinstance(val, str):
+        return
+    for sdp_line in val.splitlines():
+        m = re.match(r"^\s*m=\S+\s+(\d+)\b", sdp_line)
+        if m:
+            p = int(m.group(1))
+            if 1 <= p <= 65535:
+                add_operator_udp_port(p, True)
+                add_operator_udp_port(p + 1, True)
+
+
+def inspect_path_mapping(pmap) -> None:
+    global has_multicast_rtsp_transport
+    if not isinstance(pmap, dict):
+        return
+    parse_operator_source_url(pmap.get("source"))
+    parse_operator_rtp_sdp(pmap.get("rtpSDP"))
+    if "rtspUDPSourcePortRange" in pmap:
+        parse_operator_port_range(pmap.get("rtspUDPSourcePortRange"))
+    rtsp_tr = pmap.get("rtspTransport")
+    if isinstance(rtsp_tr, str) and rtsp_tr.strip().lower() == "multicast":
+        has_multicast_rtsp_transport = True
+    for k, v in pmap.items():
+        kl = str(k).lower()
+        if kl in ("source", "rtpsdp", "rtspudpsourceportrange", "rtsptransport"):
+            continue
+        if kl.endswith("portrange"):
+            parse_operator_port_range(v)
+        elif kl.endswith("port") or kl.endswith("ports") or kl.endswith("address"):
+            parse_operator_addr_or_port(v)
+
+
+if config_path and os.path.isfile(config_path) and not os.path.islink(config_path):
+    try:
+        with open(config_path, "r", encoding="utf-8") as fh:
+            eff_cfg = yaml.safe_load(fh.read(4 * 1024 * 1024))
+    except Exception:
+        eff_cfg = None
+    if isinstance(eff_cfg, dict):
+        mcast_range = eff_cfg.get("multicastIPRange")
+        if isinstance(mcast_range, str) and mcast_range.strip():
+            try:
+                operator_multicast_nets.append(ipaddress.ip_network(mcast_range.strip(), strict=False))
+            except ValueError:
+                pass
+        for k, v in eff_cfg.items():
+            if k in managed_addr_keys or k in ("paths", "pathDefaults", "authInternalUsers", "multicastIPRange"):
+                continue
+            kl = str(k).lower()
+            if kl.endswith("portrange"):
+                parse_operator_port_range(v)
+            elif kl.endswith("port") or kl.endswith("ports") or kl.endswith("address"):
+                parse_operator_addr_or_port(v)
+        inspect_path_mapping(eff_cfg.get("pathDefaults"))
+        eff_paths = eff_cfg.get("paths")
+        if isinstance(eff_paths, dict):
+            for pval in eff_paths.values():
+                inspect_path_mapping(pval)
+        if has_multicast_rtsp_transport:
+            for mp in (8002, 8003, 8006, 8007):
+                add_operator_udp_port(mp, True)
+
+
+def is_operator_configured_udp(host: str, port: int) -> bool:
+    if port in operator_udp_ports:
+        if is_loopback_host(host) or operator_udp_ports[port]:
+            return True
+    for lo_p, hi_p in operator_udp_ranges:
+        if lo_p <= port <= hi_p:
+            return True
+    ip = parse_ip(host)
+    if ip is not None and ip.is_multicast:
+        if has_multicast_rtsp_transport or any(ip in net for net in operator_multicast_nets):
+            return True
+    return False
+
+
+def parse_ss_line(line: str, default_proto: str):
+    parts = line.split()
+    if len(parts) < 5:
+        return None, None, None
+    if parts[0].lower() in ("tcp", "udp"):
+        return parts[0].lower(), parts[1].upper(), parts[4]
+    return default_proto, parts[0].upper(), parts[3]
+
+
+pid_re = re.compile(r"\bpid=(\d+)\b")
+violations = []
+matched_tcp_sockets = 0
+
+# Strict TCP LISTEN audit across the entire service cgroup (MainPID + children).
+for line in ss_tcp.splitlines():
+    s = line.strip()
+    if not s:
+        continue
+    found_pids = {int(m.group(1)) for m in pid_re.finditer(s)}
+    if not (found_pids & unit_pids):
+        continue
+    proto, state, local_tok = parse_ss_line(s, "tcp")
+    if proto != "tcp" or state != "LISTEN" or not local_tok:
+        continue
+    host, port = parse_local_endpoint(local_tok)
+    if port is None:
+        continue
+    matched_tcp_sockets += 1
+    spec = f"tcp:{port}"
+    if spec not in allowed_ports:
+        violations.append(
+            f"unconfigured socket tcp {local_tok} (configure managed ports in {env_path})"
+        )
+        continue
+    if not is_loopback_host(host) and spec not in exposed_ports:
+        violations.append(
+            f"unexpected non-loopback socket tcp {local_tok} (set AF_MEDIAMTX_EXPOSE in {env_path} to expose)"
+        )
+
+# Targeted UDP audit on MediaMTX MainPID only (so runOnInit/runOnDemand child tools
+# such as ffmpeg and ephemeral client UDP sockets for RTSP camera pulls are not rejected).
+# Order matters:
+#   1. Managed UDP ports (strict loopback unless exposed in AF_MEDIAMTX_EXPOSE).
+#   2. Operator-configured UDP ports/ranges/multicast from effective mediamtx.yml.
+#   3. Known upstream default UDP port denylist (runs BEFORE ephemeral check so a widened
+#      ip_local_port_range still fails closed on upstream protocol defaults).
+#   4. Any other non-loopback UDP socket outside the ephemeral port range.
+udp_target_pids = {main_pid_val} if main_pid_val is not None else unit_pids
+for line in ss_udp.splitlines():
+    s = line.strip()
+    if not s:
+        continue
+    found_pids = {int(m.group(1)) for m in pid_re.finditer(s)}
+    if not (found_pids & udp_target_pids):
+        continue
+    proto, _state, local_tok = parse_ss_line(s, "udp")
+    if proto != "udp" or not local_tok:
+        continue
+    host, port = parse_local_endpoint(local_tok)
+    if port is None:
+        continue
+    spec = f"udp:{port}"
+    if spec in allowed_ports:
+        if not is_loopback_host(host) and spec not in exposed_ports:
+            violations.append(
+                f"unexpected non-loopback socket udp {local_tok} (set AF_MEDIAMTX_EXPOSE in {env_path} to expose)"
+            )
+        continue
+    if is_operator_configured_udp(host, port):
+        continue
+    if port in known_upstream_udp_ports:
+        violations.append(
+            f"unconfigured socket udp {local_tok} (upstream default port {port}; if intentional, "
+            f"configure it in {config_path} via paths.*.source, rtspUDPSourcePortRange, or multicast "
+            f"port settings, or expose managed ports via AF_MEDIAMTX_EXPOSE in {env_path})"
+        )
+        continue
+    if not is_loopback_host(host) and not is_ephemeral_port(port):
+        violations.append(
+            f"unconfigured non-loopback socket udp {local_tok} outside ephemeral range {ephem_low}-{ephem_high} "
+            f"(if intentional, configure it in {config_path} via paths.*.source, rtspUDPSourcePortRange, "
+            f"or multicast port settings)"
+        )
+
+if violations:
+    print("; ".join(violations))
+    raise SystemExit(1)
+
+if matched_tcp_sockets == 0 and os.geteuid() == 0 and main_pid_str.isdigit() and (proc_root / main_pid_str).is_dir():
+    print(f"could not observe any listening sockets for {main_pid_str}")
+    raise SystemExit(1)
+PYEOF
+    )"; then
+        print_error "MediaMTX post-start listener verification failed: ${audit_err}"
+        return 1
+    fi
+    return 0
+}
+
+report_progress 90 "Waiting for ${SERVICE_NAME} readiness..."
+if ! mediamtx_wait_ready; then
+    print_error "MediaMTX did not become ready on API 127.0.0.1:${API_PORT} and HLS 127.0.0.1:${APP_PORT}."
+    exit 1
+fi
+
+report_progress 93 "Verifying MediaMTX listening sockets..."
+if ! mediamtx_verify_listeners; then
+    exit 1
+fi
+
+# Synchronize firewall rules ONLY after readiness and socket verification pass.
+# MTX_FW_TOUCHED ensures any sync failure or post-sync commit/lock failure rolls back the firewall.
+MTX_FW_TOUCHED=true
+if (( ${#MTX_FW_PORTS[@]} > 0 )); then
+    af_firewall_sync_package_ports "${PACKAGE_NAME}" "${MTX_FW_PORTS[@]}"
+else
+    af_firewall_sync_package_ports "${PACKAGE_NAME}"
+fi
+
+if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
+    rm -rf -- "$AF_ARCHIVE_BACKUP/release"
+    if [[ -e "$AF_ARCHIVE_BACKUP/app" || -e "$AF_ARCHIVE_BACKUP/unit" || -e "$AF_ARCHIVE_BACKUP/data-0" || -e "$AF_ARCHIVE_BACKUP/data-1" ]]; then
+        log_info "Previous application and configuration retained privately in $AF_ARCHIVE_BACKUP"
+        prune_app_archive_backups "${AF_ARCHIVE_DESTINATION:-$APP_DIR}" "${AF_ARCHIVE_UNIT:-$SERVICE_NAME}" "$AF_ARCHIVE_BACKUP" 1
+    fi
+fi
+
+commit_app_versions
+chmod 0644 "${APP_DIR}/.af-version"
+write_lock "${PACKAGE_NAME}"
+if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
+    prune_app_archive_backups "${AF_ARCHIVE_DESTINATION:-$APP_DIR}" "${AF_ARCHIVE_UNIT:-$SERVICE_NAME}" "$AF_ARCHIVE_BACKUP" 1
+fi
+mediamtx_prune_empty_backups
+report_progress 100 "MediaMTX ${MTX_VERSION} ready on 127.0.0.1:${APP_PORT} (credentials in ${CREDS_FILE})."
+log_info "${PACKAGE_NAME} installed successfully"

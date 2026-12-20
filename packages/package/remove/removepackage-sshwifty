@@ -1,0 +1,62 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Sshwifty
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="sshwifty"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="Sshwifty"
+APP_USER="sshwifty"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+CONFIG_DIR="/etc/${PACKAGE_NAME}"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+RUNTIME_DIR="/run/${SERVICE_NAME}"
+
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 25 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "${SERVICE_NAME}"
+
+report_progress 65 "Removing ${APP_LABEL} binaries and runtime snapshot..."
+safe_rm_rf "${APP_INSTALL_DIR}" "${RUNTIME_DIR}"
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging ${APP_LABEL} configuration, data, backups, and user account..."
+    purge_app_archive_backups "${SERVICE_NAME}" "${APP_INSTALL_DIR}"
+    purge_app_archive_backups "${PACKAGE_NAME}" "${APP_INSTALL_DIR}"
+    safe_rm_rf "${APP_DATA_DIR}" "${CONFIG_DIR}"
+    purge_system_user "${APP_USER}"
+fi
+
+af_logged systemctl daemon-reload
+
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "${APP_LABEL} removed; configuration and data retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully."

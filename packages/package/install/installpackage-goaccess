@@ -1,0 +1,1225 @@
+#!/bin/bash
+# AetherFlow Package Installer: GoAccess
+# Real-time web analytics dashboard for AetherFlow's Apache gateway access logs.
+# Default HTTP Port: 8510 (shared Apache loopback backend vhost)
+# Default WebSocket Port: 8511 (loopback-only, proxied via /ws)
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="goaccess"
+SERVICE_NAME="af-goaccess"
+CHECKPOINT_SERVICE_NAME="af-goaccess-checkpoint"
+LEGACY_ROTATE_SERVICE_NAME="af-goaccess-rotate"
+APP_USER="af-goaccess"
+APP_GROUP="af-goaccess"
+DATA_DIR="/var/lib/goaccess"
+DB_DIR="${DATA_DIR}/db"
+HTML_DIR="${DATA_DIR}/html"
+REPORT_HTML="${HTML_DIR}/index.html"
+WS_HELPER_JS="${DATA_DIR}/af-ws.js"
+VERSION_RECEIPT="${DATA_DIR}/.af-version"
+APT_OWNED_RECEIPT="${DATA_DIR}/.af-apt-owned"
+CONFIG_DIR="/etc/goaccess"
+ENV_FILE="${CONFIG_DIR}/aetherflow.env"
+LEGACY_ENV_FILE="${CONFIG_DIR}/goaccess.env"
+if [[ -n "${AETHERFLOW_APACHE_ROOT:-}" ]]; then
+    APACHE_ROOT="${AETHERFLOW_APACHE_ROOT}"
+else
+    APACHE_ROOT="/etc/apache2"
+fi
+APACHE_LOG_DIR="/var/log/apache2"
+DEFAULT_LOG_FILE="${APACHE_LOG_DIR}/other_vhosts_access.log"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+DROPIN_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
+DROPIN_PATH="${DROPIN_DIR}/20-aetherflow-goaccess.conf"
+CHECKPOINT_SERVICE_PATH="/etc/systemd/system/${CHECKPOINT_SERVICE_NAME}.service"
+CHECKPOINT_TIMER_PATH="/etc/systemd/system/${CHECKPOINT_SERVICE_NAME}.timer"
+LEGACY_ROTATE_SERVICE_PATH="/etc/systemd/system/${LEGACY_ROTATE_SERVICE_NAME}.service"
+LEGACY_ROTATE_TIMER_PATH="/etc/systemd/system/${LEGACY_ROTATE_SERVICE_NAME}.timer"
+APACHE_VHOST_NAME="aetherflow-${PACKAGE_NAME}-backend.conf"
+APACHE_VHOST_PATH="${APACHE_ROOT}/sites-available/${APACHE_VHOST_NAME}"
+APACHE_SITE_LINK="${APACHE_ROOT}/sites-enabled/${APACHE_VHOST_NAME}"
+LEGACY_APACHE_VHOST_PATH="${APACHE_ROOT}/sites-available/${PACKAGE_NAME}.conf"
+LEGACY_APACHE_SITE_LINK="${APACHE_ROOT}/sites-enabled/${PACKAGE_NAME}.conf"
+APACHE_LISTEN_AVAIL="${APACHE_ROOT}/conf-available/aetherflow-${PACKAGE_NAME}-listen.conf"
+APACHE_LISTEN_LINK="${APACHE_ROOT}/conf-enabled/aetherflow-${PACKAGE_NAME}-listen.conf"
+VHOST_MARKER="# Managed by AetherFlow GoAccess installer"
+
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+af_prepare_logfile_path "$LOGFILE"
+require_root
+
+# Helper: parse boolean flags fail-closed (1/true/yes/on -> 1, 0/false/no/off -> 0).
+parse_bool_flag() {
+    local name="$1" raw="$2"
+    case "${raw,,}" in
+        1|true|yes|on) printf '1\n' ;;
+        0|false|no|off) printf '0\n' ;;
+        *)
+            print_error "${name} must be 0 or 1 (got: ${raw})."
+            return 1
+            ;;
+    esac
+}
+
+# Helper: validate non-privileged TCP port (1024..65535, no leading zeros).
+validate_tcp_port() {
+    local name="$1" val="$2"
+    if [[ ! "$val" =~ ^[1-9][0-9]{3,4}$ ]] || (( val < 1024 || val > 65535 )); then
+        print_error "${name} must be an integer between 1024 and 65535 without leading zeros (got: ${val})."
+        return 1
+    fi
+}
+
+# Helper: check whether a legacy sites-available/goaccess.conf was created by AetherFlow.
+is_managed_legacy_goaccess_vhost() {
+    local path="$1"
+    [[ -f "$path" && ! -L "$path" ]] || return 1
+    safe_config_python "$path" "$VHOST_MARKER" "$HTML_DIR" <<'PYEOF'
+import sys
+
+path, marker, html_dir = sys.argv[1:4]
+text = safe_read_text(path, max_bytes=65536)
+if marker in text:
+    raise SystemExit(0)
+# Match the exact signature written by the previous AetherFlow GoAccess installer version.
+if (
+    f"DocumentRoot {html_dir}" in text
+    and '<LocationMatch "^/(?!$|index\\.html$|ws(?:/|$))">' in text
+    and "ProxyPass /ws " in text
+):
+    raise SystemExit(0)
+raise SystemExit(1)
+PYEOF
+}
+
+# Helper: safely validate/create directories and set mode/ownership using O_NOFOLLOW descriptors.
+ensure_goaccess_runtime_paths() {
+    safe_config_python \
+        "$DATA_DIR" "$DB_DIR" "$HTML_DIR" "$REPORT_HTML" "$APP_USER" "$APP_GROUP" "www-data" <<'PYEOF'
+import contextlib
+import grp
+import os
+import pathlib
+import pwd
+import secrets
+import stat
+import subprocess
+import sys
+
+data_dir, db_dir, html_dir, report_html, app_user, app_group, web_group = sys.argv[1:8]
+is_root = os.geteuid() == 0
+
+def resolve_ids(user_name, group_name):
+    if not is_root:
+        return None, None
+    uid = pwd.getpwnam(user_name).pw_uid
+    gid = grp.getgrnam(group_name).gr_gid
+    return uid, gid
+
+def open_dir_nofollow(abs_path, create_mode=None):
+    p = pathlib.PurePath(abs_path)
+    if not p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Invalid directory path: {abs_path}")
+    cur = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for idx, part in enumerate(p.parts[1:]):
+            is_last = idx == len(p.parts) - 2
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+            except FileNotFoundError:
+                if create_mode is None:
+                    raise
+                mkdir_mode = create_mode if is_last else 0o755
+                try:
+                    os.mkdir(part, mkdir_mode, dir_fd=cur)
+                except FileExistsError:
+                    pass
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
+
+def apply_owner_and_mode(fd, path_str, owner, group, mode):
+    if is_root:
+        uid, gid = resolve_ids(owner, group)
+        os.fchown(fd, uid, gid)
+    else:
+        subprocess.run(["chown", "-h", f"{owner}:{group}", path_str], check=True)
+    os.fchmod(fd, mode)
+
+# 1. /var/lib/goaccess owned root:root 0755 so af-goaccess cannot swap db/html/.af-version.
+data_fd = open_dir_nofollow(data_dir, create_mode=0o755)
+try:
+    apply_owner_and_mode(data_fd, data_dir, "root", "root", 0o755)
+finally:
+    os.close(data_fd)
+
+# 2. /var/lib/goaccess/db owned af-goaccess:af-goaccess 0700.
+db_fd = open_dir_nofollow(db_dir, create_mode=0o700)
+try:
+    apply_owner_and_mode(db_fd, db_dir, app_user, app_group, 0o700)
+finally:
+    os.close(db_fd)
+
+# 3. /var/lib/goaccess/html owned af-goaccess:www-data 2750.
+html_fd = open_dir_nofollow(html_dir, create_mode=0o2750)
+try:
+    apply_owner_and_mode(html_fd, html_dir, app_user, web_group, 0o2750)
+
+    # 4. Placeholder index.html if absent or empty; reject symlinks/hardlinks/non-regular files.
+    report_name = pathlib.PurePath(report_html).name
+    need_placeholder = False
+    try:
+        rfd = os.open(report_name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=html_fd)
+    except FileNotFoundError:
+        need_placeholder = True
+    else:
+        try:
+            st = os.fstat(rfd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValueError(f"GoAccess report must be a single-link regular file: {report_html}")
+            if st.st_size == 0:
+                need_placeholder = True
+            else:
+                apply_owner_and_mode(rfd, report_html, app_user, web_group, 0o640)
+        finally:
+            os.close(rfd)
+
+    if need_placeholder:
+        placeholder = (
+            "<!doctype html>\n"
+            "<html lang=\"en\">\n"
+            "<head>\n"
+            "<meta charset=\"utf-8\">\n"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+            "<title>GoAccess - AetherFlow Analytics</title>\n"
+            "</head>\n"
+            "<body>\n"
+            "<h1>GoAccess Real-Time Analytics</h1>\n"
+            "<p>Waiting for GoAccess service to generate the live report.</p>\n"
+            "</body>\n"
+            "</html>\n"
+        )
+        tmp_name = ".af-index." + secrets.token_hex(12)
+        try:
+            tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=html_fd)
+            with os.fdopen(tfd, "w", encoding="utf-8") as fh:
+                fh.write(placeholder)
+                fh.flush()
+                os.fsync(fh.fileno())
+                if is_root:
+                    uid, gid = resolve_ids(app_user, web_group)
+                    os.fchown(fh.fileno(), uid, gid)
+                os.fchmod(fh.fileno(), 0o640)
+            os.replace(tmp_name, report_name, src_dir_fd=html_fd, dst_dir_fd=html_fd)
+            os.fsync(html_fd)
+            if not is_root:
+                subprocess.run(["chown", "-h", f"{app_user}:{web_group}", report_html], check=True)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name, dir_fd=html_fd)
+finally:
+    os.close(html_fd)
+PYEOF
+}
+
+# Helper: verify a TCP port has no active listener on bind_addr:<port> (SO_REUSEADDR allows TIME_WAIT).
+check_loopback_port_free() {
+    local label="$1" port="$2" bind_addr="${3:-127.0.0.1}"
+    if ! python3 -I - "$bind_addr" "$port" <<'PYEOF'
+import errno
+import socket
+import sys
+
+bind_addr = sys.argv[1]
+port = int(sys.argv[2])
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((bind_addr, port))
+except OSError as exc:
+    if exc.errno == errno.EADDRINUSE:
+        sys.stderr.write(f"ERROR: TCP port {bind_addr}:{port} is already in use.\n")
+        raise SystemExit(1)
+    raise
+finally:
+    sock.close()
+PYEOF
+    then
+        print_error "${label} port ${bind_addr}:${port} is already in use by another service."
+        return 1
+    fi
+}
+
+# Helper: read systemd ActiveState for a unit (works with real systemd and multi-line test mocks).
+read_systemd_active_state() {
+    local unit="$1" out="" line=""
+    out="$(systemctl show -p ActiveState "$unit" 2>/dev/null || true)"
+    while IFS= read -r line; do
+        if [[ "$line" == ActiveState=* ]]; then
+            printf '%s\n' "${line#ActiveState=}"
+            return 0
+        fi
+    done <<< "$out"
+}
+
+# Validate managed config/data paths before reading any persisted state.
+validate_config_paths \
+    "$VERSION_RECEIPT" \
+    "$APT_OWNED_RECEIPT" \
+    "$ENV_FILE" \
+    "$DB_DIR/.af-dir-check" \
+    "$HTML_DIR/.af-dir-check" \
+    "$REPORT_HTML" \
+    "$WS_HELPER_JS" \
+    "$UNIT_PATH" \
+    "$DROPIN_PATH" \
+    "$CHECKPOINT_SERVICE_PATH" \
+    "$CHECKPOINT_TIMER_PATH" \
+    "$APACHE_VHOST_PATH" \
+    "$APACHE_LISTEN_AVAIL"
+
+# Read previously persisted operator settings from /etc/goaccess/aetherflow.env
+# (falling back to legacy /etc/goaccess/goaccess.env if migrating).
+PERSISTED_HTTP_PORT=""
+PERSISTED_WS_PORT=""
+PERSISTED_LOG_FILE=""
+PERSISTED_ANONYMIZE_IP=""
+PERSISTED_NO_QUERY_STRING=""
+PERSISTED_REFERRERS=""
+PERSISTED_EXCLUDE_LOOPBACK=""
+PERSISTED_KEEP_LAST=""
+PERSISTED_WS_URL=""
+PERSISTED_ORIGIN=""
+READ_ENV_SOURCE=""
+if [[ -e "$ENV_FILE" || -L "$ENV_FILE" ]]; then
+    READ_ENV_SOURCE="$ENV_FILE"
+elif [[ -e "$LEGACY_ENV_FILE" || -L "$LEGACY_ENV_FILE" ]]; then
+    validate_config_paths "$LEGACY_ENV_FILE"
+    READ_ENV_SOURCE="$LEGACY_ENV_FILE"
+fi
+if [[ -n "$READ_ENV_SOURCE" ]]; then
+    _persisted_values="$(safe_config_python "$READ_ENV_SOURCE" <<'PYEOF'
+import sys
+
+path = sys.argv[1]
+raw = safe_read_text(path, max_bytes=65536)
+keys = (
+    "AF_GOACCESS_HTTP_PORT",
+    "AF_GOACCESS_WS_PORT",
+    "AF_GOACCESS_LOG_FILE",
+    "AF_GOACCESS_ANONYMIZE_IP",
+    "AF_GOACCESS_NO_QUERY_STRING",
+    "AF_GOACCESS_REFERRERS",
+    "AF_GOACCESS_EXCLUDE_LOOPBACK",
+    "AF_GOACCESS_KEEP_LAST",
+    "AF_GOACCESS_WS_URL",
+    "AF_GOACCESS_ORIGIN",
+)
+vals = {}
+for raw_line in raw.splitlines():
+    line = raw_line.strip()
+    if not line or line.startswith("#"):
+        continue
+    if line.startswith("export "):
+        line = line[7:].strip()
+    if "=" not in line:
+        continue
+    key, value = line.split("=", 1)
+    key = key.strip()
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    if key in keys:
+        vals[key] = value
+for key in keys:
+    print(vals.get(key, "").replace("\r", "").replace("\n", ""))
+PYEOF
+)"
+    {
+        IFS= read -r PERSISTED_HTTP_PORT || true
+        IFS= read -r PERSISTED_WS_PORT || true
+        IFS= read -r PERSISTED_LOG_FILE || true
+        IFS= read -r PERSISTED_ANONYMIZE_IP || true
+        IFS= read -r PERSISTED_NO_QUERY_STRING || true
+        IFS= read -r PERSISTED_REFERRERS || true
+        IFS= read -r PERSISTED_EXCLUDE_LOOPBACK || true
+        IFS= read -r PERSISTED_KEEP_LAST || true
+        IFS= read -r PERSISTED_WS_URL || true
+        IFS= read -r PERSISTED_ORIGIN || true
+    } <<< "$_persisted_values"
+fi
+
+# Resolve and validate HTTP backend port (default 8510; reject leading zeros and >65535).
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-${PERSISTED_HTTP_PORT:-8510}}}"
+validate_tcp_port "AF_APP_PORT" "$APP_PORT"
+export AF_APP_PORT="$APP_PORT"
+
+# Resolve and validate internal loopback WebSocket port (default 8511).
+WS_PORT_EXPLICIT=0
+if [[ -n "${AF_GOACCESS_WS_PORT:-}" ]]; then
+    WS_PORT="${AF_GOACCESS_WS_PORT}"
+    WS_PORT_EXPLICIT=1
+elif [[ -n "$PERSISTED_WS_PORT" ]]; then
+    WS_PORT="$PERSISTED_WS_PORT"
+else
+    WS_PORT="8511"
+fi
+validate_tcp_port "AF_GOACCESS_WS_PORT" "$WS_PORT"
+if (( WS_PORT == APP_PORT )); then
+    if [[ "$WS_PORT_EXPLICIT" -eq 1 ]]; then
+        print_error "AF_GOACCESS_WS_PORT (${WS_PORT}) must differ from AF_APP_PORT (${APP_PORT})."
+        exit 1
+    fi
+    if (( APP_PORT < 65535 )); then
+        WS_PORT="$(( APP_PORT + 1 ))"
+    else
+        WS_PORT="$(( APP_PORT - 1 ))"
+    fi
+fi
+
+# Resolve and validate privacy & retention defaults.
+ANONYMIZE_IP="$(parse_bool_flag "AF_GOACCESS_ANONYMIZE_IP" "${AF_GOACCESS_ANONYMIZE_IP:-${PERSISTED_ANONYMIZE_IP:-1}}")"
+NO_QUERY_STRING="$(parse_bool_flag "AF_GOACCESS_NO_QUERY_STRING" "${AF_GOACCESS_NO_QUERY_STRING:-${PERSISTED_NO_QUERY_STRING:-1}}")"
+ENABLE_REFERRERS="$(parse_bool_flag "AF_GOACCESS_REFERRERS" "${AF_GOACCESS_REFERRERS:-${PERSISTED_REFERRERS:-0}}")"
+EXCLUDE_LOOPBACK="$(parse_bool_flag "AF_GOACCESS_EXCLUDE_LOOPBACK" "${AF_GOACCESS_EXCLUDE_LOOPBACK:-${PERSISTED_EXCLUDE_LOOPBACK:-1}}")"
+
+KEEP_LAST="${AF_GOACCESS_KEEP_LAST:-${PERSISTED_KEEP_LAST:-90}}"
+if [[ ! "$KEEP_LAST" =~ ^(0|[1-9][0-9]{0,3})$ ]] || (( KEEP_LAST > 3650 )); then
+    print_error "AF_GOACCESS_KEEP_LAST must be an integer between 0 and 3650 without leading zeros (got: ${KEEP_LAST})."
+    exit 1
+fi
+
+# Resolve and strictly validate the Apache access log path (under /var/log/apache2, regular file, no symlinks).
+LOG_FILE_EXPLICIT=0
+if [[ -n "${AF_GOACCESS_LOG_FILE:-}" ]]; then
+    LOG_FILE="${AF_GOACCESS_LOG_FILE}"
+    LOG_FILE_EXPLICIT=1
+elif [[ -n "$PERSISTED_LOG_FILE" ]]; then
+    LOG_FILE="$PERSISTED_LOG_FILE"
+    if [[ "$LOG_FILE" != "$DEFAULT_LOG_FILE" ]]; then
+        LOG_FILE_EXPLICIT=1
+    fi
+else
+    LOG_FILE="$DEFAULT_LOG_FILE"
+fi
+
+if ! python3 -I - "$LOG_FILE" "$APACHE_LOG_DIR" "$LOG_FILE_EXPLICIT" <<'PYEOF'
+import os, stat, sys
+
+candidate, log_dir, explicit_flag = sys.argv[1], sys.argv[2], sys.argv[3]
+explicit = explicit_flag == "1"
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    raise SystemExit(1)
+
+if not candidate or not candidate.startswith("/"):
+    fail(f"AF_GOACCESS_LOG_FILE must be an absolute path under {log_dir}: {candidate!r}")
+if any(
+    ch.isspace()
+    or ord(ch) < 0x20
+    or (0x7F <= ord(ch) <= 0x9F)
+    or ch in ";|&`$()<>\"'\\%"
+    for ch in candidate
+):
+    fail(f"AF_GOACCESS_LOG_FILE contains unsafe characters: {candidate!r}")
+
+base = log_dir.rstrip("/")
+if not candidate.startswith(base + "/"):
+    fail(f"AF_GOACCESS_LOG_FILE must reside inside {base}/: {candidate}")
+
+rel = candidate[len(base) + 1:]
+parts = rel.split("/")
+if not parts or any(part in ("", ".", "..") for part in parts):
+    fail(f"AF_GOACCESS_LOG_FILE contains invalid path traversal or empty segments: {candidate}")
+
+try:
+    base_st = os.lstat(base)
+except FileNotFoundError:
+    if explicit:
+        fail(f"Apache log directory does not exist for AF_GOACCESS_LOG_FILE: {base}")
+    raise SystemExit(0)
+except OSError as exc:
+    fail(f"Cannot inspect Apache log directory {base}: {exc.strerror}")
+
+if stat.S_ISLNK(base_st.st_mode) or not stat.S_ISDIR(base_st.st_mode):
+    fail(f"Apache log directory must be a non-symlink directory: {base}")
+
+cur = base
+for part in parts[:-1]:
+    cur = f"{cur}/{part}"
+    try:
+        st = os.lstat(cur)
+    except FileNotFoundError:
+        if explicit:
+            fail(f"AF_GOACCESS_LOG_FILE parent directory does not exist: {cur}")
+        raise SystemExit(0)
+    except OSError as exc:
+        fail(f"Cannot inspect AF_GOACCESS_LOG_FILE parent directory {cur}: {exc.strerror}")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        fail(f"AF_GOACCESS_LOG_FILE parent component must be a non-symlink directory: {cur}")
+
+try:
+    leaf_st = os.lstat(candidate)
+except FileNotFoundError:
+    if explicit:
+        fail(f"AF_GOACCESS_LOG_FILE does not exist: {candidate}")
+    raise SystemExit(0)
+except OSError as exc:
+    fail(f"Cannot inspect AF_GOACCESS_LOG_FILE {candidate}: {exc.strerror}")
+
+if stat.S_ISLNK(leaf_st.st_mode):
+    fail(f"AF_GOACCESS_LOG_FILE must not be a symlink: {candidate}")
+if not stat.S_ISREG(leaf_st.st_mode):
+    fail(f"AF_GOACCESS_LOG_FILE must be a regular file: {candidate}")
+PYEOF
+then
+    exit 1
+fi
+
+# Resolve WebSocket URL and allowed Origin.
+# Automatic mode (empty / "auto") adapts dynamically to the active AetherFlow gateway origin
+# (goaccess.aether.local, goaccess.<base-domain>, custom public_domain, HTTP or HTTPS) via
+# /af-ws.js + Apache <Location /ws> Origin verification against forwarded scheme+host.
+# Explicit AF_GOACCESS_WS_URL / AF_GOACCESS_ORIGIN overrides are persisted and preserved on update.
+WS_URL_OVERRIDE=""
+if [[ -n "${AF_GOACCESS_WS_URL:-}" ]]; then
+    if [[ "${AF_GOACCESS_WS_URL,,}" != "auto" ]]; then
+        WS_URL_OVERRIDE="${AF_GOACCESS_WS_URL}"
+    fi
+elif [[ -n "$PERSISTED_WS_URL" && "${PERSISTED_WS_URL,,}" != "auto" ]]; then
+    WS_URL_OVERRIDE="$PERSISTED_WS_URL"
+fi
+
+WS_ORIGIN_OVERRIDE=""
+if [[ -n "${AF_GOACCESS_ORIGIN:-}" ]]; then
+    if [[ "${AF_GOACCESS_ORIGIN,,}" != "auto" ]]; then
+        WS_ORIGIN_OVERRIDE="${AF_GOACCESS_ORIGIN}"
+    fi
+elif [[ -n "$PERSISTED_ORIGIN" && "${PERSISTED_ORIGIN,,}" != "auto" ]]; then
+    WS_ORIGIN_OVERRIDE="$PERSISTED_ORIGIN"
+fi
+
+if [[ -n "$WS_URL_OVERRIDE" ]]; then
+    if [[ ! "$WS_URL_OVERRIDE" =~ ^wss?://[A-Za-z0-9._-]+:([1-9][0-9]{0,4})/[A-Za-z0-9._/-]*$ ]]; then
+        print_error "Invalid AF_GOACCESS_WS_URL (must include explicit port 1-65535 without leading zeros and path, e.g. wss://goaccess.example.com:443/ws): ${WS_URL_OVERRIDE}"
+        exit 1
+    fi
+    _ws_url_port="${BASH_REMATCH[1]}"
+    if (( _ws_url_port < 1 || _ws_url_port > 65535 )); then
+        print_error "Invalid port in AF_GOACCESS_WS_URL (must be 1-65535): ${WS_URL_OVERRIDE}"
+        exit 1
+    fi
+fi
+
+if [[ -n "$WS_ORIGIN_OVERRIDE" ]]; then
+    if [[ ! "$WS_ORIGIN_OVERRIDE" =~ ^https?://[A-Za-z0-9._-]+(:([1-9][0-9]{0,4}))?$ ]]; then
+        print_error "Invalid AF_GOACCESS_ORIGIN (got: ${WS_ORIGIN_OVERRIDE})"
+        exit 1
+    fi
+    _ws_origin_port="${BASH_REMATCH[2]:-}"
+    if [[ -n "$_ws_origin_port" ]] && (( _ws_origin_port < 1 || _ws_origin_port > 65535 )); then
+        print_error "Invalid port in AF_GOACCESS_ORIGIN (must be 1-65535): ${WS_ORIGIN_OVERRIDE}"
+        exit 1
+    fi
+fi
+
+# Preflight AF_TARGET_VERSION format, minimum version, and downgrade policy BEFORE stopping any service.
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    _preflight_target="$(af_validate_exact_apt_version "${AF_TARGET_VERSION}")"
+    if ! deb_compare_versions "${_preflight_target#*:}" ge "1.4"; then
+        print_error "Requested goaccess target version (${_preflight_target}) is older than the minimum supported version (1.4)."
+        exit 1
+    fi
+    if [[ -e "$VERSION_RECEIPT" || -L "$VERSION_RECEIPT" ]]; then
+        write_app_version "$VERSION_RECEIPT" "$_preflight_target" --check
+    fi
+    if [[ "${AF_ALLOW_DOWNGRADE:-0}" != "1" ]]; then
+        _pre_installed_ver="$(installed_apt_package_version goaccess)"
+        if [[ "$_pre_installed_ver" != '<none>' && -n "$_pre_installed_ver" ]] && ! deb_compare_versions "$_preflight_target" ge "$_pre_installed_ver"; then
+            print_error "Refusing to downgrade APT package goaccess from ${_pre_installed_ver} to ${_preflight_target}"
+            exit 1
+        fi
+    fi
+fi
+
+# Determine whether AetherFlow owns the goaccess APT package lifecycle (only remove on uninstall if we installed it).
+APT_OWNED_BY_AF="0"
+_pre_apt_ver="$(installed_apt_package_version goaccess)"
+if [[ "$_pre_apt_ver" == '<none>' ]]; then
+    APT_OWNED_BY_AF="1"
+elif [[ -f "$APT_OWNED_RECEIPT" && ! -L "$APT_OWNED_RECEIPT" ]]; then
+    _prior_owned="$(safe_config_python "$APT_OWNED_RECEIPT" <<'PYEOF'
+import sys
+print(safe_read_text(sys.argv[1], max_bytes=64).strip())
+PYEOF
+)" || _prior_owned="0"
+    if [[ "$_prior_owned" == "1" ]]; then
+        APT_OWNED_BY_AF="1"
+    fi
+fi
+
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling GoAccess; existing analytics DB and configuration will be preserved."
+fi
+
+PRE_UNIT_EXISTED=false
+if [[ -e "$UNIT_PATH" || -L "$UNIT_PATH" ]]; then
+    PRE_UNIT_EXISTED=true
+fi
+PRE_CHECKPOINT_TIMER_EXISTED=false
+if [[ -e "$CHECKPOINT_TIMER_PATH" || -L "$CHECKPOINT_TIMER_PATH" ]]; then
+    PRE_CHECKPOINT_TIMER_EXISTED=true
+fi
+APACHE_WAS_ACTIVE=false
+if systemctl is-active --quiet apache2 2>/dev/null; then
+    APACHE_WAS_ACTIVE=true
+fi
+
+VHOST_HOST="127.0.0.1"
+if [[ "${AF_APACHE_LISTEN_ALL:-0}" == "1" ]]; then
+    VHOST_HOST="0.0.0.0"
+fi
+
+# Check whether active Apache already owns APP_PORT (in our enabled listen conf or ports.conf).
+APACHE_ALREADY_LISTENS_ON_PORT=false
+if [[ "$APACHE_WAS_ACTIVE" == true ]]; then
+    if { [[ -e "$APACHE_LISTEN_LINK" ]] && grep -Eq "^[[:space:]]*Listen[[:space:]]+((127\.0\.0\.1|0\.0\.0\.0):)?${APP_PORT}([[:space:]]|$)" "$APACHE_LISTEN_LINK" 2>/dev/null; } \
+        || grep -Eq "^[[:space:]]*Listen[[:space:]]+((127\.0\.0\.1|0\.0\.0\.0):)?${APP_PORT}([[:space:]]|$)" "${APACHE_ROOT}/ports.conf" 2>/dev/null; then
+        APACHE_ALREADY_LISTENS_ON_PORT=true
+    fi
+fi
+if [[ "$APACHE_ALREADY_LISTENS_ON_PORT" != true ]]; then
+    check_loopback_port_free "HTTP" "$APP_PORT" "$VHOST_HOST"
+fi
+
+# Begin state transaction covering ONLY AetherFlow-owned paths (never snapshot distro /etc/goaccess).
+# Apache site/listen symlinks are snapshotted separately because snapshot_app_state rejects symlinks.
+begin_state_transaction \
+    "${CHECKPOINT_SERVICE_NAME}.timer ${CHECKPOINT_SERVICE_NAME}.service ${LEGACY_ROTATE_SERVICE_NAME}.timer ${LEGACY_ROTATE_SERVICE_NAME}.service ${SERVICE_NAME}.service" \
+    "$APP_PORT" "/" \
+    "$DATA_DIR" "$ENV_FILE" "$UNIT_PATH" "$DROPIN_PATH" "$CHECKPOINT_SERVICE_PATH" "$CHECKPOINT_TIMER_PATH" "$LEGACY_ROTATE_SERVICE_PATH" "$LEGACY_ROTATE_TIMER_PATH"
+
+# Re-validate sensitive data/config paths AFTER af-goaccess.service has been stopped (eliminates TOCTOU).
+validate_config_paths \
+    "$VERSION_RECEIPT" \
+    "$APT_OWNED_RECEIPT" \
+    "$ENV_FILE" \
+    "$DB_DIR/.af-dir-check" \
+    "$HTML_DIR/.af-dir-check" \
+    "$REPORT_HTML" \
+    "$WS_HELPER_JS" \
+    "$UNIT_PATH" \
+    "$DROPIN_PATH" \
+    "$CHECKPOINT_SERVICE_PATH" \
+    "$CHECKPOINT_TIMER_PATH" \
+    "$APACHE_VHOST_PATH" \
+    "$APACHE_LISTEN_AVAIL"
+
+MIGRATE_LEGACY_VHOST=false
+if is_managed_legacy_goaccess_vhost "$LEGACY_APACHE_VHOST_PATH"; then
+    MIGRATE_LEGACY_VHOST=true
+fi
+
+APACHE_MANAGED_PATHS=(
+    "$APACHE_VHOST_PATH"
+    "$APACHE_SITE_LINK"
+    "$APACHE_LISTEN_AVAIL"
+    "$APACHE_LISTEN_LINK"
+)
+if [[ "$MIGRATE_LEGACY_VHOST" == true ]]; then
+    APACHE_MANAGED_PATHS+=(
+        "$LEGACY_APACHE_VHOST_PATH"
+        "$LEGACY_APACHE_SITE_LINK"
+    )
+fi
+
+APACHE_BACKUP_DIR="${AF_TX_DIR}/apache-backup"
+mkdir -p -m 0700 -- "$APACHE_BACKUP_DIR"
+for _idx in "${!APACHE_MANAGED_PATHS[@]}"; do
+    _apath="${APACHE_MANAGED_PATHS[$_idx]}"
+    if [[ -e "$_apath" || -L "$_apath" ]]; then
+        cp -a -- "$_apath" "${APACHE_BACKUP_DIR}/${_idx}"
+    fi
+done
+APACHE_BACKUP_READY=true
+APACHE_MUTATED=false
+FRESH_UNIT_ENABLED=false
+FRESH_CHECKPOINT_TIMER_ENABLED=false
+
+goaccess_rollback_trap() {
+    local status="${1:-$?}" apache_restore_failed=false _ridx _rpath preserved_backup=""
+    trap - EXIT INT TERM
+    set +e
+    if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
+        [[ "$status" -ne 0 ]] || status=1
+        if [[ "${FRESH_CHECKPOINT_TIMER_ENABLED:-false}" == true ]]; then
+            af_logged systemctl disable --now "${CHECKPOINT_SERVICE_NAME}.timer" || true
+        fi
+        if [[ "${FRESH_UNIT_ENABLED:-false}" == true ]]; then
+            af_logged systemctl disable "${SERVICE_NAME}.service" || true
+        fi
+        if [[ "${APACHE_MUTATED:-false}" == true && "${APACHE_BACKUP_READY:-false}" == true ]]; then
+            for _ridx in "${!APACHE_MANAGED_PATHS[@]}"; do
+                _rpath="${APACHE_MANAGED_PATHS[$_ridx]}"
+                if ! safe_restore_path_from_backup "${APACHE_BACKUP_DIR}/${_ridx}" "$_rpath"; then
+                    print_warn "Cannot restore Apache config ${_rpath}"
+                    apache_restore_failed=true
+                fi
+            done
+            if [[ "$apache_restore_failed" == false && "${APACHE_WAS_ACTIVE:-false}" == true ]]; then
+                if ! af_logged apache2ctl configtest; then
+                    print_warn "apache2ctl configtest failed after restoring previous GoAccess vhost configuration"
+                    apache_restore_failed=true
+                elif systemctl is-active --quiet apache2 2>/dev/null; then
+                    if ! af_logged systemctl reload apache2 || ! systemctl is-active --quiet apache2 2>/dev/null; then
+                        print_warn "Apache reload failed during rollback; attempting restart..."
+                        if ! af_logged systemctl restart apache2 || ! systemctl is-active --quiet apache2 2>/dev/null; then
+                            print_warn "Failed to restart Apache after restoring previous GoAccess vhost configuration"
+                            apache_restore_failed=true
+                        fi
+                    fi
+                else
+                    # Apache stopped (e.g., bind failure during forward graceful reload); restart it.
+                    if ! af_logged systemctl restart apache2 || ! systemctl is-active --quiet apache2 2>/dev/null; then
+                        print_warn "Failed to restart Apache after restoring previous GoAccess vhost configuration"
+                        apache_restore_failed=true
+                    fi
+                fi
+            fi
+        fi
+    fi
+    if [[ "$apache_restore_failed" == true ]]; then
+        # Move Apache recovery backup outside $AF_STATE_BACKUP so cleanup_state_transaction cannot delete it.
+        preserved_backup="${AF_TX_DIR}.apache-recovery"
+        if [[ -d "$APACHE_BACKUP_DIR" ]] && mv -- "$APACHE_BACKUP_DIR" "$preserved_backup"; then
+            :
+        else
+            preserved_backup="${AF_TX_DIR}"
+        fi
+        AF_STATE_RESTART_ON_ROLLBACK=false
+        cleanup_state_transaction "$status" return || true
+        if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+            af_write_failure_receipt 1 "rollback" "incomplete_rollback" "Apache rollback incomplete; recovery backup preserved at ${preserved_backup} (incomplete-rollback)"
+        else
+            printf 'AF_DIAG_FAILURE={"stage":"rollback","exit_code":1,"category":"incomplete_rollback","summary":"Apache rollback incomplete; recovery backup preserved at %s (incomplete-rollback)"}\n' "${preserved_backup}" >&2
+        fi
+        print_warn "Rollback incomplete; Apache recovery backup preserved at ${preserved_backup}"
+        exit 1
+    fi
+    cleanup_state_transaction "$status"
+}
+
+trap 'goaccess_rollback_trap $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Pre-check that WS_PORT is free now that af-goaccess.service has been stopped.
+check_loopback_port_free "WebSocket" "$WS_PORT"
+
+prepare_apt_package_transaction "$VERSION_RECEIPT" goaccess
+log_info "Starting installation for ${PACKAGE_NAME} (HTTP ${VHOST_HOST}:${APP_PORT}, WS 127.0.0.1:${WS_PORT}, log ${LOG_FILE}, anonymize=${ANONYMIZE_IP}, no_query_string=${NO_QUERY_STRING}, referrers=${ENABLE_REFERRERS}, exclude_loopback=${EXCLUDE_LOOPBACK}, keep_last=${KEEP_LAST})..."
+report_progress 15 "Updating APT package lists..."
+
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+
+report_progress 35 "Installing GoAccess from the distribution APT repository..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq goaccess
+verify_deb_installed goaccess
+
+if ! command -v apache2ctl >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq apache2
+fi
+
+GOACCESS_VER="$(resolve_installed_apt_package_version goaccess)"
+GOACCESS_UPSTREAM_VER="${GOACCESS_VER#*:}"
+if ! deb_compare_versions "$GOACCESS_UPSTREAM_VER" ge "1.4"; then
+    print_error "Installed goaccess version (${GOACCESS_VER}) is older than the minimum supported version (1.4)."
+    exit 1
+fi
+
+report_progress 55 "Configuring GoAccess service account, directories, and settings..."
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+fi
+
+# Create /var/lib/goaccess (root:root 0755), db (af-goaccess:af-goaccess 0700),
+# html (af-goaccess:www-data 2750), and placeholder index.html (0640) via O_NOFOLLOW descriptors.
+ensure_goaccess_runtime_paths
+
+# Apply POSIX default ACL on /var/lib/goaccess/html so www-data can always read newly created
+# index.html files even if an external drop-in forces UMask=0077.
+if command -v setfacl >/dev/null 2>&1; then
+    if ! af_logged setfacl -m "u:www-data:rx,g:www-data:rx,d:u::rwx,d:g::rx,d:o::-,d:u:www-data:r,d:g:www-data:r,d:m:rx" -- "$HTML_DIR"; then
+        log_warn "Could not set POSIX default ACL on ${HTML_DIR}; relying on ${DROPIN_PATH} (UMask=0027) and setgid ${HTML_DIR} for www-data readability."
+    fi
+else
+    log_info "setfacl not available; relying on ${DROPIN_PATH} (UMask=0027) and setgid ${HTML_DIR} for www-data readability."
+fi
+
+# Write dynamic WebSocket helper JS (root-owned 0644, outside af-goaccess write paths).
+write_config_file "$WS_HELPER_JS" 0644 <<'EOF'
+(function () {
+  if (!window.connection || !window.location || !window.location.hostname) {
+    return;
+  }
+  var proto = window.location.protocol === "https:" ? "wss://" : "ws://";
+  var host = window.location.hostname;
+  if (host.indexOf(":") !== -1 && host.charAt(0) !== "[") {
+    host = "[" + host + "]";
+  }
+  var port = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
+  window.connection.url = proto + host + ":" + port + "/ws";
+})();
+EOF
+
+# Persist AetherFlow-owned settings in /etc/goaccess/aetherflow.env (root-owned 0640).
+# Never chown/chmod the distro-owned /etc/goaccess directory.
+safe_config_python \
+    "$ENV_FILE" "$APP_PORT" "$WS_PORT" "$LOG_FILE" \
+    "$ANONYMIZE_IP" "$NO_QUERY_STRING" "$ENABLE_REFERRERS" "$EXCLUDE_LOOPBACK" "$KEEP_LAST" \
+    "$WS_URL_OVERRIDE" "$WS_ORIGIN_OVERRIDE" <<'PYEOF'
+import os
+import sys
+
+(
+    path,
+    http_port,
+    ws_port,
+    log_file,
+    anonymize_ip,
+    no_query_string,
+    enable_referrers,
+    exclude_loopback,
+    keep_last,
+    ws_url,
+    ws_origin,
+) = sys.argv[1:12]
+managed = {
+    "AF_GOACCESS_HTTP_PORT": http_port,
+    "AF_GOACCESS_WS_PORT": ws_port,
+    "AF_GOACCESS_LOG_FILE": log_file,
+    "AF_GOACCESS_ANONYMIZE_IP": anonymize_ip,
+    "AF_GOACCESS_NO_QUERY_STRING": no_query_string,
+    "AF_GOACCESS_REFERRERS": enable_referrers,
+    "AF_GOACCESS_EXCLUDE_LOOPBACK": exclude_loopback,
+    "AF_GOACCESS_KEEP_LAST": keep_last,
+    "AF_GOACCESS_WS_URL": ws_url,
+    "AF_GOACCESS_ORIGIN": ws_origin,
+}
+order = list(managed.keys())
+
+with ManagedConfig(path) as config:
+    existing_lines = config.read_text().splitlines() if config.metadata is not None else []
+    seen = set()
+    output = []
+    if not existing_lines:
+        output.append("# Managed by AetherFlow GoAccess installer; custom variables are preserved on update.")
+    for line in existing_lines:
+        stripped = line.strip()
+        key = None
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            cand = stripped[7:].strip() if stripped.startswith("export ") else stripped
+            key = cand.split("=", 1)[0].strip()
+        if key in managed:
+            if key not in seen:
+                output.append(f"{key}={managed[key]}")
+                seen.add(key)
+        else:
+            output.append(line)
+    for key in order:
+        if key not in seen:
+            output.append(f"{key}={managed[key]}")
+    config.write_text("\n".join(output) + "\n", mode=0o640)
+    if os.geteuid() == 0:
+        os.fchown(config.descriptor, 0, 0)
+PYEOF
+
+report_progress 72 "Writing hardened GoAccess systemd unit and drop-in..."
+# Build ExecStart flags (every flag verified across GoAccess 1.5.5, 1.7, 1.8.1, 1.9.3;
+# --ping-interval is version-gated to >= 1.7).
+GOACCESS_EFFECTIVE_WS_URL="${WS_URL_OVERRIDE:-ws://${PACKAGE_NAME}.aether.local:80/ws}"
+GOACCESS_EFFECTIVE_ORIGIN="${WS_ORIGIN_OVERRIDE:-http://127.0.0.1:${APP_PORT}}"
+
+GOACCESS_EXEC="/usr/bin/goaccess ${LOG_FILE} --no-global-config --log-format=VCOMBINED --persist --restore --db-path=${DB_DIR} -o ${REPORT_HTML} --real-time-html --addr=127.0.0.1 --port=${WS_PORT} --ws-url=${GOACCESS_EFFECTIVE_WS_URL} --origin=${GOACCESS_EFFECTIVE_ORIGIN}"
+if [[ "$EXCLUDE_LOOPBACK" == "1" ]]; then
+    GOACCESS_EXEC="${GOACCESS_EXEC} --exclude-ip=127.0.0.1 --exclude-ip=::1"
+fi
+if [[ -z "$WS_URL_OVERRIDE" ]]; then
+    GOACCESS_EXEC="${GOACCESS_EXEC} --html-custom-js=/af-ws.js"
+fi
+if [[ "$ANONYMIZE_IP" == "1" ]]; then
+    GOACCESS_EXEC="${GOACCESS_EXEC} --anonymize-ip"
+fi
+if [[ "$NO_QUERY_STRING" == "1" ]]; then
+    GOACCESS_EXEC="${GOACCESS_EXEC} --no-query-string"
+fi
+if [[ "$ENABLE_REFERRERS" != "1" ]]; then
+    GOACCESS_EXEC="${GOACCESS_EXEC} --ignore-panel=REFERRERS --ignore-panel=KEYPHRASES"
+fi
+if (( KEEP_LAST > 0 )); then
+    GOACCESS_EXEC="${GOACCESS_EXEC} --keep-last=${KEEP_LAST}"
+fi
+if deb_compare_versions "$GOACCESS_UPSTREAM_VER" ge "1.7"; then
+    GOACCESS_EXEC="${GOACCESS_EXEC} --ping-interval=60"
+fi
+
+# Note: Environment=AF_GOACCESS_HTTP_PORT=<APP_PORT> MUST appear before any other *_PORT= or --port
+# so af-runner's extract_runner_systemd_or_apache_port resolves the HTTP port (not the WS port).
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=GoAccess Real-Time Apache Log Analytics (AetherFlow Managed)
+Documentation=https://goaccess.io/man
+After=network-online.target apache2.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=AF_GOACCESS_HTTP_PORT=${APP_PORT}
+EnvironmentFile=-${ENV_FILE}
+User=${APP_USER}
+Group=${APP_GROUP}
+SupplementaryGroups=adm
+UMask=0027
+StandardInput=null
+WorkingDirectory=${DATA_DIR}
+ExecStart=${GOACCESS_EXEC}
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=120
+KillMode=control-group
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+TemporaryFileSystem=/var/log:ro
+BindReadOnlyPaths=${APACHE_LOG_DIR}
+InaccessiblePaths=-/run/log/journal -/var/log/journal
+ReadWritePaths=${DB_DIR} ${HTML_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Write a 20-* drop-in so af-runner's 10-aetherflow-sandbox.conf (UMask=0077, ProtectHome=read-only,
+# ReadWritePaths=/var/lib/goaccess) cannot break www-data HTML readability or widen /var/lib/goaccess writes.
+safe_config_python "$DROPIN_DIR" <<'PYEOF'
+import os, pathlib, sys
+p = pathlib.PurePath(sys.argv[1])
+cur = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for part in p.parts[1:]:
+        try:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+        except FileNotFoundError:
+            try:
+                os.mkdir(part, 0o755, dir_fd=cur)
+            except FileExistsError:
+                pass
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+        os.close(cur)
+        cur = nxt
+    os.fchmod(cur, 0o755)
+finally:
+    os.close(cur)
+PYEOF
+
+write_config_file "$DROPIN_PATH" 0644 <<EOF
+[Service]
+# Runs after 10-aetherflow-sandbox.conf to keep index.html readable by Apache (www-data),
+# hide /home and /root, and restrict writes strictly to db and html subdirectories.
+UMask=0027
+ProtectHome=true
+ReadWritePaths=
+ReadWritePaths=${DB_DIR} ${HTML_DIR}
+EOF
+
+# Daily persistence checkpoint: GoAccess only writes its on-disk DB on graceful SIGTERM shutdown.
+# Schedule try-restart after distro logrotate.timer (00:00 + up to 1h randomized delay) so crash/power-loss
+# data loss is bounded to the interval since the last clean stop/checkpoint.
+write_config_file "$CHECKPOINT_SERVICE_PATH" 0644 <<EOF
+[Unit]
+Description=Daily persistence checkpoint for GoAccess analytics (AetherFlow Managed)
+After=${SERVICE_NAME}.service logrotate.service
+
+[Service]
+Type=oneshot
+StandardInput=null
+ExecStart=/usr/bin/systemctl try-restart ${SERVICE_NAME}.service
+EOF
+
+write_config_file "$CHECKPOINT_TIMER_PATH" 0644 <<EOF
+[Unit]
+Description=Daily GoAccess persistence checkpoint timer (AetherFlow Managed)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=${CHECKPOINT_SERVICE_NAME}.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# Remove legacy daily restart timer/service from earlier installer versions if present.
+if [[ -e "$LEGACY_ROTATE_TIMER_PATH" || -L "$LEGACY_ROTATE_TIMER_PATH" || -e "$LEGACY_ROTATE_SERVICE_PATH" || -L "$LEGACY_ROTATE_SERVICE_PATH" ]]; then
+    af_logged systemctl disable --now "${LEGACY_ROTATE_SERVICE_NAME}.timer" || true
+    af_logged systemctl stop "${LEGACY_ROTATE_SERVICE_NAME}.service" || true
+    rm -f -- "$LEGACY_ROTATE_TIMER_PATH" "$LEGACY_ROTATE_SERVICE_PATH"
+fi
+
+report_progress 82 "Configuring shared Apache loopback backend VirtualHost on 127.0.0.1:${APP_PORT}..."
+APACHE_MUTATED=true
+configure_apache_app_listener "$PACKAGE_NAME" "$APP_PORT"
+
+if [[ "$MIGRATE_LEGACY_VHOST" == true ]]; then
+    log_info "Migrating legacy AetherFlow GoAccess vhost ${LEGACY_APACHE_VHOST_PATH} to ${APACHE_VHOST_PATH}."
+    if command -v a2dissite >/dev/null 2>&1; then
+        af_logged a2dissite -q "${PACKAGE_NAME}.conf" || true
+    fi
+    rm -f -- "$LEGACY_APACHE_SITE_LINK" "$LEGACY_APACHE_VHOST_PATH"
+fi
+
+if [[ -n "$WS_ORIGIN_OVERRIDE" ]]; then
+    WS_LOCATION_BLOCK="$(cat <<EOF
+    <Location /ws>
+        Require expr "-n %{HTTP:Origin} && tolower(%{HTTP:Origin}) == tolower('${WS_ORIGIN_OVERRIDE}')"
+    </Location>
+EOF
+)"
+else
+    WS_LOCATION_BLOCK="$(cat <<EOF
+    <Location /ws>
+        Require expr "-n %{HTTP:Origin} && ( (-n %{HTTP:X-Forwarded-Proto} && -n %{HTTP:X-Forwarded-Host} && tolower(%{HTTP:Origin}) == tolower(%{HTTP:X-Forwarded-Proto}) . '://' . tolower(%{HTTP:X-Forwarded-Host})) || (-n %{HTTP:X-Forwarded-Proto} && -z %{HTTP:X-Forwarded-Host} && tolower(%{HTTP:Origin}) == tolower(%{HTTP:X-Forwarded-Proto}) . '://' . tolower(%{HTTP:Host})) || (-z %{HTTP:X-Forwarded-Proto} && -z %{HTTP:X-Forwarded-Host} && tolower(%{HTTP:Origin}) == tolower(%{REQUEST_SCHEME}) . '://' . tolower(%{HTTP:Host})) )"
+        RequestHeader set Origin "http://127.0.0.1:${APP_PORT}"
+    </Location>
+EOF
+)"
+fi
+
+if [[ -z "$WS_URL_OVERRIDE" ]]; then
+    WS_HELPER_BLOCK="$(cat <<EOF
+    Alias /af-ws.js ${WS_HELPER_JS}
+    <Directory ${DATA_DIR}>
+        Options None
+        AllowOverride None
+        <Files "af-ws.js">
+            Require all granted
+        </Files>
+    </Directory>
+EOF
+)"
+    ALLOWLIST_REGEX='^/(?!$|index\.html$|af-ws\.js$|ws(?:/|$))'
+else
+    WS_HELPER_BLOCK=""
+    ALLOWLIST_REGEX='^/(?!$|index\.html$|ws(?:/|$))'
+fi
+
+write_config_file "$APACHE_VHOST_PATH" 0644 <<EOF
+${VHOST_MARKER} (backend vhost)
+<VirtualHost ${VHOST_HOST}:${APP_PORT}>
+    DocumentRoot ${HTML_DIR}
+    DirectoryIndex index.html
+    CustomLog /dev/null combined
+    ProxyRequests Off
+    ProxyPass /ws ws://127.0.0.1:${WS_PORT}/
+    ProxyPassReverse /ws ws://127.0.0.1:${WS_PORT}/
+${WS_LOCATION_BLOCK}
+    <Directory ${HTML_DIR}>
+        Options None
+        AllowOverride None
+        Require all granted
+    </Directory>
+${WS_HELPER_BLOCK}
+    <LocationMatch "${ALLOWLIST_REGEX}">
+        Require all denied
+    </LocationMatch>
+</VirtualHost>
+EOF
+
+if command -v a2enmod >/dev/null 2>&1; then
+    _missing_mods=()
+    for _mod in proxy proxy_http proxy_wstunnel headers alias; do
+        if [[ ! -e "${APACHE_ROOT}/mods-enabled/${_mod}.load" ]]; then
+            _missing_mods+=("${_mod}")
+        fi
+    done
+    if (( ${#_missing_mods[@]} > 0 )); then
+        af_logged a2enmod -q "${_missing_mods[@]}"
+    fi
+fi
+
+if command -v a2ensite >/dev/null 2>&1; then
+    af_logged a2ensite -q "${APACHE_VHOST_NAME}"
+fi
+mkdir -p "${APACHE_ROOT}/sites-enabled"
+ln -sfn -- "../sites-available/${APACHE_VHOST_NAME}" "$APACHE_SITE_LINK"
+
+af_logged apache2ctl configtest
+if systemctl is-active --quiet apache2; then
+    af_logged systemctl enable apache2 || true
+    af_logged systemctl reload apache2
+else
+    af_logged systemctl enable --now apache2
+fi
+if ! systemctl is-active --quiet apache2; then
+    print_error "Apache2 is not active after applying GoAccess VirtualHost configuration."
+    exit 1
+fi
+
+report_progress 90 "Starting ${SERVICE_NAME}.service and verifying HTTP + WebSocket readiness..."
+af_logged systemctl daemon-reload
+if [[ "$PRE_UNIT_EXISTED" == false ]]; then
+    FRESH_UNIT_ENABLED=true
+fi
+af_logged systemctl enable "${SERVICE_NAME}.service"
+af_logged systemctl restart "${SERVICE_NAME}.service"
+
+# Poll until af-goaccess.service is active AND 127.0.0.1:<WS_PORT> accepts connections.
+# Large 90-day DB restores + initial log parses can take well over 30s on busy hosts, so default to 180s
+# while failing fast if the service enters a failed/inactive state or restarts during startup.
+READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-180}"
+if [[ ! "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || (( READINESS_ATTEMPTS > 600 )); then
+    READINESS_ATTEMPTS=180
+fi
+HTTP_READINESS_ATTEMPTS="$READINESS_ATTEMPTS"
+if (( HTTP_READINESS_ATTEMPTS > 30 )); then
+    HTTP_READINESS_ATTEMPTS=30
+fi
+
+_start_pid="$(systemctl show -p ExecMainPID --value "${SERVICE_NAME}.service" 2>/dev/null || true)"
+_start_restarts="$(systemctl show -p NRestarts --value "${SERVICE_NAME}.service" 2>/dev/null || true)"
+WS_READY=false
+for (( _attempt = 1; _attempt <= READINESS_ATTEMPTS; _attempt++ )); do
+    _cur_state="$(read_systemd_active_state "${SERVICE_NAME}.service")"
+    if [[ "$_cur_state" == "failed" || "$_cur_state" == "inactive" ]]; then
+        print_error "Service ${SERVICE_NAME}.service entered ${_cur_state} state while waiting for WebSocket readiness."
+        exit 1
+    fi
+    _cur_restarts="$(systemctl show -p NRestarts --value "${SERVICE_NAME}.service" 2>/dev/null || true)"
+    if [[ "$_start_restarts" =~ ^[0-9]+$ && "$_cur_restarts" =~ ^[0-9]+$ ]] && (( _cur_restarts > _start_restarts )); then
+        print_error "Service ${SERVICE_NAME}.service crash-looped while waiting for WebSocket readiness (NRestarts ${_start_restarts} -> ${_cur_restarts})."
+        exit 1
+    fi
+    _cur_pid="$(systemctl show -p ExecMainPID --value "${SERVICE_NAME}.service" 2>/dev/null || true)"
+    if [[ "$_start_pid" =~ ^[1-9][0-9]*$ && "$_cur_pid" =~ ^[1-9][0-9]*$ && "$_cur_pid" != "$_start_pid" ]]; then
+        print_error "Service ${SERVICE_NAME}.service restarted while waiting for WebSocket readiness (PID ${_start_pid} -> ${_cur_pid})."
+        exit 1
+    fi
+    if [[ -z "$_start_pid" || "$_start_pid" == "0" ]] && [[ "$_cur_pid" =~ ^[1-9][0-9]*$ ]]; then
+        _start_pid="$_cur_pid"
+    fi
+    if systemctl is-active --quiet "${SERVICE_NAME}.service"; then
+        _ws_code="$(curl --disable --noproxy '*' -sS --connect-timeout 2 --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${WS_PORT}/" 2>/dev/null || true)"
+        case "$_ws_code" in
+            101|200|400|426)
+                WS_READY=true
+                break
+                ;;
+        esac
+    fi
+    if (( _attempt < READINESS_ATTEMPTS )); then
+        sleep 1
+    fi
+done
+
+if [[ "$WS_READY" != true ]]; then
+    print_error "GoAccess WebSocket listener did not become ready on 127.0.0.1:${WS_PORT}."
+    exit 1
+fi
+
+# Confirm the service remains active and does not crash-loop over a brief stability window.
+_initial_pid="$(systemctl show -p ExecMainPID --value "${SERVICE_NAME}.service" 2>/dev/null || true)"
+_initial_restarts="$(systemctl show -p NRestarts --value "${SERVICE_NAME}.service" 2>/dev/null || true)"
+for _stab in 1 2; do
+    sleep 1
+    if ! systemctl is-active --quiet "${SERVICE_NAME}.service"; then
+        print_error "Service ${SERVICE_NAME}.service exited shortly after startup."
+        exit 1
+    fi
+    _cur_pid="$(systemctl show -p ExecMainPID --value "${SERVICE_NAME}.service" 2>/dev/null || true)"
+    _cur_restarts="$(systemctl show -p NRestarts --value "${SERVICE_NAME}.service" 2>/dev/null || true)"
+    if [[ -n "$_initial_pid" && "$_initial_pid" != "0" && -n "$_cur_pid" && "$_cur_pid" != "$_initial_pid" ]]; then
+        print_error "Service ${SERVICE_NAME}.service restarted during readiness check (PID ${_initial_pid} -> ${_cur_pid})."
+        exit 1
+    fi
+    if [[ -n "$_initial_restarts" && -n "$_cur_restarts" && "$_cur_restarts" != "$_initial_restarts" ]]; then
+        print_error "Service ${SERVICE_NAME}.service crash-looped during readiness check (NRestarts ${_initial_restarts} -> ${_cur_restarts})."
+        exit 1
+    fi
+done
+
+# Verify HTTP report is non-empty regular file and served cleanly at 127.0.0.1:<APP_PORT>/.
+# Use a range sample (-r 0-65535) with a generous 256 MiB fallback cap so large real reports are never rejected.
+HTTP_READY=false
+_probe_dir="${TMPDIR:-/tmp}"
+mkdir -p "$_probe_dir"
+_probe_file="$(mktemp "${_probe_dir}/af-goaccess-ready.XXXXXX")"
+for (( _attempt = 1; _attempt <= HTTP_READINESS_ATTEMPTS; _attempt++ )); do
+    if systemctl is-active --quiet apache2 && [[ -f "$REPORT_HTML" && ! -L "$REPORT_HTML" && -s "$REPORT_HTML" ]]; then
+        : > "$_probe_file"
+        if curl --disable --noproxy '*' -r 0-65535 --max-filesize 268435456 -fsS --connect-timeout 2 --max-time 5 "http://127.0.0.1:${APP_PORT}/" > "$_probe_file" 2>/dev/null; then
+            if apache_app_probe_body_is_healthy "$PACKAGE_NAME" "$_probe_file"; then
+                HTTP_READY=true
+                break
+            fi
+        fi
+    fi
+    if (( _attempt < HTTP_READINESS_ATTEMPTS )); then
+        sleep 1
+    fi
+done
+rm -f -- "$_probe_file"
+
+if [[ "$HTTP_READY" != true ]]; then
+    print_error "GoAccess HTTP report did not become ready at http://127.0.0.1:${APP_PORT}/."
+    exit 1
+fi
+
+if [[ "$PRE_CHECKPOINT_TIMER_EXISTED" == false ]]; then
+    FRESH_CHECKPOINT_TIMER_ENABLED=true
+fi
+af_logged systemctl enable --now "${CHECKPOINT_SERVICE_NAME}.timer"
+
+queue_app_version "$VERSION_RECEIPT" "$GOACCESS_VER"
+commit_app_versions
+printf '%s\n' "$APT_OWNED_BY_AF" | write_config_file "$APT_OWNED_RECEIPT" 0644
+write_lock "$PACKAGE_NAME"
+
+report_progress 100 "GoAccess ${GOACCESS_VER} installed on 127.0.0.1:${APP_PORT} (WebSocket 127.0.0.1:${WS_PORT})."
+log_info "${PACKAGE_NAME} installed successfully"

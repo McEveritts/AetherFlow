@@ -1,0 +1,128 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Dagu
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="dagu"
+SERVICE_NAME="af-dagu"
+APP_LABEL="Dagu"
+APP_USER="dagu"
+APP_GROUP="dagu"
+APP_INSTALL_DIR="/opt/dagu"
+APP_CONFIG_DIR="/etc/dagu"
+ACCOUNT_MARKER="${APP_CONFIG_DIR}/.af-account-created"
+APP_DATA_DIR="/var/lib/dagu"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+verify_dagu_account_marker() {
+    python3 -I - "$1" "$2" <<'PYEOF'
+import os, pathlib, stat, sys
+
+marker_path, expected_user = sys.argv[1:3]
+p = pathlib.PurePosixPath(marker_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    fd = os.open(p.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(1)
+        if os.geteuid() == 0 and st.st_uid != 0:
+            raise SystemExit(1)
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise SystemExit(1)
+        with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="strict") as fh:
+            lines = {line.strip() for line in fh.read(4096).splitlines() if line.strip()}
+        if f"account={expected_user}" not in lines or "created_by=aetherflow" not in lines:
+            raise SystemExit(1)
+        if "group_created=1" in lines:
+            print("user_and_group")
+        else:
+            print("user_only")
+    finally:
+        os.close(fd)
+except OSError:
+    raise SystemExit(1)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 25 "Stopping and removing ${SERVICE_NAME}.service..."
+
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+if [[ -L "$UNIT_PATH" && "$(readlink "$UNIT_PATH" 2>/dev/null || true)" == "/dev/null" ]]; then
+    af_logged systemctl unmask "$SERVICE_NAME" || true
+    if [[ -L "$UNIT_PATH" && "$(readlink "$UNIT_PATH" 2>/dev/null || true)" == "/dev/null" ]]; then
+        rm -f -- "$UNIT_PATH"
+    fi
+fi
+
+purge_systemd_unit "$SERVICE_NAME"
+
+report_progress 60 "Removing ${APP_LABEL} binaries..."
+safe_rm_rf "$APP_INSTALL_DIR"
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging ${APP_LABEL} data, configuration, backups, and owned service account..."
+    ACCOUNT_PROVENANCE=""
+    ACCOUNT_PROVENANCE="$(verify_dagu_account_marker "$ACCOUNT_MARKER" "$APP_USER" 2>/dev/null || true)"
+    # Delete the owned service account BEFORE removing /etc/dagu (and its
+    # provenance marker) so a mid-purge account deletion failure preserves
+    # ownership provenance for retries.
+    if [[ "$ACCOUNT_PROVENANCE" == "user_and_group" ]]; then
+        purge_system_user "$APP_USER" --keep-home
+    elif [[ "$ACCOUNT_PROVENANCE" == "user_only" ]]; then
+        if LC_ALL=C getent passwd "$APP_USER" >/dev/null 2>&1; then
+            userdel "$APP_USER"
+        fi
+        if LC_ALL=C getent group "$APP_GROUP" >/dev/null 2>&1; then
+            print_warn "Retaining group '${APP_GROUP}' because it was not created by AetherFlow (missing group_created=1 in ${ACCOUNT_MARKER})."
+        fi
+    elif LC_ALL=C getent passwd "$APP_USER" >/dev/null 2>&1 || LC_ALL=C getent group "$APP_GROUP" >/dev/null 2>&1; then
+        print_warn "Retaining account '${APP_USER}' because it was not created by AetherFlow (missing verified ${ACCOUNT_MARKER})."
+    fi
+    purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"
+    purge_app_archive_backups "$PACKAGE_NAME" "$APP_INSTALL_DIR"
+    safe_rm_rf "$APP_DATA_DIR"
+    safe_rm_rf "$APP_CONFIG_DIR"
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "$PACKAGE_NAME"
+report_progress 100 "${APP_LABEL} removed; application data and configuration retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully."

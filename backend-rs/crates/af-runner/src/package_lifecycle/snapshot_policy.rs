@@ -9,6 +9,35 @@ pub(super) enum RuntimeFilter {
     Nextcloud,
     Paperless,
     Calibre,
+    Copyparty,
+    BulkPayload(&'static [&'static str]),
+    Gokapi,
+    CodeServer,
+    Changedetection,
+}
+
+// The IDE user's home (/var/lib/code-server) is writable anywhere by the IDE user: workspaces,
+// toolchains, extensions and editor caches can exceed the snapshot ceiling. Snapshot an
+// allowlist of editor state only (excluded entries stay live on restore); the installer keeps
+// its own backup of data/ and config.yaml.
+fn code_server_excludes(relative: &Path, name: &str) -> bool {
+    let parent = relative.parent().unwrap_or(Path::new(""));
+    if parent == Path::new("") {
+        !matches!(name, "data" | ".config" | "extensions")
+    } else if parent == Path::new("data") {
+        !matches!(name, "User" | "Machine")
+    } else if parent == Path::new("data/User") {
+        !matches!(
+            name,
+            "settings.json" | "keybindings.json" | "tasks.json" | "snippets"
+        )
+    } else if parent == Path::new(".config") {
+        name != "code-server"
+    } else if parent == Path::new("extensions") {
+        !matches!(name, "extensions.json" | ".obsolete")
+    } else {
+        false
+    }
 }
 
 impl RuntimeFilter {
@@ -25,6 +54,68 @@ impl RuntimeFilter {
             ("nextcloud", Some("var/www/nextcloud" | "var/www/html/nextcloud")) => Self::Nextcloud,
             ("paperless-ngx", Some("var/lib/paperless")) => Self::Paperless,
             ("calibreweb", Some("var/lib/calibre-library")) => Self::Calibre,
+            ("copyparty", Some("var/lib/copyparty")) => Self::Copyparty,
+            // Downloaded media, photo originals, model weights and ML caches are
+            // operator payloads that installers never migrate; keep app state only.
+            ("ntfy", Some("var/lib/ntfy")) => Self::BulkPayload(&["attachments"]),
+            ("metube", Some("var/lib/metube")) => Self::BulkPayload(&["downloads", "temp"]),
+            ("photoprism", Some("var/lib/photoprism")) => Self::BulkPayload(&[
+                "originals",
+                "import",
+                "storage/cache",
+                "storage/backup",
+                "storage/backups",
+            ]),
+            // ~1 GB of bundled binaries/libs/assets; stage_app_archive keeps /opt/photoprism.af-backup.*.
+            ("photoprism", Some("opt/photoprism")) => Self::BulkPayload(&["bin", "lib", "assets"]),
+            ("ollama", Some("var/lib/ollama")) => Self::BulkPayload(&["models"]),
+            // Multi-GB CUDA/ROCm runtimes exceed the snapshot ceiling; the installer's
+            // stage_app_archive already keeps a full rollback copy of /opt/ollama.
+            ("ollama", Some("opt/ollama")) => Self::BulkPayload(&["bin", "lib"]),
+            ("open-webui", Some("var/lib/open-webui")) => Self::BulkPayload(&["cache", "uploads"]),
+            // The venv (torch + ~290 wheels) and bundled CPython exceed the ceiling;
+            // the installer keeps its own /opt/open-webui.af-backup.* rollback copy.
+            ("open-webui", Some("opt/open-webui")) => Self::BulkPayload(&[".venv", "python"]),
+            // Plaintext bootstrap admin password must never enter a snapshot.
+            ("open-webui", Some("etc/open-webui")) => Self::BulkPayload(&[".bootstrap-admin.env"]),
+            ("gokapi", Some("var/lib/gokapi")) => Self::Gokapi,
+            ("vikunja", Some("var/lib/vikunja")) => Self::BulkPayload(&["files"]),
+            ("code-server", Some("var/lib/code-server")) => Self::CodeServer,
+            ("kiwix", Some("var/lib/kiwix")) => Self::BulkPayload(&["zim"]),
+            ("mediamtx", Some("var/lib/mediamtx")) => Self::BulkPayload(&["recordings"]),
+            ("bookstack", Some("var/lib/bookstack")) => {
+                Self::BulkPayload(&["storage-uploads", "public-uploads", "backups"])
+            }
+            ("bookstack", Some("var/www/bookstack")) => {
+                Self::BulkPayload(&["storage/uploads", "public/uploads"])
+            }
+            ("stirling-pdf", Some("var/lib/stirling-pdf")) => Self::BulkPayload(&[
+                "storage",
+                "tmp",
+                "pipeline/watchedFolders",
+                "pipeline/finishedFolders",
+                "logs",
+            ]),
+            ("kapowarr", Some("var/lib/kapowarr")) => Self::BulkPayload(&["temp_downloads"]),
+            ("homebox", Some("var/lib/homebox")) => Self::BulkPayload(&["data"]),
+            ("readeck", Some("var/lib/readeck")) => Self::BulkPayload(&["bookmarks"]),
+            // Plaintext bootstrap/legacy admin password files must never enter a snapshot.
+            ("dagu", Some("var/lib/dagu")) => Self::BulkPayload(&[
+                "logs",
+                "data/dag-runs",
+                "data/artifacts",
+                "initial-admin.password",
+            ]),
+            ("dagu", Some("etc/dagu")) => Self::BulkPayload(&[".initial-admin.password"]),
+            ("stirling-pdf", Some("etc/stirling-pdf")) => {
+                Self::BulkPayload(&["initial-admin-credentials.txt"])
+            }
+            ("tuwunel", Some("var/lib/tuwunel")) => Self::BulkPayload(&["media"]),
+            // Game-server worlds, backups, downloaded binaries and caches can be many GB.
+            ("pufferpanel", Some("var/lib/pufferpanel")) => {
+                Self::BulkPayload(&["servers", "backups", "cache", "binaries"])
+            }
+            ("changedetection", Some("var/lib/changedetection")) => Self::Changedetection,
             _ => Self::None,
         }
     }
@@ -88,8 +179,60 @@ impl RuntimeFilter {
                         )
                     )
             }
+            // User uploads live in files/; hist/<volume>/{th,ac} are regenerable
+            // thumbnail and transcode caches. Keep up2k databases and config.
+            Self::Copyparty => {
+                relative == Path::new("files")
+                    || (meta.is_dir()
+                        && matches!(name, "th" | "ac")
+                        && relative.components().count() == 3
+                        && relative.starts_with("hist"))
+            }
+            Self::BulkPayload(paths) => paths.iter().any(|path| relative == Path::new(path)),
+            Self::CodeServer => code_server_excludes(relative, name),
+            // Per-watch <uuid>/ dirs hold unbounded history snapshots, screenshots and fetched
+            // HTML; keep only the watch/tag definitions and the history index.
+            Self::Changedetection => {
+                let mut components = relative.components();
+                let first = components
+                    .next()
+                    .and_then(|c| c.as_os_str().to_str())
+                    .unwrap_or_default();
+                let depth = relative.components().count();
+                is_uuid_like(first)
+                    && depth >= 2
+                    && !(depth == 2
+                        && !meta.is_dir()
+                        && matches!(name, "watch.json" | "tag.json" | "history.txt"))
+            }
+            // Shared upload blobs (40-hex SHA1 names, chunk-<uuid>) sit beside the
+            // SQLite database in data/; keep any SQLite DB and its journals.
+            Self::Gokapi => {
+                !meta.is_dir()
+                    && relative.parent() == Some(Path::new("data"))
+                    && !is_gokapi_sqlite_name(name)
+            }
         }
     }
+}
+
+fn is_uuid_like(name: &str) -> bool {
+    name.len() == 36
+        && name.chars().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+fn is_gokapi_sqlite_name(name: &str) -> bool {
+    let base = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+    name.starts_with("gokapi.sqlite")
+        || [".sqlite", ".sqlite3", ".db"]
+            .iter()
+            .any(|ext| base.ends_with(ext))
 }
 
 pub(crate) const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -263,6 +406,25 @@ impl SnapshotBudget {
     }
 }
 
+/// Applies the live owner/mode to parents created by `retain_exclusions`, deepest first, through a
+/// directory fd opened with O_NOFOLLOW so a swapped-in symlink is never followed.
+fn apply_created_parent_metadata(created: &[(PathBuf, std::fs::Metadata)]) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // SAFETY: geteuid has no preconditions.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    for (dir, source_meta) in created.iter().rev() {
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)?;
+        if is_root {
+            std::os::unix::fs::fchown(&handle, Some(source_meta.uid()), Some(source_meta.gid()))?;
+        }
+        handle.set_permissions(std::fs::Permissions::from_mode(source_meta.mode() & 0o7777))?;
+    }
+    Ok(())
+}
+
 impl CommittedSwap {
     pub(super) fn retain_exclusions(&mut self, filter: RuntimeFilter) -> std::io::Result<()> {
         fn walk(
@@ -270,6 +432,7 @@ impl CommittedSwap {
             swap: &mut CommittedSwap,
             relative: &Path,
             filter: RuntimeFilter,
+            created_parents: &mut Vec<(PathBuf, std::fs::Metadata)>,
         ) -> std::io::Result<()> {
             for entry in std::fs::read_dir(old.join(relative))? {
                 let entry = entry?;
@@ -279,9 +442,32 @@ impl CommittedSwap {
                     let destination = swap.target_path.join(&child);
                     verify_no_symlink_ancestors_with_root(&destination, None)
                         .map_err(std::io::Error::other)?;
-                    std::fs::create_dir_all(
-                        destination.parent().expect("destination has a parent"),
-                    )?;
+                    // Parents missing from the restored snapshot (e.g. created by the app after
+                    // the snapshot) are created private and writable here; their live owner/mode
+                    // is applied deepest-first after the walk, so read-only parents still accept
+                    // the retained payloads and the service user can write where it could before.
+                    let mut parent_relative = PathBuf::new();
+                    for component in relative.components() {
+                        parent_relative.push(component);
+                        let target_dir = swap.target_path.join(&parent_relative);
+                        match target_dir.symlink_metadata() {
+                            Ok(meta) if meta.is_dir() => continue,
+                            Ok(_) => {
+                                return Err(std::io::Error::other(format!(
+                                    "Restored snapshot has a non-directory at {}",
+                                    target_dir.display()
+                                )));
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error),
+                        }
+                        {
+                            use std::os::unix::fs::DirBuilderExt;
+                            std::fs::DirBuilder::new().mode(0o700).create(&target_dir)?;
+                        }
+                        let source_meta = std::fs::symlink_metadata(old.join(&parent_relative))?;
+                        created_parents.push((target_dir, source_meta));
+                    }
                     if destination.symlink_metadata().is_ok() {
                         return Err(std::io::Error::other(format!(
                             "Conflicting snapshot payload at {}",
@@ -291,7 +477,7 @@ impl CommittedSwap {
                     std::fs::rename(entry.path(), destination)?;
                     swap.retained.push(child);
                 } else if meta.is_dir() {
-                    walk(old, swap, &child, filter)?;
+                    walk(old, swap, &child, filter, created_parents)?;
                 }
             }
             Ok(())
@@ -303,7 +489,9 @@ impl CommittedSwap {
                 .clone()
                 .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
             {
-                walk(&old, self, Path::new(""), filter)?;
+                let mut created_parents = Vec::new();
+                walk(&old, self, Path::new(""), filter, &mut created_parents)?;
+                apply_created_parent_metadata(&created_parents)?;
             }
         }
         Ok(())
@@ -371,6 +559,33 @@ mod tests {
             ("nextcloud", "var/www/nextcloud", &["config/config.php", "apps/example/appinfo/info.xml"], &["data/user/file", "updater-123/archive"]),
             ("paperless-ngx", "var/lib/paperless", &["data/db.sqlite3"], &["media/archive.pdf", "data/index/data"]),
             ("calibreweb", "var/lib/calibre-library", &["metadata.db", "app.db", "gdrive.db", "app.json"], &["Author/Title/book.epub", "Author/Title/book.pdf"]),
+            ("copyparty", "var/lib/copyparty", &["hist/files-abc/up2k.db", ".config/copyparty/sessions.db", "files-note/th/keep"], &["files/video.mkv", "hist/files-abc/th/ab/thumb.webp", "hist/files-abc/ac/ab/song.opus"]),
+            ("ntfy", "var/lib/ntfy", &["cache.db", "user.db", "user.db-wal"], &["attachments/abc123"]),
+            ("metube", "var/lib/metube", &[".metube/queue", "operator.env"], &["downloads/video.mkv", "temp/part.tmp"]),
+            ("photoprism", "var/lib/photoprism", &["storage/index.db", "storage/sidecar/a.yml"], &["originals/a.jpg", "import/b.jpg", "storage/cache/thumbnails/c.jpg", "storage/backup/sqlite/2026-12-19.sql", "storage/backups/sqlite/2026-12-17.sql"]),
+            ("photoprism", "opt/photoprism", &["LICENSE"], &["bin/photoprism", "lib/libtensorflow.so", "assets/static/app.js"]),
+            ("ollama", "var/lib/ollama", &[".ollama/id_ed25519"], &["models/blobs/sha256-abc"]),
+            ("ollama", "opt/ollama", &["LICENSE"], &["bin/ollama", "lib/ollama/cuda_v13/libcublasLt.so.13"]),
+            ("open-webui", "var/lib/open-webui", &["webui.db", "vector_db/chroma.sqlite3"], &["cache/embedding/model.bin", "uploads/doc.pdf"]),
+            ("open-webui", "opt/open-webui", &["LICENSE"], &[".venv/lib/python3.12/site-packages/torch/lib/libtorch_cpu.so", "python/bin/python3"]),
+            ("open-webui", "etc/open-webui", &["open-webui.env"], &[".bootstrap-admin.env"]),
+            ("vikunja", "var/lib/vikunja", &["vikunja.db", "vikunja.db-wal"], &["files/1", "files/2"]),
+            ("gokapi", "var/lib/gokapi", &["config/config.json", "data/gokapi.sqlite", "data/gokapi.sqlite-wal", "data/custom.sqlite", "data/custom.sqlite-shm", "data/files.db-journal"], &["data/0123abcd", "data/e2e-blob", "data/chunk-1b2c"]),
+            ("code-server", "var/lib/code-server", &["data/User/settings.json", "data/User/snippets/rust.json", "data/Machine/settings.json", ".config/code-server/state", "extensions/extensions.json", "extensions/.obsolete"], &["workspace/repo/src/main.rs", "miniconda3/bin/python", "repo/README.md", "extensions/ext-1.0/package.json", ".cache/pip/wheel", ".local/share/x", ".config/gcloud/creds", "data/CachedData/abc/blob", "data/logs/20261217/main.log", "data/User/globalStorage/ext/server.bin", "data/User/workspaceStorage/abc/state.vscdb", "data/User/History/abc/entries.json", ".rustup/toolchains/stable/bin/rustc"]),
+            ("stirling-pdf", "var/lib/stirling-pdf", &["configs/custom_settings.yml", "configs/stirling-pdf-DB-2.3.232.mv.db", "pipeline/defaultWebUIConfigs/a.json"], &["storage/u1/file.pdf", "tmp/upload.part", "pipeline/watchedFolders/in.pdf", "pipeline/finishedFolders/out.pdf", "logs/stirling-pdf.log"]),
+            ("kapowarr", "var/lib/kapowarr", &["Kapowarr.db", "logs/Kapowarr.log"], &["temp_downloads/issue.cbz"]),
+            ("homebox", "var/lib/homebox", &["homebox.db", "homebox.db-wal"], &["data/attachments/receipt.pdf"]),
+            ("readeck", "var/lib/readeck", &["db.sqlite3", "db.sqlite3-wal"], &["bookmarks/a1/b2c3.zip"]),
+            ("dagu", "var/lib/dagu", &["data/users/u1.json", "data/apikeys/k.json", "dags/etl.yaml"], &["logs/etl/run.log", "data/dag-runs/etl/run.json", "data/artifacts/a.bin", "initial-admin.password"]),
+            ("dagu", "etc/dagu", &["config.yaml"], &[".initial-admin.password"]),
+            ("stirling-pdf", "etc/stirling-pdf", &["stirling-pdf.env"], &["initial-admin-credentials.txt"]),
+            ("changedetection", "var/lib/changedetection", &["changedetection.json", "secret.txt", "url-watches.json", "0b6a5f3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b/watch.json", "0b6a5f3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b/history.txt", "0b6a5f3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b/tag.json", "not-a-uuid/keep.txt"], &["0b6a5f3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b/1700000000.txt.br", "0b6a5f3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b/last-screenshot.png", "0b6a5f3e-1c2d-4e5f-8a9b-0c1d2e3f4a5b/sub/x.bin"]),
+            ("tuwunel", "var/lib/tuwunel", &["CURRENT", "MANIFEST-000005"], &["media/abc123"]),
+            ("pufferpanel", "var/lib/pufferpanel", &["database.db", "sftp.key", "config/settings.json"], &["servers/abc/world/level.dat", "backups/abc/1.tar.gz", "cache/x.jar", "binaries/java/bin/java"]),
+            ("kiwix", "var/lib/kiwix", &["library.xml"], &["zim/wikipedia_en_all.zim"]),
+            ("mediamtx", "var/lib/mediamtx", &["state.json"], &["recordings/cam/2026-12-17_10-00-00.mp4"]),
+            ("bookstack", "var/lib/bookstack", &[".env", "themes/custom/functions.php"], &["storage-uploads/files/a.pdf", "public-uploads/images/a.png", "backups/pre-update-database.sql"]),
+            ("bookstack", "var/www/bookstack", &[".env", "themes/custom/functions.php"], &["storage/uploads/files/a.pdf", "public/uploads/images/a.png"]),
         ] {
             let (root, env) = fixture();
             let live = env.fs_root.as_ref().unwrap().join(logical);
@@ -404,6 +619,45 @@ mod tests {
             }
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn retained_exclusions_mirror_missing_parent_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("af-retain-parents-{}", uuid::Uuid::new_v4()));
+        let old = root.join("old");
+        let target = root.join("target");
+        std::fs::create_dir_all(old.join("data/User/globalStorage")).unwrap();
+        std::fs::write(old.join("data/User/globalStorage/state"), "live").unwrap();
+        // A read-only live parent must still receive the retained payload (mode applied last).
+        std::fs::set_permissions(old.join("data"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(
+            old.join("data/User"),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let mut swap = CommittedSwap {
+            target_path: target.clone(),
+            old_path: Some(old.clone()),
+            retained: Vec::new(),
+        };
+        swap.retain_exclusions(RuntimeFilter::CodeServer).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&target.join("data")), 0o555);
+        assert_eq!(mode(&target.join("data/User")), 0o750);
+        assert_eq!(
+            std::fs::read_to_string(target.join("data/User/globalStorage/state")).unwrap(),
+            "live"
+        );
+        assert_eq!(
+            swap.retained,
+            vec![PathBuf::from("data/User/globalStorage")]
+        );
+        for dir in [old.join("data"), target.join("data")] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

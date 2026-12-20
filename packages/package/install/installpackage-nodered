@@ -1,0 +1,2339 @@
+#!/bin/bash
+# AetherFlow Package Installer: Node-RED
+# Port: 8525
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="nodered"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_USER="nodered"
+
+NODERED_NODE_MAJOR=24
+NODE_RUNTIME_DIR="/opt/nodered-runtime"
+NODE_BIN="${NODE_RUNTIME_DIR}/bin/node"
+APP_DIR="/opt/nodered"
+DATA_DIR="/var/lib/nodered"
+CONFIG_DIR="/etc/nodered"
+SETTINGS_FILE="${CONFIG_DIR}/settings.js"
+MANAGED_SETTINGS_FILE="${CONFIG_DIR}/aetherflow-settings.json"
+CREDENTIALS_RECEIPT="${CONFIG_DIR}/admin-credentials.txt"
+NODE_RUNTIME_RECEIPT="${CONFIG_DIR}/node-runtime-receipt.txt"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+VERSION_FILE="${APP_DIR}/.af-version"
+AF_RUN_DIR="/run/aetherflow"
+PACKAGE_LOCK_DIR="${AF_RUN_DIR}/pkg-locks"
+PACKAGE_LOCK_FILE="${PACKAGE_LOCK_DIR}/${PACKAGE_NAME}.lock"
+PACKAGE_LOCK_FD=""
+
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+if [[ "$LOGFILE" != "/dev/null" && "$LOGFILE" == */* ]]; then
+    EVAL_DIAG_DIR="${LOGFILE%/*}"
+else
+    EVAL_DIAG_DIR="/var/log/aetherflow"
+fi
+EVAL_DIAG_FILE="${EVAL_DIAG_DIR}/nodered-settings-eval.stderr"
+
+require_root
+
+resolve_required_bin() {
+    local name="$1" resolved=""
+    resolved="$(command -v "$name" 2>/dev/null || true)"
+    if [[ -z "$resolved" || ! -x "$resolved" ]]; then
+        print_error "Required system utility '${name}' was not found on PATH."
+        return 1
+    fi
+    printf '%s\n' "$resolved"
+}
+
+is_truthy() {
+    case "${1,,}" in
+        1|true|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_password_value() {
+    local label="$1"
+    local val="$2"
+    printf '%s' "$val" | python3 -I -c '
+import sys
+pw = sys.stdin.read()
+if not pw.strip():
+    raise SystemExit(1)
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in pw):
+    raise SystemExit(1)
+if pw == "adminadmin":
+    raise SystemExit(1)
+' || {
+        print_error "${label} must be a non-empty, single-line password without control characters and cannot be the weak default 'adminadmin'."
+        return 1
+    }
+}
+
+KEEP_SECRETS=1
+case "${AF_KEEP_EXISTING_SECRETS:-1}" in
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) KEEP_SECRETS=0 ;;
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]|"") KEEP_SECRETS=1 ;;
+    *)
+        print_error "Invalid AF_KEEP_EXISTING_SECRETS value: ${AF_KEEP_EXISTING_SECRETS}"
+        exit 1
+        ;;
+esac
+
+RESET_CRED_SECRET=0
+if is_truthy "${AF_NODERED_RESET_CREDENTIAL_SECRET:-0}"; then
+    RESET_CRED_SECRET=1
+fi
+
+ADD_ADMIN=0
+if is_truthy "${AF_NODERED_ADD_ADMIN:-0}"; then
+    ADD_ADMIN=1
+fi
+
+for path in \
+    "$APP_DIR" \
+    "$NODE_RUNTIME_DIR" \
+    "$DATA_DIR" \
+    "$CONFIG_DIR" \
+    "$SETTINGS_FILE" \
+    "$MANAGED_SETTINGS_FILE" \
+    "$CREDENTIALS_RECEIPT" \
+    "$NODE_RUNTIME_RECEIPT" \
+    "$EVAL_DIAG_FILE" \
+    "$UNIT_PATH" \
+    "${UNIT_PATH}.d"; do
+    if [[ -L "$path" ]]; then
+        print_error "Refusing symlinked Node-RED path: $path"
+        exit 1
+    fi
+done
+
+validate_config_paths \
+    "$UNIT_PATH" \
+    "${UNIT_PATH}.d/.af-dir-check" \
+    "${CONFIG_DIR}/.af-dir-check" \
+    "$SETTINGS_FILE" \
+    "$MANAGED_SETTINGS_FILE" \
+    "$CREDENTIALS_RECEIPT" \
+    "$NODE_RUNTIME_RECEIPT" \
+    "$EVAL_DIAG_FILE" \
+    "${DATA_DIR}/.af-dir-check" \
+    "${APP_DIR}/.af-dir-check" \
+    "$VERSION_FILE" \
+    "${NODE_RUNTIME_DIR}/.af-dir-check"
+
+# Capture credentials into non-exported shell variables early and scrub the
+# originals from the exported environment before running apt-get, curl, or node.
+CAPTURED_CONFIG_USER="${AF_CONFIG_USER:-}"
+CAPTURED_MASTER_USER="${MASTER_USER:-}"
+CAPTURED_CONFIG_PASS="${AF_CONFIG_PASS:-}"
+CAPTURED_AF_PASS="${AF_PASS:-}"
+CAPTURED_MASTER_PASS="${MASTER_PASS:-}"
+unset AF_CONFIG_PASS AF_PASS MASTER_PASS MASTER_HA1 PASS
+
+if [[ -n "$CAPTURED_CONFIG_USER" && ! "$CAPTURED_CONFIG_USER" =~ ^[A-Za-z0-9._@-]{1,64}$ ]]; then
+    print_error "AF_CONFIG_USER must match ^[A-Za-z0-9._@-]{1,64}$."
+    exit 1
+fi
+if [[ -z "$CAPTURED_CONFIG_USER" && -n "$CAPTURED_MASTER_USER" && ! "$CAPTURED_MASTER_USER" =~ ^[A-Za-z0-9._@-]{1,64}$ ]]; then
+    print_error "MASTER_USER must match ^[A-Za-z0-9._@-]{1,64}$."
+    exit 1
+fi
+
+EXPLICIT_PASS=""
+EXPLICIT_PASS_LABEL=""
+if [[ -n "$CAPTURED_CONFIG_PASS" ]]; then
+    validate_password_value "AF_CONFIG_PASS" "$CAPTURED_CONFIG_PASS" || exit 1
+    EXPLICIT_PASS="$CAPTURED_CONFIG_PASS"
+    EXPLICIT_PASS_LABEL="AF_CONFIG_PASS"
+elif [[ -n "$CAPTURED_AF_PASS" ]]; then
+    validate_password_value "AF_PASS" "$CAPTURED_AF_PASS" || exit 1
+    EXPLICIT_PASS="$CAPTURED_AF_PASS"
+    EXPLICIT_PASS_LABEL="AF_PASS"
+fi
+CAPTURED_CONFIG_PASS=""
+CAPTURED_AF_PASS=""
+
+# Close every inherited file descriptor above 2 in the current subshell so
+# child processes (npm, unprivileged node/runuser) never inherit PACKAGE_LOCK_FD,
+# AF_MAINTENANCE_GUARD_FD, or any other caller descriptor.
+close_all_extra_fds() {
+    local fd_path fd_num
+    if [[ -d /proc/self/fd ]]; then
+        for fd_path in /proc/self/fd/*; do
+            fd_num="${fd_path##*/}"
+            [[ "$fd_num" =~ ^[0-9]+$ ]] || continue
+            (( fd_num <= 2 )) && continue
+            [[ -e "/proc/self/fd/$fd_num" ]] || continue
+            exec {fd_num}>&- || true
+        done
+    else
+        for fd_num in "${PACKAGE_LOCK_FD:-}" "${AF_MAINTENANCE_GUARD_FD:-}"; do
+            if [[ "$fd_num" =~ ^[0-9]+$ ]] && (( fd_num > 2 )); then
+                exec {fd_num}>&- || true
+            fi
+        done
+    fi
+}
+
+# Acquire a root-only non-blocking package lock under /run/aetherflow/pkg-locks
+# (0700 root:root) without ever modifying /run/aetherflow's existing mode or
+# ownership (the runner's shared 0750 root:aetherflow directory holding runner.sock).
+acquire_package_lock() {
+    if [[ ! -e /run && ! -L /run ]]; then
+        mkdir -p -m 0755 /run
+    fi
+    if ! python3 -I - "$AF_RUN_DIR" "$PACKAGE_LOCK_DIR" "$PACKAGE_LOCK_FILE" <<'PYLOCKDIR'
+from __future__ import annotations
+import errno, os, pathlib, stat, sys
+from typing import Optional
+
+run_dir = pathlib.PurePath(sys.argv[1])
+lock_dir = pathlib.PurePath(sys.argv[2])
+lock_file = pathlib.PurePath(sys.argv[3])
+is_root = os.geteuid() == 0
+
+def open_dir_nofollow(
+    path: pathlib.PurePath,
+    create_leaf_mode: Optional[int] = None,
+    enforce_mode: Optional[int] = None,
+    require_root_owner: bool = False,
+):
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        parts = path.parts[1:]
+        for idx, comp in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except FileNotFoundError:
+                if create_leaf_mode is None or not is_last:
+                    raise
+                try:
+                    os.mkdir(comp, create_leaf_mode, dir_fd=dfd)
+                except FileExistsError:
+                    nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                else:
+                    nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                    if is_root:
+                        os.fchown(nxt, 0, 0)
+                    os.fchmod(nxt, create_leaf_mode)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SystemExit(
+                        f"Refusing unsafe non-directory or symlink path component while opening {path}: {comp}"
+                    )
+                raise
+            os.close(dfd)
+            dfd = nxt
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"Refusing non-directory path: {path}")
+        if is_root and require_root_owner and st.st_uid != 0:
+            raise SystemExit(f"Refusing non-root owned lock directory {path} (uid={st.st_uid})")
+        if is_root and (st.st_mode & 0o022):
+            raise SystemExit(
+                f"Refusing group- or world-writable directory {path} (mode={stat.S_IMODE(st.st_mode):04o})"
+            )
+        if enforce_mode is not None:
+            if is_root:
+                os.fchown(dfd, 0, 0)
+            os.fchmod(dfd, enforce_mode)
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+# Ensure /run/aetherflow exists (preserve existing 0750 root:aetherflow from af-runner if present).
+rd = open_dir_nofollow(run_dir, create_leaf_mode=0o750, enforce_mode=None, require_root_owner=True)
+os.close(rd)
+# Ensure /run/aetherflow/pkg-locks is strictly 0700 root:root.
+ld = open_dir_nofollow(lock_dir, create_leaf_mode=0o700, enforce_mode=0o700, require_root_owner=True)
+try:
+    try:
+        st = os.stat(lock_file.name, dir_fd=ld, follow_symlinks=False)
+    except FileNotFoundError:
+        try:
+            fd = os.open(lock_file.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=ld)
+        except FileExistsError:
+            st = os.stat(lock_file.name, dir_fd=ld, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise SystemExit(f"Refusing unsafe lock file: {lock_file}")
+            if is_root and st.st_uid != 0:
+                raise SystemExit(f"Refusing non-root owned lock file: {lock_file}")
+        else:
+            try:
+                if is_root:
+                    os.fchown(fd, 0, 0)
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing unsafe lock file: {lock_file}")
+        if is_root and st.st_uid != 0:
+            raise SystemExit(f"Refusing non-root owned lock file: {lock_file}")
+finally:
+    os.close(ld)
+PYLOCKDIR
+    then
+        print_error "Failed to prepare root-only package lock directory: ${PACKAGE_LOCK_DIR}"
+        return 1
+    fi
+    local old_umask
+    old_umask="$(umask)"
+    umask 077
+    exec {PACKAGE_LOCK_FD}>>"$PACKAGE_LOCK_FILE"
+    umask "$old_umask"
+    if ! flock -n "$PACKAGE_LOCK_FD"; then
+        exec {PACKAGE_LOCK_FD}>&-
+        PACKAGE_LOCK_FD=""
+        print_error "Another ${PACKAGE_NAME} install or removal is already in progress (${PACKAGE_LOCK_FILE})."
+        return 1
+    fi
+}
+
+release_package_lock() {
+    if [[ -n "${PACKAGE_LOCK_FD:-}" ]]; then
+        if [[ ! -d /proc/self/fd || -e "/proc/self/fd/${PACKAGE_LOCK_FD}" ]]; then
+            exec {PACKAGE_LOCK_FD}>&- || true
+        fi
+        PACKAGE_LOCK_FD=""
+    fi
+}
+
+# Package-local npm SemVer 2.0.0 ordering so prereleases sort before their
+# final release (e.g. 5.1.0-beta.2 -> 5.1.0 is allowed; 5.1.0 -> 5.1.0-beta.2
+# is refused unless AF_ALLOW_DOWNGRADE=1).
+check_nodered_semver_upgrade() {
+    local version_file="$1" target_ver="$2"
+    if [[ "${AF_ALLOW_DOWNGRADE:-0}" == "1" ]]; then
+        return 0
+    fi
+    if [[ ! -e "$version_file" && ! -L "$version_file" ]]; then
+        return 0
+    fi
+    if [[ -L "$version_file" || ! -f "$version_file" ]]; then
+        print_error "Refusing unsafe version receipt path: ${version_file}"
+        return 1
+    fi
+    python3 -I - "$version_file" "$target_ver" <<'PYEOF'
+import os, re, stat, sys
+
+version_path, new_ver = sys.argv[1], sys.argv[2]
+fd = os.open(version_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"Version receipt is not a regular file: {version_path}")
+    with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as fh:
+        old_ver = fh.read().strip()
+finally:
+    os.close(fd)
+
+if not old_ver:
+    sys.exit(0)
+
+SEMVER_RE = re.compile(
+    r"^[vV]?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+def parse_semver(raw):
+    m = SEMVER_RE.fullmatch(raw.strip())
+    if not m:
+        return None
+    core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    prerelease = m.group(4).split(".") if m.group(4) is not None else []
+    return core, prerelease
+
+def cmp_semver(a, b):
+    if a[0] != b[0]:
+        return -1 if a[0] < b[0] else 1
+    pa, pb = a[1], b[1]
+    if not pa and not pb:
+        return 0
+    if not pa:
+        return 1   # release sorts after prerelease
+    if not pb:
+        return -1  # prerelease sorts before release
+    for ia, ib in zip(pa, pb):
+        if ia == ib:
+            continue
+        na, nb = ia.isdigit(), ib.isdigit()
+        if na and nb:
+            va, vb = int(ia), int(ib)
+            if va != vb:
+                return -1 if va < vb else 1
+        elif na != nb:
+            return -1 if na else 1  # numeric identifiers sort before non-numeric
+        else:
+            return -1 if ia < ib else 1
+    if len(pa) != len(pb):
+        return -1 if len(pa) < len(pb) else 1
+    return 0
+
+old_parsed = parse_semver(old_ver)
+new_parsed = parse_semver(new_ver)
+if old_parsed is None or new_parsed is None:
+    raise SystemExit(f"Unable to compare non-semver Node-RED versions ({old_ver!r} -> {new_ver!r})")
+if cmp_semver(new_parsed, old_parsed) < 0:
+    print(
+        f"ERROR: Refusing to downgrade Node-RED from {old_ver} to {new_ver} (set AF_ALLOW_DOWNGRADE=1 to override).",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+PYEOF
+}
+
+resolve_npm_json_field() {
+    local field_name="$1"
+    local payload="$2"
+    python3 -I -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+val = data.get(sys.argv[1]) if isinstance(data, dict) else ""
+if isinstance(val, str) and val.strip():
+    print(val.strip())
+' "$field_name" <<< "$payload" 2>/dev/null || true
+}
+
+resolve_remote_target_version() {
+    local raw_resolved="" npm_dist_tags="" npm_meta=""
+    npm_dist_tags="$( (
+        close_all_extra_fds
+        curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+            "https://registry.npmjs.org/-/package/node-red/dist-tags"
+    ) 2>/dev/null || true )"
+    if [[ -n "$npm_dist_tags" ]]; then
+        raw_resolved="$(resolve_npm_json_field latest "$npm_dist_tags")"
+    fi
+    if [[ -z "$raw_resolved" ]]; then
+        npm_meta="$( (
+            close_all_extra_fds
+            curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+                "https://registry.npmjs.org/node-red/latest"
+        ) 2>/dev/null || true )"
+        if [[ -n "$npm_meta" ]]; then
+            raw_resolved="$(resolve_npm_json_field version "$npm_meta")"
+        fi
+    fi
+    if [[ -z "$raw_resolved" ]]; then
+        raw_resolved="$( (
+            close_all_extra_fds
+            github_latest_tag "node-red/node-red" "" true
+        ) 2>/dev/null || true )"
+    fi
+    if [[ -z "$raw_resolved" ]]; then
+        return 1
+    fi
+    af_normalize_exact_registry_version npm "$raw_resolved"
+}
+
+STAGE_PARENT=""
+RUNTIME_BACKUP=""
+RUNTIME_PATHS=("$APP_DIR" "$NODE_RUNTIME_DIR" "$CONFIG_DIR" "$DATA_DIR" "$UNIT_PATH" "${UNIT_PATH}.d")
+RUNTIME_HAD_PREVIOUS=false
+RUNTIME_WAS_ACTIVE=0
+RUNTIME_WAS_ENABLED=0
+RUNTIME_QUIESCE_STARTED=0
+RUNTIME_ENABLE_ATTEMPTED=0
+RUNTIME_MUTATED=0
+CREATED_APP_USER=0
+CREATED_APP_GROUP=0
+INSTALL_COMMITTED=false
+
+rollback_runtime() {
+    local status="$?" runtime_index runtime_path restore_failed=false
+    trap - EXIT INT TERM
+    set +e
+    if [[ "${INSTALL_COMMITTED:-false}" != true && "$status" -ne 0 && "$RUNTIME_MUTATED" -eq 1 ]]; then
+        if ! quiesce_services_for_rollback "${SERVICE_NAME}.service"; then
+            restore_failed=true
+        else
+            if [[ "$RUNTIME_WAS_ENABLED" -eq 0 && "$RUNTIME_ENABLE_ATTEMPTED" -eq 1 ]]; then
+                af_logged systemctl disable "${SERVICE_NAME}.service" || restore_failed=true
+            fi
+            for runtime_index in "${!RUNTIME_PATHS[@]}"; do
+                runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+                safe_restore_path_from_backup "$RUNTIME_BACKUP/$runtime_index" "$runtime_path" || restore_failed=true
+            done
+            af_logged systemctl daemon-reload || restore_failed=true
+            if [[ "$restore_failed" == false && "$RUNTIME_WAS_ACTIVE" -eq 1 ]]; then
+                af_logged systemctl restart "${SERVICE_NAME}.service" || restore_failed=true
+            elif [[ "$RUNTIME_HAD_PREVIOUS" != true && "$RUNTIME_ENABLE_ATTEMPTED" -eq 1 ]]; then
+                af_logged systemctl reset-failed "${SERVICE_NAME}.service" || true
+            fi
+        fi
+    elif [[ "$status" -ne 0 && "$RUNTIME_MUTATED" -eq 0 && "$RUNTIME_WAS_ACTIVE" -eq 1 && "$RUNTIME_QUIESCE_STARTED" -eq 1 ]]; then
+        af_logged systemctl restart "${SERVICE_NAME}.service" || restore_failed=true
+    fi
+    if [[ "${INSTALL_COMMITTED:-false}" != true && "$status" -ne 0 && "$restore_failed" == false ]]; then
+        if [[ "$CREATED_APP_USER" -eq 1 ]]; then
+            if getent passwd "$APP_USER" >/dev/null 2>&1; then
+                af_logged userdel "$APP_USER" || true
+            fi
+        fi
+        if [[ "$CREATED_APP_GROUP" -eq 1 ]]; then
+            if getent group "$APP_USER" >/dev/null 2>&1; then
+                af_logged groupdel "$APP_USER" || true
+            fi
+        fi
+    fi
+    [[ -z "${STAGE_PARENT:-}" || ! -e "$STAGE_PARENT" ]] || rm -rf -- "$STAGE_PARENT"
+    if [[ "$restore_failed" == true ]]; then
+        [[ "$RUNTIME_MUTATED" -eq 0 ]] || status=1
+        if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+            af_write_failure_receipt "$status" "rollback" "incomplete_rollback" "Node-RED rollback incomplete; recovery backup preserved at ${RUNTIME_BACKUP:-unknown}"
+        fi
+        print_warn "Rollback incomplete; recovery backup preserved at ${RUNTIME_BACKUP:-unknown}"
+    elif [[ -n "${RUNTIME_BACKUP:-}" && -e "$RUNTIME_BACKUP" ]]; then
+        rm -rf -- "$RUNTIME_BACKUP" || true
+    fi
+    release_package_lock
+    exit "$status"
+}
+trap rollback_runtime EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+acquire_package_lock || exit 1
+
+# Derive the expected encrypted flow credentials path statically from root-owned
+# settings.js (resolving flowFile relative to userDir/DATA_DIR, including
+# subdirectories, without executing JS as root) and also detect any existing
+# *_cred.json files under DATA_DIR (excluding node_modules and .npm).
+DERIVED_CRED_RELPATH="flows_cred.json"
+if [[ -f "$SETTINGS_FILE" && ! -L "$SETTINGS_FILE" ]]; then
+    EXTRACTED_CRED_REL="$(safe_config_python "$SETTINGS_FILE" "$DATA_DIR" <<'PYEOF' 2>/dev/null || true
+import os, re, sys
+
+raw = safe_read_text(sys.argv[1], max_bytes=262144)
+data_dir = os.path.normpath(sys.argv[2])
+
+# Strip JS line/block comments outside quoted strings so commented-out flowFile
+# lines are ignored while string contents remain intact.
+out = []
+i = 0
+n = len(raw)
+in_str = None
+while i < n:
+    ch = raw[i]
+    nxt = raw[i + 1] if i + 1 < n else ""
+    if in_str:
+        out.append(ch)
+        if ch == "\\" and i + 1 < n:
+            out.append(nxt)
+            i += 2
+            continue
+        if ch == in_str:
+            in_str = None
+        i += 1
+        continue
+    if ch == "/" and nxt == "/":
+        nl = raw.find("\n", i)
+        i = n if nl == -1 else nl
+        continue
+    if ch == "/" and nxt == "*":
+        end = raw.find("*/", i + 2)
+        i = n if end == -1 else end + 2
+        continue
+    if ch in ('"', "'", "`"):
+        in_str = ch
+        out.append(ch)
+        i += 1
+        continue
+    out.append(ch)
+    i += 1
+
+cleaned = "".join(out)
+m = re.search(r'(?<![A-Za-z0-9_$.])flowFile\s*:\s*([\'"])([^\'"\r\n]+)\1', cleaned)
+if m:
+    raw_flow = m.group(2).strip()
+    if raw_flow:
+        if os.path.isabs(raw_flow):
+            norm_flow = os.path.normpath(raw_flow)
+        else:
+            norm_flow = os.path.normpath(os.path.join(data_dir, raw_flow))
+        try:
+            rel = os.path.relpath(norm_flow, data_dir)
+        except ValueError:
+            rel = ""
+        if rel and rel != "." and not rel.startswith("..") and not os.path.isabs(rel):
+            rel_dir, base = os.path.split(rel)
+            if base and base not in (".", "..") and re.fullmatch(r"[A-Za-z0-9._-]+", base):
+                stem, ext = os.path.splitext(base)
+                if stem:
+                    parts = [p for p in rel_dir.split("/") if p] if rel_dir else []
+                    if all(p not in (".", "..") and re.fullmatch(r"[A-Za-z0-9._-]+", p) for p in parts):
+                        cred_name = f"{stem}_cred{ext}"
+                        cred_rel = "/".join([*parts, cred_name]) if parts else cred_name
+                        print(cred_rel)
+PYEOF
+    )"
+    if [[ -n "$EXTRACTED_CRED_REL" ]]; then
+        DERIVED_CRED_RELPATH="$EXTRACTED_CRED_REL"
+    fi
+fi
+
+FLOWS_CRED_FILE="${DATA_DIR}/${DERIVED_CRED_RELPATH}"
+FOUND_CRED_FILE=""
+if [[ -e "$FLOWS_CRED_FILE" || -L "$FLOWS_CRED_FILE" ]]; then
+    FOUND_CRED_FILE="$FLOWS_CRED_FILE"
+elif [[ -d "$DATA_DIR" && ! -L "$DATA_DIR" ]]; then
+    FOUND_CRED_FILE="$(find "$DATA_DIR" -maxdepth 4 \( -name node_modules -o -name .npm \) -prune -o \( -type f -o -type l \) -name '*_cred*' -print -quit 2>/dev/null || true)"
+fi
+# The file name is chosen by the nodered user: only print it when it is plain (R6-3).
+FOUND_CRED_DISPLAY="a flow credentials file under ${DATA_DIR}"
+if [[ -n "$FOUND_CRED_FILE" && ${#FOUND_CRED_FILE} -le 200 && "$FOUND_CRED_FILE" =~ ^[A-Za-z0-9._/+@-]+$ && ! "$FOUND_CRED_FILE" =~ AF_ ]]; then
+    FOUND_CRED_DISPLAY="$FOUND_CRED_FILE"
+fi
+
+# Validate any pre-existing managed settings file and guard against orphaning
+# encrypted flow credentials before running apt-get, downloads, or any mutations.
+EXISTING_MANAGED_VALID=0
+EXISTING_HAS_AUTH=0
+EXISTING_AUTH_KIND=""
+EXISTING_ADMIN_USER=""
+EXISTING_EXPLICIT_USER_MATCH=0
+EXISTING_USERS_DISPLAY=""
+EXISTING_VALID_CRED_COUNT=0
+EXISTING_HAS_PASSWORDLESS=0
+EXISTING_PASSWORDLESS_DISPLAY=""
+RETAINED_HOST=""
+RETAINED_PORT=""
+
+if [[ -e "$MANAGED_SETTINGS_FILE" ]]; then
+    EXISTING_META_JSON=""
+    if EXISTING_META_JSON="$(AF_NR_ALLOW_RESET="$RESET_CRED_SECRET" AF_NR_EXPLICIT_USER="$CAPTURED_CONFIG_USER" safe_config_python "$MANAGED_SETTINGS_FILE" <<'PYEOF'
+import json, os, re, sys
+
+allow_reset = os.environ.pop("AF_NR_ALLOW_RESET", "0") == "1"
+explicit_user = os.environ.pop("AF_NR_EXPLICIT_USER", "")
+raw = safe_read_text(sys.argv[1], max_bytes=262144)
+try:
+    data = json.loads(raw)
+except Exception as exc:
+    if allow_reset:
+        print(json.dumps({"valid": False, "corrupt": True}))
+        sys.exit(0)
+    raise ValueError(f"Invalid JSON in aetherflow-settings.json: {exc}")
+
+if not isinstance(data, dict):
+    if allow_reset:
+        print(json.dumps({"valid": False, "corrupt": True}))
+        sys.exit(0)
+    raise ValueError("aetherflow-settings.json must be a JSON object")
+
+secret = data.get("credentialSecret")
+has_secret = isinstance(secret, str) and bool(secret.strip())
+if not has_secret and not allow_reset:
+    raise ValueError("Existing aetherflow-settings.json is missing credentialSecret; refusing to regenerate")
+
+ui_host = data.get("uiHost")
+if not isinstance(ui_host, str) or not re.fullmatch(r"[A-Za-z0-9.:_-]+", ui_host):
+    ui_host = ""
+
+ui_port = data.get("uiPort")
+if isinstance(ui_port, bool) or not isinstance(ui_port, int) or not (1024 <= ui_port <= 65535):
+    ui_port = 0
+
+def clean_label(text):
+    cleaned = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in str(text))
+    return re.sub(r"\s+", " ", cleaned).strip()[:64]
+
+auth = data.get("adminAuth")
+has_auth = False
+auth_kind = ""
+admin_user = ""
+explicit_user_match = False
+existing_users = []
+valid_cred_users = []
+passwordless_users = []
+if isinstance(auth, dict) and auth:
+    auth_type = auth.get("type")
+    if auth_type == "credentials":
+        users = auth.get("users")
+        if isinstance(users, list):
+            for entry in users:
+                if isinstance(entry, dict):
+                    u_item = entry.get("username")
+                    p_item = entry.get("password")
+                    if isinstance(u_item, str) and u_item.strip():
+                        existing_users.append(clean_label(u_item))
+                        if explicit_user and u_item == explicit_user:
+                            explicit_user_match = True
+                        if isinstance(p_item, str) and p_item.strip():
+                            valid_cred_users.append(u_item)
+                            if not admin_user:
+                                u_clean = u_item.strip()
+                                if re.fullmatch(r"[A-Za-z0-9._@-]{1,64}", u_clean):
+                                    admin_user = u_clean
+                        else:
+                            passwordless_users.append(clean_label(u_item))
+            # R5-6: Treat adminAuth as present when ANY user has a username and
+            # password, OR when passwordless user entries exist (never auto-seed
+            # MASTER_PASS/permissions onto disabled/passwordless entries).
+            if valid_cred_users or passwordless_users:
+                has_auth = True
+                auth_kind = "credentials"
+    elif isinstance(auth_type, str) and auth_type.strip():
+        has_auth = True
+        auth_kind = "custom"
+
+print(json.dumps({
+    "valid": True,
+    "corrupt": False,
+    "has_secret": has_secret,
+    "ui_host": ui_host,
+    "ui_port": ui_port,
+    "has_auth": has_auth,
+    "auth_kind": auth_kind,
+    "admin_user": admin_user,
+    "explicit_user_match": explicit_user_match,
+    "existing_users_display": ", ".join(existing_users),
+    "valid_cred_count": len(valid_cred_users),
+    "has_passwordless": bool(passwordless_users),
+    "passwordless_display": ", ".join(passwordless_users),
+}))
+PYEOF
+    )"; then
+        EXISTING_HAS_SECRET="0"
+        {
+            IFS= read -r -d '' EXISTING_MANAGED_VALID || true
+            IFS= read -r -d '' EXISTING_HAS_AUTH || true
+            IFS= read -r -d '' EXISTING_AUTH_KIND || true
+            IFS= read -r -d '' EXISTING_ADMIN_USER || true
+            IFS= read -r -d '' RETAINED_HOST || true
+            IFS= read -r -d '' RETAINED_PORT || true
+            IFS= read -r -d '' EXISTING_HAS_SECRET || true
+            IFS= read -r -d '' EXISTING_EXPLICIT_USER_MATCH || true
+            IFS= read -r -d '' EXISTING_USERS_DISPLAY || true
+            IFS= read -r -d '' EXISTING_VALID_CRED_COUNT || true
+            IFS= read -r -d '' EXISTING_HAS_PASSWORDLESS || true
+            IFS= read -r -d '' EXISTING_PASSWORDLESS_DISPLAY || true
+        } < <(python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+for k, default in (
+    ("valid", False),
+    ("has_auth", False),
+    ("auth_kind", ""),
+    ("admin_user", ""),
+    ("ui_host", ""),
+    ("ui_port", 0),
+    ("has_secret", False),
+    ("explicit_user_match", False),
+    ("existing_users_display", ""),
+    ("valid_cred_count", 0),
+    ("has_passwordless", False),
+    ("passwordless_display", ""),
+):
+    v = d.get(k, default)
+    out = ("1" if v else "0") if isinstance(v, bool) else ("" if v is None else str(v))
+    sys.stdout.write(out + "\0")
+' <<< "$EXISTING_META_JSON")
+        if [[ "$EXISTING_MANAGED_VALID" == "1" ]]; then
+            if [[ "$EXISTING_HAS_SECRET" != "1" && "$RESET_CRED_SECRET" -eq 1 ]]; then
+                print_warn "AF_NODERED_RESET_CREDENTIAL_SECRET=1 set: regenerating missing credentialSecret in ${MANAGED_SETTINGS_FILE}."
+            fi
+        else
+            print_warn "AF_NODERED_RESET_CREDENTIAL_SECRET=1 set: replacing corrupt ${MANAGED_SETTINGS_FILE} with a new credentialSecret."
+        fi
+    else
+        if [[ -n "$FOUND_CRED_FILE" ]]; then
+            print_error "Existing ${MANAGED_SETTINGS_FILE} is unreadable or missing credentialSecret while ${FOUND_CRED_DISPLAY} exists; refusing to overwrite (which would make encrypted flow credentials undecryptable). Restore ${MANAGED_SETTINGS_FILE} or set AF_NODERED_RESET_CREDENTIAL_SECRET=1 to force a new secret."
+        else
+            print_error "Existing ${MANAGED_SETTINGS_FILE} is unreadable or invalid; refusing to overwrite."
+        fi
+        exit 1
+    fi
+elif [[ -n "$FOUND_CRED_FILE" ]]; then
+    if [[ "$RESET_CRED_SECRET" -eq 0 ]]; then
+        print_error "Existing ${FOUND_CRED_DISPLAY} found while ${MANAGED_SETTINGS_FILE} is missing; refusing to generate a new credentialSecret (which would make encrypted flow credentials undecryptable). Restore ${MANAGED_SETTINGS_FILE} or set AF_NODERED_RESET_CREDENTIAL_SECRET=1 to intentionally reset it."
+        exit 1
+    fi
+    print_warn "AF_NODERED_RESET_CREDENTIAL_SECRET=1 set: generating a new credentialSecret despite existing ${FOUND_CRED_DISPLAY}."
+fi
+
+# Resolve effective port and bind address, retaining existing values when unset.
+EXPLICIT_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+EXPLICIT_BIND_HOST="${AF_BIND_ADDRESS:-}"
+
+if [[ -n "$EXPLICIT_PORT" ]]; then
+    APP_PORT="$EXPLICIT_PORT"
+elif [[ -n "$RETAINED_PORT" && "$RETAINED_PORT" != "0" ]]; then
+    APP_PORT="$RETAINED_PORT"
+else
+    APP_PORT="8525"
+fi
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+APP_PORT="$((10#$APP_PORT))"
+export AF_APP_PORT="$APP_PORT"
+
+if [[ -n "$EXPLICIT_BIND_HOST" ]]; then
+    BIND_HOST="$EXPLICIT_BIND_HOST"
+elif [[ -n "$RETAINED_HOST" ]]; then
+    BIND_HOST="$RETAINED_HOST"
+else
+    BIND_HOST="127.0.0.1"
+fi
+
+if [[ -z "$BIND_HOST" || ! "$BIND_HOST" =~ ^[A-Za-z0-9.:_-]+$ ]]; then
+    print_error "AF_BIND_ADDRESS contains unsupported characters."
+    exit 1
+fi
+
+# R5-6: Warn about passwordless adminAuth entries (never auto-seed or grant
+# permissions onto them on a plain update), and warn when AF_KEEP_EXISTING_SECRETS=1
+# causes explicit credential-change options to be ignored.
+if [[ "$EXISTING_HAS_PASSWORDLESS" == "1" ]]; then
+    print_warn "Existing adminAuth in ${MANAGED_SETTINGS_FILE} contains user entry/entries without a password (${EXISTING_PASSWORDLESS_DISPLAY:-unknown}); leaving passwordless entries untouched."
+fi
+if [[ "$EXISTING_HAS_AUTH" == "1" && "$KEEP_SECRETS" -eq 1 ]]; then
+    _ignored_cred_opts=()
+    [[ -n "$CAPTURED_CONFIG_USER" ]] && _ignored_cred_opts+=("AF_CONFIG_USER")
+    [[ -n "$EXPLICIT_PASS_LABEL" ]] && _ignored_cred_opts+=("$EXPLICIT_PASS_LABEL")
+    [[ "$ADD_ADMIN" -eq 1 ]] && _ignored_cred_opts+=("AF_NODERED_ADD_ADMIN")
+    [[ "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]] && _ignored_cred_opts+=("AF_FORCE_PASSWORD_ROTATION")
+    if (( ${#_ignored_cred_opts[@]} > 0 )); then
+        _ignored_cred_joined="$(IFS=', '; printf '%s' "${_ignored_cred_opts[*]}")"
+        print_warn "AF_KEEP_EXISTING_SECRETS=1 (default): ignoring credential option(s) (${_ignored_cred_joined}) because existing adminAuth is preserved. Re-run with AF_KEEP_EXISTING_SECRETS=0 to apply credential changes."
+    fi
+fi
+
+# R4-5 & R5-6: Fail closed before apt-get/mutation if rotating credentials with
+# an AF_CONFIG_USER that does not match any existing adminAuth user (unless
+# AF_NODERED_ADD_ADMIN=1), or if rotating without AF_CONFIG_USER when no
+# existing adminAuth user has a password (never auto-enable passwordless users).
+if [[ "$EXISTING_HAS_AUTH" == "1" && "$EXISTING_AUTH_KIND" == "credentials" && "$KEEP_SECRETS" -eq 0 ]]; then
+    if [[ -n "$EXPLICIT_PASS" || "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; then
+        if [[ -n "$CAPTURED_CONFIG_USER" && "$EXISTING_EXPLICIT_USER_MATCH" != "1" && "$ADD_ADMIN" -eq 0 ]]; then
+            print_error "Refusing to add a new Node-RED admin user '${CAPTURED_CONFIG_USER}' because existing adminAuth user(s) (${EXISTING_USERS_DISPLAY:-unknown}) do not include it (possible AF_CONFIG_USER typo; leaving existing passwords active could fail to revoke a compromised credential). Pass the matching AF_CONFIG_USER to rotate an existing user, or set AF_NODERED_ADD_ADMIN=1 to intentionally add an additional admin account."
+            exit 1
+        elif [[ -z "$CAPTURED_CONFIG_USER" && "$EXISTING_VALID_CRED_COUNT" -eq 0 && "$EXISTING_HAS_PASSWORDLESS" == "1" ]]; then
+            print_error "Refusing to assign a password to passwordless adminAuth user(s) (${EXISTING_PASSWORDLESS_DISPLAY:-unknown}) without an explicit AF_CONFIG_USER. Pass AF_CONFIG_USER=<user> with AF_KEEP_EXISTING_SECRETS=0 to set a password for a specific account, or set AF_NODERED_ADD_ADMIN=1 with AF_CONFIG_USER=<newuser> to add a new admin."
+            exit 1
+        fi
+    fi
+fi
+
+# R5-1 & R5-2: Non-blocking Node.js major ABI scan.
+# Never execute third-party palette install scripts during install/update.
+# Read the previous committed Node major from the root-owned receipt (which
+# survives retained uninstall and interrupted pre-commit runs) and also check
+# the installed runtime marker. When the major changes or the previous committed
+# major is unknown while userDir/node_modules exists, perform a bounded,
+# no-follow ELF symbol scan for non-N-API .node binaries (ignoring ABI-stable
+# N-API addons exporting napi_register_module_v* / napi_module_register and
+# non-matching ELF architectures), proceed with the update, and emit sanitized
+# warnings (R5-4) before and after commit and in the root-owned receipt.
+RECEIPT_NODE_MAJOR=""
+if [[ -f "$NODE_RUNTIME_RECEIPT" && ! -L "$NODE_RUNTIME_RECEIPT" ]]; then
+    while IFS= read -r _receipt_line; do
+        if [[ "$_receipt_line" =~ ^node_major=([0-9]+)$ ]]; then
+            RECEIPT_NODE_MAJOR="${BASH_REMATCH[1]}"
+            break
+        fi
+    done < "$NODE_RUNTIME_RECEIPT"
+fi
+
+RUNTIME_NODE_MAJOR=""
+if [[ -f "${NODE_RUNTIME_DIR}/.af-node-major" && ! -L "${NODE_RUNTIME_DIR}/.af-node-major" ]]; then
+    RUNTIME_NODE_MAJOR="$(cat -- "${NODE_RUNTIME_DIR}/.af-node-major" 2>/dev/null || true)"
+elif [[ -x "$NODE_BIN" && ! -L "$NODE_BIN" ]]; then
+    _prev_node_ver="$("$NODE_BIN" -v 2>/dev/null || true)"
+    if [[ "$_prev_node_ver" =~ ^v([0-9]+)\. ]]; then
+        RUNTIME_NODE_MAJOR="${BASH_REMATCH[1]}"
+    fi
+fi
+RUNTIME_NODE_MAJOR="${RUNTIME_NODE_MAJOR//[[:space:]]/}"
+
+PREV_NODE_MAJOR=""
+SHOULD_SCAN_ABI=0
+if [[ -n "$RECEIPT_NODE_MAJOR" ]]; then
+    PREV_NODE_MAJOR="$RECEIPT_NODE_MAJOR"
+    if [[ "$RECEIPT_NODE_MAJOR" != "$NODERED_NODE_MAJOR" ]]; then
+        SHOULD_SCAN_ABI=1
+    elif [[ -n "$RUNTIME_NODE_MAJOR" && "$RUNTIME_NODE_MAJOR" != "$NODERED_NODE_MAJOR" ]]; then
+        PREV_NODE_MAJOR="$RUNTIME_NODE_MAJOR"
+        SHOULD_SCAN_ABI=1
+    fi
+else
+    if [[ -n "$RUNTIME_NODE_MAJOR" ]]; then
+        PREV_NODE_MAJOR="$RUNTIME_NODE_MAJOR"
+    else
+        PREV_NODE_MAJOR="unknown"
+    fi
+    if [[ -d "${DATA_DIR}/node_modules" && ! -L "${DATA_DIR}/node_modules" ]]; then
+        SHOULD_SCAN_ABI=1
+    elif [[ -n "$RUNTIME_NODE_MAJOR" && "$RUNTIME_NODE_MAJOR" != "$NODERED_NODE_MAJOR" ]]; then
+        SHOULD_SCAN_ABI=1
+    fi
+fi
+
+ABI_AFFECTED_DISPLAY=""
+ABI_AFFECTED_COUNT=0
+ABI_NAPI_COUNT=0
+ABI_SCAN_TRUNCATED=0
+if [[ "$SHOULD_SCAN_ABI" -eq 1 && -d "${DATA_DIR}/node_modules" && ! -L "${DATA_DIR}/node_modules" ]]; then
+    HOST_ARCH_SCAN="$(uname -m 2>/dev/null || true)"
+    ABI_SCAN_JSON="$(python3 -I - "$DATA_DIR" "$HOST_ARCH_SCAN" <<'PYEOF' 2>/dev/null || true
+import errno, json, os, re, stat, struct, sys
+
+data_dir = sys.argv[1]
+host_arch = (sys.argv[2] or "").strip().lower()
+ARCH_TO_EM = {
+    "x86_64": 62,
+    "amd64": 62,
+    "aarch64": 183,
+    "arm64": 183,
+    "armv7l": 40,
+    "armhf": 40,
+    "i386": 3,
+    "i686": 3,
+    "riscv64": 243,
+}
+host_em = ARCH_TO_EM.get(host_arch, 0)
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])")
+CONTROL_PATTERNS = (
+    re.compile(r"(?i)incomplete[\s_-]*rollback"),
+    re.compile(r"(?i)incomplete[\s_-]*recovery"),
+    re.compile(r"(?i)recovery[\s_-]+backup[\s_-]+preserved"),
+    re.compile(r"(?i)failed[\s_-]+to[\s_-]+stop"),
+    re.compile(r"(?i)AF_DIAG_FAILURE\s*=?"),
+    re.compile(r"(?i)AF_[A-Z0-9_]*\s*="),
+    re.compile(r"(?i)__AF_[A-Z0-9_]*\s*=?"),
+    re.compile(r"(?i)__RUNNER_[A-Z0-9_]*\s*:?"),
+    re.compile(r"(?i)\[\s*(?:PROGRESS|STAGE|CATEGORY|SUMMARY)\s*:[^\]]*\]"),
+    re.compile(r"(?i)\[\s*(?:PROGRESS|STAGE|CATEGORY|SUMMARY)\s*:"),
+    re.compile(r"(?i)\bPROGRESS\s*:"),
+    re.compile(r"(?i)\breport_progress\b"),
+)
+
+def sanitize_untrusted(text, max_len=80):
+    s = ANSI_RE.sub(" ", str(text))
+    s = "".join(" " if ch in "\r\n\t" else (ch if 32 <= ord(ch) <= 126 else "") for ch in s)
+    s = re.sub(r"\s+", " ", s).strip()
+    for _ in range(6):
+        prev = s
+        for pat in CONTROL_PATTERNS:
+            s = pat.sub("[filtered]", s)
+        if s == prev:
+            break
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[:max_len]
+    return s or "[unnamed]"
+
+NAPI_SYM_RE = re.compile(rb"napi_register_module_v[0-9]+|napi_module_register")
+ABI_SYM_RE = re.compile(rb"node_register_module_v[0-9]+|node_module_register")
+OTHER_OS_PREFIXES = ("win32-", "darwin-", "android-", "freebsd-", "sunos-")
+
+MAX_DEPTH = 12
+MAX_ENTRIES = 50000
+MAX_NODE_FILES = 500
+MAX_FILE_BYTES = 32 * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
+OVERLAP = 64
+
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+affected = set()
+napi_count = 0
+entries_seen = 0
+node_files_seen = 0
+truncated = False
+
+def classify_elf_node(dfd, filename):
+    try:
+        fd = os.open(filename, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK, dir_fd=dfd)
+    except OSError:
+        return "skip"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "skip"
+        first = os.read(fd, CHUNK_SIZE)
+        if not first.startswith(b"\x7fELF"):
+            return "skip"
+        if len(first) >= 20 and first[5] in (1, 2):
+            em = struct.unpack("<H" if first[5] == 1 else ">H", first[18:20])[0]
+            if em != 0 and host_em != 0 and em != host_em:
+                return "skip"
+        has_napi = bool(NAPI_SYM_RE.search(first))
+        has_abi = bool(ABI_SYM_RE.search(first))
+        total_read = len(first)
+        tail = first[-OVERLAP:] if len(first) > OVERLAP else first
+        while not has_abi and total_read < MAX_FILE_BYTES:
+            chunk = os.read(fd, min(CHUNK_SIZE, MAX_FILE_BYTES - total_read))
+            if not chunk:
+                break
+            total_read += len(chunk)
+            window = tail + chunk
+            if not has_napi and NAPI_SYM_RE.search(window):
+                has_napi = True
+            if ABI_SYM_RE.search(window):
+                has_abi = True
+                break
+            tail = window[-OVERLAP:] if len(window) > OVERLAP else window
+        if has_abi or not has_napi:
+            return "abi"
+        return "napi"
+    except OSError:
+        return "skip"
+    finally:
+        os.close(fd)
+
+stack = []
+try:
+    data_dfd = os.open(data_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+except OSError:
+    data_dfd = -1
+
+if data_dfd >= 0:
+    try:
+        nm_dfd = os.open("node_modules", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=data_dfd)
+    except OSError:
+        nm_dfd = -1
+    finally:
+        os.close(data_dfd)
+    if nm_dfd >= 0:
+        stack.append((nm_dfd, [], 0))
+
+try:
+    while stack:
+        dfd, rel_parts, depth = stack.pop()
+        try:
+            try:
+                names = os.listdir(dfd)
+            except OSError:
+                continue
+            for name in names:
+                entries_seen += 1
+                if entries_seen > MAX_ENTRIES:
+                    truncated = True
+                    break
+                if name in (".", ".."):
+                    continue
+                try:
+                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if rel_parts and rel_parts[-1] == "prebuilds" and name.startswith(OTHER_OS_PREFIXES):
+                        continue
+                    if depth >= MAX_DEPTH:
+                        truncated = True
+                        continue
+                    try:
+                        child_dfd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=dfd)
+                    except OSError:
+                        continue
+                    stack.append((child_dfd, rel_parts + [name], depth + 1))
+                elif stat.S_ISREG(st.st_mode) and name.endswith(".node"):
+                    node_files_seen += 1
+                    if node_files_seen > MAX_NODE_FILES:
+                        truncated = True
+                        break
+                    verdict = classify_elf_node(dfd, name)
+                    if verdict == "abi":
+                        if rel_parts:
+                            if rel_parts[0].startswith("@") and len(rel_parts) >= 2:
+                                raw_pkg = f"{rel_parts[0]}/{rel_parts[1]}"
+                            else:
+                                raw_pkg = rel_parts[0]
+                        else:
+                            raw_pkg = name
+                        affected.add(sanitize_untrusted(raw_pkg, max_len=80))
+                    elif verdict == "napi":
+                        napi_count += 1
+            if truncated and (entries_seen > MAX_ENTRIES or node_files_seen > MAX_NODE_FILES):
+                break
+        finally:
+            os.close(dfd)
+finally:
+    for rem_dfd, _, _ in stack:
+        try:
+            os.close(rem_dfd)
+        except OSError:
+            pass
+
+sorted_pkgs = sorted(affected)
+shown = sorted_pkgs[:20]
+display = ", ".join(shown)
+if len(sorted_pkgs) > 20:
+    display += f" (+{len(sorted_pkgs) - 20} more)"
+print(json.dumps({
+    "display": display,
+    "count": len(sorted_pkgs),
+    "napi_count": napi_count,
+    "truncated": truncated,
+}))
+PYEOF
+    )"
+    if [[ -n "$ABI_SCAN_JSON" ]]; then
+        {
+            IFS= read -r -d '' ABI_AFFECTED_DISPLAY || true
+            IFS= read -r -d '' ABI_AFFECTED_COUNT || true
+            IFS= read -r -d '' ABI_NAPI_COUNT || true
+            IFS= read -r -d '' ABI_SCAN_TRUNCATED || true
+        } < <(python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+for k, default in (("display", ""), ("count", 0), ("napi_count", 0), ("truncated", False)):
+    v = d.get(k, default)
+    out = ("1" if v else "0") if isinstance(v, bool) else ("" if v is None else str(v))
+    sys.stdout.write(out + "\0")
+' <<< "$ABI_SCAN_JSON")
+    fi
+fi
+
+if (( ABI_AFFECTED_COUNT > 0 )); then
+    print_warn "Node.js major change (${PREV_NODE_MAJOR} -> ${NODERED_NODE_MAJOR}): detected non-N-API native addon package(s) under ${DATA_DIR}/node_modules (${ABI_AFFECTED_DISPLAY}). Proceeding with update without running third-party install scripts. After the update completes, rebuild affected packages manually inside a sandboxed systemd-run transient unit and restart ${SERVICE_NAME}.service (see docs/nodered.md and ${NODE_RUNTIME_RECEIPT})."
+elif [[ "$ABI_SCAN_TRUNCATED" == "1" ]]; then
+    print_warn "Node.js major change (${PREV_NODE_MAJOR} -> ${NODERED_NODE_MAJOR}): native addon scan under ${DATA_DIR}/node_modules reached traversal bounds without inspecting every directory; proceeding with update. If any non-N-API native addons fail to load after updating, rebuild them manually using the sandboxed systemd-run procedure in docs/nodered.md."
+fi
+
+TIMEOUT_BIN="$(resolve_required_bin timeout)" || exit 1
+ENV_BIN="$(resolve_required_bin env)" || exit 1
+RUNUSER_BIN="$(resolve_required_bin runuser)" || exit 1
+
+# Resolve target version and enforce npm-semver downgrade checks BEFORE apt-get
+# and before any staging or stale-directory cleanup.
+TARGET_VER=""
+RAW_TARGET_VER="${AF_TARGET_VERSION:-${AF_PACKAGE_VERSION:-${AETHERFLOW_PACKAGE_VERSION:-}}}"
+if [[ -n "$RAW_TARGET_VER" ]]; then
+    TARGET_VER="$(af_normalize_exact_registry_version npm "$RAW_TARGET_VER")" || exit 1
+    check_nodered_semver_upgrade "$VERSION_FILE" "$TARGET_VER" || exit 1
+elif command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    TARGET_VER="$(resolve_remote_target_version || true)"
+    if [[ -n "$TARGET_VER" ]]; then
+        check_nodered_semver_upgrade "$VERSION_FILE" "$TARGET_VER" || exit 1
+    fi
+fi
+
+# Under the exclusive package lock, safely sweep stale staging and interrupted
+# rollback restore directories left behind by previously killed runs.
+if [[ -d /opt && ! -L /opt ]]; then
+    shopt -s nullglob
+    for stale_dir in \
+        /opt/.nodered-stage.* \
+        /opt/.nodered.af-restore.* \
+        /opt/.nodered-runtime.af-restore.*; do
+        if [[ -d "$stale_dir" && ! -L "$stale_dir" ]]; then
+            safe_rm_rf "$stale_dir"
+        fi
+    done
+    shopt -u nullglob
+fi
+
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling Node-RED; existing flows, credentials, and operator settings are retained."
+else
+    log_info "Starting installation for ${PACKAGE_NAME}..."
+fi
+
+report_progress 10 "Installing Node-RED build and runtime prerequisites..."
+(
+    close_all_extra_fds
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
+        curl ca-certificates git build-essential python3 python3-setuptools pkg-config xz-utils
+)
+
+report_progress 20 "Resolving exact Node-RED version..."
+if [[ -z "$TARGET_VER" ]]; then
+    TARGET_VER="$(resolve_remote_target_version || true)"
+    if [[ -z "$TARGET_VER" ]]; then
+        print_error "Unable to resolve exact Node-RED release version from npm registry or GitHub."
+        exit 1
+    fi
+    check_nodered_semver_upgrade "$VERSION_FILE" "$TARGET_VER" || exit 1
+fi
+
+dir_size_mb() {
+    local target="$1" exclude_name="${2:-}" sz=""
+    if [[ ! -d "$target" || -L "$target" ]]; then
+        printf '0\n'
+        return 0
+    fi
+    if [[ -n "$exclude_name" ]]; then
+        sz="$(du -sm --exclude="$exclude_name" -- "$target" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+    else
+        sz="$(du -sm -- "$target" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+    fi
+    if [[ "$sz" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$sz"
+    else
+        printf '0\n'
+    fi
+}
+
+resolve_existing_parent() {
+    local p="$1"
+    while [[ ! -e "$p" && "$p" != "/" && "$p" != "." ]]; do
+        p="$(dirname "$p")"
+    done
+    printf '%s\n' "$p"
+}
+
+preflight_disk_space() {
+    local check_dir="$1" required_mb="$2"
+    local shared_mb="$required_mb"
+    if (( shared_mb > 100000 )); then
+        # Work around shared check_disk_space treating >100000 as KB: keep its
+        # filesystem-type and inode checks at 100000 MB, then verify full KB below.
+        shared_mb=100000
+    fi
+    if ! check_disk_space "$check_dir" "$shared_mb"; then
+        if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+            af_write_failure_receipt 28 "preflight_capacity" "disk_space" "Insufficient free disk space or inodes on ${check_dir} (required ${required_mb}MB)"
+        fi
+        exit 1
+    fi
+    if (( required_mb > 100000 )); then
+        local resolved_dir avail_kb required_kb
+        resolved_dir="$(resolve_existing_parent "$check_dir")"
+        avail_kb="$(df -Pk "$resolved_dir" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+        required_kb=$(( required_mb * 1024 ))
+        if [[ -z "$avail_kb" || ! "$avail_kb" =~ ^[0-9]+$ ]] || (( avail_kb < required_kb )); then
+            print_error "Insufficient free disk space on ${check_dir} (${avail_kb:-unknown}KB available, ${required_kb}KB required)."
+            if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+                af_write_failure_receipt 28 "preflight_capacity" "disk_space" "Insufficient free disk space on ${check_dir} (required ${required_mb}MB)"
+            fi
+            exit 1
+        fi
+    fi
+}
+
+mkdir -p /opt
+RECOVERY_ROOT="$(af_resolve_recovery_root)"
+EXISTING_APP_MB="$(dir_size_mb "$APP_DIR")"
+EXISTING_RUNTIME_MB="$(dir_size_mb "$NODE_RUNTIME_DIR")"
+EXISTING_DATA_MB="$(dir_size_mb "$DATA_DIR" ".npm")"
+EXISTING_CONFIG_MB="$(dir_size_mb "$CONFIG_DIR")"
+
+OPT_DEV="$(stat -c %d "$(resolve_existing_parent /opt)" 2>/dev/null || true)"
+RECOVERY_DEV="$(stat -c %d "$(resolve_existing_parent "$RECOVERY_ROOT")" 2>/dev/null || true)"
+DATA_PARENT="$(resolve_existing_parent "$DATA_DIR")"
+DATA_DEV="$(stat -c %d "$DATA_PARENT" 2>/dev/null || true)"
+
+# Budget peak usage across staging, recovery snapshot, and safe_restore_path_from_backup
+# sibling rollback copy of the data directory while live state still exists.
+OPT_BASE_MB=$(( EXISTING_APP_MB + EXISTING_RUNTIME_MB + 640 ))
+RECOVERY_BASE_MB=$(( EXISTING_APP_MB + EXISTING_RUNTIME_MB + EXISTING_DATA_MB + EXISTING_CONFIG_MB + 256 ))
+if (( RECOVERY_BASE_MB < 512 )); then
+    RECOVERY_BASE_MB=512
+fi
+DATA_ROLLBACK_MB=$(( EXISTING_DATA_MB + 64 ))
+
+if [[ -n "$OPT_DEV" && "$OPT_DEV" == "$RECOVERY_DEV" && "$OPT_DEV" == "$DATA_DEV" ]]; then
+    COMBINED_REQUIRED_MB=$(( 2 * (EXISTING_APP_MB + EXISTING_RUNTIME_MB) + 2 * EXISTING_DATA_MB + EXISTING_CONFIG_MB + 640 ))
+    preflight_disk_space /opt "$COMBINED_REQUIRED_MB"
+elif [[ -n "$OPT_DEV" && "$OPT_DEV" == "$RECOVERY_DEV" ]]; then
+    COMBINED_OPT_REC_MB=$(( 2 * (EXISTING_APP_MB + EXISTING_RUNTIME_MB) + EXISTING_DATA_MB + EXISTING_CONFIG_MB + 640 ))
+    preflight_disk_space /opt "$COMBINED_OPT_REC_MB"
+    if (( EXISTING_DATA_MB > 0 )); then
+        preflight_disk_space "$DATA_PARENT" "$DATA_ROLLBACK_MB"
+    fi
+elif [[ -n "$OPT_DEV" && "$OPT_DEV" == "$DATA_DEV" ]]; then
+    preflight_disk_space /opt "$(( OPT_BASE_MB + EXISTING_DATA_MB ))"
+    preflight_disk_space "$RECOVERY_ROOT" "$RECOVERY_BASE_MB"
+elif [[ -n "$RECOVERY_DEV" && "$RECOVERY_DEV" == "$DATA_DEV" ]]; then
+    preflight_disk_space /opt "$OPT_BASE_MB"
+    preflight_disk_space "$RECOVERY_ROOT" "$(( RECOVERY_BASE_MB + EXISTING_DATA_MB ))"
+else
+    preflight_disk_space /opt "$OPT_BASE_MB"
+    preflight_disk_space "$RECOVERY_ROOT" "$RECOVERY_BASE_MB"
+    if (( EXISTING_DATA_MB > 0 )); then
+        preflight_disk_space "$DATA_PARENT" "$DATA_ROLLBACK_MB"
+    fi
+fi
+
+STAGE_PARENT="$(mktemp -d /opt/.nodered-stage.XXXXXX)"
+chmod 0755 "$STAGE_PARENT"
+if [[ "$(id -u)" -eq 0 ]]; then
+    chown root:root "$STAGE_PARENT"
+fi
+STAGE_PRIVATE_DIR="${STAGE_PARENT}/.private"
+mkdir -p -m 0700 "$STAGE_PRIVATE_DIR"
+RUNTIME_STAGE_DIR="${STAGE_PARENT}/runtime"
+APP_STAGE_DIR="${STAGE_PARENT}/app"
+
+report_progress 35 "Staging verified private Node.js ${NODERED_NODE_MAJOR} runtime..."
+if [[ -d "$NODE_RUNTIME_DIR" && ! -L "$NODE_RUNTIME_DIR" ]]; then
+    cp -a -- "$NODE_RUNTIME_DIR" "$RUNTIME_STAGE_DIR"
+fi
+(
+    close_all_extra_fds
+    install_private_node_runtime "$NODERED_NODE_MAJOR" "$RUNTIME_STAGE_DIR"
+)
+STAGED_NODE_BIN="${RUNTIME_STAGE_DIR}/bin/node"
+if [[ ! -x "$STAGED_NODE_BIN" || -L "$STAGED_NODE_BIN" ]]; then
+    print_error "Staged private Node.js runtime is missing bin/node."
+    exit 1
+fi
+NODE_VER_RAW="$("$STAGED_NODE_BIN" -v 2>/dev/null || true)"
+if [[ ! "$NODE_VER_RAW" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+) ]] || (( 10#${BASH_REMATCH[1]} < NODERED_NODE_MAJOR )); then
+    print_error "Node-RED private runtime requires Node.js >= ${NODERED_NODE_MAJOR} (got: ${NODE_VER_RAW:-unknown})."
+    exit 1
+fi
+
+report_progress 55 "Staging node-red@${TARGET_VER} with private Node.js runtime..."
+EMPTY_NPMRC="${STAGE_PRIVATE_DIR}/empty-user.npmrc"
+# npm refuses identical user/global config paths ("double-loading config"), so use two files.
+EMPTY_GLOBAL_NPMRC="${STAGE_PRIVATE_DIR}/empty-global.npmrc"
+NPM_STAGE_CACHE="${STAGE_PRIVATE_DIR}/npm-cache"
+(
+    umask 077
+    : > "$EMPTY_NPMRC"
+    : > "$EMPTY_GLOBAL_NPMRC"
+    mkdir -p -m 0700 "$NPM_STAGE_CACHE"
+)
+# Run npm directly rather than via node_build/install_npm_app because shared node_build
+# forces npm_config_ignore_scripts=false. Node-RED 5.x requires zero install scripts.
+(
+    set -euo pipefail
+    umask 022
+    close_all_extra_fds
+    unset AF_GITHUB_TOKEN GITHUB_TOKEN GH_TOKEN GITLAB_TOKEN GITEA_TOKEN
+    unset RCLONE_PASS RCLONE_RC_PASS MASTER_PASS MASTER_HA1 AF_CONFIG_PASS AF_PASS PASS DB_PASSWORD SECRET_KEY API_KEY
+    unset npm_config_production NPM_CONFIG_PRODUCTION npm_config_only NPM_CONFIG_ONLY
+    export PATH="${RUNTIME_STAGE_DIR}/bin:${PATH}"
+    export npm_config_userconfig="$EMPTY_NPMRC" NPM_CONFIG_USERCONFIG="$EMPTY_NPMRC"
+    export npm_config_globalconfig="$EMPTY_GLOBAL_NPMRC" NPM_CONFIG_GLOBALCONFIG="$EMPTY_GLOBAL_NPMRC"
+    export npm_config_registry="https://registry.npmjs.org/" NPM_CONFIG_REGISTRY="https://registry.npmjs.org/"
+    export npm_config_strict_ssl=true NPM_CONFIG_STRICT_SSL=true
+    export npm_config_ignore_scripts=true NPM_CONFIG_IGNORE_SCRIPTS=true
+    export npm_config_save=true NPM_CONFIG_SAVE=true
+    export npm_config_package_lock=true NPM_CONFIG_PACKAGE_LOCK=true
+    export npm_config_global=false NPM_CONFIG_GLOBAL=false
+    export npm_config_audit=false NPM_CONFIG_AUDIT=false
+    export npm_config_fund=false NPM_CONFIG_FUND=false
+    export npm_config_update_notifier=false NPM_CONFIG_UPDATE_NOTIFIER=false
+    export npm_config_cache="$NPM_STAGE_CACHE" NPM_CONFIG_CACHE="$NPM_STAGE_CACHE"
+    mkdir -p -m 0755 "$APP_STAGE_DIR"
+    af_logged npm install --prefix "$APP_STAGE_DIR" --no-audit --no-fund --save-exact --ignore-scripts "node-red@${TARGET_VER}"
+)
+rm -rf -- "$NPM_STAGE_CACHE" "$EMPTY_NPMRC" "$EMPTY_GLOBAL_NPMRC"
+
+STAGED_BIN="${APP_STAGE_DIR}/node_modules/.bin/node-red"
+STAGED_PKG_DIR="${APP_STAGE_DIR}/node_modules/node-red"
+STAGED_MANIFEST="${STAGED_PKG_DIR}/package.json"
+STAGED_ENTRYPOINT="${STAGED_PKG_DIR}/red.js"
+STAGED_LOCKFILE="${APP_STAGE_DIR}/package-lock.json"
+
+if [[ ! -x "$STAGED_BIN" || ! -d "$STAGED_PKG_DIR" || -L "$STAGED_PKG_DIR" || ! -f "$STAGED_MANIFEST" || -L "$STAGED_MANIFEST" || ! -f "$STAGED_ENTRYPOINT" || -L "$STAGED_ENTRYPOINT" ]]; then
+    print_error "Staged node-red@${TARGET_VER} is missing required executable, package metadata, or red.js entrypoint."
+    exit 1
+fi
+INSTALLED_VER="$(af_read_npm_package_version "$STAGED_MANIFEST" || true)"
+INSTALLED_VER="$(af_strip_version_prefix "$INSTALLED_VER")"
+if [[ -z "$INSTALLED_VER" || "$INSTALLED_VER" != "$TARGET_VER" ]]; then
+    print_error "Staged Node-RED version (${INSTALLED_VER:-unknown}) does not match target version (${TARGET_VER})."
+    exit 1
+fi
+
+if [[ ! -f "$STAGED_LOCKFILE" || -L "$STAGED_LOCKFILE" ]]; then
+    print_error "Staged node-red@${TARGET_VER} did not produce a valid package-lock.json integrity record."
+    exit 1
+fi
+if ! python3 -I - "$STAGED_LOCKFILE" "$TARGET_VER" <<'PYEOF'
+import json, re, sys, urllib.parse
+
+lock_path, target_ver = sys.argv[1], sys.argv[2]
+with open(lock_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    raise SystemExit("package-lock.json is not a JSON object")
+packages = data.get("packages")
+if not isinstance(packages, dict):
+    raise SystemExit("package-lock.json is missing packages map")
+
+SHA512_RE = re.compile(r"^sha512-[A-Za-z0-9+/]+={0,2}$")
+
+def valid_registry_tarball(url):
+    if not isinstance(url, str) or not url or any(c.isspace() or ord(c) < 32 for c in url):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.netloc == "registry.npmjs.org"
+        and parsed.path.startswith("/")
+        and parsed.path.endswith(".tgz")
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+def valid_sha512(integ):
+    return isinstance(integ, str) and bool(SHA512_RE.fullmatch(integ))
+
+nr_entry = packages.get("node_modules/node-red")
+if not isinstance(nr_entry, dict) or nr_entry.get("inBundle") is True or nr_entry.get("link") is True:
+    raise SystemExit("package-lock.json is missing direct node_modules/node-red entry")
+ver = nr_entry.get("version")
+if ver != target_ver:
+    raise SystemExit(f"package-lock.json node-red version ({ver!r}) != target ({target_ver!r})")
+
+for key, entry in packages.items():
+    if key == "":
+        continue
+    if not isinstance(key, str) or not key.startswith("node_modules/") or ".." in key.split("/"):
+        raise SystemExit(f"package-lock.json contains invalid package key: {key!r}")
+    if not isinstance(entry, dict):
+        raise SystemExit(f"package-lock.json entry for {key!r} is not an object")
+    if entry.get("link") is True:
+        raise SystemExit(f"package-lock.json contains forbidden link dependency: {key}")
+    if entry.get("inBundle") is True:
+        if "resolved" in entry and not valid_registry_tarball(entry.get("resolved")):
+            raise SystemExit(f"package-lock.json bundled entry {key} has invalid resolved URL")
+        if "integrity" in entry and not valid_sha512(entry.get("integrity")):
+            raise SystemExit(f"package-lock.json bundled entry {key} has non-sha512 integrity")
+        parts = key.split("/node_modules/")
+        covered = False
+        for idx in range(len(parts) - 1, 0, -1):
+            anc_key = "/node_modules/".join(parts[:idx])
+            anc = packages.get(anc_key)
+            if isinstance(anc, dict) and anc.get("inBundle") is not True and anc.get("link") is not True:
+                if valid_registry_tarball(anc.get("resolved")) and valid_sha512(anc.get("integrity")):
+                    covered = True
+                break
+        if not covered:
+            raise SystemExit(f"package-lock.json bundled entry {key} lacks a verified registry ancestor")
+        continue
+    if not valid_registry_tarball(entry.get("resolved")):
+        raise SystemExit(
+            f"package-lock.json entry {key} has non-registry or non-tarball resolved URL: {entry.get('resolved')!r}"
+        )
+    if not valid_sha512(entry.get("integrity")):
+        raise SystemExit(
+            f"package-lock.json entry {key} is missing a valid sha512 integrity digest: {entry.get('integrity')!r}"
+        )
+PYEOF
+then
+    print_error "Staged ${STAGED_LOCKFILE} failed integrity verification for node-red@${TARGET_VER}."
+    exit 1
+fi
+
+# Lock down ownership and modes on the staged runtime/app trees before any
+# unprivileged execution (bcryptjs hashing) against the staged tree.
+chown -hRP root:root "$RUNTIME_STAGE_DIR" "$APP_STAGE_DIR"
+chmod -R go-w,a+rX "$RUNTIME_STAGE_DIR" "$APP_STAGE_DIR"
+
+ensure_app_user() {
+    if ! id -u "$APP_USER" >/dev/null 2>&1; then
+        if getent group "$APP_USER" >/dev/null 2>&1; then
+            useradd --system -g "$APP_USER" --no-create-home --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+            CREATED_APP_USER=1
+        else
+            useradd --system --user-group --no-create-home --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+            CREATED_APP_USER=1
+            CREATED_APP_GROUP=1
+        fi
+    fi
+}
+
+# Resolve adminAuth rotation/seeding before stopping any running service.
+NEED_PASSWORD_HASH=0
+ADMIN_PASS_PLAIN=""
+EXPLICIT_USER="$CAPTURED_CONFIG_USER"
+FINAL_ADMIN_USER="${EXPLICIT_USER:-${EXISTING_ADMIN_USER:-${CAPTURED_MASTER_USER:-admin}}}"
+CREDENTIAL_SOURCE=""
+
+if [[ "$EXISTING_HAS_AUTH" == "1" ]]; then
+    if [[ "$EXISTING_AUTH_KIND" != "credentials" ]]; then
+        if [[ "$KEEP_SECRETS" -eq 0 && ( -n "$EXPLICIT_PASS" || "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ) ]]; then
+            print_warn "Existing adminAuth uses custom non-credentials strategy; leaving adminAuth untouched."
+        fi
+    elif [[ "$KEEP_SECRETS" -eq 0 && -n "$EXPLICIT_PASS" ]]; then
+        NEED_PASSWORD_HASH=1
+        ADMIN_PASS_PLAIN="$EXPLICIT_PASS"
+        CREDENTIAL_SOURCE="$EXPLICIT_PASS_LABEL"
+    elif [[ "$KEEP_SECRETS" -eq 0 && "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; then
+        # common.sh always exports MASTER_PASS on real hosts; forced rotation
+        # must generate a fresh unique per-app CSPRNG password rather than
+        # reusing MASTER_PASS.
+        NEED_PASSWORD_HASH=1
+        ADMIN_PASS_PLAIN="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))')"
+        CREDENTIAL_SOURCE="generated"
+    fi
+else
+    NEED_PASSWORD_HASH=1
+    if [[ -n "$EXPLICIT_PASS" ]]; then
+        ADMIN_PASS_PLAIN="$EXPLICIT_PASS"
+        CREDENTIAL_SOURCE="$EXPLICIT_PASS_LABEL"
+    elif [[ "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; then
+        ADMIN_PASS_PLAIN="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))')"
+        CREDENTIAL_SOURCE="generated"
+    elif [[ -n "$CAPTURED_MASTER_PASS" ]]; then
+        validate_password_value "MASTER_PASS" "$CAPTURED_MASTER_PASS" || exit 1
+        ADMIN_PASS_PLAIN="$CAPTURED_MASTER_PASS"
+        CREDENTIAL_SOURCE="master"
+    else
+        ADMIN_PASS_PLAIN="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))')"
+        CREDENTIAL_SOURCE="generated"
+    fi
+fi
+EXPLICIT_PASS=""
+CAPTURED_MASTER_PASS=""
+
+ADMIN_PASS_HASH=""
+if [[ "$NEED_PASSWORD_HASH" -eq 1 ]]; then
+    report_progress 68 "Computing Node-RED admin password hash..."
+    # R5-7: Compute the bcrypt hash as root in an isolated process that the
+    # nodered user cannot ptrace (preventing ptrace/process_vm_readv password
+    # theft under Debian's default yama.ptrace_scope=0 while af-nodered.service
+    # may still be running). Uses only the root-owned, SHA-256 + lockfile-SHA-512
+    # verified staged Node runtime and bcryptjs package with empty env (env -i),
+    # --disallow-code-generation-from-strings --no-addons, root-only 0700 cwd,
+    # closed extra FDs, bounded timeout, and plaintext password on stdin only.
+    ADMIN_PASS_HASH="$(printf '%s' "$ADMIN_PASS_PLAIN" | (
+        cd -- "$STAGE_PRIVATE_DIR"
+        close_all_extra_fds
+        exec "$TIMEOUT_BIN" --kill-after=5 30 \
+            "$ENV_BIN" -i \
+            "$STAGED_NODE_BIN" --disallow-code-generation-from-strings --no-addons -e '
+const fs = require("fs");
+const { createRequire } = require("module");
+const req = createRequire(process.argv[1]);
+const bcrypt = req("bcryptjs");
+const pw = fs.readFileSync(0, "utf8");
+if (!pw) {
+    process.exit(2);
+}
+process.stdout.write(bcrypt.hashSync(pw, 10) + "\n");
+process.exit(0);
+' "$STAGED_MANIFEST"
+    ))"
+    ADMIN_PASS_HASH="${ADMIN_PASS_HASH//$'\r'/}"
+    ADMIN_PASS_HASH="${ADMIN_PASS_HASH//$'\n'/}"
+    if [[ ! "$ADMIN_PASS_HASH" =~ ^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$ ]]; then
+        print_error "Failed to generate a valid bcrypt password hash for Node-RED adminAuth."
+        exit 1
+    fi
+fi
+
+# Build the next managed settings JSON in a private 0700 staging directory.
+# credentialSecret is read, preserved verbatim, or freshly generated exclusively inside Python.
+# Emits the actual modified username (R4-6) and whether a new admin was appended (R4-5).
+STAGED_MANAGED_JSON="${STAGE_PRIVATE_DIR}/aetherflow-settings.json"
+BUILD_META_JSON="$(
+    umask 077
+    AF_NR_BIND_HOST="$BIND_HOST" \
+    AF_NR_APP_PORT="$APP_PORT" \
+    AF_NR_EXISTING_VALID="$EXISTING_MANAGED_VALID" \
+    AF_NR_ALLOW_RESET="$RESET_CRED_SECRET" \
+    AF_NR_NEED_HASH="$NEED_PASSWORD_HASH" \
+    AF_NR_ADD_ADMIN="$ADD_ADMIN" \
+    AF_NR_EXPLICIT_USER="$EXPLICIT_USER" \
+    AF_NR_ADMIN_USER="$FINAL_ADMIN_USER" \
+    AF_NR_ADMIN_HASH="$ADMIN_PASS_HASH" \
+    safe_config_python "$MANAGED_SETTINGS_FILE" "$STAGED_MANAGED_JSON" <<'PYEOF'
+import json, os, secrets, sys
+
+existing_path, output_path = sys.argv[1], sys.argv[2]
+bind_host = os.environ.pop("AF_NR_BIND_HOST")
+app_port = int(os.environ.pop("AF_NR_APP_PORT"))
+existing_valid = os.environ.pop("AF_NR_EXISTING_VALID") == "1"
+allow_reset = os.environ.pop("AF_NR_ALLOW_RESET") == "1"
+need_hash = os.environ.pop("AF_NR_NEED_HASH") == "1"
+allow_add_admin = os.environ.pop("AF_NR_ADD_ADMIN") == "1"
+explicit_user = os.environ.pop("AF_NR_EXPLICIT_USER")
+admin_user = os.environ.pop("AF_NR_ADMIN_USER")
+admin_hash = os.environ.pop("AF_NR_ADMIN_HASH")
+
+data = {}
+if existing_valid and os.path.lexists(existing_path):
+    loaded = json.loads(safe_read_text(existing_path, max_bytes=262144))
+    if isinstance(loaded, dict):
+        data = loaded
+
+existing_secret = data.get("credentialSecret")
+if isinstance(existing_secret, str) and existing_secret.strip():
+    data["credentialSecret"] = existing_secret
+elif (not os.path.lexists(existing_path)) or allow_reset:
+    data["credentialSecret"] = secrets.token_hex(32)
+else:
+    raise ValueError("Refusing to regenerate missing credentialSecret without AF_NODERED_RESET_CREDENTIAL_SECRET=1")
+
+data["uiHost"] = bind_host
+data["uiPort"] = app_port
+
+effective_user = ""
+added_new_admin = False
+other_existing_users = []
+if need_hash:
+    existing_auth = data.get("adminAuth")
+    if isinstance(existing_auth, dict):
+        auth = dict(existing_auth)
+    else:
+        auth = {}
+    auth["type"] = "credentials"
+    raw_users = auth.get("users")
+    users = [dict(u) for u in raw_users if isinstance(u, dict)] if isinstance(raw_users, list) else []
+    if users:
+        if explicit_user:
+            target_idx = None
+            for idx, entry in enumerate(users):
+                if entry.get("username") == explicit_user:
+                    target_idx = idx
+                    break
+            if target_idx is not None:
+                updated_user = dict(users[target_idx])
+                updated_user["password"] = admin_hash
+                if "permissions" not in updated_user:
+                    updated_user["permissions"] = "*"
+                users[target_idx] = updated_user
+                effective_user = str(updated_user.get("username", explicit_user))
+            else:
+                other_existing_users = [
+                    str(entry.get("username", ""))
+                    for entry in users
+                    if isinstance(entry.get("username"), str) and entry.get("username").strip()
+                ]
+                if not allow_add_admin:
+                    raise ValueError(
+                        f"Refusing to add new admin user {explicit_user!r} (existing users: {', '.join(other_existing_users)}); "
+                        "set AF_NODERED_ADD_ADMIN=1 to allow"
+                    )
+                users.append({
+                    "username": explicit_user,
+                    "password": admin_hash,
+                    "permissions": "*",
+                })
+                effective_user = explicit_user
+                added_new_admin = True
+        else:
+            # R5-6: Never assign a password hash or permissions onto a
+            # passwordless/disabled admin entry; target only the first user
+            # that already has a non-empty password.
+            target_idx = None
+            for idx, entry in enumerate(users):
+                u_val = entry.get("username")
+                p_val = entry.get("password")
+                if isinstance(u_val, str) and u_val.strip() and isinstance(p_val, str) and p_val.strip():
+                    target_idx = idx
+                    break
+            if target_idx is None:
+                raise ValueError(
+                    "Refusing to grant a password to passwordless adminAuth user(s) without an explicit AF_CONFIG_USER"
+                )
+            updated_user = dict(users[target_idx])
+            updated_user["password"] = admin_hash
+            if "permissions" not in updated_user:
+                updated_user["permissions"] = "*"
+            users[target_idx] = updated_user
+            effective_user = str(updated_user["username"])
+    else:
+        users = [{
+            "username": admin_user,
+            "password": admin_hash,
+            "permissions": "*",
+        }]
+        effective_user = admin_user
+    auth["users"] = users
+    data["adminAuth"] = auth
+
+safe_write_text(output_path, json.dumps(data, indent=2) + "\n", 0o600)
+print(json.dumps({
+    "effective_user": effective_user.replace("\r", "").replace("\n", ""),
+    "added_new_admin": added_new_admin,
+    "other_existing_users": ", ".join(other_existing_users),
+}))
+PYEOF
+)"
+ADMIN_PASS_HASH=""
+ADDED_NEW_ADMIN="0"
+OTHER_EXISTING_USERS=""
+if [[ -n "$BUILD_META_JSON" ]]; then
+    ACTUAL_ADMIN_USER=""
+    {
+        IFS= read -r -d '' ACTUAL_ADMIN_USER || true
+        IFS= read -r -d '' ADDED_NEW_ADMIN || true
+        IFS= read -r -d '' OTHER_EXISTING_USERS || true
+    } < <(python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+for k, default in (("effective_user", ""), ("added_new_admin", False), ("other_existing_users", "")):
+    v = d.get(k, default)
+    out = ("1" if v else "0") if isinstance(v, bool) else ("" if v is None else str(v))
+    sys.stdout.write(out + "\0")
+' <<< "$BUILD_META_JSON")
+    if [[ -n "$ACTUAL_ADMIN_USER" ]]; then
+        FINAL_ADMIN_USER="$ACTUAL_ADMIN_USER"
+    fi
+fi
+if [[ "$ADDED_NEW_ADMIN" == "1" ]]; then
+    print_warn "AF_NODERED_ADD_ADMIN=1: added new admin user '${FINAL_ADMIN_USER}'; existing credential user(s) (${OTHER_EXISTING_USERS:-none}) remain active with their previous passwords."
+fi
+
+report_progress 75 "Snapshotting state and activating Node-RED ${INSTALLED_VER}..."
+check_nodered_semver_upgrade "$VERSION_FILE" "$INSTALLED_VER" || exit 1
+RUNTIME_BACKUP="$(af_create_recovery_backup_dir "af-nodered-")"
+
+if systemctl is-active --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
+    RUNTIME_WAS_ACTIVE=1
+fi
+if systemctl is-enabled --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
+    RUNTIME_WAS_ENABLED=1
+fi
+if [[ -e "$APP_DIR" || -f "$UNIT_PATH" || "$RUNTIME_WAS_ACTIVE" -eq 1 ]]; then
+    RUNTIME_HAD_PREVIOUS=true
+fi
+
+if [[ "$RUNTIME_HAD_PREVIOUS" == true ]]; then
+    RUNTIME_QUIESCE_STARTED=1
+    stop_systemd_unit "${SERVICE_NAME}.service"
+fi
+
+for runtime_index in "${!RUNTIME_PATHS[@]}"; do
+    runtime_path="${RUNTIME_PATHS[$runtime_index]}"
+    if [[ "$runtime_path" == "$DATA_DIR" && -d "$DATA_DIR" && ! -L "$DATA_DIR" ]]; then
+        # Exclude the expendable npm cache (/var/lib/nodered/.npm) from update snapshots.
+        mkdir -p -- "$RUNTIME_BACKUP/$runtime_index"
+        chmod --reference="$DATA_DIR" -- "$RUNTIME_BACKUP/$runtime_index"
+        if [[ "$(id -u)" -eq 0 ]]; then
+            chown --reference="$DATA_DIR" -- "$RUNTIME_BACKUP/$runtime_index" 2>/dev/null || true
+        fi
+        shopt -s dotglob nullglob
+        for data_entry in "$DATA_DIR"/*; do
+            [[ "$(basename -- "$data_entry")" == ".npm" ]] && continue
+            cp -a -- "$data_entry" "$RUNTIME_BACKUP/$runtime_index/"
+        done
+        shopt -u dotglob nullglob
+    elif [[ -e "$runtime_path" || -L "$runtime_path" ]]; then
+        cp -a -- "$runtime_path" "$RUNTIME_BACKUP/$runtime_index"
+    fi
+done
+
+# npm-semver downgrade enforcement already passed above; bypass dpkg prerelease
+# ordering inside write_app_version when queuing/committing the verified version.
+AF_ALLOW_DOWNGRADE=1 queue_app_version "$VERSION_FILE" "$INSTALLED_VER" "$APP_STAGE_DIR" "$RUNTIME_BACKUP"
+
+RUNTIME_MUTATED=1
+
+if [[ -e "$NODE_RUNTIME_DIR" ]]; then
+    safe_rm_rf "$NODE_RUNTIME_DIR"
+fi
+mv -T -- "$RUNTIME_STAGE_DIR" "$NODE_RUNTIME_DIR"
+
+if [[ -e "$APP_DIR" ]]; then
+    safe_rm_rf "$APP_DIR"
+fi
+mv -T -- "$APP_STAGE_DIR" "$APP_DIR"
+
+ensure_app_user
+
+install -d -m 0750 "$DATA_DIR" "$CONFIG_DIR"
+
+(
+    umask 077
+    write_config_file "$MANAGED_SETTINGS_FILE" 0640 < "$STAGED_MANAGED_JSON"
+)
+rm -f -- "$STAGED_MANAGED_JSON"
+
+if [[ ! -e "$SETTINGS_FILE" && ! -L "$SETTINGS_FILE" ]]; then
+    (
+        umask 077
+        write_config_file "$SETTINGS_FILE" 0640 <<'EOF'
+// AetherFlow-managed Node-RED settings.
+// Operator edits in this file are preserved across updates and reinstalls.
+// AetherFlow manages uiHost, uiPort, credentialSecret, and adminAuth in
+// aetherflow-settings.json in this same directory.
+const fs = require("fs");
+const path = require("path");
+
+const afSettings = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "aetherflow-settings.json"), "utf8")
+);
+
+module.exports = {
+    flowFile: "flows.json",
+    flowFilePretty: true,
+    userDir: "/var/lib/nodered",
+
+    // AetherFlow-managed listener & security settings
+    uiHost: afSettings.uiHost,
+    uiPort: afSettings.uiPort,
+    credentialSecret: afSettings.credentialSecret,
+    adminAuth: afSettings.adminAuth,
+
+    // Logging to stdout/journald
+    logging: {
+        console: {
+            level: "info",
+            metrics: false,
+            audit: false,
+        },
+    },
+
+    // Privacy & hardening defaults
+    diagnostics: {
+        enabled: false,
+        ui: false,
+    },
+    telemetry: {
+        enabled: false,
+        updateNotification: false,
+    },
+    exportGlobalContextKeys: false,
+    functionExternalModules: false,
+
+    // Palette Manager stays enabled for installing community nodes into /var/lib/nodered;
+    // dynamic module loading from Function nodes stays disabled.
+    externalModules: {
+        autoInstall: false,
+        palette: {
+            allowInstall: true,
+            allowUpdate: true,
+            allowUpload: false,
+            allowList: ["*"],
+            denyList: [],
+            allowUpdateList: ["*"],
+            denyUpdateList: [],
+        },
+        modules: {
+            allowInstall: false,
+            allowList: [],
+            denyList: ["*"],
+        },
+    },
+
+    editorTheme: {
+        tours: false,
+        projects: {
+            enabled: false,
+        },
+    },
+};
+EOF
+    )
+fi
+
+if [[ "$NEED_PASSWORD_HASH" -eq 1 ]]; then
+    (
+        umask 077
+        case "$CREDENTIAL_SOURCE" in
+            generated)
+                printf 'Node-RED Admin Username: %s\nNode-RED Admin Password: %s\nNode-RED Admin Credential Source: generated (CSPRNG)\nNode-RED Auth Config: %s (bcrypt hash)\n' \
+                    "$FINAL_ADMIN_USER" "$ADMIN_PASS_PLAIN" "$MANAGED_SETTINGS_FILE" \
+                    | write_config_file "$CREDENTIALS_RECEIPT" 0600
+                ;;
+            master)
+                printf 'Node-RED Admin Username: %s\nNode-RED Admin Credential Source: AetherFlow master credentials (MASTER_USER/MASTER_PASS; plaintext password not recorded)\nNode-RED Auth Config: %s (bcrypt hash)\n' \
+                    "$FINAL_ADMIN_USER" "$MANAGED_SETTINGS_FILE" \
+                    | write_config_file "$CREDENTIALS_RECEIPT" 0600
+                ;;
+            *)
+                printf 'Node-RED Admin Username: %s\nNode-RED Admin Credential Source: %s (supplied via environment; plaintext password not recorded)\nNode-RED Auth Config: %s (bcrypt hash)\n' \
+                    "$FINAL_ADMIN_USER" "$CREDENTIAL_SOURCE" "$MANAGED_SETTINGS_FILE" \
+                    | write_config_file "$CREDENTIALS_RECEIPT" 0600
+                ;;
+        esac
+    )
+    chown root:root "$CREDENTIALS_RECEIPT"
+fi
+ADMIN_PASS_PLAIN=""
+
+chown -hRP root:root "$APP_DIR" "$NODE_RUNTIME_DIR"
+chmod -R go-w,a+rX "$APP_DIR" "$NODE_RUNTIME_DIR"
+chown "root:${APP_USER}" "$CONFIG_DIR" "$MANAGED_SETTINGS_FILE"
+chmod 0750 "$CONFIG_DIR"
+chmod 0640 "$MANAGED_SETTINGS_FILE"
+if [[ -f "$SETTINGS_FILE" && ! -L "$SETTINGS_FILE" ]]; then
+    chown "root:${APP_USER}" "$SETTINGS_FILE"
+    chmod 0640 "$SETTINGS_FILE"
+fi
+chown -hRP "${APP_USER}:${APP_USER}" "$DATA_DIR"
+chmod 0750 "$DATA_DIR"
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on ${BIND_HOST}:${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=Node-RED Flow-Based Programming Runtime (AetherFlow Managed)
+Documentation=https://nodered.org/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_USER}
+WorkingDirectory=${DATA_DIR}
+Environment=HOME=${DATA_DIR}
+Environment=NODE_ENV=production
+Environment=NODE_RED_DISABLE_TELEMETRY=1
+Environment=NPM_CONFIG_CACHE=${DATA_DIR}/.npm
+Environment=PATH=${NODE_RUNTIME_DIR}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=${NODE_BIN} ${APP_DIR}/node_modules/node-red/red.js --userDir ${DATA_DIR} --settings ${SETTINGS_FILE} --no-telemetry
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+ReadWritePaths=${DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload {PACKAGE_LOCK_FD}>&-
+RUNTIME_ENABLE_ATTEMPTED=1
+af_logged systemctl enable "${SERVICE_NAME}.service" {PACKAGE_LOCK_FD}>&-
+af_logged systemctl restart "${SERVICE_NAME}.service" {PACKAGE_LOCK_FD}>&-
+
+# Evaluate effective listener and httpAdminRoot/httpRoot from settings.js as
+# the unprivileged nodered user with cwd=DATA_DIR and env -i BEFORE runuser
+# (mirroring the non-secret Environment= values written into af-nodered.service
+# so no process running as nodered ever holds the installer's environment),
+# bounded by timeout --kill-after (both outside and inside runuser so setsid
+# cannot escape), all inherited fds > 2 closed before exec, stdin=/dev/null,
+# stdout=/dev/null, bounded stderr capture, and JSON written to root-opened
+# fd 3 so console.log noise cannot corrupt it.
+EFFECTIVE_HOST="$BIND_HOST"
+EFFECTIVE_PORT="$APP_PORT"
+EFFECTIVE_ADMIN_ROOT="/"
+EFFECTIVE_SCHEME="http"
+ADMIN_ENABLED=1
+
+EVAL_TIMEOUT="${AF_NODERED_SETTINGS_EVAL_TIMEOUT:-30}"
+if [[ ! "$EVAL_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    EVAL_TIMEOUT=30
+fi
+EVAL_INNER_TIMEOUT=$(( EVAL_TIMEOUT > 1 ? EVAL_TIMEOUT - 1 : 1 ))
+
+EVAL_OUT_FILE="${STAGE_PRIVATE_DIR}/eval-settings.json"
+EVAL_ERR_FILE="${STAGE_PRIVATE_DIR}/eval-settings.stderr"
+(
+    umask 077
+    : > "$EVAL_OUT_FILE"
+    : > "$EVAL_ERR_FILE"
+)
+
+# R5-5/R6-1: Enforce BOTH hard and soft file-size limits (2 MiB) in the child and
+# redirect stderr straight to a root-created file. No pipe: a background process
+# left by settings.js holding stderr must not block the installer past the timeouts.
+EVAL_RC=0
+set +e
+(
+    cd -- "$DATA_DIR"
+    close_all_extra_fds
+    ulimit -H -S -f 2048 2>/dev/null || ulimit -f 2048 2>/dev/null || true
+    exec 3>"$EVAL_OUT_FILE"
+    exec "$TIMEOUT_BIN" --kill-after=5 "$EVAL_TIMEOUT" \
+        "$ENV_BIN" -i \
+            HOME="$DATA_DIR" \
+            NODE_ENV=production \
+            NODE_RED_DISABLE_TELEMETRY=1 \
+            NPM_CONFIG_CACHE="${DATA_DIR}/.npm" \
+            PATH="${NODE_RUNTIME_DIR}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        "$RUNUSER_BIN" -u "$APP_USER" -- \
+        "$TIMEOUT_BIN" --kill-after=2 "$EVAL_INNER_TIMEOUT" \
+        "$NODE_BIN" -e '
+const fs = require("fs");
+try {
+    if (process.argv[2]) {
+        process.chdir(process.argv[2]);
+    }
+    const s = require(process.argv[1]);
+    if (s && typeof s === "object") {
+        // Mirror upstream node-red red.js:302-314 exactly:
+        // httpRoot === false unconditionally sets httpAdminRoot = false.
+        const adminDisabled = (s.httpRoot === false) || (s.httpAdminRoot === false);
+        let rootVal = "/";
+        if (!adminDisabled) {
+            const rawRoot = s.httpAdminRoot || s.httpRoot || "/";
+            if (typeof rawRoot === "string" && rawRoot.trim() !== "") {
+                rootVal = rawRoot;
+            }
+        }
+        const out = {
+            uiHost: typeof s.uiHost === "string" ? s.uiHost : "",
+            uiPort: (typeof s.uiPort === "number" && Number.isInteger(s.uiPort))
+                ? s.uiPort
+                : (typeof s.uiPort === "string" && /^[0-9]+$/.test(s.uiPort) ? Number(s.uiPort) : 0),
+            adminEnabled: !adminDisabled,
+            httpAdminRoot: adminDisabled ? false : rootVal,
+            https: Boolean(s.https),
+        };
+        fs.writeFileSync(3, JSON.stringify(out) + "\n", "utf8");
+    }
+    process.exit(0);
+} catch (err) {
+    const msg = (err && (err.stack || err.message)) ? String(err.stack || err.message) : String(err);
+    process.stderr.write(msg + "\n");
+    process.exit(1);
+}
+' "$SETTINGS_FILE" "$DATA_DIR" </dev/null >/dev/null 2>"$EVAL_ERR_FILE"
+)
+EVAL_RC=$?
+set -e
+
+EVAL_SETTINGS_JSON=""
+if [[ -f "$EVAL_OUT_FILE" && ! -L "$EVAL_OUT_FILE" ]]; then
+    EVAL_SETTINGS_JSON="$(head -c 65536 -- "$EVAL_OUT_FILE" 2>/dev/null || true)"
+fi
+
+if [[ "$EVAL_RC" -ne 0 ]]; then
+    # R5-3 & R5-4: Never echo, log, or pass raw settings.js stderr in process
+    # argv (Node SyntaxError output includes offending source lines that may
+    # hold secrets). Persist full bounded stderr ONLY to the root-only 0600
+    # diagnostic file, and emit ONLY a single sanitized line matching
+    # ^[A-Za-z]*Error: (printable ASCII, <=200 chars, control phrases stripped)
+    # plus the path of the root-only file.
+    EVAL_ERR_SUMMARY=""
+    if [[ -f "$EVAL_ERR_FILE" && ! -L "$EVAL_ERR_FILE" ]]; then
+        EVAL_ERR_SUMMARY="$(python3 -I - "$EVAL_ERR_FILE" "$EVAL_DIAG_FILE" <<'PYEOF' 2>/dev/null || true
+import os, re, stat, sys, tempfile
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+is_root = os.geteuid() == 0
+
+try:
+    sfd = os.open(src_path, os.O_RDONLY | O_NOFOLLOW)
+except OSError:
+    sys.exit(0)
+try:
+    sst = os.fstat(sfd)
+    if not stat.S_ISREG(sst.st_mode):
+        sys.exit(0)
+    raw_bytes = os.read(sfd, 65536)
+finally:
+    os.close(sfd)
+
+# Persist full captured stderr exclusively to root-only 0600 file.
+dst_dir = os.path.dirname(dst_path) or "."
+try:
+    dst_parent_st = os.lstat(dst_dir)
+    if not stat.S_ISLNK(dst_parent_st.st_mode) and stat.S_ISDIR(dst_parent_st.st_mode):
+        if os.path.lexists(dst_path):
+            dst_st = os.lstat(dst_path)
+            if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode) or dst_st.st_nlink != 1:
+                raise OSError("unsafe destination diagnostic file")
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".nodered-eval-stderr.", dir=dst_dir)
+        try:
+            if is_root:
+                os.fchown(tmp_fd, 0, 0)
+            os.fchmod(tmp_fd, 0o600)
+            view = memoryview(raw_bytes)
+            while view:
+                n = os.write(tmp_fd, view)
+                if n <= 0:
+                    break
+                view = view[n:]
+            os.fsync(tmp_fd)
+        finally:
+            os.close(tmp_fd)
+        try:
+            os.replace(tmp_path, dst_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+except OSError:
+    pass
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])")
+CONTROL_PATTERNS = (
+    re.compile(r"(?i)incomplete[\s_-]*rollback"),
+    re.compile(r"(?i)incomplete[\s_-]*recovery"),
+    re.compile(r"(?i)recovery[\s_-]+backup[\s_-]+preserved"),
+    re.compile(r"(?i)failed[\s_-]+to[\s_-]+stop"),
+    re.compile(r"(?i)AF_DIAG_FAILURE\s*=?"),
+    re.compile(r"(?i)AF_[A-Z0-9_]*\s*="),
+    re.compile(r"(?i)__AF_[A-Z0-9_]*\s*=?"),
+    re.compile(r"(?i)__RUNNER_[A-Z0-9_]*\s*:?"),
+    re.compile(r"(?i)\[\s*(?:PROGRESS|STAGE|CATEGORY|SUMMARY)\s*:[^\]]*\]"),
+    re.compile(r"(?i)\[\s*(?:PROGRESS|STAGE|CATEGORY|SUMMARY)\s*:"),
+    re.compile(r"(?i)\bPROGRESS\s*:"),
+    re.compile(r"(?i)\breport_progress\b"),
+)
+
+def sanitize_error_line(text, max_len=200):
+    s = ANSI_RE.sub(" ", text)
+    s = "".join(" " if ch in "\r\n\t" else (ch if 32 <= ord(ch) <= 126 else "") for ch in s)
+    s = re.sub(r"\s+", " ", s).strip()
+    for _ in range(6):
+        prev = s
+        for pat in CONTROL_PATTERNS:
+            s = pat.sub("[filtered]", s)
+        if s == prev:
+            break
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[:max_len]
+    return s
+
+text = raw_bytes.decode("utf-8", errors="replace")
+matched_line = ""
+for raw_line in text.splitlines():
+    stripped_line = ANSI_RE.sub("", raw_line).rstrip("\r")
+    m = re.match(r"^([A-Za-z]*Error):", stripped_line)
+    if m:
+        # Only the error class: messages such as "ReferenceError: <token> is not defined"
+        # or JSON.parse snippets can carry secret values (R6-2).
+        matched_line = sanitize_error_line(m.group(1), max_len=64)
+        break
+if matched_line:
+    sys.stdout.write(matched_line)
+PYEOF
+        )"
+    fi
+    rm -f -- "$EVAL_OUT_FILE" "$EVAL_ERR_FILE"
+    if [[ "$EVAL_RC" -eq 124 || "$EVAL_RC" -eq 137 ]]; then
+        if [[ -n "$EVAL_ERR_SUMMARY" ]]; then
+            print_error "Timed out evaluating ${SETTINGS_FILE} for readiness (exit code ${EVAL_RC}); aborting and rolling back. Error: ${EVAL_ERR_SUMMARY} (full stderr saved to root-only 0600 file ${EVAL_DIAG_FILE})"
+        else
+            print_error "Timed out evaluating ${SETTINGS_FILE} for readiness (exit code ${EVAL_RC}); aborting and rolling back (full stderr saved to root-only 0600 file ${EVAL_DIAG_FILE})."
+        fi
+    else
+        if [[ -n "$EVAL_ERR_SUMMARY" ]]; then
+            print_error "Failed to evaluate ${SETTINGS_FILE} for readiness (exit code ${EVAL_RC}); aborting and rolling back. Error: ${EVAL_ERR_SUMMARY} (full stderr saved to root-only 0600 file ${EVAL_DIAG_FILE})"
+        else
+            print_error "Failed to evaluate ${SETTINGS_FILE} for readiness (exit code ${EVAL_RC}); aborting and rolling back (full stderr saved to root-only 0600 file ${EVAL_DIAG_FILE})."
+        fi
+    fi
+    exit 1
+fi
+rm -f -- "$EVAL_OUT_FILE" "$EVAL_ERR_FILE"
+if [[ -f "$EVAL_DIAG_FILE" && ! -L "$EVAL_DIAG_FILE" ]]; then
+    rm -f -- "$EVAL_DIAG_FILE" || true
+fi
+
+if [[ -n "$EVAL_SETTINGS_JSON" ]]; then
+    EVAL_HOST=""
+    EVAL_PORT=""
+    EVAL_ROOT=""
+    EVAL_SCHEME=""
+    EVAL_ADMIN_ENABLED=""
+    EVAL_PARSE_RC=0
+    EVAL_PARSED_FIELDS="$(python3 -I -c '
+import json, re, sys
+s = json.load(sys.stdin)
+if not isinstance(s, dict):
+    raise SystemExit(1)
+host = s.get("uiHost") if isinstance(s.get("uiHost"), str) else ""
+if not re.fullmatch(r"[A-Za-z0-9.:_-]+", host):
+    host = ""
+port = s.get("uiPort")
+if isinstance(port, bool) or not isinstance(port, int) or not (1024 <= port <= 65535):
+    port = 0
+raw_root = s.get("httpAdminRoot", "/")
+admin_enabled = bool(s.get("adminEnabled", raw_root is not False))
+if raw_root is False:
+    admin_enabled = False
+    admin_root = "/"
+elif isinstance(raw_root, str):
+    cleaned = raw_root.strip()
+    if not cleaned:
+        admin_root = "/"
+    else:
+        if not cleaned.startswith("/"):
+            cleaned = "/" + cleaned
+        if not cleaned.endswith("/"):
+            cleaned = cleaned + "/"
+        if re.fullmatch(r"/[A-Za-z0-9._/%-]*", cleaned) and ".." not in cleaned.split("/"):
+            admin_root = cleaned
+        else:
+            admin_root = "/"
+else:
+    admin_root = "/"
+scheme = "https" if bool(s.get("https")) else "http"
+for val in (host, str(port), admin_root, scheme, "1" if admin_enabled else "0"):
+    sys.stdout.write(val + "\n")
+' <<< "$EVAL_SETTINGS_JSON" 2>/dev/null)" || EVAL_PARSE_RC=$?
+    if [[ "$EVAL_PARSE_RC" -ne 0 ]]; then
+        print_error "Failed to parse evaluated ${SETTINGS_FILE} readiness metadata; aborting and rolling back."
+        exit 1
+    fi
+    {
+        IFS= read -r EVAL_HOST || true
+        IFS= read -r EVAL_PORT || true
+        IFS= read -r EVAL_ROOT || true
+        IFS= read -r EVAL_SCHEME || true
+        IFS= read -r EVAL_ADMIN_ENABLED || true
+    } <<< "$EVAL_PARSED_FIELDS"
+    [[ -n "$EVAL_HOST" ]] && EFFECTIVE_HOST="$EVAL_HOST"
+    [[ -n "$EVAL_PORT" && "$EVAL_PORT" != "0" ]] && EFFECTIVE_PORT="$EVAL_PORT"
+    [[ -n "$EVAL_ROOT" ]] && EFFECTIVE_ADMIN_ROOT="$EVAL_ROOT"
+    [[ "$EVAL_SCHEME" == "https" ]] && EFFECTIVE_SCHEME="https"
+    [[ "$EVAL_ADMIN_ENABLED" == "0" ]] && ADMIN_ENABLED=0
+fi
+
+READY_HOST="$EFFECTIVE_HOST"
+case "$READY_HOST" in
+    0.0.0.0|""|"*") READY_HOST="127.0.0.1" ;;
+    "::") READY_HOST="::1" ;;
+esac
+if [[ "$READY_HOST" == *:* ]]; then
+    READY_HOST="[${READY_HOST}]"
+fi
+# Upstream @node-red/editor-api always mounts GET <httpAdminRoot>auth/login
+# before the disableEditor check, returning HTTP 200 JSON whenever the admin
+# app is enabled. Never accept HTTP 404.
+READY_URL="${EFFECTIVE_SCHEME}://${READY_HOST}:${EFFECTIVE_PORT}${EFFECTIVE_ADMIN_ROOT}auth/login"
+
+READINESS_ATTEMPTS="${AF_NODERED_READINESS_ATTEMPTS:-30}"
+if [[ ! "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
+    READINESS_ATTEMPTS=30
+fi
+
+wait_for_nodered_ready() {
+    local unit="$1" ready_url="$2" attempts="$3" admin_enabled="$4"
+    local attempt=1 hdrs="" status_code="" accept_auth="false"
+    local -a curl_tls_args=()
+    if [[ "$admin_enabled" -eq 0 ]]; then
+        # Admin API disabled (httpAdminRoot: false or httpRoot: false): verify
+        # systemd active state without emitting a bogus HTTP readiness probe.
+        for ((attempt = 1; attempt <= attempts; attempt++)); do
+            if systemctl is-active --quiet "$unit"; then
+                return 0
+            fi
+            if (( attempt < attempts )); then
+                sleep 1
+            fi
+        done
+        print_error "Service ${unit} did not become active."
+        return 1
+    fi
+    if [[ "$ready_url" == https://127.0.0.1* || "$ready_url" == https://\[::1\]* || "$ready_url" == https://localhost* ]]; then
+        curl_tls_args=(-k)
+    fi
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if systemctl is-active --quiet "$unit"; then
+            if curl "${curl_tls_args[@]}" --noproxy '*' -fsS --connect-timeout 2 --max-time 5 "$ready_url" >/dev/null 2>&1; then
+                if systemctl is-active --quiet "$unit"; then
+                    if declare -F af_emit_readiness_record >/dev/null 2>&1; then
+                        af_emit_readiness_record "$unit" "$ready_url" false false
+                    fi
+                    return 0
+                fi
+            fi
+            hdrs="$(curl "${curl_tls_args[@]}" --noproxy '*' -sS -D - -o /dev/null --connect-timeout 2 --max-time 5 "$ready_url" 2>/dev/null || true)"
+            status_code=""
+            if [[ "$hdrs" =~ HTTP/[0-9.]+[[:space:]]+([0-9]{3}) ]]; then
+                status_code="${BASH_REMATCH[1]}"
+            fi
+            case "$status_code" in
+                200|204|301|302|401|403)
+                    if systemctl is-active --quiet "$unit"; then
+                        accept_auth="false"
+                        [[ "$status_code" == "401" || "$status_code" == "403" ]] && accept_auth="true"
+                        if declare -F af_emit_readiness_record >/dev/null 2>&1; then
+                            af_emit_readiness_record "$unit" "$ready_url" "$accept_auth" false
+                        fi
+                        return 0
+                    fi
+                    ;;
+            esac
+        fi
+        if (( attempt < attempts )); then
+            sleep 1
+        fi
+    done
+    print_error "Service ${unit} did not become ready on ${ready_url}."
+    return 1
+}
+
+if [[ "$ADMIN_ENABLED" -eq 1 ]]; then
+    report_progress 92 "Verifying Node-RED HTTP readiness on ${READY_URL}..."
+else
+    report_progress 92 "Verifying Node-RED service state (admin API disabled)..."
+fi
+wait_for_nodered_ready "${SERVICE_NAME}.service" "$READY_URL" "$READINESS_ATTEMPTS" "$ADMIN_ENABLED"
+
+# Record the committed Node.js major and ABI scan status in a root-only 0600
+# receipt under /etc/nodered (retained across default uninstalls and left
+# untouched if a run is interrupted before commit).
+(
+    umask 077
+    if (( ABI_AFFECTED_COUNT > 0 )); then
+        printf 'node_major=%s\nprevious_node_major=%s\nabi_scan_performed=%s\nabi_affected_packages=%s\nwarning=Non-N-API native addon package(s) detected under %s/node_modules; the installer never runs third-party palette install scripts.\nremediation=Rebuild affected packages manually inside a sandboxed systemd-run transient unit and restart %s.service (see docs/nodered.md).\n' \
+            "$NODERED_NODE_MAJOR" "${PREV_NODE_MAJOR:-none}" "$SHOULD_SCAN_ABI" "$ABI_AFFECTED_DISPLAY" "$DATA_DIR" "$SERVICE_NAME" \
+            | write_config_file "$NODE_RUNTIME_RECEIPT" 0600
+    else
+        printf 'node_major=%s\nprevious_node_major=%s\nabi_scan_performed=%s\nabi_affected_packages=none\n' \
+            "$NODERED_NODE_MAJOR" "${PREV_NODE_MAJOR:-none}" "$SHOULD_SCAN_ABI" \
+            | write_config_file "$NODE_RUNTIME_RECEIPT" 0600
+    fi
+)
+chown root:root "$NODE_RUNTIME_RECEIPT"
+
+AF_ALLOW_DOWNGRADE=1 commit_app_versions
+# Close the package lock FD for write_lock so detached helpers (e.g. af-certbot-sync)
+# can never inherit it, while the parent holds the lock until write_lock returns.
+write_lock "${PACKAGE_NAME}" {PACKAGE_LOCK_FD}>&-
+INSTALL_COMMITTED=true
+release_package_lock
+if (( ABI_AFFECTED_COUNT > 0 )); then
+    print_warn "Private Node.js runtime updated (${PREV_NODE_MAJOR} -> ${NODERED_NODE_MAJOR}). Non-N-API native addon package(s) detected under ${DATA_DIR}/node_modules: ${ABI_AFFECTED_DISPLAY}. The installer does not execute third-party palette install scripts; rebuild these packages manually inside a sandboxed systemd-run transient unit and restart ${SERVICE_NAME}.service (see docs/nodered.md and ${NODE_RUNTIME_RECEIPT})."
+elif [[ "$SHOULD_SCAN_ABI" -eq 1 && -n "$PREV_NODE_MAJOR" && "$PREV_NODE_MAJOR" != "$NODERED_NODE_MAJOR" ]]; then
+    print_warn "Private Node.js runtime updated (${PREV_NODE_MAJOR} -> ${NODERED_NODE_MAJOR}); no non-N-API native addons were detected under ${DATA_DIR}/node_modules. If you keep native addons outside ${DATA_DIR}/node_modules, rebuild them manually using the sandboxed systemd-run procedure in docs/nodered.md."
+fi
+report_progress 100 "Node-RED ${INSTALLED_VER} installed and verified on ${EFFECTIVE_HOST}:${EFFECTIVE_PORT}."
+log_info "${PACKAGE_NAME} ${INSTALLED_VER} installed successfully"

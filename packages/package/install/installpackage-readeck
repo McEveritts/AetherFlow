@@ -1,0 +1,1692 @@
+#!/bin/bash
+# AetherFlow Package Installer: Readeck
+# Default Port: 8457
+
+set -euo pipefail
+umask 077
+
+# Capture caller-supplied credentials and whether a host master-creds store
+# already existed BEFORE sourcing common.sh (load_master_credentials otherwise
+# synthesizes a random password and default 'admin' user when unset).
+CALLER_MASTER_USER="${MASTER_USER:-}"
+CALLER_MASTER_PASS="${MASTER_PASS:-}"
+CALLER_CONFIG_PASS="${AF_CONFIG_PASS:-}"
+CALLER_AF_PASS="${AF_PASS:-}"
+_AF_MASTER_CREDS_PREEXISTED=0
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
+    _AF_MASTER_CREDS_PREEXISTED=1
+elif [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" ]]; then
+    for _af_cred_candidate in /opt/AetherFlow/backend/data/.master.creds /install/.aetherflow.conf; do
+        if [[ -f "$_af_cred_candidate" && ! -L "$_af_cred_candidate" ]]; then
+            _AF_MASTER_CREDS_PREEXISTED=1
+            break
+        fi
+    done
+    unset _af_cred_candidate
+fi
+unset _AF_PRIMARY_CREDS_FILE
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="readeck"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="Readeck"
+APP_USER="readeck"
+APP_GROUP="readeck"
+READECK_DEFAULT_PORT=8457
+AF_PACKAGE_ACTION="${AF_PACKAGE_ACTION:-install}"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+APP_BINARY="${APP_INSTALL_DIR}/readeck"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
+CONFIG_FILE="${APP_CONFIG_DIR}/readeck.toml"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+READECK_FALLBACK_VERSION="0.23.6"
+READECK_API_BASE="https://codeberg.org/api/v1/repos/readeck/readeck"
+READECK_DOWNLOAD_BASE="https://codeberg.org/readeck/readeck/releases/download"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+if ! declare -F af_logged_stderr >/dev/null 2>&1; then
+    af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
+fi
+
+require_root
+
+case "$AF_PACKAGE_ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION for ${APP_LABEL}: ${AF_PACKAGE_ACTION}"
+        exit 1
+        ;;
+esac
+
+BIND_OVERRIDE=""
+BIND_HOST="127.0.0.1"
+if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
+    BIND_HOST="$AF_BIND_ADDRESS"
+    if [[ "$BIND_HOST" =~ ^\[([0-9a-fA-F:]+)\]$ ]]; then
+        BIND_HOST="${BASH_REMATCH[1]}"
+    fi
+    if [[ -z "$BIND_HOST" || ! "$BIND_HOST" =~ ^[A-Za-z0-9_.:-]+$ ]]; then
+        print_error "Invalid AF_BIND_ADDRESS for ${APP_LABEL}: ${AF_BIND_ADDRESS}"
+        exit 1
+    fi
+    BIND_OVERRIDE="$BIND_HOST"
+fi
+
+TARGET_CLEAN=""
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    TARGET_CLEAN="${AF_TARGET_VERSION#[vV]}"
+    if [[ -z "$TARGET_CLEAN" || ! "$TARGET_CLEAN" =~ ^[0-9]+(\.[0-9]+)+([-.][0-9A-Za-z.]+)?$ ]]; then
+        print_error "Invalid AF_TARGET_VERSION for ${APP_LABEL}: ${AF_TARGET_VERSION}"
+        exit 1
+    fi
+fi
+
+if [[ -L "$APP_DATA_DIR" || -L "$APP_CONFIG_DIR" || -L "$APP_INSTALL_DIR" ]]; then
+    print_error "Refusing symlinked ${APP_LABEL} runtime directory."
+    exit 1
+fi
+validate_config_paths \
+    "${APP_DATA_DIR}/db.sqlite3" \
+    "${APP_DATA_DIR}/db.sqlite3-wal" \
+    "${APP_DATA_DIR}/db.sqlite3-shm" \
+    "$CONFIG_FILE" \
+    "$APP_BINARY" \
+    "${APP_INSTALL_DIR}/.af-version" \
+    "$UNIT_PATH"
+
+safe_fchmod_nofollow() {
+    local kind="$1" mode="$2" target="$3"
+    python3 -I - "$kind" "$mode" "$target" <<'PYEOF'
+import os, pathlib, stat, sys
+
+kind, mode_str, raw_path = sys.argv[1:4]
+mode = int(mode_str, 8)
+path = pathlib.PurePosixPath(os.path.abspath(raw_path))
+if ".." in path.parts or len(path.parts) < 2:
+    raise SystemExit(f"Unsafe path for fchmod: {raw_path}")
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for part in path.parts[1:-1]:
+        nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt
+    flags = os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+    if kind == "dir":
+        flags |= O_DIRECTORY
+    else:
+        flags |= O_NONBLOCK
+    fd = os.open(path.parts[-1], flags, dir_fd=cur_fd)
+finally:
+    os.close(cur_fd)
+
+try:
+    st = os.fstat(fd)
+    if kind == "dir":
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"Expected directory at {raw_path}")
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing non-regular or hardlinked file at {raw_path}")
+    os.fchmod(fd, mode)
+finally:
+    os.close(fd)
+PYEOF
+}
+
+# Custom data/SQLite directories outside /var/lib/readeck must be dedicated, writable by the
+# readeck user, and reachable under the unit's sandbox (ProtectHome hides /home, /root, /run/user).
+check_readeck_custom_dir() {
+    local dir="$1" label="$2"
+    case "$dir" in
+        /home|/home/*|/root|/root/*|/run/user|/run/user/*)
+            print_error "Refusing ${label} '${dir}': ${APP_LABEL} runs with ProtectHome, so paths under /home, /root and /run/user are invisible to the service. Use a dedicated directory such as /srv/readeck."
+            return 1 ;;
+        /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|/boot|/boot/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/opt|/opt/readeck|/opt/readeck/*|/var|/var/lib|/var/log|/var/log/*|/var/cache|/var/cache/*|/var/spool|/var/spool/*|/var/tmp|/tmp|/srv|/mnt|/media|/data)
+            print_error "Refusing ${label} '${dir}': system or shared directories cannot be used; use a dedicated directory (for example /srv/readeck)."
+            return 1 ;;
+    esac
+    return 0
+}
+
+read_existing_readeck_config() {
+    local cfg_path="$1" default_data_dir="$2"
+    safe_config_python "$cfg_path" "$default_data_dir" <<'PYEOF'
+import os, pathlib, sys
+from urllib.parse import urlparse
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+cfg_path, default_data_dir = sys.argv[1:3]
+raw = safe_read_text(cfg_path)
+try:
+    data = tomllib.loads(raw)
+except Exception as exc:
+    raise SystemExit(f"Invalid TOML in {cfg_path}: {exc}")
+
+port = ""
+server = data.get("server")
+if isinstance(server, dict):
+    raw_port = server.get("port")
+    if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1024 <= raw_port <= 65535:
+        port = str(raw_port)
+
+cfg_data_dir = ""
+main_cfg = data.get("main")
+if isinstance(main_cfg, dict) and isinstance(main_cfg.get("data_directory"), str):
+    cfg_data_dir = main_cfg["data_directory"].strip()
+
+# Upstream (configs.go) defaults main.data_directory to "data", resolved against the process
+# working directory (WorkingDirectory=default_data_dir). Check '..' on the RAW value: normpath
+# would silently fold it away.
+if ".." in pathlib.PurePosixPath(cfg_data_dir).parts:
+    raise SystemExit("Unsafe main.data_directory in Readeck configuration ('..' segments are not allowed)")
+eff_data_dir = cfg_data_dir or "data"
+if not os.path.isabs(eff_data_dir):
+    eff_data_dir = os.path.join(default_data_dir, eff_data_dir)
+eff_data_path = pathlib.PurePosixPath(os.path.normpath(eff_data_dir))
+if any(ord(c) < 0x20 or ord(c) == 0x7F for c in str(eff_data_path)):
+    raise SystemExit("Unsafe main.data_directory in Readeck configuration")
+eff_data_dir = str(eff_data_path)
+
+raw_source = ""
+database = data.get("database")
+if isinstance(database, dict) and isinstance(database.get("source"), str):
+    raw_source = database["source"].strip()
+
+db_backend = "sqlite"
+sqlite_path = ""
+if not raw_source:
+    sqlite_path = str(pathlib.PurePosixPath(os.path.normpath(os.path.join(eff_data_dir, "db.sqlite3"))))
+else:
+    # Readeck parses database.source with Go's url.Parse and only registers the "sqlite3" and
+    # "postgres" drivers (internal/db/storage.go). sqlite3:<path>, sqlite3:/abs and sqlite3:///abs
+    # are resolved with filepath.Abs against the working directory; nothing else is stripped.
+    parsed = urlparse(raw_source)
+    scheme = parsed.scheme.lower()
+    if scheme == "postgres":
+        db_backend = "postgres"
+        sqlite_path = ""
+    elif scheme == "postgresql":
+        raise SystemExit("Readeck only registers the 'postgres' database driver; database.source must start with postgres:// (postgresql:// makes Readeck exit with 'database driver not found')")
+    elif scheme == "sqlite":
+        raise SystemExit("Readeck only registers the 'sqlite3' database driver; database.source must start with sqlite3: (sqlite: makes Readeck exit with 'database driver not found')")
+    elif scheme == "sqlite3":
+        if parsed.netloc:
+            raise SystemExit("Unsupported sqlite3 database.source with a host component; use sqlite3:<path> or sqlite3:///<absolute path>")
+        rest = parsed.path
+        if rest == ":memory:" or not rest:
+            db_backend = "other"
+            sqlite_path = ""
+        else:
+            if ".." in pathlib.PurePosixPath(rest).parts:
+                raise SystemExit("Unsafe relative traversal in database.source ('..' segments are not allowed)")
+            # Relative sqlite3: sources resolve against the process working directory (APP_DATA_DIR),
+            # not main.data_directory.
+            db_path = rest if os.path.isabs(rest) else os.path.join(default_data_dir, rest)
+            p = pathlib.PurePosixPath(os.path.normpath(db_path))
+            if any(ord(c) < 0x20 or ord(c) == 0x7F for c in str(p)):
+                raise SystemExit("Control characters in database.source")
+            db_backend = "sqlite"
+            sqlite_path = str(p)
+    else:
+        db_backend = scheme or "other"
+        sqlite_path = ""
+
+for item in (port, eff_data_dir, db_backend, sqlite_path):
+    if "\n" in item or "\r" in item or "\x00" in item:
+        raise SystemExit(f"Unexpected control character in parsed {cfg_path} field")
+    print(item)
+PYEOF
+}
+
+parse_readeck_postgres_config() {
+    local cfg_path="$1"
+    safe_config_python "$cfg_path" <<'PYEOF'
+import ipaddress, re, sys, urllib.parse
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+cfg_path = sys.argv[1]
+raw = safe_read_text(cfg_path)
+data = tomllib.loads(raw)
+database = data.get("database")
+dsn = ""
+if isinstance(database, dict) and isinstance(database.get("source"), str):
+    dsn = database["source"].strip()
+if not dsn or any(ch in dsn for ch in ("\r", "\n", "\0")):
+    raise SystemExit("Invalid PostgreSQL database.source in Readeck configuration")
+
+parsed = urllib.parse.urlsplit(dsn)
+scheme = (parsed.scheme or "").lower()
+if scheme not in ("postgres", "postgresql"):
+    raise SystemExit(f"Unsupported PostgreSQL scheme: {scheme or 'unknown'}")
+
+raw_netloc_host = parsed.hostname or ""
+if "%2f" in raw_netloc_host.lower():
+    raise SystemExit("Unix-socket PostgreSQL database.source is not supported for automated backup/rollback; configure a TCP host")
+
+host = urllib.parse.unquote(raw_netloc_host)
+username = urllib.parse.unquote(parsed.username or "")
+password = urllib.parse.unquote(parsed.password or "")
+port = ""
+try:
+    parsed_port = parsed.port
+except ValueError as exc:
+    raise SystemExit("Invalid PostgreSQL port in database.source") from exc
+if parsed_port is not None:
+    port = str(parsed_port)
+dbname = urllib.parse.unquote((parsed.path or "").lstrip("/"))
+sslmode = ""
+
+allowed_sslmodes = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+allowed_query_keys = {"sslmode", "host", "port", "dbname", "user", "password"}
+seen_query_keys = set()
+for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+    if qk in seen_query_keys:
+        raise SystemExit(f"Duplicate PostgreSQL database.source query parameter: {qk}")
+    seen_query_keys.add(qk)
+    if qk not in allowed_query_keys:
+        raise SystemExit(f"Unsupported PostgreSQL database.source parameter '{qk}' for automated backup/rollback")
+    if qk == "sslmode":
+        sslmode = qv
+    elif qk == "host":
+        if host and qv and host != qv:
+            raise SystemExit("Ambiguous host in PostgreSQL database.source")
+        if qv:
+            host = qv
+    elif qk == "port":
+        if port and qv and port != qv:
+            raise SystemExit("Ambiguous port in PostgreSQL database.source")
+        if qv:
+            port = qv
+    elif qk == "dbname":
+        if dbname and qv and dbname != qv:
+            raise SystemExit("Ambiguous dbname in PostgreSQL database.source")
+        if qv:
+            dbname = qv
+    elif qk == "user":
+        if username and qv and username != qv:
+            raise SystemExit("Ambiguous user in PostgreSQL database.source")
+        if qv:
+            username = qv
+    elif qk == "password":
+        if password and qv and password != qv:
+            raise SystemExit("Ambiguous password in PostgreSQL database.source")
+        if qv:
+            password = qv
+
+if sslmode and sslmode not in allowed_sslmodes:
+    raise SystemExit(f"Unsupported PostgreSQL sslmode: {sslmode}")
+
+if not host:
+    raise SystemExit("PostgreSQL database.source without an explicit TCP host is not supported for automated backup/rollback")
+if host.startswith("/") or "/" in host:
+    raise SystemExit("Unix-socket PostgreSQL database.source is not supported for automated backup/rollback; configure a TCP host")
+if "," in host or "%" in host or any(ch.isspace() for ch in host):
+    raise SystemExit("Unsupported PostgreSQL host in database.source")
+if ":" in host:
+    bare_host = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
+    try:
+        host = str(ipaddress.ip_address(bare_host))
+    except ValueError as exc:
+        raise SystemExit("Invalid IPv6 PostgreSQL host in database.source") from exc
+elif not re.fullmatch(r"[A-Za-z0-9_.-]+", host):
+    raise SystemExit("Unsafe PostgreSQL host in database.source")
+
+if not port:
+    port = "5432"
+if not port.isdecimal() or not (1 <= int(port) <= 65535):
+    raise SystemExit("Invalid PostgreSQL port in database.source")
+
+if not re.fullmatch(r"[A-Za-z0-9_]+", dbname):
+    raise SystemExit("Unsafe or missing PostgreSQL database name in database.source (must match [A-Za-z0-9_]+)")
+if not username or not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+    raise SystemExit("PostgreSQL database.source requires an explicit valid username for automated backup/rollback")
+if not password:
+    raise SystemExit("PostgreSQL database.source without an explicit password (peer/trust auth) is not supported for automated backup/rollback")
+
+host_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+fields = [dbname, host_port, username, password, sslmode]
+if any(any(ch in field for ch in ("\r", "\n", "\0")) for field in fields):
+    raise SystemExit("Invalid multiline PostgreSQL database setting")
+for field in fields:
+    print(field)
+PYEOF
+}
+
+validate_readeck_username() {
+    local uname="$1"
+    printf '%s' "$uname" | python3 -I -c '
+import sys, unicodedata
+
+u = sys.stdin.read()
+if len(u) < 3 or len(u) > 128 or len(u.encode("utf-8")) > 128:
+    print("length")
+    raise SystemExit(0)
+for ch in u:
+    cat = unicodedata.category(ch)
+    if cat.startswith("C") or cat.startswith("Z") or ch.isspace():
+        print("charset")
+        raise SystemExit(0)
+if "@" in u:
+    if u.count("@") != 1 or u.startswith("@") or u.endswith("@"):
+        print("email")
+        raise SystemExit(0)
+    print("ok_email")
+    raise SystemExit(0)
+print("ok")
+'
+}
+
+validate_readeck_password() {
+    local pw="$1"
+    printf '%s' "$pw" | python3 -I -c '
+import re, sys, unicodedata
+
+pw = sys.stdin.read()
+if not pw:
+    print("empty")
+    raise SystemExit(0)
+for ch in pw:
+    if unicodedata.category(ch).startswith("C") or ch in ("\r", "\n", "\x00"):
+        print("control")
+        raise SystemExit(0)
+if pw != pw.strip() or unicodedata.category(pw[0]).startswith("Z") or unicodedata.category(pw[-1]).startswith("Z"):
+    print("whitespace")
+    raise SystemExit(0)
+if re.match(r"^\$[0-9A-Za-z_]+\$", pw):
+    print("hash_prefix")
+    raise SystemExit(0)
+print("ok")
+'
+}
+
+check_readeck_admin_username() {
+    local uname="$1" user_check=""
+    user_check="$(validate_readeck_username "$uname")" || user_check="invalid"
+    case "$user_check" in
+        ok|ok_email) return 0 ;;
+        length)
+            print_error "Invalid ${APP_LABEL} username '${uname}': must be between 3 and 128 characters."
+            return 1
+            ;;
+        email)
+            print_error "Invalid ${APP_LABEL} username '${uname}': usernames containing '@' must be a valid email address."
+            return 1
+            ;;
+        *)
+            print_error "Invalid ${APP_LABEL} username '${uname}': whitespace and control characters are not allowed."
+            return 1
+            ;;
+    esac
+}
+
+check_readeck_admin_password() {
+    local pw="$1" pw_check=""
+    pw_check="$(validate_readeck_password "$pw")" || pw_check="invalid"
+    case "$pw_check" in
+        ok) return 0 ;;
+        hash_prefix)
+            print_error "Refusing ${APP_LABEL} admin password matching Readeck hash prefix syntax (^\$\\w+\$); choose a password that does not begin with \$<word>\$."
+            return 1
+            ;;
+        whitespace)
+            print_error "Refusing ${APP_LABEL} admin password with leading or trailing whitespace (Readeck trims surrounding whitespace)."
+            return 1
+            ;;
+        control)
+            print_error "Refusing ${APP_LABEL} admin password containing control or newline characters."
+            return 1
+            ;;
+        *)
+            print_error "Refusing empty or invalid ${APP_LABEL} admin password."
+            return 1
+            ;;
+    esac
+}
+
+REQUESTED_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+if [[ -n "$REQUESTED_PORT" ]]; then
+    if [[ ! "$REQUESTED_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$REQUESTED_PORT < 1024 || 10#$REQUESTED_PORT > 65535 )); then
+        print_error "AF_APP_PORT must be between 1024 and 65535."
+        exit 1
+    fi
+fi
+
+HAD_LOCK=0
+if has_lock "$PACKAGE_NAME"; then
+    HAD_LOCK=1
+fi
+CONFIG_EXISTED=0
+if [[ -s "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
+    CONFIG_EXISTED=1
+fi
+IS_FRESH_INSTALL=0
+if [[ "$AF_PACKAGE_ACTION" == "install" && "$CONFIG_EXISTED" -eq 0 && "$HAD_LOCK" -eq 0 ]]; then
+    IS_FRESH_INSTALL=1
+fi
+
+EXPLICIT_PASS="${CALLER_CONFIG_PASS:-${CALLER_AF_PASS:-}}"
+if [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 ]]; then
+    ADMIN_USER="${CALLER_MASTER_USER:-${MASTER_USER:-}}"
+    ADMIN_PASS="${EXPLICIT_PASS:-${CALLER_MASTER_PASS:-${MASTER_PASS:-}}}"
+else
+    ADMIN_USER="$CALLER_MASTER_USER"
+    ADMIN_PASS="${EXPLICIT_PASS:-$CALLER_MASTER_PASS}"
+fi
+unset CALLER_MASTER_USER CALLER_MASTER_PASS CALLER_CONFIG_PASS CALLER_AF_PASS
+
+KEEP_EXISTING_SECRETS=0
+case "${AF_KEEP_EXISTING_SECRETS:-}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) KEEP_EXISTING_SECRETS=1 ;;
+esac
+
+ROTATE_PASSWORD=0
+if [[ "$KEEP_EXISTING_SECRETS" -eq 0 && ( -n "$EXPLICIT_PASS" || "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ) ]]; then
+    ROTATE_PASSWORD=1
+fi
+
+ALLOW_ONBOARDING=0
+case "${AF_READECK_ALLOW_ONBOARDING:-0}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) ALLOW_ONBOARDING=1 ;;
+esac
+
+# Validate credentials early (before apt-get, download, staging, or stopping any running service).
+if [[ "$IS_FRESH_INSTALL" -eq 1 ]]; then
+    if [[ -z "$ADMIN_USER" || -z "$ADMIN_PASS" ]]; then
+        if [[ "$ALLOW_ONBOARDING" -eq 1 ]]; then
+            print_warn "Fresh ${APP_LABEL} installation proceeding without usable admin credentials (AF_READECK_ALLOW_ONBOARDING=1); unauthenticated /onboarding will remain open until the first admin account is created."
+        else
+            print_error "Refusing fresh ${APP_LABEL} installation without usable admin credentials (MASTER_USER and MASTER_PASS/AF_PASS/AF_CONFIG_PASS); leaving unauthenticated /onboarding open is unsafe. Provide credentials or set AF_READECK_ALLOW_ONBOARDING=1 to explicitly allow web UI onboarding."
+            exit 1
+        fi
+    else
+        check_readeck_admin_username "$ADMIN_USER" || exit 1
+        check_readeck_admin_password "$ADMIN_PASS" || exit 1
+    fi
+elif [[ "$ROTATE_PASSWORD" -eq 1 ]]; then
+    if [[ -z "$ADMIN_USER" || -z "$ADMIN_PASS" ]]; then
+        print_error "Password rotation requested for ${APP_LABEL}, but MASTER_USER or password is empty."
+        exit 1
+    fi
+    check_readeck_admin_username "$ADMIN_USER" || exit 1
+    check_readeck_admin_password "$ADMIN_PASS" || exit 1
+fi
+
+ARCH="$(LC_ALL=C dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) READECK_ARCH="linux-amd64" ;;
+    arm64) READECK_ARCH="linux-arm64" ;;
+    armhf) READECK_ARCH="linux-arm-5" ;;
+    i386)  READECK_ARCH="linux-386" ;;
+    *)
+        print_error "Unsupported architecture for ${APP_LABEL}: ${ARCH}"
+        exit 1
+        ;;
+esac
+
+if [[ "$HAD_LOCK" -eq 1 ]]; then
+    log_info "Existing ${APP_LABEL} installation detected; configuration, secret_key, and data will be retained."
+fi
+
+report_progress 10 "Installing dependencies for ${APP_LABEL}..."
+APT_PACKAGES=(curl ca-certificates openssl python3)
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import tomllib' >/dev/null 2>&1; then
+    APT_PACKAGES+=(python3-tomli)
+fi
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq "${APT_PACKAGES[@]}"
+
+EXISTING_PORT=""
+EFFECTIVE_DATA_DIR="$APP_DATA_DIR"
+DB_BACKEND="sqlite"
+SQLITE_DB_PATH="${APP_DATA_DIR}/db.sqlite3"
+CUSTOM_DATA_DIR=""
+CUSTOM_SQLITE_DIR=""
+PG_DB_NAME=""
+PG_HOST_PORT=""
+PG_USER=""
+PG_PASSWORD=""
+PG_SSLMODE=""
+
+if [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
+    if ! EXISTING_CFG_INFO="$(read_existing_readeck_config "$CONFIG_FILE" "$APP_DATA_DIR")"; then
+        print_error "Existing ${APP_LABEL} configuration ${CONFIG_FILE} is unreadable, not valid TOML, or uses an unsupported/unsafe setting (see the message above)."
+        exit 1
+    fi
+    {
+        IFS= read -r EXISTING_PORT || true
+        IFS= read -r EFFECTIVE_DATA_DIR || true
+        IFS= read -r DB_BACKEND || true
+        IFS= read -r SQLITE_DB_PATH || true
+    } <<< "$EXISTING_CFG_INFO"
+    [[ -n "$EFFECTIVE_DATA_DIR" ]] || EFFECTIVE_DATA_DIR="$APP_DATA_DIR"
+    [[ -n "$DB_BACKEND" ]] || DB_BACKEND="sqlite"
+fi
+
+APP_PORT="${REQUESTED_PORT:-${EXISTING_PORT:-$READECK_DEFAULT_PORT}}"
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+export AF_APP_PORT="$APP_PORT"
+
+if [[ "$EFFECTIVE_DATA_DIR" != "$APP_DATA_DIR" && "$EFFECTIVE_DATA_DIR" != "${APP_DATA_DIR}/"* ]]; then
+    check_readeck_custom_dir "$EFFECTIVE_DATA_DIR" "${APP_LABEL} main.data_directory" || exit 1
+    CUSTOM_DATA_DIR="$EFFECTIVE_DATA_DIR"
+fi
+
+SQLITE_DB_EXISTED=0
+if [[ "$DB_BACKEND" == "postgres" ]]; then
+    if ! PG_CFG_INFO="$(parse_readeck_postgres_config "$CONFIG_FILE" 2>&1)"; then
+        print_error "Refusing ${APP_LABEL} ${AF_PACKAGE_ACTION} with unsupported PostgreSQL configuration: ${PG_CFG_INFO}"
+        exit 1
+    fi
+    {
+        IFS= read -r PG_DB_NAME || true
+        IFS= read -r PG_HOST_PORT || true
+        IFS= read -r PG_USER || true
+        IFS= read -r PG_PASSWORD || true
+        IFS= read -r PG_SSLMODE || true
+    } <<< "$PG_CFG_INFO"
+    unset PG_CFG_INFO
+    if ! command -v pg_dump >/dev/null 2>&1 || ! command -v psql >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq postgresql-client || true
+    fi
+    if ! command -v pg_dump >/dev/null 2>&1 || ! command -v psql >/dev/null 2>&1; then
+        print_error "PostgreSQL client tools (pg_dump and psql) are required to back up ${APP_LABEL}'s configured PostgreSQL database before migrating."
+        exit 1
+    fi
+elif [[ "$DB_BACKEND" == "sqlite" && -n "$SQLITE_DB_PATH" ]]; then
+    local_db_dir="$(dirname "$SQLITE_DB_PATH")"
+    if [[ "$local_db_dir" != "$APP_DATA_DIR" && "$local_db_dir" != "${APP_DATA_DIR}/"* ]]; then
+        check_readeck_custom_dir "$local_db_dir" "${APP_LABEL} SQLite database directory" || exit 1
+        CUSTOM_SQLITE_DIR="$local_db_dir"
+    fi
+    validate_config_paths "$SQLITE_DB_PATH" "${SQLITE_DB_PATH}-wal" "${SQLITE_DB_PATH}-shm"
+    if [[ -f "$SQLITE_DB_PATH" && ! -L "$SQLITE_DB_PATH" ]]; then
+        SQLITE_DB_EXISTED=1
+    fi
+fi
+
+if [[ "$IS_FRESH_INSTALL" -eq 0 && "$ROTATE_PASSWORD" -eq 0 && "$DB_BACKEND" == "sqlite" && "$SQLITE_DB_EXISTED" -eq 0 && -n "$ADMIN_USER" && -n "$ADMIN_PASS" ]]; then
+    check_readeck_admin_username "$ADMIN_USER" || exit 1
+    check_readeck_admin_password "$ADMIN_PASS" || exit 1
+fi
+
+log_info "Starting ${AF_PACKAGE_ACTION} for ${PACKAGE_NAME} (${READECK_ARCH}, port ${APP_PORT})..."
+
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+mkdir -p "$SCRATCH_ROOT"
+check_disk_space "$SCRATCH_ROOT" 128
+
+TMP_WORK=""
+STAGE_ARCHIVE=""
+cleanup_pre_stage() {
+    [[ -z "${TMP_WORK:-}" ]] || rm -rf -- "$TMP_WORK"
+    [[ -z "${STAGE_ARCHIVE:-}" ]] || rm -f -- "$STAGE_ARCHIVE"
+}
+trap cleanup_pre_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+TMP_WORK="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-dl-XXXXXX")"
+chmod 0700 "$TMP_WORK"
+
+report_progress 25 "Resolving ${APP_LABEL} release from Codeberg (${READECK_ARCH})..."
+
+parse_codeberg_release_file() {
+    local json_file="$1" arch="$2" requested="$3" download_base="$4"
+    python3 -I - "$json_file" "$arch" "$requested" "$download_base" <<'PYEOF'
+import json, re, sys
+
+json_path, arch, requested, download_base = sys.argv[1:5]
+with open(json_path, "r", encoding="utf-8", errors="strict") as fh:
+    payload = json.load(fh)
+
+if isinstance(payload, dict):
+    releases = [payload]
+elif isinstance(payload, list):
+    releases = payload
+else:
+    raise SystemExit("Unexpected Codeberg releases API payload")
+
+ver_re = re.compile(r"^[0-9]+(\.[0-9]+)+([-.][0-9A-Za-z.]+)?$")
+base = download_base.rstrip("/")
+selected = None
+
+for rel in releases:
+    if not isinstance(rel, dict):
+        continue
+    if rel.get("draft"):
+        continue
+    if not requested and rel.get("prerelease"):
+        continue
+    tag = str(rel.get("tag_name") or "").strip()
+    if not tag or ".." in tag or any(c in tag for c in "\r\n\t /\\") or any(ord(c) < 0x20 for c in tag):
+        continue
+    ver = tag.lstrip("vV")
+    if not ver_re.fullmatch(ver):
+        continue
+    if requested and ver != requested:
+        continue
+
+    bin_name = f"readeck-{ver}-{arch}"
+    sha_name = f"{bin_name}.sha256"
+    expected_bin_url = f"{base}/{tag}/{bin_name}"
+    expected_sha_url = f"{expected_bin_url}.sha256"
+
+    assets = {
+        str(a.get("name") or ""): str(a.get("browser_download_url") or "")
+        for a in rel.get("assets") or []
+        if isinstance(a, dict)
+    }
+    bin_url = assets.get(bin_name, "")
+    sha_url = assets.get(sha_name, "")
+    if bin_url != expected_bin_url or sha_url != expected_sha_url:
+        continue
+    selected = (ver, bin_name, bin_url, sha_url)
+    break
+
+if selected is None:
+    raise SystemExit(f"No matching pinned {arch} release with .sha256 asset found in Codeberg response")
+
+for item in selected:
+    print(item)
+PYEOF
+}
+
+resolve_codeberg_release() {
+    local arch="$1" target="${2:-}" release_info="" tag_candidate=""
+    local tmp_json="${TMP_WORK}/codeberg-release.json"
+    local -a curl_opts=(--proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30)
+
+    if [[ -n "$target" ]]; then
+        local fetched_any=0
+        for tag_candidate in "$target" "v${target}"; do
+            rm -f -- "$tmp_json"
+            if curl "${curl_opts[@]}" "${READECK_API_BASE%/}/releases/tags/${tag_candidate}" -o "$tmp_json" 2>/dev/null && [[ -s "$tmp_json" ]]; then
+                fetched_any=1
+                if release_info="$(parse_codeberg_release_file "$tmp_json" "$arch" "$target" "$READECK_DOWNLOAD_BASE" 2>/dev/null)"; then
+                    printf '%s\n' "$release_info"
+                    return 0
+                fi
+            fi
+        done
+        if [[ "$fetched_any" -eq 0 ]]; then
+            print_error "Requested ${APP_LABEL} release tag '${target}' was not found on Codeberg."
+        else
+            print_error "Requested ${APP_LABEL} release '${target}' does not match pinned ${arch} assets or version '${target}' on Codeberg."
+        fi
+        return 1
+    fi
+
+    rm -f -- "$tmp_json"
+    if curl "${curl_opts[@]}" "${READECK_API_BASE%/}/releases/latest" -o "$tmp_json" 2>/dev/null && [[ -s "$tmp_json" ]]; then
+        if release_info="$(parse_codeberg_release_file "$tmp_json" "$arch" "" "$READECK_DOWNLOAD_BASE" 2>/dev/null)"; then
+            printf '%s\n' "$release_info"
+            return 0
+        fi
+    fi
+
+    rm -f -- "$tmp_json"
+    if curl "${curl_opts[@]}" "${READECK_API_BASE%/}/releases?limit=10" -o "$tmp_json" 2>/dev/null && [[ -s "$tmp_json" ]]; then
+        if release_info="$(parse_codeberg_release_file "$tmp_json" "$arch" "" "$READECK_DOWNLOAD_BASE" 2>/dev/null)"; then
+            printf '%s\n' "$release_info"
+            return 0
+        fi
+    fi
+
+    if [[ "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
+        print_warn "Codeberg releases API unavailable; falling back to pinned ${APP_LABEL} ${READECK_FALLBACK_VERSION} (AF_ALLOW_RELEASE_FALLBACK=1)."
+        local fallback_asset="readeck-${READECK_FALLBACK_VERSION}-${arch}"
+        local fallback_url="${READECK_DOWNLOAD_BASE%/}/${READECK_FALLBACK_VERSION}/${fallback_asset}"
+        printf '%s\n%s\n%s\n%s\n' \
+            "$READECK_FALLBACK_VERSION" \
+            "$fallback_asset" \
+            "$fallback_url" \
+            "${fallback_url}.sha256"
+        return 0
+    fi
+
+    print_error "Unable to resolve a verified ${APP_LABEL} release for ${arch} from Codeberg (set AF_ALLOW_RELEASE_FALLBACK=1 to allow pinned ${READECK_FALLBACK_VERSION})."
+    return 1
+}
+
+RELEASE_INFO="$(resolve_codeberg_release "$READECK_ARCH" "${TARGET_CLEAN:-}")"
+{
+    IFS= read -r READECK_VERSION
+    IFS= read -r ASSET_NAME
+    IFS= read -r BINARY_URL
+    IFS= read -r SHA256_URL
+} <<< "$RELEASE_INFO"
+
+if [[ -z "$READECK_VERSION" || -z "$ASSET_NAME" \
+    || "$BINARY_URL" != "${READECK_DOWNLOAD_BASE}/"*"/${ASSET_NAME}" \
+    || "$SHA256_URL" != "${BINARY_URL}.sha256" ]]; then
+    print_error "Resolved ${APP_LABEL} release metadata failed URL pinning validation."
+    exit 1
+fi
+if [[ -n "$TARGET_CLEAN" && "$READECK_VERSION" != "$TARGET_CLEAN" ]]; then
+    print_error "Resolved ${APP_LABEL} version '${READECK_VERSION}' does not match requested AF_TARGET_VERSION '${TARGET_CLEAN}'."
+    exit 1
+fi
+
+if [[ -f "${APP_INSTALL_DIR}/.af-version" && ! -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+    write_app_version "${APP_INSTALL_DIR}/.af-version" "${READECK_VERSION#v}" --check
+fi
+
+report_progress 45 "Downloading and verifying ${APP_LABEL} ${READECK_VERSION} (${READECK_ARCH})..."
+TMP_SHA256="${TMP_WORK}/${ASSET_NAME}.sha256"
+TMP_BIN="${TMP_WORK}/${ASSET_NAME}"
+
+if ! af_logged_stderr curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 --max-filesize 65536 "$SHA256_URL" -o "$TMP_SHA256"; then
+    print_error "Failed to download required SHA-256 checksum from ${SHA256_URL}"
+    exit 1
+fi
+
+if [[ ! -s "$TMP_SHA256" ]] || LC_ALL=C head -c 512 "$TMP_SHA256" | grep -aiEq '<!doctype[[:space:]]+html|<html([[:space:]>])'; then
+    print_error "Downloaded SHA-256 checksum file is empty or HTML: ${SHA256_URL}"
+    exit 1
+fi
+
+if ! EXPECTED_SHA256="$(python3 -I - "$TMP_SHA256" "$ASSET_NAME" <<'PYEOF'
+import os, re, sys
+
+manifest_path, asset_name = sys.argv[1], sys.argv[2]
+st = os.stat(manifest_path)
+if st.st_size <= 0 or st.st_size > 65536:
+    raise SystemExit("Checksum file size is out of bounds")
+
+with open(manifest_path, "rb") as fh:
+    raw_bytes = fh.read(65537)
+if len(raw_bytes) > 65536:
+    raise SystemExit("Checksum file exceeds 65536 bytes")
+
+try:
+    text = raw_bytes.decode("utf-8", errors="strict")
+except UnicodeDecodeError as exc:
+    raise SystemExit(f"Checksum file is not valid UTF-8: {exc}")
+
+if re.search(r"<!doctype\s+html|<html[\s>]", text, re.IGNORECASE):
+    raise SystemExit("Checksum file contains HTML content")
+
+line_re = re.compile(r"^([0-9a-fA-F]{64})(?:[ \t]+\*?(?:\./)?([^\s]+))?$")
+digests = set()
+non_empty = 0
+
+for raw in text.splitlines():
+    line = raw.strip()
+    if not line:
+        continue
+    non_empty += 1
+    m = line_re.fullmatch(line)
+    if not m:
+        raise SystemExit(f"Malformed checksum line in {manifest_path}")
+    digest = m.group(1).lower()
+    fname = m.group(2)
+    if fname is not None and fname != asset_name:
+        raise SystemExit(f"Checksum filename {fname!r} does not match expected asset {asset_name!r}")
+    digests.add(digest)
+
+if non_empty == 0 or len(digests) != 1:
+    raise SystemExit(f"Checksum manifest must contain a single valid SHA-256 entry for {asset_name}")
+
+print(next(iter(digests)))
+PYEOF
+)"; then
+    print_error "Upstream checksum manifest validation failed for ${ASSET_NAME}."
+    exit 1
+fi
+
+if ! af_logged download_file "$BINARY_URL" "$TMP_BIN" "$PACKAGE_NAME" "$EXPECTED_SHA256"; then
+    print_error "Verified download failed for ${BINARY_URL}"
+    exit 1
+fi
+
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+fi
+
+af_mkdir_p_0755 "$(dirname "$APP_INSTALL_DIR")"
+
+READECK_STATE_PATHS=()
+readeck_collect_state_paths() {
+    local -A seen=()
+    local p=""
+    READECK_STATE_PATHS=()
+    for p in "$CONFIG_FILE"; do
+        seen["$p"]=1
+        READECK_STATE_PATHS+=("$p")
+    done
+    if [[ "$DB_BACKEND" == "sqlite" && -n "$SQLITE_DB_PATH" ]]; then
+        for p in \
+            "$SQLITE_DB_PATH" \
+            "${SQLITE_DB_PATH}-wal" \
+            "${SQLITE_DB_PATH}-shm"; do
+            if [[ -z "${seen[$p]:-}" ]]; then
+                seen["$p"]=1
+                READECK_STATE_PATHS+=("$p")
+            fi
+        done
+    fi
+    for p in \
+        "${APP_DATA_DIR}/db.sqlite3" \
+        "${APP_DATA_DIR}/db.sqlite3-wal" \
+        "${APP_DATA_DIR}/db.sqlite3-shm"; do
+        if [[ -z "${seen[$p]:-}" && ( -e "$p" || "$DB_BACKEND" == "sqlite" ) ]]; then
+            seen["$p"]=1
+            READECK_STATE_PATHS+=("$p")
+        fi
+    done
+}
+
+readeck_backup_required_disk_arg() {
+    local total_kb=0 path="" sz="" req_mb=0 req_kb=0
+    local -a measure_paths=("$TMP_BIN")
+    [[ -e "$APP_INSTALL_DIR" && ! -L "$APP_INSTALL_DIR" ]] && measure_paths+=("$APP_INSTALL_DIR")
+    for path in "${READECK_STATE_PATHS[@]}"; do
+        [[ -e "$path" && ! -L "$path" ]] && measure_paths+=("$path")
+    done
+    if (( ${#measure_paths[@]} > 0 )); then
+        sz="$(LC_ALL=C du -skc -- "${measure_paths[@]}" 2>/dev/null | awk 'END {print $1}')"
+        if [[ "$sz" =~ ^[0-9]+$ ]]; then
+            total_kb="$sz"
+        fi
+    fi
+    req_mb=$(( (total_kb + 1023) / 1024 + 64 ))
+    if (( req_mb < 128 )); then
+        req_mb=128
+    fi
+    if (( req_mb > 100000 )); then
+        req_kb=$(( req_mb * 1024 ))
+        printf '%s\n' "$req_kb"
+    else
+        printf '%s\n' "$req_mb"
+    fi
+}
+
+readeck_rollback_state() {
+    restore_app_state "${AF_ARCHIVE_BACKUP:-}"
+}
+
+readeck_collect_state_paths
+BACKUP_REQUIRED_SPACE="$(readeck_backup_required_disk_arg)"
+check_disk_space "$(dirname "$APP_INSTALL_DIR")" "$BACKUP_REQUIRED_SPACE"
+
+report_progress 65 "Staging ${APP_LABEL} ${READECK_VERSION} and updating configuration..."
+STAGE_ARCHIVE="$(mktemp "${SCRATCH_ROOT}/${PACKAGE_NAME}-stage-XXXXXX.tar.gz")"
+python3 -I - "$TMP_BIN" "$STAGE_ARCHIVE" <<'PYEOF'
+import os, sys, tarfile
+
+src_bin, archive_path = sys.argv[1:3]
+with tarfile.open(archive_path, "w:gz", compresslevel=1) as tf:
+    info = tf.gettarinfo(src_bin, arcname="readeck")
+    info.mode = 0o755
+    info.uid = 0
+    info.gid = 0
+    info.uname = "root"
+    info.gname = "root"
+    with open(src_bin, "rb") as fh:
+        tf.addfile(info, fh)
+os.chmod(archive_path, 0o600)
+PYEOF
+rm -rf -- "$TMP_WORK"
+TMP_WORK=""
+
+# stage_app_archive extracts the archive, stops the unit, swaps APP_INSTALL_DIR,
+# deletes STAGE_ARCHIVE on success or rollback, and installs rollback_app_archive_update on EXIT.
+AF_ARCHIVE_DATABASE_BACKUP=""
+AF_ARCHIVE_DATABASE_CONFIG=()
+stage_app_archive "$STAGE_ARCHIVE" "$APP_INSTALL_DIR" "readeck" "$CONFIG_FILE" "$SERVICE_NAME" "." ""
+STAGE_ARCHIVE=""
+
+# Snapshot only rollback-essential state (readeck.toml + SQLite DB and WAL/SHM sidecars),
+# excluding archived bookmark media under /var/lib/readeck so backups stay bounded.
+readeck_collect_state_paths
+snapshot_app_state "$AF_ARCHIVE_BACKUP" "${READECK_STATE_PATHS[@]}"
+AF_ARCHIVE_ROLLBACK_HOOK="readeck_rollback_state"
+
+# For operator-configured PostgreSQL backends, take a transactional pre-migration backup
+# while the service is stopped and BEFORE running any new-binary command (which may run
+# schema migrations), so rollback_app_archive_update restores the database on any failure.
+if [[ "$DB_BACKEND" == "postgres" ]]; then
+    if [[ -n "$PG_SSLMODE" ]]; then
+        export PGSSLMODE="$PG_SSLMODE"
+    else
+        unset PGSSLMODE
+    fi
+    AF_ARCHIVE_DATABASE_CONFIG=("postgres" "$PG_DB_NAME" "$PG_HOST_PORT" "$PG_USER" "$PG_PASSWORD" "")
+    unset PG_PASSWORD
+    AF_ARCHIVE_DATABASE_BACKUP="${AF_ARCHIVE_BACKUP}/database"
+    if ! af_logged backup_configured_database "$AF_ARCHIVE_DATABASE_BACKUP" "${AF_ARCHIVE_DATABASE_CONFIG[@]}"; then
+        AF_ARCHIVE_DATABASE_BACKUP=""
+        AF_ARCHIVE_DATABASE_CONFIG=()
+        print_error "Cannot back up configured ${APP_LABEL} PostgreSQL database (${PG_DB_NAME}); refusing to migrate."
+        exit 1
+    fi
+fi
+
+mkdir -p -m 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+
+chmod 0755 "$APP_INSTALL_DIR" "$APP_BINARY"
+chown -hRP root:root "$APP_INSTALL_DIR"
+queue_app_version "${APP_INSTALL_DIR}/.af-version" "${READECK_VERSION#v}"
+
+safe_fchmod_nofollow dir 0750 "$APP_CONFIG_DIR"
+chown -h "root:${APP_GROUP}" "$APP_CONFIG_DIR"
+
+update_readeck_toml() {
+    local cfg_path="$1" port_val="$2" host_override="$3"
+    safe_config_python "$cfg_path" "$port_val" "$host_override" <<'PYEOF'
+import json, re, sys
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+cfg_path, port_str, host_override = sys.argv[1:4]
+port_int = int(port_str)
+
+with ManagedConfig(cfg_path, create_parents=False) as cfg:
+    if cfg.descriptor is None:
+        raise FileNotFoundError(cfg_path)
+    original = cfg.read_text()
+
+try:
+    tomllib.loads(original)
+except Exception as exc:
+    raise ValueError(f"Existing Readeck TOML is invalid: {exc}") from exc
+
+def strip_inline_comment(line):
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx]
+    return line
+
+def parse_table_header(line):
+    code = strip_inline_comment(line).strip()
+    if not code.startswith("["):
+        return None
+    if code.startswith("[[") and code.endswith("]]"):
+        return ("array", code[2:-2].strip())
+    if code.endswith("]"):
+        inner = code[1:-1].strip()
+        parts = []
+        cur = []
+        in_s = False
+        in_d = False
+        esc = False
+        for ch in inner:
+            if esc:
+                cur.append(ch)
+                esc = False
+                continue
+            if in_d and ch == "\\":
+                cur.append(ch)
+                esc = True
+                continue
+            if ch == '"' and not in_s:
+                in_d = not in_d
+                cur.append(ch)
+            elif ch == "'" and not in_d:
+                in_s = not in_s
+                cur.append(ch)
+            elif ch == "." and not in_s and not in_d:
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        parts.append("".join(cur).strip())
+        norm = []
+        for p in parts:
+            if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'"):
+                p = p[1:-1]
+            norm.append(p)
+        return ("table", tuple(norm))
+    return None
+
+def update_multiline_state(line, state):
+    i = 0
+    n = len(line)
+    in_s = False
+    in_d = False
+    while i < n:
+        if state is not None:
+            if state == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(state, i):
+                state = None
+                i += 3
+                continue
+            i += 1
+            continue
+        ch = line[i]
+        if in_d:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_d = False
+            i += 1
+            continue
+        if in_s:
+            if ch == "'":
+                in_s = False
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if line.startswith('"""', i):
+            state = '"""'
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            state = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            in_d = True
+        elif ch == "'":
+            in_s = True
+        i += 1
+    return state
+
+def match_key_assignment(line, key_names):
+    m = re.match(r'^([ \t]*)([A-Za-z0-9_.-]+|"[^"]+"|\'[^\']+\')([ \t]*=[ \t]*)(.*)$', line)
+    if not m:
+        return None
+    indent, raw_key, eq_part, rest = m.groups()
+    norm_key = raw_key
+    if len(norm_key) >= 2 and norm_key[0] == norm_key[-1] and norm_key[0] in ('"', "'"):
+        norm_key = norm_key[1:-1]
+    if norm_key not in key_names:
+        return None
+    code_val = strip_inline_comment(rest)
+    comment = rest[len(code_val):]
+    ws_before_comment = ""
+    if comment:
+        stripped_code = code_val.rstrip(" \t")
+        ws_before_comment = code_val[len(stripped_code):]
+    return indent, raw_key, eq_part, ws_before_comment + comment
+
+lines = original.splitlines()
+had_trailing_nl = original.endswith("\n") or not original
+
+out = []
+ml_state = None
+current_table = ()
+server_table_found = False
+in_server = False
+port_set = False
+host_set = not bool(host_override)
+dotted_port_set = False
+dotted_host_set = False
+
+def flush_missing_in_server(target_list):
+    global port_set, host_set
+    insert_lines = []
+    if not port_set:
+        insert_lines.append(f"port = {port_int}")
+        port_set = True
+    if not host_set:
+        insert_lines.append(f"host = {json.dumps(host_override)}")
+        host_set = True
+    if not insert_lines:
+        return
+    # Insert before trailing blank lines of the [server] section
+    trailing_blanks = []
+    while target_list and not target_list[-1].strip():
+        trailing_blanks.append(target_list.pop())
+    target_list.extend(insert_lines)
+    target_list.extend(reversed(trailing_blanks))
+
+for line in lines:
+    if ml_state is not None:
+        out.append(line)
+        ml_state = update_multiline_state(line, ml_state)
+        continue
+
+    header = parse_table_header(line)
+    if header is not None:
+        if in_server:
+            flush_missing_in_server(out)
+        kind, tbl = header
+        current_table = tbl if kind == "table" else ("__array__",)
+        in_server = (kind == "table" and tbl == ("server",))
+        if in_server:
+            server_table_found = True
+        out.append(line)
+        continue
+
+    if in_server:
+        m_port = match_key_assignment(line, {"port"})
+        if m_port and not port_set:
+            indent, raw_key, eq_part, suffix = m_port
+            out.append(f"{indent}{raw_key}{eq_part}{port_int}{suffix}")
+            port_set = True
+            ml_state = update_multiline_state(line, ml_state)
+            continue
+        if host_override:
+            m_host = match_key_assignment(line, {"host"})
+            if m_host and not host_set:
+                indent, raw_key, eq_part, suffix = m_host
+                out.append(f"{indent}{raw_key}{eq_part}{json.dumps(host_override)}{suffix}")
+                host_set = True
+                ml_state = update_multiline_state(line, ml_state)
+                continue
+    elif current_table == ():
+        m_dport = match_key_assignment(line, {"server.port"})
+        if m_dport and not port_set:
+            indent, raw_key, eq_part, suffix = m_dport
+            out.append(f"{indent}{raw_key}{eq_part}{port_int}{suffix}")
+            port_set = True
+            dotted_port_set = True
+            ml_state = update_multiline_state(line, ml_state)
+            continue
+        if host_override:
+            m_dhost = match_key_assignment(line, {"server.host"})
+            if m_dhost and not host_set:
+                indent, raw_key, eq_part, suffix = m_dhost
+                out.append(f"{indent}{raw_key}{eq_part}{json.dumps(host_override)}{suffix}")
+                host_set = True
+                dotted_host_set = True
+                ml_state = update_multiline_state(line, ml_state)
+                continue
+
+    out.append(line)
+    ml_state = update_multiline_state(line, ml_state)
+
+if in_server:
+    flush_missing_in_server(out)
+
+if not server_table_found and (not port_set or not host_set):
+    if dotted_port_set or dotted_host_set:
+        if not port_set:
+            out.insert(0, f"server.port = {port_int}")
+            port_set = True
+        if not host_set:
+            out.insert(0, f"server.host = {json.dumps(host_override)}")
+            host_set = True
+    else:
+        if out and out[-1].strip():
+            out.append("")
+        out.append("[server]")
+        if not host_set:
+            out.append(f"host = {json.dumps(host_override)}")
+            host_set = True
+        if not port_set:
+            out.append(f"port = {port_int}")
+            port_set = True
+
+rendered = "\n".join(out) + ("\n" if had_trailing_nl else "")
+
+try:
+    parsed = tomllib.loads(rendered)
+except Exception as exc:
+    raise ValueError(f"Updated Readeck TOML failed validation: {exc}") from exc
+
+srv = parsed.get("server")
+if not isinstance(srv, dict) or srv.get("port") != port_int:
+    raise ValueError(f"Updated Readeck TOML did not produce expected server.port={port_int}")
+if host_override and srv.get("host") != host_override:
+    raise ValueError(f"Updated Readeck TOML did not produce expected server.host={host_override!r}")
+
+safe_write_text(cfg_path, rendered, 0o640)
+PYEOF
+}
+
+if [[ "$CONFIG_EXISTED" -eq 0 ]]; then
+    READECK_SECRET_KEY="$(openssl rand -base64 48 | tr -d '\r\n')"
+    if [[ -z "$READECK_SECRET_KEY" ]]; then
+        print_error "Failed to generate Readeck secret_key."
+        exit 1
+    fi
+    write_config_file "$CONFIG_FILE" 0640 <<EOF
+[main]
+log_level = "info"
+secret_key = "${READECK_SECRET_KEY}"
+data_directory = "${APP_DATA_DIR}"
+
+[server]
+host = "${BIND_HOST}"
+port = ${APP_PORT}
+trusted_proxies = ["127.0.0.0/8", "::1/128"]
+
+[database]
+source = "sqlite3:${APP_DATA_DIR}/db.sqlite3"
+EOF
+    unset READECK_SECRET_KEY
+    if ! read_existing_readeck_config "$CONFIG_FILE" "$APP_DATA_DIR" >/dev/null; then
+        print_error "Generated ${APP_LABEL} configuration ${CONFIG_FILE} failed TOML validation."
+        exit 1
+    fi
+else
+    if ! update_readeck_toml "$CONFIG_FILE" "$APP_PORT" "$BIND_OVERRIDE"; then
+        print_error "Failed to update and validate ${APP_LABEL} TOML configuration at ${CONFIG_FILE}."
+        exit 1
+    fi
+fi
+
+chown -h "root:${APP_GROUP}" "$CONFIG_FILE"
+safe_fchmod_nofollow file 0640 "$CONFIG_FILE"
+chown -hRP "${APP_USER}:${APP_GROUP}" "$APP_DATA_DIR"
+safe_fchmod_nofollow dir 0750 "$APP_DATA_DIR"
+
+parse_readeck_user_json() {
+    python3 -I -c '
+import json, sys
+
+found = None
+for line in sys.stdin.read().splitlines():
+    s = line.strip()
+    if not s or not s.startswith("{"):
+        continue
+    try:
+        obj = json.loads(s)
+    except Exception:
+        continue
+    if isinstance(obj, dict) and isinstance(obj.get("exists"), bool) and obj.get("status") in ("create", "update"):
+        found = obj
+
+if found is None:
+    raise SystemExit(1)
+
+print("true" if found["exists"] else "false")
+print(found["status"])
+'
+}
+
+seed_readeck_admin() {
+    local admin_user="${ADMIN_USER:-}"
+    local admin_pass="${ADMIN_PASS:-}"
+    local need_user_action=0
+
+    if [[ "$IS_FRESH_INSTALL" -eq 1 ]]; then
+        if [[ -n "$admin_user" && -n "$admin_pass" ]]; then
+            need_user_action=1
+        else
+            log_info "Skipping initial admin seeding (AF_READECK_ALLOW_ONBOARDING=1); complete first-run setup in the web UI."
+            return 0
+        fi
+    elif [[ "$ROTATE_PASSWORD" -eq 1 ]]; then
+        need_user_action=1
+    elif [[ "$DB_BACKEND" == "sqlite" && "$SQLITE_DB_EXISTED" -eq 0 && -n "$admin_user" && -n "$admin_pass" ]]; then
+        # No SQLite database exists (any action): there are no credentials to keep and nothing to
+        # migrate, so seed the admin instead of leaving /onboarding open.
+        need_user_action=1
+    fi
+
+    if [[ "$need_user_action" -eq 0 ]]; then
+        log_info "Retaining existing ${APP_LABEL} user credentials (skipping user dry-run probe)."
+        return 0
+    fi
+
+    local user_check=""
+    user_check="$(validate_readeck_username "$admin_user")" || user_check="invalid"
+    local -a email_args=()
+    case "$user_check" in
+        ok)
+            if (( ${#admin_user} > 118 )); then
+                email_args=(-email "$(python3 -I -c 'import sys; print(sys.argv[1][:118])' "$admin_user")@localhost")
+            fi
+            ;;
+        ok_email)
+            email_args=(-email "$admin_user")
+            ;;
+        *)
+            check_readeck_admin_username "$admin_user" || return 1
+            return 1
+            ;;
+    esac
+
+    check_readeck_admin_password "$admin_pass" || return 1
+
+    local dry_out="" dry_parsed="" user_exists="" dry_status=""
+    if ! dry_out="$(
+        cd "$APP_DATA_DIR"
+        af_logged_stderr runuser -u "$APP_USER" -- env -i \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            HOME="$APP_DATA_DIR" \
+            LC_ALL=C \
+            READECK_LOG_LEVEL=error \
+            "$APP_BINARY" user -config "$CONFIG_FILE" -user "$admin_user" "${email_args[@]}" -dry-run -json
+    )"; then
+        print_error "Failed to query ${APP_LABEL} user state for '${admin_user}' via 'readeck user -dry-run -json'."
+        return 1
+    fi
+
+    if ! dry_parsed="$(printf '%s\n' "$dry_out" | parse_readeck_user_json)"; then
+        print_error "Unable to parse JSON output from 'readeck user -dry-run -json'."
+        return 1
+    fi
+    {
+        IFS= read -r user_exists || true
+        IFS= read -r dry_status || true
+    } <<< "$dry_parsed"
+
+    if [[ "$user_exists" == "true" ]]; then
+        if [[ "$IS_FRESH_INSTALL" -eq 1 ]]; then
+            print_error "${APP_LABEL} user '${admin_user}' already exists during a fresh installation; refusing to overwrite existing credentials."
+            return 1
+        fi
+        if [[ "$ROTATE_PASSWORD" -eq 0 ]]; then
+            log_info "Retaining existing ${APP_LABEL} user credentials for '${admin_user}'."
+            return 0
+        fi
+    fi
+
+    local -a user_cmd_args=("$APP_BINARY" user -config "$CONFIG_FILE" -user "$admin_user")
+    if [[ "$user_exists" == "true" ]]; then
+        # Rotation on an existing user passes ONLY the password (no -group, no -email)
+        # so a demoted user's role or custom email is never overwritten.
+        log_info "Rotating ${APP_LABEL} password for existing user '${admin_user}' via environment variable."
+    else
+        user_cmd_args+=(-group admin "${email_args[@]}")
+        log_info "Seeding ${APP_LABEL} admin account '${admin_user}' via environment variable."
+    fi
+
+    local seed_out="" seed_parsed="" seed_exists="" seed_status=""
+    if ! seed_out="$(
+        printf '%s' "$admin_pass" | (
+            cd "$APP_DATA_DIR"
+            af_logged_stderr runuser -u "$APP_USER" -- env -i \
+                PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                HOME="$APP_DATA_DIR" \
+                LC_ALL=C \
+                READECK_LOG_LEVEL=error \
+                /bin/bash -euo pipefail -c '
+                    IFS= read -r -d "" AF_READECK_ADMIN_PASS || true
+                    export AF_READECK_ADMIN_PASS
+                    exec "$@" -password env:AF_READECK_ADMIN_PASS -json
+                ' _ "${user_cmd_args[@]}"
+        )
+    )"; then
+        print_error "Failed to configure ${APP_LABEL} admin account '${admin_user}'."
+        return 1
+    fi
+
+    if seed_parsed="$(printf '%s\n' "$seed_out" | parse_readeck_user_json 2>/dev/null)"; then
+        {
+            IFS= read -r seed_exists || true
+            IFS= read -r seed_status || true
+        } <<< "$seed_parsed"
+        if [[ "$IS_FRESH_INSTALL" -eq 1 && ( "$seed_exists" == "true" || "$seed_status" != "create" ) ]]; then
+            print_error "${APP_LABEL} reported user '${admin_user}' already existed during fresh installation; aborting."
+            return 1
+        fi
+    fi
+
+    if [[ "$DB_BACKEND" == "sqlite" && -n "$SQLITE_DB_PATH" && "$SQLITE_DB_EXISTED" -eq 0 ]]; then
+        local db_candidate=""
+        for db_candidate in "$SQLITE_DB_PATH" "${SQLITE_DB_PATH}-wal" "${SQLITE_DB_PATH}-shm"; do
+            if [[ -L "$db_candidate" ]]; then
+                print_error "Refusing symlinked SQLite file: ${db_candidate}"
+                return 1
+            fi
+            if [[ -e "$db_candidate" ]]; then
+                safe_fchmod_nofollow file 0600 "$db_candidate"
+            fi
+        done
+    fi
+}
+
+seed_readeck_admin
+unset ADMIN_PASS EXPLICIT_PASS
+
+format_readeck_rw_paths() {
+    local req_path="$1" opt_data="$2" opt_sqlite="$3"
+    python3 -I - "$req_path" "$opt_data" "$opt_sqlite" <<'PYEOF'
+import os, pathlib, sys
+
+req_path, opt_data, opt_sqlite = sys.argv[1:4]
+entries = [(req_path, False)]
+for candidate in (opt_data, opt_sqlite):
+    if candidate:
+        entries.append((candidate, True))
+
+seen = set()
+tokens = []
+for raw, optional in entries:
+    norm = os.path.normpath(raw)
+    p = pathlib.PurePosixPath(norm)
+    if not p.is_absolute() or ".." in p.parts or norm == "/":
+        raise SystemExit(f"Unsafe ReadWritePaths entry: {raw}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in norm):
+        raise SystemExit(f"Control character in ReadWritePaths entry: {raw!r}")
+    if norm in seen:
+        continue
+    seen.add(norm)
+    # Escape systemd specifiers (%) and quote/escape when whitespace or special characters are present.
+    spec_escaped = norm.replace("%", "%%")
+    val = ("-" if optional else "") + spec_escaped
+    if any(ch.isspace() or ch in "\"'\\;" for ch in val):
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+        tokens.append(f'"{escaped}"')
+    else:
+        tokens.append(val)
+
+print(" ".join(tokens))
+PYEOF
+}
+
+if ! UNIT_RW_PATHS="$(format_readeck_rw_paths "$APP_DATA_DIR" "$CUSTOM_DATA_DIR" "$CUSTOM_SQLITE_DIR")"; then
+    print_error "Failed to format systemd ReadWritePaths for ${APP_LABEL}."
+    exit 1
+fi
+
+report_progress 80 "Configuring and starting ${SERVICE_NAME}.service on port ${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=${APP_LABEL} Read-It-Later and Bookmark Manager (AetherFlow Managed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_GROUP}
+WorkingDirectory=${APP_DATA_DIR}
+ExecStart=${APP_BINARY} serve -config ${CONFIG_FILE}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+DevicePolicy=closed
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=${UNIT_RW_PATHS}
+ReadOnlyPaths=${APP_CONFIG_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+LISTENER_INFO="$(safe_config_python "$CONFIG_FILE" "$APP_PORT" <<'PYEOF'
+import posixpath, re, sys
+from urllib.parse import urlparse
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+raw = safe_read_text(sys.argv[1])
+fallback_port = int(sys.argv[2])
+data = tomllib.loads(raw)
+server = data.get("server")
+if not isinstance(server, dict):
+    server = {}
+
+host = str(server.get("host") or "127.0.0.1").strip()
+if host.startswith("unix:"):
+    raise ValueError("Unix socket server.host is not supported for HTTP readiness probing")
+if not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]+", host):
+    raise ValueError("Invalid configured Readeck server.host")
+
+port = server.get("port", fallback_port)
+if not isinstance(port, int) or isinstance(port, bool) or not (1024 <= port <= 65535):
+    raise ValueError("Invalid configured Readeck server.port")
+
+cert_file = str(server.get("cert_file") or "").strip()
+key_file = str(server.get("key_file") or "").strip()
+scheme = "https" if (cert_file and key_file) else "http"
+
+prefix = str(server.get("prefix") or "").strip()
+base_url = str(server.get("base_url") or "").strip()
+if base_url:
+    parsed_base = urlparse(base_url)
+    base_path = posixpath.normpath("/" + (parsed_base.path or "").lstrip("/"))
+    if base_path != "/":
+        prefix = base_path
+
+norm_prefix = posixpath.normpath("/" + prefix.lstrip("/")) if prefix else "/"
+if norm_prefix == "/":
+    norm_prefix = ""
+else:
+    if any(c in norm_prefix for c in " \t\r\n?#") or any(ord(c) < 0x20 for c in norm_prefix):
+        raise ValueError("Invalid configured Readeck server.prefix")
+
+print(scheme)
+print(host)
+print(port)
+print(norm_prefix)
+PYEOF
+)"
+{
+    IFS= read -r EFFECTIVE_SCHEME
+    IFS= read -r EFFECTIVE_HOST
+    IFS= read -r EFFECTIVE_PORT
+    IFS= read -r EFFECTIVE_PREFIX || true
+} <<< "$LISTENER_INFO"
+
+PROBE_HOST="$EFFECTIVE_HOST"
+case "$PROBE_HOST" in
+    ""|"*"|"0.0.0.0"|"localhost") PROBE_HOST="127.0.0.1" ;;
+    "::"|"[::]"|"::1"|"[::1]")     PROBE_HOST="[::1]" ;;
+    *:*)                           [[ "$PROBE_HOST" == \[*\] ]] || PROBE_HOST="[${PROBE_HOST}]" ;;
+esac
+
+READINESS_TARGET="${EFFECTIVE_SCHEME}://${PROBE_HOST}:${EFFECTIVE_PORT}${EFFECTIVE_PREFIX}/api/info"
+ONBOARDING_URL="${EFFECTIVE_SCHEME}://${PROBE_HOST}:${EFFECTIVE_PORT}${EFFECTIVE_PREFIX}/onboarding"
+READECK_READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-30}"
+
+report_progress 90 "Waiting for ${APP_LABEL} readiness at ${READINESS_TARGET}..."
+# Suppress duplicate __AF_READINESS_PROBE__ emission here while honoring AF_READINESS_ATTEMPTS;
+# finish_app_archive_update performs a single cheap post-verification check (passing on attempt 1)
+# and emits the authoritative readiness record once /onboarding verification succeeds.
+AF_EMIT_READINESS_RECORD=0 wait_for_service_ready "$SERVICE_NAME" "$EFFECTIVE_PORT" "$READINESS_TARGET" "$READECK_READINESS_ATTEMPTS"
+
+# Probe <prefix>/onboarding without following redirects: HTTP 200 means zero users exist
+# and unauthenticated first-admin creation is exposed. Fail closed and roll back unless
+# AF_READECK_ALLOW_ONBOARDING=1 was explicitly requested.
+ONBOARDING_TLS_ARGS=()
+LOOPBACK_HTTPS_RE='^https://(127(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}|\[::1\]|localhost)(:[0-9]{1,5})?(/.*)?$'
+if [[ "$ONBOARDING_URL" =~ $LOOPBACK_HTTPS_RE ]]; then
+    ONBOARDING_TLS_ARGS=(-k)
+fi
+ONBOARDING_STATUS=""
+if ! ONBOARDING_STATUS="$(curl "${ONBOARDING_TLS_ARGS[@]}" --noproxy '*' -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' "$ONBOARDING_URL" 2>>"$LOGFILE")"; then
+    print_error "Failed to probe ${APP_LABEL} onboarding endpoint at ${ONBOARDING_URL}; rolling back."
+    exit 1
+fi
+if [[ "$ONBOARDING_STATUS" == "200" ]]; then
+    if [[ "$ALLOW_ONBOARDING" -eq 1 ]]; then
+        print_warn "${APP_LABEL} onboarding endpoint (${ONBOARDING_URL}) is open (HTTP 200) per AF_READECK_ALLOW_ONBOARDING=1; create the first admin account promptly."
+    else
+        print_error "${APP_LABEL} onboarding endpoint (${ONBOARDING_URL}) returned HTTP 200 (zero users in database; unauthenticated admin onboarding is open). Rolling back; if the previous version is restored on the same empty database its /onboarding stays exposed until an admin exists: create one with 'runuser -u readeck -- /opt/readeck/readeck user -config ${CONFIG_FILE} -user <name> -password env:READECK_PW -group admin' (READECK_PW exported in that shell), or set AF_READECK_ALLOW_ONBOARDING=1 in the runner environment to allow web UI onboarding."
+        exit 1
+    fi
+elif [[ "$ONBOARDING_STATUS" =~ ^(30[12378]|40[134]|410)$ ]]; then
+    log_info "Verified ${APP_LABEL} onboarding is closed (${ONBOARDING_URL} returned HTTP ${ONBOARDING_STATUS})."
+else
+    print_error "Unexpected HTTP status '${ONBOARDING_STATUS}' probing ${APP_LABEL} onboarding endpoint (${ONBOARDING_URL}); rolling back."
+    exit 1
+fi
+
+finish_app_archive_update "$SERVICE_NAME" "$EFFECTIVE_PORT" "$READINESS_TARGET"
+
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+AF_ARCHIVE_DATABASE_CONFIG=()
+AF_ARCHIVE_DATABASE_BACKUP=""
+unset PGSSLMODE
+report_progress 100 "${APP_LABEL} installed on ${EFFECTIVE_HOST}:${EFFECTIVE_PORT}."
+log_info "${PACKAGE_NAME} (${READECK_VERSION}) installation complete."

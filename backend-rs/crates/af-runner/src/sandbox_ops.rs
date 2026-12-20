@@ -155,6 +155,13 @@ pub(crate) fn is_shared_media_umask_unit(norm_unit: &str) -> bool {
         || norm_unit.starts_with("calibreweb")
         || norm_unit.starts_with("kavita")
         || norm_unit.starts_with("navidrome")
+        || norm_unit.starts_with("kapowarr")
+        || norm_unit.starts_with("af-kapowarr")
+        || norm_unit.starts_with("af-metube")
+}
+
+fn is_gpu_inference_unit(norm_unit: &str) -> bool {
+    norm_unit.starts_with("af-photoprism") || norm_unit.starts_with("af-ollama")
 }
 
 pub fn render_systemd_sandbox_dropin(profile: &str, unit: &str, rw_paths: &[String]) -> String {
@@ -184,6 +191,8 @@ pub(crate) fn render_systemd_sandbox_dropin_in_root(
         || norm_unit.starts_with("unmanic")
         // Mopidy plays through local ALSA/PulseAudio devices.
         || norm_unit == "mopidy.service"
+        // Optional GPU acceleration (/dev/dri, /dev/nvidia*, /dev/kfd) for ML inference.
+        || is_gpu_inference_unit(&norm_unit)
     {
         "no"
     } else {
@@ -195,7 +204,37 @@ pub(crate) fn render_systemd_sandbox_dropin_in_root(
         "yes"
     };
 
-    let protect_home = if norm_unit == "librespeed.service" {
+    // code-server is a browser shell; its home is /var/lib/code-server, so hide /home and /root.
+    // Sshwifty (web SSH/Telnet client), Node-RED (flow code) and Owncast never need /home or /root.
+    // Ollama keeps models under /var/lib/ollama and its installer refuses OLLAMA_MODELS in /home.
+    // HomeBox, Opengist, Readeck, Glance, bitmagnet and Actual Budget keep all state under
+    // /var/lib/<app> and never read /home.
+    // mumble-server's vendor unit already sets ProtectHome=true; don't downgrade it to read-only.
+    // MeTube and PhotoPrism units set ProtectHome=true; their installers refuse paths under /home.
+    // ntfy, Gokapi, Memos, Miniflux, Vikunja and open-webui units also set ProtectHome=true and
+    // their installers confine or refuse data paths under /home.
+    let protect_home = if norm_unit == "librespeed.service"
+        || norm_unit.starts_with("af-code-server")
+        || norm_unit.starts_with("af-sshwifty")
+        || norm_unit.starts_with("af-nodered")
+        || norm_unit.starts_with("af-ollama")
+        || norm_unit.starts_with("af-homebox")
+        || norm_unit.starts_with("af-opengist")
+        || norm_unit.starts_with("af-readeck")
+        || norm_unit.starts_with("af-glance")
+        || norm_unit.starts_with("af-bitmagnet")
+        || norm_unit.starts_with("af-actualbudget")
+        || norm_unit.starts_with("af-owncast")
+        || norm_unit.starts_with("mumble-server")
+        || norm_unit.starts_with("af-metube")
+        || norm_unit.starts_with("af-photoprism")
+        || norm_unit.starts_with("af-ntfy")
+        || norm_unit.starts_with("af-gokapi")
+        || norm_unit.starts_with("af-memos")
+        || norm_unit.starts_with("af-miniflux")
+        || norm_unit.starts_with("af-vikunja")
+        || norm_unit.starts_with("af-open-webui")
+    {
         "yes"
     } else {
         "read-only"
@@ -223,7 +262,26 @@ pub(crate) fn render_systemd_sandbox_dropin_in_root(
         "ProtectKernelModules=yes".to_string(),
         "ProtectKernelTunables=yes".to_string(),
         "ProtectProc=invisible".to_string(),
-        "ProcSubset=pid".to_string(),
+        // Ollama sizes model offload from /proc/meminfo and GPU runtimes read /proc/driver/*;
+        // code-server's integrated terminal needs /proc/{meminfo,stat,cpuinfo} for top/free.
+        // Owncast's hardware metrics collector dereferences /proc/meminfo stats and panics without it.
+        // Glance's server-stats widget reads /proc/{meminfo,stat,uptime} via gopsutil.
+        // Open WebUI's PyTorch/ONNX Runtime read /proc/cpuinfo for CPU feature detection (ARM64);
+        // PhotoPrism bundles ONNX Runtime/TensorFlow and optional NVIDIA runtimes (/proc/driver/*).
+        format!(
+            "ProcSubset={}",
+            if norm_unit.starts_with("af-ollama")
+                || norm_unit.starts_with("af-code-server")
+                || norm_unit.starts_with("af-owncast")
+                || norm_unit.starts_with("af-glance")
+                || norm_unit.starts_with("af-open-webui")
+                || norm_unit.starts_with("af-photoprism")
+            {
+                "all"
+            } else {
+                "pid"
+            }
+        ),
         "LockPersonality=yes".to_string(),
         format!("RestrictNamespaces={}", restrict_namespaces),
         "RestrictRealtime=yes".to_string(),
@@ -235,7 +293,22 @@ pub(crate) fn render_systemd_sandbox_dropin_in_root(
         format!("UMask={}", umask),
     ];
 
-    if !matches!(profile, "node" | "mono" | "dotnet" | "java" | "python") {
+    // Debian 13 / Ubuntu 24.04 ship mumble-server.service with a deny-list
+    // (`RestrictAddressFamilies=~AF_PACKET AF_NETLINK`). Merging an allow-list onto a deny-list
+    // only removes entries from it, so reset first to make the drop-in's allow-list authoritative.
+    if norm_unit.starts_with("mumble-server") {
+        if let Some(idx) = lines
+            .iter()
+            .position(|line| line.starts_with("RestrictAddressFamilies="))
+        {
+            lines.insert(idx, "RestrictAddressFamilies=".to_string());
+        }
+    }
+
+    // GPU drivers (CUDA/ROCm) and bundled ML runtimes may need W+X mappings.
+    if !matches!(profile, "node" | "mono" | "dotnet" | "java" | "python")
+        && !is_gpu_inference_unit(&norm_unit)
+    {
         lines.push("MemoryDenyWriteExecute=yes".to_string());
     }
 

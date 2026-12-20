@@ -1,0 +1,3537 @@
+#!/bin/bash
+# AetherFlow Package Installer: Glance
+# Native bare-metal installer for Glance (glanceapp/glance) on Debian/Ubuntu.
+# Default Port: 8464 | Service: af-glance.service
+
+set -euo pipefail
+umask 077
+
+# Capture caller-supplied credentials and whether a host master-creds store
+# already existed BEFORE sourcing common.sh (load_master_credentials otherwise
+# synthesizes a random password and default 'admin' user when unset).
+CALLER_MASTER_USER="${MASTER_USER:-}"
+CALLER_MASTER_PASS="${MASTER_PASS:-}"
+CALLER_CONFIG_PASS="${AF_CONFIG_PASS:-}"
+CALLER_AF_PASS="${AF_PASS:-}"
+_AF_MASTER_CREDS_PREEXISTED=0
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
+    _AF_MASTER_CREDS_PREEXISTED=1
+fi
+unset _AF_PRIMARY_CREDS_FILE
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="glance"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="Glance"
+APP_USER="glance"
+APP_GROUP="glance"
+DEFAULT_PORT="8464"
+AF_PACKAGE_ACTION="${AF_PACKAGE_ACTION:-install}"
+READINESS_ATTEMPTS="${AF_GLANCE_READINESS_ATTEMPTS:-${AF_READINESS_ATTEMPTS:-30}}"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+APP_BINARY="${APP_INSTALL_DIR}/glance"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+APP_ASSETS_DIR="${APP_DATA_DIR}/assets"
+APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
+CONFIG_FILE="${APP_CONFIG_DIR}/glance.yml"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+GITHUB_REPOSITORY="glanceapp/glance"
+GLANCE_FALLBACK_VERSION="0.8.8"
+MIN_GLANCE_VERSION="0.8.8"
+GLANCE_SEMVER_RE='^[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z._-]+)?$'
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# --- Safe helper functions (O_NOFOLLOW, strict validation, no secrets in argv/env) ---
+
+normalize_glance_bind_host() {
+    # Accepts IPv4/IPv6 literals (optional [IPv6] brackets) or "localhost" (normalized to 127.0.0.1).
+    # Rejects arbitrary hostnames and zone identifiers.
+    # Formats IPv6 literals bracketed ("[::]") because Glance builds
+    # http.Server.Addr via fmt.Sprintf("%s:%d", host, port) without net.JoinHostPort.
+    python3 -I - "$1" <<'PYEOF'
+import ipaddress, sys
+
+raw = sys.argv[1]
+if not raw or raw != raw.strip() or any(ord(c) < 32 or ord(c) >= 127 or c.isspace() for c in raw):
+    sys.stderr.write("empty, whitespace, or non-ASCII bind host\n")
+    raise SystemExit(1)
+
+if raw.lower() == "localhost":
+    print("127.0.0.1")
+    raise SystemExit(0)
+
+if "%" in raw:
+    sys.stderr.write("zone identifiers are not supported in bind host\n")
+    raise SystemExit(1)
+
+if raw.startswith("[") or raw.endswith("]"):
+    if not (raw.startswith("[") and raw.endswith("]")):
+        sys.stderr.write("unbalanced brackets in bind host\n")
+        raise SystemExit(1)
+    try:
+        addr = ipaddress.IPv6Address(raw[1:-1])
+    except ValueError:
+        sys.stderr.write("bracketed bind host must be a valid IPv6 literal\n")
+        raise SystemExit(1)
+    print(f"[{addr.compressed}]")
+    raise SystemExit(0)
+
+try:
+    addr = ipaddress.ip_address(raw)
+except ValueError:
+    sys.stderr.write("hostnames are not supported; bind host must be an IPv4/IPv6 literal or localhost\n")
+    raise SystemExit(1)
+
+if addr.version == 6:
+    print(f"[{addr.compressed}]")
+else:
+    print(addr.compressed)
+PYEOF
+}
+
+glance_version_meets_minimum() {
+    # Returns 0 iff semver $1 >= $2 (prereleases sort before final release).
+    python3 -I - "$1" "$2" <<'PYEOF'
+import re, sys
+
+def parse_ver(raw):
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z._-]+)?", raw)
+    if not m:
+        raise SystemExit(1)
+    core = tuple(int(x) for x in m.group(1).split("."))
+    return core, m.group(2)
+
+c1, p1 = parse_ver(sys.argv[1])
+c2, p2 = parse_ver(sys.argv[2])
+n = max(len(c1), len(c2))
+c1 = c1 + (0,) * (n - len(c1))
+c2 = c2 + (0,) * (n - len(c2))
+if c1 > c2:
+    raise SystemExit(0)
+if c1 < c2:
+    raise SystemExit(1)
+if p1 is None:
+    raise SystemExit(0)
+if p2 is None:
+    raise SystemExit(1)
+raise SystemExit(0 if p1 >= p2 else 1)
+PYEOF
+}
+
+glance_host_is_loopback() {
+    python3 -I - "$1" <<'PYEOF'
+import ipaddress, sys
+h = sys.argv[1].strip()
+if h.lower() == "localhost":
+    raise SystemExit(0)
+inner = h[1:-1] if (h.startswith("[") and h.endswith("]")) else h
+try:
+    addr = ipaddress.ip_address(inner)
+except ValueError:
+    raise SystemExit(1)
+mapped = getattr(addr, "ipv4_mapped", None) or addr
+raise SystemExit(0 if mapped.is_loopback else 1)
+PYEOF
+}
+
+glance_host_classify() {
+    # Classifies a bind host $1 into:
+    #   gateway - reachable via 127.0.0.1 (127.0.0.1, localhost, ::ffff:127.0.0.1, 0.0.0.0, ::/[::], "", "*")
+    #   direct  - valid IPv4/IPv6 literal NOT reachable via 127.0.0.1 (e.g. 127.0.0.2, ::1, 192.0.2.10)
+    #   invalid - hostname (other than localhost), zone id, or malformed address
+    python3 -I - "$1" <<'PYEOF'
+import ipaddress, sys
+
+h = sys.argv[1].strip()
+if h in ("", "*") or h.lower() == "localhost":
+    print("gateway")
+    raise SystemExit(0)
+if "%" in h or any(ord(c) < 32 or ord(c) >= 127 or c.isspace() for c in h):
+    print("invalid")
+    raise SystemExit(0)
+if h.startswith("[") or h.endswith("]"):
+    if not (h.startswith("[") and h.endswith("]")):
+        print("invalid")
+        raise SystemExit(0)
+    try:
+        addr = ipaddress.IPv6Address(h[1:-1])
+    except ValueError:
+        print("invalid")
+        raise SystemExit(0)
+else:
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        print("invalid")
+        raise SystemExit(0)
+
+mapped = getattr(addr, "ipv4_mapped", None) or addr
+if mapped == ipaddress.IPv4Address("127.0.0.1") or mapped.is_unspecified:
+    print("gateway")
+else:
+    print("direct")
+PYEOF
+}
+
+glance_host_is_gateway_reachable() {
+    [[ "$(glance_host_classify "$1")" == "gateway" ]]
+}
+
+glance_compute_probe_host() {
+    # Computes the curl probe host for effective bind host $1 (with $2=1 if env expr).
+    # For all gateway-reachable binds (127.0.0.1, localhost, ::ffff:127.0.0.1, 0.0.0.0, ::/[::], "", "*")
+    # and env expressions, always returns 127.0.0.1 so readiness probes http://127.0.0.1:<port>/api/healthz.
+    local effective_host="$1" host_is_expr="${2:-0}"
+    if [[ "$host_is_expr" -eq 1 ]]; then
+        printf '%s\n' "127.0.0.1"
+        return 0
+    fi
+    python3 -I - "$effective_host" <<'PYEOF'
+import ipaddress, sys
+h = sys.argv[1].strip()
+if h in ("", "*") or h.lower() == "localhost":
+    print("127.0.0.1")
+    raise SystemExit(0)
+inner = h[1:-1] if (h.startswith("[") and h.endswith("]")) else h
+try:
+    addr = ipaddress.ip_address(inner)
+except ValueError:
+    print(h)
+    raise SystemExit(0)
+v4_mapped = getattr(addr, "ipv4_mapped", None)
+mapped = v4_mapped or addr
+if mapped == ipaddress.IPv4Address("127.0.0.1") or mapped.is_unspecified:
+    print("127.0.0.1")
+elif v4_mapped is not None:
+    print(str(v4_mapped))
+elif addr.version == 6:
+    print(f"[{addr.compressed}]")
+else:
+    print(str(addr))
+PYEOF
+}
+
+glance_check_foreign_loopback_listener() {
+    # 3-state scan for loopback/wildcard listeners on <port> NOT owned by <unit>:
+    #   0 = none (no foreign loopback/wildcard listener)
+    #   1 = found (foreign loopback/wildcard listener detected)
+    #   2 = error (could not inspect /proc or unit PIDs; caller must fail closed)
+    local unit="$1" port="$2" show_out="" main_pid="" cgroup="" line=""
+    systemctl is-active --quiet "$unit" || return 2
+    show_out="$(systemctl show --property=MainPID --property=ControlGroup -- "$unit" 2>/dev/null || true)"
+    while IFS= read -r line; do
+        case "$line" in
+            MainPID=*) main_pid="${line#MainPID=}" ;;
+            ControlGroup=*) cgroup="${line#ControlGroup=}" ;;
+        esac
+    done <<< "$show_out"
+    python3 -I - "$port" "$main_pid" "$cgroup" <<'PYEOF'
+import errno, ipaddress, os, pathlib, struct, sys
+
+port_str, main_pid_str, cgroup = sys.argv[1:4]
+try:
+    port = int(port_str, 10)
+except ValueError:
+    raise SystemExit(2)
+if not (1 <= port <= 65535):
+    raise SystemExit(2)
+
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+allowed_pids = set()
+
+if cgroup and cgroup.startswith("/") and ".." not in pathlib.PurePosixPath(cgroup).parts:
+    cg_procs = pathlib.Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "cgroup.procs"
+    try:
+        for raw in cg_procs.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if s.isdigit() and int(s) > 1:
+                allowed_pids.add(int(s))
+    except OSError:
+        pass
+
+if main_pid_str.isdigit() and int(main_pid_str) > 1:
+    root_pid = int(main_pid_str)
+    if (proc_root / str(root_pid)).is_dir():
+        allowed_pids.add(root_pid)
+        children_by_ppid = {}
+        try:
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid_val = int(entry.name)
+                try:
+                    stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                rparen = stat_text.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat_text[rparen + 2:].split()
+                if len(fields) >= 2 and fields[1].isdigit():
+                    children_by_ppid.setdefault(int(fields[1]), []).append(pid_val)
+        except OSError:
+            raise SystemExit(2)
+        stack = [root_pid]
+        while stack:
+            cur = stack.pop()
+            for child in children_by_ppid.get(cur, ()):
+                if child not in allowed_pids:
+                    allowed_pids.add(child)
+                    stack.append(child)
+
+if not allowed_pids:
+    raise SystemExit(2)
+
+def _decode(ip_hex, is_v6):
+    try:
+        if is_v6:
+            if len(ip_hex) != 32:
+                return None
+            raw = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+            ip = ipaddress.IPv6Address(raw)
+            return ip.ipv4_mapped or ip
+        if len(ip_hex) != 8:
+            return None
+        return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+    except ValueError:
+        return None
+
+port_hex = f"{port:04X}"
+loopback_inodes = set()
+tables_read = 0
+for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
+    table_path = proc_root / "net" / table_name
+    try:
+        lines = table_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+        tables_read += 1
+    except OSError as exc:
+        if is_v6 and exc.errno == errno.ENOENT:
+            continue
+        raise SystemExit(2)
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 10 or parts[3].upper() != "0A" or ":" not in parts[1]:
+            continue
+        ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+        if local_port_hex.upper() != port_hex:
+            continue
+        ip = _decode(ip_hex.upper(), is_v6)
+        if ip is None:
+            raise SystemExit(2)
+        if ip.is_loopback or ip.is_unspecified:
+            inode = parts[9]
+            if inode.isdigit() and inode != "0":
+                loopback_inodes.add(inode)
+
+if tables_read == 0:
+    raise SystemExit(2)
+
+if not loopback_inodes:
+    raise SystemExit(0)
+
+expected_targets = {f"socket:[{inode}]" for inode in loopback_inodes}
+owned_targets = set()
+for pid in allowed_pids:
+    fd_dir = proc_root / str(pid) / "fd"
+    try:
+        entries = list(fd_dir.iterdir())
+    except OSError:
+        continue
+    for fd_entry in entries:
+        try:
+            target = os.readlink(fd_entry)
+        except OSError:
+            continue
+        if target in expected_targets:
+            owned_targets.add(target)
+
+if owned_targets == expected_targets:
+    raise SystemExit(0)
+raise SystemExit(1)
+PYEOF
+}
+
+glance_verify_listener_owned() {
+    local unit="$1" port="$2" bind_host="$3" connect_addr="$4" host_is_expr="${5:-0}" stage="${6:-verification}"
+    if ! af_listener_owned_by_unit "$unit" "$port" "$connect_addr"; then
+        print_error "Refusing ${stage}: ${bind_host}:${port} listener is not exclusively owned by active ${unit} (foreign listener or service failed to bind)."
+        return 1
+    fi
+    if [[ "$host_is_expr" -ne 1 ]] && ! glance_host_is_gateway_reachable "$bind_host"; then
+        local lb_rc=0
+        glance_check_foreign_loopback_listener "$unit" "$port" || lb_rc=$?
+        if [[ "$lb_rc" -eq 1 ]]; then
+            print_error "Refusing ${stage}: foreign loopback listener detected on port ${port} while ${unit} binds gateway-unreachable ${bind_host} (AetherFlow gateway proxies to 127.0.0.1:${port})."
+            return 1
+        elif [[ "$lb_rc" -ne 0 ]]; then
+            print_error "Refusing ${stage}: failed to verify loopback listeners on port ${port} for direct bind ${bind_host}."
+            return 1
+        fi
+    fi
+    return 0
+}
+
+refuse_foreign_glance_listener() {
+    local unit="$1" port="$2" bind_host="$3" connect_addr="$4" host_is_expr="${5:-0}"
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+        glance_verify_listener_owned "$unit" "$port" "$bind_host" "$connect_addr" "$host_is_expr" "service restart"
+        return $?
+    fi
+    local scan_rc=0
+    python3 -I - "$port" "$bind_host" "$connect_addr" "$host_is_expr" <<'PYEOF' || scan_rc=$?
+import errno, ipaddress, os, pathlib, struct, sys
+
+try:
+    port = int(sys.argv[1], 10)
+except ValueError:
+    raise SystemExit(2)
+if not (1 <= port <= 65535):
+    raise SystemExit(2)
+
+bind_host = sys.argv[2].strip()
+connect_addr = sys.argv[3].strip()
+host_is_expr = sys.argv[4] == "1"
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+port_hex = f"{port:04X}"
+
+addr = connect_addr
+if addr.startswith("[") and addr.endswith("]"):
+    addr = addr[1:-1]
+
+target_ip = None
+if not host_is_expr and addr and addr.lower() != "localhost":
+    try:
+        parsed_ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        # Non-localhost hostname fails closed, matching af_listener_owned_by_unit.
+        raise SystemExit(2)
+    mapped_target = getattr(parsed_ip, "ipv4_mapped", None) or parsed_ip
+    if not (mapped_target.is_loopback or mapped_target.is_unspecified):
+        target_ip = mapped_target
+
+def _decode(ip_hex, is_v6):
+    try:
+        if is_v6:
+            if len(ip_hex) != 32:
+                return None
+            raw = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+            ip = ipaddress.IPv6Address(raw)
+            return ip.ipv4_mapped or ip
+        if len(ip_hex) != 8:
+            return None
+        return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+    except ValueError:
+        return None
+
+tables_read = 0
+for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
+    table_path = proc_root / "net" / table_name
+    try:
+        lines = table_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+        tables_read += 1
+    except OSError as exc:
+        if is_v6 and exc.errno == errno.ENOENT:
+            continue
+        raise SystemExit(2)
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 10 or parts[3].upper() != "0A" or ":" not in parts[1]:
+            continue
+        ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+        if local_port_hex.upper() != port_hex:
+            continue
+        inode = parts[9]
+        if not (inode.isdigit() and inode != "0"):
+            continue
+        ip = _decode(ip_hex.upper(), is_v6)
+        if ip is None:
+            raise SystemExit(2)
+        # Always refuse foreign loopback/wildcard listeners (Apache gateway connects to 127.0.0.1:<port>),
+        # and for non-loopback target IPs also refuse any listener on that exact IP.
+        if ip.is_loopback or ip.is_unspecified:
+            raise SystemExit(1)
+        if target_ip is not None and ip == target_ip:
+            raise SystemExit(1)
+
+if tables_read == 0:
+    raise SystemExit(2)
+raise SystemExit(0)
+PYEOF
+    if [[ "$scan_rc" -eq 1 ]]; then
+        print_error "Refusing to start ${unit}: a foreign process is already listening on port ${port}."
+        return 1
+    elif [[ "$scan_rc" -ne 0 ]]; then
+        print_error "Refusing to start ${unit}: failed to verify TCP listeners on port ${port} for bind host '${bind_host}'."
+        return 1
+    fi
+    return 0
+}
+
+validate_glance_existing_dirs_no_symlinks() {
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, sys
+
+for raw_path in sys.argv[1:]:
+    if not raw_path:
+        continue
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"Invalid managed directory path: {raw_path}\n")
+        raise SystemExit(1)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in p.parts[1:]:
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at managed path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+validate_glance_existing_dirs_ownership() {
+    # Args: "<path>|<owner>"
+    # On real root hosts (or non-root tests with AF_GLANCE_TEST_SIMULATE_ROOT=1),
+    # refuse to adopt/chown/chmod any pre-existing directory unless it is already
+    # owned by the target uid, or root-owned AND empty.
+    python3 -I - "$@" <<'PYEOF'
+import errno, json, os, pathlib, pwd, stat, sys
+
+real_root = os.geteuid() == 0
+sim_root = (not real_root) and os.environ.get("AF_GLANCE_TEST_SIMULATE_ROOT") == "1"
+if not (real_root or sim_root):
+    raise SystemExit(0)
+
+sim_uid_map = json.loads(os.environ.get("AF_GLANCE_TEST_UID_MAP") or "{}") if sim_root else {}
+sim_path_uids = json.loads(os.environ.get("AF_GLANCE_TEST_PATH_UIDS") or "{}") if sim_root else {}
+
+def resolve_owner_uid(owner_name):
+    if sim_root:
+        if owner_name in sim_uid_map:
+            return int(sim_uid_map[owner_name])
+        if owner_name == "root":
+            return 0
+        return None
+    try:
+        return pwd.getpwnam(owner_name).pw_uid
+    except KeyError:
+        return None
+
+def effective_st_uid(path_str, st_obj):
+    if sim_root:
+        if path_str in sim_path_uids:
+            return int(sim_path_uids[path_str])
+        return int(os.environ.get("AF_GLANCE_TEST_DEFAULT_UID", "0"))
+    return st_obj.st_uid
+
+def can_adopt_existing_dir(st_uid, target_uid, is_empty):
+    if target_uid is not None and st_uid == target_uid:
+        return True
+    if st_uid == 0 and is_empty:
+        return True
+    return False
+
+for spec in sys.argv[1:]:
+    if not spec:
+        continue
+    raw_path, owner = spec.split("|", 1)
+    if not raw_path:
+        continue
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"Invalid managed directory path: {raw_path}\n")
+        raise SystemExit(1)
+    target_uid = resolve_owner_uid(owner)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    missing = False
+    try:
+        for comp in p.parts[1:]:
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                missing = True
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at managed path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+        if missing:
+            continue
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.stderr.write(f"Managed path is not a directory: {raw_path}\n")
+            raise SystemExit(1)
+        eff_uid = effective_st_uid(raw_path, st)
+        is_empty = len(os.listdir(fd)) == 0
+        if not can_adopt_existing_dir(eff_uid, target_uid, is_empty):
+            sys.stderr.write(
+                f"Refusing to modify pre-existing directory {raw_path} "
+                f"(owned by uid {eff_uid}, empty={is_empty}): "
+                f"must be owned by '{owner}' or be an empty root-owned directory\n"
+            )
+            raise SystemExit(1)
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+ensure_glance_dirs_safe() {
+    # Args: "<created_dirs_log>" "<path>|<owner>|<group>|<octal_mode>" ...
+    python3 -I - "$@" <<'PYEOF'
+import errno, grp, json, os, pathlib, pwd, stat, sys
+
+created_log = sys.argv[1]
+specs = sys.argv[2:]
+real_root = os.geteuid() == 0
+sim_root = (not real_root) and os.environ.get("AF_GLANCE_TEST_SIMULATE_ROOT") == "1"
+is_root = real_root or sim_root
+
+sim_uid_map = json.loads(os.environ.get("AF_GLANCE_TEST_UID_MAP") or "{}") if sim_root else {}
+sim_gid_map = json.loads(os.environ.get("AF_GLANCE_TEST_GID_MAP") or "{}") if sim_root else {}
+sim_path_uids = json.loads(os.environ.get("AF_GLANCE_TEST_PATH_UIDS") or "{}") if sim_root else {}
+sim_fchown_log = os.environ.get("AF_GLANCE_TEST_FCHOWN_LOG", "") if sim_root else ""
+
+def resolve_owner_group(owner_name, group_name):
+    if sim_root:
+        u = int(sim_uid_map[owner_name]) if owner_name in sim_uid_map else (0 if owner_name == "root" else -1)
+        g = int(sim_gid_map[group_name]) if group_name in sim_gid_map else (0 if group_name == "root" else -1)
+        if u < 0 or g < 0:
+            raise KeyError(f"Simulated uid/gid missing for {owner_name}:{group_name}")
+        return u, g
+    return pwd.getpwnam(owner_name).pw_uid, grp.getgrnam(group_name).gr_gid
+
+def effective_st_uid(path_str, st_obj):
+    if sim_root:
+        if path_str in sim_path_uids:
+            return int(sim_path_uids[path_str])
+        return int(os.environ.get("AF_GLANCE_TEST_DEFAULT_UID", "0"))
+    return st_obj.st_uid
+
+def do_fchown(fd, path_str, uid, gid):
+    if real_root:
+        os.fchown(fd, uid, gid)
+    elif sim_root and sim_fchown_log:
+        with open(sim_fchown_log, "a", encoding="utf-8") as fh:
+            fh.write(f"dir|{path_str}|{uid}|{gid}\n")
+
+def can_adopt_existing_dir(st_uid, target_uid, is_empty):
+    if st_uid == target_uid:
+        return True
+    if st_uid == 0 and is_empty:
+        return True
+    return False
+
+def record_created(kind, path_str):
+    if not created_log:
+        return
+    with open(created_log, "a", encoding="utf-8") as fh:
+        fh.write(f"{kind}|{path_str}\n")
+        fh.flush()
+
+for spec in specs:
+    raw_path, owner, group, mode_str = spec.split("|", 3)
+    mode = int(mode_str, 8)
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"Invalid managed directory path: {raw_path}\n")
+        raise SystemExit(1)
+    uid = -1
+    gid = -1
+    if is_root:
+        uid, gid = resolve_owner_group(owner, group)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    created_leaf = False
+    try:
+        parts = p.parts[1:]
+        cur_path = ""
+        for idx, comp in enumerate(parts):
+            is_leaf = idx == len(parts) - 1
+            cur_path = "/" + comp if not cur_path else cur_path + "/" + comp
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                create_mode = mode if is_leaf else 0o755
+                os.mkdir(comp, create_mode, dir_fd=fd)
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                if not is_leaf:
+                    os.fchmod(child, 0o755)
+                    record_created("parent", cur_path)
+                else:
+                    created_leaf = True
+                    record_created("leaf", cur_path)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at managed path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.stderr.write(f"Managed path is not a directory: {raw_path}\n")
+            raise SystemExit(1)
+        if not created_leaf and is_root:
+            eff_uid = effective_st_uid(raw_path, st)
+            is_empty = len(os.listdir(fd)) == 0
+            if not can_adopt_existing_dir(eff_uid, uid, is_empty):
+                sys.stderr.write(
+                    f"Refusing to modify pre-existing directory {raw_path} "
+                    f"(owned by uid {eff_uid}, empty={is_empty}): "
+                    f"must be owned by '{owner}' or be an empty root-owned directory\n"
+                )
+                raise SystemExit(1)
+        if is_root:
+            do_fchown(fd, raw_path, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+ensure_glance_file_perms_safe() {
+    # Args: "<path>" "<owner>" "<group>" "<octal_mode>"
+    python3 -I - "$1" "$2" "$3" "$4" <<'PYEOF'
+import errno, grp, json, os, pathlib, pwd, stat, sys
+
+raw_path, owner, group, mode_str = sys.argv[1:5]
+mode = int(mode_str, 8)
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    sys.stderr.write(f"Invalid managed file path: {raw_path}\n")
+    raise SystemExit(1)
+
+real_root = os.geteuid() == 0
+sim_root = (not real_root) and os.environ.get("AF_GLANCE_TEST_SIMULATE_ROOT") == "1"
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"Refusing symlink ancestor for managed file: {raw_path}\n")
+                raise SystemExit(1)
+            raise
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        fd = os.open(p.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            sys.stderr.write(f"Refusing symlinked managed file: {raw_path}\n")
+            raise SystemExit(1)
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            sys.stderr.write(f"Refusing non-regular or hardlinked file: {raw_path}\n")
+            raise SystemExit(1)
+        if real_root:
+            uid = pwd.getpwnam(owner).pw_uid
+            gid = grp.getgrnam(group).gr_gid
+            os.fchown(fd, uid, gid)
+        elif sim_root:
+            uid_map = json.loads(os.environ.get("AF_GLANCE_TEST_UID_MAP") or "{}")
+            gid_map = json.loads(os.environ.get("AF_GLANCE_TEST_GID_MAP") or "{}")
+            uid = int(uid_map[owner]) if owner in uid_map else (0 if owner == "root" else -1)
+            gid = int(gid_map[group]) if group in gid_map else (0 if group == "root" else -1)
+            if uid < 0 or gid < 0:
+                raise KeyError(f"Simulated uid/gid missing for {owner}:{group}")
+            fchown_log = os.environ.get("AF_GLANCE_TEST_FCHOWN_LOG", "")
+            if fchown_log:
+                with open(fchown_log, "a", encoding="utf-8") as fh:
+                    fh.write(f"file|{raw_path}|{uid}|{gid}\n")
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+validate_glance_credentials() {
+    # Reads password from stdin (never argv or env); username is $1.
+    # Upstream Glance requires: username len 3..50, password len 6..72 bytes (bcrypt limit).
+    python3 -I -c '
+import re, sys
+
+username = sys.argv[1]
+pw_bytes = sys.stdin.buffer.read()
+
+if not username:
+    sys.stderr.write("no admin username provided (MASTER_USER is unset)\n")
+    raise SystemExit(1)
+if len(username) < 3 or len(username) > 50:
+    sys.stderr.write(f"Glance username length must be between 3 and 50 characters (got {len(username)})\n")
+    raise SystemExit(1)
+if not re.fullmatch(r"[A-Za-z0-9._@-]+", username):
+    sys.stderr.write("Glance username contains unsupported characters (allowed: A-Z, a-z, 0-9, ., _, @, -)\n")
+    raise SystemExit(1)
+
+if not pw_bytes:
+    sys.stderr.write("no admin password provided\n")
+    raise SystemExit(1)
+if any(b in pw_bytes for b in (0, 10, 13)):
+    sys.stderr.write("Glance admin password must not contain NUL or newline characters\n")
+    raise SystemExit(1)
+if len(pw_bytes) < 6:
+    sys.stderr.write("Glance admin password must be at least 6 characters long\n")
+    raise SystemExit(1)
+if len(pw_bytes) > 72:
+    sys.stderr.write("Glance admin password exceeds bcrypt 72-byte limit\n")
+    raise SystemExit(1)
+' "$1"
+}
+
+hash_glance_password() {
+    # Reads raw password bytes from stdin (never argv or env) and outputs a bcrypt
+    # $2a$10$... hash compatible with Glance's golang.org/x/crypto/bcrypt.CompareHashAndPassword.
+    python3 -I -c '
+import os, re, shutil, subprocess, sys
+
+pw = sys.stdin.buffer.read()
+if len(pw) < 6 or len(pw) > 72 or any(b in pw for b in (0, 10, 13)):
+    sys.stderr.write("Invalid password length or control bytes for bcrypt hashing\n")
+    raise SystemExit(1)
+
+digest = ""
+force_htpasswd = False
+if os.geteuid() != 0:
+    test_mode = os.environ.get("AF_GLANCE_TEST_BCRYPT_MODE", "")
+    if test_mode == "htpasswd":
+        force_htpasswd = True
+    stub_dir = os.environ.get("AF_GLANCE_TEST_BCRYPT_STUB_DIR", "")
+    if stub_dir and not force_htpasswd:
+        sys.path.insert(0, stub_dir)
+
+bcrypt = None
+if not force_htpasswd:
+    try:
+        import bcrypt as _bcrypt
+        bcrypt = _bcrypt
+    except ImportError:
+        bcrypt = None
+
+if bcrypt is not None:
+    digest = bcrypt.hashpw(pw, bcrypt.gensalt(rounds=10, prefix=b"2a")).decode("ascii")
+else:
+    htpasswd_bin = shutil.which("htpasswd")
+    if not htpasswd_bin:
+        sys.stderr.write(
+            "Neither python3-bcrypt nor htpasswd (apache2-utils) is available to hash the Glance admin password safely\n"
+        )
+        raise SystemExit(1)
+    proc = subprocess.run(
+        [htpasswd_bin, "-niB", "-C", "10", "glanceuser"],
+        input=pw + b"\n",
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write("htpasswd failed to compute bcrypt password hash\n")
+        raise SystemExit(1)
+    out = proc.stdout.decode("ascii", errors="strict").strip()
+    if not out.startswith("glanceuser:"):
+        sys.stderr.write("Unexpected htpasswd output format\n")
+        raise SystemExit(1)
+    digest = out.split(":", 1)[1]
+    if digest.startswith("$2y$"):
+        digest = "$2a$" + digest[4:]
+
+if not re.fullmatch(r"\$2[ab]\$10\$[./A-Za-z0-9]{53}", digest):
+    sys.stderr.write("Unexpected bcrypt hash format\n")
+    raise SystemExit(1)
+
+print(digest)
+'
+}
+
+generate_glance_secret_key_file() {
+    # Generates a 64-byte base64 Glance auth.secret-key inside Python (never argv/env)
+    # and writes it to a new 0600 file inside directory $1, printing the file path.
+    python3 -I - "$1" <<'PYEOF'
+import base64, os, pathlib, secrets, stat, sys
+
+target_dir = sys.argv[1]
+st = os.lstat(target_dir)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    sys.stderr.write(f"Refusing unsafe secret key directory: {target_dir}\n")
+    raise SystemExit(1)
+
+encoded = base64.b64encode(os.urandom(64)).decode("ascii")
+if len(base64.b64decode(encoded, validate=True)) != 64:
+    sys.stderr.write("Generated secret-key failed 64-byte validation\n")
+    raise SystemExit(1)
+
+dir_fd = os.open(target_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    fname = ".af-secret-key." + secrets.token_hex(12)
+    fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, 0o600)
+        data = (encoded + "\n").encode("ascii")
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError("short write")
+            view = view[n:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print(str(pathlib.PurePosixPath(target_dir) / fname))
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+write_glance_initial_config() {
+    # Args: <cfg_path> <owner> <group> <octal_mode> <bind_host> <app_port> <proxied_bool> <assets_dir> <admin_user_or_empty> <secret_file_or_empty> <hash_file_or_empty>
+    # Reads secret-key and password-hash strictly from private 0600 files (never argv/env).
+    python3 -I - "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" <<'PYEOF'
+import base64, contextlib, grp, json, os, pathlib, pwd, re, secrets, stat, sys
+
+(
+    raw_path,
+    owner,
+    group,
+    mode_str,
+    bind_host,
+    app_port,
+    proxied_bool,
+    assets_dir,
+    admin_user,
+    secret_file,
+    hash_file,
+) = sys.argv[1:12]
+
+mode = int(mode_str, 8)
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    sys.stderr.write(f"Invalid managed file path: {raw_path}\n")
+    raise SystemExit(1)
+
+def read_private_file(fpath, max_len=256):
+    st = os.lstat(fpath)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing unsafe temporary secret file: {fpath}")
+    fd = os.open(fpath, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
+            raise ValueError(f"Secret file identity changed during open: {fpath}")
+        with os.fdopen(fd, "r", encoding="utf-8", errors="strict", closefd=False) as fh:
+            return fh.read(max_len).strip()
+    finally:
+        os.close(fd)
+
+def format_yaml_host(h):
+    escaped = h.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+def yaml_single_quote(val):
+    return "'" + val.replace("'", "''") + "'"
+
+auth_block = ""
+if admin_user and secret_file and hash_file:
+    secret_key = read_private_file(secret_file, max_len=512)
+    decoded = base64.b64decode(secret_key, validate=True)
+    if len(decoded) != 64:
+        raise ValueError("Invalid 64-byte base64 secret-key")
+    pw_hash = read_private_file(hash_file, max_len=256)
+    if not re.fullmatch(r"\$2[ab]\$[0-9]{2}\$[./A-Za-z0-9]{53}", pw_hash):
+        raise ValueError("Invalid bcrypt password hash")
+    quoted_user = yaml_single_quote(admin_user)
+    auth_block = (
+        "\n"
+        "auth:\n"
+        f'  secret-key: "{secret_key}"\n'
+        "  users:\n"
+        f"    {quoted_user}:\n"
+        f"      password-hash: '{pw_hash}'\n"
+    )
+
+yaml_text = (
+    "# Managed by AetherFlow (operator edits are preserved across updates/reinstalls)\n"
+    "server:\n"
+    f"  host: {format_yaml_host(bind_host)}\n"
+    f"  port: {app_port}\n"
+    f"  proxied: {proxied_bool}\n"
+    f"  assets-path: {assets_dir}\n"
+    f"{auth_block}\n"
+    "pages:\n"
+    "  - name: Home\n"
+    "    columns:\n"
+    "      - size: small\n"
+    "        widgets:\n"
+    "          - type: calendar\n"
+    "            first-day-of-week: monday\n"
+    "          - type: clock\n"
+    "            hour-format: 24h\n"
+    "      - size: full\n"
+    "        widgets:\n"
+    "          - type: bookmarks\n"
+    "            groups:\n"
+    "              - title: Dashboard\n"
+    "                links:\n"
+    "                  - title: Glance Documentation\n"
+    "                    url: https://github.com/glanceapp/glance\n"
+    "                  - title: AetherFlow\n"
+    "                    url: https://github.com/Mcbook5/AetherFlow\n"
+)
+
+try:
+    import yaml as _yaml
+except ImportError:
+    _yaml = None
+if _yaml is not None:
+    parsed = _yaml.safe_load(yaml_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Generated Glance YAML is not a mapping")
+
+content = yaml_text.encode("utf-8")
+real_root = os.geteuid() == 0
+sim_root = (not real_root) and os.environ.get("AF_GLANCE_TEST_SIMULATE_ROOT") == "1"
+if real_root:
+    uid = pwd.getpwnam(owner).pw_uid
+    gid = grp.getgrnam(group).gr_gid
+elif sim_root:
+    uid_map = json.loads(os.environ.get("AF_GLANCE_TEST_UID_MAP") or "{}")
+    gid_map = json.loads(os.environ.get("AF_GLANCE_TEST_GID_MAP") or "{}")
+    uid = int(uid_map[owner]) if owner in uid_map else (0 if owner == "root" else -1)
+    gid = int(gid_map[group]) if group in gid_map else (0 if group == "root" else -1)
+    if uid < 0 or gid < 0:
+        raise KeyError(f"Simulated uid/gid missing for {owner}:{group}")
+else:
+    uid = -1
+    gid = -1
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        existing_st = os.stat(p.name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None and (not stat.S_ISREG(existing_st.st_mode) or existing_st.st_nlink != 1):
+        sys.stderr.write(f"Refusing non-regular or hardlinked target file: {raw_path}\n")
+        raise SystemExit(1)
+    tmp_name = ".af-glance." + secrets.token_hex(12)
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            if real_root:
+                os.fchown(fd, uid, gid)
+            elif sim_root:
+                fchown_log = os.environ.get("AF_GLANCE_TEST_FCHOWN_LOG", "")
+                if fchown_log:
+                    with open(fchown_log, "a", encoding="utf-8") as fh:
+                        fh.write(f"init|{raw_path}|{uid}|{gid}\n")
+            os.fchmod(fd, mode)
+            view = memoryview(content)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+read_glance_config_metadata() {
+    # Reads glance.yml safely and emits 24 lines:
+    # 1: port, 2: port_is_expr, 3: host, 4: host_present, 5: host_is_wildcard,
+    # 6: host_is_expr, 7: host_needs_brackets, 8: proxied, 9: assets_path,
+    # 10: has_auth_section, 11: has_auth, 12: auth_users_csv,
+    # 13: server_is_flow, 14: auth_is_flow, 15: flow_auth_users_csv,
+    # 16: server_has_include, 17: auth_has_include, 18: has_env_expr,
+    # 19: server_host_is_block, 20: server_port_is_block, 21: server_proxied_is_block,
+    # 22: auth_secret_is_block, 23: block_pw_users_csv, 24: any_has_include
+    safe_config_python "$1" <<'PYEOF'
+import ipaddress, json, os, pathlib, posixpath, re, sys
+
+cfg_path = sys.argv[1]
+raw = safe_read_text(cfg_path, max_bytes=2 * 1024 * 1024)
+if not raw.strip():
+    raise ValueError(f"Glance configuration file is empty: {cfg_path}")
+
+# Upstream Glance v0.8.8 include and variable substitution patterns (config.go).
+INCLUDE_LINE_RE = re.compile(r"^([ \t]*)(?:(-)[ \t]*)?(?:!|\$)include:[ \t]*(.+)$")
+ENV_EXPR_RE = re.compile(r"(^|[^\\])\$\{", re.MULTILINE)
+INCLUDE_PLACEHOLDER_RE = re.compile(r"^__af_include_[0-9]+__$")
+YAML_NULL_SCALARS = {"", "~", "null", "Null", "NULL"}
+
+def _split_lf_keepends(text):
+    # Upstream Glance splits lines on '\n' only (never Unicode line separators or bare '\r').
+    if not text:
+        return []
+    parts = text.split("\n")
+    if text.endswith("\n"):
+        return [p + "\n" for p in parts[:-1]]
+    return [p + "\n" for p in parts[:-1]] + [parts[-1]]
+
+def sanitize_glance_includes_for_yaml(text):
+    lines = _split_lf_keepends(text)
+    out = []
+    for idx, line in enumerate(lines):
+        nl = "\n" if line.endswith("\n") else ""
+        body = line.rstrip("\r\n")
+        m = INCLUDE_LINE_RE.match(body)
+        if not m:
+            out.append(line)
+            continue
+        indent, dash, target = m.group(1), m.group(2), m.group(3).strip()
+        safe_indent = indent.replace("\t", "  ")
+        is_seq_item = dash is not None
+        if not is_seq_item:
+            for j in range(idx - 1, -1, -1):
+                s = lines[j].rstrip("\r\n")
+                st = s.strip()
+                if not st or st.startswith("#"):
+                    continue
+                j_ind = len(s) - len(s.lstrip(" \t"))
+                if j_ind < len(indent):
+                    break
+                if j_ind == len(indent):
+                    if st == "-" or st.startswith("- "):
+                        is_seq_item = True
+                    break
+            if not is_seq_item:
+                for j in range(idx + 1, len(lines)):
+                    s = lines[j].rstrip("\r\n")
+                    st = s.strip()
+                    if not st or st.startswith("#"):
+                        continue
+                    j_ind = len(s) - len(s.lstrip(" \t"))
+                    if j_ind < len(indent):
+                        break
+                    if j_ind == len(indent):
+                        if st == "-" or st.startswith("- "):
+                            is_seq_item = True
+                        break
+        quoted_target = json.dumps(target)
+        if is_seq_item:
+            out.append(f"{safe_indent}- __af_include_{idx}__: {quoted_target}{nl}")
+        else:
+            out.append(f"{safe_indent}__af_include_{idx}__: {quoted_target}{nl}")
+    return "".join(out)
+
+def split_yaml_value_and_comment(raw_rest):
+    s = raw_rest.rstrip("\r\n")
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(s)
+    comment_start = None
+    while i < n:
+        ch = s[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or s[i - 1] in (" ", "\t")):
+                comment_start = i
+                break
+        i += 1
+    if comment_start is not None:
+        val_part = s[:comment_start].rstrip(" \t")
+        ws_before = s[len(val_part):comment_start]
+        return val_part.strip(), ws_before + s[comment_start:]
+    return s.strip(), ""
+
+def strip_yaml_scalar(val):
+    v, _ = split_yaml_value_and_comment(val)
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        inner = v[1:-1]
+        out = []
+        i = 0
+        while i < len(inner):
+            if inner[i] == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in ('"', "\\", "/"):
+                    out.append(nxt)
+                elif nxt == "n":
+                    out.append("\n")
+                elif nxt == "t":
+                    out.append("\t")
+                else:
+                    out.append(nxt)
+                i += 2
+                continue
+            out.append(inner[i])
+            i += 1
+        return "".join(out)
+    if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    if v in ("~", "null", "Null", "NULL"):
+        return ""
+    return v
+
+def parse_yaml_mapping_line(line):
+    s = line.rstrip("\r\n")
+    if not s.strip() or s.lstrip().startswith("#"):
+        return None
+    indent = len(s) - len(s.lstrip(" "))
+    if indent == 0 and s[0] == "\t":
+        return None
+    body = s[indent:]
+    if body.startswith("- ") or body == "-":
+        return None
+    if body.startswith('"'):
+        i = 1
+        chars = []
+        while i < len(body):
+            ch = body[i]
+            if ch == "\\" and i + 1 < len(body):
+                nxt = body[i + 1]
+                if nxt in ('"', "\\", "/"):
+                    chars.append(nxt)
+                elif nxt == "n":
+                    chars.append("\n")
+                elif nxt == "t":
+                    chars.append("\t")
+                else:
+                    chars.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                after = body[i + 1:]
+                m = re.match(r"^[ \t]*:(?:([ \t{#].*)|())$", after)
+                if m:
+                    return indent, "".join(chars), (m.group(1) if m.group(1) is not None else "")
+                return None
+            chars.append(ch)
+            i += 1
+        return None
+    if body.startswith("'"):
+        i = 1
+        chars = []
+        while i < len(body):
+            ch = body[i]
+            if ch == "'":
+                if i + 1 < len(body) and body[i + 1] == "'":
+                    chars.append("'")
+                    i += 2
+                    continue
+                after = body[i + 1:]
+                m = re.match(r"^[ \t]*:(?:([ \t{#].*)|())$", after)
+                if m:
+                    return indent, "".join(chars), (m.group(1) if m.group(1) is not None else "")
+                return None
+            chars.append(ch)
+            i += 1
+        return None
+    m = re.match(r"^([^:\s][^:]*?)[ \t]*:(?:([ \t{#].*)|())$", body)
+    if not m:
+        return None
+    return indent, m.group(1).strip(), (m.group(2) if m.group(2) is not None else "")
+
+def is_block_or_multiline_scalar(lines, idx, key_indent, raw_rest):
+    val, _ = split_yaml_value_and_comment(raw_rest)
+    if re.match(r"^[|>][+-]?[0-9]*$", val) or re.match(r"^[|>][0-9]*[+-]?$", val):
+        return True
+    if val == "":
+        j = idx + 1
+        while j < len(lines):
+            s = lines[j].strip()
+            if not s or s.startswith("#"):
+                j += 1
+                continue
+            nxt_ind = len(lines[j]) - len(lines[j].lstrip(" "))
+            if nxt_ind > key_indent:
+                return True
+            break
+    return False
+
+def is_env_expr(val):
+    return bool(ENV_EXPR_RE.search(val))
+
+def is_wildcard_host(h):
+    s = h.strip()
+    if s in ("", "*"):
+        return True
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return False
+    if addr.is_unspecified:
+        return True
+    v4_mapped = getattr(addr, "ipv4_mapped", None)
+    if v4_mapped is not None and v4_mapped.is_unspecified:
+        return True
+    return False
+
+def host_is_unbracketed_ipv6(raw_host):
+    s = raw_host.strip()
+    if not s or s.startswith("[") or s.endswith("]"):
+        return False
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return False
+    return addr.version == 6
+
+def normalize_host_for_glance(raw_host):
+    s = raw_host.strip()
+    if not s or s == "*":
+        return s
+    if s.startswith("[") or s.endswith("]"):
+        if not (s.startswith("[") and s.endswith("]")):
+            raise ValueError(f"Invalid bracketed server.host in {cfg_path}")
+        try:
+            addr = ipaddress.IPv6Address(s[1:-1])
+        except ValueError:
+            raise ValueError(f"Invalid IPv6 server.host in {cfg_path}") from None
+        return f"[{addr.compressed}]"
+    try:
+        addr = ipaddress.ip_address(s)
+        return f"[{addr.compressed}]" if addr.version == 6 else addr.compressed
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", s) or len(s) > 253:
+            raise ValueError(f"Invalid server.host in {cfg_path}")
+        return s
+
+# Detect any unescaped ${...} env reference anywhere in glance.yml, INCLUDING comments
+# (upstream Glance runs parseConfigVariables across raw text including comments).
+has_env_expr = "1" if ENV_EXPR_RE.search(raw) else "0"
+raw_lines = [ln.rstrip("\r") for ln in raw.split("\n")]
+
+# Structural line scan for flow/null sections, upstream includes, block scalars, tabs, and fallback values
+server_is_flow = False
+auth_is_flow = False
+flow_auth_users = set()
+server_has_include = False
+auth_has_include = False
+any_has_include = False
+server_host_is_block = False
+server_port_is_block = False
+server_proxied_is_block = False
+auth_secret_is_block = False
+block_pw_users = set()
+fallback_server_map = {}
+fallback_auth_users = []
+fallback_has_auth_section = False
+
+section = None
+sec_child_indent = None
+in_auth_users = False
+users_indent = None
+user_key_indent = None
+cur_user_name = None
+
+for idx, line in enumerate(raw_lines):
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    inc_m = INCLUDE_LINE_RE.match(line)
+    if inc_m:
+        any_has_include = True
+        inc_indent = inc_m.group(1)
+        if inc_indent == "":
+            section = None
+            sec_child_indent = None
+            in_auth_users = False
+            users_indent = None
+            user_key_indent = None
+            cur_user_name = None
+            server_has_include = True
+            auth_has_include = True
+        else:
+            if section == "server":
+                server_has_include = True
+            elif section == "auth":
+                auth_has_include = True
+        continue
+    if line[0] == "\t":
+        if section == "server":
+            server_is_flow = True
+        elif section == "auth":
+            auth_is_flow = True
+        continue
+    indent = len(line) - len(line.lstrip(" "))
+    parsed = parse_yaml_mapping_line(line)
+    if indent == 0:
+        section = None
+        sec_child_indent = None
+        in_auth_users = False
+        users_indent = None
+        user_key_indent = None
+        cur_user_name = None
+        if parsed is None:
+            continue
+        _, key, rest = parsed
+        val_part, _ = split_yaml_value_and_comment(rest)
+        if key == "server":
+            if val_part in YAML_NULL_SCALARS:
+                section = "server"
+            else:
+                server_is_flow = True
+        elif key == "auth":
+            fallback_has_auth_section = True
+            if val_part:
+                auth_is_flow = True
+            else:
+                section = "auth"
+        continue
+
+    if section == "server":
+        if sec_child_indent is None:
+            sec_child_indent = indent
+        if parsed is None or indent != sec_child_indent:
+            continue
+        _, key, rest = parsed
+        if key == "host":
+            if is_block_or_multiline_scalar(raw_lines, idx, indent, rest):
+                server_host_is_block = True
+            else:
+                fallback_server_map["host"] = strip_yaml_scalar(rest)
+        elif key == "port":
+            if is_block_or_multiline_scalar(raw_lines, idx, indent, rest):
+                server_port_is_block = True
+            else:
+                fallback_server_map["port"] = strip_yaml_scalar(rest)
+        elif key == "proxied":
+            if is_block_or_multiline_scalar(raw_lines, idx, indent, rest):
+                server_proxied_is_block = True
+            else:
+                fallback_server_map["proxied"] = strip_yaml_scalar(rest)
+        else:
+            fallback_server_map[key] = strip_yaml_scalar(rest)
+    elif section == "auth":
+        if sec_child_indent is None:
+            sec_child_indent = indent
+        if in_auth_users and indent <= users_indent:
+            in_auth_users = False
+            users_indent = None
+            user_key_indent = None
+            cur_user_name = None
+        if not in_auth_users:
+            if parsed is None or indent != sec_child_indent:
+                continue
+            _, key, rest = parsed
+            val_part, _ = split_yaml_value_and_comment(rest)
+            if key == "secret-key":
+                if is_block_or_multiline_scalar(raw_lines, idx, indent, rest):
+                    auth_secret_is_block = True
+            elif key == "users":
+                if val_part:
+                    auth_is_flow = True
+                else:
+                    in_auth_users = True
+                    users_indent = indent
+                    user_key_indent = None
+                    cur_user_name = None
+        else:
+            if user_key_indent is None:
+                user_key_indent = indent
+            if parsed is None:
+                continue
+            _, key, rest = parsed
+            val_part, _ = split_yaml_value_and_comment(rest)
+            if indent == user_key_indent:
+                cur_user_name = None
+                if key:
+                    fallback_auth_users.append(key)
+                    if val_part:
+                        flow_auth_users.add(key)
+                    else:
+                        cur_user_name = key
+            elif cur_user_name is not None and indent > user_key_indent:
+                if key in ("password", "password-hash"):
+                    if is_block_or_multiline_scalar(raw_lines, idx, indent, rest):
+                        block_pw_users.add(cur_user_name)
+
+_yaml = None
+if not (os.geteuid() != 0 and os.environ.get("AF_GLANCE_TEST_NO_PYYAML") == "1"):
+    try:
+        import yaml as _yaml
+    except ImportError:
+        _yaml = None
+
+server_map = {}
+auth_users = []
+has_auth_section = fallback_has_auth_section
+
+if _yaml is not None:
+    sanitized_raw = sanitize_glance_includes_for_yaml(raw)
+    try:
+        doc = _yaml.safe_load(sanitized_raw)
+        root_node = _yaml.compose(sanitized_raw, Loader=_yaml.SafeLoader)
+    except _yaml.YAMLError:
+        # Never echo YAML parser exception text because glance.yml may contain secrets.
+        raise ValueError(f"Malformed YAML in Glance configuration at {cfg_path}") from None
+    if not isinstance(doc, dict) or not isinstance(root_node, _yaml.MappingNode):
+        raise ValueError(f"Expected a YAML mapping at the top level of {cfg_path}")
+
+    def _node_has_include(node):
+        if isinstance(node, _yaml.MappingNode):
+            for k_n, _ in node.value:
+                if isinstance(k_n, _yaml.ScalarNode) and INCLUDE_PLACEHOLDER_RE.match(str(k_n.value)):
+                    return True
+        return False
+
+    for k_node, v_node in root_node.value:
+        if isinstance(k_node, _yaml.ScalarNode) and INCLUDE_PLACEHOLDER_RE.match(str(k_node.value)):
+            server_has_include = True
+            auth_has_include = True
+            any_has_include = True
+
+    srv_node = None
+    auth_node = None
+    for k_node, v_node in root_node.value:
+        if isinstance(k_node, _yaml.ScalarNode):
+            if k_node.value == "server":
+                srv_node = v_node
+            elif k_node.value == "auth":
+                auth_node = v_node
+
+    if srv_node is not None:
+        if isinstance(srv_node, _yaml.ScalarNode) and srv_node.tag == "tag:yaml.org,2002:null":
+            pass
+        elif not isinstance(srv_node, _yaml.MappingNode):
+            raise ValueError(f"Expected 'server' to be a YAML mapping in {cfg_path}")
+        else:
+            if srv_node.flow_style:
+                server_is_flow = True
+            if _node_has_include(srv_node):
+                server_has_include = True
+                any_has_include = True
+            srv_val = doc.get("server")
+            if isinstance(srv_val, dict):
+                for k, v in srv_val.items():
+                    if isinstance(k, str):
+                        if INCLUDE_PLACEHOLDER_RE.match(k):
+                            server_has_include = True
+                            any_has_include = True
+                            continue
+                        if v is None:
+                            server_map[k] = ""
+                        elif isinstance(v, bool):
+                            server_map[k] = "true" if v else "false"
+                        elif isinstance(v, (str, int, float)):
+                            server_map[k] = str(v)
+                        else:
+                            raise ValueError(f"Unexpected non-scalar value for server.{k} in {cfg_path}")
+            for k_n, v_n in srv_node.value:
+                if isinstance(k_n, _yaml.ScalarNode) and isinstance(v_n, _yaml.ScalarNode):
+                    if v_n.style in ("|", ">"):
+                        if k_n.value == "host":
+                            server_host_is_block = True
+                        elif k_n.value == "port":
+                            server_port_is_block = True
+                        elif k_n.value == "proxied":
+                            server_proxied_is_block = True
+
+    if auth_node is not None:
+        has_auth_section = True
+        if isinstance(auth_node, _yaml.ScalarNode) and auth_node.tag == "tag:yaml.org,2002:null":
+            auth_is_flow = True
+        elif not isinstance(auth_node, _yaml.MappingNode):
+            raise ValueError(f"Expected 'auth' to be a YAML mapping in {cfg_path}")
+        else:
+            if auth_node.flow_style:
+                auth_is_flow = True
+            if _node_has_include(auth_node):
+                auth_has_include = True
+                any_has_include = True
+            users_node = None
+            for k_n, v_n in auth_node.value:
+                if isinstance(k_n, _yaml.ScalarNode):
+                    if k_n.value == "secret-key" and isinstance(v_n, _yaml.ScalarNode) and v_n.style in ("|", ">"):
+                        auth_secret_is_block = True
+                    elif k_n.value == "users":
+                        users_node = v_n
+            if users_node is not None:
+                if isinstance(users_node, _yaml.ScalarNode) and users_node.tag == "tag:yaml.org,2002:null":
+                    auth_is_flow = True
+                elif not isinstance(users_node, _yaml.MappingNode):
+                    raise ValueError(f"Expected 'auth.users' to be a YAML mapping in {cfg_path}")
+                else:
+                    if users_node.flow_style:
+                        auth_is_flow = True
+                    if _node_has_include(users_node):
+                        auth_has_include = True
+                        any_has_include = True
+                    for uk_node, uv_node in users_node.value:
+                        if isinstance(uk_node, _yaml.ScalarNode):
+                            uname = str(uk_node.value).strip()
+                            if INCLUDE_PLACEHOLDER_RE.match(uname):
+                                auth_has_include = True
+                                any_has_include = True
+                                continue
+                            if uname:
+                                auth_users.append(uname)
+                                if isinstance(uv_node, _yaml.MappingNode):
+                                    if uv_node.flow_style:
+                                        flow_auth_users.add(uname)
+                                    if _node_has_include(uv_node):
+                                        auth_has_include = True
+                                        any_has_include = True
+                                    for pk_n, pv_n in uv_node.value:
+                                        if isinstance(pk_n, _yaml.ScalarNode) and pk_n.value in ("password", "password-hash"):
+                                            if isinstance(pv_n, _yaml.ScalarNode) and pv_n.style in ("|", ">"):
+                                                block_pw_users.add(uname)
+                                else:
+                                    flow_auth_users.add(uname)
+else:
+    server_map = fallback_server_map
+    auth_users = fallback_auth_users
+
+port = ""
+port_is_expr = "0"
+if "port" in server_map and server_map["port"] != "":
+    raw_port = server_map["port"].strip()
+    if is_env_expr(raw_port):
+        port_is_expr = "1"
+    else:
+        if not raw_port.isdecimal() or not (1024 <= int(raw_port) <= 65535):
+            raise ValueError(f"Invalid server.port in {cfg_path}: {raw_port!r}")
+        port = str(int(raw_port))
+
+host = ""
+host_present = "0"
+host_is_wildcard = "0"
+host_is_expr = "0"
+host_needs_brackets = "0"
+if "host" in server_map:
+    host_present = "1"
+    raw_host = server_map["host"].strip()
+    if is_env_expr(raw_host):
+        host_is_expr = "1"
+        host = raw_host
+    else:
+        host_is_wildcard = "1" if is_wildcard_host(raw_host) else "0"
+        host_needs_brackets = "1" if host_is_unbracketed_ipv6(raw_host) else "0"
+        host = normalize_host_for_glance(raw_host) if raw_host else ""
+
+proxied = ""
+if "proxied" in server_map and server_map["proxied"] != "":
+    rp = server_map["proxied"].strip().lower()
+    if rp in ("true", "yes", "on", "1"):
+        proxied = "true"
+    elif rp in ("false", "no", "off", "0"):
+        proxied = "false"
+
+assets_path = ""
+raw_assets = server_map.get("assets-path", "").strip()
+if raw_assets and not is_env_expr(raw_assets):
+    if any(ord(c) < 32 or c.isspace() for c in raw_assets):
+        raise ValueError(f"Invalid control or whitespace character in server.assets-path in {cfg_path}")
+    p = pathlib.PurePosixPath(raw_assets)
+    if p.is_absolute() and ".." not in p.parts:
+        assets_path = posixpath.normpath(raw_assets)
+
+has_auth = "1" if len(auth_users) > 0 else "0"
+auth_users_csv = ",".join(u for u in auth_users if "," not in u and "\n" not in u and "\r" not in u)
+flow_auth_users_csv = ",".join(sorted(u for u in flow_auth_users if "," not in u and "\n" not in u and "\r" not in u))
+block_pw_users_csv = ",".join(sorted(u for u in block_pw_users if "," not in u and "\n" not in u and "\r" not in u))
+
+for out in (
+    port,
+    port_is_expr,
+    host,
+    host_present,
+    host_is_wildcard,
+    host_is_expr,
+    host_needs_brackets,
+    proxied,
+    assets_path,
+    "1" if has_auth_section else "0",
+    has_auth,
+    auth_users_csv,
+    "1" if server_is_flow else "0",
+    "1" if auth_is_flow else "0",
+    flow_auth_users_csv,
+    "1" if server_has_include else "0",
+    "1" if auth_has_include else "0",
+    has_env_expr,
+    "1" if server_host_is_block else "0",
+    "1" if server_port_is_block else "0",
+    "1" if server_proxied_is_block else "0",
+    "1" if auth_secret_is_block else "0",
+    block_pw_users_csv,
+    "1" if any_has_include else "0",
+):
+    if any(c in out for c in "\r\n\0"):
+        raise ValueError("Invalid control character in parsed Glance config value")
+    print(out)
+PYEOF
+}
+
+patch_glance_config_safe() {
+    # Surgically updates only server.host, server.port, server.proxied, auth.secret-key,
+    # and/or one user's password-hash inside an existing glance.yml, preserving all comments,
+    # formatting, unrelated includes, pages, widgets, themes, and untouched secrets.
+    # Args: "<cfg_path>" "<new_host>" "<new_port>" "<new_proxied>" "<rotate_user>" "<hash_file>" "<secret_file>"
+    safe_config_python "$1" "$2" "$3" "$4" "$5" "$6" "$7" <<'PYEOF'
+import base64, json, os, re, stat, sys
+
+cfg_path, new_host, new_port, new_proxied, rotate_user, hash_file, secret_file = sys.argv[1:8]
+INCLUDE_LINE_RE = re.compile(r"^([ \t]*)(?:(-)[ \t]*)?(?:!|\$)include:[ \t]*(.+)$")
+YAML_NULL_SCALARS = {"~", "null", "Null", "NULL"}
+
+def read_private_file(fpath, max_len=256):
+    st = os.lstat(fpath)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("Refusing unsafe temporary secret file")
+    fd = os.open(fpath, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
+            raise ValueError("Temporary secret file identity changed during open")
+        with os.fdopen(fd, "r", encoding="utf-8", errors="strict", closefd=False) as fh:
+            return fh.read(max_len).strip()
+    finally:
+        os.close(fd)
+
+new_hash = ""
+if rotate_user and hash_file:
+    new_hash = read_private_file(hash_file, max_len=256)
+    if not re.fullmatch(r"\$2[ab]\$[0-9]{2}\$[./A-Za-z0-9]{53}", new_hash):
+        raise ValueError("Invalid bcrypt hash supplied for password rotation")
+
+new_secret = ""
+if secret_file:
+    new_secret = read_private_file(secret_file, max_len=512)
+    decoded = base64.b64decode(new_secret, validate=True)
+    if len(decoded) != 64:
+        raise ValueError("Invalid 64-byte base64 secret-key supplied for rotation")
+
+def split_yaml_value_and_comment(raw_rest):
+    s = raw_rest.rstrip("\r\n")
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(s)
+    comment_start = None
+    while i < n:
+        ch = s[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or s[i - 1] in (" ", "\t")):
+                comment_start = i
+                break
+        i += 1
+    if comment_start is not None:
+        val_part = s[:comment_start].rstrip(" \t")
+        ws_before = s[len(val_part):comment_start]
+        return val_part.strip(), ws_before + s[comment_start:]
+    return s.strip(), ""
+
+def parse_yaml_mapping_line(line):
+    s = line.rstrip("\r\n")
+    if not s.strip() or s.lstrip().startswith("#"):
+        return None
+    indent = len(s) - len(s.lstrip(" "))
+    if indent == 0 and s[0] == "\t":
+        return None
+    body = s[indent:]
+    if body.startswith("- ") or body == "-":
+        return None
+    if body.startswith('"'):
+        i = 1
+        chars = []
+        while i < len(body):
+            ch = body[i]
+            if ch == "\\" and i + 1 < len(body):
+                nxt = body[i + 1]
+                if nxt in ('"', "\\", "/"):
+                    chars.append(nxt)
+                elif nxt == "n":
+                    chars.append("\n")
+                elif nxt == "t":
+                    chars.append("\t")
+                else:
+                    chars.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                after = body[i + 1:]
+                m = re.match(r"^[ \t]*:(?:([ \t{#].*)|())$", after)
+                if m:
+                    return indent, "".join(chars), (m.group(1) if m.group(1) is not None else "")
+                return None
+            chars.append(ch)
+            i += 1
+        return None
+    if body.startswith("'"):
+        i = 1
+        chars = []
+        while i < len(body):
+            ch = body[i]
+            if ch == "'":
+                if i + 1 < len(body) and body[i + 1] == "'":
+                    chars.append("'")
+                    i += 2
+                    continue
+                after = body[i + 1:]
+                m = re.match(r"^[ \t]*:(?:([ \t{#].*)|())$", after)
+                if m:
+                    return indent, "".join(chars), (m.group(1) if m.group(1) is not None else "")
+                return None
+            chars.append(ch)
+            i += 1
+        return None
+    m = re.match(r"^([^:\s][^:]*?)[ \t]*:(?:([ \t{#].*)|())$", body)
+    if not m:
+        return None
+    return indent, m.group(1).strip(), (m.group(2) if m.group(2) is not None else "")
+
+def is_block_or_multiline_scalar(lines, idx, key_indent, raw_rest):
+    val, _ = split_yaml_value_and_comment(raw_rest)
+    if re.match(r"^[|>][+-]?[0-9]*$", val) or re.match(r"^[|>][0-9]*[+-]?$", val):
+        return True
+    if val == "":
+        j = idx + 1
+        while j < len(lines):
+            s = lines[j].strip()
+            if not s or s.startswith("#"):
+                j += 1
+                continue
+            nxt_ind = len(lines[j]) - len(lines[j].lstrip(" "))
+            if nxt_ind > key_indent:
+                return True
+            break
+    return False
+
+def trim_trailing_blanks_and_comments(lines, start_idx, end_idx):
+    while end_idx > start_idx:
+        s = lines[end_idx - 1].strip()
+        if not s or s.startswith("#"):
+            end_idx -= 1
+            continue
+        break
+    return end_idx
+
+def find_top_section(lines, name):
+    """Return (header_idx, end_idx, child_indent, is_null_header) for top-level block mapping `name:`."""
+    for idx, line in enumerate(lines):
+        if INCLUDE_LINE_RE.match(line.rstrip("\r\n")):
+            continue
+        parsed = parse_yaml_mapping_line(line)
+        if parsed is None:
+            continue
+        ind, key, rest = parsed
+        if ind != 0 or key != name:
+            continue
+        val_part, _ = split_yaml_value_and_comment(rest)
+        is_null_header = name == "server" and val_part in YAML_NULL_SCALARS
+        if val_part and not is_null_header:
+            raise ValueError(f"Unexpected inline, null, or flow-style '{name}:' section in {cfg_path}")
+        end = idx + 1
+        child_indent = None
+        while end < len(lines):
+            cur = lines[end]
+            stripped = cur.strip()
+            if not stripped or stripped.startswith("#"):
+                end += 1
+                continue
+            if not cur[0].isspace():
+                break
+            if cur[0] == "\t":
+                raise ValueError(f"Refusing tab indentation inside '{name}:' section in {cfg_path}")
+            cur_ind = len(cur) - len(cur.lstrip(" "))
+            if child_indent is None:
+                child_indent = cur_ind
+            end += 1
+        # Trim trailing blank lines and trailing comments so inserted keys precede the next section's comments.
+        end = trim_trailing_blanks_and_comments(lines, idx + 1, end)
+        return idx, end, (child_indent if child_indent is not None else 2), is_null_header
+    return None, None, 2, False
+
+def has_top_level_include(lines):
+    for line in lines:
+        m = INCLUDE_LINE_RE.match(line.rstrip("\r\n"))
+        if m and m.group(1) == "":
+            return True
+    return False
+
+def _split_lf_keepends(text):
+    # Upstream Glance splits lines on '\n' only (never Unicode line separators or bare '\r').
+    if not text:
+        return []
+    parts = text.split("\n")
+    if text.endswith("\n"):
+        return [p + "\n" for p in parts[:-1]]
+    return [p + "\n" for p in parts[:-1]] + [parts[-1]]
+
+def sanitize_glance_includes_for_yaml(text):
+    in_lines = _split_lf_keepends(text)
+    out = []
+    for idx, line in enumerate(in_lines):
+        nl = "\n" if line.endswith("\n") else ""
+        body = line.rstrip("\r\n")
+        m = INCLUDE_LINE_RE.match(body)
+        if not m:
+            out.append(line)
+            continue
+        indent, dash, target = m.group(1), m.group(2), m.group(3).strip()
+        safe_indent = indent.replace("\t", "  ")
+        is_seq_item = dash is not None
+        if not is_seq_item:
+            for j in range(idx - 1, -1, -1):
+                s = in_lines[j].rstrip("\r\n")
+                st = s.strip()
+                if not st or st.startswith("#"):
+                    continue
+                j_ind = len(s) - len(s.lstrip(" \t"))
+                if j_ind < len(indent):
+                    break
+                if j_ind == len(indent):
+                    if st == "-" or st.startswith("- "):
+                        is_seq_item = True
+                    break
+            if not is_seq_item:
+                for j in range(idx + 1, len(in_lines)):
+                    s = in_lines[j].rstrip("\r\n")
+                    st = s.strip()
+                    if not st or st.startswith("#"):
+                        continue
+                    j_ind = len(s) - len(s.lstrip(" \t"))
+                    if j_ind < len(indent):
+                        break
+                    if j_ind == len(indent):
+                        if st == "-" or st.startswith("- "):
+                            is_seq_item = True
+                        break
+        quoted_target = json.dumps(target)
+        if is_seq_item:
+            out.append(f"{safe_indent}- __af_include_{idx}__: {quoted_target}{nl}")
+        else:
+            out.append(f"{safe_indent}__af_include_{idx}__: {quoted_target}{nl}")
+    return "".join(out)
+
+def format_yaml_host(h):
+    escaped = h.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+def validate_yaml_if_available(text):
+    try:
+        import yaml
+    except ImportError:
+        return
+    sanitized = sanitize_glance_includes_for_yaml(text)
+    try:
+        parsed = yaml.safe_load(sanitized)
+    except yaml.YAMLError:
+        raise ValueError(f"Patched YAML failed validation for {cfg_path}") from None
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Patched YAML is not a mapping for {cfg_path}")
+
+with ManagedConfig(cfg_path, create_parents=False) as cfg:
+    raw = cfg.read_text(max_bytes=2 * 1024 * 1024)
+    if not raw.strip():
+        raise ValueError(f"Refusing empty Glance configuration: {cfg_path}")
+    validate_yaml_if_available(raw)
+
+    lines = _split_lf_keepends(raw)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+
+    if has_top_level_include(lines):
+        raise ValueError(f"Refusing to patch {cfg_path} containing top-level include directive")
+
+    if new_host or new_port or new_proxied:
+        h_idx, s_end, s_indent, s_is_null = find_top_section(lines, "server")
+        if h_idx is None:
+            insert_at = 0
+            while insert_at < len(lines) and (not lines[insert_at].strip() or lines[insert_at].lstrip().startswith("#")):
+                insert_at += 1
+            block = ["server:\n"]
+            if new_host:
+                block.append(f"  host: {format_yaml_host(new_host)}\n")
+            if new_port:
+                block.append(f"  port: {new_port}\n")
+            if new_proxied:
+                block.append(f"  proxied: {new_proxied}\n")
+            block.append("\n")
+            lines[insert_at:insert_at] = block
+        else:
+            if s_is_null:
+                hdr_raw = lines[h_idx].rstrip("\r\n")
+                hdr_parsed = parse_yaml_mapping_line(lines[h_idx])
+                hdr_rest = hdr_parsed[2] if hdr_parsed is not None else ""
+                hdr_prefix = hdr_raw[: len(hdr_raw) - len(hdr_rest)] if hdr_rest else hdr_raw
+                _, hdr_comment = split_yaml_value_and_comment(hdr_rest)
+                lines[h_idx] = f"{hdr_prefix}{hdr_comment}\n"
+            pad = " " * s_indent
+            found_host = False
+            found_port = False
+            found_proxied = False
+            for i in range(h_idx + 1, s_end):
+                if INCLUDE_LINE_RE.match(lines[i].rstrip("\r\n")):
+                    raise ValueError(f"Refusing to patch 'server:' section containing include directive in {cfg_path}")
+                parsed = parse_yaml_mapping_line(lines[i])
+                if parsed is None:
+                    continue
+                ind, key, rest = parsed
+                if ind != s_indent:
+                    continue
+                _, comment_part = split_yaml_value_and_comment(rest)
+                if new_host and key == "host":
+                    if is_block_or_multiline_scalar(lines, i, ind, rest):
+                        raise ValueError(f"Refusing to patch block/multiline scalar server.host in {cfg_path}")
+                    lines[i] = f"{pad}host: {format_yaml_host(new_host)}{comment_part}\n"
+                    found_host = True
+                elif new_port and key == "port":
+                    if is_block_or_multiline_scalar(lines, i, ind, rest):
+                        raise ValueError(f"Refusing to patch block/multiline scalar server.port in {cfg_path}")
+                    lines[i] = f"{pad}port: {new_port}{comment_part}\n"
+                    found_port = True
+                elif new_proxied and key == "proxied":
+                    if is_block_or_multiline_scalar(lines, i, ind, rest):
+                        raise ValueError(f"Refusing to patch block/multiline scalar server.proxied in {cfg_path}")
+                    lines[i] = f"{pad}proxied: {new_proxied}{comment_part}\n"
+                    found_proxied = True
+            to_append = []
+            if new_host and not found_host:
+                to_append.append(f"{pad}host: {format_yaml_host(new_host)}\n")
+            if new_port and not found_port:
+                to_append.append(f"{pad}port: {new_port}\n")
+            if new_proxied and not found_proxied:
+                to_append.append(f"{pad}proxied: {new_proxied}\n")
+            if to_append:
+                lines[s_end:s_end] = to_append
+
+    if new_secret:
+        a_idx, a_end, a_indent, _ = find_top_section(lines, "auth")
+        if a_idx is None:
+            raise ValueError(f"Cannot rotate secret-key: 'auth:' section not found in {cfg_path}")
+        a_pad = " " * a_indent
+        found_secret = False
+        for i in range(a_idx + 1, a_end):
+            if INCLUDE_LINE_RE.match(lines[i].rstrip("\r\n")):
+                raise ValueError(f"Refusing to patch 'auth:' section containing include directive in {cfg_path}")
+            parsed = parse_yaml_mapping_line(lines[i])
+            if parsed is None:
+                continue
+            ind, key, rest = parsed
+            if ind != a_indent:
+                continue
+            _, comment_part = split_yaml_value_and_comment(rest)
+            if key == "secret-key":
+                if is_block_or_multiline_scalar(lines, i, ind, rest):
+                    raise ValueError(f"Refusing to patch block/multiline scalar auth.secret-key in {cfg_path}")
+                lines[i] = f'{a_pad}secret-key: "{new_secret}"{comment_part}\n'
+                found_secret = True
+                break
+        if not found_secret:
+            lines.insert(a_idx + 1, f'{a_pad}secret-key: "{new_secret}"\n')
+
+    if rotate_user and new_hash:
+        a_idx, a_end, a_indent, _ = find_top_section(lines, "auth")
+        if a_idx is None:
+            raise ValueError(f"Cannot rotate password: 'auth:' section not found in {cfg_path}")
+        users_idx = None
+        users_indent = None
+        for i in range(a_idx + 1, a_end):
+            if INCLUDE_LINE_RE.match(lines[i].rstrip("\r\n")):
+                raise ValueError(f"Refusing to patch 'auth:' section containing include directive in {cfg_path}")
+            parsed = parse_yaml_mapping_line(lines[i])
+            if parsed is None:
+                continue
+            ind, key, rest = parsed
+            if ind != a_indent:
+                continue
+            val_part, _ = split_yaml_value_and_comment(rest)
+            if key == "users":
+                if val_part:
+                    raise ValueError(f"Unexpected flow-style or null 'auth.users' in {cfg_path}")
+                users_idx = i
+                users_indent = ind
+                break
+        if users_idx is None:
+            raise ValueError(f"Cannot rotate password: 'auth.users' section not found in {cfg_path}")
+
+        users_end = users_idx + 1
+        user_entry_indent = None
+        while users_end < a_end:
+            cur = lines[users_end]
+            stripped = cur.strip()
+            if not stripped or stripped.startswith("#"):
+                users_end += 1
+                continue
+            if cur[0] == "\t":
+                raise ValueError(f"Refusing tab indentation inside 'auth.users' in {cfg_path}")
+            ind = len(cur) - len(cur.lstrip(" "))
+            if ind <= users_indent:
+                break
+            if user_entry_indent is None:
+                user_entry_indent = ind
+            users_end += 1
+        users_end = trim_trailing_blanks_and_comments(lines, users_idx + 1, users_end)
+
+        target_idx = None
+        target_end = None
+        if user_entry_indent is not None:
+            for i in range(users_idx + 1, users_end):
+                if INCLUDE_LINE_RE.match(lines[i].rstrip("\r\n")):
+                    raise ValueError(f"Refusing to patch 'auth.users' containing include directive in {cfg_path}")
+                parsed = parse_yaml_mapping_line(lines[i])
+                if parsed is None:
+                    continue
+                ind, key, rest = parsed
+                if ind != user_entry_indent:
+                    continue
+                val_part, _ = split_yaml_value_and_comment(rest)
+                if key == rotate_user:
+                    if val_part:
+                        raise ValueError(f"Unexpected inline user block for '{rotate_user}' in {cfg_path}")
+                    target_idx = i
+                    target_end = i + 1
+                    while target_end < users_end:
+                        cur = lines[target_end]
+                        stripped = cur.strip()
+                        if not stripped or stripped.startswith("#"):
+                            target_end += 1
+                            continue
+                        cur_ind = len(cur) - len(cur.lstrip(" "))
+                        if cur_ind <= user_entry_indent:
+                            break
+                        target_end += 1
+                    target_end = trim_trailing_blanks_and_comments(lines, target_idx + 1, target_end)
+                    break
+
+        if target_idx is None:
+            raise ValueError(f"User '{rotate_user}' not found under auth.users in {cfg_path}")
+
+        prop_indent = user_entry_indent + 2
+        for i in range(target_idx + 1, target_end):
+            cur = lines[i]
+            if cur.strip() and not cur.strip().startswith("#"):
+                prop_indent = len(cur) - len(cur.lstrip(" "))
+                break
+        prop_pad = " " * prop_indent
+
+        # Replace password-hash or plaintext password line, preserving trailing comments,
+        # refusing block scalars, and removing any duplicate password/password-hash lines.
+        new_sub = []
+        wrote_hash = False
+        for i in range(target_idx + 1, target_end):
+            cur = lines[i]
+            if INCLUDE_LINE_RE.match(cur.rstrip("\r\n")):
+                raise ValueError(f"Refusing to patch user '{rotate_user}' containing include directive in {cfg_path}")
+            parsed = parse_yaml_mapping_line(cur)
+            if parsed is not None and parsed[0] == prop_indent and parsed[1] in ("password-hash", "password"):
+                ind, key, rest = parsed
+                if is_block_or_multiline_scalar(lines, i, ind, rest):
+                    raise ValueError(f"Refusing to patch block/multiline scalar {key} for '{rotate_user}' in {cfg_path}")
+                _, comment_part = split_yaml_value_and_comment(rest)
+                if not wrote_hash:
+                    new_sub.append(f"{prop_pad}password-hash: '{new_hash}'{comment_part}\n")
+                    wrote_hash = True
+                continue
+            new_sub.append(cur)
+        if not wrote_hash:
+            new_sub.append(f"{prop_pad}password-hash: '{new_hash}'\n")
+        lines[target_idx + 1:target_end] = new_sub
+
+    updated = "".join(lines)
+    validate_yaml_if_available(updated)
+    cfg.write_text(updated, mode=0o640)
+PYEOF
+}
+
+# --- Early input & state validation (before any mutation or download) ---
+
+case "$AF_PACKAGE_ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION for ${APP_LABEL}: ${AF_PACKAGE_ACTION}"
+        exit 1
+        ;;
+esac
+
+if [[ ! "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || (( 10#$READINESS_ATTEMPTS > 300 )); then
+    print_error "AF_GLANCE_READINESS_ATTEMPTS must be an integer between 1 and 300."
+    exit 1
+fi
+
+ALLOW_NO_AUTH_RAW="${AF_GLANCE_ALLOW_NO_AUTH:-false}"
+ALLOW_NO_AUTH=0
+case "${ALLOW_NO_AUTH_RAW,,}" in
+    ""|0|false|no|off) ALLOW_NO_AUTH=0 ;;
+    1|true|yes|on)     ALLOW_NO_AUTH=1 ;;
+    *)
+        print_error "Invalid AF_GLANCE_ALLOW_NO_AUTH value for ${APP_LABEL}: ${ALLOW_NO_AUTH_RAW}"
+        exit 1
+        ;;
+esac
+
+ALLOW_DIRECT_BIND_RAW="${AF_GLANCE_ALLOW_DIRECT_BIND:-false}"
+ALLOW_DIRECT_BIND=0
+case "${ALLOW_DIRECT_BIND_RAW,,}" in
+    ""|0|false|no|off) ALLOW_DIRECT_BIND=0 ;;
+    1|true|yes|on)     ALLOW_DIRECT_BIND=1 ;;
+    *)
+        print_error "Invalid AF_GLANCE_ALLOW_DIRECT_BIND value for ${APP_LABEL}: ${ALLOW_DIRECT_BIND_RAW}"
+        exit 1
+        ;;
+esac
+
+KEEP_EXISTING_SECRETS=0
+case "${AF_KEEP_EXISTING_SECRETS:-0}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) KEEP_EXISTING_SECRETS=1 ;;
+esac
+
+FORCE_PW_ROTATION=0
+case "${AF_FORCE_PASSWORD_ROTATION:-0}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) FORCE_PW_ROTATION=1 ;;
+esac
+
+ROTATE_SECRET_KEY=0
+case "${AF_GLANCE_ROTATE_SECRET_KEY:-0}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) ROTATE_SECRET_KEY=1 ;;
+esac
+
+EXPLICIT_PORT_SET=0
+REQUESTED_PORT=""
+if [[ -n "${AF_APP_PORT:-}" ]]; then
+    REQUESTED_PORT="$AF_APP_PORT"
+    EXPLICIT_PORT_SET=1
+elif [[ -n "${AETHERFLOW_APP_PORT:-}" ]]; then
+    REQUESTED_PORT="$AETHERFLOW_APP_PORT"
+    EXPLICIT_PORT_SET=1
+fi
+if [[ "$EXPLICIT_PORT_SET" -eq 1 ]]; then
+    if [[ ! "$REQUESTED_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$REQUESTED_PORT < 1024 || 10#$REQUESTED_PORT > 65535 )); then
+        print_error "AF_APP_PORT must be between 1024 and 65535."
+        exit 1
+    fi
+    REQUESTED_PORT="$((10#$REQUESTED_PORT))"
+fi
+
+EXPLICIT_BIND_SET=0
+REQUESTED_BIND_HOST=""
+if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
+    EXPLICIT_BIND_SET=1
+    if ! REQUESTED_BIND_HOST="$(normalize_glance_bind_host "$AF_BIND_ADDRESS" 2>&1)"; then
+        print_error "Invalid AF_BIND_ADDRESS for ${APP_LABEL} ('${AF_BIND_ADDRESS}'): ${REQUESTED_BIND_HOST:-must be 127.0.0.1, localhost, ::ffff:127.0.0.1, 0.0.0.0, or [::]}"
+        exit 1
+    fi
+    if ! glance_host_is_gateway_reachable "$REQUESTED_BIND_HOST" && [[ "$ALLOW_DIRECT_BIND" -eq 0 ]]; then
+        print_error "Refusing ${APP_LABEL} gateway-unreachable AF_BIND_ADDRESS '${AF_BIND_ADDRESS}' (${REQUESTED_BIND_HOST}): AetherFlow's Apache gateway always proxies to 127.0.0.1, so binding '${REQUESTED_BIND_HOST}' would break the gateway (502) and leave 127.0.0.1 unowned. Use 127.0.0.1, localhost, ::ffff:127.0.0.1, 0.0.0.0, or [::], or set AF_GLANCE_ALLOW_DIRECT_BIND=1 (direct CLI) to opt into a direct bind."
+        exit 1
+    fi
+fi
+
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    TARGET_CLEAN="${AF_TARGET_VERSION#[vV]}"
+    if [[ -z "$TARGET_CLEAN" || ! "$TARGET_CLEAN" =~ $GLANCE_SEMVER_RE ]]; then
+        print_error "Invalid AF_TARGET_VERSION for ${APP_LABEL}: ${AF_TARGET_VERSION}"
+        exit 1
+    fi
+    if ! glance_version_meets_minimum "$TARGET_CLEAN" "$MIN_GLANCE_VERSION"; then
+        print_error "AF_TARGET_VERSION '${AF_TARGET_VERSION}' is below minimum supported ${APP_LABEL} version ${MIN_GLANCE_VERSION} (required for GitHub release SHA-256 digests, built-in auth, config:validate, /api/healthz, and security fixes including X-Forwarded-For rate-limit handling, GHSA-r225-jhr6-68cc, and GHSA-96x7-3hwp-rcfc)."
+        exit 1
+    fi
+fi
+
+ARCH="$(LC_ALL=C dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) GLANCE_ARCH="linux-amd64" ;;
+    arm64) GLANCE_ARCH="linux-arm64" ;;
+    armhf) GLANCE_ARCH="linux-armv7" ;;
+    i386)  GLANCE_ARCH="linux-386" ;;
+    *)
+        print_error "Unsupported architecture for ${APP_LABEL}: ${ARCH}"
+        exit 1
+        ;;
+esac
+
+if ! validate_glance_existing_dirs_no_symlinks "$APP_INSTALL_DIR" "$APP_CONFIG_DIR" "$APP_DATA_DIR" "$APP_ASSETS_DIR"; then
+    print_error "Refusing symlinked or unsafe ${APP_LABEL} runtime directory."
+    exit 1
+fi
+validate_config_paths \
+    "$CONFIG_FILE" \
+    "$APP_BINARY" \
+    "${APP_INSTALL_DIR}/.af-version" \
+    "$UNIT_PATH"
+
+if ! validate_glance_existing_dirs_ownership \
+    "${APP_CONFIG_DIR}|root" \
+    "${APP_DATA_DIR}|${APP_USER}" \
+    "${APP_ASSETS_DIR}|${APP_USER}"; then
+    print_error "Refusing to modify pre-existing foreign-owned or non-empty root-owned ${APP_LABEL} directory."
+    exit 1
+fi
+
+CONFIG_EXISTED=0
+CONFIGURED_PORT=""
+CONFIGURED_PORT_IS_EXPR=0
+CONFIGURED_HOST=""
+CONFIGURED_HOST_PRESENT=0
+CONFIGURED_HOST_IS_WILDCARD=0
+CONFIGURED_HOST_IS_EXPR=0
+CONFIGURED_HOST_NEEDS_BRACKETS=0
+CONFIGURED_PROXIED=""
+CONFIGURED_ASSETS_PATH=""
+CONFIGURED_HAS_AUTH_SECTION=0
+CONFIGURED_HAS_AUTH=0
+CONFIGURED_AUTH_USERS_CSV=""
+SERVER_IS_FLOW=0
+AUTH_IS_FLOW=0
+FLOW_AUTH_USERS_CSV=""
+SERVER_HAS_INCLUDE=0
+AUTH_HAS_INCLUDE=0
+CONFIG_HAS_ENV_EXPR=0
+SERVER_HOST_IS_BLOCK=0
+SERVER_PORT_IS_BLOCK=0
+SERVER_PROXIED_IS_BLOCK=0
+AUTH_SECRET_IS_BLOCK=0
+BLOCK_PW_USERS_CSV=""
+CONFIG_HAS_ANY_INCLUDE=0
+
+if [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
+    CONFIG_EXISTED=1
+    if ! CFG_META="$(read_glance_config_metadata "$CONFIG_FILE")"; then
+        print_warn "Refusing to modify empty, unexpected, or malformed ${APP_LABEL} configuration at ${CONFIG_FILE}."
+        print_error "Failed to parse or validate existing ${APP_LABEL} configuration at ${CONFIG_FILE} (file may be empty or malformed)."
+        exit 1
+    fi
+    {
+        IFS= read -r CONFIGURED_PORT || true
+        IFS= read -r CONFIGURED_PORT_IS_EXPR || true
+        IFS= read -r CONFIGURED_HOST || true
+        IFS= read -r CONFIGURED_HOST_PRESENT || true
+        IFS= read -r CONFIGURED_HOST_IS_WILDCARD || true
+        IFS= read -r CONFIGURED_HOST_IS_EXPR || true
+        IFS= read -r CONFIGURED_HOST_NEEDS_BRACKETS || true
+        IFS= read -r CONFIGURED_PROXIED || true
+        IFS= read -r CONFIGURED_ASSETS_PATH || true
+        IFS= read -r CONFIGURED_HAS_AUTH_SECTION || true
+        IFS= read -r CONFIGURED_HAS_AUTH || true
+        IFS= read -r CONFIGURED_AUTH_USERS_CSV || true
+        IFS= read -r SERVER_IS_FLOW || true
+        IFS= read -r AUTH_IS_FLOW || true
+        IFS= read -r FLOW_AUTH_USERS_CSV || true
+        IFS= read -r SERVER_HAS_INCLUDE || true
+        IFS= read -r AUTH_HAS_INCLUDE || true
+        IFS= read -r CONFIG_HAS_ENV_EXPR || true
+        IFS= read -r SERVER_HOST_IS_BLOCK || true
+        IFS= read -r SERVER_PORT_IS_BLOCK || true
+        IFS= read -r SERVER_PROXIED_IS_BLOCK || true
+        IFS= read -r AUTH_SECRET_IS_BLOCK || true
+        IFS= read -r BLOCK_PW_USERS_CSV || true
+        IFS= read -r CONFIG_HAS_ANY_INCLUDE || true
+    } <<< "$CFG_META"
+    unset CFG_META
+fi
+
+# Effective port precedence: explicit AF_APP_PORT > existing server.port > 8464
+# Never rewrite a server.port that is a ${...} environment expression.
+NEED_PORT_PATCH=0
+if [[ "$CONFIG_EXISTED" -eq 1 && "$CONFIGURED_PORT_IS_EXPR" -eq 1 ]]; then
+    if [[ "$EXPLICIT_PORT_SET" -eq 1 ]]; then
+        APP_PORT="$REQUESTED_PORT"
+        print_warn "Preserving environment-referenced server.port expression in ${CONFIG_FILE}; not rewriting server.port to ${REQUESTED_PORT}."
+    else
+        APP_PORT="$DEFAULT_PORT"
+    fi
+elif [[ "$EXPLICIT_PORT_SET" -eq 1 ]]; then
+    APP_PORT="$REQUESTED_PORT"
+    if [[ "$CONFIG_EXISTED" -eq 1 && "$APP_PORT" != "$CONFIGURED_PORT" ]]; then
+        NEED_PORT_PATCH=1
+    fi
+elif [[ -n "$CONFIGURED_PORT" ]]; then
+    APP_PORT="$CONFIGURED_PORT"
+else
+    APP_PORT="$DEFAULT_PORT"
+    if [[ "$CONFIG_EXISTED" -eq 1 && "$SERVER_HAS_INCLUDE" -eq 0 ]]; then
+        NEED_PORT_PATCH=1
+    fi
+fi
+export AF_APP_PORT="$APP_PORT"
+
+# Effective bind host precedence: explicit AF_BIND_ADDRESS > existing non-wildcard host > 127.0.0.1
+# Never rewrite a server.host that is a ${...} environment expression.
+NEED_HOST_PATCH=0
+WRITE_MISSING_HOST=0
+REWRITE_WILDCARD_HOST=0
+REPAIR_UNBRACKETED_IPV6_HOST=0
+if [[ "$CONFIG_EXISTED" -eq 1 && "$CONFIGURED_HOST_IS_EXPR" -eq 1 ]]; then
+    BIND_HOST="$CONFIGURED_HOST"
+    if [[ "$EXPLICIT_BIND_SET" -eq 1 ]]; then
+        print_warn "Preserving environment-referenced server.host expression in ${CONFIG_FILE}; not rewriting server.host to ${AF_BIND_ADDRESS}."
+    fi
+    print_warn "${APP_LABEL} server.host in ${CONFIG_FILE} uses an environment variable expression ('${CONFIGURED_HOST}'); gateway reachability and server.proxied policies cannot be statically evaluated — ensure it resolves to 127.0.0.1 (or set server.proxied: false if non-loopback)."
+elif [[ "$EXPLICIT_BIND_SET" -eq 1 ]]; then
+    BIND_HOST="$REQUESTED_BIND_HOST"
+    if [[ "$CONFIG_EXISTED" -eq 1 ]]; then
+        if [[ "$BIND_HOST" != "$CONFIGURED_HOST" ]]; then
+            NEED_HOST_PATCH=1
+        elif [[ "$CONFIGURED_HOST_NEEDS_BRACKETS" -eq 1 ]]; then
+            REPAIR_UNBRACKETED_IPV6_HOST=1
+            NEED_HOST_PATCH=1
+        fi
+    fi
+elif [[ "$CONFIG_EXISTED" -eq 1 ]]; then
+    if [[ "$CONFIGURED_HOST_PRESENT" -eq 0 ]]; then
+        BIND_HOST="127.0.0.1"
+        if [[ "$SERVER_HAS_INCLUDE" -eq 0 ]]; then
+            WRITE_MISSING_HOST=1
+            NEED_HOST_PATCH=1
+        fi
+    elif [[ "$CONFIGURED_HOST_IS_WILDCARD" -eq 1 ]]; then
+        BIND_HOST="127.0.0.1"
+        REWRITE_WILDCARD_HOST=1
+        NEED_HOST_PATCH=1
+    elif [[ "$CONFIGURED_HOST_NEEDS_BRACKETS" -eq 1 ]]; then
+        BIND_HOST="$CONFIGURED_HOST"
+        REPAIR_UNBRACKETED_IPV6_HOST=1
+        NEED_HOST_PATCH=1
+    else
+        BIND_HOST="$CONFIGURED_HOST"
+    fi
+else
+    BIND_HOST="127.0.0.1"
+fi
+
+# Enforce gateway-reachable bind policy BEFORE any download or host mutation:
+# AetherFlow's Apache gateway always proxies to 127.0.0.1:<port>, so accept only
+# 127.0.0.1, localhost (-> 127.0.0.1), ::ffff:127.0.0.1, 0.0.0.0, or ::/[::].
+# Refuse hostnames always; refuse other IP literals (other 127.x, ::1, LAN IPs)
+# unless AF_GLANCE_ALLOW_DIRECT_BIND=1 (direct CLI) is explicitly set.
+DIRECT_BIND_WARNED=0
+if [[ "$CONFIGURED_HOST_IS_EXPR" -eq 0 ]]; then
+    BIND_HOST_CLASS="$(glance_host_classify "$BIND_HOST")"
+    if [[ "$BIND_HOST_CLASS" == "invalid" ]]; then
+        print_error "Refusing ${APP_LABEL} bind host '${BIND_HOST}': hostnames and malformed addresses are not supported. Use 127.0.0.1, localhost, ::ffff:127.0.0.1, 0.0.0.0, or [::] (pass AF_BIND_ADDRESS=127.0.0.1 to update an existing config)."
+        exit 1
+    elif [[ "$BIND_HOST_CLASS" == "direct" ]]; then
+        if [[ "$ALLOW_DIRECT_BIND" -eq 0 ]]; then
+            print_error "Refusing ${APP_LABEL} gateway-unreachable bind host '${BIND_HOST}': AetherFlow's Apache gateway always proxies to 127.0.0.1:${APP_PORT}, so binding '${BIND_HOST}' would break the gateway (502) and leave 127.0.0.1:${APP_PORT} unowned. Use 127.0.0.1, localhost, ::ffff:127.0.0.1, 0.0.0.0, or [::] (pass AF_BIND_ADDRESS=127.0.0.1 to migrate an existing config, or set AF_GLANCE_ALLOW_DIRECT_BIND=1 in a direct CLI run)."
+            exit 1
+        fi
+        DIRECT_BIND_WARNED=1
+        print_warn "${APP_LABEL} direct bind '${BIND_HOST}:${APP_PORT}' enabled via AF_GLANCE_ALLOW_DIRECT_BIND=1: AetherFlow's Apache gateway proxies to 127.0.0.1:${APP_PORT} and will NOT work for this bind, and 127.0.0.1:${APP_PORT} must stay free (no other process may listen on 127.0.0.1:${APP_PORT})."
+    fi
+fi
+
+# Determine server.proxied policy on the EFFECTIVE bind:
+# - Non-loopback effective bind (explicit or retained): enforce proxied: false to
+#   prevent direct clients from spoofing X-Forwarded-For and bypassing login rate limits.
+# - Explicit loopback bind or installer wildcard->loopback rewrite: patch proxied: true so
+#   AetherFlow gateway requests (all from 127.0.0.1) do not share one lockout bucket.
+# - Otherwise preserve an operator's explicit choice and warn if loopback has proxied: false.
+BIND_IS_LOOPBACK=1
+if [[ "$CONFIGURED_HOST_IS_EXPR" -eq 0 ]]; then
+    if ! glance_host_is_loopback "$BIND_HOST"; then
+        BIND_IS_LOOPBACK=0
+    fi
+fi
+
+SERVER_PROXIED="true"
+NEED_PROXIED_PATCH=0
+PATCH_PROXIED_VAL=""
+if [[ "$CONFIG_EXISTED" -eq 0 ]]; then
+    if [[ "$BIND_IS_LOOPBACK" -eq 0 ]]; then
+        SERVER_PROXIED="false"
+        print_warn "${APP_LABEL} is configured to bind on non-loopback address '${BIND_HOST}'; setting server.proxied: false to prevent X-Forwarded-For spoofing. Warning: the panel is directly exposed on ${BIND_HOST}:${APP_PORT}."
+    fi
+else
+    if [[ "$CONFIGURED_HOST_IS_EXPR" -eq 0 ]]; then
+        if [[ "$BIND_IS_LOOPBACK" -eq 0 ]]; then
+            if [[ "$CONFIGURED_PROXIED" != "false" ]]; then
+                NEED_PROXIED_PATCH=1
+                PATCH_PROXIED_VAL="false"
+                print_warn "${APP_LABEL} is configured to bind on non-loopback address '${BIND_HOST}'; setting server.proxied: false to prevent X-Forwarded-For spoofing. Warning: the panel is directly exposed on ${BIND_HOST}:${APP_PORT}."
+            else
+                print_warn "${APP_LABEL} is configured to bind on non-loopback address '${BIND_HOST}:${APP_PORT}' (directly exposed; server.proxied is false)."
+            fi
+        elif [[ "$REWRITE_WILDCARD_HOST" -eq 1 && "$CONFIGURED_PROXIED" != "true" ]]; then
+            NEED_PROXIED_PATCH=1
+            PATCH_PROXIED_VAL="true"
+            print_warn "${APP_LABEL} wildcard server.host is being rewritten to loopback '${BIND_HOST}' behind AetherFlow's reverse proxy; setting server.proxied: true so gateway requests from 127.0.0.1 do not share a single login rate-limit bucket."
+        elif [[ "$CONFIGURED_PROXIED" == "false" ]]; then
+            if [[ "$EXPLICIT_BIND_SET" -eq 1 ]]; then
+                NEED_PROXIED_PATCH=1
+                PATCH_PROXIED_VAL="true"
+                print_warn "${APP_LABEL} is explicitly bound to loopback '${BIND_HOST}' behind AetherFlow's reverse proxy; setting server.proxied: true so gateway requests from 127.0.0.1 do not share a single login rate-limit bucket."
+            else
+                print_warn "${APP_LABEL} is bound to loopback '${BIND_HOST}' with server.proxied: false; behind AetherFlow's reverse proxy all traffic arrives from 127.0.0.1 and may trigger global login lockouts. Set server.proxied: true or pass AF_BIND_ADDRESS=${BIND_HOST} to update it."
+            fi
+        fi
+    fi
+fi
+
+# Preflight structural checks for server: patching BEFORE any download or service stop.
+if [[ "$CONFIG_EXISTED" -eq 1 ]]; then
+    if [[ "$NEED_PORT_PATCH" -eq 1 || "$NEED_HOST_PATCH" -eq 1 || "$NEED_PROXIED_PATCH" -eq 1 ]]; then
+        if [[ "$SERVER_HAS_INCLUDE" -eq 1 ]]; then
+            print_warn "Refusing to patch ${CONFIG_FILE} because an include directive (!include/\$include) is present at top level or inside 'server:'; manage server.host/port yourself."
+            print_error "Cannot safely patch 'server:' in ${CONFIG_FILE} when !include/\$include is present; manage server.host/port yourself."
+            exit 1
+        fi
+        if [[ "$SERVER_IS_FLOW" -eq 1 ]]; then
+            print_warn "Refusing automated server.host/port update for flow-style or inline 'server:' YAML in ${CONFIG_FILE}; convert 'server:' to block-style YAML."
+            print_error "Unexpected flow-style or inline 'server:' YAML structure in ${CONFIG_FILE}."
+            exit 1
+        fi
+        if [[ "$NEED_HOST_PATCH" -eq 1 && "$SERVER_HOST_IS_BLOCK" -eq 1 ]]; then
+            print_warn "Refusing automated update for block or multi-line scalar server.host in ${CONFIG_FILE}."
+            print_error "Refusing to patch block/multi-line scalar server.host in ${CONFIG_FILE}."
+            exit 1
+        fi
+        if [[ "$NEED_PORT_PATCH" -eq 1 && "$SERVER_PORT_IS_BLOCK" -eq 1 ]]; then
+            print_warn "Refusing automated update for block or multi-line scalar server.port in ${CONFIG_FILE}."
+            print_error "Refusing to patch block/multi-line scalar server.port in ${CONFIG_FILE}."
+            exit 1
+        fi
+        if [[ "$NEED_PROXIED_PATCH" -eq 1 && "$SERVER_PROXIED_IS_BLOCK" -eq 1 ]]; then
+            print_warn "Refusing automated update for block or multi-line scalar server.proxied in ${CONFIG_FILE}."
+            print_error "Refusing to patch block/multi-line scalar server.proxied in ${CONFIG_FILE}."
+            exit 1
+        fi
+    elif [[ "$SERVER_HAS_INCLUDE" -eq 1 ]]; then
+        print_warn "Include directive (!include/\$include) detected at top level or in 'server:' of ${CONFIG_FILE}; skipping automated server patching."
+    fi
+fi
+
+RETAINED_RECEIPT="$(retained_lock_path "$PACKAGE_NAME")"
+if [[ -L "$LOCK_DIR" || -L "$RETAINED_RECEIPT" ]]; then
+    print_error "Refusing symlinked retained installation receipt path: ${RETAINED_RECEIPT}"
+    exit 1
+fi
+IS_INSTALLED_BEFORE=0
+if has_lock "$PACKAGE_NAME" \
+    || [[ -f "$RETAINED_RECEIPT" && ! -L "$RETAINED_RECEIPT" ]] \
+    || [[ -f "${APP_INSTALL_DIR}/.af-version" && ! -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+    IS_INSTALLED_BEFORE=1
+fi
+
+# Credential resolution and fail-closed policy (BEFORE any download or staging):
+# - Fresh install (no existing glance.yml): seed built-in auth with bcrypt password-hash;
+#   fail closed if no usable credentials exist unless AF_GLANCE_ALLOW_NO_AUTH=1.
+# - Existing glance.yml (update, reinstall, or retained-uninstall + install): keep existing
+#   config/secret-key/users; rotate password ONLY if AF_KEEP_EXISTING_SECRETS is not truthy
+#   AND (explicit AF_CONFIG_PASS is set OR AF_FORCE_PASSWORD_ROTATION=1), never from AF_PASS.
+#   Rotate auth.secret-key ONLY if AF_KEEP_EXISTING_SECRETS is not truthy AND AF_GLANCE_ROTATE_SECRET_KEY=1.
+SHOULD_SEED_AUTH=0
+SHOULD_ROTATE_PW=0
+SHOULD_ROTATE_SECRET_KEY=0
+EFFECTIVE_ADMIN_USER=""
+ADMIN_PASS=""
+ROTATE_USER=""
+ROTATE_PASS=""
+SEED_SKIP_REASON=""
+
+if [[ "$CONFIG_EXISTED" -eq 0 ]]; then
+    if [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 ]]; then
+        EFFECTIVE_ADMIN_USER="${CALLER_MASTER_USER:-${MASTER_USER:-}}"
+        ADMIN_PASS="${CALLER_CONFIG_PASS:-${CALLER_AF_PASS:-${CALLER_MASTER_PASS:-${MASTER_PASS:-}}}}"
+    else
+        EFFECTIVE_ADMIN_USER="$CALLER_MASTER_USER"
+        ADMIN_PASS="${CALLER_CONFIG_PASS:-${CALLER_AF_PASS:-$CALLER_MASTER_PASS}}"
+    fi
+
+    CRED_ERR=""
+    if CRED_ERR="$(printf '%s' "$ADMIN_PASS" | validate_glance_credentials "$EFFECTIVE_ADMIN_USER" 2>&1)"; then
+        SHOULD_SEED_AUTH=1
+    else
+        SEED_SKIP_REASON="${CRED_ERR:-invalid or missing admin credentials}"
+        ADMIN_PASS=""
+        if [[ "$ALLOW_NO_AUTH" -eq 0 ]]; then
+            print_error "Cannot configure initial ${APP_LABEL} authentication: ${SEED_SKIP_REASON}. Supply valid credentials (MASTER_USER 3-50 chars and MASTER_PASS/AF_PASS/AF_CONFIG_PASS 6-72 bytes) or set AF_GLANCE_ALLOW_NO_AUTH=1 to install without built-in authentication."
+            exit 1
+        fi
+        print_warn "Proceeding with fresh ${APP_LABEL} install without authentication (AF_GLANCE_ALLOW_NO_AUTH=1; ${SEED_SKIP_REASON}). Configure 'auth:' in ${CONFIG_FILE} to enable login."
+    fi
+else
+    if [[ "$KEEP_EXISTING_SECRETS" -eq 0 && ( -n "$CALLER_CONFIG_PASS" || "$FORCE_PW_ROTATION" -eq 1 ) ]]; then
+        if [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 ]]; then
+            ROTATE_USER="${CALLER_MASTER_USER:-${MASTER_USER:-}}"
+        else
+            ROTATE_USER="$CALLER_MASTER_USER"
+        fi
+        if [[ -n "$CALLER_CONFIG_PASS" ]]; then
+            ROTATE_PASS="$CALLER_CONFIG_PASS"
+        elif [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 ]]; then
+            ROTATE_PASS="${CALLER_MASTER_PASS:-${MASTER_PASS:-}}"
+        else
+            ROTATE_PASS="$CALLER_MASTER_PASS"
+        fi
+
+        if [[ "$AUTH_HAS_INCLUDE" -eq 1 ]]; then
+            print_warn "Refusing automated password rotation because an include directive (!include/\$include) is present at top level or inside 'auth:' in ${CONFIG_FILE}; manage auth yourself."
+            print_error "Cannot safely patch 'auth:' in ${CONFIG_FILE} when !include/\$include is present; manage auth yourself."
+            exit 1
+        fi
+
+        if [[ "$AUTH_IS_FLOW" -eq 1 ]]; then
+            print_warn "Refusing automated password rotation for flow-style or null 'auth:' / 'auth.users:' YAML in ${CONFIG_FILE}."
+            print_error "Unexpected flow-style or null 'auth:' YAML structure in ${CONFIG_FILE}."
+            exit 1
+        fi
+
+        if [[ "$CONFIGURED_HAS_AUTH" -eq 0 ]]; then
+            print_warn "Password rotation was requested, but ${CONFIG_FILE} has no configured auth.users block; retaining existing configuration unchanged."
+            ROTATE_PASS=""
+        elif [[ -z "$ROTATE_USER" || ",${CONFIGURED_AUTH_USERS_CSV}," != *",${ROTATE_USER},"* ]]; then
+            print_warn "Password rotation was requested for user '${ROTATE_USER:-<unset>}', which is not present in auth.users of ${CONFIG_FILE}; retaining existing users unchanged."
+            ROTATE_PASS=""
+        elif [[ ",${FLOW_AUTH_USERS_CSV}," == *",${ROTATE_USER},"* ]]; then
+            print_warn "Refusing automated password rotation for flow-style or inline user block '${ROTATE_USER}' in ${CONFIG_FILE}."
+            print_error "Unexpected flow-style or inline 'auth.users.${ROTATE_USER}' YAML structure in ${CONFIG_FILE}."
+            exit 1
+        elif [[ ",${BLOCK_PW_USERS_CSV}," == *",${ROTATE_USER},"* ]]; then
+            print_warn "Refusing automated password rotation for block or multi-line scalar password on '${ROTATE_USER}' in ${CONFIG_FILE}."
+            print_error "Refusing to patch block/multi-line scalar password for '${ROTATE_USER}' in ${CONFIG_FILE}."
+            exit 1
+        else
+            ROT_ERR=""
+            if ! ROT_ERR="$(printf '%s' "$ROTATE_PASS" | validate_glance_credentials "$ROTATE_USER" 2>&1)"; then
+                print_error "Cannot rotate ${APP_LABEL} password for '${ROTATE_USER}': ${ROT_ERR}."
+                exit 1
+            fi
+            SHOULD_ROTATE_PW=1
+        fi
+    fi
+
+    if [[ "$KEEP_EXISTING_SECRETS" -eq 0 && "$ROTATE_SECRET_KEY" -eq 1 ]]; then
+        if [[ "$AUTH_HAS_INCLUDE" -eq 1 ]]; then
+            print_warn "Refusing automated auth.secret-key rotation because an include directive (!include/\$include) is present at top level or inside 'auth:' in ${CONFIG_FILE}; manage auth yourself."
+            print_error "Cannot safely patch 'auth.secret-key' in ${CONFIG_FILE} when !include/\$include is present; manage auth yourself."
+            exit 1
+        fi
+        if [[ "$AUTH_IS_FLOW" -eq 1 ]]; then
+            print_warn "Refusing automated auth.secret-key rotation for flow-style or null 'auth:' YAML in ${CONFIG_FILE}."
+            print_error "Unexpected flow-style or null 'auth:' YAML structure in ${CONFIG_FILE}."
+            exit 1
+        fi
+        if [[ "$CONFIGURED_HAS_AUTH_SECTION" -eq 0 ]]; then
+            print_warn "Secret-key rotation was requested (AF_GLANCE_ROTATE_SECRET_KEY=1), but ${CONFIG_FILE} has no auth: section; retaining existing configuration unchanged."
+        elif [[ "$AUTH_SECRET_IS_BLOCK" -eq 1 ]]; then
+            print_warn "Refusing automated auth.secret-key rotation for block or multi-line scalar auth.secret-key in ${CONFIG_FILE}."
+            print_error "Refusing to patch block/multi-line scalar auth.secret-key in ${CONFIG_FILE}."
+            exit 1
+        else
+            SHOULD_ROTATE_SECRET_KEY=1
+        fi
+    fi
+fi
+unset CALLER_MASTER_USER CALLER_MASTER_PASS CALLER_CONFIG_PASS CALLER_AF_PASS
+
+log_info "Starting ${AF_PACKAGE_ACTION} for ${PACKAGE_NAME} (${GLANCE_ARCH}, ${BIND_HOST}:${APP_PORT})..."
+if [[ "$IS_INSTALLED_BEFORE" -eq 1 || "$CONFIG_EXISTED" -eq 1 ]]; then
+    log_info "Existing ${APP_LABEL} installation detected; configuration, secret-key, and pages will be retained."
+fi
+
+report_progress 10 "Installing dependencies for ${APP_LABEL}..."
+BASE_APT_PKGS=(curl ca-certificates openssl tzdata python3 python3-yaml python3-bcrypt apache2-utils)
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq "${BASE_APT_PKGS[@]}"
+
+if declare -F af_prepare_job_scratch >/dev/null 2>&1; then
+    af_prepare_job_scratch "$PACKAGE_NAME" 128 512 >/dev/null
+    SCRATCH_BASE="$AF_JOB_SCRATCH_DIR"
+else
+    SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp/aetherflow-scratch}"
+    if [[ -L "$SCRATCH_ROOT" ]]; then
+        print_error "Refusing symlinked scratch directory: ${SCRATCH_ROOT}"
+        exit 1
+    fi
+    _expected_uid="${EUID:-$(id -u)}"
+    if [[ -e "$SCRATCH_ROOT" ]]; then
+        if [[ ! -d "$SCRATCH_ROOT" ]]; then
+            print_error "Scratch root ${SCRATCH_ROOT} is not a directory."
+            exit 1
+        fi
+        _owner_uid="$(stat -c '%u' "$SCRATCH_ROOT" 2>/dev/null || stat -f '%u' "$SCRATCH_ROOT" 2>/dev/null || true)"
+        if [[ "$_owner_uid" != "$_expected_uid" ]]; then
+            print_error "Scratch root ${SCRATCH_ROOT} owner (${_owner_uid}) does not match expected uid (${_expected_uid})."
+            exit 1
+        fi
+        chmod 0700 "$SCRATCH_ROOT"
+    else
+        mkdir -p -m 0700 "$SCRATCH_ROOT"
+    fi
+    if ! LC_ALL=C check_disk_space "$SCRATCH_ROOT" 64; then
+        print_error "Insufficient disk space in download scratch directory: ${SCRATCH_ROOT}"
+        exit 1
+    fi
+    if ! LC_ALL=C check_disk_space "$(dirname "$APP_INSTALL_DIR")" 128; then
+        print_error "Insufficient disk space for ${APP_LABEL} staging and rollback backup in $(dirname "$APP_INSTALL_DIR")"
+        exit 1
+    fi
+    if ! LC_ALL=C check_disk_space "$(dirname "$APP_DATA_DIR")" 32; then
+        print_error "Insufficient disk space for ${APP_LABEL} data directory in $(dirname "$APP_DATA_DIR")"
+        exit 1
+    fi
+    AF_JOB_SCRATCH_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}.XXXXXXXXXX")"
+    chmod 0700 "$AF_JOB_SCRATCH_DIR"
+    export AF_JOB_SCRATCH_DIR
+    SCRATCH_BASE="$AF_JOB_SCRATCH_DIR"
+fi
+
+if ! LC_ALL=C check_disk_space "$(dirname "$APP_CONFIG_DIR")" 16; then
+    print_error "Insufficient disk space for ${APP_LABEL} configuration directory in $(dirname "$APP_CONFIG_DIR")"
+    exit 1
+fi
+
+report_progress 25 "Resolving ${APP_LABEL} release (${GLANCE_ARCH})..."
+GLANCE_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "${GLANCE_FALLBACK_VERSION}" "true")"
+if [[ ! "$GLANCE_VERSION" =~ $GLANCE_SEMVER_RE ]]; then
+    print_error "Invalid ${APP_LABEL} version resolved: ${GLANCE_VERSION}"
+    exit 1
+fi
+if ! glance_version_meets_minimum "$GLANCE_VERSION" "$MIN_GLANCE_VERSION"; then
+    print_error "Resolved ${APP_LABEL} version '${GLANCE_VERSION}' is below minimum supported version ${MIN_GLANCE_VERSION}."
+    exit 1
+fi
+
+if [[ -f "${APP_INSTALL_DIR}/.af-version" && ! -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+    write_app_version "${APP_INSTALL_DIR}/.af-version" "$GLANCE_VERSION" --check
+fi
+
+GLANCE_TAG="v${GLANCE_VERSION}"
+GLANCE_ASSET="glance-${GLANCE_ARCH}.tar.gz"
+GLANCE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GLANCE_TAG}/${GLANCE_ASSET}"
+
+WORK_DIR=""
+DL_DIR=""
+TMP_TAR=""
+HASH_TMP_FILE=""
+SECRET_TMP_FILE=""
+CREATED_DIRS_LOG=""
+CREATED_APP_USER=false
+
+glance_cleanup_temp_files() {
+    [[ -n "${WORK_DIR:-}" ]] && rm -rf -- "$WORK_DIR" 2>/dev/null || true
+    [[ -n "${DL_DIR:-}" ]] && rm -rf -- "$DL_DIR" 2>/dev/null || true
+    [[ -n "${TMP_TAR:-}" ]] && rm -f -- "$TMP_TAR" 2>/dev/null || true
+    [[ -n "${HASH_TMP_FILE:-}" ]] && rm -f -- "$HASH_TMP_FILE" 2>/dev/null || true
+    [[ -n "${SECRET_TMP_FILE:-}" ]] && rm -f -- "$SECRET_TMP_FILE" 2>/dev/null || true
+    if [[ -n "${AF_JOB_SCRATCH_DIR:-}" && -d "$AF_JOB_SCRATCH_DIR" && ! -L "$AF_JOB_SCRATCH_DIR" ]]; then
+        rm -rf -- "$AF_JOB_SCRATCH_DIR" 2>/dev/null || true
+    fi
+}
+
+glance_pre_stage_exit() {
+    local status="$1"
+    glance_cleanup_temp_files
+    exit "$status"
+}
+
+glance_rollback_hook() {
+    glance_cleanup_temp_files
+    if [[ -n "${CREATED_DIRS_LOG:-}" && -f "$CREATED_DIRS_LOG" && ! -L "$CREATED_DIRS_LOG" ]]; then
+        local -a _created_entries=()
+        local _entry _kind _dir_path _idx
+        while IFS= read -r _entry; do
+            [[ -n "$_entry" ]] && _created_entries+=("$_entry")
+        done < "$CREATED_DIRS_LOG"
+        for (( _idx=${#_created_entries[@]} - 1; _idx>=0; _idx-- )); do
+            _entry="${_created_entries[$_idx]}"
+            _kind="${_entry%%|*}"
+            _dir_path="${_entry#*|}"
+            [[ -n "$_dir_path" && "$_dir_path" == /* ]] || continue
+            if [[ "$_kind" == "leaf" ]]; then
+                if [[ -e "$_dir_path" || -L "$_dir_path" ]]; then
+                    safe_rm_rf "$_dir_path" || return 1
+                fi
+            elif [[ "$_kind" == "parent" ]]; then
+                if [[ -d "$_dir_path" && ! -L "$_dir_path" ]]; then
+                    case "${_dir_path%/}" in
+                        ""|/|/etc|/opt|/var|/var/lib|/var/www|/home|/usr) ;;
+                        *)
+                            if ! mountpoint -q -- "$_dir_path" 2>/dev/null; then
+                                rmdir -- "$_dir_path" 2>/dev/null || true
+                            fi
+                            ;;
+                    esac
+                fi
+            fi
+        done
+    fi
+    if [[ "${CREATED_APP_USER:-false}" == true ]]; then
+        DELETE_DATA=true purge_system_user "$APP_USER" --keep-home || return 1
+    fi
+}
+
+glance_post_stage_exit() {
+    local status="$1"
+    glance_cleanup_temp_files
+    rollback_app_archive_update "$status"
+}
+
+trap 'glance_pre_stage_exit $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+WORK_DIR="$(mktemp -d "${SCRATCH_BASE}/${PACKAGE_NAME}-work.XXXXXX")"
+chmod 0700 "$WORK_DIR"
+DL_DIR="$(mktemp -d "${SCRATCH_BASE}/${PACKAGE_NAME}-dl.XXXXXX")"
+chmod 0700 "$DL_DIR"
+TMP_TAR="${DL_DIR}/${GLANCE_ASSET}"
+RELEASE_JSON_FILE="${WORK_DIR}/release.json"
+
+report_progress 35 "Fetching ${APP_LABEL} ${GLANCE_VERSION} release digest metadata..."
+if ! af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${GLANCE_TAG}" -o "$RELEASE_JSON_FILE"; then
+    print_error "Failed to fetch GitHub release metadata for ${GITHUB_REPOSITORY} ${GLANCE_TAG} (network error or GitHub API rate limit); refusing unverified download."
+    exit 1
+fi
+if [[ ! -s "$RELEASE_JSON_FILE" ]]; then
+    print_error "Received empty GitHub release metadata for ${GITHUB_REPOSITORY} ${GLANCE_TAG}; refusing unverified download."
+    exit 1
+fi
+
+API_SHA256=""
+if ! API_SHA256="$(python3 -I - "$RELEASE_JSON_FILE" "$GLANCE_URL" "$GLANCE_ASSET" "$GLANCE_TAG" <<'PYEOF'
+import json, re, sys
+
+path, url, name, expected_tag = sys.argv[1:5]
+with open(path, "r", encoding="utf-8") as fh:
+    release = json.load(fh)
+if not isinstance(release, dict):
+    raise SystemExit("Unexpected GitHub release metadata JSON structure")
+if release.get("tag_name") != expected_tag:
+    raise SystemExit(f"GitHub release metadata tag_name mismatch (expected {expected_tag!r})")
+for asset in release.get("assets", []):
+    if not isinstance(asset, dict):
+        continue
+    if asset.get("browser_download_url") == url and asset.get("name") == name:
+        digest = asset.get("digest") or ""
+        if digest:
+            if not isinstance(digest, str) or not digest.startswith("sha256:"):
+                raise SystemExit("Unsupported GitHub release asset digest algorithm")
+            val = digest.removeprefix("sha256:").lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", val):
+                raise SystemExit("Malformed GitHub release asset digest")
+            print(val)
+        break
+PYEOF
+)"; then
+    print_error "Failed to parse or verify GitHub release metadata for ${GLANCE_TAG}."
+    exit 1
+fi
+
+if [[ -z "$API_SHA256" || ! "$API_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    print_error "Missing required SHA-256 GitHub release asset digest for ${GLANCE_ASSET} (${GLANCE_TAG}); refusing unverified download."
+    exit 1
+fi
+
+report_progress 45 "Downloading and verifying ${APP_LABEL} ${GLANCE_VERSION} (${GLANCE_ARCH})..."
+if ! af_logged download_file "$GLANCE_URL" "$TMP_TAR" "$PACKAGE_NAME" "$API_SHA256"; then
+    print_error "Verified download failed for ${GLANCE_URL}"
+    exit 1
+fi
+
+af_validate_tar_archive "$TMP_TAR"
+
+rm -rf -- "$WORK_DIR"
+WORK_DIR=""
+
+af_mkdir_p_0755 "$(dirname "$APP_INSTALL_DIR")"
+
+report_progress 60 "Staging ${APP_LABEL} ${GLANCE_VERSION} and updating configuration..."
+# Call stage_app_archive as a plain statement so errexit remains active inside the helper
+# (e.g., failing immediately if stop_systemd_unit or cp -a of glance.yml fails).
+stage_app_archive "$TMP_TAR" "$APP_INSTALL_DIR" "glance" "" "$SERVICE_NAME" "." "$CONFIG_FILE"
+[[ -n "${DL_DIR:-}" ]] && rm -rf -- "$DL_DIR"
+DL_DIR=""
+TMP_TAR=""
+
+AF_ARCHIVE_ROLLBACK_HOOK="glance_rollback_hook"
+trap 'glance_post_stage_exit $?' EXIT
+CREATED_DIRS_LOG="${AF_ARCHIVE_BACKUP}/created-dirs.log"
+: > "$CREATED_DIRS_LOG"
+chmod 0600 "$CREATED_DIRS_LOG"
+
+chmod 0755 "$APP_INSTALL_DIR" "$APP_BINARY"
+chown -hRP root:root "$APP_INSTALL_DIR"
+queue_app_version "${APP_INSTALL_DIR}/.af-version" "$GLANCE_VERSION"
+
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+    CREATED_APP_USER=true
+fi
+
+# Re-validate managed directories after stopping af-glance and enforce O_NOFOLLOW ownership/modes.
+if ! validate_glance_existing_dirs_no_symlinks "$APP_INSTALL_DIR" "$APP_CONFIG_DIR" "$APP_DATA_DIR" "$APP_ASSETS_DIR"; then
+    print_error "Refusing symlinked or unsafe ${APP_LABEL} directory after service stop."
+    exit 1
+fi
+
+ensure_glance_dirs_safe "$CREATED_DIRS_LOG" \
+    "${APP_CONFIG_DIR}|root|${APP_GROUP}|0750" \
+    "${APP_DATA_DIR}|${APP_USER}|${APP_GROUP}|0750" \
+    "${APP_ASSETS_DIR}|${APP_USER}|${APP_GROUP}|0750"
+
+if [[ "$CONFIG_EXISTED" -eq 0 ]]; then
+    INIT_ADMIN_USER=""
+    if [[ "$SHOULD_SEED_AUTH" -eq 1 ]]; then
+        if ! SECRET_TMP_FILE="$(generate_glance_secret_key_file "$AF_ARCHIVE_BACKUP")"; then
+            unset ADMIN_PASS
+            print_error "Failed to generate valid 64-byte base64 ${APP_LABEL} auth.secret-key."
+            exit 1
+        fi
+        HASH_TMP_FILE="$(mktemp "${AF_ARCHIVE_BACKUP}/.af-pwhash.XXXXXX")"
+        chmod 0600 "$HASH_TMP_FILE"
+        if ! printf '%s' "$ADMIN_PASS" | hash_glance_password > "$HASH_TMP_FILE"; then
+            unset ADMIN_PASS
+            rm -f -- "$HASH_TMP_FILE" "$SECRET_TMP_FILE"
+            HASH_TMP_FILE=""
+            SECRET_TMP_FILE=""
+            print_error "Failed to hash initial ${APP_LABEL} admin password."
+            exit 1
+        fi
+        unset ADMIN_PASS
+        INIT_ADMIN_USER="$EFFECTIVE_ADMIN_USER"
+    else
+        unset ADMIN_PASS
+    fi
+
+    if ! write_glance_initial_config \
+        "$CONFIG_FILE" root "$APP_GROUP" 0640 \
+        "$BIND_HOST" "$APP_PORT" "$SERVER_PROXIED" "$APP_ASSETS_DIR" \
+        "$INIT_ADMIN_USER" "${SECRET_TMP_FILE:-}" "${HASH_TMP_FILE:-}"; then
+        [[ -n "${HASH_TMP_FILE:-}" ]] && rm -f -- "$HASH_TMP_FILE"
+        [[ -n "${SECRET_TMP_FILE:-}" ]] && rm -f -- "$SECRET_TMP_FILE"
+        HASH_TMP_FILE=""
+        SECRET_TMP_FILE=""
+        print_error "Failed to write initial ${APP_LABEL} configuration to ${CONFIG_FILE}."
+        exit 1
+    fi
+    [[ -n "${HASH_TMP_FILE:-}" ]] && rm -f -- "$HASH_TMP_FILE"
+    [[ -n "${SECRET_TMP_FILE:-}" ]] && rm -f -- "$SECRET_TMP_FILE"
+    HASH_TMP_FILE=""
+    SECRET_TMP_FILE=""
+else
+    PATCH_HOST=""
+    PATCH_PORT=""
+    PATCH_PROXIED=""
+    PATCH_USER=""
+    if [[ "$NEED_HOST_PATCH" -eq 1 ]]; then
+        if [[ "$WRITE_MISSING_HOST" -eq 1 ]]; then
+            log_info "Setting missing server.host to ${BIND_HOST} in ${CONFIG_FILE}."
+        elif [[ "$REWRITE_WILDCARD_HOST" -eq 1 ]]; then
+            print_warn "Rewriting wildcard ${APP_LABEL} server.host ('${CONFIGURED_HOST:-<empty>}') in ${CONFIG_FILE} to ${BIND_HOST} (set AF_BIND_ADDRESS explicitly to override)."
+        elif [[ "$REPAIR_UNBRACKETED_IPV6_HOST" -eq 1 ]]; then
+            print_warn "Repairing unbracketed IPv6 ${APP_LABEL} server.host in ${CONFIG_FILE} to ${BIND_HOST}."
+        fi
+        PATCH_HOST="$BIND_HOST"
+    fi
+    if [[ "$NEED_PORT_PATCH" -eq 1 ]]; then
+        PATCH_PORT="$APP_PORT"
+    fi
+    if [[ "$NEED_PROXIED_PATCH" -eq 1 ]]; then
+        PATCH_PROXIED="$PATCH_PROXIED_VAL"
+    fi
+    if [[ "$SHOULD_ROTATE_PW" -eq 1 ]]; then
+        HASH_TMP_FILE="$(mktemp "${AF_ARCHIVE_BACKUP}/.af-pwhash.XXXXXX")"
+        chmod 0600 "$HASH_TMP_FILE"
+        if ! printf '%s' "$ROTATE_PASS" | hash_glance_password > "$HASH_TMP_FILE"; then
+            unset ROTATE_PASS
+            rm -f -- "$HASH_TMP_FILE"
+            HASH_TMP_FILE=""
+            print_error "Failed to hash rotated ${APP_LABEL} password for '${ROTATE_USER}'."
+            exit 1
+        fi
+        unset ROTATE_PASS
+        PATCH_USER="$ROTATE_USER"
+    else
+        unset ROTATE_PASS
+    fi
+    if [[ "$SHOULD_ROTATE_SECRET_KEY" -eq 1 ]]; then
+        if ! SECRET_TMP_FILE="$(generate_glance_secret_key_file "$AF_ARCHIVE_BACKUP")"; then
+            [[ -n "${HASH_TMP_FILE:-}" ]] && rm -f -- "$HASH_TMP_FILE"
+            HASH_TMP_FILE=""
+            print_error "Failed to generate rotated 64-byte base64 ${APP_LABEL} auth.secret-key."
+            exit 1
+        fi
+    fi
+
+    if [[ -n "$PATCH_HOST" || -n "$PATCH_PORT" || -n "$PATCH_PROXIED" || -n "$PATCH_USER" || -n "$SECRET_TMP_FILE" ]]; then
+        if ! patch_glance_config_safe "$CONFIG_FILE" "$PATCH_HOST" "$PATCH_PORT" "$PATCH_PROXIED" "$PATCH_USER" "${HASH_TMP_FILE:-}" "${SECRET_TMP_FILE:-}"; then
+            [[ -n "${HASH_TMP_FILE:-}" ]] && rm -f -- "$HASH_TMP_FILE"
+            [[ -n "${SECRET_TMP_FILE:-}" ]] && rm -f -- "$SECRET_TMP_FILE"
+            HASH_TMP_FILE=""
+            SECRET_TMP_FILE=""
+            print_warn "Refusing to overwrite ${CONFIG_FILE} because its YAML structure could not be safely patched."
+            print_error "Failed to patch ${CONFIG_FILE}."
+            exit 1
+        fi
+        if [[ -n "${HASH_TMP_FILE:-}" ]]; then
+            rm -f -- "$HASH_TMP_FILE"
+            HASH_TMP_FILE=""
+        fi
+        if [[ -n "${SECRET_TMP_FILE:-}" ]]; then
+            rm -f -- "$SECRET_TMP_FILE"
+            SECRET_TMP_FILE=""
+            log_info "Rotated ${APP_LABEL} auth.secret-key in ${CONFIG_FILE}."
+        fi
+        if [[ -n "$PATCH_USER" ]]; then
+            log_info "Rotated ${APP_LABEL} password hash for user '${PATCH_USER}' in ${CONFIG_FILE}."
+        fi
+    fi
+fi
+
+ensure_glance_file_perms_safe "$CONFIG_FILE" root "$APP_GROUP" 0640
+
+if ! POST_CFG_META="$(read_glance_config_metadata "$CONFIG_FILE")"; then
+    print_error "Failed to read effective ${APP_LABEL} configuration from ${CONFIG_FILE}."
+    exit 1
+fi
+{
+    IFS= read -r EFFECTIVE_PORT || true
+    IFS= read -r _unused_port_expr || true
+    IFS= read -r EFFECTIVE_HOST || true
+    IFS= read -r _unused_host_present || true
+    IFS= read -r _unused_host_wildcard || true
+    IFS= read -r EFFECTIVE_HOST_IS_EXPR || true
+    IFS= read -r _unused_host_needs_brackets || true
+    IFS= read -r _unused_proxied || true
+    IFS= read -r EFFECTIVE_ASSETS_PATH || true
+    IFS= read -r _unused_has_auth_section || true
+    IFS= read -r _unused_has_auth || true
+    IFS= read -r _unused_users || true
+    IFS= read -r _unused_srv_flow || true
+    IFS= read -r _unused_auth_flow || true
+    IFS= read -r _unused_flow_users || true
+    IFS= read -r _unused_srv_inc || true
+    IFS= read -r _unused_auth_inc || true
+    IFS= read -r POST_HAS_ENV_EXPR || true
+    IFS= read -r _unused_host_block || true
+    IFS= read -r _unused_port_block || true
+    IFS= read -r _unused_proxied_block || true
+    IFS= read -r _unused_secret_block || true
+    IFS= read -r _unused_pw_block_users || true
+    IFS= read -r POST_HAS_ANY_INCLUDE || true
+} <<< "$POST_CFG_META"
+unset POST_CFG_META
+
+report_progress 72 "Validating ${APP_LABEL} configuration with config:validate..."
+SKIP_CONFIG_VALIDATE=0
+if [[ "${POST_HAS_ENV_EXPR:-0}" -eq 1 ]]; then
+    SKIP_CONFIG_VALIDATE=1
+fi
+
+if [[ "${POST_HAS_ANY_INCLUDE:-0}" -eq 1 ]]; then
+    # Upstream resolves !include:/$include: first, then substitutes ${...} (including comments).
+    # Run `glance config:print` under `timeout -k5 60` as the glance user with env -i,
+    # inspect its output strictly in memory (never disk/logs) for:
+    #   (a) unescaped ${...} env expressions (skip config:validate if present),
+    #   (b) effective server.host / server.port / server.proxied / server.assets-path policy.
+    INCLUDE_SCAN_OUT=""
+    INCLUDE_SCAN_RC=0
+    INCLUDE_SCAN_OUT="$(
+        python3 -I - "$APP_USER" "$APP_DATA_DIR" "$APP_BINARY" "$CONFIG_FILE" "$APP_PORT" "$ALLOW_DIRECT_BIND" 2>&1 <<'PYEOF'
+import ipaddress, pathlib, posixpath, re, subprocess, sys
+
+app_user, app_data_dir, app_binary, config_file, expected_port, allow_direct_s = sys.argv[1:7]
+allow_direct = allow_direct_s == "1"
+
+def _redact_first_line(text):
+    for raw_ln in text.split("\n"):
+        ln = raw_ln.replace("\r", "").strip()
+        if ln:
+            ln = re.sub(
+                r"((?:secret-key|password-hash|password)[ \t]*:[ \t]*).*",
+                r"\1[REDACTED]",
+                ln,
+                flags=re.IGNORECASE,
+            )
+            return ln[:240]
+    return ""
+
+try:
+    proc = subprocess.run(
+        [
+            "timeout", "-k5", "60",
+            "runuser", "-u", app_user, "--",
+            "env", "-i",
+            f"HOME={app_data_dir}",
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+            "LC_ALL=C",
+            app_binary, "--config", config_file, "config:print",
+        ],
+        cwd=app_data_dir,
+        capture_output=True,
+        timeout=75,
+        check=False,
+    )
+except subprocess.TimeoutExpired:
+    sys.stderr.write("config:print timed out after 60s\n")
+    raise SystemExit(20)
+except OSError as exc:
+    sys.stderr.write(f"failed to execute config:print: {exc}\n")
+    raise SystemExit(20)
+
+if proc.returncode != 0:
+    if proc.returncode in (124, 137):
+        sys.stderr.write("config:print timed out after 60s\n")
+    else:
+        first_err = _redact_first_line(
+            proc.stderr.decode("utf-8", errors="ignore") + "\n" + proc.stdout.decode("utf-8", errors="ignore")
+        )
+        if first_err:
+            sys.stderr.write(f"config:print failed (rc {proc.returncode}): {first_err}\n")
+        else:
+            sys.stderr.write(f"config:print failed with exit code {proc.returncode}\n")
+    raise SystemExit(20)
+
+resolved = proc.stdout.decode("utf-8", errors="ignore")
+env_expr_re = re.compile(r"(^|[^\\])\$\{", re.MULTILINE)
+has_env_expr = "1" if env_expr_re.search(resolved) else "0"
+
+try:
+    import yaml
+except ImportError:
+    sys.stderr.write("PyYAML is required to validate expanded Glance configuration from includes\n")
+    raise SystemExit(21)
+
+try:
+    doc = yaml.safe_load(resolved)
+except yaml.YAMLError:
+    # Never echo YAML parser exception text because resolved config may contain secrets.
+    sys.stderr.write("Expanded Glance configuration from config:print is not valid YAML\n")
+    raise SystemExit(21)
+
+if not isinstance(doc, dict):
+    sys.stderr.write("Expanded Glance configuration from config:print must be a YAML mapping\n")
+    raise SystemExit(21)
+
+srv = doc.get("server")
+if srv is None:
+    srv = {}
+elif not isinstance(srv, dict):
+    sys.stderr.write("Expanded Glance 'server' section from included configuration must be a YAML mapping\n")
+    raise SystemExit(21)
+
+raw_port = srv.get("port")
+eff_port_is_expr = "0"
+eff_port = ""
+if raw_port is None or raw_port == "":
+    # Upstream Glance defaults server.port to 8080 when omitted.
+    eff_port = "8080"
+    if eff_port != expected_port:
+        sys.stderr.write(
+            f"Effective server.port (default 8080) from included configuration does not match expected port {expected_port}; "
+            f"set 'port: {expected_port}' in your included config or pass AF_APP_PORT=8080 (includes cannot be patched automatically)\n"
+        )
+        raise SystemExit(22)
+elif isinstance(raw_port, bool) or not isinstance(raw_port, (int, str)):
+    sys.stderr.write("Expanded Glance server.port in included configuration has an invalid type\n")
+    raise SystemExit(22)
+else:
+    port_s = str(raw_port).strip()
+    if env_expr_re.search(port_s):
+        eff_port_is_expr = "1"
+        eff_port = expected_port
+    else:
+        if not port_s.isdecimal() or not (1024 <= int(port_s) <= 65535):
+            sys.stderr.write(
+                f"Invalid effective server.port ({port_s!r}) in included configuration (must be 1024-65535; includes cannot be patched automatically)\n"
+            )
+            raise SystemExit(22)
+        eff_port = str(int(port_s))
+        if eff_port != expected_port:
+            sys.stderr.write(
+                f"Effective server.port ({eff_port}) from included configuration does not match expected port {expected_port}; "
+                f"update server.port in your included file or pass AF_APP_PORT={eff_port} (includes cannot be patched automatically)\n"
+            )
+            raise SystemExit(22)
+
+raw_host = srv.get("host")
+eff_host_is_expr = "0"
+eff_host = ""
+eff_host_class = "gateway"
+eff_host_is_loopback = "0"
+
+if raw_host is None or (isinstance(raw_host, str) and raw_host.strip() == ""):
+    # Upstream Glance defaults empty server.host to wildcard all interfaces (gateway-reachable, non-loopback).
+    eff_host = "*"
+    eff_host_class = "gateway"
+    eff_host_is_loopback = "0"
+elif isinstance(raw_host, bool) or not isinstance(raw_host, (str, int, float)):
+    sys.stderr.write("Expanded Glance server.host in included configuration has an invalid type\n")
+    raise SystemExit(22)
+else:
+    host_s = str(raw_host).strip()
+    if env_expr_re.search(host_s):
+        eff_host_is_expr = "1"
+        eff_host = host_s
+        eff_host_class = "expr"
+        eff_host_is_loopback = "1"
+    elif host_s == "*":
+        eff_host = "*"
+        eff_host_class = "gateway"
+        eff_host_is_loopback = "0"
+    elif host_s.lower() == "localhost":
+        eff_host = "localhost"
+        eff_host_class = "gateway"
+        eff_host_is_loopback = "1"
+    else:
+        if "%" in host_s or any(ord(c) < 32 or ord(c) >= 127 or c.isspace() for c in host_s):
+            sys.stderr.write(
+                f"Invalid effective server.host ({host_s!r}) in included configuration; "
+                "update server.host in your included file (includes cannot be patched automatically)\n"
+            )
+            raise SystemExit(22)
+        if host_s.startswith("[") or host_s.endswith("]"):
+            if not (host_s.startswith("[") and host_s.endswith("]")):
+                sys.stderr.write(
+                    f"Malformed bracketed effective server.host ({host_s!r}) in included configuration; "
+                    "update server.host in your included file (includes cannot be patched automatically)\n"
+                )
+                raise SystemExit(22)
+            try:
+                addr = ipaddress.IPv6Address(host_s[1:-1])
+            except ValueError:
+                sys.stderr.write(
+                    f"Invalid IPv6 effective server.host ({host_s!r}) in included configuration; "
+                    "update server.host in your included file (includes cannot be patched automatically)\n"
+                )
+                raise SystemExit(22)
+            eff_host = f"[{addr.compressed}]"
+        else:
+            try:
+                addr = ipaddress.ip_address(host_s)
+            except ValueError:
+                sys.stderr.write(
+                    f"Refusing effective server.host ({host_s!r}) from included configuration: "
+                    "hostnames are not supported; set server.host to 127.0.0.1, localhost, [::ffff:127.0.0.1], 0.0.0.0, or [::] in your included file (includes cannot be patched automatically)\n"
+                )
+                raise SystemExit(22)
+            if addr.version == 6:
+                sys.stderr.write(
+                    f"Refusing unbracketed IPv6 effective server.host ({host_s!r}) from included configuration: "
+                    f"Glance requires bracketed IPv6 syntax ([{addr.compressed}]); update your included file (includes cannot be patched automatically)\n"
+                )
+                raise SystemExit(22)
+            eff_host = addr.compressed
+
+        mapped = getattr(addr, "ipv4_mapped", None) or addr
+        eff_host_is_loopback = "1" if mapped.is_loopback else "0"
+        if mapped == ipaddress.IPv4Address("127.0.0.1") or mapped.is_unspecified:
+            eff_host_class = "gateway"
+        else:
+            eff_host_class = "direct"
+
+if eff_host_class == "direct" and not allow_direct:
+    sys.stderr.write(
+        f"Refusing gateway-unreachable effective server.host ({eff_host!r}) from included configuration: "
+        f"AetherFlow's Apache gateway always proxies to 127.0.0.1:{expected_port}. "
+        "Update server.host in your included file to 127.0.0.1, localhost, [::ffff:127.0.0.1], 0.0.0.0, or [::] "
+        "(or set AF_GLANCE_ALLOW_DIRECT_BIND=1 in a direct CLI run; includes cannot be patched automatically)\n"
+    )
+    raise SystemExit(22)
+
+raw_proxied = srv.get("proxied")
+eff_proxied = ""
+if raw_proxied is not None and raw_proxied != "":
+    if isinstance(raw_proxied, bool):
+        eff_proxied = "true" if raw_proxied else "false"
+    elif isinstance(raw_proxied, (str, int)):
+        rp = str(raw_proxied).strip().lower()
+        if rp in ("true", "yes", "on", "1"):
+            eff_proxied = "true"
+        elif rp in ("false", "no", "off", "0"):
+            eff_proxied = "false"
+
+if eff_host_is_expr == "0" and eff_host_is_loopback == "0":
+    if eff_proxied != "false":
+        shown_host = eff_host if eff_host != "*" else "<empty/wildcard>"
+        sys.stderr.write(
+            f"Refusing non-loopback effective server.host ({shown_host}) from included configuration without server.proxied: false: "
+            "trusting X-Forwarded-For on a non-loopback bind allows bypassing Glance's login rate limiter. "
+            "Set 'proxied: false' in your included configuration file (includes cannot be patched automatically)\n"
+        )
+        raise SystemExit(22)
+
+eff_assets = ""
+raw_assets = srv.get("assets-path")
+if isinstance(raw_assets, str):
+    ra = raw_assets.strip()
+    if ra and not env_expr_re.search(ra) and not any(ord(c) < 32 or c.isspace() for c in ra):
+        ap = pathlib.PurePosixPath(ra)
+        if ap.is_absolute() and ".." not in ap.parts:
+            eff_assets = posixpath.normpath(ra)
+
+for val in (has_env_expr, eff_host, eff_host_is_expr, eff_host_class, eff_host_is_loopback, eff_port, eff_port_is_expr, eff_proxied, eff_assets):
+    if any(c in val for c in "\r\n\0"):
+        sys.stderr.write("Invalid control character in expanded Glance server configuration\n")
+        raise SystemExit(21)
+    print(val)
+PYEOF
+    )" || INCLUDE_SCAN_RC=$?
+
+    if [[ "$INCLUDE_SCAN_RC" -eq 20 ]]; then
+        print_error "Refusing ${APP_LABEL} configuration: failed to expand includes via config:print (rc 20): ${INCLUDE_SCAN_OUT:-config:print failed or timed out}."
+        exit 1
+    elif [[ "$INCLUDE_SCAN_RC" -ne 0 ]]; then
+        print_error "${INCLUDE_SCAN_OUT:-Refusing ${APP_LABEL} included configuration: expanded server.* settings violate policy or are invalid (includes cannot be patched automatically).}"
+        exit 1
+    fi
+
+    INC_HAS_ENV_EXPR="0"
+    INC_EFF_HOST=""
+    INC_EFF_HOST_IS_EXPR="0"
+    INC_EFF_HOST_CLASS=""
+    INC_EFF_HOST_IS_LOOPBACK="1"
+    INC_EFF_PORT=""
+    INC_EFF_PORT_IS_EXPR="0"
+    INC_EFF_PROXIED=""
+    INC_EFF_ASSETS=""
+    {
+        IFS= read -r INC_HAS_ENV_EXPR || true
+        IFS= read -r INC_EFF_HOST || true
+        IFS= read -r INC_EFF_HOST_IS_EXPR || true
+        IFS= read -r INC_EFF_HOST_CLASS || true
+        IFS= read -r INC_EFF_HOST_IS_LOOPBACK || true
+        IFS= read -r INC_EFF_PORT || true
+        IFS= read -r INC_EFF_PORT_IS_EXPR || true
+        IFS= read -r INC_EFF_PROXIED || true
+        IFS= read -r INC_EFF_ASSETS || true
+    } <<< "$INCLUDE_SCAN_OUT"
+    unset INCLUDE_SCAN_OUT
+
+    if [[ "$INC_HAS_ENV_EXPR" == "1" ]]; then
+        SKIP_CONFIG_VALIDATE=1
+    fi
+    if [[ -n "$INC_EFF_HOST" ]]; then
+        EFFECTIVE_HOST="$INC_EFF_HOST"
+    fi
+    EFFECTIVE_HOST_IS_EXPR="$INC_EFF_HOST_IS_EXPR"
+    if [[ -n "$INC_EFF_PORT" ]]; then
+        EFFECTIVE_PORT="$INC_EFF_PORT"
+    fi
+    if [[ -n "$INC_EFF_ASSETS" ]]; then
+        EFFECTIVE_ASSETS_PATH="$INC_EFF_ASSETS"
+    fi
+    if [[ "$INC_EFF_HOST_IS_EXPR" == "1" && "${CONFIGURED_HOST_IS_EXPR:-0}" -eq 0 ]]; then
+        print_warn "${APP_LABEL} effective server.host from included configuration uses an environment variable expression ('${INC_EFF_HOST}'); gateway reachability and server.proxied policies cannot be statically evaluated — ensure it resolves to 127.0.0.1 (or set server.proxied: false if non-loopback)."
+    elif [[ "$INC_EFF_HOST_CLASS" == "direct" && "${DIRECT_BIND_WARNED:-0}" -eq 0 ]]; then
+        DIRECT_BIND_WARNED=1
+        print_warn "${APP_LABEL} direct bind '${EFFECTIVE_HOST}:${APP_PORT}' from included configuration enabled via AF_GLANCE_ALLOW_DIRECT_BIND=1: AetherFlow's Apache gateway proxies to 127.0.0.1:${APP_PORT} and will NOT work for this bind, and 127.0.0.1:${APP_PORT} must stay free (no other process may listen on 127.0.0.1:${APP_PORT})."
+    fi
+    if [[ "$INC_EFF_HOST_IS_EXPR" == "0" && "$INC_EFF_HOST_IS_LOOPBACK" == "0" && "${BIND_IS_LOOPBACK:-1}" -eq 1 ]]; then
+        print_warn "${APP_LABEL} effective server.host '${EFFECTIVE_HOST}:${APP_PORT}' from included configuration is non-loopback (directly exposed; server.proxied is false)."
+    fi
+fi
+
+if [[ "$SKIP_CONFIG_VALIDATE" -eq 1 ]]; then
+    print_warn "Skipping ${APP_LABEL} config:validate because ${CONFIG_FILE} (or an included file) references environment variables (\${...}); startup readiness and rollback will validate the live service."
+else
+    VALIDATE_OUT=""
+    VALIDATE_RC=0
+    VALIDATE_OUT="$(
+        cd "$APP_DATA_DIR" && timeout -k5 60 runuser -u "$APP_USER" -- env -i \
+            "HOME=${APP_DATA_DIR}" \
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin" \
+            "LC_ALL=C" \
+            "$APP_BINARY" --config "$CONFIG_FILE" config:validate 2>&1
+    )" || VALIDATE_RC=$?
+    if [[ "$VALIDATE_RC" -ne 0 ]]; then
+        if [[ "$VALIDATE_RC" -eq 124 || "$VALIDATE_RC" -eq 137 ]]; then
+            print_error "${APP_LABEL} configuration validation timed out after 60s (${APP_BINARY} --config ${CONFIG_FILE} config:validate)."
+            exit 1
+        fi
+        VALIDATE_FIRST_LINE=""
+        while IFS= read -r _vline; do
+            _vline="${_vline//$'\r'/}"
+            if [[ -n "${_vline//[[:space:]]/}" ]]; then
+                VALIDATE_FIRST_LINE="$_vline"
+                break
+            fi
+        done <<< "$VALIDATE_OUT"
+        if [[ -n "$VALIDATE_FIRST_LINE" ]]; then
+            VALIDATE_FIRST_LINE="$(printf '%s' "$VALIDATE_FIRST_LINE" | sed -E 's/((secret-key|password-hash|password)[[:space:]]*:[[:space:]]*).*/\1[REDACTED]/I')"
+            VALIDATE_FIRST_LINE="${VALIDATE_FIRST_LINE:0:240}"
+            print_error "${APP_LABEL} configuration validation failed (${APP_BINARY} --config ${CONFIG_FILE} config:validate): ${VALIDATE_FIRST_LINE}"
+        else
+            print_error "${APP_LABEL} configuration validation failed (${APP_BINARY} --config ${CONFIG_FILE} config:validate)."
+        fi
+        exit 1
+    fi
+fi
+
+EFFECTIVE_PORT="${EFFECTIVE_PORT:-$APP_PORT}"
+EFFECTIVE_HOST="${EFFECTIVE_HOST:-$BIND_HOST}"
+APP_PORT="$EFFECTIVE_PORT"
+export AF_APP_PORT="$APP_PORT"
+
+PROBE_HOST="$(glance_compute_probe_host "$EFFECTIVE_HOST" "${EFFECTIVE_HOST_IS_EXPR:-0}")"
+PROBE_CONNECT_ADDR="${PROBE_HOST#[}"
+PROBE_CONNECT_ADDR="${PROBE_CONNECT_ADDR%]}"
+
+READ_ONLY_PATHS="$APP_CONFIG_DIR"
+if [[ -n "$EFFECTIVE_ASSETS_PATH" \
+    && "$EFFECTIVE_ASSETS_PATH" != "$APP_DATA_DIR" \
+    && "$EFFECTIVE_ASSETS_PATH" != "${APP_DATA_DIR}/"* \
+    && "$EFFECTIVE_ASSETS_PATH" != "$APP_CONFIG_DIR" \
+    && "$EFFECTIVE_ASSETS_PATH" != "${APP_CONFIG_DIR}/"* ]]; then
+    if validate_glance_existing_dirs_no_symlinks "$EFFECTIVE_ASSETS_PATH"; then
+        READ_ONLY_PATHS="${READ_ONLY_PATHS} ${EFFECTIVE_ASSETS_PATH}"
+    fi
+fi
+
+report_progress 80 "Configuring and starting ${SERVICE_NAME}.service on ${EFFECTIVE_HOST}:${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=${APP_LABEL} Self-Hosted Dashboard (AetherFlow Managed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_GROUP}
+WorkingDirectory=${APP_DATA_DIR}
+Environment=HOME=${APP_DATA_DIR}
+ExecStart=${APP_BINARY} --config ${CONFIG_FILE}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+MemoryDenyWriteExecute=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+DevicePolicy=closed
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=${APP_DATA_DIR}
+ReadOnlyPaths=${READ_ONLY_PATHS}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Refuse to start if a foreign process already owns the target port (or loopback for non-loopback binds).
+refuse_foreign_glance_listener "${SERVICE_NAME}.service" "$APP_PORT" "$EFFECTIVE_HOST" "$PROBE_CONNECT_ADDR" "${EFFECTIVE_HOST_IS_EXPR:-0}"
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+if [[ "$PROBE_HOST" == "127.0.0.1" ]]; then
+    READINESS_TARGET="/api/healthz"
+else
+    READINESS_TARGET="http://${PROBE_HOST}:${APP_PORT}/api/healthz"
+fi
+
+report_progress 90 "Waiting for ${APP_LABEL} readiness..."
+AF_EMIT_READINESS_RECORD=0 wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET" "$READINESS_ATTEMPTS"
+glance_verify_listener_owned "${SERVICE_NAME}.service" "$APP_PORT" "$EFFECTIVE_HOST" "$PROBE_CONNECT_ADDR" "${EFFECTIVE_HOST_IS_EXPR:-0}" "readiness verification"
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET"
+glance_verify_listener_owned "${SERVICE_NAME}.service" "$APP_PORT" "$EFFECTIVE_HOST" "$PROBE_CONNECT_ADDR" "${EFFECTIVE_HOST_IS_EXPR:-0}" "lock publication"
+
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+glance_cleanup_temp_files
+[[ -n "${CREATED_DIRS_LOG:-}" ]] && rm -f -- "$CREATED_DIRS_LOG"
+WORK_DIR=""
+DL_DIR=""
+TMP_TAR=""
+HASH_TMP_FILE=""
+SECRET_TMP_FILE=""
+CREATED_DIRS_LOG=""
+AF_JOB_SCRATCH_DIR=""
+
+if [[ "$SHOULD_SEED_AUTH" -eq 1 ]]; then
+    report_progress 100 "${APP_LABEL} installed on ${EFFECTIVE_HOST}:${APP_PORT} (admin user: ${EFFECTIVE_ADMIN_USER})."
+else
+    report_progress 100 "${APP_LABEL} installed on ${EFFECTIVE_HOST}:${APP_PORT}."
+fi
+log_info "${PACKAGE_NAME} (${GLANCE_VERSION}) installation complete."

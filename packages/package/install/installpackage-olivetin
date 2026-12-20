@@ -1,0 +1,2000 @@
+#!/bin/bash
+# AetherFlow Package Installer: OliveTin
+# Default Port: 8463
+# Systemd Unit: af-olivetin.service
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="olivetin"
+SERVICE_NAME="af-olivetin"
+APP_LABEL="OliveTin"
+APP_USER="olivetin"
+APP_GROUP="olivetin"
+APP_INSTALL_DIR="/opt/olivetin"
+APP_BINARY="${APP_INSTALL_DIR}/OliveTin"
+APP_WEBUI_DIR="${APP_INSTALL_DIR}/webui"
+APP_DATA_DIR="/var/lib/olivetin"
+APP_LOGS_DIR="${APP_DATA_DIR}/logs"
+APP_LOGS_RESULTS_DIR="${APP_LOGS_DIR}/results"
+APP_LOGS_OUTPUT_DIR="${APP_LOGS_DIR}/output"
+SESSIONS_TARGET_FILE="${APP_DATA_DIR}/sessions.yaml"
+CONFIG_DIR="/etc/olivetin"
+CONFIG_FILE="${CONFIG_DIR}/config.yaml"
+SESSIONS_LINK="${CONFIG_DIR}/sessions.yaml"
+CUSTOM_WEBUI_DIR="${CONFIG_DIR}/custom-webui"
+CUSTOM_THEMES_DIR="${CUSTOM_WEBUI_DIR}/themes"
+ACCOUNT_MARKER="${CONFIG_DIR}/.af-account-created"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+GITHUB_REPOSITORY="OliveTin/OliveTin"
+OLIVETIN_FALLBACK_VERSION="3000.24.1"
+OLIVETIN_MAJOR_PREFIX="3000."
+
+ACTION="${AF_PACKAGE_ACTION:-install}"
+EXPLICIT_APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+EXPLICIT_BIND_HOST="${AF_BIND_ADDRESS:-}"
+READINESS_ATTEMPTS="${AF_OLIVETIN_READINESS_ATTEMPTS:-30}"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# --- Safe helper functions (O_NOFOLLOW, YAML-aware, no secrets in argv/env) ---
+
+normalize_olivetin_bind_host() {
+    python3 -I - "$1" <<'PYEOF'
+import ipaddress, re, sys
+
+raw = sys.argv[1]
+if not raw or any(ord(c) < 32 or c.isspace() for c in raw):
+    raise SystemExit("empty or whitespace")
+
+if raw.startswith("[") or raw.endswith("]"):
+    if not (raw.startswith("[") and raw.endswith("]")):
+        raise SystemExit("unbalanced brackets")
+    inner = raw[1:-1]
+    try:
+        addr = ipaddress.IPv6Address(inner)
+    except ValueError:
+        raise SystemExit("bracketed address must be a valid IPv6 literal")
+    print(addr.compressed)
+    raise SystemExit(0)
+
+try:
+    addr = ipaddress.ip_address(raw)
+    print(addr.compressed)
+    raise SystemExit(0)
+except ValueError:
+    pass
+
+if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", raw) and len(raw) <= 253:
+    print(raw)
+    raise SystemExit(0)
+
+raise SystemExit("invalid bind host")
+PYEOF
+}
+
+format_olivetin_listen_addr() {
+    local host="$1" port="$2"
+    if [[ -z "$host" ]]; then
+        printf ':%s\n' "$port"
+    elif [[ "$host" == *:* && "$host" != \[*\] ]]; then
+        printf '[%s]:%s\n' "$host" "$port"
+    else
+        printf '%s:%s\n' "$host" "$port"
+    fi
+}
+
+is_olivetin_wildcard_host() {
+    # Any spelling Go treats as "all interfaces": empty, '*', 0.0.0.0, ::, ::0, [::],
+    # 0:0:0:0:0:0:0:0 and IPv4-mapped ::ffff:0.0.0.0.
+    local host="${1#[}"
+    host="${host%]}"
+    case "$host" in
+        ""|"*") return 0 ;;
+    esac
+    python3 -I -c '
+import ipaddress, sys
+try:
+    addr = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+mapped = getattr(addr, "ipv4_mapped", None)
+sys.exit(0 if addr.is_unspecified or (mapped is not None and mapped.is_unspecified) else 1)
+' "$host"
+}
+
+validate_olivetin_existing_dirs_no_symlinks() {
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, sys
+
+for raw_path in sys.argv[1:]:
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"Invalid managed directory path: {raw_path}\n")
+        raise SystemExit(1)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in p.parts[1:]:
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at managed path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+validate_olivetin_sessions_link_preflight() {
+    python3 -I - "$1" "$2" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+link_path, expected_target = sys.argv[1:3]
+p = pathlib.PurePosixPath(link_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    sys.stderr.write(f"Invalid sessions link path: {link_path}\n")
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        try:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            raise SystemExit(0)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"Refusing symlink or non-directory ancestor for {link_path}\n")
+                raise SystemExit(1)
+            raise
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        st = os.stat(p.name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    if stat.S_ISLNK(st.st_mode):
+        actual_target = os.readlink(p.name, dir_fd=dir_fd)
+        if actual_target != expected_target:
+            sys.stderr.write(f"Refusing unexpected symlink at {link_path} -> {actual_target} (expected {expected_target})\n")
+            raise SystemExit(1)
+    elif not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        sys.stderr.write(f"Refusing non-regular or hardlinked file at {link_path}\n")
+        raise SystemExit(1)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+ensure_olivetin_dirs_safe() {
+    # Args: "<path>|<owner>|<group>|<octal_mode>"
+    python3 -I - "$@" <<'PYEOF'
+import errno, grp, os, pathlib, pwd, stat, sys
+
+is_root = os.geteuid() == 0
+
+for spec in sys.argv[1:]:
+    raw_path, owner, group, mode_str = spec.split("|", 3)
+    mode = int(mode_str, 8)
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"Invalid managed directory path: {raw_path}\n")
+        raise SystemExit(1)
+    uid = pwd.getpwnam(owner).pw_uid if is_root else -1
+    gid = grp.getgrnam(group).gr_gid if is_root else -1
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parts = p.parts[1:]
+        for idx, comp in enumerate(parts):
+            is_leaf = idx == len(parts) - 1
+            try:
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                create_mode = mode if is_leaf else 0o755
+                os.mkdir(comp, create_mode, dir_fd=fd)
+                child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"Refusing symlink or non-directory at managed path: {raw_path}\n")
+                    raise SystemExit(1)
+                raise
+            os.close(fd)
+            fd = child
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.stderr.write(f"Managed path is not a directory: {raw_path}\n")
+            raise SystemExit(1)
+        if is_root:
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+PYEOF
+}
+
+ensure_olivetin_file_perms_safe() {
+    # Args: "<path>" "<owner>" "<group>" "<octal_mode>"
+    python3 -I - "$1" "$2" "$3" "$4" <<'PYEOF'
+import grp, os, pathlib, pwd, stat, sys
+
+raw_path, owner, group, mode_str = sys.argv[1:5]
+mode = int(mode_str, 8)
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    sys.stderr.write(f"Invalid managed file path: {raw_path}\n")
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    fd = os.open(p.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            sys.stderr.write(f"Refusing non-regular or hardlinked file: {raw_path}\n")
+            raise SystemExit(1)
+        if os.geteuid() == 0:
+            uid = pwd.getpwnam(owner).pw_uid
+            gid = grp.getgrnam(group).gr_gid
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+write_olivetin_file_from_stdin() {
+    # Args: "<path>" "<owner>" "<group>" "<octal_mode>"
+    # Reads file content from stdin so secrets never appear in argv or env.
+    python3 -I -c '
+import contextlib, grp, os, pathlib, pwd, secrets, stat, sys
+
+raw_path, owner, group, mode_str = sys.argv[1:5]
+mode = int(mode_str, 8)
+content = sys.stdin.buffer.read()
+p = pathlib.PurePosixPath(raw_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    sys.stderr.write(f"Invalid managed file path: {raw_path}\n")
+    raise SystemExit(1)
+
+is_root = os.geteuid() == 0
+uid = pwd.getpwnam(owner).pw_uid if is_root else -1
+gid = grp.getgrnam(group).gr_gid if is_root else -1
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    try:
+        existing_st = os.stat(p.name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None and (not stat.S_ISREG(existing_st.st_mode) or existing_st.st_nlink != 1):
+        sys.stderr.write(f"Refusing non-regular or hardlinked target file: {raw_path}\n")
+        raise SystemExit(1)
+    tmp_name = ".af-olivetin." + secrets.token_hex(12)
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            if is_root:
+                os.fchown(fd, uid, gid)
+            os.fchmod(fd, mode)
+            view = memoryview(content)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+' "$1" "$2" "$3" "$4"
+}
+
+ensure_olivetin_sessions_safe() {
+    # Args: "<sessions_link>" "<sessions_target>" "<app_user>" "<app_group>"
+    # Creates /var/lib/olivetin/sessions.yaml (0600 olivetin:olivetin) if missing,
+    # migrates any legacy regular /etc/olivetin/sessions.yaml, and atomically installs
+    # a root-owned symlink /etc/olivetin/sessions.yaml -> /var/lib/olivetin/sessions.yaml.
+    python3 -I - "$1" "$2" "$3" "$4" <<'PYEOF'
+import contextlib, grp, os, pathlib, pwd, secrets, stat, sys
+
+link_path, target_path, app_user, app_group = sys.argv[1:5]
+lp = pathlib.PurePosixPath(link_path)
+tp = pathlib.PurePosixPath(target_path)
+if not lp.is_absolute() or ".." in lp.parts or not lp.name:
+    sys.stderr.write(f"Invalid sessions link path: {link_path}\n")
+    raise SystemExit(1)
+if not tp.is_absolute() or ".." in tp.parts or not tp.name:
+    sys.stderr.write(f"Invalid sessions target path: {target_path}\n")
+    raise SystemExit(1)
+
+is_root = os.geteuid() == 0
+app_uid = pwd.getpwnam(app_user).pw_uid if is_root else -1
+app_gid = grp.getgrnam(app_group).gr_gid if is_root else -1
+
+def open_parent_nofollow(pure_path):
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in pure_path.parts[1:-1]:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+target_dir_fd = open_parent_nofollow(tp)
+try:
+    target_was_empty = False
+    try:
+        tfd = os.open(tp.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=target_dir_fd)
+        try:
+            if is_root:
+                os.fchown(tfd, app_uid, app_gid)
+            os.fchmod(tfd, 0o600)
+            os.fsync(tfd)
+            target_was_empty = True
+        finally:
+            os.close(tfd)
+        os.fsync(target_dir_fd)
+    except FileExistsError:
+        tfd = os.open(tp.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=target_dir_fd)
+        try:
+            tst = os.fstat(tfd)
+            if not stat.S_ISREG(tst.st_mode) or tst.st_nlink != 1:
+                sys.stderr.write(f"Refusing non-regular or hardlinked sessions file: {target_path}\n")
+                raise SystemExit(1)
+            if is_root:
+                os.fchown(tfd, app_uid, app_gid)
+            os.fchmod(tfd, 0o600)
+            target_was_empty = (tst.st_size == 0)
+        finally:
+            os.close(tfd)
+
+    cfg_dir_fd = open_parent_nofollow(lp)
+    try:
+        need_replace = False
+        try:
+            lst = os.stat(lp.name, dir_fd=cfg_dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            need_replace = True
+        else:
+            if stat.S_ISLNK(lst.st_mode):
+                actual = os.readlink(lp.name, dir_fd=cfg_dir_fd)
+                if actual != target_path:
+                    sys.stderr.write(f"Refusing unexpected symlink at {link_path} -> {actual}\n")
+                    raise SystemExit(1)
+                if is_root:
+                    os.chown(lp.name, 0, 0, dir_fd=cfg_dir_fd, follow_symlinks=False)
+            elif stat.S_ISREG(lst.st_mode) and lst.st_nlink == 1:
+                if target_was_empty:
+                    lfd = os.open(lp.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=cfg_dir_fd)
+                    try:
+                        fst = os.fstat(lfd)
+                        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+                            sys.stderr.write(f"Refusing non-regular sessions file: {link_path}\n")
+                            raise SystemExit(1)
+                        if fst.st_size > 4 * 1024 * 1024:
+                            sys.stderr.write(f"Refusing oversized sessions file: {link_path}\n")
+                            raise SystemExit(1)
+                        with os.fdopen(os.dup(lfd), "rb") as fh:
+                            legacy_data = fh.read(4 * 1024 * 1024 + 1)
+                    finally:
+                        os.close(lfd)
+                    if legacy_data:
+                        tmp_target = ".af-sessions-target." + secrets.token_hex(12)
+                        try:
+                            wfd = os.open(tmp_target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=target_dir_fd)
+                            try:
+                                if is_root:
+                                    os.fchown(wfd, app_uid, app_gid)
+                                os.fchmod(wfd, 0o600)
+                                view = memoryview(legacy_data)
+                                while view:
+                                    n = os.write(wfd, view)
+                                    if n <= 0:
+                                        raise OSError("short write")
+                                    view = view[n:]
+                                os.fsync(wfd)
+                            finally:
+                                os.close(wfd)
+                            os.replace(tmp_target, tp.name, src_dir_fd=target_dir_fd, dst_dir_fd=target_dir_fd)
+                            os.fsync(target_dir_fd)
+                        finally:
+                            with contextlib.suppress(FileNotFoundError):
+                                os.unlink(tmp_target, dir_fd=target_dir_fd)
+                need_replace = True
+            else:
+                sys.stderr.write(f"Refusing non-regular or hardlinked path at {link_path}\n")
+                raise SystemExit(1)
+
+        if need_replace:
+            tmp_link = ".af-sessions-link." + secrets.token_hex(12)
+            try:
+                os.symlink(target_path, tmp_link, dir_fd=cfg_dir_fd)
+                if is_root:
+                    os.chown(tmp_link, 0, 0, dir_fd=cfg_dir_fd, follow_symlinks=False)
+                os.replace(tmp_link, lp.name, src_dir_fd=cfg_dir_fd, dst_dir_fd=cfg_dir_fd)
+                os.fsync(cfg_dir_fd)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp_link, dir_fd=cfg_dir_fd)
+    finally:
+        os.close(cfg_dir_fd)
+finally:
+    os.close(target_dir_fd)
+PYEOF
+}
+
+revoke_olivetin_local_sessions() {
+    # Args: "<sessions_target>" "<target_user>" "<app_user>" "<app_group>"
+    # Called on password rotation while af-olivetin.service is stopped.
+    # Drops providers.local.sessions entries for target_user (or clears the file if
+    # parsing is unreliable) using O_NOFOLLOW, single-link, and owner verification.
+    python3 -I - "$1" "$2" "$3" "$4" <<'PYEOF'
+import contextlib, grp, os, pathlib, pwd, secrets, stat, sys
+import yaml
+
+target_path, target_user, app_user, app_group = sys.argv[1:5]
+tp = pathlib.PurePosixPath(target_path)
+if not tp.is_absolute() or ".." in tp.parts or not tp.name:
+    sys.stderr.write(f"Invalid sessions target path: {target_path}\n")
+    raise SystemExit(1)
+
+is_root = os.geteuid() == 0
+app_uid = pwd.getpwnam(app_user).pw_uid if is_root else -1
+app_gid = grp.getgrnam(app_group).gr_gid if is_root else -1
+
+def open_parent_nofollow(pure_path):
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in pure_path.parts[1:-1]:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+def atomic_write_sessions(dir_fd, name, payload_bytes):
+    tmp_name = ".af-sessions-revoke." + secrets.token_hex(12)
+    try:
+        wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            if is_root:
+                os.fchown(wfd, app_uid, app_gid)
+            os.fchmod(wfd, 0o600)
+            view = memoryview(payload_bytes)
+            while view:
+                written = os.write(wfd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(wfd)
+        finally:
+            os.close(wfd)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+
+target_dir_fd = open_parent_nofollow(tp)
+try:
+    try:
+        tfd = os.open(tp.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=target_dir_fd)
+    except FileNotFoundError:
+        print("noop")
+        raise SystemExit(0)
+    try:
+        tst = os.fstat(tfd)
+        if not stat.S_ISREG(tst.st_mode) or tst.st_nlink != 1:
+            sys.stderr.write(f"Refusing non-regular or hardlinked sessions file: {target_path}\n")
+            raise SystemExit(1)
+        if is_root and (tst.st_uid != app_uid or tst.st_gid != app_gid):
+            sys.stderr.write(f"Refusing unexpectedly owned sessions file: {target_path}\n")
+            raise SystemExit(1)
+        if tst.st_size == 0:
+            print("noop")
+            raise SystemExit(0)
+        if tst.st_size > 4 * 1024 * 1024:
+            atomic_write_sessions(target_dir_fd, tp.name, b"providers: {}\n")
+            print("cleared oversized sessions file")
+            raise SystemExit(0)
+        with os.fdopen(os.dup(tfd), "rb") as fh:
+            raw_bytes = fh.read(4 * 1024 * 1024 + 1)
+    finally:
+        os.close(tfd)
+
+    try:
+        raw_text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        atomic_write_sessions(target_dir_fd, tp.name, b"providers: {}\n")
+        print("cleared non-UTF-8 sessions file")
+        raise SystemExit(0)
+
+    if not raw_text.strip():
+        print("noop")
+        raise SystemExit(0)
+
+    try:
+        docs = list(yaml.safe_load_all(raw_text))
+    except yaml.YAMLError as exc:
+        problem = getattr(exc, "problem", None) or "invalid YAML syntax"
+        atomic_write_sessions(target_dir_fd, tp.name, b"providers: {}\n")
+        print(f"cleared {problem}")
+        raise SystemExit(0)
+
+    if len(docs) == 0 or (len(docs) == 1 and docs[0] is None):
+        print("noop")
+        raise SystemExit(0)
+
+    if len(docs) != 1 or not isinstance(docs[0], dict):
+        atomic_write_sessions(target_dir_fd, tp.name, b"providers: {}\n")
+        print("cleared unexpected YAML document structure")
+        raise SystemExit(0)
+
+    doc = docs[0]
+    providers = doc.get("providers")
+    if providers is None:
+        print("noop")
+        raise SystemExit(0)
+    if not isinstance(providers, dict):
+        atomic_write_sessions(target_dir_fd, tp.name, b"providers: {}\n")
+        print("cleared invalid providers section")
+        raise SystemExit(0)
+
+    local_prov = providers.get("local")
+    if local_prov is None:
+        print("noop")
+        raise SystemExit(0)
+    if not isinstance(local_prov, dict):
+        atomic_write_sessions(target_dir_fd, tp.name, b"providers: {}\n")
+        print("cleared invalid local provider section")
+        raise SystemExit(0)
+
+    sessions = local_prov.get("sessions")
+    if sessions is None:
+        print("noop")
+        raise SystemExit(0)
+    if not isinstance(sessions, dict):
+        atomic_write_sessions(target_dir_fd, tp.name, b"providers: {}\n")
+        print("cleared invalid local sessions mapping")
+        raise SystemExit(0)
+
+    to_remove = []
+    for sid, entry in sessions.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("username"), str):
+            atomic_write_sessions(target_dir_fd, tp.name, b"providers: {}\n")
+            print("cleared malformed local session entry")
+            raise SystemExit(0)
+        if entry["username"] == target_user:
+            to_remove.append(sid)
+
+    if not to_remove:
+        print("noop")
+        raise SystemExit(0)
+
+    for sid in to_remove:
+        del sessions[sid]
+
+    dumped = yaml.safe_dump(doc, sort_keys=False).encode("utf-8")
+    atomic_write_sessions(target_dir_fd, tp.name, dumped)
+    print(f"revoked {len(to_remove)}")
+finally:
+    os.close(target_dir_fd)
+PYEOF
+}
+
+prune_olivetin_install_dir() {
+    # Keep only OliveTin binary, webui/, LICENSE, and .af-version; verify no symlinks.
+    python3 -I - "$1" <<'PYEOF'
+import os, pathlib, stat, sys
+
+install_dir = sys.argv[1]
+p = pathlib.PurePosixPath(install_dir)
+if not p.is_absolute() or ".." in p.parts:
+    sys.stderr.write(f"Invalid install directory: {install_dir}\n")
+    raise SystemExit(1)
+
+keep = {"OliveTin", "webui", "LICENSE", ".af-version"}
+
+def unlink_tree_nofollow(parent_fd, name):
+    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if stat.S_ISDIR(st.st_mode):
+        child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            for entry in os.listdir(child_fd):
+                unlink_tree_nofollow(child_fd, entry)
+        finally:
+            os.close(child_fd)
+        os.rmdir(name, dir_fd=parent_fd)
+    else:
+        os.unlink(name, dir_fd=parent_fd)
+
+fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    for entry in os.listdir(fd):
+        if entry not in keep:
+            unlink_tree_nofollow(fd, entry)
+    try:
+        bin_st = os.stat("OliveTin", dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        sys.stderr.write("Staged OliveTin archive is missing OliveTin binary.\n")
+        raise SystemExit(1)
+    if not stat.S_ISREG(bin_st.st_mode):
+        sys.stderr.write("Staged OliveTin binary is not a regular file.\n")
+        raise SystemExit(1)
+    try:
+        webui_fd = os.open("webui", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    except OSError:
+        sys.stderr.write(f"Staged OliveTin archive is missing webui assets at {install_dir}/webui.\n")
+        raise SystemExit(1)
+    try:
+        idx_st = os.stat("index.html", dir_fd=webui_fd, follow_symlinks=False)
+        if not stat.S_ISREG(idx_st.st_mode):
+            sys.stderr.write(f"Staged OliveTin archive is missing webui assets at {install_dir}/webui.\n")
+            raise SystemExit(1)
+    except FileNotFoundError:
+        sys.stderr.write(f"Staged OliveTin archive is missing webui assets at {install_dir}/webui.\n")
+        raise SystemExit(1)
+    finally:
+        os.close(webui_fd)
+finally:
+    os.close(fd)
+PYEOF
+}
+
+parse_olivetin_listener() {
+    # Reads listenAddressSingleHTTPFrontend from config.yaml strictly via PyYAML.
+    # Prints 3 lines:
+    #   status: "present" or "omitted"
+    #   host:   unbracketed host ("" for ":port", "0.0.0.0" when omitted)
+    #   port:   integer port ("1337" when omitted, matching upstream OliveTin default)
+    safe_config_python "$1" <<'PYEOF'
+import ipaddress, re, sys
+import yaml
+
+cfg_path = sys.argv[1]
+try:
+    raw = safe_read_text(cfg_path, max_bytes=2 * 1024 * 1024)
+except OSError as exc:
+    sys.stderr.write(f"Failed to read {cfg_path}: {exc.strerror or 'I/O error'}\n")
+    raise SystemExit(1)
+
+try:
+    docs = list(yaml.safe_load_all(raw))
+except yaml.YAMLError as exc:
+    problem = getattr(exc, "problem", None) or "invalid YAML syntax"
+    mark = getattr(exc, "problem_mark", None)
+    loc = f" near line {mark.line + 1}" if mark is not None else ""
+    sys.stderr.write(f"Invalid YAML in {cfg_path}{loc}: {problem}\n")
+    raise SystemExit(1)
+
+if len(docs) > 1:
+    sys.stderr.write(f"Refusing multi-document YAML in {cfg_path}: OliveTin only loads a single YAML document.\n")
+    raise SystemExit(1)
+
+parsed = docs[0] if docs else {}
+if parsed is None:
+    parsed = {}
+if not isinstance(parsed, dict):
+    sys.stderr.write(f"OliveTin config.yaml top-level document must be a YAML mapping: {cfg_path}\n")
+    raise SystemExit(1)
+
+addr = None
+if "listenAddressSingleHTTPFrontend" in parsed and parsed["listenAddressSingleHTTPFrontend"] is not None:
+    val = parsed["listenAddressSingleHTTPFrontend"]
+    if not isinstance(val, str):
+        sys.stderr.write("listenAddressSingleHTTPFrontend must be a string\n")
+        raise SystemExit(1)
+    addr = val.strip()
+
+if addr is None or addr == "":
+    print("omitted")
+    print("0.0.0.0")
+    print("1337")
+    raise SystemExit(0)
+
+if addr.startswith("["):
+    m6 = re.fullmatch(r'\[([^\]]+)\]:([0-9]{1,5})', addr)
+    if not m6:
+        sys.stderr.write(f"Invalid retained listenAddressSingleHTTPFrontend: {addr!r}\n")
+        raise SystemExit(1)
+    host_raw, port_raw = m6.group(1), m6.group(2)
+    try:
+        host = ipaddress.IPv6Address(host_raw).compressed
+    except ValueError:
+        sys.stderr.write(f"Invalid IPv6 host in listenAddressSingleHTTPFrontend: {addr!r}\n")
+        raise SystemExit(1)
+elif ":" in addr:
+    h_part, p_part = addr.rsplit(":", 1)
+    if ":" in h_part:
+        sys.stderr.write(f"Unbracketed IPv6 literal in listenAddressSingleHTTPFrontend: {addr!r}\n")
+        raise SystemExit(1)
+    host = h_part.strip()
+    port_raw = p_part.strip()
+    # '*' is reported as-is and treated as a wildcard by the caller (rewritten to 127.0.0.1
+    # unless AF_BIND_ADDRESS is explicit), so a broken '*' listener can be repaired.
+    if host not in ("", "*"):
+        try:
+            host = ipaddress.ip_address(host).compressed
+        except ValueError:
+            if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", host) or len(host) > 253:
+                sys.stderr.write(f"Invalid host in listenAddressSingleHTTPFrontend: {addr!r}\n")
+                raise SystemExit(1)
+else:
+    sys.stderr.write(f"Invalid retained listenAddressSingleHTTPFrontend (missing port): {addr!r}\n")
+    raise SystemExit(1)
+
+if not port_raw.isdecimal() or not (1 <= int(port_raw) <= 65535):
+    sys.stderr.write(f"Invalid retained OliveTin port: {port_raw!r}\n")
+    raise SystemExit(1)
+
+print("present")
+print(host)
+print(str(int(port_raw)))
+PYEOF
+}
+
+verify_olivetin_user_in_config() {
+    # Verifies target username exists unambiguously in authLocalUsers.users of config.yaml via PyYAML.
+    safe_config_python "$1" "$2" <<'PYEOF'
+import sys
+import yaml
+
+cfg_path, target_user = sys.argv[1:3]
+try:
+    raw = safe_read_text(cfg_path, max_bytes=2 * 1024 * 1024)
+except OSError as exc:
+    sys.stderr.write(f"Failed to read {cfg_path}: {exc.strerror or 'I/O error'}\n")
+    raise SystemExit(1)
+
+try:
+    docs = list(yaml.safe_load_all(raw))
+except yaml.YAMLError as exc:
+    problem = getattr(exc, "problem", None) or "invalid YAML syntax"
+    mark = getattr(exc, "problem_mark", None)
+    loc = f" near line {mark.line + 1}" if mark is not None else ""
+    sys.stderr.write(f"Invalid YAML in {cfg_path}{loc}: {problem}\n")
+    raise SystemExit(1)
+
+if len(docs) != 1 or not isinstance(docs[0], dict):
+    sys.stderr.write(f"Cannot rotate password: {cfg_path} must contain exactly one YAML mapping document.\n")
+    raise SystemExit(1)
+
+parsed = docs[0]
+auth_local = parsed.get("authLocalUsers")
+users = auth_local.get("users") if isinstance(auth_local, dict) else None
+if not isinstance(users, list):
+    sys.stderr.write(f"Cannot rotate password: authLocalUsers.users is missing in {cfg_path}\n")
+    raise SystemExit(1)
+matches = [u for u in users if isinstance(u, dict) and u.get("username") == target_user]
+if len(matches) == 0:
+    sys.stderr.write(f"Cannot rotate password: local user {target_user!r} not found in authLocalUsers.users of {cfg_path}\n")
+    raise SystemExit(1)
+if len(matches) > 1:
+    sys.stderr.write(f"Cannot rotate password: multiple authLocalUsers.users entries match {target_user!r} in {cfg_path}\n")
+    raise SystemExit(1)
+PYEOF
+}
+
+render_olivetin_fresh_config() {
+    # Reads ADMIN_PASS_HASH from stdin; outputs conservative config.yaml to stdout.
+    # Uses Python string generation so config text never undergoes shell expansion.
+    python3 -I -c '
+import json, sys
+
+listen_addr, webui_dir, results_dir, output_dir, admin_user = sys.argv[1:6]
+pass_hash = sys.stdin.read().strip()
+if not pass_hash or "\n" in pass_hash or "\r" in pass_hash or "\x27" in pass_hash:
+    raise SystemExit("Invalid password hash stream")
+
+q = lambda s: json.dumps(s, ensure_ascii=False)
+
+cfg = (
+    "# Managed by AetherFlow (olivetin).\n"
+    "# Preserved on update/reinstall (explicit AF_APP_PORT/AF_BIND_ADDRESS or password rotation update only those fields).\n"
+    "# OliveTin watches config.yaml and reloads changes automatically (or restart af-olivetin.service).\n"
+    "# Note: Saved execution logs under saveLogs directories are not automatically pruned by OliveTin;\n"
+    "# see docs/olivetin.md for retention/tmpfiles guidance.\n"
+    "\n"
+    f"listenAddressSingleHTTPFrontend: {q(listen_addr)}\n"
+    f"webUIDir: {q(webui_dir)}\n"
+    "logLevel: \"INFO\"\n"
+    "checkForUpdates: false\n"
+    "showNewVersions: false\n"
+    "enableCustomJs: false\n"
+    "\n"
+    "prometheus:\n"
+    "  enabled: false\n"
+    "\n"
+    "saveLogs:\n"
+    f"  resultsDirectory: {q(results_dir)}\n"
+    f"  outputDirectory: {q(output_dir)}\n"
+    "\n"
+    "# Require authentication for all UI and API access (denies guest access).\n"
+    "authRequireGuestsToLogin: true\n"
+    "\n"
+    "authLocalUsers:\n"
+    "  enabled: true\n"
+    "  users:\n"
+    f"    - username: {q(admin_user)}\n"
+    "      usergroup: \"admins\"\n"
+    f"      password: \x27{pass_hash}\x27\n"
+    "\n"
+    "defaultPolicy:\n"
+    "  showDiagnostics: false\n"
+    "  showLogList: false\n"
+    "  showVersionNumber: false\n"
+    "\n"
+    "defaultPermissions:\n"
+    "  view: false\n"
+    "  exec: false\n"
+    "  logs: false\n"
+    "  kill: false\n"
+    "\n"
+    "accessControlLists:\n"
+    "  - name: \"admins\"\n"
+    "    matchUsergroups:\n"
+    "      - \"admins\"\n"
+    "    addToEveryAction: true\n"
+    "    policy:\n"
+    "      showDiagnostics: true\n"
+    "      showLogList: true\n"
+    "      showVersionNumber: true\n"
+    "    permissions:\n"
+    "      view: true\n"
+    "      exec: true\n"
+    "      logs: true\n"
+    "      kill: true\n"
+    "\n"
+    "# Conservative, read-only default actions with no user-supplied arguments.\n"
+    "# To add your own actions, edit /etc/olivetin/config.yaml as root:\n"
+    "#   - Prefer `exec: [\"command\", \"arg1\"]` over `shell:` to avoid shell injection.\n"
+    "#   - Avoid free-text arguments; use strict `choices:` or no arguments.\n"
+    "#   - Actions run as the unprivileged `olivetin` service user with no sudo access.\n"
+    "# Docs: https://docs.olivetin.app/action_buttons/create_your_first.html\n"
+    "actions:\n"
+    "  - title: \"Show uptime\"\n"
+    "    id: \"show_uptime\"\n"
+    "    icon: \"clock\"\n"
+    "    exec: [\"uptime\"]\n"
+    "    onclick: \"execution-dialog\"\n"
+    "\n"
+    "  - title: \"Disk usage\"\n"
+    "    id: \"disk_usage\"\n"
+    "    icon: \"disk\"\n"
+    "    exec: [\"df\", \"-h\"]\n"
+    "    onclick: \"execution-dialog\"\n"
+)
+
+sys.stdout.write(cfg)
+' "$1" "$2" "$3" "$4" "$5"
+}
+
+update_olivetin_retained_config() {
+    # Args: "<config_file>" "<new_listen_addr_or_empty>" "<rotate_user_or_empty>" "<app_group>"
+    # Stdin: new password hash (empty if not rotating).
+    # Updates only listenAddressSingleHTTPFrontend and/or the matching local user password hash,
+    # preserving comments and formatting in-place when possible (verified via PyYAML single-doc
+    # structural equality), and printing "in_place" or "fallback_dump" to stdout.
+    python3 -I -c '
+import contextlib, copy, grp, json, os, pathlib, re, secrets, stat, sys
+import yaml
+
+cfg_path, new_listen_addr, target_user, app_group = sys.argv[1:5]
+new_pass_hash = sys.stdin.read().strip()
+
+if new_pass_hash and ("\n" in new_pass_hash or "\r" in new_pass_hash or "\x27" in new_pass_hash):
+    sys.stderr.write("Invalid password hash stream\n")
+    raise SystemExit(1)
+
+def sanitize_yaml_err(exc, label):
+    problem = getattr(exc, "problem", None) or "invalid YAML syntax"
+    mark = getattr(exc, "problem_mark", None)
+    loc = f" near line {mark.line + 1}" if mark is not None else ""
+    return f"Invalid YAML in {label}{loc}: {problem}"
+
+def load_single_doc(text, label):
+    try:
+        docs = list(yaml.safe_load_all(text))
+    except yaml.YAMLError as exc:
+        sys.stderr.write(sanitize_yaml_err(exc, label) + "\n")
+        raise SystemExit(1)
+    if len(docs) != 1 or not isinstance(docs[0], dict):
+        sys.stderr.write(f"{label} must parse to exactly one YAML mapping document (found {len(docs)})\n")
+        raise SystemExit(1)
+    return docs[0]
+
+def parse_yaml_scalar(raw_val):
+    try:
+        v = yaml.safe_load(raw_val.strip())
+    except yaml.YAMLError:
+        return None
+    if v is None:
+        return ""
+    return v if isinstance(v, str) else str(v)
+
+p = pathlib.PurePosixPath(cfg_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    sys.stderr.write(f"Invalid config path: {cfg_path}\n")
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    fd = os.open(p.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            sys.stderr.write(f"Refusing non-regular or hardlinked config file: {cfg_path}\n")
+            raise SystemExit(1)
+        if st.st_size > 2 * 1024 * 1024:
+            sys.stderr.write(f"Config file exceeds maximum size: {cfg_path}\n")
+            raise SystemExit(1)
+        with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="strict") as fh:
+            text = fh.read()
+    finally:
+        os.close(fd)
+
+    orig_doc = load_single_doc(text, cfg_path)
+    expected_doc = copy.deepcopy(orig_doc)
+    if new_listen_addr:
+        expected_doc["listenAddressSingleHTTPFrontend"] = new_listen_addr
+    if new_pass_hash:
+        auth_local = expected_doc.get("authLocalUsers")
+        users_list = auth_local.get("users") if isinstance(auth_local, dict) else None
+        if not isinstance(users_list, list):
+            sys.stderr.write(f"Cannot rotate password: authLocalUsers.users missing in {cfg_path}\n")
+            raise SystemExit(1)
+        matched_objs = [u for u in users_list if isinstance(u, dict) and u.get("username") == target_user]
+        if len(matched_objs) == 0:
+            sys.stderr.write(f"Cannot rotate password: local user {target_user!r} not found in authLocalUsers.users of {cfg_path}\n")
+            raise SystemExit(1)
+        if len(matched_objs) > 1:
+            sys.stderr.write(f"Cannot rotate password: multiple authLocalUsers.users entries match {target_user!r} in {cfg_path}\n")
+            raise SystemExit(1)
+        matched_objs[0]["password"] = new_pass_hash
+
+    # Attempt comment- and formatting-preserving in-place edit first.
+    lines = text.splitlines(keepends=True)
+    in_place_ok = True
+
+    if new_listen_addr:
+        listen_line = f"listenAddressSingleHTTPFrontend: {json.dumps(new_listen_addr, ensure_ascii=False)}\n"
+        replaced = False
+        for idx, line in enumerate(lines):
+            if re.match(r"^listenAddressSingleHTTPFrontend\s*:", line):
+                lines[idx] = listen_line
+                replaced = True
+                break
+        if not replaced:
+            insert_at = 0
+            seen_doc_start = False
+            while insert_at < len(lines):
+                raw_s = lines[insert_at].lstrip("\ufeff")
+                s = raw_s.strip()
+                if not s or s.startswith("#"):
+                    insert_at += 1
+                    continue
+                if not seen_doc_start and s.startswith("%"):
+                    insert_at += 1
+                    continue
+                if not seen_doc_start and re.match(r"^---(?:\s|$)", s):
+                    rest = s[3:].strip()
+                    if not rest or rest.startswith("#"):
+                        insert_at += 1
+                        seen_doc_start = True
+                        continue
+                    if not rest.startswith("{"):
+                        lines[insert_at] = "---\n"
+                        lines.insert(insert_at + 1, rest + "\n")
+                        insert_at += 1
+                        seen_doc_start = True
+                        continue
+                    in_place_ok = False
+                    break
+                break
+            if in_place_ok:
+                lines.insert(insert_at, listen_line)
+
+    if new_pass_hash and in_place_ok:
+        auth_start = None
+        for idx, line in enumerate(lines):
+            if re.match(r"^authLocalUsers\s*:\s*(?:#.*)?$", line):
+                auth_start = idx
+                break
+        if auth_start is None:
+            in_place_ok = False
+        else:
+            auth_end = len(lines)
+            for idx in range(auth_start + 1, len(lines)):
+                stripped = lines[idx].strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if len(lines[idx]) - len(lines[idx].lstrip(" \t")) == 0:
+                    auth_end = idx
+                    break
+
+            users_start = None
+            users_indent = None
+            for idx in range(auth_start + 1, auth_end):
+                m = re.match(r"^([ \t]+)users\s*:\s*(?:#.*)?$", lines[idx])
+                if m:
+                    users_start = idx
+                    users_indent = len(m.group(1))
+                    break
+
+            if users_start is None:
+                in_place_ok = False
+            else:
+                users_end = auth_end
+                for idx in range(users_start + 1, auth_end):
+                    stripped = lines[idx].strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    indent = len(lines[idx]) - len(lines[idx].lstrip(" \t"))
+                    if indent <= users_indent and not stripped.startswith("-"):
+                        users_end = idx
+                        break
+
+                item_indent = None
+                item_starts = []
+                for idx in range(users_start + 1, users_end):
+                    m = re.match(r"^([ \t]*)-\s+", lines[idx])
+                    if m:
+                        cur_indent = len(m.group(1))
+                        if item_indent is None:
+                            item_indent = cur_indent
+                        if cur_indent == item_indent:
+                            item_starts.append(idx)
+
+                items = []
+                for pos, start_idx in enumerate(item_starts):
+                    end_idx = item_starts[pos + 1] if pos + 1 < len(item_starts) else users_end
+                    items.append((start_idx, end_idx))
+
+                matching_items = []
+                for start_idx, end_idx in items:
+                    found_user = None
+                    pass_idx = None
+                    pass_prefix = None
+                    field_indent = None
+                    last_prop_idx = start_idx
+                    for idx in range(start_idx, end_idx):
+                        line = lines[idx]
+                        stripped = line.strip()
+                        if not stripped or stripped.startswith("#"):
+                            continue
+                        last_prop_idx = idx
+                        if idx == start_idx:
+                            m_first = re.match(r"^([ \t]*-\s+)([A-Za-z0-9_]+)\s*:\s*(.*)$", line)
+                            if m_first:
+                                field_indent = " " * len(m_first.group(1))
+                                key, val = m_first.group(2), m_first.group(3)
+                                if key == "username":
+                                    found_user = parse_yaml_scalar(val)
+                                elif key == "password":
+                                    pass_idx = idx
+                                    pass_prefix = m_first.group(1)
+                        else:
+                            m_field = re.match(r"^([ \t]+)([A-Za-z0-9_]+)\s*:\s*(.*)$", line)
+                            if m_field:
+                                if field_indent is None:
+                                    field_indent = m_field.group(1)
+                                key, val = m_field.group(2), m_field.group(3)
+                                if key == "username":
+                                    found_user = parse_yaml_scalar(val)
+                                elif key == "password":
+                                    pass_idx = idx
+                                    pass_prefix = m_field.group(1)
+                    if found_user == target_user:
+                        matching_items.append((start_idx, end_idx, pass_idx, pass_prefix, field_indent or (" " * ((item_indent or 4) + 2)), last_prop_idx))
+
+                if len(matching_items) != 1:
+                    in_place_ok = False
+                else:
+                    _, _, pass_idx, pass_prefix, field_indent, last_prop_idx = matching_items[0]
+                    if pass_idx is not None:
+                        lines[pass_idx] = f"{pass_prefix}password: \x27{new_pass_hash}\x27\n"
+                    else:
+                        if lines[last_prop_idx] and not lines[last_prop_idx].endswith("\n"):
+                            lines[last_prop_idx] += "\n"
+                        lines.insert(last_prop_idx + 1, f"{field_indent}password: \x27{new_pass_hash}\x27\n")
+
+    write_mode = "in_place"
+    updated = None
+    if in_place_ok:
+        candidate = "".join(lines)
+        try:
+            cand_docs = list(yaml.safe_load_all(candidate))
+        except yaml.YAMLError:
+            cand_docs = []
+        if len(cand_docs) == 1 and isinstance(cand_docs[0], dict) and cand_docs[0] == expected_doc:
+            updated = candidate
+
+    if updated is None:
+        # Unavoidable fallback for non-standard/flow-style YAML layouts; caller warns operator.
+        updated = yaml.safe_dump(expected_doc, sort_keys=False)
+        check_doc = load_single_doc(updated, "serialized config.yaml")
+        if check_doc != expected_doc:
+            sys.stderr.write("Updated config.yaml semantic verification failed after serialization\n")
+            raise SystemExit(1)
+        write_mode = "fallback_dump"
+
+    is_root = os.geteuid() == 0
+    gid = grp.getgrnam(app_group).gr_gid if is_root else -1
+    tmp_name = ".af-olivetin." + secrets.token_hex(12)
+    try:
+        wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            if is_root:
+                os.fchown(wfd, 0, gid)
+            os.fchmod(wfd, 0o640)
+            payload = updated.encode("utf-8")
+            view = memoryview(payload)
+            while view:
+                written = os.write(wfd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(wfd)
+        finally:
+            os.close(wfd)
+        os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+    print(write_mode)
+finally:
+    os.close(dir_fd)
+' "$1" "$2" "$3" "$4"
+}
+
+validate_olivetin_final_config() {
+    # Args: "<config_file>" "<is_fresh:true|false>" "<expected_listen_or_empty>" "<rotated_user_or_empty>" "[require_listen:true|false]"
+    # Validates config.yaml parses to exactly one YAML document with intended auth
+    # settings and (when require_listen=true) a valid listener before starting/restarting af-olivetin.service.
+    safe_config_python "$1" "$2" "$3" "$4" "${5:-true}" <<'PYEOF'
+import sys
+import yaml
+
+cfg_path, is_fresh_str, expected_listen, rotated_user, req_listen_str = sys.argv[1:6]
+is_fresh = (is_fresh_str == "true")
+require_listen = (req_listen_str != "false")
+
+try:
+    raw = safe_read_text(cfg_path, max_bytes=2 * 1024 * 1024)
+except OSError as exc:
+    sys.stderr.write(f"Failed to read final config {cfg_path}: {exc.strerror or 'I/O error'}\n")
+    raise SystemExit(1)
+
+try:
+    docs = list(yaml.safe_load_all(raw))
+except yaml.YAMLError as exc:
+    problem = getattr(exc, "problem", None) or "invalid YAML syntax"
+    mark = getattr(exc, "problem_mark", None)
+    loc = f" near line {mark.line + 1}" if mark is not None else ""
+    sys.stderr.write(f"Final {cfg_path} contains invalid YAML{loc}: {problem}\n")
+    raise SystemExit(1)
+
+if len(docs) > 1:
+    sys.stderr.write(f"Refusing multi-document YAML in final {cfg_path}: must parse to exactly one YAML mapping document (found {len(docs)})\n")
+    raise SystemExit(1)
+if len(docs) != 1 or not isinstance(docs[0], dict):
+    sys.stderr.write(f"Final {cfg_path} must parse to exactly one YAML mapping document (found {len(docs)})\n")
+    raise SystemExit(1)
+
+doc = docs[0]
+
+if require_listen:
+    listen = doc.get("listenAddressSingleHTTPFrontend")
+    if not isinstance(listen, str) or not listen.strip():
+        sys.stderr.write(f"Final {cfg_path} is missing a valid listenAddressSingleHTTPFrontend\n")
+        raise SystemExit(1)
+    if expected_listen and listen.strip() != expected_listen:
+        sys.stderr.write(f"Final {cfg_path} listenAddressSingleHTTPFrontend mismatch (expected {expected_listen!r}, got {listen.strip()!r})\n")
+        raise SystemExit(1)
+
+if doc.get("authRequireGuestsToLogin") is not True:
+    sys.stderr.write(f"Refusing to start OliveTin: authRequireGuestsToLogin must be true in {cfg_path}\n")
+    raise SystemExit(1)
+
+auth_local = doc.get("authLocalUsers")
+local_enabled = isinstance(auth_local, dict) and auth_local.get("enabled") is True
+users = auth_local.get("users") if isinstance(auth_local, dict) else None
+valid_users = (
+    [
+        u for u in users
+        if isinstance(u, dict)
+        and isinstance(u.get("username"), str) and u["username"].strip()
+        and isinstance(u.get("password"), str) and u["password"].strip()
+    ]
+    if isinstance(users, list)
+    else []
+)
+
+if is_fresh:
+    if not local_enabled or not valid_users:
+        sys.stderr.write(f"Fresh {cfg_path} must enable authLocalUsers with at least one valid user\n")
+        raise SystemExit(1)
+    def_perms = doc.get("defaultPermissions")
+    if not isinstance(def_perms, dict) or any(def_perms.get(k) is not False for k in ("view", "exec", "logs", "kill")):
+        sys.stderr.write(f"Fresh {cfg_path} must deny all defaultPermissions (view/exec/logs/kill=false)\n")
+        raise SystemExit(1)
+elif rotated_user:
+    if not local_enabled or not any(u["username"] == rotated_user for u in valid_users):
+        sys.stderr.write(f"Final {cfg_path} is missing enabled local user {rotated_user!r} after password rotation\n")
+        raise SystemExit(1)
+else:
+    if local_enabled:
+        if not valid_users:
+            sys.stderr.write(f"Refusing to start OliveTin: authLocalUsers.enabled is true but authLocalUsers.users has no valid users in {cfg_path}\n")
+            raise SystemExit(1)
+    else:
+        other_auth = False
+        # Upstream config keys (config.go): trusted-header, OAuth2 providers and JWT auth.
+        if isinstance(doc.get("authHttpHeaderUsername"), str) and doc.get("authHttpHeaderUsername").strip():
+            other_auth = True
+        elif isinstance(doc.get("authOAuth2Providers"), dict) and doc.get("authOAuth2Providers"):
+            other_auth = True
+        else:
+            for key in ("authJwtCookieName", "authJwtHeader", "authJwtPubKeyPath", "authJwtCertsURL", "authJwtHmacSecret"):
+                val = doc.get(key)
+                if isinstance(val, str) and val.strip():
+                    other_auth = True
+                    break
+        if not other_auth:
+            sys.stderr.write(f"Refusing to start OliveTin: no enabled authentication users/providers found in {cfg_path}\n")
+            raise SystemExit(1)
+PYEOF
+}
+
+render_olivetin_unit() {
+    python3 -I - "$1" "$2" "$3" "$4" "$5" "$6" <<'PYEOF'
+import sys
+
+app_label, app_user, app_group, app_data_dir, app_binary, config_dir = sys.argv[1:7]
+
+unit = f"""[Unit]
+Description={app_label} Web Action Runner (AetherFlow Managed)
+Documentation=https://docs.olivetin.app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={app_user}
+Group={app_group}
+WorkingDirectory={app_data_dir}
+ExecStart={app_binary} -configdir {config_dir}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=1G
+TasksMax=128
+ReadOnlyPaths={config_dir}
+ReadWritePaths={app_data_dir}
+
+[Install]
+WantedBy=multi-user.target
+"""
+sys.stdout.write(unit)
+PYEOF
+}
+
+verify_olivetin_account_marker() {
+    # Args: "<marker_path>" "<expected_user>" "<current_uid>" "<current_gid>"
+    python3 -I - "$1" "$2" "$3" "$4" <<'PYEOF'
+import os, pathlib, stat, sys
+
+marker_path, expected_user, current_uid, current_gid = sys.argv[1:5]
+p = pathlib.PurePosixPath(marker_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    fd = os.open(p.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(1)
+        if os.geteuid() == 0 and st.st_uid != 0:
+            raise SystemExit(1)
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise SystemExit(1)
+        with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="strict") as fh:
+            raw_lines = [line.strip() for line in fh.read(4096).splitlines() if line.strip()]
+        kv = {}
+        for line in raw_lines:
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+        if kv.get("account") != expected_user or kv.get("created_by") != "aetherflow":
+            raise SystemExit(1)
+        if "uid" in kv and kv["uid"] != current_uid:
+            raise SystemExit(1)
+        if "gid" in kv and kv["gid"] != current_gid:
+            raise SystemExit(1)
+    finally:
+        os.close(fd)
+except OSError:
+    raise SystemExit(1)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
+validate_olivetin_group_exclusive() {
+    local group_name="$1" gid="$2" allowed_user="${3:-}"
+    local group_entry members member passwd_all p_user p_gid
+    group_entry="$(LC_ALL=C getent group "$group_name" 2>/dev/null || true)"
+    if [[ -z "$group_entry" ]]; then
+        return 0
+    fi
+    members="$(printf '%s\n' "$group_entry" | cut -d: -f4)"
+    if [[ -n "$members" ]]; then
+        local IFS=','
+        for member in $members; do
+            [[ -n "$member" ]] || continue
+            if [[ -z "$allowed_user" || "$member" != "$allowed_user" ]]; then
+                print_error "Refusing to adopt pre-existing group '${group_name}': group already has member '${member}'."
+                exit 1
+            fi
+        done
+    fi
+    if ! passwd_all="$(LC_ALL=C getent passwd 2>/dev/null)"; then
+        print_error "Refusing to adopt pre-existing group '${group_name}': unable to enumerate passwd entries to verify primary-group ownership."
+        exit 1
+    fi
+    while IFS=: read -r p_user _ _ p_gid _; do
+        [[ -n "$p_user" ]] || continue
+        if [[ "$p_gid" == "$gid" && ( -z "$allowed_user" || "$p_user" != "$allowed_user" ) ]]; then
+            print_error "Refusing to adopt pre-existing group '${group_name}' (gid=${gid}): it is the primary group of user '${p_user}'."
+            exit 1
+        fi
+    done <<< "$passwd_all"
+}
+
+validate_existing_olivetin_account() {
+    local passwd_entry uid gid group_entry primary_group all_groups
+    ACCOUNT_PREEXISTED=false
+    GROUP_PREEXISTED=false
+    passwd_entry="$(LC_ALL=C getent passwd "$APP_USER" 2>/dev/null || true)"
+    if [[ -z "$passwd_entry" ]]; then
+        group_entry="$(LC_ALL=C getent group "$APP_GROUP" 2>/dev/null || true)"
+        if [[ -n "$group_entry" ]]; then
+            GROUP_PREEXISTED=true
+            gid="$(printf '%s\n' "$group_entry" | cut -d: -f3)"
+            if [[ ! "$gid" =~ ^[0-9]+$ ]] || (( 10#$gid < 1 || 10#$gid > 999 )); then
+                print_error "Refusing to adopt pre-existing non-system group '${APP_GROUP}' (gid=${gid:-unknown})."
+                exit 1
+            fi
+            validate_olivetin_group_exclusive "$APP_GROUP" "$gid" ""
+        fi
+        return 0
+    fi
+
+    ACCOUNT_PREEXISTED=true
+    uid="$(printf '%s\n' "$passwd_entry" | cut -d: -f3)"
+    if [[ ! "$uid" =~ ^[0-9]+$ ]] || (( 10#$uid < 1 || 10#$uid > 999 )); then
+        print_error "Refusing to adopt pre-existing non-system account '${APP_USER}' (uid=${uid:-unknown}; system uid 1-999 required)."
+        exit 1
+    fi
+    group_entry="$(LC_ALL=C getent group "$APP_GROUP" 2>/dev/null || true)"
+    if [[ -z "$group_entry" ]]; then
+        print_error "Refusing to adopt existing account '${APP_USER}': required group '${APP_GROUP}' does not exist."
+        exit 1
+    fi
+    GROUP_PREEXISTED=true
+    gid="$(printf '%s\n' "$group_entry" | cut -d: -f3)"
+    if [[ ! "$gid" =~ ^[0-9]+$ ]] || (( 10#$gid < 1 || 10#$gid > 999 )); then
+        print_error "Refusing to adopt existing account '${APP_USER}': group '${APP_GROUP}' is not a system group (gid=${gid:-unknown})."
+        exit 1
+    fi
+    validate_olivetin_group_exclusive "$APP_GROUP" "$gid" "$APP_USER"
+    primary_group="$(LC_ALL=C id -gn "$APP_USER" 2>/dev/null || true)"
+    if [[ "$primary_group" != "$APP_GROUP" ]]; then
+        print_error "Refusing to adopt existing account '${APP_USER}': primary group is '${primary_group:-unknown}', expected '${APP_GROUP}'."
+        exit 1
+    fi
+    all_groups="$(LC_ALL=C id -Gn "$APP_USER" 2>/dev/null || true)"
+    if [[ "$all_groups" != "$APP_GROUP" ]]; then
+        if verify_olivetin_account_marker "$ACCOUNT_MARKER" "$APP_USER" "$uid" "$gid" 2>/dev/null; then
+            print_warn "Account '${APP_USER}' has operator-added supplementary groups (${all_groups}); proceeding because ${ACCOUNT_MARKER} verifies AetherFlow created this account."
+        else
+            print_error "Refusing to adopt existing account '${APP_USER}': unexpected supplementary groups (${all_groups:-unknown})."
+            exit 1
+        fi
+    fi
+}
+
+hash_olivetin_password() {
+    # Reads password from stdin; prints strict unpadded Argon2id PHC hash.
+    local pass_in="" hash_salt="" pass_hash=""
+    IFS= read -r -d '' pass_in || true
+    hash_salt="$(openssl rand -hex 16)"
+    if [[ ! "$hash_salt" =~ ^[0-9a-fA-F]{32}$ ]]; then
+        print_error "Failed to generate a valid random Argon2id salt for ${APP_LABEL}."
+        return 1
+    fi
+    pass_hash="$(printf '%s' "$pass_in" | argon2 "$hash_salt" -id -t 4 -m 16 -p 2 -l 32 -e)"
+    unset hash_salt pass_in
+    # Upstream OliveTin uses github.com/alexedwards/argon2id (base64.RawStdEncoding.Strict):
+    # unpadded Base64 only — '=' padding is invalid and fails DecodeHash.
+    if [[ ! "$pass_hash" =~ ^\$argon2id\$v=19\$m=[0-9]+,t=[0-9]+,p=[0-9]+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+$ ]]; then
+        print_error "Failed to generate a valid unpadded Argon2id PHC password hash for ${APP_LABEL}."
+        return 1
+    fi
+    printf '%s\n' "$pass_hash"
+}
+
+# --- Early input & state validation (before any mutation or download) ---
+
+case "$ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION: ${ACTION} (expected install, update, or reinstall)"
+        exit 1
+        ;;
+esac
+
+if [[ ! "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "AF_OLIVETIN_READINESS_ATTEMPTS must be a positive integer."
+    exit 1
+fi
+
+if [[ -n "$EXPLICIT_APP_PORT" ]]; then
+    if [[ ! "$EXPLICIT_APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$EXPLICIT_APP_PORT < 1024 || 10#$EXPLICIT_APP_PORT > 65535 )); then
+        print_error "AF_APP_PORT must be an integer between 1024 and 65535."
+        exit 1
+    fi
+fi
+
+NORMALIZED_EXPLICIT_BIND_HOST=""
+if [[ -n "$EXPLICIT_BIND_HOST" ]]; then
+    if ! NORMALIZED_EXPLICIT_BIND_HOST="$(normalize_olivetin_bind_host "$EXPLICIT_BIND_HOST" 2>/dev/null)"; then
+        print_error "AF_BIND_ADDRESS is invalid: ${EXPLICIT_BIND_HOST}"
+        exit 1
+    fi
+fi
+
+KEEP_EXISTING_SECRETS=false
+case "${AF_KEEP_EXISTING_SECRETS:-}" in
+    ""|0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) KEEP_EXISTING_SECRETS=false ;;
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) KEEP_EXISTING_SECRETS=true ;;
+    *)
+        print_error "Invalid AF_KEEP_EXISTING_SECRETS value: ${AF_KEEP_EXISTING_SECRETS}"
+        exit 1
+        ;;
+esac
+
+# Pre-flight symlink and path validation.
+validate_olivetin_existing_dirs_no_symlinks \
+    "$APP_INSTALL_DIR" \
+    "$APP_DATA_DIR" \
+    "$APP_LOGS_DIR" \
+    "$APP_LOGS_RESULTS_DIR" \
+    "$APP_LOGS_OUTPUT_DIR" \
+    "$CONFIG_DIR" \
+    "$CUSTOM_WEBUI_DIR" \
+    "$CUSTOM_THEMES_DIR"
+
+validate_config_paths \
+    "${APP_INSTALL_DIR}/.af-version" \
+    "$CONFIG_FILE" \
+    "$SESSIONS_TARGET_FILE" \
+    "$ACCOUNT_MARKER" \
+    "$UNIT_PATH"
+
+validate_olivetin_sessions_link_preflight "$SESSIONS_LINK" "$SESSIONS_TARGET_FILE"
+
+ADMIN_USER="${AF_CONFIG_USER:-${MASTER_USER:-admin}}"
+EXPLICIT_CONFIG_PASS="${AF_CONFIG_PASS:-}"
+FRESH_PASS="${EXPLICIT_CONFIG_PASS:-${AF_PASS:-${MASTER_PASS:-}}}"
+
+NEED_FRESH_CONFIG=false
+PASSWORD_ROTATION_REQUESTED=false
+PASSWORD_TO_HASH=""
+
+if [[ ! -s "$CONFIG_FILE" ]]; then
+    NEED_FRESH_CONFIG=true
+    PASSWORD_TO_HASH="$FRESH_PASS"
+else
+    # Only rotate credentials on an existing/kept config when explicitly requested via
+    # AF_FORCE_PASSWORD_ROTATION=1 or an explicit AF_CONFIG_PASS (when AF_KEEP_EXISTING_SECRETS
+    # is not explicitly enabled). Never rotate silently from an ambient AF_PASS on install.
+    if [[ "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; then
+        PASSWORD_ROTATION_REQUESTED=true
+        PASSWORD_TO_HASH="$FRESH_PASS"
+    elif [[ "$KEEP_EXISTING_SECRETS" == false && -n "$EXPLICIT_CONFIG_PASS" ]]; then
+        PASSWORD_ROTATION_REQUESTED=true
+        PASSWORD_TO_HASH="$EXPLICIT_CONFIG_PASS"
+    fi
+fi
+
+if [[ "$NEED_FRESH_CONFIG" == true || "$PASSWORD_ROTATION_REQUESTED" == true ]]; then
+    if [[ -z "$ADMIN_USER" || "$ADMIN_USER" =~ [[:cntrl:]] || "$ADMIN_USER" == *"{{"* ]]; then
+        print_error "${APP_LABEL} admin username is missing or contains unsupported characters."
+        exit 1
+    fi
+    if [[ -z "$PASSWORD_TO_HASH" || "$PASSWORD_TO_HASH" == *$'\n'* || "$PASSWORD_TO_HASH" == *$'\r'* ]]; then
+        print_error "${APP_LABEL} admin password is required and must be single-line."
+        exit 1
+    fi
+    PASS_BYTES="$(LC_ALL=C; printf '%d\n' "${#PASSWORD_TO_HASH}")"
+    if (( PASS_BYTES >= 128 )); then
+        print_error "${APP_LABEL} admin password must be fewer than 128 bytes for argon2 CLI hashing (got ${PASS_BYTES} bytes)."
+        exit 1
+    fi
+fi
+
+ACCOUNT_PREEXISTED=false
+GROUP_PREEXISTED=false
+CREATED_APP_USER=false
+CREATED_APP_GROUP=false
+ORIG_GROUP_GID=""
+validate_existing_olivetin_account
+
+log_info "Starting ${ACTION} for ${PACKAGE_NAME}..."
+if has_lock "$PACKAGE_NAME" || [[ "$ACTION" != "install" ]]; then
+    log_info "Preserving existing ${APP_LABEL} configuration (${CONFIG_FILE}) and state (${APP_DATA_DIR})."
+fi
+
+report_progress 10 "Installing ${APP_LABEL} dependencies..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar openssl ca-certificates python3 python3-yaml argon2
+
+if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
+    print_error "Required Python YAML module (python3-yaml) is unavailable after dependency installation."
+    exit 1
+fi
+
+if [[ "$PASSWORD_ROTATION_REQUESTED" == true ]]; then
+    verify_olivetin_user_in_config "$CONFIG_FILE" "$ADMIN_USER"
+fi
+
+# Determine planned listener for logging/validation before download.
+if [[ "$NEED_FRESH_CONFIG" == true ]]; then
+    APP_PORT="${EXPLICIT_APP_PORT:-8463}"
+    APP_BIND_HOST="${NORMALIZED_EXPLICIT_BIND_HOST:-127.0.0.1}"
+    LISTEN_ADDR="$(format_olivetin_listen_addr "$APP_BIND_HOST" "$APP_PORT")"
+else
+    if ! PREFLIGHT_LISTENER="$(parse_olivetin_listener "$CONFIG_FILE")"; then
+        print_error "Failed to parse listenAddressSingleHTTPFrontend from retained ${CONFIG_FILE}."
+        exit 1
+    fi
+    validate_olivetin_final_config "$CONFIG_FILE" "false" "" "" "false"
+    PREFLIGHT_STATUS="$(printf '%s\n' "$PREFLIGHT_LISTENER" | sed -n '1p')"
+    PREFLIGHT_HOST="$(printf '%s\n' "$PREFLIGHT_LISTENER" | sed -n '2p')"
+    PREFLIGHT_PORT="$(printf '%s\n' "$PREFLIGHT_LISTENER" | sed -n '3p')"
+    if [[ "$PREFLIGHT_STATUS" == "omitted" ]]; then
+        APP_BIND_HOST="${NORMALIZED_EXPLICIT_BIND_HOST:-127.0.0.1}"
+        APP_PORT="${EXPLICIT_APP_PORT:-1337}"
+    elif [[ -z "$NORMALIZED_EXPLICIT_BIND_HOST" ]] && is_olivetin_wildcard_host "$PREFLIGHT_HOST"; then
+        APP_BIND_HOST="127.0.0.1"
+        APP_PORT="${EXPLICIT_APP_PORT:-$PREFLIGHT_PORT}"
+    else
+        APP_BIND_HOST="${NORMALIZED_EXPLICIT_BIND_HOST:-$PREFLIGHT_HOST}"
+        APP_PORT="${EXPLICIT_APP_PORT:-$PREFLIGHT_PORT}"
+    fi
+    LISTEN_ADDR="$(format_olivetin_listen_addr "$APP_BIND_HOST" "$APP_PORT")"
+fi
+export AF_APP_PORT="$APP_PORT"
+log_info "Planned ${APP_LABEL} listener: ${LISTEN_ADDR}"
+
+ARCH="$(LC_ALL=C dpkg --print-architecture)"
+case "$ARCH" in
+    amd64)   OLIVETIN_ARCH="linux-amd64" ;;
+    arm64)   OLIVETIN_ARCH="linux-arm64" ;;
+    armhf)   OLIVETIN_ARCH="linux-arm7" ;;
+    armel)   OLIVETIN_ARCH="linux-arm5" ;;
+    riscv64) OLIVETIN_ARCH="linux-riscv64" ;;
+    *)
+        print_error "Unsupported architecture for ${APP_LABEL}: ${ARCH}"
+        exit 1
+        ;;
+esac
+
+# Preflight disk space checks before downloading or staging.
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+if [[ -L "$SCRATCH_ROOT" ]]; then
+    print_error "Refusing symlinked scratch directory: ${SCRATCH_ROOT}"
+    exit 1
+fi
+mkdir -p -m 0755 "$SCRATCH_ROOT"
+if ! LC_ALL=C check_disk_space "$SCRATCH_ROOT" 256; then
+    print_error "Insufficient disk space in download scratch directory: ${SCRATCH_ROOT}"
+    exit 1
+fi
+if ! LC_ALL=C check_disk_space "$(dirname "$APP_INSTALL_DIR")" 512; then
+    print_error "Insufficient disk space for ${APP_LABEL} staging and rollback backup in $(dirname "$APP_INSTALL_DIR")"
+    exit 1
+fi
+if ! LC_ALL=C check_disk_space "$(dirname "$APP_DATA_DIR")" 128; then
+    print_error "Insufficient disk space for ${APP_LABEL} data directory in $(dirname "$APP_DATA_DIR")"
+    exit 1
+fi
+if ! LC_ALL=C check_disk_space "$(dirname "$CONFIG_DIR")" 32; then
+    print_error "Insufficient disk space for ${APP_LABEL} configuration directory in $(dirname "$CONFIG_DIR")"
+    exit 1
+fi
+
+report_progress 25 "Resolving ${APP_LABEL} release (${OLIVETIN_ARCH})..."
+if ! OLIVETIN_VERSION="$(github_latest_tag "$GITHUB_REPOSITORY" "$OLIVETIN_FALLBACK_VERSION")"; then
+    print_error "Failed to resolve ${APP_LABEL} release version from ${GITHUB_REPOSITORY}."
+    exit 1
+fi
+OLIVETIN_VERSION="${OLIVETIN_VERSION#v}"
+if [[ ! "$OLIVETIN_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([-.][0-9A-Za-z.]+)?$ ]]; then
+    print_error "Resolved invalid ${APP_LABEL} release version: ${OLIVETIN_VERSION:-empty}"
+    exit 1
+fi
+if [[ -z "${AF_TARGET_VERSION:-}" && "$OLIVETIN_VERSION" != "${OLIVETIN_MAJOR_PREFIX}"* ]]; then
+    print_error "Refusing unexpected ${APP_LABEL} major release tag '${OLIVETIN_VERSION}' (expected ${OLIVETIN_MAJOR_PREFIX}*; set AF_TARGET_VERSION to override)."
+    exit 1
+fi
+
+if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+    write_app_version "${APP_INSTALL_DIR}/.af-version" "$OLIVETIN_VERSION" --check
+fi
+
+ARCHIVE_ROOT="OliveTin-${OLIVETIN_ARCH}"
+ASSET_NAME="${ARCHIVE_ROOT}.tar.gz"
+OLIVETIN_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${OLIVETIN_VERSION}/${ASSET_NAME}"
+
+WORK_DIR=""
+STAGED_TAR=""
+DATA_DIR_EXISTED_BEFORE=false
+[[ ! -e "$APP_DATA_DIR" ]] || DATA_DIR_EXISTED_BEFORE=true
+
+olivetin_pre_stage_exit() {
+    local status="$1"
+    rm -rf -- "${WORK_DIR:-}" 2>/dev/null || true
+    rm -f -- "${STAGED_TAR:-}" 2>/dev/null || true
+    exit "$status"
+}
+
+olivetin_rollback_hook() {
+    rm -rf -- "${WORK_DIR:-}" 2>/dev/null || true
+    rm -f -- "${STAGED_TAR:-}" 2>/dev/null || true
+    if [[ "${DATA_DIR_EXISTED_BEFORE:-false}" != true && ( -e "$APP_DATA_DIR" || -L "$APP_DATA_DIR" ) ]]; then
+        safe_rm_rf "$APP_DATA_DIR" || return 1
+    fi
+    if [[ "${CREATED_APP_USER:-false}" == true ]]; then
+        if [[ "${CREATED_APP_GROUP:-false}" == true ]]; then
+            DELETE_DATA=true purge_system_user "$APP_USER" --keep-home || return 1
+        else
+            if LC_ALL=C getent passwd "$APP_USER" >/dev/null 2>&1; then
+                userdel "$APP_USER" >/dev/null 2>&1 || return 1
+            fi
+            # Debian/Ubuntu (USERGROUPS_ENAB yes) make userdel also delete a same-named empty
+            # primary group; restore the pre-existing group with its original GID.
+            if ! LC_ALL=C getent group "$APP_GROUP" >/dev/null 2>&1; then
+                [[ -n "${ORIG_GROUP_GID:-}" ]] || return 1
+                groupadd --system -g "$ORIG_GROUP_GID" "$APP_GROUP" >/dev/null 2>&1 || return 1
+            fi
+        fi
+    fi
+}
+
+olivetin_post_stage_exit() {
+    local status="$1"
+    rm -rf -- "${WORK_DIR:-}" 2>/dev/null || true
+    rm -f -- "${STAGED_TAR:-}" 2>/dev/null || true
+    rollback_app_archive_update "$status"
+}
+
+report_progress 40 "Downloading and verifying ${APP_LABEL} ${OLIVETIN_VERSION}..."
+WORK_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-work.XXXXXX")"
+chmod 0700 "$WORK_DIR"
+trap 'olivetin_pre_stage_exit $?' EXIT
+
+TMP_TAR="${WORK_DIR}/${ASSET_NAME}"
+# Never pass RELEASE_JSON via env/argv; let verify_download_sha256 fetch metadata cleanly
+# inside our private work directory without sibling checksums.txt exposure.
+unset RELEASE_JSON
+if ! af_logged download_file "$OLIVETIN_URL" "$TMP_TAR" "$PACKAGE_NAME"; then
+    print_error "Failed to download or verify ${APP_LABEL} ${OLIVETIN_VERSION} from ${OLIVETIN_URL}"
+    exit 1
+fi
+af_validate_tar_archive "$TMP_TAR"
+
+# Move verified tarball out of WORK_DIR and remove WORK_DIR before stage_app_archive
+# installs its own EXIT trap, preventing WORK_DIR leaks if stage_app_archive fails mid-way.
+# stage_app_archive tracks AF_ARCHIVE_ARCHIVE=$STAGED_TAR and deletes it on success or rollback.
+STAGED_TAR="$(mktemp "${SCRATCH_ROOT}/${PACKAGE_NAME}-archive.XXXXXX")"
+chmod 0600 "$STAGED_TAR"
+mv -f -- "$TMP_TAR" "$STAGED_TAR"
+rm -rf -- "$WORK_DIR"
+WORK_DIR=""
+
+mkdir -p -m 0755 "$(dirname "$APP_INSTALL_DIR")"
+report_progress 55 "Staging ${APP_LABEL} ${OLIVETIN_VERSION}..."
+# Pass only /etc/olivetin as state path so rollback restores config/sessions link without
+# copying potentially large execution logs from /var/lib/olivetin/logs.
+stage_app_archive "$STAGED_TAR" "$APP_INSTALL_DIR" "OliveTin" "$CONFIG_DIR" "$SERVICE_NAME" "$ARCHIVE_ROOT"
+STAGED_TAR=""
+AF_ARCHIVE_ROLLBACK_HOOK="olivetin_rollback_hook"
+trap 'olivetin_post_stage_exit $?' EXIT
+
+prune_olivetin_install_dir "$APP_INSTALL_DIR"
+chmod 0755 "$APP_INSTALL_DIR" "$APP_BINARY"
+queue_app_version "${APP_INSTALL_DIR}/.af-version" "$OLIVETIN_VERSION"
+
+if [[ "$ACCOUNT_PREEXISTED" == false ]]; then
+    if [[ "$GROUP_PREEXISTED" == true ]] || LC_ALL=C getent group "$APP_GROUP" >/dev/null 2>&1; then
+        ORIG_GROUP_GID="$(LC_ALL=C getent group "$APP_GROUP" | cut -d: -f3)"
+        useradd --system --gid "$APP_GROUP" --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+        CREATED_APP_USER=true
+        CREATED_APP_GROUP=false
+    else
+        useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+        CREATED_APP_USER=true
+        CREATED_APP_GROUP=true
+    fi
+fi
+
+report_progress 70 "Configuring ${APP_LABEL}..."
+# af-olivetin.service is now stopped by stage_app_archive; re-validate and set
+# directory ownership/permissions with O_DIRECTORY|O_NOFOLLOW + fchown/fchmod.
+ensure_olivetin_dirs_safe \
+    "${CONFIG_DIR}|root|${APP_GROUP}|0750" \
+    "${CUSTOM_WEBUI_DIR}|root|${APP_GROUP}|0750" \
+    "${CUSTOM_THEMES_DIR}|root|${APP_GROUP}|0750" \
+    "${APP_DATA_DIR}|${APP_USER}|${APP_GROUP}|0750" \
+    "${APP_LOGS_DIR}|${APP_USER}|${APP_GROUP}|0750" \
+    "${APP_LOGS_RESULTS_DIR}|${APP_USER}|${APP_GROUP}|0750" \
+    "${APP_LOGS_OUTPUT_DIR}|${APP_USER}|${APP_GROUP}|0750"
+
+if [[ "$CREATED_APP_USER" == true ]]; then
+    CREATED_UID="$(LC_ALL=C getent passwd "$APP_USER" | cut -d: -f3)"
+    CREATED_GID="$(LC_ALL=C getent group "$APP_GROUP" | cut -d: -f3)"
+    if [[ ! "$CREATED_UID" =~ ^[0-9]+$ || ! "$CREATED_GID" =~ ^[0-9]+$ ]]; then
+        print_error "Failed to determine uid/gid for newly created account '${APP_USER}'."
+        exit 1
+    fi
+    GROUP_CREATED_FLAG=0
+    [[ "$CREATED_APP_GROUP" != true ]] || GROUP_CREATED_FLAG=1
+    printf 'account=%s\ncreated_by=aetherflow\ngroup_created=%s\nuid=%s\ngid=%s\n' \
+        "$APP_USER" "$GROUP_CREATED_FLAG" "$CREATED_UID" "$CREATED_GID" \
+        | write_olivetin_file_from_stdin "$ACCOUNT_MARKER" root root 0600
+fi
+
+# Ensure /etc/olivetin/sessions.yaml -> /var/lib/olivetin/sessions.yaml (0600 olivetin:olivetin)
+# so OliveTin can persist sessions with os.WriteFile while /etc/olivetin stays read-only.
+ensure_olivetin_sessions_safe "$SESSIONS_LINK" "$SESSIONS_TARGET_FILE" "$APP_USER" "$APP_GROUP"
+
+EXPECTED_FINAL_LISTEN=""
+ROTATED_USER_FOR_CHECK=""
+
+if [[ "$NEED_FRESH_CONFIG" == true ]]; then
+    ADMIN_PASS_HASH="$(printf '%s' "$PASSWORD_TO_HASH" | hash_olivetin_password)"
+    unset PASSWORD_TO_HASH FRESH_PASS EXPLICIT_CONFIG_PASS
+    printf '%s\n' "$ADMIN_PASS_HASH" | render_olivetin_fresh_config \
+        "$LISTEN_ADDR" \
+        "$APP_WEBUI_DIR" \
+        "$APP_LOGS_RESULTS_DIR" \
+        "$APP_LOGS_OUTPUT_DIR" \
+        "$ADMIN_USER" | write_olivetin_file_from_stdin "$CONFIG_FILE" root "$APP_GROUP" 0640
+    unset ADMIN_PASS_HASH
+    EXPECTED_FINAL_LISTEN="$LISTEN_ADDR"
+else
+    # Re-parse retained listener after service stop to avoid TOCTOU.
+    if ! RETAINED_LISTENER="$(parse_olivetin_listener "$CONFIG_FILE")"; then
+        print_error "Failed to parse listenAddressSingleHTTPFrontend from retained ${CONFIG_FILE}."
+        exit 1
+    fi
+    RETAINED_STATUS="$(printf '%s\n' "$RETAINED_LISTENER" | sed -n '1p')"
+    RETAINED_HOST="$(printf '%s\n' "$RETAINED_LISTENER" | sed -n '2p')"
+    RETAINED_PORT="$(printf '%s\n' "$RETAINED_LISTENER" | sed -n '3p')"
+
+    NEW_LISTEN_ADDR=""
+    if [[ "$RETAINED_STATUS" == "omitted" ]]; then
+        TARGET_HOST="${NORMALIZED_EXPLICIT_BIND_HOST:-127.0.0.1}"
+        TARGET_PORT="${EXPLICIT_APP_PORT:-1337}"
+        NEW_LISTEN_ADDR="$(format_olivetin_listen_addr "$TARGET_HOST" "$TARGET_PORT")"
+        print_warn "Retained ${CONFIG_FILE} omits listenAddressSingleHTTPFrontend (OliveTin upstream defaults to 0.0.0.0:1337); setting ${NEW_LISTEN_ADDR} to keep the listener explicit and loopback-safe."
+    elif [[ -z "$NORMALIZED_EXPLICIT_BIND_HOST" ]] && is_olivetin_wildcard_host "$RETAINED_HOST"; then
+        TARGET_HOST="127.0.0.1"
+        TARGET_PORT="${EXPLICIT_APP_PORT:-$RETAINED_PORT}"
+        EXISTING_ADDR="$(format_olivetin_listen_addr "$RETAINED_HOST" "$RETAINED_PORT")"
+        NEW_LISTEN_ADDR="$(format_olivetin_listen_addr "$TARGET_HOST" "$TARGET_PORT")"
+        print_warn "Rewriting empty or wildcard listener (${EXISTING_ADDR}) in ${CONFIG_FILE} to ${NEW_LISTEN_ADDR}; set AF_BIND_ADDRESS explicitly to bind on all interfaces."
+    elif [[ -n "$EXPLICIT_APP_PORT" || -n "$NORMALIZED_EXPLICIT_BIND_HOST" ]]; then
+        TARGET_HOST="${NORMALIZED_EXPLICIT_BIND_HOST:-$RETAINED_HOST}"
+        TARGET_PORT="${EXPLICIT_APP_PORT:-$RETAINED_PORT}"
+        EXISTING_ADDR="$(format_olivetin_listen_addr "$RETAINED_HOST" "$RETAINED_PORT")"
+        CANDIDATE_ADDR="$(format_olivetin_listen_addr "$TARGET_HOST" "$TARGET_PORT")"
+        if [[ "$CANDIDATE_ADDR" != "$EXISTING_ADDR" ]]; then
+            NEW_LISTEN_ADDR="$CANDIDATE_ADDR"
+        fi
+    fi
+
+    NEW_PASS_HASH=""
+    if [[ "$PASSWORD_ROTATION_REQUESTED" == true ]]; then
+        NEW_PASS_HASH="$(printf '%s' "$PASSWORD_TO_HASH" | hash_olivetin_password)"
+    fi
+    unset PASSWORD_TO_HASH FRESH_PASS EXPLICIT_CONFIG_PASS
+
+    if [[ -n "$NEW_LISTEN_ADDR" || -n "$NEW_PASS_HASH" ]]; then
+        UPDATE_MODE="$(printf '%s' "$NEW_PASS_HASH" | update_olivetin_retained_config \
+            "$CONFIG_FILE" \
+            "$NEW_LISTEN_ADDR" \
+            "$ADMIN_USER" \
+            "$APP_GROUP")"
+        unset NEW_PASS_HASH
+        if [[ "$UPDATE_MODE" == "fallback_dump" ]]; then
+            print_warn "Rewrote ${CONFIG_FILE} via YAML serializer because its non-standard or flow-style layout could not be edited in place; comments or YAML formatting may have been normalized."
+        fi
+        if [[ -n "$NEW_LISTEN_ADDR" ]]; then
+            EXPECTED_FINAL_LISTEN="$NEW_LISTEN_ADDR"
+            log_info "Updated listenAddressSingleHTTPFrontend in ${CONFIG_FILE} to ${NEW_LISTEN_ADDR}."
+        fi
+        if [[ "$PASSWORD_ROTATION_REQUESTED" == true ]]; then
+            ROTATED_USER_FOR_CHECK="$ADMIN_USER"
+            log_info "Rotated local user password hash for '${ADMIN_USER}' in ${CONFIG_FILE}."
+            REVOKE_RESULT="$(revoke_olivetin_local_sessions "$SESSIONS_TARGET_FILE" "$ADMIN_USER" "$APP_USER" "$APP_GROUP")"
+            case "$REVOKE_RESULT" in
+                revoked\ *)
+                    log_info "Revoked ${REVOKE_RESULT#revoked } persisted local session(s) for '${ADMIN_USER}' in ${SESSIONS_TARGET_FILE}."
+                    ;;
+                cleared\ *)
+                    print_warn "Cleared ${SESSIONS_TARGET_FILE} during password rotation because existing session data could not be parsed reliably (${REVOKE_RESULT#cleared })."
+                    ;;
+                noop)
+                    log_info "No persisted local sessions for '${ADMIN_USER}' required revocation in ${SESSIONS_TARGET_FILE}."
+                    ;;
+            esac
+        fi
+    else
+        unset NEW_PASS_HASH
+        log_info "Retaining existing ${CONFIG_FILE} untouched."
+    fi
+    ensure_olivetin_file_perms_safe "$CONFIG_FILE" root "$APP_GROUP" 0640
+fi
+
+# Validate final config parses to a single YAML document with intended auth settings before restart.
+validate_olivetin_final_config "$CONFIG_FILE" "$NEED_FRESH_CONFIG" "$EXPECTED_FINAL_LISTEN" "$ROTATED_USER_FOR_CHECK"
+
+chown -hRP root:root "$APP_INSTALL_DIR"
+chmod -R go-w,a+rX "$APP_INSTALL_DIR"
+chmod 0755 "$APP_BINARY"
+chown -h "root:${APP_GROUP}" "$CONFIG_DIR" "$CUSTOM_WEBUI_DIR" "$CUSTOM_THEMES_DIR" "$CONFIG_FILE"
+chown -h root:root "$SESSIONS_LINK"
+if [[ -f "$ACCOUNT_MARKER" ]]; then
+    chown -h root:root "$ACCOUNT_MARKER"
+fi
+# Service-writable /var/lib/olivetin and sessions.yaml ownership/modes are enforced via
+# fd-based O_NOFOLLOW helpers (ensure_olivetin_dirs_safe / ensure_olivetin_sessions_safe);
+# never run recursive root chown inside /var/lib/olivetin.
+
+report_progress 80 "Installing and starting ${SERVICE_NAME}.service..."
+render_olivetin_unit "$APP_LABEL" "$APP_USER" "$APP_GROUP" "$APP_DATA_DIR" "$APP_BINARY" "$CONFIG_DIR" \
+    | write_config_file "$UNIT_PATH" 0644
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+if ! EFFECTIVE_LISTENER="$(parse_olivetin_listener "$CONFIG_FILE")"; then
+    print_error "Failed to read effective listener from ${CONFIG_FILE}."
+    exit 1
+fi
+EFFECTIVE_HOST="$(printf '%s\n' "$EFFECTIVE_LISTENER" | sed -n '2p')"
+EFFECTIVE_PORT="$(printf '%s\n' "$EFFECTIVE_LISTENER" | sed -n '3p')"
+export AF_APP_PORT="$EFFECTIVE_PORT"
+
+case "$EFFECTIVE_HOST" in
+    ""|0.0.0.0|127.0.0.1|localhost)
+        PROBE_DISPLAY_HOST="127.0.0.1"
+        READINESS_TARGET="/readyz"
+        ;;
+    ::|"[::]")
+        PROBE_DISPLAY_HOST="[::1]"
+        READINESS_TARGET="http://[::1]:${EFFECTIVE_PORT}/readyz"
+        ;;
+    *:*)
+        PROBE_DISPLAY_HOST="[${EFFECTIVE_HOST}]"
+        READINESS_TARGET="http://[${EFFECTIVE_HOST}]:${EFFECTIVE_PORT}/readyz"
+        ;;
+    *)
+        PROBE_DISPLAY_HOST="$EFFECTIVE_HOST"
+        READINESS_TARGET="http://${EFFECTIVE_HOST}:${EFFECTIVE_PORT}/readyz"
+        ;;
+esac
+
+report_progress 90 "Waiting for ${APP_LABEL} readiness..."
+wait_for_service_ready "$SERVICE_NAME" "$EFFECTIVE_PORT" "$READINESS_TARGET" "$READINESS_ATTEMPTS"
+finish_app_archive_update "$SERVICE_NAME" "$EFFECTIVE_PORT" "$READINESS_TARGET"
+
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+rm -rf -- "${WORK_DIR:-}"
+report_progress 100 "${APP_LABEL} ${OLIVETIN_VERSION} installed on ${PROBE_DISPLAY_HOST}:${EFFECTIVE_PORT}."
+log_info "${PACKAGE_NAME} ${ACTION} complete."

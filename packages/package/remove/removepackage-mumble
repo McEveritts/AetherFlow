@@ -1,0 +1,144 @@
+#!/bin/bash
+#
+# [AetherFlow Remove Script - Mumble Server]
+#
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="mumble"
+APP_NAME="Mumble Server"
+SERVICE_NAME="mumble-server"
+SERVICE_UNIT="${SERVICE_NAME}.service"
+DATA_DIR="/var/lib/mumble-server"
+LOG_DIR="/var/log/mumble-server"
+VERSION_DIR="/var/lib/aetherflow/mumble"
+VERSION_RECEIPT="${VERSION_DIR}/.af-version"
+LEGACY_VERSION_RECEIPT="${DATA_DIR}/.af-version"
+SUPERUSER_RECEIPT="/opt/AetherFlow/logs/mumble_credentials.txt"
+NATIVE_UNIT_PATH="/etc/systemd/system/${SERVICE_UNIT}"
+NATIVE_UNIT_MARKER="# Managed by AetherFlow (native systemd unit for SysV-only mumble-server)"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+log_info "Removing ${APP_NAME} (DELETE_DATA=${DELETE_DATA:-false})..."
+report_progress 0 "Preparing ${APP_NAME} removal..."
+
+# Validate receipt path(s) before removing to prevent symlink traversal.
+if ! validate_config_paths "${VERSION_RECEIPT}"; then
+    print_error "Refusing unsafe or symlinked version receipt path: ${VERSION_RECEIPT}"
+    exit 1
+fi
+if [[ -e "${LEGACY_VERSION_RECEIPT}" || -L "${LEGACY_VERSION_RECEIPT}" ]]; then
+    if ! validate_config_paths "${LEGACY_VERSION_RECEIPT}"; then
+        print_error "Refusing unsafe or symlinked legacy version receipt path: ${LEGACY_VERSION_RECEIPT}"
+        exit 1
+    fi
+fi
+
+report_progress 15 "Stopping and disabling ${SERVICE_UNIT}..."
+# Stop and disable before deleting any AetherFlow-managed unit file so
+# /etc/systemd/system/multi-user.target.wants/mumble-server.service is never left dangling.
+# Only delete unit/drop-in files carrying NATIVE_UNIT_MARKER; never touch operator units/drop-ins.
+stop_systemd_unit "${SERVICE_UNIT}"
+if ! systemctl disable -- "${SERVICE_UNIT}" >/dev/null 2>&1; then
+    if declare -F systemd_unit_inactive >/dev/null 2>&1; then
+        systemd_unit_inactive "${SERVICE_UNIT}" true || exit 1
+    fi
+fi
+if ! af_logged systemctl reset-failed -- "${SERVICE_UNIT}"; then
+    if declare -F systemd_unit_inactive >/dev/null 2>&1; then
+        systemd_unit_inactive "${SERVICE_UNIT}" true || exit 1
+    fi
+fi
+if [[ -L "${NATIVE_UNIT_PATH}" ]]; then
+    print_warn "Leaving symlinked systemd unit ${NATIVE_UNIT_PATH} untouched."
+elif [[ -f "${NATIVE_UNIT_PATH}" ]]; then
+    if grep -Fqx "${NATIVE_UNIT_MARKER}" "${NATIVE_UNIT_PATH}" 2>/dev/null; then
+        rm -f -- "${NATIVE_UNIT_PATH}"
+        log_info "Removed AetherFlow-managed systemd unit ${NATIVE_UNIT_PATH}."
+    else
+        print_warn "Leaving non-AetherFlow systemd unit ${NATIVE_UNIT_PATH} untouched."
+    fi
+fi
+if [[ -L "${NATIVE_UNIT_PATH}.d" ]]; then
+    print_warn "Leaving symlinked systemd drop-in directory ${NATIVE_UNIT_PATH}.d untouched."
+elif [[ -d "${NATIVE_UNIT_PATH}.d" ]]; then
+    while IFS= read -r -d '' dropin_file; do
+        if [[ -f "$dropin_file" && ! -L "$dropin_file" ]] && grep -Fqx "${NATIVE_UNIT_MARKER}" "$dropin_file" 2>/dev/null; then
+            rm -f -- "$dropin_file"
+        fi
+    done < <(find "${NATIVE_UNIT_PATH}.d" -maxdepth 1 -mindepth 1 -name '*.conf' -print0 2>/dev/null || true)
+    rmdir -- "${NATIVE_UNIT_PATH}.d" 2>/dev/null || true
+fi
+af_logged systemctl daemon-reload
+
+report_progress 35 "Closing firewall ports for ${APP_NAME}..."
+af_firewall_close_package "${PACKAGE_NAME}"
+
+report_progress 60 "Removing mumble-server APT package..."
+# Debian/Ubuntu mumble-server.postrm wipes /var/lib/mumble-server and deletes the
+# mumble-server account on `purge`, so ordinary uninstalls MUST use `remove`.
+APT_REMOVE_ACTION="remove"
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    APT_REMOVE_ACTION="purge"
+fi
+DEBIAN_FRONTEND=noninteractive af_logged apt-get "${APT_REMOVE_ACTION}" -y mumble-server
+
+if [[ -L "${VERSION_RECEIPT}" ]]; then
+    print_error "Refusing symlinked version receipt path: ${VERSION_RECEIPT}"
+    exit 1
+fi
+rm -f -- "${VERSION_RECEIPT}"
+if [[ -d "${VERSION_DIR}" && ! -L "${VERSION_DIR}" ]]; then
+    rmdir -- "${VERSION_DIR}" 2>/dev/null || true
+fi
+if [[ -e "${LEGACY_VERSION_RECEIPT}" || -L "${LEGACY_VERSION_RECEIPT}" ]]; then
+    if [[ -L "${LEGACY_VERSION_RECEIPT}" ]]; then
+        print_error "Refusing symlinked legacy version receipt path: ${LEGACY_VERSION_RECEIPT}"
+        exit 1
+    fi
+    rm -f -- "${LEGACY_VERSION_RECEIPT}"
+fi
+af_logged systemctl daemon-reload
+
+report_progress 80 "Applying ${APP_NAME} data retention policy..."
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    log_info "DELETE_DATA=true: Purging ${DATA_DIR}, ${LOG_DIR}, credentials receipt, and Mumble configuration..."
+    if ! validate_config_paths /etc/mumble-server.ini /etc/default/mumble-server "${SUPERUSER_RECEIPT}"; then
+        print_error "Refusing unsafe or symlinked Mumble file during purge."
+        exit 1
+    fi
+    safe_rm_rf "${DATA_DIR}" "${LOG_DIR}" "/etc/mumble"
+    rm -f -- /etc/mumble-server.ini /etc/default/mumble-server "${SUPERUSER_RECEIPT}"
+    purge_system_user "mumble-server"
+else
+    log_info "Retaining Mumble Server data (${DATA_DIR}), configuration, and credentials receipt because DELETE_DATA is not true."
+fi
+
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "${APP_NAME} removed."
+log_info "${PACKAGE_NAME} removed successfully"

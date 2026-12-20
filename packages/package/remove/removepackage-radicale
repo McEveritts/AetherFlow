@@ -1,0 +1,333 @@
+#!/bin/bash
+#
+# [AetherFlow Remove Script - Radicale]
+# Stops and removes af-radicale.service and /opt/radicale while retaining
+# /var/lib/radicale (calendars/contacts) and /etc/radicale (config/users)
+# unless DELETE_DATA=true.
+#
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="radicale"
+APP_LABEL="Radicale"
+SERVICE_UNIT="af-radicale.service"
+APP_USER="radicale"
+INSTALL_DIR="/opt/radicale"
+DATA_DIR="/var/lib/radicale"
+CONFIG_DIR="/etc/radicale"
+CONFIG_FILE="${CONFIG_DIR}/config"
+MANAGED_MARKER="${CONFIG_DIR}/.af-managed"
+UNIT_PATH="/etc/systemd/system/${SERVICE_UNIT}"
+AF_RUN_DIR="/run/aetherflow"
+LOCK_DIR_PRIV="${AF_RUN_DIR}/pkg-locks"
+PKG_LOCK_FILE="${LOCK_DIR_PRIV}/radicale.lock"
+
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+# Acquire root-only package lock under /run/aetherflow/pkg-locks (never /run/lock).
+if [[ ! -e /run && ! -L /run ]]; then
+    mkdir -p -m 0755 /run
+fi
+if ! python3 -I - "$AF_RUN_DIR" "$LOCK_DIR_PRIV" "$PKG_LOCK_FILE" <<'PYLOCKDIR'
+from __future__ import annotations
+import errno, os, pathlib, stat, sys
+from typing import Optional
+
+run_dir = pathlib.PurePath(sys.argv[1])
+lock_dir = pathlib.PurePath(sys.argv[2])
+lock_file = pathlib.PurePath(sys.argv[3])
+is_root = os.geteuid() == 0
+
+def open_dir_nofollow(path: pathlib.PurePath, create_leaf_mode: Optional[int] = None, enforce_mode: Optional[int] = None, require_root_owner: bool = False):
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        parts = path.parts[1:]
+        for idx, comp in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except FileNotFoundError:
+                if create_leaf_mode is None or not is_last:
+                    raise
+                os.mkdir(comp, create_leaf_mode, dir_fd=dfd)
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                if is_root:
+                    os.fchown(nxt, 0, 0)
+                os.fchmod(nxt, create_leaf_mode)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SystemExit(f"Refusing unsafe non-directory or symlink path component while opening {path}: {comp}")
+                raise
+            os.close(dfd)
+            dfd = nxt
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"Refusing non-directory path: {path}")
+        if is_root and require_root_owner and st.st_uid != 0:
+            raise SystemExit(f"Refusing non-root owned lock directory {path} (uid={st.st_uid})")
+        if is_root and (st.st_mode & 0o002):
+            raise SystemExit(f"Refusing world-writable directory {path} (mode={stat.S_IMODE(st.st_mode):04o})")
+        if enforce_mode is not None:
+            if is_root:
+                os.fchown(dfd, 0, 0)
+            os.fchmod(dfd, enforce_mode)
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+rd = open_dir_nofollow(run_dir, create_leaf_mode=0o750, enforce_mode=None, require_root_owner=True)
+os.close(rd)
+ld = open_dir_nofollow(lock_dir, create_leaf_mode=0o700, enforce_mode=0o700, require_root_owner=True)
+try:
+    try:
+        st = os.stat(lock_file.name, dir_fd=ld, follow_symlinks=False)
+    except FileNotFoundError:
+        fd = os.open(lock_file.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=ld)
+        try:
+            if is_root:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing unsafe lock file: {lock_file}")
+        if is_root and st.st_uid != 0:
+            raise SystemExit(f"Refusing non-root owned lock file: {lock_file}")
+finally:
+    os.close(ld)
+PYLOCKDIR
+then
+    print_error "Failed to prepare root-only Radicale lock directory ${LOCK_DIR_PRIV}."
+    exit 1
+fi
+
+exec 9>"$PKG_LOCK_FILE"
+flock -n 9 || { print_error "Another Radicale operation is running."; exit 1; }
+
+# Check whether the distro `radicale` APT package is present (active or config-files)
+# so this remover NEVER deletes distro-owned /etc/radicale, /var/lib/radicale, or user.
+DISTRO_RADICALE_PRESENT=false
+DISTRO_RADICALE_STATUS=""
+if command -v dpkg-query >/dev/null 2>&1; then
+    DISTRO_RADICALE_STATUS="$(dpkg-query -W -f='${Status}\n' radicale 2>/dev/null || true)"
+    if [[ "$DISTRO_RADICALE_STATUS" =~ (^|[[:space:]])(installed|unpacked|half-configured|half-installed|triggers-awaited|triggers-pending|config-files)$ ]]; then
+        DISTRO_RADICALE_PRESENT=true
+    fi
+fi
+
+# Determine before removing AetherFlow artifacts whether /etc/radicale & /var/lib/radicale
+# belong to this AetherFlow installer (so foreign manual installs are never purged).
+AETHERFLOW_OWNS_DATA=false
+if [[ ( -f "$UNIT_PATH" && ! -L "$UNIT_PATH" ) || ( -f "${INSTALL_DIR}/.af-version" && ! -L "${INSTALL_DIR}/.af-version" ) ]] || \
+   { declare -F has_lock >/dev/null 2>&1 && has_lock "$PACKAGE_NAME"; } || \
+   [[ -f "${LOCK_DIR:-/install}/.${PACKAGE_NAME}.retained" ]]; then
+    AETHERFLOW_OWNS_DATA=true
+elif python3 -I - "$MANAGED_MARKER" "$CONFIG_FILE" <<'PYOWN' 9>&-
+from __future__ import annotations
+import errno, os, pathlib, stat, sys
+
+def read_reg_nofollow(path_str: str, require_root: bool = False):
+    is_root = os.geteuid() == 0
+    p = pathlib.PurePath(path_str)
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for comp in p.parts[1:-1]:
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except OSError:
+                return None
+            os.close(dfd)
+            dfd = nxt
+        try:
+            fd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return None
+            if is_root and require_root and st.st_uid != 0:
+                return None
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                fd = -1
+                return fh.read(65536)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    finally:
+        os.close(dfd)
+
+marker = read_reg_nofollow(sys.argv[1], require_root=True)
+if marker is not None and marker.strip() == "radicale":
+    raise SystemExit(0)
+cfg = read_reg_nofollow(sys.argv[2], require_root=False)
+if cfg is not None and "# AetherFlow managed Radicale configuration" in cfg:
+    raise SystemExit(0)
+raise SystemExit(1)
+PYOWN
+then
+    AETHERFLOW_OWNS_DATA=true
+fi
+
+# Under the lock, remove stale Radicale staging/backup directories in /opt that strictly
+# match our name pattern, are root-owned real directories on the same filesystem, and
+# carry our ownership marker (or 0700-strict build dir mode if killed before marker write).
+cleanup_stale_opt_dirs() {
+    local opt_dir="$1"
+    python3 -I - "$opt_dir" "$PACKAGE_NAME" <<'PYSTALECLEAN' 9>&-
+from __future__ import annotations
+import errno, os, pathlib, re, shutil, stat, sys
+
+opt_dir = pathlib.PurePath(sys.argv[1])
+pkg_name = sys.argv[2]
+is_root = os.geteuid() == 0
+
+BUILD_RE = re.compile(r"^\.af-radicale-build\.[A-Za-z0-9_-]+$")
+BACKUP_RE = re.compile(r"^radicale\.af-backup\.[A-Za-z0-9_-]+$")
+
+dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for comp in opt_dir.parts[1:]:
+        try:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError:
+            raise SystemExit(0)
+        os.close(dfd)
+        dfd = nxt
+    opt_st = os.fstat(dfd)
+    errors = []
+
+    def _on_rm_err(func, path, exc_info):
+        err = exc_info[1] if isinstance(exc_info, tuple) else exc_info
+        errors.append(path)
+        sys.stderr.write(f"Warning: failed to remove stale Radicale directory entry {path}: {err}\n")
+
+    for name in os.listdir(dfd):
+        is_build = bool(BUILD_RE.fullmatch(name))
+        is_backup = bool(BACKUP_RE.fullmatch(name))
+        if not is_build and not is_backup:
+            continue
+        try:
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_dev != opt_st.st_dev:
+            continue
+        if is_root and st.st_uid != 0:
+            continue
+        try:
+            efd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError:
+            continue
+        owned = False
+        try:
+            est = os.fstat(efd)
+            if not stat.S_ISDIR(est.st_mode) or est.st_dev != opt_st.st_dev:
+                continue
+            if is_root and est.st_uid != 0:
+                continue
+            try:
+                mfd = os.open(".af-archive-owner", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=efd)
+            except FileNotFoundError:
+                if is_build and (stat.S_IMODE(est.st_mode) & 0o077) == 0:
+                    owned = True
+            except OSError:
+                owned = False
+            else:
+                try:
+                    mst = os.fstat(mfd)
+                    if stat.S_ISREG(mst.st_mode) and mst.st_nlink == 1 and (not is_root or mst.st_uid == 0):
+                        with os.fdopen(mfd, "r", encoding="utf-8", errors="replace") as fh:
+                            mfd = -1
+                            if fh.read(64).strip() == pkg_name:
+                                owned = True
+                finally:
+                    if mfd >= 0:
+                        os.close(mfd)
+        finally:
+            os.close(efd)
+        if owned:
+            try:
+                if sys.version_info >= (3, 12):
+                    shutil.rmtree(str(opt_dir / name), onexc=_on_rm_err)
+                else:
+                    shutil.rmtree(str(opt_dir / name), onerror=_on_rm_err)
+            except OSError as exc:
+                errors.append(str(opt_dir / name))
+                sys.stderr.write(f"Warning: failed to remove stale Radicale directory {opt_dir / name}: {exc}\n")
+    if errors:
+        raise SystemExit(1)
+finally:
+    os.close(dfd)
+PYSTALECLEAN
+}
+
+log_info "Starting ${APP_LABEL} removal (DELETE_DATA=${DELETE_DATA:-false})..."
+report_progress 15 "Stopping and removing ${SERVICE_UNIT}..."
+purge_systemd_unit "$SERVICE_UNIT" 9>&-
+
+report_progress 50 "Removing ${APP_LABEL} virtualenv..."
+safe_rm_rf "$INSTALL_DIR"
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 75 "Purging ${APP_LABEL} AetherFlow-owned data, configuration, backups, and system user..."
+    if declare -F purge_app_backups >/dev/null 2>&1; then
+        purge_app_backups "$PACKAGE_NAME"
+    fi
+    if [[ "$DISTRO_RADICALE_PRESENT" == true ]]; then
+        log_warn "Distro apt package 'radicale' is present (${DISTRO_RADICALE_STATUS}); leaving shared ${DATA_DIR}, ${CONFIG_DIR}, and user ${APP_USER} untouched. Only AetherFlow-owned artifacts were removed."
+    elif [[ "$AETHERFLOW_OWNS_DATA" == false && ( -e "$CONFIG_DIR" || -e "$DATA_DIR" ) ]]; then
+        log_warn "Existing ${CONFIG_DIR}/${DATA_DIR} lack an AetherFlow ownership marker; leaving non-AetherFlow data, configuration, and user ${APP_USER} untouched."
+    else
+        log_info "DELETE_DATA=true: Purging ${DATA_DIR}, ${CONFIG_DIR}, backups, and user ${APP_USER}."
+        safe_rm_rf "$DATA_DIR"
+        safe_rm_rf "$CONFIG_DIR"
+        if [[ "$AETHERFLOW_OWNS_DATA" == true ]]; then
+            purge_system_user "$APP_USER" --keep-home 9>&-
+        fi
+    fi
+else
+    report_progress 75 "Retaining ${APP_LABEL} collections and configuration..."
+    log_info "Retaining ${DATA_DIR}, ${CONFIG_DIR}, and user ${APP_USER} (DELETE_DATA!=true)."
+fi
+
+report_progress 90 "Updating installation lock state and cleaning stale staging/backup directories..."
+remove_lock "$PACKAGE_NAME" 9>&-
+cleanup_stale_opt_dirs "$(dirname "$INSTALL_DIR")" || \
+    log_warn "Could not remove one or more stale Radicale staging/backup directories under $(dirname "$INSTALL_DIR"); removal completed."
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 100 "${APP_LABEL} removed and application data purged."
+else
+    report_progress 100 "${APP_LABEL} removed; collections and configuration retained."
+fi
+log_info "${PACKAGE_NAME} removed successfully."

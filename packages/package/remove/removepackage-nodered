@@ -1,0 +1,249 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Node-RED
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="nodered"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_USER="nodered"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+AF_RUN_DIR="/run/aetherflow"
+PACKAGE_LOCK_DIR="${AF_RUN_DIR}/pkg-locks"
+PACKAGE_LOCK_FILE="${PACKAGE_LOCK_DIR}/${PACKAGE_NAME}.lock"
+PACKAGE_LOCK_FD=""
+
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+for path in "$UNIT_PATH" "${UNIT_PATH}.d" /opt/nodered /opt/nodered-runtime /var/lib/nodered /etc/nodered; do
+    if [[ -L "$path" ]]; then
+        print_error "Refusing symlinked Node-RED path: $path"
+        exit 1
+    fi
+done
+
+release_package_lock() {
+    if [[ -n "${PACKAGE_LOCK_FD:-}" ]]; then
+        if [[ ! -d /proc/self/fd || -e "/proc/self/fd/${PACKAGE_LOCK_FD}" ]]; then
+            exec {PACKAGE_LOCK_FD}>&- || true
+        fi
+        PACKAGE_LOCK_FD=""
+    fi
+}
+trap release_package_lock EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Acquire a root-only non-blocking package lock under /run/aetherflow/pkg-locks
+# (0700 root:root) without ever modifying /run/aetherflow's existing mode or
+# ownership (the runner's shared 0750 root:aetherflow directory holding runner.sock).
+acquire_package_lock() {
+    if [[ ! -e /run && ! -L /run ]]; then
+        mkdir -p -m 0755 /run
+    fi
+    if ! python3 -I - "$AF_RUN_DIR" "$PACKAGE_LOCK_DIR" "$PACKAGE_LOCK_FILE" <<'PYLOCKDIR'
+from __future__ import annotations
+import errno, os, pathlib, stat, sys
+from typing import Optional
+
+run_dir = pathlib.PurePath(sys.argv[1])
+lock_dir = pathlib.PurePath(sys.argv[2])
+lock_file = pathlib.PurePath(sys.argv[3])
+is_root = os.geteuid() == 0
+
+def open_dir_nofollow(
+    path: pathlib.PurePath,
+    create_leaf_mode: Optional[int] = None,
+    enforce_mode: Optional[int] = None,
+    require_root_owner: bool = False,
+):
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        parts = path.parts[1:]
+        for idx, comp in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except FileNotFoundError:
+                if create_leaf_mode is None or not is_last:
+                    raise
+                try:
+                    os.mkdir(comp, create_leaf_mode, dir_fd=dfd)
+                except FileExistsError:
+                    nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                else:
+                    nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                    if is_root:
+                        os.fchown(nxt, 0, 0)
+                    os.fchmod(nxt, create_leaf_mode)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SystemExit(
+                        f"Refusing unsafe non-directory or symlink path component while opening {path}: {comp}"
+                    )
+                raise
+            os.close(dfd)
+            dfd = nxt
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"Refusing non-directory path: {path}")
+        if is_root and require_root_owner and st.st_uid != 0:
+            raise SystemExit(f"Refusing non-root owned lock directory {path} (uid={st.st_uid})")
+        if is_root and (st.st_mode & 0o022):
+            raise SystemExit(
+                f"Refusing group- or world-writable directory {path} (mode={stat.S_IMODE(st.st_mode):04o})"
+            )
+        if enforce_mode is not None:
+            if is_root:
+                os.fchown(dfd, 0, 0)
+            os.fchmod(dfd, enforce_mode)
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+# Ensure /run/aetherflow exists (preserve existing 0750 root:aetherflow from af-runner if present).
+rd = open_dir_nofollow(run_dir, create_leaf_mode=0o750, enforce_mode=None, require_root_owner=True)
+os.close(rd)
+# Ensure /run/aetherflow/pkg-locks is strictly 0700 root:root.
+ld = open_dir_nofollow(lock_dir, create_leaf_mode=0o700, enforce_mode=0o700, require_root_owner=True)
+try:
+    try:
+        st = os.stat(lock_file.name, dir_fd=ld, follow_symlinks=False)
+    except FileNotFoundError:
+        try:
+            fd = os.open(lock_file.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=ld)
+        except FileExistsError:
+            st = os.stat(lock_file.name, dir_fd=ld, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise SystemExit(f"Refusing unsafe lock file: {lock_file}")
+            if is_root and st.st_uid != 0:
+                raise SystemExit(f"Refusing non-root owned lock file: {lock_file}")
+        else:
+            try:
+                if is_root:
+                    os.fchown(fd, 0, 0)
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing unsafe lock file: {lock_file}")
+        if is_root and st.st_uid != 0:
+            raise SystemExit(f"Refusing non-root owned lock file: {lock_file}")
+finally:
+    os.close(ld)
+PYLOCKDIR
+    then
+        print_error "Failed to prepare root-only package lock directory: ${PACKAGE_LOCK_DIR}"
+        return 1
+    fi
+    local old_umask
+    old_umask="$(umask)"
+    umask 077
+    exec {PACKAGE_LOCK_FD}>>"$PACKAGE_LOCK_FILE"
+    umask "$old_umask"
+    if ! flock -n "$PACKAGE_LOCK_FD"; then
+        exec {PACKAGE_LOCK_FD}>&-
+        PACKAGE_LOCK_FD=""
+        print_error "Another ${PACKAGE_NAME} install or removal is already in progress (${PACKAGE_LOCK_FILE})."
+        return 1
+    fi
+}
+
+acquire_package_lock || exit 1
+
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 25 "Stopping and removing ${SERVICE_NAME}.service..."
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    purge_systemd_unit "${SERVICE_NAME}.service"
+else
+    # Retained uninstall: remove the managed unit and AetherFlow sandbox drop-in
+    # while preserving operator systemctl edit overrides (e.g. override.conf).
+    stop_systemd_unit "${SERVICE_NAME}.service"
+    if ! systemctl disable -- "${SERVICE_NAME}.service" {PACKAGE_LOCK_FD}>&- >/dev/null 2>&1; then
+        systemd_unit_inactive "${SERVICE_NAME}.service" true
+    fi
+    if ! af_logged systemctl reset-failed -- "${SERVICE_NAME}.service" {PACKAGE_LOCK_FD}>&-; then
+        systemd_unit_inactive "${SERVICE_NAME}.service" true
+    fi
+    rm -f -- "$UNIT_PATH"
+    if [[ -d "${UNIT_PATH}.d" && ! -L "${UNIT_PATH}.d" ]]; then
+        if [[ -f "${UNIT_PATH}.d/10-aetherflow-sandbox.conf" && ! -L "${UNIT_PATH}.d/10-aetherflow-sandbox.conf" ]]; then
+            rm -f -- "${UNIT_PATH}.d/10-aetherflow-sandbox.conf"
+        fi
+        rmdir -- "${UNIT_PATH}.d" 2>/dev/null || true
+    fi
+fi
+
+report_progress 60 "Removing Node-RED application tree and private Node.js runtime..."
+safe_rm_rf /opt/nodered /opt/nodered-runtime
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging Node-RED data, configuration, staging/recovery artifacts, and service account..."
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/nodered"
+    shopt -s nullglob
+    for stale_dir in \
+        /opt/.nodered-stage.* \
+        /opt/.nodered.af-restore.* \
+        /opt/.nodered-runtime.af-restore.* \
+        /etc/.nodered.af-restore.* \
+        /var/lib/.nodered.af-restore.* \
+        /etc/systemd/system/.af-nodered.service.af-restore.* \
+        /etc/systemd/system/.af-nodered.service.d.af-restore.*; do
+        if [[ -d "$stale_dir" && ! -L "$stale_dir" ]]; then
+            safe_rm_rf "$stale_dir"
+        fi
+    done
+    RECOVERY_ROOT="$(af_resolve_recovery_root)"
+    if [[ -d "$RECOVERY_ROOT" && ! -L "$RECOVERY_ROOT" ]]; then
+        for stale_recovery in "${RECOVERY_ROOT}"/af-nodered-*; do
+            if [[ -d "$stale_recovery" && ! -L "$stale_recovery" ]]; then
+                safe_rm_rf "$stale_recovery"
+            fi
+        done
+    fi
+    shopt -u nullglob
+    safe_rm_rf /var/lib/nodered /etc/nodered
+    if [[ "$LOGFILE" != "/dev/null" && "$LOGFILE" == */* ]]; then
+        _eval_diag_file="${LOGFILE%/*}/nodered-settings-eval.stderr"
+    else
+        _eval_diag_file="/var/log/aetherflow/nodered-settings-eval.stderr"
+    fi
+    if [[ -f "$_eval_diag_file" && ! -L "$_eval_diag_file" ]]; then
+        rm -f -- "$_eval_diag_file" || true
+    fi
+    purge_system_user "${APP_USER}"
+fi
+
+af_logged systemctl daemon-reload {PACKAGE_LOCK_FD}>&-
+remove_lock "${PACKAGE_NAME}" {PACKAGE_LOCK_FD}>&-
+release_package_lock
+report_progress 100 "Node-RED removed; application data and configuration retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

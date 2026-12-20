@@ -1,0 +1,827 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: HomeBox
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="homebox"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="HomeBox"
+APP_USER="homebox"
+APP_GROUP="homebox"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+APP_BINARY="${APP_INSTALL_DIR}/homebox"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
+MANAGED_PATHS_FILE="${APP_CONFIG_DIR}/.af-managed-paths"
+SEED_SOCKET_BASE="/run/af-homebox-seed"
+
+# Never keep master credentials exported in remover child environments.
+unset MASTER_PASS MASTER_HA1 AF_CONFIG_PASS AF_PASS
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+validate_existing_homebox_account() {
+    local _id_uid="" _id_rc=0 _pw_line="" _pw_rc=0 _gr_line="" _gr_rc=0 _pg_line="" _id_gids="" _id_gids_rc=0
+    _id_uid="$(id -u "$APP_USER" 2>/dev/null)" || _id_rc=$?
+    _pw_line="$(getent passwd "$APP_USER" 2>/dev/null)" || _pw_rc=$?
+    _gr_line="$(getent group "$APP_GROUP" 2>/dev/null)" || _gr_rc=$?
+
+    if (( _id_rc != 0 )) && (( _pw_rc == 2 )); then
+        if (( _gr_rc == 2 )) || [[ -z "$_gr_line" ]]; then
+            return 0
+        fi
+        # User absent, but group exists: verify group is a valid non-root system group before groupdel.
+        local _grp_err=""
+        if ! _grp_err="$(python3 -I - "$APP_GROUP" "$_gr_line" "/etc/login.defs" 2>&1 <<'PYEOF'
+import sys
+
+app_group, gr_line, login_defs_path = sys.argv[1:4]
+sys_gid_min = None
+sys_gid_max = None
+gid_min = None
+try:
+    with open(login_defs_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                continue
+            key, val = parts[0], int(parts[1], 10)
+            if key == "SYS_GID_MIN":
+                sys_gid_min = val
+            elif key == "SYS_GID_MAX":
+                sys_gid_max = val
+            elif key == "GID_MIN":
+                gid_min = val
+except OSError:
+    pass
+
+if sys_gid_min is None:
+    sys_gid_min = 100
+if sys_gid_max is None:
+    sys_gid_max = (gid_min - 1) if (gid_min is not None and gid_min > 1) else 999
+if sys_gid_min < 1 or sys_gid_max < sys_gid_min:
+    sys_gid_min, sys_gid_max = 100, 999
+
+gr_fields = gr_line.split(":")
+if len(gr_fields) < 3 or gr_fields[0] != app_group or not gr_fields[2].isdigit():
+    sys.stderr.write(f"Malformed group entry for '{app_group}'\n")
+    raise SystemExit(1)
+gr_gid = int(gr_fields[2], 10)
+if gr_gid == 0 or not (sys_gid_min <= gr_gid <= sys_gid_max):
+    sys.stderr.write(
+        f"Existing group '{app_group}' GID {gr_gid} is outside the system GID range {sys_gid_min}..{sys_gid_max}\n"
+    )
+    raise SystemExit(1)
+PYEOF
+        )"; then
+            print_warn "Refusing to purge '${APP_GROUP}' group: ${_grp_err:-existing group '${APP_GROUP}' is not a valid system group}."
+            return 1
+        fi
+        return 0
+    fi
+    if (( _id_rc != 0 )); then
+        print_warn "Refusing to purge '${APP_USER}' account: account lookup failed inconsistently (id -u failed while getent passwd returned rc ${_pw_rc})."
+        return 1
+    fi
+    if [[ ! "$_id_uid" =~ ^[0-9]+$ ]] || (( 10#$_id_uid == 0 )); then
+        print_warn "Refusing to purge '${APP_USER}' account: existing account has invalid or root UID (${_id_uid:-empty})."
+        return 1
+    fi
+    if (( _pw_rc != 0 )) || [[ -z "$_pw_line" ]]; then
+        print_warn "Refusing to purge '${APP_USER}' account: could not inspect passwd entry for uid ${_id_uid}."
+        return 1
+    fi
+    _id_gids="$(id -G "$APP_USER" 2>/dev/null)" || _id_gids_rc=$?
+    if (( _id_gids_rc != 0 )) || [[ -z "$_id_gids" ]]; then
+        print_warn "Refusing to purge '${APP_USER}' account: could not inspect group memberships (id -G)."
+        return 1
+    fi
+
+    local _pw_gid=""
+    _pw_gid="$(printf '%s\n' "$_pw_line" | awk -F: 'NR==1 {print $4}')"
+    if [[ "$_pw_gid" =~ ^[0-9]+$ ]]; then
+        _pg_line="$(getent group "$_pw_gid" 2>/dev/null || true)"
+    fi
+
+    local _val_err=""
+    if ! _val_err="$(python3 -I - "$APP_USER" "$APP_GROUP" "$_id_uid" "$_pw_line" "$_gr_line" "$_pg_line" "$_id_gids" "/etc/login.defs" 2>&1 <<'PYEOF'
+import sys
+
+app_user, app_group, id_uid_s, pw_line, gr_line, pg_line, id_gids_s, login_defs_path = sys.argv[1:9]
+
+sys_uid_min = None
+sys_uid_max = None
+uid_min = None
+sys_gid_min = None
+sys_gid_max = None
+gid_min = None
+try:
+    with open(login_defs_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2 or not parts[1].isdigit():
+                continue
+            key, val = parts[0], int(parts[1], 10)
+            if key == "SYS_UID_MIN":
+                sys_uid_min = val
+            elif key == "SYS_UID_MAX":
+                sys_uid_max = val
+            elif key == "UID_MIN":
+                uid_min = val
+            elif key == "SYS_GID_MIN":
+                sys_gid_min = val
+            elif key == "SYS_GID_MAX":
+                sys_gid_max = val
+            elif key == "GID_MIN":
+                gid_min = val
+except OSError:
+    pass
+
+if sys_uid_min is None:
+    sys_uid_min = 100
+if sys_uid_max is None:
+    sys_uid_max = (uid_min - 1) if (uid_min is not None and uid_min > 1) else 999
+if sys_gid_min is None:
+    sys_gid_min = 100
+if sys_gid_max is None:
+    sys_gid_max = (gid_min - 1) if (gid_min is not None and gid_min > 1) else 999
+
+if sys_uid_min < 1 or sys_uid_max < sys_uid_min:
+    sys_uid_min, sys_uid_max = 100, 999
+if sys_gid_min < 1 or sys_gid_max < sys_gid_min:
+    sys_gid_min, sys_gid_max = 100, 999
+
+pw_fields = pw_line.split(":")
+if len(pw_fields) < 7:
+    sys.stderr.write(f"Malformed passwd entry for '{app_user}'\n")
+    raise SystemExit(1)
+
+pw_name, _, pw_uid_s, pw_gid_s, _, _pw_home, pw_shell = pw_fields[:7]
+if pw_name != app_user or not pw_uid_s.isdigit() or not pw_gid_s.isdigit():
+    sys.stderr.write(f"Malformed passwd identity fields for '{app_user}'\n")
+    raise SystemExit(1)
+
+id_uid = int(id_uid_s, 10)
+pw_uid = int(pw_uid_s, 10)
+pw_gid = int(pw_gid_s, 10)
+
+if id_uid == 0 or pw_uid == 0:
+    sys.stderr.write(f"Existing '{app_user}' account has root UID 0\n")
+    raise SystemExit(1)
+if id_uid != pw_uid:
+    sys.stderr.write(f"Existing '{app_user}' account UID mismatch (id={id_uid}, passwd={pw_uid})\n")
+    raise SystemExit(1)
+if not (sys_uid_min <= pw_uid <= sys_uid_max):
+    sys.stderr.write(
+        f"Existing '{app_user}' account UID {pw_uid} is outside the system UID range {sys_uid_min}..{sys_uid_max}\n"
+    )
+    raise SystemExit(1)
+
+if pw_gid == 0:
+    sys.stderr.write(f"Existing '{app_user}' account has root primary GID 0\n")
+    raise SystemExit(1)
+if not (sys_gid_min <= pw_gid <= sys_gid_max):
+    sys.stderr.write(
+        f"Existing '{app_user}' account primary GID {pw_gid} is outside the system GID range {sys_gid_min}..{sys_gid_max}\n"
+    )
+    raise SystemExit(1)
+
+gr_fields = gr_line.split(":") if gr_line else []
+if len(gr_fields) < 3 or gr_fields[0] != app_group or not gr_fields[2].isdigit():
+    sys.stderr.write(f"Existing '{app_user}' account is missing dedicated system group '{app_group}'\n")
+    raise SystemExit(1)
+app_gr_gid = int(gr_fields[2], 10)
+if pw_gid != app_gr_gid:
+    pg_name = pg_line.split(":", 1)[0] if pg_line else str(pw_gid)
+    sys.stderr.write(
+        f"Existing '{app_user}' account primary group '{pg_name}' (gid {pw_gid}) does not match system group '{app_group}' (gid {app_gr_gid})\n"
+    )
+    raise SystemExit(1)
+
+gid_tokens = id_gids_s.split()
+if not gid_tokens or any(not tok.isdigit() for tok in gid_tokens):
+    sys.stderr.write(f"Malformed group membership list (id -G) for '{app_user}': {id_gids_s!r}\n")
+    raise SystemExit(1)
+id_gids = {int(tok, 10) for tok in gid_tokens}
+if id_gids != {pw_gid}:
+    extra_gids = sorted(g for g in id_gids if g != pw_gid)
+    sys.stderr.write(
+        f"Existing '{app_user}' account has supplementary or mismatched group memberships "
+        f"(id -G: {' '.join(str(g) for g in sorted(id_gids))}; expected primary GID {pw_gid} only"
+        + (f", unexpected GIDs: {', '.join(str(g) for g in extra_gids)}" if extra_gids else "")
+        + ")\n"
+    )
+    raise SystemExit(1)
+
+allowed_shells = {
+    "/usr/sbin/nologin",
+    "/sbin/nologin",
+    "/bin/false",
+    "/usr/bin/false",
+}
+if pw_shell not in allowed_shells:
+    sys.stderr.write(
+        f"Existing '{app_user}' account has non-system or interactive login shell '{pw_shell}' (expected one of: {', '.join(sorted(allowed_shells))})\n"
+    )
+    raise SystemExit(1)
+PYEOF
+    )"; then
+        print_warn "Refusing to purge '${APP_USER}' account: ${_val_err:-existing account '${APP_USER}' is not a valid system account}."
+        return 1
+    fi
+    return 0
+}
+
+homebox_user_pids_action() {
+    local _hb_uid="$1" _action="${2:-list}" _mode="proc" _candidates="" _pgrep_rc=0
+    local -a _cand_args=()
+    if command -v pgrep >/dev/null 2>&1; then
+        _candidates="$(pgrep -u "$_hb_uid" 2>/dev/null)" || _pgrep_rc=$?
+        if (( _pgrep_rc == 0 )); then
+            _mode="pgrep"
+            local _p=""
+            while IFS= read -r _p; do
+                [[ "$_p" =~ ^[0-9]+$ ]] && _cand_args+=("$_p")
+            done <<< "$_candidates"
+            if (( ${#_cand_args[@]} == 0 )); then
+                return 0
+            fi
+        elif (( _pgrep_rc == 1 )); then
+            return 0
+        else
+            # pgrep exit 2/3 (or other error): fall back to scanning /proc directly.
+            _mode="proc"
+            _cand_args=()
+        fi
+    fi
+    python3 -I - "$_hb_uid" "$APP_BINARY" "$APP_INSTALL_DIR" "$_mode" "$_action" ${_cand_args[@]+"${_cand_args[@]}"} <<'PYEOF'
+import errno, os, posixpath, re, signal, sys
+
+target_uid = int(sys.argv[1], 10)
+if target_uid <= 0:
+    raise SystemExit(1)
+
+app_binary = posixpath.normpath(sys.argv[2])
+app_install_dir = posixpath.normpath(sys.argv[3])
+mode = sys.argv[4]
+action = sys.argv[5]
+candidate_strs = sys.argv[6:]
+
+sig_map = {
+    "list": None,
+    "TERM": signal.SIGTERM,
+    "KILL": signal.SIGKILL,
+}
+if action not in sig_map:
+    raise SystemExit(1)
+sig_num = sig_map[action]
+
+proc_root = os.environ.get("AF_PROC_ROOT") or "/proc"
+self_pid = os.getpid()
+has_pidfd = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+
+# Only match processes in the host PID namespace; fail closed on read error.
+try:
+    host_pid_ns = os.readlink(os.path.join(proc_root, "self", "ns", "pid"))
+except OSError:
+    raise SystemExit(0)
+
+backup_exe_re = re.compile(
+    r"^" + re.escape(app_install_dir) + r"\.af-backup\.[^/]+/(?:app|release)/homebox$"
+)
+
+def is_homebox_exe(exe_target: str) -> bool:
+    cleaned = exe_target
+    if cleaned.endswith(" (deleted)"):
+        cleaned = cleaned[: -len(" (deleted)")]
+    if cleaned == app_binary:
+        return True
+    return bool(backup_exe_re.match(cleaned))
+
+def pid_matches_uid(proc_dir: str) -> bool:
+    status_path = os.path.join(proc_dir, "status")
+    try:
+        with open(status_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Uid:"):
+                    parts = line.split()[1:]
+                    uids = {int(x, 10) for x in parts if x.isdigit()}
+                    return target_uid in uids
+    except OSError:
+        pass
+    try:
+        st = os.stat(proc_dir)
+    except OSError:
+        return False
+    return st.st_uid == target_uid
+
+def is_live_non_zombie(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            st_text = fh.read()
+        rparen = st_text.rfind(")")
+        if rparen != -1:
+            fields = st_text[rparen + 2:].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except OSError:
+        return False
+    return True
+
+def is_matching_homebox_pid(pid: int) -> bool:
+    if pid <= 1 or pid == self_pid:
+        return False
+    proc_dir = os.path.join(proc_root, str(pid))
+    try:
+        pid_ns = os.readlink(os.path.join(proc_dir, "ns", "pid"))
+    except OSError:
+        return False
+    if pid_ns != host_pid_ns:
+        return False
+    try:
+        exe_target = os.readlink(os.path.join(proc_dir, "exe"))
+    except OSError:
+        return False
+    if not is_homebox_exe(exe_target):
+        return False
+    if not pid_matches_uid(proc_dir):
+        return False
+    return is_live_non_zombie(pid)
+
+def check_and_maybe_signal(pid: int) -> bool:
+    if pid <= 1 or pid == self_pid:
+        return False
+    if sig_num is None:
+        return is_matching_homebox_pid(pid)
+    pidfd = None
+    if has_pidfd:
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES, errno.EINVAL, errno.ENOTSUP):
+                pidfd = None
+            else:
+                return False
+    try:
+        if not is_matching_homebox_pid(pid):
+            return False
+        try:
+            if pidfd is not None:
+                signal.pidfd_send_signal(pidfd, sig_num)
+            else:
+                if not is_matching_homebox_pid(pid):
+                    return False
+                os.kill(pid, sig_num)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+matched = []
+if mode == "pgrep":
+    seen = set()
+    for raw in candidate_strs:
+        if not raw.isdigit():
+            continue
+        pid = int(raw, 10)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if check_and_maybe_signal(pid):
+            matched.append(pid)
+else:
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        entries = []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name, 10)
+        if check_and_maybe_signal(pid):
+            matched.append(pid)
+
+for pid in sorted(matched):
+    print(pid)
+PYEOF
+}
+
+find_homebox_user_pids() {
+    homebox_user_pids_action "$1" list
+}
+
+stop_homebox_user_processes() {
+    local _hb_uid=""
+    if ! _hb_uid="$(id -u "$APP_USER" 2>/dev/null)"; then
+        return 0
+    fi
+    if [[ ! "$_hb_uid" =~ ^[0-9]+$ ]] || (( 10#$_hb_uid == 0 )); then
+        print_warn "Refusing to signal processes for invalid or root UID (${_hb_uid:-empty}) for '${APP_USER}'."
+        return 1
+    fi
+    local _pids="" _w=0
+    _pids="$(homebox_user_pids_action "$_hb_uid" TERM)"
+    if [[ -z "$_pids" ]]; then
+        return 0
+    fi
+    for (( _w = 0; _w < 50; _w++ )); do
+        _pids="$(find_homebox_user_pids "$_hb_uid")"
+        [[ -n "$_pids" ]] || return 0
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    # Re-discover and atomically verify (pidfd_open -> /proc check -> pidfd_send_signal) immediately before SIGKILL.
+    _pids="$(homebox_user_pids_action "$_hb_uid" KILL)"
+    if [[ -z "$_pids" ]]; then
+        return 0
+    fi
+    for (( _w = 0; _w < 25; _w++ )); do
+        _pids="$(find_homebox_user_pids "$_hb_uid")"
+        [[ -n "$_pids" ]] || return 0
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    _pids="$(find_homebox_user_pids "$_hb_uid")"
+    if [[ -n "$_pids" ]]; then
+        print_warn "HomeBox processes owned by '${APP_USER}' (uid ${_hb_uid}) remained running after SIGKILL."
+        return 1
+    fi
+    return 0
+}
+
+cleanup_stale_homebox_seed_dirs() {
+    if [[ -L "$SEED_SOCKET_BASE" ]]; then
+        print_warn "Refusing symlinked Unix-socket seeding parent directory: ${SEED_SOCKET_BASE}"
+        return 0
+    fi
+    if [[ -d "$SEED_SOCKET_BASE" ]]; then
+        local _stale=""
+        for _stale in "${SEED_SOCKET_BASE}"/s.*; do
+            [[ -e "$_stale" || -L "$_stale" ]] || continue
+            if [[ -L "$_stale" ]]; then
+                rm -f -- "$_stale" 2>/dev/null || print_warn "Failed to remove stale ${APP_LABEL} seeding symlink: ${_stale}"
+            else
+                if ! safe_rm_rf "$_stale"; then
+                    print_warn "Skipping stale ${APP_LABEL} seeding directory refused by safe_rm_rf: ${_stale}"
+                fi
+            fi
+        done
+        rmdir -- "$SEED_SOCKET_BASE" 2>/dev/null || true
+    fi
+}
+
+homebox_dir_matches_dev_ino() {
+    python3 -I - "$1" "$2" "$3" <<'PYEOF'
+import os, stat, sys
+
+path_str, dev_raw, ino_raw = sys.argv[1:4]
+try:
+    expected_dev = int(dev_raw, 10)
+    expected_ino = int(ino_raw, 10)
+    st = os.lstat(path_str)
+except (ValueError, OSError):
+    raise SystemExit(1)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit(1)
+if st.st_dev != expected_dev or st.st_ino != expected_ino:
+    raise SystemExit(1)
+PYEOF
+}
+
+DELETE_DATA_RAW="${DELETE_DATA:-false}"
+case "${DELETE_DATA_RAW,,}" in
+    1|true|yes|on) DELETE_DATA="true" ;;
+    *)             DELETE_DATA="false" ;;
+esac
+export DELETE_DATA
+
+log_info "Starting removal for ${PACKAGE_NAME} (DELETE_DATA=${DELETE_DATA})..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+if ! purge_systemd_unit "$SERVICE_NAME"; then
+    if systemd_unit_inactive "${SERVICE_NAME}.service" && [[ ! -e "/etc/systemd/system/${SERVICE_NAME}.service" ]]; then
+        print_warn "purge_systemd_unit returned non-zero (e.g. systemctl daemon-reload failed) after ${SERVICE_NAME}.service was stopped and removed; continuing so package lock is cleared."
+    else
+        print_error "Failed to stop or purge ${SERVICE_NAME}.service; refusing teardown and data deletion."
+        exit 1
+    fi
+fi
+
+# Stop any remaining processes owned by the dedicated homebox user (e.g. a
+# lingering seed instance) after the service unit is stopped, and clean up any
+# stale Unix-socket seeding directories.
+if ! stop_homebox_user_processes; then
+    print_warn "Some processes owned by '${APP_USER}' remained running after ${SERVICE_NAME}.service stopped; continuing removal."
+fi
+cleanup_stale_homebox_seed_dirs
+
+report_progress 55 "Removing ${APP_LABEL} application binaries..."
+safe_rm_rf "$APP_INSTALL_DIR"
+
+if [[ "$DELETE_DATA" == "true" ]]; then
+    report_progress 75 "Purging ${APP_LABEL} data, configuration, backups, and user account..."
+
+    # Purge only validated installer-created custom DB/storage directories (and
+    # rmdir empty created parent dirs) recorded with matching st_dev/st_ino in
+    # MANAGED_PATHS_FILE before removing APP_CONFIG_DIR. Never hide manifest
+    # errors, never delete protected/shallow/config/non-canonical paths, and
+    # never let a single refusal abort removal before remove_lock.
+    if [[ -L "$MANAGED_PATHS_FILE" ]]; then
+        print_warn "Refusing symlinked custom path manifest ${MANAGED_PATHS_FILE}; skipping recorded custom path purge."
+    elif [[ -e "$MANAGED_PATHS_FILE" && ! -f "$MANAGED_PATHS_FILE" ]]; then
+        print_warn "Refusing non-regular custom path manifest ${MANAGED_PATHS_FILE}; skipping recorded custom path purge."
+    elif [[ -f "$MANAGED_PATHS_FILE" ]]; then
+        MANIFEST_OUT=""
+        if MANIFEST_OUT="$(python3 -I - "$APP_DATA_DIR" "$APP_CONFIG_DIR" "$APP_INSTALL_DIR" "$MANAGED_PATHS_FILE" 2>&1 <<'PYEOF'
+import errno, os, pathlib, posixpath, stat, sys
+
+app_data_norm = posixpath.normpath(sys.argv[1])
+app_config_norm = posixpath.normpath(sys.argv[2])
+app_install_norm = posixpath.normpath(sys.argv[3])
+manifest_raw = sys.argv[4]
+
+_CANON_DATA_SUFFIX = "/" + "var/" + "lib/homebox"
+if app_data_norm.endswith(_CANON_DATA_SUFFIX) and app_data_norm != _CANON_DATA_SUFFIX:
+    root_prefix = app_data_norm[: -len(_CANON_DATA_SUFFIX)]
+else:
+    root_prefix = ""
+
+def to_logical(path_str: str) -> str:
+    if path_str.startswith("//") or "//" in path_str:
+        raise ValueError(f"Non-canonical duplicate-slash path: {path_str}")
+    norm = posixpath.normpath(path_str)
+    if norm.startswith("//"):
+        raise ValueError(f"Non-canonical path: {path_str}")
+    if root_prefix and (norm == root_prefix or norm.startswith(root_prefix + "/")):
+        norm = norm[len(root_prefix):] or "/"
+    return norm.rstrip("/") or "/"
+
+PROTECTED_EXACT = {
+    to_logical(p)
+    for p in (
+        "/", "/bin", "/boot", "/data", "/dev", "/etc", "/home", "/install",
+        "/lib", "/lib32", "/lib64", "/libx32", "/media", "/mnt", "/opt",
+        "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr",
+        "/var", "/var/backups", "/var/cache", "/var/lib", "/var/lib/aetherflow",
+        "/var/local", "/var/log", "/var/log/aetherflow", "/var/mail",
+        "/var/opt", "/var/run", "/var/spool", "/var/tmp", "/var/www",
+    )
+}
+
+PROTECTED_PREFIXES = tuple(
+    to_logical(p)
+    for p in (
+        "/bin", "/boot", "/dev", "/etc", "/home", "/install", "/lib", "/lib32",
+        "/lib64", "/libx32", "/opt/AetherFlow", "/opt/homebox", "/proc", "/root",
+        "/run", "/sbin", "/sys", "/tmp", "/usr", "/var/backups", "/var/cache",
+        "/var/lib/aetherflow", "/var/log", "/var/run", "/var/tmp",
+    )
+)
+
+target = pathlib.PurePosixPath(manifest_raw)
+if not target.is_absolute() or ".." in target.parts or not target.name:
+    sys.stderr.write(f"Invalid manifest path: {manifest_raw}\n")
+    raise SystemExit(1)
+
+dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in target.parts[1:-1]:
+        try:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.stderr.write(f"Refusing symlink or non-directory ancestor for manifest: {manifest_raw}\n")
+                raise SystemExit(1)
+            raise
+        os.close(dfd)
+        dfd = nxt
+    try:
+        fd = os.open(target.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            sys.stderr.write(f"Refusing symlinked manifest: {manifest_raw}\n")
+            raise SystemExit(1)
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8", errors="strict") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            sys.stderr.write(f"Refusing non-regular or hardlinked manifest: {manifest_raw}\n")
+            raise SystemExit(1)
+        if os.geteuid() == 0 and st.st_uid != 0:
+            sys.stderr.write(f"Refusing non-root-owned manifest: {manifest_raw}\n")
+            raise SystemExit(1)
+        if st.st_size > 65536:
+            sys.stderr.write(f"Refusing oversized manifest (>64 KiB): {manifest_raw}\n")
+            raise SystemExit(1)
+        raw = fh.read(65537)
+finally:
+    os.close(dfd)
+
+seen = set()
+ok_dirs = []
+ok_parents = []
+for raw_line in raw.splitlines():
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    parts = raw_line.rstrip("\r\n").split("\t")
+    if len(parts) != 4:
+        print(f"WARN\tSkipping malformed or unverified HomeBox manifest entry (missing kind/dev/ino): {stripped!r}")
+        continue
+    kind, dev_s, ino_s, entry = parts
+    if kind not in ("dir", "parent") or not dev_s.isdigit() or not ino_s.isdigit():
+        print(f"WARN\tSkipping invalid HomeBox manifest entry (bad kind/dev/ino): {stripped!r}")
+        continue
+    rec_dev = int(dev_s, 10)
+    rec_ino = int(ino_s, 10)
+    if not entry or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in entry):
+        print(f"WARN\tSkipping custom HomeBox path with whitespace or control characters: {entry!r}")
+        continue
+    if entry.startswith("//") or "//" in entry:
+        print(f"WARN\tSkipping non-canonical duplicate-slash custom HomeBox path in manifest: {entry}")
+        continue
+    p = pathlib.PurePosixPath(entry)
+    if not p.is_absolute() or ".." in p.parts or "." in p.parts:
+        print(f"WARN\tSkipping non-absolute or traversal custom HomeBox path: {entry}")
+        continue
+    norm = posixpath.normpath(entry)
+    if norm.startswith("//") or norm != entry:
+        print(f"WARN\tSkipping non-canonical custom HomeBox path in manifest: {entry}")
+        continue
+    if (kind, norm) in seen:
+        continue
+    seen.add((kind, norm))
+    # Never delete APP_CONFIG_DIR, APP_DATA_DIR, or APP_INSTALL_DIR based on the manifest alone.
+    if (
+        norm == app_config_norm or norm.startswith(app_config_norm + "/")
+        or norm == app_data_norm or norm.startswith(app_data_norm + "/")
+        or norm == app_install_norm or norm.startswith(app_install_norm + "/")
+    ):
+        print(f"WARN\tSkipping managed core HomeBox path listed in manifest: {norm}")
+        continue
+    logical = to_logical(norm)
+    install_backup_prefix = to_logical(app_install_norm) + ".af-backup."
+    if logical.startswith(install_backup_prefix):
+        print(f"WARN\tSkipping archive backup path under '{install_backup_prefix}*' in HomeBox manifest: {norm}")
+        continue
+    if logical in PROTECTED_EXACT:
+        print(f"WARN\tSkipping protected system/shared path in HomeBox manifest: {norm}")
+        continue
+    if any(logical == pref or logical.startswith(pref + "/") for pref in PROTECTED_PREFIXES):
+        print(f"WARN\tSkipping path under protected tree in HomeBox manifest: {norm}")
+        continue
+    depth_parts = [c for c in logical.split("/") if c]
+    min_depth = 3 if kind == "dir" else 2
+    if len(depth_parts) < min_depth:
+        print(f"WARN\tSkipping shallow custom path (depth {len(depth_parts)} < {min_depth}) in HomeBox manifest: {norm}")
+        continue
+    try:
+        lst = os.lstat(norm)
+    except FileNotFoundError:
+        continue
+    except OSError as exc:
+        print(f"WARN\tSkipping unreadable custom path '{norm}' in HomeBox manifest: {exc}")
+        continue
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+        print(f"WARN\tSkipping symlinked or non-directory custom path in HomeBox manifest: {norm}")
+        continue
+    if lst.st_dev != rec_dev or lst.st_ino != rec_ino:
+        print(
+            f"WARN\tSkipping custom HomeBox path whose device/inode no longer matches recorded identity "
+            f"(recorded {rec_dev}:{rec_ino}, found {lst.st_dev}:{lst.st_ino}; volume mounted or replaced?): {norm}"
+        )
+        continue
+    if kind == "dir":
+        ok_dirs.append((dev_s, ino_s, norm))
+    else:
+        ok_parents.append((dev_s, ino_s, norm))
+
+for dev_s, ino_s, norm in sorted(ok_dirs, key=lambda item: (-len(item[2]), item[2])):
+    print(f"DIR\t{dev_s}\t{ino_s}\t{norm}")
+for dev_s, ino_s, norm in sorted(ok_parents, key=lambda item: (-len(item[2]), item[2])):
+    print(f"PARENT\t{dev_s}\t{ino_s}\t{norm}")
+PYEOF
+        )"; then
+            while IFS=$'\t' read -r _mtag _mdev _mino _mval; do
+                [[ -n "$_mtag" ]] || continue
+                if [[ "$_mtag" == "WARN" ]]; then
+                    print_warn "$_mdev"
+                elif [[ "$_mtag" == "DIR" && -n "$_mval" ]]; then
+                    if [[ "$_mval" != /* || "$_mval" == //* || "$_mval" == *"//"* || -L "$_mval" ]]; then
+                        print_warn "Skipping unsafe or symlinked custom ${APP_LABEL} path: ${_mval}"
+                    elif ! homebox_dir_matches_dev_ino "$_mval" "$_mdev" "$_mino"; then
+                        print_warn "Skipping custom ${APP_LABEL} path whose device/inode changed before removal: ${_mval}"
+                    elif ! safe_rm_rf "$_mval"; then
+                        print_warn "Skipping custom ${APP_LABEL} path refused by safe_rm_rf: ${_mval}"
+                    fi
+                elif [[ "$_mtag" == "PARENT" && -n "$_mval" ]]; then
+                    if [[ "$_mval" != /* || "$_mval" == //* || "$_mval" == *"//"* || -L "$_mval" ]]; then
+                        print_warn "Skipping unsafe or symlinked custom ${APP_LABEL} parent path: ${_mval}"
+                    elif mountpoint -q -- "$_mval" 2>/dev/null; then
+                        print_warn "Skipping mountpoint custom ${APP_LABEL} parent path: ${_mval}"
+                    elif ! homebox_dir_matches_dev_ino "$_mval" "$_mdev" "$_mino"; then
+                        print_warn "Skipping custom ${APP_LABEL} parent path whose device/inode changed before rmdir: ${_mval}"
+                    else
+                        rmdir -- "$_mval" 2>/dev/null || true
+                    fi
+                fi
+            done <<< "$MANIFEST_OUT"
+            unset _mtag _mdev _mino _mval
+        else
+            print_warn "Could not read ${APP_LABEL} custom path manifest ${MANAGED_PATHS_FILE} (${MANIFEST_OUT}); skipping recorded custom path purge."
+        fi
+        unset MANIFEST_OUT
+    fi
+
+    if ! purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"; then
+        print_warn "Failed to purge some ${SERVICE_NAME} archive backups under ${APP_INSTALL_DIR}.af-backup.*; continuing removal."
+    fi
+    if ! purge_app_archive_backups "$PACKAGE_NAME" "$APP_INSTALL_DIR"; then
+        print_warn "Failed to purge some ${PACKAGE_NAME} archive backups under ${APP_INSTALL_DIR}.af-backup.*; continuing removal."
+    fi
+
+    recovery_root="/var/backups/aetherflow-recovery"
+    if declare -F af_resolve_recovery_root >/dev/null 2>&1; then
+        recovery_root="$(af_resolve_recovery_root)"
+    fi
+    if [[ -d "$recovery_root" && ! -L "$recovery_root" ]]; then
+        for rec_dir in "${recovery_root}/af-${PACKAGE_NAME}-"*; do
+            [[ -e "$rec_dir" && ! -L "$rec_dir" ]] || continue
+            if ! safe_rm_rf "$rec_dir"; then
+                print_warn "Skipping ${APP_LABEL} recovery directory refused by safe_rm_rf: ${rec_dir}"
+            fi
+        done
+    fi
+
+    for _purge_dir in "$APP_DATA_DIR" "$APP_CONFIG_DIR"; do
+        [[ -e "$_purge_dir" || -L "$_purge_dir" ]] || continue
+        if ! safe_rm_rf "$_purge_dir"; then
+            print_warn "Skipping ${APP_LABEL} directory refused by safe_rm_rf: ${_purge_dir}"
+        fi
+    done
+    unset _purge_dir
+
+    if validate_existing_homebox_account; then
+        if ! stop_homebox_user_processes; then
+            print_warn "Processes owned by '${APP_USER}' remained running before account removal; attempting purge_system_user anyway."
+        fi
+        # Pass --keep-home so /home/homebox is never touched (APP_DATA_DIR=/var/lib/homebox is purged above).
+        if ! purge_system_user "$APP_USER" --keep-home; then
+            print_warn "Failed to purge system account '${APP_USER}' (account may still be busy); continuing removal so package lock is cleared."
+        fi
+    else
+        print_warn "Skipping account purge for '${APP_USER}' because it is not a validated HomeBox system account; continuing removal so package lock is cleared."
+    fi
+fi
+
+if ! af_logged systemctl daemon-reload; then
+    print_warn "systemctl daemon-reload returned non-zero during ${APP_LABEL} removal; continuing so package lock is cleared."
+fi
+
+remove_lock "$PACKAGE_NAME"
+report_progress 100 "${APP_LABEL} removed; application data retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully."

@@ -1,0 +1,771 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: BookStack
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="bookstack"
+BS_BUILD_USER="bookstack-build"
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+bookstack_kill_build_user_processes() {
+    [[ "${BS_BUILD_USER:-}" == "bookstack-build" ]] || return 1
+    getent passwd "$BS_BUILD_USER" >/dev/null 2>&1 || return 0
+    if command_exists pkill; then
+        pkill -TERM -u "$BS_BUILD_USER" >/dev/null 2>&1 || true
+    fi
+    if command_exists pgrep; then
+        local attempt=0
+        while pgrep -u "$BS_BUILD_USER" >/dev/null 2>&1 && (( attempt < 5 )); do
+            sleep 0.2
+            attempt=$(( attempt + 1 ))
+        done
+        if pgrep -u "$BS_BUILD_USER" >/dev/null 2>&1 && command_exists pkill; then
+            pkill -KILL -u "$BS_BUILD_USER" >/dev/null 2>&1 || true
+            sleep 0.2
+        fi
+    fi
+}
+
+bookstack_remove_deny_entries() {
+    # R4-2 / R5-3: On purge, remove bookstack-build from existing /etc/{cron,at}.{deny,allow} files only,
+    # preserving all other entries and never creating any file.
+    python3 -I - "$BS_BUILD_USER" /etc/cron.deny /etc/at.deny /etc/cron.allow /etc/at.allow <<'PYEOF'
+import contextlib, errno, os, pathlib, secrets, stat, sys
+
+user = sys.argv[1]
+targets = sys.argv[2:]
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+is_root = os.geteuid() == 0
+
+for raw_path in targets:
+    p = pathlib.PurePosixPath(raw_path)
+    if not p.is_absolute() or ".." in p.parts or not p.name:
+        continue
+    dir_fd = os.open("/", DIR_FLAGS)
+    try:
+        missing_parent = False
+        for part in p.parts[1:-1]:
+            try:
+                nxt = os.open(part, DIR_FLAGS, dir_fd=dir_fd)
+            except OSError:
+                missing_parent = True
+                break
+            os.close(dir_fd)
+            dir_fd = nxt
+        if missing_parent:
+            continue
+        try:
+            fd = os.open(p.name, FILE_FLAGS, dir_fd=dir_fd)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                continue
+            orig_mode = stat.S_IMODE(st.st_mode)
+            orig_uid = st.st_uid
+            orig_gid = st.st_gid
+            raw = os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="surrogateescape").read()
+            lines = raw.splitlines()
+        finally:
+            os.close(fd)
+        if user not in lines:
+            continue
+        new_lines = [line for line in lines if line != user]
+        payload = ("\n".join(new_lines) + "\n") if new_lines else ""
+        tmp_name = f".af-bs-deny.{secrets.token_hex(10)}"
+        try:
+            dfd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=dir_fd,
+            )
+            try:
+                data = payload.encode("utf-8", errors="surrogateescape")
+                view = memoryview(data)
+                while view:
+                    w = os.write(dfd, view)
+                    if w <= 0:
+                        raise OSError("short write")
+                    view = view[w:]
+                if is_root:
+                    os.fchown(dfd, orig_uid, orig_gid)
+                os.fchmod(dfd, orig_mode)
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+            os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+PYEOF
+}
+
+bookstack_check_no_mounted_purge_paths() {
+    # R4-8: Detect any mount point at or beneath BookStack purge roots BEFORE detaching Apache,
+    # dropping the database, or deleting .env. Checks mountpoint -q, /proc/self/mountinfo, and st_dev.
+    local mp_path=""
+    if command_exists mountpoint; then
+        for mp_path in \
+            "$BS_APP_ROOT" \
+            "$BS_LIB_ROOT" \
+            "${BS_LIB_ROOT}/storage-uploads" \
+            "${BS_LIB_ROOT}/public-uploads" \
+            "${BS_LIB_ROOT}/themes" \
+            "${BS_LIB_ROOT}/backups"; do
+            if [[ -d "$mp_path" && ! -L "$mp_path" ]] && mountpoint -q -- "$mp_path"; then
+                print_error "Refusing BookStack purge: ${mp_path} is a mounted filesystem. Unmount it before retrying purge; database, .env, data, and lock retained."
+                return 1
+            fi
+        done
+    fi
+    python3 -I - "$BS_APP_ROOT" "$BS_LIB_ROOT" /var/www <<'PYEOF'
+import errno, glob, os, stat, sys
+
+app_root, lib_root, www_root = sys.argv[1:4]
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+MAX_DEPTH = 64
+
+roots = [p for p in (app_root, lib_root) if os.path.lexists(p)]
+for pat in (".bookstack-payload-*", ".bookstack-migrated-old.*"):
+    for cand in sorted(glob.glob(os.path.join(www_root, pat))):
+        roots.append(cand)
+
+real_roots = []
+for r in roots:
+    try:
+        st = os.lstat(r)
+    except FileNotFoundError:
+        continue
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        continue
+    real_roots.append((r, os.path.realpath(r)))
+
+# 1. Inspect /proc/self/mountinfo for any mount point equal to or beneath any purge root.
+def unescape_mountinfo(path):
+    out = []
+    i = 0
+    while i < len(path):
+        if path[i] == "\\" and i + 3 < len(path) and all(c in "01234567" for c in path[i + 1:i + 4]):
+            out.append(chr(int(path[i + 1:i + 4], 8)))
+            i += 4
+        else:
+            out.append(path[i])
+            i += 1
+    return "".join(out)
+
+try:
+    with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="surrogateescape") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            mp = unescape_mountinfo(parts[4]).rstrip("/") or "/"
+            for orig_r, canon_r in real_roots:
+                cr = canon_r.rstrip("/") or "/"
+                if mp == cr or mp.startswith(cr + "/"):
+                    sys.stderr.write(
+                        f"ERROR: Refusing BookStack purge: mounted filesystem detected at {mp} (under {orig_r}). "
+                        "Unmount it before retrying purge; database, .env, data, and lock retained.\n"
+                    )
+                    sys.exit(1)
+except OSError:
+    pass
+
+# 2. Streaming O_NOFOLLOW st_dev check beneath each purge root (no 200k entry cap).
+for orig_r, _canon_r in real_roots:
+    try:
+        rfd = os.open(orig_r, DIR_FLAGS)
+    except OSError:
+        continue
+    root_dev = os.fstat(rfd).st_dev
+    if os.path.ismount(orig_r):
+        os.close(rfd)
+        sys.stderr.write(
+            f"ERROR: Refusing BookStack purge: {orig_r} is a mount point. "
+            "Unmount it before retrying purge; database, .env, data, and lock retained.\n"
+        )
+        sys.exit(1)
+    stack = []
+    try:
+        stack.append((rfd, orig_r, 0, os.scandir(rfd)))
+        while stack:
+            cur_fd, cur_path, depth, it = stack[-1]
+            try:
+                entry = next(it)
+            except StopIteration:
+                stack.pop()
+                it.close()
+                os.close(cur_fd)
+                continue
+            try:
+                lst = os.lstat(entry.name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(lst.st_mode):
+                continue
+            child_path = f"{cur_path}/{entry.name}"
+            if lst.st_dev != root_dev:
+                sys.stderr.write(
+                    f"ERROR: Refusing BookStack purge: mounted filesystem detected at {child_path}. "
+                    "Unmount it before retrying purge; database, .env, data, and lock retained.\n"
+                )
+                sys.exit(1)
+            if depth + 1 > MAX_DEPTH:
+                continue
+            try:
+                cfd = os.open(entry.name, DIR_FLAGS, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+                    continue
+                raise
+            try:
+                if os.fstat(cfd).st_dev != root_dev:
+                    sys.stderr.write(
+                        f"ERROR: Refusing BookStack purge: mounted filesystem detected at {child_path}. "
+                        "Unmount it before retrying purge; database, .env, data, and lock retained.\n"
+                    )
+                    sys.exit(1)
+                cit = os.scandir(cfd)
+            except BaseException:
+                os.close(cfd)
+                raise
+            stack.append((cfd, child_path, depth + 1, cit))
+    finally:
+        while stack:
+            fd_c, _, _, it_c = stack.pop()
+            it_c.close()
+            os.close(fd_c)
+PYEOF
+}
+
+bookstack_verify_private_root_file() {
+    python3 -I - "$1" <<'PYEOF'
+import os, pathlib, stat, sys
+
+target = pathlib.PurePosixPath(sys.argv[1])
+if not target.is_absolute() or ".." in target.parts or not target.name:
+    raise SystemExit(1)
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+euid = os.geteuid()
+
+cur_fd = os.open("/", DIR_FLAGS)
+try:
+    for part in target.parts[1:-1]:
+        try:
+            nxt_fd = os.open(part, DIR_FLAGS, dir_fd=cur_fd)
+        except OSError:
+            raise SystemExit(1)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    dir_st = os.fstat(cur_fd)
+    if dir_st.st_uid != euid or (stat.S_IMODE(dir_st.st_mode) & 0o077) != 0:
+        raise SystemExit(1)
+    try:
+        ffd = os.open(target.name, FILE_FLAGS, dir_fd=cur_fd)
+    except OSError:
+        raise SystemExit(1)
+    try:
+        fst = os.fstat(ffd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+            raise SystemExit(1)
+        if fst.st_uid != euid or (stat.S_IMODE(fst.st_mode) & 0o077) != 0:
+            raise SystemExit(1)
+    finally:
+        os.close(ffd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+bookstack_read_env_database_config() {
+    validate_config_paths "$1" || return 1
+    safe_config_python "$1" <<'PYEOF'
+import ipaddress, re, sys
+
+filename = sys.argv[1]
+raw = safe_read_text(filename)
+
+db_keys = {"DB_CONNECTION", "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD", "DATABASE_URL", "DB_SOCKET"}
+parsed = {}
+
+for lineno, line in enumerate(raw.splitlines(), 1):
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    if stripped.startswith("export "):
+        stripped = stripped[7:].lstrip()
+    if "=" not in stripped:
+        continue
+    key, value = stripped.split("=", 1)
+    key = key.strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        continue
+    value = value.strip()
+    if value and value[0] in ("'", '"'):
+        quote = value[0]
+        if len(value) < 2:
+            raise ValueError(f"Unterminated quoted value for {key} on line {lineno}")
+        if quote == "'":
+            end = value.find("'", 1)
+            if end == -1:
+                raise ValueError(f"Unterminated single-quoted value for {key} on line {lineno}")
+            trailing = value[end + 1:].strip()
+            if trailing and not trailing.startswith("#"):
+                raise ValueError(f"Invalid trailing content after {key} on line {lineno}")
+            decoded = value[1:end]
+        else:
+            out = []
+            idx = 1
+            closed = False
+            while idx < len(value):
+                ch = value[idx]
+                if ch == "\\":
+                    if idx + 1 >= len(value):
+                        raise ValueError(f"Dangling escape in {key} on line {lineno}")
+                    nxt = value[idx + 1]
+                    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "$": "$"}
+                    out.append(escapes.get(nxt, "\\" + nxt))
+                    idx += 2
+                    continue
+                if ch == '"':
+                    trailing = value[idx + 1:].strip()
+                    if trailing and not trailing.startswith("#"):
+                        raise ValueError(f"Invalid trailing content after {key} on line {lineno}")
+                    closed = True
+                    break
+                if ch == "$" and idx + 1 < len(value) and value[idx + 1] == "{":
+                    raise ValueError(f"Dynamic environment interpolation is unsupported for {key}")
+                out.append(ch)
+                idx += 1
+            if not closed:
+                raise ValueError(f"Unterminated double-quoted value for {key} on line {lineno}")
+            decoded = "".join(out)
+    else:
+        if " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        if "${" in value:
+            raise ValueError(f"Dynamic environment interpolation is unsupported for {key}")
+        decoded = value
+
+    if key in db_keys and key in parsed and parsed[key] != decoded:
+        raise ValueError(f"Ambiguous duplicate database key in .env: {key}")
+    parsed[key] = decoded
+
+if parsed.get("DATABASE_URL") or parsed.get("DB_SOCKET"):
+    raise ValueError("Unsupported BookStack database configuration (DATABASE_URL or DB_SOCKET)")
+
+# Upstream BookStack app/Config/database.php only defines the 'mysql' production connection.
+backend = (parsed.get("DB_CONNECTION") or "mysql").strip().lower()
+if backend != "mysql":
+    raise ValueError(f"Unsupported retained BookStack database backend: {backend} (BookStack requires DB_CONNECTION=mysql)")
+
+database = parsed.get("DB_DATABASE", "")
+raw_host = parsed.get("DB_HOST", "localhost") or "localhost"
+raw_port = parsed.get("DB_PORT", "")
+username = parsed.get("DB_USERNAME", "")
+password = parsed.get("DB_PASSWORD", "")
+
+if not re.fullmatch(r"[A-Za-z0-9_]+", database):
+    raise ValueError("Unsafe or missing retained BookStack DB_DATABASE")
+if not username:
+    raise ValueError("Missing retained BookStack DB_USERNAME")
+if raw_port:
+    if not raw_port.isdecimal() or not (1 <= int(raw_port) <= 65535):
+        raise ValueError(f"Invalid retained BookStack DB_PORT: {raw_port}")
+
+# Normalize host and port consistently with BookStack app/Config/database.php and configured_database_connection().
+# Upstream splits unbracketed DB_HOST on ':', so unbracketed IPv6 literals are invalid in BookStack and rejected.
+if raw_host.startswith("["):
+    m = re.fullmatch(r"\[([0-9a-fA-F:]+)\](?::([0-9]+))?", raw_host)
+    if not m:
+        raise ValueError(f"Invalid bracketed IPv6 DB_HOST: {raw_host}")
+    ipv6_inner, inline_port = m.group(1), m.group(2) or ""
+    try:
+        ipaddress.IPv6Address(ipv6_inner)
+    except ValueError as exc:
+        raise ValueError(f"Invalid IPv6 DB_HOST: {raw_host}") from exc
+    if inline_port:
+        if not (1 <= int(inline_port) <= 65535):
+            raise ValueError(f"Invalid port in DB_HOST: {raw_host}")
+        eff_port = inline_port
+    else:
+        eff_port = raw_port
+    norm_host = f"[{ipv6_inner}]"
+    endpoint = f"[{ipv6_inner}]:{eff_port}" if eff_port else f"[{ipv6_inner}]"
+elif raw_host.count(":") > 1:
+    raise ValueError(f"Unbracketed IPv6 DB_HOST is unsupported by BookStack (use [{raw_host}]): {raw_host}")
+elif ":" in raw_host:
+    m = re.fullmatch(r"([A-Za-z0-9_.-]+):([0-9]+)", raw_host)
+    if not m:
+        raise ValueError(f"Invalid DB_HOST: {raw_host}")
+    norm_host, inline_port = m.group(1), m.group(2)
+    if not (1 <= int(inline_port) <= 65535):
+        raise ValueError(f"Invalid port in DB_HOST: {raw_host}")
+    eff_port = inline_port
+    endpoint = norm_host if (norm_host == "localhost" and eff_port == "3306") else f"{norm_host}:{eff_port}"
+else:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", raw_host):
+        raise ValueError(f"Invalid DB_HOST: {raw_host}")
+    norm_host = raw_host
+    eff_port = raw_port
+    if eff_port and not (norm_host == "localhost" and eff_port == "3306"):
+        endpoint = f"{norm_host}:{eff_port}"
+    else:
+        endpoint = norm_host
+
+values = [backend, database, norm_host, eff_port, username, password, endpoint]
+if any(any(ch in text for ch in "\r\n\0") for text in values):
+    raise ValueError("Invalid multiline BookStack database setting")
+
+print("\n".join(values + ["__AF_ENV_END__"]))
+PYEOF
+}
+
+bookstack_database_ownership_verify() (
+    safe_config_python "$@" <<'PYEOF'
+import hashlib, json, os, re, stat, sys
+
+filename, backend, database, host, port, username, data_directory = sys.argv[1:]
+password = os.environ.get("AF_BOOKSTACK_DB_PASS", "")
+norm_port = port or "3306"
+if backend != "mysql" or host != "localhost" or norm_port != "3306":
+    raise ValueError("Automatic purge requires an installer-provisioned local MariaDB/MySQL database on localhost:3306")
+if not re.fullmatch(r"[A-Za-z0-9_]+", database) or not re.fullmatch(r"[A-Za-z0-9_]+", username):
+    raise ValueError("Unsafe BookStack database identity")
+
+expected = {
+    "format": 1,
+    "application": "bookstack",
+    "backend": backend,
+    "database": database,
+    "host": host,
+    "port": norm_port,
+    "username": username,
+    "password_sha256": hashlib.sha256(password.encode("utf-8")).hexdigest(),
+    "data_directory": data_directory,
+}
+
+with ManagedConfig(filename, create_parents=False) as config:
+    directory = os.fstat(config.directory)
+    if directory.st_uid != os.geteuid() or stat.S_IMODE(directory.st_mode) & 0o022:
+        raise ValueError("BookStack database ownership directory is not trusted")
+    if config.metadata is None:
+        raise ValueError("BookStack database ownership is unproven; configuration retained for operator cleanup")
+    if config.metadata.st_uid != os.geteuid() or stat.S_IMODE(config.metadata.st_mode) & 0o077:
+        raise ValueError("BookStack database ownership file is not trusted")
+    if json.loads(config.read_text()) != expected:
+        raise ValueError("Configured BookStack database does not match installer ownership; purge refused")
+PYEOF
+)
+
+require_root
+BS_LIB_ROOT="/var/lib/bookstack"
+BS_APP_ROOT="/var/www/bookstack"
+BS_ENV_FILE="${BS_LIB_ROOT}/.env"
+BS_LEGACY_ENV_FILE="${BS_APP_ROOT}/.env"
+BS_DB_OWNER_FILE="/opt/AetherFlow/logs/bookstack_database_owner.json"
+BS_CREDS_FILE="/opt/AetherFlow/logs/bookstack_credentials.txt"
+BS_SCHEMA_VERSION_FILE="${BS_LIB_ROOT}/.af-schema-version"
+BS_ENV_RECOVERY_FILE="${BS_LIB_ROOT}/backups/.env.recovery"
+BS_COMPOSER_CACHE_ROOT="/var/cache/bookstack-composer"
+BS_RECOVERY_ROOT="$(af_resolve_recovery_root)"
+BS_PURGE_MYSQL=false
+BS_DB_NAME=""
+BS_DB_USER=""
+BS_APACHE_DETACH_BACKUP=""
+
+cleanup_remove_temp() {
+    [[ -z "${BS_APACHE_DETACH_BACKUP:-}" ]] || rm -rf -- "$BS_APACHE_DETACH_BACKUP"
+}
+trap cleanup_remove_temp EXIT
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    if ! validate_config_paths "$BS_ENV_FILE" "$BS_DB_OWNER_FILE" "$BS_CREDS_FILE" /var/lib/bookstack/.af-purge-check; then
+        print_error "Unsafe or linked BookStack configuration/ownership path detected; automatic purge refused and all data, configuration, and lock retained. Verify backups and clean up manually."
+        exit 1
+    fi
+    BS_PURGE_ENV_SOURCE=""
+    if [[ -f "$BS_ENV_FILE" && ! -L "$BS_ENV_FILE" ]]; then
+        BS_PURGE_ENV_SOURCE="$BS_ENV_FILE"
+        if [[ -f "$BS_LEGACY_ENV_FILE" && ! -L "$BS_LEGACY_ENV_FILE" ]]; then
+            if ! cmp -s -- "$BS_ENV_FILE" "$BS_LEGACY_ENV_FILE"; then
+                print_error "Conflicting BookStack .env files exist at ${BS_ENV_FILE} and ${BS_LEGACY_ENV_FILE}; automatic purge refused and all data retained. Verify backups and clean up manually."
+                exit 1
+            fi
+        elif [[ -L "$BS_LEGACY_ENV_FILE" ]]; then
+            bs_env_link="$(readlink -- "$BS_LEGACY_ENV_FILE" 2>/dev/null || true)"
+            if [[ "$bs_env_link" != "$BS_ENV_FILE" ]]; then
+                print_error "Unexpected symlink at ${BS_LEGACY_ENV_FILE}; automatic purge refused and all data retained. Verify backups and clean up manually."
+                exit 1
+            fi
+        fi
+    elif [[ -f "$BS_LEGACY_ENV_FILE" && ! -L "$BS_LEGACY_ENV_FILE" ]]; then
+        if ! validate_config_paths "$BS_LEGACY_ENV_FILE"; then
+            print_error "Unsafe legacy BookStack .env path detected; automatic purge refused and all data retained. Verify backups and clean up manually."
+            exit 1
+        fi
+        BS_PURGE_ENV_SOURCE="$BS_LEGACY_ENV_FILE"
+    elif [[ ! -e "$BS_ENV_FILE" && ! -L "$BS_ENV_FILE" && ! -e /var/www/bookstack && ! -L /var/www/bookstack && -f "$BS_ENV_RECOVERY_FILE" && ! -L "$BS_ENV_RECOVERY_FILE" ]]; then
+        if bookstack_verify_private_root_file "$BS_ENV_RECOVERY_FILE"; then
+            BS_PURGE_ENV_SOURCE="$BS_ENV_RECOVERY_FILE"
+        fi
+    fi
+    if [[ -z "$BS_PURGE_ENV_SOURCE" ]]; then
+        print_error "BookStack .env configuration is missing; automatic purge refused to protect unproven data. Verify backups and manually clean up any BookStack database, /var/www/bookstack, and /var/lib/bookstack."
+        exit 1
+    fi
+    if ! BS_RETAINED_DATABASE="$(bookstack_read_env_database_config "$BS_PURGE_ENV_SOURCE")"; then
+        print_error "BookStack database configuration is unsafe or unsupported; automatic purge refused and all data retained. Verify backups and clean up manually."
+        exit 1
+    fi
+    mapfile -t BS_DB_CONFIG <<< "$BS_RETAINED_DATABASE"
+    if (( ${#BS_DB_CONFIG[@]} != 8 )) || [[ "${BS_DB_CONFIG[7]:-}" != "__AF_ENV_END__" ]]; then
+        print_error "Failed to parse BookStack .env database configuration; automatic purge refused and all data retained. Verify backups and clean up manually."
+        exit 1
+    fi
+    BS_DB_TYPE="${BS_DB_CONFIG[0]}"
+    BS_DB_NAME="${BS_DB_CONFIG[1]}"
+    BS_DB_HOST="${BS_DB_CONFIG[2]}"
+    BS_DB_PORT="${BS_DB_CONFIG[3]}"
+    BS_DB_USER="${BS_DB_CONFIG[4]}"
+    BS_DB_PASSWORD="${BS_DB_CONFIG[5]}"
+
+    if ! AF_BOOKSTACK_DB_PASS="$BS_DB_PASSWORD" bookstack_database_ownership_verify \
+        "$BS_DB_OWNER_FILE" "$BS_DB_TYPE" "$BS_DB_NAME" "$BS_DB_HOST" "${BS_DB_PORT:-3306}" "$BS_DB_USER" /var/lib/bookstack; then
+        print_error "BookStack database ownership could not be verified (${BS_DB_OWNER_FILE}); purge refused and data, configuration, and lock retained. After verifying backups, manually drop the database/user and remove /var/www/bookstack and /var/lib/bookstack if intended."
+        exit 1
+    fi
+    if ! command_exists mysql; then
+        print_error "Cannot confirm BookStack database removal: mysql client is unavailable; purge refused and data retained."
+        exit 1
+    fi
+    # R4-8: Refuse purge BEFORE touching Apache, dropping DB, or deleting .env if any data dir is mounted.
+    if ! bookstack_check_no_mounted_purge_paths; then
+        exit 1
+    fi
+    BS_PURGE_MYSQL=true
+fi
+
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Disabling Apache BookStack site..."
+
+BS_APACHE_FILES=(
+    "/etc/apache2/sites-available/bookstack.conf"
+    "/etc/apache2/sites-enabled/bookstack.conf"
+    "/etc/apache2/sites-available/aetherflow-bookstack-maintenance.conf"
+    "/etc/apache2/conf-available/bookstack.conf"
+    "/etc/apache2/conf-enabled/bookstack.conf"
+    "/etc/apache2/conf-available/aetherflow-bookstack-listen.conf"
+    "/etc/apache2/conf-enabled/aetherflow-bookstack-listen.conf"
+)
+
+bs_restore_apache_files() {
+    local idx p
+    [[ -n "${BS_APACHE_DETACH_BACKUP:-}" && -d "$BS_APACHE_DETACH_BACKUP" ]] || return 0
+    for idx in "${!BS_APACHE_FILES[@]}"; do
+        p="${BS_APACHE_FILES[$idx]}"
+        if [[ -e "${BS_APACHE_DETACH_BACKUP}/${idx}" || -L "${BS_APACHE_DETACH_BACKUP}/${idx}" ]]; then
+            mkdir -p -- "$(dirname "$p")" || true
+            cp -a -- "${BS_APACHE_DETACH_BACKUP}/${idx}" "$p" || true
+        fi
+    done
+}
+
+# R3-8: On DELETE_DATA=true when Apache is active, run configtest BEFORE deleting any vhost or listener
+# files, and back up those files so a post-removal configtest/reload failure restores them verbatim.
+BS_APACHE_ACTIVE=false
+if systemctl is-active --quiet apache2; then
+    BS_APACHE_ACTIVE=true
+fi
+
+if [[ "${DELETE_DATA:-false}" == true && "$BS_APACHE_ACTIVE" == true ]]; then
+    if ! af_logged apache2ctl configtest; then
+        print_error "Apache configtest failed while apache2 is running; refusing to delete BookStack site config, drop database, or delete data. Fix the Apache configuration error, reload apache2, and retry purge."
+        exit 1
+    fi
+    BS_APACHE_DETACH_BACKUP="$(mktemp -d /tmp/af-bookstack-detach.XXXXXX)"
+    chmod 0700 "$BS_APACHE_DETACH_BACKUP"
+    for bs_idx in "${!BS_APACHE_FILES[@]}"; do
+        bs_p="${BS_APACHE_FILES[$bs_idx]}"
+        if [[ -e "$bs_p" || -L "$bs_p" ]]; then
+            cp -a -- "$bs_p" "${BS_APACHE_DETACH_BACKUP}/${bs_idx}"
+        fi
+    done
+fi
+
+af_logged a2dissite bookstack.conf || true
+rm -f /etc/apache2/sites-available/bookstack.conf \
+    /etc/apache2/sites-enabled/bookstack.conf \
+    /etc/apache2/sites-available/aetherflow-bookstack-maintenance.conf \
+    /etc/apache2/conf-available/bookstack.conf \
+    /etc/apache2/conf-enabled/bookstack.conf
+remove_apache_app_listener "$PACKAGE_NAME"
+
+if [[ "$BS_APACHE_ACTIVE" == true ]]; then
+    if af_logged apache2ctl configtest; then
+        if ! af_logged systemctl reload apache2; then
+            if [[ "${DELETE_DATA:-false}" == true ]]; then
+                bs_restore_apache_files
+                print_error "Apache reload failed while apache2 is running; restored BookStack site files and refusing to drop BookStack database or delete data while the site may still be loaded. Reload apache2 and retry purge."
+                exit 1
+            fi
+            print_warn "Apache reload failed; BookStack site files were removed, but the vhost may remain loaded in Apache until apache2 is reloaded."
+        fi
+    else
+        if [[ "${DELETE_DATA:-false}" == true ]]; then
+            bs_restore_apache_files
+            print_error "Apache configtest failed after detaching BookStack while apache2 is running; restored BookStack site files and refusing to drop database or delete data. Fix the Apache configuration error, reload apache2, and retry purge."
+            exit 1
+        fi
+        print_warn "Apache configtest failed (likely due to an unrelated site); BookStack site files were removed, but the vhost remains loaded in Apache memory until the unrelated config error is fixed and apache2 is reloaded."
+    fi
+else
+    log_info "Apache is inactive; skipped configtest and reload during BookStack removal."
+fi
+
+report_progress 50 "Dropping BookStack database and user (if DELETE_DATA=true)..."
+if [[ "$BS_PURGE_MYSQL" == true ]]; then
+    af_logged mysql -u root --host=localhost --protocol=SOCKET <<EOF
+DROP DATABASE IF EXISTS ${BS_DB_NAME};
+DROP USER IF EXISTS '${BS_DB_USER}'@'localhost';
+FLUSH PRIVILEGES;
+EOF
+fi
+
+report_progress 80 "Removing BookStack application files..."
+# Remove code-only archive backups and ephemeral build/stage/cache dirs on every remove.
+purge_app_archive_backups "${PACKAGE_NAME}" "/var/www/bookstack"
+for stale_dir in \
+    /var/www/.bookstack-build-parent.* \
+    /var/www/.bookstack-build.* \
+    /var/www/.bookstack-composer.* \
+    /var/www/.bookstack-stage.* \
+    /var/www/.af-bs-bare.* \
+    /var/cache/.af-bookstack-composer.* \
+    "$BS_COMPOSER_CACHE_ROOT"; do
+    [[ -e "$stale_dir" && ! -L "$stale_dir" ]] || continue
+    safe_rm_rf "$stale_dir"
+done
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    # Purge removes data, hold/migrated dirs, and recovery backups only when DELETE_DATA=true.
+    for purge_dir in \
+        /var/www/.bookstack-payload-* \
+        /var/www/.bookstack-migrated-old.* \
+        "${BS_RECOVERY_ROOT}"/af-web-runtime-bookstack-*; do
+        [[ -e "$purge_dir" && ! -L "$purge_dir" ]] || continue
+        safe_rm_rf "$purge_dir"
+    done
+    safe_rm_rf /var/www/bookstack /var/lib/bookstack
+    rm -f "$BS_CREDS_FILE" "$BS_DB_OWNER_FILE"
+    # R3-9 / R4-2: Kill build-account processes, clear crontab & cron/at deny entries before userdel;
+    # still remove lock if userdel fails (reporting it).
+    bookstack_kill_build_user_processes || true
+    if command_exists crontab; then
+        crontab -r -u "$BS_BUILD_USER" >/dev/null 2>&1 || true
+    fi
+    bookstack_remove_deny_entries || true
+    if ! purge_system_user "$BS_BUILD_USER" --keep-home; then
+        print_warn "Failed to completely remove build system account ${BS_BUILD_USER} (manual 'userdel ${BS_BUILD_USER}' may be required); continuing to remove BookStack lock."
+    fi
+else
+    # R3-3: Retained uninstall MUST keep /var/lib/bookstack AND must NEVER delete payload hold dirs,
+    # legacy migrated-old copies, or recovery backups that may hold user data or pre-update DB dumps.
+    for preserved_path in \
+        /var/www/.bookstack-payload-* \
+        /var/www/.bookstack-migrated-old.* \
+        "${BS_RECOVERY_ROOT}"/af-web-runtime-bookstack-*; do
+        [[ -e "$preserved_path" && ! -L "$preserved_path" ]] || continue
+        print_warn "Retaining BookStack recovery/payload directory (DELETE_DATA=false): ${preserved_path}"
+    done
+
+    if [[ -d /var/www/bookstack && ! -L /var/www/bookstack ]]; then
+        # Preserve the active version in the retained state directory so a later reinstall cannot silently
+        # downgrade onto a forward-migrated database.
+        if [[ -f /var/www/bookstack/.af-version && ! -L /var/www/bookstack/.af-version ]]; then
+            if validate_config_paths /var/www/bookstack/.af-version "$BS_SCHEMA_VERSION_FILE" /var/lib/bookstack/.af-directory-check; then
+                bs_active_ver="$(safe_config_python /var/www/bookstack/.af-version <<'PYEOF'
+import sys
+print(safe_read_text(sys.argv[1]).strip())
+PYEOF
+                )"
+                if [[ "$bs_active_ver" =~ ^[0-9]+(\.[0-9]+)+([._~+-][A-Za-z0-9.+~-]+)?$ ]]; then
+                    install -d -m 0755 /var/lib/bookstack
+                    bs_existing_schema=""
+                    if [[ -f "$BS_SCHEMA_VERSION_FILE" && ! -L "$BS_SCHEMA_VERSION_FILE" ]]; then
+                        bs_existing_schema="$(safe_config_python "$BS_SCHEMA_VERSION_FILE" <<'PYEOF'
+import sys
+print(safe_read_text(sys.argv[1]).strip())
+PYEOF
+                        )"
+                    fi
+                    if [[ -z "$bs_existing_schema" ]] || deb_compare_versions "$bs_active_ver" ge "$bs_existing_schema"; then
+                        printf '%s\n' "$bs_active_ver" | write_config_file "$BS_SCHEMA_VERSION_FILE" 0644
+                    fi
+                fi
+            fi
+        fi
+
+        # Check whether /var/www/bookstack still holds any legacy non-symlink real user data (.env,
+        # storage/uploads, public/uploads, themes). If all data is already in /var/lib/bookstack (new
+        # symlink layout), remove /var/www/bookstack completely; otherwise retain ONLY legacy real data paths.
+        BS_HAS_LEGACY_DATA=false
+        if [[ ( -f /var/www/bookstack/.env && ! -L /var/www/bookstack/.env ) || \
+              ( -d /var/www/bookstack/storage/uploads && ! -L /var/www/bookstack/storage/uploads ) || \
+              ( -d /var/www/bookstack/public/uploads && ! -L /var/www/bookstack/public/uploads ) || \
+              ( -d /var/www/bookstack/themes && ! -L /var/www/bookstack/themes ) ]]; then
+            BS_HAS_LEGACY_DATA=true
+        fi
+
+        if [[ "$BS_HAS_LEGACY_DATA" == false ]]; then
+            safe_rm_rf /var/www/bookstack
+        else
+            find -P /var/www/bookstack -mindepth 1 -maxdepth 1 \
+                ! -name .env ! -name storage ! -name public ! -name themes \
+                -exec rm -rf -- {} +
+            if [[ -d /var/www/bookstack/public && ! -L /var/www/bookstack/public ]]; then
+                find -P /var/www/bookstack/public -mindepth 1 -maxdepth 1 \
+                    ! -name uploads \
+                    -exec rm -rf -- {} +
+            fi
+        fi
+    fi
+fi
+
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "BookStack removed; application data retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

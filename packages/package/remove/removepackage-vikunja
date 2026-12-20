@@ -1,0 +1,256 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: Vikunja
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="vikunja"
+SERVICE_NAME="af-vikunja"
+_default_logfile="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$_default_logfile}"
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "${SERVICE_NAME}"
+
+report_progress 55 "Removing Vikunja runtime binaries..."
+if [[ -d /usr/local/bin && ! -L /usr/local/bin && -L /usr/local/bin/vikunja && "$(readlink /usr/local/bin/vikunja 2>/dev/null || true)" == "/opt/vikunja/vikunja" ]]; then
+    rm -f -- /usr/local/bin/vikunja
+fi
+safe_rm_rf /opt/vikunja
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging Vikunja data, configuration, backups, and system user..."
+    # Best-effort report any operator-configured paths outside /var/lib/vikunja or external
+    # databases before deleting /etc/vikunja/config.yml (DELETE_DATA=true never purges them).
+    _retained_external=()
+    if [[ ! -L /etc/vikunja && -s /etc/vikunja/config.yml && ! -L /etc/vikunja/config.yml ]]; then
+        mapfile -t _retained_external < <(python3 -I - /etc/vikunja/config.yml <<'PYEOF' 2>/dev/null || true
+import os, pathlib, posixpath, re, stat, sys
+
+cfg_path = sys.argv[1]
+config_dir = posixpath.dirname(cfg_path) or "/etc/vikunja"
+p = pathlib.PurePosixPath(cfg_path)
+if not cfg_path.startswith("/") or "//" in cfg_path or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+    sys.exit(0)
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+cur_fd = None
+fd = None
+try:
+    cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    for comp in p.parts[1:-1]:
+        nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    fd = os.open(p.parts[-1], file_flags, dir_fd=cur_fd)
+except OSError:
+    sys.exit(0)
+finally:
+    if cur_fd is not None:
+        os.close(cur_fd)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        sys.exit(0)
+    with os.fdopen(fd, "rb", closefd=True) as fh:
+        raw = fh.read(512 * 1024).decode("utf-8", errors="replace")
+except OSError:
+    sys.exit(0)
+
+def unquote(raw_val):
+    val = raw_val.strip(" \t")
+    if not val:
+        return ""
+    if val[0] == '"' and len(val) >= 2:
+        m = re.match(r'^"((?:\\.|[^"\\])*)"', val)
+        if m:
+            return m.group(1)
+    if val[0] == "'" and len(val) >= 2:
+        m = re.match(r"^'((?:''|[^'])*)'", val)
+        if m:
+            return m.group(1).replace("''", "'")
+    for idx, ch in enumerate(val):
+        if ch == "#" and (idx == 0 or val[idx - 1] in (" ", "\t")):
+            val = val[:idx].rstrip(" \t")
+            break
+    if val == "~" or val.lower() == "null":
+        return ""
+    return val.strip()
+
+if raw.startswith("\ufeff"):
+    raw = raw[1:]
+
+sections = {}
+cur = None
+child_indent = None
+for line in raw.splitlines():
+    if not line.strip() or line.lstrip(" \t").startswith("#"):
+        continue
+    indent = len(line) - len(line.lstrip(" \t"))
+    stripped = line.strip()
+    if indent == 0 and (stripped == "..." or re.match(r"^\.\.\.[ \t]+#", stripped)):
+        break
+    if indent == 0:
+        if stripped == "---" or re.match(r"^---[ \t]+#", stripped):
+            cur = None
+            child_indent = None
+            continue
+        m = re.match(r"^([A-Za-z0-9_.-]+)\s*:(.*)$", stripped)
+        cur = m.group(1).lower() if m else None
+        child_indent = None
+        if cur:
+            sections.setdefault(cur, {})
+        continue
+    if cur not in ("service", "database", "files"):
+        continue
+    if child_indent is None:
+        child_indent = indent
+    elif indent != child_indent:
+        continue
+    m = re.match(r"^([A-Za-z0-9_.-]+)\s*:(.*)$", stripped)
+    if not m:
+        continue
+    key = m.group(1).lower()
+    if key in ("rootpath", "type", "path", "database", "host", "basepath"):
+        sections[cur][key] = unquote(m.group(2))
+
+def is_under_managed_state(path):
+    norm = posixpath.normpath(path)
+    return norm == "/var/lib/vikunja" or norm.startswith("/var/lib/vikunja/")
+
+svc = sections.get("service", {})
+db = sections.get("database", {})
+files = sections.get("files", {})
+
+raw_rp = svc.get("rootpath", "")
+if raw_rp:
+    rp = posixpath.normpath(raw_rp if posixpath.isabs(raw_rp) else posixpath.join(config_dir, raw_rp))
+    if not is_under_managed_state(rp):
+        print(f"custom service.rootpath={rp}")
+else:
+    rp = config_dir
+
+files_type = files.get("type", "") or "local"
+if files_type != "s3":
+    raw_fb = files.get("basepath", "")
+    if raw_fb:
+        fb = posixpath.normpath(raw_fb if posixpath.isabs(raw_fb) else posixpath.join(rp, raw_fb))
+        if not is_under_managed_state(fb):
+            print(f"custom files.basepath={fb}")
+
+db_type = db.get("type", "") or "sqlite"
+if db_type == "sqlite":
+    raw_dbp = db.get("path", "")
+    if raw_dbp:
+        dbp = posixpath.normpath(raw_dbp if posixpath.isabs(raw_dbp) else posixpath.join(rp, raw_dbp))
+        if not is_under_managed_state(dbp):
+            print(f"custom SQLite database.path={dbp}")
+else:
+    db_name = db.get("database", "") or "vikunja"
+    db_host = db.get("host", "") or "localhost"
+    print(f"external {db_type} database '{db_name}' on '{db_host}'")
+PYEOF
+        )
+    fi
+    if [[ ! -L /etc/vikunja && -s /etc/vikunja/.af-created-intermediate-dirs && ! -L /etc/vikunja/.af-created-intermediate-dirs ]]; then
+        mapfile -t _recorded_intermediates < <(python3 -I - /etc/vikunja/.af-created-intermediate-dirs <<'PYEOF' 2>/dev/null || true
+import os, pathlib, posixpath, stat, sys
+
+receipt = sys.argv[1]
+p = pathlib.PurePosixPath(receipt)
+if not receipt.startswith("/") or "//" in receipt or ".." in p.parts or "." in p.parts or len(p.parts) < 2:
+    sys.exit(0)
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+cur_fd = None
+fd = None
+try:
+    cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    for comp in p.parts[1:-1]:
+        nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    fd = os.open(p.parts[-1], file_flags, dir_fd=cur_fd)
+except OSError:
+    sys.exit(0)
+finally:
+    if cur_fd is not None:
+        os.close(cur_fd)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        sys.exit(0)
+    with os.fdopen(fd, "rb", closefd=True) as fh:
+        raw = fh.read(65536).decode("utf-8", errors="replace")
+except OSError:
+    sys.exit(0)
+
+seen = set()
+for line in raw.splitlines():
+    val = line.strip()
+    if not val or not val.startswith("/") or "//" in val or any(ord(c) < 0x20 or ord(c) == 0x7F for c in val):
+        continue
+    vp = pathlib.PurePosixPath(val)
+    if ".." in vp.parts or "." in vp.parts:
+        continue
+    norm = posixpath.normpath(val)
+    if norm == "/var/lib/vikunja" or norm.startswith("/var/lib/vikunja/"):
+        continue
+    if norm not in seen:
+        seen.add(norm)
+        print(f"run-created intermediate directory {norm}")
+PYEOF
+        )
+        if (( ${#_recorded_intermediates[@]} > 0 )); then
+            _retained_external+=("${_recorded_intermediates[@]}")
+        fi
+        unset _recorded_intermediates
+    fi
+    if (( ${#_retained_external[@]} > 0 )); then
+        for _item in "${_retained_external[@]}"; do
+            [[ -n "$_item" ]] || continue
+            print_info "DELETE_DATA=true does NOT purge ${_item} (outside /var/lib/vikunja); remove manually if desired."
+        done
+    else
+        print_info "DELETE_DATA=true purges /var/lib/vikunja and /etc/vikunja only; custom rootpath/files/SQLite paths outside /var/lib/vikunja and external databases are not purged."
+    fi
+    purge_app_archive_backups "${SERVICE_NAME}" "/opt/vikunja"
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/vikunja"
+    safe_rm_rf /var/lib/vikunja
+    safe_rm_rf /etc/vikunja
+    purge_system_user "vikunja"
+else
+    report_progress 80 "Retaining /var/lib/vikunja and /etc/vikunja (DELETE_DATA!=true)..."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "Vikunja removed; application data retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

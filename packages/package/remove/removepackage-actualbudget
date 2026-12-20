@@ -1,0 +1,165 @@
+#!/bin/bash
+# AetherFlow Package Remover: Actual Budget
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="actualbudget"
+SERVICE_NAME="af-actualbudget"
+APP_LABEL="Actual Budget"
+SERVICE_USER="actualbudget"
+APP_INSTALL_DIR="/opt/actualbudget"
+APP_DATA_DIR="/var/lib/actualbudget"
+APP_CONFIG_DIR="/etc/actualbudget"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+log_info "Starting removal for ${PACKAGE_NAME} (${APP_LABEL}, DELETE_DATA=${DELETE_DATA:-false})..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+purge_systemd_unit "$SERVICE_NAME"
+
+report_progress 55 "Removing ${APP_LABEL} application bundle..."
+safe_rm_rf "$APP_INSTALL_DIR"
+
+# Clean validated stale scratch/build/stage directories left by interrupted installs.
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+APP_INSTALL_PARENT="$(dirname "$APP_INSTALL_DIR")"
+_stale_removed="$(python3 -I - "$APP_INSTALL_PARENT" "$SCRATCH_ROOT" <<'PYEOF'
+import os, pathlib, re, stat, sys
+
+opt_parent, scratch_root = sys.argv[1], sys.argv[2]
+my_uid = os.geteuid()
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+def open_dir_nofollow(path_str):
+    p = pathlib.PurePosixPath(path_str)
+    if not p.is_absolute() or ".." in p.parts:
+        return None
+    cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        for comp in p.parts[1:]:
+            nxt = os.open(comp, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        return None
+
+def rmtree_fd(parent_fd, name, expected_dev):
+    st = os.lstat(name, dir_fd=parent_fd)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return
+    if st.st_dev != expected_dev:
+        return
+    child_fd = os.open(name, dir_flags, dir_fd=parent_fd)
+    try:
+        cst = os.fstat(child_fd)
+        if cst.st_dev != expected_dev:
+            return
+        for entry in os.listdir(child_fd):
+            est = os.lstat(entry, dir_fd=child_fd)
+            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                if est.st_dev == expected_dev:
+                    rmtree_fd(child_fd, entry, expected_dev)
+            else:
+                try:
+                    os.unlink(entry, dir_fd=child_fd)
+                except FileNotFoundError:
+                    pass
+    finally:
+        os.close(child_fd)
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+
+targets = [
+    (opt_parent, re.compile(r"^\.actualbudget-(build|stage)\.[A-Za-z0-9]{6}$")),
+    (scratch_root, re.compile(r"^af-actualbudget-[A-Za-z0-9]{6}$")),
+]
+
+removed = []
+for parent_path, pat in targets:
+    pfd = open_dir_nofollow(parent_path)
+    if pfd is None:
+        continue
+    try:
+        pst = os.fstat(pfd)
+        for name in os.listdir(pfd):
+            if not pat.fullmatch(name):
+                continue
+            try:
+                est = os.lstat(name, dir_fd=pfd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
+                continue
+            if est.st_uid != my_uid or est.st_dev != pst.st_dev:
+                continue
+            try:
+                rmtree_fd(pfd, name, pst.st_dev)
+                removed.append(os.path.join(parent_path, name))
+            except OSError:
+                continue
+    finally:
+        os.close(pfd)
+
+for path in removed:
+    print(path)
+PYEOF
+)" || _stale_removed=""
+if [[ -n "$_stale_removed" ]]; then
+    log_info "Cleaned stale temporary Actual Budget scratch/build directories."
+fi
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 75 "Purging ${APP_LABEL} data, configuration, backups, and system account..."
+    safe_rm_rf "$APP_DATA_DIR"
+    safe_rm_rf "$APP_CONFIG_DIR"
+    if declare -F purge_app_archive_backups >/dev/null 2>&1; then
+        purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"
+        purge_app_archive_backups "$PACKAGE_NAME" "$APP_INSTALL_DIR"
+    fi
+    if declare -F purge_app_backups >/dev/null 2>&1; then
+        purge_app_backups "$PACKAGE_NAME"
+    fi
+    purge_system_user "$SERVICE_USER"
+else
+    log_info "Retaining ${APP_DATA_DIR}, ${APP_CONFIG_DIR}, and system user ${SERVICE_USER} because DELETE_DATA is not true."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "$PACKAGE_NAME"
+
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    report_progress 100 "${APP_LABEL} and all persistent data purged."
+else
+    report_progress 100 "${APP_LABEL} removed; budgets and configuration retained."
+fi
+log_info "${PACKAGE_NAME} removed successfully."

@@ -1,0 +1,1666 @@
+#!/bin/bash
+#
+# [AetherFlow Install Script - Mumble Server]
+# Installs native Mumble voice chat server (mumble-server) on bare-metal Debian/Ubuntu.
+#
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="mumble"
+APP_NAME="Mumble Server"
+SERVICE_NAME="mumble-server"
+SERVICE_UNIT="${SERVICE_NAME}.service"
+DATA_DIR="/var/lib/mumble-server"
+LOG_DIR="/var/log/mumble-server"
+VERSION_DIR="/var/lib/aetherflow/mumble"
+VERSION_RECEIPT="${VERSION_DIR}/.af-version"
+LEGACY_VERSION_RECEIPT="${DATA_DIR}/.af-version"
+SUPERUSER_RECEIPT="/opt/AetherFlow/logs/mumble_credentials.txt"
+NATIVE_UNIT_PATH="/etc/systemd/system/${SERVICE_UNIT}"
+NATIVE_UNIT_MARKER="# Managed by AetherFlow (native systemd unit for SysV-only mumble-server)"
+DEFAULT_PORT="64738"
+ACTION="${AF_PACKAGE_ACTION:-install}"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+report_progress 0 "Validating ${APP_NAME} (${ACTION}) parameters..."
+
+case "${ACTION}" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION: ${ACTION} (expected install, update, or reinstall)."
+        exit 1
+        ;;
+esac
+
+RAW_PORT_OVERRIDE="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+if [[ "${RAW_PORT_OVERRIDE}" == "0" ]]; then
+    RAW_PORT_OVERRIDE=""
+fi
+if [[ -n "${RAW_PORT_OVERRIDE}" ]]; then
+    if [[ ! "${RAW_PORT_OVERRIDE}" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#${RAW_PORT_OVERRIDE} < 1024 || 10#${RAW_PORT_OVERRIDE} > 65535 )); then
+        print_error "AF_APP_PORT must be an unprivileged integer between 1024 and 65535 (got: ${RAW_PORT_OVERRIDE}; privileged ports < 1024 are unsupported without CAP_NET_BIND_SERVICE)."
+        exit 1
+    fi
+fi
+
+SERVER_PASSWORD_OVERRIDE="${AF_MUMBLE_SERVER_PASSWORD:-}"
+validate_mumble_server_password() {
+    local pw="$1"
+    [[ -n "$pw" ]] || return 0
+    if [[ "$pw" == *$'\n'* || "$pw" == *$'\r'* ]]; then
+        print_error "AF_MUMBLE_SERVER_PASSWORD must not contain newline characters."
+        return 1
+    fi
+    local LC_ALL=C
+    if [[ "$pw" =~ [[:cntrl:]] ]]; then
+        print_error "AF_MUMBLE_SERVER_PASSWORD must not contain control characters."
+        return 1
+    fi
+}
+validate_mumble_server_password "${SERVER_PASSWORD_OVERRIDE}"
+
+validate_mumble_superuser_password() {
+    local pw="$1"
+    if [[ -z "$pw" ]]; then
+        print_error "SuperUser password must not be empty."
+        return 1
+    fi
+    if [[ "$pw" == *$'\n'* || "$pw" == *$'\r'* ]]; then
+        print_error "SuperUser password must not contain newline characters."
+        return 1
+    fi
+    local LC_ALL=C
+    if [[ "$pw" =~ [^[:print:]] ]]; then
+        print_error "SuperUser password must contain only printable ASCII characters (0x20-0x7E)."
+        return 1
+    fi
+    if (( ${#pw} > 254 )); then
+        print_error "SuperUser password exceeds 254 bytes (got ${#pw} bytes; Mumble -readsupw reads at most 254 bytes)."
+        return 1
+    fi
+}
+
+generate_mumble_superuser_password() {
+    local pw=""
+    if command -v openssl >/dev/null 2>&1; then
+        pw="$(LC_ALL=C openssl rand -base64 32 2>/dev/null | LC_ALL=C tr '+/' '-_' | LC_ALL=C tr -d '=\r\n')"
+    fi
+    if [[ -z "$pw" ]]; then
+        pw="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    fi
+    if [[ -z "$pw" ]]; then
+        print_error "Failed to generate a random Mumble SuperUser password."
+        return 1
+    fi
+    printf '%s\n' "$pw"
+}
+
+validate_mumble_dir_not_symlink() {
+    local dir="$1" label="$2"
+    if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+        print_error "Refusing unsafe non-directory or symlinked ${label} path: ${dir}"
+        return 1
+    fi
+}
+
+mkdir -p "${LOCK_DIR:-/install}"
+validate_mumble_dir_not_symlink "${DATA_DIR}" "Mumble data directory"
+validate_mumble_dir_not_symlink "${LOG_DIR}" "Mumble log directory"
+validate_mumble_dir_not_symlink "${VERSION_DIR}" "Mumble version receipt directory"
+validate_mumble_dir_not_symlink "/opt/AetherFlow/logs" "AetherFlow credential receipt directory"
+validate_mumble_dir_not_symlink "${NATIVE_UNIT_PATH}.d" "Mumble systemd drop-in directory"
+if ! validate_config_paths \
+    "${DATA_DIR}/.af-dir-check" \
+    "${LOG_DIR}/.af-dir-check" \
+    /etc/mumble/mumble-server.ini \
+    /etc/mumble-server.ini \
+    /etc/default/mumble-server \
+    "${DATA_DIR}/mumble-server.sqlite" \
+    "${VERSION_RECEIPT}" \
+    "${SUPERUSER_RECEIPT}" \
+    "${NATIVE_UNIT_PATH}"; then
+    print_error "Refusing unsafe or symlinked Mumble configuration/state path."
+    exit 1
+fi
+
+HAD_ACTIVE_INSTALL=false
+if declare -F has_lock >/dev/null 2>&1 && has_lock "${PACKAGE_NAME}"; then
+    HAD_ACTIVE_INSTALL=true
+fi
+
+PRE_EXISTING_STATE=false
+RETAINED_RECEIPT="${LOCK_DIR:-/install}/.${PACKAGE_NAME}.retained"
+if declare -F retained_lock_path >/dev/null 2>&1; then
+    RETAINED_RECEIPT="$(retained_lock_path "${PACKAGE_NAME}")"
+fi
+if [[ "${HAD_ACTIVE_INSTALL}" == true ]] \
+    || [[ -f "${RETAINED_RECEIPT}" ]] \
+    || [[ -f "${DATA_DIR}/mumble-server.sqlite" ]] \
+    || [[ -f "${VERSION_RECEIPT}" ]] \
+    || [[ -f "${LEGACY_VERSION_RECEIPT}" ]] \
+    || [[ -f /etc/mumble/mumble-server.ini ]] \
+    || [[ -f /etc/mumble-server.ini ]]; then
+    PRE_EXISTING_STATE=true
+fi
+
+read_existing_mumble_ini_meta() {
+    local ini_path=""
+    if [[ -f /etc/mumble/mumble-server.ini && ! -L /etc/mumble/mumble-server.ini ]]; then
+        ini_path="/etc/mumble/mumble-server.ini"
+    elif [[ -f /etc/mumble-server.ini && ! -L /etc/mumble-server.ini ]]; then
+        ini_path="/etc/mumble-server.ini"
+    else
+        printf '\n%s\n\n\n' "${DATA_DIR}/mumble-server.sqlite"
+        return 0
+    fi
+    safe_config_python "${ini_path}" "${DATA_DIR}/mumble-server.sqlite" <<'PYEOF'
+import re, sys
+
+ini_path, default_db = sys.argv[1:3]
+SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+ACTIVE_KV_RE = re.compile(r"^[ \t]*([A-Za-z0-9_.-]+)[ \t]*=[ \t]*(.*)$")
+
+def qsettings_strip_comment(raw_val):
+    in_quotes = False
+    i = 0
+    n = len(raw_val)
+    while i < n:
+        ch = raw_val[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == ";" and not in_quotes:
+            return raw_val[:i]
+        i += 1
+    return raw_val
+
+def qsettings_unescape_string(raw_val):
+    s = qsettings_strip_comment(raw_val)
+    esc_map = {
+        "a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r",
+        "t": "\t", "v": "\v", '"': '"', "?": "?", "'": "'", "\\": "\\",
+    }
+    in_quotes = False
+    quoted_seen = False
+    out = []
+    chop_limit = 0
+    i = 0
+    n = len(s)
+    while i < n and s[i] in (" ", "\t"):
+        i += 1
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                break
+            ec = s[i]
+            i += 1
+            if ec in esc_map:
+                out.append(esc_map[ec])
+                chop_limit = len(out)
+            elif ec == "x":
+                hx = []
+                while i < n and len(hx) < 4 and s[i] in "0123456789abcdefABCDEF":
+                    hx.append(s[i])
+                    i += 1
+                if hx:
+                    out.append(chr(int("".join(hx), 16)))
+                    chop_limit = len(out)
+            elif ec in "01234567":
+                oc = [ec]
+                while i < n and len(oc) < 3 and s[i] in "01234567":
+                    oc.append(s[i])
+                    i += 1
+                out.append(chr(int("".join(oc), 8)))
+                chop_limit = len(out)
+            continue
+        if ch == '"':
+            i += 1
+            quoted_seen = True
+            in_quotes = not in_quotes
+            if not in_quotes:
+                while i < n and s[i] in (" ", "\t"):
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    if not quoted_seen:
+        while len(out) > chop_limit and out[-1] in (" ", "\t"):
+            out.pop()
+    val = "".join(out)
+    if val.startswith("@@"):
+        val = val[1:]
+    return val
+
+raw = safe_read_text(ini_path)
+section = ""
+vals = {}
+for line in raw.splitlines():
+    sm = SECTION_RE.match(line)
+    if sm:
+        section = sm.group(1).strip()
+        continue
+    if section != "" and section.lower() != "general":
+        continue
+    m = ACTIVE_KV_RE.match(line)
+    if m:
+        vals[m.group(1).lower()] = qsettings_unescape_string(m.group(2))
+
+raw_port = vals.get("port", "").strip()
+port = str(int(raw_port)) if raw_port.isdecimal() and 1024 <= int(raw_port) <= 65535 else ""
+db_path = vals.get("database", "").strip() or default_db
+db_prefix = vals.get("dbprefix", "").strip()
+db_driver = vals.get("dbdriver", "").strip()
+print(port)
+print(db_path)
+print(db_prefix)
+print(db_driver)
+PYEOF
+}
+
+mumble_db_has_superuser_password() {
+    local db_path="$1" db_prefix="${2:-}" db_driver="${3:-}"
+    if [[ -n "$db_driver" && "${db_driver,,}" != "sqlite" && "${db_driver,,}" != "qsqlite" ]]; then
+        # Non-SQLite operator-configured database backend: treat SuperUser as already managed.
+        return 0
+    fi
+    if [[ ! -e "$db_path" && ! -L "$db_path" ]]; then
+        return 1
+    fi
+    if ! validate_config_paths "$db_path"; then
+        print_error "Refusing unsafe Mumble SQLite database path: ${db_path}"
+        return 2
+    fi
+    if [[ ! -s "$db_path" ]]; then
+        return 1
+    fi
+    local rc=0
+    safe_config_python "$db_path" "$db_prefix" <<'PYEOF' || rc=$?
+import sqlite3, sys
+from urllib.parse import quote
+
+db_path, db_prefix = sys.argv[1:3]
+with ManagedConfig(db_path, create_parents=False) as cfg:
+    if cfg.descriptor is None:
+        raise SystemExit(1)
+
+uri = f"file:{quote(db_path, safe='/')}?mode=ro"
+try:
+    conn = sqlite3.connect(uri, uri=True)
+except sqlite3.Error as exc:
+    sys.stderr.write(f"Failed to open Mumble SQLite database {db_path}: {exc}\n")
+    raise SystemExit(2)
+
+try:
+    cur = conn.cursor()
+    table_name = f"{db_prefix}users"
+    cur.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+        (table_name,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        raise SystemExit(1)
+    safe_table = table_name.replace('"', '""')
+    cur.execute(f'PRAGMA table_info("{safe_table}")')
+    cols = {r[1].lower(): r[1] for r in cur.fetchall()}
+    pw_col = cols.get("pw") or cols.get("password_hash")
+    if not pw_col:
+        raise SystemExit(1)
+    safe_pw_col = pw_col.replace('"', '""')
+    if "user_id" in cols:
+        cur.execute(f'SELECT "{safe_pw_col}" FROM "{safe_table}" WHERE user_id = 0 LIMIT 1')
+    elif "name" in cols:
+        cur.execute(f'SELECT "{safe_pw_col}" FROM "{safe_table}" WHERE LOWER(name) = \'superuser\' LIMIT 1')
+    elif "user_name" in cols:
+        cur.execute(f'SELECT "{safe_pw_col}" FROM "{safe_table}" WHERE LOWER(user_name) = \'superuser\' LIMIT 1')
+    else:
+        raise SystemExit(1)
+    pw_row = cur.fetchone()
+    if pw_row is None:
+        raise SystemExit(1)
+    if pw_row[0] is not None and str(pw_row[0]).strip() != "":
+        raise SystemExit(0)
+    # Existing SuperUser row with NULL/empty pw means SuperUser was explicitly disabled (-disablesu).
+    raise SystemExit(3)
+except sqlite3.Error as exc:
+    sys.stderr.write(f"Failed to inspect Mumble SQLite database {db_path}: {exc}\n")
+    raise SystemExit(2)
+finally:
+    conn.close()
+PYEOF
+    return "$rc"
+}
+
+PREVIOUS_LISTEN_PORT=""
+PRE_EXISTING_DB_PATH="${DATA_DIR}/mumble-server.sqlite"
+PRE_EXISTING_DB_PREFIX=""
+PRE_EXISTING_DB_DRIVER=""
+{
+    IFS= read -r PREVIOUS_LISTEN_PORT || true
+    IFS= read -r PRE_EXISTING_DB_PATH || true
+    IFS= read -r PRE_EXISTING_DB_PREFIX || true
+    IFS= read -r PRE_EXISTING_DB_DRIVER || true
+} < <(read_existing_mumble_ini_meta)
+[[ -n "${PRE_EXISTING_DB_PATH}" ]] || PRE_EXISTING_DB_PATH="${DATA_DIR}/mumble-server.sqlite"
+
+DB_HAS_SUPERUSER_PASS=false
+DB_SUPERUSER_DISABLED=false
+db_check_rc=0
+mumble_db_has_superuser_password "${PRE_EXISTING_DB_PATH}" "${PRE_EXISTING_DB_PREFIX}" "${PRE_EXISTING_DB_DRIVER}" || db_check_rc=$?
+if (( db_check_rc == 0 )); then
+    DB_HAS_SUPERUSER_PASS=true
+elif (( db_check_rc == 3 )); then
+    DB_HAS_SUPERUSER_PASS=true
+    DB_SUPERUSER_DISABLED=true
+elif (( db_check_rc == 2 )); then
+    print_error "Unable to inspect existing Mumble database at ${PRE_EXISTING_DB_PATH}; refusing to proceed."
+    exit 1
+fi
+
+# SuperUser password handling (never passed on argv; never falls back to MASTER_PASS).
+keep_secrets_raw="${AF_KEEP_EXISTING_SECRETS:-0}"
+keep_secrets_lower="${keep_secrets_raw,,}"
+keep_secrets=false
+case "${keep_secrets_lower}" in
+    1|true|yes|on) keep_secrets=true ;;
+esac
+
+EXPLICIT_SUPERUSER_PASS=""
+EXPLICIT_SUPERUSER_PASS_SET=false
+# Only NONEMPTY values count as an explicit password (developer guide); an exported-but-empty
+# variable falls through to the next source instead of masking it.
+if [[ -n "${AF_MUMBLE_SUPERUSER_PASSWORD:-}" ]]; then
+    EXPLICIT_SUPERUSER_PASS="${AF_MUMBLE_SUPERUSER_PASSWORD}"
+    EXPLICIT_SUPERUSER_PASS_SET=true
+elif [[ -n "${AF_CONFIG_PASS:-}" ]]; then
+    EXPLICIT_SUPERUSER_PASS="${AF_CONFIG_PASS}"
+    EXPLICIT_SUPERUSER_PASS_SET=true
+elif [[ -n "${AF_PASS:-}" ]]; then
+    EXPLICIT_SUPERUSER_PASS="${AF_PASS}"
+    EXPLICIT_SUPERUSER_PASS_SET=true
+fi
+
+SHOULD_SET_SUPERUSER_PASS=false
+if [[ "${DB_HAS_SUPERUSER_PASS}" != true ]]; then
+    SHOULD_SET_SUPERUSER_PASS=true
+elif [[ "${keep_secrets}" != true ]] && [[ "${EXPLICIT_SUPERUSER_PASS_SET}" == true || "${AF_FORCE_PASSWORD_ROTATION:-0}" == "1" ]]; then
+    SHOULD_SET_SUPERUSER_PASS=true
+fi
+
+if [[ "${SHOULD_SET_SUPERUSER_PASS}" == true && "${EXPLICIT_SUPERUSER_PASS_SET}" == true ]]; then
+    validate_mumble_superuser_password "${EXPLICIT_SUPERUSER_PASS}"
+fi
+
+# Parse active ExecStart= from systemd (via `systemctl cat` or unit + drop-in files),
+# respecting ExecStart= resets and stripping systemd command prefixes (-, @, +, !, :).
+detect_mumble_unit_execstart_info() {
+    local cat_out=""
+    if command -v systemctl >/dev/null 2>&1; then
+        cat_out="$(LC_ALL=C systemctl cat -- "${SERVICE_UNIT}" 2>/dev/null || true)"
+    fi
+    AF_UNIT_CAT_TEXT="${cat_out}" python3 -I - \
+        "/etc/systemd/system/${SERVICE_UNIT}" \
+        "/usr/lib/systemd/system/${SERVICE_UNIT}" \
+        "/lib/systemd/system/${SERVICE_UNIT}" <<'PYEOF'
+import os, pathlib, re, shlex, sys
+
+unit_paths = sys.argv[1:]
+cat_text = os.environ.get("AF_UNIT_CAT_TEXT", "")
+
+sources = []
+if cat_text.strip():
+    sources.append(cat_text)
+else:
+    primary = None
+    for up in unit_paths:
+        p = pathlib.Path(up)
+        if p.is_file() and not p.is_symlink():
+            primary = p
+            break
+    if primary is not None:
+        try:
+            sources.append(primary.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            pass
+    dropin_files = {}
+    for up in reversed(unit_paths):
+        d = pathlib.Path(up + ".d")
+        if d.is_dir() and not d.is_symlink():
+            try:
+                for entry in sorted(d.iterdir()):
+                    if entry.suffix == ".conf" and entry.is_file() and not entry.is_symlink():
+                        dropin_files[entry.name] = entry
+            except OSError:
+                pass
+    for name in sorted(dropin_files):
+        try:
+            sources.append(dropin_files[name].read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            pass
+
+def logical_lines(text):
+    buf = ""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not buf and (not stripped or stripped.startswith("#") or stripped.startswith(";")):
+            continue
+        if raw.endswith("\\"):
+            buf += raw[:-1] + " "
+        else:
+            buf += raw
+            yield buf
+            buf = ""
+    if buf:
+        yield buf
+
+active_exec = None
+for src in sources:
+    in_service = False
+    for line in logical_lines(src):
+        s = line.strip()
+        if not s or s.startswith("#") or s.startswith(";"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            in_service = s.lower() == "[service]"
+            continue
+        if not in_service:
+            continue
+        m = re.match(r"^ExecStart\s*=\s*(.*)$", s)
+        if m:
+            rhs = m.group(1).strip()
+            if not rhs:
+                active_exec = None
+            else:
+                active_exec = rhs
+
+if not active_exec:
+    print("")
+    print("")
+    raise SystemExit(0)
+
+# Strip systemd ExecStart command prefixes (-, @, +, !, :) before tokenizing
+cleaned = active_exec.lstrip("-@+:! \t")
+try:
+    tokens = shlex.split(cleaned, posix=True)
+except ValueError:
+    tokens = cleaned.split()
+
+if not tokens:
+    print("")
+    print("")
+    raise SystemExit(0)
+
+cmd = tokens[0].lstrip("-@+:!")
+# Ignore SysV generated wrapper units pointing to /etc/init.d/*
+if "/etc/init.d/" in cmd:
+    print("")
+    print("")
+    raise SystemExit(0)
+
+ini_path = ""
+idx = 1
+while idx < len(tokens):
+    tok = tokens[idx]
+    if tok == "-ini" and idx + 1 < len(tokens):
+        ini_path = tokens[idx + 1]
+        idx += 2
+        continue
+    if tok.startswith("-ini=") and len(tok) > 5:
+        ini_path = tok[5:]
+    idx += 1
+
+print(cmd)
+print(ini_path)
+PYEOF
+}
+
+detect_mumble_config_path() {
+    local unit_cmd="" unit_ini="" candidate="" line=""
+
+    # 1. Active non-empty ExecStart= in systemd unit + drop-ins (Debian 13 / Ubuntu 24.04+)
+    {
+        IFS= read -r unit_cmd || true
+        IFS= read -r unit_ini || true
+    } < <(detect_mumble_unit_execstart_info)
+    if [[ -n "$unit_ini" && "$unit_ini" == /etc/*.ini ]]; then
+        printf '%s\n' "$unit_ini"
+        return 0
+    fi
+
+    # 2. Query dpkg package file list for an /etc/*.ini conffile
+    if command -v dpkg-query >/dev/null 2>&1; then
+        while IFS= read -r line; do
+            if [[ "$line" == /etc/*.ini ]]; then
+                printf '%s\n' "$line"
+                return 0
+            fi
+        done < <(LC_ALL=C dpkg-query -L mumble-server 2>/dev/null || true)
+    fi
+
+    # 3. Inspect SysV init script (Debian 12 / Ubuntu 22.04)
+    if [[ -f /etc/init.d/mumble-server && ! -L /etc/init.d/mumble-server ]]; then
+        candidate="$(LC_ALL=C awk -F= '/^[[:space:]]*INIFILE=/{gsub(/^["'\'']|["'\'']$/, "", $2); print $2; exit}' /etc/init.d/mumble-server 2>/dev/null || true)"
+        if [[ "$candidate" == /etc/*.ini ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+
+    # 4. Existing config file on disk (prefer Mumble 1.5 path over legacy 1.3 path)
+    if [[ -f /etc/mumble/mumble-server.ini && ! -L /etc/mumble/mumble-server.ini ]]; then
+        printf '%s\n' "/etc/mumble/mumble-server.ini"
+        return 0
+    fi
+    if [[ -f /etc/mumble-server.ini && ! -L /etc/mumble-server.ini ]]; then
+        printf '%s\n' "/etc/mumble-server.ini"
+        return 0
+    fi
+
+    # 5. Fallback based on installed layout
+    if [[ -d /etc/mumble || -x /usr/bin/mumble-server ]]; then
+        printf '%s\n' "/etc/mumble/mumble-server.ini"
+    else
+        printf '%s\n' "/etc/mumble-server.ini"
+    fi
+}
+
+detect_mumble_binary() {
+    local unit_cmd="" unit_ini="" candidate=""
+    {
+        IFS= read -r unit_cmd || true
+        IFS= read -r unit_ini || true
+    } < <(detect_mumble_unit_execstart_info)
+    if [[ -n "$unit_cmd" && -x "$unit_cmd" ]]; then
+        printf '%s\n' "$unit_cmd"
+        return 0
+    fi
+    for candidate in /usr/bin/mumble-server /usr/sbin/murmurd; do
+        if [[ -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    if command -v mumble-server >/dev/null 2>&1; then
+        command -v mumble-server
+        return 0
+    fi
+    if command -v murmurd >/dev/null 2>&1; then
+        command -v murmurd
+        return 0
+    fi
+    return 1
+}
+
+_mumble_is_ipv4_literal() {
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+_mumble_is_ipv6_literal() {
+    [[ "$1" == *:* && "$1" =~ ^[0-9a-fA-F:.]+$ ]]
+}
+
+_mumble_normalize_ip_token() {
+    local ip="${1#[}"
+    ip="${ip%]}"
+    ip="${ip%%%*}"
+    ip="${ip,,}"
+    ip="${ip#::ffff:}"
+    printf '%s\n' "$ip"
+}
+
+# Split Mumble's whitespace-delimited host= value and resolve hostnames via `getent ahosts`
+# (matching Meta.cpp:238-262). Prints space-separated expected IPs (empty if wildcard/any),
+# or returns 1 if a hostname cannot be resolved.
+_mumble_resolve_expected_hosts() {
+    local listen_host="$1"
+    local -a raw_tokens=() expected=()
+    local tok="" norm="" line="" resolved_ip="" col_rest="" found_any=false
+    [[ -n "${listen_host//[[:space:]]/}" ]] || return 0
+    read -r -a raw_tokens <<< "$listen_host"
+    for tok in "${raw_tokens[@]}"; do
+        norm="$(_mumble_normalize_ip_token "$tok")"
+        case "$norm" in
+            ""|"*"|"0.0.0.0"|"::") continue ;;
+        esac
+        if _mumble_is_ipv4_literal "$norm" || _mumble_is_ipv6_literal "$norm"; then
+            if [[ " ${expected[*]:-} " != *" ${norm} "* ]]; then
+                expected+=("$norm")
+            fi
+            continue
+        fi
+        [[ "$norm" != -* ]] || return 1
+        found_any=false
+        while IFS= read -r line; do
+            [[ -n "${line//[[:space:]]/}" ]] || continue
+            read -r resolved_ip col_rest <<< "$line"
+            resolved_ip="$(_mumble_normalize_ip_token "$resolved_ip")"
+            if _mumble_is_ipv4_literal "$resolved_ip" || _mumble_is_ipv6_literal "$resolved_ip"; then
+                found_any=true
+                if [[ " ${expected[*]:-} " != *" ${resolved_ip} "* ]]; then
+                    expected+=("$resolved_ip")
+                fi
+            fi
+        done < <(LC_ALL=C getent ahosts "$norm" 2>/dev/null || true)
+        if [[ "$found_any" != true ]]; then
+            return 1
+        fi
+    done
+    if (( ${#expected[@]} > 0 )); then
+        printf '%s\n' "${expected[*]}"
+    fi
+    return 0
+}
+
+_mumble_ss_output_owned_by_pids() {
+    local ss_out="$1" allowed_pids="$2" expected_ips_str="${3:-}"
+    local line="" rest="" col1="" col2="" col3="" col4="" col_rest="" pid="" owned=false bound_ip=""
+    local -a bound_ips=() expected_ips=()
+    while IFS= read -r line; do
+        [[ -n "${line//[[:space:]]/}" ]] || continue
+        read -r col1 col2 col3 col4 col_rest <<< "$line"
+        [[ -n "$col4" ]] || continue
+        owned=false
+        rest="$line"
+        while [[ "$rest" =~ pid=([0-9]+) ]]; do
+            pid="${BASH_REMATCH[1]}"
+            if [[ " ${allowed_pids} " == *" ${pid} "* ]]; then
+                owned=true
+                break
+            fi
+            rest="${rest#*"pid=${pid}"}"
+        done
+        if [[ "$owned" != true ]]; then
+            continue
+        fi
+        bound_ip="$(_mumble_normalize_ip_token "${col4%:*}")"
+        if [[ -n "$bound_ip" && " ${bound_ips[*]:-} " != *" ${bound_ip} "* ]]; then
+            bound_ips+=("$bound_ip")
+        fi
+    done <<< "$ss_out"
+    if (( ${#bound_ips[@]} == 0 )); then
+        return 1
+    fi
+    if [[ -z "${expected_ips_str//[[:space:]]/}" ]]; then
+        return 0
+    fi
+    read -r -a expected_ips <<< "$expected_ips_str"
+    local exp="" covered=false b=""
+    for exp in "${expected_ips[@]}"; do
+        covered=false
+        for b in "${bound_ips[@]}"; do
+            if [[ "$b" == "$exp" || "$b" == "*" || "$b" == "::" ]]; then
+                covered=true
+                break
+            fi
+            if [[ "$b" == "0.0.0.0" ]] && _mumble_is_ipv4_literal "$exp"; then
+                covered=true
+                break
+            fi
+        done
+        if [[ "$covered" != true ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+mumble_port_listening_for_unit() {
+    local unit="$1" port="$2" listen_host="${3:-}"
+    local show_out="" line="" main_pid="" cgroup="" allowed_pids="" cg_procs="" cg_pid=""
+    local cgroup_root="${AF_CGROUP_ROOT:-/sys/fs/cgroup}"
+
+    show_out="$(LC_ALL=C systemctl show --property=MainPID --property=ControlGroup -- "$unit" 2>/dev/null || true)"
+    while IFS= read -r line; do
+        case "$line" in
+            MainPID=*) main_pid="${line#MainPID=}" ;;
+            ControlGroup=*) cgroup="${line#ControlGroup=}" ;;
+        esac
+    done <<< "$show_out"
+
+    if [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] && (( main_pid > 1 )); then
+        allowed_pids="${main_pid}"
+    fi
+    if [[ -n "$cgroup" && "$cgroup" == /* && "$cgroup" != *..* ]]; then
+        cg_procs="${cgroup_root%/}${cgroup}/cgroup.procs"
+        if [[ -r "$cg_procs" && ! -L "$cg_procs" ]]; then
+            while IFS= read -r cg_pid; do
+                if [[ "$cg_pid" =~ ^[1-9][0-9]*$ ]] && (( cg_pid > 1 )); then
+                    if [[ " ${allowed_pids} " != *" ${cg_pid} "* ]]; then
+                        allowed_pids="${allowed_pids:+${allowed_pids} }${cg_pid}"
+                    fi
+                fi
+            done < "$cg_procs"
+        fi
+    fi
+
+    if [[ -z "$allowed_pids" ]]; then
+        return 1
+    fi
+
+    if command -v ss >/dev/null 2>&1; then
+        local expected_ips="" tcp_out="" udp_out=""
+        if ! expected_ips="$(_mumble_resolve_expected_hosts "$listen_host")"; then
+            return 1
+        fi
+        tcp_out="$(LC_ALL=C ss -H -ltnp "sport = :${port}" 2>/dev/null || true)"
+        udp_out="$(LC_ALL=C ss -H -lunp "sport = :${port}" 2>/dev/null || true)"
+        if _mumble_ss_output_owned_by_pids "$tcp_out" "$allowed_pids" "$expected_ips" \
+            && _mumble_ss_output_owned_by_pids "$udp_out" "$allowed_pids" "$expected_ips"; then
+            return 0
+        fi
+        return 1
+    fi
+
+    python3 -I - "$port" "$listen_host" "$main_pid" "$cgroup" <<'PYEOF'
+import ipaddress, os, pathlib, socket, struct, subprocess, sys
+
+port = int(sys.argv[1])
+listen_host = sys.argv[2].strip()
+main_pid_str = sys.argv[3].strip()
+cgroup = sys.argv[4].strip()
+
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+cgroup_root = pathlib.Path(os.environ.get("AF_CGROUP_ROOT") or "/sys/fs/cgroup")
+
+allowed_pids = set()
+if cgroup and cgroup.startswith("/") and ".." not in pathlib.PurePosixPath(cgroup).parts:
+    cg_procs = cgroup_root / cgroup.lstrip("/") / "cgroup.procs"
+    try:
+        for raw in cg_procs.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if s.isdigit() and int(s) > 1:
+                allowed_pids.add(int(s))
+    except OSError:
+        pass
+
+if main_pid_str.isdigit() and int(main_pid_str) > 1:
+    root_pid = int(main_pid_str)
+    if (proc_root / str(root_pid)).is_dir():
+        allowed_pids.add(root_pid)
+        children_by_ppid = {}
+        try:
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid_val = int(entry.name)
+                try:
+                    stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                rparen = stat_text.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat_text[rparen + 2:].split()
+                if len(fields) >= 2 and fields[1].isdigit():
+                    children_by_ppid.setdefault(int(fields[1]), []).append(pid_val)
+        except OSError:
+            pass
+        stack = [root_pid]
+        while stack:
+            cur = stack.pop()
+            for child in children_by_ppid.get(cur, ()):
+                if child not in allowed_pids:
+                    allowed_pids.add(child)
+                    stack.append(child)
+
+if not allowed_pids:
+    raise SystemExit(1)
+
+expected_ips = set()
+for raw_tok in listen_host.split():
+    norm_tok = raw_tok.strip("[]").split("%", 1)[0].strip()
+    if not norm_tok or norm_tok in ("*", "0.0.0.0", "::"):
+        continue
+    try:
+        ip_obj = ipaddress.ip_address(norm_tok)
+        expected_ips.add(getattr(ip_obj, "ipv4_mapped", None) or ip_obj)
+        continue
+    except ValueError:
+        pass
+    resolved_for_tok = set()
+    getent_env = {**os.environ, "LC_ALL": "C"}
+    try:
+        proc = subprocess.run(
+            ["getent", "ahosts", norm_tok],
+            env=getent_env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                try:
+                    ip_obj = ipaddress.ip_address(parts[0].split("%", 1)[0])
+                    resolved_for_tok.add(getattr(ip_obj, "ipv4_mapped", None) or ip_obj)
+                except ValueError:
+                    continue
+    except OSError:
+        try:
+            for info in socket.getaddrinfo(norm_tok, port):
+                addr = info[4][0].split("%", 1)[0]
+                ip_obj = ipaddress.ip_address(addr)
+                resolved_for_tok.add(getattr(ip_obj, "ipv4_mapped", None) or ip_obj)
+        except (OSError, ValueError):
+            raise SystemExit(1)
+    if not resolved_for_tok:
+        raise SystemExit(1)
+    expected_ips.update(resolved_for_tok)
+
+def decode_proc_ip(ip_hex, is_v6):
+    try:
+        if not is_v6:
+            if len(ip_hex) != 8:
+                return None
+            packed = struct.pack("=I", int(ip_hex, 16))
+            return ipaddress.IPv4Address(packed)
+        if len(ip_hex) != 32:
+            return None
+        packed = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+        return ipaddress.IPv6Address(packed)
+    except ValueError:
+        return None
+
+port_hex = f"{port:04X}"
+
+def collect_inodes(tables, valid_states):
+    inodes = {}
+    for table_name, is_v6 in tables:
+        table_path = proc_root / "net" / table_name
+        try:
+            lines = table_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10 or parts[3].upper() not in valid_states:
+                continue
+            if ":" not in parts[1]:
+                continue
+            ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+            if local_port_hex.upper() != port_hex:
+                continue
+            ip_obj = decode_proc_ip(ip_hex, is_v6)
+            if ip_obj is None:
+                continue
+            inode = parts[9]
+            if inode.isdigit() and inode != "0":
+                mapped = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+                inodes[f"socket:[{inode}]"] = mapped
+    return inodes
+
+tcp_targets = collect_inodes((("tcp", False), ("tcp6", True)), {"0A"})
+udp_targets = collect_inodes((("udp", False), ("udp6", True)), {"07", "01"})
+if not tcp_targets or not udp_targets:
+    raise SystemExit(1)
+
+owned_tcp_ips = set()
+owned_udp_ips = set()
+for pid in allowed_pids:
+    fd_dir = proc_root / str(pid) / "fd"
+    try:
+        entries = list(fd_dir.iterdir())
+    except OSError:
+        continue
+    for fd_entry in entries:
+        try:
+            target = os.readlink(fd_entry)
+        except OSError:
+            continue
+        if target in tcp_targets:
+            owned_tcp_ips.add(tcp_targets[target])
+        if target in udp_targets:
+            owned_udp_ips.add(udp_targets[target])
+
+def covers_expected(bound_ips):
+    if not bound_ips:
+        return False
+    if not expected_ips:
+        return True
+    for exp in expected_ips:
+        covered = False
+        for b in bound_ips:
+            if b == exp:
+                covered = True
+                break
+            if b.is_unspecified and b.version == 6:
+                covered = True
+                break
+            if b.is_unspecified and b.version == 4 and exp.version == 4:
+                covered = True
+                break
+        if not covered:
+            return False
+    return True
+
+if covers_expected(owned_tcp_ips) and covers_expected(owned_udp_ips):
+    raise SystemExit(0)
+
+raise SystemExit(1)
+PYEOF
+}
+
+wait_for_mumble_ready() {
+    local unit="$1" port="$2" listen_host="${3:-}" attempts="${4:-${AF_READINESS_ATTEMPTS:-30}}" attempt
+    if [[ ! "$attempts" =~ ^[1-9][0-9]{0,2}$ ]] || (( attempts > 300 )); then
+        attempts=30
+    fi
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if systemctl is-active --quiet "$unit" && mumble_port_listening_for_unit "$unit" "$port" "$listen_host"; then
+            return 0
+        fi
+        if (( attempt < attempts )); then
+            sleep 1
+        fi
+    done
+    if ! systemctl is-active --quiet "$unit"; then
+        print_error "Service ${unit} is not active after restart (did not become ready on TCP/UDP port ${port})."
+    else
+        print_error "Service ${unit} did not become ready with unit-owned TCP/UDP listeners on port ${port}${listen_host:+ (host ${listen_host})}."
+    fi
+    return 1
+}
+
+FIREWALL_SYNCED=false
+HAD_ENABLED_UNIT=false
+if systemctl is-enabled --quiet "${SERVICE_UNIT}" 2>/dev/null; then
+    HAD_ENABLED_UNIT=true
+fi
+DISABLED_FOR_VENDOR_TRANSITION=false
+
+begin_state_transaction "${SERVICE_UNIT}" "0" "/" \
+    "${DATA_DIR}" \
+    "${LOG_DIR}" \
+    "${VERSION_DIR}" \
+    "${SUPERUSER_RECEIPT}" \
+    "/etc/mumble" \
+    "/etc/mumble-server.ini" \
+    "/etc/default/mumble-server" \
+    "${NATIVE_UNIT_PATH}" \
+    "${NATIVE_UNIT_PATH}.d" \
+    "/usr/bin/mumble-server" \
+    "/usr/sbin/murmurd" \
+    "/usr/share/mumble-server"
+
+mumble_cleanup_transaction() {
+    local rc="$1" final_rc=0 fw_rollback_failed=false
+    trap - EXIT INT TERM
+    set +e
+    if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
+        if [[ "${FIREWALL_SYNCED:-false}" == true ]]; then
+            if [[ "${HAD_ACTIVE_INSTALL:-false}" == true ]]; then
+                local restore_port="${PREVIOUS_LISTEN_PORT:-${DEFAULT_PORT}}"
+                if ! af_firewall_sync_package_ports "${PACKAGE_NAME}" "${restore_port}/tcp" "${restore_port}/udp"; then
+                    fw_rollback_failed=true
+                    print_warn "Failed to restore previous firewall rules for port ${restore_port}."
+                fi
+            else
+                if ! af_firewall_close_package "${PACKAGE_NAME}"; then
+                    fw_rollback_failed=true
+                    print_warn "Failed to close firewall rules for ${PACKAGE_NAME} during rollback."
+                fi
+            fi
+        fi
+        if [[ "${HAD_ENABLED_UNIT:-false}" != true ]]; then
+            # Disable before rollback deletes a newly installed native unit so
+            # /etc/systemd/system/multi-user.target.wants/mumble-server.service is not left dangling.
+            af_logged systemctl disable -- "${SERVICE_UNIT}" || true
+        fi
+    fi
+    cleanup_state_transaction "$rc" return || final_rc=$?
+    if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
+        if [[ "${HAD_ENABLED_UNIT:-false}" == true && "${DISABLED_FOR_VENDOR_TRANSITION:-false}" == true ]]; then
+            af_logged systemctl enable -- "${SERVICE_UNIT}" || true
+        fi
+        if [[ "${fw_rollback_failed}" == true ]]; then
+            final_rc=1
+            if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+                af_write_failure_receipt "$final_rc" "rollback" "incomplete_rollback" "Firewall rollback incomplete for ${PACKAGE_NAME} (incomplete-rollback)"
+            else
+                printf 'AF_DIAG_FAILURE={"stage":"rollback","exit_code":%d,"category":"incomplete_rollback","summary":"Firewall rollback incomplete for %s (incomplete-rollback)"}\n' "$final_rc" "${PACKAGE_NAME}" >&2
+            fi
+            print_warn "Rollback incomplete: failed to restore/close firewall rules for ${PACKAGE_NAME}."
+        fi
+    fi
+    exit "$final_rc"
+}
+trap 'mumble_cleanup_transaction $?' EXIT
+
+APT_TX_RECEIPT="${VERSION_RECEIPT}"
+if [[ ! -e "${VERSION_RECEIPT}" && ! -L "${VERSION_RECEIPT}" && -f "${LEGACY_VERSION_RECEIPT}" && ! -L "${LEGACY_VERSION_RECEIPT}" ]]; then
+    if validate_config_paths "${LEGACY_VERSION_RECEIPT}"; then
+        APT_TX_RECEIPT="${LEGACY_VERSION_RECEIPT}"
+    fi
+fi
+prepare_apt_package_transaction "${APT_TX_RECEIPT}" mumble-server
+
+log_info "Starting ${APP_NAME} ${ACTION} (port override: ${RAW_PORT_OVERRIDE:-none}, pre_existing=${PRE_EXISTING_STATE}, db_has_supw=${DB_HAS_SUPERUSER_PASS})..."
+report_progress 10 "Preparing ${APP_NAME} (${ACTION})..."
+
+report_progress 25 "Preseeding debconf and refreshing APT package index..."
+if command -v debconf-set-selections >/dev/null 2>&1; then
+    af_logged debconf-set-selections <<'EOF'
+mumble-server mumble-server/use_capabilities boolean false
+mumble-server mumble-server/password password
+EOF
+fi
+if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq; then
+    print_error "Failed to refresh APT package index (apt-get update failed)."
+    exit 1
+fi
+
+report_progress 45 "Installing mumble-server via APT..."
+if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
+    -o Dpkg::Options::=--force-confdef \
+    -o Dpkg::Options::=--force-confold \
+    mumble-server; then
+    print_error "Failed to install mumble-server via APT."
+    exit 1
+fi
+
+# Stop service cleanly before editing config or updating SuperUser password in SQLite.
+stop_systemd_unit "${SERVICE_UNIT}"
+
+# Distro-upgrade transition (e.g. Debian 12 -> 13, Ubuntu 22.04 -> 24.04):
+# When the upgraded APT package now ships a vendor unit, remove our AetherFlow-marked
+# SysV-compat /etc unit (and only our marked drop-ins) and daemon-reload BEFORE
+# detect_mumble_config_path / detect_mumble_binary so detection sees the new vendor unit
+# and migrated /etc/mumble/mumble-server.ini rather than the removed /usr/sbin/murmurd.
+HAS_VENDOR_UNIT=false
+if [[ -f "/usr/lib/systemd/system/${SERVICE_UNIT}" || -f "/lib/systemd/system/${SERVICE_UNIT}" ]]; then
+    HAS_VENDOR_UNIT=true
+fi
+if [[ "${HAS_VENDOR_UNIT}" == true ]]; then
+    unit_cleaned=false
+    if [[ -f "${NATIVE_UNIT_PATH}" && ! -L "${NATIVE_UNIT_PATH}" ]] && grep -Fqx "${NATIVE_UNIT_MARKER}" "${NATIVE_UNIT_PATH}" 2>/dev/null; then
+        af_logged systemctl disable -- "${SERVICE_UNIT}" || true
+        DISABLED_FOR_VENDOR_TRANSITION=true
+        rm -f -- "${NATIVE_UNIT_PATH}"
+        unit_cleaned=true
+        log_info "Removed obsolete AetherFlow SysV-compat unit ${NATIVE_UNIT_PATH}; switching to vendor unit."
+    fi
+    if [[ -d "${NATIVE_UNIT_PATH}.d" && ! -L "${NATIVE_UNIT_PATH}.d" ]]; then
+        while IFS= read -r -d '' dropin_file; do
+            if [[ -f "$dropin_file" && ! -L "$dropin_file" ]] && grep -Fqx "${NATIVE_UNIT_MARKER}" "$dropin_file" 2>/dev/null; then
+                rm -f -- "$dropin_file"
+                unit_cleaned=true
+            fi
+        done < <(find "${NATIVE_UNIT_PATH}.d" -maxdepth 1 -mindepth 1 -name '*.conf' -print0 2>/dev/null || true)
+        rmdir -- "${NATIVE_UNIT_PATH}.d" 2>/dev/null || true
+    fi
+    if [[ "${unit_cleaned}" == true ]]; then
+        af_logged systemctl daemon-reload
+    fi
+fi
+
+CONFIG_FILE="$(detect_mumble_config_path)"
+if [[ -z "${CONFIG_FILE}" ]]; then
+    print_error "Unable to determine Mumble Server configuration file path."
+    exit 1
+fi
+
+# Recover missing conffile when retrying after a failed fresh install left dpkg in `rc` state.
+if [[ ! -e "${CONFIG_FILE}" && ! -L "${CONFIG_FILE}" ]]; then
+    print_warn "Mumble Server configuration file ${CONFIG_FILE} is missing after APT install; reinstalling with --force-confmiss."
+    if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get install --reinstall -y -qq \
+        -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold \
+        -o Dpkg::Options::=--force-confmiss \
+        mumble-server; then
+        print_error "Failed to reinstall mumble-server with --force-confmiss to restore ${CONFIG_FILE}."
+        exit 1
+    fi
+    stop_systemd_unit "${SERVICE_UNIT}"
+    CONFIG_FILE="$(detect_mumble_config_path)"
+    if [[ -z "${CONFIG_FILE}" || ! -f "${CONFIG_FILE}" || -L "${CONFIG_FILE}" ]]; then
+        print_error "Mumble Server configuration file ${CONFIG_FILE:-unknown} is still missing after apt-get --reinstall --force-confmiss."
+        exit 1
+    fi
+fi
+if ! validate_config_paths "${CONFIG_FILE}"; then
+    print_error "Refusing unsafe or symlinked Mumble configuration file: ${CONFIG_FILE}"
+    exit 1
+fi
+
+MUMBLE_USER="mumble-server"
+MUMBLE_GROUP="mumble-server"
+if ! id -u "${MUMBLE_USER}" >/dev/null 2>&1; then
+    useradd --system --user-group --create-home --home-dir "${DATA_DIR}" --shell /usr/sbin/nologin "${MUMBLE_USER}" 2>/dev/null || \
+    useradd --system --user-group --home-dir "${DATA_DIR}" --shell /bin/false "${MUMBLE_USER}"
+fi
+if ! getent group "${MUMBLE_GROUP}" >/dev/null 2>&1; then
+    MUMBLE_GROUP="$(id -gn "${MUMBLE_USER}" 2>/dev/null || printf '%s' "${MUMBLE_USER}")"
+fi
+LOG_GROUP="${MUMBLE_GROUP}"
+if getent group adm >/dev/null 2>&1; then
+    LOG_GROUP="adm"
+fi
+
+validate_mumble_dir_not_symlink "${DATA_DIR}" "Mumble data directory"
+validate_mumble_dir_not_symlink "${LOG_DIR}" "Mumble log directory"
+if ! validate_config_paths "${DATA_DIR}/.af-dir-check" "${LOG_DIR}/.af-dir-check"; then
+    print_error "Refusing unsafe ancestor symlink for Mumble data or log directory."
+    exit 1
+fi
+mkdir -p "${DATA_DIR}" "${LOG_DIR}"
+validate_mumble_dir_not_symlink "${DATA_DIR}" "Mumble data directory"
+validate_mumble_dir_not_symlink "${LOG_DIR}" "Mumble log directory"
+chmod 0750 "${DATA_DIR}" "${LOG_DIR}"
+chown -hRP "${MUMBLE_USER}:${MUMBLE_GROUP}" "${DATA_DIR}"
+chown -hRP "${MUMBLE_USER}:${LOG_GROUP}" "${LOG_DIR}"
+
+MUMBLE_BIN="$(detect_mumble_binary || true)"
+if [[ -z "${MUMBLE_BIN}" || ! -x "${MUMBLE_BIN}" ]]; then
+    print_error "Unable to locate mumble-server or murmurd executable after APT installation."
+    exit 1
+fi
+if [[ "${MUMBLE_BIN}" =~ [[:space:][:cntrl:]] || "${CONFIG_FILE}" =~ [[:space:][:cntrl:]] ]]; then
+    print_error "Refusing Mumble binary or configuration path containing whitespace or control characters."
+    exit 1
+fi
+
+# On Debian 12 / Ubuntu 22.04 (Mumble 1.3.x), mumble-server ships only /etc/init.d/mumble-server
+# (no native .service unit). systemd-sysv-generator wraps it as RemainAfterExit=yes running as root,
+# which fails silently under af-runner's unprivileged systemd sandbox drop-in. Install a native
+# unit at /etc/systemd/system/mumble-server.service (which takes precedence over the generator);
+# on Debian 13 / Ubuntu 24.04+ (1.5.x), keep the vendor unit.
+if [[ "${HAS_VENDOR_UNIT}" != true ]]; then
+    if [[ -e "${NATIVE_UNIT_PATH}" || -L "${NATIVE_UNIT_PATH}" ]]; then
+        if [[ -L "${NATIVE_UNIT_PATH}" || ! -f "${NATIVE_UNIT_PATH}" ]] || ! grep -Fqx "${NATIVE_UNIT_MARKER}" "${NATIVE_UNIT_PATH}" 2>/dev/null; then
+            print_error "Refusing to overwrite non-AetherFlow systemd unit at ${NATIVE_UNIT_PATH}; remove or migrate it manually before retrying."
+            exit 1
+        fi
+    fi
+    validate_config_paths "${NATIVE_UNIT_PATH}"
+    write_config_file "${NATIVE_UNIT_PATH}" 0644 <<EOF
+${NATIVE_UNIT_MARKER}
+[Unit]
+Description=Mumble Server (Murmur)
+Documentation=man:murmurd(1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${MUMBLE_USER}
+Group=${MUMBLE_GROUP}
+ExecStart=${MUMBLE_BIN} -fg -ini ${CONFIG_FILE}
+RuntimeDirectory=mumble-server
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=${DATA_DIR} ${LOG_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chown -h root:root "${NATIVE_UNIT_PATH}"
+    log_info "Installed native systemd unit ${NATIVE_UNIT_PATH} overriding SysV init wrapper."
+fi
+
+IS_LEGACY_LAYOUT=false
+if [[ "${CONFIG_FILE}" == */etc/mumble-server.ini ]]; then
+    IS_LEGACY_LAYOUT=true
+fi
+
+report_progress 65 "Configuring ${APP_NAME} (${CONFIG_FILE})..."
+CONFIG_RESULT="$(AF_MUMBLE_SERVER_PASSWORD_INPUT="${SERVER_PASSWORD_OVERRIDE}" safe_config_python \
+    "${CONFIG_FILE}" \
+    "${DATA_DIR}/mumble-server.sqlite" \
+    "${LOG_DIR}/mumble-server.log" \
+    "${RAW_PORT_OVERRIDE}" \
+    "${DEFAULT_PORT}" \
+    "${ACTION}" \
+    "${PRE_EXISTING_STATE}" \
+    "${IS_LEGACY_LAYOUT}" <<'PYEOF'
+import os, re, sys
+
+(
+    config_path,
+    db_path,
+    log_path,
+    port_override,
+    default_port,
+    action,
+    pre_existing_raw,
+    is_legacy_raw,
+) = sys.argv[1:9]
+pre_existing = pre_existing_raw.lower() == "true"
+is_legacy = is_legacy_raw.lower() == "true"
+server_password_override = os.environ.get("AF_MUMBLE_SERVER_PASSWORD_INPUT", "")
+
+DEFAULT_WELCOME = '"<br />Welcome to this <b>Mumble</b> server managed by AetherFlow.<br />Enjoy your stay!<br />"'
+DEFAULT_USERS = "100"
+RPC_KEYS = frozenset(("ice", "grpc", "dbus"))
+
+SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+ACTIVE_KV_RE = re.compile(r"^([ \t]*)([A-Za-z0-9_.-]+)([ \t]*=[ \t]*)(.*)$")
+COMMENTED_KV_RE = re.compile(r"^([ \t]*[;#]+[ \t]*)([A-Za-z0-9_.-]+)([ \t]*=[ \t]*)(.*)$")
+
+def is_top_level(section_name):
+    return section_name == "" or section_name.lower() == "general"
+
+def qsettings_strip_comment(raw_val):
+    in_quotes = False
+    i = 0
+    n = len(raw_val)
+    while i < n:
+        ch = raw_val[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == ";" and not in_quotes:
+            return raw_val[:i]
+        i += 1
+    return raw_val
+
+def qsettings_unescape_string(raw_val):
+    s = qsettings_strip_comment(raw_val)
+    esc_map = {
+        "a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r",
+        "t": "\t", "v": "\v", '"': '"', "?": "?", "'": "'", "\\": "\\",
+    }
+    in_quotes = False
+    quoted_seen = False
+    out = []
+    chop_limit = 0
+    i = 0
+    n = len(s)
+    while i < n and s[i] in (" ", "\t"):
+        i += 1
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                break
+            ec = s[i]
+            i += 1
+            if ec in esc_map:
+                out.append(esc_map[ec])
+                chop_limit = len(out)
+            elif ec == "x":
+                hx = []
+                while i < n and len(hx) < 4 and s[i] in "0123456789abcdefABCDEF":
+                    hx.append(s[i])
+                    i += 1
+                if hx:
+                    out.append(chr(int("".join(hx), 16)))
+                    chop_limit = len(out)
+            elif ec in "01234567":
+                oc = [ec]
+                while i < n and len(oc) < 3 and s[i] in "01234567":
+                    oc.append(s[i])
+                    i += 1
+                out.append(chr(int("".join(oc), 8)))
+                chop_limit = len(out)
+            continue
+        if ch == '"':
+            i += 1
+            quoted_seen = True
+            in_quotes = not in_quotes
+            if not in_quotes:
+                while i < n and s[i] in (" ", "\t"):
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    if not quoted_seen:
+        while len(out) > chop_limit and out[-1] in (" ", "\t"):
+            out.pop()
+    val = "".join(out)
+    if val.startswith("@@"):
+        val = val[1:]
+    return val
+
+def qsettings_escape_string(val, always_quote=False):
+    if val == "":
+        return ""
+    # Mirror QSettingsPrivate::variantToString + iniEscapedString (qtbase qsettings.cpp).
+    s = ("@" + val) if val.startswith("@") else val
+    needs_quotes = bool(always_quote)
+    escape_next_if_digit = False
+    esc_special = {
+        "\a": "\\a", "\b": "\\b", "\f": "\\f", "\n": "\\n",
+        "\r": "\\r", "\t": "\\t", "\v": "\\v", '"': '\\"', "\\": "\\\\",
+    }
+    out = []
+    for ch in s:
+        code = ord(ch)
+        if ch in (";", ",", "="):
+            needs_quotes = True
+        if escape_next_if_digit and ch in "0123456789abcdefABCDEF":
+            out.append(f"\\x{code:x}")
+            continue
+        escape_next_if_digit = False
+        if ch == "\0":
+            out.append("\\0")
+            escape_next_if_digit = True
+        elif ch in esc_special:
+            out.append(esc_special[ch])
+        elif code <= 0x1F or code == 0x7F:
+            out.append(f"\\x{code:x}")
+            escape_next_if_digit = True
+        else:
+            out.append(ch)
+    rendered = "".join(out)
+    if needs_quotes or (rendered and (rendered[0] in (" ", "\t") or rendered[-1] in (" ", "\t"))):
+        return f'"{rendered}"'
+    return rendered
+
+with ManagedConfig(config_path, create_parents=True) as cfg:
+    raw = cfg.read_text()
+    generated_from_template = not raw.strip()
+    if generated_from_template:
+        if is_legacy:
+            runtime_lines = [
+                f"logfile={qsettings_escape_string(log_path)}",
+                "pidfile=/run/mumble-server/mumble-server.pid",
+                "uname=mumble-server",
+            ]
+        else:
+            runtime_lines = [
+                ";logfile=mumble-server.log",
+                ";pidfile=/run/mumble-server/mumble-server.pid",
+                ";uname=",
+            ]
+        lines = [
+            "; Mumble Server configuration managed by AetherFlow",
+            f"database={qsettings_escape_string(db_path)}",
+            ";dbus=system",
+            ';ice="tcp -h 127.0.0.1 -p 6502"',
+            ";icesecretread=",
+            "icesecretwrite=",
+            ';grpc="127.0.0.1:50051"',
+            *runtime_lines,
+            f"welcometext={DEFAULT_WELCOME}",
+            f"port={default_port}",
+            ";host=",
+            "serverpassword=",
+            f"users={DEFAULT_USERS}",
+            "allowping=true",
+            "",
+            "[Ice]",
+            "Ice.Warn.UnknownProperties=1",
+            "Ice.MessageSizeMax=65536",
+        ]
+    else:
+        lines = raw.splitlines()
+
+    def map_sections(buf):
+        secs = []
+        cur = ""
+        for ln in buf:
+            sm = SECTION_RE.match(ln)
+            if sm:
+                cur = sm.group(1).strip()
+                secs.append(None)  # section header line itself
+            else:
+                secs.append(cur)
+        return secs
+
+    def scan_top_active(buf):
+        secs = map_sections(buf)
+        occ = {}
+        for idx, (ln, sec) in enumerate(zip(buf, secs)):
+            if sec is None or not is_top_level(sec):
+                continue
+            m = ACTIVE_KV_RE.match(ln)
+            if m:
+                occ.setdefault(m.group(2).lower(), []).append((idx, m.group(1), m.group(2), m.group(4)))
+        return occ
+
+    active_occ = scan_top_active(lines)
+
+    existing_port = None
+    if "port" in active_occ:
+        raw_p = qsettings_unescape_string(active_occ["port"][-1][3]).strip()
+        if raw_p.isdecimal():
+            p_int = int(raw_p)
+            if 1024 <= p_int <= 65535:
+                existing_port = str(p_int)
+            elif 1 <= p_int < 1024 and not port_override:
+                raise ValueError(
+                    f"Configured Mumble port {p_int} is privileged (< 1024) and unsupported without CAP_NET_BIND_SERVICE."
+                )
+
+    if port_override:
+        effective_port = port_override
+    elif (action == "update" or pre_existing) and existing_port:
+        effective_port = existing_port
+    else:
+        effective_port = default_port
+
+    def set_top_key(key, value):
+        key_l = key.lower()
+        secs = map_sections(lines)
+        active_indices = []
+        for idx, (ln, sec) in enumerate(zip(lines, secs)):
+            if sec is None or not is_top_level(sec):
+                continue
+            m = ACTIVE_KV_RE.match(ln)
+            if m and m.group(2).lower() == key_l:
+                active_indices.append((idx, m.group(1), m.group(2)))
+        if active_indices:
+            # Update the last active occurrence (QSettings effective value) and comment out earlier duplicates.
+            last_idx, last_indent, last_name = active_indices[-1]
+            for dup_idx, _, _ in active_indices[:-1]:
+                lines[dup_idx] = f";{lines[dup_idx]}"
+            lines[last_idx] = f"{last_indent}{last_name}={value}"
+            return
+        # No active top-level key: uncomment first commented occurrence in top-level sections.
+        for idx, (ln, sec) in enumerate(zip(lines, secs)):
+            if sec is None or not is_top_level(sec):
+                continue
+            m = COMMENTED_KV_RE.match(ln)
+            if m and m.group(2).lower() == key_l:
+                lines[idx] = f"{key}={value}"
+                return
+        # Insert at end of pre-section block (before first section header).
+        insert_idx = next((i for i, ln in enumerate(lines) if SECTION_RE.match(ln)), len(lines))
+        while insert_idx > 0 and not lines[insert_idx - 1].strip():
+            insert_idx -= 1
+        lines.insert(insert_idx, f"{key}={value}")
+
+    # 1. Protocol port (TCP + UDP)
+    set_top_key("port", effective_port)
+
+    # 2. Bind on all interfaces on fresh install unless operator configured a custom host
+    if not pre_existing and "host" in active_occ:
+        last_host = qsettings_unescape_string(active_occ["host"][-1][3]).strip()
+        if last_host in ("127.0.0.1", "localhost", "::1"):
+            set_top_key("host", "")
+
+    # 3. Ensure SQLite database path is explicitly set when blank/missing (Debian 13 / Ubuntu 24.04)
+    current_db = qsettings_unescape_string(active_occ["database"][-1][3]).strip() if "database" in active_occ else ""
+    if not current_db:
+        set_top_key("database", qsettings_escape_string(db_path))
+    elif len(active_occ.get("database", [])) > 1:
+        set_top_key("database", qsettings_escape_string(current_db))
+
+    # 4. Disable ALL active Ice, gRPC, and DBus RPC listeners across top-level + [General].
+    # Vendor configs ship Ice enabled without a write secret, so this also runs on updates; an
+    # operator who re-enabled RPC for bots/admin tools is told explicitly (see docs/mumble.md).
+    secs = map_sections(lines)
+    for idx, (ln, sec) in enumerate(zip(lines, secs)):
+        if sec is None or not is_top_level(sec):
+            continue
+        m = ACTIVE_KV_RE.match(ln)
+        if m and m.group(2).lower() in RPC_KEYS:
+            lines[idx] = f";{ln}"
+            if pre_existing:
+                sys.stderr.write(
+                    f"WARNING: disabled Mumble RPC setting '{m.group(2)}' in the existing configuration; "
+                    "re-enable it after the update if a bot or admin tool needs it (loopback only, with icesecretwrite).\n"
+                )
+
+    # 5. Server password: honor AF_MUMBLE_SERVER_PASSWORD if provided (QSettings-quoted/escaped);
+    # otherwise empty on fresh install and preserve existing operator value on updates/reinstalls.
+    if server_password_override:
+        set_top_key("serverpassword", qsettings_escape_string(server_password_override, always_quote=True))
+    elif "serverpassword" not in active_occ:
+        set_top_key("serverpassword", "")
+
+    # 6. Apply welcometext and users defaults only on newly generated / fresh configs
+    # (never overwrite operator-cleared or removed values on existing configs).
+    if not pre_existing and not generated_from_template:
+        set_top_key("welcometext", DEFAULT_WELCOME)
+        set_top_key("users", DEFAULT_USERS)
+
+    final_occ = scan_top_active(lines)
+    effective_host = qsettings_unescape_string(final_occ["host"][-1][3]).strip() if "host" in final_occ else ""
+    effective_db = qsettings_unescape_string(final_occ["database"][-1][3]).strip() if "database" in final_occ else db_path
+
+    rendered = "\n".join(lines) + "\n"
+    cfg.write_text(rendered, 0o640)
+
+print(effective_port)
+print(effective_host)
+print(effective_db)
+PYEOF
+)"
+
+LISTEN_PORT=""
+LISTEN_HOST=""
+CONFIGURED_DB=""
+{
+    IFS= read -r LISTEN_PORT || true
+    IFS= read -r LISTEN_HOST || true
+    IFS= read -r CONFIGURED_DB || true
+} <<< "${CONFIG_RESULT}"
+
+if [[ ! "${LISTEN_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#${LISTEN_PORT} < 1024 || 10#${LISTEN_PORT} > 65535 )); then
+    print_error "Resolved Mumble Server listen port is invalid: ${LISTEN_PORT:-empty} (must be 1024..65535)."
+    exit 1
+fi
+export AF_APP_PORT="${LISTEN_PORT}"
+
+if [[ "${CONFIG_FILE}" == /etc/mumble/* && -d /etc/mumble && ! -L /etc/mumble ]]; then
+    chown -h "root:${MUMBLE_GROUP}" /etc/mumble
+    chmod 0750 /etc/mumble
+fi
+chown -h "root:${MUMBLE_GROUP}" "${CONFIG_FILE}"
+chmod 0640 "${CONFIG_FILE}"
+
+if [[ "${SHOULD_SET_SUPERUSER_PASS}" == true ]]; then
+    if [[ "${EXPLICIT_SUPERUSER_PASS_SET}" == true ]]; then
+        SUPERUSER_PASS="${EXPLICIT_SUPERUSER_PASS}"
+    else
+        SUPERUSER_PASS="$(generate_mumble_superuser_password)"
+    fi
+    validate_mumble_superuser_password "${SUPERUSER_PASS}"
+
+    report_progress 72 "Setting Mumble SuperUser password via stdin (-readsupw)..."
+    if ! (
+        cd "${DATA_DIR}"
+        printf '%s\n' "${SUPERUSER_PASS}" | af_logged runuser -u "${MUMBLE_USER}" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C "${MUMBLE_BIN}" -ini "${CONFIG_FILE}" -readsupw
+    ); then
+        unset SUPERUSER_PASS
+        print_error "Failed to set Mumble SuperUser password via -readsupw."
+        exit 1
+    fi
+
+    validate_mumble_dir_not_symlink "/opt/AetherFlow/logs" "AetherFlow credential receipt directory"
+    validate_config_paths "${SUPERUSER_RECEIPT}"
+    install -d -m 0700 /opt/AetherFlow/logs
+    (
+        umask 077
+        printf 'Mumble SuperUser Password: %s\n' "${SUPERUSER_PASS}" | write_config_file "${SUPERUSER_RECEIPT}" 0600
+    )
+    unset SUPERUSER_PASS
+    chown -h root:root "${SUPERUSER_RECEIPT}"
+    set_config_file_mode 0600 "${SUPERUSER_RECEIPT}"
+    print_info "Mumble SuperUser password stored privately at ${SUPERUSER_RECEIPT} (mode 0600, root-only)."
+elif [[ "${DB_SUPERUSER_DISABLED}" == true ]]; then
+    log_info "Preserving disabled Mumble SuperUser account (pw is NULL/empty in database)."
+else
+    log_info "Preserving existing Mumble SuperUser password."
+fi
+
+validate_mumble_dir_not_symlink "${DATA_DIR}" "Mumble data directory"
+validate_mumble_dir_not_symlink "${LOG_DIR}" "Mumble log directory"
+chown -hRP "${MUMBLE_USER}:${MUMBLE_GROUP}" "${DATA_DIR}"
+chown -hRP "${MUMBLE_USER}:${LOG_GROUP}" "${LOG_DIR}"
+
+validate_mumble_dir_not_symlink "${VERSION_DIR}" "Mumble version receipt directory"
+if ! validate_config_paths "${VERSION_RECEIPT}"; then
+    print_error "Refusing unsafe ancestor symlink for Mumble version receipt directory."
+    exit 1
+fi
+install -d -m 0750 "${VERSION_DIR}"
+chown -h root:root "${VERSION_DIR}"
+
+INSTALLED_VER="$(resolve_installed_apt_package_version mumble-server)"
+queue_app_version "${VERSION_RECEIPT}" "${INSTALLED_VER}"
+
+report_progress 85 "Enabling and starting ${SERVICE_UNIT}..."
+af_logged systemctl daemon-reload
+af_logged systemctl enable "${SERVICE_UNIT}"
+if ! af_logged systemctl restart "${SERVICE_UNIT}"; then
+    print_error "Failed to restart ${SERVICE_UNIT}."
+    exit 1
+fi
+
+report_progress 92 "Waiting for ${APP_NAME} readiness on TCP/UDP port ${LISTEN_PORT}..."
+wait_for_mumble_ready "${SERVICE_UNIT}" "${LISTEN_PORT}" "${LISTEN_HOST}"
+
+report_progress 95 "Recording ${APP_NAME} version receipt..."
+commit_app_versions
+if [[ -L "${LEGACY_VERSION_RECEIPT}" ]]; then
+    print_warn "Leaving unexpected symlink at legacy version receipt ${LEGACY_VERSION_RECEIPT} untouched."
+elif [[ -f "${LEGACY_VERSION_RECEIPT}" ]]; then
+    if validate_config_paths "${LEGACY_VERSION_RECEIPT}"; then
+        rm -f -- "${LEGACY_VERSION_RECEIPT}"
+    fi
+fi
+
+report_progress 97 "Synchronizing firewall rules for TCP/UDP port ${LISTEN_PORT}..."
+FIREWALL_SYNCED=true
+af_firewall_sync_package_ports "${PACKAGE_NAME}" "${LISTEN_PORT}/tcp" "${LISTEN_PORT}/udp"
+
+write_lock "${PACKAGE_NAME}"
+report_progress 100 "${APP_NAME} installed and listening on TCP/UDP port ${LISTEN_PORT}."
+log_info "${PACKAGE_NAME} installed successfully (port=${LISTEN_PORT}, config=${CONFIG_FILE}, db=${CONFIGURED_DB}, version=${INSTALLED_VER})"

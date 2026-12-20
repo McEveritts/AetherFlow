@@ -1,0 +1,1725 @@
+#!/bin/bash
+# AetherFlow Package Installer: Sshwifty
+# Port: 8530 (loopback-only behind AetherFlow gateway)
+
+set -euo pipefail
+umask 077
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="sshwifty"
+SERVICE_NAME="af-${PACKAGE_NAME}"
+APP_LABEL="Sshwifty"
+APP_USER="sshwifty"
+APP_GROUP="sshwifty"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8530}}"
+export AF_APP_PORT="$APP_PORT"
+APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
+APP_BINARY="${APP_INSTALL_DIR}/${PACKAGE_NAME}"
+VALIDATOR_PATH="${APP_INSTALL_DIR}/af-sshwifty-validate"
+CONFIG_DIR="/etc/${PACKAGE_NAME}"
+CONFIG_PATH="${CONFIG_DIR}/sshwifty.conf.json"
+POLICY_ENV_PATH="${CONFIG_DIR}/policy.env"
+RECEIPT_PATH="${CONFIG_DIR}/shared_key.txt"
+APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
+RUNTIME_DIR="/run/${SERVICE_NAME}"
+RUNTIME_SNAPSHOT_PATH="${RUNTIME_DIR}/sshwifty.conf.json"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+GITHUB_REPOSITORY="nirui/sshwifty"
+
+# Capture secret overrides into a non-exported shell variable and scrub exported
+# password env vars immediately so apt-get, curl, tar, and other children never inherit them.
+if [[ -v AF_CONFIG_PASS && -n "$AF_CONFIG_PASS" ]]; then
+    _SSHWIFTY_CONFIG_PASS="$AF_CONFIG_PASS"
+else
+    _SSHWIFTY_CONFIG_PASS="${AF_PASS:-}"
+fi
+unset AF_CONFIG_PASS AF_PASS
+
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535 (got '${APP_PORT}')."
+    exit 1
+fi
+
+for _managed_dir in "$APP_INSTALL_DIR" "$CONFIG_DIR" "$APP_DATA_DIR" "$RUNTIME_DIR"; do
+    if [[ -L "$_managed_dir" || ( -e "$_managed_dir" && ! -d "$_managed_dir" ) ]]; then
+        print_error "Refusing unsafe or symlinked directory path: ${_managed_dir}"
+        exit 1
+    fi
+done
+unset _managed_dir
+
+if ! validate_config_paths "$CONFIG_PATH" "$POLICY_ENV_PATH" "$RECEIPT_PATH" "${APP_INSTALL_DIR}/.af-version" "$UNIT_PATH" "$RUNTIME_SNAPSHOT_PATH"; then
+    print_error "Refusing unsafe, symlinked, or hardlinked Sshwifty managed path."
+    exit 1
+fi
+
+RUNTIME_DIR_PREEXISTED=false
+if [[ -d "$RUNTIME_DIR" ]]; then
+    RUNTIME_DIR_PREEXISTED=true
+fi
+
+USER_PREEXISTED=false
+GROUP_PREEXISTED=false
+ORIG_USER_GID=""
+ORIG_GROUP_GID=""
+CREATED_APP_USER=false
+CREATED_APP_GROUP=false
+
+validate_existing_sshwifty_account() {
+    local passwd_entry="" group_entry="" rc=0 uid="" gid="" user_shell=""
+
+    passwd_entry="$(LC_ALL=C getent passwd "$APP_USER" 2>/dev/null)" || rc=$?
+    if (( rc != 0 && rc != 2 )); then
+        print_error "Failed to query passwd entry for '${APP_USER}' (getent exit ${rc})."
+        exit 1
+    fi
+
+    rc=0
+    group_entry="$(LC_ALL=C getent group "$APP_GROUP" 2>/dev/null)" || rc=$?
+    if (( rc != 0 && rc != 2 )); then
+        print_error "Failed to query group entry for '${APP_GROUP}' (getent exit ${rc})."
+        exit 1
+    fi
+
+    if [[ -n "$group_entry" ]]; then
+        GROUP_PREEXISTED=true
+        gid="$(printf '%s\n' "$group_entry" | cut -d: -f3)"
+        if [[ ! "$gid" =~ ^[0-9]+$ ]] || (( 10#$gid < 1 || 10#$gid > 999 )); then
+            print_error "Refusing to adopt pre-existing non-system group '${APP_GROUP}' (gid=${gid:-unknown}; system gid 1-999 required)."
+            exit 1
+        fi
+        ORIG_GROUP_GID="$gid"
+    fi
+
+    if [[ -n "$passwd_entry" ]]; then
+        USER_PREEXISTED=true
+        uid="$(printf '%s\n' "$passwd_entry" | cut -d: -f3)"
+        ORIG_USER_GID="$(printf '%s\n' "$passwd_entry" | cut -d: -f4)"
+        user_shell="$(printf '%s\n' "$passwd_entry" | cut -d: -f7)"
+        if [[ ! "$uid" =~ ^[0-9]+$ ]] || (( 10#$uid < 1 || 10#$uid > 999 )); then
+            print_error "Refusing to adopt pre-existing non-system account '${APP_USER}' (uid=${uid:-unknown}; system uid 1-999 required)."
+            exit 1
+        fi
+        case "$user_shell" in
+            /usr/sbin/nologin|/sbin/nologin|/bin/false|/usr/bin/false) ;;
+            *)
+                print_error "Refusing to adopt existing account '${APP_USER}' with login shell '${user_shell:-unknown}' (expected nologin/false)."
+                exit 1
+                ;;
+        esac
+    fi
+}
+
+validate_existing_sshwifty_account
+
+# Single source of truth for Sshwifty policy validation: shared by pre-mutation checks,
+# the config writer (via emit_sshwifty_validator_lib), and root-owned /opt/sshwifty/af-sshwifty-validate (ExecStartPre=+).
+emit_sshwifty_validator_lib() {
+    cat <<'PYEOF'
+#!/usr/bin/python3 -IB
+"""AetherFlow Sshwifty configuration and dialing-policy preflight validator."""
+
+import argparse
+import contextlib
+import errno
+import grp
+import ipaddress
+import json
+import os
+import pathlib
+import pwd
+import re
+import secrets
+import stat
+import sys
+import unicodedata
+
+COMMON_FIELDS = (
+    "HostName",
+    "SharedKey",
+    "DialTimeout",
+    "Socks5",
+    "Socks5User",
+    "Socks5Password",
+    "Hooks",
+    "HookTimeout",
+    "PinnedSSHFingerprints",
+    "Servers",
+    "Presets",
+    "OnlyAllowPresetRemotes",
+)
+SERVER_FIELDS = (
+    "ListenInterface",
+    "ListenPort",
+    "InitialTimeout",
+    "ReadTimeout",
+    "WriteTimeout",
+    "HeartbeatTimeout",
+    "ReadDelay",
+    "WriteDelay",
+    "AllowedOrigins",
+    "TLSCertificateFile",
+    "TLSCertificateKeyFile",
+    "ServerMessage",
+)
+PRESET_FIELDS = (
+    "Title",
+    "Type",
+    "Host",
+    "TabColor",
+    "Meta",
+)
+HOOK_FIELDS = (
+    "before_connecting",
+)
+POLICY_KEYS = frozenset((
+    "AF_SSHWIFTY_ALLOW_PRESETS",
+    "AF_SSHWIFTY_ALLOW_ANY_REMOTE",
+))
+TRUE_VALUES = frozenset(("1", "true", "yes", "on"))
+FALSE_VALUES = frozenset(("", "0", "false", "no", "off"))
+PLACEHOLDER_SHARED_KEYS = frozenset(("web_access_password",))
+FORBIDDEN_KEY_UNICODE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp", "Zs"))
+MIN_SHARED_KEY_LEN = 16
+MIN_SHARED_KEY_DISTINCT = 8
+
+
+def expected_owner_uid():
+    if os.geteuid() == 0:
+        return 0
+    script_path = globals().get("__file__")
+    if script_path and script_path != "<stdin>" and os.path.exists(script_path):
+        return os.lstat(script_path).st_uid
+    return os.geteuid()
+
+
+def resolve_service_identity(service_user, service_group, owner_uid):
+    if os.geteuid() != 0:
+        return None, None
+    if not service_group:
+        raise ValueError("Missing required --service-group for runtime validation")
+    try:
+        gr_entry = grp.getgrnam(service_group)
+    except KeyError:
+        raise ValueError(f"Service group {ascii(service_group)} does not exist")
+    service_gid = gr_entry.gr_gid
+    service_uid = None
+    if service_user:
+        try:
+            pw_entry = pwd.getpwnam(service_user)
+        except KeyError:
+            raise ValueError(f"Service user {ascii(service_user)} does not exist")
+        service_uid = pw_entry.pw_uid
+        if service_uid == owner_uid:
+            raise ValueError(
+                f"Refusing service user {ascii(service_user)} with owner uid {owner_uid}; "
+                "Sshwifty must run as an unprivileged dedicated user"
+            )
+        if pw_entry.pw_gid != service_gid and service_user not in gr_entry.gr_mem:
+            raise ValueError(
+                f"Service user {ascii(service_user)} is not a member of service group "
+                f"{ascii(service_group)} (gid {service_gid}) and cannot read the runtime snapshot"
+            )
+    return service_uid, service_gid
+
+
+def open_parent_nofollow(filename):
+    path = pathlib.PurePath(filename)
+    if not path.is_absolute() or ".." in path.parts or not path.name:
+        raise ValueError(f"Invalid configuration path: {ascii(filename)}")
+    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in path.parts[1:-1]:
+            child = os.open(
+                component,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=directory,
+            )
+            os.close(directory)
+            directory = child
+        return directory, path.name
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def read_regular_nofollow(
+    filename,
+    *,
+    label,
+    max_bytes,
+    allow_missing=False,
+    require_owner_uid=None,
+    require_no_group_world_write=False,
+    require_no_world_access=False,
+    allowed_group_gids=None,
+    service_group_label=None,
+    return_bytes=False,
+):
+    try:
+        dir_fd, name = open_parent_nofollow(filename)
+    except FileNotFoundError:
+        if allow_missing:
+            return (None, None) if return_bytes else None
+        raise ValueError(f"Missing {label}: {filename}")
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"Refusing symlinked or non-directory parent for {label}: {filename}")
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            raise ValueError(
+                f"Cannot access parent directory for {label} {filename}: permission denied "
+                "(ensure root-owned and traversable by service group, e.g. 0750 root:sshwifty)"
+            )
+        raise ValueError(f"Failed to open parent directory for {label} {filename}: {exc.strerror}")
+
+    try:
+        dir_st = os.fstat(dir_fd)
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            if allow_missing:
+                return (None, None) if return_bytes else None
+            raise ValueError(f"Missing {label}: {filename}")
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlinked {label}: {filename}")
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                raise ValueError(
+                    f"Cannot read {label} {filename}: permission denied "
+                    "(ensure root-owned and readable by service group, e.g. 0640 root:sshwifty)"
+                )
+            raise ValueError(f"Failed to open {label} {filename}: {exc.strerror}")
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValueError(f"Refusing non-regular or hardlinked {label}: {filename}")
+            if require_owner_uid is not None:
+                if dir_st.st_uid != require_owner_uid:
+                    raise ValueError(
+                        f"Refusing {label} {filename}: parent directory must be owned by uid {require_owner_uid}"
+                    )
+                if st.st_uid != require_owner_uid:
+                    raise ValueError(
+                        f"Refusing {label} {filename}: file must be owned by uid {require_owner_uid}"
+                    )
+            if require_no_group_world_write:
+                if (dir_st.st_mode & 0o022) != 0:
+                    raise ValueError(
+                        f"Refusing {label} {filename}: parent directory must not be group/world-writable"
+                    )
+                if (st.st_mode & 0o022) != 0:
+                    raise ValueError(
+                        f"Refusing {label} {filename}: file must not be group/world-writable "
+                        f"(mode {stat.S_IMODE(st.st_mode):04o}; expected 0640 root:sshwifty)"
+                    )
+            if require_no_world_access:
+                if (st.st_mode & 0o007) != 0:
+                    raise ValueError(
+                        f"Refusing {label} {filename}: file must not be world-readable or world-accessible "
+                        f"(mode {stat.S_IMODE(st.st_mode):04o}; expected 0640 root:sshwifty)"
+                    )
+            if allowed_group_gids is not None and (st.st_mode & 0o070) != 0:
+                if st.st_gid not in allowed_group_gids:
+                    grp_desc = service_group_label or "sshwifty"
+                    raise ValueError(
+                        f"Refusing {label} {filename}: group-accessible file must belong to root or "
+                        f"service group {ascii(grp_desc)} (got gid {st.st_gid})"
+                    )
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum allowed size ({max_bytes} bytes): {filename}")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"{label} exceeds maximum allowed size ({max_bytes} bytes): {filename}")
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{label} {filename} is not valid UTF-8: {exc}")
+            if return_bytes:
+                return data, text
+            return text
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+def parse_policy_env(raw, policy_path):
+    flags = {
+        "AF_SSHWIFTY_ALLOW_PRESETS": False,
+        "AF_SSHWIFTY_ALLOW_ANY_REMOTE": False,
+    }
+    seen = set()
+    for lineno, raw_line in enumerate(raw.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ValueError(f"Invalid line {lineno} in {policy_path}: expected KEY=VALUE")
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1].strip()
+        if key not in POLICY_KEYS:
+            raise ValueError(
+                f"Unknown key {ascii(key)} on line {lineno} of {policy_path} "
+                f"(allowed: {', '.join(sorted(POLICY_KEYS))})"
+            )
+        if key in seen:
+            raise ValueError(f"Duplicate key {ascii(key)} on line {lineno} of {policy_path}")
+        seen.add(key)
+        low = val.casefold()
+        if low in TRUE_VALUES:
+            flags[key] = True
+        elif low in FALSE_VALUES:
+            flags[key] = False
+        else:
+            raise ValueError(
+                f"Invalid boolean value for {ascii(key)} on line {lineno} of {policy_path} "
+                "(use 0/1 or false/true)"
+            )
+    return flags
+
+
+def read_policy_env(policy_path, owner_uid):
+    raw = read_regular_nofollow(
+        policy_path,
+        label="Sshwifty policy file",
+        max_bytes=64 * 1024,
+        allow_missing=True,
+        require_owner_uid=owner_uid,
+        require_no_group_world_write=True,
+    )
+    if raw is None:
+        return {
+            "AF_SSHWIFTY_ALLOW_PRESETS": False,
+            "AF_SSHWIFTY_ALLOW_ANY_REMOTE": False,
+        }
+    return parse_policy_env(raw, policy_path)
+
+
+def reject_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(
+                f"Sshwifty configuration contains duplicate JSON key {ascii(key)}; "
+                "remove duplicate keys before continuing"
+            )
+        obj[key] = value
+    return obj
+
+
+def validate_object_keys(obj, known_fields, location):
+    canonical_by_fold = {field.casefold(): field for field in known_fields}
+    for key in obj:
+        folded = key.casefold()
+        if folded in canonical_by_fold and key != canonical_by_fold[folded]:
+            raise ValueError(
+                f"Refusing non-canonical JSON key {ascii(key)} in {location} "
+                f"(use canonical spelling {ascii(canonical_by_fold[folded])})"
+            )
+
+
+def validate_hostname(value):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("Sshwifty configuration has non-string HostName")
+    if value == "":
+        return ""
+    if value != value.strip() or any(ord(ch) < 0x21 or ord(ch) >= 0x7F for ch in value):
+        raise ValueError(f"Invalid Sshwifty HostName {ascii(value)}: must be a safe hostname[:port]")
+    if value != value.lower():
+        raise ValueError(
+            f"Invalid Sshwifty HostName {ascii(value)}: must be lower-case "
+            f"(use {ascii(value.lower())}; Sshwifty compares HostName case-sensitively against browser Host headers)"
+        )
+    host = value
+    port_str = None
+    if value.startswith("["):
+        end_bracket = value.find("]")
+        if end_bracket <= 1:
+            raise ValueError(f"Invalid Sshwifty HostName {ascii(value)}: malformed bracketed IPv6 literal")
+        host_inner = value[1:end_bracket]
+        rest = value[end_bracket + 1:]
+        try:
+            ipaddress.IPv6Address(host_inner)
+        except ValueError:
+            raise ValueError(f"Invalid Sshwifty HostName {ascii(value)}: invalid IPv6 address")
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError(f"Invalid Sshwifty HostName {ascii(value)}: unexpected suffix after IPv6 literal")
+            port_str = rest[1:]
+    else:
+        if ":" in value:
+            host, port_str = value.rsplit(":", 1)
+            if ":" in host:
+                raise ValueError(f"Invalid Sshwifty HostName {ascii(value)}: IPv6 literals must be bracketed")
+        if not host or len(host) > 253:
+            raise ValueError(f"Invalid Sshwifty HostName {ascii(value)}: invalid hostname length")
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            if not re.fullmatch(
+                r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*",
+                host,
+            ):
+                raise ValueError(f"Invalid Sshwifty HostName {ascii(value)}: must be a safe hostname[:port]")
+    if port_str is not None:
+        if not re.fullmatch(r"[0-9]{1,5}", port_str) or not (1 <= int(port_str) <= 65535):
+            raise ValueError(f"Invalid Sshwifty HostName {ascii(value)}: invalid port")
+    return value
+
+
+def validate_shared_key(value, source_label):
+    if not isinstance(value, str):
+        raise ValueError(f"{source_label} must be a non-empty string")
+    if not value:
+        raise ValueError(f"{source_label} must not be empty; refusing to run Sshwifty without authentication")
+    if any(ch.isspace() or unicodedata.category(ch) in FORBIDDEN_KEY_UNICODE_CATEGORIES for ch in value):
+        raise ValueError(
+            f"{source_label} must not contain whitespace, control, or invisible format characters "
+            "(Unicode categories Cc/Cf/Zs/Zl/Zp rejected)"
+        )
+    if value.casefold() in PLACEHOLDER_SHARED_KEYS:
+        raise ValueError(
+            f"{source_label} uses the published upstream placeholder password (WEB_ACCESS_PASSWORD); "
+            f"set a unique secret of at least {MIN_SHARED_KEY_LEN} characters with at least "
+            f"{MIN_SHARED_KEY_DISTINCT} distinct characters"
+        )
+    if len(value) < MIN_SHARED_KEY_LEN:
+        raise ValueError(
+            f"{source_label} is too short (minimum {MIN_SHARED_KEY_LEN} non-whitespace/non-format characters required)"
+        )
+    if len(set(value)) < MIN_SHARED_KEY_DISTINCT:
+        raise ValueError(
+            f"{source_label} has insufficient character diversity "
+            f"(minimum {MIN_SHARED_KEY_DISTINCT} distinct non-whitespace/non-format characters required)"
+        )
+    return value
+
+
+def check_runtime_environment(config_path, snapshot_out):
+    if snapshot_out:
+        env_cfg = os.environ.get("SSHWIFTY_CONFIG")
+        if env_cfg is None or env_cfg == "":
+            raise ValueError(
+                f"Refusing to start: SSHWIFTY_CONFIG is unset or empty "
+                f"(expected validated runtime snapshot path {ascii(snapshot_out)})"
+            )
+        if env_cfg.startswith("SSHWIFTY_ENV_RENAMED:"):
+            raise ValueError(
+                "Refusing to start: SSHWIFTY_CONFIG uses SSHWIFTY_ENV_RENAMED indirection"
+            )
+        if env_cfg != snapshot_out:
+            raise ValueError(
+                f"Refusing to start: effective SSHWIFTY_CONFIG {ascii(env_cfg)} does not match "
+                f"validated runtime snapshot path {ascii(snapshot_out)} (check systemd drop-ins)"
+            )
+    elif "SSHWIFTY_CONFIG" in os.environ:
+        env_cfg = os.environ["SSHWIFTY_CONFIG"]
+        if env_cfg.startswith("SSHWIFTY_ENV_RENAMED:"):
+            raise ValueError(
+                "Refusing validation: SSHWIFTY_CONFIG uses SSHWIFTY_ENV_RENAMED indirection"
+            )
+        if env_cfg == "" or env_cfg != config_path:
+            raise ValueError(
+                f"Refusing validation: effective SSHWIFTY_CONFIG {ascii(env_cfg)} does not match "
+                f"--config {ascii(config_path)}"
+            )
+
+
+def write_runtime_snapshot(snapshot_path, raw_bytes, config_path, owner_uid, service_gid):
+    path = pathlib.PurePath(snapshot_path)
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 3 or not path.name:
+        raise ValueError(f"Invalid runtime snapshot path: {ascii(snapshot_path)}")
+    if os.path.normpath(snapshot_path) == os.path.normpath(config_path):
+        raise ValueError(
+            f"Refusing runtime snapshot path {ascii(snapshot_path)}: must be distinct from --config {ascii(config_path)}"
+        )
+
+    grandparent_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in path.parts[1:-2]:
+            child = os.open(
+                component,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=grandparent_fd,
+            )
+            os.close(grandparent_fd)
+            grandparent_fd = child
+
+        parent_name = path.parts[-2]
+        try:
+            os.mkdir(parent_name, 0o750, dir_fd=grandparent_fd)
+        except FileExistsError:
+            pass
+        try:
+            parent_fd = os.open(
+                parent_name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=grandparent_fd,
+            )
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"Refusing symlinked or non-directory runtime snapshot directory: {snapshot_path}")
+            raise ValueError(f"Failed to open runtime snapshot directory for {snapshot_path}: {exc.strerror}")
+    finally:
+        os.close(grandparent_fd)
+
+    try:
+        p_st = os.fstat(parent_fd)
+        if not stat.S_ISDIR(p_st.st_mode):
+            raise ValueError(f"Runtime snapshot parent is not a directory: {snapshot_path}")
+        if p_st.st_uid != owner_uid:
+            raise ValueError(
+                f"Refusing runtime snapshot directory for {snapshot_path}: must be owned by uid {owner_uid} "
+                f"(got uid {p_st.st_uid})"
+            )
+        if os.geteuid() == 0 and service_gid is not None:
+            os.fchown(parent_fd, owner_uid, service_gid)
+        os.fchmod(parent_fd, 0o750)
+        p_st = os.fstat(parent_fd)
+        if p_st.st_uid != owner_uid or stat.S_IMODE(p_st.st_mode) != 0o750:
+            raise ValueError(f"Failed to enforce 0750 ownership on runtime snapshot directory for {snapshot_path}")
+        if os.geteuid() == 0 and service_gid is not None and p_st.st_gid != service_gid:
+            raise ValueError(f"Failed to enforce service group on runtime snapshot directory for {snapshot_path}")
+
+        snapshot_name = path.name
+        try:
+            existing = os.stat(snapshot_name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if not stat.S_ISREG(existing.st_mode) or existing.st_uid != owner_uid:
+                raise ValueError(
+                    f"Refusing unsafe existing runtime snapshot target {snapshot_path} "
+                    "(must be a regular file owned by root)"
+                )
+
+        tmp_name = ".af-sshwifty-snap." + secrets.token_hex(12)
+        try:
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            try:
+                with os.fdopen(tmp_fd, "wb") as out:
+                    tmp_fd = -1
+                    out.write(raw_bytes)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    if os.geteuid() == 0 and service_gid is not None:
+                        os.fchown(out.fileno(), owner_uid, service_gid)
+                    os.fchmod(out.fileno(), 0o640)
+                    t_st = os.fstat(out.fileno())
+                    if (
+                        not stat.S_ISREG(t_st.st_mode)
+                        or t_st.st_nlink != 1
+                        or t_st.st_uid != owner_uid
+                        or stat.S_IMODE(t_st.st_mode) != 0o640
+                    ):
+                        raise ValueError(f"Failed to enforce 0640 metadata on runtime snapshot {snapshot_path}")
+                    if os.geteuid() == 0 and service_gid is not None and t_st.st_gid != service_gid:
+                        raise ValueError(f"Failed to enforce service group on runtime snapshot {snapshot_path}")
+            finally:
+                if tmp_fd >= 0:
+                    os.close(tmp_fd)
+
+            os.replace(tmp_name, snapshot_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name, dir_fd=parent_fd)
+
+        # Post-write verification: confirm the service group can traverse the dir (0750)
+        # and read the snapshot (0640), while neither group nor world can write and world has zero access.
+        snap_fd = os.open(snapshot_name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            s_st = os.fstat(snap_fd)
+            s_mode = stat.S_IMODE(s_st.st_mode)
+            if (
+                not stat.S_ISREG(s_st.st_mode)
+                or s_st.st_nlink != 1
+                or s_st.st_uid != owner_uid
+                or (s_mode & 0o040) == 0
+                or (s_mode & 0o027) != 0
+            ):
+                raise ValueError(f"Runtime snapshot {snapshot_path} failed post-write permission verification")
+            if os.geteuid() == 0 and service_gid is not None and s_st.st_gid != service_gid:
+                raise ValueError(f"Runtime snapshot {snapshot_path} group does not match service group")
+        finally:
+            os.close(snap_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def validate_config(
+    config_path,
+    policy_path,
+    *,
+    mode="runtime",
+    expected_port=None,
+    override_pass="",
+    keep_secrets=True,
+    snapshot_out=None,
+    service_user="sshwifty",
+    service_group="sshwifty",
+):
+    owner_uid = expected_owner_uid()
+
+    if mode == "pre-install" and snapshot_out:
+        sys.stderr.write("--snapshot-out is only supported in --mode runtime\n")
+        return 3
+
+    if mode == "pre-install" and override_pass != "":
+        try:
+            validate_shared_key(override_pass, "AF_CONFIG_PASS")
+        except ValueError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 2
+
+    try:
+        service_uid, service_gid = (None, None)
+        if mode == "runtime":
+            check_runtime_environment(config_path, snapshot_out)
+            service_uid, service_gid = resolve_service_identity(service_user, service_group, owner_uid)
+
+        policy_flags = read_policy_env(policy_path, owner_uid)
+        allowed_gids = (owner_uid, service_gid) if (mode == "runtime" and service_gid is not None) else None
+        raw_bytes, raw = read_regular_nofollow(
+            config_path,
+            label="Sshwifty configuration",
+            max_bytes=1024 * 1024,
+            allow_missing=(mode == "pre-install"),
+            require_owner_uid=(owner_uid if mode == "runtime" else None),
+            require_no_group_world_write=(mode == "runtime"),
+            require_no_world_access=(mode == "runtime"),
+            allowed_group_gids=allowed_gids,
+            service_group_label=service_group,
+            return_bytes=True,
+        )
+        if raw is None:
+            return 0
+        if not raw.strip():
+            raise ValueError(f"Sshwifty configuration is empty: {config_path}")
+        try:
+            data = json.loads(raw, object_pairs_hook=reject_duplicate_keys)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Sshwifty configuration is invalid JSON: {exc.msg}")
+        if not isinstance(data, dict):
+            raise ValueError("Sshwifty configuration must be a JSON object")
+
+        validate_object_keys(data, COMMON_FIELDS, "top-level Sshwifty configuration")
+        validate_hostname(data.get("HostName"))
+
+        if "Hooks" in data and data["Hooks"] is not None:
+            if not isinstance(data["Hooks"], dict):
+                raise ValueError("Sshwifty configuration has invalid Hooks field")
+            validate_object_keys(data["Hooks"], HOOK_FIELDS, "Hooks")
+
+        servers = data.get("Servers")
+        if mode == "runtime":
+            if not isinstance(servers, list) or len(servers) != 1 or not isinstance(servers[0], dict):
+                raise ValueError(
+                    "Sshwifty configuration must define exactly one loopback Servers entry"
+                )
+            srv = servers[0]
+            validate_object_keys(srv, SERVER_FIELDS, "Servers[0]")
+            iface = srv.get("ListenInterface")
+            if not isinstance(iface, str) or iface != "127.0.0.1":
+                raise ValueError(
+                    f"Refusing non-loopback or unmanaged ListenInterface {ascii(iface)} in Servers[0] "
+                    "(must be '127.0.0.1')"
+                )
+            port = srv.get("ListenPort")
+            if isinstance(port, bool) or not isinstance(port, int) or not (1024 <= port <= 65535):
+                raise ValueError(
+                    f"Invalid ListenPort {ascii(port)} in Servers[0] (must be an integer 1024-65535)"
+                )
+            if expected_port is not None and port != expected_port:
+                raise ValueError(
+                    f"ListenPort {port} in Servers[0] does not match expected port {expected_port}"
+                )
+            for tls_key in ("TLSCertificateFile", "TLSCertificateKeyFile"):
+                tls_val = srv.get(tls_key)
+                if tls_val not in ("", None):
+                    raise ValueError(
+                        f"Refusing non-empty {tls_key} in Servers[0]; "
+                        "AetherFlow's Apache gateway terminates TLS on loopback"
+                    )
+        else:
+            if servers is not None:
+                if not isinstance(servers, list) or not all(isinstance(s, dict) for s in servers):
+                    raise ValueError("Existing Sshwifty configuration has invalid Servers field")
+                for idx, srv in enumerate(servers):
+                    validate_object_keys(srv, SERVER_FIELDS, f"Servers[{idx}]")
+
+        presets = data.get("Presets")
+        if presets is not None:
+            if not isinstance(presets, list) or not all(isinstance(p, dict) for p in presets):
+                raise ValueError("Sshwifty configuration has invalid Presets field")
+            for idx, preset in enumerate(presets):
+                validate_object_keys(preset, PRESET_FIELDS, f"Presets[{idx}]")
+            if len(presets) > 0 and not policy_flags["AF_SSHWIFTY_ALLOW_PRESETS"]:
+                raise ValueError(
+                    f"Sshwifty configuration defines {len(presets)} preset host(s) in {config_path}, "
+                    f"but AF_SSHWIFTY_ALLOW_PRESETS=1 is not persisted in root-owned {policy_path}; "
+                    "clear Presets or explicitly acknowledge presets in policy.env"
+                )
+
+        if "OnlyAllowPresetRemotes" in data:
+            if not isinstance(data["OnlyAllowPresetRemotes"], bool):
+                raise ValueError("Sshwifty configuration has invalid OnlyAllowPresetRemotes field")
+            if data["OnlyAllowPresetRemotes"] is False and not policy_flags["AF_SSHWIFTY_ALLOW_ANY_REMOTE"]:
+                raise ValueError(
+                    f"Sshwifty configuration sets OnlyAllowPresetRemotes=false in {config_path}, "
+                    f"but AF_SSHWIFTY_ALLOW_ANY_REMOTE=1 is not persisted in root-owned {policy_path}; "
+                    "set OnlyAllowPresetRemotes=true or explicitly acknowledge arbitrary dialing in policy.env"
+                )
+        elif mode == "runtime":
+            raise ValueError(
+                f"Sshwifty configuration omits OnlyAllowPresetRemotes in {config_path} "
+                "(upstream Go defaults an omitted field to false/allow-all); "
+                "explicitly set OnlyAllowPresetRemotes to true"
+            )
+
+        existing_key = data.get("SharedKey")
+        if existing_key is not None and not isinstance(existing_key, str):
+            raise ValueError("Sshwifty configuration has non-string SharedKey")
+        if mode == "pre-install":
+            effective_key = override_pass if (override_pass and not keep_secrets) else (existing_key or "")
+            validate_shared_key(effective_key, f"Sshwifty SharedKey ({config_path})")
+        else:
+            validate_shared_key(existing_key, f"Sshwifty SharedKey ({config_path})")
+
+        if mode == "runtime" and snapshot_out:
+            write_runtime_snapshot(snapshot_out, raw_bytes, config_path, owner_uid, service_gid)
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 3
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Validate AetherFlow Sshwifty configuration and dialing policy.")
+    parser.add_argument(
+        "--mode",
+        choices=("runtime", "pre-install"),
+        default="runtime",
+        help="Validation mode (default: runtime for ExecStartPre).",
+    )
+    parser.add_argument(
+        "--config",
+        default="/etc/sshwifty/sshwifty.conf.json",
+        help="Path to operator sshwifty.conf.json.",
+    )
+    parser.add_argument(
+        "--policy-env",
+        default=os.environ.get("AF_SSHWIFTY_POLICY_ENV", "/etc/sshwifty/policy.env"),
+        help="Path to root-owned policy.env acknowledgement file.",
+    )
+    parser.add_argument(
+        "--expected-port",
+        type=int,
+        default=None,
+        help="Optional expected loopback ListenPort.",
+    )
+    parser.add_argument(
+        "--snapshot-out",
+        default=None,
+        help="Optional root-owned runtime snapshot path written atomically after validation (runtime mode only).",
+    )
+    parser.add_argument(
+        "--service-user",
+        default="sshwifty",
+        help="Service user expected to read the runtime snapshot (default: sshwifty).",
+    )
+    parser.add_argument(
+        "--service-group",
+        default="sshwifty",
+        help="Service group owning read access to the runtime snapshot (default: sshwifty).",
+    )
+    args = parser.parse_args(argv)
+    override_pass = os.environ.get("AF_CONFIG_PASS", "") if args.mode == "pre-install" else ""
+    keep_secrets = (
+        os.environ.get("AF_KEEP_EXISTING_SECRETS", "1").strip().lower() in ("1", "true", "yes", "on")
+        if args.mode == "pre-install"
+        else True
+    )
+    return validate_config(
+        args.config,
+        args.policy_env,
+        mode=args.mode,
+        expected_port=args.expected_port,
+        override_pass=override_pass,
+        keep_secrets=keep_secrets,
+        snapshot_out=args.snapshot_out,
+        service_user=args.service_user,
+        service_group=args.service_group,
+    )
+PYEOF
+}
+
+emit_sshwifty_validator() {
+    emit_sshwifty_validator_lib
+    cat <<'PYEOF'
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PYEOF
+}
+
+# Validate AF_CONFIG_PASS/AF_PASS, policy.env, and any pre-existing configuration before mutating host state.
+# On failure, refuse cleanly without touching or stopping an already-running service (which continues
+# running from its last validated /run/af-sshwifty/sshwifty.conf.json snapshot until fixed and restarted).
+_prevalidate_rc=0
+_prevalidate_err=""
+_prevalidate_err="$(
+    emit_sshwifty_validator | AF_CONFIG_PASS="$_SSHWIFTY_CONFIG_PASS" \
+        AF_KEEP_EXISTING_SECRETS="${AF_KEEP_EXISTING_SECRETS:-1}" \
+        python3 -I - --mode pre-install --config "$CONFIG_PATH" --policy-env "$POLICY_ENV_PATH" 2>&1
+)" || _prevalidate_rc=$?
+if (( _prevalidate_rc == 2 )); then
+    print_error "${_prevalidate_err:-Invalid AF_CONFIG_PASS supplied for Sshwifty.}"
+    exit 1
+elif (( _prevalidate_rc != 0 )); then
+    print_error "${_prevalidate_err:-Existing Sshwifty configuration failed security policy validation.} Fix ${CONFIG_PATH} (and ${POLICY_ENV_PATH} if enabling presets or arbitrary remotes) before retrying or restarting ${SERVICE_NAME}."
+    exit 1
+fi
+unset _prevalidate_rc _prevalidate_err
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64) SSHWIFTY_ARCH="amd64" ;;
+    arm64) SSHWIFTY_ARCH="arm64" ;;
+    armhf) SSHWIFTY_ARCH="arm" ;;
+    i386)  SSHWIFTY_ARCH="386" ;;
+    *)
+        print_error "Unsupported architecture for ${APP_LABEL}: ${ARCH}"
+        exit 1
+        ;;
+esac
+EXPECTED_BIN_NAME="sshwifty_linux_${SSHWIFTY_ARCH}"
+
+if has_lock "$PACKAGE_NAME"; then
+    log_info "Updating or reinstalling ${APP_LABEL}; existing configuration and data are retained."
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME} (port ${APP_PORT})..."
+report_progress 15 "Installing dependencies for ${APP_LABEL}..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar python3 ca-certificates
+
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+mkdir -p "$SCRATCH_ROOT"
+WORK_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-work.XXXXXX")"
+chmod 0700 "$WORK_DIR"
+TMP_STAGE_TAR=""
+
+sshwifty_pre_stage_exit() {
+    local status="$1"
+    trap - EXIT INT TERM
+    rm -rf -- "${WORK_DIR:-}" 2>/dev/null || true
+    rm -f -- "${TMP_STAGE_TAR:-}" 2>/dev/null || true
+    exit "$status"
+}
+
+sshwifty_rollback_hook() {
+    # systemd >= v255 keeps the start-rate counter across daemon-reload; a crash-looping new
+    # release can exhaust StartLimitBurst during readiness, so clear it before the rollback
+    # restart of the previous version.
+    systemctl reset-failed -- "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
+    if [[ "${RUNTIME_DIR_PREEXISTED:-false}" == false && -d "${RUNTIME_DIR:-}" && ! -L "${RUNTIME_DIR:-}" ]]; then
+        rm -rf -- "$RUNTIME_DIR" >/dev/null 2>&1 || true
+    fi
+    if [[ "${CREATED_APP_USER:-false}" == true ]]; then
+        if [[ "${GROUP_PREEXISTED:-false}" == true ]]; then
+            if getent passwd "$APP_USER" >/dev/null 2>&1; then
+                userdel "$APP_USER" >/dev/null 2>&1 || return 1
+            fi
+            # On Debian/Ubuntu (USERGROUPS_ENAB yes in /etc/login.defs), userdel also
+            # deletes a same-named empty primary group. Restore the pre-existing group
+            # with its recorded GID if userdel removed it.
+            if ! getent group "$APP_GROUP" >/dev/null 2>&1; then
+                if [[ -n "${ORIG_GROUP_GID:-}" ]]; then
+                    groupadd --system -g "$ORIG_GROUP_GID" "$APP_GROUP" >/dev/null 2>&1 || return 1
+                else
+                    return 1
+                fi
+            fi
+        else
+            DELETE_DATA=true purge_system_user "$APP_USER" --keep-home || return 1
+        fi
+    elif [[ "${CREATED_APP_GROUP:-false}" == true ]]; then
+        if [[ -n "${ORIG_USER_GID:-}" ]] && getent passwd "$APP_USER" >/dev/null 2>&1; then
+            usermod -g "$ORIG_USER_GID" "$APP_USER" >/dev/null 2>&1 || true
+        fi
+        if getent group "$APP_GROUP" >/dev/null 2>&1; then
+            groupdel "$APP_GROUP" >/dev/null 2>&1 || return 1
+        fi
+    fi
+}
+
+sshwifty_post_stage_exit() {
+    local status="$1"
+    rm -rf -- "${WORK_DIR:-}" 2>/dev/null || true
+    rm -f -- "${TMP_STAGE_TAR:-}" 2>/dev/null || true
+    rollback_app_archive_update "$status"
+}
+
+trap 'sshwifty_pre_stage_exit $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+sanitize_curl_error() {
+    local err_file="$1" msg=""
+    [[ -f "$err_file" ]] || return 0
+    msg="$(tr '\r\n' '  ' < "$err_file" | head -c 4096 || true)"
+    if [[ -n "${AF_GITHUB_TOKEN:-}" ]]; then
+        msg="${msg//"$AF_GITHUB_TOKEN"/[REDACTED]}"
+    fi
+    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+        msg="${msg//"$GITHUB_TOKEN"/[REDACTED]}"
+    fi
+    msg="$(printf '%s' "$msg" | sed -E 's/(Authorization:[[:space:]]*[^[:space:]]+[[:space:]]+)[^[:space:]]+/\1[REDACTED]/Ig; s/(Bearer[[:space:]]+)[^[:space:]]+/\1[REDACTED]/Ig; s/[[:space:]]+/ /g; s/^ //; s/ $//' | head -c 300)"
+    printf '%s' "$msg"
+}
+
+report_progress 30 "Resolving ${APP_LABEL} release (${SSHWIFTY_ARCH})..."
+RAW_TARGET="${AF_TARGET_VERSION:-}"
+RELEASE_JSON=""
+ACCEPTED_TAGS=""
+CURL_ERR_FILE="${WORK_DIR}/curl.err"
+
+if [[ -n "$RAW_TARGET" ]]; then
+    CANDIDATE_TAGS="$(python3 -I - "$RAW_TARGET" <<'PYEOF'
+import re, sys
+
+raw = sys.argv[1].strip()
+forbidden = frozenset((
+    "latest", "stable", "beta", "alpha", "rc", "nightly", "edge", "dev",
+    "devel", "canary", "main", "master", "head", "none", "null", "unknown",
+))
+if (
+    not raw
+    or len(raw) > 128
+    or raw.lower() in forbidden
+    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", raw)
+    or ".." in raw
+):
+    sys.stderr.write(f"Invalid AF_TARGET_VERSION for Sshwifty: {raw!r}\n")
+    raise SystemExit(1)
+
+clean = raw[1:] if raw.startswith(("v", "V")) and len(raw) > 1 and raw[1].isdigit() else raw
+candidates = []
+for cand in (raw, clean, f"v{clean}"):
+    if cand and cand not in candidates:
+        candidates.append(cand)
+if not clean.endswith("-prebuild"):
+    for suffix in ("-prebuild", "-beta-release-prebuild"):
+        cand = f"{clean}{suffix}"
+        if cand not in candidates:
+            candidates.append(cand)
+for cand in candidates:
+    print(cand)
+PYEOF
+    )"
+    ACCEPTED_TAGS="$CANDIDATE_TAGS"
+    declare -a _lookup_errors=()
+    while IFS= read -r _candidate_tag; do
+        [[ -n "$_candidate_tag" ]] || continue
+        : > "$CURL_ERR_FILE"
+        _curl_rc=0
+        _resp="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${_candidate_tag}" 2>"$CURL_ERR_FILE")" || _curl_rc=$?
+        if (( _curl_rc == 0 )) && [[ -n "$_resp" ]]; then
+            RELEASE_JSON="$_resp"
+            break
+        fi
+        _err_summary="$(sanitize_curl_error "$CURL_ERR_FILE")"
+        if [[ -n "$_err_summary" ]]; then
+            _lookup_errors+=("${_candidate_tag} (curl exit ${_curl_rc}: ${_err_summary})")
+        else
+            _lookup_errors+=("${_candidate_tag} (curl exit ${_curl_rc})")
+        fi
+    done <<< "$CANDIDATE_TAGS"
+    unset _candidate_tag _resp _curl_rc _err_summary
+    if [[ -z "$RELEASE_JSON" ]]; then
+        print_error "Failed to resolve ${APP_LABEL} GitHub release for target version '${RAW_TARGET}': ${_lookup_errors[*]}"
+        exit 1
+    fi
+    unset _lookup_errors
+else
+    : > "$CURL_ERR_FILE"
+    _curl_rc=0
+    RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 \
+        "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" 2>"$CURL_ERR_FILE")" || _curl_rc=$?
+    if (( _curl_rc != 0 )) || [[ -z "$RELEASE_JSON" ]]; then
+        _err_summary="$(sanitize_curl_error "$CURL_ERR_FILE")"
+        print_error "Failed to query latest ${APP_LABEL} GitHub release from ${GITHUB_REPOSITORY} (curl exit ${_curl_rc}${_err_summary:+: ${_err_summary}})."
+        exit 1
+    fi
+    unset _curl_rc _err_summary
+fi
+
+RELEASE_META="$(AF_SSHWIFTY_RELEASE_JSON="$RELEASE_JSON" python3 -I - "$SSHWIFTY_ARCH" "$GITHUB_REPOSITORY" "$ACCEPTED_TAGS" <<'PYEOF'
+import json, os, re, sys
+
+arch, repo, accepted_raw = sys.argv[1:4]
+accepted = {line.strip() for line in accepted_raw.splitlines() if line.strip()}
+try:
+    release = json.loads(os.environ.get("AF_SSHWIFTY_RELEASE_JSON", ""))
+except Exception as exc:
+    sys.stderr.write(f"Invalid GitHub release JSON: {exc}\n")
+    raise SystemExit(1)
+
+if not isinstance(release, dict):
+    sys.stderr.write("GitHub release metadata must be a JSON object\n")
+    raise SystemExit(1)
+
+if release.get("draft") is True:
+    sys.stderr.write(f"Refusing draft GitHub release: {release.get('tag_name')!r}\n")
+    raise SystemExit(1)
+
+tag = release.get("tag_name")
+if not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", tag) or ".." in tag:
+    sys.stderr.write(f"Invalid release tag_name: {tag!r}\n")
+    raise SystemExit(1)
+
+if accepted and tag not in accepted:
+    sys.stderr.write(f"Resolved release tag {tag!r} does not match requested target candidates\n")
+    raise SystemExit(1)
+
+expected_tag_prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+asset_re = re.compile(r"^sshwifty_[A-Za-z0-9._-]+_linux_" + re.escape(arch) + r"\.tar\.gz$")
+matches = []
+sum512_matches = []
+
+for asset in release.get("assets") or []:
+    if not isinstance(asset, dict):
+        continue
+    name = asset.get("name") or ""
+    url = asset.get("browser_download_url") or ""
+    if not isinstance(name, str) or not isinstance(url, str):
+        continue
+    if asset_re.fullmatch(name):
+        matches.append((name, url))
+    elif name == "SUM.sha512":
+        sum512_matches.append(url)
+
+if len(matches) != 1:
+    sys.stderr.write(f"Expected exactly 1 linux_{arch} release archive in {tag}, found {len(matches)}\n")
+    raise SystemExit(1)
+
+asset_name, download_url = matches[0]
+expected_asset_url = expected_tag_prefix + asset_name
+if download_url != expected_asset_url or any(ch in download_url for ch in ("\r", "\n", "\x00")):
+    sys.stderr.write(f"Refusing untrusted release download URL: {download_url!r}\n")
+    raise SystemExit(1)
+
+if len(sum512_matches) != 1:
+    sys.stderr.write(f"Release {tag} must publish exactly 1 SUM.sha512 manifest, found {len(sum512_matches)}\n")
+    raise SystemExit(1)
+
+sum512_url = sum512_matches[0]
+expected_sum512_url = expected_tag_prefix + "SUM.sha512"
+if sum512_url != expected_sum512_url or any(ch in sum512_url for ch in ("\r", "\n", "\x00")):
+    sys.stderr.write(f"Refusing untrusted SUM.sha512 URL: {sum512_url!r}\n")
+    raise SystemExit(1)
+
+print(tag)
+print(asset_name)
+print(download_url)
+print(sum512_url)
+PYEOF
+)"
+
+{
+    IFS= read -r TAG_NAME
+    IFS= read -r ASSET_NAME
+    IFS= read -r DOWNLOAD_URL
+    IFS= read -r SUM512_URL
+} <<< "$RELEASE_META"
+
+if [[ -z "$SUM512_URL" ]]; then
+    print_error "Release ${TAG_NAME} is missing required SUM.sha512 manifest."
+    exit 1
+fi
+
+APP_VERSION="${TAG_NAME#[vV]}"
+if [[ -n "$RAW_TARGET" ]]; then
+    # Target version was verified against ACCEPTED_TAGS above; align AF_TARGET_VERSION
+    # with the canonical .af-version receipt value so commit_app_versions matches.
+    AF_TARGET_VERSION="$APP_VERSION"
+fi
+
+# Check downgrade protection BEFORE downloading, stopping the live service, or mutating host state.
+if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+    write_app_version "${APP_INSTALL_DIR}/.af-version" "$APP_VERSION" --check
+fi
+
+report_progress 45 "Downloading and verifying ${APP_LABEL} ${APP_VERSION}..."
+TMP_TAR="${WORK_DIR}/${ASSET_NAME}"
+TMP_SUM512="${WORK_DIR}/SUM.sha512"
+TMP_EXTRACT="${WORK_DIR}/extract"
+mkdir -m 0700 -- "$TMP_EXTRACT"
+
+# Verifies GitHub release asset SHA-256 digest via RELEASE_JSON (and any explicit archive pin).
+af_logged download_file "$DOWNLOAD_URL" "$TMP_TAR" "$PACKAGE_NAME"
+
+# Mandatory upstream SUM.sha512 verification; download without inheriting archive-pinning
+# overrides so SUM.sha512 is verified against its own GitHub asset SHA-256 digest in RELEASE_JSON.
+(
+    unset AF_DOWNLOAD_SHA256 AF_SSHWIFTY_SHA256 AETHERFLOW_SSHWIFTY_SHA256 AF_DOWNLOAD_CHECKSUM_FILE
+    af_logged download_file "$SUM512_URL" "$TMP_SUM512" "$PACKAGE_NAME"
+)
+
+python3 -I - "$TMP_SUM512" "$TMP_TAR" "$ASSET_NAME" <<'PYEOF'
+import hashlib, re, sys
+
+manifest_path, tar_path, asset_name = sys.argv[1:4]
+expected = None
+with open(manifest_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, candidate = parts[0], parts[1].strip()
+        candidate = candidate.lstrip("*")
+        if candidate.startswith("./"):
+            candidate = candidate[2:]
+        if candidate == asset_name:
+            if not re.fullmatch(r"[0-9a-fA-F]{128}", digest):
+                raise SystemExit(f"Invalid SHA-512 entry in SUM.sha512 for {asset_name}")
+            if expected is not None and expected != digest.lower():
+                raise SystemExit(f"Conflicting SHA-512 entries in SUM.sha512 for {asset_name}")
+            expected = digest.lower()
+
+if expected is None:
+    raise SystemExit(f"Missing SHA-512 entry for {asset_name} in SUM.sha512")
+
+h = hashlib.sha512()
+with open(tar_path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(65536), b""):
+        h.update(chunk)
+actual = h.hexdigest()
+if actual != expected:
+    raise SystemExit(f"SUM.sha512 digest mismatch for {asset_name}")
+PYEOF
+
+af_validate_tar_archive "$TMP_TAR"
+af_logged tar --no-same-owner --no-same-permissions -xzf "$TMP_TAR" -C "$TMP_EXTRACT"
+
+EXTRACTED_BIN="${TMP_EXTRACT}/${EXPECTED_BIN_NAME}"
+if [[ ! -f "$EXTRACTED_BIN" || -L "$EXTRACTED_BIN" || ! -s "$EXTRACTED_BIN" ]]; then
+    print_error "Archive ${ASSET_NAME} did not contain expected binary ${EXPECTED_BIN_NAME}."
+    exit 1
+fi
+
+# Repackage the verified binary and root-owned ExecStartPre validator into a clean tarball
+# so stage_app_archive swaps and rolls back both atomically without leaking scratch dirs.
+TMP_STAGE_TAR="$(mktemp "${SCRATCH_ROOT}/${PACKAGE_NAME}-stage-XXXXXX.tar.gz")"
+TMP_VALIDATOR="${WORK_DIR}/af-sshwifty-validate"
+emit_sshwifty_validator > "$TMP_VALIDATOR"
+python3 -I - "$EXTRACTED_BIN" "$TMP_VALIDATOR" "$TMP_STAGE_TAR" "$PACKAGE_NAME" "af-sshwifty-validate" <<'PYEOF'
+import os, stat, sys, tarfile
+
+src_bin, src_val, dst_tar, bin_name, val_name = sys.argv[1:6]
+with tarfile.open(dst_tar, "w:gz") as tf:
+    for src, member_name in ((src_bin, bin_name), (src_val, val_name)):
+        st = os.lstat(src)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            raise SystemExit(f"Refusing non-regular or empty staged file: {src}")
+        ti = tarfile.TarInfo(member_name)
+        ti.size = st.st_size
+        ti.mode = 0o755
+        ti.uid = 0
+        ti.gid = 0
+        ti.uname = "root"
+        ti.gname = "root"
+        with open(src, "rb") as fh:
+            tf.addfile(ti, fh)
+PYEOF
+
+rm -rf -- "$WORK_DIR"
+WORK_DIR=""
+
+# Refuse systemd drop-ins that could redirect or clear SSHWIFTY_CONFIG BEFORE the running
+# service is stopped and staged, so a refusal never forces a rollback onto the same drop-in.
+# (The root ExecStartPre validator still checks the effective SSHWIFTY_CONFIG on every start.)
+sshwifty_conflicting_dropins() {
+    local dir conf line
+    for dir in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+        for conf in "${dir}/${SERVICE_NAME}.service.d"/*.conf "${dir}/af-.service.d"/*.conf "${dir}/service.d"/*.conf; do
+            [[ -f "$conf" ]] || continue
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                line="${line#"${line%%[![:space:]]*}"}"
+                if [[ "$line" == *SSHWIFTY_CONFIG* ]]; then
+                    printf '%s\n' "$conf"
+                    break
+                fi
+                if [[ "$conf" == */"${SERVICE_NAME}.service.d/"* && "$line" =~ ^(EnvironmentFile|UnsetEnvironment|PassEnvironment)[[:space:]]*= ]]; then
+                    printf '%s\n' "$conf"
+                    break
+                fi
+            done < "$conf"
+        done
+    done
+}
+_conflicting_dropins="$(sshwifty_conflicting_dropins)"
+if [[ -n "$_conflicting_dropins" ]]; then
+    print_error "systemd drop-ins may override SSHWIFTY_CONFIG (SSHWIFTY_CONFIG, EnvironmentFile=, UnsetEnvironment= or PassEnvironment=): ${_conflicting_dropins//$'\n'/ }. Remove them and retry; nothing was changed."
+    exit 1
+fi
+
+report_progress 60 "Staging ${APP_LABEL} ${APP_VERSION}..."
+mkdir -p "$(dirname "$APP_INSTALL_DIR")"
+stage_app_archive "$TMP_STAGE_TAR" "$APP_INSTALL_DIR" "$PACKAGE_NAME" "$CONFIG_DIR" "$SERVICE_NAME" "." "$APP_DATA_DIR"
+TMP_STAGE_TAR=""
+AF_ARCHIVE_ROLLBACK_HOOK="sshwifty_rollback_hook"
+trap 'sshwifty_post_stage_exit $?' EXIT
+
+chmod 0755 "$APP_BINARY" "$VALIDATOR_PATH"
+queue_app_version "${APP_INSTALL_DIR}/.af-version" "$APP_VERSION"
+
+if [[ "$USER_PREEXISTED" == false && "$GROUP_PREEXISTED" == false ]]; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+    CREATED_APP_USER=true
+    CREATED_APP_GROUP=true
+elif [[ "$USER_PREEXISTED" == false && "$GROUP_PREEXISTED" == true ]]; then
+    useradd --system -g "$APP_GROUP" --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+    CREATED_APP_USER=true
+elif [[ "$USER_PREEXISTED" == true && "$GROUP_PREEXISTED" == false ]]; then
+    groupadd --system "$APP_GROUP"
+    CREATED_APP_GROUP=true
+    usermod -g "$APP_GROUP" "$APP_USER"
+fi
+
+mkdir -p -m 0750 "$CONFIG_DIR" "$APP_DATA_DIR"
+
+report_progress 75 "Configuring ${APP_LABEL} on 127.0.0.1:${APP_PORT}..."
+CONFIG_SUMMARY="$(
+    {
+        emit_sshwifty_validator_lib
+        cat <<'PYEOF'
+
+# --- Sshwifty configuration writer (reuses validator definitions above as single source of truth) ---
+DEFAULT_POLICY_ENV = (
+    "# AetherFlow Sshwifty Dialing Policy Overrides (root-owned, 0640 root:sshwifty)\n"
+    "# By default Sshwifty denies all outbound SSH/Telnet dialing:\n"
+    "#   OnlyAllowPresetRemotes=true and Presets=[]\n"
+    "#\n"
+    "# Set AF_SSHWIFTY_ALLOW_PRESETS=1 to allow non-empty Presets in /etc/sshwifty/sshwifty.conf.json.\n"
+    "# Set AF_SSHWIFTY_ALLOW_ANY_REMOTE=1 to allow OnlyAllowPresetRemotes=false (arbitrary dial targets).\n"
+    "AF_SSHWIFTY_ALLOW_PRESETS=0\n"
+    "AF_SSHWIFTY_ALLOW_ANY_REMOTE=0\n"
+)
+
+config_path, policy_env_path, receipt_path, port_raw = sys.argv[1:5]
+port = int(port_raw)
+if not (1024 <= port <= 65535):
+    raise ValueError(f"Invalid Sshwifty port: {port}")
+
+override_pass = os.environ.get("AF_CONFIG_PASS", "")
+keep_secrets = os.environ.get("AF_KEEP_EXISTING_SECRETS", "1").strip().lower() in ("1", "true", "yes", "on")
+
+if override_pass != "":
+    validate_shared_key(override_pass, "AF_CONFIG_PASS")
+
+expected_uid = 0 if os.geteuid() == 0 else os.geteuid()
+with ManagedConfig(policy_env_path, create_parents=False) as policy_cfg:
+    if policy_cfg.descriptor is None:
+        policy_cfg.write_text(DEFAULT_POLICY_ENV, 0o640)
+        policy_flags = {
+            "AF_SSHWIFTY_ALLOW_PRESETS": False,
+            "AF_SSHWIFTY_ALLOW_ANY_REMOTE": False,
+        }
+    else:
+        pst = policy_cfg.metadata
+        if pst.st_uid != expected_uid:
+            raise ValueError(f"Refusing Sshwifty policy file {policy_env_path}: must be owned by uid {expected_uid}")
+        if (pst.st_mode & 0o022) != 0:
+            raise ValueError(f"Refusing Sshwifty policy file {policy_env_path}: must not be group/world-writable")
+        policy_flags = parse_policy_env(policy_cfg.read_text(max_bytes=64 * 1024), policy_env_path)
+
+default_server = {
+    "ListenInterface": "127.0.0.1",
+    "ListenPort": port,
+    "InitialTimeout": 10,
+    "ReadTimeout": 120,
+    "WriteTimeout": 120,
+    "HeartbeatTimeout": 15,
+    "ReadDelay": 10,
+    "WriteDelay": 10,
+    "AllowedOrigins": "",
+    "TLSCertificateFile": "",
+    "TLSCertificateKeyFile": "",
+    "ServerMessage": "",
+}
+
+messages = []
+effective_hostname = ""
+
+with ManagedConfig(config_path, create_parents=False) as cfg:
+    if cfg.descriptor is None:
+        effective_key = override_pass if override_pass else secrets.token_urlsafe(32)
+        validate_shared_key(effective_key, "Effective Sshwifty SharedKey")
+        data = {
+            "HostName": "",
+            "SharedKey": effective_key,
+            "DialTimeout": 5,
+            "Socks5": "",
+            "Socks5User": "",
+            "Socks5Password": "",
+            "Hooks": {
+                "before_connecting": [],
+            },
+            "HookTimeout": 30,
+            "PinnedSSHFingerprints": {},
+            "Servers": [dict(default_server)],
+            "Presets": [],
+            "OnlyAllowPresetRemotes": True,
+        }
+        messages.append("INFO:Initialized new Sshwifty configuration with OnlyAllowPresetRemotes=true and empty Presets.")
+    else:
+        raw = cfg.read_text(max_bytes=1024 * 1024)
+        if not raw.strip():
+            raise ValueError("Existing Sshwifty configuration is empty")
+        data = json.loads(raw, object_pairs_hook=reject_duplicate_keys)
+        if not isinstance(data, dict):
+            raise ValueError("Existing Sshwifty configuration must be a JSON object")
+        validate_object_keys(data, COMMON_FIELDS, "top-level Sshwifty configuration")
+        effective_hostname = validate_hostname(data.get("HostName"))
+        if effective_hostname.endswith(":443") or effective_hostname.endswith(":80"):
+            messages.append(
+                f"WARN:HostName {ascii(effective_hostname)} includes a default port (:80/:443); "
+                "browsers omit default ports in the Host header, so Sshwifty may return HTTP 403 behind the gateway."
+            )
+
+        if "Hooks" in data and data["Hooks"] is not None:
+            if not isinstance(data["Hooks"], dict):
+                raise ValueError("Invalid Hooks field in Sshwifty configuration")
+            validate_object_keys(data["Hooks"], HOOK_FIELDS, "Hooks")
+
+        existing_key = data.get("SharedKey")
+        if existing_key is not None and not isinstance(existing_key, str):
+            raise ValueError("Existing Sshwifty SharedKey must be a string")
+
+        if override_pass and not keep_secrets:
+            effective_key = override_pass
+            messages.append("INFO:Updated Sshwifty SharedKey from AF_CONFIG_PASS.")
+        else:
+            effective_key = existing_key or ""
+
+        validate_shared_key(effective_key, f"Effective Sshwifty SharedKey ({config_path})")
+        data["SharedKey"] = effective_key
+
+        servers = data.get("Servers")
+        if servers is None:
+            servers = []
+        if not isinstance(servers, list) or not all(isinstance(s, dict) for s in servers):
+            raise ValueError("Invalid Servers field in Sshwifty configuration")
+        for idx, srv in enumerate(servers):
+            validate_object_keys(srv, SERVER_FIELDS, f"Servers[{idx}]")
+
+        if len(servers) == 0:
+            server0 = dict(default_server)
+        else:
+            server0 = dict(servers[0])
+            if len(servers) > 1:
+                messages.append("WARN:Trimmed extra Sshwifty listeners; AetherFlow manages a single loopback listener.")
+            for k, v in default_server.items():
+                server0.setdefault(k, v)
+        server0["ListenInterface"] = "127.0.0.1"
+        server0["ListenPort"] = port
+        server0["TLSCertificateFile"] = ""
+        server0["TLSCertificateKeyFile"] = ""
+        data["Servers"] = [server0]
+
+        if "Presets" not in data or data["Presets"] is None:
+            data["Presets"] = []
+        elif not isinstance(data["Presets"], list) or not all(isinstance(p, dict) for p in data["Presets"]):
+            raise ValueError("Invalid Presets field in Sshwifty configuration")
+        else:
+            for idx, preset in enumerate(data["Presets"]):
+                validate_object_keys(preset, PRESET_FIELDS, f"Presets[{idx}]")
+            if len(data["Presets"]) > 0 and not policy_flags["AF_SSHWIFTY_ALLOW_PRESETS"]:
+                raise ValueError(
+                    f"Sshwifty configuration defines {len(data['Presets'])} preset host(s) without "
+                    f"AF_SSHWIFTY_ALLOW_PRESETS=1 in {policy_env_path}"
+                )
+
+        if "OnlyAllowPresetRemotes" not in data:
+            data["OnlyAllowPresetRemotes"] = True
+        elif not isinstance(data["OnlyAllowPresetRemotes"], bool):
+            raise ValueError("Invalid OnlyAllowPresetRemotes field in Sshwifty configuration")
+        elif data["OnlyAllowPresetRemotes"] is False:
+            if not policy_flags["AF_SSHWIFTY_ALLOW_ANY_REMOTE"]:
+                raise ValueError(
+                    f"OnlyAllowPresetRemotes is false without AF_SSHWIFTY_ALLOW_ANY_REMOTE=1 in {policy_env_path}"
+                )
+            messages.append(
+                "WARN:OnlyAllowPresetRemotes is false in /etc/sshwifty/sshwifty.conf.json "
+                "(acknowledged via AF_SSHWIFTY_ALLOW_ANY_REMOTE=1 in /etc/sshwifty/policy.env); "
+                "Sshwifty allows dialing arbitrary SSH/Telnet hosts."
+            )
+
+        messages.append("INFO:Preserved operator Sshwifty configuration while synchronizing loopback listener.")
+
+    cfg.write_text(json.dumps(data, indent=2) + "\n", 0o640)
+
+only_allow = bool(data["OnlyAllowPresetRemotes"])
+preset_count = len(data["Presets"])
+if only_allow and preset_count == 0:
+    policy_comment = "# Effective dialing policy: deny-all (OnlyAllowPresetRemotes=true, Presets=0).\n"
+elif only_allow:
+    policy_comment = (
+        f"# Effective dialing policy: presets-only (OnlyAllowPresetRemotes=true, Presets={preset_count}, "
+        "acknowledged via AF_SSHWIFTY_ALLOW_PRESETS=1 in /etc/sshwifty/policy.env).\n"
+    )
+else:
+    policy_comment = (
+        f"# Effective dialing policy: arbitrary remotes enabled (OnlyAllowPresetRemotes=false, Presets={preset_count}, "
+        "acknowledged via AF_SSHWIFTY_ALLOW_ANY_REMOTE=1 in /etc/sshwifty/policy.env).\n"
+    )
+
+receipt_text = (
+    "# AetherFlow Sshwifty Access Key (root-only receipt)\n"
+    "# Authoritative config: /etc/sshwifty/sshwifty.conf.json\n"
+    "# Validated runtime snapshot: /run/af-sshwifty/sshwifty.conf.json (refreshed on systemctl restart af-sshwifty; never SIGHUP)\n"
+    "# Dialing policy overrides: /etc/sshwifty/policy.env\n"
+    "# Regenerated on every install/update from the effective SharedKey.\n"
+    + policy_comment
+    + f"SharedKey={effective_key}\n"
+)
+with ManagedConfig(receipt_path, create_parents=False) as receipt:
+    receipt.write_text(receipt_text, 0o600)
+
+print(f"HOSTNAME:{effective_hostname}")
+print(f"ONLYALLOW:{'true' if only_allow else 'false'}")
+print(f"PRESETS:{preset_count}")
+for msg in messages:
+    print(msg)
+PYEOF
+    } | AF_CONFIG_PASS="$_SSHWIFTY_CONFIG_PASS" \
+        AF_KEEP_EXISTING_SECRETS="${AF_KEEP_EXISTING_SECRETS:-1}" \
+        safe_config_python "$CONFIG_PATH" "$POLICY_ENV_PATH" "$RECEIPT_PATH" "$APP_PORT"
+)"
+unset _SSHWIFTY_CONFIG_PASS
+
+parse_sshwifty_config_summary() {
+    local summary="$1" _line="" _seen_hostname=false
+    EFFECTIVE_HOSTNAME=""
+    EFFECTIVE_ONLY_ALLOW=""
+    EFFECTIVE_PRESETS_COUNT=""
+    while IFS= read -r _line; do
+        [[ -n "$_line" ]] || continue
+        case "$_line" in
+            HOSTNAME:*)
+                EFFECTIVE_HOSTNAME="${_line#HOSTNAME:}"
+                _seen_hostname=true
+                ;;
+            ONLYALLOW:*) EFFECTIVE_ONLY_ALLOW="${_line#ONLYALLOW:}" ;;
+            PRESETS:*) EFFECTIVE_PRESETS_COUNT="${_line#PRESETS:}" ;;
+            WARN:*) print_warn "${_line#WARN:}" ;;
+            INFO:*) log_info "${_line#INFO:}" ;;
+            *)
+                print_error "Unexpected output from Sshwifty configuration writer: ${_line}"
+                return 1
+                ;;
+        esac
+    done <<< "$summary"
+    if [[ "$_seen_hostname" != true ]] || \
+       [[ "$EFFECTIVE_ONLY_ALLOW" != "true" && "$EFFECTIVE_ONLY_ALLOW" != "false" ]] || \
+       [[ ! "$EFFECTIVE_PRESETS_COUNT" =~ ^[0-9]+$ ]]; then
+        print_error "Failed to parse effective Sshwifty policy summary from configuration writer (HOSTNAME_SEEN=${_seen_hostname}, ONLYALLOW=${EFFECTIVE_ONLY_ALLOW:-<missing>}, PRESETS=${EFFECTIVE_PRESETS_COUNT:-<missing>})."
+        return 1
+    fi
+}
+
+parse_sshwifty_config_summary "$CONFIG_SUMMARY"
+unset CONFIG_SUMMARY
+
+chown -hRP root:root "$APP_INSTALL_DIR"
+chmod 0755 "$APP_INSTALL_DIR" "$APP_BINARY" "$VALIDATOR_PATH"
+chown -h root:"$APP_GROUP" "$CONFIG_DIR"
+chmod 0750 "$CONFIG_DIR"
+chown -h root:"$APP_GROUP" "$CONFIG_PATH"
+set_config_file_mode 0640 "$CONFIG_PATH"
+chown -h root:"$APP_GROUP" "$POLICY_ENV_PATH"
+set_config_file_mode 0640 "$POLICY_ENV_PATH"
+chown -h root:root "$RECEIPT_PATH"
+set_config_file_mode 0600 "$RECEIPT_PATH"
+chown -hRP "${APP_USER}:${APP_GROUP}" "$APP_DATA_DIR"
+chmod 0750 "$APP_DATA_DIR"
+
+# Verify the written configuration and populate the root-owned runtime snapshot using the exact
+# installed ExecStartPre=+ validator before activating the service.
+SSHWIFTY_CONFIG="$RUNTIME_SNAPSHOT_PATH" python3 -I -B "$VALIDATOR_PATH" \
+    --mode runtime \
+    --config "$CONFIG_PATH" \
+    --policy-env "$POLICY_ENV_PATH" \
+    --expected-port "$APP_PORT" \
+    --snapshot-out "$RUNTIME_SNAPSHOT_PATH" \
+    --service-user "$APP_USER" \
+    --service-group "$APP_GROUP"
+
+report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on 127.0.0.1:${APP_PORT}..."
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=Sshwifty Web SSH and Telnet Client (AetherFlow Managed)
+Documentation=https://github.com/nirui/sshwifty
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=${APP_USER}
+Group=${APP_GROUP}
+WorkingDirectory=${APP_DATA_DIR}
+Environment=SSHWIFTY_CONFIG=${RUNTIME_SNAPSHOT_PATH}
+ExecStartPre=+/usr/bin/python3 -I -B ${VALIDATOR_PATH} --mode runtime --config ${CONFIG_PATH} --policy-env ${POLICY_ENV_PATH} --expected-port ${APP_PORT} --snapshot-out ${RUNTIME_SNAPSHOT_PATH} --service-user ${APP_USER} --service-group ${APP_GROUP}
+ExecStart=${APP_BINARY}
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=3
+TimeoutStopSec=30
+KillSignal=SIGINT
+KillMode=control-group
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+UMask=0077
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+af_logged systemctl daemon-reload
+
+# Detect systemd drop-ins that override or clear SSHWIFTY_CONFIG before starting the service.
+_effective_env="$(systemctl show -p Environment -- "${SERVICE_NAME}" 2>/dev/null || true)"
+if printf '%s\n' "$_effective_env" | grep -q '^Environment='; then
+    if ! python3 -I - "$RUNTIME_SNAPSHOT_PATH" "$_effective_env" <<'PYEOF'
+import shlex
+import sys
+
+expected = sys.argv[1]
+raw = sys.argv[2]
+env_lines = [line[len("Environment="):] for line in raw.splitlines() if line.startswith("Environment=")]
+effective_val = None
+for line in env_lines:
+    tokens = shlex.split(line) if line.strip() else []
+    for tok in tokens:
+        if tok.startswith("SSHWIFTY_CONFIG="):
+            effective_val = tok.split("=", 1)[1]
+if effective_val != expected:
+    sys.stderr.write(
+        f"Refusing to start af-sshwifty: effective systemd Environment= sets SSHWIFTY_CONFIG={ascii(effective_val)} "
+        f"(expected {ascii(expected)}); remove conflicting drop-ins under /etc/systemd/system/af-sshwifty.service.d/\n"
+    )
+    raise SystemExit(1)
+PYEOF
+    then
+        print_error "Effective systemd unit environment overrides or clears SSHWIFTY_CONFIG (expected ${RUNTIME_SNAPSHOT_PATH}); remove conflicting drop-ins under /etc/systemd/system/${SERVICE_NAME}.service.d/."
+        exit 1
+    fi
+fi
+unset _effective_env
+
+af_logged systemctl enable "${SERVICE_NAME}"
+af_logged systemctl restart "${SERVICE_NAME}"
+
+if [[ -n "$EFFECTIVE_HOSTNAME" ]]; then
+    report_progress 92 "Waiting for ${APP_LABEL} readiness on http://127.0.0.1:${APP_PORT}/ (Host: ${EFFECTIVE_HOSTNAME})..."
+    if ! af_wait_local_web_services "http://127.0.0.1:${APP_PORT}/" "" 0 "$EFFECTIVE_HOSTNAME" "$SERVICE_NAME" >/dev/null; then
+        print_error "Service ${SERVICE_NAME} did not become ready on http://127.0.0.1:${APP_PORT}/ (Host: ${EFFECTIVE_HOSTNAME})."
+        exit 1
+    fi
+    if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
+        rm -rf -- "$AF_ARCHIVE_BACKUP/release"
+        log_info "Previous application and state retained privately in $AF_ARCHIVE_BACKUP"
+        prune_app_archive_backups "${AF_ARCHIVE_DESTINATION:-}" "${AF_ARCHIVE_UNIT:-$SERVICE_NAME}" "$AF_ARCHIVE_BACKUP" 2
+    fi
+else
+    report_progress 92 "Waiting for ${APP_LABEL} readiness on http://127.0.0.1:${APP_PORT}/..."
+    finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "/"
+fi
+
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+if [[ "$EFFECTIVE_ONLY_ALLOW" == "true" && "$EFFECTIVE_PRESETS_COUNT" == "0" ]]; then
+    _dial_summary="Outbound SSH/Telnet targets are denied (OnlyAllowPresetRemotes=true, Presets=0); to allow presets, persist AF_SSHWIFTY_ALLOW_PRESETS=1 in /etc/sshwifty/policy.env, add Presets in /etc/sshwifty/sshwifty.conf.json, and restart ${SERVICE_NAME}."
+elif [[ "$EFFECTIVE_ONLY_ALLOW" == "true" ]]; then
+    _dial_summary="Outbound SSH/Telnet targets are restricted to ${EFFECTIVE_PRESETS_COUNT} configured preset(s) (OnlyAllowPresetRemotes=true, Presets=${EFFECTIVE_PRESETS_COUNT}, acknowledged in /etc/sshwifty/policy.env)."
+else
+    _dial_summary="WARNING: Arbitrary outbound SSH/Telnet dialing is enabled (OnlyAllowPresetRemotes=false, Presets=${EFFECTIVE_PRESETS_COUNT}, acknowledged in /etc/sshwifty/policy.env)."
+fi
+report_progress 100 "${APP_LABEL} ${APP_VERSION} installed on 127.0.0.1:${APP_PORT}. Access key saved in /etc/sshwifty/shared_key.txt (0600, root-only). ${_dial_summary}"
+unset _dial_summary
+log_info "${PACKAGE_NAME} installation complete."

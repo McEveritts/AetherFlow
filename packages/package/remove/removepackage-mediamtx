@@ -1,0 +1,60 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: MediaMTX
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="mediamtx"
+SERVICE_NAME="af-mediamtx"
+if [[ -z "${LOGFILE:-}" ]]; then
+    LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+fi
+export LOGFILE
+
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Starting removal for ${PACKAGE_NAME}..."
+report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
+
+purge_systemd_unit "${SERVICE_NAME}"
+af_firewall_close_package "${PACKAGE_NAME}"
+
+report_progress 55 "Removing MediaMTX runtime binaries..."
+safe_rm_rf /opt/mediamtx
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging MediaMTX data, configuration, backups, and system user..."
+    purge_app_archive_backups "${SERVICE_NAME}" "/opt/mediamtx"
+    purge_app_archive_backups "${PACKAGE_NAME}" "/opt/mediamtx"
+    safe_rm_rf /var/lib/mediamtx /etc/mediamtx
+    purge_system_user "mediamtx"
+else
+    report_progress 80 "Retaining /var/lib/mediamtx and /etc/mediamtx (DELETE_DATA!=true)..."
+fi
+
+af_logged systemctl daemon-reload
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "MediaMTX removed; configuration and state retained unless DELETE_DATA=true."
+log_info "${PACKAGE_NAME} removed successfully"

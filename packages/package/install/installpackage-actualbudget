@@ -1,0 +1,2542 @@
+#!/bin/bash
+# AetherFlow Package Installer: Actual Budget (@actual-app/sync-server)
+# Default Port: 8460
+# Service Unit: af-actualbudget.service
+
+set -euo pipefail
+umask 077
+
+# Capture caller-supplied settings and whether master credentials pre-existed
+# BEFORE sourcing common.sh (which calls load_master_credentials at source time
+# and may synthesize a random admin password).
+CALLER_MASTER_USER="${MASTER_USER:-}"
+CALLER_MASTER_PASS="${MASTER_PASS:-}"
+CALLER_AF_CONFIG_PASS="${AF_CONFIG_PASS:-}"
+CALLER_AF_PASS="${AF_PASS:-}"
+CALLER_CURRENT_PASS="${AF_ACTUALBUDGET_CURRENT_PASS:-}"
+CALLER_APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+CALLER_BIND_ADDRESS="${AF_BIND_ADDRESS:-}"
+
+AF_MASTER_CREDS_PATH="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+MASTER_CREDS_PREEXISTED=0
+if [[ -f "$AF_MASTER_CREDS_PATH" && ! -L "$AF_MASTER_CREDS_PATH" && -s "$AF_MASTER_CREDS_PATH" ]]; then
+    MASTER_CREDS_PREEXISTED=1
+elif [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" && -f /opt/AetherFlow/backend/data/.master.creds && ! -L /opt/AetherFlow/backend/data/.master.creds && -s /opt/AetherFlow/backend/data/.master.creds ]]; then
+    MASTER_CREDS_PREEXISTED=1
+fi
+
+# On a FRESH install with no caller-supplied password, no pre-existing master
+# credentials file, and AF_ACTUALBUDGET_ALLOW_OPEN_SETUP unset/falsy, exit BEFORE
+# sourcing common.sh so load_master_credentials never synthesizes a random
+# /var/lib/aetherflow/.master.creds that a subsequent retry would silently adopt.
+PRE_ACCOUNT_DB="/var/lib/actualbudget/server-files/account.sqlite"
+PRE_ALLOW_OPEN_SETUP=0
+case "${AF_ACTUALBUDGET_ALLOW_OPEN_SETUP:-0}" in
+    1|[tT][rR][uU][eE]|[yY][eE][sS]|[oO][nN]) PRE_ALLOW_OPEN_SETUP=1 ;;
+esac
+PRE_HAS_CREDS=0
+if [[ -n "$CALLER_AF_CONFIG_PASS" || -n "$CALLER_AF_PASS" ]]; then
+    PRE_HAS_CREDS=1
+elif [[ -n "$CALLER_MASTER_PASS" && "$CALLER_MASTER_PASS" != "adminadmin" ]]; then
+    PRE_HAS_CREDS=1
+elif [[ "$MASTER_CREDS_PREEXISTED" -eq 1 ]]; then
+    PRE_HAS_CREDS=1
+fi
+if [[ ! -L "$PRE_ACCOUNT_DB" && ! ( -f "$PRE_ACCOUNT_DB" && -s "$PRE_ACCOUNT_DB" ) && "$PRE_HAS_CREDS" -eq 0 && "$PRE_ALLOW_OPEN_SETUP" -eq 0 ]]; then
+    echo "ERROR: Actual Budget requires an initial server password (MASTER_PASS, AF_PASS, AF_CONFIG_PASS, or pre-existing AetherFlow master credentials) on fresh install. Set AF_ACTUALBUDGET_ALLOW_OPEN_SETUP=1 to explicitly defer first-run setup to the web UI." >&2
+    exit 1
+fi
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="actualbudget"
+SERVICE_NAME="af-actualbudget"
+APP_LABEL="Actual Budget"
+SERVICE_USER="actualbudget"
+DEFAULT_PORT="8460"
+
+ACTUAL_NPM_PACKAGE="@actual-app/sync-server"
+ACTUAL_REGISTRY_BASE="https://registry.npmjs.org"
+ACTUAL_FALLBACK_VERSION="26.12.0"
+ACTUAL_DEFAULT_NODE_MAJOR="22"
+ACTUAL_DEFAULT_ENGINES_NODE=">=22.19.0"
+
+APP_INSTALL_DIR="/opt/actualbudget"
+APP_DATA_DIR="/var/lib/actualbudget"
+APP_SERVER_FILES_DIR="${APP_DATA_DIR}/server-files"
+APP_USER_FILES_DIR="${APP_DATA_DIR}/user-files"
+APP_ACCOUNT_DB="${APP_SERVER_FILES_DIR}/account.sqlite"
+APP_MIGRATE_FILE="${APP_DATA_DIR}/.migrate"
+APP_CONFIG_DIR="/etc/actualbudget"
+APP_ENV_FILE="${APP_CONFIG_DIR}/actualbudget.env"
+APP_CONFIG_JSON="${APP_CONFIG_DIR}/config.json"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+AF_PACKAGE_ACTION="${AF_PACKAGE_ACTION:-install}"
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+
+case "$AF_PACKAGE_ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION for ${APP_LABEL}: ${AF_PACKAGE_ACTION}"
+        exit 1
+        ;;
+esac
+
+# Helpers
+is_truthy() {
+    local val="${1:-}"
+    case "${val,,}" in
+        1|true|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Close every inherited file descriptor above 2 in the current subshell so child
+# processes (runuser/npm/node/apt-get/dpkg) never inherit runner maintenance-lock or other FDs.
+actualbudget_close_extra_fds() {
+    local fd_path fd_num
+    if [[ -d /proc/self/fd ]]; then
+        for fd_path in /proc/self/fd/*; do
+            fd_num="${fd_path##*/}"
+            [[ "$fd_num" =~ ^[0-9]+$ ]] || continue
+            (( fd_num <= 2 )) && continue
+            [[ -e "/proc/self/fd/$fd_num" ]] || continue
+            exec {fd_num}>&- || true
+        done
+    else
+        for fd_num in "${PACKAGE_LOCK_FD:-}" "${AF_MAINTENANCE_GUARD_FD:-}"; do
+            if [[ "$fd_num" =~ ^[0-9]+$ ]] && (( fd_num > 2 )); then
+                exec {fd_num}>&- || true
+            fi
+        done
+    fi
+}
+
+actualbudget_run_with_closed_fds() {
+    (
+        actualbudget_close_extra_fds
+        "$@"
+    )
+}
+
+actualbudget_canonicalize_bind_host() {
+    local raw_host="$1"
+    python3 -I - "$raw_host" <<'PYEOF'
+import ipaddress, sys
+
+raw = sys.argv[1].strip()
+if not raw or any(ch in raw for ch in "\r\n\t\x00 "):
+    raise SystemExit(f"Invalid AF_BIND_ADDRESS value: {sys.argv[1]!r}")
+if raw.startswith("[") and raw.endswith("]"):
+    raw = raw[1:-1]
+if raw.lower() == "localhost":
+    bind_ip = ipaddress.IPv4Address("127.0.0.1")
+else:
+    try:
+        bind_ip = ipaddress.ip_address(raw)
+    except ValueError:
+        raise SystemExit(
+            f"Invalid AF_BIND_ADDRESS {sys.argv[1]!r}: must be an IPv4/IPv6 literal or 'localhost'"
+        )
+if getattr(bind_ip, "scope_id", None):
+    raise SystemExit(f"Zone-scoped IPv6 AF_BIND_ADDRESS is not supported: {sys.argv[1]!r}")
+
+bind_host = str(bind_ip)
+if bind_ip == ipaddress.IPv4Address("0.0.0.0"):
+    probe_ip = "127.0.0.1"
+elif bind_ip == ipaddress.IPv6Address("::"):
+    probe_ip = "::1"
+else:
+    probe_ip = bind_host
+
+probe_url_host = f"[{probe_ip}]" if ":" in probe_ip else probe_ip
+print(bind_host)
+print(probe_ip)
+print(probe_url_host)
+PYEOF
+}
+
+actualbudget_refuse_project_npmrc() {
+    local check_dir="$1" found=""
+    if ! found="$(python3 -I - "$check_dir" <<'PYEOF'
+import os, pathlib, sys
+
+p = pathlib.Path(sys.argv[1]).resolve()
+cur = p
+while True:
+    candidate = cur / ".npmrc"
+    if os.path.lexists(candidate):
+        print(str(candidate))
+        raise SystemExit(1)
+    if cur.parent == cur:
+        break
+    cur = cur.parent
+PYEOF
+)"; then
+        print_error "Refusing to run npm because a project or ancestor .npmrc exists: ${found:-${check_dir}/.npmrc}"
+        return 1
+    fi
+}
+
+# 3-state listener scan on (port, connect_addr):
+#   0 = matching listener found
+#   1 = no matching listener found
+#   2 = error inspecting /proc/net/tcp{,6} or invalid inputs (caller must fail closed)
+actualbudget_port_has_listener() {
+    local port="$1" connect_addr="${2:-127.0.0.1}"
+    python3 -I - "$port" "$connect_addr" <<'PYEOF'
+import ipaddress
+import os
+import pathlib
+import struct
+import sys
+
+try:
+    port = int(sys.argv[1], 10)
+except ValueError:
+    raise SystemExit(2)
+if not (1 <= port <= 65535):
+    raise SystemExit(2)
+
+raw_addr = sys.argv[2].strip()
+if raw_addr.startswith("[") and raw_addr.endswith("]"):
+    raw_addr = raw_addr[1:-1]
+
+target_ip = None
+if raw_addr and raw_addr.lower() != "localhost":
+    try:
+        target_ip = ipaddress.ip_address(raw_addr.split("%", 1)[0])
+    except ValueError:
+        raise SystemExit(2)
+    if isinstance(target_ip, ipaddress.IPv6Address) and target_ip.ipv4_mapped is not None:
+        target_ip = target_ip.ipv4_mapped
+    if target_ip.is_loopback or target_ip.is_unspecified:
+        target_ip = None
+
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+port_hex = f"{port:04X}"
+
+def _decode(ip_hex, is_v6):
+    try:
+        if is_v6:
+            if len(ip_hex) != 32:
+                return None
+            raw = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+            ip = ipaddress.IPv6Address(raw)
+            return ip.ipv4_mapped or ip
+        if len(ip_hex) != 8:
+            return None
+        return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+    except ValueError:
+        return None
+
+def _relevant(ip_hex, is_v6):
+    ip = _decode(ip_hex, is_v6)
+    if ip is None:
+        return False
+    wildcard_v6 = is_v6 and ip == ipaddress.IPv6Address("::")
+    if target_ip is None:
+        return ip.is_loopback or ip.is_unspecified
+    if ip == target_ip or wildcard_v6:
+        return True
+    return isinstance(target_ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("0.0.0.0")
+
+tcp_path = proc_root / "net" / "tcp"
+tcp6_path = proc_root / "net" / "tcp6"
+tables = []
+try:
+    tables.append((False, tcp_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]))
+except OSError:
+    raise SystemExit(2)
+
+try:
+    tables.append((True, tcp6_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]))
+except FileNotFoundError:
+    if isinstance(target_ip, ipaddress.IPv6Address):
+        raise SystemExit(2)
+except OSError:
+    raise SystemExit(2)
+
+for is_v6, lines in tables:
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 10 or parts[3].upper() != "0A" or ":" not in parts[1]:
+            continue
+        ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+        if local_port_hex.upper() != port_hex:
+            continue
+        if _relevant(ip_hex.upper(), is_v6):
+            raise SystemExit(0)
+
+raise SystemExit(1)
+PYEOF
+}
+
+actualbudget_read_env_value() {
+    local env_path="$1" key="$2"
+    [[ -f "$env_path" && ! -L "$env_path" ]] || return 0
+    safe_config_python "$env_path" "$key" <<'PYEOF'
+import sys
+
+env_path, target_key = sys.argv[1], sys.argv[2]
+raw = safe_read_text(env_path, max_bytes=131072)
+value = ""
+for raw_line in raw.splitlines():
+    line = raw_line.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    if k.strip() == target_key:
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        value = v
+if value and not any(ch in value for ch in "\r\n\x00"):
+    print(value)
+PYEOF
+}
+
+actualbudget_ensure_dir_nofollow() {
+    local dir_path="$1" owner_uid="$2" owner_gid="$3" mode_oct="$4"
+    python3 -I - "$dir_path" "$owner_uid" "$owner_gid" "$mode_oct" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+target, uid_s, gid_s, mode_s = sys.argv[1:5]
+uid = int(uid_s, 10)
+gid = int(gid_s, 10)
+mode = int(mode_s, 8)
+is_root = os.geteuid() == 0
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Unsafe directory path: {target}")
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+try:
+    for idx, comp in enumerate(p.parts[1:]):
+        is_leaf = (idx == len(p.parts) - 2)
+        try:
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise SystemExit(f"Unsafe path component {comp} in {target}: {exc}")
+            create_mode = mode if is_leaf else 0o755
+            try:
+                os.mkdir(comp, create_mode, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"Non-directory encountered at {target}")
+    if is_root:
+        os.fchown(cur_fd, uid, gid)
+    os.fchmod(cur_fd, mode)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+actualbudget_chown_file_nofollow() {
+    local file_path="$1" owner_uid="$2" owner_gid="$3" mode_oct="$4"
+    python3 -I - "$file_path" "$owner_uid" "$owner_gid" "$mode_oct" <<'PYEOF'
+import os, pathlib, stat, sys
+
+target, uid_s, gid_s, mode_s = sys.argv[1:5]
+uid = int(uid_s, 10)
+gid = int(gid_s, 10)
+mode = int(mode_s, 8)
+is_root = os.geteuid() == 0
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Unsafe file path: {target}")
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+
+cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+try:
+    for comp in p.parts[1:-1]:
+        nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    ffd = os.open(p.parts[-1], file_flags, dir_fd=cur_fd)
+    try:
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing non-regular or multi-linked file: {target}")
+        if is_root:
+            os.fchown(ffd, uid, gid)
+        os.fchmod(ffd, mode)
+    finally:
+        os.close(ffd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+# Remove stale build/stage/scratch directories left behind by SIGKILLed prior runs.
+# Strictly validates non-symlink parent/entry, exact mktemp naming, same device, and owner.
+actualbudget_cleanup_stale_dirs() {
+    local opt_parent="$1" scratch_root="$2"
+    python3 -I - "$opt_parent" "$scratch_root" <<'PYEOF'
+import errno, os, pathlib, re, stat, sys
+
+opt_parent, scratch_root = sys.argv[1], sys.argv[2]
+my_uid = os.geteuid()
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+def open_dir_nofollow(path_str):
+    p = pathlib.PurePosixPath(path_str)
+    if not p.is_absolute() or ".." in p.parts:
+        return None
+    cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        for comp in p.parts[1:]:
+            nxt = os.open(comp, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        return None
+
+def rmtree_fd(parent_fd, name, expected_dev):
+    st = os.lstat(name, dir_fd=parent_fd)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return
+    if st.st_dev != expected_dev:
+        return
+    child_fd = os.open(name, dir_flags, dir_fd=parent_fd)
+    try:
+        cst = os.fstat(child_fd)
+        if cst.st_dev != expected_dev:
+            return
+        for entry in os.listdir(child_fd):
+            est = os.lstat(entry, dir_fd=child_fd)
+            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                if est.st_dev == expected_dev:
+                    rmtree_fd(child_fd, entry, expected_dev)
+            else:
+                try:
+                    os.unlink(entry, dir_fd=child_fd)
+                except FileNotFoundError:
+                    pass
+    finally:
+        os.close(child_fd)
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+
+targets = [
+    (opt_parent, re.compile(r"^\.actualbudget-(build|stage)\.[A-Za-z0-9]{6}$")),
+    (scratch_root, re.compile(r"^af-actualbudget-[A-Za-z0-9]{6}$")),
+]
+
+removed = []
+for parent_path, pat in targets:
+    pfd = open_dir_nofollow(parent_path)
+    if pfd is None:
+        continue
+    try:
+        pst = os.fstat(pfd)
+        for name in os.listdir(pfd):
+            if not pat.fullmatch(name):
+                continue
+            try:
+                est = os.lstat(name, dir_fd=pfd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
+                continue
+            if est.st_uid != my_uid or est.st_dev != pst.st_dev:
+                continue
+            try:
+                rmtree_fd(pfd, name, pst.st_dev)
+                removed.append(os.path.join(parent_path, name))
+            except OSError:
+                continue
+    finally:
+        os.close(pfd)
+
+for path in removed:
+    print(path)
+PYEOF
+}
+
+# Verify that a service restarted during rollback actually becomes ready on /health
+# with exclusive listener ownership and stays up past RestartSec + startup without
+# crash-looping (checks /health, listener ownership, is-active, MainPID stability,
+# NRestarts, and SubState).
+actualbudget_verify_rollback_service_stable() {
+    local unit="$1"
+    local settle="${AF_ROLLBACK_SETTLE_SECONDS:-10}"
+    if [[ ! "$settle" =~ ^[0-9]+$ ]] || (( settle > 60 )); then
+        settle=10
+    fi
+
+    local rb_port="${APP_PORT:-8460}" rb_probe_ip="${PROBE_IP:-127.0.0.1}" rb_probe_url_host="${PROBE_URL_HOST:-127.0.0.1}"
+    if [[ -f "${APP_ENV_FILE:-}" && ! -L "${APP_ENV_FILE:-}" ]]; then
+        local env_port="" env_host="" env_meta=""
+        env_port="$(actualbudget_read_env_value "$APP_ENV_FILE" "ACTUAL_PORT" 2>/dev/null || true)"
+        env_host="$(actualbudget_read_env_value "$APP_ENV_FILE" "ACTUAL_HOSTNAME" 2>/dev/null || true)"
+        if [[ "$env_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$env_port >= 1024 && 10#$env_port <= 65535 )); then
+            rb_port="$env_port"
+        fi
+        if [[ -n "$env_host" ]] && env_meta="$(actualbudget_canonicalize_bind_host "$env_host" 2>/dev/null)"; then
+            local -a _rb_lines=()
+            mapfile -t _rb_lines <<< "$env_meta"
+            if [[ -n "${_rb_lines[1]:-}" && -n "${_rb_lines[2]:-}" ]]; then
+                rb_probe_ip="${_rb_lines[1]}"
+                rb_probe_url_host="${_rb_lines[2]}"
+            fi
+        fi
+    fi
+
+    local rb_unit_svc="${unit%.service}.service"
+    local rb_health_url="http://${rb_probe_url_host}:${rb_port}/health"
+    AF_EMIT_READINESS_RECORD=0 wait_for_service_ready "$unit" "$rb_port" "$rb_health_url" "${READINESS_ATTEMPTS:-30}" || return 1
+    af_listener_owned_by_unit "$rb_unit_svc" "$rb_port" "$rb_probe_ip" || return 1
+
+    systemctl is-active --quiet "$unit" 2>/dev/null || return 1
+
+    local show1="" line="" active1="" sub1="" pid1="" restarts1=""
+    show1="$(systemctl show --property=ActiveState --property=SubState --property=MainPID --property=NRestarts -- "$unit" 2>/dev/null)" || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            ActiveState=*) active1="${line#ActiveState=}" ;;
+            SubState=*) sub1="${line#SubState=}" ;;
+            MainPID=*) pid1="${line#MainPID=}" ;;
+            NRestarts=*) restarts1="${line#NRestarts=}" ;;
+        esac
+    done <<< "$show1"
+
+    [[ "$active1" == "active" ]] || return 1
+    [[ -z "$sub1" || "$sub1" == "running" ]] || return 1
+    [[ "$pid1" =~ ^[0-9]+$ ]] && (( pid1 > 1 )) || return 1
+    if [[ -n "$restarts1" ]]; then
+        [[ "$restarts1" =~ ^[0-9]+$ ]] && (( restarts1 == 0 )) || return 1
+    fi
+
+    if (( settle > 0 )); then
+        sleep "$settle"
+    fi
+
+    systemctl is-active --quiet "$unit" 2>/dev/null || return 1
+
+    local show2="" active2="" sub2="" pid2="" restarts2=""
+    show2="$(systemctl show --property=ActiveState --property=SubState --property=MainPID --property=NRestarts -- "$unit" 2>/dev/null)" || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            ActiveState=*) active2="${line#ActiveState=}" ;;
+            SubState=*) sub2="${line#SubState=}" ;;
+            MainPID=*) pid2="${line#MainPID=}" ;;
+            NRestarts=*) restarts2="${line#NRestarts=}" ;;
+        esac
+    done <<< "$show2"
+
+    [[ "$active2" == "active" ]] || return 1
+    [[ -z "$sub2" || "$sub2" == "running" ]] || return 1
+    [[ "$pid2" =~ ^[0-9]+$ ]] && (( pid2 > 1 )) && [[ "$pid2" == "$pid1" ]] || return 1
+    if [[ -n "$restarts2" ]]; then
+        [[ "$restarts2" =~ ^[0-9]+$ ]] && (( restarts2 == 0 )) || return 1
+    fi
+    if [[ -n "$restarts1" && "$restarts2" != "$restarts1" ]]; then
+        return 1
+    fi
+    af_listener_owned_by_unit "$rb_unit_svc" "$rb_port" "$rb_probe_ip" || return 1
+    return 0
+}
+
+# Validate managed paths before reading or mutating anything
+validate_config_paths \
+    "${APP_INSTALL_DIR}/.af-version" \
+    "${APP_DATA_DIR}/.af-check" \
+    "${APP_MIGRATE_FILE}" \
+    "${APP_SERVER_FILES_DIR}/.af-check" \
+    "${APP_USER_FILES_DIR}/.af-check" \
+    "${APP_CONFIG_DIR}/.af-check" \
+    "${APP_ENV_FILE}" \
+    "${APP_CONFIG_JSON}" \
+    "${UNIT_PATH}"
+
+# Resolve port & bind address:
+# - Update/reinstall without an explicit AF_APP_PORT keeps the configured port.
+# - An explicit AF_APP_PORT (even on update/reinstall) is applied.
+EXISTING_PORT=""
+EXISTING_HOST=""
+if [[ -f "$APP_ENV_FILE" && ! -L "$APP_ENV_FILE" ]]; then
+    EXISTING_PORT="$(actualbudget_read_env_value "$APP_ENV_FILE" "ACTUAL_PORT" || true)"
+    EXISTING_HOST="$(actualbudget_read_env_value "$APP_ENV_FILE" "ACTUAL_HOSTNAME" || true)"
+fi
+
+if [[ -n "$CALLER_APP_PORT" ]]; then
+    APP_PORT="$CALLER_APP_PORT"
+elif [[ -n "$EXISTING_PORT" ]]; then
+    APP_PORT="$EXISTING_PORT"
+else
+    APP_PORT="$DEFAULT_PORT"
+fi
+export AF_APP_PORT="$APP_PORT"
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535 (got: ${APP_PORT})."
+    exit 1
+fi
+
+if [[ -n "$CALLER_BIND_ADDRESS" ]]; then
+    RAW_BIND_HOST="$CALLER_BIND_ADDRESS"
+elif [[ -n "$EXISTING_HOST" ]]; then
+    RAW_BIND_HOST="$EXISTING_HOST"
+else
+    RAW_BIND_HOST="127.0.0.1"
+fi
+
+# Canonicalise AF_BIND_ADDRESS with python ipaddress:
+# - Strip brackets ([::1] -> ::1); write unbracketed IP to ACTUAL_HOSTNAME
+# - Map localhost -> 127.0.0.1 (so curl never resolves ::1 unexpectedly)
+# - Reject all other hostnames and malformed values
+BIND_META=""
+if ! BIND_META="$(actualbudget_canonicalize_bind_host "$RAW_BIND_HOST")"; then
+    print_error "Invalid AF_BIND_ADDRESS value: ${RAW_BIND_HOST} (must be an IPv4/IPv6 literal or localhost)."
+    exit 1
+fi
+
+mapfile -t _bind_lines <<< "$BIND_META"
+BIND_HOST="${_bind_lines[0]:-}"
+PROBE_IP="${_bind_lines[1]:-}"
+PROBE_URL_HOST="${_bind_lines[2]:-}"
+if [[ -z "$BIND_HOST" || -z "$PROBE_IP" || -z "$PROBE_URL_HOST" ]]; then
+    print_error "Failed to canonicalise AF_BIND_ADDRESS: ${RAW_BIND_HOST}"
+    exit 1
+fi
+
+# Enforce AetherFlow Subdomain Gateway compatibility: the gateway always proxies
+# to 127.0.0.1:<port>, so refuse ::1, non-127.0.0.1 loopback, and specific LAN IPs
+# unless AF_ACTUALBUDGET_ALLOW_DIRECT_BIND=1 is explicitly set (or retaining an
+# already-configured direct bind on a runner update without AF_BIND_ADDRESS).
+ALLOW_DIRECT_BIND=false
+if is_truthy "${AF_ACTUALBUDGET_ALLOW_DIRECT_BIND:-0}"; then
+    ALLOW_DIRECT_BIND=true
+fi
+case "$BIND_HOST" in
+    127.0.0.1|0.0.0.0|::)
+        ;;
+    *)
+        if [[ "$ALLOW_DIRECT_BIND" == true ]]; then
+            print_warn "AF_BIND_ADDRESS=${BIND_HOST} enabled via AF_ACTUALBUDGET_ALLOW_DIRECT_BIND=1; the AetherFlow Subdomain Gateway proxies to 127.0.0.1:${APP_PORT} and will not route to ${BIND_HOST}:${APP_PORT}."
+        elif [[ -z "$CALLER_BIND_ADDRESS" && -n "$EXISTING_HOST" ]]; then
+            print_warn "Retaining existing direct bind address ${BIND_HOST} from ${APP_ENV_FILE}; the AetherFlow Subdomain Gateway proxies to 127.0.0.1:${APP_PORT} and will not route to ${BIND_HOST}:${APP_PORT}."
+        else
+            print_error "Refusing AF_BIND_ADDRESS=${BIND_HOST}: the AetherFlow Subdomain Gateway always proxies to 127.0.0.1:${APP_PORT} and requires 127.0.0.1 (or localhost), 0.0.0.0, or ::. Set AF_ACTUALBUDGET_ALLOW_DIRECT_BIND=1 to bind ${BIND_HOST} directly without the gateway route."
+            exit 1
+        fi
+        ;;
+esac
+
+READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-30}"
+if [[ ! "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]{0,2}$ ]] || (( 10#$READINESS_ATTEMPTS > 300 )); then
+    READINESS_ATTEMPTS=30
+fi
+
+# Detect whether an existing Actual Budget account database is present.
+# A retained-uninstall followed by install still has account.sqlite on disk and
+# must be treated like an update for seeding (no duplicate bootstrap).
+EXISTING_ACCOUNT_DB=0
+if [[ -L "$APP_ACCOUNT_DB" ]]; then
+    print_error "Refusing symlinked Actual Budget account database: ${APP_ACCOUNT_DB}"
+    exit 1
+elif [[ -f "$APP_ACCOUNT_DB" && -s "$APP_ACCOUNT_DB" ]]; then
+    EXISTING_ACCOUNT_DB=1
+fi
+
+ALLOW_OPEN_SETUP=false
+if is_truthy "${AF_ACTUALBUDGET_ALLOW_OPEN_SETUP:-0}"; then
+    ALLOW_OPEN_SETUP=true
+fi
+
+KEEP_EXISTING_SECRETS=false
+if is_truthy "${AF_KEEP_EXISTING_SECRETS:-0}"; then
+    KEEP_EXISTING_SECRETS=true
+fi
+
+FORCE_ROTATION=false
+if is_truthy "${AF_FORCE_PASSWORD_ROTATION:-0}"; then
+    FORCE_ROTATION=true
+fi
+
+# Determine credential action BEFORE any downloads, apt installs, or service stops.
+DO_BOOTSTRAP=0
+DO_ROTATE=0
+ACTUAL_TARGET_PASS=""
+AVAILABLE_BOOTSTRAP_PASS=""
+
+# Capture any available bootstrap password (used on fresh install, or if a retained
+# account DB is discovered to still be unbootstrapped after start).
+if [[ -n "$CALLER_AF_CONFIG_PASS" ]]; then
+    AVAILABLE_BOOTSTRAP_PASS="$CALLER_AF_CONFIG_PASS"
+elif [[ -n "$CALLER_AF_PASS" ]]; then
+    AVAILABLE_BOOTSTRAP_PASS="$CALLER_AF_PASS"
+elif [[ -n "$CALLER_MASTER_PASS" && "$CALLER_MASTER_PASS" != "adminadmin" ]]; then
+    AVAILABLE_BOOTSTRAP_PASS="$CALLER_MASTER_PASS"
+elif [[ "$MASTER_CREDS_PREEXISTED" -eq 1 && -n "${MASTER_PASS:-}" && "${MASTER_PASS:-}" != "adminadmin" ]]; then
+    AVAILABLE_BOOTSTRAP_PASS="$MASTER_PASS"
+fi
+
+if [[ "$EXISTING_ACCOUNT_DB" -eq 0 ]]; then
+    ACTUAL_TARGET_PASS="$AVAILABLE_BOOTSTRAP_PASS"
+    if [[ -z "$ACTUAL_TARGET_PASS" ]]; then
+        if [[ "$ALLOW_OPEN_SETUP" == true ]]; then
+            print_warn "AF_ACTUALBUDGET_ALLOW_OPEN_SETUP=1 is set; skipping automatic server password bootstrap. Complete initial password setup in the Actual Budget web UI."
+            DO_BOOTSTRAP=0
+        else
+            print_error "Actual Budget requires an initial server password (MASTER_PASS, AF_PASS, AF_CONFIG_PASS, or pre-existing AetherFlow master credentials) on fresh install. Set AF_ACTUALBUDGET_ALLOW_OPEN_SETUP=1 to explicitly defer first-run setup to the web UI."
+            exit 1
+        fi
+    else
+        if [[ "$ACTUAL_TARGET_PASS" == *$'\n'* || "$ACTUAL_TARGET_PASS" == *$'\r'* ]]; then
+            print_error "Actual Budget server password cannot contain newline characters."
+            exit 1
+        fi
+        DO_BOOTSTRAP=1
+    fi
+else
+    # Existing account database (update, reinstall, or install over retained data).
+    # Rotate ONLY when AF_KEEP_EXISTING_SECRETS is not truthy AND either an
+    # explicit AF_CONFIG_PASS or AF_FORCE_PASSWORD_ROTATION=1 was requested.
+    # Never rotate from an inherited AF_PASS alone.
+    if [[ "$KEEP_EXISTING_SECRETS" == false ]] && { [[ -n "$CALLER_AF_CONFIG_PASS" ]] || [[ "$FORCE_ROTATION" == true ]]; }; then
+        if [[ -n "$CALLER_AF_CONFIG_PASS" ]]; then
+            ACTUAL_TARGET_PASS="$CALLER_AF_CONFIG_PASS"
+        elif [[ -n "$CALLER_MASTER_PASS" && "$CALLER_MASTER_PASS" != "adminadmin" ]]; then
+            ACTUAL_TARGET_PASS="$CALLER_MASTER_PASS"
+        elif [[ "$MASTER_CREDS_PREEXISTED" -eq 1 && -n "${MASTER_PASS:-}" && "${MASTER_PASS:-}" != "adminadmin" ]]; then
+            ACTUAL_TARGET_PASS="$MASTER_PASS"
+        fi
+        if [[ -z "$ACTUAL_TARGET_PASS" ]]; then
+            print_error "Actual Budget password rotation was requested, but no new password (AF_CONFIG_PASS or MASTER_PASS) was supplied."
+            exit 1
+        fi
+        if [[ "$ACTUAL_TARGET_PASS" == *$'\n'* || "$ACTUAL_TARGET_PASS" == *$'\r'* ]]; then
+            print_error "Actual Budget server password cannot contain newline characters."
+            exit 1
+        fi
+        if [[ -n "$CALLER_CURRENT_PASS" ]] && { [[ "$CALLER_CURRENT_PASS" == *$'\n'* || "$CALLER_CURRENT_PASS" == *$'\r'* ]]; }; then
+            print_error "AF_ACTUALBUDGET_CURRENT_PASS cannot contain newline characters."
+            exit 1
+        fi
+        DO_ROTATE=1
+    fi
+fi
+
+# Purge exported secret variables immediately after credential resolution so no
+# child process (apt-get, curl, python3, runuser, npm, node) ever inherits them.
+unset MASTER_PASS MASTER_HA1 AF_PASS AF_CONFIG_PASS AF_ACTUALBUDGET_CURRENT_PASS PASS
+CALLER_MASTER_PASS=""
+CALLER_AF_CONFIG_PASS=""
+CALLER_AF_PASS=""
+
+# Preflight 1: Architecture check BEFORE apt-get or downloads.
+case "$(uname -m)" in
+    x86_64|aarch64|arm64) ;;
+    *)
+        print_error "Unsupported architecture for ${APP_LABEL} private Node.js runtime: $(uname -m)"
+        exit 1
+        ;;
+esac
+
+# Preflight 2: Normalize AF_TARGET_VERSION (incl. v26.12.0) and enforce no-downgrade
+# policy BEFORE apt-get, downloads, or service stops.
+TARGET_NPM_VER=""
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    TARGET_NPM_VER="$(af_normalize_exact_registry_version npm "${AF_TARGET_VERSION}")"
+    if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+        write_app_version "${APP_INSTALL_DIR}/.af-version" "$TARGET_NPM_VER" --check
+    fi
+fi
+
+# Preflight 3: Refuse orphaned /var/lib/actualbudget when the service user does not
+# exist so we neither create a mismatched UID nor blindly chown orphaned state.
+if [[ -e "$APP_DATA_DIR" || -L "$APP_DATA_DIR" ]] && ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    print_error "${APP_DATA_DIR} already exists, but the '${SERVICE_USER}' system user does not exist."
+    print_error "Refusing to create a new '${SERVICE_USER}' UID against orphaned state. Recreate '${SERVICE_USER}' with its original UID or purge ${APP_DATA_DIR} before installing."
+    exit 1
+fi
+
+# Preflight 4: Foreign-listener check (applies to ALL bind addresses, including LAN).
+_pre_listen_rc=0
+actualbudget_port_has_listener "$APP_PORT" "$PROBE_IP" || _pre_listen_rc=$?
+if [[ "$_pre_listen_rc" -eq 0 ]]; then
+    if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$APP_PORT" "$PROBE_IP"; then
+        print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: ${PROBE_IP}:${APP_PORT} already has a foreign listener not owned by ${SERVICE_NAME}.service."
+        exit 1
+    fi
+elif [[ "$_pre_listen_rc" -ne 1 ]]; then
+    print_error "Refusing ${AF_PACKAGE_ACTION} for ${APP_LABEL}: unable to inspect active TCP listeners for ${PROBE_IP}:${APP_PORT}."
+    exit 1
+fi
+
+# Preflight 5: Clean stale build/stage/scratch dirs left behind by SIGKILLed prior runs,
+# then check disk space BEFORE apt-get or downloads.
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+APP_INSTALL_PARENT="$(dirname "$APP_INSTALL_DIR")"
+_stale_cleaned="$(actualbudget_cleanup_stale_dirs "$APP_INSTALL_PARENT" "$SCRATCH_ROOT" || true)"
+if [[ -n "$_stale_cleaned" ]]; then
+    log_info "Cleaned stale temporary Actual Budget directories from prior interrupted run."
+fi
+
+check_disk_space "$SCRATCH_ROOT" 256
+OPT_REQUIRED_MB=640
+if [[ -d "$APP_SERVER_FILES_DIR" && ! -L "$APP_SERVER_FILES_DIR" ]]; then
+    _sf_kb="$(LC_ALL=C du -skP -- "$APP_SERVER_FILES_DIR" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+    if [[ "$_sf_kb" =~ ^[0-9]+$ ]] && (( _sf_kb > 0 )); then
+        OPT_REQUIRED_MB=$(( OPT_REQUIRED_MB + (_sf_kb + 1023) / 1024 ))
+    fi
+fi
+check_disk_space "$APP_INSTALL_PARENT" "$OPT_REQUIRED_MB"
+
+log_info "Starting ${AF_PACKAGE_ACTION} for ${PACKAGE_NAME} (${APP_LABEL}) on ${BIND_HOST}:${APP_PORT}..."
+if has_lock "$PACKAGE_NAME" || [[ "$EXISTING_ACCOUNT_DB" -eq 1 ]]; then
+    log_info "Existing ${APP_LABEL} state detected; user data, budgets, and configuration are retained."
+fi
+
+# Install minimal runtime prerequisites (build-essential/pkg-config are installed
+# lazily ONLY if a native Node addon prebuild fails to load and needs rebuilding).
+report_progress 10 "Installing ${APP_LABEL} system prerequisites..."
+DEBIAN_FRONTEND=noninteractive af_logged actualbudget_run_with_closed_fds apt-get update -y -qq
+DEBIAN_FRONTEND=noninteractive af_logged actualbudget_run_with_closed_fds apt-get install -y -qq \
+    curl ca-certificates python3 xz-utils
+
+# Create private 0700 scratch directory for metadata, tarball verification, and API payloads
+# (never download directly into world-writable /var/tmp).
+mkdir -p "$SCRATCH_ROOT"
+WORK_DIR="$(mktemp -d "${SCRATCH_ROOT}/af-actualbudget-XXXXXX")"
+chmod 0700 "$WORK_DIR"
+BUILD_ROOT=""
+STAGED_APP_DIR=""
+LAZY_APT_RECORDED=0
+LAZY_APT_TX_DIR=""
+LAZY_APT_PRE_BUILD_ESSENTIAL=""
+LAZY_APT_PRE_PKG_CONFIG=""
+
+actualbudget_cleanup_staging() {
+    local rc=$?
+    set +e
+    if [[ "$rc" -ne 0 && "${LAZY_APT_RECORDED:-0}" -eq 1 && -n "${LAZY_APT_TX_DIR:-}" && -d "${LAZY_APT_TX_DIR:-}/apt-packages" ]]; then
+        AF_TX_DIR="$LAZY_APT_TX_DIR" actualbudget_run_with_closed_fds rollback_apt_packages || true
+    fi
+    [[ -z "${WORK_DIR:-}" || ! -e "${WORK_DIR:-}" ]] || rm -rf -- "$WORK_DIR"
+    [[ -z "${BUILD_ROOT:-}" || ! -e "${BUILD_ROOT:-}" ]] || rm -rf -- "$BUILD_ROOT"
+    [[ -z "${STAGED_APP_DIR:-}" || ! -e "${STAGED_APP_DIR:-}" ]] || rm -rf -- "$STAGED_APP_DIR"
+    exit "$rc"
+}
+trap actualbudget_cleanup_staging EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Resolve release metadata from the npm registry
+report_progress 20 "Resolving ${APP_LABEL} (${ACTUAL_NPM_PACKAGE}) release metadata..."
+NPM_META_FILE="${WORK_DIR}/npm-meta.json"
+if [[ -n "$TARGET_NPM_VER" ]]; then
+    NPM_META_URL="${ACTUAL_REGISTRY_BASE}/${ACTUAL_NPM_PACKAGE}/${TARGET_NPM_VER}"
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
+        -H "Accept: application/json" "$NPM_META_URL" -o "$NPM_META_FILE"; then
+        print_error "Failed to fetch npm registry metadata for ${ACTUAL_NPM_PACKAGE}@${TARGET_NPM_VER}."
+        exit 1
+    fi
+else
+    NPM_META_URL="${ACTUAL_REGISTRY_BASE}/${ACTUAL_NPM_PACKAGE}/latest"
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
+        -H "Accept: application/json" "$NPM_META_URL" -o "$NPM_META_FILE"; then
+        print_warn "Could not fetch ${ACTUAL_NPM_PACKAGE}/latest metadata; falling back to pinned version ${ACTUAL_FALLBACK_VERSION}."
+        NPM_META_URL="${ACTUAL_REGISTRY_BASE}/${ACTUAL_NPM_PACKAGE}/${ACTUAL_FALLBACK_VERSION}"
+        if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
+            -H "Accept: application/json" "$NPM_META_URL" -o "$NPM_META_FILE"; then
+            print_error "Failed to fetch npm registry metadata for fallback ${ACTUAL_NPM_PACKAGE}@${ACTUAL_FALLBACK_VERSION}."
+            exit 1
+        fi
+    fi
+fi
+
+PARSED_META="$(python3 -I - "$NPM_META_FILE" "${TARGET_NPM_VER:-}" "$ACTUAL_DEFAULT_NODE_MAJOR" "$ACTUAL_DEFAULT_ENGINES_NODE" <<'PYEOF'
+import json, re, sys
+from urllib.parse import urlsplit
+
+meta_path, expected_ver, default_major_s, default_engines = sys.argv[1:5]
+default_major = int(default_major_s, 10)
+
+with open(meta_path, "r", encoding="utf-8") as fh:
+    meta = json.load(fh)
+
+if not isinstance(meta, dict):
+    raise SystemExit("Invalid npm registry metadata payload")
+
+name = meta.get("name", "")
+version = meta.get("version", "")
+dist = meta.get("dist") or {}
+tarball = dist.get("tarball", "") if isinstance(dist, dict) else ""
+integrity = dist.get("integrity", "") if isinstance(dist, dict) else ""
+engines = meta.get("engines")
+engines_node = ""
+if engines is not None:
+    if not isinstance(engines, dict):
+        raise SystemExit("Invalid engines field in npm metadata")
+    raw_en = engines.get("node")
+    if raw_en is not None:
+        if not isinstance(raw_en, str) or any(ch in raw_en for ch in "\r\n\x00"):
+            raise SystemExit(f"Invalid engines.node value: {raw_en!r}")
+        engines_node = raw_en.strip()
+
+if not engines_node:
+    engines_node = default_engines
+
+if name != "@actual-app/sync-server":
+    raise SystemExit(f"Unexpected npm package name: {name!r}")
+if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", version):
+    raise SystemExit(f"Invalid npm version resolved: {version!r}")
+if expected_ver and version != expected_ver:
+    raise SystemExit(f"Registry version {version} does not match requested target {expected_ver}")
+
+def validate_registry_url(url_val):
+    if not isinstance(url_val, str) or not url_val or any(ch in url_val for ch in "\r\n\t\x00 "):
+        return False
+    u = urlsplit(url_val)
+    if u.scheme != "https" or u.netloc != "registry.npmjs.org" or u.hostname != "registry.npmjs.org":
+        return False
+    if u.username is not None or u.password is not None or u.port is not None:
+        return False
+    if u.query or u.fragment:
+        return False
+    low_path = u.path.lower()
+    if "/-/" not in u.path or not u.path.endswith(".tgz") or "\\" in u.path:
+        return False
+    if "%2e" in low_path or "%2f" in low_path or "%5c" in low_path:
+        return False
+    segs = u.path.lstrip("/").split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        return False
+    return True
+
+if not validate_registry_url(tarball) or not tarball.startswith("https://registry.npmjs.org/@actual-app/sync-server/-/sync-server-"):
+    raise SystemExit(f"Refusing untrusted npm tarball URL: {tarball!r}")
+if not isinstance(integrity, str) or not re.fullmatch(r"sha512-[A-Za-z0-9+/=]{80,120}", integrity):
+    raise SystemExit(f"Missing or unsupported npm dist.integrity (require sha512): {integrity!r}")
+if any(ch in version + tarball + integrity for ch in "\r\n\t "):
+    raise SystemExit("Unsafe whitespace in npm metadata")
+
+# Semver range parser to select a compatible Node.js major from engines.node.
+def parse_partial(tok):
+    tok = tok.strip()
+    if tok.startswith(("v", "V")):
+        tok = tok[1:]
+    if tok in ("*", "x", "X"):
+        return (None, None, None)
+    tok = tok.split("+", 1)[0].split("-", 1)[0]
+    parts = tok.split(".")
+    if not (1 <= len(parts) <= 3):
+        raise ValueError(f"Bad version token: {tok!r}")
+    out = []
+    for p in parts:
+        if p in ("x", "X", "*"):
+            out.append(None)
+        elif p.isdigit():
+            out.append(int(p, 10))
+        else:
+            raise ValueError(f"Bad version component: {tok!r}")
+    while len(out) < 3:
+        out.append(None)
+    return tuple(out)
+
+def expand_comparator(tok):
+    m = re.fullmatch(r"(>=|<=|>|<|=|\^|~)?(.+)", tok)
+    if not m:
+        raise ValueError(f"Bad comparator: {tok!r}")
+    op = m.group(1) or "="
+    maj, mn, pat = parse_partial(m.group(2))
+    if maj is None:
+        return []
+    if op == "^":
+        lo = (maj, mn or 0, pat or 0)
+        if maj > 0:
+            hi = (maj + 1, 0, 0)
+        elif (mn or 0) > 0:
+            hi = (0, (mn or 0) + 1, 0)
+        else:
+            hi = (0, 0, (pat or 0) + 1)
+        return [(">=", lo), ("<", hi)]
+    if op == "~":
+        lo = (maj, mn or 0, pat or 0)
+        hi = (maj + 1, 0, 0) if mn is None else (maj, mn + 1, 0)
+        return [(">=", lo), ("<", hi)]
+    if op == "=":
+        if mn is None:
+            return [(">=", (maj, 0, 0)), ("<", (maj + 1, 0, 0))]
+        if pat is None:
+            return [(">=", (maj, mn, 0)), ("<", (maj, mn + 1, 0))]
+        return [("=", (maj, mn, pat))]
+    if op == ">":
+        if mn is None:
+            return [(">=", (maj + 1, 0, 0))]
+        if pat is None:
+            return [(">=", (maj, mn + 1, 0))]
+        return [(">", (maj, mn, pat))]
+    if op == "<=":
+        if mn is None:
+            return [("<", (maj + 1, 0, 0))]
+        if pat is None:
+            return [("<", (maj, mn + 1, 0))]
+        return [("<=", (maj, mn, pat))]
+    if op == ">=":
+        return [(">=", (maj, mn or 0, pat or 0))]
+    if op == "<":
+        return [("<", (maj, mn or 0, pat or 0))]
+    raise ValueError(f"Unsupported op: {op!r}")
+
+def parse_range(expr):
+    clauses = []
+    for raw_clause in re.split(r"\s*\|\|\s*", expr.strip()):
+        if not raw_clause:
+            raise ValueError("Empty OR clause in engines.node")
+        # Normalize spaces around operators like ">= 22.19.0"
+        norm = re.sub(r"(>=|<=|>|<|=|\^|~)\s+", r"\1", raw_clause.strip())
+        # Handle hyphen range "A - B"
+        hm = re.fullmatch(r"([^\s]+)\s+-\s+([^\s]+)", norm)
+        comps = []
+        if hm:
+            comps.extend(expand_comparator(">=" + hm.group(1)))
+            comps.extend(expand_comparator("<=" + hm.group(2)))
+        else:
+            for tok in norm.split():
+                comps.extend(expand_comparator(tok))
+        clauses.append(comps)
+    return clauses
+
+def satisfies(ver, clauses):
+    for comps in clauses:
+        ok = True
+        for op, bound in comps:
+            if op == ">=" and not (ver >= bound): ok = False
+            elif op == "<=" and not (ver <= bound): ok = False
+            elif op == ">" and not (ver > bound): ok = False
+            elif op == "<" and not (ver < bound): ok = False
+            elif op == "=" and not (ver == bound): ok = False
+            if not ok:
+                break
+        if ok:
+            return True
+    return False
+
+try:
+    clauses = parse_range(engines_node)
+except ValueError as exc:
+    raise SystemExit(f"Unsupported engines.node range {engines_node!r}: {exc}")
+
+# Prefer default LTS major if compatible, then other supported non-EOL LTS majors (>=22).
+# Node.js majors < 22 are EOL and excluded (Node 22 LTS reaches EOL 2027-04-30).
+preferred_majors = [m for m in (default_major, 22, 24, 26, 28, 30) if m >= 22]
+seen = set()
+ordered_majors = []
+for m in preferred_majors + list(range(22, 41)):
+    if m >= 22 and m not in seen:
+        seen.add(m)
+        ordered_majors.append(m)
+
+selected_major = None
+for m in ordered_majors:
+    if satisfies((m, 999, 999), clauses):
+        selected_major = m
+        break
+
+if selected_major is None:
+    raise SystemExit(f"Cannot satisfy engines.node={engines_node!r} with a supported non-EOL Node.js major (>=22)")
+
+print(version)
+print(tarball)
+print(integrity)
+print(str(selected_major))
+print(engines_node)
+PYEOF
+)"
+
+mapfile -t _meta_lines <<< "$PARSED_META"
+ACTUAL_VERSION="${_meta_lines[0]:-}"
+ACTUAL_TARBALL_URL="${_meta_lines[1]:-}"
+ACTUAL_INTEGRITY="${_meta_lines[2]:-}"
+ACTUAL_NODE_MAJOR="${_meta_lines[3]:-}"
+ACTUAL_ENGINES_NODE="${_meta_lines[4]:-}"
+
+if [[ -z "$ACTUAL_VERSION" || -z "$ACTUAL_TARBALL_URL" || -z "$ACTUAL_INTEGRITY" || -z "$ACTUAL_NODE_MAJOR" || -z "$ACTUAL_ENGINES_NODE" ]]; then
+    print_error "Incomplete npm metadata resolved for ${ACTUAL_NPM_PACKAGE}."
+    exit 1
+fi
+
+# Enforce no-downgrade policy BEFORE downloading or stopping any running service
+# (handles /latest resolution as well as explicit AF_TARGET_VERSION).
+if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+    write_app_version "${APP_INSTALL_DIR}/.af-version" "$ACTUAL_VERSION" --check
+fi
+
+# Fetch full npm packument to obtain the authoritative publish timestamp `time[<ver>]`
+# and derive `--before=<publish_time + 1 day>` for lockfile generation so transitive
+# dependencies cannot silently pick versions published after the sync-server release.
+NPM_PACKUMENT_FILE="${WORK_DIR}/npm-packument.json"
+if ! curl --proto '=https' --proto-redir '=https' -fsSL --compressed --retry 3 --connect-timeout 10 --max-time 60 \
+    -H "Accept: application/json" "${ACTUAL_REGISTRY_BASE}/${ACTUAL_NPM_PACKAGE}" -o "$NPM_PACKUMENT_FILE"; then
+    print_error "Failed to fetch npm packument metadata for ${ACTUAL_NPM_PACKAGE} (required to derive --before cutoff)."
+    exit 1
+fi
+ACTUAL_BEFORE_DATE="$(python3 -I - "$NPM_PACKUMENT_FILE" "$ACTUAL_VERSION" <<'PYEOF'
+import datetime, json, sys
+
+pack_path, version = sys.argv[1], sys.argv[2]
+with open(pack_path, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+if not isinstance(doc, dict):
+    raise SystemExit("Invalid npm packument JSON")
+times = doc.get("time")
+if not isinstance(times, dict):
+    raise SystemExit("Missing time map in npm packument")
+raw_ts = times.get(version)
+if not isinstance(raw_ts, str) or not raw_ts.strip():
+    raise SystemExit(f"Missing publish timestamp time[{version!r}] in npm packument")
+ts_norm = raw_ts.strip()
+if ts_norm.endswith(("Z", "z")):
+    ts_norm = ts_norm[:-1] + "+00:00"
+try:
+    dt = datetime.datetime.fromisoformat(ts_norm)
+except ValueError as exc:
+    raise SystemExit(f"Invalid publish timestamp {raw_ts!r}: {exc}")
+if dt.tzinfo is None:
+    raise SystemExit(f"Publish timestamp missing timezone offset: {raw_ts!r}")
+dt_utc = dt.astimezone(datetime.timezone.utc)
+if dt_utc.year < 2010:
+    raise SystemExit(f"Implausible publish timestamp: {raw_ts!r}")
+cutoff = dt_utc + datetime.timedelta(days=1)
+print(cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"))
+PYEOF
+)"
+if [[ ! "$ACTUAL_BEFORE_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    print_error "Invalid --before cutoff timestamp derived for ${ACTUAL_NPM_PACKAGE}@${ACTUAL_VERSION}: ${ACTUAL_BEFORE_DATE:-empty}"
+    exit 1
+fi
+
+# Download @actual-app/sync-server tarball and verify against independently published
+# npm registry dist.integrity (SHA-512) and archive safety rules before proceeding.
+# Note: npm ci later downloads tarballs into its own internal _cacache verified against
+# the lockfile; direct verification here validates the upstream tarball independently
+# before npm ever runs.
+report_progress 30 "Downloading and verifying ${APP_LABEL} ${ACTUAL_VERSION}..."
+ACTUAL_TARBALL_PATH="${WORK_DIR}/sync-server-${ACTUAL_VERSION}.tgz"
+if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 300 \
+    "$ACTUAL_TARBALL_URL" -o "$ACTUAL_TARBALL_PATH"; then
+    print_error "Failed to download ${ACTUAL_NPM_PACKAGE}@${ACTUAL_VERSION} tarball."
+    exit 1
+fi
+
+if [[ ! -s "$ACTUAL_TARBALL_PATH" ]]; then
+    print_error "Downloaded ${ACTUAL_NPM_PACKAGE} tarball is empty."
+    exit 1
+fi
+if LC_ALL=C head -c 512 "$ACTUAL_TARBALL_PATH" | grep -aiEq '<!doctype[[:space:]]+html|<html([[:space:]>])'; then
+    print_error "Downloaded ${ACTUAL_NPM_PACKAGE} artifact is an HTML page, not a tarball."
+    exit 1
+fi
+
+if ! python3 -I - "$ACTUAL_TARBALL_PATH" "$ACTUAL_INTEGRITY" <<'PYEOF'
+import base64, hashlib, hmac, sys
+
+tarball_path, expected_integrity = sys.argv[1], sys.argv[2]
+if not expected_integrity.startswith("sha512-"):
+    sys.stderr.write("ERROR: Unsupported dist.integrity algorithm (expected sha512)\n")
+    raise SystemExit(1)
+
+expected_b64 = expected_integrity[len("sha512-"):]
+h = hashlib.sha512()
+with open(tarball_path, "rb") as fh:
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        h.update(chunk)
+actual_b64 = base64.b64encode(h.digest()).decode("ascii")
+if not hmac.compare_digest(actual_b64, expected_b64):
+    sys.stderr.write(f"ERROR: SHA-512 integrity mismatch for {tarball_path}\n")
+    raise SystemExit(1)
+PYEOF
+then
+    print_error "SHA-512 dist.integrity verification failed for ${ACTUAL_NPM_PACKAGE}@${ACTUAL_VERSION}."
+    exit 1
+fi
+
+af_validate_tar_archive --strip-components=1 "$ACTUAL_TARBALL_PATH"
+
+# Ensure dedicated unprivileged service user exists before unprivileged npm staging.
+if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
+SERVICE_UID="$(id -u "$SERVICE_USER")"
+SERVICE_GID="$(id -g "$SERVICE_USER")"
+if [[ ! "$SERVICE_UID" =~ ^[0-9]+$ || ! "$SERVICE_GID" =~ ^[0-9]+$ ]]; then
+    print_error "Unable to resolve numeric UID/GID for ${SERVICE_USER}."
+    exit 1
+fi
+
+# Create data & config directories safely (O_NOFOLLOW).
+actualbudget_ensure_dir_nofollow "$APP_DATA_DIR" "$SERVICE_UID" "$SERVICE_GID" 0750
+actualbudget_ensure_dir_nofollow "$APP_SERVER_FILES_DIR" "$SERVICE_UID" "$SERVICE_GID" 0750
+actualbudget_ensure_dir_nofollow "$APP_USER_FILES_DIR" "$SERVICE_UID" "$SERVICE_GID" 0750
+actualbudget_ensure_dir_nofollow "$APP_CONFIG_DIR" 0 "$SERVICE_GID" 0750
+
+# Prepare isolated build workspace on the /opt filesystem so activation is an atomic rename.
+mkdir -p -m 0755 "$APP_INSTALL_PARENT"
+BUILD_ROOT="$(mktemp -d "${APP_INSTALL_PARENT}/.actualbudget-build.XXXXXX")"
+BUILD_APP_DIR="${BUILD_ROOT}/app"
+BUILD_RUNTIME_DIR="${BUILD_ROOT}/.runtime"
+BUILD_HOME="${BUILD_ROOT}/home"
+BUILD_NPM_CACHE="${BUILD_ROOT}/npm-cache"
+BUILD_TMP="${BUILD_ROOT}/tmp"
+BUILD_EMPTY_NPMRC="${BUILD_ROOT}/empty.npmrc"
+
+actualbudget_ensure_dir_nofollow "$BUILD_ROOT" 0 "$SERVICE_GID" 0750
+actualbudget_ensure_dir_nofollow "$BUILD_APP_DIR" "$SERVICE_UID" "$SERVICE_GID" 0750
+actualbudget_ensure_dir_nofollow "$BUILD_HOME" "$SERVICE_UID" "$SERVICE_GID" 0700
+actualbudget_ensure_dir_nofollow "$BUILD_NPM_CACHE" "$SERVICE_UID" "$SERVICE_GID" 0700
+actualbudget_ensure_dir_nofollow "$BUILD_TMP" "$SERVICE_UID" "$SERVICE_GID" 0700
+
+# Create an empty root-owned 0644 npmrc file so neither host globalconfig nor
+# userconfig can inject registries, auth tokens, or scripts into npm.
+python3 -I - "$BUILD_EMPTY_NPMRC" <<'PYEOF'
+import os, sys
+
+path = sys.argv[1]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+try:
+    if os.geteuid() == 0:
+        os.fchown(fd, 0, 0)
+    os.fchmod(fd, 0o644)
+finally:
+    os.close(fd)
+PYEOF
+
+# Install SHA-256 verified private Node.js runtime (outside BUILD_APP_DIR while
+# npm runs as the unprivileged user, so npm cannot modify the Node runtime).
+report_progress 45 "Installing checksum-verified private Node.js ${ACTUAL_NODE_MAJOR} runtime..."
+if [[ -d "${APP_INSTALL_DIR}/.runtime" && ! -L "${APP_INSTALL_DIR}/.runtime" && -f "${APP_INSTALL_DIR}/.runtime/.af-node-major" && ! -L "${APP_INSTALL_DIR}/.runtime/.af-node-major" ]]; then
+    if [[ "$(cat -- "${APP_INSTALL_DIR}/.runtime/.af-node-major" 2>/dev/null || true)" == "$ACTUAL_NODE_MAJOR" ]]; then
+        cp -a -- "${APP_INSTALL_DIR}/.runtime" "$BUILD_RUNTIME_DIR"
+    fi
+fi
+(
+    actualbudget_close_extra_fds
+    install_private_node_runtime "$ACTUAL_NODE_MAJOR" "$BUILD_RUNTIME_DIR"
+)
+
+NODE_BIN="${BUILD_RUNTIME_DIR}/bin/node"
+NPM_BIN="${BUILD_RUNTIME_DIR}/bin/npm"
+if [[ ! -x "$NODE_BIN" || -L "$NODE_BIN" || ! -x "$NPM_BIN" ]]; then
+    print_error "Private Node.js ${ACTUAL_NODE_MAJOR} runtime is missing bin/node or bin/npm."
+    exit 1
+fi
+
+# Verify installed private Node.js version satisfies registry engines.node (fail closed).
+NODE_RUNTIME_VER="$( (
+    actualbudget_close_extra_fds
+    exec "$NODE_BIN" -e "process.stdout.write(String(process.versions.node || ''))"
+) 2>/dev/null || true )"
+
+if ! python3 -I - "$NODE_RUNTIME_VER" "$ACTUAL_ENGINES_NODE" <<'PYEOF'
+import re, sys
+
+actual_ver_s, engines_node = sys.argv[1].strip(), sys.argv[2].strip()
+m_act = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:[-+].*)?", actual_ver_s)
+if not m_act:
+    sys.stderr.write(f"Unable to parse private Node.js runtime version: {actual_ver_s!r}\n")
+    raise SystemExit(1)
+actual_ver = (int(m_act.group(1), 10), int(m_act.group(2), 10), int(m_act.group(3), 10))
+
+def parse_partial(tok):
+    tok = tok.strip()
+    if tok.startswith(("v", "V")):
+        tok = tok[1:]
+    if tok in ("*", "x", "X"):
+        return (None, None, None)
+    tok = tok.split("+", 1)[0].split("-", 1)[0]
+    parts = tok.split(".")
+    if not (1 <= len(parts) <= 3):
+        raise ValueError(f"Bad version token: {tok!r}")
+    out = []
+    for p in parts:
+        if p in ("x", "X", "*"):
+            out.append(None)
+        elif p.isdigit():
+            out.append(int(p, 10))
+        else:
+            raise ValueError(f"Bad version component: {tok!r}")
+    while len(out) < 3:
+        out.append(None)
+    return tuple(out)
+
+def expand_comparator(tok):
+    m = re.fullmatch(r"(>=|<=|>|<|=|\^|~)?(.+)", tok)
+    if not m:
+        raise ValueError(f"Bad comparator: {tok!r}")
+    op = m.group(1) or "="
+    maj, mn, pat = parse_partial(m.group(2))
+    if maj is None:
+        return []
+    if op == "^":
+        lo = (maj, mn or 0, pat or 0)
+        if maj > 0:
+            hi = (maj + 1, 0, 0)
+        elif (mn or 0) > 0:
+            hi = (0, (mn or 0) + 1, 0)
+        else:
+            hi = (0, 0, (pat or 0) + 1)
+        return [(">=", lo), ("<", hi)]
+    if op == "~":
+        lo = (maj, mn or 0, pat or 0)
+        hi = (maj + 1, 0, 0) if mn is None else (maj, mn + 1, 0)
+        return [(">=", lo), ("<", hi)]
+    if op == "=":
+        if mn is None:
+            return [(">=", (maj, 0, 0)), ("<", (maj + 1, 0, 0))]
+        if pat is None:
+            return [(">=", (maj, mn, 0)), ("<", (maj, mn + 1, 0))]
+        return [("=", (maj, mn, pat))]
+    if op == ">":
+        if mn is None:
+            return [(">=", (maj + 1, 0, 0))]
+        if pat is None:
+            return [(">=", (maj, mn + 1, 0))]
+        return [(">", (maj, mn, pat))]
+    if op == "<=":
+        if mn is None:
+            return [("<", (maj + 1, 0, 0))]
+        if pat is None:
+            return [("<", (maj, mn + 1, 0))]
+        return [("<=", (maj, mn, pat))]
+    if op == ">=":
+        return [(">=", (maj, mn or 0, pat or 0))]
+    if op == "<":
+        return [("<", (maj, mn or 0, pat or 0))]
+    raise ValueError(f"Unsupported op: {op!r}")
+
+clauses = []
+for raw_clause in re.split(r"\s*\|\|\s*", engines_node):
+    if not raw_clause:
+        raise SystemExit(f"Invalid engines.node range: {engines_node!r}")
+    norm = re.sub(r"(>=|<=|>|<|=|\^|~)\s+", r"\1", raw_clause.strip())
+    hm = re.fullmatch(r"([^\s]+)\s+-\s+([^\s]+)", norm)
+    comps = []
+    if hm:
+        comps.extend(expand_comparator(">=" + hm.group(1)))
+        comps.extend(expand_comparator("<=" + hm.group(2)))
+    else:
+        for tok in norm.split():
+            comps.extend(expand_comparator(tok))
+    clauses.append(comps)
+
+matched = False
+for comps in clauses:
+    ok = True
+    for op, bound in comps:
+        if op == ">=" and not (actual_ver >= bound): ok = False
+        elif op == "<=" and not (actual_ver <= bound): ok = False
+        elif op == ">" and not (actual_ver > bound): ok = False
+        elif op == "<" and not (actual_ver < bound): ok = False
+        elif op == "=" and not (actual_ver == bound): ok = False
+        if not ok:
+            break
+    if ok:
+        matched = True
+        break
+
+if not matched:
+    sys.stderr.write(f"Node.js runtime {actual_ver_s} does not satisfy engines.node={engines_node!r}\n")
+    raise SystemExit(1)
+PYEOF
+then
+    print_error "${APP_LABEL} requires Node.js matching '${ACTUAL_ENGINES_NODE}', but private runtime is '${NODE_RUNTIME_VER:-unknown}'."
+    exit 1
+fi
+
+# Run npm/node strictly as the unprivileged service user from a readable cwd,
+# with all extra FDs (>2) closed, pinned SSL/registry, and empty root-owned npmrc.
+run_as_service_user() {
+    local run_cwd="$BUILD_APP_DIR"
+    local -a extra_env=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cwd)
+                run_cwd="$2"
+                shift 2
+                ;;
+            --env)
+                extra_env+=("$2")
+                shift 2
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    (
+        actualbudget_close_extra_fds
+        cd "$run_cwd"
+        exec runuser -u "$SERVICE_USER" -- env -i \
+            "PATH=${BUILD_RUNTIME_DIR}/bin:/usr/local/bin:/usr/bin:/bin" \
+            "HOME=${BUILD_HOME}" \
+            "TMPDIR=${BUILD_TMP}" \
+            "npm_config_cache=${BUILD_NPM_CACHE}" \
+            "npm_config_registry=${ACTUAL_REGISTRY_BASE}/" \
+            "npm_config_strict_ssl=true" \
+            "npm_config_userconfig=${BUILD_EMPTY_NPMRC}" \
+            "npm_config_globalconfig=${BUILD_EMPTY_NPMRC}" \
+            "npm_config_audit=false" \
+            "npm_config_fund=false" \
+            "npm_config_update_notifier=false" \
+            "CI=1" \
+            "LC_ALL=C" \
+            "${extra_env[@]}" \
+            "$@"
+    )
+}
+
+# Generate lockfile from registry metadata (unless upstream ships a shrinkwrap/lockfile)
+# and install with `npm ci --omit=dev --ignore-scripts --engine-strict` as the service user.
+report_progress 60 "Resolving lockfile integrity and staging ${APP_LABEL} ${ACTUAL_VERSION}..."
+python3 -I - "$BUILD_APP_DIR/package.json" "$ACTUAL_NPM_PACKAGE" "$ACTUAL_VERSION" "$SERVICE_UID" "$SERVICE_GID" <<'PYEOF'
+import json, os, sys
+
+pkg_path, pkg_name, pkg_ver, uid_s, gid_s = sys.argv[1:6]
+manifest = {
+    "name": "aetherflow-actualbudget-runtime",
+    "private": True,
+    "dependencies": {
+        pkg_name: pkg_ver,
+    },
+}
+fd = os.open(pkg_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as fh:
+        json.dump(manifest, fh, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    if os.geteuid() == 0:
+        os.fchown(fd, int(uid_s, 10), int(gid_s, 10))
+    os.fchmod(fd, 0o644)
+finally:
+    os.close(fd)
+PYEOF
+
+# Step 1: Generate package-lock.json strictly from registry metadata (no tarball
+# extraction, no lifecycle scripts). Every integrity field comes from the npm registry,
+# bounded by `--before=<sync-server publish time + 1 day>`.
+actualbudget_refuse_project_npmrc "$BUILD_APP_DIR"
+af_logged run_as_service_user \
+    --cwd "$BUILD_APP_DIR" \
+    --env "npm_config_ignore_scripts=true" \
+    -- "$NPM_BIN" install \
+    --prefix "$BUILD_APP_DIR" \
+    --package-lock-only \
+    --omit=dev \
+    --ignore-scripts \
+    --no-audit \
+    --no-fund \
+    --prefer-online \
+    "--before=${ACTUAL_BEFORE_DATE}" \
+    --registry="${ACTUAL_REGISTRY_BASE}/"
+
+# Step 2: Strictly verify the generated package-lock.json before `npm ci`.
+if ! python3 -I - "$BUILD_APP_DIR/package-lock.json" "$ACTUAL_VERSION" "$ACTUAL_INTEGRITY" "$ACTUAL_TARBALL_URL" <<'PYEOF'
+import json, os, re, stat, sys
+from urllib.parse import urlsplit
+
+lock_path, expected_ver, expected_integrity, expected_tarball = sys.argv[1:5]
+fd = os.open(lock_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0:
+        raise SystemExit("Invalid package-lock.json file")
+    with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as fh:
+        lock = json.load(fh)
+finally:
+    os.close(fd)
+
+if not isinstance(lock, dict):
+    raise SystemExit("Invalid package-lock.json root object")
+lfv = lock.get("lockfileVersion")
+if isinstance(lfv, bool) or not isinstance(lfv, int) or lfv < 2:
+    raise SystemExit("Unsupported package-lock.json lockfileVersion")
+
+packages = lock.get("packages")
+if not isinstance(packages, dict) or not packages:
+    raise SystemExit("package-lock.json is missing packages map")
+
+root_entry = packages.get("")
+if not isinstance(root_entry, dict):
+    raise SystemExit("package-lock.json is missing root packages[''] entry")
+if root_entry.get("dependencies") != {"@actual-app/sync-server": expected_ver}:
+    raise SystemExit(
+        f"Unexpected root dependencies in package-lock.json: {root_entry.get('dependencies')!r}"
+    )
+for extra_dep_field in (
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+    "bundledDependencies",
+    "bundleDependencies",
+    "overrides",
+):
+    val = root_entry.get(extra_dep_field)
+    if val not in (None, {}, []):
+        raise SystemExit(f"Disallowed {extra_dep_field} in root packages['']: {val!r}")
+
+entry = packages.get("node_modules/@actual-app/sync-server")
+if not isinstance(entry, dict):
+    raise SystemExit("package-lock.json is missing node_modules/@actual-app/sync-server")
+if entry.get("version") != expected_ver:
+    raise SystemExit(f"Lockfile version {entry.get('version')!r} != expected {expected_ver!r}")
+if entry.get("integrity") != expected_integrity:
+    raise SystemExit("Lockfile integrity mismatch for @actual-app/sync-server")
+if entry.get("resolved") != expected_tarball:
+    raise SystemExit(f"Lockfile resolved URL mismatch: {entry.get('resolved')!r}")
+
+def valid_resolved_url(url_val):
+    if not isinstance(url_val, str) or not url_val or any(ch in url_val for ch in "\r\n\t\x00 "):
+        return False
+    u = urlsplit(url_val)
+    if u.scheme != "https" or u.netloc != "registry.npmjs.org" or u.hostname != "registry.npmjs.org":
+        return False
+    if u.username is not None or u.password is not None or u.port is not None:
+        return False
+    if u.query or u.fragment:
+        return False
+    low_path = u.path.lower()
+    if "/-/" not in u.path or not u.path.endswith(".tgz") or "\\" in u.path:
+        return False
+    if "%2e" in low_path or "%2f" in low_path or "%5c" in low_path:
+        return False
+    segs = u.path.lstrip("/").split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        return False
+    return True
+
+integrity_re = re.compile(r"^sha(512|256)-[A-Za-z0-9+/=]{40,128}$")
+for pkg_key, meta in packages.items():
+    if pkg_key == "":
+        continue
+    if not isinstance(pkg_key, str) or not pkg_key.startswith("node_modules/"):
+        raise SystemExit(f"Refusing lockfile key outside node_modules/: {pkg_key!r}")
+    if any(ch in pkg_key for ch in "\r\n\t\x00\\"):
+        raise SystemExit(f"Refusing unsafe characters in lockfile key: {pkg_key!r}")
+    key_parts = pkg_key.split("/")
+    if any(part in ("", ".", "..") for part in key_parts):
+        raise SystemExit(f"Refusing traversal or malformed lockfile key: {pkg_key!r}")
+    if not isinstance(meta, dict):
+        raise SystemExit(f"Refusing non-dict lockfile entry for {pkg_key}")
+    if meta.get("link"):
+        raise SystemExit(f"Refusing link entry in lockfile for {pkg_key}")
+    if meta.get("inBundle") or meta.get("bundled"):
+        raise SystemExit(f"Refusing bundled entry in lockfile for {pkg_key}")
+    integ = meta.get("integrity", "")
+    resolved = meta.get("resolved", "")
+    if not isinstance(integ, str) or not integrity_re.fullmatch(integ):
+        raise SystemExit(f"Missing or invalid lockfile integrity for {pkg_key}: {integ!r}")
+    if not valid_resolved_url(resolved):
+        raise SystemExit(f"Refusing untrusted resolved URL for {pkg_key}: {resolved!r}")
+PYEOF
+then
+    print_error "Lockfile integrity validation failed for ${ACTUAL_NPM_PACKAGE}@${ACTUAL_VERSION}."
+    exit 1
+fi
+
+# Step 3: Install production dependencies with strict lockfile integrity verification,
+# `--ignore-scripts`, and `--engine-strict`.
+actualbudget_refuse_project_npmrc "$BUILD_APP_DIR"
+af_logged run_as_service_user \
+    --cwd "$BUILD_APP_DIR" \
+    --env "npm_config_ignore_scripts=true" \
+    -- "$NPM_BIN" ci \
+    --prefix "$BUILD_APP_DIR" \
+    --omit=dev \
+    --ignore-scripts \
+    --engine-strict \
+    --no-audit \
+    --no-fund \
+    --registry="${ACTUAL_REGISTRY_BASE}/"
+
+# Step 4: Verify installed version, entrypoint, and native addons (better-sqlite3,
+# argon2, bcrypt ship N-API prebuilds for linux-x64/arm64). Resolve modules from the
+# @actual-app/sync-server package directory and actually open an in-memory SQLite DB
+# because better-sqlite3 loads its native binary lazily on Database instantiation.
+SYNC_SERVER_PKG_DIR="${BUILD_APP_DIR}/node_modules/@actual-app/sync-server"
+INSTALLED_MANIFEST="${SYNC_SERVER_PKG_DIR}/package.json"
+INSTALLED_VER="$(af_read_npm_package_version "$INSTALLED_MANIFEST" || true)"
+if [[ "$INSTALLED_VER" != "$ACTUAL_VERSION" ]]; then
+    print_error "Installed ${ACTUAL_NPM_PACKAGE} version (${INSTALLED_VER:-unknown}) does not match expected ${ACTUAL_VERSION}."
+    exit 1
+fi
+if [[ ! -s "${SYNC_SERVER_PKG_DIR}/build/bin/actual-server.js" || \
+      ! -s "${SYNC_SERVER_PKG_DIR}/build/app.js" ]]; then
+    print_error "Installed ${ACTUAL_NPM_PACKAGE} is missing build/bin/actual-server.js or build/app.js."
+    exit 1
+fi
+
+actualbudget_probe_native_addon() {
+    local addon="$1" pkg_dir="$2"
+    case "$addon" in
+        better-sqlite3)
+            af_logged run_as_service_user --cwd "$BUILD_APP_DIR" -- "$NODE_BIN" -e '
+const pkgDir = process.argv[1];
+const D = require(require.resolve("better-sqlite3", { paths: [pkgDir] }));
+const db = new D(":memory:");
+try {
+  db.prepare("select 1").get();
+} finally {
+  db.close();
+}
+' "$pkg_dir"
+            ;;
+        argon2)
+            af_logged run_as_service_user --cwd "$BUILD_APP_DIR" -- "$NODE_BIN" -e '
+const pkgDir = process.argv[1];
+const argon2 = require(require.resolve("argon2", { paths: [pkgDir] }));
+if (typeof argon2.hash !== "function" || argon2.argon2id === undefined) {
+  throw new Error("Invalid argon2 module");
+}
+' "$pkg_dir"
+            ;;
+        bcrypt)
+            af_logged run_as_service_user --cwd "$BUILD_APP_DIR" -- "$NODE_BIN" -e '
+const pkgDir = process.argv[1];
+const bcrypt = require(require.resolve("bcrypt", { paths: [pkgDir] }));
+if (typeof bcrypt.compare !== "function") {
+  throw new Error("Invalid bcrypt module");
+}
+' "$pkg_dir"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+FAILED_NATIVE_ADDONS=()
+for _native_dep in better-sqlite3 argon2 bcrypt; do
+    if ! actualbudget_probe_native_addon "$_native_dep" "$SYNC_SERVER_PKG_DIR"; then
+        FAILED_NATIVE_ADDONS+=("$_native_dep")
+    fi
+done
+
+if (( ${#FAILED_NATIVE_ADDONS[@]} > 0 )); then
+    print_warn "Prebuilt native Node addon(s) failed to load (${FAILED_NATIVE_ADDONS[*]}); installing native build toolchain and rebuilding only failing addon(s) as ${SERVICE_USER}..."
+    LAZY_APT_TX_DIR="${WORK_DIR}/apt-tx"
+    mkdir -p -m 0700 -- "$LAZY_APT_TX_DIR"
+    export AF_TX_DIR="$LAZY_APT_TX_DIR"
+    actualbudget_run_with_closed_fds record_apt_package_for_rollback build-essential pkg-config
+    LAZY_APT_RECORDED=1
+    DEBIAN_FRONTEND=noninteractive af_logged actualbudget_run_with_closed_fds apt-get install -y -qq \
+        build-essential pkg-config
+
+    REBUILD_BETTER_SQLITE3=0
+    NPM_REBUILD_ADDONS=()
+    for _native_dep in "${FAILED_NATIVE_ADDONS[@]}"; do
+        if [[ "$_native_dep" == "better-sqlite3" ]]; then
+            REBUILD_BETTER_SQLITE3=1
+        else
+            NPM_REBUILD_ADDONS+=("$_native_dep")
+        fi
+    done
+
+    # better-sqlite3 13.x sets gypfile:false with no install script, so `npm rebuild`
+    # is a no-op. Rebuild it directly with npm's bundled node-gyp in its package dir.
+    if [[ "$REBUILD_BETTER_SQLITE3" -eq 1 ]]; then
+        NODE_GYP_BIN="${BUILD_RUNTIME_DIR}/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js"
+        if [[ ! -f "$NODE_GYP_BIN" || -L "$NODE_GYP_BIN" ]]; then
+            print_error "Bundled node-gyp not found in private Node.js runtime (${NODE_GYP_BIN}); cannot rebuild better-sqlite3."
+            exit 1
+        fi
+        BETTER_SQLITE3_DIR="$(run_as_service_user --cwd "$BUILD_APP_DIR" -- "$NODE_BIN" -e '
+const path = require("node:path");
+const pkgDir = process.argv[1];
+process.stdout.write(path.dirname(require.resolve("better-sqlite3/package.json", { paths: [pkgDir] })));
+' "$SYNC_SERVER_PKG_DIR" 2>/dev/null || true)"
+        if ! python3 -I - "$BUILD_APP_DIR" "$BETTER_SQLITE3_DIR" <<'PYEOF'
+import os, pathlib, stat, sys
+
+app_root = pathlib.Path(sys.argv[1]).resolve()
+target_raw = sys.argv[2]
+if not target_raw or not os.path.isabs(target_raw):
+    raise SystemExit(1)
+target = pathlib.Path(target_raw)
+if ".." in target.parts:
+    raise SystemExit(1)
+nm_root = app_root / "node_modules"
+try:
+    rel = target.relative_to(nm_root)
+except ValueError:
+    raise SystemExit(1)
+if not rel.parts:
+    raise SystemExit(1)
+cur = nm_root
+if not cur.is_dir() or cur.is_symlink():
+    raise SystemExit(1)
+for part in rel.parts:
+    cur = cur / part
+    st = os.lstat(cur)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(1)
+PYEOF
+        then
+            print_error "Unable to safely resolve better-sqlite3 package directory inside ${BUILD_APP_DIR}/node_modules (got: ${BETTER_SQLITE3_DIR:-empty})."
+            exit 1
+        fi
+        actualbudget_refuse_project_npmrc "$BETTER_SQLITE3_DIR"
+        af_logged run_as_service_user \
+            --cwd "$BETTER_SQLITE3_DIR" \
+            --env "npm_config_nodedir=${BUILD_RUNTIME_DIR}" \
+            --env "npm_config_offline=true" \
+            -- "$NODE_BIN" "$NODE_GYP_BIN" rebuild --release "--nodedir=${BUILD_RUNTIME_DIR}"
+    fi
+
+    if (( ${#NPM_REBUILD_ADDONS[@]} > 0 )); then
+        actualbudget_refuse_project_npmrc "$BUILD_APP_DIR"
+        af_logged run_as_service_user \
+            --cwd "$BUILD_APP_DIR" \
+            --env "npm_config_ignore_scripts=false" \
+            --env "npm_config_nodedir=${BUILD_RUNTIME_DIR}" \
+            --env "npm_config_offline=true" \
+            --env "npm_config_build_from_source=true" \
+            --env "npm_config_force_build=1" \
+            -- "$NPM_BIN" rebuild \
+            --prefix "$BUILD_APP_DIR" \
+            --no-audit \
+            --no-fund \
+            "${NPM_REBUILD_ADDONS[@]}"
+    fi
+
+    for _native_dep in "${FAILED_NATIVE_ADDONS[@]}"; do
+        if ! actualbudget_probe_native_addon "$_native_dep" "$SYNC_SERVER_PKG_DIR"; then
+            print_error "Native Node addon '${_native_dep}' failed to load after rebuild."
+            exit 1
+        fi
+    done
+fi
+
+# Sanitize staged tree built by unprivileged user: reject escaping symlinks,
+# symlink chains (iteratively with hop limit), symlinked ancestors, multi-linked
+# files, special files, and unexpected .runtime, then harden to root:root.
+python3 -I - "$BUILD_ROOT" <<'PYEOF'
+import os, pathlib, stat, sys
+
+build_root = sys.argv[1]
+is_root = os.geteuid() == 0
+MAX_SYMLINK_HOPS = 40
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+root_fd = os.open(build_root, dir_flags)
+try:
+    app_fd = os.open("app", dir_flags, dir_fd=root_fd)
+    try:
+        try:
+            os.lstat(".runtime", dir_fd=app_fd)
+            raise SystemExit("Unexpected .runtime path in staged app tree")
+        except FileNotFoundError:
+            pass
+
+        symlink_map = {}
+        all_entries = []
+
+        def check_single_hop_symlink(rel_dir_parts, name, raw_target):
+            if not raw_target or os.path.isabs(raw_target):
+                raise SystemExit(f"Symlink escapes staged tree: {'/'.join((*rel_dir_parts, name))} -> {raw_target}")
+            resolved = list(rel_dir_parts)
+            for comp in pathlib.PurePosixPath(raw_target).parts:
+                if comp in ("", "."):
+                    continue
+                if comp == "..":
+                    if not resolved:
+                        raise SystemExit(f"Symlink escapes staged tree: {'/'.join((*rel_dir_parts, name))} -> {raw_target}")
+                    resolved.pop()
+                else:
+                    resolved.append(comp)
+
+        for rel_root, dirs, files, cur_dir_fd in os.fwalk(top=".", dir_fd=app_fd, topdown=True, follow_symlinks=False):
+            rel_parts = tuple(p for p in pathlib.PurePosixPath(rel_root).parts if p not in ("", "."))
+            if is_root:
+                os.fchown(cur_dir_fd, 0, 0)
+            os.fchmod(cur_dir_fd, 0o755)
+
+            kept_dirs = []
+            for dname in dirs:
+                entry_parts = (*rel_parts, dname)
+                all_entries.append(entry_parts)
+                dst = os.stat(dname, dir_fd=cur_dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(dst.st_mode):
+                    if dst.st_nlink != 1:
+                        raise SystemExit(f"Refusing multi-linked symlink: {rel_root}/{dname}")
+                    raw_target = os.readlink(dname, dir_fd=cur_dir_fd)
+                    check_single_hop_symlink(rel_parts, dname, raw_target)
+                    symlink_map[entry_parts] = raw_target
+                    if is_root:
+                        os.chown(dname, 0, 0, dir_fd=cur_dir_fd, follow_symlinks=False)
+                elif stat.S_ISDIR(dst.st_mode):
+                    kept_dirs.append(dname)
+                else:
+                    raise SystemExit(f"Refusing special directory entry: {rel_root}/{dname}")
+            dirs[:] = kept_dirs
+
+            for fname in files:
+                entry_parts = (*rel_parts, fname)
+                all_entries.append(entry_parts)
+                fst = os.stat(fname, dir_fd=cur_dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(fst.st_mode):
+                    if fst.st_nlink != 1:
+                        raise SystemExit(f"Refusing multi-linked symlink: {rel_root}/{fname}")
+                    raw_target = os.readlink(fname, dir_fd=cur_dir_fd)
+                    check_single_hop_symlink(rel_parts, fname, raw_target)
+                    symlink_map[entry_parts] = raw_target
+                    if is_root:
+                        os.chown(fname, 0, 0, dir_fd=cur_dir_fd, follow_symlinks=False)
+                elif stat.S_ISREG(fst.st_mode):
+                    if fst.st_nlink != 1:
+                        raise SystemExit(f"Refusing multi-linked file: {rel_root}/{fname}")
+                    ffd = os.open(fname, file_flags, dir_fd=cur_dir_fd)
+                    try:
+                        ost = os.fstat(ffd)
+                        if not stat.S_ISREG(ost.st_mode) or ost.st_nlink != 1 or ost.st_ino != fst.st_ino:
+                            raise SystemExit(f"File changed during validation: {rel_root}/{fname}")
+                        if is_root:
+                            os.fchown(ffd, 0, 0)
+                        os.fchmod(ffd, 0o755 if (ost.st_mode & 0o111) else 0o644)
+                    finally:
+                        os.close(ffd)
+                else:
+                    raise SystemExit(f"Refusing special file: {rel_root}/{fname}")
+
+        if symlink_map:
+            for entry_parts in all_entries:
+                for depth in range(1, len(entry_parts)):
+                    if entry_parts[:depth] in symlink_map:
+                        raise SystemExit(
+                            f"Disallowed staged entry traversing symlink ancestor: {'/'.join(entry_parts)}"
+                        )
+
+            for start_parts, start_target in symlink_map.items():
+                cur = list(start_parts[:-1])
+                queue = list(pathlib.PurePosixPath(start_target).parts)
+                hops = 0
+                while queue:
+                    comp = queue.pop(0)
+                    if comp in ("", "."):
+                        continue
+                    if comp == "..":
+                        if not cur:
+                            raise SystemExit(
+                                f"Symlink chain escapes staged tree: {'/'.join(start_parts)} -> {start_target}"
+                            )
+                        cur.pop()
+                        continue
+                    cur.append(comp)
+                    cur_tuple = tuple(cur)
+                    if cur_tuple in symlink_map:
+                        hops += 1
+                        if hops > MAX_SYMLINK_HOPS:
+                            raise SystemExit(
+                                f"Cyclic or overly deep symlink chain in staged tree: {'/'.join(start_parts)} -> {start_target}"
+                            )
+                        cur.pop()
+                        next_target = symlink_map[cur_tuple]
+                        if not next_target or os.path.isabs(next_target):
+                            raise SystemExit(
+                                f"Symlink chain escapes staged tree: {'/'.join(start_parts)} -> {next_target}"
+                            )
+                        queue = list(pathlib.PurePosixPath(next_target).parts) + queue
+    finally:
+        os.close(app_fd)
+finally:
+    os.close(root_fd)
+PYEOF
+
+# Move the root-owned private Node runtime into BUILD_APP_DIR/.runtime and install wrapper
+# that enforces --config /etc/actualbudget/config.json by default.
+mv -T -- "$BUILD_RUNTIME_DIR" "${BUILD_APP_DIR}/.runtime"
+mkdir -p -m 0755 "${BUILD_APP_DIR}/bin"
+cat <<EOF > "${BUILD_APP_DIR}/bin/actual-server"
+#!/bin/sh
+has_config=0
+for arg in "\$@"; do
+    case "\$arg" in
+        --config|--config=*) has_config=1 ;;
+    esac
+done
+if [ "\$has_config" -eq 0 ]; then
+    set -- --config "${APP_CONFIG_JSON}" "\$@"
+fi
+exec "${APP_INSTALL_DIR}/.runtime/bin/node" "${APP_INSTALL_DIR}/node_modules/@actual-app/sync-server/build/bin/actual-server.js" "\$@"
+EOF
+chmod 0755 "${BUILD_APP_DIR}/bin/actual-server"
+if [[ "$(id -u)" -eq 0 ]]; then
+    chown -h 0:0 "${BUILD_APP_DIR}/bin" "${BUILD_APP_DIR}/bin/actual-server"
+fi
+
+# Preserve lazily-recorded APT pre-versions before removing WORK_DIR so post-staging
+# archive rollback can also roll back build-essential/pkg-config if activation fails.
+if [[ "$LAZY_APT_RECORDED" -eq 1 && -n "$LAZY_APT_TX_DIR" ]]; then
+    if [[ -f "${LAZY_APT_TX_DIR}/apt-packages/build-essential" ]]; then
+        LAZY_APT_PRE_BUILD_ESSENTIAL="$(cat -- "${LAZY_APT_TX_DIR}/apt-packages/build-essential")"
+    fi
+    if [[ -f "${LAZY_APT_TX_DIR}/apt-packages/pkg-config" ]]; then
+        LAZY_APT_PRE_PKG_CONFIG="$(cat -- "${LAZY_APT_TX_DIR}/apt-packages/pkg-config")"
+    fi
+    unset AF_TX_DIR
+fi
+
+# Move the prepared app tree to a standalone staging path and clean WORK_DIR and
+# BUILD_ROOT completely BEFORE stage_app_archive replaces our EXIT trap (so if
+# stage_app_archive fails midway, no WORK_DIR/BUILD_ROOT scratch is leaked).
+STAGED_APP_DIR="$(mktemp -d "${APP_INSTALL_PARENT}/.actualbudget-stage.XXXXXX")"
+rmdir "$STAGED_APP_DIR"
+mv -T -- "$BUILD_APP_DIR" "$STAGED_APP_DIR"
+rm -rf -- "$BUILD_ROOT" "$WORK_DIR"
+BUILD_ROOT=""
+WORK_DIR=""
+LAZY_APT_TX_DIR=""
+
+# Activate staged application atomically with rollback snapshots of server-files (DB)
+# and /etc/actualbudget (config).
+# IMPORTANT: stage_app_archive MUST be called as a plain statement (never inside
+# `if !`, `||`, or `&&`) so errexit remains active inside its body.
+report_progress 75 "Activating ${APP_LABEL} ${ACTUAL_VERSION} and snapshotting state..."
+stage_app_archive "$STAGED_APP_DIR" "$APP_INSTALL_DIR" "bin/actual-server" "$APP_SERVER_FILES_DIR" "$SERVICE_NAME" "." "$APP_CONFIG_DIR"
+STAGED_APP_DIR=""
+
+if [[ "$LAZY_APT_RECORDED" -eq 1 && -n "${AF_TX_DIR:-}" && -d "$AF_TX_DIR" && ! -L "$AF_TX_DIR" ]]; then
+    mkdir -p -m 0700 -- "$AF_TX_DIR/apt-packages"
+    [[ -z "$LAZY_APT_PRE_BUILD_ESSENTIAL" ]] || printf '%s\n' "$LAZY_APT_PRE_BUILD_ESSENTIAL" > "$AF_TX_DIR/apt-packages/build-essential"
+    [[ -z "$LAZY_APT_PRE_PKG_CONFIG" ]] || printf '%s\n' "$LAZY_APT_PRE_PKG_CONFIG" > "$AF_TX_DIR/apt-packages/pkg-config"
+fi
+
+# Install a wrapper EXIT trap around rollback_app_archive_update that also verifies
+# post-rollback service stability (ready /health + listener ownership + MainPID unchanged
+# + NRestarts == 0 past RestartSec+startup) and rolls back lazily installed APT packages.
+actualbudget_rollback_hook() {
+    local hook_ok=true
+    if [[ "${LAZY_APT_RECORDED:-0}" -eq 1 ]]; then
+        actualbudget_run_with_closed_fds rollback_apt_packages || hook_ok=false
+    fi
+    [[ -z "${WORK_DIR:-}" || ! -e "${WORK_DIR:-}" ]] || rm -rf -- "$WORK_DIR"
+    [[ -z "${BUILD_ROOT:-}" || ! -e "${BUILD_ROOT:-}" ]] || rm -rf -- "$BUILD_ROOT"
+    [[ -z "${STAGED_APP_DIR:-}" || ! -e "${STAGED_APP_DIR:-}" ]] || rm -rf -- "$STAGED_APP_DIR"
+    [[ "$hook_ok" == true ]]
+}
+AF_ARCHIVE_ROLLBACK_HOOK="actualbudget_rollback_hook"
+
+actualbudget_archive_exit_trap() {
+    local rc="$1"
+    trap - EXIT INT TERM
+    set +e
+    if [[ "${INSTALL_COMMITTED:-false}" == true ]]; then
+        [[ -z "${WORK_DIR:-}" || ! -e "${WORK_DIR:-}" ]] || rm -rf -- "$WORK_DIR"
+        [[ -z "${BUILD_ROOT:-}" || ! -e "${BUILD_ROOT:-}" ]] || rm -rf -- "$BUILD_ROOT"
+        [[ -z "${STAGED_APP_DIR:-}" || ! -e "${STAGED_APP_DIR:-}" ]] || rm -rf -- "$STAGED_APP_DIR"
+        exit "$rc"
+    fi
+    [[ "$rc" -ne 0 ]] || rc=1
+    (
+        rollback_app_archive_update "$rc"
+    )
+    if [[ "${AF_ARCHIVE_STOPPED:-false}" == true && "${AF_ARCHIVE_PREVIOUS:-false}" == true && -n "${AF_ARCHIVE_BACKUP:-}" && ! -e "${AF_ARCHIVE_BACKUP}/.af-archive-pending" ]]; then
+        if ! actualbudget_verify_rollback_service_stable "$AF_ARCHIVE_UNIT"; then
+            touch "${AF_ARCHIVE_BACKUP}/.af-archive-pending" 2>/dev/null || true
+            af_logged systemctl stop -- "$AF_ARCHIVE_UNIT" || true
+            if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+                af_write_failure_receipt "$rc" "rollback" "incomplete_rollback" "Rolled-back ${AF_ARCHIVE_UNIT} did not remain active and stable after restart; recovery backup preserved at ${AF_ARCHIVE_BACKUP} (incomplete-rollback)"
+            else
+                printf 'AF_DIAG_FAILURE={"stage":"rollback","exit_code":%d,"category":"incomplete_rollback","summary":"Rolled-back %s did not remain active and stable after restart; recovery backup preserved at %s (incomplete-rollback)"}\n' "$rc" "$AF_ARCHIVE_UNIT" "${AF_ARCHIVE_BACKUP}" >&2
+            fi
+            print_error "Incomplete rollback: ${AF_ARCHIVE_UNIT} did not remain active and stable after rollback restart; recovery backup preserved at ${AF_ARCHIVE_BACKUP}"
+        fi
+    fi
+    [[ -z "${WORK_DIR:-}" || ! -e "${WORK_DIR:-}" ]] || rm -rf -- "$WORK_DIR"
+    [[ -z "${BUILD_ROOT:-}" || ! -e "${BUILD_ROOT:-}" ]] || rm -rf -- "$BUILD_ROOT"
+    [[ -z "${STAGED_APP_DIR:-}" || ! -e "${STAGED_APP_DIR:-}" ]] || rm -rf -- "$STAGED_APP_DIR"
+    exit "$rc"
+}
+trap 'actualbudget_archive_exit_trap $?' EXIT
+
+# Snapshot ${APP_DATA_DIR}/.migrate as an explicit state path in the archive rollback
+# copy while af-actualbudget.service is stopped (validate: regular file, not symlink,
+# nlink 1; absent-before => removed on rollback).
+MIGRATE_STATE_INDEX="${#AF_ARCHIVE_STATE_PATHS[@]}"
+if ! python3 -I - "$APP_DATA_DIR" "${AF_ARCHIVE_BACKUP}/data-${MIGRATE_STATE_INDEX}" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+data_dir, backup_dst = sys.argv[1], sys.argv[2]
+is_root = os.geteuid() == 0
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(data_dir)
+if not p.is_absolute() or ".." in p.parts:
+    raise SystemExit(f"Unsafe data dir path: {data_dir}")
+
+cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+try:
+    for comp in p.parts[1:]:
+        nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    try:
+        src_fd = os.open(".migrate", file_flags, dir_fd=cur_fd)
+    except FileNotFoundError:
+        sys.exit(0)
+    except OSError as exc:
+        raise SystemExit(f"Refusing unsafe migration ledger {data_dir}/.migrate: {exc}")
+    try:
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing non-regular or multi-linked migration ledger: {data_dir}/.migrate")
+        dst_fd = os.open(backup_dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+        try:
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(dst_fd, view)
+                    view = view[written:]
+            if is_root:
+                os.fchown(dst_fd, st.st_uid, st.st_gid)
+            os.fchmod(dst_fd, stat.S_IMODE(st.st_mode))
+            os.utime(dst_fd, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.fsync(dst_fd)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+finally:
+    os.close(cur_fd)
+PYEOF
+then
+    print_error "Failed to validate/snapshot ${APP_MIGRATE_FILE} for rollback; rolling back."
+    exit 1
+fi
+AF_ARCHIVE_STATE_PATHS+=("$APP_MIGRATE_FILE")
+python3 -I - "${AF_ARCHIVE_BACKUP}/recovery.json" "$APP_INSTALL_DIR" "$SERVICE_NAME" "${AF_ARCHIVE_STATE_PATHS[@]}" <<'PYEOF'
+import json, os, sys
+
+rec_path, dest, unit = sys.argv[1], sys.argv[2], sys.argv[3]
+state_paths = sys.argv[4:]
+tmp_path = rec_path + ".tmp"
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as out:
+        json.dump({"destination": dest, "unit": unit, "state_paths": state_paths}, out)
+        out.flush()
+        os.fsync(out.fileno())
+finally:
+    os.close(fd)
+os.replace(tmp_path, rec_path)
+dir_fd = os.open(os.path.dirname(rec_path) or ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+try:
+    os.fsync(dir_fd)
+finally:
+    os.close(dir_fd)
+PYEOF
+
+# Create a fresh private 0700 WORK_DIR for post-start HTTP probe/auth payloads
+# (cleaned automatically by actualbudget_archive_exit_trap / actualbudget_rollback_hook).
+WORK_DIR="$(mktemp -d "${SCRATCH_ROOT}/af-actualbudget-XXXXXX")"
+chmod 0700 "$WORK_DIR"
+
+queue_app_version "${APP_INSTALL_DIR}/.af-version" "$ACTUAL_VERSION"
+
+# Re-validate service-writable directories after stage_app_archive stopped the unit.
+actualbudget_ensure_dir_nofollow "$APP_DATA_DIR" "$SERVICE_UID" "$SERVICE_GID" 0750
+actualbudget_ensure_dir_nofollow "$APP_SERVER_FILES_DIR" "$SERVICE_UID" "$SERVICE_GID" 0750
+actualbudget_ensure_dir_nofollow "$APP_USER_FILES_DIR" "$SERVICE_UID" "$SERVICE_GID" 0750
+actualbudget_ensure_dir_nofollow "$APP_CONFIG_DIR" 0 "$SERVICE_GID" 0750
+
+# Write or update /etc/actualbudget/actualbudget.env (mode 0600, root:root)
+# preserving operator customizations while applying resolved port/bind/paths.
+report_progress 80 "Configuring ${APP_LABEL} on ${BIND_HOST}:${APP_PORT}..."
+safe_config_python \
+    "$APP_ENV_FILE" \
+    "$APP_PORT" \
+    "$BIND_HOST" \
+    "$APP_DATA_DIR" \
+    "$APP_SERVER_FILES_DIR" \
+    "$APP_USER_FILES_DIR" \
+    "$APP_CONFIG_JSON" <<'PYEOF'
+import sys
+
+(
+    env_path,
+    app_port,
+    bind_host,
+    data_dir,
+    server_files,
+    user_files,
+    config_json,
+) = sys.argv[1:8]
+
+managed = {
+    "NODE_ENV": "production",
+    "ACTUAL_PORT": app_port,
+    "ACTUAL_HOSTNAME": bind_host,
+    "ACTUAL_DATA_DIR": data_dir,
+    "ACTUAL_SERVER_FILES": server_files,
+    "ACTUAL_USER_FILES": user_files,
+    "ACTUAL_CONFIG_PATH": config_json,
+}
+defaults_if_missing = {
+    "ACTUAL_TRUSTED_PROXIES": "127.0.0.1/32,::1/128",
+}
+
+with ManagedConfig(env_path, create_parents=True) as cfg:
+    existing = cfg.read_text(max_bytes=131072) if cfg.metadata is not None else ""
+    out_lines = []
+    seen = set()
+    for raw_line in existing.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            out_lines.append(raw_line)
+            continue
+        key = stripped.split("=", 1)[0].strip()
+        if key in managed:
+            if key not in seen:
+                out_lines.append(f"{key}={managed[key]}")
+                seen.add(key)
+        else:
+            out_lines.append(raw_line)
+            seen.add(key)
+    for key, val in managed.items():
+        if key not in seen:
+            out_lines.append(f"{key}={val}")
+            seen.add(key)
+    for key, val in defaults_if_missing.items():
+        if key not in seen:
+            out_lines.append(f"{key}={val}")
+            seen.add(key)
+    cfg.write_text("\n".join(out_lines).rstrip("\n") + "\n", mode=0o600)
+PYEOF
+actualbudget_chown_file_nofollow "$APP_ENV_FILE" 0 0 0600
+
+# Create an empty operator-extensible /etc/actualbudget/config.json if absent.
+if [[ ! -e "$APP_CONFIG_JSON" && ! -L "$APP_CONFIG_JSON" ]]; then
+    write_config_file "$APP_CONFIG_JSON" 0640 <<'EOF'
+{}
+EOF
+    actualbudget_chown_file_nofollow "$APP_CONFIG_JSON" 0 "$SERVICE_GID" 0640
+elif [[ -L "$APP_CONFIG_JSON" ]]; then
+    print_error "Refusing symlinked config file: ${APP_CONFIG_JSON}"
+    exit 1
+fi
+
+# Offline password rotation (when rotation was explicitly requested on existing DB
+# and AF_ACTUALBUDGET_CURRENT_PASS was not supplied for HTTP /account/change-password).
+# Runs while af-actualbudget is stopped and account.sqlite is snapshotted for rollback.
+# Password is piped over stdin (bash builtin printf -> fd 0), never on argv/env/disk.
+actualbudget_rotate_offline() {
+    printf '%s' "$ACTUAL_TARGET_PASS" | (
+        actualbudget_close_extra_fds
+        cd "$APP_DATA_DIR"
+        exec runuser -u "$SERVICE_USER" -- env -i \
+            "PATH=${APP_INSTALL_DIR}/.runtime/bin:/usr/local/bin:/usr/bin:/bin" \
+            "LC_ALL=C" \
+            "${APP_INSTALL_DIR}/.runtime/bin/node" -e '
+const fs = require("node:fs");
+const dbPath = process.argv[1];
+const pkgDir = process.argv[2];
+const newPassword = fs.readFileSync(0, "utf8");
+if (!newPassword) { process.stderr.write("Empty password\n"); process.exit(1); }
+const argon2 = require(require.resolve("argon2", { paths: [pkgDir] }));
+const Database = require(require.resolve("better-sqlite3", { paths: [pkgDir] }));
+(async () => {
+  const hash = await argon2.hash(newPassword, {
+    type: argon2.argon2id,
+    memoryCost: 47104,
+    timeCost: 1,
+    parallelism: 1,
+  });
+  const db = new Database(dbPath);
+  try {
+    const rows = db.prepare("SELECT method FROM auth").all();
+    const methods = rows.map((r) => r.method);
+    if (methods.some((m) => m !== "password")) {
+      process.stderr.write("Refusing offline password rotation on non-password-only auth DB (" + methods.join(",") + ")\n");
+      process.exit(2);
+    }
+    const tx = db.transaction(() => {
+      if (methods.length === 0) {
+        db.prepare(
+          "INSERT INTO auth (method, display_name, extra_data, active) VALUES (?, ?, ?, 1)"
+        ).run("password", "Password", hash);
+      } else {
+        db.prepare("UPDATE auth SET extra_data = ?, active = 1 WHERE method = ?").run(hash, "password");
+      }
+      db.prepare("DELETE FROM sessions WHERE auth_method = ?").run("password");
+      try {
+        db.prepare("DELETE FROM api_keys WHERE user_id IN (SELECT id FROM users WHERE user_name = ?)").run("");
+      } catch (_) {}
+    });
+    tx();
+  } finally {
+    db.close();
+  }
+})().catch((err) => { process.stderr.write(String(err) + "\n"); process.exit(1); });
+' "$APP_ACCOUNT_DB" "${APP_INSTALL_DIR}/node_modules/@actual-app/sync-server"
+    )
+}
+
+if [[ "$DO_ROTATE" -eq 1 && -z "$CALLER_CURRENT_PASS" ]]; then
+    log_info "Rotating ${APP_LABEL} server password offline before restarting service..."
+    ROTATE_RC=0
+    af_logged actualbudget_rotate_offline || ROTATE_RC=$?
+    if [[ "$ROTATE_RC" -ne 0 ]]; then
+        print_error "Failed to rotate ${APP_LABEL} server password offline; rolling back."
+        exit 1
+    fi
+fi
+
+# Write hardened systemd unit with read-only WorkingDirectory=/opt/actualbudget
+# and explicit --config /etc/actualbudget/config.json.
+write_config_file "$UNIT_PATH" 0644 <<EOF
+[Unit]
+Description=${APP_LABEL} Sync Server (AetherFlow Managed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${APP_INSTALL_DIR}
+EnvironmentFile=${APP_ENV_FILE}
+ExecStartPre=/usr/bin/test -f ${APP_CONFIG_JSON}
+ExecStart=${APP_INSTALL_DIR}/bin/actual-server --config ${APP_CONFIG_JSON}
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=${APP_DATA_DIR}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Verify no foreign process grabbed the port before starting our service (3-state).
+_start_listen_rc=0
+actualbudget_port_has_listener "$APP_PORT" "$PROBE_IP" || _start_listen_rc=$?
+if [[ "$_start_listen_rc" -eq 0 ]]; then
+    print_error "Refusing to start ${SERVICE_NAME}.service: a foreign listener is already bound to ${PROBE_IP}:${APP_PORT}; rolling back."
+    exit 1
+elif [[ "$_start_listen_rc" -ne 1 ]]; then
+    print_error "Refusing to start ${SERVICE_NAME}.service: unable to inspect active TCP listeners for ${PROBE_IP}:${APP_PORT}; rolling back."
+    exit 1
+fi
+
+af_logged systemctl daemon-reload
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl restart "$SERVICE_NAME"
+
+READINESS_URL="http://${PROBE_URL_HOST}:${APP_PORT}/health"
+report_progress 90 "Waiting for ${APP_LABEL} readiness on ${PROBE_URL_HOST}:${APP_PORT}..."
+AF_EMIT_READINESS_RECORD=0 wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READINESS_URL" "$READINESS_ATTEMPTS"
+
+# Mandatory strict listener-ownership verification BEFORE trusting live HTTP responses
+# or sending any credential over TCP (all bind addresses, passing PROBE_IP).
+if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$APP_PORT" "$PROBE_IP"; then
+    print_error "Refusing ${APP_LABEL} readiness/auth check: listener on ${PROBE_IP}:${APP_PORT} is not exclusively owned by ${SERVICE_NAME}.service (foreign listener detected); rolling back."
+    exit 1
+fi
+
+# Verify /health returns JSON {"status":"UP"}
+HEALTH_BODY_FILE="${WORK_DIR}/health.json"
+if ! curl --disable --noproxy '*' -fsS --connect-timeout 2 --max-time 5 \
+    "http://${PROBE_URL_HOST}:${APP_PORT}/health" -o "$HEALTH_BODY_FILE" 2>/dev/null; then
+    print_error "${APP_LABEL} /health probe failed; rolling back."
+    exit 1
+fi
+if ! python3 -I - "$HEALTH_BODY_FILE" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict) or data.get("status") != "UP":
+    raise SystemExit(1)
+PYEOF
+then
+    print_error "${APP_LABEL} /health did not report status=UP; rolling back."
+    exit 1
+fi
+
+# Query GET /account/needs-bootstrap on EVERY start (install, update, reinstall)
+# as an account DB health check and to detect unbootstrapped retained databases.
+NEEDS_BOOT_FILE="${WORK_DIR}/needs-bootstrap.json"
+if ! curl --disable --noproxy '*' -fsS --connect-timeout 2 --max-time 10 \
+    "http://${PROBE_URL_HOST}:${APP_PORT}/account/needs-bootstrap" -o "$NEEDS_BOOT_FILE" 2>/dev/null; then
+    print_error "Failed to query ${APP_LABEL} /account/needs-bootstrap (account DB health check failed); rolling back."
+    exit 1
+fi
+BOOTSTRAPPED_BEFORE="$(python3 -I - "$NEEDS_BOOT_FILE" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+if not isinstance(doc, dict) or doc.get("status") != "ok" or not isinstance(doc.get("data"), dict):
+    raise SystemExit("Invalid /account/needs-bootstrap response")
+val = doc["data"].get("bootstrapped")
+if not isinstance(val, bool):
+    raise SystemExit("Missing boolean bootstrapped field")
+print("true" if val else "false")
+PYEOF
+)"
+
+# Helper to perform HTTP /account/bootstrap by streaming the JSON payload directly
+# to curl on stdin (`--data-binary @-`, never writing password bytes to disk),
+# after strict listener-ownership re-verification immediately before transmission.
+actualbudget_http_bootstrap() {
+    local seed_pw="$1"
+    if [[ "$seed_pw" == *$'\n'* || "$seed_pw" == *$'\r'* ]]; then
+        print_error "Actual Budget server password cannot contain newline characters; rolling back."
+        return 1
+    fi
+    local bootstrap_resp_file="${WORK_DIR}/bootstrap-resp.json"
+
+    if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$APP_PORT" "$PROBE_IP"; then
+        print_error "Refusing ${APP_LABEL} password bootstrap: listener on ${PROBE_IP}:${APP_PORT} is not exclusively owned by ${SERVICE_NAME}.service; rolling back."
+        return 1
+    fi
+
+    local boot_http_code=""
+    boot_http_code="$(printf '%s' "$seed_pw" \
+        | python3 -I -c 'import json, sys; sys.stdout.write(json.dumps({"password": sys.stdin.read()}))' \
+        | curl --disable --noproxy '*' -sS --connect-timeout 2 --max-time 15 \
+            -X POST \
+            -H "Content-Type: application/json" \
+            --data-binary @- \
+            -o "$bootstrap_resp_file" \
+            -w '%{http_code}' \
+            "http://${PROBE_URL_HOST}:${APP_PORT}/account/bootstrap" 2>/dev/null || true)"
+
+    if [[ "$boot_http_code" != "200" ]] || ! python3 -I - "$bootstrap_resp_file" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+if not isinstance(doc, dict) or doc.get("status") != "ok":
+    raise SystemExit(1)
+PYEOF
+    then
+        rm -f -- "$bootstrap_resp_file"
+        print_error "${APP_LABEL} /account/bootstrap failed (HTTP ${boot_http_code:-error}); rolling back."
+        return 1
+    fi
+    rm -f -- "$bootstrap_resp_file"
+
+    if ! curl --disable --noproxy '*' -fsS --connect-timeout 2 --max-time 10 \
+        "http://${PROBE_URL_HOST}:${APP_PORT}/account/needs-bootstrap" -o "$NEEDS_BOOT_FILE" 2>/dev/null; then
+        print_error "Failed to verify ${APP_LABEL} bootstrap state; rolling back."
+        return 1
+    fi
+    local bootstrapped_after=""
+    bootstrapped_after="$(python3 -I - "$NEEDS_BOOT_FILE" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+if not isinstance(doc, dict) or doc.get("status") != "ok" or not isinstance(doc.get("data"), dict):
+    raise SystemExit("Invalid /account/needs-bootstrap response")
+print("true" if doc["data"].get("bootstrapped") is True else "false")
+PYEOF
+)"
+    if [[ "$bootstrapped_after" != "true" ]]; then
+        print_error "${APP_LABEL} /account/needs-bootstrap still reports unbootstrapped after seeding; rolling back."
+        return 1
+    fi
+    return 0
+}
+
+RETAINED_BOOTSTRAPPED_NOW=0
+if [[ "$EXISTING_ACCOUNT_DB" -eq 0 ]]; then
+    if [[ "$DO_BOOTSTRAP" -eq 1 ]]; then
+        if [[ "$BOOTSTRAPPED_BEFORE" == "true" ]]; then
+            print_error "${APP_LABEL} reported already bootstrapped on a fresh install; refusing to continue and rolling back."
+            exit 1
+        fi
+        actualbudget_http_bootstrap "$ACTUAL_TARGET_PASS"
+        log_info "${APP_LABEL} initial server password bootstrapped and verified."
+    fi
+else
+    if [[ "$BOOTSTRAPPED_BEFORE" == "false" ]]; then
+        # Retained/existing account DB is still unbootstrapped: bootstrap with
+        # available credentials, or fail closed unless AF_ACTUALBUDGET_ALLOW_OPEN_SETUP=1.
+        _retained_seed_pw=""
+        if [[ "$DO_ROTATE" -eq 1 && -n "$ACTUAL_TARGET_PASS" ]]; then
+            _retained_seed_pw="$ACTUAL_TARGET_PASS"
+        elif [[ -n "$AVAILABLE_BOOTSTRAP_PASS" ]]; then
+            _retained_seed_pw="$AVAILABLE_BOOTSTRAP_PASS"
+        fi
+        if [[ -n "$_retained_seed_pw" ]]; then
+            actualbudget_http_bootstrap "$_retained_seed_pw"
+            _retained_seed_pw=""
+            RETAINED_BOOTSTRAPPED_NOW=1
+            log_info "${APP_LABEL} unbootstrapped retained database bootstrapped and verified."
+        elif [[ "$ALLOW_OPEN_SETUP" == true ]]; then
+            print_warn "${APP_LABEL} retained database is unbootstrapped; AF_ACTUALBUDGET_ALLOW_OPEN_SETUP=1 is set, leaving initial setup open for the web UI."
+        else
+            print_error "${APP_LABEL} retained database is unbootstrapped and no credentials are available to bootstrap it. Supply MASTER_PASS, AF_PASS, AF_CONFIG_PASS, or pre-existing master credentials, or set AF_ACTUALBUDGET_ALLOW_OPEN_SETUP=1; rolling back."
+            exit 1
+        fi
+    fi
+fi
+
+# Online password rotation via HTTP API when caller supplied AF_ACTUALBUDGET_CURRENT_PASS
+# (skipped if an unbootstrapped retained DB was just bootstrapped directly to ACTUAL_TARGET_PASS).
+# Password JSON payloads are streamed directly to curl on stdin (`--data-binary @-`).
+if [[ "$DO_ROTATE" -eq 1 && -n "$CALLER_CURRENT_PASS" && "$RETAINED_BOOTSTRAPPED_NOW" -eq 0 ]]; then
+    if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$APP_PORT" "$PROBE_IP"; then
+        print_error "Refusing ${APP_LABEL} password rotation: listener on ${PROBE_IP}:${APP_PORT} is not exclusively owned by ${SERVICE_NAME}.service; rolling back."
+        exit 1
+    fi
+
+    LOGIN_RESP_FILE="${WORK_DIR}/login-resp.json"
+    CHPASS_RESP_FILE="${WORK_DIR}/chpass-resp.json"
+    CHPASS_CFG_FILE="${WORK_DIR}/chpass-curl.cfg"
+
+    LOGIN_CODE="$(printf '%s' "$CALLER_CURRENT_PASS" \
+        | python3 -I -c 'import json, sys; sys.stdout.write(json.dumps({"loginMethod": "password", "password": sys.stdin.read()}))' \
+        | curl --disable --noproxy '*' -sS --connect-timeout 2 --max-time 15 \
+            -X POST -H "Content-Type: application/json" \
+            --data-binary @- \
+            -o "$LOGIN_RESP_FILE" -w '%{http_code}' \
+            "http://${PROBE_URL_HOST}:${APP_PORT}/account/login" 2>/dev/null || true)"
+
+    if [[ "$LOGIN_CODE" != "200" ]] || ! python3 -I - "$LOGIN_RESP_FILE" "$CHPASS_CFG_FILE" <<'PYEOF'
+import json, os, sys
+resp_path, cfg_path = sys.argv[1], sys.argv[2]
+with open(resp_path, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+token = (doc.get("data") or {}).get("token") if isinstance(doc, dict) and doc.get("status") == "ok" else None
+if not isinstance(token, str) or not token or any(ch in token for ch in '\r\n"\\'):
+    raise SystemExit(1)
+fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as out:
+        out.write(f'header = "x-actual-token: {token}"\n')
+        out.flush()
+finally:
+    os.close(fd)
+PYEOF
+    then
+        rm -f -- "$LOGIN_RESP_FILE" "$CHPASS_CFG_FILE"
+        print_error "${APP_LABEL} login failed during password rotation (HTTP ${LOGIN_CODE:-error}); rolling back."
+        exit 1
+    fi
+    rm -f -- "$LOGIN_RESP_FILE"
+
+    CHPASS_CODE="$(printf '%s\n%s' "$ACTUAL_TARGET_PASS" "$CALLER_CURRENT_PASS" \
+        | python3 -I -c 'import json, sys; new_pw, cur_pw = sys.stdin.read().split("\n", 1); sys.stdout.write(json.dumps({"password": new_pw, "currentPassword": cur_pw}))' \
+        | curl --disable --noproxy '*' -sS --connect-timeout 2 --max-time 15 \
+            -K "$CHPASS_CFG_FILE" \
+            -X POST -H "Content-Type: application/json" \
+            --data-binary @- \
+            -o "$CHPASS_RESP_FILE" -w '%{http_code}' \
+            "http://${PROBE_URL_HOST}:${APP_PORT}/account/change-password" 2>/dev/null || true)"
+    rm -f -- "$CHPASS_CFG_FILE"
+
+    if [[ "$CHPASS_CODE" != "200" ]] || ! python3 -I - "$CHPASS_RESP_FILE" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+if not isinstance(doc, dict) or doc.get("status") != "ok":
+    raise SystemExit(1)
+PYEOF
+    then
+        rm -f -- "$CHPASS_RESP_FILE"
+        print_error "${APP_LABEL} /account/change-password failed (HTTP ${CHPASS_CODE:-error}); rolling back."
+        exit 1
+    fi
+    rm -f -- "$CHPASS_RESP_FILE"
+    log_info "${APP_LABEL} server password rotated via HTTP API."
+fi
+
+ACTUAL_TARGET_PASS=""
+AVAILABLE_BOOTSTRAP_PASS=""
+CALLER_CURRENT_PASS=""
+
+# Re-verify strict listener ownership BEFORE finish_app_archive_update (so we never
+# prune old backups or emit readiness records for a foreign listener).
+if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$APP_PORT" "$PROBE_IP"; then
+    print_error "Refusing to finalize ${APP_LABEL} archive update: listener on ${PROBE_IP}:${APP_PORT} is not exclusively owned by ${SERVICE_NAME}.service (foreign listener detected); rolling back."
+    exit 1
+fi
+
+# Finalize archive transaction (emits readiness record and prunes old backups).
+finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READINESS_URL"
+
+# Re-verify strict listener ownership right before publishing version receipt and lock.
+if ! af_listener_owned_by_unit "${SERVICE_NAME}.service" "$APP_PORT" "$PROBE_IP"; then
+    print_error "Refusing to finalize ${APP_LABEL} install: listener on ${PROBE_IP}:${APP_PORT} is not exclusively owned by ${SERVICE_NAME}.service (foreign listener detected); rolling back."
+    exit 1
+fi
+
+commit_app_versions
+if [[ "${LAZY_APT_RECORDED:-0}" -eq 1 ]] && declare -F clear_apt_reinstall_markers >/dev/null 2>&1; then
+    clear_apt_reinstall_markers || true
+fi
+write_lock "$PACKAGE_NAME"
+
+rm -rf -- "$WORK_DIR"
+WORK_DIR=""
+
+report_progress 100 "${APP_LABEL} ${ACTUAL_VERSION} installed and verified on ${BIND_HOST}:${APP_PORT}."
+log_info "${APP_LABEL} ${ACTUAL_VERSION} ${AF_PACKAGE_ACTION} complete."

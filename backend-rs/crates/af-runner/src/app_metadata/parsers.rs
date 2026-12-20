@@ -26,7 +26,7 @@ pub(crate) fn app_metadata_users(logical: &Path) -> Vec<String> {
     if let Ok(path) = logical.strip_prefix("/var/www") {
         if matches!(
             path.iter().next().and_then(|name| name.to_str()),
-            Some("organizr" | "nextcloud" | "rutorrent")
+            Some("organizr" | "nextcloud" | "rutorrent" | "bookstack")
         ) {
             return vec!["www-data".into()];
         }

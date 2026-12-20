@@ -147,6 +147,40 @@ pub(crate) fn resolve_canonical_service_id_with_catalog(
         "af-outlinevpn" => "outlinevpn".to_string(),
         "af-gitea-pages" => "gitea-pages".to_string(),
         "af-mchub" => "mchub".to_string(),
+        "af-ntfy" => "ntfy".to_string(),
+        "af-gokapi" => "gokapi".to_string(),
+        "af-memos" => "memos".to_string(),
+        "af-miniflux" => "miniflux".to_string(),
+        "af-vikunja" => "vikunja".to_string(),
+        "af-ollama" => "ollama".to_string(),
+        "af-open-webui" => "open-webui".to_string(),
+        "af-photoprism" => "photoprism".to_string(),
+        "af-code-server" => "code-server".to_string(),
+        "af-metube" => "metube".to_string(),
+        "af-komga" => "komga".to_string(),
+        "af-kapowarr" => "kapowarr".to_string(),
+        "af-houndarr" => "houndarr".to_string(),
+        "af-bitmagnet" => "bitmagnet".to_string(),
+        "af-copyparty" => "copyparty".to_string(),
+        "af-stirling-pdf" => "stirling-pdf".to_string(),
+        "coolwsd" => "collabora".to_string(),
+        "af-readeck" => "readeck".to_string(),
+        "af-opengist" => "opengist".to_string(),
+        "af-homebox" => "homebox".to_string(),
+        "af-actualbudget" => "actualbudget".to_string(),
+        "af-changedetection" => "changedetection".to_string(),
+        "af-dagu" => "dagu".to_string(),
+        "af-olivetin" => "olivetin".to_string(),
+        "af-glance" => "glance".to_string(),
+        "mumble-server" => "mumble".to_string(),
+        "af-tuwunel" => "tuwunel".to_string(),
+        "af-kiwix" => "kiwix".to_string(),
+        "af-mediamtx" => "mediamtx".to_string(),
+        "af-owncast" => "owncast".to_string(),
+        "af-goaccess" => "goaccess".to_string(),
+        "af-radicale" => "radicale".to_string(),
+        "af-nodered" => "nodered".to_string(),
+        "af-sshwifty" => "sshwifty".to_string(),
         "deluged" | "deluge-web" => "deluge".to_string(),
         "paperless" | "paperless-webserver" | "paperless-worker" | "paperless-scheduler" => {
             "paperless-ngx".to_string()
@@ -221,6 +255,15 @@ pub fn service_bind_scope_for_id(clean: &str) -> &'static str {
         | "pyload" | "qui" | "radarr" | "rclone" | "readarr" | "rutorrent" | "sabnzbd"
         | "scrutiny" | "seedcross" | "sonarr" | "syncthing" | "tautulli" | "thelounge"
         | "threadfin" | "transmission" | "unmanic" | "vaultwarden" | "znc" => "loopback",
+        "ntfy" | "gokapi" | "memos" | "miniflux" | "vikunja" | "ollama" | "open-webui"
+        | "photoprism" | "code-server" | "metube" => "loopback",
+        "komga" | "kapowarr" | "houndarr" | "bitmagnet" | "copyparty" | "stirling-pdf"
+        | "collabora" | "readeck" | "opengist" | "homebox" | "actualbudget"
+        | "changedetection" | "dagu" | "olivetin" | "glance" | "tuwunel" | "pufferpanel" => {
+            "loopback"
+        }
+        "kiwix" | "mediamtx" | "owncast" | "goaccess" | "bookstack" | "radicale" | "nodered"
+        | "sshwifty" => "loopback",
         _ => "network",
     }
 }
@@ -244,7 +287,7 @@ pub fn resolve_service_control_scope(target: &str) -> &'static str {
 }
 
 pub(crate) fn service_control_scope_for_id(clean: &str) -> &'static str {
-    if matches!(clean, "nextcloud" | "rutorrent" | "organizr") {
+    if matches!(clean, "nextcloud" | "rutorrent" | "organizr" | "bookstack") {
         "shared-vhost"
     } else {
         "service"
@@ -532,6 +575,41 @@ pub(crate) fn resolve_service_units_with_catalog(target: &str, catalog: &[Packag
         "outlinevpn" | "af-outlinevpn" => vec!["af-outlinevpn".to_string()],
         "gitea-pages" | "af-gitea-pages" => vec!["af-gitea-pages".to_string()],
         "mchub" | "af-mchub" => vec!["af-mchub".to_string()],
+        "ntfy" | "af-ntfy" => vec!["af-ntfy".to_string()],
+        "gokapi" | "af-gokapi" => vec!["af-gokapi".to_string()],
+        "memos" | "af-memos" => vec!["af-memos".to_string()],
+        "miniflux" | "af-miniflux" => vec!["af-miniflux".to_string()],
+        "vikunja" | "af-vikunja" => vec!["af-vikunja".to_string()],
+        "ollama" | "af-ollama" => vec!["af-ollama".to_string()],
+        "open-webui" | "af-open-webui" => vec!["af-open-webui".to_string()],
+        "photoprism" | "af-photoprism" => vec!["af-photoprism".to_string()],
+        "code-server" | "af-code-server" => vec!["af-code-server".to_string()],
+        "metube" | "af-metube" => vec!["af-metube".to_string()],
+        "komga" | "af-komga" => vec!["af-komga".to_string()],
+        "kapowarr" | "af-kapowarr" => vec!["af-kapowarr".to_string()],
+        "houndarr" | "af-houndarr" => vec!["af-houndarr".to_string()],
+        "bitmagnet" | "af-bitmagnet" => vec!["af-bitmagnet".to_string()],
+        "copyparty" | "af-copyparty" => vec!["af-copyparty".to_string()],
+        "stirling-pdf" | "af-stirling-pdf" => vec!["af-stirling-pdf".to_string()],
+        "collabora" | "coolwsd" => vec!["coolwsd".to_string()],
+        "readeck" | "af-readeck" => vec!["af-readeck".to_string()],
+        "opengist" | "af-opengist" => vec!["af-opengist".to_string()],
+        "homebox" | "af-homebox" => vec!["af-homebox".to_string()],
+        "actualbudget" | "af-actualbudget" => vec!["af-actualbudget".to_string()],
+        "changedetection" | "af-changedetection" => vec!["af-changedetection".to_string()],
+        "dagu" | "af-dagu" => vec!["af-dagu".to_string()],
+        "olivetin" | "af-olivetin" => vec!["af-olivetin".to_string()],
+        "glance" | "af-glance" => vec!["af-glance".to_string()],
+        "mumble" | "mumble-server" => vec!["mumble-server".to_string()],
+        "tuwunel" | "af-tuwunel" => vec!["af-tuwunel".to_string()],
+        "pufferpanel" => vec!["pufferpanel".to_string()],
+        "kiwix" | "af-kiwix" => vec!["af-kiwix".to_string()],
+        "mediamtx" | "af-mediamtx" => vec!["af-mediamtx".to_string()],
+        "owncast" | "af-owncast" => vec!["af-owncast".to_string()],
+        "goaccess" | "af-goaccess" => vec!["af-goaccess".to_string()],
+        "radicale" | "af-radicale" => vec!["af-radicale".to_string()],
+        "nodered" | "af-nodered" => vec!["af-nodered".to_string()],
+        "sshwifty" | "af-sshwifty" => vec!["af-sshwifty".to_string()],
         "mysql" | "mariadb" => vec!["mariadb".to_string()],
         "nfs" | "nfs-server" | "nfs-kernel-server" => vec!["nfs-kernel-server".to_string()],
         "samba" | "smbd" => vec!["smbd".to_string()],

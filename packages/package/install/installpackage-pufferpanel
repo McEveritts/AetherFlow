@@ -1,0 +1,4138 @@
+#!/bin/bash
+#
+# [AetherFlow Install Script - PufferPanel]
+# Native bare-metal installer/updater for PufferPanel v3 (Go single-binary .deb
+# from https://github.com/pufferpanel/pufferpanel).
+#
+# Security & Architecture Notes:
+# - Native host processes ONLY: never installs or enables Docker/Podman/OCI.
+# - Pre-seeds /etc/pufferpanel/config.json on loopback (127.0.0.1:<APP_PORT>)
+#   and runtime-masks pufferpanel.service BEFORE apt-get installs the .deb so
+#   the stock 0.0.0.0:8080 listener is never exposed, even briefly.
+# - Binds SFTP to 127.0.0.1:5657 by default; opt-in AF_PUFFERPANEL_EXPOSE_SFTP=1
+#   binds 0.0.0.0:<SFTP_PORT> and syncs firewall rules AFTER readiness and
+#   listener-ownership verification (rolled back on failure).
+# - Disables open self-registration (panel.registrationEnabled=false) by default.
+# - Because native game servers run as the pufferpanel user and can read
+#   /var/lib/pufferpanel/database.db, fresh installs generate an independent
+#   random admin password stored root:root 0600 at
+#   /etc/aetherflow-pufferpanel/initial-admin-credentials rather than reusing
+#   AetherFlow MASTER_PASS (opt-in AF_PUFFERPANEL_USE_MASTER_PASSWORD=1).
+# - Password hashing and DB writes stream secrets over in-memory pipes (never
+#   argv, env, or plaintext temp files on disk).
+# - Snapshots /etc/pufferpanel, configured SQLite DB (+ -wal/-shm/-journal),
+#   drop-in, and lock into a private recovery directory, and caches the
+#   installed .deb under /var/backups/aetherflow-pufferpanel after write_lock.
+#
+set -euo pipefail
+umask 077
+
+# Capture caller-supplied credentials into guaranteed non-exported shell variables
+# and whether a host master-creds file pre-existed BEFORE sourcing common.sh
+# (which invokes load_master_credentials at source time and may synthesize a
+# random password when absent).
+_AF_TMP_MASTER_USER="${MASTER_USER:-}"
+_AF_TMP_MASTER_PASS="${MASTER_PASS:-}"
+_AF_TMP_CONFIG_USER="${AF_CONFIG_USER:-}"
+_AF_TMP_CONFIG_PASS="${AF_CONFIG_PASS:-}"
+_AF_TMP_AF_PASS="${AF_PASS:-}"
+unset CALLER_MASTER_USER CALLER_MASTER_PASS CALLER_CONFIG_USER CALLER_CONFIG_PASS CALLER_AF_PASS
+CALLER_MASTER_USER="$_AF_TMP_MASTER_USER"
+CALLER_MASTER_PASS="$_AF_TMP_MASTER_PASS"
+CALLER_CONFIG_USER="$_AF_TMP_CONFIG_USER"
+CALLER_CONFIG_PASS="$_AF_TMP_CONFIG_PASS"
+CALLER_AF_PASS="$_AF_TMP_AF_PASS"
+unset _AF_TMP_MASTER_USER _AF_TMP_MASTER_PASS _AF_TMP_CONFIG_USER _AF_TMP_CONFIG_PASS _AF_TMP_AF_PASS
+
+_AF_MASTER_CREDS_PREEXISTED=0
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
+    _AF_MASTER_CREDS_PREEXISTED=1
+fi
+unset _AF_PRIMARY_CREDS_FILE
+
+# Strip caller secret env vars that common.sh does not need BEFORE sourcing common.sh,
+# and defer common.sh's python3 logfile init until right after we strip MASTER_PASS/MASTER_HA1.
+unset AF_CONFIG_PASS AF_PASS
+
+_PREV_AF_SKIP_COMMON_INIT="${AF_SKIP_COMMON_INIT:-}"
+AF_SKIP_COMMON_INIT=1
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=../../common.sh
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+if [[ -n "$_PREV_AF_SKIP_COMMON_INIT" ]]; then
+    AF_SKIP_COMMON_INIT="$_PREV_AF_SKIP_COMMON_INIT"
+else
+    unset AF_SKIP_COMMON_INIT
+fi
+unset _PREV_AF_SKIP_COMMON_INIT
+
+# Capture loaded master credentials into guaranteed non-exported shell variables and
+# immediately strip secret env vars so NO child process (python3, curl, apt,
+# maintainer scripts, pufferpanel, htpasswd) can inherit them.
+_AF_TMP_LOADED_USER="${MASTER_USER:-}"
+_AF_TMP_LOADED_PASS="${MASTER_PASS:-}"
+unset _LOADED_MASTER_USER _LOADED_MASTER_PASS
+_LOADED_MASTER_USER="$_AF_TMP_LOADED_USER"
+_LOADED_MASTER_PASS="$_AF_TMP_LOADED_PASS"
+unset _AF_TMP_LOADED_USER _AF_TMP_LOADED_PASS MASTER_PASS MASTER_HA1 AF_CONFIG_PASS AF_PASS
+
+if [[ "${AF_SKIP_COMMON_INIT:-0}" != "1" ]] && declare -F af_ensure_lock_dir >/dev/null 2>&1; then
+    af_ensure_lock_dir "$LOCK_DIR"
+fi
+
+PACKAGE_NAME="pufferpanel"
+APP_LABEL="PufferPanel"
+SERVICE_NAME="pufferpanel"
+SERVICE_UNIT="${SERVICE_NAME}.service"
+APP_USER="pufferpanel"
+DEFAULT_PORT="8466"
+DEFAULT_SFTP_PORT="5657"
+GITHUB_REPOSITORY="pufferpanel/pufferpanel"
+FALLBACK_VERSION="3.0.9"
+FALLBACK_SHA256_AMD64="ae6b74b00c0383a3f0f9fb81a99b37bb64e3028288d46b39617ff6945bc01379"
+FALLBACK_SHA256_ARM64="e1cdb8a983d88d7aead2d28dde50e898b74722c3c38e11556492684719f267b8"
+
+CONFIG_DIR="/etc/pufferpanel"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+DATA_DIR="/var/lib/pufferpanel"
+DEFAULT_DB_FILE="${DATA_DIR}/database.db"
+DB_DIALECT="sqlite3"
+DB_IS_SQLITE=true
+DB_FILE="$DEFAULT_DB_FILE"
+DB_DIR="$DATA_DIR"
+LOG_DIR="/var/log/pufferpanel"
+WEB_DIR="/var/www/pufferpanel"
+DEB_BACKUP_DIR="/var/backups/aetherflow-pufferpanel"
+DEB_BACKUP_FILE="${DEB_BACKUP_DIR}/installed.deb"
+DEB_BACKUP_META="${DEB_BACKUP_DIR}/installed.version"
+DROPIN_DIR="/etc/systemd/system/${SERVICE_UNIT}.d"
+HARDENING_DROPIN="${DROPIN_DIR}/20-aetherflow.conf"
+INITIAL_CREDS_DIR="/etc/aetherflow-pufferpanel"
+INITIAL_CREDS_FILE="${INITIAL_CREDS_DIR}/initial-admin-credentials"
+APPARMOR_DIR="/etc/apparmor.d"
+APPARMOR_PROFILE="${APPARMOR_DIR}/pufferpanel"
+# Keep the version receipt root-owned OUTSIDE pufferpanel-writable trees so
+# compromised game servers cannot tamper with .af-version to block updates.
+VERSION_RECEIPT="${INITIAL_CREDS_DIR}/.af-version"
+
+export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+to_lower_ascii() {
+    local LC_ALL=C
+    printf '%s' "${1,,}"
+}
+
+emit_failure_receipt() {
+    local rc="$1" stage="$2" category="$3" summary="$4"
+    if declare -F af_write_failure_receipt >/dev/null 2>&1; then
+        af_write_failure_receipt "$rc" "$stage" "$category" "$summary"
+    fi
+}
+
+apt_lock_timeout_value() {
+    local raw="${DPKG_LOCK_TIMEOUT:-120}"
+    if [[ "$raw" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$raw"
+    else
+        printf '120\n'
+    fi
+}
+
+require_root
+
+ACTION="${AF_PACKAGE_ACTION:-install}"
+case "$ACTION" in
+    install|update|reinstall) ;;
+    *)
+        print_error "Unsupported AF_PACKAGE_ACTION: ${ACTION} (expected install, update, or reinstall)."
+        exit 1
+        ;;
+esac
+
+report_progress 0 "Starting ${APP_LABEL} ${ACTION}..."
+
+# Normalize AF_TARGET_VERSION once at entry (stripping leading v/V/release- etc.)
+# so both GitHub tag lookup and APT/Debian version checks see a valid Debian version.
+RAW_TARGET_VERSION="${AF_TARGET_VERSION:-}"
+if [[ -n "$RAW_TARGET_VERSION" ]]; then
+    _norm_target="$(af_strip_version_prefix "$RAW_TARGET_VERSION")"
+    if [[ -z "$_norm_target" || ! "$_norm_target" =~ ^[0-9]+(\.[0-9]+)+([A-Za-z0-9.+~-]*)$ || "$_norm_target" == *..* || "$_norm_target" == *- ]]; then
+        print_error "Invalid AF_TARGET_VERSION for ${APP_LABEL}: ${RAW_TARGET_VERSION}"
+        emit_failure_receipt 1 "preflight" "invalid_target_version" "Invalid AF_TARGET_VERSION for ${APP_LABEL}: ${RAW_TARGET_VERSION}"
+        exit 1
+    fi
+    AF_TARGET_VERSION="$_norm_target"
+    export AF_TARGET_VERSION
+    unset _norm_target
+fi
+
+READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-30}"
+if [[ ! "$READINESS_ATTEMPTS" =~ ^[1-9][0-9]{0,2}$ ]] || (( READINESS_ATTEMPTS > 300 )); then
+    print_error "AF_READINESS_ATTEMPTS must be an integer between 1 and 300 (got: ${READINESS_ATTEMPTS})."
+    exit 1
+fi
+
+ARCH="$(LC_ALL=C dpkg --print-architecture)"
+case "$ARCH" in
+    amd64|arm64) ;;
+    *)
+        print_error "${APP_LABEL} only publishes official Debian packages for amd64 and arm64 (detected: ${ARCH})."
+        emit_failure_receipt 1 "preflight" "unsupported_arch" "Unsupported architecture for ${APP_LABEL}: ${ARCH}"
+        exit 1
+        ;;
+esac
+
+RAW_PORT_OVERRIDE="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
+if [[ -n "$RAW_PORT_OVERRIDE" ]]; then
+    if [[ ! "$RAW_PORT_OVERRIDE" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$RAW_PORT_OVERRIDE < 1024 || 10#$RAW_PORT_OVERRIDE > 65535 )); then
+        print_error "AF_APP_PORT must be an integer between 1024 and 65535 (got: ${RAW_PORT_OVERRIDE})."
+        exit 1
+    fi
+fi
+
+RAW_SFTP_PORT_OVERRIDE="${AF_PUFFERPANEL_SFTP_PORT:-}"
+if [[ -n "$RAW_SFTP_PORT_OVERRIDE" ]]; then
+    if [[ ! "$RAW_SFTP_PORT_OVERRIDE" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$RAW_SFTP_PORT_OVERRIDE < 1024 || 10#$RAW_SFTP_PORT_OVERRIDE > 65535 )); then
+        print_error "AF_PUFFERPANEL_SFTP_PORT must be an integer between 1024 and 65535 (got: ${RAW_SFTP_PORT_OVERRIDE})."
+        exit 1
+    fi
+fi
+
+RAW_BIND_OVERRIDE="${AF_BIND_ADDRESS:-}"
+if [[ -n "$RAW_BIND_OVERRIDE" ]]; then
+    if ! python3 -I - "$RAW_BIND_OVERRIDE" <<'PYEOF'
+import ipaddress, sys
+raw = sys.argv[1].strip()
+if not raw or any(ord(c) < 33 or ord(c) == 127 for c in raw):
+    raise SystemExit(1)
+if raw.startswith("[") and raw.endswith("]"):
+    raw = raw[1:-1]
+if raw == "localhost":
+    raise SystemExit(0)
+try:
+    ipaddress.ip_address(raw)
+except ValueError:
+    raise SystemExit(1)
+PYEOF
+    then
+        print_error "Invalid AF_BIND_ADDRESS: ${RAW_BIND_OVERRIDE} (expected IPv4, IPv6, or localhost)."
+        exit 1
+    fi
+fi
+
+EXPOSE_SFTP_MODE="unset"
+case "$(to_lower_ascii "${AF_PUFFERPANEL_EXPOSE_SFTP:-}")" in
+    "") EXPOSE_SFTP_MODE="unset" ;;
+    1|true|yes|on) EXPOSE_SFTP_MODE="true" ;;
+    0|false|no|off) EXPOSE_SFTP_MODE="false" ;;
+    *)
+        print_error "Invalid AF_PUFFERPANEL_EXPOSE_SFTP value: ${AF_PUFFERPANEL_EXPOSE_SFTP} (expected 0/1/true/false)."
+        exit 1
+        ;;
+esac
+
+ALLOW_REG_MODE="unset"
+case "$(to_lower_ascii "${AF_PUFFERPANEL_ALLOW_REGISTRATION:-}")" in
+    "") ALLOW_REG_MODE="unset" ;;
+    1|true|yes|on) ALLOW_REG_MODE="true" ;;
+    0|false|no|off) ALLOW_REG_MODE="false" ;;
+    *)
+        print_error "Invalid AF_PUFFERPANEL_ALLOW_REGISTRATION value: ${AF_PUFFERPANEL_ALLOW_REGISTRATION} (expected 0/1/true/false)."
+        exit 1
+        ;;
+esac
+
+ALLOW_OPEN_SETUP=0
+case "$(to_lower_ascii "${AF_PUFFERPANEL_ALLOW_OPEN_SETUP:-0}")" in
+    1|true|yes|on) ALLOW_OPEN_SETUP=1 ;;
+    0|false|no|off|"") ALLOW_OPEN_SETUP=0 ;;
+    *)
+        print_error "Invalid AF_PUFFERPANEL_ALLOW_OPEN_SETUP value: ${AF_PUFFERPANEL_ALLOW_OPEN_SETUP} (expected 0 or 1)."
+        exit 1
+        ;;
+esac
+
+USE_MASTER_PASSWORD=0
+case "$(to_lower_ascii "${AF_PUFFERPANEL_USE_MASTER_PASSWORD:-0}")" in
+    1|true|yes|on) USE_MASTER_PASSWORD=1 ;;
+    0|false|no|off|"") USE_MASTER_PASSWORD=0 ;;
+    *)
+        print_error "Invalid AF_PUFFERPANEL_USE_MASTER_PASSWORD value: ${AF_PUFFERPANEL_USE_MASTER_PASSWORD} (expected 0 or 1)."
+        exit 1
+        ;;
+esac
+
+KEEP_EXISTING_SECRETS=0
+case "$(to_lower_ascii "${AF_KEEP_EXISTING_SECRETS:-0}")" in
+    1|true|yes|on) KEEP_EXISTING_SECRETS=1 ;;
+    0|false|no|off|"") KEEP_EXISTING_SECRETS=0 ;;
+    *)
+        print_error "Invalid AF_KEEP_EXISTING_SECRETS value: ${AF_KEEP_EXISTING_SECRETS} (expected 0 or 1)."
+        exit 1
+        ;;
+esac
+if declare -F keep_existing_secrets_enabled >/dev/null 2>&1 && keep_existing_secrets_enabled; then
+    KEEP_EXISTING_SECRETS=1
+fi
+
+FORCE_PASSWORD_ROTATION=0
+case "$(to_lower_ascii "${AF_FORCE_PASSWORD_ROTATION:-0}")" in
+    1|true|yes|on) FORCE_PASSWORD_ROTATION=1 ;;
+    0|false|no|off|"") FORCE_PASSWORD_ROTATION=0 ;;
+    *)
+        print_error "Invalid AF_FORCE_PASSWORD_ROTATION value: ${AF_FORCE_PASSWORD_ROTATION} (expected 0 or 1)."
+        exit 1
+        ;;
+esac
+
+ALLOW_NO_ROLLBACK=0
+case "$(to_lower_ascii "${AF_PUFFERPANEL_ALLOW_NO_ROLLBACK:-0}")" in
+    1|true|yes|on) ALLOW_NO_ROLLBACK=1 ;;
+    0|false|no|off|"") ALLOW_NO_ROLLBACK=0 ;;
+    *)
+        print_error "Invalid AF_PUFFERPANEL_ALLOW_NO_ROLLBACK value: ${AF_PUFFERPANEL_ALLOW_NO_ROLLBACK} (expected 0 or 1)."
+        exit 1
+        ;;
+esac
+
+ALLOW_EXTERNAL_DB=0
+case "$(to_lower_ascii "${AF_PUFFERPANEL_ALLOW_EXTERNAL_DB:-0}")" in
+    1|true|yes|on) ALLOW_EXTERNAL_DB=1 ;;
+    0|false|no|off|"") ALLOW_EXTERNAL_DB=0 ;;
+    *)
+        print_error "Invalid AF_PUFFERPANEL_ALLOW_EXTERNAL_DB value: ${AF_PUFFERPANEL_ALLOW_EXTERNAL_DB} (expected 0 or 1)."
+        exit 1
+        ;;
+esac
+
+TLS_OVERRIDE_MODE="unset"
+case "$(to_lower_ascii "${AF_TLS_ENABLED:-}")" in
+    "") TLS_OVERRIDE_MODE="unset" ;;
+    1|true|yes|on) TLS_OVERRIDE_MODE="true" ;;
+    0|false|no|off) TLS_OVERRIDE_MODE="false" ;;
+    *)
+        print_error "Invalid AF_TLS_ENABLED value: ${AF_TLS_ENABLED} (expected 0/1/true/false)."
+        exit 1
+        ;;
+esac
+
+RAW_ADMIN_EMAIL_OVERRIDE="${AF_PUFFERPANEL_ADMIN_EMAIL:-}"
+if [[ -n "$RAW_ADMIN_EMAIL_OVERRIDE" ]]; then
+    if ! python3 -I - "$RAW_ADMIN_EMAIL_OVERRIDE" <<'PYEOF'
+import re, sys
+email = sys.argv[1]
+if not email or len(email) > 255 or any(ord(c) < 33 or ord(c) == 127 for c in email):
+    raise SystemExit(1)
+if not re.fullmatch(r"[^@\s]+@[^@\s.]+\.[^@\s]+", email):
+    raise SystemExit(1)
+PYEOF
+    then
+        print_error "Invalid AF_PUFFERPANEL_ADMIN_EMAIL: ${RAW_ADMIN_EMAIL_OVERRIDE}."
+        exit 1
+    fi
+fi
+
+# Require kernel hardlink and symlink protections before any apt/dpkg step
+# (configured by systemd's default sysctl policy, not a Linux kernel default).
+require_kernel_link_protections() {
+    local proc_root="${AF_PROC_ROOT:-/proc}"
+    local hl_path="${proc_root}/sys/fs/protected_hardlinks"
+    local sl_path="${proc_root}/sys/fs/protected_symlinks"
+    local hl_val="" sl_val=""
+    if [[ -r "$hl_path" && ! -L "$hl_path" ]]; then
+        hl_val="$(tr -d '[:space:]' < "$hl_path" 2>/dev/null || true)"
+    fi
+    if [[ -r "$sl_path" && ! -L "$sl_path" ]]; then
+        sl_val="$(tr -d '[:space:]' < "$sl_path" 2>/dev/null || true)"
+    fi
+    if [[ "$hl_val" != "1" || "$sl_val" != "1" ]]; then
+        _msg="Refusing ${APP_LABEL} ${ACTION}: kernel sysctls fs.protected_hardlinks (${hl_val:-unreadable}) and fs.protected_symlinks (${sl_val:-unreadable}) must both be 1 before running vendor Debian maintainer scripts."
+        print_error "$_msg"
+        emit_failure_receipt 1 "preflight" "unsafe_kernel_sysctl" "$_msg"
+        exit 1
+    fi
+}
+require_kernel_link_protections
+
+# Bounded, control-char-sanitizing pipe sink for unprivileged pufferpanel-uid
+# children so they never receive an open FD to root's $LOGFILE or unfiltered stderr.
+sanitize_child_output() {
+    local out_path="$1"
+    python3 -I -c '
+import sys
+
+out_path = sys.argv[1]
+LIMIT = 65536
+buf = bytearray()
+truncated = False
+while True:
+    chunk = sys.stdin.buffer.read(4096)
+    if not chunk:
+        break
+    if len(buf) < LIMIT:
+        take = min(len(chunk), LIMIT - len(buf))
+        buf.extend(chunk[:take])
+        if take < len(chunk):
+            truncated = True
+    else:
+        truncated = True
+text = buf.decode("utf-8", errors="replace")
+cleaned = "".join(ch if (ch in "\n\t" or (ord(ch) >= 32 and ord(ch) != 127)) else " " for ch in text)
+if truncated:
+    cleaned += "\n[output truncated to 65536 bytes]\n"
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write(cleaned)
+' "$out_path"
+}
+
+# Refuse if .ssh exists in pufferpanel's home directory (LEAD decision: fail
+# closed with a clear error; never silently delete operator SSH state).
+check_pufferpanel_ssh_absent() {
+    local -a homes=("$DATA_DIR")
+    if id -u "$APP_USER" >/dev/null 2>&1; then
+        local pw_entry="" pw_home=""
+        pw_entry="$(LC_ALL=C getent passwd "$APP_USER" 2>/dev/null || true)"
+        if [[ -n "$pw_entry" ]]; then
+            pw_home="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $6}')"
+            if [[ -n "$pw_home" && "$pw_home" != "$DATA_DIR" ]]; then
+                homes+=("$pw_home")
+            fi
+        fi
+    fi
+    local ssh_err=""
+    if ! ssh_err="$(python3 -I - "$APP_USER" "${homes[@]}" <<'PYEOF' 2>&1
+import errno, os, pathlib, sys
+
+app_user = sys.argv[1]
+homes = sys.argv[2:]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+for home in homes:
+    if not home:
+        continue
+    p = pathlib.PurePosixPath(home)
+    if not p.is_absolute() or ".." in p.parts:
+        continue
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try:
+        missing = False
+        for comp in p.parts[1:]:
+            try:
+                nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    missing = True
+                    break
+                sys.stderr.write(f"ERROR: Refusing unsafe home path while checking .ssh in {home}: {exc.strerror}\n")
+                raise SystemExit(1)
+            os.close(cur_fd)
+            cur_fd = nxt
+        if missing:
+            continue
+        try:
+            os.lstat(".ssh", dir_fd=cur_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            sys.stderr.write(f"ERROR: Cannot inspect {home}/.ssh: {exc.strerror}\n")
+            raise SystemExit(1)
+        sys.stderr.write(
+            f"ERROR: Found {home}/.ssh; refusing to proceed while SSH state exists in {app_user} home directory. "
+            f"Inspect and remove {home}/.ssh manually before retrying.\n"
+        )
+        raise SystemExit(1)
+    finally:
+        os.close(cur_fd)
+PYEOF
+    )"; then
+        _msg="${ssh_err#ERROR: }"
+        print_error "$_msg"
+        emit_failure_receipt 1 "preflight" "unsafe_ssh_dir" "$_msg"
+        return 1
+    fi
+    return 0
+}
+
+# Enforce /usr/sbin/nologin on pufferpanel and remove any crontab / at jobs
+# belonging to pufferpanel so scheduled tasks cannot race maintenance.
+lock_pufferpanel_account_and_schedules() {
+    id -u "$APP_USER" >/dev/null 2>&1 || return 0
+
+    if ! af_logged usermod -s /usr/sbin/nologin "$APP_USER"; then
+        print_error "Failed to set ${APP_USER} login shell to /usr/sbin/nologin."
+        return 1
+    fi
+
+    # Remove pufferpanel crontab if present.
+    if command -v crontab >/dev/null 2>&1; then
+        local cron_rc=0
+        LC_ALL=C crontab -u "$APP_USER" -l >/dev/null 2>&1 || cron_rc=$?
+        if [[ "$cron_rc" -eq 0 ]]; then
+            print_warn "Found scheduled crontab for ${APP_USER}; removing it to prevent background jobs from racing maintenance."
+            if ! af_logged crontab -u "$APP_USER" -r; then
+                print_error "Failed to remove crontab for ${APP_USER}."
+                return 1
+            fi
+        fi
+    fi
+
+    local spool_cron_dir="/var/spool/cron/crontabs"
+    local spool_err=""
+    if ! spool_err="$(python3 -I - "$spool_cron_dir" "$APP_USER" <<'PYEOF' 2>&1
+import errno, os, pathlib, stat, sys
+
+spool_dir, app_user = sys.argv[1:3]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(spool_dir)
+if not p.is_absolute() or ".." in p.parts:
+    raise SystemExit(0)
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for comp in p.parts[1:]:
+        try:
+            nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise SystemExit(0)
+            sys.stderr.write(f"ERROR: Unsafe cron spool directory {spool_dir}: {exc.strerror}\n")
+            raise SystemExit(1)
+        os.close(cur_fd)
+        cur_fd = nxt
+    try:
+        st = os.lstat(app_user, dir_fd=cur_fd)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    if stat.S_ISDIR(st.st_mode):
+        sys.stderr.write(f"ERROR: Refusing unexpected directory at {spool_dir}/{app_user}\n")
+        raise SystemExit(1)
+    os.unlink(app_user, dir_fd=cur_fd)
+    print("REMOVED_SPOOL_CRON")
+finally:
+    os.close(cur_fd)
+PYEOF
+    )"; then
+        print_error "${spool_err#ERROR: }"
+        return 1
+    fi
+    if [[ "$spool_err" == "REMOVED_SPOOL_CRON" ]]; then
+        print_warn "Removed leftover crontab spool file at ${spool_cron_dir}/${APP_USER}."
+    fi
+
+    # Remove queued `at` jobs belonging to pufferpanel.
+    if command -v atq >/dev/null 2>&1; then
+        local atq_out="" line="" job_id="" job_user=""
+        local -a at_ids=()
+        atq_out="$(LC_ALL=C atq 2>/dev/null || true)"
+        while IFS= read -r line; do
+            [[ -n "${line//[[:space:]]/}" ]] || continue
+            job_id="$(printf '%s\n' "$line" | awk '{print $1}')"
+            job_user="$(printf '%s\n' "$line" | awk '{print $NF}')"
+            if [[ "$job_user" == "$APP_USER" && "$job_id" =~ ^[0-9]+$ ]]; then
+                at_ids+=("$job_id")
+            fi
+        done <<< "$atq_out"
+        if (( ${#at_ids[@]} > 0 )); then
+            print_warn "Found queued at job(s) (${at_ids[*]}) for ${APP_USER}; removing them to prevent background jobs from racing maintenance."
+            if ! command -v atrm >/dev/null 2>&1 || ! af_logged atrm "${at_ids[@]}"; then
+                print_error "Failed to remove queued at job(s) (${at_ids[*]}) for ${APP_USER}."
+                return 1
+            fi
+        fi
+    fi
+
+    local at_spool_dir="/var/spool/cron/atjobs"
+    local pp_uid_val=""
+    pp_uid_val="$(LC_ALL=C getent passwd "$APP_USER" 2>/dev/null | awk -F: 'NR==1 {print $3}' || true)"
+    if [[ -n "$pp_uid_val" && "$pp_uid_val" =~ ^[1-9][0-9]*$ ]]; then
+        local at_spool_out=""
+        if ! at_spool_out="$(python3 -I - "$at_spool_dir" "$pp_uid_val" <<'PYEOF' 2>&1
+import errno, os, pathlib, stat, sys
+
+spool_dir = sys.argv[1]
+pp_uid = int(sys.argv[2])
+if os.geteuid() != 0:
+    raise SystemExit(0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(spool_dir)
+if not p.is_absolute() or ".." in p.parts:
+    raise SystemExit(0)
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for comp in p.parts[1:]:
+        try:
+            nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise SystemExit(0)
+            sys.stderr.write(f"ERROR: Unsafe at spool directory {spool_dir}: {exc.strerror}\n")
+            raise SystemExit(1)
+        os.close(cur_fd)
+        cur_fd = nxt
+    removed = []
+    for name in os.listdir(cur_fd):
+        if name.startswith("."):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=cur_fd)
+        except FileNotFoundError:
+            continue
+        if st.st_uid == pp_uid:
+            if stat.S_ISDIR(st.st_mode):
+                sys.stderr.write(f"ERROR: Refusing unexpected directory in at spool: {spool_dir}/{name}\n")
+                raise SystemExit(1)
+            os.unlink(name, dir_fd=cur_fd)
+            removed.append(name)
+    if removed:
+        print("REMOVED_AT_SPOOL:" + ",".join(sorted(removed)))
+finally:
+    os.close(cur_fd)
+PYEOF
+        )"; then
+            print_error "${at_spool_out#ERROR: }"
+            return 1
+        fi
+        if [[ "$at_spool_out" == REMOVED_AT_SPOOL:* ]]; then
+            print_warn "Removed leftover at spool file(s) for ${APP_USER}: ${at_spool_out#REMOVED_AT_SPOOL:}."
+        fi
+    fi
+    return 0
+}
+
+# Scan /proc/*/status for any process carrying pufferpanel's uid or gid in ANY
+# Uid/Gid/Groups slot, pidfd-verify and SIGKILL them, rescan, and fail closed
+# if any surviving processes remain.
+terminate_pufferpanel_processes() {
+    local pw_entry="" gr_entry="" pw_rc=0 gr_rc=0
+    local uid_val="" pgid_val="" ggid_val=""
+    pw_entry="$(LC_ALL=C getent passwd "$APP_USER" 2>/dev/null)" || pw_rc=$?
+    gr_entry="$(LC_ALL=C getent group "$APP_USER" 2>/dev/null)" || gr_rc=$?
+    if [[ "$pw_rc" -ne 0 && "$pw_rc" -ne 2 ]]; then
+        print_error "Failed to query passwd entry for ${APP_USER} (rc=${pw_rc})."
+        return 1
+    fi
+    if [[ "$gr_rc" -ne 0 && "$gr_rc" -ne 2 ]]; then
+        print_error "Failed to query group entry for ${APP_USER} (rc=${gr_rc})."
+        return 1
+    fi
+    if [[ -z "$pw_entry" && -z "$gr_entry" ]]; then
+        return 0
+    fi
+    if [[ -n "$pw_entry" ]]; then
+        uid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $3}')"
+        pgid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $4}')"
+    fi
+    if [[ -n "$gr_entry" ]]; then
+        ggid_val="$(printf '%s\n' "$gr_entry" | awk -F: 'NR==1 {print $3}')"
+    fi
+    local target_uids="$uid_val"
+    local target_gids=""
+    if [[ -n "$pgid_val" && -n "$ggid_val" && "$pgid_val" != "$ggid_val" ]]; then
+        target_gids="${pgid_val},${ggid_val}"
+    elif [[ -n "$pgid_val" ]]; then
+        target_gids="$pgid_val"
+    elif [[ -n "$ggid_val" ]]; then
+        target_gids="$ggid_val"
+    fi
+
+    local sweep_err=""
+    if ! sweep_err="$(python3 -I - "$target_uids" "$target_gids" <<'PYEOF' 2>&1
+import errno, os, pathlib, signal, sys, time
+
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+target_uids = {int(x) for x in sys.argv[1].split(",") if x.strip().isdigit()}
+target_gids = {int(x) for x in sys.argv[2].split(",") if x.strip().isdigit()}
+
+if 0 in target_uids or 0 in target_gids:
+    sys.stderr.write("ERROR: Refusing process sweep targeting uid/gid 0.\n")
+    raise SystemExit(1)
+if not target_uids and not target_gids:
+    raise SystemExit(0)
+
+if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+    sys.stderr.write("ERROR: Python pidfd_open/pidfd_send_signal unavailable for verified process sweep.\n")
+    raise SystemExit(1)
+
+self_pids = {os.getpid(), os.getppid()}
+is_real_proc = os.path.normpath(str(proc_root)) == "/proc"
+
+def parse_status(status_path):
+    try:
+        text = status_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    state = ""
+    uids = set()
+    gids = set()
+    for line in text.splitlines():
+        if line.startswith("State:"):
+            val = line.split(":", 1)[1].strip()
+            state = val[:1]
+        elif line.startswith("Uid:"):
+            for tok in line.split(":", 1)[1].split():
+                if tok.isdigit():
+                    uids.add(int(tok))
+        elif line.startswith("Gid:") or line.startswith("Groups:"):
+            for tok in line.split(":", 1)[1].split():
+                if tok.isdigit():
+                    gids.add(int(tok))
+    return state, uids, gids
+
+def matches_target(info):
+    if info is None:
+        return False
+    state, uids, gids = info
+    if state == "Z":
+        return False
+    return bool((uids & target_uids) or (gids & target_gids))
+
+def scan_matching_pids():
+    matched = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError as exc:
+        sys.stderr.write(f"ERROR: Cannot scan process table {proc_root}: {exc.strerror}\n")
+        raise SystemExit(1)
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid in self_pids:
+            continue
+        info = parse_status(entry / "status")
+        if matches_target(info):
+            matched.append(pid)
+    return sorted(matched)
+
+def verify_pidfd_identity(pidfd, pid):
+    if not is_real_proc:
+        return True
+    try:
+        fdinfo = pathlib.Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in fdinfo.splitlines():
+        if line.startswith("Pid:"):
+            return line.split(":", 1)[1].strip() == str(pid)
+    return False
+
+def kill_pid_verified(pid):
+    try:
+        pidfd = os.pidfd_open(pid, 0)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return
+        sys.stderr.write(f"ERROR: pidfd_open failed for pid {pid}: {exc.strerror}\n")
+        return
+    try:
+        if not verify_pidfd_identity(pidfd, pid):
+            return
+        info = parse_status(proc_root / str(pid) / "status")
+        if not matches_target(info):
+            return
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            if exc.errno != errno.ESRCH:
+                sys.stderr.write(f"ERROR: pidfd_send_signal(SIGKILL) failed for pid {pid}: {exc.strerror}\n")
+    finally:
+        os.close(pidfd)
+
+for _ in range(5):
+    pids = scan_matching_pids()
+    if not pids:
+        raise SystemExit(0)
+    for pid in pids:
+        kill_pid_verified(pid)
+    time.sleep(0.15)
+
+remaining = scan_matching_pids()
+if remaining:
+    sys.stderr.write(
+        f"ERROR: Surviving pufferpanel process(es) remain after SIGKILL: {', '.join(str(p) for p in remaining)}\n"
+    )
+    raise SystemExit(1)
+PYEOF
+    )"; then
+        _msg="${sweep_err#ERROR: }"
+        print_error "$_msg"
+        emit_failure_receipt 1 "quiesce" "surviving_processes" "$_msg"
+        return 1
+    fi
+    return 0
+}
+
+validate_existing_dirs_nofollow() {
+    python3 -I - "$@" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+for raw in sys.argv[1:]:
+    if not raw:
+        continue
+    p = pathlib.PurePosixPath(raw)
+    if not p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"ERROR: Unsafe directory path: {raw}\n")
+        raise SystemExit(1)
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    cur_path = ""
+    try:
+        for comp in p.parts[1:]:
+            cur_path += "/" + comp
+            try:
+                nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    break
+                if exc.errno == errno.ELOOP:
+                    sys.stderr.write(f"ERROR: Refusing symlinked path: {cur_path}\n")
+                    raise SystemExit(1)
+                if exc.errno == errno.ENOTDIR:
+                    try:
+                        st = os.lstat(comp, dir_fd=cur_fd)
+                        if stat.S_ISLNK(st.st_mode):
+                            sys.stderr.write(f"ERROR: Refusing symlinked path: {cur_path}\n")
+                            raise SystemExit(1)
+                    except OSError:
+                        pass
+                    sys.stderr.write(f"ERROR: Expected directory at {cur_path}\n")
+                    raise SystemExit(1)
+                sys.stderr.write(f"ERROR: Cannot inspect {cur_path}: {exc.strerror}\n")
+                raise SystemExit(1)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+    finally:
+        os.close(cur_fd)
+PYEOF
+}
+
+safe_mkdir_mode() {
+    local target="$1" mode="$2"
+    validate_existing_dirs_nofollow "$target" || return 1
+    python3 -I - "$target" "$mode" <<'PYEOF'
+import errno, os, pathlib, sys
+
+target = sys.argv[1]
+mode = int(sys.argv[2], 8)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(1)
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for idx, comp in enumerate(p.parts[1:]):
+        is_leaf = (idx == len(p.parts) - 2)
+        try:
+            nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+            os.mkdir(comp, mode if is_leaf else 0o755, dir_fd=cur_fd)
+            nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        if is_leaf:
+            os.fchmod(nxt_fd, mode)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+safe_mkdir_chown_mode() {
+    local target="$1" owner="$2" mode="$3"
+    validate_existing_dirs_nofollow "$target" || return 1
+    python3 -I - "$target" "$owner" "$mode" <<'PYEOF'
+import errno, grp, os, pathlib, pwd, sys
+
+target, owner, mode_raw = sys.argv[1:4]
+mode = int(mode_raw, 8)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(1)
+
+target_uid = target_gid = None
+if os.geteuid() == 0:
+    if owner == "root":
+        target_uid = target_gid = 0
+    else:
+        target_uid = pwd.getpwnam(owner).pw_uid
+        target_gid = grp.getgrnam(owner).gr_gid
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for idx, comp in enumerate(p.parts[1:]):
+        is_leaf = (idx == len(p.parts) - 2)
+        try:
+            nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+            os.mkdir(comp, mode if is_leaf else 0o755, dir_fd=cur_fd)
+            nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        if is_leaf:
+            if target_uid is not None:
+                os.fchown(nxt_fd, target_uid, target_gid)
+            os.fchmod(nxt_fd, mode)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+# Validate O_NOFOLLOW regular single-link file and st_uid BEFORE fchown + fchmod on the open fd.
+safe_fchown_fchmod_regular() {
+    local target="$1" owner="$2" mode="$3" allow_root_owned="${4:-0}"
+    python3 -I - "$target" "$owner" "$mode" "$allow_root_owned" <<'PYEOF'
+import grp, os, pathlib, pwd, stat, sys
+
+target, owner, mode_raw, allow_root_raw = sys.argv[1:5]
+mode = int(mode_raw, 8)
+allow_root_owned = allow_root_raw == "1"
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(1)
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for comp in p.parent.parts[1:]:
+        nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    fd = os.open(p.name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cur_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            sys.stderr.write(f"ERROR: Refusing non-regular or multi-link file: {target}\n")
+            raise SystemExit(1)
+        if os.geteuid() == 0:
+            if owner == "root":
+                target_uid = target_gid = 0
+                allowed_uids = {0}
+            else:
+                target_uid = pwd.getpwnam(owner).pw_uid
+                target_gid = grp.getgrnam(owner).gr_gid
+                allowed_uids = {target_uid, 0} if allow_root_owned else {target_uid}
+            if st.st_uid not in allowed_uids:
+                sys.stderr.write(f"ERROR: Refusing unexpected file owner (uid={st.st_uid}) on {target}\n")
+                raise SystemExit(1)
+            os.fchown(fd, target_uid, target_gid)
+        else:
+            if st.st_uid != os.geteuid():
+                sys.stderr.write(f"ERROR: Refusing unexpected file owner (uid={st.st_uid}) on {target}\n")
+                raise SystemExit(1)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+safe_unlink_regular_file() {
+    local target="$1"
+    python3 -I - "$target" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+target = sys.argv[1]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(1)
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for comp in p.parent.parts[1:]:
+        try:
+            nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise SystemExit(0)
+            raise SystemExit(1)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    try:
+        st = os.lstat(p.name, dir_fd=cur_fd)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SystemExit(1)
+    os.unlink(p.name, dir_fd=cur_fd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+# Validate and (when unlink_restore=1) sanitize every path touched as root by
+# upstream v3.0.9 maintainer scripts (preupgrade.sh, postinstall.sh, postupgrade.sh),
+# dpkg conffile/web-asset extraction, and `pufferpanel db upgrade`:
+# - /etc/pufferpanel (no symlinks anywhere; config.json & config.json.dpkg-* single-link regular)
+# - /var/www/pufferpanel (no symlinks anywhere so dpkg never extracts through symlinked dirs)
+# - /var/log/pufferpanel (real directory, no symlinked ancestors)
+# - /etc/apparmor.d/pufferpanel (no symlinked ancestors; regular single-link root-owned if present)
+# - /var/lib/pufferpanel/database-RESTORE.db (unlinked when unlink_restore=1, whatever non-dir type it is)
+# - /var/lib/pufferpanel/database.db (+ -wal/-shm/-journal and database.db.*.backup): absent or regular single-link owned by pufferpanel
+# - Configured SQLite DB_FILE (if DB_IS_SQLITE=true): strictly confined under /var/lib/pufferpanel, no symlinks in any component,
+#   and DB_FILE (+ -wal/-shm/-journal and DB_FILE.*.backup) absent or regular single-link owned by pufferpanel.
+validate_and_sanitize_maintainer_paths() {
+    local unlink_restore="${1:-0}"
+    local db_is_sqlite_arg="false"
+    local db_file_arg=""
+    if [[ "$DB_IS_SQLITE" == true && -n "$DB_FILE" ]]; then
+        db_is_sqlite_arg="true"
+        db_file_arg="$DB_FILE"
+    fi
+    python3 -I - \
+        "$unlink_restore" \
+        "$APP_USER" \
+        "$CONFIG_DIR" \
+        "$DATA_DIR" \
+        "$LOG_DIR" \
+        "$WEB_DIR" \
+        "$APPARMOR_PROFILE" \
+        "$db_is_sqlite_arg" \
+        "$db_file_arg" <<'PYEOF'
+import errno, fnmatch, os, pathlib, posixpath, pwd, stat, sys
+
+(
+    unlink_restore_raw,
+    app_user,
+    config_dir,
+    data_dir,
+    log_dir,
+    web_dir,
+    apparmor_profile,
+    db_is_sqlite_raw,
+    db_file,
+) = sys.argv[1:10]
+unlink_restore = unlink_restore_raw == "1"
+db_is_sqlite = db_is_sqlite_raw == "true"
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+def fail(msg):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    raise SystemExit(1)
+
+is_root = os.geteuid() == 0
+pp_uid = None
+if is_root:
+    try:
+        pp_uid = pwd.getpwnam(app_user).pw_uid
+    except KeyError:
+        pp_uid = None
+
+def expected_pufferpanel_uid_ok(st_uid):
+    if is_root:
+        return pp_uid is not None and st_uid == pp_uid
+    return st_uid == os.geteuid()
+
+def open_dir_chain_if_exists(dir_path):
+    """Walk from '/' with O_DIRECTORY|O_NOFOLLOW. Returns open fd, or None if ENOENT."""
+    p = pathlib.PurePosixPath(dir_path)
+    if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+        fail(f"Unsafe directory path: {dir_path}")
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    cur_path = ""
+    try:
+        for comp in p.parts[1:]:
+            cur_path += "/" + comp
+            try:
+                nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    os.close(cur_fd)
+                    return None
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    fail(f"Refusing symlinked or non-directory path: {cur_path}")
+                fail(f"Cannot inspect {cur_path}: {exc.strerror}")
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+def ensure_no_symlinks_tree(root_fd, root_label):
+    """Walk an open directory fd recursively (without following symlinks) and refuse any symlink."""
+    def _walk(dir_fd, prefix):
+        try:
+            names = os.listdir(dir_fd)
+        except OSError as exc:
+            fail(f"Cannot list {prefix}: {exc.strerror}")
+        for name in names:
+            full = f"{prefix}/{name}"
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                fail(f"Cannot inspect {full}: {exc.strerror}")
+            if stat.S_ISLNK(st.st_mode):
+                fail(f"Refusing symlink inside managed directory: {full}")
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    child_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dir_fd)
+                except OSError as exc:
+                    fail(f"Refusing unsafe subdirectory {full}: {exc.strerror}")
+                try:
+                    _walk(child_fd, full)
+                finally:
+                    os.close(child_fd)
+    _walk(root_fd, root_label)
+
+def check_pufferpanel_regular_file(dir_fd, name, full_path, allow_root=False):
+    """Require name in dir_fd to be absent or a regular single-link non-symlink owned by pufferpanel."""
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        fail(f"Cannot inspect {full_path}: {exc.strerror}")
+    if stat.S_ISLNK(st.st_mode):
+        fail(f"Refusing symlink at vendor-touched path: {full_path}")
+    if not stat.S_ISREG(st.st_mode):
+        fail(f"Refusing non-regular file at vendor-touched path: {full_path}")
+    if st.st_nlink != 1:
+        fail(f"Refusing hardlinked file (nlink={st.st_nlink}) at vendor-touched path: {full_path}")
+    if is_root:
+        allowed = {0} if allow_root else set()
+        if pp_uid is not None:
+            allowed.add(pp_uid)
+        if st.st_uid not in allowed:
+            fail(f"Refusing unexpected owner (uid={st.st_uid}) at vendor-touched path: {full_path}")
+    else:
+        if st.st_uid != os.geteuid():
+            fail(f"Refusing unexpected owner (uid={st.st_uid}) at vendor-touched path: {full_path}")
+
+def sanitize_restore_target(dir_fd, dir_label):
+    full = f"{dir_label}/database-RESTORE.db"
+    try:
+        st = os.lstat("database-RESTORE.db", dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        fail(f"Cannot inspect {full}: {exc.strerror}")
+    if stat.S_ISDIR(st.st_mode):
+        fail(f"Refusing directory at vendor restore target: {full}")
+    if unlink_restore:
+        try:
+            os.unlink("database-RESTORE.db", dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            fail(f"Cannot unlink vendor restore target {full}: {exc.strerror}")
+
+# 1. Validate /var/log/pufferpanel
+log_fd = open_dir_chain_if_exists(log_dir)
+if log_fd is not None:
+    os.close(log_fd)
+
+# 2. Validate /etc/apparmor.d/pufferpanel (if parent exists)
+aa_path = pathlib.PurePosixPath(apparmor_profile)
+aa_dir_fd = open_dir_chain_if_exists(str(aa_path.parent))
+if aa_dir_fd is not None:
+    try:
+        try:
+            st = os.lstat(aa_path.name, dir_fd=aa_dir_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                fail(f"Refusing unsafe AppArmor profile path: {apparmor_profile}")
+            if is_root and st.st_uid != 0:
+                fail(f"Refusing non-root AppArmor profile: {apparmor_profile}")
+    finally:
+        os.close(aa_dir_fd)
+
+# 3. Validate /etc/pufferpanel (no symlinks anywhere; config.json and dpkg-* single-link regular)
+cfg_fd = open_dir_chain_if_exists(config_dir)
+if cfg_fd is not None:
+    try:
+        ensure_no_symlinks_tree(cfg_fd, config_dir)
+        for name in (
+            "config.json",
+            "config.json.dpkg-dist",
+            "config.json.dpkg-new",
+            "config.json.dpkg-old",
+            "config.json.dpkg-tmp",
+        ):
+            check_pufferpanel_regular_file(cfg_fd, name, f"{config_dir}/{name}", allow_root=True)
+    finally:
+        os.close(cfg_fd)
+
+# 4. Validate /var/www/pufferpanel (no symlinks anywhere so dpkg unpack cannot escape)
+web_fd = open_dir_chain_if_exists(web_dir)
+if web_fd is not None:
+    try:
+        ensure_no_symlinks_tree(web_fd, web_dir)
+    finally:
+        os.close(web_fd)
+
+# 5. Validate /var/lib/pufferpanel and hardcoded vendor maintainer-script targets
+data_fd = open_dir_chain_if_exists(data_dir)
+if data_fd is not None:
+    try:
+        sanitize_restore_target(data_fd, data_dir)
+        for name in ("database.db", "database.db-wal", "database.db-shm", "database.db-journal"):
+            check_pufferpanel_regular_file(data_fd, name, f"{data_dir}/{name}", allow_root=False)
+        for entry in os.listdir(data_fd):
+            if fnmatch.fnmatchcase(entry, "database.db.*.backup"):
+                check_pufferpanel_regular_file(data_fd, entry, f"{data_dir}/{entry}", allow_root=False)
+    finally:
+        os.close(data_fd)
+
+# 6. Validate configured SQLite DB path confinement & safety (if SQLite)
+if db_is_sqlite and db_file:
+    data_norm = posixpath.normpath(data_dir)
+    db_pure = pathlib.PurePosixPath(db_file)
+    if not db_pure.is_absolute() or ".." in db_pure.parts:
+        fail(f"Refusing unsafe SQLite database path: {db_file}")
+    db_norm = posixpath.normpath(db_file)
+    if not db_norm.startswith(data_norm + "/"):
+        fail(f"Refusing SQLite database path outside {data_norm}: {db_file}")
+
+    # Walk from '/' down to db_parent with O_NOFOLLOW; verify realpath confinement.
+    db_parent = str(db_pure.parent)
+    db_name = db_pure.name
+    if not db_name or db_name in (".", ".."):
+        fail(f"Refusing unsafe SQLite database filename: {db_file}")
+    parent_fd = open_dir_chain_if_exists(db_parent)
+    if parent_fd is not None:
+        try:
+            real_data = os.path.realpath(data_norm)
+            real_parent = os.path.realpath(db_parent)
+            if real_data != data_norm or (real_parent != real_data and not real_parent.startswith(real_data + "/")):
+                fail(f"Refusing SQLite database path resolving outside {data_norm}: {db_file}")
+            if db_parent != data_norm:
+                sanitize_restore_target(parent_fd, db_parent)
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                check_pufferpanel_regular_file(parent_fd, db_name + suffix, db_norm + suffix, allow_root=False)
+            for entry in os.listdir(parent_fd):
+                if fnmatch.fnmatchcase(entry, f"{db_name}.*.backup"):
+                    check_pufferpanel_regular_file(parent_fd, entry, f"{db_parent}/{entry}", allow_root=False)
+        finally:
+            os.close(parent_fd)
+PYEOF
+}
+
+# Validate managed paths before mutating anything.
+validate_existing_dirs_nofollow \
+    "$CONFIG_DIR" \
+    "$DATA_DIR" \
+    "$LOG_DIR" \
+    "$WEB_DIR" \
+    "$DEB_BACKUP_DIR" \
+    "$DROPIN_DIR" \
+    "$INITIAL_CREDS_DIR" \
+    "$APPARMOR_DIR"
+validate_config_paths \
+    "$CONFIG_FILE" \
+    "$VERSION_RECEIPT" \
+    "$HARDENING_DROPIN" \
+    "$DEB_BACKUP_FILE" \
+    "$DEB_BACKUP_META" \
+    "$INITIAL_CREDS_FILE"
+
+check_pufferpanel_ssh_absent || exit 1
+
+# Track pre-existing directories before any mutation so rollback only removes
+# directories and users that this installer invocation created.
+HAD_CONFIG_DIR=false
+HAD_DATA_DIR=false
+HAD_LOG_DIR=false
+HAD_WEB_DIR=false
+HAD_DROPIN_DIR=false
+HAD_INITIAL_CREDS_DIR=false
+HAD_INITIAL_CREDS_FILE=false
+[[ ! -d "$CONFIG_DIR" ]] || HAD_CONFIG_DIR=true
+[[ ! -d "$DATA_DIR" ]] || HAD_DATA_DIR=true
+[[ ! -d "$LOG_DIR" ]] || HAD_LOG_DIR=true
+[[ ! -d "$WEB_DIR" ]] || HAD_WEB_DIR=true
+[[ ! -d "$DROPIN_DIR" ]] || HAD_DROPIN_DIR=true
+[[ ! -d "$INITIAL_CREDS_DIR" ]] || HAD_INITIAL_CREDS_DIR=true
+[[ ! -f "$INITIAL_CREDS_FILE" ]] || HAD_INITIAL_CREDS_FILE=true
+
+# Detect pre-existing state (installed lock, retained receipt, config, DB, or version receipt).
+PRE_EXISTING_STATE=false
+RETAINED_RECEIPT="${LOCK_DIR:-/install}/.${PACKAGE_NAME}.retained"
+if declare -F retained_lock_path >/dev/null 2>&1; then
+    RETAINED_RECEIPT="$(retained_lock_path "$PACKAGE_NAME")"
+fi
+if { declare -F has_lock >/dev/null 2>&1 && has_lock "$PACKAGE_NAME"; } \
+    || [[ -f "$RETAINED_RECEIPT" ]] \
+    || [[ -f "$CONFIG_FILE" ]] \
+    || [[ -f "$DEFAULT_DB_FILE" ]] \
+    || [[ -f "$VERSION_RECEIPT" ]]; then
+    PRE_EXISTING_STATE=true
+fi
+
+# Read existing configuration values safely (if config.json already exists),
+# folding all keys to lowercase like Viper (failing closed on any case collision
+# or >1 MiB file size), and verify custom daemon.data.* paths stay confined under
+# DATA_DIR (since ProtectSystem=strict in 20-aetherflow.conf mounts outside paths read-only).
+EXISTING_WEB_HOST=""
+EXISTING_WEB_PORT=""
+EXISTING_SFTP_HOST=""
+EXISTING_SFTP_PORT=""
+EXISTING_REG_ENABLED=""
+EXISTING_DB_DIALECT=""
+EXISTING_DB_URL=""
+if [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" && -s "$CONFIG_FILE" ]]; then
+    _cfg_parsed=""
+    if _cfg_parsed="$(safe_config_python "$CONFIG_FILE" "$DATA_DIR" "$CONFIG_DIR" <<'PYEOF' 2>&1
+import json, os, posixpath, sys
+
+cfg_path, data_dir, cfg_dir = sys.argv[1:4]
+data_norm = posixpath.normpath(data_dir)
+MAX_CONFIG_BYTES = 1048576
+
+def fold_object_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        lk = k.lower()
+        if lk in out:
+            raise ValueError(f"Duplicate or case-colliding JSON key: {k!r}")
+        out[lk] = v
+    return out
+
+def require_dict(parent, key):
+    val = parent.get(key)
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ValueError(f"Expected JSON object for key '{key}'")
+    return val
+
+def require_optional_str(parent, key, full_name):
+    val = parent.get(key)
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise ValueError(f"Expected JSON string for key '{full_name}'")
+    return val.strip()
+
+def split_host_port(value):
+    if not isinstance(value, str):
+        return "", ""
+    val = value.strip()
+    if not val:
+        return "", ""
+    host, port = "", ""
+    if val.startswith("["):
+        end = val.find("]")
+        if end != -1:
+            host = val[1:end]
+            rest = val[end + 1:]
+            if rest.startswith(":"):
+                port = rest[1:]
+    elif ":" in val:
+        host, port = val.rsplit(":", 1)
+    else:
+        host = val
+    if port.isdecimal() and 1024 <= int(port) <= 65535:
+        port = str(int(port))
+    else:
+        port = ""
+    return host.strip(), port
+
+def is_under_data_dir(candidate):
+    norm = posixpath.normpath(candidate)
+    if norm != data_norm and not norm.startswith(data_norm + "/"):
+        return False, norm
+    if os.path.lexists(norm):
+        real_data = os.path.realpath(data_norm)
+        real_cand = os.path.realpath(norm)
+        if real_cand != real_data and not real_cand.startswith(real_data + "/"):
+            return False, real_cand
+    return True, norm
+
+try:
+    with ManagedConfig(cfg_path, create_parents=False) as cfg:
+        raw = cfg.read_text(max_bytes=MAX_CONFIG_BYTES)
+    data = json.loads(raw, object_pairs_hook=fold_object_pairs)
+    if not isinstance(data, dict):
+        raise ValueError("config.json must be a JSON object")
+
+    web = require_dict(data, "web")
+    wh, wp = split_host_port(require_optional_str(web, "host", "web.host"))
+
+    daemon = require_dict(data, "daemon")
+    sftp = require_dict(daemon, "sftp")
+    sh, sp = split_host_port(require_optional_str(sftp, "host", "daemon.sftp.host"))
+
+    # Check custom game-data paths under ProtectSystem=strict.
+    ddata = require_dict(daemon, "data")
+    raw_root = require_optional_str(ddata, "root", "daemon.data.root")
+    if raw_root:
+        eff_root = raw_root if raw_root.startswith("/") else posixpath.join(cfg_dir, raw_root)
+        ok, resolved_root = is_under_data_dir(eff_root)
+        if not ok:
+            print(f"BAD_DATA_PATH\tdaemon.data.root\t{raw_root}\t{resolved_root}")
+            raise SystemExit(0)
+        eff_root = resolved_root
+    else:
+        eff_root = data_norm
+
+    path_checks = []
+    for key in ("servers", "binaries", "cache"):
+        val = require_optional_str(ddata, key, f"daemon.data.{key}")
+        if val:
+            path_checks.append((f"daemon.data.{key}", val))
+    backups_val = ddata.get("backups")
+    if backups_val is not None:
+        if isinstance(backups_val, str):
+            if backups_val.strip():
+                path_checks.append(("daemon.data.backups", backups_val.strip()))
+        elif isinstance(backups_val, dict):
+            bf = require_optional_str(backups_val, "folder", "daemon.data.backups.folder")
+            if bf:
+                path_checks.append(("daemon.data.backups.folder", bf))
+        else:
+            raise ValueError("Expected JSON string or object for key 'daemon.data.backups'")
+    sftp_key = require_optional_str(sftp, "key", "daemon.sftp.key")
+    if sftp_key:
+        path_checks.append(("daemon.sftp.key", sftp_key))
+
+    for key, raw_val in path_checks:
+        cand = raw_val if raw_val.startswith("/") else posixpath.join(eff_root, raw_val)
+        ok, resolved = is_under_data_dir(cand)
+        if not ok:
+            print(f"BAD_DATA_PATH\t{key}\t{raw_val}\t{resolved}")
+            raise SystemExit(0)
+
+    panel = require_dict(data, "panel")
+    reg = panel.get("registrationenabled")
+    if reg is not None and not isinstance(reg, bool):
+        raise ValueError("Expected JSON boolean for key 'panel.registrationenabled'")
+    reg_str = "true" if reg is True else ("false" if reg is False else "")
+
+    db = require_dict(panel, "database")
+    db_dialect = require_optional_str(db, "dialect", "panel.database.dialect")
+    db_url = require_optional_str(db, "url", "panel.database.url")
+except (ValueError, json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+    sys.stderr.write(f"ERROR: {exc}\n")
+    raise SystemExit(1)
+
+print(f"WEB_HOST\t{wh}")
+print(f"WEB_PORT\t{wp}")
+print(f"SFTP_HOST\t{sh}")
+print(f"SFTP_PORT\t{sp}")
+print(f"REG_ENABLED\t{reg_str}")
+print(f"DB_DIALECT\t{db_dialect}")
+print(f"DB_URL\t{db_url}")
+PYEOF
+    )"; then
+        while IFS=$'\t' read -r _k _v _v2 _v3; do
+            case "$_k" in
+                BAD_DATA_PATH)
+                    _msg="Refusing ${APP_LABEL} ${ACTION}: configured path ${_v}='${_v2}' resolves to '${_v3}', outside ${DATA_DIR}. Under AetherFlow's ProtectSystem=strict hardening (${HARDENING_DROPIN}), paths outside ${DATA_DIR} are read-only; keep daemon.data.* paths under ${DATA_DIR} (for example via a bind mount beneath ${DATA_DIR}/servers)."
+                    print_error "$_msg"
+                    emit_failure_receipt 1 "preflight" "unsupported_data_path" "$_msg"
+                    exit 1
+                    ;;
+                WEB_HOST) EXISTING_WEB_HOST="$_v" ;;
+                WEB_PORT) EXISTING_WEB_PORT="$_v" ;;
+                SFTP_HOST) EXISTING_SFTP_HOST="$_v" ;;
+                SFTP_PORT) EXISTING_SFTP_PORT="$_v" ;;
+                REG_ENABLED) EXISTING_REG_ENABLED="$_v" ;;
+                DB_DIALECT) EXISTING_DB_DIALECT="$_v" ;;
+                DB_URL) EXISTING_DB_URL="$_v" ;;
+            esac
+        done <<< "$_cfg_parsed"
+    else
+        _cfg_err_detail="$(printf '%s\n' "$_cfg_parsed" | awk 'NF {line=$0} END {print line}')"
+        _cfg_err_detail="${_cfg_err_detail#ERROR: }"
+        _msg="Existing ${CONFIG_FILE} failed validation (${_cfg_err_detail:-unreadable or invalid JSON}); refusing to proceed."
+        print_error "$_msg"
+        emit_failure_receipt 1 "preflight" "invalid_config" "$_msg"
+        exit 1
+    fi
+fi
+
+# Resolve database backend and SQLite file path from existing config.json.
+# Security policy (threat model: pufferpanel uid controls config.json):
+# - Refuse non-SQLite dialects unless root explicitly opts in via
+#   AF_PUFFERPANEL_ALLOW_EXTERNAL_DB=1 (direct CLI); even then, vendor postinst
+#   root db upgrade stays disabled via PUFFER_PANEL_ENABLE=false.
+# - For SQLite, accept ONLY files strictly confined under /var/lib/pufferpanel
+#   (no traversal, no symlinks in any component, regular single-link file owned
+#   by pufferpanel or absent). Fail closed BEFORE any vendor script or apt runs.
+DB_DIALECT="$(to_lower_ascii "${EXISTING_DB_DIALECT:-sqlite3}")"
+[[ -n "$DB_DIALECT" ]] || DB_DIALECT="sqlite3"
+if [[ "$DB_DIALECT" != "sqlite3" ]]; then
+    if [[ "$ALLOW_EXTERNAL_DB" -ne 1 ]]; then
+        _msg="Refusing ${APP_LABEL} ${ACTION}: configured database dialect '${DB_DIALECT}' in ${CONFIG_FILE} is not SQLite. Because ${APP_USER} can modify ${CONFIG_FILE}, non-SQLite backends require explicit root opt-in (AF_PUFFERPANEL_ALLOW_EXTERNAL_DB=1 via direct CLI)."
+        print_error "$_msg"
+        emit_failure_receipt 1 "preflight" "unsupported_database" "$_msg"
+        exit 1
+    fi
+    case "$DB_DIALECT" in
+        mysql|postgresql|sqlserver) ;;
+        *)
+            _msg="Refusing ${APP_LABEL} ${ACTION}: unsupported PufferPanel database dialect '${DB_DIALECT}' (expected sqlite3, mysql, postgresql, or sqlserver)."
+            print_error "$_msg"
+            emit_failure_receipt 1 "preflight" "unsupported_database" "$_msg"
+            exit 1
+            ;;
+    esac
+    DB_IS_SQLITE=false
+    DB_FILE=""
+    DB_DIR=""
+    print_warn "AF_PUFFERPANEL_ALLOW_EXTERNAL_DB=1 is set: allowing non-SQLite database dialect '${DB_DIALECT}' (vendor root db upgrade remains disabled; migrations run unprivileged as ${APP_USER}; local SQLite snapshot/rollback and admin DB seeding/rotation are skipped)."
+else
+    DB_IS_SQLITE=true
+    if [[ -n "$EXISTING_DB_URL" ]]; then
+        _resolved_db=""
+        _resolve_rc=0
+        _resolved_db="$(python3 -I - "$EXISTING_DB_URL" "$CONFIG_DIR" "$DATA_DIR" <<'PYEOF'
+import pathlib, posixpath, sys, urllib.parse
+
+raw_url, cfg_dir, data_dir = sys.argv[1:4]
+data_norm = posixpath.normpath(data_dir)
+trimmed = raw_url.strip()
+if not trimmed or any(ord(c) < 32 or ord(c) == 127 for c in trimmed):
+    raise SystemExit(2)
+
+# Split query/fragment from DSN/URI.
+base, sep, query = trimmed.partition("?")
+base = base.split("#", 1)[0]
+if query:
+    params = urllib.parse.parse_qs(query, keep_blank_values=True)
+    if "memory" in [v.lower() for v in params.get("mode", [])]:
+        print("__MEMORY__")
+        raise SystemExit(0)
+
+if base == ":memory:" or base.lower() == "file::memory:":
+    print("__MEMORY__")
+    raise SystemExit(0)
+
+if base.lower().startswith("file:"):
+    path_part = base[5:]
+    if path_part.startswith("//localhost/"):
+        path_part = path_part[len("//localhost"):]
+    elif path_part.startswith("///"):
+        path_part = path_part[2:]
+    elif path_part.startswith("//"):
+        raise SystemExit(2)
+    path_part = urllib.parse.unquote(path_part)
+else:
+    path_part = base
+
+if not path_part or "\x00" in path_part:
+    raise SystemExit(2)
+
+# Reject any explicit '..' traversal components before resolving.
+if ".." in pathlib.PurePosixPath(path_part).parts:
+    raise SystemExit(3)
+
+if not path_part.startswith("/"):
+    path_part = posixpath.join(cfg_dir, path_part)
+
+norm = posixpath.normpath(path_part)
+if not norm.startswith("/") or norm == "/":
+    raise SystemExit(2)
+if not norm.startswith(data_norm + "/"):
+    raise SystemExit(3)
+print(norm)
+PYEOF
+        )" || _resolve_rc=$?
+        if [[ "$_resolve_rc" -ne 0 ]]; then
+            if [[ "$_resolve_rc" -eq 3 ]]; then
+                _msg="Refusing SQLite database URL in ${CONFIG_FILE} outside ${DATA_DIR}: ${EXISTING_DB_URL}"
+            else
+                _msg="Unable to resolve configured SQLite database URL in ${CONFIG_FILE}: ${EXISTING_DB_URL}"
+            fi
+            print_error "$_msg"
+            emit_failure_receipt 1 "preflight" "unsafe_db_url" "$_msg"
+            exit 1
+        fi
+        if [[ "$_resolved_db" == "__MEMORY__" ]]; then
+            DB_IS_SQLITE=false
+            DB_FILE=""
+            DB_DIR=""
+            print_warn "Configured ${APP_LABEL} SQLite URL uses in-memory storage; skipping SQLite file snapshot, rollback, and admin DB seeding/rotation."
+        else
+            DB_FILE="$_resolved_db"
+            DB_DIR="$(dirname "$DB_FILE")"
+            if [[ -f "$DB_FILE" && ! -L "$DB_FILE" ]]; then
+                PRE_EXISTING_STATE=true
+            fi
+        fi
+        unset _resolved_db _resolve_rc
+    else
+        DB_FILE="$DEFAULT_DB_FILE"
+        DB_DIR="$DATA_DIR"
+    fi
+fi
+
+# Preflight validation of all vendor-touched paths & SQLite DB confinement
+# (without unlinking database-RESTORE.db yet; unlink runs after service stop).
+_maint_err=""
+if ! _maint_err="$(validate_and_sanitize_maintainer_paths 0 2>&1)"; then
+    _msg="${_maint_err#ERROR: }"
+    print_error "$_msg"
+    emit_failure_receipt 1 "preflight" "unsafe_path" "$_msg"
+    exit 1
+fi
+unset _maint_err
+
+# Resolve effective web port: explicit AF_APP_PORT/AETHERFLOW_APP_PORT wins,
+# otherwise preserve existing configured port on update/reinstall, else default 8466.
+if [[ -n "$RAW_PORT_OVERRIDE" ]]; then
+    APP_PORT="$RAW_PORT_OVERRIDE"
+elif [[ -n "$EXISTING_WEB_PORT" ]]; then
+    APP_PORT="$EXISTING_WEB_PORT"
+else
+    APP_PORT="$DEFAULT_PORT"
+fi
+export AF_APP_PORT="$APP_PORT"
+
+# Resolve effective web bind address: explicit AF_BIND_ADDRESS wins,
+# otherwise preserve non-wildcard existing bind, else 127.0.0.1.
+if [[ -n "$RAW_BIND_OVERRIDE" ]]; then
+    BIND_HOST="${RAW_BIND_OVERRIDE#[}"
+    BIND_HOST="${BIND_HOST%]}"
+elif [[ -n "$EXISTING_WEB_HOST" && "$EXISTING_WEB_HOST" != "0.0.0.0" && "$EXISTING_WEB_HOST" != "::" && "$EXISTING_WEB_HOST" != "*" ]]; then
+    BIND_HOST="$EXISTING_WEB_HOST"
+else
+    BIND_HOST="127.0.0.1"
+fi
+
+format_host_port() {
+    local host="$1" port="$2"
+    if [[ "$host" == *:* ]]; then
+        printf '[%s]:%s\n' "$host" "$port"
+    else
+        printf '%s:%s\n' "$host" "$port"
+    fi
+}
+
+WEB_LISTEN_ADDR="$(format_host_port "$BIND_HOST" "$APP_PORT")"
+# Map localhost to 127.0.0.1 for curl requests so curl does not race to [::1]
+# between listener-ownership checks and the HTTP probe.
+if [[ "$BIND_HOST" == "0.0.0.0" || "$BIND_HOST" == "*" || "$BIND_HOST" == "" || "$(to_lower_ascii "$BIND_HOST")" == "localhost" ]]; then
+    LOCAL_PROBE_HOST="127.0.0.1"
+elif [[ "$BIND_HOST" == "::" ]]; then
+    LOCAL_PROBE_HOST="[::1]"
+elif [[ "$BIND_HOST" == *:* ]]; then
+    LOCAL_PROBE_HOST="[${BIND_HOST}]"
+else
+    LOCAL_PROBE_HOST="$BIND_HOST"
+fi
+
+# Record previous SFTP exposure state before computing new target so rollback
+# can accurately restore open/closed firewall state.
+PREV_SFTP_EXPOSED=false
+PREV_SFTP_PORT=""
+if [[ "$PRE_EXISTING_STATE" == true && -n "$EXISTING_SFTP_HOST" ]]; then
+    case "$EXISTING_SFTP_HOST" in
+        127.0.0.1|::1|localhost)
+            PREV_SFTP_EXPOSED=false
+            ;;
+        *)
+            PREV_SFTP_EXPOSED=true
+            PREV_SFTP_PORT="${EXISTING_SFTP_PORT:-$DEFAULT_SFTP_PORT}"
+            ;;
+    esac
+fi
+
+# Resolve effective SFTP port and bind address (loopback-only by default).
+if [[ -n "$RAW_SFTP_PORT_OVERRIDE" ]]; then
+    SFTP_PORT="$RAW_SFTP_PORT_OVERRIDE"
+elif [[ -n "$EXISTING_SFTP_PORT" ]]; then
+    SFTP_PORT="$EXISTING_SFTP_PORT"
+else
+    SFTP_PORT="$DEFAULT_SFTP_PORT"
+fi
+
+if [[ "$SFTP_PORT" == "$APP_PORT" ]]; then
+    print_error "PufferPanel SFTP port (${SFTP_PORT}) cannot equal web port (${APP_PORT})."
+    exit 1
+fi
+
+SYNC_SFTP_FIREWALL=false
+if [[ "$EXPOSE_SFTP_MODE" == "true" ]]; then
+    SFTP_BIND_HOST="0.0.0.0"
+    SYNC_SFTP_FIREWALL=true
+elif [[ "$EXPOSE_SFTP_MODE" == "false" ]]; then
+    SFTP_BIND_HOST="127.0.0.1"
+    SYNC_SFTP_FIREWALL=false
+elif [[ -n "$EXISTING_SFTP_HOST" ]]; then
+    SFTP_BIND_HOST="$EXISTING_SFTP_HOST"
+    case "$SFTP_BIND_HOST" in
+        127.0.0.1|::1|localhost) SYNC_SFTP_FIREWALL=false ;;
+        *) SYNC_SFTP_FIREWALL=true ;;
+    esac
+else
+    SFTP_BIND_HOST="127.0.0.1"
+    SYNC_SFTP_FIREWALL=false
+fi
+SFTP_LISTEN_ADDR="$(format_host_port "$SFTP_BIND_HOST" "$SFTP_PORT")"
+
+# Resolve registrationEnabled (disabled by default unless explicitly opted in or preserved).
+if [[ "$ALLOW_REG_MODE" == "true" ]]; then
+    EFFECTIVE_REG_ENABLED="true"
+elif [[ "$ALLOW_REG_MODE" == "false" ]]; then
+    EFFECTIVE_REG_ENABLED="false"
+elif [[ -n "$EXISTING_REG_ENABLED" ]]; then
+    EFFECTIVE_REG_ENABLED="$EXISTING_REG_ENABLED"
+else
+    EFFECTIVE_REG_ENABLED="false"
+fi
+
+# Normalize a bind host to the 3rd-argument connect_addr for af_listener_owned_by_unit:
+# strip brackets; map empty/wildcard to empty string so the shared helper checks
+# every loopback/wildcard listener.
+listener_connect_addr() {
+    local h="${1:-}"
+    h="${h#[}"
+    h="${h%]}"
+    case "$h" in
+        ""|"*"|"0.0.0.0"|"::") printf '' ;;
+        *) printf '%s' "$h" ;;
+    esac
+}
+
+# Listener ownership guards (lead policy): refuse foreign listeners before start
+# and require strict unit ownership after readiness before firewall/commit/lock.
+require_pufferpanel_listener_owned() {
+    local context="$1" connect_addr=""
+    connect_addr="$(listener_connect_addr "$BIND_HOST")"
+    if [[ -n "$connect_addr" ]]; then
+        if af_listener_owned_by_unit "$SERVICE_UNIT" "$APP_PORT" "$connect_addr"; then
+            return 0
+        fi
+    else
+        if af_listener_owned_by_unit "$SERVICE_UNIT" "$APP_PORT"; then
+            return 0
+        fi
+    fi
+    _msg="Refusing ${context}: port ${APP_PORT} is not exclusively owned by active ${SERVICE_UNIT} (foreign listener or service not bound)."
+    print_error "$_msg"
+    emit_failure_receipt 1 "readiness" "foreign_listener" "$_msg"
+    return 1
+}
+
+require_pufferpanel_sftp_listener_owned() {
+    local connect_addr="" attempt max_attempts=5
+    if (( READINESS_ATTEMPTS < max_attempts )); then
+        max_attempts="$READINESS_ATTEMPTS"
+    fi
+    connect_addr="$(listener_connect_addr "$SFTP_BIND_HOST")"
+    for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+        if [[ -n "$connect_addr" ]]; then
+            if af_listener_owned_by_unit "$SERVICE_UNIT" "$SFTP_PORT" "$connect_addr"; then
+                return 0
+            fi
+        else
+            if af_listener_owned_by_unit "$SERVICE_UNIT" "$SFTP_PORT"; then
+                return 0
+            fi
+        fi
+        if (( attempt < max_attempts )); then
+            sleep 1
+        fi
+    done
+    _msg="Refusing to open SFTP firewall port ${SFTP_PORT}/tcp: port ${SFTP_PORT} is not exclusively owned by active ${SERVICE_UNIT} (SFTP bind failure or foreign listener)."
+    print_error "$_msg"
+    emit_failure_receipt 1 "readiness" "sftp_listener_unowned" "$_msg"
+    return 1
+}
+
+refuse_foreign_pufferpanel_listener() {
+    local port="$1" bind_addr="${2:-127.0.0.1}" connect_addr="" scan_rc=0
+    connect_addr="$(listener_connect_addr "$bind_addr")"
+    if [[ -n "$connect_addr" ]]; then
+        if af_listener_owned_by_unit "$SERVICE_UNIT" "$port" "$connect_addr"; then
+            return 0
+        fi
+    else
+        if af_listener_owned_by_unit "$SERVICE_UNIT" "$port"; then
+            return 0
+        fi
+    fi
+    python3 -I - "$port" "$bind_addr" <<'PYEOF' || scan_rc=$?
+import errno, ipaddress, os, pathlib, struct, sys
+
+# Exit codes:
+#   0  = no conflicting foreign listener found
+#   10 = conflicting foreign listener found (port conflict)
+#   11 = /proc/net/tcp{,6} read or parse error (fail closed)
+try:
+    port = int(sys.argv[1])
+except ValueError:
+    raise SystemExit(11)
+if not (1 <= port <= 65535):
+    raise SystemExit(11)
+
+bind_raw = sys.argv[2].strip()
+if bind_raw.startswith("[") and bind_raw.endswith("]"):
+    bind_raw = bind_raw[1:-1]
+bind_lower = bind_raw.lower()
+
+bind_is_wildcard = bind_raw in ("", "*", "0.0.0.0", "::")
+bind_is_localhost = bind_lower == "localhost"
+target_ip = None
+if not bind_is_wildcard and not bind_is_localhost:
+    try:
+        target_ip = ipaddress.ip_address(bind_raw.split("%", 1)[0])
+    except ValueError:
+        raise SystemExit(11)
+    if isinstance(target_ip, ipaddress.IPv6Address) and target_ip.ipv4_mapped is not None:
+        target_ip = target_ip.ipv4_mapped
+
+proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
+port_hex = f"{port:04X}"
+
+def decode_ip(ip_hex, is_v6):
+    # /proc/net/tcp{,6} encodes each 32-bit word in host byte order.
+    if is_v6:
+        if len(ip_hex) != 32:
+            return None
+        try:
+            raw = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+            ip = ipaddress.IPv6Address(raw)
+        except ValueError:
+            return None
+        return ip.ipv4_mapped or ip
+    if len(ip_hex) != 8:
+        return None
+    try:
+        return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+    except ValueError:
+        return None
+
+def conflicts_with_bind(ip, is_v6):
+    wildcard_v6 = is_v6 and ip == ipaddress.IPv6Address("::")
+    if bind_is_wildcard:
+        if bind_raw == "0.0.0.0":
+            return isinstance(ip, ipaddress.IPv4Address) or wildcard_v6
+        return True
+    if bind_is_localhost:
+        return ip.is_loopback or ip.is_unspecified
+    if ip == target_ip or wildcard_v6:
+        return True
+    return isinstance(target_ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("0.0.0.0")
+
+tables_read = 0
+for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
+    table_path = proc_root / "net" / table_name
+    try:
+        raw_text = table_path.read_text(encoding="utf-8", errors="strict")
+    except OSError as exc:
+        if is_v6 and exc.errno == errno.ENOENT:
+            continue
+        sys.stderr.write(f"ERROR: Cannot read {table_path}: {exc.strerror}\n")
+        raise SystemExit(11)
+    except UnicodeDecodeError:
+        sys.stderr.write(f"ERROR: Non-UTF8 data in {table_path}\n")
+        raise SystemExit(11)
+
+    lines = raw_text.splitlines()
+    if not lines:
+        sys.stderr.write(f"ERROR: Empty {table_path}\n")
+        raise SystemExit(11)
+    tables_read += 1
+
+    for idx, line in enumerate(lines[1:], start=2):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if len(parts) < 10 or ":" not in parts[1]:
+            sys.stderr.write(f"ERROR: Malformed line {idx} in {table_path}\n")
+            raise SystemExit(11)
+        ip_hex, local_port_hex = parts[1].rsplit(":", 1)
+        if len(local_port_hex) != 4 or len(parts[3]) != 2 or not parts[9].isdigit():
+            sys.stderr.write(f"ERROR: Malformed fields on line {idx} in {table_path}\n")
+            raise SystemExit(11)
+        try:
+            int(local_port_hex, 16)
+            int(parts[3], 16)
+        except ValueError:
+            sys.stderr.write(f"ERROR: Invalid hex on line {idx} in {table_path}\n")
+            raise SystemExit(11)
+        ip = decode_ip(ip_hex.upper(), is_v6)
+        if ip is None:
+            sys.stderr.write(f"ERROR: Invalid address hex on line {idx} in {table_path}\n")
+            raise SystemExit(11)
+        if parts[3].upper() != "0A":
+            continue
+        if local_port_hex.upper() != port_hex:
+            continue
+        if parts[9] == "0":
+            continue
+        if conflicts_with_bind(ip, is_v6):
+            raise SystemExit(10)
+
+if tables_read == 0:
+    raise SystemExit(11)
+raise SystemExit(0)
+PYEOF
+    if [[ "$scan_rc" -eq 0 ]]; then
+        return 0
+    elif [[ "$scan_rc" -eq 10 ]]; then
+        _msg="Refusing to start ${SERVICE_UNIT}: a foreign process is already listening on port ${port}."
+        print_error "$_msg"
+        emit_failure_receipt 1 "activation" "port_conflict" "$_msg"
+        return 1
+    else
+        _msg="Refusing to start ${SERVICE_UNIT}: failed to parse listening sockets in ${AF_PROC_ROOT:-/proc}/net/tcp{,6} (rc=${scan_rc})."
+        print_error "$_msg"
+        emit_failure_receipt 1 "activation" "proc_scan_error" "$_msg"
+        return 1
+    fi
+}
+
+# Probe whether an existing SQLite database already contains any PufferPanel users.
+# Never opens a pufferpanel-writable SQLite DB directly as root: runs unprivileged
+# via `runuser -u pufferpanel -- env -i python3 -I` (with output piped through
+# sanitize_child_output) when the account exists, or probes a root-private
+# O_NOFOLLOW copy capped at 64 MiB when the account does not exist yet.
+# Returns: 0 = has users, 1 = no DB / empty / unmigrated (no users table) / 0 users,
+#          2 = unsafe/symlinked/hardlinked path, 3 = corrupt/unreadable/oversized SQLite DB (fail closed).
+preflight_db_has_users() {
+    if [[ "$DB_IS_SQLITE" != true || -z "$DB_FILE" ]]; then
+        return 1
+    fi
+    if [[ ! -e "$DB_FILE" && ! -L "$DB_FILE" ]]; then
+        return 1
+    fi
+    if [[ -L "$DB_DIR" || -L "$DB_FILE" ]]; then
+        return 2
+    fi
+
+    local db_base=""
+    db_base="$(basename "$DB_FILE")"
+
+    local probe_script=""
+    IFS= read -r -d '' probe_script <<'PYEOF' || true
+import errno, os, pathlib, shutil, sqlite3, stat, sys, tempfile
+
+data_dir = os.path.abspath(sys.argv[1])
+db_name = sys.argv[2]
+use_private_copy = sys.argv[3] == "copy"
+MAX_COPY_BYTES = 64 * 1024 * 1024
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(data_dir)
+if not p.is_absolute() or ".." in p.parts:
+    raise SystemExit(2)
+
+cur = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for comp in p.parts[1:]:
+        nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur)
+        os.close(cur)
+        cur = nxt
+    try:
+        fd = os.open(db_name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cur)
+    except FileNotFoundError:
+        raise SystemExit(1)
+except OSError as exc:
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+        raise SystemExit(2)
+    raise SystemExit(3)
+finally:
+    os.close(cur)
+
+tmp_dir = None
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit(2)
+    if st.st_size == 0:
+        raise SystemExit(1)
+    if use_private_copy:
+        if st.st_size > MAX_COPY_BYTES:
+            sys.stderr.write(f"ERROR: SQLite database exceeds {MAX_COPY_BYTES} byte preflight copy cap.\n")
+            raise SystemExit(3)
+        probe_base = os.environ.get("AF_JOB_SCRATCH_ROOT") or "/var/tmp"
+        if not os.path.isdir(probe_base):
+            probe_base = "/var/tmp"
+        tmp_dir = tempfile.mkdtemp(prefix="pufferpanel-probe-", dir=probe_base)
+        os.chmod(tmp_dir, 0o700)
+        copy_path = os.path.join(tmp_dir, "probe.db")
+        copied = 0
+        with os.fdopen(os.dup(fd), "rb") as src, open(copy_path, "wb") as dst:
+            os.fchmod(dst.fileno(), 0o600)
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > MAX_COPY_BYTES:
+                    sys.stderr.write(f"ERROR: SQLite database grew beyond {MAX_COPY_BYTES} byte preflight copy cap.\n")
+                    raise SystemExit(3)
+                dst.write(chunk)
+        target_db = copy_path
+    else:
+        target_db = os.path.join(data_dir, db_name)
+finally:
+    os.close(fd)
+
+def query_user_count(path_str, uri_query):
+    uri = pathlib.Path(os.path.abspath(path_str)).as_uri() + "?" + uri_query
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        conn.execute("PRAGMA trusted_schema = OFF;")
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+        ).fetchone()
+        if has_table is None:
+            return 1
+        row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
+        return 0 if (row is not None and int(row[0]) > 0) else 1
+    finally:
+        conn.close()
+
+try:
+    if use_private_copy:
+        try:
+            raise SystemExit(query_user_count(target_db, "mode=ro&immutable=1"))
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"ERROR: Failed to inspect SQLite database {data_dir}/{db_name}: {exc}\n")
+            raise SystemExit(3)
+    else:
+        try:
+            raise SystemExit(query_user_count(target_db, "mode=ro"))
+        except sqlite3.OperationalError as exc:
+            if "readonly database" in str(exc).lower() and os.path.lexists(target_db + "-journal"):
+                try:
+                    raise SystemExit(query_user_count(target_db, "mode=ro&immutable=1"))
+                except sqlite3.DatabaseError as exc2:
+                    sys.stderr.write(f"ERROR: Failed to inspect SQLite database {target_db}: {exc2}\n")
+                    raise SystemExit(3)
+            sys.stderr.write(f"ERROR: Failed to inspect SQLite database {target_db}: {exc}\n")
+            raise SystemExit(3)
+        except sqlite3.DatabaseError as exc:
+            sys.stderr.write(f"ERROR: Failed to inspect SQLite database {target_db}: {exc}\n")
+            raise SystemExit(3)
+finally:
+    if tmp_dir:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+PYEOF
+
+    local rc=0
+    if id -u "$APP_USER" >/dev/null 2>&1; then
+        local probe_cap_dir="" probe_cap_file="" probe_tmp_base="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+        [[ -d "$probe_tmp_base" ]] || probe_tmp_base="/var/tmp"
+        probe_cap_dir="$(mktemp -d "${probe_tmp_base}/pufferpanel-probe-out.XXXXXX")"
+        chmod 0700 "$probe_cap_dir"
+        probe_cap_file="${probe_cap_dir}/out.txt"
+        set +e
+        runuser -u "$APP_USER" -- env -i \
+            PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            HOME="$DATA_DIR" \
+            LANG="C.UTF-8" \
+            python3 -I -c "$probe_script" "$DB_DIR" "$db_base" "direct" 2>&1 | sanitize_child_output "$probe_cap_file"
+        rc="${PIPESTATUS[0]}"
+        set -e
+        if [[ "$rc" -ne 0 && "$rc" -ne 1 && -s "$probe_cap_file" ]]; then
+            local _probe_summary=""
+            _probe_summary="$(head -n 5 "$probe_cap_file" | tr '\n' ' ')"
+            log_warn "Preflight DB probe (${APP_USER}): ${_probe_summary}"
+        fi
+        rm -rf -- "$probe_cap_dir" || true
+    else
+        python3 -I -c "$probe_script" "$DB_DIR" "$db_base" "copy" || rc=$?
+    fi
+    return "$rc"
+}
+
+PREFLIGHT_HAS_USERS=false
+if [[ "$DB_IS_SQLITE" == true ]]; then
+    _db_probe_rc=0
+    preflight_db_has_users || _db_probe_rc=$?
+    if [[ "$_db_probe_rc" -eq 0 ]]; then
+        PREFLIGHT_HAS_USERS=true
+    elif [[ "$_db_probe_rc" -eq 1 ]]; then
+        PREFLIGHT_HAS_USERS=false
+    elif [[ "$_db_probe_rc" -eq 2 ]]; then
+        _msg="Refusing unsafe or symlinked PufferPanel database path at ${DB_FILE}."
+        print_error "$_msg"
+        emit_failure_receipt 1 "preflight" "unsafe_path" "$_msg"
+        exit 1
+    else
+        _msg="Refusing ${ACTION}: existing PufferPanel SQLite database at ${DB_FILE} is corrupt or unreadable (sqlite3 DatabaseError)."
+        print_error "$_msg"
+        emit_failure_receipt 1 "preflight" "corrupt_database" "$_msg"
+        exit 1
+    fi
+    unset _db_probe_rc
+fi
+
+validate_pufferpanel_password() {
+    local candidate="$1"
+    ADMIN_PASS_VALID=0
+    ADMIN_PASS_ERROR=""
+    if [[ -z "$candidate" ]]; then
+        ADMIN_PASS_ERROR="admin password is unset"
+        return 0
+    fi
+    local check_err=""
+    if ! check_err="$(printf '%s' "$candidate" | python3 -I -c '
+import sys
+raw = sys.stdin.read()
+if not raw:
+    print("admin password is empty")
+    raise SystemExit(1)
+if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+    print("admin password contains control characters or newlines")
+    raise SystemExit(1)
+if len(raw) < 8:
+    print("admin password must be at least 8 characters (PufferPanel requirement)")
+    raise SystemExit(1)
+if len(raw.encode("utf-8")) > 72:
+    print("admin password exceeds 72 UTF-8 bytes (bcrypt limit)")
+    raise SystemExit(1)
+')"; then
+        ADMIN_PASS_ERROR="${check_err:-invalid admin password}"
+        return 0
+    fi
+    ADMIN_PASS_VALID=1
+}
+
+derive_pufferpanel_username() {
+    LC_ALL=C python3 -I - "$1" <<'PYEOF'
+import re, sys, urllib.parse
+
+raw = (sys.argv[1] or "").strip()
+if "@" in raw:
+    raw = raw.split("@", 1)[0]
+cleaned = re.sub(r"[^A-Za-z0-9._~-]+", "_", raw).strip("_")
+cleaned = cleaned[:100]
+if len(cleaned) < 5:
+    if cleaned:
+        cleaned = (cleaned + "_admin")[:100]
+    else:
+        cleaned = "admin"
+if len(cleaned) < 5 or urllib.parse.quote(cleaned, safe="") != cleaned:
+    cleaned = "admin"
+print(cleaned)
+PYEOF
+}
+
+derive_email_local_part() {
+    LC_ALL=C python3 -I - "$1" <<'PYEOF'
+import re, sys
+
+raw = (sys.argv[1] or "").strip().lower()
+cleaned = re.sub(r"\.+", ".", raw).strip(".")
+cleaned = re.sub(r"[^a-z0-9._+-]+", "_", cleaned).strip(".")
+if not cleaned:
+    cleaned = "admin"
+print(cleaned[:64])
+PYEOF
+}
+
+if [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 ]]; then
+    RAW_ADMIN_USER="${CALLER_CONFIG_USER:-${CALLER_MASTER_USER:-${_LOADED_MASTER_USER:-}}}"
+else
+    RAW_ADMIN_USER="${CALLER_CONFIG_USER:-$CALLER_MASTER_USER}"
+fi
+
+BASE_DOMAIN=""
+if declare -F get_base_domain >/dev/null 2>&1; then
+    BASE_DOMAIN="$(get_base_domain || true)"
+fi
+
+# Determine whether TLS is actually enabled for PufferPanel's Apache vhost so we
+# do not set panel.web.cookies.secure=true or https:// masterUrl on plain-HTTP
+# vhosts (which breaks 2FA/passkey login flows).
+TLS_ENABLED=false
+INGRESS_PUBLIC_DOMAIN=""
+resolve_pufferpanel_tls_and_ingress() {
+    local apache_vhost="${AETHERFLOW_APACHE_ROOT:-/etc/apache2}/sites-available/${PACKAGE_NAME}.conf"
+    local -a db_candidates=(
+        "${AF_DB_PATH:-}"
+        "${DB_PATH:-}"
+        "${AETHERFLOW_DB_PATH:-}"
+        "${AETHERFLOW_DATA_DIR:+${AETHERFLOW_DATA_DIR%/}/aetherflow.sqlite}"
+        /var/lib/aetherflow/aetherflow.sqlite
+        /opt/AetherFlow/current/data/aetherflow.sqlite
+        /opt/AetherFlow/data/aetherflow.sqlite
+        /opt/AetherFlow/backend/data/aetherflow.sqlite
+    )
+    local out=""
+    out="$(python3 -I - "$apache_vhost" "${db_candidates[@]}" <<'PYEOF' 2>/dev/null || true
+import os, pathlib, re, sqlite3, stat, sys
+
+apache_vhost = sys.argv[1]
+db_candidates = sys.argv[2:]
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+def open_regular_nofollow(path_str):
+    p = pathlib.PurePosixPath(os.path.abspath(path_str))
+    if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+        return -1
+    try:
+        dir_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    except OSError:
+        return -1
+    try:
+        for comp in p.parent.parts[1:]:
+            nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+        fd = os.open(p.name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                os.close(fd)
+                return -1
+        except OSError:
+            os.close(fd)
+            return -1
+        return fd
+    except OSError:
+        return -1
+    finally:
+        os.close(dir_fd)
+
+tls_enabled = None
+public_domain = ""
+
+for cand in db_candidates:
+    if not cand:
+        continue
+    fd = open_regular_nofollow(cand)
+    if fd < 0:
+        continue
+    try:
+        hdr = os.read(fd, 16)
+    except OSError:
+        hdr = b""
+    finally:
+        os.close(fd)
+    if hdr != b"SQLite format 3\x00":
+        continue
+    conn = None
+    try:
+        conn = sqlite3.connect(pathlib.Path(os.path.abspath(cand)).as_uri() + "?mode=ro", uri=True, timeout=2.0)
+        conn.execute("PRAGMA trusted_schema = OFF;")
+        cur = conn.cursor()
+        has_tbl = cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_ingress_configs'").fetchone()
+        if has_tbl is not None:
+            row = cur.execute(
+                "SELECT * FROM app_ingress_configs WHERE LOWER(app_name) = ? LIMIT 1",
+                ("pufferpanel",),
+            ).fetchone()
+            if row is not None and cur.description:
+                rmap = {col[0]: row[i] for i, col in enumerate(cur.description)}
+                ext = bool(rmap.get("external_access_enabled", rmap.get("external_enabled", 0)) or 0)
+                tls = bool(rmap.get("tls_enabled", 0) or 0)
+                dom = str(rmap.get("public_domain", rmap.get("custom_domain", "")) or "").strip()
+                if ext and DOMAIN_RE.fullmatch(dom):
+                    public_domain = dom
+                tls_enabled = ext and tls
+                break
+    except sqlite3.DatabaseError:
+        continue
+    finally:
+        if conn is not None:
+            conn.close()
+
+if tls_enabled is None:
+    fd = open_regular_nofollow(apache_vhost)
+    if fd >= 0:
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as fh:
+                content = fh.read(262144)
+            for raw_line in content.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if re.match(r"^SSLEngine\s+on(?:\s|$|#)", line, re.IGNORECASE):
+                    tls_enabled = True
+                    break
+        except OSError:
+            pass
+
+print("true" if tls_enabled is True else "false")
+print(public_domain)
+PYEOF
+    )"
+    local detected_tls="" detected_dom=""
+    if [[ -n "$out" ]]; then
+        {
+            IFS= read -r detected_tls || true
+            IFS= read -r detected_dom || true
+        } <<< "$out"
+    fi
+    if [[ "$TLS_OVERRIDE_MODE" == "true" ]]; then
+        TLS_ENABLED=true
+    elif [[ "$TLS_OVERRIDE_MODE" == "false" ]]; then
+        TLS_ENABLED=false
+    elif [[ "$detected_tls" == "true" ]]; then
+        TLS_ENABLED=true
+    else
+        TLS_ENABLED=false
+    fi
+    INGRESS_PUBLIC_DOMAIN="$detected_dom"
+}
+resolve_pufferpanel_tls_and_ingress
+
+EFFECTIVE_ADMIN_USER="$(derive_pufferpanel_username "${RAW_ADMIN_USER:-admin}")"
+EMAIL_LOCAL_PART="$(derive_email_local_part "$EFFECTIVE_ADMIN_USER")"
+if [[ -n "$RAW_ADMIN_EMAIL_OVERRIDE" ]]; then
+    EFFECTIVE_ADMIN_EMAIL="$RAW_ADMIN_EMAIL_OVERRIDE"
+elif [[ "${RAW_ADMIN_USER:-}" =~ ^[^@[:space:]]+@[^@[:space:].]+\.[^@[:space:]]+$ ]]; then
+    EFFECTIVE_ADMIN_EMAIL="$RAW_ADMIN_USER"
+elif [[ -n "$BASE_DOMAIN" ]]; then
+    EFFECTIVE_ADMIN_EMAIL="${EMAIL_LOCAL_PART}@${BASE_DOMAIN}"
+else
+    EFFECTIVE_ADMIN_EMAIL="${EMAIL_LOCAL_PART}@pufferpanel.local"
+fi
+
+# Credential resolution & policy (LEAD decision):
+# - Native game servers share the pufferpanel uid and can read database.db
+#   (including bcrypt hashes), so fresh installs do NOT reuse AetherFlow
+#   MASTER_PASS by default. Instead, a random >=24-char password is generated
+#   via openssl rand and written root:root 0600 to
+#   /etc/aetherflow-pufferpanel/initial-admin-credentials.
+# - Opt-in AF_PUFFERPANEL_USE_MASTER_PASSWORD=1 (direct CLI) reuses MASTER_PASS
+#   with an explicit risk warning.
+# - Updates, reinstalls, retained state, open-setup installs, and non-SQLite
+#   databases preserve existing users and never seed a new admin user.
+# - Password rotation (direct CLI only: AF_FORCE_PASSWORD_ROTATION=1 or explicit
+#   AF_CONFIG_PASS, when AF_KEEP_EXISTING_SECRETS is not truthy) updates only
+#   the admin user (joined on admin scope) and revokes its sessions rows.
+SHOULD_SEED_ADMIN=0
+SHOULD_ROTATE_PASSWORD=0
+ADMIN_PASS=""
+ADMIN_PASS_GENERATED=false
+ADMIN_PASS_NEEDS_GENERATION=false
+
+_ROTATION_REQUESTED=0
+if [[ "$KEEP_EXISTING_SECRETS" -eq 0 && ( -n "$CALLER_CONFIG_PASS" || "$FORCE_PASSWORD_ROTATION" -eq 1 ) ]]; then
+    _ROTATION_REQUESTED=1
+fi
+
+if [[ "$DB_IS_SQLITE" != true ]]; then
+    if [[ "$_ROTATION_REQUESTED" -eq 1 ]]; then
+        _msg="Refusing ${APP_LABEL} password rotation: configured database dialect '${DB_DIALECT}' is not local SQLite."
+        print_error "$_msg"
+        emit_failure_receipt 1 "preflight" "unsupported_database" "$_msg"
+        exit 1
+    fi
+elif [[ "$PREFLIGHT_HAS_USERS" == true ]]; then
+    if [[ "$_ROTATION_REQUESTED" -eq 1 ]]; then
+        SHOULD_ROTATE_PASSWORD=1
+        if [[ -n "$CALLER_CONFIG_PASS" ]]; then
+            ADMIN_PASS="$CALLER_CONFIG_PASS"
+            validate_pufferpanel_password "$ADMIN_PASS"
+            if [[ "$ADMIN_PASS_VALID" -ne 1 ]]; then
+                _msg="Refusing ${APP_LABEL} password rotation without a valid password (${ADMIN_PASS_ERROR})."
+                print_error "$_msg"
+                emit_failure_receipt 1 "preflight" "credentials" "$_msg"
+                exit 1
+            fi
+        elif [[ "$USE_MASTER_PASSWORD" -eq 1 ]]; then
+            if [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 ]]; then
+                ADMIN_PASS="${CALLER_MASTER_PASS:-${_LOADED_MASTER_PASS:-}}"
+            else
+                ADMIN_PASS="$CALLER_MASTER_PASS"
+            fi
+            validate_pufferpanel_password "$ADMIN_PASS"
+            if [[ "$ADMIN_PASS_VALID" -ne 1 ]]; then
+                _msg="Refusing ${APP_LABEL} password rotation with AF_PUFFERPANEL_USE_MASTER_PASSWORD=1 (${ADMIN_PASS_ERROR})."
+                print_error "$_msg"
+                emit_failure_receipt 1 "preflight" "credentials" "$_msg"
+                exit 1
+            fi
+            print_warn "AF_PUFFERPANEL_USE_MASTER_PASSWORD=1 is set: rotating ${APP_LABEL} admin password to AetherFlow MASTER_PASS. Warning: native game servers run as ${APP_USER} and can read ${DB_FILE} (including the admin bcrypt hash)."
+        else
+            ADMIN_PASS_NEEDS_GENERATION=true
+            ADMIN_PASS_GENERATED=true
+        fi
+    fi
+elif [[ "$PRE_EXISTING_STATE" == true || "$KEEP_EXISTING_SECRETS" -eq 1 || "$ACTION" != "install" ]]; then
+    if [[ "$FORCE_PASSWORD_ROTATION" -eq 1 && "$KEEP_EXISTING_SECRETS" -eq 0 ]]; then
+        _msg="Cannot rotate ${APP_LABEL} admin password because no users exist in ${DB_FILE}."
+        print_error "$_msg"
+        emit_failure_receipt 1 "preflight" "credentials" "$_msg"
+        exit 1
+    fi
+    SHOULD_SEED_ADMIN=0
+    log_info "Skipping initial ${APP_LABEL} admin seeding (action=${ACTION}, pre_existing_state=${PRE_EXISTING_STATE}, keep_existing_secrets=${KEEP_EXISTING_SECRETS})."
+else
+    # Fresh SQLite install with no existing state or users.
+    if [[ "$ALLOW_OPEN_SETUP" -eq 1 ]]; then
+        SHOULD_SEED_ADMIN=0
+        print_warn "AF_PUFFERPANEL_ALLOW_OPEN_SETUP=1 set; no initial ${APP_LABEL} admin user will be seeded. Create an admin later with: sudo -u ${APP_USER} /usr/sbin/pufferpanel --config ${CONFIG_FILE} user add"
+    elif [[ -n "$CALLER_CONFIG_PASS" ]]; then
+        ADMIN_PASS="$CALLER_CONFIG_PASS"
+        validate_pufferpanel_password "$ADMIN_PASS"
+        if [[ "$ADMIN_PASS_VALID" -ne 1 ]]; then
+            _msg="Refusing fresh ${APP_LABEL} install with invalid AF_CONFIG_PASS (${ADMIN_PASS_ERROR})."
+            print_error "$_msg"
+            emit_failure_receipt 1 "preflight" "credentials" "$_msg"
+            exit 1
+        fi
+        SHOULD_SEED_ADMIN=1
+    elif [[ "$USE_MASTER_PASSWORD" -eq 1 ]]; then
+        if [[ "$_AF_MASTER_CREDS_PREEXISTED" -eq 1 ]]; then
+            ADMIN_PASS="${CALLER_AF_PASS:-${CALLER_MASTER_PASS:-${_LOADED_MASTER_PASS:-}}}"
+        else
+            ADMIN_PASS="${CALLER_AF_PASS:-$CALLER_MASTER_PASS}"
+        fi
+        validate_pufferpanel_password "$ADMIN_PASS"
+        if [[ "$ADMIN_PASS_VALID" -ne 1 ]]; then
+            _msg="Refusing fresh ${APP_LABEL} install with AF_PUFFERPANEL_USE_MASTER_PASSWORD=1 without valid MASTER_PASS (${ADMIN_PASS_ERROR})."
+            print_error "$_msg"
+            emit_failure_receipt 1 "preflight" "credentials" "$_msg"
+            exit 1
+        fi
+        print_warn "AF_PUFFERPANEL_USE_MASTER_PASSWORD=1 is set: seeding ${APP_LABEL} admin with AetherFlow MASTER_PASS. Warning: native game servers run as ${APP_USER} and can read ${DB_FILE} (including the admin bcrypt hash)."
+        SHOULD_SEED_ADMIN=1
+    else
+        ADMIN_PASS_NEEDS_GENERATION=true
+        ADMIN_PASS_GENERATED=true
+        SHOULD_SEED_ADMIN=1
+    fi
+fi
+
+# Scrub all temporary credential holders; ADMIN_PASS stays unexported.
+unset CALLER_MASTER_USER CALLER_MASTER_PASS CALLER_CONFIG_USER CALLER_CONFIG_PASS CALLER_AF_PASS _LOADED_MASTER_USER _LOADED_MASTER_PASS _ROTATION_REQUESTED
+
+# Fail early before download/mutation if a foreign process already holds APP_PORT.
+refuse_foreign_pufferpanel_listener "$APP_PORT" "$BIND_HOST"
+
+# State variables for cleanup & rollback trap.
+INSTALL_COMMITTED=false
+STATE_MUTATED=false
+SERVICE_STOPPED_BY_INSTALLER=false
+PUFFERPANEL_RUNTIME_MASKED=false
+FIREWALL_MUTATED=false
+CREATED_USER=false
+CREATED_INITIAL_CREDS_FILE=false
+DL_DIR=""
+STAGE_DIR=""
+RECOVERY_DIR=""
+PREV_DEB_STATUS="not-installed"
+PREV_DEB_VERSION="<none>"
+WAS_ACTIVE=false
+WAS_ENABLED=false
+HAD_DB_FILE=false
+HAD_DB_WAL=false
+HAD_DB_SHM=false
+HAD_DB_JOURNAL=false
+HAD_VERSION_RECEIPT=false
+HAD_LOCK_FILE=false
+HAVE_PREV_DEB=false
+PREV_DEB_COPY=""
+
+restore_config_and_db_from_snapshot() {
+    local ok=0
+    if [[ "$HAD_CONFIG_DIR" == true ]]; then
+        safe_restore_path_from_backup "${RECOVERY_DIR}/snapshot/config_dir" "$CONFIG_DIR" || ok=1
+    else
+        safe_rm_rf "$CONFIG_DIR" || ok=1
+    fi
+
+    if [[ "$DB_IS_SQLITE" == true && -n "$DB_FILE" ]]; then
+        if [[ "$HAD_DB_FILE" == true ]]; then
+            safe_restore_path_from_backup "${RECOVERY_DIR}/snapshot/database.db" "$DB_FILE" || ok=1
+        else
+            rm -f -- "$DB_FILE" || ok=1
+        fi
+        if [[ "$HAD_DB_WAL" == true ]]; then
+            safe_restore_path_from_backup "${RECOVERY_DIR}/snapshot/database.db-wal" "${DB_FILE}-wal" || ok=1
+        else
+            rm -f -- "${DB_FILE}-wal" || ok=1
+        fi
+        if [[ "$HAD_DB_SHM" == true ]]; then
+            safe_restore_path_from_backup "${RECOVERY_DIR}/snapshot/database.db-shm" "${DB_FILE}-shm" || ok=1
+        else
+            rm -f -- "${DB_FILE}-shm" || ok=1
+        fi
+        if [[ "$HAD_DB_JOURNAL" == true ]]; then
+            safe_restore_path_from_backup "${RECOVERY_DIR}/snapshot/database.db-journal" "${DB_FILE}-journal" || ok=1
+        else
+            rm -f -- "${DB_FILE}-journal" || ok=1
+        fi
+    fi
+    return "$ok"
+}
+
+verify_restored_config_and_db() {
+    local ok=0
+    if [[ "$HAD_CONFIG_DIR" == true && -f "${RECOVERY_DIR}/snapshot/config_dir/config.json" ]]; then
+        if ! cmp -s -- "${RECOVERY_DIR}/snapshot/config_dir/config.json" "$CONFIG_FILE"; then
+            ok=1
+        fi
+    fi
+    if [[ "$DB_IS_SQLITE" == true && "$HAD_DB_FILE" == true && -f "${RECOVERY_DIR}/snapshot/database.db" ]]; then
+        if ! cmp -s -- "${RECOVERY_DIR}/snapshot/database.db" "$DB_FILE"; then
+            ok=1
+        fi
+    fi
+    return "$ok"
+}
+
+tighten_sqlite_db_files() {
+    [[ "$DB_IS_SQLITE" == true && -n "$DB_FILE" && -n "$DB_DIR" ]] || return 0
+    local db_item=""
+    for db_item in "$DB_FILE" "${DB_FILE}-wal" "${DB_FILE}-shm" "${DB_FILE}-journal"; do
+        if [[ -e "$db_item" || -L "$db_item" ]]; then
+            safe_fchown_fchmod_regular "$db_item" "$APP_USER" 0600 0 || return 1
+        fi
+    done
+    return 0
+}
+
+# Tighten vendor DB backup copies (database-RESTORE.db and *.N.backup) via
+# O_NOFOLLOW fd fchown+fchmod (never path chown -h), and when prune_flag=1
+# prune older numeric *.N.backup copies keeping only the newest 2 validated files.
+tighten_vendor_db_backups() {
+    local prune_flag="${1:-0}"
+    [[ "$DB_IS_SQLITE" == true && -n "$DB_FILE" && -n "$DB_DIR" && -d "$DB_DIR" && ! -L "$DB_DIR" ]] || return 0
+    python3 -I - "$APP_USER" "$DATA_DIR" "$DB_DIR" "$(basename "$DB_FILE")" "$prune_flag" <<'PYEOF' || true
+import errno, grp, os, pathlib, pwd, re, stat, sys
+
+app_user, data_dir, db_dir, db_name, prune_raw = sys.argv[1:6]
+prune = prune_raw == "1"
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+is_root = os.geteuid() == 0
+pp_uid = pp_gid = None
+if is_root:
+    try:
+        pp_uid = pwd.getpwnam(app_user).pw_uid
+        pp_gid = grp.getgrnam(app_user).gr_gid
+    except KeyError:
+        raise SystemExit(0)
+
+def open_dir_nofollow(dir_path):
+    p = pathlib.PurePosixPath(dir_path)
+    if not p.is_absolute() or ".." in p.parts:
+        return -1
+    try:
+        cur = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    except OSError:
+        return -1
+    try:
+        for comp in p.parts[1:]:
+            nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        return cur
+    except OSError:
+        os.close(cur)
+        return -1
+
+def tighten_one(dir_fd, name):
+    try:
+        fd = os.open(name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        if is_root:
+            if st.st_uid != pp_uid:
+                return None
+            os.fchown(fd, pp_uid, pp_gid)
+        else:
+            if st.st_uid != os.geteuid():
+                return None
+        os.fchmod(fd, 0o600)
+        return st
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+dirs_to_scan = []
+if data_dir == db_dir:
+    dirs_to_scan.append((db_dir, sorted({db_name, "database.db"})))
+else:
+    dirs_to_scan.append((data_dir, ["database.db"]))
+    dirs_to_scan.append((db_dir, [db_name]))
+
+for target_dir, bases in dirs_to_scan:
+    dir_fd = open_dir_nofollow(target_dir)
+    if dir_fd < 0:
+        continue
+    try:
+        tighten_one(dir_fd, "database-RESTORE.db")
+        try:
+            entries = os.listdir(dir_fd)
+        except OSError:
+            continue
+        for base in bases:
+            pat = re.compile(r"^" + re.escape(base) + r"\.([0-9]+)\.backup$")
+            valid_backups = []
+            for entry in entries:
+                m = pat.match(entry)
+                if not m:
+                    continue
+                st = tighten_one(dir_fd, entry)
+                if st is not None:
+                    valid_backups.append((int(m.group(1)), st.st_mtime_ns, entry))
+            if prune and len(valid_backups) > 2:
+                valid_backups.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                for _, _, old_name in valid_backups[2:]:
+                    try:
+                        os.unlink(old_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+    finally:
+        os.close(dir_fd)
+PYEOF
+    return 0
+}
+
+cleanup_pufferpanel() {
+    local status="$?"
+    local restore_failed=false
+    local lock_timeout=""
+    trap - EXIT INT TERM
+    set +e
+
+    lock_timeout="$(apt_lock_timeout_value)"
+
+    if [[ "$INSTALL_COMMITTED" != true ]]; then
+        [[ "$status" -ne 0 ]] || status=1
+        if [[ "$STATE_MUTATED" == true && -n "$RECOVERY_DIR" && -d "$RECOVERY_DIR" ]]; then
+            quiesce_services_for_rollback "$SERVICE_UNIT" || restore_failed=true
+            terminate_pufferpanel_processes || restore_failed=true
+
+            # Restore firewall state if we mutated it.
+            if [[ "$FIREWALL_MUTATED" == true ]]; then
+                if [[ "$PREV_SFTP_EXPOSED" == true && -n "$PREV_SFTP_PORT" ]]; then
+                    af_firewall_sync_package_ports "$PACKAGE_NAME" "${PREV_SFTP_PORT}/tcp" || restore_failed=true
+                else
+                    af_firewall_close_package "$PACKAGE_NAME" || restore_failed=true
+                fi
+                FIREWALL_MUTATED=false
+            fi
+
+            if [[ "$PREV_DEB_STATUS" == "installed" && "$PREV_DEB_VERSION" != "<none>" ]]; then
+                # Keep unit masked while restoring config/DB and reinstalling prev.deb;
+                # vendor postinst root db upgrade stays disabled via PUFFER_PANEL_ENABLE=false.
+                af_logged systemctl mask --runtime "$SERVICE_UNIT" || true
+                PUFFERPANEL_RUNTIME_MASKED=true
+
+                restore_config_and_db_from_snapshot || restore_failed=true
+
+                local cur_ver=""
+                cur_ver="$(LC_ALL=C installed_apt_package_version "$PACKAGE_NAME" 2>/dev/null || true)"
+                if [[ "$cur_ver" != "$PREV_DEB_VERSION" ]]; then
+                    if [[ "$HAVE_PREV_DEB" == true && -f "$PREV_DEB_COPY" ]]; then
+                        local prev_deb_ver="" prev_deb_pkg=""
+                        prev_deb_pkg="$(LC_ALL=C dpkg-deb -f "$PREV_DEB_COPY" Package 2>/dev/null || true)"
+                        prev_deb_ver="$(LC_ALL=C dpkg-deb -f "$PREV_DEB_COPY" Version 2>/dev/null || true)"
+                        if [[ "$prev_deb_pkg" != "$PACKAGE_NAME" || "$prev_deb_ver" != "$PREV_DEB_VERSION" ]]; then
+                            print_warn "Cached previous .deb metadata mismatch (pkg=${prev_deb_pkg:-unknown}, ver=${prev_deb_ver:-unknown}; expected ${PACKAGE_NAME}/${PREV_DEB_VERSION})."
+                            restore_failed=true
+                        else
+                            local rb_maint_err=""
+                            if ! terminate_pufferpanel_processes; then
+                                print_warn "Refusing rollback .deb reinstall because surviving ${APP_USER} processes remain."
+                                restore_failed=true
+                            elif ! rb_maint_err="$(validate_and_sanitize_maintainer_paths 1 2>&1)"; then
+                                print_warn "Refusing rollback .deb reinstall due to unsafe maintainer-script path: ${rb_maint_err#ERROR: }"
+                                restore_failed=true
+                            else
+                                local rb_stage=""
+                                rb_stage="$(mktemp -d "/var/tmp/pufferpanel-rb.XXXXXX")" || restore_failed=true
+                                if [[ -n "$rb_stage" ]]; then
+                                    chmod 0755 "$rb_stage" || true
+                                    install -m 0644 -- "$PREV_DEB_COPY" "${rb_stage}/prev.deb" || restore_failed=true
+                                    (
+                                        export DEBIAN_FRONTEND=noninteractive
+                                        export PUFFER_PANEL_ENABLE=false
+                                        export PUFFER_DAEMON_DATA_ROOT="$DATA_DIR"
+                                        af_logged command apt-get install \
+                                            -o "DPkg::Lock::Timeout=${lock_timeout}" \
+                                            -y --allow-downgrades --reinstall \
+                                            -o Dpkg::Options::=--force-confdef \
+                                            -o Dpkg::Options::=--force-confold \
+                                            "${rb_stage}/prev.deb"
+                                    ) || restore_failed=true
+                                    rm -rf -- "$rb_stage" || true
+                                    cur_ver="$(LC_ALL=C installed_apt_package_version "$PACKAGE_NAME" 2>/dev/null || true)"
+                                    if [[ "$cur_ver" != "$PREV_DEB_VERSION" ]]; then
+                                        restore_failed=true
+                                    fi
+                                fi
+                            fi
+                        fi
+                    else
+                        print_warn "Cannot downgrade ${PACKAGE_NAME} back to ${PREV_DEB_VERSION} (no cached previous .deb available)."
+                        restore_failed=true
+                    fi
+                fi
+                quiesce_services_for_rollback "$SERVICE_UNIT" || restore_failed=true
+                terminate_pufferpanel_processes || restore_failed=true
+
+                # Re-restore and verify config.json + DB after prev.deb postinst.
+                restore_config_and_db_from_snapshot || restore_failed=true
+                verify_restored_config_and_db || restore_failed=true
+                tighten_sqlite_db_files || true
+                if [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
+                    safe_fchown_fchmod_regular "$CONFIG_FILE" "$APP_USER" 0600 1 2>/dev/null || true
+                fi
+            else
+                # Failed fresh install (or install over pre-existing/retained state):
+                # NEVER run vendor `apt-get purge` (whose postrm runs raw rm -rf and
+                # userdel -r) if ANY data/config/log/web dir or user pre-existed!
+                if apt_package_has_active_or_transitional_payload "$PACKAGE_NAME"; then
+                    if terminate_pufferpanel_processes; then
+                        if [[ "$PRE_EXISTING_STATE" == false \
+                            && "$HAD_DATA_DIR" == false \
+                            && "$HAD_CONFIG_DIR" == false \
+                            && "$HAD_LOG_DIR" == false \
+                            && "$HAD_WEB_DIR" == false \
+                            && "$CREATED_USER" == true ]]; then
+                            DEBIAN_FRONTEND=noninteractive af_logged command apt-get purge \
+                                -o "DPkg::Lock::Timeout=${lock_timeout}" \
+                                -y --no-auto-remove "$PACKAGE_NAME" || restore_failed=true
+                        else
+                            DEBIAN_FRONTEND=noninteractive af_logged command apt-get remove \
+                                -o "DPkg::Lock::Timeout=${lock_timeout}" \
+                                -y --no-auto-remove "$PACKAGE_NAME" || restore_failed=true
+                        fi
+                    else
+                        restore_failed=true
+                    fi
+                fi
+
+                restore_config_and_db_from_snapshot || restore_failed=true
+
+                if [[ "$HAD_DATA_DIR" == false && -d "$DATA_DIR" ]]; then
+                    safe_rm_rf "$DATA_DIR" || restore_failed=true
+                fi
+                if [[ "$HAD_LOG_DIR" == false && -d "$LOG_DIR" ]]; then
+                    safe_rm_rf "$LOG_DIR" || restore_failed=true
+                fi
+                if [[ "$HAD_WEB_DIR" == false && -d "$WEB_DIR" ]]; then
+                    safe_rm_rf "$WEB_DIR" || restore_failed=true
+                fi
+                if [[ "$CREATED_USER" == true ]]; then
+                    if id -u "$APP_USER" >/dev/null 2>&1; then
+                        af_logged userdel "$APP_USER" || true
+                    fi
+                    if getent group "$APP_USER" >/dev/null 2>&1; then
+                        af_logged groupdel "$APP_USER" || true
+                    fi
+                fi
+            fi
+
+            if [[ "$CREATED_INITIAL_CREDS_FILE" == true ]]; then
+                if [[ "$HAD_INITIAL_CREDS_FILE" == true && -f "${RECOVERY_DIR}/snapshot/initial-admin-credentials" ]]; then
+                    safe_restore_path_from_backup "${RECOVERY_DIR}/snapshot/initial-admin-credentials" "$INITIAL_CREDS_FILE" || restore_failed=true
+                else
+                    safe_unlink_regular_file "$INITIAL_CREDS_FILE" || restore_failed=true
+                fi
+            fi
+
+            if [[ "$HAD_VERSION_RECEIPT" == true ]]; then
+                safe_restore_path_from_backup "${RECOVERY_DIR}/snapshot/.af-version" "$VERSION_RECEIPT" || restore_failed=true
+            else
+                safe_unlink_regular_file "$VERSION_RECEIPT" || restore_failed=true
+            fi
+
+            if [[ "$HAD_INITIAL_CREDS_DIR" == false && "$HAD_INITIAL_CREDS_FILE" == false && "$HAD_VERSION_RECEIPT" == false && -d "$INITIAL_CREDS_DIR" ]]; then
+                safe_rm_rf "$INITIAL_CREDS_DIR" || restore_failed=true
+            fi
+
+            if [[ "$HAD_DROPIN_DIR" == true ]]; then
+                safe_restore_path_from_backup "${RECOVERY_DIR}/snapshot/dropin_dir" "$DROPIN_DIR" || restore_failed=true
+            else
+                safe_rm_rf "$DROPIN_DIR" || restore_failed=true
+            fi
+
+            local _lock_file=""
+            _lock_file="$(lock_path "$PACKAGE_NAME")"
+            if [[ "$HAD_LOCK_FILE" == true ]]; then
+                safe_restore_path_from_backup "${RECOVERY_DIR}/snapshot/lock" "$_lock_file" || restore_failed=true
+            else
+                rm -f -- "$_lock_file" || restore_failed=true
+            fi
+
+            if [[ "$PUFFERPANEL_RUNTIME_MASKED" == true ]]; then
+                af_logged systemctl unmask --runtime "$SERVICE_UNIT" || restore_failed=true
+                PUFFERPANEL_RUNTIME_MASKED=false
+            fi
+            af_logged systemctl daemon-reload || restore_failed=true
+
+            if [[ "$restore_failed" == false ]]; then
+                # Restore enabled state and active state independently.
+                if [[ "$WAS_ENABLED" == true ]]; then
+                    af_logged systemctl enable "$SERVICE_UNIT" || restore_failed=true
+                else
+                    af_logged systemctl disable "$SERVICE_UNIT" || true
+                fi
+                if [[ "$WAS_ACTIVE" == true ]]; then
+                    af_logged systemctl start "$SERVICE_UNIT" || restore_failed=true
+                fi
+            fi
+        else
+            # Failure occurred before host files were mutated (e.g. during snapshot
+            # after stop_systemd_unit): unmask if masked and restart if it was active.
+            if [[ "$PUFFERPANEL_RUNTIME_MASKED" == true ]]; then
+                af_logged systemctl unmask --runtime "$SERVICE_UNIT" || restore_failed=true
+                PUFFERPANEL_RUNTIME_MASKED=false
+            fi
+            if [[ "$SERVICE_STOPPED_BY_INSTALLER" == true && "$WAS_ACTIVE" == true ]]; then
+                af_logged systemctl start "$SERVICE_UNIT" || restore_failed=true
+            fi
+        fi
+    fi
+
+    [[ -z "$DL_DIR" ]] || rm -rf -- "$DL_DIR" || true
+    [[ -z "$STAGE_DIR" ]] || rm -rf -- "$STAGE_DIR" || true
+    if [[ "$restore_failed" == true ]]; then
+        status=1
+        emit_failure_receipt "$status" "rollback" "incomplete_rollback" "Rollback incomplete; recovery backup preserved at ${RECOVERY_DIR:-unknown}"
+        print_warn "Rollback incomplete; recovery backup preserved at ${RECOVERY_DIR:-unknown}."
+    elif [[ -n "$RECOVERY_DIR" && -d "$RECOVERY_DIR" ]]; then
+        rm -rf -- "$RECOVERY_DIR" || true
+    fi
+    exit "$status"
+}
+trap cleanup_pufferpanel EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+report_progress 10 "Checking disk capacity and resolving ${APP_LABEL} release..."
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+mkdir -p "$SCRATCH_ROOT"
+check_disk_space "$SCRATCH_ROOT" 256
+if [[ "$SCRATCH_ROOT" != "/var/tmp" ]]; then
+    check_disk_space "/var/tmp" 256
+fi
+check_disk_space "/var/backups" 256
+
+DL_DIR="$(mktemp -d "${SCRATCH_ROOT}/pufferpanel-dl.XXXXXX")"
+chmod 0700 "$DL_DIR"
+
+# Resolve GitHub release metadata into a private file (never pass API JSON via env/argv).
+RELEASE_JSON_FILE="${DL_DIR}/release.json"
+RESOLVED_VERSION=""
+ASSET_NAME=""
+ASSET_URL=""
+ASSET_SHA256=""
+
+resolve_github_release() {
+    local target_clean="${1:-}"
+    local out_json="${2:-$RELEASE_JSON_FILE}"
+    local allow_fallback="${3:-1}"
+    local allow_env_sha="${4:-1}"
+    local api_ok=false
+    RESOLVED_VERSION=""
+    ASSET_NAME=""
+    ASSET_URL=""
+    ASSET_SHA256=""
+    if [[ -n "$target_clean" ]]; then
+        if af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/v${target_clean}" -o "$out_json" 2>/dev/null; then
+            api_ok=true
+        elif af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${target_clean}" -o "$out_json" 2>/dev/null; then
+            api_ok=true
+        elif [[ "$allow_fallback" == "1" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" && "$target_clean" == "$FALLBACK_VERSION" ]]; then
+            RESOLVED_VERSION="$FALLBACK_VERSION"
+            ASSET_NAME="pufferpanel_${RESOLVED_VERSION}_${ARCH}.deb"
+            ASSET_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${RESOLVED_VERSION}/${ASSET_NAME}"
+            if [[ "$ARCH" == "amd64" ]]; then
+                ASSET_SHA256="$FALLBACK_SHA256_AMD64"
+            else
+                ASSET_SHA256="$FALLBACK_SHA256_ARM64"
+            fi
+            return 0
+        fi
+    else
+        if af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" -o "$out_json" 2>/dev/null; then
+            api_ok=true
+        elif [[ "$allow_fallback" == "1" && "${AF_ALLOW_RELEASE_FALLBACK:-0}" == "1" ]]; then
+            RESOLVED_VERSION="$FALLBACK_VERSION"
+            ASSET_NAME="pufferpanel_${RESOLVED_VERSION}_${ARCH}.deb"
+            ASSET_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${RESOLVED_VERSION}/${ASSET_NAME}"
+            if [[ "$ARCH" == "amd64" ]]; then
+                ASSET_SHA256="$FALLBACK_SHA256_AMD64"
+            else
+                ASSET_SHA256="$FALLBACK_SHA256_ARM64"
+            fi
+            print_warn "GitHub releases API unavailable; using pinned fallback ${APP_LABEL} v${RESOLVED_VERSION} (${ARCH}) with independently published SHA-256."
+            return 0
+        fi
+    fi
+
+    if [[ "$api_ok" != true || ! -s "$out_json" ]]; then
+        return 1
+    fi
+
+    local parsed=""
+    if ! parsed="$(python3 -I - "$out_json" "$ARCH" "$GITHUB_REPOSITORY" <<'PYEOF'
+import json, re, sys
+
+json_path, arch, repo = sys.argv[1:4]
+with open(json_path, "r", encoding="utf-8") as fh:
+    rel = json.load(fh)
+if not isinstance(rel, dict):
+    raise SystemExit("Release metadata is not a JSON object")
+
+tag = str(rel.get("tag_name") or "").strip()
+if not tag or any(c in tag for c in "\r\n\t "):
+    raise SystemExit("Missing or invalid tag_name in GitHub release metadata")
+
+version = tag[1:] if tag[:1] in ("v", "V") else tag
+expected_name = f"pufferpanel_{version}_{arch}.deb"
+prefix = f"https://github.com/{repo}/releases/download/"
+
+matches = [
+    a for a in (rel.get("assets") or [])
+    if isinstance(a, dict) and a.get("name") == expected_name
+]
+if len(matches) != 1:
+    raise SystemExit(f"Expected exactly one asset named {expected_name} in release {tag}")
+
+asset = matches[0]
+url = str(asset.get("browser_download_url") or "").strip()
+if not url.startswith(prefix) or any(c in url for c in "\r\n\t "):
+    raise SystemExit(f"Untrusted browser_download_url for {expected_name}")
+
+digest = str(asset.get("digest") or "").strip()
+sha256 = ""
+if digest:
+    if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        raise SystemExit(f"Unsupported GitHub asset digest format for {expected_name}: {digest}")
+    sha256 = digest.split(":", 1)[1].lower()
+
+print(version)
+print(expected_name)
+print(url)
+print(sha256 if sha256 else "<none>")
+PYEOF
+    )"; then
+        return 2
+    fi
+
+    {
+        IFS= read -r RESOLVED_VERSION
+        IFS= read -r ASSET_NAME
+        IFS= read -r ASSET_URL
+        IFS= read -r ASSET_SHA256
+    } <<< "$parsed"
+    if [[ "$ASSET_SHA256" == "<none>" ]]; then
+        ASSET_SHA256=""
+    fi
+
+    if [[ -z "$ASSET_SHA256" ]]; then
+        if [[ "$allow_env_sha" != "1" ]] || [[ -z "${AF_PUFFERPANEL_SHA256:-}" && -z "${AF_DOWNLOAD_SHA256:-}" ]]; then
+            return 3
+        fi
+    fi
+    return 0
+}
+
+_rel_rc=0
+resolve_github_release "${AF_TARGET_VERSION:-}" "$RELEASE_JSON_FILE" 1 1 || _rel_rc=$?
+if [[ "$_rel_rc" -ne 0 ]]; then
+    if [[ "$_rel_rc" -eq 3 ]]; then
+        print_error "Missing required SHA-256 digest in GitHub release metadata for ${ASSET_NAME}."
+        emit_failure_receipt 1 "download" "missing_checksum" "Missing GitHub asset digest for ${ASSET_NAME}"
+    elif [[ "$_rel_rc" -eq 2 ]]; then
+        print_error "Failed to parse ${APP_LABEL} GitHub release metadata for architecture ${ARCH}."
+        emit_failure_receipt 1 "download" "invalid_release_metadata" "Failed to parse release metadata for ${GITHUB_REPOSITORY}"
+    else
+        print_error "Failed to query GitHub releases for ${GITHUB_REPOSITORY}${AF_TARGET_VERSION:+ (target: ${AF_TARGET_VERSION})}."
+        emit_failure_receipt 1 "download" "release_discovery_failed" "Failed to query GitHub releases for ${GITHUB_REPOSITORY}"
+    fi
+    exit 1
+fi
+unset _rel_rc
+
+report_progress 25 "Downloading and verifying ${APP_LABEL} ${RESOLVED_VERSION} (${ARCH})..."
+DL_DEB="${DL_DIR}/${ASSET_NAME}"
+if ! af_logged download_file "$ASSET_URL" "$DL_DEB" "$PACKAGE_NAME" "$ASSET_SHA256"; then
+    print_error "Failed to download or verify SHA-256 checksum for ${ASSET_NAME}."
+    emit_failure_receipt 1 "download" "checksum_verification_failed" "Download or SHA-256 verification failed for ${ASSET_NAME}"
+    exit 1
+fi
+
+DEB_PKG_NAME="$(LC_ALL=C dpkg-deb -f "$DL_DEB" Package 2>/dev/null || true)"
+DEB_VERSION="$(LC_ALL=C dpkg-deb -f "$DL_DEB" Version 2>/dev/null || true)"
+DEB_ARCH="$(LC_ALL=C dpkg-deb -f "$DL_DEB" Architecture 2>/dev/null || true)"
+if [[ "$DEB_PKG_NAME" != "$PACKAGE_NAME" || -z "$DEB_VERSION" || "$DEB_ARCH" != "$ARCH" ]]; then
+    print_error "Downloaded .deb metadata mismatch (package=${DEB_PKG_NAME:-unknown}, version=${DEB_VERSION:-unknown}, arch=${DEB_ARCH:-unknown}; expected ${PACKAGE_NAME}/${ARCH})."
+    emit_failure_receipt 1 "download" "invalid_deb" "Downloaded .deb metadata mismatch for ${PACKAGE_NAME}"
+    exit 1
+fi
+
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    _clean_deb="$(af_strip_version_prefix "$DEB_VERSION")"
+    if [[ "$_clean_deb" != "$AF_TARGET_VERSION" ]]; then
+        print_error "Downloaded ${APP_LABEL} .deb version (${DEB_VERSION}) does not match requested AF_TARGET_VERSION (${RAW_TARGET_VERSION})."
+        emit_failure_receipt 1 "download" "version_mismatch" "Downloaded version ${DEB_VERSION} does not match ${RAW_TARGET_VERSION}"
+        exit 1
+    fi
+    unset _clean_deb
+fi
+
+# Enforce no-downgrade BEFORE stopping service or mutating host state.
+# Authoritative installed version comes from dpkg-query (never from a
+# pufferpanel-writable file); root-owned VERSION_RECEIPT is also checked.
+PREV_DEB_STATUS="$(LC_ALL=C apt_package_raw_status "$PACKAGE_NAME" 2>/dev/null || printf 'not-installed')"
+PREV_DEB_VERSION="$(LC_ALL=C installed_apt_package_version "$PACKAGE_NAME" 2>/dev/null || printf '<none>')"
+if [[ "${AF_ALLOW_DOWNGRADE:-0}" != "1" ]]; then
+    if [[ "$PREV_DEB_STATUS" == "installed" && "$PREV_DEB_VERSION" != "<none>" ]]; then
+        if ! deb_compare_versions "$DEB_VERSION" ge "$PREV_DEB_VERSION"; then
+            print_error "Refusing to downgrade ${APP_LABEL} from ${PREV_DEB_VERSION} to ${DEB_VERSION} (set AF_ALLOW_DOWNGRADE=1 to override)."
+            emit_failure_receipt 1 "preflight" "downgrade_refused" "Refusing downgrade from ${PREV_DEB_VERSION} to ${DEB_VERSION}"
+            exit 1
+        fi
+    elif [[ -e "$VERSION_RECEIPT" || -L "$VERSION_RECEIPT" ]]; then
+        write_app_version "$VERSION_RECEIPT" "$DEB_VERSION" --check
+    fi
+fi
+
+# Ensure a verified rollback .deb exists for the CURRENTLY INSTALLED version
+# BEFORE stopping the service or mutating host state (covers first managed
+# update of an existing vendor install or a missing/mismatched cache).
+ensure_rollback_deb_cached() {
+    [[ "$PREV_DEB_STATUS" == "installed" && "$PREV_DEB_VERSION" != "<none>" ]] || return 0
+
+    local cache_valid=false
+    if [[ -f "$DEB_BACKUP_FILE" && ! -L "$DEB_BACKUP_FILE" && -f "$DEB_BACKUP_META" && ! -L "$DEB_BACKUP_META" ]]; then
+        local _c_meta="" _c_pkg="" _c_ver="" _c_arch=""
+        _c_meta="$(tr -d '[:space:]' < "$DEB_BACKUP_META" 2>/dev/null || true)"
+        _c_pkg="$(LC_ALL=C dpkg-deb -f "$DEB_BACKUP_FILE" Package 2>/dev/null || true)"
+        _c_ver="$(LC_ALL=C dpkg-deb -f "$DEB_BACKUP_FILE" Version 2>/dev/null || true)"
+        _c_arch="$(LC_ALL=C dpkg-deb -f "$DEB_BACKUP_FILE" Architecture 2>/dev/null || true)"
+        if [[ -n "$_c_meta" && "$_c_meta" == "$PREV_DEB_VERSION" \
+            && "$_c_pkg" == "$PACKAGE_NAME" \
+            && "$_c_ver" == "$PREV_DEB_VERSION" \
+            && ( -z "$_c_arch" || "$_c_arch" == "$ARCH" ) ]]; then
+            cache_valid=true
+        else
+            print_warn "Ignoring mismatched rollback .deb cache at ${DEB_BACKUP_FILE} (meta=${_c_meta:-none}, deb=${_c_pkg:-unknown}/${_c_ver:-unknown}; installed=${PREV_DEB_VERSION})."
+        fi
+    fi
+
+    if [[ "$cache_valid" == true ]]; then
+        return 0
+    fi
+
+    local prev_source_deb=""
+    if deb_compare_versions "$DEB_VERSION" eq "$PREV_DEB_VERSION"; then
+        # Same-version reinstall: the already-verified target .deb matches PREV_DEB_VERSION.
+        prev_source_deb="$DL_DEB"
+    else
+        log_info "No valid rollback .deb cached for installed ${APP_LABEL} ${PREV_DEB_VERSION}; fetching digest-verified release asset from GitHub..."
+        local saved_ver="$RESOLVED_VERSION" saved_name="$ASSET_NAME" saved_url="$ASSET_URL" saved_sha="$ASSET_SHA256"
+        local prev_json="${DL_DIR}/prev-release.json"
+        local prev_fetch_ok=false
+        local _prev_clean=""
+        _prev_clean="$(af_strip_version_prefix "$PREV_DEB_VERSION")"
+        if resolve_github_release "$_prev_clean" "$prev_json" 1 0; then
+            local prev_dl="${DL_DIR}/prev-${ASSET_NAME}"
+            if [[ -n "$ASSET_SHA256" ]] && (
+                unset AF_PUFFERPANEL_SHA256 AF_DOWNLOAD_SHA256 AETHERFLOW_PUFFERPANEL_SHA256 AF_DOWNLOAD_CHECKSUM_FILE
+                af_logged download_file "$ASSET_URL" "$prev_dl" "$PACKAGE_NAME" "$ASSET_SHA256"
+            ); then
+                local _p_pkg="" _p_ver="" _p_arch=""
+                _p_pkg="$(LC_ALL=C dpkg-deb -f "$prev_dl" Package 2>/dev/null || true)"
+                _p_ver="$(LC_ALL=C dpkg-deb -f "$prev_dl" Version 2>/dev/null || true)"
+                _p_arch="$(LC_ALL=C dpkg-deb -f "$prev_dl" Architecture 2>/dev/null || true)"
+                if [[ "$_p_pkg" == "$PACKAGE_NAME" && "$_p_ver" == "$PREV_DEB_VERSION" && "$_p_arch" == "$ARCH" ]]; then
+                    prev_source_deb="$prev_dl"
+                    prev_fetch_ok=true
+                fi
+            fi
+        fi
+        RESOLVED_VERSION="$saved_ver"
+        ASSET_NAME="$saved_name"
+        ASSET_URL="$saved_url"
+        ASSET_SHA256="$saved_sha"
+
+        if [[ "$prev_fetch_ok" != true ]]; then
+            if [[ "$ALLOW_NO_ROLLBACK" -eq 1 ]]; then
+                print_warn "Unable to fetch digest-verified rollback .deb for installed ${APP_LABEL} ${PREV_DEB_VERSION}; proceeding because AF_PUFFERPANEL_ALLOW_NO_ROLLBACK=1 is set (automated package downgrade rollback will be unavailable)."
+                return 0
+            fi
+            _msg="Refusing ${ACTION} of ${APP_LABEL} (${PREV_DEB_VERSION} -> ${DEB_VERSION}): no valid rollback .deb is cached at ${DEB_BACKUP_FILE} and fetching digest-verified ${PREV_DEB_VERSION} from GitHub failed. Set AF_PUFFERPANEL_ALLOW_NO_ROLLBACK=1 (direct CLI) to proceed without automated package downgrade rollback."
+            print_error "$_msg"
+            emit_failure_receipt 1 "preflight" "rollback_deb_unavailable" "$_msg"
+            return 1
+        fi
+    fi
+
+    if [[ -n "$prev_source_deb" ]]; then
+        if ! (
+            safe_mkdir_chown_mode "$DEB_BACKUP_DIR" root 0700 \
+                && install -m 0600 -- "$prev_source_deb" "${DEB_BACKUP_FILE}.tmp" \
+                && mv -fT -- "${DEB_BACKUP_FILE}.tmp" "$DEB_BACKUP_FILE" \
+                && printf '%s\n' "$PREV_DEB_VERSION" | write_config_file "$DEB_BACKUP_META" 0600
+        ); then
+            rm -f -- "${DEB_BACKUP_FILE}.tmp" 2>/dev/null || true
+            if [[ "$ALLOW_NO_ROLLBACK" -eq 1 ]]; then
+                print_warn "Failed to populate rollback .deb cache at ${DEB_BACKUP_FILE}; proceeding because AF_PUFFERPANEL_ALLOW_NO_ROLLBACK=1 is set."
+                return 0
+            fi
+            _msg="Failed to persist verified rollback .deb for installed ${APP_LABEL} ${PREV_DEB_VERSION} at ${DEB_BACKUP_FILE}."
+            print_error "$_msg"
+            emit_failure_receipt 1 "preflight" "rollback_deb_unavailable" "$_msg"
+            return 1
+        fi
+    fi
+    return 0
+}
+ensure_rollback_deb_cached
+
+report_progress 38 "Installing runtime prerequisites (native only, no Docker)..."
+export DEBIAN_FRONTEND=noninteractive
+af_logged apt-get update -qq
+(
+    export PUFFER_PANEL_ENABLE=false
+    export PUFFER_DAEMON_DATA_ROOT="$DATA_DIR"
+    af_logged apt-get install --no-remove -y -qq curl ca-certificates openssl apache2-utils
+)
+
+# Prepare private recovery snapshot before stopping or mutating PufferPanel.
+report_progress 48 "Creating rollback snapshot of configuration and SQLite database..."
+RECOVERY_ROOT="$(af_prepare_recovery_root "${AF_TRANSACTION_ROOT:-}")"
+check_disk_space "$RECOVERY_ROOT" 256
+RECOVERY_DIR="$(af_create_recovery_backup_dir "af-pufferpanel-" "$RECOVERY_ROOT")"
+export AF_TX_DIR="$RECOVERY_DIR"
+mkdir -m 0700 -- "${RECOVERY_DIR}/snapshot"
+
+if systemctl is-active --quiet "$SERVICE_UNIT" 2>/dev/null; then
+    WAS_ACTIVE=true
+fi
+if systemctl is-enabled --quiet "$SERVICE_UNIT" 2>/dev/null; then
+    WAS_ENABLED=true
+fi
+
+# Stop PufferPanel before snapshotting SQLite DB so WAL/SHM/journal state is quiescent.
+if [[ "$WAS_ACTIVE" == true || "$PREV_DEB_STATUS" == "installed" ]]; then
+    SERVICE_STOPPED_BY_INSTALLER=true
+    stop_systemd_unit "$SERVICE_UNIT"
+fi
+
+# Lock pufferpanel login shell, clear any scheduled cron/at jobs, and SIGKILL
+# any surviving pufferpanel-uid/gid processes (pidfd-verified) BEFORE sanitizing
+# or snapshotting pufferpanel-writable trees.
+lock_pufferpanel_account_and_schedules
+terminate_pufferpanel_processes
+check_pufferpanel_ssh_absent
+
+# Re-validate and sanitize ALL vendor-touched paths AFTER service stop & process sweep
+# (TOCTOU guard), unlinking any database-RESTORE.db before snapshot or apt-get.
+validate_existing_dirs_nofollow "$CONFIG_DIR" "$DATA_DIR" "$DROPIN_DIR" "$INITIAL_CREDS_DIR"
+if [[ "$DB_IS_SQLITE" == true && -n "$DB_DIR" ]]; then
+    validate_existing_dirs_nofollow "$DB_DIR"
+fi
+_maint_err=""
+if ! _maint_err="$(validate_and_sanitize_maintainer_paths 1 2>&1)"; then
+    _msg="${_maint_err#ERROR: }"
+    print_error "$_msg"
+    emit_failure_receipt 1 "preflight" "unsafe_path" "$_msg"
+    exit 1
+fi
+unset _maint_err
+
+# Size-check /etc/pufferpanel (16 MiB cap) and SQLite DB snapshot size before cp -a.
+_snap_req_mb=""
+if ! _snap_req_mb="$(python3 -I - "$CONFIG_DIR" "$DB_IS_SQLITE" "$DB_FILE" <<'PYEOF' 2>&1
+import errno, os, pathlib, stat, sys
+
+cfg_dir, db_is_sqlite_raw, db_file = sys.argv[1:4]
+db_is_sqlite = db_is_sqlite_raw == "true"
+MAX_CONFIG_DIR_BYTES = 16 * 1024 * 1024
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+def open_dir_chain(path_str):
+    p = pathlib.PurePosixPath(path_str)
+    if not p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Unsafe snapshot directory path: {path_str}")
+    cur = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try:
+        for comp in p.parts[1:]:
+            try:
+                nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    os.close(cur)
+                    return None
+                raise
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
+
+cfg_total = [0]
+cfg_fd = open_dir_chain(cfg_dir)
+if cfg_fd is not None:
+    try:
+        def walk_size(dir_fd, prefix):
+            for name in os.listdir(dir_fd):
+                full = f"{prefix}/{name}"
+                st = os.lstat(name, dir_fd=dir_fd)
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(f"Refusing symlink inside {cfg_dir}: {full}")
+                if stat.S_ISDIR(st.st_mode):
+                    child_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dir_fd)
+                    try:
+                        walk_size(child_fd, full)
+                    finally:
+                        os.close(child_fd)
+                elif stat.S_ISREG(st.st_mode):
+                    cfg_total[0] += st.st_size
+                    if cfg_total[0] > MAX_CONFIG_DIR_BYTES:
+                        raise ValueError(
+                            f"Refusing snapshot: {cfg_dir} exceeds maximum allowed size ({MAX_CONFIG_DIR_BYTES // (1024 * 1024)} MiB)."
+                        )
+                else:
+                    raise ValueError(f"Refusing non-regular file inside {cfg_dir}: {full}")
+        walk_size(cfg_fd, cfg_dir)
+    except (ValueError, OSError) as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        raise SystemExit(1)
+    finally:
+        os.close(cfg_fd)
+
+total_bytes = cfg_total[0]
+if db_is_sqlite and db_file:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            st = os.lstat(db_file + suffix)
+            if stat.S_ISREG(st.st_mode):
+                total_bytes += st.st_size
+        except FileNotFoundError:
+            pass
+
+req_mb = max(256, (total_bytes // (1024 * 1024)) + 64)
+print(req_mb)
+PYEOF
+)"; then
+    _msg="${_snap_req_mb#ERROR: }"
+    print_error "$_msg"
+    emit_failure_receipt 1 "snapshot" "oversized_config_dir" "$_msg"
+    exit 1
+fi
+check_disk_space "$RECOVERY_ROOT" "$_snap_req_mb"
+unset _snap_req_mb
+
+if [[ -d "$CONFIG_DIR" ]]; then
+    HAD_CONFIG_DIR=true
+    cp -a -- "$CONFIG_DIR" "${RECOVERY_DIR}/snapshot/config_dir"
+fi
+if [[ "$DB_IS_SQLITE" == true && -n "$DB_FILE" ]]; then
+    if [[ -f "$DB_FILE" && ! -L "$DB_FILE" ]]; then
+        HAD_DB_FILE=true
+        cp -a -- "$DB_FILE" "${RECOVERY_DIR}/snapshot/database.db"
+    fi
+    if [[ -f "${DB_FILE}-wal" && ! -L "${DB_FILE}-wal" ]]; then
+        HAD_DB_WAL=true
+        cp -a -- "${DB_FILE}-wal" "${RECOVERY_DIR}/snapshot/database.db-wal"
+    fi
+    if [[ -f "${DB_FILE}-shm" && ! -L "${DB_FILE}-shm" ]]; then
+        HAD_DB_SHM=true
+        cp -a -- "${DB_FILE}-shm" "${RECOVERY_DIR}/snapshot/database.db-shm"
+    fi
+    if [[ -f "${DB_FILE}-journal" && ! -L "${DB_FILE}-journal" ]]; then
+        HAD_DB_JOURNAL=true
+        cp -a -- "${DB_FILE}-journal" "${RECOVERY_DIR}/snapshot/database.db-journal"
+    fi
+fi
+if [[ -f "$VERSION_RECEIPT" && ! -L "$VERSION_RECEIPT" ]]; then
+    HAD_VERSION_RECEIPT=true
+    cp -a -- "$VERSION_RECEIPT" "${RECOVERY_DIR}/snapshot/.af-version"
+fi
+if [[ -d "$DROPIN_DIR" ]]; then
+    HAD_DROPIN_DIR=true
+    cp -a -- "$DROPIN_DIR" "${RECOVERY_DIR}/snapshot/dropin_dir"
+fi
+if [[ -f "$INITIAL_CREDS_FILE" && ! -L "$INITIAL_CREDS_FILE" ]]; then
+    HAD_INITIAL_CREDS_FILE=true
+    cp -a -- "$INITIAL_CREDS_FILE" "${RECOVERY_DIR}/snapshot/initial-admin-credentials"
+fi
+LOCK_FILE="$(lock_path "$PACKAGE_NAME")"
+if [[ -f "$LOCK_FILE" && ! -L "$LOCK_FILE" ]]; then
+    HAD_LOCK_FILE=true
+    cp -a -- "$LOCK_FILE" "${RECOVERY_DIR}/snapshot/lock"
+fi
+
+# Preserve reference to previously cached .deb for rollback on failed upgrades,
+# verifying actual .deb control metadata matches PREV_DEB_VERSION.
+if [[ "$PREV_DEB_STATUS" == "installed" && -f "$DEB_BACKUP_FILE" && ! -L "$DEB_BACKUP_FILE" && -f "$DEB_BACKUP_META" && ! -L "$DEB_BACKUP_META" ]]; then
+    _cached_prev_ver="$(tr -d '[:space:]' < "$DEB_BACKUP_META" 2>/dev/null || true)"
+    _cached_deb_pkg="$(LC_ALL=C dpkg-deb -f "$DEB_BACKUP_FILE" Package 2>/dev/null || true)"
+    _cached_deb_ver="$(LC_ALL=C dpkg-deb -f "$DEB_BACKUP_FILE" Version 2>/dev/null || true)"
+    if [[ -n "$_cached_prev_ver" && "$_cached_prev_ver" == "$PREV_DEB_VERSION" && "$_cached_deb_pkg" == "$PACKAGE_NAME" && "$_cached_deb_ver" == "$PREV_DEB_VERSION" ]]; then
+        cp -a -- "$DEB_BACKUP_FILE" "${RECOVERY_DIR}/prev.deb"
+        PREV_DEB_COPY="${RECOVERY_DIR}/prev.deb"
+        HAVE_PREV_DEB=true
+    else
+        print_warn "Ignoring mismatched rollback .deb cache at ${DEB_BACKUP_FILE} (meta=${_cached_prev_ver:-none}, deb=${_cached_deb_pkg:-unknown}/${_cached_deb_ver:-unknown}; installed=${PREV_DEB_VERSION})."
+    fi
+    unset _cached_prev_ver _cached_deb_pkg _cached_deb_ver
+fi
+
+write_pufferpanel_config() {
+    local fresh_flag="true"
+    if [[ "$PRE_EXISTING_STATE" == true ]]; then
+        fresh_flag="false"
+    fi
+    local tls_flag="false"
+    if [[ "$TLS_ENABLED" == true ]]; then
+        tls_flag="true"
+    fi
+    safe_config_python \
+        "$CONFIG_FILE" \
+        "$WEB_LISTEN_ADDR" \
+        "$SFTP_LISTEN_ADDR" \
+        "$EFFECTIVE_REG_ENABLED" \
+        "$LOCAL_PROBE_HOST" \
+        "$APP_PORT" \
+        "$BASE_DOMAIN" \
+        "$fresh_flag" \
+        "$tls_flag" \
+        "$INGRESS_PUBLIC_DOMAIN" <<'PYEOF'
+import json, secrets, sys
+
+(
+    cfg_path,
+    web_listen,
+    sftp_listen,
+    reg_enabled_raw,
+    probe_host,
+    app_port,
+    base_domain,
+    fresh_raw,
+    tls_enabled_raw,
+    ingress_domain,
+) = sys.argv[1:11]
+
+reg_enabled = reg_enabled_raw == "true"
+fresh = fresh_raw == "true"
+tls_enabled = tls_enabled_raw == "true"
+MAX_CONFIG_BYTES = 1048576
+
+def fold_object_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        lk = k.lower()
+        if lk in out:
+            raise ValueError(f"Duplicate or case-colliding JSON key: {k!r}")
+        out[lk] = v
+    return out
+
+with ManagedConfig(cfg_path, create_parents=True) as cfg:
+    raw = cfg.read_text(max_bytes=MAX_CONFIG_BYTES) if cfg.metadata else ""
+    data = json.loads(raw, object_pairs_hook=fold_object_pairs) if raw.strip() else {}
+    if not isinstance(data, dict):
+        raise ValueError("config.json must be a JSON object")
+
+    data.setdefault("logs", "/var/log/pufferpanel")
+
+    panel = data.setdefault("panel", {})
+    if not isinstance(panel, dict):
+        panel = {}
+        data["panel"] = panel
+
+    db = panel.setdefault("database", {})
+    if not isinstance(db, dict):
+        db = {}
+        panel["database"] = db
+    db.setdefault("dialect", "sqlite3")
+    db.setdefault("url", "file:/var/lib/pufferpanel/database.db?cache=shared")
+
+    pweb = panel.setdefault("web", {})
+    if not isinstance(pweb, dict):
+        pweb = {}
+        panel["web"] = pweb
+    pweb.setdefault("files", "/var/www/pufferpanel")
+
+    # panel.web.cookies.secure covers ONLY PufferPanel's Gin session cookie
+    # (used by 2FA/passkey flows), NOT puffer_auth (which AetherFlow's Apache
+    # TLS vhost marks Secure via Header edit* Set-Cookie on port 443).
+    # Re-evaluate on every update: enable when TLS is confirmed active, and
+    # clear back to false if TLS is off so plain-HTTP vhosts do not panic.
+    if tls_enabled:
+        cookies = pweb.setdefault("cookies", {})
+        if not isinstance(cookies, dict):
+            cookies = {}
+            pweb["cookies"] = cookies
+        cookies["secure"] = True
+    else:
+        cookies = pweb.get("cookies")
+        if isinstance(cookies, dict) and cookies.get("secure") is True:
+            cookies["secure"] = False
+
+    panel["registrationenabled"] = reg_enabled
+    if not str(panel.get("sessionkey") or "").strip():
+        panel["sessionkey"] = secrets.token_hex(32)
+
+    settings = panel.setdefault("settings", {})
+    if not isinstance(settings, dict):
+        settings = {}
+        panel["settings"] = settings
+    cur_master = str(settings.get("masterurl") or "").strip()
+    cur_master_norm = cur_master.rstrip("/")
+    scheme = "https" if tls_enabled else "http"
+    if ingress_domain:
+        desired_master = f"{scheme}://{ingress_domain}"
+    elif base_domain:
+        desired_master = f"{scheme}://pufferpanel.{base_domain}"
+    else:
+        desired_master = f"http://{probe_host}:{app_port}"
+
+    managed_masters = {"", "http://localhost:8080"}
+    if base_domain:
+        managed_masters.add(f"http://pufferpanel.{base_domain}")
+        managed_masters.add(f"https://pufferpanel.{base_domain}")
+    if ingress_domain:
+        managed_masters.add(f"http://{ingress_domain}")
+        managed_masters.add(f"https://{ingress_domain}")
+    is_loopback_master = (
+        cur_master_norm.startswith("http://127.0.0.1:")
+        or cur_master_norm.startswith("https://127.0.0.1:")
+        or cur_master_norm.startswith("http://[::1]:")
+        or cur_master_norm.startswith("https://[::1]:")
+        or cur_master_norm == f"http://{probe_host}:{app_port}"
+        or cur_master_norm == f"https://{probe_host}:{app_port}"
+    )
+    if fresh or cur_master_norm in managed_masters or is_loopback_master:
+        settings["masterurl"] = desired_master
+
+    daemon = data.setdefault("daemon", {})
+    if not isinstance(daemon, dict):
+        daemon = {}
+        data["daemon"] = daemon
+
+    ddata = daemon.setdefault("data", {})
+    if not isinstance(ddata, dict):
+        ddata = {}
+        daemon["data"] = ddata
+    ddata.setdefault("root", "/var/lib/pufferpanel")
+
+    sftp = daemon.setdefault("sftp", {})
+    if not isinstance(sftp, dict):
+        sftp = {}
+        daemon["sftp"] = sftp
+    sftp["host"] = sftp_listen
+
+    dauth = daemon.setdefault("auth", {})
+    if not isinstance(dauth, dict):
+        dauth = {}
+        daemon["auth"] = dauth
+    cur_auth = str(dauth.get("url") or "").strip()
+    if fresh or not cur_auth or cur_auth == "http://localhost:8080" or cur_auth.startswith("http://127.0.0.1:"):
+        dauth["url"] = f"http://{probe_host}:{app_port}"
+
+    web = data.setdefault("web", {})
+    if not isinstance(web, dict):
+        web = {}
+        data["web"] = web
+    web["host"] = web_listen
+
+    sec = data.setdefault("security", {})
+    if not isinstance(sec, dict):
+        sec = {}
+        data["security"] = sec
+    if not sec.get("trustedproxies"):
+        sec["trustedproxies"] = ["127.0.0.1", "::1"]
+
+    cfg.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", 0o600)
+PYEOF
+}
+
+# Pre-create user and pre-seed config.json BEFORE installing the .deb so
+# PufferPanel NEVER sees or binds the stock 0.0.0.0:8080 configuration.
+report_progress 58 "Pre-seeding loopback configuration and installing ${APP_LABEL} ${DEB_VERSION}..."
+STATE_MUTATED=true
+
+if ! id -u "$APP_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --create-home --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
+    CREATED_USER=true
+    lock_pufferpanel_account_and_schedules
+fi
+safe_mkdir_chown_mode "$CONFIG_DIR" "$APP_USER" 0750
+safe_mkdir_chown_mode "$DATA_DIR" "$APP_USER" 0750
+safe_mkdir_chown_mode "$LOG_DIR" "$APP_USER" 0750
+safe_mkdir_chown_mode "$WEB_DIR" "$APP_USER" 0755
+
+write_pufferpanel_config
+# Keep config.json owned by pufferpanel:pufferpanel 0600 because upstream v3.0.9
+# Settings API (POST /api/settings, PUT /api/settings/:key) writes back to
+# config.json via viper.WriteConfig().
+safe_fchown_fchmod_regular "$CONFIG_FILE" "$APP_USER" 0600 1
+
+# Runtime-mask pufferpanel.service while installing the .deb so postinst cannot start it prematurely.
+if af_logged systemctl mask --runtime "$SERVICE_UNIT"; then
+    PUFFERPANEL_RUNTIME_MASKED=true
+else
+    print_warn "Could not runtime-mask ${SERVICE_UNIT} before apt-get install; service remains stopped during upgrade."
+fi
+
+# Final process sweep, .ssh check, and maintainer-script path sanitization immediately before apt-get install.
+terminate_pufferpanel_processes
+check_pufferpanel_ssh_absent
+_maint_err=""
+if ! _maint_err="$(validate_and_sanitize_maintainer_paths 1 2>&1)"; then
+    _msg="${_maint_err#ERROR: }"
+    print_error "$_msg"
+    emit_failure_receipt 1 "install" "unsafe_path" "$_msg"
+    exit 1
+fi
+unset _maint_err
+
+# Copy verified .deb into a root-owned 0755 staging dir directly under /var/tmp
+# (not inside 0700 AF_JOB_SCRATCH_ROOT) so _apt can traverse and read it cleanly.
+check_disk_space "/var/tmp" 256
+STAGE_DIR="$(mktemp -d "/var/tmp/pufferpanel-stage.XXXXXX")"
+chmod 0755 "$STAGE_DIR"
+STAGE_DEB="${STAGE_DIR}/${ASSET_NAME}"
+install -m 0644 -- "$DL_DEB" "$STAGE_DEB"
+
+APT_DEB_FLAGS=()
+if [[ "$PREV_DEB_STATUS" == "installed" && "$PREV_DEB_VERSION" != "<none>" ]]; then
+    if [[ "$ACTION" == "reinstall" ]] || deb_compare_versions "$DEB_VERSION" eq "$PREV_DEB_VERSION"; then
+        APT_DEB_FLAGS+=(--reinstall)
+    elif deb_compare_versions "$DEB_VERSION" lt "$PREV_DEB_VERSION"; then
+        APT_DEB_FLAGS+=(--allow-downgrades)
+    fi
+fi
+
+# Disable vendor postinst root `pufferpanel db upgrade` and root config rewrite
+# via PUFFER_PANEL_ENABLE=false and PUFFER_DAEMON_DATA_ROOT=/var/lib/pufferpanel
+# (verified against upstream v3.0.9 cmd/dbupgrade.go + config/config.go).
+(
+    export DEBIAN_FRONTEND=noninteractive
+    export PUFFER_PANEL_ENABLE=false
+    export PUFFER_DAEMON_DATA_ROOT="$DATA_DIR"
+    af_logged apt-get install --no-remove -y \
+        "${APT_DEB_FLAGS[@]}" \
+        -o Dpkg::Options::=--force-confdef \
+        -o Dpkg::Options::=--force-confold \
+        "$STAGE_DEB"
+)
+verify_deb_installed "$PACKAGE_NAME" "$DEB_VERSION"
+
+# Re-validate paths, remove any stale stock conffile dpkg-dist (which contains
+# 0.0.0.0:8080), and enforce config.json + ownership after vendor postinst.
+validate_existing_dirs_nofollow "$CONFIG_DIR" "$DATA_DIR" "$LOG_DIR" "$WEB_DIR"
+if [[ -f "${CONFIG_DIR}/config.json.dpkg-dist" && ! -L "${CONFIG_DIR}/config.json.dpkg-dist" ]]; then
+    safe_unlink_regular_file "${CONFIG_DIR}/config.json.dpkg-dist" || true
+fi
+write_pufferpanel_config
+safe_mkdir_chown_mode "$CONFIG_DIR" "$APP_USER" 0750
+safe_mkdir_chown_mode "$DATA_DIR" "$APP_USER" 0750
+safe_mkdir_chown_mode "$LOG_DIR" "$APP_USER" 0750
+safe_mkdir_chown_mode "$WEB_DIR" "$APP_USER" 0755
+safe_fchown_fchmod_regular "$CONFIG_FILE" "$APP_USER" 0600 1
+
+# ALWAYS run `pufferpanel db upgrade` unprivileged as pufferpanel with env -i
+# (because vendor postinst root `db upgrade` is disabled via PUFFER_PANEL_ENABLE=false),
+# piping child stdout+stderr through sanitize_child_output so the child never
+# receives root's $LOGFILE FD or unfiltered stderr.
+if [[ "$DB_IS_SQLITE" == true && -n "$DB_DIR" ]]; then
+    validate_existing_dirs_nofollow "$DB_DIR"
+fi
+_pp_bin="$(command -v pufferpanel 2>/dev/null || true)"
+if [[ -z "$_pp_bin" && -x /usr/sbin/pufferpanel ]]; then
+    _pp_bin="/usr/sbin/pufferpanel"
+fi
+if [[ -z "$_pp_bin" ]]; then
+    _msg="Cannot locate pufferpanel binary after package installation to run unprivileged db upgrade."
+    print_error "$_msg"
+    emit_failure_receipt 1 "install" "missing_binary" "$_msg"
+    exit 1
+fi
+_db_upg_out="${RECOVERY_DIR}/db-upgrade-child.log"
+_db_upg_rc=0
+set +e
+(
+    cd "$DATA_DIR" && runuser -u "$APP_USER" -- env -i \
+        PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        HOME="$DATA_DIR" \
+        LANG="C.UTF-8" \
+        "$_pp_bin" --config="$CONFIG_FILE" db upgrade
+) 2>&1 | sanitize_child_output "$_db_upg_out"
+_db_upg_rc="${PIPESTATUS[0]}"
+set -e
+if [[ -s "$_db_upg_out" ]]; then
+    log_info "Unprivileged pufferpanel db upgrade output (sanitized, rc=${_db_upg_rc}): $(head -n 20 "$_db_upg_out" | tr '\n' ' ')"
+fi
+if [[ "$_db_upg_rc" -ne 0 ]]; then
+    _db_upg_err="$(head -n 5 "$_db_upg_out" | tr '\n' ' ')"
+    rm -f -- "$_db_upg_out" 2>/dev/null || true
+    _msg="Unprivileged pufferpanel db upgrade failed (rc=${_db_upg_rc}): ${_db_upg_err:-no output}"
+    print_error "$_msg"
+    emit_failure_receipt 1 "install" "db_upgrade_failed" "$_msg"
+    exit 1
+fi
+rm -f -- "$_db_upg_out" 2>/dev/null || true
+unset _pp_bin _db_upg_out _db_upg_rc
+
+if [[ "$DB_IS_SQLITE" == true && -n "$DB_FILE" ]]; then
+    tighten_sqlite_db_files
+    tighten_vendor_db_backups 0
+fi
+
+write_initial_admin_credentials_file() {
+    safe_mkdir_chown_mode "$INITIAL_CREDS_DIR" root 0700
+    printf '%s' "$ADMIN_PASS" | python3 -I -c '
+import contextlib, os, pathlib, secrets, stat, sys
+
+target, username, email = sys.argv[1:4]
+password = sys.stdin.read()
+if not password:
+    raise SystemExit("empty password")
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit("invalid credentials file path")
+
+dir_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for comp in p.parent.parts[1:]:
+        nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = nxt
+    try:
+        st = os.lstat(p.name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        st = None
+    if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+        raise SystemExit("unsafe existing credentials file")
+    tmp_name = ".af-creds." + secrets.token_hex(12)
+    content = (
+        "# Generated initial PufferPanel administrator credentials (root-only; change after first login)\n"
+        f"USERNAME={username}\n"
+        f"EMAIL={email}\n"
+        f"PASSWORD={password}\n"
+    ).encode("utf-8")
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600, dir_fd=dir_fd)
+        try:
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            view = memoryview(content)
+            while view:
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError("short write")
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, p.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+finally:
+    os.close(dir_fd)
+' "$INITIAL_CREDS_FILE" "$EFFECTIVE_ADMIN_USER" "$EFFECTIVE_ADMIN_EMAIL"
+    safe_fchown_fchmod_regular "$INITIAL_CREDS_FILE" root 0600 0
+    CREATED_INITIAL_CREDS_FILE=true
+}
+
+# Seed initial admin user or rotate password in SQLite without passing secrets
+# on argv, env, or temporary files on disk (pipes in-memory stdin only).
+seed_or_rotate_pufferpanel_admin() {
+    local mode="$1" # seed | rotate
+    local pw_hash=""
+
+    pw_hash="$(printf '%s' "$ADMIN_PASS" | python3 -I -c '
+import re, subprocess, sys
+
+pw = sys.stdin.read()
+if not pw:
+    sys.stderr.write("ERROR: Empty password on stdin for bcrypt hashing.\n")
+    raise SystemExit(1)
+
+hashed = ""
+try:
+    import bcrypt
+    hashed = bcrypt.hashpw(pw.encode("utf-8"), bcrypt.gensalt(rounds=10)).decode("ascii")
+except ImportError:
+    res = subprocess.run(
+        ["htpasswd", "-niBC", "10", "pufferadmin"],
+        input=pw + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        sys.stderr.write(f"ERROR: htpasswd bcrypt hashing failed: {res.stderr.strip()}\n")
+        raise SystemExit(1)
+    line = res.stdout.strip().splitlines()[0] if res.stdout.strip() else ""
+    if ":" in line:
+        hashed = line.split(":", 1)[1].strip()
+    if hashed.startswith("$2y$"):
+        hashed = "$2b$" + hashed[4:]
+
+if not re.fullmatch(r"\$2[ab]\$10\$[./A-Za-z0-9]{53}", hashed):
+    sys.stderr.write("ERROR: Generated bcrypt hash failed format validation.\n")
+    raise SystemExit(1)
+
+print(hashed)
+')"
+
+    local is_fresh_db="true"
+    if [[ "$PRE_EXISTING_STATE" == true || "$PREFLIGHT_HAS_USERS" == true ]]; then
+        is_fresh_db="false"
+    fi
+
+    local sqlite_script=""
+    IFS= read -r -d '' sqlite_script <<'PYEOF' || true
+import datetime, errno, os, pathlib, sqlite3, stat, sys
+
+data_dir, db_name, mode, is_fresh_raw, username, email = sys.argv[1:7]
+is_fresh = is_fresh_raw == "true"
+pw_hash = sys.stdin.read().strip()
+if not pw_hash:
+    sys.stderr.write("ERROR: Missing bcrypt hash on stdin.\n")
+    raise SystemExit(1)
+
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(os.path.abspath(data_dir))
+cur = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for comp in p.parts[1:]:
+        nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur)
+        os.close(cur)
+        cur = nxt
+    fd = os.open(db_name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cur)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            sys.stderr.write("ERROR: PufferPanel database is not a regular single-link file.\n")
+            raise SystemExit(1)
+    finally:
+        os.close(fd)
+finally:
+    os.close(cur)
+
+db_path = os.path.join(data_dir, db_name)
+now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
+
+conn = sqlite3.connect(db_path, timeout=10.0)
+try:
+    conn.execute("PRAGMA trusted_schema = OFF;")
+    conn.execute("BEGIN IMMEDIATE")
+    triggers = conn.execute(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' "
+        "AND LOWER(tbl_name) IN ('users', 'permissions', 'sessions')"
+    ).fetchall()
+    if triggers:
+        names = ", ".join(f"{r[0]} on {r[1]}" for r in triggers)
+        sys.stderr.write(f"ERROR: Refusing admin database {mode}: unexpected SQLite trigger(s) present ({names}).\n")
+        raise SystemExit(1)
+    user_cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+    perm_cols = {row[1] for row in conn.execute("PRAGMA table_info(permissions)").fetchall()}
+    if not {"id", "username", "email", "password"}.issubset(user_cols):
+        sys.stderr.write("ERROR: PufferPanel users table is missing expected schema columns after db upgrade.\n")
+        raise SystemExit(1)
+    if not {"user_id", "scopes"}.issubset(perm_cols):
+        sys.stderr.write("ERROR: PufferPanel permissions table is missing expected schema columns after db upgrade.\n")
+        raise SystemExit(1)
+
+    existing_count = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+    if mode == "seed":
+        if existing_count > 0:
+            if is_fresh:
+                sys.stderr.write("ERROR: PufferPanel database already contains user accounts during fresh install seeding.\n")
+                raise SystemExit(1)
+            conn.rollback()
+            raise SystemExit(0)
+
+        insert_cols = ["username", "email", "password"]
+        insert_vals = [username, email, pw_hash]
+        if "otp_secret" in user_cols:
+            insert_cols.append("otp_secret")
+            insert_vals.append("")
+        if "otp_active" in user_cols:
+            insert_cols.append("otp_active")
+            insert_vals.append(0)
+        if "allow_passwordless_login" in user_cols:
+            insert_cols.append("allow_passwordless_login")
+            insert_vals.append(1)
+        if "created_at" in user_cols:
+            insert_cols.append("created_at")
+            insert_vals.append(now_iso)
+        if "updated_at" in user_cols:
+            insert_cols.append("updated_at")
+            insert_vals.append(now_iso)
+
+        cols_sql = ", ".join(insert_cols)
+        placeholders = ", ".join("?" for _ in insert_cols)
+        cur_ins = conn.execute(
+            f"INSERT INTO users ({cols_sql}) VALUES ({placeholders})",
+            insert_vals,
+        )
+        user_id = cur_ins.lastrowid
+
+        p_cols = ["user_id", "scopes"]
+        p_vals = [user_id, "admin"]
+        if "client_id" in perm_cols:
+            p_cols.append("client_id")
+            p_vals.append(None)
+        if "server_identifier" in perm_cols:
+            p_cols.append("server_identifier")
+            p_vals.append(None)
+        p_cols_sql = ", ".join(p_cols)
+        p_placeholders = ", ".join("?" for _ in p_cols)
+        conn.execute(
+            f"INSERT INTO permissions ({p_cols_sql}) VALUES ({p_placeholders})",
+            p_vals,
+        )
+        conn.commit()
+    elif mode == "rotate":
+        if existing_count == 0:
+            sys.stderr.write("ERROR: Cannot rotate PufferPanel admin password because no users exist in the database.\n")
+            raise SystemExit(1)
+        # Match ADMIN users ONLY (joined on global admin scope) so rotation
+        # can never hit a non-admin account that happens to share a username/email.
+        row = conn.execute(
+            "SELECT u.id FROM users u JOIN permissions p ON p.user_id = u.id "
+            "WHERE (u.username = ? OR u.email = ?) "
+            "AND p.server_identifier IS NULL AND (',' || p.scopes || ',') LIKE '%,admin,%' "
+            "ORDER BY u.id ASC LIMIT 1",
+            (username, email),
+        ).fetchone()
+        if row is None:
+            row = conn.execute(
+                "SELECT u.id FROM users u JOIN permissions p ON p.user_id = u.id "
+                "WHERE p.server_identifier IS NULL AND (',' || p.scopes || ',') LIKE '%,admin,%' "
+                "ORDER BY u.id ASC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            sys.stderr.write("ERROR: No PufferPanel admin account found to rotate password.\n")
+            raise SystemExit(1)
+        target_id = row[0]
+        if "updated_at" in user_cols:
+            conn.execute("UPDATE users SET password = ?, updated_at = ? WHERE id = ?", (pw_hash, now_iso, target_id))
+        else:
+            conn.execute("UPDATE users SET password = ? WHERE id = ?", (pw_hash, target_id))
+        has_sessions = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'"
+        ).fetchone()
+        if has_sessions is not None:
+            sess_cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "user_id" in sess_cols:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (target_id,))
+        conn.commit()
+    else:
+        sys.stderr.write(f"ERROR: Unknown admin DB action: {mode}\n")
+        raise SystemExit(1)
+except Exception:
+    conn.rollback()
+    raise
+finally:
+    conn.close()
+PYEOF
+
+    local _sql_out="${RECOVERY_DIR}/admin-db-child.log"
+    local _sql_rc=0
+    set +e
+    (
+        printf '%s' "$pw_hash" | runuser -u "$APP_USER" -- env -i \
+            PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            HOME="$DATA_DIR" \
+            LANG="C.UTF-8" \
+            python3 -I -c "$sqlite_script" "$DB_DIR" "$(basename "$DB_FILE")" "$mode" "$is_fresh_db" "$EFFECTIVE_ADMIN_USER" "$EFFECTIVE_ADMIN_EMAIL"
+    ) 2>&1 | sanitize_child_output "$_sql_out"
+    _sql_rc="${PIPESTATUS[0]}"
+    set -e
+    unset pw_hash
+    if [[ "$_sql_rc" -ne 0 ]]; then
+        local _sql_err=""
+        if [[ -s "$_sql_out" ]]; then
+            _sql_err="$(head -n 5 "$_sql_out" | tr '\n' ' ')"
+        fi
+        rm -f -- "$_sql_out" 2>/dev/null || true
+        print_error "${_sql_err:-PufferPanel admin database ${mode} failed (rc=${_sql_rc}).}"
+        return 1
+    fi
+    rm -f -- "$_sql_out" 2>/dev/null || true
+
+    tighten_sqlite_db_files || return 1
+    return 0
+}
+
+report_progress 72 "Applying ${APP_LABEL} admin account policy..."
+if [[ "$ADMIN_PASS_NEEDS_GENERATION" == true ]]; then
+    ADMIN_PASS="$(openssl rand -base64 24 | tr -d '\r\n')"
+    validate_pufferpanel_password "$ADMIN_PASS"
+    if [[ "$ADMIN_PASS_VALID" -ne 1 ]]; then
+        print_error "Failed to generate a valid random ${APP_LABEL} administrator password (${ADMIN_PASS_ERROR})."
+        exit 1
+    fi
+fi
+
+if [[ "$DB_IS_SQLITE" == true ]]; then
+    if [[ "$PREFLIGHT_HAS_USERS" == true ]]; then
+        if [[ "$SHOULD_ROTATE_PASSWORD" -eq 1 ]]; then
+            seed_or_rotate_pufferpanel_admin rotate
+            if [[ "$ADMIN_PASS_GENERATED" == true ]]; then
+                write_initial_admin_credentials_file
+                print_warn "Rotated ${APP_LABEL} administrator password to a generated random credential saved privately (root:root 0600) at ${INITIAL_CREDS_FILE}."
+            else
+                print_info "Rotated ${APP_LABEL} administrator password and revoked active admin sessions."
+            fi
+        else
+            log_info "Preserving existing ${APP_LABEL} user accounts and credentials."
+        fi
+    elif [[ "$SHOULD_SEED_ADMIN" -eq 1 ]]; then
+        seed_or_rotate_pufferpanel_admin seed
+        if [[ "$ADMIN_PASS_GENERATED" == true ]]; then
+            write_initial_admin_credentials_file
+            print_warn "Seeded ${APP_LABEL} administrator account (username: ${EFFECTIVE_ADMIN_USER}, login email: ${EFFECTIVE_ADMIN_EMAIL}) with a generated random password saved privately (root:root 0600) at ${INITIAL_CREDS_FILE}. Native game servers share the ${APP_USER} user and can read database.db, so AetherFlow does not reuse MASTER_PASS by default."
+        else
+            print_info "Seeded ${APP_LABEL} administrator account (username: ${EFFECTIVE_ADMIN_USER}, login email: ${EFFECTIVE_ADMIN_EMAIL})."
+        fi
+    fi
+fi
+unset ADMIN_PASS
+
+report_progress 80 "Configuring systemd hardening drop-in..."
+safe_mkdir_mode "$DROPIN_DIR" 0755
+
+# Never expand ReadWritePaths from pufferpanel-controlled config.json;
+# SQLite databases and daemon.data.* must remain confined under /var/lib/pufferpanel.
+DROPIN_RW_PATHS="/etc/pufferpanel /var/lib/pufferpanel /var/log/pufferpanel /var/www/pufferpanel"
+
+write_config_file "$HARDENING_DROPIN" 0644 <<EOF
+# Managed by AetherFlow PufferPanel installer.
+# PufferPanel uses the privileged runner profile (no generic runner drop-in),
+# so this drop-in provides all systemd sandboxing compatible with native game
+# servers and PufferPanel's unprivileged unshare/pty execution model.
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+KillMode=control-group
+Restart=on-failure
+RestartSec=5
+UMask=0027
+
+# Filesystem and privilege hardening tolerated by PufferPanel v3 + native servers:
+# - NoNewPrivileges=yes prevents setuid/file-cap privilege escalation while
+#   still allowing unprivileged CLONE_NEWUSER namespaces.
+# - ProtectSystem=strict + ReadWritePaths limits writes to PufferPanel state,
+#   config (Settings API writes config.json), logs, and web root.
+# - PrivateDevices=yes exposes a minimal /dev while preserving /dev/ptmx and
+#   /dev/pts (devpts), so creack/pty game server consoles continue to work.
+# - Intentionally omitted:
+#   * RestrictNamespaces (breaks PufferPanel unprivileged userns/mountns unshare)
+#   * MemoryDenyWriteExecute (breaks JVM/JIT/V8/Mono game server runtimes)
+#   * SystemCallArchitectures=native (breaks 32-bit x86 game binaries/SteamCMD)
+#   * ProcSubset=pid (breaks /proc stats queries in gopsutil and game runtimes)
+#   * CapabilityBoundingSet= (breaks capability mapping inside user namespaces)
+#   * ProtectClock=yes / @mount seccomp filters (break unshare/pivot_root mounts)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=${DROPIN_RW_PATHS}
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+EOF
+
+INSTALLED_VER="$(LC_ALL=C installed_apt_package_version "$PACKAGE_NAME")"
+if [[ -z "$INSTALLED_VER" || "$INSTALLED_VER" == "<none>" ]]; then
+    print_error "Package ${PACKAGE_NAME} is not installed after apt-get install."
+    exit 1
+fi
+safe_mkdir_chown_mode "$INITIAL_CREDS_DIR" root 0700
+queue_app_version "$VERSION_RECEIPT" "$INSTALLED_VER"
+
+report_progress 86 "Starting ${SERVICE_UNIT} on ${WEB_LISTEN_ADDR}..."
+if [[ "$PUFFERPANEL_RUNTIME_MASKED" == true ]]; then
+    af_logged systemctl unmask --runtime "$SERVICE_UNIT"
+    PUFFERPANEL_RUNTIME_MASKED=false
+fi
+af_logged systemctl daemon-reload
+_km_out="$(LC_ALL=C systemctl show --property=KillMode -- "$SERVICE_UNIT" 2>/dev/null || true)"
+_km_val=""
+while IFS= read -r _km_line; do
+    case "$_km_line" in
+        KillMode=*) _km_val="${_km_line#KillMode=}" ;;
+    esac
+done <<< "$_km_out"
+if [[ "$_km_val" != "control-group" ]]; then
+    _msg="Refusing to start ${SERVICE_UNIT}: expected KillMode=control-group (got '${_km_val:-unknown}'). Check for conflicting drop-ins under ${DROPIN_DIR}."
+    print_error "$_msg"
+    emit_failure_receipt 1 "activation" "unsafe_kill_mode" "$_msg"
+    exit 1
+fi
+unset _km_out _km_val _km_line
+af_logged systemctl enable "$SERVICE_UNIT"
+refuse_foreign_pufferpanel_listener "$APP_PORT" "$BIND_HOST"
+af_logged systemctl restart "$SERVICE_UNIT"
+
+wait_for_pufferpanel_ready() {
+    local unit="$1" probe_host="$2" port="$3" attempts="${4:-30}" expected_reg="${5:-false}" attempt
+    local probe_url="http://${probe_host}:${port}/api/config"
+    local body_file="${RECOVERY_DIR}/ready-body.tmp"
+    local http_status=""
+
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if systemctl is-active --quiet "$unit"; then
+            : > "$body_file"
+            http_status="$(curl --disable --noproxy '*' --proto '=http' --proto-redir '=http' -sS --connect-timeout 2 --max-time 5 \
+                -o "$body_file" -w '%{http_code}' "$probe_url" 2>/dev/null || true)"
+            if [[ "$http_status" == "200" && -s "$body_file" ]]; then
+                if python3 -I - "$body_file" "$expected_reg" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+expected_reg = sys.argv[2] == "true"
+if not isinstance(data, dict) or "branding" not in data or "registrationEnabled" not in data:
+    raise SystemExit(1)
+if data.get("registrationEnabled") is not expected_reg:
+    raise SystemExit(1)
+PYEOF
+                then
+                    rm -f -- "$body_file"
+                    if declare -F af_emit_readiness_record >/dev/null 2>&1; then
+                        af_emit_readiness_record "$unit" "$probe_url" false false
+                    fi
+                    return 0
+                fi
+            fi
+        fi
+        if (( attempt < attempts )); then
+            sleep 1
+        fi
+    done
+    rm -f -- "$body_file"
+    print_error "Service ${unit} did not become ready at ${probe_url}."
+    return 1
+}
+
+report_progress 92 "Waiting for ${APP_LABEL} readiness at http://${LOCAL_PROBE_HOST}:${APP_PORT}/api/config..."
+wait_for_pufferpanel_ready "$SERVICE_UNIT" "$LOCAL_PROBE_HOST" "$APP_PORT" "$READINESS_ATTEMPTS" "$EFFECTIVE_REG_ENABLED"
+
+# Verify strict listener ownership BEFORE firewall sync, version commit, lock, or .deb cache update.
+require_pufferpanel_listener_owned "finalizing ${ACTION}"
+
+# Sync host SFTP firewall rule AFTER readiness, web listener ownership, and
+# (when exposing SFTP) strict SFTP listener ownership pass (fail closed; rolled back on failure).
+if [[ "$SYNC_SFTP_FIREWALL" == true ]]; then
+    require_pufferpanel_sftp_listener_owned
+    FIREWALL_MUTATED=true
+    af_firewall_sync_package_ports "$PACKAGE_NAME" "${SFTP_PORT}/tcp"
+else
+    FIREWALL_MUTATED=true
+    af_firewall_close_package "$PACKAGE_NAME"
+fi
+
+# Commit version receipt and write lock BEFORE updating the rollback .deb cache.
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+INSTALL_COMMITTED=true
+
+# Update rollback .deb cache after commit; warn rather than aborting a committed install.
+if ! (
+    safe_mkdir_chown_mode "$DEB_BACKUP_DIR" root 0700 \
+        && install -m 0600 -- "$DL_DEB" "${DEB_BACKUP_FILE}.tmp" \
+        && mv -fT -- "${DEB_BACKUP_FILE}.tmp" "$DEB_BACKUP_FILE" \
+        && printf '%s\n' "$INSTALLED_VER" | write_config_file "$DEB_BACKUP_META" 0600
+); then
+    rm -f -- "${DEB_BACKUP_FILE}.tmp" 2>/dev/null || true
+    print_warn "Failed to update ${APP_LABEL} rollback .deb cache at ${DEB_BACKUP_FILE}; future upgrade rollbacks may require manual package recovery."
+fi
+
+# Post-commit tightening and pruning (keep newest 2) of vendor preupgrade/db-upgrade backup copies.
+tighten_vendor_db_backups 1
+
+print_info "${APP_LABEL} note: Docker environments are unsupported on AetherFlow; use native-binary game server templates only. SFTP is bound to ${SFTP_LISTEN_ADDR}."
+report_progress 100 "${APP_LABEL} ${INSTALLED_VER} installed and ready on ${WEB_LISTEN_ADDR}."
+log_info "${PACKAGE_NAME} ${ACTION} completed (version=${INSTALLED_VER}, web=${WEB_LISTEN_ADDR}, sftp=${SFTP_LISTEN_ADDR}, registration=${EFFECTIVE_REG_ENABLED})"
