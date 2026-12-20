@@ -2280,6 +2280,9 @@ elif [[ "$DB_PRESENT" == true ]]; then
     fi
 fi
 
+# No MemoryDenyWriteExecute: Owncast 0.2.5 dies with SIGSEGV under it (VM drill
+# 20261220-155105-owncast-8631, reproduced in a transient unit), so the unit, the
+# bootstrap unit and the catalog sandbox profile (node: no MDWE) all leave it off.
 # Write the permanent systemd unit now, but DO NOT start af-owncast.service until
 # isolated NetworkNamespacePath bootstrap completes credential rotation/verification and RTMP bind setup.
 # ConditionFileNotEmpty + ConditionPathExists make the "never start unsafe state" veto durable across
@@ -2324,7 +2327,6 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-MemoryDenyWriteExecute=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 ReadWritePaths=${STATE_DIR}
@@ -2949,6 +2951,20 @@ owncast_verify_and_pin_bootstrap_isolation() {
     return 0
 }
 
+# Log systemd's own messages about the bootstrap unit (exit code/signal) so a crash is
+# visible after --collect unloads it. _PID=1 keeps Owncast's output (which may carry
+# credentials) out of the log.
+owncast_log_bootstrap_exit() {
+    local unit="${BOOTSTRAP_SERVICE_NAME}" line=""
+    [[ "$unit" == *.service ]] || unit="${unit}.service"
+    command -v journalctl >/dev/null 2>&1 || return 0
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        log_warn "bootstrap unit: ${line}"
+    done < <(journalctl --no-pager -q -o cat -n 8 _PID=1 "UNIT=${unit}" 2>/dev/null || true)
+    return 0
+}
+
 owncast_start_bootstrap_unit() {
     local attempt=0 show_out="" line="" pid="" cgroup="" pin_rc=0 pinned=false
     local unit_result="" exec_main_status=""
@@ -3005,7 +3021,6 @@ owncast_start_bootstrap_unit() {
         --property=RestrictSUIDSGID=yes \
         --property=SystemCallArchitectures=native \
         --property="RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" \
-        --property=MemoryDenyWriteExecute=yes \
         --property=CapabilityBoundingSet= \
         --property=AmbientCapabilities= \
         --property="ReadWritePaths=${STATE_DIR}" \
@@ -3036,6 +3051,7 @@ owncast_start_bootstrap_unit() {
             esac
         done <<< "$show_out"
         if [[ "$active_state" == "failed" ]]; then
+            owncast_log_bootstrap_exit
             owncast_stop_bootstrap_unit || true
             print_error "Isolated Owncast bootstrap unit (${BOOTSTRAP_SERVICE_NAME}) failed during startup (Result=${unit_result:-unknown}, ExecMainStatus=${exec_main_status:-unknown})."
             return 1
@@ -3061,6 +3077,7 @@ owncast_start_bootstrap_unit() {
     done
 
     if [[ "$pinned" != true ]]; then
+        owncast_log_bootstrap_exit
         owncast_stop_bootstrap_unit || true
         print_error "Owncast cannot be safely initialized on this host: failed to verify isolated network namespace for ${BOOTSTRAP_SERVICE_NAME} (ActiveState=${active_state:-unknown}, Result=${unit_result:-unknown}, ExecMainStatus=${exec_main_status:-unknown})."
         return 1

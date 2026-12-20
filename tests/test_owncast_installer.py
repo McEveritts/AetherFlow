@@ -776,6 +776,13 @@ except OSError:
     sys.stderr.write(f'Holder PID {{holder_pid_str}} is not alive\\n')
     sys.exit(1)
 
+if failure == 'bootstrap-crash-collected':
+    # Owncast dies right after exec (e.g. SIGSEGV under MemoryDenyWriteExecute) and
+    # --collect unloads the unit: systemctl show then only returns defaults.
+    with EVENTS.open('a', encoding='utf-8') as ef:
+        ef.write(json.dumps({{'event': 'bootstrap_crash_collected', 'unit': unit}}) + '\\n')
+    sys.exit(0)
+
 holders_all = json.loads(HOLDER_STATE.read_text(encoding='utf-8')) if HOLDER_STATE.exists() else {{}}
 ns_info = holders_all.get(holder_pid_str, {{'ns_id': ISOLATED_NS, 'lo_up': False, 'sysctls': {{}}}})
 
@@ -868,6 +875,24 @@ sys.exit(0)
             p = directory / "systemd-run"
             p.write_text(systemd_run_stub, encoding="utf-8")
             p.chmod(0o755)
+
+        # journalctl stub: records argv and, for systemd's own (_PID=1) messages about a
+        # bootstrap unit, replays the exit lines PID1 logs when Owncast crashes.
+        journalctl_stub = f"""#!{sys.executable}
+import json, pathlib, sys
+
+ROOT = pathlib.Path({str(self.root)!r})
+args = sys.argv[1:]
+with (ROOT / 'commands.jsonl').open('a', encoding='utf-8') as cf:
+    cf.write(json.dumps(['journalctl', *args]) + '\\n')
+unit = next((a.split('=', 1)[1] for a in args if a.startswith('UNIT=')), '')
+if '_PID=1' in args and unit.startswith('af-owncast-bootstrap'):
+    print(f'{{unit}}: Main process exited, code=dumped, status=11/SEGV')
+    print(f'{{unit}}: Failed with result \\'core-dump\\'.')
+"""
+        p = self.commands / "journalctl"
+        p.write_text(journalctl_stub, encoding="utf-8")
+        p.chmod(0o755)
 
         # Stateful nsenter stub verifying pinned --net=/proc/self/fd/<fd> points to isolated netns
         nsenter_stub = f"""#!{sys.executable}
@@ -1320,12 +1345,13 @@ class OwncastInstallerTests(unittest.TestCase):
                 "RestrictSUIDSGID=yes",
                 "SystemCallArchitectures=native",
                 "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
-                "MemoryDenyWriteExecute=yes",
                 "CapabilityBoundingSet=",
                 "AmbientCapabilities=",
                 "UMask=0077",
             ):
                 self.assertIn(directive, unit_text)
+            # Owncast 0.2.5 segfaults under MemoryDenyWriteExecute (VM drill 155105-owncast-8631).
+            self.assertNotIn("MemoryDenyWriteExecute", unit_text)
             self.assertNotIn("-adminpassword", unit_text)
             self.assertNotIn("-streamkey", unit_text)
 
@@ -1384,12 +1410,15 @@ class OwncastInstallerTests(unittest.TestCase):
                 "--property=RestrictSUIDSGID=yes",
                 "--property=SystemCallArchitectures=native",
                 "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
-                "--property=MemoryDenyWriteExecute=yes",
                 "--property=CapabilityBoundingSet=",
                 "--property=AmbientCapabilities=",
                 "--property=UMask=0077",
             ):
                 self.assertIn(prop, bs_cmd, f"Missing bootstrap hardening property {prop}")
+            self.assertFalse(
+                [arg for arg in bs_cmd if "MemoryDenyWriteExecute" in arg],
+                "Owncast segfaults under MemoryDenyWriteExecute; the bootstrap unit must not set it",
+            )
 
             # nsenter uses pinned /proc/self/fd/<fd> (never PID --target) and curl has --disable first (N1, N8)
             nsenter_cmds = [cmd for cmd in commands if cmd[0] == "nsenter"]
@@ -1515,6 +1544,33 @@ class OwncastInstallerTests(unittest.TestCase):
                         # Post-start check stopped the bootstrap and terminated the holder immediately!
                         self.assertIn("bootstrap_stop", events)
                         self.assertIn("holder_stop", events)
+
+    def test_bootstrap_crash_after_collect_logs_systemd_exit_status(self) -> None:
+        """VM drill 155105-owncast-8631: a bootstrap unit that crashes and is collected fails
+        closed, and the log names systemd's exit status (from _PID=1 messages only)."""
+        with OwncastFixture() as fx:
+            fx.set_release("0.3.0")
+            res = fx.run_owncast("install", AF_FIXTURE_FAILURE="bootstrap-crash-collected")
+            self.assertNotEqual(res.returncode, 0)
+            combined = res.stdout + res.stderr
+            self.assertIn("failed to verify isolated network namespace", combined)
+            self.assertIn("status=11/SEGV", combined)
+            log_text = (fx.root / "var/log/aetherflow/install-owncast.log").read_text(encoding="utf-8")
+            self.assertIn("bootstrap unit: af-owncast-bootstrap-", log_text)
+            self.assertIn("status=11/SEGV", log_text)
+            events = [e["event"] for e in _read_jsonl(fx.events_log)]
+            self.assertIn("bootstrap_crash_collected", events)
+            self.assertNotIn("bootstrap_readiness", events)
+            self.assertNotIn("real_unit_start", events)
+            self.assertFalse(fx.lock.exists())
+            self.assertEqual(fx.active_bootstrap_units(), [])
+            self.assertEqual(fx.active_bootstrap_holders(), [])
+            journal_calls = [c for c in _read_jsonl(fx.root / "commands.jsonl") if c and c[0] == "journalctl"]
+            self.assertTrue(journal_calls)
+            for call in journal_calls:
+                # Only PID1's messages: Owncast's own output may carry credentials.
+                self.assertIn("_PID=1", call)
+                self.assertTrue(any(a.startswith("UNIT=af-owncast-bootstrap-") and a.endswith(".service") for a in call), call)
 
     def test_n2_rollback_never_restarts_unproven_db_or_refusal_paths(self) -> None:
         """N2/R3-3: Rollback leaves af-owncast.service stopped/disabled with RTMP closed AND durable Condition* blocks subsequent starts until recovered."""
@@ -1916,8 +1972,12 @@ class OwncastInstallerTests(unittest.TestCase):
         start = src.index("profile_block() {")
         end = src.index("\nremove_sandbox_dropin()", start)
         func_src = src[start:end]
+        automation = json.loads((ROOT / "config/package_automation.json").read_text(encoding="utf-8"))
+        profile = automation["owncast"]["sandbox_profile"]
+        # node is the go hardening minus MemoryDenyWriteExecute, which Owncast 0.2.5 crashes under.
+        self.assertEqual(profile, "node")
         proc = subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", f"{func_src}\nprofile_block go af-owncast.service"],
+            ["bash", "-euo", "pipefail", "-c", f"{func_src}\nprofile_block {profile} af-owncast.service"],
             capture_output=True,
             text=True,
             check=False,
@@ -1926,7 +1986,7 @@ class OwncastInstallerTests(unittest.TestCase):
         rendered = set(proc.stdout.splitlines())
         self.assertIn("ProcSubset=all", rendered)
         self.assertIn("ProtectHome=yes", rendered)
-        self.assertIn("MemoryDenyWriteExecute=yes", rendered)
+        self.assertNotIn("MemoryDenyWriteExecute=yes", rendered)
         self.assertIn("ProtectProc=invisible", rendered)
         self.assertIn("UMask=0077", rendered)
 
