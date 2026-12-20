@@ -642,3 +642,84 @@ fn package_version_matches_target_supports_gitea_notifiarr_and_kasmvnc_nightly()
         &kasm_target
     ));
 }
+
+#[test]
+fn github_package_release_tag_and_photoprism_date_commit_tags() {
+    use std::cmp::Ordering;
+
+    // TriliumNext/Trilium: only v<major>.<minor>.<patch> server tags count.
+    assert_eq!(
+        github_package_release_tag("TriliumNext/Trilium", "v0.108.1"),
+        Some("v0.108.1")
+    );
+    for tag in ["web-clipper-v1.1.1", "v0.108.0-rc.1", "0.108.1", "nightly"] {
+        assert_eq!(
+            github_package_release_tag("TriliumNext/Trilium", tag),
+            None,
+            "{tag}"
+        );
+    }
+
+    // miniflux/v2: only bare SemVer triples (not v-prefixed Go module tags).
+    assert_eq!(
+        github_package_release_tag("miniflux/v2", "2.3.6"),
+        Some("2.3.6")
+    );
+    assert_eq!(github_package_release_tag("miniflux/v2", "v2.3.6"), None);
+    assert_eq!(github_package_release_tag("miniflux/v2", "2.3.6-rc1"), None);
+
+    // stashapp/stash: rejects the rolling latest_develop tag.
+    assert_eq!(
+        github_package_release_tag("stashapp/stash", "v0.32.1"),
+        Some("v0.32.1")
+    );
+    assert_eq!(
+        github_package_release_tag("stashapp/stash", "latest_develop"),
+        None
+    );
+
+    // photoprism/photoprism: YYMMDD-<hex> tags are Stable and ordered by date.
+    assert_eq!(
+        github_package_release_tag("photoprism/photoprism", "261029-963b58c50"),
+        Some("261029-963b58c50")
+    );
+    assert_eq!(
+        github_package_release_tag("photoprism/photoprism", "preview"),
+        None
+    );
+    assert!(is_date_commit_release_tag("261029-963b58c50"));
+    assert!(is_date_commit_release_tag("261007-65faaae5d"));
+    assert!(!is_date_commit_release_tag("261307-65faaae5d")); // month 13
+    assert!(!is_date_commit_release_tag("261007-rc.1")); // non-hex suffix
+    assert!(!is_prerelease_version_for_channel_with_source(
+        "261029-963b58c50",
+        Some("github")
+    ));
+    assert!(!is_prerelease_version_for_channel("261029-963b58c50"));
+    assert!(validate_target_version("261029-963b58c50"));
+    assert_eq!(
+        compare_versions("261007-65faaae5d", "261029-963b58c50"),
+        Ordering::Less
+    );
+    assert_eq!(
+        compare_versions("261029-963b58c50", "261007-65faaae5d"),
+        Ordering::Greater
+    );
+    assert_eq!(
+        compare_versions("251130-b3068414c", "260919-28c46a116"),
+        Ordering::Less
+    );
+    // A different commit on the same build date is not newer.
+    assert_eq!(
+        compare_versions("261029-963b58c50", "261029-0123456789"),
+        Ordering::Equal
+    );
+    assert!(versions_match_target(
+        "261029-963b58c50",
+        "261029-963b58c50"
+    ));
+    assert!(!versions_match_target(
+        "261029-963b58c50",
+        "261029-0123456789"
+    ));
+}

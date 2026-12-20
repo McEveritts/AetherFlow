@@ -30,10 +30,11 @@ pub use units::{
 };
 pub use version::{
     commits_match_prefix, compare_debian_versions_str, compare_versions, dpkg_verrevcmp,
-    is_debian_plus_revision, is_debian_revision_suffix, is_hex_commit, is_hex_digits_7_to_40,
-    is_hex_digits_7_to_64, is_hex_sha_7_to_64, is_prerelease_version_for_channel,
-    is_prerelease_version_for_channel_with_source, is_valid_apt_debian_revision_suffix,
-    normalize_version, normalize_version_str, strip_semver_build_metadata, strip_version_prefix,
+    is_date_commit_release_tag, is_debian_plus_revision, is_debian_revision_suffix, is_hex_commit,
+    is_hex_digits_7_to_40, is_hex_digits_7_to_64, is_hex_sha_7_to_64,
+    is_prerelease_version_for_channel, is_prerelease_version_for_channel_with_source,
+    is_valid_apt_debian_revision_suffix, normalize_version, normalize_version_str,
+    parse_date_commit_release_tag, strip_semver_build_metadata, strip_version_prefix,
 };
 pub use version_matching::{
     apt_receipt_matches_live_debian_revision, is_valid_component_version,
@@ -44,12 +45,48 @@ pub use version_matching::{
     versions_match_target,
 };
 
+fn is_strict_semver_triple(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [major, minor, patch]
+        .into_iter()
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Filters and normalizes repository-specific GitHub release tags so non-server,
+/// Go module mirror, or rolling tags never pollute package version discovery.
 /// The Outline repository also publishes Manager releases with unprefixed tags.
 pub fn github_package_release_tag<'a>(repo: &str, tag: &'a str) -> Option<&'a str> {
+    let trimmed = tag.trim();
     if repo.eq_ignore_ascii_case("OutlineFoundation/outline-server")
         || repo.eq_ignore_ascii_case("Jigsaw-Code/outline-server")
     {
         tag.strip_prefix("server-v")
+    } else if repo.eq_ignore_ascii_case("TriliumNext/Trilium") {
+        // Excludes non-server releases such as `web-clipper-v1.1.1` (whose SemVer is
+        // above the server's v0.x line) and the rolling `nightly` tag.
+        trimmed
+            .strip_prefix('v')
+            .is_some_and(is_strict_semver_triple)
+            .then_some(trimmed)
+    } else if repo.eq_ignore_ascii_case("miniflux/v2") {
+        // Miniflux publishes binaries under bare SemVer tags (`2.3.6`); `v2.3.6`
+        // tags are Go module mirror tags without release binaries.
+        is_strict_semver_triple(trimmed).then_some(trimmed)
+    } else if repo.eq_ignore_ascii_case("stashapp/stash") {
+        // Never select the rolling `latest_develop` tag.
+        trimmed
+            .strip_prefix('v')
+            .unwrap_or(trimmed)
+            .starts_with(|c: char| c.is_ascii_digit())
+            .then_some(trimmed)
+    } else if repo.eq_ignore_ascii_case("photoprism/photoprism") {
+        // PhotoPrism releases use compact `YYMMDD-<commit>` tags (e.g. `261029-963b58c50`).
+        is_date_commit_release_tag(trimmed).then_some(trimmed)
     } else {
         Some(tag)
     }
