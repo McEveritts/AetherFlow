@@ -17,15 +17,15 @@ AetherFlow manages the following packages. The [catalog](../config/packages.json
 
 | Marketplace category | Applications |
 | :--- | :--- |
-| Media | Plex Media Server, Jellyfin, Emby, Silo Server, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Mopidy, Threadfin, Jellyseerr (Seerr), McHub, Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious, MediaMTX, Owncast, Komga, Kapowarr, Houndarr, Stash, Mylar3 |
+| Media | Plex Media Server, Jellyfin, Emby, Silo Server, Sonarr, Radarr, Lidarr, Readarr (retired upstream), Prowlarr, Bazarr, Overseerr, Ombi, Maintainerr, Tautulli, Jackett, FlareSolverr, Navidrome, Mopidy, Threadfin, Jellyseerr (Seerr), McHub, Unpackerr, Autoscan, Recyclarr, Audiobookshelf, Kavita, Calibre-Web, Dispatcharr, FileBot, Listenarr, Requestrr, Unmanic, Piped, Invidious, MediaMTX, Owncast, Komga, Kapowarr, Houndarr, Stash, Mylar3, MeTube |
 | Downloaders | qBittorrent, Deluge, Transmission, SABnzbd, NZBGet, Flood, Autobrr, Qui, rTorrent, ruTorrent, pyLoad, SeedCross, bitmagnet |
-| Cloud | Nextcloud, Syncthing, File Browser, Rclone, MergerFS, Cloudplow, Paperless-ngx, Duplicati, Radicale, copyparty, Collabora Online (CODE) |
+| Cloud | Nextcloud, Syncthing, File Browser, Rclone, MergerFS, Cloudplow, Paperless-ngx, Duplicati, Radicale, copyparty, Collabora Online (CODE), Gokapi, PhotoPrism |
 | Network | WireGuard, Tailscale, Outline VPN, Pi-hole, AdGuard Home, LibreSpeed, The Lounge, ZNC, Quassel, Mumble, Tuwunel, UpSnap |
 | Security | Fail2ban, Vaultwarden |
 | Monitoring | Grafana, Prometheus, Netdata, Uptime Kuma, Scrutiny, GoAccess, changedetection.io |
-| Automation | Home Assistant, n8n, Node-RED, Dagu, OliveTin |
-| Utilities | Palate, Organizr, Notifiarr, noVNC, KasmVNC, McVNC, XRDP, X2Go, Kiwix, BookStack, Sshwifty, Stirling-PDF, Readeck, HomeBox, Actual Budget, Glance, PufferPanel, Trilium Notes |
-| DevOps | Gitea, Gitea Pages, Opengist |
+| Automation | Home Assistant, n8n, Node-RED, Dagu, OliveTin, Ollama, Open WebUI |
+| Utilities | Palate, Organizr, Notifiarr, noVNC, KasmVNC, McVNC, XRDP, X2Go, Kiwix, BookStack, Sshwifty, Stirling-PDF, Readeck, HomeBox, Actual Budget, Glance, PufferPanel, Trilium Notes, ntfy, Memos, Miniflux, Vikunja |
+| DevOps | Gitea, Gitea Pages, Opengist, code-server |
 
 Piped and Invidious are experimental and have [additional installation requirements](./experimental-youtube.md).
 
