@@ -856,6 +856,28 @@ case "$ARCH" in
         ;;
 esac
 
+# Keep only the release fields this installer reads, so the metadata stays far below the
+# kernel's 128 KiB per-environment-string limit (E2BIG) however long upstream notes get.
+owncast_trim_release_json() {
+    python3 -I -c '
+import json, sys
+release = json.load(sys.stdin)
+if not isinstance(release, dict):
+    raise SystemExit("release metadata is not a JSON object")
+kept = {k: release[k] for k in ("tag_name", "name", "draft", "prerelease") if k in release}
+assets = release.get("assets")
+if isinstance(assets, list):
+    kept["assets"] = [
+        {k: a[k] for k in ("name", "browser_download_url", "digest", "size") if k in a}
+        if isinstance(a, dict) else a
+        for a in assets
+    ]
+elif "assets" in release:
+    kept["assets"] = assets
+json.dump(kept, sys.stdout, separators=(",", ":"))
+' <<< "$1"
+}
+
 report_progress 25 "Resolving Owncast release (${OC_ARCH})..."
 if [[ -n "$TARGET_VERSION_CLEAN" ]]; then
     if ! RELEASE_JSON="$(owncast_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/v${TARGET_VERSION_CLEAN}" 2>/dev/null)" &&
@@ -868,6 +890,11 @@ else
         print_error "Failed to query latest Owncast release from ${GITHUB_REPOSITORY}."
         exit 1
     fi
+fi
+
+if ! RELEASE_JSON="$(owncast_trim_release_json "$RELEASE_JSON")"; then
+    print_error "Owncast release metadata from ${GITHUB_REPOSITORY} is not valid JSON."
+    exit 1
 fi
 
 RELEASE_META="$(OWNCAST_RELEASE_JSON="$RELEASE_JSON" python3 -I - "$OC_ARCH" "$GITHUB_REPOSITORY" <<'PYEOF'
@@ -1324,7 +1351,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 report_progress 45 "Downloading and verifying Owncast ${OWNCAST_VERSION} (${OC_ARCH})..."
-RELEASE_JSON="$RELEASE_JSON" af_logged download_file "$DOWNLOAD_URL" "$TMP_ZIP" "$PACKAGE_NAME" "$ASSET_SHA256"
+# Release metadata goes to download_file through a private file, never the environment.
+af_logged download_file_with_release_json "$RELEASE_JSON" "$DOWNLOAD_URL" "$TMP_ZIP" "$PACKAGE_NAME" "$ASSET_SHA256"
 
 report_progress 55 "Extracting Owncast ${OWNCAST_VERSION}..."
 af_logged af_extract_zip_archive "$TMP_ZIP" "$TMP_EXTRACT"

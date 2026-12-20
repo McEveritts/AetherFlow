@@ -1287,6 +1287,24 @@ get_base_domain() { printf '%s\n' "${TEST_BASE_DOMAIN-example.test}"; }
         self.assertFalse(any(c[0] == "apt-get" for c in self.commands()), "Must not apt-remove operator-installed goaccess")
         self.assertEqual(self.dpkg_state().get("goaccess"), "1:1.7-1")
 
+class GoAccessCatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "goaccess")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

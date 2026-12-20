@@ -1026,6 +1026,28 @@ sanitize_curl_error() {
     printf '%s' "$msg"
 }
 
+# Keep only the release fields this installer reads, so the metadata stays far below the
+# kernel's 128 KiB per-environment-string limit (E2BIG) however long upstream notes get.
+sshwifty_trim_release_json() {
+    python3 -I -c '
+import json, sys
+release = json.load(sys.stdin)
+if not isinstance(release, dict):
+    raise SystemExit("release metadata is not a JSON object")
+kept = {k: release[k] for k in ("tag_name", "name", "draft", "prerelease") if k in release}
+assets = release.get("assets")
+if isinstance(assets, list):
+    kept["assets"] = [
+        {k: a[k] for k in ("name", "browser_download_url", "digest", "size") if k in a}
+        if isinstance(a, dict) else a
+        for a in assets
+    ]
+elif "assets" in release:
+    kept["assets"] = assets
+json.dump(kept, sys.stdout, separators=(",", ":"))
+' <<< "$1"
+}
+
 report_progress 30 "Resolving ${APP_LABEL} release (${SSHWIFTY_ARCH})..."
 RAW_TARGET="${AF_TARGET_VERSION:-}"
 RELEASE_JSON=""
@@ -1101,6 +1123,11 @@ else
         exit 1
     fi
     unset _curl_rc _err_summary
+fi
+
+if ! RELEASE_JSON="$(sshwifty_trim_release_json "$RELEASE_JSON")"; then
+    print_error "${APP_LABEL} release metadata from ${GITHUB_REPOSITORY} is not valid JSON."
+    exit 1
 fi
 
 RELEASE_META="$(AF_SSHWIFTY_RELEASE_JSON="$RELEASE_JSON" python3 -I - "$SSHWIFTY_ARCH" "$GITHUB_REPOSITORY" "$ACCEPTED_TAGS" <<'PYEOF'

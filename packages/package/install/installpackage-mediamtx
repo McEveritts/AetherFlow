@@ -386,13 +386,40 @@ if [[ -e "${APP_DIR}/.af-version" || -L "${APP_DIR}/.af-version" ]]; then
     write_app_version "${APP_DIR}/.af-version" "${MTX_VERSION}" --check
 fi
 
+# Keep only the release fields this installer reads, so the metadata stays far below the
+# kernel's 128 KiB per-environment-string limit (E2BIG) however long upstream notes get.
+mediamtx_trim_release_json() {
+    python3 -I -c '
+import json, sys
+release = json.load(sys.stdin)
+if not isinstance(release, dict):
+    raise SystemExit("release metadata is not a JSON object")
+kept = {k: release[k] for k in ("tag_name", "name", "draft", "prerelease") if k in release}
+assets = release.get("assets")
+if isinstance(assets, list):
+    kept["assets"] = [
+        {k: a[k] for k in ("name", "browser_download_url", "digest", "size") if k in a}
+        if isinstance(a, dict) else a
+        for a in assets
+    ]
+elif "assets" in release:
+    kept["assets"] = assets
+json.dump(kept, sys.stdout, separators=(",", ":"))
+' <<< "$1"
+}
+
 MTX_TAG="v${MTX_VERSION}"
 MTX_ASSET="mediamtx_${MTX_TAG}_${MTX_ARCH}.tar.gz"
 MTX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${MTX_TAG}/${MTX_ASSET}"
 
 RELEASE_JSON="$(af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
     "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${MTX_TAG}" 2>/dev/null || true)"
-export RELEASE_JSON
+if [[ -n "$RELEASE_JSON" ]]; then
+    # Unparseable metadata falls back to the direct checksums.sha256 path below.
+    RELEASE_JSON="$(mediamtx_trim_release_json "$RELEASE_JSON" 2>/dev/null || true)"
+fi
+# Not exported: download_file reads it from the shell, so child processes never carry it.
+export -n RELEASE_JSON 2>/dev/null || true
 
 report_progress 40 "Downloading and verifying MediaMTX ${MTX_VERSION}..."
 TMP_WORK=""

@@ -2283,7 +2283,8 @@ report_progress 92 "Waiting for ${APP_LABEL} readiness at http://127.0.0.1:${APP
 wait_for_service_ready "$SERVICE_UNIT" "$APP_PORT" "http://127.0.0.1:${APP_PORT}/.web/" "$RADICALE_READY_ATTEMPTS" 9>&-
 
 AF_ALLOW_DOWNGRADE=1 commit_app_versions
-write_lock "$PACKAGE_NAME"
+# Close the package lock fd so a detached af-certbot-sync never inherits it (FINDINGS #4).
+write_lock "$PACKAGE_NAME" 9>&-
 INSTALL_COMMITTED=true
 rm -rf -- "$BACKUP_DIR" || log_warn "Could not remove temporary backup directory ${BACKUP_DIR}; installation is committed."
 BACKUP_DIR=""
