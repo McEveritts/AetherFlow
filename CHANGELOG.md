@@ -1,3 +1,10 @@
+## Unreleased
+
+- **Installs no longer fail when an app's GitHub release notes are large:** installers passed the release metadata used for SHA-256 verification through an environment variable. Linux limits one variable to 128 KiB, so once a release's JSON grew past that, every command in the download step failed with *"Argument list too long"*. Emby on the Nightly channel hit this, because its release JSON is now about 180 KB. `download_file` now reads the metadata from a private temporary file, and every installer passes it that way.
+- **A follow-up operation no longer reports "Another … operation is running" right after an install:** the background certificate-sync helper started at the end of an install inherited the installer's lock file descriptor. An update, reinstall or removal started within a few seconds was refused. The helper now closes every inherited descriptor before it detaches.
+
+---
+
 ## Nightly Patch Notes — December 19, 2026 — v4.1.0
 
 **Before you upgrade:** nothing to do first.
