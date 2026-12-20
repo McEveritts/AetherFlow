@@ -35,12 +35,14 @@ OLLAMA_BIND_HOST="127.0.0.1"
 OLLAMA_PORT="11434"
 DEFAULT_OLLAMA_HOST="${OLLAMA_BIND_HOST}:${OLLAMA_PORT}"
 OLLAMA_READINESS_URL="http://${DEFAULT_OLLAMA_HOST}/api/version"
-OLLAMA_KFD_DEVICE="${AF_OLLAMA_KFD_DEVICE:-/dev/kfd}"
-OLLAMA_NVIDIA_CTL_DEVICE="${AF_OLLAMA_NVIDIA_CTL_DEVICE:-/dev/nvidiactl}"
+DEFAULT_KFD_DEVICE="/dev/kfd"
+OLLAMA_KFD_DEVICE="${DEFAULT_KFD_DEVICE}"
+DEFAULT_NVIDIA_CTL_DEVICE="/dev/nvidiactl"
+OLLAMA_NVIDIA_CTL_DEVICE="${DEFAULT_NVIDIA_CTL_DEVICE}"
 DEFAULT_NVIDIA_MODPROBE_BIN="/usr/bin/nvidia-modprobe"
 OLLAMA_NVIDIA_MODPROBE_BIN="${DEFAULT_NVIDIA_MODPROBE_BIN}"
 DEFAULT_TEGRA_RELEASE_FILE="/etc/nv_tegra_release"
-OLLAMA_TEGRA_RELEASE_FILE="${AF_OLLAMA_TEGRA_RELEASE_FILE:-${DEFAULT_TEGRA_RELEASE_FILE}}"
+OLLAMA_TEGRA_RELEASE_FILE="${DEFAULT_TEGRA_RELEASE_FILE}"
 
 # Runner enforces LEGACY_SCRIPT_MAX_DURATION=3600 s and SIGKILLs the process group on expiry.
 # download_file uses --max-time B --retry-max-time B, so worst-case wall time per download is
@@ -137,8 +139,9 @@ for line in show_section.splitlines():
     elif line.startswith("ControlGroup="):
         cgroup = line.split("=", 1)[1].strip()
 
-proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
-cgroup_root = pathlib.Path(os.environ.get("AF_CGROUP_ROOT") or "/sys/fs/cgroup")
+in_test = bool(os.environ.get("TEST_ROOT") or os.environ.get("AF_FIXTURE_ROOT"))
+proc_root = pathlib.Path((os.environ.get("AF_PROC_ROOT") if in_test else None) or "/proc")
+cgroup_root = pathlib.Path((os.environ.get("AF_CGROUP_ROOT") if in_test else None) or "/sys/fs/cgroup")
 allowed_pids = set()
 
 if cgroup and cgroup.startswith("/") and ".." not in pathlib.PurePosixPath(cgroup).parts:
@@ -323,46 +326,145 @@ af_ollama_preflight_conflict_check() {
     af_ollama_check_port_ownership "prestart"
 }
 
+af_ollama_is_mountpoint() {
+    local target="$1"
+    python3 -I - "$target" <<'PYEOF' >/dev/null 2>&1
+import os
+import posixpath
+import re
+import sys
+
+target = sys.argv[1]
+slash = chr(47)
+if not target or not posixpath.isabs(target) or "//" in target or ".." in target.split(slash):
+    raise SystemExit(1)
+target_norm = posixpath.normpath(slash + target.lstrip(slash))
+in_test = bool(os.environ.get("TEST_ROOT") or os.environ.get("AF_FIXTURE_ROOT"))
+mountinfo_path = (
+    os.environ.get("AF_TEST_MOUNTINFO")
+    if (in_test and os.environ.get("AF_TEST_MOUNTINFO"))
+    else "/proc/self/mountinfo"
+)
+try:
+    with open(mountinfo_path, "r", encoding="utf-8", errors="surrogateescape") as mfh:
+        for mline in mfh:
+            mfields = mline.rstrip("\n").split(" ")
+            if len(mfields) >= 5:
+                mp_raw = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), mfields[4])
+                mp_norm = posixpath.normpath(slash + mp_raw.lstrip(slash)) if mp_raw.startswith(slash) else posixpath.normpath(mp_raw)
+                if mp_norm == target_norm:
+                    raise SystemExit(0)
+except OSError:
+    pass
+
+# Fallback device-boundary check using O_PATH (no traversal, works on 0750 root_squash NFS).
+parent_norm = posixpath.dirname(target_norm)
+if parent_norm == target_norm:
+    raise SystemExit(1)
+o_path = getattr(os, "O_PATH", 0)
+flags = (o_path | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC) if o_path else (
+    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+)
+cur_fd = -1
+try:
+    cur_fd = os.open(slash, flags)
+    parent_dev = None
+    parts = [p for p in target_norm.split(slash) if p]
+    for idx, part in enumerate(parts):
+        if idx == len(parts) - 1:
+            parent_dev = os.fstat(cur_fd).st_dev
+        next_fd = os.open(part, flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = next_fd
+    target_dev = os.fstat(cur_fd).st_dev
+    if parent_dev is not None and target_dev != parent_dev:
+        raise SystemExit(0)
+except OSError:
+    pass
+finally:
+    if cur_fd >= 0:
+        os.close(cur_fd)
+raise SystemExit(1)
+PYEOF
+}
+
 af_ollama_require_existing_models_owner() {
-    local target="$1" dir_uid="" app_uid=""
-    if [[ -L "$target" || ! -d "$target" ]]; then
-        print_error "OLLAMA_MODELS path (${target}) must be a non-symlink directory."
-        return 1
-    fi
-    if ! dir_uid="$(python3 -I - "$target" <<'PYEOF' 2>/dev/null
+    local target="$1" is_mount="${2:-0}" dir_uid="" app_uid="" rc=0
+    dir_uid="$(python3 -I - "$target" <<'PYEOF' 2>&1
+import errno
 import os
 import posixpath
 import stat
 import sys
 
 target = sys.argv[1]
-if not posixpath.isabs(target) or "//" in target or ".." in target.split("/"):
-    raise SystemExit(1)
-flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
-cur_fd = os.open("/", flags)
+slash = chr(47)
+if not target or not posixpath.isabs(target) or "//" in target or ".." in target.split(slash):
+    raise SystemExit(f"OLLAMA_MODELS path ({target}) must be a real non-symlink directory with no symlinked ancestors.")
+o_path = getattr(os, "O_PATH", 0)
+if o_path:
+    flags = o_path | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+else:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+cur_fd = os.open(slash, flags)
+cur_path = slash
 try:
-    for part in [p for p in target.split("/") if p]:
-        next_fd = os.open(part, flags, dir_fd=cur_fd)
+    for part in [p for p in target.split(slash) if p]:
+        next_path = posixpath.join(cur_path, part)
+        try:
+            next_fd = os.open(part, flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SystemExit(f"OLLAMA_MODELS path ({target}) must be a real non-symlink directory with no symlinked ancestors (rejected at {next_path}).")
+            print(
+                f"Cannot inspect {next_path}: {exc.strerror}. The mount is not inspectable by root (for example root_squash NFS, FUSE without allow_root, or a stale mount).",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
         os.close(cur_fd)
         cur_fd = next_fd
-    st = os.fstat(cur_fd)
+        cur_path = next_path
+    try:
+        st = os.fstat(cur_fd)
+    except OSError as exc:
+        print(
+            f"Cannot inspect {cur_path}: {exc.strerror}. The mount is not inspectable by root (for example root_squash NFS, FUSE without allow_root, or a stale mount).",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     if not stat.S_ISDIR(st.st_mode):
-        raise SystemExit(1)
+        raise SystemExit(f"OLLAMA_MODELS path ({target}) must be a non-symlink directory.")
     print(st.st_uid)
 finally:
     os.close(cur_fd)
 PYEOF
-    )"; then
-        print_error "OLLAMA_MODELS path (${target}) must be a real non-symlink directory with no symlinked ancestors."
+    )" || rc=$?
+    if [[ "$rc" -eq 2 ]]; then
+        print_error "${dir_uid:-Cannot inspect ${target}: the mount is not inspectable by root (root_squash NFS, FUSE without allow_root, or stale mount).}"
+        return 1
+    elif [[ "$rc" -ne 0 ]]; then
+        if [[ "$is_mount" -eq 1 ]]; then
+            print_error "${dir_uid:-Cannot inspect mounted models directory ${target}.}"
+        else
+            print_error "${dir_uid:-OLLAMA_MODELS path (${target}) must be a real non-symlink directory with no symlinked ancestors.}"
+        fi
         return 1
     fi
     app_uid="$(id -u "$APP_USER" 2>/dev/null || true)"
     if [[ -z "$app_uid" || ! "$app_uid" =~ ^[0-9]+$ ]]; then
-        print_error "Pre-existing OLLAMA_MODELS directory ${target} is owned by UID ${dir_uid:-unknown}, and service user ${APP_USER} does not exist yet. Refusing to chmod/chown an existing directory; create user ${APP_USER} and run 'chown ${APP_USER}:${APP_USER} ${target}', or configure OLLAMA_MODELS to a non-existent subdirectory."
+        if [[ "$is_mount" -eq 1 ]]; then
+            print_error "Mounted models directory ${target} is owned by UID ${dir_uid:-unknown}, and service user ${APP_USER} does not exist yet. Refusing to modify a mounted filesystem; create user ${APP_USER} and run 'chown -R ${APP_USER}:${APP_USER} ${target}' before installing ${APP_LABEL}."
+        else
+            print_error "Pre-existing OLLAMA_MODELS directory ${target} is owned by UID ${dir_uid:-unknown}, and service user ${APP_USER} does not exist yet. Refusing to chmod/chown an existing directory; create user ${APP_USER} and run 'chown -R ${APP_USER}:${APP_USER} ${target}', or configure OLLAMA_MODELS to a non-existent subdirectory."
+        fi
         return 1
     fi
     if [[ -z "$dir_uid" || ! "$dir_uid" =~ ^[0-9]+$ || "$dir_uid" != "$app_uid" ]]; then
-        print_error "Pre-existing OLLAMA_MODELS directory ${target} is owned by UID ${dir_uid:-unknown}, expected ${APP_USER} (UID ${app_uid}). Refusing to modify ownership or permissions of an existing directory; run 'chown ${APP_USER}:${APP_USER} ${target}' or point OLLAMA_MODELS to a non-existent subdirectory."
+        if [[ "$is_mount" -eq 1 ]]; then
+            print_error "Mounted models directory ${target} is owned by UID ${dir_uid:-unknown}, expected ${APP_USER} (UID ${app_uid}). Refusing to modify a mounted filesystem; run 'chown -R ${APP_USER}:${APP_USER} ${target}' before installing ${APP_LABEL}."
+        else
+            print_error "Pre-existing OLLAMA_MODELS directory ${target} is owned by UID ${dir_uid:-unknown}, expected ${APP_USER} (UID ${app_uid}). Refusing to modify ownership or permissions of an existing directory; run 'chown -R ${APP_USER}:${APP_USER} ${target}' or point OLLAMA_MODELS to a non-existent subdirectory."
+        fi
         return 1
     fi
     return 0
@@ -382,7 +484,6 @@ import errno
 import os
 import posixpath
 import re
-import shutil
 import stat
 import sys
 
@@ -393,12 +494,12 @@ gid = int(gid_str)
 create_only = create_only_str == "1"
 slash = chr(47)
 in_test = bool(os.environ.get("TEST_ROOT") or os.environ.get("AF_FIXTURE_ROOT"))
-chown_path = shutil.which("chown") or ""
-real_chown_dirs = (slash + "bin", slash + "usr" + slash + "bin")
-chown_is_mocked = in_test and bool(chown_path) and (os.path.dirname(chown_path) not in real_chown_dirs)
-use_fchown = (os.geteuid() == 0 or not in_test) and (os.path.dirname(chown_path) in real_chown_dirs)
+# Always use direct fchown on real hosts (and root); keep pathname `chown -h` ONLY for non-root test mode.
+use_fchown = (os.geteuid() == 0) or (not in_test)
 
 O_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+o_path = getattr(os, "O_PATH", 0)
+O_PATH_FLAGS = (o_path | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC) if o_path else O_DIR_FLAGS
 
 if (
     not base_dir
@@ -440,13 +541,13 @@ except OSError:
 
 need_chown_paths = []
 warnings = []
-cur_fd = os.open(slash, O_DIR_FLAGS)
+cur_fd = os.open(slash, O_PATH_FLAGS)
 cur_path = slash
 try:
     for part in base_parts:
         next_path = posixpath.join(cur_path, part)
         try:
-            next_fd = os.open(part, O_DIR_FLAGS, dir_fd=cur_fd)
+            next_fd = os.open(part, O_PATH_FLAGS, dir_fd=cur_fd)
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                 raise SystemExit(f"Refusing symlink or non-directory component: {next_path}")
@@ -457,6 +558,7 @@ try:
 
     for idx, part in enumerate(rel_parts):
         next_path = posixpath.join(cur_path, part)
+        next_norm = posixpath.normpath(next_path)
         is_last = idx == len(rel_parts) - 1
         created_here = False
         parent_dev = os.fstat(cur_fd).st_dev
@@ -477,6 +579,22 @@ try:
                     raise SystemExit(f"Refusing symlink or non-directory component: {next_path}")
                 raise SystemExit(f"Cannot open directory {next_path}: {exc.strerror}")
         else:
+            # Check known mount points BEFORE os.open so a 0750 root_squash NFS or FUSE
+            # (without allow_root) mount never aborts with EACCES/ESTALE.
+            if next_norm in known_mounts:
+                warnings.append(f"Skipping ownership/mode update on mounted filesystem: {next_path}")
+                if is_last:
+                    break
+                try:
+                    next_fd = os.open(part, O_PATH_FLAGS, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise SystemExit(f"Refusing symlink or non-directory component: {next_path}")
+                    raise SystemExit(f"Cannot open mounted directory {next_path}: {exc.strerror}")
+                os.close(cur_fd)
+                cur_fd = next_fd
+                cur_path = next_path
+                continue
             try:
                 next_fd = os.open(part, O_DIR_FLAGS, dir_fd=cur_fd)
             except FileNotFoundError:
@@ -507,9 +625,7 @@ try:
             st = os.fstat(next_fd)
             if not stat.S_ISDIR(st.st_mode):
                 raise SystemExit(f"Refusing non-directory component: {next_path}")
-            is_mount = (not created_here) and (
-                st.st_dev != parent_dev or posixpath.normpath(next_path) in known_mounts
-            )
+            is_mount = (not created_here) and (st.st_dev != parent_dev or next_norm in known_mounts)
             if is_mount:
                 warnings.append(f"Skipping ownership/mode update on mounted filesystem: {next_path}")
             else:
@@ -517,7 +633,7 @@ try:
                 if use_fchown:
                     if need_owner:
                         os.fchown(next_fd, uid, gid)
-                elif need_owner or (created_here and chown_is_mocked):
+                elif need_owner or created_here:
                     need_chown_paths.append(next_path)
                 if stat.S_IMODE(st.st_mode) != mode:
                     os.fchmod(next_fd, mode)
@@ -557,7 +673,11 @@ PYEOF
         while IFS= read -r line; do
             case "$line" in
                 CHOWN:*)
-                    chown -h "${owner_user}:${owner_user}" -- "${line#CHOWN:}"
+                    if ! command -v chown >/dev/null 2>&1; then
+                        print_error "Failed to set ownership on ${line#CHOWN:}: 'chown' command not found in PATH."
+                        return 1
+                    fi
+                    chown -h "${owner_user}:${owner_user}" -- "${line#CHOWN:}" || return 1
                     ;;
                 WARN:*)
                     print_warn "${line#WARN:}"
@@ -582,7 +702,6 @@ import errno
 import os
 import posixpath
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -602,11 +721,18 @@ if (
     raise SystemExit(f"Unsafe directory path for ownership walk: {root_dir!r}")
 
 in_test = bool(os.environ.get("TEST_ROOT") or os.environ.get("AF_FIXTURE_ROOT"))
-chown_path = shutil.which("chown") or ""
-real_chown_dirs = (slash + "bin", slash + "usr" + slash + "bin")
-use_fchown = (os.geteuid() == 0 or not in_test) and (os.path.dirname(chown_path) in real_chown_dirs)
+# Always use direct fchown/fchownat on real hosts (and root); keep pathname `chown -h` ONLY for non-root test mode.
+use_fchown = (os.geteuid() == 0) or (not in_test)
 
 O_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+o_path = getattr(os, "O_PATH", 0)
+O_PATH_FLAGS = (o_path | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC) if o_path else O_DIR_FLAGS
+
+def run_fallback_chown(path):
+    try:
+        subprocess.run(["chown", "-h", f"{owner_user}:{owner_user}", "--", path], check=True)
+    except FileNotFoundError:
+        raise SystemExit(f"Failed to set ownership on {path}: 'chown' executable not found in PATH")
 
 def apply_chown_fd(fd, path, st):
     if st.st_uid == uid and st.st_gid == gid:
@@ -614,7 +740,7 @@ def apply_chown_fd(fd, path, st):
     if use_fchown:
         os.fchown(fd, uid, gid)
     else:
-        subprocess.run(["chown", "-h", f"{owner_user}:{owner_user}", "--", path], check=True)
+        run_fallback_chown(path)
 
 def apply_chown_at(dir_fd, name, path, st):
     if st.st_uid == uid and st.st_gid == gid:
@@ -622,7 +748,7 @@ def apply_chown_at(dir_fd, name, path, st):
     if use_fchown:
         os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
     else:
-        subprocess.run(["chown", "-h", f"{owner_user}:{owner_user}", "--", path], check=True)
+        run_fallback_chown(path)
 
 root_norm = posixpath.normpath(root_dir)
 root_prefix = root_norm.rstrip(slash) + slash
@@ -645,13 +771,14 @@ except OSError:
     pass
 
 parts = [p for p in root_dir.split(slash) if p]
-cur_fd = os.open(slash, O_DIR_FLAGS)
+cur_fd = os.open(slash, O_PATH_FLAGS if parts else O_DIR_FLAGS)
 cur_path = slash
 try:
-    for part in parts:
+    for idx, part in enumerate(parts):
         next_path = posixpath.join(cur_path, part)
+        open_flags = O_DIR_FLAGS if idx == len(parts) - 1 else O_PATH_FLAGS
         try:
-            next_fd = os.open(part, O_DIR_FLAGS, dir_fd=cur_fd)
+            next_fd = os.open(part, open_flags, dir_fd=cur_fd)
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                 raise SystemExit(f"Refusing symlink or non-directory component: {next_path}")
@@ -671,14 +798,32 @@ try:
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"Failed to set ownership on {cur_path} (chown exit {exc.returncode})")
 
+    MAX_DEPTH = 256
     hardlink_skipped = 0
     mount_warnings = []
+    race_warnings = []
 
-    stack = [(cur_fd, cur_path, iter(os.listdir(cur_fd)))]
+    try:
+        root_iter = iter(os.listdir(cur_fd))
+    except OSError as exc:
+        raise SystemExit(f"Cannot read directory {cur_path}: {exc.strerror}")
+
+    # Store only (dir_fd, entry_name, iterator) per level so open fds stay <= MAX_DEPTH + 2 (os.listdir dups the fd)
+    # and full paths are constructed lazily only when needed (mount check, warnings, errors, or test fallback).
+    stack = [(cur_fd, "", root_iter)]
     cur_fd = -1
+
+    def build_path(leaf=None):
+        segs = [cur_path]
+        for _, seg_name, _ in stack[1:]:
+            segs.append(seg_name)
+        if leaf is not None:
+            segs.append(leaf)
+        return posixpath.join(*segs)
+
     try:
         while stack:
-            dir_fd, dir_path, it = stack[-1]
+            dir_fd, _, it = stack[-1]
             try:
                 name = next(it)
             except StopIteration:
@@ -686,58 +831,78 @@ try:
                 os.close(dir_fd)
                 continue
 
-            child_path = posixpath.join(dir_path, name)
+            # Check known sub-mounts BEFORE os.lstat/os.open so 0750 root_squash NFS,
+            # FUSE (without allow_root), or stale mounts never abort with EACCES/ESTALE.
+            if known_submounts:
+                child_path = build_path(name)
+                if posixpath.normpath(child_path) in known_submounts:
+                    mount_warnings.append(child_path)
+                    continue
             try:
                 st = os.lstat(name, dir_fd=dir_fd)
             except FileNotFoundError:
                 continue
             except OSError as exc:
-                raise SystemExit(f"Cannot stat {child_path}: {exc.strerror}")
+                raise SystemExit(f"Cannot stat {build_path(name)}: {exc.strerror}")
 
-            if st.st_dev != base_dev or posixpath.normpath(child_path) in known_submounts:
-                mount_warnings.append(child_path)
+            if st.st_dev != base_dev:
+                mount_warnings.append(build_path(name))
                 continue
 
             if stat.S_ISDIR(st.st_mode):
+                if len(stack) > MAX_DEPTH:
+                    raise SystemExit(
+                        f"Directory nesting under {cur_path} exceeds maximum depth ({MAX_DEPTH}); refusing to traverse: {build_path(name)}"
+                    )
                 try:
                     child_fd = os.open(name, O_DIR_FLAGS, dir_fd=dir_fd)
                 except FileNotFoundError:
                     continue
                 except OSError as exc:
                     if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                        mount_warnings.append(f"{child_path} (changed to symlink or non-directory during walk)")
+                        race_warnings.append(build_path(name))
                         continue
-                    raise SystemExit(f"Cannot open subdirectory {child_path}: {exc.strerror}")
+                    raise SystemExit(f"Cannot open subdirectory {build_path(name)}: {exc.strerror}")
                 try:
-                    cst = os.fstat(child_fd)
-                    if cst.st_dev != base_dev or posixpath.normpath(child_path) in known_submounts:
+                    try:
+                        cst = os.fstat(child_fd)
+                    except OSError as exc:
+                        raise SystemExit(f"Cannot stat {build_path(name)}: {exc.strerror}")
+                    if cst.st_dev != base_dev:
                         os.close(child_fd)
-                        mount_warnings.append(child_path)
+                        mount_warnings.append(build_path(name))
                         continue
-                    apply_chown_fd(child_fd, child_path, cst)
-                    child_iter = iter(os.listdir(child_fd))
-                except OSError as exc:
-                    os.close(child_fd)
-                    raise SystemExit(f"Failed to set ownership on {child_path}: {exc.strerror}")
-                except subprocess.CalledProcessError as exc:
-                    os.close(child_fd)
-                    raise SystemExit(f"Failed to set ownership on {child_path} (chown exit {exc.returncode})")
+                    if cst.st_uid != uid or cst.st_gid != gid:
+                        cpath = "" if use_fchown else build_path(name)
+                        try:
+                            apply_chown_fd(child_fd, cpath, cst)
+                        except OSError as exc:
+                            raise SystemExit(f"Failed to set ownership on {build_path(name)}: {exc.strerror}")
+                        except subprocess.CalledProcessError as exc:
+                            raise SystemExit(f"Failed to set ownership on {build_path(name)} (chown exit {exc.returncode})")
+                    try:
+                        child_iter = iter(os.listdir(child_fd))
+                    except OSError as exc:
+                        raise SystemExit(f"Cannot read directory {build_path(name)}: {exc.strerror}")
                 except BaseException:
                     os.close(child_fd)
                     raise
-                stack.append((child_fd, child_path, child_iter))
+                stack.append((child_fd, name, child_iter))
             else:
+                if st.st_uid == uid and st.st_gid == gid:
+                    continue
                 if st.st_nlink > 1:
                     hardlink_skipped += 1
                     continue
+                cpath = "" if use_fchown else build_path(name)
                 try:
-                    apply_chown_at(dir_fd, name, child_path, st)
+                    apply_chown_at(dir_fd, name, cpath, st)
                 except FileNotFoundError:
                     continue
                 except OSError as exc:
-                    raise SystemExit(f"Failed to set ownership on {child_path}: {exc.strerror}")
+                    raise SystemExit(f"Failed to set ownership on {build_path(name)}: {exc.strerror}")
                 except subprocess.CalledProcessError as exc:
-                    raise SystemExit(f"Failed to set ownership on {child_path} (chown exit {exc.returncode})")
+                    raise SystemExit(f"Failed to set ownership on {build_path(name)} (chown exit {exc.returncode})")
     finally:
         while stack:
             fd_to_close, _, _ = stack.pop()
@@ -748,6 +913,8 @@ try:
 
     for mp in mount_warnings:
         print(f"WARN:Skipping mount point under {cur_path} (staying on base filesystem): {mp}")
+    for rp in race_warnings:
+        print(f"WARN:Skipping entry that changed to a symlink or non-directory during ownership walk: {rp}")
     if hardlink_skipped > 0:
         print(f"WARN:Skipped {hardlink_skipped} hardlinked non-directory entry(ies) under {cur_path} during ownership check.")
 finally:
@@ -924,17 +1091,42 @@ if reported != expected:
     return 0
 }
 
+af_ollama_resolve_test_seams() {
+    if [[ -n "${AF_OLLAMA_KFD_DEVICE:-}" ]]; then
+        if [[ -n "${TEST_ROOT:-}${AF_FIXTURE_ROOT:-}" ]]; then
+            OLLAMA_KFD_DEVICE="${AF_OLLAMA_KFD_DEVICE}"
+        else
+            print_warn "Ignoring AF_OLLAMA_KFD_DEVICE override outside test harnesses; using ${DEFAULT_KFD_DEVICE}."
+        fi
+    fi
+    if [[ -n "${AF_OLLAMA_NVIDIA_CTL_DEVICE:-}" ]]; then
+        if [[ -n "${TEST_ROOT:-}${AF_FIXTURE_ROOT:-}" ]]; then
+            OLLAMA_NVIDIA_CTL_DEVICE="${AF_OLLAMA_NVIDIA_CTL_DEVICE}"
+        else
+            print_warn "Ignoring AF_OLLAMA_NVIDIA_CTL_DEVICE override outside test harnesses; using ${DEFAULT_NVIDIA_CTL_DEVICE}."
+        fi
+    fi
+    if [[ -n "${AF_OLLAMA_NVIDIA_MODPROBE_BIN:-}" ]]; then
+        if [[ -n "${TEST_ROOT:-}${AF_FIXTURE_ROOT:-}" ]]; then
+            OLLAMA_NVIDIA_MODPROBE_BIN="${AF_OLLAMA_NVIDIA_MODPROBE_BIN}"
+        else
+            print_warn "Ignoring AF_OLLAMA_NVIDIA_MODPROBE_BIN override outside test harnesses; using ${DEFAULT_NVIDIA_MODPROBE_BIN}."
+        fi
+    fi
+    if [[ -n "${AF_OLLAMA_TEGRA_RELEASE_FILE:-}" ]]; then
+        if [[ -n "${TEST_ROOT:-}${AF_FIXTURE_ROOT:-}" ]]; then
+            OLLAMA_TEGRA_RELEASE_FILE="${AF_OLLAMA_TEGRA_RELEASE_FILE}"
+        else
+            print_warn "Ignoring AF_OLLAMA_TEGRA_RELEASE_FILE override outside test harnesses; using ${DEFAULT_TEGRA_RELEASE_FILE}."
+        fi
+    fi
+}
+
 require_root
 log_info "Starting installation for ${PACKAGE_NAME} (action=${AF_PACKAGE_ACTION:-install})..."
 report_progress 5 "Validating ${APP_LABEL} configuration and paths..."
 
-if [[ -n "${AF_OLLAMA_NVIDIA_MODPROBE_BIN:-}" ]]; then
-    if [[ -n "${TEST_ROOT:-}${AF_FIXTURE_ROOT:-}" ]]; then
-        OLLAMA_NVIDIA_MODPROBE_BIN="${AF_OLLAMA_NVIDIA_MODPROBE_BIN}"
-    else
-        print_warn "Ignoring AF_OLLAMA_NVIDIA_MODPROBE_BIN override outside test harnesses; using ${DEFAULT_NVIDIA_MODPROBE_BIN}."
-    fi
-fi
+af_ollama_resolve_test_seams
 
 for _ollama_dir in "$APP_INSTALL_DIR" "$APP_DATA_DIR" "$APP_CONFIG_DIR" "$APP_MODELS_DIR"; do
     if [[ -L "$_ollama_dir" ]]; then
@@ -974,7 +1166,8 @@ fi
 
 # Resolve and validate retained /etc/ollama/ollama.env before any mutation.
 # OLLAMA_HOST is always enforced as 127.0.0.1:11434; OLLAMA_MODELS is validated strictly.
-ENV_RESOLUTION="$(safe_config_python "$APP_ENV_FILE" "$APP_DATA_DIR" "$APP_MODELS_DIR" "$DEFAULT_OLLAMA_HOST" <<'PYEOF'
+_ENV_RC=0
+ENV_RESOLUTION="$(safe_config_python "$APP_ENV_FILE" "$APP_DATA_DIR" "$APP_MODELS_DIR" "$DEFAULT_OLLAMA_HOST" <<'PYEOF' 2>&1
 import os
 import posixpath
 import re
@@ -1103,12 +1296,18 @@ if logical_dir == logical_var_lib or logical_dir.startswith(logical_var_lib + sl
 
 # Refuse symlinks or non-directories anywhere along the existing portion of models_dir.
 cur = slash
+models_exists = True
 for part in [p for p in models_dir.split(slash) if p]:
     cur = posixpath.join(cur, part)
     try:
         st = os.lstat(cur)
     except FileNotFoundError:
+        models_exists = False
         break
+    except OSError as exc:
+        raise SystemExit(
+            f"Cannot inspect {cur}: {exc.strerror}. The mount is not inspectable by root (for example root_squash NFS, FUSE without allow_root, or a stale mount)."
+        )
     if stat.S_ISLNK(st.st_mode):
         raise ValueError(f"Refusing symlink in OLLAMA_MODELS path: {cur!r}")
     if not stat.S_ISDIR(st.st_mode):
@@ -1132,7 +1331,7 @@ if models_dir != default_models_norm:
     }
     if logical_parent in forbidden_parents:
         raise ValueError(f"Refusing OLLAMA_MODELS under shared OS root {logical_parent!r}: {models_dir!r}")
-    if not os.path.lexists(models_dir):
+    if not models_exists:
         parent_dir = posixpath.dirname(models_dir)
         try:
             pst = os.lstat(parent_dir)
@@ -1141,6 +1340,10 @@ if models_dir != default_models_norm:
                 f"Parent directory {parent_dir!r} for OLLAMA_MODELS does not exist. "
                 "Create the parent directory first or choose an existing parent."
             )
+        except OSError as exc:
+            raise SystemExit(
+                f"Cannot inspect {parent_dir}: {exc.strerror}. The mount is not inspectable by root (for example root_squash NFS, FUSE without allow_root, or a stale mount)."
+            )
         if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
             raise ValueError(f"Parent directory {parent_dir!r} for OLLAMA_MODELS is not a real directory.")
 
@@ -1148,10 +1351,16 @@ print(models_dir)
 print(host_warn)
 print(models_warn)
 PYEOF
-)" || {
-    print_error "Failed to validate ${APP_LABEL} environment configuration (${APP_ENV_FILE})."
+)" || _ENV_RC=$?
+if [[ "$_ENV_RC" -ne 0 ]]; then
+    if [[ -n "$ENV_RESOLUTION" && "$ENV_RESOLUTION" != *"Traceback "* ]]; then
+        print_error "$ENV_RESOLUTION"
+    else
+        [[ -z "$ENV_RESOLUTION" ]] || printf '%s\n' "$ENV_RESOLUTION" >&2
+        print_error "Failed to validate ${APP_LABEL} environment configuration (${APP_ENV_FILE})."
+    fi
     exit 1
-}
+fi
 
 mapfile -t _ENV_LINES <<< "$ENV_RESOLUTION"
 OLLAMA_MODELS_VALUE="${_ENV_LINES[0]:-}"
@@ -1164,10 +1373,20 @@ fi
 [[ -z "$HOST_REWRITE_WARN" ]] || print_warn "$HOST_REWRITE_WARN"
 [[ -z "$MODELS_REWRITE_WARN" ]] || print_warn "$MODELS_REWRITE_WARN"
 
-# If a custom OLLAMA_MODELS directory already exists, verify it is owned by ollama before
-# any mutation — never chmod or chown an existing directory.
-if [[ "$OLLAMA_MODELS_VALUE" != "$APP_MODELS_DIR" && -e "$OLLAMA_MODELS_VALUE" ]]; then
-    af_ollama_require_existing_models_owner "$OLLAMA_MODELS_VALUE"
+# If the models directory is a mount point (default /var/lib/ollama/models or custom OLLAMA_MODELS),
+# or if a custom OLLAMA_MODELS directory already exists, verify it is owned by ollama before any
+# mutation — never chmod or chown a pre-existing custom directory or mounted filesystem.
+if [[ "$OLLAMA_MODELS_VALUE" != "$APP_MODELS_DIR" ]]; then
+    if af_ollama_is_mountpoint "$OLLAMA_MODELS_VALUE"; then
+        af_ollama_require_existing_models_owner "$OLLAMA_MODELS_VALUE" 1
+    elif [[ -e "$OLLAMA_MODELS_VALUE" ]]; then
+        af_ollama_require_existing_models_owner "$OLLAMA_MODELS_VALUE" 0
+    fi
+    if [[ "$OLLAMA_MODELS_VALUE" == "$APP_MODELS_DIR/"* ]] && af_ollama_is_mountpoint "$APP_MODELS_DIR"; then
+        af_ollama_require_existing_models_owner "$APP_MODELS_DIR" 1
+    fi
+elif af_ollama_is_mountpoint "$APP_MODELS_DIR"; then
+    af_ollama_require_existing_models_owner "$APP_MODELS_DIR" 1
 fi
 
 ARCH="$(dpkg --print-architecture)"
@@ -1177,8 +1396,28 @@ case "$ARCH" in
     *) print_error "Unsupported ${APP_LABEL} architecture: ${ARCH}"; exit 1 ;;
 esac
 
+af_ollama_has_installed_rocm() {
+    local lib_dir="${APP_INSTALL_DIR}/lib/ollama"
+    local entry="" prev_nullglob=0 found=1
+    [[ -d "$lib_dir" && ! -L "$lib_dir" ]] || return 1
+    shopt -q nullglob && prev_nullglob=1
+    shopt -s nullglob
+    for entry in "${lib_dir}"/rocm "${lib_dir}"/rocm_* "${lib_dir}"/rocm-*; do
+        if [[ -d "$entry" && ! -L "$entry" ]]; then
+            found=0
+            break
+        fi
+    done
+    if [[ "$prev_nullglob" -eq 0 ]]; then
+        shopt -u nullglob
+    fi
+    return "$found"
+}
+
 INSTALL_ROCM=false
 ROCM_EXPLICIT=false
+ROCM_OPERATOR_REQUESTED=false
+ROCM_STICKY=false
 _rocm_flag="${AF_OLLAMA_ROCM:-}"
 case "${_rocm_flag,,}" in
     1|true|yes|on)
@@ -1188,14 +1427,22 @@ case "${_rocm_flag,,}" in
         fi
         INSTALL_ROCM=true
         ROCM_EXPLICIT=true
+        ROCM_OPERATOR_REQUESTED=true
         ;;
     0|false|no|off)
         INSTALL_ROCM=false
         ;;
     "")
-        if [[ -e "$OLLAMA_KFD_DEVICE" && "$OLLAMA_ARCH" == "amd64" ]]; then
-            INSTALL_ROCM=true
-            log_info "Detected AMD KFD device (${OLLAMA_KFD_DEVICE}); will install optional ROCm add-on."
+        if [[ "$OLLAMA_ARCH" == "amd64" ]]; then
+            if af_ollama_has_installed_rocm; then
+                INSTALL_ROCM=true
+                ROCM_EXPLICIT=true
+                ROCM_STICKY=true
+                log_info "Existing ROCm add-on detected in ${APP_INSTALL_DIR}/lib/ollama; preserving ROCm (set AF_OLLAMA_ROCM=0 to opt out)."
+            elif [[ -e "$OLLAMA_KFD_DEVICE" ]]; then
+                INSTALL_ROCM=true
+                log_info "Detected AMD KFD device (${OLLAMA_KFD_DEVICE}); will install optional ROCm add-on."
+            fi
         fi
         ;;
     *)
@@ -1233,46 +1480,126 @@ while [[ "$OLLAMA_SCRATCH_ROOT" == */ ]]; do OLLAMA_SCRATCH_ROOT="${OLLAMA_SCRAT
 af_ollama_sweep_stale_dirs "$OLLAMA_SCRATCH_ROOT" "$(dirname "$APP_INSTALL_DIR")"
 
 # Disk space preflight before apt/download/staging:
-# Measured upstream archive sizes (v0.40.23):
-#   - ollama-linux-amd64.tar.zst:      1.64 GiB compressed / 2.58 GiB uncompressed tar
-#   - ollama-linux-amd64-rocm.tar.zst: 1.01 GiB compressed / 2.90 GiB uncompressed tar (5.48 GiB combined)
-#   - ollama-linux-arm64-jetpack6.tar.zst: ~0.29 GiB compressed (~3.18 GiB combined with base)
+# Measured upstream archive sizes (amd64 v0.40.23; arm64 compressed v0.40.25):
+#   - ollama-linux-amd64.tar.zst:          1.64 GiB compressed / 2.58 GiB uncompressed tar
+#   - ollama-linux-amd64-rocm.tar.zst:     1.01 GiB compressed / 2.90 GiB uncompressed tar (5.48 GiB combined)
+#   - ollama-linux-arm64.tar.zst:          1.70 GiB compressed (uncompressed size unmeasured)
+#   - ollama-linux-arm64-jetpack6.tar.zst: 0.27 GiB compressed (uncompressed size unmeasured)
 # Scratch holds the compressed archive + decompressed tar briefly during zstd -d (the .tar.zst
 # is unlinked immediately before tar validation/extraction); 7168 MiB leaves generous margin for
 # upstream growth.
-# /opt holds the newly staged tree (1x) AND during a failed-update rollback safe_restore_path_from_backup
-# copies the old tree back via `cp -a` into /opt/.ollama.af-restore.* while the failed new tree is still
-# on /opt (~2x extracted tree total free space required, plus headroom):
-#   - Base (2x 2.58 GiB = 5.16 GiB):      6144 MiB (6.0 GiB)
-#   - JetPack 6 (2x ~3.18 GiB = 6.36 GiB): 8192 MiB (8.0 GiB)
-#   - ROCm (2x 5.48 GiB = 10.96 GiB):     12288 MiB (12.0 GiB)
-# When scratch and /opt live on the same filesystem, require the combined peak instead of checking
-# each independently (13312 MiB base, 15360 MiB JetPack 6, 19456 MiB ROCm).
-MIN_SCRATCH_MB="${AF_OLLAMA_MIN_SCRATCH_MB:-7168}"
-BASE_OPT_MB=6144
-JETPACK6_OPT_MB=8192
-ROCM_OPT_MB=12288
+# /opt holds the newly staged tree (1x) + 1024 MiB margin on fresh installs (no rollback copy).
+# On updates/reinstalls, safe_restore_path_from_backup copies the previous /opt/ollama tree back
+# via `cp -a` into /opt/.ollama.af-restore.* while the failed new tree is still on /opt, so we add
+# the current /opt/ollama size measured via bounded `du -sxk`:
+#   - New tree + margin: Base 3072 + 1024 = 4096 MiB, JetPack 6 4096 + 1024 = 5120 MiB,
+#     ROCm 6144 + 1024 = 7168 MiB; plus current /opt/ollama size when updating.
+# When scratch and /opt live on the same filesystem, scratch is deleted before stage_app_archive
+# and the rollback copy only happens after activation, so peak additional free space is
+# max(SCRATCH + TREE, TREE + EXISTING) + MARGIN.
+OLLAMA_MIN_PREFLIGHT_MB=1
+OLLAMA_MAX_PREFLIGHT_MB=65536
+OPT_MARGIN_MB=1024
+BASE_OPT_TREE_MB=3072
+JETPACK6_OPT_TREE_MB=4096
+ROCM_OPT_TREE_MB=6144
+
+af_ollama_clamp_preflight_mb() {
+    local name="$1" raw="$2" val=0
+    if [[ ! "$raw" =~ ^[1-9][0-9]*$ ]]; then
+        print_error "Invalid ${name} disk preflight threshold: ${raw} (expected positive integer MiB)."
+        return 1
+    fi
+    if (( ${#raw} > 9 )); then
+        print_warn "${name}=${raw} MiB exceeds ${OLLAMA_MAX_PREFLIGHT_MB} MiB maximum; clamping to ${OLLAMA_MAX_PREFLIGHT_MB} MiB."
+        printf '%s\n' "$OLLAMA_MAX_PREFLIGHT_MB"
+        return 0
+    fi
+    val=$(( 10#$raw ))
+    if (( val < OLLAMA_MIN_PREFLIGHT_MB )); then
+        val="$OLLAMA_MIN_PREFLIGHT_MB"
+    elif (( val > OLLAMA_MAX_PREFLIGHT_MB )); then
+        print_warn "${name}=${val} MiB exceeds ${OLLAMA_MAX_PREFLIGHT_MB} MiB maximum; clamping to ${OLLAMA_MAX_PREFLIGHT_MB} MiB."
+        val="$OLLAMA_MAX_PREFLIGHT_MB"
+    fi
+    printf '%s\n' "$val"
+}
+
+MIN_SCRATCH_MB="$(af_ollama_clamp_preflight_mb "AF_OLLAMA_MIN_SCRATCH_MB" "${AF_OLLAMA_MIN_SCRATCH_MB:-7168}")"
+
+af_ollama_existing_opt_mb() {
+    local dir="$1" du_out="" du_kb="" mb=0 fallback_mb="$BASE_OPT_TREE_MB"
+    if [[ ! -d "$dir" || -L "$dir" ]]; then
+        printf '0\n'
+        return 0
+    fi
+    if af_ollama_has_installed_rocm; then
+        fallback_mb="$ROCM_OPT_TREE_MB"
+    fi
+    if command -v timeout >/dev/null 2>&1; then
+        du_out="$(timeout 15 du -sxk -- "$dir" 2>/dev/null || true)"
+    else
+        du_out="$(du -sxk -- "$dir" 2>/dev/null || true)"
+    fi
+    du_kb="${du_out%%[[:space:]]*}"
+    if [[ ! "$du_kb" =~ ^[0-9]+$ ]]; then
+        print_warn "Could not measure existing ${dir} size via du -sxk; assuming ${fallback_mb} MiB for rollback headroom."
+        printf '%s\n' "$fallback_mb"
+        return 0
+    fi
+    mb=$(( (10#$du_kb + 1023) / 1024 ))
+    if (( mb > 65536 )); then
+        print_warn "Measured ${dir} size (${mb} MiB) exceeds 65536 MiB bound; capping rollback headroom estimate at 65536 MiB."
+        mb=65536
+    fi
+    printf '%s\n' "$mb"
+}
+
+EXISTING_OPT_MB="$(af_ollama_existing_opt_mb "$APP_INSTALL_DIR")"
+BASE_OPT_MB=$(( BASE_OPT_TREE_MB + EXISTING_OPT_MB + OPT_MARGIN_MB ))
+JETPACK6_OPT_MB=$(( JETPACK6_OPT_TREE_MB + EXISTING_OPT_MB + OPT_MARGIN_MB ))
+ROCM_OPT_MB=$(( ROCM_OPT_TREE_MB + EXISTING_OPT_MB + OPT_MARGIN_MB ))
+DEFAULT_OPT_TREE_MB="$BASE_OPT_TREE_MB"
 DEFAULT_OPT_MB="$BASE_OPT_MB"
 if [[ "$INSTALL_ROCM" == true ]]; then
+    DEFAULT_OPT_TREE_MB="$ROCM_OPT_TREE_MB"
     DEFAULT_OPT_MB="$ROCM_OPT_MB"
 elif [[ "$INSTALL_JETPACK6" == true ]]; then
+    DEFAULT_OPT_TREE_MB="$JETPACK6_OPT_TREE_MB"
     DEFAULT_OPT_MB="$JETPACK6_OPT_MB"
 fi
-MIN_OPT_MB="${AF_OLLAMA_MIN_OPT_MB:-$DEFAULT_OPT_MB}"
-if [[ ! "$MIN_SCRATCH_MB" =~ ^[1-9][0-9]*$ || ! "$MIN_OPT_MB" =~ ^[1-9][0-9]*$ ]]; then
-    print_error "Invalid disk preflight thresholds (scratch=${MIN_SCRATCH_MB}, opt=${MIN_OPT_MB})."
-    exit 1
+OPT_OVERRIDE_MB=""
+if [[ -n "${AF_OLLAMA_MIN_OPT_MB:-}" ]]; then
+    OPT_OVERRIDE_MB="$(af_ollama_clamp_preflight_mb "AF_OLLAMA_MIN_OPT_MB" "$AF_OLLAMA_MIN_OPT_MB")"
+    MIN_OPT_MB="$OPT_OVERRIDE_MB"
+else
+    MIN_OPT_MB="$DEFAULT_OPT_MB"
 fi
 
 af_ollama_check_disk_preflight() {
-    local req_scratch_mb="$1" req_opt_mb="$2"
-    local scratch_anc="" opt_anc="" scratch_dev="" opt_dev="" combined_mb=0
+    local req_scratch_mb="$1" req_tree_mb="$2" req_opt_mb="$3"
+    local scratch_anc="" opt_anc="" scratch_dev="" opt_dev="" phase_a_mb=0 phase_b_mb=0 combined_mb=0
     scratch_anc="$(af_ollama_nearest_existing_dir "$OLLAMA_SCRATCH_ROOT")"
     opt_anc="$(af_ollama_nearest_existing_dir "$(dirname "$APP_INSTALL_DIR")")"
     scratch_dev="$(stat -c %d -- "$scratch_anc" 2>/dev/null || true)"
     opt_dev="$(stat -c %d -- "$opt_anc" 2>/dev/null || true)"
     if [[ -n "$scratch_dev" && "$scratch_dev" == "$opt_dev" ]]; then
-        combined_mb=$(( req_scratch_mb + req_opt_mb ))
+        if [[ -n "${OPT_OVERRIDE_MB:-}" ]]; then
+            combined_mb=$(( req_scratch_mb + req_opt_mb ))
+        else
+            # Scratch is removed before stage_app_archive; rollback copies happen only after activation.
+            phase_a_mb=$(( req_scratch_mb + req_tree_mb + OPT_MARGIN_MB ))
+            phase_b_mb=$(( req_tree_mb + EXISTING_OPT_MB + OPT_MARGIN_MB ))
+            combined_mb="$phase_a_mb"
+            if (( phase_b_mb > combined_mb )); then
+                combined_mb="$phase_b_mb"
+            fi
+        fi
+        # check_disk_space treats values > 100000 as KB instead of MiB.
+        if (( combined_mb > 100000 )); then
+            print_warn "Combined same-filesystem disk threshold (${combined_mb} MiB) exceeds check_disk_space MiB limit; capping at 100000 MiB."
+            combined_mb=100000
+        fi
         check_disk_space "$OLLAMA_SCRATCH_ROOT" "$combined_mb" || return 1
         check_disk_space "$(dirname "$APP_INSTALL_DIR")" "$combined_mb" || return 1
     else
@@ -1282,9 +1609,9 @@ af_ollama_check_disk_preflight() {
 }
 
 if [[ "$INSTALL_ROCM" == true && "$ROCM_EXPLICIT" == false ]]; then
-    if ! af_ollama_check_disk_preflight "$MIN_SCRATCH_MB" "$MIN_OPT_MB" 2>/dev/null; then
-        _base_opt_mb="${AF_OLLAMA_MIN_OPT_MB:-$BASE_OPT_MB}"
-        if af_ollama_check_disk_preflight "$MIN_SCRATCH_MB" "$_base_opt_mb"; then
+    if ! af_ollama_check_disk_preflight "$MIN_SCRATCH_MB" "$DEFAULT_OPT_TREE_MB" "$MIN_OPT_MB" 2>/dev/null; then
+        _base_opt_mb="${OPT_OVERRIDE_MB:-$BASE_OPT_MB}"
+        if af_ollama_check_disk_preflight "$MIN_SCRATCH_MB" "$BASE_OPT_TREE_MB" "$_base_opt_mb"; then
             INSTALL_ROCM=false
             MIN_OPT_MB="$_base_opt_mb"
             print_warn "Insufficient disk space for auto-detected ROCm add-on; falling back to base ${APP_LABEL} installation (set AF_OLLAMA_ROCM=1 to require ROCm)."
@@ -1293,7 +1620,12 @@ if [[ "$INSTALL_ROCM" == true && "$ROCM_EXPLICIT" == false ]]; then
         fi
     fi
 else
-    af_ollama_check_disk_preflight "$MIN_SCRATCH_MB" "$MIN_OPT_MB"
+    if ! af_ollama_check_disk_preflight "$MIN_SCRATCH_MB" "$DEFAULT_OPT_TREE_MB" "$MIN_OPT_MB"; then
+        if [[ "$ROCM_STICKY" == true ]]; then
+            print_error "Insufficient free disk space to preserve the existing ROCm add-on; free space or re-run with AF_OLLAMA_ROCM=0 to drop ROCm and install base ${APP_LABEL}."
+        fi
+        exit 1
+    fi
 fi
 
 report_progress 15 "Installing ${APP_LABEL} dependencies..."
@@ -1417,16 +1749,16 @@ fi
 
 # Never export RELEASE_JSON or pass it via env/argv (GitHub release JSON can exceed Linux MAX_ARG_STRLEN).
 # Write via bash builtin printf to a 0600 file in SCRATCH_DIR and pass the path to Python.
-RELEASE_JSON_FILE="${SCRATCH_DIR}/release.json"
-( umask 077 && printf '%s' "$RELEASE_JSON" > "$RELEASE_JSON_FILE" )
+OLLAMA_RELEASE_META_FILE="${SCRATCH_DIR}/release.json"
+( umask 077 && printf '%s' "$RELEASE_JSON" > "$OLLAMA_RELEASE_META_FILE" )
 
-RELEASE_INFO="$(python3 -I - "$RELEASE_JSON_FILE" "$OLLAMA_ARCH" "$INSTALL_ROCM" "$ROCM_EXPLICIT" "$INSTALL_JETPACK6" "$EXPLICIT_TARGET" <<'PYEOF'
+RELEASE_INFO="$(python3 -I - "$OLLAMA_RELEASE_META_FILE" "$OLLAMA_ARCH" "$INSTALL_ROCM" "$ROCM_OPERATOR_REQUESTED" "$INSTALL_JETPACK6" "$EXPLICIT_TARGET" <<'PYEOF'
 import json
 import sys
 
-release_path, arch, want_rocm_raw, rocm_explicit_raw, want_jetpack_raw, explicit_target_raw = sys.argv[1:7]
+release_path, arch, want_rocm_raw, rocm_required_raw, want_jetpack_raw, explicit_target_raw = sys.argv[1:7]
 want_rocm = want_rocm_raw == "true"
-rocm_explicit = rocm_explicit_raw == "true"
+rocm_required = rocm_required_raw == "true"
 want_jetpack = want_jetpack_raw == "true"
 explicit_target = explicit_target_raw == "1"
 
@@ -1469,7 +1801,7 @@ if want_rocm and arch == "amd64":
         "ollama-linux-amd64-rocm.tar.zst",
         "ollama-linux-amd64-rocm.tgz",
     ])
-    if not rocm_name and rocm_explicit:
+    if not rocm_name and rocm_required:
         raise RuntimeError(f"Release {version} does not provide ollama-linux-amd64-rocm archive")
 
 jetpack_name, jetpack_url = "", ""
@@ -1488,11 +1820,11 @@ print(jetpack_name)
 print(jetpack_url)
 PYEOF
 )" || {
-    rm -f -- "$RELEASE_JSON_FILE"
+    rm -f -- "$OLLAMA_RELEASE_META_FILE"
     print_error "Failed to resolve ${APP_LABEL} release metadata."
     exit 1
 }
-rm -f -- "$RELEASE_JSON_FILE"
+rm -f -- "$OLLAMA_RELEASE_META_FILE"
 
 mapfile -t _REL_LINES <<< "$RELEASE_INFO"
 APP_VERSION="${_REL_LINES[0]:-}"
@@ -1510,7 +1842,11 @@ if [[ -z "$CLEAN_VERSION" || -z "$MAIN_ASSET_NAME" || -z "$MAIN_DOWNLOAD_URL" ]]
 fi
 
 if [[ "$INSTALL_ROCM" == true && -z "$ROCM_DOWNLOAD_URL" ]]; then
-    print_warn "AMD GPU detected, but release ${APP_VERSION} does not ship a separate ROCm archive; continuing with main archive."
+    if [[ "$ROCM_STICKY" == true ]]; then
+        print_warn "Existing ROCm add-on detected, but release ${APP_VERSION} does not ship a separate ROCm archive; falling back to base archive (set AF_OLLAMA_ROCM=1 to require ROCm)."
+    else
+        print_warn "AMD GPU detected, but release ${APP_VERSION} does not ship a separate ROCm archive; continuing with main archive."
+    fi
     INSTALL_ROCM=false
 fi
 
@@ -1535,6 +1871,10 @@ if [[ ( "$INSTALL_ROCM" == true && -n "$ROCM_DOWNLOAD_URL" && "$ROCM_EXPLICIT" =
 fi
 MAIN_DOWNLOAD_BUDGET="$(af_ollama_compute_download_budget "$_MAIN_PLANNED_BUDGET" "main archive (${MAIN_ASSET_NAME})")"
 
+# Defensively clear any inherited release-metadata file env vars so verify_download_sha256
+# reads this installer's plain shell RELEASE_JSON instead of a stale or foreign file path.
+unset RELEASE_JSON_FILE AF_RELEASE_JSON_FILE
+
 report_progress 40 "Downloading and verifying ${APP_LABEL} ${CLEAN_VERSION} (${MAIN_ASSET_NAME})..."
 MAIN_ARCHIVE_PATH="${SCRATCH_DIR}/${MAIN_ASSET_NAME}"
 AF_DOWNLOAD_MAX_TIME="$MAIN_DOWNLOAD_BUDGET" af_logged download_file "$MAIN_DOWNLOAD_URL" "$MAIN_ARCHIVE_PATH" "$PACKAGE_NAME"
@@ -1544,7 +1884,7 @@ af_ollama_extract_verified_archive "$MAIN_ARCHIVE_PATH" "$STAGED_DIR"
 
 if [[ "$INSTALL_ROCM" == true && -n "$ROCM_DOWNLOAD_URL" && "$ROCM_EXPLICIT" == false ]] \
     && ! ADDON_DOWNLOAD_BUDGET="$(af_ollama_compute_download_budget "$OLLAMA_ADDON_PLANNED_SECS" "ROCm add-on (${ROCM_ASSET_NAME})")"; then
-    print_warning "Skipping the auto-detected ROCm add-on: not enough of the job time budget remains after the main download. Ollama will use the CPU (and NVIDIA, if present); re-run the install to retry ROCm."
+    print_warn "Skipping the auto-detected ROCm add-on: not enough of the job time budget remains after the main download. Ollama will use the CPU (and NVIDIA, if present); re-run the install to retry ROCm."
     INSTALL_ROCM=false
 fi
 if [[ "$INSTALL_ROCM" == true && -n "$ROCM_DOWNLOAD_URL" ]]; then
@@ -1628,6 +1968,10 @@ if [[ -L "$APP_DATA_DIR" || ( -e "$APP_DATA_DIR" && ! -d "$APP_DATA_DIR" ) ]]; t
     exit 1
 fi
 install -d -m 0750 -o "$APP_USER" -g "$APP_USER" "$APP_DATA_DIR"
+if [[ "$OLLAMA_MODELS_VALUE" == "$APP_MODELS_DIR" || "$OLLAMA_MODELS_VALUE" == "$APP_MODELS_DIR/"* ]] \
+    && af_ollama_is_mountpoint "$APP_MODELS_DIR"; then
+    af_ollama_require_existing_models_owner "$APP_MODELS_DIR" 1
+fi
 af_ollama_ensure_dir_nofollow "$APP_DATA_DIR" "models" 0750 "$APP_USER" 0
 af_ollama_chown_tree_xdev "$APP_DATA_DIR" "$APP_USER"
 if [[ "$OLLAMA_MODELS_VALUE" != "$APP_MODELS_DIR" ]]; then
@@ -1635,9 +1979,11 @@ if [[ "$OLLAMA_MODELS_VALUE" != "$APP_MODELS_DIR" ]]; then
         print_error "Refusing symlinked OLLAMA_MODELS directory: ${OLLAMA_MODELS_VALUE}. Set OLLAMA_MODELS=<path> in ${APP_ENV_FILE} to a real directory instead of a symlink."
         exit 1
     fi
-    if [[ -e "$OLLAMA_MODELS_VALUE" ]]; then
+    if af_ollama_is_mountpoint "$OLLAMA_MODELS_VALUE"; then
+        af_ollama_require_existing_models_owner "$OLLAMA_MODELS_VALUE" 1
+    elif [[ -e "$OLLAMA_MODELS_VALUE" ]]; then
         # Never chmod or chown a pre-existing directory; require ollama ownership and no symlinked ancestors.
-        af_ollama_require_existing_models_owner "$OLLAMA_MODELS_VALUE"
+        af_ollama_require_existing_models_owner "$OLLAMA_MODELS_VALUE" 0
     else
         _models_parent="$(dirname "$OLLAMA_MODELS_VALUE")"
         _models_leaf="$(basename "$OLLAMA_MODELS_VALUE")"
@@ -1779,7 +2125,7 @@ finish_app_archive_update "$SERVICE_NAME" "$OLLAMA_PORT" "/api/version"
 af_ollama_verify_post_readiness "$CLEAN_VERSION"
 
 commit_app_versions
-write_lock "$PACKAGE_NAME"
+write_lock "$PACKAGE_NAME" 9>&-
 # Keep only ONE retained backup for Ollama because each runtime tree is multi-GB.
 if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]] && declare -F prune_app_archive_backups >/dev/null 2>&1; then
     prune_app_archive_backups "$APP_INSTALL_DIR" "$SERVICE_NAME" "$AF_ARCHIVE_BACKUP" 1

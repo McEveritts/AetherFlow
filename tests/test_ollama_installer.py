@@ -224,22 +224,25 @@ class OllamaFixture(InstallerFixture):
 
     def set_existing_accounts(self, *, users=(), groups=()):
         """Make mocked `getent passwd/group <name>` succeed for specified accounts."""
-        old = "elif command == 'getent': sys.exit(2)\n"
-        replacement = (
-            "elif command == 'getent':\n"
-            f"    if len(arguments) >= 2 and arguments[0] == 'group' and arguments[1] in {tuple(groups)!r}:\n"
-            "        print(arguments[1] + ':x:44:')\n"
-            "        sys.exit(0)\n"
-            f"    if len(arguments) >= 2 and arguments[0] == 'passwd' and arguments[1] in {tuple(users)!r}:\n"
-            "        print(arguments[1] + ':x:999:999::/var/lib/ollama:/usr/sbin/nologin')\n"
-            "        sys.exit(0)\n"
-            "    sys.exit(2)\n"
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys\n"
+            "root = pathlib.Path(os.environ['AF_FIXTURE_ROOT'])\n"
+            "with (root / 'commands.jsonl').open('a') as fh:\n"
+            "    fh.write(json.dumps(['getent', *sys.argv[1:]]) + '\\n')\n"
+            "args = sys.argv[1:]\n"
+            f"if len(args) >= 2 and args[0] == 'group' and args[1] in {tuple(groups)!r}:\n"
+            "    print(args[1] + ':x:44:')\n"
+            "    sys.exit(0)\n"
+            f"if len(args) >= 2 and args[0] == 'passwd' and args[1] in {tuple(users)!r}:\n"
+            "    print(args[1] + ':x:999:999::/var/lib/ollama:/usr/sbin/nologin')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n"
         )
         for directory in (self.commands, self.root / "usr/bin", self.root / "usr/sbin"):
             path = directory / "getent"
-            src = path.read_text()
-            if old in src:
-                path.write_text(src.replace(old, replacement, 1))
+            path.write_text(script)
+            path.chmod(0o755)
 
     def set_existing_groups(self, groups):
         self.set_existing_accounts(groups=groups)
@@ -539,7 +542,13 @@ class OllamaInstallerTests(unittest.TestCase):
     def test_large_release_json_over_140kb_avoids_e2big(self):
         with OllamaFixture() as fx:
             fx.configure_release("0.40.23", extra_release_padding_kb=160)
-            res = fx.run_ollama("install")
+            # Also verify inherited RELEASE_JSON_FILE / AF_RELEASE_JSON_FILE pointing to nonexistent
+            # paths are defensively unset before downloads so verify_download_sha256 does not fail.
+            res = fx.run_ollama(
+                "install",
+                RELEASE_JSON_FILE=str(fx.root / "nonexistent-inherited-release.json"),
+                AF_RELEASE_JSON_FILE=str(fx.root / "nonexistent-inherited-af-release.json"),
+            )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual((fx.root / "opt/ollama/.af-version").read_text().strip(), "0.40.23")
             self.assertTrue(fx.lock.is_file())
@@ -1170,6 +1179,7 @@ class OllamaInstallerTests(unittest.TestCase):
         with OllamaFixture() as fx:
             scratch_root = fx.root / "var/tmp/aetherflow-scratch"
             scratch_root.mkdir(parents=True, exist_ok=True)
+            scratch_root.chmod(0o700)
             stale_stage = fx.root / "opt/.ollama-stage.OLD111"
             stale_stage.mkdir(parents=True, exist_ok=True)
             (stale_stage / "leftover").write_text("old\n")
@@ -1264,16 +1274,30 @@ class OllamaInstallerTests(unittest.TestCase):
                 )
                 df_bin.chmod(0o755)
 
-        # Same filesystem: 13000 MB fails base install (requires 7168 + 6144 = 13312 MB combined);
-        # 13500 MB passes base install.
+        def _install_du_mock(fx, existing_opt_mb):
+            opt_ollama = str(fx.root / "opt/ollama")
+            kb = existing_opt_mb * 1024
+            for directory in (fx.commands, fx.root / "usr/bin", fx.root / "usr/sbin"):
+                du_bin = directory / "du"
+                du_bin.write_text(
+                    "#!/bin/sh\n"
+                    "for arg in \"$@\"; do\n"
+                    f"  if [ \"$arg\" = '{opt_ollama}' ]; then printf '{kb}\\t%s\\n' \"$arg\"; exit 0; fi\n"
+                    "done\n"
+                    "exec /usr/bin/du \"$@\"\n"
+                )
+                du_bin.chmod(0o755)
+
+        # Fresh install needs no rollback copy:
+        # Same filesystem base fresh requires 7168 + (3072 + 0 + 1024) = 11264 MB combined:
+        # 11000 MB fails, while on separate filesystems 4000 MB fails /opt (requires 4096 MB)
+        # and 7500 MB passes both scratch (7168) and /opt (4096).
         with OllamaFixture() as fx:
-            _install_df_mock(fx, 13000)
+            _install_df_mock(fx, 11000)
             res = fx.run_ollama("install")
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("Insufficient free disk space", res.stdout + res.stderr)
 
-            # Different filesystems (`stat -c %d` returns distinct device IDs):
-            # 6000 MB fails /opt (requires 6144 MB), while 7500 MB passes both scratch (7168) and /opt (6144).
             opt_dir = str(fx.root / "opt")
             for directory in (fx.commands, fx.root / "usr/bin", fx.root / "usr/sbin"):
                 stat_bin = directory / "stat"
@@ -1286,7 +1310,7 @@ class OllamaInstallerTests(unittest.TestCase):
                     "exec /usr/bin/stat \"$@\"\n"
                 )
                 stat_bin.chmod(0o755)
-            _install_df_mock(fx, 6000)
+            _install_df_mock(fx, 4000)
             res_diff_low = fx.run_ollama("install")
             self.assertNotEqual(res_diff_low.returncode, 0)
             self.assertIn("Insufficient free disk space", res_diff_low.stdout + res_diff_low.stderr)
@@ -1295,25 +1319,25 @@ class OllamaInstallerTests(unittest.TestCase):
             res_diff = fx.run_ollama("install")
             self.assertEqual(res_diff.returncode, 0, res_diff.stdout + res_diff.stderr)
 
-        # JetPack 6 on same filesystem requires 7168 + 8192 = 15360 MB combined:
-        # 15000 MB fails, 15500 MB passes.
+        # JetPack 6 fresh on same filesystem requires 7168 + (4096 + 0 + 1024) = 12288 MB combined:
+        # 12000 MB fails, 12500 MB passes.
         with OllamaFixture() as fx:
             fx.set_arch("arm64")
             fx.file("etc/nv_tegra_release", "# R36 (release), REVISION: 3.0\n")
             fx.configure_release("0.40.23", arch="arm64", include_rocm=False, include_jetpack6=True)
-            _install_df_mock(fx, 15000)
+            _install_df_mock(fx, 12000)
             res_jp_low = fx.run_ollama("install")
             self.assertNotEqual(res_jp_low.returncode, 0)
             self.assertIn("Insufficient free disk space", res_jp_low.stdout + res_jp_low.stderr)
 
-            _install_df_mock(fx, 15500)
+            _install_df_mock(fx, 12500)
             res_jp_ok = fx.run_ollama("install")
             self.assertEqual(res_jp_ok.returncode, 0, res_jp_ok.stdout + res_jp_ok.stderr)
 
-        # Auto-detected ROCm falls back to base-only with warning when space is between
-        # base (13312 MB) and ROCm (7168 + 12288 = 19456 MB).
+        # Auto-detected ROCm on fresh install falls back to base-only with warning when space is
+        # between base (11264 MB) and ROCm (max(SCRATCH + TREE, TREE + EXISTING) + 1024 MiB margin).
         with OllamaFixture() as fx:
-            _install_df_mock(fx, 15000)
+            _install_df_mock(fx, 12500)
             fx.kfd_present.parent.mkdir(parents=True, exist_ok=True)
             fx.kfd_present.touch()
             res_auto = fx.run_ollama("install", AF_OLLAMA_KFD_DEVICE=str(fx.kfd_present))
@@ -1321,17 +1345,86 @@ class OllamaInstallerTests(unittest.TestCase):
             self.assertIn("falling back to base", res_auto.stdout + res_auto.stderr)
             self.assertFalse((fx.root / "opt/ollama/lib/ollama/rocm_v7_2").exists())
 
-            # Explicit AF_OLLAMA_ROCM=1 does NOT fall back: fails at 19000 MB (< 19456), passes at 19600 MB
-            _install_df_mock(fx, 19000)
+            # Same-fs space math: max(SCRATCH + TREE, TREE + EXISTING) + MARGIN (1024 MiB).
+            # Scratch is removed before stage_app_archive; rollback copies happen only after activation.
+            # With existing base = 2642 MB, explicit AF_OLLAMA_ROCM=1 requires:
+            # max(7168 + 6144, 6144 + 2642) + 1024 = 14336 MB -> fails at 14000 MB, passes at 14500 MB.
+            _install_du_mock(fx, 2642)
+            _install_df_mock(fx, 14000)
             (fx.root / "commands.jsonl").write_text("")
             res_explicit = fx.run_ollama("reinstall", AF_OLLAMA_ROCM="1")
             self.assertNotEqual(res_explicit.returncode, 0)
             self.assertIn("Insufficient free disk space", res_explicit.stdout + res_explicit.stderr)
 
-            _install_df_mock(fx, 19600)
+            _install_df_mock(fx, 14500)
             res_explicit_ok = fx.run_ollama("reinstall", AF_OLLAMA_ROCM="1")
             self.assertEqual(res_explicit_ok.returncode, 0, res_explicit_ok.stdout + res_explicit_ok.stderr)
             self.assertTrue((fx.root / "opt/ollama/lib/ollama/rocm_v7_2/libggml-hip.so").is_file())
+
+            # Existing ROCm installed (5612 MB on /opt):
+            # 1) With AF_OLLAMA_ROCM unset (sticky ROCm), requires max(7168+6144, 6144+5612)+1024 = 14336 MB.
+            #    When refused for disk space, prints AF_OLLAMA_ROCM=0 opt-out hint in error output (not only log_info).
+            _install_du_mock(fx, 5612)
+            _install_df_mock(fx, 14000)
+            fx.configure_release("0.41.0")
+            res_rocm_sticky = fx.run_ollama("update", AF_OLLAMA_KFD_DEVICE=str(fx.kfd_present))
+            self.assertNotEqual(res_rocm_sticky.returncode, 0)
+            sticky_out = res_rocm_sticky.stdout + res_rocm_sticky.stderr
+            self.assertIn("Insufficient free disk space", sticky_out)
+            self.assertIn("AF_OLLAMA_ROCM=0", sticky_out)
+            self.assertNotIn("falling back to base", sticky_out)
+            self.assertTrue((fx.root / "opt/ollama/lib/ollama/rocm_v7_2/libggml-hip.so").is_file())
+
+            # 2) When EXISTING > SCRATCH (8000 MB > 7168 MB), rollback phase dominates:
+            #    sticky ROCm requires max(7168+6144, 6144+8000)+1024 = 15168 MB -> fails at 14800 MB.
+            _install_du_mock(fx, 8000)
+            _install_df_mock(fx, 14800)
+            res_rocm_large = fx.run_ollama("update", AF_OLLAMA_KFD_DEVICE=str(fx.kfd_present))
+            self.assertNotEqual(res_rocm_large.returncode, 0)
+            self.assertIn("Insufficient free disk space", res_rocm_large.stdout + res_rocm_large.stderr)
+            self.assertIn("AF_OLLAMA_ROCM=0", res_rocm_large.stdout + res_rocm_large.stderr)
+
+            # 3) Clamping AF_OLLAMA_MIN_*_MB > 65536 prevents check_disk_space from misinterpreting >100000 as KB:
+            #    200000 MB is clamped to 65536 MB with a warning and fails on a 50000 MB disk.
+            _install_df_mock(fx, 50000)
+            res_clamp = fx.run_ollama("update", AF_OLLAMA_MIN_SCRATCH_MB="200000", AF_OLLAMA_ROCM="0")
+            self.assertNotEqual(res_clamp.returncode, 0)
+            clamp_out = res_clamp.stdout + res_clamp.stderr
+            self.assertIn("clamping to 65536 MiB", clamp_out)
+            self.assertIn("Insufficient free disk space", clamp_out)
+
+            # 4) Explicit opt-out (AF_OLLAMA_ROCM=0) with EXISTING=8000 MB still accounts for existing tree
+            #    so rollback can restore it: requires max(7168+3072, 3072+8000)+1024 = 12096 MB.
+            _install_df_mock(fx, 11800)
+            res_optout_low = fx.run_ollama("update", AF_OLLAMA_ROCM="0", AF_OLLAMA_KFD_DEVICE=str(fx.kfd_present))
+            self.assertNotEqual(res_optout_low.returncode, 0)
+            self.assertIn("Insufficient free disk space", res_optout_low.stdout + res_optout_low.stderr)
+
+            # 5) Sticky ROCm vs operator-requested ROCm when a release lacks a -rocm asset:
+            #    operator-requested AF_OLLAMA_ROCM=1 fails closed; sticky ROCm warns and falls back to base.
+            _install_df_mock(fx, 20000)
+            fx.configure_release("0.42.0", include_rocm=False)
+            res_op_missing = fx.run_ollama("update", AF_OLLAMA_ROCM="1")
+            self.assertNotEqual(res_op_missing.returncode, 0)
+            self.assertIn("does not provide ollama-linux-amd64-rocm", res_op_missing.stdout + res_op_missing.stderr)
+            self.assertTrue((fx.root / "opt/ollama/lib/ollama/rocm_v7_2/libggml-hip.so").is_file())
+
+            res_sticky_missing = fx.run_ollama("update", AF_OLLAMA_KFD_DEVICE=str(fx.kfd_present))
+            self.assertEqual(res_sticky_missing.returncode, 0, res_sticky_missing.stdout + res_sticky_missing.stderr)
+            self.assertIn("falling back to base", res_sticky_missing.stdout + res_sticky_missing.stderr)
+            self.assertEqual((fx.root / "opt/ollama/.af-version").read_text().strip(), "0.42.0")
+            self.assertFalse((fx.root / "opt/ollama/lib/ollama/rocm_v7_2").exists())
+
+            # 6) Re-enable ROCm then verify AF_OLLAMA_ROCM=0 opt-out succeeds at 12300 MB (EXISTING=8000 MB)
+            fx.configure_release("0.43.0", include_rocm=True)
+            res_re_rocm = fx.run_ollama("update", AF_OLLAMA_ROCM="1")
+            self.assertEqual(res_re_rocm.returncode, 0, res_re_rocm.stdout + res_re_rocm.stderr)
+            self.assertTrue((fx.root / "opt/ollama/lib/ollama/rocm_v7_2/libggml-hip.so").is_file())
+
+            _install_df_mock(fx, 12300)
+            res_optout_ok = fx.run_ollama("reinstall", AF_OLLAMA_ROCM="0", AF_OLLAMA_KFD_DEVICE=str(fx.kfd_present))
+            self.assertEqual(res_optout_ok.returncode, 0, res_optout_ok.stdout + res_optout_ok.stderr)
+            self.assertFalse((fx.root / "opt/ollama/lib/ollama/rocm_v7_2").exists())
 
     def test_ss_unavailable_proc_fallback_and_upstream_activating_reloading(self):
         # Upstream ollama.service in activating or reloading state is refused before mutation
@@ -1653,7 +1746,25 @@ class OllamaInstallerTests(unittest.TestCase):
             self.assertTrue(custom_leaf.is_dir())
             self.assertEqual(custom_leaf.stat().st_mode & 0o777, 0o750)
             cmds = fx.commands_list()
-            self.assertIn(["chown", "-h", "ollama:ollama", "--", str(custom_leaf)], cmds)
+            if os.geteuid() != 0:
+                self.assertIn(["chown", "-h", "ollama:ollama", "--", str(custom_leaf)], cmds)
+            else:
+                expected_uid = int(
+                    subprocess.check_output(
+                        [str(fx.commands / "id"), "-u", "ollama"],
+                        env={**os.environ, "AF_FIXTURE_ROOT": str(fx.root)},
+                        text=True,
+                    ).strip()
+                )
+                expected_gid = int(
+                    subprocess.check_output(
+                        [str(fx.commands / "id"), "-g", "ollama"],
+                        env={**os.environ, "AF_FIXTURE_ROOT": str(fx.root)},
+                        text=True,
+                    ).strip()
+                )
+                st_leaf = os.lstat(custom_leaf)
+                self.assertEqual((st_leaf.st_uid, st_leaf.st_gid), (expected_uid, expected_gid))
             self.assertFalse(
                 any(c[0] == "install" and str(fx.root / "var/lib/ollama/models") in c for c in cmds),
                 cmds,
@@ -1701,6 +1812,10 @@ class OllamaInstallerTests(unittest.TestCase):
             self.assertTrue((fx.root / "active-af-ollama.service").exists())
 
     def test_data_dir_xdev_ownership_skips_owned_hardlinks_and_mountpoints(self):
+        if os.geteuid() == 0:
+            # As root the production fchown branch runs for real with the mocked `id` uids, so the
+            # ownership/ctime expectations below (written for the non-root chown -h mock) do not apply.
+            self.skipTest("non-root semantics (mocked chown -h); the fchown branch is covered by the production-branch tests")
         with OllamaFixture() as fx:
             self.assertEqual(fx.run_ollama("install").returncode, 0)
             owned_blob = fx.file("var/lib/ollama/models/blobs/sha256-already-owned", "weights\n")
@@ -1748,9 +1863,15 @@ class OllamaInstallerTests(unittest.TestCase):
                 f"49 22 0:49 / {mnt_dir} ro,relatime - nfs4 server:/ro-models ro\n",
             )
 
-            (fx.root / "commands.jsonl").write_text("")
-            fx.configure_release("0.42.0")
-            upd_xdev = fx.run_ollama("update", AF_TEST_MOUNTINFO=str(mountinfo_sub))
+            # Restrict mnt_dir to 0000 to verify known_submounts skips it BEFORE lstat/open
+            # (simulating 0750 root_squash NFS / FUSE without allow_root).
+            mnt_dir.chmod(0o000)
+            try:
+                (fx.root / "commands.jsonl").write_text("")
+                fx.configure_release("0.42.0")
+                upd_xdev = fx.run_ollama("update", AF_TEST_MOUNTINFO=str(mountinfo_sub))
+            finally:
+                mnt_dir.chmod(0o755)
             self.assertEqual(upd_xdev.returncode, 0, upd_xdev.stdout + upd_xdev.stderr)
             out_xdev = upd_xdev.stdout + upd_xdev.stderr
             self.assertIn("Skipping mount point", out_xdev)
@@ -1758,26 +1879,63 @@ class OllamaInstallerTests(unittest.TestCase):
             self.assertIn("Skipped 1 hardlinked", out_xdev)
 
             cmds = fx.commands_list()
-            self.assertIn(["chown", "-h", "ollama:ollama", "--", str(unowned_blob)], cmds)
-            self.assertFalse(
-                any(c[0] == "chown" and str(hl_inside) in c for c in cmds),
-                f"Hardlinked file must not be chowned: {cmds}",
-            )
-            self.assertFalse(
-                any(c[0] == "chown" and (str(mnt_dir) in c or str(mnt_inner) in c) for c in cmds),
-                f"Mount point and its contents must not be chowned: {cmds}",
-            )
+            if os.geteuid() != 0:
+                self.assertIn(["chown", "-h", "ollama:ollama", "--", str(unowned_blob)], cmds)
+                self.assertFalse(
+                    any(c[0] == "chown" and str(hl_inside) in c for c in cmds),
+                    f"Hardlinked file must not be chowned: {cmds}",
+                )
+                self.assertFalse(
+                    any(c[0] == "chown" and (str(mnt_dir) in c or str(mnt_inner) in c) for c in cmds),
+                    f"Mount point and its contents must not be chowned: {cmds}",
+                )
+            else:
+                orig_owner = (os.getuid(), os.getgid())
+                st_unowned = os.lstat(unowned_blob)
+                self.assertEqual((st_unowned.st_uid, st_unowned.st_gid), (mismatch_id, mismatch_id))
+                st_hl = os.lstat(hl_inside)
+                self.assertEqual((st_hl.st_uid, st_hl.st_gid), orig_owner)
+                st_mnt = os.lstat(mnt_dir)
+                self.assertEqual((st_mnt.st_uid, st_mnt.st_gid), orig_owner)
+                st_mnt_inner = os.lstat(mnt_inner)
+                self.assertEqual((st_mnt_inner.st_uid, st_mnt_inner.st_gid), orig_owner)
 
-            # 3) A mount point directly at /var/lib/ollama/models also does not abort reinstall
+            # 3) A mount point directly at /var/lib/ollama/models MUST NOT be silently skipped when
+            #    owned by another user: refuse before any mutation with `chown -R ollama:ollama <path>`.
+            models_dir = fx.root / "var/lib/ollama/models"
+            models_str = str(models_dir)
             mountinfo_models_root = fx.file(
                 "fake-mountinfo-models-root",
                 f"22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
-                f"50 22 0:50 / {fx.root / 'var/lib/ollama/models'} ro,relatime - nfs4 server:/models ro\n",
+                f"50 22 0:50 / {models_str} ro,relatime - nfs4 server:/models ro\n",
             )
             (fx.root / "commands.jsonl").write_text("")
-            reinst_mp = fx.run_ollama("reinstall", AF_TEST_MOUNTINFO=str(mountinfo_models_root))
-            self.assertEqual(reinst_mp.returncode, 0, reinst_mp.stdout + reinst_mp.stderr)
-            models_str = str(fx.root / "var/lib/ollama/models")
+            reinst_mp_bad = fx.run_ollama("reinstall", AF_TEST_MOUNTINFO=str(mountinfo_models_root))
+            self.assertNotEqual(reinst_mp_bad.returncode, 0, reinst_mp_bad.stdout + reinst_mp_bad.stderr)
+            bad_out = reinst_mp_bad.stdout + reinst_mp_bad.stderr
+            self.assertIn(f"chown -R ollama:ollama {models_str}", bad_out)
+            mutating = [
+                c for c in fx.commands_list()
+                if c[0] in ("apt-get", "curl", "wget", "systemctl", "useradd", "usermod", "chown", "install")
+            ]
+            self.assertEqual(mutating, [])
+
+            # 4) Once owned by ollama, a mount at /var/lib/ollama/models IS accepted without walking
+            #    it — even with mode 0000 (proving O_PATH + fstat and pre-open mountinfo skip).
+            for directory in (fx.commands, fx.root / "usr/bin", fx.root / "usr/sbin"):
+                id_bin = directory / "id"
+                id_bin.write_text(
+                    "#!/bin/sh\n"
+                    f"if [ \"$1\" = '-g' ]; then echo {os.getgid()}; else echo {os.getuid()}; fi\n"
+                )
+                id_bin.chmod(0o755)
+            models_dir.chmod(0o000)
+            try:
+                (fx.root / "commands.jsonl").write_text("")
+                reinst_mp_ok = fx.run_ollama("reinstall", AF_TEST_MOUNTINFO=str(mountinfo_models_root))
+            finally:
+                models_dir.chmod(0o750)
+            self.assertEqual(reinst_mp_ok.returncode, 0, reinst_mp_ok.stdout + reinst_mp_ok.stderr)
             self.assertFalse(
                 any(c[0] == "chown" and any(models_str in arg for arg in c[1:]) for c in fx.commands_list()),
                 fx.commands_list(),
@@ -1917,6 +2075,789 @@ class OllamaInstallerTests(unittest.TestCase):
             self.assertEqual(gp_sentinel.read_text(), "untouched-grandparent\n")
             self.assertEqual((fx.root / "opt/ollama/.af-version").read_text().strip(), "0.40.23")
             self.assertTrue((fx.root / "active-af-ollama.service").exists())
+
+
+    def _extract_installer_fn(self, fn_name):
+        installer_lines = (ROOT / "packages/package/install/installpackage-ollama").read_text().splitlines()
+        start_idx = next(i for i, l in enumerate(installer_lines) if l == f"{fn_name}() {{")
+        end_idx = next(i for i in range(start_idx + 1, len(installer_lines)) if installer_lines[i] == "}")
+        return "\n".join(installer_lines[start_idx : end_idx + 1])
+
+    def _build_helper_harness(self, base: Path, fn_names):
+        body = [
+            "#!/bin/bash",
+            "set -euo pipefail",
+            'print_error() { printf \'ERROR: %s\\n\' "$*" >&2; }',
+            'print_warn() { printf \'WARN: %s\\n\' "$*" >&2; }',
+            'APP_LABEL="Ollama"',
+            'APP_USER="ollama"',
+        ]
+        for fn_name in fn_names:
+            body.append(self._extract_installer_fn(fn_name))
+        body.append('cmd="$1"; shift')
+        body.append('"$cmd" "$@"')
+        harness = base / "helpers.sh"
+        harness.write_text("\n".join(body) + "\n")
+        harness.chmod(0o755)
+        return harness
+
+    def test_production_fchown_branch_seams_and_missing_chown(self):
+        import tempfile
+
+        installer_text = (ROOT / "packages/package/install/installpackage-ollama").read_text()
+        remover_text = (ROOT / "packages/package/remove/removepackage-ollama").read_text()
+
+        # Extract the remover's /proc/self/mountinfo Python block
+        rem_start = remover_text.index("python3 -I - /var/lib/ollama /etc/ollama <<'PYEOF'")
+        rem_body_start = remover_text.index("\n", rem_start) + 1
+        rem_body_end = remover_text.index("\nPYEOF\n", rem_body_start)
+        remover_mountinfo_py = remover_text[rem_body_start:rem_body_end]
+
+        # Extract af_ollama_check_port_ownership's Python snippet
+        po_marker = "check_err=\"$(python3 -I -c '\n"
+        po_start = installer_text.index(po_marker) + len(po_marker)
+        po_end = installer_text.index("\n' \"$mode\"", po_start)
+        port_ownership_py = installer_text[po_start:po_end]
+
+        with tempfile.TemporaryDirectory(prefix="af-ollama-prod-", dir="/var/tmp") as td:
+            base = Path(td)
+            harness = self._build_helper_harness(
+                base,
+                (
+                    "af_ollama_is_mountpoint",
+                    "af_ollama_ensure_dir_nofollow",
+                    "af_ollama_chown_tree_xdev",
+                    "af_ollama_resolve_test_seams",
+                ),
+            )
+
+            # Put a failing fake `chown` first in PATH to prove the production branch
+            # (TEST_ROOT/AF_FIXTURE_ROOT unset) ALWAYS uses os.fchown / fchownat and NEVER
+            # depends on where `chown` resolves on PATH.
+            poison_bin = base / "poison-bin"
+            poison_bin.mkdir()
+            poison_chown = poison_bin / "chown"
+            poison_chown.write_text("#!/bin/sh\necho POISON_CHOWN_CALLED >&2\nexit 99\n")
+            poison_chown.chmod(0o755)
+
+            current_user = subprocess.check_output(["id", "-un"], text=True).strip()
+            primary_gid = os.getgid()
+            secondary_gids = [g for g in os.getgroups() if g != primary_gid]
+            prod_env = {
+                "PATH": f"{poison_bin}:/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(base),
+            }
+
+            def call_helper(fn, *args, extra_env=None):
+                env = dict(prod_env)
+                if extra_env:
+                    env.update(extra_env)
+                return subprocess.run(
+                    ["bash", str(harness), fn, *map(str, args)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+
+            # 1) af_ollama_ensure_dir_nofollow production success path + AF_TEST_MOUNTINFO ignored
+            work = base / "ensure-work"
+            work.mkdir()
+            r_new = call_helper("af_ollama_ensure_dir_nofollow", work, "new-leaf", "0750", current_user, "1")
+            self.assertEqual(r_new.returncode, 0, r_new.stdout + r_new.stderr)
+            self.assertNotIn("POISON_CHOWN_CALLED", r_new.stderr)
+            self.assertTrue((work / "new-leaf").is_dir())
+            self.assertEqual((work / "new-leaf").stat().st_mode & 0o777, 0o750)
+
+            r_nested = call_helper("af_ollama_ensure_dir_nofollow", work, "nested/sub", "0750", current_user, "0")
+            self.assertEqual(r_nested.returncode, 0, r_nested.stdout + r_nested.stderr)
+            self.assertEqual((work / "nested/sub").stat().st_mode & 0o777, 0o750)
+
+            # AF_TEST_MOUNTINFO MUST be ignored when TEST_ROOT/AF_FIXTURE_ROOT are unset
+            not_a_mount = work / "not-a-mount"
+            not_a_mount.mkdir(mode=0o700)
+            fake_mi = base / "fake-mountinfo"
+            fake_mi.write_text(
+                f"22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+                f"99 22 0:99 / {not_a_mount} ro,relatime - nfs4 server:/fake ro\n"
+            )
+            r_ign = call_helper(
+                "af_ollama_ensure_dir_nofollow",
+                work,
+                "not-a-mount",
+                "0750",
+                current_user,
+                "0",
+                extra_env={"AF_TEST_MOUNTINFO": str(fake_mi)},
+            )
+            self.assertEqual(r_ign.returncode, 0, r_ign.stdout + r_ign.stderr)
+            self.assertNotIn("POISON_CHOWN_CALLED", r_ign.stderr)
+            self.assertNotIn("mounted filesystem", r_ign.stderr)
+            self.assertEqual(not_a_mount.stat().st_mode & 0o777, 0o750)
+
+            # Re-running when owner & mode already match preserves ctime
+            ctime_before = os.lstat(not_a_mount).st_ctime_ns
+            r_noop = call_helper("af_ollama_ensure_dir_nofollow", work, "not-a-mount", "0750", current_user, "0")
+            self.assertEqual(r_noop.returncode, 0, r_noop.stdout + r_noop.stderr)
+            self.assertEqual(os.lstat(not_a_mount).st_ctime_ns, ctime_before)
+
+            # 2) Missing `chown` in non-root test mode MUST fail clearly on BOTH root dir and regular files
+            #    (never silently swallow FileNotFoundError inside apply_chown_at).
+            if os.geteuid() != 0:
+                minimal_bin = base / "no-chown-bin"
+                minimal_bin.mkdir()
+                for tool in ("bash", "python3"):
+                    src_bin = shutil.which(tool, path="/usr/bin:/bin")
+                    if src_bin:
+                        (minimal_bin / tool).symlink_to(src_bin)
+                no_chown_tree = base / "no-chown-tree"
+                no_chown_tree.mkdir()
+                (no_chown_tree / "file.dat").write_text("x\n")
+                fake_id = minimal_bin / "id"
+                if secondary_gids:
+                    # Make root dir already match target uid:gid so walk reaches apply_chown_at on file.dat!
+                    os.chown(no_chown_tree, -1, secondary_gids[0])
+                    fake_id.write_text(
+                        "#!/bin/sh\n"
+                        f"if [ \"$1\" = '-g' ]; then echo {secondary_gids[0]}; else echo {os.getuid()}; fi\n"
+                    )
+                else:
+                    fake_id.write_text("#!/bin/sh\necho 99999\n")
+                fake_id.chmod(0o755)
+                r_no_chown = subprocess.run(
+                    ["bash", str(harness), "af_ollama_chown_tree_xdev", str(no_chown_tree), "ollama"],
+                    env={"PATH": str(minimal_bin), "HOME": str(base), "TEST_ROOT": str(base)},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(r_no_chown.returncode, 0, r_no_chown.stdout + r_no_chown.stderr)
+                self.assertIn("chown", r_no_chown.stderr.lower())
+
+            # 3) Unreadable directory in af_ollama_chown_tree_xdev fails cleanly without traceback
+            if os.geteuid() != 0:
+                unreadable_tree = base / "unreadable-tree"
+                unreadable_tree.mkdir()
+                unreadable_sub = unreadable_tree / "locked"
+                unreadable_sub.mkdir()
+                unreadable_sub.chmod(0o000)
+                try:
+                    r_unr = call_helper("af_ollama_chown_tree_xdev", unreadable_tree, current_user)
+                finally:
+                    unreadable_sub.chmod(0o755)
+                self.assertNotEqual(r_unr.returncode, 0)
+                self.assertIn("Cannot open subdirectory", r_unr.stderr)
+                self.assertNotIn("Traceback", r_unr.stderr)
+
+            # 4) AF_TEST_MOUNTINFO ignored in remover AND af_ollama_is_mountpoint when TEST_ROOT/AF_FIXTURE_ROOT unset
+            r_is_mp_ign = call_helper(
+                "af_ollama_is_mountpoint",
+                not_a_mount,
+                extra_env={"AF_TEST_MOUNTINFO": str(fake_mi)},
+            )
+            self.assertNotEqual(r_is_mp_ign.returncode, 0, "AF_TEST_MOUNTINFO must be ignored outside test harnesses")
+            r_is_mp_test = call_helper(
+                "af_ollama_is_mountpoint",
+                not_a_mount,
+                extra_env={"AF_TEST_MOUNTINFO": str(fake_mi), "TEST_ROOT": str(base)},
+            )
+            self.assertEqual(r_is_mp_test.returncode, 0)
+
+            r_rem_ign = subprocess.run(
+                ["python3", "-I", "-", str(not_a_mount)],
+                input=remover_mountinfo_py,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "AF_TEST_MOUNTINFO": str(fake_mi)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_rem_ign.returncode, 0, r_rem_ign.stdout + r_rem_ign.stderr)
+            r_rem_test = subprocess.run(
+                ["python3", "-I", "-", str(not_a_mount)],
+                input=remover_mountinfo_py,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "AF_TEST_MOUNTINFO": str(fake_mi), "TEST_ROOT": str(base)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_rem_test.returncode, 3, r_rem_test.stdout + r_rem_test.stderr)
+            self.assertIn(str(not_a_mount), r_rem_test.stdout)
+
+            # 5) AF_PROC_ROOT AND AF_CGROUP_ROOT gated on TEST_ROOT/AF_FIXTURE_ROOT
+            r_proc_ign = subprocess.run(
+                ["python3", "-I", "-c", port_ownership_py, "prestart", "65431", "0", "0"],
+                input="\n---AF_SS---\n",
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "AF_PROC_ROOT": str(base / "nonexistent-proc")},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_proc_ign.returncode, 0, r_proc_ign.stdout + r_proc_ign.stderr)
+            r_proc_test = subprocess.run(
+                ["python3", "-I", "-c", port_ownership_py, "prestart", "65431", "0", "0"],
+                input="\n---AF_SS---\n",
+                env={
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "AF_PROC_ROOT": str(base / "nonexistent-proc"),
+                    "TEST_ROOT": str(base),
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_proc_test.returncode, 2, r_proc_test.stdout + r_proc_test.stderr)
+
+            fake_cg_root = base / "fake-cgroup"
+            fake_cg_unit = fake_cg_root / "system.slice/af-ollama.service"
+            fake_cg_unit.mkdir(parents=True)
+            (fake_cg_unit / "cgroup.procs").write_text("42424\n")
+            cg_input = (
+                "MainPID=0\n"
+                "ControlGroup=/system.slice/af-ollama.service\n"
+                "\n---AF_SS---\n"
+                'LISTEN 0 4096 127.0.0.1:11434 0.0.0.0:* users:(("ollama",pid=42424,fd=3))\n'
+            )
+            r_cg_ign = subprocess.run(
+                ["python3", "-I", "-c", port_ownership_py, "postready", "11434", "1", "1"],
+                input=cg_input,
+                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "AF_CGROUP_ROOT": str(fake_cg_root)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_cg_ign.returncode, 1, r_cg_ign.stdout + r_cg_ign.stderr)
+            r_cg_test = subprocess.run(
+                ["python3", "-I", "-c", port_ownership_py, "postready", "11434", "1", "1"],
+                input=cg_input,
+                env={
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "AF_CGROUP_ROOT": str(fake_cg_root),
+                    "TEST_ROOT": str(base),
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_cg_test.returncode, 0, r_cg_test.stdout + r_cg_test.stderr)
+
+            # 6) AF_OLLAMA_KFD_DEVICE, AF_OLLAMA_NVIDIA_CTL_DEVICE, AF_OLLAMA_NVIDIA_MODPROBE_BIN,
+            #    and AF_OLLAMA_TEGRA_RELEASE_FILE are gated on TEST_ROOT/AF_FIXTURE_ROOT.
+            seams_script = (
+                "set -euo pipefail\n"
+                'print_warn() { printf \'WARN: %s\\n\' "$*" >&2; }\n'
+                'DEFAULT_KFD_DEVICE="/dev/kfd"\n'
+                'OLLAMA_KFD_DEVICE="$DEFAULT_KFD_DEVICE"\n'
+                'DEFAULT_NVIDIA_CTL_DEVICE="/dev/nvidiactl"\n'
+                'OLLAMA_NVIDIA_CTL_DEVICE="$DEFAULT_NVIDIA_CTL_DEVICE"\n'
+                'DEFAULT_NVIDIA_MODPROBE_BIN="/usr/bin/nvidia-modprobe"\n'
+                'OLLAMA_NVIDIA_MODPROBE_BIN="$DEFAULT_NVIDIA_MODPROBE_BIN"\n'
+                'DEFAULT_TEGRA_RELEASE_FILE="/etc/nv_tegra_release"\n'
+                'OLLAMA_TEGRA_RELEASE_FILE="$DEFAULT_TEGRA_RELEASE_FILE"\n'
+                + self._extract_installer_fn("af_ollama_resolve_test_seams")
+                + "\n"
+                "af_ollama_resolve_test_seams\n"
+                'printf "%s\\n%s\\n%s\\n%s\\n" "$OLLAMA_KFD_DEVICE" "$OLLAMA_NVIDIA_CTL_DEVICE" "$OLLAMA_NVIDIA_MODPROBE_BIN" "$OLLAMA_TEGRA_RELEASE_FILE"\n'
+            )
+            seam_overrides = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "AF_OLLAMA_KFD_DEVICE": str(base / "fake-kfd"),
+                "AF_OLLAMA_NVIDIA_CTL_DEVICE": str(base / "fake-nvidiactl"),
+                "AF_OLLAMA_NVIDIA_MODPROBE_BIN": str(base / "fake-modprobe"),
+                "AF_OLLAMA_TEGRA_RELEASE_FILE": str(base / "fake-tegra"),
+            }
+            r_seams_ign = subprocess.run(
+                ["bash", "-c", seams_script],
+                env=seam_overrides,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_seams_ign.returncode, 0, r_seams_ign.stdout + r_seams_ign.stderr)
+            self.assertEqual(
+                r_seams_ign.stdout.splitlines(),
+                ["/dev/kfd", "/dev/nvidiactl", "/usr/bin/nvidia-modprobe", "/etc/nv_tegra_release"],
+            )
+            for var_name in (
+                "AF_OLLAMA_KFD_DEVICE",
+                "AF_OLLAMA_NVIDIA_CTL_DEVICE",
+                "AF_OLLAMA_NVIDIA_MODPROBE_BIN",
+                "AF_OLLAMA_TEGRA_RELEASE_FILE",
+            ):
+                self.assertIn(var_name, r_seams_ign.stderr)
+
+            r_seams_test = subprocess.run(
+                ["bash", "-c", seams_script],
+                env={**seam_overrides, "TEST_ROOT": str(base)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_seams_test.returncode, 0, r_seams_test.stdout + r_seams_test.stderr)
+            self.assertEqual(
+                r_seams_test.stdout.splitlines(),
+                [
+                    str(base / "fake-kfd"),
+                    str(base / "fake-nvidiactl"),
+                    str(base / "fake-modprobe"),
+                    str(base / "fake-tegra"),
+                ],
+            )
+            self.assertEqual(r_seams_test.stderr, "")
+
+    def test_production_fchown_restores_group_and_preserves_symlink_target_and_hardlinks(self):
+        import tempfile
+
+        primary_gid = os.getgid()
+        secondary_gids = [g for g in os.getgroups() if g != primary_gid]
+        if os.geteuid() != 0 and not secondary_gids:
+            self.skipTest("Requires at least one supplementary group to exercise real fchown/fchownat without root")
+        alt_gid = secondary_gids[0] if secondary_gids else (1 if primary_gid != 1 else 2)
+
+        with tempfile.TemporaryDirectory(prefix="af-ollama-fchown-", dir="/var/tmp") as td:
+            base = Path(td)
+            harness = self._build_helper_harness(
+                base,
+                ("af_ollama_ensure_dir_nofollow", "af_ollama_chown_tree_xdev"),
+            )
+            poison_bin = base / "poison-bin"
+            poison_bin.mkdir()
+            poison_chown = poison_bin / "chown"
+            poison_chown.write_text("#!/bin/sh\necho POISON_CHOWN_CALLED >&2\nexit 99\n")
+            poison_chown.chmod(0o755)
+            current_user = subprocess.check_output(["id", "-un"], text=True).strip()
+            prod_env = {
+                "PATH": f"{poison_bin}:/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(base),
+            }
+
+            def call_helper(fn, *args, extra_env=None):
+                env = dict(prod_env)
+                if extra_env:
+                    env.update(extra_env)
+                return subprocess.run(
+                    ["bash", str(harness), fn, *map(str, args)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+
+            # 1) af_ollama_ensure_dir_nofollow restores group via real os.fchown (ignoring AF_TEST_MOUNTINFO)
+            work = base / "ensure-work"
+            work.mkdir()
+            not_a_mount = work / "not-a-mount"
+            not_a_mount.mkdir(mode=0o700)
+            os.chown(not_a_mount, -1, alt_gid)
+            fake_mi = base / "fake-mountinfo"
+            fake_mi.write_text(
+                f"22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+                f"99 22 0:99 / {not_a_mount} ro,relatime - nfs4 server:/fake ro\n"
+            )
+            r_ens = call_helper(
+                "af_ollama_ensure_dir_nofollow",
+                work,
+                "not-a-mount",
+                "0750",
+                current_user,
+                "0",
+                extra_env={"AF_TEST_MOUNTINFO": str(fake_mi)},
+            )
+            self.assertEqual(r_ens.returncode, 0, r_ens.stdout + r_ens.stderr)
+            self.assertNotIn("POISON_CHOWN_CALLED", r_ens.stderr)
+            self.assertEqual(os.lstat(not_a_mount).st_gid, primary_gid)
+
+            # 2) af_ollama_chown_tree_xdev restores dir/file/symlink own group via real os.fchown/fchownat,
+            #    leaves symlink target untouched, skips unowned hardlinks, and does not count already-owned hardlinks.
+            tree = base / "xdev-tree"
+            sub = tree / "sub"
+            sub.mkdir(parents=True)
+            already_owned = sub / "already-owned.blob"
+            already_owned.write_text("keep-ctime\n")
+            outside = base / "outside"
+            outside.mkdir()
+            sym_target = outside / "target.txt"
+            sym_target.write_text("target\n")
+            sym_link = sub / "sym-to-outside"
+            sym_link.symlink_to(sym_target)
+
+            hl_owned_src = outside / "hl-owned-src"
+            hl_owned_src.write_text("owned-hl\n")
+            hl_owned = sub / "hl-owned"
+            os.link(hl_owned_src, hl_owned)
+
+            hl_unowned_src = outside / "hl-unowned-src"
+            hl_unowned_src.write_text("unowned-hl\n")
+            hl_unowned = sub / "hl-unowned"
+            os.link(hl_unowned_src, hl_unowned)
+
+            reg_file = sub / "needs-chgrp.blob"
+            reg_file.write_text("chgrp-me\n")
+            fake_sub_mnt = sub / "fake-submount"
+            fake_sub_mnt.mkdir()
+
+            os.chown(sub, -1, alt_gid)
+            os.chown(reg_file, -1, alt_gid)
+            os.chown(sym_target, -1, alt_gid)
+            os.chown(sym_link, -1, alt_gid, follow_symlinks=False)
+            os.chown(hl_unowned, -1, alt_gid)
+            os.chown(fake_sub_mnt, -1, alt_gid)
+
+            fake_mi_tree = base / "fake-mountinfo-tree"
+            fake_mi_tree.write_text(
+                f"22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+                f"98 22 0:98 / {fake_sub_mnt} ro,relatime - nfs4 server:/fake ro\n"
+            )
+            owned_ctime_before = os.lstat(already_owned).st_ctime_ns
+            r_xdev = call_helper(
+                "af_ollama_chown_tree_xdev",
+                tree,
+                current_user,
+                extra_env={"AF_TEST_MOUNTINFO": str(fake_mi_tree)},
+            )
+            self.assertEqual(r_xdev.returncode, 0, r_xdev.stdout + r_xdev.stderr)
+            self.assertNotIn("POISON_CHOWN_CALLED", r_xdev.stderr)
+            self.assertNotIn("Skipping mount point", r_xdev.stderr)
+            self.assertEqual(os.lstat(already_owned).st_ctime_ns, owned_ctime_before)
+            self.assertEqual(os.lstat(sub).st_gid, primary_gid)
+            self.assertEqual(os.lstat(reg_file).st_gid, primary_gid)
+            self.assertEqual(os.lstat(fake_sub_mnt).st_gid, primary_gid)
+            # Symlink's own owner changed via fchownat(AT_SYMLINK_NOFOLLOW); target untouched!
+            self.assertEqual(os.lstat(sym_link).st_gid, primary_gid)
+            self.assertEqual(os.lstat(sym_target).st_gid, alt_gid)
+            # Unowned hardlink skipped; already-owned hardlink NOT counted in warning!
+            self.assertEqual(os.lstat(hl_unowned).st_gid, alt_gid)
+            self.assertIn("Skipped 1 hardlinked", r_xdev.stderr)
+
+    def test_unshare_real_mounts_preopen_and_stdev_fallback(self):
+        import tempfile
+
+        unshare_bin = shutil.which("unshare", path="/usr/local/bin:/usr/bin:/bin")
+        if not unshare_bin:
+            self.skipTest("unshare binary not available")
+
+        with tempfile.TemporaryDirectory(prefix="af-ollama-unshare-", dir="/var/tmp") as td:
+            base = Path(td)
+            probe_dir = base / "probe-tmpfs"
+            probe_dir.mkdir()
+            try:
+                probe = subprocess.run(
+                    [unshare_bin, "-rm", "sh", "-c", f"mount -t tmpfs none '{probe_dir}' && umount '{probe_dir}'"],
+                    env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(base)},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                self.skipTest(f"unshare -rm mount probe unavailable: {exc}")
+            if probe.returncode != 0:
+                self.skipTest(f"unshare -rm tmpfs mount unavailable (rc={probe.returncode}): {probe.stderr.strip()}")
+
+            harness = self._build_helper_harness(
+                base,
+                ("af_ollama_is_mountpoint", "af_ollama_ensure_dir_nofollow", "af_ollama_chown_tree_xdev"),
+            )
+            poison_bin = base / "poison-bin"
+            poison_bin.mkdir()
+            poison_chown = poison_bin / "chown"
+            poison_chown.write_text("#!/bin/sh\necho POISON_CHOWN_CALLED >&2\nexit 99\n")
+            poison_chown.chmod(0o755)
+
+            ns_work = base / "ns-mounts"
+            ns_src = ns_work / "src"
+            ns_root = ns_work / "data"
+            ns_bind = ns_root / "bind_mnt"
+            ns_tmpfs = ns_root / "tmpfs_mnt"
+            ns_plain = ns_root / "plain"
+            ns_fb_root = ns_work / "fb-data"
+            ns_fb_tmpfs = ns_fb_root / "fb_tmpfs"
+            ns_fb_plain = ns_fb_root / "fb_plain"
+            for p in (ns_src, ns_bind, ns_tmpfs, ns_plain, ns_fb_tmpfs, ns_fb_plain):
+                p.mkdir(parents=True)
+            ns_src.chmod(0o700)
+
+            test_root_bind = os.path.isdir("/root") and os.geteuid() != 0
+            ns_root_bind = ns_root / "root_bind"
+            if test_root_bind:
+                ns_root_bind.mkdir()
+
+            mount_root_cmd = ""
+            umount_root_cmd = ""
+            check_root_cmds = ""
+            if test_root_bind:
+                mount_root_cmd = f"mount --bind /root '{ns_root_bind}'\n"
+                umount_root_cmd = f"umount '{ns_root_bind}' 2>/dev/null || true; "
+                check_root_cmds = (
+                    f"bash '{harness}' af_ollama_is_mountpoint '{ns_root_bind}'\n"
+                    f"bash '{harness}' af_ollama_ensure_dir_nofollow '{ns_root}' 'root_bind' 0750 root 0\n"
+                )
+
+            nonexistent_mi = ns_work / "nonexistent-mountinfo"
+            ns_script = (
+                "set -euo pipefail\n"
+                f"mount --bind '{ns_src}' '{ns_bind}'\n"
+                f"mount -t tmpfs tmpfs '{ns_tmpfs}'\n"
+                f"{mount_root_cmd}"
+                f"mount -t tmpfs tmpfs '{ns_fb_tmpfs}'\n"
+                f"chmod 0700 '{ns_fb_tmpfs}'\n"
+                f"trap \"{umount_root_cmd}umount '{ns_fb_tmpfs}' 2>/dev/null || true; umount '{ns_tmpfs}' 2>/dev/null || true; umount '{ns_bind}' 2>/dev/null || true\" EXIT\n"
+                f"bash '{harness}' af_ollama_is_mountpoint '{ns_bind}'\n"
+                f"bash '{harness}' af_ollama_is_mountpoint '{ns_tmpfs}'\n"
+                f"! bash '{harness}' af_ollama_is_mountpoint '{ns_plain}'\n"
+                f"{check_root_cmds}"
+                f"bash '{harness}' af_ollama_ensure_dir_nofollow '{ns_root}' 'bind_mnt' 0750 root 0\n"
+                f"bash '{harness}' af_ollama_chown_tree_xdev '{ns_root}' root\n"
+                # Exercise st_dev != base_dev fallback (TEST_ROOT + nonexistent AF_TEST_MOUNTINFO)
+                f"TEST_ROOT='{ns_work}' AF_TEST_MOUNTINFO='{nonexistent_mi}' bash '{harness}' af_ollama_is_mountpoint '{ns_fb_tmpfs}'\n"
+                f"! TEST_ROOT='{ns_work}' AF_TEST_MOUNTINFO='{nonexistent_mi}' bash '{harness}' af_ollama_is_mountpoint '{ns_fb_plain}'\n"
+                f"TEST_ROOT='{ns_work}' AF_TEST_MOUNTINFO='{nonexistent_mi}' bash '{harness}' af_ollama_ensure_dir_nofollow '{ns_fb_root}' 'fb_tmpfs' 0750 root 0\n"
+                f"test \"$(stat -c %a '{ns_fb_tmpfs}')\" = \"700\"\n"
+                f"TEST_ROOT='{ns_work}' AF_TEST_MOUNTINFO='{nonexistent_mi}' bash '{harness}' af_ollama_chown_tree_xdev '{ns_fb_root}' root\n"
+            )
+            try:
+                r_ns = subprocess.run(
+                    [unshare_bin, "-rm", "bash", "-c", ns_script],
+                    env={"PATH": f"{poison_bin}:/usr/local/bin:/usr/bin:/bin", "HOME": str(base)},
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"unshare mount scenario timed out: {exc.stdout!r} {exc.stderr!r}")
+            self.assertEqual(r_ns.returncode, 0, r_ns.stdout + r_ns.stderr)
+            self.assertNotIn("POISON_CHOWN_CALLED", r_ns.stderr)
+            # Real bind mount was skipped (mode stayed 0700, not rewritten to 0750)
+            self.assertEqual(ns_src.stat().st_mode & 0o777, 0o700)
+            self.assertIn("Skipping ownership/mode update on mounted filesystem", r_ns.stderr)
+            self.assertIn(str(ns_bind), r_ns.stderr)
+            self.assertIn(str(ns_tmpfs), r_ns.stderr)
+            # st_dev != base_dev fallback: af_ollama_chown_tree_xdev itself must skip fb_tmpfs
+            # (ensure_dir's own warning also names the path, so assert the walker's exact text).
+            self.assertIn(
+                f"Skipping mount point under {ns_fb_root} (staying on base filesystem): {ns_fb_tmpfs}",
+                r_ns.stderr,
+            )
+            if test_root_bind:
+                # 0700 unmapped-owner /root bind mount was skipped BEFORE open
+                self.assertIn(str(ns_root_bind), r_ns.stderr)
+
+    def test_xdev_depth_cap_and_uninspectable_mount_oserror(self):
+        import tempfile
+
+        installer_text = (ROOT / "packages/package/install/installpackage-ollama").read_text()
+
+        # 1) Direct xdev walker test: depth > 256 refused cleanly before fd exhaustion; normal tree still works
+        with tempfile.TemporaryDirectory(prefix="af-ollama-depth-", dir="/var/tmp") as td:
+            base = Path(td)
+            harness = self._build_helper_harness(
+                base,
+                ("af_ollama_chown_tree_xdev", "af_ollama_require_existing_models_owner"),
+            )
+            current_user = subprocess.check_output(["id", "-un"], text=True).strip()
+            clean_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(base)}
+
+            normal_tree = base / "normal"
+            (normal_tree / "a/b/c/d/e").mkdir(parents=True)
+            (normal_tree / "a/b/c/d/e/blob.bin").write_text("ok\n")
+            r_ok = subprocess.run(
+                ["bash", str(harness), "af_ollama_chown_tree_xdev", str(normal_tree), current_user],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            # Build a 260-deep chain using dir_fd so we never hit PATH_MAX during creation
+            deep_root = base / "deep"
+            deep_root.mkdir()
+            cur_fd = os.open(str(deep_root), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for i in range(1, 261):
+                    seg = f"d{i}"
+                    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                    nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = nxt
+            finally:
+                os.close(cur_fd)
+
+            r_deep = subprocess.run(
+                ["bash", str(harness), "af_ollama_chown_tree_xdev", str(deep_root), current_user],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(r_deep.returncode, 0)
+            self.assertIn("exceeds maximum depth (256)", r_deep.stderr)
+            self.assertIn("d257", r_deep.stderr)
+            self.assertNotIn("Traceback", r_deep.stderr)
+
+            # 2) Mocked OSError (ESTALE / EACCES) in af_ollama_require_existing_models_owner os.fstat
+            #    (tested with both is_mount=1 and is_mount=0): clear message naming path, no traceback, no chown hint.
+            mock_bin = base / "mock-py-bin"
+            mock_bin.mkdir()
+            real_py = shutil.which("python3", path="/usr/bin:/bin") or "/usr/bin/python3"
+            (mock_bin / "python3").write_text(
+                f"#!{real_py}\n"
+                "import errno, os, sys\n"
+                "code = sys.stdin.read()\n"
+                "inject = (\n"
+                "    'import errno as _af_e, os as _af_o\\n'\n"
+                "    'def _af_bad_fstat(_fd): raise OSError(_af_e.ESTALE, \"Stale file handle\")\\n'\n"
+                "    '_af_o.fstat = _af_bad_fstat\\n'\n"
+                ")\n"
+                "sys.argv = sys.argv[2:]\n"
+                "exec(compile(inject + code, '<mocked-fstat>', 'exec'), {'__name__': '__main__'})\n"
+            )
+            (mock_bin / "python3").chmod(0o755)
+            target_dir = base / "stale-models"
+            target_dir.mkdir()
+            for is_mount_flag in ("1", "0"):
+                with self.subTest(fstat_estale_is_mount=is_mount_flag):
+                    r_fstat = subprocess.run(
+                        ["bash", str(harness), "af_ollama_require_existing_models_owner", str(target_dir), is_mount_flag],
+                        env={"PATH": f"{mock_bin}:/usr/local/bin:/usr/bin:/bin", "HOME": str(base)},
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertNotEqual(r_fstat.returncode, 0)
+                    self.assertIn(str(target_dir), r_fstat.stderr)
+                    self.assertIn("not inspectable by root", r_fstat.stderr)
+                    self.assertNotIn("Traceback", r_fstat.stderr)
+                    self.assertNotIn("chown", r_fstat.stderr)
+
+            # 3) Mocked OSError (ESTALE) in ENV_RESOLUTION os.lstat walk (both loop and parent lstat)
+            env_py_marker = 'ENV_RESOLUTION="$(safe_config_python "$APP_ENV_FILE" "$APP_DATA_DIR" "$APP_MODELS_DIR" "$DEFAULT_OLLAMA_HOST" <<\'PYEOF\' 2>&1\n'
+            env_start = installer_text.index(env_py_marker) + len(env_py_marker)
+            env_end = installer_text.index("\nPYEOF\n", env_start)
+            env_resolution_py = installer_text[env_start:env_end]
+
+            (base / "srv/parent-eacces").mkdir(parents=True, exist_ok=True)
+            for case_name, fail_target, models_arg in (
+                ("walk_lstat_estale", str(base / "srv/stale-mount"), str(base / "srv/stale-mount/models")),
+                ("parent_lstat_eacces", str(base / "srv/parent-eacces"), str(base / "srv/parent-eacces/absent-leaf")),
+            ):
+                with self.subTest(env_resolution_case=case_name):
+                    env_file = base / f"{case_name}.env"
+                    env_file.write_text(f"OLLAMA_HOST=127.0.0.1:11434\nOLLAMA_MODELS={models_arg}\n")
+                    shim = (
+                        "import errno as _e, os as _o\n"
+                        "class ManagedConfig:\n"
+                        "    def __init__(self, p, create_parents=False):\n"
+                        "        self.p = p; self.descriptor = 1\n"
+                        "    def __enter__(self): return self\n"
+                        "    def __exit__(self, *a): return False\n"
+                        "    def read_text(self, max_bytes=262144): return open(self.p).read(max_bytes)\n"
+                        "_real_lstat = _o.lstat\n"
+                        f"_fail_target = {fail_target!r}\n"
+                        f"_case = {case_name!r}\n"
+                        "_calls = {'n': 0}\n"
+                        "def _mock_lstat(p, *a, **kw):\n"
+                        "    if _case == 'walk_lstat_estale' and p == _fail_target:\n"
+                        "        raise OSError(_e.ESTALE, 'Stale file handle')\n"
+                        "    if _case == 'parent_lstat_eacces' and p == _fail_target:\n"
+                        "        _calls['n'] += 1\n"
+                        "        if _calls['n'] >= 2:\n"
+                        "            raise OSError(_e.EACCES, 'Permission denied')\n"
+                        "        return _real_lstat('/var/tmp')\n"
+                        "    return _real_lstat(p, *a, **kw)\n"
+                        "_o.lstat = _mock_lstat\n"
+                    )
+                    r_env = subprocess.run(
+                        [
+                            real_py, "-I", "-",
+                            str(env_file),
+                            str(base / "var/lib/ollama"),
+                            str(base / "var/lib/ollama/models"),
+                            "127.0.0.1:11434",
+                        ],
+                        input=shim + env_resolution_py,
+                        env={"PATH": "/usr/local/bin:/usr/bin:/bin", "AF_FIXTURE_ROOT": str(base)},
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertNotEqual(r_env.returncode, 0)
+                    self.assertIn(fail_target, r_env.stderr)
+                    self.assertIn("not inspectable by root", r_env.stderr)
+                    self.assertNotIn("Traceback", r_env.stderr)
+                    self.assertNotIn("chown", r_env.stderr)
+
+        # 4) Full-installer tests:
+        #    (a) 0000 parent triggers real EACCES in ENV_RESOLUTION before mutation (when non-root)
+        #    (b) >256-deep dir chain under /var/lib/ollama/models fails cleanly and rolls back update
+        with OllamaFixture() as fx:
+            self.assertEqual(fx.run_ollama("install").returncode, 0)
+            if os.geteuid() != 0:
+                locked_parent = fx.root / "srv/locked-mount"
+                locked_parent.mkdir(parents=True, exist_ok=True)
+                locked_models = locked_parent / "models"
+                locked_models.mkdir()
+                env_file = fx.root / "etc/ollama/ollama.env"
+                saved_env = env_file.read_text()
+                env_file.write_text(f"OLLAMA_HOST=127.0.0.1:11434\nOLLAMA_MODELS={locked_models}\n")
+                locked_parent.chmod(0o000)
+                try:
+                    (fx.root / "commands.jsonl").write_text("")
+                    res_eacces = fx.run_ollama("reinstall")
+                finally:
+                    locked_parent.chmod(0o755)
+                    env_file.write_text(saved_env)
+                self.assertNotEqual(res_eacces.returncode, 0)
+                eacces_out = res_eacces.stdout + res_eacces.stderr
+                self.assertIn(str(locked_models), eacces_out)
+                self.assertIn("not inspectable by root", eacces_out)
+                self.assertNotIn("Traceback", eacces_out)
+                self.assertNotIn("chown", eacces_out)
+                mutating = [
+                    c for c in fx.commands_list()
+                    if c[0] in ("apt-get", "curl", "wget", "systemctl", "useradd", "usermod", "chown", "install")
+                ]
+                self.assertEqual(mutating, [])
+
+            # Deep directory chain (>256) under /var/lib/ollama/models fails cleanly and rolls back update
+            models_dir = fx.root / "var/lib/ollama/models"
+            cur_fd = os.open(str(models_dir), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for i in range(1, 260):
+                    seg = f"n{i}"
+                    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                    nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = nxt
+            finally:
+                os.close(cur_fd)
+
+            fx.configure_release("0.41.0")
+            res_deep_upd = fx.run_ollama("update")
+            self.assertNotEqual(res_deep_upd.returncode, 0)
+            deep_out = res_deep_upd.stdout + res_deep_upd.stderr
+            self.assertIn("exceeds maximum depth (256)", deep_out)
+            self.assertNotIn("Traceback", deep_out)
+            # Cleanly rolled back to 0.40.23 and service restarted
+            self.assertEqual((fx.root / "opt/ollama/.af-version").read_text().strip(), "0.40.23")
+            self.assertTrue((fx.root / "active-af-ollama.service").exists())
+
+
+class OllamaCatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "ollama")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
 
 
 if __name__ == "__main__":
