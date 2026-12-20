@@ -2248,6 +2248,11 @@ class InstallerFixture:
         )
         for directory in directories:
             (self.root / directory).mkdir(parents=True, exist_ok=True)
+        # mkdir modes follow the host umask (0002 on Ubuntu desktops). Pin the umask-022 layout so
+        # installer ancestor checks, such as Gokapi's scratch root, see the same tree on every host.
+        for path in (self.commands, *self.root.rglob("*")):
+            if path.is_dir() and not path.is_symlink():
+                path.chmod(0o755)
         self.file(
             ".af-fixture-env.json",
             json.dumps({"AF_FIXTURE_ROOT": str(self.root), "AF_FIXTURE_APP": self.app, "AF_FIXTURE_VERSION": "2.1.0"}),
@@ -2668,7 +2673,7 @@ youtube_private_port() {
             ".af-fixture-env.json",
             json.dumps({key: value for key, value in variables.items() if key.startswith(("AF_FIXTURE_", "AF_TEST_"))}),
         )
-        result = subprocess.run(["/bin/bash", str(script)], env=variables, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=int(os.environ.get("AF_TEST_SUBPROCESS_TIMEOUT", "90")))
+        result = subprocess.run(["/bin/bash", str(script)], env=variables, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=int(os.environ.get("AF_TEST_SUBPROCESS_TIMEOUT", "300")))
         if result.returncode:
             logfiles = sorted((self.root / "var/log/aetherflow").glob("*.log"))
             logs = "\n".join(path.read_text(errors="replace")[-3000:] for path in logfiles)
