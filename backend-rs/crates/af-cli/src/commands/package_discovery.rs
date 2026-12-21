@@ -1220,6 +1220,44 @@ fn cli_github_nightly_release_has_verified_host_arch_asset(
                 .iter()
                 .any(|asset| has_sha(asset) && asset_name(asset) == expected)
         }
+        "bitmagnet-io/bitmagnet" => {
+            let bm_arch = match host_arch {
+                "x86_64" | "amd64" => "x86_64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "arm",
+                _ => return false,
+            };
+            let expected = format!("bitmagnet_{version}_linux_{bm_arch}.tar.gz");
+            if assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset_name(asset) == expected)
+            {
+                return true;
+            }
+            let is_prerelease = rel
+                .get("prerelease")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || version.contains('-');
+            if is_prerelease {
+                return false;
+            }
+            let checksums = format!("bitmagnet_{version}_checksums.txt");
+            assets.iter().any(|asset| asset_name(asset) == expected)
+                && assets.iter().any(|asset| asset_name(asset) == checksums)
+        }
+        "sysadminsmedia/homebox" => {
+            let hb_arch = match host_arch {
+                "x86_64" | "amd64" => "x86_64",
+                "aarch64" | "arm64" => "arm64",
+                "riscv64" => "riscv64",
+                _ => return false,
+            };
+            let expected = format!("homebox_Linux_{hb_arch}.tar.gz");
+            assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset_name(asset) == expected)
+        }
         "sabnzbd/sabnzbd" => {
             let by_tag = format!("SABnzbd-{tag_name}-src.tar.gz");
             let by_ver = format!("SABnzbd-{version}-src.tar.gz");
@@ -3468,5 +3506,301 @@ mod tests {
         // Corrupt compressed bytes fail cleanly
         assert!(decompress_cli_apt_index(".gz", b"not-valid-gzip", 1024).is_err());
         assert!(decompress_cli_apt_index(".xz", b"not-valid-xz", 1024).is_err());
+    }
+
+    #[test]
+    fn cli_bitmagnet_and_homebox_nightly_host_arch_digest_arms() {
+        let valid_sha = format!("sha256:{}", "b".repeat(64));
+
+        // Direct unit checks for bitmagnet-io/bitmagnet arm
+        let bm_empty = serde_json::json!({
+            "tag_name": "v0.10.2-beta.1",
+            "prerelease": true,
+            "draft": false,
+            "assets": []
+        });
+        assert!(!cli_github_nightly_release_has_verified_host_arch_asset(
+            "bitmagnet-io/bitmagnet",
+            &bm_empty,
+            "v0.10.2-beta.1",
+            "0.10.2-beta.1",
+            None,
+            "x86_64",
+        ));
+
+        let bm_pre_no_digest = serde_json::json!({
+            "tag_name": "v0.10.1-beta.3",
+            "prerelease": true,
+            "draft": false,
+            "assets": [
+                {"name": "bitmagnet_0.10.1-beta.3_linux_x86_64.tar.gz", "digest": null},
+                {"name": "bitmagnet_0.10.1-beta.3_checksums.txt", "digest": null}
+            ]
+        });
+        assert!(!cli_github_nightly_release_has_verified_host_arch_asset(
+            "bitmagnet-io/bitmagnet",
+            &bm_pre_no_digest,
+            "v0.10.1-beta.3",
+            "0.10.1-beta.3",
+            None,
+            "x86_64",
+        ));
+
+        let bm_arm64_only = serde_json::json!({
+            "tag_name": "v0.10.1-beta.2",
+            "prerelease": true,
+            "draft": false,
+            "assets": [
+                {"name": "bitmagnet_0.10.1-beta.2_linux_arm64.tar.gz", "digest": valid_sha}
+            ]
+        });
+        assert!(!cli_github_nightly_release_has_verified_host_arch_asset(
+            "bitmagnet-io/bitmagnet",
+            &bm_arm64_only,
+            "v0.10.1-beta.2",
+            "0.10.1-beta.2",
+            None,
+            "x86_64",
+        ));
+        assert!(cli_github_nightly_release_has_verified_host_arch_asset(
+            "bitmagnet-io/bitmagnet",
+            &bm_arm64_only,
+            "v0.10.1-beta.2",
+            "0.10.1-beta.2",
+            None,
+            "aarch64",
+        ));
+
+        let bm_stable_checksums = serde_json::json!({
+            "tag_name": "v0.10.0",
+            "prerelease": false,
+            "draft": false,
+            "assets": [
+                {"name": "bitmagnet_0.10.0_linux_x86_64.tar.gz", "digest": null},
+                {"name": "bitmagnet_0.10.0_linux_arm.tar.gz", "digest": null},
+                {"name": "bitmagnet_0.10.0_checksums.txt", "digest": null}
+            ]
+        });
+        assert!(cli_github_nightly_release_has_verified_host_arch_asset(
+            "bitmagnet-io/bitmagnet",
+            &bm_stable_checksums,
+            "v0.10.0",
+            "0.10.0",
+            None,
+            "x86_64",
+        ));
+        assert!(cli_github_nightly_release_has_verified_host_arch_asset(
+            "bitmagnet-io/bitmagnet",
+            &bm_stable_checksums,
+            "v0.10.0",
+            "0.10.0",
+            None,
+            "armhf",
+        ));
+        assert!(!cli_github_nightly_release_has_verified_host_arch_asset(
+            "bitmagnet-io/bitmagnet",
+            &bm_stable_checksums,
+            "v0.10.0",
+            "0.10.0",
+            None,
+            "riscv64",
+        ));
+
+        let bm_stable_no_checksums = serde_json::json!({
+            "tag_name": "v0.10.0",
+            "prerelease": false,
+            "draft": false,
+            "assets": [
+                {"name": "bitmagnet_0.10.0_linux_x86_64.tar.gz", "digest": null}
+            ]
+        });
+        assert!(!cli_github_nightly_release_has_verified_host_arch_asset(
+            "bitmagnet-io/bitmagnet",
+            &bm_stable_no_checksums,
+            "v0.10.0",
+            "0.10.0",
+            None,
+            "x86_64",
+        ));
+
+        // Direct unit checks for sysadminsmedia/homebox arm
+        let hb_empty = serde_json::json!({
+            "tag_name": "v0.22.0-rc.1",
+            "prerelease": true,
+            "draft": false,
+            "assets": []
+        });
+        assert!(!cli_github_nightly_release_has_verified_host_arch_asset(
+            "sysadminsmedia/homebox",
+            &hb_empty,
+            "v0.22.0-rc.1",
+            "0.22.0-rc.1",
+            None,
+            "x86_64",
+        ));
+
+        let hb_rc = serde_json::json!({
+            "tag_name": "v0.27.2-rc.1",
+            "prerelease": true,
+            "draft": false,
+            "assets": [
+                {"name": "homebox_Linux_x86_64.tar.gz", "digest": valid_sha},
+                {"name": "homebox_Linux_arm64.tar.gz", "digest": valid_sha},
+                {"name": "homebox_Linux_riscv64.tar.gz", "digest": valid_sha}
+            ]
+        });
+        for arch in ["x86_64", "aarch64", "riscv64"] {
+            assert!(
+                cli_github_nightly_release_has_verified_host_arch_asset(
+                    "sysadminsmedia/homebox",
+                    &hb_rc,
+                    "v0.27.2-rc.1",
+                    "0.27.2-rc.1",
+                    None,
+                    arch,
+                ),
+                "homebox must accept {arch}"
+            );
+        }
+        assert!(!cli_github_nightly_release_has_verified_host_arch_asset(
+            "sysadminsmedia/homebox",
+            &hb_rc,
+            "v0.27.2-rc.1",
+            "0.27.2-rc.1",
+            None,
+            "armv7l",
+        ));
+
+        // End-to-end CLI discovery across nightly & stable for both repos
+        let sha_srv = valid_sha.clone();
+        let (base, srv) = spawn_cli_http_mock(6, move |path| {
+            if path.starts_with("/repos/bitmagnet-io/bitmagnet/releases/latest") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "tag_name": "v0.10.0",
+                        "prerelease": false,
+                        "draft": false,
+                        "assets": [
+                            {"name": "bitmagnet_0.10.0_linux_x86_64.tar.gz", "digest": null},
+                            {"name": "bitmagnet_0.10.0_checksums.txt", "digest": null}
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if path.starts_with("/repos/bitmagnet-io/bitmagnet/releases") {
+                return (
+                    200,
+                    serde_json::json!([
+                        {"tag_name": "v0.10.2-beta.1", "prerelease": true, "draft": false,
+                         "assets": []},
+                        {"tag_name": "v0.10.1-beta.2", "prerelease": true, "draft": false,
+                         "assets": [{"name": "bitmagnet_0.10.1-beta.2_linux_arm64.tar.gz", "digest": sha_srv}]},
+                        {"tag_name": "v0.10.1-beta.1", "prerelease": true, "draft": false,
+                         "assets": [{"name": "bitmagnet_0.10.1-beta.1_linux_x86_64.tar.gz", "digest": sha_srv}]},
+                        {"tag_name": "v0.10.0", "prerelease": false, "draft": false,
+                         "assets": [
+                             {"name": "bitmagnet_0.10.0_linux_x86_64.tar.gz", "digest": null},
+                             {"name": "bitmagnet_0.10.0_checksums.txt", "digest": null}
+                         ]}
+                    ])
+                    .to_string(),
+                );
+            }
+            (
+                200,
+                serde_json::json!([
+                    {"tag_name": "v0.28.0-rc.1", "prerelease": true, "draft": false,
+                     "assets": []},
+                    {"tag_name": "v0.27.2-rc.2", "prerelease": true, "draft": false,
+                     "assets": [{"name": "homebox_Linux_arm64.tar.gz", "digest": sha_srv}]},
+                    {"tag_name": "v0.27.2-rc.1", "prerelease": true, "draft": false,
+                     "assets": [{"name": "homebox_Linux_x86_64.tar.gz", "digest": sha_srv}]}
+                ])
+                .to_string(),
+            )
+        });
+
+        let bm_tag_pat = r"^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$";
+        assert_eq!(
+            discover_cli_github_release_for_spec_for_arch(
+                &base,
+                "bitmagnet-io/bitmagnet",
+                "nightly",
+                bm_tag_pat,
+                "",
+                "semver",
+                "x86_64",
+            )
+            .unwrap(),
+            "0.10.1-beta.1"
+        );
+        assert_eq!(
+            discover_cli_github_release_for_spec_for_arch(
+                &base,
+                "bitmagnet-io/bitmagnet",
+                "nightly",
+                bm_tag_pat,
+                "",
+                "semver",
+                "aarch64",
+            )
+            .unwrap(),
+            "0.10.1-beta.2"
+        );
+        assert_eq!(
+            discover_cli_github_release_for_spec_for_arch(
+                &base,
+                "bitmagnet-io/bitmagnet",
+                "stable",
+                "",
+                "",
+                "semver",
+                "x86_64",
+            )
+            .unwrap(),
+            "0.10.0"
+        );
+
+        let hb_tag_pat = r"^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$";
+        assert_eq!(
+            discover_cli_github_release_for_spec_for_arch(
+                &base,
+                "sysadminsmedia/homebox",
+                "nightly",
+                hb_tag_pat,
+                "",
+                "semver",
+                "x86_64",
+            )
+            .unwrap(),
+            "0.27.2-rc.1"
+        );
+        assert_eq!(
+            discover_cli_github_release_for_spec_for_arch(
+                &base,
+                "sysadminsmedia/homebox",
+                "nightly",
+                hb_tag_pat,
+                "",
+                "semver",
+                "aarch64",
+            )
+            .unwrap(),
+            "0.27.2-rc.2"
+        );
+        assert!(discover_cli_github_release_for_spec_for_arch(
+            &base,
+            "sysadminsmedia/homebox",
+            "nightly",
+            hb_tag_pat,
+            "",
+            "semver",
+            "armv7l",
+        )
+        .is_err());
+
+        drop(srv);
     }
 }

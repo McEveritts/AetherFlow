@@ -1592,6 +1592,46 @@ fn github_nightly_release_has_verified_host_arch_asset(
                 .iter()
                 .any(|asset| has_sha(asset) && asset.name.trim() == expected)
         }
+        "bitmagnet-io/bitmagnet" => {
+            let bm_arch = match host_arch {
+                "x86_64" | "amd64" => "x86_64",
+                "aarch64" | "arm64" => "arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "arm",
+                _ => return false,
+            };
+            let expected = format!("bitmagnet_{version}_linux_{bm_arch}.tar.gz");
+            if rel
+                .assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+            {
+                return true;
+            }
+            // Stable releases (e.g. v0.10.0) may carry null GitHub asset digests and
+            // are verified via their bitmagnet_<ver>_checksums.txt manifest instead.
+            // Pre-releases strictly require a sha256 asset digest on the host-arch tarball.
+            if rel.prerelease || version.contains('-') {
+                return false;
+            }
+            let checksums = format!("bitmagnet_{version}_checksums.txt");
+            rel.assets.iter().any(|asset| asset.name.trim() == expected)
+                && rel
+                    .assets
+                    .iter()
+                    .any(|asset| asset.name.trim() == checksums)
+        }
+        "sysadminsmedia/homebox" => {
+            let hb_arch = match host_arch {
+                "x86_64" | "amd64" => "x86_64",
+                "aarch64" | "arm64" => "arm64",
+                "riscv64" => "riscv64",
+                _ => return false,
+            };
+            let expected = format!("homebox_Linux_{hb_arch}.tar.gz");
+            rel.assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+        }
         "sabnzbd/sabnzbd" => {
             let by_tag = format!("SABnzbd-{tag}-src.tar.gz");
             let by_ver = format!("SABnzbd-{version}-src.tar.gz");
@@ -5133,6 +5173,320 @@ mod channel_discovery_fixture_tests {
         .await
         .expect("memos nightly discovery should succeed");
         assert_eq!(ver, "26.12.0-rc.1");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bitmagnet_nightly_channel_selects_beta_with_verified_host_arch_tarball() {
+        let discovery = load_selfhosted_gap_discovery_package("bitmagnet", "nightly");
+        assert_eq!(discovery.update_source, "github");
+        assert_eq!(
+            discovery.update_repo.to_ascii_lowercase(),
+            "bitmagnet-io/bitmagnet"
+        );
+        let spec = discovery
+            .active_channel_spec
+            .as_ref()
+            .expect("bitmagnet nightly spec");
+
+        let valid_sha = format!("sha256:{}", "d".repeat(64));
+        let route = format!("/repos/{}/releases", discovery.update_repo);
+        let router = Router::new().route(
+            &route,
+            get(move || {
+                let s = valid_sha.clone();
+                async move {
+                    serde_json::json!([
+                        // A newer beta still being published (no assets yet) must be skipped.
+                        {"tag_name": "v0.10.2-beta.1", "prerelease": true, "draft": false,
+                         "assets": []},
+                        // A beta lacking a GitHub sha256 digest must be skipped even with checksums.txt.
+                        {"tag_name": "v0.10.1-beta.3", "prerelease": true, "draft": false,
+                         "assets": [
+                             {"name": "bitmagnet_0.10.1-beta.3_linux_x86_64.tar.gz", "digest": null},
+                             {"name": "bitmagnet_0.10.1-beta.3_checksums.txt", "digest": null}
+                         ]},
+                        // A beta whose only digested asset is arm64 must be skipped on x86_64
+                        // and selected on aarch64.
+                        {"tag_name": "v0.10.1-beta.2", "prerelease": true, "draft": false,
+                         "assets": [{"name": "bitmagnet_0.10.1-beta.2_linux_arm64.tar.gz", "digest": s}]},
+                        {"tag_name": "v0.10.1-beta.1", "prerelease": true, "draft": false,
+                         "assets": [{"name": "bitmagnet_0.10.1-beta.1_linux_x86_64.tar.gz", "digest": s}]},
+                        // Stable v0.10.0 carries null digests + checksums.txt; serves as fallback
+                        // for architectures with no eligible beta (e.g. armhf).
+                        {"tag_name": "v0.10.0", "prerelease": false, "draft": false,
+                         "assets": [
+                             {"name": "bitmagnet_0.10.0_linux_x86_64.tar.gz", "digest": null},
+                             {"name": "bitmagnet_0.10.0_linux_arm64.tar.gz", "digest": null},
+                             {"name": "bitmagnet_0.10.0_linux_arm.tar.gz", "digest": null},
+                             {"name": "bitmagnet_0.10.0_checksums.txt", "digest": null}
+                         ]}
+                    ])
+                    .to_string()
+                }
+            }),
+        );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (ver_x86, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            &discovery.update_repo,
+            &discovery.update_channel,
+            &spec.tag_pattern,
+            &spec.asset_pattern,
+            &spec.version_scheme,
+            "x86_64",
+        )
+        .await
+        .expect("bitmagnet nightly x86_64 discovery should succeed");
+        assert_eq!(ver_x86, "0.10.1-beta.1");
+
+        let (ver_arm64, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            &discovery.update_repo,
+            &discovery.update_channel,
+            &spec.tag_pattern,
+            &spec.asset_pattern,
+            &spec.version_scheme,
+            "aarch64",
+        )
+        .await
+        .expect("bitmagnet nightly aarch64 discovery should succeed");
+        assert_eq!(ver_arm64, "0.10.1-beta.2");
+
+        let (ver_arm, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            &discovery.update_repo,
+            &discovery.update_channel,
+            &spec.tag_pattern,
+            &spec.asset_pattern,
+            &spec.version_scheme,
+            "armhf",
+        )
+        .await
+        .expect("bitmagnet nightly armhf should fall back to stable v0.10.0 with checksums.txt");
+        assert_eq!(ver_arm, "0.10.0");
+
+        assert!(
+            detect_latest_github_release_for_spec_for_arch(
+                &client,
+                &base,
+                &discovery.update_repo,
+                &discovery.update_channel,
+                &spec.tag_pattern,
+                &spec.asset_pattern,
+                &spec.version_scheme,
+                "riscv64",
+            )
+            .await
+            .is_err(),
+            "unsupported arch must fail closed for bitmagnet nightly"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bitmagnet_stable_channel_discovers_release_with_null_digests_and_checksums() {
+        let discovery = load_selfhosted_gap_discovery_package("bitmagnet", "stable");
+        assert_eq!(discovery.update_source, "github");
+        assert_eq!(
+            discovery.update_repo.to_ascii_lowercase(),
+            "bitmagnet-io/bitmagnet"
+        );
+
+        let valid_sha = format!("sha256:{}", "e".repeat(64));
+        let route = format!("/repos/{}/releases", discovery.update_repo);
+        let router = Router::new().route(
+            &route,
+            get(move || {
+                let s = valid_sha.clone();
+                async move {
+                    serde_json::json!([
+                        {"tag_name": "v0.10.1-beta.1", "prerelease": true, "draft": false,
+                         "published_at": "2026-12-10T00:00:00Z",
+                         "assets": [
+                             {"name": "bitmagnet_0.10.1-beta.1_linux_x86_64.tar.gz", "digest": s},
+                             {"name": "bitmagnet_0.10.1-beta.1_checksums.txt", "digest": s}
+                         ]},
+                        {"tag_name": "v0.10.0", "prerelease": false, "draft": false,
+                         "published_at": "2025-11-01T00:00:00Z",
+                         "assets": [
+                             {"name": "bitmagnet_0.10.0_linux_x86_64.tar.gz", "digest": null},
+                             {"name": "bitmagnet_0.10.0_linux_arm64.tar.gz", "digest": null},
+                             {"name": "bitmagnet_0.10.0_checksums.txt", "digest": null}
+                         ]}
+                    ])
+                    .to_string()
+                }
+            }),
+        );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (ver, _, _) = detect_latest_version(&client, &base, &discovery)
+            .await
+            .expect("bitmagnet stable discovery with null digests + checksums.txt must succeed");
+        assert_eq!(ver, "0.10.0");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn homebox_nightly_channel_selects_rc_with_verified_host_arch_tarball() {
+        let discovery = load_selfhosted_gap_discovery_package("homebox", "nightly");
+        assert_eq!(discovery.update_source, "github");
+        assert_eq!(
+            discovery.update_repo.to_ascii_lowercase(),
+            "sysadminsmedia/homebox"
+        );
+        let spec = discovery
+            .active_channel_spec
+            .as_ref()
+            .expect("homebox nightly spec");
+
+        let valid_sha = format!("sha256:{}", "f".repeat(64));
+        let route = format!("/repos/{}/releases", discovery.update_repo);
+        let router = Router::new().route(
+            &route,
+            get(move || {
+                let s = valid_sha.clone();
+                async move {
+                    serde_json::json!([
+                        // A newer RC with no assets (like historical v0.22.0-rc.1) must be skipped.
+                        {"tag_name": "v0.28.0-rc.1", "prerelease": true, "draft": false,
+                         "assets": []},
+                        // An RC whose only digested asset is arm64 must be skipped on x86_64
+                        // and selected on aarch64.
+                        {"tag_name": "v0.27.2-rc.2", "prerelease": true, "draft": false,
+                         "assets": [{"name": "homebox_Linux_arm64.tar.gz", "digest": s}]},
+                        {"tag_name": "v0.27.2-rc.1", "prerelease": true, "draft": false,
+                         "assets": [
+                             {"name": "homebox_Linux_x86_64.tar.gz", "digest": s},
+                             {"name": "homebox_Linux_riscv64.tar.gz", "digest": s}
+                         ]},
+                        {"tag_name": "v0.27.1", "prerelease": false, "draft": false,
+                         "assets": [{"name": "homebox_Linux_x86_64.tar.gz", "digest": s}]},
+                        {"tag_name": "v0.22.0-rc.1", "prerelease": true, "draft": false,
+                         "assets": []}
+                    ])
+                    .to_string()
+                }
+            }),
+        );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (ver_x86, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            &discovery.update_repo,
+            &discovery.update_channel,
+            &spec.tag_pattern,
+            &spec.asset_pattern,
+            &spec.version_scheme,
+            "x86_64",
+        )
+        .await
+        .expect("homebox nightly x86_64 discovery should succeed");
+        assert_eq!(ver_x86, "0.27.2-rc.1");
+
+        let (ver_arm64, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            &discovery.update_repo,
+            &discovery.update_channel,
+            &spec.tag_pattern,
+            &spec.asset_pattern,
+            &spec.version_scheme,
+            "aarch64",
+        )
+        .await
+        .expect("homebox nightly aarch64 discovery should succeed");
+        assert_eq!(ver_arm64, "0.27.2-rc.2");
+
+        let (ver_riscv64, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            &discovery.update_repo,
+            &discovery.update_channel,
+            &spec.tag_pattern,
+            &spec.asset_pattern,
+            &spec.version_scheme,
+            "riscv64",
+        )
+        .await
+        .expect("homebox nightly riscv64 discovery should succeed");
+        assert_eq!(ver_riscv64, "0.27.2-rc.1");
+
+        assert!(
+            detect_latest_github_release_for_spec_for_arch(
+                &client,
+                &base,
+                &discovery.update_repo,
+                &discovery.update_channel,
+                &spec.tag_pattern,
+                &spec.asset_pattern,
+                &spec.version_scheme,
+                "armv7l",
+            )
+            .await
+            .is_err(),
+            "armv7l is not supported by installpackage-homebox and must fail closed"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn actualbudget_nightly_channel_selects_npm_nightly_dist_tag() {
+        let discovery = load_selfhosted_gap_discovery_package("actualbudget", "nightly");
+        assert_eq!(discovery.update_source, "npm");
+        assert_eq!(discovery.update_package, "@actual-app/sync-server");
+        let spec = discovery
+            .active_channel_spec
+            .as_ref()
+            .expect("actualbudget nightly spec");
+        assert_eq!(spec.npm_dist_tag, "nightly");
+
+        let router = Router::new().fallback(|uri: axum::http::Uri| async move {
+            match uri.path() {
+                "/-/package/@actual-app%2Fsync-server/dist-tags" => (
+                    StatusCode::OK,
+                    r#"{"latest":"27.0.0","nightly":"27.1.0-nightly.20261221"}"#.to_string(),
+                ),
+                "/@actual-app%2Fsync-server/27.1.0-nightly.20261221" => (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "name": "@actual-app/sync-server",
+                        "version": "27.1.0-nightly.20261221",
+                        "dist": {
+                            "integrity": "sha512-actualnightly==",
+                            "tarball": "https://registry.npmjs.org/@actual-app/sync-server/-/sync-server-27.1.0-nightly.20261221.tgz"
+                        }
+                    })
+                    .to_string(),
+                ),
+                other => (StatusCode::NOT_FOUND, format!("unexpected path: {other}")),
+            }
+        });
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (ver, url, _) = detect_latest_npm_version_from_registry(
+            &client,
+            &base,
+            &discovery.update_package,
+            &spec.npm_dist_tag,
+        )
+        .await
+        .expect("actualbudget nightly npm dist-tag discovery should succeed");
+        assert_eq!(ver, "27.1.0-nightly.20261221");
+        assert_eq!(
+            url,
+            "https://www.npmjs.com/package/@actual-app/sync-server/v/27.1.0-nightly.20261221"
+        );
         server.abort();
     }
 
