@@ -6,6 +6,17 @@
 set -euo pipefail
 umask 077
 
+# Fail closed on an invalid AF_UPDATE_CHANNEL before any host check or common.sh
+# side effect (e.g. credential synthesis or logfile directory creation).
+# Keep the accepted set aligned with af_update_channel in packages/lib/versions_apt.sh:45.
+case "${AF_UPDATE_CHANNEL:-}" in
+    ""|stable|nightly) ;;
+    *)
+        echo "ERROR: Invalid AF_UPDATE_CHANNEL value: ${AF_UPDATE_CHANNEL} (expected 'stable' or 'nightly')" >&2
+        exit 1
+        ;;
+esac
+
 # Capture caller-supplied settings and whether master credentials pre-existed
 # BEFORE sourcing common.sh (which calls load_master_credentials at source time
 # and may synthesize a random admin password).
@@ -17,7 +28,8 @@ CALLER_CURRENT_PASS="${AF_ACTUALBUDGET_CURRENT_PASS:-}"
 CALLER_APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
 CALLER_BIND_ADDRESS="${AF_BIND_ADDRESS:-}"
 
-AF_MASTER_CREDS_PATH="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+DEFAULT_MASTER_CREDS_PATH="/var/lib/aetherflow/.master.creds"
+AF_MASTER_CREDS_PATH="${AETHERFLOW_MASTER_CREDS_FILE:-$DEFAULT_MASTER_CREDS_PATH}"
 MASTER_CREDS_PREEXISTED=0
 if [[ -f "$AF_MASTER_CREDS_PATH" && ! -L "$AF_MASTER_CREDS_PATH" && -s "$AF_MASTER_CREDS_PATH" ]]; then
     MASTER_CREDS_PREEXISTED=1
@@ -66,8 +78,12 @@ SERVICE_USER="actualbudget"
 DEFAULT_PORT="8460"
 
 ACTUAL_NPM_PACKAGE="@actual-app/sync-server"
+ACTUAL_NPM_PACKAGE_ENCODED="@actual-app%2Fsync-server"
 ACTUAL_REGISTRY_BASE="https://registry.npmjs.org"
 ACTUAL_FALLBACK_VERSION="26.12.0"
+ACTUAL_NIGHTLY_DIST_TAG="nightly"
+ACTUAL_STABLE_VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+ACTUAL_NIGHTLY_VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-nightly\.[1-9][0-9]{7}$'
 ACTUAL_DEFAULT_NODE_MAJOR="22"
 ACTUAL_DEFAULT_ENGINES_NODE=">=22.19.0"
 
@@ -83,7 +99,8 @@ APP_CONFIG_JSON="${APP_CONFIG_DIR}/config.json"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 
 AF_PACKAGE_ACTION="${AF_PACKAGE_ACTION:-install}"
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -98,6 +115,18 @@ fi
 
 require_root
 
+UPDATE_CHANNEL="$(af_update_channel)"
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    ACTIVE_VERSION_RE="$ACTUAL_NIGHTLY_VERSION_RE"
+else
+    ACTIVE_VERSION_RE="$ACTUAL_STABLE_VERSION_RE"
+fi
+if [[ -n "${AF_VERSION_SCHEME:-}" && "${AF_VERSION_SCHEME}" != "semver" ]]; then
+    print_error "Unsupported AF_VERSION_SCHEME for ${APP_LABEL}: ${AF_VERSION_SCHEME} (expected semver)."
+    exit 1
+fi
+export AF_VERSION_SCHEME=semver
+
 case "$AF_PACKAGE_ACTION" in
     install|update|reinstall) ;;
     *)
@@ -105,6 +134,18 @@ case "$AF_PACKAGE_ACTION" in
         exit 1
         ;;
 esac
+
+# Actual Budget uses comparable SemVer versions across Stable and Nightly
+# (comparable_with_stable=true), so a channel switch never needs to bypass
+# downgrade protection. Keep the bypass only for the documented
+# catalog-withdrawal Reinstall exception (docs/marketplace.md "Reinstall
+# (Repair)"): AF_PACKAGE_ACTION=reinstall moving a Nightly build to Stable.
+ORIGINAL_CHANNEL_SWITCH="${AF_CHANNEL_SWITCH:-0}"
+if [[ "${AF_CHANNEL_SWITCH:-0}" == "1" ]]; then
+    if [[ "$AF_PACKAGE_ACTION" != "reinstall" || "$UPDATE_CHANNEL" != "stable" ]]; then
+        export AF_CHANNEL_SWITCH=0
+    fi
+fi
 
 # Helpers
 is_truthy() {
@@ -774,14 +815,33 @@ case "$(uname -m)" in
         ;;
 esac
 
-# Preflight 2: Normalize AF_TARGET_VERSION (incl. v26.12.0) and enforce no-downgrade
+# Preflight 2: Normalize AF_TARGET_VERSION (incl. v-prefixed versions), validate
+# against the active channel's version regex, and enforce SemVer no-downgrade
 # policy BEFORE apt-get, downloads, or service stops.
+actualbudget_check_no_downgrade() {
+    local candidate_ver="$1"
+    if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+        if ! write_app_version "${APP_INSTALL_DIR}/.af-version" "$candidate_ver" --check; then
+            if [[ "${ORIGINAL_CHANNEL_SWITCH:-0}" == "1" ]]; then
+                print_error "Refusing channel-switch downgrade to ${candidate_ver}: ${APP_LABEL} migrations are forward-only. Wait for a strictly newer Stable release, or uninstall and install on Stable (see docs/marketplace.md 'Returning to Stable immediately')."
+            fi
+            exit 1
+        fi
+    fi
+}
+
 TARGET_NPM_VER=""
 if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
     TARGET_NPM_VER="$(af_normalize_exact_registry_version npm "${AF_TARGET_VERSION}")"
-    if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
-        write_app_version "${APP_INSTALL_DIR}/.af-version" "$TARGET_NPM_VER" --check
+    if [[ ! "$TARGET_NPM_VER" =~ $ACTIVE_VERSION_RE ]]; then
+        if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+            print_error "Invalid ${APP_LABEL} nightly target version: ${AF_TARGET_VERSION} (expected X.Y.Z-nightly.YYYYMMDD)"
+        else
+            print_error "Invalid ${APP_LABEL} stable target version: ${AF_TARGET_VERSION} (expected X.Y.Z)"
+        fi
+        exit 1
     fi
+    actualbudget_check_no_downgrade "$TARGET_NPM_VER"
 fi
 
 # Preflight 3: Refuse orphaned /var/lib/actualbudget when the service user does not
@@ -807,7 +867,8 @@ fi
 
 # Preflight 5: Clean stale build/stage/scratch dirs left behind by SIGKILLed prior runs,
 # then check disk space BEFORE apt-get or downloads.
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
 APP_INSTALL_PARENT="$(dirname "$APP_INSTALL_DIR")"
 _stale_cleaned="$(actualbudget_cleanup_stale_dirs "$APP_INSTALL_PARENT" "$SCRATCH_ROOT" || true)"
 if [[ -n "$_stale_cleaned" ]]; then
@@ -831,10 +892,23 @@ fi
 
 # Install minimal runtime prerequisites (build-essential/pkg-config are installed
 # lazily ONLY if a native Node addon prebuild fails to load and needs rebuilding).
-report_progress 10 "Installing ${APP_LABEL} system prerequisites..."
-DEBIAN_FRONTEND=noninteractive af_logged actualbudget_run_with_closed_fds apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged actualbudget_run_with_closed_fds apt-get install -y -qq \
-    curl ca-certificates python3 xz-utils
+# Defer apt-get until AFTER metadata resolution and the SemVer no-downgrade check
+# whenever curl is already available, so no-target /latest or dist-tag downgrades
+# and invalid registry metadata are refused before any host change.
+PREREQS_INSTALLED=0
+actualbudget_install_prereqs() {
+    [[ "${PREREQS_INSTALLED:-0}" -eq 1 ]] && return 0
+    report_progress 10 "Installing ${APP_LABEL} system prerequisites..."
+    DEBIAN_FRONTEND=noninteractive af_logged actualbudget_run_with_closed_fds apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged actualbudget_run_with_closed_fds apt-get install -y -qq \
+        curl ca-certificates python3 xz-utils
+    PREREQS_INSTALLED=1
+}
+# The HTTPS metadata fetches below also need the system CA bundle: install
+# prerequisites early when it is missing, as before the deferral.
+if ! command -v curl >/dev/null 2>&1 || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    actualbudget_install_prereqs
+fi
 
 # Create private 0700 scratch directory for metadata, tarball verification, and API payloads
 # (never download directly into world-writable /var/tmp).
@@ -864,9 +938,50 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Resolve release metadata from the npm registry
-report_progress 20 "Resolving ${APP_LABEL} (${ACTUAL_NPM_PACKAGE}) release metadata..."
+report_progress 20 "Resolving ${APP_LABEL} (${ACTUAL_NPM_PACKAGE}, channel=${UPDATE_CHANNEL}) release metadata..."
 NPM_META_FILE="${WORK_DIR}/npm-meta.json"
 if [[ -n "$TARGET_NPM_VER" ]]; then
+    NPM_META_URL="${ACTUAL_REGISTRY_BASE}/${ACTUAL_NPM_PACKAGE}/${TARGET_NPM_VER}"
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
+        -H "Accept: application/json" "$NPM_META_URL" -o "$NPM_META_FILE"; then
+        print_error "Failed to fetch npm registry metadata for ${ACTUAL_NPM_PACKAGE}@${TARGET_NPM_VER}."
+        exit 1
+    fi
+elif [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    NPM_DIST_TAGS_FILE="${WORK_DIR}/npm-dist-tags.json"
+    NPM_DIST_TAGS_URL="${ACTUAL_REGISTRY_BASE}/-/package/${ACTUAL_NPM_PACKAGE_ENCODED}/dist-tags"
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 --max-filesize 65536 \
+        -H "Accept: application/json" "$NPM_DIST_TAGS_URL" -o "$NPM_DIST_TAGS_FILE"; then
+        print_error "Failed to fetch npm dist-tags for ${ACTUAL_NPM_PACKAGE} (channel=${UPDATE_CHANNEL})."
+        exit 1
+    fi
+    if ! RAW_NIGHTLY_VER="$(python3 -I - "$NPM_DIST_TAGS_FILE" "$ACTUAL_NIGHTLY_DIST_TAG" 2>&1 <<'PYEOF'
+import json, os, sys
+
+tags_path, dist_tag = sys.argv[1], sys.argv[2]
+if os.path.getsize(tags_path) > 65536:
+    raise SystemExit("npm dist-tags response exceeds 65536 bytes")
+try:
+    with open(tags_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception as exc:
+    raise SystemExit(f"Invalid npm dist-tags JSON: {exc}")
+if not isinstance(data, dict):
+    raise SystemExit("Invalid npm dist-tags JSON payload")
+ver = data.get(dist_tag)
+if not isinstance(ver, str) or not ver.strip():
+    raise SystemExit(f"Missing {dist_tag!r} dist-tag in npm registry metadata")
+print(ver.strip())
+PYEOF
+)"; then
+        print_error "Failed to parse npm dist-tags for ${ACTUAL_NPM_PACKAGE}: ${RAW_NIGHTLY_VER:-unknown error}"
+        exit 1
+    fi
+    TARGET_NPM_VER="$(af_normalize_exact_registry_version npm "$RAW_NIGHTLY_VER")"
+    if [[ ! "$TARGET_NPM_VER" =~ $ACTUAL_NIGHTLY_VERSION_RE ]]; then
+        print_error "Unexpected ${ACTUAL_NPM_PACKAGE} ${ACTUAL_NIGHTLY_DIST_TAG} dist-tag version: ${TARGET_NPM_VER}"
+        exit 1
+    fi
     NPM_META_URL="${ACTUAL_REGISTRY_BASE}/${ACTUAL_NPM_PACKAGE}/${TARGET_NPM_VER}"
     if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
         -H "Accept: application/json" "$NPM_META_URL" -o "$NPM_META_FILE"; then
@@ -887,11 +1002,11 @@ else
     fi
 fi
 
-PARSED_META="$(python3 -I - "$NPM_META_FILE" "${TARGET_NPM_VER:-}" "$ACTUAL_DEFAULT_NODE_MAJOR" "$ACTUAL_DEFAULT_ENGINES_NODE" <<'PYEOF'
-import json, re, sys
+PARSED_META="$(python3 -I - "$NPM_META_FILE" "${TARGET_NPM_VER:-}" "$ACTUAL_DEFAULT_NODE_MAJOR" "$ACTUAL_DEFAULT_ENGINES_NODE" "$UPDATE_CHANNEL" "$ACTIVE_VERSION_RE" <<'PYEOF'
+import base64, json, re, sys
 from urllib.parse import urlsplit
 
-meta_path, expected_ver, default_major_s, default_engines = sys.argv[1:5]
+meta_path, expected_ver, default_major_s, default_engines, update_channel, ver_re = sys.argv[1:7]
 default_major = int(default_major_s, 10)
 
 with open(meta_path, "r", encoding="utf-8") as fh:
@@ -905,6 +1020,7 @@ version = meta.get("version", "")
 dist = meta.get("dist") or {}
 tarball = dist.get("tarball", "") if isinstance(dist, dict) else ""
 integrity = dist.get("integrity", "") if isinstance(dist, dict) else ""
+shasum_raw = dist.get("shasum") if isinstance(dist, dict) else None
 engines = meta.get("engines")
 engines_node = ""
 if engines is not None:
@@ -921,8 +1037,8 @@ if not engines_node:
 
 if name != "@actual-app/sync-server":
     raise SystemExit(f"Unexpected npm package name: {name!r}")
-if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", version):
-    raise SystemExit(f"Invalid npm version resolved: {version!r}")
+if not isinstance(version, str) or not re.fullmatch(ver_re, version):
+    raise SystemExit(f"Invalid npm version resolved for channel {update_channel!r}: {version!r}")
 if expected_ver and version != expected_ver:
     raise SystemExit(f"Registry version {version} does not match requested target {expected_ver}")
 
@@ -946,11 +1062,23 @@ def validate_registry_url(url_val):
         return False
     return True
 
-if not validate_registry_url(tarball) or not tarball.startswith("https://registry.npmjs.org/@actual-app/sync-server/-/sync-server-"):
+expected_tarball = f"https://registry.npmjs.org/@actual-app/sync-server/-/sync-server-{version}.tgz"
+if not validate_registry_url(tarball) or tarball != expected_tarball:
     raise SystemExit(f"Refusing untrusted npm tarball URL: {tarball!r}")
 if not isinstance(integrity, str) or not re.fullmatch(r"sha512-[A-Za-z0-9+/=]{80,120}", integrity):
     raise SystemExit(f"Missing or unsupported npm dist.integrity (require sha512): {integrity!r}")
-if any(ch in version + tarball + integrity for ch in "\r\n\t "):
+try:
+    sri_raw = base64.b64decode(integrity[len("sha512-"):], validate=True)
+except Exception:
+    raise SystemExit(f"Malformed base64 in npm dist.integrity: {integrity!r}")
+if len(sri_raw) != 64:
+    raise SystemExit(f"Invalid SHA-512 byte length in npm dist.integrity: {len(sri_raw)}")
+shasum = "NONE"
+if shasum_raw is not None:
+    if not isinstance(shasum_raw, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", shasum_raw):
+        raise SystemExit(f"Invalid npm dist.shasum value: {shasum_raw!r}")
+    shasum = shasum_raw.lower()
+if any(ch in version + tarball + integrity + shasum for ch in "\r\n\t "):
     raise SystemExit("Unsafe whitespace in npm metadata")
 
 # Semver range parser to select a compatible Node.js major from engines.node.
@@ -1084,6 +1212,7 @@ print(tarball)
 print(integrity)
 print(str(selected_major))
 print(engines_node)
+print(shasum)
 PYEOF
 )"
 
@@ -1093,17 +1222,20 @@ ACTUAL_TARBALL_URL="${_meta_lines[1]:-}"
 ACTUAL_INTEGRITY="${_meta_lines[2]:-}"
 ACTUAL_NODE_MAJOR="${_meta_lines[3]:-}"
 ACTUAL_ENGINES_NODE="${_meta_lines[4]:-}"
+ACTUAL_SHASUM="${_meta_lines[5]:-NONE}"
 
 if [[ -z "$ACTUAL_VERSION" || -z "$ACTUAL_TARBALL_URL" || -z "$ACTUAL_INTEGRITY" || -z "$ACTUAL_NODE_MAJOR" || -z "$ACTUAL_ENGINES_NODE" ]]; then
     print_error "Incomplete npm metadata resolved for ${ACTUAL_NPM_PACKAGE}."
     exit 1
 fi
 
-# Enforce no-downgrade policy BEFORE downloading or stopping any running service
-# (handles /latest resolution as well as explicit AF_TARGET_VERSION).
-if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
-    write_app_version "${APP_INSTALL_DIR}/.af-version" "$ACTUAL_VERSION" --check
-fi
+# Enforce SemVer no-downgrade policy BEFORE apt-get, downloading, or stopping any running service
+# (handles /latest, nightly dist-tag resolution, and explicit AF_TARGET_VERSION).
+actualbudget_check_no_downgrade "$ACTUAL_VERSION"
+
+# Now that metadata and version-transition checks have passed, ensure minimal runtime
+# prerequisites (including xz-utils and ca-certificates) are installed.
+actualbudget_install_prereqs
 
 # Fetch full npm packument to obtain the authoritative publish timestamp `time[<ver>]`
 # and derive `--before=<publish_time + 1 day>` for lockfile generation so transitive
@@ -1171,29 +1303,35 @@ if LC_ALL=C head -c 512 "$ACTUAL_TARBALL_PATH" | grep -aiEq '<!doctype[[:space:]
     exit 1
 fi
 
-if ! python3 -I - "$ACTUAL_TARBALL_PATH" "$ACTUAL_INTEGRITY" <<'PYEOF'
+if ! python3 -I - "$ACTUAL_TARBALL_PATH" "$ACTUAL_INTEGRITY" "$ACTUAL_SHASUM" <<'PYEOF'
 import base64, hashlib, hmac, sys
 
-tarball_path, expected_integrity = sys.argv[1], sys.argv[2]
+tarball_path, expected_integrity, expected_shasum = sys.argv[1:4]
 if not expected_integrity.startswith("sha512-"):
     sys.stderr.write("ERROR: Unsupported dist.integrity algorithm (expected sha512)\n")
     raise SystemExit(1)
 
 expected_b64 = expected_integrity[len("sha512-"):]
-h = hashlib.sha512()
+h512 = hashlib.sha512()
+h1 = hashlib.sha1() if expected_shasum and expected_shasum != "NONE" else None
 with open(tarball_path, "rb") as fh:
     while True:
         chunk = fh.read(65536)
         if not chunk:
             break
-        h.update(chunk)
-actual_b64 = base64.b64encode(h.digest()).decode("ascii")
+        h512.update(chunk)
+        if h1 is not None:
+            h1.update(chunk)
+actual_b64 = base64.b64encode(h512.digest()).decode("ascii")
 if not hmac.compare_digest(actual_b64, expected_b64):
     sys.stderr.write(f"ERROR: SHA-512 integrity mismatch for {tarball_path}\n")
     raise SystemExit(1)
+if h1 is not None and not hmac.compare_digest(h1.hexdigest().lower(), expected_shasum.lower()):
+    sys.stderr.write(f"ERROR: SHA-1 dist.shasum mismatch for {tarball_path}\n")
+    raise SystemExit(1)
 PYEOF
 then
-    print_error "SHA-512 dist.integrity verification failed for ${ACTUAL_NPM_PACKAGE}@${ACTUAL_VERSION}."
+    print_error "Registry digest verification (dist.integrity/shasum) failed for ${ACTUAL_NPM_PACKAGE}@${ACTUAL_VERSION}."
     exit 1
 fi
 
@@ -1224,7 +1362,10 @@ BUILD_RUNTIME_DIR="${BUILD_ROOT}/.runtime"
 BUILD_HOME="${BUILD_ROOT}/home"
 BUILD_NPM_CACHE="${BUILD_ROOT}/npm-cache"
 BUILD_TMP="${BUILD_ROOT}/tmp"
+# npm >= 10 refuses to load the same file as both userconfig and globalconfig
+# ("double-loading config"), so the two must be distinct empty files.
 BUILD_EMPTY_NPMRC="${BUILD_ROOT}/empty.npmrc"
+BUILD_EMPTY_GLOBAL_NPMRC="${BUILD_ROOT}/empty-global.npmrc"
 
 actualbudget_ensure_dir_nofollow "$BUILD_ROOT" 0 "$SERVICE_GID" 0750
 actualbudget_ensure_dir_nofollow "$BUILD_APP_DIR" "$SERVICE_UID" "$SERVICE_GID" 0750
@@ -1232,19 +1373,19 @@ actualbudget_ensure_dir_nofollow "$BUILD_HOME" "$SERVICE_UID" "$SERVICE_GID" 070
 actualbudget_ensure_dir_nofollow "$BUILD_NPM_CACHE" "$SERVICE_UID" "$SERVICE_GID" 0700
 actualbudget_ensure_dir_nofollow "$BUILD_TMP" "$SERVICE_UID" "$SERVICE_GID" 0700
 
-# Create an empty root-owned 0644 npmrc file so neither host globalconfig nor
+# Create empty root-owned 0644 npmrc files so neither host globalconfig nor
 # userconfig can inject registries, auth tokens, or scripts into npm.
-python3 -I - "$BUILD_EMPTY_NPMRC" <<'PYEOF'
+python3 -I - "$BUILD_EMPTY_NPMRC" "$BUILD_EMPTY_GLOBAL_NPMRC" <<'PYEOF'
 import os, sys
 
-path = sys.argv[1]
-fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
-try:
-    if os.geteuid() == 0:
-        os.fchown(fd, 0, 0)
-    os.fchmod(fd, 0o644)
-finally:
-    os.close(fd)
+for path in sys.argv[1:]:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o644)
+    finally:
+        os.close(fd)
 PYEOF
 
 # Install SHA-256 verified private Node.js runtime (outside BUILD_APP_DIR while
@@ -1424,7 +1565,7 @@ run_as_service_user() {
             "npm_config_registry=${ACTUAL_REGISTRY_BASE}/" \
             "npm_config_strict_ssl=true" \
             "npm_config_userconfig=${BUILD_EMPTY_NPMRC}" \
-            "npm_config_globalconfig=${BUILD_EMPTY_NPMRC}" \
+            "npm_config_globalconfig=${BUILD_EMPTY_GLOBAL_NPMRC}" \
             "npm_config_audit=false" \
             "npm_config_fund=false" \
             "npm_config_update_notifier=false" \
