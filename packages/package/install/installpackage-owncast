@@ -982,6 +982,27 @@ if [[ -n "$TARGET_VERSION_CLEAN" && "$OWNCAST_VERSION" != "$TARGET_VERSION_CLEAN
     exit 1
 fi
 
+# The RTMP bind-address setting (POST /api/admin/config/rtmpserverbindaddress and
+# serverconfig rtmpServerAddress) first appears in Owncast 0.3.0. 0.2.x has neither
+# and always listens for RTMP on every interface (net.Listen(":<port>")): calling the
+# endpoint there returns 404 (VM drill 20261220-182332-owncast-27769). The isolated
+# bootstrap runs the release being installed, so gate on that version.
+OWNCAST_RTMP_BIND_API="$(python3 -I - "$OWNCAST_VERSION" <<'PYEOF'
+import re
+import sys
+
+m = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", sys.argv[1].strip())
+print("0" if m and tuple(int(part) for part in m.groups()) < (0, 3, 0) else "1")
+PYEOF
+)" || {
+    print_error "Failed to evaluate Owncast ${OWNCAST_VERSION} RTMP bind-address support."
+    exit 1
+}
+if [[ "$OWNCAST_RTMP_BIND_API" != "1" && "$EXPOSE_RTMP" != "1" ]]; then
+    print_error "Owncast ${OWNCAST_VERSION} always listens for RTMP on all interfaces and has no bind-address setting (added in Owncast 0.3.0), so AF_OWNCAST_EXPOSE_RTMP=0 needs Owncast 0.3.0 or later."
+    exit 1
+fi
+
 if [[ -e "${APP_DIR}/.af-version" || -L "${APP_DIR}/.af-version" ]]; then
     write_app_version "${APP_DIR}/.af-version" "${OWNCAST_VERSION}" --check
 fi
@@ -2555,6 +2576,8 @@ PYEOF
 
 owncast_verify_serverconfig() {
     local cfg_json="$1" expected_rtmp_bind="$2" expected_stream_key="${3:-}"
+    # Owncast < 0.3.0 reports no rtmpServerAddress; there is nothing to verify.
+    [[ "$OWNCAST_RTMP_BIND_API" == "1" ]] || expected_rtmp_bind=""
     OWNCAST_VERIFY_CFG="$cfg_json" \
     OWNCAST_EXPECTED_RTMP_BIND="$expected_rtmp_bind" \
     OWNCAST_EXPECTED_KEY="$expected_stream_key" \
@@ -2592,6 +2615,8 @@ if expected_key and expected_key not in keys:
 
 rtmp_bind = data.get("rtmpServerAddress")
 expected_bind = os.environ["OWNCAST_EXPECTED_RTMP_BIND"]
+if not expected_bind:
+    raise SystemExit(0)
 if not isinstance(rtmp_bind, str) or not rtmp_bind:
     sys.stderr.write("Missing rtmpServerAddress in /api/admin/serverconfig response\n")
     raise SystemExit(1)
@@ -3146,7 +3171,9 @@ PYEOF
         print_error "Failed to rotate Owncast default stream key inside isolated bootstrap."
         return 1
     }
-    if [[ "$EXPOSE_RTMP" != "1" || "$target_rtmp_bind" == "0.0.0.0" || "$current_rtmp_bind" != "$target_rtmp_bind" ]]; then
+    if [[ "$OWNCAST_RTMP_BIND_API" != "1" ]]; then
+        log_info "Owncast ${OWNCAST_VERSION} has no RTMP bind-address setting; RTMP listens on all interfaces and the firewall helper controls exposure."
+    elif [[ "$EXPOSE_RTMP" != "1" || "$target_rtmp_bind" == "0.0.0.0" || "$current_rtmp_bind" != "$target_rtmp_bind" ]]; then
         owncast_admin_api_request POST "/api/admin/config/rtmpserverbindaddress" "abc123" "$rtmp_bind_json" >/dev/null || {
             print_error "Failed to configure Owncast RTMP bind address (${target_rtmp_bind}) inside isolated bootstrap."
             return 1
@@ -3253,7 +3280,7 @@ owncast_bootstrap_actions() {
                 return 1
             }
 
-            parsed_cfg="$(OWNCAST_CFG="$current_cfg" OWNCAST_STORED_KEY="$STORED_STREAM_KEY" python3 -I - <<'PYEOF'
+            parsed_cfg="$(OWNCAST_CFG="$current_cfg" OWNCAST_STORED_KEY="$STORED_STREAM_KEY" OWNCAST_RTMP_BIND_API="$OWNCAST_RTMP_BIND_API" python3 -I - <<'PYEOF'
 import json
 import os
 import sys
@@ -3279,7 +3306,9 @@ for entry in stream_keys:
         if not managed_nondefault and entry.get("comment") == "AetherFlow default stream key":
             managed_nondefault = k
 rtmp_addr = data.get("rtmpServerAddress")
-if not isinstance(rtmp_addr, str) or not rtmp_addr:
+if os.environ.get("OWNCAST_RTMP_BIND_API") == "0" and rtmp_addr is None:
+    rtmp_addr = ""  # Owncast < 0.3.0 has no RTMP bind-address setting.
+elif not isinstance(rtmp_addr, str) or not rtmp_addr:
     sys.stderr.write("Missing rtmpServerAddress in existing Owncast serverconfig\n")
     raise SystemExit(1)
 if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in rtmp_addr):
@@ -3376,7 +3405,9 @@ PYEOF
             # custom non-loopback addresses; EXPOSE_RTMP=0 always enforces 127.0.0.1.
             target_rtmp_bind="$(owncast_resolve_rtmp_bind "$EXPOSE_RTMP" "$current_rtmp_bind")" || return 1
             EFFECTIVE_RTMP_BIND="$target_rtmp_bind"
-            if [[ "$current_rtmp_bind" != "$target_rtmp_bind" ]]; then
+            if [[ "$OWNCAST_RTMP_BIND_API" != "1" ]]; then
+                log_info "Owncast ${OWNCAST_VERSION} has no RTMP bind-address setting; RTMP listens on all interfaces and the firewall helper controls exposure."
+            elif [[ "$current_rtmp_bind" != "$target_rtmp_bind" ]]; then
                 rtmp_bind_json="$(owncast_json_value "$target_rtmp_bind")" || return 1
                 owncast_admin_api_request POST "/api/admin/config/rtmpserverbindaddress" "$active_admin_pass" "$rtmp_bind_json" >/dev/null || {
                     print_error "Failed to update Owncast RTMP bind address to ${target_rtmp_bind}."
