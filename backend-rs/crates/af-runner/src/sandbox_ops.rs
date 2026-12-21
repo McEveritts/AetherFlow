@@ -268,6 +268,7 @@ pub(crate) fn render_systemd_sandbox_dropin_in_root(
         // Glance's server-stats widget reads /proc/{meminfo,stat,uptime} via gopsutil.
         // Open WebUI's PyTorch/ONNX Runtime read /proc/cpuinfo for CPU feature detection (ARM64);
         // PhotoPrism bundles ONNX Runtime/TensorFlow and optional NVIDIA runtimes (/proc/driver/*).
+        // Gokapi's server-stats CPU monitor indexes gopsutil's /proc/stat result and panics without it.
         format!(
             "ProcSubset={}",
             if norm_unit.starts_with("af-ollama")
@@ -276,6 +277,7 @@ pub(crate) fn render_systemd_sandbox_dropin_in_root(
                 || norm_unit.starts_with("af-glance")
                 || norm_unit.starts_with("af-open-webui")
                 || norm_unit.starts_with("af-photoprism")
+                || norm_unit.starts_with("af-gokapi")
             {
                 "all"
             } else {

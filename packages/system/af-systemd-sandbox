@@ -191,8 +191,9 @@ profile_block() {
     # code-server's integrated terminal needs /proc/{meminfo,stat,cpuinfo} for top/free.
     # Owncast's hardware metrics collector panics when /proc/meminfo is hidden.
     # Glance's server-stats widget reads /proc/{meminfo,stat,uptime} via gopsutil.
+    # Gokapi's server-stats CPU monitor indexes gopsutil's /proc/stat result and panics without it.
     case "${unit}" in
-        af-ollama*|af-code-server*|af-owncast*|af-glance*|af-open-webui*|af-photoprism*)
+        af-ollama*|af-code-server*|af-owncast*|af-glance*|af-open-webui*|af-photoprism*|af-gokapi*)
             proc_subset="all"
             ;;
     esac
