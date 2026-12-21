@@ -29,7 +29,8 @@ APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
 # Never keep master credentials exported in remover child environments.
 unset MASTER_PASS MASTER_HA1 AF_CONFIG_PASS AF_PASS
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then

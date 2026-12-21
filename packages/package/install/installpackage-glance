@@ -14,11 +14,12 @@ CALLER_MASTER_PASS="${MASTER_PASS:-}"
 CALLER_CONFIG_PASS="${AF_CONFIG_PASS:-}"
 CALLER_AF_PASS="${AF_PASS:-}"
 _AF_MASTER_CREDS_PREEXISTED=0
-_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-$_AF_DEFAULT_PRIMARY_CREDS_FILE}"
 if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
     _AF_MASTER_CREDS_PREEXISTED=1
 fi
-unset _AF_PRIMARY_CREDS_FILE
+unset _AF_DEFAULT_PRIMARY_CREDS_FILE _AF_PRIMARY_CREDS_FILE
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
@@ -53,7 +54,8 @@ GLANCE_FALLBACK_VERSION="0.8.8"
 MIN_GLANCE_VERSION="0.8.8"
 GLANCE_SEMVER_RE='^[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z._-]+)?$'
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -2708,7 +2710,8 @@ if declare -F af_prepare_job_scratch >/dev/null 2>&1; then
     af_prepare_job_scratch "$PACKAGE_NAME" 128 512 >/dev/null
     SCRATCH_BASE="$AF_JOB_SCRATCH_DIR"
 else
-    SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp/aetherflow-scratch}"
+    DEFAULT_SCRATCH_ROOT="/var/tmp/aetherflow-scratch"
+    SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
     if [[ -L "$SCRATCH_ROOT" ]]; then
         print_error "Refusing symlinked scratch directory: ${SCRATCH_ROOT}"
         exit 1
@@ -2846,21 +2849,21 @@ chmod 0700 "$WORK_DIR"
 DL_DIR="$(mktemp -d "${SCRATCH_BASE}/${PACKAGE_NAME}-dl.XXXXXX")"
 chmod 0700 "$DL_DIR"
 TMP_TAR="${DL_DIR}/${GLANCE_ASSET}"
-RELEASE_JSON_FILE="${WORK_DIR}/release.json"
+GLANCE_RELEASE_JSON_FILE="${WORK_DIR}/release.json"
 
 report_progress 35 "Fetching ${APP_LABEL} ${GLANCE_VERSION} release digest metadata..."
 if ! af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 30 \
-    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${GLANCE_TAG}" -o "$RELEASE_JSON_FILE"; then
+    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${GLANCE_TAG}" -o "$GLANCE_RELEASE_JSON_FILE"; then
     print_error "Failed to fetch GitHub release metadata for ${GITHUB_REPOSITORY} ${GLANCE_TAG} (network error or GitHub API rate limit); refusing unverified download."
     exit 1
 fi
-if [[ ! -s "$RELEASE_JSON_FILE" ]]; then
+if [[ ! -s "$GLANCE_RELEASE_JSON_FILE" ]]; then
     print_error "Received empty GitHub release metadata for ${GITHUB_REPOSITORY} ${GLANCE_TAG}; refusing unverified download."
     exit 1
 fi
 
 API_SHA256=""
-if ! API_SHA256="$(python3 -I - "$RELEASE_JSON_FILE" "$GLANCE_URL" "$GLANCE_ASSET" "$GLANCE_TAG" <<'PYEOF'
+if ! API_SHA256="$(python3 -I - "$GLANCE_RELEASE_JSON_FILE" "$GLANCE_URL" "$GLANCE_ASSET" "$GLANCE_TAG" <<'PYEOF'
 import json, re, sys
 
 path, url, name, expected_tag = sys.argv[1:5]
@@ -3191,7 +3194,7 @@ if raw_port is None or raw_port == "":
     if eff_port != expected_port:
         sys.stderr.write(
             f"Effective server.port (default 8080) from included configuration does not match expected port {expected_port}; "
-            f"set 'port: {expected_port}' in your included config or pass AF_APP_PORT=8080 (includes cannot be patched automatically)\n"
+            f"set 'port: {expected_port}' in your included configuration file (includes cannot be patched automatically)\n"
         )
         raise SystemExit(22)
 elif isinstance(raw_port, bool) or not isinstance(raw_port, (int, str)):
@@ -3212,7 +3215,7 @@ else:
         if eff_port != expected_port:
             sys.stderr.write(
                 f"Effective server.port ({eff_port}) from included configuration does not match expected port {expected_port}; "
-                f"update server.port in your included file or pass AF_APP_PORT={eff_port} (includes cannot be patched automatically)\n"
+                f"update server.port to {expected_port} in your included configuration file (includes cannot be patched automatically)\n"
             )
             raise SystemExit(22)
 
