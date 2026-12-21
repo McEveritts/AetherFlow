@@ -47,7 +47,7 @@ flock -n 9 || { print_error "Another Miniflux operation is running."; exit 1; }
 
 sweep_stale_miniflux_seed_dirs() {
     python3 -I - "$ADMIN_SEED_PARENT" <<'PYEOF'
-import os, stat, sys
+import errno, os, stat, sys
 
 seed_parent = sys.argv[1]
 
@@ -79,7 +79,11 @@ if run_fd is not None:
                 continue
             try:
                 sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=run_fd)
-            except OSError:
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    sys.stderr.write(
+                        f"WARNING: Stale Miniflux seed directory could not be opened ({seed_parent}/{name}): {exc}\n"
+                    )
                 continue
             try:
                 for child in os.listdir(sub_fd):
@@ -90,14 +94,20 @@ if run_fd is not None:
                     if stat.S_ISREG(cst.st_mode):
                         try:
                             os.unlink(child, dir_fd=sub_fd)
-                        except OSError:
-                            pass
+                        except OSError as exc:
+                            if exc.errno != errno.ENOENT:
+                                sys.stderr.write(
+                                    f"WARNING: Stale Miniflux seed file survived sweep ({seed_parent}/{name}/{child}): {exc}\n"
+                                )
             finally:
                 os.close(sub_fd)
             try:
                 os.rmdir(name, dir_fd=run_fd)
-            except OSError:
-                pass
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    sys.stderr.write(
+                        f"WARNING: Stale Miniflux seed directory survived sweep ({seed_parent}/{name}): {exc}\n"
+                    )
     finally:
         os.close(run_fd)
 PYEOF
@@ -110,6 +120,9 @@ wait_for_local_postgresql() {
     local attempt
     if [[ ! "$attempts" =~ ^[1-9][0-9]*$ ]]; then
         attempts=10
+    fi
+    if [[ ! "$sleep_secs" =~ ^[0-9]{1,3}([.][0-9]{1,3})?$ ]]; then
+        sleep_secs=1
     fi
     for ((attempt = 1; attempt <= attempts; attempt++)); do
         if af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
@@ -309,6 +322,8 @@ try:
         parsed = urllib.parse.urlsplit(dsn)
         netloc_hostport = parsed.netloc.rsplit("@", 1)[-1]
         raw_netloc_host = parsed.hostname or ""
+        if netloc_hostport.startswith("[") and "." in raw_netloc_host:
+            raise ValueError("Bracketed DATABASE_URL host containing '.' (such as IPv4-mapped IPv6) is not supported; purge refused")
         if "%2f" in raw_netloc_host.lower():
             raise ValueError("Unix-socket DATABASE_URL is not supported for automated purge; purge refused")
         host = urllib.parse.unquote(raw_netloc_host)
@@ -323,6 +338,8 @@ try:
         port = str(parsed_port) if parsed_port is not None else ""
         dbname = urllib.parse.unquote((parsed.path or "").removeprefix("/"))
 
+        if ";" in parsed.query:
+            raise ValueError("Unescaped ';' in DATABASE_URL query string is not supported; purge refused")
         seen_query_keys = set()
         allowed_query_keys = {"sslmode", "host", "port", "dbname", "user", "password"}
         for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
@@ -393,10 +410,17 @@ try:
     if "[" in host or "]" in host or "," in host or "%" in host or any(ch.isspace() for ch in host):
         raise ValueError("Unsupported DATABASE_URL host; purge refused")
     if ":" in host:
+        if "." in host:
+            raise ValueError("Dotted or IPv4-mapped IPv6 DATABASE_URL host is not supported; purge refused")
         try:
-            host = str(ipaddress.ip_address(host))
+            ip_obj = ipaddress.ip_address(host)
         except ValueError as exc:
             raise ValueError("Invalid IPv6 DATABASE_URL host; purge refused") from exc
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            raise ValueError("IPv4-mapped IPv6 DATABASE_URL host is not supported; purge refused")
+        host = str(ip_obj)
+        if "." in host:
+            raise ValueError("Dotted IPv6 DATABASE_URL host is not supported; purge refused")
     elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
         raise ValueError("Unsafe DATABASE_URL host; purge refused")
     elif host.lower() == "localhost":
@@ -406,6 +430,8 @@ try:
     if not re.fullmatch(r"[0-9]{1,5}", port) or not (1 <= int(port) <= 65535):
         raise ValueError("Invalid DATABASE_URL port; purge refused")
     port = str(int(port))
+    if not username or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", username):
+        raise ValueError("Invalid DATABASE_URL username; purge refused")
     if not password:
         raise ValueError("DATABASE_URL without explicit password; purge refused")
 
@@ -643,14 +669,21 @@ if [[ "${DELETE_DATA:-false}" == "true" ]]; then
     safe_rm_rf /var/lib/miniflux
     safe_rm_rf /etc/miniflux
     if [[ "${MINIFLUX_DB_PURGED:-false}" == true ]]; then
-        rm -f -- "$DB_OWNER_FILE"
+        rm -f -- "$DB_OWNER_FILE" || {
+            print_error "Failed to remove Miniflux database ownership record ${DB_OWNER_FILE} after purge; remove it manually and re-run 'DELETE_DATA=true removepackage-${PACKAGE_NAME}' to finish cleanup (see ${LOGFILE})."
+            exit 1
+        }
     fi
     purge_system_user "miniflux"
 else
     print_info "Preserved /var/lib/miniflux, /etc/miniflux, and Miniflux PostgreSQL database for reinstall."
 fi
 
-af_logged systemctl daemon-reload
+if ! af_logged systemctl daemon-reload; then
+    remove_lock "${PACKAGE_NAME}"
+    print_error "Miniflux was removed, but 'systemctl daemon-reload' failed; run 'systemctl daemon-reload' manually (see ${LOGFILE})."
+    exit 1
+fi
 remove_lock "${PACKAGE_NAME}"
 if [[ "${DELETE_DATA:-false}" == "true" ]]; then
     report_progress 100 "Miniflux removed and application data purged."
