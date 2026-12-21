@@ -29,7 +29,8 @@ SUPERUSER_RECEIPT="/opt/AetherFlow/logs/mumble_credentials.txt"
 NATIVE_UNIT_PATH="/etc/systemd/system/${SERVICE_UNIT}"
 NATIVE_UNIT_MARKER="# Managed by AetherFlow (native systemd unit for SysV-only mumble-server)"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-${DEFAULT_LOGFILE}}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then

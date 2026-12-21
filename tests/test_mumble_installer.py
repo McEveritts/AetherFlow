@@ -38,6 +38,7 @@ from test_package_firewall_ports import (  # noqa: E402
     _make_stateful_iptables_stub,
     _make_stateful_ufw_stub,
 )
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 # Cache static script sources & extracted common.sh helpers once at import time
 _CACHED_INSTALL_SOURCE = INSTALL_SCRIPT.read_text(encoding="utf-8")
@@ -2271,6 +2272,30 @@ class MumbleInstallerTests(unittest.TestCase):
         apt_calls_2 = [args for cmd, args in fx.commands() if cmd == "apt-get" and "install" in args]
         self.assertTrue(apt_calls_2)
         self.assertFalse(any("--reinstall" in args for args in apt_calls_2), apt_calls_2)
+
+    def test_default_logfile_and_lock_dir_paths_are_rewritable_without_env_overrides(self) -> None:
+        # Default paths must be assigned to plain variables before parameter expansion so
+        # path-rewriting fixtures (like InstallerFixture.rewrite) isolate them instead of
+        # falling through :-/abs/path to host /var/log/aetherflow or /install.
+        install_src = INSTALL_SCRIPT.read_text(encoding="utf-8")
+        remove_src = REMOVE_SCRIPT.read_text(encoding="utf-8")
+        for forbidden in (
+            ":- /var/log/aetherflow",
+            ":-/var/log/aetherflow",
+            ":- /install",
+            ":-/install",
+        ):
+            self.assertNotIn(forbidden, install_src)
+            self.assertNotIn(forbidden, remove_src)
+
+
+class MumbleCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self) -> None:
+        self.assert_catalog_package_lifecycle("mumble")
 
 
 if __name__ == "__main__":
