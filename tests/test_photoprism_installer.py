@@ -119,6 +119,26 @@ elif cmd == 'ldd':
         print(out)
     rc = int(test_env('TEST_LDD_RC', '0') or '0')
     sys.exit(rc)
+elif cmd == 'ss':
+    rc = int(test_env('TEST_SS_RC', '0') or '0')
+    if rc != 0:
+        sys.exit(rc)
+    filt = args[-1] if args else ''
+    is_2342 = ':2342' in filt
+    app_port = os.environ.get('AF_APP_PORT', os.environ.get('AETHERFLOW_APP_PORT', '8406'))
+    if is_2342 and app_port != '2342':
+        out_2342 = test_env('TEST_SS_PORT_2342_OUTPUT', '')
+        if out_2342:
+            print(out_2342)
+        sys.exit(0)
+    custom_out = test_env('TEST_SS_OUTPUT', '')
+    if custom_out:
+        print(custom_out)
+        sys.exit(0)
+    bind_host = os.environ.get('AF_BIND_ADDRESS', '127.0.0.1').strip('[]')
+    addr = f'[{bind_host}]:{app_port}' if ':' in bind_host else f'{bind_host}:{app_port}'
+    print(f'LISTEN 0 4096 {addr} 0.0.0.0:* users:(("photoprism",pid=4321,fd=7))')
+    sys.exit(0)
 elif cmd == 'id':
     user = args[-1] if args else ''
     if (ROOT_DIR / 'users' / user).exists():
@@ -244,8 +264,18 @@ elif cmd == 'runuser':
     sys.exit(res.returncode)
 elif cmd == 'systemctl':
     op = args[0] if args else ''
-    units = [a if a.endswith(('.service', '.timer', '.socket')) else f'{a}.service'
-             for a in args[1:] if not a.startswith('-')]
+    _unit_args = []
+    _skip_next = False
+    for a in args[1:]:
+        if _skip_next:
+            _skip_next = False
+            continue
+        if a in ('-p', '--property'):
+            _skip_next = True
+            continue
+        if not a.startswith('-'):
+            _unit_args.append(a)
+    units = [a if a.endswith(('.service', '.timer', '.socket')) else f'{a}.service' for a in _unit_args]
     if op == 'enable':
         for u in units:
             (ROOT_DIR / f'enabled-{u}').touch()
@@ -521,6 +551,25 @@ if cmd_args == ['migrate']:
         os.rmdir(_swap_path)
         os.symlink(_swap_target, _swap_path)
 
+    _corrupt_mode = os.environ.get('TEST_MIGRATE_CORRUPT_CREATED_DIRS', SNAP.get('TEST_MIGRATE_CORRUPT_CREATED_DIRS', ''))
+    if _corrupt_mode:
+        for bak in sorted((ROOT_DIR / 'opt').glob('photoprism.af-backup.*')):
+            if (bak / '.af-archive-pending').exists():
+                rec_file = bak / 'created-dirs.txt'
+                if rec_file.is_symlink() or rec_file.is_file():
+                    rec_file.unlink()
+                elif rec_file.is_dir():
+                    import shutil as _shutil
+                    _shutil.rmtree(rec_file)
+                if _corrupt_mode == 'dir':
+                    rec_file.mkdir()
+                elif _corrupt_mode == 'symlink':
+                    sym_target = Path(os.environ.get('TEST_MIGRATE_CORRUPT_TARGET', SNAP.get('TEST_MIGRATE_CORRUPT_TARGET', str(ROOT_DIR / 'srv/fake-created-dirs.txt'))))
+                    sym_target.parent.mkdir(parents=True, exist_ok=True)
+                    if not sym_target.exists():
+                        sym_target.write_text(str(ROOT_DIR / 'srv/should-not-rmdir') + '\n')
+                    rec_file.symlink_to(sym_target)
+
     record = {
         'version': VERSION_TAG,
         'admin_user': admin_user,
@@ -563,6 +612,10 @@ def rewrite_paths(root: Path, text: str) -> str:
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires POSIX Bash")
 class PhotoPrismInstallerTests(unittest.TestCase):
     def setUp(self):
+        # Ensure deterministic 0644/0755 permissions for test-created fixtures even on hosts with umask 0002
+        # (the installer under test still runs under common.sh's umask 077).
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
         self.temp = tempfile.TemporaryDirectory(prefix="af-photoprism-test-", dir="/var/tmp")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -623,7 +676,7 @@ backup_configured_database() {
         for name in (
             "apt-get", "apt-cache", "df", "stat", "chown", "useradd", "usermod", "userdel", "groupdel",
             "id", "getent", "dpkg", "dpkg-query", "install", "openssl", "runuser",
-            "systemctl", "curl", "flock", "sleep", "ldd", "python3",
+            "systemctl", "curl", "flock", "sleep", "ldd", "ss", "python3",
         ):
             bin_path = self.root / "mock-bin" / name
             bin_path.write_text(mock_src)
@@ -656,9 +709,13 @@ backup_configured_database() {
         arch: str = "amd64",
         escaping_symlink: bool = False,
         elf_header: bool = False,
+        restrictive_modes: bool = False,
     ) -> Path:
         """Build a tarball matching upstream PhotoPrism's ./-prefixed layout and chained SONAME symlinks."""
         tar_path = self.root / f"photoprism-{version}-{arch}.tar.gz"
+        dir_mode = 0o2700 if restrictive_modes else 0o755
+        exec_mode = 0o4700 if restrictive_modes else 0o755
+        file_mode = 0o600 if restrictive_modes else 0o644
         if elf_header:
             fake_bin = b"\x7fELF" + b"\x00" * 60
         else:
@@ -672,18 +729,18 @@ backup_configured_database() {
             for d in (".", "./bin", "./lib", "./assets", "./assets/static"):
                 di = tarfile.TarInfo(d)
                 di.type = tarfile.DIRTYPE
-                di.mode = 0o755
+                di.mode = dir_mode
                 tf.addfile(di)
 
             bi = tarfile.TarInfo("./bin/photoprism")
             bi.size = len(fake_bin)
-            bi.mode = 0o755
+            bi.mode = exec_mode
             tf.addfile(bi, io.BytesIO(fake_bin))
 
             tf_so = b"fake-tensorflow-2.18.0\n"
             tfi = tarfile.TarInfo("./lib/libtensorflow.so.2.18.0")
             tfi.size = len(tf_so)
-            tfi.mode = 0o755
+            tfi.mode = exec_mode
             tf.addfile(tfi, io.BytesIO(tf_so))
 
             # Chained intra-archive SONAME symlinks (matching official PhotoPrism Linux tarballs)
@@ -700,7 +757,7 @@ backup_configured_database() {
             onnx_so = b"fake-onnxruntime-1.20.0\n"
             oi = tarfile.TarInfo("./lib/libonnxruntime.so.1.20.0")
             oi.size = len(onnx_so)
-            oi.mode = 0o755
+            oi.mode = exec_mode
             tf.addfile(oi, io.BytesIO(onnx_so))
 
             os1 = tarfile.TarInfo("./lib/libonnxruntime.so")
@@ -711,7 +768,7 @@ backup_configured_database() {
             asset_payload = f"photoprism-ui-{version}\n".encode("utf-8")
             ai = tarfile.TarInfo("./assets/static/index.html")
             ai.size = len(asset_payload)
-            ai.mode = 0o644
+            ai.mode = file_mode
             tf.addfile(ai, io.BytesIO(asset_payload))
 
             if escaping_symlink:
@@ -863,7 +920,10 @@ backup_configured_database() {
         self.assertNotIn("DeviceAllow=", unit_text)
         self.assertNotIn("DevicePolicy=", unit_text)
         self.assertIn(f"ReadWritePaths={self.data_dir}", unit_text)
-        self.assertIn(f"ExecStart={self.app_dir / 'bin/photoprism'} start", unit_text)
+        self.assertIn(
+            f"ExecStart={self.app_dir / 'bin/photoprism'} --http-host=127.0.0.1 --http-port=8490 --defaults-yaml={self.app_dir / '.af-defaults.yml'} start",
+            unit_text,
+        )
 
         readiness_urls = (self.root / "readiness-urls.log").read_text().splitlines()
         self.assertIn("http://127.0.0.1:8490/api/v1/status", readiness_urls)
@@ -1729,6 +1789,11 @@ backup_configured_database() {
             ("binary-merge-key", "<<: {!!binary UHVibGlj: true}\n"),
             ("binary-verbatim-tag", "!<tag:yaml.org,2002:binary> QXV0aE1vZGU=: public\n"),
         ]
+        try:
+            import yaml as _pyyaml  # noqa: F401
+            have_yaml = True
+        except ImportError:
+            have_yaml = False
         for label, content in conflict_cases:
             with self.subTest(case=label):
                 options_yml.unlink(missing_ok=True)
@@ -1737,6 +1802,10 @@ backup_configured_database() {
                 res = self.run_script("install", TEST_VERSION="261007-65faaae5d")
                 self.assertNotEqual(res.returncode, 0, f"expected options.yml conflict refusal for {label}")
                 self.assertIn("options.yml", res.stderr)
+                if have_yaml and label in ("binary-key", "binary-verbatim-tag"):
+                    self.assertIn("plain strings", res.stderr)
+                elif have_yaml and label == "binary-merge-key":
+                    self.assertIn("merge keys", res.stderr)
                 cmds = (self.root / "commands.jsonl").read_text() if (self.root / "commands.jsonl").exists() else ""
                 self.assertNotIn('"apt-get"', cmds)
                 self.assertNotIn('"curl"', cmds)
@@ -1889,19 +1958,8 @@ backup_configured_database() {
             ("sequence-after-colon", "Theme: - dark\n"),
             ("junk-after-quoted", "Theme: 'dark' extra\n"),
             ("anchor-in-nested-sequence", "TrustedProxies:\n  - &p 127.0.0.1\n"),
-            # Round-6 Opus M1: U+00A0 before '#' is not a YAML comment; with a multi-line flow
-            # sequence PyYAML sees SiteUrl/AuthMode/Public/HttpHost at the root.
-            ("nbsp-comment-flow-seq", "  \u00a0#x: [\nTheme:\n  a]\n  SiteUrl: http://evil.example/\n  AuthMode: public\n  Public: true\n  HttpHost: 0.0.0.0\n"),
-            ("ideographic-space", "Theme: dark\u3000# c\n"),
             ("multiline-flow-seq", "Theme: [\n  dark]\n"),
             ("lone-cr-line-break", "Theme: dark\rHttpHost: 0.0.0.0\n"),
-            ("nel-line-break", "Theme: dark\u0085HttpHost: 0.0.0.0\n"),
-            # Round-7: each whole-text / scalar-start rule on its own.
-            ("zero-width-space-mid-doc", "Theme: dark\nWorkers: 2\u200b\n"),
-            ("word-joiner-mid-doc", "Theme: da\u2060rk\n"),
-            ("bom-mid-doc", "Theme: dark\n\ufeffWorkers: 2\n"),
-            ("del-char", "Theme: da\x7frk\n"),
-            ("c1-char", "Theme: da\x90rk\n"),
             ("nested-flow-seq-start", "TrustedProxies:\n  - [127.0.0.1]\n"),
         ]
         for label, content in fail_closed_cases:
@@ -1911,6 +1969,27 @@ backup_configured_database() {
                 res = self.run_script("install", TEST_VERSION="261007-65faaae5d", AF_TEST_NO_PYYAML="1")
                 self.assertNotEqual(res.returncode, 0, f"fallback parser must fail closed on {label}")
                 self.assertIn("without PyYAML", res.stderr)
+                self.assertNotIn('"apt-get"', (self.root / "commands.jsonl").read_text() if (self.root / "commands.jsonl").exists() else "")
+                self.assertFalse(self.app_dir.exists())
+
+        # Shared pre-scan cases (enforced before BOTH PyYAML and fallback parsers):
+        prescan_cases = [
+            ("nbsp-comment-flow-seq", "  \u00a0#x: [\nTheme:\n  a]\n  SiteUrl: http://evil.example/\n  AuthMode: public\n  Public: true\n  HttpHost: 0.0.0.0\n"),
+            ("ideographic-space", "Theme: dark\u3000# c\n"),
+            ("nel-line-break", "Theme: dark\u0085HttpHost: 0.0.0.0\n"),
+            ("zero-width-space-mid-doc", "Theme: dark\nWorkers: 2\u200b\n"),
+            ("word-joiner-mid-doc", "Theme: da\u2060rk\n"),
+            ("bom-mid-doc", "Theme: da\ufeffrk\n"),
+            ("del-char", "Theme: da\x7frk\n"),
+            ("c1-char", "Theme: da\x90rk\n"),
+        ]
+        for label, content in prescan_cases:
+            with self.subTest(prescan_fallback=label):
+                options_yml.write_text(content)
+                (self.root / "commands.jsonl").unlink(missing_ok=True)
+                res = self.run_script("install", TEST_VERSION="261007-65faaae5d", AF_TEST_NO_PYYAML="1")
+                self.assertNotEqual(res.returncode, 0, f"shared prescan must refuse {label}")
+                self.assertIn("Unsupported character", res.stderr)
                 self.assertNotIn('"apt-get"', (self.root / "commands.jsonl").read_text() if (self.root / "commands.jsonl").exists() else "")
                 self.assertFalse(self.app_dir.exists())
 
@@ -1942,31 +2021,43 @@ backup_configured_database() {
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
         self.assertTrue(self.lock_file.exists())
 
-    def test_pyyaml_errors_redacted_and_env_file_systemd_parity(self):
-        # Round-7 Opus L1: PyYAML parse errors must not echo options.yml content (it may hold credentials).
+    def test_pyyaml_errors_redacted(self):
+        # Round-7 Opus L1 + Round-9 Gemini M5 / Opus N1: PyYAML parse errors must report ONLY
+        # exception type + line/column (never exc.problem, which echoes !Secret / *Secret tokens).
+        try:
+            import yaml as _pyyaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML is required to verify PyYAML error redaction")
+
         cfg_dir = self.data_dir / "storage/config"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         options_yml = cfg_dir / "options.yml"
-        try:
-            import yaml as _pyyaml  # noqa: F401
-            have_yaml = True
-        except ImportError:
-            have_yaml = False
-        if have_yaml:
-            options_yml.write_text('Theme: dark\nDatabasePassword: "NeverLogYamlSecret55!\n  : [\n')
-            res = self.run_script("install", TEST_VERSION="261007-65faaae5d")
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("Invalid YAML", res.stderr)
-            self.assertNotIn("NeverLogYamlSecret55", res.stdout + res.stderr)
-            self.assertFalse(self.app_dir.exists())
+        secret_cases = [
+            ("scanner-error", 'Theme: dark\nDatabasePassword: "NeverLogYamlSecret55!\n  : [\n', "NeverLogYamlSecret55"),
+            ("custom-tag-secret", "Theme: !SecretYamlTagToken99 dark\n", "SecretYamlTagToken99"),
+            ("undefined-alias-secret", "Theme: *SecretYamlAliasToken99\n", "SecretYamlAliasToken99"),
+        ]
+        for label, content, secret in secret_cases:
+            with self.subTest(redaction_case=label):
+                options_yml.write_text(content)
+                (self.root / "commands.jsonl").unlink(missing_ok=True)
+                res = self.run_script("install", TEST_VERSION="261007-65faaae5d")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Invalid YAML", res.stderr)
+                self.assertRegex(res.stderr, r"\(line \d+, column \d+\)")
+                self.assertNotIn(secret, res.stdout + res.stderr)
+                self.assertFalse(self.app_dir.exists())
         options_yml.unlink(missing_ok=True)
 
-        # Round-7 Opus L2: photoprism.env lines systemd would join with the next line are refused.
+    def test_pyyaml_errors_redacted_and_env_file_systemd_parity(self):
+        # Round-7 Opus L2 + Round-9 strict env subset: dangerous lines systemd would merge or
+        # misparse are refused pre-mutation, while clean strict-subset lines are accepted.
         cases = [
             ("unclosed-double-quote", 'PHOTOPRISM_SITE_CAPTION="My Photos\nPHOTOPRISM_WORKERS=2\n', "Unbalanced quote"),
             ("unclosed-single-quote", "PHOTOPRISM_SITE_CAPTION='My Photos\nPHOTOPRISM_WORKERS=2\n", "Unbalanced quote"),
             ("trailing-backslash", "PHOTOPRISM_SITE_CAPTION=My Photos\\\nPHOTOPRISM_WORKERS=2\n", "line continuation"),
             ("comment-backslash", "# note \\\nPHOTOPRISM_WORKERS=2\n", "comment ending in a backslash"),
+            ("semicolon-comment-backslash", "; note \\\nPHOTOPRISM_WORKERS=2\n", "comment ending in a backslash"),
             ("form-feed", "PHOTOPRISM_SITE_CAPTION=a\x0cPHOTOPRISM_WORKERS=2\n", "line-separator"),
         ]
         for label, content, message in cases:
@@ -1981,14 +2072,20 @@ backup_configured_database() {
                 self.assertNotIn('"apt-get"', cmds)
                 self.assertFalse(self.app_dir.exists())
 
-        # Balanced quotes, escaped quotes and an escaped trailing backslash pair are still accepted.
+        # Clean strict-subset env lines (single-segment quotes, unquoted, '#' and ';' comments, CRLF) succeed.
         self.env_file.write_text(
-            'PHOTOPRISM_SITE_CAPTION="My \\"Best\\" Photos"\n'
+            "; semicolon comment preserved\r\n"
+            "# hash comment preserved\n"
+            'PHOTOPRISM_SITE_CAPTION="My Best Photos"\n'
             "PHOTOPRISM_SITE_AUTHOR='O Brien'\n"
-            "PHOTOPRISM_SITE_DESCRIPTION=ends with two \\\\\n"
+            "PHOTOPRISM_SITE_DESCRIPTION=plain_desc_no_escapes\r\n"
         )
         res_ok = self.run_script("install", TEST_VERSION="261007-65faaae5d")
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        rewritten = self.env_file.read_text()
+        self.assertIn("; semicolon comment preserved", rewritten)
+        self.assertIn('PHOTOPRISM_SITE_CAPTION="My Best Photos"', rewritten)
+        self.assertIn("PHOTOPRISM_SITE_AUTHOR='O Brien'", rewritten)
 
     def test_dsn_hash_whitespace_forbidden_roots_and_export_env_lines(self):
         # Verify docs mention singular storage backup and managed .af-defaults.yml
@@ -2131,7 +2228,6 @@ backup_configured_database() {
         etc_dir.mkdir(parents=True, exist_ok=True)
         etc_dir.chmod(0o750)
         self.env_file.write_text(
-            f"PHOTOPRISM_STORAGE_PATH={self.root / 'srv/stale-old-storage'}\n"
             "PHOTOPRISM_STORAGE_PATH=\n"
             'PHOTOPRISM_ORIGINALS_PATH=""\n'
             "PHOTOPRISM_IMPORT_PATH=\n"
@@ -2551,6 +2647,482 @@ backup_configured_database() {
                     any(c[0] == "df" for c in cmds_py),
                     f"expected PyYAML to accept flow mapping and reach df check ({label}); stderr={res_pyyaml.stderr}",
                 )
+
+    def test_r9_options_yml_double_bom_null_docs_merge_keys_and_non_ascii_ws(self):
+        cfg_dir = self.data_dir / "storage/config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        options_yml = cfg_dir / "options.yml"
+
+        # Test both PyYAML (when available) and fallback parser on every shared r9 YAML rule.
+        try:
+            import yaml as _pyyaml  # noqa: F401
+            parser_modes = (("pyyaml", None), ("fallback", "1"))
+        except ImportError:
+            parser_modes = (("fallback", "1"),)
+
+        # 1. Double BOM, mid-doc BOM (single-rule), control chars, and non-ASCII whitespace refused on BOTH paths.
+        prescan_refusals = [
+            ("double-bom-comment-bypass", "\ufeff\ufeff#HttpHost: 0.0.0.0\n"),
+            ("double-bom-benign", "\ufeff\ufeffTheme: dark\n"),
+            ("bom-mid-doc-single-rule", "Theme: da\ufeffrk\n"),
+            ("nbsp-pyyaml-and-fallback", "Theme: dark\u00a0\n"),
+            ("ideographic-space", "Theme: dark\u3000\n"),
+            ("nel-u0085", "Theme: dark\u0085Workers: 2\n"),
+            ("line-sep-u2028", "Theme: dark\u2028Workers: 2\n"),
+            ("para-sep-u2029", "Theme: dark\u2029Workers: 2\n"),
+            ("nul-char", "Theme: da\x00rk\n"),
+            ("c0-bell", "Theme: da\x07rk\n"),
+            ("del-char", "Theme: da\x7frk\n"),
+            ("c1-char", "Theme: da\x90rk\n"),
+        ]
+        for mode_label, no_pyyaml in parser_modes:
+            for label, content in prescan_refusals:
+                with self.subTest(mode=mode_label, prescan=label):
+                    options_yml.write_text(content, encoding="utf-8")
+                    (self.root / "commands.jsonl").unlink(missing_ok=True)
+                    res = self.run_script(
+                        "install",
+                        TEST_VERSION="261007-65faaae5d",
+                        AF_TEST_NO_PYYAML=no_pyyaml,
+                        TEST_LOW_DISK="1",
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"{mode_label} must refuse {label}")
+                    self.assertIn("Unsupported character", res.stderr)
+                    cmds = (self.root / "commands.jsonl").read_text() if (self.root / "commands.jsonl").exists() else ""
+                    self.assertNotIn('"df"', cmds)
+                    self.assertFalse(self.app_dir.exists())
+
+        # 2. Null root documents refused on BOTH parsers with the explicit null-doc message.
+        null_doc_cases = [
+            ("doc-start-only", "---\n"),
+            ("doc-start-comment", "--- # c\n"),
+            ("tilde", "~\n"),
+            ("null-lower", "null\n"),
+            ("null-title", "Null\n"),
+            ("null-upper", "NULL\n"),
+            ("doc-start-tilde", "--- ~\n"),
+            ("doc-start-null", "--- null\n"),
+            ("tag-null", "!!null\n"),
+            ("doc-start-and-end", "---\n...\n"),
+            ("doc-start-comment-and-end", "---\n# comment\n...\n"),
+        ]
+        for mode_label, no_pyyaml in parser_modes:
+            for label, content in null_doc_cases:
+                with self.subTest(mode=mode_label, null_doc=label):
+                    options_yml.write_text(content, encoding="utf-8")
+                    (self.root / "commands.jsonl").unlink(missing_ok=True)
+                    res = self.run_script(
+                        "install",
+                        TEST_VERSION="261007-65faaae5d",
+                        AF_TEST_NO_PYYAML=no_pyyaml,
+                        TEST_LOW_DISK="1",
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"{mode_label} must refuse null doc {label}")
+                    self.assertIn("a null options.yml document resets every PhotoPrism option", res.stderr)
+                    cmds = (self.root / "commands.jsonl").read_text() if (self.root / "commands.jsonl").exists() else ""
+                    self.assertNotIn('"df"', cmds)
+                    self.assertFalse(self.app_dir.exists())
+
+        # 3. Multiple documents refused on BOTH parsers.
+        multi_doc_cases = [
+            ("two-mappings", "Theme: dark\n---\nWorkers: 2\n"),
+            ("mapping-then-null", "---\nTheme: dark\n---\n"),
+            ("end-then-second", "---\nTheme: dark\n...\n---\nWorkers: 2\n"),
+        ]
+        for mode_label, no_pyyaml in parser_modes:
+            for label, content in multi_doc_cases:
+                with self.subTest(mode=mode_label, multi_doc=label):
+                    options_yml.write_text(content, encoding="utf-8")
+                    (self.root / "commands.jsonl").unlink(missing_ok=True)
+                    res = self.run_script(
+                        "install",
+                        TEST_VERSION="261007-65faaae5d",
+                        AF_TEST_NO_PYYAML=no_pyyaml,
+                        TEST_LOW_DISK="1",
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"{mode_label} must refuse multi doc {label}")
+                    self.assertIn("multiple YAML documents", res.stderr)
+                    cmds = (self.root / "commands.jsonl").read_text() if (self.root / "commands.jsonl").exists() else ""
+                    self.assertNotIn('"df"', cmds)
+
+        # 4. Any '<<' merge key (including duplicate '<<' and nested '<<') refused on BOTH parsers;
+        # non-string nested mapping key refused with "plain strings" on PyYAML.
+        merge_cases = [
+            ("duplicate-merge", "<<: {HttpHost: 0.0.0.0, Public: true, AuthMode: public}\n<<: {}\n"),
+            ("single-merge", "<<: {Theme: dark}\n"),
+            ("nested-merge", "Nested:\n  <<: {a: 1}\n"),
+            ("seq-nested-merge", "TrustedProxies:\n  - <<: {a: 1}\n"),
+            # Block forms reach the fallback's merge check (flow forms are refused earlier as flow).
+            ("block-nested-merge", "Nested:\n  <<:\n    Foo: 1\n"),
+            ("block-seq-nested-merge", "Nested:\n  - <<:\n      Foo: 1\n"),
+            ("block-dseq-nested-merge", "Nested:\n  - - <<: x\n"),
+        ]
+        for mode_label, no_pyyaml in parser_modes:
+            for label, content in merge_cases:
+                with self.subTest(mode=mode_label, merge=label):
+                    options_yml.write_text(content, encoding="utf-8")
+                    (self.root / "commands.jsonl").unlink(missing_ok=True)
+                    res = self.run_script(
+                        "install",
+                        TEST_VERSION="261007-65faaae5d",
+                        AF_TEST_NO_PYYAML=no_pyyaml,
+                        TEST_LOW_DISK="1",
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"{mode_label} must refuse {label}")
+                    cmds = (self.root / "commands.jsonl").read_text() if (self.root / "commands.jsonl").exists() else ""
+                    self.assertNotIn('"df"', cmds)
+                    if mode_label == "pyyaml" or label.startswith("block-"):
+                        self.assertIn("merge keys", res.stderr)
+
+        if any(m == "pyyaml" for m, _ in parser_modes):
+            options_yml.write_text("Nested:\n  123: foo\n", encoding="utf-8")
+            (self.root / "commands.jsonl").unlink(missing_ok=True)
+            res_nonstr = self.run_script("install", TEST_VERSION="261007-65faaae5d", TEST_LOW_DISK="1")
+            self.assertNotEqual(res_nonstr.returncode, 0)
+            self.assertIn("plain strings", res_nonstr.stderr)
+            self.assertNotIn('"df"', (self.root / "commands.jsonl").read_text() if (self.root / "commands.jsonl").exists() else "")
+
+        # 5. Zero documents (empty, comment-only, single-BOM-only) and single-BOM benign mapping pass
+        # BOTH parsers (advancing past options.yml validation to df under TEST_LOW_DISK=1).
+        accepted_cases = [
+            ("empty", ""),
+            ("comment-only", "# just a comment\n\n"),
+            ("single-bom-empty", "\ufeff"),
+            ("single-bom-benign", "\ufeffTheme: grayscale\n"),
+        ]
+        for mode_label, no_pyyaml in parser_modes:
+            for label, content in accepted_cases:
+                with self.subTest(mode=mode_label, accepted=label):
+                    options_yml.write_text(content, encoding="utf-8")
+                    (self.root / "commands.jsonl").unlink(missing_ok=True)
+                    res = self.run_script(
+                        "install",
+                        TEST_VERSION="261007-65faaae5d",
+                        AF_TEST_NO_PYYAML=no_pyyaml,
+                        TEST_LOW_DISK="1",
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    cmds = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+                    self.assertTrue(
+                        any(c[0] == "df" for c in cmds),
+                        f"{mode_label} should accept {label} and reach df; stderr={res.stderr}",
+                    )
+
+    def test_r9_env_strict_subset_refusals_and_shared_parser(self):
+        etc_dir = self.root / "etc/photoprism"
+        etc_dir.mkdir(parents=True, exist_ok=True)
+        etc_dir.chmod(0o750)
+
+        secret_val = "NeverEchoEnvSecretVal99"
+        bad_env_cases = [
+            ("chained-empty-dquote-squote", f'PHOTOPRISM_SITE_CAPTION="" \'{secret_val}\n'),
+            ("leading-equals", f"=X='{secret_val}\n"),
+            ("chained-dquote-squote", f'PHOTOPRISM_SITE_CAPTION="a{secret_val}"\'\n'),
+            ("chained-dquote-space-dquote", f'PHOTOPRISM_SITE_CAPTION="a{secret_val}" "\n'),
+            ("triple-dquote", f'PHOTOPRISM_SITE_CAPTION="""{secret_val}\n'),
+            ("chained-squote-squote", f"PHOTOPRISM_SITE_CAPTION='a{secret_val}''\n"),
+            ("nbsp-before-hash", f'\u00a0#X="{secret_val}\n'),
+            ("nbsp-before-equals", f"KEY\u00a0={secret_val}\n"),
+            ("equals-nbsp-path", f"PHOTOPRISM_STORAGE_PATH=\u00a0/srv/{secret_val}\n"),
+            ("ideographic-space-key", f"PHOTOPRISM_STORAGE_PATH\u3000=/srv/{secret_val}\n"),
+            ("auth-secret-chained-empty", 'PHOTOPRISM_AUTH_SECRET="" ""\n'),
+            ("dquote-escaped-quote", f'PHOTOPRISM_SITE_CAPTION="My \\"{secret_val}\\" Photos"\n'),
+            ("unquoted-double-backslash", f"PHOTOPRISM_SITE_DESCRIPTION={secret_val} \\\\\n"),
+            ("dquote-backslash", f'PHOTOPRISM_SITE_CAPTION="{secret_val}\\n"\n'),
+            ("unquoted-dollar", f"PHOTOPRISM_SITE_CAPTION=$HOME_{secret_val}\n"),
+            ("dquote-dollar", f'PHOTOPRISM_SITE_CAPTION="$HOME_{secret_val}"\n'),
+            ("unquoted-backtick", f"PHOTOPRISM_SITE_CAPTION=`{secret_val}`\n"),
+            ("bare-cr", f"PHOTOPRISM_WORKERS=2\r{secret_val}\n"),
+            ("control-x1f", f"PHOTOPRISM_STORAGE_PATH=\x1f{secret_val}\n"),
+            ("utf8-bom", f"\ufeffPHOTOPRISM_WORKERS=2\n"),
+            ("leading-space-key", f" PHOTOPRISM_WORKERS={secret_val}\n"),
+            ("space-before-eq", f"PHOTOPRISM_WORKERS ={secret_val}\n"),
+            ("space-after-eq", f"PHOTOPRISM_WORKERS= {secret_val}\n"),
+            ("trailing-space-unquoted", f"PHOTOPRISM_WORKERS={secret_val} \n"),
+            ("dup-managed-http-host", "PHOTOPRISM_HTTP_HOST=127.0.0.1\nPHOTOPRISM_HTTP_HOST=0.0.0.0\n"),
+            ("dup-managed-storage", f"PHOTOPRISM_STORAGE_PATH={self.root / 'srv/a'}\nPHOTOPRISM_STORAGE_PATH=\n"),
+            ("dup-managed-auth-secret", f"PHOTOPRISM_AUTH_SECRET={secret_val}a\nPHOTOPRISM_AUTH_SECRET={secret_val}b\n"),
+        ]
+        for label, content in bad_env_cases:
+            with self.subTest(bad_env=label):
+                self.env_file.write_text(content, encoding="utf-8")
+                (self.root / "commands.jsonl").unlink(missing_ok=True)
+                res = self.run_script("install", TEST_VERSION="261007-65faaae5d")
+                self.assertNotEqual(res.returncode, 0, f"installer must refuse {label}")
+                self.assertRegex(res.stderr, r"line \d+")
+                self.assertNotIn(secret_val, res.stdout + res.stderr)
+                cmds = (self.root / "commands.jsonl").read_text() if (self.root / "commands.jsonl").exists() else ""
+                self.assertNotIn('"apt-get"', cmds)
+                self.assertFalse(self.app_dir.exists())
+
+        # Empty quoted PHOTOPRISM_AUTH_SECRET="" is valid in the strict subset, treated as unset by
+        # the rewriter (which generates a fresh 64-char secret), and ';' comments are preserved.
+        self.env_file.write_text(
+            "; operator note\n"
+            'PHOTOPRISM_AUTH_SECRET=""\n'
+            'PHOTOPRISM_SITE_CAPTION="Family Album"\n'
+            "PHOTOPRISM_SITE_AUTHOR='Jane Doe'\n"
+            "PHOTOPRISM_WORKERS=3\n",
+            encoding="utf-8",
+        )
+        res_ok = self.run_script("install", TEST_VERSION="261007-65faaae5d")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        cfg = self.parse_env_file()
+        self.assertEqual(len(cfg["PHOTOPRISM_AUTH_SECRET"]), 64)
+        self.assertEqual(cfg["PHOTOPRISM_WORKERS"], "3")
+        rewritten = self.env_file.read_text(encoding="utf-8")
+        self.assertIn("; operator note", rewritten)
+        self.assertIn('PHOTOPRISM_SITE_CAPTION="Family Album"', rewritten)
+        self.assertIn("PHOTOPRISM_SITE_AUTHOR='Jane Doe'", rewritten)
+
+    def test_r9_live_listener_verification_and_rollback(self):
+        # 1. Wildcard bind on APP_PORT owned by photoprism fails and rolls back fresh install.
+        for label, ss_line in [
+            ("ipv4-wildcard", 'LISTEN 0 4096 0.0.0.0:8406 0.0.0.0:* users:(("photoprism",pid=4321,fd=7))'),
+            ("star-wildcard", 'LISTEN 0 4096 *:8406 *:* users:(("photoprism",pid=4321,fd=7))'),
+            ("ipv6-wildcard", 'LISTEN 0 4096 [::]:8406 [::]:* users:(("photoprism",pid=4321,fd=7))'),
+            ("wrong-ip", 'LISTEN 0 4096 192.168.1.10:8406 0.0.0.0:* users:(("photoprism",pid=4321,fd=7))'),
+        ]:
+            with self.subTest(bad_listener=label):
+                self._reset_install_state()
+                res = self.run_script(
+                    "install",
+                    TEST_VERSION="261007-65faaae5d",
+                    TEST_MIGRATE_NO_INIT_FILES="1",
+                    TEST_SS_OUTPUT=ss_line,
+                )
+                self.assertNotEqual(res.returncode, 0, f"expected listener failure for {label}")
+                self.assertIn("live listener", res.stderr.lower())
+                self.assertFalse(self.app_dir.exists())
+                self.assertFalse(self.lock_file.exists())
+
+        # 2. PhotoPrism unexpectedly bound on default port 2342 when APP_PORT=8406 fails and rolls back an update.
+        self._reset_install_state()
+        res_v1 = self.run_script("install", TEST_VERSION="261007-65faaae5d")
+        self.assertEqual(res_v1.returncode, 0, res_v1.stdout + res_v1.stderr)
+        self.assertEqual((self.app_dir / ".af-version").read_text().strip(), "261007-65faaae5d")
+
+        res_v2_bad2342 = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            TEST_VERSION="261029-963b58c50",
+            TEST_SS_PORT_2342_OUTPUT='LISTEN 0 4096 0.0.0.0:2342 0.0.0.0:* users:(("photoprism",pid=4321,fd=8))',
+        )
+        self.assertNotEqual(res_v2_bad2342.returncode, 0)
+        self.assertIn("2342", res_v2_bad2342.stderr)
+        self.assertEqual((self.app_dir / ".af-version").read_text().strip(), "261007-65faaae5d")
+
+        # 3. Unrelated process on 0.0.0.0:2342 is ignored while photoprism listens cleanly on 127.0.0.1:8406.
+        res_v2_other2342 = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            TEST_VERSION="261029-963b58c50",
+            TEST_SS_PORT_2342_OUTPUT='LISTEN 0 4096 0.0.0.0:2342 0.0.0.0:* users:(("otherapp",pid=9999,fd=5))',
+        )
+        self.assertEqual(res_v2_other2342.returncode, 0, res_v2_other2342.stdout + res_v2_other2342.stderr)
+        self.assertEqual((self.app_dir / ".af-version").read_text().strip(), "261029-963b58c50")
+
+        # 3b. A foreign process that is also named "photoprism" (not MainPID, not in the unit's cgroup)
+        # on 0.0.0.0:2342 is ignored too: ownership is MainPID/cgroup only.
+        res_foreign_pp = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="reinstall",
+            TEST_VERSION="261029-963b58c50",
+            TEST_SS_PORT_2342_OUTPUT='LISTEN 0 4096 0.0.0.0:2342 0.0.0.0:* users:(("photoprism",pid=2147480000,fd=5))',
+        )
+        self.assertEqual(res_foreign_pp.returncode, 0, res_foreign_pp.stdout + res_foreign_pp.stderr)
+        self.assertNotIn("live listener", res_foreign_pp.stderr.lower())
+
+        # 4. When 'ss' is unavailable in PATH, installer warns and succeeds.
+        no_ss_bin = self.root / "no-ss-bin"
+        no_ss_bin.mkdir(parents=True, exist_ok=True)
+        for src_dir in (self.root / "mock-bin", Path("/usr/local/bin"), Path("/usr/bin"), Path("/bin")):
+            if not src_dir.is_dir():
+                continue
+            for entry in src_dir.iterdir():
+                if entry.name == "ss":
+                    continue
+                dst = no_ss_bin / entry.name
+                if not dst.exists() and not dst.is_symlink():
+                    try:
+                        dst.symlink_to(entry)
+                    except OSError:
+                        pass
+        res_no_ss = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="reinstall",
+            TEST_VERSION="261029-963b58c50",
+            PATH=str(no_ss_bin),
+        )
+        self.assertEqual(res_no_ss.returncode, 0, res_no_ss.stdout + res_no_ss.stderr)
+        self.assertIn("Skipping live listener verification", res_no_ss.stderr)
+
+    def test_r9_remover_strict_env_parser(self):
+        etc_dir = self.root / "etc/photoprism"
+        etc_dir.mkdir(parents=True, exist_ok=True)
+        etc_dir.chmod(0o750)
+        ext_import = self.root / "srv/r9-ext-import"
+        ext_import.mkdir(parents=True, exist_ok=True)
+        secret_tok = "NeverLogRemoverStrictSecret88"
+
+        self.env_file.write_text(
+            f"; PHOTOPRISM_STORAGE_PATH={self.root / 'srv/semicolon-commented'}\n"
+            f"PHOTOPRISM_STORAGE_PATH\u00a0={self.root / 'srv/nbsp-key-ignored'}\n"
+            f'PHOTOPRISM_ORIGINALS_PATH="{self.root / "srv/chained-ignored"}"\' {secret_tok}\n'
+            f"PHOTOPRISM_IMPORT_PATH={ext_import}\n",
+            encoding="utf-8",
+        )
+        rem = self.run_script("remove", DELETE_DATA="true")
+        self.assertEqual(rem.returncode, 0, rem.stdout + rem.stderr)
+        self.assertIn(f"PHOTOPRISM_IMPORT_PATH={ext_import}", rem.stdout)
+        self.assertNotIn("semicolon-commented", rem.stdout)
+        self.assertNotIn("nbsp-key-ignored", rem.stdout)
+        self.assertNotIn("chained-ignored", rem.stdout)
+        self.assertNotIn(secret_tok, rem.stdout + rem.stderr)
+        self.assertIn("Ignoring unsupported syntax", rem.stdout)
+        self.assertIn("Could not fully determine external PhotoPrism paths", rem.stdout + rem.stderr)
+
+    def test_r9_rollback_non_regular_created_dirs_and_preexisting_dir_files(self):
+        # 1. Opus N3: when created-dirs.txt is replaced by a directory or a symlink, rollback must
+        # NOT purge the newly created photoprism user and must NOT follow the symlink.
+        for mode in ("dir", "symlink"):
+            with self.subTest(corrupt_created_dirs=mode):
+                self._reset_install_state()
+                victim_dir = self.root / "srv/should-not-rmdir"
+                victim_dir.mkdir(parents=True, exist_ok=True)
+                sym_target = self.root / "srv/fake-created-dirs.txt"
+                sym_target.write_text(f"{victim_dir}\n", encoding="utf-8")
+                res = self.run_script(
+                    "install",
+                    TEST_VERSION="261007-65faaae5d",
+                    TEST_FAILURE="readiness",
+                    TEST_MIGRATE_NO_INIT_FILES="1",
+                    TEST_MIGRATE_CORRUPT_CREATED_DIRS=mode,
+                    TEST_MIGRATE_CORRUPT_TARGET=str(sym_target),
+                )
+                self.assertNotEqual(res.returncode, 0)
+                cmds = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+                self.assertTrue(any(c[0] == "useradd" and c[-1] == "photoprism" for c in cmds))
+                self.assertFalse(any(c[0] in ("userdel", "groupdel") for c in cmds), cmds)
+                self.assertTrue((self.root / "users/photoprism").exists())
+                self.assertTrue(victim_dir.is_dir(), "rollback must not follow symlinked created-dirs.txt")
+                self.assertIn("Keeping the 'photoprism' system user", res.stderr)
+                self.assertFalse(self.lock_file.exists())
+
+        # 2. Opus N5 (Item 7): when the photoprism user did NOT exist before, /var/lib/photoprism/storage
+        # and storage/cache ALREADY existed, migrate writes storage/serial and storage/cache/.ppignore
+        # into those pre-existing directories, and readiness fails: rollback must keep the newly created
+        # photoprism user so those files are NOT left owned by a purged UID.
+        self._reset_install_state()
+        (self.data_dir / "storage/cache").mkdir(parents=True, exist_ok=True)
+        res_pre = self.run_script(
+            "install",
+            TEST_VERSION="261007-65faaae5d",
+            TEST_FAILURE="readiness",
+        )
+        self.assertNotEqual(res_pre.returncode, 0)
+        cmds_pre = [json.loads(line) for line in (self.root / "commands.jsonl").read_text().splitlines()]
+        self.assertTrue(any(c[0] == "useradd" and c[-1] == "photoprism" for c in cmds_pre))
+        self.assertFalse(
+            any(c[0] in ("userdel", "groupdel") for c in cmds_pre),
+            f"must not purge newly created user while files remain in pre-existing dir: {cmds_pre}",
+        )
+        self.assertTrue((self.root / "users/photoprism").exists())
+        self.assertTrue((self.data_dir / "storage/serial").is_file())
+        self.assertTrue((self.data_dir / "storage/cache/.ppignore").is_file())
+        self.assertIn("Keeping the 'photoprism' system user", res_pre.stderr)
+        # Newly created empty sibling dirs and app/unit/env/DB are still cleaned up.
+        for empty_sub in ("originals", "import", "storage/backup", "storage/users", "storage/sidecar"):
+            self.assertFalse((self.data_dir / empty_sub).exists(), f"{empty_sub} should be removed")
+        self.assertFalse(self.app_dir.exists())
+        self.assertFalse(self.unit_file.exists())
+        self.assertFalse(self.env_file.exists())
+        self.assertFalse(self.db_file.exists())
+        self.assertFalse(self.lock_file.exists())
+
+    def test_r9_app_tree_permissions_under_umask_077_and_after_rollback(self):
+        # Real-VM finding: under common.sh's umask 077, tar --no-same-permissions can leave extracted
+        # directories 0700 root:root (causing systemd 203/EXEC). Build tarballs with deliberately
+        # restrictive 0700/0600 member modes and verify every directory on the path to the binary and
+        # every runtime file PhotoPrism reads is traversable/readable (and stays so after rollback).
+        self.build_release_tarball("261007-65faaae5d", "amd64", restrictive_modes=True)
+        self.build_release_tarball("261029-963b58c50", "amd64", restrictive_modes=True)
+
+        def assert_runtime_tree_modes(expected_version: str):
+            self.assertEqual((self.app_dir / ".af-version").read_text().strip(), expected_version)
+            for rel_dir in (".", "bin", "lib", "assets", "assets/static"):
+                p = self.app_dir / rel_dir
+                self.assertTrue(p.is_dir() and not p.is_symlink(), f"missing dir {p}")
+                mode = p.stat().st_mode & 0o7777
+                self.assertEqual(mode & 0o005, 0o005, f"dir {p} must be o+rx (got {oct(mode)})")
+                self.assertEqual(mode & 0o022, 0, f"dir {p} must not be go+w (got {oct(mode)})")
+                self.assertEqual(mode & 0o6000, 0, f"dir {p} must not be suid/sgid (got {oct(mode)})")
+
+            bin_mode = (self.app_dir / "bin/photoprism").stat().st_mode & 0o7777
+            self.assertEqual(bin_mode, 0o755, f"bin/photoprism must be 0755 (got {oct(bin_mode)})")
+
+            for rel_file in (
+                "lib/libtensorflow.so.2.18.0",
+                "lib/libonnxruntime.so.1.20.0",
+                "assets/static/index.html",
+                ".af-defaults.yml",
+            ):
+                f = self.app_dir / rel_file
+                self.assertTrue(f.is_file() and not f.is_symlink(), f"missing file {f}")
+                fmode = f.stat().st_mode & 0o7777
+                self.assertEqual(fmode & 0o004, 0o004, f"file {f} must be o+r (got {oct(fmode)})")
+                self.assertEqual(fmode & 0o022, 0, f"file {f} must not be go+w (got {oct(fmode)})")
+                self.assertEqual(fmode & 0o6000, 0, f"file {f} must not be suid/sgid (got {oct(fmode)})")
+
+            for rel_data in (
+                ".",
+                "storage",
+                "storage/cache",
+                "storage/config",
+                "storage/sidecar",
+                "storage/albums",
+                "storage/backup",
+                "storage/users",
+                "originals",
+                "import",
+            ):
+                d = self.data_dir / rel_data
+                self.assertTrue(d.is_dir(), f"missing data dir {d}")
+                dmode = d.stat().st_mode & 0o777
+                self.assertEqual(dmode, 0o750, f"data dir {d} must be 0750 (got {oct(dmode)})")
+
+        res_fresh = self.run_script("install", TEST_VERSION="261007-65faaae5d")
+        self.assertEqual(res_fresh.returncode, 0, res_fresh.stdout + res_fresh.stderr)
+        assert_runtime_tree_modes("261007-65faaae5d")
+
+        # Update to v2 fails readiness and rolls back to v1; restored tree must retain traversable/readable modes.
+        res_rollback = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            TEST_VERSION="261029-963b58c50",
+            TEST_FAILURE="readiness",
+        )
+        self.assertNotEqual(res_rollback.returncode, 0)
+        assert_runtime_tree_modes("261007-65faaae5d")
+
+
+class PhotoPrismCatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "photoprism")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
 
 
 if __name__ == "__main__":
