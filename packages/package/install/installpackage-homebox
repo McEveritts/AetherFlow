@@ -17,7 +17,8 @@ CALLER_AF_PASS="${AF_PASS:-}"
 # Immediately drop exported password overrides before sourcing common.sh.
 unset AF_CONFIG_PASS AF_PASS
 _AF_MASTER_CREDS_PREEXISTED=0
-_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-$_AF_DEFAULT_PRIMARY_CREDS_FILE}"
 if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
     _AF_MASTER_CREDS_PREEXISTED=1
 elif [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" ]]; then
@@ -29,7 +30,7 @@ elif [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" ]]; then
     done
     unset _af_cred_candidate
 fi
-unset _AF_PRIMARY_CREDS_FILE
+unset _AF_PRIMARY_CREDS_FILE _AF_DEFAULT_PRIMARY_CREDS_FILE
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
@@ -70,8 +71,13 @@ UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 
 GITHUB_REPOSITORY="sysadminsmedia/homebox"
 HOMEBOX_FALLBACK_VERSION="0.27.1"
+HOMEBOX_STABLE_VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
+HOMEBOX_NIGHTLY_VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
+HOMEBOX_NIGHTLY_TAG_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
+export AF_VERSION_SCHEME=semver
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -85,6 +91,7 @@ if ! declare -F af_logged >/dev/null 2>&1; then
 fi
 
 require_root
+UPDATE_CHANNEL="$(af_update_channel)"
 
 # --- Safe O_NOFOLLOW filesystem, process & network helpers ---
 
@@ -1099,17 +1106,41 @@ case "$AF_PACKAGE_ACTION" in
         ;;
 esac
 
+# FINDINGS #10: HomeBox uses comparable SemVer versions across Stable and Nightly
+# (comparable_with_stable=true), so a channel switch never needs to bypass
+# downgrade protection. Keep AF_CHANNEL_SWITCH=1 only for the documented
+# catalog-withdrawal Reinstall exception (docs/marketplace.md "Reinstall
+# (Repair)"): AF_PACKAGE_ACTION=reinstall moving a Nightly build to Stable.
+ORIGINAL_CHANNEL_SWITCH="${AF_CHANNEL_SWITCH:-0}"
+if [[ "${AF_CHANNEL_SWITCH:-0}" == "1" ]]; then
+    if [[ "$AF_PACKAGE_ACTION" != "reinstall" || "$UPDATE_CHANNEL" != "stable" ]]; then
+        export AF_CHANNEL_SWITCH=0
+    fi
+fi
+
 if [[ ! "$READINESS_ATTEMPTS" =~ ^[0-9]+$ ]] || (( 10#$READINESS_ATTEMPTS < 1 || 10#$READINESS_ATTEMPTS > 300 )); then
     print_error "AF_READINESS_ATTEMPTS must be an integer between 1 and 300 (got: ${READINESS_ATTEMPTS})."
     exit 1
 fi
 READINESS_ATTEMPTS="$((10#$READINESS_ATTEMPTS))"
 
+TARGET_CLEAN=""
 if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
-    TARGET_CLEAN="${AF_TARGET_VERSION#[vV]}"
-    if [[ -z "$TARGET_CLEAN" || ! "$TARGET_CLEAN" =~ ^[0-9]+(\.[0-9]+)+([-.][0-9A-Za-z.]+)?$ ]]; then
-        print_error "Invalid AF_TARGET_VERSION for ${APP_LABEL}: ${AF_TARGET_VERSION}"
+    if [[ "${AF_TARGET_VERSION}" =~ [[:space:][:cntrl:]] ]]; then
+        print_error "Invalid AF_TARGET_VERSION for ${APP_LABEL} (channel=${UPDATE_CHANNEL}): ${AF_TARGET_VERSION@Q}"
         exit 1
+    fi
+    TARGET_CLEAN="$(af_strip_version_prefix "${AF_TARGET_VERSION}")"
+    if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+        if [[ -z "$TARGET_CLEAN" || ! "$TARGET_CLEAN" =~ $HOMEBOX_NIGHTLY_VERSION_RE || "$TARGET_CLEAN" == *..* ]]; then
+            print_error "Invalid AF_TARGET_VERSION for ${APP_LABEL} (channel=${UPDATE_CHANNEL}): ${AF_TARGET_VERSION@Q}"
+            exit 1
+        fi
+    else
+        if [[ -z "$TARGET_CLEAN" || ! "$TARGET_CLEAN" =~ $HOMEBOX_STABLE_VERSION_RE || "$TARGET_CLEAN" == *..* ]]; then
+            print_error "Invalid AF_TARGET_VERSION for ${APP_LABEL} (channel=${UPDATE_CHANNEL}): ${AF_TARGET_VERSION@Q}"
+            exit 1
+        fi
     fi
 fi
 
@@ -1696,16 +1727,31 @@ else
     unset CALLER_CONFIG_USER CALLER_MASTER_USER CALLER_MASTER_PASS CALLER_CONFIG_PASS CALLER_AF_PASS LOADED_MASTER_USER LOADED_MASTER_PASS ADMIN_PASS
 fi
 
-log_info "Starting ${AF_PACKAGE_ACTION} for ${PACKAGE_NAME} (${HOMEBOX_ARCH}, ${BIND_HOST}:${APP_PORT})..."
+log_info "Starting ${AF_PACKAGE_ACTION} for ${PACKAGE_NAME} (${HOMEBOX_ARCH}, channel=${UPDATE_CHANNEL}, ${BIND_HOST}:${APP_PORT})..."
 if has_lock "$PACKAGE_NAME" || [[ "$ENV_EXISTED" -eq 1 || "$DB_EXISTED" -eq 1 ]]; then
     log_info "Existing ${APP_LABEL} installation or retained state detected; database, attachments, configuration, and API key pepper will be preserved."
 fi
 
-report_progress 10 "Installing ${APP_LABEL} dependencies..."
-DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar ca-certificates openssl python3
+# Defer apt-get until AFTER release resolution and the SemVer no-downgrade check
+# whenever curl and python3 are already available, so no-target channel-switch
+# downgrades (FINDINGS #10) and bad release metadata fail before any host change.
+PREREQS_INSTALLED=0
+homebox_install_prereqs() {
+    [[ "${PREREQS_INSTALLED:-0}" -eq 1 ]] && return 0
+    report_progress 10 "Installing ${APP_LABEL} dependencies..."
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl tar ca-certificates openssl python3
+    PREREQS_INSTALLED=1
+}
+# The HTTPS release lookups below also need the system CA bundle: install
+# prerequisites early when it is missing, as before the deferral.
+if ! command -v curl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 \
+    || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    homebox_install_prereqs
+fi
 
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
 if [[ -L "$SCRATCH_ROOT" || ( -e "$SCRATCH_ROOT" && ! -d "$SCRATCH_ROOT" ) ]]; then
     print_error "Refusing symlinked or non-directory scratch path: ${SCRATCH_ROOT}"
     exit 1
@@ -1747,23 +1793,6 @@ if ! LC_ALL=C check_disk_space "$(dirname "$APP_CONFIG_DIR")" 16; then
     print_error "Insufficient disk space for ${APP_LABEL} configuration directory in $(dirname "$APP_CONFIG_DIR")"
     exit 1
 fi
-
-report_progress 25 "Resolving ${APP_LABEL} release (${HOMEBOX_ARCH})..."
-HOMEBOX_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "${HOMEBOX_FALLBACK_VERSION}" "true")"
-if [[ ! "$HOMEBOX_VERSION" =~ ^[0-9]+(\.[0-9]+)+([+-][0-9A-Za-z._-]+)?$ ]]; then
-    print_error "Invalid ${APP_LABEL} version resolved: ${HOMEBOX_VERSION:-empty}"
-    exit 1
-fi
-
-# Enforce downgrade protection before stopping the running service or modifying state.
-if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
-    write_app_version "${APP_INSTALL_DIR}/.af-version" "$HOMEBOX_VERSION" --check
-fi
-
-HOMEBOX_TAG="v${HOMEBOX_VERSION}"
-HOMEBOX_ASSET="homebox_Linux_${HOMEBOX_ARCH}.tar.gz"
-HOMEBOX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${HOMEBOX_TAG}/${HOMEBOX_ASSET}"
-HOMEBOX_CHECKSUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${HOMEBOX_TAG}/checksums.txt"
 
 WORK_DIR=""
 STAGED_TAR=""
@@ -1831,34 +1860,131 @@ homebox_post_stage_exit() {
     rollback_app_archive_update "$status"
 }
 
+trap 'homebox_pre_stage_exit $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 WORK_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-work-XXXXXX")"
 chmod 0700 "$WORK_DIR"
 DOWNLOAD_DIR="${WORK_DIR}/dl"
 mkdir -m 0700 "$DOWNLOAD_DIR"
-TMP_TAR="${DOWNLOAD_DIR}/${HOMEBOX_ASSET}"
-trap 'homebox_pre_stage_exit $?' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
-report_progress 35 "Fetching ${APP_LABEL} ${HOMEBOX_VERSION} checksum metadata..."
+HOMEBOX_ASSET="homebox_Linux_${HOMEBOX_ARCH}.tar.gz"
 # Store GitHub release JSON in a private temp file (never argv/env) to avoid E2BIG on large responses.
-RELEASE_JSON_FILE="${WORK_DIR}/release.json"
-API_SHA256=""
-if af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 30 \
-    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${HOMEBOX_TAG}" -o "$RELEASE_JSON_FILE"; then
-    if [[ -s "$RELEASE_JSON_FILE" ]]; then
-        if ! API_SHA256="$(python3 -I - "$RELEASE_JSON_FILE" "$HOMEBOX_URL" "$HOMEBOX_ASSET" <<'PYEOF'
+HOMEBOX_RELEASE_JSON_FILE="${WORK_DIR}/release.json"
+HAVE_RELEASE_JSON=0
+
+report_progress 25 "Resolving ${APP_LABEL} release (${HOMEBOX_ARCH}, channel=${UPDATE_CHANNEL})..."
+if [[ "$UPDATE_CHANNEL" == "nightly" ]]; then
+    if [[ -n "$TARGET_CLEAN" ]]; then
+        HOMEBOX_VERSION="$TARGET_CLEAN"
+    else
+        # Run as a plain statement (never inside if/!/&&/||) so set -e stays active inside the helper,
+        # and scope its temporary directory to WORK_DIR so EXIT cleanup always covers it.
+        TMPDIR="$WORK_DIR" af_github_latest_release_json "${GITHUB_REPOSITORY}" "${HOMEBOX_NIGHTLY_TAG_PATTERN}" > "$HOMEBOX_RELEASE_JSON_FILE"
+        if [[ ! -s "$HOMEBOX_RELEASE_JSON_FILE" ]]; then
+            print_error "Failed to discover latest ${APP_LABEL} nightly release from ${GITHUB_REPOSITORY}."
+            exit 1
+        fi
+        HAVE_RELEASE_JSON=1
+        if ! HOMEBOX_VERSION="$(python3 -I - "$HOMEBOX_RELEASE_JSON_FILE" "$HOMEBOX_ASSET" "$HOMEBOX_NIGHTLY_TAG_PATTERN" <<'PYEOF'
 import json, re, sys
 
-json_path, url, name = sys.argv[1:4]
+json_path, want_asset, tag_pat = sys.argv[1:4]
+tag_re = re.compile(tag_pat)
+with open(json_path, "r", encoding="utf-8", errors="replace") as fh:
+    rel = json.load(fh)
+if not isinstance(rel, dict):
+    raise SystemExit("Unexpected GitHub release metadata JSON structure")
+if rel.get("draft"):
+    raise SystemExit("Refusing draft HomeBox release")
+tag = str(rel.get("tag_name") or "").strip()
+if not tag_re.fullmatch(tag) or ".." in tag:
+    raise SystemExit(f"Invalid HomeBox nightly release tag: {tag}")
+assets = rel.get("assets") or []
+if not isinstance(assets, list):
+    raise SystemExit("Unexpected GitHub release assets structure")
+asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == want_asset), None)
+if asset is None:
+    raise SystemExit(f"HomeBox release {tag} is missing asset {want_asset}")
+print(tag.lstrip("vV"))
+PYEOF
+        )"; then
+            print_error "Invalid or incomplete ${APP_LABEL} nightly release metadata from ${GITHUB_REPOSITORY}."
+            exit 1
+        fi
+    fi
+    if [[ ! "$HOMEBOX_VERSION" =~ $HOMEBOX_NIGHTLY_VERSION_RE || "$HOMEBOX_VERSION" == *..* ]]; then
+        print_error "Invalid ${APP_LABEL} nightly version resolved: ${HOMEBOX_VERSION:-empty}"
+        exit 1
+    fi
+else
+    if [[ -n "$TARGET_CLEAN" ]]; then
+        HOMEBOX_VERSION="$TARGET_CLEAN"
+    else
+        HOMEBOX_VERSION="$(github_latest_tag "${GITHUB_REPOSITORY}" "${HOMEBOX_FALLBACK_VERSION}" "true")"
+    fi
+    if [[ ! "$HOMEBOX_VERSION" =~ $HOMEBOX_STABLE_VERSION_RE || "$HOMEBOX_VERSION" == *..* ]]; then
+        print_error "Invalid ${APP_LABEL} version resolved: ${HOMEBOX_VERSION:-empty}"
+        exit 1
+    fi
+fi
+
+homebox_check_no_downgrade() {
+    local candidate_ver="$1"
+    if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version" ]]; then
+        if ! write_app_version "${APP_INSTALL_DIR}/.af-version" "$candidate_ver" --check; then
+            if [[ "${ORIGINAL_CHANNEL_SWITCH:-0}" == "1" ]]; then
+                print_error "Refusing channel-switch downgrade to ${candidate_ver}: ${APP_LABEL} SQLite migrations are forward-only. Wait for a strictly newer Stable release, or uninstall and install on Stable (see docs/marketplace.md 'Returning to Stable immediately')."
+            fi
+            exit 1
+        fi
+    fi
+}
+
+# Enforce downgrade protection BEFORE apt-get, downloads, or stopping the running service.
+homebox_check_no_downgrade "$HOMEBOX_VERSION"
+
+# Now that version resolution and SemVer downgrade checks have passed, ensure
+# runtime prerequisites (curl, tar, ca-certificates, openssl, python3) are installed.
+homebox_install_prereqs
+
+HOMEBOX_TAG="v${HOMEBOX_VERSION}"
+HOMEBOX_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${HOMEBOX_TAG}/${HOMEBOX_ASSET}"
+HOMEBOX_CHECKSUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${HOMEBOX_TAG}/checksums.txt"
+TMP_TAR="${DOWNLOAD_DIR}/${HOMEBOX_ASSET}"
+
+report_progress 35 "Fetching ${APP_LABEL} ${HOMEBOX_VERSION} checksum metadata..."
+API_SHA256=""
+if [[ "$HAVE_RELEASE_JSON" -ne 1 ]]; then
+    if af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 30 \
+        "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${HOMEBOX_TAG}" -o "$HOMEBOX_RELEASE_JSON_FILE"; then
+        [[ -s "$HOMEBOX_RELEASE_JSON_FILE" ]] && HAVE_RELEASE_JSON=1
+    fi
+fi
+if [[ "$HAVE_RELEASE_JSON" -eq 1 && -s "$HOMEBOX_RELEASE_JSON_FILE" ]]; then
+    if ! API_SHA256="$(python3 -I - "$HOMEBOX_RELEASE_JSON_FILE" "$HOMEBOX_URL" "$HOMEBOX_ASSET" "$HOMEBOX_TAG" <<'PYEOF'
+import json, re, sys
+
+json_path, url, name, expected_tag = sys.argv[1:5]
 with open(json_path, "r", encoding="utf-8", errors="replace") as fh:
     release = json.load(fh)
 if not isinstance(release, dict):
     raise SystemExit("Unexpected GitHub release metadata JSON structure")
-for asset in release.get("assets", []):
+if release.get("draft"):
+    raise SystemExit("Refusing draft GitHub release")
+tag = release.get("tag_name")
+if not isinstance(tag, str) or tag.strip() != expected_tag:
+    raise SystemExit(f"GitHub release tag mismatch: expected {expected_tag}, got {tag!r}")
+assets = release.get("assets")
+if not isinstance(assets, list):
+    raise SystemExit("Unexpected GitHub release assets structure")
+for asset in assets:
     if not isinstance(asset, dict):
         continue
     if asset.get("browser_download_url") == url or asset.get("name") == name:
+        dl_url = asset.get("browser_download_url")
+        if not isinstance(dl_url, str) or dl_url != url:
+            raise SystemExit(f"Unexpected asset download URL for {name}: {dl_url!r}")
         digest = asset.get("digest") or ""
         if digest:
             if not isinstance(digest, str) or not digest.startswith("sha256:"):
@@ -1869,11 +1995,15 @@ for asset in release.get("assets", []):
             print(val)
         break
 PYEOF
-        )"; then
-            print_error "Failed to parse GitHub release metadata for ${HOMEBOX_TAG}."
-            exit 1
-        fi
+    )"; then
+        print_error "Failed to parse GitHub release metadata for ${HOMEBOX_TAG}."
+        exit 1
     fi
+fi
+
+if [[ "$UPDATE_CHANNEL" == "nightly" && -z "$API_SHA256" ]]; then
+    print_error "Refusing ${APP_LABEL} nightly release ${HOMEBOX_TAG}: missing GitHub release asset SHA-256 digest for ${HOMEBOX_ASSET}."
+    exit 1
 fi
 
 CHECKSUMS_FILE="${WORK_DIR}/checksums.txt"
