@@ -2387,8 +2387,21 @@ youtube_private_port() {
 
     def file(self, relative, content):
         target = self.root / relative
+        # Keep the umask-022 layout pinned in __init__ for anything created here too: operator
+        # sentinels written before an install must not leave a group-writable config dir (PhotoPrism
+        # refuses one) on umask-0002 hosts.
+        missing = []
+        parent = target.parent
+        while not os.path.lexists(parent):
+            missing.append(parent)
+            parent = parent.parent
+        created = not os.path.lexists(target)
         target.parent.mkdir(parents=True, exist_ok=True)
+        for directory in missing:
+            directory.chmod(0o755)
         target.write_text(content)
+        if created:
+            target.chmod(0o644)
         return target
 
     def rewrite(self, text):
