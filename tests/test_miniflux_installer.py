@@ -278,6 +278,21 @@ class MinifluxFixture(InstallerFixture):
             "os.execv(str(root / 'orig-bin/dpkg-query'), ['dpkg-query', *args])\n",
         )
 
+        # pg_lsclusters shim matching fixture PostgreSQL installed state so host /usr/bin/pg_lsclusters never leaks.
+        self._install_shim(
+            "pg_lsclusters",
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "root = pathlib.Path(os.environ['AF_FIXTURE_ROOT'])\n"
+            "if os.environ.get('AF_TEST_PG_ALREADY_INSTALLED') == '1' or (root / 'pg-installed').exists():\n"
+            "    port = os.environ.get('AF_TEST_PG_PORT', '5432')\n"
+            "    status = 'down' if os.environ.get('AF_TEST_PG_DOWN') == '1' else 'online'\n"
+            "    if '-h' not in sys.argv[1:] and '--no-header' not in sys.argv[1:]:\n"
+            "        print('Ver Cluster Port Status Owner Data directory Log file')\n"
+            "    print(f'16 main {port} {status} postgres {root}/var/lib/postgresql/16/main {root}/var/log/postgresql/postgresql-16-main.log')\n"
+            "sys.exit(0)\n",
+        )
+
         # apt-get shim recording packages and tracking postgresql install.
         self._install_shim(
             "apt-get",
