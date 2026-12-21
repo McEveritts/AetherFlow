@@ -23,6 +23,7 @@ from installer_test_helpers import (  # noqa: E402
     replace_paths_once,
     stage_common_sh_into,
 )
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 
 # Cold-path mock driver (dpkg, id, useradd, getent, userdel, groupdel)
@@ -1359,6 +1360,10 @@ class HomeBoxInstallerTests(unittest.TestCase):
             (self.root / sub).mkdir(parents=True, exist_ok=True)
         # Simulate af-runner's root-only 0700 AF_JOB_SCRATCH_ROOT.
         (self.root / "var/tmp/aetherflow-scratch").chmod(0o700)
+        # The installers run apt-get early when the (root-mapped) system CA bundle is missing.
+        ca_bundle = self.root / "etc/ssl/certs/ca-certificates.crt"
+        ca_bundle.parent.mkdir(parents=True, exist_ok=True)
+        ca_bundle.write_text("# test CA bundle placeholder\n", encoding="utf-8")
 
         # Stage common.sh + lib/*.sh and rebase system paths into disposable root
         self.packages_dir = self.root / "packages"
@@ -3959,6 +3964,31 @@ class HomeBoxInstallerTests(unittest.TestCase):
                     p.kill()
                     p.wait(timeout=5)
                 shutil.rmtree(self.root / "proc" / str(p.pid), ignore_errors=True)
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        installer_src = (ROOT / "packages/package/install/installpackage-homebox").read_text(encoding="utf-8")
+        remover_src = (ROOT / "packages/package/remove/removepackage-homebox").read_text(encoding="utf-8")
+        for label, src in (("installpackage-homebox", installer_src), ("removepackage-homebox", remover_src)):
+            for forbidden in (":-/" + "var/log/aetherflow", ":-/" + "var/lib/aetherflow", ":-/" + "var/tmp"):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
+class HomeBoxCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("homebox")
 
 
 if __name__ == "__main__":
