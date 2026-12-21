@@ -13,11 +13,12 @@ CALLER_MASTER_USER="${MASTER_USER:-}"
 CALLER_MASTER_PASS="${MASTER_PASS:-}"
 CALLER_CONFIG_PASS="${AF_CONFIG_PASS:-}"
 _AF_MASTER_CREDS_PREEXISTED=0
-_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-$_AF_DEFAULT_PRIMARY_CREDS_FILE}"
 if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
     _AF_MASTER_CREDS_PREEXISTED=1
 fi
-unset _AF_PRIMARY_CREDS_FILE
+unset _AF_PRIMARY_CREDS_FILE _AF_DEFAULT_PRIMARY_CREDS_FILE
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
@@ -50,7 +51,8 @@ GITHUB_REPOSITORY="thomiceli/opengist"
 OPENGIST_FALLBACK_VERSION="1.16.0"
 MIN_OPENGIST_VERSION="1.16.0"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -1919,7 +1921,8 @@ elif [[ "$DB_BACKEND" == "mysql" ]]; then
     fi
 fi
 
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
 if [[ -L "$SCRATCH_ROOT" ]]; then
     print_error "Refusing symlinked scratch directory: ${SCRATCH_ROOT}"
     exit 1
@@ -2070,15 +2073,15 @@ DL_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-dl.XXXXXX")"
 chmod 0700 "$DL_DIR"
 TMP_TAR="${DL_DIR}/${OPENGIST_ASSET}"
 
-RELEASE_JSON_FILE="${WORK_DIR}/release.json"
+OPENGIST_RELEASE_JSON_FILE="${WORK_DIR}/release.json"
 CHECKSUMS_FILE="${WORK_DIR}/checksums.txt"
 
 report_progress 35 "Fetching ${APP_LABEL} ${OPENGIST_VERSION} checksum metadata..."
 API_SHA256=""
 if af_logged_stderr af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 30 \
-    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${OPENGIST_TAG}" -o "$RELEASE_JSON_FILE"; then
-    if [[ -s "$RELEASE_JSON_FILE" ]]; then
-        if ! API_SHA256="$(python3 -I - "$RELEASE_JSON_FILE" "$OPENGIST_URL" "$OPENGIST_ASSET" <<'PYEOF'
+    "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${OPENGIST_TAG}" -o "$OPENGIST_RELEASE_JSON_FILE"; then
+    if [[ -s "$OPENGIST_RELEASE_JSON_FILE" ]]; then
+        if ! API_SHA256="$(python3 -I - "$OPENGIST_RELEASE_JSON_FILE" "$OPENGIST_URL" "$OPENGIST_ASSET" <<'PYEOF'
 import json, re, sys
 
 path, url, name = sys.argv[1:4]
