@@ -60,7 +60,13 @@ KEY_URL="${AF_COLLABORA_KEY_URL:-https://collaboraoffice.com/downloads/gpg/colla
 EXPECTED_KEY_SHA256="${AF_COLLABORA_KEY_SHA256:-b77f959916c0ec2072b72860d80f9c066910d9bddd2f69534b488f4b4d5ca4dd}"
 EXPECTED_KEY_FPR="${AF_COLLABORA_KEY_FPR:-7EB1530818B7683284483B7BD8915E456E7C440E}"
 REPO_URI="${AF_COLLABORA_REPO_URI:-https://www.collaboraoffice.com/repos/CollaboraOnline/CODE-deb}"
-MEMINFO_PATH="${AF_PROC_MEMINFO:-/proc/meminfo}"
+DEFAULT_MEMINFO_PATH="/proc/meminfo"
+if [[ -n "${AF_PROC_ROOT:-}" ]]; then
+    DEFAULT_MEMINFO_PATH="${AF_PROC_ROOT}/meminfo"
+fi
+MEMINFO_PATH="${AF_PROC_MEMINFO:-${DEFAULT_MEMINFO_PATH}}"
+DEFAULT_LOCK_DIR="/install"
+DEFAULT_TMPDIR="/tmp"
 NEXTCLOUD_DIR="/var/www/nextcloud"
 ACTION="${AF_PACKAGE_ACTION:-install}"
 
@@ -72,7 +78,8 @@ LOW_MEM_PRESPAWN_KB=4194304     # 4 GiB threshold for num_prespawn_children=1
 HOST_MEM_TOTAL_KB=0
 LOW_MEM_HOST=false
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-${DEFAULT_LOGFILE}}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -246,7 +253,7 @@ check_collabora_memory() {
 
 check_collabora_memory
 
-mkdir -p "${LOCK_DIR:-/install}"
+mkdir -p "${LOCK_DIR:-${DEFAULT_LOCK_DIR}}"
 validate_config_paths \
     "${APT_KEYRING}" \
     "${APT_SOURCES}" \
@@ -326,7 +333,7 @@ PYEOF
 }
 
 PRE_EXISTING_STATE=false
-RETAINED_RECEIPT="${LOCK_DIR:-/install}/.${PACKAGE_NAME}.retained"
+RETAINED_RECEIPT="${LOCK_DIR:-${DEFAULT_LOCK_DIR}}/.${PACKAGE_NAME}.retained"
 if declare -F retained_lock_path >/dev/null 2>&1; then
     RETAINED_RECEIPT="$(retained_lock_path "${PACKAGE_NAME}")"
 fi
@@ -488,7 +495,7 @@ wait_for_collabora_ready() {
     if [[ ! "${attempts}" =~ ^[1-9][0-9]{0,2}$ ]] || (( attempts > 300 )); then
         attempts=45
     fi
-    local probe_dir="${TMPDIR:-/tmp}" body_file="" http_status=""
+    local probe_dir="${TMPDIR:-${DEFAULT_TMPDIR}}" body_file="" http_status=""
     mkdir -p "${probe_dir}" || return 1
     body_file="$(mktemp "${probe_dir}/af-collabora-ready.XXXXXX")" || return 1
 
@@ -638,7 +645,7 @@ for key in ("wopi_url", "public_wopi_url", "wopi_allowlist", "wopi_callback_url"
 
 configure_nextcloud_integration() {
     local base_domain="$1"
-    local nc_lock="${LOCK_DIR:-/install}/.nextcloud.lock"
+    local nc_lock="${LOCK_DIR:-${DEFAULT_LOCK_DIR}}/.nextcloud.lock"
     local wopi_url="http://127.0.0.1:${APP_PORT}"
 
     # Migrate any legacy receipt out of snapshotted /var/lib/collabora before checking state.
@@ -1772,7 +1779,7 @@ build_collabora_sim_args() {
             fi
         done
     fi
-    if [[ -n "${AF_APT_TARGET_VERSION:-}" && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ]]; then
+    if [[ -n "${AF_APT_TARGET_VERSION:-}" && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ]] || [[ "${AF_CHANNEL_SWITCH:-0}" == "1" ]]; then
         SIM_FINAL_ARGS+=(--allow-downgrades)
     fi
     SIM_FINAL_ARGS+=("${sim_pkgs[@]}" "${sim_extra[@]}")
@@ -2015,7 +2022,7 @@ ADMIN_PASS_INPUT_FILE=""
 GENERATED_ADMIN_PASS=false
 if [[ "${ADMIN_CONSOLE_MODE}" == "enable" && "${ROTATE_ADMIN_PASS}" == true ]]; then
     if [[ "${EXPLICIT_ADMIN_PASS_SET}" == true ]]; then
-        ADMIN_PASS_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-collabora-admin.XXXXXX")"
+        ADMIN_PASS_TMP_DIR="$(mktemp -d "${TMPDIR:-${DEFAULT_TMPDIR}}/af-collabora-admin.XXXXXX")"
         chmod 0700 "${ADMIN_PASS_TMP_DIR}"
         ADMIN_PASS_INPUT_FILE="${ADMIN_PASS_TMP_DIR}/admin-pass.tmp"
         python3 -I -c '
