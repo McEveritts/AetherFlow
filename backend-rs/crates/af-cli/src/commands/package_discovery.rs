@@ -1208,6 +1208,18 @@ fn cli_github_nightly_release_has_verified_host_arch_asset(
                 .iter()
                 .any(|asset| has_sha(asset) && asset_name(asset) == expected)
         }
+        "usememos/memos" => {
+            let memos_arch = match host_arch {
+                "x86_64" | "amd64" => "linux_amd64",
+                "aarch64" | "arm64" => "linux_arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "linux_armv7",
+                _ => return false,
+            };
+            let expected = format!("memos_{version}_{memos_arch}.tar.gz");
+            assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset_name(asset) == expected)
+        }
         "sabnzbd/sabnzbd" => {
             let by_tag = format!("SABnzbd-{tag_name}-src.tar.gz");
             let by_ver = format!("SABnzbd-{version}-src.tar.gz");

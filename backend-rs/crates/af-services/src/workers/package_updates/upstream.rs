@@ -1580,6 +1580,18 @@ fn github_nightly_release_has_verified_host_arch_asset(
                 .iter()
                 .any(|asset| has_sha(asset) && asset.name.trim() == expected)
         }
+        "usememos/memos" => {
+            let memos_arch = match host_arch {
+                "x86_64" | "amd64" => "linux_amd64",
+                "aarch64" | "arm64" => "linux_arm64",
+                "arm" | "armhf" | "armv7" | "armv7l" => "linux_armv7",
+                _ => return false,
+            };
+            let expected = format!("memos_{version}_{memos_arch}.tar.gz");
+            rel.assets
+                .iter()
+                .any(|asset| has_sha(asset) && asset.name.trim() == expected)
+        }
         "sabnzbd/sabnzbd" => {
             let by_tag = format!("SABnzbd-{tag}-src.tar.gz");
             let by_ver = format!("SABnzbd-{version}-src.tar.gz");
@@ -5069,6 +5081,58 @@ mod channel_discovery_fixture_tests {
         .await
         .expect("upsnap nightly discovery should succeed");
         assert_eq!(ver, "5.8.0-beta.0");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn memos_nightly_channel_selects_rc_with_verified_host_arch_tarball() {
+        let discovery = load_selfhosted_gap_discovery_package("memos", "nightly");
+        assert_eq!(discovery.update_source, "github");
+        assert_eq!(discovery.update_repo.to_ascii_lowercase(), "usememos/memos");
+        let spec = discovery
+            .active_channel_spec
+            .as_ref()
+            .expect("memos nightly spec");
+
+        let valid_sha = format!("sha256:{}", "c".repeat(64));
+        let route = format!("/repos/{}/releases", discovery.update_repo);
+        let router = Router::new().route(
+            &route,
+            get(move || {
+                let s = valid_sha.clone();
+                async move {
+                    serde_json::json!([
+                        // A newer RC still being published (no assets yet) must be skipped.
+                        {"tag_name": "v26.13.0-rc.1", "prerelease": true, "draft": false,
+                         "assets": []},
+                        // An RC whose only digested asset is for another arch must be skipped.
+                        {"tag_name": "v26.12.0-rc.2", "prerelease": true, "draft": false,
+                         "assets": [{"name": "memos_26.12.0-rc.2_linux_arm64.tar.gz", "digest": s}]},
+                        {"tag_name": "v26.12.0-rc.1", "prerelease": true, "draft": false,
+                         "assets": [{"name": "memos_26.12.0-rc.1_linux_amd64.tar.gz", "digest": s}]},
+                        {"tag_name": "v26.11.3", "prerelease": false, "draft": false,
+                         "assets": [{"name": "memos_26.11.3_linux_amd64.tar.gz", "digest": s}]}
+                    ])
+                    .to_string()
+                }
+            }),
+        );
+        let (base, server) = start_mock_http(router).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (ver, _, _) = detect_latest_github_release_for_spec_for_arch(
+            &client,
+            &base,
+            &discovery.update_repo,
+            &discovery.update_channel,
+            &spec.tag_pattern,
+            &spec.asset_pattern,
+            &spec.version_scheme,
+            "x86_64",
+        )
+        .await
+        .expect("memos nightly discovery should succeed");
+        assert_eq!(ver, "26.12.0-rc.1");
         server.abort();
     }
 
