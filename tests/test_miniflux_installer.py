@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import sys
 import unittest
@@ -139,6 +140,9 @@ class MinifluxFixture(InstallerFixture):
             "        sys.stderr.write('simulated migration failure\\n')\n"
             "        sys.exit(75)\n"
             "    state['databases'][dbname]['data'] = f'schema-{VERSION}'\n"
+            "    mig_schema = os.environ.get('AF_TEST_MIGRATE_SCHEMA', '')\n"
+            "    if mig_schema:\n"
+            "        state['databases'][dbname].setdefault('schemas', {})[mig_schema] = {'users_table_exists': True, 'users': 0}\n"
             "    state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
             "    sys.exit(0)\n"
             "if '-run-cleanup-tasks' in args:\n"
@@ -148,11 +152,17 @@ class MinifluxFixture(InstallerFixture):
             "    if failure_mode == 'admin-seed':\n"
             "        sys.stderr.write('simulated admin seed failure\\n')\n"
             "        sys.exit(1)\n"
-            "    if failure_mode in ('admin-seed-sigterm', 'admin-seed-sigint', 'admin-seed-sigkill'):\n"
+            "    if failure_mode in ('admin-seed-sigterm', 'admin-seed-sigint', 'admin-seed-sighup', 'admin-seed-sigkill'):\n"
             "        target_pid = int(os.environ['AF_TEST_INSTALLER_PID'])\n"
-            "        sig = signal.SIGTERM if failure_mode == 'admin-seed-sigterm' else (signal.SIGINT if failure_mode == 'admin-seed-sigint' else signal.SIGKILL)\n"
+            "        sig_map = {\n"
+            "            'admin-seed-sigterm': (signal.SIGTERM, 143),\n"
+            "            'admin-seed-sigint': (signal.SIGINT, 130),\n"
+            "            'admin-seed-sighup': (signal.SIGHUP, 129),\n"
+            "            'admin-seed-sigkill': (signal.SIGKILL, 137),\n"
+            "        }\n"
+            "        sig, code = sig_map[failure_mode]\n"
             "        os.kill(target_pid, sig)\n"
-            "        sys.exit(143 if sig == signal.SIGTERM else (130 if sig == signal.SIGINT else 137))\n"
+            "        sys.exit(code)\n"
             "    if cfg.get('CREATE_ADMIN') == '1':\n"
             "        if dbname in state['databases']:\n"
             "            state['databases'][dbname]['users'] = state['databases'][dbname].get('users', 0) + 1\n"
@@ -302,6 +312,9 @@ class MinifluxFixture(InstallerFixture):
             "if op == 'restart' and any('af-miniflux' in a for a in args[1:]) and os.environ.get('AF_TEST_SERVICE_RESTART_FAIL') == '1':\n"
             "    sys.stderr.write('simulated af-miniflux restart failure\\n')\n"
             "    sys.exit(1)\n"
+            "if op == 'daemon-reload' and os.environ.get('AF_TEST_DAEMON_RELOAD_FAIL') == '1' and not (root / 'opt/miniflux').exists():\n"
+            "    sys.stderr.write('simulated systemctl daemon-reload failure\\n')\n"
+            "    sys.exit(1)\n"
             "if op == 'start' and any('postgresql' in a for a in args[1:]) and os.environ.get('AF_TEST_PG_DOWN') == '1':\n"
             "    sys.exit(1)\n"
             "if op == 'is-active' and any('postgresql' in a for a in args[1:]) and os.environ.get('AF_TEST_PG_DOWN') == '1':\n"
@@ -319,6 +332,19 @@ class MinifluxFixture(InstallerFixture):
             "if blocked and target.rstrip('/') == blocked.rstrip('/'):\n"
             "    sys.exit(0)\n"
             "sys.exit(1)\n",
+        )
+
+        # openssl shim delegating to real openssl unless AF_TEST_OPENSSL_RAND_FAIL=1.
+        real_openssl = shutil.which("openssl", path="/usr/bin:/bin") or "/usr/bin/openssl"
+        self._install_shim(
+            "openssl",
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            f"REAL_OPENSSL = {real_openssl!r}\n"
+            "if len(sys.argv) >= 2 and sys.argv[1] == 'rand' and os.environ.get('AF_TEST_OPENSSL_RAND_FAIL') == '1':\n"
+            "    sys.stderr.write('simulated openssl rand failure\\n')\n"
+            "    sys.exit(1)\n"
+            "os.execv(REAL_OPENSSL, ['openssl', *sys.argv[1:]])\n",
         )
 
         # curl shim serving Miniflux GitHub releases, raw binaries, .sha256 sidecars, and root-level /readiness.
@@ -422,7 +448,7 @@ class MinifluxFixture(InstallerFixture):
         self._install_shim(
             "psql",
             "#!/usr/bin/env python3\n"
-            "import json, os, pathlib, sys\n"
+            "import hashlib, json, os, pathlib, sys\n"
             "root = pathlib.Path(os.environ['AF_FIXTURE_ROOT'])\n"
             "args = sys.argv[1:]\n"
             "with (root / 'commands.jsonl').open('a') as f:\n"
@@ -473,6 +499,7 @@ class MinifluxFixture(InstallerFixture):
             "        'pgconnect_timeout': os.environ.get('PGCONNECT_TIMEOUT', ''),\n"
             "        'has_no_password': '--no-password' in args,\n"
             "        'has_pgpassword': bool(os.environ.get('PGPASSWORD', '')),\n"
+            "        'pgpassword_sha256': hashlib.sha256(os.environ.get('PGPASSWORD', '').encode('utf-8')).hexdigest(),\n"
             "        'sql': stdin_sql or '\\n'.join(commands),\n"
             "        'args': args,\n"
             "    })\n"
@@ -480,8 +507,40 @@ class MinifluxFixture(InstallerFixture):
             "    if dbname not in state['databases']:\n"
             "        sys.stderr.write(f'psql: database {dbname} does not exist\\n')\n"
             "        sys.exit(1)\n"
+            "    if '--file=-' in args:\n"
+            "        reg_pos = stdin_sql.find(\"to_regclass('users')\")\n"
+            "        set_pos = stdin_sql.find('SET search_path = pg_catalog;')\n"
+            "        if reg_pos == -1 or set_pos == -1 or reg_pos > set_pos:\n"
+            "            sys.stderr.write(\"psql: zero-user check must resolve to_regclass('users') before SET search_path = pg_catalog\\n\")\n"
+            "            sys.exit(98)\n"
+            "        if 'current_schemas(false)' not in stdin_sql:\n"
+            "            sys.stderr.write('psql: zero-user check must inspect current_schemas(false)\\n')\n"
+            "            sys.exit(98)\n"
             "    db_entry = state['databases'][dbname]\n"
-            "    if db_entry.get('users_table_exists', True) and db_entry.get('users', 1) > 0:\n"
+            "    search_path = db_entry.get('search_path', [username or 'miniflux', 'public'])\n"
+            "    schemas = db_entry.get('schemas')\n"
+            "    if schemas is None:\n"
+            "        schemas = {\n"
+            "            'public': {\n"
+            "                'users_table_exists': db_entry.get('users_table_exists', True),\n"
+            "                'users': db_entry.get('users', 1),\n"
+            "            }\n"
+            "        }\n"
+            "    resolved_schema = ''\n"
+            "    for schema_name in search_path:\n"
+            "        if schemas.get(schema_name, {}).get('users_table_exists', False):\n"
+            "            resolved_schema = schema_name\n"
+            "            break\n"
+            "    has_public_users = schemas.get('public', {}).get('users_table_exists', False)\n"
+            "    non_public_without_public = (not has_public_users) and any(\n"
+            "        s != 'public' and schemas.get(s, {}).get('users_table_exists', False)\n"
+            "        for s in search_path\n"
+            "    )\n"
+            "    if resolved_schema and resolved_schema != 'public':\n"
+            "        print(f'non_public_schema:{resolved_schema}')\n"
+            "    elif non_public_without_public:\n"
+            "        print('non_public_schema:search_path')\n"
+            "    elif resolved_schema == 'public' and schemas['public'].get('users', 0) > 0:\n"
             "        print('1')\n"
             "    sys.exit(0)\n"
             "if '--file=-' in args:\n"
@@ -643,25 +702,61 @@ class MinifluxFixture(InstallerFixture):
             "        cnt = (1 if dname in state['databases'] else 0) + (1 if rname in state['roles'] else 0)\n"
             "        print(str(cnt))\n"
             "        sys.exit(0)\n"
+            "    if 'FROM pg_catalog.pg_authid' in stdin_sql:\n"
+            "        m_auth = re.search(r\"rolname = '([A-Za-z0-9_]+)' AND rolpassword = '([^']+)'\", stdin_sql)\n"
+            "        state.setdefault('provenance_queries', []).append('role')\n"
+            "        state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
+            "        if m_auth and state['roles'].get(m_auth.group(1), {}).get('password') == m_auth.group(2):\n"
+            "            print('1')\n"
+            "        sys.exit(0)\n"
+            "    if 'FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r' in stdin_sql:\n"
+            "        m_dbown = re.search(r\"d.datname = '([A-Za-z0-9_]+)' AND r.rolname = '([A-Za-z0-9_]+)'\", stdin_sql)\n"
+            "        state.setdefault('provenance_queries', []).append('database')\n"
+            "        state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
+            "        if m_dbown and state['databases'].get(m_dbown.group(1), {}).get('owner') == m_dbown.group(2):\n"
+            "            print('1')\n"
+            "        sys.exit(0)\n"
             "    m_role = re.search(r\"CREATE ROLE ([A-Za-z0-9_]+) LOGIN PASSWORD '([^']+)'\", stdin_sql)\n"
             "    if m_role:\n"
             "        rname, rpass = m_role.group(1), m_role.group(2)\n"
             "        state.setdefault('create_role_sql_log', []).append(stdin_sql.strip())\n"
+            "        state['owner_file_existed_before_create_role'] = (root / 'opt/AetherFlow/logs/miniflux_database_owner.json').is_file()\n"
             "        if os.environ.get('AF_TEST_PG_CREATE_ROLE_FAIL') == '1':\n"
+            "            state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
             "            sys.stderr.write(f'ERROR: simulated role failure on: CREATE ROLE {rname} LOGIN PASSWORD {rpass!r}\\n')\n"
             "            sys.exit(1)\n"
+            "        if os.environ.get('AF_TEST_PG_CREATE_ROLE_FOREIGN_RACE') == '1':\n"
+            "            state['roles'][rname] = {'password': 'SCRAM-SHA-256$4096:foreign'}\n"
             "        if rname in state['roles']:\n"
+            "            state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
             "            sys.stderr.write(f'ERROR: role \"{rname}\" already exists\\n')\n"
             "            sys.exit(1)\n"
             "        state['roles'][rname] = {'password': rpass}\n"
+            "        if os.environ.get('AF_TEST_PG_CREATE_ROLE_COMMIT_THEN_FAIL') == '1':\n"
+            "            state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
+            "            sys.stderr.write('server closed the connection unexpectedly\\n')\n"
+            "            sys.exit(2)\n"
             "    m_db = re.search(r\"CREATE DATABASE ([A-Za-z0-9_]+) OWNER ([A-Za-z0-9_]+)\", stdin_sql)\n"
             "    if m_db:\n"
             "        dname, owner = m_db.group(1), m_db.group(2)\n"
             "        state['create_db_sql_log'].append(stdin_sql.strip())\n"
+            "        if os.environ.get('AF_TEST_PG_CREATE_DB_SIGKILL') == '1':\n"
+            "            import signal\n"
+            "            state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
+            "            os.kill(os.getppid(), signal.SIGKILL)\n"
+            "            sys.exit(137)\n"
+            "        if os.environ.get('AF_TEST_PG_CREATE_DB_FAIL') == '1':\n"
+            "            state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
+            "            sys.stderr.write('ERROR: simulated CREATE DATABASE failure\\n')\n"
+            "            sys.exit(1)\n"
             "        if dname in state['databases']:\n"
             "            sys.stderr.write(f'ERROR: database \"{dname}\" already exists\\n')\n"
             "            sys.exit(1)\n"
             "        state['databases'][dname] = {'owner': owner, 'data': 'fresh-empty', 'users': 0}\n"
+            "        if os.environ.get('AF_TEST_PG_CREATE_DB_COMMIT_THEN_FAIL') == '1':\n"
+            "            state_file.write_text(json.dumps(state, indent=2), encoding='utf-8')\n"
+            "            sys.stderr.write('server closed the connection unexpectedly\\n')\n"
+            "            sys.exit(2)\n"
             "    if 'ALTER SCHEMA public OWNER TO miniflux' in stdin_sql:\n"
             "        if os.environ.get('AF_TEST_PG_ALTER_SCHEMA_FAIL') == '1':\n"
             "            sys.stderr.write('ERROR: simulated ALTER SCHEMA failure\\n')\n"
@@ -1982,16 +2077,21 @@ class TestMinifluxInstaller(unittest.TestCase):
             self.assertNotIn("miniflux", fx.pg_state()["roles"])
 
     def test_round5_admin_seed_signal_traps_tmpfs_and_stale_sweep(self):
-        # 1. SIGTERM and SIGINT during admin seed + failed rollback (miniflux_rollback_hook skipped) must unlink
-        #    seed file and tmpfs dir via INT/TERM trap alone.
-        for mode, expected_rc in (("admin-seed-sigterm", 143), ("admin-seed-sigint", 130)):
+        # 1. SIGTERM, SIGINT, and SIGHUP during admin seed + failed rollback (miniflux_rollback_hook skipped) must unlink
+        #    seed file and tmpfs dir via HUP/INT/TERM trap alone.
+        for mode, expected_rc in (("admin-seed-sigterm", 143), ("admin-seed-sigint", 130), ("admin-seed-sighup", 129)):
             with self.subTest(signal_mode=mode), MinifluxFixture() as fx:
                 blocked_app = str(fx.root / "opt/miniflux")
-                res = fx.run_install(
-                    AF_TEST_LATEST_VERSION="2.3.5",
-                    AF_FIXTURE_FAILURE=mode,
-                    AF_TEST_MOUNTPOINT_PATH=blocked_app,
-                )
+                prev_hup = signal.signal(signal.SIGHUP, signal.SIG_DFL) if mode == "admin-seed-sighup" else None
+                try:
+                    res = fx.run_install(
+                        AF_TEST_LATEST_VERSION="2.3.5",
+                        AF_FIXTURE_FAILURE=mode,
+                        AF_TEST_MOUNTPOINT_PATH=blocked_app,
+                    )
+                finally:
+                    if prev_hup is not None:
+                        signal.signal(signal.SIGHUP, prev_hup)
                 self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
                 self.assertFalse(fx.lock.exists())
                 # Prove rollback actually failed (incomplete_rollback emitted, /opt/miniflux and /etc/miniflux
@@ -2276,7 +2376,7 @@ class TestMinifluxInstaller(unittest.TestCase):
             self.assertEqual(pg["superuser_users_queries"], 0)
             self.assertEqual(pg["databases"]["miniflux"]["users"], 1)
             checks = pg["user_check_invocations"]
-            self.assertGreaterEqual(len(checks), 1, checks)
+            self.assertEqual(len(checks), 2, checks)
             for chk in checks:
                 self.assertEqual(chk["host"], "127.0.0.1")
                 self.assertEqual(chk["port"], "5432")
@@ -2285,6 +2385,9 @@ class TestMinifluxInstaller(unittest.TestCase):
                 self.assertTrue(chk["has_no_password"])
                 self.assertEqual(chk["pgconnect_timeout"], "5")
                 self.assertTrue(chk["has_pgpassword"])
+                self.assertEqual(chk["pgpassword_sha256"], hashlib.sha256(local_secret.encode("utf-8")).hexdigest())
+                self.assertIn("pg_catalog.to_regclass('users')", chk["sql"])
+                self.assertIn("pg_catalog.current_schemas(false)", chk["sql"])
                 self.assertIn("SET search_path = pg_catalog;", chk["sql"])
                 self.assertIn("SELECT 1 FROM public.users LIMIT 1;", chk["sql"])
                 self.assertIn("--host=127.0.0.1", chk["args"])
@@ -2321,7 +2424,7 @@ class TestMinifluxInstaller(unittest.TestCase):
             self.assertEqual(pg["superuser_users_queries"], 0)
             self.assertEqual(pg["databases"]["remote_rss"]["users"], 1)
             checks = pg["user_check_invocations"]
-            self.assertGreaterEqual(len(checks), 1, checks)
+            self.assertEqual(len(checks), 2, checks)
             for chk in checks:
                 self.assertEqual(chk["host"], "db.internal.example")
                 self.assertEqual(chk["port"], "5432")
@@ -2331,6 +2434,11 @@ class TestMinifluxInstaller(unittest.TestCase):
                 self.assertTrue(chk["has_no_password"])
                 self.assertEqual(chk["pgconnect_timeout"], "5")
                 self.assertTrue(chk["has_pgpassword"])
+                self.assertEqual(chk["pgpassword_sha256"], hashlib.sha256(remote_secret.encode("utf-8")).hexdigest())
+                self.assertIn("pg_catalog.to_regclass('users')", chk["sql"])
+                self.assertIn("pg_catalog.current_schemas(false)", chk["sql"])
+                self.assertIn("SET search_path = pg_catalog;", chk["sql"])
+                self.assertIn("SELECT 1 FROM public.users LIMIT 1;", chk["sql"])
                 self.assertIn("--host=db.internal.example", chk["args"])
                 self.assertIn("--port=5432", chk["args"])
                 self.assertIn("--username=remote_user", chk["args"])
@@ -2410,6 +2518,7 @@ class TestMinifluxInstaller(unittest.TestCase):
             self.assertEqual(outside_file.read_text(encoding="utf-8"), "do-not-touch\n")
             self.assertFalse((mixed_dir / "seed.conf").exists(), "Regular file inside stale seed dir must be unlinked")
             self.assertTrue((mixed_dir / "link").is_symlink(), "Symlink child inside stale seed dir must not be unlinked")
+            self.assertIn("WARNING: Stale Miniflux seed directory survived sweep", rem.stderr)
 
         # 2. DELETE_DATA=false also sweeps stale /run/miniflux-seed.*
         with MinifluxFixture() as fx:
@@ -2502,7 +2611,8 @@ class TestMinifluxInstaller(unittest.TestCase):
 
         # Every psql call in both scripts uses --host=/--port=/--username=/--dbname= (no short -h/-p/-U/-d)
         for name, src in (("installer", installer_src), ("remover", remover_src)):
-            for line in src.splitlines():
+            logical_src = src.replace("\\\n", " ")
+            for line in logical_src.splitlines():
                 if "psql " in line and not line.lstrip().startswith("#"):
                     self.assertNotRegex(line, r"\s-[hpUd]\s", f"{name} psql uses short option: {line}")
 
@@ -2536,6 +2646,422 @@ class TestMinifluxInstaller(unittest.TestCase):
         # Docs accurately state CRLF single trailing \r is accepted
         docs_text = (ROOT / "docs/miniflux.md").read_text(encoding="utf-8")
         self.assertIn("single trailing", docs_text)
+
+    def test_round7_zero_user_schema_resolution_and_non_public_fail_closed(self):
+        # 1. Non-public 'users' in $user schema (public.users absent), non-public 'users' shadowing an
+        #    empty public.users, and non-public 'users' later in search_path while public.users is absent:
+        #    ALL fail closed pre-staging with a clear error message and NO seeding/staging/migration.
+        non_public_cases = (
+            (
+                "user-schema-without-public",
+                {
+                    "owner": "miniflux",
+                    "data": "v1",
+                    "search_path": ["miniflux", "public"],
+                    "schemas": {
+                        "miniflux": {"users_table_exists": True, "users": 2},
+                        "public": {"users_table_exists": False, "users": 0},
+                    },
+                },
+                "miniflux",
+            ),
+            (
+                "user-schema-shadowing-empty-public",
+                {
+                    "owner": "miniflux",
+                    "data": "v1",
+                    "search_path": ["miniflux", "public"],
+                    "schemas": {
+                        "miniflux": {"users_table_exists": True, "users": 3},
+                        "public": {"users_table_exists": True, "users": 0},
+                    },
+                },
+                "miniflux",
+            ),
+            (
+                "custom-schema-without-public",
+                {
+                    "owner": "miniflux",
+                    "data": "v1",
+                    "search_path": ["public", "custom_mf"],
+                    "schemas": {
+                        "public": {"users_table_exists": False, "users": 0},
+                        "custom_mf": {"users_table_exists": True, "users": 1},
+                    },
+                },
+                "custom_mf",
+            ),
+        )
+        for label, db_meta, expected_schema in non_public_cases:
+            with self.subTest(case=label), MinifluxFixture() as fx:
+                st = fx.pg_state()
+                st["databases"]["miniflux"] = db_meta
+                st["roles"]["miniflux"] = {"password": "local-secret-password"}
+                fx.set_pg_state(st)
+                fx.file(
+                    "etc/miniflux/miniflux.conf",
+                    "# Miniflux configuration (AetherFlow Managed)\n"
+                    "LISTEN_ADDR=127.0.0.1:8403\n"
+                    "DATABASE_URL=postgres://miniflux:local-secret-password@127.0.0.1:5432/miniflux?sslmode=disable\n"
+                    "RUN_MIGRATIONS=1\n",
+                )
+                res = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5", AF_TEST_PG_ALREADY_INSTALLED="1")
+                self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly succeeded")
+                combined = res.stdout + res.stderr
+                self.assertIn("[ERROR]", combined)
+                self.assertIn(expected_schema, combined)
+                self.assertIn("outside schema 'public'", combined)
+                self.assertFalse(fx.lock.exists())
+                self.assertFalse(fx.seed_log_file.exists(), "Must not seed admin when users resolves outside public")
+                self.assertEqual(list((fx.root / "opt").glob("miniflux.af-backup.*")), [])
+                self.assertEqual(fx.pg_state()["migrated_databases"], [])
+                self.assertEqual(len(fx.pg_state()["user_check_invocations"]), 1)
+
+        # 2. Post-migrate check also fails closed if -migrate creates 'users' in a non-public schema.
+        with MinifluxFixture() as fx:
+            st = fx.pg_state()
+            st["databases"]["miniflux"] = {
+                "owner": "miniflux",
+                "data": "empty",
+                "search_path": ["miniflux", "public"],
+                "schemas": {"public": {"users_table_exists": False, "users": 0}},
+            }
+            st["roles"]["miniflux"] = {"password": "local-secret-password"}
+            fx.set_pg_state(st)
+            fx.file(
+                "etc/miniflux/miniflux.conf",
+                "# Miniflux configuration (AetherFlow Managed)\n"
+                "LISTEN_ADDR=127.0.0.1:8403\n"
+                "DATABASE_URL=postgres://miniflux:local-secret-password@127.0.0.1:5432/miniflux?sslmode=disable\n"
+                "RUN_MIGRATIONS=1\n",
+            )
+            res = fx.run_install(
+                AF_TEST_LATEST_VERSION="2.3.5",
+                AF_TEST_PG_ALREADY_INSTALLED="1",
+                AF_TEST_MIGRATE_SCHEMA="miniflux",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            combined = res.stdout + res.stderr
+            self.assertIn("[ERROR]", combined)
+            self.assertIn("outside schema 'public'", combined)
+            self.assertFalse(fx.lock.exists())
+            self.assertFalse(fx.seed_log_file.exists())
+            self.assertEqual(len(fx.pg_state()["user_check_invocations"]), 2)
+
+        # 3. When search_path resolves unqualified 'users' to public.users (even if a shadowed
+        #    custom schema later in search_path also has users), populated public.users returns 1
+        #    and reinstall succeeds without seeding.
+        with MinifluxFixture() as fx:
+            st = fx.pg_state()
+            st["databases"]["miniflux"] = {
+                "owner": "miniflux",
+                "data": "v1",
+                "search_path": ["public", "archive_schema"],
+                "schemas": {
+                    "public": {"users_table_exists": True, "users": 1},
+                    "archive_schema": {"users_table_exists": True, "users": 0},
+                },
+            }
+            st["roles"]["miniflux"] = {"password": "local-secret-password"}
+            fx.set_pg_state(st)
+            fx.file(
+                "etc/miniflux/miniflux.conf",
+                "# Miniflux configuration (AetherFlow Managed)\n"
+                "LISTEN_ADDR=127.0.0.1:8403\n"
+                "DATABASE_URL=postgres://miniflux:local-secret-password@127.0.0.1:5432/miniflux?sslmode=disable\n"
+                "RUN_MIGRATIONS=1\n",
+            )
+            res = fx.run_install(
+                AF_TEST_LATEST_VERSION="2.3.5",
+                AF_TEST_PG_ALREADY_INSTALLED="1",
+                AF_TEST_MASTER_PASS="",
+                AF_CONFIG_PASS="",
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue(fx.lock.is_file())
+            self.assertFalse(fx.seed_log_file.exists())
+            self.assertEqual(len(fx.pg_state()["user_check_invocations"]), 2)
+
+    def test_round7_dsn_ipv4_mapped_ipv6_semicolon_query_and_username_regex(self):
+        bad_dsns = (
+            ("uri-ipv4-mapped-ipv6", "DATABASE_URL=postgres://miniflux:secret@[::ffff:192.0.2.1]:5432/miniflux\n"),
+            ("uri-ipv4-mapped-loopback", "DATABASE_URL=postgres://miniflux:secret@[::ffff:127.0.0.1]:5432/miniflux\n"),
+            ("uri-ipv4-mapped-hex", "DATABASE_URL=postgres://miniflux:secret@[::ffff:c000:0201]:5432/miniflux\n"),
+            ("uri-bracketed-dotted-ipv6", "DATABASE_URL=postgres://miniflux:secret@[64:ff9b::192.0.2.1]:5432/miniflux\n"),
+            ("uri-bracketed-ipv4", "DATABASE_URL=postgres://miniflux:secret@[127.0.0.1]:5432/miniflux\n"),
+            ("kv-ipv4-mapped-ipv6", "DATABASE_URL=user=miniflux password=secret host=::ffff:192.0.2.1 port=5432 dbname=miniflux\n"),
+            ("kv-ipv4-mapped-hex", "DATABASE_URL=user=miniflux password=secret host=::ffff:7f00:1 port=5432 dbname=miniflux\n"),
+            ("uri-query-ipv4-mapped", "DATABASE_URL=postgres://miniflux:secret@/miniflux?host=::ffff:192.0.2.1&port=5432\n"),
+            ("uri-query-unescaped-semicolon", "DATABASE_URL=postgres://miniflux:secret@127.0.0.1:5432/miniflux?sslmode=disable;port=5433\n"),
+            ("uri-query-semicolon-in-value", "DATABASE_URL=postgres://miniflux:secret@127.0.0.1:5432/miniflux?password=a;b&sslmode=disable\n"),
+            ("uri-leading-hyphen-user", "DATABASE_URL=postgres://-miniflux:secret@127.0.0.1:5432/miniflux?sslmode=disable\n"),
+            ("uri-leading-dot-user", "DATABASE_URL=postgres://.miniflux:secret@127.0.0.1:5432/miniflux?sslmode=disable\n"),
+            ("kv-leading-hyphen-user", "DATABASE_URL=user=-miniflux password=secret host=127.0.0.1 port=5432 dbname=miniflux\n"),
+            ("kv-leading-dot-user", "DATABASE_URL=user=.miniflux password=secret host=127.0.0.1 port=5432 dbname=miniflux\n"),
+        )
+        with MinifluxFixture() as fx_inst:
+            for label, bad_conf in bad_dsns:
+                with self.subTest(side="installer", case=label):
+                    (fx_inst.root / "commands.jsonl").unlink(missing_ok=True)
+                    fx_inst.file("etc/miniflux/miniflux.conf", "# Miniflux configuration (AetherFlow Managed)\n" + bad_conf)
+                    res = fx_inst.run_install(AF_TEST_LATEST_VERSION="2.3.5", AF_TEST_PG_ALREADY_INSTALLED="1")
+                    self.assertNotEqual(res.returncode, 0, f"Installer unexpectedly accepted {label}")
+                    self.assertEqual([c for c in fx_inst.commands_log() if c[0] == "apt-get"], [])
+                    self.assertFalse(fx_inst.lock.exists())
+
+        with MinifluxFixture() as fx_rem:
+            self.assertEqual(fx_rem.run_install(AF_TEST_LATEST_VERSION="2.3.5").returncode, 0)
+            for label, bad_conf in bad_dsns:
+                with self.subTest(side="remover", case=label):
+                    fx_rem.file("etc/miniflux/miniflux.conf", "# Miniflux configuration (AetherFlow Managed)\n" + bad_conf)
+                    rem = fx_rem.run_remove(delete_data=True)
+                    self.assertNotEqual(rem.returncode, 0, f"Remover unexpectedly accepted {label}")
+                    self.assertIn("miniflux", fx_rem.pg_state()["databases"])
+                    self.assertEqual(fx_rem.pg_state()["dropped_databases"], [])
+                    self.assertTrue(fx_rem.lock.is_file())
+
+        # Percent-encoded '%3B' in URI query password is accepted (no unescaped ';')
+        with MinifluxFixture() as fx:
+            st = fx.pg_state()
+            st["databases"]["miniflux"] = {"owner": "miniflux", "data": "v1", "users": 1}
+            st["roles"]["miniflux"] = {"password": "pw;encoded"}
+            fx.set_pg_state(st)
+            fx.file(
+                "etc/miniflux/miniflux.conf",
+                "# Miniflux configuration (AetherFlow Managed)\n"
+                "LISTEN_ADDR=127.0.0.1:8403\n"
+                "DATABASE_URL=postgres://miniflux@127.0.0.1:5432/miniflux?password=pw%3Bencoded&sslmode=disable\n"
+                "RUN_MIGRATIONS=1\n",
+            )
+            upd = fx.run_install(action="update", AF_TARGET_VERSION="2.3.6", AF_TEST_PG_ALREADY_INSTALLED="1")
+            self.assertEqual(upd.returncode, 0, upd.stdout + upd.stderr)
+            self.assertEqual(fx.pg_state()["dump_invocations"][0]["pgpassword"], "pw;encoded")
+
+    def test_round7_provenance_written_before_create_role_and_failure_recovery(self):
+        # 1. Normal fresh install writes provenance BEFORE CREATE ROLE.
+        with MinifluxFixture() as fx:
+            res = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue(fx.pg_state().get("owner_file_existed_before_create_role"))
+
+        # 2. Failure right after CREATE ROLE (CREATE DATABASE fails): rollback drops the newly created
+        #    role AND deletes the provenance record so retry starts clean.
+        with MinifluxFixture() as fx:
+            res = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5", AF_TEST_PG_CREATE_DB_FAIL="1")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse(fx.lock.exists())
+            pg = fx.pg_state()
+            self.assertTrue(pg.get("owner_file_existed_before_create_role"))
+            self.assertNotIn("miniflux", pg["roles"])
+            self.assertNotIn("miniflux", pg["databases"])
+            self.assertEqual(pg["dropped_roles"], ["miniflux"])
+            self.assertFalse((fx.root / "opt/AetherFlow/logs/miniflux_database_owner.json").exists())
+
+        # 3. Failure right after CREATE ROLE when DROP ROLE also fails: provenance record is preserved
+        #    so DELETE_DATA=true removepackage-miniflux can clean up the orphaned role and retry succeeds.
+        with MinifluxFixture() as fx:
+            res = fx.run_install(
+                AF_TEST_LATEST_VERSION="2.3.5",
+                AF_TEST_PG_CREATE_DB_FAIL="1",
+                AF_TEST_PG_DROP_FAIL="1",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("miniflux", fx.pg_state()["roles"])
+            self.assertNotIn("miniflux", fx.pg_state()["databases"])
+            self.assertTrue((fx.root / "opt/AetherFlow/logs/miniflux_database_owner.json").is_file())
+
+            rem = fx.run_remove(delete_data=True)
+            self.assertEqual(rem.returncode, 0, rem.stdout + rem.stderr)
+            self.assertNotIn("miniflux", fx.pg_state()["roles"])
+            self.assertFalse((fx.root / "opt/AetherFlow/logs/miniflux_database_owner.json").exists())
+
+            fresh = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5")
+            self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+            self.assertTrue(fx.lock.is_file())
+
+        # 4. Hard crash (SIGKILL) right after CREATE ROLE (before CREATE DATABASE): provenance record
+        #    is ALREADY on disk, blocking unmanaged retries and enabling DELETE_DATA=true cleanup!
+        with MinifluxFixture() as fx:
+            crashed = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5", AF_TEST_PG_CREATE_DB_SIGKILL="1")
+            self.assertNotEqual(crashed.returncode, 0)
+            self.assertIn("miniflux", fx.pg_state()["roles"])
+            self.assertNotIn("miniflux", fx.pg_state()["databases"])
+            self.assertTrue((fx.root / "opt/AetherFlow/logs/miniflux_database_owner.json").is_file())
+
+            # No manual backup cleanup: the documented "remove, then reinstall" recovery must work alone.
+            rem = fx.run_remove(delete_data=True)
+            self.assertEqual(rem.returncode, 0, rem.stdout + rem.stderr)
+            self.assertNotIn("miniflux", fx.pg_state()["roles"])
+            self.assertFalse((fx.root / "opt/AetherFlow/logs/miniflux_database_owner.json").exists())
+
+            fresh = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5")
+            self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+            self.assertTrue(fx.lock.is_file())
+
+    def test_round7b_committed_but_failed_create_is_claimed_only_when_provably_ours(self):
+        owner_file = "opt/AetherFlow/logs/miniflux_database_owner.json"
+        # 1. CREATE ROLE committed server-side but psql exits non-zero (dropped connection): rollback
+        #    proves ownership via our fresh SCRAM verifier, drops the role and the provenance record.
+        with MinifluxFixture() as fx:
+            res = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5", AF_TEST_PG_CREATE_ROLE_COMMIT_THEN_FAIL="1")
+            self.assertNotEqual(res.returncode, 0)
+            pg = fx.pg_state()
+            self.assertIn("role", pg.get("provenance_queries", []))
+            self.assertNotIn("miniflux", pg["roles"])
+            self.assertEqual(pg["dropped_roles"], ["miniflux"])
+            self.assertFalse((fx.root / owner_file).exists())
+            self.assertNotIn("SCRAM-SHA-256", res.stdout + res.stderr)
+            log_path = fx.root / "var/log/aetherflow/install-miniflux.log"
+            if log_path.is_file():
+                self.assertNotIn("SCRAM-SHA-256", log_path.read_text(errors="replace"))
+            fresh = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5")
+            self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+
+        # 2. CREATE DATABASE committed but psql exits non-zero: the database owned by our fresh role is
+        #    claimed and dropped together with the role.
+        with MinifluxFixture() as fx:
+            res = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5", AF_TEST_PG_CREATE_DB_COMMIT_THEN_FAIL="1")
+            self.assertNotEqual(res.returncode, 0)
+            pg = fx.pg_state()
+            self.assertIn("database", pg.get("provenance_queries", []))
+            self.assertNotIn("miniflux", pg["databases"])
+            self.assertNotIn("miniflux", pg["roles"])
+            self.assertEqual(pg["dropped_databases"], ["miniflux"])
+            self.assertFalse((fx.root / owner_file).exists())
+
+        # 3. A role that appeared between the absence check and CREATE ROLE (foreign verifier) is
+        #    never claimed or dropped.
+        with MinifluxFixture() as fx:
+            res = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5", AF_TEST_PG_CREATE_ROLE_FOREIGN_RACE="1")
+            self.assertNotEqual(res.returncode, 0)
+            pg = fx.pg_state()
+            self.assertIn("role", pg.get("provenance_queries", []))
+            self.assertIn("miniflux", pg["roles"])
+            self.assertEqual(pg["dropped_roles"], [])
+
+    def test_round7_line_65535_accepted_sweep_warning_and_explicit_error_paths(self):
+        # 1. 65535-byte config line (1 byte below Go bufio.Scanner 65536 limit) is ACCEPTED on both
+        #    installer (parser + retained sync) and remover.
+        with MinifluxFixture() as fx:
+            st = fx.pg_state()
+            st["databases"]["miniflux"] = {"owner": "miniflux", "data": "v1", "users": 1}
+            st["roles"]["miniflux"] = {"password": "local-secret-password"}
+            fx.set_pg_state(st)
+            max_ok_comment = "# " + ("a" * 65533) + "\n"
+            self.assertEqual(len(max_ok_comment.rstrip("\n").encode("utf-8")), 65535)
+            fx.file(
+                "etc/miniflux/miniflux.conf",
+                "# Miniflux configuration (AetherFlow Managed)\n"
+                + max_ok_comment
+                + "LISTEN_ADDR=127.0.0.1:8403\n"
+                "DATABASE_URL=postgres://miniflux:local-secret-password@127.0.0.1:5432/miniflux?sslmode=disable\n"
+                "RUN_MIGRATIONS=1\n",
+            )
+            upd = fx.run_install(action="update", AF_TARGET_VERSION="2.3.6", AF_TEST_PG_ALREADY_INSTALLED="1")
+            self.assertEqual(upd.returncode, 0, upd.stdout + upd.stderr)
+
+            owner_record = {
+                "format": 1,
+                "application": "miniflux",
+                "backend": "postgres",
+                "database": "miniflux",
+                "host": "127.0.0.1",
+                "port": "5432",
+                "username": "miniflux",
+                "password_sha256": hashlib.sha256(b"local-secret-password").hexdigest(),
+            }
+            logs_dir = fx.root / "opt/AetherFlow/logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            logs_dir.chmod(0o700)
+            owner_file = logs_dir / "miniflux_database_owner.json"
+            owner_file.write_text(json.dumps(owner_record, sort_keys=True) + "\n", encoding="utf-8")
+            owner_file.chmod(0o600)
+            rem = fx.run_remove(delete_data=True)
+            self.assertEqual(rem.returncode, 0, rem.stdout + rem.stderr)
+            self.assertNotIn("miniflux", fx.pg_state()["databases"])
+
+        # 2. Installer sweep warns on stderr when a matching /run/miniflux-seed.* directory survives rmdir.
+        with MinifluxFixture() as fx:
+            surviving_dir = fx.root / "run/miniflux-seed.survives01"
+            surviving_dir.mkdir(parents=True, exist_ok=True)
+            (surviving_dir / "seed.conf").write_text("ADMIN_PASSWORD=leaked\n", encoding="utf-8")
+            (surviving_dir / "nested").mkdir()
+            res = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse((surviving_dir / "seed.conf").exists())
+            self.assertTrue(surviving_dir.is_dir())
+            self.assertIn("WARNING: Stale Miniflux seed directory survived sweep", res.stderr)
+
+        # 3. openssl rand failure prints explicit error (not silent exit).
+        with MinifluxFixture() as fx:
+            res = fx.run_install(AF_TEST_LATEST_VERSION="2.3.5", AF_TEST_OPENSSL_RAND_FAIL="1")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("[ERROR]", res.stdout + res.stderr)
+            self.assertIn("Failed to generate a valid PostgreSQL password", res.stdout + res.stderr)
+            self.assertFalse(fx.lock.exists())
+
+        # 4. Remover systemctl daemon-reload failure removes lock AND prints explicit recovery message.
+        with MinifluxFixture() as fx:
+            self.assertEqual(fx.run_install(AF_TEST_LATEST_VERSION="2.3.5").returncode, 0)
+            rem = fx.run_remove(delete_data=False, AF_TEST_DAEMON_RELOAD_FAIL="1")
+            self.assertNotEqual(rem.returncode, 0)
+            combined = rem.stdout + rem.stderr
+            self.assertIn("[ERROR]", combined)
+            self.assertIn("systemctl daemon-reload", combined)
+            self.assertFalse(fx.lock.exists(), "Remover must clear package lock even if final daemon-reload fails")
+
+    def test_round7_source_guards_release_meta_var_env_pgpassword_regex_hup_and_username_regex(self):
+        installer_src = (ROOT / "packages/package/install/installpackage-miniflux").read_text(encoding="utf-8")
+        remover_src = (ROOT / "packages/package/remove/removepackage-miniflux").read_text(encoding="utf-8")
+
+        # Shared reserved RELEASE_JSON_FILE is never used in installpackage-miniflux
+        self.assertNotIn("RELEASE_JSON_FILE", installer_src)
+        self.assertIn("MF_RELEASE_META_FILE", installer_src)
+
+        # Regex guard catching ANY `env ... PGPASSWORD=` spelling across both scripts
+        env_pgpass_re = re.compile(r"(?:^|[\s;|&(])(?:/usr/bin/|/bin/)?env\b[^;\n|&]*\bPGPASSWORD=")
+        for name, src in (("installer", installer_src), ("remover", remover_src)):
+            logical_src = src.replace("\\\n", " ")
+            for line in logical_src.splitlines():
+                if line.lstrip().startswith("#"):
+                    continue
+                self.assertNotRegex(line, env_pgpass_re, f"{name} invokes env with PGPASSWORD=: {line}")
+
+        # Username regex rejects leading '-' / '.' in both scripts
+        self.assertNotIn(r'fullmatch(r"[A-Za-z0-9_.-]+", username)', installer_src)
+        self.assertNotIn(r'fullmatch(r"[A-Za-z0-9_.-]+", username)', remover_src)
+        self.assertGreaterEqual(installer_src.count(r"[A-Za-z0-9_][A-Za-z0-9_.-]*"), 2)
+        self.assertGreaterEqual(remover_src.count(r"[A-Za-z0-9_][A-Za-z0-9_.-]*"), 1)
+
+        # HUP trap installed inside admin seed block and restored afterwards
+        self.assertIn("trap 'cleanup_admin_seed_artifacts; exit 129' HUP", installer_src)
+        self.assertIn('_prev_hup_trap="$(trap -p HUP)"', installer_src)
+        self.assertIn("restore_admin_seed_signal_traps", installer_src)
+
+        # Provenance write occurs before CREATE ROLE
+        self.assertLess(
+            installer_src.index('write_miniflux_database_ownership "$DB_OWNER_FILE"'),
+            installer_src.index("CREATE ROLE miniflux LOGIN PASSWORD"),
+        )
+
+
+class MinifluxCatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "miniflux")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
 
 
 if __name__ == "__main__":

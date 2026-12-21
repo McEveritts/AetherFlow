@@ -93,7 +93,7 @@ unset _dir_check
 
 sweep_stale_miniflux_temp_files() {
     python3 -I - "$CONFIG_DIR" "$ADMIN_SEED_PARENT" <<'PYEOF'
-import os, stat, sys
+import errno, os, stat, sys
 
 config_dir, seed_parent = sys.argv[1:3]
 
@@ -123,8 +123,11 @@ if cfg_fd is not None:
             if stat.S_ISREG(st.st_mode):
                 try:
                     os.unlink(name, dir_fd=cfg_fd)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    if exc.errno != errno.ENOENT:
+                        sys.stderr.write(
+                            f"WARNING: Stale Miniflux temp file survived sweep ({config_dir}/{name}): {exc}\n"
+                        )
     finally:
         os.close(cfg_fd)
 
@@ -143,7 +146,11 @@ if run_fd is not None:
                 continue
             try:
                 sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=run_fd)
-            except OSError:
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    sys.stderr.write(
+                        f"WARNING: Stale Miniflux seed directory could not be opened ({seed_parent}/{name}): {exc}\n"
+                    )
                 continue
             try:
                 for child in os.listdir(sub_fd):
@@ -154,14 +161,20 @@ if run_fd is not None:
                     if stat.S_ISREG(cst.st_mode):
                         try:
                             os.unlink(child, dir_fd=sub_fd)
-                        except OSError:
-                            pass
+                        except OSError as exc:
+                            if exc.errno != errno.ENOENT:
+                                sys.stderr.write(
+                                    f"WARNING: Stale Miniflux seed file survived sweep ({seed_parent}/{name}/{child}): {exc}\n"
+                                )
             finally:
                 os.close(sub_fd)
             try:
                 os.rmdir(name, dir_fd=run_fd)
-            except OSError:
-                pass
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    sys.stderr.write(
+                        f"WARNING: Stale Miniflux seed directory survived sweep ({seed_parent}/{name}): {exc}\n"
+                    )
     finally:
         os.close(run_fd)
 PYEOF
@@ -356,6 +369,10 @@ try:
         parsed = urllib.parse.urlsplit(dsn)
         netloc_hostport = parsed.netloc.rsplit("@", 1)[-1]
         raw_netloc_host = parsed.hostname or ""
+        if netloc_hostport.startswith("[") and "." in raw_netloc_host:
+            raise ValueError(
+                "Bracketed DATABASE_URL host containing '.' (such as IPv4-mapped IPv6) is not supported; configure an IPv4 or native hex IPv6 host"
+            )
         if "%2f" in raw_netloc_host.lower():
             raise ValueError(
                 "Unix-socket DATABASE_URL is not supported for automated backup/rollback; configure a TCP host"
@@ -375,6 +392,10 @@ try:
             port = str(parsed_port)
         dbname = urllib.parse.unquote((parsed.path or "").removeprefix("/"))
 
+        if ";" in parsed.query:
+            raise ValueError(
+                "Unescaped ';' in DATABASE_URL query string is not supported; use '&' separators and percent-encode '%3B'"
+            )
         seen_query_keys = set()
         allowed_query_keys = {"sslmode", "host", "port", "dbname", "user", "password"}
         for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
@@ -452,10 +473,23 @@ try:
     if "[" in host or "]" in host or "," in host or "%" in host or any(ch.isspace() for ch in host):
         raise ValueError("Unsupported retained Miniflux database host")
     if ":" in host:
+        if "." in host:
+            raise ValueError(
+                "Dotted or IPv4-mapped IPv6 retained Miniflux database host is not supported; configure an IPv4 or native hex IPv6 host"
+            )
         try:
-            host = str(ipaddress.ip_address(host))
+            ip_obj = ipaddress.ip_address(host)
         except ValueError as exc:
             raise ValueError("Invalid IPv6 retained Miniflux database host") from exc
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            raise ValueError(
+                "IPv4-mapped IPv6 retained Miniflux database host is not supported; configure an IPv4 or native hex IPv6 host"
+            )
+        host = str(ip_obj)
+        if "." in host:
+            raise ValueError(
+                "Dotted IPv6 retained Miniflux database host is not supported; configure an IPv4 or native hex IPv6 host"
+            )
     elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
         raise ValueError("Unsafe retained Miniflux database host")
     elif host.lower() == "localhost":
@@ -469,7 +503,7 @@ try:
 
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dbname):
         raise ValueError("Unsafe or missing retained Miniflux database name")
-    if not username or not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+    if not username or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", username):
         raise ValueError(
             "Retained DATABASE_URL requires an explicit valid username for automated backup/rollback"
         )
@@ -590,6 +624,9 @@ wait_for_local_postgresql() {
     if [[ ! "$attempts" =~ ^[1-9][0-9]*$ ]]; then
         attempts=15
     fi
+    if [[ ! "$sleep_secs" =~ ^[0-9]{1,3}([.][0-9]{1,3})?$ ]]; then
+        sleep_secs=1
+    fi
     if [[ -n "$pg_port" ]]; then
         port_args=(--port="$pg_port")
     fi
@@ -634,16 +671,63 @@ SQL
     fi
 }
 
+miniflux_pending_object_is_ours() {
+    local kind="$1" pg_port="$2" out=""
+    if [[ "$kind" == role ]]; then
+        # The verifier travels on stdin only; stderr is discarded so it never reaches logs.
+        out="$(runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+            psql -XAtq --port="$pg_port" --dbname=postgres -v ON_ERROR_STOP=1 <<SQL 2>/dev/null
+SET log_statement = 'none';
+SELECT 1 FROM pg_catalog.pg_authid WHERE rolname = 'miniflux' AND rolpassword = '${MINIFLUX_DB_SCRAM}';
+SQL
+)" || return 1
+    else
+        out="$(af_logged_stderr runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
+            psql -XAtq --port="$pg_port" --dbname=postgres -v ON_ERROR_STOP=1 <<'SQL'
+SELECT 1 FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.oid = d.datdba WHERE d.datname = 'miniflux' AND r.rolname = 'miniflux';
+SQL
+)" || return 1
+    fi
+    [[ "${out//[[:space:]]/}" == "1" ]]
+}
+
 query_miniflux_has_users() {
     # Connect strictly as the configured application role (never postgres superuser) using bash env prefix
     # only so DB_PASSWORD never appears in argv/env processes, matching backup_configured_database.
+    # Resolve unqualified 'users' under the role's default search_path (the way Miniflux queries it)
+    # BEFORE pinning search_path = pg_catalog, and fail closed if 'users' resolves outside 'public'
+    # or exists in current_schemas(false) outside 'public' while public.users is absent.
     PGPASSWORD="$DB_PASSWORD" PGCONNECT_TIMEOUT=5 \
         psql -XAtq --no-password \
         --host="$DB_RAW_HOST" --port="$DB_RAW_PORT" --username="$DB_USER" --dbname="$DB_NAME" \
         -v ON_ERROR_STOP=1 --file=- <<'SQL'
+SELECT
+    COALESCE((
+        SELECT n.nspname
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.oid = pg_catalog.to_regclass('users')
+    ), '') AS resolved_users_schema,
+    (pg_catalog.to_regclass('users') IS NOT NULL
+     AND pg_catalog.to_regclass('users') = pg_catalog.to_regclass('public.users')) AS resolved_is_public,
+    (pg_catalog.to_regclass('users') IS NOT NULL
+     AND pg_catalog.to_regclass('users') IS DISTINCT FROM pg_catalog.to_regclass('public.users')) AS resolved_is_non_public,
+    (pg_catalog.to_regclass('public.users') IS NULL
+     AND EXISTS (
+         SELECT 1
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relname = 'users'
+           AND n.nspname = ANY(pg_catalog.current_schemas(false))
+           AND n.nspname <> 'public'
+     )) AS non_public_without_public
+\gset
 SET search_path = pg_catalog;
-SELECT (pg_catalog.to_regclass('public.users') IS NOT NULL) AS has_users_table \gset
-\if :has_users_table
+\if :resolved_is_non_public
+SELECT 'non_public_schema:' || :'resolved_users_schema';
+\elif :non_public_without_public
+SELECT 'non_public_schema:search_path';
+\elif :resolved_is_public
 SELECT 1 FROM public.users LIMIT 1;
 \endif
 SQL
@@ -659,7 +743,7 @@ try:
     password = os.environ.pop("AF_MF_DB_PASS")
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("Automatic ownership tracking requires a local PostgreSQL host")
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", database) or not re.fullmatch(r"[A-Za-z0-9_.-]+", username):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", database) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", username):
         raise ValueError("Unsafe Miniflux database identity")
     if not re.fullmatch(r"[0-9]{1,5}", port) or not (1 <= int(port) <= 65535):
         raise ValueError("Unsafe Miniflux database port")
@@ -802,12 +886,12 @@ if ! DEBIAN_FRONTEND=noninteractive af_logged apt-get install --no-remove -y -qq
 fi
 
 report_progress 30 "Resolving ${APP_LABEL} release (${ASSET_NAME})..."
-mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}" || { print_error "Failed to prepare scratch directory for ${APP_LABEL} (see ${LOGFILE})."; exit 1; }
 TMP_STAGE_DIR=""
-RELEASE_JSON_FILE="$(umask 077; mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/miniflux-release-XXXXXX.json")"
+MF_RELEASE_META_FILE="$(umask 077; mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/miniflux-release-XXXXXX.json")" || { print_error "Failed to create temporary release metadata file for ${APP_LABEL} (see ${LOGFILE})."; exit 1; }
 ADMIN_SEED_DIR=""
 ADMIN_SEED_CONF=""
-trap 'rm -rf -- "${TMP_STAGE_DIR:-}" "${RELEASE_JSON_FILE:-}"; cleanup_admin_seed_artifacts' EXIT
+trap 'rm -rf -- "${TMP_STAGE_DIR:-}" "${MF_RELEASE_META_FILE:-}"; cleanup_admin_seed_artifacts' EXIT
 
 # Clear any inherited export attribute on RELEASE_JSON so large GitHub responses never trigger E2BIG.
 unset RELEASE_JSON
@@ -827,9 +911,9 @@ else
         exit 1
     fi
 fi
-printf '%s' "$RELEASE_JSON" > "$RELEASE_JSON_FILE"
+printf '%s' "$RELEASE_JSON" > "$MF_RELEASE_META_FILE" || { print_error "Failed to write ${APP_LABEL} release metadata to temporary file (see ${LOGFILE})."; exit 1; }
 
-if ! RELEASE_INFO="$(python3 -I - "$ASSET_NAME" "$GITHUB_REPOSITORY" "$RELEASE_JSON_FILE" <<'PYEOF'
+if ! RELEASE_INFO="$(python3 -I - "$ASSET_NAME" "$GITHUB_REPOSITORY" "$MF_RELEASE_META_FILE" <<'PYEOF'
 import json, re, sys
 
 asset_name, repo, rel_path = sys.argv[1:4]
@@ -897,8 +981,8 @@ PYEOF
     print_error "Failed to parse ${APP_LABEL} release metadata from GitHub."
     exit 1
 fi
-rm -f -- "$RELEASE_JSON_FILE"
-RELEASE_JSON_FILE=""
+rm -f -- "$MF_RELEASE_META_FILE"
+MF_RELEASE_META_FILE=""
 
 mapfile -t _mf_rel_lines <<< "$RELEASE_INFO"
 MINIFLUX_TAG="${_mf_rel_lines[0]:-}"
@@ -922,7 +1006,7 @@ if [[ -e "$APP_VERSION_FILE" || -L "$APP_VERSION_FILE" ]]; then
 fi
 
 report_progress 45 "Downloading and verifying ${APP_LABEL} ${MINIFLUX_VERSION}..."
-TMP_STAGE_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/miniflux-stage-XXXXXX")"
+TMP_STAGE_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/miniflux-stage-XXXXXX")" || { print_error "Failed to create temporary staging directory for ${APP_LABEL} (see ${LOGFILE})."; exit 1; }
 
 if ! af_logged download_file "$DOWNLOAD_URL" "${TMP_STAGE_DIR}/miniflux" "$PACKAGE_NAME" "$ASSET_DIGEST"; then
     unset RELEASE_JSON
@@ -977,9 +1061,17 @@ if [[ "$RETAINED_CONFIG" == true ]]; then
             print_error "Failed to check existing ${APP_LABEL} users in PostgreSQL database '${DB_NAME}' (see ${LOGFILE})."
             exit 1
         fi
+        PRE_USER_EXISTED="${PRE_USER_EXISTED%$'\r'}"
+        if [[ "$PRE_USER_EXISTED" == non_public_schema:* ]]; then
+            _mf_non_public_schema="${PRE_USER_EXISTED#non_public_schema:}"
+        _mf_non_public_schema="${_mf_non_public_schema//[^A-Za-z0-9_.-]/?}"
+            print_error "Refusing ${APP_LABEL} zero-user check: 'users' relation resolves outside schema 'public' (schema '${_mf_non_public_schema:-unknown}') in PostgreSQL database '${DB_NAME}'. Verify or migrate your schema before retrying."
+            unset _mf_non_public_schema PRE_USER_EXISTED
+            exit 1
+        fi
         PRE_USER_EXISTED="${PRE_USER_EXISTED//[[:space:]]/}"
         if [[ "$PRE_USER_EXISTED" != "" && "$PRE_USER_EXISTED" != "1" ]]; then
-            print_error "Unexpected ${APP_LABEL} user existence check output: '${PRE_USER_EXISTED}' (see ${LOGFILE})."
+            print_error "Unexpected ${APP_LABEL} user existence check output: '${PRE_USER_EXISTED//[^A-Za-z0-9_.:-]/?}' (see ${LOGFILE})."
             exit 1
         fi
         if [[ -z "$PRE_USER_EXISTED" ]]; then
@@ -1002,6 +1094,8 @@ fi
 DB_CREATED_FRESH=0
 ROLE_CREATED_FRESH=0
 OWNER_RECORD_CREATED_FRESH=0
+ROLE_CREATE_PENDING=0
+DB_CREATE_PENDING=0
 PG_PORT="5432"
 
 miniflux_rollback_hook() {
@@ -1014,11 +1108,27 @@ miniflux_rollback_hook() {
         rm -rf -- "$ADMIN_SEED_DIR" || hook_ok=false
         ADMIN_SEED_DIR=""
     fi
-    if [[ -n "${RELEASE_JSON_FILE:-}" ]]; then
-        rm -f -- "$RELEASE_JSON_FILE" || hook_ok=false
-        RELEASE_JSON_FILE=""
+    if [[ -n "${MF_RELEASE_META_FILE:-}" ]]; then
+        rm -f -- "$MF_RELEASE_META_FILE" || hook_ok=false
+        MF_RELEASE_META_FILE=""
     fi
     local pg_drop_ok=true
+    # A CREATE that the server committed but whose psql exited non-zero (signal, dropped connection)
+    # leaves *_CREATE_PENDING set: claim the object only if it provably is ours (the role carries our
+    # freshly generated SCRAM verifier; the database is owned by that fresh role).
+    if [[ "${ROLE_CREATE_PENDING:-0}" -eq 1 && "${ROLE_CREATED_FRESH:-0}" -ne 1 ]]; then
+        if [[ -n "${MINIFLUX_DB_SCRAM:-}" ]] && miniflux_pending_object_is_ours role "${PG_PORT:-5432}"; then
+            ROLE_CREATED_FRESH=1
+        fi
+        ROLE_CREATE_PENDING=0
+    fi
+    unset MINIFLUX_DB_SCRAM
+    if [[ "${DB_CREATE_PENDING:-0}" -eq 1 && "${DB_CREATED_FRESH:-0}" -ne 1 && "${ROLE_CREATED_FRESH:-0}" -eq 1 ]]; then
+        if miniflux_pending_object_is_ours database "${PG_PORT:-5432}"; then
+            DB_CREATED_FRESH=1
+        fi
+        DB_CREATE_PENDING=0
+    fi
     if [[ "${DB_CREATED_FRESH:-0}" -eq 1 || "${ROLE_CREATED_FRESH:-0}" -eq 1 ]]; then
         if ! drop_local_miniflux_db_and_role "${PG_PORT:-5432}" "${DB_CREATED_FRESH:-0}" "${ROLE_CREATED_FRESH:-0}"; then
             hook_ok=false
@@ -1050,9 +1160,8 @@ if [[ "$RETAINED_CONFIG" == true ]]; then
         exit 1
     fi
 
-    NEW_MEDIA_KEY="$(umask 077; openssl rand -hex 32)"
-    if [[ ! "$NEW_MEDIA_KEY" =~ ^[a-f0-9]{64}$ ]]; then
-        print_error "Failed to generate a valid MEDIA_PROXY_PRIVATE_KEY for Miniflux."
+    if ! NEW_MEDIA_KEY="$(umask 077; openssl rand -hex 32)" || [[ ! "$NEW_MEDIA_KEY" =~ ^[a-f0-9]{64}$ ]]; then
+        print_error "Failed to generate a valid MEDIA_PROXY_PRIVATE_KEY for ${APP_LABEL} (see ${LOGFILE})."
         exit 1
     fi
     BASE_DOMAIN="$(get_base_domain || true)"
@@ -1196,14 +1305,12 @@ else
         exit 1
     fi
 
-    MINIFLUX_DB_PASSWORD="$(umask 077; openssl rand -hex 32)"
-    if [[ ! "$MINIFLUX_DB_PASSWORD" =~ ^[a-f0-9]{64}$ ]]; then
-        print_error "Failed to generate a valid PostgreSQL password for Miniflux."
+    if ! MINIFLUX_DB_PASSWORD="$(umask 077; openssl rand -hex 32)" || [[ ! "$MINIFLUX_DB_PASSWORD" =~ ^[a-f0-9]{64}$ ]]; then
+        print_error "Failed to generate a valid PostgreSQL password for ${APP_LABEL} (see ${LOGFILE})."
         exit 1
     fi
-    MINIFLUX_MEDIA_KEY="$(umask 077; openssl rand -hex 32)"
-    if [[ ! "$MINIFLUX_MEDIA_KEY" =~ ^[a-f0-9]{64}$ ]]; then
-        print_error "Failed to generate a valid MEDIA_PROXY_PRIVATE_KEY for Miniflux."
+    if ! MINIFLUX_MEDIA_KEY="$(umask 077; openssl rand -hex 32)" || [[ ! "$MINIFLUX_MEDIA_KEY" =~ ^[a-f0-9]{64}$ ]]; then
+        print_error "Failed to generate a valid MEDIA_PROXY_PRIVATE_KEY for ${APP_LABEL} (see ${LOGFILE})."
         exit 1
     fi
 
@@ -1234,20 +1341,34 @@ PYEOF
     fi
     unset _scram_re
 
+    # Write provenance BEFORE CREATE ROLE (after absence verification) so a hard crash between
+    # CREATE ROLE and database setup never leaves an unowned role blocking retries and DELETE_DATA.
+    if ! write_miniflux_database_ownership "$DB_OWNER_FILE" "miniflux" "127.0.0.1" "$PG_PORT" "miniflux" "$MINIFLUX_DB_PASSWORD"; then
+        unset MINIFLUX_DB_SCRAM
+        print_error "Failed to record ${APP_LABEL} PostgreSQL database ownership in ${DB_OWNER_FILE}."
+        exit 1
+    fi
+    OWNER_RECORD_CREATED_FRESH=1
+
     # Pass the pre-computed SCRAM-SHA-256 verifier via stdin only, suppress statement logging in this
     # session, and discard stderr so neither the verifier nor any credential material reaches logs.
+    # The verifier stays set until the role is confirmed so rollback can prove a committed-but-failed
+    # CREATE ROLE is ours (miniflux_pending_object_is_ours).
+    ROLE_CREATE_PENDING=1
     if ! runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
         psql -Xq --port="$PG_PORT" --dbname=postgres -v ON_ERROR_STOP=1 <<SQL >/dev/null 2>/dev/null
 SET log_statement = 'none';
 CREATE ROLE miniflux LOGIN PASSWORD '${MINIFLUX_DB_SCRAM}';
 SQL
     then
-        unset MINIFLUX_DB_SCRAM
         print_error "Failed to create PostgreSQL role 'miniflux' on port ${PG_PORT}."
         exit 1
     fi
-    unset MINIFLUX_DB_SCRAM
     ROLE_CREATED_FRESH=1
+    ROLE_CREATE_PENDING=0
+    unset MINIFLUX_DB_SCRAM
+
+    DB_CREATE_PENDING=1
 
     if ! af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
         psql -Xq --port="$PG_PORT" --dbname=postgres -v ON_ERROR_STOP=1 <<'SQL'
@@ -1258,6 +1379,7 @@ SQL
         exit 1
     fi
     DB_CREATED_FRESH=1
+    DB_CREATE_PENDING=0
 
     if ! af_logged runuser -u postgres -- env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="C.UTF-8" \
         psql -Xq --port="$PG_PORT" --dbname=miniflux -v ON_ERROR_STOP=1 <<'SQL'
@@ -1267,12 +1389,6 @@ SQL
         print_error "Failed to assign public schema ownership for PostgreSQL database 'miniflux'."
         exit 1
     fi
-
-    if ! write_miniflux_database_ownership "$DB_OWNER_FILE" "miniflux" "127.0.0.1" "$PG_PORT" "miniflux" "$MINIFLUX_DB_PASSWORD"; then
-        print_error "Failed to record ${APP_LABEL} PostgreSQL database ownership in ${DB_OWNER_FILE}."
-        exit 1
-    fi
-    OWNER_RECORD_CREATED_FRESH=1
 
     MINIFLUX_DB_URL="postgres://miniflux:${MINIFLUX_DB_PASSWORD}@127.0.0.1:${PG_PORT}/miniflux?sslmode=disable"
     BASE_DOMAIN="$(get_base_domain || true)"
@@ -1326,9 +1442,17 @@ elif ! has_lock "$PACKAGE_NAME"; then
         print_error "Failed to check existing ${APP_LABEL} users in PostgreSQL database '${DB_NAME}' (see ${LOGFILE})."
         exit 1
     fi
+    USER_EXISTED="${USER_EXISTED%$'\r'}"
+    if [[ "$USER_EXISTED" == non_public_schema:* ]]; then
+        _mf_non_public_schema="${USER_EXISTED#non_public_schema:}"
+        _mf_non_public_schema="${_mf_non_public_schema//[^A-Za-z0-9_.-]/?}"
+        print_error "Refusing ${APP_LABEL} zero-user seeding: 'users' relation resolves outside schema 'public' (schema '${_mf_non_public_schema:-unknown}') in PostgreSQL database '${DB_NAME}'. Verify or migrate your schema before retrying."
+        unset _mf_non_public_schema USER_EXISTED
+        exit 1
+    fi
     USER_EXISTED="${USER_EXISTED//[[:space:]]/}"
     if [[ "$USER_EXISTED" != "" && "$USER_EXISTED" != "1" ]]; then
-        print_error "Unexpected ${APP_LABEL} user existence check output: '${USER_EXISTED}' (see ${LOGFILE})."
+        print_error "Unexpected ${APP_LABEL} user existence check output: '${USER_EXISTED//[^A-Za-z0-9_.:-]/?}' (see ${LOGFILE})."
         exit 1
     fi
     if [[ -z "$USER_EXISTED" ]]; then
@@ -1351,16 +1475,28 @@ elif ! has_lock "$PACKAGE_NAME"; then
     unset USER_EXISTED
 fi
 
+restore_admin_seed_signal_traps() {
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ -n "${_prev_hup_trap:-}" ]]; then
+        eval "$_prev_hup_trap"
+    else
+        trap - HUP
+    fi
+    unset _prev_hup_trap
+}
+
 if [[ "$NEED_ADMIN_SEED" == true ]]; then
     report_progress 84 "Seeding ${APP_LABEL} administrator account..."
     # Use a private tmpfs directory under /run and signal traps so plaintext credentials never touch persistent
-    # /etc storage and are unlinked immediately on SIGINT/SIGTERM even if rollback restore of /etc/miniflux fails.
+    # /etc storage and are unlinked immediately on SIGHUP/SIGINT/SIGTERM even if rollback restore of /etc/miniflux fails.
+    _prev_hup_trap="$(trap -p HUP)"
+    trap 'cleanup_admin_seed_artifacts; exit 129' HUP
     trap 'cleanup_admin_seed_artifacts; exit 130' INT
     trap 'cleanup_admin_seed_artifacts; exit 143' TERM
     if ! ADMIN_SEED_DIR="$(umask 077; mktemp -d "${ADMIN_SEED_PARENT}/miniflux-seed.XXXXXX")"; then
         ADMIN_SEED_DIR=""
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
+        restore_admin_seed_signal_traps
         print_error "Failed to allocate temporary ${APP_LABEL} admin seed directory (see ${LOGFILE})."
         exit 1
     fi
@@ -1385,15 +1521,13 @@ safe_write_text(seed_path, "\n".join(lines) + "\n", 0o600)
 PYEOF
     ); then
         cleanup_admin_seed_artifacts
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
+        restore_admin_seed_signal_traps
         print_error "Failed to create temporary ${APP_LABEL} admin seed configuration."
         exit 1
     fi
     if ! chown root:miniflux "$ADMIN_SEED_DIR" "$ADMIN_SEED_CONF" || ! chmod 0750 "$ADMIN_SEED_DIR" || ! chmod 0640 "$ADMIN_SEED_CONF"; then
         cleanup_admin_seed_artifacts
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
+        restore_admin_seed_signal_traps
         print_error "Failed to secure temporary ${APP_LABEL} admin seed configuration (see ${LOGFILE})."
         exit 1
     fi
@@ -1402,15 +1536,13 @@ PYEOF
     if ! af_logged runuser -u miniflux -- env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$APP_DATA_DIR" LANG="C.UTF-8" \
         "$APP_BINARY" -c "$ADMIN_SEED_CONF" -run-cleanup-tasks; then
         cleanup_admin_seed_artifacts
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
+        restore_admin_seed_signal_traps
         print_error "Failed to seed ${APP_LABEL} administrator account (see ${LOGFILE})."
         exit 1
     fi
 
     cleanup_admin_seed_artifacts
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    restore_admin_seed_signal_traps
     unset ADMIN_USER ADMIN_PASS MINIFLUX_DB_URL MINIFLUX_DB_PASSWORD
 fi
 
