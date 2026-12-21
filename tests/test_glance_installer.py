@@ -26,6 +26,7 @@ from installer_test_helpers import (  # noqa: E402
     replace_paths_once,
     stage_common_sh_into,
 )
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 
 def _format_proc_ip_hex(ip_str):
@@ -953,9 +954,15 @@ class GlanceInstallerTest(unittest.TestCase):
         )
 
     def _verify_bcrypt_password(self, bcrypt_hash, plaintext):
+        try:
+            import bcrypt as _bcrypt
+        except ImportError:
+            _bcrypt = None
+        if _bcrypt is not None:
+            return _bcrypt.checkpw(plaintext.encode("utf-8"), bcrypt_hash.encode("ascii"))
         htpasswd = shutil.which("htpasswd")
         if not htpasswd:
-            self.skipTest("htpasswd not available on host")
+            self.skipTest("neither python3-bcrypt nor htpasswd is available on host")
         ht_file = self.root / ".htpasswd-verify"
         ht_file.write_text(f"u:{bcrypt_hash}\n", encoding="utf-8")
         res = subprocess.run(
@@ -990,7 +997,11 @@ class GlanceInstallerTest(unittest.TestCase):
     def test_fresh_install_default_port_and_auth(self):
         res = self._run(
             self.installer,
-            {"MASTER_USER": "afadmin", "MASTER_PASS": "Sup3rS3cret!Pass"},
+            {
+                "MASTER_USER": "afadmin",
+                "MASTER_PASS": "Sup3rS3cret!Pass",
+                "AF_UPDATE_CHANNEL": "stable",
+            },
         )
         self.assertEqual(res.returncode, 0, msg=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}\nLOG:\n{self._read_install_log()}")
 
@@ -998,6 +1009,14 @@ class GlanceInstallerTest(unittest.TestCase):
         self.assertTrue((self.root / "install/.glance.lock").is_file())
         self.assertEqual((self.root / "opt/glance/.af-version").read_text(encoding="utf-8").strip(), "0.8.8")
         self.assertTrue((self.root / "opt/glance/glance").is_file())
+
+        # Extracted and managed paths have explicit service-usable modes despite umask 077
+        self.assertEqual(stat.S_IMODE((self.root / "opt/glance").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.root / "opt/glance/glance").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.root / "etc/glance").stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE((self.root / "var/lib/glance").stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE((self.root / "var/lib/glance/assets").stat().st_mode), 0o750)
+        self.assertEqual(stat.S_IMODE((self.root / "etc/systemd/system/af-glance.service").stat().st_mode), 0o644)
 
         # tzdata is included in apt-get install deps (Finding 15)
         apt_calls = [c["args"] for c in self._read_commands() if c["cmd"] == "apt-get" and "install" in c["args"]]
@@ -1836,20 +1855,51 @@ class GlanceInstallerTest(unittest.TestCase):
         doc_py = yaml.safe_load((self.root / "etc/glance/glance.yml").read_text(encoding="utf-8"))
         self.assertEqual(doc_py["auth"]["users"]["afadmin"]["password-hash"], stub_hash)
 
-        # 2. Force htpasswd fallback on fresh install
+        # 2. Force htpasswd fallback on fresh install (use hermetic mock htpasswd if apache2-utils is absent on host)
         (self.root / "etc/glance/glance.yml").unlink()
-        res_ht = self._run(
-            self.installer,
-            {
-                "MASTER_USER": "afadmin",
-                "MASTER_PASS": "HtpasswdBack!2",
-                "AF_GLANCE_TEST_BCRYPT_MODE": "htpasswd",
-            },
-        )
+        mock_htpasswd = self.root / "mock-bin/htpasswd"
+        htpasswd_marker = self.root / ".htpasswd-mock-used"
+        created_mock_htpasswd = False
+        if not shutil.which("htpasswd"):
+            try:
+                import bcrypt as _host_bcrypt  # noqa: F401  (the mock htpasswd hashes with it)
+            except ImportError:
+                self.skipTest("neither apache2-utils htpasswd nor python3-bcrypt is available on host")
+            mock_htpasswd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import bcrypt, sys\n"
+                "from pathlib import Path\n"
+                "if sys.argv[1:] != ['-niB', '-C', '10', 'glanceuser']:\n"
+                "    sys.stderr.write(f'Unexpected htpasswd argv: {sys.argv[1:]}\\n')\n"
+                "    raise SystemExit(2)\n"
+                "pw = sys.stdin.buffer.readline().rstrip(b'\\r\\n')\n"
+                "digest = bcrypt.hashpw(pw, bcrypt.gensalt(rounds=10, prefix=b'2b')).decode('ascii')\n"
+                "digest = '$2y$' + digest[4:]\n"
+                f"Path({str(htpasswd_marker)!r}).write_text('used', encoding='utf-8')\n"
+                "print(f'glanceuser:{digest}')\n",
+                encoding="utf-8",
+            )
+            mock_htpasswd.chmod(0o755)
+            created_mock_htpasswd = True
+        try:
+            res_ht = self._run(
+                self.installer,
+                {
+                    "MASTER_USER": "afadmin",
+                    "MASTER_PASS": "HtpasswdBack!2",
+                    "AF_GLANCE_TEST_BCRYPT_MODE": "htpasswd",
+                },
+            )
+        finally:
+            if created_mock_htpasswd:
+                mock_htpasswd.unlink(missing_ok=True)
         self.assertEqual(res_ht.returncode, 0, msg=f"STDERR:\n{res_ht.stderr}\nLOG:\n{self._read_install_log()}")
+        if created_mock_htpasswd:
+            self.assertTrue(htpasswd_marker.is_file(), msg="mock htpasswd backend was not invoked")
         doc_ht = yaml.safe_load((self.root / "etc/glance/glance.yml").read_text(encoding="utf-8"))
         ht_hash = doc_ht["auth"]["users"]["afadmin"]["password-hash"]
         self.assertNotEqual(ht_hash, stub_hash)
+        self.assertTrue(ht_hash.startswith("$2a$10$"), msg=f"expected $2a$10$ normalized hash, got {ht_hash!r}")
         self.assertTrue(self._verify_bcrypt_password(ht_hash, "HtpasswdBack!2"))
 
     def test_preexisting_master_creds_file_seeds_auth(self):
@@ -3172,6 +3222,9 @@ class GlanceInstallerTest(unittest.TestCase):
             f'#!/bin/sh\n'
             f'printf "%s\\n" "$*" >> "{timeout_log}"\n'
             f'if [ "${{TEST_TIMEOUT_FAIL:-}}" = "1" ]; then exit 124; fi\n'
+            f'if [ "${{TEST_TIMEOUT_FAIL:-}}" = "validate" ]; then\n'
+            f'    case "$*" in *config:validate*) exit 124 ;; esac\n'
+            f'fi\n'
             f'exec "{real_timeout}" "$@"\n',
             encoding="utf-8",
         )
@@ -3192,6 +3245,14 @@ class GlanceInstallerTest(unittest.TestCase):
             )
             self.assertNotEqual(res_to.returncode, 0)
             self.assertRegex(res_to.stdout + res_to.stderr + self._read_install_log(), r"(?i)timed out after 60s")
+
+            # Simulated timeout (rc 124) on config:validate fails closed and rolls back
+            res_to_val = self._run(
+                self.installer,
+                {"AF_PACKAGE_ACTION": "reinstall", "TEST_LATEST_VERSION": "0.8.9", "TEST_TIMEOUT_FAIL": "validate"},
+            )
+            self.assertNotEqual(res_to_val.returncode, 0)
+            self.assertRegex(res_to_val.stdout + res_to_val.stderr + self._read_install_log(), r"(?i)configuration validation timed out after 60s")
         finally:
             timeout_mock.unlink(missing_ok=True)
 
@@ -3291,6 +3352,31 @@ class GlanceInstallerTest(unittest.TestCase):
         self.assertIn("Skipping Glance install directory", res_mp.stdout + res_mp.stderr)
         self.assertTrue((self.root / "opt/glance").is_dir())
         self.assertFalse((self.root / "install/.glance.lock").exists())
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        installer_src = (ROOT / "packages/package/install/installpackage-glance").read_text(encoding="utf-8")
+        remover_src = (ROOT / "packages/package/remove/removepackage-glance").read_text(encoding="utf-8")
+        for label, src in (("installpackage-glance", installer_src), ("removepackage-glance", remover_src)):
+            for forbidden in (":-/" + "var/log/aetherflow", ":-/" + "var/lib/aetherflow", ":-/" + "var/tmp"):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp/aetherflow-scratch"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
+class GlanceCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("glance")
 
 
 if __name__ == "__main__":
