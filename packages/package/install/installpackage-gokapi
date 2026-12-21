@@ -446,9 +446,10 @@ if [[ "$GOKAPI_CONFIG_EXISTED" == true && "$GOKAPI_EXTERNAL_DB" != true && "$GOK
         exit 1
     fi
     find "$GOKAPI_INSPECT_DIR" -mindepth 1 -maxdepth 1 -name 'gokapi-ro-*' -exec rm -rf -- {} +
+    GOKAPI_SQLITE_INSPECT_REASON=""
     gokapi_inspect_sqlite_once() {
         python3 -I - "$GOKAPI_SQLITE_DB" "$GOKAPI_DATA_DIR" "$GOKAPI_INSPECT_DIR" <<'PYEOF'
-import os, posixpath, signal, sqlite3, stat, sys, tempfile
+import os, posixpath, re, signal, sqlite3, stat, sys, tempfile
 
 # SIGTERM/SIGHUP (manual runs) unwind the TemporaryDirectory context; SIGKILLed runs leave the copy
 # in the root-only inspection directory, which the next run sweeps.
@@ -462,6 +463,38 @@ norm_db = posixpath.normpath(db_path)
 norm_data = posixpath.normpath(allowed_data_dir)
 if "//" in norm_db or not norm_db.startswith(norm_data + "/") or norm_db == norm_data:
     raise SystemExit(f"Refusing SQLite path outside {norm_data}: {norm_db}")
+
+VIRTUAL_TABLE_RE = re.compile(r"^\s*create\s+virtual\s+table\b", re.IGNORECASE)
+SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?(?:\*/|$)", re.DOTALL)
+
+
+class UntrustedSchema(Exception):
+    pass
+
+
+def untrusted_schema_reason(conn):
+    # Upstream Gokapi v2.2.x has only plain tables. Ask SQLite itself (PRAGMA table_list,
+    # SQLite >= 3.37) so SQL comments in sqlite_master cannot hide a virtual table.
+    for obj_type, obj_name in conn.execute(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')"
+    ).fetchall():
+        return f"unexpected SQLite {obj_type} '{obj_name}' in schema"
+    try:
+        rows = conn.execute("PRAGMA main.table_list").fetchall()
+    except sqlite3.DatabaseError:
+        rows = None
+    if rows:
+        # Report the virtual table itself before its shadow tables.
+        for row in sorted(rows, key=lambda r: r[2] != "virtual"):
+            if row[2] != "table":
+                return f"unexpected SQLite {row[2]} table '{row[1]}' in schema"
+        return None
+    for obj_name, obj_sql in conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
+    ).fetchall():
+        if isinstance(obj_sql, str) and VIRTUAL_TABLE_RE.match(SQL_COMMENT_RE.sub(" ", obj_sql)):
+            return f"unexpected SQLite virtual table '{obj_name}' in schema"
+    return None
 
 def open_dir_nofollow(path):
     parts = [p for p in posixpath.normpath(path).split("/") if p]
@@ -477,6 +510,15 @@ def open_dir_nofollow(path):
         raise
 
 def inspect_conn(conn):
+    # Defense in depth when root opens a service-controlled SQLite file: disable trusted_schema
+    # and refuse triggers or virtual tables (upstream Gokapi v2.2.4 defines only 8 plain tables).
+    conn.execute("PRAGMA trusted_schema = OFF;")
+    reason = untrusted_schema_reason(conn)
+    if reason:
+        # Reads cannot fire triggers, so a plain update may go on: the caller treats this as
+        # "not inspected" (no zero-user recovery, rotation refused). The post-stop write path
+        # refuses the same schema fatally.
+        raise UntrustedSchema(reason)
     uv = int(conn.execute("PRAGMA user_version;").fetchone()[0])
     has_users = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Users'"
@@ -500,50 +542,67 @@ os.close(data_fd)
 parent_fd = open_dir_nofollow(parent_dir)
 try:
     def snapshot():
-        # Identity of every file SQLite would read. -shm is never copied (SQLite rebuilds it), so its
-        # constant mmap updates are ignored. Any change between before/after copy = transient retry.
+        # Identity of every file SQLite would read. Enforce !S_ISLNK, S_ISREG, and st_nlink <= 1
+        # fatally here (nlink == 0 stays transient). -shm is never copied (SQLite rebuilds it), so
+        # its constant mmap updates are excluded from the snapshot dict while still checked fatally.
         snap = {}
         for suffix in ("", "-wal", "-journal"):
+            fname = base_name + suffix
             try:
-                st_x = os.lstat(base_name + suffix, dir_fd=parent_fd)
+                st_x = os.lstat(fname, dir_fd=parent_fd)
             except FileNotFoundError:
                 snap[suffix] = None
                 continue
+            if stat.S_ISLNK(st_x.st_mode) or not stat.S_ISREG(st_x.st_mode) or st_x.st_nlink > 1:
+                raise SystemExit(f"Refusing unsafe SQLite file: {posixpath.join(parent_dir, fname)}")
             snap[suffix] = (st_x.st_mode, st_x.st_ino, st_x.st_size, st_x.st_mtime_ns)
+        shm_name = base_name + "-shm"
+        try:
+            st_shm = os.lstat(shm_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(st_shm.st_mode) or not stat.S_ISREG(st_shm.st_mode) or st_shm.st_nlink > 1:
+                raise SystemExit(f"Refusing unsafe SQLite sidecar: {posixpath.join(parent_dir, shm_name)}")
         return snap
 
-    sidecar_sizes = {}
-    for suffix in ("-wal", "-shm", "-journal"):
-        sc_name = base_name + suffix
-        try:
-            st_sc = os.lstat(sc_name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            sidecar_sizes[suffix] = 0
-            continue
-        if stat.S_ISLNK(st_sc.st_mode) or not stat.S_ISREG(st_sc.st_mode) or st_sc.st_nlink > 1:
-            raise SystemExit(f"Refusing unsafe SQLite sidecar: {posixpath.join(parent_dir, sc_name)}")
-        sidecar_sizes[suffix] = st_sc.st_size
-
-    # O_NONBLOCK: a FIFO swapped in by the still-running service must not block root.
-    # SQLite only ever opens the private copy made from this verified fd (never the live path or
-    # /proc/self/fd/N, which SQLite would re-resolve to a path the service can replace).
-    db_fd = os.open(base_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
     try:
-        st_db = os.fstat(db_fd)
-        if not stat.S_ISREG(st_db.st_mode) or st_db.st_nlink > 1:
-            raise SystemExit(f"Refusing unsafe SQLite database path: {norm_db}")
-        db_size = st_db.st_size
+        # Take the before-snapshot first so size budgeting, empty-sidecar skips, and post-copy
+        # stability checks all read from one consistent view (closing the pre-snapshot -wal race).
+        before = snapshot()
+        if before[""] is None:
+            raise OSError("SQLite database vanished during inspection")
 
-        if db_size == 0 and st_db.st_nlink == 1:
-            print("empty")
-            print("0")
-            print("0")
-            sys.exit(0)
-
-        total_copy_bytes = db_size + sidecar_sizes["-wal"] + sidecar_sizes["-journal"]
+        # O_NONBLOCK: a FIFO swapped in by the still-running service must not block root.
+        # SQLite only ever opens the private copy made from this verified fd (never the live path or
+        # /proc/self/fd/N, which SQLite would re-resolve to a path the service can replace).
         try:
-            if st_db.st_nlink == 0:
+            db_fd = os.open(base_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        except FileNotFoundError:
+            raise OSError("SQLite database vanished during inspection")
+        except OSError as exc:
+            raise SystemExit(f"Refusing unsafe SQLite database path: {norm_db} ({exc.strerror})")
+        try:
+            st_db = os.fstat(db_fd)
+            if not stat.S_ISREG(st_db.st_mode) or st_db.st_nlink > 1:
+                raise SystemExit(f"Refusing unsafe SQLite database path: {norm_db}")
+            if st_db.st_nlink == 0 or st_db.st_ino != before[""][1]:
                 raise OSError("SQLite database was replaced during inspection")
+
+            if (
+                st_db.st_size == 0
+                and before[""][2] == 0
+                and (before["-wal"] is None or before["-wal"][2] == 0)
+                and (before["-journal"] is None or before["-journal"][2] == 0)
+            ):
+                print("empty")
+                print("0")
+                print("0")
+                sys.exit(0)
+
+            total_copy_bytes = sum(
+                before[s][2] for s in ("", "-wal", "-journal") if before[s] is not None
+            )
             # Gokapi keeps only metadata in SQLite (uploads live on disk), so 64 MiB is ample.
             # Never use more than a quarter of the free space of the root-only inspection fs.
             vfs = os.statvfs(inspect_dir)
@@ -552,15 +611,14 @@ try:
                 # Never hand SQLite a path it would re-resolve (/proc/self/fd/N is a magic link that
                 # SQLite readlink()s back to a path the service can replace); too big to copy -> skip.
                 raise OSError(f"SQLite files exceed the {copy_cap}-byte inspection copy limit")
-            before = snapshot()
-            if before[""] is None or before[""][1] != st_db.st_ino:
-                raise OSError("SQLite database was replaced during inspection")
+
             with tempfile.TemporaryDirectory(prefix="gokapi-ro-", dir=inspect_dir) as tmpd:
                 os.chmod(tmpd, 0o700)
                 budget = copy_cap
                 for suffix in ("", "-wal", "-journal"):
                     fname = base_name + suffix
-                    if suffix and sidecar_sizes[suffix] <= 0:
+                    info = before[suffix]
+                    if suffix and (info is None or info[2] <= 0):
                         continue
                     if suffix:
                         try:
@@ -580,6 +638,8 @@ try:
                             raise SystemExit(f"Refusing unsafe SQLite file: {posixpath.join(parent_dir, fname)}")
                         if st_src.st_nlink == 0:
                             raise OSError(f"SQLite file {fname} was unlinked during inspection")
+                        if st_src.st_ino != info[1]:
+                            raise OSError(f"SQLite file {fname} was replaced during inspection")
                         with open(os.path.join(tmpd, fname), "wb") as dst_f:
                             while True:
                                 chunk = os.read(src_fd, min(1024 * 1024, budget + 1))
@@ -600,13 +660,17 @@ try:
                     state, uv, count = inspect_conn(conn)
                 finally:
                     conn.close()
-        except (sqlite3.DatabaseError, OSError) as exc:
-            # Transient while the service is live (checkpoint race, ENOSPC, growth):
-            # exit 3 so the caller can retry, and finally continue without inspection.
-            print(f"SQLite inspection of {norm_db} failed: {exc}", file=sys.stderr)
-            sys.exit(3)
-    finally:
-        os.close(db_fd)
+        finally:
+            os.close(db_fd)
+    except UntrustedSchema as exc:
+        print(f"{exc}; not reading it")
+        sys.exit(4)
+    except (sqlite3.DatabaseError, OSError) as exc:
+        # Transient while the service is live (checkpoint race, ENOSPC, growth) or unreadable DB:
+        # exit 3 so the caller can retry, and finally continue without inspection.
+        reason = " ".join(str(exc).split())[:300]
+        print(reason)
+        sys.exit(3)
 
     print(state)
     print(uv)
@@ -616,8 +680,8 @@ finally:
 PYEOF
     }
     # Exit 3 = transient failure while the live service writes (checkpoint race, growth past the
-    # copy cap, ENOSPC): retry, then continue without inspection. Rotation stays refused (needs
-    # user_version 14) and zero-user recovery is skipped; the post-stop path re-verifies anyway.
+    # copy cap, ENOSPC) or an unreadable DB: retry, then continue without inspection. Rotation stays
+    # refused (needs user_version 14) and zero-user recovery is skipped; post-stop re-verifies anyway.
     _db_inspect=""
     _db_rc=0
     for _db_try in 1 2 3; do
@@ -626,8 +690,20 @@ PYEOF
         [[ $_db_rc -eq 3 && $_db_try -lt 3 ]] || break
         sleep 1
     done
-    if [[ $_db_rc -eq 3 ]]; then
-        print_warn "Could not inspect ${GOKAPI_SQLITE_DB} (it kept changing, is too large to copy, or is unreadable); continuing without zero-user recovery (password rotation will be refused)."
+    if [[ $_db_rc -eq 4 ]]; then
+        # Unexpected trigger/view/virtual table: never read further; plain updates continue.
+        GOKAPI_SQLITE_INSPECT_REASON="${_db_inspect//$'\r'/ }"
+        GOKAPI_SQLITE_INSPECT_REASON="${GOKAPI_SQLITE_INSPECT_REASON//$'\n'/ }"
+        print_warn "Not inspecting ${GOKAPI_SQLITE_DB} (${GOKAPI_SQLITE_INSPECT_REASON}); continuing without zero-user recovery (password rotation will be refused)."
+        _db_inspect=$'uninspected\n\n0'
+    elif [[ $_db_rc -eq 3 ]]; then
+        GOKAPI_SQLITE_INSPECT_REASON="${_db_inspect//$'\r'/ }"
+        GOKAPI_SQLITE_INSPECT_REASON="${GOKAPI_SQLITE_INSPECT_REASON//$'\n'/ }"
+        if [[ -n "$GOKAPI_SQLITE_INSPECT_REASON" ]]; then
+            print_warn "Could not inspect ${GOKAPI_SQLITE_DB} (${GOKAPI_SQLITE_INSPECT_REASON}); continuing without zero-user recovery (password rotation will be refused)."
+        else
+            print_warn "Could not inspect ${GOKAPI_SQLITE_DB} (it kept changing, is too large to copy, or is unreadable); continuing without zero-user recovery (password rotation will be refused)."
+        fi
         _db_inspect=$'uninspected\n\n0'
     elif [[ $_db_rc -ne 0 ]]; then
         print_error "Failed to inspect existing Gokapi SQLite database ${GOKAPI_SQLITE_DB}."
@@ -771,7 +847,11 @@ if [[ "$GOKAPI_DO_ROTATE" == true ]]; then
     fi
     if [[ "$GOKAPI_SQLITE_USER_VERSION" != "14" ]]; then
         if [[ "$GOKAPI_SQLITE_STATE" == "uninspected" ]]; then
-            print_error "Refusing Gokapi password rotation: the existing SQLite database could not be inspected while Gokapi was running (see the warning above), so its schema version is not known to be the supported v14 schema."
+            if [[ -n "${GOKAPI_SQLITE_INSPECT_REASON:-}" ]]; then
+                print_error "Refusing Gokapi password rotation: the existing SQLite database could not be inspected (${GOKAPI_SQLITE_INSPECT_REASON}), so its schema version is not known to be the supported v14 schema."
+            else
+                print_error "Refusing Gokapi password rotation: the existing SQLite database could not be inspected (see the warning above), so its schema version is not known to be the supported v14 schema."
+            fi
         else
             print_error "Refusing Gokapi password rotation: SQLite database schema version '${GOKAPI_SQLITE_USER_VERSION:-unknown}' is not the supported v14 schema."
         fi
@@ -831,48 +911,179 @@ gokapi_ensure_scratch_dir() {
             print_error "Refusing unsafe AF_JOB_SCRATCH_ROOT: ${AF_JOB_SCRATCH_ROOT}"
             exit 1
         fi
-        local _scratch_prefix="" _scratch_comp
-        local -a _scratch_comps=()
-        IFS='/' read -r -a _scratch_comps <<< "${_scratch_root#/}"
-        for _scratch_comp in "${_scratch_comps[@]}"; do
-            _scratch_prefix="${_scratch_prefix}/${_scratch_comp}"
-            # Root-owned symlinks (distro layouts) are trusted; anything else could redirect root.
-            if [[ -L "$_scratch_prefix" && "$(stat -c %u -- "$_scratch_prefix" 2>/dev/null)" != "${EUID}" ]]; then
-                print_error "Refusing AF_JOB_SCRATCH_ROOT with a symlinked component not owned by the installing user: ${_scratch_prefix}"
-                exit 1
-            fi
-            [[ -e "$_scratch_prefix" ]] || break
-        done
-        if ! mkdir -p -- "$_scratch_root" || [[ -L "$_scratch_root" || ! -d "$_scratch_root" || ! -w "$_scratch_root" ]]; then
-            print_error "AF_JOB_SCRATCH_ROOT is not a usable directory: ${_scratch_root}"
-            exit 1
-        fi
-        local _scratch_owner="" _scratch_mode=""
-        # Every ancestor must be owned by root or the installing user, and may only be
-        # group/world-writable when sticky (/tmp, /var/tmp); otherwise its owner/writers could
-        # rename the scratch directory away and swap in their own before root uses it.
-        _scratch_prefix=""
-        for _scratch_comp in "${_scratch_comps[@]}"; do
-            if [[ "${_scratch_prefix}/${_scratch_comp}" == "$_scratch_root" ]]; then
-                break
-            fi
-            _scratch_prefix="${_scratch_prefix}/${_scratch_comp}"
-            if ! read -r _scratch_owner _scratch_mode < <(stat -L -c '%u %a' -- "$_scratch_prefix"); then
-                print_error "Failed to stat AF_JOB_SCRATCH_ROOT component ${_scratch_prefix}."
-                exit 1
-            fi
-            if [[ "$_scratch_owner" != 0 && "$_scratch_owner" != "${EUID}" ]] \
-                || { (( 8#${_scratch_mode} & 8#022 )) && ! (( 8#${_scratch_mode} & 8#1000 )); }; then
-                print_error "Refusing AF_JOB_SCRATCH_ROOT ${_scratch_root}: ancestor ${_scratch_prefix} must be owned by root or uid ${EUID} and not group/world-writable unless sticky."
-                exit 1
-            fi
-        done
-        if ! read -r _scratch_owner _scratch_mode < <(stat -c '%u %a' -- "$_scratch_root"); then
-            print_error "Failed to stat AF_JOB_SCRATCH_ROOT ${_scratch_root}."
-            exit 1
-        fi
-        if [[ "$_scratch_owner" != "${EUID}" ]] || (( 8#${_scratch_mode} & 8#022 )); then
-            print_error "Refusing AF_JOB_SCRATCH_ROOT ${_scratch_root}: it must be owned by uid ${EUID} and not group/world-writable."
+        local _scratch_err=""
+        if ! _scratch_err="$(python3 -I - "$_scratch_root" 2>&1 <<'PYEOF'
+import os, posixpath, stat, sys
+
+scratch_root = sys.argv[1]
+euid = os.geteuid()
+parts = [p for p in scratch_root.split("/") if p]
+if not scratch_root.startswith("/") or not parts or any(p in (".", "..") for p in parts):
+    raise SystemExit(f"Refusing unsafe AF_JOB_SCRATCH_ROOT: {scratch_root}")
+
+def check_ancestor_dir(fd, display_path):
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+    # Every ancestor must be owned by root or the installing user, and may only be
+    # group/world-writable when sticky (/tmp, /var/tmp); otherwise its owner/writers could
+    # rename the scratch directory away and swap in their own before root uses it.
+    if st.st_uid not in (0, euid) or ((st.st_mode & 0o022) and not (st.st_mode & 0o1000)):
+        raise SystemExit(
+            f"Refusing AF_JOB_SCRATCH_ROOT {scratch_root}: ancestor {display_path} "
+            f"must be owned by root or uid {euid} and not group/world-writable unless sticky."
+        )
+
+def walk_existing_dir(path_parts, hops):
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    cur_real = "/"
+    try:
+        check_ancestor_dir(fd, "/")
+        for comp in path_parts:
+            prefix = posixpath.join(cur_real, comp)
+            st_l = os.lstat(comp, dir_fd=fd)
+            if stat.S_ISLNK(st_l.st_mode):
+                if st_l.st_uid not in (0, euid):
+                    raise SystemExit(
+                        f"Refusing AF_JOB_SCRATCH_ROOT {scratch_root}: symlink component {prefix} "
+                        f"must be owned by root or uid {euid}."
+                    )
+                if hops >= 40:
+                    raise SystemExit(f"Refusing AF_JOB_SCRATCH_ROOT {scratch_root}: too many symlink levels.")
+                link_target = os.readlink(comp, dir_fd=fd)
+                if ".." in link_target.split("/"):
+                    # normpath would fold "x/.." lexically before x (maybe a symlink) is resolved.
+                    raise SystemExit(
+                        f"Refusing AF_JOB_SCRATCH_ROOT {scratch_root}: symlink component {prefix} has a '..' in its target."
+                    )
+                resolved = posixpath.normpath(
+                    link_target if link_target.startswith("/") else posixpath.join(cur_real, link_target)
+                )
+                target_parts = [p for p in resolved.split("/") if p]
+                nxt_fd, nxt_real = walk_existing_dir(target_parts, hops + 1)
+                os.close(fd)
+                fd = nxt_fd
+                cur_real = nxt_real
+                continue
+            if not stat.S_ISDIR(st_l.st_mode):
+                raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError:
+                raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+            os.close(fd)
+            fd = nxt
+            cur_real = prefix
+            check_ancestor_dir(fd, cur_real)
+        return fd, cur_real
+    except Exception:
+        os.close(fd)
+        raise
+
+fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+cur_real = "/"
+try:
+    check_ancestor_dir(fd, "/")
+    missing_from = len(parts)
+    # Walk and validate every existing component BEFORE creating anything.
+    for idx, comp in enumerate(parts):
+        is_leaf = idx == len(parts) - 1
+        prefix = "/" + "/".join(parts[:idx + 1])
+        try:
+            st_l = os.lstat(comp, dir_fd=fd)
+        except FileNotFoundError:
+            missing_from = idx
+            break
+        if is_leaf:
+            if stat.S_ISLNK(st_l.st_mode):
+                raise SystemExit(f"Refusing AF_JOB_SCRATCH_ROOT {scratch_root}: leaf must not be a symlink.")
+            if not stat.S_ISDIR(st_l.st_mode):
+                raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+            try:
+                nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError:
+                raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+            os.close(fd)
+            fd = nxt
+            cur_real = posixpath.join(cur_real, comp)
+            continue
+        if stat.S_ISLNK(st_l.st_mode):
+            if st_l.st_uid not in (0, euid):
+                raise SystemExit(
+                    f"Refusing AF_JOB_SCRATCH_ROOT {scratch_root}: symlink component {prefix} "
+                    f"must be owned by root or uid {euid}."
+                )
+            link_target = os.readlink(comp, dir_fd=fd)
+            if ".." in link_target.split("/"):
+                # normpath would fold "x/.." lexically before x (maybe a symlink) is resolved.
+                raise SystemExit(
+                    f"Refusing AF_JOB_SCRATCH_ROOT {scratch_root}: symlink component {prefix} has a '..' in its target."
+                )
+            resolved = posixpath.normpath(
+                link_target if link_target.startswith("/") else posixpath.join(cur_real, link_target)
+            )
+            target_parts = [p for p in resolved.split("/") if p]
+            try:
+                nxt_fd, nxt_real = walk_existing_dir(target_parts, 1)
+            except FileNotFoundError:
+                raise SystemExit(
+                    f"Refusing AF_JOB_SCRATCH_ROOT {scratch_root}: dangling symlink component {prefix}."
+                )
+            os.close(fd)
+            fd = nxt_fd
+            cur_real = nxt_real
+            continue
+        if not stat.S_ISDIR(st_l.st_mode):
+            raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+        try:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError:
+            raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+        os.close(fd)
+        fd = nxt
+        cur_real = posixpath.join(cur_real, comp)
+        check_ancestor_dir(fd, prefix)
+
+    # Create missing components one at a time via dir_fd + O_DIRECTORY|O_NOFOLLOW.
+    for idx in range(missing_from, len(parts)):
+        comp = parts[idx]
+        is_leaf = idx == len(parts) - 1
+        prefix = "/" + "/".join(parts[:idx + 1])
+        created = False
+        try:
+            os.mkdir(comp, 0o700, dir_fd=fd)
+            created = True
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root} ({exc.strerror})")
+        try:
+            nxt = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError:
+            raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+        if created:
+            os.fchmod(nxt, 0o700)
+        elif not is_leaf:
+            check_ancestor_dir(nxt, prefix)
+        os.close(fd)
+        fd = nxt
+
+    # Verify the leaf on the open O_DIRECTORY|O_NOFOLLOW fd (never a symlink).
+    st_leaf = os.fstat(fd)
+    if not stat.S_ISDIR(st_leaf.st_mode):
+        raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+    if st_leaf.st_uid != euid or (st_leaf.st_mode & 0o022):
+        raise SystemExit(
+            f"Refusing AF_JOB_SCRATCH_ROOT {scratch_root}: it must be owned by uid {euid} "
+            f"and not group/world-writable."
+        )
+    if not os.access(".", os.W_OK | os.X_OK, dir_fd=fd):
+        raise SystemExit(f"AF_JOB_SCRATCH_ROOT is not a usable directory: {scratch_root}")
+finally:
+    os.close(fd)
+PYEOF
+        )"; then
+            print_error "${_scratch_err:-AF_JOB_SCRATCH_ROOT is not a usable directory: ${_scratch_root}}"
             exit 1
         fi
         GOKAPI_SCRATCH_DIR="$_scratch_root"
@@ -1915,6 +2126,36 @@ if not external_db and sqlite_db_path and auth_method == 0:
         pw_hash = hash_gokapi_password(seed_password, salt_admin)
         conn = sqlite3.connect(sqlite_db_path)
         try:
+            conn.execute("PRAGMA trusted_schema = OFF;")
+            if db_exists:
+                for obj_type, obj_name in conn.execute(
+                    "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')"
+                ).fetchall():
+                    raise ValueError(
+                        f"Refusing Gokapi SQLite database {sqlite_db_path}: unexpected SQLite {obj_type} '{obj_name}' in schema"
+                    )
+                try:
+                    tl_rows = conn.execute("PRAGMA main.table_list").fetchall()
+                except sqlite3.DatabaseError:
+                    tl_rows = None
+                if tl_rows:
+                    for tl_row in sorted(tl_rows, key=lambda r: r[2] != "virtual"):
+                        if tl_row[2] != "table":
+                            raise ValueError(
+                                f"Refusing Gokapi SQLite database {sqlite_db_path}: unexpected SQLite {tl_row[2]} table '{tl_row[1]}' in schema"
+                            )
+                else:
+                    for obj_name, obj_sql in conn.execute(
+                        "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall():
+                        if isinstance(obj_sql, str) and re.match(
+                            r"^\s*create\s+virtual\s+table\b",
+                            re.sub(r"--[^\n]*|/\*.*?(?:\*/|$)", " ", obj_sql, flags=re.DOTALL),
+                            re.IGNORECASE,
+                        ):
+                            raise ValueError(
+                                f"Refusing Gokapi SQLite database {sqlite_db_path}: unexpected SQLite virtual table '{obj_name}' in schema"
+                            )
             if not db_exists:
                 # Only a brand-new database gets its journal mode set here; an existing one is
                 # left untouched until the post-stop re-checks below have passed.
@@ -1943,11 +2184,12 @@ if not external_db and sqlite_db_path and auth_method == 0:
                     )
                 if not admin_user:
                     raise ValueError("Admin username is required to seed Gokapi SQLite database")
-                # Keep per-user rows (API keys, E2E configs, file requests and their uploads): Gokapi
-                # removes orphans itself at startup, and deleting UploadRequests would hide the files
-                # uploaded through them forever. Instead give the new SuperAdmin an Id above every Id
-                # any table (or the AUTOINCREMENT sequence) has ever referenced, so it can never
-                # inherit an old user's keys, sessions or requests.
+                # Do not delete per-user rows here: on its first start after recovery, upstream
+                # Gokapi deletes orphaned ApiKeys and orphaned UploadRequests including files
+                # uploaded through them (FileServing.go cleanInvalidFileRequests), while E2EConfig
+                # orphans stay unused and regular uploads are kept. Give the new SuperAdmin an Id
+                # above every Id any table (or the AUTOINCREMENT sequence) has ever referenced, so
+                # it can never inherit an old user's keys, sessions, E2E config or requests.
                 existing_tables = {
                     r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
                 }
@@ -2177,7 +2419,7 @@ finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$GOKAPI_READY_TARGET"
 
 commit_app_versions
 chmod 0644 /opt/gokapi/.af-version
-write_lock "${PACKAGE_NAME}"
+write_lock "${PACKAGE_NAME}" 9>&-
 if [[ -n "${GOKAPI_DISPLAY_ADMIN_USER:-}" ]]; then
     report_progress 100 "Gokapi ${GOKAPI_VERSION} installed on ${LISTEN_ADDR} (admin user: ${GOKAPI_DISPLAY_ADMIN_USER})."
 else

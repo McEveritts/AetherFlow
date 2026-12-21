@@ -288,6 +288,14 @@ elif command == 'systemctl':
                 )
                 conn.commit()
                 conn.close()
+            elif race_hook == 'add_trigger_during_stop':
+                db_path = root / 'var/lib/gokapi/data/gokapi.sqlite'
+                conn = sqlite3.connect(db_path)
+                conn.execute(
+                    "CREATE TRIGGER evil_stop_trig AFTER INSERT ON Users BEGIN SELECT 1; END;"
+                )
+                conn.commit()
+                conn.close()
         active_file.unlink(missing_ok=True)
     elif sub in ('start', 'restart'):
         if sub == 'restart' and failure == 'restart':
@@ -503,6 +511,10 @@ class GokapiFixture:
             'install', 'tmp', 'releases', 'users', 'systemd-state',
         ):
             (self.root / rel).mkdir(parents=True, exist_ok=True)
+        # Pin 0755 so the scratch-root ancestor check (no group/world-writable ancestors) does not
+        # depend on the host umask (a 0002 umask would otherwise make these group-writable).
+        for rel in ('tmp', 'var', 'var/tmp'):
+            (self.root / rel).chmod(0o755)
 
         rendered_host = (
             MOCK_HOST_CMD
@@ -2278,8 +2290,10 @@ class GokapiInstallerTests(unittest.TestCase):
         self.assertEqual(len(users), 1)
         self.assertEqual(users[0][1], 'walrecovered')
         self.assertEqual(list(self.fx.root.glob('**/gokapi-ro-*')), [])
-        # Lead r8: per-user rows are kept (upstream cleans orphans; deleting UploadRequests would
-        # hide their uploads forever); the new SuperAdmin gets an Id above every referenced Id.
+        # Lead r8 / Round 10: per-user rows are left in place here (on first start after recovery,
+        # upstream deletes orphaned ApiKeys and UploadRequests including files uploaded through
+        # them via FileServing.go cleanInvalidFileRequests, while E2EConfig orphans stay unused and
+        # regular uploads are kept); the new SuperAdmin gets an Id above every referenced Id.
         self.assertGreater(users[0][0], 7)
         chk = sqlite3.connect(db_file)
         try:
@@ -2317,14 +2331,46 @@ class GokapiInstallerTests(unittest.TestCase):
             'reinstall', TEST_VERSION='2.2.4', AF_KEEP_EXISTING_SECRETS='0', AF_CONFIG_PASS='rotate-bad-db-123'
         )
         self.assertNotEqual(r_rot.returncode, 0)
-        self.assertIn('could not be inspected', (r_rot.stdout + r_rot.stderr))
+        rot_out = r_rot.stdout + r_rot.stderr
+        self.assertIn('could not be inspected', rot_out)
+        self.assertIn('not a database', rot_out.lower())
+        self.assertNotIn('while gokapi was running', rot_out.lower())
         self.assertFalse(
             any(c['cmd'] in ('apt-get', 'systemctl', 'chown') for c in fx_bad.read_commands()[cmd_before:])
         )
 
+    @staticmethod
+    def _install_python_hook(fx, marker, prelude):
+        """Wrap mock-bin/python3 so stdin scripts containing `marker` run `prelude` before exec()."""
+        wrapper = fx.root / 'mock-bin' / 'python3'
+        wrapper.write_text(
+            f'#!{sys.executable}\n'
+            'import os, subprocess, sys\n'
+            'args = sys.argv[1:]\n'
+            'if len(args) >= 2 and args[0] == "-I" and args[1] == "-":\n'
+            '    code = sys.stdin.read()\n'
+            f'    if {marker!r} in code:\n'
+            '        sys.argv = ["-", *args[2:]]\n'
+            '        ns = {"__name__": "__main__"}\n'
+            f'        exec({prelude!r}, ns)\n'
+            '        exec(compile(code, "<stdin>", "exec"), ns)\n'
+            '        sys.exit(0)\n'
+            '    pass_fds = ()\n'
+            '    try:\n'
+            '        os.fstat(3)\n'
+            '        pass_fds = (3,)\n'
+            '    except OSError:\n'
+            '        pass\n'
+            f'    p = subprocess.run([{sys.executable!r}, *args], input=code, text=True, pass_fds=pass_fds)\n'
+            '    sys.exit(p.returncode)\n'
+            f'os.execv({sys.executable!r}, [{sys.executable!r}, *args])\n'
+        )
+        wrapper.chmod(0o755)
+
     def test_scratch_root_trailing_slash_accepted_and_dotdot_refused(self):
-        # Lead r7: AF_JOB_SCRATCH_ROOT trailing slashes are stripped (no '//' in TMP_STAGE), while
-        # '.'/'..' components are refused.
+        # Lead r7 / Round 10 #1: AF_JOB_SCRATCH_ROOT trailing slashes are stripped (no '//' in TMP_STAGE),
+        # '.'/'..' components are refused, and all existing components (including symlink owners and targets)
+        # are validated BEFORE creating any missing directories.
         scratch = self.fx.root / 'tmp/scratch-slash'
         r_ok = self.fx.run('install', TEST_VERSION='2.2.4', AF_JOB_SCRATCH_ROOT=str(scratch) + '//')
         self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
@@ -2349,10 +2395,12 @@ class GokapiInstallerTests(unittest.TestCase):
         ww.chmod(0o777)
         r_ww = fx_ww.run('install', TEST_VERSION='2.2.4', AF_JOB_SCRATCH_ROOT=str(ww))
         self.assertNotEqual(r_ww.returncode, 0)
-        self.assertIn('not group/world-writable', r_ww.stdout + r_ww.stderr)
+        ww_out = r_ww.stdout + r_ww.stderr
+        self.assertIn('it must be owned by uid', ww_out)
+        self.assertIn('not group/world-writable', ww_out)
         self.assertFalse((fx_ww.root / 'install/.gokapi.lock').exists())
 
-        # Lead r8: a non-sticky group/world-writable ancestor is refused even if the leaf is private.
+        # Lead r8 / Round 10 #1: a non-sticky group/world-writable ancestor is refused BEFORE creating <anc>/scratch.
         fx_anc = GokapiFixture()
         self.addCleanup(fx_anc.close)
         anc = fx_anc.root / 'tmp/open-ancestor'
@@ -2362,7 +2410,78 @@ class GokapiInstallerTests(unittest.TestCase):
         r_anc = fx_anc.run('install', TEST_VERSION='2.2.4', AF_JOB_SCRATCH_ROOT=str(anc / 'scratch'))
         self.assertNotEqual(r_anc.returncode, 0)
         self.assertIn('not group/world-writable unless sticky', r_anc.stdout + r_anc.stderr)
+        self.assertFalse((anc / 'scratch').exists(), 'must not create leaf under refused ancestor')
         self.assertFalse((fx_anc.root / 'install/.gokapi.lock').exists())
+
+        # Round 10 #1: a foreign-owned symlink ancestor is refused BEFORE creating anything.
+        fx_sym = GokapiFixture()
+        self.addCleanup(fx_sym.close)
+        sym_target = fx_sym.root / 'tmp/sym-target'
+        sym_target.mkdir(parents=True)
+        sym_target.chmod(0o755)
+        sym_anc = fx_sym.root / 'tmp/foreign-sym-anc'
+        sym_anc.symlink_to(sym_target)
+        foreign_uid = 65534 if os.geteuid() != 65534 else 65533
+        self._install_python_hook(
+            fx_sym,
+            'check_ancestor_dir',
+            f'import os\n'
+            f'_real_lstat = os.lstat\n'
+            f'def _fake_lstat(path, *, dir_fd=None):\n'
+            f'    st = _real_lstat(path, dir_fd=dir_fd)\n'
+            f'    if path == "foreign-sym-anc":\n'
+            f'        vals = list(st)\n'
+            f'        vals[4] = {foreign_uid}\n'
+            f'        return os.stat_result(vals)\n'
+            f'    return st\n'
+            f'os.lstat = _fake_lstat\n',
+        )
+        r_sym = fx_sym.run('install', TEST_VERSION='2.2.4', AF_JOB_SCRATCH_ROOT=str(sym_anc / 'scratch'))
+        self.assertNotEqual(r_sym.returncode, 0)
+        sym_out = r_sym.stdout + r_sym.stderr
+        self.assertIn('symlink component', sym_out)
+        self.assertIn('must be owned by root or uid', sym_out)
+        self.assertFalse((sym_target / 'scratch').exists(), 'must not create leaf via foreign symlink')
+        self.assertFalse((fx_sym.root / 'install/.gokapi.lock').exists())
+
+        # Round 10 #1: an EUID-owned symlink ancestor pointing to a safe 0755 dir succeeds, while
+        # one pointing to a 0777 non-sticky dir is refused without creating the leaf.
+        fx_sym_ok = GokapiFixture()
+        self.addCleanup(fx_sym_ok.close)
+        ok_target = fx_sym_ok.root / 'tmp/safe-sym-target'
+        ok_target.mkdir(parents=True)
+        ok_target.chmod(0o755)
+        ok_link = fx_sym_ok.root / 'tmp/safe-sym-link'
+        ok_link.symlink_to(ok_target)
+        r_sym_ok = fx_sym_ok.run('install', TEST_VERSION='2.2.4', AF_JOB_SCRATCH_ROOT=str(ok_link / 'nested/scratch'))
+        self.assertEqual(r_sym_ok.returncode, 0, r_sym_ok.stdout + r_sym_ok.stderr)
+        self.assertTrue((ok_target / 'nested/scratch').is_dir())
+        self.assertEqual((ok_target / 'nested/scratch').stat().st_mode & 0o777, 0o700)
+
+        fx_sym_bad_target = GokapiFixture()
+        self.addCleanup(fx_sym_bad_target.close)
+        bad_target = fx_sym_bad_target.root / 'tmp/open-sym-target'
+        bad_target.mkdir(parents=True)
+        bad_target.chmod(0o777)
+        self.addCleanup(bad_target.chmod, 0o755)
+        bad_link = fx_sym_bad_target.root / 'tmp/open-sym-link'
+        bad_link.symlink_to(bad_target)
+        r_sym_bad = fx_sym_bad_target.run('install', TEST_VERSION='2.2.4', AF_JOB_SCRATCH_ROOT=str(bad_link / 'scratch'))
+        self.assertNotEqual(r_sym_bad.returncode, 0)
+        self.assertIn('not group/world-writable unless sticky', r_sym_bad.stdout + r_sym_bad.stderr)
+        self.assertFalse((bad_target / 'scratch').exists())
+
+        # Leaf symlink itself is refused.
+        fx_sym_leaf = GokapiFixture()
+        self.addCleanup(fx_sym_leaf.close)
+        leaf_target = fx_sym_leaf.root / 'tmp/leaf-target'
+        leaf_target.mkdir(parents=True)
+        leaf_target.chmod(0o700)
+        leaf_link = fx_sym_leaf.root / 'tmp/leaf-link'
+        leaf_link.symlink_to(leaf_target)
+        r_leaf = fx_sym_leaf.run('install', TEST_VERSION='2.2.4', AF_JOB_SCRATCH_ROOT=str(leaf_link))
+        self.assertNotEqual(r_leaf.returncode, 0)
+        self.assertIn('leaf must not be a symlink', r_leaf.stdout + r_leaf.stderr)
 
     def test_retained_uninstall_receipt_refuses_missing_or_empty_config_without_default_db(self):
         # Round 6 #2: after a retained uninstall, lock and /opt/gokapi are gone, leaving /install/.gokapi.retained.
@@ -2570,6 +2689,386 @@ class GokapiInstallerTests(unittest.TestCase):
                 self.assertEqual(list((fx.root / 'tmp').rglob('gokapi-api-err-*')), [])
                 self.assertEqual(list((fx.root / 'tmp').rglob('gokapi-py-err-*')), [])
                 self.assertEqual(list((fx.root / 'tmp').glob('tmp.*')), [])
+
+    def test_inspection_wal_appearing_before_or_after_snapshot_counts_wal_only_user(self):
+        # Round 10 #2: dropping pre-snapshot sidecar_sizes closes the race where a -wal appears
+        # between the old lstat and before=snapshot(). Whether the -wal appears right before
+        # snapshot() or during os.open() after snapshot(), the WAL-only user MUST be counted
+        # (never falsely classified as zero_users).
+        wal_writer = (
+            "import os, sqlite3, sys\n"
+            "c = sqlite3.connect(sys.argv[1])\n"
+            "c.execute('PRAGMA journal_mode=WAL')\n"
+            "c.execute('PRAGMA wal_autocheckpoint=0')\n"
+            "c.execute(\"INSERT INTO Users (Name, Password, Permissions, Userlevel, LastOnline, ResetPassword) "
+            "VALUES ('walonlyuser', 'walhash', 511, 0, 0, 0)\")\n"
+            "c.commit()\n"
+            "os._exit(0)\n"
+        )
+
+        for mode in ('after_snapshot_on_open', 'just_before_snapshot'):
+            with self.subTest(mode=mode):
+                fx = GokapiFixture()
+                self.addCleanup(fx.close)
+                self.assertEqual(fx.run('install', TEST_VERSION='2.2.4').returncode, 0)
+                db_file = fx.root / 'var/lib/gokapi/data/gokapi.sqlite'
+                conn = sqlite3.connect(db_file)
+                conn.execute('DELETE FROM Users')
+                conn.commit()
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE);')
+                conn.close()
+                for sfx in ('-wal', '-shm', '-journal'):
+                    (fx.root / f'var/lib/gokapi/data/gokapi.sqlite{sfx}').unlink(missing_ok=True)
+                self.assertEqual(fx.read_users(), [])
+
+                fired_marker = fx.root / '.af-wal-race-fired'
+                if mode == 'after_snapshot_on_open':
+                    prelude = (
+                        f'import os, subprocess, sys\n'
+                        f'_real_open = os.open\n'
+                        f'def _hook_open(path, flags, mode=0o777, *, dir_fd=None):\n'
+                        f'    fd = _real_open(path, flags, mode, dir_fd=dir_fd)\n'
+                        f'    if path == "gokapi.sqlite" and dir_fd is not None and not os.path.exists({str(fired_marker)!r}):\n'
+                        f'        open({str(fired_marker)!r}, "w").close()\n'
+                        f'        subprocess.run([{sys.executable!r}, "-I", "-c", {wal_writer!r}, {str(db_file)!r}], check=True)\n'
+                        f'    return fd\n'
+                        f'os.open = _hook_open\n'
+                    )
+                else:
+                    prelude = (
+                        f'import os, subprocess, sys\n'
+                        f'_real_lstat = os.lstat\n'
+                        f'def _hook_lstat(path, *, dir_fd=None):\n'
+                        f'    if path == "gokapi.sqlite" and dir_fd is not None and not os.path.exists({str(fired_marker)!r}):\n'
+                        f'        open({str(fired_marker)!r}, "w").close()\n'
+                        f'        subprocess.run([{sys.executable!r}, "-I", "-c", {wal_writer!r}, {str(db_file)!r}], check=True)\n'
+                        f'    return _real_lstat(path, dir_fd=dir_fd)\n'
+                        f'os.lstat = _hook_lstat\n'
+                    )
+                self._install_python_hook(fx, 'def inspect_conn(', prelude)
+
+                r = fx.run(
+                    'update',
+                    TEST_VERSION='2.2.4',
+                    MASTER_USER='ShouldNotSeed',
+                    MASTER_PASS='should-not-seed-123',
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(fired_marker.exists(), 'WAL injection hook did not trigger')
+                users = fx.read_users()
+                self.assertEqual(len(users), 1, users)
+                self.assertEqual(users[0][1], 'walonlyuser')
+                self.assertNotIn('detected zero-user', (r.stdout + r.stderr).lower())
+                self.assertNotIn('could not inspect', (r.stdout + r.stderr).lower())
+
+    def test_scratch_root_symlink_target_with_dotdot_refused(self):
+        # Lead r10 (audit L1, both models): a symlink whose target holds '..' after another symlink
+        # would be validated lexically (normpath) but resolved differently by the kernel.
+        fx = GokapiFixture()
+        self.addCleanup(fx.close)
+        base = fx.root / 'tmp/dd'
+        (base / 'safe').mkdir(parents=True)
+        (base / 'target').mkdir()
+        openp = base / 'open'
+        (openp / 'sub').mkdir(parents=True)
+        (openp / 'target').mkdir()
+        openp.chmod(0o777)
+        self.addCleanup(openp.chmod, 0o755)
+        for d in (base, base / 'safe', base / 'target', openp / 'sub', openp / 'target'):
+            d.chmod(0o755)
+        (base / 'safe' / 'sublink').symlink_to(openp / 'sub')
+        (base / 'safe' / 'evil').symlink_to('sublink/../target')
+        r = fx.run('install', TEST_VERSION='2.2.4', AF_JOB_SCRATCH_ROOT=str(base / 'safe' / 'evil' / 'scratch'))
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("has a '..' in its target", out)
+        self.assertFalse((base / 'safe' / 'target' / 'scratch').exists())
+        self.assertFalse((openp / 'target' / 'scratch').exists())
+        self.assertFalse((fx.root / 'install/.gokapi.lock').exists())
+
+    def test_sqlite_triggers_virtual_tables_refused_and_trusted_schema_off(self):
+        # Round 10 #3/#4 + lead r10: PRAGMA trusted_schema=OFF on every root-opened connection.
+        # A trigger, view or virtual table (also one hidden behind an SQL comment) is never read
+        # before the stop: a plain update goes on uninspected, password rotation is refused before
+        # any change, and the post-stop write path refuses it fatally. write_lock closes fd 9.
+        installer_src = (ROOT / 'packages/package/install/installpackage-gokapi').read_text()
+        self.assertGreaterEqual(installer_src.count('PRAGMA trusted_schema = OFF;'), 2)
+        self.assertIn('write_lock "${PACKAGE_NAME}" 9>&-', installer_src)
+
+        hidden_vtab = (
+            "CREATE VIRTUAL TABLE evil_vtab USING fts5(content);",
+            "PRAGMA writable_schema = ON;",
+            "UPDATE sqlite_master SET sql = 'CREATE /* c */ VIRTUAL TABLE evil_vtab USING fts5(content)' "
+            "WHERE name = 'evil_vtab';",
+            "PRAGMA writable_schema = OFF;",
+        )
+        for kind, stmts in (
+            ('trigger', ('CREATE TRIGGER evil_trig AFTER INSERT ON Users BEGIN SELECT 1; END;',)),
+            ('view', ('CREATE VIEW evil_view AS SELECT * FROM Users;',)),
+            ('virtual table', ('CREATE VIRTUAL TABLE evil_vtab USING fts5(content);',)),
+            ('virtual table', hidden_vtab),
+        ):
+            with self.subTest(schema_object=kind, hidden=len(stmts) > 1):
+                fx = GokapiFixture()
+                self.addCleanup(fx.close)
+                self.assertEqual(fx.run('install', TEST_VERSION='2.2.3').returncode, 0)
+                db_file = fx.root / 'var/lib/gokapi/data/gokapi.sqlite'
+                conn = sqlite3.connect(db_file)
+                for stmt in stmts:
+                    conn.execute(stmt)
+                conn.commit()
+                conn.close()
+
+                cmd_before = len(fx.read_commands())
+                r_rot = fx.run(
+                    'update', TEST_VERSION='2.2.4', AF_KEEP_EXISTING_SECRETS='0', AF_CONFIG_PASS='rotated-secret-456'
+                )
+                out_rot = (r_rot.stdout + r_rot.stderr).lower()
+                self.assertEqual(r_rot.returncode, 1, out_rot)
+                self.assertIn(kind, out_rot)
+                self.assertIn('refusing gokapi password rotation', out_rot)
+                new_cmds = fx.read_commands()[cmd_before:]
+                # Only read-only probes may run before the refusal (no stop, chown, install, ...).
+                self.assertLessEqual(len(new_cmds), 1, new_cmds)
+                for c in new_cmds:
+                    self.assertNotIn(c.get('cmd'), ('chown', 'install', 'useradd', 'usermod', 'curl'), new_cmds)
+                    if c.get('cmd') == 'systemctl':
+                        self.assertIn((c.get('args') or [''])[0], ('is-active', 'is-enabled', 'show', 'cat'), new_cmds)
+                self.assertEqual((fx.root / 'opt/gokapi/.af-version').read_text().strip(), '2.2.3')
+
+                r = fx.run('update', TEST_VERSION='2.2.4')
+                out = (r.stdout + r.stderr).lower()
+                self.assertEqual(r.returncode, 0, out)
+                self.assertIn('not inspecting', out)
+                self.assertIn(kind, out)
+                self.assertEqual((fx.root / 'opt/gokapi/.af-version').read_text().strip(), '2.2.4')
+
+        # Post-stop TOCTOU: trigger added during systemctl stop -> refused & rolled back
+        fx_race = GokapiFixture()
+        self.addCleanup(fx_race.close)
+        self.assertEqual(fx_race.run('install', TEST_VERSION='2.2.3').returncode, 0)
+        conn = sqlite3.connect(fx_race.root / 'var/lib/gokapi/data/gokapi.sqlite')
+        conn.execute('DELETE FROM Users')
+        conn.commit()
+        conn.close()
+        r_race = fx_race.run('update', TEST_VERSION='2.2.4', TEST_STOP_RACE_HOOK='add_trigger_during_stop')
+        self.assertNotEqual(r_race.returncode, 0)
+        self.assertIn('trigger', (r_race.stdout + r_race.stderr).lower())
+        self.assertEqual((fx_race.root / 'opt/gokapi/.af-version').read_text().strip(), '2.2.3')
+        self.assertEqual(fx_race.read_users(), [])
+
+    def test_round8_inspect_dir_hardening_and_transient_vs_fatal_paths(self):
+        # Round 10 #6: coverage for stale gokapi-ro-* sweep, remover deleting /var/lib/af-gokapi-inspect
+        # (both DELETE_DATA values), non-0700 inspect dir refusal, copy cap exceeded -> transient,
+        # snapshot change -> transient, FIFO -wal / hardlinked -journal -> fatal, vanished sidecar -> transient.
+
+        # 1. Stale gokapi-ro-* sweep + remover deletes /var/lib/af-gokapi-inspect for both DELETE_DATA values
+        self.assertEqual(self.fx.run('install', TEST_VERSION='2.2.4').returncode, 0)
+        inspect_dir = self.fx.root / 'var/lib/af-gokapi-inspect'
+        stale_dir = inspect_dir / 'gokapi-ro-stale123'
+        stale_dir.mkdir(parents=True, mode=0o700)
+        inspect_dir.chmod(0o700)
+        (stale_dir / 'gokapi.sqlite').write_bytes(b'stale-copy')
+        r_upd = self.fx.run('update', TEST_VERSION='2.2.4')
+        self.assertEqual(r_upd.returncode, 0, r_upd.stdout + r_upd.stderr)
+        self.assertFalse(stale_dir.exists(), 'stale gokapi-ro-* copy was not swept')
+
+        for del_data in ('false', 'true'):
+            with self.subTest(remover_delete_data=del_data):
+                fx_rem = GokapiFixture()
+                self.addCleanup(fx_rem.close)
+                self.assertEqual(fx_rem.run('install', TEST_VERSION='2.2.4').returncode, 0)
+                rem_inspect = fx_rem.root / 'var/lib/af-gokapi-inspect'
+                (rem_inspect / 'gokapi-ro-orphan').mkdir(parents=True, mode=0o700)
+                rem_inspect.chmod(0o700)
+                r_rem = fx_rem.run('remove', DELETE_DATA=del_data)
+                self.assertEqual(r_rem.returncode, 0, r_rem.stdout + r_rem.stderr)
+                self.assertFalse(rem_inspect.exists(), f'remover failed to delete inspect dir (DELETE_DATA={del_data})')
+
+        # 2. Non-0700 inspect dir refused (rc 1, no commands run)
+        fx_mode = GokapiFixture()
+        self.addCleanup(fx_mode.close)
+        self.assertEqual(fx_mode.run('install', TEST_VERSION='2.2.4').returncode, 0)
+        bad_inspect = fx_mode.root / 'var/lib/af-gokapi-inspect'
+        bad_inspect.mkdir(parents=True, exist_ok=True)
+        bad_inspect.chmod(0o755)
+        cmd_before = len(fx_mode.read_commands())
+        r_mode = fx_mode.run('update', TEST_VERSION='2.2.4')
+        self.assertEqual(r_mode.returncode, 1)
+        self.assertIn('mode 0700', r_mode.stdout + r_mode.stderr)
+        self.assertEqual(len(fx_mode.read_commands()), cmd_before)
+
+        # 3. Copy cap exceeded (>64 MiB sparse -wal) -> transient (exit path 3, rotation refused, no recovery)
+        fx_cap = GokapiFixture()
+        self.addCleanup(fx_cap.close)
+        self.assertEqual(fx_cap.run('install', TEST_VERSION='2.2.4').returncode, 0)
+        cap_db = fx_cap.root / 'var/lib/gokapi/data/gokapi.sqlite'
+        c = sqlite3.connect(cap_db)
+        c.execute('DELETE FROM Users')
+        c.commit()
+        c.execute('PRAGMA wal_checkpoint(TRUNCATE);')
+        c.close()
+        cap_wal = fx_cap.root / 'var/lib/gokapi/data/gokapi.sqlite-wal'
+        with open(cap_wal, 'wb') as f:
+            f.truncate(65 * 1024 * 1024)
+        cmd_before = len(fx_cap.read_commands())
+        r_cap_rot = fx_cap.run(
+            'reinstall', TEST_VERSION='2.2.4', AF_KEEP_EXISTING_SECRETS='0', AF_CONFIG_PASS='rotate-cap-123'
+        )
+        out_cap_rot = (r_cap_rot.stdout + r_cap_rot.stderr).lower()
+        self.assertNotEqual(r_cap_rot.returncode, 0)
+        self.assertIn('could not be inspected', out_cap_rot)
+        self.assertIn('copy limit', out_cap_rot)
+        self.assertNotIn('while gokapi was running', out_cap_rot)
+        self.assertFalse(any(cmd['cmd'] in ('apt-get', 'systemctl', 'chown') for cmd in fx_cap.read_commands()[cmd_before:]))
+
+        r_cap_plain = fx_cap.run('update', TEST_VERSION='2.2.4', MASTER_USER='CapAdmin', MASTER_PASS='cap-secret-123')
+        out_cap_plain = (r_cap_plain.stdout + r_cap_plain.stderr).lower()
+        self.assertEqual(r_cap_plain.returncode, 0, r_cap_plain.stdout + r_cap_plain.stderr)
+        self.assertIn('could not inspect', out_cap_plain)
+        self.assertIn('copy limit', out_cap_plain)
+        self.assertEqual(fx_cap.read_users(), [], 'zero-user recovery must be skipped when copy cap exceeded')
+
+        # 4. Snapshot change mid-copy -> transient (plain update warns & skips recovery; rotation refused)
+        fx_snap = GokapiFixture()
+        self.addCleanup(fx_snap.close)
+        self.assertEqual(fx_snap.run('install', TEST_VERSION='2.2.4').returncode, 0)
+        snap_db = fx_snap.root / 'var/lib/gokapi/data/gokapi.sqlite'
+        c = sqlite3.connect(snap_db)
+        c.execute('DELETE FROM Users')
+        c.commit()
+        c.execute('PRAGMA wal_checkpoint(TRUNCATE);')
+        c.close()
+        self._install_python_hook(
+            fx_snap,
+            'def inspect_conn(',
+            f'import os\n'
+            f'_real_read = os.read\n'
+            f'_bumped = False\n'
+            f'def _hook_read(fd, n):\n'
+            f'    global _bumped\n'
+            f'    data = _real_read(fd, n)\n'
+            f'    if not _bumped:\n'
+            f'        _bumped = True\n'
+            f'        st = os.stat({str(snap_db)!r})\n'
+            f'        os.utime({str(snap_db)!r}, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))\n'
+            f'    return data\n'
+            f'os.read = _hook_read\n',
+        )
+        r_snap = fx_snap.run('update', TEST_VERSION='2.2.4', MASTER_USER='SnapAdmin', MASTER_PASS='snap-secret-123')
+        out_snap = (r_snap.stdout + r_snap.stderr).lower()
+        self.assertEqual(r_snap.returncode, 0, r_snap.stdout + r_snap.stderr)
+        self.assertIn('could not inspect', out_snap)
+        self.assertIn('changed during inspection', out_snap)
+        self.assertEqual(fx_snap.read_users(), [])
+
+        # 5. FIFO -wal and hardlinked -journal -> fatal (rc 1, no transient warning), both pre-existing
+        #    and when swapped in right before snapshot() inside gokapi_inspect_sqlite_once.
+        for kind, inject_at_inspect in (
+            ('fifo_wal', False),
+            ('fifo_wal', True),
+            ('hardlink_journal', False),
+            ('hardlink_journal', True),
+        ):
+            with self.subTest(fatal_sidecar=kind, inject_at_inspect=inject_at_inspect):
+                fx_fat = GokapiFixture()
+                self.addCleanup(fx_fat.close)
+                self.assertEqual(fx_fat.run('install', TEST_VERSION='2.2.4').returncode, 0)
+                data_dir = fx_fat.root / 'var/lib/gokapi/data'
+                wal_p = data_dir / 'gokapi.sqlite-wal'
+                jrn_p = data_dir / 'gokapi.sqlite-journal'
+                outside = fx_fat.root / 'tmp/hardlink-peer'
+                outside.write_bytes(b'peer')
+                wal_p.unlink(missing_ok=True)
+                jrn_p.unlink(missing_ok=True)
+                if not inject_at_inspect:
+                    if kind == 'fifo_wal':
+                        os.mkfifo(wal_p)
+                    else:
+                        os.link(outside, jrn_p)
+                else:
+                    if kind == 'fifo_wal':
+                        inject_stmt = f'os.mkfifo({str(wal_p)!r})'
+                    else:
+                        inject_stmt = f'os.link({str(outside)!r}, {str(jrn_p)!r})'
+                    self._install_python_hook(
+                        fx_fat,
+                        'def inspect_conn(',
+                        f'import os\n'
+                        f'_real_lstat = os.lstat\n'
+                        f'_done = False\n'
+                        f'def _hook_lstat(path, *, dir_fd=None):\n'
+                        f'    global _done\n'
+                        f'    if not _done and path == "gokapi.sqlite" and dir_fd is not None:\n'
+                        f'        _done = True\n'
+                        f'        {inject_stmt}\n'
+                        f'    return _real_lstat(path, dir_fd=dir_fd)\n'
+                        f'os.lstat = _hook_lstat\n',
+                    )
+                cmd_before = len(fx_fat.read_commands())
+                r_fat = fx_fat.run('update', TEST_VERSION='2.2.4')
+                out_fat = (r_fat.stdout + r_fat.stderr).lower()
+                self.assertEqual(r_fat.returncode, 1, r_fat.stdout + r_fat.stderr)
+                self.assertNotIn('could not inspect', out_fat)
+                if inject_at_inspect:
+                    self.assertIn('refusing unsafe sqlite file', out_fat)
+                self.assertEqual(len(fx_fat.read_commands()), cmd_before)
+
+        # 6. Vanished sidecar between before=snapshot() and os.open() -> transient
+        fx_van = GokapiFixture()
+        self.addCleanup(fx_van.close)
+        self.assertEqual(fx_van.run('install', TEST_VERSION='2.2.4').returncode, 0)
+        van_db = fx_van.root / 'var/lib/gokapi/data/gokapi.sqlite'
+        c = sqlite3.connect(van_db)
+        c.execute('DELETE FROM Users')
+        c.commit()
+        c.execute('PRAGMA wal_checkpoint(TRUNCATE);')
+        c.close()
+        van_wal = fx_van.root / 'var/lib/gokapi/data/gokapi.sqlite-wal'
+        van_wal.write_bytes(b'non-empty-wal-placeholder')
+        self._install_python_hook(
+            fx_van,
+            'def inspect_conn(',
+            f'import os\n'
+            f'_real_lstat = os.lstat\n'
+            f'_real_open = os.open\n'
+            f'def _hook_lstat(path, *, dir_fd=None):\n'
+            f'    if path == "gokapi.sqlite-wal" and dir_fd is not None and not os.path.exists({str(van_wal)!r}):\n'
+            f'        with open({str(van_wal)!r}, "wb") as f:\n'
+            f'            f.write(b"non-empty-wal-placeholder")\n'
+            f'    return _real_lstat(path, dir_fd=dir_fd)\n'
+            f'def _hook_open(path, flags, mode=0o777, *, dir_fd=None):\n'
+            f'    if path == "gokapi.sqlite-wal" and dir_fd is not None:\n'
+            f'        os.unlink({str(van_wal)!r})\n'
+            f'    return _real_open(path, flags, mode, dir_fd=dir_fd)\n'
+            f'os.lstat = _hook_lstat\n'
+            f'os.open = _hook_open\n',
+        )
+        r_van = fx_van.run('update', TEST_VERSION='2.2.4', MASTER_USER='VanAdmin', MASTER_PASS='van-secret-123')
+        out_van = (r_van.stdout + r_van.stderr).lower()
+        self.assertEqual(r_van.returncode, 0, r_van.stdout + r_van.stderr)
+        self.assertIn('could not inspect', out_van)
+        self.assertIn('vanished during inspection', out_van)
+        self.assertEqual(fx_van.read_users(), [])
+
+
+class GokapiCatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "gokapi")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
 
 
 if __name__ == '__main__':
