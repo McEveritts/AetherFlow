@@ -1892,11 +1892,10 @@ elif command == 'uname': print('x86_64')
 elif command == 'id':
     if arguments and arguments[-1] == 'af-maintainerr-build' and not (root / 'builder-user').exists(): sys.exit(1)
     print('1000')
-elif command == 'getent':
-    if app == 'bookstack' and len(arguments) >= 2 and arguments[1] == 'bookstack-build' and (root / f'bookstack-build-{arguments[0]}').exists():
-        print('bookstack-build:x:999:')
-        sys.exit(0)
-    sys.exit(2)
+elif command == 'getent' and app == 'bookstack' and len(arguments) >= 2 and arguments[1] == 'bookstack-build' and (root / f'bookstack-build-{arguments[0]}').exists():
+    print('bookstack-build:x:999:')
+    sys.exit(0)
+elif command == 'getent': sys.exit(2)
 elif command in ('pgrep', 'pkill'): sys.exit(1)
 elif command == 'useradd':
     if arguments[-1] == 'af-maintainerr-build': (root / 'builder-user').touch()
@@ -3099,6 +3098,16 @@ if command == 'systemctl':
             write_sym = self.shell(fixture, 'write_lock threadfin')
             self.assertNotEqual(write_sym.returncode, 0)
             self.assertTrue(outside.is_file())
+
+    def test_host_command_keeps_the_lines_app_test_modules_patch(self):
+        # App test modules text-patch these exact mock lines, e.g. to make `getent passwd <svc>`
+        # succeed so purge reaches userdel. Their str.replace() is a silent no-op if a line is
+        # reshaped, so add app special cases as separate branches above these lines.
+        for line in (
+            "elif command == 'getent': sys.exit(2)\n",
+            "elif command in ('curl', 'wget'):\n",
+        ):
+            self.assertEqual(HOST_COMMAND.count(line), 1, line)
 
     def test_removers_use_safe_tree_deletion_and_refuse_mounts_and_symlink_parents(self):
         for path in (ROOT / 'packages/package/remove').glob('removepackage-*'):
