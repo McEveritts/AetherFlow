@@ -16,6 +16,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 from installer_test_helpers import replace_paths_once, stage_common_sh_into
 
 
@@ -332,6 +333,12 @@ if proc_fd.is_dir():
             extra_fds.append(int(entry.name))
 
 npm_env = {k: v for k, v in os.environ.items() if k.startswith("npm_config_")}
+# Real npm >= 10 exits before resolving config when userconfig and globalconfig
+# name the same file (seen on the VM drill): mirror that.
+_ucfg = npm_env.get("npm_config_userconfig")
+if _ucfg and os.path.realpath(_ucfg) == os.path.realpath(npm_env.get("npm_config_globalconfig") or ""):
+    sys.stderr.write(f'Exit prior to config file resolving\ncause\ndouble-loading config "{_ucfg}" as "global", previously loaded as "user"\n')
+    sys.exit(1)
 with (STATE / "npm_invocations.jsonl").open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({
         "args": args,
@@ -941,6 +948,10 @@ class ActualBudgetInstallerTests(unittest.TestCase):
         ):
             (self.root / rel).mkdir(parents=True, exist_ok=True)
         (self.root / "var/tmp/scratch").chmod(0o700)
+        # The installers run apt-get early when the (root-mapped) system CA bundle is missing.
+        ca_bundle = self.root / "etc/ssl/certs/ca-certificates.crt"
+        ca_bundle.parent.mkdir(parents=True, exist_ok=True)
+        ca_bundle.write_text("# test CA bundle placeholder\n", encoding="utf-8")
 
         pkgs_dir = self.root / "opt/AetherFlow/packages"
         stage_common_sh_into(pkgs_dir, root=ROOT)
@@ -1329,7 +1340,10 @@ class ActualBudgetInstallerTests(unittest.TestCase):
         self.assertEqual(lockgen["npm_env"]["npm_config_registry"], "https://registry.npmjs.org/")
         self.assertEqual(lockgen["npm_env"]["npm_config_ignore_scripts"], "true")
         self.assertTrue(lockgen["npm_env"]["npm_config_userconfig"].endswith("/empty.npmrc"))
-        self.assertEqual(lockgen["npm_env"]["npm_config_userconfig"], lockgen["npm_env"]["npm_config_globalconfig"])
+        self.assertTrue(lockgen["npm_env"]["npm_config_globalconfig"].endswith("/empty-global.npmrc"))
+        self.assertNotEqual(lockgen["npm_env"]["npm_config_userconfig"], lockgen["npm_env"]["npm_config_globalconfig"])
+        self.assertEqual(ci_call["npm_env"]["npm_config_userconfig"], lockgen["npm_env"]["npm_config_userconfig"])
+        self.assertEqual(ci_call["npm_env"]["npm_config_globalconfig"], lockgen["npm_env"]["npm_config_globalconfig"])
         self.assertTrue(lockgen["cwd"].endswith("/app"))
         self.assertIn("--engine-strict", ci_call["args"])
         self.assertEqual(ci_call["npm_env"]["npm_config_ignore_scripts"], "true")
@@ -2146,6 +2160,32 @@ class ActualBudgetInstallerTests(unittest.TestCase):
         combined = res_notime.stdout + res_notime.stderr + self.install_log()
         self.assertIn("publish timestamp", combined.lower())
         self.assertEqual(self.npm_invocations(), [], "npm must not execute when --before timestamp cannot be derived")
+
+    # 21. Default /var/* paths are plain variables so matrix fixture path rewriting isolates them
+    def test_default_var_paths_are_rewritable_without_env_overrides(self):
+        for label, src_path in (("installer", INSTALLER_SRC), ("remover", REMOVER_SRC)):
+            source = src_path.read_text(encoding="utf-8")
+            for forbidden in (
+                ":- /var/",
+                ":-/var/log/aetherflow",
+                ":-/var/lib/aetherflow",
+                ":-/var/tmp",
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    source,
+                    f"{label} must assign default /var/... paths to DEFAULT_* variables before ${{VAR:-$DEFAULT}} expansion",
+                )
+
+
+class ActualBudgetCatalogLifecycleContract(unittest.TestCase):
+    # Reuse the catalog-wide lifecycle contract without re-running the whole matrix module.
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("actualbudget")
 
 
 if __name__ == "__main__":

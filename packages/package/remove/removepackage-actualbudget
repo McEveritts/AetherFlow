@@ -24,7 +24,8 @@ APP_INSTALL_DIR="/opt/actualbudget"
 APP_DATA_DIR="/var/lib/actualbudget"
 APP_CONFIG_DIR="/etc/actualbudget"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -47,7 +48,8 @@ report_progress 55 "Removing ${APP_LABEL} application bundle..."
 safe_rm_rf "$APP_INSTALL_DIR"
 
 # Clean validated stale scratch/build/stage directories left by interrupted installs.
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
 APP_INSTALL_PARENT="$(dirname "$APP_INSTALL_DIR")"
 _stale_removed="$(python3 -I - "$APP_INSTALL_PARENT" "$SCRATCH_ROOT" <<'PYEOF'
 import os, pathlib, re, stat, sys
