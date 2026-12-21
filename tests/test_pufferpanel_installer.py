@@ -14,9 +14,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 from installer_test_helpers import (
     dpkg_compare_versions_exit_code,
     replace_paths_once,
@@ -122,7 +124,9 @@ def load_cfg_lower():
 def parse_web_listen():
     host, port = "127.0.0.1", 8466
     cfg = load_cfg_lower()
-    host, port = _split_listen(cfg.get("web", {}).get("host"), host, port)
+    # Viper resolves literal dotted keys (e.g. "web.host") before nested maps.
+    raw = cfg.get("web.host") if "web.host" in cfg else cfg.get("web", {}).get("host")
+    host, port = _split_listen(raw, host, port)
     return host, port
 
 
@@ -133,11 +137,17 @@ def parse_sftp_listen():
     return host, port
 
 
-def ip_to_proc_hex(addr_str):
+def ip_to_proc_hex(addr_str, ipv4_only=False):
     import ipaddress, socket, struct
     clean = (addr_str or "127.0.0.1").strip().strip("[]")
-    if clean in ("", "*", "localhost"):
-        clean = "127.0.0.1" if clean == "localhost" else "0.0.0.0"
+    if clean in ("", "*", "0.0.0.0", "::"):
+        if ipv4_only and clean == "0.0.0.0":
+            return "tcp", "00000000"
+        # Go net.Listen("tcp", "0.0.0.0:p") / "[::]:p" on IPv6-capable Linux opens
+        # a dual-stack AF_INET6 socket shown as "::" in /proc/net/tcp6.
+        return "tcp6", "0" * 32
+    if clean == "localhost":
+        clean = "127.0.0.1"
     ip_obj = ipaddress.ip_address(clean)
     if ip_obj.version == 4:
         val = struct.unpack("=I", socket.inet_pton(socket.AF_INET, str(ip_obj)))[0]
@@ -170,6 +180,8 @@ def sync_fake_proc(svc):
 
     if svc.get("active"):
         host, port = parse_web_listen()
+        if flags.get("TEST_BIND_WILDCARD_ADDR"):
+            host = str(flags["TEST_BIND_WILDCARD_ADDR"])
         if flags.get("TEST_FOREIGN_AFTER_START"):
             listeners.append({
                 "pid": 9999,
@@ -195,7 +207,7 @@ def sync_fake_proc(svc):
                 "ppid": 1,
                 "comm": "foreign",
                 "uid": 1000,
-                "addr": host,
+                "addr": flags.get("TEST_DUAL_LISTENER_FOREIGN_ADDR", host),
                 "port": port,
                 "inode": 99993,
             })
@@ -210,7 +222,11 @@ def sync_fake_proc(svc):
                 "inode": 50001,
             })
 
+        cfg_now = load_cfg_lower()
+        daemon_enabled = cfg_now.get("daemon", {}).get("enable", True) is not False
         sftp_host, sftp_port = parse_sftp_listen()
+        if flags.get("TEST_SFTP_BIND_ADDR"):
+            sftp_host = str(flags["TEST_SFTP_BIND_ADDR"])
         if flags.get("TEST_FOREIGN_SFTP_LISTENER"):
             listeners.append({
                 "pid": 9998,
@@ -221,7 +237,7 @@ def sync_fake_proc(svc):
                 "port": sftp_port,
                 "inode": 99994,
             })
-        elif not flags.get("TEST_SFTP_BIND_FAILED"):
+        elif daemon_enabled and not flags.get("TEST_SFTP_BIND_FAILED"):
             listeners.append({
                 "pid": 4242,
                 "ppid": 1,
@@ -237,7 +253,7 @@ def sync_fake_proc(svc):
     idx4 = 0
     idx6 = 0
     for item in listeners:
-        table, ip_hex = ip_to_proc_hex(item["addr"])
+        table, ip_hex = ip_to_proc_hex(item["addr"], ipv4_only=bool(flags.get("TEST_IPV4_ONLY_WILDCARD")))
         port_hex = f"{int(item['port']):04X}"
         inode = int(item["inode"])
         uid = int(item["uid"])
@@ -532,7 +548,30 @@ elif cmd == "apt-get":
                             target.unlink()
                         elif target.exists():
                             shutil.rmtree(target, ignore_errors=True)
-                    if not flags.get("TEST_FAIL_USERDEL"):
+                    if flags.get("TEST_PLANT_SURVIVOR_ON_APT_PURGE"):
+                        plant = flags["TEST_PLANT_SURVIVOR_ON_APT_PURGE"]
+                        ppid = int(plant["pid"])
+                        ptid = int(plant.get("tid", ppid + 200000))
+                        proc_root = Path(os.environ.get("AF_PROC_ROOT") or str(ROOT / "proc"))
+                        pdir = proc_root / str(ppid)
+                        (pdir / "task" / str(ppid)).mkdir(parents=True, exist_ok=True)
+                        (pdir / "task" / str(ptid)).mkdir(parents=True, exist_ok=True)
+                        (pdir / "status").write_text(
+                            f"Name:\trogue\nState:\tZ (zombie)\nTgid:\t{ppid}\nPid:\t{ppid}\nThreads:\t2\n"
+                            "Uid:\t999\t999\t999\t999\nGid:\t999\t999\t999\t999\n",
+                            encoding="utf-8",
+                        )
+                        (pdir / "task" / str(ppid) / "status").write_text(
+                            f"Name:\trogue\nState:\tZ (zombie)\nTgid:\t{ppid}\nPid:\t{ppid}\n"
+                            "Uid:\t999\t999\t999\t999\nGid:\t999\t999\t999\t999\n",
+                            encoding="utf-8",
+                        )
+                        (pdir / "task" / str(ptid) / "status").write_text(
+                            f"Name:\trogue\nState:\tS (sleeping)\nTgid:\t{ppid}\nPid:\t{ptid}\n"
+                            "Uid:\t999\t999\t999\t999\nGid:\t999\t999\t999\t999\n",
+                            encoding="utf-8",
+                        )
+                    elif not flags.get("TEST_FAIL_USERDEL"):
                         users = load_json(USERS_STATE, {"users": [], "groups": []})
                         if "pufferpanel" in users["users"]:
                             users["users"].remove("pufferpanel")
@@ -546,7 +585,7 @@ elif cmd == "apt-get":
     sys.exit(0)
 
 elif cmd == "pufferpanel":
-    import shutil, sqlite3
+    import shutil, sqlite3, time
     if "db" in args and "upgrade" in args:
         fd1 = fd2 = ""
         try:
@@ -557,13 +596,29 @@ elif cmd == "pufferpanel":
             fd2 = os.readlink("/proc/self/fd/2")
         except OSError:
             pass
+        child_fds = []
+        child_fd_targets = {}
+        try:
+            for _fd in sorted(os.listdir("/proc/self/fd")):
+                try:
+                    child_fd_targets[_fd] = os.readlink(f"/proc/self/fd/{_fd}")
+                    child_fds.append(_fd)
+                except OSError:
+                    pass
+        except OSError:
+            pass
         with DB_UPG_LOG.open("a", encoding="utf-8") as ufh:
             ufh.write(json.dumps({
                 "args": args,
                 "puffer_panel_enable": os.environ.get("PUFFER_PANEL_ENABLE"),
                 "fd1": fd1,
                 "fd2": fd2,
+                "fds": child_fds,
+                "fd_targets": child_fd_targets,
             }) + "\n")
+        hang_secs = flags.get("TEST_HANG_DB_UPGRADE")
+        if hang_secs:
+            time.sleep(float(hang_secs))
         if flags.get("TEST_CHILD_NOISY_OUTPUT"):
             sys.stdout.write("\x1b[31mFAKE-ANSI\x1b[0m" + ("A" * 70000) + "\n")
             sys.stdout.flush()
@@ -818,16 +873,57 @@ elif cmd in ("id", "useradd", "usermod", "userdel", "groupdel", "getent"):
         save_json(USERS_STATE, users)
         sys.exit(0)
     elif cmd == "getent":
-        db, key = args[0], args[1]
+        db = args[0] if args else ""
+        key = args[1] if len(args) > 1 else None
+        passwd_uids = users.get("passwd_uids", {})
+        passwd_gids = users.get("passwd_gids", {})
+        group_gids = users.get("group_gids", {})
+        extra_passwd = users.get("extra_passwd", [])
         if db == "passwd":
+            if key is None:
+                for u in users["users"]:
+                    shell_val = shells.get(u, "/usr/sbin/nologin")
+                    u_uid = passwd_uids.get(u, 999)
+                    u_gid = passwd_gids.get(u, 999)
+                    print(f"{u}:x:{u_uid}:{u_gid}::{ROOT}/var/lib/{u}:{shell_val}")
+                for entry in extra_passwd:
+                    print(entry)
+                sys.exit(0)
             if key in users["users"]:
                 shell_val = shells.get(key, "/usr/sbin/nologin")
-                print(f"{key}:x:999:999::{ROOT}/var/lib/{key}:{shell_val}")
+                u_uid = passwd_uids.get(key, 999)
+                u_gid = passwd_gids.get(key, 999)
+                print(f"{key}:x:{u_uid}:{u_gid}::{ROOT}/var/lib/{key}:{shell_val}")
                 sys.exit(0)
+            for entry in extra_passwd:
+                if entry.split(":", 1)[0] == key:
+                    print(entry)
+                    sys.exit(0)
+            if key.isdigit():
+                for u in users["users"]:
+                    u_uid = passwd_uids.get(u, 999)
+                    if str(u_uid) == key:
+                        shell_val = shells.get(u, "/usr/sbin/nologin")
+                        u_gid = passwd_gids.get(u, 999)
+                        print(f"{u}:x:{u_uid}:{u_gid}::{ROOT}/var/lib/{u}:{shell_val}")
+                        sys.exit(0)
+                for entry in extra_passwd:
+                    parts = entry.split(":")
+                    if len(parts) >= 3 and parts[2] == key:
+                        print(entry)
+                        sys.exit(0)
             sys.exit(2)
         if db == "group":
+            if key is None:
+                for g in users["groups"]:
+                    members = ",".join(users.get("group_members", {}).get(g, []))
+                    g_gid = group_gids.get(g, 999)
+                    print(f"{g}:x:{g_gid}:{members}")
+                sys.exit(0)
             if key in users["groups"]:
-                print(f"{key}:x:999:")
+                members = ",".join(users.get("group_members", {}).get(key, []))
+                g_gid = group_gids.get(key, 999)
+                print(f"{key}:x:{g_gid}:{members}")
                 sys.exit(0)
             sys.exit(2)
         sys.exit(2)
@@ -890,12 +986,54 @@ elif cmd == "htpasswd":
     print(f"{user}:$2y$10${body}")
     sys.exit(0)
 
-elif cmd == "runuser":
+elif cmd in ("runuser", "setpriv"):
     if "--" in args:
         idx = args.index("--")
         sub_cmd = args[idx + 1:]
         if not sub_cmd:
             sys.exit(1)
+        # NEVER execute real `kill -KILL -1` or `os.kill(-1, SIGKILL)` in non-root mocked unit tests!
+        is_uid_kill_helper = (
+            os.path.basename(sub_cmd[0]) == "kill"
+            or (
+                len(sub_cmd) >= 3
+                and os.path.basename(sub_cmd[0]).startswith("python")
+                and "os.kill(-1" in " ".join(sub_cmd)
+            )
+        )
+        if is_uid_kill_helper:
+            child_fds = []
+            child_fd_targets = {}
+            try:
+                for _fd in sorted(os.listdir("/proc/self/fd")):
+                    try:
+                        child_fd_targets[_fd] = os.readlink(f"/proc/self/fd/{_fd}")
+                        child_fds.append(_fd)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            with (STATE_DIR / "uid_kill_calls.jsonl").open("a", encoding="utf-8") as kfh:
+                kfh.write(json.dumps({
+                    "tool": cmd,
+                    "args": args,
+                    "sub_cmd": sub_cmd,
+                    "fds": child_fds,
+                    "fd_targets": child_fd_targets,
+                }) + "\n")
+            if flags.get("TEST_KILL_HELPER_STDERR"):
+                sys.stderr.write(str(flags["TEST_KILL_HELPER_STDERR"]))
+            fail_key = "TEST_FAIL_SETPRIV_KILL" if cmd == "setpriv" else "TEST_FAIL_RUNUSER_KILL"
+            fail_rc = flags.get(fail_key)
+            if not fail_rc and cmd == "setpriv":
+                fail_rc = flags.get("TEST_FAIL_RUNUSER_KILL")
+            if fail_rc:
+                sys.stderr.write(f"{cmd}: simulated exec/privilege failure\n")
+                sys.exit(int(fail_rc))
+            # On real hosts unprivileged kill(-1) returns 0 whenever any other process
+            # exists (kernel kill_something_info counts EPERM targets). Always return 0
+            # here; the root pidfd /proc sweep is the authoritative confirmation check.
+            sys.exit(0)
         os.execvp(sub_cmd[0], sub_cmd)
     sys.exit(1)
 
@@ -986,6 +1124,16 @@ class PufferPanelInstallerTests(unittest.TestCase):
         )
         certbot_shim.chmod(0o755)
 
+        prlimit_shim = self.root / "mock-bin/prlimit"
+        prlimit_shim.write_text(
+            f"#!/bin/sh\n"
+            f"printf 'prlimit %s\\n' \"$*\" >> '{self.root}/commands.log'\n"
+            f"printf 'ppid=%s args=%s\\n' \"$PPID\" \"$*\" >> '{self.root}/.mock-state/prlimit_calls.log'\n"
+            f"exit 0\n",
+            encoding="utf-8",
+        )
+        prlimit_shim.chmod(0o755)
+
         # Install stateful mock driver once and link/shim hot commands.
         rendered = (
             STATEFUL_MOCK.replace("__TEST_ROOT__", str(self.root))
@@ -1014,6 +1162,7 @@ class PufferPanelInstallerTests(unittest.TestCase):
             "atrm",
             "htpasswd",
             "runuser",
+            "setpriv",
         ):
             p = self.root / "mock-bin" / name
             if p.exists() or p.is_symlink():
@@ -1093,6 +1242,7 @@ class PufferPanelInstallerTests(unittest.TestCase):
         self.db_file = self.root / "var/lib/pufferpanel/database.db"
         self.initial_creds_dir = self.root / "etc/aetherflow-pufferpanel"
         self.initial_creds_file = self.initial_creds_dir / "initial-admin-credentials"
+        self.sftp_marker_file = self.initial_creds_dir / "sftp-exposed"
         self.version_file = self.initial_creds_dir / ".af-version"
         self.legacy_version_file = self.root / "var/lib/pufferpanel/.af-version"
         self.lock_file = self.root / "install/.pufferpanel.lock"
@@ -1350,11 +1500,12 @@ class PufferPanelInstallerTests(unittest.TestCase):
             "KillMode=control-group",
             "NoNewPrivileges=yes",
             "ProtectSystem=strict",
-            "ReadWritePaths=",
+            f"ReadWritePaths={self.root}/etc/pufferpanel {self.root}/var/lib/pufferpanel {self.root}/var/log/pufferpanel",
             "ProtectHome=true",
             "PrivateTmp=yes",
             "PrivateDevices=yes",
-            "ProtectKernelTunables=yes",
+            "ReadOnlyPaths=-/proc/sys -/sys -/proc/sysrq-trigger -/proc/acpi -/proc/apm -/proc/asound -/proc/bus -/proc/fs -/proc/irq -/proc/latency_stats -/proc/mtrr -/proc/scsi -/proc/timer_stats",
+            "InaccessiblePaths=-/proc/kcore",
             "ProtectKernelModules=yes",
             "ProtectKernelLogs=yes",
             "ProtectControlGroups=yes",
@@ -1366,6 +1517,7 @@ class PufferPanelInstallerTests(unittest.TestCase):
             self.assertIn(required, dropin)
         active_lines = [ln.strip() for ln in dropin.splitlines() if ln.strip() and not ln.strip().startswith("#")]
         for forbidden in (
+            "ProtectKernelTunables=",
             "RestrictNamespaces=",
             "MemoryDenyWriteExecute=",
             "SystemCallArchitectures=",
@@ -1375,6 +1527,14 @@ class PufferPanelInstallerTests(unittest.TestCase):
             "SystemCallFilter=",
         ):
             self.assertFalse(any(ln.startswith(forbidden) for ln in active_lines), f"Forbidden directive {forbidden} active")
+        self.assertFalse(
+            any(ln.startswith("InaccessiblePaths=") and "kallsyms" in ln for ln in active_lines),
+            "/proc/kallsyms must not be in InaccessiblePaths (breaks PufferPanel openat2 detection)",
+        )
+        self.assertFalse(
+            any(ln.startswith("ReadWritePaths=") and "/var/www/pufferpanel" in ln for ln in active_lines),
+            "/var/www/pufferpanel must remain read-only under ProtectSystem=strict",
+        )
 
         self.assertEqual(self.version_file.read_text().strip(), "3.0.9")
         self.assertTrue(self.lock_file.exists())
@@ -1678,7 +1838,7 @@ class PufferPanelInstallerTests(unittest.TestCase):
         self.assertIn("Rollback incomplete", combined)
         svc = json.loads((self.root / ".mock-state/service.json").read_text())
         self.assertFalse(svc["active"])
-        self.assertFalse(svc["masked"])
+        self.assertTrue(svc["masked"], "Incomplete rollback must keep unit runtime-masked")
         # Recovery backup dir must be preserved on incomplete rollback.
         rec_dirs = list((self.root / "var/backups/aetherflow-recovery").glob("af-pufferpanel-*"))
         self.assertTrue(rec_dirs)
@@ -1748,6 +1908,7 @@ class PufferPanelInstallerTests(unittest.TestCase):
         self.assertIn("Rollback incomplete", res2.stdout + res2.stderr + self.read_install_log())
         svc = json.loads((self.root / ".mock-state/service.json").read_text())
         self.assertFalse(svc["active"], "Incomplete rollback must NOT restart the service")
+        self.assertTrue(svc["masked"], "Incomplete rollback must keep unit runtime-masked")
 
     def test_fresh_install_failure_over_preexisting_data_dir_never_purges_or_deletes_user(self):
         # Pre-create /var/lib/pufferpanel with operator game world AND pre-existing pufferpanel user,
@@ -2630,9 +2791,10 @@ class PufferPanelInstallerTests(unittest.TestCase):
         self.addCleanup(lambda: (stubborn.kill(), stubborn.wait()) if stubborn.poll() is None else None)
         stubborn_dir = self.proc_root / str(stubborn.pid)
         stubborn_dir.mkdir(parents=True, exist_ok=True)
-        # Keep the fake status entry on disk without a reaper to simulate an unkillable D-state survivor.
+        # Keep the fake status entry on disk without a reaper to simulate an unkillable D-state survivor
+        # matching by UID (euid=999; sweep is UID-only per Fix #6 LEAD decision).
         (stubborn_dir / "status").write_text(
-            f"Name:\tstubborn\nState:\tD (disk sleep)\nPid:\t{stubborn.pid}\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t999\t1000\t1000\n",
+            f"Name:\tstubborn\nState:\tD (disk sleep)\nPid:\t{stubborn.pid}\nUid:\t1000\t999\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n",
             encoding="utf-8",
         )
         res_surv = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"})
@@ -2848,6 +3010,1346 @@ class PufferPanelInstallerTests(unittest.TestCase):
         self.assertFalse(self.deb_backup.exists())
         self.assertFalse(self.initial_creds_dir.exists())
         self.assertFalse((self.root / "var/lib/pufferpanel").exists())
+
+    # ------------------------------------------------------------------ Re-audit #4b & Fix #4 regressions
+    def _spawn_owned_sleeper(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        return proc
+
+    def _fake_status(self, pid, state, uid=999, gid=999, groups=None, tasks=None):
+        d = self.proc_root / str(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        groups_line = f"Groups:\t{' '.join(str(g) for g in groups)}\n" if groups is not None else ""
+        (d / "status").write_text(
+            f"Name:\trogue\nState:\t{state}\nTgid:\t{pid}\nPid:\t{pid}\nThreads:\t{1 + len(tasks or [])}\n"
+            f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n{groups_line}",
+            encoding="utf-8",
+        )
+        for tid, tstate in (tasks or {}).items():
+            td = d / "task" / str(tid)
+            td.mkdir(parents=True, exist_ok=True)
+            (td / "status").write_text(
+                f"Name:\trogue\nState:\t{tstate}\nTgid:\t{pid}\nPid:\t{tid}\n"
+                f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n{groups_line}",
+                encoding="utf-8",
+            )
+        return d
+
+    def read_uid_kill_calls(self):
+        p = self.root / ".mock-state/uid_kill_calls.jsonl"
+        if not p.exists():
+            return []
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_a_zombie_leader_with_live_threads_passes_sweep(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr + self.read_install_log())
+
+        rogue = self._spawn_owned_sleeper()
+        # Kernel view of a pufferpanel-uid process whose main thread called pthread_exit()
+        # while another thread keeps running: leader State Z, live thread in task/.
+        pdir = self._fake_status(
+            rogue.pid,
+            "Z (zombie)",
+            tasks={rogue.pid: "Z (zombie)", rogue.pid + 100000: "S (sleeping)"},
+        )
+        self.addCleanup(lambda: shutil.rmtree(pdir, ignore_errors=True))
+
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        apt_log.unlink(missing_ok=True)
+        uid_kill_log = self.root / ".mock-state/uid_kill_calls.jsonl"
+        uid_kill_log.unlink(missing_ok=True)
+
+        res = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        deb_apts = [c for c in self.read_apt_calls() if any(a.endswith(".deb") for a in c)]
+        out = res.stdout + res.stderr + self.read_install_log()
+        self.assertNotEqual(res.returncode, 0, f"Update must refuse when zombie leader has a live thread; out={out}")
+        self.assertIn("surviving pufferpanel process", out.lower())
+        self.assertEqual(deb_apts, [], f"Vendor apt .deb install must not run while survivor exists: {deb_apts}")
+        # Verify primary uid kill loop (Python os.kill(-1, SIGKILL) helper with distinct exit codes) was invoked.
+        uid_kills = self.read_uid_kill_calls()
+        self.assertTrue(
+            any("os.kill(-1" in " ".join(rec.get("sub_cmd", [])) for rec in uid_kills),
+            f"Expected runuser Python os.kill(-1, SIGKILL) loop invocation; got {uid_kills}",
+        )
+        shutil.rmtree(pdir, ignore_errors=True)
+
+        # A pure zombie with NO live threads in task/ must NOT falsely block updates.
+        pure_z = self._fake_status(
+            888888,
+            "Z (zombie)",
+            tasks={888888: "Z (zombie)"},
+        )
+        self.addCleanup(lambda: shutil.rmtree(pure_z, ignore_errors=True))
+        res_ok = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr + self.read_install_log())
+
+    def test_b_viper_dotted_keys_and_record_injection_bypass_config_checks(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr + self.read_install_log())
+
+        cfg = json.loads(self.config_file.read_text(encoding="utf-8"))
+        # viper v1.21.0 searchIndexableWithPathPrefixes() resolves "web.host" and
+        # "panel.database.dialect"/"url" from literal dotted keys BEFORE nested maps.
+        cfg["web.host"] = "0.0.0.0:8466"
+        cfg.setdefault("panel", {})["database.dialect"] = "mysql"
+        cfg["panel"]["database.url"] = "u:p@tcp(203.0.113.5:3306)/pp?allowAllFiles=true"
+        self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        apt_log.unlink(missing_ok=True)
+        res = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        out = res.stdout + res.stderr + self.read_install_log()
+        self.assertNotEqual(res.returncode, 0, f"Dotted keys must be refused; out={out}")
+        self.assertIn("dotted", out.lower())
+        self.assertIn("panel.database.dialect", out)
+        self.assertEqual(self.read_apt_calls(), [])
+
+        # Also verify top-level dotted key ("web.host") alone is refused naming its key path.
+        cfg["panel"].pop("database.dialect", None)
+        cfg["panel"].pop("database.url", None)
+        self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        res_top = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        out_top = res_top.stdout + res_top.stderr + self.read_install_log()
+        self.assertNotEqual(res_top.returncode, 0, f"Top-level dotted key must be refused; out={out_top}")
+        self.assertIn("web.host", out_top)
+        self.assertEqual(self.read_apt_calls(), [])
+
+    def test_b2_tab_newline_record_injection_bypasses_dialect_gate(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr + self.read_install_log())
+        cfg = json.loads(self.config_file.read_text(encoding="utf-8"))
+        cfg["panel"]["database"]["dialect"] = "mysql"
+        cfg["panel"]["database"]["url"] = (
+            "file:" + str(self.root / "var/lib/pufferpanel/database.db") + "\nDB_DIALECT\tsqlite3"
+        )
+        self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        apt_log.unlink(missing_ok=True)
+        res = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        out = res.stdout + res.stderr + self.read_install_log()
+        self.assertNotEqual(res.returncode, 0, f"Control-char injection in DB URL must be refused; out={out}")
+        self.assertIn("control character", out.lower())
+        self.assertEqual(self.read_apt_calls(), [])
+
+    def test_c_maintenance_guard_fd_reaches_pufferpanel_uid_children(self):
+        guard_path = self.root / "maintenance.lock"
+        guard_fd = os.open(guard_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, guard_fd)
+        os.set_inheritable(guard_fd, True)
+        self._write_flags({"TEST_RELEASE_VERSION": "3.0.8"})
+        env = self._hermetic_env({"AF_MAINTENANCE_GUARD_FD": str(guard_fd)})
+        res = subprocess.run(
+            ["bash", str(self.installer)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            pass_fds=(guard_fd,),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr + self.read_install_log())
+        upg_calls = self.read_db_upgrade_calls()
+        self.assertTrue(upg_calls)
+        for rec in upg_calls:
+            self.assertNotIn(
+                str(guard_fd),
+                rec.get("fds", []),
+                f"runuser -u pufferpanel child (db upgrade) inherited AF_MAINTENANCE_GUARD_FD={guard_fd}; fds={rec.get('fds')}",
+            )
+            self.assertFalse(
+                any("maintenance.lock" in t for t in rec.get("fd_targets", {}).values()),
+                f"maintenance.lock fd leaked to db upgrade child: {rec.get('fd_targets')}",
+            )
+        for rec in self.read_uid_kill_calls():
+            self.assertNotIn(
+                str(guard_fd),
+                rec.get("fds", []),
+                f"runuser uid-kill child inherited AF_MAINTENANCE_GUARD_FD={guard_fd}; fds={rec.get('fds')}",
+            )
+            self.assertFalse(
+                any("maintenance.lock" in t for t in rec.get("fd_targets", {}).values()),
+                f"maintenance.lock fd leaked to uid-kill child: {rec.get('fd_targets')}",
+            )
+
+    def test_d_rollback_restores_into_service_dirs_despite_reported_survivors(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr + self.read_install_log())
+        before_cfg = self.config_file.read_text(encoding="utf-8")
+
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        apt_log.unlink(missing_ok=True)
+        stubborn = self._spawn_owned_sleeper()
+        planted = {}
+        seen_stage = []
+        stop = threading.Event()
+
+        def plant_after_main_apt():
+            # Plant an unkillable-looking survivor only AFTER the main-path sweeps and
+            # vendor .deb install, i.e. before the rollback's own sweep.
+            while not stop.is_set():
+                if apt_log.exists() and "pufferpanel_3.0.9" in apt_log.read_text(encoding="utf-8"):
+                    planted["dir"] = self._fake_status(stubborn.pid, "D (disk sleep)")
+                    break
+                time.sleep(0.002)
+            data_dir = self.root / "var/lib/pufferpanel"
+            while not stop.is_set():
+                try:
+                    for name in os.listdir(data_dir):
+                        if ".af-restore." in name and name not in seen_stage:
+                            seen_stage.append(name)
+                except OSError:
+                    pass
+                time.sleep(0.001)
+
+        t = threading.Thread(target=plant_after_main_apt, daemon=True)
+        t.start()
+        res = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_APP_PORT": "9100"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_FAIL_READY": True},
+        )
+        stop.set()
+        t.join(timeout=5)
+        if "dir" in planted:
+            shutil.rmtree(planted["dir"], ignore_errors=True)
+        out = res.stdout + res.stderr + self.read_install_log()
+        self.assertIn("dir", planted, "survivor was never planted")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("surviving pufferpanel process", out.lower())
+        self.assertIn("manual recovery steps", out.lower())
+        self.assertEqual(seen_stage, [], f"Must not create staging dirs inside /var/lib/pufferpanel: {seen_stage}")
+        after_cfg = self.config_file.read_text(encoding="utf-8")
+        self.assertNotEqual(
+            after_cfg,
+            before_cfg,
+            "Rollback must skip all root path ops under /etc/pufferpanel and /var/lib/pufferpanel when survivors remain",
+        )
+        svc = json.loads((self.root / ".mock-state/service.json").read_text())
+        self.assertTrue(svc["masked"], "Unit must remain runtime-masked when rollback halts due to survivors")
+        self.assertFalse(svc["active"])
+        rec_dirs = list((self.root / "var/backups/aetherflow-recovery").glob("af-pufferpanel-*"))
+        self.assertTrue(rec_dirs, "RECOVERY_DIR must be preserved for manual recovery")
+
+    def test_normal_rollback_uses_fd_helper_without_staging_dir_in_data_dir(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        before_cfg = self.config_file.read_text(encoding="utf-8")
+        before_db = self.db_file.read_bytes()
+
+        seen_stage = []
+        stop = threading.Event()
+        data_dir = self.root / "var/lib/pufferpanel"
+        cfg_dir = self.root / "etc/pufferpanel"
+
+        def watch_dirs():
+            while not stop.is_set():
+                for d in (data_dir, cfg_dir):
+                    try:
+                        for name in os.listdir(d):
+                            if ".af-restore." in name and name not in seen_stage:
+                                seen_stage.append(f"{d.name}/{name}")
+                    except OSError:
+                        pass
+                time.sleep(0.001)
+
+        t = threading.Thread(target=watch_dirs, daemon=True)
+        t.start()
+        res2 = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_APP_PORT": "9101"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_FAIL_READY": True},
+        )
+        stop.set()
+        t.join(timeout=5)
+
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertEqual(seen_stage, [], f"fd-based restore must never create .af-restore.* dirs: {seen_stage}")
+        self.assertEqual(self.config_file.read_text(encoding="utf-8"), before_cfg)
+        self.assertEqual(self.db_file.read_bytes(), before_db)
+        dpkg = json.loads((self.root / ".mock-state/dpkg.json").read_text())
+        self.assertEqual(dpkg["pufferpanel"]["version"], "3.0.8")
+        svc = json.loads((self.root / ".mock-state/service.json").read_text())
+        self.assertTrue(svc["active"])
+        self.assertFalse(svc["masked"])
+
+    def test_wildcard_or_foreign_bind_after_start_detected_and_rolled_back(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+
+        # Simulate daemon binding Go dual-stack wildcard (:: in /proc/net/tcp6)
+        # even though installer configured 127.0.0.1:8466.
+        res2 = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_BIND_WILDCARD_ADDR": "0.0.0.0"},
+        )
+        out = res2.stdout + res2.stderr + self.read_install_log()
+        self.assertNotEqual(res2.returncode, 0, f"Wildcard bind must be rejected when loopback expected; out={out}")
+        self.assertIn("unexpected local address ::", out.lower())
+        dpkg = json.loads((self.root / ".mock-state/dpkg.json").read_text())
+        self.assertEqual(dpkg["pufferpanel"]["version"], "3.0.8", "Wildcard bind failure must roll back to 3.0.8")
+
+        # Also reject a wrong specific IP (e.g. 192.0.2.99) when 127.0.0.1 was configured.
+        res3 = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_BIND_WILDCARD_ADDR": "192.0.2.99"},
+        )
+        out3 = res3.stdout + res3.stderr + self.read_install_log()
+        self.assertNotEqual(res3.returncode, 0, f"Wrong specific IP bind must be rejected; out={out3}")
+        dpkg3 = json.loads((self.root / ".mock-state/dpkg.json").read_text())
+        self.assertEqual(dpkg3["pufferpanel"]["version"], "3.0.8")
+
+    def test_db_upgrade_timeout_triggers_rollback(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+
+        res2 = self.run_install(
+            env_extra={
+                "AF_PACKAGE_ACTION": "update",
+                "AF_PUFFERPANEL_DB_UPGRADE_TIMEOUT_SECS": "1",
+            },
+            flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_HANG_DB_UPGRADE": 5},
+        )
+        out = res2.stdout + res2.stderr + self.read_install_log()
+        self.assertNotEqual(res2.returncode, 0, f"Timed-out db upgrade must fail; out={out}")
+        self.assertIn("timed out", out.lower())
+        dpkg = json.loads((self.root / ".mock-state/dpkg.json").read_text())
+        self.assertEqual(dpkg["pufferpanel"]["version"], "3.0.8", "db upgrade timeout must roll back to 3.0.8")
+
+    def test_supplementary_group_process_left_alone_and_extra_members_warned(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+
+        # Add extra supplementary member 'alice' to group pufferpanel.
+        users_path = self.root / ".mock-state/users.json"
+        users_data = json.loads(users_path.read_text())
+        users_data.setdefault("group_members", {})["pufferpanel"] = ["alice"]
+        users_path.write_text(json.dumps(users_data), encoding="utf-8")
+
+        # Plant a live unrelated process that only has gid 999 in supplementary Groups:.
+        bystander = self._spawn_owned_sleeper()
+        bdir = self._fake_status(bystander.pid, "S (sleeping)", uid=1000, gid=1000, groups=[1000, 999])
+        self.addCleanup(lambda: shutil.rmtree(bdir, ignore_errors=True))
+
+        res2 = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr + self.read_install_log())
+        self.assertIsNone(bystander.poll(), "Process with pufferpanel only in supplementary Groups: must NOT be killed")
+        self.assertIn("alice", res2.stderr, "Extra supplementary group member must trigger print_warn")
+
+    def test_mail_delivery_dotfiles_and_binaries_symlink_refused_before_apt(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+
+        for dotfile in (".forward", ".procmailrc", ".mailfilter", ".qmail-default"):
+            p = self.root / "var/lib/pufferpanel" / dotfile
+            p.write_text("|/bin/true\n", encoding="utf-8")
+            apt_log = self.root / ".mock-state/apt_calls.jsonl"
+            apt_log.unlink(missing_ok=True)
+            res = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+            out = res.stdout + res.stderr + self.read_install_log()
+            self.assertNotEqual(res.returncode, 0, f"Home dotfile {dotfile} must be refused; out={out}")
+            self.assertIn(dotfile, out)
+            self.assertEqual(self.read_apt_calls(), [])
+            self.assertTrue(p.exists(), f"{dotfile} must not be silently deleted")
+            p.unlink()
+
+        # Nit 6f: /var/lib/pufferpanel/binaries symlink must be refused before apt runs.
+        bin_path = self.root / "var/lib/pufferpanel/binaries"
+        if bin_path.exists():
+            shutil.rmtree(bin_path)
+        os.symlink(self.root / "etc", bin_path)
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        apt_log.unlink(missing_ok=True)
+        res_bin = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        bin_path.unlink()
+        out_bin = res_bin.stdout + res_bin.stderr + self.read_install_log()
+        self.assertNotEqual(res_bin.returncode, 0, f"Symlinked binaries dir must be refused; out={out_bin}")
+        self.assertIn("binaries", out_bin)
+        self.assertEqual(self.read_apt_calls(), [])
+
+    def test_nits_mask_before_stop_db_url_redaction_locked_db_and_remover_dropin_and_survivor_userdel(self):
+        # 1. Install 3.0.8, then update to 3.0.9 and verify mask happens BEFORE stop (Nit 6a).
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        cmd_log = self.root / "commands.log"
+        cmd_log.unlink(missing_ok=True)
+        res2 = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr + self.read_install_log())
+        cmds = self.read_commands().splitlines()
+        mask_idx = next((i for i, ln in enumerate(cmds) if ln.startswith("systemctl mask --runtime ")), -1)
+        stop_idx = next((i for i, ln in enumerate(cmds) if ln.startswith("systemctl stop ")), -1)
+        self.assertGreaterEqual(mask_idx, 0, f"Expected systemctl mask --runtime in commands: {cmds}")
+        self.assertGreaterEqual(stop_idx, 0, f"Expected systemctl stop in commands: {cmds}")
+        self.assertLess(mask_idx, stop_idx, "systemctl mask --runtime must run BEFORE systemctl stop")
+
+        # 2. Nit 6e: SQLite database locked by another process -> clear 'locked' message, NOT 'corrupt'.
+        lock_conn = sqlite3.connect(str(self.db_file), isolation_level=None)
+        lock_conn.execute("BEGIN EXCLUSIVE")
+        try:
+            apt_log = self.root / ".mock-state/apt_calls.jsonl"
+            apt_log.unlink(missing_ok=True)
+            res_locked = self.run_install(
+                env_extra={"AF_PACKAGE_ACTION": "update"},
+                flags={"TEST_RELEASE_VERSION": "3.0.9"},
+            )
+            out_locked = res_locked.stdout + res_locked.stderr + self.read_install_log()
+            self.assertNotEqual(res_locked.returncode, 0)
+            self.assertIn("locked", out_locked.lower())
+            self.assertNotIn("corrupt", out_locked.lower())
+            self.assertEqual(self.read_apt_calls(), [])
+        finally:
+            lock_conn.execute("ROLLBACK")
+            lock_conn.close()
+
+        # 3. Nit 6d: EXISTING_DB_URL with userinfo + query string is redacted in logs/errors/receipts.
+        saved_cfg = self.config_file.read_text(encoding="utf-8")
+        cfg = json.loads(saved_cfg)
+        cfg["panel"]["database"]["url"] = "file://user:SuperSecretDbPass99@otherhost/etc/passwd?token=TopSecretQueryTok"
+        self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        res_red = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        out_red = res_red.stdout + res_red.stderr + self.read_install_log()
+        self.assertNotEqual(res_red.returncode, 0)
+        self.assertNotIn("SuperSecretDbPass99", out_red)
+        self.assertNotIn("TopSecretQueryTok", out_red)
+        self.assertIn("<redacted>", out_red)
+        self.config_file.write_text(saved_cfg, encoding="utf-8")
+
+        # 4. Nit 6c: Remover keep mode removes ONLY 20-aetherflow.conf and preserves operator drop-ins.
+        op_dropin = self.dropin_file.parent / "99-operator.conf"
+        op_dropin.write_text("[Service]\nLimitNOFILE=65536\n", encoding="utf-8")
+        rem_keep = self.run_remove(env_extra={"DELETE_DATA": "false"})
+        self.assertEqual(rem_keep.returncode, 0, rem_keep.stdout + rem_keep.stderr + self.read_remove_log())
+        self.assertFalse(self.dropin_file.exists(), "20-aetherflow.conf must be removed")
+        self.assertTrue(op_dropin.exists(), "Operator drop-in 99-operator.conf must be preserved in keep mode")
+        op_dropin.unlink()
+
+        # Reinstall and remove with no operator drop-ins -> empty drop-in dir is rmdir'd cleanly.
+        res_re = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        self.assertEqual(res_re.returncode, 0, res_re.stdout + res_re.stderr)
+        rem_empty = self.run_remove(env_extra={"DELETE_DATA": "false"})
+        self.assertEqual(rem_empty.returncode, 0, rem_empty.stdout + rem_empty.stderr)
+        self.assertFalse(self.dropin_file.parent.exists(), "Empty pufferpanel.service.d must be rmdir'd")
+
+        # 5. Finding 1 (remover): Z-leader with live thread survivor planted during apt-get purge
+        #    reaches the pre-userdel guard at removepackage-pufferpanel:641, refuses userdel, and exits non-zero.
+        res_re2 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        self.assertEqual(res_re2.returncode, 0, res_re2.stdout + res_re2.stderr)
+        rogue = self._spawn_owned_sleeper()
+        pdir = self.proc_root / str(rogue.pid)
+        self.addCleanup(lambda: shutil.rmtree(pdir, ignore_errors=True))
+        cmd_log.unlink(missing_ok=True)
+        rem_surv = self.run_remove(
+            env_extra={"DELETE_DATA": "true"},
+            flags={"TEST_PLANT_SURVIVOR_ON_APT_PURGE": {"pid": rogue.pid, "tid": rogue.pid + 200000}},
+        )
+        out_rem = rem_surv.stdout + rem_surv.stderr + self.read_remove_log()
+        self.assertNotEqual(rem_surv.returncode, 0, f"Remover must refuse userdel with live-thread zombie survivor; out={out_rem}")
+        self.assertIn("refusing to remove system account", out_rem.lower())
+        self.assertIn(str(rogue.pid), out_rem)
+        rem_cmds = self.read_commands().splitlines()
+        self.assertFalse(any(ln.startswith("userdel ") for ln in rem_cmds), f"userdel must not run with survivors: {rem_cmds}")
+        users_after = json.loads((self.root / ".mock-state/users.json").read_text())
+        self.assertIn("pufferpanel", users_after["users"], "Remover must leave pufferpanel account intact when survivors remain")
+
+    # ------------------------------------------------------------------ Re-audit #5 & Fix #5 regressions
+
+    # Auditor R1: AF_BIND_ADDRESS=0.0.0.0 -> Go net.Listen("tcp", "0.0.0.0:p") opens a dual-stack
+    # AF_INET6 socket on [::] (net/ipsock_posix.go favoriteAddrFamily), i.e. /proc/net/tcp6 "::".
+    def test_r1_explicit_ipv4_wildcard_bind_with_real_go_dualstack_socket(self):
+        res = self.run_install(
+            env_extra={"AF_BIND_ADDRESS": "0.0.0.0", "AF_APP_PORT": "8466"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_BIND_WILDCARD_ADDR": "::"},
+        )
+        out = res.stdout + res.stderr + self.read_install_log()
+        self.assertEqual(
+            res.returncode, 0,
+            "AF_BIND_ADDRESS=0.0.0.0 must succeed when Go binds its dual-stack [::] socket; out tail:\n"
+            + out[-1500:],
+        )
+        # Also verify explicit IPv6 wildcard AF_BIND_ADDRESS=:: and IPv4-only /proc/net/tcp 0.0.0.0 both pass.
+        res_v6 = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_BIND_ADDRESS": "::", "AF_APP_PORT": "8466"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        self.assertEqual(res_v6.returncode, 0, res_v6.stdout + res_v6.stderr + self.read_install_log())
+        res_v4only = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_BIND_ADDRESS": "0.0.0.0", "AF_APP_PORT": "8466"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_IPV4_ONLY_WILDCARD": True},
+        )
+        self.assertEqual(res_v4only.returncode, 0, res_v4only.stdout + res_v4only.stderr + self.read_install_log())
+
+    # Auditor R2: pufferpanel_close_extra_fds must not permanently redirect stderr to /dev/null
+    # when an fd > 2 (such as AF_MAINTENANCE_GUARD_FD) is open.
+    def test_r2_child_failure_reason_survives_when_guard_fd_is_open(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        conn = sqlite3.connect(str(self.db_file))
+        conn.execute("CREATE TRIGGER evil_users_trig AFTER UPDATE ON users BEGIN SELECT 1; END;")
+        conn.commit()
+        conn.close()
+
+        guard_path = self.root / "maintenance.lock"
+        guard_fd = os.open(guard_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, guard_fd)
+        os.set_inheritable(guard_fd, True)
+        self._write_flags({"TEST_RELEASE_VERSION": "3.0.9"})
+        env = self._hermetic_env({
+            "AF_MAINTENANCE_GUARD_FD": str(guard_fd),
+            "AF_PACKAGE_ACTION": "update",
+            "AF_KEEP_EXISTING_SECRETS": "0",
+            "AF_CONFIG_PASS": "NewRotatedSecret99!",
+        })
+        res = subprocess.run(
+            ["bash", str(self.installer)], env=env, capture_output=True, text=True,
+            timeout=180, pass_fds=(guard_fd,),
+        )
+        out = res.stdout + res.stderr + self.read_install_log()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(
+            "unexpected SQLite trigger", out,
+            "child stderr reason lost when an fd > 2 is inherited; out tail:\n" + out[-1500:],
+        )
+
+    # Auditor R3 + Fix #6 Finding 1 (LEAD): process sweep is UID-ONLY in both
+    # installer and remover, so unrelated bystander processes holding the
+    # pufferpanel gid (shared nogroup 65534 OR dedicated pufferpanel gid 999
+    # via systemd Group=pufferpanel / sg / newgrp / NSS) with a different uid
+    # are NEVER SIGKILLed.
+    def test_r3_shared_primary_gid_does_not_kill_unrelated_processes(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+
+        # 1. Dedicated pufferpanel gid (999) with NO other passwd entry sharing gid 999:
+        #    a bystander with different uid=1001 and real gid=999 MUST survive installer + remover.
+        bystander_ded = self._spawn_owned_sleeper()
+        bdir_ded = self._fake_status(bystander_ded.pid, "S (sleeping)", uid=1001, gid=999, groups=[999])
+        self.addCleanup(lambda: shutil.rmtree(bdir_ded, ignore_errors=True))
+
+        res_ded = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        out_ded = res_ded.stdout + res_ded.stderr + self.read_install_log()
+        self.assertIsNone(
+            bystander_ded.poll(),
+            f"Bystander with uid=1001 and dedicated pufferpanel gid=999 was SIGKILLed by installer; rc={res_ded.returncode}",
+        )
+        self.assertEqual(res_ded.returncode, 0, out_ded)
+
+        rem_ded = self.run_remove(env_extra={"DELETE_DATA": "false"})
+        out_rem_ded = rem_ded.stdout + rem_ded.stderr + self.read_remove_log()
+        self.assertIsNone(
+            bystander_ded.poll(),
+            f"Bystander with uid=1001 and dedicated pufferpanel gid=999 was SIGKILLed by remover; rc={rem_ded.returncode}",
+        )
+        self.assertEqual(rem_ded.returncode, 0, out_rem_ded)
+
+        # 2. Shared primary gid (e.g. nogroup 65534 from `adduser --system`): bystander also survives.
+        driver = self.root / "mock-bin/.stateful-mock.py"
+        getent = self.root / "mock-bin/getent"
+        getent.unlink()
+        getent.write_text(
+            "#!/bin/sh\n"
+            f"if [ \"$1\" = passwd ] && [ \"$2\" = pufferpanel ] && AF_MOCK_CMD=getent '{driver}' passwd pufferpanel >/dev/null 2>&1; then\n"
+            f"  printf 'pufferpanel:x:999:65534::{self.root}/var/lib/pufferpanel:/usr/sbin/nologin\\n'; exit 0\n"
+            "fi\n"
+            f"AF_MOCK_CMD=getent exec '{driver}' \"$@\"\n",
+            encoding="utf-8",
+        )
+        getent.chmod(0o755)
+
+        bystander = self._spawn_owned_sleeper()
+        bdir = self._fake_status(bystander.pid, "S (sleeping)", uid=101, gid=65534, groups=[65534])
+        self.addCleanup(lambda: shutil.rmtree(bdir, ignore_errors=True))
+
+        res2 = self.run_install(env_extra={"AF_PACKAGE_ACTION": "install"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        out2 = res2.stdout + res2.stderr + self.read_install_log()
+        self.assertFalse(
+            bystander.poll() is not None,
+            f"uid 101 / gid nogroup process was SIGKILLed on shared primary gid 65534; rc={res2.returncode}",
+        )
+        self.assertEqual(res2.returncode, 0, out2)
+
+        rem = self.run_remove(env_extra={"DELETE_DATA": "false"})
+        out_rem = rem.stdout + rem.stderr + self.read_remove_log()
+        self.assertFalse(bystander.poll() is not None, "Remover killed bystander on shared primary gid 65534")
+        self.assertEqual(rem.returncode, 0, out_rem)
+
+        getent.unlink()
+        os.symlink(driver, getent)
+
+    def test_f1_sftp_exposure_root_marker_migration_tamper_and_rollback(self):
+        ufw_path = self.root / ".mock-state/ufw.json"
+
+        # 1. Negative case (integrator): install loopback, tamper config.json to 0.0.0.0:5657
+        #    with NO marker -> rule NOT opened, rewritten to loopback + warn.
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.assertFalse(self.sftp_marker_file.exists())
+        cfg = json.loads(self.config_file.read_text(encoding="utf-8"))
+        cfg["daemon"]["sftp"]["host"] = "0.0.0.0:5657"
+        self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+        res_tamper_unexposed = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        out_unexp = res_tamper_unexposed.stdout + res_tamper_unexposed.stderr + self.read_install_log()
+        self.assertEqual(res_tamper_unexposed.returncode, 0, out_unexp)
+        ufw = json.loads(ufw_path.read_text()) if ufw_path.exists() else {"rules": []}
+        self.assertEqual(ufw["rules"], [], "config.json alone must NEVER open the SFTP firewall")
+        self.assertFalse(self.sftp_marker_file.exists())
+        cfg_after = json.loads(self.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_after["daemon"]["sftp"]["host"], "127.0.0.1:5657")
+        self.assertIn("ignoring unapproved non-loopback daemon.sftp.host", out_unexp.lower())
+
+        # Also test tampered config.json port 31337 with no marker -> firewall untouched, loopback bind honours port.
+        cfg_after["daemon"]["sftp"]["host"] = "0.0.0.0:31337"
+        self.config_file.write_text(json.dumps(cfg_after, indent=2), encoding="utf-8")
+        res_tamper_31337 = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        self.assertEqual(res_tamper_31337.returncode, 0, res_tamper_31337.stdout + res_tamper_31337.stderr)
+        ufw = json.loads(ufw_path.read_text()) if ufw_path.exists() else {"rules": []}
+        self.assertEqual(ufw["rules"], [])
+        self.assertEqual(json.loads(self.config_file.read_text())["daemon"]["sftp"]["host"], "127.0.0.1:31337")
+
+        # 2. Fix #6 Finding 5 (LEAD): NO migration from a live firewall rule.
+        #    Live tagged UFW rule (5658/tcp) + NO marker + NO explicit opt-in ->
+        #    rule is CLOSED, SFTP stays loopback, NO marker written, and warning emitted.
+        ufw_path.write_text(
+            json.dumps({"active": True, "rules": [{"spec": "5658/tcp", "comment": "AetherFlow: pufferpanel"}]}),
+            encoding="utf-8",
+        )
+        self.assertFalse(self.sftp_marker_file.exists())
+        res_nomig = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        out_nomig = res_nomig.stdout + res_nomig.stderr + self.read_install_log()
+        self.assertEqual(res_nomig.returncode, 0, out_nomig)
+        self.assertFalse(self.sftp_marker_file.exists(), "Live firewall rule without marker must NOT be migrated into marker")
+        self.assertEqual(json.loads(ufw_path.read_text())["rules"], [], "Untrusted live tagged rule without marker must be closed")
+        self.assertTrue(
+            json.loads(self.config_file.read_text())["daemon"]["sftp"]["host"].startswith("127.0.0.1:"),
+            "SFTP must stay on loopback when no marker and no explicit opt-in",
+        )
+        self.assertIn("closed existing aetherflow firewall rule", out_nomig.lower())
+
+        # Explicit opt-in writes 0600 marker and opens the authorized port (5658/tcp).
+        res_optin = self.run_install(
+            env_extra={
+                "AF_PACKAGE_ACTION": "update",
+                "AF_PUFFERPANEL_EXPOSE_SFTP": "1",
+                "AF_PUFFERPANEL_SFTP_PORT": "5658",
+            },
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        out_optin = res_optin.stdout + res_optin.stderr + self.read_install_log()
+        self.assertEqual(res_optin.returncode, 0, out_optin)
+        self.assertTrue(self.sftp_marker_file.exists(), "Explicit opt-in must write root-owned sftp-exposed marker")
+        self.assertEqual(stat.S_IMODE(self.sftp_marker_file.stat().st_mode), 0o600)
+        self.assertIn("PORT=5658", self.sftp_marker_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            json.loads(ufw_path.read_text())["rules"],
+            [{"spec": "5658/tcp", "comment": "AetherFlow: pufferpanel"}],
+        )
+        self.assertEqual(json.loads(self.config_file.read_text())["daemon"]["sftp"]["host"], "0.0.0.0:5658")
+
+        # 3. Marker present (5658) + config.json tampered to 0.0.0.0:31337 -> firewall stays 5658/tcp
+        #    (NOT 31337), daemon.sftp.host rewritten back to 0.0.0.0:5658 with warning.
+        cfg_m = json.loads(self.config_file.read_text(encoding="utf-8"))
+        cfg_m["daemon"]["sftp"]["host"] = "0.0.0.0:31337"
+        self.config_file.write_text(json.dumps(cfg_m, indent=2), encoding="utf-8")
+        res_tamper_port = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        out_tp = res_tamper_port.stdout + res_tamper_port.stderr + self.read_install_log()
+        self.assertEqual(res_tamper_port.returncode, 0, out_tp)
+        self.assertEqual(
+            json.loads(ufw_path.read_text())["rules"],
+            [{"spec": "5658/tcp", "comment": "AetherFlow: pufferpanel"}],
+        )
+        self.assertEqual(json.loads(self.config_file.read_text())["daemon"]["sftp"]["host"], "0.0.0.0:5658")
+        self.assertIn("ignoring modified daemon.sftp.host port (31337)", out_tp.lower())
+
+        # 4. Rollback re-opens ONLY what the marker recorded (5658), even if config.json was tampered to 31337.
+        cfg_m2 = json.loads(self.config_file.read_text(encoding="utf-8"))
+        cfg_m2["daemon"]["sftp"]["host"] = "0.0.0.0:31337"
+        self.config_file.write_text(json.dumps(cfg_m2, indent=2), encoding="utf-8")
+        self.retained_file.mkdir(parents=True, exist_ok=True)
+        res_rb = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_PUFFERPANEL_EXPOSE_SFTP": "0"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        shutil.rmtree(self.retained_file, ignore_errors=True)
+        self.assertNotEqual(res_rb.returncode, 0)
+        self.assertEqual(
+            json.loads(ufw_path.read_text())["rules"],
+            [{"spec": "5658/tcp", "comment": "AetherFlow: pufferpanel"}],
+            "Rollback must re-open ONLY the port recorded in the root marker",
+        )
+        self.assertTrue(self.sftp_marker_file.exists(), "Rollback must restore the root-owned sftp-exposed marker")
+        self.assertIn("PORT=5658", self.sftp_marker_file.read_text(encoding="utf-8"))
+
+        # 5. Explicit opt-out removes marker and closes rule; explicit opt-in re-writes marker and opens new port.
+        res_off = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_PUFFERPANEL_EXPOSE_SFTP": "0"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        self.assertEqual(res_off.returncode, 0, res_off.stdout + res_off.stderr)
+        self.assertFalse(self.sftp_marker_file.exists(), "Explicit opt-out must remove sftp-exposed marker")
+        self.assertEqual(json.loads(ufw_path.read_text())["rules"], [])
+
+        res_on = self.run_install(
+            env_extra={
+                "AF_PACKAGE_ACTION": "update",
+                "AF_PUFFERPANEL_EXPOSE_SFTP": "1",
+                "AF_PUFFERPANEL_SFTP_PORT": "5659",
+            },
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        self.assertEqual(res_on.returncode, 0, res_on.stdout + res_on.stderr)
+        self.assertTrue(self.sftp_marker_file.exists())
+        self.assertEqual(stat.S_IMODE(self.sftp_marker_file.stat().st_mode), 0o600)
+        self.assertIn("PORT=5659", self.sftp_marker_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            json.loads(ufw_path.read_text())["rules"],
+            [{"spec": "5659/tcp", "comment": "AetherFlow: pufferpanel"}],
+        )
+
+        # 6. Unsafe marker permissions (0644) fail closed in preflight before apt.
+        self.sftp_marker_file.chmod(0o644)
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        apt_log.unlink(missing_ok=True)
+        res_bad_m = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        self.assertNotEqual(res_bad_m.returncode, 0)
+        self.assertIn("unsafe mode", (res_bad_m.stdout + res_bad_m.stderr + self.read_install_log()).lower())
+        self.assertEqual(self.read_apt_calls(), [])
+        self.sftp_marker_file.chmod(0o600)
+
+    def test_f5_runuser_kill_exec_failure_fails_closed_in_installer_and_remover(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+
+        # Installer: runuser exits 1 (exec/setuid/PAM failure) -> MUST fail closed (NOT treated as ESRCH!).
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        apt_log.unlink(missing_ok=True)
+        res_fail = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_FAIL_RUNUSER_KILL": 1},
+        )
+        out_fail = res_fail.stdout + res_fail.stderr + self.read_install_log()
+        self.assertNotEqual(res_fail.returncode, 0, f"runuser exec failure must fail closed; out={out_fail}")
+        self.assertIn("primary process cleanup", out_fail.lower())
+        self.assertEqual(
+            [c for c in self.read_apt_calls() if any(a.endswith(".deb") for a in c)],
+            [],
+            "apt .deb install must not run after primary kill cleanup failure",
+        )
+        # Finding 9 check: pre-mutation SURVIVORS_DETECTED prints manual unmask/start recovery steps.
+        self.assertIn("systemctl unmask --runtime pufferpanel.service", out_fail)
+
+        # Remover: runuser exits 127 -> MUST fail closed before apt-get remove/purge.
+        cmd_log = self.root / "commands.log"
+        cmd_log.unlink(missing_ok=True)
+        rem_fail = self.run_remove(
+            env_extra={"DELETE_DATA": "true"},
+            flags={"TEST_FAIL_RUNUSER_KILL": 127},
+        )
+        out_rem = rem_fail.stdout + rem_fail.stderr + self.read_remove_log()
+        self.assertNotEqual(rem_fail.returncode, 0, f"Remover runuser exec failure must fail closed; out={out_rem}")
+        self.assertIn("primary process cleanup", out_rem.lower())
+        rem_cmds = self.read_commands().splitlines()
+        self.assertFalse(any("apt-get" in ln for ln in rem_cmds), f"apt-get must not run after kill cleanup failure: {rem_cmds}")
+
+    def test_f6_f7_f8_unicode_keys_bind_host_validation_sftp_bind_addr_and_url_redaction(self):
+        # 1. Finding 6: Unicode non-ASCII keys (dİalect and daemon.data.bİnaries) refused before apt.
+        self.config_file.parent.mkdir(parents=True, exist_ok=True)
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        for label, payload in (
+            ("d\u0130alect", {"panel": {"database": {"d\u0130alect": "mysql"}}, "web": {"host": "127.0.0.1:8466"}}),
+            ("daemon.data.b\u0130naries", {"daemon": {"data": {"b\u0130naries": "/tmp/evil"}}, "web": {"host": "127.0.0.1:8466"}}),
+        ):
+            self.config_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            apt_log.unlink(missing_ok=True)
+            res = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.9"})
+            out = res.stdout + res.stderr + self.read_install_log()
+            self.assertNotEqual(res.returncode, 0, f"Non-ASCII key {label!r} must be refused; out={out}")
+            self.assertIn("non-ascii json key", out.lower())
+            self.assertEqual(self.read_apt_calls(), [])
+
+        # 2. Finding 7a: Invalid EXISTING_WEB_HOST and EXISTING_SFTP_HOST refused in preflight before apt.
+        for label, payload in (
+            ("web.host", {"web": {"host": "evil.example.com:8466"}}),
+            ("daemon.sftp.host", {"web": {"host": "127.0.0.1:8466"}, "daemon": {"sftp": {"host": "evil.example.com:5657"}}}),
+        ):
+            self.config_file.write_text(json.dumps(payload), encoding="utf-8")
+            apt_log.unlink(missing_ok=True)
+            res = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.9"})
+            out = res.stdout + res.stderr + self.read_install_log()
+            self.assertNotEqual(res.returncode, 0, f"Invalid {label} must be refused before apt; out={out}")
+            self.assertIn("invalid bind host", out.lower())
+            self.assertEqual(self.read_apt_calls(), [])
+
+        # 3. Finding 8 (Fix #6): redact_db_url_stdin never echoes host/path/user/query at all —
+        #    logs only dialect/scheme and "<redacted>" across URI, Go MySQL DSN, and KV DSN forms.
+        for dsn, forbidden, expected in (
+            (
+                "postgres://u:pa#ss@h/db?tok=SecretQ",
+                ["pa#ss", "u:pa", "SecretQ", "h/db"],
+                "postgres:<redacted>",
+            ),
+            (
+                "admin:MySqlSecret99@tcp(10.0.0.1:3306)/pp?allowAllFiles=true",
+                ["admin", "MySqlSecret99", "10.0.0.1", "3306", "allowAllFiles"],
+                "sqlite3:<redacted>",
+            ),
+            (
+                "host=10.0.0.2 user=dbadmin password=KvSecret88 dbname=pp",
+                ["10.0.0.2", "dbadmin", "KvSecret88", "dbname"],
+                "sqlite3:<redacted>",
+            ),
+        ):
+            self.config_file.write_text(
+                json.dumps({
+                    "panel": {"database": {"dialect": "sqlite3", "url": dsn}},
+                    "web": {"host": "127.0.0.1:8466"},
+                }),
+                encoding="utf-8",
+            )
+            res_red = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.9"})
+            out_red = res_red.stdout + res_red.stderr + self.read_install_log()
+            self.assertNotEqual(res_red.returncode, 0)
+            for secret_piece in forbidden:
+                self.assertNotIn(secret_piece, out_red, f"DSN piece {secret_piece!r} leaked in output for {dsn!r}")
+            self.assertIn(expected, out_red)
+
+        # 4. Finding 7b: Loopback SFTP mode verifies SFTP bound address (rejects wildcard SFTP bind).
+        self.config_file.unlink()
+        res_sftp_bad = self.run_install(
+            flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_SFTP_BIND_ADDR": "0.0.0.0"},
+        )
+        out_sftp = res_sftp_bad.stdout + res_sftp_bad.stderr + self.read_install_log()
+        self.assertNotEqual(res_sftp_bad.returncode, 0, f"Wildcard SFTP bind in loopback mode must fail; out={out_sftp}")
+        self.assertIn("unexpected local address ::", out_sftp.lower())
+        self.assertIn("5657", out_sftp)
+
+    def test_gaps_fresh_rollback_with_survivors_and_fd_restore_safety(self):
+        # Gap 1: Fresh-install rollback with survivors does NO apt-get purge/remove, NO userdel, NO safe_rm_rf.
+        stubborn = self._spawn_owned_sleeper()
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        stop = threading.Event()
+        planted = {}
+
+        def plant_after_main_apt():
+            while not stop.is_set():
+                if apt_log.exists() and "pufferpanel_3.0.9" in apt_log.read_text(encoding="utf-8"):
+                    planted["dir"] = self._fake_status(stubborn.pid, "D (disk sleep)")
+                    break
+                time.sleep(0.002)
+
+        t = threading.Thread(target=plant_after_main_apt, daemon=True)
+        t.start()
+        try:
+            res = self.run_install(
+                flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_FAIL_READY": True},
+            )
+        finally:
+            stop.set()
+            t.join(timeout=5)
+            if "dir" in planted:
+                shutil.rmtree(planted["dir"], ignore_errors=True)
+
+        out = res.stdout + res.stderr + self.read_install_log()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("rollback halted", out.lower())
+        cmds = self.read_commands().splitlines()
+        self.assertFalse(any(ln.startswith("apt-get purge") or ln.startswith("apt-get remove") for ln in cmds), cmds)
+        self.assertFalse(any(ln.startswith("userdel ") or ln.startswith("groupdel ") for ln in cmds), cmds)
+        self.assertTrue((self.root / "var/lib/pufferpanel").is_dir(), "DATA_DIR must not be safe_rm_rf'd with survivors")
+        self.assertTrue((self.root / "etc/pufferpanel").is_dir(), "CONFIG_DIR must not be safe_rm_rf'd with survivors")
+        svc = json.loads((self.root / ".mock-state/service.json").read_text())
+        self.assertTrue(svc["masked"], "Service must stay runtime-masked when fresh-install rollback sees survivors")
+
+        # Gap 2: fd_restore_or_unlink_in_service_dir refuses foreign-owned parent, symlinked parent, and non-regular sibling.
+        src_text = self.installer.read_text(encoding="utf-8")
+        start_idx = src_text.index("fd_restore_or_unlink_in_service_dir() {")
+        end_idx = src_text.index("\nrestore_config_and_db_from_snapshot()", start_idx)
+        fn_src = f'APP_USER="pufferpanel"\n{src_text[start_idx:end_idx]}\n'
+
+        def run_fd_helper(args):
+            return subprocess.run(
+                ["bash", "-c", fn_src + 'fd_restore_or_unlink_in_service_dir "$@"', "bash", *args],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        snap_src = self.root / "snap_src.txt"
+        snap_src.write_text("snap-data\n", encoding="utf-8")
+
+        # 2a. Foreign-owned parent (/etc is owned by uid 0 != non-root test euid).
+        if os.geteuid() != 0:
+            r_foreign = run_fd_helper(["unlink", "/etc", "nonexistent-af-test-file"])
+            self.assertNotEqual(r_foreign.returncode, 0)
+            self.assertIn("unexpected owner", (r_foreign.stdout + r_foreign.stderr).lower())
+
+        # 2b. Symlinked parent directory.
+        real_parent = self.root / "fd_real_parent"
+        real_parent.mkdir(parents=True, exist_ok=True)
+        sym_parent = self.root / "fd_sym_parent"
+        os.symlink(real_parent, sym_parent)
+        r_sym = run_fd_helper(["restore", str(sym_parent), "config.json", str(snap_src), "0600"])
+        self.assertNotEqual(r_sym.returncode, 0)
+        self.assertIn("cannot safely open directory", (r_sym.stdout + r_sym.stderr).lower())
+
+        # 2c. Non-regular sibling (FIFO and symlink) on unlink.
+        fifo_path = real_parent / "sibling_fifo"
+        os.mkfifo(fifo_path)
+        r_fifo = run_fd_helper(["unlink", str(real_parent), "sibling_fifo"])
+        self.assertNotEqual(r_fifo.returncode, 0)
+        self.assertIn("non-regular file or symlink", (r_fifo.stdout + r_fifo.stderr).lower())
+        self.assertTrue(fifo_path.exists())
+
+        sym_sib = real_parent / "sibling_link"
+        os.symlink(snap_src, sym_sib)
+        r_link = run_fd_helper(["unlink", str(real_parent), "sibling_link"])
+        self.assertNotEqual(r_link.returncode, 0)
+        self.assertIn("non-regular file or symlink", (r_link.stdout + r_link.stderr).lower())
+        self.assertTrue(sym_sib.is_symlink())
+
+    # ------------------------------------------------------------------ Re-audit #6 & Fix #6 regressions
+
+    def test_fix6_account_validation_refuses_uid0_gid0_and_duplicate_uid(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        users_path = self.root / ".mock-state/users.json"
+        orig_users = users_path.read_text(encoding="utf-8")
+
+        cases = [
+            ("uid_0", {"passwd_uids": {"pufferpanel": 0}, "passwd_gids": {"pufferpanel": 999}}, "uid 0/root"),
+            ("gid_0", {"passwd_uids": {"pufferpanel": 999}, "passwd_gids": {"pufferpanel": 0}}, "gid 0/root"),
+            (
+                "dup_uid",
+                {
+                    "passwd_uids": {"pufferpanel": 999},
+                    "passwd_gids": {"pufferpanel": 999},
+                    "extra_passwd": ["sharedalias:x:999:1005::/home/sharedalias:/bin/sh"],
+                },
+                "shared with another passwd entry",
+            ),
+        ]
+        for label, updates, expected_msg in cases:
+            data = json.loads(orig_users)
+            data.pop("passwd_uids", None)
+            data.pop("passwd_gids", None)
+            data.pop("extra_passwd", None)
+            data.update(updates)
+            users_path.write_text(json.dumps(data), encoding="utf-8")
+
+            # Installer must refuse BEFORE any mutation (no apt or systemctl stop/mask).
+            cmd_log = self.root / "commands.log"
+            cmd_log.unlink(missing_ok=True)
+            apt_log = self.root / ".mock-state/apt_calls.jsonl"
+            apt_log.unlink(missing_ok=True)
+            res_i = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+            out_i = res_i.stdout + res_i.stderr + self.read_install_log()
+            self.assertNotEqual(res_i.returncode, 0, f"Installer must refuse {label}; out={out_i}")
+            self.assertIn(expected_msg, out_i.lower())
+            self.assertEqual(self.read_apt_calls(), [], f"No apt calls allowed on {label}")
+            cmds_i = self.read_commands().splitlines()
+            self.assertFalse(any(ln.startswith("systemctl ") for ln in cmds_i), f"No systemctl mutation allowed on {label}: {cmds_i}")
+
+            # Remover must also refuse BEFORE any mutation (no systemctl or apt-get).
+            cmd_log.unlink(missing_ok=True)
+            res_r = self.run_remove(env_extra={"DELETE_DATA": "false"})
+            out_r = res_r.stdout + res_r.stderr + self.read_remove_log()
+            self.assertNotEqual(res_r.returncode, 0, f"Remover must refuse {label}; out={out_r}")
+            self.assertIn(expected_msg, out_r.lower())
+            cmds_r = self.read_commands().splitlines()
+            self.assertFalse(any(ln.startswith("systemctl ") or ln.startswith("apt-get ") for ln in cmds_r), f"No mutation allowed on remover {label}: {cmds_r}")
+
+        users_path.write_text(orig_users, encoding="utf-8")
+
+    def test_fix6_single_kill_helper_setpriv_self_check_prlimit_and_stderr_logging(self):
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+
+        uid_kill_log = self.root / ".mock-state/uid_kill_calls.jsonl"
+        prlimit_log = self.root / ".mock-state/prlimit_calls.log"
+        uid_kill_log.unlink(missing_ok=True)
+        prlimit_log.unlink(missing_ok=True)
+
+        # 1. Preferred setpriv branch runs, runs ONCE per sweep (not a 10-iteration loop),
+        #    prlimit targets $BASHPID (== prlimit's own PPID, NOT parent installer $$),
+        #    and sanitized helper stderr is logged to $LOGFILE (control chars stripped).
+        res2 = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={
+                "TEST_RELEASE_VERSION": "3.0.9",
+                "TEST_KILL_HELPER_STDERR": "\x1b[31mhelper-diag-note\x1b[0m\n",
+            },
+        )
+        out2 = res2.stdout + res2.stderr + self.read_install_log()
+        self.assertEqual(res2.returncode, 0, out2)
+
+        kill_calls = self.read_uid_kill_calls()
+        self.assertEqual(len(kill_calls), 2, f"Expected exactly 2 single-shot sweeps (pre-snapshot + pre-apt), got {len(kill_calls)}: {kill_calls}")
+        for rec in kill_calls:
+            self.assertEqual(rec.get("tool"), "setpriv", f"Preferred setpriv branch must run: {rec}")
+            self.assertIn("--reuid=999", rec.get("args", []))
+            self.assertIn("--regid=999", rec.get("args", []))
+            self.assertIn("--clear-groups", rec.get("args", []))
+            self.assertEqual(rec.get("sub_cmd", [])[-2:], ["999", "999"])
+
+        self.assertTrue(prlimit_log.exists(), "Expected prlimit invocation log")
+        pr_lines = [ln.strip() for ln in prlimit_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(pr_lines), 2, f"Expected 2 prlimit calls matching 2 single-shot helpers: {pr_lines}")
+        for ln in pr_lines:
+            # Format: ppid=<subshell_pid> args=--nproc=unlimited --pid=<target_pid>
+            self.assertIn("--nproc=unlimited", ln)
+            parts = dict(tok.split("=", 1) for tok in ln.split() if "=" in tok)
+            self.assertIn("--pid", parts, f"Expected --pid=<BASHPID> in prlimit args: {ln}")
+            self.assertEqual(
+                parts["ppid"],
+                parts["--pid"],
+                f"prlimit --pid must target subshell $BASHPID (prlimit's PPID), never parent $$: {ln}",
+            )
+
+        install_log = self.read_install_log()
+        self.assertIn("helper-diag-note", install_log, "Helper stderr must be logged (sanitized) instead of /dev/null")
+        self.assertNotIn("\x1b[31m", install_log, "ANSI escape sequences in helper stderr must be sanitized")
+
+        # 2. Verify runuser fallback still works and logs sanitized stderr when setpriv is absent.
+        setpriv_mock = self.root / "mock-bin/setpriv"
+        setpriv_target = os.readlink(setpriv_mock)
+        setpriv_mock.unlink()
+        try:
+            uid_kill_log.unlink(missing_ok=True)
+            res_fb = self.run_install(
+                env_extra={"AF_PACKAGE_ACTION": "update"},
+                flags={"TEST_RELEASE_VERSION": "3.0.9", "TEST_FAIL_RUNUSER_KILL": 4},
+            )
+            self.assertNotEqual(res_fb.returncode, 0)
+            fb_calls = self.read_uid_kill_calls()
+            self.assertTrue(fb_calls and fb_calls[0].get("tool") == "runuser", f"Expected runuser fallback: {fb_calls}")
+            self.assertIn("simulated exec/privilege failure", self.read_install_log().lower())
+        finally:
+            os.symlink(setpriv_target, setpriv_mock)
+
+        # 3. Directly verify the embedded Python kill helper's /proc/self/status self-check
+        #    in BOTH installer and remover: mismatched uid/gid or uid 0 exits 4 BEFORE os.kill.
+        for script_path in (self.installer, self.remover):
+            src = script_path.read_text(encoding="utf-8")
+            marker = "local _kill_helper='"
+            start = src.index(marker) + len(marker)
+            end = src.index("\n        local _k_rc=", start)
+            helper_code = src[start:end].rstrip().rstrip("'")
+            for bad_args in (["0", "0"], ["999999", "999999"]):
+                r = subprocess.run(
+                    ["python3", "-I", "-c", helper_code, *bad_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(r.returncode, 4, f"{script_path.name} kill helper must exit 4 on {bad_args}: {r.stdout + r.stderr}")
+                self.assertTrue(
+                    "invalid target" in r.stderr.lower() or "privilege drop verification failed" in r.stderr.lower(),
+                    f"Expected self-check error message, got: {r.stderr!r}",
+                )
+
+        # 4. Verify parent RLIMIT_NPROC is never raised by the subshell ulimit/prlimit pattern.
+        r_lim = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "cur=$(ulimit -Su); "
+                "if [ \"$cur\" != unlimited ] && [ \"$cur\" -gt 256 ] 2>/dev/null; then "
+                "  target=$((cur - 10)); ulimit -Su \"$target\"; "
+                "else target=\"$cur\"; fi; "
+                "before=$(ulimit -Su); "
+                "( ulimit -Su unlimited 2>/dev/null || true ); "
+                "after=$(ulimit -Su); "
+                "printf '%s:%s' \"$before\" \"$after\"",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r_lim.returncode, 0, r_lim.stderr)
+        before_lim, after_lim = r_lim.stdout.strip().split(":", 1)
+        self.assertEqual(before_lim, after_lim, "Subshell ulimit must not mutate parent RLIMIT_NPROC")
+
+    def test_fix6_daemon_enable_false_and_non_bool_refusal(self):
+        ufw_path = self.root / ".mock-state/ufw.json"
+        res1 = self.run_install(
+            env_extra={"AF_PUFFERPANEL_EXPOSE_SFTP": "1", "AF_PUFFERPANEL_SFTP_PORT": "5658"},
+            flags={"TEST_RELEASE_VERSION": "3.0.8"},
+        )
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.assertTrue(self.sftp_marker_file.exists())
+        self.assertEqual(
+            json.loads(ufw_path.read_text())["rules"],
+            [{"spec": "5658/tcp", "comment": "AetherFlow: pufferpanel"}],
+        )
+
+        # 1. Non-boolean daemon.enable refused in preflight before apt.
+        cfg = json.loads(self.config_file.read_text(encoding="utf-8"))
+        cfg.setdefault("daemon", {})["enable"] = "false"
+        self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        apt_log = self.root / ".mock-state/apt_calls.jsonl"
+        apt_log.unlink(missing_ok=True)
+        res_bad = self.run_install(env_extra={"AF_PACKAGE_ACTION": "update"}, flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        out_bad = res_bad.stdout + res_bad.stderr + self.read_install_log()
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("expected json boolean for key 'daemon.enable'", out_bad.lower())
+        self.assertEqual(self.read_apt_calls(), [])
+
+        # 2. daemon.enable: false + AF_PUFFERPANEL_EXPOSE_SFTP=1 refused before apt with clear error.
+        cfg["daemon"]["enable"] = False
+        self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        apt_log.unlink(missing_ok=True)
+        res_exp = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_PUFFERPANEL_EXPOSE_SFTP": "1"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        out_exp = res_exp.stdout + res_exp.stderr + self.read_install_log()
+        self.assertNotEqual(res_exp.returncode, 0)
+        self.assertIn("daemon.enable is false", out_exp.lower())
+        self.assertEqual(self.read_apt_calls(), [])
+
+        # 3. daemon.enable: false without AF_PUFFERPANEL_EXPOSE_SFTP=1 -> update succeeds
+        #    even though no SFTP socket is listening, closes SFTP firewall rule, and removes marker.
+        res_ok = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        out_ok = res_ok.stdout + res_ok.stderr + self.read_install_log()
+        self.assertEqual(res_ok.returncode, 0, out_ok)
+        self.assertFalse(self.sftp_marker_file.exists(), "Marker must be removed when daemon.enable is false")
+        self.assertEqual(json.loads(ufw_path.read_text())["rules"], [], "SFTP firewall rule must be closed when daemon.enable is false")
+
+    def test_fix6_rollback_with_survivors_restores_and_unlinks_sftp_marker(self):
+        ufw_path = self.root / ".mock-state/ufw.json"
+
+        # Case A: Marker existed (PORT=5658). Update with AF_PUFFERPANEL_EXPOSE_SFTP=0 unlinks
+        # marker & closes firewall, then fails at write_lock (retained dir) while a survivor exists ->
+        # rollback MUST restore BOTH firewall (5658/tcp) AND marker (PORT=5658, 0600) even with survivors!
+        res1 = self.run_install(
+            env_extra={"AF_PUFFERPANEL_EXPOSE_SFTP": "1", "AF_PUFFERPANEL_SFTP_PORT": "5658"},
+            flags={"TEST_RELEASE_VERSION": "3.0.8"},
+        )
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.assertTrue(self.sftp_marker_file.exists())
+
+        stubborn = self._spawn_owned_sleeper()
+        stop = threading.Event()
+        planted = {}
+
+        def plant_after_marker_unlinked():
+            while not stop.is_set():
+                if not self.sftp_marker_file.exists():
+                    planted["dir"] = self._fake_status(stubborn.pid, "D (disk sleep)")
+                    break
+                time.sleep(0.002)
+
+        self.retained_file.mkdir(parents=True, exist_ok=True)
+        t = threading.Thread(target=plant_after_marker_unlinked, daemon=True)
+        t.start()
+        try:
+            res_rb_a = self.run_install(
+                env_extra={"AF_PACKAGE_ACTION": "update", "AF_PUFFERPANEL_EXPOSE_SFTP": "0"},
+                flags={"TEST_RELEASE_VERSION": "3.0.9"},
+            )
+        finally:
+            stop.set()
+            t.join(timeout=5)
+            shutil.rmtree(self.retained_file, ignore_errors=True)
+            if "dir" in planted:
+                shutil.rmtree(planted["dir"], ignore_errors=True)
+
+        out_a = res_rb_a.stdout + res_rb_a.stderr + self.read_install_log()
+        self.assertNotEqual(res_rb_a.returncode, 0)
+        self.assertIn("rollback halted", out_a.lower())
+        self.assertEqual(
+            json.loads(ufw_path.read_text())["rules"],
+            [{"spec": "5658/tcp", "comment": "AetherFlow: pufferpanel"}],
+        )
+        self.assertTrue(self.sftp_marker_file.exists(), "Rollback with survivors must restore pre-existing sftp-exposed marker")
+        self.assertEqual(stat.S_IMODE(self.sftp_marker_file.stat().st_mode), 0o600)
+        self.assertIn("PORT=5658", self.sftp_marker_file.read_text(encoding="utf-8"))
+        self.assertTrue(json.loads((self.root / ".mock-state/service.json").read_text())["masked"])
+
+        # Case B: No marker existed. Update with AF_PUFFERPANEL_EXPOSE_SFTP=1 writes marker & opens
+        # firewall, then fails at write_lock while a survivor exists -> rollback MUST close firewall
+        # AND unlink the newly written marker!
+        res_off = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_PUFFERPANEL_EXPOSE_SFTP": "0"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        self.assertEqual(res_off.returncode, 0, res_off.stdout + res_off.stderr)
+        self.assertFalse(self.sftp_marker_file.exists())
+
+        stubborn2 = self._spawn_owned_sleeper()
+        stop2 = threading.Event()
+        planted2 = {}
+
+        def plant_after_marker_created():
+            while not stop2.is_set():
+                if self.sftp_marker_file.exists():
+                    planted2["dir"] = self._fake_status(stubborn2.pid, "D (disk sleep)")
+                    break
+                time.sleep(0.002)
+
+        self.retained_file.mkdir(parents=True, exist_ok=True)
+        t2 = threading.Thread(target=plant_after_marker_created, daemon=True)
+        t2.start()
+        try:
+            res_rb_b = self.run_install(
+                env_extra={"AF_PACKAGE_ACTION": "update", "AF_PUFFERPANEL_EXPOSE_SFTP": "1", "AF_PUFFERPANEL_SFTP_PORT": "5659"},
+                flags={"TEST_RELEASE_VERSION": "3.0.9"},
+            )
+        finally:
+            stop2.set()
+            t2.join(timeout=5)
+            shutil.rmtree(self.retained_file, ignore_errors=True)
+            if "dir" in planted2:
+                shutil.rmtree(planted2["dir"], ignore_errors=True)
+
+        out_b = res_rb_b.stdout + res_rb_b.stderr + self.read_install_log()
+        self.assertNotEqual(res_rb_b.returncode, 0)
+        self.assertIn("rollback halted", out_b.lower())
+        self.assertEqual(json.loads(ufw_path.read_text())["rules"], [])
+        self.assertFalse(self.sftp_marker_file.exists(), "Rollback with survivors must unlink newly created sftp-exposed marker")
+
+    def test_fix6_canonical_wildcard_hosts_foreign_v6_wildcard_marker_dir_and_remove_retention(self):
+        ufw_path = self.root / ".mock-state/ufw.json"
+
+        # 1. Finding 9c: /etc/aetherflow-pufferpanel exists with mode 0755 and NO marker file ->
+        #    preflight MUST NOT fail on directory permissions.
+        self.initial_creds_dir.mkdir(parents=True, exist_ok=True)
+        self.initial_creds_dir.chmod(0o755)
+        self.assertFalse(self.sftp_marker_file.exists())
+        res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr + self.read_install_log())
+
+        # 2. Finding 7: Unspecified web.host forms ([::0], [0:0:0:0:0:0:0:0], [::ffff:0.0.0.0])
+        #    coming from config.json (not explicit AF_BIND_ADDRESS) are rewritten to 127.0.0.1.
+        for raw_host in ("[::0]:8466", "[0:0:0:0:0:0:0:0]:8466", "[::ffff:0.0.0.0]:8466"):
+            cfg = json.loads(self.config_file.read_text(encoding="utf-8"))
+            cfg["web"]["host"] = raw_host
+            self.config_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            res_w = self.run_install(
+                env_extra={"AF_PACKAGE_ACTION": "update"},
+                flags={"TEST_RELEASE_VERSION": "3.0.9"},
+            )
+            self.assertEqual(res_w.returncode, 0, f"Failed for config web.host={raw_host}: " + res_w.stdout + res_w.stderr)
+            cfg_after = json.loads(self.config_file.read_text(encoding="utf-8"))
+            self.assertEqual(cfg_after["web"]["host"], "127.0.0.1:8466", f"Unspecified {raw_host} must be rewritten to 127.0.0.1:8466")
+
+        # 3. Finding 10b: Foreign [::] listener when BIND_HOST is a specific non-loopback IP -> refused!
+        #    3a. Pre-start foreign [::] listener on port 8466 when AF_BIND_ADDRESS=192.0.2.10.
+        self._inject_foreign_listener(8466, addr="::", pid=9999, inode=99991)
+        res_pre_v6 = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_BIND_ADDRESS": "192.0.2.10", "AF_APP_PORT": "8466"},
+            flags={
+                "TEST_RELEASE_VERSION": "3.0.9",
+                "TEST_FOREIGN_LISTENER_PORT": 8466,
+                "TEST_FOREIGN_LISTENER_ADDR": "::",
+            },
+        )
+        out_pre_v6 = res_pre_v6.stdout + res_pre_v6.stderr + self.read_install_log()
+        self.assertNotEqual(res_pre_v6.returncode, 0, f"Pre-start foreign [::] listener must be refused for LAN bind; out={out_pre_v6}")
+        self.assertIn("foreign process", out_pre_v6.lower())
+
+        # Clear the injected pre-start foreign [::] listener before testing post-start dual listener.
+        (self.proc_root / "net/tcp6").write_text(TCP_HEADER, encoding="utf-8")
+        shutil.rmtree(self.proc_root / "9999", ignore_errors=True)
+
+        #    3b. Post-start dual listener (unit on 192.0.2.10 + foreign on [::]) -> refused by af_listener_owned_by_unit!
+        res_post_v6 = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_BIND_ADDRESS": "192.0.2.10", "AF_APP_PORT": "8466"},
+            flags={
+                "TEST_RELEASE_VERSION": "3.0.9",
+                "TEST_DUAL_LISTENER_AFTER_START": True,
+                "TEST_DUAL_LISTENER_FOREIGN_ADDR": "::",
+            },
+        )
+        out_post_v6 = res_post_v6.stdout + res_post_v6.stderr + self.read_install_log()
+        self.assertNotEqual(res_post_v6.returncode, 0, f"Post-start foreign [::] listener must be refused for LAN bind; out={out_post_v6}")
+        self.assertIn("not exclusively owned", out_post_v6.lower())
+
+        # Clear the dual-listener foreign [::] socket written during step 3b's rollback restart.
+        (self.proc_root / "net/tcp6").write_text(TCP_HEADER, encoding="utf-8")
+        shutil.rmtree(self.proc_root / "9999", ignore_errors=True)
+
+        # 4. Finding 9d: Normal remove (DELETE_DATA=false) keeps sftp-exposed (while closing firewall),
+        #    reinstall re-opens SFTP from it; purge (DELETE_DATA=true) removes sftp-exposed.
+        res_exp = self.run_install(
+            env_extra={"AF_PACKAGE_ACTION": "update", "AF_PUFFERPANEL_EXPOSE_SFTP": "1", "AF_PUFFERPANEL_SFTP_PORT": "5658"},
+            flags={"TEST_RELEASE_VERSION": "3.0.9"},
+        )
+        self.assertEqual(res_exp.returncode, 0, res_exp.stdout + res_exp.stderr)
+        self.assertTrue(self.sftp_marker_file.exists())
+
+        rem_keep = self.run_remove(env_extra={"DELETE_DATA": "false"})
+        self.assertEqual(rem_keep.returncode, 0, rem_keep.stdout + rem_keep.stderr)
+        self.assertTrue(self.sftp_marker_file.exists(), "Normal remove must retain sftp-exposed marker")
+        self.assertEqual(json.loads(ufw_path.read_text())["rules"], [], "Normal remove must close SFTP firewall rule")
+
+        # Reinstall without AF_PUFFERPANEL_EXPOSE_SFTP re-opens SFTP from retained marker.
+        res_re = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.9"})
+        self.assertEqual(res_re.returncode, 0, res_re.stdout + res_re.stderr)
+        self.assertEqual(
+            json.loads(ufw_path.read_text())["rules"],
+            [{"spec": "5658/tcp", "comment": "AetherFlow: pufferpanel"}],
+            "Reinstall must re-open SFTP from retained sftp-exposed marker",
+        )
+
+        # Purge (DELETE_DATA=true) removes sftp-exposed and /etc/aetherflow-pufferpanel.
+        rem_purge = self.run_remove(env_extra={"DELETE_DATA": "true"})
+        self.assertEqual(rem_purge.returncode, 0, rem_purge.stdout + rem_purge.stderr)
+        self.assertFalse(self.sftp_marker_file.exists(), "Purge must remove sftp-exposed marker")
+        self.assertFalse(self.initial_creds_dir.exists(), "Purge must remove /etc/aetherflow-pufferpanel")
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        installer_src = INSTALL_SCRIPT.read_text(encoding="utf-8")
+        remover_src = REMOVE_SCRIPT.read_text(encoding="utf-8")
+        for label, src in (("installpackage-pufferpanel", installer_src), ("removepackage-pufferpanel", remover_src)):
+            for forbidden in (
+                ":-/var/lib/aetherflow",
+                ":-/var/log/aetherflow",
+                ":-/install",
+                ":-/var/tmp",
+                ":-/etc/apache2",
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('DEFAULT_MASTER_CREDS_FILE="/var/lib/aetherflow/.master.creds"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn('DEFAULT_LOCK_DIR="/install"', installer_src)
+        self.assertIn('local default_probe_tmp_base="/var/tmp"', installer_src)
+        self.assertIn('local default_apache_root="/etc/apache2"', installer_src)
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires POSIX Bash")
+class PufferPanelCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("pufferpanel")
 
 
 if __name__ == "__main__":
