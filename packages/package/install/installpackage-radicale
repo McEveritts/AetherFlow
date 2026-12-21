@@ -2017,6 +2017,34 @@ hosts_value = os.environ["AF_RADICALE_HOSTS_VALUE"]
 users_file = os.environ["AF_RADICALE_USERS_FILE"]
 collections_dir = os.environ["AF_RADICALE_COLLECTIONS_DIR"]
 
+
+def _radicale_release_at_least(raw, minimum):
+    # Final (or .postN) releases only; pre-releases, dev builds and anything
+    # unparseable count as older, so they get the conservative config.
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)*)(?:\.post[0-9]+)?", raw.strip())
+    if not m:
+        return False
+    release = [int(part) for part in m.group(1).split(".")]
+    release += [0] * (len(minimum) - len(release))
+    return tuple(release) >= minimum
+
+
+# Radicale rejects unknown options at startup ("Invalid option ... in section").
+# [auth] failed_auth_delay_min/max and concurrency_limit_enabled and [storage]
+# filesystem_fsync first appear in 3.9.3; 3.9.0-3.9.2 refuse a config that sets
+# them (VM drill 20261220-175330-radicale-2312). Leaving them out keeps the
+# upstream defaults, so older targets get the config without them.
+if _radicale_release_at_least(os.environ["AF_RADICALE_VERSION"], (3, 9, 3)):
+    auth_hardening = (
+        "failed_auth_delay_min = 0.5\n"
+        "failed_auth_delay_max = 3.0\n"
+        "concurrency_limit_enabled = True\n"
+    )
+    storage_hardening = "filesystem_fsync = True\n"
+else:
+    auth_hardening = ""
+    storage_hardening = ""
+
 fresh_config = (
     f"{AF_CONFIG_HEADER_MARKER}\n"
     "# Bound to loopback behind the AetherFlow Apache2 subdomain gateway.\n"
@@ -2038,9 +2066,7 @@ fresh_config = (
     "htpasswd_encryption = bcrypt\n"
     "cache_logins = True\n"
     "delay = 1\n"
-    "failed_auth_delay_min = 0.5\n"
-    "failed_auth_delay_max = 3.0\n"
-    "concurrency_limit_enabled = True\n"
+    f"{auth_hardening}"
     "\n"
     "[rights]\n"
     "type = owner_only\n"
@@ -2048,7 +2074,7 @@ fresh_config = (
     "[storage]\n"
     "type = multifilesystem\n"
     f"filesystem_folder = {collections_dir}\n"
-    "filesystem_fsync = True\n"
+    f"{storage_hardening}"
     "\n"
     "[web]\n"
     "type = internal\n"
@@ -2070,6 +2096,7 @@ with ManagedConfig(cfg_path, create_parents=True) as config:
             config.write_text(update_hosts_only(existing, hosts_value), 0o640)
 PYCFG
 } | AF_RADICALE_HOSTS_VALUE="$HOSTS_VALUE" \
+    AF_RADICALE_VERSION="$RADICALE_VERSION" \
     AF_RADICALE_USERS_FILE="$USERS_FILE" \
     AF_RADICALE_COLLECTIONS_DIR="$COLLECTIONS_DIR" \
     safe_config_python "$CONFIG_FILE" 9>&-
