@@ -13,7 +13,8 @@ CALLER_MASTER_PASS="${MASTER_PASS:-}"
 CALLER_CONFIG_PASS="${AF_CONFIG_PASS:-}"
 CALLER_AF_PASS="${AF_PASS:-}"
 _AF_MASTER_CREDS_PREEXISTED=0
-_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-$_AF_DEFAULT_PRIMARY_CREDS_FILE}"
 if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
     _AF_MASTER_CREDS_PREEXISTED=1
 elif [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" ]]; then
@@ -25,7 +26,7 @@ elif [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" ]]; then
     done
     unset _af_cred_candidate
 fi
-unset _AF_PRIMARY_CREDS_FILE
+unset _AF_PRIMARY_CREDS_FILE _AF_DEFAULT_PRIMARY_CREDS_FILE
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
@@ -57,7 +58,8 @@ READECK_FALLBACK_VERSION="0.23.6"
 READECK_API_BASE="https://codeberg.org/api/v1/repos/readeck/readeck"
 READECK_DOWNLOAD_BASE="https://codeberg.org/readeck/readeck/releases/download"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -653,7 +655,8 @@ fi
 
 log_info "Starting ${AF_PACKAGE_ACTION} for ${PACKAGE_NAME} (${READECK_ARCH}, port ${APP_PORT})..."
 
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
 mkdir -p "$SCRATCH_ROOT"
 check_disk_space "$SCRATCH_ROOT" 128
 

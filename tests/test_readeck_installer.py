@@ -13,6 +13,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from installer_test_helpers import common_functions, replace_paths_once
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -629,6 +630,7 @@ class ReadeckInstallerTests(unittest.TestCase):
             'check_disk_space', 'snapshot_app_state', 'restore_app_state',
             'configured_database_connection', 'configured_postgresql_cleanup',
             'backup_configured_database', 'restore_configured_database',
+            'af_archive_state_paths_nofollow_ok',
             'stage_app_archive', 'rollback_app_archive_update', 'finish_app_archive_update',
             'prune_app_archive_backups', 'purge_app_archive_backups',
             'safe_restore_path_from_backup',
@@ -2073,6 +2075,29 @@ source = "sqlite3:{ext_db}"
         self.assertNotEqual(res_restart.returncode, 0)
         self.assertEqual(self.version_file.read_text(encoding='utf-8'), '0.23.6\n')
         self.assertTrue((self.root / 'svc-af-readeck.running').exists())
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        # Default paths must be assigned to plain variables before parameter expansion so
+        # path-rewriting fixtures (like InstallerFixture.rewrite) isolate them instead of
+        # falling through :-/abs/path to real host paths.
+        install_src = (ROOT / 'packages/package/install/installpackage-readeck').read_text(encoding='utf-8')
+        remove_src = (ROOT / 'packages/package/remove/removepackage-readeck').read_text(encoding='utf-8')
+        for forbidden in (
+            ':-/var/log/aetherflow',
+            ':-/var/lib/aetherflow',
+            ':-/var/tmp',
+        ):
+            self.assertNotIn(forbidden, install_src)
+            self.assertNotIn(forbidden, remove_src)
+
+
+class ReadeckCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle('readeck')
 
 
 if __name__ == '__main__':
