@@ -302,9 +302,12 @@ fn selfhosted_gap_units_keep_their_sandbox_hardening() {
     assert!(glance_dropin.contains("ProcSubset=all"));
     assert!(glance_dropin.contains("ProtectHome=yes"));
 
-    let owncast_dropin = render_systemd_sandbox_dropin("go", "af-owncast.service", &[]);
+    // Owncast uses the "node" profile (config/package_automation.json): Owncast 0.2.5 segfaults
+    // under MemoryDenyWriteExecute=yes (VM drill 20261220-155105-owncast-8631), so the drop-in
+    // must not add it.
+    let owncast_dropin = render_systemd_sandbox_dropin("node", "af-owncast.service", &[]);
     assert!(owncast_dropin.contains("ProcSubset=all"));
-    assert!(owncast_dropin.contains("MemoryDenyWriteExecute=yes"));
+    assert!(!owncast_dropin.contains("MemoryDenyWriteExecute=yes"));
     assert!(owncast_dropin.contains("ProtectHome=yes"));
 
     let open_webui_dropin = render_systemd_sandbox_dropin("python", "af-open-webui.service", &[]);
