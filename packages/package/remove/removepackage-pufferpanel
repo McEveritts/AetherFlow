@@ -32,8 +32,12 @@ WEB_DIR="/var/www/pufferpanel"
 DEB_BACKUP_DIR="/var/backups/aetherflow-pufferpanel"
 INITIAL_CREDS_DIR="/etc/aetherflow-pufferpanel"
 VERSION_RECEIPT="${INITIAL_CREDS_DIR}/.af-version"
+DROPIN_DIR="/etc/systemd/system/${SERVICE_UNIT}.d"
+HARDENING_DROPIN="${DROPIN_DIR}/20-aetherflow.conf"
+_WARNED_EXTRA_GROUP_MEMBERS=0
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-${DEFAULT_LOGFILE}}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -100,7 +104,7 @@ finally:
 PYEOF
 }
 
-# Before running vendor `apt-get purge` (whose postrm runs raw `rm -rf` across
+# Before running vendor `apt-get purge` (whose postrm runs a raw recursive force-delete across
 # /etc/pufferpanel, /var/lib/pufferpanel, /var/log/pufferpanel, /var/www/pufferpanel),
 # verify every purge target has no symlinked path or ancestor, is not a mountpoint,
 # and has no mountpoints mounted beneath it.
@@ -191,7 +195,7 @@ PYEOF
 }
 
 # Lock shell and clear any crontab / at jobs for pufferpanel before sweeping
-# processes during purge so background jobs cannot respawn or race rm -rf.
+# processes during purge so background jobs cannot respawn or race the recursive force-delete.
 clear_pufferpanel_schedules_if_purging() {
     [[ "$DELETE_DATA" == "true" ]] || return 0
     id -u "$APP_USER" >/dev/null 2>&1 || return 0
@@ -232,12 +236,82 @@ clear_pufferpanel_schedules_if_purging() {
     return 0
 }
 
-# Scan /proc/*/status for any process carrying pufferpanel's uid or gid in ANY
-# Uid/Gid/Groups slot, pidfd-verify and SIGKILL them, rescan, and fail closed
-# if any surviving processes remain.
+# Close every inherited file descriptor above 2 in the current subshell so
+# unprivileged child commands never inherit AF_MAINTENANCE_GUARD_FD or lock FDs.
+pufferpanel_close_extra_fds() {
+    local fd_path fd_num
+    if [[ -d /proc/self/fd ]]; then
+        for fd_path in /proc/self/fd/*; do
+            fd_num="${fd_path##*/}"
+            [[ "$fd_num" =~ ^[0-9]+$ ]] || continue
+            (( fd_num <= 2 )) && continue
+            [[ -e "/proc/self/fd/$fd_num" ]] || continue
+            { exec {fd_num}>&-; } 2>/dev/null || true
+        done
+    else
+        for fd_num in "${PACKAGE_LOCK_FD:-}" "${AF_MAINTENANCE_GUARD_FD:-}"; do
+            if [[ "$fd_num" =~ ^[0-9]+$ ]] && (( fd_num > 2 )); then
+                { exec {fd_num}>&-; } 2>/dev/null || true
+            fi
+        done
+    fi
+}
+
+# Refuse a reused pufferpanel account whose uid is 0, whose primary gid is 0,
+# or whose uid also appears on another passwd entry — BEFORE any mutation.
+validate_pufferpanel_account() {
+    local pw_entry="" pw_rc=0 uid_val="" pgid_val=""
+    pw_entry="$(LC_ALL=C getent passwd "$APP_USER" 2>/dev/null)" || pw_rc=$?
+    if [[ "$pw_rc" -eq 2 || ( "$pw_rc" -eq 0 && -z "$pw_entry" ) ]]; then
+        return 0
+    fi
+    if [[ "$pw_rc" -ne 0 ]]; then
+        print_error "Failed to query passwd entry for ${APP_USER} (rc=${pw_rc})."
+        return 1
+    fi
+    uid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $3}')"
+    pgid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $4}')"
+    if [[ ! "$uid_val" =~ ^[1-9][0-9]*$ ]]; then
+        print_error "Refusing ${APP_LABEL} removal: existing '${APP_USER}' account has unsafe uid '${uid_val:-empty}' (uid 0/root is forbidden)."
+        return 1
+    fi
+    if [[ ! "$pgid_val" =~ ^[1-9][0-9]*$ ]]; then
+        print_error "Refusing ${APP_LABEL} removal: existing '${APP_USER}' account has unsafe primary gid '${pgid_val:-empty}' (gid 0/root is forbidden)."
+        return 1
+    fi
+    local uid_lookup="" uid_rc=0 uid_owner=""
+    uid_lookup="$(LC_ALL=C getent passwd "$uid_val" 2>/dev/null)" || uid_rc=$?
+    if [[ "$uid_rc" -eq 0 && -n "$uid_lookup" ]]; then
+        uid_owner="$(printf '%s\n' "$uid_lookup" | awk -F: 'NR==1 {print $1}')"
+        if [[ -n "$uid_owner" && "$uid_owner" != "$APP_USER" ]]; then
+            print_error "Refusing ${APP_LABEL} removal: account '${APP_USER}' uid ${uid_val} is shared with another passwd entry (${uid_owner})."
+            return 1
+        fi
+    fi
+    local all_pw="" all_pw_rc=0 dup_users=""
+    all_pw="$(LC_ALL=C getent passwd 2>/dev/null)" || all_pw_rc=$?
+    if [[ "$all_pw_rc" -ne 0 ]]; then
+        print_error "Failed to enumerate passwd entries to verify uid ${uid_val} uniqueness for '${APP_USER}' (rc=${all_pw_rc})."
+        return 1
+    fi
+    dup_users="$(printf '%s\n' "$all_pw" | awk -F: -v u="$APP_USER" -v target_uid="$uid_val" '$1 != u && $3 == target_uid {printf "%s%s", (n++ ? ", " : ""), $1}')"
+    if [[ -n "$dup_users" ]]; then
+        print_error "Refusing ${APP_LABEL} removal: account '${APP_USER}' uid ${uid_val} is shared with another passwd entry (${dup_users})."
+        return 1
+    fi
+    return 0
+}
+
+# Primary kill by uid via a single setpriv/runuser Python helper that verifies
+# /proc/self/status (Uid/Gid all 4 fields equal target ids and CapEff is zero)
+# before calling os.kill(-1, SIGKILL) once (exit 0 = signal sent, any non-zero
+# = fail closed), followed by a root pidfd-verified /proc confirmation sweep
+# matching by UID ONLY (never gid or supplementary Groups:), treating a
+# State: Z leader with any live (non-Z) thread under /proc/<pid>/task/ as ALIVE,
+# and failing closed if any survivor remains.
 terminate_pufferpanel_processes() {
     local pw_entry="" gr_entry="" pw_rc=0 gr_rc=0
-    local uid_val="" pgid_val="" ggid_val=""
+    local uid_val="" pgid_val="" gr_members=""
     pw_entry="$(LC_ALL=C getent passwd "$APP_USER" 2>/dev/null)" || pw_rc=$?
     gr_entry="$(LC_ALL=C getent group "$APP_USER" 2>/dev/null)" || gr_rc=$?
     if [[ "$pw_rc" -ne 0 && "$pw_rc" -ne 2 ]]; then
@@ -248,38 +322,171 @@ terminate_pufferpanel_processes() {
         print_error "Failed to query group entry for ${APP_USER} (rc=${gr_rc})."
         return 1
     fi
-    if [[ -z "$pw_entry" && -z "$gr_entry" ]]; then
+    if [[ -z "$pw_entry" ]]; then
         return 0
     fi
-    if [[ -n "$pw_entry" ]]; then
-        uid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $3}')"
-        pgid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $4}')"
+    uid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $3}')"
+    pgid_val="$(printf '%s\n' "$pw_entry" | awk -F: 'NR==1 {print $4}')"
+    if [[ ! "$uid_val" =~ ^[1-9][0-9]*$ || ! "$pgid_val" =~ ^[1-9][0-9]*$ ]]; then
+        print_error "Refusing process sweep for '${APP_USER}': unsafe uid (${uid_val:-empty}) or primary gid (${pgid_val:-empty})."
+        return 1
     fi
     if [[ -n "$gr_entry" ]]; then
-        ggid_val="$(printf '%s\n' "$gr_entry" | awk -F: 'NR==1 {print $3}')"
+        gr_members="$(printf '%s\n' "$gr_entry" | awk -F: 'NR==1 {print $4}')"
     fi
-    local target_uids="$uid_val"
-    local target_gids=""
-    if [[ -n "$pgid_val" && -n "$ggid_val" && "$pgid_val" != "$ggid_val" ]]; then
-        target_gids="${pgid_val},${ggid_val}"
-    elif [[ -n "$pgid_val" ]]; then
-        target_gids="$pgid_val"
-    elif [[ -n "$ggid_val" ]]; then
-        target_gids="$ggid_val"
+
+    # Warn (without refusing) if extra users hold pufferpanel as a supplementary group.
+    if [[ "$_WARNED_EXTRA_GROUP_MEMBERS" -eq 0 && -n "$gr_members" ]]; then
+        local _extra_members="" _m=""
+        local IFS=,
+        for _m in $gr_members; do
+            _m="${_m//[[:space:]]/}"
+            [[ -n "$_m" && "$_m" != "$APP_USER" ]] || continue
+            _extra_members="${_extra_members:+${_extra_members}, }${_m}"
+        done
+        unset IFS
+        if [[ -n "$_extra_members" ]]; then
+            _WARNED_EXTRA_GROUP_MEMBERS=1
+            print_warn "Group '${APP_USER}' has extra supplementary member(s): ${_extra_members}. Processes holding '${APP_USER}' only as a supplementary group are not killed during removal."
+        fi
+    fi
+
+    # Primary kill by uid: run a tiny Python helper ONCE as the pufferpanel user.
+    # Before calling os.kill(-1, SIGKILL), the helper verifies /proc/self/status
+    # (all 4 Uid/Gid fields equal target uid/gid and CapEff is all zero), exiting
+    # 4 on mismatch so it can never signal as root. Exit 0 = signal sent (rely on
+    # the root pidfd /proc sweep below as the authoritative confirmation check);
+    # any non-zero exit = fail closed. Raise RLIMIT_NPROC only for the subshell
+    # ($BASHPID, never parent $$) and prefer setpriv (avoids PAM) over runuser.
+    # In non-root mocked test harnesses, ONLY invoke a mocked binary under TEST_ROOT/mock-bin/.
+    local setpriv_bin="" runuser_bin="" priv_tool=""
+    setpriv_bin="$(command -v setpriv 2>/dev/null || true)"
+    if [[ -z "$setpriv_bin" && -x /usr/bin/setpriv ]]; then
+        setpriv_bin="/usr/bin/setpriv"
+    fi
+    runuser_bin="$(command -v runuser 2>/dev/null || true)"
+    if [[ -z "$runuser_bin" && -x /usr/sbin/runuser ]]; then
+        runuser_bin="/usr/sbin/runuser"
+    elif [[ -z "$runuser_bin" && -x /sbin/runuser ]]; then
+        runuser_bin="/sbin/runuser"
+    fi
+    local real_euid="" in_mock_harness=0
+    real_euid="$(/usr/bin/id -u 2>/dev/null || echo 1)"
+    if [[ "$real_euid" -ne 0 ]] || [[ -n "${AF_PROC_ROOT:-}" && "${AF_PROC_ROOT}" != "/proc" ]]; then
+        in_mock_harness=1
+    fi
+    if (( in_mock_harness == 0 )); then
+        if [[ -n "$setpriv_bin" ]]; then
+            priv_tool="setpriv"
+        elif [[ -n "$runuser_bin" ]]; then
+            priv_tool="runuser"
+        else
+            print_error "Primary process cleanup failed for ${APP_USER}: neither setpriv nor runuser is available."
+            return 1
+        fi
+    else
+        if [[ -n "${TEST_ROOT:-}" && -n "$setpriv_bin" && "$setpriv_bin" == "${TEST_ROOT}/mock-bin/"* ]]; then
+            priv_tool="setpriv"
+        elif [[ -n "${TEST_ROOT:-}" && -n "$runuser_bin" && "$runuser_bin" == "${TEST_ROOT}/mock-bin/"* ]]; then
+            priv_tool="runuser"
+        fi
+    fi
+
+    if [[ -n "$priv_tool" ]]; then
+        local _kill_helper='import errno, os, pathlib, signal, sys
+expected_uid = sys.argv[1]
+expected_gid = sys.argv[2]
+if not expected_uid.isdigit() or not expected_gid.isdigit() or int(expected_uid) <= 0 or int(expected_gid) <= 0:
+    sys.stderr.write("invalid target uid/gid\n")
+    sys.exit(4)
+try:
+    status_text = pathlib.Path("/proc/self/status").read_text(encoding="utf-8", errors="replace")
+except OSError as exc:
+    sys.stderr.write(f"cannot read /proc/self/status: {exc.strerror}\n")
+    sys.exit(4)
+uid_toks = gid_toks = None
+cap_eff = None
+for line in status_text.splitlines():
+    if line.startswith("Uid:"):
+        uid_toks = line.split(":", 1)[1].split()
+    elif line.startswith("Gid:"):
+        gid_toks = line.split(":", 1)[1].split()
+    elif line.startswith("CapEff:"):
+        cap_eff = line.split(":", 1)[1].strip()
+if (
+    not uid_toks or len(uid_toks) != 4 or any(t != expected_uid for t in uid_toks)
+    or not gid_toks or len(gid_toks) != 4 or any(t != expected_gid for t in gid_toks)
+    or not cap_eff or any(ch != "0" for ch in cap_eff)
+):
+    sys.stderr.write(f"privilege drop verification failed (Uid={uid_toks} Gid={gid_toks} CapEff={cap_eff})\n")
+    sys.exit(4)
+try:
+    os.kill(-1, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+except OSError as exc:
+    if exc.errno != errno.ESRCH:
+        sys.stderr.write(f"os.kill(-1, SIGKILL) failed: {exc.strerror}\n")
+        sys.exit(4)
+sys.exit(0)'
+        local _k_rc=0 _k_out=""
+        _k_out="$(
+            (
+                pufferpanel_close_extra_fds
+                if command -v prlimit >/dev/null 2>&1; then
+                    prlimit --nproc=unlimited --pid="$BASHPID" 2>/dev/null || ulimit -u unlimited 2>/dev/null || true
+                else
+                    ulimit -u unlimited 2>/dev/null || true
+                fi
+                if [[ "$priv_tool" == "setpriv" ]]; then
+                    if command -v timeout >/dev/null 2>&1; then
+                        exec timeout --foreground -k 5 15 "$setpriv_bin" --reuid="$uid_val" --regid="$pgid_val" --clear-groups -- python3 -I -c "$_kill_helper" "$uid_val" "$pgid_val"
+                    else
+                        exec "$setpriv_bin" --reuid="$uid_val" --regid="$pgid_val" --clear-groups -- python3 -I -c "$_kill_helper" "$uid_val" "$pgid_val"
+                    fi
+                else
+                    if command -v timeout >/dev/null 2>&1; then
+                        exec timeout --foreground -k 5 15 "$runuser_bin" -u "$APP_USER" -- python3 -I -c "$_kill_helper" "$uid_val" "$pgid_val"
+                    else
+                        exec "$runuser_bin" -u "$APP_USER" -- python3 -I -c "$_kill_helper" "$uid_val" "$pgid_val"
+                    fi
+                fi
+            ) 2>&1 | python3 -I -c '
+import sys
+LIMIT = 4096
+data = sys.stdin.buffer.read(LIMIT + 1)
+trunc = len(data) > LIMIT
+if trunc:
+    data = data[:LIMIT]
+text = data.decode("utf-8", errors="replace")
+cleaned = "".join(ch if (ch in "\n\t" or (ord(ch) >= 32 and ord(ch) != 127)) else " " for ch in text).strip()
+if trunc:
+    cleaned += " [truncated]"
+sys.stdout.write(cleaned)
+'
+        )" || _k_rc=$?
+        if [[ "$_k_rc" -ne 0 ]]; then
+            if [[ -n "$_k_out" ]]; then
+                log_error "Primary process cleanup helper (${priv_tool}, rc=${_k_rc}) output: ${_k_out}"
+            fi
+            print_error "Primary process cleanup for ${APP_USER} failed (tool=${priv_tool}, rc=${_k_rc}); refusing to continue without verified termination."
+            return 1
+        elif [[ -n "$_k_out" ]]; then
+            log_warn "Primary process cleanup helper (${priv_tool}) output: ${_k_out}"
+        fi
     fi
 
     local sweep_err=""
-    if ! sweep_err="$(python3 -I - "$target_uids" "$target_gids" <<'PYEOF' 2>&1
+    if ! sweep_err="$(python3 -I - "$uid_val" <<'PYEOF' 2>&1
 import errno, os, pathlib, signal, sys, time
 
 proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
 target_uids = {int(x) for x in sys.argv[1].split(",") if x.strip().isdigit()}
-target_gids = {int(x) for x in sys.argv[2].split(",") if x.strip().isdigit()}
 
-if 0 in target_uids or 0 in target_gids:
-    sys.stderr.write("ERROR: Refusing process sweep targeting uid/gid 0.\n")
+if 0 in target_uids:
+    sys.stderr.write("ERROR: Refusing process sweep targeting uid 0.\n")
     raise SystemExit(1)
-if not target_uids and not target_gids:
+if not target_uids:
     raise SystemExit(0)
 
 if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
@@ -296,28 +503,47 @@ def parse_status(status_path):
         return None
     state = ""
     uids = set()
-    gids = set()
     for line in text.splitlines():
         if line.startswith("State:"):
             val = line.split(":", 1)[1].strip()
             state = val[:1]
         elif line.startswith("Uid:"):
-            for tok in line.split(":", 1)[1].split():
-                if tok.isdigit():
-                    uids.add(int(tok))
-        elif line.startswith("Gid:") or line.startswith("Groups:"):
-            for tok in line.split(":", 1)[1].split():
-                if tok.isdigit():
-                    gids.add(int(tok))
-    return state, uids, gids
+            # Match by UID only (real, effective, saved-set, and fs UIDs; never Gid/Groups).
+            toks = [tok for tok in line.split(":", 1)[1].split() if tok.isdigit()]
+            for tok in toks[:4]:
+                uids.add(int(tok))
+    return state, uids
 
-def matches_target(info):
+def process_matches_and_alive(proc_dir):
+    info = parse_status(proc_dir / "status")
     if info is None:
         return False
-    state, uids, gids = info
-    if state == "Z":
-        return False
-    return bool((uids & target_uids) or (gids & target_gids))
+    state, uids = info
+    leader_matches = bool(uids & target_uids)
+    if state not in ("Z", "X", "x") and leader_matches:
+        return True
+
+    task_dir = proc_dir / "task"
+    has_live_task = False
+    live_task_matches = False
+    try:
+        task_entries = list(task_dir.iterdir())
+    except OSError:
+        task_entries = []
+    for tentry in task_entries:
+        if not tentry.name.isdigit():
+            continue
+        tinfo = parse_status(tentry / "status")
+        if tinfo is None:
+            continue
+        tstate, tuids = tinfo
+        if tstate not in ("Z", "X", "x"):
+            has_live_task = True
+            if tuids & target_uids:
+                live_task_matches = True
+    if state in ("Z", "X", "x"):
+        return has_live_task and (leader_matches or live_task_matches)
+    return live_task_matches
 
 def scan_matching_pids():
     matched = []
@@ -332,8 +558,7 @@ def scan_matching_pids():
         pid = int(entry.name)
         if pid <= 1 or pid in self_pids:
             continue
-        info = parse_status(entry / "status")
-        if matches_target(info):
+        if process_matches_and_alive(entry):
             matched.append(pid)
     return sorted(matched)
 
@@ -362,8 +587,7 @@ def kill_pid_verified(pid):
     try:
         if not verify_pidfd_identity(pidfd, pid):
             return
-        info = parse_status(proc_root / str(pid) / "status")
-        if not matches_target(info):
+        if not process_matches_and_alive(proc_root / str(pid)):
             return
         try:
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
@@ -397,10 +621,69 @@ PYEOF
     return 0
 }
 
+safe_unlink_regular_file() {
+    local target="$1"
+    python3 -I - "$target" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+target = sys.argv[1]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(target)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(1)
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for comp in p.parent.parts[1:]:
+        try:
+            nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise SystemExit(0)
+            raise SystemExit(1)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    try:
+        st = os.lstat(p.name, dir_fd=cur_fd)
+    except FileNotFoundError:
+        raise SystemExit(0)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SystemExit(1)
+    os.unlink(p.name, dir_fd=cur_fd)
+finally:
+    os.close(cur_fd)
+PYEOF
+}
+
+# Stop and disable the vendor unit, removing ONLY AetherFlow's drop-in
+# (/etc/systemd/system/pufferpanel.service.d/20-aetherflow.conf) and rmdir-ing
+# the drop-in directory only if empty so operator drop-ins are preserved.
+stop_and_clean_pufferpanel_unit() {
+    af_logged systemctl mask --runtime "$SERVICE_UNIT" || true
+    stop_systemd_unit "$SERVICE_UNIT" || return 1
+    if ! systemctl disable -- "$SERVICE_UNIT" >/dev/null 2>&1; then
+        systemd_unit_inactive "$SERVICE_UNIT" true || return 1
+    fi
+    if ! af_logged systemctl reset-failed -- "$SERVICE_UNIT"; then
+        systemd_unit_inactive "$SERVICE_UNIT" true || return 1
+    fi
+    if [[ -e "$HARDENING_DROPIN" || -L "$HARDENING_DROPIN" ]]; then
+        safe_unlink_regular_file "$HARDENING_DROPIN" || return 1
+    fi
+    if [[ -d "$DROPIN_DIR" && ! -L "$DROPIN_DIR" ]]; then
+        rmdir -- "$DROPIN_DIR" 2>/dev/null || true
+    fi
+    af_logged systemctl daemon-reload
+}
+
 report_progress 0 "Starting ${APP_LABEL} removal..."
 log_info "Removing ${APP_LABEL} (DELETE_DATA=${DELETE_DATA})..."
 
-# Validate receipt path and (when purging) all purge targets BEFORE mutating service or dpkg state.
+# Validate account safety, receipt path, and (when purging) all purge targets BEFORE mutating service or dpkg state.
+validate_pufferpanel_account || exit 1
 _val_err=""
 if ! _val_err="$(validate_receipt_path_safe "$VERSION_RECEIPT" 2>&1)"; then
     print_error "${_val_err#ERROR: }"
@@ -420,8 +703,7 @@ if [[ "$DELETE_DATA" == "true" ]]; then
 fi
 
 report_progress 15 "Stopping and disabling ${SERVICE_UNIT}..."
-purge_systemd_unit "$SERVICE_NAME"
-af_logged systemctl unmask --runtime "$SERVICE_UNIT" || true
+stop_and_clean_pufferpanel_unit
 clear_pufferpanel_schedules_if_purging
 terminate_pufferpanel_processes
 
@@ -467,53 +749,26 @@ else
     esac
 fi
 
-safe_unlink_receipt_file() {
-    local target="$1"
-    python3 -I - "$target" <<'PYEOF'
-import errno, os, pathlib, stat, sys
-
-target = sys.argv[1]
-O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
-O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-
-p = pathlib.PurePosixPath(target)
-if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
-    raise SystemExit(1)
-
-cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-try:
-    for comp in p.parent.parts[1:]:
-        try:
-            nxt_fd = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
-        except OSError as exc:
-            if exc.errno == errno.ENOENT:
-                raise SystemExit(0)
-            raise SystemExit(1)
-        os.close(cur_fd)
-        cur_fd = nxt_fd
-    try:
-        st = os.lstat(p.name, dir_fd=cur_fd)
-    except FileNotFoundError:
-        raise SystemExit(0)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise SystemExit(1)
-    os.unlink(p.name, dir_fd=cur_fd)
-finally:
-    os.close(cur_fd)
-PYEOF
-}
-
 if [[ -e "$VERSION_RECEIPT" || -L "$VERSION_RECEIPT" ]]; then
-    safe_unlink_receipt_file "$VERSION_RECEIPT"
+    safe_unlink_regular_file "$VERSION_RECEIPT"
 fi
+af_logged systemctl unmask --runtime "$SERVICE_UNIT" || true
 af_logged systemctl daemon-reload
 
 report_progress 80 "Applying ${APP_LABEL} data retention policy..."
 if [[ "$DELETE_DATA" == "true" ]]; then
     log_info "DELETE_DATA=true: Purging ${DATA_DIR}, ${CONFIG_DIR}, ${LOG_DIR}, ${WEB_DIR}, ${DEB_BACKUP_DIR}, ${INITIAL_CREDS_DIR}, and user ${APP_USER}..."
     safe_rm_rf "$DATA_DIR" "$CONFIG_DIR" "$LOG_DIR" "$WEB_DIR" "$DEB_BACKUP_DIR" "$INITIAL_CREDS_DIR"
+    # Never invoke userdel while surviving pufferpanel processes remain.
+    if ! terminate_pufferpanel_processes; then
+        print_error "Refusing to remove system account '${APP_USER}' while surviving processes remain; leaving account intact."
+        exit 1
+    fi
     if ! purge_system_user "$APP_USER"; then
+        if ! terminate_pufferpanel_processes; then
+            print_error "Failed to remove system account '${APP_USER}' because surviving processes remain; leaving account intact."
+            exit 1
+        fi
         print_warn "Failed to remove system account/group '${APP_USER}' during purge (manual cleanup may be required); continuing to finalize removal and clean lock/backups."
     fi
 else
