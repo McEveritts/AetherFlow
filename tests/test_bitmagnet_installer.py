@@ -11,16 +11,20 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from installer_test_helpers import replace_paths_once, stage_common_sh_into  # noqa: E402
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 
 REBASE_PREFIXES = (
@@ -34,6 +38,7 @@ REBASE_PREFIXES = (
     "/var/tmp",
     "/etc/bitmagnet",
     "/etc/systemd/system",
+    "/usr/local/lib/systemd/system",
     "/etc/Swizzin",
     "/etc/aetherflow",
     "/run/lock",
@@ -63,17 +68,19 @@ def _compute_scram_sha256_verifier(password: str, salt: bytes, iterations: int =
 class BitmagnetFixture:
     """Self-contained hermetic fixture under /var/tmp for installpackage-bitmagnet and removepackage-bitmagnet."""
 
-    def __init__(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="af-bitmagnet-test-", dir="/var/tmp")
+    def __init__(self, *, tmp_prefix: str = "af-bitmagnet-test-") -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix=tmp_prefix, dir="/var/tmp")
         self.root = Path(self._tmp.name)
         self.mock_bin = self.root / "mock-bin"
         self.release_dir = self.root / "releases"
+        self.github_releases_file = self.root / "github-releases.json"
         self.proc_root = self.root / "proc"
         self.pg_state_file = self.root / "pg-state.json"
         self.pg_invocations_file = self.root / "pg-invocations.jsonl"
         self.ufw_state_file = self.root / "ufw-state.json"
         self.ufw_log_file = self.root / "ufw-log.jsonl"
         self.svc_state_file = self.root / "svc-state.json"
+        self.systemd_run_state_file = self.root / "systemd-run-state.json"
         self.proc_state_file = self.root / "proc-state.json"
         self.users_file = self.root / "users.json"
         self.commands_log = self.root / "commands.jsonl"
@@ -171,9 +178,21 @@ class BitmagnetFixture:
         )
         self.svc_state_file.write_text(
             json.dumps(
-                {"active": {}, "enabled": {}, "units_started": [], "units_stopped": []},
+                {
+                    "active": {},
+                    "enabled": {},
+                    "units_started": [],
+                    "units_stopped": [],
+                    "nrestarts": {},
+                    "active_enter_mono": {},
+                    "mono_clock": 1000000,
+                },
                 indent=2,
             ),
+            encoding="utf-8",
+        )
+        self.systemd_run_state_file.write_text(
+            json.dumps({"timers": {}, "invocations": []}, indent=2),
             encoding="utf-8",
         )
         self.proc_state_file.write_text(
@@ -184,6 +203,7 @@ class BitmagnetFixture:
             json.dumps({"users": ["root", "postgres"], "deleted_users": []}, indent=2),
             encoding="utf-8",
         )
+        self.github_releases_file.write_text("[]\n", encoding="utf-8")
 
     def pg_state(self) -> dict:
         return json.loads(self.pg_state_file.read_text(encoding="utf-8"))
@@ -205,6 +225,12 @@ class BitmagnetFixture:
 
     def svc_state(self) -> dict:
         return json.loads(self.svc_state_file.read_text(encoding="utf-8"))
+
+    def set_svc_state(self, state: dict) -> None:
+        self.svc_state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    def systemd_run_state(self) -> dict:
+        return json.loads(self.systemd_run_state_file.read_text(encoding="utf-8"))
 
     def users_state(self) -> dict:
         return json.loads(self.users_file.read_text(encoding="utf-8"))
@@ -267,6 +293,11 @@ class BitmagnetFixture:
             "export LOCK_DIR AF_CERTBOT_SYNC_BIN AF_TEST_DISABLE_DETACHED_HELPERS\n"
             "require_root() { :; }\n"
             "load_master_credentials() { :; }\n"
+            "eval \"_af_real_write_lock() $(declare -f write_lock | tail -n +2)\"\n"
+            "write_lock() {\n"
+            f"    if [[ -e /proc/self/fd/9 || -e /dev/fd/9 ]]; then printf 'open\\n' > \"{self.root}/write-lock-fd9.txt\"; else printf 'closed\\n' > \"{self.root}/write-lock-fd9.txt\"; fi\n"
+            "    _af_real_write_lock \"$@\"\n"
+            "}\n"
         )
         common_path.write_text(common_src, encoding="utf-8")
 
@@ -281,6 +312,9 @@ class BitmagnetFixture:
             dst.write_text(self._rebase(src.read_text(encoding="utf-8")), encoding="utf-8")
             dst.chmod(0o755)
 
+    def clear_releases(self) -> None:
+        self.github_releases_file.write_text("[]\n", encoding="utf-8")
+
     def publish_release(
         self,
         version: str,
@@ -290,11 +324,22 @@ class BitmagnetFixture:
         omit_checksum_file: bool = False,
         omit_checksum_for: str | None = None,
         html_checksum_file: bool = False,
+        include_restrictive_subdir: bool = False,
+        prerelease: bool | None = None,
+        draft: bool = False,
+        published_at: str = "2026-05-21T12:13:58Z",
+        omit_release_digest: bool = False,
+        corrupt_release_digest_for: str | None = None,
+        corrupt_tar_for: str | None = None,
+        omit_release_asset_for: str | None = None,
+        override_download_url_for: dict[str, str] | None = None,
     ) -> dict[str, str]:
-        ver_dir = self.release_dir / f"v{version}"
+        tag = f"v{version}"
+        ver_dir = self.release_dir / tag
         ver_dir.mkdir(parents=True, exist_ok=True)
         checksum_lines: list[str] = []
         digests: dict[str, str] = {}
+        api_assets: list[dict] = []
 
         for arch in arches:
             asset_name = f"bitmagnet_{version}_linux_{arch}.tar.gz"
@@ -313,32 +358,102 @@ class BitmagnetFixture:
                 li.mode = 0o644
                 tf.addfile(li, io.BytesIO(license_bytes))
 
-            tar_bytes = buf.getvalue()
-            (ver_dir / asset_name).write_bytes(tar_bytes)
-            sha = hashlib.sha256(tar_bytes).hexdigest()
-            digests[arch] = sha
-            if omit_checksum_for == arch:
-                continue
-            recorded_sha = ("0" * 64) if corrupt_checksum_for == arch else sha
-            checksum_lines.append(f"{recorded_sha}  {asset_name}")
+                if include_restrictive_subdir:
+                    di = tarfile.TarInfo("share")
+                    di.type = tarfile.DIRTYPE
+                    di.mode = 0o700
+                    tf.addfile(di)
 
-        chk_path = ver_dir / f"bitmagnet_{version}_checksums.txt"
+                    fi = tarfile.TarInfo("share/readme.txt")
+                    readme_bytes = b"bitmagnet share doc\n"
+                    fi.size = len(readme_bytes)
+                    fi.mode = 0o600
+                    tf.addfile(fi, io.BytesIO(readme_bytes))
+
+            tar_bytes = buf.getvalue()
+            sha = hashlib.sha256(tar_bytes).hexdigest()
+            if corrupt_tar_for == arch:
+                (ver_dir / asset_name).write_bytes(b"corrupted-tarball-payload")
+            else:
+                (ver_dir / asset_name).write_bytes(tar_bytes)
+            digests[arch] = sha
+            if omit_checksum_for != arch:
+                recorded_sha = ("0" * 64) if corrupt_checksum_for == arch else sha
+                checksum_lines.append(f"{recorded_sha}  {asset_name}")
+            if omit_release_asset_for != arch:
+                dl_url = (override_download_url_for or {}).get(
+                    arch,
+                    f"https://github.com/bitmagnet-io/bitmagnet/releases/download/{tag}/{asset_name}",
+                )
+                asset_obj: dict = {
+                    "name": asset_name,
+                    "browser_download_url": dl_url,
+                }
+                if not omit_release_digest:
+                    api_sha = ("f" * 64) if corrupt_release_digest_for == arch else sha
+                    asset_obj["digest"] = f"sha256:{api_sha}"
+                api_assets.append(asset_obj)
+
+        chk_name = f"bitmagnet_{version}_checksums.txt"
+        chk_path = ver_dir / chk_name
         if omit_checksum_file:
             chk_path.unlink(missing_ok=True)
         elif html_checksum_file:
             chk_path.write_text("<!DOCTYPE html><html><body>Not Found</body></html>\n", encoding="utf-8")
         else:
-            chk_path.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+            chk_content = "\n".join(checksum_lines) + "\n"
+            chk_path.write_text(chk_content, encoding="utf-8")
+            chk_asset: dict = {
+                "name": chk_name,
+                "browser_download_url": f"https://github.com/bitmagnet-io/bitmagnet/releases/download/{tag}/{chk_name}",
+            }
+            if not omit_release_digest:
+                chk_asset["digest"] = f"sha256:{hashlib.sha256(chk_content.encode('utf-8')).hexdigest()}"
+            api_assets.append(chk_asset)
+
+        is_pre = ("-" in version) if prerelease is None else prerelease
+        releases = json.loads(self.github_releases_file.read_text(encoding="utf-8"))
+        releases = [r for r in releases if r.get("tag_name") != tag]
+        releases.insert(
+            0,
+            {
+                "tag_name": tag,
+                "prerelease": is_pre,
+                "draft": draft,
+                "published_at": published_at,
+                "assets": api_assets,
+            },
+        )
+        self.github_releases_file.write_text(json.dumps(releases, indent=2) + "\n", encoding="utf-8")
         return digests
 
     def _install_mocks(self) -> None:
         py = sys.executable
 
         # Tiny /bin/sh shims for zero-overhead hot mocks
-        _write_executable(self.mock_bin / "sleep", "#!/bin/sh\nexit 0\n")
+        _write_executable(
+            self.mock_bin / "sleep",
+            '#!/bin/sh\nif [ "${AF_TEST_REAL_SLEEP:-0}" = "1" ]; then exec /bin/sleep "$@"; fi\nexit 0\n',
+        )
         _write_executable(
             self.mock_bin / "chown",
-            '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "${AF_FIXTURE_ROOT}/chown-log.txt"\nexit 0\n',
+            """#!/bin/sh
+printf '%s\\n' "$*" >> "${AF_FIXTURE_ROOT}/chown-log.txt"
+if [ ! -f "${AF_FIXTURE_ROOT}/.chown-hook-ran" ]; then
+    case "$*" in
+        *"/opt/bitmagnet"*)
+            if [ -n "${AF_TEST_CHOWN_ADVANCE_CLOCK_TO:-}" ] && [ -n "${AF_BITMAGNET_CLOCK_FILE:-}" ]; then
+                printf '1\\n' > "${AF_FIXTURE_ROOT}/.chown-hook-ran"
+                printf '%s\\n' "${AF_TEST_CHOWN_ADVANCE_CLOCK_TO}" > "${AF_BITMAGNET_CLOCK_FILE}"
+            elif [ -n "${AF_TEST_CHOWN_SLEEP_ONCE:-}" ]; then
+                printf '1\\n' > "${AF_FIXTURE_ROOT}/.chown-hook-ran"
+                /bin/sleep "${AF_TEST_CHOWN_SLEEP_ONCE}"
+            fi
+            ;;
+    esac
+fi
+exit 0
+""",
         )
         _write_executable(self.mock_bin / "mountpoint", "#!/bin/sh\nexit 1\n")
         _write_executable(self.mock_bin / "groupdel", "#!/bin/sh\nexit 0\n")
@@ -416,10 +531,24 @@ exec /usr/bin/stat "$@"
 """,
         )
 
-        # Optional python3 wrapper to simulate missing PyYAML (AF_TEST_HIDE_YAML=1) even under python3 -I
+        # Optional python3 wrapper to simulate missing PyYAML (AF_TEST_HIDE_YAML=1) or stderr warnings
         _write_executable(
             self.mock_bin / "python3",
             f"""#!/bin/sh
+if [ "${{AF_TEST_PYTHON_STDERR_WARNING:-0}}" = "1" ]; then
+    case "$*" in
+        *"is_prerelease"*)
+            printf 'DeprecationWarning: simulated python stderr noise\\n' >&2
+            ;;
+    esac
+fi
+if [ "${{AF_TEST_PYTHON_BAD_META_STDOUT:-0}}" = "1" ]; then
+    case "$*" in
+        *"is_prerelease"*)
+            printf 'extra-line\\n'
+            ;;
+    esac
+fi
 if [ "${{AF_TEST_HIDE_YAML:-0}}" = "1" ]; then
     exec {py} -c '
 import runpy, sys
@@ -622,6 +751,9 @@ if "install" in args and "postgresql" in args:
     (root / "pg-installed").write_text("1\\n", encoding="utf-8")
 if "install" in args and "python3-yaml" in args:
     (root / "pyyaml-installed").write_text("1\\n", encoding="utf-8")
+    if os.environ.get("AF_TEST_APT_FAIL_AFTER_PYYAML") == "1":
+        sys.stderr.write("simulated partial apt-get install failure after python3-yaml\\n")
+        sys.exit(1)
 if "remove" in args and "python3-yaml" in args:
     (root / "pyyaml-installed").unlink(missing_ok=True)
 sys.exit(0)
@@ -708,6 +840,51 @@ sys.exit(2)
 """,
         )
 
+        # systemd-run shim (records transient timers and their exact commands)
+        _write_executable(
+            self.mock_bin / "systemd-run",
+            f"""#!{py}
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["AF_FIXTURE_ROOT"])
+args = sys.argv[1:]
+with (root / "commands.jsonl").open("a", encoding="utf-8") as f:
+    f.write(json.dumps(["systemd-run", *args]) + "\\n")
+if os.environ.get("AF_TEST_SYSTEMD_RUN_FAIL") == "1":
+    sys.stderr.write("simulated systemd-run failure\\n")
+    sys.exit(1)
+
+unit = ""
+on_active = ""
+cmd = []
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--":
+        cmd = args[i + 1:]
+        break
+    if a.startswith("--unit="):
+        unit = a.split("=", 1)[1]
+    elif a == "--unit" and i + 1 < len(args):
+        unit = args[i + 1]
+        i += 1
+    elif a.startswith("--on-active="):
+        on_active = a.split("=", 1)[1]
+    elif a == "--on-active" and i + 1 < len(args):
+        on_active = args[i + 1]
+        i += 1
+    i += 1
+
+sf = root / "systemd-run-state.json"
+data = json.loads(sf.read_text(encoding="utf-8"))
+entry = {{"unit": unit, "on_active": on_active, "cmd": cmd, "armed": True}}
+if unit:
+    data.setdefault("timers", {{}})[unit] = entry
+data.setdefault("invocations", []).append(entry)
+sf.write_text(json.dumps(data, indent=2), encoding="utf-8")
+sys.exit(0)
+""",
+        )
+
         # systemctl shim (with fast /bin/sh wrapper for hot is-active polling during readiness)
         _write_executable(
             self.mock_bin / "systemctl-py",
@@ -720,7 +897,18 @@ with (root / "commands.jsonl").open("a", encoding="utf-8") as f:
 if not args:
     sys.exit(0)
 op = args[0]
-rest = [a for a in args[1:] if not a.startswith("-")]
+rest = []
+skip_next = False
+for a in args[1:]:
+    if skip_next:
+        skip_next = False
+        continue
+    if a in ("-p", "--property"):
+        skip_next = True
+        continue
+    if a.startswith("-"):
+        continue
+    rest.append(a)
 unit = rest[0] if rest else ""
 if unit and not unit.endswith((".service", ".timer", ".socket")):
     unit = unit + ".service"
@@ -737,7 +925,31 @@ def sync_markers():
         marker.unlink(missing_ok=True)
     subprocess.run([sys.executable, str(root / "mock-bin/sync-fake-proc")], check=True)
 
-if op in ("daemon-reload", "reset-failed", "list-unit-files"):
+if op in ("daemon-reload", "list-unit-files"):
+    sys.exit(0)
+
+if op == "reset-failed":
+    sr_file = root / "systemd-run-state.json"
+    if sr_file.exists():
+        sr = json.loads(sr_file.read_text(encoding="utf-8"))
+        changed = False
+        for raw_u in rest:
+            base_u = raw_u[:-6] if raw_u.endswith(".timer") else (raw_u[:-8] if raw_u.endswith(".service") else raw_u)
+            if base_u in sr.get("timers", {{}}):
+                sr["timers"][base_u]["reset_failed"] = True
+                changed = True
+        if changed:
+            sr_file.write_text(json.dumps(sr, indent=2), encoding="utf-8")
+    sys.exit(0)
+
+if op == "show-environment":
+    custom_env = os.environ.get("AF_TEST_SYSTEMCTL_SHOW_ENV")
+    if custom_env is not None:
+        if custom_env:
+            print(custom_env)
+    else:
+        print("LANG=C.UTF-8")
+        print("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     sys.exit(0)
 
 if unit == "postgresql.service":
@@ -786,6 +998,24 @@ if op == "is-enabled":
     sys.exit(0 if en else 1)
 
 if op == "show":
+    props = []
+    for idx, a in enumerate(args):
+        if a == "-p" and idx + 1 < len(args):
+            props.extend(p.strip() for p in args[idx + 1].split(",") if p.strip())
+        elif a.startswith("--property="):
+            props.extend(p.strip() for p in a.split("=", 1)[1].split(",") if p.strip())
+    if "DropInPaths" in props:
+        print("DropInPaths=" + os.environ.get("AF_TEST_SYSTEMCTL_DROPIN_PATHS", ""))
+        sys.exit(0)
+    if props and set(props) <= {{"NRestarts", "ActiveEnterTimestampMonotonic", "ActiveState"}}:
+        if "NRestarts" in props:
+            print(f"NRestarts={{int(st.get('nrestarts', {{}}).get(unit, 0))}}")
+        if "ActiveEnterTimestampMonotonic" in props:
+            print(f"ActiveEnterTimestampMonotonic={{int(st.get('active_enter_mono', {{}}).get(unit, 0))}}")
+        if "ActiveState" in props:
+            up = bool(st["active"].get(unit, False))
+            print(f"ActiveState={{'active' if up else 'inactive'}}")
+        sys.exit(0)
     up = bool(st["active"].get(unit, False))
     en = bool(st["enabled"].get(unit, False))
     unit_file = root / "etc/systemd/system" / unit
@@ -811,10 +1041,25 @@ if op == "disable":
     sys.exit(0)
 
 if op == "stop":
-    st["active"][unit] = False
-    st.setdefault("units_stopped", []).append(unit)
+    sr_file = root / "systemd-run-state.json"
+    sr = json.loads(sr_file.read_text(encoding="utf-8")) if sr_file.exists() else None
+    sr_changed = False
+    units_to_stop = []
+    for raw_u in rest:
+        u = raw_u if raw_u.endswith((".service", ".timer", ".socket")) else raw_u + ".service"
+        units_to_stop.append(u)
+        if sr is not None:
+            base_u = raw_u[:-6] if raw_u.endswith(".timer") else (raw_u[:-8] if raw_u.endswith(".service") else raw_u)
+            if base_u in sr.get("timers", {{}}):
+                sr["timers"][base_u]["armed"] = False
+                sr_changed = True
+    if sr_changed and sr is not None:
+        sr_file.write_text(json.dumps(sr, indent=2), encoding="utf-8")
+    for u in units_to_stop:
+        st["active"][u] = False
+        st.setdefault("units_stopped", []).append(u)
     sf.write_text(json.dumps(st, indent=2), encoding="utf-8")
-    if unit == "af-bitmagnet.service" and os.environ.get("AF_TEST_FAILURE") == "foreign-between-stop-and-start":
+    if "af-bitmagnet.service" in units_to_stop and os.environ.get("AF_TEST_FAILURE") == "foreign-between-stop-and-start":
         # Inject a foreign listener right after the old service is stopped (before restart).
         ps = json.loads((root / "proc-state.json").read_text(encoding="utf-8"))
         if not ps["foreign_listeners"]:
@@ -829,6 +1074,9 @@ if op == "stop":
 if op in ("start", "restart"):
     st["active"][unit] = True
     st["units_started"].append(unit)
+    st["mono_clock"] = int(st.get("mono_clock", 1000000)) + 1000000
+    st.setdefault("active_enter_mono", {{}})[unit] = st["mono_clock"]
+    st.setdefault("nrestarts", {{}}).setdefault(unit, 0)
     sf.write_text(json.dumps(st, indent=2), encoding="utf-8")
     if unit == "af-bitmagnet.service" and os.environ.get("AF_TEST_SIMULATE_MIGRATION_WRITE") == "1":
         bin_path = root / "opt/bitmagnet/bitmagnet"
@@ -868,11 +1116,15 @@ exec "${AF_FIXTURE_ROOT}/mock-bin/systemctl-py" "$@"
         _write_executable(
             self.mock_bin / "curl-py",
             f"""#!{py}
-import json, os, pathlib, sys
+import json, os, pathlib, sys, urllib.parse
 root = pathlib.Path(os.environ["AF_FIXTURE_ROOT"])
 args = sys.argv[1:]
 with (root / "commands.jsonl").open("a", encoding="utf-8") as f:
     f.write(json.dumps(["curl", *args]) + "\\n")
+
+for idx, arg in enumerate(args):
+    if arg in ("-K", "--config") and idx + 1 < len(args) and args[idx + 1] == "-":
+        sys.stdin.read()
 
 url = next((a for a in args if a.startswith(("http://", "https://"))), "")
 target = None
@@ -882,6 +1134,25 @@ for opt in ("-o", "--output"):
 
 latest_ver = os.environ.get("AF_TEST_LATEST_VERSION", "0.10.0")
 failure = os.environ.get("AF_TEST_FAILURE", "")
+rel_file = root / "github-releases.json"
+releases = json.loads(rel_file.read_text(encoding="utf-8")) if rel_file.is_file() else []
+
+if latest_ver == "auto":
+    stable_rels = [
+        r for r in releases
+        if not r.get("draft") and not r.get("prerelease") and isinstance(r.get("tag_name"), str)
+    ]
+    stable_rels.sort(key=lambda r: str(r.get("published_at") or ""), reverse=True)
+    if not stable_rels:
+        sys.exit(22)
+    latest_ver = stable_rels[0]["tag_name"].lstrip("vV")
+
+def emit_text(text: str) -> None:
+    if target and target != "/dev/null":
+        pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(target).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
 
 # GitHub latest redirect (used by github_latest_tag)
 if url == "https://github.com/bitmagnet-io/bitmagnet/releases/latest":
@@ -891,10 +1162,32 @@ if url == "https://github.com/bitmagnet-io/bitmagnet/releases/latest":
         sys.stdout.write(f"https://github.com/bitmagnet-io/bitmagnet/releases/tag/v{{latest_ver}}")
     sys.exit(0)
 
-if url == "https://api.github.com/repos/bitmagnet-io/bitmagnet/releases/latest":
+if url.startswith("https://api.github.com/repos/bitmagnet-io/bitmagnet/releases"):
     if failure == "github":
         sys.exit(22)
-    sys.stdout.write(json.dumps({{"tag_name": f"v{{latest_ver}}"}}))
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path
+    qs = urllib.parse.parse_qs(parsed.query)
+    if path.endswith("/releases/latest"):
+        rel = next((r for r in releases if r.get("tag_name") == f"v{{latest_ver}}"), None)
+        emit_text(json.dumps(rel if rel is not None else {{"tag_name": f"v{{latest_ver}}"}}))
+        sys.exit(0)
+    if "/releases/tags/" in path:
+        if failure == "github-tag":
+            sys.exit(22)
+        req_tag = urllib.parse.unquote(path.split("/releases/tags/", 1)[1])
+        rel = next((r for r in releases if r.get("tag_name") == req_tag), None)
+        if rel is None:
+            sys.exit(22)
+        override_tag = os.environ.get("AF_TEST_OVERRIDE_RELEASE_TAG", "")
+        if override_tag:
+            rel = dict(rel)
+            rel["tag_name"] = override_tag
+        emit_text(json.dumps(rel))
+        sys.exit(0)
+    page = int((qs.get("page") or ["1"])[0])
+    payload = releases if page == 1 else []
+    emit_text(json.dumps(payload))
     sys.exit(0)
 
 dl_prefix = "https://github.com/bitmagnet-io/bitmagnet/releases/download/"
@@ -937,6 +1230,9 @@ case "$url" in
         lock_existed="false"
         [ -f "${AF_FIXTURE_ROOT}/install/.bitmagnet.lock" ] && lock_existed="true"
         printf '{"url":"%s","lock_existed":%s,"failure":"%s"}\\n' "$url" "$lock_existed" "${AF_TEST_FAILURE:-}" >> "${AF_FIXTURE_ROOT}/readiness-probes.jsonl"
+        if [ -n "${AF_TEST_CURL_SLEEP_SECS:-}" ]; then
+            /bin/sleep "${AF_TEST_CURL_SLEEP_SECS}"
+        fi
         if [ "${AF_TEST_FAILURE:-}" = "readiness" ]; then
             exit 22
         fi
@@ -1052,11 +1348,20 @@ sys.exit(1)
         _write_executable(
             self.mock_bin / "pg_dump",
             f"""#!{py}
-import hashlib, json, os, pathlib, sys
+import hashlib, json, os, pathlib, sys, time
 root = pathlib.Path(os.environ["AF_FIXTURE_ROOT"])
 args = sys.argv[1:]
 with (root / "commands.jsonl").open("a", encoding="utf-8") as f:
     f.write(json.dumps(["pg_dump", *args]) + "\\n")
+
+sleep_secs = float(os.environ.get("AF_TEST_PG_DUMP_SLEEP_SECS", "0") or "0")
+if sleep_secs > 0:
+    (root / "pg-dump-started").write_text("1\\n", encoding="utf-8")
+    time.sleep(sleep_secs)
+adv_clock = os.environ.get("AF_TEST_PG_DUMP_ADVANCE_CLOCK_TO", "")
+clk_file = os.environ.get("AF_BITMAGNET_CLOCK_FILE", "")
+if adv_clock and clk_file:
+    pathlib.Path(clk_file).write_text(adv_clock + "\\n", encoding="utf-8")
 
 host = port = username = ""
 for a in args:
@@ -1150,8 +1455,25 @@ if any("pg_database_size" in c for c in commands):
     print(os.environ.get("AF_TEST_PG_DB_SIZE_BYTES", "10485760"))
     sys.exit(0)
 
-if any("goose_db_version" in c for c in commands):
-    print(os.environ.get("AF_TEST_PG_SCHEMA_VERSION", "20250217000000"))
+if any("to_regclass('public.goose_db_version')" in c for c in commands):
+    if any("FROM public.goose_db_version" in c for c in commands):
+        if os.environ.get("AF_TEST_PG_NO_GOOSE_TABLE") == "1":
+            sys.stderr.write('ERROR: relation "public.goose_db_version" does not exist\\n')
+            sys.exit(1)
+    if os.environ.get("AF_TEST_PG_NO_GOOSE_TABLE") == "1":
+        print("")
+        sys.exit(0)
+    print("goose_db_version")
+    sys.exit(0)
+
+if any("FROM public.goose_db_version" in c for c in commands):
+    if os.environ.get("AF_TEST_PG_NO_GOOSE_TABLE") == "1":
+        sys.stderr.write('ERROR: relation "public.goose_db_version" does not exist\\n')
+        sys.exit(1)
+    sf = root / "pg-state.json"
+    st = json.loads(sf.read_text(encoding="utf-8"))
+    db_sv = st.get("databases", {{}}).get(dbname, {{}}).get("schema_version")
+    print(db_sv if db_sv is not None else os.environ.get("AF_TEST_PG_SCHEMA_VERSION", "20250217000000"))
     sys.exit(0)
 
 if "--file=-" in args:
@@ -1371,6 +1693,14 @@ sys.exit(0)
                 out[k.strip()] = v.strip()
         return out
 
+    def read_db_password(self) -> str:
+        cfg = self.read_env_map()
+        if "POSTGRES_PASSWORD" in cfg:
+            return cfg["POSTGRES_PASSWORD"]
+        dsn = cfg.get("POSTGRES_DSN", "")
+        parsed = urllib.parse.urlsplit(dsn)
+        return urllib.parse.unquote(parsed.password or "")
+
     def install_log(self) -> str:
         p = self.root / "var/log/aetherflow/install-bitmagnet.log"
         return p.read_text(encoding="utf-8") if p.exists() else ""
@@ -1455,19 +1785,26 @@ class BitmagnetInstallerTests(unittest.TestCase):
 
         cfg = self.fx.read_env_map()
         self.assertEqual(cfg["HTTP_SERVER_LOCAL_ADDRESS"], "127.0.0.1:8453")
-        self.assertEqual(cfg["POSTGRES_HOST"], "127.0.0.1")
-        self.assertEqual(cfg["POSTGRES_PORT"], "5432")
-        self.assertEqual(cfg["POSTGRES_NAME"], "bitmagnet")
-        self.assertEqual(cfg["POSTGRES_USER"], "bitmagnet")
-        self.assertEqual(cfg["POSTGRES_SSL_MODE"], "disable")
         self.assertEqual(cfg["DHT_SERVER_PORT"], "3334")
         self.assertEqual(cfg["BITMAGNET_DHT_CRAWLER_ENABLED"], "true")
-        db_pass = cfg["POSTGRES_PASSWORD"]
+        # Finding 5: Fresh installs write POSTGRES_DSN only (no redundant split POSTGRES_* fields)
+        for split_key in (
+            "POSTGRES_HOST",
+            "POSTGRES_PORT",
+            "POSTGRES_NAME",
+            "POSTGRES_USER",
+            "POSTGRES_PASSWORD",
+            "POSTGRES_SSL_MODE",
+        ):
+            self.assertNotIn(split_key, cfg)
+        db_pass = self.fx.read_db_password()
         self.assertEqual(len(db_pass), 64)
         self.assertEqual(
             cfg["POSTGRES_DSN"],
             f"postgres://bitmagnet:{db_pass}@127.0.0.1:5432/bitmagnet?sslmode=disable",
         )
+        # ThinkPad addition: write_lock must see lock fd 9 closed
+        self.assertEqual((self.fx.root / "write-lock-fd9.txt").read_text(encoding="utf-8").strip(), "closed")
         schema_file = self.fx.root / "etc/bitmagnet/.af-schema-version"
         self.assertTrue(schema_file.is_file())
         self.assertEqual(stat.S_IMODE(schema_file.stat().st_mode), 0o600)
@@ -1546,8 +1883,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
     def test_update_preserves_data_secrets_and_port_rules_and_skips_same_version_backup(self) -> None:
         res1 = self.fx.run_install(AF_APP_PORT="9453")
         self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
-        orig_cfg = self.fx.read_env_map()
-        orig_pass = orig_cfg["POSTGRES_PASSWORD"]
+        orig_pass = self.fx.read_db_password()
 
         env_path = self.fx.root / "etc/bitmagnet/bitmagnet.env"
         with env_path.open("a", encoding="utf-8") as fh:
@@ -1563,7 +1899,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
         updated_cfg = self.fx.read_env_map()
         self.assertEqual(updated_cfg["HTTP_SERVER_LOCAL_ADDRESS"], "127.0.0.1:9453")
-        self.assertEqual(updated_cfg["POSTGRES_PASSWORD"], orig_pass)
+        self.assertEqual(self.fx.read_db_password(), orig_pass)
         self.assertEqual(updated_cfg["TMDB_API_KEY"], "operator-tmdb-key-123")
         self.assertEqual(updated_cfg["DHT_CRAWLER_SCALING_FACTOR"], "3")
         self.assertEqual(data_marker.read_text(encoding="utf-8"), "keep-me\n")
@@ -1675,11 +2011,11 @@ class BitmagnetInstallerTests(unittest.TestCase):
     def test_reinstall_and_dht_port_and_crawler_toggle(self) -> None:
         res1 = self.fx.run_install()
         self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
-        orig_pass = self.fx.read_env_map()["POSTGRES_PASSWORD"]
+        orig_pass = self.fx.read_db_password()
 
         res2 = self.fx.run_install(AF_PACKAGE_ACTION="reinstall", AF_BITMAGNET_DHT_PORT="3340")
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
-        self.assertEqual(self.fx.read_env_map()["POSTGRES_PASSWORD"], orig_pass)
+        self.assertEqual(self.fx.read_db_password(), orig_pass)
         self.assertEqual(self.fx.read_env_map()["DHT_SERVER_PORT"], "3340")
         # Same-version reinstall skips pg_dump
         self.assertEqual(self.fx.pg_state()["dumped_databases"], [])
@@ -1700,7 +2036,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
 
     def test_remover_dsn_fail_closed_and_parse_libpq_kv_tightening(self) -> None:
         self.assertEqual(self.fx.run_install().returncode, 0)
-        db_pass = self.fx.read_env_map()["POSTGRES_PASSWORD"]
+        db_pass = self.fx.read_db_password()
         env_path = self.fx.root / "etc/bitmagnet/bitmagnet.env"
 
         unsafe_dsns = [
@@ -1875,7 +2211,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
             self.assertNotEqual(res_lb.returncode, 0, f"Expected refusal for {bad_loopback}")
             self.assertIn("127.0.0.1", res_lb.stdout + res_lb.stderr)
 
-        # 4. Wildcard 0.0.0.0 WITH AF_BITMAGNET_ALLOW_PUBLIC_BIND=1 succeeds + print_warn
+        # 4. Wildcard 0.0.0.0 WITH AF_BITMAGNET_ALLOW_PUBLIC_BIND=1 succeeds + print_warn + persists 0600 marker
         res_allow = self.fx.run_install(AF_BIND_ADDRESS="0.0.0.0", AF_BITMAGNET_ALLOW_PUBLIC_BIND="1")
         self.assertEqual(res_allow.returncode, 0, res_allow.stdout + res_allow.stderr)
         combined = res_allow.stdout + res_allow.stderr
@@ -1883,14 +2219,34 @@ class BitmagnetInstallerTests(unittest.TestCase):
         self.assertIn("/import", combined)
         self.assertIn("/debug/pprof", combined)
         self.assertEqual(self.fx.read_env_map()["HTTP_SERVER_LOCAL_ADDRESS"], "0.0.0.0:8453")
+        marker = self.fx.root / "etc/bitmagnet/.af-allow-public-bind"
+        self.assertTrue(marker.is_file())
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self.assertEqual(marker.read_text(encoding="utf-8").strip(), "1")
 
-        # 5. Retained wildcard HTTP_SERVER_LOCAL_ADDRESS refused on reinstall without opt-in
+        # 5. Later runner reinstall/update WITHOUT AF_BITMAGNET_ALLOW_PUBLIC_BIND honours persisted marker
+        res_persisted = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
+        self.assertEqual(res_persisted.returncode, 0, res_persisted.stdout + res_persisted.stderr)
+        self.assertIn(".af-allow-public-bind", res_persisted.stdout + res_persisted.stderr)
+        self.assertEqual(self.fx.read_env_map()["HTTP_SERVER_LOCAL_ADDRESS"], "0.0.0.0:8453")
+        self.assertTrue(marker.is_file())
+
+        # 5b. Returning to 127.0.0.1 REMOVES the persisted marker
+        res_back_lb = self.fx.run_install(AF_PACKAGE_ACTION="reinstall", AF_BIND_ADDRESS="127.0.0.1")
+        self.assertEqual(res_back_lb.returncode, 0, res_back_lb.stdout + res_back_lb.stderr)
+        self.assertEqual(self.fx.read_env_map()["HTTP_SERVER_LOCAL_ADDRESS"], "127.0.0.1:8453")
+        self.assertFalse(marker.exists())
+
+        # 6. Manually editing bitmagnet.env to wildcard 0.0.0.0 or :8453 WITHOUT marker is refused on reinstall
+        env_path = self.fx.root / "etc/bitmagnet/bitmagnet.env"
+        env_path.write_text(
+            env_path.read_text(encoding="utf-8").replace("HTTP_SERVER_LOCAL_ADDRESS=127.0.0.1:8453", "HTTP_SERVER_LOCAL_ADDRESS=0.0.0.0:8453"),
+            encoding="utf-8",
+        )
         res_ret_refuse = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
         self.assertNotEqual(res_ret_refuse.returncode, 0)
         self.assertIn("non-loopback", (res_ret_refuse.stdout + res_ret_refuse.stderr).lower())
 
-        # 6. Retained wildcard ":8453" also treated as non-loopback and refused without opt-in
-        env_path = self.fx.root / "etc/bitmagnet/bitmagnet.env"
         env_path.write_text(
             env_path.read_text(encoding="utf-8").replace("HTTP_SERVER_LOCAL_ADDRESS=0.0.0.0:8453", "HTTP_SERVER_LOCAL_ADDRESS=:8453"),
             encoding="utf-8",
@@ -1912,6 +2268,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
         )
         self.assertEqual(res_v6_wild_ok.returncode, 0, res_v6_wild_ok.stdout + res_v6_wild_ok.stderr)
         self.assertEqual(self.fx.read_env_map()["HTTP_SERVER_LOCAL_ADDRESS"], "[::]:8453")
+        self.assertTrue(marker.is_file())
         probes = [
             json.loads(line)
             for line in self.fx.readiness_probes_log.read_text(encoding="utf-8").splitlines()
@@ -1919,6 +2276,13 @@ class BitmagnetInstallerTests(unittest.TestCase):
         ]
         self.assertTrue(probes)
         self.assertEqual(probes[0]["url"], "http://127.0.0.1:8453/webui/")
+
+        # 8. Retained uninstall keeps marker; DELETE_DATA=true purge deletes it
+        self.assertEqual(self.fx.run_remove(DELETE_DATA="false").returncode, 0)
+        self.assertTrue(marker.is_file())
+        self.assertEqual(self.fx.run_install(AF_PACKAGE_ACTION="install").returncode, 0)
+        self.assertEqual(self.fx.run_remove(DELETE_DATA="true").returncode, 0)
+        self.assertFalse(marker.exists())
 
     def test_postgresql_unit_not_enabled_when_already_accepting_connections(self) -> None:
         # Case 1: PostgreSQL already installed and accepting connections -> do NOT run systemctl enable --now postgresql.service
@@ -2165,19 +2529,81 @@ class BitmagnetInstallerTests(unittest.TestCase):
         self.assertTrue(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
 
     def test_downgrade_is_rejected_before_download(self) -> None:
-        self.fx.publish_release("0.9.0")
-        res1 = self.fx.run_install(AF_TEST_LATEST_VERSION="0.10.0")
-        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.fx.publish_release("0.10.1-beta.1")
+        self.fx.publish_release("0.10.1")
 
-        res2 = self.fx.run_install(AF_PACKAGE_ACTION="update", AF_TARGET_VERSION="0.9.0")
+        # SemVer prerelease -> final release (0.10.1-beta.1 -> 0.10.1) is an upgrade.
+        res_pre = self.fx.run_install(
+            AF_UPDATE_CHANNEL="nightly",
+            AF_TARGET_VERSION="0.10.1-beta.1",
+        )
+        self.assertEqual(res_pre.returncode, 0, res_pre.stdout + res_pre.stderr)
+        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.1-beta.1")
+
+        res_promo = self.fx.run_install(
+            AF_PACKAGE_ACTION="update",
+            AF_UPDATE_CHANNEL="stable",
+            AF_TEST_LATEST_VERSION="0.10.1",
+        )
+        self.assertEqual(res_promo.returncode, 0, res_promo.stdout + res_promo.stderr)
+        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.1")
+
+        # Stable 0.10.1 -> older stable 0.10.0 is refused before download.
+        cmds_before = len(self.fx.commands())
+        res2 = self.fx.run_install(AF_PACKAGE_ACTION="update", AF_TARGET_VERSION="0.10.0")
         self.assertNotEqual(res2.returncode, 0)
         self.assertIn("Refusing to downgrade", res2.stdout + res2.stderr)
-        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.0")
+        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.1")
+        self.assertFalse(
+            any("/releases/download/" in " ".join(c) for c in self.fx.commands()[cmds_before:]),
+            "Downgrade to 0.10.0 must be rejected before downloading any release asset",
+        )
+
+        # Stable 0.10.1 -> prerelease 0.10.1-beta.1 is also a downgrade under SemVer and refused before download.
+        cmds_before = len(self.fx.commands())
+        res3 = self.fx.run_install(
+            AF_PACKAGE_ACTION="update",
+            AF_UPDATE_CHANNEL="nightly",
+            AF_TARGET_VERSION="0.10.1-beta.1",
+        )
+        self.assertNotEqual(res3.returncode, 0)
+        self.assertIn("Refusing to downgrade", res3.stdout + res3.stderr)
+        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.1")
+        self.assertFalse(
+            any("/releases/download/" in " ".join(c) for c in self.fx.commands()[cmds_before:]),
+            "Downgrade from 0.10.1 to 0.10.1-beta.1 must be rejected before downloading any release asset",
+        )
+
+    def test_versions_below_minimum_are_refused_before_any_change(self) -> None:
+        # VM drill: bitmagnet 0.9.5 ignores POSTGRES_DSN and dies on postgres@localhost auth.
+        for target in ("0.9.5", "v0.9.5", "0.10.0-rc1"):
+            with self.subTest(target=target):
+                self.fx.publish_release(target.lstrip("v"))
+                res = self.fx.run_install(AF_TARGET_VERSION=target)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("below the minimum supported version 0.10.0", res.stdout + res.stderr)
+                self.assertEqual(self.fx.commands(), [])
+                self.assertFalse((self.fx.root / "run/lock/aetherflow-bitmagnet.lock").exists())
+                self.assertFalse((self.fx.root / "opt/bitmagnet").exists())
+                self.assertFalse((self.fx.root / "install/.bitmagnet.lock").exists())
+        res_latest = self.fx.run_install(AF_TEST_LATEST_VERSION="0.9.5")
+        self.assertNotEqual(res_latest.returncode, 0)
+        self.assertIn("below the minimum supported version 0.10.0", res_latest.stdout + res_latest.stderr)
+        readonly_systemctl_ops = {"show", "show-environment", "is-active", "is-enabled", "list-unit-files"}
+        self.assertFalse(any(c[:1] == ["apt-get"] for c in self.fx.commands()))
+        self.assertFalse(
+            any(
+                c[:1] == ["systemctl"] and (len(c) < 2 or c[1] not in readonly_systemctl_ops)
+                for c in self.fx.commands()
+            )
+        )
+        self.assertFalse((self.fx.root / "opt/bitmagnet").exists())
+        self.assertFalse((self.fx.root / "install/.bitmagnet.lock").exists())
 
     def test_retained_uninstall_and_reinstall_over_retained_data(self) -> None:
         res1 = self.fx.run_install(AF_APP_PORT="8460")
         self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
-        orig_pass = self.fx.read_env_map()["POSTGRES_PASSWORD"]
+        orig_pass = self.fx.read_db_password()
         data_file = self.fx.root / "var/lib/bitmagnet/state.dat"
         data_file.write_text("retained-state\n", encoding="utf-8")
 
@@ -2200,7 +2626,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
         self.assertFalse((self.fx.root / "install/.bitmagnet.retained").exists())
         cfg2 = self.fx.read_env_map()
         self.assertEqual(cfg2["HTTP_SERVER_LOCAL_ADDRESS"], "127.0.0.1:8460")
-        self.assertEqual(cfg2["POSTGRES_PASSWORD"], orig_pass)
+        self.assertEqual(self.fx.read_db_password(), orig_pass)
         self.assertEqual(data_file.read_text(encoding="utf-8"), "retained-state\n")
 
     def test_explicit_purge_drops_owned_db_and_state_while_protecting_unrelated(self) -> None:
@@ -2391,7 +2817,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
         )
         self.assertNotEqual(res_cap.returncode, 0)
         combined = res_cap.stdout + res_cap.stderr
-        self.assertIn("Capping bitmagnet readiness attempts from 600 to", combined)
+        self.assertIn("Capping bitmagnet readiness deadline from 600s to", combined)
         probes = [
             json.loads(line)
             for line in self.fx.readiness_probes_log.read_text(encoding="utf-8").splitlines()
@@ -2401,7 +2827,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
         self.assertLessEqual(len(probes), 80)
         self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.0")
 
-        # Case 3: Same-version reinstall selects 30 readiness attempts (not 600)
+        # Case 3: Same-version reinstall selects 30s readiness deadline (not 600s)
         self.fx.readiness_probes_log.unlink(missing_ok=True)
         res_steady = self.fx.run_install(
             AF_PACKAGE_ACTION="reinstall",
@@ -2410,7 +2836,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
             AF_TEST_FAILURE="readiness",
         )
         self.assertNotEqual(res_steady.returncode, 0)
-        self.assertIn("within 30 attempts", res_steady.stdout + res_steady.stderr)
+        self.assertIn("within 30s deadline", res_steady.stdout + res_steady.stderr)
         probes_steady = [
             json.loads(line)
             for line in self.fx.readiness_probes_log.read_text(encoding="utf-8").splitlines()
@@ -2608,13 +3034,24 @@ class BitmagnetInstallerTests(unittest.TestCase):
         self.assertNotIn(secret_tok, rem_bad_yml.stdout + rem_bad_yml.stderr + self.fx.remove_log())
         yml_path.unlink()
 
-        # 4. XDG_CONFIG_HOME, PG* keys, empty POSTGRES_HOST, and conflicting POSTGRES_DSN vs POSTGRES_HOST refused in installer & remover
+        # 4. XDG_CONFIG_HOME, PG* keys, and empty POSTGRES_HOST (without DSN) refused in installer & remover
+        db_pass = self.fx.read_db_password()
+        split_only_empty_host = (
+            "# bitmagnet configuration (AetherFlow Managed)\n"
+            "HTTP_SERVER_LOCAL_ADDRESS=127.0.0.1:8453\n"
+            "POSTGRES_HOST=\n"
+            "POSTGRES_PORT=5432\n"
+            "POSTGRES_NAME=bitmagnet\n"
+            "POSTGRES_USER=bitmagnet\n"
+            f"POSTGRES_PASSWORD={db_pass}\n"
+            "DHT_SERVER_PORT=3334\n"
+            "BITMAGNET_DHT_CRAWLER_ENABLED=true\n"
+        )
         bad_env_cases = [
             (orig_env + "XDG_CONFIG_HOME=/tmp/rogue-xdg\n", "XDG_CONFIG_HOME"),
             (orig_env + "PGHOST=10.0.0.9\n", "PGHOST"),
             (orig_env + "PGPASSFILE=/tmp/pgpass\n", "PGPASSFILE"),
-            (orig_env.replace("POSTGRES_HOST=127.0.0.1", "POSTGRES_HOST="), "Empty POSTGRES_HOST"),
-            (orig_env.replace("POSTGRES_HOST=127.0.0.1", "POSTGRES_HOST=10.0.0.9"), "Conflicting POSTGRES_HOST"),
+            (split_only_empty_host, "Empty POSTGRES_HOST"),
         ]
         for bad_text, expected in bad_env_cases:
             env_path.write_text(bad_text, encoding="utf-8")
@@ -2626,6 +3063,30 @@ class BitmagnetInstallerTests(unittest.TestCase):
             self.assertNotEqual(r_rem.returncode, 0, f"Expected remover refusal for {expected}")
             self.assertIn(expected.lower(), (r_rem.stdout + r_rem.stderr).lower())
             self.assertIn("bitmagnet", self.fx.pg_state()["databases"])
+
+        # 4b. Finding 5: Split POSTGRES_* vs POSTGRES_DSN mismatch warns (does not fail); host compared case-insensitively
+        env_path.write_text(orig_env + "POSTGRES_HOST=10.0.0.9\n", encoding="utf-8")
+        env_path.chmod(0o600)
+        r_warn_ins = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
+        self.assertEqual(r_warn_ins.returncode, 0, r_warn_ins.stdout + r_warn_ins.stderr)
+        self.assertIn("conflicting split variable", (r_warn_ins.stdout + r_warn_ins.stderr).lower())
+        self.assertNotIn(db_pass, r_warn_ins.stdout + r_warn_ins.stderr)
+
+        # Case-insensitive host match (LOCALHOST vs localhost) produces NO mismatch warning
+        ci_dsn_env = (
+            "# bitmagnet configuration (AetherFlow Managed)\n"
+            "HTTP_SERVER_LOCAL_ADDRESS=127.0.0.1:8453\n"
+            f"POSTGRES_DSN=postgres://bitmagnet:{db_pass}@localhost:5432/bitmagnet?sslmode=disable\n"
+            "POSTGRES_HOST=LOCALHOST\n"
+            "DHT_SERVER_PORT=3334\n"
+            "BITMAGNET_DHT_CRAWLER_ENABLED=true\n"
+        )
+        env_path.write_text(ci_dsn_env, encoding="utf-8")
+        env_path.chmod(0o600)
+        r_ci = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
+        self.assertEqual(r_ci.returncode, 0, r_ci.stdout + r_ci.stderr)
+        self.assertNotIn("conflicting split variable", (r_ci.stdout + r_ci.stderr).lower())
+
         env_path.write_text(orig_env, encoding="utf-8")
 
         # 5. Systemd drop-in setting Environment=/EnvironmentFile= refused in installer & remover; benign sandbox drop-in allowed
@@ -2651,6 +3112,15 @@ class BitmagnetInstallerTests(unittest.TestCase):
             self.assertIn("drop-in", (r_rem.stdout + r_rem.stderr).lower())
             self.assertIn("bitmagnet", self.fx.pg_state()["databases"])
         bad_dropin.unlink()
+
+        # 6. Finding 5 (remover): split POSTGRES_* vs POSTGRES_DSN mismatch warns and still purges verified DB
+        env_path.write_text(orig_env + "POSTGRES_HOST=10.0.0.9\n", encoding="utf-8")
+        env_path.chmod(0o600)
+        r_warn_rem = self.fx.run_remove(DELETE_DATA="true")
+        self.assertEqual(r_warn_rem.returncode, 0, r_warn_rem.stdout + r_warn_rem.stderr)
+        self.assertIn("conflicting split variable", (r_warn_rem.stdout + r_warn_rem.stderr).lower())
+        self.assertNotIn(db_pass, r_warn_rem.stdout + r_warn_rem.stderr)
+        self.assertNotIn("bitmagnet", self.fx.pg_state()["databases"])
 
     def test_schema_version_drift_create_role_stderr_and_tmp_dl_cleanup(self) -> None:
         # Case 1: TMP_DL_DIR cleaned up on download failure and checksum mismatch
@@ -2682,6 +3152,808 @@ class BitmagnetInstallerTests(unittest.TestCase):
             (self.fx.root / "etc/bitmagnet/.af-schema-version").read_text(encoding="utf-8").strip(),
             "20240101000000",
         )
+
+    def test_budget_abort_before_restart_skips_db_restore_and_deadline_enforced(self) -> None:
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        pg = self.fx.pg_state()
+        pg["databases"]["bitmagnet"]["data"] = "pre-budget-abort-v1"
+        self.fx.set_pg_state(pg)
+        clock_file = self.fx.root / "var/tmp/test-clock.txt"
+
+        # Case 1 (Finding 1/6): Deterministic clock-injected post-stage, pre-restart budget abort deletes dump
+        # (after verifying unit was never started and goose_db_version is unchanged), clears
+        # AF_ARCHIVE_DATABASE_BACKUP, does NOT start new binary, and rolls back binary/unit WITHOUT DB restore.
+        clock_file.write_text("3255\n", encoding="utf-8")
+        (self.fx.root / ".chown-hook-ran").unlink(missing_ok=True)
+        self.fx.commands_log.unlink(missing_ok=True)
+        res_prerestart = self.fx.run_install(
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_LATEST_VERSION="0.10.1",
+            AF_READINESS_ATTEMPTS=None,
+            AF_TEST_PG_DB_SIZE_BYTES=str(1 * 1024 * 1024),
+            AF_BITMAGNET_RUNNER_BUDGET_SECS="3600",
+            AF_BITMAGNET_SAFETY_MARGIN_SECS="300",
+            AF_BITMAGNET_CLOCK_FILE=str(clock_file),
+            AF_TEST_CHOWN_ADVANCE_CLOCK_TO="3275",
+            AF_TEST_SIMULATE_MIGRATION_WRITE="1",
+            AF_TEST_MIGRATION_MARKER="must-never-run-0.10.1",
+        )
+        self.assertNotEqual(res_prerestart.returncode, 0)
+        combined = res_prerestart.stdout + res_prerestart.stderr
+        self.assertIn("refusing to start new binary", combined.lower())
+        self.assertIn("need at least 30s", combined.lower())
+        # DB was untouched and restore_configured_database was NOT invoked!
+        pg_after = self.fx.pg_state()
+        self.assertEqual(pg_after["databases"]["bitmagnet"]["data"], "pre-budget-abort-v1")
+        self.assertEqual(pg_after["restored_databases"], [])
+        # Failed attempt's dump was deleted and binary rolled back to 0.10.0
+        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.0")
+        self.assertIn("bitmagnet-0.10.0-x86_64", (self.fx.root / "opt/bitmagnet/bitmagnet").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [p for p in (self.fx.root / "opt").glob("bitmagnet.af-backup.*/database") if p.is_dir()],
+            [],
+        )
+        self.assertTrue(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
+
+        # Case 2 (Findings 6 & 9): Realistic 30s migration floor enforced for version-changing updates even when
+        # AF_READINESS_ATTEMPTS is lowered below 30 (e.g. AF_READINESS_ATTEMPTS=5).
+        # 2a: Pre-stop refusal with 32s usable budget (< 3s DB est + 30s min_readiness = 33s).
+        clock_file.write_text("3268\n", encoding="utf-8")
+        stops_before = len(self.fx.svc_state().get("units_stopped", []))
+        res_prestop_floor = self.fx.run_install(
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_LATEST_VERSION="0.10.1",
+            AF_READINESS_ATTEMPTS="5",
+            AF_TEST_PG_DB_SIZE_BYTES=str(1 * 1024 * 1024),
+            AF_BITMAGNET_RUNNER_BUDGET_SECS="3600",
+            AF_BITMAGNET_SAFETY_MARGIN_SECS="300",
+            AF_BITMAGNET_CLOCK_FILE=str(clock_file),
+        )
+        self.assertNotEqual(res_prestop_floor.returncode, 0)
+        out_2a = res_prestop_floor.stdout + res_prestop_floor.stderr
+        self.assertIn("refusing before stopping af-bitmagnet.service", out_2a.lower())
+        self.assertIn("30s minimum readiness", out_2a.lower())
+        self.assertEqual(len(self.fx.svc_state().get("units_stopped", [])), stops_before)
+
+        # 2b: Pre-restart refusal with 15s remaining (< 30s migration floor, even with AF_READINESS_ATTEMPTS=5).
+        clock_file.write_text("3255\n", encoding="utf-8")
+        (self.fx.root / ".chown-hook-ran").unlink(missing_ok=True)
+        res_window = self.fx.run_install(
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_LATEST_VERSION="0.10.1",
+            AF_READINESS_ATTEMPTS="5",
+            AF_TEST_PG_DB_SIZE_BYTES=str(1 * 1024 * 1024),
+            AF_BITMAGNET_RUNNER_BUDGET_SECS="3600",
+            AF_BITMAGNET_SAFETY_MARGIN_SECS="300",
+            AF_BITMAGNET_CLOCK_FILE=str(clock_file),
+            AF_TEST_CHOWN_ADVANCE_CLOCK_TO="3284",
+        )
+        self.assertNotEqual(res_window.returncode, 0)
+        out_2b = res_window.stdout + res_window.stderr
+        self.assertIn("refusing to start new binary", out_2b.lower())
+        self.assertIn("need at least 30s", out_2b.lower())
+        self.assertEqual(self.fx.pg_state()["restored_databases"], [])
+
+        # Case 3 (Finding 1 MAJOR): Readiness uses a wall-clock DEADLINE, not attempt count.
+        # With 1s sleep per curl probe and 3s deadline (on steady reinstall), loop must stop in ~3s with <= 2 probes (not 30!).
+        self.fx.readiness_probes_log.unlink(missing_ok=True)
+        t0 = time.monotonic()
+        res_deadline = self.fx.run_install(
+            AF_PACKAGE_ACTION="reinstall",
+            AF_TEST_LATEST_VERSION="0.10.0",
+            AF_READINESS_ATTEMPTS="3",
+            AF_TEST_CURL_SLEEP_SECS="1",
+            AF_TEST_REAL_SLEEP="1",
+            AF_TEST_FAILURE="readiness",
+        )
+        elapsed = time.monotonic() - t0
+        self.assertNotEqual(res_deadline.returncode, 0)
+        self.assertIn("within 3s deadline", res_deadline.stdout + res_deadline.stderr)
+        probes = [
+            json.loads(line)
+            for line in self.fx.readiness_probes_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        # Each attempt takes ~1s curl + 1s sleep = ~2s, so a 3s deadline runs at most 2 probes!
+        self.assertGreaterEqual(len(probes), 1)
+        self.assertLessEqual(len(probes), 2, f"Expected deadline to bound probes <=2, got {len(probes)} in {elapsed:.2f}s")
+        self.assertLess(elapsed, 20.0)
+
+        # Case 4 (Finding 6): Steady-state same-version reinstall enforces a 10s minimum window (not 30s).
+        clock_file.write_text("3292\n", encoding="utf-8")  # 8s remaining (< 10s steady window)
+        res_steady_low = self.fx.run_install(
+            AF_PACKAGE_ACTION="reinstall",
+            AF_TEST_LATEST_VERSION="0.10.0",
+            AF_READINESS_ATTEMPTS=None,
+            AF_BITMAGNET_RUNNER_BUDGET_SECS="3600",
+            AF_BITMAGNET_SAFETY_MARGIN_SECS="300",
+            AF_BITMAGNET_CLOCK_FILE=str(clock_file),
+        )
+        self.assertNotEqual(res_steady_low.returncode, 0)
+        out_steady_low = res_steady_low.stdout + res_steady_low.stderr
+        self.assertIn("refusing to start new binary", out_steady_low.lower())
+        self.assertIn("need at least 10s", out_steady_low.lower())
+
+        clock_file.write_text("3285\n", encoding="utf-8")  # 15s remaining (>= 10s, < 30s default -> caps to 15s & succeeds)
+        res_steady_ok = self.fx.run_install(
+            AF_PACKAGE_ACTION="reinstall",
+            AF_TEST_LATEST_VERSION="0.10.0",
+            AF_READINESS_ATTEMPTS=None,
+            AF_BITMAGNET_RUNNER_BUDGET_SECS="3600",
+            AF_BITMAGNET_SAFETY_MARGIN_SECS="300",
+            AF_BITMAGNET_CLOCK_FILE=str(clock_file),
+        )
+        self.assertEqual(res_steady_ok.returncode, 0, res_steady_ok.stdout + res_steady_ok.stderr)
+        self.assertIn("capping bitmagnet readiness deadline from 30s to 15s", (res_steady_ok.stdout + res_steady_ok.stderr).lower())
+
+    def test_sigkill_during_prestage_backup_leaves_old_binary_and_no_pending_marker(self) -> None:
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        script = self.fx.root / "opt/AetherFlow/packages/package/install/installpackage-bitmagnet"
+        env = self.fx._build_env(
+            {
+                "AF_PACKAGE_ACTION": "update",
+                "AF_TEST_LATEST_VERSION": "0.10.1",
+                "AF_TEST_PG_DUMP_SLEEP_SECS": "30",
+            }
+        )
+        marker = self.fx.root / "pg-dump-started"
+        marker.unlink(missing_ok=True)
+
+        with subprocess.Popen(
+            ["bash", str(script)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as proc:
+            try:
+                deadline = time.monotonic() + 30.0
+                while not marker.exists():
+                    if proc.poll() is not None:
+                        out, err = proc.communicate(timeout=5)
+                        self.fail(f"Installer exited before pg_dump started (rc={proc.returncode}): {out}\n{err}")
+                    if time.monotonic() > deadline:
+                        self.fail("Timed out waiting for slow pg_dump to start")
+                    time.sleep(0.05)
+                # Simulate runner hard-timeout SIGKILL during pg_dump
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=10)
+
+        # Finding 2: Old 0.10.0 binary intact, NO .af-archive-pending marker!
+        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.0")
+        self.assertIn("bitmagnet-0.10.0-x86_64", (self.fx.root / "opt/bitmagnet/bitmagnet").read_text(encoding="utf-8"))
+        pending = list((self.fx.root / "opt").glob("bitmagnet.af-backup.*/.af-archive-pending"))
+        self.assertEqual(pending, [])
+        # Pre-stage backup dir exists on /opt and will be pruned on the next retry
+        prebackups = list((self.fx.root / "opt").glob(".bitmagnet-prebackup.*"))
+        self.assertTrue(prebackups)
+
+        # Retry update succeeds cleanly and cleans up the orphaned prebackup dir!
+        res_retry = self.fx.run_install(AF_PACKAGE_ACTION="update", AF_TEST_LATEST_VERSION="0.10.1")
+        self.assertEqual(res_retry.returncode, 0, res_retry.stdout + res_retry.stderr)
+        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.1")
+        self.assertEqual(list((self.fx.root / "opt").glob(".bitmagnet-prebackup.*")), [])
+
+    def test_schema_version_query_two_step_without_goose_table(self) -> None:
+        # Finding 4: When public.goose_db_version does not exist yet, to_regclass is checked in a separate query first.
+        res1 = self.fx.run_install(AF_TEST_PG_NO_GOOSE_TABLE="1")
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.assertFalse((self.fx.root / "etc/bitmagnet/.af-schema-version").exists())
+
+        self.fx.pg_invocations_file.unlink(missing_ok=True)
+        res2 = self.fx.run_install(
+            AF_PACKAGE_ACTION="reinstall",
+            AF_TEST_LATEST_VERSION="0.10.0",
+            AF_TEST_PG_NO_GOOSE_TABLE="1",
+        )
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        psql_cmds = [
+            c
+            for inv in self.fx.pg_invocations()
+            if inv.get("tool") == "psql"
+            for c in inv.get("commands", [])
+        ]
+        self.assertTrue(any("to_regclass('public.goose_db_version')" in c for c in psql_cmds))
+        self.assertFalse(any("FROM public.goose_db_version" in c for c in psql_cmds))
+
+    def test_runner_budget_cap_and_safety_margin_floor_under_lifecycle_action(self) -> None:
+        # Finding 6: Under AF_LIFECYCLE_ACTION, cap RUNNER_BUDGET_SECS at 3600 and floor SAFETY_MARGIN_SECS at 300 with print_warn
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        res = self.fx.run_install(
+            AF_LIFECYCLE_ACTION="update",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_LATEST_VERSION="0.10.1",
+            AF_READINESS_ATTEMPTS=None,
+            AF_TEST_PG_DB_SIZE_BYTES=str(1 * 1024 * 1024),
+            AF_BITMAGNET_RUNNER_BUDGET_SECS="7200",
+            AF_BITMAGNET_SAFETY_MARGIN_SECS="30",
+            AF_BITMAGNET_ELAPSED_SECS_OFFSET="3290",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        combined = res.stdout + res.stderr
+        self.assertIn("exceeds the af-runner hard limit (3600s)", combined)
+        self.assertIn("below the minimum runner safety margin (300s)", combined)
+        self.assertIn("runner time budget", combined.lower())
+
+    def test_dropin_paths_usr_local_and_systemctl_show_environment_refusal(self) -> None:
+        # Finding 7: /usr/local/lib/systemd/system drop-ins, systemctl show -p DropInPaths, and systemctl show-environment
+        self.assertEqual(self.fx.run_install().returncode, 0)
+
+        # 1. /usr/local/lib/systemd/system/af-bitmagnet.service.d drop-in refused by installer & remover
+        usr_local_dir = self.fx.root / "usr/local/lib/systemd/system/af-bitmagnet.service.d"
+        usr_local_dir.mkdir(parents=True, exist_ok=True)
+        usr_local_conf = usr_local_dir / "99-override.conf"
+        usr_local_conf.write_text("[Service]\nEnvironment=POSTGRES_HOST=10.0.0.9\n", encoding="utf-8")
+        r_ins1 = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
+        self.assertNotEqual(r_ins1.returncode, 0)
+        self.assertIn("drop-in", (r_ins1.stdout + r_ins1.stderr).lower())
+        r_rem1 = self.fx.run_remove(DELETE_DATA="true")
+        self.assertNotEqual(r_rem1.returncode, 0)
+        self.assertIn("drop-in", (r_rem1.stdout + r_rem1.stderr).lower())
+        usr_local_conf.unlink()
+
+        # 2. Hierarchical drop-in discovered via systemctl show -p DropInPaths refused by installer & remover
+        hier_dir = self.fx.root / "etc/systemd/system/service.d"
+        hier_dir.mkdir(parents=True, exist_ok=True)
+        hier_conf = hier_dir / "99-global.conf"
+        hier_conf.write_text("[Service]\nEnvironmentFile=/tmp/rogue-global.env\n", encoding="utf-8")
+        r_ins2 = self.fx.run_install(
+            AF_PACKAGE_ACTION="reinstall",
+            AF_TEST_SYSTEMCTL_DROPIN_PATHS=str(hier_conf),
+        )
+        self.assertNotEqual(r_ins2.returncode, 0)
+        self.assertIn("drop-in", (r_ins2.stdout + r_ins2.stderr).lower())
+        r_rem2 = self.fx.run_remove(
+            DELETE_DATA="true",
+            AF_TEST_SYSTEMCTL_DROPIN_PATHS=str(hier_conf),
+        )
+        self.assertNotEqual(r_rem2.returncode, 0)
+        self.assertIn("drop-in", (r_rem2.stdout + r_rem2.stderr).lower())
+        hier_conf.unlink()
+
+        # 3. systemctl show-environment setting POSTGRES_*/PG*/EXTRA_CONFIG_FILES/XDG_CONFIG_HOME refused without leaking secret values
+        secret_pw = "SUPER_SECRET_PG_MANAGER_ENV_42"
+        for env_line, expected_key in (
+            (f"PGPASSWORD={secret_pw}", "PGPASSWORD"),
+            ("POSTGRES_HOST=10.0.0.9", "POSTGRES_HOST"),
+            ("EXTRA_CONFIG_FILES=/tmp/extra.yml", "EXTRA_CONFIG_FILES"),
+            ("XDG_CONFIG_HOME=/tmp/xdg", "XDG_CONFIG_HOME"),
+        ):
+            r_ins3 = self.fx.run_install(
+                AF_PACKAGE_ACTION="reinstall",
+                AF_TEST_SYSTEMCTL_SHOW_ENV=env_line,
+            )
+            self.assertNotEqual(r_ins3.returncode, 0)
+            self.assertIn(expected_key, r_ins3.stdout + r_ins3.stderr)
+            self.assertNotIn(secret_pw, r_ins3.stdout + r_ins3.stderr + self.fx.install_log())
+            r_rem3 = self.fx.run_remove(
+                DELETE_DATA="true",
+                AF_TEST_SYSTEMCTL_SHOW_ENV=env_line,
+            )
+            self.assertNotEqual(r_rem3.returncode, 0)
+            self.assertIn(expected_key, r_rem3.stdout + r_rem3.stderr)
+            self.assertNotIn(secret_pw, r_rem3.stdout + r_rem3.stderr + self.fx.remove_log())
+
+    def test_prestage_pyyaml_rollback_on_partial_apt_and_stage_failure(self) -> None:
+        # Finding 8: python3-yaml recorded for rollback in pre-stage cleanup path (partial apt failure & pre-stage refusal)
+        # Case 1: Partial apt-get install fails after unpacking python3-yaml -> rolled back
+        self.fx.commands_log.unlink(missing_ok=True)
+        (self.fx.root / "pyyaml-installed").unlink(missing_ok=True)
+        res_apt = self.fx.run_install(
+            AF_TEST_PYYAML_PREINSTALLED="0",
+            AF_TEST_APT_FAIL_AFTER_PYYAML="1",
+        )
+        self.assertNotEqual(res_apt.returncode, 0)
+        self.assertIn("apt-get install failed", res_apt.stdout + res_apt.stderr)
+        apt_cmds = [c for c in self.fx.commands() if c and c[0] == "apt-get"]
+        self.assertTrue(any("remove" in c and "python3-yaml" in c for c in apt_cmds), apt_cmds)
+        self.assertFalse((self.fx.root / "pyyaml-installed").exists())
+
+        # Case 2: stage_app_archive fails mid-stage (after replacing EXIT trap) -> rollback hook still rolls back python3-yaml
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        self.fx.commands_log.unlink(missing_ok=True)
+        (self.fx.root / "pyyaml-installed").unlink(missing_ok=True)
+        _write_executable(
+            self.fx.mock_bin / "install",
+            '#!/bin/sh\ncase "$*" in *pre_versions*) echo "install: simulated ENOSPC" >&2; exit 1;; esac\n'
+            'exec /usr/bin/install "$@"\n',
+        )
+        try:
+            res_stage = self.fx.run_install(
+                AF_PACKAGE_ACTION="update",
+                AF_TEST_LATEST_VERSION="0.10.1",
+                AF_TEST_PYYAML_PREINSTALLED="0",
+            )
+            self.assertNotEqual(res_stage.returncode, 0)
+            apt_cmds2 = [c for c in self.fx.commands() if c and c[0] == "apt-get"]
+            self.assertTrue(any("install" in c and "python3-yaml" in c for c in apt_cmds2), apt_cmds2)
+            self.assertTrue(any("remove" in c and "python3-yaml" in c for c in apt_cmds2), apt_cmds2)
+            self.assertFalse((self.fx.root / "pyyaml-installed").exists())
+        finally:
+            (self.fx.mock_bin / "install").unlink(missing_ok=True)
+
+    def test_write_lock_closes_fd9_and_extracted_tree_modes_normalized(self) -> None:
+        # ThinkPad additions: write_lock sees fd 9 closed; extracted archive tree modes normalized under umask 077;
+        # v4.1.0 AF_UPDATE_CHANNEL=stable compatibility verified.
+        self.fx.publish_release("0.10.3", include_restrictive_subdir=True)
+        res = self.fx.run_install(AF_TEST_LATEST_VERSION="0.10.3", AF_UPDATE_CHANNEL="stable")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.fx.root / "write-lock-fd9.txt").read_text(encoding="utf-8").strip(), "closed")
+        self.assertEqual(stat.S_IMODE((self.fx.root / "opt/bitmagnet").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.fx.root / "opt/bitmagnet/bitmagnet").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.fx.root / "opt/bitmagnet/share").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.fx.root / "opt/bitmagnet/share/readme.txt").stat().st_mode), 0o644)
+
+    def test_f1_stage_failure_before_stage_stop_restarts_service_and_cleans_orphans(self) -> None:
+        # F1 inverted + staging headroom pre-check:
+        # Part 1: headroom pre-check refuses low /opt space for state-dir staging copy BEFORE stopping service.
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        (self.fx.root / "var/lib/bitmagnet/state-blob.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+        stops_before = len(self.fx.svc_state().get("units_stopped", []))
+        res_stage_space = self.fx.run_install(
+            AF_PACKAGE_ACTION="reinstall",
+            AF_TEST_DF_BACKUP_AVAIL_KB=str(4 * 1024),  # 4 MiB < 2 MiB state + 1 MiB meta + 16 MiB margin
+        )
+        self.assertNotEqual(res_stage_space.returncode, 0)
+        self.assertIn("insufficient free disk space", (res_stage_space.stdout + res_stage_space.stderr).lower())
+        self.assertEqual(len(self.fx.svc_state().get("units_stopped", [])), stops_before)
+        self.assertTrue(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
+        (self.fx.root / "var/lib/bitmagnet/state-blob.bin").unlink()
+
+        # Part 2: Failure inside stage_app_archive (after trap replacement, before stage's own stop) restarts
+        # old service, cleans /opt/.bitmagnet-prebackup.* and bitmagnet-tx-*, rolls back python3-yaml, and
+        # disarms the pre-stage dead-man guard + removes .af-prestage-was-active.
+        (self.fx.root / "pyyaml-installed").unlink(missing_ok=True)
+        _write_executable(
+            self.fx.mock_bin / "install",
+            '#!/bin/sh\ncase "$*" in *pre_versions*) echo "install: simulated ENOSPC" >&2; exit 1;; esac\n'
+            'exec /usr/bin/install "$@"\n',
+        )
+        try:
+            res = self.fx.run_install(
+                AF_PACKAGE_ACTION="update",
+                AF_TEST_LATEST_VERSION="0.10.1",
+                AF_TEST_PG_DB_SIZE_BYTES=str(1024 * 1024),
+                AF_TEST_PYYAML_PREINSTALLED="0",
+            )
+        finally:
+            (self.fx.mock_bin / "install").unlink(missing_ok=True)
+        out = res.stdout + res.stderr
+        self.assertNotEqual(res.returncode, 0, out)
+        self.assertTrue(self.fx.svc_state()["active"].get("af-bitmagnet.service"), "old service must be restarted")
+        self.assertEqual(list((self.fx.root / "opt").glob(".bitmagnet-prebackup.*")), [])
+        self.assertEqual(list((self.fx.root / "var/tmp/aetherflow-scratch").glob("bitmagnet-tx-*")), [])
+        self.assertFalse((self.fx.root / "pyyaml-installed").exists())
+        self.assertFalse((self.fx.root / "etc/bitmagnet/.af-prestage-was-active").exists())
+        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.0")
+        timers = self.fx.systemd_run_state().get("timers", {})
+        self.assertTrue(timers, "guard timer should have been armed before pre-stage stop")
+        for tinfo in timers.values():
+            self.assertFalse(tinfo.get("armed"), f"guard timer must be disarmed on rollback: {tinfo}")
+
+    def test_f2_sigkill_prestage_guard_and_was_active_marker(self) -> None:
+        # F2 inverted: dead-man systemd-run guard armed before pre-stage stop and cleaned on success/abort;
+        # after SIGKILL the guard command restarts af-bitmagnet.service iff no .af-archive-pending exists;
+        # and the persisted 0600 marker causes the next run to restore the service on abort or completion.
+        self.assertEqual(self.fx.run_install().returncode, 0)
+
+        # 1. Successful version-changing update arms guard BEFORE stop and disarms it + removes marker on success.
+        self.fx.commands_log.unlink(missing_ok=True)
+        res_ok = self.fx.run_install(AF_PACKAGE_ACTION="update", AF_TEST_LATEST_VERSION="0.10.1")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        cmds = self.fx.commands()
+        idx_srun = next(i for i, c in enumerate(cmds) if c and c[0] == "systemd-run")
+        idx_stop = next(
+            i for i, c in enumerate(cmds)
+            if len(c) >= 3 and c[0] == "systemctl" and c[1] == "stop" and any("af-bitmagnet" in a for a in c[2:])
+        )
+        self.assertLess(idx_srun, idx_stop, "dead-man guard must be armed BEFORE stopping af-bitmagnet.service")
+        self.assertFalse((self.fx.root / "etc/bitmagnet/.af-prestage-was-active").exists())
+        for tinfo in self.fx.systemd_run_state().get("timers", {}).values():
+            self.assertFalse(tinfo.get("armed"))
+
+        # 2. Pre-stage abort (pg_dump failure) disarms guard and removes marker while restarting old service.
+        self.fx.publish_release("0.10.2")
+        res_abort = self.fx.run_install(
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_LATEST_VERSION="0.10.2",
+            AF_TEST_FAILURE="db-backup",
+        )
+        self.assertNotEqual(res_abort.returncode, 0)
+        self.assertTrue(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
+        self.assertFalse((self.fx.root / "etc/bitmagnet/.af-prestage-was-active").exists())
+        for tinfo in self.fx.systemd_run_state().get("timers", {}).values():
+            self.assertFalse(tinfo.get("armed"))
+
+        # 3. SIGKILL during pre-stage pg_dump leaves guard armed + 0600 marker intact; guard command respects pending marker.
+        script = self.fx.root / "opt/AetherFlow/packages/package/install/installpackage-bitmagnet"
+        env = self.fx._build_env(
+            {
+                "AF_PACKAGE_ACTION": "update",
+                "AF_TEST_LATEST_VERSION": "0.10.2",
+                "AF_TEST_PG_DUMP_SLEEP_SECS": "30",
+            }
+        )
+        pg_marker = self.fx.root / "pg-dump-started"
+        pg_marker.unlink(missing_ok=True)
+        with subprocess.Popen(
+            ["bash", str(script)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        ) as proc:
+            try:
+                deadline = time.monotonic() + 30.0
+                while not pg_marker.exists():
+                    self.assertIsNone(proc.poll(), "installer exited before pg_dump started")
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=10)
+
+        self.assertFalse(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
+        was_active_marker = self.fx.root / "etc/bitmagnet/.af-prestage-was-active"
+        self.assertTrue(was_active_marker.is_file())
+        self.assertEqual(stat.S_IMODE(was_active_marker.stat().st_mode), 0o600)
+        self.assertEqual(was_active_marker.read_text(encoding="utf-8").strip(), "1")
+        armed_timers = [t for t in self.fx.systemd_run_state().get("timers", {}).values() if t.get("armed")]
+        self.assertEqual(len(armed_timers), 1, armed_timers)
+        guard_cmd = armed_timers[0]["cmd"]
+        self.assertTrue(guard_cmd and guard_cmd[0] == "/bin/sh", guard_cmd)
+
+        # 3a. When an .af-archive-pending backup exists, firing the guard command must NOT start af-bitmagnet.service!
+        fake_pend = self.fx.root / "opt/bitmagnet.af-backup.pend99"
+        fake_pend.mkdir(parents=True, exist_ok=True)
+        (fake_pend / ".af-archive-pending").write_text("", encoding="utf-8")
+        try:
+            guard_skip = subprocess.run(guard_cmd, env=self.fx._build_env(), capture_output=True, text=True, timeout=30)
+            self.assertEqual(guard_skip.returncode, 0, guard_skip.stdout + guard_skip.stderr)
+            self.assertFalse(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
+        finally:
+            shutil.rmtree(fake_pend, ignore_errors=True)
+
+        # 3b. With no .af-archive-pending backup, firing the guard command restarts af-bitmagnet.service!
+        guard_fire = subprocess.run(guard_cmd, env=self.fx._build_env(), capture_output=True, text=True, timeout=30)
+        self.assertEqual(guard_fire.returncode, 0, guard_fire.stdout + guard_fire.stderr)
+        self.assertTrue(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
+
+        # 4. Marker honoured on next run when service is still inactive (before guard fires):
+        # even if the next run aborts early (download failure), it warns and restores af-bitmagnet.service!
+        st = self.fx.svc_state()
+        st["active"]["af-bitmagnet.service"] = False
+        self.fx.set_svc_state(st)
+        (self.fx.root / ".bm-active").unlink(missing_ok=True)
+        self.fx.sync_proc()
+        self.assertTrue(was_active_marker.is_file())
+
+        res_next_abort = self.fx.run_install(
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_LATEST_VERSION="0.10.2",
+            AF_TEST_FAILURE="download-tar",
+        )
+        self.assertNotEqual(res_next_abort.returncode, 0)
+        self.assertIn(".af-prestage-was-active", res_next_abort.stdout + res_next_abort.stderr)
+        self.assertTrue(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
+        self.assertFalse(was_active_marker.exists())
+
+        # 5. Tampered .af-prestage-was-active marker (mode 0644) fails closed without deleting marker.
+        was_active_marker.write_text("1\n", encoding="utf-8")
+        was_active_marker.chmod(0o644)
+        res_bad_marker = self.fx.run_install(AF_PACKAGE_ACTION="reinstall", AF_TEST_LATEST_VERSION="0.10.1")
+        self.assertNotEqual(res_bad_marker.returncode, 0)
+        self.assertIn("pre-stage marker", (res_bad_marker.stdout + res_bad_marker.stderr).lower())
+        self.assertTrue(was_active_marker.is_file())
+        was_active_marker.unlink()
+
+    def test_f3_pending_marker_refuses_early_and_preserves_prebackup(self) -> None:
+        # F3 inverted: leftover .af-archive-pending refuses right after argument validation —
+        # BEFORE apt-get, download, prune, systemctl stop, or pg_dump — and preserves prebackup dumps.
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        pend = self.fx.root / "opt/bitmagnet.af-backup.pend01"
+        pend.mkdir()
+        (pend / ".af-archive-owner").write_text("af-bitmagnet\n", encoding="utf-8")
+        (pend / ".af-archive-pending").write_text("", encoding="utf-8")
+        pre = self.fx.root / "opt/.bitmagnet-prebackup.keep01/database"
+        pre.mkdir(parents=True)
+        (pre / "database.sql").write_text("-- only pre-migration dump\n", encoding="utf-8")
+        (pre / ".af-database-ready").write_text("bitmagnet\n", encoding="utf-8")
+        self.fx.commands_log.unlink(missing_ok=True)
+        self.fx.pg_invocations_file.unlink(missing_ok=True)
+
+        res = self.fx.run_install(
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_LATEST_VERSION="0.10.1",
+            AF_TEST_PG_DB_SIZE_BYTES=str(1024 * 1024),
+        )
+        out = res.stdout + res.stderr
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("interrupted application update", out)
+        self.assertTrue(pre.parent.exists(), "pre-stage backup must NOT be pruned while pending backup exists")
+        self.assertEqual(self.fx.commands(), [], f"expected zero apt/curl/systemctl/pg_dump calls, got {self.fx.commands()}")
+        self.assertEqual(self.fx.pg_invocations(), [])
+        self.assertTrue(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
+
+    def test_f4_prerestart_abort_verifies_unit_state_and_schema_before_deleting_dump(self) -> None:
+        # F4 inverted: if an out-of-band start mutates the DB (schema version and/or unit start state changes)
+        # between pre-stage stop and the pre-restart abort, the installer MUST keep the dump so rollback restores DB!
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        clock_file = self.fx.root / "var/tmp/test-clock-f4.txt"
+
+        # Case 1: Out-of-band start advances goose_db_version before pre-restart budget abort -> DB restored!
+        pg = self.fx.pg_state()
+        pg["databases"]["bitmagnet"]["data"] = "pre-update-v1"
+        pg["databases"]["bitmagnet"]["schema_version"] = "20250217000000"
+        pg["restored_databases"] = []
+        self.fx.set_pg_state(pg)
+        clock_file.write_text("3255\n", encoding="utf-8")
+
+        orig_chown = (self.fx.mock_bin / "chown").read_text(encoding="utf-8")
+        try:
+            _write_executable(
+                self.fx.mock_bin / "chown",
+                f"""#!{sys.executable}
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["AF_FIXTURE_ROOT"])
+flag = root / ".f4-case1-done"
+if "/opt/bitmagnet" in " ".join(sys.argv[1:]) and not flag.exists():
+    flag.write_text("1")
+    pf = root / "pg-state.json"
+    st = json.loads(pf.read_text())
+    st["databases"]["bitmagnet"]["data"] = "migrated-by-out-of-band-start"
+    st["databases"]["bitmagnet"]["schema_version"] = "20260101000000"
+    pf.write_text(json.dumps(st, indent=2))
+    pathlib.Path(os.environ["AF_BITMAGNET_CLOCK_FILE"]).write_text("3275\\n")
+""",
+            )
+            res1 = self.fx.run_install(
+                AF_PACKAGE_ACTION="update",
+                AF_TEST_LATEST_VERSION="0.10.1",
+                AF_READINESS_ATTEMPTS=None,
+                AF_TEST_PG_DB_SIZE_BYTES=str(1024 * 1024),
+                AF_BITMAGNET_CLOCK_FILE=str(clock_file),
+            )
+            out1 = res1.stdout + res1.stderr
+            self.assertNotEqual(res1.returncode, 0)
+            self.assertIn("refusing to start new binary", out1.lower())
+            self.assertIn("keeping database backup", out1.lower())
+            pg_after1 = self.fx.pg_state()
+            self.assertEqual(pg_after1["databases"]["bitmagnet"]["data"], "pre-update-v1")
+            self.assertIn("bitmagnet", pg_after1["restored_databases"])
+            self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.0")
+
+            # Case 2: Out-of-band unit start bumps ActiveEnterTimestampMonotonic (even with unchanged schema version)
+            # before pre-restart budget abort -> DB restored!
+            pg = self.fx.pg_state()
+            pg["databases"]["bitmagnet"]["data"] = "pre-update-v1"
+            pg["databases"]["bitmagnet"]["schema_version"] = "20250217000000"
+            pg["restored_databases"] = []
+            self.fx.set_pg_state(pg)
+            clock_file.write_text("3255\n", encoding="utf-8")
+            _write_executable(
+                self.fx.mock_bin / "chown",
+                f"""#!{sys.executable}
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["AF_FIXTURE_ROOT"])
+flag = root / ".f4-case2-done"
+if "/opt/bitmagnet" in " ".join(sys.argv[1:]) and not flag.exists():
+    flag.write_text("1")
+    pf = root / "pg-state.json"
+    st = json.loads(pf.read_text())
+    st["databases"]["bitmagnet"]["data"] = "migrated-same-schema"
+    pf.write_text(json.dumps(st, indent=2))
+    sf = root / "svc-state.json"
+    sv = json.loads(sf.read_text())
+    sv.setdefault("active_enter_mono", {{}})["af-bitmagnet.service"] = int(sv.get("mono_clock", 1000000)) + 5000000
+    sf.write_text(json.dumps(sv, indent=2))
+    pathlib.Path(os.environ["AF_BITMAGNET_CLOCK_FILE"]).write_text("3275\\n")
+""",
+            )
+            res2 = self.fx.run_install(
+                AF_PACKAGE_ACTION="update",
+                AF_TEST_LATEST_VERSION="0.10.1",
+                AF_READINESS_ATTEMPTS=None,
+                AF_TEST_PG_DB_SIZE_BYTES=str(1024 * 1024),
+                AF_BITMAGNET_CLOCK_FILE=str(clock_file),
+            )
+            out2 = res2.stdout + res2.stderr
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("refusing to start new binary", out2.lower())
+            self.assertIn("keeping database backup", out2.lower())
+            pg_after2 = self.fx.pg_state()
+            self.assertEqual(pg_after2["databases"]["bitmagnet"]["data"], "pre-update-v1")
+            self.assertIn("bitmagnet", pg_after2["restored_databases"])
+
+            # Case 3: Foreign listener appears before restart AND unit was started out-of-band ->
+            # refuse_foreign_bitmagnet_listener abort path also keeps DB backup so rollback restores DB!
+            pg = self.fx.pg_state()
+            pg["databases"]["bitmagnet"]["data"] = "pre-update-v1"
+            pg["databases"]["bitmagnet"]["schema_version"] = "20250217000000"
+            pg["restored_databases"] = []
+            self.fx.set_pg_state(pg)
+            self.fx.clear_foreign_listeners()
+            _write_executable(
+                self.fx.mock_bin / "chown",
+                f"""#!{sys.executable}
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["AF_FIXTURE_ROOT"])
+flag = root / ".f4-case3-done"
+if "/opt/bitmagnet" in " ".join(sys.argv[1:]) and not flag.exists():
+    flag.write_text("1")
+    pf = root / "pg-state.json"
+    st = json.loads(pf.read_text())
+    st["databases"]["bitmagnet"]["data"] = "migrated-before-foreign-abort"
+    st["databases"]["bitmagnet"]["schema_version"] = "20260202000000"
+    pf.write_text(json.dumps(st, indent=2))
+""",
+            )
+            res3 = self.fx.run_install(
+                AF_PACKAGE_ACTION="update",
+                AF_TEST_LATEST_VERSION="0.10.1",
+                AF_TEST_PG_DB_SIZE_BYTES=str(1024 * 1024),
+                AF_TEST_FAILURE="foreign-between-stop-and-start",
+            )
+            out3 = res3.stdout + res3.stderr
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertIn("foreign process is already listening", out3.lower())
+            self.assertIn("keeping database backup", out3.lower())
+            pg_after3 = self.fx.pg_state()
+            self.assertEqual(pg_after3["databases"]["bitmagnet"]["data"], "pre-update-v1")
+            self.assertIn("bitmagnet", pg_after3["restored_databases"])
+            self.fx.clear_foreign_listeners()
+        finally:
+            _write_executable(self.fx.mock_bin / "chown", orig_chown)
+
+    def test_v1_post_backup_budget_abort_restarts_old_service(self) -> None:
+        # V1: Post-backup, pre-stage budget abort restarts old service, cleans prebackup dir, leaves no pending marker.
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        clock_file = self.fx.root / "var/tmp/test-clock-v1.txt"
+        clock_file.write_text("3255\n", encoding="utf-8")
+        res = self.fx.run_install(
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_LATEST_VERSION="0.10.1",
+            AF_READINESS_ATTEMPTS=None,
+            AF_TEST_PG_DB_SIZE_BYTES=str(1024 * 1024),
+            AF_BITMAGNET_CLOCK_FILE=str(clock_file),
+            AF_TEST_PG_DUMP_ADVANCE_CLOCK_TO="3275",
+        )
+        out = res.stdout + res.stderr
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("aborting before staging", out)
+        self.assertTrue(self.fx.svc_state()["active"].get("af-bitmagnet.service"))
+        self.assertEqual(list((self.fx.root / "opt").glob(".bitmagnet-prebackup.*")), [])
+        self.assertEqual(list((self.fx.root / "opt").glob("bitmagnet.af-backup.*/.af-archive-pending")), [])
+        self.assertEqual((self.fx.root / "opt/bitmagnet/.af-version").read_text(encoding="utf-8").strip(), "0.10.0")
+        self.assertFalse((self.fx.root / "etc/bitmagnet/.af-prestage-was-active").exists())
+        for tinfo in self.fx.systemd_run_state().get("timers", {}).values():
+            self.assertFalse(tinfo.get("armed"))
+
+    def test_v2_public_bind_marker_negative_validation(self) -> None:
+        # V2: public-bind marker validation fails closed on bad mode, bad content, hardlink, and explicit env=0.
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        self.assertEqual(
+            self.fx.run_install(
+                AF_PACKAGE_ACTION="reinstall",
+                AF_BIND_ADDRESS="0.0.0.0",
+                AF_BITMAGNET_ALLOW_PUBLIC_BIND="1",
+            ).returncode,
+            0,
+        )
+        marker = self.fx.root / "etc/bitmagnet/.af-allow-public-bind"
+        marker.chmod(0o644)
+        r_mode = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
+        self.assertNotEqual(r_mode.returncode, 0)
+        self.assertIn("permissions or ownership", (r_mode.stdout + r_mode.stderr).lower())
+
+        marker.chmod(0o600)
+        marker.write_text("yes\n", encoding="utf-8")
+        marker.chmod(0o600)
+        r_content = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
+        self.assertNotEqual(r_content.returncode, 0)
+        self.assertIn("invalid public-bind marker content", (r_content.stdout + r_content.stderr).lower())
+
+        marker.write_text("1\n", encoding="utf-8")
+        marker.chmod(0o600)
+        hl = self.fx.root / "etc/bitmagnet/hl"
+        os.link(marker, hl)
+        try:
+            r_hl = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
+            self.assertNotEqual(r_hl.returncode, 0)
+            self.assertIn("single-link", (r_hl.stdout + r_hl.stderr).lower())
+        finally:
+            hl.unlink(missing_ok=True)
+
+        r_env0 = self.fx.run_install(AF_PACKAGE_ACTION="reinstall", AF_BITMAGNET_ALLOW_PUBLIC_BIND="0")
+        self.assertNotEqual(r_env0.returncode, 0)
+        self.assertIn("non-loopback", (r_env0.stdout + r_env0.stderr).lower())
+
+        r_ok = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+    def test_n1_global_proxy_dropin_allowed_while_sensitive_and_unit_dropins_refused(self) -> None:
+        # N1 inverted: host-wide service.d drop-in setting unrelated Environment= (e.g. HTTPS_PROXY) is allowed
+        # in both installer and remover; sensitive vars & EnvironmentFile= in service.d are refused;
+        # strict rules remain in force for af-bitmagnet.service.d.
+        self.assertEqual(self.fx.run_install().returncode, 0)
+        global_dir = self.fx.root / "etc/systemd/system/service.d"
+        global_dir.mkdir(parents=True, exist_ok=True)
+        proxy_conf = global_dir / "50-proxy.conf"
+        proxy_conf.write_text("[Service]\nEnvironment=HTTPS_PROXY=http://proxy.example:3128 NO_PROXY=localhost\n", encoding="utf-8")
+
+        # 1. Unrelated host-wide proxy drop-in succeeds in installer
+        res_ins_ok = self.fx.run_install(AF_PACKAGE_ACTION="reinstall", AF_TEST_SYSTEMCTL_DROPIN_PATHS=str(proxy_conf))
+        self.assertEqual(res_ins_ok.returncode, 0, res_ins_ok.stdout + res_ins_ok.stderr)
+
+        # 2. Sensitive assignments and EnvironmentFile= in host-wide service.d are refused in installer AND remover
+        for directive, label in (
+            ("[Service]\nEnvironment=HTTPS_PROXY=http://p:3128 POSTGRES_HOST=10.0.0.9\n", "POSTGRES_HOST"),
+            ("[Service]\nEnvironment=PGHOST=10.0.0.9\n", "PGHOST"),
+            ("[Service]\nEnvironment=EXTRA_CONFIG_FILES=/tmp/extra.yml\n", "EXTRA_CONFIG_FILES"),
+            ("[Service]\nEnvironment=XDG_CONFIG_HOME=/tmp/xdg\n", "XDG_CONFIG_HOME"),
+            ("[Service]\nEnvironment=HTTP_SERVER_LOCAL_ADDRESS=0.0.0.0:9999\n", "HTTP_SERVER_LOCAL_ADDRESS"),
+            ("[Service]\nEnvironment=DHT_SERVER_PORT=4444\n", "DHT_SERVER_PORT"),
+            ("[Service]\nEnvironmentFile=/tmp/global.env\n", "EnvironmentFile"),
+        ):
+            bad_global = global_dir / "60-bad.conf"
+            bad_global.write_text(directive, encoding="utf-8")
+            r_ins = self.fx.run_install(AF_PACKAGE_ACTION="reinstall", AF_TEST_SYSTEMCTL_DROPIN_PATHS=str(bad_global))
+            self.assertNotEqual(r_ins.returncode, 0, f"Expected installer refusal for global {label}")
+            self.assertIn("drop-in", (r_ins.stdout + r_ins.stderr).lower())
+            r_rem = self.fx.run_remove(DELETE_DATA="true", AF_TEST_SYSTEMCTL_DROPIN_PATHS=str(bad_global))
+            self.assertNotEqual(r_rem.returncode, 0, f"Expected remover refusal for global {label}")
+            self.assertIn("drop-in", (r_rem.stdout + r_rem.stderr).lower())
+            bad_global.unlink()
+
+        # 3. Same HTTPS_PROXY in unit-specific af-bitmagnet.service.d is STILL refused (strict rules preserved)
+        unit_dir = self.fx.root / "etc/systemd/system/af-bitmagnet.service.d"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        unit_proxy = unit_dir / "50-proxy.conf"
+        unit_proxy.write_text("[Service]\nEnvironment=HTTPS_PROXY=http://proxy.example:3128\n", encoding="utf-8")
+        r_unit_ins = self.fx.run_install(AF_PACKAGE_ACTION="reinstall")
+        self.assertNotEqual(r_unit_ins.returncode, 0)
+        self.assertIn("drop-in", (r_unit_ins.stdout + r_unit_ins.stderr).lower())
+        r_unit_rem = self.fx.run_remove(DELETE_DATA="true")
+        self.assertNotEqual(r_unit_rem.returncode, 0)
+        self.assertIn("drop-in", (r_unit_rem.stdout + r_unit_rem.stderr).lower())
+        unit_proxy.unlink()
+
+        # 4. Unrelated host-wide proxy drop-in also succeeds in remover purge
+        res_rem_ok = self.fx.run_remove(DELETE_DATA="true", AF_TEST_SYSTEMCTL_DROPIN_PATHS=str(proxy_conf))
+        self.assertEqual(res_rem_ok.returncode, 0, res_rem_ok.stdout + res_rem_ok.stderr)
+        self.assertNotIn("bitmagnet", self.fx.pg_state()["databases"])
+
+    def test_default_paths_are_rewritable_without_env_overrides(self) -> None:
+        installer_src = (ROOT / "packages/package/install/installpackage-bitmagnet").read_text(encoding="utf-8")
+        remover_src = (ROOT / "packages/package/remove/removepackage-bitmagnet").read_text(encoding="utf-8")
+        for label, src in (("installpackage-bitmagnet", installer_src), ("removepackage-bitmagnet", remover_src)):
+            for forbidden in (":-/" + "var/log/aetherflow", ":-/" + "var/lib/aetherflow", ":-/" + "var/tmp", ":-/" + "tmp", ":-/" + "install"):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
+class BitmagnetCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self) -> None:
+        self.assert_catalog_package_lifecycle("bitmagnet")
 
 
 if __name__ == "__main__":
