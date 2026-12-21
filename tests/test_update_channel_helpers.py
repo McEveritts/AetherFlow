@@ -413,6 +413,23 @@ class GitHubReleasePickerTests(_ChannelLibTestCase):
         self.assertNotEqual(res_bad_re.returncode, 0)
         self.assertIn("Invalid TAG_REGEX", res_bad_re.stderr)
 
+    def test_nightly_picker_stops_when_temp_dir_cannot_be_created_in_a_conditional(self):
+        # `if ! af_github_latest_release_json ...` disables errexit inside the helper. A failed
+        # mktemp must still stop it before any page file is written (as root, an empty temp dir
+        # would put them at /page-N.json).
+        url = "https://api.github.com/repos/example/app/releases?per_page=100&page=1"
+        res, calls = self._run_picker(
+            'if ! af_github_latest_release_json "example/app"; then echo REFUSED; fi',
+            {url: [{"tag_name": "v1.0.0", "draft": False}]},
+            AF_UPDATE_CHANNEL="nightly",
+            TMPDIR=str(self.root / "missing-tmpdir"),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "REFUSED")
+        self.assertEqual(calls, [])
+        self.assertIn("Failed to create a temporary directory for GitHub releases of example/app", res.stderr)
+        self.assertNotIn("releases page 1", res.stderr)
+
     def test_nightly_picker_supports_explicit_nonversion_rolling_tag_regex(self):
         url = "https://api.github.com/repos/nzbgetcom/nzbget/releases?per_page=100&page=1"
         res, _ = self._run_picker(
