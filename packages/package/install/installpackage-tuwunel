@@ -30,6 +30,9 @@ APP_CONFIG_DIR="/etc/tuwunel"
 CONFIG_FILE="${APP_CONFIG_DIR}/tuwunel.toml"
 REG_TOKEN_FILE="${APP_CONFIG_DIR}/.registration_token"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+UNIT_DROPIN_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
+RECOVERY_DROPIN_FILE="${UNIT_DROPIN_DIR}/10-af-recovery-required.conf"
+printf -v RUN_START_EPOCH '%(%s)T' -1
 
 GITHUB_REPOSITORY="matrix-construct/tuwunel"
 TUWUNEL_FALLBACK_VERSION="2.1.1"
@@ -48,7 +51,9 @@ SKIP_DB_BACKUP_RAW="${AF_TUWUNEL_SKIP_DB_BACKUP:-0}"
 ENABLE_FEDERATION_RAW="${AF_TUWUNEL_ENABLE_FEDERATION:-0}"
 READINESS_ATTEMPTS="${AF_READINESS_ATTEMPTS:-30}"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -257,8 +262,8 @@ if has_upstream_deb_conflict; then
 fi
 
 validate_runtime_paths() {
-    if [[ -L "$APP_INSTALL_DIR" || -L "$APP_DATA_DIR" || -L "$APP_CONFIG_DIR" ]]; then
-        print_error "Refusing symlinked application, configuration, or data directory."
+    if [[ -L "$APP_INSTALL_DIR" || -L "$APP_DATA_DIR" || -L "$APP_CONFIG_DIR" || -L "$UNIT_DROPIN_DIR" ]]; then
+        print_error "Refusing symlinked application, configuration, data, or drop-in directory."
         return 1
     fi
     validate_config_paths \
@@ -269,6 +274,11 @@ validate_runtime_paths() {
 }
 
 validate_runtime_paths || exit 1
+
+if [[ -e "$RECOVERY_DROPIN_FILE" || -L "$RECOVERY_DROPIN_FILE" ]]; then
+    print_error "Refusing ${ACTION}: ${SERVICE_NAME} has a recovery-required drop-in (${RECOVERY_DROPIN_FILE}) from an interrupted update. Complete manual recovery (see docs/tuwunel.md) and remove ${RECOVERY_DROPIN_FILE} before retrying."
+    exit 1
+fi
 
 safe_ensure_dir_mode() {
     local target_dir="$1" octal_mode="$2" mode_policy="${3:-always}"
@@ -359,6 +369,9 @@ try:
             os.fchown(dfd, uid, gid)
         for name in os.listdir(dfd):
             rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if not rel_prefix and name.startswith(".af-quarantine."):
+                print(f"Skipping in-tree quarantine directory during ownership walk: {target}/{rel}")
+                continue
             try:
                 est = os.lstat(name, dir_fd=dfd)
             except FileNotFoundError:
@@ -874,11 +887,14 @@ else
 fi
 export AF_APP_PORT="$APP_PORT"
 
-# Distinguish "no base domain configured" from "AetherFlow DB lookup failed"
-# (e.g., SQLite database is locked, unreadable/corrupt DB, or unsafe/symlinked DB).
-verify_empty_base_domain_lookup() {
+# Strictly read AetherFlow's base domain from the first existing SQLite DB candidate so
+# fresh installs fail closed on locked, unreadable, corrupt, or unsafe databases instead of
+# silently falling back to a stale AETHERFLOW_BASE_DOMAIN or tuwunel.aether.local.
+# As root (and on WAL-mode DBs), always read through a bounded private scratch copy so no
+# -wal/-shm sidecar files are created next to the database.
+read_strict_base_domain_db() {
     python3 -I - <<'PYEOF'
-import os, pathlib, re, sqlite3, stat, sys, time, uuid
+import errno, fcntl, os, pathlib, re, sqlite3, stat, struct, sys, time, uuid
 
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -889,14 +905,34 @@ MAX_SCRATCH_BYTES = 2 * 1024 * 1024 * 1024
 DOMAIN_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$")
 is_root = os.geteuid() == 0
 
+def fmt_err(exc):
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    return str(exc)
+
 def open_dir_nofollow(dir_str):
     p = pathlib.PurePosixPath(os.path.abspath(dir_str))
     if not p.is_absolute() or ".." in p.parts:
         raise OSError(f"Unsafe directory path: {dir_str}")
     cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    cur_path = ""
     try:
         for part in p.parts[1:]:
-            nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            cur_path = f"{cur_path}/{part}"
+            try:
+                nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    try:
+                        lst = os.lstat(part, dir_fd=cur_fd)
+                        if stat.S_ISLNK(lst.st_mode):
+                            raise OSError(errno.ELOOP, f"symlinked path refused: {cur_path}") from exc
+                    except OSError as lerr:
+                        if lerr.errno == errno.ELOOP and "symlinked path refused" in (lerr.strerror or ""):
+                            raise
+                if exc.errno == errno.ELOOP:
+                    raise OSError(errno.ELOOP, f"symlinked path refused: {cur_path}") from exc
+                raise
             os.close(cur_fd)
             cur_fd = nxt_fd
         return cur_fd
@@ -967,42 +1003,82 @@ def is_trusted_root_dir(dir_str, allow_sticky):
             return False
     return True
 
-def db_files_root_owned_safe(parent_fd, leaf_name):
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        try:
-            st = os.stat(leaf_name + suffix, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            st = None
-        if st is not None and (st.st_uid != 0 or (st.st_mode & 0o022) != 0):
-            return False
-    return True
-
-def create_root_scratch(min_free):
+def create_private_scratch(min_free):
     sc_name = f".af-tuwunel-dom.{os.getpid()}.{uuid.uuid4().hex}"
-    for cand in ("/var/tmp", "/tmp", "/run"):
-        if not is_trusted_root_dir(cand, allow_sticky=True):
+    expected_uid = 0 if is_root else os.geteuid()
+    if is_root:
+        candidates_dir = ("/var/tmp", "/tmp", "/run")
+    else:
+        candidates_dir = tuple(
+            d for d in (
+                os.environ.get("AF_JOB_SCRATCH_ROOT", ""),
+                os.environ.get("TMPDIR", ""),
+                "/var/tmp",
+                "/tmp",
+            )
+            if d
+        )
+    space_shortfalls = []
+    other_errors = []
+    seen_cands = set()
+    for cand in candidates_dir:
+        if cand in seen_cands:
+            continue
+        seen_cands.add(cand)
+        if is_root and not is_trusted_root_dir(cand, allow_sticky=True):
+            other_errors.append((cand, "untrusted or symlinked scratch root"))
             continue
         cand_fd = -1
         try:
-            cand_fd = os.open(cand, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            cand_fd = open_dir_nofollow(cand)
             vfs = os.fstatvfs(cand_fd)
             avail = vfs.f_bavail * (vfs.f_frsize or vfs.f_bsize)
             if avail < min_free:
+                space_shortfalls.append((avail, cand))
                 os.close(cand_fd)
                 continue
             os.mkdir(sc_name, 0o700, dir_fd=cand_fd)
             sc_fd = os.open(sc_name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cand_fd)
-            if not stat.S_ISDIR(os.fstat(sc_fd).st_mode) or os.fstat(sc_fd).st_uid != 0:
+            sc_st = os.fstat(sc_fd)
+            if not stat.S_ISDIR(sc_st.st_mode) or sc_st.st_uid != expected_uid:
                 os.close(sc_fd)
                 os.rmdir(sc_name, dir_fd=cand_fd)
                 os.close(cand_fd)
+                other_errors.append((cand, "unexpected scratch directory ownership"))
                 continue
             os.fchmod(sc_fd, 0o700)
             return cand_fd, sc_fd, sc_name, os.path.join(cand, sc_name)
-        except OSError:
+        except OSError as exc:
+            other_errors.append((cand, fmt_err(exc)))
             if cand_fd >= 0:
                 os.close(cand_fd)
-    return None
+    if space_shortfalls:
+        best_avail, best_cand = max(space_shortfalls, key=lambda item: item[0])
+        needed_mib = (min_free + 1048575) // 1048576
+        free_mib = best_avail // 1048576
+        raise OSError(f"no scratch space (needed {needed_mib} MiB, free {free_mib} MiB on {best_cand})")
+    if other_errors:
+        detail = "; ".join(f"{c}: {r}" for c, r in other_errors)
+        raise OSError(f"unable to allocate private scratch directory ({detail})")
+    raise OSError("unable to allocate private scratch directory (no candidate directories)")
+
+def db_is_exclusively_locked(fd):
+    """Detect POSIX write lock on SQLite's rollback-journal PENDING/SHARED byte range.
+
+    In WAL mode (used by af-db/src/pool.rs), writers lock the -shm index rather than
+    this byte range on the main DB file, so F_GETLK does not trigger on WAL holders
+    (harmless: WAL consistency is guarded by copying DB+WAL into scratch and retrying
+    on sqlite3.DatabaseError). This probe catches rollback-journal DBs (DELETE/TRUNCATE/
+    PERSIST) held under BEGIN EXCLUSIVE when scratch-copy mode is forced (e.g. as root).
+    """
+    try:
+        # Linux struct flock: l_type(h), l_whence(h), l_start(q), l_len(q), l_pid(i), pad
+        fl = struct.pack("@hhqqi", fcntl.F_RDLCK, os.SEEK_SET, 0x40000000, 512, 0).ljust(32, b"\x00")
+        res = fcntl.fcntl(fd, fcntl.F_GETLK, fl)
+        l_type = struct.unpack("@h", res[:2])[0]
+        return l_type != fcntl.F_UNLCK
+    except OSError:
+        return False
 
 def copy_fd_bounded(in_fd, out_dir_fd, out_name, remaining):
     out_fd = os.open(out_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600, dir_fd=out_dir_fd)
@@ -1015,7 +1091,8 @@ def copy_fd_bounded(in_fd, out_dir_fd, out_name, remaining):
                 break
             copied += len(chunk)
             if copied > remaining:
-                raise OSError("scratch copy cap exceeded")
+                cap_mib = MAX_SCRATCH_BYTES // 1048576
+                raise OSError(f"database size cap exceeded (exceeded {cap_mib} MiB scratch copy limit during copy)")
             tail8 = (tail8 + chunk)[-8:]
             view = memoryview(chunk)
             while view:
@@ -1049,6 +1126,9 @@ if env_file and os.path.lexists(env_file):
     except OSError as exc:
         sys.stderr.write(f"Unable to read AetherFlow environment file {env_file}: {exc}\n")
         raise SystemExit(1)
+
+raw_env_dom = os.environ.get("AETHERFLOW_BASE_DOMAIN") or env_vals.get("AETHERFLOW_BASE_DOMAIN", "")
+norm_env_dom = normalize_dom(raw_env_dom) if raw_env_dom else ""
 
 eff_data_dir = os.environ.get("AETHERFLOW_DATA_DIR") or env_vals.get("DATA_DIR", "")
 custom_data_db = ""
@@ -1085,14 +1165,10 @@ for cand in candidates:
     try:
         parent_fd = open_dir_nofollow(parent_str)
     except OSError as exc:
-        sys.stderr.write(f"Unable to open directory for AetherFlow database {db_abs}: {exc}\n")
+        sys.stderr.write(f"Unable to open directory for AetherFlow database {db_abs}: {fmt_err(exc)}\n")
         raise SystemExit(1)
     try:
-        use_scratch = is_root and (
-            not is_trusted_root_dir(parent_str, allow_sticky=False)
-            or not db_files_root_owned_safe(parent_fd, leaf_name)
-        )
-        attempts = 3 if use_scratch else 1
+        attempts = 3
         last_err = None
         for attempt in range(attempts):
             db_fd = -1
@@ -1100,18 +1176,29 @@ for cand in candidates:
             jrn_fd = -1
             sc = None
             try:
-                db_fd = os.open(leaf_name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=parent_fd)
+                try:
+                    db_fd = os.open(leaf_name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=parent_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise OSError(errno.ELOOP, f"symlinked path refused: {db_abs}") from exc
+                    raise
                 st = os.fstat(db_fd)
                 if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                     raise OSError("database file is not a regular single-link file")
-                if os.read(db_fd, 16) != b"SQLite format 3\x00":
+                hdr = os.read(db_fd, 20)
+                if len(hdr) < 16 or hdr[:16] != b"SQLite format 3\x00":
                     raise OSError("file is not a valid SQLite 3 database")
+                is_wal_mode = len(hdr) >= 20 and (hdr[18] == 2 or hdr[19] == 2)
                 total_sz = st.st_size
                 for suffix in ("-wal", "-shm", "-journal"):
                     try:
                         sfd = os.open(leaf_name + suffix, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=parent_fd)
                     except FileNotFoundError:
                         continue
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            raise OSError(errno.ELOOP, f"symlinked path refused: {os.path.join(parent_str, leaf_name + suffix)}") from exc
+                        raise
                     sst = os.fstat(sfd)
                     if not stat.S_ISREG(sst.st_mode) or sst.st_nlink != 1:
                         os.close(sfd)
@@ -1131,12 +1218,17 @@ for cand in candidates:
                         total_sz += sst.st_size
                     else:
                         os.close(sfd)
+                # Always read via bounded private scratch copy as root (never leave root-owned
+                # -wal/-shm sidecars next to the DB) and on WAL-mode DBs in general.
+                use_scratch = is_root or is_wal_mode or (wal_fd >= 0)
                 if use_scratch:
+                    if db_is_exclusively_locked(db_fd):
+                        raise sqlite3.OperationalError("database is locked")
                     if total_sz > MAX_SCRATCH_BYTES:
-                        raise OSError("database exceeds scratch copy size cap")
-                    sc = create_root_scratch(total_sz * 2 + 16 * 1024 * 1024)
-                    if sc is None:
-                        raise OSError("unable to allocate private scratch directory for database read")
+                        db_mib = (total_sz + 1048575) // 1048576
+                        cap_mib = MAX_SCRATCH_BYTES // 1048576
+                        raise OSError(f"database size cap exceeded ({db_mib} MiB exceeds {cap_mib} MiB scratch copy limit)")
+                    sc = create_private_scratch(total_sz * 2 + 16 * 1024 * 1024)
                     _, sc_fd, _, sc_path = sc
                     os.lseek(db_fd, 0, os.SEEK_SET)
                     rem = copy_fd_bounded(db_fd, sc_fd, "dom.sqlite", MAX_SCRATCH_BYTES)
@@ -1144,6 +1236,8 @@ for cand in candidates:
                         rem = copy_fd_bounded(wal_fd, sc_fd, "dom.sqlite-wal", rem)
                     if jrn_fd >= 0:
                         copy_fd_bounded(jrn_fd, sc_fd, "dom.sqlite-journal", rem)
+                    if db_is_exclusively_locked(db_fd):
+                        raise sqlite3.OperationalError("database is locked")
                     conn = sqlite3.connect(os.path.join(sc_path, "dom.sqlite"), timeout=2)
                 else:
                     conn = sqlite3.connect(pathlib.Path(db_abs).as_uri() + "?mode=ro", uri=True, timeout=2)
@@ -1156,15 +1250,19 @@ for cand in candidates:
                     raw_dom = (row[0] or "") if row else ""
                 finally:
                     conn.close()
-                if normalize_dom(raw_dom):
-                    sys.stderr.write(f"get_base_domain returned empty despite configured base_domain in {db_abs}\n")
-                    raise SystemExit(1)
+                norm_db_dom = normalize_dom(raw_dom)
+                is_empty = "1" if not raw_dom.strip() else "0"
+                print("DB_FOUND")
+                print(norm_db_dom)
+                print(is_empty)
+                print(norm_env_dom)
                 raise SystemExit(0)
             except sqlite3.DatabaseError as exc:
                 last_err = exc
-                if attempt + 1 < attempts:
+                if use_scratch and attempt + 1 < attempts:
                     time.sleep(0.025)
                     continue
+                break
             except OSError as exc:
                 last_err = exc
                 break
@@ -1185,10 +1283,15 @@ for cand in candidates:
                     except OSError:
                         pass
                     os.close(sc_base_fd)
-        sys.stderr.write(f"Failed to query AetherFlow database {db_abs}: {last_err}\n")
+        sys.stderr.write(f"Failed to query AetherFlow database {db_abs}: {fmt_err(last_err)}\n")
         raise SystemExit(1)
     finally:
         os.close(parent_fd)
+
+print("NO_DB")
+print("")
+print("1")
+print(norm_env_dom)
 PYEOF
 }
 
@@ -1196,31 +1299,64 @@ PYEOF
 FRESH_SERVER_NAME=""
 FRESH_BASE_DOMAIN=""
 if [[ ! -s "$CONFIG_FILE" ]]; then
-    mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
-    _DOM_ERR_FILE="$(mktemp "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/${PACKAGE_NAME}-domerr.XXXXXX")"
+    mkdir -p "${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
+    _DOM_ERR_FILE="$(mktemp "${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}/${PACKAGE_NAME}-domerr.XXXXXX")"
     chmod 0600 "$_DOM_ERR_FILE"
-    _DOM_RC=0
-    if FRESH_BASE_DOMAIN="$(get_base_domain 2>"$_DOM_ERR_FILE")"; then
-        _DOM_RC=0
+    _STRICT_DOM_OUT=""
+    _STRICT_DOM_RC=0
+    if _STRICT_DOM_OUT="$(read_strict_base_domain_db 2>"$_DOM_ERR_FILE")"; then
+        _STRICT_DOM_RC=0
     else
-        _DOM_RC=$?
+        _STRICT_DOM_RC=$?
     fi
-    _DOM_STDERR="$(awk 'NF { line = $0 } END { print line }' "$_DOM_ERR_FILE" 2>/dev/null || true)"
+    _STRICT_DOM_ERR="$(awk 'NF { line = $0 } END { print line }' "$_DOM_ERR_FILE" 2>/dev/null || true)"
     rm -f -- "$_DOM_ERR_FILE"
     unset _DOM_ERR_FILE
 
     _DOM_LOOKUP_ERR=""
-    if (( _DOM_RC != 0 )) || [[ -n "$_DOM_STDERR" ]]; then
-        _DOM_LOOKUP_ERR="get_base_domain failed (exit ${_DOM_RC})${_DOM_STDERR:+: ${_DOM_STDERR}}"
-    elif [[ -z "$FRESH_BASE_DOMAIN" ]]; then
-        _VERIFY_ERR=""
-        if ! _VERIFY_ERR="$(verify_empty_base_domain_lookup 2>&1)"; then
-            _DOM_LOOKUP_ERR="$(awk 'NF { line = $0 } END { print line }' <<< "$_VERIFY_ERR")"
-            _DOM_LOOKUP_ERR="${_DOM_LOOKUP_ERR:-AetherFlow database lookup failed}"
+    _DB_STATE=""
+    _DB_DOMAIN=""
+    _DB_IS_EMPTY=""
+    _ENV_DOMAIN=""
+    if (( _STRICT_DOM_RC != 0 )); then
+        _DOM_LOOKUP_ERR="${_STRICT_DOM_ERR:-AetherFlow database lookup failed (exit ${_STRICT_DOM_RC})}"
+    else
+        {
+            IFS= read -r _DB_STATE
+            IFS= read -r _DB_DOMAIN
+            IFS= read -r _DB_IS_EMPTY
+            IFS= read -r _ENV_DOMAIN || true
+        } <<< "$_STRICT_DOM_OUT"
+        if [[ "$_DB_STATE" == "NO_DB" ]]; then
+            _GBD_ERR_FILE="$(mktemp "${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}/${PACKAGE_NAME}-gbderr.XXXXXX")"
+            chmod 0600 "$_GBD_ERR_FILE"
+            _DOM_RC=0
+            if FRESH_BASE_DOMAIN="$(get_base_domain 2>"$_GBD_ERR_FILE")"; then
+                _DOM_RC=0
+            else
+                _DOM_RC=$?
+            fi
+            _DOM_STDERR="$(awk 'NF { line = $0 } END { print line }' "$_GBD_ERR_FILE" 2>/dev/null || true)"
+            rm -f -- "$_GBD_ERR_FILE"
+            unset _GBD_ERR_FILE
+            if (( _DOM_RC != 0 )) || [[ -n "$_DOM_STDERR" ]]; then
+                _DOM_LOOKUP_ERR="get_base_domain failed (exit ${_DOM_RC})${_DOM_STDERR:+: ${_DOM_STDERR}}"
+            fi
+            unset _DOM_RC _DOM_STDERR
+        elif [[ "$_DB_STATE" == "DB_FOUND" ]]; then
+            if [[ -n "$_DB_DOMAIN" ]]; then
+                FRESH_BASE_DOMAIN="$_DB_DOMAIN"
+            elif [[ "$_DB_IS_EMPTY" == "1" && -n "$_ENV_DOMAIN" ]]; then
+                FRESH_BASE_DOMAIN="$_ENV_DOMAIN"
+                print_warn "AetherFlow database settings.base_domain is empty; using AETHERFLOW_BASE_DOMAIN=${FRESH_BASE_DOMAIN}."
+            else
+                FRESH_BASE_DOMAIN=""
+            fi
+        else
+            _DOM_LOOKUP_ERR="Unexpected result from strict AetherFlow database lookup"
         fi
-        unset _VERIFY_ERR
     fi
-    unset _DOM_RC _DOM_STDERR
+    unset _STRICT_DOM_OUT _STRICT_DOM_RC _STRICT_DOM_ERR _DB_STATE _DB_DOMAIN _DB_IS_EMPTY _ENV_DOMAIN
 
     if [[ -n "${AF_TUWUNEL_SERVER_NAME:-}" ]]; then
         FRESH_SERVER_NAME="$AF_TUWUNEL_SERVER_NAME"
@@ -1228,7 +1364,7 @@ if [[ ! -s "$CONFIG_FILE" ]]; then
             print_warn "Could not verify AetherFlow base domain (${_DOM_LOOKUP_ERR}); proceeding with explicit AF_TUWUNEL_SERVER_NAME=${FRESH_SERVER_NAME}."
         fi
     elif [[ -n "$_DOM_LOOKUP_ERR" ]]; then
-        print_error "Unable to read AetherFlow base domain (${_DOM_LOOKUP_ERR}). Refusing to fall back to ${PACKAGE_NAME}.aether.local because Matrix server_name is permanent; retry once the AetherFlow database is available or set AF_TUWUNEL_SERVER_NAME explicitly."
+        print_error "Unable to read AetherFlow base domain (${_DOM_LOOKUP_ERR}). Refusing to fall back to ${PACKAGE_NAME}.aether.local or an unverified environment domain because Matrix server_name is permanent; retry once the AetherFlow database is available or set AF_TUWUNEL_SERVER_NAME explicitly."
         exit 1
     elif [[ -n "$FRESH_BASE_DOMAIN" ]]; then
         FRESH_SERVER_NAME="${PACKAGE_NAME}.${FRESH_BASE_DOMAIN}"
@@ -1277,9 +1413,9 @@ if [[ -e "${APP_INSTALL_DIR}/.af-version" || -L "${APP_INSTALL_DIR}/.af-version"
     write_app_version "${APP_INSTALL_DIR}/.af-version" "$TUWUNEL_VERSION" --check
 fi
 
-mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
-DL_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/${PACKAGE_NAME}-dl.XXXXXX")"
-STAGE_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/${PACKAGE_NAME}-stage.XXXXXX")"
+mkdir -p "${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
+DL_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}/${PACKAGE_NAME}-dl.XXXXXX")"
+STAGE_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}/${PACKAGE_NAME}-stage.XXXXXX")"
 GNUPG_TMP=""
 chmod 0700 "$DL_DIR"
 chmod 0755 "$STAGE_DIR"
@@ -1297,15 +1433,15 @@ trap 'exit 143' TERM
 
 ASSET_NAME="v${TUWUNEL_VERSION}-release-default-${TUWUNEL_TARGET}-tuwunel.zst"
 RELEASE_API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/v${TUWUNEL_VERSION}"
-RELEASE_JSON_FILE="${DL_DIR}/release.json"
-( umask 077; : > "$RELEASE_JSON_FILE" )
-chmod 0600 "$RELEASE_JSON_FILE"
-if ! af_logged af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 -o "$RELEASE_JSON_FILE" "$RELEASE_API_URL"; then
+TUWUNEL_RELEASE_JSON_FILE="${DL_DIR}/release.json"
+( umask 077; : > "$TUWUNEL_RELEASE_JSON_FILE" )
+chmod 0600 "$TUWUNEL_RELEASE_JSON_FILE"
+if ! af_logged af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 -o "$TUWUNEL_RELEASE_JSON_FILE" "$RELEASE_API_URL"; then
     print_error "Failed to fetch GitHub release metadata for ${APP_LABEL} v${TUWUNEL_VERSION}."
     exit 1
 fi
 
-RELEASE_PARSED="$(python3 -I - "$RELEASE_JSON_FILE" "$ASSET_NAME" <<'PYEOF'
+RELEASE_PARSED="$(python3 -I - "$TUWUNEL_RELEASE_JSON_FILE" "$ASSET_NAME" <<'PYEOF'
 import json, re, sys
 
 release_path, asset_name = sys.argv[1], sys.argv[2]
@@ -1476,6 +1612,402 @@ if ! id -u "$APP_USER" >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir "$APP_DATA_DIR" --shell /usr/sbin/nologin "$APP_USER"
 fi
 
+# Print the first af-tuwunel/tuwunel-owned backup directory with .af-archive-pending and return 0.
+find_pending_tuwunel_backup() {
+    local backup="" owner=""
+    for backup in "${APP_INSTALL_DIR}".af-backup.*; do
+        [[ -d "$backup" && ! -L "$backup" ]] || continue
+        [[ -f "${backup}/.af-archive-owner" && ! -L "${backup}/.af-archive-owner" ]] || continue
+        owner="$(cat "${backup}/.af-archive-owner" 2>/dev/null || true)"
+        [[ "$owner" == "$SERVICE_NAME" || "$owner" == "$PACKAGE_NAME" ]] || continue
+        if [[ -e "${backup}/.af-archive-pending" || -L "${backup}/.af-archive-pending" ]]; then
+            printf '%s\n' "$backup"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Return 0 if any af-tuwunel/tuwunel-owned backup directory currently has .af-archive-pending.
+has_pending_tuwunel_backup() {
+    find_pending_tuwunel_backup >/dev/null
+}
+
+# Remove orphaned root-owned non-symlink restore staging directories (data, config, install,
+# unit) and stale 0700 .af-tuwunel-dom.* scratch dirs older than this run, logging each removal.
+# Fails closed (refuses) if any DB staging dir still contains non-empty previous/ or restored/
+# data from an interrupted rollback, and requires the root-written staging marker before sweeping
+# any DB staging dir so renamed quarantine directories are never removed.
+sweep_tuwunel_restore_staging_dirs() {
+    local data_parent="" config_parent="" install_parent="" unit_parent=""
+    local data_base="" config_base="" install_base="" unit_base=""
+    local swept="" tag="" item="" detail="" had_refusal=false
+    data_parent="$(dirname "$APP_DATA_DIR")"
+    config_parent="$(dirname "$APP_CONFIG_DIR")"
+    install_parent="$(dirname "$APP_INSTALL_DIR")"
+    unit_parent="$(dirname "$UNIT_PATH")"
+    data_base="$(basename "$APP_DATA_DIR")"
+    config_base="$(basename "$APP_CONFIG_DIR")"
+    install_base="$(basename "$APP_INSTALL_DIR")"
+    unit_base="$(basename "$UNIT_PATH")"
+    swept="$(python3 -I - \
+        "$data_parent" "$APP_DATA_DIR" "$config_parent" "$install_parent" "$unit_parent" \
+        "$data_base" "$config_base" "$install_base" "$unit_base" "$RUN_START_EPOCH" "$SERVICE_NAME" <<'PYEOF'
+import os, pathlib, re, stat, sys
+
+(
+    data_parent,
+    data_dir,
+    config_parent,
+    install_parent,
+    unit_parent,
+    data_base,
+    config_base,
+    install_base,
+    unit_base,
+    run_start_s,
+    expected_service,
+) = sys.argv[1:12]
+run_start_epoch = float(run_start_s)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+is_root = os.geteuid() == 0
+expected_uid = 0 if is_root else os.geteuid()
+
+def open_dir_nofollow(dir_str):
+    p = pathlib.PurePosixPath(os.path.abspath(dir_str))
+    if not p.is_absolute() or ".." in p.parts:
+        return -1
+    try:
+        cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    except OSError:
+        return -1
+    try:
+        for part in p.parts[1:]:
+            nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        return -1
+
+def is_trusted_root_dir(dir_str, allow_sticky):
+    dp = pathlib.PurePosixPath(os.path.abspath(dir_str))
+    if not dp.is_absolute() or ".." in dp.parts:
+        return False
+    cur_p = pathlib.Path("/")
+    for part in dp.parts:
+        cur_p = pathlib.Path("/") if part == "/" else cur_p / part
+        try:
+            cst = os.lstat(cur_p)
+        except OSError:
+            return False
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode) or cst.st_uid != 0:
+            return False
+        writable = (cst.st_mode & 0o022) != 0
+        sticky = (cst.st_mode & getattr(stat, "S_ISVTX", 0o1000)) != 0
+        if writable and not (allow_sticky and sticky):
+            return False
+    return True
+
+def db_stage_has_nonempty_payload(parent_fd, name):
+    try:
+        cfd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+    except OSError:
+        return True
+    try:
+        for sub in ("previous", "restored"):
+            try:
+                sst = os.lstat(sub, dir_fd=cfd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if stat.S_ISLNK(sst.st_mode):
+                continue
+            if stat.S_ISDIR(sst.st_mode):
+                try:
+                    sfd = os.open(sub, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cfd)
+                except OSError:
+                    return True
+                try:
+                    if os.listdir(sfd):
+                        return True
+                finally:
+                    os.close(sfd)
+        return False
+    finally:
+        os.close(cfd)
+
+def db_stage_has_valid_marker(parent_fd, name):
+    try:
+        cfd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+    except OSError:
+        return False
+    try:
+        try:
+            mst = os.lstat(".af-db-restore-stage", dir_fd=cfd)
+        except OSError:
+            return False
+        if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode) or mst.st_uid != expected_uid:
+            return False
+        mfd = os.open(".af-db-restore-stage", os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cfd)
+        try:
+            fst = os.fstat(mfd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_uid != expected_uid:
+                return False
+            val = os.read(mfd, 128).decode("utf-8", errors="replace").strip()
+            return val == expected_service
+        finally:
+            os.close(mfd)
+    except OSError:
+        return False
+    finally:
+        os.close(cfd)
+
+def rmtree_at(parent_fd, name):
+    child_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+    try:
+        for entry in os.listdir(child_fd):
+            try:
+                est = os.lstat(entry, dir_fd=child_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                rmtree_at(child_fd, entry)
+            else:
+                os.unlink(entry, dir_fd=child_fd)
+    finally:
+        os.close(child_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+db_stage_re = re.compile(rf"^\.{re.escape(data_base)}\.af-db-restore\.[A-Za-z0-9_-]{{6,32}}$")
+cfg_stage_re = re.compile(rf"^\.{re.escape(config_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
+install_stage_re = re.compile(rf"^\.{re.escape(install_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
+unit_stage_re = re.compile(rf"^\.{re.escape(unit_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
+dom_scratch_re = re.compile(r"^\.af-tuwunel-dom\.[0-9]{1,10}\.[0-9a-f]{32}$")
+
+# Pass 1: fail closed before mutating anything if any DB staging dir holds non-empty
+# previous/ or restored/ entries from an interrupted rollback.
+refused = []
+for parent_dir in (data_parent, data_dir):
+    if not parent_dir or not os.path.lexists(parent_dir):
+        continue
+    pfd = open_dir_nofollow(parent_dir)
+    if pfd < 0:
+        continue
+    try:
+        for name in sorted(os.listdir(pfd)):
+            if not db_stage_re.fullmatch(name):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=pfd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid != expected_uid:
+                continue
+            if db_stage_has_nonempty_payload(pfd, name):
+                refused.append(os.path.join(parent_dir, name))
+    finally:
+        os.close(pfd)
+
+if refused:
+    for path in refused:
+        print(f"REFUSE\t{path}")
+    raise SystemExit(0)
+
+targets = [
+    (data_parent, db_stage_re, "db_stage"),
+    (data_dir, db_stage_re, "db_stage"),
+    (config_parent, cfg_stage_re, "other_stage"),
+    (install_parent, install_stage_re, "other_stage"),
+    (unit_parent, unit_stage_re, "other_stage"),
+]
+
+if is_root:
+    scratch_roots = ("/var/tmp", "/tmp", "/run")
+else:
+    job_root = os.environ.get("AF_JOB_SCRATCH_ROOT", "")
+    tmp_root = os.environ.get("TMPDIR", "")
+    if job_root:
+        scratch_roots = tuple(d for d in (job_root, tmp_root) if d)
+    else:
+        scratch_roots = ("/var/tmp", "/tmp")
+
+seen_scratch = set()
+for sroot in scratch_roots:
+    if not sroot or sroot in seen_scratch:
+        continue
+    seen_scratch.add(sroot)
+    if is_root and not is_trusted_root_dir(sroot, allow_sticky=True):
+        continue
+    targets.append((sroot, dom_scratch_re, "dom_scratch"))
+
+for parent_dir, pattern, kind in targets:
+    if not parent_dir or not os.path.lexists(parent_dir):
+        continue
+    pfd = open_dir_nofollow(parent_dir)
+    if pfd < 0:
+        continue
+    try:
+        for name in sorted(os.listdir(pfd)):
+            if not pattern.fullmatch(name):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=pfd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid != expected_uid:
+                continue
+            full_path = os.path.join(parent_dir, name)
+            if kind == "db_stage":
+                if not db_stage_has_valid_marker(pfd, name):
+                    print(f"SKIP\t{full_path}\tmissing or invalid staging marker")
+                    continue
+            elif kind == "dom_scratch":
+                if stat.S_IMODE(st.st_mode) != 0o700:
+                    continue
+                if st.st_mtime >= run_start_epoch:
+                    continue
+            try:
+                rmtree_at(pfd, name)
+                print(f"REMOVED\t{full_path}")
+            except OSError as exc:
+                print(f"WARN\t{full_path}\t{exc}")
+    finally:
+        os.close(pfd)
+PYEOF
+    )" || true
+    while IFS=$'\t' read -r tag item detail; do
+        [[ -n "$tag" && -n "$item" ]] || continue
+        if [[ "$tag" == "REFUSE" ]]; then
+            had_refusal=true
+            print_error "Refusing ${ACTION}: leftover RocksDB restore staging directory ${item} contains non-empty previous/ or restored/ data from an interrupted rollback. Complete manual recovery (see docs/tuwunel.md) before retrying."
+        elif [[ "$tag" == "REMOVED" ]]; then
+            log_info "Removed leftover Tuwunel staging/scratch directory: ${item}"
+        elif [[ "$tag" == "SKIP" ]]; then
+            log_warn "Skipping unverified staging directory ${item} (${detail:-missing marker}); remove manually if obsolete."
+        elif [[ "$tag" == "WARN" ]]; then
+            log_warn "Unable to remove leftover Tuwunel staging/scratch directory ${item}: ${detail:-error}"
+        fi
+    done <<< "$swept"
+    if [[ "$had_refusal" == true ]]; then
+        return 1
+    fi
+}
+
+# Atomically install a root-owned 0644 systemd drop-in blocking startup until manual recovery
+# is completed, without following symlinks on parent directories or the drop-in file.
+write_recovery_required_dropin() {
+    if ! python3 -I - "$UNIT_DROPIN_DIR" "$(basename "$RECOVERY_DROPIN_FILE")" <<'PYEOF'
+import errno, os, pathlib, stat, sys, uuid
+
+dropin_dir, dropin_name = sys.argv[1:3]
+content = (
+    "[Service]\n"
+    'ExecStartPre=/bin/sh -c \'echo "af-tuwunel: interrupted update needs manual recovery, see docs/tuwunel.md" >&2; exit 1\'\n'
+)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+is_root = os.geteuid() == 0
+
+p = pathlib.PurePosixPath(os.path.abspath(dropin_dir))
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Unsafe drop-in directory path: {dropin_dir}")
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+try:
+    for idx, part in enumerate(p.parts[1:]):
+        is_last = idx == len(p.parts) - 2
+        created_here = False
+        try:
+            nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT and is_last:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                    created_here = True
+                except FileExistsError:
+                    pass
+                nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            else:
+                raise
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+        if created_here:
+            os.fchmod(cur_fd, 0o755)
+            if is_root:
+                os.fchown(cur_fd, 0, 0)
+    dst = os.fstat(cur_fd)
+    if not stat.S_ISDIR(dst.st_mode):
+        raise SystemExit(f"Drop-in parent is not a directory: {dropin_dir}")
+    if is_root and dst.st_uid != 0:
+        raise SystemExit(f"Drop-in directory is not root-owned: {dropin_dir}")
+    try:
+        lst = os.lstat(dropin_name, dir_fd=cur_fd)
+        if stat.S_ISLNK(lst.st_mode) or stat.S_ISDIR(lst.st_mode):
+            raise SystemExit(f"Refusing symlink or directory at drop-in path: {dropin_dir}/{dropin_name}")
+    except FileNotFoundError:
+        pass
+    tmp_name = f".{dropin_name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644, dir_fd=cur_fd)
+    try:
+        data = content.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            w = os.write(fd, view)
+            if w <= 0:
+                raise OSError("short write")
+            view = view[w:]
+        os.fchmod(fd, 0o644)
+        if is_root:
+            os.fchown(fd, 0, 0)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(tmp_name, dir_fd=cur_fd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.rename(tmp_name, dropin_name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+    try:
+        os.fsync(cur_fd)
+    except OSError:
+        pass
+finally:
+    os.close(cur_fd)
+PYEOF
+    then
+        return 1
+    fi
+    af_logged systemctl daemon-reload || true
+    log_warn "Installed recovery-required drop-in ${RECOVERY_DROPIN_FILE} to block ${SERVICE_NAME} startup until manual recovery is completed."
+}
+
+# Remove the recovery-required drop-in and reload systemd ONLY after a clean DB restore.
+remove_recovery_required_dropin() {
+    if [[ -L "$UNIT_DROPIN_DIR" || -L "$RECOVERY_DROPIN_FILE" ]]; then
+        print_error "Refusing to remove symlinked recovery drop-in path: ${RECOVERY_DROPIN_FILE}"
+        return 1
+    fi
+    if [[ -e "$RECOVERY_DROPIN_FILE" ]]; then
+        rm -f -- "$RECOVERY_DROPIN_FILE" || return 1
+        rmdir -- "$UNIT_DROPIN_DIR" 2>/dev/null || true
+    fi
+    af_logged systemctl daemon-reload || return 1
+    log_info "Removed recovery-required drop-in ${RECOVERY_DROPIN_FILE} after clean RocksDB restore."
+}
+
 # Prune stale data-* snapshot copies from older completed/rolled-back af-tuwunel backup
 # directories (never touching backups still marked .af-archive-pending or owned by other units).
 prune_stale_backup_data_copies() {
@@ -1493,49 +2025,160 @@ prune_stale_backup_data_copies() {
     done
 }
 
+path_dev_id() {
+    LC_ALL=C stat -c '%d' "$1" 2>/dev/null || true
+}
+
+path_mount_point() {
+    local mnt=""
+    mnt="$(LC_ALL=C stat -c '%m' "$1" 2>/dev/null || true)"
+    if [[ -n "$mnt" ]]; then
+        printf '%s\n' "$mnt"
+        return 0
+    fi
+    if command -v findmnt >/dev/null 2>&1; then
+        LC_ALL=C findmnt -no TARGET -T "$1" 2>/dev/null || true
+    fi
+}
+
+# Return 0 if target_dir is a separate filesystem mount or same-fs bind mount from parent_dir.
+is_separate_mount_dir() {
+    local target_dir="$1" parent_dir="$2"
+    local target_dev="" parent_dev="" target_mnt="" parent_mnt="" target_fm="" parent_fm=""
+    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$target_dir" 2>/dev/null; then
+        return 0
+    fi
+    target_mnt="$(path_mount_point "$target_dir")"
+    parent_mnt="$(path_mount_point "$parent_dir")"
+    if [[ -n "$target_mnt" && -n "$parent_mnt" && "$target_mnt" != "$parent_mnt" ]]; then
+        return 0
+    fi
+    if command -v findmnt >/dev/null 2>&1; then
+        target_fm="$(LC_ALL=C findmnt -no TARGET -T "$target_dir" 2>/dev/null || true)"
+        parent_fm="$(LC_ALL=C findmnt -no TARGET -T "$parent_dir" 2>/dev/null || true)"
+        if [[ -n "$target_fm" && -n "$parent_fm" && "$target_fm" != "$parent_fm" ]]; then
+            return 0
+        fi
+    fi
+    target_dev="$(path_dev_id "$target_dir")"
+    parent_dev="$(path_dev_id "$parent_dir")"
+    if [[ -n "$target_dev" && -n "$parent_dev" && "$target_dev" != "$parent_dev" ]]; then
+        return 0
+    fi
+    return 1
+}
+
 # Copy RocksDB database files from APP_DATA_DIR excluding media/ (media blobs are
-# content-addressed and never rewritten by RocksDB migrations).
+# content-addressed and never rewritten by RocksDB migrations) and internal staging dirs.
+# Writes .af-snapshot-complete only after every entry is copied cleanly.
 snapshot_tuwunel_db() {
-    local src_dir="$1" dst_dir="$2" entry="" name=""
+    local src_dir="$1" dst_dir="$2" entry="" name="" src_base=""
     [[ -d "$src_dir" && ! -L "$src_dir" ]] || return 1
     [[ -n "$dst_dir" && ! -e "$dst_dir" && ! -L "$dst_dir" ]] || return 1
+    src_base="$(basename "$src_dir")"
     mkdir -m 0700 -- "$dst_dir" || return 1
     for entry in "$src_dir"/* "$src_dir"/.[!.]* "$src_dir"/..?*; do
         [[ -e "$entry" || -L "$entry" ]] || continue
         name="${entry##*/}"
-        [[ "$name" != "media" ]] || continue
+        [[ "$name" != "media" && "$name" != ".af-snapshot-complete" ]] || continue
+        if [[ "$name" == ".${src_base}.af-db-restore."* || "$name" == ".af-quarantine."* ]]; then
+            continue
+        fi
         cp -a -- "$entry" "${dst_dir}/${name}" || return 1
     done
+    ( umask 077; : > "${dst_dir}/.af-snapshot-complete" ) || return 1
+    chmod 0600 "${dst_dir}/.af-snapshot-complete" || return 1
 }
 
 # Restore RocksDB files from a media-excluded snapshot without touching APP_DATA_DIR/media.
+# When APP_DATA_DIR is a separate mount from its parent, stages inside APP_DATA_DIR so all
+# swap renames remain same-device atomic. Tracks moved entries so mid-swap failures cleanly
+# revert to the exact PRE-restore state (or report MIXED if undo also fails).
 restore_tuwunel_db_from_snapshot() {
     local backup_dir="$1" target_dir="$2"
-    local parent_dir="" stage_dir="" entry="" name="" restore_failed=false
-    [[ -d "$backup_dir" && ! -L "$backup_dir" ]] || return 1
-    [[ -d "$target_dir" && ! -L "$target_dir" ]] || return 1
+    local parent_dir="" target_base="" target_dev="" parent_dev="" stage_parent="" stage_dir="" stage_leaf=""
+    local entry="" name="" restore_failed=false undo_failed=false
+    local -a moved_previous=()
+    local -a moved_restored=()
+
+    if [[ ! -d "$backup_dir" || -L "$backup_dir" ]]; then
+        print_error "Refusing RocksDB restore: snapshot directory ${backup_dir} is missing or a symlink."
+        return 1
+    fi
+    if [[ ! -f "${backup_dir}/.af-snapshot-complete" || -L "${backup_dir}/.af-snapshot-complete" ]]; then
+        print_error "Refusing to restore incomplete RocksDB snapshot at ${backup_dir} (missing .af-snapshot-complete marker)."
+        return 1
+    fi
+    if [[ ! -d "$target_dir" || -L "$target_dir" ]]; then
+        print_error "Refusing RocksDB restore: target data directory ${target_dir} is missing or a symlink."
+        return 1
+    fi
     validate_config_paths "${target_dir}/.af-db-restore-check" || return 1
+
     parent_dir="$(dirname "$target_dir")"
-    stage_dir="$(mktemp -d "${parent_dir}/.$(basename "$target_dir").af-db-restore.XXXXXX")" || return 1
-    chmod 0700 "$stage_dir" || { rm -rf -- "$stage_dir" 2>/dev/null || true; return 1; }
-    mkdir -m 0700 -- "${stage_dir}/restored" "${stage_dir}/previous" || { rm -rf -- "$stage_dir" 2>/dev/null || true; return 1; }
+    target_base="$(basename "$target_dir")"
+    target_dev="$(path_dev_id "$target_dir")"
+    parent_dev="$(path_dev_id "$parent_dir")"
+    if [[ -z "$target_dev" || -z "$parent_dev" ]]; then
+        print_error "Unable to determine filesystem device IDs for ${target_dir} and ${parent_dir}; refusing RocksDB restore."
+        return 1
+    fi
+    if is_separate_mount_dir "$target_dir" "$parent_dir"; then
+        # Separate mount or bind mount for APP_DATA_DIR: place root-owned 0700 stage dir
+        # inside APP_DATA_DIR so swap mv calls stay same-mount atomic without EXDEV.
+        stage_parent="$target_dir"
+    else
+        stage_parent="$parent_dir"
+    fi
+
+    if ! stage_dir="$(mktemp -d "${stage_parent}/.${target_base}.af-db-restore.XXXXXX")"; then
+        print_error "Failed to create RocksDB restore staging directory under ${stage_parent}."
+        return 1
+    fi
+    stage_leaf="${stage_dir##*/}"
+    if ! chmod 0700 "$stage_dir"; then
+        print_error "Failed to set permissions on RocksDB restore staging directory ${stage_dir}."
+        rm -rf -- "$stage_dir" 2>/dev/null || true
+        return 1
+    fi
+    if ! ( umask 077; printf '%s\n' "$SERVICE_NAME" > "${stage_dir}/.af-db-restore-stage" ) || ! chmod 0600 "${stage_dir}/.af-db-restore-stage"; then
+        print_error "Failed to write RocksDB restore staging marker in ${stage_dir}."
+        rm -rf -- "$stage_dir" 2>/dev/null || true
+        return 1
+    fi
+    if ! mkdir -m 0700 -- "${stage_dir}/restored" "${stage_dir}/previous"; then
+        print_error "Failed to initialize RocksDB restore staging subdirectories under ${stage_dir}."
+        rm -rf -- "$stage_dir" 2>/dev/null || true
+        return 1
+    fi
+
     for entry in "$backup_dir"/* "$backup_dir"/.[!.]* "$backup_dir"/..?*; do
         [[ -e "$entry" || -L "$entry" ]] || continue
         name="${entry##*/}"
+        [[ "$name" != ".af-snapshot-complete" && "$name" != ".af-quarantine."* && "$name" != ".af-db-restore-stage" ]] || continue
         if ! cp -a -- "$entry" "${stage_dir}/restored/${name}"; then
+            print_error "Failed to copy RocksDB snapshot entry ${name} from ${backup_dir} into restore staging ${stage_dir}."
             rm -rf -- "$stage_dir" 2>/dev/null || true
             return 1
         fi
     done
+
     for entry in "$target_dir"/* "$target_dir"/.[!.]* "$target_dir"/..?*; do
         [[ -e "$entry" || -L "$entry" ]] || continue
         name="${entry##*/}"
-        [[ "$name" != "media" ]] || continue
+        if [[ "$name" == "media" || "$name" == ".af-quarantine."* ]]; then
+            continue
+        fi
+        if [[ "$stage_parent" == "$target_dir" && "$name" == "$stage_leaf" ]]; then
+            continue
+        fi
         if ! mv -T -- "$entry" "${stage_dir}/previous/${name}"; then
             restore_failed=true
             break
         fi
+        moved_previous+=("$name")
     done
+
     if [[ "$restore_failed" != true ]]; then
         for entry in "${stage_dir}/restored"/* "${stage_dir}/restored"/.[!.]* "${stage_dir}/restored"/..?*; do
             [[ -e "$entry" || -L "$entry" ]] || continue
@@ -1544,43 +2187,97 @@ restore_tuwunel_db_from_snapshot() {
                 restore_failed=true
                 break
             fi
+            moved_restored+=("$name")
         done
     fi
+
     if [[ "$restore_failed" == true ]]; then
-        for entry in "${stage_dir}/previous"/* "${stage_dir}/previous"/.[!.]* "${stage_dir}/previous"/..?*; do
-            [[ -e "$entry" || -L "$entry" ]] || continue
-            name="${entry##*/}"
-            if [[ ! -e "${target_dir}/${name}" && ! -L "${target_dir}/${name}" ]]; then
-                mv -T -- "$entry" "${target_dir}/${name}" || true
-            fi
-        done
-        print_warn "RocksDB rollback swap failed; backup preserved at ${backup_dir} and staging retained at ${stage_dir}."
+        # Undo in reverse order: first move every restored entry back to stage/restored,
+        # then move every previous entry back to target_dir so live matches PRE-restore state.
+        if (( ${#moved_restored[@]} > 0 )); then
+            for name in "${moved_restored[@]}"; do
+                if ! mv -T -- "${target_dir}/${name}" "${stage_dir}/restored/${name}"; then
+                    undo_failed=true
+                fi
+            done
+        fi
+        if (( ${#moved_previous[@]} > 0 )); then
+            for name in "${moved_previous[@]}"; do
+                if [[ ! -e "${target_dir}/${name}" && ! -L "${target_dir}/${name}" ]]; then
+                    if ! mv -T -- "${stage_dir}/previous/${name}" "${target_dir}/${name}"; then
+                        undo_failed=true
+                    fi
+                else
+                    undo_failed=true
+                fi
+            done
+        fi
+        if [[ "$undo_failed" == true ]]; then
+            print_error "RocksDB rollback swap failed and undo was incomplete; live DB at ${target_dir} is in a MIXED state. Do NOT start ${SERVICE_NAME}; snapshot preserved at ${backup_dir} and staging retained at ${stage_dir}."
+        else
+            print_error "RocksDB rollback swap failed; undo succeeded and live DB at ${target_dir} is in its PRE-restore state. Do NOT start ${SERVICE_NAME}; snapshot preserved at ${backup_dir} and staging retained at ${stage_dir}."
+        fi
         return 1
     fi
     rm -rf -- "$stage_dir"
 }
 
+tuwunel_archive_exit_trap() {
+    local status="$1"
+    trap - EXIT INT TERM
+    set +e
+    if [[ "${INSTALL_COMMITTED:-false}" != true ]]; then
+        if [[ "${DB_SNAPSHOT_READY:-false}" == true ]]; then
+            # Write the recovery drop-in BEFORE handing control to rollback_app_archive_update
+            # so if any earlier rollback step fails and skips the hook, auto-start is blocked.
+            if ! write_recovery_required_dropin; then
+                print_error "Failed to install recovery-required drop-in ${RECOVERY_DROPIN_FILE}; stop and mask ${SERVICE_NAME}.service manually."
+            fi
+        elif [[ "${SKIPPED_DB_SNAPSHOT:-false}" == true && "${NEW_BINARY_START_ATTEMPTED:-false}" == true ]]; then
+            # New binary was started without a DB snapshot (AF_TUWUNEL_SKIP_DB_BACKUP=1):
+            # the live RocksDB schema may have been migrated, so never auto-restart the old binary.
+            if ! write_recovery_required_dropin; then
+                print_error "Failed to install recovery-required drop-in ${RECOVERY_DROPIN_FILE}; stop and mask ${SERVICE_NAME}.service manually."
+            fi
+            print_error "Update failed after starting ${SERVICE_NAME} with AF_TUWUNEL_SKIP_DB_BACKUP=1; live RocksDB may have been migrated. Refusing to restart the previous binary (see Case B in docs/tuwunel.md): roll forward to the target version or restore a matching off-host/runner backup."
+        fi
+    fi
+    rollback_app_archive_update "$status"
+}
+
 tuwunel_archive_rollback_hook() {
-    local snap=""
     if [[ -n "${STAGE_DIR:-}" && -e "$STAGE_DIR" && ! -L "$STAGE_DIR" ]]; then
         rm -rf -- "$STAGE_DIR" || true
         STAGE_DIR=""
     fi
+    if [[ "${SKIPPED_DB_SNAPSHOT:-false}" == true && "${NEW_BINARY_START_ATTEMPTED:-false}" == true ]]; then
+        if [[ ! -e "$RECOVERY_DROPIN_FILE" ]]; then
+            if ! write_recovery_required_dropin; then
+                print_error "Failed to install recovery-required drop-in ${RECOVERY_DROPIN_FILE}; stop and mask ${SERVICE_NAME}.service manually."
+            fi
+        fi
+        return 1
+    fi
     if [[ "${TAKE_DB_SNAPSHOT:-false}" == true && "${DB_SNAPSHOT_READY:-false}" == true ]]; then
         if ! restore_tuwunel_db_from_snapshot "$DB_SNAPSHOT_DIR" "$APP_DATA_DIR"; then
+            if [[ ! -e "$RECOVERY_DROPIN_FILE" ]]; then
+                if ! write_recovery_required_dropin; then
+                    print_error "Failed to install recovery-required drop-in ${RECOVERY_DROPIN_FILE}; stop and mask ${SERVICE_NAME}.service manually."
+                fi
+            fi
+            return 1
+        fi
+        # Remove the recovery drop-in and reload systemd ONLY after a successful DB restore.
+        if ! remove_recovery_required_dropin; then
+            print_error "Failed to clear recovery-required drop-in ${RECOVERY_DROPIN_FILE} after RocksDB restore."
             return 1
         fi
     fi
     # Reset systemd start-limit counters (which survive daemon-reload on systemd >= 255)
     # so rollback_app_archive_update can restart the previous binary cleanly after a crash loop.
+    # Keep data-* copies intact until rollback_app_archive_update finishes restarting the unit
+    # and removes .af-archive-pending; prune_stale_backup_data_copies cleans them on the next run.
     af_logged systemctl reset-failed "${SERVICE_NAME}.service" || true
-    # Restore succeeded: remove large RocksDB and config/token copies from this backup dir.
-    if [[ -n "${AF_ARCHIVE_BACKUP:-}" && -d "${AF_ARCHIVE_BACKUP}" && ! -L "${AF_ARCHIVE_BACKUP}" ]]; then
-        for snap in "${AF_ARCHIVE_BACKUP}"/data-*; do
-            [[ -e "$snap" || -L "$snap" ]] || continue
-            rm -rf -- "$snap" || true
-        done
-    fi
 }
 
 # Verify disk headroom and decide whether to include the RocksDB database (excluding
@@ -1602,15 +2299,22 @@ check_space_mb() {
     check_disk_space "$target" "$req_arg"
 }
 
+if PENDING_BACKUP_DIR="$(find_pending_tuwunel_backup)"; then
+    print_error "An interrupted application update needs recovery before retrying: ${PENDING_BACKUP_DIR} (see docs/tuwunel.md)."
+    exit 1
+fi
+sweep_tuwunel_restore_staging_dirs || exit 1
 prune_stale_backup_data_copies
 
 OPT_PARENT="$(dirname "$APP_INSTALL_DIR")"
 DATA_PARENT="$(dirname "$APP_DATA_DIR")"
 OPT_PROBE="$(nearest_existing_path "$OPT_PARENT")"
-DATA_PROBE="$(nearest_existing_path "$DATA_PARENT")"
+DATA_PROBE="$(nearest_existing_path "$APP_DATA_DIR")"
 
 DB_SNAPSHOT_TARGET=""
 TAKE_DB_SNAPSHOT=false
+SKIPPED_DB_SNAPSHOT=false
+NEW_BINARY_START_ATTEMPTED=false
 DB_SNAPSHOT_DIR=""
 DB_SNAPSHOT_READY=false
 if [[ ! -e "$APP_DATA_DIR" ]]; then
@@ -1624,9 +2328,10 @@ elif [[ "$SKIP_DB_BACKUP" == true ]]; then
         print_error "Insufficient disk space on ${OPT_PROBE} to stage ${APP_LABEL}."
         exit 1
     fi
+    SKIPPED_DB_SNAPSHOT=true
     print_warn "Skipping automatic RocksDB rollback snapshot for ${APP_DATA_DIR} because AF_TUWUNEL_SKIP_DB_BACKUP is enabled; ensure you have an offline backup before upgrading."
 else
-    DB_SIZE_RAW="$(LC_ALL=C du -sm --exclude="${APP_DATA_DIR%/}/media" "$APP_DATA_DIR" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+    DB_SIZE_RAW="$(LC_ALL=C du -sm --exclude="${APP_DATA_DIR%/}/media" --exclude="${APP_DATA_DIR%/}/.af-quarantine.*" "$APP_DATA_DIR" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
     if [[ ! "$DB_SIZE_RAW" =~ ^[0-9]+$ ]]; then
         print_error "Unable to determine RocksDB size for ${APP_DATA_DIR}; refusing to proceed without a rollback snapshot (set AF_TUWUNEL_SKIP_DB_BACKUP=1 after taking an offline backup)."
         exit 1
@@ -1636,6 +2341,11 @@ else
     if (( MAX_DB_BACKUP_MB == 0 || DB_SIZE_MB > MAX_DB_BACKUP_MB )); then
         print_error "RocksDB database at ${APP_DATA_DIR} (excluding media/, ${DB_SIZE_MB} MiB) exceeds the automatic rollback snapshot limit (${MAX_DB_BACKUP_MB} MiB). Take an offline backup and re-run with AF_TUWUNEL_SKIP_DB_BACKUP=1, or raise AF_TUWUNEL_MAX_DB_BACKUP_MB if sufficient disk space is available."
         exit 1
+    fi
+
+    DATA_SEPARATE_MOUNT=false
+    if is_separate_mount_dir "$APP_DATA_DIR" "$DATA_PARENT"; then
+        DATA_SEPARATE_MOUNT=true
     fi
 
     OPT_DF_LINE="$(LC_ALL=C df -Pm "$OPT_PROBE" 2>/dev/null | awk 'NR==2 { fs=$1; avail=$4; mnt=$6; for (i=7; i<=NF; i++) mnt=mnt" "$i; print fs "\t" avail "\t" mnt }' || true)"
@@ -1649,7 +2359,7 @@ else
 
     if [[ "$OPT_FS" == "$DATA_FS" || "$OPT_MNT" == "$DATA_MNT" ]]; then
         # Same filesystem holds both the pre-update backup under /opt and the rollback
-        # staging copy under /var/lib during restore (2x DB size + headroom).
+        # staging copy during restore (2x DB size + headroom).
         REQ_SHARED_MB=$(( DB_SIZE_MB * 2 + 256 ))
         if ! check_space_mb "$OPT_PROBE" "$REQ_SHARED_MB"; then
             print_error "Insufficient free disk space on ${OPT_PROBE} for RocksDB rollback snapshot and restore headroom (need ${REQ_SHARED_MB} MiB for ${DB_SIZE_MB} MiB DB on shared filesystem). Free space or take an offline backup and re-run with AF_TUWUNEL_SKIP_DB_BACKUP=1."
@@ -1668,7 +2378,11 @@ else
     fi
 
     TAKE_DB_SNAPSHOT=true
-    log_info "Pre-update RocksDB snapshot enabled (excluding media/: ${DB_SIZE_MB} MiB <= ${MAX_DB_BACKUP_MB} MiB threshold)."
+    if [[ "$DATA_SEPARATE_MOUNT" == true ]]; then
+        log_info "Pre-update RocksDB snapshot enabled on separate data mount ${APP_DATA_DIR} (excluding media/: ${DB_SIZE_MB} MiB <= ${MAX_DB_BACKUP_MB} MiB threshold; rollback restore stages inside ${APP_DATA_DIR})."
+    else
+        log_info "Pre-update RocksDB snapshot enabled (excluding media/: ${DB_SIZE_MB} MiB <= ${MAX_DB_BACKUP_MB} MiB threshold)."
+    fi
 fi
 
 safe_ensure_dir_mode "$OPT_PARENT" 0755 --if-created
@@ -1676,6 +2390,7 @@ report_progress 55 "Staging ${APP_LABEL} ${TUWUNEL_VERSION}..."
 stage_app_archive "$STAGE_DIR" "$APP_INSTALL_DIR" "tuwunel" "$APP_CONFIG_DIR" "$SERVICE_NAME" "." "$DB_SNAPSHOT_TARGET"
 STAGE_DIR=""
 AF_ARCHIVE_ROLLBACK_HOOK="tuwunel_archive_rollback_hook"
+trap 'tuwunel_archive_exit_trap $?' EXIT
 
 # Re-validate all managed paths after stage_app_archive has stopped af-tuwunel.
 validate_runtime_paths || exit 1
@@ -2410,6 +3125,7 @@ EOF
 af_logged systemctl daemon-reload
 af_logged systemctl enable "$SERVICE_NAME"
 af_logged systemctl reset-failed "${SERVICE_NAME}.service" || true
+NEW_BINARY_START_ATTEMPTED=true
 af_logged systemctl restart "$SERVICE_NAME"
 
 EFFECTIVE_CFG_PARSED="$(read_existing_tuwunel_config)"
