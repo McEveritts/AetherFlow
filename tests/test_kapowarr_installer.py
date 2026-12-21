@@ -16,6 +16,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from installer_test_helpers import replace_paths_once, stage_common_sh_into  # noqa: E402
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 
 WHEEL_CATALOG = {
@@ -1962,6 +1963,29 @@ class KapowarrInstallerTests(unittest.TestCase):
         cmds = self.read_jsonl("commands.jsonl")
         self.assertFalse(any(c["cmd"] == "systemctl" and c.get("sub") in ("start", "restart") for c in cmds))
         self.assertEqual((self.root / "opt/kapowarr/.af-version").read_text().strip(), "1.3.1")
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        # Default paths must be assigned to plain variables before parameter expansion so
+        # path-rewriting fixtures (like InstallerFixture.rewrite) isolate them instead of
+        # falling through :-/var/... to host /var/log/aetherflow, /var/lib/aetherflow, or /var/tmp.
+        install_src = (ROOT / "packages/package/install/installpackage-kapowarr").read_text(encoding="utf-8")
+        remove_src = (ROOT / "packages/package/remove/removepackage-kapowarr").read_text(encoding="utf-8")
+        for forbidden in (
+            ":-/var/log/aetherflow",
+            ":-/var/lib/aetherflow",
+            ":-/var/tmp",
+        ):
+            self.assertNotIn(forbidden, install_src)
+            self.assertNotIn(forbidden, remove_src)
+
+
+class KapowarrCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("kapowarr")
 
 
 if __name__ == "__main__":
