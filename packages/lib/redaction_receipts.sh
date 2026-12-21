@@ -1653,7 +1653,17 @@ if not isinstance(data, dict) or not isinstance(data.get("tag_name"), str) or no
         set -euo pipefail
         local tmp_dir="" page=1 page_file="" count="" rc=0
         local -a page_files=()
-        tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/af-gh-releases.XXXXXX")"
+        # Explicit check: callers often run this helper as `if ! af_github_latest_release_json ...`,
+        # which disables errexit here, and an empty tmp_dir would send page files to /page-N.json.
+        if ! tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/af-gh-releases.XXXXXX")" || [[ -z "$tmp_dir" || ! -d "$tmp_dir" ]]; then
+            msg="Failed to create a temporary directory for GitHub releases of ${repo}"
+            if declare -F print_error >/dev/null 2>&1; then
+                print_error "$msg"
+            else
+                printf 'ERROR: %s\n' "$msg" >&2
+            fi
+            exit 1
+        fi
         trap 'rm -rf -- "$tmp_dir"' EXIT
 
         while (( page <= 3 )); do
