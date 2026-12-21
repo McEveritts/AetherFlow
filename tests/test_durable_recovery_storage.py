@@ -331,6 +331,109 @@ os.execv('/usr/bin/cp', ['/usr/bin/cp', *sys.argv[1:]])
                 self.assertEqual(stat.S_IMODE(preserved[0].lstat().st_mode), 0o700)
                 self.assertIn(f"recovery backup preserved at {preserved[0]}", failed.stderr)
 
+    def test_filtered_media_state_snapshot_skips_heavy_dirs_and_retains_on_rollback(self):
+        jf_dir = self.root / "var/lib/jellyfin"
+        kept_files = (
+            "data/jellyfin.db",
+            "plugins/Plugin.dll",
+            "root/default/Movies/options.xml",
+            ".af-version",
+            "backups",
+        )
+        for rel in kept_files:
+            p = jf_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"original:{rel}")
+
+        excluded_files = (
+            "data/trickplay/ab/320-10/0.bif",
+            "data/subtitles/cd/track.sup",
+            "data/attachments/ef/font.ttf",
+            "data/keyframes/gh/index.json",
+            "data/backups/jellyfin-full.zip",
+            "data/SQLiteBackups/jellyfin.db.bak",
+            "data/transcoding-temp/seg0.ts",
+            "data/transcodes/seg1.ts",
+            ".cache/mesa_shader_cache/blob",
+            "cache/http/item",
+            "metadata/library/poster.jpg",
+            "logs/jellyfin.log",
+        )
+        orig_inodes = {}
+        for rel in excluded_files:
+            p = jf_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f"heavy:{rel}")
+            orig_inodes[rel] = p.lstat().st_ino
+
+        backup_dir = self.root / "var/backups/aetherflow-recovery/af-state-filter-test"
+        backup_dir.mkdir(parents=True, mode=0o700)
+
+        helpers = (
+            "snapshot_app_state",
+            "restore_app_state",
+            "safe_restore_path_from_backup",
+            "validate_config_paths",
+            "safe_config_python",
+            "safe_rm_rf",
+        )
+        common_stub = 'print_warn() { printf "%s\\n" "$*" >&2; }\n'
+
+        snap_res = self._run_shell(
+            common_stub + f'snapshot_app_state "{backup_dir}" "{jf_dir}"\n',
+            helpers=helpers,
+        )
+        self.assertEqual(snap_res.returncode, 0, snap_res.stderr)
+        self.assertEqual((backup_dir / "state/0.af-filtered").read_text().strip(), "media-server")
+
+        for rel in kept_files:
+            self.assertEqual((backup_dir / "state/0" / rel).read_text(), f"original:{rel}")
+        for rel in excluded_files:
+            self.assertFalse(
+                (backup_dir / "state/0" / rel).exists(),
+                f"excluded payload {rel} must not be copied into bash state snapshot",
+            )
+
+        # Mutate both kept files and excluded files, then run restore TWICE (as APT rollback does).
+        for rel in kept_files:
+            (jf_dir / rel).write_text(f"mutated:{rel}")
+        for rel in excluded_files:
+            (jf_dir / rel).write_text(f"live-updated:{rel}")
+
+        for attempt in (1, 2):
+            with self.subTest(restore_attempt=attempt):
+                restore_res = self._run_shell(
+                    common_stub + f'restore_app_state "{backup_dir}"\n',
+                    helpers=helpers,
+                )
+                self.assertEqual(restore_res.returncode, 0, restore_res.stderr)
+                for rel in kept_files:
+                    self.assertEqual((jf_dir / rel).read_text(), f"original:{rel}")
+                for rel in excluded_files:
+                    p = jf_dir / rel
+                    self.assertEqual(p.read_text(), f"live-updated:{rel}")
+                    self.assertEqual(
+                        p.lstat().st_ino,
+                        orig_inodes[rel],
+                        f"excluded payload {rel} must be retained in place via rename",
+                    )
+
+        # Conflict during retention must roll back atomically without losing excluded live payloads.
+        conflict_path = backup_dir / "state/0/data/trickplay"
+        conflict_path.mkdir(parents=True, exist_ok=True)
+        (conflict_path / "unexpected").write_text("conflict")
+        (jf_dir / "data/jellyfin.db").write_text("before-conflict")
+        conflict_res = self._run_shell(
+            common_stub + f'restore_app_state "{backup_dir}"\n',
+            helpers=helpers,
+        )
+        self.assertNotEqual(conflict_res.returncode, 0)
+        self.assertEqual((jf_dir / "data/jellyfin.db").read_text(), "before-conflict")
+        for rel in excluded_files:
+            p = jf_dir / rel
+            self.assertEqual(p.read_text(), f"live-updated:{rel}")
+            self.assertEqual(p.lstat().st_ino, orig_inodes[rel])
+
 
 if __name__ == "__main__":
     unittest.main()

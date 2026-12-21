@@ -114,6 +114,8 @@ def common_functions(*names):
                                      'apache_app_quiesce_for_rollback', 'apache_app_activate_vhost',
                                      'apache_app_resume_after_rollback',
                                      'validate_config_paths', 'safe_config_python')))
+    if any(n in names for n in ('snapshot_app_state', 'safe_restore_path_from_backup', 'restore_app_state', 'snapshot_state_dirs', 'restore_state_snapshot')):
+        names = tuple(dict.fromkeys((*names, 'af_state_snapshot_filter_for_path', 'af_filtered_state_snapshot_op')))
     if 'begin_state_transaction' in names or 'apt-get' in names or 'rollback_apt_packages' in names:
         names = tuple(dict.fromkeys((*names, 'installed_apt_package_version', 'apt_reinstall_marker_path',
                                      'record_apt_package_for_rollback', 'prepare_apt_package_transaction',
