@@ -93,24 +93,50 @@ ensure_local_postgresql_ready_for_purge() {
 }
 
 check_bitmagnet_systemd_dropins_for_purge() {
-    local dropin_dir err_out=""
-    for dropin_dir in \
+    local dropin_paths_raw="" err_out=""
+    if command -v systemctl >/dev/null 2>&1; then
+        local _sys_env_line="" _sys_env_key=""
+        while IFS= read -r _sys_env_line; do
+            [[ "$_sys_env_line" == *=* ]] || continue
+            _sys_env_key="${_sys_env_line%%=*}"
+            case "${_sys_env_key^^}" in
+                POSTGRES_*|PG*|EXTRA_CONFIG_FILES|XDG_CONFIG_HOME)
+                    print_error "Refusing purge due to systemd manager environment variable '${_sys_env_key}' (from systemctl show-environment); unset it with 'systemctl unset-environment ${_sys_env_key}' before purging."
+                    return 1
+                    ;;
+            esac
+        done < <(LC_ALL=C systemctl show-environment 2>/dev/null || true)
+
+        local _show_line=""
+        while IFS= read -r _show_line; do
+            if [[ "$_show_line" == DropInPaths=* ]]; then
+                dropin_paths_raw="${_show_line#DropInPaths=}"
+                break
+            fi
+        done < <(LC_ALL=C systemctl show -p DropInPaths "${SERVICE_NAME}.service" 2>/dev/null || true)
+    fi
+
+    if ! err_out="$(python3 -I - "$CONFIG_FILE" "$APP_DATA_DIR" "$dropin_paths_raw" "${SERVICE_NAME}.service.d" \
         "/etc/systemd/system/${SERVICE_NAME}.service.d" \
         "/run/systemd/system/${SERVICE_NAME}.service.d" \
+        "/usr/local/lib/systemd/system/${SERVICE_NAME}.service.d" \
         "/usr/lib/systemd/system/${SERVICE_NAME}.service.d" \
-        "/lib/systemd/system/${SERVICE_NAME}.service.d"; do
-        if [[ ! -e "$dropin_dir" && ! -L "$dropin_dir" ]]; then
-            continue
-        fi
-        if [[ -L "$dropin_dir" || ! -d "$dropin_dir" ]]; then
-            print_error "Refusing purge due to unsafe systemd drop-in directory: ${dropin_dir}"
-            return 1
-        fi
-        if ! err_out="$(python3 -I - "$dropin_dir" "$CONFIG_FILE" "$APP_DATA_DIR" <<'PYEOF' 2>&1
-import os, stat, sys
+        "/lib/systemd/system/${SERVICE_NAME}.service.d" <<'PYEOF' 2>&1
+import os, shlex, stat, sys
 
-dropin_dir, expected_env_file, expected_data_dir = sys.argv[1:4]
-forbidden_keys = {"Environment", "EnvironmentFile", "PassEnvironment", "UnsetEnvironment", "WorkingDirectory"}
+expected_env_file, expected_data_dir, dropin_paths_raw, unit_dropin_dirname = sys.argv[1:5]
+dropin_dirs = sys.argv[5:]
+strict_forbidden_keys = {"Environment", "EnvironmentFile", "PassEnvironment", "UnsetEnvironment", "WorkingDirectory"}
+
+def is_sensitive_env_var(name):
+    u = name.strip().upper()
+    return (
+        u.startswith("POSTGRES_")
+        or u.startswith("PG")
+        or u.startswith("HTTP_SERVER_")
+        or u.startswith("DHT_")
+        or u in ("EXTRA_CONFIG_FILES", "XDG_CONFIG_HOME")
+    )
 
 def iter_logical_lines(text):
     buf = ""
@@ -126,44 +152,39 @@ def iter_logical_lines(text):
     if buf:
         yield buf
 
-try:
-    dfd = os.open(dropin_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-except OSError:
-    sys.stderr.write(f"Unable to open systemd drop-in directory safely; purge refused: {dropin_dir}\n")
-    sys.exit(1)
-
-try:
-    for name in sorted(os.listdir(dfd)):
-        if not name.endswith(".conf"):
+def inspect_conf_fd(dfd, name, conf_path, seen_inodes, strict):
+    try:
+        st = os.lstat(name, dir_fd=dfd)
+    except OSError:
+        sys.stderr.write(f"Unable to inspect systemd drop-in; purge refused: {conf_path}\n")
+        sys.exit(1)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        sys.stderr.write(f"Refusing purge due to non-regular or symlinked systemd drop-in: {conf_path}\n")
+        sys.exit(1)
+    inode_key = (st.st_dev, st.st_ino)
+    if inode_key in seen_inodes:
+        return
+    seen_inodes.add(inode_key)
+    try:
+        ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        with os.fdopen(ffd, "rb") as fh:
+            raw = fh.read(262145)
+    except OSError:
+        sys.stderr.write(f"Unable to read systemd drop-in; purge refused: {conf_path}\n")
+        sys.exit(1)
+    if len(raw) > 262144:
+        sys.stderr.write(f"Refusing purge due to oversized systemd drop-in: {conf_path}\n")
+        sys.exit(1)
+    text = raw.decode("utf-8", errors="replace")
+    for line in iter_logical_lines(text):
+        s = line.strip()
+        if not s or s.startswith(("#", ";", "[")) or "=" not in s:
             continue
-        conf_path = os.path.join(dropin_dir, name)
-        try:
-            st = os.lstat(name, dir_fd=dfd)
-        except OSError:
-            sys.stderr.write(f"Unable to inspect systemd drop-in; purge refused: {conf_path}\n")
-            sys.exit(1)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            sys.stderr.write(f"Refusing purge due to non-regular or symlinked systemd drop-in: {conf_path}\n")
-            sys.exit(1)
-        try:
-            ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
-            with os.fdopen(ffd, "rb") as fh:
-                raw = fh.read(262145)
-        except OSError:
-            sys.stderr.write(f"Unable to read systemd drop-in; purge refused: {conf_path}\n")
-            sys.exit(1)
-        if len(raw) > 262144:
-            sys.stderr.write(f"Refusing purge due to oversized systemd drop-in: {conf_path}\n")
-            sys.exit(1)
-        text = raw.decode("utf-8", errors="replace")
-        for line in iter_logical_lines(text):
-            s = line.strip()
-            if not s or s.startswith(("#", ";", "[")) or "=" not in s:
-                continue
-            k, v = s.split("=", 1)
-            key = k.strip()
-            val = v.strip()
-            if key not in forbidden_keys:
+        k, v = s.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if strict:
+            if key not in strict_forbidden_keys:
                 continue
             if key == "EnvironmentFile" and val in (expected_env_file, f"-{expected_env_file}"):
                 continue
@@ -176,14 +197,89 @@ try:
                 "remove custom drop-in overrides before purging.\n"
             )
             sys.exit(1)
-finally:
-    os.close(dfd)
+        else:
+            if key == "EnvironmentFile":
+                sys.stderr.write(
+                    f"Refusing purge due to systemd drop-in {conf_path} that sets 'EnvironmentFile='; "
+                    "remove custom drop-in overrides before purging.\n"
+                )
+                sys.exit(1)
+            if key in ("Environment", "PassEnvironment", "UnsetEnvironment"):
+                if not val:
+                    continue
+                try:
+                    tokens = shlex.split(val, posix=True)
+                except ValueError:
+                    sys.stderr.write(
+                        f"Refusing purge due to systemd drop-in {conf_path} with unparseable '{key}=' directive.\n"
+                    )
+                    sys.exit(1)
+                for tok in tokens:
+                    var_name = tok.split("=", 1)[0].strip()
+                    if is_sensitive_env_var(var_name):
+                        sys.stderr.write(
+                            f"Refusing purge due to systemd drop-in {conf_path} that overrides bitmagnet variable '{var_name}' via '{key}='; "
+                            "remove custom drop-in overrides before purging.\n"
+                        )
+                        sys.exit(1)
+
+seen_inodes = set()
+
+for dropin_dir in dropin_dirs:
+    if not os.path.lexists(dropin_dir):
+        continue
+    try:
+        dir_st = os.lstat(dropin_dir)
+    except OSError:
+        sys.stderr.write(f"Unable to inspect systemd drop-in directory; purge refused: {dropin_dir}\n")
+        sys.exit(1)
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        sys.stderr.write(f"Refusing purge due to unsafe systemd drop-in directory: {dropin_dir}\n")
+        sys.exit(1)
+    try:
+        dfd = os.open(dropin_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        sys.stderr.write(f"Unable to open systemd drop-in directory safely; purge refused: {dropin_dir}\n")
+        sys.exit(1)
+    try:
+        for name in sorted(os.listdir(dfd)):
+            if not name.endswith(".conf"):
+                continue
+            inspect_conf_fd(dfd, name, os.path.join(dropin_dir, name), seen_inodes, strict=True)
+    finally:
+        os.close(dfd)
+
+for conf_path in dropin_paths_raw.split():
+    if not conf_path.startswith("/") or ".." in conf_path.split("/"):
+        sys.stderr.write(f"Refusing purge due to unsafe systemd DropInPaths entry: {conf_path}\n")
+        sys.exit(1)
+    parent = os.path.dirname(conf_path) or "/"
+    name = os.path.basename(conf_path)
+    if not name:
+        continue
+    try:
+        p_st = os.lstat(parent)
+    except OSError:
+        sys.stderr.write(f"Unable to inspect systemd DropInPaths parent directory; purge refused: {parent}\n")
+        sys.exit(1)
+    if stat.S_ISLNK(p_st.st_mode) or not stat.S_ISDIR(p_st.st_mode):
+        sys.stderr.write(f"Refusing purge due to unsafe systemd DropInPaths parent directory: {parent}\n")
+        sys.exit(1)
+    try:
+        dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        sys.stderr.write(f"Unable to open systemd DropInPaths directory safely; purge refused: {parent}\n")
+        sys.exit(1)
+    try:
+        is_unit_dropin = (os.path.basename(parent) == unit_dropin_dirname)
+        inspect_conf_fd(dfd, name, conf_path, seen_inodes, strict=is_unit_dropin)
+    finally:
+        os.close(dfd)
 PYEOF
-        )"; then
-            print_error "${err_out:-Refusing purge due to unsupported systemd drop-in under ${dropin_dir}.}"
-            return 1
-        fi
-    done
+    )"; then
+        print_error "${err_out:-Refusing purge due to unsupported systemd drop-in for ${SERVICE_NAME}.service.}"
+        return 1
+    fi
 }
 
 check_bitmagnet_yaml_configs_for_purge() {
@@ -355,7 +451,7 @@ try:
         if env_key.upper().startswith("PG"):
             raise ValueError(f"Refusing libpq override key '{env_key}' in bitmagnet configuration; purge refused")
 
-    if "POSTGRES_HOST" in values and not values["POSTGRES_HOST"].strip():
+    if "POSTGRES_HOST" in values and not values["POSTGRES_HOST"].strip() and not values.get("POSTGRES_DSN", ""):
         raise ValueError("Empty POSTGRES_HOST in bitmagnet configuration; purge refused")
 
     for forbidden_tls in ("POSTGRES_SSL_CERT_PATH", "POSTGRES_SSL_KEY_PATH", "POSTGRES_SSL_ROOT_CERT_PATH"):
@@ -398,7 +494,7 @@ try:
                 if qk == "sslmode":
                     sslmode = qv
                 elif qk == "host":
-                    if host and host != qv:
+                    if host and host.lower() != qv.lower():
                         raise ValueError("Ambiguous host override in POSTGRES_DSN; purge refused")
                     host = qv
                 elif qk == "port":
@@ -455,6 +551,7 @@ try:
         raise ValueError("Invalid bitmagnet database port; purge refused")
     if not password:
         raise ValueError("bitmagnet configuration without POSTGRES_PASSWORD; purge refused")
+    warnings = []
     if dsn:
         split_checks = (
             ("POSTGRES_HOST", host),
@@ -464,18 +561,29 @@ try:
             ("POSTGRES_PASSWORD", password),
             ("POSTGRES_SSL_MODE", sslmode),
         )
+        mismatched_keys = []
         for skey, expected_val in split_checks:
             if skey in values:
                 sval = values[skey].strip() if skey != "POSTGRES_PASSWORD" else values[skey]
-                if skey == "POSTGRES_HOST" and ":" in sval:
-                    bare_s = sval[1:-1] if (sval.startswith("[") and sval.endswith("]")) else sval
-                    try:
-                        sval = str(ipaddress.ip_address(bare_s))
-                    except ValueError:
-                        pass
-                if sval != expected_val:
-                    raise ValueError(f"Conflicting {skey} and POSTGRES_DSN in bitmagnet configuration; purge refused")
-    if host not in ("127.0.0.1", "localhost", "::1") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dbname) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", username):
+                if skey == "POSTGRES_HOST":
+                    if ":" in sval:
+                        bare_s = sval[1:-1] if (sval.startswith("[") and sval.endswith("]")) else sval
+                        try:
+                            sval = str(ipaddress.ip_address(bare_s))
+                        except ValueError:
+                            pass
+                    if sval.lower() != expected_val.lower():
+                        mismatched_keys.append(skey)
+                elif sval != expected_val:
+                    mismatched_keys.append(skey)
+        if mismatched_keys:
+            warnings.append(
+                "bitmagnet.env sets both POSTGRES_DSN and conflicting split variable(s) ("
+                + ", ".join(mismatched_keys)
+                + "); bitmagnet ignores split POSTGRES_* fields when POSTGRES_DSN is set."
+            )
+    host_norm = host.lower()
+    if host_norm not in ("127.0.0.1", "localhost", "::1") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dbname) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", username):
         raise ValueError("Configured bitmagnet database is not a local installer-owned database; purge refused")
 
     expected = {
@@ -483,7 +591,7 @@ try:
         "application": "bitmagnet",
         "backend": "postgres",
         "database": dbname,
-        "host": host,
+        "host": host_norm,
         "port": port,
         "username": username,
         "password_sha256": hashlib.sha256(password.encode("utf-8")).hexdigest(),
@@ -498,12 +606,18 @@ try:
         if owner.metadata.st_uid != os.geteuid() or stat.S_IMODE(owner.metadata.st_mode) & 0o077:
             raise ValueError("bitmagnet database ownership file permissions are not trusted; purge refused")
         record = json.loads(owner.read_text())
-        if record != expected:
+        if isinstance(record, dict) and isinstance(record.get("host"), str):
+            record_cmp = dict(record)
+            record_cmp["host"] = record_cmp["host"].lower()
+        else:
+            record_cmp = record
+        if record_cmp != expected:
             raise ValueError("Configured bitmagnet database does not match installer ownership; purge refused")
 
     print(record["database"])
     print(record["username"])
     print(record["port"])
+    print(" ".join(warnings))
 except (ValueError, json.JSONDecodeError) as exc:
     fail(str(exc))
 PYEOF
@@ -603,7 +717,12 @@ if [[ "${DELETE_DATA:-false}" == "true" ]]; then
         PURGE_DB_NAME="${_bm_own_fields[0]:-}"
         PURGE_DB_USER="${_bm_own_fields[1]:-}"
         PURGE_DB_PORT="${_bm_own_fields[2]:-5432}"
+        PURGE_ENV_WARN="${_bm_own_fields[3]:-}"
         unset _bm_own_fields VERIFIED_OWNERSHIP
+        if [[ -n "$PURGE_ENV_WARN" ]]; then
+            print_warn "$PURGE_ENV_WARN"
+        fi
+        unset PURGE_ENV_WARN
 
         if [[ ! "$PURGE_DB_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || ! "$PURGE_DB_USER" =~ ^[A-Za-z_][A-Za-z0-9_]*$ || ! "$PURGE_DB_PORT" =~ ^[0-9]+$ ]] || (( 10#$PURGE_DB_PORT < 1 || 10#$PURGE_DB_PORT > 65535 )); then
             print_error "Invalid verified bitmagnet PostgreSQL ownership metadata; purge refused."
@@ -707,6 +826,12 @@ if [[ "${DELETE_DATA:-false}" == "true" ]]; then
     report_progress 80 "Purging bitmagnet configuration and persistent state..."
     purge_app_archive_backups "${SERVICE_NAME}" "/opt/bitmagnet"
     purge_app_archive_backups "${PACKAGE_NAME}" "/opt/bitmagnet"
+    for _prebackup_dir in /opt/.bitmagnet-prebackup.*; do
+        if [[ -d "$_prebackup_dir" && ! -L "$_prebackup_dir" ]]; then
+            safe_rm_rf "$_prebackup_dir"
+        fi
+    done
+    unset _prebackup_dir
     safe_rm_rf /var/lib/bitmagnet
     safe_rm_rf /etc/bitmagnet
     if [[ "${BITMAGNET_DB_PURGED:-false}" == true ]]; then
