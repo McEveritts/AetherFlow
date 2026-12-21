@@ -23,8 +23,11 @@ APP_USER="tuwunel"
 APP_INSTALL_DIR="/opt/tuwunel"
 APP_DATA_DIR="/var/lib/tuwunel"
 APP_CONFIG_DIR="/etc/tuwunel"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+printf -v RUN_START_EPOCH '%(%s)T' -1
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -46,11 +49,414 @@ purge_systemd_unit "$SERVICE_NAME"
 report_progress 60 "Removing ${APP_LABEL} binaries..."
 safe_rm_rf "$APP_INSTALL_DIR"
 
+# Remove leftover root-owned non-symlink restore staging directories (data, config, install,
+# unit) and stale 0700 .af-tuwunel-dom.* scratch dirs older than this run, logging each removal.
+sweep_tuwunel_restore_staging_dirs() {
+    local data_parent="" config_parent="" install_parent="" unit_parent=""
+    local data_base="" config_base="" install_base="" unit_base=""
+    local swept="" tag="" item="" detail=""
+    data_parent="$(dirname "$APP_DATA_DIR")"
+    config_parent="$(dirname "$APP_CONFIG_DIR")"
+    install_parent="$(dirname "$APP_INSTALL_DIR")"
+    unit_parent="$(dirname "$UNIT_PATH")"
+    data_base="$(basename "$APP_DATA_DIR")"
+    config_base="$(basename "$APP_CONFIG_DIR")"
+    install_base="$(basename "$APP_INSTALL_DIR")"
+    unit_base="$(basename "$UNIT_PATH")"
+    swept="$(python3 -I - \
+        "$data_parent" "$APP_DATA_DIR" "$config_parent" "$install_parent" "$unit_parent" \
+        "$data_base" "$config_base" "$install_base" "$unit_base" "$RUN_START_EPOCH" "$SERVICE_NAME" <<'PYEOF'
+import os, pathlib, re, stat, sys
+
+(
+    data_parent,
+    data_dir,
+    config_parent,
+    install_parent,
+    unit_parent,
+    data_base,
+    config_base,
+    install_base,
+    unit_base,
+    run_start_s,
+    expected_service,
+) = sys.argv[1:12]
+run_start_epoch = float(run_start_s)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+is_root = os.geteuid() == 0
+expected_uid = 0 if is_root else os.geteuid()
+
+def open_dir_nofollow(dir_str):
+    p = pathlib.PurePosixPath(os.path.abspath(dir_str))
+    if not p.is_absolute() or ".." in p.parts:
+        return -1
+    try:
+        cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    except OSError:
+        return -1
+    try:
+        for part in p.parts[1:]:
+            nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        return -1
+
+def is_trusted_root_dir(dir_str, allow_sticky):
+    dp = pathlib.PurePosixPath(os.path.abspath(dir_str))
+    if not dp.is_absolute() or ".." in dp.parts:
+        return False
+    cur_p = pathlib.Path("/")
+    for part in dp.parts:
+        cur_p = pathlib.Path("/") if part == "/" else cur_p / part
+        try:
+            cst = os.lstat(cur_p)
+        except OSError:
+            return False
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode) or cst.st_uid != 0:
+            return False
+        writable = (cst.st_mode & 0o022) != 0
+        sticky = (cst.st_mode & getattr(stat, "S_ISVTX", 0o1000)) != 0
+        if writable and not (allow_sticky and sticky):
+            return False
+    return True
+
+def db_stage_has_valid_marker(parent_fd, name):
+    try:
+        cfd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+    except OSError:
+        return False
+    try:
+        try:
+            mst = os.lstat(".af-db-restore-stage", dir_fd=cfd)
+        except OSError:
+            return False
+        if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode) or mst.st_uid != expected_uid:
+            return False
+        mfd = os.open(".af-db-restore-stage", os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cfd)
+        try:
+            fst = os.fstat(mfd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_uid != expected_uid:
+                return False
+            val = os.read(mfd, 128).decode("utf-8", errors="replace").strip()
+            return val == expected_service
+        finally:
+            os.close(mfd)
+    except OSError:
+        return False
+    finally:
+        os.close(cfd)
+
+def rmtree_at(parent_fd, name):
+    child_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+    try:
+        for entry in os.listdir(child_fd):
+            try:
+                est = os.lstat(entry, dir_fd=child_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                rmtree_at(child_fd, entry)
+            else:
+                os.unlink(entry, dir_fd=child_fd)
+    finally:
+        os.close(child_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+db_stage_re = re.compile(rf"^\.{re.escape(data_base)}\.af-db-restore\.[A-Za-z0-9_-]{{6,32}}$")
+cfg_stage_re = re.compile(rf"^\.{re.escape(config_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
+install_stage_re = re.compile(rf"^\.{re.escape(install_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
+unit_stage_re = re.compile(rf"^\.{re.escape(unit_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
+dom_scratch_re = re.compile(r"^\.af-tuwunel-dom\.[0-9]{1,10}\.[0-9a-f]{32}$")
+
+targets = [
+    (data_parent, db_stage_re, "db_stage"),
+    (data_dir, db_stage_re, "db_stage"),
+    (config_parent, cfg_stage_re, "other_stage"),
+    (install_parent, install_stage_re, "other_stage"),
+    (unit_parent, unit_stage_re, "other_stage"),
+]
+
+if is_root:
+    scratch_roots = ("/var/tmp", "/tmp", "/run")
+else:
+    job_root = os.environ.get("AF_JOB_SCRATCH_ROOT", "")
+    tmp_root = os.environ.get("TMPDIR", "")
+    if job_root:
+        scratch_roots = tuple(d for d in (job_root, tmp_root) if d)
+    else:
+        scratch_roots = ("/var/tmp", "/tmp")
+
+seen_scratch = set()
+for sroot in scratch_roots:
+    if not sroot or sroot in seen_scratch:
+        continue
+    seen_scratch.add(sroot)
+    if is_root and not is_trusted_root_dir(sroot, allow_sticky=True):
+        continue
+    targets.append((sroot, dom_scratch_re, "dom_scratch"))
+
+for parent_dir, pattern, kind in targets:
+    if not parent_dir or not os.path.lexists(parent_dir):
+        continue
+    pfd = open_dir_nofollow(parent_dir)
+    if pfd < 0:
+        continue
+    try:
+        for name in sorted(os.listdir(pfd)):
+            if not pattern.fullmatch(name):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=pfd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid != expected_uid:
+                continue
+            full_path = os.path.join(parent_dir, name)
+            if kind == "db_stage":
+                if not db_stage_has_valid_marker(pfd, name):
+                    print(f"SKIP\t{full_path}\tmissing or invalid staging marker")
+                    continue
+            elif kind == "dom_scratch":
+                if stat.S_IMODE(st.st_mode) != 0o700:
+                    continue
+                if st.st_mtime >= run_start_epoch:
+                    continue
+            try:
+                rmtree_at(pfd, name)
+                print(f"REMOVED\t{full_path}")
+            except OSError as exc:
+                print(f"WARN\t{full_path}\t{exc}")
+    finally:
+        os.close(pfd)
+PYEOF
+    )" || true
+    while IFS=$'\t' read -r tag item detail; do
+        [[ -n "$tag" && -n "$item" ]] || continue
+        if [[ "$tag" == "REMOVED" ]]; then
+            log_info "Removed leftover Tuwunel staging/scratch directory: ${item}"
+        elif [[ "$tag" == "SKIP" ]]; then
+            log_warn "Skipping unverified staging directory ${item} (${detail:-missing marker}); remove manually if obsolete."
+        elif [[ "$tag" == "WARN" ]]; then
+            log_warn "Unable to remove leftover Tuwunel staging/scratch directory ${item}: ${detail:-error}"
+        fi
+    done <<< "$swept"
+}
+
+is_tuwunel_mount_point() {
+    local target_dir="$1" parent_dir="" target_dev="" parent_dev="" target_mnt="" parent_mnt=""
+    [[ -d "$target_dir" && ! -L "$target_dir" ]] || return 1
+    parent_dir="$(dirname "$target_dir")"
+    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$target_dir" 2>/dev/null; then
+        return 0
+    fi
+    target_mnt="$(LC_ALL=C stat -c '%m' "$target_dir" 2>/dev/null || true)"
+    parent_mnt="$(LC_ALL=C stat -c '%m' "$parent_dir" 2>/dev/null || true)"
+    if [[ -n "$target_mnt" && -n "$parent_mnt" && "$target_mnt" != "$parent_mnt" ]]; then
+        return 0
+    fi
+    if command -v findmnt >/dev/null 2>&1; then
+        target_mnt="$(LC_ALL=C findmnt -no TARGET -T "$target_dir" 2>/dev/null || true)"
+        parent_mnt="$(LC_ALL=C findmnt -no TARGET -T "$parent_dir" 2>/dev/null || true)"
+        if [[ -n "$target_mnt" && -n "$parent_mnt" && "$target_mnt" != "$parent_mnt" ]]; then
+            return 0
+        fi
+    fi
+    target_dev="$(LC_ALL=C stat -c '%d' "$target_dir" 2>/dev/null || true)"
+    parent_dev="$(LC_ALL=C stat -c '%d' "$parent_dir" 2>/dev/null || true)"
+    if [[ -n "$target_dev" && -n "$parent_dev" && "$target_dev" != "$parent_dev" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# Empty a mount-point data directory safely via O_NOFOLLOW directory descriptors without
+# following symlinks, crossing into nested mounts, or removing the mount point itself.
+purge_mountpoint_contents() {
+    local target_dir="${1%/}" warn_out="" line=""
+    case "$target_dir" in
+        ""|/|/etc|/opt|/srv|/var|/var/lib|/var/www|/home|/usr|/data)
+            print_error "Refusing to empty shared root directory: ${target_dir}"
+            return 1
+            ;;
+    esac
+    validate_config_paths "$(dirname "$target_dir")/.af-remove-check" || return 1
+    warn_out="$(python3 -I - "$target_dir" <<'PYEOF'
+import errno, os, pathlib, stat, sys
+
+target = sys.argv[1]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(os.path.abspath(target))
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(f"Unsafe target directory: {target}")
+
+def load_mountinfo_paths():
+    mounts = set()
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split(" ")
+                if len(parts) >= 5:
+                    raw = parts[4]
+                    # Decode octal escapes (\040 -> space, etc.)
+                    out = []
+                    i = 0
+                    ln = len(raw)
+                    while i < ln:
+                        if raw[i] == "\\" and i + 3 < ln and all("0" <= c <= "7" for c in raw[i+1:i+4]):
+                            out.append(chr(int(raw[i+1:i+4], 8)))
+                            i += 4
+                        else:
+                            out.append(raw[i])
+                            i += 1
+                    mounts.add("".join(out).rstrip("/") or "/")
+    except OSError as exc:
+        return None, str(exc)
+    return mounts, None
+
+mount_paths, mount_err = load_mountinfo_paths()
+if mount_paths is None:
+    print(
+        f"Cannot read /proc/self/mountinfo ({mount_err}); {target} is a mount point — "
+        "keeping its contents rather than walking without mount-table protection."
+    )
+    raise SystemExit(0)
+
+root_norm = str(p).rstrip("/")
+
+cur_fd = -1
+try:
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    for part in p.parts[1:]:
+        nxt_fd = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt_fd
+    root_st = os.fstat(cur_fd)
+    if not stat.S_ISDIR(root_st.st_mode):
+        print(f"{target} is a mount point but not a directory; keeping it untouched.")
+        raise SystemExit(0)
+    root_dev = root_st.st_dev
+
+    def empty_dir(dfd, cur_path):
+        kept_any = False
+        try:
+            names = sorted(os.listdir(dfd))
+        except OSError as exc:
+            print(f"Unable to list directory inside {target}: {cur_path} ({exc})")
+            return True
+        for name in names:
+            child_path = f"{cur_path}/{name}"
+            try:
+                est = os.lstat(name, dir_fd=dfd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                print(f"Unable to inspect entry inside {target}: {child_path} ({exc})")
+                kept_any = True
+                continue
+            if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
+                if not stat.S_ISLNK(est.st_mode) and (est.st_dev != root_dev or child_path in mount_paths):
+                    print(f"Skipping nested mount point inside {target}: {child_path}")
+                    kept_any = True
+                    continue
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.EBUSY:
+                        print(f"Retaining busy or nested mount entry inside {target}: {child_path} ({exc})")
+                    else:
+                        print(f"Unable to unlink entry inside {target}: {child_path} ({exc})")
+                    kept_any = True
+                continue
+            if est.st_dev != root_dev or child_path in mount_paths:
+                print(f"Skipping nested mount point inside {target}: {child_path}")
+                kept_any = True
+                continue
+            try:
+                sub_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dfd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                print(f"Unable to open directory inside {target}: {child_path} ({exc})")
+                kept_any = True
+                continue
+            try:
+                try:
+                    sub_st = os.fstat(sub_fd)
+                except OSError as exc:
+                    print(f"Unable to inspect directory inside {target}: {child_path} ({exc})")
+                    kept_any = True
+                    continue
+                if sub_st.st_dev != root_dev:
+                    print(f"Skipping nested mount point inside {target}: {child_path}")
+                    kept_any = True
+                    continue
+                sub_kept = empty_dir(sub_fd, child_path)
+            finally:
+                os.close(sub_fd)
+            if sub_kept:
+                kept_any = True
+                continue
+            try:
+                os.rmdir(name, dir_fd=dfd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.EBUSY, errno.ENOTEMPTY):
+                    print(f"Retaining busy or nested mount directory inside {target}: {child_path} ({exc})")
+                else:
+                    print(f"Unable to remove directory inside {target}: {child_path} ({exc})")
+                kept_any = True
+        return kept_any
+
+    kept = empty_dir(cur_fd, root_norm)
+    if kept:
+        print(
+            f"{target} is a mount point; emptied removable contents while retaining "
+            "nested mounts or busy/unremovable entries and kept the mount point directory."
+        )
+    else:
+        print(
+            f"{target} is a mount point; emptied its contents without crossing into "
+            "nested mounts and kept the mount point directory."
+        )
+except OSError as exc:
+    print(f"Unable to open mount point {target} ({exc}); keeping its contents.")
+finally:
+    if cur_fd >= 0:
+        os.close(cur_fd)
+PYEOF
+    )" || return $?
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        print_warn "$line"
+    done <<< "$warn_out"
+}
+
 if [[ "${DELETE_DATA:-false}" == true ]]; then
     report_progress 80 "Purging ${APP_LABEL} database, configuration, backups, and service account..."
     purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"
     purge_app_archive_backups "$PACKAGE_NAME" "$APP_INSTALL_DIR"
-    safe_rm_rf "$APP_DATA_DIR"
+    sweep_tuwunel_restore_staging_dirs
+    if is_tuwunel_mount_point "$APP_DATA_DIR"; then
+        if ! purge_mountpoint_contents "$APP_DATA_DIR"; then
+            print_warn "${APP_DATA_DIR} is a mount point; encountered an error while emptying its contents — continuing removal of configuration, service account, and lock."
+        fi
+    else
+        safe_rm_rf "$APP_DATA_DIR"
+    fi
     safe_rm_rf "$APP_CONFIG_DIR"
     purge_system_user "$APP_USER"
 fi

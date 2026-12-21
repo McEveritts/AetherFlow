@@ -15,6 +15,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from installer_test_helpers import replace_paths_once, stage_common_sh_into
+import test_marketplace_catalog_lifecycle_matrix as matrix
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +50,7 @@ case "$CMD" in
         for _arg in "$@"; do
             case "$_arg" in
                 --exclude=*/media) excluded_media=1 ;;
+                -*) ;;
                 *) target="$_arg" ;;
             esac
         done
@@ -69,8 +71,11 @@ case "$CMD" in
             esac
         done
         data_prefix="${ROOT}/var/lib"
+        data_dir_exact="${ROOT}/var/lib/tuwunel"
         is_data=0
+        is_data_dir=0
         case "$target" in
+            "$data_dir_exact"|"$data_dir_exact"/*) is_data=1; is_data_dir=1 ;;
             "$data_prefix"|"$data_prefix"/*) is_data=1 ;;
         esac
         opt_fs="${AF_TEST_DF_OPT_FS:-/dev/mock-root}"
@@ -80,7 +85,11 @@ case "$CMD" in
         data_mnt="${AF_TEST_DF_DATA_MNT:-$opt_mnt}"
         data_mb="${AF_TEST_DF_DATA_MB:-$opt_mb}"
         inodes="${AF_TEST_DF_INODES:-500000}"
-        if [ "$is_data" -eq 1 ]; then
+        if [ "$is_data_dir" -eq 1 ] && [ -n "${AF_TEST_DF_DATA_DIR_FS:-}" ]; then
+            fs="$AF_TEST_DF_DATA_DIR_FS"
+            mnt="${AF_TEST_DF_DATA_DIR_MNT:-/var/lib/tuwunel}"
+            avail_mb="${AF_TEST_DF_DATA_DIR_MB:-$data_mb}"
+        elif [ "$is_data" -eq 1 ]; then
             fs="$data_fs"; mnt="$data_mnt"; avail_mb="$data_mb"
         else
             fs="$opt_fs"; mnt="$opt_mnt"; avail_mb="$opt_mb"
@@ -207,6 +216,15 @@ case "$CMD" in
                 exit 0
                 ;;
             restart)
+                if [ "${AF_TEST_FAIL_RESTART_N:-0}" != "0" ]; then
+                    _rcnt="$(cat "$ROOT/.mock-restart-count" 2>/dev/null || printf '0')"
+                    _rcnt=$((_rcnt + 1))
+                    printf '%s\n' "$_rcnt" > "$ROOT/.mock-restart-count"
+                    if [ "$_rcnt" = "$AF_TEST_FAIL_RESTART_N" ]; then
+                        printf 'mock systemctl: failing restart #%s for %s\n' "$_rcnt" "$unit" >&2
+                        exit 1
+                    fi
+                fi
                 grep -Fxq -- "$unit" "$run_f" || printf '%s\n' "$unit" >> "$run_f"
                 if [ "${AF_TEST_MUTATE_DB_ON_RESTART:-0}" = "1" ] && [ "$unit" = "af-tuwunel.service" ]; then
                     if [ ! -e "$ROOT/.mock-db-mutated" ]; then
@@ -632,7 +650,7 @@ class TuwunelInstallerTests(unittest.TestCase):
         self.gpg_key_sha256 = key_sha
         return key_sha
 
-    def run_script(self, kind="install", **extra_env):
+    def run_script(self, kind="install", extra_path_map=(), **extra_env):
         src_path = ROOT / f"packages/package/{kind}/{kind}package-tuwunel"
         path_map = [
             ("/opt/AetherFlow/current/packages/common.sh", str(self.root / "opt/AetherFlow/packages/common.sh")),
@@ -651,6 +669,7 @@ class TuwunelInstallerTests(unittest.TestCase):
             ("/var/log/aetherflow", str(self.root / "var/log/aetherflow")),
             ("/var/tmp", str(self.root / "var/tmp")),
             ("/install", str(self.root / "install")),
+            *extra_path_map,
         ]
         rebased = replace_paths_once(src_path.read_text(encoding="utf-8"), path_map)
         script_path = self.root / f"{kind}package-tuwunel"
@@ -715,6 +734,67 @@ class TuwunelInstallerTests(unittest.TestCase):
 
     def combined_output(self, result):
         return result.stdout + "\n" + result.stderr + "\n" + self.install_log()
+
+    def _doc_heredoc(self, header):
+        import re
+
+        doc = (ROOT / "docs/tuwunel.md").read_text(encoding="utf-8")
+        sec = doc[doc.index(header):]
+        match = re.search(r"<<'EOF'\n(.*?)\nEOF", sec, re.DOTALL)
+        self.assertIsNotNone(match, f"Expected bash heredoc under {header}")
+        return match.group(1)
+
+    def _run_doc_script(self, header, backup_dir, extra_path_map=(), extra_env=None):
+        body = self._doc_heredoc(header)
+        path_map = [
+            ("/etc/systemd/system", str(self.root / "etc/systemd/system")),
+            ("/etc/tuwunel", str(self.root / "etc/tuwunel")),
+            ("/var/lib/tuwunel", str(self.root / "var/lib/tuwunel")),
+            ("/opt/tuwunel", str(self.root / "opt/tuwunel")),
+            *extra_path_map,
+        ]
+        body = replace_paths_once(body, path_map)
+        path_parts = [str(self.root / "mock-bin")]
+        py_dir = str(Path(sys.executable).resolve().parent)
+        if py_dir not in ("/usr/bin", "/bin"):
+            path_parts.append(py_dir)
+        path_parts.extend(["/usr/bin", "/bin"])
+        env = {
+            "PATH": ":".join(path_parts),
+            "AF_TEST_ROOT": str(self.root),
+            "BACKUP_DIR": str(backup_dir),
+            "LC_ALL": "C.UTF-8",
+            "LANG": "C.UTF-8",
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root / "var/tmp"),
+        }
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", "-euo", "pipefail"],
+            input=body,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+
+    def _write_mv_shim(self, body_cases):
+        mv_bin = shutil.which("mv") or "/bin/mv"
+        shim = self.root / "mock-bin/mv"
+        shim.write_text(
+            "#!/bin/sh\nprev=\"\"\nlast=\"\"\nfor a in \"$@\"; do prev=\"$last\"; last=\"$a\"; done\n"
+            + body_cases
+            + f'exec "{mv_bin}" "$@"\n',
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        return shim
+
+    def _seed_db(self):
+        (self.data_dir / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+        (self.data_dir / "000001.sst").write_text("pre-update-sst\n", encoding="utf-8")
+        (self.data_dir / "MANIFEST-000001").write_text("pre-update-manifest\n", encoding="utf-8")
 
     def test_fresh_install_with_base_domain_keeps_federation_off_and_sets_well_known(self):
         result = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
@@ -1706,16 +1786,37 @@ http = "scalar-not-a-table"
         self.assertEqual(media_file.read_bytes(), b"matrix-media-payload")
         self.assertEqual(media_file.stat().st_ino, media_ino)
 
-        # Zero data-* copies may remain in any af-tuwunel-owned backup dir after two failed updates
-        af_backups = [
-            p
-            for p in (self.root / "opt").glob("tuwunel.af-backup.*")
-            if (p / ".af-archive-owner").is_file()
-            and (p / ".af-archive-owner").read_text(encoding="utf-8").strip() == "af-tuwunel"
-        ]
+        # Stale backup and the first rolled-back backup must have 0 data-* copies after the
+        # second run's preflight prune (the hook preserves data-* until rollback restart finishes
+        # and clears .af-archive-pending, so at most the most recent rolled-back backup retains
+        # data-* until the next run).
+        af_backups = sorted(
+            (
+                p
+                for p in (self.root / "opt").glob("tuwunel.af-backup.*")
+                if (p / ".af-archive-owner").is_file()
+                and (p / ".af-archive-owner").read_text(encoding="utf-8").strip() == "af-tuwunel"
+            ),
+            key=lambda p: p.stat().st_mtime_ns,
+        )
         self.assertGreaterEqual(len(af_backups), 3)
-        for backup in af_backups:
-            self.assertEqual(list(backup.glob("data-*")), [], f"Leaked data-* copy in {backup}")
+        self.assertEqual(list(stale_backup.glob("data-*")), [], "Stale non-pending backup must be pruned")
+        non_empty = [b for b in af_backups if list(b.glob("data-*"))]
+        self.assertLessEqual(len(non_empty), 1, f"Older rolled-back backups leaked data-*: {non_empty}")
+        self.assertTrue((foreign_backup / "data-0/keep").is_file(), "Foreign backup must remain untouched")
+
+        # A subsequent successful update prunes the last rolled-back backup's data-* at preflight
+        # and removes its own data-* after commit -> zero data-* copies remain across all af-tuwunel backups.
+        (self.root / ".mock-db-mutated").unlink()
+        self.prepare_release("2.2.2")
+        r_ok = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertEqual(r_ok.returncode, 0, self.combined_output(r_ok))
+        for backup in (self.root / "opt").glob("tuwunel.af-backup.*"):
+            if (
+                (backup / ".af-archive-owner").is_file()
+                and (backup / ".af-archive-owner").read_text(encoding="utf-8").strip() == "af-tuwunel"
+            ):
+                self.assertEqual(list(backup.glob("data-*")), [], f"Leaked data-* copy in {backup}")
         self.assertTrue((foreign_backup / "data-0/keep").is_file(), "Foreign backup must remain untouched")
 
     def test_db_backup_and_size_limit_exclude_media_directory(self):
@@ -1866,6 +1967,1570 @@ http = "scalar-not-a-table"
         self.assertEqual(list(tmp_dir.glob("tuwunel-dl.*")), [])
         # Pending backup's data-0 must not have been pruned
         self.assertTrue((pending_backup / "data-0/keep").is_file())
+
+    def test_f1_locked_db_with_env_domain_fails_closed_and_matching_empty_nodb_pass(self):
+        db_dir = self.root / "var/lib/aetherflow"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db_path = db_dir / "aetherflow.sqlite"
+
+        def init_db(val):
+            if db_path.exists():
+                db_path.unlink()
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, base_domain TEXT)")
+                conn.execute("INSERT INTO settings (id, base_domain) VALUES (1, ?)", (val,))
+                conn.commit()
+            finally:
+                conn.close()
+
+        # 1. Reproduced F1 scenario: DB has 'new.example.com' under BEGIN EXCLUSIVE + stale env 'old.example.com'
+        #    MUST fail closed instead of silently baking permanent server_name=tuwunel.old.example.com.
+        init_db("new.example.com")
+        lock = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+            r_locked = self.run_script(
+                "install",
+                AF_DB_PATH=str(db_path),
+                AETHERFLOW_BASE_DOMAIN="old.example.com",
+            )
+        finally:
+            lock.execute("ROLLBACK")
+            lock.close()
+        self.assertNotEqual(r_locked.returncode, 0)
+        out_locked = self.combined_output(r_locked)
+        self.assertIn("Unable to read AetherFlow base domain", out_locked)
+        self.assertIn("database is locked", out_locked)
+        self.assertFalse(self.config_file.exists())
+        self.assertFalse(self.lock_file.exists())
+        self.assertFalse(self.binary.exists())
+
+        # 2. Matching DB and env passes and uses DB domain.
+        r_match = self.run_script(
+            "install",
+            AF_DB_PATH=str(db_path),
+            AETHERFLOW_BASE_DOMAIN="new.example.com",
+        )
+        self.assertEqual(r_match.returncode, 0, self.combined_output(r_match))
+        cfg_match = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_match["global"]["server_name"], "tuwunel.new.example.com")
+
+        # Reset for empty DB + env test
+        shutil.rmtree(self.config_dir)
+        shutil.rmtree(self.data_dir)
+        shutil.rmtree(self.app_dir)
+        self.lock_file.unlink()
+
+        # 3. Empty DB value + env value set: accepts env with visible print_warn (matching backend).
+        init_db("")
+        r_empty_env = self.run_script(
+            "install",
+            AF_DB_PATH=str(db_path),
+            AETHERFLOW_BASE_DOMAIN="env.example.com",
+        )
+        self.assertEqual(r_empty_env.returncode, 0, self.combined_output(r_empty_env))
+        cfg_empty_env = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_empty_env["global"]["server_name"], "tuwunel.env.example.com")
+        self.assertIn("[WARN]", r_empty_env.stderr)
+        self.assertIn("settings.base_domain is empty", r_empty_env.stderr)
+
+        # Reset for no-DB + env test
+        shutil.rmtree(self.config_dir)
+        shutil.rmtree(self.data_dir)
+        shutil.rmtree(self.app_dir)
+        self.lock_file.unlink()
+        db_path.unlink()
+
+        # 4. No DB candidate exists + env set: passes cleanly via env fallback.
+        r_nodb = self.run_script(
+            "install",
+            AF_DB_PATH=str(db_path),
+            AETHERFLOW_BASE_DOMAIN="nodb.example.com",
+        )
+        self.assertEqual(r_nodb.returncode, 0, self.combined_output(r_nodb))
+        cfg_nodb = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_nodb["global"]["server_name"], "tuwunel.nodb.example.com")
+
+    def test_f6_wal_mode_db_read_creates_no_sidecars(self):
+        db_dir = self.root / "var/lib/aetherflow"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db_path = db_dir / "aetherflow.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, base_domain TEXT)")
+            conn.execute("INSERT INTO settings (id, base_domain) VALUES (1, 'wal.example.com')")
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(sorted(p.name for p in db_dir.iterdir()), ["aetherflow.sqlite"])
+
+        # Pre-populate master creds JSON outside db_dir so common.sh's master-user lookup does not
+        # touch the WAL DB before installpackage-tuwunel's own read_strict_base_domain_db runs.
+        creds_file = self.root / "var/tmp/.master.creds"
+        creds_file.write_text(json.dumps({"username": "aether", "password": "mockpassword123"}) + "\n", encoding="utf-8")
+        creds_file.chmod(0o600)
+
+        r = self.run_script(
+            "install",
+            AF_DB_PATH=str(db_path),
+            MASTER_USER="aether",
+            AETHERFLOW_MASTER_CREDS_FILE=str(creds_file),
+        )
+        self.assertEqual(r.returncode, 0, self.combined_output(r))
+        cfg = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["global"]["server_name"], "tuwunel.wal.example.com")
+        self.assertEqual(
+            sorted(p.name for p in db_dir.iterdir()),
+            ["aetherflow.sqlite"],
+            "Reading WAL-mode SQLite DB must not leave -wal/-shm sidecars next to the DB",
+        )
+
+    def test_f2_and_f8_db_restore_mv_failure_reverts_exact_pre_restore_and_blocks_restart(self):
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+        (self.data_dir / "CURRENT").write_text("MANIFEST-000001\n", encoding="utf-8")
+        (self.data_dir / "000001.sst").write_text("old-sst\n", encoding="utf-8")
+        (self.data_dir / "MANIFEST-000001").write_text("old-manifest\n", encoding="utf-8")
+        (self.data_dir / "media").mkdir(exist_ok=True)
+        media_blob = self.data_dir / "media/blob"
+        media_blob.write_bytes(b"keep-media")
+        media_ino = media_blob.stat().st_ino
+
+        # Wrap systemctl restart to simulate RocksDB replacing files on the new version's first boot.
+        real_dir = self.root / "mock-bin/real"
+        real_dir.mkdir(exist_ok=True)
+        real_systemctl = real_dir / "systemctl"
+        (self.root / "mock-bin/systemctl").rename(real_systemctl)
+        (self.root / "mock-bin/systemctl").write_text(
+            f'''#!/bin/sh
+if [ "${{1:-}}" = "restart" ] && [ ! -e "{self.root}/.f2-mutated" ]; then
+    : > "{self.root}/.f2-mutated"
+    printf 'MANIFEST-000009\\n' > "{self.data_dir}/CURRENT"
+    printf 'new-sst\\n' > "{self.data_dir}/000099.sst"
+    printf 'new-manifest\\n' > "{self.data_dir}/MANIFEST-000009"
+    rm -f "{self.data_dir}/000001.sst" "{self.data_dir}/MANIFEST-000001"
+fi
+exec "{real_systemctl}" "$@"
+''',
+            encoding="utf-8",
+        )
+        (self.root / "mock-bin/systemctl").chmod(0o755)
+
+        # Inject mv failure when moving MANIFEST-000001 into live APP_DATA_DIR during rollback restore.
+        mv_bin = shutil.which("mv") or "/bin/mv"
+        mv_shim = self.root / "mock-bin/mv"
+        mv_shim.write_text(
+            f'''#!/bin/sh
+last=""
+for a in "$@"; do last="$a"; done
+if [ "$last" = "{self.data_dir}/MANIFEST-000001" ]; then
+    printf 'injected mv failure on %s\\n' "$last" >&2
+    exit 1
+fi
+exec "{mv_bin}" "$@"
+''',
+            encoding="utf-8",
+        )
+        mv_shim.chmod(0o755)
+
+        self.prepare_release("2.2.0")
+        (self.root / "commands.tsv").write_text("", encoding="utf-8")
+        r2 = self.run_script("install", AF_PACKAGE_ACTION="update", AF_TEST_FAIL_HEALTH="1")
+        mv_shim.unlink()
+
+        self.assertNotEqual(r2.returncode, 0)
+        out = self.combined_output(r2)
+        self.assertIn("PRE-restore state", out)
+        self.assertIn("Application recovery is incomplete", out)
+
+        # Live DB must match the exact pre-restore state (zero mixed old SST/MANIFEST files)
+        self.assertEqual(
+            sorted(p.name for p in self.data_dir.iterdir()),
+            ["000099.sst", "CURRENT", "MANIFEST-000009", "media"],
+        )
+        self.assertEqual((self.data_dir / "CURRENT").read_text(encoding="utf-8"), "MANIFEST-000009\n")
+        self.assertEqual(media_blob.read_bytes(), b"keep-media")
+        self.assertEqual(media_blob.stat().st_ino, media_ino)
+
+        # Hook returned 1: pending backup keeps .af-archive-pending, data-0, and data-db,
+        # and rollback_app_archive_update MUST NOT restart the service.
+        pending = [p for p in (self.root / "opt").glob("tuwunel.af-backup.*") if (p / ".af-archive-pending").exists()]
+        self.assertEqual(len(pending), 1)
+        self.assertTrue((pending[0] / "data-0/tuwunel.toml").is_file())
+        self.assertTrue((pending[0] / "data-db/CURRENT").is_file())
+        self.assertTrue((pending[0] / "data-db/.af-snapshot-complete").is_file())
+        restart_cmds = [c for c in self.commands() if c[:2] == ["systemctl", "restart"]]
+        self.assertEqual(len(restart_cmds), 1, f"Expected no rollback restart after hook failure: {restart_cmds}")
+
+        # Also verify MIXED-state error when undo mv itself fails.
+        src = (ROOT / "packages/package/install/installpackage-tuwunel").read_text(encoding="utf-8")
+        fn_start = src.index("path_dev_id() {")
+        fn_end = src.index("tuwunel_archive_rollback_hook() {")
+        harness = f"""
+set -euo pipefail
+SERVICE_NAME="af-tuwunel"
+print_error() {{ printf '[ERROR] %s\\n' "$*" >&2; }}
+validate_config_paths() {{ return 0; }}
+{src[fn_start:fn_end]}
+mv() {{
+    local last="${{@: -1}}"
+    if [[ "$last" == "{self.data_dir}/MANIFEST-000001" || "$last" == *"/restored/000001.sst" ]]; then
+        return 1
+    fi
+    command mv "$@"
+}}
+set +e
+restore_tuwunel_db_from_snapshot "{pending[0]}/data-db" "{self.data_dir}"
+exit $?
+"""
+        r_mixed = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(r_mixed.returncode, 0)
+        self.assertIn("MIXED state", r_mixed.stderr)
+        self.assertIn("Do NOT start af-tuwunel", r_mixed.stderr)
+
+    def test_f3_separate_mount_data_dir_stages_in_tree_and_checks_data_dir_headroom(self):
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+        (self.data_dir / "CURRENT").write_text("MANIFEST-MOUNT-V1\n", encoding="utf-8")
+        (self.data_dir / "media").mkdir(exist_ok=True)
+        media_blob = self.data_dir / "media/blob"
+        media_blob.write_bytes(b"separate-mount-media")
+        media_ino = media_blob.stat().st_ino
+
+        # Mock stat -c %d so APP_DATA_DIR has a different device ID than /var/lib.
+        real_stat = shutil.which("stat") or "/usr/bin/stat"
+        stat_shim = self.root / "mock-bin/stat"
+        stat_shim.write_text(
+            f'''#!/bin/sh
+if [ "${{1:-}}" = "-c" ] && [ "${{2:-}}" = "%d" ]; then
+    case "${{3:-}}" in
+        "{self.data_dir}"|"{self.data_dir}/") printf '2001\\n'; exit 0 ;;
+        "{self.data_dir.parent}"|"{self.data_dir.parent}/") printf '1001\\n'; exit 0 ;;
+    esac
+fi
+exec "{real_stat}" "$@"
+''',
+            encoding="utf-8",
+        )
+        stat_shim.chmod(0o755)
+
+        self.prepare_release("2.2.0")
+
+        # /var/lib (parent) has 50000 MiB free, /opt has 1500 MiB, but /var/lib/tuwunel mount has only 500 MiB:
+        # MUST fail closed on APP_DATA_DIR's own filesystem headroom (not parent /var/lib!).
+        r_low = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_DU_MB="1000",
+            AF_TEST_DU_NO_MEDIA_MB="1000",
+            AF_TEST_DF_OPT_FS="/dev/opt",
+            AF_TEST_DF_OPT_MNT="/opt",
+            AF_TEST_DF_OPT_MB="1500",
+            AF_TEST_DF_DATA_FS="/dev/varlib-parent",
+            AF_TEST_DF_DATA_MNT="/var/lib",
+            AF_TEST_DF_DATA_MB="50000",
+            AF_TEST_DF_DATA_DIR_FS="/dev/matrix-data",
+            AF_TEST_DF_DATA_DIR_MNT="/var/lib/tuwunel",
+            AF_TEST_DF_DATA_DIR_MB="500",
+        )
+        self.assertNotEqual(r_low.returncode, 0)
+        out_low = self.combined_output(r_low)
+        self.assertIn("rollback restore staging", out_low)
+        self.assertIn(str(self.data_dir), out_low)
+
+        # With sufficient space on /var/lib/tuwunel, trigger a rollback and verify stage dir
+        # is created INSIDE APP_DATA_DIR (never in /var/lib) using a recording mktemp wrapper.
+        real_mktemp = shutil.which("mktemp") or "/usr/bin/mktemp"
+        mktemp_log = self.root / "mktemp.log"
+        mktemp_shim = self.root / "mock-bin/mktemp"
+        mktemp_shim.write_text(
+            f'''#!/bin/sh
+out="$("{real_mktemp}" "$@")"
+printf '%s\\n' "$out" >> "{mktemp_log}"
+printf '%s\\n' "$out"
+''',
+            encoding="utf-8",
+        )
+        mktemp_shim.chmod(0o755)
+
+        r_rb = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_DU_MB="1000",
+            AF_TEST_DU_NO_MEDIA_MB="1000",
+            AF_TEST_DF_OPT_FS="/dev/opt",
+            AF_TEST_DF_OPT_MNT="/opt",
+            AF_TEST_DF_OPT_MB="1500",
+            AF_TEST_DF_DATA_FS="/dev/varlib-parent",
+            AF_TEST_DF_DATA_MNT="/var/lib",
+            AF_TEST_DF_DATA_MB="50000",
+            AF_TEST_DF_DATA_DIR_FS="/dev/matrix-data",
+            AF_TEST_DF_DATA_DIR_MNT="/var/lib/tuwunel",
+            AF_TEST_DF_DATA_DIR_MB="1500",
+            AF_TEST_MUTATE_DB_ON_RESTART="1",
+            AF_TEST_FAIL_HEALTH="1",
+        )
+        mktemp_shim.unlink()
+        stat_shim.unlink()
+
+        self.assertNotEqual(r_rb.returncode, 0)
+        self.assertIn("did not become ready", self.combined_output(r_rb))
+        self.assertEqual((self.data_dir / "CURRENT").read_text(encoding="utf-8"), "MANIFEST-MOUNT-V1\n")
+        self.assertFalse((self.data_dir / "UPGRADE-SCHEMA-MARKER").exists())
+        self.assertEqual(media_blob.read_bytes(), b"separate-mount-media")
+        self.assertEqual(media_blob.stat().st_ino, media_ino)
+
+        db_restore_stages = [
+            line.strip()
+            for line in mktemp_log.read_text(encoding="utf-8").splitlines()
+            if ".tuwunel.af-db-restore." in line
+        ]
+        self.assertEqual(len(db_restore_stages), 1, f"Expected 1 db-restore stage dir: {db_restore_stages}")
+        self.assertEqual(
+            Path(db_restore_stages[0]).parent,
+            self.data_dir,
+            f"Separate-mount restore stage dir must be inside APP_DATA_DIR, got {db_restore_stages[0]}",
+        )
+        self.assertEqual(list(self.data_dir.glob(".tuwunel.af-db-restore.*")), [])
+        self.assertEqual(list(self.data_dir.parent.glob(".tuwunel.af-db-restore.*")), [])
+
+    def test_f4_rollback_restart_failure_preserves_pending_data_0_and_data_db(self):
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+        (self.data_dir / "CURRENT").write_text("MANIFEST-PRE-RESTART\n", encoding="utf-8")
+
+        self.prepare_release("2.2.0")
+        # Restart #1 = update start (succeeds, mutates DB, health fails);
+        # Restart #2 = rollback restart -> forced to fail!
+        r2 = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_MUTATE_DB_ON_RESTART="1",
+            AF_TEST_FAIL_HEALTH="1",
+            AF_TEST_FAIL_RESTART_N="2",
+        )
+        self.assertNotEqual(r2.returncode, 0)
+        out = self.combined_output(r2)
+        self.assertIn("Application recovery is incomplete", out)
+        self.assertEqual((self.data_dir / "CURRENT").read_text(encoding="utf-8"), "MANIFEST-PRE-RESTART\n")
+
+        pending = [p for p in (self.root / "opt").glob("tuwunel.af-backup.*") if (p / ".af-archive-pending").exists()]
+        self.assertEqual(len(pending), 1, "Failed rollback restart must retain .af-archive-pending")
+        self.assertTrue((pending[0] / "data-0/tuwunel.toml").is_file(), "Pending backup must retain data-0 config")
+        self.assertTrue((pending[0] / "data-0/.registration_token").is_file(), "Pending backup must retain data-0 token")
+        self.assertTrue((pending[0] / "data-db/CURRENT").is_file(), "Pending backup must retain data-db snapshot")
+        self.assertTrue(
+            (pending[0] / "data-db/.af-snapshot-complete").is_file(),
+            "Pending backup data-db must carry .af-snapshot-complete",
+        )
+
+    def test_f5_incomplete_snapshot_refused_and_leftover_staging_swept_safely(self):
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+        (self.data_dir / "CURRENT").write_text("MANIFEST-LIVE\n", encoding="utf-8")
+
+        # 5(b): restore_tuwunel_db_from_snapshot must refuse a data-db missing .af-snapshot-complete
+        #       and a successful restore must never copy .af-snapshot-complete into live APP_DATA_DIR.
+        incomplete_snap = self.root / "opt/incomplete-data-db"
+        incomplete_snap.mkdir(parents=True)
+        (incomplete_snap / "CURRENT").write_text("MANIFEST-PARTIAL\n", encoding="utf-8")
+        complete_snap = self.root / "opt/complete-data-db"
+        complete_snap.mkdir(parents=True)
+        (complete_snap / "CURRENT").write_text("MANIFEST-COMPLETE\n", encoding="utf-8")
+        (complete_snap / ".af-snapshot-complete").write_text("", encoding="utf-8")
+
+        src = (ROOT / "packages/package/install/installpackage-tuwunel").read_text(encoding="utf-8")
+        fn_start = src.index("path_dev_id() {")
+        fn_end = src.index("tuwunel_archive_rollback_hook() {")
+        harness = f"""
+set -euo pipefail
+SERVICE_NAME="af-tuwunel"
+print_error() {{ printf '[ERROR] %s\\n' "$*" >&2; }}
+validate_config_paths() {{ return 0; }}
+{src[fn_start:fn_end]}
+set +e
+restore_tuwunel_db_from_snapshot "{incomplete_snap}" "{self.data_dir}"
+rc_inc=$?
+set -e
+printf 'RC_INC=%d\\n' "$rc_inc"
+restore_tuwunel_db_from_snapshot "{complete_snap}" "{self.data_dir}"
+"""
+        r_snap = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_snap.returncode, 0, r_snap.stdout + r_snap.stderr)
+        self.assertIn("RC_INC=1", r_snap.stdout)
+        self.assertIn("missing .af-snapshot-complete", r_snap.stderr)
+        self.assertEqual((self.data_dir / "CURRENT").read_text(encoding="utf-8"), "MANIFEST-COMPLETE\n")
+        self.assertFalse((self.data_dir / ".af-snapshot-complete").exists())
+
+        # 5(a): Plant leftover staging dirs, a symlink decoy, and an unrelated sibling dir.
+        precious = self.root / "var/tmp/precious-target"
+        precious.mkdir(parents=True)
+        (precious / "keep.txt").write_text("untouched\n", encoding="utf-8")
+
+        def plant_leftovers():
+            s1 = self.root / "var/lib/.tuwunel.af-db-restore.abc123"
+            s2 = self.data_dir / ".tuwunel.af-db-restore.def456"
+            s3 = self.root / "etc/.tuwunel.af-restore.ghi789"
+            for d in (s1, s2, s3):
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "secret").write_text("stale\n", encoding="utf-8")
+            for d in (s1, s2):
+                (d / ".af-db-restore-stage").write_text("af-tuwunel\n", encoding="utf-8")
+            unmarked_quar = self.root / "var/lib/.tuwunel.af-db-restore.quar01"
+            unmarked_quar.mkdir(parents=True, exist_ok=True)
+            (unmarked_quar / "CURRENT").write_text("QUARANTINED\n", encoding="utf-8")
+            sym = self.root / "etc/.tuwunel.af-restore.sym999"
+            if not sym.exists() and not sym.is_symlink():
+                sym.symlink_to(precious)
+            unrelated = self.root / "etc/.other.af-restore.zzz999"
+            unrelated.mkdir(parents=True, exist_ok=True)
+            (unrelated / "keep").write_text("other\n", encoding="utf-8")
+            return s1, s2, s3, unmarked_quar, sym, unrelated
+
+        s1, s2, s3, unmarked_quar, sym, unrelated = plant_leftovers()
+
+        # With a .af-archive-pending backup present, preflight MUST NOT sweep staging dirs.
+        pend = self.root / "opt/tuwunel.af-backup.pend99"
+        pend.mkdir(parents=True)
+        (pend / ".af-archive-owner").write_text("af-tuwunel\n", encoding="utf-8")
+        (pend / ".af-archive-pending").write_text("", encoding="utf-8")
+        self.prepare_release("2.2.0")
+        r_pend = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertNotEqual(r_pend.returncode, 0)
+        self.assertTrue(s1.is_dir() and s2.is_dir() and s3.is_dir(), "Pending backup must protect staging dirs")
+
+        # Remove pending marker: preflight sweeps the 3 real marked staging dirs,
+        # leaves unmarked renamed quarantine, symlink, and unrelated intact.
+        (pend / ".af-archive-pending").unlink()
+        r_sweep = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertEqual(r_sweep.returncode, 0, self.combined_output(r_sweep))
+        self.assertFalse(s1.exists())
+        self.assertFalse(s2.exists())
+        self.assertFalse(s3.exists())
+        self.assertTrue((unmarked_quar / "CURRENT").is_file(), "Unmarked dir must never be swept")
+        self.assertTrue(sym.is_symlink())
+        self.assertEqual((precious / "keep.txt").read_text(encoding="utf-8"), "untouched\n")
+        self.assertTrue((unrelated / "keep").is_file())
+
+        # Re-plant leftovers: retained uninstall keeps them; DELETE_DATA=true purges marked ones
+        # while keeping unmarked renamed quarantine, symlink, and unrelated intact.
+        s1, s2, s3, unmarked_quar, sym, unrelated = plant_leftovers()
+        r_ret = self.run_script("remove", DELETE_DATA="false")
+        self.assertEqual(r_ret.returncode, 0, self.combined_output(r_ret))
+        self.assertTrue(s1.is_dir() and s2.is_dir() and s3.is_dir())
+
+        r_purge = self.run_script("remove", DELETE_DATA="true")
+        self.assertEqual(r_purge.returncode, 0, self.combined_output(r_purge))
+        self.assertFalse(s1.exists())
+        self.assertFalse(s2.exists())
+        self.assertFalse(s3.exists())
+        self.assertTrue((unmarked_quar / "CURRENT").is_file(), "Remover must never sweep unmarked dir")
+        self.assertTrue(sym.is_symlink())
+        self.assertEqual((precious / "keep.txt").read_text(encoding="utf-8"), "untouched\n")
+        self.assertTrue((unrelated / "keep").is_file())
+
+    def test_f8_is_routable_server_name_accepts_positive_public_names(self):
+        src = (ROOT / "packages/package/install/installpackage-tuwunel").read_text(encoding="utf-8")
+        fn_start = src.index("validate_server_name() {")
+        fn_end = src.index('if [[ -n "${AF_TUWUNEL_SERVER_NAME:-}" ]]; then')
+        positive_names = [
+            "matrix.example.com",
+            "example.org",
+            "sub.domain.co.uk",
+            "xn--punycode.com",
+            "matrix.example.com:8448",
+        ]
+        checks = "\n".join(
+            f'validate_server_name "{n}" && is_routable_server_name "{n}" || {{ echo "FAILED:{n}" >&2; exit 1; }}'
+            for n in positive_names
+        )
+        harness = f"set -euo pipefail\n{src[fn_start:fn_end]}\n{checks}\n"
+        r_fn = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_fn.returncode, 0, r_fn.stdout + r_fn.stderr)
+
+        # End-to-end fresh install with federation enabled and explicit :8448 port in server_name.
+        r_inst = self.run_script(
+            "install",
+            AETHERFLOW_BASE_DOMAIN="",
+            AF_TUWUNEL_SERVER_NAME="matrix.example.com:8448",
+            AF_TUWUNEL_ENABLE_FEDERATION="1",
+        )
+        self.assertEqual(r_inst.returncode, 0, self.combined_output(r_inst))
+        cfg = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["global"]["server_name"], "matrix.example.com:8448")
+        self.assertTrue(cfg["global"]["federation"]["enable"])
+        self.assertEqual(cfg["global"]["well_known"]["client"], "https://matrix.example.com:8448")
+        self.assertEqual(cfg["global"]["well_known"]["server"], "matrix.example.com:8448")
+
+    def test_f5_1_docs_manual_recovery_guarded_and_quarantined(self):
+        import re
+
+        doc_text = (ROOT / "docs/tuwunel.md").read_text(encoding="utf-8")
+
+        # Strict DB read fail-closed causes and AF_TUWUNEL_SERVER_NAME workaround (Finding 5)
+        self.assertIn("Size cap exceeded", doc_text)
+        self.assertIn("Insufficient scratch space", doc_text)
+        self.assertIn("Symlinked path", doc_text)
+        self.assertIn("AF_TUWUNEL_SERVER_NAME", doc_text)
+        self.assertIn("bind mount", doc_text)
+
+        # Runner snapshot path (Finding 1)
+        self.assertIn("/var/backups/aetherflow-recovery/", doc_text)
+
+        # Manual recovery section checks
+        rec_start = doc_text.index("### Manual Recovery After an Interrupted Update")
+        rec_section = doc_text[rec_start:]
+
+        # All three cases documented distinctly
+        self.assertIn("Case A:", rec_section)
+        self.assertIn("Case B:", rec_section)
+        self.assertIn("Case C:", rec_section)
+        self.assertIn("Do NOT restore the old binary", rec_section)
+        self.assertIn("Roll forward", rec_section)
+        self.assertIn("10-af-recovery-required.conf", rec_section)
+        self.assertIn("systemctl daemon-reload", rec_section)
+
+        # No unconditional delete of /var/lib/tuwunel, /opt/tuwunel, or /etc/tuwunel anywhere in recovery docs
+        self.assertNotRegex(
+            rec_section,
+            r'\brm\s+-[^\n]*(?:/var/lib/tuwunel|/opt/tuwunel|/etc/tuwunel)(?:$|[\s/"\'])',
+            "Manual recovery docs must never rm /var/lib/tuwunel, /opt/tuwunel, or /etc/tuwunel",
+        )
+        self.assertNotRegex(
+            rec_section,
+            r"find\s+/var/lib/tuwunel[^\n]*(?:-delete|rm\s+-)",
+            "Manual recovery docs must never delete live /var/lib/tuwunel entries",
+        )
+
+        # Extract Case C guarded bash block and verify marker guard is in the same `if` as the move
+        case_c = rec_section[rec_section.index("#### Case C:"):]
+        fence_match = re.search(r"```bash\n(.*?)\n```", case_c, re.DOTALL)
+        self.assertIsNotNone(fence_match, "Expected bash code block in Case C")
+        block = fence_match.group(1)
+        self.assertIn("bash -euo pipefail", block)
+        self.assertIn("af-quarantine.", block)
+
+        if_match = re.search(
+            r'if \[ -f "\$\{BACKUP_DIR\}/data-db/\.af-snapshot-complete" \]; then(.*?)\nfi',
+            block,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(
+            if_match,
+            "Case C must guard /var/lib/tuwunel move inside `if [ -f \"${BACKUP_DIR}/data-db/.af-snapshot-complete\" ]; then ... fi`",
+        )
+        db_if_body = if_match.group(1)
+        self.assertIn("DB_QUARANTINE", db_if_body)
+        self.assertIn("mv -T --", db_if_body)
+        self.assertIn("/var/lib/tuwunel", db_if_body)
+        self.assertNotIn("rm -rf", db_if_body)
+
+        # Verify placeholders in Manual Recovery section have no angle brackets in commands
+        self.assertNotIn("/opt/tuwunel.af-backup.<id>", rec_section)
+        self.assertIn("BACKUP_DIR=/opt/tuwunel.af-backup.XXXXXX", rec_section)
+        self.assertIn(".af-quarantine.", rec_section)
+
+        # Verify heredoc bodies inside Case A and Case C pass bash -n syntax checking
+        for label, section in (("Case A", rec_section[rec_section.index("#### Case A:"):rec_section.index("#### Case B:")]), ("Case C", case_c)):
+            hd = re.search(r"<<'EOF'\n(.*?)\nEOF", section, re.DOTALL)
+            self.assertIsNotNone(hd, f"Expected bash heredoc in {label}")
+            r_syn = subprocess.run(["bash", "-n"], input=hd.group(1), capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_syn.returncode, 0, f"{label} bash -n failed: {r_syn.stderr}")
+
+        # --- Execute Case A and Case C scripts against real mocked fixtures ---
+        # 1. Clean Case A: no app/, no drop-in, no staging dirs, no data-db/.af-snapshot-complete
+        r_inst = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com", AF_APP_PORT="9465")
+        self.assertEqual(r_inst.returncode, 0, self.combined_output(r_inst))
+        self._seed_db()
+        bdir_a = self.root / "opt/tuwunel.af-backup.caseA1"
+        bdir_a.mkdir(parents=True)
+        (bdir_a / ".af-archive-owner").write_text("af-tuwunel\n", encoding="utf-8")
+        (bdir_a / ".af-archive-pending").write_text("", encoding="utf-8")
+        (self.root / ".mock-running").write_text("", encoding="utf-8")
+        (self.root / "health-probes.log").write_text("", encoding="utf-8")
+        r_case_a = self._run_doc_script("#### Case A:", bdir_a)
+        self.assertEqual(r_case_a.returncode, 0, r_case_a.stdout + r_case_a.stderr)
+        self.assertFalse((bdir_a / ".af-archive-pending").exists(), "Clean Case A must clear .af-archive-pending")
+        self.assertIn("af-tuwunel.service", self.running_units())
+        probes_a = (self.root / "health-probes.log").read_text(encoding="utf-8")
+        self.assertIn("http://127.0.0.1:9465/_matrix/client/versions", probes_a)
+
+        # 2. Case-A-looking backup (no app/) from failed install over retained data (Probe A / Finding 1):
+        #    MUST be refused by Case A, installer sweep MUST refuse non-empty staging dir,
+        #    and Case C without app/ MUST restore DB + config, quarantine staging dirs, leave /opt/tuwunel absent,
+        #    and allow a clean reinstall afterwards.
+        r_rem = self.run_script("remove", DELETE_DATA="false")
+        self.assertEqual(r_rem.returncode, 0, self.combined_output(r_rem))
+        self.assertFalse(self.app_dir.exists())
+
+        dd = str(self.data_dir)
+        mv_shim = self._write_mv_shim(
+            f'''case "$prev" in
+    */restored/MANIFEST-000001)
+        if [ "$last" = "{dd}/MANIFEST-000001" ]; then echo injected-forward >&2; exit 1; fi ;;
+    "{dd}/CURRENT")
+        case "$last" in */restored/CURRENT) echo injected-undo >&2; exit 1 ;; esac ;;
+esac
+'''
+        )
+        self.prepare_release("2.2.0")
+        r_mixed = self.run_script("install", AF_TEST_MUTATE_DB_ON_RESTART="1", AF_TEST_FAIL_HEALTH="1")
+        mv_shim.unlink()
+        self.assertNotEqual(r_mixed.returncode, 0)
+        self.assertIn("MIXED state", self.combined_output(r_mixed))
+
+        pending_no_app = [
+            b for b in sorted((self.root / "opt").glob("tuwunel.af-backup.*"))
+            if (b / ".af-archive-pending").exists()
+        ]
+        self.assertEqual(len(pending_no_app), 1, pending_no_app)
+        bdir_no_app = pending_no_app[0]
+        self.assertFalse((bdir_no_app / "app").exists(), "No app/ when /opt/tuwunel was absent pre-run")
+        self.assertTrue((bdir_no_app / "data-db/.af-snapshot-complete").is_file())
+        dropin = self.root / "etc/systemd/system/af-tuwunel.service.d/10-af-recovery-required.conf"
+        self.assertTrue(dropin.is_file())
+        stages_before = list((self.root / "var/lib").glob(".tuwunel.af-db-restore.*"))
+        self.assertEqual(len(stages_before), 1)
+        self.assertTrue((stages_before[0] / ".af-db-restore-stage").is_file())
+        self.assertEqual((stages_before[0] / "previous/CURRENT").read_text(encoding="utf-8"), "MANIFEST-MUTATED-DURING-UPGRADE\n")
+
+        # Case A MUST REFUSE and point to Case C, leaving drop-in, pending marker, data-db, and staging intact.
+        r_bad_a = self._run_doc_script("#### Case A:", bdir_no_app)
+        self.assertNotEqual(r_bad_a.returncode, 0, "Case A must refuse when drop-in/data-db/staging exists")
+        self.assertIn("Case C", r_bad_a.stderr)
+        self.assertTrue(dropin.is_file(), "Refused Case A must leave recovery drop-in intact")
+        self.assertTrue((bdir_no_app / ".af-archive-pending").is_file(), "Refused Case A must leave pending marker intact")
+
+        # Even if an operator manually deleted drop-in + pending marker, installer sweep MUST REFUSE
+        # non-empty DB staging dirs and preserve BOTH staging dir and data-db!
+        dropin_backup_text = dropin.read_text(encoding="utf-8")
+        dropin.unlink()
+        (bdir_no_app / ".af-archive-pending").unlink()
+        r_refuse_stage = self.run_script("install", AF_PACKAGE_ACTION="install")
+        self.assertNotEqual(r_refuse_stage.returncode, 0, "Installer must refuse non-empty DB staging dir")
+        out_refuse = self.combined_output(r_refuse_stage)
+        self.assertIn("previous/ or restored/", out_refuse)
+        self.assertTrue((stages_before[0] / "previous/CURRENT").is_file(), "Non-empty DB staging dir must not be deleted")
+        self.assertTrue((bdir_no_app / "data-db/.af-snapshot-complete").is_file(), "data-db must not be pruned when staging dir refused")
+
+        # Restore drop-in and pending marker, then run Case C without app/
+        dropin.parent.mkdir(parents=True, exist_ok=True)
+        dropin.write_text(dropin_backup_text, encoding="utf-8")
+        (bdir_no_app / ".af-archive-pending").write_text("", encoding="utf-8")
+
+        # Also test Case C safety guards: refuses if service stays active, refuses if free space is too small
+        (self.root / ".mock-running").write_text("af-tuwunel.service\n", encoding="utf-8")
+        st_shim = self.root / "mock-bin/systemctl"
+        orig_st = st_shim.read_text(encoding="utf-8")
+        st_shim.write_text("#!/bin/sh\nif [ \"${1:-}\" = \"is-active\" ]; then echo active; exit 0; fi\nexit 0\n", encoding="utf-8")
+        r_active = self._run_doc_script("#### Case C:", bdir_no_app)
+        st_shim.write_text(orig_st, encoding="utf-8")
+        self.assertNotEqual(r_active.returncode, 0, "Case C must refuse when service is not inactive after stop")
+        self.assertIn("not inactive", r_active.stderr)
+
+        r_nospace = self._run_doc_script("#### Case C:", bdir_no_app, extra_env={"AF_TEST_DF_DATA_MB": "5"})
+        self.assertNotEqual(r_nospace.returncode, 0, "Case C must refuse when free space is insufficient")
+        self.assertIn("Insufficient free space", r_nospace.stderr)
+
+        # Now run Case C without app/ cleanly: restores DB + config, quarantines live DB + staging dir,
+        # leaves /opt/tuwunel absent, tells operator to reinstall.
+        r_case_c_noapp = self._run_doc_script("#### Case C:", bdir_no_app)
+        self.assertEqual(r_case_c_noapp.returncode, 0, r_case_c_noapp.stdout + r_case_c_noapp.stderr)
+        self.assertIn("reinstall", r_case_c_noapp.stdout.lower())
+        self.assertFalse(self.app_dir.exists(), "Case C without app/ must leave /opt/tuwunel absent")
+        self.assertEqual((self.data_dir / "CURRENT").read_text(encoding="utf-8"), "MANIFEST-000001\n")
+        self.assertFalse((self.data_dir / "UPGRADE-SCHEMA-MARKER").exists())
+        self.assertFalse(dropin.exists())
+        self.assertFalse((bdir_no_app / ".af-archive-pending").exists())
+        self.assertEqual(list((self.root / "var/lib").glob(".tuwunel.af-db-restore.*")), [], "Case C must move staging dirs into quarantine")
+        quars = list((self.root / "var/lib").glob("tuwunel.af-quarantine.*"))
+        self.assertEqual(len(quars), 1, quars)
+        self.assertTrue((quars[0] / "UPGRADE-SCHEMA-MARKER").is_file())
+        self.assertTrue((quars[0] / stages_before[0].name / "previous/CURRENT").is_file())
+
+        # Reinstall after Case C without app/ succeeds cleanly!
+        r_reinst = self.run_script("install", AF_APP_PORT="9465")
+        self.assertEqual(r_reinst.returncode, 0, self.combined_output(r_reinst))
+        self.assertEqual((self.data_dir / "CURRENT").read_text(encoding="utf-8"), "MANIFEST-000001\n")
+
+        # 3. Case C WITH app/ (and custom port 9465 + separate-mount detection via mountpoint -q):
+        (self.data_dir / "media").mkdir(exist_ok=True)
+        (self.data_dir / "media/blob").write_bytes(b"keep-media")
+        bdir_with_app = self.root / "opt/tuwunel.af-backup.caseCapp"
+        shutil.copytree(self.app_dir, bdir_with_app / "app")
+        shutil.copy2(self.unit_file, bdir_with_app / "unit")
+        shutil.copytree(self.config_dir, bdir_with_app / "data-0")
+        (bdir_with_app / "data-db").mkdir()
+        (bdir_with_app / "data-db/CURRENT").write_text("MANIFEST-RESTORED-C\n", encoding="utf-8")
+        (bdir_with_app / "data-db/.af-snapshot-complete").write_text("", encoding="utf-8")
+        (bdir_with_app / ".af-archive-owner").write_text("af-tuwunel\n", encoding="utf-8")
+        (bdir_with_app / ".af-archive-pending").write_text("", encoding="utf-8")
+        (self.data_dir / "CURRENT").write_text("MANIFEST-BROKEN\n", encoding="utf-8")
+        (self.data_dir / "UPGRADE-SCHEMA-MARKER").write_text("broken\n", encoding="utf-8")
+        in_tree_stage = self.data_dir / ".tuwunel.af-db-restore.intree1"
+        (in_tree_stage / "previous").mkdir(parents=True)
+        (in_tree_stage / "previous/CURRENT").write_text("STAGED\n", encoding="utf-8")
+        dropin.parent.mkdir(parents=True, exist_ok=True)
+        dropin.write_text(dropin_backup_text, encoding="utf-8")
+
+        real_mp = shutil.which("mountpoint") or "/usr/bin/mountpoint"
+        mp_shim = self.root / "mock-bin/mountpoint"
+        mp_shim.write_text(
+            f'#!/bin/sh\nlast=""\nfor a in "$@"; do last="$a"; done\nif [ "$last" = "{self.data_dir}" ]; then exit 0; fi\nexec "{real_mp}" "$@"\n',
+            encoding="utf-8",
+        )
+        mp_shim.chmod(0o755)
+        (self.root / "health-probes.log").write_text("", encoding="utf-8")
+        r_case_c_app = self._run_doc_script("#### Case C:", bdir_with_app)
+        mp_shim.unlink()
+        self.assertEqual(r_case_c_app.returncode, 0, r_case_c_app.stdout + r_case_c_app.stderr)
+        self.assertEqual((self.data_dir / "CURRENT").read_text(encoding="utf-8"), "MANIFEST-RESTORED-C\n")
+        self.assertFalse((self.data_dir / "UPGRADE-SCHEMA-MARKER").exists())
+        self.assertEqual((self.data_dir / "media/blob").read_bytes(), b"keep-media")
+        self.assertFalse(dropin.exists())
+        self.assertFalse((bdir_with_app / ".af-archive-pending").exists())
+        self.assertEqual(list(self.data_dir.glob(".tuwunel.af-db-restore.*")), [])
+        in_tree_quars = list(self.data_dir.glob(".af-quarantine.*"))
+        self.assertEqual(len(in_tree_quars), 1, "Separate mount Case C must quarantine inside APP_DATA_DIR")
+        self.assertTrue((in_tree_quars[0] / "UPGRADE-SCHEMA-MARKER").is_file())
+        self.assertTrue((in_tree_quars[0] / in_tree_stage.name / "previous/CURRENT").is_file())
+        probes_c = (self.root / "health-probes.log").read_text(encoding="utf-8")
+        self.assertIn("http://127.0.0.1:9465/_matrix/client/versions", probes_c)
+
+    def test_f5_2_recovery_dropin_written_on_hook_failure_blocks_install_and_removed_by_remover(self):
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+        self._seed_db()
+
+        # (1) Inject mv failure ONLY on forward restore of MANIFEST-000001 (so undo succeeds -> PRE-restore state)
+        mv_shim = self._write_mv_shim(
+            f'''case "$prev" in
+    */restored/MANIFEST-000001)
+        if [ "$last" = "{self.data_dir}/MANIFEST-000001" ]; then
+            printf 'injected mv failure on %s\\n' "$last" >&2
+            exit 1
+        fi
+        ;;
+esac
+'''
+        )
+
+        self.prepare_release("2.2.0")
+        (self.root / "commands.tsv").write_text("", encoding="utf-8")
+        r2 = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_MUTATE_DB_ON_RESTART="1",
+            AF_TEST_FAIL_HEALTH="1",
+        )
+        mv_shim.unlink()
+
+        self.assertNotEqual(r2.returncode, 0)
+        out2 = self.combined_output(r2)
+        self.assertIn("PRE-restore state", out2)
+        self.assertIn("Do NOT start af-tuwunel", out2)
+
+        dropin_dir = self.root / "etc/systemd/system/af-tuwunel.service.d"
+        dropin = dropin_dir / "10-af-recovery-required.conf"
+        self.assertTrue(dropin.is_file() and not dropin.is_symlink(), "Recovery drop-in must be created on hook failure")
+        self.assertEqual(dropin.stat().st_mode & 0o777, 0o644)
+        dropin_text = dropin.read_text(encoding="utf-8")
+        self.assertIn("[Service]", dropin_text)
+        self.assertIn(
+            'ExecStartPre=/bin/sh -c \'echo "af-tuwunel: interrupted update needs manual recovery, see docs/tuwunel.md" >&2; exit 1\'',
+            dropin_text,
+        )
+
+        # Clear .af-archive-pending only: next install MUST still refuse at preflight while drop-in exists
+        pending_bdirs = [
+            b for b in (self.root / "opt").glob("tuwunel.af-backup.*")
+            if (b / ".af-archive-pending").exists()
+        ]
+        self.assertEqual(len(pending_bdirs), 1)
+        (pending_bdirs[0] / ".af-archive-pending").unlink()
+        (self.root / "commands.tsv").write_text("", encoding="utf-8")
+        r3 = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertNotEqual(r3.returncode, 0)
+        out3 = self.combined_output(r3)
+        self.assertIn("10-af-recovery-required.conf", out3)
+        self.assertIn("manual recovery", out3)
+        cmds_after_refusal = [c[0] for c in self.commands() if c[0] in ("apt-get", "curl", "systemctl")]
+        self.assertEqual(cmds_after_refusal, [], f"Preflight drop-in refusal must run before side effects: {self.commands()}")
+
+        # Clean recovery via Case C -> retry update succeeds!
+        (pending_bdirs[0] / ".af-archive-pending").write_text("", encoding="utf-8")
+        r_rec = self._run_doc_script("#### Case C:", pending_bdirs[0])
+        self.assertEqual(r_rec.returncode, 0, r_rec.stdout + r_rec.stderr)
+        self.assertFalse(dropin.exists())
+        r_retry = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertEqual(r_retry.returncode, 0, self.combined_output(r_retry))
+        self.assertEqual((self.app_dir / ".af-version").read_text(encoding="utf-8").strip(), "2.2.0")
+
+        # (2) Skipped-hook path (Probe B / Finding 2): config-restore mv fails BEFORE hook runs ->
+        #     drop-in MUST STILL be written (before rollback_app_archive_update ran), unit not restarted,
+        #     and Case C recovers cleanly.
+        self._seed_db()
+        (self.root / ".mock-db-mutated").unlink(missing_ok=True)
+        cfg = str(self.config_dir)
+        mv_cfg_shim = self._write_mv_shim(
+            f'''case "$prev" in
+    */.tuwunel.af-restore.*/restored)
+        if [ "$last" = "{cfg}" ]; then echo injected-config-restore >&2; exit 1; fi ;;
+esac
+'''
+        )
+        self.prepare_release("2.3.0")
+        (self.root / "commands.tsv").write_text("", encoding="utf-8")
+        r_skip = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_MUTATE_DB_ON_RESTART="1",
+            AF_TEST_FAIL_HEALTH="1",
+        )
+        mv_cfg_shim.unlink()
+        self.assertNotEqual(r_skip.returncode, 0)
+        out_skip = self.combined_output(r_skip)
+        self.assertIn("recovery is incomplete", out_skip)
+        self.assertTrue(
+            dropin.is_file() and not dropin.is_symlink(),
+            "Recovery drop-in MUST be written even when earlier rollback failure skips the hook",
+        )
+        self.assertEqual(dropin.stat().st_mode & 0o777, 0o644)
+        self.assertIn("ExecStartPre=", dropin.read_text(encoding="utf-8"))
+        # Unit was stopped during rollback quiesce and NOT restarted
+        self.assertNotIn("af-tuwunel.service", self.running_units())
+        restarts_skip = [c for c in self.commands() if c[:2] == ["systemctl", "restart"]]
+        self.assertEqual(len(restarts_skip), 1, f"Old binary must not be restarted when hook skipped: {restarts_skip}")
+
+        # Remover MUST remove the recovery drop-in even with DELETE_DATA=false (via purge_systemd_unit)
+        r_rem = self.run_script("remove", DELETE_DATA="false")
+        self.assertEqual(r_rem.returncode, 0, self.combined_output(r_rem))
+        self.assertFalse(dropin.exists() or dropin.is_symlink(), "Remover must remove recovery drop-in even when DELETE_DATA=false")
+        self.assertFalse(dropin_dir.exists(), "purge_systemd_unit removes .service.d dir")
+        self.assertTrue(self.data_dir.is_dir(), "Retained uninstall must preserve data dir")
+        self.assertTrue(self.config_file.is_file(), "Retained uninstall must preserve config")
+
+        # Clear pending backup from skipped-hook test, reinstall cleanly, then verify AF_TUWUNEL_SKIP_DB_BACKUP=1
+        # readiness failure: does NOT restart old binary, writes drop-in, prints Case B guidance.
+        for b in (self.root / "opt").glob("tuwunel.af-backup.*"):
+            shutil.rmtree(b)
+        self.prepare_release("2.1.1")
+        r_re = self.run_script("install")
+        self.assertEqual(r_re.returncode, 0, self.combined_output(r_re))
+        self._seed_db()
+        (self.root / ".mock-db-mutated").unlink(missing_ok=True)
+        self.prepare_release("2.2.0")
+        (self.root / "commands.tsv").write_text("", encoding="utf-8")
+        r_skip_bk = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TUWUNEL_SKIP_DB_BACKUP="1",
+            AF_TEST_MUTATE_DB_ON_RESTART="1",
+            AF_TEST_FAIL_HEALTH="1",
+        )
+        self.assertNotEqual(r_skip_bk.returncode, 0)
+        out_skip_bk = self.combined_output(r_skip_bk)
+        self.assertIn("Case B", out_skip_bk)
+        self.assertIn("AF_TUWUNEL_SKIP_DB_BACKUP=1", out_skip_bk)
+        self.assertTrue(dropin.is_file() and not dropin.is_symlink(), "SKIP_DB_BACKUP failure after start must write drop-in")
+        self.assertNotIn("af-tuwunel.service", self.running_units(), "Old binary must NOT be restarted after SKIP_DB_BACKUP failure")
+        restarts_bk = [c for c in self.commands() if c[:2] == ["systemctl", "restart"]]
+        self.assertEqual(len(restarts_bk), 1, f"Expected only the initial start attempt, no rollback restart: {restarts_bk}")
+        pending_bk = [b for b in (self.root / "opt").glob("tuwunel.af-backup.*") if (b / ".af-archive-pending").exists()]
+        self.assertEqual(len(pending_bk), 1, "Pending marker must be preserved for Case B recovery")
+
+    def test_f5_3_bind_mount_data_dir_stages_in_tree_even_with_same_dev_id(self):
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+        (self.data_dir / "CURRENT").write_text("MANIFEST-BIND-V1\n", encoding="utf-8")
+        (self.data_dir / "media").mkdir(exist_ok=True)
+        media_blob = self.data_dir / "media/blob"
+        media_blob.write_bytes(b"bind-mount-media")
+        media_ino = media_blob.stat().st_ino
+
+        # Same device ID for APP_DATA_DIR and /var/lib (simulating a same-filesystem bind mount),
+        # but mountpoint -q returns 0 for APP_DATA_DIR!
+        real_mountpoint = shutil.which("mountpoint") or "/usr/bin/mountpoint"
+        mp_shim = self.root / "mock-bin/mountpoint"
+        mp_shim.write_text(
+            f'''#!/bin/sh
+last=""
+for a in "$@"; do last="$a"; done
+if [ "$last" = "{self.data_dir}" ] || [ "$last" = "{self.data_dir}/" ]; then
+    exit 0
+fi
+exec "{real_mountpoint}" "$@"
+''',
+            encoding="utf-8",
+        )
+        mp_shim.chmod(0o755)
+
+        real_mktemp = shutil.which("mktemp") or "/usr/bin/mktemp"
+        mktemp_log = self.root / "mktemp-bind.log"
+        mktemp_shim = self.root / "mock-bin/mktemp"
+        mktemp_shim.write_text(
+            f'''#!/bin/sh
+out="$("{real_mktemp}" "$@")"
+printf '%s\\n' "$out" >> "{mktemp_log}"
+printf '%s\\n' "$out"
+''',
+            encoding="utf-8",
+        )
+        mktemp_shim.chmod(0o755)
+
+        self.prepare_release("2.2.0")
+        r_rb = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_MUTATE_DB_ON_RESTART="1",
+            AF_TEST_FAIL_HEALTH="1",
+        )
+        mktemp_shim.unlink()
+        mp_shim.unlink()
+
+        self.assertNotEqual(r_rb.returncode, 0)
+        self.assertIn("did not become ready", self.combined_output(r_rb))
+        self.assertEqual((self.data_dir / "CURRENT").read_text(encoding="utf-8"), "MANIFEST-BIND-V1\n")
+        self.assertFalse((self.data_dir / "UPGRADE-SCHEMA-MARKER").exists())
+        self.assertEqual(media_blob.read_bytes(), b"bind-mount-media")
+        self.assertEqual(media_blob.stat().st_ino, media_ino)
+
+        db_stages = [
+            line.strip()
+            for line in mktemp_log.read_text(encoding="utf-8").splitlines()
+            if ".tuwunel.af-db-restore." in line
+        ]
+        self.assertEqual(len(db_stages), 1, f"Expected 1 db-restore stage dir: {db_stages}")
+        self.assertEqual(
+            Path(db_stages[0]).parent,
+            self.data_dir,
+            f"Same-fs bind mount must stage inside APP_DATA_DIR, got {db_stages[0]}",
+        )
+        self.assertEqual(list(self.data_dir.glob(".tuwunel.af-db-restore.*")), [])
+        self.assertEqual(list(self.data_dir.parent.glob(".tuwunel.af-db-restore.*")), [])
+
+        # Also verify stat -c '%m' difference triggers is_separate_mount_dir even when mountpoint returns 1
+        src = (ROOT / "packages/package/install/installpackage-tuwunel").read_text(encoding="utf-8")
+        fn_start = src.index("path_dev_id() {")
+        fn_end = src.index("snapshot_tuwunel_db() {")
+        harness = f"""
+set -euo pipefail
+{src[fn_start:fn_end]}
+mountpoint() {{ return 1; }}
+stat() {{
+    if [[ "${{1:-}}" == "-c" && "${{2:-}}" == "%m" ]]; then
+        if [[ "${{3:-}}" == "{self.data_dir}" ]]; then printf '/srv/bind-data\\n'; else printf '/\\n'; fi
+        return 0
+    fi
+    if [[ "${{1:-}}" == "-c" && "${{2:-}}" == "%d" ]]; then
+        printf '1001\\n'
+        return 0
+    fi
+    command stat "$@"
+}}
+is_separate_mount_dir "{self.data_dir}" "{self.data_dir.parent}"
+"""
+        r_stat_m = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_stat_m.returncode, 0, r_stat_m.stdout + r_stat_m.stderr)
+
+    def test_f5_4_remover_delete_data_empties_mountpoint_and_completes_removal(self):
+        import re
+
+        # Repo-wide guard check: remover must never contain rm -rf / rm -fr text even in comments
+        rem_text = (ROOT / "packages/package/remove/removepackage-tuwunel").read_text(encoding="utf-8")
+        self.assertNotRegex(rem_text, r"\brm\s+-[rf]*r[rf]*f\b|\brm\s+-[rf]*f[rf]*r\b")
+
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+        (self.data_dir / "CURRENT").write_text("MANIFEST-MNT\n", encoding="utf-8")
+        (self.data_dir / "media/nested").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "media/nested/blob.bin").write_bytes(b"blob")
+
+        # Symlink inside mountpoint data dir pointing to external precious data: must NEVER be followed
+        precious = self.root / "var/tmp/precious-mount-target"
+        precious.mkdir(parents=True)
+        (precious / "keep.txt").write_text("must-survive\n", encoding="utf-8")
+        (self.data_dir / "escape-link").symlink_to(precious)
+
+        # Mock mountpoint so APP_DATA_DIR is reported as a mount point
+        real_mountpoint = shutil.which("mountpoint") or "/usr/bin/mountpoint"
+        mp_shim = self.root / "mock-bin/mountpoint"
+        mp_shim.write_text(
+            f'''#!/bin/sh
+last=""
+for a in "$@"; do last="$a"; done
+if [ "$last" = "{self.data_dir}" ] || [ "$last" = "{self.data_dir}/" ]; then
+    exit 0
+fi
+exec "{real_mountpoint}" "$@"
+''',
+            encoding="utf-8",
+        )
+        mp_shim.chmod(0o755)
+
+        r_rem = self.run_script("remove", DELETE_DATA="true")
+        mp_shim.unlink()
+
+        self.assertEqual(r_rem.returncode, 0, self.combined_output(r_rem))
+        # Mount point itself stays, emptied
+        self.assertTrue(self.data_dir.is_dir(), "Mount point directory itself must be retained")
+        self.assertEqual(list(self.data_dir.iterdir()), [], "Mount point contents must be emptied")
+        # Symlink target untouched
+        self.assertEqual((precious / "keep.txt").read_text(encoding="utf-8"), "must-survive\n")
+        # Rest of removal completed (config, lock, user all removed)
+        self.assertFalse(self.config_dir.exists(), "Config dir must be removed after emptying mount point")
+        self.assertFalse(self.lock_file.exists(), "Lock file must be removed after emptying mount point")
+        users_file = self.root / ".mock-users"
+        users = users_file.read_text(encoding="utf-8").splitlines() if users_file.exists() else []
+        self.assertNotIn("tuwunel", users, "Service user must be purged after emptying mount point")
+        self.assertIn("[WARN]", r_rem.stderr)
+        self.assertIn("is a mount point", r_rem.stderr)
+
+        # --- Finding 3(a): mock mountinfo (rebased path) with a nested mount -> nested mount skipped ---
+        r_i2 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r_i2.returncode, 0, self.combined_output(r_i2))
+        (self.data_dir / "CURRENT").write_text("MANIFEST-DEL\n", encoding="utf-8")
+        nested_mnt = self.data_dir / "nested-vol"
+        nested_mnt.mkdir(parents=True, exist_ok=True)
+        (nested_mnt / "precious.dat").write_text("do-not-delete\n", encoding="utf-8")
+        mock_mountinfo = self.root / "mock-mountinfo"
+        mock_mountinfo.write_text(
+            f"100 1 8:1 / {self.data_dir} rw,relatime - ext4 /dev/sda1 rw\n"
+            f"101 100 8:2 / {nested_mnt} rw,relatime - ext4 /dev/sdb1 rw\n",
+            encoding="utf-8",
+        )
+        mp_shim.write_text(
+            f'#!/bin/sh\nlast=""\nfor a in "$@"; do last="$a"; done\nif [ "$last" = "{self.data_dir}" ] || [ "$last" = "{self.data_dir}/" ]; then exit 0; fi\nexec "{real_mountpoint}" "$@"\n',
+            encoding="utf-8",
+        )
+        mp_shim.chmod(0o755)
+        r_nested = self.run_script(
+            "remove",
+            extra_path_map=[("/proc/self/mountinfo", str(mock_mountinfo))],
+            DELETE_DATA="true",
+        )
+        self.assertEqual(r_nested.returncode, 0, self.combined_output(r_nested))
+        self.assertFalse((self.data_dir / "CURRENT").exists(), "Non-mount sibling file must be deleted")
+        self.assertEqual((nested_mnt / "precious.dat").read_text(encoding="utf-8"), "do-not-delete\n")
+        self.assertIn("Skipping nested mount point", r_nested.stderr)
+        self.assertFalse(self.config_dir.exists())
+        self.assertFalse(self.lock_file.exists())
+
+        # --- Finding 3(a): missing/unreadable mountinfo -> keep contents + warning + removal completes ---
+        shutil.rmtree(nested_mnt)
+        r_i3 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r_i3.returncode, 0, self.combined_output(r_i3))
+        (self.data_dir / "CURRENT").write_text("KEEP-WHEN-NO-MOUNTINFO\n", encoding="utf-8")
+        missing_mountinfo = self.root / "nonexistent-mountinfo"
+        r_miss = self.run_script(
+            "remove",
+            extra_path_map=[("/proc/self/mountinfo", str(missing_mountinfo))],
+            DELETE_DATA="true",
+        )
+        self.assertEqual(r_miss.returncode, 0, self.combined_output(r_miss))
+        self.assertEqual(
+            (self.data_dir / "CURRENT").read_text(encoding="utf-8"),
+            "KEEP-WHEN-NO-MOUNTINFO\n",
+            "Unreadable mountinfo must keep mount point contents rather than walking blind",
+        )
+        self.assertIn("[WARN]", r_miss.stderr)
+        self.assertIn("keeping its contents", r_miss.stderr)
+        self.assertFalse(self.config_dir.exists(), "Removal must still purge config dir")
+        self.assertFalse(self.lock_file.exists(), "Removal must still remove lock file")
+        users = users_file.read_text(encoding="utf-8").splitlines() if users_file.exists() else []
+        self.assertNotIn("tuwunel", users, "Removal must still purge service user")
+
+        # --- Finding 3(b): entry failing to unlink (real EACCES + EBUSY) -> warn + continue + removal completes ---
+        (self.data_dir / "CURRENT").unlink(missing_ok=True)
+        r_i4 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r_i4.returncode, 0, self.combined_output(r_i4))
+        (self.data_dir / "removable.sst").write_text("bye\n", encoding="utf-8")
+        busy_file = self.data_dir / "busy.file"
+        busy_file.write_text("busy\n", encoding="utf-8")
+        ro_dir = self.data_dir / "ro-subdir"
+        ro_dir.mkdir(parents=True, exist_ok=True)
+        (ro_dir / "locked.txt").write_text("stuck\n", encoding="utf-8")
+        ro_dir.chmod(0o555)
+        self.addCleanup(lambda: ro_dir.chmod(0o755) if ro_dir.exists() else None)
+
+        py_ebusy_shim = self.root / "mock-bin/python3"
+        py_ebusy_shim.write_text(
+            '''#!/usr/bin/python3
+import os, subprocess, sys
+real_py = os.environ["AF_REAL_PYTHON"]
+args = sys.argv[1:]
+if os.environ.get("AF_TEST_INJECT_UNLINK_EBUSY") == "1" and "-" in args:
+    src = sys.stdin.read()
+    if "load_mountinfo_paths" in src:
+        patch = (
+            "import errno as _af_errno, os as _af_os\\n"
+            "_orig_unlink = _af_os.unlink\\n"
+            "def _patched_unlink(path, *a, **kw):\\n"
+            "    if str(path) == 'busy.file':\\n"
+            "        raise OSError(_af_errno.EBUSY, 'Device or resource busy', path)\\n"
+            "    return _orig_unlink(path, *a, **kw)\\n"
+            "_af_os.unlink = _patched_unlink\\n"
+        )
+        src = patch + src
+    res = subprocess.run([real_py, *args], input=src, text=True)
+    sys.exit(res.returncode)
+os.execv(real_py, [real_py, *args])
+''',
+            encoding="utf-8",
+        )
+        py_ebusy_shim.chmod(0o755)
+        try:
+            r_err = self.run_script(
+                "remove",
+                extra_path_map=[("/proc/self/mountinfo", str(mock_mountinfo))],
+                DELETE_DATA="true",
+                AF_REAL_PYTHON=sys.executable,
+                AF_TEST_INJECT_UNLINK_EBUSY="1",
+            )
+        finally:
+            py_ebusy_shim.unlink(missing_ok=True)
+            mp_shim.unlink(missing_ok=True)
+            if ro_dir.exists():
+                ro_dir.chmod(0o755)
+
+        self.assertEqual(r_err.returncode, 0, self.combined_output(r_err))
+        self.assertFalse((self.data_dir / "removable.sst").exists(), "Removable sibling must be unlinked")
+        self.assertTrue(busy_file.is_file(), "EBUSY file retained with warning")
+        self.assertTrue((ro_dir / "locked.txt").is_file(), "EACCES file retained with warning")
+        self.assertIn("[WARN]", r_err.stderr)
+        self.assertIn("busy.file", r_err.stderr)
+        self.assertIn("locked.txt", r_err.stderr)
+        self.assertFalse(self.config_dir.exists(), "Removal must still purge config dir after unlink errors")
+        self.assertFalse(self.lock_file.exists(), "Removal must still remove lock file after unlink errors")
+        users = users_file.read_text(encoding="utf-8").splitlines() if users_file.exists() else []
+        self.assertNotIn("tuwunel", users, "Removal must still purge service user after unlink errors")
+
+    def test_f5_5_strict_db_read_distinct_errors_for_cap_space_and_symlink(self):
+        db_dir = self.root / "var/lib/aetherflow"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db_path = db_dir / "aetherflow.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, base_domain TEXT)")
+            conn.execute("INSERT INTO settings (id, base_domain) VALUES (1, 'strict.example.com')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # (a) Symlinked parent directory -> distinct "symlinked path" error
+        sym_parent = self.root / "var/lib/af-sym-parent"
+        sym_parent.symlink_to(db_dir)
+        r_sym_dir = self.run_script("install", AF_DB_PATH=str(sym_parent / "aetherflow.sqlite"))
+        self.assertNotEqual(r_sym_dir.returncode, 0)
+        out_sym_dir = self.combined_output(r_sym_dir)
+        self.assertIn("symlinked path", out_sym_dir)
+        self.assertFalse(self.config_file.exists())
+
+        # (b) Symlinked DB file -> distinct "symlinked path" error
+        sym_db = db_dir / "sym-db.sqlite"
+        sym_db.symlink_to(db_path)
+        r_sym_file = self.run_script("install", AF_DB_PATH=str(sym_db))
+        self.assertNotEqual(r_sym_file.returncode, 0)
+        out_sym_file = self.combined_output(r_sym_file)
+        self.assertIn("symlinked path", out_sym_file)
+        self.assertFalse(self.config_file.exists())
+
+        # (c) Size cap exceeded (> 2 GiB sparse WAL-mode SQLite file, 0 real disk blocks)
+        big_db = db_dir / "oversized.sqlite"
+        shutil.copy2(db_path, big_db)
+        with big_db.open("r+b") as fh:
+            fh.truncate(2 * 1024 * 1024 * 1024 + 4096)
+        r_cap = self.run_script("install", AF_DB_PATH=str(big_db))
+        big_db.unlink()
+        self.assertNotEqual(r_cap.returncode, 0)
+        out_cap = self.combined_output(r_cap)
+        self.assertIn("size cap exceeded", out_cap)
+        self.assertFalse(self.config_file.exists())
+
+        # (d) No scratch space -> distinct "no scratch space (needed N MiB, free M MiB on X)" error
+        py_shim = self.root / "mock-bin/python3"
+        py_shim.write_text(
+            '''#!/usr/bin/python3
+import os, subprocess, sys
+real_py = os.environ["AF_REAL_PYTHON"]
+args = sys.argv[1:]
+if os.environ.get("AF_TEST_TINY_SCRATCH") == "1" and "-" in args:
+    src = sys.stdin.read()
+    if "create_private_scratch" in src:
+        patch = (
+            "import os as _af_os\\n"
+            "class _TinyVfs:\\n"
+            "    f_bavail = 256\\n"
+            "    f_frsize = 4096\\n"
+            "    f_bsize = 4096\\n"
+            "_af_os.fstatvfs = lambda _fd: _TinyVfs()\\n"
+        )
+        src = patch + src
+    res = subprocess.run([real_py, *args], input=src, text=True)
+    sys.exit(res.returncode)
+os.execv(real_py, [real_py, *args])
+''',
+            encoding="utf-8",
+        )
+        py_shim.chmod(0o755)
+        try:
+            r_nospace = self.run_script(
+                "install",
+                AF_DB_PATH=str(db_path),
+                AF_REAL_PYTHON=sys.executable,
+                AF_TEST_TINY_SCRATCH="1",
+            )
+        finally:
+            py_shim.unlink()
+        self.assertNotEqual(r_nospace.returncode, 0)
+        out_nospace = self.combined_output(r_nospace)
+        self.assertIn("no scratch space (needed", out_nospace)
+        self.assertIn("free 1 MiB on", out_nospace)
+        self.assertFalse(self.config_file.exists())
+
+        # (e) Explicit AF_TUWUNEL_SERVER_NAME CLI workaround succeeds despite symlinked DB
+        r_override = self.run_script(
+            "install",
+            AF_DB_PATH=str(sym_db),
+            AF_TUWUNEL_SERVER_NAME="matrix.example.com",
+        )
+        self.assertEqual(r_override.returncode, 0, self.combined_output(r_override))
+        cfg = tomllib.loads(self.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["global"]["server_name"], "matrix.example.com")
+
+    def test_f5_6_forced_scratch_rollback_journal_begin_exclusive_triggers_lock_probe(self):
+        db_dir = self.root / "var/lib/aetherflow"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db_path = db_dir / "aetherflow.sqlite"
+        conn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, base_domain TEXT)")
+            conn.execute("INSERT INTO settings (id, base_domain) VALUES (1, 'rollback.example.com')")
+        finally:
+            conn.close()
+
+        # Spawn and reap our own helper process holding BEGIN EXCLUSIVE on the rollback-journal DB
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sqlite3, sys\n"
+                    f"c = sqlite3.connect({str(db_path)!r}, isolation_level=None)\n"
+                    "c.execute('BEGIN EXCLUSIVE')\n"
+                    "print('LOCKED', flush=True)\n"
+                    "sys.stdin.read()\n"
+                    "c.execute('ROLLBACK')\n"
+                    "c.close()\n"
+                ),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        probe_log = self.root / "lock-probe-hits.log"
+        py_shim = self.root / "mock-bin/python3"
+        try:
+            ready_line = holder.stdout.readline().strip()
+            if ready_line != "LOCKED":
+                self.fail(f"Helper failed to acquire BEGIN EXCLUSIVE (got {ready_line!r}): {holder.stderr.read()}")
+
+            # Force scratch mode even when unprivileged and log when db_is_exclusively_locked returns True
+            py_shim.write_text(
+                f'''#!/usr/bin/python3
+import os, subprocess, sys
+real_py = os.environ["AF_REAL_PYTHON"]
+args = sys.argv[1:]
+if os.environ.get("AF_TEST_FORCE_SCRATCH_PROBE") == "1" and "-" in args:
+    src = sys.stdin.read()
+    if "db_is_exclusively_locked" in src:
+        src = src.replace(
+            "use_scratch = is_root or is_wal_mode or (wal_fd >= 0)",
+            "use_scratch = True",
+        )
+        src = src.replace(
+            "return l_type != fcntl.F_UNLCK",
+            "locked = l_type != fcntl.F_UNLCK\\n        if locked:\\n            with open({str(probe_log)!r}, 'a', encoding='utf-8') as _pf: _pf.write('LOCK_PROBE_FIRED\\\\n')\\n        return locked",
+        )
+    res = subprocess.run([real_py, *args], input=src, text=True)
+    sys.exit(res.returncode)
+os.execv(real_py, [real_py, *args])
+''',
+                encoding="utf-8",
+            )
+            py_shim.chmod(0o755)
+
+            r = self.run_script(
+                "install",
+                AF_DB_PATH=str(db_path),
+                AF_REAL_PYTHON=sys.executable,
+                AF_TEST_FORCE_SCRATCH_PROBE="1",
+            )
+        finally:
+            if py_shim.exists():
+                py_shim.unlink()
+            for pipe in (holder.stdin, holder.stdout, holder.stderr):
+                if pipe:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            try:
+                holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                holder.terminate()
+                try:
+                    holder.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    holder.kill()
+                    holder.wait(timeout=5)
+
+        self.assertNotEqual(r.returncode, 0)
+        out = self.combined_output(r)
+        self.assertIn("Unable to read AetherFlow base domain", out)
+        self.assertIn("database is locked", out)
+        self.assertTrue(probe_log.exists(), "Expected db_is_exclusively_locked probe branch to fire")
+        self.assertIn("LOCK_PROBE_FIRED", probe_log.read_text(encoding="utf-8"))
+
+    def test_f5_7_db_restore_prints_error_on_early_mktemp_and_cp_failures(self):
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "CURRENT").write_text("MANIFEST-LIVE\n", encoding="utf-8")
+        snap = self.root / "opt/complete-snap"
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / "CURRENT").write_text("MANIFEST-SNAP\n", encoding="utf-8")
+        (snap / ".af-snapshot-complete").write_text("", encoding="utf-8")
+
+        src = (ROOT / "packages/package/install/installpackage-tuwunel").read_text(encoding="utf-8")
+        fn_start = src.index("path_dev_id() {")
+        fn_end = src.index("tuwunel_archive_rollback_hook() {")
+
+        # 1. Early mktemp failure prints specific print_error
+        harness_mktemp = f"""
+set -euo pipefail
+SERVICE_NAME="af-tuwunel"
+print_error() {{ printf '[ERROR] %s\\n' "$*" >&2; }}
+validate_config_paths() {{ return 0; }}
+{src[fn_start:fn_end]}
+mktemp() {{ return 1; }}
+set +e
+restore_tuwunel_db_from_snapshot "{snap}" "{self.data_dir}"
+exit $?
+"""
+        r_mk = subprocess.run(["bash", "-c", harness_mktemp], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r_mk.returncode, 0)
+        self.assertIn("[ERROR]", r_mk.stderr)
+        self.assertIn("Failed to create RocksDB restore staging directory", r_mk.stderr)
+
+        # 2. Early cp failure prints specific print_error and cleans up staging dir
+        harness_cp = f"""
+set -euo pipefail
+SERVICE_NAME="af-tuwunel"
+print_error() {{ printf '[ERROR] %s\\n' "$*" >&2; }}
+validate_config_paths() {{ return 0; }}
+{src[fn_start:fn_end]}
+cp() {{ return 1; }}
+set +e
+restore_tuwunel_db_from_snapshot "{snap}" "{self.data_dir}"
+exit $?
+"""
+        r_cp = subprocess.run(["bash", "-c", harness_cp], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r_cp.returncode, 0)
+        self.assertIn("[ERROR]", r_cp.stderr)
+        self.assertIn("Failed to copy RocksDB snapshot entry", r_cp.stderr)
+        self.assertEqual(list(self.data_dir.parent.glob(".tuwunel.af-db-restore.*")), [])
+
+    def test_f5_8_pending_backup_refused_before_sizing_and_headroom_checks(self):
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+
+        pend = self.root / "opt/tuwunel.af-backup.pend88"
+        pend.mkdir(parents=True)
+        (pend / ".af-archive-owner").write_text("af-tuwunel\n", encoding="utf-8")
+        (pend / ".af-archive-pending").write_text("", encoding="utf-8")
+
+        self.prepare_release("2.2.0")
+        (self.root / "commands.tsv").write_text("", encoding="utf-8")
+        # Deliberately set tiny DB limit + tiny free disk space that would fail sizing if sizing ran first
+        r2 = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TUWUNEL_MAX_DB_BACKUP_MB="1",
+            AF_TEST_DU_NO_MEDIA_MB="5000",
+            AF_TEST_DF_OPT_MB="1",
+            AF_TEST_DF_DATA_MB="1",
+        )
+        self.assertNotEqual(r2.returncode, 0)
+        out2 = self.combined_output(r2)
+        self.assertIn("interrupted application update needs recovery", out2)
+        self.assertNotIn("exceeds the automatic rollback snapshot limit", out2)
+        self.assertNotIn("Insufficient free disk space", out2)
+        du_cmds = [c for c in self.commands() if c[0] == "du"]
+        self.assertEqual(du_cmds, [], f"Pending-backup refusal must run before du sizing: {du_cmds}")
+
+    def test_f5_9_staging_sweep_logs_removals_and_cleans_opt_unit_and_stale_dom_scratch(self):
+        import time
+
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+
+        precious = self.root / "var/tmp/precious-sweep9"
+        precious.mkdir(parents=True, exist_ok=True)
+        (precious / "keep.txt").write_text("safe\n", encoding="utf-8")
+
+        def plant_all():
+            now = time.time()
+            opt_stage = self.root / "opt/.tuwunel.af-restore.opt123"
+            unit_stage = self.root / "etc/systemd/system/.af-tuwunel.service.af-restore.uni456"
+            stale_dom = self.root / "var/tmp/.af-tuwunel-dom.99999.0123456789abcdef0123456789abcdef"
+            fresh_dom = self.root / "var/tmp/.af-tuwunel-dom.99998.fedcba9876543210fedcba9876543210"
+            badmode_dom = self.root / "var/tmp/.af-tuwunel-dom.99997.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            for d in (opt_stage, unit_stage, stale_dom, fresh_dom, badmode_dom):
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "f").write_text("x\n", encoding="utf-8")
+            stale_dom.chmod(0o700)
+            fresh_dom.chmod(0o700)
+            badmode_dom.chmod(0o755)
+            os.utime(stale_dom, (now - 120, now - 120))
+            os.utime(fresh_dom, (now + 120, now + 120))
+            os.utime(badmode_dom, (now - 120, now - 120))
+            opt_sym = self.root / "opt/.tuwunel.af-restore.sym999"
+            if not opt_sym.exists() and not opt_sym.is_symlink():
+                opt_sym.symlink_to(precious)
+            return opt_stage, unit_stage, stale_dom, fresh_dom, badmode_dom, opt_sym
+
+        opt_stage, unit_stage, stale_dom, fresh_dom, badmode_dom, opt_sym = plant_all()
+
+        # Installer sweep cleans opt/unit staging + stale 0700 dom scratch and logs each removal
+        self.prepare_release("2.2.0")
+        r_upd = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertEqual(r_upd.returncode, 0, self.combined_output(r_upd))
+        self.assertFalse(opt_stage.exists())
+        self.assertFalse(unit_stage.exists())
+        self.assertFalse(stale_dom.exists())
+        self.assertTrue(fresh_dom.is_dir(), "In-flight/newer .af-tuwunel-dom.* must not be swept")
+        self.assertTrue(badmode_dom.is_dir(), "Non-0700 .af-tuwunel-dom.* must not be swept")
+        self.assertTrue(opt_sym.is_symlink())
+        self.assertEqual((precious / "keep.txt").read_text(encoding="utf-8"), "safe\n")
+        inst_log = self.install_log()
+        self.assertIn(f"Removed leftover Tuwunel staging/scratch directory: {opt_stage}", inst_log)
+        self.assertIn(f"Removed leftover Tuwunel staging/scratch directory: {unit_stage}", inst_log)
+        self.assertIn(f"Removed leftover Tuwunel staging/scratch directory: {stale_dom}", inst_log)
+
+        # Remover (DELETE_DATA=true) sweeps the same leftovers and logs each removal
+        opt_stage, unit_stage, stale_dom, fresh_dom, badmode_dom, opt_sym = plant_all()
+        r_rem = self.run_script("remove", DELETE_DATA="true")
+        self.assertEqual(r_rem.returncode, 0, self.combined_output(r_rem))
+        self.assertFalse(opt_stage.exists())
+        self.assertFalse(unit_stage.exists())
+        self.assertFalse(stale_dom.exists())
+        self.assertTrue(fresh_dom.is_dir())
+        self.assertTrue(badmode_dom.is_dir())
+        self.assertTrue(opt_sym.is_symlink())
+        self.assertEqual((precious / "keep.txt").read_text(encoding="utf-8"), "safe\n")
+        rem_log_path = self.root / "var/log/aetherflow/remove-tuwunel.log"
+        rem_log = rem_log_path.read_text(encoding="utf-8") if rem_log_path.exists() else ""
+        self.assertIn(f"Removed leftover Tuwunel staging/scratch directory: {opt_stage}", rem_log)
+        self.assertIn(f"Removed leftover Tuwunel staging/scratch directory: {unit_stage}", rem_log)
+        self.assertIn(f"Removed leftover Tuwunel staging/scratch directory: {stale_dom}", rem_log)
+
+    def test_f6_in_tree_quarantine_excluded_from_du_snapshot_swap_and_chown(self):
+        r1 = self.run_script("install", AETHERFLOW_BASE_DOMAIN="example.com")
+        self.assertEqual(r1.returncode, 0, self.combined_output(r1))
+        self._seed_db()
+
+        quar = self.data_dir / ".af-quarantine.20261220-120000"
+        quar.mkdir(mode=0o700)
+        quar_file = quar / "old-mixed.sst"
+        quar_file.write_text("quarantined-data\n", encoding="utf-8")
+        quar_ino = quar_file.stat().st_ino
+
+        # Track whether safe_chown_tree attempts fchown on .af-quarantine.*
+        chown_log = self.root / "fchown-walk.log"
+        py_chown_shim = self.root / "mock-bin/python3"
+        py_chown_shim.write_text(
+            f'''#!/usr/bin/python3
+import os, subprocess, sys
+real_py = os.environ["AF_REAL_PYTHON"]
+args = sys.argv[1:]
+if os.environ.get("AF_TEST_TRACE_CHOWN") == "1" and "-" in args:
+    src = sys.stdin.read()
+    if "def walk_fd(" in src:
+        src = src.replace(
+            "def walk_fd(dfd, rel_prefix):",
+            "def walk_fd(dfd, rel_prefix):\\n        with open({str(chown_log)!r}, 'a', encoding='utf-8') as _lf: _lf.write(f'WALK:{{rel_prefix}}\\\\n')",
+        )
+    res = subprocess.run([real_py, *args], input=src, text=True)
+    sys.exit(res.returncode)
+os.execv(real_py, [real_py, *args])
+''',
+            encoding="utf-8",
+        )
+        py_chown_shim.chmod(0o755)
+
+        # 1. Rollback update: verify du excludes .af-quarantine.*, snapshot excludes it,
+        #    restore swap leaves it untouched in place (same inode), and safe_chown_tree skips it.
+        self.prepare_release("2.2.0")
+        (self.root / "commands.tsv").write_text("", encoding="utf-8")
+        try:
+            r_rb = self.run_script(
+                "install",
+                AF_PACKAGE_ACTION="update",
+                AF_TEST_MUTATE_DB_ON_RESTART="1",
+                AF_TEST_FAIL_HEALTH="1",
+                AF_REAL_PYTHON=sys.executable,
+                AF_TEST_TRACE_CHOWN="1",
+            )
+        finally:
+            py_chown_shim.unlink(missing_ok=True)
+
+        self.assertNotEqual(r_rb.returncode, 0)
+        du_cmds = [c for c in self.commands() if c[0] == "du"]
+        self.assertTrue(
+            any(f"--exclude={self.data_dir}/.af-quarantine.*" in c for c in du_cmds),
+            f"du must exclude .af-quarantine.*: {du_cmds}",
+        )
+        self.assertEqual((self.data_dir / "CURRENT").read_text(encoding="utf-8"), "MANIFEST-000001\n")
+        self.assertTrue(quar_file.is_file(), "In-tree quarantine must survive rollback swap")
+        self.assertEqual(quar_file.stat().st_ino, quar_ino, "In-tree quarantine must not be moved/recreated")
+        self.assertEqual(quar_file.read_text(encoding="utf-8"), "quarantined-data\n")
+        walked = chown_log.read_text(encoding="utf-8") if chown_log.exists() else ""
+        self.assertNotIn(".af-quarantine.", walked, f"safe_chown_tree must never descend into .af-quarantine.*: {walked}")
+
+        # Verify snapshot_tuwunel_db excluded .af-quarantine.* from backup data-db
+        backups = sorted((self.root / "opt").glob("tuwunel.af-backup.*"))
+        self.assertTrue(backups)
+        for b in backups:
+            if (b / "data-db").is_dir():
+                self.assertEqual(list((b / "data-db").glob(".af-quarantine.*")), [], "Snapshot must exclude .af-quarantine.*")
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        installer_src = (ROOT / "packages/package/install/installpackage-tuwunel").read_text(encoding="utf-8")
+        remover_src = (ROOT / "packages/package/remove/removepackage-tuwunel").read_text(encoding="utf-8")
+        for label, src in (("installpackage-tuwunel", installer_src), ("removepackage-tuwunel", remover_src)):
+            for forbidden in (":-/" + "var/log/aetherflow", ":-/" + "var/lib/aetherflow", ":-/" + "var/tmp"):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
+class TuwunelCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("tuwunel")
 
 
 if __name__ == "__main__":
