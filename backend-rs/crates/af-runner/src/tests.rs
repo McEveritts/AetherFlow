@@ -313,6 +313,11 @@ fn selfhosted_gap_units_keep_their_sandbox_hardening() {
     let open_webui_dropin = render_systemd_sandbox_dropin("python", "af-open-webui.service", &[]);
     assert!(open_webui_dropin.contains("ProcSubset=all"));
 
+    // Gokapi 2.2.x panics in serverstats.GetCpuUsage when /proc/stat is hidden (ProcSubset=pid).
+    let gokapi_dropin = render_systemd_sandbox_dropin("go", "af-gokapi.service", &[]);
+    assert!(gokapi_dropin.contains("ProcSubset=all"));
+    assert!(gokapi_dropin.contains("ProtectHome=yes"));
+
     // MeTube, PhotoPrism and the other Tier 1 units set ProtectHome=true; the drop-in must not
     // downgrade it.
     for unit in [
