@@ -10,12 +10,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from installer_test_helpers import replace_paths_once, stage_common_sh_into  # noqa: E402
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 
 MOCK_COMMAND = r'''#!/usr/bin/env python3
@@ -27,6 +29,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import sys
 import time
 
@@ -64,10 +67,62 @@ def _ipv4_to_proc_hex(ip_str: str) -> str:
     try:
         ip_obj = ipaddress.ip_address(cleaned)
         if ip_obj.version == 4:
-            return ip_obj.packed[::-1].hex().upper()
+            word = struct.unpack("=I", ip_obj.packed)[0]
+            return f"{word:08X}"
     except ValueError:
         pass
     return "0100007F"
+
+def _ip_to_proc_entry(ip_str: str, force_tcp6_mapped: bool = False):
+    cleaned = (ip_str or "127.0.0.1").strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if cleaned == "*":
+        return "tcp6", "00000000000000000000000000000000"
+    if cleaned.lower() in ("", "localhost"):
+        cleaned = "127.0.0.1"
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError:
+        ip_obj = ipaddress.IPv4Address("127.0.0.1")
+    if ip_obj.version == 4:
+        if force_tcp6_mapped:
+            mapped = ipaddress.IPv6Address(b"\x00" * 10 + b"\xff\xff" + ip_obj.packed)
+            words = struct.unpack("=4I", mapped.packed)
+            return "tcp6", "".join(f"{w:08X}" for w in words)
+        word = struct.unpack("=I", ip_obj.packed)[0]
+        return "tcp", f"{word:08X}"
+    words = struct.unpack("=4I", ip_obj.packed)
+    return "tcp6", "".join(f"{w:08X}" for w in words)
+
+def _advance_clock_skew(delta_sec: int):
+    skew_path_str = env_flag("AF_STIRLING_TEST_CLOCK_SKEW_FILE", "")
+    if not skew_path_str or delta_sec <= 0:
+        return
+    skew_path = Path(skew_path_str)
+    cur = 0
+    if skew_path.is_file():
+        try:
+            cur = int(skew_path.read_text(encoding="utf-8").strip() or "0")
+        except ValueError:
+            cur = 0
+    skew_path.write_text(f"{cur + delta_sec}\n", encoding="utf-8")
+
+def _set_clock_skew_for_remaining(target_remaining: int):
+    skew_path_str = env_flag("AF_STIRLING_TEST_CLOCK_SKEW_FILE", "")
+    budget_str = env_flag("AF_STIRLING_JOB_BUDGET", "")
+    start_str = env_flag("TEST_CLOCK_START_MONO", "")
+    if not skew_path_str or not budget_str.isdigit():
+        return
+    budget = int(budget_str)
+    elapsed = 0
+    if start_str:
+        try:
+            elapsed = max(0, int(time.monotonic() - float(start_str)))
+        except ValueError:
+            elapsed = 0
+    desired_skew = max(0, budget - elapsed - target_remaining)
+    Path(skew_path_str).write_text(f"{desired_skew}\n", encoding="utf-8")
 
 def _read_stirling_env():
     env_file = root / "etc/stirling-pdf/stirling-pdf.env"
@@ -102,35 +157,39 @@ def _write_proc_pid(pid: int, ppid: int, comm: str, inode: int):
         fd3.unlink()
     fd3.symlink_to(f"socket:[{inode}]")
 
-def _tcp_listen_line(slot: int, ip_hex: str, port: int, inode: int, uid: int = 998) -> str:
+def _tcp_listen_line(slot: int, ip_hex: str, port: int, inode: int, uid: int = 998, is_v6: bool = False) -> str:
+    rem_zero = "00000000000000000000000000000000" if is_v6 else "00000000"
     return (
-        f"  {slot}: {ip_hex}:{port:04X} 00000000:0000 0A 00000000:00000000 "
+        f"  {slot}: {ip_hex}:{port:04X} {rem_zero}:0000 0A 00000000:00000000 "
         f"00:00000000 00000000 {uid:5d}        0 {inode} 1 0000000000000000 100 0 0 10 0\n"
     )
 
 def _clear_owned_listener():
     pr = _proc_root()
     shutil.rmtree(pr / "5432", ignore_errors=True)
-    tcp_path = pr / "net/tcp"
-    if tcp_path.is_file():
-        lines = tcp_path.read_text(encoding="utf-8", errors="replace").splitlines(True)
-        kept = [lines[0]] if lines else [PROC_TCP_HEADER]
-        for ln in lines[1:]:
-            if " 990001 " in ln:
-                continue
-            kept.append(ln)
-        tcp_path.write_text("".join(kept), encoding="utf-8")
+    for table in ("tcp", "tcp6"):
+        tcp_path = pr / "net" / table
+        if tcp_path.is_file():
+            lines = tcp_path.read_text(encoding="utf-8", errors="replace").splitlines(True)
+            kept = [lines[0]] if lines else [PROC_TCP_HEADER]
+            for ln in lines[1:]:
+                if " 990001 " in ln:
+                    continue
+                kept.append(ln)
+            tcp_path.write_text("".join(kept), encoding="utf-8")
 
 def _set_owned_listener(addr: str, port: int):
     pr = _proc_root()
     (pr / "net").mkdir(parents=True, exist_ok=True)
     _clear_owned_listener()
     _write_proc_pid(5432, 1, "java", 990001)
-    tcp_path = pr / "net/tcp"
+    force_mapped = env_flag("TEST_LISTENER_TCP6_MAPPED", "0") == "1"
+    table, ip_hex = _ip_to_proc_entry(addr, force_tcp6_mapped=force_mapped)
+    tcp_path = pr / "net" / table
     existing = tcp_path.read_text(encoding="utf-8", errors="replace").splitlines(True) if tcp_path.is_file() else [PROC_TCP_HEADER]
     if not existing:
         existing = [PROC_TCP_HEADER]
-    existing.append(_tcp_listen_line(len(existing) - 1, _ipv4_to_proc_hex(addr), port, 990001, uid=998))
+    existing.append(_tcp_listen_line(len(existing) - 1, ip_hex, port, 990001, uid=998, is_v6=(table == "tcp6")))
     tcp_path.write_text("".join(existing), encoding="utf-8")
 
 def _set_foreign_listener(addr: str, port: int, replace_all: bool = False):
@@ -139,12 +198,14 @@ def _set_foreign_listener(addr: str, port: int, replace_all: bool = False):
     if replace_all:
         _clear_owned_listener()
     _write_proc_pid(9999, 1, "squatter", 880001)
-    tcp_path = pr / "net/tcp"
+    force_mapped = env_flag("TEST_LISTENER_TCP6_MAPPED", "0") == "1"
+    table, ip_hex = _ip_to_proc_entry(addr, force_tcp6_mapped=force_mapped)
+    tcp_path = pr / "net" / table
     existing = [PROC_TCP_HEADER] if replace_all or not tcp_path.is_file() else tcp_path.read_text(encoding="utf-8", errors="replace").splitlines(True)
     if not existing:
         existing = [PROC_TCP_HEADER]
     if not any(" 880001 " in ln for ln in existing):
-        existing.append(_tcp_listen_line(len(existing) - 1, _ipv4_to_proc_hex(addr), port, 880001, uid=1000))
+        existing.append(_tcp_listen_line(len(existing) - 1, ip_hex, port, 880001, uid=1000, is_v6=(table == "tcp6")))
     tcp_path.write_text("".join(existing), encoding="utf-8")
 
 def write_mock_java_bin(dest: Path, version: str):
@@ -404,9 +465,21 @@ if command == "apt-get":
     slow_apt = env_flag("TEST_SLOW_APT_SECONDS", "")
     if slow_apt:
         time.sleep(float(slow_apt))
+    slow_apt_update = env_flag("TEST_SLOW_APT_UPDATE_SECONDS", "")
+    if slow_apt_update and "update" in args:
+        time.sleep(float(slow_apt_update))
     slow_apt_install = env_flag("TEST_SLOW_APT_INSTALL_SECONDS", "")
     if slow_apt_install and "install" in args:
         time.sleep(float(slow_apt_install))
+    adv_upd = env_flag("TEST_APT_UPDATE_ADVANCE_SECONDS", "")
+    if adv_upd and "update" in args:
+        _advance_clock_skew(int(adv_upd))
+    set_rem_upd = env_flag("TEST_APT_UPDATE_SET_REMAINING", "")
+    if set_rem_upd and "update" in args:
+        _set_clock_skew_for_remaining(int(set_rem_upd))
+    adv_inst = env_flag("TEST_APT_INSTALL_ADVANCE_SECONDS", "")
+    if adv_inst and "install" in args:
+        _advance_clock_skew(int(adv_inst))
     state = load_state()
     failure = env_flag("TEST_FAILURE", "")
     if "update" in args:
@@ -752,10 +825,16 @@ if command == "curl":
             sys.exit(22)
         if out_file:
             shutil.copyfile(dl_jar, out_file)
+        jar_set_rem = env_flag("TEST_JAR_CURL_SET_REMAINING", "")
+        if jar_set_rem:
+            _set_clock_skew_for_remaining(int(jar_set_rem))
         sys.exit(0)
 
     # 5. Readiness endpoint (/api/v1/info/status)
     if "/api/v1/info/status" in url:
+        adv_rd = env_flag("TEST_READINESS_CURL_ADVANCE_SECONDS", "")
+        if adv_rd:
+            _advance_clock_skew(int(adv_rd))
         if failure == "readiness":
             sys.exit(7)
         if not (root / ".service-running").exists():
@@ -815,6 +894,9 @@ if command == "curl":
         is_default = (username == "admin" and password == "stirling")
         if auth_mode == "sso-only":
             resp = {"error": "Username/password authentication is not enabled. Please use the configured authentication method."}
+            code = "403"
+        elif auth_mode == "sso-only-partial":
+            resp = {"error": "Username/password authentication is not enabled"}
             code = "403"
         elif auth_mode == "generic-403":
             resp = {"error": "Forbidden"}
@@ -1129,6 +1211,8 @@ class StirlingPdfInstallerTests(unittest.TestCase):
                 env.pop(k, None)
             else:
                 env[k] = v
+        if "AF_STIRLING_TEST_CLOCK_SKEW_FILE" in env:
+            env.setdefault("TEST_CLOCK_START_MONO", str(time.monotonic()))
         return subprocess.run(
             ["bash", str(dst_script)],
             env=env,
@@ -2638,14 +2722,19 @@ class StirlingPdfInstallerTests(unittest.TestCase):
         self.assertEqual((self.root / "opt/stirling-pdf/.af-version").read_text().strip(), "3.6.0")
 
     def test_overall_wall_clock_budget_bounds_apt_downloads_and_readiness(self):
-        # (a) Slow apt-get install is actually reached and terminated by timeout when AF_STIRLING_JOB_BUDGET expires,
-        #     and triggers bounded dpkg --configure -a recovery.
+        skew_file = self.root / ".test-clock-skew"
+
+        # (a) Slow apt-get install is reached with deterministic clock skew and terminated by timeout --foreground
+        #     when AF_STIRLING_JOB_BUDGET expires, triggering bounded dpkg --configure -a recovery.
         (self.root / "commands.jsonl").unlink(missing_ok=True)
+        skew_file.write_text("0\n", encoding="utf-8")
         res_apt = self.run_script(
             "install",
-            AF_STIRLING_JOB_BUDGET="12",
+            AF_STIRLING_JOB_BUDGET="300",
             AF_STIRLING_MIN_APT_BUDGET="0",
-            TEST_SLOW_APT_INSTALL_SECONDS="20",
+            AF_STIRLING_TEST_CLOCK_SKEW_FILE=str(skew_file),
+            TEST_APT_UPDATE_SET_REMAINING="3",
+            TEST_SLOW_APT_INSTALL_SECONDS="15",
         )
         self.assertNotEqual(res_apt.returncode, 0, "Slow apt-get install must fail when job budget expires")
         out_apt = (res_apt.stdout + res_apt.stderr).lower()
@@ -2658,7 +2747,7 @@ class StirlingPdfInstallerTests(unittest.TestCase):
         )
         self.assertTrue(
             any(c["cmd"] == "dpkg" and "--configure" in c.get("args", []) and "-a" in c.get("args", []) for c in cmds_apt),
-            f"Expected bounded dpkg --configure -a recovery after apt-get timeout; cmds={cmds_apt}",
+            f"Expected bounded dpkg --configure -a recovery after apt-get install timeout; cmds={cmds_apt}",
         )
 
         # (b) Small AF_STIRLING_JOB_BUDGET caps both JAR download and Adoptium key download --max-time / --retry-max-time
@@ -2688,18 +2777,21 @@ class StirlingPdfInstallerTests(unittest.TestCase):
             self.assertEqual(kc.get("proto"), "=https", f"curl shim must preserve --proto =https: {kc}")
             self.assertEqual(kc.get("proto_redir"), "=https", f"curl shim must preserve --proto-redir =https: {kc}")
 
-        # (c) Budget exhausted during update readiness actually reaches readiness, caps AF_READINESS_TIMEOUT,
-        #     fails closed with readiness budget message, and rolls back to 3.6.0
+        # (c) Budget exhausted during update readiness via deterministic clock skew (no fragile sleep):
+        #     reaches readiness, caps AF_READINESS_TIMEOUT, fails closed with readiness budget message, rolls back to 3.6.0
         (self.root / "commands.jsonl").unlink(missing_ok=True)
+        skew_file.write_text("0\n", encoding="utf-8")
         res_rd = self.run_script(
             "install",
             AF_PACKAGE_ACTION="update",
             TEST_VERSION="3.6.1",
             TEST_FAILURE="readiness",
-            AF_STIRLING_JOB_BUDGET="14",
+            AF_STIRLING_JOB_BUDGET="300",
             AF_STIRLING_MIN_APT_BUDGET="0",
             AF_READINESS_ATTEMPTS="240",
             AF_READINESS_TIMEOUT="900",
+            AF_STIRLING_TEST_CLOCK_SKEW_FILE=str(skew_file),
+            TEST_READINESS_CURL_ADVANCE_SECONDS="300",
         )
         self.assertNotEqual(res_rd.returncode, 0)
         out_rd = (res_rd.stdout + res_rd.stderr).lower()
@@ -2713,6 +2805,8 @@ class StirlingPdfInstallerTests(unittest.TestCase):
         self.assertEqual((self.root / "opt/stirling-pdf/.af-version").read_text().strip(), "3.6.0")
 
     def test_apt_min_budget_600s_refusal_and_dpkg_configure_recovery_failure_message(self):
+        skew_file = self.root / ".test-clock-skew"
+
         # Re-audit #4 F2a: Refuse to start apt-get install when < 600s remain (default 600s floor)
         (self.root / "commands.jsonl").unlink(missing_ok=True)
         res_low = self.run_script("install", AF_STIRLING_JOB_BUDGET="500")
@@ -2726,13 +2820,15 @@ class StirlingPdfInstallerTests(unittest.TestCase):
         self.assertFalse((self.root / "etc/apt/keyrings/adoptium.gpg").exists())
         self.assertFalse((self.root / "install/.stirling-pdf.lock").exists())
 
-        # Re-audit #4 F2b: Helper apt-get install starts >= 600s, drops remaining budget below 600s ->
+        # Re-audit #4 F2b: Helper apt-get install starts >= 600s, advances skew by 200s (dropping below 600s) ->
         # Adoptium repo setup / apt-get update is refused BEFORE writing adoptium.sources or adoptium.gpg
         (self.root / "commands.jsonl").unlink(missing_ok=True)
+        skew_file.write_text("0\n", encoding="utf-8")
         res_ad = self.run_script(
             "install",
-            AF_STIRLING_JOB_BUDGET="608",
-            TEST_SLOW_APT_INSTALL_SECONDS="10",
+            AF_STIRLING_JOB_BUDGET="750",
+            AF_STIRLING_TEST_CLOCK_SKEW_FILE=str(skew_file),
+            TEST_APT_INSTALL_ADVANCE_SECONDS="200",
         )
         self.assertNotEqual(res_ad.returncode, 0, "Must refuse Adoptium repo apt-get update when < 600s remain")
         out_ad = res_ad.stdout + res_ad.stderr
@@ -2742,24 +2838,86 @@ class StirlingPdfInstallerTests(unittest.TestCase):
         self.assertFalse((self.root / "etc/apt/keyrings/adoptium.gpg").exists())
         self.assertFalse((self.root / "install/.stirling-pdf.lock").exists())
 
-        # Re-audit #4 F2c: When apt-get times out AND bounded dpkg --configure -a fails, print manual recovery command
+        # Re-audit #4 F2c + Fix #6 F7: When apt-get install times out AND bounded dpkg --configure -a fails,
+        # print manual recovery commands mentioning dpkg --audit, dpkg --configure -a, and apt-get -f install
         (self.root / "commands.jsonl").unlink(missing_ok=True)
+        skew_file.write_text("0\n", encoding="utf-8")
         res_dpkg_fail = self.run_script(
             "install",
-            AF_STIRLING_JOB_BUDGET="12",
+            AF_STIRLING_JOB_BUDGET="300",
             AF_STIRLING_MIN_APT_BUDGET="0",
-            TEST_SLOW_APT_INSTALL_SECONDS="20",
+            AF_STIRLING_TEST_CLOCK_SKEW_FILE=str(skew_file),
+            TEST_APT_UPDATE_SET_REMAINING="3",
+            TEST_SLOW_APT_INSTALL_SECONDS="15",
             TEST_FAILURE="dpkg-configure-fail",
         )
         self.assertNotEqual(res_dpkg_fail.returncode, 0)
         out_df = res_dpkg_fail.stdout + res_dpkg_fail.stderr
+        self.assertIn("dpkg --audit", out_df)
         self.assertIn("dpkg --configure -a", out_df)
+        self.assertIn("apt-get -f install", out_df)
         self.assertIn("manually", out_df.lower())
         cmds_df = self.read_jsonl("commands.jsonl")
         self.assertTrue(
             any(c["cmd"] == "dpkg" and "--configure" in c.get("args", []) and "-a" in c.get("args", []) for c in cmds_df),
             f"Expected dpkg --configure -a to be attempted: {cmds_df}",
         )
+
+        # Fix #6 F7: apt-get update timeout must NOT run dpkg --configure -a (only install timeouts do)
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        skew_file.write_text("0\n", encoding="utf-8")
+        res_upd_to = self.run_script(
+            "install",
+            AF_STIRLING_JOB_BUDGET="300",
+            AF_STIRLING_MIN_APT_BUDGET="0",
+            AF_STIRLING_TEST_CLOCK_SKEW_FILE=str(skew_file),
+            TEST_JAR_CURL_SET_REMAINING="3",
+            TEST_SLOW_APT_UPDATE_SECONDS="15",
+        )
+        self.assertNotEqual(res_upd_to.returncode, 0)
+        out_upd_to = (res_upd_to.stdout + res_upd_to.stderr).lower()
+        self.assertIn("apt-get update exceeded the remaining job wall-clock budget", out_upd_to)
+        cmds_upd_to = self.read_jsonl("commands.jsonl")
+        self.assertFalse(
+            any(c["cmd"] == "dpkg" and "--configure" in c.get("args", []) for c in cmds_upd_to),
+            f"apt-get update timeout must NOT invoke dpkg --configure -a: {cmds_upd_to}",
+        )
+
+        # Verify stirling_apt_get uses timeout --foreground and stirling_now() gating cannot activate in production
+        src = (ROOT / "packages/package/install/installpackage-stirling-pdf").read_text(encoding="utf-8")
+        self.assertIn('timeout --foreground --kill-after=30 "$rem"', src)
+        self.assertIn("timeout --foreground --kill-after=30 240 dpkg --configure -a", src)
+
+        # Direct test of stirling_now() gating: ignores skew when APP_INSTALL_DIR=/opt/stirling-pdf,
+        # when skew file is a symlink, or when skew file is outside fixture root
+        fn_start = src.index("stirling_now() {")
+        fn_end = src.index("\n}\n", fn_start) + 3
+        fn_src = src[fn_start:fn_end]
+        outside_skew = Path("/var/tmp/af-stirling-outside-skew-test")
+        try:
+            outside_skew.write_text("500\n", encoding="utf-8")
+            sym_skew = self.root / ".sym-clock-skew"
+            sym_skew.symlink_to(skew_file)
+            skew_file.write_text("500\n", encoding="utf-8")
+            gate_script = (
+                "set -euo pipefail\n"
+                "PACKAGE_NAME=stirling-pdf\n"
+                "SECONDS=5\n"
+                f"{fn_src}\n"
+                f'APP_INSTALL_DIR="/opt/stirling-pdf"; AF_STIRLING_TEST_CLOCK_SKEW_FILE="{skew_file}"; echo "prod=$(stirling_now)"\n'
+                f'APP_INSTALL_DIR="{self.root}/opt/stirling-pdf"; AF_STIRLING_TEST_CLOCK_SKEW_FILE="{sym_skew}"; echo "sym=$(stirling_now)"\n'
+                f'APP_INSTALL_DIR="{self.root}/opt/stirling-pdf"; AF_STIRLING_TEST_CLOCK_SKEW_FILE="{outside_skew}"; echo "out=$(stirling_now)"\n'
+                f'APP_INSTALL_DIR="{self.root}/opt/stirling-pdf"; AF_STIRLING_TEST_CLOCK_SKEW_FILE="{skew_file}"; echo "ok=$(stirling_now)"\n'
+            )
+            gate_res = subprocess.run(["bash", "-c", gate_script], capture_output=True, text=True, timeout=30)
+            self.assertEqual(gate_res.returncode, 0, gate_res.stdout + gate_res.stderr)
+            vals = dict(line.split("=", 1) for line in gate_res.stdout.strip().splitlines())
+            self.assertLess(int(vals["prod"]), 50, "Real /opt/stirling-pdf must ignore clock skew")
+            self.assertLess(int(vals["sym"]), 50, "Symlink skew file must be ignored")
+            self.assertLess(int(vals["out"]), 50, "Skew file outside fixture root must be ignored")
+            self.assertGreaterEqual(int(vals["ok"]), 505, "Valid fixture skew file must advance stirling_now()")
+        finally:
+            outside_skew.unlink(missing_ok=True)
 
     def test_non_loopback_bind_and_localhost_probe_host_mapping(self):
         # Re-audit #4 F1a: Non-loopback bind AF_BIND_ADDRESS=192.0.2.10 with own listener (0A0200C0) succeeds
@@ -2860,10 +3018,12 @@ class StirlingPdfInstallerTests(unittest.TestCase):
         self.assertEqual(res_upd.returncode, 0, res_upd.stdout + res_upd.stderr)
         self.assertEqual(len(self.read_jsonl("login-probes.jsonl")), 1)
 
-        # Re-audit #4 F5c: Unrelated generic HTTP 403 still fails closed and rolls back
-        res_403 = self.run_script("install", AF_PACKAGE_ACTION="reinstall", TEST_VERSION="3.6.1", TEST_AUTH_MODE="generic-403")
-        self.assertNotEqual(res_403.returncode, 0, "Generic HTTP 403 must still fail closed")
-        self.assertIn("unexpected http 403", (res_403.stdout + res_403.stderr).lower())
+        # Re-audit #4 F5c: Unrelated generic HTTP 403 and partial-string 403 still fail closed and roll back
+        for mode in ("generic-403", "sso-only-partial"):
+            with self.subTest(auth_mode=mode):
+                res_403 = self.run_script("install", AF_PACKAGE_ACTION="reinstall", TEST_VERSION="3.6.1", TEST_AUTH_MODE=mode)
+                self.assertNotEqual(res_403.returncode, 0, f"HTTP 403 ({mode}) must fail closed")
+                self.assertIn("unexpected http 403", (res_403.stdout + res_403.stderr).lower())
 
     def test_post_seeded_login_listener_change_warns_to_rotate_master_pass(self):
         # Re-audit #4 F7: If MainPID/NRestarts/listener changes during seeded-login POST,
@@ -2998,6 +3158,255 @@ class StirlingPdfInstallerTests(unittest.TestCase):
         probes = self.read_jsonl("login-probes.jsonl")
         self.assertEqual(len(probes), 1, "Must fail before attempting seeded login")
         self.assertIsNone(probes[0]["out_file"], "Default-login check response body must never be written to disk")
+
+    def test_retained_uninstall_then_install_enforces_external_db_backup_ack(self):
+        # Fix #6 F1: /etc/stirling-pdf/.af-last-version persists across default uninstall and enforces
+        # AF_STIRLING_EXTERNAL_DB_BACKUP_ACK on subsequent install when version changes or is unknown.
+        res0 = self.run_script("install", TEST_VERSION="3.6.0")
+        self.assertEqual(res0.returncode, 0, res0.stdout + res0.stderr)
+        last_ver_path = self.root / "etc/stirling-pdf/.af-last-version"
+        self.assertTrue(last_ver_path.is_file())
+        self.assertEqual(last_ver_path.read_text(encoding="utf-8").strip(), "3.6.0")
+        self.assertEqual(stat.S_IMODE(last_ver_path.stat().st_mode), 0o644)
+
+        configs_dir = self.root / "var/lib/stirling-pdf/configs"
+        for db in configs_dir.glob("stirling-pdf-DB-*"):
+            db.unlink()
+        (configs_dir / "settings.yml").write_text(
+            "system:\n  datasource:\n    enableCustomDatabase: true\n    type: postgresql\n",
+            encoding="utf-8",
+        )
+
+        # Default uninstall (DELETE_DATA unset): removes /opt/stirling-pdf/.af-version, keeps /etc/stirling-pdf/.af-last-version
+        res_rm = self.run_script("remove")
+        self.assertEqual(res_rm.returncode, 0, res_rm.stdout + res_rm.stderr)
+        self.assertFalse((self.root / "opt/stirling-pdf/.af-version").exists())
+        self.assertTrue(last_ver_path.is_file())
+        self.assertEqual(last_ver_path.read_text(encoding="utf-8").strip(), "3.6.0")
+
+        # Install of newer version 3.6.1 without ack must be REFUSED before download/APT
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        res_refused = self.run_script("install", AF_PACKAGE_ACTION="install", TEST_VERSION="3.6.1")
+        self.assertNotEqual(res_refused.returncode, 0, "Retained-uninstall then newer install on external-db must require ack")
+        out_refused = res_refused.stdout + res_refused.stderr
+        self.assertIn("3.6.0 -> 3.6.1", out_refused)
+        self.assertIn("AF_STIRLING_EXTERNAL_DB_BACKUP_ACK=1", out_refused)
+        cmds_refused = self.read_jsonl("commands.jsonl")
+        self.assertFalse(any(c["cmd"] == "apt-get" for c in cmds_refused), "Must refuse before APT")
+        self.assertFalse(
+            any(c["cmd"] == "curl" and c.get("url", "").endswith("/Stirling-PDF-with-login.jar") for c in cmds_refused),
+            "Must refuse before JAR download",
+        )
+
+        # Install of SAME version 3.6.0 (matches .af-last-version) is allowed without ack
+        res_same = self.run_script("install", AF_PACKAGE_ACTION="install", TEST_VERSION="3.6.0")
+        self.assertEqual(res_same.returncode, 0, res_same.stdout + res_same.stderr)
+        self.assertEqual(last_ver_path.read_text(encoding="utf-8").strip(), "3.6.0")
+
+        # Retained uninstall + missing .af-last-version (unknown previous version): MUST require ack
+        res_rm2 = self.run_script("remove")
+        self.assertEqual(res_rm2.returncode, 0, res_rm2.stdout + res_rm2.stderr)
+        last_ver_path.unlink()
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        res_unk_refused = self.run_script("install", AF_PACKAGE_ACTION="install", TEST_VERSION="3.6.1")
+        self.assertNotEqual(res_unk_refused.returncode, 0, "External-db install with unknown previous version must require ack")
+        out_unk = res_unk_refused.stdout + res_unk_refused.stderr
+        self.assertIn("unknown -> 3.6.1", out_unk)
+        self.assertIn("AF_STIRLING_EXTERNAL_DB_BACKUP_ACK=1", out_unk)
+        self.assertFalse(any(c["cmd"] == "apt-get" for c in self.read_jsonl("commands.jsonl")))
+
+        # With AF_STIRLING_EXTERNAL_DB_BACKUP_ACK=1, install succeeds and writes .af-last-version (0644)
+        res_ack = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="install",
+            TEST_VERSION="3.6.1",
+            AF_STIRLING_EXTERNAL_DB_BACKUP_ACK="1",
+        )
+        self.assertEqual(res_ack.returncode, 0, res_ack.stdout + res_ack.stderr)
+        self.assertEqual(last_ver_path.read_text(encoding="utf-8").strip(), "3.6.1")
+        self.assertEqual(stat.S_IMODE(last_ver_path.stat().st_mode), 0o644)
+
+        # Symlink at .af-last-version must be rejected early by validate_config_paths (O_NOFOLLOW safety)
+        decoy = self.root / "var/tmp/decoy-last-ver"
+        decoy.write_text("3.6.1\n", encoding="utf-8")
+        last_ver_path.unlink()
+        last_ver_path.symlink_to(decoy)
+        res_sym = self.run_script("install", AF_PACKAGE_ACTION="reinstall", TEST_VERSION="3.6.1")
+        self.assertNotEqual(res_sym.returncode, 0, "Symlink .af-last-version must be rejected")
+
+    def test_port_listener_detection_tcp6_mapped_wildcards_byte_order_and_fail_closed(self):
+        # Fix #6 F3 + F9: stirling_port_has_any_listener decodes tcp/tcp6 with struct.pack("=I") + ipaddress,
+        # normalises ::ffff:a.b.c.d in tcp6, catches specific-IP foreign listeners for wildcard binds,
+        # avoids x.y.z.127 byte-order false positive, and fails closed when /proc/net/tcp is unreadable.
+        hdr = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+        def write_tcp6_foreign(ip_hex_32: str, port: int = 8455, inode: int = 880002):
+            self._clear_proc_listeners()
+            pdir = self.root / "proc/9999"
+            fddir = pdir / "fd"
+            fddir.mkdir(parents=True, exist_ok=True)
+            (pdir / "stat").write_text(
+                "9999 (squatter) S 1 9999 9999 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+                encoding="utf-8",
+            )
+            fd3 = fddir / "3"
+            if fd3.exists() or fd3.is_symlink():
+                fd3.unlink()
+            fd3.symlink_to(f"socket:[{inode}]")
+            line = (
+                f"   0: {ip_hex_32}:{port:04X} 00000000000000000000000000000000:0000 0A "
+                f"00000000:00000000 00:00000000 00000000  1000        0 {inode} 1 0000000000000000 100 0 0 10 0\n"
+            )
+            (self.root / "proc/net/tcp6").write_text(hdr + line, encoding="utf-8")
+
+        # (a) Dual-stack JVM IPv4-mapped ::ffff:192.0.2.10 in /proc/net/tcp6 blocks:
+        #     - exact bind 192.0.2.10
+        #     - wildcard bind 0.0.0.0
+        #     - wildcard bind ::
+        mapped_192_0_2_10 = "0000000000000000FFFF00000A0200C0"
+        for bind_addr in ("192.0.2.10", "0.0.0.0", "::"):
+            with self.subTest(bind_addr=bind_addr):
+                write_tcp6_foreign(mapped_192_0_2_10, port=8455)
+                (self.root / "login-probes.jsonl").unlink(missing_ok=True)
+                res = self.run_script("install", AF_BIND_ADDRESS=bind_addr, TEST_VERSION="3.6.1")
+                self.assertNotEqual(res.returncode, 0, f"Foreign ::ffff:192.0.2.10 in tcp6 must block {bind_addr}")
+                self.assertIn("already in use", (res.stdout + res.stderr).lower())
+                self.assertEqual(self.read_jsonl("login-probes.jsonl"), [])
+
+        # (b) Own dual-stack ::ffff:192.0.2.10 listener in /proc/net/tcp6 succeeds cleanly
+        self._clear_proc_listeners()
+        res_mapped_ok = self.run_script(
+            "install",
+            AF_BIND_ADDRESS="192.0.2.10",
+            TEST_VERSION="3.6.1",
+            TEST_LISTENER_TCP6_MAPPED="1",
+        )
+        self.assertEqual(res_mapped_ok.returncode, 0, res_mapped_ok.stdout + res_mapped_ok.stderr)
+        self.assertIn(mapped_192_0_2_10, (self.root / "proc/net/tcp6").read_text(encoding="utf-8"))
+        res_rm = self.run_script("remove", DELETE_DATA="true")
+        self.assertEqual(res_rm.returncode, 0, res_rm.stdout + res_rm.stderr)
+        self._clear_proc_listeners()
+
+        # (c) Non-loopback IP ending in .127 (192.0.0.127 -> 7F0000C0 in /proc/net/tcp) must NOT be misclassified
+        #     as loopback 127.x.x.x when starting Stirling-PDF on default 127.0.0.1
+        non_loopback_dot127_line = (
+            "   0: 7F0000C0:2107 00000000:0000 0A 00000000:00000000 "
+            "00:00000000 00000000  1000        0 880003 1 0000000000000000 100 0 0 10 0\n"
+        )
+        (self.root / "proc/net/tcp").write_text(hdr + non_loopback_dot127_line, encoding="utf-8")
+        res_dot127 = self.run_script("install", TEST_VERSION="3.6.1")
+        self.assertEqual(res_dot127.returncode, 0, "192.0.0.127 must not be treated as loopback: " + res_dot127.stdout + res_dot127.stderr)
+        res_rm2 = self.run_script("remove", DELETE_DATA="true")
+        self.assertEqual(res_rm2.returncode, 0, res_rm2.stdout + res_rm2.stderr)
+
+        # (d) Missing / unreadable /proc/net/tcp must fail closed (refuse to start)
+        self._clear_proc_listeners()
+        (self.root / "proc/net/tcp").unlink()
+        (self.root / "login-probes.jsonl").unlink(missing_ok=True)
+        res_unreadable = self.run_script("install", TEST_VERSION="3.6.1")
+        self.assertNotEqual(res_unreadable.returncode, 0, "Unreadable/missing /proc/net/tcp must fail closed")
+        self.assertIn("/proc/net/tcp is unreadable", (res_unreadable.stdout + res_unreadable.stderr).lower())
+        self.assertEqual(self.read_jsonl("login-probes.jsonl"), [])
+        self.assertFalse((self.root / "install/.stirling-pdf.lock").exists())
+        (self.root / "proc/net/tcp").write_text(hdr, encoding="utf-8")
+
+    def test_server_address_hostname_rejected_early_and_wildcard_binds_probe_ipv4_loopback(self):
+        # Fix #6 F4: Hostnames in AF_BIND_ADDRESS are rejected early before download/APT
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        res_host = self.run_script("install", AF_BIND_ADDRESS="stirling.example.com")
+        self.assertNotEqual(res_host.returncode, 0, "Hostname in AF_BIND_ADDRESS must be rejected early")
+        out_host = (res_host.stdout + res_host.stderr).lower()
+        self.assertIn("invalid af_bind_address", out_host)
+        self.assertIn("ip literal", out_host)
+        cmds_host = self.read_jsonl("commands.jsonl")
+        self.assertFalse(any(c["cmd"] in ("curl", "apt-get", "systemctl") for c in cmds_host), f"Must fail before download/APT/stop: {cmds_host}")
+
+        # Fix #6 F5: 0.0.0.0 bind succeeds and probes http://127.0.0.1:8455/...
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        res_v4wild = self.run_script("install", AF_BIND_ADDRESS="0.0.0.0", TEST_VERSION="3.6.1")
+        self.assertEqual(res_v4wild.returncode, 0, res_v4wild.stdout + res_v4wild.stderr)
+        self.assertEqual(self.read_env_map()["SERVER_ADDRESS"], "0.0.0.0")
+        v4_urls = [c.get("url", "") for c in self.read_jsonl("commands.jsonl") if c["cmd"] == "curl"]
+        self.assertIn("http://127.0.0.1:8455/api/v1/info/status", v4_urls)
+        self.assertIn("http://127.0.0.1:8455/api/v1/auth/login", v4_urls)
+        self._clear_proc_listeners()
+
+        # Fix #6 F5: :: bind succeeds (listener in /proc/net/tcp6) and probes http://127.0.0.1:8455/... (NOT [::1])
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        res_v6wild = self.run_script("install", AF_PACKAGE_ACTION="reinstall", AF_BIND_ADDRESS="::", TEST_VERSION="3.6.1")
+        self.assertEqual(res_v6wild.returncode, 0, res_v6wild.stdout + res_v6wild.stderr)
+        self.assertEqual(self.read_env_map()["SERVER_ADDRESS"], "::")
+        self.assertIn("00000000000000000000000000000000:2107", (self.root / "proc/net/tcp6").read_text(encoding="utf-8"))
+        v6_urls = [c.get("url", "") for c in self.read_jsonl("commands.jsonl") if c["cmd"] == "curl"]
+        self.assertIn("http://127.0.0.1:8455/api/v1/info/status", v6_urls)
+        self.assertIn("http://127.0.0.1:8455/api/v1/auth/login", v6_urls)
+        self.assertFalse(any("[::1]" in u for u in v6_urls), f":: bind must probe 127.0.0.1, not [::1]: {v6_urls}")
+
+        # Fix #6 F4: Retained hostname in SERVER_ADDRESS inside stirling-pdf.env is rejected early BEFORE stop/download
+        env_file = self.root / "etc/stirling-pdf/stirling-pdf.env"
+        env_file.write_text(
+            env_file.read_text(encoding="utf-8").replace("SERVER_ADDRESS=::", "SERVER_ADDRESS=myhost.local"),
+            encoding="utf-8",
+        )
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        res_ret_host = self.run_script("install", AF_PACKAGE_ACTION="update", TEST_VERSION="3.6.1")
+        self.assertNotEqual(res_ret_host.returncode, 0, "Retained hostname SERVER_ADDRESS must be rejected early")
+        out_ret = (res_ret_host.stdout + res_ret_host.stderr).lower()
+        self.assertIn("server_address", out_ret)
+        self.assertIn("ip literal", out_ret)
+        cmds_ret = self.read_jsonl("commands.jsonl")
+        self.assertFalse(any(c["cmd"] in ("curl", "apt-get", "systemctl") for c in cmds_ret), f"Must reject before download/stop: {cmds_ret}")
+
+        # Passing an explicit valid AF_BIND_ADDRESS recovers from a retained hostname in stirling-pdf.env
+        res_recover = self.run_script("install", AF_PACKAGE_ACTION="reinstall", AF_BIND_ADDRESS="127.0.0.1", TEST_VERSION="3.6.1")
+        self.assertEqual(res_recover.returncode, 0, res_recover.stdout + res_recover.stderr)
+        self.assertEqual(self.read_env_map()["SERVER_ADDRESS"], "127.0.0.1")
+
+    def test_unit_sets_utf8_locale_and_accepts_non_ascii_password(self):
+        # Fix #6 F8: Unit specifies Environment=LANG=C.UTF-8 before EnvironmentFile,
+        # and a valid non-ASCII UTF-8 password (<= 72 UTF-8 bytes) seeds and logs in cleanly.
+        utf8_pass = "Pässwörd€2026!"
+        self.assertLessEqual(len(utf8_pass.encode("utf-8")), 72)
+        res = self.run_script("install", MASTER_USER="alice", MASTER_PASS=utf8_pass, TEST_VERSION="3.6.1")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        unit_text = (self.root / "etc/systemd/system/af-stirling-pdf.service").read_text(encoding="utf-8")
+        self.assertIn("Environment=LANG=C.UTF-8", unit_text)
+        self.assertLess(
+            unit_text.index("Environment=LANG=C.UTF-8"),
+            unit_text.index("EnvironmentFile="),
+            "Environment=LANG=C.UTF-8 should precede EnvironmentFile= so operator overrides still work",
+        )
+        probes = self.read_jsonl("login-probes.jsonl")
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(probes[1]["username"], "alice")
+        self.assertEqual(probes[1]["password_sha256"], hashlib.sha256(utf8_pass.encode("utf-8")).hexdigest())
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        # Default paths must be assigned to plain variables before parameter expansion so
+        # path-rewriting fixtures (like InstallerFixture.rewrite) isolate them instead of
+        # falling through :-/abs/path to host paths.
+        install_src = (ROOT / "packages/package/install/installpackage-stirling-pdf").read_text(encoding="utf-8")
+        remove_src = (ROOT / "packages/package/remove/removepackage-stirling-pdf").read_text(encoding="utf-8")
+        for forbidden in (
+            ":-/var/lib/aetherflow",
+            ":-/var/log/aetherflow",
+            ":-/var/tmp",
+            ":-/usr/bin/java",
+            ":-/usr/lib/jvm",
+            ":-/usr/share/tesseract-ocr",
+            ":-/install",
+        ):
+            self.assertNotIn(forbidden, install_src)
+            self.assertNotIn(forbidden, remove_src)
+
+
+class StirlingPdfCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("stirling-pdf")
 
 
 if __name__ == "__main__":

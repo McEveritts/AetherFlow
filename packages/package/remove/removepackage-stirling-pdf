@@ -30,9 +30,11 @@ APT_SOURCES_LIST="/etc/apt/sources.list"
 APT_SOURCES_DIR="/etc/apt/sources.list.d"
 ADOPTIUM_MANAGED_HEADER="# Managed by AetherFlow for ${PACKAGE_NAME}"
 ADOPTIUM_INSTALLED_JRE_HEADER="# AetherFlow-Installed-JRE: temurin-25-jre"
-STIRLING_JVM_DIR="${AF_STIRLING_PDF_JVM_DIR:-/usr/lib/jvm}"
+DEFAULT_STIRLING_JVM_DIR="/usr/lib/jvm"
+STIRLING_JVM_DIR="${AF_STIRLING_PDF_JVM_DIR:-$DEFAULT_STIRLING_JVM_DIR}"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -400,7 +402,8 @@ PYEOF
 }
 
 cleanup_managed_adoptium_repo() {
-    local lock_dir="${LOCK_DIR:-/install}"
+    local default_lock_dir="/install"
+    local lock_dir="${LOCK_DIR:-$default_lock_dir}"
     local ownership_info="" owned="false" installed_temurin_jre="false"
     local other_pkg="" pkg="" status="" rdep_out="" rdep_line="" running_procs=""
 

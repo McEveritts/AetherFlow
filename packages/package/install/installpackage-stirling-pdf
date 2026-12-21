@@ -23,9 +23,10 @@ STIRLING_JOB_START_SECONDS=$SECONDS
 _STIRLING_CALLER_USER="${MASTER_USER:-}"
 _STIRLING_CALLER_EXPLICIT_PASS="${AF_CONFIG_PASS:-${MASTER_PASS:-}}"
 _STIRLING_CALLER_SUPPLIED_PASS=false
+DEFAULT_AETHERFLOW_MASTER_CREDS_FILE="/var/lib/aetherflow/.master.creds"
 if [[ -n "$_STIRLING_CALLER_EXPLICIT_PASS" ]]; then
     _STIRLING_CALLER_SUPPLIED_PASS=true
-elif [[ -f "${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}" ]] \
+elif [[ -f "${AETHERFLOW_MASTER_CREDS_FILE:-$DEFAULT_AETHERFLOW_MASTER_CREDS_FILE}" ]] \
     || { [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" ]] && [[ -f /opt/AetherFlow/backend/data/.master.creds || -f /install/.aetherflow.conf ]]; }; then
     _STIRLING_CALLER_SUPPLIED_PASS=true
 fi
@@ -57,6 +58,7 @@ ENV_FILE="${APP_CONFIG_DIR}/stirling-pdf.env"
 INITIAL_LOGIN_ENV_FILE="${APP_CONFIG_DIR}/initial-login.env"
 GENERATED_ADMIN_FILE="${APP_CONFIG_DIR}/initial-admin-credentials.txt"
 ADOPTIUM_MARKER_FILE="${APP_CONFIG_DIR}/.af-adoptium-repo-managed"
+LAST_VERSION_FILE="${APP_CONFIG_DIR}/.af-last-version"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 
 GITHUB_REPOSITORY="Stirling-Tools/Stirling-PDF"
@@ -74,9 +76,12 @@ STIRLING_ROLLBACK_RESERVE=300
 STIRLING_DEFAULT_WORK_BUDGET=$(( STIRLING_DEFAULT_TOTAL_BUDGET - STIRLING_ROLLBACK_RESERVE ))
 STIRLING_DEFAULT_MIN_APT_BUDGET=600
 STIRLING_DEFAULT_JAVA_TOOL_OPTIONS="-Djava.awt.headless=true -Djava.io.tmpdir=${APP_TMP_DIR} -Xmx1g -XX:+ExitOnOutOfMemoryError"
-STIRLING_SYSTEM_JAVA_BIN="${AF_STIRLING_PDF_SYSTEM_JAVA_BIN:-/usr/bin/java}"
-STIRLING_JVM_DIR="${AF_STIRLING_PDF_JVM_DIR:-/usr/lib/jvm}"
-STIRLING_TESSDATA_ROOT="${AF_STIRLING_PDF_TESSDATA_ROOT:-/usr/share/tesseract-ocr}"
+DEFAULT_STIRLING_SYSTEM_JAVA_BIN="/usr/bin/java"
+DEFAULT_STIRLING_JVM_DIR="/usr/lib/jvm"
+DEFAULT_STIRLING_TESSDATA_ROOT="/usr/share/tesseract-ocr"
+STIRLING_SYSTEM_JAVA_BIN="${AF_STIRLING_PDF_SYSTEM_JAVA_BIN:-$DEFAULT_STIRLING_SYSTEM_JAVA_BIN}"
+STIRLING_JVM_DIR="${AF_STIRLING_PDF_JVM_DIR:-$DEFAULT_STIRLING_JVM_DIR}"
+STIRLING_TESSDATA_ROOT="${AF_STIRLING_PDF_TESSDATA_ROOT:-$DEFAULT_STIRLING_TESSDATA_ROOT}"
 
 ADOPTIUM_REPO_BASE="https://packages.adoptium.net/artifactory/deb"
 ADOPTIUM_GPG_KEY_URL="https://packages.adoptium.net/artifactory/api/gpg/key/public"
@@ -90,7 +95,8 @@ ADOPTIUM_MANAGED_HEADER="# Managed by AetherFlow for ${PACKAGE_NAME}"
 ADOPTIUM_INSTALLED_JRE_HEADER="# AetherFlow-Installed-JRE: temurin-25-jre"
 
 AF_PACKAGE_ACTION="${AF_PACKAGE_ACTION:-install}"
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
@@ -122,6 +128,7 @@ validate_config_paths \
     "$INITIAL_LOGIN_ENV_FILE" \
     "$GENERATED_ADMIN_FILE" \
     "$ADOPTIUM_MARKER_FILE" \
+    "$LAST_VERSION_FILE" \
     "$CUSTOM_SETTINGS_FILE" \
     "$UNIT_PATH" \
     "$ADOPTIUM_KEYRING" \
@@ -198,13 +205,48 @@ if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT
 fi
 export AF_APP_PORT="$APP_PORT"
 
+validate_stirling_bind_address() {
+    local addr="$1" label="${2:-AF_BIND_ADDRESS}"
+    if [[ ! "$addr" =~ ^[][A-Za-z0-9_.:-]+$ ]]; then
+        print_error "Invalid ${label} for ${APP_LABEL}: ${addr}"
+        return 1
+    fi
+    if ! python3 -I - "$addr" <<'PYEOF'
+import ipaddress, sys
+
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(1)
+if raw == "*" or raw.lower() == "localhost":
+    sys.exit(0)
+bracketed = raw.startswith("[") and raw.endswith("]")
+cleaned = raw[1:-1] if bracketed else raw
+if "[" in cleaned or "]" in cleaned or "%" in cleaned:
+    sys.exit(1)
+try:
+    ip = ipaddress.ip_address(cleaned)
+except ValueError:
+    sys.exit(1)
+if bracketed and ip.version != 6:
+    sys.exit(1)
+sys.exit(0)
+PYEOF
+    then
+        print_error "Invalid ${label} for ${APP_LABEL}: '${addr}' (must be an IP literal, localhost, or wildcard (*, 0.0.0.0, ::); hostnames are not supported because listener ownership verification requires an IP address)."
+        return 1
+    fi
+    return 0
+}
+
 BIND_OVERRIDE=""
 if [[ -n "${AF_BIND_ADDRESS:-}" ]]; then
-    if [[ ! "${AF_BIND_ADDRESS}" =~ ^[][A-Za-z0-9_.:-]+$ ]]; then
-        print_error "Invalid AF_BIND_ADDRESS for ${APP_LABEL}: ${AF_BIND_ADDRESS}"
-        exit 1
-    fi
+    validate_stirling_bind_address "${AF_BIND_ADDRESS}" "AF_BIND_ADDRESS" || exit 1
     BIND_OVERRIDE="${AF_BIND_ADDRESS}"
+elif [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]]; then
+    EXISTING_BIND_ADDRESS="$(read_stirling_env_key "$ENV_FILE" "SERVER_ADDRESS")"
+    if [[ -n "$EXISTING_BIND_ADDRESS" ]]; then
+        validate_stirling_bind_address "$EXISTING_BIND_ADDRESS" "SERVER_ADDRESS in ${ENV_FILE}" || exit 1
+    fi
 fi
 
 validate_java_tool_options() {
@@ -274,6 +316,24 @@ if [[ -n "${AF_STIRLING_JOB_BUDGET:-}" ]]; then
         STIRLING_WORK_BUDGET="$STIRLING_DEFAULT_WORK_BUDGET"
     fi
 fi
+# Deterministic clock helper: returns $SECONDS, plus an optional integer skew read from
+# AF_STIRLING_TEST_CLOCK_SKEW_FILE ONLY when running non-root inside a rebased test fixture root.
+# Impossible to activate in a real root run (EUID == 0 or APP_INSTALL_DIR == /opt/stirling-pdf).
+stirling_now() {
+    local now="$SECONDS" skew_file="${AF_STIRLING_TEST_CLOCK_SKEW_FILE:-}" skew=""
+    local real_opt="/""opt/${PACKAGE_NAME}"
+    if (( EUID != 0 )) && [[ -n "$skew_file" && "$APP_INSTALL_DIR" != "$real_opt" ]]; then
+        local fixture_root="${APP_INSTALL_DIR%"$real_opt"}"
+        if [[ -n "$fixture_root" && "$skew_file" == "${fixture_root}/"* && "$skew_file" != *".."* && -f "$skew_file" && ! -L "$skew_file" ]]; then
+            IFS= read -r skew < "$skew_file" 2>/dev/null || skew=""
+            if [[ "$skew" =~ ^[0-9]+$ ]]; then
+                now=$(( now + 10#$skew ))
+            fi
+        fi
+    fi
+    printf '%s\n' "$now"
+}
+
 STIRLING_JOB_DEADLINE=$(( STIRLING_JOB_START_SECONDS + STIRLING_WORK_BUDGET ))
 
 STIRLING_MIN_APT_BUDGET="$STIRLING_DEFAULT_MIN_APT_BUDGET"
@@ -286,8 +346,9 @@ if [[ -n "${AF_STIRLING_MIN_APT_BUDGET:-}" ]]; then
 fi
 
 stirling_budget_remaining() {
-    local phase="${1:-operation}"
-    local rem=$(( STIRLING_JOB_DEADLINE - SECONDS ))
+    local phase="${1:-operation}" now=0 rem=0
+    now="$(stirling_now)"
+    rem=$(( STIRLING_JOB_DEADLINE - now ))
     if (( rem <= 0 )); then
         print_error "${APP_LABEL} overall job wall-clock budget (${STIRLING_WORK_BUDGET}s, reserving ${STIRLING_ROLLBACK_RESERVE}s for rollback) exhausted before ${phase}; aborting."
         return 1
@@ -318,23 +379,23 @@ stirling_apt_get() {
         lock_to="$rem"
     fi
     if command -v timeout >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive af_logged timeout --kill-after=30 "$rem" \
+        DEBIAN_FRONTEND=noninteractive af_logged timeout --foreground --kill-after=30 "$rem" \
             apt-get -o "DPkg::Lock::Timeout=${lock_to}" "$@" || rc=$?
     else
         DEBIAN_FRONTEND=noninteractive af_logged apt-get -o "DPkg::Lock::Timeout=${lock_to}" "$@" || rc=$?
     fi
     if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
         print_error "${APP_LABEL} apt-get ${subcmd} exceeded the remaining job wall-clock budget (${rem}s); aborting."
-        if [[ "$subcmd" == "install" || "$subcmd" == "update" ]] && command -v dpkg >/dev/null 2>&1; then
+        if [[ "$subcmd" == "install" ]] && command -v dpkg >/dev/null 2>&1; then
             local dpkg_rc=0
-            log_info "Running bounded 'timeout 240 dpkg --configure -a' recovery after interrupted apt-get ${subcmd}..."
+            log_info "Running bounded 'timeout --foreground 240 dpkg --configure -a' recovery after interrupted apt-get ${subcmd}..."
             if command -v timeout >/dev/null 2>&1; then
-                DEBIAN_FRONTEND=noninteractive af_logged timeout --kill-after=30 240 dpkg --configure -a || dpkg_rc=$?
+                DEBIAN_FRONTEND=noninteractive af_logged timeout --foreground --kill-after=30 240 dpkg --configure -a || dpkg_rc=$?
             else
                 DEBIAN_FRONTEND=noninteractive af_logged dpkg --configure -a || dpkg_rc=$?
             fi
             if [[ "$dpkg_rc" -ne 0 ]]; then
-                print_error "Bounded 'dpkg --configure -a' recovery failed (exit ${dpkg_rc}); run 'sudo dpkg --configure -a' manually to repair interrupted dpkg state."
+                print_error "Bounded 'dpkg --configure -a' recovery failed (exit ${dpkg_rc}); run 'sudo dpkg --audit', 'sudo dpkg --configure -a', and 'sudo apt-get -f install' manually to repair interrupted dpkg state."
             fi
         fi
     fi
@@ -359,8 +420,9 @@ stirling_budgeted_download_file() {
         curl() {
             local -a out_args=()
             local i=1 arg="" skip_next=false has_retry_max=false
-            local cur_rem=0 cur_cap="$eff_max"
-            cur_rem=$(( STIRLING_JOB_DEADLINE - SECONDS ))
+            local cur_now=0 cur_rem=0 cur_cap="$eff_max"
+            cur_now="$(stirling_now)"
+            cur_rem=$(( STIRLING_JOB_DEADLINE - cur_now ))
             if (( cur_rem <= 0 )); then
                 return 124
             fi
@@ -506,7 +568,8 @@ finally:
 PYEOF
 }
 
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp/aetherflow-scratch}"
+DEFAULT_SCRATCH_ROOT="/var/tmp/aetherflow-scratch"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
 prepare_stirling_scratch_root "$SCRATCH_ROOT" || exit 1
 
 if has_lock "$PACKAGE_NAME"; then
@@ -1526,14 +1589,15 @@ secure_stirling_files() {
         "$APP_DATA_DIR" \
         "$CUSTOM_SETTINGS_FILE" \
         "$APP_CONFIG_DIR" \
+        "$LAST_VERSION_FILE" \
         "$ENV_FILE" \
         "$INITIAL_LOGIN_ENV_FILE" \
         "$GENERATED_ADMIN_FILE" \
         "$ADOPTIUM_MARKER_FILE" <<'PYEOF'
 import errno, grp, os, pathlib, pwd, stat, sys
 
-app_user, app_group, data_dir, custom_settings, config_dir = sys.argv[1:6]
-root_files = sys.argv[6:]
+app_user, app_group, data_dir, custom_settings, config_dir, last_version_file = sys.argv[1:7]
+root_files = sys.argv[7:]
 euid = os.geteuid()
 
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -1618,6 +1682,7 @@ finally:
 secure_regular_file(root_files[0], 0o600, 0, 0, required=True)
 for optional_root_file in root_files[1:]:
     secure_regular_file(optional_root_file, 0o600, 0, 0, required=False)
+secure_regular_file(last_version_file, 0o644, 0, 0, required=False)
 
 secure_regular_file(custom_settings, 0o640, app_uid, app_gid, required=False)
 
@@ -1912,12 +1977,61 @@ validate_stirling_admin_password() {
     return 0
 }
 
+read_stirling_version_file() {
+    local ver_path="$1"
+    python3 -I - "$ver_path" <<'PYEOF'
+import os, pathlib, re, stat, sys
+
+ver_path = os.path.abspath(sys.argv[1])
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+p = pathlib.PurePosixPath(ver_path)
+if not p.is_absolute() or ".." in p.parts or len(p.parts) < 2:
+    raise SystemExit(1)
+
+try:
+    cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+except OSError:
+    raise SystemExit(1)
+
+try:
+    for part in p.parts[1:-1]:
+        nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = nxt
+    fd = os.open(p.parts[-1], os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=cur_fd)
+except OSError:
+    os.close(cur_fd)
+    raise SystemExit(1)
+os.close(cur_fd)
+
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 256:
+        raise SystemExit(1)
+    if (st.st_mode & 0o002) != 0:
+        raise SystemExit(1)
+    if os.geteuid() == 0 and (st.st_uid != 0 or (st.st_mode & 0o022) != 0):
+        raise SystemExit(1)
+    raw = os.read(fd, 257)
+    if len(raw) > 256:
+        raise SystemExit(1)
+finally:
+    os.close(fd)
+
+val = raw.decode("utf-8", errors="replace").strip()
+if not re.fullmatch(r"[0-9]+(\.[0-9]+)+([+-][0-9A-Za-z._-]+)?", val):
+    raise SystemExit(1)
+print(val)
+PYEOF
+}
+
 check_stirling_external_db_version_guard() {
     local state="$1" prev_ver="$2" target_ver="$3"
     [[ "$state" == "external-db" ]] || return 0
-    if [[ "$AF_PACKAGE_ACTION" != "update" && "$AF_PACKAGE_ACTION" != "reinstall" && -z "$prev_ver" ]]; then
-        return 0
-    fi
     if [[ -n "$prev_ver" && "$prev_ver" == "$target_ver" ]]; then
         return 0
     fi
@@ -1935,62 +2049,85 @@ STIRLING_VERIFIED_NRESTARTS=""
 stirling_port_has_any_listener() {
     local port="$1" bind_addr="${2:-}"
     python3 -I - "$port" "$bind_addr" <<'PYEOF'
-import ipaddress, os, pathlib, socket, sys
+import ipaddress, os, pathlib, struct, sys
 
 port_str, bind_addr = sys.argv[1:3]
 try:
     port = int(port_str)
 except ValueError:
-    raise SystemExit(1)
+    raise SystemExit(0)
 if not (1 <= port <= 65535):
-    raise SystemExit(1)
+    raise SystemExit(0)
 
 proc_root = pathlib.Path(os.environ.get("AF_PROC_ROOT") or "/proc")
 port_hex = f"{port:04X}"
-allowed_v4_hex = {"0100007F", "00000000"}
-allowed_v6_hex = {
-    "00000000000000000000000001000000",
-    "00000000000000000000000000000000",
-    "0000000000000000FFFF00000100007F",
-    "0000000000000000FFFF000000000000",
-}
 
-if bind_addr:
-    cleaned = bind_addr.strip().strip("[]")
+mode = "loopback"
+target_ip = None
+raw_bind = bind_addr.strip()
+if raw_bind == "*":
+    mode = "wildcard_any"
+elif raw_bind and raw_bind.lower() != "localhost":
+    cleaned = raw_bind[1:-1] if (raw_bind.startswith("[") and raw_bind.endswith("]")) else raw_bind
     try:
-        ip_obj = ipaddress.ip_address(cleaned)
-        if ip_obj.version == 4:
-            # /proc/net/tcp stores IPv4 in host byte order (little-endian on x86/arm64)
-            packed = ip_obj.packed
-            allowed_v4_hex.add(packed[::-1].hex().upper())
-            allowed_v4_hex.add(packed.hex().upper())
-        else:
-            raw = ip_obj.packed
-            # /proc/net/tcp6 stores four 32-bit words in host byte order
-            le_words = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
-            allowed_v6_hex.add(le_words.hex().upper())
-            allowed_v6_hex.add(raw.hex().upper())
+        parsed = ipaddress.ip_address(cleaned.split("%", 1)[0])
     except ValueError:
-        pass
+        # Fail closed on unparseable bind address
+        raise SystemExit(0)
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        parsed = parsed.ipv4_mapped
+    if parsed == ipaddress.IPv4Address("0.0.0.0"):
+        mode = "wildcard_v4"
+    elif parsed == ipaddress.IPv6Address("::"):
+        mode = "wildcard_any"
+    elif parsed.is_loopback:
+        mode = "loopback"
+    else:
+        mode = "specific"
+        target_ip = parsed
 
-def is_target_ip(ip_hex, is_v6):
-    upper = ip_hex.upper()
-    if is_v6:
-        if upper in allowed_v6_hex:
-            return True
-        if upper.startswith("0000000000000000FFFF0000") and upper.endswith("7F"):
-            return True
-        return False
-    if upper in allowed_v4_hex:
+def _decode(ip_hex, is_v6):
+    # /proc/net/tcp{,6} prints each 32-bit word in host byte order.
+    try:
+        if is_v6:
+            if len(ip_hex) != 32:
+                return None
+            raw = b"".join(struct.pack("=I", int(ip_hex[i:i + 8], 16)) for i in range(0, 32, 8))
+            ip = ipaddress.IPv6Address(raw)
+            return ip.ipv4_mapped or ip
+        if len(ip_hex) != 8:
+            return None
+        return ipaddress.IPv4Address(struct.pack("=I", int(ip_hex, 16)))
+    except ValueError:
+        return None
+
+def _conflicts(ip_hex, is_v6):
+    ip = _decode(ip_hex, is_v6)
+    if ip is None:
         return True
-    return len(upper) == 8 and (upper.endswith("7F") or upper.startswith("7F"))
+    if mode == "wildcard_any":
+        return True
+    if mode == "wildcard_v4":
+        return isinstance(ip, ipaddress.IPv4Address) or ip == ipaddress.IPv6Address("::")
+    if mode == "loopback":
+        return ip.is_loopback or ip.is_unspecified
+    # Specific non-loopback IP: exact match (including IPv4-mapped in tcp6), [::], or 0.0.0.0 for IPv4
+    if ip == target_ip or ip == ipaddress.IPv6Address("::"):
+        return True
+    return isinstance(target_ip, ipaddress.IPv4Address) and ip == ipaddress.IPv4Address("0.0.0.0")
 
 for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
     table_path = proc_root / "net" / table_name
     try:
         lines = table_path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+    except FileNotFoundError:
+        if is_v6:
+            continue
+        # Fail closed when /proc/net/tcp is missing or unreadable
+        raise SystemExit(0)
     except OSError:
-        continue
+        # Fail closed when /proc/net/tcp or /proc/net/tcp6 cannot be read
+        raise SystemExit(0)
     for line in lines:
         parts = line.split()
         if len(parts) < 10 or parts[3].upper() != "0A" or ":" not in parts[1]:
@@ -1998,7 +2135,7 @@ for table_name, is_v6 in (("tcp", False), ("tcp6", True)):
         ip_hex, local_port_hex = parts[1].rsplit(":", 1)
         if local_port_hex.upper() != port_hex:
             continue
-        if is_target_ip(ip_hex, is_v6):
+        if _conflicts(ip_hex.upper(), is_v6):
             raise SystemExit(0)
 
 raise SystemExit(1)
@@ -2018,16 +2155,16 @@ stirling_read_unit_runtime_state() {
 }
 
 stirling_assert_port_available_for_start() {
-    local unit="$1" port="$2" bind_addr="${3:-}"
+    local unit="$1" port="$2" bind_addr="${3:-}" probe_addr="${4:-${3:-}}"
     if systemctl is-active --quiet "$unit"; then
-        if ! af_listener_owned_by_unit "$unit" "$port" "$bind_addr"; then
+        if ! af_listener_owned_by_unit "$unit" "$port" "$probe_addr"; then
             print_error "Refusing to restart ${unit}: port ${port} has a foreign or unverified listener not owned by ${unit}; rolling back."
             return 1
         fi
         return 0
     fi
     if stirling_port_has_any_listener "$port" "$bind_addr"; then
-        print_error "Refusing to start ${unit}: port ${port} is already in use by another listening process while ${unit} is not running; rolling back."
+        print_error "Refusing to start ${unit}: port ${port} is already in use by another listening process (or /proc/net/tcp is unreadable) while ${unit} is not running; rolling back."
         return 1
     fi
     return 0
@@ -2066,20 +2203,22 @@ verify_stirling_listener_owned() {
 
 wait_for_stirling_ready() {
     local unit="$1" port="$2" ready_url="$3" max_attempts="${4:-$STIRLING_READINESS_ATTEMPTS}" connect_addr="${5:-${PROBE_CONNECT_ADDR:-}}"
-    local attempt=0 remaining=0 job_rem=0 curl_max_time=5
+    local bind_check_addr="${EFFECTIVE_BIND_ADDRESS:-$connect_addr}"
+    local attempt=0 now=0 remaining=0 job_rem=0 curl_max_time=5
 
     while (( attempt < max_attempts )); do
-        job_rem=$(( STIRLING_JOB_DEADLINE - SECONDS ))
+        now="$(stirling_now)"
+        job_rem=$(( STIRLING_JOB_DEADLINE - now ))
         if (( job_rem <= 0 )); then
             print_error "${APP_LABEL} overall job wall-clock budget (${STIRLING_WORK_BUDGET}s) exhausted while waiting for ${unit} readiness on port ${port}; rolling back."
             return 1
         fi
-        remaining=$(( STIRLING_READINESS_DEADLINE - SECONDS ))
+        remaining=$(( STIRLING_READINESS_DEADLINE - now ))
         if (( job_rem < remaining )); then
             remaining="$job_rem"
         fi
         if (( remaining <= 0 )); then
-            if stirling_port_has_any_listener "$port" "$connect_addr" && ! af_listener_owned_by_unit "$unit" "$port" "$connect_addr"; then
+            if stirling_port_has_any_listener "$port" "$bind_check_addr" && ! af_listener_owned_by_unit "$unit" "$port" "$connect_addr"; then
                 print_error "Service ${unit} did not own port ${port} within the readiness budget (foreign or unverified listener detected on port ${port}); rolling back."
             else
                 print_error "Service ${unit} did not become ready on port ${port} within the ${STIRLING_READINESS_TIMEOUT}s total readiness budget."
@@ -2100,14 +2239,15 @@ wait_for_stirling_ready() {
             fi
             return 0
         fi
-        job_rem=$(( STIRLING_JOB_DEADLINE - SECONDS ))
+        now="$(stirling_now)"
+        job_rem=$(( STIRLING_JOB_DEADLINE - now ))
         if (( job_rem <= 0 )); then
             print_error "${APP_LABEL} overall job wall-clock budget (${STIRLING_WORK_BUDGET}s) exhausted while waiting for ${unit} readiness on port ${port}; rolling back."
             return 1
         fi
-        remaining=$(( STIRLING_READINESS_DEADLINE - SECONDS ))
+        remaining=$(( STIRLING_READINESS_DEADLINE - now ))
         if (( remaining <= 0 )); then
-            if stirling_port_has_any_listener "$port" "$connect_addr" && ! af_listener_owned_by_unit "$unit" "$port" "$connect_addr"; then
+            if stirling_port_has_any_listener "$port" "$bind_check_addr" && ! af_listener_owned_by_unit "$unit" "$port" "$connect_addr"; then
                 print_error "Service ${unit} did not own port ${port} within the readiness budget (foreign or unverified listener detected on port ${port}); rolling back."
             else
                 print_error "Service ${unit} did not become ready on port ${port} within the ${STIRLING_READINESS_TIMEOUT}s total readiness budget."
@@ -2118,7 +2258,7 @@ wait_for_stirling_ready() {
             sleep 1
         fi
     done
-    if stirling_port_has_any_listener "$port" "$connect_addr" && ! af_listener_owned_by_unit "$unit" "$port" "$connect_addr"; then
+    if stirling_port_has_any_listener "$port" "$bind_check_addr" && ! af_listener_owned_by_unit "$unit" "$port" "$connect_addr"; then
         print_error "Service ${unit} did not own port ${port} after ${attempt} attempts (foreign or unverified listener detected on port ${port}); rolling back."
     else
         print_error "Service ${unit} did not become ready on port ${port} after ${attempt} attempts."
@@ -2169,7 +2309,7 @@ if status == "403":
     except Exception:
         data = None
     err = data.get("error") if isinstance(data, dict) else None
-    if isinstance(err, str) and "Username/password authentication is not enabled" in err:
+    if isinstance(err, str) and err == "Username/password authentication is not enabled. Please use the configured authentication method.":
         sys.stdout.write("sso-only")
         sys.exit(10)
     sys.stdout.write("http:403")
@@ -2338,8 +2478,11 @@ fi
 
 STIRLING_PREV_INSTALLED_VERSION=""
 if [[ -f "${APP_INSTALL_DIR}/.af-version" && ! -L "${APP_INSTALL_DIR}/.af-version" ]]; then
-    STIRLING_PREV_INSTALLED_VERSION="$(tr -d '[:space:]' < "${APP_INSTALL_DIR}/.af-version" 2>/dev/null || true)"
+    STIRLING_PREV_INSTALLED_VERSION="$(read_stirling_version_file "${APP_INSTALL_DIR}/.af-version" || true)"
     write_app_version "${APP_INSTALL_DIR}/.af-version" "$STIRLING_VERSION" --check
+fi
+if [[ -z "$STIRLING_PREV_INSTALLED_VERSION" ]]; then
+    STIRLING_PREV_INSTALLED_VERSION="$(read_stirling_version_file "$LAST_VERSION_FILE" || true)"
 fi
 check_stirling_external_db_version_guard "$STIRLING_PRECHECK_STATE" "$STIRLING_PREV_INSTALLED_VERSION" "$STIRLING_VERSION" || exit 1
 
@@ -2535,7 +2678,7 @@ EFFECTIVE_BIND_ADDRESS="$(safe_config_python \
     "$JAVA_TOOL_OPTS_OVERRIDE" \
     "$STIRLING_DEFAULT_JAVA_TOOL_OPTIONS" \
     "$DEFAULT_CORS_ORIGIN" <<'PYEOF'
-import os, re, sys
+import ipaddress, os, re, sys
 
 (
     env_file,
@@ -2579,6 +2722,20 @@ for line in existing_lines:
 effective_bind = bind_override or existing_values.get("SERVER_ADDRESS") or "127.0.0.1"
 if not re.fullmatch(r"[A-Za-z0-9_.:\[\]-]+", effective_bind):
     raise ValueError(f"Unsafe retained SERVER_ADDRESS in {env_file}: {effective_bind!r}")
+if effective_bind != "*" and effective_bind.lower() != "localhost":
+    _br = effective_bind.startswith("[") and effective_bind.endswith("]")
+    _cl = effective_bind[1:-1] if _br else effective_bind
+    if "[" in _cl or "]" in _cl or "%" in _cl:
+        raise ValueError(f"Unsupported SERVER_ADDRESS in {env_file}: {effective_bind!r}")
+    try:
+        _ip = ipaddress.ip_address(_cl)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported hostname SERVER_ADDRESS in {env_file}: {effective_bind!r} "
+            "(must be an IP literal, localhost, or wildcard)"
+        ) from exc
+    if _br and _ip.version != 6:
+        raise ValueError(f"Unsupported SERVER_ADDRESS in {env_file}: {effective_bind!r}")
 
 effective_java_opts = java_opts_override or existing_values.get("JAVA_TOOL_OPTIONS") or default_java_opts
 if any(ch in effective_java_opts for ch in ("\n", "\r", "\0", '"', "'", "\\")):
@@ -2770,6 +2927,7 @@ Type=simple
 User=${APP_USER}
 Group=${APP_GROUP}
 WorkingDirectory=${APP_DATA_DIR}
+Environment=LANG=C.UTF-8
 EnvironmentFile=${ENV_FILE}
 EnvironmentFile=-${INITIAL_LOGIN_ENV_FILE}
 ExecStart=${APP_INSTALL_DIR}/stirling-pdf
@@ -2804,8 +2962,7 @@ EOF
 
 PROBE_CONNECT_ADDR="$EFFECTIVE_BIND_ADDRESS"
 case "${PROBE_CONNECT_ADDR,,}" in
-    ""|"*"|"0.0.0.0"|"localhost") PROBE_CONNECT_ADDR="127.0.0.1" ;;
-    "::"|"[::]") PROBE_CONNECT_ADDR="::1" ;;
+    ""|"*"|"0.0.0.0"|"localhost"|"::"|"[::]") PROBE_CONNECT_ADDR="127.0.0.1" ;;
     *)
         PROBE_CONNECT_ADDR="${PROBE_CONNECT_ADDR#[}"
         PROBE_CONNECT_ADDR="${PROBE_CONNECT_ADDR%]}"
@@ -2822,7 +2979,7 @@ report_progress 82 "Starting ${SERVICE_NAME}.service on ${EFFECTIVE_BIND_ADDRESS
 stirling_budget_remaining "service start" >/dev/null
 af_logged systemctl daemon-reload
 af_logged systemctl enable "$SERVICE_NAME"
-stirling_assert_port_available_for_start "${SERVICE_NAME}.service" "$APP_PORT" "$PROBE_CONNECT_ADDR"
+stirling_assert_port_available_for_start "${SERVICE_NAME}.service" "$APP_PORT" "$EFFECTIVE_BIND_ADDRESS" "$PROBE_CONNECT_ADDR"
 STIRLING_VERIFIED_MAIN_PID=""
 STIRLING_VERIFIED_NRESTARTS=""
 af_logged systemctl restart "$SERVICE_NAME"
@@ -2834,7 +2991,7 @@ if (( _EFF_READINESS_TIMEOUT > _READY_JOB_REM )); then
     print_warn "Capping readiness timeout from ${_EFF_READINESS_TIMEOUT}s to ${_READY_JOB_REM}s to stay within the overall job wall-clock budget."
     _EFF_READINESS_TIMEOUT="$_READY_JOB_REM"
 fi
-STIRLING_READINESS_DEADLINE=$(( SECONDS + _EFF_READINESS_TIMEOUT ))
+STIRLING_READINESS_DEADLINE=$(( $(stirling_now) + _EFF_READINESS_TIMEOUT ))
 wait_for_stirling_ready "${SERVICE_NAME}.service" "$APP_PORT" "$READINESS_URL" "$STIRLING_READINESS_ATTEMPTS" "$PROBE_CONNECT_ADDR"
 
 if [[ "$STIRLING_WROTE_INITIAL_LOGIN" == true ]]; then
@@ -2871,6 +3028,7 @@ finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READINESS_URL"
 verify_stirling_listener_owned "${SERVICE_NAME}.service" "$APP_PORT" "pre-lock publication" "$PROBE_CONNECT_ADDR"
 
 commit_app_versions
+printf '%s\n' "$STIRLING_VERSION" | write_config_file "$LAST_VERSION_FILE" 0644
 write_lock "$PACKAGE_NAME"
 report_progress 100 "${APP_LABEL} ${STIRLING_VERSION} installed and ready on ${EFFECTIVE_BIND_ADDRESS}:${APP_PORT}."
 log_info "${APP_LABEL} (${AF_PACKAGE_ACTION}) completed successfully."
