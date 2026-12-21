@@ -19,6 +19,7 @@ from installer_test_helpers import (  # noqa: E402
     replace_paths_once,
     stage_common_sh_into,
 )
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 
 SH_SLEEP = """#!/bin/sh
@@ -918,7 +919,11 @@ class OpengistInstallerTests(unittest.TestCase):
             "var/backups",
             "var/tmp",
         ):
-            (self.root / rel).mkdir(parents=True, exist_ok=True)
+            cur = self.root
+            for part in Path(rel).parts:
+                cur = cur / part
+                cur.mkdir(exist_ok=True)
+                cur.chmod(0o755)
         shutil.copytree(self.fixture_dir, self.root / "fixtures")
 
         packages_dir = self.root / "packages"
@@ -1107,8 +1112,9 @@ class OpengistInstallerTests(unittest.TestCase):
         self.assertTrue(any("git" in args for args in apt_calls), f"git missing from apt-get install: {apt_calls}")
         self.assertTrue(any("python3-yaml" in args for args in apt_calls), f"python3-yaml missing from apt-get install: {apt_calls}")
 
-        # Binary, version receipt, and lock
+        # Binary, app dir mode (under umask 077), version receipt, and lock
         self.assertTrue(self.binary.is_file())
+        self.assertEqual(self.app_dir.stat().st_mode & 0o777, 0o755)
         self.assertEqual(self.binary.stat().st_mode & 0o777, 0o755)
         self.assertEqual(self.version_file.read_text(encoding="utf-8"), "1.16.0\n")
         self.assertTrue(self.lock_file.is_file())
@@ -1390,6 +1396,7 @@ class OpengistInstallerTests(unittest.TestCase):
             "install",
             TEST_VERSION="1.16.0",
             AF_PACKAGE_ACTION="reinstall",
+            AF_UPDATE_CHANNEL="stable",
         )
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertEqual(self.read_yaml_key("secret-key"), orig_secret)
@@ -2410,6 +2417,9 @@ sys.exit(proc.returncode)
         stat_map_file, fchown_log, write_stat_map = self._install_root_ownership_python_wrapper()
 
         self.config_dir.mkdir(parents=True, exist_ok=True)
+        self.config_dir.chmod(0o755)
+        (self.root / "srv").mkdir(exist_ok=True)
+        (self.root / "srv").chmod(0o755)
         # 1. Pre-existing foreign-owned empty dir (uid=1000) -> refused before chown/chmod
         foreign_dir = self.root / "srv/foreign-empty"
         foreign_dir.mkdir(parents=True, exist_ok=True)
@@ -2919,8 +2929,11 @@ sys.exit(proc.returncode)
 
         # Pre-create empty root-owned /var/lib/opengist and custom /srv/root-adopted (0755, uid=0)
         self.config_dir.mkdir(parents=True, exist_ok=True)
+        self.config_dir.chmod(0o755)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir.chmod(0o755)
+        (self.root / "srv").mkdir(exist_ok=True)
+        (self.root / "srv").chmod(0o755)
         custom_adopted = self.root / "srv/root-adopted"
         custom_adopted.mkdir(parents=True, exist_ok=True)
         custom_adopted.chmod(0o755)
@@ -3120,6 +3133,9 @@ sys.exit(proc.returncode)
     def test_untrusted_ancestor_directory_refused(self):
         stat_map_file, fchown_log, write_stat_map = self._install_root_ownership_python_wrapper()
         self.config_dir.mkdir(parents=True, exist_ok=True)
+        self.config_dir.chmod(0o755)
+        (self.root / "srv").mkdir(exist_ok=True)
+        (self.root / "srv").chmod(0o755)
 
         # 1. User-owned ancestor (/srv/alice owned by uid 1000) -> refused before any mutation
         alice_dir = self.root / "srv/alice"
@@ -3139,6 +3155,7 @@ sys.exit(proc.returncode)
         res_alice = self.run_script("install", TEST_VERSION="1.16.0", TEST_STAT_MAP_FILE=str(stat_map_file))
         self.assertNotEqual(res_alice.returncode, 0)
         self.assertIn("Refusing untrusted ancestor directory", res_alice.stderr)
+        self.assertIn(str(alice_dir), res_alice.stderr)
         self.assertFalse(fchown_log.exists())
         self.assertFalse(self.binary.exists())
 
@@ -3161,6 +3178,7 @@ sys.exit(proc.returncode)
                 res = self.run_script("install", TEST_VERSION="1.16.0", TEST_STAT_MAP_FILE=str(stat_map_file))
                 self.assertNotEqual(res.returncode, 0, f"Must refuse {label} ancestor")
                 self.assertIn("Refusing untrusted ancestor directory", res.stderr)
+                self.assertIn(str(anc), res.stderr)
                 self.assertFalse(leaf.exists())
                 self.assertFalse(self.binary.exists())
 
@@ -3986,6 +4004,31 @@ sys.exit(proc.returncode)
                 self.assertNotIn(bracketed, self.config_file.read_text(encoding="utf-8"))
                 self.assertIn(expected_probe, (self.root / "readiness.log").read_text(encoding="utf-8"))
                 self.assertTrue(self.lock_file.is_file())
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        installer_src = (ROOT / "packages/package/install/installpackage-opengist").read_text(encoding="utf-8")
+        remover_src = (ROOT / "packages/package/remove/removepackage-opengist").read_text(encoding="utf-8")
+        for label, src in (("installpackage-opengist", installer_src), ("removepackage-opengist", remover_src)):
+            for forbidden in (":-/" + "var/log/aetherflow", ":-/" + "var/lib/aetherflow", ":-/" + "var/tmp"):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
+class OpengistCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("opengist")
 
 
 if __name__ == "__main__":
