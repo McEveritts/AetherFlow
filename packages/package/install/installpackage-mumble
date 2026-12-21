@@ -32,7 +32,8 @@ NATIVE_UNIT_MARKER="# Managed by AetherFlow (native systemd unit for SysV-only m
 DEFAULT_PORT="64738"
 ACTION="${AF_PACKAGE_ACTION:-install}"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-${DEFAULT_LOGFILE}}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -128,7 +129,8 @@ validate_mumble_dir_not_symlink() {
     fi
 }
 
-mkdir -p "${LOCK_DIR:-/install}"
+DEFAULT_LOCK_DIR="/install"
+mkdir -p "${LOCK_DIR:-${DEFAULT_LOCK_DIR}}"
 validate_mumble_dir_not_symlink "${DATA_DIR}" "Mumble data directory"
 validate_mumble_dir_not_symlink "${LOG_DIR}" "Mumble log directory"
 validate_mumble_dir_not_symlink "${VERSION_DIR}" "Mumble version receipt directory"
@@ -154,7 +156,7 @@ if declare -F has_lock >/dev/null 2>&1 && has_lock "${PACKAGE_NAME}"; then
 fi
 
 PRE_EXISTING_STATE=false
-RETAINED_RECEIPT="${LOCK_DIR:-/install}/.${PACKAGE_NAME}.retained"
+RETAINED_RECEIPT="${LOCK_DIR:-${DEFAULT_LOCK_DIR}}/.${PACKAGE_NAME}.retained"
 if declare -F retained_lock_path >/dev/null 2>&1; then
     RETAINED_RECEIPT="$(retained_lock_path "${PACKAGE_NAME}")"
 fi
