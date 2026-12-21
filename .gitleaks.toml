@@ -108,6 +108,93 @@ id = "generic-api-key"
   paths = ['''^frontend-rs/crates/af-web-app/src/tabs/contracts\.rs$''']
   regexes = ['''^deserialize_with=$''']
 
+  # ── Marketplace Apps From awesome-selfhosted: Synthetic Test Fixtures ─────
+  # Each entry pins one file and the exact synthetic value it uses.
+
+  [[rules.allowlists]]
+  description = "Shell variable assignment after the empty NTFY_AUTH_DEFAULT_ACCESS initializer in the ntfy installer"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^packages/package/install/installpackage-ntfy$''']
+  regexes = ['''^NTFY_ENABLE_SIGNUP=$''']
+
+  [[rules.allowlists]]
+  description = "Pinned SHA-256 of the public Adoptium APT signing key in the Stirling-PDF installer (a checksum, not a secret)"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^packages/package/install/installpackage-stirling-pdf$''']
+  regexes = ['''^a46d5d3ab75c3c86dddf1bfd2957a067a24b1c6b2d2ed2bc69294bf970c5160b$''']
+
+  [[rules.allowlists]]
+  description = "Synthetic operator TMDB key fixture in bitmagnet installer tests"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_bitmagnet_installer\.py$''']
+  regexes = ['''^operator-tmdb-key-123$''']
+
+  [[rules.allowlists]]
+  description = "APT ownership marker text in a GoAccess installer test comment"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_goaccess_installer\.py$''']
+  regexes = ['''^\.af-apt-owned=1\.$''']
+
+  [[rules.allowlists]]
+  description = "Synthetic pre-existing API key fixtures in Kapowarr installer tests"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_kapowarr_installer\.py$''']
+  regexes = ['''^(?:preexistingapikey0123456789abcde|preexistingapikeymustnotrotate00)$''']
+
+  [[rules.allowlists]]
+  description = "Synthetic Tuwunel signing key fixture in catalog lifecycle tests"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_marketplace_catalog_lifecycle_matrix\.py$''']
+  regexes = ['''^tuwunel-fixture-signing-key-v1$''']
+
+  [[rules.allowlists]]
+  description = "Python expression after a password assertion in Node-RED installer tests"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_nodered_installer\.py$''']
+  regexes = ['''^res_u0nopass\.stdout$''']
+
+  [[rules.allowlists]]
+  description = "Synthetic retained WEBUI_SECRET_KEY fixtures in Open WebUI installer tests"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_open_webui_installer\.py$''']
+  regexes = ['''^(?:retained-key-1234|retained-crlf-secret-1234)$''']
+
+  [[rules.allowlists]]
+  description = "Synthetic sequential-hex secret-key fixture in Opengist installer tests"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_opengist_installer\.py$''']
+  regexes = ['''^0123456789abcdef0123456789abcdef$''']
+
+  [[rules.allowlists]]
+  description = "Synthetic stream key fixtures and env flag false positive in Owncast installer tests"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_owncast_installer\.py$''']
+  regexes = ['''^(?:operator-obs-key-001|webui-rotated-key-999|AF_KEEP_EXISTING_SECRETS=)$''']
+
+  [[rules.allowlists]]
+  description = "Synthetic never-echo env secret canary in PhotoPrism installer tests"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_photoprism_installer\.py$''']
+  regexes = ['''^NeverEchoEnvSecretVal99$''']
+
+  [[rules.allowlists]]
+  description = "Synthetic SharedKey fixtures in Sshwifty installer tests"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['''^tests/test_sshwifty_installer\.py$''']
+  regexes = ['''^(?:StrongValidKey123456|ValidKey123456789)$''']
+
   # ── Historical Commit-Pinned Pre-v4 Allowlists (Retired Go / Next.js / Legacy Configs) ──
   # Every retired pre-v4 path below (`backend/*`, `frontend/*`, `setup/configs/headphones/*`,
   # `rutorrent/*`) is absent from the v4 working tree and pinned to exact immutable git
