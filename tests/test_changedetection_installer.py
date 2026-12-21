@@ -20,6 +20,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from installer_test_helpers import replace_paths_once, stage_common_sh_into  # noqa: E402
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 
 def verify_pbkdf2_password(stored_b64: str, plaintext: str) -> bool:
@@ -75,6 +76,7 @@ def make_sdist_bytes(name: str, version: str) -> bytes:
             if name == "feedgen":
                 add_bytes("feedgen.egg-info/PKG-INFO", pkg_info)
                 add_bytes("feedgen.egg-info/requires.txt", b"werkzeug\n")
+                add_bytes("license.bsd", b"FreeBSD License\n")
                 add_bytes("feedgen/__init__.py", b"__version__ = '1.0.0'\n")
                 add_bytes("feedgen/feed.py", b"class FeedGenerator:\n    pass\n")
             elif name == "jstyleson":
@@ -210,7 +212,29 @@ class ChangeDetectionStore:
         self.json_store_path = os.path.join(self.datastore_path, "changedetection.json")
         self.save_version_copy_json_db(version_tag)
         self._maybe_mutate_history_txt()
+        self._maybe_simulate_seeder_side_effects()
         self._data = self._load_or_init(include_default_watches, version_tag)
+
+    def _maybe_simulate_seeder_side_effects(self):
+        cfg_file = ROOT / ".test-config.json"
+        if not cfg_file.is_file():
+            return
+        try:
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        hang_secs = cfg.get("hang_seeder_secs", 0)
+        if hang_secs and float(hang_secs) > 0:
+            import time
+            time.sleep(float(hang_secs))
+        if cfg.get("create_before_update_archive"):
+            arch = os.path.join(self.datastore_path, str(cfg["create_before_update_archive"]))
+            with open(arch, "wb") as af:
+                af.write(b"fake-tar-gz-bytes")
+        if cfg.get("consume_removepassword_lock"):
+            rpl = os.path.join(self.datastore_path, "removepassword.lock")
+            if os.path.isfile(rpl):
+                os.unlink(rpl)
 
     def _maybe_mutate_history_txt(self):
         cfg_file = ROOT / ".test-config.json"
@@ -418,15 +442,36 @@ exit 0
 
 PKILL_SHIM = r'''#!/bin/sh
 ROOT="__TEST_ROOT__"
-printf '{"cmd":"pkill","args":"%s"}\n' "$*" >> "${ROOT}/commands.jsonl"
+printf '{"cmd":"pkill","path":"%s","args":"%s"}\n' "$0" "$*" >> "${ROOT}/commands.jsonl"
 exit 0
 '''
 
 
 PGREP_SHIM = r'''#!/bin/sh
 ROOT="__TEST_ROOT__"
-printf '{"cmd":"pgrep","args":"%s"}\n' "$*" >> "${ROOT}/commands.jsonl"
+printf '{"cmd":"pgrep","path":"%s","args":"%s"}\n' "$0" "$*" >> "${ROOT}/commands.jsonl"
+if [ -f "${ROOT}/.pgrep-always-survive" ]; then
+    echo "42424"
+    exit 0
+fi
+if [ -f "${ROOT}/.pgrep-survive-remaining" ]; then
+    REM="$(cat "${ROOT}/.pgrep-survive-remaining" 2>/dev/null || echo 0)"
+    case "$REM" in
+        ''|*[!0-9]*) REM=0 ;;
+    esac
+    if [ "$REM" -gt 0 ]; then
+        echo "$((REM - 1))" > "${ROOT}/.pgrep-survive-remaining"
+        echo "42424"
+        exit 0
+    fi
+fi
 exit 1
+'''
+
+
+FIND_SHIM = r'''#!/bin/sh
+ROOT="__TEST_ROOT__"
+exec "${ROOT}/mock-bin/_mock_python" find "$@"
 '''
 
 
@@ -434,6 +479,57 @@ CRONTAB_SHIM = r'''#!/bin/sh
 ROOT="__TEST_ROOT__"
 printf '{"cmd":"crontab","args":"%s"}\n' "$*" >> "${ROOT}/commands.jsonl"
 exit 0
+'''
+
+
+ATQ_SHIM = r'''#!/bin/sh
+ROOT="__TEST_ROOT__"
+printf '{"cmd":"atq","args":"%s"}\n' "$*" >> "${ROOT}/commands.jsonl"
+if [ -f "${ROOT}/.mock-atq" ]; then
+    cat "${ROOT}/.mock-atq"
+fi
+exit 0
+'''
+
+
+ATRM_SHIM = r'''#!/bin/sh
+ROOT="__TEST_ROOT__"
+printf '{"cmd":"atrm","args":"%s"}\n' "$*" >> "${ROOT}/commands.jsonl"
+exit 0
+'''
+
+
+IPCS_SHIM = r'''#!/bin/sh
+ROOT="__TEST_ROOT__"
+printf '{"cmd":"ipcs","args":"%s"}\n' "$*" >> "${ROOT}/commands.jsonl"
+FLAG="${1:-}"
+if [ -n "$FLAG" ] && [ -f "${ROOT}/.mock-ipcs${FLAG}" ]; then
+    cat "${ROOT}/.mock-ipcs${FLAG}"
+fi
+exit 0
+'''
+
+
+IPCRM_SHIM = r'''#!/bin/sh
+ROOT="__TEST_ROOT__"
+printf '{"cmd":"ipcrm","args":"%s"}\n' "$*" >> "${ROOT}/commands.jsonl"
+exit 0
+'''
+
+
+TIMEOUT_SHIM = r'''#!/bin/sh
+ROOT="__TEST_ROOT__"
+SAFE_ARGS=""
+NL='
+'
+for _a in "$@"; do
+    case "$_a" in
+        *'"'*|*'\'*|*"$NL"*) SAFE_ARGS="${SAFE_ARGS} <omitted>" ;;
+        *) SAFE_ARGS="${SAFE_ARGS} ${_a}" ;;
+    esac
+done
+printf '{"cmd":"timeout","args":"%s"}\n' "${SAFE_ARGS# }" >> "${ROOT}/commands.jsonl"
+exec /usr/bin/timeout "$@"
 '''
 
 
@@ -448,7 +544,8 @@ exec /usr/bin/uname "$@"
 
 
 # Mocked runuser shim so production run_as_user_scrubbed ALWAYS exercises runuser.
-# Validates `-u <user> --`, logs open extra FDs and HOME/TMPDIR, captures seeder stdin/env
+# Validates `-u <user> --`, logs open extra FDs and HOME/TMPDIR, safely intercepts
+# `kill -KILL -1` (NEVER signaling host processes), captures seeder stdin/env
 # when running as `changedetection`, and injects AF_MOCK_RUNUSER=<user> into `env -i`.
 RUNUSER_SHIM = r'''#!/bin/sh
 ROOT="__TEST_ROOT__"
@@ -458,6 +555,14 @@ if [ "${1:-}" != "-u" ] || [ -z "${2:-}" ] || [ "${3:-}" != "--" ]; then
 fi
 TARGET_USER="$2"
 shift 3
+
+# NEVER execute real `kill` (especially `kill -KILL -1`) as the developer's non-root UID!
+case "${1:-}" in
+    kill|/bin/kill|/usr/bin/kill)
+        printf '{"cmd":"runuser-kill","user":"%s","args":"%s"}\n' "$TARGET_USER" "$*" >> "${ROOT}/commands.jsonl"
+        exit 0
+        ;;
+esac
 
 EXTRA_FDS=""
 if [ -d "/proc/$$/fd" ]; then
@@ -622,6 +727,7 @@ def build_mock_sdist_bytes(name, version):
             if name == "feedgen":
                 add_bytes("feedgen.egg-info/PKG-INFO", pkg_info)
                 add_bytes("feedgen.egg-info/requires.txt", b"werkzeug\n")
+                add_bytes("license.bsd", b"FreeBSD License\n")
                 add_bytes("feedgen/__init__.py", b"__version__ = '1.0.0'\n")
                 add_bytes("feedgen/feed.py", b"class FeedGenerator:\n    pass\n")
             elif name == "jstyleson":
@@ -804,7 +910,7 @@ if command == "python3":
         pip_shim = bin_dir / "pip"
         pip_shim.write_text(
             f"#!{venv_dir}/bin/python3\n"
-            f"import io, json, os, re, sys, tarfile, zipfile\n"
+            f"import base64, hashlib, io, json, os, re, sys, tarfile, zipfile\n"
             f"from pathlib import Path\n"
             f"root = Path({str(ROOT)!r})\n"
             f"venv_dir = Path(__file__).resolve().parent.parent\n"
@@ -876,6 +982,9 @@ if command == "python3":
             f"    sys.exit(0)\n"
             f"if 'wheel' in argv:\n"
             f"    fail_mode = cfg.get('failure', '')\n"
+            f"    if cfg.get('emit_malicious_build_output'):\n"
+            f"        sys.stdout.buffer.write(b'\\x1b[31mWHEEL-ANSI\\x1b[0m\\x07\\n[PROGRESS: 100] spoof-wheel\\n[PROG\\x1b[0mRESS: 99] split-wheel\\n')\n"
+            f"        sys.stdout.buffer.flush()\n"
             f"    if fail_mode == 'pip-wheel':\n"
             f"        sys.stderr.write('mock pip wheel failure\\n')\n"
             f"        sys.exit(1)\n"
@@ -893,47 +1002,92 @@ if command == "python3":
             f"        with open(whl_path, 'wb') as wf:\n"
             f"            wf.truncate(33 * 1024 * 1024)\n"
             f"        sys.exit(0)\n"
+            f"    if fail_mode == 'wheel-symlink-out' and cfg.get('plant_wheel_symlink_decoy'):\n"
+            f"        os.symlink(cfg['plant_wheel_symlink_decoy'], whl_path)\n"
+            f"        sys.exit(0)\n"
+            f"    if fail_mode == 'wheel-fifo-out':\n"
+            f"        os.mkfifo(whl_path)\n"
+            f"        sys.exit(0)\n"
             f"    dist_info = f'{{norm_pkg}}-{{ver_part}}.dist-info'\n"
+            f"    wheel_members = []\n"
+            f"    with tarfile.open(sdist_path, 'r:*') as tf:\n"
+            f"        for m in tf.getmembers():\n"
+            f"            if not m.isfile():\n"
+            f"                continue\n"
+            f"            parts = [p for p in m.name.lstrip('./').split('/') if p]\n"
+            f"            if len(parts) < 2:\n"
+            f"                continue\n"
+            f"            rel = '/'.join(parts[1:])\n"
+            f"            if rel.startswith(f'{{norm_pkg}}/') or rel == f'{{norm_pkg}}.py':\n"
+            f"                data = tf.extractfile(m).read()\n"
+            f"                if fail_mode == 'wheel-tamper-py' and rel.endswith('.py'):\n"
+            f"                    data = data + b'# TAMPERED\\n'\n"
+            f"                wheel_members.append((rel, data))\n"
+            f"            elif rel.lower().startswith('license'):\n"
+            f"                wheel_members.append((f'{{dist_info}}/licenses/{{rel}}', tf.extractfile(m).read()))\n"
+            f"    wheel_members.append((f'{{dist_info}}/METADATA', f'Metadata-Version: 2.1\\nName: {{pkg_part}}\\nVersion: {{ver_part}}\\n'.encode('utf-8')))\n"
+            f"    wheel_members.append((f'{{dist_info}}/top_level.txt', f'{{norm_pkg}}\\n'.encode('utf-8')))\n"
+            f"    w_ver = '2.0' if fail_mode == 'wheel-bad-wheel-version' else '1.0'\n"
+            f"    w_pure = 'false' if fail_mode == 'wheel-not-purelib' else 'true'\n"
+            f"    w_tag = 'cp312-cp312-manylinux_2_17_x86_64' if fail_mode == 'wheel-bad-tag' else 'py3-none-any'\n"
+            f"    wheel_members.append((f'{{dist_info}}/WHEEL', f'Wheel-Version: {{w_ver}}\\nGenerator: setuptools (84.2.1)\\nRoot-Is-Purelib: {{w_pure}}\\nTag: {{w_tag}}\\n'.encode('utf-8')))\n"
+            f"    if fail_mode == 'wheel-pth':\n"
+            f"        wheel_members.append(('evil.pth', b'import os; os.system(\"id\")\\n'))\n"
+            f"    elif fail_mode == 'wheel-data':\n"
+            f"        wheel_members.append((f'{{norm_pkg}}-{{ver_part}}.data/scripts/pwn', b'#!/bin/sh\\n'))\n"
+            f"    elif fail_mode == 'wheel-extra-top':\n"
+            f"        wheel_members.append(('evil_top.py', b'x = 1\\n'))\n"
+            f"    elif fail_mode == 'wheel-extra-top-dir':\n"
+            f"        wheel_members.append(('evil_pkg/__init__.py', b'x = 1\\n'))\n"
+            f"    elif fail_mode == 'wheel-case-variant-dist-info':\n"
+            f"        wheel_members.append((f'FeedGen-{{ver_part}}.dist-info/METADATA', f'Metadata-Version: 2.1\\nName: {{pkg_part}}\\nVersion: {{ver_part}}\\n'.encode('utf-8')))\n"
+            f"    elif fail_mode == 'wheel-dist-info-installer':\n"
+            f"        wheel_members.append((f'{{dist_info}}/INSTALLER', b'pip\\n'))\n"
+            f"    elif fail_mode == 'wheel-added-py':\n"
+            f"        wheel_members.append((f'{{norm_pkg}}/injected.py', b'PWN = 1\\n'))\n"
+            f"    elif fail_mode == 'wheel-entry-points-traversal':\n"
+            f"        wheel_members.append((f'{{dist_info}}/entry_points.txt', b'[console_scripts]\\n../../../../../../etc/cron.hourly/af-pwn = feedgen.feed:FeedGenerator\\n'))\n"
+            f"    elif fail_mode == 'wheel-entry-points-python3':\n"
+            f"        wheel_members.append((f'{{dist_info}}/entry_points.txt', b'[console_scripts]\\npython3 = feedgen.feed:FeedGenerator\\n'))\n"
+            f"    rec_lines = []\n"
+            f"    for _mpath, _mbytes in wheel_members:\n"
+            f"        if fail_mode == 'wheel-record-missing' and _mpath.endswith('/feed.py'):\n"
+            f"            continue\n"
+            f"        _b64 = base64.urlsafe_b64encode(hashlib.sha256(_mbytes).digest()).rstrip(b'=').decode('ascii')\n"
+            f"        if fail_mode == 'wheel-record-hash-mismatch' and _mpath.endswith('/__init__.py'):\n"
+            f"            _b64 = 'A' * 43\n"
+            f"        rec_lines.append(f'{{_mpath}},sha256={{_b64}},{{len(_mbytes)}}')\n"
+            f"    rec_lines.append(f'{{dist_info}}/RECORD,,')\n"
+            f"    if fail_mode == 'wheel-record-extra':\n"
+            f"        rec_lines.append('extra/ghost.py,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0')\n"
+            f"    elif fail_mode == 'wheel-record-traversal':\n"
+            f"        rec_lines.append('../../etc/cron.hourly/pwn,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0')\n"
             f"    buf = io.BytesIO()\n"
             f"    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n"
-            f"        with tarfile.open(sdist_path, 'r:*') as tf:\n"
-            f"            for m in tf.getmembers():\n"
-            f"                if not m.isfile():\n"
-            f"                    continue\n"
-            f"                parts = [p for p in m.name.lstrip('./').split('/') if p]\n"
-            f"                if len(parts) < 2:\n"
-            f"                    continue\n"
-            f"                rel = '/'.join(parts[1:])\n"
-            f"                if rel.startswith(f'{{norm_pkg}}/') or rel == f'{{norm_pkg}}.py':\n"
-            f"                    data = tf.extractfile(m).read()\n"
-            f"                    if fail_mode == 'wheel-tamper-py' and rel.endswith('.py'):\n"
-            f"                        data = data + b'# TAMPERED\\n'\n"
-            f"                    zf.writestr(rel, data)\n"
-            f"        zf.writestr(f'{{dist_info}}/METADATA', f'Metadata-Version: 2.1\\nName: {{pkg_part}}\\nVersion: {{ver_part}}\\n'.encode('utf-8'))\n"
-            f"        zf.writestr(f'{{dist_info}}/WHEEL', b'Wheel-Version: 1.0\\nGenerator: mock\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')\n"
-            f"        zf.writestr(f'{{dist_info}}/RECORD', b'')\n"
-            f"        if fail_mode == 'wheel-pth':\n"
-            f"            zf.writestr('evil.pth', b'import os; os.system(\"id\")\\n')\n"
-            f"        elif fail_mode == 'wheel-data':\n"
-            f"            zf.writestr(f'{{norm_pkg}}-{{ver_part}}.data/scripts/pwn', b'#!/bin/sh\\n')\n"
-            f"        elif fail_mode == 'wheel-extra-top':\n"
-            f"            zf.writestr('evil_top.py', b'x = 1\\n')\n"
+            f"        for _mpath, _mbytes in wheel_members:\n"
+            f"            zf.writestr(_mpath, _mbytes)\n"
+            f"        zf.writestr(f'{{dist_info}}/RECORD', ('\\n'.join(rec_lines) + '\\n').encode('utf-8'))\n"
             f"    whl_path.write_bytes(buf.getvalue())\n"
             f"    sys.exit(0)\n"
             f"if '--dry-run' in argv and '--report' in argv:\n"
             f"    fail_mode = cfg.get('failure', '')\n"
+            f"    if cfg.get('emit_malicious_build_output'):\n"
+            f"        sys.stdout.buffer.write(b'\\x1b[32mRESOLVE-ANSI\\x1b[0m\\x00\\x07\\r[PROGRESS: 100] spoof-resolve\\n[ERROR] spoofed-error\\n')\n"
+            f"        sys.stdout.buffer.flush()\n"
             f"    if fail_mode == 'pip-dry-run':\n"
             f"        sys.stderr.write('mock pip dry-run failure\\n')\n"
             f"        sys.exit(1)\n"
             f"    rep_path = Path(argv[argv.index('--report') + 1])\n"
-            f"    if cfg.get('plant_sdist_symlink_decoy'):\n"
-            f"        unpriv_work = rep_path.parent.parent\n"
-            f"        s1 = unpriv_work / 'sdist-1'\n"
-            f"        s1.mkdir(parents=True, exist_ok=True)\n"
-            f"        decoy = Path(cfg['plant_sdist_symlink_decoy'])\n"
-            f"        link_p = s1 / 'feedgen-1.0.0.tar.gz'\n"
-            f"        if not link_p.exists() and not link_p.is_symlink():\n"
-            f"            os.symlink(decoy, link_p)\n"
+            f"    if fail_mode == 'report-symlink' and cfg.get('plant_report_symlink_decoy'):\n"
+            f"        if rep_path.exists() or rep_path.is_symlink():\n"
+            f"            rep_path.unlink()\n"
+            f"        os.symlink(cfg['plant_report_symlink_decoy'], rep_path)\n"
+            f"        sys.exit(0)\n"
+            f"    if fail_mode == 'report-fifo':\n"
+            f"        if rep_path.exists() or rep_path.is_symlink():\n"
+            f"            rep_path.unlink()\n"
+            f"        os.mkfifo(rep_path)\n"
+            f"        sys.exit(0)\n"
             f"    if fail_mode == 'report-oversized':\n"
             f"        with open(rep_path, 'wb') as rf:\n"
             f"            rf.truncate(17 * 1024 * 1024)\n"
@@ -993,6 +1147,32 @@ if command == "python3":
     os.execv(REAL_PYTHON3, [REAL_PYTHON3, *args])
 
 
+if command == "find":
+    log_cmd()
+    hang_secs = cfg.get("hang_find_secs", 0)
+    if hang_secs and float(hang_secs) > 0:
+        time.sleep(float(hang_secs))
+    uid_map = cfg.get("find_uid_map") or {}
+    rewritten = []
+    i = 0
+    while i < len(args):
+        if args[i] == "-uid" and i + 1 < len(args):
+            mapped = uid_map.get(str(args[i + 1]))
+            rewritten.append("-uid")
+            rewritten.append(str(mapped) if mapped is not None else args[i + 1])
+            i += 2
+            continue
+        rewritten.append(args[i])
+        i += 1
+    if "-delete" in rewritten:
+        # Host-safety guard: never allow mocked find -delete outside TEST_ROOT.
+        scan_paths = [a for a in rewritten if a.startswith("/")]
+        if not scan_paths or any(not p.startswith(str(ROOT) + "/") and p != str(ROOT) for p in scan_paths):
+            sys.stderr.write(f"Refusing find -delete outside TEST_ROOT: {rewritten}\n")
+            sys.exit(1)
+    os.execv("/usr/bin/find", ["/usr/bin/find", *rewritten])
+
+
 if command == "id":
     log_cmd()
     state = load_json(state_file)
@@ -1006,7 +1186,7 @@ if command == "id":
         sys.exit(1)
     if args == ["-u", "changedetection-build"]:
         if state.get("user_changedetection_build"):
-            print("997")
+            print(str(state.get("build_user_uid", cfg.get("build_user_uid", 997))))
             sys.exit(0)
         sys.exit(1)
     sys.exit(0)
@@ -1028,14 +1208,18 @@ if command == "useradd":
             sys.exit(9)
         home_dir = "/nonexistent"
         shell_p = "/usr/sbin/nologin"
+        explicit_uid = None
         if "--home-dir" in args:
             home_dir = args[args.index("--home-dir") + 1]
         if "--shell" in args:
             shell_p = args[args.index("--shell") + 1]
+        if "--uid" in args:
+            explicit_uid = int(args[args.index("--uid") + 1])
         state["user_changedetection_build"] = True
         state["group_changedetection_build"] = True
         state["build_user_home"] = home_dir
         state["build_user_shell"] = shell_p
+        state["build_user_uid"] = explicit_uid if explicit_uid is not None else int(cfg.get("build_user_uid", 997))
         state["created_build_user"] = True
     save_state(state)
     sys.exit(0)
@@ -1044,6 +1228,16 @@ if command == "useradd":
 if command == "getent":
     log_cmd()
     state = load_json(state_file)
+    buid = int(state.get("build_user_uid", cfg.get("build_user_uid", 997)))
+    if args == ["passwd"]:
+        print("root:x:0:0:root:/root:/bin/bash")
+        if state.get("user_changedetection"):
+            print("changedetection:x:998:998::/var/lib/changedetection:/usr/sbin/nologin")
+        if state.get("user_changedetection_build"):
+            h = state.get("build_user_home", "/nonexistent")
+            s = state.get("build_user_shell", "/usr/sbin/nologin")
+            print(f"changedetection-build:x:{buid}:{buid}::{h}:{s}")
+        sys.exit(0)
     if len(args) >= 2 and args[1] == "changedetection":
         if args[0] == "passwd" and state.get("user_changedetection"):
             print("changedetection:x:998:998::/var/lib/changedetection:/usr/sbin/nologin")
@@ -1056,10 +1250,10 @@ if command == "getent":
         if args[0] == "passwd" and state.get("user_changedetection_build"):
             h = state.get("build_user_home", "/nonexistent")
             s = state.get("build_user_shell", "/usr/sbin/nologin")
-            print(f"changedetection-build:x:997:997::{h}:{s}")
+            print(f"changedetection-build:x:{buid}:{buid}::{h}:{s}")
             sys.exit(0)
         if args[0] == "group" and state.get("group_changedetection_build"):
-            print("changedetection-build:x:997:")
+            print(f"changedetection-build:x:{buid}:")
             sys.exit(0)
         sys.exit(2)
     sys.exit(2)
@@ -1074,6 +1268,7 @@ if command in ("userdel", "groupdel"):
             state["purged_user"] = True
         elif args[-1] == "changedetection-build":
             state["user_changedetection_build"] = False
+            state.pop("build_user_uid", None)
             state["purged_build_user"] = True
         save_state(state)
     elif command == "groupdel" and args:
@@ -1108,7 +1303,7 @@ if command == "curl":
             write_fmt = args[i + 1]
             i += 2
             continue
-        if a in ("--proto", "--proto-redir", "--retry", "--connect-timeout", "--max-time", "--noproxy", "-H", "-X"):
+        if a in ("--proto", "--proto-redir", "--retry", "--retry-max-time", "--connect-timeout", "--max-time", "--noproxy", "-H", "-X"):
             i += 2
             continue
         if a.startswith("http://") or a.startswith("https://"):
@@ -1137,16 +1332,28 @@ if command == "curl":
             sys.stdout.buffer.write(body)
         sys.exit(0)
 
-    # PyPI versioned JSON
+    # PyPI versioned or package-level JSON
     if url.startswith("https://pypi.org/pypi/") and url.endswith("/json"):
         rel = url[len("https://pypi.org/pypi/"):-len("/json")]
         parts = rel.split("/")
+        if len(parts) == 1:
+            pkg_name = parts[0]
+            pkg_rels = (cfg.get("pypi_pkg_releases") or {}).get(pkg_name)
+            if pkg_rels is not None:
+                payload = {"info": {"name": pkg_name}, "releases": pkg_rels}
+                body = json.dumps(payload).encode("utf-8")
+                if out_file:
+                    Path(out_file).write_bytes(body)
+                else:
+                    sys.stdout.buffer.write(body)
+                sys.exit(0)
+            sys.exit(22)
         if len(parts) == 2:
             pkg_name, pkg_ver = parts
             if failure == "pypi-budget-exceeded" and pkg_name in ("changedetection.io", "flask", "werkzeug", "feedgen"):
                 time.sleep(1.2)
             if failure == "slow-build-tools-only" and pkg_name == "setuptools":
-                time.sleep(1.2)
+                time.sleep(6.0)
             key = f"{pkg_name}=={pkg_ver}"
             combined = {}
             combined.update(catalog)
@@ -1173,6 +1380,8 @@ if command == "curl":
                     }
                 ],
             }
+            if "releases" in entry:
+                payload["releases"] = entry["releases"]
             body = json.dumps(payload).encode("utf-8")
             if out_file:
                 Path(out_file).write_bytes(body)
@@ -1386,7 +1595,13 @@ class ChangedetectionInstallerTest(unittest.TestCase):
             ("apt-get", APT_GET_SHIM),
             ("pkill", PKILL_SHIM),
             ("pgrep", PGREP_SHIM),
+            ("find", FIND_SHIM),
             ("crontab", CRONTAB_SHIM),
+            ("atq", ATQ_SHIM),
+            ("atrm", ATRM_SHIM),
+            ("ipcs", IPCS_SHIM),
+            ("ipcrm", IPCRM_SHIM),
+            ("timeout", TIMEOUT_SHIM),
             ("curl", CURL_WRAPPER),
             ("runuser", RUNUSER_SHIM),
             ("uname", UNAME_SHIM),
@@ -1536,14 +1751,40 @@ class ChangedetectionInstallerTest(unittest.TestCase):
         self.assertIn("/sdist-in.", wheel_op["args"][-1])
         self.assertNotIn("/work/sdist-", wheel_op["args"][-1])
 
-        # Throwaway build user created, killed, and removed cleanly
+        # Throwaway build user created, killed (runuser kill -KILL -1 + numeric UID pkill -U/-u + pgrep -U/-u), and removed cleanly
         state = json.loads((self.tmp / ".mock-state.json").read_text(encoding="utf-8"))
         self.assertTrue(state.get("created_build_user"))
         self.assertFalse(state.get("user_changedetection_build"))
         self.assertTrue(state.get("purged_build_user"))
         self.assertTrue(state.get("purged_build_group"))
-        pkill_cmds = [c for c in self.read_commands() if c.get("cmd") == "pkill"]
-        self.assertTrue(any("changedetection-build" in c["args"] for c in pkill_cmds))
+        cmds = self.read_commands()
+        pkill_cmds = [c for c in cmds if c.get("cmd") == "pkill"]
+        pgrep_cmds = [c for c in cmds if c.get("cmd") == "pgrep"]
+        ru_kill_cmds = [c for c in cmds if c.get("cmd") == "runuser-kill"]
+        self.assertTrue(any("-U 997" in c["args"] for c in pkill_cmds), msg=f"Missing pkill -U 997: {pkill_cmds}")
+        self.assertTrue(any("-u 997" in c["args"] for c in pkill_cmds), msg=f"Missing pkill -u 997: {pkill_cmds}")
+        self.assertTrue(any("-U 997" in c["args"] for c in pgrep_cmds), msg=f"Missing pgrep -U 997: {pgrep_cmds}")
+        self.assertTrue(any("-u 997" in c["args"] for c in pgrep_cmds), msg=f"Missing pgrep -u 997: {pgrep_cmds}")
+        for pc in pkill_cmds:
+            self.assertEqual(pc.get("path"), str(self.mock_bin / "pkill"), msg=f"Unexpected pkill path: {pc}")
+        for pgc in pgrep_cmds:
+            self.assertEqual(pgc.get("path"), str(self.mock_bin / "pgrep"), msg=f"Unexpected pgrep path: {pgc}")
+        apt_cmds = [c for c in cmds if c.get("cmd") == "apt-get"]
+        self.assertGreaterEqual(len(apt_cmds), 2)
+        for ac in apt_cmds:
+            self.assertRegex(ac["args"], r"-o DPkg::Lock::Timeout=[1-9][0-9]*", msg=f"apt-get missing DPkg::Lock::Timeout: {ac}")
+        self.assertTrue(
+            any(c.get("user") == "changedetection-build" and "kill -KILL -1" in c["args"] for c in ru_kill_cmds),
+            msg=f"Missing runuser -u changedetection-build -- kill -KILL -1: {ru_kill_cmds}",
+        )
+        timeout_cmds = [c for c in cmds if c.get("cmd") == "timeout"]
+        self.assertGreaterEqual(len(timeout_cmds), 5, msg=f"Expected timeout calls for timed build/seeder steps: {timeout_cmds}")
+        for tc in timeout_cmds:
+            self.assertIn("--foreground", tc["args"], msg=f"timeout must use --foreground: {tc}")
+        curl_pypi_cmds = [c for c in cmds if c.get("cmd") == "curl" and any("https://pypi.org/" in a or "https://files.pythonhosted.org/" in a for a in c["args"])]
+        self.assertTrue(curl_pypi_cmds)
+        for cc in curl_pypi_cmds:
+            self.assertIn("--retry-max-time", cc["args"], msg=f"PyPI curl missing --retry-max-time: {cc}")
 
         # runuser invoked for build user (resolve + wheel) and service user (seeder);
         # NONE used HOME/TMPDIR under root-0700 AF_JOB_SCRATCH_ROOT, and extra FDs were closed.
@@ -1623,16 +1864,47 @@ class ChangedetectionInstallerTest(unittest.TestCase):
             self.assertFalse(rec["has_config_pass"])
             self.assertFalse(rec["has_af_pass"])
 
-    def test_sdist_preplanted_symlink_in_unpriv_work_cannot_overwrite_decoy(self):
-        # Finding 1 (CRITICAL): mocked dry-run pip pre-plants UNPRIV_WORK/sdist-1/feedgen-1.0.0.tar.gz -> decoy.
-        # Root must NEVER write into UNPRIV_WORK; decoy must remain completely untouched and install succeeds safely.
+    def test_handoff_symlinks_and_fifos_at_real_paths_refused(self):
+        # Finding 7 (retargeted to real handoff paths: report/, wheel-out.*, sdist-in.*):
+        # Symlinks and FIFOs planted by the build user at report/pip-report.json and
+        # wheel-out.*/*.whl must fail closed without blocking or touching decoy targets,
+        # and copy_sdist_to_readonly_input_dir must refuse pre-planted symlinks in sdist-in.*.
         decoy = self.tmp / "home/decoy-root-target.txt"
         decoy.write_text("UNTOUCHED-DECOY-SENTINEL\n", encoding="utf-8")
         decoy.chmod(0o644)
-        self.write_config(plant_sdist_symlink_decoy=str(decoy))
 
-        res = self.run_script(self.installer, {"AF_PASS": "SymlinkTest!1"})
-        self.assertEqual(res.returncode, 0, msg=res.stderr + "\n" + self.read_install_log())
+        for label, fail_mode, extra_cfg in (
+            ("report-symlink", "report-symlink", {"plant_report_symlink_decoy": str(decoy)}),
+            ("report-fifo", "report-fifo", {}),
+            ("wheel-out-symlink", "wheel-symlink-out", {"plant_wheel_symlink_decoy": str(decoy)}),
+            ("wheel-out-fifo", "wheel-fifo-out", {}),
+        ):
+            with self.subTest(case=label):
+                self.clear_logs()
+                log_p = self.tmp / "var/log/aetherflow/install-changedetection.log"
+                if log_p.exists():
+                    log_p.unlink()
+                cfg_update = {"failure": fail_mode, "catalog": make_catalog("0.71.4", include_sdist=True)}
+                cfg_update.update(extra_cfg)
+                self.write_config(**cfg_update)
+                res = self.run_script(self.installer, {"AF_PASS": "HandoffSafe!1"})
+                self.assertNotEqual(res.returncode, 0, msg=f"{label} should have failed closed")
+                self.assertEqual(decoy.read_text(encoding="utf-8"), "UNTOUCHED-DECOY-SENTINEL\n")
+                self.assertEqual(decoy.stat().st_mode & 0o777, 0o644)
+                self.assertFalse((self.tmp / "install/.changedetection.lock").exists())
+
+        # Direct test of copy_sdist_to_readonly_input_dir against a pre-planted symlink in sdist-in.*
+        src_text = self.installer.read_text(encoding="utf-8")
+        m = re.search(r"copy_sdist_to_readonly_input_dir\(\)\s*\{.*?\n\}", src_text, flags=re.DOTALL)
+        self.assertIsNotNone(m)
+        sdist_src = self.tmp / "var/tmp/verified-feedgen.tar.gz"
+        sdist_src.write_bytes(make_sdist_bytes("feedgen", "1.0.0"))
+        sdist_in = self.tmp / "var/tmp/sdist-in.planted"
+        sdist_in.mkdir(mode=0o750)
+        os.symlink(decoy, sdist_in / "feedgen-1.0.0.tar.gz")
+        probe = f"{m.group(0)}\ncopy_sdist_to_readonly_input_dir {str(sdist_src)!r} {str(sdist_in)!r} 'feedgen-1.0.0.tar.gz' 'changedetection-build'\n"
+        res_cp = subprocess.run(["bash", "-c", probe], env=self.build_env(), capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(res_cp.returncode, 0, msg="copy_sdist_to_readonly_input_dir must fail on pre-existing symlink")
         self.assertEqual(decoy.read_text(encoding="utf-8"), "UNTOUCHED-DECOY-SENTINEL\n")
         self.assertEqual(decoy.stat().st_mode & 0o777, 0o644)
 
@@ -2227,11 +2499,11 @@ class ChangedetectionInstallerTest(unittest.TestCase):
                 self.assertFalse((self.tmp / "var/lib/changedetection").exists())
 
     def test_pypi_metadata_wall_clock_budget_starts_at_verification_loop(self):
-        # 1. Slow build-tools fetch BEFORE verification loop must NOT consume the 1s verification budget (Finding 4)
+        # 1. Slow build-tools fetch (6.0s) BEFORE verification loop must NOT consume the 5s verification budget
         self.write_config(failure="slow-build-tools-only")
         res_ok = self.run_script(
             self.installer,
-            {"AF_PASS": "BudgetOk!1", "AF_CHANGEDETECTION_PYPI_BUDGET_SECS": "2"},
+            {"AF_PASS": "BudgetOk!1", "AF_CHANGEDETECTION_PYPI_BUDGET_SECS": "5"},
         )
         self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr + "\n" + self.read_install_log())
         self.assertEqual(self.run_script(self.remover, {"DELETE_DATA": "true"}).returncode, 0)
@@ -2413,6 +2685,955 @@ class ChangedetectionInstallerTest(unittest.TestCase):
         env = self.build_env({"EUID": "0"})
         res = subprocess.run(["bash", "-c", probe_cmd], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(res.returncode, 0, msg=f"Gate should return 0 for non-root TEST_ROOT even with EUID=0 in env: {res.stderr}")
+
+    def test_built_wheel_strict_dist_info_wheel_and_record_validation(self):
+        # Finding 1 (CRITICAL): strict dist-info allowlist (reject entry_points.txt traversal & plain python3),
+        # WHEEL headers (Wheel-Version 1.x, Root-Is-Purelib: true, pure-Python Tag), and RECORD exact membership.
+        cases = (
+            ("wheel-entry-points-traversal", "non-allowlisted dist-info member"),
+            ("wheel-entry-points-python3", "non-allowlisted dist-info member"),
+            ("wheel-not-purelib", "Root-Is-Purelib: true"),
+            ("wheel-bad-tag", "WHEEL Tag"),
+            ("wheel-bad-wheel-version", "Wheel-Version"),
+            ("wheel-record-extra", "RECORD lists extra paths"),
+            ("wheel-record-traversal", "RECORD contains traversal path"),
+        )
+        for fail_mode, expected_substr in cases:
+            with self.subTest(failure_mode=fail_mode):
+                self.clear_logs()
+                log_p = self.tmp / "var/log/aetherflow/install-changedetection.log"
+                if log_p.exists():
+                    log_p.unlink()
+                self.write_config(catalog=make_catalog("0.71.4", include_sdist=True), failure=fail_mode)
+                res = self.run_script(self.installer, {"AF_PASS": "WheelHard!1"})
+                self.assertNotEqual(res.returncode, 0, msg=f"{fail_mode} must fail closed")
+                combined = res.stdout + res.stderr + self.read_install_log()
+                self.assertIn(expected_substr, combined)
+                final_installs = [
+                    c for c in self.read_pip_calls()
+                    if c["effective_user"] == "root" and "--find-links" in c["args"]
+                ]
+                self.assertEqual(final_installs, [], msg=f"Final root pip install must not run on {fail_mode}")
+                self.assertFalse((self.tmp / "install/.changedetection.lock").exists())
+
+    def test_dependency_graph_enforces_specifiers_completeness_and_prereleases(self):
+        # Finding 2 (MAJOR): downgraded dep, missing required dep, and unrequested pre-release MUST fail closed;
+        # explicitly requested pre-release is accepted.
+        def build_custom_catalog(cdio_reqs, flask_reqs, werkzeug_ver="3.1.9", include_flask=True):
+            def we(name, ver, reqs):
+                dist = re.sub(r"[-_.]+", "_", name).lower()
+                fname = f"{dist}-{ver}-py3-none-any.whl"
+                raw = make_wheel_bytes(name, ver, reqs)
+                return {
+                    "filename": fname,
+                    "url": f"https://files.pythonhosted.org/packages/aa/bb/{fname}",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "requires_dist": list(reqs),
+                    "kind": "whl",
+                }
+            cat = {
+                "changedetection.io==0.71.4": we("changedetection.io", "0.71.4", cdio_reqs),
+                f"werkzeug=={werkzeug_ver}": we("werkzeug", werkzeug_ver, []),
+            }
+            cat["changedetection.io==0.71.4"]["requires_python"] = ">=3.11"
+            if include_flask:
+                cat["flask==3.1.0"] = we("flask", "3.1.0", flask_reqs)
+            return cat
+
+        # 1. Downgrade: werkzeug==2.0.0 vs required werkzeug>=3.1.4
+        cat_downgrade = build_custom_catalog(["flask>=3.1", "werkzeug>=3.1.4"], ["werkzeug>=3.1"], werkzeug_ver="2.0.0")
+        # 2. Missing required dep: changedetection.io requires flask>=3.1, but flask is dropped from report
+        cat_missing = build_custom_catalog(["flask>=3.1", "werkzeug>=3.1"], [], werkzeug_ver="3.1.9", include_flask=False)
+        # 3. Pre-release rejected when specifier does not mention pre-release
+        cat_prerelease_deny = build_custom_catalog(["flask>=3.1", "werkzeug>=3.1"], ["werkzeug>=3.1"], werkzeug_ver="3.2.0a1")
+
+        for label, cat, expected_substr in (
+            ("downgrade", cat_downgrade, "does not satisfy specifier"),
+            ("missing-dep", cat_missing, "Missing required dependency"),
+            ("prerelease-denied", cat_prerelease_deny, "does not satisfy specifier"),
+        ):
+            with self.subTest(case=label):
+                self.clear_logs()
+                log_p = self.tmp / "var/log/aetherflow/install-changedetection.log"
+                if log_p.exists():
+                    log_p.unlink()
+                self.write_config(catalog=cat, failure="")
+                res = self.run_script(self.installer, {"AF_PASS": "GraphStrict!1"})
+                self.assertNotEqual(res.returncode, 0, msg=f"{label} must fail closed")
+                combined = res.stdout + res.stderr + self.read_install_log()
+                self.assertIn(expected_substr, combined)
+                self.assertFalse((self.tmp / "install/.changedetection.lock").exists())
+
+        # 4. Pre-release explicitly allowed when specifier mentions a pre-release
+        cat_prerelease_ok = build_custom_catalog(["flask>=3.1", "werkzeug>=3.2.0a1"], ["werkzeug>=3.2.0a1"], werkzeug_ver="3.2.0a1")
+        self.clear_logs()
+        self.write_config(catalog=cat_prerelease_ok, failure="")
+        res_ok = self.run_script(self.installer, {"AF_PASS": "GraphPreOk!1"})
+        self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr + "\n" + self.read_install_log())
+
+    def test_global_time_budget_foreground_timeout_and_seeder_timeout(self):
+        # Finding 3 (MAJOR):
+        # 1. Budget exhausted before stage -> fails closed with nothing mutated
+        self.clear_logs()
+        res_exhausted = self.run_script(
+            self.installer,
+            {"AF_PASS": "BudgetFail!1", "AF_CHANGEDETECTION_TIME_BUDGET_SECS": "500"},
+        )
+        self.assertNotEqual(res_exhausted.returncode, 0)
+        combined = res_exhausted.stdout + res_exhausted.stderr + self.read_install_log()
+        self.assertIn("Global time budget exhausted", combined)
+        self.assertEqual([c for c in self.read_commands() if c.get("cmd") == "apt-get"], [])
+        self.assertFalse((self.tmp / "opt/changedetection").exists())
+        self.assertFalse((self.tmp / "var/lib/changedetection").exists())
+        self.assertFalse((self.tmp / "install/.changedetection.lock").exists())
+
+        # 2. Steps capped by remaining pre-stage deadline & timeout invoked with --foreground
+        self.clear_logs()
+        res_capped = self.run_script(
+            self.installer,
+            {"AF_PASS": "BudgetCap!1", "AF_CHANGEDETECTION_TIME_BUDGET_SECS": "645"},
+        )
+        self.assertEqual(res_capped.returncode, 0, msg=res_capped.stderr + "\n" + self.read_install_log())
+        timeout_cmds = [c for c in self.read_commands() if c.get("cmd") == "timeout"]
+        self.assertTrue(timeout_cmds)
+        prestage_timeouts = []
+        for tc in timeout_cmds:
+            self.assertIn("--foreground", tc["args"])
+            m = re.search(r"--kill-after=\d+\s+(\d+)\s+", tc["args"])
+            self.assertIsNotNone(m, msg=f"Unexpected timeout args: {tc}")
+            if "pip" in tc["args"] or "-m venv" in tc["args"]:
+                prestage_timeouts.append(int(m.group(1)))
+        self.assertTrue(prestage_timeouts)
+        self.assertTrue(all(t <= 45 for t in prestage_timeouts), msg=f"Pre-stage step timeouts not capped to <=45s: {prestage_timeouts}")
+        apt_cmds = [c for c in self.read_commands() if c.get("cmd") == "apt-get"]
+        self.assertGreaterEqual(len(apt_cmds), 2)
+        for ac in apt_cmds:
+            m_lock = re.search(r"DPkg::Lock::Timeout=(\d+)", ac["args"])
+            self.assertIsNotNone(m_lock, msg=f"apt-get missing DPkg::Lock::Timeout: {ac}")
+            self.assertLessEqual(int(m_lock.group(1)), 45, msg=f"apt-get lock timeout not bounded by pre-stage budget: {ac}")
+
+        # 3. Seeder timeout honored, kills remaining changedetection-UID processes + confirms with pgrep, and rolls back cleanly
+        self.assertEqual(self.run_script(self.remover, {"DELETE_DATA": "true"}).returncode, 0)
+        self.clear_logs()
+        self.write_config(hang_seeder_secs=15, failure="")
+        res_seed_to = self.run_script(
+            self.installer,
+            {"AF_PASS": "SeedTimeout!1", "AF_CHANGEDETECTION_SEED_TIMEOUT_SECS": "2"},
+        )
+        self.assertNotEqual(res_seed_to.returncode, 0)
+        combined_to = res_seed_to.stdout + res_seed_to.stderr + self.read_install_log()
+        self.assertIn("seeder timed out after 2s", combined_to)
+        cmds_to = self.read_commands()
+        svc_pkills = [c for c in cmds_to if c.get("cmd") == "pkill" and ("-u 998" in c["args"] or "-U 998" in c["args"])]
+        svc_pgreps = [c for c in cmds_to if c.get("cmd") == "pgrep" and ("-u 998" in c["args"] or "-U 998" in c["args"])]
+        self.assertTrue(any("-u 998" in c["args"] for c in svc_pkills), msg=f"Seeder timeout missing pkill -u 998: {svc_pkills}")
+        self.assertTrue(any("-U 998" in c["args"] for c in svc_pkills), msg=f"Seeder timeout missing pkill -U 998: {svc_pkills}")
+        self.assertTrue(any("-u 998" in c["args"] for c in svc_pgreps), msg=f"Seeder timeout missing pgrep -u 998: {svc_pgreps}")
+        self.assertTrue(any("-U 998" in c["args"] for c in svc_pgreps), msg=f"Seeder timeout missing pgrep -U 998: {svc_pgreps}")
+        for pc in svc_pkills:
+            self.assertEqual(pc.get("path"), str(self.mock_bin / "pkill"))
+        self.assertFalse((self.tmp / "install/.changedetection.lock").exists())
+        self.assertFalse((self.tmp / "opt/changedetection").exists())
+        self.assertFalse((self.tmp / "var/lib/changedetection").exists())
+
+    def test_kill_build_user_processes_confirms_and_fails_closed_on_survivors(self):
+        # Finding 4 (MINOR):
+        # 1. Surviving process after dry-run -> fails closed without reading report or calling userdel
+        always_marker = self.tmp / ".pgrep-always-survive"
+        always_marker.write_text("1", encoding="utf-8")
+        try:
+            self.clear_logs()
+            res_surv = self.run_script(self.installer, {"AF_PASS": "SurviveFail!1"})
+            self.assertNotEqual(res_surv.returncode, 0)
+            combined = res_surv.stdout + res_surv.stderr + self.read_install_log()
+            self.assertIn("survived SIGKILL", combined)
+            # Must NOT have downloaded binary wheels or called userdel on the live account
+            dl_calls = [c for c in self.read_pip_calls() if "download" in c["args"]]
+            self.assertEqual(dl_calls, [], msg="Must not read report or download wheels when build-user processes survive")
+            userdel_calls = [c for c in self.read_commands() if c.get("cmd") == "userdel" and "changedetection-build" in c["args"]]
+            self.assertEqual(userdel_calls, [], msg="Must not userdel build user while processes survive")
+            self.assertFalse((self.tmp / "install/.changedetection.lock").exists())
+        finally:
+            always_marker.unlink()
+
+        # 2. Eventual success path: pgrep reports survivors for 2 checks, then returns empty -> succeeds cleanly
+        rem_marker = self.tmp / ".pgrep-survive-remaining"
+        rem_marker.write_text("2\n", encoding="utf-8")
+        try:
+            self.clear_logs()
+            res_ok = self.run_script(self.installer, {"AF_PASS": "EventualKill!1"})
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr + "\n" + self.read_install_log())
+            self.assertTrue((self.tmp / "install/.changedetection.lock").is_file())
+            self.assertEqual(rem_marker.read_text(encoding="utf-8").strip(), "0")
+        finally:
+            if rem_marker.exists():
+                rem_marker.unlink()
+
+    def test_build_user_persistence_cleanup_deep_sweep_and_orphan_uid_refusal(self):
+        # Finding 1 & Finding 2 (host safety): NEVER set build_user_uid to real_uid!
+        # Keep build_user_uid=997 and map -uid 997 -> real_uid in mock-bin/find only,
+        # asserting mock-bin/pkill ran and never signalled real_uid.
+        real_uid = os.getuid()
+        self.assertNotEqual(real_uid, 0)
+        self.assertNotEqual(real_uid, 997)
+        sweep_root = self.tmp / "var/tmp/custom-sweep-root"
+        deep_dir = sweep_root / "a/b/c/d/e/f/g/h/i/j"
+        deep_dir.mkdir(parents=True)
+        deep_file = deep_dir / "deep-planted.bin"
+        deep_file.write_text("deep-artifact", encoding="utf-8")
+        decoy_dir = self.tmp / "home/sweep-decoy-dir"
+        decoy_dir.mkdir(parents=True)
+        decoy_file = decoy_dir / "keep.txt"
+        decoy_file.write_text("KEEP-ME", encoding="utf-8")
+        os.symlink(decoy_dir, sweep_root / "link-to-decoy")
+
+        (self.tmp / ".mock-atq").write_text(
+            "42\tSun Dec 20 17:00:00 2026 a changedetection-build\n"
+            "43\tSun Dec 20 17:00:00 2026 a otheruser\n",
+            encoding="utf-8",
+        )
+        (self.tmp / ".mock-ipcs-m").write_text(
+            "key        shmid      owner      perms      bytes      nattch     status\n"
+            "0x00001234 55501      changedetection-build 600 4096 0\n",
+            encoding="utf-8",
+        )
+        (self.tmp / ".mock-ipcs-q").write_text(
+            "key        msqid      owner      perms      used-bytes messages\n"
+            "0x00001235 55502      997 600 0 0\n",
+            encoding="utf-8",
+        )
+        (self.tmp / ".mock-ipcs-s").write_text(
+            "key        semid      owner      perms      nsems\n"
+            "0x00001236 55503      changedetection-build 600 1\n",
+            encoding="utf-8",
+        )
+
+        # World-writable scan root with: (a) a non-world-writable 0750 dir (ignored),
+        # and (b) container storage /var/lib/docker/ww (0777, pruned & ignored).
+        ww_scan_root = self.tmp / "var/tmp/orphan-ww-root"
+        non_ww_dir = ww_scan_root / "oldpkg-private"
+        non_ww_dir.mkdir(parents=True)
+        non_ww_dir.chmod(0o750)
+        (non_ww_dir / "ignored-orphan.dat").write_text("oldpkg", encoding="utf-8")
+        docker_ww = ww_scan_root / "var/lib/docker/overlay-ww"
+        docker_ww.mkdir(parents=True)
+        docker_ww.chmod(0o777)
+        (docker_ww / "container-file.dat").write_text("docker", encoding="utf-8")
+
+        orphan_clean_root = self.tmp / "var/tmp/orphan-clean-root"
+        orphan_clean_root.mkdir(parents=True)
+        (self.tmp / ".mock-state.json").write_text(
+            json.dumps({
+                "user_changedetection_build": True,
+                "group_changedetection_build": True,
+                "build_user_home": "/nonexistent",
+                "build_user_shell": "/usr/sbin/nologin",
+                "build_user_uid": 997,
+            }),
+            encoding="utf-8",
+        )
+        self.write_config(
+            build_user_uid=997,
+            find_uid_map={"997": real_uid},
+            hang_find_secs=0,
+            catalog=make_catalog("0.71.4", include_sdist=True),
+            failure="",
+        )
+        res1 = self.run_script(
+            self.installer,
+            {
+                "AF_PASS": "SweepDeep!1",
+                "AF_CHANGEDETECTION_SWEEP_ROOTS": str(sweep_root),
+                "AF_CHANGEDETECTION_ORPHAN_SCAN_ROOTS": str(orphan_clean_root),
+                "AF_CHANGEDETECTION_ORPHAN_WW_ROOTS": str(ww_scan_root),
+            },
+        )
+        self.assertEqual(res1.returncode, 0, msg=res1.stderr + "\n" + self.read_install_log())
+        self.assertFalse(deep_file.exists(), msg="Deep (>8 levels) file owned by build UID must be swept")
+        self.assertTrue(decoy_file.is_file(), msg="Symlink decoy target must never be deleted by sweep")
+        cmds = self.read_commands()
+        pkill_cmds = [c for c in cmds if c.get("cmd") == "pkill"]
+        self.assertTrue(pkill_cmds)
+        for pc in pkill_cmds:
+            self.assertEqual(pc.get("path"), str(self.mock_bin / "pkill"))
+            self.assertNotIn(str(real_uid), pc["args"], msg=f"pkill must NEVER be called with real_uid: {pc}")
+        self.assertTrue(any(c.get("cmd") == "atrm" and c["args"].strip() == "42" for c in cmds), msg=f"Missing atrm 42: {cmds}")
+        self.assertFalse(any(c.get("cmd") == "atrm" and c["args"].strip() == "43" for c in cmds), msg="Must not atrm other user's at job")
+        ipcrm_args = [c["args"].strip() for c in cmds if c.get("cmd") == "ipcrm"]
+        self.assertIn("-m 55501", ipcrm_args)
+        self.assertIn("-q 55502", ipcrm_args)
+        self.assertIn("-s 55503", ipcrm_args)
+
+        # 2. First UID hit (997 in a world-writable dir) -> userdel + retry ONCE with next free system UID (996) SUCCEEDS!
+        self.assertEqual(self.run_script(self.remover, {"DELETE_DATA": "true"}).returncode, 0)
+        ww_dirty_dir = ww_scan_root / "shared-ww"
+        ww_dirty_dir.mkdir(parents=True)
+        ww_dirty_dir.chmod(0o777)
+        (ww_dirty_dir / "stale-orphan-997.dat").write_text("orphan", encoding="utf-8")
+        self.clear_logs()
+        self.write_config(build_user_uid=997, find_uid_map={"997": real_uid}, hang_find_secs=0)
+        res_retry_ok = self.run_script(
+            self.installer,
+            {
+                "AF_PASS": "OrphanRetryOk!1",
+                "AF_CHANGEDETECTION_ORPHAN_SCAN_ROOTS": str(orphan_clean_root),
+                "AF_CHANGEDETECTION_ORPHAN_WW_ROOTS": str(ww_scan_root),
+            },
+        )
+        self.assertEqual(res_retry_ok.returncode, 0, msg=res_retry_ok.stderr + "\n" + self.read_install_log())
+        combined_retry = res_retry_ok.stdout + res_retry_ok.stderr + self.read_install_log()
+        self.assertIn("switched to clean system UID 996", combined_retry)
+        useradd_cmds = [c for c in self.read_commands() if c.get("cmd") == "useradd" and "changedetection-build" in c["args"]]
+        self.assertTrue(any("--uid" in c["args"] and "996" in c["args"] for c in useradd_cmds), msg=f"Missing retry useradd --uid 996: {useradd_cmds}")
+        self.assertTrue((self.tmp / "install/.changedetection.lock").is_file())
+
+        # 3. Second hit (both UID 997 and retry UID 996 hit) -> fails closed with clear error naming UIDs, paths & resolution
+        self.assertEqual(self.run_script(self.remover, {"DELETE_DATA": "true"}).returncode, 0)
+        self.clear_logs()
+        self.write_config(build_user_uid=997, find_uid_map={"997": real_uid, "996": real_uid}, hang_find_secs=0)
+        res_second_hit = self.run_script(
+            self.installer,
+            {
+                "AF_PASS": "OrphanSecondHit!1",
+                "AF_CHANGEDETECTION_ORPHAN_SCAN_ROOTS": str(orphan_clean_root),
+                "AF_CHANGEDETECTION_ORPHAN_WW_ROOTS": str(ww_scan_root),
+            },
+        )
+        self.assertNotEqual(res_second_hit.returncode, 0)
+        combined_2 = res_second_hit.stdout + res_second_hit.stderr + self.read_install_log()
+        self.assertIn("UID 997", combined_2)
+        self.assertIn("retry UID 996", combined_2)
+        self.assertIn("stale-orphan-997.dat", combined_2)
+        self.assertIn("Remove or chown", combined_2)
+        state = json.loads((self.tmp / ".mock-state.json").read_text(encoding="utf-8"))
+        self.assertFalse(state.get("user_changedetection_build"), msg="Fresh build user must be userdel'd after second orphan hit")
+        self.assertFalse((self.tmp / "install/.changedetection.lock").exists())
+
+        # 4. Orphan scan timeout honoured via timeout --foreground -> fails closed and removes account
+        self.clear_logs()
+        self.write_config(build_user_uid=997, find_uid_map={}, hang_find_secs=8)
+        res_to = self.run_script(
+            self.installer,
+            {
+                "AF_PASS": "OrphanTimeout!1",
+                "AF_CHANGEDETECTION_ORPHAN_SCAN_ROOTS": str(orphan_clean_root),
+                "AF_CHANGEDETECTION_ORPHAN_SCAN_TIMEOUT_SECS": "2",
+            },
+        )
+        self.assertNotEqual(res_to.returncode, 0)
+        combined_to = res_to.stdout + res_to.stderr + self.read_install_log()
+        self.assertIn("timed out after 2s", combined_to)
+        state_to = json.loads((self.tmp / ".mock-state.json").read_text(encoding="utf-8"))
+        self.assertFalse(state_to.get("user_changedetection_build"), msg="Fresh build user must be userdel'd on scan timeout")
+        self.assertFalse((self.tmp / "install/.changedetection.lock").exists())
+
+    def test_large_history_txt_over_16mb_and_prestage_headroom_check(self):
+        # Finding 6 (MINOR): >16 MB history.txt succeeds via uncapped streamed copy;
+        # insufficient disk headroom is caught BEFORE stage_app_archive (no stop/swap).
+        res1 = self.run_script(self.installer, {"AF_PASS": "HistPass!1"})
+        self.assertEqual(res1.returncode, 0, msg=res1.stderr + "\n" + self.read_install_log())
+
+        watch_uuid = "22222222-3333-4444-5555-666666666666"
+        wdir = self.tmp / "var/lib/changedetection" / watch_uuid
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "watch.json").write_text(json.dumps({"url": "https://example.com"}), encoding="utf-8")
+        hist_path = wdir / "history.txt"
+        line = b"1700000000,1700000000.txt\n"
+        with hist_path.open("wb") as hf:
+            # Write ~17 MB (> old 16 MB cap)
+            chunk = line * 4096
+            for _ in range(170):
+                hf.write(chunk)
+        self.assertGreater(hist_path.stat().st_size, 16 * 1024 * 1024)
+
+        # 1. Pre-stage headroom failure aborts BEFORE systemctl stop or /opt swap
+        self.clear_logs()
+        res_low = self.run_script(
+            self.installer,
+            {"AF_PACKAGE_ACTION": "update", "AF_CHANGEDETECTION_TEST_AVAIL_BYTES": "1024"},
+        )
+        self.assertNotEqual(res_low.returncode, 0)
+        combined_low = res_low.stdout + res_low.stderr + self.read_install_log()
+        self.assertIn("Insufficient disk space before staging", combined_low)
+        stop_cmds = [c for c in self.read_commands() if c.get("cmd") == "systemctl" and c.get("sub") == "stop"]
+        self.assertEqual(stop_cmds, [], msg="Service must not be stopped when pre-stage snapshot headroom check fails")
+
+        # 2. Normal update succeeds with >16 MB history.txt and snapshots it
+        self.clear_logs()
+        self.write_config(latest_version="0.71.5", catalog=make_catalog("0.71.5", include_sdist=True))
+        res_ok = self.run_script(self.installer, {"AF_PACKAGE_ACTION": "update"})
+        self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr + "\n" + self.read_install_log())
+        self.assertEqual((self.tmp / "opt/changedetection/.af-version").read_text(encoding="utf-8").strip(), "0.71.5")
+
+    def test_owner_uid_checks_exercised_via_nonroot_seam(self):
+        # Finding 7 (MINOR): exercise owner-UID checks on pip report (~1504),
+        # wheel-out dir (~2493), and built wheel file (~2513) without requiring root.
+        # 1. Report owner mismatch
+        res_rep = self.run_script(
+            self.installer,
+            {"AF_PASS": "OwnerRep!1", "AF_CHANGEDETECTION_TEST_EXPECTED_BUILD_UID": "99999"},
+        )
+        self.assertNotEqual(res_rep.returncode, 0)
+        combined_rep = res_rep.stdout + res_rep.stderr + self.read_install_log()
+        self.assertIn("pip resolution report has unexpected owner uid", combined_rep)
+
+        # 2. Built wheel file owner mismatch (report passes, wheel-out dir passes, wheel file UID fails)
+        self.clear_logs()
+        log_p = self.tmp / "var/log/aetherflow/install-changedetection.log"
+        if log_p.exists():
+            log_p.unlink()
+        res_whl_file = self.run_script(
+            self.installer,
+            {"AF_PASS": "OwnerWhlFile!1", "AF_CHANGEDETECTION_TEST_EXPECTED_WHEEL_FILE_UID": "99999"},
+        )
+        self.assertNotEqual(res_whl_file.returncode, 0)
+        combined_wf = res_whl_file.stdout + res_whl_file.stderr + self.read_install_log()
+        self.assertIn("has unexpected owner uid", combined_wf)
+
+        # 3. Direct check of wheel-out directory owner mismatch inside import_and_validate_built_wheel
+        src_text = self.installer.read_text(encoding="utf-8")
+        m_gate = re.search(r"_af_changedetection_is_nonroot_test_harness\(\)\s*\{.*?\n\}", src_text, flags=re.DOTALL)
+        m_fn = re.search(
+            r"import_and_validate_built_wheel\(\)\s*\{.*?\n    printf '%s\\n' \"\$py_out\"\n\}",
+            src_text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_gate)
+        self.assertIsNotNone(m_fn)
+        wout = self.tmp / "var/tmp/wout-owner"
+        wdst = self.tmp / "var/tmp/wdst-owner"
+        wout.mkdir()
+        wdst.mkdir()
+        sdist_p = self.tmp / "var/tmp/fg-owner.tar.gz"
+        sdist_p.write_bytes(make_sdist_bytes("feedgen", "1.0.0"))
+        probe = (
+            "print_error() { echo \"$*\" >&2; }\n"
+            f"{m_gate.group(0)}\n{m_fn.group(0)}\n"
+            f"import_and_validate_built_wheel {str(wout)!r} {str(wdst)!r} {str(sdist_p)!r} feedgen 1.0.0 changedetection-build\n"
+        )
+        res_dir = subprocess.run(
+            ["bash", "-c", probe],
+            env=self.build_env({"AF_CHANGEDETECTION_TEST_EXPECTED_BUILD_UID": "99999"}),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(res_dir.returncode, 0)
+        self.assertIn("Built wheel output directory owner mismatch", res_dir.stderr)
+
+    def test_rollback_restores_removepassword_lock_and_cleans_before_update_archives(self):
+        # Finding 9 (NIT): rollback restores consumed removepassword.lock and removes newly created
+        # before-update-*.tar.gz archives while retaining pre-existing before-update-*.tar.gz files.
+        res1 = self.run_script(self.installer, {"AF_PASS": "Nit9Pass!1"})
+        self.assertEqual(res1.returncode, 0, msg=res1.stderr + "\n" + self.read_install_log())
+        data_dir = self.tmp / "var/lib/changedetection"
+        rpl = data_dir / "removepassword.lock"
+        rpl.write_text("", encoding="utf-8")
+        rpl.chmod(0o600)
+        pre_arch = data_dir / "before-update-35-1699999999.tar.gz"
+        pre_arch.write_bytes(b"pre-existing-archive")
+
+        self.write_config(
+            failure="readiness",
+            latest_version="0.71.5",
+            catalog=make_catalog("0.71.5"),
+            create_before_update_archive="before-update-36-1700000000.tar.gz",
+            consume_removepassword_lock=True,
+        )
+        res_fail = self.run_script(self.installer, {"AF_PACKAGE_ACTION": "update"})
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertTrue(rpl.is_file(), msg="Rollback must restore consumed removepassword.lock")
+        self.assertTrue(pre_arch.is_file(), msg="Rollback must retain pre-existing before-update archive")
+        self.assertFalse(
+            (data_dir / "before-update-36-1700000000.tar.gz").exists(),
+            msg="Rollback must remove newly created before-update-*.tar.gz from failed run",
+        )
+
+    def test_platform_release_and_version_markers_compare_as_versions_when_parseable(self):
+        # Finding 10 (NIT): platform_release / platform_version compare as PEP 440 versions
+        # when both sides parse (e.g. 6.10.0 >= 6.8.0 is True, unlike string compare), else string.
+        src_text = self.installer.read_text(encoding="utf-8")
+        m = re.search(
+            r"validate_resolved_dependency_graph\(\)\s*\{.*?<<'PYEOF'\n(.*?)\nPYEOF",
+            src_text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m)
+        py_src = m.group(1)
+        # Extract pure helper defs (from def norm_name up to verify_and_read_file_hash)
+        start = py_src.index("def norm_name(")
+        cutoff = py_src.index("def verify_and_read_file_hash(")
+        helper_src = "import os, platform, re, sys\n" + py_src[start:cutoff]
+        ns = {}
+        exec(compile(helper_src, "marker_helpers", "exec"), ns)
+        ns["ENV_MARKERS"]["platform_release"] = "6.10.0"
+        self.assertTrue(ns["evaluate_marker"]('platform_release >= "6.8.0"', None))
+        self.assertFalse(ns["evaluate_marker"]('platform_release < "6.8.0"', None))
+        ns["ENV_MARKERS"]["platform_release"] = "6.10.0-45-generic"
+        self.assertTrue(ns["evaluate_marker"]('platform_release == "6.10.0-45-generic"', None))
+        self.assertFalse(ns["evaluate_marker"]('platform_release >= "6.8.0"', None))
+
+    def test_pkill_pgrep_host_safety_refuses_invoking_uid_zero_and_non_mocked_binaries(self):
+        # Finding 2 (MINOR, host safety):
+        # 1. Both installer & remover refuse (fail closed, zero signals) when target UID == real invoking UID or 0.
+        real_uid = os.getuid()
+        self.assertNotEqual(real_uid, 0)
+
+        for label, script_path, is_remover in (
+            ("installer", self.installer, False),
+            ("remover", self.remover, True),
+        ):
+            with self.subTest(script=label, case="invoking-uid"):
+                self.clear_logs()
+                (self.tmp / ".mock-state.json").write_text(
+                    json.dumps({
+                        "user_changedetection_build": True,
+                        "group_changedetection_build": True,
+                        "build_user_home": "/nonexistent",
+                        "build_user_shell": "/usr/sbin/nologin",
+                        "build_user_uid": real_uid,
+                    }),
+                    encoding="utf-8",
+                )
+                self.write_config(build_user_uid=real_uid)
+                res = self.run_script(script_path, {"AF_PASS": "HostSafe!1"} if not is_remover else None)
+                combined = res.stdout + res.stderr + self.read_install_log()
+                self.assertIn(f"Refusing to signal invoking UID {real_uid}", combined)
+                cmds = self.read_commands()
+                self.assertEqual([c for c in cmds if c.get("cmd") == "pkill"], [], msg=f"{label} must never run pkill on invoking UID")
+                self.assertEqual([c for c in cmds if c.get("cmd") == "runuser-kill"], [], msg=f"{label} must never runuser-kill invoking UID")
+                if not is_remover:
+                    self.assertNotEqual(res.returncode, 0)
+                else:
+                    # Remover must not userdel when kill refused
+                    self.assertEqual([c for c in cmds if c.get("cmd") == "userdel" and "changedetection-build" in c["args"]], [])
+
+            # Direct unit check of UID 0 refusal and non-mocked pkill/pgrep refusal in harness mode
+            src = script_path.read_text(encoding="utf-8")
+            fn_names = [
+                "_af_changedetection_is_nonroot_test_harness",
+                "close_all_extra_fds",
+                "resolve_verified_build_user_uid",
+                "kill_build_user_processes",
+            ]
+            if not is_remover:
+                fn_names.insert(3, "_kill_uid_processes_safe")
+            defs = []
+            for fn in fn_names:
+                m = re.search(rf"{fn}\(\)\s*\{{.*?\n\}}", src, flags=re.DOTALL)
+                self.assertIsNotNone(m, msg=f"Missing {fn} in {label}")
+                defs.append(m.group(0))
+            preamble = (
+                "APP_USER=changedetection\n"
+                "print_error() { echo \"ERR: $*\" >&2; }\n"
+                "print_warn() { echo \"WARN: $*\" >&2; }\n"
+                + "\n".join(defs)
+                + "\n"
+            )
+
+            with self.subTest(script=label, case="uid-zero"):
+                self.clear_logs()
+                (self.tmp / ".mock-state.json").write_text(
+                    json.dumps({
+                        "user_changedetection_build": True,
+                        "group_changedetection_build": True,
+                        "build_user_home": "/nonexistent",
+                        "build_user_shell": "/usr/sbin/nologin",
+                        "build_user_uid": 0,
+                    }),
+                    encoding="utf-8",
+                )
+                probe_zero = preamble + "kill_build_user_processes changedetection-build\n"
+                r0 = subprocess.run(["bash", "-c", probe_zero], env=self.build_env(), capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r0.returncode, 0)
+                self.assertEqual([c for c in self.read_commands() if c.get("cmd") == "pkill"], [])
+
+            for rogue_kind in ("pkill", "pgrep"):
+                with self.subTest(script=label, case=f"non-mocked-{rogue_kind}"):
+                    self.clear_logs()
+                    (self.tmp / ".mock-state.json").write_text(
+                        json.dumps({
+                            "user_changedetection_build": True,
+                            "group_changedetection_build": True,
+                            "build_user_home": "/nonexistent",
+                            "build_user_shell": "/usr/sbin/nologin",
+                            "build_user_uid": 997,
+                        }),
+                        encoding="utf-8",
+                    )
+                    # Place ONLY the rogue pkill or pgrep in a dir OUTSIDE TEST_ROOT/mock-bin/ ahead of mock-bin
+                    alt_bin = self.tmp / f"alt-bin-{rogue_kind}"
+                    alt_bin.mkdir(exist_ok=True)
+                    rogue_bin = alt_bin / rogue_kind
+                    rogue_bin.write_text(f"#!/bin/sh\necho ROGUE_{rogue_kind.upper()}_RAN >&2\nexit 0\n", encoding="utf-8")
+                    rogue_bin.chmod(0o755)
+
+                    probe_nm = preamble + "kill_build_user_processes changedetection-build\n"
+                    env_nm = self.build_env({"PATH": f"{alt_bin}:{self.mock_bin}:/usr/local/bin:/usr/bin:/bin"})
+                    r_nm = subprocess.run(["bash", "-c", probe_nm], env=env_nm, capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(r_nm.returncode, 0, msg=f"{label} must fail closed when {rogue_kind} is outside mock-bin")
+                    self.assertIn("is not under", r_nm.stderr)
+                    self.assertIn(rogue_kind, r_nm.stderr)
+                    self.assertNotIn(f"ROGUE_{rogue_kind.upper()}_RAN", r_nm.stderr)
+                    self.assertEqual([c for c in self.read_commands() if c.get("cmd") in ("pkill", "pgrep", "runuser-kill")], [])
+
+    def test_kill_root_step_leftovers_selection_and_pidfd_signalling(self):
+        # Finding 3 (MINOR): test pure select_leftover_pids on a fake proc tree + race-free pidfd signalling & fallback.
+        import errno as _errno
+        import signal as _signal
+
+        src_text = self.installer.read_text(encoding="utf-8")
+        m = re.search(
+            r"_kill_root_step_leftovers\(\)\s*\{.*?<<'PYEOF'[^\n]*\n(.*?)\nPYEOF",
+            src_text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m)
+        ns = {"__name__": "kill_leftovers"}
+        exec(compile(m.group(1), "kill_leftovers", "exec"), ns)
+        select_leftover_pids = ns["select_leftover_pids"]
+        signal_leftover_pid = ns["signal_leftover_pid"]
+
+        fake_proc = self.tmp / "fake-proc-leftovers"
+        fake_proc.mkdir()
+        my_uid = os.geteuid()
+        my_pid = 500
+        tok = b"AF_CD_STEP_ID=step-42"
+
+        # 1. Exact token, matching uid -> SELECTED
+        (fake_proc / "101").mkdir()
+        (fake_proc / "101" / "environ").write_bytes(b"PATH=/usr/bin\x00AF_CD_STEP_ID=step-42\x00HOME=/tmp\x00")
+        # 2. Substring/prefix mismatch -> NOT selected
+        (fake_proc / "102").mkdir()
+        (fake_proc / "102" / "environ").write_bytes(b"AF_CD_STEP_ID=step-420\x00XAF_CD_STEP_ID=step-42\x00")
+        # 3. Missing token -> NOT selected
+        (fake_proc / "103").mkdir()
+        (fake_proc / "103" / "environ").write_bytes(b"PATH=/usr/bin\x00")
+        # 4. Different euid (simulated via stat_fn) even with exact token -> NOT selected
+        (fake_proc / "104").mkdir()
+        (fake_proc / "104" / "environ").write_bytes(b"AF_CD_STEP_ID=step-42\x00")
+        # 5. PID whose environ disappeared (no environ file) -> skipped cleanly
+        (fake_proc / "105").mkdir()
+        # 6. Own PID & PID 1 -> NOT selected even with exact token
+        (fake_proc / str(my_pid)).mkdir()
+        (fake_proc / str(my_pid) / "environ").write_bytes(b"AF_CD_STEP_ID=step-42\x00")
+        (fake_proc / "1").mkdir()
+        (fake_proc / "1" / "environ").write_bytes(b"AF_CD_STEP_ID=step-42\x00")
+
+        class _FakeStat:
+            def __init__(self, st_uid):
+                self.st_uid = st_uid
+
+        def fake_stat(path):
+            if str(path).endswith("/104"):
+                return _FakeStat(my_uid + 1)
+            return os.stat(path)
+
+        selected = select_leftover_pids(str(fake_proc), tok, my_pid, my_uid, stat_fn=fake_stat)
+        self.assertEqual(selected, [101])
+
+        # Also test environ disappearing dynamically between stat and open
+        def disappearing_open(path, mode="rb"):
+            if str(path).endswith("/101/environ"):
+                raise FileNotFoundError(path)
+            return open(path, mode)
+
+        self.assertEqual(select_leftover_pids(str(fake_proc), tok, my_pid, my_uid, stat_fn=fake_stat, open_fn=disappearing_open), [])
+
+        # Test pidfd signalling: opens pidfd -> re-verifies environ -> calls pidfd_send_signal -> closes pidfd
+        events = []
+        killed_fallback = []
+
+        def mock_pidfd_open(pid, flags):
+            events.append(("pidfd_open", pid, flags))
+            return 77
+
+        def mock_pidfd_send(fd, sig):
+            events.append(("pidfd_send", fd, sig))
+
+        def mock_close(fd):
+            events.append(("close", fd))
+
+        ok = signal_leftover_pid(
+            str(fake_proc), 101, tok, my_uid,
+            pidfd_open_fn=mock_pidfd_open,
+            pidfd_send_fn=mock_pidfd_send,
+            kill_fn=lambda p, s: killed_fallback.append((p, s)),
+            close_fn=mock_close,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(events, [("pidfd_open", 101, 0), ("pidfd_send", 77, _signal.SIGKILL), ("close", 77)])
+        self.assertEqual(killed_fallback, [])
+
+        # PID reuse race: if environ no longer matches when re-verified after pidfd_open -> do NOT signal!
+        events.clear()
+        ok_reuse = signal_leftover_pid(
+            str(fake_proc), 103, tok, my_uid,
+            pidfd_open_fn=mock_pidfd_open,
+            pidfd_send_fn=mock_pidfd_send,
+            kill_fn=lambda p, s: killed_fallback.append((p, s)),
+            close_fn=mock_close,
+        )
+        self.assertFalse(ok_reuse)
+        self.assertEqual(events, [("pidfd_open", 103, 0), ("close", 77)])
+        self.assertEqual(killed_fallback, [])
+
+        # Fallback to os.kill ONLY when pidfd_open raises ENOSYS
+        def mock_pidfd_enosys(pid, flags):
+            raise OSError(_errno.ENOSYS, "not implemented")
+
+        ok_fb = signal_leftover_pid(
+            str(fake_proc), 101, tok, my_uid,
+            pidfd_open_fn=mock_pidfd_enosys,
+            pidfd_send_fn=mock_pidfd_send,
+            kill_fn=lambda p, s: killed_fallback.append((p, s)),
+            close_fn=mock_close,
+        )
+        self.assertTrue(ok_fb)
+        self.assertEqual(killed_fallback, [(101, _signal.SIGKILL)])
+
+    def test_pep440_specifier_edges_and_prerelease_rules(self):
+        # Finding 6 (NIT):
+        # 1. Pure PEP 440 edge tests matching PyPA packaging 26.4 rules
+        src_text = self.installer.read_text(encoding="utf-8")
+        m = re.search(
+            r"validate_resolved_dependency_graph\(\)\s*\{.*?<<'PYEOF'\n(.*?)\nPYEOF",
+            src_text,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m)
+        py_src = m.group(1)
+        start = py_src.index("def norm_name(")
+        cutoff = py_src.index("def verify_and_read_file_hash(")
+        helper_src = "import os, platform, re, sys\n" + py_src[start:cutoff]
+        ns = {}
+        exec(compile(helper_src, "pep440_helpers", "exec"), ns)
+        cmp_v = ns["compare_versions"]
+        parse_req = ns["parse_requirement"]
+
+        # Reject local segment in <=, >=, <, >, ~= specifiers
+        for bad_spec in ("pkg<=1.0+local", "pkg>=1.0+local", "pkg<1.0+local", "pkg>1.0+local", "pkg~=1.0+local"):
+            with self.subTest(bad_spec=bad_spec):
+                with self.assertRaises(ValueError):
+                    parse_req(bad_spec)
+        # Allow local segment on ==, !=, ===
+        self.assertEqual(parse_req("pkg==1.0+local")[2], [("==", "1.0+local")])
+        self.assertEqual(parse_req("pkg!=1.0+local")[2], [("!=", "1.0+local")])
+        self.assertTrue(cmp_v("1.0+local", "==", "1.0+local"))
+        self.assertFalse(cmp_v("1.0", "==", "1.0+local"))
+
+        # Exclusive >V per PyPA packaging 26.4 (src/packaging/_ranges.py:691-707, tests/test_specifiers.py:475-486, 555-566)
+        self.assertFalse(cmp_v("2.0.post1", ">", "2"))
+        self.assertFalse(cmp_v("2.0.post1.dev1", ">", "2"))
+        self.assertFalse(cmp_v("2.0+local", ">", "2"))
+        self.assertFalse(cmp_v("2.0.post1+local", ">", "2"))
+        self.assertFalse(cmp_v("1.0rc1.post1", ">", "1.0rc1"))
+        self.assertFalse(cmp_v("1.0rc1.post1.dev1", ">", "1.0rc1"))
+        self.assertFalse(cmp_v("1.0rc1+local", ">", "1.0rc1"))
+        self.assertFalse(cmp_v("1.0.dev1+local", ">", "1.0.dev1"))
+        self.assertFalse(cmp_v("1.0.post1+local", ">", "1.0.post1"))
+        self.assertTrue(cmp_v("1.0.post1", ">", "1.0rc1"))
+        self.assertTrue(cmp_v("1.0+local", ">", "1.0rc1"))
+        self.assertTrue(cmp_v("1.0+local", ">", "1.0.dev1"))
+        self.assertTrue(cmp_v("1.0rc2+local", ">", "1.0rc1"))
+        self.assertTrue(cmp_v("1.0.post2+local", ">", "1.0.post1"))
+
+        # Exclusive <V per PyPA packaging 26.4 (src/packaging/_ranges.py:709-716, tests/test_specifiers.py:567-579)
+        self.assertFalse(cmp_v("2.0.dev1", "<", "2"))
+        self.assertFalse(cmp_v("2.0a1", "<", "2"))
+        self.assertFalse(cmp_v("2.0a1.post1", "<", "2"))
+        self.assertFalse(cmp_v("2.0c1.post1.dev1", "<", "2"))
+        self.assertFalse(cmp_v("2.0.post1.dev1", "<", "2.0.post1"))
+        self.assertTrue(cmp_v("1.9.post1", "<", "2"))
+        self.assertTrue(cmp_v("2.0.post0", "<", "2.0.post1"))
+
+        # 2. End-to-end pre-release opt-in rules:
+        def build_pre_cat(cdio_reqs, flask_reqs, werkzeug_ver="3.2.0a1", werkzeug_releases=None):
+            def we(name, ver, reqs, extra=None):
+                dist = re.sub(r"[-_.]+", "_", name).lower()
+                fname = f"{dist}-{ver}-py3-none-any.whl"
+                raw = make_wheel_bytes(name, ver, reqs)
+                d = {
+                    "filename": fname,
+                    "url": f"https://files.pythonhosted.org/packages/aa/bb/{fname}",
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "requires_dist": list(reqs),
+                    "kind": "whl",
+                }
+                if extra:
+                    d.update(extra)
+                return d
+            w_extra = {"releases": werkzeug_releases} if werkzeug_releases is not None else None
+            return {
+                "changedetection.io==0.71.4": we("changedetection.io", "0.71.4", cdio_reqs, {"requires_python": ">=3.11"}),
+                "flask==3.1.0": we("flask", "3.1.0", flask_reqs),
+                f"werkzeug=={werkzeug_ver}": we("werkzeug", werkzeug_ver, [], w_extra),
+            }
+
+        # (a) ANY parent opts in: changedetection.io requests >=3.2.0a1 while flask only requests >=3.1 -> ACCEPTED
+        self.clear_logs()
+        self.write_config(
+            catalog=build_pre_cat(["flask>=3.1", "werkzeug>=3.2.0a1"], ["werkzeug>=3.1"]),
+            pypi_pkg_releases={},
+            failure="",
+        )
+        res_any_parent = self.run_script(self.installer, {"AF_PASS": "PreAnyParent!1"})
+        self.assertEqual(res_any_parent.returncode, 0, msg=res_any_parent.stderr + "\n" + self.read_install_log())
+        self.assertEqual(self.run_script(self.remover, {"DELETE_DATA": "true"}).returncode, 0)
+
+        # (b) Only-matching release on PyPI (pip's rule): neither parent opts in, but no final satisfies >3.1.9 -> ACCEPTED
+        only_pre_rels = {
+            "3.1.9": [{"filename": "werkzeug-3.1.9-py3-none-any.whl", "yanked": False}],
+            "3.2.0a1": [{"filename": "werkzeug-3.2.0a1-py3-none-any.whl", "yanked": False}],
+        }
+        self.clear_logs()
+        self.write_config(
+            catalog=build_pre_cat(["flask>=3.1", "werkzeug>3.1.9"], ["werkzeug>=3.1"], werkzeug_releases=only_pre_rels),
+            pypi_pkg_releases={},
+            failure="",
+        )
+        res_only_pre = self.run_script(self.installer, {"AF_PASS": "PreOnlyMatch!1"})
+        self.assertEqual(res_only_pre.returncode, 0, msg=res_only_pre.stderr + "\n" + self.read_install_log())
+        self.assertEqual(self.run_script(self.remover, {"DELETE_DATA": "true"}).returncode, 0)
+
+        # (c) Final release DOES satisfy >=3.1 on PyPI and no parent opts in -> REFUSED
+        self.clear_logs()
+        log_p = self.tmp / "var/log/aetherflow/install-changedetection.log"
+        if log_p.exists():
+            log_p.unlink()
+        self.write_config(
+            catalog=build_pre_cat(["flask>=3.1", "werkzeug>=3.1"], ["werkzeug>=3.1"], werkzeug_releases=only_pre_rels),
+            pypi_pkg_releases={},
+            failure="",
+        )
+        res_refuse_pre = self.run_script(self.installer, {"AF_PASS": "PreRefuse!1"})
+        self.assertNotEqual(res_refuse_pre.returncode, 0)
+        combined_ref = res_refuse_pre.stdout + res_refuse_pre.stderr + self.read_install_log()
+        self.assertIn("unrequested pre-release", combined_ref)
+
+    def test_raisable_seeder_timeout_warns_and_caps_at_global_deadline(self):
+        # Finding 7 (NIT): AF_CHANGEDETECTION_SEED_TIMEOUT_SECS > 300 is accepted with warning and capped by global deadline.
+        self.clear_logs()
+        res1 = self.run_script(
+            self.installer,
+            {"AF_PASS": "SeedRaise!1", "AF_CHANGEDETECTION_SEED_TIMEOUT_SECS": "600"},
+        )
+        self.assertEqual(res1.returncode, 0, msg=res1.stderr + "\n" + self.read_install_log())
+        combined1 = res1.stdout + res1.stderr + self.read_install_log()
+        self.assertIn("Using raised offline datastore seeder timeout AF_CHANGEDETECTION_SEED_TIMEOUT_SECS=600s", combined1)
+        seed_to_cmds = [c for c in self.read_commands() if c.get("cmd") == "timeout" and "changedetection" in c["args"] and "changedetection-build" not in c["args"]]
+        self.assertTrue(seed_to_cmds, msg=f"Missing seeder timeout command: {self.read_commands()}")
+        self.assertTrue(any(" 600 " in c["args"] for c in seed_to_cmds), msg=f"Expected 600s seeder timeout: {seed_to_cmds}")
+
+        # Raised above remaining global deadline -> capped by global deadline
+        self.assertEqual(self.run_script(self.remover, {"DELETE_DATA": "true"}).returncode, 0)
+        self.clear_logs()
+        res2 = self.run_script(
+            self.installer,
+            {
+                "AF_PASS": "SeedRaiseCap!1",
+                "AF_CHANGEDETECTION_TIME_BUDGET_SECS": "650",
+                "AF_CHANGEDETECTION_SEED_TIMEOUT_SECS": "900",
+            },
+        )
+        self.assertEqual(res2.returncode, 0, msg=res2.stderr + "\n" + self.read_install_log())
+        seed_to_cmds2 = [c for c in self.read_commands() if c.get("cmd") == "timeout" and "changedetection" in c["args"] and "changedetection-build" not in c["args"]]
+        self.assertTrue(seed_to_cmds2)
+        m_cap = re.search(r"--kill-after=\d+\s+(\d+)\s+", seed_to_cmds2[-1]["args"])
+        self.assertIsNotNone(m_cap)
+        self.assertLessEqual(int(m_cap.group(1)), 650)
+
+    def test_build_user_pip_output_sanitized_in_install_log(self):
+        # Finding 8 (NIT): build-user pip stdout/stderr is prefixed with "[build] ",
+        # ANSI escapes & control chars stripped, and [PROGRESS: neutralized.
+        self.clear_logs()
+        log_p = self.tmp / "var/log/aetherflow/install-changedetection.log"
+        if log_p.exists():
+            log_p.unlink()
+        self.write_config(emit_malicious_build_output=True, catalog=make_catalog("0.71.4", include_sdist=True), failure="")
+        res = self.run_script(self.installer, {"AF_PASS": "LogSanitize!1"})
+        self.assertEqual(res.returncode, 0, msg=res.stderr + "\n" + self.read_install_log())
+        log_text = self.read_install_log()
+        build_lines = [ln for ln in log_text.splitlines() if "[build] " in ln]
+        self.assertGreaterEqual(len(build_lines), 4, msg=f"Expected sanitized [build] lines in install log:\n{log_text}")
+        for ln in build_lines:
+            self.assertTrue(ln.startswith("[build] "), msg=f"Build output line not prefixed with [build] : {ln!r}")
+            self.assertNotIn("\x1b", ln)
+            self.assertNotIn("\x07", ln)
+            self.assertNotIn("\x00", ln)
+            self.assertNotIn("\r", ln)
+            self.assertNotIn("[PROGRESS:", ln)
+        joined = "\n".join(build_lines)
+        self.assertIn("RESOLVE-ANSI", joined)
+        self.assertIn("WHEEL-ANSI", joined)
+        self.assertIn("[progress-redacted: 100] spoof-resolve", joined)
+        self.assertIn("[progress-redacted: 100] spoof-wheel", joined)
+        self.assertIn("[progress-redacted: 99] split-wheel", joined)
+        self.assertIn("[build] [ERROR] spoofed-error", joined)
+
+    def test_built_wheel_strict_variants_rejected(self):
+        # Finding 9 (NIT): repo coverage for all strict-wheel variants:
+        # .data/, .pth, extra top-level file/dir, case-variant second dist-info,
+        # dist-info INSTALLER, tampered .py, added .py, and RECORD hash mismatch / missing entry.
+        cases = (
+            ("wheel-data", "forbidden .data directory"),
+            ("wheel-pth", "forbidden .pth file"),
+            ("wheel-extra-top", "unexpected top-level file"),
+            ("wheel-extra-top-dir", "unexpected top-level directory"),
+            ("wheel-case-variant-dist-info", "multiple dist-info directories"),
+            ("wheel-dist-info-installer", "non-allowlisted dist-info member"),
+            ("wheel-tamper-py", "differs from root-verified sdist"),
+            ("wheel-added-py", "missing from root-verified sdist"),
+            ("wheel-record-hash-mismatch", "RECORD digest/size mismatch"),
+            ("wheel-record-missing", "RECORD is missing archive members"),
+        )
+        for fail_mode, expected_substr in cases:
+            with self.subTest(failure_mode=fail_mode):
+                self.clear_logs()
+                log_p = self.tmp / "var/log/aetherflow/install-changedetection.log"
+                if log_p.exists():
+                    log_p.unlink()
+                self.write_config(catalog=make_catalog("0.71.4", include_sdist=True), failure=fail_mode)
+                res = self.run_script(self.installer, {"AF_PASS": "StrictWhl!1"})
+                self.assertNotEqual(res.returncode, 0, msg=f"{fail_mode} must fail closed")
+                combined = res.stdout + res.stderr + self.read_install_log()
+                self.assertIn(expected_substr, combined)
+                final_installs = [
+                    c for c in self.read_pip_calls()
+                    if c["effective_user"] == "root" and "--find-links" in c["args"]
+                ]
+                self.assertEqual(final_installs, [], msg=f"Final root pip install must not run on {fail_mode}")
+                self.assertFalse((self.tmp / "install/.changedetection.lock").exists())
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        installer_src = (ROOT / "packages/package/install/installpackage-changedetection").read_text(encoding="utf-8")
+        remover_src = (ROOT / "packages/package/remove/removepackage-changedetection").read_text(encoding="utf-8")
+        for label, src in (("installpackage-changedetection", installer_src), ("removepackage-changedetection", remover_src)):
+            for forbidden in (
+                ":-/var/lib/aetherflow",
+                ":-/var/log/aetherflow",
+                ":-/var/tmp",
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', installer_src)
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', remover_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
+class ChangedetectionCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("changedetection")
 
 
 if __name__ == "__main__":

@@ -17,13 +17,14 @@ CALLER_KEEP_EXISTING_SECRETS="${AF_KEEP_EXISTING_SECRETS:-}"
 CALLER_FORCE_PASSWORD_ROTATION="${AF_FORCE_PASSWORD_ROTATION:-}"
 CALLER_ALLOW_NO_PASSWORD="${AF_CHANGEDETECTION_ALLOW_NO_PASSWORD:-}"
 _AF_MASTER_CREDS_PREEXISTED=0
-_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-${_AF_DEFAULT_PRIMARY_CREDS_FILE}}"
 if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
     _AF_MASTER_CREDS_PREEXISTED=1
 elif [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" && -f /opt/AetherFlow/backend/data/.master.creds && ! -L /opt/AetherFlow/backend/data/.master.creds ]]; then
     _AF_MASTER_CREDS_PREEXISTED=1
 fi
-unset _AF_PRIMARY_CREDS_FILE
+unset _AF_PRIMARY_CREDS_FILE _AF_DEFAULT_PRIMARY_CREDS_FILE
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
@@ -66,6 +67,13 @@ CHANGEDETECTION_PIP_RESOLVE_TIMEOUT_SECS=600
 CHANGEDETECTION_PIP_DOWNLOAD_TIMEOUT_SECS=900
 CHANGEDETECTION_PIP_WHEEL_TIMEOUT_SECS=300
 CHANGEDETECTION_PIP_INSTALL_TIMEOUT_SECS=600
+CHANGEDETECTION_DEFAULT_TIME_BUDGET_SECS=3300
+CHANGEDETECTION_STAGE_RESERVE_SECS=600
+CHANGEDETECTION_DEFAULT_SEED_TIMEOUT_SECS=300
+CHANGEDETECTION_SEED_TIMEOUT_SECS="${AF_CHANGEDETECTION_SEED_TIMEOUT_SECS:-${CHANGEDETECTION_DEFAULT_SEED_TIMEOUT_SECS}}"
+AF_CD_START_TS="$(date +%s)"
+AF_CD_TIME_BUDGET_SECS="${AF_CHANGEDETECTION_TIME_BUDGET_SECS:-${CHANGEDETECTION_DEFAULT_TIME_BUDGET_SECS}}"
+AF_CD_DEADLINE=$(( AF_CD_START_TS + CHANGEDETECTION_DEFAULT_TIME_BUDGET_SECS ))
 # Explicit allowlist of upstream transitive dependencies that ship sdist-only on PyPI
 # (feedgen~=1.0 from changedetection.io; jstyleson from extruct). Any other sdist fails closed.
 CHANGEDETECTION_ALLOWED_SDIST_PACKAGES="feedgen,jstyleson"
@@ -75,7 +83,8 @@ EXPLICIT_APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
 EXPLICIT_BIND_ADDRESS="${AF_BIND_ADDRESS:-}"
 READINESS_ATTEMPTS="${AF_CHANGEDETECTION_READINESS_ATTEMPTS:-${AF_READINESS_ATTEMPTS:-30}}"
 PYPI_METADATA_BUDGET_SECS="${AF_CHANGEDETECTION_PYPI_BUDGET_SECS:-600}"
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-${DEFAULT_LOGFILE}}"
 
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
@@ -554,6 +563,103 @@ finally:
 PYEOF
 }
 
+_kill_root_step_leftovers() {
+    local root_pid="$1" step_token="$2"
+    [[ -n "$step_token" ]] || return 0
+    local proc_root="${AF_PROC_ROOT:-/proc}"
+    LC_ALL=C python3 -I - "$root_pid" "$step_token" "$proc_root" <<'PYEOF' 2>/dev/null || true
+import errno, os, signal, sys
+
+def pid_matches_step(proc_root, pid, token_bytes, my_uid, stat_fn=os.stat, open_fn=open):
+    try:
+        st = stat_fn(f"{proc_root}/{pid}")
+        if st.st_uid != my_uid:
+            return False
+        with open_fn(f"{proc_root}/{pid}/environ", "rb") as fh:
+            env_raw = fh.read(262144)
+        return token_bytes in env_raw.split(b"\x00")
+    except OSError:
+        return False
+
+def select_leftover_pids(proc_root, token_bytes, my_pid, my_uid, stat_fn=os.stat, open_fn=open):
+    if not token_bytes or not os.path.isdir(proc_root):
+        return []
+    targets = set()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 1 or pid == my_pid:
+            continue
+        if pid_matches_step(proc_root, pid, token_bytes, my_uid, stat_fn=stat_fn, open_fn=open_fn):
+            targets.add(pid)
+    return sorted(targets)
+
+def signal_leftover_pid(
+    proc_root,
+    pid,
+    token_bytes,
+    my_uid,
+    pidfd_open_fn=None,
+    pidfd_send_fn=None,
+    kill_fn=os.kill,
+    stat_fn=os.stat,
+    open_fn=open,
+    close_fn=os.close,
+):
+    if pidfd_open_fn is None:
+        pidfd_open_fn = getattr(os, "pidfd_open", None)
+    if pidfd_send_fn is None:
+        pidfd_send_fn = getattr(signal, "pidfd_send_signal", None)
+    if pidfd_open_fn is not None and pidfd_send_fn is not None:
+        pidfd = None
+        try:
+            pidfd = pidfd_open_fn(pid, 0)
+        except OSError as exc:
+            if exc.errno == errno.ENOSYS:
+                pidfd = None
+            else:
+                return False
+        if pidfd is not None:
+            try:
+                # Re-verify uid + exact step token while holding pidfd to close the read->kill PID-reuse window.
+                if not pid_matches_step(proc_root, pid, token_bytes, my_uid, stat_fn=stat_fn, open_fn=open_fn):
+                    return False
+                pidfd_send_fn(pidfd, signal.SIGKILL)
+                return True
+            except OSError:
+                return False
+            finally:
+                try:
+                    close_fn(pidfd)
+                except OSError:
+                    pass
+    try:
+        kill_fn(pid, signal.SIGKILL)
+        return True
+    except OSError:
+        return False
+
+if __name__ == "__main__":
+    token_bytes = f"AF_CD_STEP_ID={sys.argv[2]}".encode("ascii", errors="ignore")
+    proc_root = sys.argv[3] or "/proc"
+    my_pid = os.getpid()
+    my_uid = os.geteuid()
+
+    if not token_bytes or not os.path.isdir(proc_root):
+        raise SystemExit(0)
+    if os.path.realpath(proc_root) != "/proc":
+        raise SystemExit(0)
+
+    for pid in select_leftover_pids(proc_root, token_bytes, my_pid, my_uid):
+        signal_leftover_pid(proc_root, pid, token_bytes, my_uid)
+PYEOF
+}
+
 run_root_py_build() {
     local priv_home="$1" priv_tmp="$2"
     shift 2
@@ -562,10 +668,16 @@ run_root_py_build() {
     if _af_changedetection_is_nonroot_test_harness; then
         build_path="${PATH}"
     fi
+    local step_token="$$-${RANDOM}-$(date +%s%N 2>/dev/null || date +%s)"
     local -a timeout_prefix=()
     if [[ -n "$step_timeout" ]] && command -v timeout >/dev/null 2>&1; then
-        timeout_prefix=(timeout --kill-after=30 "$step_timeout")
+        local kill_after=30
+        if [[ "$step_timeout" =~ ^[1-9][0-9]*$ ]] && (( step_timeout < 30 )); then
+            kill_after="$step_timeout"
+        fi
+        timeout_prefix=(timeout --foreground --kill-after="$kill_after" "$step_timeout")
     fi
+    local rc=0 child_pid=""
     (
         close_all_extra_fds
         exec "${timeout_prefix[@]}" env -i \
@@ -579,8 +691,15 @@ run_root_py_build() {
             "PIP_NO_INPUT=1" \
             "PYTHONNOUSERSITE=1" \
             "PYTHONDONTWRITEBYTECODE=1" \
+            "AF_CD_STEP_ID=${step_token}" \
             "$@"
-    )
+    ) &
+    child_pid=$!
+    wait "$child_pid" || rc=$?
+    if (( rc == 124 || rc == 137 )); then
+        _kill_root_step_leftovers "$child_pid" "$step_token"
+    fi
+    return "$rc"
 }
 
 run_root_py_build_timed() {
@@ -612,9 +731,17 @@ run_as_user_scrubbed() {
         print_error "Required privilege-drop utility 'runuser' was not found."
         return 1
     fi
+    if _af_changedetection_is_nonroot_test_harness && [[ "$runuser_bin" != "${TEST_ROOT}/mock-bin/"* ]]; then
+        print_error "Refusing to invoke non-mocked runuser ('${runuser_bin}') inside non-root test harness."
+        return 1
+    fi
     local -a timeout_prefix=()
     if [[ -n "$step_timeout" ]] && command -v timeout >/dev/null 2>&1; then
-        timeout_prefix=(timeout --kill-after=30 "$step_timeout")
+        local kill_after=30
+        if [[ "$step_timeout" =~ ^[1-9][0-9]*$ ]] && (( step_timeout < 30 )); then
+            kill_after="$step_timeout"
+        fi
+        timeout_prefix=(timeout --foreground --kill-after="$kill_after" "$step_timeout")
     fi
     (
         close_all_extra_fds
@@ -641,64 +768,333 @@ run_as_user_scrubbed_timed() {
     run_as_user_scrubbed "$@"
 }
 
-kill_build_user_processes() {
+# Sanitize untrusted build-user stdout/stderr before writing to the root install log:
+# strip ANSI escapes & control characters, neutralize [PROGRESS: markers, and prefix each line.
+_sanitize_build_output_stream() {
+    LC_ALL=C python3 -I -c '
+import re, sys
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+PROG_RE = re.compile(r"\[PROGRESS:", re.IGNORECASE)
+
+for raw in sys.stdin.buffer:
+    text = raw.rstrip(b"\r\n").decode("utf-8", errors="replace")
+    text = ANSI_RE.sub("", text)
+    text = text.replace("\r", "")
+    text = CTRL_RE.sub("", text)
+    text = PROG_RE.sub("[progress-redacted:", text)
+    sys.stdout.write(f"[build] {text}\n")
+    sys.stdout.flush()
+'
+}
+
+_run_sanitized_build_cmd() {
+    (
+        set +e
+        "$@" 2>&1 | _sanitize_build_output_stream
+        exit "${PIPESTATUS[0]}"
+    )
+}
+
+af_logged_sanitized_build() {
+    af_logged _run_sanitized_build_cmd "$@"
+}
+
+# --- Global deadline & step time-budget helpers ---
+cd_total_budget_remaining() {
+    local now_ts
+    now_ts="$(date +%s)"
+    printf '%d\n' "$(( AF_CD_DEADLINE - now_ts ))"
+}
+
+cd_prestage_budget_remaining() {
+    local now_ts
+    now_ts="$(date +%s)"
+    printf '%d\n' "$(( AF_CD_DEADLINE - now_ts - CHANGEDETECTION_STAGE_RESERVE_SECS ))"
+}
+
+cd_require_stage_reserve() {
+    local context="$1"
+    local rem
+    rem="$(cd_total_budget_remaining)"
+    if (( rem < CHANGEDETECTION_STAGE_RESERVE_SECS )); then
+        print_error "Global time budget exhausted before ${context} (${rem}s remaining, require >= ${CHANGEDETECTION_STAGE_RESERVE_SECS}s activation/rollback reserve); aborting with nothing mutated."
+        return 1
+    fi
+    return 0
+}
+
+cd_compute_prestage_step_timeout() {
+    local step_name="$1" max_secs="$2" min_secs="${3:-15}"
+    local avail eff
+    avail="$(cd_prestage_budget_remaining)"
+    if (( avail < min_secs )); then
+        print_error "Global time budget exhausted before ${step_name} (${avail}s remaining before ${CHANGEDETECTION_STAGE_RESERVE_SECS}s activation/rollback reserve, need >= ${min_secs}s); aborting before staging."
+        return 1
+    fi
+    eff="$max_secs"
+    (( avail < eff )) && eff="$avail"
+    printf '%d\n' "$eff"
+}
+
+cd_compute_poststage_step_timeout() {
+    local step_name="$1" max_secs="$2" min_secs="${3:-10}"
+    local avail eff
+    avail="$(cd_total_budget_remaining)"
+    if (( avail < min_secs )); then
+        print_error "Global time budget exhausted before ${step_name} (${avail}s remaining, need >= ${min_secs}s); aborting."
+        return 1
+    fi
+    eff="$max_secs"
+    (( avail < eff )) && eff="$avail"
+    printf '%d\n' "$eff"
+}
+
+resolve_verified_build_user_uid() {
     local target_user="$1"
-    [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 0
-    id -u "$target_user" >/dev/null 2>&1 || return 0
-    local attempt=0
-    if command -v pkill >/dev/null 2>&1; then
-        for ((attempt = 1; attempt <= 10; attempt++)); do
-            pkill -KILL -u "$target_user" >/dev/null 2>&1 || true
-            if command -v pgrep >/dev/null 2>&1; then
-                if ! pgrep -u "$target_user" >/dev/null 2>&1; then
-                    return 0
-                fi
-            else
+    VERIFIED_BUILD_UID=""
+    [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 1
+    local id_uid="" app_uid="" pw_entry="" out=""
+    id_uid="$(id -u "$target_user" 2>/dev/null || true)"
+    [[ "$id_uid" =~ ^[1-9][0-9]*$ ]] || return 1
+    app_uid="$(id -u "$APP_USER" 2>/dev/null || true)"
+    pw_entry="$(getent passwd "$target_user" 2>/dev/null || true)"
+    [[ -n "$pw_entry" ]] || return 1
+    local check_py='
+import sys
+
+target_user, app_user, id_uid_s, app_uid_s, pw_entry = sys.argv[1:6]
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    raise SystemExit(1)
+
+if not id_uid_s.isdigit():
+    fail(f"invalid numeric UID {id_uid_s!r}")
+uid = int(id_uid_s, 10)
+if uid <= 0:
+    fail(f"refusing UID {uid}")
+if app_uid_s.isdigit() and int(app_uid_s, 10) == uid:
+    fail(f"UID {uid} matches service user {app_user!r}")
+
+parts = pw_entry.strip().split(":")
+if len(parts) < 7 or parts[0] != target_user:
+    fail(f"unexpected getent passwd entry for {target_user!r}")
+if not parts[2].isdigit() or int(parts[2], 10) != uid:
+    fail(f"UID mismatch between id ({uid}) and getent ({parts[2]!r})")
+home_dir, shell_path = parts[5], parts[6]
+if home_dir != "/nonexistent" or shell_path not in ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false"):
+    fail(f"non-throwaway account signature (home={home_dir!r}, shell={shell_path!r})")
+
+all_passwd = sys.stdin.read()
+if all_passwd.strip():
+    matching = []
+    for line in all_passwd.splitlines():
+        cols = line.split(":")
+        if len(cols) >= 3 and cols[2].isdigit() and int(cols[2], 10) == uid:
+            matching.append(cols[0])
+    if matching and matching != [target_user]:
+        fail(f"UID {uid} is not unique in getent passwd: {matching!r}")
+
+print(uid)
+'
+    if ! out="$(getent passwd 2>/dev/null | LC_ALL=C python3 -I -c "$check_py" "$target_user" "$APP_USER" "$id_uid" "$app_uid" "$pw_entry" 2>&1)"; then
+        print_warn "Build user UID verification failed for '${target_user}': ${out}"
+        return 1
+    fi
+    [[ "$out" =~ ^[1-9][0-9]*$ ]] || return 1
+    VERIFIED_BUILD_UID="$out"
+    return 0
+}
+
+_kill_uid_processes_safe() {
+    local target_user="$1" target_uid="$2" use_runuser_kill="${3:-0}" role_label="${4:-target user}"
+    local real_id_bin="" real_invoking_uid="" path_invoking_uid=""
+    if [[ -x /usr/bin/id ]]; then
+        real_id_bin="/usr/bin/id"
+    elif [[ -x /bin/id ]]; then
+        real_id_bin="/bin/id"
+    fi
+    if [[ -n "$real_id_bin" ]]; then
+        real_invoking_uid="$("$real_id_bin" -u 2>/dev/null || true)"
+    fi
+    path_invoking_uid="$(id -u 2>/dev/null || true)"
+    if [[ ! "$target_uid" =~ ^[1-9][0-9]*$ ]]; then
+        print_error "Refusing to signal invalid or root UID '${target_uid}' for ${role_label} '${target_user}'."
+        return 1
+    fi
+    if [[ ( -n "$real_invoking_uid" && "$target_uid" == "$real_invoking_uid" ) || ( -n "$path_invoking_uid" && "$target_uid" == "$path_invoking_uid" ) ]]; then
+        print_error "Refusing to signal invoking UID ${target_uid} for ${role_label} '${target_user}'."
+        return 1
+    fi
+
+    local runuser_bin="" pkill_bin="" pgrep_bin=""
+    if (( use_runuser_kill == 1 )); then
+        runuser_bin="$(command -v runuser 2>/dev/null || true)"
+        if [[ -z "$runuser_bin" && -x /usr/sbin/runuser ]]; then
+            runuser_bin="/usr/sbin/runuser"
+        elif [[ -z "$runuser_bin" && -x /sbin/runuser ]]; then
+            runuser_bin="/sbin/runuser"
+        fi
+    fi
+    pkill_bin="$(command -v pkill 2>/dev/null || true)"
+    pgrep_bin="$(command -v pgrep 2>/dev/null || true)"
+
+    local in_test_harness=0
+    if _af_changedetection_is_nonroot_test_harness; then
+        in_test_harness=1
+        if (( use_runuser_kill == 1 )) && [[ -n "$runuser_bin" && "$runuser_bin" != "${TEST_ROOT}/mock-bin/"* ]]; then
+            print_error "Refusing to invoke non-mocked runuser ('${runuser_bin}') inside non-root test harness."
+            return 1
+        fi
+        if [[ -z "$pkill_bin" || "$pkill_bin" != "${TEST_ROOT}/mock-bin/"* ]]; then
+            print_error "Refusing to signal processes in non-root test harness: pkill ('${pkill_bin:-missing}') is not under ${TEST_ROOT}/mock-bin/."
+            return 1
+        fi
+        if [[ -z "$pgrep_bin" || "$pgrep_bin" != "${TEST_ROOT}/mock-bin/"* ]]; then
+            print_error "Refusing to check processes in non-root test harness: pgrep ('${pgrep_bin:-missing}') is not under ${TEST_ROOT}/mock-bin/."
+            return 1
+        fi
+    fi
+
+    local attempt=0 pg_rc_ru=0 pg_rc_eu=0
+    for ((attempt = 1; attempt <= 10; attempt++)); do
+        if (( use_runuser_kill == 1 )) && [[ -n "$runuser_bin" ]]; then
+            # In non-root mocked tests, only invoke the test harness's mocked runuser
+            # (never a real system binary that could execute kill -KILL -1 on the developer UID).
+            if (( in_test_harness == 0 )) || [[ "$runuser_bin" == "${TEST_ROOT}/mock-bin/"* ]]; then
+                (
+                    close_all_extra_fds
+                    exec "$runuser_bin" -u "$target_user" -- kill -KILL -1
+                ) >/dev/null 2>&1 || true
+            fi
+        fi
+        if [[ -n "$pkill_bin" ]]; then
+            "$pkill_bin" -KILL -U "$target_uid" >/dev/null 2>&1 || true
+            "$pkill_bin" -KILL -u "$target_uid" >/dev/null 2>&1 || true
+        elif (( in_test_harness == 0 )) && [[ "${real_invoking_uid:-1}" -eq 0 ]]; then
+            LC_ALL=C python3 -I - "$target_uid" <<'PYKILL' 2>/dev/null || true
+import os, signal, sys
+
+uid = int(sys.argv[1], 10)
+if uid <= 0 or uid == os.getuid() or uid == os.geteuid():
+    raise SystemExit(1)
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    pid = int(name)
+    if pid == os.getpid():
+        continue
+    try:
+        with open(f"/proc/{name}/status", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Uid:"):
+                    uids = {int(x) for x in line.split(":", 1)[1].split() if x.isdigit()}
+                    if uid in uids:
+                        os.kill(pid, signal.SIGKILL)
+                    break
+    except OSError:
+        continue
+PYKILL
+        fi
+
+        if [[ -n "$pgrep_bin" ]]; then
+            pg_rc_ru=0
+            pg_rc_eu=0
+            "$pgrep_bin" -U "$target_uid" >/dev/null 2>&1 || pg_rc_ru=$?
+            "$pgrep_bin" -u "$target_uid" >/dev/null 2>&1 || pg_rc_eu=$?
+            if (( pg_rc_ru == 1 && pg_rc_eu == 1 )); then
                 return 0
             fi
-            sleep 0.2 || true
-        done
-    elif ! _af_changedetection_is_nonroot_test_harness && [[ "$(/usr/bin/id -u 2>/dev/null || echo 1)" -eq 0 ]]; then
-        LC_ALL=C python3 -I - "$target_user" <<'PYKILL' 2>/dev/null || true
-import os, pwd, signal, sys, time
+        elif (( in_test_harness == 0 )) && [[ "${real_invoking_uid:-1}" -eq 0 ]]; then
+            if LC_ALL=C python3 -I - "$target_uid" <<'PYCHK' 2>/dev/null
+import os, sys
 
-uid = pwd.getpwnam(sys.argv[1]).pw_uid
-for _ in range(10):
-    found = False
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        if pid == os.getpid():
-            continue
-        try:
-            with open(f"/proc/{name}/status", "r", encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if line.startswith("Uid:"):
-                        uids = {int(x) for x in line.split(":", 1)[1].split() if x.isdigit()}
-                        if uid in uids:
-                            found = True
-                            os.kill(pid, signal.SIGKILL)
-                        break
-        except OSError:
-            continue
-    if not found:
-        break
-    time.sleep(0.2)
-PYKILL
+uid = int(sys.argv[1], 10)
+if uid <= 0 or uid == os.getuid() or uid == os.geteuid():
+    raise SystemExit(1)
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    if int(name) == os.getpid():
+        continue
+    try:
+        with open(f"/proc/{name}/status", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Uid:"):
+                    uids = {int(x) for x in line.split(":", 1)[1].split() if x.isdigit()}
+                    if uid in uids:
+                        raise SystemExit(1)
+                    break
+    except OSError:
+        continue
+raise SystemExit(0)
+PYCHK
+            then
+                return 0
+            fi
+        fi
+        sleep 0.2 || true
+    done
+
+    print_error "Processes owned by ${role_label} '${target_user}' (UID ${target_uid}) survived SIGKILL after 10 attempts; failing closed."
+    return 1
+}
+
+kill_build_user_processes() {
+    local target_user="$1"
+    [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 1
+    id -u "$target_user" >/dev/null 2>&1 || return 0
+    if ! resolve_verified_build_user_uid "$target_user"; then
+        print_error "Refusing to signal processes for unverified build user '${target_user}'."
+        return 1
+    fi
+    _kill_uid_processes_safe "$target_user" "$VERIFIED_BUILD_UID" 1 "build user"
+}
+
+kill_service_user_processes() {
+    local target_user="$1"
+    [[ -n "$target_user" && "$target_user" != "root" ]] || return 1
+    local target_uid=""
+    target_uid="$(id -u "$target_user" 2>/dev/null || true)"
+    [[ -n "$target_uid" ]] || return 0
+    _kill_uid_processes_safe "$target_user" "$target_uid" 0 "service user"
+}
+
+cleanup_build_user_persistence() {
+    local target_user="$1" target_uid="${2:-}"
+    [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 0
+    if [[ -z "$target_uid" ]]; then
+        resolve_verified_build_user_uid "$target_user" || return 0
+        target_uid="$VERIFIED_BUILD_UID"
+    fi
+    if command -v crontab >/dev/null 2>&1; then
+        crontab -r -u "$target_user" >/dev/null 2>&1 || true
+    fi
+    if command -v atq >/dev/null 2>&1 && command -v atrm >/dev/null 2>&1; then
+        local _at_job_id=""
+        while IFS= read -r _at_job_id; do
+            [[ "$_at_job_id" =~ ^[0-9]+$ ]] || continue
+            atrm "$_at_job_id" >/dev/null 2>&1 || true
+        done < <(LC_ALL=C atq 2>/dev/null | awk -v u="$target_user" '$1 ~ /^[0-9]+$/ && $NF == u { print $1 }' || true)
+    fi
+    if command -v ipcs >/dev/null 2>&1 && command -v ipcrm >/dev/null 2>&1; then
+        local _ipc_flag="" _ipc_id=""
+        for _ipc_flag in -m -q -s; do
+            while IFS= read -r _ipc_id; do
+                [[ "$_ipc_id" =~ ^[0-9]+$ ]] || continue
+                ipcrm "$_ipc_flag" "$_ipc_id" >/dev/null 2>&1 || true
+            done < <(LC_ALL=C ipcs "$_ipc_flag" 2>/dev/null | awk -v u="$target_user" -v uid="$target_uid" '$1 ~ /^0x/ && $2 ~ /^[0-9]+$/ && ($3 == u || $3 == uid) { print $2 }' || true)
+        done
     fi
 }
 
 sweep_build_user_temp_files() {
     local target_user="$1"
     [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 0
-    local target_uid="" app_uid="" sweep_dir=""
-    target_uid="$(id -u "$target_user" 2>/dev/null || true)"
-    app_uid="$(id -u "$APP_USER" 2>/dev/null || true)"
-    [[ "$target_uid" =~ ^[1-9][0-9]*$ ]] || return 0
-    if [[ -n "$app_uid" && "$target_uid" == "$app_uid" ]]; then
-        return 0
-    fi
+    resolve_verified_build_user_uid "$target_user" || return 0
+    local target_uid="$VERIFIED_BUILD_UID" sweep_dir=""
     local -a sweep_roots=(/tmp /var/tmp /dev/shm /run/lock /dev/mqueue /var/crash)
     if _af_changedetection_is_nonroot_test_harness; then
         if [[ -n "${AF_CHANGEDETECTION_SWEEP_ROOTS:-}" ]]; then
@@ -709,34 +1105,34 @@ sweep_build_user_temp_files() {
     fi
     for sweep_dir in "${sweep_roots[@]}"; do
         [[ -n "$sweep_dir" && -d "$sweep_dir" && ! -L "$sweep_dir" ]] || continue
-        find -P "$sweep_dir" -mindepth 1 -maxdepth 8 -xdev -uid "$target_uid" -delete 2>/dev/null || true
+        find -P "$sweep_dir" -mindepth 1 -xdev -uid "$target_uid" -delete 2>/dev/null || true
     done
 }
 
 # Sweep stale build, work, staging, and seed artifacts left by interrupted runs.
 # Validates non-symlink status and ownership (root or build user; plus app user for .af-seed.*).
+# Tolerates ENOTEMPTY / concurrent races (retries once after killing build-user leftovers).
 sweep_stale_changedetection_artifacts() {
     local build_uid="" app_uid=""
     if id -u "$BUILD_USER" >/dev/null 2>&1; then
-        local _bpw="" _bhome="" _bshell=""
-        _bpw="$(getent passwd "$BUILD_USER" 2>/dev/null || true)"
-        _bhome="$(printf '%s' "$_bpw" | awk -F: '{print $6}')"
-        _bshell="$(printf '%s' "$_bpw" | awk -F: '{print $7}')"
-        if [[ "$_bhome" == "/nonexistent" && ( "$_bshell" == "/usr/sbin/nologin" || "$_bshell" == "/sbin/nologin" || "$_bshell" == "/bin/false" ) ]]; then
-            kill_build_user_processes "$BUILD_USER"
-            build_uid="$(id -u "$BUILD_USER" 2>/dev/null || true)"
+        if resolve_verified_build_user_uid "$BUILD_USER"; then
+            kill_build_user_processes "$BUILD_USER" || true
+            build_uid="$VERIFIED_BUILD_UID"
         fi
     fi
     app_uid="$(id -u "$APP_USER" 2>/dev/null || true)"
 
-    LC_ALL=C python3 -I - \
-        "/var/tmp" \
-        "$SCRATCH_ROOT" \
-        "$(dirname "$APP_INSTALL_DIR")" \
-        "$APP_DATA_DIR" \
-        "$PACKAGE_NAME" \
-        "$build_uid" \
-        "$app_uid" <<'PYSWEEP'
+    local attempt=0 sweep_rc=0
+    for ((attempt = 1; attempt <= 2; attempt++)); do
+        sweep_rc=0
+        LC_ALL=C python3 -I - \
+            "/var/tmp" \
+            "$SCRATCH_ROOT" \
+            "$(dirname "$APP_INSTALL_DIR")" \
+            "$APP_DATA_DIR" \
+            "$PACKAGE_NAME" \
+            "$build_uid" \
+            "$app_uid" <<'PYSWEEP' || sweep_rc=$?
 import errno, os, pathlib, stat, sys
 
 var_tmp, scratch_root, opt_parent, data_dir, pkg_name, build_uid_s, app_uid_s = sys.argv[1:8]
@@ -751,6 +1147,8 @@ if build_uid_s.isdigit() and int(build_uid_s) > 0:
 seed_uids = set(build_uids)
 if app_uid_s.isdigit() and int(app_uid_s) > 0:
     seed_uids.add(int(app_uid_s))
+
+had_race = False
 
 def open_dir_nofollow(raw_path):
     p = pathlib.PurePosixPath(os.path.abspath(raw_path))
@@ -773,28 +1171,48 @@ def open_dir_nofollow(raw_path):
             os.close(cur)
 
 def rmtree_nofollow_at(parent_fd, name):
+    global had_race
     try:
         st = os.lstat(name, dir_fd=parent_fd)
     except FileNotFoundError:
+        return
+    except OSError:
+        had_race = True
         return
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         try:
             os.unlink(name, dir_fd=parent_fd)
         except FileNotFoundError:
             pass
+        except OSError:
+            had_race = True
         return
-    child_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
-    try:
-        for entry in list(os.listdir(child_fd)):
-            rmtree_nofollow_at(child_fd, entry)
-    finally:
-        os.close(child_fd)
-    try:
-        os.rmdir(name, dir_fd=parent_fd)
-    except FileNotFoundError:
-        pass
+    for _pass in range(2):
+        try:
+            child_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        except OSError:
+            had_race = True
+            return
+        try:
+            for entry in list(os.listdir(child_fd)):
+                rmtree_nofollow_at(child_fd, entry)
+        finally:
+            os.close(child_fd)
+        try:
+            os.rmdir(name, dir_fd=parent_fd)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY) and _pass == 0:
+                continue
+            had_race = True
+            return
 
 def sweep_dir(parent_path, prefixes, allowed_uids, allow_reg_files=False):
+    global had_race
     dfd = open_dir_nofollow(parent_path)
     if dfd is None:
         return
@@ -817,6 +1235,8 @@ def sweep_dir(parent_path, prefixes, allowed_uids, allow_reg_files=False):
                     os.unlink(entry, dir_fd=dfd)
                 except FileNotFoundError:
                     pass
+                except OSError:
+                    had_race = True
     finally:
         os.close(dfd)
 
@@ -824,7 +1244,20 @@ sweep_dir(var_tmp, (f"af-{pkg_name}-build.",), build_uids, allow_reg_files=False
 sweep_dir(scratch_root, (f"{pkg_name}-work.", f"{pkg_name}-post."), {root_uid}, allow_reg_files=False)
 sweep_dir(opt_parent, (f".{pkg_name}-stage.",), {root_uid}, allow_reg_files=False)
 sweep_dir(data_dir, (".af-seed.",), seed_uids, allow_reg_files=True)
+if had_race:
+    raise SystemExit(2)
 PYSWEEP
+        if (( sweep_rc == 0 )); then
+            return 0
+        fi
+        if (( attempt == 1 )); then
+            if id -u "$BUILD_USER" >/dev/null 2>&1; then
+                kill_build_user_processes "$BUILD_USER" || true
+            fi
+        fi
+    done
+    print_warn "Stale artifact sweep encountered transient directory contention; continuing safely."
+    return 0
 }
 
 cleanup_stale_throwaway_build_user() {
@@ -838,18 +1271,184 @@ cleanup_stale_throwaway_build_user() {
         print_warn "Leaving non-throwaway existing account '${BUILD_USER}' untouched (home=${home_dir:-unknown}, shell=${shell_path:-unknown})."
         return 0
     fi
-    kill_build_user_processes "$BUILD_USER"
-    if command -v crontab >/dev/null 2>&1; then
-        crontab -r -u "$BUILD_USER" >/dev/null 2>&1 || true
+    if ! kill_build_user_processes "$BUILD_USER"; then
+        print_error "Refusing to remove or reuse stale throwaway build user '${BUILD_USER}': processes survived SIGKILL."
+        return 1
     fi
+    local build_uid="$VERIFIED_BUILD_UID"
+    cleanup_build_user_persistence "$BUILD_USER" "$build_uid"
     sweep_build_user_temp_files "$BUILD_USER"
-    kill_build_user_processes "$BUILD_USER"
+    if ! kill_build_user_processes "$BUILD_USER"; then
+        print_error "Refusing to remove stale throwaway build user '${BUILD_USER}': processes survived second SIGKILL sweep."
+        return 1
+    fi
     if ! userdel "$BUILD_USER" >/dev/null 2>&1; then
         print_warn "Failed to remove stale throwaway build user '${BUILD_USER}'; manual cleanup may be required."
     fi
     if getent group "$BUILD_GROUP" >/dev/null 2>&1; then
         groupdel "$BUILD_GROUP" >/dev/null 2>&1 || true
     fi
+}
+
+_find_next_free_system_uid() {
+    local excluded_uid="${1:-}"
+    local app_uid="" real_id_bin="" real_invoking_uid="" path_invoking_uid=""
+    app_uid="$(id -u "$APP_USER" 2>/dev/null || true)"
+    if [[ -x /usr/bin/id ]]; then
+        real_id_bin="/usr/bin/id"
+    elif [[ -x /bin/id ]]; then
+        real_id_bin="/bin/id"
+    fi
+    if [[ -n "$real_id_bin" ]]; then
+        real_invoking_uid="$("$real_id_bin" -u 2>/dev/null || true)"
+    fi
+    path_invoking_uid="$(id -u 2>/dev/null || true)"
+    local login_defs="/etc/login.defs"
+    local py_code='
+import os, stat, sys
+
+excluded_s, app_uid_s, real_uid_s, path_uid_s, login_defs = sys.argv[1:6]
+sys_min, sys_max = 100, 999
+try:
+    st = os.lstat(login_defs)
+    if stat.S_ISREG(st.st_mode):
+        with open(login_defs, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.split("#", 1)[0].strip()
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    if parts[0] == "SYS_UID_MIN":
+                        sys_min = int(parts[1], 10)
+                    elif parts[0] == "SYS_UID_MAX":
+                        sys_max = int(parts[1], 10)
+except OSError:
+    pass
+
+if sys_min < 1 or sys_max < sys_min:
+    sys_min, sys_max = 100, 999
+
+used = {0}
+for s in (excluded_s, app_uid_s, real_uid_s, path_uid_s):
+    if s.isdigit():
+        used.add(int(s, 10))
+for line in sys.stdin.read().splitlines():
+    cols = line.split(":")
+    if len(cols) >= 3 and cols[2].isdigit():
+        used.add(int(cols[2], 10))
+
+start = int(excluded_s, 10) if excluded_s.isdigit() else sys_max + 1
+candidates = list(range(min(start - 1, sys_max), sys_min - 1, -1))
+candidates.extend(range(sys_max, max(start, sys_min - 1), -1))
+for uid in candidates:
+    if uid not in used:
+        print(uid)
+        raise SystemExit(0)
+raise SystemExit(1)
+'
+    getent passwd 2>/dev/null | LC_ALL=C python3 -I -c "$py_code" \
+        "$excluded_uid" "$app_uid" "$real_invoking_uid" "$path_invoking_uid" "$login_defs" 2>/dev/null
+}
+
+check_fresh_build_uid_has_no_orphans() {
+    local target_user="$1" new_uid="$2"
+    ORPHAN_FOUND_PATH=""
+    # Scan only where an unprivileged build user could have written: the standard sweep roots
+    # plus discovered world-writable directories (dropping the blanket /var/lib, /opt, /etc walk)
+    # and always pruning container storage.
+    local -a direct_roots=(/tmp /var/tmp /dev/shm /run/lock /dev/mqueue /var/crash)
+    local -a ww_search_roots=(/var/lib /var/spool /var/cache /run)
+    local max_scan_secs=60
+    if _af_changedetection_is_nonroot_test_harness; then
+        direct_roots=()
+        ww_search_roots=()
+        if [[ -n "${AF_CHANGEDETECTION_ORPHAN_SCAN_ROOTS:-}" ]]; then
+            IFS=':' read -r -a direct_roots <<< "$AF_CHANGEDETECTION_ORPHAN_SCAN_ROOTS"
+        elif [[ -n "${AF_CHANGEDETECTION_SWEEP_ROOTS:-}" ]]; then
+            IFS=':' read -r -a direct_roots <<< "$AF_CHANGEDETECTION_SWEEP_ROOTS"
+        fi
+        if [[ -n "${AF_CHANGEDETECTION_ORPHAN_WW_ROOTS:-}" ]]; then
+            IFS=':' read -r -a ww_search_roots <<< "$AF_CHANGEDETECTION_ORPHAN_WW_ROOTS"
+        fi
+        if (( ${#direct_roots[@]} == 0 && ${#ww_search_roots[@]} == 0 )); then
+            return 0
+        fi
+        if [[ "${AF_CHANGEDETECTION_ORPHAN_SCAN_TIMEOUT_SECS:-}" =~ ^[1-9][0-9]*$ ]]; then
+            max_scan_secs="$AF_CHANGEDETECTION_ORPHAN_SCAN_TIMEOUT_SECS"
+        fi
+    fi
+
+    local scan_timeout=""
+    if ! scan_timeout="$(cd_compute_prestage_step_timeout "new-UID orphan scan" "$max_scan_secs" 1)"; then
+        return 2
+    fi
+    local scan_deadline=$(( $(date +%s) + scan_timeout ))
+    local _cs_rel="var/lib"
+    local -a container_prune=(
+        \(
+        -path /var/lib/docker -o -path /var/lib/containers -o -path /var/lib/lxc -o -path /var/lib/lxd -o -path /var/lib/machines
+        -o -path "*/${_cs_rel}/docker" -o -path "*/${_cs_rel}/containers" -o -path "*/${_cs_rel}/lxc" -o -path "*/${_cs_rel}/lxd" -o -path "*/${_cs_rel}/machines"
+        \) -prune
+    )
+
+    local -a effective_roots=()
+    local scan_dir="" ww_root="" ww_dir="" ww_out="" find_rc=0 step_rem=0 kill_after=0
+    local -a timeout_prefix=()
+    for scan_dir in "${direct_roots[@]}"; do
+        [[ -n "$scan_dir" && -d "$scan_dir" && ! -L "$scan_dir" ]] || continue
+        effective_roots+=("$scan_dir")
+    done
+
+    for ww_root in "${ww_search_roots[@]}"; do
+        [[ -n "$ww_root" && -d "$ww_root" && ! -L "$ww_root" ]] || continue
+        step_rem=$(( scan_deadline - $(date +%s) ))
+        if (( step_rem <= 0 )); then
+            print_error "Orphan-file scan for newly created build user '${target_user}' (UID ${new_uid}) timed out after ${scan_timeout}s; failing closed."
+            return 2
+        fi
+        timeout_prefix=()
+        if command -v timeout >/dev/null 2>&1; then
+            kill_after=10
+            (( step_rem < kill_after )) && kill_after="$step_rem"
+            timeout_prefix=(timeout --foreground --kill-after="$kill_after" "$step_rem")
+        fi
+        find_rc=0
+        ww_out="$("${timeout_prefix[@]}" find -P "$ww_root" -xdev "${container_prune[@]}" -o -type d -perm -0002 -print 2>/dev/null)" || find_rc=$?
+        if (( find_rc == 124 || find_rc == 137 )); then
+            print_error "Orphan-file scan for newly created build user '${target_user}' (UID ${new_uid}) timed out after ${scan_timeout}s while discovering world-writable directories under '${ww_root}'; failing closed."
+            return 2
+        fi
+        while IFS= read -r ww_dir; do
+            [[ -n "$ww_dir" && -d "$ww_dir" && ! -L "$ww_dir" ]] || continue
+            effective_roots+=("$ww_dir")
+        done <<< "$ww_out"
+    done
+
+    local orphan=""
+    for scan_dir in "${effective_roots[@]}"; do
+        [[ -n "$scan_dir" && -d "$scan_dir" && ! -L "$scan_dir" ]] || continue
+        step_rem=$(( scan_deadline - $(date +%s) ))
+        if (( step_rem <= 0 )); then
+            print_error "Orphan-file scan for newly created build user '${target_user}' (UID ${new_uid}) timed out after ${scan_timeout}s; failing closed."
+            return 2
+        fi
+        timeout_prefix=()
+        if command -v timeout >/dev/null 2>&1; then
+            kill_after=10
+            (( step_rem < kill_after )) && kill_after="$step_rem"
+            timeout_prefix=(timeout --foreground --kill-after="$kill_after" "$step_rem")
+        fi
+        find_rc=0
+        orphan="$("${timeout_prefix[@]}" find -P "$scan_dir" -mindepth 1 -xdev "${container_prune[@]}" -o -uid "$new_uid" -print -quit 2>/dev/null)" || find_rc=$?
+        if (( find_rc == 124 || find_rc == 137 )); then
+            print_error "Orphan-file scan for newly created build user '${target_user}' (UID ${new_uid}) timed out after ${scan_timeout}s while scanning '${scan_dir}'; failing closed."
+            return 2
+        fi
+        if [[ -n "$orphan" ]]; then
+            ORPHAN_FOUND_PATH="$orphan"
+            return 1
+        fi
+    done
+    return 0
 }
 
 ensure_throwaway_build_user() {
@@ -866,29 +1465,104 @@ ensure_throwaway_build_user() {
             print_error "Refusing to reuse non-throwaway existing account '${BUILD_USER}' (home=${home_dir:-unknown}, shell=${shell_path:-unknown})."
             return 1
         fi
-        kill_build_user_processes "$BUILD_USER"
+        if ! kill_build_user_processes "$BUILD_USER"; then
+            print_error "Refusing to reuse existing throwaway build user '${BUILD_USER}': processes survived SIGKILL."
+            return 1
+        fi
+        cleanup_build_user_persistence "$BUILD_USER" "$VERIFIED_BUILD_UID"
+        sweep_build_user_temp_files "$BUILD_USER"
         BUILD_USER_OWNED=1
         return 0
     fi
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$BUILD_USER" 2>/dev/null || \
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /bin/false "$BUILD_USER"
-    BUILD_USER_OWNED=1
+    if ! resolve_verified_build_user_uid "$BUILD_USER"; then
+        userdel "$BUILD_USER" >/dev/null 2>&1 || true
+        if getent group "$BUILD_GROUP" >/dev/null 2>&1; then
+            groupdel "$BUILD_GROUP" >/dev/null 2>&1 || true
+        fi
+        print_error "Failed to verify numeric UID of newly created throwaway build user '${BUILD_USER}'."
+        return 1
+    fi
+    local orphan_rc=0
+    check_fresh_build_uid_has_no_orphans "$BUILD_USER" "$VERIFIED_BUILD_UID" || orphan_rc=$?
+    if (( orphan_rc == 0 )); then
+        BUILD_USER_OWNED=1
+        return 0
+    fi
+    local first_uid="$VERIFIED_BUILD_UID" first_orphan="${ORPHAN_FOUND_PATH:-}"
+    userdel "$BUILD_USER" >/dev/null 2>&1 || true
+    if getent group "$BUILD_GROUP" >/dev/null 2>&1; then
+        groupdel "$BUILD_GROUP" >/dev/null 2>&1 || true
+    fi
+    BUILD_USER_OWNED=0
+    if (( orphan_rc != 1 )); then
+        return 1
+    fi
+
+    # First fresh UID hit a pre-existing orphan: retry ONCE with the next free system UID.
+    local retry_uid=""
+    retry_uid="$(_find_next_free_system_uid "$first_uid" || true)"
+    if [[ ! "$retry_uid" =~ ^[1-9][0-9]*$ ]]; then
+        print_error "Refusing newly created throwaway build user '${BUILD_USER}' (UID ${first_uid}): pre-existing orphaned file owned by UID ${first_uid} found at '${first_orphan}', and no free system UID was available to retry. Remove or chown '${first_orphan}' (or reserve UID ${first_uid} in /etc/passwd) before retrying."
+        return 1
+    fi
+    if ! {
+        useradd --system --uid "$retry_uid" --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$BUILD_USER" 2>/dev/null || \
+        useradd --system --uid "$retry_uid" --user-group --no-create-home --home-dir /nonexistent --shell /bin/false "$BUILD_USER"
+    }; then
+        print_error "Failed to create throwaway build user '${BUILD_USER}' with retry UID ${retry_uid} after UID ${first_uid} hit orphan '${first_orphan}'. Remove or chown '${first_orphan}' before retrying."
+        return 1
+    fi
+    if ! resolve_verified_build_user_uid "$BUILD_USER" || [[ "$VERIFIED_BUILD_UID" != "$retry_uid" ]]; then
+        userdel "$BUILD_USER" >/dev/null 2>&1 || true
+        if getent group "$BUILD_GROUP" >/dev/null 2>&1; then
+            groupdel "$BUILD_GROUP" >/dev/null 2>&1 || true
+        fi
+        print_error "Failed to verify retry UID ${retry_uid} for newly created throwaway build user '${BUILD_USER}'."
+        return 1
+    fi
+    orphan_rc=0
+    check_fresh_build_uid_has_no_orphans "$BUILD_USER" "$VERIFIED_BUILD_UID" || orphan_rc=$?
+    if (( orphan_rc == 0 )); then
+        print_warn "Fresh throwaway build UID ${first_uid} had pre-existing orphan '${first_orphan}'; switched to clean system UID ${VERIFIED_BUILD_UID}."
+        BUILD_USER_OWNED=1
+        return 0
+    fi
+    local second_orphan="${ORPHAN_FOUND_PATH:-}"
+    userdel "$BUILD_USER" >/dev/null 2>&1 || true
+    if getent group "$BUILD_GROUP" >/dev/null 2>&1; then
+        groupdel "$BUILD_GROUP" >/dev/null 2>&1 || true
+    fi
+    BUILD_USER_OWNED=0
+    if (( orphan_rc == 1 )); then
+        print_error "Refusing newly created throwaway build user '${BUILD_USER}' after retry: pre-existing orphaned files found for UID ${first_uid} ('${first_orphan}') and retry UID ${retry_uid} ('${second_orphan}'). Remove or chown the orphaned paths (or reserve those UIDs in /etc/passwd) before retrying."
+    fi
+    return 1
 }
 
 cleanup_throwaway_build_resources() {
+    local kill_failed=0
     if [[ "${BUILD_USER_OWNED:-0}" -eq 1 ]]; then
-        kill_build_user_processes "$BUILD_USER"
-        if command -v crontab >/dev/null 2>&1; then
-            crontab -r -u "$BUILD_USER" >/dev/null 2>&1 || true
+        if kill_build_user_processes "$BUILD_USER"; then
+            cleanup_build_user_persistence "$BUILD_USER" "${VERIFIED_BUILD_UID:-}"
+            sweep_build_user_temp_files "$BUILD_USER"
+        else
+            kill_failed=1
         fi
-        sweep_build_user_temp_files "$BUILD_USER"
     fi
     if [[ -n "${UNPRIV_BUILD_ROOT:-}" && -e "$UNPRIV_BUILD_ROOT" ]]; then
-        rm -rf -- "$UNPRIV_BUILD_ROOT"
+        rm -rf -- "$UNPRIV_BUILD_ROOT" || true
     fi
     UNPRIV_BUILD_ROOT=""
     if [[ "${BUILD_USER_OWNED:-0}" -eq 1 ]]; then
-        kill_build_user_processes "$BUILD_USER"
+        if (( kill_failed == 0 )) && ! kill_build_user_processes "$BUILD_USER"; then
+            kill_failed=1
+        fi
+        if (( kill_failed == 1 )); then
+            print_warn "Skipping userdel/groupdel for '${BUILD_USER}' because processes survived SIGKILL; manual cleanup required."
+            return 1
+        fi
         if id -u "$BUILD_USER" >/dev/null 2>&1; then
             if ! userdel "$BUILD_USER" >/dev/null 2>&1; then
                 print_warn "Failed to remove throwaway build user '${BUILD_USER}'; manual cleanup may be required."
@@ -899,6 +1573,7 @@ cleanup_throwaway_build_resources() {
         fi
         BUILD_USER_OWNED=0
     fi
+    return 0
 }
 
 require_changedetection_listener_owned() {
@@ -995,11 +1670,112 @@ PYEOF
     return 0
 }
 
-# Snapshot JSON datastore files, secret.txt, directory metadata, <uuid>/history.txt (bounded),
-# and existing <uuid>/ and changedetection-*.json names (never bulk watch snapshot payloads).
+# Pre-compute total snapshot size and check headroom on the backup filesystem BEFORE stage_app_archive
+# stops the service or swaps /opt (no 16 MB cap on history.txt; rejects symlinks/hardlinks early).
+precheck_changedetection_snapshot_headroom() {
+    local data_dir="$1" backup_parent_dir="$2"
+    local test_avail_bytes=""
+    if _af_changedetection_is_nonroot_test_harness && [[ "${AF_CHANGEDETECTION_TEST_AVAIL_BYTES:-}" =~ ^[0-9]+$ ]]; then
+        test_avail_bytes="$AF_CHANGEDETECTION_TEST_AVAIL_BYTES"
+    fi
+    local py_err=""
+    if ! py_err="$(LC_ALL=C python3 -I - "$data_dir" "$backup_parent_dir" "$test_avail_bytes" 2>&1 <<'PYEOF'
+import errno, os, pathlib, re, stat, sys
+
+data_dir, backup_parent, test_avail_s = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3]
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+MIN_DISK_HEADROOM = 64 * 1024 * 1024
+UUID_DIR_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+p = pathlib.PurePosixPath(data_dir)
+if not p.is_absolute() or ".." in p.parts:
+    raise SystemExit("Invalid data_dir path")
+
+cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+try:
+    for comp in p.parts[1:]:
+        try:
+            nxt = os.open(comp, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cur_fd)
+        except FileNotFoundError:
+            raise SystemExit(0)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SystemExit(f"Refusing symlink or non-directory in data_dir: {data_dir}")
+            raise
+        os.close(cur_fd)
+        cur_fd = nxt
+    data_fd = cur_fd
+    cur_fd = -1
+finally:
+    if cur_fd != -1:
+        os.close(cur_fd)
+
+total_bytes = 0
+
+def stat_regular_size(dir_fd, leaf, rel_path):
+    try:
+        rfd = os.open(leaf, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SystemExit(f"Refusing symlinked datastore file: {rel_path}")
+        raise
+    try:
+        st = os.fstat(rfd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(f"Refusing non-regular or hardlinked datastore file: {rel_path}")
+        return st.st_size
+    finally:
+        os.close(rfd)
+
+try:
+    for top_name in ("changedetection.json", "secret.txt", "proxies.json", "url-watches.json", "removepassword.lock"):
+        total_bytes += stat_regular_size(data_fd, top_name, top_name)
+    for entry_name in sorted(os.listdir(data_fd)):
+        if not UUID_DIR_RE.fullmatch(entry_name):
+            continue
+        try:
+            sub_fd = os.open(entry_name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=data_fd)
+        except OSError:
+            continue
+        try:
+            for meta_name in ("watch.json", "tag.json", "history.txt"):
+                total_bytes += stat_regular_size(sub_fd, meta_name, f"{entry_name}/{meta_name}")
+        finally:
+            os.close(sub_fd)
+finally:
+    os.close(data_fd)
+
+if test_avail_s.isdigit():
+    avail = int(test_avail_s, 10)
+else:
+    check_path = backup_parent
+    while not os.path.exists(check_path) and check_path != "/":
+        check_path = os.path.dirname(check_path)
+    stvfs = os.statvfs(check_path)
+    avail = stvfs.f_bavail * stvfs.f_frsize
+
+if total_bytes + MIN_DISK_HEADROOM > avail:
+    raise SystemExit(
+        f"Insufficient disk space before staging to snapshot datastore metadata/history "
+        f"({total_bytes} bytes needed + {MIN_DISK_HEADROOM} bytes headroom, {avail} bytes available)"
+    )
+PYEOF
+    )"; then
+        print_error "${py_err:-Insufficient disk space for datastore snapshot before staging.}"
+        return 1
+    fi
+}
+
+# Snapshot JSON datastore files, secret.txt, removepassword.lock, directory metadata, <uuid>/history.txt
+# (uncapped streamed copy with disk-space check), and existing <uuid>/, changedetection-*.json, and
+# before-update-*.tar.gz names (never bulk watch snapshot payloads).
 # Uses O_NOFOLLOW + single-link regular-file checks + streamed copies so symlinks/hardlinks
-# inside the service-writable data directory are never followed and large legacy url-watches.json
-# files are copied safely with a disk-space check instead of an arbitrary 32 MB cap.
+# inside the service-writable data directory are never followed.
 snapshot_changedetection_datastore_json() {
     local data_dir="$1" snap_dir="$2"
     LC_ALL=C python3 -I - "$data_dir" "$snap_dir" <<'PYEOF'
@@ -1011,10 +1787,10 @@ O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 MAX_META_FILE = 32 * 1024 * 1024
-MAX_HISTORY_TXT_FILE = 16 * 1024 * 1024
 MIN_DISK_HEADROOM = 64 * 1024 * 1024
 UUID_DIR_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 VER_BACKUP_RE = re.compile(r"^changedetection-.+\.json$")
+BEFORE_UPDATE_RE = re.compile(r"^before-update-.+\.tar\.gz$")
 
 os.makedirs(snap_dir, mode=0o700, exist_ok=True)
 os.chmod(snap_dir, 0o700)
@@ -1031,7 +1807,7 @@ try:
         except FileNotFoundError:
             manifest_fd = os.open(os.path.join(snap_dir, "manifest.json"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
             with os.fdopen(manifest_fd, "w", encoding="utf-8") as mf:
-                json.dump({"existed": False, "files": [], "uuid_dirs": [], "version_backups": []}, mf)
+                json.dump({"existed": False, "files": [], "uuid_dirs": [], "version_backups": [], "before_update_archives": []}, mf)
                 mf.flush()
                 os.fsync(mf.fileno())
             raise SystemExit(0)
@@ -1050,6 +1826,7 @@ finally:
 files_manifest = []
 uuid_dirs_manifest = []
 version_backups = []
+before_update_archives = []
 
 def check_snap_disk_space(required_bytes, rel_path):
     stvfs = os.statvfs(snap_dir)
@@ -1122,6 +1899,7 @@ try:
     }
     copy_regular_file(data_fd, "secret.txt", "secret.txt", MAX_META_FILE)
     copy_regular_file(data_fd, "proxies.json", "proxies.json", MAX_META_FILE)
+    copy_regular_file(data_fd, "removepassword.lock", "removepassword.lock", MAX_META_FILE)
     # Legacy url-watches.json can legitimately exceed 32 MB on large instances; stream-copy with disk check.
     copy_regular_file(data_fd, "url-watches.json", "url-watches.json", None)
     for entry_name in sorted(os.listdir(data_fd)):
@@ -1130,6 +1908,14 @@ try:
                 vst = os.lstat(entry_name, dir_fd=data_fd)
                 if stat.S_ISREG(vst.st_mode):
                     version_backups.append(entry_name)
+            except OSError:
+                pass
+            continue
+        if BEFORE_UPDATE_RE.fullmatch(entry_name):
+            try:
+                bst = os.lstat(entry_name, dir_fd=data_fd)
+                if stat.S_ISREG(bst.st_mode):
+                    before_update_archives.append(entry_name)
             except OSError:
                 pass
             continue
@@ -1149,7 +1935,8 @@ try:
             })
             for meta_name in ("watch.json", "tag.json"):
                 copy_regular_file(sub_fd, f"{entry_name}/{meta_name}", meta_name, MAX_META_FILE)
-            copy_regular_file(sub_fd, f"{entry_name}/history.txt", "history.txt", MAX_HISTORY_TXT_FILE)
+            # Large watches can have >16 MB history.txt; stream-copy uncapped with statvfs headroom check.
+            copy_regular_file(sub_fd, f"{entry_name}/history.txt", "history.txt", None)
         finally:
             os.close(sub_fd)
 finally:
@@ -1163,6 +1950,7 @@ with os.fdopen(manifest_fd, "w", encoding="utf-8") as mf:
         "files": files_manifest,
         "uuid_dirs": uuid_dirs_manifest,
         "version_backups": version_backups,
+        "before_update_archives": before_update_archives,
     }, mf, indent=2)
     mf.flush()
     os.fsync(mf.fileno())
@@ -1181,6 +1969,7 @@ O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 UUID_DIR_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 VER_BACKUP_RE = re.compile(r"^changedetection-.+\.json$")
+BEFORE_UPDATE_RE = re.compile(r"^before-update-.+\.tar\.gz$")
 
 with open(os.path.join(snap_dir, "manifest.json"), "r", encoding="utf-8") as mf:
     manifest = json.load(mf)
@@ -1237,6 +2026,7 @@ if manifest.get("existed") is False:
 recorded = {entry["rel_path"]: entry for entry in manifest.get("files", [])}
 recorded_uuid_dirs = {entry["name"]: entry for entry in manifest.get("uuid_dirs", [])}
 recorded_ver_backups = set(manifest.get("version_backups", []))
+recorded_before_updates = set(manifest.get("before_update_archives", []))
 dir_meta = manifest.get("dir_meta") or {}
 
 cur_fd = os.open("/", os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -1273,19 +2063,24 @@ try:
     if "mode" in dir_meta:
         os.fchmod(data_fd, int(dir_meta["mode"]))
 
-    # Remove top-level secret.txt / url-watches.json / proxies.json if they did not exist before.
-    for top_name in ("secret.txt", "url-watches.json", "proxies.json"):
+    # Remove top-level secret.txt / url-watches.json / proxies.json / removepassword.lock if they did not exist before.
+    for top_name in ("secret.txt", "url-watches.json", "proxies.json", "removepassword.lock"):
         if top_name not in recorded:
             with contextlib.suppress(FileNotFoundError):
                 st = os.lstat(top_name, dir_fd=data_fd)
                 if stat.S_ISREG(st.st_mode):
                     os.unlink(top_name, dir_fd=data_fd)
 
-    # Remove newly created <uuid>/ watch dirs, changedetection-*.json backups, and .af-seed.* dirs.
+    # Remove newly created <uuid>/ watch dirs, changedetection-*.json backups, before-update-*.tar.gz archives, and .af-seed.* dirs.
     for entry_name in list(os.listdir(data_fd)):
         if entry_name.startswith(".af-seed."):
             rmtree_nofollow_at(data_fd, entry_name)
         elif VER_BACKUP_RE.fullmatch(entry_name) and entry_name not in recorded_ver_backups:
+            with contextlib.suppress(FileNotFoundError):
+                st = os.lstat(entry_name, dir_fd=data_fd)
+                if stat.S_ISREG(st.st_mode):
+                    os.unlink(entry_name, dir_fd=data_fd)
+        elif BEFORE_UPDATE_RE.fullmatch(entry_name) and entry_name not in recorded_before_updates:
             with contextlib.suppress(FileNotFoundError):
                 st = os.lstat(entry_name, dir_fd=data_fd)
                 if stat.S_ISREG(st.st_mode):
@@ -1384,9 +2179,10 @@ pypi_budget_remaining_secs() {
 # Fetch PyPI JSON for a pinned wheel-only build tool and emit "<sha256>\t<url>\t<filename>".
 fetch_pinned_pypi_wheel_digest() {
     local pkg_name="$1" pkg_ver="$2" json_out="$3"
-    local pypi_url=""
+    local pypi_url="" req_budget=""
+    req_budget="$(cd_compute_prestage_step_timeout "build-tool PyPI metadata fetch (${pkg_name}==${pkg_ver})" 30 5)" || return 1
     pypi_url="https://pypi.org/pypi/${pkg_name}/${pkg_ver}/json"
-    if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-max-time "$req_budget" --connect-timeout 10 --max-time "$req_budget" \
         -o "$json_out" "$pypi_url" 2>/dev/null || [[ ! -s "$json_out" ]]; then
         print_error "Failed to fetch PyPI JSON metadata for build backend ${pkg_name}==${pkg_ver} from ${pypi_url}."
         return 1
@@ -1456,8 +2252,12 @@ PYEOF
 # and strict sdist allowlist.
 parse_and_validate_pip_report() {
     local report_json="$1" out_tsv="$2" allowed_sdists="$3" req_pkg="$4" req_ver="$5" build_user="$6"
+    local test_expected_uid=""
+    if _af_changedetection_is_nonroot_test_harness && [[ "${AF_CHANGEDETECTION_TEST_EXPECTED_BUILD_UID:-}" =~ ^[0-9]+$ ]]; then
+        test_expected_uid="$AF_CHANGEDETECTION_TEST_EXPECTED_BUILD_UID"
+    fi
     local py_err=""
-    if ! py_err="$(LC_ALL=C python3 -I - "$report_json" "$out_tsv" "$allowed_sdists" "$req_pkg" "$req_ver" "$build_user" 2>&1 <<'PYEOF'
+    if ! py_err="$(LC_ALL=C python3 -I - "$report_json" "$out_tsv" "$allowed_sdists" "$req_pkg" "$req_ver" "$build_user" "$test_expected_uid" 2>&1 <<'PYEOF'
 import json, os, pathlib, pwd, re, stat, sys
 from urllib.parse import unquote, urlparse
 
@@ -1467,6 +2267,7 @@ allowed_raw = sys.argv[3].strip()
 req_pkg = sys.argv[4].strip()
 req_ver = sys.argv[5].strip()
 build_user = sys.argv[6].strip()
+test_expected_uid_s = sys.argv[7].strip()
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -1474,7 +2275,13 @@ O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 MAX_BYTES = 16 * 1024 * 1024
 
 is_root = os.geteuid() == 0
-expected_build_uid = pwd.getpwnam(build_user).pw_uid if is_root else os.geteuid()
+enforce_owner = is_root or bool(test_expected_uid_s)
+if is_root:
+    expected_build_uid = pwd.getpwnam(build_user).pw_uid
+elif test_expected_uid_s:
+    expected_build_uid = int(test_expected_uid_s, 10)
+else:
+    expected_build_uid = os.geteuid()
 
 def norm(n):
     return re.sub(r"[-_.]+", "-", n).lower()
@@ -1501,7 +2308,7 @@ try:
         raise SystemExit("Unsafe or empty pip resolution report")
     if st.st_size > MAX_BYTES:
         raise SystemExit(f"pip resolution report exceeds size limit ({st.st_size} bytes > {MAX_BYTES})")
-    if is_root and st.st_uid != expected_build_uid:
+    if enforce_owner and st.st_uid != expected_build_uid:
         raise SystemExit(f"pip resolution report has unexpected owner uid {st.st_uid} (expected {expected_build_uid})")
     chunks = []
     total = 0
@@ -1597,22 +2404,25 @@ PYEOF
 }
 
 # Verify a resolved artifact against official PyPI JSON metadata and emit "<sha256>\t<url>".
+# Optionally records any non-yanked release versions from data["releases"] into releases_out.
 verify_resolved_artifact_on_pypi() {
-    local pkg_name="$1" pkg_ver="$2" pkg_file="$3" report_sha="$4" json_out="$5"
-    local rem_secs req_max_time pypi_url py_out=""
+    local pkg_name="$1" pkg_ver="$2" pkg_file="$3" report_sha="$4" json_out="$5" releases_out="${6:-}"
+    local rem_secs global_rem req_max_time pypi_url py_out=""
     rem_secs="$(pypi_budget_remaining_secs)" || return 1
+    global_rem="$(cd_compute_prestage_step_timeout "PyPI artifact verification (${pkg_name}==${pkg_ver})" 30 1)" || return 1
     req_max_time=30
     (( rem_secs < req_max_time )) && req_max_time="$rem_secs"
+    (( global_rem < req_max_time )) && req_max_time="$global_rem"
     pypi_url="https://pypi.org/pypi/${pkg_name}/${pkg_ver}/json"
-    if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time "$req_max_time" \
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-max-time "$req_max_time" --connect-timeout 10 --max-time "$req_max_time" \
         -o "$json_out" "$pypi_url" 2>/dev/null || [[ ! -s "$json_out" ]]; then
         print_error "Failed to fetch PyPI JSON metadata for ${pkg_name}==${pkg_ver} from ${pypi_url}."
         return 1
     fi
-    if ! py_out="$(LC_ALL=C python3 -I - "$json_out" "$pkg_name" "$pkg_ver" "$pkg_file" "$report_sha" 2>&1 <<'PYEOF'
+    if ! py_out="$(LC_ALL=C python3 -I - "$json_out" "$pkg_name" "$pkg_ver" "$pkg_file" "$report_sha" "$releases_out" 2>&1 <<'PYEOF'
 import json, os, re, stat, sys
 
-json_path, name, version, dist_filename, report_sha = sys.argv[1:6]
+json_path, name, version, dist_filename, report_sha, releases_out = sys.argv[1:7]
 MAX_JSON_BYTES = 16 * 1024 * 1024
 fd = os.open(json_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
 try:
@@ -1666,6 +2476,21 @@ if not matched_sha:
 if report_sha and matched_sha != report_sha:
     raise SystemExit(f"SHA-256 mismatch between pip report and PyPI JSON for {dist_filename}: {report_sha} != {matched_sha}")
 
+if releases_out and isinstance(data.get("releases"), dict):
+    non_yanked = []
+    for rver, rfiles in data["releases"].items():
+        if not isinstance(rver, str) or not isinstance(rfiles, list) or not rfiles:
+            continue
+        if any(isinstance(rf, dict) and rf.get("yanked") is not True for rf in rfiles):
+            non_yanked.append(rver.strip())
+    if non_yanked:
+        nkey = re.sub(r"[-_.]+", "-", name.strip()).lower()
+        rfd = os.open(releases_out, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+        try:
+            os.write(rfd, f"{nkey}\t{','.join(sorted(set(non_yanked)))}\n".encode("utf-8"))
+        finally:
+            os.close(rfd)
+
 print(f"{matched_sha}\t{matched_url}")
 PYEOF
     )"; then
@@ -1673,6 +2498,108 @@ PYEOF
         return 1
     fi
     printf '%s\n' "$py_out"
+}
+
+# Fetch /pypi/<name>/json for resolved pre-release packages that lacked a "releases" map in
+# their versioned JSON, so static graph validation can apply pip's pre-release fallback rule.
+fetch_pypi_releases_for_prereleases() {
+    local manifest_tsv="$1" releases_tsv="$2" tmp_json="$3"
+    local prerelease_pkgs=""
+    prerelease_pkgs="$(LC_ALL=C python3 -I - "$manifest_tsv" "$releases_tsv" <<'PYEOF'
+import os, re, sys
+
+manifest_tsv, releases_tsv = sys.argv[1:3]
+PEP440_PRE_RE = re.compile(
+    r"^(?:[0-9]+!)?[0-9]+(?:\.[0-9]+)*"
+    r"(?:(?P<pre>[-_.]?(?:alpha|beta|preview|pre|rc|a|b|c)[-_.]?[0-9]*)"
+    r"|(?:[-_.]?(?:post|rev|r)[-_.]?[0-9]*|-[0-9]+)?"
+    r"(?P<dev>[-_.]?dev[-_.]?[0-9]*))",
+    re.IGNORECASE,
+)
+def norm(n):
+    return re.sub(r"[-_.]+", "-", n.strip()).lower()
+
+have = set()
+if os.path.isfile(releases_tsv):
+    with open(releases_tsv, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if "\t" in line:
+                have.add(line.split("\t", 1)[0].strip())
+
+with open(manifest_tsv, "r", encoding="utf-8") as fh:
+    for line in fh:
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 2:
+            continue
+        name, ver = parts[0].strip(), parts[1].strip()
+        nkey = norm(name)
+        if nkey in have:
+            continue
+        v = ver[1:] if ver.startswith(("v", "V")) else ver
+        m = PEP440_PRE_RE.match(v)
+        if m and (m.group("pre") or m.group("dev")):
+            print(name)
+            have.add(nkey)
+PYEOF
+    )" || return 0
+    [[ -n "$prerelease_pkgs" ]] || return 0
+
+    local pkg_name="" rem_secs="" global_rem="" req_max_time=30
+    while IFS= read -r pkg_name; do
+        [[ -n "$pkg_name" ]] || continue
+        rem_secs="$(pypi_budget_remaining_secs 2>/dev/null || true)"
+        global_rem="$(cd_compute_prestage_step_timeout "PyPI release index lookup (${pkg_name})" 30 1 2>/dev/null || true)"
+        [[ "$rem_secs" =~ ^[1-9][0-9]*$ && "$global_rem" =~ ^[1-9][0-9]*$ ]] || break
+        req_max_time=30
+        (( rem_secs < req_max_time )) && req_max_time="$rem_secs"
+        (( global_rem < req_max_time )) && req_max_time="$global_rem"
+        rm -f -- "$tmp_json"
+        if curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --retry-max-time "$req_max_time" --connect-timeout 10 --max-time "$req_max_time" \
+            -o "$tmp_json" "https://pypi.org/pypi/${pkg_name}/json" 2>/dev/null && [[ -s "$tmp_json" ]]; then
+            LC_ALL=C python3 -I - "$tmp_json" "$pkg_name" "$releases_tsv" <<'PYEOF' 2>/dev/null || true
+import json, os, re, stat, sys
+
+json_path, name, releases_out = sys.argv[1:4]
+MAX_JSON_BYTES = 16 * 1024 * 1024
+fd = os.open(json_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size <= 0 or st.st_size > MAX_JSON_BYTES:
+        raise SystemExit(0)
+    chunks = []
+    total = 0
+    while True:
+        c = os.read(fd, 65536)
+        if not c:
+            break
+        total += len(c)
+        if total > MAX_JSON_BYTES:
+            raise SystemExit(0)
+        chunks.append(c)
+    data = json.loads(b"".join(chunks).decode("utf-8"))
+finally:
+    os.close(fd)
+
+releases = data.get("releases")
+if not isinstance(releases, dict):
+    raise SystemExit(0)
+non_yanked = []
+for rver, rfiles in releases.items():
+    if not isinstance(rver, str) or not isinstance(rfiles, list) or not rfiles:
+        continue
+    if any(isinstance(rf, dict) and rf.get("yanked") is not True for rf in rfiles):
+        non_yanked.append(rver.strip())
+if non_yanked:
+    nkey = re.sub(r"[-_.]+", "-", name.strip()).lower()
+    rfd = os.open(releases_out, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        os.write(rfd, f"{nkey}\t{','.join(sorted(set(non_yanked)))}\n".encode("utf-8"))
+    finally:
+        os.close(rfd)
+PYEOF
+        fi
+        rm -f -- "$tmp_json"
+    done <<< "$prerelease_pkgs"
 }
 
 # Verify a local regular file's SHA-256 digest using O_NOFOLLOW with bounded streamed hashing.
@@ -1790,9 +2717,9 @@ PYEOF
 # - Refuses any package in the pip report not reachable from changedetection.io==<ver> (extra packages,
 #   unrequested extras, or non-matching markers).
 validate_resolved_dependency_graph() {
-    local wheel_dir="$1" sdist_dir="$2" manifest_tsv="$3" req_pkg="$4" req_ver="$5"
+    local wheel_dir="$1" sdist_dir="$2" manifest_tsv="$3" req_pkg="$4" req_ver="$5" releases_tsv="${6:-}"
     local py_err=""
-    if ! py_err="$(LC_ALL=C python3 -I - "$wheel_dir" "$sdist_dir" "$manifest_tsv" "$req_pkg" "$req_ver" 2>&1 <<'PYEOF'
+    if ! py_err="$(LC_ALL=C python3 -I - "$wheel_dir" "$sdist_dir" "$manifest_tsv" "$req_pkg" "$req_ver" "$releases_tsv" 2>&1 <<'PYEOF'
 import email.parser
 import hashlib
 import io
@@ -1805,7 +2732,7 @@ import tarfile
 import tomllib
 import zipfile
 
-wheel_dir, sdist_dir, manifest_tsv, req_pkg, req_ver = sys.argv[1:6]
+wheel_dir, sdist_dir, manifest_tsv, req_pkg, req_ver, releases_tsv = sys.argv[1:7]
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -1856,6 +2783,7 @@ ENV_ALIASES = {
     "platform.version": "platform_version",
 }
 VERSION_VARS = {"python_version", "python_full_version", "implementation_version"}
+OPTIONAL_VERSION_VARS = {"platform_release", "platform_version"}
 
 PEP440_RE = re.compile(
     r"^(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
@@ -1866,13 +2794,16 @@ PEP440_RE = re.compile(
     re.IGNORECASE,
 )
 
-def parse_pep440(raw):
+def parse_pep440_parts(raw):
     s = raw.strip()
+    if s.startswith(("v", "V")):
+        s = s[1:]
     m = PEP440_RE.fullmatch(s)
     if not m:
         raise ValueError(f"Invalid PEP 440 version: {raw!r}")
     epoch = int(m.group("epoch") or 0)
-    release = tuple(int(p) for p in m.group("release").split("."))
+    raw_release = tuple(int(p) for p in m.group("release").split("."))
+    release = raw_release
     while len(release) > 1 and release[-1] == 0:
         release = release[:-1]
     pre = None
@@ -1887,7 +2818,10 @@ def parse_pep440(raw):
     dev = None
     if m.group("dev"):
         dev = int(m.group("dev_n") or 0)
-    # Sort key per PEP 440
+    local = None
+    if m.group("local"):
+        local = tuple((0, int(seg)) if seg.isdigit() else (1, seg.lower()) for seg in re.split(r"[-_.]", m.group("local")))
+    # Sort key per PEP 440 (public part)
     if pre is None and post is None and dev is not None:
         pre_key = (-1, "", 0)
     elif pre is None:
@@ -1896,7 +2830,24 @@ def parse_pep440(raw):
         pre_key = (0, pre[0], pre[1])
     post_key = (0, 0) if post is None else (1, post)
     dev_key = (1, 0) if dev is None else (0, dev)
-    return (epoch, release, pre_key, post_key, dev_key)
+    public_key = (epoch, release, pre_key, post_key, dev_key)
+    full_key = (public_key, (0, ()) if local is None else (1, local))
+    is_prerelease = (pre is not None) or (dev is not None)
+    return {
+        "epoch": epoch,
+        "raw_release": raw_release,
+        "release": release,
+        "pre": pre,
+        "post": post,
+        "dev": dev,
+        "local": local,
+        "public_key": public_key,
+        "full_key": full_key,
+        "is_prerelease": is_prerelease,
+    }
+
+def parse_pep440(raw):
+    return parse_pep440_parts(raw)["public_key"]
 
 def canonical_pep440(raw):
     try:
@@ -1904,39 +2855,130 @@ def canonical_pep440(raw):
     except ValueError:
         return raw.strip().lower()
 
+def _prefix_matches(lhs_parts, rhs_epoch, rhs_prefix):
+    if lhs_parts["epoch"] != rhs_epoch:
+        return False
+    l_rel = lhs_parts["release"]
+    l_pad = l_rel + (0,) * max(0, len(rhs_prefix) - len(l_rel))
+    return l_pad[:len(rhs_prefix)] == rhs_prefix
+
+def _parse_wildcard_spec(rhs_str):
+    s = rhs_str.strip()
+    if not s.endswith(".*"):
+        raise ValueError(f"Not a wildcard specifier: {rhs_str!r}")
+    body = s[:-2]
+    epoch = 0
+    if "!" in body:
+        ep_s, body = body.split("!", 1)
+        if not ep_s.isdigit():
+            raise ValueError(f"Invalid wildcard epoch: {rhs_str!r}")
+        epoch = int(ep_s, 10)
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", body):
+        raise ValueError(f"Invalid wildcard prefix: {rhs_str!r}")
+    return epoch, tuple(int(p) for p in body.split("."))
+
 def compare_versions(lhs_str, op, rhs_str):
+    if op == "<>":
+        op = "!="
     if op == "===":
-        return lhs_str.strip() == rhs_str.strip()
+        return lhs_str.strip().lower() == rhs_str.strip().lower()
     if op in ("==", "!=") and rhs_str.strip().endswith(".*"):
-        prefix = rhs_str.strip()[:-2]
-        l_rel = parse_pep440(lhs_str)[1]
-        r_rel = tuple(int(p) for p in prefix.split("."))
-        l_pad = l_rel + (0,) * max(0, len(r_rel) - len(l_rel))
-        eq = l_pad[:len(r_rel)] == r_rel
+        lp = parse_pep440_parts(lhs_str)
+        r_epoch, r_prefix = _parse_wildcard_spec(rhs_str)
+        eq = _prefix_matches(lp, r_epoch, r_prefix)
         return eq if op == "==" else not eq
-    lv = parse_pep440(lhs_str)
-    rv = parse_pep440(rhs_str)
+    lp = parse_pep440_parts(lhs_str)
+    rp = parse_pep440_parts(rhs_str)
+    # Per PEP 440 & PyPA packaging 26.4 (tests/test_specifiers.py:122-126),
+    # local version identifiers are prohibited on ordered/compatible specifiers.
+    if op in ("<", "<=", ">", ">=", "~=") and rp["local"] is not None:
+        raise ValueError(f"Local version identifier is not permitted with {op!r} specifier: {rhs_str!r}")
+    if rp["local"] is not None:
+        lv, rv = lp["full_key"], rp["full_key"]
+    else:
+        lv, rv = lp["public_key"], rp["public_key"]
     if op == "==":
         return lv == rv
     if op == "!=":
         return lv != rv
     if op == "<":
+        # PEP 440 & PyPA packaging 26.4 (src/packaging/_ranges.py:709-716,
+        # tests/test_specifiers.py:567-579): <V excludes pre-releases of V
+        # (including V.devN, Va1, Va1.post1, Vc1.post1.dev1, and V.postN.devM)
+        # unless V itself is a pre-release.
+        if not rp["is_prerelease"]:
+            if rp["post"] is None:
+                bound = (rp["epoch"], rp["release"], (-1, "", 0), (0, 0), (0, 0))
+            else:
+                bound = (rp["epoch"], rp["release"], (1, "", 0), (1, rp["post"]), (0, 0))
+            return lp["public_key"] < bound
         return lv < rv
     if op == "<=":
         return lv <= rv
     if op == ">":
+        # PEP 440 & PyPA packaging 26.4 (src/packaging/_ranges.py:691-707,
+        # tests/test_specifiers.py:475-486, 555-566):
+        # - Excludes V itself and any local variant V+local (since lv/rv compare public_key,
+        #   V+local has lv == rv -> False, while preserving pre/dev/post so 1.0+local > 1.0rc1
+        #   and 1.0+local > 1.0.dev1 match).
+        # - When V has neither post nor dev segment, excludes every post-release of V
+        #   including dev releases of post-releases (V.postN, V.postN.devM, V.postN+local),
+        #   while allowing releases of a higher phase (e.g. 1.0.post1 > 1.0rc1).
+        if rp["post"] is None and rp["dev"] is None and lp["post"] is not None:
+            if lp["epoch"] == rp["epoch"] and lp["release"] == rp["release"] and lp["pre"] == rp["pre"]:
+                return False
         return lv > rv
     if op == ">=":
         return lv >= rv
     if op == "~=":
-        r_parts = [int(p) for p in rhs_str.strip().split(".") if p.isdigit()]
-        if len(r_parts) < 2:
-            return lv >= rv
-        upper_parts = r_parts[:-1]
-        upper_parts[-1] += 1
-        upper = parse_pep440(".".join(str(x) for x in upper_parts))
-        return lv >= rv and lv < upper
+        raw_rel = rp["raw_release"]
+        if len(raw_rel) < 2:
+            raise ValueError(f"Compatible release operator '~=' requires at least two release segments: {rhs_str!r}")
+        if lv < rv:
+            return False
+        return _prefix_matches(lp, rp["epoch"], raw_rel[:-1])
     raise ValueError(f"Unsupported version operator: {op!r}")
+
+def specifier_clause_allows_prerelease(op, ver_str):
+    if op == "===":
+        return True
+    if op == "!=":
+        return False
+    if ver_str.strip().endswith(".*"):
+        _parse_wildcard_spec(ver_str)
+        return False
+    rp = parse_pep440_parts(ver_str)
+    return bool(rp["is_prerelease"])
+
+def _prerelease_allowed_by_pypi_only_match(cand_ver_str, combined_specs, available_versions):
+    if not available_versions:
+        return False
+    cand_canon = canonical_pep440(cand_ver_str)
+    cand_present = False
+    for rver in available_versions:
+        try:
+            rparts = parse_pep440_parts(rver)
+        except ValueError:
+            continue
+        if rparts["public_key"] == cand_canon:
+            cand_present = True
+        if not rparts["is_prerelease"]:
+            if all(compare_versions(rver, op, ver) for op, ver in combined_specs):
+                # A non-yanked final release satisfies the combined specifier -> refuse pre-release.
+                return False
+    return cand_present
+
+def satisfies_specifiers(cand_ver_str, specifiers, available_versions=None):
+    cand_parts = parse_pep440_parts(cand_ver_str)
+    for op, ver in specifiers:
+        if not compare_versions(cand_ver_str, op, ver):
+            return False
+    if cand_parts["is_prerelease"]:
+        allow_prereleases = any(specifier_clause_allows_prerelease(op, ver) for op, ver in specifiers)
+        if not allow_prereleases:
+            if not _prerelease_allowed_by_pypi_only_match(cand_ver_str, specifiers, available_versions):
+                return False
+    return True
 
 MARKER_TOK_RE = re.compile(
     r"\s*(?:"
@@ -2062,6 +3104,11 @@ def evaluate_marker(expr, active_extra):
             return lhs_val not in rhs_val
         if lhs_var in VERSION_VARS or rhs_var in VERSION_VARS:
             return compare_versions(lhs_val, op, rhs_val)
+        if (lhs_var in OPTIONAL_VERSION_VARS or rhs_var in OPTIONAL_VERSION_VARS) and op != "===":
+            try:
+                return compare_versions(lhs_val, op, rhs_val)
+            except ValueError:
+                pass
         if op in ("==", "==="):
             return lhs_val == rhs_val
         if op in ("!=", "<>"):
@@ -2081,7 +3128,8 @@ def evaluate_marker(expr, active_extra):
         raise ValueError(f"Trailing tokens in marker {expr!r}: {tokens[idx:]!r}")
     return bool(res)
 
-REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?")
+REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?\s*(.*)$")
+SPEC_CLAUSE_RE = re.compile(r"^(===|==|!=|<=|>=|~=|<>|<|>)\s*([^\s,;]+)$")
 
 def parse_requirement(raw):
     req_part, sep, marker_part = raw.partition(";")
@@ -2093,14 +3141,43 @@ def parse_requirement(raw):
         raise ValueError(f"Malformed Requires-Dist entry: {raw!r}")
     dep_name = norm_name(m.group(1))
     extras_raw = m.group(2)
+    rest = (m.group(3) or "").strip()
     extras = []
     if extras_raw is not None:
         for item in extras_raw.split(","):
             s = item.strip()
             if s:
                 extras.append(norm_name(s))
+    specifiers = []
+    if rest:
+        if rest.startswith("@"):
+            raise ValueError(f"Refusing direct URL requirement in static metadata: {raw!r}")
+        if rest.startswith("(") and rest.endswith(")"):
+            rest = rest[1:-1].strip()
+        if rest:
+            for clause in rest.split(","):
+                c = clause.strip()
+                if not c:
+                    continue
+                cm = SPEC_CLAUSE_RE.fullmatch(c)
+                if not cm:
+                    raise ValueError(f"Malformed version specifier {c!r} in requirement {raw!r}")
+                op, ver_str = cm.group(1), cm.group(2)
+                if op == "<>":
+                    op = "!="
+                # Eagerly validate specifier syntax so malformed clauses fail closed.
+                if op != "===":
+                    if op in ("==", "!=") and ver_str.endswith(".*"):
+                        _parse_wildcard_spec(ver_str)
+                    else:
+                        rp = parse_pep440_parts(ver_str)
+                        if op in ("<", "<=", ">", ">=", "~=") and rp["local"] is not None:
+                            raise ValueError(f"Local version identifier is not permitted with {op!r} specifier {c!r} in {raw!r}")
+                        if op == "~=" and len(rp["raw_release"]) < 2:
+                            raise ValueError(f"Invalid compatible release specifier {c!r} in {raw!r}")
+                specifiers.append((op, ver_str))
     marker = marker_part.strip() if sep else ""
-    return dep_name, extras, marker
+    return dep_name, extras, specifiers, marker
 
 def verify_and_read_file_hash(file_path, expected_sha, max_bytes):
     fd = os.open(file_path, os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
@@ -2322,20 +3399,34 @@ for nkey, (name, ver, filename, sha, kind) in resolved.items():
     else:
         raise SystemExit(f"Unknown artifact kind {kind!r} for {name}")
 
-# BFS reachability from (root_norm, None) with no root extras.
+pypi_releases = {}
+if releases_tsv and os.path.isfile(releases_tsv):
+    with open(releases_tsv, "r", encoding="utf-8") as rfh:
+        for line in rfh:
+            line = line.rstrip("\n")
+            if "\t" not in line:
+                continue
+            rpkg, rvers = line.split("\t", 1)
+            pypi_releases[norm_name(rpkg)] = [v.strip() for v in rvers.split(",") if v.strip()]
+
+# BFS reachability, completeness, and combined PEP 440 specifier satisfaction from (root_norm, None).
 reachable = {root_norm}
 visited = {(root_norm, None)}
 queue = [(root_norm, None)]
+pkg_spec_edges = {}
 
 while queue:
     cur_pkg, cur_extra = queue.pop(0)
     for req_str in static_reqs.get(cur_pkg, ()):
-        dep_name, dep_extras, marker_expr = parse_requirement(req_str)
+        dep_name, dep_extras, dep_specs, marker_expr = parse_requirement(req_str)
         if marker_expr:
             if not evaluate_marker(marker_expr, cur_extra):
                 continue
         if dep_name not in resolved:
-            continue
+            raise SystemExit(
+                f"Missing required dependency {dep_name!r} (required by {cur_pkg} via {req_str!r}) in pip resolution report"
+            )
+        pkg_spec_edges.setdefault(dep_name, []).append((cur_pkg, req_str, dep_specs))
         reachable.add(dep_name)
         if (dep_name, None) not in visited:
             visited.add((dep_name, None))
@@ -2344,6 +3435,25 @@ while queue:
             if (dep_name, ex) not in visited:
                 visited.add((dep_name, ex))
                 queue.append((dep_name, ex))
+
+# Validate version clauses across all active parent specifiers for each reachable dependency.
+# Pre-releases are accepted when ANY parent specifier opts in, OR when no non-yanked final
+# release satisfies the combined specifier per PyPI's release list (pip's rule).
+for dep_name, edges in pkg_spec_edges.items():
+    dep_ver = resolved[dep_name][1]
+    combined_specs = []
+    for cur_pkg, req_str, dep_specs in edges:
+        for op, ver in dep_specs:
+            if not compare_versions(dep_ver, op, ver):
+                raise SystemExit(
+                    f"Resolved dependency {dep_name}=={dep_ver} does not satisfy specifier in {req_str!r} (required by {cur_pkg})"
+                )
+        combined_specs.extend(dep_specs)
+    if not satisfies_specifiers(dep_ver, combined_specs, available_versions=pypi_releases.get(dep_name)):
+        first_parent, first_req, _ = edges[0]
+        raise SystemExit(
+            f"Resolved dependency {dep_name}=={dep_ver} does not satisfy specifier in {first_req!r} (required by {first_parent}; unrequested pre-release)"
+        )
 
 unreachable = sorted(set(resolved.keys()) - reachable)
 if unreachable:
@@ -2363,11 +3473,24 @@ PYEOF
 # into root-owned VERIFIED_WHEEL_DIR and print its computed SHA-256.
 import_and_validate_built_wheel() {
     local unpriv_wheel_dir="$1" dst_wheel_dir="$2" root_sdist_path="$3" pkg_name="$4" pkg_ver="$5" build_user="$6"
+    local test_expected_dir_uid="" test_expected_file_uid=""
+    if _af_changedetection_is_nonroot_test_harness; then
+        if [[ "${AF_CHANGEDETECTION_TEST_EXPECTED_BUILD_UID:-}" =~ ^[0-9]+$ ]]; then
+            test_expected_dir_uid="$AF_CHANGEDETECTION_TEST_EXPECTED_BUILD_UID"
+            test_expected_file_uid="$AF_CHANGEDETECTION_TEST_EXPECTED_BUILD_UID"
+        fi
+        if [[ "${AF_CHANGEDETECTION_TEST_EXPECTED_WHEEL_FILE_UID:-}" =~ ^[0-9]+$ ]]; then
+            test_expected_file_uid="$AF_CHANGEDETECTION_TEST_EXPECTED_WHEEL_FILE_UID"
+        fi
+    fi
     local py_out=""
-    if ! py_out="$(LC_ALL=C python3 -I - "$unpriv_wheel_dir" "$dst_wheel_dir" "$root_sdist_path" "$pkg_name" "$pkg_ver" "$build_user" 2>&1 <<'PYEOF'
+    if ! py_out="$(LC_ALL=C python3 -I - "$unpriv_wheel_dir" "$dst_wheel_dir" "$root_sdist_path" "$pkg_name" "$pkg_ver" "$build_user" "$test_expected_dir_uid" "$test_expected_file_uid" 2>&1 <<'PYEOF'
+import base64
 import contextlib
+import csv
 import email.parser
 import hashlib
+import io
 import os
 import pathlib
 import pwd
@@ -2378,7 +3501,7 @@ import sys
 import tarfile
 import zipfile
 
-src_dir, dst_dir, sdist_path, pkg_name, pkg_ver, build_user = sys.argv[1:7]
+src_dir, dst_dir, sdist_path, pkg_name, pkg_ver, build_user, test_dir_uid_s, test_file_uid_s = sys.argv[1:9]
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -2388,7 +3511,13 @@ MAX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 MAX_SDIST_BYTES = 64 * 1024 * 1024
 whl_re = re.compile(r"^[A-Za-z0-9._+-]+\.whl$")
 dist_info_re = re.compile(r"^([A-Za-z0-9._+-]+)-([A-Za-z0-9.+!_-]+)\.dist-info$")
+wheel_ver_re = re.compile(r"^1\.[0-9]+$")
 FORBIDDEN_EXTS = (".pth", ".so", ".pyc", ".pyo", ".pyd", ".dll", ".exe")
+# Strict allowlist matching setuptools 84.2.1 PEP 639 bdist_wheel output for pure-Python packages
+# with no entry points (feedgen 1.0.0, jstyleson 0.0.2). Rejects entry_points.txt and anything else.
+ALLOWED_DIST_INFO_FILES = {"METADATA", "WHEEL", "RECORD", "top_level.txt"}
+ALLOWED_WHEEL_TAGS = {"py3-none-any", "py2-none-any", "py2.py3-none-any"}
+REQUIRED_PY3_TAGS = {"py3-none-any", "py2.py3-none-any"}
 
 ALLOWED_TOP_LEVEL = {
     "feedgen": {"dirs": {"feedgen"}, "files": set()},
@@ -2407,7 +3536,10 @@ if pkg_norm not in ALLOWED_TOP_LEVEL:
 allowed_spec = ALLOWED_TOP_LEVEL[pkg_norm]
 
 is_root = os.geteuid() == 0
-expected_build_uid = pwd.getpwnam(build_user).pw_uid if is_root else os.geteuid()
+enforce_dir_owner = is_root or bool(test_dir_uid_s)
+enforce_file_owner = is_root or bool(test_file_uid_s)
+expected_dir_uid = pwd.getpwnam(build_user).pw_uid if is_root else (int(test_dir_uid_s, 10) if test_dir_uid_s else os.geteuid())
+expected_file_uid = pwd.getpwnam(build_user).pw_uid if is_root else (int(test_file_uid_s, 10) if test_file_uid_s else os.geteuid())
 
 def open_dir_nofollow(abs_path):
     p = pathlib.PurePosixPath(os.path.abspath(abs_path))
@@ -2490,8 +3622,8 @@ tmp_created = False
 
 try:
     src_st = os.fstat(src_fd)
-    if is_root and src_st.st_uid != expected_build_uid:
-        raise SystemExit(f"Built wheel output directory owner mismatch: {src_st.st_uid} != {expected_build_uid}")
+    if enforce_dir_owner and src_st.st_uid != expected_dir_uid:
+        raise SystemExit(f"Built wheel output directory owner mismatch: {src_st.st_uid} != {expected_dir_uid}")
     entries = sorted(os.listdir(src_fd))
     wheels = [e for e in entries if e.endswith(".whl")]
     if len(wheels) != 1:
@@ -2502,6 +3634,9 @@ try:
     parts = whl_name[:-4].split("-")
     if len(parts) not in (5, 6) or norm_dist(parts[0]) != norm_dist(pkg_name) or parts[1] != pkg_ver:
         raise SystemExit(f"Built wheel {whl_name!r} does not match {pkg_name}=={pkg_ver}")
+    py_tag, abi_tag, plat_tag = parts[-3], parts[-2], parts[-1]
+    if py_tag not in ("py3", "py2.py3") or abi_tag != "none" or plat_tag != "any":
+        raise SystemExit(f"Built wheel {whl_name!r} has non-pure-Python filename tags: {py_tag}-{abi_tag}-{plat_tag}")
 
     rfd = os.open(whl_name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=src_fd)
     try:
@@ -2510,8 +3645,8 @@ try:
             raise SystemExit(f"Unsafe or empty built wheel file: {whl_name!r}")
         if st.st_size > MAX_WHEEL_BYTES:
             raise SystemExit(f"Built wheel {whl_name!r} exceeds size limit ({st.st_size} bytes > {MAX_WHEEL_BYTES})")
-        if is_root and st.st_uid != expected_build_uid:
-            raise SystemExit(f"Built wheel {whl_name!r} has unexpected owner uid {st.st_uid} (expected {expected_build_uid})")
+        if enforce_file_owner and st.st_uid != expected_file_uid:
+            raise SystemExit(f"Built wheel {whl_name!r} has unexpected owner uid {st.st_uid} (expected {expected_file_uid})")
 
         wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600, dir_fd=dst_fd)
         tmp_created = True
@@ -2543,10 +3678,27 @@ try:
     sdist_files = load_sdist_files(sdist_path)
 
     seen_names = set()
+    wheel_file_digests = {}
     dist_info_dir = None
     metadata_bytes = None
+    wheel_meta_bytes = None
+    record_bytes = None
     verified_py_count = 0
     total_uncompressed = 0
+
+    def read_bounded(zf_obj, zinfo):
+        global total_uncompressed
+        chunks = []
+        with zf_obj.open(zinfo, "r") as fh:
+            while True:
+                c = fh.read(65536)
+                if not c:
+                    break
+                total_uncompressed += len(c)
+                if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
+                    raise SystemExit("Built wheel exceeds uncompressed size limit")
+                chunks.append(c)
+        return b"".join(chunks)
 
     try:
         with zipfile.ZipFile(tmp_abs, "r") as zf:
@@ -2580,21 +3732,26 @@ try:
                         dist_info_dir = top
                     elif dist_info_dir != top:
                         raise SystemExit(f"Built wheel contains multiple dist-info directories: {dist_info_dir!r}, {top!r}")
-                    if not info.is_dir():
-                        if low_name.endswith(".py") or any(low_name.endswith(ext) for ext in FORBIDDEN_EXTS):
-                            raise SystemExit(f"Built wheel contains forbidden code file inside dist-info: {ename!r}")
-                        if len(segs) == 2 and segs[1] == "METADATA":
-                            chunks = []
-                            with zf.open(info, "r") as fh:
-                                while True:
-                                    c = fh.read(65536)
-                                    if not c:
-                                        break
-                                    total_uncompressed += len(c)
-                                    if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
-                                        raise SystemExit("Built wheel exceeds uncompressed size limit")
-                                    chunks.append(c)
-                            metadata_bytes = b"".join(chunks)
+                    if info.is_dir():
+                        if len(segs) > 1 and segs[1] != "licenses":
+                            raise SystemExit(f"Built wheel contains non-allowlisted dist-info directory: {ename!r}")
+                        continue
+                    if low_name.endswith(".py") or any(low_name.endswith(ext) for ext in FORBIDDEN_EXTS):
+                        raise SystemExit(f"Built wheel contains forbidden code file inside dist-info: {ename!r}")
+                    if len(segs) == 2 and segs[1] in ALLOWED_DIST_INFO_FILES:
+                        entry_bytes = read_bounded(zf, info)
+                        if segs[1] == "METADATA":
+                            metadata_bytes = entry_bytes
+                        elif segs[1] == "WHEEL":
+                            wheel_meta_bytes = entry_bytes
+                        elif segs[1] == "RECORD":
+                            record_bytes = entry_bytes
+                    elif len(segs) >= 3 and segs[1] == "licenses":
+                        entry_bytes = read_bounded(zf, info)
+                    else:
+                        raise SystemExit(f"Built wheel contains non-allowlisted dist-info member: {ename!r}")
+                    b64_sha = base64.urlsafe_b64encode(hashlib.sha256(entry_bytes).digest()).rstrip(b"=").decode("ascii")
+                    wheel_file_digests[norm_entry] = (f"sha256={b64_sha}", str(len(entry_bytes)))
                     continue
 
                 if len(segs) == 1 and not info.is_dir():
@@ -2610,37 +3767,86 @@ try:
                 if any(low_name.endswith(ext) for ext in FORBIDDEN_EXTS):
                     raise SystemExit(f"Built wheel contains forbidden artifact file: {ename!r}")
 
-                chunks = []
-                with zf.open(info, "r") as fh:
-                    while True:
-                        c = fh.read(65536)
-                        if not c:
-                            break
-                        total_uncompressed += len(c)
-                        if total_uncompressed > MAX_UNCOMPRESSED_BYTES:
-                            raise SystemExit("Built wheel exceeds uncompressed size limit")
-                        chunks.append(c)
-                entry_bytes = b"".join(chunks)
-
+                entry_bytes = read_bounded(zf, info)
                 if norm_entry not in sdist_files:
                     raise SystemExit(f"Built wheel file is missing from root-verified sdist: {norm_entry!r}")
                 if entry_bytes != sdist_files[norm_entry]:
                     raise SystemExit(f"Built wheel file differs from root-verified sdist (tampered content): {norm_entry!r}")
                 if low_name.endswith(".py"):
                     verified_py_count += 1
+                b64_sha = base64.urlsafe_b64encode(hashlib.sha256(entry_bytes).digest()).rstrip(b"=").decode("ascii")
+                wheel_file_digests[norm_entry] = (f"sha256={b64_sha}", str(len(entry_bytes)))
     except zipfile.BadZipFile as exc:
         raise SystemExit(f"Built wheel {whl_name!r} is not a valid zip archive: {exc}")
 
     if dist_info_dir is None or metadata_bytes is None:
         raise SystemExit(f"Built wheel {whl_name!r} is missing required .dist-info/METADATA")
+    if wheel_meta_bytes is None:
+        raise SystemExit(f"Built wheel {whl_name!r} is missing required .dist-info/WHEEL")
+    if record_bytes is None:
+        raise SystemExit(f"Built wheel {whl_name!r} is missing required .dist-info/RECORD")
     if verified_py_count < 1:
         raise SystemExit(f"Built wheel {whl_name!r} contains no verified Python modules")
 
+    # Validate METADATA identity
     msg = email.parser.BytesParser().parsebytes(metadata_bytes)
     m_name = str(msg.get("Name") or "").strip()
     m_ver = str(msg.get("Version") or "").strip()
     if norm_name(m_name) != pkg_norm or m_ver != pkg_ver:
         raise SystemExit(f"Built wheel METADATA identity mismatch: {m_name!r}=={m_ver!r} != {pkg_name!r}=={pkg_ver!r}")
+
+    # Validate WHEEL headers (Wheel-Version 1.x, Root-Is-Purelib: true, pure-Python Tag)
+    wmsg = email.parser.BytesParser().parsebytes(wheel_meta_bytes)
+    w_vers = [str(v).strip() for v in (wmsg.get_all("Wheel-Version") or []) if str(v).strip()]
+    if len(w_vers) != 1 or not wheel_ver_re.fullmatch(w_vers[0]):
+        raise SystemExit(f"Built wheel has invalid Wheel-Version header: {w_vers!r}")
+    pure_vals = [str(v).strip().lower() for v in (wmsg.get_all("Root-Is-Purelib") or []) if str(v).strip()]
+    if pure_vals != ["true"]:
+        raise SystemExit(f"Built wheel must declare Root-Is-Purelib: true (got {pure_vals!r})")
+    tag_vals = [str(v).strip() for v in (wmsg.get_all("Tag") or []) if str(v).strip()]
+    if not tag_vals or any(t not in ALLOWED_WHEEL_TAGS for t in tag_vals) or not any(t in REQUIRED_PY3_TAGS for t in tag_vals):
+        raise SystemExit(f"Built wheel has invalid or non-pure-Python WHEEL Tag header(s): {tag_vals!r}")
+
+    # Validate RECORD lists exact wheel file members (no extra/missing/traversal/absolute paths) with matching digests
+    record_rel = f"{dist_info_dir}/RECORD"
+    try:
+        record_text = record_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SystemExit(f"Built wheel RECORD is not valid UTF-8: {exc}")
+    record_entries = {}
+    for row in csv.reader(io.StringIO(record_text)):
+        if not row:
+            continue
+        if len(row) != 3:
+            raise SystemExit(f"Built wheel RECORD has malformed row: {row!r}")
+        rec_path, rec_hash, rec_size = row
+        if not rec_path or rec_path.startswith("/") or "\\" in rec_path or "\x00" in rec_path:
+            raise SystemExit(f"Built wheel RECORD contains unsafe path: {rec_path!r}")
+        rec_segs = rec_path.split("/")
+        if any(s in ("", ".", "..") for s in rec_segs):
+            raise SystemExit(f"Built wheel RECORD contains traversal path: {rec_path!r}")
+        if rec_path in record_entries:
+            raise SystemExit(f"Built wheel RECORD contains duplicate path: {rec_path!r}")
+        record_entries[rec_path] = (rec_hash.strip(), rec_size.strip())
+
+    actual_files = set(wheel_file_digests.keys())
+    rec_files = set(record_entries.keys())
+    extra_in_record = sorted(rec_files - actual_files)
+    if extra_in_record:
+        raise SystemExit(f"Built wheel RECORD lists extra paths not present in archive: {extra_in_record!r}")
+    missing_in_record = sorted(actual_files - rec_files)
+    if missing_in_record:
+        raise SystemExit(f"Built wheel RECORD is missing archive members: {missing_in_record!r}")
+    for rpath, (rhash, rsize) in record_entries.items():
+        if rpath == record_rel:
+            if rhash != "" or rsize != "":
+                raise SystemExit(f"Built wheel RECORD self-entry must have empty hash/size (got {rhash!r}, {rsize!r})")
+            continue
+        exp_hash, exp_size = wheel_file_digests[rpath]
+        if rhash != exp_hash or rsize != exp_size:
+            raise SystemExit(
+                f"Built wheel RECORD digest/size mismatch for {rpath!r}: got ({rhash!r}, {rsize!r}), expected ({exp_hash!r}, {exp_size!r})"
+            )
 
     # Publish atomically without overwriting any existing wheel.
     os.link(tmp_name, whl_name, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
@@ -2758,6 +3964,28 @@ if [[ ! "$PYPI_METADATA_BUDGET_SECS" =~ ^[1-9][0-9]*$ ]] || (( PYPI_METADATA_BUD
     exit 1
 fi
 
+if [[ ! "$AF_CD_TIME_BUDGET_SECS" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "AF_CHANGEDETECTION_TIME_BUDGET_SECS must be a positive integer."
+    exit 1
+fi
+if (( AF_CD_TIME_BUDGET_SECS > CHANGEDETECTION_DEFAULT_TIME_BUDGET_SECS )); then
+    if [[ -n "${AF_LIFECYCLE_ACTION:-}" ]]; then
+        print_warn "Capping AF_CHANGEDETECTION_TIME_BUDGET_SECS from ${AF_CD_TIME_BUDGET_SECS}s to ${CHANGEDETECTION_DEFAULT_TIME_BUDGET_SECS}s under runner lifecycle execution (3600s hard limit)."
+        AF_CD_TIME_BUDGET_SECS="$CHANGEDETECTION_DEFAULT_TIME_BUDGET_SECS"
+    else
+        print_warn "Using raised CLI global time budget AF_CHANGEDETECTION_TIME_BUDGET_SECS=${AF_CD_TIME_BUDGET_SECS}s (default: ${CHANGEDETECTION_DEFAULT_TIME_BUDGET_SECS}s)."
+    fi
+fi
+AF_CD_DEADLINE=$(( AF_CD_START_TS + AF_CD_TIME_BUDGET_SECS ))
+
+if [[ ! "$CHANGEDETECTION_SEED_TIMEOUT_SECS" =~ ^[1-9][0-9]*$ ]]; then
+    print_error "AF_CHANGEDETECTION_SEED_TIMEOUT_SECS must be a positive integer."
+    exit 1
+fi
+if (( CHANGEDETECTION_SEED_TIMEOUT_SECS > CHANGEDETECTION_DEFAULT_SEED_TIMEOUT_SECS )); then
+    print_warn "Using raised offline datastore seeder timeout AF_CHANGEDETECTION_SEED_TIMEOUT_SECS=${CHANGEDETECTION_SEED_TIMEOUT_SECS}s (default: ${CHANGEDETECTION_DEFAULT_SEED_TIMEOUT_SECS}s; still capped by global deadline)."
+fi
+
 HOST_ARCH="$(LC_ALL=C uname -m)"
 case "$HOST_ARCH" in
     x86_64|aarch64) ;;
@@ -2790,7 +4018,8 @@ validate_config_paths \
     "$ENV_FILE" \
     "$UNIT_PATH"
 
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-${DEFAULT_SCRATCH_ROOT}}"
 if [[ -L "$SCRATCH_ROOT" ]]; then
     print_error "Refusing symlinked scratch directory: ${SCRATCH_ROOT}"
     exit 1
@@ -2979,6 +4208,7 @@ sweep_stale_changedetection_artifacts
 cleanup_stale_throwaway_build_user
 
 check_changedetection_disk_space "preflight"
+cd_require_stage_reserve "preflight"
 
 if has_lock "$PACKAGE_NAME" || [[ "$IS_RETAINED_INSTALL" == true ]]; then
     log_info "Action '${AF_PACKAGE_ACTION}' for ${APP_LABEL}; existing datastore and configuration will be retained."
@@ -2993,8 +4223,18 @@ log_info "Starting ${APP_LABEL} (${AF_PACKAGE_ACTION}) on ${EFFECTIVE_BIND_ADDRE
 report_progress 10 "Installing Python runtime prerequisites for ${APP_LABEL}..."
 
 APT_PKGS=(curl ca-certificates openssl python3 python3-venv libstdc++6)
-DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq "${APT_PKGS[@]}"
+_APT_UPDATE_BUDGET="$(cd_compute_prestage_step_timeout "apt-get update" 300 15)"
+_APT_UPDATE_LOCK_TIMEOUT=120
+(( _APT_UPDATE_BUDGET < _APT_UPDATE_LOCK_TIMEOUT )) && _APT_UPDATE_LOCK_TIMEOUT="$_APT_UPDATE_BUDGET"
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -o "DPkg::Lock::Timeout=${_APT_UPDATE_LOCK_TIMEOUT}" -y -qq
+cd_require_stage_reserve "apt-get update"
+
+_APT_INSTALL_BUDGET="$(cd_compute_prestage_step_timeout "apt-get install" 600 15)"
+_APT_INSTALL_LOCK_TIMEOUT=120
+(( _APT_INSTALL_BUDGET < _APT_INSTALL_LOCK_TIMEOUT )) && _APT_INSTALL_LOCK_TIMEOUT="$_APT_INSTALL_BUDGET"
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -o "DPkg::Lock::Timeout=${_APT_INSTALL_LOCK_TIMEOUT}" -y -qq "${APT_PKGS[@]}"
+cd_require_stage_reserve "post-apt prerequisites"
+unset _APT_UPDATE_BUDGET _APT_UPDATE_LOCK_TIMEOUT _APT_INSTALL_BUDGET _APT_INSTALL_LOCK_TIMEOUT
 
 if ! command -v python3 >/dev/null 2>&1; then
     print_error "${APP_LABEL} requires Python ${CHANGEDETECTION_MIN_PYTHON_MAJOR}.${CHANGEDETECTION_MIN_PYTHON_MINOR}+, but python3 was not found."
@@ -3064,7 +4304,8 @@ CHANGEDETECTION_VERSION=""
 if [[ -n "$NORMALIZED_TARGET_VERSION" ]]; then
     CHANGEDETECTION_VERSION="$NORMALIZED_TARGET_VERSION"
 else
-    if curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+    _TOP_FETCH_TIMEOUT="$(cd_compute_prestage_step_timeout "PyPI latest-version lookup" 30 5)"
+    if curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-max-time "$_TOP_FETCH_TIMEOUT" --connect-timeout 10 --max-time "$_TOP_FETCH_TIMEOUT" \
         -o "$PYPI_TOP_JSON" "https://pypi.org/pypi/${PYPI_PACKAGE}/json" 2>/dev/null \
         && [[ -s "$PYPI_TOP_JSON" ]]; then
         if ! CHANGEDETECTION_VERSION="$(LC_ALL=C python3 -I - "$PYPI_TOP_JSON" <<'PYEOF'
@@ -3112,7 +4353,8 @@ rm -f -- "$PYPI_TOP_JSON"
 CHANGEDETECTION_VERSION="$(af_normalize_exact_registry_version pypi "$CHANGEDETECTION_VERSION")"
 
 # Fetch the exact target release JSON from PyPI and verify requires_python + non-yanked status.
-if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 30 \
+_REL_FETCH_TIMEOUT="$(cd_compute_prestage_step_timeout "PyPI release metadata fetch" 30 5)"
+if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-max-time "$_REL_FETCH_TIMEOUT" --connect-timeout 10 --max-time "$_REL_FETCH_TIMEOUT" \
     -o "$PYPI_REL_JSON" "https://pypi.org/pypi/${PYPI_PACKAGE}/${CHANGEDETECTION_VERSION}/json" 2>/dev/null \
     || [[ ! -s "$PYPI_REL_JSON" ]]; then
     print_error "Failed to fetch PyPI release metadata for ${PYPI_PACKAGE}==${CHANGEDETECTION_VERSION}."
@@ -3235,7 +4477,8 @@ UNPRIV_REPORT_DIR="${UNPRIV_WORK}/report"
 mkdir -p -m 0700 "$UNPRIV_WORK" "$UNPRIV_HOME" "$UNPRIV_TMP" "$UNPRIV_PIP_CACHE" "$UNPRIV_REPORT_DIR"
 chown -hRP "${BUILD_USER}:${BUILD_GROUP}" "$UNPRIV_WORK"
 
-af_logged run_root_py_build "$ROOT_PY_HOME" "$ROOT_PY_TMP" python3 -I -m venv "$RESOLVE_VENV"
+_RESOLVE_VENV_TIMEOUT="$(cd_compute_prestage_step_timeout "resolver venv creation" 120 10)"
+af_logged run_root_py_build_timed "$_RESOLVE_VENV_TIMEOUT" "$ROOT_PY_HOME" "$ROOT_PY_TMP" python3 -I -m venv "$RESOLVE_VENV"
 if [[ ! -x "${RESOLVE_VENV}/bin/pip" ]]; then
     print_error "Failed to initialize resolver virtual environment pip for ${APP_LABEL}."
     exit 1
@@ -3266,7 +4509,8 @@ done
 rm -f -- "${WORK_DIR}/pypi-buildtool.json"
 unset _bt_spec _bt_name _bt_ver _bt_meta _bt_sha
 
-af_logged run_root_py_build_timed "$CHANGEDETECTION_PIP_BUILD_TOOLS_TIMEOUT_SECS" \
+_BT_STEP_TIMEOUT="$(cd_compute_prestage_step_timeout "build-tools wheel install" "$CHANGEDETECTION_PIP_BUILD_TOOLS_TIMEOUT_SECS" 15)"
+af_logged run_root_py_build_timed "$_BT_STEP_TIMEOUT" \
     "$ROOT_PY_HOME" "$ROOT_PY_TMP" \
     "${RESOLVE_VENV}/bin/pip" --isolated install \
     --timeout "$CHANGEDETECTION_PIP_NET_TIMEOUT_SECS" \
@@ -3287,7 +4531,8 @@ report_progress 38 "Resolving ${APP_LABEL} ${CHANGEDETECTION_VERSION} dependency
 # for every package except the explicit sdist allowlist (feedgen, jstyleson).
 UNPRIV_REPORT_JSON="${UNPRIV_REPORT_DIR}/pip-report.json"
 RESOLVED_TSV="${WORK_DIR}/resolved-deps.tsv"
-if ! af_logged run_as_user_scrubbed_timed "$CHANGEDETECTION_PIP_RESOLVE_TIMEOUT_SECS" \
+_RES_STEP_TIMEOUT="$(cd_compute_prestage_step_timeout "pip dependency resolution" "$CHANGEDETECTION_PIP_RESOLVE_TIMEOUT_SECS" 15)"
+if ! af_logged_sanitized_build run_as_user_scrubbed_timed "$_RES_STEP_TIMEOUT" \
     "$BUILD_USER" "$UNPRIV_HOME" "$UNPRIV_TMP" \
     "${RESOLVE_VENV}/bin/pip" --isolated install \
     --timeout "$CHANGEDETECTION_PIP_NET_TIMEOUT_SECS" \
@@ -3300,11 +4545,14 @@ if ! af_logged run_as_user_scrubbed_timed "$CHANGEDETECTION_PIP_RESOLVE_TIMEOUT_
     --cache-dir "$UNPRIV_PIP_CACHE" \
     --report "$UNPRIV_REPORT_JSON" \
     "${PYPI_PACKAGE}==${CHANGEDETECTION_VERSION}"; then
-    kill_build_user_processes "$BUILD_USER"
+    kill_build_user_processes "$BUILD_USER" || true
     print_error "Unprivileged pip dependency resolution failed for ${PYPI_PACKAGE}==${CHANGEDETECTION_VERSION}."
     exit 1
 fi
-kill_build_user_processes "$BUILD_USER"
+if ! kill_build_user_processes "$BUILD_USER"; then
+    print_error "Refusing to read pip resolution report: throwaway build-user processes survived SIGKILL."
+    exit 1
+fi
 
 if ! parse_and_validate_pip_report \
     "$UNPRIV_REPORT_JSON" \
@@ -3321,18 +4569,20 @@ WHEELS_LOCK_FILE="${WORK_DIR}/wheels.lock.txt"
 FINAL_LOCK_FILE="${WORK_DIR}/requirements.lock.txt"
 VERIFIED_SDISTS_TSV="${WORK_DIR}/verified-sdists.tsv"
 VERIFIED_MANIFEST_TSV="${WORK_DIR}/verified-manifest.tsv"
+PYPI_RELEASES_TSV="${WORK_DIR}/pypi-releases.tsv"
 : > "$WHEELS_LOCK_FILE"
 : > "$FINAL_LOCK_FILE"
 : > "$VERIFIED_SDISTS_TSV"
 : > "$VERIFIED_MANIFEST_TSV"
-chmod 0600 "$WHEELS_LOCK_FILE" "$FINAL_LOCK_FILE" "$VERIFIED_SDISTS_TSV" "$VERIFIED_MANIFEST_TSV"
+: > "$PYPI_RELEASES_TSV"
+chmod 0600 "$WHEELS_LOCK_FILE" "$FINAL_LOCK_FILE" "$VERIFIED_SDISTS_TSV" "$VERIFIED_MANIFEST_TSV" "$PYPI_RELEASES_TSV"
 
 # Start the PyPI metadata verification budget clock right before the verification loop.
 PYPI_FETCH_START_TS="$(date +%s)"
 PYPI_DEP_JSON="${WORK_DIR}/pypi-dep-meta.json"
 while IFS=$'\t' read -r _pkg_name _pkg_ver _pkg_file _pkg_report_sha _pkg_kind; do
     [[ -n "$_pkg_name" ]] || continue
-    _meta_line="$(verify_resolved_artifact_on_pypi "$_pkg_name" "$_pkg_ver" "$_pkg_file" "$_pkg_report_sha" "$PYPI_DEP_JSON")"
+    _meta_line="$(verify_resolved_artifact_on_pypi "$_pkg_name" "$_pkg_ver" "$_pkg_file" "$_pkg_report_sha" "$PYPI_DEP_JSON" "$PYPI_RELEASES_TSV")"
     _verified_sha="${_meta_line%%$'\t'*}"
     _verified_url="${_meta_line#*$'\t'}"
     printf '%s\t%s\t%s\t%s\t%s\n' "$_pkg_name" "$_pkg_ver" "$_pkg_file" "$_verified_sha" "$_pkg_kind" >> "$VERIFIED_MANIFEST_TSV"
@@ -3351,7 +4601,8 @@ unset _pkg_name _pkg_ver _pkg_file _pkg_report_sha _pkg_kind _meta_line _verifie
 
 # Download all verified binary wheels ONCE into root-owned VERIFIED_WHEEL_DIR with --require-hashes.
 if [[ -s "$WHEELS_LOCK_FILE" ]]; then
-    af_logged run_root_py_build_timed "$CHANGEDETECTION_PIP_DOWNLOAD_TIMEOUT_SECS" \
+    _DL_STEP_TIMEOUT="$(cd_compute_prestage_step_timeout "verified binary wheel download" "$CHANGEDETECTION_PIP_DOWNLOAD_TIMEOUT_SECS" 15)"
+    af_logged run_root_py_build_timed "$_DL_STEP_TIMEOUT" \
         "$ROOT_PY_HOME" "$ROOT_PY_TMP" \
         "${RESOLVE_VENV}/bin/pip" --isolated download \
         --timeout "$CHANGEDETECTION_PIP_NET_TIMEOUT_SECS" \
@@ -3372,9 +4623,11 @@ if [[ -s "$VERIFIED_SDISTS_TSV" ]]; then
         [[ -n "$_s_name" ]] || continue
         _root_sdist_path="${SDIST_DOWNLOAD_DIR}/${_s_file}"
         _rem_secs="$(pypi_budget_remaining_secs)"
+        _global_dl="$(cd_compute_prestage_step_timeout "allowlisted sdist download (${_s_name}==${_s_ver})" 60 5)"
         _dl_max=60
         (( _rem_secs < _dl_max )) && _dl_max="$_rem_secs"
-        if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time "$_dl_max" \
+        (( _global_dl < _dl_max )) && _dl_max="$_global_dl"
+        if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-max-time "$_dl_max" --connect-timeout 10 --max-time "$_dl_max" \
             -o "$_root_sdist_path" "$_s_url" 2>/dev/null || [[ ! -s "$_root_sdist_path" ]]; then
             print_error "Failed to download allowlisted sdist ${_s_name}==${_s_ver} (${_s_file}) from ${_s_url}."
             exit 1
@@ -3385,21 +4638,23 @@ if [[ -s "$VERIFIED_SDISTS_TSV" ]]; then
             exit 1
         fi
     done < "$VERIFIED_SDISTS_TSV"
-    unset _s_name _s_ver _s_file _s_sha _s_url _root_sdist_path _rem_secs _dl_max _sha_err
+    unset _s_name _s_ver _s_file _s_sha _s_url _root_sdist_path _rem_secs _global_dl _dl_max _sha_err
 fi
 
 # Statically verify that every resolved package in the pip report is reachable from
 # changedetection.io==<ver> via Requires-Dist metadata + matching PEP 508 markers (no extras).
+fetch_pypi_releases_for_prereleases "$VERIFIED_MANIFEST_TSV" "$PYPI_RELEASES_TSV" "${WORK_DIR}/pypi-pkg-releases.json"
 report_progress 48 "Verifying static dependency reachability from ${PYPI_PACKAGE}==${CHANGEDETECTION_VERSION}..."
 if ! validate_resolved_dependency_graph \
     "$VERIFIED_WHEEL_DIR" \
     "$SDIST_DOWNLOAD_DIR" \
     "$VERIFIED_MANIFEST_TSV" \
     "$PYPI_PACKAGE" \
-    "$CHANGEDETECTION_VERSION"; then
+    "$CHANGEDETECTION_VERSION" \
+    "$PYPI_RELEASES_TSV"; then
     exit 1
 fi
-rm -f -- "$VERIFIED_MANIFEST_TSV"
+rm -f -- "$VERIFIED_MANIFEST_TSV" "$PYPI_RELEASES_TSV"
 
 # Step 1(c): Build each verified allowlisted sdist into a wheel as throwaway BUILD_USER.
 # Root NEVER writes into any non-root-owned directory: per-sdist inputs live in fresh
@@ -3420,7 +4675,8 @@ if [[ -s "$VERIFIED_SDISTS_TSV" ]]; then
         chmod 0700 "$_wheel_out_dir"
         chown "${BUILD_USER}:${BUILD_GROUP}" "$_wheel_out_dir"
 
-        if ! af_logged run_as_user_scrubbed_timed "$CHANGEDETECTION_PIP_WHEEL_TIMEOUT_SECS" \
+        _whl_step_timeout="$(cd_compute_prestage_step_timeout "sdist wheel build (${_s_name}==${_s_ver})" "$CHANGEDETECTION_PIP_WHEEL_TIMEOUT_SECS" 15)"
+        if ! af_logged_sanitized_build run_as_user_scrubbed_timed "$_whl_step_timeout" \
             "$BUILD_USER" "$UNPRIV_HOME" "$UNPRIV_TMP" \
             "${RESOLVE_VENV}/bin/pip" --isolated wheel \
             --no-cache-dir \
@@ -3429,11 +4685,14 @@ if [[ -s "$VERIFIED_SDISTS_TSV" ]]; then
             --no-index \
             --wheel-dir "$_wheel_out_dir" \
             "${_sdist_in_dir}/${_s_file}"; then
-            kill_build_user_processes "$BUILD_USER"
+            kill_build_user_processes "$BUILD_USER" || true
             print_error "Unprivileged wheel build failed for verified sdist ${_s_name}==${_s_ver} (${_s_file})."
             exit 1
         fi
-        kill_build_user_processes "$BUILD_USER"
+        if ! kill_build_user_processes "$BUILD_USER"; then
+            print_error "Refusing to read built wheel for ${_s_name}==${_s_ver}: throwaway build-user processes survived SIGKILL."
+            exit 1
+        fi
 
         _built_whl_sha=""
         if ! _built_whl_sha="$(import_and_validate_built_wheel "$_wheel_out_dir" "$VERIFIED_WHEEL_DIR" "$_root_sdist_path" "$_s_name" "$_s_ver" "$BUILD_USER")"; then
@@ -3459,14 +4718,16 @@ mkdir -p "$(dirname "$APP_INSTALL_DIR")"
 STAGE_DIR="$(mktemp -d "$(dirname "$APP_INSTALL_DIR")/.${PACKAGE_NAME}-stage.XXXXXX")"
 chmod 0755 "$STAGE_DIR"
 
-af_logged run_root_py_build "$ROOT_PY_HOME" "$ROOT_PY_TMP" python3 -I -m venv "${STAGE_DIR}/venv"
+_STAGE_VENV_TIMEOUT="$(cd_compute_prestage_step_timeout "staged venv creation" 120 10)"
+af_logged run_root_py_build_timed "$_STAGE_VENV_TIMEOUT" "$ROOT_PY_HOME" "$ROOT_PY_TMP" python3 -I -m venv "${STAGE_DIR}/venv"
 if [[ ! -x "${STAGE_DIR}/venv/bin/pip" ]]; then
     print_error "Failed to initialize staged virtual environment pip at ${STAGE_DIR}/venv."
     exit 1
 fi
 
 # Step 1(d): Final root install strictly offline from VERIFIED_WHEEL_DIR with --require-hashes --no-deps --only-binary=:all:.
-af_logged run_root_py_build_timed "$CHANGEDETECTION_PIP_INSTALL_TIMEOUT_SECS" \
+_INSTALL_STEP_TIMEOUT="$(cd_compute_prestage_step_timeout "offline wheel installation" "$CHANGEDETECTION_PIP_INSTALL_TIMEOUT_SECS" 15)"
+af_logged run_root_py_build_timed "$_INSTALL_STEP_TIMEOUT" \
     "$ROOT_PY_HOME" "$ROOT_PY_TMP" \
     "${STAGE_DIR}/venv/bin/pip" --isolated install \
     --no-cache-dir \
@@ -3585,6 +4846,8 @@ ensure_changedetection_file_perms_safe "${STAGE_DIR}/venv/bin/changedetection.py
 chmod 0755 "$STAGE_DIR"
 
 check_changedetection_disk_space "staging and JSON datastore snapshot"
+precheck_changedetection_snapshot_headroom "$APP_DATA_DIR" "$(dirname "$APP_INSTALL_DIR")"
+cd_require_stage_reserve "stage_app_archive"
 
 report_progress 68 "Swapping staged ${APP_LABEL} ${CHANGEDETECTION_VERSION} build with scoped JSON/config backup..."
 # Plain statement (never inside if/||/&&) so errexit remains active inside stage_app_archive.
@@ -4019,6 +5282,10 @@ except Exception as exc:
     emit({"status": "error", "reason": f"exception:{type(exc).__name__}"}, 1)
 '
 
+_SEED_MIN_TIMEOUT=10
+(( CHANGEDETECTION_SEED_TIMEOUT_SECS < _SEED_MIN_TIMEOUT )) && _SEED_MIN_TIMEOUT="$CHANGEDETECTION_SEED_TIMEOUT_SECS"
+SEED_TIMEOUT_EFFECTIVE="$(cd_compute_poststage_step_timeout "offline datastore seeding" "$CHANGEDETECTION_SEED_TIMEOUT_SECS" "$_SEED_MIN_TIMEOUT")"
+
 SEED_RC=0
 printf '%s\0%s\0%s\0%s\0%s\0%s\0%s' \
     "$APP_DATA_DIR" \
@@ -4046,8 +5313,20 @@ if pw_hash:
     obj["password_hash"] = pw_hash
 sys.stdout.write(json.dumps(obj))
 ' \
-    | run_as_user_scrubbed "$APP_USER" "$SEED_HOME_DIR" "$SEED_TMP_DIR" "$PYTHON_EXEC" -I -c "$OFFLINE_SEED_CODE" \
+    | run_as_user_scrubbed_timed "$SEED_TIMEOUT_EFFECTIVE" "$APP_USER" "$SEED_HOME_DIR" "$SEED_TMP_DIR" "$PYTHON_EXEC" -I -c "$OFFLINE_SEED_CODE" \
     >"$SEED_RESULT_FILE" 2>/dev/null || SEED_RC=$?
+
+if (( SEED_RC == 124 || SEED_RC == 137 )); then
+    # Service is already stopped here; terminate any surviving changedetection-UID
+    # seeder descendants and confirm with pgrep before removing seed dir and rolling back.
+    kill_service_user_processes "$APP_USER" || true
+    rm -rf -- "$SEED_HOME_DIR"
+    SEED_HOME_DIR=""
+    unset CDIO_TARGET_PASS_HASH
+    rm -f -- "$SEED_RESULT_FILE"
+    print_error "Offline ${APP_LABEL} datastore seeder timed out after ${SEED_TIMEOUT_EFFECTIVE}s (exit code ${SEED_RC})."
+    exit 1
+fi
 
 rm -rf -- "$SEED_HOME_DIR"
 SEED_HOME_DIR=""
@@ -4275,7 +5554,7 @@ require_changedetection_listener_owned "post-start readiness and auth gate verif
 ROOT_HEADERS_FILE="${WORK_DIR}/root-headers.txt"
 ROOT_HTTP_STATUS="$(
     LC_ALL=C curl --disable --noproxy '*' -sS \
-        --connect-timeout 2 --max-time 10 \
+        --connect-timeout 2 --max-time 10 --retry-max-time 10 \
         -D "$ROOT_HEADERS_FILE" -o /dev/null -w '%{http_code}' \
         "${PROBE_BASE_URL}/" 2>/dev/null || true
 )"

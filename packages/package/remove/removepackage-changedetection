@@ -25,9 +25,11 @@ BUILD_GROUP="changedetection-build"
 APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
 APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
 APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-${DEFAULT_SCRATCH_ROOT}}"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-${DEFAULT_LOGFILE}}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -60,20 +62,243 @@ _af_changedetection_is_nonroot_test_harness() {
     [[ -n "$owner_uid" && "$owner_uid" =~ ^[1-9][0-9]*$ && "$owner_uid" == "$real_uid" ]]
 }
 
+close_all_extra_fds() {
+    local fd_path fd_num
+    if [[ -d /proc/self/fd ]]; then
+        for fd_path in /proc/self/fd/*; do
+            fd_num="${fd_path##*/}"
+            [[ "$fd_num" =~ ^[0-9]+$ ]] || continue
+            (( fd_num <= 2 )) && continue
+            [[ -e "/proc/self/fd/$fd_num" ]] || continue
+            exec {fd_num}>&- || true
+        done
+    else
+        for fd_num in "${PACKAGE_LOCK_FD:-}" "${AF_MAINTENANCE_GUARD_FD:-}"; do
+            if [[ "$fd_num" =~ ^[0-9]+$ ]] && (( fd_num > 2 )); then
+                exec {fd_num}>&- || true
+            fi
+        done
+    fi
+}
+
+resolve_verified_build_user_uid() {
+    local target_user="$1"
+    VERIFIED_BUILD_UID=""
+    [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 1
+    local id_uid="" app_uid="" pw_entry="" out=""
+    id_uid="$(id -u "$target_user" 2>/dev/null || true)"
+    [[ "$id_uid" =~ ^[1-9][0-9]*$ ]] || return 1
+    app_uid="$(id -u "$APP_USER" 2>/dev/null || true)"
+    pw_entry="$(getent passwd "$target_user" 2>/dev/null || true)"
+    [[ -n "$pw_entry" ]] || return 1
+    local check_py='
+import sys
+
+target_user, app_user, id_uid_s, app_uid_s, pw_entry = sys.argv[1:6]
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    raise SystemExit(1)
+
+if not id_uid_s.isdigit():
+    fail(f"invalid numeric UID {id_uid_s!r}")
+uid = int(id_uid_s, 10)
+if uid <= 0:
+    fail(f"refusing UID {uid}")
+if app_uid_s.isdigit() and int(app_uid_s, 10) == uid:
+    fail(f"UID {uid} matches service user {app_user!r}")
+
+parts = pw_entry.strip().split(":")
+if len(parts) < 7 or parts[0] != target_user:
+    fail(f"unexpected getent passwd entry for {target_user!r}")
+if not parts[2].isdigit() or int(parts[2], 10) != uid:
+    fail(f"UID mismatch between id ({uid}) and getent ({parts[2]!r})")
+home_dir, shell_path = parts[5], parts[6]
+if home_dir != "/nonexistent" or shell_path not in ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false"):
+    fail(f"non-throwaway account signature (home={home_dir!r}, shell={shell_path!r})")
+
+all_passwd = sys.stdin.read()
+if all_passwd.strip():
+    matching = []
+    for line in all_passwd.splitlines():
+        cols = line.split(":")
+        if len(cols) >= 3 and cols[2].isdigit() and int(cols[2], 10) == uid:
+            matching.append(cols[0])
+    if matching and matching != [target_user]:
+        fail(f"UID {uid} is not unique in getent passwd: {matching!r}")
+
+print(uid)
+'
+    if ! out="$(getent passwd 2>/dev/null | LC_ALL=C python3 -I -c "$check_py" "$target_user" "$APP_USER" "$id_uid" "$app_uid" "$pw_entry" 2>&1)"; then
+        print_warn "Build user UID verification failed for '${target_user}': ${out}"
+        return 1
+    fi
+    [[ "$out" =~ ^[1-9][0-9]*$ ]] || return 1
+    VERIFIED_BUILD_UID="$out"
+    return 0
+}
+
 kill_build_user_processes() {
     local target_user="$1"
-    [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 0
+    [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 1
     id -u "$target_user" >/dev/null 2>&1 || return 0
-    local attempt=0
-    if command -v pkill >/dev/null 2>&1; then
-        for ((attempt = 1; attempt <= 10; attempt++)); do
-            pkill -KILL -u "$target_user" >/dev/null 2>&1 || true
-            if command -v pgrep >/dev/null 2>&1; then
-                pgrep -u "$target_user" >/dev/null 2>&1 || return 0
-            else
+    if ! resolve_verified_build_user_uid "$target_user"; then
+        print_warn "Refusing to signal processes for unverified build user '${target_user}'."
+        return 1
+    fi
+    local target_uid="$VERIFIED_BUILD_UID"
+    local real_id_bin="" real_invoking_uid="" path_invoking_uid=""
+    if [[ -x /usr/bin/id ]]; then
+        real_id_bin="/usr/bin/id"
+    elif [[ -x /bin/id ]]; then
+        real_id_bin="/bin/id"
+    fi
+    if [[ -n "$real_id_bin" ]]; then
+        real_invoking_uid="$("$real_id_bin" -u 2>/dev/null || true)"
+    fi
+    path_invoking_uid="$(id -u 2>/dev/null || true)"
+    if [[ ! "$target_uid" =~ ^[1-9][0-9]*$ ]]; then
+        print_error "Refusing to signal invalid or root UID '${target_uid}' for build user '${target_user}'."
+        return 1
+    fi
+    if [[ ( -n "$real_invoking_uid" && "$target_uid" == "$real_invoking_uid" ) || ( -n "$path_invoking_uid" && "$target_uid" == "$path_invoking_uid" ) ]]; then
+        print_error "Refusing to signal invoking UID ${target_uid} for build user '${target_user}'."
+        return 1
+    fi
+
+    local runuser_bin="" pkill_bin="" pgrep_bin=""
+    runuser_bin="$(command -v runuser 2>/dev/null || true)"
+    if [[ -z "$runuser_bin" && -x /usr/sbin/runuser ]]; then
+        runuser_bin="/usr/sbin/runuser"
+    elif [[ -z "$runuser_bin" && -x /sbin/runuser ]]; then
+        runuser_bin="/sbin/runuser"
+    fi
+    pkill_bin="$(command -v pkill 2>/dev/null || true)"
+    pgrep_bin="$(command -v pgrep 2>/dev/null || true)"
+
+    local in_test_harness=0
+    if _af_changedetection_is_nonroot_test_harness; then
+        in_test_harness=1
+        if [[ -n "$runuser_bin" && "$runuser_bin" != "${TEST_ROOT}/mock-bin/"* ]]; then
+            print_error "Refusing to invoke non-mocked runuser ('${runuser_bin}') inside non-root test harness."
+            return 1
+        fi
+        if [[ -z "$pkill_bin" || "$pkill_bin" != "${TEST_ROOT}/mock-bin/"* ]]; then
+            print_error "Refusing to signal processes in non-root test harness: pkill ('${pkill_bin:-missing}') is not under ${TEST_ROOT}/mock-bin/."
+            return 1
+        fi
+        if [[ -z "$pgrep_bin" || "$pgrep_bin" != "${TEST_ROOT}/mock-bin/"* ]]; then
+            print_error "Refusing to check processes in non-root test harness: pgrep ('${pgrep_bin:-missing}') is not under ${TEST_ROOT}/mock-bin/."
+            return 1
+        fi
+    fi
+
+    local attempt=0 pg_rc_ru=0 pg_rc_eu=0
+    for ((attempt = 1; attempt <= 10; attempt++)); do
+        if [[ -n "$runuser_bin" ]]; then
+            if (( in_test_harness == 0 )) || [[ "$runuser_bin" == "${TEST_ROOT}/mock-bin/"* ]]; then
+                (
+                    close_all_extra_fds
+                    exec "$runuser_bin" -u "$target_user" -- kill -KILL -1
+                ) >/dev/null 2>&1 || true
+            fi
+        fi
+        if [[ -n "$pkill_bin" ]]; then
+            "$pkill_bin" -KILL -U "$target_uid" >/dev/null 2>&1 || true
+            "$pkill_bin" -KILL -u "$target_uid" >/dev/null 2>&1 || true
+        elif (( in_test_harness == 0 )) && [[ "${real_invoking_uid:-1}" -eq 0 ]]; then
+            LC_ALL=C python3 -I - "$target_uid" <<'PYKILL' 2>/dev/null || true
+import os, signal, sys
+
+uid = int(sys.argv[1], 10)
+if uid <= 0 or uid == os.getuid() or uid == os.geteuid():
+    raise SystemExit(1)
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    pid = int(name)
+    if pid == os.getpid():
+        continue
+    try:
+        with open(f"/proc/{name}/status", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Uid:"):
+                    uids = {int(x) for x in line.split(":", 1)[1].split() if x.isdigit()}
+                    if uid in uids:
+                        os.kill(pid, signal.SIGKILL)
+                    break
+    except OSError:
+        continue
+PYKILL
+        fi
+
+        if [[ -n "$pgrep_bin" ]]; then
+            pg_rc_ru=0
+            pg_rc_eu=0
+            "$pgrep_bin" -U "$target_uid" >/dev/null 2>&1 || pg_rc_ru=$?
+            "$pgrep_bin" -u "$target_uid" >/dev/null 2>&1 || pg_rc_eu=$?
+            if (( pg_rc_ru == 1 && pg_rc_eu == 1 )); then
                 return 0
             fi
-            sleep 0.2 || true
+        elif (( in_test_harness == 0 )) && [[ "${real_invoking_uid:-1}" -eq 0 ]]; then
+            if LC_ALL=C python3 -I - "$target_uid" <<'PYCHK' 2>/dev/null
+import os, sys
+
+uid = int(sys.argv[1], 10)
+if uid <= 0 or uid == os.getuid() or uid == os.geteuid():
+    raise SystemExit(1)
+for name in os.listdir("/proc"):
+    if not name.isdigit():
+        continue
+    if int(name) == os.getpid():
+        continue
+    try:
+        with open(f"/proc/{name}/status", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Uid:"):
+                    uids = {int(x) for x in line.split(":", 1)[1].split() if x.isdigit()}
+                    if uid in uids:
+                        raise SystemExit(1)
+                    break
+    except OSError:
+        continue
+raise SystemExit(0)
+PYCHK
+            then
+                return 0
+            fi
+        fi
+        sleep 0.2 || true
+    done
+
+    print_warn "Processes owned by build user '${target_user}' (UID ${target_uid}) survived SIGKILL after 10 attempts."
+    return 1
+}
+
+cleanup_build_user_persistence() {
+    local target_user="$1" target_uid="${2:-}"
+    [[ -n "$target_user" && "$target_user" != "root" && "$target_user" != "$APP_USER" ]] || return 0
+    if [[ -z "$target_uid" ]]; then
+        resolve_verified_build_user_uid "$target_user" || return 0
+        target_uid="$VERIFIED_BUILD_UID"
+    fi
+    if command -v crontab >/dev/null 2>&1; then
+        crontab -r -u "$target_user" >/dev/null 2>&1 || true
+    fi
+    if command -v atq >/dev/null 2>&1 && command -v atrm >/dev/null 2>&1; then
+        local _at_job_id=""
+        while IFS= read -r _at_job_id; do
+            [[ "$_at_job_id" =~ ^[0-9]+$ ]] || continue
+            atrm "$_at_job_id" >/dev/null 2>&1 || true
+        done < <(LC_ALL=C atq 2>/dev/null | awk -v u="$target_user" '$1 ~ /^[0-9]+$/ && $NF == u { print $1 }' || true)
+    fi
+    if command -v ipcs >/dev/null 2>&1 && command -v ipcrm >/dev/null 2>&1; then
+        local _ipc_flag="" _ipc_id=""
+        for _ipc_flag in -m -q -s; do
+            while IFS= read -r _ipc_id; do
+                [[ "$_ipc_id" =~ ^[0-9]+$ ]] || continue
+                ipcrm "$_ipc_flag" "$_ipc_id" >/dev/null 2>&1 || true
+            done < <(LC_ALL=C ipcs "$_ipc_flag" 2>/dev/null | awk -v u="$target_user" -v uid="$target_uid" '$1 ~ /^0x/ && $2 ~ /^[0-9]+$/ && ($3 == u || $3 == uid) { print $2 }' || true)
         done
     fi
 }
@@ -90,14 +315,21 @@ safe_rm_rf "$APP_INSTALL_DIR"
 # ownership-validated stale directories under /var/tmp, SCRATCH_ROOT, /opt, and APP_DATA_DIR.
 _BUILD_USER_THROWAWAY=0
 _BUILD_UID=""
+_BUILD_KILL_OK=1
 if id -u "$BUILD_USER" >/dev/null 2>&1; then
     _bpw="$(getent passwd "$BUILD_USER" 2>/dev/null || true)"
     _bhome="$(printf '%s' "$_bpw" | awk -F: '{print $6}')"
     _bshell="$(printf '%s' "$_bpw" | awk -F: '{print $7}')"
     if [[ "$_bhome" == "/nonexistent" && ( "$_bshell" == "/usr/sbin/nologin" || "$_bshell" == "/sbin/nologin" || "$_bshell" == "/bin/false" ) ]]; then
         _BUILD_USER_THROWAWAY=1
-        kill_build_user_processes "$BUILD_USER"
-        _BUILD_UID="$(id -u "$BUILD_USER" 2>/dev/null || true)"
+        if resolve_verified_build_user_uid "$BUILD_USER"; then
+            _BUILD_UID="$VERIFIED_BUILD_UID"
+            if ! kill_build_user_processes "$BUILD_USER"; then
+                _BUILD_KILL_OK=0
+            fi
+        else
+            _BUILD_KILL_OK=0
+        fi
     else
         print_warn "Leaving non-throwaway existing account '${BUILD_USER}' untouched (home=${_bhome:-unknown}, shell=${_bshell:-unknown})."
     fi
@@ -105,15 +337,17 @@ if id -u "$BUILD_USER" >/dev/null 2>&1; then
 fi
 _APP_UID="$(id -u "$APP_USER" 2>/dev/null || true)"
 
-LC_ALL=C python3 -I - \
-    "/var/tmp" \
-    "$SCRATCH_ROOT" \
-    "$(dirname "$APP_INSTALL_DIR")" \
-    "$APP_DATA_DIR" \
-    "$PACKAGE_NAME" \
-    "$_BUILD_UID" \
-    "$_APP_UID" <<'PYSWEEP'
-import os, pathlib, stat, sys
+for _sweep_try in 1 2; do
+    _sweep_rc=0
+    LC_ALL=C python3 -I - \
+        "/var/tmp" \
+        "$SCRATCH_ROOT" \
+        "$(dirname "$APP_INSTALL_DIR")" \
+        "$APP_DATA_DIR" \
+        "$PACKAGE_NAME" \
+        "$_BUILD_UID" \
+        "$_APP_UID" <<'PYSWEEP' || _sweep_rc=$?
+import errno, os, pathlib, stat, sys
 
 var_tmp, scratch_root, opt_parent, data_dir, pkg_name, build_uid_s, app_uid_s = sys.argv[1:8]
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -127,6 +361,8 @@ if build_uid_s.isdigit() and int(build_uid_s) > 0:
 seed_uids = set(build_uids)
 if app_uid_s.isdigit() and int(app_uid_s) > 0:
     seed_uids.add(int(app_uid_s))
+
+had_race = False
 
 def open_dir_nofollow(raw_path):
     p = pathlib.PurePosixPath(os.path.abspath(raw_path))
@@ -149,28 +385,48 @@ def open_dir_nofollow(raw_path):
             os.close(cur)
 
 def rmtree_nofollow_at(parent_fd, name):
+    global had_race
     try:
         st = os.lstat(name, dir_fd=parent_fd)
     except FileNotFoundError:
+        return
+    except OSError:
+        had_race = True
         return
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         try:
             os.unlink(name, dir_fd=parent_fd)
         except FileNotFoundError:
             pass
+        except OSError:
+            had_race = True
         return
-    child_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
-    try:
-        for entry in list(os.listdir(child_fd)):
-            rmtree_nofollow_at(child_fd, entry)
-    finally:
-        os.close(child_fd)
-    try:
-        os.rmdir(name, dir_fd=parent_fd)
-    except FileNotFoundError:
-        pass
+    for _pass in range(2):
+        try:
+            child_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        except OSError:
+            had_race = True
+            return
+        try:
+            for entry in list(os.listdir(child_fd)):
+                rmtree_nofollow_at(child_fd, entry)
+        finally:
+            os.close(child_fd)
+        try:
+            os.rmdir(name, dir_fd=parent_fd)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY) and _pass == 0:
+                continue
+            had_race = True
+            return
 
 def sweep_dir(parent_path, prefixes, allowed_uids, allow_reg_files=False):
+    global had_race
     dfd = open_dir_nofollow(parent_path)
     if dfd is None:
         return
@@ -193,6 +449,8 @@ def sweep_dir(parent_path, prefixes, allowed_uids, allow_reg_files=False):
                     os.unlink(entry, dir_fd=dfd)
                 except FileNotFoundError:
                     pass
+                except OSError:
+                    had_race = True
     finally:
         os.close(dfd)
 
@@ -200,14 +458,26 @@ sweep_dir(var_tmp, (f"af-{pkg_name}-build.",), build_uids, allow_reg_files=False
 sweep_dir(scratch_root, (f"{pkg_name}-work.", f"{pkg_name}-post."), {root_uid}, allow_reg_files=False)
 sweep_dir(opt_parent, (f".{pkg_name}-stage.",), {root_uid}, allow_reg_files=False)
 sweep_dir(data_dir, (".af-seed.",), seed_uids, allow_reg_files=True)
+if had_race:
+    raise SystemExit(2)
 PYSWEEP
-
-# Always remove any leftover throwaway build user (regardless of DELETE_DATA).
-if [[ "$_BUILD_USER_THROWAWAY" -eq 1 ]]; then
-    if command -v crontab >/dev/null 2>&1; then
-        crontab -r -u "$BUILD_USER" >/dev/null 2>&1 || true
+    if (( _sweep_rc == 0 )); then
+        break
     fi
+    if (( _sweep_try == 1 )) && [[ "$_BUILD_USER_THROWAWAY" -eq 1 ]]; then
+        kill_build_user_processes "$BUILD_USER" || _BUILD_KILL_OK=0
+    fi
+done
+if (( _sweep_rc != 0 )); then
+    print_warn "Stale artifact sweep encountered transient directory contention; continuing removal."
+fi
+unset _sweep_try _sweep_rc
+
+# Always remove any leftover throwaway build user (regardless of DELETE_DATA),
+# but never call userdel if processes owned by that UID survived SIGKILL.
+if [[ "$_BUILD_USER_THROWAWAY" -eq 1 ]]; then
     if [[ "$_BUILD_UID" =~ ^[1-9][0-9]*$ && ( -z "$_APP_UID" || "$_BUILD_UID" != "$_APP_UID" ) ]]; then
+        cleanup_build_user_persistence "$BUILD_USER" "$_BUILD_UID"
         _sweep_roots=(/tmp /var/tmp /dev/shm /run/lock /dev/mqueue /var/crash)
         if _af_changedetection_is_nonroot_test_harness; then
             if [[ -n "${AF_CHANGEDETECTION_SWEEP_ROOTS:-}" ]]; then
@@ -218,19 +488,25 @@ if [[ "$_BUILD_USER_THROWAWAY" -eq 1 ]]; then
         fi
         for _sweep_dir in "${_sweep_roots[@]}"; do
             [[ -n "$_sweep_dir" && -d "$_sweep_dir" && ! -L "$_sweep_dir" ]] || continue
-            find -P "$_sweep_dir" -mindepth 1 -maxdepth 8 -xdev -uid "$_BUILD_UID" -delete 2>/dev/null || true
+            find -P "$_sweep_dir" -mindepth 1 -xdev -uid "$_BUILD_UID" -delete 2>/dev/null || true
         done
         unset _sweep_roots _sweep_dir
     fi
-    kill_build_user_processes "$BUILD_USER"
-    if ! userdel "$BUILD_USER" >/dev/null 2>&1; then
-        print_warn "Failed to remove throwaway build user '${BUILD_USER}'; manual cleanup may be required."
+    if (( _BUILD_KILL_OK == 1 )) && ! kill_build_user_processes "$BUILD_USER"; then
+        _BUILD_KILL_OK=0
     fi
-    if getent group "$BUILD_GROUP" >/dev/null 2>&1; then
-        groupdel "$BUILD_GROUP" >/dev/null 2>&1 || true
+    if (( _BUILD_KILL_OK == 0 )); then
+        print_warn "Skipping userdel/groupdel for '${BUILD_USER}' because processes survived SIGKILL; manual cleanup required."
+    else
+        if ! userdel "$BUILD_USER" >/dev/null 2>&1; then
+            print_warn "Failed to remove throwaway build user '${BUILD_USER}'; manual cleanup may be required."
+        fi
+        if getent group "$BUILD_GROUP" >/dev/null 2>&1; then
+            groupdel "$BUILD_GROUP" >/dev/null 2>&1 || true
+        fi
     fi
 fi
-unset _BUILD_USER_THROWAWAY _BUILD_UID _APP_UID
+unset _BUILD_USER_THROWAWAY _BUILD_UID _BUILD_KILL_OK _APP_UID
 
 if [[ "${DELETE_DATA:-false}" == "true" ]]; then
     report_progress 75 "Purging ${APP_LABEL} data, configuration, backups, and user account..."
