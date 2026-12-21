@@ -17,6 +17,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from installer_test_helpers import replace_paths_once, stage_common_sh_into  # noqa: E402
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 
 MOCK_COMMAND = r'''#!/usr/bin/env python3
@@ -1803,6 +1804,30 @@ class KomgaInstallerTests(unittest.TestCase):
         cmds = self.read_commands()
         self.assertFalse(any(c["cmd"] == "systemctl" and c["args"] and c["args"][0] in ("start", "restart") for c in cmds))
         self.assertEqual((self.root / "opt/komga/.af-version").read_text().strip(), "1.30.2")
+
+    def test_default_logfile_and_java_paths_are_rewritable_without_env_overrides(self):
+        # Default paths must be assigned to plain variables before parameter expansion so
+        # path-rewriting fixtures (like InstallerFixture.rewrite) isolate them instead of
+        # falling through :-/abs/path to host /var/log/aetherflow, /usr/bin/java, or /usr/lib/jvm.
+        install_src = (ROOT / "packages/package/install/installpackage-komga").read_text(encoding="utf-8")
+        remove_src = (ROOT / "packages/package/remove/removepackage-komga").read_text(encoding="utf-8")
+        for forbidden in (
+            ":- /var/log/aetherflow",
+            ":-/var/log/aetherflow",
+            ":-/usr/bin/java",
+            ":-/usr/lib/jvm",
+        ):
+            self.assertNotIn(forbidden, install_src)
+            self.assertNotIn(forbidden, remove_src)
+
+
+class KomgaCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("komga")
 
 
 if __name__ == "__main__":

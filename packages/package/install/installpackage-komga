@@ -35,11 +35,14 @@ KOMGA_MIN_JAVA_MAJOR=17
 KOMGA_DEFAULT_JAVA_OPTS="-Djava.awt.headless=true -Xmx1g"
 KOMGA_DEFAULT_PORT=8450
 KOMGA_DEFAULT_READINESS_ATTEMPTS=180
-KOMGA_SYSTEM_JAVA_BIN="${AF_KOMGA_SYSTEM_JAVA_BIN:-/usr/bin/java}"
-KOMGA_JVM_DIR="${AF_KOMGA_JVM_DIR:-/usr/lib/jvm}"
+DEFAULT_KOMGA_SYSTEM_JAVA_BIN="/usr/bin/java"
+DEFAULT_KOMGA_JVM_DIR="/usr/lib/jvm"
+KOMGA_SYSTEM_JAVA_BIN="${AF_KOMGA_SYSTEM_JAVA_BIN:-$DEFAULT_KOMGA_SYSTEM_JAVA_BIN}"
+KOMGA_JVM_DIR="${AF_KOMGA_JVM_DIR:-$DEFAULT_KOMGA_JVM_DIR}"
 
 AF_PACKAGE_ACTION="${AF_PACKAGE_ACTION:-install}"
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
