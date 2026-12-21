@@ -25,11 +25,12 @@ CALLER_AF_PASS="${AF_PASS:-}"
 CALLER_AUTH_MODE="${HOUNDARR_AUTH_MODE:-}"
 CALLER_AUTH_PROXY_HEADER="${HOUNDARR_AUTH_PROXY_HEADER:-}"
 _AF_MASTER_CREDS_PREEXISTED=0
-_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-$_AF_DEFAULT_PRIMARY_CREDS_FILE}"
 if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
     _AF_MASTER_CREDS_PREEXISTED=1
 fi
-unset _AF_PRIMARY_CREDS_FILE
+unset _AF_DEFAULT_PRIMARY_CREDS_FILE _AF_PRIMARY_CREDS_FILE
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
@@ -64,7 +65,8 @@ HOUNDARR_NODE_MAJOR="24"
 MIN_PYTHON_MAJOR=3
 MIN_PYTHON_MINOR=13
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -395,8 +397,9 @@ case "$(to_lower_ascii "${AF_HOUNDARR_ALLOW_OPEN_SETUP:-0}")" in
 esac
 
 # Validate managed paths and refuse symlinks before taking locks or mutating the host.
+DEFAULT_SCRATCH_ROOT="/var/tmp"
 validate_config_paths "${INSTALL_DIR}/.af-version" "$ENV_FILE" "$UNIT_PATH" "${DATA_DIR}/.af-data-root"
-validate_existing_dirs_nofollow "$INSTALL_DIR" "$DATA_DIR" "$CONFIG_DIR" "$(dirname "$INSTALL_DIR")" "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+validate_existing_dirs_nofollow "$INSTALL_DIR" "$DATA_DIR" "$CONFIG_DIR" "$(dirname "$INSTALL_DIR")" "${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
 
 # Rotation policy (docs/marketplace-developer-guide.md):
 # Rotate an existing admin password only when AF_KEEP_EXISTING_SECRETS is NOT truthy
@@ -890,7 +893,7 @@ print((total + (1024 * 1024) - 1) // (1024 * 1024))
 PYSIZE
 }
 
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
 mkdir -p -m 0755 "$(dirname "$INSTALL_DIR")"
 if [[ ! -d "$SCRATCH_ROOT" ]]; then
     mkdir -p -m 0700 "$SCRATCH_ROOT"
@@ -1395,7 +1398,7 @@ PYPBS
         exit 1
     fi
     chown -hRP root:root "${STAGE_ROOT}/python"
-    chmod -R go-w,a+rX "${STAGE_ROOT}/python"
+    chmod -R u+rwX,go+rX,go-w "${STAGE_ROOT}/python"
     HOUNDARR_PYTHON="${STAGE_ROOT}/python/bin/python3"
     log_info "Staged verified standalone CPython ${PBS_ACTUAL_VER} (${PBS_ASSET_NAME})."
 fi
@@ -1936,7 +1939,7 @@ PYPNPM
         exit 1
     fi
     chown -hRP root:root "$PNPM_TOOLS_DIR"
-    chmod -R go-w,a+rX "$PNPM_TOOLS_DIR"
+    chmod -R u+rwX,go+rX,go-w "$PNPM_TOOLS_DIR"
 
     ensure_throwaway_build_user
 
@@ -2112,7 +2115,7 @@ chmod 0755 "${STAGE_ROOT}/${LAUNCHER_REL}"
 
 # Harden staged application tree as strictly root-owned read-only runtime.
 chown -hRP root:root "$STAGE_ROOT"
-chmod -R go-w,a+rX "$STAGE_ROOT"
+chmod -R u+rwX,go+rX,go-w "$STAGE_ROOT"
 
 # Clean WORK_TMP and any residual build resources BEFORE stage_app_archive and
 # verify disk space for the transactional backup before snapshotting data/config.
