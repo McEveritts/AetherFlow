@@ -94,50 +94,135 @@ keys = (
     "PHOTOPRISM_CONFIG_PATH",
     "PHOTOPRISM_DATABASE_DSN",
 )
+KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+EXPORT_RE = re.compile(r"^[ \t]*export[ \t]+")
+LINE_SEPS = frozenset("\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+
+def has_disallowed_char(text):
+    for ch in text:
+        o = ord(ch)
+        if (
+            ch == "\x00"
+            or ch == "\r"
+            or ch in LINE_SEPS
+            or (o < 0x20 and ch != "\t")
+            or (0x7F <= o <= 0x9F)
+            or o in (0x00A0, 0x1680, 0x200B, 0x202F, 0x205F, 0x2060, 0x3000, 0xFEFF)
+            or (0x2000 <= o <= 0x200A)
+            or (ch.isspace() and ch not in (" ", "\t"))
+        ):
+            return True
+    return False
+
 values = {}
-for line in raw.splitlines():
-    s = line.strip()
-    if not s or s.startswith("#") or "=" not in s:
-        continue
-    if re.match(r"^export\s+", s):
-        print(f"EXPORT\t{s.split('=', 1)[0].strip()}")
-        continue
-    k, v = s.split("=", 1)
-    k = k.strip()
-    v = v.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-        v = v[1:-1]
-    if k in keys:
-        values[k] = v
+if raw != "":
+    had_trailing_nl = raw.endswith("\n")
+    chunks = raw[:-1].split("\n") if had_trailing_nl else raw.split("\n")
+    for idx, chunk in enumerate(chunks):
+        line_no = idx + 1
+        has_nl = (idx < len(chunks) - 1) or had_trailing_nl
+        line = chunk[:-1] if (has_nl and chunk.endswith("\r")) else chunk
+
+        if has_disallowed_char(line):
+            print(f"SYNTAX\tline {line_no}")
+            continue
+
+        if line.strip(" \t") == "":
+            continue
+
+        trimmed_left = line.lstrip(" \t")
+        if trimmed_left[0] in ("#", ";"):
+            if line.rstrip(" \t").endswith("\\"):
+                print(f"SYNTAX\tline {line_no}")
+                break
+            continue
+
+        if EXPORT_RE.match(line):
+            after_export = EXPORT_RE.sub("", line, count=1)
+            raw_key = after_export.split("=", 1)[0].strip(" \t")
+            label = f"export {raw_key}" if KEY_RE.fullmatch(raw_key) else f"line {line_no}"
+            print(f"EXPORT\t{label}")
+            continue
+
+        if line[0] in (" ", "\t") or "=" not in line:
+            print(f"SYNTAX\tline {line_no}")
+            continue
+
+        k, raw_v = line.split("=", 1)
+        if not KEY_RE.fullmatch(k):
+            print(f"SYNTAX\tline {line_no}")
+            continue
+
+        if raw_v == "":
+            v = ""
+        elif raw_v[0] in (" ", "\t"):
+            print(f"SYNTAX\tline {line_no}")
+            continue
+        elif raw_v[0] == '"':
+            if len(raw_v) < 2 or not raw_v.endswith('"'):
+                print(f"SYNTAX\tline {line_no}")
+                if '"' not in raw_v[1:]:
+                    break
+                continue
+            inner = raw_v[1:-1]
+            if any(ch in inner for ch in ('"', "\\", "$", "`")):
+                print(f"SYNTAX\tline {line_no}")
+                continue
+            v = inner
+        elif raw_v[0] == "'":
+            if len(raw_v) < 2 or not raw_v.endswith("'"):
+                print(f"SYNTAX\tline {line_no}")
+                if "'" not in raw_v[1:]:
+                    break
+                continue
+            inner = raw_v[1:-1]
+            if "'" in inner:
+                print(f"SYNTAX\tline {line_no}")
+                continue
+            v = inner
+        else:
+            if raw_v[-1] in (" ", "\t"):
+                print(f"SYNTAX\tline {line_no}")
+                continue
+            if raw_v.endswith("\\"):
+                print(f"SYNTAX\tline {line_no}")
+                break
+            if any(ch in raw_v for ch in ('"', "'", "\\", "$", "`")):
+                print(f"SYNTAX\tline {line_no}")
+                continue
+            v = raw_v
+
+        if k in keys:
+            values[k] = v
 
 for k in keys:
     raw_v = values.get(k, "")
     if not raw_v:
         continue
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_v):
+    if has_disallowed_char(raw_v):
         print(f"INVALID\t{k}=" + ("(value redacted)" if k == "PHOTOPRISM_DATABASE_DSN" else repr(raw_v)))
         continue
     if k == "PHOTOPRISM_DATABASE_DSN":
-        if "#" in raw_v or raw_v != raw_v.strip():
-            print(f"INVALID\t{k}=" + ("(value redacted)" if k == "PHOTOPRISM_DATABASE_DSN" else raw_v))
+        if "#" in raw_v or raw_v != raw_v.strip(" \t"):
+            print(f"INVALID\t{k}=(value redacted)")
             continue
         if raw_v.startswith("file:"):
             rest = raw_v[5:]
             if rest.startswith("///"):
                 p = rest[2:]
             elif rest.startswith("//"):
-                print(f"INVALID\t{k}=" + ("(value redacted)" if k == "PHOTOPRISM_DATABASE_DSN" else raw_v))
+                print(f"INVALID\t{k}=(value redacted)")
                 continue
             else:
                 p = rest
         else:
             p = raw_v
         p = p.split("?", 1)[0]
-        if not p or p != p.strip():
-            print(f"INVALID\t{k}=" + ("(value redacted)" if k == "PHOTOPRISM_DATABASE_DSN" else raw_v))
+        if not p or p != p.strip(" \t"):
+            print(f"INVALID\t{k}=(value redacted)")
             continue
     else:
-        p = raw_v.strip()
+        p = raw_v.strip(" \t")
         if not p:
             continue
         if p != raw_v:
@@ -155,6 +240,7 @@ for k in keys:
 PYEOF
 )"
         if [[ -n "$_external_paths" ]]; then
+            _ext_uncertain=false
             while IFS=$'\t' read -r _ext_kind _ext_item; do
                 [[ -n "$_ext_item" ]] || continue
                 case "$_ext_kind" in
@@ -164,11 +250,20 @@ PYEOF
                     EXPORT)
                         print_info "Ignoring unsupported shell 'export' syntax in /etc/photoprism/photoprism.env (systemd EnvironmentFile= ignores 'export KEY=' lines): ${_ext_item}"
                         ;;
+                    SYNTAX)
+                        print_info "Ignoring unsupported syntax in /etc/photoprism/photoprism.env while scanning for external paths: ${_ext_item}"
+                        _ext_uncertain=true
+                        ;;
                     INVALID)
                         print_info "Ignoring invalid PhotoPrism path in photoprism.env (non-absolute, contains '//', '..', '#', leading/trailing whitespace, or unsupported file:// URI): ${_ext_item}"
                         ;;
                 esac
             done <<< "$_external_paths"
+            if [[ "$_ext_uncertain" == true ]]; then
+                # systemd may read unsupported lines differently (an unclosed quote swallows the
+                # following lines, a bare CR splits a line), so the list above can be incomplete.
+                print_warning "Could not fully determine external PhotoPrism paths from /etc/photoprism/photoprism.env (unsupported syntax above); check operator-relocated paths manually before reusing them."
+            fi
         fi
     fi
     purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"

@@ -723,11 +723,25 @@ def parse_yaml_fallback(text, yaml_path):
         raw_trimmed = raw_line[indent:]
         # Detect explicit null root documents (e.g. '!!null', '--- ~', '--- null') before
         # generic tag/inline-content refusals so fallback matches PyYAML's null-doc message.
-        if indent == 0 and not seen_content:
+        if not seen_content:
             raw_no_comment = raw_trimmed.split(" #", 1)[0].rstrip(" ")
-            if raw_no_comment in ("!!null", "~", "null", "Null", "NULL"):
+            _null_tokens = (
+                "!!null",
+                "!!null ''",
+                '!!null ""',
+                "!!null ~",
+                "!<tag:yaml.org,2002:null>",
+                "!<tag:yaml.org,2002:null> ''",
+                '!<tag:yaml.org,2002:null> ""',
+                "!<tag:yaml.org,2002:null> ~",
+                "~",
+                "null",
+                "Null",
+                "NULL",
+            )
+            if raw_no_comment in _null_tokens:
                 fail_null_doc()
-            if raw_no_comment.startswith("--- ") and raw_no_comment[4:].strip(" ") in ("~", "null", "Null", "NULL", "!!null"):
+            if indent == 0 and raw_no_comment.startswith("--- ") and raw_no_comment[4:].strip(" ") in _null_tokens:
                 fail_null_doc()
         body = strip_comment_and_validate(raw_trimmed, line_no)
         if not body:
@@ -755,7 +769,7 @@ def parse_yaml_fallback(text, yaml_path):
         if indent > root_indent:
             if not expecting_block_child:
                 fail(f"line {line_no}: unexpected indented continuation line")
-            if body == "<<" or re.match(r"^<<\s*:", body):
+            if body == "<<" or re.match(r"^(?:-\s+)*<<\s*(?::|$)", body):
                 fail(f"line {line_no}: YAML merge keys ('<<') are not supported")
             if body.startswith(("?", "|", ">", "[", "]")) or re.match(r"^-\s+[|>\[\]?]", body):
                 fail(f"line {line_no}: unsupported nested YAML syntax")
@@ -807,7 +821,7 @@ def parse_yaml_fallback(text, yaml_path):
             if k == "<<":
                 fail(f"line {line_no}: YAML merge keys ('<<') are not supported")
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", k):
-                fail(f"line {line_no}: unsupported YAML key syntax {k!r}")
+                fail(f"line {line_no}: unsupported YAML key syntax")
 
         if k == "<<":
             fail(f"line {line_no}: YAML merge keys ('<<') are not supported")
@@ -914,7 +928,9 @@ def parse_options_mapping(text, yaml_path):
                 visited.add(nid)
                 if isinstance(node, yaml.MappingNode):
                     for key_node, val_node in node.value:
-                        if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
+                        if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge" or (
+                            isinstance(key_node, yaml.ScalarNode) and key_node.value == "<<"
+                        ):
                             raise ValueError(
                                 f"Refusing {yaml_path}: YAML merge keys ('<<') are not supported."
                             )
@@ -1292,7 +1308,7 @@ fi
 # ${ConfigPath}/defaults.{yml,yaml}; survives updates/rollback and is removed with /opt/photoprism.
 printf '# managed by AetherFlow\n' > "${STAGE_DIR}/.af-defaults.yml"
 chmod 0755 "$STAGE_DIR"
-chmod -R a-s,go-w,a+rX "$STAGE_DIR"
+chmod -R a-s,u+rwX,go+rX,go-w "$STAGE_DIR"
 chmod 0755 "${STAGE_DIR}/bin/photoprism"
 chmod 0644 "${STAGE_DIR}/.af-defaults.yml"
 chown -hRP root:root "$STAGE_DIR"
@@ -1309,10 +1325,11 @@ fi
 
 # Rollback hook to clean up empty directories and the system user created during a failed fresh install.
 PP_CREATED_USER=0
+PP_SERVICE_RAN=0
 PP_CREATED_DIRS_FILE=""
 
 photoprism_archive_rollback_hook() {
-    local _dirs_remaining=0 _rmdir_result=""
+    local _dirs_remaining=0 _rmdir_result="" _preexist_result=""
     if [[ -n "${PP_CREATED_DIRS_FILE:-}" && -f "$PP_CREATED_DIRS_FILE" && ! -L "$PP_CREATED_DIRS_FILE" ]]; then
         # Remove recorded dirs deepest-first without following symlinks in ANY path component
         # (the service user may have swapped a parent for a symlink). A recorded path that is now a
@@ -1373,13 +1390,80 @@ PYEOF
         # The record exists but is not a plain file: we cannot tell what was created.
         _dirs_remaining=1
     fi
+    # If this run created the photoprism user AND PhotoPrism already ran (migrate/start), check
+    # whether any pre-existing writable directory still exists and is non-empty (e.g. migrate
+    # wrote storage/serial or storage/cache/.ppignore into a pre-existing directory). Refusing to
+    # purge the user prevents leaving orphaned files owned by a deleted UID.
+    if [[ "${PP_CREATED_USER:-0}" -eq 1 && "$_dirs_remaining" -eq 0 && "${PP_SERVICE_RAN:-0}" -eq 1 ]]; then
+        _preexist_result="$(python3 -I - \
+            "$APP_DATA_DIR" \
+            "$STORAGE_PATH" \
+            "${STORAGE_PATH}/cache" \
+            "$PP_CONFIG_PATH" \
+            "${STORAGE_PATH}/sidecar" \
+            "${STORAGE_PATH}/albums" \
+            "${STORAGE_PATH}/backup" \
+            "${STORAGE_PATH}/users" \
+            "$ORIGINALS_PATH" \
+            "$IMPORT_PATH" \
+            "$PP_DATABASE_DIR" <<'PYEOF' 2>/dev/null
+import errno, os, sys
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+def open_dir_nofollow(path):
+    if not path.startswith("/"):
+        raise OSError(errno.EINVAL, "non-absolute path")
+    parts = [part for part in path.split("/") if part]
+    if not parts or "." in parts or ".." in parts:
+        raise OSError(errno.EINVAL, "unsafe path")
+    fd = os.open("/", DIR_FLAGS)
+    try:
+        for comp in parts:
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+remaining = False
+seen = set()
+for raw in sys.argv[1:]:
+    if not raw or raw in seen:
+        continue
+    seen.add(raw)
+    try:
+        fd = open_dir_nofollow(raw)
+    except FileNotFoundError:
+        continue
+    except OSError:
+        remaining = True
+        break
+    try:
+        with os.scandir(fd) as it:
+            if next(it, None) is not None:
+                remaining = True
+                break
+    except OSError:
+        remaining = True
+        break
+    finally:
+        os.close(fd)
+
+print("REMAINING" if remaining else "CLEAN")
+PYEOF
+)" || _preexist_result="REMAINING"
+        [[ "$_preexist_result" == "CLEAN" ]] || _dirs_remaining=1
+    fi
     # Never delete the user while files it owns remain (e.g. storage/serial written by
     # photoprism migrate): a later useradd could reuse the UID and inherit them.
     if [[ "${PP_CREATED_USER:-0}" -eq 1 ]]; then
         if [[ "$_dirs_remaining" -eq 0 ]]; then
             DELETE_DATA=true purge_system_user "$APP_USER" --keep-home || true
         else
-            print_warning "Keeping the '${APP_USER}' system user because directories created by this install could not be removed during rollback (they may contain files owned by it)."
+            print_warning "Keeping the '${APP_USER}' system user because directories created by this install or pre-existing writable directories still contain files after rollback (they may be owned by it)."
         fi
     fi
     return 0
@@ -1556,7 +1640,11 @@ EOF
     )
 else
     # Preserve existing secrets, operator path overrides, and custom PHOTOPRISM_SITE_URL on update/reinstall.
-    safe_config_python "$ENV_FILE" "$BIND_ADDRESS" "$APP_PORT" "$MANAGED_SITE_URL" "$BASE_DOMAIN" "$APP_INSTALL_DIR" "$APP_DEFAULTS_YAML" "$STORAGE_PATH" "$ORIGINALS_PATH" "$IMPORT_PATH" "$GENERATED_AUTH_SECRET" <<'PYEOF'
+    # Uses the exact same strict fail-closed parser (PHOTOPRISM_ENV_PARSER_PY) and guarantees
+    # every emitted line conforms to the strict photoprism.env subset.
+    {
+        printf '%s\n' "$PHOTOPRISM_ENV_PARSER_PY"
+        cat <<'PYEOF'
 import re, sys
 
 (
@@ -1574,28 +1662,26 @@ import re, sys
 ) = sys.argv[1:12]
 
 with ManagedConfig(env_path, create_parents=False) as cfg:
-    existing_lines = cfg.read_text(max_bytes=262144).splitlines()
+    raw_env = cfg.read_text(max_bytes=262144)
 
-def parse_kv(line):
-    s = line.strip()
-    if not s or s.startswith("#") or "=" not in s:
-        return None, None
-    if re.match(r"^export\s+", s):
-        raise ValueError(
-            f"Unsupported shell 'export ' syntax in {env_path}: systemd EnvironmentFile= ignores "
-            "'export KEY=...' lines; remove the leading 'export ' prefix."
-        )
-    k, v = s.split("=", 1)
-    v = v.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-        v = v[1:-1]
-    return k.strip(), v
+entries, current = parse_photoprism_env(raw_env, env_path)
 
-current = {}
-for line in existing_lines:
-    k, v = parse_kv(line)
-    if k:
-        current[k] = v
+def format_env_line(key, val):
+    if not _PP_ENV_KEY_RE.fullmatch(key):
+        raise ValueError(f"Cannot emit invalid env key: {key}")
+    if val == "":
+        return f"{key}="
+    if (
+        val[0] not in (" ", "\t")
+        and val[-1] not in (" ", "\t")
+        and not any(ch in val for ch in ('"', "'", "\\", "$", "`"))
+    ):
+        return f"{key}={val}"
+    if not any(ch in val for ch in ('"', "\\", "$", "`")):
+        return f'{key}="{val}"'
+    if "'" not in val:
+        return f"{key}='{val}'"
+    raise ValueError(f"Cannot safely serialize {key} in strict photoprism.env subset.")
 
 cur_site = current.get("PHOTOPRISM_SITE_URL", "").rstrip("/")
 managed_sites = {"", "http://photoprism.aether.local"}
@@ -1651,20 +1737,20 @@ UNSET_WHEN_EMPTY = {
 
 seen = set()
 out_lines = []
-for line in existing_lines:
-    k, v = parse_kv(line)
+for kind, line, k, v in entries:
+    if kind != "kv":
+        out_lines.append(line)
+        continue
     # Never retain plaintext admin password or Docker-only PHOTOPRISM_DISABLE_CHOWN.
     if k in ("PHOTOPRISM_ADMIN_PASSWORD", "PHOTOPRISM_ADMIN_PASSWORD_FILE", "PHOTOPRISM_DISABLE_CHOWN"):
         continue
     if k in forced:
         if k not in seen:
-            out_lines.append(f"{k}={forced[k]}")
+            out_lines.append(format_env_line(k, forced[k]))
             seen.add(k)
         continue
     if k in UNSET_WHEN_EMPTY:
-        # Respect last-assignment-wins from preflight: if effective value is empty, drop all lines for k
-        # (defaults below will re-emit managed defaults; optional keys stay unset).
-        if not current.get(k, "").strip() or not v.strip():
+        if not current.get(k, "").strip(" \t") or not v.strip(" \t"):
             continue
     if k in defaults:
         seen.add(k)
@@ -1672,15 +1758,19 @@ for line in existing_lines:
 
 for k, v in forced.items():
     if k not in seen:
-        out_lines.append(f"{k}={v}")
+        out_lines.append(format_env_line(k, v))
         seen.add(k)
 for k, v in defaults.items():
     if k not in seen:
-        out_lines.append(f"{k}={v}")
+        out_lines.append(format_env_line(k, v))
         seen.add(k)
 
-safe_write_text(env_path, "\n".join(out_lines) + "\n", 0o600)
+rendered = "\n".join(out_lines) + "\n"
+# Self-check: guarantee every emitted line conforms to the strict photoprism.env subset.
+parse_photoprism_env(rendered, env_path)
+safe_write_text(env_path, rendered, 0o600)
 PYEOF
+    } | safe_config_python "$ENV_FILE" "$BIND_ADDRESS" "$APP_PORT" "$MANAGED_SITE_URL" "$BASE_DOMAIN" "$APP_INSTALL_DIR" "$APP_DEFAULTS_YAML" "$STORAGE_PATH" "$ORIGINALS_PATH" "$IMPORT_PATH" "$GENERATED_AUTH_SECRET"
 fi
 # Keep photoprism.env root-only 0600 (holds PHOTOPRISM_AUTH_SECRET; systemd reads EnvironmentFile as root).
 chown -h root:root "$ENV_FILE"
@@ -1758,20 +1848,9 @@ child_env = {
     "LOGNAME": app_user,
     "LANG": "C.UTF-8",
 }
-for line in raw.splitlines():
-    s = line.strip()
-    if not s or s.startswith("#") or "=" not in s:
-        continue
-    if re.match(r"^export\s+", s):
-        raise RuntimeError(
-            f"Unsupported shell export syntax in {env_path}: systemd EnvironmentFile= ignores export KEY= lines."
-        )
-    k, v = s.split("=", 1)
-    k = k.strip()
-    v = v.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("\"", "\x27"):
-        v = v[1:-1]
-    if not k or not KEY_RE.fullmatch(k) or k in FORBIDDEN_ENV_KEYS:
+_, parsed_env = parse_photoprism_env(raw, env_path)
+for k, v in parsed_env.items():
+    if k in FORBIDDEN_ENV_KEYS:
         continue
     if k in ALLOWED_EXACT or k.startswith(ALLOWED_PREFIXES):
         child_env[k] = v
@@ -1819,11 +1898,14 @@ os.execve(
 '
 
 MIGRATE_RC=0
+PP_SERVICE_RAN=1
+PHOTOPRISM_MIGRATE_SCRIPT="${PHOTOPRISM_ENV_PARSER_PY}
+${PHOTOPRISM_MIGRATE_LAUNCHER}"
 if [[ "$DB_RETAINED" -eq 0 ]]; then
-    printf '%s' "$ADMIN_PASS" | af_logged python3 -I -c "$PHOTOPRISM_MIGRATE_LAUNCHER" \
+    printf '%s' "$ADMIN_PASS" | af_logged python3 -I -c "$PHOTOPRISM_MIGRATE_SCRIPT" \
         "$ENV_FILE" "$APP_USER" "$APP_DATA_DIR" "$APP_BINARY" "$APP_DEFAULTS_YAML" "1" "$ADMIN_USER_LOWER" 9>&- || MIGRATE_RC=$?
 else
-    af_logged python3 -I -c "$PHOTOPRISM_MIGRATE_LAUNCHER" \
+    af_logged python3 -I -c "$PHOTOPRISM_MIGRATE_SCRIPT" \
         "$ENV_FILE" "$APP_USER" "$APP_DATA_DIR" "$APP_BINARY" "$APP_DEFAULTS_YAML" "0" "" </dev/null 9>&- || MIGRATE_RC=$?
 fi
 
@@ -1981,7 +2063,7 @@ ${SUPP_GROUPS_DIRECTIVE:+${SUPP_GROUPS_DIRECTIVE}
 }WorkingDirectory=${APP_INSTALL_DIR}
 EnvironmentFile=${ENV_FILE}
 UMask=0077
-ExecStart=${APP_BINARY} start
+ExecStart=${APP_BINARY} --http-host=${BIND_ADDRESS} --http-port=${APP_PORT} --defaults-yaml=${APP_DEFAULTS_YAML} start
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=45
@@ -2017,6 +2099,145 @@ if [[ "$PROBE_HOST" != "127.0.0.1" ]]; then
     READINESS_TARGET="http://${PROBE_HOST}:${APP_PORT}/api/v1/status"
 fi
 wait_for_service_ready "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET" "$READINESS_ATTEMPTS"
+
+# Post-readiness live listener verification: confirm the PhotoPrism service is not bound outside
+# BIND_ADDRESS (or on upstream default port 2342 when another port is configured). Runs BEFORE
+# finish_app_archive_update so any violation triggers full rollback.
+if command -v ss >/dev/null 2>&1; then
+    PP_MAIN_PID="$(systemctl show -p MainPID "$SERVICE_NAME" 2>/dev/null | awk -F= '/^MainPID=/ { print $2; exit }' || true)"
+    [[ "$PP_MAIN_PID" =~ ^[0-9]+$ ]] || PP_MAIN_PID=0
+    _ss_rc=0
+    _ss_out="$(ss -Hltnp "sport = :${APP_PORT}" 2>/dev/null)" || _ss_rc=$?
+    if [[ "$_ss_rc" -eq 0 && "$APP_PORT" != "2342" ]]; then
+        _ss_2342=""
+        _ss_2342="$(ss -Hltnp "sport = :2342" 2>/dev/null)" || _ss_rc=$?
+        if [[ "$_ss_rc" -eq 0 && -n "$_ss_2342" ]]; then
+            if [[ -n "$_ss_out" ]]; then
+                printf -v _ss_out '%s\n%s' "$_ss_out" "$_ss_2342"
+            else
+                _ss_out="$_ss_2342"
+            fi
+        fi
+    fi
+    if [[ "$_ss_rc" -ne 0 ]]; then
+        print_warning "Skipping live listener verification for ${SERVICE_NAME}: 'ss -Hltnp' exited with status ${_ss_rc}."
+    elif ! python3 -I - "$BIND_ADDRESS" "$APP_PORT" "$SERVICE_NAME" "$PP_MAIN_PID" 3<<<"$_ss_out" <<'PYEOF'
+import ipaddress, os, re, socket, sys
+
+bind_addr, expected_port, service_name, main_pid_raw = sys.argv[1:5]
+main_pid = int(main_pid_raw) if main_pid_raw.isdigit() else 0
+with os.fdopen(3, "r", encoding="utf-8", errors="replace") as fh:
+    ss_out = fh.read()
+
+USERS_RE = re.compile(r'\("([^"]+)",pid=(\d+),fd=\d+\)')
+
+def normalize_host(host):
+    h = host.strip()
+    # ss prints scoped IPv6 as "[::1]%lo" (scope outside the brackets) or "[::1%lo]".
+    if "%" in h:
+        h = h.split("%", 1)[0]
+    if h.startswith("["):
+        h = h[1:]
+    if h.endswith("]"):
+        h = h[:-1]
+    if h == "*":
+        return "*"
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return str(ip)
+    except ValueError:
+        return h.lower()
+
+def host_matches(actual_raw, expected_raw):
+    actual = normalize_host(actual_raw)
+    expected = normalize_host(expected_raw)
+    if expected in ("0.0.0.0", "*"):
+        return actual in ("0.0.0.0", "*", "::", "127.0.0.1")
+    if expected == "::":
+        return actual in ("::", "*", "0.0.0.0")
+    if expected == "localhost":
+        return actual in ("127.0.0.1", "::1")
+    if actual in ("*", "0.0.0.0", "::"):
+        return False
+    if actual == expected:
+        return True
+    return actual in resolved_addresses(expected)
+
+_RESOLVED = {}
+
+def resolved_addresses(name):
+    # A hostname AF_BIND_ADDRESS is accepted at :76; PhotoPrism binds one of its addresses,
+    # so compare against what the name resolves to (an unresolvable name matches nothing).
+    try:
+        ipaddress.ip_address(name)
+        return set()
+    except ValueError:
+        pass
+    if name not in _RESOLVED:
+        addrs = set()
+        try:
+            for info in socket.getaddrinfo(name, None, proto=socket.IPPROTO_TCP):
+                addrs.add(normalize_host(info[4][0]))
+        except (OSError, UnicodeError):
+            pass
+        _RESOLVED[name] = addrs
+    return _RESOLVED[name]
+
+def is_owned_by_service(users_field):
+    for _proc_name, pid_str in USERS_RE.findall(users_field):
+        pid = int(pid_str)
+        # Ownership is decided only by MainPID or the unit's cgroup: a foreign process that is
+        # also named "photoprism" (a manual install, a migration) must not fail this install.
+        if main_pid > 0 and pid == main_pid:
+            return True
+        try:
+            with open(f"/proc/{pid}/cgroup", "r", encoding="utf-8", errors="replace") as cg:
+                if f"{service_name}.service" in cg.read():
+                    return True
+        except OSError:
+            pass
+    return False
+
+violations = []
+for raw_line in ss_out.splitlines():
+    line = raw_line.strip()
+    if not line:
+        continue
+    fields = line.split()
+    if len(fields) < 5 or fields[0].upper() != "LISTEN":
+        continue
+    local_addr = fields[3]
+    users_col = " ".join(fields[5:]) if len(fields) > 5 else ""
+    if not users_col or not is_owned_by_service(users_col):
+        continue
+    if ":" not in local_addr:
+        violations.append(f"{local_addr} (unparseable local address)")
+        continue
+    host_part, port_part = local_addr.rsplit(":", 1)
+    if port_part != expected_port:
+        violations.append(f"{local_addr} (unexpected port; expected {bind_addr}:{expected_port})")
+        continue
+    if not host_matches(host_part, bind_addr):
+        violations.append(f"{local_addr} (bound outside {bind_addr})")
+
+if violations:
+    sys.stderr.write(
+        f"ERROR: {service_name} live listener check failed — unexpected socket(s) owned by PhotoPrism: "
+        + "; ".join(violations)
+        + "\n"
+    )
+    sys.exit(1)
+PYEOF
+    then
+        print_error "${APP_LABEL} live listener verification failed; rolling back."
+        exit 1
+    fi
+else
+    print_warning "Skipping live listener verification for ${SERVICE_NAME}: 'ss' command is not installed."
+fi
+
 finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READINESS_TARGET"
 
 commit_app_versions
