@@ -18,6 +18,7 @@ import unittest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 from installer_test_helpers import replace_paths_once, stage_common_sh_into
 
 
@@ -1649,6 +1650,30 @@ class OliveTinInstallerTests(unittest.TestCase):
         self.assertIn("does not contain the expected executable", r3.stdout + r3.stderr + self.install_log())
         leaked = list((self.root / "var/tmp").glob("olivetin-*"))
         self.assertEqual(leaked, [], f"Expected no leaked scratch workdir/archive, found: {leaked}")
+
+    def test_default_logfile_and_scratch_paths_are_rewritable_without_env_overrides(self):
+        # Default paths must be assigned to plain variables before parameter expansion so
+        # path-rewriting fixtures (like InstallerFixture.rewrite) isolate them instead of
+        # falling through :-/abs/path to host /var/log/aetherflow or /var/tmp.
+        install_src = (ROOT / "packages/package/install/installpackage-olivetin").read_text(encoding="utf-8")
+        remove_src = (ROOT / "packages/package/remove/removepackage-olivetin").read_text(encoding="utf-8")
+        for forbidden in (
+            ":-/var/log/aetherflow",
+            ":- /var/log/aetherflow",
+            ":-/var/tmp",
+            ":- /var/tmp",
+        ):
+            self.assertNotIn(forbidden, install_src)
+            self.assertNotIn(forbidden, remove_src)
+
+
+class OliveTinCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("olivetin")
 
 
 if __name__ == "__main__":
