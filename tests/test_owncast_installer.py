@@ -1017,6 +1017,10 @@ with COMMANDS.open("a", encoding="utf-8") as cf:
 
 failure = os.environ.get("AF_FIXTURE_FAILURE", "")
 in_bootstrap_ns = os.environ.get("AF_IN_BOOTSTRAP_NS") == "1"
+# Owncast < 0.3.0 has no RTMP bind-address setting: no rtmpserverbindaddress route
+# (404) and no rtmpServerAddress in /api/admin/serverconfig (upstream v0.2.5 openapi.yaml).
+api_version = os.environ.get("AF_FIXTURE_OWNCAST_API_VERSION", "0.3.0")
+legacy_rtmp_api = api_version.startswith("0.2.")
 
 # Parse curl options
 stdin_cfg = ""
@@ -1138,12 +1142,12 @@ if url.startswith("http://127.0.0.1:"):
             if failure == "bootstrap-readiness":
                 sys.exit(22)
             log_event({{"event": "bootstrap_readiness", "url": url}})
-            emit_http(200, json.dumps({{"online": False, "versionNumber": "0.3.0"}}))
+            emit_http(200, json.dumps({{"online": False, "versionNumber": api_version}}))
         else:
             if failure == "readiness":
                 sys.exit(22)
             log_event({{"event": "real_readiness", "url": url}})
-            emit_http(200, json.dumps({{"online": False, "versionNumber": "0.3.0"}}))
+            emit_http(200, json.dumps({{"online": False, "versionNumber": api_version}}))
 
     if path.startswith("/api/admin/"):
         if not in_bootstrap_ns:
@@ -1197,7 +1201,7 @@ if url.startswith("http://127.0.0.1:"):
             log_event({{"event": "rotate_streamkeys", "path": path, "key_count": len(val)}})
             emit_http(200, json.dumps({{"success": True, "message": "changed"}}))
 
-        if path == "/api/admin/config/rtmpserverbindaddress" and method == "POST":
+        if path == "/api/admin/config/rtmpserverbindaddress" and method == "POST" and not legacy_rtmp_api:
             payload = json.loads(body)
             bind_val = payload.get("value")
             if not isinstance(bind_val, str) or not bind_val:
@@ -1219,6 +1223,8 @@ if url.startswith("http://127.0.0.1:"):
 
         if path == "/api/admin/serverconfig" and method == "GET":
             log_event({{"event": "verify_serverconfig", "path": path}})
+            if legacy_rtmp_api:
+                emit_http(200, json.dumps({{"streamKeys": state["stream_keys"]}}))
             if failure == "api-missing-streamkeys":
                 emit_http(200, json.dumps({{"rtmpServerAddress": state["rtmp_bind_address"]}}))
             if failure == "api-missing-rtmp-addr":
@@ -1869,6 +1875,51 @@ class OwncastInstallerTests(unittest.TestCase):
             self.assertEqual(fx.ufw_owncast_rules(), [])
             bind_events4 = [e for e in _read_jsonl(fx.events_log) if e["event"] == "set_rtmp_bind"]
             self.assertEqual([e["value"] for e in bind_events4], ["127.0.0.1"])
+
+    def test_owncast_02x_without_rtmp_bind_api_installs_reinstalls_and_updates(self) -> None:
+        """VM drill 20261220-182332-owncast-27769: Owncast 0.2.5 has no rtmpserverbindaddress
+        route (HTTP 404) and no rtmpServerAddress, and always listens on all interfaces."""
+        legacy = {"AF_FIXTURE_OWNCAST_API_VERSION": "0.2.5"}
+        with OwncastFixture() as fx:
+            fx.set_release("0.2.5")
+
+            # A loopback-only RTMP bind can't be honoured on 0.2.x: refuse before any change.
+            refused = fx.run_owncast("install", AF_OWNCAST_EXPOSE_RTMP="0", **legacy)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("AF_OWNCAST_EXPOSE_RTMP=0 needs Owncast 0.3.0 or later", refused.stdout + refused.stderr)
+            self.assertFalse((fx.root / "opt/owncast/.af-version").exists())
+            self.assertNotIn("releases/download/", (fx.root / "commands.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(fx.ufw_owncast_rules(), [])
+
+            # Default (exposed) install: no bind-address call, verification still runs.
+            fx.events_log.write_text("", encoding="utf-8")
+            installed = fx.run_owncast("install", **legacy)
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            self.assertEqual((fx.root / "opt/owncast/.af-version").read_text(encoding="utf-8").strip(), "0.2.5")
+            events = _read_jsonl(fx.events_log)
+            self.assertEqual([e for e in events if e["event"] == "set_rtmp_bind"], [])
+            self.assertTrue([e for e in events if e["event"] == "verify_serverconfig"])
+            log_file = fx.root / "var/log/aetherflow/install-owncast.log"
+            legacy_note = "has no RTMP bind-address setting"
+            self.assertIn(legacy_note, log_file.read_text(encoding="utf-8"))
+            self.assertEqual(fx.ufw_owncast_rules(), [("1935/tcp", False), ("1935/tcp", True)])
+            self.assertTrue((fx.root / "active-af-owncast.service").exists())
+
+            # Reinstall over the existing 0.2.5 database (serverconfig has no rtmpServerAddress).
+            fx.events_log.write_text("", encoding="utf-8")
+            reinstalled = fx.run_owncast("reinstall", **legacy)
+            self.assertEqual(reinstalled.returncode, 0, reinstalled.stdout + reinstalled.stderr)
+            self.assertEqual([e for e in _read_jsonl(fx.events_log) if e["event"] == "set_rtmp_bind"], [])
+            self.assertEqual((fx.root / "opt/owncast/.af-version").read_text(encoding="utf-8").strip(), "0.2.5")
+
+            # 0.2.5 -> 0.3.0 takes the 0.3.0 path again and ends up bound to 0.0.0.0.
+            fx.set_release("0.3.0")
+            notes_before_update = log_file.read_text(encoding="utf-8").count(legacy_note)
+            updated = fx.run_owncast("update")
+            self.assertEqual(updated.returncode, 0, updated.stdout + updated.stderr)
+            self.assertEqual((fx.root / "opt/owncast/.af-version").read_text(encoding="utf-8").strip(), "0.3.0")
+            self.assertEqual(fx.api_state()["rtmp_bind_address"], "0.0.0.0")
+            self.assertEqual(log_file.read_text(encoding="utf-8").count(legacy_note), notes_before_update)
 
     def test_n6_real_unit_listener_ownership_blocks_port_squatter_and_supports_proc_fallback(self) -> None:
         """N6: Foreign listener on 127.0.0.1:<port> fails closed before readiness/lock/firewall; /proc fallback works when ss omits pid=."""
