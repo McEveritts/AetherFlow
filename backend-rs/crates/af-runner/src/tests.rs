@@ -318,8 +318,8 @@ fn selfhosted_gap_units_keep_their_sandbox_hardening() {
     assert!(gokapi_dropin.contains("ProcSubset=all"));
     assert!(gokapi_dropin.contains("ProtectHome=yes"));
 
-    // MeTube, PhotoPrism and the other Tier 1 units set ProtectHome=true; the drop-in must not
-    // downgrade it.
+    // MeTube, PhotoPrism and the other new marketplace units set ProtectHome=true; the drop-in
+    // must not downgrade it.
     for unit in [
         "af-metube.service",
         "af-photoprism.service",

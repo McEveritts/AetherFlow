@@ -1091,7 +1091,7 @@ stage_app_archive() {
     AF_ARCHIVE_BACKUP="$(mktemp -d "${destination}.af-backup.XXXXXX")"
     chmod 700 "$AF_ARCHIVE_BACKUP"
     printf '%s\n' "$unit" > "$AF_ARCHIVE_BACKUP/.af-archive-owner"
-    # Additive (Tier 1 lead): a caller that already stopped "$unit" before staging sets
+    # A caller that already stopped "$unit" before staging sets
     # AF_ARCHIVE_PRESTOPPED=true, so a failure or signal before the stop below still restarts
     # the previous release on rollback (gated on AF_ARCHIVE_PREVIOUS like the normal path).
     # Set before the trap swap so no signal can reach the rollback with the flag still unset.
@@ -1184,7 +1184,7 @@ PYEOF
     fi
     stop_systemd_unit "$unit"
     AF_ARCHIVE_STOPPED=true
-    # Additive (Tier 1 lead): re-check state paths now that the service is stopped and before root
+    # Re-check state paths now that the service is stopped and before root
     # copies them. A still-running service user could have swapped an ancestor directory (or a
     # -wal/-shm sidecar) for a symlink after the pre-stop checks; cp -a would then follow it as root
     # and the later restore would fail. Symlinks owned by root (or the installing user) are trusted

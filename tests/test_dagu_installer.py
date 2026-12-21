@@ -3553,7 +3553,7 @@ class DaguInstallerTests(unittest.TestCase):
         # 3) Any unanchored quoted `setupRequired: "true"` must still fail closed as open without POST.
         r1 = self.run_script("install")
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
-        # Also verify extracted install tree permissions under umask 077 (ThinkPad addendum item 3).
+        # Also verify extracted install tree permissions under umask 077.
         self.assertEqual(self.app_dir.stat().st_mode & 0o777, 0o755)
         self.assertEqual((self.app_dir / "dagu").stat().st_mode & 0o777, 0o755)
 

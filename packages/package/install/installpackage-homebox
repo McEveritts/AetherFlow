@@ -1106,7 +1106,7 @@ case "$AF_PACKAGE_ACTION" in
         ;;
 esac
 
-# FINDINGS #10: HomeBox uses comparable SemVer versions across Stable and Nightly
+# HomeBox uses comparable SemVer versions across Stable and Nightly
 # (comparable_with_stable=true), so a channel switch never needs to bypass
 # downgrade protection. Keep AF_CHANNEL_SWITCH=1 only for the documented
 # catalog-withdrawal Reinstall exception (docs/marketplace.md "Reinstall
@@ -1734,7 +1734,7 @@ fi
 
 # Defer apt-get until AFTER release resolution and the SemVer no-downgrade check
 # whenever curl and python3 are already available, so no-target channel-switch
-# downgrades (FINDINGS #10) and bad release metadata fail before any host change.
+# downgrades and bad release metadata fail before any host change.
 PREREQS_INSTALLED=0
 homebox_install_prereqs() {
     [[ "${PREREQS_INSTALLED:-0}" -eq 1 ]] && return 0
