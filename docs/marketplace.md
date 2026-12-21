@@ -307,8 +307,10 @@ The table below lists each package's Nightly selector label and upstream track f
 
 | App | Nightly label | Track |
 | :--- | :--- | :--- |
+| **Actual Budget** (`actualbudget`) | Nightly | npm (`@actual-app/sync-server`, dist-tag `nightly`) — Actual Budget's daily nightly builds of the sync server. |
 | **AdGuard Home** (`adguardhome`) | Nightly (beta) | GitHub pre-releases (`AdguardTeam/AdGuardHome`, `-b.N` tags) — AdGuard Home beta releases. |
 | **Bazarr** (`bazarr`) | Nightly (beta) | GitHub pre-releases (`morpheus65535/bazarr`, `-beta.N` tags) — Bazarr beta releases from the development branch. |
+| **bitmagnet** (`bitmagnet`) | Nightly (beta) | GitHub pre-releases (`bitmagnet-io/bitmagnet`, `-alpha.N`/`-beta.N`/`-rc.N` tags) — bitmagnet beta and release-candidate pre-releases. |
 | **Calibre-Web** (`calibreweb`) | Nightly (master branch) | Git branch (`janeczku/calibre-web`, `master`) — Every commit on Calibre-Web's master branch. |
 | **Dispatcharr** (`dispatcharr`) | Nightly (dev branch) | Git branch (`Dispatcharr/Dispatcharr`, `dev`) — Every commit on Dispatcharr's dev branch. |
 | **Duplicati** (`duplicati`) | Nightly (canary) | GitHub pre-releases (`duplicati/duplicati`, `_canary_` tags) — Duplicati's weekly canary builds. |
@@ -317,6 +319,7 @@ The table below lists each package's Nightly selector label and upstream track f
 | **Gitea** (`gitea`) | Nightly (main branch) | Official nightly feed (`dl.gitea.com/gitea/main-nightly`, Sigstore-verified commit) — Gitea's twice-daily builds of the main branch. |
 | **Grafana** (`grafana`) | Nightly | Grafana versions API (`channels.nightly`) — Grafana's nightly builds. |
 | **Home Assistant** (`homeassistant`) | Nightly (beta) | GitHub pre-releases (`home-assistant/core`, `bN` tags) — Home Assistant's monthly beta releases. |
+| **HomeBox** (`homebox`) | Nightly (release candidates) | GitHub pre-releases (`sysadminsmedia/homebox`, `-rc.N` tags) — HomeBox release candidates. |
 | **Jellyfin** (`jellyfin`) | Nightly (unstable) | Official APT repository (`repo.jellyfin.org`, `{codename}/unstable`) — Jellyfin's unstable builds from its APT repository. |
 | **Jellyseerr** (`jellyseerr`) | Nightly (develop branch) | Git branch (`seerr-team/seerr`, `develop`) — Every commit on Seerr's develop branch. |
 | **KasmVNC** (`kasmvnc`) | Nightly (master preview) | Official preview builds (`kasmweb-build-artifacts.s3.amazonaws.com/kasmvnc/preview-builds`) — KasmVNC preview builds of every master commit. |

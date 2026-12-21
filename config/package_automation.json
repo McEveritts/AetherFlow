@@ -2569,7 +2569,16 @@
     ],
     "sandbox_service_units": [
       "af-homebox.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (release candidates)",
+        "description": "HomeBox release-candidate pre-releases on GitHub.",
+        "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "ollama": {
     "update_source": "github",
@@ -2701,7 +2710,16 @@
     ],
     "sandbox_service_units": [
       "af-bitmagnet.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly (beta)",
+        "description": "bitmagnet beta and release-candidate pre-releases on GitHub.",
+        "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+(-(alpha|beta|rc)\\.[0-9]+)?$",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "pufferpanel": {
     "update_source": "github",
@@ -2718,7 +2736,6 @@
       "/var/lib/pufferpanel",
       "/etc/pufferpanel",
       "/var/log/pufferpanel",
-      "/var/www/pufferpanel",
       "/tmp"
     ],
     "sandbox_service_units": [
@@ -2740,7 +2757,18 @@
     ],
     "sandbox_service_units": [
       "af-actualbudget.service"
-    ]
+    ],
+    "channels": {
+      "nightly": {
+        "label": "Nightly",
+        "description": "Actual Budget's daily nightly builds of the sync server from npm.",
+        "update_source": "npm",
+        "update_package": "@actual-app/sync-server",
+        "npm_dist_tag": "nightly",
+        "version_scheme": "semver",
+        "comparable_with_stable": true
+      }
+    }
   },
   "changedetection": {
     "update_source": "pypi",
