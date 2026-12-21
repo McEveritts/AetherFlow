@@ -41,6 +41,49 @@ exec 9>/run/lock/aetherflow-open-webui.lock
 flock -n 9 || { print_error "Another Open WebUI operation is running."; exit 1; }
 
 log_info "Starting removal for ${PACKAGE_NAME}..."
+
+# Refuse symlinked or unsafe managed paths BEFORE stopping/removing the unit or app tree.
+if [[ -L /etc/open-webui ]]; then
+    print_error "Refusing symlinked configuration directory: /etc/open-webui"
+    exit 1
+fi
+for unsafe_path in /opt/open-webui /etc/systemd/system/af-open-webui.service; do
+    if [[ -L "$unsafe_path" ]]; then
+        print_error "Refusing symlinked Open WebUI path: ${unsafe_path}"
+        exit 1
+    fi
+done
+if [[ -d /etc/open-webui ]]; then
+    validate_config_paths /etc/open-webui/.bootstrap-admin.env
+fi
+if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+    if [[ -L /var/lib/open-webui ]]; then
+        print_error "Refusing symlinked data directory: /var/lib/open-webui"
+        exit 1
+    fi
+    validate_config_paths /var/lib/open-webui/.af-remove-check /etc/open-webui/.af-remove-check
+    if [[ -L /var/backups ]]; then
+        print_error "Refusing symlinked backup directory: /var/backups"
+        exit 1
+    fi
+    validate_config_paths /var/backups/.af-backup-purge
+fi
+validate_config_paths /opt/open-webui/.af-version /etc/systemd/system/af-open-webui.service
+# safe_rm_rf refuses mount points; check up front so the removal never stops half done.
+if command -v mountpoint >/dev/null 2>&1; then
+    _owui_mount_checks=(/opt/open-webui)
+    if [[ "${DELETE_DATA:-false}" == "true" ]]; then
+        _owui_mount_checks+=(/var/lib/open-webui /etc/open-webui)
+    fi
+    for _owui_path in "${_owui_mount_checks[@]}"; do
+        if [[ -d "$_owui_path" ]] && mountpoint -q "$_owui_path" 2>/dev/null; then
+            print_error "Refusing to remove ${_owui_path}: it is a mount point. Unmount it (or remove its contents manually) and retry."
+            exit 1
+        fi
+    done
+    unset _owui_mount_checks _owui_path
+fi
+
 report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
 
 purge_systemd_unit "${SERVICE_NAME}"

@@ -19,6 +19,7 @@ else
 fi
 
 PACKAGE_NAME="open-webui"
+export AF_VERSION_SCHEME="${AF_VERSION_SCHEME:-pep440}"
 APP_USER="open-webui"
 SERVICE_NAME="af-open-webui"
 APP_LABEL="Open WebUI"
@@ -65,12 +66,19 @@ fi
 
 require_root
 
+for _prereq in curl python3; do
+    if ! command -v "$_prereq" >/dev/null 2>&1; then
+        print_error "Required host prerequisite '${_prereq}' is missing; install ${_prereq} before running this installer."
+        exit 1
+    fi
+done
+
 normalize_bind_address() {
     python3 -I - "$1" <<'PYBIND'
 import ipaddress, sys
 
-raw = sys.argv[1].strip()
-if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+raw = sys.argv[1]
+if not raw or raw != raw.strip() or any(ch.isspace() or not ch.isprintable() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
     raise SystemExit(1)
 if raw.startswith("[") and raw.endswith("]"):
     inner = raw[1:-1]
@@ -173,7 +181,14 @@ DUMP_KEYS = (
     "PORT",
 )
 MANAGED_KEYS = set(DUMP_KEYS)
-NON_EMPTY_KEYS = {"DATABASE_URL", "DATABASE_MIGRATION_URL", "DATABASE_TYPE"}
+NON_EMPTY_KEYS = {
+    "DATABASE_URL",
+    "DATABASE_MIGRATION_URL",
+    "DATABASE_TYPE",
+    "STATIC_DIR",
+    "HOST",
+    "PORT",
+}
 
 def fail(msg: str) -> None:
     sys.stderr.write(msg + "\n")
@@ -196,7 +211,7 @@ except FileNotFoundError:
     os.close(cur_fd)
     if mode == "dump":
         for _k in DUMP_KEYS:
-            print("VAL:")
+            print("ABSENT:")
     raise SystemExit(0)
 except OSError as exc:
     os.close(cur_fd)
@@ -216,21 +231,28 @@ finally:
 if b"\x00" in raw:
     fail(f"Refusing {env_path}: NUL byte present.")
 
-text = raw.decode("utf-8", errors="replace")
+try:
+    text = raw.decode("utf-8", errors="strict")
+except UnicodeDecodeError as exc:
+    fail(f"Refusing {env_path}: invalid UTF-8 byte sequence ({exc}).")
 values = {}
 seen_managed = set()
 
-for lineno, raw_line in enumerate(text.split("\n"), 1):
-    # Allow consistent CRLF line endings; refuse bare CR anywhere in the file.
-    line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+raw_lines = text.split("\n")
+last_line_idx = len(raw_lines) - 1
+for idx_line, raw_line in enumerate(raw_lines):
+    lineno = idx_line + 1
+    # Allow consistent CRLF line endings; refuse bare CR anywhere (including at EOF).
+    line = raw_line[:-1] if (idx_line < last_line_idx and raw_line.endswith("\r")) else raw_line
     if "\r" in line:
         fail(f"Refusing {env_path}: line {lineno} contains a bare carriage return (CR).")
-    # systemd joins any line ending in an unescaped trailing backslash with the next line.
+    # systemd joins non-comment lines ending in an unescaped trailing backslash; we refuse
+    # all trailing unescaped backslashes (including on comments) as a deliberate strict subset.
     trailing_bs = len(line) - len(line.rstrip("\\"))
     if trailing_bs % 2 == 1:
         fail(
             f"Refusing {env_path}: line {lineno} ends in an unescaped backslash "
-            "(systemd line continuation is unsupported)."
+            "(rejected by AetherFlow's deliberate strict EnvironmentFile subset)."
         )
     stripped_lead = line.lstrip(" \t")
     if not stripped_lead or stripped_lead.startswith(("#", ";")):
@@ -326,8 +348,9 @@ for lineno, raw_line in enumerate(text.split("\n"), 1):
 
     if state != "NORMAL":
         fail(
-            f"Refusing {env_path}: {key} on line {lineno} has a quote that is not closed "
-            "on the same line (multi-line quoted values are unsupported)."
+            f"Refusing {env_path}: {key} on line {lineno} has an unclosed quote or unquoted "
+            "apostrophe/quote (rejected by AetherFlow's deliberate strict EnvironmentFile subset; "
+            "multi-line or unquoted quote characters are unsupported)."
         )
     if quote_segments > 1:
         fail(
@@ -337,7 +360,8 @@ for lineno, raw_line in enumerate(text.split("\n"), 1):
     if quote_segments > 0 and (has_unquoted_before_quote or has_chars_after_close):
         fail(
             f"Refusing {env_path}: {key} on line {lineno} mixes unquoted text with quoted "
-            "segments or has trailing characters after the closing quote."
+            "segments or has trailing characters after the closing quote "
+            "(rejected by AetherFlow's deliberate strict EnvironmentFile subset)."
         )
     if key in MANAGED_KEYS and quote_char_inside:
         fail(
@@ -345,7 +369,18 @@ for lineno, raw_line in enumerate(text.split("\n"), 1):
             "a quote character inside a quoted value."
         )
 
-    parsed_val = "".join(parsed_chars).strip(" \t")
+    parsed_val = "".join(parsed_chars)
+    if key in MANAGED_KEYS:
+        if parsed_val != parsed_val.strip():
+            fail(
+                f"Refusing {env_path}: managed/protected key {key} on line {lineno} contains "
+                "disallowed leading or trailing whitespace."
+            )
+        if any(not ch.isprintable() for ch in parsed_val):
+            fail(
+                f"Refusing {env_path}: managed/protected key {key} on line {lineno} contains "
+                "disallowed non-printable character(s)."
+            )
     if key in NON_EMPTY_KEYS and not parsed_val:
         fail(f"Refusing {env_path}: {key} on line {lineno} is explicitly empty.")
     values[key] = parsed_val
@@ -359,7 +394,10 @@ if mode == "get":
     raise SystemExit(0)
 if mode == "dump":
     for k in DUMP_KEYS:
-        print(f"VAL:{values.get(k, '')}")
+        if k in values:
+            print(f"SET:{values[k]}")
+        else:
+            print("ABSENT:")
     raise SystemExit(0)
 fail(f"Unknown env file helper mode: {mode}")
 PYENV
@@ -574,11 +612,11 @@ validate_in_tree_dir() {
     python3 -I - "$candidate" /var/lib/open-webui "$allow_root" <<'PYPATH'
 import pathlib, posixpath, sys
 
-raw = sys.argv[1].strip()
+raw = sys.argv[1]
 data_root = posixpath.normpath(sys.argv[2])
 allow_root = sys.argv[3] == "1"
 
-if not raw or not raw.startswith("/") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+if not raw or raw != raw.strip() or not raw.startswith("/") or any(not ch.isprintable() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
     raise SystemExit(1)
 if "//" in raw:
     raise SystemExit(1)
@@ -600,19 +638,28 @@ validate_sqlite_db_url() {
     AF_CHECK_DB_URL="$url_val" python3 -I - /var/lib/open-webui <<'PYDB'
 import os, pathlib, posixpath, sys, urllib.parse
 
-url = os.environ.pop("AF_CHECK_DB_URL").strip()
+url = os.environ.pop("AF_CHECK_DB_URL")
 data_root = posixpath.normpath(sys.argv[1])
-if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
-    print("UNSUPPORTED:control-chars")
+if not url or url != url.strip() or any(not ch.isprintable() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+    print("UNSUPPORTED:whitespace-or-nonprintable")
     sys.exit(0)
 parsed = urllib.parse.urlsplit(url)
 scheme = (parsed.scheme or "").lower()
-if scheme in ("sqlite", "sqlite+aiosqlite", "sqlite+pysqlite", "sqlite+sqlite3"):
+if scheme == "sqlite":
     if parsed.netloc:
         print("UNSUPPORTED:sqlite-nonempty-netloc")
         sys.exit(0)
-    if not url.lower().startswith(scheme + ":///"):
+    if not url.lower().startswith("sqlite:///"):
         print("UNSUPPORTED:sqlite-missing-triple-slash")
+        sys.exit(0)
+    # Upstream db.py and SQLAlchemy's dialect registry are case-sensitive: only "sqlite:///" works.
+    if not url.startswith("sqlite:///"):
+        print("UNSUPPORTED:sqlite-scheme-not-lowercase")
+        sys.exit(0)
+    # SQLAlchemy keeps '#' in the database path (urlsplit drops a trailing '#'), so any '#'
+    # would make the installer check a different file than the service opens.
+    if "#" in url:
+        print("UNSUPPORTED:sqlite-fragment")
         sys.exit(0)
     if parsed.fragment:
         print("UNSUPPORTED:sqlite-fragment")
@@ -626,8 +673,11 @@ if scheme in ("sqlite", "sqlite+aiosqlite", "sqlite+pysqlite", "sqlite+sqlite3")
             if qk.strip().lower() == "uri":
                 print("UNSUPPORTED:sqlite-uri-param")
                 sys.exit(0)
-    raw_path = urllib.parse.unquote(parsed.path)
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
+    raw_path = parsed.path
+    if "%" in raw_path:
+        print("UNSUPPORTED:sqlite-percent-encoding")
+        sys.exit(0)
+    if any(not ch.isprintable() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
         print("UNSUPPORTED:sqlite-control-chars")
         sys.exit(0)
     if raw_path.startswith("//"):
@@ -675,6 +725,8 @@ if scheme in ("sqlite", "sqlite+aiosqlite", "sqlite+pysqlite", "sqlite+sqlite3")
     print("SQLITE:" + db_path)
 elif "sqlcipher" in scheme:
     print("SQLCIPHER:" + scheme)
+elif scheme.startswith("sqlite+"):
+    print("UNSUPPORTED:sqlite-driver-scheme:" + scheme)
 else:
     print("EXTERNAL:" + (scheme or "unknown"))
 PYDB
@@ -696,24 +748,38 @@ if [[ -f /etc/open-webui/open-webui.env ]]; then
         exit 1
     fi
     {
-        IFS= read -r _v_data_dir || _v_data_dir="VAL:"
-        IFS= read -r _v_static_dir || _v_static_dir="VAL:"
-        IFS= read -r _v_db_type || _v_db_type="VAL:"
-        IFS= read -r _v_db_url || _v_db_url="VAL:"
-        IFS= read -r _v_db_mig_url || _v_db_mig_url="VAL:"
-        IFS= read -r _v_frontmatter || _v_frontmatter="VAL:"
-        IFS= read -r _v_secret_key || _v_secret_key="VAL:"
-        IFS= read -r _v_host || _v_host="VAL:"
-        IFS= read -r _v_port || _v_port="VAL:"
+        IFS= read -r _v_data_dir || _v_data_dir="ABSENT:"
+        IFS= read -r _v_static_dir || _v_static_dir="ABSENT:"
+        IFS= read -r _v_db_type || _v_db_type="ABSENT:"
+        IFS= read -r _v_db_url || _v_db_url="ABSENT:"
+        IFS= read -r _v_db_mig_url || _v_db_mig_url="ABSENT:"
+        IFS= read -r _v_frontmatter || _v_frontmatter="ABSENT:"
+        IFS= read -r _v_secret_key || _v_secret_key="ABSENT:"
+        IFS= read -r _v_host || _v_host="ABSENT:"
+        IFS= read -r _v_port || _v_port="ABSENT:"
     } <<< "$ENV_DUMP"
-    RETAINED_DATA_DIR="${_v_data_dir#VAL:}"
-    RETAINED_STATIC_DIR="${_v_static_dir#VAL:}"
-    RETAINED_DB_TYPE="${_v_db_type#VAL:}"
-    RETAINED_DB_URL="${_v_db_url#VAL:}"
-    RETAINED_DB_MIGRATION_URL="${_v_db_mig_url#VAL:}"
-    RETAINED_ENABLE_FRONTMATTER="${_v_frontmatter#VAL:}"
-    RETAINED_SECRET_KEY="${_v_secret_key#VAL:}"
-    RETAINED_HOST_RAW="${_v_host#VAL:}"
+    if [[ "$_v_static_dir" == "SET:" || "$_v_host" == "SET:" || "$_v_port" == "SET:" ]]; then
+        print_error "Refusing to update/reinstall Open WebUI: /etc/open-webui/open-webui.env failed systemd EnvironmentFile validation (explicitly empty STATIC_DIR, HOST or PORT)."
+        exit 1
+    fi
+    # A rollback restores the retained env and restarts the old version with it, so the retained
+    # PORT must be valid even when AF_APP_PORT overrides it for the new version.
+    if [[ "$_v_port" == SET:* ]]; then
+        _retained_port="${_v_port#SET:}"
+        if [[ ! "$_retained_port" =~ ^[0-9]{1,5}$ ]] || (( 10#$_retained_port < 1024 || 10#$_retained_port > 65535 )); then
+            print_error "Refusing to update/reinstall Open WebUI: /etc/open-webui/open-webui.env failed systemd EnvironmentFile validation (PORT must be an integer between 1024 and 65535)."
+            exit 1
+        fi
+        unset _retained_port
+    fi
+    RETAINED_DATA_DIR="${_v_data_dir#SET:}"; [[ "$_v_data_dir" == SET:* ]] || RETAINED_DATA_DIR=""
+    RETAINED_STATIC_DIR="${_v_static_dir#SET:}"; [[ "$_v_static_dir" == SET:* ]] || RETAINED_STATIC_DIR=""
+    RETAINED_DB_TYPE="${_v_db_type#SET:}"; [[ "$_v_db_type" == SET:* ]] || RETAINED_DB_TYPE=""
+    RETAINED_DB_URL="${_v_db_url#SET:}"; [[ "$_v_db_url" == SET:* ]] || RETAINED_DB_URL=""
+    RETAINED_DB_MIGRATION_URL="${_v_db_mig_url#SET:}"; [[ "$_v_db_mig_url" == SET:* ]] || RETAINED_DB_MIGRATION_URL=""
+    RETAINED_ENABLE_FRONTMATTER="${_v_frontmatter#SET:}"; [[ "$_v_frontmatter" == SET:* ]] || RETAINED_ENABLE_FRONTMATTER=""
+    RETAINED_SECRET_KEY="${_v_secret_key#SET:}"; [[ "$_v_secret_key" == SET:* ]] || RETAINED_SECRET_KEY=""
+    RETAINED_HOST_RAW="${_v_host#SET:}"; [[ "$_v_host" == SET:* ]] || RETAINED_HOST_RAW=""
 
     if [[ -n "$RETAINED_DATA_DIR" ]]; then
         if ! EFFECTIVE_DATA_DIR="$(validate_in_tree_dir "$RETAINED_DATA_DIR" 1 2>/dev/null)"; then
@@ -1637,13 +1703,25 @@ cleanup() {
     if [[ "$restore_failed" == true || "$EMPTY_USER_TABLE_FAILURE" == true ]]; then
         status=1
         af_logged systemctl stop "${SERVICE_NAME}.service" || true
-        local marker_reason="incomplete_rollback=1"
+        # Disable on every failed rollback too: a failed data restore can leave no webui.db, and a
+        # reboot would then start the service on an empty user table (first signup becomes admin).
+        local unit_disabled_status="disabled" unit_note="stopped & disabled"
+        if [[ ! -e "/etc/systemd/system/${SERVICE_NAME}.service" && ! -L "/etc/systemd/system/${SERVICE_NAME}.service" ]]; then
+            unit_disabled_status="no_unit"
+            unit_note="stopped (no unit file)"
+        elif ! af_logged systemctl disable "${SERVICE_NAME}.service"; then
+            unit_disabled_status="disable_failed"
+            unit_note="stopped (disable failed)"
+            print_warn "Failed to disable ${SERVICE_NAME}.service after a failed rollback; disable it manually before rebooting."
+        fi
+        local marker_reason="incomplete_rollback=1"$'\n'"unit_disabled=${unit_disabled_status}"
         if [[ "$EMPTY_USER_TABLE_FAILURE" == true && "$restore_failed" == false ]]; then
-            marker_reason="incomplete_rollback=1"$'\n'"reason=empty_user_table_after_update"
+            marker_reason="incomplete_rollback=1"$'\n'"reason=empty_user_table_after_update"$'\n'"unit_disabled=${unit_disabled_status}"
+        elif [[ "$EMPTY_USER_TABLE_FAILURE" == true ]]; then
+            marker_reason="incomplete_rollback=1"$'\n'"reason=empty_user_table_after_update_and_restore_failed"$'\n'"unit_disabled=${unit_disabled_status}"
         fi
         local _bdir="" all_marked=true any_backup=false
         local -a preserved_dirs=()
-        local -a unmarked_dirs=()
         for _bdir in "$BACKUP_DIR" "$APP_BACKUP_DIR"; do
             [[ -n "$_bdir" && -d "$_bdir" && ! -L "$_bdir" ]] || continue
             any_backup=true
@@ -1651,11 +1729,12 @@ cleanup() {
             if ! write_backup_marker "$_bdir" ".af-incomplete-rollback" "$marker_reason"; then
                 print_warn "Failed to write .af-incomplete-rollback marker in ${_bdir}."
                 all_marked=false
-                unmarked_dirs+=("$_bdir")
             elif [[ ! -f "${_bdir}/.af-incomplete-rollback" || -L "${_bdir}/.af-incomplete-rollback" ]]; then
                 print_warn "Verification of .af-incomplete-rollback marker failed in ${_bdir}."
                 all_marked=false
-                unmarked_dirs+=("$_bdir")
+            else
+                # Clear .af-in-progress once .af-incomplete-rollback is verified written so only one marker remains.
+                clear_backup_marker "$_bdir" ".af-in-progress"
             fi
         done
         local backup_list="unknown"
@@ -1669,21 +1748,23 @@ cleanup() {
         if [[ "$any_backup" == true && "$all_marked" == true ]]; then
             marker_note="marked with .af-incomplete-rollback; incomplete-rollback"
         elif [[ "$any_backup" == true ]]; then
-            marker_note="WARNING: failed to write .af-incomplete-rollback marker in ${unmarked_dirs[*]}; inspect immediately; incomplete-rollback"
+            marker_note="WARNING: failed to write .af-incomplete-rollback marker; inspect immediately; incomplete-rollback"
         else
             marker_note="no backup directory preserved; incomplete-rollback"
         fi
-        local preserved_msg="" receipt_category="incomplete_rollback"
+        local receipt_summary="" preserved_msg="" receipt_category="incomplete_rollback"
         if [[ "$EMPTY_USER_TABLE_FAILURE" == true && "$restore_failed" == false ]]; then
             receipt_category="empty_user_table_rollback"
-            preserved_msg="Open WebUI user table was empty after update; previous state restored, ${SERVICE_NAME}.service left stopped (NOT auto-restarted with the same environment), and recovery backup preserved at ${backup_list} (${marker_note}). Inspect /etc/open-webui/open-webui.env (DATA_DIR, STATIC_DIR, DATABASE_URL) and /var/lib/open-webui/webui.db against ${backup_list}, confirm user rows exist, clear the backup directory/marker, and start ${SERVICE_NAME}.service manually."
+            receipt_summary="Open WebUI empty user table after update; restored, ${SERVICE_NAME}.service ${unit_note} (${marker_note}); backup: ${backup_list}"
+            preserved_msg="Open WebUI user table was empty after update; previous state restored, ${SERVICE_NAME}.service ${unit_note} (NOT auto-restarted with the same environment), and recovery backup preserved at ${backup_list} (${marker_note}). Inspect /etc/open-webui/open-webui.env (DATA_DIR, STATIC_DIR, DATABASE_URL) and ${EFFECTIVE_SQLITE_DB:-/var/lib/open-webui/webui.db} against ${backup_list}, confirm user rows exist, remove every listed backup directory (or its .af-incomplete-rollback marker), then enable (if it was enabled before) and start ${SERVICE_NAME}.service manually."
         else
-            preserved_msg="Open WebUI rollback incomplete; recovery backup preserved at ${backup_list} (${marker_note})"
+            receipt_summary="Open WebUI rollback incomplete, ${SERVICE_NAME}.service ${unit_note} (${marker_note}); backup: ${backup_list}"
+            preserved_msg="Open WebUI rollback incomplete; ${SERVICE_NAME}.service ${unit_note}; recovery backup preserved at ${backup_list} (${marker_note})"
         fi
         if declare -F af_write_failure_receipt >/dev/null 2>&1; then
-            af_write_failure_receipt "$status" "rollback" "$receipt_category" "$preserved_msg"
+            af_write_failure_receipt "$status" "rollback" "$receipt_category" "$receipt_summary"
         else
-            printf 'AF_DIAG_FAILURE={"stage":"rollback","exit_code":%d,"category":"%s","summary":"%s"}\n' "$status" "$receipt_category" "$preserved_msg" >&2
+            printf 'AF_DIAG_FAILURE={"stage":"rollback","exit_code":%d,"category":"%s","summary":"%s"}\n' "$status" "$receipt_category" "$receipt_summary" >&2
         fi
         print_warn "$preserved_msg"
     else
@@ -1838,13 +1919,8 @@ log_info "Starting installation for ${PACKAGE_NAME} (target port: ${APP_PORT})..
 
 # Download and verify the open-webui wheel, lockfile sdist, and (when needed) standalone
 # CPython BEFORE running apt-get so slow apt/dpkg transactions on fresh Debian 12/13 hosts
-# cannot exhaust the pre-download wall-clock floor. Only curl and python3 are required here.
-for _prereq in curl python3; do
-    if ! command -v "$_prereq" >/dev/null 2>&1; then
-        print_error "Required host prerequisite '${_prereq}' is missing; install ${_prereq} before running this installer."
-        exit 1
-    fi
-done
+# cannot exhaust the pre-download wall-clock floor. Only curl and python3 are required here
+# (already verified at script startup).
 
 report_progress 10 "Resolving ${APP_LABEL} release metadata from PyPI..."
 if [[ -n "$TARGET_VER" ]]; then
@@ -2002,7 +2078,7 @@ report_progress 20 "Downloading and verifying ${APP_LABEL} ${OPEN_WEBUI_VERSION}
 WHEEL_PATH="${AF_JOB_SCRATCH_DIR}/${WHEEL_FILENAME}"
 WHEEL_DL_BUDGET="$(af_open_webui_compute_download_budget "$OPEN_WEBUI_WHEEL_PLANNED_BUDGET_SECS" "$REMAINING_DL_COUNT" "open-webui wheel")" || exit 1
 (
-    unset RELEASE_JSON AF_DOWNLOAD_CHECKSUM_FILE
+    unset RELEASE_JSON RELEASE_JSON_FILE AF_RELEASE_JSON_FILE AF_DOWNLOAD_CHECKSUM_FILE
     AF_DOWNLOAD_MAX_TIME="$WHEEL_DL_BUDGET" af_logged download_file "$WHEEL_URL" "$WHEEL_PATH" "$PACKAGE_NAME" "$WHEEL_SHA256"
 )
 
@@ -2020,7 +2096,7 @@ SDIST_PATH="${AF_JOB_SCRATCH_DIR}/${SDIST_FILENAME}"
 SDIST_REMAINING_DL=$(( REMAINING_DL_COUNT - 1 ))
 SDIST_DL_BUDGET="$(af_open_webui_compute_download_budget "$OPEN_WEBUI_SDIST_PLANNED_BUDGET_SECS" "$SDIST_REMAINING_DL" "open-webui sdist")" || exit 1
 (
-    unset RELEASE_JSON AF_DOWNLOAD_SHA256 AF_DOWNLOAD_CHECKSUM_FILE
+    unset RELEASE_JSON RELEASE_JSON_FILE AF_RELEASE_JSON_FILE AF_DOWNLOAD_SHA256 AF_DOWNLOAD_CHECKSUM_FILE
     AF_DOWNLOAD_MAX_TIME="$SDIST_DL_BUDGET" af_logged download_file "$SDIST_URL" "$SDIST_PATH" "open-webui-sdist" "$SDIST_SHA256"
 )
 LOCK_EXTRACT_STATUS="$(python3 -I - "$SDIST_PATH" "${STAGE_BASE}/requirements.lock" <<'PYLOCK'
@@ -2215,6 +2291,7 @@ case "$HOST_DPKG_ARCH" in
         ;;
 esac
 
+STAGED_STANDALONE_PYTHON=false
 if [[ -n "$VENV_PYTHON" ]]; then
     log_info "Using system Python ${VENV_PYTHON_VER} (${VENV_PYTHON}) for ${APP_LABEL}."
 fi
@@ -2361,7 +2438,7 @@ PYEOF
     PBS_TAR="${AF_JOB_SCRATCH_DIR}/${PBS_ASSET_NAME}"
     PBS_DL_BUDGET="$(af_open_webui_compute_download_budget "$OPEN_WEBUI_PBS_PLANNED_BUDGET_SECS" 1 "standalone CPython")" || exit 1
     (
-        unset RELEASE_JSON AF_DOWNLOAD_SHA256 AF_DOWNLOAD_CHECKSUM_FILE
+        unset RELEASE_JSON RELEASE_JSON_FILE AF_RELEASE_JSON_FILE AF_DOWNLOAD_SHA256 AF_DOWNLOAD_CHECKSUM_FILE
         AF_DOWNLOAD_MAX_TIME="$PBS_DL_BUDGET" af_logged download_file "$PBS_URL" "$PBS_TAR" "python-standalone" "$PBS_SHA256"
     )
     af_validate_tar_archive --allow-intra-symlinks --strip-components=1 "$PBS_TAR"
@@ -2369,6 +2446,7 @@ PYEOF
     mkdir -p -m 0755 "${STAGE_BUILD}/python"
     tar --no-same-owner --no-same-permissions -xzf "$PBS_TAR" --strip-components=1 -C "${STAGE_BUILD}/python"
     rm -f -- "$PBS_TAR"
+    chmod -R u+rwX,go+rX,go-w "${STAGE_BUILD}/python"
 
     if [[ ! -x "${STAGE_BUILD}/python/bin/python3" ]]; then
         print_error "Extracted standalone CPython runtime is missing bin/python3."
@@ -2383,9 +2461,9 @@ PYEOF
         print_error "Extracted standalone CPython (${PBS_ACTUAL_VER}) lacks venv/ensurepip."
         exit 1
     fi
-    chmod -R go-w,a+rX "${STAGE_BUILD}/python"
     VENV_PYTHON="${STAGE_BUILD}/python/bin/python3"
     VENV_PYTHON_VER="$PBS_ACTUAL_VER"
+    STAGED_STANDALONE_PYTHON=true
     log_info "Staged standalone CPython ${PBS_ACTUAL_VER} (${PBS_ASSET_NAME})."
 fi
 
@@ -2404,10 +2482,14 @@ APT_COMMON_OPTS=(
 # Compiler toolchains (build-essential, python3-dev, libffi-dev, libssl-dev) and system
 # python3-pip are intentionally omitted: every Python dependency installs strictly as a
 # hash-pinned prebuilt wheel (--only-binary=:all:) via the venv's ensurepip-bootstrapped pip.
+# When standalone CPython is already staged (bundles venv + ensurepip), omit python3-venv too.
 OPEN_WEBUI_APT_PACKAGES=(
     curl ca-certificates openssl sqlite3
-    python3 python3-venv ffmpeg
+    python3 ffmpeg
 )
+if [[ "$STAGED_STANDALONE_PYTHON" != true ]]; then
+    OPEN_WEBUI_APT_PACKAGES+=(python3-venv)
+fi
 
 APT_UPDATE_BUDGET="$(af_open_webui_compute_step_budget "$OPEN_WEBUI_MIN_APT_STEP_SECS" 300 "apt-get update" "$APT_EXTRA_RESERVE")" || exit 1
 if command -v timeout >/dev/null 2>&1; then
@@ -2632,7 +2714,7 @@ report_progress 50 "Creating isolated Python virtualenv and installing ${APP_LAB
 chown -hRP "$APP_USER:$APP_USER" "$STAGE_BUILD" "$STAGE_HOME" "${STAGE_BASE}/pip-cache" "${STAGE_BASE}/tmp"
 if [[ -d "${STAGE_BUILD}/python" ]]; then
     chown -hRP root:root "${STAGE_BUILD}/python"
-    chmod -R go-w,a+rX "${STAGE_BUILD}/python"
+    chmod -R u+rwX,go+rX,go-w "${STAGE_BUILD}/python"
 fi
 
 VENV_STEP_BUDGET="$(af_open_webui_compute_step_budget "$OPEN_WEBUI_MIN_PIP_STEP_SECS" 300 "python venv creation")" || exit 1
@@ -2683,7 +2765,7 @@ if [[ -L "$STAGE_BUILD" || ! -d "$STAGE_BUILD" ]]; then
     exit 1
 fi
 chown -hRP root:root "$STAGE_BUILD"
-chmod -R go-w,a+rX "$STAGE_BUILD"
+chmod -R u+rwX,go+rX,go-w "$STAGE_BUILD"
 
 if [[ -L "${STAGE_BUILD}/.venv" || ! -d "${STAGE_BUILD}/.venv" || -L "${STAGE_BUILD}/.venv/bin" || ! -d "${STAGE_BUILD}/.venv/bin" ]]; then
     print_error "Staged Open WebUI virtualenv structure is invalid or symlinked."
@@ -2698,6 +2780,7 @@ import email.parser, os, re, stat, sys
 venv_dir = sys.argv[1]
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 def norm_name(raw: str) -> str:
@@ -2734,7 +2817,7 @@ try:
                                 continue
                             try:
                                 try:
-                                    mf_fd = os.open("METADATA", os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC, dir_fd=di_fd)
+                                    mf_fd = os.open("METADATA", os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=di_fd)
                                 except OSError:
                                     continue
                                 try:
@@ -2809,6 +2892,7 @@ old_base, new_base = sys.argv[1], sys.argv[2]
 old_bytes, new_bytes = old_base.encode(), new_base.encode()
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 def atomic_replace_nofollow(dir_fd: int, name: str, content: bytes, mode: int) -> None:
@@ -2850,7 +2934,7 @@ def atomic_replace_nofollow(dir_fd: int, name: str, content: bytes, mode: int) -
         raise
 
 def read_regular_nofollow(dir_fd: int, name: str):
-    fd = os.open(name, os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dir_fd)
+    fd = os.open(name, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
@@ -2918,7 +3002,7 @@ finally:
 VENV_PYEOF
 
 chown -hRP root:root "$STAGE_BUILD"
-chmod -R go-w,a+rX "$STAGE_BUILD"
+chmod -R u+rwX,go+rX,go-w "$STAGE_BUILD"
 
 # Re-run the read-only lstat symlink check on /var/lib/open-webui subdirs BEFORE
 # stopping the running service (post-stop O_NOFOLLOW walker still enforces TOCTOU safety).
@@ -3407,7 +3491,7 @@ else
     # Defence in depth on updates/reinstalls: confirm existing users survived startup/migrations.
     if ! open_webui_db_has_users "$EFFECTIVE_SQLITE_DB"; then
         EMPTY_USER_TABLE_FAILURE=true
-        print_error "Open WebUI became ready after update/reinstall, but the user table in ${EFFECTIVE_SQLITE_DB} is now empty; restoring previous state, leaving ${SERVICE_NAME}.service stopped (not auto-restarting with the same environment), and preserving/marking recovery backup(s)."
+        print_error "Open WebUI became ready after update/reinstall, but the user table in ${EFFECTIVE_SQLITE_DB} is now empty; restoring previous state, stopping and disabling ${SERVICE_NAME}.service (not auto-restarting with the same environment), and preserving/marking recovery backup(s)."
         exit 1
     fi
 fi

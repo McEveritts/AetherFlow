@@ -695,6 +695,11 @@ if cmd == "systemctl":
             if cfg("TEST_CHMOD_BACKUP_RO_ON_START", "") == "1" and op == "restart":
                 for vb in var_backups:
                     (ROOT / "var/backups" / vb).chmod(0o500)
+            if cfg("TEST_REMOVE_APP_BACKUP_ON_START", "") == "1" and op == "restart":
+                for ob in opt_backups:
+                    app_sub = ROOT / "opt" / ob / "app"
+                    if app_sub.exists():
+                        shutil.rmtree(app_sub)
 
         # Record restart/start events including whether .bootstrap-admin.env existed
         bootstrap_env = ROOT / "etc/open-webui/.bootstrap-admin.env"
@@ -1278,6 +1283,7 @@ class OpenWebUIInstallerTests(unittest.TestCase):
 
     def test_python_probe_requires_ensurepip_and_pep440_compatible_release(self):
         # Missing ensurepip on host Python 3.12 triggers standalone CPython fallback
+        # AND drops python3-venv from apt-get install (standalone CPython bundles venv+ensurepip).
         with OpenWebUIFixture() as fx:
             res = fx.run(
                 "install",
@@ -1287,8 +1293,13 @@ class OpenWebUIInstallerTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertTrue((fx.app_dir / "python/bin/python3").exists())
+            apt_installs = [c for c in fx.commands() if c[0] == "apt-get" and "install" in c]
+            self.assertTrue(apt_installs)
+            for ac in apt_installs:
+                self.assertNotIn("python3-venv", ac, f"python3-venv should be omitted when standalone CPython is staged: {ac}")
 
         # PEP 440 ~=3.11 means >=3.11, ==3.* -> MUST accept host Python 3.12.3 without standalone download
+        # and keep python3-venv in apt-get install.
         with OpenWebUIFixture() as fx:
             res = fx.run(
                 "install",
@@ -1297,6 +1308,10 @@ class OpenWebUIInstallerTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertFalse((fx.app_dir / "python").exists(), "~=3.11 should accept 3.12.3 directly")
+            apt_installs = [c for c in fx.commands() if c[0] == "apt-get" and "install" in c]
+            self.assertTrue(apt_installs)
+            for ac in apt_installs:
+                self.assertIn("python3-venv", ac, f"python3-venv should be kept when using system Python: {ac}")
 
         # PEP 440 ~=3.12.5 means >=3.12.5, ==3.12.* -> rejects 3.12.3 and picks standalone 3.12.16
         with OpenWebUIFixture() as fx:
@@ -1665,15 +1680,26 @@ class OpenWebUIInstallerTests(unittest.TestCase):
             self.assertFalse(stray_opt_backup.exists())
             self.assertEqual((fx.root / "user-deleted").read_text().strip(), "open-webui")
 
-        # Remover refuses symlinked /etc/open-webui
+        # Remover refuses symlinked /etc/open-webui BEFORE removing app tree, unit, or lock
         with OpenWebUIFixture() as fx:
+            first = fx.run("install", TEST_PYPI_VERSION="0.14.0")
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             outside = fx.root / "tmp/outside-etc"
             outside.mkdir(parents=True)
             (outside / ".bootstrap-admin.env").write_text("KEEP=1\n")
+            shutil.rmtree(fx.root / "etc/open-webui")
             (fx.root / "etc/open-webui").symlink_to(outside)
+            (fx.root / "commands.jsonl").unlink()
+
             rem = fx.run("remove", DELETE_DATA="false")
             self.assertNotEqual(rem.returncode, 0)
+            self.assertIn("Refusing symlinked configuration directory", rem.stdout + rem.stderr)
             self.assertTrue((outside / ".bootstrap-admin.env").exists())
+            self.assertTrue(fx.app_dir.exists(), "Remover must refuse symlinked /etc/open-webui BEFORE removing /opt/open-webui")
+            self.assertTrue(fx.unit_file.exists(), "Remover must refuse symlinked /etc/open-webui BEFORE removing systemd unit")
+            self.assertTrue(fx.lock_file.exists(), "Remover must keep lock intact when refusing pre-mutation")
+            self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
+            self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "disable"]], [])
 
     def test_supply_chain_sdist_lock_fallback_torch_cpu_and_tamper_guards(self):
         # 1. Tampered/missing sdist digest, symlinked/traversal/unsafe lockfile, missing torch #sha256= all fail closed
@@ -2634,32 +2660,43 @@ fi
     def test_env_systemd_escapes_quoted_empty_backfill_and_update_empty_user_rollback(self):
         # (a) Refuse trailing unescaped backslash and \, $, ` in protected keys pre-mutation
         bad_env_cases = (
-            ("trailing-backslash", "PORT=8405\nHOST=127.0.0.1\\\n"),
-            ("comment-trailing-backslash", "# comment \\\nPORT=8405\n"),
-            ("backslash-in-static", "PORT=8405\nSTATIC_DIR=/var/lib/open-webui/\\x\n"),
-            ("dollar-in-data", "PORT=8405\nDATA_DIR=/var/lib/open-webui/$HOME\n"),
-            ("backtick-in-host", "PORT=8405\nHOST=`id`\n"),
-            ("backslash-in-db-url", "PORT=8405\nDATABASE_URL=sqlite:///web\\ui.db\n"),
-            ("dollar-in-mig-url", "PORT=8405\nDATABASE_MIGRATION_URL=sqlite:///$DB\n"),
-            ("unclosed-quote", 'PORT=8405\nSTATIC_DIR="/var/lib/open-webui/static\n'),
+            ("trailing-backslash", "PORT=8405\nHOST=127.0.0.1\\\n", "deliberate strict EnvironmentFile subset"),
+            ("comment-trailing-backslash", "# comment \\\nPORT=8405\n", "deliberate strict EnvironmentFile subset"),
+            ("unquoted-apostrophe", "PORT=8405\nCUSTOM_NOTE=it's fine\n", "deliberate strict EnvironmentFile subset"),
+            ("backslash-in-static", "PORT=8405\nSTATIC_DIR=__DATA_DIR__/\\x\n", "disallowed escape"),
+            ("dollar-in-data", "PORT=8405\nDATA_DIR=__DATA_DIR__/$HOME\n", "disallowed escape"),
+            ("backtick-in-host", "PORT=8405\nHOST=`id`\n", "disallowed escape"),
+            ("backslash-in-db-url", "PORT=8405\nDATABASE_URL=sqlite:///web\\ui.db\n", "disallowed escape"),
+            ("dollar-in-mig-url", "PORT=8405\nDATABASE_MIGRATION_URL=sqlite:///$DB\n", "disallowed escape"),
+            ("unclosed-quote", 'PORT=8405\nSTATIC_DIR="__DATA_DIR__/static\n', "unclosed quote"),
+            # Round 8 Item 4 (Opus L1): explicitly empty STATIC_DIR and HOST (bare/""/'') must be refused pre-mutation
+            ("empty-static-bare", "PORT=8405\nSTATIC_DIR=\n", "explicitly empty"),
+            ("empty-static-dq", 'PORT=8405\nSTATIC_DIR=""\n', "explicitly empty"),
+            ("empty-static-sq", "PORT=8405\nSTATIC_DIR=''\n", "explicitly empty"),
+            ("empty-host-bare", "PORT=8405\nHOST=\n", "explicitly empty"),
+            ("empty-host-dq", 'PORT=8405\nHOST=""\n', "explicitly empty"),
+            ("empty-host-sq", "PORT=8405\nHOST=''\n", "explicitly empty"),
         )
-        for label, body in bad_env_cases:
+        for label, body, expected_msg in bad_env_cases:
             with self.subTest(bad_env=label), OpenWebUIFixture() as fx:
+                rendered = body.replace("__DATA_DIR__", str(fx.data_dir))
                 fx.env_file.parent.mkdir(parents=True, exist_ok=True)
-                fx.env_file.write_text(body)
+                fx.env_file.write_text(rendered)
                 fx.env_file.chmod(0o600)
                 res = fx.run("reinstall")
                 self.assertNotEqual(res.returncode, 0, f"Must refuse {label}")
+                combined = res.stdout + res.stderr
+                self.assertIn("EnvironmentFile validation", combined, f"Expected EnvironmentFile validation failure for {label}: {combined}")
+                self.assertIn(expected_msg, combined, f"Expected {expected_msg!r} for {label}: {combined}")
                 self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+                self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
 
-        # (b) Quoted empty values (STATIC_DIR="", WEBUI_SECRET_KEY="", etc.) parsed as unset and backfilled
+        # (b) Missing HOST/STATIC_DIR (absent from file) and quoted-empty DATA_DIR/frontmatter/secret are backfilled
         with OpenWebUIFixture() as fx:
             fx.env_file.parent.mkdir(parents=True, exist_ok=True)
             fx.env_file.write_text(
                 'PORT=8405\n'
-                'HOST=""\n'
                 'DATA_DIR=""\n'
-                'STATIC_DIR=""\n'
                 "ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS=''\n"
                 'WEBUI_SECRET_KEY=""\n'
             )
@@ -2676,12 +2713,14 @@ fi
             self.assertNotIn('""', env_map["STATIC_DIR"])
             self.assertNotIn('""', env_map["WEBUI_SECRET_KEY"])
 
-        # (c) Defence in depth (Opus L2): on update, if user table becomes empty after readiness,
-        #     restore state, leave service STOPPED (do NOT auto-restart with same env), preserve & mark
-        #     the backup with .af-incomplete-rollback, and give recovery instructions.
+        # (c) Defence in depth (Opus L2 + Round 8 Opus L5 / Gemini L4): on update, if user table becomes empty
+        #     after readiness, restore state, STOP AND DISABLE service (so reboot cannot start old version with
+        #     same env), preserve & mark recovery backups with ONLY .af-incomplete-rollback (clearing .af-in-progress),
+        #     and keep AF_DIAG_FAILURE summary short enough that the marker note is not truncated by the 300-byte cap.
         with OpenWebUIFixture() as fx:
             first = fx.run("install", TEST_PYPI_VERSION="0.14.0")
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertTrue((fx.root / "enabled-af-open-webui.service").exists(), "Service should be enabled prior to update")
             (fx.root / "service-starts.jsonl").unlink(missing_ok=True)
 
             bad = fx.run("update", TEST_PYPI_VERSION="0.14.3", TEST_WIPE_DB_ON_START="1")
@@ -2697,10 +2736,14 @@ fi
             finally:
                 conn.close()
             self.assertEqual(cnt, 1, "Rollback must restore the user table intact")
-            # Service must stay stopped (NOT auto-restarted with the same environment)
+            # Service must stay stopped AND disabled (NOT auto-restarted, and reboot won't start old version)
             self.assertFalse(
                 (fx.root / "active-af-open-webui.service").exists(),
                 "Service must remain stopped after empty-user-table rollback",
+            )
+            self.assertFalse(
+                (fx.root / "enabled-af-open-webui.service").exists(),
+                "Service must be disabled after empty-user-table rollback so reboot does not start old version",
             )
             starts = fx.jsonl("service-starts.jsonl")
             self.assertFalse(
@@ -2708,10 +2751,26 @@ fi
                 f"Rollback must not auto-start service on empty-user-table failure: {starts}",
             )
             preserved_var = list((fx.root / "var/backups").glob("aetherflow-open-webui.*"))
+            preserved_opt = list((fx.root / "opt").glob("open-webui.af-backup.*"))
             self.assertEqual(len(preserved_var), 1, "Recovery backup must be preserved on empty-user-table failure")
-            marker = preserved_var[0] / ".af-incomplete-rollback"
-            self.assertTrue(marker.is_file())
-            self.assertIn("empty_user_table_after_update", marker.read_text())
+            self.assertEqual(len(preserved_opt), 1, "App recovery backup must be preserved on empty-user-table failure")
+            for bdir in (preserved_var[0], preserved_opt[0]):
+                marker = bdir / ".af-incomplete-rollback"
+                self.assertTrue(marker.is_file(), f"Missing .af-incomplete-rollback in {bdir}")
+                marker_text = marker.read_text()
+                self.assertIn("empty_user_table_after_update", marker_text)
+                self.assertIn("unit_disabled=disabled", marker_text)
+                self.assertFalse(
+                    (bdir / ".af-in-progress").exists(),
+                    f".af-in-progress must be cleared once .af-incomplete-rollback is verified in {bdir}",
+                )
+            # Parse AF_DIAG_FAILURE receipt and verify marker note + disabled status were NOT truncated at 300 bytes
+            diag_lines = [ln for ln in bad.stderr.splitlines() if ln.startswith("AF_DIAG_FAILURE=")]
+            self.assertTrue(diag_lines, f"Expected AF_DIAG_FAILURE receipt in stderr: {bad.stderr}")
+            diag = json.loads(diag_lines[-1].split("=", 1)[1])
+            self.assertEqual(diag["category"], "empty_user_table_rollback")
+            self.assertIn("stopped & disabled", diag["summary"])
+            self.assertIn("marked with .af-incomplete-rollback; incomplete-rollback", diag["summary"])
             # Subsequent update must be blocked while the marked recovery backup exists
             blocked = fx.run("update", TEST_PYPI_VERSION="0.14.3")
             self.assertNotEqual(blocked.returncode, 0)
@@ -2766,54 +2825,62 @@ fi
             self.assertFalse((fx.root / "bootstrap-env-seen-on-start").exists())
 
     def test_env_file_systemd_parity_quotes_multiline_cr_whitespace_duplicates_and_empty_db(self):
-        # Round 7 Items 1, 2, 8: all rejected pre-mutation by the single shared EnvironmentFile helper.
+        # Round 7 Items 1, 2, 8 + Round 8 Item 8: all rejected pre-mutation by the single shared EnvironmentFile helper
+        # using rebased fx.data_dir paths and asserting the specific EnvironmentFile validation refusal message.
         bad_env_cases = (
             # Item 1: adjacent/concatenated quotes, quote chars inside managed values, multi-line quotes, bare CR
-            ("concat-dq-static-bs", 'PORT=8405\nSTATIC_DIR="/var/lib/open-webui/static/."".\\/"\n'),
-            ("concat-dq-static", 'PORT=8405\nSTATIC_DIR="/var/lib/open-webui/static/.""."\n'),
-            ("concat-sq-static", "PORT=8405\nSTATIC_DIR='/var/lib/open-webui/static/.''./'\n"),
-            ("concat-dq-data", 'PORT=8405\nDATA_DIR="/var/lib/open-webui/""../etc"\n'),
-            ("escaped-quotes-data", 'PORT=8405\nDATA_DIR="/var/lib/open-webui/\\"\\"../etc"\n'),
-            ("concat-dq-db-url", 'PORT=8405\nDATABASE_URL="sqlite:///f""ile:/etc/passwd?u""ri=true"\n'),
-            ("concat-dq-secret", 'PORT=8405\nWEBUI_SECRET_KEY=""""\n'),
-            ("trailing-after-quote", 'PORT=8405\nSTATIC_DIR="/var/lib/open-webui/static"extra\n'),
-            ("quote-inside-managed-dq", 'PORT=8405\nSTATIC_DIR="/var/lib/open-webui/\'static"\n'),
-            ("multiline-dq-nonmanaged", 'PORT=8405\nCUSTOM_NOTE="start\nSTATIC_DIR=/var/lib/open-webui\n"\n'),
-            ("multiline-sq-nonmanaged", "PORT=8405\nCUSTOM_NOTE='start\nSTATIC_DIR=/var/lib/open-webui\n'\n"),
-            ("unquoted-then-unclosed-quote", 'PORT=8405\nCUSTOM_NOTE=prefix "start\nSTATIC_DIR=/var/lib/open-webui\n'),
-            ("bare-cr-smuggle", "PORT=8405\nWEBUI_NAME=x\rDATABASE_URL=postgresql://u:p@h/db\n"),
+            ("concat-dq-static-bs", 'PORT=8405\nSTATIC_DIR="__DATA_DIR__/static/."".\\/"\n', "disallowed escape"),
+            ("concat-dq-static", 'PORT=8405\nSTATIC_DIR="__DATA_DIR__/static/.""."\n', "multiple/concatenated"),
+            ("concat-sq-static", "PORT=8405\nSTATIC_DIR='__DATA_DIR__/static/.''./'\n", "multiple/concatenated"),
+            ("concat-dq-data", 'PORT=8405\nDATA_DIR="__DATA_DIR__/""../etc"\n', "multiple/concatenated"),
+            ("escaped-quotes-data", 'PORT=8405\nDATA_DIR="__DATA_DIR__/\\"\\"../etc"\n', "disallowed escape"),
+            ("concat-dq-db-url", 'PORT=8405\nDATABASE_URL="sqlite:///f""ile:/etc/passwd?u""ri=true"\n', "multiple/concatenated"),
+            ("concat-dq-secret", 'PORT=8405\nWEBUI_SECRET_KEY=""""\n', "multiple/concatenated"),
+            ("trailing-after-quote", 'PORT=8405\nSTATIC_DIR="__DATA_DIR__/static"extra\n', "deliberate strict EnvironmentFile subset"),
+            ("quote-inside-managed-dq", 'PORT=8405\nSTATIC_DIR="__DATA_DIR__/\'static"\n', "quote character inside a quoted value"),
+            ("multiline-dq-nonmanaged", 'PORT=8405\nCUSTOM_NOTE="start\nSTATIC_DIR=__DATA_DIR__\n"\n', "deliberate strict EnvironmentFile subset"),
+            ("multiline-sq-nonmanaged", "PORT=8405\nCUSTOM_NOTE='start\nSTATIC_DIR=__DATA_DIR__\n'\n", "deliberate strict EnvironmentFile subset"),
+            ("unquoted-then-unclosed-quote", 'PORT=8405\nCUSTOM_NOTE=prefix "start\nSTATIC_DIR=__DATA_DIR__\n', "deliberate strict EnvironmentFile subset"),
+            ("bare-cr-smuggle", "PORT=8405\nWEBUI_NAME=x\rDATABASE_URL=postgresql://u:p@h/db\n", "bare carriage return"),
+            ("bare-cr-eof", "PORT=8405\nWEBUI_NAME=x\r", "bare carriage return"),
+            ("quoted-ws-static", 'PORT=8405\nSTATIC_DIR=" __DATA_DIR__/static "\n', "disallowed leading or trailing whitespace"),
+            ("quoted-ws-only-db", 'PORT=8405\nDATABASE_URL="   "\n', "disallowed leading or trailing whitespace"),
             # Item 2: leading whitespace, whitespace around '=', duplicate managed/protected keys
-            ("indented-static", 'PORT=8405\n  STATIC_DIR=""\n'),
-            ("tab-indented-static", 'PORT=8405\n\tSTATIC_DIR=""\n'),
-            ("indented-host", "PORT=8405\n  HOST=0.0.0.0\n"),
-            ("indented-port", "  PORT=9999\n"),
-            ("indented-secret", 'PORT=8405\n  WEBUI_SECRET_KEY=""\n'),
-            ("space-before-eq-static", 'PORT=8405\nSTATIC_DIR =""\n'),
-            ("space-before-eq-host", "PORT=8405\nHOST =0.0.0.0\n"),
-            ("space-before-eq-port", "PORT =9999\n"),
-            ("space-after-eq-managed", "PORT=8405\nHOST= 0.0.0.0\n"),
-            ("dup-static", 'PORT=8405\nSTATIC_DIR=/var/lib/open-webui/static\nSTATIC_DIR=""\n'),
-            ("dup-host", "PORT=8405\nHOST=127.0.0.1\nHOST=0.0.0.0\n"),
-            ("dup-port", "PORT=8405\nPORT=9999\n"),
-            ("dup-secret", 'PORT=8405\nWEBUI_SECRET_KEY=retained-key-1234\nWEBUI_SECRET_KEY=""\n'),
+            ("indented-static", 'PORT=8405\n  STATIC_DIR="__DATA_DIR__/static"\n', "disallowed leading whitespace"),
+            ("tab-indented-static", 'PORT=8405\n\tSTATIC_DIR="__DATA_DIR__/static"\n', "disallowed leading whitespace"),
+            ("indented-host", "PORT=8405\n  HOST=0.0.0.0\n", "disallowed leading whitespace"),
+            ("indented-port", "  PORT=9999\n", "disallowed leading whitespace"),
+            ("indented-secret", 'PORT=8405\n  WEBUI_SECRET_KEY=""\n', "disallowed leading whitespace"),
+            ("space-before-eq-static", 'PORT=8405\nSTATIC_DIR ="__DATA_DIR__/static"\n', "disallowed whitespace before '='"),
+            ("space-before-eq-host", "PORT=8405\nHOST =0.0.0.0\n", "disallowed whitespace before '='"),
+            ("space-before-eq-port", "PORT =9999\n", "disallowed whitespace before '='"),
+            ("space-after-eq-managed", "PORT=8405\nHOST= 0.0.0.0\n", "disallowed whitespace after '='"),
+            ("dup-static", 'PORT=8405\nSTATIC_DIR=__DATA_DIR__/static\nSTATIC_DIR=__DATA_DIR__/static\n', "duplicate occurrence"),
+            ("dup-host", "PORT=8405\nHOST=127.0.0.1\nHOST=0.0.0.0\n", "duplicate occurrence"),
+            ("dup-port", "PORT=8405\nPORT=9999\n", "duplicate occurrence"),
+            ("dup-secret", 'PORT=8405\nWEBUI_SECRET_KEY=retained-key-1234\nWEBUI_SECRET_KEY=""\n', "duplicate occurrence"),
             # Item 8: explicitly empty DATABASE_URL, DATABASE_MIGRATION_URL, DATABASE_TYPE
-            ("empty-db-url-bare", "PORT=8405\nDATABASE_URL=\n"),
-            ("empty-db-url-dq", 'PORT=8405\nDATABASE_URL=""\n'),
-            ("empty-db-url-sq", "PORT=8405\nDATABASE_URL=''\n"),
-            ("empty-mig-url-bare", "PORT=8405\nDATABASE_MIGRATION_URL=\n"),
-            ("empty-mig-url-dq", 'PORT=8405\nDATABASE_MIGRATION_URL=""\n'),
-            ("empty-mig-url-sq", "PORT=8405\nDATABASE_MIGRATION_URL=''\n"),
-            ("empty-db-type-bare", "PORT=8405\nDATABASE_TYPE=\n"),
-            ("empty-db-type-dq", 'PORT=8405\nDATABASE_TYPE=""\n'),
-            ("empty-db-type-sq", "PORT=8405\nDATABASE_TYPE=''\n"),
+            ("empty-db-url-bare", "PORT=8405\nDATABASE_URL=\n", "explicitly empty"),
+            ("empty-db-url-dq", 'PORT=8405\nDATABASE_URL=""\n', "explicitly empty"),
+            ("empty-db-url-sq", "PORT=8405\nDATABASE_URL=''\n", "explicitly empty"),
+            ("empty-mig-url-bare", "PORT=8405\nDATABASE_MIGRATION_URL=\n", "explicitly empty"),
+            ("empty-mig-url-dq", 'PORT=8405\nDATABASE_MIGRATION_URL=""\n', "explicitly empty"),
+            ("empty-mig-url-sq", "PORT=8405\nDATABASE_MIGRATION_URL=''\n", "explicitly empty"),
+            ("empty-db-type-bare", "PORT=8405\nDATABASE_TYPE=\n", "explicitly empty"),
+            ("empty-db-type-dq", 'PORT=8405\nDATABASE_TYPE=""\n', "explicitly empty"),
+            ("empty-db-type-sq", "PORT=8405\nDATABASE_TYPE=''\n", "explicitly empty"),
         )
-        for label, body in bad_env_cases:
+        for label, body, expected_msg in bad_env_cases:
             with self.subTest(bad_env=label), OpenWebUIFixture() as fx:
+                rendered = body.replace("__DATA_DIR__", str(fx.data_dir))
                 fx.env_file.parent.mkdir(parents=True, exist_ok=True)
-                fx.env_file.write_bytes(body.encode("utf-8"))
+                fx.env_file.write_bytes(rendered.encode("utf-8"))
                 fx.env_file.chmod(0o600)
                 res = fx.run("reinstall", AF_APP_PORT="", AETHERFLOW_APP_PORT="")
                 self.assertNotEqual(res.returncode, 0, f"Must refuse {label}")
+                combined = res.stdout + res.stderr
+                self.assertIn("EnvironmentFile validation", combined, f"Expected EnvironmentFile validation for {label}: {combined}")
+                self.assertIn(expected_msg, combined, f"Expected {expected_msg!r} for {label}: {combined}")
                 self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
                 self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
 
@@ -2839,6 +2906,29 @@ fi
         self.assertIn("open_webui_env_file_helper()", script_text)
         self.assertNotIn("validate_env_file_syntax()", script_text)
         self.assertNotIn("read_env_file_key()", script_text)
+
+    def test_remover_delete_data_refuses_symlinked_var_backups_before_unit_purge(self):
+        # Round 8 lead fix (Gemini L3): DELETE_DATA must not follow a symlinked /var/backups,
+        # and the refusal must happen before the unit is stopped or purged.
+        with OpenWebUIFixture() as fx:
+            res = fx.run("install")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            backups = fx.root / "var/backups"
+            if backups.is_symlink():
+                backups.unlink()
+            elif backups.exists():
+                shutil.rmtree(backups)
+            elsewhere = fx.root / "elsewhere-backups"
+            elsewhere.mkdir()
+            backups.symlink_to(elsewhere)
+            (fx.root / "commands.jsonl").unlink(missing_ok=True)
+            rem = fx.run("remove", DELETE_DATA="true")
+            combined = rem.stdout + rem.stderr
+            self.assertNotEqual(rem.returncode, 0, combined)
+            self.assertIn("Refusing symlinked backup directory", combined)
+            self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
+            self.assertTrue(fx.unit_file.exists())
+            self.assertTrue(fx.data_dir.exists())
 
     def test_static_dir_strict_allowlist_and_sqlite_triple_slash(self):
         # Round 7 Item 7 (Opus L3): allow ONLY /var/lib/open-webui/static or <DATA_DIR>/static.
@@ -2874,23 +2964,45 @@ fi
                 self.assertNotEqual(res.returncode, 0, f"Must refuse {label}")
                 self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
 
-        # Case-insensitive SQLITE:/// prefix is accepted
-        with OpenWebUIFixture() as fx:
-            fx.env_file.parent.mkdir(parents=True, exist_ok=True)
-            fx.env_file.write_text("PORT=8405\nDATABASE_URL=SQLITE:///webui.db\n")
-            fx.env_file.chmod(0o600)
-            fx.seed_user_db()
-            res = fx.run("reinstall", AF_CONFIG_PASS="")
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        # Round 8 lead fix (Gemini L1 / Opus N1): only the lowercase sqlite:/// prefix is accepted,
+        # and a URL fragment ('#') is refused (Gemini M1).
+        refused_sqlite = (
+            ("uppercase-scheme", "DATABASE_URL=SQLITE:///webui.db\n", "sqlite-scheme-not-lowercase"),
+            ("mixed-case-scheme", "DATABASE_MIGRATION_URL=Sqlite:///webui.db\n", "sqlite-scheme-not-lowercase"),
+            ("trailing-fragment", "DATABASE_URL=sqlite:///webui.db#\n", "sqlite-fragment"),
+            ("fragment-suffix", "DATABASE_URL=sqlite:///webui.db#x\n", "sqlite-fragment"),
+        )
+        for label, line, code in refused_sqlite:
+            with self.subTest(sqlite=label), OpenWebUIFixture() as fx:
+                fx.env_file.parent.mkdir(parents=True, exist_ok=True)
+                fx.env_file.write_text("PORT=8405\n" + line)
+                fx.env_file.chmod(0o600)
+                fx.seed_user_db()
+                res = fx.run("reinstall", AF_CONFIG_PASS="")
+                combined = res.stdout + res.stderr
+                self.assertNotEqual(res.returncode, 0, f"Must refuse {label}")
+                self.assertIn(code, combined, f"Expected {code!r} for {label}: {combined}")
+                self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+                self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
+
+        # Round 8 lead fix (Gemini L2): a retained PORT must be non-empty and a valid port.
+        for label, port_line in (("empty", "PORT=\n"), ("too-high", "PORT=99999\n"),
+                                 ("privileged", "PORT=80\n"), ("non-numeric", "PORT=abc\n")):
+            with self.subTest(port=label), OpenWebUIFixture() as fx:
+                fx.env_file.parent.mkdir(parents=True, exist_ok=True)
+                fx.env_file.write_text(port_line)
+                fx.env_file.chmod(0o600)
+                fx.seed_user_db()
+                res = fx.run("reinstall", AF_CONFIG_PASS="")
+                self.assertNotEqual(res.returncode, 0, f"Must refuse PORT {label}: {res.stdout + res.stderr}")
+                self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+                self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
 
     def test_rollback_durability_in_progress_marker_aside_rename_scaled_reserve_and_scan_errors(self):
-        # 1. Item 3a + 3c: active update writes .af-in-progress immediately after mktemp in BOTH
-        #    BACKUP_DIR and APP_BACKUP_DIR, clears/removes them on commit, and rollback uses
-        #    same-FS rename aside (failed-app) instead of rm -rf before restoring.
-        script_text = (ROOT / "packages/package/install/installpackage-open-webui").read_text()
-        self.assertIn("failed-app", script_text)
-        self.assertNotIn("safe_rm_rf /opt/open-webui || restore_failed=true", script_text)
-
+        # 1. Item 3a + 3c (Round 8 Item 8): active update writes .af-in-progress immediately after mktemp
+        #    in BOTH BACKUP_DIR and APP_BACKUP_DIR, clears/removes them on commit, and on failed rollback
+        #    renames /opt/open-webui aside to <APP_BACKUP_DIR>/failed-app instead of deleting it before restore
+        #    (preserving failed-app if restoring APP_BACKUP_DIR/app fails).
         with OpenWebUIFixture() as fx:
             first = fx.run("install", TEST_PYPI_VERSION="0.14.0")
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -2901,6 +3013,28 @@ fi
             self.assertTrue(obs.get("opt_in_progress"), f"Expected .af-in-progress in APP_BACKUP_DIR: {obs}")
             self.assertFalse(list((fx.root / "var/backups").glob("aetherflow-open-webui.*")))
             self.assertFalse(list((fx.root / "opt").glob("open-webui.af-backup.*")))
+
+        # End-to-end rename-aside proof: if restoring APP_BACKUP_DIR/app fails during rollback, the
+        # newly activated 0.14.3 app tree was renamed aside to <APP_BACKUP_DIR>/failed-app (NOT rm -rf'd)
+        # and remains preserved inside the marked backup dir.
+        with OpenWebUIFixture() as fx:
+            first = fx.run("install", TEST_PYPI_VERSION="0.14.0")
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            bad = fx.run(
+                "update",
+                TEST_PYPI_VERSION="0.14.3",
+                TEST_FAILURE="health",
+                TEST_REMOVE_APP_BACKUP_ON_START="1",
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("incomplete_rollback", bad.stdout + bad.stderr)
+            opt_backups = list((fx.root / "opt").glob("open-webui.af-backup.*"))
+            self.assertEqual(len(opt_backups), 1)
+            failed_app = opt_backups[0] / "failed-app"
+            self.assertTrue(failed_app.is_dir(), "Rollback must rename /opt/open-webui aside to failed-app before restoring")
+            self.assertIn("0.14.3", (failed_app / ".venv/bin/open-webui").read_text())
+            self.assertTrue((opt_backups[0] / ".af-incomplete-rollback").is_file())
+            self.assertFalse((opt_backups[0] / ".af-in-progress").exists())
 
         # 2. Item 3a: SIGKILL after mktemp leaves .af-in-progress in backup dirs; even when > 2h old,
         #    cleanup_stale_backups keeps them and refuses to proceed with recovery instructions.
@@ -2974,20 +3108,25 @@ fi
                 for p in (fx.root / "var/backups").glob("aetherflow-open-webui.*"):
                     p.chmod(0o700)
 
-        # 5. Item 3e (Gemini L2): sweep scan error fails closed; unreadable backup dir counts as INCOMPLETE.
-        with OpenWebUIFixture() as fx:
-            old_ts = time.time() - 10800
-            unreadable_bk = fx.root / "var/backups/aetherflow-open-webui.noacc1"
-            unreadable_bk.mkdir(parents=True)
-            os.utime(unreadable_bk, (old_ts, old_ts))
-            unreadable_bk.chmod(0o000)
-            try:
-                res = fx.run("install")
-                self.assertNotEqual(res.returncode, 0)
-                self.assertTrue(unreadable_bk.exists(), "Unreadable backup dir must be treated as INCOMPLETE and kept")
-                self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
-            finally:
-                unreadable_bk.chmod(0o700)
+        # 5. Item 3e (Gemini L2): sweep scan error fails closed; unreadable/unsearchable backup dir counts as INCOMPLETE.
+        for mode_label, bad_mode, expected_marker_tag in (
+            ("unreadable-000", 0o000, "unreadable-backup-dir"),
+            ("unsearchable-400", 0o400, "lstat-error"),
+        ):
+            with self.subTest(backup_dir_mode=mode_label), OpenWebUIFixture() as fx:
+                old_ts = time.time() - 10800
+                unreadable_bk = fx.root / "var/backups/aetherflow-open-webui.noacc1"
+                unreadable_bk.mkdir(parents=True)
+                os.utime(unreadable_bk, (old_ts, old_ts))
+                unreadable_bk.chmod(bad_mode)
+                try:
+                    res = fx.run("install")
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(expected_marker_tag, res.stdout + res.stderr)
+                    self.assertTrue(unreadable_bk.exists(), "Unreadable/unsearchable backup dir must be treated as INCOMPLETE and kept")
+                    self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+                finally:
+                    unreadable_bk.chmod(0o700)
 
         with OpenWebUIFixture() as fx:
             var_backups = fx.root / "var/backups"
@@ -3048,6 +3187,163 @@ fi
             res = fx.run("reinstall", AF_CONFIG_PASS="")
             self.assertNotEqual(res.returncode, 0)
             self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+
+    def test_pep440_version_ordering_rc_upgrade_downgrade_and_epoch(self):
+        # Round 8 Item 1 (Gemini M1): AF_VERSION_SCHEME=pep440 ensures PEP 440 ordering in
+        # write_app_version / queue_app_version:
+        #   0.14.1rc1 -> 0.14.1 allowed (upgrade)
+        #   0.14.1 -> 0.14.1rc1 refused (downgrade)
+        #   0.14.1 -> 1!0.1.0 allowed (epoch upgrade); 1!0.1.0 -> 0.14.2 refused (epoch downgrade)
+        with OpenWebUIFixture() as fx:
+            first = fx.run("install", AF_TARGET_VERSION="0.14.1rc1", TEST_PYPI_VERSION="0.14.1rc1")
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            self.assertEqual((fx.app_dir / ".af-version").read_text().strip(), "0.14.1rc1")
+
+            upg = fx.run("update", AF_TARGET_VERSION="0.14.1", TEST_PYPI_VERSION="0.14.1")
+            self.assertEqual(upg.returncode, 0, upg.stdout + upg.stderr)
+            self.assertEqual((fx.app_dir / ".af-version").read_text().strip(), "0.14.1")
+
+            (fx.root / "commands.jsonl").unlink()
+            down = fx.run("update", AF_TARGET_VERSION="0.14.1rc1", TEST_PYPI_VERSION="0.14.1rc1")
+            self.assertNotEqual(down.returncode, 0, "0.14.1 -> 0.14.1rc1 must be refused as PEP 440 downgrade")
+            self.assertIn("Refusing to downgrade", down.stdout + down.stderr)
+            self.assertEqual((fx.app_dir / ".af-version").read_text().strip(), "0.14.1")
+            self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+            self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
+
+            epoch_upg = fx.run("update", AF_TARGET_VERSION="1!0.1.0", TEST_PYPI_VERSION="1!0.1.0")
+            self.assertEqual(epoch_upg.returncode, 0, epoch_upg.stdout + epoch_upg.stderr)
+            self.assertEqual((fx.app_dir / ".af-version").read_text().strip(), "1!0.1.0")
+
+            (fx.root / "commands.jsonl").unlink()
+            epoch_down = fx.run("update", AF_TARGET_VERSION="0.14.2", TEST_PYPI_VERSION="0.14.2")
+            self.assertNotEqual(epoch_down.returncode, 0, "1!0.1.0 -> 0.14.2 must be refused as PEP 440 downgrade")
+            self.assertIn("Refusing to downgrade", epoch_down.stdout + epoch_down.stderr)
+            self.assertEqual((fx.app_dir / ".af-version").read_text().strip(), "1!0.1.0")
+            self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+
+    def test_env_helper_refuses_unicode_whitespace_nonprintable_and_invalid_utf8(self):
+        # Round 8 Item 2 (Opus M1): \v, \f, NBSP (U+00A0), U+0085, U+2028 leading & trailing on
+        # DATA_DIR and DATABASE_URL (plus interior non-printable) refused pre-mutation, NOT stripped.
+        ws_chars = (
+            ("vt", "\x0b"),
+            ("ff", "\x0c"),
+            ("nbsp", "\u00a0"),
+            ("nel", "\u0085"),
+            ("ls", "\u2028"),
+        )
+        for ch_name, ch in ws_chars:
+            for pos in ("leading", "trailing"):
+                for key, raw_val_tmpl in (
+                    ("DATA_DIR", "__DATA_DIR__"),
+                    ("DATABASE_URL", "sqlite:///webui.db"),
+                ):
+                    with self.subTest(char=ch_name, pos=pos, key=key), OpenWebUIFixture() as fx:
+                        val = raw_val_tmpl.replace("__DATA_DIR__", str(fx.data_dir))
+                        bad_val = (ch + val) if pos == "leading" else (val + ch)
+                        fx.env_file.parent.mkdir(parents=True, exist_ok=True)
+                        fx.env_file.write_bytes(f"PORT=8405\n{key}={bad_val}\n".encode("utf-8"))
+                        fx.env_file.chmod(0o600)
+                        res = fx.run("reinstall")
+                        self.assertNotEqual(res.returncode, 0, f"Must refuse {pos} {ch_name} on {key}")
+                        combined = res.stdout + res.stderr
+                        self.assertIn("EnvironmentFile validation", combined)
+                        self.assertIn("disallowed leading or trailing whitespace", combined)
+                        self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+                        self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
+
+        # Interior non-printable character on managed key refused pre-mutation
+        with OpenWebUIFixture() as fx:
+            fx.env_file.parent.mkdir(parents=True, exist_ok=True)
+            fx.env_file.write_bytes(f"PORT=8405\nDATA_DIR={fx.data_dir}/sub\x07dir\n".encode("utf-8"))
+            fx.env_file.chmod(0o600)
+            res = fx.run("reinstall")
+            self.assertNotEqual(res.returncode, 0)
+            combined = res.stdout + res.stderr
+            self.assertIn("EnvironmentFile validation", combined)
+            self.assertIn("disallowed non-printable character", combined)
+            self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+
+        # normalize_bind_address refuses leading/trailing whitespace instead of stripping
+        for bad_bind in (" 127.0.0.1", "127.0.0.1 ", "\x0b127.0.0.1", "127.0.0.1\u00a0"):
+            with self.subTest(bad_bind=repr(bad_bind)), OpenWebUIFixture() as fx:
+                res = fx.run("install", AF_BIND_ADDRESS=bad_bind)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("AF_BIND_ADDRESS is not a valid IP address", res.stdout + res.stderr)
+                self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+
+        # Round 8 Item 5 (Opus L2 + Gemini L1): invalid UTF-8 bytes in open-webui.env refused strictly pre-mutation
+        for label, raw_bytes in (
+            ("invalid-utf8-nonmanaged", b"PORT=8405\nCUSTOM_NOTE=\xff\xfe\n"),
+            ("invalid-utf8-managed", b"PORT=8405\nHOST=127.0.0.1\x80\n"),
+        ):
+            with self.subTest(case=label), OpenWebUIFixture() as fx:
+                fx.env_file.parent.mkdir(parents=True, exist_ok=True)
+                fx.env_file.write_bytes(raw_bytes)
+                fx.env_file.chmod(0o600)
+                res = fx.run("reinstall")
+                self.assertNotEqual(res.returncode, 0, f"Must refuse {label}")
+                combined = res.stdout + res.stderr
+                self.assertIn("invalid UTF-8", combined)
+                self.assertIn("EnvironmentFile validation", combined)
+                self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+                self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
+
+    def test_sqlite_url_refuses_percent_encoding_driver_subschemes_and_unsets_release_json_file(self):
+        # Round 8 Item 3 (Opus L3 + nit): refuse '%' in SQLite path (no unquote) and refuse
+        # sqlite+pysqlite / sqlite+aiosqlite / sqlite+sqlite3 sub-schemes.
+        bad_urls = (
+            ("pct-rel-db", "DATABASE_URL=sqlite:///web%75i.db\n", "sqlite-percent-encoding"),
+            ("pct-abs-db", "DATABASE_URL=sqlite:////__DATA_DIR_STRIP__/%2e%2e/outside.db\n", "sqlite-percent-encoding"),
+            ("pct-mig-db", "DATABASE_MIGRATION_URL=sqlite:///web%75i.db\n", "sqlite-percent-encoding"),
+            ("subscheme-pysqlite", "DATABASE_URL=sqlite+pysqlite:///webui.db\n", "sqlite-driver-scheme"),
+            ("subscheme-aiosqlite", "DATABASE_URL=sqlite+aiosqlite:///webui.db\n", "sqlite-driver-scheme"),
+            ("subscheme-sqlite3", "DATABASE_URL=sqlite+sqlite3:///webui.db\n", "sqlite-driver-scheme"),
+            ("mig-subscheme-pysqlite", "DATABASE_MIGRATION_URL=sqlite+pysqlite:///webui.db\n", "sqlite-driver-scheme"),
+        )
+        for label, tmpl, expected_code in bad_urls:
+            with self.subTest(case=label), OpenWebUIFixture() as fx:
+                line = tmpl.replace("__DATA_DIR_STRIP__", str(fx.data_dir).lstrip("/"))
+                fx.env_file.parent.mkdir(parents=True, exist_ok=True)
+                fx.env_file.write_text("PORT=8405\n" + line)
+                fx.env_file.chmod(0o600)
+                res = fx.run("reinstall")
+                self.assertNotEqual(res.returncode, 0, f"Must refuse {label}")
+                combined = res.stdout + res.stderr
+                self.assertIn(expected_code, combined, f"Expected {expected_code!r} for {label}: {combined}")
+                self.assertEqual([c for c in fx.commands() if c[0] == "apt-get"], [])
+                self.assertEqual([c for c in fx.commands() if c[:2] == ["systemctl", "stop"]], [])
+
+        # Round 8 Item 9 nit: stale RELEASE_JSON_FILE in caller env must not break wheel/sdist/standalone downloads
+        with OpenWebUIFixture() as fx:
+            res = fx.run(
+                "install",
+                RELEASE_JSON_FILE="/nonexistent/stale-release.json",
+                TEST_SYSTEM_PYTHON_VER="3.11.2",
+                TEST_NO_ALT_PYTHONS="1",
+                TEST_PBS_PYTHON_VER="3.12.16",
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue((fx.app_dir / "python/bin/python3").exists())
+
+
+class OpenWebUICatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "open-webui")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
 
 
 if __name__ == "__main__":
