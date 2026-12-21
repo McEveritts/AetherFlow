@@ -5830,17 +5830,6 @@ elif command == 'apt-get':
                     if package == 'grafana': write_file(root / 'usr/share/grafana/bin/grafana-server', 'package-runtime-' + selected + '\n')
                     state[package] = selected
         state_file.write_text(json.dumps(state))
-elif app == 'dagu' and command == 'dpkg':
-    if '--compare-versions' in arguments:
-        if os.path.exists('/usr/bin/dpkg'):
-            sys.exit(subprocess.run(['/usr/bin/dpkg', *arguments]).returncode)
-        sys.path.insert(0, '__AF_TESTS_DIR__')
-        from installer_test_helpers import dpkg_compare_versions_exit_code
-        sys.exit(dpkg_compare_versions_exit_code(arguments))
-    if '-s' in arguments:
-        sys.exit(1)
-    print('amd64' if '--print-architecture' in arguments else '')
-    sys.exit(0)
 elif command == 'dpkg':
     if '--compare-versions' in arguments:
         if os.path.exists('/usr/bin/dpkg'):
@@ -5848,6 +5837,9 @@ elif command == 'dpkg':
         sys.path.insert(0, '__AF_TESTS_DIR__')
         from installer_test_helpers import dpkg_compare_versions_exit_code
         sys.exit(dpkg_compare_versions_exit_code(arguments))
+    if app == 'dagu' and '-s' in arguments:
+        sys.exit(1)
+    # App tests fake another host architecture by replacing the first copy of this exact line, so keep it the only one.
     print('amd64' if '--print-architecture' in arguments else '')
 elif app == 'pufferpanel' and command == 'dpkg-deb':
     if len(arguments) >= 3 and arguments[0] == '-f':
@@ -9210,6 +9202,13 @@ class CatalogLifecycleMatrix(unittest.TestCase):
             source = path.read_text()
             self.assertIn(old, source)
             path.write_text(source.replace(old, new, 1))
+
+
+    def test_dpkg_architecture_line_appears_once_so_arch_patches_take_effect(self):
+        # App tests fake arm64/armhf hosts with HOST_COMMAND.replace(<this line>, ..., 1). A second copy (an
+        # app-specific dpkg branch earlier in the stub) silently absorbs the patch and every host stays amd64.
+        line = "print('amd64' if '--print-architecture' in arguments else '')"
+        self.assertEqual(HOST_COMMAND.count(line), 1)
 
 
     def test_unverified_garbage_and_html_fail_closed_and_digest_policy_is_required(self):
