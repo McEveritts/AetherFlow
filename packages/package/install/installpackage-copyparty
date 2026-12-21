@@ -6,7 +6,8 @@
 #
 set -euo pipefail
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-copyparty.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-copyparty.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
@@ -54,7 +55,8 @@ COPYPARTY_FALLBACK_WHEEL_FILENAME="copyparty-1.20.29-py3-none-any.whl"
 COPYPARTY_FALLBACK_WHEEL_URL="https://files.pythonhosted.org/packages/64/73/73d377a15551c11a98ae4aaebab1bc462210dc069142d0b8f1122f90b715/copyparty-1.20.29-py3-none-any.whl"
 COPYPARTY_FALLBACK_WHEEL_SHA256="688bbb0e0452409a3e4f165f7e8aba126ea3cb57bf82866366ee9d0f6c5f4d71"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -556,8 +558,9 @@ trap rollback_runtime EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
-WORK_TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-/var/tmp}/copyparty-work.XXXXXX")"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+mkdir -p "${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
+WORK_TMP_DIR="$(mktemp -d "${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}/copyparty-work.XXXXXX")"
 chmod 0700 "$WORK_TMP_DIR"
 PYPI_JSON_FILE="${WORK_TMP_DIR}/pypi.json"
 

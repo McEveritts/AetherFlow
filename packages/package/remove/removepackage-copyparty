@@ -6,7 +6,8 @@
 #
 set -euo pipefail
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-copyparty.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-copyparty.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
@@ -28,7 +29,8 @@ INSTALL_DIR="/opt/copyparty"
 DATA_DIR="/var/lib/copyparty"
 CONFIG_DIR="/etc/copyparty"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then

@@ -20,6 +20,7 @@ from installer_test_helpers import (  # noqa: E402
     replace_paths_once,
     stage_common_sh_into,
 )
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 # Realistic >300 KB description padding so env/argv JSON passing triggers E2BIG.
 PYPI_DESCRIPTION_PAD = "copyparty-release-notes-padding-" * 11000  # ~352 KB
@@ -1689,6 +1690,28 @@ class CopypartyInstallerTests(unittest.TestCase):
         self.assertEqual(events[3], ("fchmod", 0o750), events)
 
         shutil.rmtree(rec)
+
+    def test_default_logfile_and_scratch_paths_are_rewritable_without_env_overrides(self):
+        # Default paths must be assigned to plain variables before parameter expansion so
+        # path-rewriting fixtures (like InstallerFixture.rewrite) isolate them instead of
+        # falling through :-/abs/path to host /var/log/aetherflow or /var/tmp.
+        install_src = (ROOT / "packages/package/install/installpackage-copyparty").read_text(encoding="utf-8")
+        remove_src = (ROOT / "packages/package/remove/removepackage-copyparty").read_text(encoding="utf-8")
+        for forbidden in (
+            ":-/var/log/aetherflow",
+            ":-/var/tmp",
+        ):
+            self.assertNotIn(forbidden, install_src)
+            self.assertNotIn(forbidden, remove_src)
+
+
+class CopypartyCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("copyparty")
 
 
 if __name__ == "__main__":
