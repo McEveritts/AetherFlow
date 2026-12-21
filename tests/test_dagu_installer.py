@@ -2782,6 +2782,20 @@ class DaguInstallerTests(unittest.TestCase):
         self.assertEqual(self.config_file.read_text(encoding="utf-8"), corrupt_cfg)
 
     def test_deep_data_tree_chown_is_iterative_without_recursion_error(self):
+        # shutil.rmtree (TemporaryDirectory cleanup) holds one descriptor per directory level, so with the common
+        # soft limit of 1024 open files it fails with EMFILE on this 1050-level tree. Raise the soft limit for this
+        # test and remove the tree before restoring it (cleanups run last-in, first-out; a second cleanup is a no-op).
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        wanted = 4096
+        if soft != resource.RLIM_INFINITY and soft < wanted:
+            if hard != resource.RLIM_INFINITY and hard < wanted:
+                self.skipTest(f"RLIMIT_NOFILE hard limit {hard} is too low to clean up a 1050-level tree")
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        self.addCleanup(self.temp.cleanup)
+
         r1 = self.run_script("install")
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         # Create >1050 nested directories (> Python's default recursion limit of 1000).
