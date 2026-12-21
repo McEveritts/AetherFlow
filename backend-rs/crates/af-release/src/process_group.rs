@@ -803,7 +803,8 @@ impl StreamingSupervisor {
 /// Spawns `command` (stdin `/dev/null`) under a detached supervisor tracked by
 /// [`global_registry`], streaming bounded stdout/stderr lines over a bounded
 /// channel. `guard` (e.g. a snapshot-lock guard) is owned by the supervisor
-/// and dropped only after the whole process group has been reaped.
+/// and dropped only after the whole process group has been reaped and
+/// `command` (including any `pre_exec` captures) has been dropped.
 ///
 /// Must be called from within a Tokio runtime.
 pub fn spawn_streaming<G: Send + 'static>(
@@ -847,8 +848,8 @@ pub fn spawn_streaming_in<G: Send + 'static>(
     let (line_tx, lines) = mpsc::channel(limits.channel_capacity);
     let (mut send, outcome) = oneshot::channel();
     tokio::spawn(async move {
-        let command = command;
         let guard = guard;
+        let command = command;
         let total = AtomicUsize::new(0);
         let io_result = {
             let work = async {
@@ -903,8 +904,11 @@ pub fn spawn_streaming_in<G: Send + 'static>(
                 Err(err) => Err(err),
             })
             .await;
-        drop(guard);
+        // Drop `command` before `guard` so any `pre_exec` captures (such as a
+        // cloned lock fd from `ReleaseLockGuard::preserve_in_child`) are closed
+        // before `guard`'s `Drop` signals callers that cleanup is complete.
         drop(command);
+        drop(guard);
         if let Some((send, result)) = pending.take() {
             let _ = send.send(result);
         }
@@ -1545,6 +1549,63 @@ mod tests {
             supervisor.wait().await.unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_cancel_drops_command_lock_fd_before_caller_guard() {
+        struct VerifyLockReleasedOnDrop {
+            lock_path: PathBuf,
+            acquired_in_drop: Arc<AtomicBool>,
+            done: Arc<Notify>,
+        }
+
+        impl Drop for VerifyLockReleasedOnDrop {
+            fn drop(&mut self) {
+                let acquired = ReleaseLockGuard::acquire(&self.lock_path, Duration::ZERO).is_ok();
+                self.acquired_in_drop.store(acquired, Ordering::SeqCst);
+                self.done.notify_waiters();
+            }
+        }
+
+        let registry = SupervisorRegistry::new();
+        let root = scratch("af-pg-stream-drop-order");
+        let lock = root.join("maintenance.lock");
+        let pid_file = root.join("child.pid");
+        let lock_guard = ReleaseLockGuard::acquire(&lock, Duration::ZERO).unwrap();
+
+        let mut command = shell("sleep 60 & echo $! > \"$AF_CHILD_PID\"; wait");
+        command.env("AF_CHILD_PID", &pid_file);
+        lock_guard.preserve_in_child(command.as_std_mut()).unwrap();
+        drop(lock_guard);
+
+        let acquired_in_drop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+        let notified = done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let supervisor = spawn_streaming_in(
+            &registry,
+            command,
+            limits(Duration::from_secs(60)),
+            VerifyLockReleasedOnDrop {
+                lock_path: lock.clone(),
+                acquired_in_drop: Arc::clone(&acquired_in_drop),
+                done: Arc::clone(&done),
+            },
+        )
+        .unwrap();
+        wait_for(&pid_file).await;
+        supervisor.cancel();
+        tokio::time::timeout(Duration::from_secs(5), notified)
+            .await
+            .expect("caller guard must be dropped after cancel");
+        assert!(
+            acquired_in_drop.load(Ordering::SeqCst),
+            "command pre_exec lock fd must be closed before caller guard is dropped"
+        );
+        assert!(registry.shutdown(Duration::from_secs(5)).await.drained);
         std::fs::remove_dir_all(root).unwrap();
     }
 
