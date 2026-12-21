@@ -27,6 +27,7 @@ INSTALL_SCRIPT = ROOT / "packages/package/install/installpackage-collabora"
 REMOVE_SCRIPT = ROOT / "packages/package/remove/removepackage-collabora"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 from installer_test_helpers import (  # noqa: E402
     installer_common_functions,
     replace_paths_once,
@@ -222,8 +223,8 @@ if CMD == "apt-cache":
                 continue
             if pkg in dropped:
                 continue
-            if pkg in explicit_repo_vers:
-                vers = list(explicit_repo_vers[pkg])
+            if explicit_repo_vers:
+                vers = list(explicit_repo_vers.get(pkg, []))
             elif pkg == "coolwsd" or (pkg.startswith("coolwsd-") and pkg in apt["packages"]):
                 vers = [coolwsd_ver]
                 if target_ver and target_ver not in vers and not apt_cfg.get("exclude_target_coolwsd"):
@@ -366,8 +367,9 @@ if CMD == "apt-get":
                     continue
                 if rollback_mode or other_pkg in dropped_repo or remove_when_no_fit:
                     to_drop.append((other_pkg, oinfo.get("version", "")))
-                elif other_pkg in explicit_repo_vers and (
-                    not explicit_repo_vers[other_pkg]
+                elif explicit_repo_vers and (
+                    other_pkg not in explicit_repo_vers
+                    or not explicit_repo_vers[other_pkg]
                     or violated_new_tv not in explicit_repo_vers[other_pkg]
                     or explicit_repo_vers[other_pkg][0] != violated_new_tv
                 ):
@@ -3766,6 +3768,38 @@ class CollaboraInstallerTests(unittest.TestCase):
             any(a == "code-brand" or a.startswith("code-brand=") for a in real_installs2[-1]),
             f"Shared wrapper must NOT append code-brand on missing receipt; args={real_installs2[-1]}",
         )
+
+    def test_default_paths_are_rewritable_without_env_overrides(self) -> None:
+        installer_src = INSTALL_SCRIPT.read_text(encoding="utf-8")
+        remover_src = REMOVE_SCRIPT.read_text(encoding="utf-8")
+        for label, src in (("installpackage-collabora", installer_src), ("removepackage-collabora", remover_src)):
+            for forbidden in (
+                ":-/var/log/aetherflow",
+                ":-/install",
+                ":-/tmp",
+                ":-/proc/meminfo",
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn('DEFAULT_LOCK_DIR="/install"', installer_src)
+        self.assertIn('DEFAULT_TMPDIR="/tmp"', installer_src)
+        self.assertIn('DEFAULT_MEMINFO_PATH="/proc/meminfo"', installer_src)
+        self.assertIn('DEFAULT_MEMINFO_PATH="${AF_PROC_ROOT}/meminfo"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
+class CollaboraCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self) -> None:
+        self.assert_catalog_package_lifecycle("collabora")
 
 
 if __name__ == "__main__":
