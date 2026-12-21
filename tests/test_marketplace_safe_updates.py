@@ -623,6 +623,7 @@ application_readiness_url() { printf 'http://127.0.0.1:%s/\n' "${2:-7878}"; }
             "set_config_file_mode",
             "verify_sha256",
             "set_config_value",
+            "af_archive_state_paths_nofollow_ok",
             "stage_app_archive",
             "rollback_app_archive_update",
             "finish_app_archive_update",

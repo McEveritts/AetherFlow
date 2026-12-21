@@ -239,6 +239,7 @@ write_lock() {{ touch "{self.root}/install/.$1.lock"; INSTALL_COMMITTED=true; [[
                 installer_common_functions(
                     "node_build",
                     "git_stage_exact_revision",
+                    "af_archive_state_paths_nofollow_ok",
                     "stage_app_archive",
                     "rollback_app_archive_update",
                     "af_validate_tar_archive",
