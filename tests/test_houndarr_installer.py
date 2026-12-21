@@ -27,6 +27,7 @@ from installer_test_helpers import (  # noqa: E402
     replace_paths_once,
     stage_common_sh_into,
 )
+import test_marketplace_catalog_lifecycle_matrix as matrix  # noqa: E402
 
 REAL_GIT = shutil.which("git") or "/usr/bin/git"
 REAL_PYTHON3 = sys.executable
@@ -361,15 +362,23 @@ def make_fake_node_tarball(dest: Path, top_dir: str, node_version: str) -> str:
     return hashlib.sha256(dest.read_bytes()).hexdigest()
 
 
-def make_fake_pnpm_tarball(dest: Path, root: Path) -> str:
+def make_fake_pnpm_tarball(dest: Path, root: Path, *, restrictive_modes: bool = False) -> str:
     """Create a minimal pnpm-linux-x64.tar.gz matching pnpm v11 standalone release archives."""
     pnpm_script = (
         f"#!{REAL_PYTHON3}\n"
-        "import json, os, pathlib, shutil, sys\n"
+        "import json, os, pathlib, shutil, stat, sys\n"
         f"root = pathlib.Path({str(root)!r})\n"
         "state_file = root / '.af-test-state.json'\n"
         "st = json.loads(state_file.read_text(encoding='utf-8')) if state_file.exists() else {}\n"
         "args = sys.argv[1:]\n"
+        "tools_dir = pathlib.Path(__file__).resolve().parent\n"
+        "modes = {'.': stat.S_IMODE(tools_dir.lstat().st_mode)}\n"
+        "for dirpath, dirnames, filenames in os.walk(tools_dir, followlinks=False):\n"
+        "    for name in (*dirnames, *filenames):\n"
+        "        p = pathlib.Path(dirpath) / name\n"
+        "        rel = p.relative_to(tools_dir).as_posix()\n"
+        "        modes[rel] = stat.S_IMODE(p.lstat().st_mode)\n"
+        "(root / 'pnpm-tools-modes.json').write_text(json.dumps(modes), encoding='utf-8')\n"
         "extra_fds = sorted(int(x) for x in os.listdir('/proc/self/fd') if x.isdigit() and int(x) > 2 and os.path.exists(f'/proc/self/fd/{x}'))\n"
         "with (root / 'commands.jsonl').open('a', encoding='utf-8') as fh:\n"
         "    fh.write(json.dumps(['pnpm', *args, {'user': os.environ.get('USER', ''), 'cwd': str(pathlib.Path.cwd()), 'extra_fds': extra_fds, 'maint_fd_env': 'AF_MAINTENANCE_GUARD_FD' in os.environ}]) + '\\n')\n"
@@ -390,12 +399,22 @@ def make_fake_pnpm_tarball(dest: Path, root: Path) -> str:
     with tarfile.open(dest, "w:gz") as tar:
         info = tarfile.TarInfo("pnpm")
         info.size = len(pnpm_script)
-        info.mode = 0o755
+        info.mode = 0o700 if restrictive_modes else 0o755
         tar.addfile(info, io.BytesIO(pnpm_script))
+        if restrictive_modes:
+            d_info = tarfile.TarInfo("dist")
+            d_info.type = tarfile.DIRTYPE
+            d_info.mode = 0o700
+            tar.addfile(d_info)
+            helper_bytes = b"/* pnpm helper */\n"
+            h_info = tarfile.TarInfo("dist/helper.js")
+            h_info.size = len(helper_bytes)
+            h_info.mode = 0o600
+            tar.addfile(h_info, io.BytesIO(helper_bytes))
     return hashlib.sha256(dest.read_bytes()).hexdigest()
 
 
-def make_fake_pbs_tarball(dest: Path, root: Path) -> str:
+def make_fake_pbs_tarball(dest: Path, root: Path, *, restrictive_modes: bool = False) -> str:
     """Create a minimal astral-sh/python-build-standalone CPython 3.13 tarball."""
     py_script = (
         f"#!{REAL_PYTHON3}\n"
@@ -450,10 +469,22 @@ def make_fake_pbs_tarball(dest: Path, root: Path) -> str:
     ).encode("utf-8")
 
     with tarfile.open(dest, "w:gz") as tar:
+        if restrictive_modes:
+            for d_name in ("python", "python/bin", "python/lib"):
+                d_info = tarfile.TarInfo(d_name)
+                d_info.type = tarfile.DIRTYPE
+                d_info.mode = 0o700
+                tar.addfile(d_info)
         info = tarfile.TarInfo("python/bin/python3")
         info.size = len(py_script)
-        info.mode = 0o755
+        info.mode = 0o700 if restrictive_modes else 0o755
         tar.addfile(info, io.BytesIO(py_script))
+        if restrictive_modes:
+            lib_bytes = b"stdlib-marker\n"
+            l_info = tarfile.TarInfo("python/lib/README.txt")
+            l_info.size = len(lib_bytes)
+            l_info.mode = 0o600
+            tar.addfile(l_info, io.BytesIO(lib_bytes))
     return hashlib.sha256(dest.read_bytes()).hexdigest()
 
 
@@ -1834,6 +1865,7 @@ class HoundarrInstallerTests(unittest.TestCase):
             "setup-check-urls.log",
             "start-db-state.log",
             "purged-accounts.log",
+            "pnpm-tools-modes.json",
             "var/lib/bootstrap-retention.jsonl",
         ):
             p = self.root / name
@@ -3791,6 +3823,94 @@ packages:
         finally:
             escape_link.unlink(missing_ok=True)
             refusals_file.unlink(missing_ok=True)
+
+    def test_extracted_tarball_permissions_normalized_under_umask_077(self):
+        # ThinkPad addition (VM gate FINDINGS #5): common.sh sets umask 077 and
+        # tar --no-same-permissions applies it. Both the standalone CPython tree
+        # (/opt/houndarr/python) and the standalone pnpm tools tree ($PNPM_TOOLS_DIR)
+        # must be normalized (0755 dirs/executables, 0644 regular files, no go-w)
+        # even when archive entries carry restrictive 0700/0600 modes.
+        make_fake_pnpm_tarball(
+            self.root / "fixtures/pnpm-linux-x64.tar.gz",
+            self.root,
+            restrictive_modes=True,
+        )
+        make_fake_pbs_tarball(
+            self.root / "fixtures/cpython-3.13.7+20260101-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+            self.root,
+            restrictive_modes=True,
+        )
+
+        self.reset_logs()
+        res = self.run_script(
+            "install",
+            test_state={"TEST_PYTHON_VERSION": "3.12"},
+            AF_UPDATE_CHANNEL="stable",
+        )
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+        # 1. Verify standalone CPython tree modes under /opt/houndarr/python.
+        py_tree = self.app_dir / "python"
+        self.assertEqual(stat.S_IMODE(py_tree.lstat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((py_tree / "bin").lstat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((py_tree / "bin/python3").lstat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((py_tree / "lib").lstat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((py_tree / "lib/README.txt").lstat().st_mode), 0o644)
+        for dirpath, dirnames, filenames in os.walk(py_tree, followlinks=False):
+            for d in dirnames:
+                m = stat.S_IMODE((Path(dirpath) / d).lstat().st_mode)
+                self.assertEqual(m, 0o755, f"Unexpected dir mode {oct(m)} on {dirpath}/{d}")
+            for f in filenames:
+                p = Path(dirpath) / f
+                st = p.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                m = stat.S_IMODE(st.st_mode)
+                self.assertEqual(m & 0o022, 0, f"Group/other writable bit set ({oct(m)}) on {p}")
+                self.assertTrue((m & 0o444) == 0o444, f"Missing world-read ({oct(m)}) on {p}")
+
+        # 2. Verify pnpm-tools tree modes observed when houndarr-build executed pnpm.
+        modes_file = self.root / "pnpm-tools-modes.json"
+        self.assertTrue(modes_file.is_file(), "Expected pnpm mock to record pnpm-tools-modes.json")
+        pnpm_modes = json.loads(modes_file.read_text(encoding="utf-8"))
+        self.assertEqual(pnpm_modes.get("."), 0o755, pnpm_modes)
+        self.assertEqual(pnpm_modes.get("pnpm"), 0o755, pnpm_modes)
+        self.assertEqual(pnpm_modes.get("dist"), 0o755, pnpm_modes)
+        self.assertEqual(pnpm_modes.get("dist/helper.js"), 0o644, pnpm_modes)
+        for rel_name, mode_val in pnpm_modes.items():
+            self.assertEqual(mode_val & 0o022, 0, f"Group/other writable bit set ({oct(mode_val)}) on {rel_name}")
+            self.assertTrue((mode_val & 0o444) == 0o444, f"Missing world-read ({oct(mode_val)}) on {rel_name}")
+
+        # 3. Verify final staged app tree & version receipt are world-readable/traversable for service user.
+        self.assertEqual(stat.S_IMODE(self.app_dir.lstat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.app_dir / "bin").lstat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(self.launcher_bin.lstat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(self.version_file.lstat().st_mode), 0o644)
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        installer_src = (ROOT / "packages/package/install/installpackage-houndarr").read_text(encoding="utf-8")
+        remover_src = (ROOT / "packages/package/remove/removepackage-houndarr").read_text(encoding="utf-8")
+        for label, src in (("installpackage-houndarr", installer_src), ("removepackage-houndarr", remover_src)):
+            for forbidden in (":-/" + "var/log/aetherflow", ":-/" + "var/lib/aetherflow", ":-/" + "var/tmp"):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
+class HoundarrCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("houndarr")
 
 
 if __name__ == "__main__":
