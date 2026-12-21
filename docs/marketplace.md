@@ -1,6 +1,6 @@
 # AetherMarketplace
 
-AetherMarketplace manages a catalog of **82 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
+AetherMarketplace manages a catalog of **122 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
 
 ## Key Features
 
@@ -11,7 +11,7 @@ AetherMarketplace manages a catalog of **82 native Linux applications** for medi
 
 ---
 
-## Managed Application Library (82 Packages)
+## Managed Application Library (122 Packages)
 
 AetherFlow manages the following packages. The [catalog](../config/packages.json) supplies package IDs, service names, default ports, and web paths. The [automation metadata](../config/package_automation.json) supplies update sources, sandbox profiles, and managed units.
 
@@ -222,7 +222,7 @@ Packages that bind loopback behind Apache (`znc`, VNC gateways, media servers, `
 
 ### Installing, Updating & Exposing an App
 
-1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 82-app catalog (or run `sudo af package list`).
+1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 122-app catalog (or run `sudo af package list`).
 
    ![Step 1 — Filter the Marketplace catalog using the search bar and the Category filter](assets/guides/marketplace/01-find-app.png)
 
@@ -264,7 +264,7 @@ AetherFlow serializes package installations, service mutations, and platform sel
 
 ## Update channels
 
-Every Marketplace package installs from its **Stable** channel by default. For **34 packages** whose upstream publishes an official, verifiable pre-release track, administrators see an **Update channel** selector on the package card to choose between **Stable** and **Nightly**. Packages without a maintained, verifiable native pre-release track do not show the selector.
+Every Marketplace package installs from its **Stable** channel by default. For **40 packages** whose upstream publishes an official, verifiable pre-release track, administrators see an **Update channel** selector on the package card to choose between **Stable** and **Nightly**. Packages without a maintained, verifiable native pre-release track do not show the selector.
 
 ### Stable vs. Nightly
 
@@ -301,7 +301,7 @@ If you want to leave Nightly immediately instead of waiting for a newer Stable r
 > [!WARNING]
 > **Data compatibility on immediate revert:** Data, configuration files, or database schemas written by a Nightly or pre-release build may not open in an older Stable release (for example, major-version schema migrations such as Uptime Kuma's 3.0 beta cannot be rolled back to 2.x). Back up application data before moving to Nightly or reverting immediately to Stable; if Stable refuses Nightly state, restore a pre-Nightly backup or purge and start fresh.
 
-### Apps with a Nightly channel (34 Packages)
+### Apps with a Nightly channel (40 Packages)
 
 The table below lists each package's Nightly selector label and upstream track from the `channels.nightly` blocks in [config/package_automation.json](../config/package_automation.json).
 
@@ -348,9 +348,9 @@ The table below lists each package's Nightly selector label and upstream track f
 | **Uptime Kuma** (`uptimekuma`) | Nightly (beta) | Git tags (`louislam/uptime-kuma`) — Uptime Kuma beta releases (currently the 3.0 line; v3 migration is irreversible). |
 | **Vaultwarden** (`vaultwarden`) | Nightly (testing) | GHCR OCI image (`ghcr.io/dani-garcia/vaultwarden:testing`) — Vaultwarden testing images built from main. |
 
-### Apps without a Nightly channel (48 Packages)
+### Apps without a Nightly channel (82 Packages)
 
-The remaining 48 Marketplace packages do not display an **Update channel** selector for the reasons below:
+The remaining 82 Marketplace packages do not display an **Update channel** selector for the reasons below:
 
 | App | Reason |
 | :--- | :--- |

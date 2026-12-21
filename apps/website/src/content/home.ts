@@ -25,7 +25,7 @@ export const heroContent = {
   headlineLead: 'Bare-metal Linux infrastructure,',
   headlineAccent: 'orchestrated in pure Rust.',
   subheadline:
-    'AetherFlow v4.1.0 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on the UI v2 "Softened A" flat design system. Provision 82 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
+    'AetherFlow v4.1.0 pairs a 12-crate Rust control plane (Axum + Tokio) with a 4-crate Leptos WebAssembly dashboard built on the UI v2 "Softened A" flat design system. Provision 122 native systemd applications, pair independent servers over an afpeer0 WireGuard mesh, manage scoped tenant storage in McBrowser, and gate FlowAI operations behind explicit human approval.',
   primaryCta: {
     label: 'Explore on GitHub',
     href: REPO_URL,
@@ -67,7 +67,7 @@ export const statsByTheNumbers: StatItem[] = [
     tone: 'violet',
   },
   {
-    value: '82',
+    value: '122',
     label: 'Native Bare-Metal Apps',
     detail: 'Managed across 9 Marketplace categories directly under systemd',
     tone: 'cyan',
@@ -125,7 +125,7 @@ export const features: FeatureItem[] = [
   },
   {
     id: 'marketplace',
-    title: '82-App Bare-Metal Marketplace',
+    title: '122-App Bare-Metal Marketplace',
     tag: 'config/packages.json · 9 Categories',
     summary:
       'Provision media servers, the *Arr stack, downloaders, VPNs, monitoring, and remote desktops directly on Linux. Operations serialize behind .af-package-executor.flock with locked Bash installers, 9 opt-in declarative Rust recipes, and live SSE/WS install logs.',
@@ -292,10 +292,10 @@ export const galleryViews: GalleryView[] = [
     group: 'operations',
     label: 'Marketplace',
     route: '/?tab=marketplace',
-    tagline: '82 Native Bare-Metal Apps Across 9 Categories',
+    tagline: '122 Native Bare-Metal Apps Across 9 Categories',
     description:
       'Install, update, and uninstall bare-metal Linux services directly on systemd with live SSE/WS install streaming, certified version receipts, and one-click subdomain ingress links.',
-    highlights: ['82 apps in 9 categories', 'Certified update receipts', 'Auto *Arr API key discovery'],
+    highlights: ['122 apps in 9 categories', 'Certified update receipts', 'Auto *Arr API key discovery'],
     tone: 'violet',
   },
   {
@@ -481,7 +481,7 @@ export const backendCrates: CrateEntry[] = [
   },
   {
     name: 'af-services',
-    role: '82-package catalog & update watcher, native XML/INI/JSON/TOML/YAML/SQLite config mutators, af-heal service watchdog, backup scheduler, and MediaFlow worker.',
+    role: '122-package catalog & update watcher, native XML/INI/JSON/TOML/YAML/SQLite config mutators, af-heal service watchdog, backup scheduler, and MediaFlow worker.',
     tone: 'violet',
   },
   {
