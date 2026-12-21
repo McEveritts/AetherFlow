@@ -51,7 +51,8 @@ READINESS_ATTEMPTS="${EXPLICIT_READINESS_ATTEMPTS:-60}"
 DAGU_REQUIRE_YAML=0
 SETUP_VERIFICATION_OPEN=false
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-${DEFAULT_LOGFILE}}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -308,53 +309,117 @@ def check_no_flow_block(raw_text, section_name):
         )
 
 def check_case_variant_yaml_keys(doc):
-    def check_nested(mapping, prefix):
+    def check_schema_subtree(mapping, prefix, check_case=True):
         if not isinstance(mapping, dict):
             return
         for k, v in mapping.items():
-            if isinstance(k, str) and k != k.lower():
+            if not isinstance(k, str):
+                continue
+            if not k.isascii():
                 raise ValueError(
-                    f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase '{prefix}.{k.lower()}') in {cfg_path}"
+                    f"Refusing non-ASCII YAML key '{prefix}.{k}' in {cfg_path}"
                 )
+            low = k.lower()
+            if check_case and k != low:
+                raise ValueError(
+                    f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase '{prefix}.{low}') in {cfg_path}"
+                )
+            if low.endswith("_mappings"):
+                continue
             if isinstance(v, dict):
-                check_nested(v, f"{prefix}.{k}")
+                check_schema_subtree(v, f"{prefix}.{k}", check_case=check_case)
 
-    for k, v in doc.items():
-        if isinstance(k, str) and k.lower() in MANAGED_TOP_KEYS and k != k.lower():
+    for k in doc.keys():
+        if not isinstance(k, str):
+            continue
+        if not k.isascii():
             raise ValueError(
-                f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {cfg_path}"
+                f"Refusing non-ASCII YAML key {k!r} in {cfg_path}"
+            )
+        low = k.lower()
+        if low in MANAGED_TOP_KEYS and k != low:
+            raise ValueError(
+                f"Refusing case-variant YAML key {k!r} (expected lowercase {low!r}) in {cfg_path}"
             )
     if isinstance(doc.get("paths"), dict):
-        check_nested(doc["paths"], "paths")
+        check_schema_subtree(doc["paths"], "paths", check_case=True)
     if isinstance(doc.get("auth"), dict):
-        check_nested(doc["auth"], "auth")
+        for ak, av in doc["auth"].items():
+            if not isinstance(ak, str):
+                continue
+            if not ak.isascii():
+                raise ValueError(
+                    f"Refusing non-ASCII YAML key 'auth.{ak}' in {cfg_path}"
+                )
+            alow = ak.lower()
+            if alow in ("mode", "builtin", "token") and ak != alow:
+                raise ValueError(
+                    f"Refusing case-variant YAML key 'auth.{ak}' (expected lowercase 'auth.{alow}') in {cfg_path}"
+                )
+            if alow.endswith("_mappings"):
+                continue
+            if isinstance(av, dict):
+                check_schema_subtree(av, f"auth.{ak}", check_case=(alow in ("builtin", "token")))
 
 def check_case_variant_text_keys(raw_text):
-    active_section = None
+    key_re = re.compile(r'^(?:"([^"\r\n]*)"|\x27([^\x27\r\n]*)\x27|([^:\s#][^:#]*?))\s*:(?:\s|$|#)')
+    stack = []
     for line in raw_text.splitlines():
         st = line.strip()
         if not st or st.startswith("#"):
             continue
-        if not line[0].isspace():
-            active_section = None
-            m = re.match(r'^([A-Za-z0-9_-]+)\s*:', line)
-            if m:
-                key = m.group(1)
-                low = key.lower()
-                if low in MANAGED_TOP_KEYS and key != low:
+        indent = len(line) - len(line.lstrip(" \t"))
+        body = line[indent:]
+        if indent == 0:
+            stack = []
+            if body.startswith("-"):
+                continue
+            m = key_re.match(body)
+            if not m:
+                continue
+            key = next(g for g in m.groups() if g is not None)
+            if not key.isascii():
+                raise ValueError(f"Refusing non-ASCII YAML key {key!r} in {cfg_path}")
+            low = key.lower()
+            if low in MANAGED_TOP_KEYS and key != low:
+                raise ValueError(
+                    f"Refusing case-variant YAML key {key!r} (expected lowercase {low!r}) in {cfg_path}"
+                )
+            if low in ("auth", "paths"):
+                stack = [(0, low)]
+            continue
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if not stack or body.startswith("-"):
+            continue
+        if any(seg.endswith("_mappings") for _, seg in stack):
+            continue
+        m = key_re.match(body)
+        if not m:
+            continue
+        key = next(g for g in m.groups() if g is not None)
+        path_keys = [seg for _, seg in stack]
+        prefix = ".".join(path_keys)
+        if not key.isascii():
+            raise ValueError(f"Refusing non-ASCII YAML key '{prefix}.{key}' in {cfg_path}")
+        low = key.lower()
+        if path_keys[0] == "paths":
+            if key != low:
+                raise ValueError(
+                    f"Refusing case-variant YAML key '{prefix}.{key}' (expected lowercase '{prefix}.{low}') in {cfg_path}"
+                )
+        elif path_keys[0] == "auth":
+            if len(path_keys) == 1:
+                if low in ("mode", "builtin", "token") and key != low:
                     raise ValueError(
-                        f"Refusing case-variant YAML key {key!r} (expected lowercase {low!r}) in {cfg_path}"
+                        f"Refusing case-variant YAML key 'auth.{key}' (expected lowercase 'auth.{low}') in {cfg_path}"
                     )
-                if low in ("auth", "paths"):
-                    active_section = low
-        elif active_section in ("auth", "paths"):
-            m = re.match(r'^[ \t]+([A-Za-z0-9_-]+)\s*:', line)
-            if m:
-                key = m.group(1)
-                if key != key.lower():
+            elif path_keys[1] in ("builtin", "token"):
+                if key != low:
                     raise ValueError(
-                        f"Refusing case-variant YAML key '{active_section}.{key}' (expected lowercase '{active_section}.{key.lower()}') in {cfg_path}"
+                        f"Refusing case-variant YAML key '{prefix}.{key}' (expected lowercase '{prefix}.{low}') in {cfg_path}"
                     )
+        stack.append((indent, low))
 
 def extract_yaml_section(raw_text, section_name):
     check_no_flow_block(raw_text, section_name)
@@ -739,53 +804,117 @@ MANAGED_TOP_KEYS = {
 }
 
 def check_case_variant_yaml_keys(doc):
-    def check_nested(mapping, prefix):
+    def check_schema_subtree(mapping, prefix, check_case=True):
         if not isinstance(mapping, dict):
             return
         for k, v in mapping.items():
-            if isinstance(k, str) and k != k.lower():
+            if not isinstance(k, str):
+                continue
+            if not k.isascii():
                 raise ValueError(
-                    f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase '{prefix}.{k.lower()}') in {cfg_path}"
+                    f"Refusing non-ASCII YAML key '{prefix}.{k}' in {cfg_path}"
                 )
+            low = k.lower()
+            if check_case and k != low:
+                raise ValueError(
+                    f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase '{prefix}.{low}') in {cfg_path}"
+                )
+            if low.endswith("_mappings"):
+                continue
             if isinstance(v, dict):
-                check_nested(v, f"{prefix}.{k}")
+                check_schema_subtree(v, f"{prefix}.{k}", check_case=check_case)
 
     for k in doc.keys():
-        if isinstance(k, str) and k.lower() in MANAGED_TOP_KEYS and k != k.lower():
+        if not isinstance(k, str):
+            continue
+        if not k.isascii():
             raise ValueError(
-                f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {cfg_path}"
+                f"Refusing non-ASCII YAML key {k!r} in {cfg_path}"
+            )
+        low = k.lower()
+        if low in MANAGED_TOP_KEYS and k != low:
+            raise ValueError(
+                f"Refusing case-variant YAML key {k!r} (expected lowercase {low!r}) in {cfg_path}"
             )
     if isinstance(doc.get("paths"), dict):
-        check_nested(doc["paths"], "paths")
+        check_schema_subtree(doc["paths"], "paths", check_case=True)
     if isinstance(doc.get("auth"), dict):
-        check_nested(doc["auth"], "auth")
+        for ak, av in doc["auth"].items():
+            if not isinstance(ak, str):
+                continue
+            if not ak.isascii():
+                raise ValueError(
+                    f"Refusing non-ASCII YAML key 'auth.{ak}' in {cfg_path}"
+                )
+            alow = ak.lower()
+            if alow in ("mode", "builtin", "token") and ak != alow:
+                raise ValueError(
+                    f"Refusing case-variant YAML key 'auth.{ak}' (expected lowercase 'auth.{alow}') in {cfg_path}"
+                )
+            if alow.endswith("_mappings"):
+                continue
+            if isinstance(av, dict):
+                check_schema_subtree(av, f"auth.{ak}", check_case=(alow in ("builtin", "token")))
 
 def check_case_variant_text_keys(raw_text):
-    active_section = None
+    key_re = re.compile(r'^(?:"([^"\r\n]*)"|\x27([^\x27\r\n]*)\x27|([^:\s#][^:#]*?))\s*:(?:\s|$|#)')
+    stack = []
     for line in raw_text.splitlines():
         st = line.strip()
         if not st or st.startswith("#"):
             continue
-        if not line[0].isspace():
-            active_section = None
-            m = re.match(r'^([A-Za-z0-9_-]+)\s*:', line)
-            if m:
-                key = m.group(1)
-                low = key.lower()
-                if low in MANAGED_TOP_KEYS and key != low:
+        indent = len(line) - len(line.lstrip(" \t"))
+        body = line[indent:]
+        if indent == 0:
+            stack = []
+            if body.startswith("-"):
+                continue
+            m = key_re.match(body)
+            if not m:
+                continue
+            key = next(g for g in m.groups() if g is not None)
+            if not key.isascii():
+                raise ValueError(f"Refusing non-ASCII YAML key {key!r} in {cfg_path}")
+            low = key.lower()
+            if low in MANAGED_TOP_KEYS and key != low:
+                raise ValueError(
+                    f"Refusing case-variant YAML key {key!r} (expected lowercase {low!r}) in {cfg_path}"
+                )
+            if low in ("auth", "paths"):
+                stack = [(0, low)]
+            continue
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if not stack or body.startswith("-"):
+            continue
+        if any(seg.endswith("_mappings") for _, seg in stack):
+            continue
+        m = key_re.match(body)
+        if not m:
+            continue
+        key = next(g for g in m.groups() if g is not None)
+        path_keys = [seg for _, seg in stack]
+        prefix = ".".join(path_keys)
+        if not key.isascii():
+            raise ValueError(f"Refusing non-ASCII YAML key '{prefix}.{key}' in {cfg_path}")
+        low = key.lower()
+        if path_keys[0] == "paths":
+            if key != low:
+                raise ValueError(
+                    f"Refusing case-variant YAML key '{prefix}.{key}' (expected lowercase '{prefix}.{low}') in {cfg_path}"
+                )
+        elif path_keys[0] == "auth":
+            if len(path_keys) == 1:
+                if low in ("mode", "builtin", "token") and key != low:
                     raise ValueError(
-                        f"Refusing case-variant YAML key {key!r} (expected lowercase {low!r}) in {cfg_path}"
+                        f"Refusing case-variant YAML key 'auth.{key}' (expected lowercase 'auth.{low}') in {cfg_path}"
                     )
-                if low in ("auth", "paths"):
-                    active_section = low
-        elif active_section in ("auth", "paths"):
-            m = re.match(r'^[ \t]+([A-Za-z0-9_-]+)\s*:', line)
-            if m:
-                key = m.group(1)
-                if key != key.lower():
+            elif path_keys[1] in ("builtin", "token"):
+                if key != low:
                     raise ValueError(
-                        f"Refusing case-variant YAML key '{active_section}.{key}' (expected lowercase '{active_section}.{key.lower()}') in {cfg_path}"
+                        f"Refusing case-variant YAML key '{prefix}.{key}' (expected lowercase '{prefix}.{low}') in {cfg_path}"
                     )
+        stack.append((indent, low))
 
 def strip_quotes(val):
     val = val.strip()
@@ -1407,19 +1536,43 @@ def validate_yaml_mapping(yaml_text, label):
         "host", "port", "base_path", "api_base_path", "api_base_url", "headless",
         "auth", "paths", "dags", "dags_dir", "data_dir", "log_dir",
     }
-    def check_nested(mapping, prefix):
+    def check_schema_subtree(mapping, prefix, check_case=True):
         if not isinstance(mapping, dict):
             return
         for k, v in mapping.items():
-            if isinstance(k, str) and k != k.lower():
-                raise ValueError(f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase) in {label}")
+            if not isinstance(k, str):
+                continue
+            if not k.isascii():
+                raise ValueError(f"Refusing non-ASCII YAML key '{prefix}.{k}' in {label}")
+            low = k.lower()
+            if check_case and k != low:
+                raise ValueError(f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase '{prefix}.{low}') in {label}")
+            if low.endswith("_mappings"):
+                continue
             if isinstance(v, dict):
-                check_nested(v, f"{prefix}.{k}")
+                check_schema_subtree(v, f"{prefix}.{k}", check_case=check_case)
     for k in parsed.keys():
-        if isinstance(k, str) and k.lower() in managed_top and k != k.lower():
-            raise ValueError(f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {label}")
-    check_nested(parsed.get("paths"), "paths")
-    check_nested(parsed.get("auth"), "auth")
+        if not isinstance(k, str):
+            continue
+        if not k.isascii():
+            raise ValueError(f"Refusing non-ASCII YAML key {k!r} in {label}")
+        low = k.lower()
+        if low in managed_top and k != low:
+            raise ValueError(f"Refusing case-variant YAML key {k!r} (expected lowercase {low!r}) in {label}")
+    check_schema_subtree(parsed.get("paths"), "paths", check_case=True)
+    if isinstance(parsed.get("auth"), dict):
+        for ak, av in parsed["auth"].items():
+            if not isinstance(ak, str):
+                continue
+            if not ak.isascii():
+                raise ValueError(f"Refusing non-ASCII YAML key 'auth.{ak}' in {label}")
+            alow = ak.lower()
+            if alow in ("mode", "builtin", "token") and ak != alow:
+                raise ValueError(f"Refusing case-variant YAML key 'auth.{ak}' (expected lowercase 'auth.{alow}') in {label}")
+            if alow.endswith("_mappings"):
+                continue
+            if isinstance(av, dict):
+                check_schema_subtree(av, f"auth.{ak}", check_case=(alow in ("builtin", "token")))
 
 # Validate source YAML before modifying so unreadable/corrupt input never replaces dst_path.
 validate_yaml_mapping(raw_text, src_path)
@@ -1555,19 +1708,43 @@ def validate_yaml_mapping(yaml_text, label):
         "host", "port", "base_path", "api_base_path", "api_base_url", "headless",
         "auth", "paths", "dags", "dags_dir", "data_dir", "log_dir",
     }
-    def check_nested(mapping, prefix):
+    def check_schema_subtree(mapping, prefix, check_case=True):
         if not isinstance(mapping, dict):
             return
         for k, v in mapping.items():
-            if isinstance(k, str) and k != k.lower():
-                raise ValueError(f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase) in {label}")
+            if not isinstance(k, str):
+                continue
+            if not k.isascii():
+                raise ValueError(f"Refusing non-ASCII YAML key '{prefix}.{k}' in {label}")
+            low = k.lower()
+            if check_case and k != low:
+                raise ValueError(f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase '{prefix}.{low}') in {label}")
+            if low.endswith("_mappings"):
+                continue
             if isinstance(v, dict):
-                check_nested(v, f"{prefix}.{k}")
+                check_schema_subtree(v, f"{prefix}.{k}", check_case=check_case)
     for k in parsed.keys():
-        if isinstance(k, str) and k.lower() in managed_top and k != k.lower():
-            raise ValueError(f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {label}")
-    check_nested(parsed.get("paths"), "paths")
-    check_nested(parsed.get("auth"), "auth")
+        if not isinstance(k, str):
+            continue
+        if not k.isascii():
+            raise ValueError(f"Refusing non-ASCII YAML key {k!r} in {label}")
+        low = k.lower()
+        if low in managed_top and k != low:
+            raise ValueError(f"Refusing case-variant YAML key {k!r} (expected lowercase {low!r}) in {label}")
+    check_schema_subtree(parsed.get("paths"), "paths", check_case=True)
+    if isinstance(parsed.get("auth"), dict):
+        for ak, av in parsed["auth"].items():
+            if not isinstance(ak, str):
+                continue
+            if not ak.isascii():
+                raise ValueError(f"Refusing non-ASCII YAML key 'auth.{ak}' in {label}")
+            alow = ak.lower()
+            if alow in ("mode", "builtin", "token") and ak != alow:
+                raise ValueError(f"Refusing case-variant YAML key 'auth.{ak}' (expected lowercase 'auth.{alow}') in {label}")
+            if alow.endswith("_mappings"):
+                continue
+            if isinstance(av, dict):
+                check_schema_subtree(av, f"auth.{ak}", check_case=(alow in ("builtin", "token")))
 
 validate_yaml_mapping(raw_text, cfg_path)
 
@@ -1789,19 +1966,43 @@ def validate_yaml_mapping(yaml_text, label):
         "host", "port", "base_path", "api_base_path", "api_base_url", "headless",
         "auth", "paths", "dags", "dags_dir", "data_dir", "log_dir",
     }
-    def check_nested(mapping, prefix):
+    def check_schema_subtree(mapping, prefix, check_case=True):
         if not isinstance(mapping, dict):
             return
         for k, v in mapping.items():
-            if isinstance(k, str) and k != k.lower():
-                raise ValueError(f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase) in {label}")
+            if not isinstance(k, str):
+                continue
+            if not k.isascii():
+                raise ValueError(f"Refusing non-ASCII YAML key '{prefix}.{k}' in {label}")
+            low = k.lower()
+            if check_case and k != low:
+                raise ValueError(f"Refusing case-variant YAML key '{prefix}.{k}' (expected lowercase '{prefix}.{low}') in {label}")
+            if low.endswith("_mappings"):
+                continue
             if isinstance(v, dict):
-                check_nested(v, f"{prefix}.{k}")
+                check_schema_subtree(v, f"{prefix}.{k}", check_case=check_case)
     for k in parsed.keys():
-        if isinstance(k, str) and k.lower() in managed_top and k != k.lower():
-            raise ValueError(f"Refusing case-variant YAML key {k!r} (expected lowercase {k.lower()!r}) in {label}")
-    check_nested(parsed.get("paths"), "paths")
-    check_nested(parsed.get("auth"), "auth")
+        if not isinstance(k, str):
+            continue
+        if not k.isascii():
+            raise ValueError(f"Refusing non-ASCII YAML key {k!r} in {label}")
+        low = k.lower()
+        if low in managed_top and k != low:
+            raise ValueError(f"Refusing case-variant YAML key {k!r} (expected lowercase {low!r}) in {label}")
+    check_schema_subtree(parsed.get("paths"), "paths", check_case=True)
+    if isinstance(parsed.get("auth"), dict):
+        for ak, av in parsed["auth"].items():
+            if not isinstance(ak, str):
+                continue
+            if not ak.isascii():
+                raise ValueError(f"Refusing non-ASCII YAML key 'auth.{ak}' in {label}")
+            alow = ak.lower()
+            if alow in ("mode", "builtin", "token") and ak != alow:
+                raise ValueError(f"Refusing case-variant YAML key 'auth.{ak}' (expected lowercase 'auth.{alow}') in {label}")
+            if alow.endswith("_mappings"):
+                continue
+            if isinstance(av, dict):
+                check_schema_subtree(av, f"auth.{ak}", check_case=(alow in ("builtin", "token")))
     return parsed
 
 parsed = validate_yaml_mapping(raw_text, legacy_path)
@@ -2732,7 +2933,8 @@ check_no_conflicting_upstream_dagu() {
         exit 1
     fi
 
-    local search_dirs="${AF_DAGU_UNIT_SEARCH_DIRS:-/etc/systemd/system:/run/systemd/system:/usr/local/lib/systemd/system:/usr/lib/systemd/system:/lib/systemd/system}"
+    local DEFAULT_DAGU_UNIT_SEARCH_DIRS="/etc/systemd/system:/run/systemd/system:/usr/local/lib/systemd/system:/usr/lib/systemd/system:/lib/systemd/system"
+    local search_dirs="${AF_DAGU_UNIT_SEARCH_DIRS:-${DEFAULT_DAGU_UNIT_SEARCH_DIRS}}"
     local conflict_unit=""
     if ! conflict_unit="$(python3 -I - "$APP_DATA_DIR" "${SERVICE_NAME}.service" "$search_dirs" <<'PYEOF'
 import os, pathlib, re, stat, sys
@@ -2999,25 +3201,136 @@ is_dagu_unit_masked() {
     [[ -L "$UNIT_PATH" && "$(readlink "$UNIT_PATH" 2>/dev/null || true)" == "/dev/null" ]]
 }
 
+write_dagu_rollback_mask_marker() {
+    # Args: "<marker_path>" "<service_name>" "<unit_path>"
+    # Records the current /dev/null mask symlink's lstat identity (st_dev, st_ino,
+    # st_ctime_ns) atomically into a root-owned 0600 marker file.
+    python3 -I - "$1" "$2" "$3" <<'PYEOF'
+import contextlib, os, pathlib, secrets, stat, sys
+
+marker_path, expected_unit, unit_path = sys.argv[1:4]
+mp = pathlib.PurePosixPath(marker_path)
+up = pathlib.PurePosixPath(unit_path)
+for p in (mp, up):
+    if not p.is_absolute() or ".." in p.parts or not p.name:
+        raise SystemExit(1)
+
+def open_parent_dir(p):
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in p.parts[1:-1]:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            os.close(dfd)
+            dfd = child
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+udir_fd = -1
+mdir_fd = -1
+try:
+    udir_fd = open_parent_dir(up)
+    ust = os.stat(up.name, dir_fd=udir_fd, follow_symlinks=False)
+    if not stat.S_ISLNK(ust.st_mode) or os.readlink(up.name, dir_fd=udir_fd) != "/dev/null":
+        raise SystemExit(1)
+
+    payload = (
+        f"unit={expected_unit}\n"
+        f"masked_by=aetherflow-rollback\n"
+        f"mask_st_dev={ust.st_dev}\n"
+        f"mask_st_ino={ust.st_ino}\n"
+        f"mask_st_ctime_ns={ust.st_ctime_ns}\n"
+    ).encode("utf-8")
+
+    mdir_fd = open_parent_dir(mp)
+    try:
+        existing = os.stat(mp.name, dir_fd=mdir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1):
+        raise SystemExit(1)
+
+    is_root = os.geteuid() == 0
+    tmp_name = ".af-dagu." + secrets.token_hex(12)
+    try:
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=mdir_fd)
+        try:
+            if is_root:
+                os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, mp.name, src_dir_fd=mdir_fd, dst_dir_fd=mdir_fd)
+        os.fsync(mdir_fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=mdir_fd)
+
+    # Re-verify mask symlink identity did not change concurrently.
+    ust2 = os.stat(up.name, dir_fd=udir_fd, follow_symlinks=False)
+    if (
+        not stat.S_ISLNK(ust2.st_mode)
+        or os.readlink(up.name, dir_fd=udir_fd) != "/dev/null"
+        or (ust2.st_dev, ust2.st_ino, ust2.st_ctime_ns) != (ust.st_dev, ust.st_ino, ust.st_ctime_ns)
+    ):
+        with contextlib.suppress(OSError):
+            os.unlink(mp.name, dir_fd=mdir_fd)
+        raise SystemExit(1)
+except OSError:
+    raise SystemExit(1)
+finally:
+    if mdir_fd >= 0:
+        os.close(mdir_fd)
+    if udir_fd >= 0:
+        os.close(udir_fd)
+PYEOF
+}
+
 verify_dagu_rollback_mask_marker() {
-    # Args: "<marker_path>" "<service_name>"
+    # Args: "<marker_path>" "<service_name>" "<unit_path>"
     # Returns 0 only if marker_path is a root-owned 0600 single-link regular file
-    # written by AetherFlow's rollback hook for service_name.
-    python3 -I - "$1" "$2" <<'PYEOF'
+    # written by AetherFlow's rollback hook for service_name AND matches the
+    # current mask symlink's lstat identity (st_dev, st_ino, st_ctime_ns).
+    python3 -I - "$1" "$2" "$3" <<'PYEOF'
 import os, pathlib, stat, sys
 
-marker_path, expected_unit = sys.argv[1:3]
-p = pathlib.PurePosixPath(marker_path)
-if not p.is_absolute() or ".." in p.parts or not p.name:
-    raise SystemExit(1)
+marker_path, expected_unit, unit_path = sys.argv[1:4]
+mp = pathlib.PurePosixPath(marker_path)
+up = pathlib.PurePosixPath(unit_path)
+for p in (mp, up):
+    if not p.is_absolute() or ".." in p.parts or not p.name:
+        raise SystemExit(1)
 
-dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def open_parent_dir(p):
+    dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in p.parts[1:-1]:
+            child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            os.close(dfd)
+            dfd = child
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+udir_fd = -1
+dir_fd = -1
 try:
-    for comp in p.parts[1:-1]:
-        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-        os.close(dir_fd)
-        dir_fd = child
-    fd = os.open(p.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+    udir_fd = open_parent_dir(up)
+    ust = os.stat(up.name, dir_fd=udir_fd, follow_symlinks=False)
+    if not stat.S_ISLNK(ust.st_mode) or os.readlink(up.name, dir_fd=udir_fd) != "/dev/null":
+        raise SystemExit(1)
+
+    dir_fd = open_parent_dir(mp)
+    fd = os.open(mp.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
@@ -3027,15 +3340,32 @@ try:
         if stat.S_IMODE(st.st_mode) & 0o077:
             raise SystemExit(1)
         with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="strict") as fh:
-            lines = {line.strip() for line in fh.read(4096).splitlines() if line.strip()}
-        if f"unit={expected_unit}" not in lines or "masked_by=aetherflow-rollback" not in lines:
+            raw_lines = [line.strip() for line in fh.read(4096).splitlines() if line.strip()]
+        kv = {}
+        for line in raw_lines:
+            if "=" not in line:
+                raise SystemExit(1)
+            k, v = line.split("=", 1)
+            if k in kv:
+                raise SystemExit(1)
+            kv[k] = v
+        if (
+            kv.get("unit") != expected_unit
+            or kv.get("masked_by") != "aetherflow-rollback"
+            or kv.get("mask_st_dev") != str(ust.st_dev)
+            or kv.get("mask_st_ino") != str(ust.st_ino)
+            or kv.get("mask_st_ctime_ns") != str(ust.st_ctime_ns)
+        ):
             raise SystemExit(1)
     finally:
         os.close(fd)
 except OSError:
     raise SystemExit(1)
 finally:
-    os.close(dir_fd)
+    if dir_fd >= 0:
+        os.close(dir_fd)
+    if udir_fd >= 0:
+        os.close(udir_fd)
 PYEOF
 }
 
@@ -3055,8 +3385,17 @@ rotate_dagu_bootstrap_password() {
         resolve_args=(--resolve "$resolve_opt")
     fi
 
-    AUTH_TMP_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-auth.XXXXXX")"
-    chmod 0700 "$AUTH_TMP_DIR"
+    AUTH_TMP_DIR=""
+    if ! AUTH_TMP_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-auth.XXXXXX")" || [[ -z "$AUTH_TMP_DIR" || ! -d "$AUTH_TMP_DIR" || -L "$AUTH_TMP_DIR" ]]; then
+        AUTH_TMP_DIR=""
+        print_error "Failed to create private temporary directory for ${APP_LABEL} authentication rotation."
+        return 1
+    fi
+    if ! chmod 0700 "$AUTH_TMP_DIR"; then
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        return 1
+    fi
     local login_resp="${AUTH_TMP_DIR}/login.json"
     local hdr_cfg="${AUTH_TMP_DIR}/auth.curl"
     local change_resp="${AUTH_TMP_DIR}/change.json"
@@ -3077,7 +3416,7 @@ sys.stdout.write(json.dumps({"username": u_b.decode("utf-8"), "password": p_b.de
     fi
 
     if ! login_code="$(
-        printf '%s' "$login_payload" | curl --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
+        printf '%s' "$login_payload" | curl -q --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
             -X POST -H 'Content-Type: application/json' \
             --data-binary @- \
             -o "$login_resp" -w '%{http_code}' "$login_url"
@@ -3140,7 +3479,7 @@ sys.stdout.write(json.dumps({"currentPassword": cur_b.decode("utf-8"), "newPassw
     fi
 
     if ! change_code="$(
-        printf '%s' "$change_payload" | curl --noproxy '*' "${resolve_args[@]}" -K "$hdr_cfg" -sS --connect-timeout 5 --max-time 15 \
+        printf '%s' "$change_payload" | curl -q --noproxy '*' "${resolve_args[@]}" -K "$hdr_cfg" -sS --connect-timeout 5 --max-time 15 \
             -X POST -H 'Content-Type: application/json' \
             --data-binary @- \
             -o "$change_resp" -w '%{http_code}' "$change_url"
@@ -3295,8 +3634,17 @@ verify_dagu_setup_closed() {
     fi
 
     SETUP_VERIFICATION_OPEN=false
-    AUTH_TMP_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-setup.XXXXXX")"
-    chmod 0700 "$AUTH_TMP_DIR"
+    AUTH_TMP_DIR=""
+    if ! AUTH_TMP_DIR="$(mktemp -d "${SCRATCH_ROOT}/${PACKAGE_NAME}-setup.XXXXXX")" || [[ -z "$AUTH_TMP_DIR" || ! -d "$AUTH_TMP_DIR" || -L "$AUTH_TMP_DIR" ]]; then
+        AUTH_TMP_DIR=""
+        print_error "Post-readiness setup verification failed: unable to create private temporary directory."
+        return 1
+    fi
+    if ! chmod 0700 "$AUTH_TMP_DIR"; then
+        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
+        AUTH_TMP_DIR=""
+        return 1
+    fi
     local ui_resp="${AUTH_TMP_DIR}/ui.html"
     local probe_req="${AUTH_TMP_DIR}/probe-req.json"
     local probe_resp="${AUTH_TMP_DIR}/probe-resp.json"
@@ -3305,7 +3653,7 @@ verify_dagu_setup_closed() {
         need_post_fallback=true
     else
         if ! ui_code="$(
-            curl --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
+            curl -q --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
                 -o "$ui_resp" -w '%{http_code}' "$ui_url"
         )"; then
             rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
@@ -3317,7 +3665,7 @@ verify_dagu_setup_closed() {
         if [[ -n "$ui_base" && ( "$ui_code" == "301" || "$ui_code" == "308" ) ]]; then
             ui_url="${api_base}${ui_base}"
             if ! ui_code="$(
-                curl --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
+                curl -q --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
                     -o "$ui_resp" -w '%{http_code}' "$ui_url"
             )"; then
                 rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
@@ -3336,14 +3684,20 @@ verify_dagu_setup_closed() {
         ui_verdict="$(python3 -I - "$ui_code" "$ui_resp" "$expected_mode" <<'PYEOF'
 import re, sys
 
+MAX_UI_BYTES = 2 * 1024 * 1024
 code, resp_path, expected_mode = sys.argv[1:4]
 try:
     with open(resp_path, "rb") as fh:
-        raw = fh.read(2 * 1024 * 1024)
-    body = raw.decode("utf-8", errors="replace")
+        raw = fh.read(MAX_UI_BYTES + 1)
 except OSError:
     print("fail:unable to read UI response body")
     raise SystemExit(0)
+
+if len(raw) >= MAX_UI_BYTES:
+    print(f"fail:UI response body hit or exceeded {MAX_UI_BYTES}-byte limit")
+    raise SystemExit(0)
+
+body = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 if code == "404":
     print("fallback:ui_404")
@@ -3358,13 +3712,16 @@ if code != "200":
     print(f"fail:UI returned unexpected HTTP {code}")
     raise SystemExit(0)
 
-setup_keys = re.findall(r'\bsetupRequired\s*:', body)
-setup_vals = re.findall(r'\bsetupRequired\s*:\s*"(true|false)"(?:\s*===\s*"true")?', body)
-auth_keys = re.findall(r'\bauthMode\s*:', body)
-auth_vals = re.findall(r'\bauthMode\s*:\s*"([A-Za-z0-9_-]*)"', body)
+# Anchor marker matching to the template's own lines (js-escaped workspace
+# descriptions cannot contain raw newlines, preventing false positives).
+# Keep the unanchored quoted "true" check so any setupRequired: "true" fails closed.
+setup_vals = re.findall(r'(?m)^[ \t]*setupRequired: "(true|false)" === "true",[ \t]*$', body)
+auth_vals = re.findall(r'(?m)^[ \t]*authMode: "([A-Za-z0-9_-]*)",[ \t]*$', body)
+setup_keys = re.findall(r'(?m)^[ \t]*setupRequired\s*:', body)
+auth_keys = re.findall(r'(?m)^[ \t]*authMode\s*:', body)
 
-# If setupRequired is true anywhere in the UI template, fail closed WITHOUT ever POSTing.
-if "true" in setup_vals:
+# If setupRequired is quoted "true" anywhere in the UI template, fail closed WITHOUT ever POSTing.
+if "true" in setup_vals or re.search(r'\bsetupRequired\s*:\s*"true"', body):
     print('open:UI template reported setupRequired="true"')
     raise SystemExit(0)
 
@@ -3449,23 +3806,38 @@ PYEOF
         return 1
     fi
 
-    if ! setup_code="$(
-        curl --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
+    local post_curl_rc=0
+    setup_code="$(
+        curl -q --noproxy '*' "${resolve_args[@]}" -sS --connect-timeout 5 --max-time 15 \
             -X POST -H 'Content-Type: application/json' \
             --data-binary "@${probe_req}" \
             -o "$probe_resp" -w '%{http_code}' "$setup_url"
-    )"; then
-        rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
-        AUTH_TMP_DIR=""
-        print_error "Post-readiness setup verification failed: unable to query ${APP_LABEL} setup endpoint at ${setup_url}."
-        return 1
-    fi
+    )" || post_curl_rc=$?
     rm -f -- "$probe_req"
 
-    if [[ "$setup_code" == "000" || -z "$setup_code" ]]; then
+    if (( post_curl_rc != 0 )) || [[ "$setup_code" == "000" || -z "$setup_code" ]]; then
         rm -rf -- "$AUTH_TMP_DIR" 2>/dev/null || true
         AUTH_TMP_DIR=""
-        print_error "Post-readiness setup verification failed: connection error querying ${APP_LABEL} setup endpoint at ${setup_url}."
+        if (( post_curl_rc == 6 || post_curl_rc == 7 )); then
+            # Failed to resolve/connect before sending POST body; run probe cleanup as
+            # defense in depth without classifying pure connect failure as setup-open.
+            removed_count="$(cleanup_dagu_probe_user "$users_dir" "$probe_user" 2>/dev/null || printf '0')"
+            if [[ "${removed_count:-0}" =~ ^[1-9][0-9]*$ ]]; then
+                print_warn "Removed ${removed_count} stray setup-probe user record(s) from ${users_dir} after failed setup verification."
+            fi
+            print_error "Post-readiness setup verification failed: unable to connect to ${APP_LABEL} setup endpoint at ${setup_url}."
+            return 1
+        fi
+        # Any post-connect transport error (timeout, empty reply, recv error, HTTP 000)
+        # could have occurred after the server processed the POST: stop the unit,
+        # clean up any created probe user, and treat setup as not-closed.
+        af_logged systemctl stop "$SERVICE_NAME" || true
+        removed_count="$(cleanup_dagu_probe_user "$users_dir" "$probe_user" 2>/dev/null || printf '0')"
+        if [[ "${removed_count:-0}" =~ ^[1-9][0-9]*$ ]]; then
+            print_warn "Removed ${removed_count} stray setup-probe user record(s) from ${users_dir} after failed setup verification."
+        fi
+        SETUP_VERIFICATION_OPEN=true
+        print_error "Post-readiness setup verification failed: transport error (curl rc=${post_curl_rc}, HTTP ${setup_code:-000}) querying ${APP_LABEL} setup endpoint at ${setup_url}."
         return 1
     fi
 
@@ -3596,7 +3968,7 @@ validate_config_paths \
     "$ROLLBACK_MASK_MARKER"
 
 if is_dagu_unit_masked; then
-    if ! verify_dagu_rollback_mask_marker "$ROLLBACK_MASK_MARKER" "$SERVICE_NAME"; then
+    if ! verify_dagu_rollback_mask_marker "$ROLLBACK_MASK_MARKER" "$SERVICE_NAME" "$UNIT_PATH"; then
         print_error "Refusing ${ACTION}: ${SERVICE_NAME}.service is masked without a valid AetherFlow rollback marker (${ROLLBACK_MASK_MARKER}). Unmask it manually (systemctl unmask ${SERVICE_NAME}) before retrying."
         exit 1
     fi
@@ -3798,7 +4170,8 @@ case "$ARCH" in
 esac
 
 # Preflight disk space checks for download scratch, binary staging/backup, data, and config.
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-${DEFAULT_SCRATCH_ROOT}}"
 if [[ -L "$SCRATCH_ROOT" ]]; then
     print_error "Refusing symlinked scratch directory: ${SCRATCH_ROOT}"
     exit 1
@@ -3858,27 +4231,14 @@ dagu_rollback_hook() {
     if [[ -e "$INITIAL_ADMIN_PASS_FILE" || -L "$INITIAL_ADMIN_PASS_FILE" ]]; then
         safe_unlink_regular_file "$INITIAL_ADMIN_PASS_FILE" 2>/dev/null || true
     fi
-    if [[ "${DATA_DIR_EXISTED_BEFORE:-false}" != true && ( -e "$APP_DATA_DIR" || -L "$APP_DATA_DIR" ) ]]; then
-        safe_rm_rf "$APP_DATA_DIR" || return 1
-    elif [[ -n "${AF_ARCHIVE_BACKUP:-}" && -f "${AF_ARCHIVE_BACKUP}/${AUTH_STATE_SNAPSHOT_SUBDIR}/manifest.json" ]]; then
-        restore_dagu_auth_state "${AF_ARCHIVE_BACKUP}/${AUTH_STATE_SNAPSHOT_SUBDIR}" "$APP_DATA_DIR" || return 1
-    fi
-    if [[ "${CREATED_APP_USER:-false}" == true ]]; then
-        if [[ "${CREATED_APP_GROUP:-false}" == true ]]; then
-            DELETE_DATA=true purge_system_user "$APP_USER" --keep-home || return 1
-        else
-            if LC_ALL=C getent passwd "$APP_USER" >/dev/null 2>&1; then
-                userdel "$APP_USER" >/dev/null 2>&1 || return 1
-            fi
-        fi
-    fi
     if [[ ( ( "${ACTIVE_AUTH_MODE:-builtin}" == "builtin" && "${PREFLIGHT_EXISTING_USERS:-true}" == false ) || "${SETUP_VERIFICATION_OPEN:-false}" == true ) && "${AF_ARCHIVE_PREVIOUS:-false}" == true ]]; then
-        # Do not restart the old unit over an empty user store or after a non-closed
-        # setup verification result: doing so could expose unauthenticated /api/v1/auth/setup.
-        # Disable and persistently mask the unit (removing the restored unit file while
-        # keeping the copy in AF_ARCHIVE_BACKUP/unit), record a root-only 0600 rollback mask
-        # marker only when masking succeeds, and emit an "incomplete rollback" error so
-        # af-runner keeps its pre-operation snapshot and will not restart the pre-stopped unit.
+        # Disable and persistently mask FIRST (before any step that can return 1) so
+        # a later cleanup failure cannot leave the unit enabled over an empty user
+        # store or after a non-closed setup verification result.
+        # Record a root-only 0600 rollback mask marker bound to the mask symlink's
+        # lstat identity only when masking succeeds, and emit an "incomplete rollback"
+        # error so af-runner keeps its pre-operation snapshot and will not restart
+        # the pre-stopped unit.
         local rb_reason=""
         if [[ "${SETUP_VERIFICATION_OPEN:-false}" == true ]]; then
             rb_reason="because post-readiness verification could not confirm /api/v1/auth/setup is closed"
@@ -3897,12 +4257,26 @@ dagu_rollback_hook() {
                 mkdir -m 0750 "$APP_CONFIG_DIR" 2>/dev/null || true
             fi
             if [[ -d "$APP_CONFIG_DIR" && ! -L "$APP_CONFIG_DIR" ]]; then
-                printf 'unit=%s\nmasked_by=aetherflow-rollback\n' "$SERVICE_NAME" | write_dagu_file_from_stdin "$ROLLBACK_MASK_MARKER" root root 0600 2>/dev/null || true
+                write_dagu_rollback_mask_marker "$ROLLBACK_MASK_MARKER" "$SERVICE_NAME" "$UNIT_PATH" 2>/dev/null || true
             fi
-            print_error "Incomplete rollback: restored previous ${APP_LABEL} files, but stopped, disabled, and masked ${SERVICE_NAME}.service ${rb_reason}. To recover: re-run the update/install with valid initial admin credentials (which automatically unmasks ${SERVICE_NAME}.service when ${ROLLBACK_MASK_MARKER} is present), or verify ${APP_USERS_DIR} and ${CONFIG_FILE} before unmasking and starting ${SERVICE_NAME}.service manually."
+            print_error "Incomplete rollback: restored previous ${APP_LABEL} files, but stopped, disabled, and masked ${SERVICE_NAME}.service ${rb_reason}. To recover: re-run the update/install with valid initial admin credentials (which automatically unmasks ${SERVICE_NAME}.service when ${ROLLBACK_MASK_MARKER} matches the current mask), or verify ${APP_USERS_DIR} and ${CONFIG_FILE}, run 'systemctl unmask ${SERVICE_NAME}' and remove '${ROLLBACK_MASK_MARKER}', then start ${SERVICE_NAME}.service manually."
         else
             safe_unlink_regular_file "$ROLLBACK_MASK_MARKER" 2>/dev/null || true
             print_error "Incomplete rollback: restored previous ${APP_LABEL} files and stopped/disabled ${SERVICE_NAME}.service, but FAILED to mask ${SERVICE_NAME}.service ${rb_reason}. Verify ${APP_USERS_DIR} and ${CONFIG_FILE} and manually mask or disable ${SERVICE_NAME}.service before starting it."
+        fi
+    fi
+    if [[ "${DATA_DIR_EXISTED_BEFORE:-false}" != true && ( -e "$APP_DATA_DIR" || -L "$APP_DATA_DIR" ) ]]; then
+        safe_rm_rf "$APP_DATA_DIR" || return 1
+    elif [[ -n "${AF_ARCHIVE_BACKUP:-}" && -f "${AF_ARCHIVE_BACKUP}/${AUTH_STATE_SNAPSHOT_SUBDIR}/manifest.json" ]]; then
+        restore_dagu_auth_state "${AF_ARCHIVE_BACKUP}/${AUTH_STATE_SNAPSHOT_SUBDIR}" "$APP_DATA_DIR" || return 1
+    fi
+    if [[ "${CREATED_APP_USER:-false}" == true ]]; then
+        if [[ "${CREATED_APP_GROUP:-false}" == true ]]; then
+            DELETE_DATA=true purge_system_user "$APP_USER" --keep-home || return 1
+        else
+            if LC_ALL=C getent passwd "$APP_USER" >/dev/null 2>&1; then
+                userdel "$APP_USER" >/dev/null 2>&1 || return 1
+            fi
         fi
     fi
 }
@@ -4236,7 +4610,7 @@ else
 fi
 
 chown -hRP root:root "$APP_INSTALL_DIR"
-chmod -R go-w,a+rX "$APP_INSTALL_DIR"
+chmod -R u+rwX,go+rX,go-w "$APP_INSTALL_DIR"
 chmod 0755 "$APP_BINARY"
 SKIPPED_HARDLINKS="$(chown_dagu_data_tree_safe "$APP_DATA_DIR" "$APP_USER" "$APP_GROUP")"
 if [[ "${SKIPPED_HARDLINKS:-0}" =~ ^[1-9][0-9]*$ ]]; then
@@ -4256,7 +4630,7 @@ report_progress 80 "Installing and starting ${SERVICE_NAME}.service..."
 # Automatically unmask the unit ONLY when AetherFlow's own rollback mask marker is verified;
 # never undo an operator's deliberate `systemctl mask af-dagu`.
 if is_dagu_unit_masked; then
-    if ! verify_dagu_rollback_mask_marker "$ROLLBACK_MASK_MARKER" "$SERVICE_NAME"; then
+    if ! verify_dagu_rollback_mask_marker "$ROLLBACK_MASK_MARKER" "$SERVICE_NAME" "$UNIT_PATH"; then
         print_error "Refusing to unmask ${SERVICE_NAME}.service: missing valid AetherFlow rollback marker (${ROLLBACK_MASK_MARKER}). Unmask it manually (systemctl unmask ${SERVICE_NAME}) before retrying."
         exit 1
     fi

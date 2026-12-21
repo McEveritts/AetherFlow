@@ -24,9 +24,11 @@ APP_GROUP="dagu"
 APP_INSTALL_DIR="/opt/dagu"
 APP_CONFIG_DIR="/etc/dagu"
 ACCOUNT_MARKER="${APP_CONFIG_DIR}/.af-account-created"
+ROLLBACK_MASK_MARKER="${APP_CONFIG_DIR}/.af-rollback-masked"
 APP_DATA_DIR="/var/lib/dagu"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-${DEFAULT_LOGFILE}}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -80,6 +82,36 @@ finally:
 PYEOF
 }
 
+remove_dagu_rollback_mask_marker() {
+    python3 -I - "$1" <<'PYEOF'
+import os, pathlib, stat, sys
+
+marker_path = sys.argv[1]
+p = pathlib.PurePosixPath(marker_path)
+if not p.is_absolute() or ".." in p.parts or not p.name:
+    raise SystemExit(1)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    for comp in p.parts[1:-1]:
+        child = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        os.close(dir_fd)
+        dir_fd = child
+    st = os.stat(p.name, dir_fd=dir_fd, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise SystemExit(1)
+    if os.geteuid() == 0 and st.st_uid != 0:
+        raise SystemExit(1)
+    os.unlink(p.name, dir_fd=dir_fd)
+except FileNotFoundError:
+    raise SystemExit(0)
+except OSError:
+    raise SystemExit(1)
+finally:
+    os.close(dir_fd)
+PYEOF
+}
+
 require_root
 log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing ${SERVICE_NAME}.service..."
@@ -89,6 +121,11 @@ if [[ -L "$UNIT_PATH" && "$(readlink "$UNIT_PATH" 2>/dev/null || true)" == "/dev
     af_logged systemctl unmask "$SERVICE_NAME" || true
     if [[ -L "$UNIT_PATH" && "$(readlink "$UNIT_PATH" 2>/dev/null || true)" == "/dev/null" ]]; then
         rm -f -- "$UNIT_PATH"
+    fi
+fi
+if [[ ! ( -L "$UNIT_PATH" && "$(readlink "$UNIT_PATH" 2>/dev/null || true)" == "/dev/null" ) ]]; then
+    if [[ -e "$ROLLBACK_MASK_MARKER" && ! -L "$ROLLBACK_MASK_MARKER" ]]; then
+        remove_dagu_rollback_mask_marker "$ROLLBACK_MASK_MARKER" 2>/dev/null || true
     fi
 fi
 

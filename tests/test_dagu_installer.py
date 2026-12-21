@@ -16,6 +16,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from installer_test_helpers import replace_paths_once, stage_common_sh_into
+import test_marketplace_catalog_lifecycle_matrix as matrix
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -657,6 +658,9 @@ if command == "curl":
             if leg_pw.exists() and not leg_pw.is_symlink():
                 leg_pw.unlink()
                 os.symlink(str(root / "etc/dagu/config.yaml"), str(leg_pw))
+        if os.environ.get("AF_TEST_CORRUPT_AUTH_SNAPSHOT") == "1" and cur_count == 1:
+            for mpath in (root / "opt").glob("dagu.af-backup.*/dagu-auth-state/manifest.json"):
+                mpath.write_text("{corrupt-json", encoding="utf-8")
         body = json.dumps({"status": "healthy", "version": state.get("version", "2.30.1")})
         if out_file and out_file != "/dev/null":
             Path(out_file).write_text(body, encoding="utf-8")
@@ -868,6 +872,27 @@ if command == "curl":
         forced_code = os.environ.get("AF_TEST_FAIL_SETUP_CODE", "")
         if forced_code == "conn":
             sys.exit(7)
+        if forced_code == "timeout_created":
+            users_dir.mkdir(parents=True, exist_ok=True)
+            uname_t = parsed.get("username", "") if isinstance(parsed, dict) else ""
+            user_doc = {
+                "id": "00000000-0000-0000-0000-000000000098",
+                "username": uname_t,
+                "role": "admin",
+            }
+            (users_dir / "00000000-0000-0000-0000-000000000098.json").write_text(
+                json.dumps(user_doc), encoding="utf-8"
+            )
+            with (root / "setup-calls.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "url": url,
+                    "resolve": resolve_opts,
+                    "username": uname_t,
+                    "password_len": len(parsed.get("password", "")) if isinstance(parsed, dict) else 0,
+                    "payload_mode": payload_mode,
+                    "http_code": "000",
+                }) + "\n")
+            sys.exit(28)
         uname_in = parsed.get("username", "") if isinstance(parsed, dict) else ""
         pw_in = parsed.get("password", "") if isinstance(parsed, dict) else ""
         if url_path != f"{expected_mount}/auth/setup":
@@ -951,14 +976,47 @@ if command == "curl":
                 f'setupRequired: "false" === "true",\n'
                 f'setupRequired: "false" === "true",\n'
             )
+        elif os.environ.get("AF_TEST_UI_OVERSIZED") == "1":
+            http_code = "200"
+            pad = "<!-- " + ("X" * (2 * 1024 * 1024)) + " -->\n"
+            resp_body = (
+                "<!DOCTYPE html>\n<html lang=\"en\"><head>" + pad + "<script>\n"
+                "function getConfig() {\n"
+                "  return {\n"
+                f'    authMode: "{rendered_mode}",\n'
+                f'    setupRequired: "{setup_req}" === "true",\n'
+                "  };\n"
+                "}\n</script></head><body><div id=\"root\"></div></body></html>\n"
+            )
+        elif os.environ.get("AF_TEST_UI_INLINE_SETUP_TRUE") == "1":
+            http_code = "200"
+            resp_body = (
+                "<!DOCTYPE html>\n<html lang=\"en\"><head><script>\n"
+                'window.__cfg = { authMode: "builtin", setupRequired: "true" };\n'
+                "</script></head><body><div id=\"root\"></div></body></html>\n"
+            )
         else:
             http_code = "200"
+            ws_desc = os.environ.get("AF_TEST_UI_WORKSPACE_DESC", "")
+            ws_line = ""
+            if ws_desc:
+                # Match upstream base.gohtml: {{ js initialWorkspacesJSON }} escapes quotes & newlines,
+                # leaving letters and colons intact in a single-line JS string literal.
+                ws_json = json.dumps([{"id": "ws-1", "name": "prod", "description": ws_desc}])
+                js_escaped = (
+                    ws_json.replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                    .replace("\n", "\\n")
+                    .replace("\r", "\\r")
+                )
+                ws_line = f'    initialWorkspaces: JSON.parse("{js_escaped}"),\n'
             resp_body = (
                 "<!DOCTYPE html>\n<html lang=\"en\"><head><script>\n"
                 "function getConfig() {\n"
                 "  return {\n"
                 f'    authMode: "{rendered_mode}",\n'
                 f'    setupRequired: "{setup_req}" === "true",\n'
+                f'{ws_line}'
                 "  };\n"
                 "}\n</script></head><body><div id=\"root\"></div></body></html>\n"
             )
@@ -3472,6 +3530,398 @@ class DaguInstallerTests(unittest.TestCase):
                 self.assertIn("case-variant yaml key", (r.stderr + r.stdout).lower())
                 self.assertFalse(self.config_dir.exists())
                 self.assertFalse(any(cmd[0] == "curl" for cmd in self.commands()))
+
+    def test_ui_marker_anchoring_workspace_description_and_2mib_cap(self):
+        # Round 6 MINOR-1:
+        # 1) Workspace description containing `authMode: builtin` / `setupRequired: false`
+        #    rendered into base.gohtml via js-escaped JSON must still parse as `closed`.
+        # 2) UI response hitting/exceeding the 2 MiB read cap must fail closed (NOT fall back to POST).
+        # 3) Any unanchored quoted `setupRequired: "true"` must still fail closed as open without POST.
+        r1 = self.run_script("install")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        # Also verify extracted install tree permissions under umask 077 (ThinkPad addendum item 3).
+        self.assertEqual(self.app_dir.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.app_dir / "dagu").stat().st_mode & 0o777, 0o755)
+
+        (self.root / "setup-calls.jsonl").unlink(missing_ok=True)
+        self.prepare_release("2.31.0")
+        r_ws = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_UI_WORKSPACE_DESC="Prod team. Config note authMode: builtin and setupRequired: false",
+        )
+        self.assertEqual(r_ws.returncode, 0, r_ws.stdout + r_ws.stderr)
+        self.assertEqual(self.setup_calls(), [], "Anchored UI markers should pass without POST fallback")
+
+        # Body hitting 2 MiB cap => fail closed (not markers_missing / POST fallback), masks unit
+        (self.root / "setup-calls.jsonl").unlink(missing_ok=True)
+        self.prepare_release("2.32.0")
+        r_big = self.run_script("install", AF_PACKAGE_ACTION="update", AF_TEST_UI_OVERSIZED="1")
+        self.assertNotEqual(r_big.returncode, 0)
+        combined_big = (r_big.stderr + r_big.stdout).lower()
+        self.assertIn("2097152-byte limit", combined_big)
+        self.assertIn("incomplete rollback", combined_big)
+        self.assertEqual(self.setup_calls(), [], "2 MiB capped UI body must fail closed without POST fallback")
+        self.assertTrue(self.unit_file.is_symlink() and os.readlink(self.unit_file) == "/dev/null")
+
+        # Recover cleanly, then verify unanchored quoted setupRequired: "true" still fails closed as open
+        r_rec = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertEqual(r_rec.returncode, 0, r_rec.stdout + r_rec.stderr)
+        (self.root / "setup-calls.jsonl").unlink(missing_ok=True)
+        self.prepare_release("2.33.0")
+        r_inline_true = self.run_script("install", AF_PACKAGE_ACTION="update", AF_TEST_UI_INLINE_SETUP_TRUE="1")
+        self.assertNotEqual(r_inline_true.returncode, 0)
+        combined_it = (r_inline_true.stderr + r_inline_true.stdout).lower()
+        self.assertIn('setuprequired="true"', combined_it)
+        self.assertIn("incomplete rollback", combined_it)
+        self.assertEqual(self.setup_calls(), [])
+
+    def test_rollback_mask_marker_lstat_binding_and_remover_cleanup(self):
+        # Round 6 MINOR-2: both scenarios from auditor's scratchtests/test_stale_marker.py must refuse.
+        # Scenario (a): failed empty-store update -> masked + lstat-bound marker -> retained remove
+        # deletes marker after unmasking -> operator deliberately masks -> reinstall MUST refuse.
+        r1 = self.run_script("install")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        for uf in self.users_dir.glob("*.json"):
+            uf.unlink()
+        self.prepare_release("2.31.0")
+        (self.root / "health-probes.log").unlink(missing_ok=True)
+        r2 = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_FAIL_HEALTH_AFTER="1",
+            AF_DAGU_READINESS_ATTEMPTS="3",
+        )
+        self.assertNotEqual(r2.returncode, 0)
+        combined_r2 = r2.stderr + r2.stdout
+        self.assertIn(f"remove '{self.rollback_mask_marker}'", combined_r2)
+        self.assertTrue(self.unit_file.is_symlink() and os.readlink(self.unit_file) == "/dev/null")
+        self.assertTrue(self.rollback_mask_marker.is_file())
+        self.assertEqual(self.rollback_mask_marker.stat().st_mode & 0o777, 0o600)
+        ust = os.lstat(self.unit_file)
+        marker_txt = self.rollback_mask_marker.read_text(encoding="utf-8")
+        self.assertIn(f"mask_st_dev={ust.st_dev}", marker_txt)
+        self.assertIn(f"mask_st_ino={ust.st_ino}", marker_txt)
+        self.assertIn(f"mask_st_ctime_ns={ust.st_ctime_ns}", marker_txt)
+
+        rr = self.run_script("remove", DELETE_DATA="false")
+        self.assertEqual(rr.returncode, 0, rr.stdout + rr.stderr)
+        self.assertFalse(self.unit_file.exists() or self.unit_file.is_symlink())
+        self.assertFalse(self.rollback_mask_marker.exists(), "Remover must delete .af-rollback-masked after unmasking")
+
+        # Operator deliberately masks af-dagu (systemctl mask af-dagu)
+        os.symlink("/dev/null", self.unit_file)
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        self.prepare_release("2.30.1")
+        r3 = self.run_script("install", AF_PACKAGE_ACTION="install")
+        self.assertNotEqual(r3.returncode, 0)
+        self.assertIn("masked without a valid aetherflow rollback marker", (r3.stderr + r3.stdout).lower())
+        self.assertTrue(self.unit_file.is_symlink() and os.readlink(self.unit_file) == "/dev/null")
+        self.assertFalse(any(cmd[0] == "curl" for cmd in self.commands()))
+
+        # Scenario (b): failed empty-store update -> masked + marker written -> operator unmasks manually
+        # WITHOUT deleting marker -> later masks deliberately (new symlink lstat identity) -> update MUST refuse!
+        self.unit_file.unlink()
+        r_clean = self.run_script("install", AF_PACKAGE_ACTION="install")
+        self.assertEqual(r_clean.returncode, 0, r_clean.stdout + r_clean.stderr)
+        for uf in self.users_dir.glob("*.json"):
+            uf.unlink()
+        self.prepare_release("2.31.0")
+        (self.root / "health-probes.log").unlink(missing_ok=True)
+        r4 = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_FAIL_HEALTH_AFTER="1",
+            AF_DAGU_READINESS_ATTEMPTS="3",
+        )
+        self.assertNotEqual(r4.returncode, 0)
+        self.assertTrue(self.rollback_mask_marker.is_file())
+        old_ust = os.lstat(self.unit_file)
+
+        # Manual unmask (leaving stale marker), then deliberate operator re-mask
+        self.unit_file.unlink()
+        os.symlink("/dev/null", self.unit_file)
+        new_ust = os.lstat(self.unit_file)
+        self.assertNotEqual(
+            (new_ust.st_dev, new_ust.st_ino, new_ust.st_ctime_ns),
+            (old_ust.st_dev, old_ust.st_ino, old_ust.st_ctime_ns),
+        )
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        r5 = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertNotEqual(r5.returncode, 0)
+        self.assertIn("masked without a valid aetherflow rollback marker", (r5.stderr + r5.stdout).lower())
+        self.assertTrue(self.unit_file.is_symlink() and os.readlink(self.unit_file) == "/dev/null")
+        self.assertFalse(any(cmd[0] == "curl" for cmd in self.commands()))
+
+    def test_case_variant_schema_scope_mappings_and_non_ascii_keys(self):
+        # Round 6 MINOR-3 + NIT-2:
+        # 1) auth.proxy.role_mapping.group_mappings (and workspace/project_mappings) with mixed-case
+        #    data keys (e.g. DevOps: developer) MUST be accepted on BOTH PyYAML and text-fallback paths.
+        # 2) Schema case variants (Auth:, Paths:, auth.Mode:, auth.Builtin:, auth.builtin.Token:,
+        #    auth.token.Secret_File:, paths.Users_Dir:) MUST remain refused on both paths.
+        # 3) Non-ASCII keys (e.g. U+0130 'data_dİr:', 'paths.data_dİr:', 'auth.mİde:') MUST be refused
+        #    on both paths (Go strings.ToLower maps U+0130 to 'i').
+        r1 = self.run_script("install")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+
+        proxy_mappings_block_yaml = (
+            'host: "127.0.0.1"\n'
+            'port: 8462\n'
+            'paths:\n'
+            f'  dags_dir: "{self.dags_dir}"\n'
+            f'  data_dir: "{self.runtime_data_dir}"\n'
+            f'  log_dir: "{self.logs_dir}"\n'
+            'auth:\n'
+            '  mode: "builtin"\n'
+            '  builtin:\n'
+            '    token:\n'
+            f'      secret_file: "{self.token_file}"\n'
+            '  proxy:\n'
+            '    role_mapping:\n'
+            '      group_mappings:\n'
+            '        DevOps: developer\n'
+            '        Platform-Admins: admin\n'
+            '        "ÜberOps": viewer\n'
+            '      workspace_mappings:\n'
+            '        TeamAlpha: ws-alpha\n'
+            '      project_mappings:\n'
+            '        CoreApp: proj-core\n'
+        )
+        self.config_file.write_text(proxy_mappings_block_yaml, encoding="utf-8")
+        self.prepare_release("2.31.0")
+        r_ok_block = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertEqual(r_ok_block.returncode, 0, r_ok_block.stdout + r_ok_block.stderr)
+
+        # Flow-style group_mappings: {DevOps: developer} also accepted on PyYAML path
+        proxy_mappings_flow_yaml = (
+            'host: "127.0.0.1"\n'
+            'port: 8462\n'
+            'paths:\n'
+            f'  dags_dir: "{self.dags_dir}"\n'
+            f'  data_dir: "{self.runtime_data_dir}"\n'
+            f'  log_dir: "{self.logs_dir}"\n'
+            'auth:\n'
+            '  mode: "builtin"\n'
+            '  builtin:\n'
+            '    token:\n'
+            f'      secret_file: "{self.token_file}"\n'
+            '  proxy:\n'
+            '    role_mapping:\n'
+            '      group_mappings: {DevOps: developer}\n'
+        )
+        self.config_file.write_text(proxy_mappings_flow_yaml, encoding="utf-8")
+        self.prepare_release("2.32.0")
+        r_ok_flow = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertEqual(r_ok_flow.returncode, 0, r_ok_flow.stdout + r_ok_flow.stderr)
+
+        # PyYAML path: schema case-variants and non-ASCII keys refused before download
+        self.prepare_release("2.33.0")
+        refuse_cases = [
+            ("Auth", 'host: "127.0.0.1"\nport: 8462\nAuth:\n  mode: "builtin"\n', "case-variant yaml key"),
+            ("Paths", f'host: "127.0.0.1"\nport: 8462\nPaths:\n  data_dir: "{self.runtime_data_dir}"\nauth:\n  mode: "builtin"\n', "case-variant yaml key"),
+            ("auth.Builtin", f'host: "127.0.0.1"\nport: 8462\nauth:\n  mode: "builtin"\n  Builtin:\n    token:\n      secret_file: "{self.token_file}"\n', "case-variant yaml key"),
+            ("auth.builtin.Token", f'host: "127.0.0.1"\nport: 8462\nauth:\n  mode: "builtin"\n  builtin:\n    Token:\n      secret_file: "{self.token_file}"\n', "case-variant yaml key"),
+            ("auth.token.Secret_File", f'host: "127.0.0.1"\nport: 8462\nauth:\n  mode: "builtin"\n  token:\n    Secret_File: "{self.token_file}"\n', "case-variant yaml key"),
+            ("non_ascii_top_data_dir", f'host: "127.0.0.1"\nport: 8462\ndata_d\u0130r: "{self.runtime_data_dir}"\nauth:\n  mode: "builtin"\n', "non-ascii yaml key"),
+            ("non_ascii_paths", f'host: "127.0.0.1"\nport: 8462\npaths:\n  data_d\u0130r: "{self.runtime_data_dir}"\nauth:\n  mode: "builtin"\n', "non-ascii yaml key"),
+            ("non_ascii_auth", 'host: "127.0.0.1"\nport: 8462\nauth:\n  m\u0130de: "none"\n', "non-ascii yaml key"),
+        ]
+        for label, body, expected_err in refuse_cases:
+            with self.subTest(pyyaml_case=label):
+                (self.root / "commands.jsonl").unlink(missing_ok=True)
+                self.config_file.write_text(body, encoding="utf-8")
+                r = self.run_script("install", AF_PACKAGE_ACTION="update")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(expected_err, (r.stderr + r.stdout).lower())
+                self.assertFalse(any(cmd[0] == "curl" for cmd in self.commands()))
+
+        # Text-fallback path (block PyYAML import so preflight uses check_case_variant_text_keys):
+        real_py = shutil.which("python3", path="/usr/bin:/bin")
+        py_wrapper = self.root / "mock-bin" / "python3"
+        py_wrapper.write_text(
+            f'#!{real_py}\n'
+            'import os, sys\n'
+            'args = sys.argv[1:]\n'
+            'if os.environ.get("AF_TEST_BLOCK_PYYAML") == "1":\n'
+            '    filtered = [a for a in args if a != "-I"]\n'
+            '    if filtered and filtered[0] == "-":\n'
+            '        code = sys.stdin.read()\n'
+            '        blocker = (\n'
+            '            "import sys\\n"\n'
+            '            "class _NoYaml:\\n"\n'
+            '            "    def find_spec(self, name, path, target=None):\\n"\n'
+            '            "        if name == \'yaml\' or name.startswith(\'yaml.\'): raise ImportError(\'mock missing yaml\')\\n"\n'
+            '            "sys.meta_path.insert(0, _NoYaml())\\n"\n'
+            '        )\n'
+            '        import subprocess\n'
+            f'        p = subprocess.run([{real_py!r}, "-I", "-", *filtered[1:]], input=blocker + code, text=True)\n'
+            '        raise SystemExit(p.returncode)\n'
+            f'os.execv({real_py!r}, [{real_py!r}, *args])\n',
+            encoding="utf-8",
+        )
+        py_wrapper.chmod(0o755)
+        try:
+            # Text fallback ACCEPTS group_mappings: {DevOps: developer} (passes preflight, reaches post-apt PyYAML check)
+            for label, body in (
+                ("text_fallback_block_mappings", proxy_mappings_block_yaml),
+                ("text_fallback_flow_mappings", proxy_mappings_flow_yaml),
+            ):
+                with self.subTest(case=label):
+                    self.config_file.write_text(body, encoding="utf-8")
+                    r_tf = self.run_script("install", AF_PACKAGE_ACTION="update", AF_TEST_BLOCK_PYYAML="1")
+                    out_tf = (r_tf.stderr + r_tf.stdout).lower()
+                    self.assertNotIn("case-variant yaml key", out_tf)
+                    self.assertNotIn("non-ascii yaml key", out_tf)
+                    self.assertIn("pyyaml (python3-yaml) is required", out_tf)
+
+            # Text fallback STILL REFUSES Auth:, Paths:, auth.Mode:, non-ASCII keys in preflight
+            for label, body, expected_err in (
+                ("tf_Auth", 'host: "127.0.0.1"\nport: 8462\nAuth:\n  mode: "builtin"\n', "case-variant yaml key"),
+                ("tf_Paths", f'host: "127.0.0.1"\nport: 8462\nPaths:\n  data_dir: "{self.runtime_data_dir}"\nauth:\n  mode: "builtin"\n', "case-variant yaml key"),
+                ("tf_auth_Mode_after_mappings", proxy_mappings_block_yaml + '  Mode: "none"\n', "case-variant yaml key"),
+                ("tf_non_ascii_top", f'host: "127.0.0.1"\nport: 8462\ndata_d\u0130r: "{self.runtime_data_dir}"\nauth:\n  mode: "builtin"\n', "non-ascii yaml key"),
+                ("tf_non_ascii_auth", 'host: "127.0.0.1"\nport: 8462\nauth:\n  m\u0130de: "none"\n', "non-ascii yaml key"),
+            ):
+                with self.subTest(case=label):
+                    (self.root / "commands.jsonl").unlink(missing_ok=True)
+                    self.config_file.write_text(body, encoding="utf-8")
+                    r_tf_bad = self.run_script("install", AF_PACKAGE_ACTION="update", AF_TEST_BLOCK_PYYAML="1")
+                    self.assertNotEqual(r_tf_bad.returncode, 0)
+                    self.assertIn(expected_err, (r_tf_bad.stderr + r_tf_bad.stdout).lower())
+                    self.assertFalse(any(cmd[0] == "curl" for cmd in self.commands()))
+        finally:
+            py_wrapper.unlink(missing_ok=True)
+
+    def test_round6_nits_rollback_mask_first_post_transport_curl_q_and_mktemp(self):
+        # Round 6 NITs 1, 3, 4, 5:
+        # NIT-4: every installer curl call (login, change-password, UI GET, POST /auth/setup) passes `-q` first.
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        r1 = self.run_script("install")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        http_curls = [
+            cmd for cmd in self.commands()
+            if cmd[0] == "curl" and any(a.startswith("http://") and not a.endswith("/health") for a in cmd[1:])
+        ]
+        self.assertGreaterEqual(len(http_curls), 3, f"Expected login, change-password, and UI curl calls: {http_curls}")
+        for cmd in http_curls:
+            self.assertEqual(cmd[1], "-q", f"curl must pass -q as its first argument: {cmd}")
+
+        # NIT-3: POST fallback post-connect transport error (curl rc=28 after server created probe user)
+        # stops unit, cleans up probe user, classifies as setup-open, and masks unit on rollback.
+        self.config_file.write_text(
+            self.config_file.read_text(encoding="utf-8") + "\nheadless: true\n",
+            encoding="utf-8",
+        )
+        (self.root / "commands.jsonl").unlink(missing_ok=True)
+        (self.root / "setup-calls.jsonl").unlink(missing_ok=True)
+        self.prepare_release("2.31.0")
+        r_post_err = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_FAIL_SETUP_CODE="timeout_created",
+        )
+        self.assertNotEqual(r_post_err.returncode, 0)
+        combined_pe = r_post_err.stderr + r_post_err.stdout
+        self.assertIn("Removed 1 stray setup-probe user record(s)", combined_pe)
+        self.assertIn("transport error (curl rc=28", combined_pe.lower())
+        self.assertIn("incomplete rollback", combined_pe.lower())
+        self.assertTrue(self.unit_file.is_symlink() and os.readlink(self.unit_file) == "/dev/null")
+        self.assertTrue(self.rollback_mask_marker.is_file())
+        setup_curls = [
+            cmd for cmd in self.commands()
+            if cmd[0] == "curl" and any(a.endswith("/auth/setup") for a in cmd[1:])
+        ]
+        self.assertEqual(len(setup_curls), 1)
+        self.assertEqual(setup_curls[0][1], "-q")
+        sc_pe = self.setup_calls()
+        self.assertEqual(len(sc_pe), 1)
+        remaining_usernames = [
+            json.loads(p.read_text(encoding="utf-8")).get("username")
+            for p in self.users_dir.glob("*.json")
+        ]
+        self.assertNotIn(sc_pe[0]["username"], remaining_usernames)
+        self.assertIn("admin", remaining_usernames)
+
+        # Recover cleanly (switching headless back to false)
+        self.config_file.write_text(
+            self.config_file.read_text(encoding="utf-8").replace("headless: true", "headless: false"),
+            encoding="utf-8",
+        )
+        r_rec = self.run_script("install", AF_PACKAGE_ACTION="update")
+        self.assertEqual(r_rec.returncode, 0, r_rec.stdout + r_rec.stderr)
+
+        # NIT-5: AUTH_TMP_DIR mktemp failure inside `if !` fails cleanly without writing into `/`
+        real_mktemp = shutil.which("mktemp", path="/usr/bin:/bin")
+        mktemp_shim = self.root / "mock-bin" / "mktemp"
+        mktemp_shim.write_text(
+            '#!/bin/sh\n'
+            'case "$*" in\n'
+            '  *dagu-setup.*|*dagu-auth.*) exit 1 ;;\n'
+            'esac\n'
+            f'exec {real_mktemp} "$@"\n',
+            encoding="utf-8",
+        )
+        mktemp_shim.chmod(0o755)
+        try:
+            self.prepare_release("2.32.0")
+            r_mk = self.run_script("install", AF_PACKAGE_ACTION="update")
+            self.assertNotEqual(r_mk.returncode, 0)
+            self.assertIn("unable to create private temporary directory", (r_mk.stderr + r_mk.stdout).lower())
+        finally:
+            mktemp_shim.unlink(missing_ok=True)
+
+        # NIT-1: rollback hook disables + masks FIRST when gate holds, even if restore_dagu_auth_state
+        # subsequently fails and returns 1 (leaving .af-archive-pending as expected for incomplete recovery).
+        for uf in self.users_dir.glob("*.json"):
+            uf.unlink()
+        (self.root / "health-probes.log").unlink(missing_ok=True)
+        r_rb_fail = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_TEST_FAIL_HEALTH_AFTER="1",
+            AF_DAGU_READINESS_ATTEMPTS="3",
+            AF_TEST_CORRUPT_AUTH_SNAPSHOT="1",
+        )
+        self.assertNotEqual(r_rb_fail.returncode, 0)
+        self.assertTrue(
+            self.unit_file.is_symlink() and os.readlink(self.unit_file) == "/dev/null",
+            "Rollback hook must disable and mask unit BEFORE restore_dagu_auth_state can return 1",
+        )
+        self.assertTrue(self.rollback_mask_marker.is_file())
+        enabled_units = json.loads((self.root / ".mock-enabled.json").read_text(encoding="utf-8"))
+        self.assertNotIn("af-dagu.service", enabled_units)
+
+    def test_default_paths_are_rewritable_without_env_overrides(self):
+        installer_src = (ROOT / "packages/package/install/installpackage-dagu").read_text(encoding="utf-8")
+        remover_src = (ROOT / "packages/package/remove/removepackage-dagu").read_text(encoding="utf-8")
+        for label, src in (("installpackage-dagu", installer_src), ("removepackage-dagu", remover_src)):
+            for forbidden in (
+                ":-/var/log/aetherflow",
+                ":-/etc/systemd/system",
+                ":-/var/tmp",
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"{label} must assign default paths to plain variables before parameter expansion so fixture path rewriting captures them",
+                )
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"', installer_src)
+        self.assertIn(
+            'DEFAULT_DAGU_UNIT_SEARCH_DIRS="/etc/systemd/system:/run/systemd/system:/usr/local/lib/systemd/system:/usr/lib/systemd/system:/lib/systemd/system"',
+            installer_src,
+        )
+        self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', installer_src)
+        self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
+class DaguCatalogLifecycleContract(unittest.TestCase):
+    assert_catalog_package_lifecycle = matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle
+    verify_active_state = matrix.CatalogLifecycleMatrix.verify_active_state
+    verify_version_receipts_removed = matrix.CatalogLifecycleMatrix.verify_version_receipts_removed
+
+    def test_catalog_lifecycle_contract(self):
+        self.assert_catalog_package_lifecycle("dagu")
 
 
 if __name__ == "__main__":
