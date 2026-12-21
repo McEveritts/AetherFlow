@@ -1803,7 +1803,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
             cfg["POSTGRES_DSN"],
             f"postgres://bitmagnet:{db_pass}@127.0.0.1:5432/bitmagnet?sslmode=disable",
         )
-        # ThinkPad addition: write_lock must see lock fd 9 closed
+        # write_lock must see lock fd 9 closed
         self.assertEqual((self.fx.root / "write-lock-fd9.txt").read_text(encoding="utf-8").strip(), "closed")
         schema_file = self.fx.root / "etc/bitmagnet/.af-schema-version"
         self.assertTrue(schema_file.is_file())
@@ -3478,7 +3478,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
             (self.fx.mock_bin / "install").unlink(missing_ok=True)
 
     def test_write_lock_closes_fd9_and_extracted_tree_modes_normalized(self) -> None:
-        # ThinkPad additions: write_lock sees fd 9 closed; extracted archive tree modes normalized under umask 077;
+        # write_lock sees fd 9 closed; extracted archive tree modes normalized under umask 077;
         # v4.1.0 AF_UPDATE_CHANNEL=stable compatibility verified.
         self.fx.publish_release("0.10.3", include_restrictive_subdir=True)
         res = self.fx.run_install(AF_TEST_LATEST_VERSION="0.10.3", AF_UPDATE_CHANNEL="stable")

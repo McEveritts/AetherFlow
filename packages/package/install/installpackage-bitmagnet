@@ -139,7 +139,7 @@ case "$ACTION" in
         ;;
 esac
 
-# FINDINGS #10: bitmagnet uses comparable SemVer versions across Stable and Nightly
+# bitmagnet uses comparable SemVer versions across Stable and Nightly
 # (comparable_with_stable=true), so a channel switch never needs to bypass
 # downgrade protection. Keep AF_CHANNEL_SWITCH=1 only for the documented
 # catalog-withdrawal Reinstall exception (docs/marketplace.md "Reinstall

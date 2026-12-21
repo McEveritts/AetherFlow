@@ -8472,7 +8472,7 @@ class InstallerFixture:
                 (directory / name).chmod(0o755)
         if app == "rutorrent":
             mock_rutorrent_backend(self.commands)
-        # Tier 3 marketplace packages: extra host commands their installers invoke.
+        # Kiwix, Owncast and BookStack: extra host commands their installers invoke.
         for name in {'kiwix': ('kiwix-serve', 'kiwix-manage', 'kiwix-search'), 'owncast': ('systemd-run', 'nsenter', 'ss', 'unshare'), 'bookstack': ('composer',)}.get(app, ()):
             for directory in (self.commands, self.root / "usr/bin", self.root / "usr/sbin"):
                 shutil.copyfile(self.root / "host-command", directory / name)

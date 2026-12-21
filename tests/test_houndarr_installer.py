@@ -3825,7 +3825,7 @@ packages:
             refusals_file.unlink(missing_ok=True)
 
     def test_extracted_tarball_permissions_normalized_under_umask_077(self):
-        # ThinkPad addition (VM gate FINDINGS #5): common.sh sets umask 077 and
+        # common.sh sets umask 077 and
         # tar --no-same-permissions applies it. Both the standalone CPython tree
         # (/opt/houndarr/python) and the standalone pnpm tools tree ($PNPM_TOOLS_DIR)
         # must be normalized (0755 dirs/executables, 0644 regular files, no go-w)
