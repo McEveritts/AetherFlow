@@ -24,7 +24,8 @@ APP_INSTALL_DIR="/opt/${PACKAGE_NAME}"
 APP_DATA_DIR="/var/lib/${PACKAGE_NAME}"
 APP_CONFIG_DIR="/etc/${PACKAGE_NAME}"
 
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/remove-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then

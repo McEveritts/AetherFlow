@@ -15,13 +15,14 @@ CALLER_CONFIG_PASS="${AF_CONFIG_PASS:-}"
 CALLER_AF_PASS="${AF_PASS:-}"
 CALLER_MASTER_PASS="${MASTER_PASS:-}"
 _AF_MASTER_CREDS_PREEXISTED=0
-_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-/var/lib/aetherflow/.master.creds}"
+_AF_DEFAULT_PRIMARY_CREDS_FILE="/var/lib/aetherflow/.master.creds"
+_AF_PRIMARY_CREDS_FILE="${AETHERFLOW_MASTER_CREDS_FILE:-$_AF_DEFAULT_PRIMARY_CREDS_FILE}"
 if [[ -f "$_AF_PRIMARY_CREDS_FILE" && ! -L "$_AF_PRIMARY_CREDS_FILE" ]]; then
     _AF_MASTER_CREDS_PREEXISTED=1
 elif [[ "${AETHERFLOW_SKIP_ENV_FILES:-0}" != "1" && -f /opt/AetherFlow/backend/data/.master.creds && ! -L /opt/AetherFlow/backend/data/.master.creds ]]; then
     _AF_MASTER_CREDS_PREEXISTED=1
 fi
-unset _AF_PRIMARY_CREDS_FILE
+unset _AF_PRIMARY_CREDS_FILE _AF_DEFAULT_PRIMARY_CREDS_FILE
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
@@ -63,7 +64,8 @@ EXPLICIT_APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-}}"
 EXPLICIT_BIND_ADDRESS="${AF_BIND_ADDRESS:-}"
 EXPLICIT_URL_BASE="${AF_KAPOWARR_URL_BASE:-}"
 READINESS_ATTEMPTS="${AF_KAPOWARR_READINESS_ATTEMPTS:-${AF_READINESS_ATTEMPTS:-60}}"
-export LOGFILE="${LOGFILE:-/var/log/aetherflow/install-${PACKAGE_NAME}.log}"
+DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
 
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
@@ -666,7 +668,8 @@ case "$HOST_ARCH" in
     amd64|x86_64) IS_AMD64=true ;;
 esac
 
-SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-/var/tmp}"
+DEFAULT_SCRATCH_ROOT="/var/tmp"
+SCRATCH_ROOT="${AF_JOB_SCRATCH_ROOT:-$DEFAULT_SCRATCH_ROOT}"
 if [[ -L "$SCRATCH_ROOT" ]]; then
     print_error "Refusing symlinked scratch directory: ${SCRATCH_ROOT}"
     exit 1
@@ -772,16 +775,16 @@ kapowarr_rollback_cleanup() {
 }
 
 report_progress 32 "Fetching ${APP_LABEL} ${KAPOWARR_VERSION} release metadata and checksum..."
-RELEASE_JSON_FILE="${WORK_DIR}/release.json"
+KAPOWARR_RELEASE_JSON_FILE="${WORK_DIR}/release.json"
 ASSET_META_FILE="${WORK_DIR}/asset-meta.txt"
 KAPOWARR_TAG="V${KAPOWARR_VERSION}"
 RELEASE_FETCHED=false
 
 for _tag_candidate in "V${KAPOWARR_VERSION}" "v${KAPOWARR_VERSION}" "${KAPOWARR_VERSION}"; do
     if af_github_curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 5 --max-time 30 \
-        -o "$RELEASE_JSON_FILE" \
+        -o "$KAPOWARR_RELEASE_JSON_FILE" \
         "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${_tag_candidate}" 2>/dev/null \
-        && [[ -s "$RELEASE_JSON_FILE" ]]; then
+        && [[ -s "$KAPOWARR_RELEASE_JSON_FILE" ]]; then
         KAPOWARR_TAG="$_tag_candidate"
         RELEASE_FETCHED=true
         break
@@ -793,7 +796,7 @@ KAPOWARR_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${KAPOWA
 EXPECTED_SHA256=""
 
 if [[ "$RELEASE_FETCHED" == true ]]; then
-    if ! python3 -I - "$RELEASE_JSON_FILE" "$GITHUB_REPOSITORY" "$KAPOWARR_ASSET_NAME" "$ASSET_META_FILE" <<'PYEOF'
+    if ! python3 -I - "$KAPOWARR_RELEASE_JSON_FILE" "$GITHUB_REPOSITORY" "$KAPOWARR_ASSET_NAME" "$ASSET_META_FILE" <<'PYEOF'
 import json, os, re, sys
 
 json_path, repo, asset_name, out_path = sys.argv[1:5]
@@ -839,7 +842,7 @@ PYEOF
         IFS= read -r KAPOWARR_URL || true
         IFS= read -r EXPECTED_SHA256 || true
     } < "$ASSET_META_FILE"
-    rm -f -- "$RELEASE_JSON_FILE" "$ASSET_META_FILE"
+    rm -f -- "$KAPOWARR_RELEASE_JSON_FILE" "$ASSET_META_FILE"
 fi
 
 if [[ -z "$KAPOWARR_URL" || "$KAPOWARR_URL" != "https://github.com/${GITHUB_REPOSITORY}/releases/download/"* ]]; then
