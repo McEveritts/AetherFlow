@@ -481,6 +481,66 @@ def _sha(tag: str) -> str:
     return hashlib.sha256(tag.encode("utf-8")).hexdigest()
 
 
+# Options Radicale 3.9.2 accepts in the sections the managed config writes, copied
+# from DEFAULT_CONFIG_SCHEMA in Kozea/Radicale v3.9.2 radicale/config.py. Radicale
+# exits on any other option ("Invalid option ... in section"), as in VM drill
+# 20261220-175330-radicale-2312.
+RADICALE_392_CONFIG_SCHEMA = {
+    "server": {
+        "type", "hosts", "max_connections", "max_content_length", "delay_on_error",
+        "max_resource_size", "max_vevent_rrule_occurrence", "timeout", "ssl", "protocol",
+        "ciphersuite", "certificate", "key", "certificate_authority", "script_name",
+        "validate_user_value", "validate_path_value", "_internal_server",
+    },
+    "encoding": {"request", "stock"},
+    "auth": {
+        "type", "cache_logins", "cache_successful_logins_expiry", "cache_failed_logins_expiry",
+        "htpasswd_filename", "htpasswd_encryption", "htpasswd_cache", "dovecot_connection_type",
+        "dovecot_socket", "dovecot_host", "dovecot_port", "remote_ip_source", "realm", "delay",
+        "ldap_uri", "ldap_base", "ldap_reader_dn", "ldap_secret", "ldap_secret_file",
+        "ldap_filter", "ldap_user_attribute", "ldap_security", "ldap_ssl_verify_mode",
+        "ldap_ssl_ca_file", "ldap_groups_attribute", "ldap_group_members_attribute",
+        "ldap_group_base", "ldap_group_filter", "ldap_ignore_attribute_create_modify_timestamp",
+        "imap_host", "imap_security", "imap_append_domain", "oauth2_token_endpoint",
+        "oauth2_client_id", "oauth2_client_secret", "pam_group_membership", "pam_service",
+        "strip_domain", "uc_username", "lc_username", "urldecode_username",
+    },
+    "rights": {"type", "permit_delete_collection", "permit_overwrite_collection", "file"},
+    "storage": {
+        "type", "filesystem_folder", "filesystem_cache_folder", "use_cache_subfolder_for_item",
+        "use_cache_subfolder_for_history", "use_cache_subfolder_for_synctoken",
+        "use_mtime_and_size_for_item_cache", "folder_umask", "max_sync_token_age",
+        "skip_broken_item", "hook", "strict_preconditions", "_filesystem_fsync",
+        "predefined_collections",
+    },
+    "web": {"type", "prefer_browser_login"},
+    "logging": {
+        "level", "limit_content", "trace_filter", "bad_put_request_content", "backtrace_on_debug",
+        "request_header_on_debug", "request_content_on_debug", "response_header_on_debug",
+        "response_content_on_debug", "request_header_on_notice_condition",
+        "request_content_on_notice_condition", "response_header_on_notice_condition",
+        "response_content_on_notice_condition", "rights_rule_doesnt_match_on_debug",
+        "storage_cache_actions_on_debug", "profiling", "profiling_per_request_min_duration",
+        "profiling_per_request_header", "profiling_per_request_xml",
+        "profiling_per_request_method_interval", "profiling_top_x_functions", "mask_passwords",
+    },
+}
+# Hardening options that first appear in Radicale 3.9.3.
+RADICALE_393_HARDENING_OPTIONS = {
+    ("auth", "failed_auth_delay_min"): "0.5",
+    ("auth", "failed_auth_delay_max"): "3.0",
+    ("auth", "concurrency_limit_enabled"): "True",
+    ("storage", "filesystem_fsync"): "True",
+}
+
+
+def parse_radicale_config(text: str) -> configparser.RawConfigParser:
+    parser = configparser.RawConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.read_string(text)
+    return parser
+
+
 # Exact 37-entry requires_dist from real PyPI Radicale 3.9.3 metadata.
 # Real PyPI requires_dist of Radicale 3.9.2 (3.9.0-3.9.2 depend on libpass, 3.9.3 on passlib).
 REAL_RADICALE_392_REQUIRES_DIST = [
@@ -1101,6 +1161,36 @@ class RadicaleInstallerTests(unittest.TestCase):
                 (fx.root / "hash-stdin-sha256.log").read_text(encoding="utf-8").strip(),
                 hashlib.sha256(generated_pw.encode("utf-8")).hexdigest(),
             )
+
+    def test_managed_config_only_sets_options_the_target_release_accepts(self):
+        # 3.9.0-3.9.2 refuse the 3.9.3-only hardening options at startup, so a fresh
+        # config for 3.9.2 must leave them out and use only options 3.9.2 knows.
+        with RadicaleFixture() as fx:
+            res = fx.run_script("install", {"AF_TARGET_VERSION": "3.9.2"})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual((fx.install_dir / ".af-version").read_text(encoding="utf-8").strip(), "3.9.2")
+            cfg = parse_radicale_config(fx.config_file.read_text(encoding="utf-8"))
+            for section in cfg.sections():
+                self.assertIn(section, RADICALE_392_CONFIG_SCHEMA)
+                for option in cfg.options(section):
+                    with self.subTest(section=section, option=option):
+                        self.assertIn(option, RADICALE_392_CONFIG_SCHEMA[section],
+                                      f"Radicale 3.9.2 rejects [{section}] {option}")
+            for section, option in RADICALE_393_HARDENING_OPTIONS:
+                self.assertFalse(cfg.has_option(section, option), f"[{section}] {option} set for 3.9.2")
+            # The rest of the managed hardening is still written.
+            self.assertEqual(cfg.get("auth", "cache_logins"), "True")
+            self.assertEqual(cfg.get("auth", "delay"), "1")
+            self.assertEqual(cfg.get("rights", "type"), "owner_only")
+
+        # 3.9.3 and later get the hardening options (3.9.4 covers "newer than 3.9.3").
+        for version in ("3.9.3", "3.9.4"):
+            with self.subTest(version=version), RadicaleFixture() as fx:
+                res = fx.run_script("install", {"AF_TARGET_VERSION": version})
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                cfg = parse_radicale_config(fx.config_file.read_text(encoding="utf-8"))
+                for (section, option), value in RADICALE_393_HARDENING_OPTIONS.items():
+                    self.assertEqual(cfg.get(section, option, fallback=None), value, f"[{section}] {option}")
 
     def test_symlinked_collections_mid_run_swap_refused_without_following(self):
         with RadicaleFixture() as fx:
