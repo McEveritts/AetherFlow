@@ -490,6 +490,7 @@ EXTRA_LISTENER_KEYS = (
     "profile-listen-http",
     "experimental-listen-admin-unix",
     "experimental-cluster-listen",
+    "cluster-listen",
 )
 MULTILINE_FORBIDDEN_KEYS = (
     PATH_KEYS
@@ -504,10 +505,23 @@ ALL_LIST_KEYS = AUTH_LIST_KEYS | {
     "log-level-overrides",
     "database-replica-urls",
 }
+# Upstream-documented opaque keys that accept YAML block scalars (|, |-, |+, >, >-, >+, optional indent digit 1-9)
+OPAQUE_BLOCK_SCALAR_KEYS = {
+    "cache-startup-queries",
+    "auth-startup-queries",
+    "web-push-startup-queries",
+    "twilio-call-format",
+}
 INSPECTED_KEYS = MULTILINE_FORBIDDEN_KEYS | AUTH_LIST_KEYS
-FORBIDDEN_VAL_PREFIXES = ("!", "&", "*", "|", ">", "?", "%", "{")
-PLAIN_KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:[ \t]+(.*)|[ \t]*)$")
+FORBIDDEN_VAL_PREFIXES = ("!", "&", "*", "|", ">", "?", "%", "{", "@", "`", ",")
+# Exact YAML 1.1 / gopkg.in/yaml.v2 v2.4.0 resolve.go spellings (plain unquoted only; never .lower())
+YAML_NULL_LITERALS = {"", "~", "null", "Null", "NULL"}
+YAML_FALSE_LITERALS = {"n", "N", "no", "No", "NO", "off", "Off", "OFF", "false", "False", "FALSE"}
+PLAIN_KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?: +([^ \t].*)| *)$")
 TRAILING_COMMENT_RE = re.compile(r"^[ \t]*(?:[ \t]+#.*)?$")
+BLOCK_SCALAR_HEADER_RE = re.compile(
+    r"^[|>](?:(?P<chomp1>[+-])(?P<ind1>[1-9])?|(?P<ind2>[1-9])(?P<chomp2>[+-])?)?(?: *| +#.*)$"
+)
 # Upstream user/types.go ParsePermission + user/util.go AllowedUsername
 AUTH_ACCESS_ENTRY_RE = re.compile(
     r"^(?P<user>[A-Za-z0-9._@+-]+|\*|everyone):(?P<topic>[^:\s]+):(?P<perm>rw|read-write|ro|read-only|read|wo|write-only|write|deny|deny-all|none)$",
@@ -516,33 +530,24 @@ AUTH_ACCESS_ENTRY_RE = re.compile(
 
 
 def strip_unquoted_comment(text):
-    in_q = None
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_q == '"':
-            if ch == '"':
-                in_q = None
-        elif in_q == "'":
-            if ch == "'":
-                if i + 1 < n and text[i + 1] == "'":
-                    i += 2
-                    continue
-                in_q = None
-        else:
-            if ch in ('"', "'"):
-                in_q = ch
-            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
-                return text[:i].rstrip()
-        i += 1
-    return text.rstrip()
+    m = re.search(r"(?:^|[ \t])#", text)
+    if m:
+        return text[:m.start()].rstrip(" \t")
+    return text.rstrip(" \t")
+
+
+def has_non_ascii_or_ctrl_ws(text):
+    return any(ch.isspace() and ch not in (" ", "\t") for ch in text)
+
+
+def is_plain_null(val, quoted):
+    return (not quoted) and (val in YAML_NULL_LITERALS)
 
 
 def next_significant_line_is_indented_or_seq(lines_list, start_idx):
     for j in range(start_idx + 1, len(lines_list)):
         nxt = lines_list[j]
-        s = nxt.strip()
+        s = nxt.strip(" \t")
         if not s or s.startswith("#"):
             continue
         if nxt.startswith((" ", "\t")):
@@ -553,10 +558,49 @@ def next_significant_line_is_indented_or_seq(lines_list, start_idx):
     return False
 
 
+def consume_opaque_block_scalar(lines_list, idx, raw_val, key):
+    m_hdr = BLOCK_SCALAR_HEADER_RE.fullmatch(raw_val)
+    if not m_hdr:
+        raise ValueError(f"Unsupported block scalar header for '{key}' in /etc/ntfy/server.yml.")
+    ind_str = m_hdr.group("ind1") or m_hdr.group("ind2")
+    block_indent = int(ind_str) if ind_str else None
+    max_leading_blank_spaces = 0
+    last_idx = idx
+    j = idx + 1
+    while j < len(lines_list):
+        nxt = lines_list[j]
+        stripped_lead = nxt.lstrip(" \t")
+        lead_len = len(nxt) - len(stripped_lead)
+        lead = nxt[:lead_len]
+        if "\t" in lead:
+            raise ValueError(f"Unsupported tab indentation in block scalar for '{key}' in /etc/ntfy/server.yml.")
+        if not stripped_lead:
+            if block_indent is None and lead_len > max_leading_blank_spaces:
+                max_leading_blank_spaces = lead_len
+            last_idx = j
+            j += 1
+            continue
+        if lead_len == 0:
+            break
+        if block_indent is None:
+            if lead_len < max_leading_blank_spaces:
+                raise ValueError(
+                    f"Unsupported over-indented blank line before block scalar content for '{key}' in /etc/ntfy/server.yml."
+                )
+            block_indent = lead_len
+        elif lead_len < block_indent:
+            raise ValueError(
+                f"Unsupported under-indented line in block scalar for '{key}' in /etc/ntfy/server.yml."
+            )
+        last_idx = j
+        j += 1
+    return last_idx
+
+
 def parse_scalar_value(raw_val, *, key="", strict_path=False):
-    v = raw_val.strip()
+    v = raw_val.strip(" \t")
     if not v or v.startswith("#"):
-        return ""
+        return "", False
     if v[0] in FORBIDDEN_VAL_PREFIXES or v[0] in ("[", "]", "}"):
         raise ValueError(f"Unsupported YAML value syntax for '{key}' in /etc/ntfy/server.yml.")
     if v[0] == '"':
@@ -579,7 +623,7 @@ def parse_scalar_value(raw_val, *, key="", strict_path=False):
             if strict_path:
                 raise ValueError(f"Malformed quoted {key} path in /etc/ntfy/server.yml")
             raise ValueError(f"Malformed trailing content after double-quoted value for '{key}' in /etc/ntfy/server.yml.")
-        return v[1:end]
+        return v[1:end], True
     if v[0] == "'":
         out = []
         i = 1
@@ -605,13 +649,15 @@ def parse_scalar_value(raw_val, *, key="", strict_path=False):
             if strict_path:
                 raise ValueError(f"Malformed quoted {key} path in /etc/ntfy/server.yml")
             raise ValueError(f"Malformed trailing content after single-quoted value for '{key}' in /etc/ntfy/server.yml.")
-        return "".join(out)
-    val = strip_unquoted_comment(v).strip()
-    if re.match(r"^-[ \t]", val):
+        return "".join(out), True
+    if re.match(r"^-(?:[ \t]|$)", v):
         raise ValueError(f"Unsupported YAML sequence indicator in scalar value for '{key}' in /etc/ntfy/server.yml.")
+    val = strip_unquoted_comment(v).strip(" \t")
+    if has_non_ascii_or_ctrl_ws(val):
+        raise ValueError(f"Unsupported non-ASCII or control whitespace in value for '{key}' in /etc/ntfy/server.yml.")
     if re.search(r":(?:[ \t]|$)", val):
         raise ValueError(f"Unsupported mapping indicator in plain value for '{key}' in /etc/ntfy/server.yml.")
-    return val
+    return val, False
 
 
 def parse_strict_flow_sequence(lines_list, start_idx, first_text, key):
@@ -623,7 +669,7 @@ def parse_strict_flow_sequence(lines_list, start_idx, first_text, key):
     for j in range(start_idx, len(lines_list)):
         seg = first_text if j == start_idx else lines_list[j]
         if j > start_idx:
-            s = seg.strip()
+            s = seg.strip(" \t")
             if not s or s.startswith("#"):
                 continue
             if s.startswith("%"):
@@ -640,8 +686,12 @@ def parse_strict_flow_sequence(lines_list, start_idx, first_text, key):
                 i += 1
             if i >= n:
                 break
-            if seg[i] == "#" and (i == 0 or seg[i - 1] in (" ", "\t")):
-                break
+            if seg[i] == "#":
+                if i == 0 or seg[i - 1] in (" ", "\t"):
+                    break
+                raise ValueError(
+                    f"Unsupported '#' directly after '{seg[i - 1]}' in flow sequence for '{key}' in /etc/ntfy/server.yml."
+                )
             if seg[i] == "]":
                 trailing = seg[i + 1:]
                 if trailing and not TRAILING_COMMENT_RE.fullmatch(trailing):
@@ -657,7 +707,7 @@ def parse_strict_flow_sequence(lines_list, start_idx, first_text, key):
                 continue
             if seg[i] == ",":
                 raise ValueError(f"Empty item in flow sequence for '{key}' in /etc/ntfy/server.yml.")
-            if seg[i] in FORBIDDEN_VAL_PREFIXES or seg[i] in ("[", "}"):
+            if seg[i] in FORBIDDEN_VAL_PREFIXES or seg[i] in ("[", "}", ":"):
                 raise ValueError(f"Unsupported YAML syntax in flow sequence for '{key}' in /etc/ntfy/server.yml.")
             if seg[i] == '"':
                 start_q = i + 1
@@ -705,9 +755,22 @@ def parse_strict_flow_sequence(lines_list, start_idx, first_text, key):
                     if ch in ("[", "{", "}", '"', "'"):
                         raise ValueError(f"Unsupported character in plain flow item for '{key}' in /etc/ntfy/server.yml.")
                     i += 1
-                tok = seg[start_p:i].strip()
-                if not tok or tok[0] in FORBIDDEN_VAL_PREFIXES or re.match(r"^-[ \t]", tok) or re.search(r":(?:[ \t]|$)", tok):
+                tok = seg[start_p:i].strip(" \t")
+                if (
+                    not tok
+                    or tok[0] in FORBIDDEN_VAL_PREFIXES
+                    or tok[0] == ":"
+                    or "?" in tok
+                    or has_non_ascii_or_ctrl_ws(tok)
+                    or re.match(r"^-(?:[ \t]|$)", tok)
+                    or re.search(r":(?:[ \t]|$)", tok)
+                ):
                     raise ValueError(f"Unsupported plain item in flow sequence for '{key}' in /etc/ntfy/server.yml.")
+                if tok in YAML_NULL_LITERALS:
+                    raise ValueError(
+                        f"Unsupported plain null YAML item in flow sequence for '{key}' in /etc/ntfy/server.yml; "
+                        f"ntfy refuses nil values at startup — remove the null item or quote it."
+                    )
                 items.append(tok)
                 need_comma_or_close = True
         if closed:
@@ -718,7 +781,7 @@ def parse_strict_flow_sequence(lines_list, start_idx, first_text, key):
 
 
 def collect_strict_yaml_list(lines_list, idx, raw_val, key):
-    v = raw_val.strip()
+    v = raw_val.strip(" \t")
     if v and not v.startswith("#"):
         if v[0] in FORBIDDEN_VAL_PREFIXES or v[0] in ("]", "}"):
             raise ValueError(f"Unsupported YAML value syntax for '{key}' in /etc/ntfy/server.yml.")
@@ -726,58 +789,87 @@ def collect_strict_yaml_list(lines_list, idx, raw_val, key):
             return parse_strict_flow_sequence(lines_list, idx, v, key)
         if next_significant_line_is_indented_or_seq(lines_list, idx):
             raise ValueError(f"Unsupported multiline YAML value for {key} in /etc/ntfy/server.yml; specify a single-line value.")
-        scalar = parse_scalar_value(v, key=key)
-        if not scalar or scalar.lower() in ("null", "~"):
-            return [], idx
+        scalar, quoted = parse_scalar_value(v, key=key)
+        if is_plain_null(scalar, quoted):
+            raise ValueError(
+                f"Unsupported plain null/empty YAML value for '{key}' in /etc/ntfy/server.yml; "
+                f"ntfy refuses nil values at startup — delete the '{key}' line or use '[]'."
+            )
         raise ValueError(f"Unsupported non-sequence YAML value for list key '{key}' in /etc/ntfy/server.yml.")
 
     items = []
+    list_indent = None
     last_idx = idx
     j = idx + 1
     while j < len(lines_list):
         nxt = lines_list[j]
-        s = nxt.strip()
+        lead_len = len(nxt) - len(nxt.lstrip(" \t"))
+        if "\t" in nxt[:lead_len]:
+            raise ValueError(f"Unsupported tab indentation in sequence for '{key}' in /etc/ntfy/server.yml.")
+        s = nxt.strip(" \t")
         if not s or s.startswith("#"):
             j += 1
             continue
         if s.startswith("%"):
             raise ValueError("Unsupported YAML directive in /etc/ntfy/server.yml.")
-        is_indented = nxt.startswith((" ", "\t"))
+        is_indented = lead_len > 0
         if not is_indented and re.match(r"^(?:---|\.\.\.)(?:[ \t]|$)", nxt):
             raise ValueError("Unsupported YAML document marker in /etc/ntfy/server.yml.")
+        if is_indented and not items and s.startswith("["):
+            return parse_strict_flow_sequence(lines_list, j, s, key)
+        m_item = re.match(r"^( *)-(?: +([^ \t].*)| *)$", nxt)
+        if m_item:
+            item_indent = len(m_item.group(1))
+            if list_indent is None:
+                list_indent = item_indent
+            elif item_indent != list_indent:
+                raise ValueError(f"Inconsistent YAML sequence indentation for '{key}' in /etc/ntfy/server.yml.")
+            item_raw = (m_item.group(2) or "").strip(" \t")
+            if not item_raw or item_raw.startswith("#"):
+                raise ValueError(f"Unsupported empty sequence item for '{key}' in /etc/ntfy/server.yml.")
+            item_val, item_quoted = parse_scalar_value(item_raw, key=key)
+            if is_plain_null(item_val, item_quoted):
+                raise ValueError(
+                    f"Unsupported plain null YAML item for '{key}' in /etc/ntfy/server.yml; "
+                    f"ntfy refuses nil values at startup — remove the null item or quote it."
+                )
+            items.append(item_val)
+            last_idx = j
+            j += 1
+            continue
         if is_indented:
-            if not items and s.startswith("["):
-                return parse_strict_flow_sequence(lines_list, j, s, key)
-            m_ind = re.match(r"^[ \t]+-(?:[ \t]+(.*)|[ \t]*)$", nxt)
-            if not m_ind:
-                raise ValueError(f"Unsupported indented YAML line under '{key}' in /etc/ntfy/server.yml.")
-            item_raw = (m_ind.group(1) or "").strip()
-            if not item_raw or item_raw.startswith("#"):
-                raise ValueError(f"Unsupported empty sequence item for '{key}' in /etc/ntfy/server.yml.")
-            items.append(parse_scalar_value(item_raw, key=key))
-            last_idx = j
-            j += 1
-            continue
-        m_zero = re.match(r"^-(?:[ \t]+(.*)|[ \t]*)$", nxt)
-        if m_zero:
-            item_raw = (m_zero.group(1) or "").strip()
-            if not item_raw or item_raw.startswith("#"):
-                raise ValueError(f"Unsupported empty sequence item for '{key}' in /etc/ntfy/server.yml.")
-            items.append(parse_scalar_value(item_raw, key=key))
-            last_idx = j
-            j += 1
-            continue
+            raise ValueError(f"Unsupported indented YAML line under '{key}' in /etc/ntfy/server.yml.")
+        if re.match(r"^- *\t", nxt):
+            raise ValueError(f"Unsupported tab after sequence indicator '-' for '{key}' in /etc/ntfy/server.yml.")
         break
+    if not items:
+        raise ValueError(
+            f"Unsupported plain null/empty YAML value for '{key}' in /etc/ntfy/server.yml; "
+            f"ntfy refuses nil values at startup — delete the '{key}' line or use '[]'."
+        )
     return items, last_idx
 
 
 raw = safe_read_text(sys.argv[1], max_bytes=512 * 1024)
 if raw.startswith("\ufeff"):
     raise ValueError("Unsupported UTF-8 BOM in /etc/ntfy/server.yml.")
-if any(ch in raw for ch in ("\x00", "\x85", "\u2028", "\u2029")):
+if any(
+    (ord(ch) < 32 and ch not in ("\t", "\n", "\r"))
+    or ord(ch) == 127
+    or 0x80 <= ord(ch) <= 0x9f
+    or 0xD800 <= ord(ch) <= 0xDFFF
+    or ch in ("\ufffe", "\uffff", "\u2028", "\u2029")
+    for ch in raw
+):
     raise ValueError("Unsupported control or Unicode line-break character in /etc/ntfy/server.yml.")
 
 raw_lines = re.split(r"\r\n|\n|\r", raw)
+for line_no, raw_line in enumerate(raw_lines, 1):
+    lead_len = len(raw_line) - len(raw_line.lstrip(" \t"))
+    if "\t" in raw_line[:lead_len]:
+        if not raw_line.strip(" \t"):
+            raise ValueError(f"Unsupported tab-only blank line at line {line_no} in /etc/ntfy/server.yml.")
+        raise ValueError(f"Unsupported tab indentation at line {line_no} in /etc/ntfy/server.yml.")
 has_header = False
 values = {}
 list_values = {}
@@ -788,7 +880,7 @@ seen_significant = False
 for idx, line in enumerate(raw_lines):
     if idx <= consumed_until:
         continue
-    stripped = line.strip()
+    stripped = line.strip(" \t")
     if not line.startswith((" ", "\t")) and stripped == MANAGED_HEADER:
         has_header = True
     if not stripped or stripped.startswith("#"):
@@ -800,7 +892,7 @@ for idx, line in enumerate(raw_lines):
     if not line.startswith((" ", "\t")) and re.match(r"^---(?:[ \t]|$)", line):
         if seen_significant:
             raise ValueError("Unsupported YAML multi-document marker '---' in /etc/ntfy/server.yml.")
-        after_doc = strip_unquoted_comment(line[3:]).strip()
+        after_doc = strip_unquoted_comment(line[3:]).strip(" \t")
         if after_doc:
             raise ValueError("Unsupported trailing content on YAML '---' line in /etc/ntfy/server.yml.")
         seen_significant = True
@@ -846,16 +938,28 @@ for idx, line in enumerate(raw_lines):
             f"Duplicate key '{key}' in /etc/ntfy/server.yml; specify each key at most once."
         )
     seen_keys.add(key)
-    raw_val = (match.group(2) or "").strip()
+    raw_val = match.group(2) or ""
     if key in ALL_LIST_KEYS:
         list_values[key], consumed_until = collect_strict_yaml_list(raw_lines, idx, raw_val, key)
+        continue
+    if key in OPAQUE_BLOCK_SCALAR_KEYS and raw_key == key and raw_val and raw_val[0] in ("|", ">"):
+        consumed_until = consume_opaque_block_scalar(raw_lines, idx, raw_val, key)
         continue
     if next_significant_line_is_indented_or_seq(raw_lines, idx):
         raise ValueError(
             f"Unsupported multiline YAML value for {key} in /etc/ntfy/server.yml; specify a single-line value."
         )
-    val = parse_scalar_value(raw_val, key=key, strict_path=(key in PATH_KEYS))
-    values[key] = val
+    val, quoted = parse_scalar_value(raw_val, key=key, strict_path=(key in PATH_KEYS))
+    if is_plain_null(val, quoted):
+        raise ValueError(
+            f"Unsupported plain null/empty YAML value for '{key}' in /etc/ntfy/server.yml; "
+            f"ntfy refuses nil values at startup — delete the '{key}' line or set an explicit value."
+        )
+    values[key] = (val, quoted)
+
+
+def get_scalar(key):
+    return values.get(key, ("", False))
 
 
 def to_logical_path(norm):
@@ -890,8 +994,8 @@ def validate_raw_path(key, val, *, allow_trailing_slash=False):
 
 
 def resolve_file(key, default=""):
-    val = values.get(key, "").strip()
-    if not val:
+    val, quoted = get_scalar(key)
+    if is_plain_null(val, quoted) or not val:
         return default
     norm = validate_raw_path(key, val, allow_trailing_slash=False)
     logical = to_logical_path(norm)
@@ -912,8 +1016,8 @@ def resolve_file(key, default=""):
 
 
 def resolve_local_dir(key):
-    val = values.get(key, "").strip()
-    if not val:
+    val, quoted = get_scalar(key)
+    if is_plain_null(val, quoted) or not val:
         return ""
     if val.lower().startswith("s3://"):
         return ""
@@ -931,21 +1035,31 @@ def blocker_hash_token(prefix, value):
 
 cache_db = resolve_file("cache-file", "/var/lib/ntfy/cache.db")
 auth_db = resolve_file("auth-file", "/var/lib/ntfy/user.db")
-db_url_val = values.get("database-url", "").strip()
-db_url_configured = "true" if (db_url_val and db_url_val.lower() not in ("null", "~")) else "false"
+db_url_val, db_url_quoted = get_scalar("database-url")
+db_url_configured = "false" if (is_plain_null(db_url_val, db_url_quoted) or not db_url_val) else "true"
 local_attach_dir = resolve_local_dir("attachment-cache-dir")
 web_push_db = resolve_file("web-push-file", "")
 ban_file = resolve_file("ban-file", "")
 log_file = resolve_file("log-file", "")
-auth_file_explicit = "true" if values.get("auth-file", "").strip() else "false"
-auth_default_access = values.get("auth-default-access", "").strip().lower()
-enable_signup = values.get("enable-signup", "").strip().lower()
+auth_val, auth_quoted = get_scalar("auth-file")
+auth_file_explicit = "false" if (is_plain_null(auth_val, auth_quoted) or not auth_val) else "true"
+ada_val, ada_quoted = get_scalar("auth-default-access")
+auth_default_access = "" if is_plain_null(ada_val, ada_quoted) else ada_val.lower()
+signup_val, signup_quoted = get_scalar("enable-signup")
+if "enable-signup" not in values:
+    enable_signup = ""
+elif (not signup_quoted) and (signup_val in YAML_FALSE_LITERALS):
+    enable_signup = "false"
+elif signup_quoted:
+    enable_signup = f"quoted:{signup_val}"
+else:
+    enable_signup = f"nonfalse:{signup_val}"
 
 extra_listeners = []
 blocker_tokens = []
 for listener_key in EXTRA_LISTENER_KEYS:
-    lval = values.get(listener_key, "").strip()
-    if not lval or lval.lower() in ("null", "~"):
+    lval, lquoted = get_scalar(listener_key)
+    if is_plain_null(lval, lquoted) or lval == "":
         continue
     if listener_key == "experimental-listen-admin-unix" and lval == "-":
         continue
@@ -965,8 +1079,7 @@ for entry in list_values.get("auth-tokens", []):
 has_wildcard_auth_access = False
 has_unknown_auth_access = False
 for entry in list_values.get("auth-access", []):
-    s = entry.strip()
-    m_acc = AUTH_ACCESS_ENTRY_RE.fullmatch(s)
+    m_acc = AUTH_ACCESS_ENTRY_RE.fullmatch(entry)
     if not m_acc:
         has_wildcard_auth_access = True
         has_unknown_auth_access = True
@@ -982,7 +1095,8 @@ for entry in list_values.get("auth-access", []):
 blocker_tokens = sorted(set(blocker_tokens))
 
 existing_bind = ""
-raw_listen = values.get("listen-http", "").strip()
+raw_listen_val, raw_listen_quoted = get_scalar("listen-http")
+raw_listen = "" if is_plain_null(raw_listen_val, raw_listen_quoted) else raw_listen_val
 multi_listen = "true" if "," in raw_listen else "false"
 if raw_listen and "," not in raw_listen:
     m_v6 = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\]:[0-9]{1,5}", raw_listen)
@@ -1067,14 +1181,18 @@ fi
 NTFY_WRITE_ALLOW_NON_GW_RECEIPT=false
 NTFY_CLEAR_ALLOW_NON_GW_RECEIPT=false
 if [[ "$NTFY_BIND_GATEWAY_MODE" == "unreachable" ]]; then
-    _allow_non_gw_raw="${AF_ALLOW_NON_GATEWAY_BIND:-0}"
+    _allow_non_gw_raw="${AF_ALLOW_NON_GATEWAY_BIND:-}"
     _allow_non_gw_raw="${_allow_non_gw_raw,,}"
     case "$_allow_non_gw_raw" in
         1|true|yes|on)
             log_warn "Binding ntfy to ${LISTEN_HTTP} as explicitly requested (AF_ALLOW_NON_GATEWAY_BIND); AetherFlow's Apache gateway proxies to 127.0.0.1:${APP_PORT} and cannot reach this bind."
             NTFY_WRITE_ALLOW_NON_GW_RECEIPT=true
             ;;
-        *)
+        0|false|no|off)
+            print_error "Refusing bind address '${BIND_ADDR}' (${LISTEN_HTTP}) because AF_ALLOW_NON_GATEWAY_BIND is explicitly disabled (${AF_ALLOW_NON_GATEWAY_BIND}); not honouring /etc/ntfy/.af-allow-non-gateway-bind. Rebind to 127.0.0.1 (or a dual-stack wildcard), delete /etc/ntfy/.af-allow-non-gateway-bind, or unset AF_ALLOW_NON_GATEWAY_BIND / set AF_ALLOW_NON_GATEWAY_BIND=1."
+            exit 1
+            ;;
+        "")
             _bind_prior_install=false
             if has_lock "$PACKAGE_NAME" || ntfy_has_retained_receipt; then
                 _bind_prior_install=true
@@ -1132,6 +1250,10 @@ PYEOF
                 exit 1
             fi
             ;;
+        *)
+            print_error "Invalid AF_ALLOW_NON_GATEWAY_BIND value '${AF_ALLOW_NON_GATEWAY_BIND}'; use 1/true/yes/on, 0/false/no/off, or leave unset."
+            exit 1
+            ;;
     esac
 elif [[ -f /etc/ntfy/.af-allow-non-gateway-bind && ! -L /etc/ntfy/.af-allow-non-gateway-bind ]]; then
     NTFY_CLEAR_ALLOW_NON_GW_RECEIPT=true
@@ -1182,7 +1304,7 @@ if [[ "$NTFY_CONFIG_EXISTED" == true && "$NTFY_CONFIG_HAS_HEADER" != true ]]; th
             ;;
     esac
     case "$NTFY_ENABLE_SIGNUP" in
-        ""|false|no|off|n) ;;
+        ""|false) ;;
         *)
             print_error "Refusing to adopt unmanaged /etc/ntfy/server.yml: enable-signup must not be enabled."
             exit 1
@@ -1570,7 +1692,6 @@ ntfy_rollback_extras() {
     fi
     [[ "$ok" == true ]]
 }
-AF_ARCHIVE_ROLLBACK_HOOK="ntfy_rollback_extras"
 
 # Re-validate all configured paths now that af-ntfy is stopped (defends against TOCTOU symlink/ownership swaps before cp -a)
 ntfy_validate_configured_paths
@@ -1623,6 +1744,11 @@ if [[ -n "$WEB_PUSH_DB" ]]; then
         cp -a -- "${WEB_PUSH_DB}-journal" "$AF_ARCHIVE_BACKUP/webpush-journal"
     fi
 fi
+
+# Arm ntfy_rollback_extras ONLY AFTER all extra backups (config, receipts, journals, non-.db sidecars,
+# and WEB_PUSH_DB) have succeeded so a pre-backup failure never causes safe_restore_path_from_backup to
+# delete live files whose backups were never taken.
+AF_ARCHIVE_ROLLBACK_HOOK="ntfy_rollback_extras"
 
 # Create user and directories only after rollback is armed; validate against symlinks before mutating
 if ! id -u ntfy >/dev/null 2>&1; then
@@ -1727,7 +1853,7 @@ else
     if [[ "$NTFY_MULTI_LISTEN_HTTP" == true ]]; then
         log_warn "Reconciling /etc/ntfy/server.yml collapsed multiple comma-separated listen-http addresses ('${NTFY_RAW_LISTEN_HTTP}') to '${LISTEN_HTTP}'."
     fi
-    # Preserve operator edits; reconcile top-level listen-http / listen_http and (on AetherFlow-managed
+    # Preserve operator edits; reconcile top-level listen-http and (on AetherFlow-managed
     # configs when get_base_domain resolves) reconcile base-url + attachment-cache-dir together ONLY
     # when the config still carries '# af-managed-base-url: pending' (both absent) OR when base-url
     # still matches the recorded '# af-managed-base-url:' value and attachment-cache-dir is the default.
@@ -1745,31 +1871,14 @@ listen_pattern = re.compile(r"^(listen-http):(?:[ \t].*|[ \t]*)$")
 
 
 def strip_unquoted_comment(text):
-    in_q = None
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_q == '"':
-            if ch == '"':
-                in_q = None
-        elif in_q == "'":
-            if ch == "'":
-                if i + 1 < n and text[i + 1] == "'":
-                    i += 2
-                    continue
-                in_q = None
-        else:
-            if ch in ('"', "'"):
-                in_q = ch
-            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
-                return text[:i].rstrip()
-        i += 1
-    return text.rstrip()
+    m = re.search(r"(?:^|[ \t])#", text)
+    if m:
+        return text[:m.start()].rstrip(" \t")
+    return text.rstrip(" \t")
 
 
 def extract_scalar(raw_val):
-    val = raw_val.strip()
+    val = raw_val.strip(" \t")
     if val and val[0] == '"':
         end = val.find('"', 1)
         return val[1:end] if end != -1 else val.strip('"')
@@ -1786,7 +1895,7 @@ def extract_scalar(raw_val):
             out.append(val[i])
             i += 1
         return "".join(out)
-    return strip_unquoted_comment(val).strip()
+    return strip_unquoted_comment(val).strip(" \t")
 
 
 def set_managed_marker(lines_list, url):
@@ -2222,6 +2331,6 @@ fi
 
 commit_app_versions
 set_config_file_mode 0644 /opt/ntfy/.af-version
-write_lock "${PACKAGE_NAME}"
+write_lock "${PACKAGE_NAME}" 9>&-
 report_progress 100 "ntfy ${NTFY_VERSION} installed on ${LISTEN_HTTP}."
 log_info "${PACKAGE_NAME} installed successfully"

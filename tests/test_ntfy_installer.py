@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -533,26 +534,44 @@ class NtfyFixture:
             'spec = json.loads(open(spec_path, "r", encoding="utf-8").read())\n'
             'mountpoints = {os.path.normpath(p) for p in spec.get("mountpoints", [])}\n'
             'alt_dev_paths = {os.path.normpath(p) for p in spec.get("alt_dev_paths", [])}\n'
+            'uid_overrides = {os.path.normpath(k): int(v) for k, v in spec.get("uid_overrides", {}).items()}\n'
             'orig_ismount = os.path.ismount\n'
             'def fake_ismount(path):\n'
             '    if os.path.normpath(os.fsdecode(path)) in mountpoints:\n'
             '        return True\n'
             '    return orig_ismount(path)\n'
             'os.path.ismount = fake_ismount\n'
-            'if alt_dev_paths:\n'
+            'if alt_dev_paths or uid_overrides:\n'
             '    orig_lstat = os.lstat\n'
+            '    orig_fstat = os.fstat\n'
             '    class _StatProxy:\n'
-            '        def __init__(self, st, dev):\n'
+            '        def __init__(self, st, dev=None, uid=None):\n'
             '            self._st = st\n'
-            '            self.st_dev = dev\n'
+            '            self.st_dev = st.st_dev if dev is None else dev\n'
+            '            self.st_uid = st.st_uid if uid is None else uid\n'
             '        def __getattr__(self, name):\n'
             '            return getattr(self._st, name)\n'
             '    def fake_lstat(path, *a, **kw):\n'
             '        st = orig_lstat(path, *a, **kw)\n'
-            '        if isinstance(path, (str, bytes, os.PathLike)) and os.path.normpath(os.fsdecode(path)) in alt_dev_paths:\n'
-            '            return _StatProxy(st, st.st_dev + 1)\n'
+            '        if isinstance(path, (str, bytes, os.PathLike)):\n'
+            '            norm_p = os.path.normpath(os.fsdecode(path))\n'
+            '            dev = (st.st_dev + 1) if norm_p in alt_dev_paths else None\n'
+            '            uid = uid_overrides.get(norm_p)\n'
+            '            if dev is not None or uid is not None:\n'
+            '                return _StatProxy(st, dev=dev, uid=uid)\n'
+            '        return st\n'
+            '    def fake_fstat(fd):\n'
+            '        st = orig_fstat(fd)\n'
+            '        if uid_overrides:\n'
+            '            try:\n'
+            '                norm_p = os.path.normpath(os.readlink(f"/proc/self/fd/{fd}"))\n'
+            '            except OSError:\n'
+            '                norm_p = ""\n'
+            '            if norm_p in uid_overrides:\n'
+            '                return _StatProxy(st, uid=uid_overrides[norm_p])\n'
             '        return st\n'
             '    os.lstat = fake_lstat\n'
+            '    os.fstat = fake_fstat\n'
             'dash_idx = args.index("-")\n'
             'sys.argv = ["-", *args[dash_idx + 1:]]\n'
             'code = sys.stdin.read()\n'
@@ -651,7 +670,7 @@ get_base_domain() { printf '%s\n' "${TEST_BASE_DOMAIN-}"; }
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=int(os.environ.get('AF_TEST_SUBPROCESS_TIMEOUT', '60')),
         )
 
     def ntfy_users(self, db_path=None):
@@ -989,9 +1008,12 @@ class NtfyInstallerTests(unittest.TestCase):
             (f'{self.fx.root}/var/lib/ntfy/my cache.db', 'Unsafe character in cache-file path'),
             (f'{self.fx.root}/var/lib/ntfy/bad%t.db', 'Unsafe character in cache-file path'),
             (f'{self.fx.root}/var/lib/ntfy/bad\'q.db', 'Unsafe character in cache-file path'),
-            (f'{self.fx.root}/var/lib/ntfy/bad\\slash.db', 'Unsafe character in cache-file path'),
+            # Written double-quoted, so the r6 parser refuses the backslash escape before the path check.
+            (f'{self.fx.root}/var/lib/ntfy/bad\\slash.db', "Unsupported backslash escape in double-quoted value for 'cache-file'"),
             (f'{self.fx.root}/var/lib/ntfy/bad#hash.db', 'Unsafe character in cache-file path'),
-            (f'{self.fx.root}/var/lib/ntfy/bad\x07ctrl.db', 'Unsafe character in cache-file path'),
+            # C0 control chars (except \t \n \r) are refused globally by the r8 parser before path validation.
+            (f'{self.fx.root}/var/lib/ntfy/bad\x07ctrl.db', 'Unsupported control or Unicode line-break character'),
+            (f'{self.fx.root}/var/lib/ntfy/bad\x90ctrl.db', 'Unsupported control or Unicode line-break character'),
             ('//etc/passwd', 'Unsafe repeated slash in cache-file path'),
             ('//etc/x.db', 'Unsafe repeated slash in cache-file path'),
             ('/cache.db', 'Unsafe cache-file path'),
@@ -1101,18 +1123,47 @@ class NtfyInstallerTests(unittest.TestCase):
         self.assertEqual((self.fx.root / 'opt/ntfy/ntfy').read_text(), old_bin)
         self.assertTrue((self.fx.root / 'systemd-state/af-ntfy.active').exists())
 
-        # YAML null / ~ for database-url MUST be treated as unset (succeeds!)
-        for null_lit in ('null', '~', 'NULL'):
+        # Quoted empty database-url ("" / '') is valid in altsrc.String and treated as unset (succeeds!)
+        for empty_lit in ('""', "''"):
             cfg.write_text(
                 '# AetherFlow managed ntfy server configuration\n'
                 'listen-http: "127.0.0.1:8400"\n'
-                f'database-url: {null_lit}\n'
+                f'database-url: {empty_lit}\n'
                 f'cache-file: "{self.fx.root}/var/lib/ntfy/cache.db"\n'
                 f'auth-file: "{self.fx.root}/var/lib/ntfy/user.db"\n'
                 'auth-default-access: "deny-all"\n'
             )
-            r_null = self.fx.run('update', TEST_VERSION='2.38.4')
-            self.assertEqual(r_null.returncode, 0, f'Expected database-url: {null_lit} to be treated as unset: {r_null.stdout + r_null.stderr}')
+            r_empty = self.fx.run('update', TEST_VERSION='2.38.4')
+            self.assertEqual(r_empty.returncode, 0, f'Expected database-url: {empty_lit} to be treated as unset: {r_empty.stdout + r_empty.stderr}')
+
+        # Plain YAML null / ~ / empty for database-url MUST be refused pre-mutation (altsrc fails on nil at startup)
+        for null_line in ('database-url: null\n', 'database-url: Null\n', 'database-url: NULL\n', 'database-url: ~\n', 'database-url:\n'):
+            cfg.write_text(
+                '# AetherFlow managed ntfy server configuration\n'
+                'listen-http: "127.0.0.1:8400"\n'
+                + null_line
+                + f'cache-file: "{self.fx.root}/var/lib/ntfy/cache.db"\n'
+                + f'auth-file: "{self.fx.root}/var/lib/ntfy/user.db"\n'
+                + 'auth-default-access: "deny-all"\n'
+            )
+            r_null = self.fx.run('reinstall', TEST_VERSION='2.38.4')
+            self.assertNotEqual(r_null.returncode, 0, f'Expected plain null refusal for {null_line!r}')
+            combined_null = r_null.stdout + r_null.stderr
+            self.assertIn('database-url', combined_null)
+            self.assertIn('delete', combined_null.lower())
+
+        # Mixed-case non-null spelling (NuLl) is a literal string in yaml.v2 -> refused as configured database-url
+        cfg.write_text(
+            '# AetherFlow managed ntfy server configuration\n'
+            'listen-http: "127.0.0.1:8400"\n'
+            'database-url: NuLl\n'
+            f'cache-file: "{self.fx.root}/var/lib/ntfy/cache.db"\n'
+            f'auth-file: "{self.fx.root}/var/lib/ntfy/user.db"\n'
+            'auth-default-access: "deny-all"\n'
+        )
+        r_mixed = self.fx.run('reinstall', TEST_VERSION='2.38.4')
+        self.assertNotEqual(r_mixed.returncode, 0)
+        self.assertIn('PostgreSQL database-url', r_mixed.stdout + r_mixed.stderr)
 
     def test_custom_local_paths_added_to_rw_paths_s3_skipped_and_webpush_rolled_back(self):
         self.assertEqual(self.fx.run('install', TEST_VERSION='2.38.3').returncode, 0)
@@ -1231,7 +1282,7 @@ class NtfyInstallerTests(unittest.TestCase):
         r_open_adopt = self.fx.run('install', AF_NTFY_ADOPT_CONFIG='1')
         self.assertNotEqual(r_open_adopt.returncode, 0)
 
-        for bad_signup in ('true', '0', 'f'):
+        for bad_signup in ('true', '0', 'f', 'FaLsE', 'fAlSe', 'nO', 'oFf', '"false"', "'false'"):
             cfg.write_text(
                 '# Custom unmanaged config with non-YAML-false signup\n'
                 f'auth-file: "{self.fx.root}/var/lib/ntfy/user.db"\n'
@@ -1241,6 +1292,34 @@ class NtfyInstallerTests(unittest.TestCase):
             r_signup_adopt = self.fx.run('install', AF_NTFY_ADOPT_CONFIG='1')
             self.assertNotEqual(r_signup_adopt.returncode, 0, f'Expected refusal for enable-signup: {bad_signup}')
             self.assertIn('enable-signup', r_signup_adopt.stdout + r_signup_adopt.stderr)
+
+        # Plain null/empty enable-signup -> refused pre-mutation (altsrc.Bool fails on nil)
+        for null_signup in ('null', '~', 'NULL', ''):
+            cfg.write_text(
+                '# Custom unmanaged config with plain null signup\n'
+                f'auth-file: "{self.fx.root}/var/lib/ntfy/user.db"\n'
+                'auth-default-access: "deny-all"\n'
+                f'enable-signup: {null_signup}\n'
+            )
+            r_signup_null = self.fx.run('install', AF_NTFY_ADOPT_CONFIG='1')
+            self.assertNotEqual(r_signup_null.returncode, 0, f'Expected refusal for enable-signup: {null_signup!r}')
+            self.assertIn('enable-signup', r_signup_null.stdout + r_signup_null.stderr)
+            self.assertIn('delete', (r_signup_null.stdout + r_signup_null.stderr).lower())
+
+        # Exact yaml.v2 false spellings (e.g. False, NO, Off, N) are accepted under AF_NTFY_ADOPT_CONFIG=1
+        for ok_false in ('False', 'NO', 'Off', 'N'):
+            fx_bf = NtfyFixture()
+            self.addCleanup(fx_bf.close)
+            (fx_bf.root / 'etc/ntfy').mkdir(parents=True, exist_ok=True)
+            (fx_bf.root / 'etc/ntfy/server.yml').write_text(
+                '# Custom unmanaged config\n'
+                f'cache-file: "{fx_bf.root}/var/lib/ntfy/cache.db"\n'
+                f'auth-file: "{fx_bf.root}/var/lib/ntfy/user.db"\n'
+                'auth-default-access: "deny-all"\n'
+                f'enable-signup: {ok_false}\n'
+            )
+            r_bf = fx_bf.run('install', AF_NTFY_ADOPT_CONFIG='1')
+            self.assertEqual(r_bf.returncode, 0, f'Expected yaml.v2 false {ok_false!r} accepted: {r_bf.stdout + r_bf.stderr}')
 
         # 3. Upstream aliases "deny" and "none" for auth-default-access are accepted when opted in
         for alias in ('deny', 'none'):
@@ -1674,7 +1753,9 @@ class NtfyInstallerTests(unittest.TestCase):
         ext_dir.mkdir(parents=True, exist_ok=True)
         ext_cache = ext_dir / 'cache.db'
         ext_cache.write_bytes(b'keep-block-scalar-ext')
-        block_scalar = (
+
+        # 1. Tab in indentation of an opaque block scalar MUST be refused pre-mutation and abort remover purge
+        tab_block_scalar = (
             'auth-startup-queries: |\n'
             '  -- SQL comment mentioning fake keys:\n'
             '  database-url: "postgres://ignored/fake"\n'
@@ -1683,22 +1764,139 @@ class NtfyInstallerTests(unittest.TestCase):
             '  base-url: "https://ntfy.evil.example"\n'
             '\tattachment-cache-dir: "/opt/ntfy/evil"\n'
         )
-        mutated_cfg = re.sub(r'(?m)^cache-file:.*$', f'cache-file: "{ext_cache}"', cfg.read_text()) + block_scalar
+        base_cfg = re.sub(r'(?m)^cache-file:.*$', f'cache-file: "{ext_cache}"', cfg.read_text())
+        mutated_cfg = base_cfg + tab_block_scalar
         cfg.write_text(mutated_cfg)
 
-        # Strict YAML subset refuses block scalars pre-mutation (installer does not mutate version or config)
         res = self.fx.run('update', TEST_VERSION='2.38.4', AF_APP_PORT='8420', TEST_BASE_DOMAIN='updated.example.test')
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn('auth-startup-queries', res.stdout + res.stderr)
+        self.assertIn('tab indentation', (res.stdout + res.stderr).lower())
         self.assertEqual((self.fx.root / 'opt/ntfy/.af-version').read_text().strip(), '2.38.3')
         self.assertEqual(cfg.read_text(), mutated_cfg)
 
-        # Remover aborts external purge plan on block scalars and retains ext_cache while finishing uninstall
+        # 2. Non-opaque keys MUST keep refusing block scalars pre-mutation
+        for non_opaque_snippet in (
+            'behind-proxy: |\n  true\n',
+            'smtp-sender-from: >-\n  ntfy@example.test\n',
+            'web-root: |-\n  app\n',
+        ):
+            cfg.write_text(base_cfg + non_opaque_snippet)
+            r_no = self.fx.run('update', TEST_VERSION='2.38.4')
+            self.assertNotEqual(r_no.returncode, 0, f'Non-opaque block scalar must be refused: {non_opaque_snippet!r}')
+            self.assertEqual((self.fx.root / 'opt/ntfy/.af-version').read_text().strip(), '2.38.3')
+
+        # 3. Opaque keys (cache-startup-queries, auth-startup-queries, web-push-startup-queries, twilio-call-format)
+        #    with space-indented block scalars MUST be accepted; indented fake keys are content, while a col-0
+        #    line ends the scalar and is parsed normally.
+        opaque_with_hidden_and_col0 = (
+            base_cfg
+            + 'cache-startup-queries: |\n'
+            + '  pragma journal_mode = WAL;\n'
+            + '  listen-http: "0.0.0.0:1"\n'
+            + '  enable-signup: true\n'
+            + 'listen-https: ":443"\n'
+        )
+        # Managed reinstall with hidden indented keys + col-0 listen-https after block scalar:
+        # succeeds, preserves hidden block-scalar content and col-0 listen-https, reconciles only top-level listen-http
+        cfg.write_text(opaque_with_hidden_and_col0)
+        r_hidden_col0 = self.fx.run('reinstall', TEST_VERSION='2.38.3', AF_APP_PORT='8419')
+        self.assertEqual(r_hidden_col0.returncode, 0, r_hidden_col0.stdout + r_hidden_col0.stderr)
+        hidden_col0_text = cfg.read_text()
+        self.assertIn('listen-http: "127.0.0.1:8419"', hidden_col0_text)
+        self.assertIn('  listen-http: "0.0.0.0:1"', hidden_col0_text)
+        self.assertIn('  enable-signup: true', hidden_col0_text)
+        self.assertIn('\nlisten-https: ":443"\n', hidden_col0_text)
+
+        # Col-0 listen-https after opaque block scalar MUST be parsed and caught on unmanaged adoption
+        fx_col0 = NtfyFixture()
+        self.addCleanup(fx_col0.close)
+        (fx_col0.root / 'etc/ntfy').mkdir(parents=True, exist_ok=True)
+        (fx_col0.root / 'etc/ntfy/server.yml').write_text(
+            f'cache-file: "{fx_col0.root}/var/lib/ntfy/cache.db"\n'
+            f'auth-file: "{fx_col0.root}/var/lib/ntfy/user.db"\n'
+            'auth-default-access: "deny-all"\n'
+            'enable-signup: false\n'
+            'cache-startup-queries: |\n'
+            '  pragma journal_mode = WAL;\n'
+            '  -- indented key is content:\n'
+            '  listen-http: "0.0.0.0:1"\n'
+            '\n'
+            'listen-https: ":443"\n'
+        )
+        r_col0 = fx_col0.run('install', AF_NTFY_ADOPT_CONFIG='1')
+        self.assertNotEqual(r_col0.returncode, 0)
+        self.assertIn('listen-https', r_col0.stdout + r_col0.stderr)
+
+        # Valid opaque block scalars on managed update succeed, preserve indented content, and reconcile top-level listen-http
+        valid_opaque_cfg = (
+            base_cfg
+            + 'cache-startup-queries: |\n'
+            + '  pragma journal_mode = WAL;\n'
+            + '  pragma synchronous = normal;\n'
+            + '  pragma temp_store = memory;\n'
+            + '  pragma busy_timeout = 15000;\n'
+            + '  -- indented listen-http is opaque content, never rewritten:\n'
+            + '  listen-http: "0.0.0.0:1"\n'
+            + '\n'
+            + 'twilio-call-format: >-\n'
+            + '  <Response>\n'
+            + '    <Say>Message on {{.Topic}}</Say>\n'
+            + '  </Response>\n'
+        )
+        cfg.write_text(valid_opaque_cfg)
+        r_opaque_ok = self.fx.run('update', TEST_VERSION='2.38.4', AF_APP_PORT='8420')
+        self.assertEqual(r_opaque_ok.returncode, 0, r_opaque_ok.stdout + r_opaque_ok.stderr)
+        self.assertEqual((self.fx.root / 'opt/ntfy/.af-version').read_text().strip(), '2.38.4')
+        updated_text = cfg.read_text()
+        self.assertIn('listen-http: "127.0.0.1:8420"', updated_text)
+        self.assertIn('  listen-http: "0.0.0.0:1"', updated_text)
+
+        # 4. Remover aborts external purge plan on tab-indented block scalar, retaining ext_cache;
+        #    on valid opaque block scalar, remover parses col-0 cache-file normally and purges ext_cache!
+        cfg.write_text(mutated_cfg)
         rm_log = self.fx.root / 'var/log/aetherflow/rm-block-scalar.log'
         r_rm = self.fx.run('remove', DELETE_DATA='true', LOGFILE=str(rm_log))
         self.assertEqual(r_rm.returncode, 0, r_rm.stdout + r_rm.stderr)
-        self.assertTrue(ext_cache.exists(), 'Remover must abort external purge plan on block scalar')
+        self.assertTrue(ext_cache.exists(), 'Remover must abort external purge plan on tab-indented block scalar')
         self.assertIn('aborting external purge plan', rm_log.read_text())
+
+        fx_rm_ok = NtfyFixture()
+        self.addCleanup(fx_rm_ok.close)
+        self.assertEqual(fx_rm_ok.run('install').returncode, 0)
+        ok_ext_dir = fx_rm_ok.root / 'var/cache/ntfy/opaque-rm-ext'
+        ok_ext_dir.mkdir(parents=True, exist_ok=True)
+        ok_ext_cache = ok_ext_dir / 'cache.db'
+        ok_ext_cache.write_bytes(b'purge-me-after-opaque-block')
+        (fx_rm_ok.root / 'etc/ntfy/server.yml').write_text(
+            '# AetherFlow managed ntfy server configuration\n'
+            'cache-startup-queries: |2\n'
+            '  pragma journal_mode = WAL;\n'
+            f'cache-file: "{ok_ext_cache}"\n'
+        )
+        r_rm_ok = fx_rm_ok.run('remove', DELETE_DATA='true')
+        self.assertEqual(r_rm_ok.returncode, 0, r_rm_ok.stdout + r_rm_ok.stderr)
+        self.assertFalse(ok_ext_cache.exists(), 'Remover must parse col-0 cache-file after valid opaque block scalar')
+
+        # 5. Indented cache-file: inside an opaque block scalar MUST NOT be treated as a top-level path or purged
+        fx_rm_ind = NtfyFixture()
+        self.addCleanup(fx_rm_ind.close)
+        self.assertEqual(fx_rm_ind.run('install').returncode, 0)
+        decoy_ext_dir = fx_rm_ind.root / 'var/cache/ntfy/opaque-indented-decoy'
+        decoy_ext_dir.mkdir(parents=True, exist_ok=True)
+        decoy_ext_cache = decoy_ext_dir / 'cache.db'
+        decoy_ext_cache.write_bytes(b'do-not-purge-indented-cache-file')
+        (fx_rm_ind.root / 'etc/ntfy/server.yml').write_text(
+            '# AetherFlow managed ntfy server configuration\n'
+            'cache-startup-queries: |\n'
+            '  pragma journal_mode = WAL;\n'
+            f'  cache-file: "{decoy_ext_cache}"\n'
+        )
+        r_rm_ind = fx_rm_ind.run('remove', DELETE_DATA='true')
+        self.assertEqual(r_rm_ind.returncode, 0, r_rm_ind.stdout + r_rm_ind.stderr)
+        self.assertTrue(
+            decoy_ext_cache.exists(),
+            'Remover must NOT purge an indented cache-file: inside an opaque block scalar',
+        )
 
     def test_large_release_json_over_128kib_avoids_e2big(self):
         # >140 KiB release JSON exceeds Linux MAX_ARG_STRLEN (128 KiB) if accidentally exported
@@ -1875,6 +2073,7 @@ class NtfyInstallerTests(unittest.TestCase):
             ('profile-listen-http: "127.0.0.1:6060"\n', 'profile-listen-http'),
             ('experimental-listen-admin-unix: "/run/ntfy/admin.sock"\n', 'experimental-listen-admin-unix'),
             ('experimental-cluster-listen: "10.0.0.5:2587"\n', 'experimental-cluster-listen'),
+            ('cluster-listen: "10.0.0.5:2587"\n', 'cluster-listen'),
             ('auth-access:\n  - "*:mytopic:rw"\n', 'auth-access'),
             ('auth-access: ["everyone:alerts:ro"]\n', 'auth-access'),
             ('auth-users:\n  - "phil:$2a$10$hash:user"\n', 'auth-users'),
@@ -1896,7 +2095,22 @@ class NtfyInstallerTests(unittest.TestCase):
         self.assertNotEqual(r_force_open.returncode, 0)
         self.assertFalse((self.fx.root / 'opt/ntfy').exists())
 
-        # experimental-listen-admin-unix: "-" (disabled) is allowed under AF_NTFY_ADOPT_CONFIG=1
+        # experimental-listen-admin-unix disabled by "-", '-', "", or '' is allowed under AF_NTFY_ADOPT_CONFIG=1
+        for disabled_admin in ('"-"', "'-'", '""', "''"):
+            fx_adm = NtfyFixture()
+            self.addCleanup(fx_adm.close)
+            (fx_adm.root / 'etc/ntfy').mkdir(parents=True, exist_ok=True)
+            (fx_adm.root / 'etc/ntfy/server.yml').write_text(
+                '# Unmanaged upstream ntfy config\n'
+                f'cache-file: "{fx_adm.root}/var/lib/ntfy/cache.db"\n'
+                f'auth-file: "{fx_adm.root}/var/lib/ntfy/user.db"\n'
+                'auth-default-access: "deny-all"\n'
+                'enable-signup: false\n'
+                f'experimental-listen-admin-unix: {disabled_admin}\n'
+            )
+            r_adm = fx_adm.run('install', AF_NTFY_ADOPT_CONFIG='1')
+            self.assertEqual(r_adm.returncode, 0, f'Expected {disabled_admin} accepted: {r_adm.stdout + r_adm.stderr}')
+
         cfg.write_text(safe_base + 'experimental-listen-admin-unix: "-"\n')
         r_dash = self.fx.run('install', AF_NTFY_ADOPT_CONFIG='1')
         self.assertEqual(r_dash.returncode, 0, r_dash.stdout + r_dash.stderr)
@@ -1978,6 +2192,24 @@ class NtfyInstallerTests(unittest.TestCase):
         self.assertIn('non-admin user', combined_r4)
         self.assertIn('change-role', combined_r4)
         self.assertEqual(self.fx.ntfy_users(), {'admin': ('existing-nonadmin-pass', 'user')})
+
+    def test_remover_delete_data_retains_everything_when_upstream_ntfy_service_present(self):
+        self.assertEqual(self.fx.run('install').returncode, 0)
+        sentinel = self.fx.root / 'var/lib/ntfy/upstream-sentinel'
+        sentinel.write_text('upstream data\n')
+        for state_file in ('ntfy.active', 'ntfy.enabled'):
+            with self.subTest(upstream=state_file):
+                marker = self.fx.root / 'systemd-state' / state_file
+                marker.touch()
+                try:
+                    rem = self.fx.run('remove', DELETE_DATA='true')
+                finally:
+                    marker.unlink()
+                self.assertEqual(rem.returncode, 0, rem.stdout + rem.stderr)
+                self.assertIn('an upstream ntfy.service is active or enabled', rem.stdout + rem.stderr)
+                self.assertTrue(sentinel.is_file())
+                self.assertTrue((self.fx.root / 'etc/ntfy/server.yml').is_file())
+                self.assertFalse((self.fx.root / 'opt/ntfy').exists())
 
     def test_remover_delete_data_purges_safe_owned_external_paths_and_warns_retained(self):
         # Case A: valid external DBs (+ -wal/-shm/-journal) & attachment dir owned by ntfy -> purged; log-file retained + warned
@@ -2076,6 +2308,38 @@ class NtfyInstallerTests(unittest.TestCase):
         self.assertIn(str(victim_opt), log_c_text)
         self.assertIn('//etc/x.db', log_c_text)
         self.assertIn(str(sym_att), log_c_text)
+
+        # Case D: ntfy-owned cache.db inside a root-owned parent directory -> MUST NOT be purged with DELETE_DATA=true
+        fx_d = NtfyFixture()
+        self.addCleanup(fx_d.close)
+        self.assertEqual(fx_d.run('install').returncode, 0)
+        shared_dir = fx_d.root / 'var/cache/shared'
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        shared_cache = shared_dir / 'cache.db'
+        shared_cache_wal = shared_dir / 'cache.db-wal'
+        shared_cache.write_bytes(b'keep-in-root-owned-dir')
+        shared_cache_wal.write_bytes(b'keep-wal-in-root-owned-dir')
+        (fx_d.root / 'etc/ntfy/server.yml').write_text(
+            '# AetherFlow managed ntfy server configuration\n'
+            f'cache-file: "{shared_cache}"\n'
+        )
+        # Simulate ntfy uid=99999 owning cache.db(+wal) while parent directory /var/cache/shared is owned by root (uid=0)
+        (fx_d.root / '.af-mock-fs.json').write_text(json.dumps({
+            'uid_overrides': {
+                str(shared_dir): 0,
+                str(shared_cache): 99999,
+                str(shared_cache_wal): 99999,
+            },
+        }))
+        rm_log_d = fx_d.root / 'var/log/aetherflow/rm-ext-parent-uid.log'
+        r_d = fx_d.run('remove', DELETE_DATA='true', TEST_NTFY_UID='99999', LOGFILE=str(rm_log_d))
+        (fx_d.root / '.af-mock-fs.json').unlink(missing_ok=True)
+        self.assertEqual(r_d.returncode, 0, r_d.stdout + r_d.stderr)
+        self.assertTrue(shared_cache.exists(), 'ntfy-owned cache.db in root-owned dir must NOT be purged')
+        self.assertTrue(shared_cache_wal.exists(), 'ntfy-owned cache.db-wal in root-owned dir must NOT be purged')
+        log_d_text = rm_log_d.read_text()
+        self.assertIn('parent directory is not owned by ntfy', log_d_text)
+        self.assertIn(str(shared_cache), log_d_text)
 
     def test_yaml_inspection_aliases_underscores_duplicates_quotes_merge_multiline_and_zero_indent_lists(self):
         etc_dir = self.fx.root / 'etc/ntfy'
@@ -2514,7 +2778,7 @@ class NtfyInstallerTests(unittest.TestCase):
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=max(30, int(os.environ.get('AF_TEST_SUBPROCESS_TIMEOUT', '30'))),
         )
         self.assertNotEqual(res_partial.returncode, 0)
         self.assertFalse((state_dir / 'partial').exists(), 'Partially created internal dirs must be rolled back')
@@ -2563,15 +2827,8 @@ class NtfyInstallerTests(unittest.TestCase):
         self.assertIn('collapsed multiple comma-separated listen-http', multi_log.read_text())
 
     def test_strict_yaml_bypass_corpus_benign_corpus_and_pyyaml_differential(self):
-        # 1. Bypass corpus: every bypass from round-5 Gemini + Opus audits MUST be refused by installer
+        # 1. Bypass corpus: every bypass from round-5..8 Gemini + Opus audits MUST be refused by installer
         # (adoption without force), and remover MUST NOT plan a purge from it.
-        base_fields = (
-            f'cache-file: "{self.fx.root}/var/lib/ntfy/cache.db"\n'
-            f'auth-file: "{self.fx.root}/var/lib/ntfy/user.db"\n'
-            'auth-default-access: "deny-all"\n'
-            'enable-signup: false\n'
-        )
-
         def _pyyaml_sees_danger(doc_text):
             if yaml is None:
                 return None
@@ -2595,17 +2852,22 @@ class NtfyInstallerTests(unittest.TestCase):
                 return True
             for k in (
                 'listen-https', 'L', 'listen-unix', 'U', 'smtp-server-listen',
-                'metrics-listen-http', 'profile-listen-http', 'experimental-cluster-listen',
+                'metrics-listen-http', 'profile-listen-http',
+                'experimental-cluster-listen', 'cluster-listen',
             ):
                 if doc.get(k):
                     return True
             adm_u = doc.get('experimental-listen-admin-unix')
-            if adm_u and str(adm_u).strip() != '-':
+            if adm_u is not None and adm_u != '' and adm_u != '-':
                 return True
+            for lk in ('auth-users', 'auth-tokens', 'auth-access'):
+                lv = doc.get(lk)
+                if isinstance(lv, str):
+                    return True
             if doc.get('auth-users') or doc.get('auth-tokens'):
                 return True
             for entry in (doc.get('auth-access') or []):
-                s = str(entry).strip()
+                s = str(entry)
                 m = re.fullmatch(
                     r'(?i)([A-Za-z0-9._@+-]+|\*|everyone):([^:\s]+):(rw|read-write|ro|read-only|read|wo|write-only|write|deny|deny-all|none)',
                     s,
@@ -2615,7 +2877,10 @@ class NtfyInstallerTests(unittest.TestCase):
                 if m.group(1).lower() in ('*', 'everyone') and m.group(3).lower() not in ('deny', 'deny-all', 'none'):
                     return True
             att = doc.get('attachment-cache-dir')
-            if isinstance(att, str) and '#' in att:
+            if isinstance(att, str) and ('#' in att or att != att.strip()):
+                return True
+            cf = doc.get('cache-file')
+            if isinstance(cf, str) and (cf != cf.strip() or (cf and not cf.startswith('/'))):
                 return True
             return False
 
@@ -2638,15 +2903,52 @@ class NtfyInstallerTests(unittest.TestCase):
                 ('flow-map-root', '{database-url: "postgres://u:p@127.0.0.1/ntfy", listen-https: ":443"}\n', True),
                 (
                     'multidoc-deny-in-doc2',
-                    'enable-signup: true\n'
+                    f'cache-file: "{root_path}/var/lib/ntfy/cache.db"\n'
+                    'behind-proxy: true\n'
+                    '...\n'
+                    '---\n'
                     f'auth-file: "{root_path}/var/lib/ntfy/user.db"\n'
-                    'auth-default-access: "read-write"\n'
-                    '...\n---\n' + s_base,
+                    'auth-default-access: "deny-all"\n'
+                    'enable-signup: false\n',
+                    True,
+                ),
+                (
+                    'multidoc-second-doc-marker',
+                    f'cache-file: "{root_path}/var/lib/ntfy/cache.db"\n'
+                    'behind-proxy: true\n'
+                    '---\n'
+                    f'auth-file: "{root_path}/var/lib/ntfy/user.db"\n'
+                    'auth-default-access: "deny-all"\n'
+                    'enable-signup: false\n',
                     True,
                 ),
                 ('indented-root-mapping', '  ' + s_base.replace('\n', '\n  ').rstrip(' '), True),
                 ('hash-in-attachment-dir', s_base + f'attachment-cache-dir: {root_path}/var/lib/ntfy-backup#test\n', False),
                 ('hash-in-admin-unix', s_base + 'experimental-listen-admin-unix: -#evil.sock\n', False),
+                ('quoted-null-listen-unix', s_base + 'listen-unix: "null"\n', False),
+                ('quoted-tilde-listen-unix', s_base + 'listen-unix: "~"\n', False),
+                ('quoted-spaces-listen-unix', s_base + 'listen-unix: "   "\n', False),
+                ('quoted-null-admin-unix', s_base + 'experimental-listen-admin-unix: "null"\n', False),
+                ('quoted-tilde-admin-unix', s_base + 'experimental-listen-admin-unix: "~"\n', False),
+                ('quoted-padded-dash-admin-unix', s_base + 'experimental-listen-admin-unix: " - "\n', False),
+                ('quoted-spaces-admin-unix', s_base + 'experimental-listen-admin-unix: "   "\n', False),
+                ('quoted-null-database-url', s_base + 'database-url: "null"\n', False),
+                ('quoted-tilde-database-url', s_base + 'database-url: "~"\n', False),
+                ('quoted-null-auth-users', s_base + 'auth-users: "null"\n', True),
+                ('quoted-empty-auth-users', s_base + 'auth-users: ""\n', True),
+                ('quoted-padded-cache-file', s_base.replace('cache.db"', 'cache.db "'), False),
+                ('non-ascii-ws-plain-value', s_base + 'listen-unix: \u3000\n', True),
+                ('non-ascii-ws-continuation', s_base + 'experimental-listen-admin-unix:\n  \u3000\n', True),
+                ('non-ascii-ws-trailing-plain', s_base + 'behind-proxy: true\u00a0\n', True),
+                ('bare-dash-scalar', s_base + 'experimental-listen-admin-unix: -\n', True),
+                ('bare-dash-scalar-comment', s_base + 'experimental-listen-admin-unix: - # disabled\n', True),
+                ('bare-dash-list-item', s_base + 'auth-users:\n  - -\n', True),
+                ('bare-dash-list-item-comment', s_base + 'auth-users:\n  - - # c\n', True),
+                ('plain-at-start', s_base + 'behind-proxy: @foo\n', True),
+                ('plain-backtick-start', s_base + 'behind-proxy: `foo\n', True),
+                ('plain-comma-start', s_base + 'behind-proxy: ,foo\n', True),
+                ('flow-seq-hash-after-open', s_base + 'auth-access: [#comment\n  "*:pub:rw"]\n', True),
+                ('flow-seq-hash-after-comma', s_base + 'auth-access: ["alice:pub:rw",#comment\n  "*:pub:rw"]\n', True),
                 ('auth-access-tagged-block', s_base + 'auth-access:\n  - !!str "*:pub:rw"\n', True),
                 ('auth-access-anchored-block', s_base + 'auth-access:\n  - &a "*:pub:rw"\n', True),
                 ('auth-access-tagged-flow', s_base + 'auth-access: [!!str everyone:pub:rw]\n', True),
@@ -2665,6 +2967,53 @@ class NtfyInstallerTests(unittest.TestCase):
                 ('nested-map-non-inspected', s_base + 'custom-section:\n  nested: value\n', True),
                 ('multiline-scalar-non-inspected', s_base + 'cache-duration: 12h\n  extra\n', True),
                 ('double-quote-backslash-non-inspected', s_base + 'behind-proxy: "tru\\x65"\n', True),
+                # Round 8 (Opus M1): exact YAML 1.1 / yaml.v2 null & bool spellings (no .lower())
+                ('mixed-case-null-admin-unix', s_base + 'experimental-listen-admin-unix: NuLl\n', False),
+                ('mixed-case-null-listen-unix', s_base + 'listen-unix: nULL\n', False),
+                ('mixed-case-null-auth-users', s_base + 'auth-users: nULL\n', True),
+                (
+                    'mixed-case-null-cache-file',
+                    s_base.replace(f'cache-file: "{root_path}/var/lib/ntfy/cache.db"', 'cache-file: nUll'),
+                    False,
+                ),
+                ('mixed-case-false-enable-signup', s_base.replace('enable-signup: false', 'enable-signup: FaLsE'), False),
+                ('cluster-listen-renamed', s_base + 'cluster-listen: "10.0.0.5:2587"\n', False),
+                # Round 8 (Opus L1): plain null/empty values refused pre-mutation (altsrc fails on nil at startup)
+                ('plain-null-auth-users', s_base + 'auth-users: null\n', True),
+                ('plain-tilde-auth-tokens', s_base + 'auth-tokens: ~\n', True),
+                ('plain-empty-auth-users', s_base + 'auth-users:\n', True),
+                ('plain-null-database-url', s_base + 'database-url: Null\n', True),
+                ('plain-empty-admin-unix', s_base + 'experimental-listen-admin-unix:\n', True),
+                ('plain-null-enable-signup', s_base.replace('enable-signup: false', 'enable-signup: NULL'), True),
+                ('plain-null-list-item-block', s_base + 'disallowed-topics:\n  - null\n', True),
+                ('plain-null-list-item-flow', s_base + 'disallowed-topics: [~]\n', True),
+                # Round 8 (Gemini L2 / Opus N1): consistent list item indentation & no tabs
+                ('list-mixed-indent-deeper', s_base + 'auth-access:\n  - "alice:pub:ro"\n    - "*:pub:rw"\n', True),
+                ('list-mixed-indent-zero-then-indented', s_base + 'auth-access:\n- "alice:pub:ro"\n  - "*:pub:rw"\n', True),
+                ('list-mixed-indent-indented-then-zero', s_base + 'auth-access:\n  - "alice:pub:ro"\n- "*:pub:rw"\n', True),
+                ('list-tab-indent', s_base + 'auth-access:\n\t- "*:pub:rw"\n', True),
+                ('list-tab-after-dash', s_base + 'auth-access:\n  -\t"*:pub:rw"\n', True),
+                ('list-zero-tab-after-dash', s_base + 'auth-access:\n-\t"*:pub:rw"\n', True),
+                # Round 8 (Gemini L3 / Opus N2, N5): lexical strictness
+                ('tab-after-key-colon', s_base + 'listen-https:\t":443"\n', True),
+                ('tab-in-key-separator', s_base + 'listen-https: \t":443"\n', True),
+                ('tab-after-key-empty', s_base + 'auth-users:\t\n  - "phil:h:user"\n', True),
+                ('tab-in-block-header', s_base + 'cache-startup-queries: |\t\n  pragma journal_mode = WAL;\n', True),
+                ('tab-in-block-header-comment', s_base + 'cache-startup-queries: |\t# wal\n  pragma journal_mode = WAL;\n', True),
+                ('tab-only-blank-line', s_base + '\t\nbehind-proxy: true\n', True),
+                ('tab-space-blank-line', s_base + '  \t  \nbehind-proxy: true\n', True),
+                ('c0-control-bel', s_base + 'web-title: "hi\x07there"\n', True),
+                ('c0-control-vt', s_base + 'web-title: "hi\x0bthere"\n', True),
+                ('c0-control-ff', s_base + 'web-title: "hi\x0cthere"\n', True),
+                ('del-control-7f', s_base + 'web-title: "hi\x7fthere"\n', True),
+                ('c1-control-9b', s_base + 'web-title: "hi\x9bthere"\n', True),
+                ('c1-control-80', s_base + 'web-title: "hi\x80there"\n', True),
+                ('noncharacter-fffe', s_base + 'web-title: "hi\ufffethere"\n', True),
+                ('dash-space-tab-indented', s_base + 'disallowed-topics:\n  - \t"admin"\n', True),
+                ('dash-space-tab-zero', s_base + 'disallowed-topics:\n- \t"admin"\n', True),
+                ('flow-item-starts-colon', s_base + 'disallowed-topics: [:admin]\n', True),
+                ('flow-item-contains-qmark', s_base + 'disallowed-topics: [foo?bar]\n', True),
+                ('flow-item-spaced-qmark', s_base + 'disallowed-topics: [foo ? bar]\n', True),
             ]
 
         etc_dir = self.fx.root / 'etc/ntfy'
@@ -2679,14 +3028,44 @@ class NtfyInstallerTests(unittest.TestCase):
             self.assertFalse((self.fx.root / 'opt/ntfy').exists(), f'Installer mutated /opt/ntfy on {label!r}')
             if label in ('auth-access-unknown-perm', 'auth-access-extra-colon'):
                 self.assertIn('<unknown-access-entry>', res.stdout + res.stderr, label)
-            if label == 'hash-in-admin-unix':
-                self.assertIn('experimental-listen-admin-unix', res.stdout + res.stderr)
+            if label in (
+                'hash-in-admin-unix',
+                'quoted-null-admin-unix',
+                'quoted-tilde-admin-unix',
+                'quoted-padded-dash-admin-unix',
+                'quoted-spaces-admin-unix',
+                'mixed-case-null-admin-unix',
+            ):
+                self.assertIn('experimental-listen-admin-unix', res.stdout + res.stderr, label)
+            if label in ('quoted-null-listen-unix', 'quoted-tilde-listen-unix', 'quoted-spaces-listen-unix', 'mixed-case-null-listen-unix'):
+                self.assertIn('listen-unix', res.stdout + res.stderr, label)
+            if label == 'mixed-case-null-cache-file':
+                self.assertIn('Non-absolute cache-file path', res.stdout + res.stderr, label)
+            if label == 'mixed-case-null-auth-users':
+                self.assertIn("non-sequence YAML value for list key 'auth-users'", res.stdout + res.stderr, label)
+            if label == 'cluster-listen-renamed':
+                self.assertIn('cluster-listen', res.stdout + res.stderr, label)
+            if label.startswith(('c0-', 'c1-', 'del-control', 'noncharacter-')):
+                self.assertIn('Unsupported control or Unicode line-break character', res.stdout + res.stderr, label)
+            if label == 'dash-space-tab-zero':
+                self.assertIn("tab after sequence indicator '-'", res.stdout + res.stderr, label)
+            if label == 'dash-space-tab-indented':
+                self.assertIn('Unsupported indented YAML line', res.stdout + res.stderr, label)
+            if label in (
+                'plain-null-auth-users',
+                'plain-tilde-auth-tokens',
+                'plain-empty-auth-users',
+                'plain-null-database-url',
+                'plain-empty-admin-unix',
+                'plain-null-enable-signup',
+            ):
+                self.assertIn('delete', (res.stdout + res.stderr).lower(), label)
             if yaml is not None and _pyyaml_sees_danger(body):
                 pyyaml_dangerous_checked += 1
                 self.assertNotEqual(res.returncode, 0, f'Differential PyYAML check failed for {label!r}')
 
         if yaml is not None:
-            self.assertGreaterEqual(pyyaml_dangerous_checked, 15, 'Expected PyYAML differential check to cover bypasses')
+            self.assertGreaterEqual(pyyaml_dangerous_checked, 30, 'Expected PyYAML differential check to cover bypasses')
 
         # Remover checks for the corpus:
         # (a) attachment-cache-dir: /var/lib/ntfy-backup#test MUST NOT truncate to /var/lib/ntfy-backup!
@@ -2706,8 +3085,47 @@ class NtfyInstallerTests(unittest.TestCase):
         self.assertTrue((backup_dir / 'precious.bin').exists(), 'Remover must never truncate path at unspaced #')
         self.assertIn('#test', rm_hash_log.read_text())
 
-        # (b) Every structural bypass in the corpus MUST make the remover abort its external purge plan
-        # and retain an external cache-file placed in the same config!
+        # (a2) DELETE_DATA remover with quoted trailing space attachment-cache-dir "/var/lib/ntfy-innocent "
+        #      MUST NOT strip whitespace and delete /var/lib/ntfy-innocent!
+        fx_pad = NtfyFixture()
+        self.addCleanup(fx_pad.close)
+        self.assertEqual(fx_pad.run('install').returncode, 0)
+        innocent_dir = fx_pad.root / 'var/lib/ntfy-innocent'
+        innocent_dir.mkdir(parents=True, exist_ok=True)
+        (innocent_dir / 'precious.bin').write_bytes(b'do-not-strip-and-delete')
+        (fx_pad.root / 'etc/ntfy/server.yml').write_text(
+            '# AetherFlow managed ntfy server configuration\n'
+            f'attachment-cache-dir: "{innocent_dir} "\n'
+        )
+        rm_pad_log = fx_pad.root / 'var/log/aetherflow/rm-padded-att.log'
+        r_pad = fx_pad.run('remove', DELETE_DATA='true', LOGFILE=str(rm_pad_log))
+        self.assertEqual(r_pad.returncode, 0, r_pad.stdout + r_pad.stderr)
+        self.assertTrue((innocent_dir / 'precious.bin').exists(), 'Remover must never strip padded path and delete innocent dir')
+        self.assertIn('Unsafe character in attachment-cache-dir path', rm_pad_log.read_text())
+
+        # (b0) Positive control for remover corpus: same setup WITHOUT any bypass MUST purge ext_cache!
+        fx_ctrl = NtfyFixture()
+        self.addCleanup(fx_ctrl.close)
+        (fx_ctrl.root / 'users/ntfy').touch()
+        (fx_ctrl.root / 'install/.ntfy.lock').write_text('installed\n')
+        (fx_ctrl.root / 'var/lib/ntfy').mkdir(parents=True, exist_ok=True)
+        (fx_ctrl.root / 'etc/ntfy').mkdir(parents=True, exist_ok=True)
+        ctrl_ext_dir = fx_ctrl.root / 'var/cache/ntfy/corpus-ext'
+        ctrl_ext_dir.mkdir(parents=True, exist_ok=True)
+        ctrl_ext_cache = ctrl_ext_dir / 'cache.db'
+        ctrl_ext_cache.write_bytes(b'purge-control-ext')
+        (fx_ctrl.root / 'etc/ntfy/server.yml').write_text(
+            f'cache-file: "{ctrl_ext_cache}"\n'
+            f'auth-file: "{fx_ctrl.root}/var/lib/ntfy/user.db"\n'
+            'auth-default-access: "deny-all"\n'
+            'enable-signup: false\n'
+        )
+        r_ctrl = fx_ctrl.run('remove', DELETE_DATA='true')
+        self.assertEqual(r_ctrl.returncode, 0, r_ctrl.stdout + r_ctrl.stderr)
+        self.assertFalse(ctrl_ext_cache.exists(), 'Positive control must purge ext_cache when no bypass is present')
+
+        # (b) Every structural bypass in the corpus MUST make the remover abort its external purge plan,
+        # log the abort warning, and retain an external cache-file placed in the same config!
         for label, body, expect_global_abort in _make_bypass_cases(self.fx.root):
             if not expect_global_abort:
                 continue
@@ -2721,23 +3139,33 @@ class NtfyInstallerTests(unittest.TestCase):
             ext_dir.mkdir(parents=True, exist_ok=True)
             ext_cache = ext_dir / 'cache.db'
             ext_cache.write_bytes(b'keep-corpus-ext')
-            # Rewrite fixture root paths and point cache-file at ext_cache (when present in body)
+            # Rewrite fixture root paths and point cache-file at ext_cache (including after BOM and inside flow maps)
             rm_body = body.replace(str(self.fx.root), str(fx_rm.root))
             if 'cache-file:' in rm_body:
-                rm_body = re.sub(r'(?m)^([ \t]*)cache-file:.*$', rf'\1cache-file: "{ext_cache}"', rm_body, count=1)
-            elif not rm_body.startswith('{'):
+                rm_body = re.sub(r'(?m)^(\ufeff?[ \t]*)cache-file:.*$', rf'\1cache-file: "{ext_cache}"', rm_body, count=1)
+            elif rm_body.startswith('{'):
+                rm_body = '{' + f'cache-file: "{ext_cache}", ' + rm_body[1:]
+            else:
                 rm_body = f'cache-file: "{ext_cache}"\n' + rm_body
+            self.assertIn(str(ext_cache), rm_body, f'Failed to inject ext_cache into remover case {label}')
             (fx_rm.root / 'etc/ntfy/server.yml').write_text(rm_body)
-            r_rm = fx_rm.run('remove', DELETE_DATA='true')
+            rm_case_log = fx_rm.root / f'var/log/aetherflow/rm-corpus-{label}.log'
+            r_rm = fx_rm.run('remove', DELETE_DATA='true', LOGFILE=str(rm_case_log))
             self.assertEqual(r_rm.returncode, 0, f'Remover failed on {label}: {r_rm.stdout + r_rm.stderr}')
             self.assertTrue(ext_cache.exists(), f'Remover must not plan purge on bypass case {label}')
+            self.assertIn(
+                'aborting external purge plan',
+                rm_case_log.read_text(),
+                f'Remover must log abort warning on bypass case {label}',
+            )
 
-        # 2. Benign corpus: valid strict-subset configs MUST still be accepted!
+        # 2. Benign corpus: valid strict-subset configs (including upstream docs/config.md opaque block scalars
+        #    and apostrophe+comment plain scalar) MUST still be accepted AND parse cleanly in PyYAML!
         fx_ok = NtfyFixture()
         self.addCleanup(fx_ok.close)
         ok_etc = fx_ok.root / 'etc/ntfy'
         ok_etc.mkdir(parents=True, exist_ok=True)
-        (ok_etc / 'server.yml').write_text(
+        benign_yaml = (
             '# Unmanaged valid ntfy config\n'
             '--- # single document start allowed on first significant line\n'
             f'cache-file: "{fx_ok.root}/var/lib/ntfy/cache.db" # trailing comment\n'
@@ -2746,7 +3174,24 @@ class NtfyInstallerTests(unittest.TestCase):
             'enable-signup: false\n'
             'behind-proxy: true\n'
             "smtp-sender-from: 'ntfy''s-bot@example.test'\n"
-            'experimental-listen-admin-unix: - # disabled\n'
+            "web-title: O'Brien # plain scalar apostrophe does not suppress comment\n"
+            'experimental-listen-admin-unix: "-" # disabled\n'
+            'auth-users: []\n'
+            'database-url: ""\n'
+            'cache-startup-queries: |\n'
+            '  pragma journal_mode = WAL;\n'
+            '  pragma synchronous = normal;\n'
+            '  pragma temp_store = memory;\n'
+            '  pragma busy_timeout = 15000;\n'
+            '  vacuum;\n'
+            'auth-startup-queries: |-\n'
+            '  pragma journal_mode = WAL;\n'
+            'web-push-startup-queries: |+\n'
+            '  pragma journal_mode = WAL;\n'
+            'twilio-call-format: |\n'
+            '  <Response>\n'
+            '    <Say>You have a message from ntfy on topic {{.Topic}}.</Say>\n'
+            '  </Response>\n'
             'disallowed-topics:\n'
             '- "admin"\n'
             '- internal\n'
@@ -2761,6 +3206,14 @@ class NtfyInstallerTests(unittest.TestCase):
             '  - "carol:ingest:write"\n'
             '  - "*:public:deny-all"\n'
         )
+        if yaml is not None:
+            parsed_benign = yaml.safe_load(benign_yaml)
+            self.assertIsInstance(parsed_benign, dict)
+            self.assertEqual(parsed_benign.get('experimental-listen-admin-unix'), '-')
+            self.assertEqual(parsed_benign.get('web-title'), "O'Brien")
+            self.assertIn('pragma journal_mode = WAL;', parsed_benign.get('cache-startup-queries', ''))
+            self.assertIn('<Response>', parsed_benign.get('twilio-call-format', ''))
+        (ok_etc / 'server.yml').write_text(benign_yaml)
         r_benign = fx_ok.run('install', AF_NTFY_ADOPT_CONFIG='1')
         self.assertEqual(r_benign.returncode, 0, f'Benign corpus must succeed: {r_benign.stdout + r_benign.stderr}')
         self.assertEqual((fx_ok.root / 'opt/ntfy/.af-version').read_text().strip(), '2.38.4')
@@ -2850,6 +3303,16 @@ class NtfyInstallerTests(unittest.TestCase):
         self.assertNotEqual(r_diff.returncode, 0)
         self.assertIn('AF_ALLOW_NON_GATEWAY_BIND=1', r_diff.stdout + r_diff.stderr)
 
+        # 5b. Explicit AF_ALLOW_NON_GATEWAY_BIND=0 declines/revokes the override and refuses the unreachable bind
+        r_explicit_zero = self.fx.run(
+            'reinstall',
+            TEST_VERSION='2.38.4',
+            AF_BIND_ADDRESS=None,
+            AF_ALLOW_NON_GATEWAY_BIND='0',
+        )
+        self.assertNotEqual(r_explicit_zero.returncode, 0)
+        self.assertIn('explicitly disabled', r_explicit_zero.stdout + r_explicit_zero.stderr)
+
         # 6. Group-writable receipt or group-writable /etc/ntfy MUST be refused
         receipt.chmod(0o620)
         r_bad_mode = self.fx.run('reinstall', TEST_VERSION='2.38.4', AF_BIND_ADDRESS=None, AF_ALLOW_NON_GATEWAY_BIND=None)
@@ -2874,16 +3337,31 @@ class NtfyInstallerTests(unittest.TestCase):
         ext_dir = self.fx.root / 'var/cache/ntfy/toctou-ext'
         ext_dir.mkdir(parents=True, exist_ok=True)
         ext_wp = ext_dir / 'webpush.db'
+        ext_wp_wal = ext_dir / 'webpush.db-wal'
+        ext_wp_shm = ext_dir / 'webpush.db-shm'
         ext_wp_journal = ext_dir / 'webpush.db-journal'
+        cache_journal = self.fx.root / 'var/lib/ntfy/cache.db-journal'
         ext_wp.write_bytes(b'wp-orig')
+        ext_wp_wal.write_bytes(b'wp-wal-orig')
+        ext_wp_shm.write_bytes(b'wp-shm-orig')
         ext_wp_journal.write_bytes(b'wp-journal-orig')
+        cache_journal.write_bytes(b'cache-journal-orig')
 
         cfg = self.fx.root / 'etc/ntfy/server.yml'
         cfg.write_text(cfg.read_text() + f'web-push-file: "{ext_wp}"\n')
         self.assertEqual(self.fx.run('reinstall', TEST_VERSION='2.38.3').returncode, 0)
 
-        # Plant a secret target outside /var/lib/ntfy and swap ext_wp_journal -> secret right when
-        # stage_app_archive stops af-ntfy (after preflight passed, before cp -a of sidecars!).
+        # Plant both receipts to verify rollback hook is NOT armed before extra backups complete
+        force_receipt = self.fx.root / 'etc/ntfy/.af-adopted-force'
+        bind_receipt = self.fx.root / 'etc/ntfy/.af-allow-non-gateway-bind'
+        force_receipt_orig = '# force receipt\nlistener:metrics-listen-http:sha256:abc\n'
+        bind_receipt_orig = '# bind receipt\nbind=[::1]\n'
+        force_receipt.write_text(force_receipt_orig)
+        force_receipt.chmod(0o600)
+        bind_receipt.write_text(bind_receipt_orig)
+        bind_receipt.chmod(0o600)
+
+        # 1. TOCTOU symlink swap right when stage_app_archive stops af-ntfy (before extra backups)
         secret_file = self.fx.root / 'root/host-secret.txt'
         secret_file.parent.mkdir(parents=True, exist_ok=True)
         secret_file.write_text('top-secret-host-data\n')
@@ -2895,10 +3373,70 @@ class NtfyInstallerTests(unittest.TestCase):
         self.assertNotEqual(r_toctou.returncode, 0)
         self.assertFalse((self.fx.root / 'swap-on-stop.json').exists(), 'TOCTOU swap hook must have fired on stop')
         self.assertIn('Unsafe symlink', r_toctou.stdout + r_toctou.stderr)
-        # Rolled back cleanly to v2.38.3 and never copied host-secret.txt into any backup
+        # Rolled back cleanly to v2.38.3, never copied host-secret.txt, AND preserved live webpush.db, sidecars, and both receipts!
         self.assertEqual((self.fx.root / 'opt/ntfy/.af-version').read_text().strip(), '2.38.3')
         for bk_wp_j in (self.fx.root / 'opt').glob('ntfy.af-backup.*/webpush-journal'):
             self.assertNotIn('top-secret-host-data', bk_wp_j.read_text(errors='ignore'))
+        self.assertEqual(ext_wp.read_bytes(), b'wp-orig', 'Live webpush.db must survive refused update unchanged')
+        self.assertEqual(ext_wp_wal.read_bytes(), b'wp-wal-orig', 'Live webpush.db-wal must survive unchanged')
+        self.assertEqual(ext_wp_shm.read_bytes(), b'wp-shm-orig', 'Live webpush.db-shm must survive unchanged')
+        self.assertEqual(cache_journal.read_bytes(), b'cache-journal-orig', 'Live cache.db-journal must survive unchanged')
+        self.assertEqual(force_receipt.read_text(), force_receipt_orig, '.af-adopted-force must survive unchanged')
+        self.assertEqual(bind_receipt.read_text(), bind_receipt_orig, '.af-allow-non-gateway-bind must survive unchanged')
+
+        # 2. Failing cp during sidecar backup (e.g. ENOSPC on cache-journal before webpush.db is backed up) ->
+        #    rollback MUST NOT delete live webpush.db, sidecars, cache.db-journal, or either receipt!
+        ext_wp_journal.unlink()
+        ext_wp_journal.write_bytes(b'wp-journal-orig')
+        real_cp = shutil.which('cp', path='/usr/bin:/bin')
+        self.assertIsNotNone(real_cp, 'Could not resolve system cp in /usr/bin:/bin')
+        enospc_marker = self.fx.root / 'mock-cp-enospc-fired'
+        enospc_marker.unlink(missing_ok=True)
+        mock_cp = self.fx.root / 'mock-bin/cp'
+        mock_cp.write_text(
+            '#!/bin/bash\n'
+            'for a in "$@"; do\n'
+            '  case "$a" in\n'
+            f'    */cache-journal) : > {shlex.quote(str(enospc_marker))}; echo "cp: mock ENOSPC on $a" >&2; exit 1 ;;\n'
+            '  esac\n'
+            'done\n'
+            f'exec {shlex.quote(real_cp)} "$@"\n'
+        )
+        mock_cp.chmod(0o755)
+        try:
+            r_cp_fail = self.fx.run('update', TEST_VERSION='2.38.4')
+        finally:
+            mock_cp.unlink(missing_ok=True)
+        self.assertNotEqual(r_cp_fail.returncode, 0)
+        self.assertTrue(enospc_marker.exists(), 'Mocked cp ENOSPC failure must have fired')
+        self.assertIn('cp: mock ENOSPC', r_cp_fail.stdout + r_cp_fail.stderr)
+        self.assertEqual((self.fx.root / 'opt/ntfy/.af-version').read_text().strip(), '2.38.3')
+        self.assertEqual(ext_wp.read_bytes(), b'wp-orig', 'Live webpush.db must survive mid-backup cp failure')
+        self.assertEqual(ext_wp_wal.read_bytes(), b'wp-wal-orig', 'Live webpush.db-wal must survive mid-backup cp failure')
+        self.assertEqual(ext_wp_shm.read_bytes(), b'wp-shm-orig', 'Live webpush.db-shm must survive mid-backup cp failure')
+        self.assertEqual(ext_wp_journal.read_bytes(), b'wp-journal-orig', 'Live webpush.db-journal must survive mid-backup cp failure')
+        self.assertEqual(cache_journal.read_bytes(), b'cache-journal-orig', 'Live cache.db-journal must survive mid-backup cp failure')
+        self.assertEqual(force_receipt.read_text(), force_receipt_orig, '.af-adopted-force must survive mid-backup cp failure')
+        self.assertEqual(bind_receipt.read_text(), bind_receipt_orig, '.af-allow-non-gateway-bind must survive mid-backup cp failure')
+
+
+class NtfyCatalogLifecycleContract(unittest.TestCase):
+    """Shared catalog lifecycle contract (install, update, reinstall, remove, retained reinstall, purge)."""
+
+    def test_catalog_lifecycle_contract(self):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        matrix.CatalogLifecycleMatrix.assert_catalog_package_lifecycle(self, "ntfy")
+
+    def verify_active_state(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_active_state(self, *args, **kwargs)
+
+    def verify_version_receipts_removed(self, *args, **kwargs):
+        import test_marketplace_catalog_lifecycle_matrix as matrix
+
+        return matrix.CatalogLifecycleMatrix.verify_version_receipts_removed(self, *args, **kwargs)
 
 
 if __name__ == '__main__':
