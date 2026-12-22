@@ -402,7 +402,15 @@ fi
 backup_postgresql_database "$BACKUP_DIR" dispatcharr
 prepare_dispatcharr_data
 if [[ -d "$DATA_DIR" ]]; then
-    cp -a -- "$DATA_DIR" "$BACKUP_DIR/app-state"
+    if declare -F af_filtered_state_snapshot_op >/dev/null 2>&1 \
+        && DATA_FILTER="$(af_state_snapshot_filter_for_path "$DATA_DIR" 2>/dev/null)" \
+        && [[ -n "$DATA_FILTER" ]]; then
+        af_filtered_state_snapshot_op copy "$DATA_FILTER" "$DATA_DIR" "$BACKUP_DIR/app-state"
+        printf '%s\n' "$DATA_FILTER" > "$BACKUP_DIR/app-state.af-filtered"
+        chmod 600 "$BACKUP_DIR/app-state.af-filtered"
+    else
+        cp -a -- "$DATA_DIR" "$BACKUP_DIR/app-state"
+    fi
 fi
 if [[ -e "${INSTALL_DIR}" ]]; then
     mv -T "${INSTALL_DIR}" "${BACKUP_DIR}/app"
@@ -509,6 +517,7 @@ if [[ -d "${INSTALL_DIR}/frontend" && -f "${INSTALL_DIR}/frontend/package.json" 
     af_logged node_build npm install --legacy-peer-deps
     rm -rf "${INSTALL_DIR}/frontend/dist"
     af_logged node_build npm run build
+    rm -rf -- "${INSTALL_DIR}/frontend/node_modules" "${INSTALL_DIR}/frontend/.cache"
     popd >/dev/null
 fi
 

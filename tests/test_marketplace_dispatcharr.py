@@ -276,6 +276,13 @@ elif command == "python":
 elif command == "npm":
     if failure == "npm" or failure == "build" and args == ["run", "build"]:
         sys.exit(1)
+    if args and args[0] == "install":
+        nm = pathlib.Path.cwd() / "node_modules/pkg"
+        nm.mkdir(parents=True, exist_ok=True)
+        (nm / "index.js").write_text("module.exports = 1;\n")
+        cache = pathlib.Path.cwd() / ".cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "vite").write_text("cached")
     if args == ["run", "build"]:
         dist = pathlib.Path.cwd() / "dist"
         assert not dist.exists(), "stale frontend output survived"
@@ -409,6 +416,77 @@ lock_path() { printf '%s/install/.%s.lock\\n' "$TEST_ROOT" "$1"; }
             **environment,
         }, timeout=30)
         return result
+
+    def _seed_owned_data(self):
+        data = self.root / "var/lib/dispatcharr"
+        data.mkdir(parents=True, exist_ok=True)
+        data.chmod(0o755)
+        marker = data / ".aetherflow-data-owner"
+        marker.write_text(f"aetherflow-dispatcharr-data-v1:{data}\n")
+        marker.chmod(0o600)
+        for rel, body in (
+            ("plugins/custom/plugin.py", "original-plugin"),
+            ("logos/channel.png", "original-logo"),
+            ("media/custom.txt", "original-media"),
+            ("media/cached_epg/2.xml", "epg-cache"),
+            ("media/cached_m3u/1.m3u", "m3u-cache"),
+            ("cache/celerybeat-schedule", "beat"),
+            ("logo_cache/1.png", "cached-logo"),
+            ("logs/app.log", "log-line"),
+            ("backups/daily.zip", "zip-bytes"),
+            ("recordings/show.ts", "dvr-bytes"),
+        ):
+            p = data / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body)
+        return data
+
+    def test_upgrade_prunes_node_modules_and_filters_app_state_backup(self):
+        data = self._seed_owned_data()
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Build-time frontend dependencies are pruned after npm run build.
+        self.assertTrue((self.install / "frontend/dist/app.js").is_file())
+        self.assertFalse((self.install / "frontend/node_modules").exists())
+        self.assertFalse((self.install / "frontend/.cache").exists())
+
+        # Installer backup filters out heavy/regenerable data folders while keeping core state.
+        backups = list((self.root / "opt").glob("dispatcharr.af-backup.*"))
+        self.assertEqual(len(backups), 1)
+        backup_state = backups[0] / "app-state"
+        self.assertEqual((backups[0] / "app-state.af-filtered").read_text().strip(), "dispatcharr")
+        for kept in (".aetherflow-data-owner", "plugins/custom/plugin.py", "logos/channel.png", "media/custom.txt"):
+            self.assertTrue((backup_state / kept).is_file(), f"missing backed-up {kept}")
+        for excluded in ("media/cached_epg", "media/cached_m3u", "cache", "logo_cache", "logs", "backups", "recordings"):
+            self.assertFalse((backup_state / excluded).exists(), f"excluded {excluded} must not be copied")
+        self.assertEqual((data / "media/cached_epg/2.xml").read_text(), "epg-cache")
+
+    def test_failed_upgrade_rollback_retains_excluded_dispatcharr_data_in_place(self):
+        data = self._seed_owned_data()
+        excluded_inodes = {
+            rel: (data / rel).lstat().st_ino
+            for rel in (
+                "media/cached_epg/2.xml",
+                "media/cached_m3u/1.m3u",
+                "cache/celerybeat-schedule",
+                "logo_cache/1.png",
+                "logs/app.log",
+                "backups/daily.zip",
+                "recordings/show.ts",
+            )
+        }
+        result = self.run_install(FAIL_STAGE="migrate")
+        self.assertNotEqual(result.returncode, 0)
+
+        self.assertEqual((data / "plugins/custom/plugin.py").read_text(), "original-plugin")
+        self.assertEqual((data / "media/custom.txt").read_text(), "original-media")
+        for rel, orig_ino in excluded_inodes.items():
+            self.assertEqual(
+                (data / rel).lstat().st_ino,
+                orig_ino,
+                f"excluded payload {rel} must stay in place by rename during rollback",
+            )
 
 
 if __name__ == "__main__":
