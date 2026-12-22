@@ -94,7 +94,10 @@ jobs:
   security-python:
     name: Python Verification & Shell Hygiene (Shard ${{ matrix.shard }}/2)
     needs: [validate-release]
-    runs-on: ubuntu-22.04
+    # Keep the runner and the packages the same as ci.yml :: node-installers, so a suite that passes
+    # on a pull request also passes here. Do not move the build jobs to ubuntu-latest: its glibc is newer
+    # than Debian 13's, so the binaries might not start there.
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     strategy:
@@ -121,7 +124,7 @@ jobs:
           TEST_SHARD: ${{ matrix.shard }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends python3-yaml python3-tomlkit apache2-bin jq sqlite3 bc python3-toml python3.11 python3.11-venv
+          sudo apt-get install -y -qq --no-install-recommends python3-yaml python3-tomlkit apache2-bin jq sqlite3 bc
           if [[ "${TEST_SHARD}" == "1" ]]; then
             python3 tests/check_shell_hygiene.py
             bash -n packages/common.sh packages/lib/*.sh packages/youtube-common.sh
