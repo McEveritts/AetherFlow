@@ -25,7 +25,12 @@ pub(super) fn is_trusted_merged_usr_symlink(dir_path: &Path, fs_root: Option<&Pa
     let target_str = target.to_string_lossy();
     let expected_rel = format!("usr/{alias}");
     let expected_abs = format!("/usr/{alias}");
-    if target_str != expected_rel && target_str != expected_abs {
+    let matches_target = if fs_root.is_some() {
+        target_str == expected_rel
+    } else {
+        target_str == expected_rel || target_str == expected_abs
+    };
+    if !matches_target {
         return false;
     }
     let usr_alias = base_root.join("usr").join(alias);
@@ -64,7 +69,7 @@ pub(super) fn verify_no_symlink_ancestors_with_root(
                 Err(e) => {
                     return Err(format!(
                         "Failed to check ancestor directory {}: {}",
-                        current.display(),
+                        super::runtime_snapshot::clip_path_for_error(&current),
                         e
                     ));
                 }

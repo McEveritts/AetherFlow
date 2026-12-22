@@ -1,323 +1,6 @@
 # AetherFlow shared helpers: disk space, recovery roots, state transactions, and verified downloads.
 # Sourced by packages/common.sh; do not execute directly.
 
-af_state_snapshot_filter_for_path() {
-    local norm="${1%/}"
-    case "$norm" in
-        */var/lib/plexmediaserver) printf 'plex\n' ;;
-        */var/lib/jellyfin|*/var/lib/emby|*/var/lib/emby-server) printf 'media-server\n' ;;
-        */var/lib/silo) printf 'silo\n' ;;
-        */var/www/nextcloud|*/var/www/html/nextcloud) printf 'nextcloud\n' ;;
-        */var/lib/paperless) printf 'paperless\n' ;;
-        */var/lib/calibre-library) printf 'calibre\n' ;;
-        *) return 1 ;;
-    esac
-}
-
-af_filtered_state_snapshot_op() {
-    local mode="$1" filter_name="$2" src_root="$3" dst_root="$4"
-    python3 -I - "$mode" "$filter_name" "$src_root" "$dst_root" <<'PYEOF'
-import errno, fcntl, os, stat, sys
-
-mode, filter_name, src_root, dst_root = sys.argv[1:5]
-VALID_FILTERS = ("plex", "media-server", "silo", "nextcloud", "paperless", "calibre")
-if filter_name not in VALID_FILTERS:
-    sys.stderr.write(f"ERROR: Unsupported state snapshot filter: {filter_name!r}\n")
-    raise SystemExit(1)
-
-PLEX_EXCLUDES = frozenset((
-    "Cache",
-    "Media",
-    "Metadata",
-    "Codecs",
-    "Crash Reports",
-    "Diagnostics",
-    "Logs",
-    "Updates",
-))
-MEDIA_SERVER_EXCLUDES = frozenset((
-    "cache",
-    ".cache",
-    "transcodes",
-    "transcoding-temp",
-    "metadata",
-    "trickplay",
-    "subtitles",
-    "attachments",
-    "keyframes",
-    "backups",
-    "sqlitebackups",
-    "log",
-    "logs",
-))
-SILO_EXCLUDES = frozenset(("cache", "downloads", "transcode", "transcodes", "log", "logs"))
-CALIBRE_KEEP_EXTS = frozenset((
-    ".db", ".db-wal", ".db-shm", ".json", ".conf", ".ini", ".yaml", ".yml", ".toml", ".cfg"
-))
-RECEIPT_NAMES = frozenset((".af-version", ".af-components.json"))
-FICLONE = 0x40049409
-IS_ROOT = os.geteuid() == 0
-
-def is_excluded(rel_parts, is_dir):
-    name = rel_parts[-1]
-    lower = name.lower()
-    if filter_name == "plex":
-        return (
-            len(rel_parts) == 4
-            and rel_parts[:3] == ("Library", "Application Support", "Plex Media Server")
-            and name in PLEX_EXCLUDES
-        )
-    if filter_name == "media-server":
-        return is_dir and lower in MEDIA_SERVER_EXCLUDES
-    if filter_name == "silo":
-        return lower in SILO_EXCLUDES
-    if filter_name == "nextcloud":
-        return len(rel_parts) == 1 and (name == "data" or name.startswith("updater-"))
-    if filter_name == "paperless":
-        return rel_parts == ("media",) or rel_parts == ("data", "index")
-    if filter_name == "calibre":
-        if is_dir or name in RECEIPT_NAMES:
-            return False
-        _, ext = os.path.splitext(lower)
-        return ext not in CALIBRE_KEEP_EXTS
-    return False
-
-def copy_range_sparse(sfd, dfd, start, end):
-    os.lseek(sfd, start, os.SEEK_SET)
-    os.lseek(dfd, start, os.SEEK_SET)
-    remaining = end - start
-    while remaining > 0:
-        chunk = os.read(sfd, min(65536, remaining))
-        if not chunk:
-            break
-        if any(chunk):
-            view = memoryview(chunk)
-            written = 0
-            while written < len(chunk):
-                written += os.write(dfd, view[written:])
-        else:
-            os.lseek(dfd, len(chunk), os.SEEK_CUR)
-        remaining -= len(chunk)
-
-def copy_regular_file(src_path, dst_path, st):
-    open_r = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
-    open_w = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    sfd = os.open(src_path, open_r)
-    try:
-        fst = os.fstat(sfd)
-        if not stat.S_ISREG(fst.st_mode):
-            raise OSError(errno.EINVAL, f"Snapshot source is not a regular file: {src_path}")
-        dfd = os.open(dst_path, open_w, 0o600)
-        try:
-            cloned = False
-            try:
-                fcntl.ioctl(dfd, FICLONE, sfd)
-                cloned = True
-            except OSError:
-                cloned = False
-            if not cloned:
-                length = fst.st_size
-                os.ftruncate(dfd, length)
-                if length > 0:
-                    seek_data = getattr(os, "SEEK_DATA", None)
-                    seek_hole = getattr(os, "SEEK_HOLE", None)
-                    used_seek = False
-                    if seek_data is not None and seek_hole is not None:
-                        offset = 0
-                        used_seek = True
-                        while offset < length:
-                            try:
-                                data_start = os.lseek(sfd, offset, seek_data)
-                            except OSError as exc:
-                                if exc.errno == errno.ENXIO:
-                                    break
-                                used_seek = False
-                                break
-                            if data_start >= length:
-                                break
-                            try:
-                                next_hole = os.lseek(sfd, data_start, seek_hole)
-                                extent_end = min(next_hole, length)
-                            except OSError:
-                                extent_end = length
-                            if extent_end <= data_start:
-                                break
-                            copy_range_sparse(sfd, dfd, data_start, extent_end)
-                            offset = extent_end
-                    if not used_seek:
-                        copy_range_sparse(sfd, dfd, 0, length)
-            os.fchmod(dfd, stat.S_IMODE(st.st_mode))
-            if IS_ROOT:
-                os.fchown(dfd, st.st_uid, st.st_gid)
-            os.utime(dfd, ns=(st.st_atime_ns, st.st_mtime_ns))
-        except Exception:
-            try:
-                os.unlink(dst_path)
-            except OSError:
-                pass
-            raise
-        finally:
-            os.close(dfd)
-    finally:
-        os.close(sfd)
-
-def apply_dir_meta(dst_path, st):
-    os.chmod(dst_path, stat.S_IMODE(st.st_mode))
-    if IS_ROOT:
-        os.lchown(dst_path, st.st_uid, st.st_gid)
-    os.utime(dst_path, ns=(st.st_atime_ns, st.st_mtime_ns))
-
-def copy_tree(curr_src, curr_dst, rel_prefix):
-    src_st = os.lstat(curr_src)
-    if not stat.S_ISDIR(src_st.st_mode):
-        raise OSError(errno.ENOTDIR, f"Not a directory: {curr_src}")
-    os.mkdir(curr_dst, 0o700)
-    for entry in os.scandir(curr_src):
-        name = entry.name
-        if ".af-backup." in name:
-            continue
-        rel_parts = rel_prefix + (name,)
-        child_src = entry.path
-        child_dst = os.path.join(curr_dst, name)
-        st = os.lstat(child_src)
-        is_dir = stat.S_ISDIR(st.st_mode)
-        if is_excluded(rel_parts, is_dir):
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            os.symlink(os.readlink(child_src), child_dst)
-            if IS_ROOT:
-                os.lchown(child_dst, st.st_uid, st.st_gid)
-            try:
-                os.utime(child_dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
-            except (NotImplementedError, OSError):
-                pass
-        elif is_dir:
-            copy_tree(child_src, child_dst, rel_parts)
-        elif stat.S_ISREG(st.st_mode):
-            copy_regular_file(child_src, child_dst, st)
-    apply_dir_meta(curr_dst, src_st)
-
-def retain_exclusions():
-    old_st = os.lstat(src_root)
-    dst_st = os.lstat(dst_root)
-    if not stat.S_ISDIR(old_st.st_mode) or not stat.S_ISDIR(dst_st.st_mode):
-        return
-    retained = []
-    created_dirs = []
-
-    def ensure_parent_dirs(parent_parts):
-        curr_dst = dst_root
-        curr_old = src_root
-        for comp in parent_parts:
-            curr_dst = os.path.join(curr_dst, comp)
-            curr_old = os.path.join(curr_old, comp)
-            try:
-                st = os.lstat(curr_dst)
-                if not stat.S_ISDIR(st.st_mode):
-                    raise RuntimeError(f"Non-directory or symlink ancestor at {curr_dst}")
-            except FileNotFoundError:
-                os.mkdir(curr_dst, 0o700)
-                created_dirs.append((curr_dst, curr_old))
-
-    def walk(curr_old, rel_prefix):
-        for entry in os.scandir(curr_old):
-            rel_parts = rel_prefix + (entry.name,)
-            st = os.lstat(entry.path)
-            is_dir = stat.S_ISDIR(st.st_mode)
-            if is_excluded(rel_parts, is_dir):
-                ensure_parent_dirs(rel_parts[:-1])
-                dst_path = os.path.join(dst_root, *rel_parts)
-                if os.path.lexists(dst_path):
-                    raise RuntimeError(f"Conflicting snapshot payload at {dst_path}")
-                os.rename(entry.path, dst_path)
-                retained.append((entry.path, dst_path))
-            elif is_dir:
-                walk(entry.path, rel_parts)
-
-    try:
-        walk(src_root, ())
-    except Exception as exc:
-        for old_p, new_p in reversed(retained):
-            try:
-                os.rename(new_p, old_p)
-            except OSError:
-                pass
-        for created_dst, _ in reversed(created_dirs):
-            try:
-                os.rmdir(created_dst)
-            except OSError:
-                pass
-        sys.stderr.write(f"ERROR: Failed to retain excluded state payloads: {exc}\n")
-        raise SystemExit(1)
-
-    for created_dst, created_old in reversed(created_dirs):
-        try:
-            ost = os.lstat(created_old)
-            if stat.S_ISDIR(ost.st_mode):
-                apply_dir_meta(created_dst, ost)
-        except OSError:
-            pass
-
-if mode == "copy":
-    copy_tree(src_root, dst_root, ())
-elif mode == "retain":
-    retain_exclusions()
-else:
-    sys.stderr.write(f"ERROR: Invalid filtered snapshot mode: {mode!r}\n")
-    raise SystemExit(1)
-PYEOF
-}
-
-safe_restore_path_from_backup() {
-    local backup_src="$1" target_dst="$2" parent_dir stage_dir filter_name=""
-    [[ "$target_dst" == /* && "$target_dst" != *'/../'* && "$target_dst" != */.. && "$target_dst" != *'/./'* && "$target_dst" != */. && "$target_dst" != *'//'* ]] || return 1
-    case "${target_dst%/}" in
-        ""|/|/etc|/opt|/srv|/var|/var/lib|/var/www|/home|/usr|/data) return 1 ;;
-    esac
-    parent_dir="$(dirname "$target_dst")"
-    validate_config_paths "$parent_dir/.af-restore-check" || return 1
-    if [[ ! -e "$backup_src" && ! -L "$backup_src" ]]; then
-        safe_rm_rf "$target_dst"
-        return $?
-    fi
-    if [[ -f "${backup_src}.af-filtered" && ! -L "${backup_src}.af-filtered" ]]; then
-        IFS= read -r filter_name < "${backup_src}.af-filtered" || return 1
-    fi
-    mkdir -p -- "$parent_dir" || return 1
-    stage_dir="$(mktemp -d "$parent_dir/.$(basename "$target_dst").af-restore.XXXXXX")" || return 1
-    if ! cp -a -- "$backup_src" "$stage_dir/restored"; then
-        rm -rf -- "$stage_dir" 2>/dev/null || true
-        return 1
-    fi
-    if [[ -e "$target_dst" || -L "$target_dst" ]]; then
-        if ! mv -T -- "$target_dst" "$stage_dir/previous"; then
-            rm -rf -- "$stage_dir" 2>/dev/null || true
-            return 1
-        fi
-    fi
-    if ! mv -T -- "$stage_dir/restored" "$target_dst"; then
-        if [[ -e "$stage_dir/previous" || -L "$stage_dir/previous" ]]; then
-            if ! mv -T -- "$stage_dir/previous" "$target_dst"; then
-                print_warn "Live data retained for manual recovery in $stage_dir/previous; backup remains at $backup_src"
-                return 1
-            fi
-        fi
-        rm -rf -- "$stage_dir" 2>/dev/null || true
-        return 1
-    fi
-    if [[ -n "$filter_name" && -d "$stage_dir/previous" && ! -L "$stage_dir/previous" && -d "$target_dst" && ! -L "$target_dst" ]]; then
-        if ! af_filtered_state_snapshot_op retain "$filter_name" "$stage_dir/previous" "$target_dst"; then
-            if mv -T -- "$target_dst" "$stage_dir/failed-restored" 2>/dev/null && mv -T -- "$stage_dir/previous" "$target_dst" 2>/dev/null; then
-                rm -rf -- "$stage_dir" 2>/dev/null || true
-            else
-                print_warn "Live data retained for manual recovery in $stage_dir/previous; backup remains at $backup_src"
-            fi
-            return 1
-        fi
-    fi
-    rm -rf -- "$stage_dir"
-}
-
 snapshot_state_dirs() {
     snapshot_app_state "$@"
 }
@@ -818,6 +501,7 @@ snapshot_app_state() {
     mkdir -- "$backup/state" || return 1
     chmod 700 "$backup/state" || return 1
     for entry in "$@"; do
+        local filter_name=""
         [[ "$entry" == /* && "$entry" != *$'\n'* ]] || return 1
         if [[ -L "$entry" ]]; then
             case "$entry" in
@@ -826,13 +510,18 @@ snapshot_app_state() {
             esac
         elif [[ -d "$entry" ]]; then
             validate_config_paths "$entry/.af-state-snapshot" || return 1
+            if filter_name="$(af_state_snapshot_filter_for_path "$entry")"; then
+                :
+            else
+                af_filtered_state_snapshot_op precheck "$entry" "$backup/state/$index" || return 1
+            fi
         else
             validate_config_paths "$entry" || return 1
+            af_filtered_state_snapshot_op warn-leftovers "$entry" || true
         fi
         printf '%s\n' "$entry" >> "$backup/state/paths" || return 1
         if [[ -e "$entry" || -L "$entry" ]]; then
-            local filter_name=""
-            if [[ -d "$entry" && ! -L "$entry" ]] && filter_name="$(af_state_snapshot_filter_for_path "$entry")"; then
+            if [[ -n "$filter_name" ]]; then
                 af_filtered_state_snapshot_op copy "$filter_name" "$entry" "$backup/state/$index" || return 1
                 printf '%s\n' "$filter_name" > "$backup/state/$index.af-filtered" || return 1
                 chmod 600 "$backup/state/$index.af-filtered" || return 1
@@ -849,7 +538,11 @@ restore_app_state() {
     local backup="$1" entry index=0 restore_failed=false
     [[ -n "$backup" && -f "$backup/state/complete" ]] || return 0
     while IFS= read -r entry; do
-        if ! safe_restore_path_from_backup "$backup/state/$index" "$entry"; then
+        # Without its marker, a filtered snapshot would replace the folders it left out.
+        if [[ -d "$backup/state/$index" && ! -e "$backup/state/$index.af-filtered" && ! -L "$backup/state/$index.af-filtered" ]] && af_state_snapshot_filter_for_path "$entry" >/dev/null; then
+            print_warn "Cannot restore $entry; its snapshot has no filter marker; recovery backup preserved at $backup"
+            restore_failed=true
+        elif ! safe_restore_path_from_backup "$backup/state/$index" "$entry"; then
             print_warn "Cannot restore $entry; recovery backup preserved at $backup"
             restore_failed=true
         fi

@@ -1519,6 +1519,8 @@ write_lock() {
         }
     fi
     INSTALL_COMMITTED=true
+    AF_ARCHIVE_ROLLBACK_HOOK=""
+    AF_ARCHIVE_ROLLBACK_SAFETY_HOOK=""
     if [[ -n "${AF_ARCHIVE_BACKUP:-}" ]]; then
         rm -f -- "$AF_ARCHIVE_BACKUP/.af-archive-pending"
         if [[ -n "${AF_ARCHIVE_DESTINATION:-}" ]] && declare -F prune_app_archive_backups >/dev/null 2>&1; then

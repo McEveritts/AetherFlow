@@ -126,7 +126,7 @@ impl RuntimeFilter {
         }
     }
 
-    pub(super) fn excludes(self, relative: &Path, meta: &std::fs::Metadata) -> bool {
+    pub(super) fn excludes(self, relative: &Path, is_dir: bool) -> bool {
         let name = relative
             .file_name()
             .and_then(|name| name.to_str())
@@ -149,7 +149,7 @@ impl RuntimeFilter {
                     )
             }
             Self::MediaServer => {
-                meta.is_dir()
+                is_dir
                     && matches!(
                         name.to_ascii_lowercase().as_str(),
                         "cache"
@@ -173,13 +173,16 @@ impl RuntimeFilter {
             ),
             Self::Nextcloud => {
                 relative.components().count() == 1
-                    && (name == "data" || name.starts_with("updater-"))
+                    && relative.file_name().is_some_and(|n| {
+                        let bytes = n.as_encoded_bytes();
+                        bytes == b"data" || bytes.starts_with(b"updater-")
+                    })
             }
             Self::Paperless => {
                 relative == Path::new("media") || relative == Path::new("data/index")
             }
             Self::Calibre => {
-                !meta.is_dir()
+                !is_dir
                     && !is_receipt_file_name(name)
                     && !matches!(
                         relative
@@ -204,7 +207,7 @@ impl RuntimeFilter {
             // thumbnail and transcode caches. Keep up2k databases and config.
             Self::Copyparty => {
                 relative == Path::new("files")
-                    || (meta.is_dir()
+                    || (is_dir
                         && matches!(name, "th" | "ac")
                         && relative.components().count() == 3
                         && relative.starts_with("hist"))
@@ -223,13 +226,13 @@ impl RuntimeFilter {
                 is_uuid_like(first)
                     && depth >= 2
                     && !(depth == 2
-                        && !meta.is_dir()
+                        && !is_dir
                         && matches!(name, "watch.json" | "tag.json" | "history.txt"))
             }
             // Shared upload blobs (40-hex SHA1 names, chunk-<uuid>) sit beside the
             // SQLite database in data/; keep any SQLite DB and its journals.
             Self::Gokapi => {
-                !meta.is_dir()
+                !is_dir
                     && relative.parent() == Some(Path::new("data"))
                     && !is_gokapi_sqlite_name(name)
             }
@@ -342,41 +345,82 @@ pub(super) fn preflight_runtime_snapshot(
 ) -> Result<SnapshotBudget, String> {
     let limit = configured_max_snapshot_bytes()?;
 
-    fn scan(
-        path: &Path,
+    fn scan_fd(
+        curr_fd: std::os::fd::RawFd,
         target: &Path,
+        rel: &Path,
         filter: RuntimeFilter,
         bytes: &mut u64,
         limit: u64,
+        depth: usize,
     ) -> Result<(), String> {
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|e| format!("Failed to stat {}: {e}", path.display()))?;
-        if path != target
-            && filter.excludes(
-                path.strip_prefix(target).expect("child is beneath target"),
-                &meta,
-            )
-        {
-            return Ok(());
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if depth > super::runtime_snapshot::MAX_RESTORE_WALK_DEPTH {
+            return Err(super::runtime_snapshot::format_depth_exceeded_error(
+                target,
+                rel,
+                depth,
+                super::runtime_snapshot::DepthErrorPhase::Capture,
+            ));
         }
-        if meta.is_dir() {
-            for entry in std::fs::read_dir(path)
-                .map_err(|e| format!("Failed to read dir {}: {e}", path.display()))?
-            {
-                let entry = entry
-                    .map_err(|e| format!("Failed to read entry in {}: {e}", path.display()))?;
-                if !entry.file_name().to_string_lossy().contains(".af-backup.") {
-                    scan(&entry.path(), target, filter, bytes, limit)?;
-                }
+        let names = super::runtime_snapshot::read_dir_names_at(curr_fd).map_err(|e| {
+            format!(
+                "Failed to read dir {}: {e}",
+                super::runtime_snapshot::clip_path_for_error(&target.join(rel))
+            )
+        })?;
+        for fname in names {
+            if fname.to_string_lossy().contains(".af-backup.") {
+                continue;
             }
-        } else if meta.is_file() {
-            // Charge logical size, counting sparse and reflinkable files conservatively.
-            *bytes = bytes.saturating_add(meta.len());
-            if *bytes > limit {
-                return Err(format!(
-                    "Runtime snapshot exceeds the {limit}-byte copy ceiling (at least {bytes} bytes at {})",
-                    path.display()
-                ));
+            let child_rel = rel.join(&fname);
+            let st = super::runtime_snapshot::fstatat_nofollow(curr_fd, &fname).map_err(|e| {
+                format!(
+                    "Failed to stat {}: {e}",
+                    super::runtime_snapshot::clip_path_for_error(&target.join(&child_rel))
+                )
+            })?;
+            let ftype = st.st_mode & libc::S_IFMT;
+            let is_dir = ftype == libc::S_IFDIR;
+            if filter.excludes(&child_rel, is_dir) {
+                continue;
+            }
+            if is_dir {
+                let c_name = super::runtime_snapshot::cstr_from_os_io(&fname)
+                    .map_err(|e| format!("Invalid entry name {}: {e}", fname.to_string_lossy()))?;
+                let sub_raw = unsafe {
+                    libc::openat(
+                        curr_fd,
+                        c_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if sub_raw < 0 {
+                    return Err(format!(
+                        "Failed to open dir {}: {}",
+                        super::runtime_snapshot::clip_path_for_error(&target.join(&child_rel)),
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let sub_fd = unsafe { OwnedFd::from_raw_fd(sub_raw) };
+                scan_fd(
+                    sub_fd.as_raw_fd(),
+                    target,
+                    &child_rel,
+                    filter,
+                    bytes,
+                    limit,
+                    depth + 1,
+                )?;
+            } else if ftype == libc::S_IFREG {
+                // Charge logical size, counting sparse and reflinkable files conservatively.
+                *bytes = bytes.saturating_add(st.st_size.max(0) as u64);
+                if *bytes > limit {
+                    return Err(format!(
+                        "Runtime snapshot exceeds the {limit}-byte copy ceiling (at least {bytes} bytes at {})",
+                        super::runtime_snapshot::clip_path_for_error(&target.join(&child_rel))
+                    ));
+                }
             }
         }
         Ok(())
@@ -385,15 +429,47 @@ pub(super) fn preflight_runtime_snapshot(
     let mut bytes = 0_u64;
     for (target, _) in targets {
         verify_no_symlink_ancestors_with_root(target, root)?;
-        if !matches!(std::fs::symlink_metadata(target), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-        {
-            scan(
-                target,
-                target,
-                RuntimeFilter::for_target(package, target, root),
-                &mut bytes,
-                limit,
-            )?;
+        match std::fs::symlink_metadata(target) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("Failed to stat {}: {err}", target.display())),
+            Ok(meta) => {
+                if meta.is_dir() {
+                    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+                    let c_target = super::runtime_snapshot::cstr_from_os_io(target.as_os_str())
+                        .map_err(|e| format!("Invalid target path {}: {e}", target.display()))?;
+                    let root_raw = unsafe {
+                        libc::open(
+                            c_target.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if root_raw < 0 {
+                        return Err(format!(
+                            "Failed to open dir {}: {}",
+                            target.display(),
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+                    scan_fd(
+                        root_fd.as_raw_fd(),
+                        target,
+                        Path::new(""),
+                        RuntimeFilter::for_target(package, target, root),
+                        &mut bytes,
+                        limit,
+                        0,
+                    )?;
+                } else if meta.is_file() {
+                    bytes = bytes.saturating_add(meta.len());
+                    if bytes > limit {
+                        return Err(format!(
+                            "Runtime snapshot exceeds the {limit}-byte copy ceiling (at least {bytes} bytes at {})",
+                            super::runtime_snapshot::clip_path_for_error(target)
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -406,6 +482,7 @@ pub(super) fn preflight_runtime_snapshot(
     Ok(SnapshotBudget::new(limit))
 }
 
+#[derive(Debug)]
 pub(crate) struct SnapshotBudget {
     remaining: u64,
 }
@@ -430,112 +507,347 @@ impl SnapshotBudget {
     }
 }
 
-/// Applies the live owner/mode to parents created by `retain_exclusions`, deepest first, through a
-/// directory fd opened with O_NOFOLLOW so a swapped-in symlink is never followed.
-fn apply_created_parent_metadata(created: &[(PathBuf, std::fs::Metadata)]) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    // SAFETY: geteuid has no preconditions.
-    let is_root = unsafe { libc::geteuid() } == 0;
-    for (dir, source_meta) in created.iter().rev() {
-        let handle = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(dir)?;
-        if is_root {
-            std::os::unix::fs::fchown(&handle, Some(source_meta.uid()), Some(source_meta.gid()))?;
-        }
-        handle.set_permissions(std::fs::Permissions::from_mode(source_meta.mode() & 0o7777))?;
+/// Applies the live owner/mode to parents created by `retain_exclusions_fd`, deepest first,
+/// directly on their already-open O_DIRECTORY|O_NOFOLLOW file descriptors.
+fn apply_created_parent_metadata_fds(
+    created: Vec<(std::os::fd::OwnedFd, u32, u32, u32)>,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    for (dir_fd, uid, gid, mode) in created.into_iter().rev() {
+        super::runtime_snapshot::apply_fd_owner_and_mode(dir_fd.as_raw_fd(), uid, gid, mode)?;
     }
     Ok(())
 }
 
 impl CommittedSwap {
-    pub(super) fn retain_exclusions(&mut self, filter: RuntimeFilter) -> std::io::Result<()> {
-        fn walk(
-            old: &Path,
+    pub(super) fn retain_exclusions_fd(
+        &mut self,
+        old_root_fd: std::os::fd::RawFd,
+        target_root_fd: std::os::fd::RawFd,
+        filter: RuntimeFilter,
+    ) -> std::io::Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+        use std::path::Component;
+
+        if filter == RuntimeFilter::None {
+            return Ok(());
+        }
+
+        fn ensure_target_parent_fd(
+            old_root_fd: RawFd,
+            target_root_fd: RawFd,
+            relative: &Path,
+            created_parents: &mut Vec<(OwnedFd, u32, u32, u32)>,
+        ) -> std::io::Result<OwnedFd> {
+            let dup_target = unsafe { libc::fcntl(target_root_fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_target < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let dup_old = unsafe { libc::fcntl(old_root_fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_old < 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(dup_target) };
+                return Err(err);
+            }
+            let mut cur_target = unsafe { OwnedFd::from_raw_fd(dup_target) };
+            let mut cur_old = unsafe { OwnedFd::from_raw_fd(dup_old) };
+
+            for component in relative.components() {
+                match component {
+                    Component::CurDir => continue,
+                    Component::Normal(part) => {
+                        let c_part = super::runtime_snapshot::cstr_from_os_io(part)?;
+                        let old_sub_raw = unsafe {
+                            libc::openat(
+                                cur_old.as_raw_fd(),
+                                c_part.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if old_sub_raw < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        cur_old = unsafe { OwnedFd::from_raw_fd(old_sub_raw) };
+
+                        let next_raw = unsafe {
+                            libc::openat(
+                                cur_target.as_raw_fd(),
+                                c_part.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if next_raw >= 0 {
+                            cur_target = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                            continue;
+                        }
+                        let open_err = std::io::Error::last_os_error();
+                        if open_err.kind() != std::io::ErrorKind::NotFound {
+                            return Err(std::io::Error::other(format!(
+                                "Restored snapshot has a non-directory or symlink at {}: {}",
+                                part.to_string_lossy(),
+                                open_err
+                            )));
+                        }
+                        if unsafe { libc::mkdirat(cur_target.as_raw_fd(), c_part.as_ptr(), 0o700) }
+                            != 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        #[cfg(test)]
+                        {
+                            if let Ok(guard) =
+                                super::runtime_snapshot::RETAIN_AFTER_PARENT_MKDIR_HOOK.lock()
+                            {
+                                if let Some(hook) = guard.as_ref() {
+                                    hook(cur_target.as_raw_fd(), part);
+                                }
+                            }
+                        }
+                        let created_raw = unsafe {
+                            libc::openat(
+                                cur_target.as_raw_fd(),
+                                c_part.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if created_raw < 0 {
+                            let err = std::io::Error::last_os_error();
+                            super::runtime_snapshot::remove_created_dir_if_owned(
+                                cur_target.as_raw_fd(),
+                                part,
+                                unsafe { libc::geteuid() },
+                            );
+                            return Err(err);
+                        }
+                        let created_fd = unsafe { OwnedFd::from_raw_fd(created_raw) };
+                        let euid = unsafe { libc::geteuid() };
+                        let remove_if_same_inode = |expected_dev: u64, expected_ino: u64| {
+                            if let Ok(cur) = super::runtime_snapshot::fstatat_nofollow(
+                                cur_target.as_raw_fd(),
+                                part,
+                            ) {
+                                if cur.st_dev == expected_dev && cur.st_ino == expected_ino {
+                                    let _ = super::runtime_snapshot::unlinkat_fd(
+                                        cur_target.as_raw_fd(),
+                                        part,
+                                        true,
+                                    );
+                                }
+                            }
+                        };
+                        let mut created_st =
+                            super::runtime_snapshot::fstat_fd(created_fd.as_raw_fd())?;
+                        let created_dev = created_st.st_dev;
+                        let created_ino = created_st.st_ino;
+                        let cur_mode = created_st.st_mode & 0o7777;
+                        if (created_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                            || created_st.st_uid != euid
+                            || (cur_mode & !libc::S_ISGID) != 0o700
+                        {
+                            remove_if_same_inode(created_dev, created_ino);
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "Created target parent {} failed ownership/mode verification",
+                                    part.to_string_lossy()
+                                ),
+                            ));
+                        }
+                        if cur_mode != 0o700 {
+                            if unsafe { libc::fchmod(created_fd.as_raw_fd(), 0o700) } != 0 {
+                                let err = std::io::Error::last_os_error();
+                                remove_if_same_inode(created_dev, created_ino);
+                                return Err(err);
+                            }
+                            created_st =
+                                match super::runtime_snapshot::fstat_fd(created_fd.as_raw_fd()) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        remove_if_same_inode(created_dev, created_ino);
+                                        return Err(e);
+                                    }
+                                };
+                        }
+                        let is_empty = match super::runtime_snapshot::read_dir_names_at(
+                            created_fd.as_raw_fd(),
+                        ) {
+                            Ok(names) => names.is_empty(),
+                            Err(e) => {
+                                remove_if_same_inode(created_dev, created_ino);
+                                return Err(e);
+                            }
+                        };
+                        if (created_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                            || created_st.st_uid != euid
+                            || (created_st.st_mode & 0o7777) != 0o700
+                            || !is_empty
+                        {
+                            remove_if_same_inode(created_dev, created_ino);
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "Created target parent {} failed post-check verification",
+                                    part.to_string_lossy()
+                                ),
+                            ));
+                        }
+                        let old_st = super::runtime_snapshot::fstat_fd(cur_old.as_raw_fd())?;
+                        let dup_created = unsafe {
+                            libc::fcntl(created_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
+                        };
+                        if dup_created < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        created_parents.push((
+                            unsafe { OwnedFd::from_raw_fd(dup_created) },
+                            old_st.st_uid,
+                            old_st.st_gid,
+                            old_st.st_mode,
+                        ));
+                        cur_target = created_fd;
+                    }
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("Unsafe path component in {}", relative.display()),
+                        ));
+                    }
+                }
+            }
+            Ok(cur_target)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_fd(
+            old_root_fd: RawFd,
+            curr_old_fd: RawFd,
+            target_root_fd: RawFd,
             swap: &mut CommittedSwap,
             relative: &Path,
             filter: RuntimeFilter,
-            created_parents: &mut Vec<(PathBuf, std::fs::Metadata)>,
+            created_parents: &mut Vec<(OwnedFd, u32, u32, u32)>,
+            depth: usize,
         ) -> std::io::Result<()> {
-            for entry in std::fs::read_dir(old.join(relative))? {
-                let entry = entry?;
-                let child = relative.join(entry.file_name());
-                let meta = std::fs::symlink_metadata(entry.path())?;
-                if filter.excludes(&child, &meta) {
-                    let destination = swap.target_path.join(&child);
-                    verify_no_symlink_ancestors_with_root(&destination, None)
-                        .map_err(std::io::Error::other)?;
-                    // Parents missing from the restored snapshot (e.g. created by the app after
-                    // the snapshot) are created private and writable here; their live owner/mode
-                    // is applied deepest-first after the walk, so read-only parents still accept
-                    // the retained payloads and the service user can write where it could before.
-                    let mut parent_relative = PathBuf::new();
-                    for component in relative.components() {
-                        parent_relative.push(component);
-                        let target_dir = swap.target_path.join(&parent_relative);
-                        match target_dir.symlink_metadata() {
-                            Ok(meta) if meta.is_dir() => continue,
-                            Ok(_) => {
-                                return Err(std::io::Error::other(format!(
-                                    "Restored snapshot has a non-directory at {}",
-                                    target_dir.display()
-                                )));
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error),
-                        }
+            if depth > super::runtime_snapshot::MAX_RESTORE_WALK_DEPTH {
+                return Err(std::io::Error::other(
+                    super::runtime_snapshot::format_depth_exceeded_error(
+                        &swap.target_path,
+                        relative,
+                        depth,
+                        super::runtime_snapshot::DepthErrorPhase::PostSwap,
+                    ),
+                ));
+            }
+            for fname in super::runtime_snapshot::read_dir_names_at(curr_old_fd)? {
+                let st = super::runtime_snapshot::fstatat_nofollow(curr_old_fd, &fname)?;
+                let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+                let child = relative.join(&fname);
+                if filter.excludes(&child, is_dir) {
+                    let target_parent_fd = ensure_target_parent_fd(
+                        old_root_fd,
+                        target_root_fd,
+                        relative,
+                        created_parents,
+                    )?;
+                    // Listed before the move, so a revert can never miss a payload.
+                    swap.retained.push(child.clone());
+                    super::runtime_snapshot::renameat_noreplace_fd(
+                        curr_old_fd,
+                        &fname,
+                        target_parent_fd.as_raw_fd(),
+                        &fname,
+                    )
+                    .map_err(|e| {
+                        // A stale lookup can show either end wrongly, so the directory listing
+                        // has to agree too.
+                        let is_payload = |dir_fd| {
+                            super::runtime_snapshot::entry_id(dir_fd, &fname)
+                                .map(|id| id == Some((st.st_dev, st.st_ino)))
+                        };
+                        if matches!(is_payload(curr_old_fd), Ok(true))
+                            && matches!(is_payload(target_parent_fd.as_raw_fd()), Ok(false))
+                            && super::runtime_snapshot::read_dir_names_at(curr_old_fd)
+                                .is_ok_and(|names| names.contains(&fname))
                         {
-                            use std::os::unix::fs::DirBuilderExt;
-                            std::fs::DirBuilder::new().mode(0o700).create(&target_dir)?;
+                            swap.retained.pop(); // It certainly never moved.
                         }
-                        let source_meta = std::fs::symlink_metadata(old.join(&parent_relative))?;
-                        created_parents.push((target_dir, source_meta));
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            std::io::Error::other(format!(
+                                "Conflicting snapshot payload at {}",
+                                swap.target_path.join(&child).display()
+                            ))
+                        } else {
+                            e
+                        }
+                    })?;
+                } else if is_dir {
+                    let c_name = super::runtime_snapshot::cstr_from_os_io(&fname)?;
+                    let sub_raw = unsafe {
+                        libc::openat(
+                            curr_old_fd,
+                            c_name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if sub_raw < 0 {
+                        return Err(std::io::Error::last_os_error());
                     }
-                    if destination.symlink_metadata().is_ok() {
-                        return Err(std::io::Error::other(format!(
-                            "Conflicting snapshot payload at {}",
-                            destination.display()
-                        )));
-                    }
-                    std::fs::rename(entry.path(), destination)?;
-                    swap.retained.push(child);
-                } else if meta.is_dir() {
-                    walk(old, swap, &child, filter, created_parents)?;
+                    let sub_fd = unsafe { OwnedFd::from_raw_fd(sub_raw) };
+                    walk_fd(
+                        old_root_fd,
+                        sub_fd.as_raw_fd(),
+                        target_root_fd,
+                        swap,
+                        &child,
+                        filter,
+                        created_parents,
+                        depth + 1,
+                    )?;
                 }
             }
             Ok(())
         }
 
-        if filter != RuntimeFilter::None {
-            if let Some(old) = self
-                .old_path
-                .clone()
-                .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
-            {
-                let mut created_parents = Vec::new();
-                walk(&old, self, Path::new(""), filter, &mut created_parents)?;
-                apply_created_parent_metadata(&created_parents)?;
-            }
-        }
+        let mut created_parents = Vec::new();
+        walk_fd(
+            old_root_fd,
+            old_root_fd,
+            target_root_fd,
+            self,
+            Path::new(""),
+            filter,
+            &mut created_parents,
+            0,
+        )?;
+        apply_created_parent_metadata_fds(created_parents)?;
         Ok(())
     }
 
-    pub(super) fn revert(self) -> std::io::Result<()> {
-        if let Some(old) = &self.old_path {
-            for path in &self.retained {
-                std::fs::rename(self.target_path.join(path), old.join(path))?;
-            }
+    #[cfg(test)]
+    pub(super) fn retain_exclusions(&mut self, filter: RuntimeFilter) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if filter == RuntimeFilter::None {
+            return Ok(());
         }
-        if self.target_path.symlink_metadata()?.is_dir() {
-            std::fs::remove_dir_all(&self.target_path)?;
-        } else {
-            std::fs::remove_file(&self.target_path)?;
-        }
-        if let Some(old) = self.old_path {
-            std::fs::rename(old, self.target_path)?;
-        }
-        Ok(())
+        let Some(old) = self.old_path.clone() else {
+            return Ok(());
+        };
+        let Ok(old_fd) = super::runtime_snapshot::open_dir_chain_nofollow(&old, None, false) else {
+            return Ok(());
+        };
+        let target_fd =
+            super::runtime_snapshot::open_dir_chain_nofollow(&self.target_path, None, false)
+                .map_err(std::io::Error::other)?;
+        self.retain_exclusions_fd(old_fd.as_raw_fd(), target_fd.as_raw_fd(), filter)
     }
 }
 
@@ -844,5 +1156,383 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_state_restore_runtime_filter_parity_table_matches_shell() {
+        #[derive(serde::Deserialize)]
+        struct ParityCase {
+            filter: String,
+            rel: Option<String>,
+            rel_hex: Option<String>,
+            is_dir: bool,
+            excluded: bool,
+        }
+
+        let table_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/fixtures/snapshot_filter_parity.json");
+        let raw = std::fs::read_to_string(&table_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", table_path.display()));
+        let cases: Vec<ParityCase> = serde_json::from_str(&raw).expect("valid parity table JSON");
+        assert!(cases.len() >= 50, "parity table must cover all six filters");
+
+        for case in &cases {
+            let filter = match case.filter.as_str() {
+                "plex" => RuntimeFilter::Plex,
+                "media-server" => RuntimeFilter::MediaServer,
+                "silo" => RuntimeFilter::Silo,
+                "nextcloud" => RuntimeFilter::Nextcloud,
+                "paperless" => RuntimeFilter::Paperless,
+                "calibre" => RuntimeFilter::Calibre,
+                other => panic!("unexpected filter {other:?} in parity table"),
+            };
+            let rel_buf: PathBuf = if let Some(ref rel) = case.rel {
+                PathBuf::from(rel)
+            } else if let Some(ref hex) = case.rel_hex {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt;
+                    assert_eq!(hex.len() % 2, 0, "odd-length rel_hex: {hex}");
+                    let bytes: Vec<u8> = (0..hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex"))
+                        .collect();
+                    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = hex;
+                    continue;
+                }
+            } else {
+                panic!("parity case must specify rel or rel_hex");
+            };
+            let actual = filter.excludes(&rel_buf, case.is_dir);
+            assert_eq!(
+                actual, case.excluded,
+                "parity mismatch for filter={} rel={:?} is_dir={}",
+                case.filter, rel_buf, case.is_dir
+            );
+        }
+    }
+
+    #[test]
+    fn test_state_restore_media_server_preflight_charges_regular_file_with_excluded_name() {
+        let _env_guard = crate::ENV_TEST_MUTEX.blocking_lock();
+        let root = PathBuf::from("/var/tmp").join(format!(
+            "af-state-restore-media-regfile-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let env = crate::PackageExecutionEnv {
+            fs_root: Some(root.join("host")),
+            temp_dir: root.join("staging"),
+            recovery_root: Some(root.join("recovery")),
+            ..Default::default()
+        };
+        let live = env.fs_root.as_ref().unwrap().join("var/lib/jellyfin");
+        std::fs::create_dir_all(&live).unwrap();
+        // Sparse 3 GiB regular file named "metadata": only directories are excluded by MediaServer.
+        std::fs::File::create(live.join("metadata"))
+            .unwrap()
+            .set_len(3 * 1024 * 1024 * 1024)
+            .unwrap();
+
+        let err = PackageRuntimeSnapshot::capture("jellyfin", &[], &env, false)
+            .expect_err("3 GiB regular file named metadata must trigger the copy ceiling");
+        assert!(err.contains("2147483648-byte copy ceiling"), "{err}");
+        assert!(err.contains("metadata"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_state_restore_planted_symlinks_match_filter_policy_without_following() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let _env_guard = crate::ENV_TEST_MUTEX.blocking_lock();
+        let root = PathBuf::from("/var/tmp").join(format!(
+            "af-state-restore-planted-symlinks-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_secret = outside.join("secret.txt");
+        std::fs::write(&outside_secret, "DO_NOT_READ_OR_TOUCH").unwrap();
+        let outside_ino = std::fs::symlink_metadata(&outside_secret).unwrap().ino();
+
+        // Each tuple: (package, logical_dir, kept_file, symlinks: &[(rel, excluded)])
+        type PlantedCase<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, bool)]);
+        let cases: &[PlantedCase<'_>] = &[
+            (
+                "jellyfin",
+                "var/lib/jellyfin",
+                "config/system.xml",
+                &[("data", false), ("cache", false)],
+            ),
+            (
+                "silo",
+                "var/lib/silo",
+                "config/app.conf",
+                &[("data", false), ("cache", true)],
+            ),
+            (
+                "nextcloud",
+                "var/www/nextcloud",
+                "config/config.php",
+                &[("data", true), ("cache", false)],
+            ),
+            (
+                "paperless-ngx",
+                "var/lib/paperless",
+                "config/paperless.conf",
+                &[("data", false), ("cache", false), ("media", true)],
+            ),
+            (
+                "plex",
+                "var/lib/plexmediaserver",
+                "Library/Application Support/Plex Media Server/Preferences.xml",
+                &[
+                    ("data", false),
+                    ("cache", false),
+                    ("Library/Application Support/Plex Media Server/Cache", true),
+                ],
+            ),
+            (
+                "calibreweb",
+                "var/lib/calibre-library",
+                "metadata.db",
+                &[("data", true), ("cache", true), ("extra.db", false)],
+            ),
+        ];
+
+        for &(package, logical, kept_rel, symlinks) in cases {
+            let case_root = root.join(package);
+            let env = crate::PackageExecutionEnv {
+                fs_root: Some(case_root.join("host")),
+                temp_dir: case_root.join("staging"),
+                recovery_root: Some(case_root.join("recovery")),
+                ..Default::default()
+            };
+            let live = env.fs_root.as_ref().unwrap().join(logical);
+            let kept_path = live.join(kept_rel);
+            std::fs::create_dir_all(kept_path.parent().unwrap()).unwrap();
+            std::fs::write(&kept_path, "original").unwrap();
+
+            let mut orig_link_inos = Vec::new();
+            for &(link_rel, excluded) in symlinks {
+                let lp = live.join(link_rel);
+                std::fs::create_dir_all(lp.parent().unwrap()).unwrap();
+                symlink(&outside, &lp).unwrap();
+                orig_link_inos.push((
+                    link_rel,
+                    excluded,
+                    std::fs::symlink_metadata(&lp).unwrap().ino(),
+                ));
+            }
+
+            let mut snapshot = PackageRuntimeSnapshot::capture(package, &[], &env, false)
+                .unwrap_or_else(|e| panic!("{package} capture failed: {e}"));
+            let backup = snapshot
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    RuntimeSnapshotEntry::Directory {
+                        target_path,
+                        backup_path,
+                        ..
+                    } if *target_path == live => Some(backup_path.clone()),
+                    _ => None,
+                })
+                .expect("directory backup entry");
+
+            for &(link_rel, excluded, _) in &orig_link_inos {
+                let bp = backup.join(link_rel);
+                if excluded {
+                    assert!(
+                        std::fs::symlink_metadata(&bp).is_err(),
+                        "{package}: excluded symlink {link_rel} must not be copied into backup"
+                    );
+                } else {
+                    let bmeta = std::fs::symlink_metadata(&bp).unwrap_or_else(|e| {
+                        panic!("{package}: non-excluded symlink {link_rel} missing in backup: {e}")
+                    });
+                    assert!(
+                        bmeta.file_type().is_symlink(),
+                        "{package}: non-excluded symlink {link_rel} must stay a symlink in backup (never followed)"
+                    );
+                    assert_eq!(std::fs::read_link(&bp).unwrap(), outside);
+                }
+            }
+
+            std::fs::write(&kept_path, "mutated").unwrap();
+            snapshot
+                .restore()
+                .unwrap_or_else(|e| panic!("{package} restore failed: {e}"));
+            assert_eq!(std::fs::read_to_string(&kept_path).unwrap(), "original");
+
+            for &(link_rel, excluded, orig_ino) in &orig_link_inos {
+                let lp = live.join(link_rel);
+                let lmeta = std::fs::symlink_metadata(&lp).unwrap();
+                assert!(
+                    lmeta.file_type().is_symlink(),
+                    "{package}: {link_rel} must remain a symlink"
+                );
+                assert_eq!(std::fs::read_link(&lp).unwrap(), outside);
+                if excluded {
+                    assert_eq!(
+                        lmeta.ino(),
+                        orig_ino,
+                        "{package}: excluded symlink {link_rel} must be retained in place by rename"
+                    );
+                }
+            }
+
+            assert_eq!(
+                std::fs::read_to_string(&outside_secret).unwrap(),
+                "DO_NOT_READ_OR_TOUCH"
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&outside_secret).unwrap().ino(),
+                outside_ino
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_state_restore_deep_excluded_dir_4200_levels_never_blocks_capture_or_restore() {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::fs::MetadataExt;
+
+        const EXCLUDED_DEPTH: usize = 4200;
+        const { assert!(EXCLUDED_DEPTH <= 5000) };
+
+        let _env_guard = crate::ENV_TEST_MUTEX.blocking_lock();
+        let root = PathBuf::from("/var/tmp").join(format!(
+            "af-state-restore-deep-excluded-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let env = crate::PackageExecutionEnv {
+            fs_root: Some(root.join("host")),
+            temp_dir: root.join("staging"),
+            recovery_root: Some(root.join("recovery")),
+            ..Default::default()
+        };
+        let live = env.fs_root.as_ref().unwrap().join("var/lib/jellyfin");
+        std::fs::create_dir_all(live.join("data")).unwrap();
+        std::fs::write(live.join("data/jellyfin.db"), "original-db").unwrap();
+        let cache_dir = live.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_ino = std::fs::symlink_metadata(&cache_dir).unwrap().ino();
+
+        // Build 4200 nested `d` levels fd-relative under `cache/`.
+        let c_cache = CString::new(cache_dir.to_string_lossy().as_bytes()).unwrap();
+        let raw = unsafe {
+            libc::open(
+                c_cache.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw >= 0);
+        let mut cur = unsafe { OwnedFd::from_raw_fd(raw) };
+        let c_d = CString::new("d").unwrap();
+        for _ in 0..EXCLUDED_DEPTH {
+            assert_eq!(
+                unsafe { libc::mkdirat(cur.as_raw_fd(), c_d.as_ptr(), 0o755) },
+                0
+            );
+            let next_raw = unsafe {
+                libc::openat(
+                    cur.as_raw_fd(),
+                    c_d.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            assert!(next_raw >= 0);
+            cur = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+        drop(cur);
+
+        let mut snapshot = PackageRuntimeSnapshot::capture("jellyfin", &[], &env, false)
+            .expect("4200-level excluded cache/ must not block capture");
+        let backup = snapshot
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                RuntimeSnapshotEntry::Directory {
+                    target_path,
+                    backup_path,
+                    ..
+                } if *target_path == live => Some(backup_path.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!backup.join("cache").exists());
+
+        std::fs::write(live.join("data/jellyfin.db"), "mutated-db").unwrap();
+        snapshot
+            .restore()
+            .expect("4200-level excluded cache/ must not block restore");
+
+        assert_eq!(
+            std::fs::read_to_string(live.join("data/jellyfin.db")).unwrap(),
+            "original-db"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&cache_dir).unwrap().ino(),
+            cache_ino,
+            "excluded 4200-level cache/ must be retained by rename"
+        );
+
+        let status = std::process::Command::new("rm")
+            .args(["-rf", "--one-file-system", "--"])
+            .arg(&root)
+            .status()
+            .expect("rm -rf cleanup");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn test_state_restore_copy_ceiling_clips_long_offending_path() {
+        let _env_guard = crate::ENV_TEST_MUTEX.blocking_lock();
+        let root = PathBuf::from("/var/tmp").join(format!(
+            "af-state-restore-ceiling-clip-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let env = crate::PackageExecutionEnv {
+            fs_root: Some(root.join("host")),
+            temp_dir: root.join("staging"),
+            recovery_root: Some(root.join("recovery")),
+            ..Default::default()
+        };
+        let mut dir = env.fs_root.as_ref().unwrap().join("var/lib/sonarr");
+        for i in 0..15 {
+            dir = dir.join(format!("segment_{i:02}_xxxxxxxxxxxxxxxxxxxx"));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let huge = dir.join("giant.db");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(2200 * 1024 * 1024)
+            .unwrap();
+
+        let err = PackageRuntimeSnapshot::capture("sonarr", &[], &env, false)
+            .expect_err("must exceed copy ceiling");
+        assert!(err.contains("2147483648-byte copy ceiling"), "{err}");
+        assert!(
+            err.contains("…"),
+            "long offending path must be clipped: {err}"
+        );
+        assert!(
+            err.contains("giant.db"),
+            "clipped path must keep filename: {err}"
+        );
+        assert!(err.len() < 320, "clipped error should stay concise: {err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

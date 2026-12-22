@@ -65,13 +65,22 @@ class DurableRecoveryStorageTests(unittest.TestCase):
                     env.pop(key, None)
                 else:
                     env[key] = str(value)
-        return subprocess.run(
-            ["bash", "-c", script],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            env=env,
-        )
+        fd, script_path = tempfile.mkstemp(prefix="af-durable-sh-", suffix=".sh", dir="/var/tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(script)
+            return subprocess.run(
+                ["bash", script_path],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=env,
+            )
+        finally:
+            try:
+                os.unlink(script_path)
+            except OSError:
+                pass
 
 
     def test_shell_recovery_helpers_validate_paths_symlinks_permissions_and_ephemeral_roots(self):
@@ -306,18 +315,19 @@ printf 'BACKUP=%s\\nRC=%d\\n' "$RUNTIME_BACKUP" "$rc"
                 self.assertEqual(list(recovery_root.glob(f"{prefix}*")), [])
                 self.assertEqual(list((fixture.root / "tmp").glob(f"{prefix}*")), [])
 
-                # Force restore copy failure during failed update to trigger incomplete rollback preservation.
-                fixture.file(
-                    "mock-bin/cp",
-                    """#!/usr/bin/python3
-import os, sys
-source = next(arg for arg in sys.argv[1:] if not arg.startswith('-'))
-needle = os.environ.get('AF_FAIL_RESTORE_SUBSTR', '')
-if needle and needle in source:
-    sys.exit(75)
-os.execv('/usr/bin/cp', ['/usr/bin/cp', *sys.argv[1:]])
-""",
-                ).chmod(0o755)
+                # Force restore failure during failed update to trigger incomplete rollback preservation.
+                needle = "safe_restore_path_from_backup() {"
+                for rel_common in ("packages/common.sh", "opt/AetherFlow/packages/common.sh"):
+                    staged_common = fixture.root / rel_common
+                    common_text = staged_common.read_text()
+                    self.assertIn(needle, common_text)
+                    staged_common.write_text(
+                        common_text.replace(
+                            needle,
+                            needle + ' if [[ -n "${AF_FAIL_RESTORE_SUBSTR:-}" && "$1" == *"${AF_FAIL_RESTORE_SUBSTR}"* ]]; then return 75; fi;',
+                            1,
+                        )
+                    )
                 failed = fixture.run(
                     "update",
                     AF_FIXTURE_FAILURE="service",

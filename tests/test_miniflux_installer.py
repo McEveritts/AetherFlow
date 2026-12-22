@@ -37,6 +37,17 @@ class MinifluxFixture(InstallerFixture):
                     "MASTER_USER=admin\nMASTER_PASS=bootstrap-password\n",
                     'MASTER_USER="${AF_TEST_MASTER_USER-admin}"\nMASTER_PASS="${AF_TEST_MASTER_PASS-bootstrap-password}"\n',
                 )
+                # Let a test make the rollback of one path fail (AF_TEST_FAIL_RESTORE_PATH).
+                restore_fn = "safe_restore_path_from_backup() {"
+                if restore_fn not in text:
+                    raise AssertionError(f"{restore_fn!r} not found in {p}")
+                text = text.replace(
+                    restore_fn,
+                    restore_fn
+                    + ' if [[ -n "${AF_TEST_FAIL_RESTORE_PATH:-}" && "$2" == "$AF_TEST_FAIL_RESTORE_PATH" ]];'
+                    + ' then echo "injected-restore-failure $2" >&2; return 1; fi;',
+                    1,
+                )
                 p.write_text(text, encoding="utf-8")
         self.publish_release("2.3.5")
         self.publish_release("2.3.6")
@@ -1936,14 +1947,15 @@ class TestMinifluxInstaller(unittest.TestCase):
             res = fx.run_install(
                 AF_TEST_LATEST_VERSION="2.3.5",
                 AF_FIXTURE_FAILURE="admin-seed",
-                AF_TEST_MOUNTPOINT_PATH=blocked_app,
+                AF_TEST_FAIL_RESTORE_PATH=blocked_app,
             )
             self.assertNotEqual(res.returncode, 0)
             combined = res.stdout + res.stderr
             self.assertIn("[ERROR]", combined)
+            self.assertIn(f"injected-restore-failure {blocked_app}", combined)
             self.assertIn("incomplete_rollback", combined)
             self.assertFalse(fx.lock.exists())
-            # Rollback failed due to mountpoint refusal on /opt/miniflux, skipping miniflux_rollback_hook.
+            # Rolling back /opt/miniflux failed, so miniflux_rollback_hook was skipped.
             self.assertTrue((fx.root / "opt/miniflux").is_dir(), "Expected /opt/miniflux to remain when rollback fails")
             etc_dir = fx.root / "etc/miniflux"
             self.assertTrue(etc_dir.is_dir(), "Expected /etc/miniflux to remain on disk")
@@ -2102,7 +2114,7 @@ class TestMinifluxInstaller(unittest.TestCase):
                     res = fx.run_install(
                         AF_TEST_LATEST_VERSION="2.3.5",
                         AF_FIXTURE_FAILURE=mode,
-                        AF_TEST_MOUNTPOINT_PATH=blocked_app,
+                        AF_TEST_FAIL_RESTORE_PATH=blocked_app,
                     )
                 finally:
                     if prev_hup is not None:
@@ -2112,6 +2124,7 @@ class TestMinifluxInstaller(unittest.TestCase):
                 # Prove rollback actually failed (incomplete_rollback emitted, /opt/miniflux and /etc/miniflux
                 # present, and miniflux_rollback_hook was skipped leaving provenance on disk), so the INT/TERM
                 # trap — not rollback hook cleanup — unlinked the seed artifacts.
+                self.assertIn(f"injected-restore-failure {blocked_app}", res.stdout + res.stderr)
                 self.assertIn("incomplete_rollback", res.stdout + res.stderr)
                 self.assertTrue((fx.root / "opt/miniflux").is_dir(), "Expected /opt/miniflux to remain when rollback fails")
                 etc_dir = fx.root / "etc/miniflux"

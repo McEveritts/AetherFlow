@@ -3927,6 +3927,93 @@ class DaguInstallerTests(unittest.TestCase):
         self.assertIn('DEFAULT_SCRATCH_ROOT="/var/tmp"', installer_src)
         self.assertIn('DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"', remover_src)
 
+    def test_safety_hook_masks_unit_when_archive_restore_fails(self):
+        """dagu_rollback_safety_hook disables & masks af-dagu.service even when
+        an earlier safe_restore_path_from_backup step fails (restored=false)."""
+        r1 = self.run_script("install")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        for uf in self.users_dir.glob("*.json"):
+            uf.unlink()
+
+        # Sabotage safe_restore_path_from_backup in staged state_restore.sh so rollback restore fails.
+        staged_sd = self.root / "opt/AetherFlow/packages/lib/state_restore.sh"
+        sd_text = staged_sd.read_text(encoding="utf-8")
+        needle = "safe_restore_path_from_backup() {"
+        self.assertIn(needle, sd_text)
+        staged_sd.write_text(
+            sd_text.replace(needle, needle + " return 1; ", 1),
+            encoding="utf-8",
+        )
+
+        self.prepare_release("2.31.0")
+        (self.root / "health-probes.log").unlink(missing_ok=True)
+        r_fail = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_CONFIG_PASS="EmptyStoreRestoreFail99",
+            AF_TEST_FAIL_HEALTH_AFTER="1",
+            AF_DAGU_READINESS_ATTEMPTS="3",
+        )
+        self.assertNotEqual(r_fail.returncode, 0)
+        self.assertFalse(self.initial_admin_pass_file.exists())
+        self.assertTrue(
+            self.unit_file.is_symlink() and os.readlink(self.unit_file) == "/dev/null",
+            f"Safety hook must still mask af-dagu.service when archive restore fails: {r_fail.stderr}",
+        )
+        self.assertTrue(self.rollback_mask_marker.is_file())
+        enabled_units = json.loads((self.root / ".mock-enabled.json").read_text(encoding="utf-8"))
+        self.assertNotIn("af-dagu.service", enabled_units)
+        combined = (r_fail.stdout + r_fail.stderr).lower()
+        self.assertIn("incomplete", combined)
+        self.assertIn("failed to fully restore previous", combined)
+
+    def test_safety_hook_stops_and_masks_on_pre_stop_stage_failure(self):
+        """On an early failure inside stage_app_archive BEFORE stop_systemd_unit
+        runs (AF_ARCHIVE_STOPPED=false, AF_ARCHIVE_ACTIVATED=false), dagu_rollback_safety_hook stops
+        the still-running af-dagu.service before disabling/masking it and reports accurately."""
+        r1 = self.run_script("install")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        for uf in self.users_dir.glob("*.json"):
+            uf.unlink()
+        running_before = json.loads((self.root / ".mock-running.json").read_text(encoding="utf-8"))
+        self.assertIn("af-dagu.service", running_before)
+
+        # Sabotage stage_app_archive right after it sets its EXIT trap (and before stop_systemd_unit)
+        # by making the extracted executable check fail with an empty archive.
+        staged_cd = self.root / "opt/AetherFlow/packages/lib/config_database.sh"
+        cd_text = staged_cd.read_text(encoding="utf-8")
+        needle = 'mkdir "$AF_ARCHIVE_BACKUP/release"'
+        self.assertIn(needle, cd_text)
+        staged_cd.write_text(
+            cd_text.replace(needle, needle + '; echo "simulated early stage failure" >&2; return 1', 1),
+            encoding="utf-8",
+        )
+
+        self.prepare_release("2.31.0")
+        r_early = self.run_script(
+            "install",
+            AF_PACKAGE_ACTION="update",
+            AF_CONFIG_PASS="EmptyStoreEarlyFail99",
+        )
+        self.assertNotEqual(r_early.returncode, 0)
+        running_after = json.loads((self.root / ".mock-running.json").read_text(encoding="utf-8"))
+        enabled_after = json.loads((self.root / ".mock-enabled.json").read_text(encoding="utf-8"))
+        self.assertNotIn(
+            "af-dagu.service",
+            running_after,
+            f"Safety hook must stop still-running unit before masking: {r_early.stderr}",
+        )
+        self.assertNotIn("af-dagu.service", enabled_after)
+        self.assertTrue(
+            self.unit_file.is_symlink() and os.readlink(self.unit_file) == "/dev/null",
+            f"Safety hook must mask af-dagu.service on pre-stop failure: {r_early.stderr}",
+        )
+        self.assertTrue(self.rollback_mask_marker.is_file())
+        combined = (r_early.stdout + r_early.stderr).lower()
+        self.assertIn("left previous dagu files untouched", combined)
+        self.assertIn("stopped, disabled, and masked", combined)
+        self.assertNotIn("restored previous dagu files", combined)
+
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Requires Linux Bash")
 class DaguCatalogLifecycleContract(unittest.TestCase):

@@ -2768,18 +2768,23 @@ esac
         self.assertEqual(r_retry.returncode, 0, self.combined_output(r_retry))
         self.assertEqual((self.app_dir / ".af-version").read_text(encoding="utf-8").strip(), "2.2.0")
 
-        # (2) Skipped-hook path (Probe B / Finding 2): config-restore mv fails BEFORE hook runs ->
+        # (2) Skipped-hook path (Probe B / Finding 2): config restore fails BEFORE hook runs ->
         #     drop-in MUST STILL be written (before rollback_app_archive_update ran), unit not restarted,
         #     and Case C recovers cleanly.
         self._seed_db()
         (self.root / ".mock-db-mutated").unlink(missing_ok=True)
         cfg = str(self.config_dir)
-        mv_cfg_shim = self._write_mv_shim(
-            f'''case "$prev" in
-    */.tuwunel.af-restore.*/restored)
-        if [ "$last" = "{cfg}" ]; then echo injected-config-restore >&2; exit 1; fi ;;
-esac
-'''
+        restore_lib = self.root / "opt/AetherFlow/packages/lib/state_restore.sh"
+        restore_lib_text = restore_lib.read_text(encoding="utf-8")
+        restore_fn = "safe_restore_path_from_backup() {"
+        self.assertIn(restore_fn, restore_lib_text)
+        restore_lib.write_text(
+            restore_lib_text.replace(
+                restore_fn,
+                f'{restore_fn} if [[ "$2" == "{cfg}" ]]; then echo injected-config-restore >&2; return 1; fi;',
+                1,
+            ),
+            encoding="utf-8",
         )
         self.prepare_release("2.3.0")
         (self.root / "commands.tsv").write_text("", encoding="utf-8")
@@ -2789,8 +2794,9 @@ esac
             AF_TEST_MUTATE_DB_ON_RESTART="1",
             AF_TEST_FAIL_HEALTH="1",
         )
-        mv_cfg_shim.unlink()
+        restore_lib.write_text(restore_lib_text, encoding="utf-8")
         self.assertNotEqual(r_skip.returncode, 0)
+        self.assertIn("injected-config-restore", r_skip.stderr)
         out_skip = self.combined_output(r_skip)
         self.assertIn("recovery is incomplete", out_skip)
         self.assertTrue(
