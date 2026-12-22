@@ -16,6 +16,17 @@ pub(super) enum RuntimeFilter {
     Changedetection,
 }
 
+// Keep in sync with DISPATCHARR_EXCLUDES in packages/lib/state_restore.sh
+const DISPATCHARR_DATA_EXCLUDES: &[&str] = &[
+    "media/cached_epg",
+    "media/cached_m3u",
+    "cache",
+    "logo_cache",
+    "logs",
+    "backups",
+    "recordings",
+];
+
 // The IDE user's home (/var/lib/code-server) is writable anywhere by the IDE user: workspaces,
 // toolchains, extensions and editor caches can exceed the snapshot ceiling. Snapshot an
 // allowlist of editor state only (excluded entries stay live on restore); the installer keeps
@@ -54,6 +65,18 @@ impl RuntimeFilter {
             ("nextcloud", Some("var/www/nextcloud" | "var/www/html/nextcloud")) => Self::Nextcloud,
             ("paperless-ngx", Some("var/lib/paperless")) => Self::Paperless,
             ("calibreweb", Some("var/lib/calibre-library")) => Self::Calibre,
+            // Regenerable EPG/M3U/logo caches, logs, rotating backups and DVR recordings
+            // can grow past the snapshot ceiling; keep the ownership marker, plugins,
+            // logos and uploads.
+            ("dispatcharr", Some("var/lib/dispatcharr")) => {
+                Self::BulkPayload(DISPATCHARR_DATA_EXCLUDES)
+            }
+            // The Python venv (torch + sentence-transformers) and build-time frontend
+            // node_modules exceed the 2 GiB ceiling; installpackage-dispatcharr keeps
+            // its own atomic /opt/dispatcharr.af-backup.*/app rollback copy.
+            ("dispatcharr", Some("opt/dispatcharr")) => {
+                Self::BulkPayload(&["env", "frontend/node_modules"])
+            }
             ("copyparty", Some("var/lib/copyparty")) => Self::Copyparty,
             // Downloaded media, photo originals, model weights and ML caches are
             // operator payloads that installers never migrate; keep app state only.
@@ -1159,6 +1182,171 @@ mod tests {
     }
 
     #[test]
+    fn dispatcharr_preflight_ignores_venv_node_modules_and_regenerable_data_dirs() {
+        let _env_guard = crate::ENV_TEST_MUTEX.blocking_lock();
+        let (root, env) = fixture();
+        let live_opt = env.fs_root.as_ref().unwrap().join("opt/dispatcharr");
+        let live_data = env.fs_root.as_ref().unwrap().join("var/lib/dispatcharr");
+
+        let kept_opt = [
+            "version.py",
+            ".af-version",
+            "aetherflow_asgi.py",
+            "frontend/dist/index.html",
+            "static/assets/app.js",
+        ];
+        for rel in kept_opt {
+            let p = live_opt.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "original-opt").unwrap();
+        }
+        let excluded_opt = [
+            "env/lib/python3.13/site-packages/torch/libtorch.so",
+            "frontend/node_modules/react/index.js",
+        ];
+        let mut opt_inodes = Vec::new();
+        for rel in excluded_opt {
+            let p = live_opt.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::File::create(&p)
+                .unwrap()
+                .set_len(2500 * 1024 * 1024)
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                opt_inodes.push((rel, std::fs::symlink_metadata(&p).unwrap().ino()));
+            }
+        }
+
+        let kept_data = [
+            ".aetherflow-data-owner",
+            "plugins/custom/plugin.py",
+            "logos/channel.png",
+            "uploads/m3us/local.m3u",
+            "media/custom.txt",
+        ];
+        for rel in kept_data {
+            let p = live_data.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "original-data").unwrap();
+        }
+        let excluded_data = [
+            "media/cached_epg/2.xml",
+            "media/cached_m3u/1.m3u",
+            "cache/celerybeat-schedule",
+            "logo_cache/1.png",
+            "logs/dispatcharr.log",
+            "backups/dispatcharr-backup.zip",
+            "recordings/show.ts",
+        ];
+        let mut data_inodes = Vec::new();
+        for rel in excluded_data {
+            let p = live_data.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::File::create(&p)
+                .unwrap()
+                .set_len(2500 * 1024 * 1024)
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                data_inodes.push((rel, std::fs::symlink_metadata(&p).unwrap().ino()));
+            }
+        }
+
+        let mut snapshot = PackageRuntimeSnapshot::capture("dispatcharr", &[], &env, false)
+            .expect("dispatcharr capture succeeds despite >2 GiB venv/node_modules/cache");
+        let backup_for = |target: &Path| {
+            snapshot
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    RuntimeSnapshotEntry::Directory {
+                        target_path,
+                        backup_path,
+                        ..
+                    } if target_path == target => Some(backup_path.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let opt_backup = backup_for(&live_opt);
+        let data_backup = backup_for(&live_data);
+
+        for rel in kept_opt {
+            if is_receipt_file_name(rel) {
+                assert!(
+                    snapshot
+                        .embedded_receipts
+                        .iter()
+                        .any(|r| r.path == live_opt.join(rel)),
+                    "expected embedded receipt {rel}"
+                );
+            } else {
+                assert!(opt_backup.join(rel).is_file(), "expected kept opt {rel}");
+            }
+        }
+        for rel in excluded_opt {
+            assert!(
+                !opt_backup.join(rel).exists(),
+                "excluded opt payload {rel} must not be copied into backup"
+            );
+        }
+        for rel in kept_data {
+            assert!(data_backup.join(rel).is_file(), "expected kept data {rel}");
+        }
+        for rel in excluded_data {
+            assert!(
+                !data_backup.join(rel).exists(),
+                "excluded data payload {rel} must not be copied into backup"
+            );
+        }
+
+        for rel in kept_opt {
+            std::fs::write(live_opt.join(rel), "mutated-opt").unwrap();
+        }
+        for rel in kept_data {
+            std::fs::write(live_data.join(rel), "mutated-data").unwrap();
+        }
+        snapshot.restore().expect("dispatcharr restore succeeds");
+
+        for rel in kept_opt {
+            assert_eq!(
+                std::fs::read_to_string(live_opt.join(rel)).unwrap(),
+                "original-opt"
+            );
+        }
+        for rel in kept_data {
+            assert_eq!(
+                std::fs::read_to_string(live_data.join(rel)).unwrap(),
+                "original-data"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for (rel, orig_ino) in opt_inodes {
+                assert_eq!(
+                    std::fs::symlink_metadata(live_opt.join(rel)).unwrap().ino(),
+                    orig_ino,
+                    "excluded opt payload {rel} must be retained in place via rename"
+                );
+            }
+            for (rel, orig_ino) in data_inodes {
+                assert_eq!(
+                    std::fs::symlink_metadata(live_data.join(rel))
+                        .unwrap()
+                        .ino(),
+                    orig_ino,
+                    "excluded data payload {rel} must be retained in place via rename"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn test_state_restore_runtime_filter_parity_table_matches_shell() {
         #[derive(serde::Deserialize)]
         struct ParityCase {
@@ -1184,6 +1372,7 @@ mod tests {
                 "nextcloud" => RuntimeFilter::Nextcloud,
                 "paperless" => RuntimeFilter::Paperless,
                 "calibre" => RuntimeFilter::Calibre,
+                "dispatcharr" => RuntimeFilter::BulkPayload(DISPATCHARR_DATA_EXCLUDES),
                 other => panic!("unexpected filter {other:?} in parity table"),
             };
             let rel_buf: PathBuf = if let Some(ref rel) = case.rel {
@@ -1303,6 +1492,16 @@ mod tests {
                 "var/lib/calibre-library",
                 "metadata.db",
                 &[("data", true), ("cache", true), ("extra.db", false)],
+            ),
+            (
+                "dispatcharr",
+                "var/lib/dispatcharr",
+                "plugins/custom/plugin.py",
+                &[
+                    ("media/cached_epg", true),
+                    ("cache", true),
+                    ("logos/ext", false),
+                ],
             ),
         ];
 

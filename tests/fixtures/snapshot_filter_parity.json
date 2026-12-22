@@ -103,5 +103,25 @@
   {"filter": "calibre", "rel": "foo.db.", "is_dir": false, "excluded": true},
   {"filter": "calibre", "rel": "data", "is_dir": false, "excluded": true},
   {"filter": "calibre", "rel": "cache", "is_dir": false, "excluded": true},
-  {"filter": "calibre", "rel": "Author", "is_dir": true, "excluded": false}
+  {"filter": "calibre", "rel": "Author", "is_dir": true, "excluded": false},
+
+  {"filter": "dispatcharr", "rel": "media/cached_epg", "is_dir": true, "excluded": true},
+  {"filter": "dispatcharr", "rel": "media/cached_epg", "is_dir": false, "excluded": true},
+  {"filter": "dispatcharr", "rel": "media/Cached_epg", "is_dir": true, "excluded": false},
+  {"filter": "dispatcharr", "rel": "media/cached_m3u", "is_dir": true, "excluded": true},
+  {"filter": "dispatcharr", "rel": "media/cached_m3u", "is_dir": false, "excluded": true},
+  {"filter": "dispatcharr", "rel": "cache", "is_dir": true, "excluded": true},
+  {"filter": "dispatcharr", "rel": "cache", "is_dir": false, "excluded": true},
+  {"filter": "dispatcharr", "rel": "Cache", "is_dir": true, "excluded": false},
+  {"filter": "dispatcharr", "rel": "plugins/cache", "is_dir": true, "excluded": false},
+  {"filter": "dispatcharr", "rel": "logo_cache", "is_dir": true, "excluded": true},
+  {"filter": "dispatcharr", "rel": "logs", "is_dir": true, "excluded": true},
+  {"filter": "dispatcharr", "rel": "backups", "is_dir": true, "excluded": true},
+  {"filter": "dispatcharr", "rel": "recordings", "is_dir": true, "excluded": true},
+  {"filter": "dispatcharr", "rel": "media", "is_dir": true, "excluded": false},
+  {"filter": "dispatcharr", "rel": "media/custom.txt", "is_dir": false, "excluded": false},
+  {"filter": "dispatcharr", "rel": "plugins", "is_dir": true, "excluded": false},
+  {"filter": "dispatcharr", "rel": "logos", "is_dir": true, "excluded": false},
+  {"filter": "dispatcharr", "rel": "uploads/m3us", "is_dir": true, "excluded": false},
+  {"filter": "dispatcharr", "rel": ".aetherflow-data-owner", "is_dir": false, "excluded": false}
 ]

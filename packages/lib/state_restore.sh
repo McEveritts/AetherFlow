@@ -10,6 +10,7 @@ af_state_snapshot_filter_for_path() {
         */var/www/nextcloud|*/var/www/html/nextcloud) printf 'nextcloud\n' ;;
         */var/lib/paperless) printf 'paperless\n' ;;
         */var/lib/calibre-library) printf 'calibre\n' ;;
+        */var/lib/dispatcharr) printf 'dispatcharr\n' ;;
         *) return 1 ;;
     esac
 }
@@ -37,7 +38,7 @@ with contextlib.suppress(OSError, ValueError):
 PROTECTED_EXACT = frozenset(("", "/", "/etc", "/opt", "/srv", "/var", "/var/lib", "/var/www", "/home", "/usr", "/data"))
 
 # Keep in sync with RuntimeFilter::excludes in backend-rs/crates/af-runner/src/package_lifecycle/snapshot_policy.rs
-VALID_FILTERS = ("plex", "media-server", "silo", "nextcloud", "paperless", "calibre")
+VALID_FILTERS = ("plex", "media-server", "silo", "nextcloud", "paperless", "calibre", "dispatcharr")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 PLEX_EXCLUDES = frozenset(("Cache", "Media", "Metadata", "Codecs", "Crash Reports", "Diagnostics", "Logs", "Updates"))
 MEDIA_SERVER_EXCLUDES = frozenset((
@@ -45,6 +46,15 @@ MEDIA_SERVER_EXCLUDES = frozenset((
     "subtitles", "attachments", "keyframes", "backups", "sqlitebackups", "log", "logs",
 ))
 SILO_EXCLUDES = frozenset(("cache", "downloads", "transcode", "transcodes", "log", "logs"))
+DISPATCHARR_EXCLUDES = frozenset((
+    ("media", "cached_epg"),
+    ("media", "cached_m3u"),
+    ("cache",),
+    ("logo_cache",),
+    ("logs",),
+    ("backups",),
+    ("recordings",),
+))
 CALIBRE_KEEP_EXTS = frozenset((".db", ".db-wal", ".db-shm", ".json", ".conf", ".ini", ".yaml", ".yml", ".toml", ".cfg"))
 RECEIPT_NAMES = frozenset((".af-version", ".af-components.json"))
 
@@ -70,6 +80,8 @@ def is_excluded(filter_name, rel_parts, is_dir):
         dot = lower.rfind(".")
         ext = lower[dot:] if dot > 0 else ""
         return ext not in CALIBRE_KEEP_EXTS
+    if filter_name == "dispatcharr":
+        return rel_parts in DISPATCHARR_EXCLUDES
     return False
 
 
