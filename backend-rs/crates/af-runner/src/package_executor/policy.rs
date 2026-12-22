@@ -340,10 +340,15 @@ pub struct ResolvedRunnerChannel {
 /// Rules:
 /// - `update_channel` must be empty, `stable`, or `nightly`.
 /// - `nightly` must be declared in `pkg_def.update_channels`; otherwise refused.
-/// - `channel_switch` is only valid for `install`, `reinstall`, and `update`.
-/// - For `channel != nightly && channel_switch`, accepted only when `pkg_def`
-///   declares a valid nightly channel or `stored_installed_channel` is `nightly`
-///   (leaving a nightly channel that was removed from the catalog).
+/// - `channel_switch` is never valid for `install` or `remove`/`uninstall`.
+/// - For `action == update && channel_switch`, an explicit non-empty
+///   `expected_target_version` is required (the update checker's confirmed target).
+/// - For `action == reinstall && channel_switch`, only the catalog-withdrawal
+///   exception is accepted: `channel == stable`, `pkg_def` no longer declares a
+///   valid nightly channel, and `stored_installed_channel` is `nightly`.
+/// - For `channel != nightly && channel_switch` on `update`, accepted only when
+///   `pkg_def` declares a valid nightly channel or `stored_installed_channel` is
+///   `nightly` (leaving a nightly channel that was removed from the catalog).
 /// - `version_scheme` is set to the nightly spec's `version_scheme` when
 ///   `channel == nightly`, or when `channel_switch && channel == stable`
 ///   (leaving nightly) and the nightly spec is declared.
@@ -353,11 +358,36 @@ pub fn validate_and_resolve_package_channel_with_pkg(
     stored_installed_channel: Option<&str>,
 ) -> Result<ResolvedRunnerChannel, String> {
     let action_lower = req.action.trim().to_ascii_lowercase();
-    let is_remove = action_lower == "remove" || action_lower == "uninstall";
+    let is_update = action_lower == "update";
+    let is_reinstall = action_lower == "reinstall";
     let channel = af_models::normalize_selected_channel(&req.update_channel)?;
-    if req.channel_switch && is_remove {
-        return Err("channel_switch is only valid for install, reinstall, or update".to_string());
+    let has_target_version = req
+        .expected_target_version
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    if req.channel_switch {
+        if !is_update && !is_reinstall {
+            return Err(format!(
+                "channel_switch is not valid for '{}'; use 'update' with a confirmed target version, or uninstall and install to switch channels immediately",
+                req.action
+            ));
+        }
+        if is_update && !has_target_version {
+            return Err(format!(
+                "channel_switch on 'update' for package '{}' requires an explicit confirmed target version; use Update once the switch is offered, or uninstall and install to switch immediately",
+                req.package_id
+            ));
+        }
+        if is_reinstall && channel != af_models::UPDATE_CHANNEL_STABLE {
+            return Err(format!(
+                "channel_switch on 'reinstall' for package '{}' is only allowed when returning to 'stable' after the nightly channel was removed from the catalog",
+                req.package_id
+            ));
+        }
     }
+
     if channel == af_models::UPDATE_CHANNEL_NIGHTLY {
         let pkg = pkg_def.ok_or_else(|| {
             format!(
@@ -388,13 +418,29 @@ pub fn validate_and_resolve_package_channel_with_pkg(
             .map(|spec| spec.version_scheme.clone());
         let installed_is_nightly = stored_installed_channel
             .is_some_and(|ch| ch.trim() == af_models::UPDATE_CHANNEL_NIGHTLY);
-        if valid_nightly_scheme.is_none() && !installed_is_nightly {
-            return Err(format!(
-                "package '{}' does not declare a 'nightly' update channel and is not installed on nightly; cannot perform a channel switch",
-                req.package_id
-            ));
+        if is_reinstall {
+            if valid_nightly_scheme.is_some() {
+                return Err(format!(
+                    "reinstall for package '{}' cannot switch channels while a 'nightly' channel is still declared; use Update once a newer Stable release is offered, or uninstall and install to return immediately",
+                    req.package_id
+                ));
+            }
+            if !installed_is_nightly {
+                return Err(format!(
+                    "package '{}' is not installed on nightly; cannot perform a catalog-withdrawal channel-switch reinstall",
+                    req.package_id
+                ));
+            }
+            None
+        } else {
+            if valid_nightly_scheme.is_none() && !installed_is_nightly {
+                return Err(format!(
+                    "package '{}' does not declare a 'nightly' update channel and is not installed on nightly; cannot perform a channel switch",
+                    req.package_id
+                ));
+            }
+            valid_nightly_scheme
         }
-        valid_nightly_scheme
     } else {
         None
     };

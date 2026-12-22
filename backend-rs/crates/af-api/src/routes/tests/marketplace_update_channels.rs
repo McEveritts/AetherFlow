@@ -129,6 +129,25 @@ fn dispatch_channel_params_apply_discovery_overlay_and_switch_rules() {
     assert_eq!(ch_uninst_re, "nightly");
     assert!(!sw_uninst_re);
     assert_eq!(disc_uninst_re.update_source, "git");
+
+    // Installed `install` NEVER sets channel_switch=true and keeps installed_channel
+    // (both Nightly->Stable and Stable->Nightly, and even if Nightly was withdrawn).
+    let (disc_inst_n2s, ch_inst_n2s, sw_inst_n2s) =
+        resolve_dispatch_channel_params(&nightly_to_stable, "install");
+    assert_eq!(ch_inst_n2s, "nightly");
+    assert!(!sw_inst_n2s);
+    assert_eq!(disc_inst_n2s.update_source, "git");
+
+    let (disc_inst_s2n, ch_inst_s2n, sw_inst_s2n) =
+        resolve_dispatch_channel_params(&stable_to_nightly, "install");
+    assert_eq!(ch_inst_s2n, "stable");
+    assert!(!sw_inst_s2n);
+    assert_eq!(disc_inst_s2n.update_source, "github");
+
+    let (_, ch_inst_removed, sw_inst_removed) =
+        resolve_dispatch_channel_params(&removed_nightly, "install");
+    assert_eq!(ch_inst_removed, "nightly");
+    assert!(!sw_inst_removed);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -695,6 +714,356 @@ async fn fresh_nightly_install_records_installed_channel_before_refreshing_app_u
         "upstream refresh should run exactly once after recording installed_channel"
     );
 
+    let _ = std::env::set_current_dir(&previous_dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_install_dispatch_refuses_pending_channel_switch_and_preserves_update_and_reinstall_paths(
+) {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+
+    let (root, _connection) = lifecycle_status_fixture();
+    af_db::init_db().unwrap();
+    af_services::workers::ensure_app_updates_columns();
+    std::env::set_var("AETHERFLOW_CONFIG_ROOT", &root);
+    std::env::set_var("AETHERFLOW_RUNNER_SOCK", root.join("absent.sock"));
+    std::env::set_var("AETHERFLOW_DISABLE_HOST_ENV_FILE", "1");
+    std::env::set_var("AETHERFLOW_HOSTS_FILE", root.join("etc/hosts"));
+    std::env::set_var("AETHERFLOW_LAN_IP", "127.0.0.1");
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/hosts"), "127.0.0.1 localhost\n").unwrap();
+    std::fs::create_dir_all(root.join("install")).unwrap();
+    std::fs::write(root.join("install/.sonarr.lock"), "installed\n").unwrap();
+
+    let catalog = root.join("packages.json");
+    let automation = root.join("automation.json");
+    std::fs::write(
+        &catalog,
+        serde_json::to_vec(&serde_json::json!([
+            {
+                "name": "sonarr",
+                "label": "Sonarr",
+                "description": "TV PVR",
+                "category": "media",
+                "lock_file": "/install/.sonarr.lock",
+                "service_type": "systemd",
+                "service_name": "sonarr",
+                "default_port": 8989
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &automation,
+        serde_json::to_vec(&serde_json::json!({
+            "sonarr": {
+                "update_source": "github",
+                "update_repo": "Sonarr/Sonarr",
+                "channels": {
+                    "nightly": {
+                        "label": "Nightly (develop)",
+                        "description": "Pre-release develop builds",
+                        "version_scheme": "semver",
+                        "comparable_with_stable": true
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::env::set_var("AETHERFLOW_PACKAGES_CONFIG", &catalog);
+    std::env::set_var("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG", &automation);
+    let install_scripts = root.join("packages/package/install");
+    std::fs::create_dir_all(&install_scripts).unwrap();
+    std::fs::write(
+        install_scripts.join("installpackage-sonarr"),
+        "#!/bin/sh\nexit 0\n",
+    )
+    .unwrap();
+    let previous_dir = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&root).unwrap();
+
+    let admin = progress_test_user("admin", None);
+
+    // Case A: Installed on Nightly, selector switched to Stable.
+    // Direct `install` dispatch MUST be refused with 409 Conflict before starting any job.
+    {
+        let conn = af_db::get_conn().unwrap();
+        af_db::record_installed_package_channel_with_conn(&conn, "sonarr", "nightly", "admin")
+            .unwrap();
+        af_db::set_selected_package_channel_with_conn(&conn, "sonarr", "stable", "admin").unwrap();
+    }
+    let resp_n2s = crate::routes::marketplace::dispatch_package_lifecycle_with_target(
+        "sonarr".to_string(),
+        "install",
+        "installing",
+        false,
+        None,
+        admin.clone(),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp_n2s.status(), StatusCode::CONFLICT);
+    let body_n2s = resp_n2s.into_body().collect().await.unwrap().to_bytes();
+    let text_n2s = String::from_utf8_lossy(&body_n2s);
+    assert!(
+        text_n2s.contains("never auto-downgrades")
+            && text_n2s.contains("Update")
+            && text_n2s.contains("uninstall and install"),
+        "unexpected refusal message: {text_n2s}"
+    );
+    assert!(
+        !af_services::package_job_snapshot()
+            .unwrap()
+            .active
+            .contains_key("sonarr"),
+        "refused install must not start a lifecycle job"
+    );
+
+    // Case B: Installed on Stable, selector switched to Nightly.
+    // Direct `install` dispatch MUST also be refused with 409 Conflict.
+    {
+        let conn = af_db::get_conn().unwrap();
+        af_db::record_installed_package_channel_with_conn(&conn, "sonarr", "stable", "admin")
+            .unwrap();
+        af_db::set_selected_package_channel_with_conn(&conn, "sonarr", "nightly", "admin").unwrap();
+    }
+    let resp_s2n = crate::routes::marketplace::dispatch_package_lifecycle_with_target(
+        "sonarr".to_string(),
+        "install",
+        "installing",
+        false,
+        None,
+        admin.clone(),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp_s2n.status(), StatusCode::CONFLICT);
+
+    // Case C: `update` with no confirmed app_updates provenance is refused with 409 Conflict.
+    let resp_unconfirmed_upd = crate::routes::marketplace::dispatch_package_lifecycle_with_target(
+        "sonarr".to_string(),
+        "update",
+        "updating",
+        false,
+        None,
+        admin.clone(),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp_unconfirmed_upd.status(), StatusCode::CONFLICT);
+
+    let _ = std::env::set_current_dir(&previous_dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn channel_dispatch_test_fixture(with_nightly: bool) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (root, _connection) = lifecycle_status_fixture();
+    af_db::init_db().unwrap();
+    af_services::workers::ensure_app_updates_columns();
+    std::env::set_var("AETHERFLOW_CONFIG_ROOT", &root);
+    std::env::set_var("AETHERFLOW_RUNNER_SOCK", root.join("absent.sock"));
+    std::env::set_var("AETHERFLOW_DISABLE_HOST_ENV_FILE", "1");
+    std::env::set_var("AETHERFLOW_HOSTS_FILE", root.join("etc/hosts"));
+    std::env::set_var("AETHERFLOW_LAN_IP", "127.0.0.1");
+    // Closed local port: no real network for any post-job refresh.
+    std::env::set_var("AETHERFLOW_GITHUB_API_BASE_URL", "http://127.0.0.1:9");
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/hosts"), "127.0.0.1 localhost\n").unwrap();
+    std::fs::create_dir_all(root.join("install")).unwrap();
+    std::fs::write(root.join("install/.sonarr.lock"), "installed\n").unwrap();
+    let catalog = root.join("packages.json");
+    let automation = root.join("automation.json");
+    std::fs::write(
+        &catalog,
+        serde_json::to_vec(&serde_json::json!([{
+            "name": "sonarr",
+            "label": "Sonarr",
+            "description": "TV PVR",
+            "category": "media",
+            "lock_file": "/install/.sonarr.lock",
+            "service_type": "systemd",
+            "service_name": "sonarr",
+            "default_port": 8989
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut auto = serde_json::json!({
+        "sonarr": {
+            "update_source": "github",
+            "update_repo": "Sonarr/Sonarr"
+        }
+    });
+    if with_nightly {
+        auto["sonarr"]["channels"] = serde_json::json!({
+            "nightly": {
+                "label": "Nightly (develop)",
+                "description": "Pre-release develop builds",
+                "version_scheme": "semver",
+                "comparable_with_stable": true
+            }
+        });
+    }
+    std::fs::write(&automation, serde_json::to_vec(&auto).unwrap()).unwrap();
+    std::env::set_var("AETHERFLOW_PACKAGES_CONFIG", &catalog);
+    std::env::set_var("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG", &automation);
+    let install_scripts = root.join("packages/package/install");
+    std::fs::create_dir_all(&install_scripts).unwrap();
+    std::fs::write(
+        install_scripts.join("installpackage-sonarr"),
+        "#!/bin/sh\nexit 0\n",
+    )
+    .unwrap();
+    let previous_dir = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&root).unwrap();
+    (root, previous_dir)
+}
+
+async fn wait_sonarr_job_idle() {
+    for _ in 0..200 {
+        if !af_services::package_job_snapshot()
+            .map(|s| s.active.contains_key("sonarr"))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn withdrawal_reinstall_passes_dispatch_invariant_and_install_points_to_repair() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    let (root, previous_dir) = channel_dispatch_test_fixture(false);
+    {
+        let conn = af_db::get_conn().unwrap();
+        af_db::record_installed_package_channel_with_conn(&conn, "sonarr", "nightly", "admin")
+            .unwrap();
+    }
+    let admin = progress_test_user("admin", None);
+
+    // Direct `install` on a withdrawn Nightly package returns 409 pointing to Repair (Reinstall).
+    let resp_install = crate::routes::marketplace::dispatch_package_lifecycle_with_target(
+        "sonarr".to_string(),
+        "install",
+        "installing",
+        false,
+        None,
+        admin.clone(),
+        HeaderMap::new(),
+    )
+    .await;
+    let status_install = resp_install.status();
+    let body_install = resp_install.into_body().collect().await.unwrap().to_bytes();
+    let text_install = String::from_utf8_lossy(&body_install);
+    assert_eq!(status_install, StatusCode::CONFLICT);
+    assert!(
+        text_install.contains("Repair (Reinstall)") && !text_install.contains("Use Update"),
+        "withdrawn nightly 409 must point to Repair (Reinstall), got: {text_install}"
+    );
+    assert!(
+        !af_services::package_job_snapshot()
+            .unwrap()
+            .active
+            .contains_key("sonarr"),
+        "refused withdrawn install must not start a job"
+    );
+
+    // Documented catalog-withdrawal Reinstall passes the dispatch invariant and starts a job.
+    let resp = crate::routes::marketplace::dispatch_package_lifecycle_with_target(
+        "sonarr".to_string(),
+        "reinstall",
+        "installing",
+        false,
+        None,
+        admin,
+        HeaderMap::new(),
+    )
+    .await;
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "withdrawal reinstall must start a job: {text}"
+    );
+    wait_sonarr_job_idle().await;
+    let _ = std::env::set_current_dir(&previous_dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn confirmed_update_switch_passes_dispatch_with_app_updates_target() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    let (root, previous_dir) = channel_dispatch_test_fixture(true);
+    {
+        let conn = af_db::get_conn().unwrap();
+        af_db::record_installed_package_channel_with_conn(&conn, "sonarr", "stable", "admin")
+            .unwrap();
+        af_db::set_selected_package_channel_with_conn(&conn, "sonarr", "nightly", "admin").unwrap();
+    }
+    let stored = af_services::get_packages()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "sonarr")
+        .unwrap();
+    assert_eq!(stored.status, "installed");
+    let (disc, ch, sw) = resolve_dispatch_channel_params(&stored, "update");
+    assert_eq!(ch, "nightly");
+    assert!(sw, "fixture must be a pending Stable->Nightly switch");
+    let key = af_services::workers::canonical_update_source_key("http://127.0.0.1:9", &disc);
+    {
+        let conn = af_db::get_conn().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_updates(package_name, installed_version, latest_version, update_available, checked_at, last_error, source_key) VALUES ('sonarr', '4.0.14', '4.0.15-develop.1', 1, ?1, '', ?2)",
+            rusqlite::params![chrono::Utc::now().to_rfc3339(), key],
+        )
+        .unwrap();
+    }
+    let admin = progress_test_user("admin", None);
+    // Mismatched explicit target is refused with 409 by the provenance check.
+    let resp_bad = crate::routes::marketplace::dispatch_package_lifecycle_with_target(
+        "sonarr".to_string(),
+        "update",
+        "updating",
+        false,
+        Some("4.0.13".to_string()),
+        admin.clone(),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp_bad.status(), StatusCode::CONFLICT);
+    // No explicit target: dispatch fills in app_updates.latest_version and starts the switch.
+    let resp = crate::routes::marketplace::dispatch_package_lifecycle_with_target(
+        "sonarr".to_string(),
+        "update",
+        "updating",
+        false,
+        None,
+        admin,
+        HeaderMap::new(),
+    )
+    .await;
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "confirmed update switch must start a job: {text}"
+    );
+    wait_sonarr_job_idle().await;
     let _ = std::env::set_current_dir(&previous_dir);
     let _ = std::fs::remove_dir_all(&root);
 }

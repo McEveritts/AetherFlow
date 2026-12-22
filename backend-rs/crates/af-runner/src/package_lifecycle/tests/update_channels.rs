@@ -58,8 +58,9 @@ async fn coordinated_operation_records_preserves_and_clears_installed_channel() 
             .as_deref(),
         Some("1.20.0")
     );
-    let mut fail_req = request("reinstall");
+    let mut fail_req = request("update");
     fail_req.update_channel = "stable".to_string();
+    fail_req.expected_target_version = Some("1.21.0".to_string());
     fail_req.channel_switch = true;
     let mut fail_op =
         CoordinatedOperation::admit(check_conn, fail_req, pkg.clone(), vec!["syncthing".into()])
@@ -119,10 +120,50 @@ fn coordinated_operation_admit_rejects_undeclared_nightly_and_scoped_channel_ove
     let (root, _path, conn, base_pkg) = fixture();
     let mut bad_req = request("install");
     bad_req.update_channel = "nightly".to_string();
-    let err = CoordinatedOperation::admit(conn, bad_req, base_pkg, vec!["syncthing".into()])
-        .err()
-        .expect("undeclared nightly must be rejected at admission");
+    let err =
+        CoordinatedOperation::admit(conn, bad_req, base_pkg.clone(), vec!["syncthing".into()])
+            .err()
+            .expect("undeclared nightly must be rejected at admission");
     assert!(err.to_string().contains("nightly"), "err={err}");
+
+    let conn_sw = Connection::open(&_path).unwrap();
+    let mut bad_install_switch = request("install");
+    bad_install_switch.update_channel = "stable".to_string();
+    bad_install_switch.channel_switch = true;
+    let err_sw = CoordinatedOperation::admit(
+        conn_sw,
+        bad_install_switch,
+        nightly_package(base_pkg.clone()),
+        vec!["syncthing".into()],
+    )
+    .err()
+    .expect("install with channel_switch=true must be rejected at admission");
+    assert!(
+        err_sw.to_string().contains("channel_switch"),
+        "err={err_sw}"
+    );
+
+    // Through the coordinator SQLite lookup path, even when installed_channel=nightly,
+    // reinstall+stable+channel_switch=true must be rejected by the "still declared" rule.
+    let conn_re = Connection::open(&_path).unwrap();
+    af_db::ensure_package_update_channels_schema(&conn_re).unwrap();
+    af_db::record_installed_package_channel_with_conn(&conn_re, "syncthing", "nightly", "admin")
+        .unwrap();
+    let mut bad_reinstall_switch = request("reinstall");
+    bad_reinstall_switch.update_channel = "stable".to_string();
+    bad_reinstall_switch.channel_switch = true;
+    let err_re = CoordinatedOperation::admit(
+        conn_re,
+        bad_reinstall_switch,
+        nightly_package(base_pkg),
+        vec!["syncthing".into()],
+    )
+    .err()
+    .expect("reinstall switch while nightly is declared must be rejected at admission");
+    assert!(
+        err_re.to_string().contains("still declared"),
+        "err={err_re}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 
     // Verify scoped package channel applies overlay inside scope and restores after exit.

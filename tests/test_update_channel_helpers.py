@@ -637,6 +637,141 @@ class WriteAppVersionChannelTests(_ChannelLibTestCase):
         self.assertEqual(res_allow.stderr, "")
         self.assertEqual(self.receipt.read_text().strip(), "1.0.0")
 
+    def test_channel_switch_refuses_comparable_downgrade_on_install_without_target(self):
+        cases = (
+            ("semver", "27.1.0-nightly.20261221", "26.12.0"),
+            ("semver", "27.1.0", "27.1.0-nightly.20261221"),
+            ("pep440", "35.0.4", "35.0.4rc3"),
+            ("pep440", "2026.12.0b10", "2026.11.3"),
+            ("debian", "0.10.2~3770", "0.10.1"),
+            ("debian", "0.10.2", "0.10.2~3770"),
+            (None, "2.0.0", "1.0.0"),
+        )
+        for scheme, old_ver, new_ver in cases:
+            for action in ("install", "", "update"):
+                with self.subTest(scheme=scheme, action=action, old=old_ver, new=new_ver):
+                    extra = {"AF_CHANNEL_SWITCH": "1"}
+                    if action:
+                        extra["AF_PACKAGE_ACTION"] = action
+                    res = self._write_transition(old_ver, new_ver, AF_VERSION_SCHEME=scheme, **extra)
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn(f"Refusing to downgrade {self.receipt} from {old_ver} to {new_ver}", res.stderr)
+                    self.assertEqual(self.receipt.read_text().strip(), old_ver)
+
+            # Mismatched AF_TARGET_VERSION does NOT authorize a comparable downgrade on install.
+            with self.subTest(scheme=scheme, action="install_mismatched_target", old=old_ver, new=new_ver):
+                res = self._write_transition(
+                    old_ver,
+                    new_ver,
+                    AF_VERSION_SCHEME=scheme,
+                    AF_CHANNEL_SWITCH="1",
+                    AF_PACKAGE_ACTION="install",
+                    AF_TARGET_VERSION="99.99.99",
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(self.receipt.read_text().strip(), old_ver)
+
+            # Reinstall to nightly is NOT a catalog-withdrawal exception and must refuse downgrades.
+            with self.subTest(scheme=scheme, action="reinstall_nightly", old=old_ver, new=new_ver):
+                res = self._write_transition(
+                    old_ver,
+                    new_ver,
+                    AF_VERSION_SCHEME=scheme,
+                    AF_CHANNEL_SWITCH="1",
+                    AF_PACKAGE_ACTION="reinstall",
+                    AF_UPDATE_CHANNEL="nightly",
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(self.receipt.read_text().strip(), old_ver)
+
+    def test_channel_switch_allows_update_with_matching_target_and_withdrawal_reinstall(self):
+        # 1. Update-check-sanctioned switch with matching AF_TARGET_VERSION (comparable upgrade,
+        #    comparable sanctioned target, v-prefixed target, and incomparable sideways move).
+        update_cases = (
+            ("semver", "27.1.0-nightly.20261221", "27.1.0", "27.1.0"),
+            ("semver", "27.1.0-nightly.20261221", "27.1.0", "v27.1.0"),
+            ("semver", "27.1.0-nightly.20261221", "26.12.0", "v26.12.0"),
+            ("semver", "27.1.0-nightly.20261221", "26.12.0", "release-26.12.0"),
+            ("pep440", "35.0.4rc3", "35.0.4", "35.0.4"),
+            ("debian", "0.10.2~3770", "0.10.1", "0.10.1"),
+            ("debian", "0.10.2~3770", "0.10.1", "v0.10.1"),
+            ("commit", SHA_A, "2.5.0", "v2.5.0"),
+            ("commit", "2.5.0", SHA_A, SHA_A),
+            ("date", "2026121421+deb12", "12.4+deb12", "12.4+deb12"),
+            ("synthetic_commit", f"1.5.3-{SHA_A}", "1.5.2-1", "1.5.2-1"),
+        )
+        for scheme, old_ver, new_ver, target in update_cases:
+            with self.subTest(mode="update_target", scheme=scheme, old=old_ver, new=new_ver):
+                res = self._write_transition(
+                    old_ver,
+                    new_ver,
+                    AF_VERSION_SCHEME=scheme,
+                    AF_CHANNEL_SWITCH="1",
+                    AF_PACKAGE_ACTION="update",
+                    AF_TARGET_VERSION=target,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("Channel switch", res.stderr)
+                self.assertEqual(self.receipt.read_text().strip(), new_ver)
+
+        # Mismatched AF_TARGET_VERSION on update does NOT authorize a comparable downgrade.
+        res_mismatch = self._write_transition(
+            "27.1.0-nightly.20261221",
+            "26.12.0",
+            AF_VERSION_SCHEME="semver",
+            AF_CHANNEL_SWITCH="1",
+            AF_PACKAGE_ACTION="update",
+            AF_TARGET_VERSION="27.1.0",
+        )
+        self.assertNotEqual(res_mismatch.returncode, 0)
+        self.assertEqual(self.receipt.read_text().strip(), "27.1.0-nightly.20261221")
+
+        # 2. Catalog-withdrawal reinstall (AF_PACKAGE_ACTION=reinstall, stable, no target,
+        #    both with AF_VERSION_SCHEME removed as sent by runner and with explicit schemes).
+        withdrawal_cases = (
+            (None, "27.1.0-nightly.20261221", "26.12.0"),
+            ("semver", "27.1.0-nightly.20261221", "26.12.0"),
+            ("pep440", "2026.12.0b10", "2026.11.3"),
+            ("debian", "0.10.2~3770", "0.10.1"),
+        )
+        for scheme, old_ver, new_ver in withdrawal_cases:
+            with self.subTest(mode="withdrawal_reinstall", scheme=scheme, old=old_ver, new=new_ver):
+                res = self._write_transition(
+                    old_ver,
+                    new_ver,
+                    AF_VERSION_SCHEME=scheme,
+                    AF_CHANNEL_SWITCH="1",
+                    AF_PACKAGE_ACTION="reinstall",
+                    AF_UPDATE_CHANNEL="stable",
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("Channel switch", res.stderr)
+                self.assertEqual(self.receipt.read_text().strip(), new_ver)
+
+    def test_channel_switch_preserves_unparseable_and_incomparable_transitions(self):
+        cases = (
+            ("semver", "custom-nightly", "1.0.0"),
+            ("semver", "2.0.0", "custom-nightly"),
+            ("pep440", "nightly-dev-build", "35.0.4"),
+            ("debian", "custom-nightly", "1.0.0"),
+            (None, "custom-nightly", "1.0.0"),
+            (None, "2.0.0", "custom-nightly"),
+            ("date", "2026121421+deb12", "12.4+deb12"),
+            ("synthetic_commit", f"1.5.3-{SHA_A}", "1.5.2-1"),
+        )
+        for scheme, old_ver, new_ver in cases:
+            with self.subTest(scheme=scheme, old=old_ver, new=new_ver):
+                res = self._write_transition(
+                    old_ver,
+                    new_ver,
+                    AF_VERSION_SCHEME=scheme,
+                    AF_CHANNEL_SWITCH="1",
+                    AF_PACKAGE_ACTION="install",
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("Channel switch", res.stderr)
+                self.assertEqual(self.receipt.read_text().strip(), new_ver)
+
 
 class AptChannelSwitchDowngradeTests(unittest.TestCase):
     def test_channel_switch_allows_apt_downgrade_only_for_managed_package(self):
@@ -754,13 +889,121 @@ class AptChannelSwitchDowngradeTests(unittest.TestCase):
                 apt-get install -y -qq --allow-downgrades "{deb_file}"
                 INSTALL_COMMITTED=true
                 """,
-                extra_env={"AF_CHANNEL_SWITCH": "1"},
+                extra_env={
+                    "AF_CHANNEL_SWITCH": "1",
+                    "AF_PACKAGE_ACTION": "reinstall",
+                    "AF_UPDATE_CHANNEL": "stable",
+                },
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             install_cmds = [c for c in env.commands() if c[:2] == ["apt-get", "install"]]
             self.assertEqual(len(install_cmds), 2)
             self.assertEqual(install_cmds[0].count("--allow-downgrades"), 1)
             self.assertEqual(install_cmds[1].count("--allow-downgrades"), 1)
+
+    def test_channel_switch_install_refuses_apt_downgrade_and_omits_allow_downgrades_flag(self):
+        repo = {
+            "grafana": ["13.4.0-49939552719", "13.3.0"],
+            "curl": ["8.0.0-1"],
+        }
+        installed = {"grafana": "13.4.0-49939552719"}
+        with SyntheticAptEnvironment(repo, installed=installed) as env:
+            receipt = env.root / "var/lib/grafana/.af-version"
+            receipt.write_text("13.4.0-49939552719\n")
+
+            # 1. Explicit install + AF_CHANNEL_SWITCH=1 without target must NOT inject --allow-downgrades
+            #    and queue_app_version refuses downgrading the receipt to older stable 13.3.0.
+            res_install_no_target = env.run_bash(
+                f"""
+                PACKAGE_NAME="grafana"
+                begin_state_transaction "grafana-server" 0 "/" "{env.root}/var/lib/grafana"
+                prepare_apt_package_transaction "{receipt}" grafana
+                apt-get install -y -qq grafana
+                queue_app_version "{receipt}" "13.3.0"
+                """,
+                extra_env={
+                    "AF_PACKAGE_ACTION": "install",
+                    "AF_UPDATE_CHANNEL": "stable",
+                    "AF_VERSION_SCHEME": "semver",
+                    "AF_CHANNEL_SWITCH": "1",
+                },
+            )
+            self.assertNotEqual(res_install_no_target.returncode, 0)
+            self.assertIn("Refusing to downgrade", res_install_no_target.stderr)
+            forward_install_cmds = [
+                c for c in env.commands()
+                if c[:2] == ["apt-get", "install"] and "grafana" in c
+            ]
+            self.assertTrue(forward_install_cmds)
+            self.assertNotIn("--allow-downgrades", forward_install_cmds[0])
+            self.assertEqual(receipt.read_text().strip(), "13.4.0-49939552719")
+
+            # 2. Reinstall to nightly + AF_CHANNEL_SWITCH=1 without target also omits --allow-downgrades.
+            res_reinstall_nightly = env.run_bash(
+                f"""
+                PACKAGE_NAME="grafana"
+                begin_state_transaction "grafana-server" 0 "/" "{env.root}/var/lib/grafana"
+                prepare_apt_package_transaction "{receipt}" grafana
+                apt-get install -y -qq grafana
+                INSTALL_COMMITTED=true
+                """,
+                extra_env={
+                    "AF_PACKAGE_ACTION": "reinstall",
+                    "AF_UPDATE_CHANNEL": "nightly",
+                    "AF_VERSION_SCHEME": "semver",
+                    "AF_CHANNEL_SWITCH": "1",
+                },
+            )
+            self.assertEqual(res_reinstall_nightly.returncode, 0, res_reinstall_nightly.stdout + res_reinstall_nightly.stderr)
+            install_cmds = [c for c in env.commands() if c[:2] == ["apt-get", "install"]]
+            self.assertNotIn("--allow-downgrades", install_cmds[-1])
+
+            # 3. Catalog-withdrawal reinstall (AF_PACKAGE_ACTION=reinstall, stable, AF_VERSION_SCHEME unset)
+            #    DOES inject --allow-downgrades for the managed package (not curl) and accepts the older receipt.
+            res_withdrawal = env.run_bash(
+                f"""
+                PACKAGE_NAME="grafana"
+                begin_state_transaction "grafana-server" 0 "/" "{env.root}/var/lib/grafana"
+                prepare_apt_package_transaction "{receipt}" grafana
+                apt-get install -y -qq curl
+                apt-get install -y -qq grafana=13.3.0
+                systemctl start grafana-server
+                queue_app_version "{receipt}" "13.3.0"
+                commit_app_versions
+                INSTALL_COMMITTED=true
+                """,
+                extra_env={
+                    "AF_PACKAGE_ACTION": "reinstall",
+                    "AF_UPDATE_CHANNEL": "stable",
+                    "AF_CHANNEL_SWITCH": "1",
+                },
+            )
+            self.assertEqual(res_withdrawal.returncode, 0, res_withdrawal.stdout + res_withdrawal.stderr)
+            withdrawal_cmds = [c for c in env.commands() if c[:2] == ["apt-get", "install"]][-2:]
+            self.assertNotIn("--allow-downgrades", withdrawal_cmds[0])
+            self.assertIn("--allow-downgrades", withdrawal_cmds[1])
+            self.assertEqual(receipt.read_text().strip(), "13.3.0")
+
+            # 4. Incomparable scheme (date) on explicit install with AF_CHANNEL_SWITCH=1 and no target
+            #    must also omit --allow-downgrades (install/reinstall exclusion in APT helper).
+            res_install_date = env.run_bash(
+                f"""
+                PACKAGE_NAME="grafana"
+                begin_state_transaction "grafana-server" 0 "/" "{env.root}/var/lib/grafana"
+                prepare_apt_package_transaction "{receipt}" grafana
+                apt-get install -y -qq grafana
+                INSTALL_COMMITTED=true
+                """,
+                extra_env={
+                    "AF_PACKAGE_ACTION": "install",
+                    "AF_UPDATE_CHANNEL": "stable",
+                    "AF_VERSION_SCHEME": "date",
+                    "AF_CHANNEL_SWITCH": "1",
+                },
+            )
+            self.assertEqual(res_install_date.returncode, 0, res_install_date.stdout + res_install_date.stderr)
+            install_date_cmds = [c for c in env.commands() if c[:2] == ["apt-get", "install"]]
+            self.assertNotIn("--allow-downgrades", install_date_cmds[-1])
 
 
 if __name__ == "__main__":
