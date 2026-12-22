@@ -60,9 +60,15 @@ pub(in crate::routes) fn resolve_dispatch_channel_params(
             // Reinstall (Repair) always keeps the installed channel with no channel switch.
             (installed_channel.to_string(), false)
         }
-    } else {
+    } else if action == "update" {
         let sw = is_installed && af_models::is_channel_switch(installed_channel, &selected_channel);
         (selected_channel.clone(), sw)
+    } else if is_installed {
+        // `install` on an already-installed package never triggers a channel switch;
+        // dispatch_package_lifecycle_with_target also refuses pending channel switches on `install`.
+        (installed_channel.to_string(), false)
+    } else {
+        (selected_channel.clone(), false)
     };
     let discovery_pkg = if action == "remove" {
         af_models::package_for_discovery(stored_pkg)
@@ -201,6 +207,35 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
             "CONFLICT",
             "Package must be installed before it can be updated",
         );
+    }
+
+    if action == "install" && stored_pkg.status == "installed" {
+        let has_nightly = stored_pkg
+            .update_channels
+            .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY);
+        let selected_channel_effective =
+            af_models::normalize_selected_channel(&stored_pkg.selected_channel)
+                .ok()
+                .filter(|ch| *ch == af_models::UPDATE_CHANNEL_STABLE || has_nightly)
+                .unwrap_or(af_models::UPDATE_CHANNEL_STABLE);
+        if af_models::is_channel_switch(installed_channel_effective, selected_channel_effective) {
+            let message = if !has_nightly
+                && installed_channel_effective == af_models::UPDATE_CHANNEL_NIGHTLY
+            {
+                format!(
+                    "Package '{}' is installed on the withdrawn 'nightly' channel and cannot switch to 'stable' via install. Use Repair (Reinstall) to move to Stable, or uninstall and install.",
+                    stored_pkg.name
+                )
+            } else {
+                format!(
+                    "Package '{}' is already installed on the '{}' channel and cannot switch to '{}' via install (AetherFlow never auto-downgrades). Use Update once the switch is offered, or uninstall and install to switch immediately.",
+                    stored_pkg.name,
+                    installed_channel_effective,
+                    selected_channel_effective
+                )
+            };
+            return api_error(StatusCode::CONFLICT, "CONFLICT", message);
+        }
     }
 
     if action == "remove" && delete_data {
@@ -577,6 +612,32 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
             if expected_target_version.is_none() {
                 expected_target_version = Some(pinned_ver.clone());
             }
+        }
+    }
+
+    if channel_switch {
+        let is_confirmed_update_switch = action == "update"
+            && expected_target_version
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        let has_nightly = stored_pkg
+            .update_channels
+            .contains_key(af_models::UPDATE_CHANNEL_NIGHTLY);
+        let is_withdrawal_reinstall = action == "reinstall"
+            && stored_pkg.status == "installed"
+            && installed_channel_effective == af_models::UPDATE_CHANNEL_NIGHTLY
+            && !has_nightly
+            && update_channel == af_models::UPDATE_CHANNEL_STABLE;
+        if !is_confirmed_update_switch && !is_withdrawal_reinstall {
+            return api_error(
+                StatusCode::CONFLICT,
+                "CONFLICT",
+                format!(
+                    "Refusing unconfirmed channel switch for '{}' during '{}': use Update once the switch is offered, or uninstall and install to switch immediately.",
+                    stored_pkg.name, action
+                ),
+            );
         }
     }
 

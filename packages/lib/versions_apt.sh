@@ -563,7 +563,7 @@ write_app_version() {
         return 1
     fi
     local _af_ver_helper=""
-    if [[ -n "${AF_VERSION_SCHEME:-}" && "${AF_ALLOW_DOWNGRADE:-0}" != "1" && "${AF_CHANNEL_SWITCH:-0}" != "1" ]]; then
+    if [[ -n "${AF_VERSION_SCHEME:-}" && "${AF_ALLOW_DOWNGRADE:-0}" != "1" ]]; then
         case "${AF_VERSION_SCHEME}" in
             semver|pep440|synthetic_commit|commit)
                 if declare -F af_version_order_python >/dev/null 2>&1; then
@@ -680,8 +680,58 @@ try:
                     old_ver = source.read().strip()
                 new_ver = sys.argv[2]
                 if os.environ.get('AF_CHANNEL_SWITCH') == '1':
-                    sys.stderr.write(f'[INFO] Channel switch: accepting version transition for {path} from {old_ver} to {new_ver}\n')
-                    rejected = False
+                    def _af_norm_target(raw):
+                        value = (raw or '').strip()
+                        prev = None
+                        while value != prev:
+                            prev = value
+                            lower = value.lower()
+                            if lower.startswith(('release-', 'release_', 'version-', 'version_')):
+                                value = value[8:]
+                            elif lower.startswith(('rel-', 'rel_', 'ver-', 'ver_')):
+                                value = value[4:]
+                            elif len(value) >= 2 and value[0] in ('v', 'V') and value[1].isdigit():
+                                value = value[1:]
+                            value = value.strip()
+                        return value
+                    pkg_action = os.environ.get('AF_PACKAGE_ACTION', '').strip().lower()
+                    update_channel = os.environ.get('AF_UPDATE_CHANNEL', '').strip().lower()
+                    target_ver = os.environ.get('AF_TARGET_VERSION', '').strip()
+                    norm_target = _af_norm_target(target_ver)
+                    norm_new = _af_norm_target(new_ver)
+                    target_matches = bool(
+                        target_ver
+                        and (target_ver == new_ver.strip() or (norm_target and norm_target == norm_new))
+                    )
+                    switch_downgrade_allowed = (
+                        (pkg_action == 'reinstall' and update_channel in ('', 'stable'))
+                        or target_matches
+                    )
+                    if switch_downgrade_allowed:
+                        rejected = False
+                    elif scheme in ('semver', 'pep440'):
+                        helper_code = os.environ.get('_AF_VERSION_ORDER_PY', '')
+                        if not helper_code:
+                            raise ValueError(f'Missing shared version ordering helper for AF_VERSION_SCHEME={scheme}')
+                        helper_ns = {}
+                        exec(helper_code, helper_ns)
+                        cmp_val = helper_ns['af_compare_versions'](new_ver, old_ver, scheme)
+                        rejected = (cmp_val is not None and cmp_val < 0)
+                    elif scheme in ('debian', ''):
+                        old_compare = re.sub(r'^(?:[vV]|release-)+', '', old_ver)
+                        new_compare = re.sub(r'^(?:[vV]|release-)+', '', new_ver)
+                        old_sha = re.fullmatch(r'[0-9a-fA-F]{7,40}', old_compare)
+                        new_sha = re.fullmatch(r'[0-9a-fA-F]{7,40}', new_compare)
+                        old_is_sha = bool(old_sha) and (len(old_compare) == 40 or not old_compare.isdecimal())
+                        new_is_sha = bool(new_sha) and (len(new_compare) == 40 or not new_compare.isdecimal())
+                        deb_re = r'(?:[0-9]+:)?[0-9][0-9A-Za-z.+:~-]*'
+                        old_deb = bool(re.fullmatch(deb_re, old_compare)) and not old_is_sha
+                        new_deb = bool(re.fullmatch(deb_re, new_compare)) and not new_is_sha
+                        rejected = bool(old_deb and new_deb and not _deb_ge(new_compare, old_compare))
+                    else:
+                        rejected = False
+                    if not rejected:
+                        sys.stderr.write(f'[INFO] Channel switch: accepting version transition for {path} from {old_ver} to {new_ver}\n')
                 elif scheme in ('semver', 'pep440', 'synthetic_commit', 'commit'):
                     helper_code = os.environ.get('_AF_VERSION_ORDER_PY', '')
                     if not helper_code:
@@ -699,6 +749,12 @@ try:
                         rejected = (not new_compare or not new_compare[0].isdigit() or bool(new_sha and not new_compare.isdecimal())
                                     or not _deb_ge(new_compare, old_compare))
                 if rejected:
+                    if os.environ.get('AF_CHANNEL_SWITCH') == '1':
+                        raise ValueError(
+                            f'Refusing to downgrade {path} from {old_ver} to {new_ver} '
+                            '(channel-switch downgrade requires an update with a matching AF_TARGET_VERSION '
+                            'or a catalog-withdrawal reinstall)'
+                        )
                     raise ValueError(f'Refusing to downgrade {path} from {old_ver} to {new_ver}')
         finally:
             if previous_directory != directory:
@@ -1334,6 +1390,32 @@ record_apt_package_for_rollback() {
     done
 }
 
+_af_channel_switch_allows_apt_downgrade() {
+    [[ "${AF_CHANNEL_SWITCH:-0}" == "1" ]] || return 1
+    local action="${AF_PACKAGE_ACTION:-}"
+    action="${action,,}"
+    local channel="${AF_UPDATE_CHANNEL:-}"
+    channel="${channel,,}"
+    local scheme="${AF_VERSION_SCHEME:-}"
+    scheme="${scheme,,}"
+
+    if [[ "$action" == "reinstall" && ( -z "$channel" || "$channel" == "stable" ) ]]; then
+        return 0
+    fi
+    if [[ -n "${AF_TARGET_VERSION:-}" && -n "${AF_TARGET_VERSION//[[:space:]]/}" ]]; then
+        return 0
+    fi
+    if [[ "$action" == "install" || "$action" == "reinstall" ]]; then
+        return 1
+    fi
+    case "$scheme" in
+        date|commit|synthetic_commit)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 prepare_apt_package_transaction() {
     local local_deb=false lockstep=false
     while [[ "$#" -gt 0 ]]; do
@@ -1387,7 +1469,7 @@ PYEOF
         if [[ -e "$receipt" || -L "$receipt" ]]; then
             write_app_version "$receipt" "$target" --check || return 1
         fi
-        if [[ "${AF_ALLOW_DOWNGRADE:-0}" != "1" && "${AF_CHANNEL_SWITCH:-0}" != "1" ]]; then
+        if [[ "${AF_ALLOW_DOWNGRADE:-0}" != "1" ]] && ! _af_channel_switch_allows_apt_downgrade; then
             local -a downgrade_check_pkgs=("$AF_APT_PRIMARY_PACKAGE")
             if [[ "$lockstep" == true ]]; then
                 downgrade_check_pkgs=("$@")
@@ -1533,8 +1615,8 @@ apt-get() {
                     fi
                 done
             fi
-            if [[ ( "$primary_selected" == true && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ) \
-                || ( "${AF_CHANNEL_SWITCH:-0}" == "1" && ( "$selected" == true || "$primary_selected" == true || "$local_deb" == true ) ) ]]; then
+            if [[ "$primary_selected" == true && "${AF_ALLOW_DOWNGRADE:-0}" == "1" ]] \
+                || { [[ "$selected" == true || "$primary_selected" == true || "$local_deb" == true ]] && _af_channel_switch_allows_apt_downgrade; }; then
                 local has_allow_downgrades=false
                 for argument in "${rewritten[@]}"; do
                     [[ "$argument" != "--allow-downgrades" ]] || has_allow_downgrades=true

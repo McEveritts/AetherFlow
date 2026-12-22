@@ -290,8 +290,20 @@ class EmbyUpdateChannelTests(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertEqual(self.receipt(), NIGHTLY_VER)
 
-        # With AF_CHANNEL_SWITCH=1, the receipt transition is accepted.
+        # install + AF_CHANNEL_SWITCH=1 without target also refuses downgrade.
+        refused_install_switch = self.run_install(
+            AF_PACKAGE_ACTION="install",
+            AF_UPDATE_CHANNEL="stable",
+            AF_VERSION_SCHEME="semver",
+            AF_CHANNEL_SWITCH="1",
+        )
+        self.assertNotEqual(refused_install_switch.returncode, 0)
+        self.assertIn("Refusing to downgrade", refused_install_switch.stdout + refused_install_switch.stderr)
+        self.assertEqual(self.receipt(), NIGHTLY_VER)
+
+        # Catalog-withdrawal reinstall with AF_CHANNEL_SWITCH=1 allows returning to older stable.
         switched = self.run_install(
+            AF_PACKAGE_ACTION="reinstall",
             AF_UPDATE_CHANNEL="stable",
             AF_VERSION_SCHEME="semver",
             AF_CHANNEL_SWITCH="1",

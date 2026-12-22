@@ -236,9 +236,21 @@ class AdGuardHomeUpdateChannelTests(unittest.TestCase):
         self.assertEqual(promoted.returncode, 0, promoted.stdout + promoted.stderr)
         self.assertEqual(self.receipt(), PROMOTED_STABLE)
 
-        # Explicit AF_CHANNEL_SWITCH=1 allows switching receipt across channels.
+        # install + AF_CHANNEL_SWITCH=1 without target refuses downgrade to older stable.
         self._build_releases(latest_tag=f"v{STABLE_VER}", include_promoted=False)
+        refused_install_switch = self.run_install(
+            AF_PACKAGE_ACTION="install",
+            AF_UPDATE_CHANNEL="stable",
+            AF_VERSION_SCHEME="semver",
+            AF_CHANNEL_SWITCH="1",
+        )
+        self.assertNotEqual(refused_install_switch.returncode, 0)
+        self.assertIn("Refusing to downgrade", refused_install_switch.stdout + refused_install_switch.stderr)
+        self.assertEqual(self.receipt(), PROMOTED_STABLE)
+
+        # Catalog-withdrawal reinstall with AF_CHANNEL_SWITCH=1 allows returning to older stable.
         switched = self.run_install(
+            AF_PACKAGE_ACTION="reinstall",
             AF_UPDATE_CHANNEL="stable",
             AF_VERSION_SCHEME="semver",
             AF_CHANNEL_SWITCH="1",
