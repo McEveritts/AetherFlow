@@ -647,6 +647,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "AetherFlow/packages/lib/vpn_dns.sh",
             "AetherFlow/packages/lib/firewall.sh",
             "AetherFlow/packages/lib/apache_dns_locks.sh",
+            "AetherFlow/packages/lib/package_locks.sh",
             "AetherFlow/packages/lib/redaction_receipts.sh",
             "AetherFlow/packages/lib/systemd_credentials.sh",
             "AetherFlow/packages/lib/cli_shim.sh",

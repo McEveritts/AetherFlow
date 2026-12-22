@@ -24,7 +24,6 @@ APP_CLI_LINK="/usr/local/bin/photoprism"
 
 DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
 export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
-mkdir -p /run/lock
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -46,7 +45,7 @@ fi
 
 require_root
 
-exec 9>/run/lock/aetherflow-photoprism.lock
+af_open_package_lock "photoprism" 9 || exit 1
 flock -n 9 || {
     print_error "Another PhotoPrism operation is already running."
     exit 1

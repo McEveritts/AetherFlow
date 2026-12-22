@@ -78,8 +78,7 @@ if [[ -n "${AF_READINESS_ATTEMPTS:-}" && ! "${AF_READINESS_ATTEMPTS}" =~ ^[1-9][
     exit 1
 fi
 
-mkdir -p /run/lock || { print_error "Failed to prepare /run/lock for ${APP_LABEL} (see ${LOGFILE})."; exit 1; }
-exec 9>/run/lock/aetherflow-miniflux.lock
+af_open_package_lock "miniflux" 9 || exit 1
 flock -n 9 || { print_error "Another Miniflux operation is running."; exit 1; }
 
 validate_config_paths "$CONFIG_FILE" "$APP_VERSION_FILE" "$UNIT_PATH" "$DB_OWNER_FILE"

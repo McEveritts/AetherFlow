@@ -9,7 +9,7 @@ Houndarr (`av1155/houndarr`) is a native Python (`FastAPI` + `uvicorn` + SQLite)
 - **Configuration**: `/etc/houndarr/houndarr.env` (`0600 root:root`, retained across updates and non-purge uninstalls)
 - **Persistent state**: `/var/lib/houndarr` (`0700 houndarr:houndarr`, containing `houndarr.db`, SQLite WAL/SHM files, and the Fernet `houndarr.masterkey`)
 - **Bind & Port**: `127.0.0.1:8452` by default (loopback only). `AF_BIND_ADDRESS` / `HOUNDARR_HOST` must be a literal IP address or `localhost` (other hostnames are rejected in preflight). Houndarr uses its own built-in authentication (or opt-in `HOUNDARR_AUTH_MODE=proxy` with `AF_HOUNDARR_ALLOW_PROXY_AUTH=1`) and is not fronted by AetherFlow's gateway basic auth; the AetherFlow Apache gateway strips client `Remote-User`, `X-Forwarded-User`, `X-Aetherflow-User`, `X-Forwarded-For`, `Forwarded`, `True-Client-IP`, `CF-Connecting-IP`, and `X-Client-IP` headers so Houndarr's login rate limiter and proxy-auth headers cannot be spoofed from outside.
-- **Concurrency lock**: `/run/lock/aetherflow-houndarr.lock` (shared by `installpackage-houndarr` and `removepackage-houndarr`)
+- **Concurrency lock**: `/run/aetherflow/locks/aetherflow-houndarr.lock` (root-only `0700` directory, shared by `installpackage-houndarr` and `removepackage-houndarr`)
 
 ## First-Run Admin Seeding, Password Rotation & Security
 

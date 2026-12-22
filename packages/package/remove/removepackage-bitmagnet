@@ -41,8 +41,7 @@ fi
 
 require_root
 
-mkdir -p /run/lock
-exec 9>/run/lock/aetherflow-bitmagnet.lock
+af_open_package_lock "bitmagnet" 9 || exit 1
 flock -n 9 || { print_error "Another bitmagnet operation is running."; exit 1; }
 
 wait_for_local_postgresql() {

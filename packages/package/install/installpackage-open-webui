@@ -580,8 +580,8 @@ if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
     fi
 fi
 
-mkdir -p /install /run/lock
-exec 9>/run/lock/aetherflow-open-webui.lock
+mkdir -p /install
+af_open_package_lock "open-webui" 9 || exit 1
 flock -n 9 || { print_error "Another Open WebUI installation is running."; exit 1; }
 
 validate_config_paths \

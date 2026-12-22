@@ -18,7 +18,7 @@ PACKAGE_NAME="overseerr"
 APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-5056}}"
 export AF_APP_PORT="$APP_PORT"
 export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
-mkdir -p /install /run/lock
+mkdir -p /install
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -30,7 +30,7 @@ fi
 if ! declare -F af_logged >/dev/null 2>&1; then
     af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
 fi
-exec 9>/run/lock/aetherflow-overseerr.lock
+af_open_package_lock "overseerr" 9 || exit 1
 flock -n 9 || { log_error "Another Overseerr installation is running."; exit 1; }
 
 require_root

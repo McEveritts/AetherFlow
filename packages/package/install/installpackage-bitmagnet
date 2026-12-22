@@ -311,8 +311,8 @@ bm_wait_for_service_ready_with_deadline() {
     return 1
 }
 
-mkdir -p /install /run/lock /opt /var/backups
-exec 9>/run/lock/aetherflow-bitmagnet.lock
+mkdir -p /install /opt /var/backups
+af_open_package_lock "bitmagnet" 9 || exit 1
 flock -n 9 || { print_error "Another bitmagnet operation is running."; exit 1; }
 
 validate_config_paths "$CONFIG_FILE" "$SCHEMA_VERSION_FILE" "$ALLOW_PUBLIC_BIND_FILE" "$PRE_STAGE_WAS_ACTIVE_FILE" "$APP_VERSION_FILE" "$UNIT_PATH" "$DB_OWNER_FILE"

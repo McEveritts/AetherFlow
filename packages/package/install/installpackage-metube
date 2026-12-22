@@ -51,7 +51,7 @@ DEFAULT_PORT=8408
 require_root
 DEFAULT_LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
 export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
-mkdir -p /install /run/lock
+mkdir -p /install
 if declare -F af_mkdir_p_0755 >/dev/null 2>&1; then
     af_mkdir_p_0755 /opt
 else
@@ -69,7 +69,7 @@ if ! declare -F af_logged >/dev/null 2>&1; then
     af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
 fi
 
-exec 9>/run/lock/aetherflow-metube.lock
+af_open_package_lock "metube" 9 || exit 1
 flock -n 9 || { print_error "Another MeTube operation is running."; exit 1; }
 
 report_progress 0 "Preparing MeTube installation and validating host paths..."

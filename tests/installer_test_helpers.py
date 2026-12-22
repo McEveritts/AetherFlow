@@ -11,6 +11,7 @@ COMMON_LIB_MODULES = (
     "vpn_dns.sh",
     "firewall.sh",
     "apache_dns_locks.sh",
+    "package_locks.sh",
     "redaction_receipts.sh",
     "systemd_credentials.sh",
 )
@@ -90,7 +91,7 @@ printf 'ready\n'
 
 def common_functions(*names):
     names = tuple(dict.fromkeys((
-        'af_prepare_logfile_path', 'af_mkdir_p_0755', 'af_logged', 'af_logged_stderr', 'af_github_curl', 'deb_compare_versions',
+        'af_prepare_logfile_path', 'af_mkdir_p_0755', 'af_open_package_lock', 'af_logged', 'af_logged_stderr', 'af_github_curl', 'deb_compare_versions',
         'af_strip_version_prefix', 'af_normalize_exact_registry_version', 'af_read_npm_package_version',
         'af_validate_exact_apt_version', 'installed_apt_package_version', 'apt_package_raw_status',
         'apt_package_has_active_or_transitional_payload', 'apt_package_is_lockstep',

@@ -33,7 +33,7 @@ APP_CONFIG_FILE="${APP_CONFIG_DIR}/config.ini"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 
 export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
-mkdir -p /install /run/lock
+mkdir -p /install
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -49,7 +49,7 @@ if ! declare -F af_logged_stderr >/dev/null 2>&1; then
     af_logged_stderr() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" 2>/dev/null; else "$@" 2>>"$target"; fi; }
 fi
 
-exec 9>/run/lock/aetherflow-mylar3.lock
+af_open_package_lock "mylar3" 9 || exit 1
 flock -n 9 || { print_error "Another Mylar3 operation is running."; exit 1; }
 
 require_root
@@ -926,7 +926,7 @@ finish_app_archive_update "$SERVICE_NAME" "$APP_PORT" "$READY_TARGET"
 commit_app_versions
 chmod 0644 "$APP_RECEIPT"
 # Close lock FD 9 across write_lock so detached helpers (e.g. af-certbot-sync)
-# cannot inherit /run/lock/aetherflow-mylar3.lock and block an immediate follow-up run.
+# cannot inherit /run/aetherflow/locks/aetherflow-mylar3.lock and block an immediate follow-up run.
 write_lock "$PACKAGE_NAME" 9>&-
 report_progress 100 "Mylar3 ${MYLAR_VER} installed and running on ${BIND_HOST}:${APP_PORT}."
 log_info "${PACKAGE_NAME} installed successfully"

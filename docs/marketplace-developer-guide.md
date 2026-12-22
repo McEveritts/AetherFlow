@@ -24,6 +24,7 @@ packages/
 │   ├── vpn_dns.sh
 │   ├── firewall.sh
 │   ├── apache_dns_locks.sh
+│   ├── package_locks.sh
 │   ├── redaction_receipts.sh
 │   ├── systemd_credentials.sh
 │   └── cli_shim.sh

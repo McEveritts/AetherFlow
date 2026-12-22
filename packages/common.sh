@@ -61,6 +61,7 @@ for _af_lib_module in \
     vpn_dns.sh \
     firewall.sh \
     apache_dns_locks.sh \
+    package_locks.sh \
     redaction_receipts.sh \
     systemd_credentials.sh; do
     # shellcheck disable=SC1090
