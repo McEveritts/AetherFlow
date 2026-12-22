@@ -39,6 +39,11 @@ PACKAGE_NAME="${PACKAGE_NAME:-emby}"
 begin_state_transaction "emby-server" "$APP_PORT" "/" "/var/lib/emby" "/var/lib/emby-server" "/etc/emby-server" "/etc/emby" "/opt/emby-server" "/etc/systemd/system/emby-server.service" "/usr/lib/emby-server" "/usr/share/emby-server" "/usr/bin/emby-server"
 
 prepare_apt_package_transaction --local-deb /opt/emby-server/.af-version emby-server
+EMBY_FRESH_DATA=0
+# users.db is Emby 4.10's / MBBackup plugin's legacy user database path (kept alongside system.xml).
+if [[ ! -f /var/lib/emby/config/system.xml && ! -f /var/lib/emby/data/users.db ]]; then
+    EMBY_FRESH_DATA=1
+fi
 log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 10 "Installing prerequisites for Emby Server..."
 
@@ -139,7 +144,7 @@ af_logged systemctl enable --now emby-server
 af_logged systemctl restart emby-server
 systemctl is-active --quiet emby-server
 verify_systemd_service_active emby-server
-seed_jellyfin_master_user ${APP_PORT}
+AF_SEED_FRESH_DATA="$EMBY_FRESH_DATA" seed_jellyfin_master_user "${APP_PORT}" "emby"
 
 commit_app_versions
 write_lock "${PACKAGE_NAME}"

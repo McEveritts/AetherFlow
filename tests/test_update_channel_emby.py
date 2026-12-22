@@ -385,6 +385,79 @@ class EmbyUpdateChannelTests(unittest.TestCase):
         self.assertIn("SHA-256 digest mismatch", combined)
         self.assertEqual(list(scratch_dir.glob("af-release-json.*")), [])
 
+    def _install_fresh_data_recorder(self):
+        sim = (
+            ': > "$AF_FIXTURE_ROOT/var/lib/emby/data/users.db" 2>/dev/null || '
+            '{ mkdir -p "$AF_FIXTURE_ROOT/var/lib/emby/data"; : > "$AF_FIXTURE_ROOT/var/lib/emby/data/users.db"; }'
+        )
+        rec = (
+            "seed_jellyfin_master_user() {\n"
+            '    printf "%s %s\\n" "${AF_SEED_FRESH_DATA:-unset}" "${AF_PACKAGE_ACTION:-?}" >> "$AF_FIXTURE_ROOT/fresh.log"\n'
+            f'    if [[ -e "$AF_FIXTURE_ROOT/fresh.log.fail-next" ]]; then rm -f "$AF_FIXTURE_ROOT/fresh.log.fail-next"; {sim}; return 1; fi\n'
+            "}"
+        )
+        for rel in ("packages/common.sh", "opt/AetherFlow/packages/common.sh"):
+            path = self.root / rel
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(text.count("seed_jellyfin_master_user() { :; }"), 1, rel)
+            path.write_text(text.replace("seed_jellyfin_master_user() { :; }", rec), encoding="utf-8")
+
+    def test_fresh_data_flag_across_lifecycle(self):
+        self._install_fresh_data_recorder()
+        st = {"AF_UPDATE_CHANNEL": "stable"}
+        sysxml = self.root / "var/lib/emby/config/system.xml"
+        usersdb = self.root / "var/lib/emby/data/users.db"
+
+        # 1. fresh install -> 1 (kills post-system.xml detection mutation)
+        res = self.fixture.run("install", **st)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(sysxml.is_file())
+
+        # 2. update -> 0; 3. reinstall -> 0
+        res = self.fixture.run("update", **st)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res = self.fixture.run("reinstall", **st)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # 4. only users.db present (system.xml absent) -> 0 (kills && -> || mutation)
+        sysxml.unlink()
+        usersdb.parent.mkdir(parents=True, exist_ok=True)
+        usersdb.write_text("", encoding="utf-8")
+        res = self.fixture.run("update", **st)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # 5. remove keeps data -> reinstall-after-remove -> 0
+        res = self.fixture.run("remove", **st)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(sysxml.is_file())
+        res = self.fixture.run("install", **st)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        # 6. purge removes data -> install after purge -> 1
+        res = self.fixture.run("remove", DELETE_DATA="true", **st)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((self.root / "var/lib/emby").exists())
+        res = self.fixture.run("install", **st)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        flags = [line.split()[0] for line in (self.root / "fresh.log").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(flags, ["1", "0", "0", "0", "0", "1"])
+
+    def test_refused_fresh_install_rolls_back_so_retry_is_fresh(self):
+        self._install_fresh_data_recorder()
+        st = {"AF_UPDATE_CHANNEL": "stable"}
+        (self.root / "fresh.log.fail-next").write_text("", encoding="utf-8")
+
+        res1 = self.fixture.run("install", **st)
+        self.assertNotEqual(res1.returncode, 0)
+        self.assertFalse((self.root / "var/lib/emby/config/system.xml").exists())
+        self.assertFalse((self.root / "var/lib/emby/data/users.db").exists())
+
+        res2 = self.fixture.run("install", **st)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        flags = [line.split()[0] for line in (self.root / "fresh.log").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(flags, ["1", "1"])
+
 
 if __name__ == "__main__":
     unittest.main()
