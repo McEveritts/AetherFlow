@@ -1936,65 +1936,237 @@ seed_servarr_credentials() {
 
 seed_jellyfin_master_user() {
     local port="${1:-8096}"
+    local server_kind="${2:-${AF_SEED_SERVER_KIND:-}}"
+    if [[ -z "$server_kind" && ( "${PACKAGE_NAME:-}" == "emby" || "${PACKAGE_NAME:-}" == "jellyfin" ) ]]; then
+        server_kind="${PACKAGE_NAME}"
+    fi
     local keep_secrets="${AF_KEEP_EXISTING_SECRETS:-0}"
     if declare -F keep_existing_secrets_enabled >/dev/null 2>&1 && keep_existing_secrets_enabled; then
         keep_secrets="1"
     fi
-    if AF_SEED_USER="$MASTER_USER" AF_SEED_PASS="${AF_CONFIG_PASS:-${AF_PASS:-$MASTER_PASS}}" AF_SEED_CURRENT_PASS="$MASTER_PASS" AF_KEEP_SECRETS_FLAG="$keep_secrets" AF_FORCE_PASSWORD_ROTATION="${AF_FORCE_PASSWORD_ROTATION:-0}" AF_CONFIG_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}" AF_SEED_EXISTING="${PRE_INSTALL_PRESENT:-false}" AF_SEED_EXISTING_CONFIG="${EXISTING_CONFIG_PRESENT:-false}" af_logged python3 -I - "$port" <<'PYEOF'
-import http.client, os, sys, time, json, urllib.error, urllib.request
+    if AF_SEED_USER="${AF_CONFIG_USER:-$MASTER_USER}" AF_SEED_PASS="${AF_CONFIG_PASS:-${AF_PASS:-$MASTER_PASS}}" AF_SEED_CURRENT_PASS="$MASTER_PASS" AF_SEED_SERVER_KIND="$server_kind" AF_SEED_FRESH_DATA="${AF_SEED_FRESH_DATA:-0}" AF_KEEP_SECRETS_FLAG="$keep_secrets" AF_FORCE_PASSWORD_ROTATION="${AF_FORCE_PASSWORD_ROTATION:-0}" AF_CONFIG_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}" AF_SEED_EXISTING="${PRE_INSTALL_PRESENT:-false}" AF_SEED_EXISTING_CONFIG="${EXISTING_CONFIG_PRESENT:-false}" AF_SEED_TOTAL_TIMEOUT="${AF_SEED_TOTAL_TIMEOUT:-}" AF_SEED_READY_TIMEOUT="${AF_SEED_READY_TIMEOUT:-}" AF_SEED_COMPLETE_TIMEOUT="${AF_SEED_COMPLETE_TIMEOUT:-}" AF_SEED_COMPLETE_INTERVAL="${AF_SEED_COMPLETE_INTERVAL:-}" AF_SEED_COMPLETE_REQUEST_TIMEOUT="${AF_SEED_COMPLETE_REQUEST_TIMEOUT:-}" af_logged python3 -I - "$port" <<'PYEOF'
+import http.client, json, math, os, sys, time, urllib.error, urllib.request
 
 port = sys.argv[1]
 user, pw = os.environ["AF_SEED_USER"], os.environ["AF_SEED_PASS"]
 base = f"http://127.0.0.1:{port}"
-headers = {
-    "Content-Type": "application/json",
-    "X-Emby-Authorization": 'MediaBrowser Client="AetherFlow", Device="Server", DeviceId="aetherflow-setup", Version="1.0.0"'
-    }
+_CLIENT_AUTH = 'MediaBrowser Client="AetherFlow", Device="Server", DeviceId="aetherflow-setup", Version="1.0.0"'
+headers = {"Content-Type": "application/json", "X-Emby-Authorization": _CLIENT_AUTH}
 
-pub = None
-for _ in range(45):
+def _env_float(name, default, minimum, maximum):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
     try:
-        req = urllib.request.Request(f"{base}/System/Info/Public", headers=headers)
-        with urllib.request.urlopen(req, timeout=5) as r:
-            pub = json.loads(r.read().decode("utf-8"))
-            break
-    except Exception:
-        time.sleep(1)
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and minimum <= value <= maximum else default
 
-if not isinstance(pub, dict) or not pub:
-    raise RuntimeError(f"Timed out waiting for {base}/System/Info/Public")
-keep_raw = str(os.environ.get("AF_KEEP_EXISTING_SECRETS") or os.environ.get("AF_KEEP_SECRETS_FLAG") or "").strip().lower()
-keep_secrets = keep_raw in ("1", "true", "yes", "on")
-rotate = (not keep_secrets) and (os.environ.get("AF_FORCE_PASSWORD_ROTATION") == "1" or bool(os.environ.get("AF_CONFIG_PASS")))
-if pub.get("StartupWizardCompleted") is True and not rotate:
-    sys.exit(0)
+_TRANSIENT = (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError)
+seed_deadline = time.monotonic() + _env_float("AF_SEED_TOTAL_TIMEOUT", 900.0, 0.1, 3600.0)
+
+def _close_quietly(exc):
+    try:
+        exc.close()
+    except Exception:
+        pass
+
+def _req_json(path, method, timeout, data=None, extra_headers=None):
+    hdrs = {**headers, **extra_headers} if extra_headers else headers
+    req = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read().decode("utf-8")
+        return json.loads(raw) if raw else None
+
+def _sleep_step(deadline, interval):
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return False
+    time.sleep(min(interval, rem))
+    return True
 
 def call(path, method="GET", body=None, retries=20):
     data = json.dumps(body).encode("utf-8") if body is not None else (b"" if method == "POST" else None)
     last_err = None
     for attempt in range(retries):
-        req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+        rem = seed_deadline - time.monotonic()
+        if rem <= 0:
+            raise last_err or RuntimeError("Timed out during initial setup")
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                raw = r.read().decode("utf-8")
-                return json.loads(raw) if raw else None
+            return _req_json(path, method, min(10.0, max(0.1, rem)), data=data)
         except urllib.error.HTTPError as exc:
             if exc.code == 503 and attempt + 1 < retries:
                 last_err = exc
-                time.sleep(1)
-                continue
-            raise
-        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, OSError) as exc:
+                _close_quietly(exc)
+            else:
+                raise
+        except _TRANSIENT[:5] as exc:
             last_err = exc
             if attempt + 1 >= retries:
                 raise
-            time.sleep(1)
+        if not _sleep_step(seed_deadline, 1.0):
+            raise last_err or RuntimeError("Timed out during initial setup")
     raise last_err
 
-if pub.get("StartupWizardCompleted") is True:
-    authentication = call("/Users/AuthenticateByName", "POST", {"Username": user, "Pw": os.environ["AF_SEED_CURRENT_PASS"]})
-    headers["X-Emby-Token"] = authentication["AccessToken"]
-    call(f"/Users/{authentication['User']['Id']}/Password", "POST", {"CurrentPw": os.environ["AF_SEED_CURRENT_PASS"], "NewPw": pw})
+def _token_headers(token):  # Jellyfin 10.11+ ignores legacy X-Emby-* auth headers (EnableLegacyAuthorization=false)
+    return {"Authorization": f'{_CLIENT_AUTH}, Token="{token}"'} if server_kind == "jellyfin" else {"X-Emby-Token": token}
+
+def _logout_session(token, timeout):
+    rem = seed_deadline - time.monotonic()
+    if rem <= 0 or not isinstance(token, str) or not token.strip():
+        return
+    try:
+        _req_json("/Sessions/Logout", "POST", min(timeout, max(0.1, rem)), data=b"", extra_headers=_token_headers(token))
+    except urllib.error.HTTPError as exc:
+        _close_quietly(exc)
+    except Exception:
+        pass
+
+def probe_startup_gate():
+    # Emby: [Authenticated(AllowBeforeStartupWizard)]; Jellyfin: [Authorize(FirstTimeSetupOrElevated)].
+    # Jellyfin's SetupServer placeholder answers 503 for /Startup/* until the real server is up.
+    total_timeout = _env_float("AF_SEED_READY_TIMEOUT", 300.0, 0.0, 3600.0)
+    interval = _env_float("AF_SEED_COMPLETE_INTERVAL", 1.0, 0.01, 60.0)
+    req_timeout = _env_float("AF_SEED_COMPLETE_REQUEST_TIMEOUT", 10.0, 0.1, 60.0)
+    deadline = min(time.monotonic() + total_timeout, seed_deadline)
+    max_attempts = max(1, math.ceil(round(total_timeout / interval, 9)) + 1)
+    for attempt in range(max_attempts):
+        remaining = deadline - time.monotonic()
+        if attempt > 0 and remaining <= 0:
+            break
+        try:
+            return False, _req_json("/Startup/Configuration", "GET", min(req_timeout, max(0.1, remaining)))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                _close_quietly(exc)
+                return True, None
+            if exc.code != 503 or attempt + 1 >= max_attempts or time.monotonic() >= deadline:
+                raise
+            _close_quietly(exc)
+        except _TRANSIENT:
+            if attempt + 1 >= max_attempts or time.monotonic() >= deadline:
+                raise
+        if not _sleep_step(deadline, interval):
+            break
+    raise RuntimeError(f"Timed out waiting for {base}/Startup/Configuration")
+
+def _confirm_signin(deadline, interval, req_timeout, max_attempts):
+    auth_payload = json.dumps({"Username": user, "Pw": pw}).encode("utf-8")
+    consecutive_401 = 0
+    for attempt in range(max_attempts):
+        remaining = deadline - time.monotonic()
+        if attempt > 0 and remaining <= 0:
+            break
+        try:
+            auth = _req_json("/Users/AuthenticateByName", "POST", min(req_timeout, max(0.1, remaining)), data=auth_payload)
+            consecutive_401 = 0
+            token = auth.get("AccessToken") if isinstance(auth, dict) else None
+            if isinstance(token, str) and token.strip():
+                _logout_session(token, min(req_timeout, 5.0))
+                return auth
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                _close_quietly(exc)
+                consecutive_401 += 1
+                if consecutive_401 >= 3:
+                    break
+            elif (500 <= exc.code < 600) or exc.code == 403:
+                consecutive_401 = 0
+                _close_quietly(exc)
+            else:
+                raise
+        except _TRANSIENT:
+            consecutive_401 = 0
+        if attempt + 1 >= max_attempts or not _sleep_step(deadline, interval):
+            break
+    raise RuntimeError("Server did not confirm completion of initial setup: seeded admin sign-in failed")
+
+def wait_for_startup_complete(kind):
+    total_timeout = _env_float("AF_SEED_COMPLETE_TIMEOUT", 90.0, 0.0, 3600.0)
+    interval = _env_float("AF_SEED_COMPLETE_INTERVAL", 1.0, 0.01, 60.0)
+    req_timeout = _env_float("AF_SEED_COMPLETE_REQUEST_TIMEOUT", 5.0, 0.1, 60.0)
+    deadline = min(time.monotonic() + total_timeout, seed_deadline)
+    max_attempts = max(1, math.ceil(round(total_timeout / interval, 9)) + 1)
+    if kind == "emby":
+        return _confirm_signin(deadline, interval, req_timeout, max_attempts)
+    for attempt in range(max_attempts):
+        remaining = deadline - time.monotonic()
+        if attempt > 0 and remaining <= 0:
+            break
+        try:
+            pub_after = _req_json("/System/Info/Public", "GET", min(req_timeout, max(0.1, remaining)))
+            if isinstance(pub_after, dict) and pub_after.get("StartupWizardCompleted") is True:
+                return _confirm_signin(deadline, interval, req_timeout, max_attempts)
+        except urllib.error.HTTPError as exc:
+            if 500 <= exc.code < 600:
+                _close_quietly(exc)
+            else:
+                raise
+        except _TRANSIENT:
+            pass
+        if attempt + 1 >= max_attempts or not _sleep_step(deadline, interval):
+            break
+    raise RuntimeError("Server did not confirm completion of initial setup")
+
+pub = None
+for attempt in range(45):
+    rem = seed_deadline - time.monotonic()
+    if rem <= 0:
+        break
+    try:
+        pub = _req_json("/System/Info/Public", "GET", min(5.0, max(0.1, rem)))
+        break
+    except Exception:
+        if attempt + 1 >= 45 or not _sleep_step(seed_deadline, 1.0):
+            break
+
+if not isinstance(pub, dict) or not pub:
+    raise RuntimeError(f"Timed out waiting for {base}/System/Info/Public")
+
+raw_kind = str(os.environ.get("AF_SEED_SERVER_KIND") or "").strip().lower()
+if raw_kind in ("emby", "jellyfin"):
+    server_kind = raw_kind
+elif raw_kind == "":
+    server_kind = "jellyfin" if "StartupWizardCompleted" in pub else "emby"
+else:
+    raise RuntimeError(f"Unsupported media server kind: {raw_kind}")
+if server_kind == "jellyfin":  # without the standard header Jellyfin 12.4 rejects sign-in with HTTP 400 (request.App null)
+    headers["Authorization"] = headers.pop("X-Emby-Authorization")
+
+keep_raw = str(os.environ.get("AF_KEEP_EXISTING_SECRETS") or os.environ.get("AF_KEEP_SECRETS_FLAG") or "").strip().lower()
+keep_secrets = keep_raw in ("1", "true", "yes", "on")
+rotate = (not keep_secrets) and (os.environ.get("AF_FORCE_PASSWORD_ROTATION") == "1" or bool(os.environ.get("AF_CONFIG_PASS")))
+fresh_data = str(os.environ.get("AF_SEED_FRESH_DATA") or "").strip().lower() in ("1", "true", "yes", "on")
+
+initial_cfg = None
+if server_kind == "jellyfin" and pub.get("StartupWizardCompleted") is True:
+    wizard_completed = True
+else:
+    wizard_completed, initial_cfg = probe_startup_gate()
+
+if wizard_completed and fresh_data:
+    raise RuntimeError("Initial setup was already completed on a fresh install")
+
+if wizard_completed and not rotate:
+    sys.exit(0)
+
+if wizard_completed:
+    try:
+        authentication = call("/Users/AuthenticateByName", "POST", {"Username": user, "Pw": os.environ["AF_SEED_CURRENT_PASS"]})
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        _close_quietly(exc)
+        if code in (401, 403):
+            sys.stderr.write("Existing admin password differs from MASTER_PASS; set AF_KEEP_EXISTING_SECRETS=1 or rotate it in the Emby/Jellyfin UI\n")
+            sys.exit(1)
+        raise
+    token = authentication["AccessToken"]
+    headers.update(_token_headers(token))
+    try:
+        call(f"/Users/{authentication['User']['Id']}/Password", "POST", {"CurrentPw": os.environ["AF_SEED_CURRENT_PASS"], "NewPw": pw})
+    finally:
+        _logout_session(token, 5.0)
     sys.exit(0)
 
 startup_user = call("/Startup/User", "GET") or {}
@@ -2002,18 +2174,17 @@ existing_install = any(os.environ.get(name, "").lower() in ("true", "1", "yes") 
 if existing_install and str(startup_user.get("Name") or "").strip() and not rotate:
     sys.exit(0)
 
-cfg = call("/Startup/Configuration", "GET") or {
+default_cfg = {
     "UICulture": "en-US",
     "MetadataCountryCode": "US",
-    "PreferredMetadataLanguage": "en"
+    "PreferredMetadataLanguage": "en",
     }
+cfg = initial_cfg if isinstance(initial_cfg, dict) and initial_cfg else (call("/Startup/Configuration", "GET") or default_cfg)
 call("/Startup/Configuration", "POST", cfg)
 call("/Startup/User", "POST", {"Name": user, "Password": pw})
 call("/Startup/RemoteAccess", "POST", {"EnableRemoteAccess": True, "EnableAutomaticPortMapping": False})
 call("/Startup/Complete", "POST")
-pub = call("/System/Info/Public")
-if not isinstance(pub, dict) or pub.get("StartupWizardCompleted") is not True:
-    raise RuntimeError("Server did not confirm completion of initial setup")
+wait_for_startup_complete(server_kind)
 PYEOF
     then
         return 0

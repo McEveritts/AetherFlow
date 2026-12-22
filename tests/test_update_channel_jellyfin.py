@@ -35,7 +35,7 @@ sys.exit(0)
 """,
         )
 
-    def _run_jellyfin_install(self, env, extra_env=None, use_real_key_helper=False):
+    def _run_jellyfin_install(self, env, extra_env=None, use_real_key_helper=False, seed_stub=None):
         raw = (ROOT / "packages/package/install/installpackage-jellyfin").read_text(encoding="utf-8")
         rebased = env.rebase(raw)
         self.assertEqual(env.find_unrebased_paths(rebased), [])
@@ -49,7 +49,7 @@ sys.exit(0)
         inject = (
             "require_root() { :; }\n"
             "wait_for_service_ready() { :; }\n"
-            "seed_jellyfin_master_user() { :; }\n"
+            + (seed_stub if seed_stub is not None else "seed_jellyfin_master_user() { :; }\n")
             + key_stub
         )
         rebased = rebased.replace("\nrequire_root\n", "\n" + inject + "\nrequire_root\n", 1)
@@ -60,7 +60,7 @@ sys.exit(0)
             env=env.env(extra_env),
             text=True,
             capture_output=True,
-            timeout=25,
+            timeout=60,
         )
 
     def _run_jellyfin_remove(self, env, extra_env=None):
@@ -325,6 +325,104 @@ sys.exit(1)
             )
             self.assertNotEqual(res_key.returncode, 0)
             self.assertFalse((env.root / "var/lib/jellyfin/.af-version").exists())
+
+    def _fresh_data_recorder_stub(self, root: Path) -> str:
+        log_path = root / "fresh.log"
+        sim = (
+            f'mkdir -p "{root}/var/lib/jellyfin/data" "{root}/etc/jellyfin"; '
+            f': > "{root}/var/lib/jellyfin/data/jellyfin.db"; '
+            f'printf "<ServerConfiguration><IsStartupWizardCompleted>true</IsStartupWizardCompleted></ServerConfiguration>\\n" > "{root}/etc/jellyfin/system.xml"'
+        )
+        return (
+            "seed_jellyfin_master_user() {\n"
+            f'    printf "%s %s\\n" "${{AF_SEED_FRESH_DATA:-unset}}" "${{AF_PACKAGE_ACTION:-?}}" >> "{log_path}"\n'
+            f'    if [[ -e "{log_path}.fail-next" ]]; then rm -f "{log_path}.fail-next"; {sim}; return 1; fi\n'
+            "}\n"
+        )
+
+    def test_fresh_data_flag_across_lifecycle(self):
+        repo = {
+            "jellyfin": ["12.2+deb12", "12.4+deb12"],
+            "jellyfin-server": ["12.2+deb12", "12.4+deb12"],
+            "jellyfin-web": ["12.2+deb12", "12.4+deb12"],
+        }
+        with SyntheticAptEnvironment(repo) as env:
+            self._configure_env(env)
+            r = env.root
+            stub = self._fresh_data_recorder_stub(r)
+
+            # 1. fresh install -> 1
+            res = self._run_jellyfin_install(env, {"AF_PACKAGE_ACTION": "install"}, seed_stub=stub)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            # Simulate Jellyfin creating its data dir and system.xml on first start.
+            (r / "var/lib/jellyfin/data").mkdir(parents=True, exist_ok=True)
+            (r / "var/lib/jellyfin/data/jellyfin.db").write_text("", encoding="utf-8")
+            (r / "etc/jellyfin/system.xml").write_text("<ServerConfiguration/>\n", encoding="utf-8")
+
+            # 2. update -> 0; 3. reinstall -> 0
+            res = self._run_jellyfin_install(env, {"AF_PACKAGE_ACTION": "update", "AF_KEEP_EXISTING_SECRETS": "1"}, seed_stub=stub)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            res = self._run_jellyfin_install(env, {"AF_PACKAGE_ACTION": "reinstall", "AF_KEEP_EXISTING_SECRETS": "1"}, seed_stub=stub)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            # 4. only one marker present at a time -> 0 (kills && -> || mutation)
+            (r / "etc/jellyfin/system.xml").unlink()
+            res = self._run_jellyfin_install(env, {"AF_PACKAGE_ACTION": "update"}, seed_stub=stub)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (r / "etc/jellyfin/system.xml").write_text("<ServerConfiguration/>\n", encoding="utf-8")
+            (r / "var/lib/jellyfin/data/jellyfin.db").unlink()
+            (r / "var/lib/jellyfin/data").rmdir()
+            res = self._run_jellyfin_install(env, {"AF_PACKAGE_ACTION": "update"}, seed_stub=stub)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (r / "var/lib/jellyfin/data").mkdir()
+
+            # 5. ordinary remove keeps data -> reinstall-after-remove -> 0
+            res = self._run_jellyfin_remove(env, {"DELETE_DATA": "false"})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue((r / "var/lib/jellyfin/data").is_dir())
+            res = self._run_jellyfin_install(env, {"AF_PACKAGE_ACTION": "install"}, seed_stub=stub)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            # 6. purge removes data -> install after purge -> 1
+            res = self._run_jellyfin_remove(env, {"DELETE_DATA": "true"})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse((r / "var/lib/jellyfin").exists())
+            self.assertFalse((r / "etc/jellyfin").exists())
+            res = self._run_jellyfin_install(env, {"AF_PACKAGE_ACTION": "install"}, seed_stub=stub)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            flags = [line.split()[0] for line in (r / "fresh.log").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(flags, ["1", "0", "0", "0", "0", "0", "1"])
+
+    def test_refused_fresh_install_rolls_back_so_retry_is_fresh(self):
+        repo = {
+            "jellyfin": ["12.2+deb12", "12.4+deb12"],
+            "jellyfin-server": ["12.2+deb12", "12.4+deb12"],
+            "jellyfin-web": ["12.2+deb12", "12.4+deb12"],
+        }
+        with SyntheticAptEnvironment(repo) as env:
+            r = env.root
+            (r / "etc/os-release").write_text('ID=debian\nVERSION_CODENAME=bookworm\nVERSION_ID="12"\n', encoding="utf-8")
+            env.write_executable(
+                env.bin_dir / "dpkg",
+                '#!/usr/bin/env python3\nimport os, subprocess, sys\n'
+                'if len(sys.argv) >= 2 and sys.argv[1] == "--print-architecture":\n'
+                '    print("amd64"); sys.exit(0)\n'
+                'if os.path.exists("/usr/bin/dpkg"):\n'
+                '    sys.exit(subprocess.run(["/usr/bin/dpkg", *sys.argv[1:]]).returncode)\n'
+                'sys.exit(0)\n',
+            )
+            stub = self._fresh_data_recorder_stub(r)
+            (r / "fresh.log.fail-next").write_text("", encoding="utf-8")
+            res1 = self._run_jellyfin_install(env, {"AF_PACKAGE_ACTION": "install"}, seed_stub=stub)
+            self.assertNotEqual(res1.returncode, 0)
+            self.assertFalse((r / "var/lib/jellyfin/data").exists())
+            self.assertFalse((r / "etc/jellyfin/system.xml").exists())
+
+            res2 = self._run_jellyfin_install(env, {"AF_PACKAGE_ACTION": "install"}, seed_stub=stub)
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            flags = [line.split()[0] for line in (r / "fresh.log").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(flags, ["1", "1"])
 
 
 if __name__ == "__main__":

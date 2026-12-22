@@ -54,6 +54,10 @@ PACKAGE_NAME="${PACKAGE_NAME:-jellyfin}"
 begin_state_transaction "jellyfin" "$APP_PORT" "/health" "/var/lib/jellyfin" "/etc/jellyfin" "/etc/apt/sources.list.d/jellyfin.list" "/etc/apt/sources.list.d/jellyfin.sources" "/etc/apt/keyrings/jellyfin.gpg" "/etc/systemd/system/jellyfin.service" "/usr/lib/jellyfin" "/usr/share/jellyfin" "/usr/bin/jellyfin"
 
 prepare_apt_package_transaction --lockstep /var/lib/jellyfin/.af-version jellyfin jellyfin-server jellyfin-web
+JELLYFIN_FRESH_DATA=0
+if [[ ! -d /var/lib/jellyfin/data && ! -f /etc/jellyfin/system.xml ]]; then
+    JELLYFIN_FRESH_DATA=1
+fi
 log_info "Starting installation for ${PACKAGE_NAME} (channel: ${JELLYFIN_CHANNEL})..."
 report_progress 10 "Installing prerequisites for Jellyfin..."
 
@@ -118,7 +122,7 @@ af_logged systemctl enable --now jellyfin
 af_logged systemctl restart jellyfin
 systemctl is-active --quiet jellyfin
 verify_systemd_service_active jellyfin
-seed_jellyfin_master_user ${APP_PORT}
+AF_SEED_FRESH_DATA="$JELLYFIN_FRESH_DATA" seed_jellyfin_master_user "${APP_PORT}" "jellyfin"
 
 mkdir -p /var/lib/jellyfin
 VERSION_FILE=/var/lib/jellyfin/.af-version
