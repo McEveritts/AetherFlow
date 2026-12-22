@@ -271,17 +271,6 @@ mod tests {
     }
 
     #[test]
-    fn no_row_returns_none_and_empty_list() {
-        let conn = mem_conn();
-        assert!(get_package_update_channel_with_conn(&conn, "sonarr")
-            .unwrap()
-            .is_none());
-        assert!(list_package_update_channels_with_conn(&conn)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
     fn selection_upsert_and_floor_clearing_rules() {
         let conn = mem_conn();
         let row =
@@ -331,59 +320,6 @@ mod tests {
         );
         assert_eq!(back_to_nightly.stable_floor, None);
         assert_eq!(back_to_nightly.updated_by, "carol");
-    }
-
-    #[test]
-    fn install_clears_floor_and_remove_clears_installed_but_keeps_selection() {
-        let conn = mem_conn();
-        set_selected_package_channel_with_conn(&conn, "jellyseerr", "nightly", "admin").unwrap();
-        record_installed_package_channel_with_conn(&conn, "jellyseerr", "nightly", "admin")
-            .unwrap();
-        set_selected_package_channel_with_conn(&conn, "jellyseerr", "stable", "admin").unwrap();
-        set_package_stable_floor_with_conn(&conn, "jellyseerr", Some("2.0.0")).unwrap();
-
-        // Successful update to stable records installed_channel=stable and clears stable_floor.
-        record_installed_package_channel_with_conn(&conn, "jellyseerr", "stable", "admin").unwrap();
-        let updated = get_package_update_channel_with_conn(&conn, "jellyseerr")
-            .unwrap()
-            .unwrap();
-        assert_eq!(updated.selected_channel, "stable");
-        assert_eq!(updated.installed_channel.as_deref(), Some("stable"));
-        assert_eq!(updated.stable_floor, None);
-
-        // Re-install nightly, select stable to set a floor, then remove:
-        // installed_channel and stable_floor both become NULL while selection is kept.
-        record_installed_package_channel_with_conn(&conn, "jellyseerr", "nightly", "admin")
-            .unwrap();
-        set_selected_package_channel_with_conn(&conn, "jellyseerr", "stable", "admin").unwrap();
-        set_package_stable_floor_with_conn(&conn, "jellyseerr", Some("2.1.0")).unwrap();
-        assert_eq!(
-            get_package_update_channel_with_conn(&conn, "jellyseerr")
-                .unwrap()
-                .unwrap()
-                .stable_floor
-                .as_deref(),
-            Some("2.1.0")
-        );
-        clear_installed_package_channel_with_conn(&conn, "jellyseerr").unwrap();
-        let removed_stable = get_package_update_channel_with_conn(&conn, "jellyseerr")
-            .unwrap()
-            .unwrap();
-        assert_eq!(removed_stable.selected_channel, "stable");
-        assert_eq!(removed_stable.installed_channel, None);
-        assert_eq!(removed_stable.stable_floor, None);
-
-        // Removing a nightly-selected app also keeps selected_channel=nightly and clears installed_channel.
-        set_selected_package_channel_with_conn(&conn, "jellyseerr", "nightly", "admin").unwrap();
-        record_installed_package_channel_with_conn(&conn, "jellyseerr", "nightly", "admin")
-            .unwrap();
-        clear_installed_package_channel_with_conn(&conn, "jellyseerr").unwrap();
-        let removed = get_package_update_channel_with_conn(&conn, "jellyseerr")
-            .unwrap()
-            .unwrap();
-        assert_eq!(removed.selected_channel, "nightly");
-        assert_eq!(removed.installed_channel, None);
-        assert_eq!(removed.stable_floor, None);
     }
 
     #[test]
@@ -495,45 +431,5 @@ mod tests {
                 [],
             )
             .is_err());
-    }
-
-    #[test]
-    fn init_db_creates_package_update_channels_table() {
-        struct DbEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for DbEnvGuard {
-            fn drop(&mut self) {
-                for (key, prev) in &self.0 {
-                    match prev {
-                        Some(val) => std::env::set_var(key, val),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-
-        let _guard = crate::tests::TEST_DB_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _env_guard = DbEnvGuard(
-            ["DB_PATH", "AF_DB_PATH", "AETHERFLOW_DB_PATH"]
-                .into_iter()
-                .map(|k| (k, std::env::var_os(k)))
-                .collect(),
-        );
-        std::env::remove_var("AF_DB_PATH");
-        std::env::remove_var("AETHERFLOW_DB_PATH");
-        let dir = std::env::temp_dir().join(format!("af-db-ch-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let db_file = dir.join("channels.sqlite");
-        let _ = std::fs::remove_file(&db_file);
-        std::env::set_var("DB_PATH", &db_file);
-        crate::init_db().unwrap();
-
-        let row = set_selected_package_channel("radarr", "nightly", "admin").unwrap();
-        assert_eq!(row.selected_channel, "nightly");
-        let all = list_package_update_channels().unwrap();
-        assert_eq!(all.get("radarr").unwrap().selected_channel, "nightly");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -182,48 +182,6 @@ pub(super) fn is_spoofable_identity_header(name: &str) -> bool {
         )
 }
 
-#[cfg(test)]
-pub(super) fn forward_proxy_http_headers(
-    mut upstream_req: reqwest::RequestBuilder,
-    incoming_headers: &axum::http::HeaderMap,
-    raw_host: &str,
-    peer_ip: Option<IpAddr>,
-    trust_forwarded: bool,
-) -> reqwest::RequestBuilder {
-    for (k, v) in incoming_headers.iter() {
-        let name_str = k.as_str();
-        // Host is set once below; reqwest's header() appends values.
-        if is_hop_by_hop_header(name_str)
-            || is_forwarded_header_name(name_str)
-            || is_spoofable_identity_header(name_str)
-            || name_str.eq_ignore_ascii_case("host")
-        {
-            continue;
-        }
-        if let (Ok(rk), Ok(rv)) = (
-            reqwest::header::HeaderName::from_bytes(name_str.as_bytes()),
-            reqwest::header::HeaderValue::from_bytes(v.as_bytes()),
-        ) {
-            upstream_req = upstream_req.header(rk, rv);
-        }
-    }
-
-    if !raw_host.is_empty() {
-        upstream_req = upstream_req.header("Host", raw_host);
-    }
-    for (hn, hv) in
-        canonical_forwarded_headers(incoming_headers, raw_host, peer_ip, trust_forwarded)
-    {
-        if let (Ok(rk), Ok(rv)) = (
-            reqwest::header::HeaderName::from_bytes(hn.as_str().as_bytes()),
-            reqwest::header::HeaderValue::from_bytes(hv.as_bytes()),
-        ) {
-            upstream_req = upstream_req.header(rk, rv);
-        }
-    }
-    upstream_req
-}
-
 fn parse_strict_ip_or_socket(raw_ip: &str) -> Option<IpAddr> {
     let trimmed = raw_ip.trim();
     if trimmed.is_empty() {

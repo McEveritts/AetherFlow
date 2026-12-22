@@ -1,8 +1,4 @@
 use af_models::AppIngressConfig;
-#[cfg(test)]
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
-#[cfg(test)]
-use base64::Engine as _;
 use once_cell::sync::Lazy;
 use rand::RngCore;
 use regex::Regex;
@@ -241,8 +237,6 @@ mod runtime_meta;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use blueprint_apply::apply_blueprint_app_config_admitted;
 pub use blueprint_apply::{
     apply_blueprint_app_config, apply_blueprint_app_config_detailed, apply_blueprint_host_config,
     apply_lifecycle_blueprint_app_config, ensure_provisioning_credentials, save_master_credentials,

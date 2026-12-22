@@ -56,6 +56,8 @@ pub use blueprints::{
     resolve_base_domain, AppBlueprint, BlueprintSetupResult, BlueprintStatusView,
 };
 
+#[cfg(test)]
+use catalog::read_catalog_file;
 pub use catalog::{
     authorize_service_control_target, get_package_catalog, get_packages, get_packages_with_jobs,
     resolve_owning_package_id, CORE_SERVICE_IDS, PACKAGE_LIFECYCLE_MUTEX,
@@ -63,8 +65,6 @@ pub use catalog::{
 use catalog::{
     launch_target, package_lock_installed, populate_package_core_statuses, INVENTORY_CORE_UNITS,
 };
-#[cfg(test)]
-use catalog::{read_catalog_file, CATALOG_READ_COUNT};
 
 pub use service_control::{
     control_service, control_service_with_manager, is_service_control_timeout, runner_systemctl,
@@ -87,11 +87,6 @@ use service_status::{
     async_status_command_output, get_pm2_services_with_timeout, is_zero_i32,
     pm2_service_info_from_observations, qbittorrent_bind_scope, query_systemd_unit_with_timeout,
     resolve_service_units_with_catalog, service_component_policies_with_catalog,
-};
-#[cfg(test)]
-use service_status::{
-    get_service_info_for_policies, policies_for_units, query_single_systemd_unit_status,
-    SERVICE_INFO_CACHE,
 };
 
 pub use streaming::{

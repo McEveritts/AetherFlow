@@ -329,11 +329,6 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
   });
 }
 
-test.describe('foldable touch layouts', () => {
-  test.use({ hasTouch: true });
-
-});
-
 test('cancels stale in-flight responses and isolates telemetry WebSockets across rapid server switches', async ({ page }) => {
   await installAetherFlowMocks(page, { enableWS: true });
   const peers = [makePeer({ id: 'peer-beta', name: 'Beta Media' })];

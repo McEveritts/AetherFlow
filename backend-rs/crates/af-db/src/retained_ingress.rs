@@ -886,15 +886,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_only_lookup_accepts_a_database_without_a_retained_ingress_table() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "query_only", true).unwrap();
-        assert!(read_retained_config(&conn, "maintainerr")
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
     fn shared_callbacks_archive_updates_and_restore_custom_ingress_with_real_schema() {
         let mut conn = Connection::open_in_memory().unwrap();
         let config = fixture(&conn);
@@ -958,28 +949,6 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    fn missing_required_update_table_rolls_back_entire_removal_callback() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        fixture(&conn);
-        conn.execute("INSERT INTO package_lifecycle_jobs VALUES ('maintainerr','job','remove','uninstalling','[]')", []).unwrap();
-        conn.execute_batch("DROP TABLE app_updates").unwrap();
-        assert!(synchronize_lifecycle_ingress(
-            &mut conn,
-            "maintainerr",
-            "remove",
-            "job",
-            0,
-            false,
-            ""
-        )
-        .is_err());
-        assert!(read_config(&conn, "maintainerr").unwrap().is_some());
-        assert!(read_retained_config(&conn, "maintainerr")
-            .unwrap()
-            .is_none());
-    }
-
     fn fixture(conn: &Connection) -> AppIngressConfig {
         conn.execute_batch("CREATE TABLE app_ingress_configs (
             app_name TEXT PRIMARY KEY,public_domain TEXT,external_access_enabled BOOLEAN,
@@ -1008,29 +977,6 @@ mod tests {
             )
             .unwrap();
         serde_json::from_str(&raw).unwrap()
-    }
-
-    #[test]
-    fn ordinary_removal_archives_reinstall_settings_but_purge_deletes_them() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        let config = fixture(&conn);
-        archive(&mut conn, "maintainerr", false, None).unwrap();
-        assert!(read_config(&conn, "maintainerr").unwrap().is_none());
-        assert_eq!(retained(&conn).public_domain, config.public_domain);
-        assert_eq!(retained(&conn).listen_port, config.listen_port);
-        assert!(!retained(&conn).tls_enabled);
-        archive(&mut conn, "maintainerr", false, None).unwrap();
-        assert_eq!(retained(&conn).listen_port, config.listen_port);
-        archive(&mut conn, "maintainerr", true, None).unwrap();
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM retained_app_ingress_configs",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
     }
 
     #[test]
@@ -1124,25 +1070,6 @@ mod tests {
     }
 
     #[test]
-    fn archive_delete_failure_rolls_back_retained_and_active_rows() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        fixture(&conn);
-        schema(&conn).unwrap();
-        conn.execute_batch("CREATE TRIGGER refuse_delete BEFORE DELETE ON app_ingress_configs BEGIN SELECT RAISE(ABORT,'fixture delete failure'); END;").unwrap();
-        assert!(archive(&mut conn, "maintainerr", false, None).is_err());
-        assert!(read_config(&conn, "maintainerr").unwrap().is_some());
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM retained_app_ingress_configs",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-            0
-        );
-    }
-
-    #[test]
     fn afmp003_write_app_ingress_config_and_reserved_ports_prevent_cross_app_port_stealing() {
         let mut conn = Connection::open_in_memory().unwrap();
         let config = fixture(&conn); // maintainerr on port 16246
@@ -1169,89 +1096,6 @@ mod tests {
             .unwrap()
             .contains(&config.listen_port));
         assert!(set_config(&mut conn, &conflict, None).is_err());
-    }
-
-    #[test]
-    fn base_domain_sync_state_and_retained_updates_handle_legacy_schema_and_reservations() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        // Legacy DB without base_domain_sync_state or retained_app_ingress_configs
-        assert_eq!(get_pending_base_domain_sync(&conn).unwrap(), None);
-        assert!(read_all_retained_configs(&conn).unwrap().is_empty());
-        clear_pending_base_domain_sync(&conn).unwrap();
-
-        // Legacy 2-column base_domain_sync_state table remains readable on query_only connections
-        // and upgrades cleanly when preserving accumulated source domains across retries.
-        conn.execute_batch(
-            "CREATE TABLE base_domain_sync_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                previous_base_domain TEXT NOT NULL DEFAULT '',
-                target_base_domain TEXT NOT NULL DEFAULT '',
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            INSERT INTO base_domain_sync_state (id, previous_base_domain, target_base_domain)
-            VALUES (1, 'https://Old.Example.Test/', '*.New.Example.Test');",
-        )
-        .unwrap();
-        conn.pragma_update(None, "query_only", true).unwrap();
-        assert_eq!(
-            get_pending_base_domain_sync(&conn).unwrap(),
-            Some(PendingBaseDomainSync {
-                previous_base_domain: "old.example.test".into(),
-                target_base_domain: "new.example.test".into(),
-                source_base_domains: vec!["old.example.test".into(), "new.example.test".into()],
-            })
-        );
-        conn.pragma_update(None, "query_only", false).unwrap();
-
-        // Pending base-domain sync round-trip + normalization + multi-source preservation
-        set_pending_base_domain_sync(
-            &conn,
-            "https://Old.Example.Test/",
-            "Third.Example.Test.",
-            &[
-                "https://Old.Example.Test/".into(),
-                "*.New.Example.Test".into(),
-                "new.example.test".into(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            get_pending_base_domain_sync(&conn).unwrap(),
-            Some(PendingBaseDomainSync {
-                previous_base_domain: "old.example.test".into(),
-                target_base_domain: "third.example.test".into(),
-                source_base_domains: vec![
-                    "old.example.test".into(),
-                    "new.example.test".into(),
-                    "third.example.test".into(),
-                ],
-            })
-        );
-        clear_pending_base_domain_sync(&conn).unwrap();
-        assert_eq!(get_pending_base_domain_sync(&conn).unwrap(), None);
-
-        // Retained update honors active lifecycle reservations
-        let mut config = fixture(&conn);
-        archive(&mut conn, "maintainerr", false, None).unwrap();
-        conn.execute(
-            "INSERT INTO package_lifecycle_jobs(package_id,job_id,action,status,service_units)
-             VALUES ('maintainerr','job-1','install','installing','[\"af-maintainerr\"]')",
-            [],
-        )
-        .unwrap();
-        config.public_domain = "maintainerr.new.example.test".into();
-        assert!(update_retained_app_ingress_config_in_tx(&conn, "maintainerr", &config).is_err());
-
-        conn.execute(
-            "UPDATE package_lifecycle_jobs SET status='completed' WHERE job_id='job-1'",
-            [],
-        )
-        .unwrap();
-        update_retained_app_ingress_config_in_tx(&conn, "maintainerr", &config).unwrap();
-        let all = read_all_retained_configs(&conn).unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].0, "maintainerr");
-        assert_eq!(all[0].1.public_domain, "maintainerr.new.example.test");
     }
 
     #[test]

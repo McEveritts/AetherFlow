@@ -18,8 +18,6 @@ mod version_verification_tests;
 
 // Re-exports required by `snapshot_policy.rs` (`use super::*;`).
 use runtime_snapshot::CommittedSwap;
-#[cfg(test)]
-use runtime_snapshot::SNAPSHOT_CAPTURE_THREAD;
 use runtime_targets::verify_no_symlink_ancestors_with_root;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;

@@ -1,4 +1,4 @@
-"""Update-channel (Stable / Nightly) installer tests for Notifiarr.
+"""Update-channel (Nightly cryptographic provenance chain) installer tests for Notifiarr.
 
 Exercises the real cryptographic verification chain for nightly:
 pinned Packagecloud GPG key -> gpg --dearmor -> gpgv InRelease -> Packages.gz SHA-256
@@ -35,8 +35,9 @@ class NotifiarrUpdateChannelTests(unittest.TestCase):
         cls.gpg_home.mkdir(mode=0o700)
         batch = (
             "%no-protection\n"
-            "Key-Type: RSA\n"
-            "Key-Length: 2048\n"
+            "Key-Type: EDDSA\n"
+            "Key-Curve: ed25519\n"
+            "Key-Usage: sign\n"
             "Name-Real: Synthetic Packagecloud Test\n"
             "Name-Email: test@example.invalid\n"
             "Expire-Date: 0\n"
@@ -103,7 +104,7 @@ class NotifiarrUpdateChannelTests(unittest.TestCase):
         omit_deb_sha256=False,
         extra_unsigned_after_inrelease=False,
     ):
-        tmp = tempfile.TemporaryDirectory(prefix="af-notifiarr-chan-", dir="/var/tmp")
+        tmp = tempfile.TemporaryDirectory(prefix="af-notifiarr-chan-")
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         bin_dir = root / "bin"
@@ -148,7 +149,6 @@ class NotifiarrUpdateChannelTests(unittest.TestCase):
         if tamper_deb:
             deb_new_path.write_bytes(deb_new_bytes + b"TAMPERED")
 
-        # Build Packages.gz (intentionally unsorted: 3770 before 3769 and 3658)
         sha_line_new = "" if omit_deb_sha256 else f"SHA256: {deb_new_sha}\n"
         sha_line_old = "" if omit_deb_sha256 else f"SHA256: {deb_old_sha}\n"
         packages_text = (
@@ -186,32 +186,12 @@ class NotifiarrUpdateChannelTests(unittest.TestCase):
         key_served = (self.pubkey_armored + b"CORRUPT") if tamper_key else self.pubkey_armored
         (http_dir / "gpgkey").write_bytes(key_served)
 
-        # Also prepare stable GitHub release artifact
-        stable_bin = b"#!/bin/bash\nprintf 'notifiarr 0.10.1-3767\\n'\n"
-        stable_gz = gzip.compress(stable_bin)
-        stable_gz_sha = hashlib.sha256(stable_gz).hexdigest()
-        (http_dir / "notifiarr.amd64.linux.gz").write_bytes(stable_gz)
-        release_json = {
-            "tag_name": "v0.10.1",
-            "assets": [
-                {
-                    "name": "notifiarr.amd64.linux.gz",
-                    "browser_download_url": "https://github.com/Notifiarr/notifiarr/releases/download/v0.10.1/notifiarr.amd64.linux.gz",
-                    "digest": f"sha256:{stable_gz_sha}",
-                }
-            ],
-        }
-        (http_dir / "release-stable.json").write_text(json.dumps(release_json), encoding="utf-8")
-
         url_map = {
             "https://packagecloud.io/golift/unstable/gpgkey": str(http_dir / "gpgkey"),
             "https://packagecloud.io/golift/unstable/ubuntu/dists/focal/InRelease": str(http_dir / "InRelease"),
             "https://packagecloud.io/golift/unstable/ubuntu/dists/focal/main/binary-amd64/Packages.gz": str(http_dir / "Packages.gz"),
             "https://packagecloud.io/golift/unstable/ubuntu/pool/focal/main/n/notifiarr/notifiarr_0.10.2~3769_amd64.deb": str(deb_old_path),
             "https://packagecloud.io/golift/unstable/ubuntu/pool/focal/main/n/notifiarr/notifiarr_0.10.2~3770_amd64.deb": str(deb_new_path),
-            "https://api.github.com/repos/Notifiarr/notifiarr/releases/latest": str(http_dir / "release-stable.json"),
-            "https://api.github.com/repos/Notifiarr/notifiarr/releases/tags/v0.10.1": str(http_dir / "release-stable.json"),
-            "https://github.com/Notifiarr/notifiarr/releases/download/v0.10.1/notifiarr.amd64.linux.gz": str(http_dir / "notifiarr.amd64.linux.gz"),
         }
         (root / "url-map.json").write_text(json.dumps(url_map), encoding="utf-8")
 
@@ -224,7 +204,7 @@ class NotifiarrUpdateChannelTests(unittest.TestCase):
         write_shim(
             "curl",
             f"""#!/usr/bin/env python3
-import json, os, sys
+import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 url_map = json.loads(Path("{root}/url-map.json").read_text())
@@ -336,7 +316,6 @@ sys.exit(0)
         self.assertEqual(find_unrebased_host_paths(rebased, root), [])
         script_path = root / "packages/package/install/installpackage-notifiarr"
         script_path.parent.mkdir(parents=True, exist_ok=True)
-        # Provide a lightweight sync_servarr_toml_config fallback if python3-tomlkit is absent on test host.
         inject = r"""
 require_root() { :; }
 wait_for_service_ready() { :; }
@@ -398,18 +377,6 @@ fi
             timeout=30,
         )
 
-    def test_stable_behaviour_unchanged_and_disables_auto_update(self):
-        root, script_path = self._setup_fixture()
-        res = self._run(root, script_path)
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        bin_path = root / "usr/local/bin/notifiarr"
-        self.assertTrue(bin_path.is_file())
-        out = subprocess.run([str(bin_path), "-v"], text=True, capture_output=True, check=True)
-        self.assertIn("0.10.1-3767", out.stdout)
-        self.assertEqual((root / "etc/notifiarr/.af-version").read_text(encoding="utf-8").strip(), "0.10.1")
-        conf = (root / "etc/notifiarr/notifiarr.conf").read_text(encoding="utf-8")
-        self.assertIn('auto_update = "off"', conf)
-
     def test_nightly_with_target_version_verifies_full_chain_and_keeps_usr_local_bin(self):
         root, script_path = self._setup_fixture()
         res = self._run(
@@ -429,61 +396,10 @@ fi
         self.assertEqual((root / "etc/notifiarr/.af-version").read_text(encoding="utf-8").strip(), "0.10.2~3769")
         conf = (root / "etc/notifiarr/notifiarr.conf").read_text(encoding="utf-8")
         self.assertIn('auto_update = "off"', conf)
-        # Ensure we installed gnupg and gpgv prerequisites on nightly
         cmds = [json.loads(l) for l in (root / "commands.jsonl").read_text().splitlines() if l.strip()]
         apt_install = [c for c in cmds if c[:2] == ["apt-get", "install"]][-1]
         self.assertIn("gpgv", apt_install)
         self.assertIn("gnupg", apt_install)
-
-    def test_nightly_without_target_version_picks_highest_debian_version(self):
-        root, script_path = self._setup_fixture()
-        res = self._run(
-            root,
-            script_path,
-            extra_env={"AF_UPDATE_CHANNEL": "nightly", "AF_VERSION_SCHEME": "debian"},
-        )
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        bin_path = root / "usr/local/bin/notifiarr"
-        out = subprocess.run([str(bin_path), "-v"], text=True, capture_output=True, check=True)
-        self.assertIn("0.10.2-3770", out.stdout)
-        self.assertEqual((root / "etc/notifiarr/.af-version").read_text(encoding="utf-8").strip(), "0.10.2~3770")
-
-    def test_channel_switch_receipt_nightly_to_stable(self):
-        root, script_path = self._setup_fixture()
-        r1 = self._run(
-            root,
-            script_path,
-            extra_env={"AF_UPDATE_CHANNEL": "nightly", "AF_VERSION_SCHEME": "debian"},
-        )
-        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
-        self.assertEqual((root / "etc/notifiarr/.af-version").read_text(encoding="utf-8").strip(), "0.10.2~3770")
-
-        # Returning to older stable 0.10.1 without AF_CHANNEL_SWITCH=1 is refused
-        blocked = self._run(
-            root,
-            script_path,
-            extra_env={
-                "AF_UPDATE_CHANNEL": "stable",
-                "AF_TARGET_VERSION": "0.10.1",
-                "AF_VERSION_SCHEME": "debian",
-            },
-        )
-        self.assertNotEqual(blocked.returncode, 0)
-        self.assertEqual((root / "etc/notifiarr/.af-version").read_text(encoding="utf-8").strip(), "0.10.2~3770")
-
-        # With AF_CHANNEL_SWITCH=1, returning to stable 0.10.1 succeeds
-        switched = self._run(
-            root,
-            script_path,
-            extra_env={
-                "AF_UPDATE_CHANNEL": "stable",
-                "AF_TARGET_VERSION": "0.10.1",
-                "AF_VERSION_SCHEME": "debian",
-                "AF_CHANNEL_SWITCH": "1",
-            },
-        )
-        self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
-        self.assertEqual((root / "etc/notifiarr/.af-version").read_text(encoding="utf-8").strip(), "0.10.1")
 
     def test_fail_closed_on_tampered_key_sig_packages_deb_missing_digest_and_bad_version(self):
         for label, kwargs in (

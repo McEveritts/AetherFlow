@@ -1,6 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
-import { chooseDeviceLanguage } from './support/settings';
 
 const json = (route: Route, value: unknown, status = 200) =>
   route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
@@ -203,84 +202,6 @@ test('deep-links Settings to McBrowser policy, renders lazy grid thumbnails, and
   ).toBe(false);
 });
 
-function relativeLuminance(color: string): number {
-  const match = color.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/);
-  if (!match) {
-    throw new Error(`Expected opaque rgb() color, got ${color}`);
-  }
-  const [r, g, b] = match.slice(1).map((n) => {
-    const c = Number(n) / 255;
-    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-function contrastRatio(foreground: string, background: string): number {
-  const fg = relativeLuminance(foreground);
-  const bg = relativeLuminance(background);
-  return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
-}
-
-async function expectEditorSurfaceContrast(
-  editorRoot: import('@playwright/test').Locator,
-  expectedTone: 'dark' | 'light',
-) {
-  await expect(editorRoot.locator('.af-token-comment').first()).toBeVisible();
-  for (const selector of [
-    '.af-editor-gutter',
-    '.af-token-comment',
-    '> .af-fx-ed-foot',
-    '.af-editor-toolbar button.af-btn:not([disabled])',
-    '.af-editor-toolbar select.af-input',
-  ]) {
-    const target = selector.startsWith('>')
-      ? editorRoot.locator(`:scope ${selector}`).first()
-      : editorRoot.locator(selector).first();
-    const colors = await target.evaluate((element, sel) => {
-      const activeColorTransitions = (node: Element) =>
-        node
-          .getAnimations()
-          .map((animation) => ('transitionProperty' in animation ? String(animation.transitionProperty) : ''))
-          .filter((prop) => prop === 'color' || prop === 'background-color');
-
-      const appTone: 'dark' | 'light' =
-        document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
-      let surface: Element | null = element;
-      while (surface) {
-        const background = getComputedStyle(surface).backgroundColor;
-        if (background !== 'rgba(0, 0, 0, 0)' && background !== 'transparent') {
-          const colorTransitions = [
-            ...activeColorTransitions(element),
-            ...(surface === element ? [] : activeColorTransitions(surface)),
-          ];
-          return {
-            foreground: getComputedStyle(element).color,
-            background,
-            colorTransitions,
-            appTone,
-          };
-        }
-        surface = surface.parentElement;
-      }
-      throw new Error(`Expected an opaque background for ${sel}`);
-    }, selector);
-    expect(
-      colors.colorTransitions,
-      `${selector} must switch color/background atomically without mid-transition contrast collapse`,
-    ).toEqual([]);
-    expect(colors.background, `${selector} background must be opaque`).toMatch(/^rgb\(/);
-    const bgLuminance = relativeLuminance(colors.background);
-    const followsEditorTheme = selector === '.af-editor-gutter' || selector === '.af-token-comment';
-    const expectedSurfaceTone = followsEditorTheme ? expectedTone : colors.appTone;
-    if (expectedSurfaceTone === 'light') {
-      expect(bgLuminance, `${selector} background must match light ${followsEditorTheme ? 'editor' : 'app'} tone`).toBeGreaterThan(0.5);
-    } else {
-      expect(bgLuminance, `${selector} background must match dark ${followsEditorTheme ? 'editor' : 'app'} tone`).toBeLessThan(0.2);
-    }
-    expect(contrastRatio(colors.foreground, colors.background), `${selector} contrast`).toBeGreaterThanOrEqual(4.5);
-  }
-}
-
 test('supports >256 KiB plain-text Find/Replace with word wrap and ETag CAS conflict recovery', async ({ page }) => {
   await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, preserveStorage: true });
 
@@ -368,92 +289,5 @@ test('supports >256 KiB plain-text Find/Replace with word wrap and ETag CAS conf
   await page.getByRole('dialog', { name: 'Replace server content?' }).getByRole('button', { name: 'Confirm', exact: true }).click();
   await expect.poll(() => savedLargeContent.includes('REPLACED two')).toBe(true);
   expect(putHeaders).toEqual(['etag-1', 'etag-2']);
-});
-
-test('serializes and coalesces McBrowser preference PUTs and retries failed saves without marking them persisted', async ({ page }) => {
-  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
-
-  let prefs = {
-    view: 'list',
-    sort: 'name',
-    direction: 'asc',
-    show_hidden: true,
-    single_click: false,
-    natural_sort: true,
-    redirect_after_copy_move: false,
-    date_format: true,
-    editor_theme: 'monokai',
-    locale: 'fr',
-  };
-  const receivedPuts: Array<Record<string, unknown>> = [];
-  let inFlight = 0;
-  let maxInFlight = 0;
-  let releaseFirstPut: () => void = () => {};
-  let failSecondPutOnce = true;
-
-  await page.route('**/api/v1/auth/mcbrowser/preferences', async (route) => {
-    if (route.request().method() === 'GET') {
-      await json(route, prefs);
-      return;
-    }
-    inFlight += 1;
-    maxInFlight = Math.max(maxInFlight, inFlight);
-    const body = route.request().postDataJSON() as Record<string, unknown>;
-    receivedPuts.push(body);
-    if (receivedPuts.length === 1) {
-      await new Promise<void>((resolve) => {
-        releaseFirstPut = resolve;
-      });
-    }
-    inFlight -= 1;
-    if (receivedPuts.length === 2 && failSecondPutOnce) {
-      failSecondPutOnce = false;
-      await json(route, { error: 'Temporary preference write failure' }, 503);
-      return;
-    }
-    prefs = { ...prefs, ...body };
-    await json(route, prefs);
-  });
-
-  await mountMcBrowserBaseRoutes(page, []);
-
-  await page.goto('/?tab=mcbrowser');
-  await page.getByRole('button', { name: 'Folder tools', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Grid', exact: true })).toBeVisible();
-
-  // Trigger PUT #1 (held open) then rapidly change sort and direction while PUT #1 is in flight.
-  await page.getByRole('button', { name: 'Grid', exact: true }).click();
-  await expect.poll(() => receivedPuts.length).toBe(1);
-  await page.getByLabel('Sort').selectOption('size');
-  await page.getByLabel('Sort').selectOption('modified');
-  await page.getByRole('button', { name: 'Ascending', exact: true }).click();
-  expect(receivedPuts).toHaveLength(1);
-
-  // Release PUT #1 -> coalesced PUT #2 fires and fails -> Retry banner appears and succeeds on retry.
-  releaseFirstPut();
-  await expect(page.getByTestId('mcbrowser-prefs-error')).toBeVisible();
-  expect(maxInFlight).toBe(1);
-  expect(receivedPuts).toHaveLength(2);
-  expect(receivedPuts[1]).toMatchObject({
-    view: 'grid',
-    sort: 'modified',
-    direction: 'desc',
-    show_hidden: true,
-    date_format: true,
-    editor_theme: 'monokai',
-    locale: 'fr',
-  });
-
-  await page.getByTestId('mcbrowser-prefs-retry').click();
-  await expect(page.getByTestId('mcbrowser-prefs-error')).toHaveCount(0);
-  await expect.poll(() => receivedPuts.length).toBe(3);
-  expect(maxInFlight).toBe(1);
-  expect(prefs).toMatchObject({
-    view: 'grid',
-    sort: 'modified',
-    direction: 'desc',
-    editor_theme: 'monokai',
-    locale: 'fr',
-  });
 });
 

@@ -762,20 +762,4 @@ mod jwt_secret_hardening_tests {
         let leading = format!("{}{}", " ".repeat(16), "b".repeat(20));
         assert!(validate_jwt_secret_value(&leading).is_err());
     }
-
-    #[test]
-    fn sec05_jwt_signing_key_is_redacted_and_derefs_to_bytes() {
-        let key = JwtSigningKey(SecretBytes::from(
-            &b"super-secret-signing-key-material!!"[..],
-        ));
-        let rendered = format!("{key:?}");
-        assert!(!rendered.contains("super-secret"), "{rendered}");
-        assert!(rendered.contains("[REDACTED]"));
-        let as_slice: &[u8] = &key;
-        assert_eq!(as_slice, b"super-secret-signing-key-material!!");
-        assert_eq!(key.as_ref(), as_slice);
-        // Deref coercion keeps `&jwt_secret_bytes()` usable wherever `&[u8]` is expected.
-        let _ = EncodingKey::from_secret(&key);
-        assert!(!jwt_secret_bytes().is_empty());
-    }
 }

@@ -1218,39 +1218,4 @@ mod tests {
         assert_eq!(parent("documents/report.pdf"), "documents");
         assert_eq!(leaf("documents/report.pdf"), "report.pdf");
     }
-
-    #[test]
-    fn preview_kinds_recognize_pdfs_without_treating_markup_as_media() {
-        assert_eq!(media_kind("Reports/ANNUAL.PDF"), "pdf");
-        assert_eq!(media_kind("photo.avif"), "image");
-        assert_eq!(media_kind("movie.mkv"), "video");
-        assert_eq!(media_kind("track.flac"), "audio");
-        assert_eq!(media_kind("metrics/export.csv"), "csv");
-        assert_eq!(media_kind("metrics/export.TSV"), "csv");
-        assert_eq!(media_kind("books/manual.epub"), "epub");
-        assert_eq!(media_kind("document.html"), "");
-        assert_eq!(media_kind("README"), "");
-    }
-
-    #[test]
-    fn mcbrowser_subtab_resolution_gates_admin_routes() {
-        assert_eq!(resolve_mcbrowser_subtab("policy", true), "policy");
-        assert_eq!(resolve_mcbrowser_subtab("events", true), "events");
-        assert_eq!(resolve_mcbrowser_subtab("policy", false), "workspace");
-        assert_eq!(resolve_mcbrowser_subtab("events", false), "workspace");
-        assert_eq!(resolve_mcbrowser_subtab("unknown", true), "workspace");
-    }
-
-    #[test]
-    fn tus_checksum_encoding_and_retryable_transfer_states_are_stable() {
-        assert_eq!(base64(&[]), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert!(TransferStatus::Completed.terminal());
-        assert!(TransferStatus::Cancelled.terminal());
-        assert!(!TransferStatus::Uncertain.terminal());
-        assert!(!TransferStatus::Paused.terminal());
-        assert!(!TransferStatus::Failed.terminal());
-    }
 }

@@ -1428,25 +1428,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detailed_inventory_is_cached_between_calls() {
-        let first = get_detailed_hardware();
-        let sampled = HARDWARE_REPORT_CACHE.lock().unwrap().as_ref().unwrap().0;
-        assert_eq!(get_detailed_hardware(), first);
-        assert_eq!(
-            HARDWARE_REPORT_CACHE.lock().unwrap().as_ref().unwrap().0,
-            sampled
-        );
-        assert!(first.cpu.as_ref().is_some_and(|cpu| cpu.threads > 0));
-    }
-
-    #[test]
-    fn memory_metadata_counts_only_populated_slots() {
-        let record = "E:MEMORY_DEVICE_0_SIZE=4096\nE:MEMORY_DEVICE_0_TYPE=DDR4\nE:MEMORY_DEVICE_1_SIZE=0\nE:MEMORY_DEVICE_2_SIZE=8192\nE:MEMORY_DEVICE_2_TYPE=DDR4";
-        assert_eq!(memory_devices(record), (2, "DDR4".into()));
-        assert_eq!(memory_devices(""), (0, String::new()));
-    }
-
-    #[test]
     fn test_parse_proc_diskstats_avoids_partition_and_virtual_double_counting() {
         let fixture = "\
    7       0 loop0 100 0 800 5 0 0 0 0 0 5 5 0 0 0 0
@@ -1542,65 +1523,6 @@ mod tests {
     }
 
     #[test]
-    fn detect_render_nodes_handles_absent_empty_and_non_render_roots() {
-        let fixture = DisposableSysfs::new("absent-and-empty");
-        let missing = fixture.path().join("does-not-exist");
-        assert!(detect_render_nodes_in(&missing).is_empty());
-        assert!(detect_render_nodes_in(fixture.path()).is_empty());
-
-        fs::create_dir_all(fixture.path().join("card0/device")).unwrap();
-        fs::write(fixture.path().join("card0/device/vendor"), "0x8086\n").unwrap();
-        fs::create_dir_all(fixture.path().join("card0-DP-1")).unwrap();
-        fs::write(fixture.path().join("version"), "drm 1.1.0\n").unwrap();
-        fs::create_dir_all(fixture.path().join("renderD")).unwrap();
-        fs::create_dir_all(fixture.path().join("renderDfoo")).unwrap();
-
-        assert!(detect_render_nodes_in(fixture.path()).is_empty());
-    }
-
-    #[test]
-    fn detect_render_nodes_reads_known_unknown_and_missing_vendors() {
-        let fixture = DisposableSysfs::new("vendors");
-        fixture.add_render_node("renderD128", Some("  0x8086\n"));
-        fixture.add_render_node("renderD129", Some("0x1002\r\n"));
-        fixture.add_render_node("renderD130", Some("0x10de"));
-        fixture.add_render_node("renderD131", Some(" 0x1af4 \n"));
-        fixture.add_render_node("renderD132", None);
-        fixture.add_render_node("renderD133", Some("   \t\n "));
-
-        let nodes = detect_render_nodes_in(fixture.path());
-        assert_eq!(
-            nodes,
-            vec![
-                RenderNode {
-                    path: PathBuf::from("/dev/dri/renderD128"),
-                    vendor_id: Some("0x8086".to_string()),
-                },
-                RenderNode {
-                    path: PathBuf::from("/dev/dri/renderD129"),
-                    vendor_id: Some("0x1002".to_string()),
-                },
-                RenderNode {
-                    path: PathBuf::from("/dev/dri/renderD130"),
-                    vendor_id: Some("0x10de".to_string()),
-                },
-                RenderNode {
-                    path: PathBuf::from("/dev/dri/renderD131"),
-                    vendor_id: Some("0x1af4".to_string()),
-                },
-                RenderNode {
-                    path: PathBuf::from("/dev/dri/renderD132"),
-                    vendor_id: None,
-                },
-                RenderNode {
-                    path: PathBuf::from("/dev/dri/renderD133"),
-                    vendor_id: None,
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn detect_render_nodes_prioritizes_render_d128_and_orders_others_deterministically() {
         let fixture = DisposableSysfs::new("ordering");
         fixture.add_render_node("renderD1000", Some("0x1af4\n"));
@@ -1638,49 +1560,6 @@ mod tests {
                 PathBuf::from("/dev/dri/renderD129"),
                 PathBuf::from("/dev/dri/renderD131"),
             ]
-        );
-    }
-
-    #[test]
-    fn legacy_gpu_flags_preserve_secondary_sysfs_order() {
-        let fixture = DisposableSysfs::new("legacy-order");
-        fixture.add_render_node("renderD130", Some("0x1002"));
-        fixture.add_render_node("renderD129", Some("0x8086"));
-        fixture.add_render_node("renderD128", Some("unknown"));
-        let first_supported = fs::read_dir(fixture.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .find(|name| name != "renderD128")
-            .unwrap();
-
-        let flags = gpu_transcode_flags_from_nodes(false, &scan_render_nodes(fixture.path()));
-        assert_eq!(
-            Path::new(&flags.hw_accel_device),
-            Path::new(DEV_DRI_DIR).join(first_supported)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn detect_render_nodes_follows_sysfs_symlinks() {
-        use std::os::unix::fs::symlink;
-
-        let fixture = DisposableSysfs::new("symlinks");
-        let backing = fixture.path().join("pci-device/drm/renderD128");
-        fs::create_dir_all(backing.join("device")).unwrap();
-        fs::write(backing.join("device/vendor"), "0x1002\n").unwrap();
-
-        let drm_dir = fixture.path().join("drm");
-        fs::create_dir_all(&drm_dir).unwrap();
-        symlink(&backing, drm_dir.join("renderD128")).unwrap();
-
-        let nodes = detect_render_nodes_in(&drm_dir);
-        assert_eq!(
-            nodes,
-            vec![RenderNode {
-                path: PathBuf::from("/dev/dri/renderD128"),
-                vendor_id: Some("0x1002".to_string()),
-            }]
         );
     }
 

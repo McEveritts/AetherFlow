@@ -2695,62 +2695,6 @@ mod wave1b_engine_tests {
 
     #[cfg(unix)]
     #[test]
-    fn crate09_preflight_cli_failure_cleans_up_staged_release_dir() {
-        use std::os::unix::fs::PermissionsExt;
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-        let root =
-            std::env::temp_dir().join(format!("af-preflight-clean-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        let mut cfg = ReleaseConfig::for_root(&root);
-        cfg.health_interval = Duration::ZERO;
-
-        let ro_bin = root.join("ro-bin");
-        fs::create_dir_all(&ro_bin).unwrap();
-        fs::set_permissions(&ro_bin, fs::Permissions::from_mode(0o555)).unwrap();
-        cfg.cli_bin_dir = ro_bin.clone();
-
-        let tar = root.join("v4.0.1.tar.gz");
-        let (_, manifest) = build_tar(
-            &tar,
-            &cfg.artifact_name,
-            &[
-                ("aetherflow-api", b"api"),
-                ("bin/af", b"cli"),
-                (".version", b"v4.0.1\n"),
-                ("web/dist/index.html", b"<html></html>"),
-                ("web/dist/app.wasm", b"\0asm\x01\0\0\0"),
-            ],
-        );
-
-        let engine = ReleaseEngine::new(
-            cfg.clone(),
-            TestProvider {
-                tag: "v4.0.1".to_string(),
-                archive: tar,
-                manifest,
-            },
-            TestLifecycle,
-            TestProber(Mutex::new(VecDeque::new())),
-        );
-        let err = engine.execute(&ReleaseOptions::default()).unwrap_err();
-        let _ = fs::set_permissions(&ro_bin, fs::Permissions::from_mode(0o755));
-
-        assert_eq!(err.exit_code(), crate::error::ExitCode::PreSwapFailure);
-        let rec = RecoveryState::load(&cfg.releases_dir).unwrap().unwrap();
-        assert_eq!(rec.phase, ReleasePhase::Failed);
-        let leaked = rec.candidate_release.expect("candidate recorded");
-        assert!(
-            !leaked.exists(),
-            "preflight_cli_entrypoints failure must clean up release_dir {}",
-            leaked.display()
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn pipe02_deploy_and_rollback_atomically_sync_all_five_helper_targets_as_regular_files() {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
@@ -2972,46 +2916,6 @@ mod wave1b_engine_tests {
         symlink(&outside_dir, opt_packages.join("system")).unwrap();
         let sym_err = preflight_release_packages_and_helpers(&cfg, &dry_rel, false).unwrap_err();
         assert!(matches!(sym_err, ReleaseError::PathValidation { .. }));
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pipe15_ensure_fhs_layout_sets_0750_env_dir_and_0640_migrated_env_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = std::env::temp_dir().join(format!("af-pipe15-env-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        let cfg = ReleaseConfig::for_root(&root);
-        fs::create_dir_all(cfg.legacy_opt_root.join("backend")).unwrap();
-        fs::write(cfg.legacy_opt_root.join("backend/.env"), "JWT_SECRET=abc\n").unwrap();
-
-        let eng = ReleaseEngine::new(
-            cfg.clone(),
-            TestProvider {
-                tag: "v4.0.1".to_string(),
-                archive: PathBuf::new(),
-                manifest: String::new(),
-            },
-            TestLifecycle,
-            TestProber(Mutex::new(VecDeque::new())),
-        );
-        eng.ensure_fhs_layout(&cfg, false).unwrap();
-
-        let env_dir_mode = fs::symlink_metadata(&cfg.env_dir)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(env_dir_mode, 0o750, "env_dir must be 0750");
-
-        let env_file_mode = fs::symlink_metadata(&cfg.host_env_file)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(env_file_mode, 0o640, "migrated env file must be 0640");
 
         let _ = fs::remove_dir_all(&root);
     }

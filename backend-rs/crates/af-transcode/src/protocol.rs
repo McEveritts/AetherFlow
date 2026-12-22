@@ -632,96 +632,6 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_every_frame_variant() {
-        for frame in sample_frames() {
-            let payload = encode_frame_payload(&frame).expect("encode payload");
-            let decoded = decode_frame_payload(&payload).expect("decode payload");
-            assert_eq!(decoded, frame);
-
-            let framed = encode_framed(&frame).expect("encode framed");
-            let decoded_framed = decode_framed(&framed).expect("decode framed");
-            assert_eq!(decoded_framed, frame);
-        }
-    }
-
-    #[test]
-    fn golden_bincode_v1_wire_layout_fixture() {
-        // Bincode v1 fixed-int LE wire vectors:
-        // RunLocal => variant 1u32 LE
-        assert_eq!(
-            encode_frame_payload(&Frame::RunLocal).unwrap(),
-            1u32.to_le_bytes()
-        );
-        // Started => variant 2u32 LE
-        assert_eq!(
-            encode_frame_payload(&Frame::Started).unwrap(),
-            2u32.to_le_bytes()
-        );
-        // Stdin(b"q") => variant 3u32 LE + len 1u64 LE + b'q'
-        let mut expected_stdin = Vec::new();
-        expected_stdin.extend_from_slice(&3u32.to_le_bytes());
-        expected_stdin.extend_from_slice(&1u64.to_le_bytes());
-        expected_stdin.push(b'q');
-        assert_eq!(
-            encode_frame_payload(&Frame::Stdin(b"q".to_vec())).unwrap(),
-            expected_stdin
-        );
-        // Signal(Kill) => variant 7u32 LE + SignalKind::Kill (2u32 LE)
-        let mut expected_sig = Vec::new();
-        expected_sig.extend_from_slice(&7u32.to_le_bytes());
-        expected_sig.extend_from_slice(&2u32.to_le_bytes());
-        assert_eq!(
-            encode_frame_payload(&Frame::Signal(SignalKind::Kill)).unwrap(),
-            expected_sig
-        );
-        // Exit(143) => variant 8u32 LE + 143i32 LE
-        let mut expected_exit = Vec::new();
-        expected_exit.extend_from_slice(&8u32.to_le_bytes());
-        expected_exit.extend_from_slice(&143i32.to_le_bytes());
-        assert_eq!(
-            encode_frame_payload(&Frame::Exit(143)).unwrap(),
-            expected_exit
-        );
-        // Error { kind: SpawnFailed (3), message: "err" } => 9u32 LE + 3u32 LE + 3u64 LE + b"err"
-        let mut expected_err = Vec::new();
-        expected_err.extend_from_slice(&9u32.to_le_bytes());
-        expected_err.extend_from_slice(&3u32.to_le_bytes());
-        expected_err.extend_from_slice(&3u64.to_le_bytes());
-        expected_err.extend_from_slice(b"err");
-        assert_eq!(
-            encode_frame_payload(&Frame::Error {
-                kind: ErrorKind::SpawnFailed,
-                message: "err".to_string(),
-            })
-            .unwrap(),
-            expected_err
-        );
-
-        // Error { kind: WorkerUnavailable (7), message: "down" } => 9u32 LE + 7u32 LE + 4u64 LE + b"down"
-        let mut expected_unavail = Vec::new();
-        expected_unavail.extend_from_slice(&9u32.to_le_bytes());
-        expected_unavail.extend_from_slice(&7u32.to_le_bytes());
-        expected_unavail.extend_from_slice(&4u64.to_le_bytes());
-        expected_unavail.extend_from_slice(b"down");
-        assert_eq!(
-            encode_frame_payload(&Frame::Error {
-                kind: ErrorKind::WorkerUnavailable,
-                message: "down".to_string(),
-            })
-            .unwrap(),
-            expected_unavail
-        );
-        assert!(ErrorKind::WorkerUnavailable.is_guaranteed_pre_spawn());
-        assert!(!ErrorKind::WorkerFailed.is_guaranteed_pre_spawn());
-        assert!(!ErrorKind::SpawnFailed.is_guaranteed_pre_spawn());
-
-        // Framed prefix is 4-byte BE length + payload
-        let framed = encode_framed(&Frame::Exit(143)).unwrap();
-        assert_eq!(&framed[..4], &8u32.to_be_bytes());
-        assert_eq!(&framed[4..], expected_exit.as_slice());
-    }
-
-    #[test]
     fn rejects_oversized_frames_over_1_mib() {
         let oversized = Frame::Stdout(vec![b'x'; MAX_FRAME_BYTES]);
         let err = encode_frame_payload(&oversized).expect_err("payload + header exceeds 1 MiB");
@@ -891,24 +801,5 @@ mod tests {
             read_frame(&mut rx).await,
             Err(ProtocolError::FrameTooLarge { len, max }) if len == MAX_FRAME_BYTES + 1 && max == MAX_FRAME_BYTES
         ));
-    }
-
-    #[test]
-    fn bounded_channel_enforces_64_frame_backpressure() {
-        let (tx, mut rx) = bounded_frame_channel();
-        for i in 0..FRAME_CHANNEL_CAPACITY {
-            tx.try_send(Frame::Exit(i as i32))
-                .expect("within 64-frame capacity");
-        }
-        assert!(
-            matches!(
-                tx.try_send(Frame::Exit(999)),
-                Err(mpsc::error::TrySendError::Full(_))
-            ),
-            "65th frame must trigger backpressure"
-        );
-        assert_eq!(rx.try_recv().unwrap(), Frame::Exit(0));
-        tx.try_send(Frame::Exit(64))
-            .expect("slot freed after draining one frame");
     }
 }

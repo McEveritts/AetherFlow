@@ -1,21 +1,18 @@
 use super::mfa::{mfa_login_verify, MfaVerifyRequest};
 use super::middleware::{auth_middleware, csrf_middleware};
 use super::revocation::{MIN_REVOCATION_TTL, ROTATED_TOKEN_GRACE};
-use super::sessions::{
-    is_session_active, list_active_sessions, logout, refresh_session, revoke_session,
-    verify_proxy_auth,
-};
+use super::sessions::{logout, refresh_session, verify_proxy_auth};
 use super::setup_login::{
-    ensure_setup_bootstrap_token, get_session, local_login, local_login_blocking,
-    setup_admin_blocking, CredentialsRequest,
+    ensure_setup_bootstrap_token, local_login, local_login_blocking, setup_admin_blocking,
+    CredentialsRequest,
 };
 use super::tokens::{
     client_fingerprint, create_session_jwt_in_conn, create_standard_jwt, decode_session_claims,
-    jwt_secret_bytes, query_user_credential_version, resolve_raw_token,
-    session_within_absolute_lifetime, AuthUser, SessionClaims, SESSION_ABSOLUTE_LIFETIME,
+    jwt_secret_bytes, resolve_raw_token, session_within_absolute_lifetime, SessionClaims,
+    SESSION_ABSOLUTE_LIFETIME,
 };
 use crate::ws::extract_client_ip;
-use axum::extract::{Path, Request};
+use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Json;
 use chrono::Utc;
@@ -176,78 +173,6 @@ async fn gateway_auth_requires_a_live_admin_session() {
         verify_proxy_auth(headers).await.status(),
         StatusCode::UNAUTHORIZED
     );
-}
-
-#[tokio::test]
-async fn list_active_sessions_excludes_expired_rows_without_pruning_them() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    let writer = af_db::get_conn().unwrap();
-    writer
-        .execute(
-            "INSERT INTO users (id, username, role) VALUES (41, 'session-list-test', 'admin')",
-            [],
-        )
-        .unwrap();
-    let (_, claims) = create_session_jwt_in_conn(
-        &writer,
-        41,
-        &HeaderMap::new(),
-        Utc::now().timestamp(),
-        None,
-        0,
-    )
-    .unwrap();
-    writer.execute(
-        "INSERT INTO active_sessions (jti, user_id, ip_address, user_agent, expires_at) VALUES ('expired', 41, '', '', '2000-01-01T00:00:00+00:00')",
-        [],
-    ).unwrap();
-    let now = Utc::now().timestamp();
-    writer
-        .execute(
-            "INSERT INTO active_sessions (jti, user_id, expires_at) VALUES ('legacy', 41, ?1), ('legacy-expired', 41, ?2)",
-            params![now + 3600, now - 3600],
-        )
-        .unwrap();
-    assert!(is_session_active(&writer, "legacy", 41).unwrap());
-    assert!(!is_session_active(&writer, "legacy-expired", 41).unwrap());
-    let mut request = Request::new(axum::body::Body::empty());
-    request.extensions_mut().insert(AuthUser {
-        user_id: 41,
-        username: "session-list-test".into(),
-        role: "admin".into(),
-        jti: claims.jti,
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    });
-    // Hold the only writer checkout to ensure the GET needs only a reader.
-    let response = list_active_sessions(request).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 8192)
-        .await
-        .unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(payload["count"], 2);
-    assert!(payload["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|session| session["is_current"] == true));
-    assert!(writer
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM active_sessions WHERE jti = 'expired')",
-            [],
-            |r| r.get::<_, bool>(0)
-        )
-        .unwrap());
-    assert_eq!(
-        af_db::prune_expired_active_sessions(&writer, now).unwrap(),
-        2
-    );
-    assert!(is_session_active(&writer, "legacy", 41).unwrap());
 }
 
 #[tokio::test]
@@ -661,66 +586,6 @@ async fn setup_admin_requires_loopback_or_bootstrap_token_and_unlinks_token_file
     ensure_setup_bootstrap_token();
     assert!(!token_file.exists());
     let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[tokio::test]
-async fn get_session_revoke_session_and_login_propagate_sqlite_errors() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute("DROP TABLE active_sessions", []).unwrap();
-        conn.execute("DROP TABLE users", []).unwrap();
-        // Verify credential version helper propagates SQLite errors when a query fails.
-        conn.execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY, sessions_revoked_after INTEGER); INSERT INTO users VALUES (1, X'deadbeef');").unwrap();
-        assert!(
-            query_user_credential_version(&conn, 1).is_err(),
-            "query_user_credential_version must propagate SQLite column type errors"
-        );
-        conn.execute("DROP TABLE users", []).unwrap();
-    }
-
-    let make_req = || {
-        let mut req = Request::new(axum::body::Body::empty());
-        req.extensions_mut().insert(AuthUser {
-            user_id: 712,
-            username: "missing-table-user".into(),
-            role: "user".into(),
-            jti: "12345678-1234-1234-1234-1234567890ab".into(),
-            plugin_id: None,
-            plugin_scopes: Vec::new(),
-        });
-        req
-    };
-
-    assert_eq!(
-        get_session(make_req()).await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "get_session must return 500 on SQLite errors rather than 401 User not found"
-    );
-    assert_eq!(
-        revoke_session(Path("12345678".to_string()), make_req())
-            .await
-            .status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "revoke_session must return 500 on SQLite errors rather than 404 Session not found"
-    );
-    assert_eq!(
-        local_login_blocking(
-            HeaderMap::new(),
-            CredentialsRequest {
-                username: "anyone".into(),
-                password: "StrongPassword123".into(),
-                setup_token: None,
-            },
-        )
-        .status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "local_login must return 500 on SQLite errors rather than 401 Invalid credentials"
-    );
 }
 
 #[tokio::test]

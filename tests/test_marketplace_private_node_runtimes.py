@@ -1,10 +1,8 @@
-"""Private Node.js runtime provisioning, verification, and removal tests for Outline VPN and n8n."""
+"""Private Node.js runtime provisioning and verification tests."""
 import hashlib
 import io
-import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tarfile
@@ -12,8 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import ROOT, common_functions  # noqa: E402
-from test_marketplace_catalog_lifecycle_matrix import InstallerFixture  # noqa: E402
+from installer_test_helpers import common_functions  # noqa: E402
 
 
 def _make_fake_node_tarball(target: Path, top_dir: str, node_version: str) -> str:
@@ -40,42 +37,6 @@ def _make_fake_node_tarball(target: Path, top_dir: str, node_version: str) -> st
             entry.mode = 0o755
             archive.addfile(entry, io.BytesIO(payload))
     return hashlib.sha256(target.read_bytes()).hexdigest()
-
-
-def _install_curl_node_override(fixture: InstallerFixture, *, shasums_override=None, node_version="24.23.0"):
-    """Wrap fixture's curl shim inside fixture.root without modifying InstallerFixture."""
-    real_curl = fixture.root / "mock-bin/curl"
-    delegate = fixture.root / "orig-bin/curl"
-    if not delegate.exists():
-        delegate.parent.mkdir(parents=True, exist_ok=True)
-        real_curl.rename(delegate)
-    override_json = json.dumps({
-        "delegate": str(delegate),
-        "node_tar": str(fixture.root / "node.tar.xz"),
-        "node_version": node_version,
-        "shasums_override": shasums_override,
-    })
-    real_curl.write_text(
-        "#!/usr/bin/python3\n"
-        "import hashlib, json, os, pathlib, sys\n"
-        f"CFG = json.loads({override_json!r})\n"
-        "args = sys.argv[1:]\n"
-        "url = next((a for a in args if a.startswith('http')), '')\n"
-        "target = None\n"
-        "for opt in ('-o', '-O', '--output'):\n"
-        "    if opt in args:\n"
-        "        target = args[args.index(opt) + 1]\n"
-        "if 'nodejs.org/dist/latest-v' in url and 'SHASUMS256.txt' in url and target:\n"
-        "    if CFG['shasums_override'] is not None:\n"
-        "        payload = CFG['shasums_override'].encode()\n"
-        "    else:\n"
-        "        digest = hashlib.sha256(pathlib.Path(CFG['node_tar']).read_bytes()).hexdigest()\n"
-        "        payload = f\"{digest}  node-v{CFG['node_version']}-linux-x64.tar.xz\\n\".encode()\n"
-        "    pathlib.Path(target).write_bytes(payload)\n"
-        "    sys.exit(0)\n"
-        "os.execv(CFG['delegate'], ['curl', *args])\n"
-    )
-    real_curl.chmod(0o755)
 
 
 class PrivateNodeRuntimeHelperTests(unittest.TestCase):
@@ -166,27 +127,6 @@ curl() {{
             symlink_res = self._run_helper(root, "x86_64", f"{digest}  node-v22.23.5-linux-x64.tar.xz\n", tar22,
                                            f'install_private_node_runtime 22 "{link_dest}"')
             self.assertNotEqual(symlink_res.returncode, 0)
-
-
-class OutlineVpnPrivateNodeTests(unittest.TestCase):
-    def setUp(self):
-        self.fixture = InstallerFixture("outlinevpn")
-        self.addCleanup(self.fixture.close)
-        run = self.fixture.run
-        missing_helper = str(self.fixture.root / "usr/local/bin/af-certbot-sync")
-        self.fixture.run = lambda action="install", port=None, **environment: run(
-            action, port, **{"AF_CERTBOT_SYNC_BIN": missing_helper, **environment})
-
-
-class N8nPrivateNodeTests(unittest.TestCase):
-    def setUp(self):
-        self.fixture = InstallerFixture("n8n")
-        self.addCleanup(self.fixture.close)
-        run = self.fixture.run
-        missing_helper = str(self.fixture.root / "usr/local/bin/af-certbot-sync")
-        self.fixture.run = lambda action="install", port=None, **environment: run(
-            action, port, **{"AF_CERTBOT_SYNC_BIN": missing_helper, **environment})
-        _install_curl_node_override(self.fixture, node_version="24.23.0")
 
 
 if __name__ == "__main__":

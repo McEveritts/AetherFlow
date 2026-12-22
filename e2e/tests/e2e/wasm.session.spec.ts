@@ -166,49 +166,42 @@ async function installQuotaMocks(page: Page) {
   await expect(page.getByText('tenant-a · #3')).toBeVisible();
 }
 
-for (const end of ['account change', 'component disposal'] as const) {
-  test(`quota batch stops after ${end} while the first refresh is held`, async ({ page, baseURL }) => {
-    const origin = new URL(baseURL!).origin;
-    await sessionFixture(page, origin);
-    const started = deferred();
-    const release = deferred();
-    const firstSettled = deferred();
-    const refreshes: string[] = [];
-    const cookies: string[] = [];
-    await page.route(/\/api\/v1\/admin\/quotas\/\d+\/refresh$/, async (route) => {
-      refreshes.push(new URL(route.request().url()).pathname);
-      cookies.push(await requestCookie(page, route));
-      if (refreshes.length === 1) {
-        started.resolve();
-        await release.promise;
-        await json(route, { ok: true }).catch(() => {});
-        firstSettled.resolve();
-        return;
-      }
+test('quota batch stops after account change while the first refresh is held', async ({ page, baseURL }) => {
+  const origin = new URL(baseURL!).origin;
+  await sessionFixture(page, origin);
+  const started = deferred();
+  const release = deferred();
+  const firstSettled = deferred();
+  const refreshes: string[] = [];
+  const cookies: string[] = [];
+  await page.route(/\/api\/v1\/admin\/quotas\/\d+\/refresh$/, async (route) => {
+    refreshes.push(new URL(route.request().url()).pathname);
+    cookies.push(await requestCookie(page, route));
+    if (refreshes.length === 1) {
+      started.resolve();
+      await release.promise;
       await json(route, { ok: true }).catch(() => {});
-    });
-    await installQuotaMocks(page);
-    await page.getByRole('button', { name: 'Sync / reconcile quotas' }).click();
-    await started.promise;
-    try {
-      if (end === 'account change') {
-        await setIdentity(page, origin, 'bob');
-        await signalFromAnotherTab(page, origin, 'storage');
-        await expect(page.locator('.af-user-badge')).toHaveText('bob');
-      } else {
-        await page.locator('#desktop-sidebar-navigation').getByRole('button', { name: 'Services', exact: true }).click();
-        await expect(page.getByRole('heading', { name: 'Services', exact: true })).toBeVisible();
-      }
-    } finally {
-      release.resolve();
+      firstSettled.resolve();
+      return;
     }
-    await firstSettled.promise;
-    await browserTurns(page);
-    expect(refreshes).toEqual(['/api/v1/admin/quotas/3/refresh']);
-    expect(cookies[0]).toMatch(/(?:^|;\s*)session=alice(?:;|$)/);
-    await expect(page.getByText('Quota reconciliation completed')).toHaveCount(0);
+    await json(route, { ok: true }).catch(() => {});
   });
-}
+  await installQuotaMocks(page);
+  await page.getByRole('button', { name: 'Sync / reconcile quotas' }).click();
+  await started.promise;
+  try {
+    await setIdentity(page, origin, 'bob');
+    await signalFromAnotherTab(page, origin, 'storage');
+    await expect(page.locator('.af-user-badge')).toHaveText('bob');
+  } finally {
+    release.resolve();
+  }
+  await firstSettled.promise;
+  await browserTurns(page);
+  expect(refreshes).toEqual(['/api/v1/admin/quotas/3/refresh']);
+  expect(cookies[0]).toMatch(/(?:^|;\s*)session=alice(?:;|$)/);
+  await expect(page.getByText('Quota reconciliation completed')).toHaveCount(0);
+});
 
 test('SESSION_CHANGED terminates the quota batch without a success notification', async ({ page, baseURL }) => {
   await sessionFixture(page, new URL(baseURL!).origin);

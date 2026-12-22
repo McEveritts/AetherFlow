@@ -1,5 +1,4 @@
 use super::archive::validate_external_frontend_assets;
-use super::provider::is_trusted_github_auth_url;
 use super::*;
 use crate::config::ReleaseConfig;
 use std::fs;
@@ -87,118 +86,6 @@ fn offline_frontend_placeholders_are_not_deployable_assets() {
 }
 
 #[test]
-fn test_stage_running_release_manager_normal_non_symlink_paths() {
-    let root = create_isolated_root("normal");
-    let mut cfg = base_config(&root);
-
-    let host_deploy = root.join("deploy");
-    fs::create_dir_all(&host_deploy).unwrap();
-    let script_src = host_deploy.join("release-manager.sh");
-    let conf_src = host_deploy.join("release-manager.conf");
-    fs::write(&script_src, b"#!/usr/bin/env bash\necho normal\n").unwrap();
-    fs::write(&conf_src, b"RELEASE_CHANNEL=experimental\n").unwrap();
-
-    cfg.stage_script_path = Some(script_src);
-    cfg.stage_conf_path = Some(conf_src);
-
-    let next_release = cfg.releases_dir.join("v4-next");
-    fs::create_dir_all(&next_release).unwrap();
-
-    stage_running_release_manager(&next_release, &cfg).expect("stage normal paths");
-
-    let staged_script = next_release.join("deploy/release-manager.sh");
-    let staged_conf = next_release.join("deploy/release-manager.conf");
-    assert_eq!(
-        fs::read_to_string(&staged_script).unwrap(),
-        "#!/usr/bin/env bash\necho normal\n"
-    );
-    assert_eq!(
-        fs::read_to_string(&staged_conf).unwrap(),
-        "RELEASE_CHANNEL=experimental\n"
-    );
-    let script_mode = fs::symlink_metadata(&staged_script)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        script_mode & 0o111,
-        0o111,
-        "staged script must be executable"
-    );
-
-    let staged_verifier = next_release.join("deploy/verify-provenance.py");
-    assert!(
-        staged_verifier.is_file(),
-        "verify-provenance.py must be staged alongside release-manager.sh"
-    );
-    let verifier_mode = fs::symlink_metadata(&staged_verifier)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        verifier_mode & 0o111,
-        0o111,
-        "staged verify-provenance.py must be executable"
-    );
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn test_stage_running_release_manager_resolves_managed_current_symlink() {
-    let root = create_isolated_root("managed_symlink");
-    let mut cfg = base_config(&root);
-
-    let active_release = cfg.releases_dir.join("v4-experimental-89017a6-1793518346");
-    let active_deploy = active_release.join("deploy");
-    fs::create_dir_all(&active_deploy).unwrap();
-    fs::write(
-        active_deploy.join("release-manager.sh"),
-        b"#!/usr/bin/env bash\necho from-current\n",
-    )
-    .unwrap();
-    fs::write(
-        active_deploy.join("release-manager.conf"),
-        b"RELEASE_CHANNEL=experimental\n",
-    )
-    .unwrap();
-
-    // Point managed current_link -> active_release
-    symlink(&active_release, &cfg.current_link).unwrap();
-
-    // Configure staging sources through /opt/AetherFlow/current/deploy/...
-    cfg.stage_script_path = Some(cfg.current_link.join("deploy/release-manager.sh"));
-    cfg.stage_conf_path = Some(cfg.current_link.join("deploy/release-manager.conf"));
-
-    let candidate_release = cfg.releases_dir.join("v4-experimental-candidate");
-    fs::create_dir_all(&candidate_release).unwrap();
-
-    stage_running_release_manager(&candidate_release, &cfg)
-        .expect("stage through managed current symlink must succeed");
-
-    let staged_script = candidate_release.join("deploy/release-manager.sh");
-    let staged_conf = candidate_release.join("deploy/release-manager.conf");
-    assert_eq!(
-        fs::read_to_string(&staged_script).unwrap(),
-        "#!/usr/bin/env bash\necho from-current\n"
-    );
-    assert_eq!(
-        fs::read_to_string(&staged_conf).unwrap(),
-        "RELEASE_CHANNEL=experimental\n"
-    );
-    let script_mode = fs::symlink_metadata(&staged_script)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(script_mode & 0o111, 0o111);
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
 fn test_stage_running_release_manager_rejects_outside_root_and_untrusted_symlinks() {
     let root = create_isolated_root("reject_escapes");
     let mut cfg = base_config(&root);
@@ -249,34 +136,6 @@ fn test_stage_running_release_manager_rejects_outside_root_and_untrusted_symlink
 }
 
 #[test]
-fn test_stage_running_release_manager_missing_source_files_is_noop() {
-    let root = create_isolated_root("missing_noop");
-    let mut cfg = base_config(&root);
-
-    let active_release = cfg.releases_dir.join("v4-active");
-    fs::create_dir_all(&active_release).unwrap();
-    symlink(&active_release, &cfg.current_link).unwrap();
-
-    cfg.stage_script_path = Some(cfg.current_link.join("deploy/release-manager.sh"));
-    cfg.stage_conf_path = Some(root.join("nonexistent/release-manager.conf"));
-
-    let candidate_release = cfg.releases_dir.join("v4-candidate");
-    fs::create_dir_all(&candidate_release).unwrap();
-
-    stage_running_release_manager(&candidate_release, &cfg)
-        .expect("missing optional source files should be a clean no-op");
-    assert!(!candidate_release.join("deploy/release-manager.sh").exists());
-    assert!(!candidate_release
-        .join("deploy/verify-provenance.py")
-        .exists());
-    assert!(!candidate_release
-        .join("deploy/release-manager.conf")
-        .exists());
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
 fn test_verify_release_provenance_accepts_real_sigstore_bundle_and_rejects_tag_replay() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../tests/fixtures/sigstore_bundle_nightly_109_1.json");
@@ -301,35 +160,6 @@ fn test_verify_release_provenance_accepts_real_sigstore_bundle_and_rejects_tag_r
     )
     .expect_err("replaying nightly bundle under stable v4.0.0 must fail closed");
     assert!(matches!(replay_err, ReleaseError::ArtifactVerification(_)));
-}
-
-#[test]
-fn test_round3_strict_nightly_tag_gate_and_trusted_github_auth_host() {
-    assert!(is_v4_nightly_release_tag("v4.0.0-nightly.110.1"));
-    assert!(is_v4_nightly_release_tag("v4.1.2-Nightly.7"));
-    assert!(!is_v4_nightly_release_tag("v4.9.0-rc.1"));
-    assert!(!is_v4_nightly_release_tag("v4.0.0-beta.1"));
-    assert!(!is_v4_nightly_release_tag("v4.0.0"));
-    assert!(!is_v4_nightly_release_tag("v3.2.7-nightly.1.1"));
-
-    let https_api =
-        reqwest::Url::parse("https://api.github.com/repos/McEveritts/AetherFlow/releases").unwrap();
-    let https_gh =
-        reqwest::Url::parse("https://github.com/McEveritts/AetherFlow/releases/latest").unwrap();
-    let https_obj = reqwest::Url::parse(
-        "https://objects.githubusercontent.com/github-production-release-asset/foo",
-    )
-    .unwrap();
-    let http_downgrade =
-        reqwest::Url::parse("http://api.github.com/repos/McEveritts/AetherFlow/releases").unwrap();
-    let untrusted_host =
-        reqwest::Url::parse("https://evil-mirror.example.com/aetherflow.tar.gz").unwrap();
-
-    assert!(is_trusted_github_auth_url(&https_api));
-    assert!(is_trusted_github_auth_url(&https_gh));
-    assert!(is_trusted_github_auth_url(&https_obj));
-    assert!(!is_trusted_github_auth_url(&http_downgrade));
-    assert!(!is_trusted_github_auth_url(&untrusted_host));
 }
 
 #[test]

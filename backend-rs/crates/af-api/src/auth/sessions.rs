@@ -665,15 +665,6 @@ fn verify_proxy_auth_blocking(headers: HeaderMap) -> Response {
     resp
 }
 
-#[cfg(test)]
-pub(super) fn is_session_active(
-    conn: &rusqlite::Connection,
-    jti: &str,
-    user_id: i64,
-) -> rusqlite::Result<bool> {
-    af_db::has_unexpired_active_session(conn, jti, user_id, Utc::now().timestamp())
-}
-
 pub async fn list_active_sessions(req: Request) -> Response {
     blocking_response(move || list_active_sessions_blocking(req)).await
 }

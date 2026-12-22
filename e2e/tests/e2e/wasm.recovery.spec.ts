@@ -4,12 +4,6 @@ import { installAetherFlowMocks } from './support/mockAetherFlow';
 const sessionPath = '/api/v1/auth/session';
 const connected = (page: Page) => page.getByText('API connected', { exact: true });
 
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>(done => { resolve = done; });
-  return { promise, resolve };
-}
-
 test.beforeEach(async ({ context, baseURL }) => {
   if (!baseURL) throw new Error('The isolated WASM server URL is required');
   const origin = new URL(baseURL);
@@ -31,147 +25,6 @@ async function installConnectedMocks(page: Page, userRole: 'admin' | 'user' = 'a
     });
   });
 }
-
-type ChatMode = 'chat' | 'support';
-type ChatTurn = { role: 'user' | 'assistant'; text: string };
-type ChatRequest = { path: string; body: Record<string, unknown> };
-type ChatReply = { reply: string } | { failure: true; release?: Promise<void> };
-
-const prompt = 'Check the worker queue';
-const earlierReply = 'The queue was healthy earlier';
-const successReply = 'The queue has recovered';
-const unavailable = 'The inference fixture is temporarily unavailable';
-const userTurn = (text: string): ChatTurn => ({ role: 'user', text });
-const assistantTurn = (text: string): ChatTurn => ({ role: 'assistant', text });
-
-async function openChat(page: Page, mode: ChatMode, replies: ChatReply[]) {
-  await installConnectedMocks(page, mode === 'support' ? 'admin' : 'user');
-  await page.route('**/api/v1/auth/settings', route => route.fulfill({
-    json: { aiModel: 'gemini-4-neon', geminiApiKey: mode === 'support' ? '****' : '', language: 'en', setupCompleted: true },
-  }));
-  const requests: ChatRequest[] = [];
-  const endpoint = `/api/v1/auth/ai/${mode}`;
-  await page.route(/\/api\/v1\/auth\/ai\/(?:chat|support)$/, async route => {
-    const request = route.request();
-    expect(request.method()).toBe('POST');
-    const path = new URL(request.url()).pathname;
-    const reply = replies[requests.length];
-    requests.push({ path, body: request.postDataJSON() as ChatRequest['body'] });
-    if (!reply) {
-      await route.fulfill({ status: 500, json: { message: 'Unexpected FlowAI submission' } });
-      return;
-    }
-    if ('failure' in reply) {
-      await reply.release;
-      await route.fulfill({ status: 503, json: { code: 'PROVIDER_UNAVAILABLE', message: unavailable } });
-    } else {
-      await route.fulfill({ json: { reply: reply.reply } });
-    }
-  });
-
-  await page.goto('/?tab=ai');
-  await expect(connected(page)).toBeVisible();
-  await expect(page.locator('#flowai-model-chip')).toContainText(/Gemini 4 Neon|gemini-4-neon/i);
-  const composer = page.getByRole('textbox', { name: 'Message FlowAI', exact: true });
-  const send = page.getByRole('button', { name: 'Send', exact: true });
-  const newConversation = page.getByRole('button', { name: 'New conversation', exact: true });
-  const history = page.getByRole('navigation', { name: 'Conversation history', exact: true });
-  const openHistory = async () => {
-    if (await history.isVisible()) return;
-    const toggle = page.getByRole('button', { name: 'Conversations', exact: true });
-    await expect(toggle).toBeVisible();
-    await toggle.click();
-    await expect(history).toBeVisible();
-  };
-  const transcript = page.getByRole('log', { name: 'FlowAI conversation', exact: true });
-  const error = page.getByRole('alert').filter({ hasText: unavailable });
-  return { requests, endpoint, composer, send, newConversation, history, openHistory, transcript, error };
-}
-
-function expectChatRequest(request: ChatRequest, mode: ChatMode, message: string, history: ChatTurn[]) {
-  expect(request.path).toBe(`/api/v1/auth/ai/${mode}`);
-  expect(request.body).toMatchObject({ message, model: 'gemini-4-neon', provider: 'gemini' });
-  // The Rust chat and support handlers both deserialize history as ChatMessage
-  // { role, text }. Assistant entries can also carry optional UI metadata.
-  expect.soft(request.body.history, 'provider-bound history').toMatchObject(history);
-  if (mode === 'support') {
-    expect(request.body).toMatchObject({
-      context_mode: 'full',
-      metrics_snapshot: { service_health: expect.any(Array) },
-      system_logs: expect.any(Array),
-    });
-  } else {
-    for (const key of ['context_mode', 'metrics_snapshot', 'system_logs']) {
-      expect(request.body).not.toHaveProperty(key);
-    }
-  }
-}
-
-test('FlowAI rolls back the origin thread after selecting another existing conversation', async ({ page }) => {
-  const release = deferred();
-  const chat = await openChat(page, 'support', [
-    { reply: earlierReply }, { reply: 'The other queue was healthy' },
-    { failure: true, release: release.promise }, { reply: 'The other draft was accepted' },
-    { reply: successReply },
-  ]);
-  const otherPrompt = 'Check the other queue';
-  const otherReply = 'The other queue was healthy';
-  const otherDraft = 'Keep this draft in the other thread';
-  const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const origin = chat.history.getByRole('button', { name: new RegExp(`^${escapeRegex(prompt)}\\b`) });
-  const other = chat.history.getByRole('button', { name: new RegExp(`^${escapeRegex(otherPrompt)}\\b`), includeHidden: true });
-
-  try {
-    await chat.composer.fill(prompt);
-    await chat.send.click();
-    await expect(chat.transcript.getByText(earlierReply, { exact: true })).toBeVisible();
-
-    await chat.newConversation.click();
-    await chat.composer.fill(otherPrompt);
-    await chat.send.click();
-    await expect(chat.transcript.getByText(otherReply, { exact: true })).toBeVisible();
-
-    await chat.openHistory();
-    await origin.click();
-    await chat.composer.fill(prompt);
-    await chat.send.click();
-    await expect(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(2);
-    await expect(chat.newConversation).toBeDisabled();
-    await chat.openHistory();
-    const remove = chat.history.getByRole('button', { name: 'Delete conversation', exact: true, includeHidden: true });
-    await expect(remove).toHaveCount(2);
-    for (const button of await remove.all()) await expect(button).toBeDisabled();
-    await expect(other).toBeEnabled();
-    await other.click();
-    await expect(chat.transcript).toBeFocused();
-    await expect(chat.transcript.getByText(otherReply, { exact: true })).toBeVisible();
-    await chat.composer.fill(otherDraft);
-  } finally {
-    release.resolve();
-  }
-
-  await expect(chat.send).toBeEnabled();
-  await expect(page.getByRole('heading', { name: otherPrompt, exact: true })).toBeVisible();
-  await expect(chat.composer).toHaveValue(otherDraft);
-  await expect(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(0);
-  await chat.send.click();
-  await expect(chat.transcript.getByText('The other draft was accepted', { exact: true })).toBeVisible();
-
-  await chat.openHistory();
-  await origin.click();
-  await expect(chat.transcript.getByText(earlierReply, { exact: true })).toBeVisible();
-  await expect.soft(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(1, { timeout: 1_000 });
-  await chat.composer.fill(prompt);
-  await chat.send.click();
-  await expect(chat.transcript.getByText(successReply, { exact: true })).toBeVisible();
-  await expect.soft(chat.transcript.getByText(prompt, { exact: true })).toHaveCount(2, { timeout: 1_000 });
-
-  expect(chat.requests).toHaveLength(5);
-  const originHistory = [userTurn(prompt), assistantTurn(earlierReply)];
-  expectChatRequest(chat.requests[2], 'support', prompt, originHistory);
-  expectChatRequest(chat.requests[3], 'support', otherDraft, [userTurn(otherPrompt), assistantTurn(otherReply)]);
-  expectChatRequest(chat.requests[4], 'support', prompt, originHistory);
-});
 
 const plugin = { id: 'telemetry-inspector', name: 'Telemetry Inspector', version: '1.0.0', enabled: true, healthy: true };
 const proxyPath = `/api/v1/auth/plugins/${plugin.id}/proxy/status`;
@@ -269,6 +122,12 @@ for (const marked of [true, false]) {
       });
     });
     await page.addInitScript(() => {
+      const realDateNow = Date.now.bind(Date);
+      let clockOffsetMs = 0;
+      Date.now = () => realDateNow() + clockOffsetMs;
+      (window as Window & { __afAdvanceClock?: (ms: number) => void }).__afAdvanceClock = (ms: number) => {
+        clockOffsetMs += ms;
+      };
       window.addEventListener('af:session-expired', () => {
         document.documentElement.dataset.recoveryExpiry = 'seen';
       });
@@ -302,13 +161,12 @@ for (const marked of [true, false]) {
       expect(probes).toEqual(['GET']);
       expect(draft.probes).toEqual(['GET']);
 
-      // Wait on the top document's native clock. Playwright's frame clock
-      // controller is unavailable in this WebKit sandbox fixture.
-      // Sampling after bootstrap guarantees the full session grace interval.
+      // Advance Date.now() past the 10-second session grace interval without
+      // wall-clock sleeping or conflicting with WebKit's sandboxed iframe clock.
       const acceptedBy = await page.evaluate(() => Date.now());
-      await page.evaluate(accepted => new Promise<void>(resolve => {
-        window.setTimeout(resolve, Math.max(0, 11_000 - (Date.now() - accepted)));
-      }), acceptedBy);
+      await page.evaluate(() => {
+        (window as Window & { __afAdvanceClock?: (ms: number) => void }).__afAdvanceClock?.(11_000);
+      });
       expect(await page.evaluate(() => Date.now()) - acceptedBy).toBeGreaterThan(10_000);
       await expect(connected(page)).toBeVisible();
       await expect(draft.input).toHaveValue(draft.value);

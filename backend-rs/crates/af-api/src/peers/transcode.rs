@@ -722,14 +722,6 @@ impl TranscodeRuntimeState {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_remote_start_timeout_for_test(&self, timeout: Duration) {
-        *self
-            .remote_start_timeout
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = timeout;
-    }
-
     pub(crate) fn parity_timeout(&self) -> Duration {
         *self
             .parity_timeout
@@ -865,16 +857,6 @@ impl TranscodeRuntimeState {
             .unwrap_or_else(|e| e.into_inner())
             .get(link_id)
             .copied()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn worker_consecutive_failures(&self, link_id: &str) -> u32 {
-        self.unhealthy_backoff
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(link_id)
-            .map(|s| s.consecutive_failures)
-            .unwrap_or(0)
     }
 
     pub(crate) fn active_unhealthy_until(
@@ -1217,43 +1199,6 @@ impl TranscodeRuntimeState {
             }
         }
         cached.negative_uids.insert(uid, now);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn age_app_attribution_fetched_at_for_test(&self, delta: Duration) {
-        let mut guard = self
-            .app_attribution_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.as_mut() {
-            if let Some(aged) = cached.fetched_at.checked_sub(delta) {
-                cached.fetched_at = aged;
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn age_negative_app_attribution_uid_for_test(&self, uid: u32, delta: Duration) {
-        let mut guard = self
-            .app_attribution_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.as_mut() {
-            if let Some(ts) = cached.negative_uids.get_mut(&uid) {
-                if let Some(aged) = ts.checked_sub(delta) {
-                    *ts = aged;
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_negative_app_attribution_uid_for_test(&self, uid: u32) -> bool {
-        self.app_attribution_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|cached| cached.negative_uids.contains_key(&uid))
     }
 
     fn record_app_attribution_refresh_failure(&self) {

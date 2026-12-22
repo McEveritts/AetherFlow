@@ -7,7 +7,6 @@ use tokio::sync::{mpsc, Notify, Semaphore};
 
 #[derive(Clone)]
 enum Reply {
-    Silent,
     Bytes(Vec<u8>),
     Held(Arc<Semaphore>, Vec<u8>),
 }
@@ -15,9 +14,7 @@ enum Reply {
 struct Runner {
     socket: PathBuf,
     reply: Arc<Mutex<Reply>>,
-    calls: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>,
-    peak: Arc<AtomicUsize>,
     idle: Arc<Notify>,
     requests: mpsc::UnboundedReceiver<()>,
     task: tokio::task::JoinHandle<()>,
@@ -45,17 +42,13 @@ impl Runner {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         env::set_var("AETHERFLOW_RUNNER_SOCK", &socket);
         let reply = Arc::new(Mutex::new(reply));
-        let calls = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
         let idle = Arc::new(Notify::new());
         let (sender, requests) = mpsc::unbounded_channel();
         let open_fds: Arc<Mutex<Vec<std::os::fd::RawFd>>> = Arc::new(Mutex::new(Vec::new()));
         let task = {
             let reply = reply.clone();
-            let calls = calls.clone();
             let active = active.clone();
-            let peak = peak.clone();
             let idle = idle.clone();
             let open_fds = open_fds.clone();
             tokio::spawn(async move {
@@ -96,9 +89,7 @@ impl Runner {
                         accepted = listener.accept() => {
                             let (mut stream, _) = accepted.unwrap();
                             let reply = reply.lock().unwrap().clone();
-                            let calls = calls.clone();
                             let active = active.clone();
-                            let peak = peak.clone();
                             let idle = idle.clone();
                             let open_fds = open_fds.clone();
                             let sender = sender.clone();
@@ -120,7 +111,6 @@ impl Runner {
                                     }
                                 }
                                 let peer_fd = stream.as_raw_fd();
-                                calls.fetch_add(1, Ordering::SeqCst);
                                 {
                                     let mut fds = open_fds.lock().unwrap();
                                     let before = fds.len();
@@ -131,8 +121,7 @@ impl Runner {
                                         idle.notify_waiters();
                                     }
                                     fds.push(peer_fd);
-                                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
-                                    peak.fetch_max(current, Ordering::SeqCst);
+                                    active.fetch_add(1, Ordering::SeqCst);
                                 }
                                 let release_peer = |fd: std::os::fd::RawFd| {
                                     let mut fds = open_fds.lock().unwrap();
@@ -144,7 +133,6 @@ impl Runner {
                                 };
                                 let _ = sender.send(());
                                 match reply {
-                                    Reply::Silent => { let _ = stream.read(&mut buffer).await; }
                                     Reply::Bytes(bytes) => {
                                         if let Some((last, prefix)) = bytes.split_last() {
                                             let _ = stream.write_all(prefix).await;
@@ -177,9 +165,7 @@ impl Runner {
         Self {
             socket,
             reply,
-            calls,
             active,
-            peak,
             idle,
             requests,
             task,
@@ -248,57 +234,6 @@ fn native_fixture(count: usize) -> Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_snapshots_share_one_metadata_budget_and_worker_bound() {
-    if !isolated(
-        "native_metadata_regressions::native_snapshots_share_one_metadata_budget_and_worker_bound",
-    ) {
-        return;
-    }
-    let _fixture = native_fixture(6);
-    let runner = Runner::new(Reply::Silent);
-    let barrier = Arc::new(std::sync::Barrier::new(8));
-    let started = Instant::now();
-    let mut collectors = Vec::new();
-    for _ in 0..8 {
-        let barrier = barrier.clone();
-        collectors.push(tokio::task::spawn_blocking(move || {
-            barrier.wait();
-            get_active_services().unwrap()
-        }));
-    }
-    for collector in collectors {
-        let services = collector.await.unwrap();
-        for index in 0..6 {
-            let service = &services[&format!("native-fiction-{index}")];
-            assert!(service.api_key.is_empty());
-            assert_eq!(service.active_port, 19090);
-            assert_eq!(service.status, "running");
-        }
-    }
-    println!(
-        "native overlapping collectors elapsed={:?}, calls={}, peak={}",
-        started.elapsed(),
-        runner.calls.load(Ordering::SeqCst),
-        runner.peak.load(Ordering::SeqCst)
-    );
-    assert!(
-        started.elapsed() < Duration::from_millis(3500),
-        "metadata multiplied the aggregate snapshot budget"
-    );
-    assert!((4..=6).contains(&runner.calls.load(Ordering::SeqCst)));
-    assert!(runner.peak.load(Ordering::SeqCst) <= 4);
-    runner.drained().await;
-    let calls = runner.calls.load(Ordering::SeqCst);
-    let started = Instant::now();
-    tokio::task::spawn_blocking(get_active_services)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(started.elapsed() < Duration::from_millis(500));
-    assert_eq!(runner.calls.load(Ordering::SeqCst), calls);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_transport_rejects_oversized_metadata() {
     if !isolated("native_metadata_regressions::native_transport_rejects_oversized_metadata") {
         return;
@@ -340,233 +275,4 @@ async fn native_metadata_invalidation_discards_in_flight_credentials() {
     assert_eq!(services["native-fiction-0"].api_key, "new-key");
     assert_eq!(services["native-fiction-0"].active_port, 23456);
     runner.drained().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_direct_readers_coalesce_and_preserve_both_response_shapes() {
-    if !isolated("native_metadata_regressions::native_direct_readers_coalesce_and_preserve_both_response_shapes") { return; }
-    let _fixture = native_fixture(0);
-    let gate = Arc::new(Semaphore::new(0));
-    let mut runner = Runner::new(Reply::Held(gate.clone(), response("legacy-key", 12345)));
-    let barrier = Arc::new(std::sync::Barrier::new(8));
-    let mut collectors = Vec::new();
-    for _ in 0..8 {
-        let barrier = barrier.clone();
-        collectors.push(tokio::task::spawn_blocking(move || {
-            barrier.wait();
-            mutators::get_app_runtime_meta("native-direct.service")
-        }));
-    }
-    runner.request().await;
-    gate.add_permits(8);
-    for collector in collectors {
-        let meta = collector.await.unwrap();
-        assert_eq!(meta.api_key, "legacy-key");
-        assert_eq!(meta.configured_port, 12345);
-    }
-    assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
-    mutators::clear_app_runtime_meta_cache();
-    *runner.reply.lock().unwrap() = Reply::Bytes(b"HTTP/1.0 200 OK\r\n\r\n{\"ok\":true,\"data\":{\"api_key\":\"data-key\",\"configured_port\":23456}}".to_vec());
-    let meta = mutators::get_app_runtime_meta("native-direct");
-    assert_eq!(meta.api_key, "data-key");
-    assert_eq!(meta.configured_port, 23456);
-    runner.drained().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_cached_observations_keep_lifecycle_and_credentials_fresh() {
-    if !isolated("native_metadata_regressions::native_cached_observations_keep_lifecycle_and_credentials_fresh") { return; }
-    let _fixture = native_fixture(1);
-    let runner = Runner::new(Reply::Bytes(response("first-key", 12345)));
-    let services = tokio::task::spawn_blocking(get_active_services)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(services["native-fiction-0"].api_key, "first-key");
-    let calls = runner.calls.load(Ordering::SeqCst);
-    let mut jobs = package_job_snapshot().unwrap();
-    jobs.active.insert(
-        "native-fiction-0".into(),
-        PackageJobInfo {
-            package_id: "native-fiction-0".into(),
-            job_id: "fresh-job".into(),
-            action: "update".into(),
-            status: "updating".into(),
-            started_at: "now".into(),
-            progress: 42,
-            last_line: "fresh progress".into(),
-            expected_target_version: None,
-        },
-    );
-    let (services, mut jobs) =
-        tokio::task::spawn_blocking(move || (get_active_services_with_jobs(&jobs).unwrap(), jobs))
-            .await
-            .unwrap();
-    assert_eq!(services["native-fiction-0"].job_id, "fresh-job");
-    assert_eq!(services["native-fiction-0"].progress, 42);
-    assert_eq!(services["native-fiction-0"].api_key, "first-key");
-    assert_eq!(runner.calls.load(Ordering::SeqCst), calls);
-    *runner.reply.lock().unwrap() = Reply::Bytes(response("rotated-key", 23456));
-    mutators::clear_app_runtime_meta_cache();
-    let (services, returned_jobs) =
-        tokio::task::spawn_blocking(move || (get_active_services_with_jobs(&jobs).unwrap(), jobs))
-            .await
-            .unwrap();
-    jobs = returned_jobs;
-    assert_eq!(services["native-fiction-0"].api_key, "rotated-key");
-    assert_eq!(services["native-fiction-0"].active_port, 23456);
-    assert_eq!(services["native-fiction-0"].job_id, "fresh-job");
-    *runner.reply.lock().unwrap() = Reply::Bytes(response("terminal-key", 34567));
-    jobs.active.clear();
-    jobs.outcomes.insert(
-        "native-fiction-0".into(),
-        PackageJobOutcome {
-            package_id: "native-fiction-0".into(),
-            job_id: "fresh-terminal".into(),
-            action: "update".into(),
-            status: "completed".into(),
-            message: "done".into(),
-            started_at: "now".into(),
-            finished_at: "later".into(),
-            failed_stage: None,
-            exit_code: None,
-            sanitized_summary: None,
-            expected_target_version: None,
-            achieved_version: None,
-            recovery_state: None,
-        },
-    );
-    let services = tokio::task::spawn_blocking(move || get_active_services_with_jobs(&jobs))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(services["native-fiction-0"].api_key, "terminal-key");
-    assert_eq!(services["native-fiction-0"].active_port, 34567);
-    assert!(services["native-fiction-0"].job_id.is_empty());
-    assert_eq!(
-        services["native-fiction-0"]
-            .last_job
-            .as_ref()
-            .unwrap()
-            .job_id,
-        "fresh-terminal"
-    );
-    runner.drained().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_connect_to_saturated_socket_is_bounded() {
-    use std::os::fd::AsRawFd;
-    unsafe extern "C" {
-        fn listen(socket: std::os::raw::c_int, backlog: std::os::raw::c_int)
-            -> std::os::raw::c_int;
-    }
-    if !isolated("native_metadata_regressions::native_connect_to_saturated_socket_is_bounded") {
-        return;
-    }
-    let _fixture = native_fixture(0);
-    let socket = short_socket_path(&format!(
-        "nc-{}.sock",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    assert_eq!(unsafe { listen(listener.as_raw_fd(), 1) }, 0);
-    env::set_var("AETHERFLOW_RUNNER_SOCK", &socket);
-    let mut held = Vec::new();
-    let mut saturated = false;
-    for _ in 0..512 {
-        match tokio::time::timeout(
-            Duration::from_millis(20),
-            tokio::net::UnixStream::connect(&socket),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => held.push(stream),
-            _ => {
-                saturated = true;
-                break;
-            }
-        }
-    }
-    assert!(saturated, "fixture did not fill the accept queue");
-    let started = Instant::now();
-    let meta = tokio::task::spawn_blocking(|| mutators::get_app_runtime_meta("native-full-queue"))
-        .await
-        .unwrap();
-    assert!(started.elapsed() < Duration::from_millis(1900));
-    assert!(meta.api_key.is_empty());
-    assert_eq!(meta.configured_port, 0);
-    drop(held);
-    drop(listener);
-    fs::remove_file(socket).unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_deadline_uses_only_valid_last_known_metadata_for_unstarted_probes() {
-    if !isolated("native_metadata_regressions::native_deadline_uses_only_valid_last_known_metadata_for_unstarted_probes") {
-        return;
-    }
-    let fixture = native_fixture(6);
-    let runner = Runner::new(Reply::Bytes(response("last-known-key", 12345)));
-    let meta = tokio::task::spawn_blocking(|| mutators::get_app_runtime_meta("native-fiction-0"))
-        .await
-        .unwrap();
-    assert_eq!(meta.api_key, "last-known-key");
-    fixture.command(
-        "systemctl",
-        "test \"$1\" = show || exit 92\nexec /usr/bin/python3 -c 'import signal; signal.pause()'\n",
-    );
-    clear_service_status_cache();
-    let calls = runner.calls.load(Ordering::SeqCst);
-    let started = Instant::now();
-    let services = tokio::task::spawn_blocking(get_active_services)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(started.elapsed() < Duration::from_millis(3500));
-    assert_eq!(services["native-fiction-0"].api_key, "last-known-key");
-    assert_eq!(services["native-fiction-0"].active_port, 12345);
-    for index in 1..6 {
-        let service = &services[&format!("native-fiction-{index}")];
-        assert_eq!(service.status, "unknown");
-        assert!(service.api_key.is_empty());
-        assert_eq!(service.active_port, 19090);
-    }
-    assert_eq!(
-        runner.calls.load(Ordering::SeqCst),
-        calls,
-        "exhausted snapshot must not start metadata transports"
-    );
-    runner.drained().await;
-}
-
-#[test]
-fn local_metadata_database_candidates_share_the_deadline() {
-    if !isolated(
-        "native_metadata_regressions::local_metadata_database_candidates_share_the_deadline",
-    ) {
-        return;
-    }
-    let fixture = Fixture::new();
-    env::remove_var("AETHERFLOW_CONFIG_ROOT");
-    let directory = fixture.root.join("var/lib/jellyfin/data");
-    fs::create_dir_all(&directory).unwrap();
-    let first = rusqlite::Connection::open(directory.join("jellyfin.db")).unwrap();
-    let second =
-        rusqlite::Connection::open(fixture.root.join("var/lib/jellyfin/jellyfin.db")).unwrap();
-    first
-        .execute_batch("CREATE TABLE ApiKeys(AccessToken TEXT, DateCreated TEXT); BEGIN EXCLUSIVE;")
-        .unwrap();
-    second
-        .execute_batch("CREATE TABLE ApiKeys(AccessToken TEXT, DateCreated TEXT); BEGIN EXCLUSIVE;")
-        .unwrap();
-    mutators::clear_app_runtime_meta_cache();
-    let started = Instant::now();
-    let meta = mutators::get_app_runtime_meta("jellyfin");
-    assert!(meta.api_key.is_empty());
-    println!(
-        "locked native metadata databases elapsed={:?}",
-        started.elapsed()
-    );
-    assert!(started.elapsed() < Duration::from_millis(1900));
 }

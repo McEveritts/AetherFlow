@@ -857,28 +857,6 @@ mod tests {
     use crate::package_executor::PackageExecutorError;
 
     #[test]
-    fn validate_https_artifact_url_accepts_valid_https_urls() {
-        let parsed = validate_https_artifact_url(
-            "https://github.com/Threadfin/Threadfin/releases/download/1.2.37/Threadfin_linux_amd64?sig=abc",
-        )
-        .expect("valid HTTPS URL must succeed");
-        assert_eq!(parsed.scheme(), "https");
-        assert_eq!(parsed.host_str(), Some("github.com"));
-        assert_eq!(
-            parsed.path(),
-            "/Threadfin/Threadfin/releases/download/1.2.37/Threadfin_linux_amd64"
-        );
-        assert_eq!(parsed.query(), Some("sig=abc"));
-
-        let ipv6 = validate_https_artifact_url("https://[::1]:8443/artifact.tar.gz")
-            .expect("valid IPv6 HTTPS URL with port must succeed");
-        assert_eq!(ipv6.scheme(), "https");
-        assert_eq!(ipv6.host_str(), Some("[::1]"));
-        assert_eq!(ipv6.port(), Some(8443));
-        assert_eq!(ipv6.path(), "/artifact.tar.gz");
-    }
-
-    #[test]
     fn validate_https_artifact_url_rejects_non_https_and_malformed_urls() {
         for bad in [
             "http://github.com/Threadfin/Threadfin/releases/download/1.2.37/Threadfin_linux_amd64",

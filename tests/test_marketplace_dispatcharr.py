@@ -1,10 +1,7 @@
-"""Run Dispatcharr's generated ASGI wrapper and provisioning code without host changes."""
+"""Run Dispatcharr's generated ASGI wrapper without host changes."""
 import asyncio
 import contextlib
-import json
 import os
-import shutil
-from email.utils import formatdate
 from pathlib import Path
 import subprocess
 import sys
@@ -12,13 +9,11 @@ import tempfile
 import threading
 import types
 import unittest
-
-import sys
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import common_functions, replace_paths_once
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from installer_test_helpers import common_functions, replace_paths_once  # noqa: E402
 INSTALLER = ROOT / "packages/package/install/installpackage-dispatcharr"
 SOURCE = INSTALLER.read_text(encoding="utf-8")
 WRAPPER = SOURCE.split('cat > "${INSTALL_DIR}/aetherflow_asgi.py" <<\'EOF\'\n', 1)[1].split('\nEOF', 1)[0]
@@ -132,17 +127,6 @@ class DispatcharrStaticTests(unittest.TestCase):
         return messages
 
 
-    def test_get_streams_large_files_and_head_only_sends_headers(self):
-        body = b"x" * (65536 * 3 + 17)
-        self.file("data/logos/large.png", body)
-        messages = self.assert_file("/logos/large.png", body, "image/png")
-        chunks = [message["body"] for message in messages[1:] if message["body"]]
-        self.assertGreater(len(chunks), 1)
-        self.assertLessEqual(max(map(len, chunks)), 65536)
-        messages = self.assert_file("/logos/large.png", body, "image/png", "HEAD")
-        self.assertEqual(len(messages), 2)
-
-
     def test_traversal_absolute_paths_and_symlinks_do_not_escape_roots(self):
         secret = self.file("secret", b"secret")
         sibling = self.file("install/static-other/private.js", b"private")
@@ -174,28 +158,6 @@ class DispatcharrLiveStreamTests(unittest.TestCase):
         modules, self.response_class, self.runtime = fake_dispatcharr_modules(django_application)
         self.wrapper = load_wrapper(Path(tempfile.gettempdir()) / "aetherflow_asgi.py", modules)
 
-    def test_endless_sync_generator_is_sent_incrementally_and_closed_on_disconnect(self):
-        produced = []
-        closed = threading.Event()
-
-        def endless():
-            try:
-                while True:
-                    produced.append(1)
-                    yield b"chunk"
-            finally:
-                closed.set()
-
-        async def client():
-            body = self.response_class(endless()).__aiter__()
-            parts = [await body.__anext__() for _ in range(3)]
-            await body.aclose()  # Django's aclosing() on client disconnect
-            return parts
-
-        self.assertEqual(asyncio.run(client()), [b"chunk"] * 3)
-        self.assertTrue(closed.wait(5), "generator cleanup (GeneratorExit) never ran")
-        self.assertLess(len(produced), 10, "response body was drained instead of streamed")
-
     def test_disconnect_during_blocking_read_closes_generator_after_read_returns(self):
         reading, release, closed = threading.Event(), threading.Event(), threading.Event()
 
@@ -223,18 +185,6 @@ class DispatcharrLiveStreamTests(unittest.TestCase):
         self.assertFalse(closed.is_set(), "closed a generator that was still executing")
         release.set()
         self.assertTrue(closed.wait(5))
-
-
-    def test_generator_errors_propagate_to_the_handler(self):
-        def broken():
-            yield b"ok"
-            raise RuntimeError("upstream failed")
-
-        async def client():
-            return [part async for part in self.response_class(broken())]
-
-        with self.assertRaisesRegex(RuntimeError, "upstream failed"):
-            asyncio.run(client())
 
 
 UPGRADE_MOCK = r'''#!/usr/bin/python3

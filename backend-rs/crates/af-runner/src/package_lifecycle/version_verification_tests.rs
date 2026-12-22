@@ -3,28 +3,17 @@ use super::coordinator::CoordinatedOperation;
 use super::recovery_storage::{
     prepare_runtime_snapshot_backup_root_with_policy, RecoveryStoragePolicy,
 };
-use super::runtime_snapshot::{
-    cleanup_private_stage_dir, copy_dir_recursive_at, create_private_stage_dir, fchownat_nofollow,
-    force_remove_backup_tree, open_dir_chain_nofollow, renameat_fd, renameat_noreplace_fd,
-    rmtree_at, run_on_snapshot_stack, RenameFault, MAX_RESTORE_WALK_DEPTH, RENAME_FAULT_HOOK,
-    RESTORE_BEFORE_RETAIN_HOOK, RESTORE_BEFORE_REVERT_MOVE_BACK_HOOK,
-    RESTORE_BEFORE_STAGE_SWAP_HOOK, RESTORE_BEFORE_SWAP_IN_HOOK, RETAIN_AFTER_PARENT_MKDIR_HOOK,
-    STALE_LOOKUPS,
-};
-use super::snapshot_policy::{preflight_runtime_snapshot, RuntimeFilter};
+use super::runtime_snapshot::force_remove_backup_tree;
 use super::*;
 use af_models::{Package, PackageRunnerRequest};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use rusqlite::Connection;
-use std::ffi::OsStr;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::mpsc;
 
 mod redaction_and_receipts;
 mod rollback_gating;
-mod rollback_transitions;
 mod runtime_snapshots;
 mod version_probing;
 
@@ -106,21 +95,6 @@ impl Drop for CertifyFailHookGuard {
         *super::TEST_CERTIFY_FAIL_HOOK
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = None;
-    }
-}
-
-struct InjectWaitidEpermGuard;
-
-impl InjectWaitidEpermGuard {
-    fn enable() -> Self {
-        super::INJECT_WAITID_EPERM.store(true, std::sync::atomic::Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for InjectWaitidEpermGuard {
-    fn drop(&mut self) {
-        super::INJECT_WAITID_EPERM.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

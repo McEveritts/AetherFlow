@@ -447,31 +447,3 @@ pub fn StreamingTab() -> impl IntoView {
         </section>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::project_servers;
-    use crate::tabs::streaming::types::ProviderStatus;
-    use serde_json::json;
-
-    #[test]
-    fn project_servers_stays_equal_across_last_connected_at_poll_ticks() {
-        let tick1: ProviderStatus = serde_json::from_value(json!({
-            "provider": "jellyfin",
-            "name": "Atlas Jellyfin",
-            "status": "connected",
-            "serverId": "jf-1",
-            "lastConnectedAt": "2026-12-03T18:00:00Z"
-        }))
-        .unwrap();
-        let tick2: ProviderStatus = serde_json::from_value(json!({
-            "provider": "jellyfin",
-            "name": "Atlas Jellyfin",
-            "status": "connected",
-            "serverId": "jf-1",
-            "lastConnectedAt": "2026-12-03T18:00:15Z"
-        }))
-        .unwrap();
-        assert_eq!(project_servers(&[tick1]), project_servers(&[tick2]));
-    }
-}

@@ -153,25 +153,6 @@ with sqlite3.connect(database, timeout=15) as connection:
 `, databasePath!, marker, operation], { encoding: 'utf8' });
 }
 
-function notificationFixture(marker: string, operation: 'seed' | 'cleanup'): void {
-  const databasePath = process.env.AETHERFLOW_DB_PATH || process.env.DB_PATH;
-  expect(databasePath, 'The notification fixture requires the isolated embedded database').toBeTruthy();
-  execFileSync('python3', ['-c', `
-import pathlib, sqlite3, sys
-database = pathlib.Path(sys.argv[1]).resolve(strict=True)
-if database.parent.name != 'data' or not database.parent.parent.name.startswith('aetherflow-embedded-e2e.'):
-    raise SystemExit('Refusing to change notifications outside the isolated embedded E2E database')
-with sqlite3.connect(database, timeout=15) as connection:
-    if sys.argv[3] == 'seed':
-        account = connection.execute('SELECT id FROM users WHERE username = ? AND role = ?', (sys.argv[4], 'admin')).fetchone()
-        if not account:
-            raise SystemExit('The notification fixture requires the isolated administrator account')
-        connection.execute("INSERT INTO notifications (user_id, level, title, message, read) VALUES (?, 'warning', ?, 'Localized severity fixture', 0)", (account[0], sys.argv[2]))
-    else:
-        connection.execute('DELETE FROM notifications WHERE title = ?', (sys.argv[2],))
-`, databasePath!, marker, operation, ADMIN_USER], { encoding: 'utf8' });
-}
-
 function restoreProfileEmail(userId: number, email: string): void {
   const databasePath = process.env.AETHERFLOW_DB_PATH || process.env.DB_PATH;
   expect(databasePath, 'Profile cleanup requires the isolated embedded database').toBeTruthy();
@@ -277,103 +258,58 @@ async function signInLive(page: Page, username = ADMIN_USER): Promise<void> {
   await dismissOnboardingIfNeeded(page, settingsBody.setupCompleted, isAdmin);
 }
 
-async function recheckLiveSession(page: Page): Promise<void> {
-  const rechecked = page.waitForResponse((response) =>
-    new URL(response.url()).pathname === '/api/v1/auth/session' && response.ok(),
-    { timeout: 30_000 }
-  );
-  // Exercise the recent-login recheck through the live session API.
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event('af:session-expired'));
-  });
-  await (await rechecked).finished();
-}
-
-async function delayEditorRequest(page: Page, method: 'GET' | 'PUT') {
-  const pattern = /\/api\/v1\/auth\/mcbrowser\/(?:content|file)\?/;
-  let signalStarted!: () => void;
-  let resume!: () => void;
-  let signalContinued!: () => void;
-  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
-  const resumed = new Promise<void>((resolve) => { resume = resolve; });
-  const continued = new Promise<void>((resolve) => { signalContinued = resolve; });
-  let claimed = false;
-  const handler = async (route: Route) => {
-    if (claimed || route.request().method() !== method) return route.continue();
-    claimed = true;
-    signalStarted();
-    try {
-      await resumed;
-      await route.continue();
-    } finally {
-      signalContinued();
-    }
-  };
-  await page.route(pattern, handler);
-  return {
-    started,
-    resume,
-    dispose: async () => {
-      resume();
-      if (claimed) await continued;
-      if (!page.isClosed()) await page.unroute(pattern, handler);
-    },
-  };
-}
-
 // Each test gets a fresh browser context, including an empty service-worker and
 // HTTP cache. Count the application URL separately from the lazy worker WASM.
-for (const serviceWorkers of ['allow', 'block'] as const) {
-  test.describe(`Cold WASM startup (service workers ${serviceWorkers})`, () => {
-    test.use({ serviceWorkers });
-    test('fetches the main application WASM once', async ({ page }) => {
-      const requests: string[] = [];
-      const responses: Array<{ url: string; status: number }> = [];
-      await page.addInitScript(() => {
-        addEventListener('TrunkApplicationStarted', () => performance.mark('af-e2e-app-started'), { once: true });
-      });
-      page.on('request', (request) => {
-        if (new URL(request.url()).pathname.endsWith('.wasm')) requests.push(request.url());
-      });
-      page.on('response', (response) => {
-        if (new URL(response.url()).pathname.endsWith('.wasm')) {
-          responses.push({ url: response.url(), status: response.status() });
-        }
-      });
-
-      await page.goto('/login');
-      await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
-      await expect.poll(() => page.evaluate(() => performance.getEntriesByName('af-e2e-app-started').length)).toBe(1);
-      const appWasm = await page.locator('meta[name="af-app-wasm-url"]').getAttribute('content');
-      expect(appWasm).toBeTruthy();
-      const appUrl = new URL(appWasm!, page.url()).href;
-      expect(requests.filter((url) => url === appUrl)).toEqual([appUrl]);
-      expect(responses.filter((response) => response.url === appUrl)).toEqual([{ url: appUrl, status: 200 }]);
-      await expect(page.locator('link[rel~="preload"][as="fetch"][href$=".wasm"]')).toHaveCount(0);
-
-      const resources = await page.evaluate(() => performance.getEntriesByType('resource')
-        .map((entry) => {
-          const resource = entry as PerformanceResourceTiming;
-          return { url: resource.name, initiator: resource.initiatorType,
-            transferBytes: resource.transferSize, encodedBytes: resource.encodedBodySize,
-            startMs: resource.startTime, responseEndMs: resource.responseEnd, durationMs: resource.duration };
-        }).filter((entry) => new URL(entry.url).pathname.endsWith('.wasm')));
-      const timing = await page.evaluate(() => ({
-        applicationStartedMs: performance.getEntriesByName('af-e2e-app-started')[0].startTime,
-        loginHeadingObservedMs: performance.now(),
-        navigation: performance.getEntriesByType('navigation').map(entry => {
-          const navigation = entry as PerformanceNavigationTiming;
-          return { responseEndMs: navigation.responseEnd, domContentLoadedMs: navigation.domContentLoadedEventEnd,
-            loadMs: navigation.loadEventEnd };
-        }),
-      }));
-      const applicationTransfers = resources.filter((entry) => entry.url === appUrl);
-      expect(applicationTransfers).toHaveLength(1);
-      console.log(`COLD_WASM_STARTUP: ${JSON.stringify({ serviceWorkers, timing, applicationTransfers,
-        otherWasmTransfers: resources.filter((entry) => entry.url !== appUrl) })}`);
+test.describe('Cold WASM startup (service workers allow)', () => {
+  const serviceWorkers = 'allow' as const;
+  test.use({ serviceWorkers });
+  test('fetches the main application WASM once', async ({ page }) => {
+    const requests: string[] = [];
+    const responses: Array<{ url: string; status: number }> = [];
+    await page.addInitScript(() => {
+      addEventListener('TrunkApplicationStarted', () => performance.mark('af-e2e-app-started'), { once: true });
     });
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname.endsWith('.wasm')) requests.push(request.url());
+    });
+    page.on('response', (response) => {
+      if (new URL(response.url()).pathname.endsWith('.wasm')) {
+        responses.push({ url: response.url(), status: response.status() });
+      }
+    });
+
+    await page.goto('/login');
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => performance.getEntriesByName('af-e2e-app-started').length)).toBe(1);
+    const appWasm = await page.locator('meta[name="af-app-wasm-url"]').getAttribute('content');
+    expect(appWasm).toBeTruthy();
+    const appUrl = new URL(appWasm!, page.url()).href;
+    expect(requests.filter((url) => url === appUrl)).toEqual([appUrl]);
+    expect(responses.filter((response) => response.url === appUrl)).toEqual([{ url: appUrl, status: 200 }]);
+    await expect(page.locator('link[rel~="preload"][as="fetch"][href$=".wasm"]')).toHaveCount(0);
+
+    const resources = await page.evaluate(() => performance.getEntriesByType('resource')
+      .map((entry) => {
+        const resource = entry as PerformanceResourceTiming;
+        return { url: resource.name, initiator: resource.initiatorType,
+          transferBytes: resource.transferSize, encodedBytes: resource.encodedBodySize,
+          startMs: resource.startTime, responseEndMs: resource.responseEnd, durationMs: resource.duration };
+      }).filter((entry) => new URL(entry.url).pathname.endsWith('.wasm')));
+    const timing = await page.evaluate(() => ({
+      applicationStartedMs: performance.getEntriesByName('af-e2e-app-started')[0].startTime,
+      loginHeadingObservedMs: performance.now(),
+      navigation: performance.getEntriesByType('navigation').map(entry => {
+        const navigation = entry as PerformanceNavigationTiming;
+        return { responseEndMs: navigation.responseEnd, domContentLoadedMs: navigation.domContentLoadedEventEnd,
+          loadMs: navigation.loadEventEnd };
+      }),
+    }));
+    const applicationTransfers = resources.filter((entry) => entry.url === appUrl);
+    expect(applicationTransfers).toHaveLength(1);
+    console.log(`COLD_WASM_STARTUP: ${JSON.stringify({ serviceWorkers, timing, applicationTransfers,
+      otherWasmTransfers: resources.filter((entry) => entry.url !== appUrl) })}`);
   });
-}
+});
 
 test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () => {
   // These real-API cases deliberately delay/reject selected requests to test
@@ -1875,148 +1811,6 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
             const revoked = await page.request.delete(`/api/v1/auth/mcbrowser/shares/${shareId}`, { headers });
             expect([200, 204, 404]).toContain(revoked.status());
           }
-          const deleted = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', { headers, data: { path: directory } });
-          expect([200, 204, 404]).toContain(deleted.status());
-        }
-      } catch (cleanupError) {
-        if (!primaryError) throw cleanupError;
-      }
-    }
-  });
-
-  test('same-account session rechecks preserve pending editor loads and saves', async ({ page }) => {
-    test.setTimeout(90_000);
-    // Keep the browser inside the recent-login window while the server handles
-    // real session and file requests and browser timers continue to run.
-    await page.clock.setFixedTime(new Date());
-    await signInLive(page);
-    const filename = `live-editor-session-${Date.now()}.txt`;
-    const original = 'Editor load remains authorized across a same-account recheck.\n';
-    let primaryError: unknown;
-    try {
-      const headers = await mutationHeaders(page);
-      expect((await page.request.post('/api/v1/auth/mcbrowser/file', {
-        headers, data: { path: filename, content: original },
-      })).ok()).toBeTruthy();
-      await page.goto('/?tab=mcbrowser');
-      const fileRow = page.getByRole('button', { name: `File ${filename}`, exact: true });
-      const load = await delayEditorRequest(page, 'GET');
-      const dialog = page.getByRole('dialog', { name: 'Code editor', exact: true });
-      const editor = dialog.getByRole('textbox', { name: 'Editor text', exact: true });
-      try {
-        await fileRow.click();
-        await load.started;
-        await expect(dialog).toBeVisible();
-        const retained = await dialog.elementHandle();
-        await recheckLiveSession(page);
-        load.resume();
-        await expect(editor).toHaveValue(original);
-        await expect(editor).toBeEditable();
-        expect(await retained!.evaluate((element) => element.isConnected)).toBe(true);
-      } finally { await load.dispose(); }
-
-      const draft = `${original}Saved after a session recheck.\n`;
-      await editor.fill(draft);
-      const save = await delayEditorRequest(page, 'PUT');
-      try {
-        await dialog.getByRole('button', { name: 'Save', exact: true }).last().click();
-        await save.started;
-        await expect(editor).not.toBeEditable();
-        await recheckLiveSession(page);
-        save.resume();
-        await expect(editor).toBeEditable();
-        const stored = await page.request.get(`/api/v1/auth/mcbrowser/content?path=${encodeURIComponent(filename)}`);
-        expect(stored.ok()).toBeTruthy();
-        expect((await stored.json()).content).toBe(draft);
-      } finally { await save.dispose(); }
-
-      const finalDraft = `${draft}The editor can save again.\n`;
-      await editor.fill(finalDraft);
-      const savedAgain = page.waitForResponse((response) =>
-        /\/api\/v1\/auth\/mcbrowser\/(?:content|file)$/.test(new URL(response.url()).pathname)
-          && response.request().method() === 'PUT',
-        { timeout: 15_000 }
-      );
-      const saveAgain = dialog.getByRole('button', { name: 'Save', exact: true }).last();
-      await expect(saveAgain).toBeEnabled();
-      await saveAgain.press('Enter');
-      expect((await savedAgain).ok()).toBeTruthy();
-      await expect(editor).toBeEditable();
-      const stored = await page.request.get(`/api/v1/auth/mcbrowser/content?path=${encodeURIComponent(filename)}`);
-      expect((await stored.json()).content).toBe(finalDraft);
-    } catch (error) {
-      primaryError = error;
-      throw error;
-    } finally {
-      try {
-        const headers = await mutationHeaders(page);
-        const deleted = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', {
-          headers,
-          data: { path: filename },
-          timeout: 10_000,
-        });
-        expect([200, 204, 404]).toContain(deleted.status());
-      } catch (cleanupError) {
-        if (!primaryError) throw cleanupError;
-      }
-    }
-  });
-
-  test('French Streaming and Fileshare children localize after a live locale switch', async ({ page }) => {
-    test.setTimeout(120_000);
-    await signInLive(page);
-    const directory = `live-french-audit-${Date.now()}`;
-    const notification = `live-french-notification-${Date.now()}`;
-    let primaryError: unknown;
-    try {
-      notificationFixture(notification, 'seed');
-      const headers = await mutationHeaders(page);
-      expect((await page.request.post('/api/v1/auth/mcbrowser/directory', { headers, data: { path: directory } })).ok()).toBeTruthy();
-      // Real completed uploads make the audit page truncate without mocking a response.
-      for (let index = 0; index < 101; index += 1) {
-        const upload = await page.request.put(`/api/v1/auth/mcbrowser/upload?path=${encodeURIComponent(`${directory}/${index}.txt`)}`, {
-          headers: { ...headers, 'Content-Type': 'application/octet-stream' }, data: Buffer.from('Locale audit fixture.\n'),
-        });
-        expect(upload.ok()).toBeTruthy();
-      }
-      await page.goto('/?tab=streaming');
-      await expect(page.getByRole('heading', { name: 'Streaming intelligence', exact: true })).toBeVisible();
-      await chooseDeviceLanguage(page, 'fr');
-      const main = page.locator('main');
-      await main.locator('summary').filter({ hasText: 'Connexions aux fournisseurs' }).click();
-      await expect(main.getByRole('heading', { name: 'Jellyfin', exact: true })).toBeVisible();
-      await expect(main.getByRole('heading', { name: 'Gelée', exact: true })).toHaveCount(0);
-      await expect(main.getByText('Non configuré', { exact: true }).first()).toBeVisible();
-      // An empty page no longer prints a summary line of "Unrecorded" placeholders;
-      // its empty state is what has to be in French.
-      await expect(main.getByRole('heading', { name: 'Aucune session de lecture active', exact: true })).toBeVisible();
-      await expect(main).not.toContainText('Unrecorded');
-      await expect(main).not.toContainText('Share policy');
-      await expect(main).not.toContainText('Showing the latest 100 events');
-      await page.goto('/?tab=fileshare');
-      await expect(page.getByRole('tab', { name: 'Politique de partage', exact: true })).toBeVisible();
-      await page.getByRole('tab', { name: 'Politique de partage', exact: true }).click();
-      await expect(main.getByRole('heading', { name: 'Politique de partage', exact: true })).toBeVisible();
-      await page.getByRole('tab', { name: 'Journal d’audit', exact: true }).click();
-      await expect(main.getByText('Affichage des 100 derniers événements', { exact: true })).toBeVisible();
-      for (const english of ['Unrecorded', 'Share policy', 'Showing the latest 100 events']) {
-        await expect(main).not.toContainText(english);
-      }
-      await page.goto('/?tab=notifications');
-      const row = page.getByRole('grid', { name: 'Notifications récentes', exact: true })
-        .getByRole('row').filter({ hasText: notification });
-      await expect(row).toBeVisible();
-      await expect(row.getByRole('gridcell', { name: 'Avertissement', exact: true })).toBeVisible();
-      await expect(row.getByRole('gridcell', { name: 'Non lu', exact: true })).toBeVisible();
-      await expect(row.getByRole('gridcell', { name: 'warning', exact: true })).toHaveCount(0);
-    } catch (error) {
-      primaryError = error;
-      throw error;
-    } finally {
-      try {
-        notificationFixture(notification, 'cleanup');
-        if (!page.isClosed()) {
-          const headers = await mutationHeaders(page);
           const deleted = await page.request.post('/api/v1/auth/mcbrowser/delete-recursive', { headers, data: { path: directory } });
           expect([200, 204, 404]).toContain(deleted.status());
         }

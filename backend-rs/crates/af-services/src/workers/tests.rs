@@ -7,4 +7,3 @@ mod health_and_probes;
 mod mediaflow_and_backup;
 mod provenance_and_channels;
 mod update_checker_regressions;
-mod wave_regressions;

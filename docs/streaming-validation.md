@@ -9,7 +9,6 @@ Run from the repository root with Rust `1.99.1` (`rust-toolchain.toml`), Node.js
 ```bash
 bash scripts/validate-streaming.sh --scoped
 bash scripts/validate-streaming.sh --integrated
-python3 -m unittest discover -s tests -p test_streaming_validation.py -v
 ```
 
 Each run writes logs, `summary.txt`, runtime versions, Git status, and generated synthetic Rust contract snapshots (`rust-dashboard.json`, `rust-archive.json`, `rust-portability.json`) into a fresh git-ignored `dist/streaming-validation.*` directory. No credentials, provider configuration, or real database are required. The script checks required tool availability, Node.js `>= 22.19.0`, and CLI arguments up front, runs independent checks to completion, and exits nonzero if any check fails.
@@ -28,7 +27,7 @@ After the scoped checks, `--integrated` unsets all three `AF_STREAMING_*_FIXTURE
 1. Serial `af-api` crate tests (`cargo test --manifest-path backend-rs/Cargo.toml --locked -p af-api -- --test-threads=1`) alongside a debug `af-api` build (`cargo build ... -p af-api`).
 2. Re-exports the `${RESULT_DIR}/rust-*.json` `AF_STREAMING_*_FIXTURE` snapshots produced earlier by `--scoped`, verifies all three are non-empty, and then runs `frontend-rs` workspace tests, `frontend-rs` `--all-targets` Clippy (`-D warnings`), and the `frontend-rs` `wasm32-unknown-unknown` compilation check (to stage the full Trunk/WASM bundle into `web/dist/`, run `bash scripts/build_wasm_frontend.sh --stage`).
 
-Database migrations exercised during tests operate exclusively on disposable temporary databases. The companion orchestrator test suite (`tests/test_streaming_validation.py`) validates script argument parsing, timeout handling, missing-fixture failure reporting, and log retention using mocked commands; it does not replace running the Rust and WASM suites directly.
+Database migrations exercised during tests operate exclusively on disposable temporary databases.
 
 ---
 

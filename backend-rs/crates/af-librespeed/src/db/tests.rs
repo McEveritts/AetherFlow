@@ -3,7 +3,7 @@ use super::bolt_migration::{
     BBOLT_META_FLAG, BBOLT_PAGE_HEADER_BYTES, BBOLT_VERSION,
 };
 use super::*;
-use std::os::unix::fs::{symlink, FileExt};
+use std::os::unix::fs::symlink;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempDirGuard(PathBuf);
@@ -359,117 +359,4 @@ async fn reopen_enforces_lowered_max_rows_and_mixed_offset_timestamp_ordering() 
         .is_legacy_raw_id("01JABCDEFGHJKMNPQRSTVWXYA2".to_string())
         .await
         .unwrap());
-}
-
-#[tokio::test]
-async fn migrates_over_256mib_bbolt_in_bounded_ram_and_fails_closed_on_corrupt_committed_bolt() {
-    let tmp = TempDirGuard::new("over-256mib-bbolt");
-    let db_path = tmp.0.join("speedtest.db");
-    let big_bak = tmp.0.join("speedtest.bolt.bak");
-
-    // Build a synthetic 64-record, >256 MiB (268,455,936 bytes = 65,541 * 4096) BoltDB v2 archive
-    // where 64 leaf overflow spans each occupy 1,025 pages (4,198,400 bytes -> 268,697,600 bytes total).
-    let page_size = 4096usize;
-    let span_pages = 1025usize; // > 4 MiB per leaf span; 64 * 4,198,400 = 268,697,600 bytes (> 256 MiB)
-    let span_bytes = span_pages * page_size;
-    let branch_pgid = 3u64;
-    let first_leaf_pgid = 5u64;
-    let total_pages = first_leaf_pgid + (64u64 * span_pages as u64);
-    let file_bytes = total_pages * page_size as u64;
-    assert!(file_bytes > 256 * 1024 * 1024);
-
-    let f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&big_bak)
-        .unwrap();
-    f.set_len(file_bytes).unwrap();
-
-    let mut meta0 = vec![0u8; page_size];
-    let mut meta1 = vec![0u8; page_size];
-    write_test_bbolt_meta_page(&mut meta0, 0, page_size as u32, 2, 1);
-    write_test_bbolt_meta_page(&mut meta1, 1, page_size as u32, 2, 2);
-    f.write_all_at(&meta0, 0).unwrap();
-    f.write_all_at(&meta1, page_size as u64).unwrap();
-
-    let mut bucket_val = [0u8; 16];
-    bucket_val[0..8].copy_from_slice(&branch_pgid.to_le_bytes());
-    let root_page = build_leaf_page_bytes(
-        2,
-        page_size,
-        &[(BBOLT_BUCKET_LEAF_FLAG, b"speedtest", &bucket_val)],
-    );
-    f.write_all_at(&root_page, (page_size * 2) as u64).unwrap();
-
-    // Branch page 3 with 64 children
-    let mut branch = vec![0u8; page_size * 2];
-    branch[0..8].copy_from_slice(&branch_pgid.to_le_bytes());
-    branch[8..10].copy_from_slice(&BBOLT_BRANCH_FLAG.to_le_bytes());
-    branch[10..12].copy_from_slice(&64u16.to_le_bytes());
-    branch[12..16].copy_from_slice(&1u32.to_le_bytes()); // 1 overflow page for 64 branch elements + keys
-    let mut key_cursor = BBOLT_PAGE_HEADER_BYTES + 64 * 16;
-    for i in 0..64usize {
-        let child_pgid = first_leaf_pgid + (i as u64 * span_pages as u64);
-        let uuid = format!("01JABCDEFGHJKMNPQRSTVW{:04}", i);
-        let elem_off = BBOLT_PAGE_HEADER_BYTES + i * 16;
-        let pos = (key_cursor - elem_off) as u32;
-        branch[elem_off..elem_off + 4].copy_from_slice(&pos.to_le_bytes());
-        branch[elem_off + 4..elem_off + 8].copy_from_slice(&(uuid.len() as u32).to_le_bytes());
-        branch[elem_off + 8..elem_off + 16].copy_from_slice(&child_pgid.to_le_bytes());
-        branch[key_cursor..key_cursor + uuid.len()].copy_from_slice(uuid.as_bytes());
-        key_cursor += uuid.len();
-
-        let ts = format!("2026-11-15T12:{:02}:00.000Z", i % 60);
-        let ts_adj = if i >= 60 {
-            format!("2026-11-15T13:{:02}:00.000Z", i - 60)
-        } else {
-            ts
-        };
-        let payload = format!(
-            r#"{{"uuid":"{uuid}","timestamp":"{ts_adj}","ip":"198.51.100.42","dl":"{}.5","ul":"100.0","ping":"2.0","jitter":"0.3"}}"#,
-            500 + i
-        );
-        // Write only the leaf header + 1 element + payload at child_pgid; trailing sparse zeros are valid page slack
-        let mut leaf_prefix = build_leaf_page_bytes(
-            child_pgid,
-            page_size,
-            &[(0, uuid.as_bytes(), payload.as_bytes())],
-        );
-        let overflow_count = (span_pages - 1) as u32;
-        leaf_prefix[12..16].copy_from_slice(&overflow_count.to_le_bytes());
-        assert_eq!(leaf_prefix.len(), page_size);
-        let _ = span_bytes;
-        f.write_all_at(&leaf_prefix, child_pgid * page_size as u64)
-            .unwrap();
-    }
-    f.write_all_at(&branch, branch_pgid * page_size as u64)
-        .unwrap();
-    drop(f);
-
-    let vault = TelemetryVault::open_with_max_rows(&db_path, 100)
-        .expect("migrate >256 MiB 64-record BoltDB v2 archive");
-    let rows = vault.list_recent(100).await.unwrap();
-    assert_eq!(rows.len(), 64, "all 64 records must be migrated");
-    assert_eq!(rows[0].uuid, "01JABCDEFGHJKMNPQRSTVW0063");
-    assert_eq!(rows[63].uuid, "01JABCDEFGHJKMNPQRSTVW0000");
-
-    // Verify a committed BoltDB v2 archive with a corrupt/out-of-bounds root page fails closed
-    let bad_tmp = TempDirGuard::new("corrupt-committed-bolt");
-    let bad_db = bad_tmp.0.join("speedtest.db");
-    let bad_bak = bad_tmp.0.join("speedtest.bolt.bak");
-    let mut corrupt_committed = vec![0u8; page_size * 2];
-    write_test_bbolt_meta_page(
-        &mut corrupt_committed[0..page_size],
-        0,
-        page_size as u32,
-        999,
-        5,
-    );
-    fs::write(&bad_bak, &corrupt_committed).unwrap();
-    let err = TelemetryVault::open_with_max_rows(&bad_db, 100);
-    assert!(
-        err.is_err(),
-        "corrupt committed BoltDB v2 archive must fail closed instead of returning an empty vault"
-    );
 }

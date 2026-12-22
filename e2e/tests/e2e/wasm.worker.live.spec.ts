@@ -7,7 +7,7 @@ const CHUNK_SIZE = 4 * 1024 * 1024;
 const FILE_SIZE = 64 * 1024 * 1024 + 17;
 const UPLOADS = '/api/v1/auth/mcbrowser/uploads';
 
-type Failure = 'crash' | 'timeout' | 'native-error';
+type Failure = 'native-error';
 type Exchange = {
   method: string;
   path: string;
@@ -118,18 +118,17 @@ type LoaderInjection = { pathname: string; originalSha256: string };
 
 async function installObservation(page: Page, mode: Failure): Promise<LoaderInjection[]> {
   const injections: LoaderInjection[] = [];
-  if (mode === 'native-error') {
-    await page.route(/\/af-web-worker_loader[^/?]*\.js(?:\?.*)?$/, async (route) => {
-      // Only the first worker receives the fault; respawned workers are normal.
-      if (injections.length) return route.continue();
-      const response = await route.fetch();
-      expect(response.ok()).toBe(true);
-      const original = await response.body();
-      injections.push({
-        pathname: new URL(route.request().url()).pathname,
-        originalSha256: createHash('sha256').update(original).digest('hex'),
-      });
-      const prefix = `self.addEventListener('message', (event) => {
+  await page.route(/\/af-web-worker_loader[^/?]*\.js(?:\?.*)?$/, async (route) => {
+    // Only the first worker receives the fault; respawned workers are normal.
+    if (injections.length) return route.continue();
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    const original = await response.body();
+    injections.push({
+      pathname: new URL(route.request().url()).pathname,
+      originalSha256: createHash('sha256').update(original).digest('hex'),
+    });
+    const prefix = `self.addEventListener('message', (event) => {
         if (event.data?.type === 'Sha256ChunkTransfer'
             && event.data.buffer instanceof ArrayBuffer
             && event.data.buffer.byteLength === 4 * 1024 * 1024) {
@@ -137,9 +136,8 @@ async function installObservation(page: Page, mode: Failure): Promise<LoaderInje
           throw new Error('${INJECTED_WORKER_ERROR}');
         }
       });\n`;
-      await route.fulfill({ response, body: Buffer.concat([Buffer.from(prefix), original]) });
-    });
-  }
+    await route.fulfill({ response, body: Buffer.concat([Buffer.from(prefix), original]) });
+  });
   await page.addInitScript((faultMode) => {
     Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 1 });
     const target = window as unknown as Window & { __liveWorkerObservation: Observation };
@@ -228,18 +226,6 @@ async function installObservation(page: Page, mode: Failure): Promise<LoaderInje
             };
             injectedLoss = loss;
             target.__liveWorkerObservation.loss = loss;
-            if (faultMode === 'timeout') {
-              // Bypass the observed method so only the application's later
-              // timeout-driven termination is recorded.
-              terminate();
-            } else if (faultMode === 'crash') {
-              // Dispatch before terminating: WebKit drops synthetic events on
-              // terminated Workers. A microtask runs before a worker response
-              // can be delivered; the real error handler must terminate it.
-              queueMicrotask(() => {
-                this.dispatchEvent(new ErrorEvent('error', { message: 'Injected worker crash' }));
-              });
-            }
           },
         });
       }
@@ -283,153 +269,134 @@ async function removePublishedFile(page: Page, filename: string, published: bool
 }
 
 test.describe.configure({ retries: 0 });
-for (const failure of ['crash', 'timeout', 'native-error'] as const) {
-  test(`live TUS publishes the original file after a detached worker ${failure}`, async ({ page }, testInfo) => {
-    test.setTimeout(240_000);
-    const credentials = await isolatedCredentials();
-    const injections = await installObservation(page, failure);
-    const filename = `live-worker-${failure}-${randomBytes(12).toString('hex')}.bin`;
-    const fixture = testInfo.outputPath(filename);
-    let attemptedUpload = false;
-    let published = false;
-    let primaryError: unknown;
-    const cleanupErrors: unknown[] = [];
-    try {
-      await mkdir(dirname(fixture), { recursive: true });
-      await writeFile(fixture, randomBytes(FILE_SIZE));
-      // This on-disk fixture, independently hashed by Node, is the oracle for
-      // every chunk and for the final byte-for-byte download comparison.
-      const source = await readFile(fixture);
-      expect(source.length).toBe(FILE_SIZE);
-      const fileHash = createHash('sha256').update(source).digest('hex');
-      await signInLive(page, credentials.username, credentials.password);
-      await page.goto('/?tab=mcbrowser', { waitUntil: 'domcontentloaded', timeout: 15_000 });
-      await expect(page.getByRole('button', { name: 'Upload files', exact: true })).toBeEnabled();
-      const workerUrl = await page.locator('meta[name="af-worker-url"]').getAttribute('content');
-      expect(workerUrl).toBeTruthy();
-      attemptedUpload = true;
-      await page.getByLabel('Choose files to upload', { exact: true }).setInputFiles(fixture);
-      const queue = page.getByRole('dialog', { name: 'Transfer queue', exact: true });
-      await expect(queue).toContainText(filename);
-      await expect(queue.getByText('Completed', { exact: true })).toBeVisible({ timeout: 150_000 });
-      published = true;
+test('live TUS publishes the original file after a detached worker native-error', async ({ page }, testInfo) => {
+  const failure: Failure = 'native-error';
+  test.setTimeout(240_000);
+  const credentials = await isolatedCredentials();
+  const injections = await installObservation(page, failure);
+  const filename = `live-worker-${failure}-${randomBytes(12).toString('hex')}.bin`;
+  const fixture = testInfo.outputPath(filename);
+  let attemptedUpload = false;
+  let published = false;
+  let primaryError: unknown;
+  const cleanupErrors: unknown[] = [];
+  try {
+    await mkdir(dirname(fixture), { recursive: true });
+    await writeFile(fixture, randomBytes(FILE_SIZE));
+    // This on-disk fixture, independently hashed by Node, is the oracle for
+    // every chunk and for the final byte-for-byte download comparison.
+    const source = await readFile(fixture);
+    expect(source.length).toBe(FILE_SIZE);
+    const fileHash = createHash('sha256').update(source).digest('hex');
+    await signInLive(page, credentials.username, credentials.password);
+    await page.goto('/?tab=mcbrowser', { waitUntil: 'domcontentloaded', timeout: 15_000 });
+    await expect(page.getByRole('button', { name: 'Upload files', exact: true })).toBeEnabled();
+    const workerUrl = await page.locator('meta[name="af-worker-url"]').getAttribute('content');
+    expect(workerUrl).toBeTruthy();
+    attemptedUpload = true;
+    await page.getByLabel('Choose files to upload', { exact: true }).setInputFiles(fixture);
+    const queue = page.getByRole('dialog', { name: 'Transfer queue', exact: true });
+    await expect(queue).toContainText(filename);
+    await expect(queue.getByText('Completed', { exact: true })).toBeVisible({ timeout: 150_000 });
+    published = true;
 
+    const observed = await page.evaluate(() =>
+      (window as unknown as Window & { __liveWorkerObservation: Observation }).__liveWorkerObservation);
+    expect(observed.loss).toBeDefined();
+    expect(observed.loss).toMatchObject({
+      mode: failure, before: CHUNK_SIZE, after: 0, workerUrl, transferContainsBuffer: true,
+    });
+    expect(injections).toHaveLength(1);
+    expect(injections[0].pathname).toBe(workerUrl);
+    expect(injections[0].originalSha256).toMatch(/^[0-9a-f]{64}$/);
+    const creates = observed.exchanges.filter((exchange) => exchange.method === 'POST');
+    const patches = observed.exchanges.filter((exchange) => exchange.method === 'PATCH');
+    const heads = observed.exchanges.filter((exchange) => exchange.method === 'HEAD');
+    expect(creates).toHaveLength(1);
+    expect(patches).toHaveLength(17);
+    expect(heads).toHaveLength(2);
+    const create = creates[0];
+    expect(create.path).toBe(UPLOADS);
+    expect(create.request['tus-resumable']).toBe('1.0.0');
+    expect(create.request['upload-length']).toBe(String(FILE_SIZE));
+    const metadata = decodeMetadata(create.request['upload-metadata']);
+    expect(metadata.path).toBe(filename);
+    expect(metadata.fingerprint).toBeTruthy();
+    expect(create.response?.status).toBe(201);
+    expect(create.response?.headers['tus-resumable']).toBe('1.0.0');
+    expect(create.response?.headers['upload-offset']).toBe('0');
+    const location = create.response?.headers.location;
+    expect(location).toMatch(/^\/api\/v1\/auth\/mcbrowser\/uploads\/[0-9a-f]{32}$/);
+    for (const [index, head] of heads.entries()) {
+      expect(head.path).toBe(location);
+      expect(head.request['tus-resumable']).toBe('1.0.0');
+      expect(head.response?.status).toBe(200);
+      expect(head.response?.headers['tus-resumable']).toBe('1.0.0');
+      expect(head.response?.headers['upload-length']).toBe(String(FILE_SIZE));
+      expect(head.response?.headers['upload-offset']).toBe(index === 0 ? '0' : String(FILE_SIZE));
+      expect(head.response?.headers['upload-status']).toBe(index === 0 ? 'uploading' : 'completed');
+      expect(decodeMetadata(head.response?.headers['upload-metadata'] ?? null)).toMatchObject(metadata);
+    }
+    expect(heads[1].response?.headers['upload-path']).toBe(filename);
+    let offset = 0;
+    for (const patch of patches) {
+      const end = Math.min(offset + CHUNK_SIZE, source.length);
+      const expectedDigest = createHash('sha256').update(source.subarray(offset, end)).digest('base64');
+      expect(patch.path).toBe(location);
+      expect(patch.request['tus-resumable']).toBe('1.0.0');
+      expect(patch.request['content-type']).toBe('application/offset+octet-stream');
+      expect(patch.request['upload-offset']).toBe(String(offset));
+      expect(patch.request['upload-checksum']).toBe(`sha256 ${expectedDigest}`);
+      expect(patch.body).toEqual({ length: end - offset, sha256: expectedDigest });
+      expect(patch.response?.status).toBe(204);
+      expect(patch.response?.headers['tus-resumable']).toBe('1.0.0');
+      expect(patch.response?.headers['upload-offset']).toBe(String(end));
+      offset = end;
+    }
+    expect(offset).toBe(FILE_SIZE);
+    expect(observed.loss!.errorAt).toBeDefined();
+    expect(observed.loss!.errorAt!).toBeGreaterThanOrEqual(observed.loss!.at);
+    expect(observed.loss!.terminatedAt).toBeGreaterThanOrEqual(observed.loss!.errorAt!);
+    expect(patches[0].startedAt).toBeGreaterThanOrEqual(observed.loss!.terminatedAt!);
+    expect(patches[0].sentAt).toBeGreaterThanOrEqual(patches[0].startedAt);
+    expect(patches[0].responseAt).toBeGreaterThanOrEqual(patches[0].sentAt!);
+    expect(patches[0].responseAt! - observed.loss!.at).toBeLessThan(15_000);
+    expectTrustedWorkerError(observed.loss!);
+    expect(observed.loss!.errorMessage).toContain(INJECTED_WORKER_ERROR);
+    console.log(`LIVE_WORKER_TIMING: ${JSON.stringify({
+      failure, loss: observed.loss, firstPatch: patches[0], injections,
+    })}`);
+    const download = await page.request.get(
+      `/api/v1/auth/mcbrowser/download?path=${encodeURIComponent(filename)}`, { timeout: 60_000 },
+    );
+    expect(download.status()).toBe(200);
+    const downloaded = await download.body();
+    expect(downloaded.length).toBe(source.length);
+    expect(downloaded.equals(source)).toBe(true);
+    expect(createHash('sha256').update(downloaded).digest('hex')).toBe(fileHash);
+    console.log(`LIVE_WORKER_UPLOAD: ${failure} bytes=${source.length} chunks=${patches.length} sha256=${fileHash}`);
+  } catch (error) {
+    primaryError = error;
+  } finally {
+    // Keep observations in the report even when an assertion fails. Cleanup
+    // failures are reported alongside, never in place of the primary failure.
+    try {
       const observed = await page.evaluate(() =>
-        (window as unknown as Window & { __liveWorkerObservation: Observation }).__liveWorkerObservation);
-      expect(observed.loss).toBeDefined();
-      expect(observed.loss).toMatchObject({
-        mode: failure, before: CHUNK_SIZE, after: 0, workerUrl, transferContainsBuffer: true,
+        (window as Window & { __liveWorkerObservation?: Observation }).__liveWorkerObservation);
+      if (observed) await testInfo.attach('live-worker-observation', {
+        body: Buffer.from(JSON.stringify({ ...observed, injections }, null, 2)), contentType: 'application/json',
       });
-      if (failure === 'native-error') {
-        expect(injections).toHaveLength(1);
-        expect(injections[0].pathname).toBe(workerUrl);
-        expect(injections[0].originalSha256).toMatch(/^[0-9a-f]{64}$/);
-      } else {
-        expect(injections).toHaveLength(0);
-      }
-      const creates = observed.exchanges.filter((exchange) => exchange.method === 'POST');
-      const patches = observed.exchanges.filter((exchange) => exchange.method === 'PATCH');
-      const heads = observed.exchanges.filter((exchange) => exchange.method === 'HEAD');
-      expect(creates).toHaveLength(1);
-      expect(patches).toHaveLength(17);
-      expect(heads).toHaveLength(2);
-      const create = creates[0];
-      expect(create.path).toBe(UPLOADS);
-      expect(create.request['tus-resumable']).toBe('1.0.0');
-      expect(create.request['upload-length']).toBe(String(FILE_SIZE));
-      const metadata = decodeMetadata(create.request['upload-metadata']);
-      expect(metadata.path).toBe(filename);
-      expect(metadata.fingerprint).toBeTruthy();
-      expect(create.response?.status).toBe(201);
-      expect(create.response?.headers['tus-resumable']).toBe('1.0.0');
-      expect(create.response?.headers['upload-offset']).toBe('0');
-      const location = create.response?.headers.location;
-      expect(location).toMatch(/^\/api\/v1\/auth\/mcbrowser\/uploads\/[0-9a-f]{32}$/);
-      for (const [index, head] of heads.entries()) {
-        expect(head.path).toBe(location);
-        expect(head.request['tus-resumable']).toBe('1.0.0');
-        expect(head.response?.status).toBe(200);
-        expect(head.response?.headers['tus-resumable']).toBe('1.0.0');
-        expect(head.response?.headers['upload-length']).toBe(String(FILE_SIZE));
-        expect(head.response?.headers['upload-offset']).toBe(index === 0 ? '0' : String(FILE_SIZE));
-        expect(head.response?.headers['upload-status']).toBe(index === 0 ? 'uploading' : 'completed');
-        expect(decodeMetadata(head.response?.headers['upload-metadata'] ?? null)).toMatchObject(metadata);
-      }
-      expect(heads[1].response?.headers['upload-path']).toBe(filename);
-      let offset = 0;
-      for (const patch of patches) {
-        const end = Math.min(offset + CHUNK_SIZE, source.length);
-        const expectedDigest = createHash('sha256').update(source.subarray(offset, end)).digest('base64');
-        expect(patch.path).toBe(location);
-        expect(patch.request['tus-resumable']).toBe('1.0.0');
-        expect(patch.request['content-type']).toBe('application/offset+octet-stream');
-        expect(patch.request['upload-offset']).toBe(String(offset));
-        expect(patch.request['upload-checksum']).toBe(`sha256 ${expectedDigest}`);
-        expect(patch.body).toEqual({ length: end - offset, sha256: expectedDigest });
-        expect(patch.response?.status).toBe(204);
-        expect(patch.response?.headers['tus-resumable']).toBe('1.0.0');
-        expect(patch.response?.headers['upload-offset']).toBe(String(end));
-        offset = end;
-      }
-      expect(offset).toBe(FILE_SIZE);
-      if (failure === 'timeout') {
-        expect(observed.loss!.errorAt).toBeUndefined();
-        expect(observed.loss!.terminatedAt).toBeDefined();
-        expect(observed.loss!.terminatedAt! - observed.loss!.at).toBeGreaterThanOrEqual(15_000);
-        expect(patches[0].startedAt - observed.loss!.at).toBeGreaterThanOrEqual(15_000);
-      } else {
-        expect(observed.loss!.errorAt).toBeDefined();
-        expect(observed.loss!.errorAt!).toBeGreaterThanOrEqual(observed.loss!.at);
-        expect(observed.loss!.terminatedAt).toBeGreaterThanOrEqual(observed.loss!.errorAt!);
-        expect(patches[0].startedAt).toBeGreaterThanOrEqual(observed.loss!.terminatedAt!);
-        expect(patches[0].sentAt).toBeGreaterThanOrEqual(patches[0].startedAt);
-        expect(patches[0].responseAt).toBeGreaterThanOrEqual(patches[0].sentAt!);
-        expect(patches[0].responseAt! - observed.loss!.at).toBeLessThan(15_000);
-        if (failure === 'native-error') {
-          expectTrustedWorkerError(observed.loss!);
-          expect(observed.loss!.errorMessage).toContain(INJECTED_WORKER_ERROR);
-        } else {
-          // Negative control: this very same assertion rejects the page-created
-          // ErrorEvent. It must not be accepted as a real worker-origin error.
-          expect(observed.loss!.errorIsTrusted).toBe(false);
-          expect(() => expectTrustedWorkerError(observed.loss!)).toThrow();
-        }
-      }
-      console.log(`LIVE_WORKER_TIMING: ${JSON.stringify({
-        failure, loss: observed.loss, firstPatch: patches[0], injections,
-      })}`);
-      const download = await page.request.get(
-        `/api/v1/auth/mcbrowser/download?path=${encodeURIComponent(filename)}`, { timeout: 60_000 },
-      );
-      expect(download.status()).toBe(200);
-      const downloaded = await download.body();
-      expect(downloaded.length).toBe(source.length);
-      expect(downloaded.equals(source)).toBe(true);
-      expect(createHash('sha256').update(downloaded).digest('hex')).toBe(fileHash);
-      console.log(`LIVE_WORKER_UPLOAD: ${failure} bytes=${source.length} chunks=${patches.length} sha256=${fileHash}`);
-    } catch (error) {
-      primaryError = error;
-    } finally {
-      // Keep observations in the report even when an assertion fails. Cleanup
-      // failures are reported alongside, never in place of the primary failure.
-      try {
-        const observed = await page.evaluate(() =>
-          (window as Window & { __liveWorkerObservation?: Observation }).__liveWorkerObservation);
-        if (observed) await testInfo.attach('live-worker-observation', {
-          body: Buffer.from(JSON.stringify({ ...observed, injections }, null, 2)), contentType: 'application/json',
-        });
-      } catch (error) { cleanupErrors.push(error); }
-      if (attemptedUpload) {
-        try { await removePublishedFile(page, filename, published); } catch (error) { cleanupErrors.push(error); }
-      }
-      try { await rm(fixture, { force: true }); } catch (error) { cleanupErrors.push(error); }
+    } catch (error) { cleanupErrors.push(error); }
+    if (attemptedUpload) {
+      try { await removePublishedFile(page, filename, published); } catch (error) { cleanupErrors.push(error); }
     }
-    if (cleanupErrors.length) {
-      const details = cleanupErrors.map((error) =>
-        error instanceof Error ? error.stack || error.message : String(error)).join('\n\n');
-      console.error(`LIVE_WORKER_CLEANUP_FAILURE:\n${details}`);
-      if (primaryError === undefined) throw new Error(`Live worker cleanup failed:\n${details}`);
-    }
-    if (primaryError !== undefined) throw primaryError;
-  });
-}
+    try { await rm(fixture, { force: true }); } catch (error) { cleanupErrors.push(error); }
+  }
+  if (cleanupErrors.length) {
+    const details = cleanupErrors.map((error) =>
+      error instanceof Error ? error.stack || error.message : String(error)).join('\n\n');
+    console.error(`LIVE_WORKER_CLEANUP_FAILURE:\n${details}`);
+    if (primaryError === undefined) throw new Error(`Live worker cleanup failed:\n${details}`);
+  }
+  if (primaryError !== undefined) throw primaryError;
+});

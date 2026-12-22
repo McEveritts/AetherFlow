@@ -911,24 +911,6 @@ fn cleanup_private_stage_dir_with_path(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn cleanup_private_stage_dir(
-    parent_fd: RawFd,
-    stage_name: &OsStr,
-    stage_fd: RawFd,
-    expected_dev: u64,
-    expected_ino: u64,
-) {
-    cleanup_private_stage_dir_with_path(
-        parent_fd,
-        stage_name,
-        stage_fd,
-        expected_dev,
-        expected_ino,
-        None,
-    );
-}
-
 #[derive(Debug)]
 pub enum RuntimeSnapshotEntry {
     Absent {
@@ -1806,7 +1788,7 @@ struct StagedRuntimeItem {
 #[derive(Debug)]
 pub(super) struct CommittedSwap {
     pub(super) target_path: PathBuf,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(super) old_path: Option<PathBuf>,
     pub(super) retained: Vec<PathBuf>,
 }

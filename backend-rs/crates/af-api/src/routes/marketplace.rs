@@ -44,21 +44,17 @@ pub use lifecycle::{target_version_matches, versions_match_target};
 
 pub(crate) use receipts::ReceiptSnapshotEntry;
 #[cfg(test)]
-pub(super) use receipts::{
-    resolve_candidate_receipt_paths, restore_candidate_receipts, snapshot_candidate_receipts,
-};
+pub(super) use receipts::{restore_candidate_receipts, snapshot_candidate_receipts};
 pub use receipts::{sanitize_package_update_record, sanitize_url_or_source_key_for_api};
 
 pub(crate) use rollback::should_rollback_post_certification_failure;
 #[cfg(test)]
 pub(super) use rollback::{
     finalize_post_script_lifecycle_with, handle_post_certification_finalization_failure_ext_with,
-    quiesce_and_restore_candidate_receipts_and_runtime_ext_with,
-    restore_pre_stopped_units_after_installer_failure_with, CANDIDATE_QUIESCE_RECORDER,
+    quiesce_and_restore_candidate_receipts_and_runtime_ext_with, CANDIDATE_QUIESCE_RECORDER,
 };
 #[cfg(test)]
 pub(crate) use rollback::{
-    quiesce_and_restore_candidate_receipts, quiesce_and_restore_candidate_receipts_and_runtime,
     quiesce_and_restore_candidate_receipts_and_runtime_with,
     quiesce_and_restore_candidate_receipts_with,
 };

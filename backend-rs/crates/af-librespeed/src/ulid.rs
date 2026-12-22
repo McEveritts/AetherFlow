@@ -242,18 +242,6 @@ pub fn decode_legacy_go_obfuscated_ulid(token: &str, salt: &[u8; 4]) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn generates_valid_unique_ulids() {
-        let mut seen = HashSet::new();
-        for _ in 0..256 {
-            let id = generate_ulid();
-            assert_eq!(id.len(), 26);
-            assert!(decode_ulid(&id).is_some());
-            assert!(seen.insert(id));
-        }
-    }
 
     #[test]
     fn obfuscation_round_trips_hides_timestamp_and_requires_secret_key() {

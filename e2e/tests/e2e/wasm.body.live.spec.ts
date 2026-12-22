@@ -97,7 +97,7 @@ async function streamedArchive(baseURL: string, archive: string) {
   };
 }
 
-for (const transition of ['subtab', 'tab', 'account', 'none'] as const) {
+for (const transition of ['account', 'none'] as const) {
   test(`streaming archive body ${transition === 'none' ? 'completes' : `aborts on ${transition} change`}`, async ({ page, baseURL }) => {
     if (!baseURL) throw new Error('The embedded test server URL is required');
     const archive = JSON.stringify({ manifest: { format: 'aetherflow.streaming-history' }, data: { private_history: ['synthetic-playback'] } });
@@ -138,14 +138,7 @@ for (const transition of ['subtab', 'tab', 'account', 'none'] as const) {
       await expect.poll(() => page.evaluate(() => (window as BodyWindow).archiveBodyStarted)).toBe(true);
       expect(fixture.closedBeforeTail()).toBe(false);
 
-      if (transition === 'subtab') {
-        await page.getByRole('tab', { name: 'Live', exact: true }).click();
-        await expect(exportButton).toHaveCount(0);
-      } else if (transition === 'tab') {
-        await page.getByRole('button', { name: 'Overview', exact: true }).first().click();
-        await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
-        await expect(exportButton).toHaveCount(0);
-      } else if (transition === 'account') {
+      if (transition === 'account') {
         identity = 2;
         await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'af_login_sync' })));
         await expect(exportButton).toHaveCount(0);

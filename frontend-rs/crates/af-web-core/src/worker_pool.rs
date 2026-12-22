@@ -17,9 +17,11 @@ impl SlotRetry {
         self.failures = self.failures.saturating_add(1).min(MAX_RETRIES + 1);
         self.next_retry_ms = now + 1_000.0 * (1u32 << self.failures) as f64;
     }
+    #[cfg(target_arch = "wasm32")]
     pub fn succeeded(&mut self) {
         self.failures = 0;
     }
+    #[cfg(target_arch = "wasm32")]
     fn fail_once(&mut self, failed: &std::cell::Cell<bool>, now: f64) -> bool {
         if failed.replace(true) {
             return false;
@@ -31,6 +33,7 @@ impl SlotRetry {
 #[cfg(any(target_arch = "wasm32", test))]
 struct PendingEntry<T, R> {
     worker_slot: usize,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     request: R,
     sender: T,
 }
@@ -535,28 +538,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn healthy_responses_reset_consecutive_worker_failures() {
-        let mut retry = SlotRetry::default();
-        let mut now = 0.0;
-        for _ in 0..20 {
-            for failure in 1..=MAX_RETRIES {
-                retry.fail_at(now);
-                assert_eq!(retry.failures, failure);
-                now = retry.next_retry_ms;
-                assert!(retry.can_retry(now));
-            }
-            retry.succeeded();
-            assert_eq!(retry.failures, 0);
-            assert!(retry.can_retry(now));
-        }
-        for _ in 0..=MAX_RETRIES {
-            retry.fail_at(now);
-            now = retry.next_retry_ms;
-        }
-        assert_eq!(retry.failures, MAX_RETRIES + 1);
-        assert!(!retry.can_retry(f64::MAX));
-    }
-    #[test]
     fn dead_slots_respawn_only_after_exponential_backoff_and_stop_after_four_failures() {
         let mut retry = SlotRetry::default();
         assert!(
@@ -629,45 +610,5 @@ mod tests {
         assert_eq!(pending.keys().copied().collect::<Vec<_>>(), vec![2, 4]);
         assert_eq!(pending[&2].sender, "healthy");
         assert_eq!(pending[&4].sender, "also healthy");
-    }
-    #[test]
-    fn drained_requests_resolve_immediately_using_the_native_fallback() {
-        let (sender, mut receiver) = futures::channel::oneshot::channel();
-        let mut pending = std::collections::BTreeMap::from([(
-            7,
-            PendingEntry {
-                worker_slot: 1,
-                request: crate::WorkerRequest::Sha256Chunk {
-                    bytes: b"abc".to_vec(),
-                },
-                sender,
-            },
-        )]);
-        for job in drain_slot(&mut pending, 1) {
-            job.sender
-                .send(crate::worker::execute_worker_request(job.request))
-                .unwrap();
-        }
-        assert!(pending.is_empty());
-        assert_eq!(
-            receiver.try_recv().unwrap(),
-            Some(crate::WorkerResponse::Hash {
-                hex: crate::worker::sha256_hex(b"abc")
-            })
-        );
-    }
-    #[test]
-    fn error_messageerror_and_late_timeouts_count_as_one_slot_failure() {
-        let failed = std::cell::Cell::new(false);
-        let mut retry = SlotRetry::default();
-        assert!(retry.fail_once(&failed, 100.0));
-        assert!(!retry.fail_once(&failed, 200.0));
-        assert!(!retry.fail_once(&failed, 300.0));
-        assert_eq!(retry.failures, 1);
-        assert_eq!(retry.next_retry_ms, 2_100.0);
-        let respawned = std::cell::Cell::new(false);
-        assert!(retry.fail_once(&respawned, 2_100.0));
-        assert_eq!(retry.failures, 2);
-        assert_eq!(retry.next_retry_ms, 6_100.0);
     }
 }

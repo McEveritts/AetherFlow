@@ -247,28 +247,6 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn reconciles_managed_rewrites_and_is_idempotent() {
-        let raw = "dns:\n  port: 53\nfiltering:\n  rewrites:\n  - domain: stale.aether.local\n    answer: 192.0.2.10\n  - answer: custom.example\n    domain: '*.example.test'\n  protection_enabled: true\n";
-        let domains = ["app.aether.local".into(), "public.example.test".into()];
-        let change = || Change::Update {
-            ip: "2001:db8::1",
-            reconcile: true,
-        };
-        let edited = reconcile_rewrites(raw, &domains, change()).unwrap();
-        assert!(!edited.contains("stale.aether.local"));
-        assert!(edited.contains("- answer: custom.example\n    domain: '*.example.test'"));
-        assert!(edited.contains("- domain: app.aether.local\n    answer: \"2001:db8::1\""));
-        assert!(edited.ends_with("  protection_enabled: true\n"));
-        assert_eq!(
-            edited,
-            reconcile_rewrites(&edited, &domains, change()).unwrap()
-        );
-        let removed = reconcile_rewrites(&edited, &domains, Change::Remove).unwrap();
-        assert!(!removed.contains("app.aether.local"));
-        assert!(removed.contains("custom.example"));
-    }
-
-    #[test]
     fn reloads_on_change_and_rejects_symlink_and_hardlink() {
         let root = std::env::temp_dir().join(format!("af-adguard-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();

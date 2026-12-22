@@ -68,12 +68,6 @@ pub(super) fn insert_history_with(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn insert_history(conn: &Connection, row: &HistoryRecord) -> PortabilityResult<()> {
-    let mut statement = conn.prepare(INSERT_HISTORY_SQL)?;
-    insert_history_with(&mut statement, row)
-}
-
 pub(super) fn insert_histories(conn: &Connection, rows: &[HistoryRecord]) -> PortabilityResult<()> {
     let mut statement = conn.prepare(INSERT_HISTORY_SQL)?;
     for row in rows {

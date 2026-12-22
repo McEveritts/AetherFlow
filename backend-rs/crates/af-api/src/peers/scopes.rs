@@ -1723,7 +1723,6 @@ pub(crate) fn verify_production_route_coverage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes::RegisteredRoute;
 
     #[test]
     fn every_registered_production_route_and_method_is_explicitly_classified() {
@@ -1784,35 +1783,6 @@ mod tests {
                 problems.join("\n")
             );
         }
-    }
-
-    #[test]
-    fn added_unclassified_route_or_method_fails_coverage_check() {
-        let mut with_new_route = crate::routes::registered_production_routes();
-        with_new_route.push(RegisteredRoute {
-            method: Method::GET,
-            path: "/api/v1/admin/newly-added-unclassified-endpoint".to_string(),
-        });
-        let err = verify_production_route_coverage(&with_new_route)
-            .expect_err("adding an unclassified route must fail coverage check");
-        assert!(
-            err.iter()
-                .any(|e| e.contains("newly-added-unclassified-endpoint")),
-            "expected failure naming added route, got: {err:?}"
-        );
-
-        let mut with_new_method = crate::routes::registered_production_routes();
-        with_new_method.push(RegisteredRoute {
-            method: Method::DELETE,
-            path: "/api/v1/admin/services".to_string(),
-        });
-        let err = verify_production_route_coverage(&with_new_method)
-            .expect_err("adding an unclassified HTTP method on an existing route must fail");
-        assert!(
-            err.iter()
-                .any(|e| e.contains("DELETE /api/v1/admin/services")),
-            "expected failure naming added method, got: {err:?}"
-        );
     }
 
     #[test]

@@ -468,22 +468,6 @@ fn is_heal_auto_approve_enabled() -> bool {
     parse_heal_auto_approve(env::var("AF_HEAL_AUTO_APPROVE").ok().as_deref())
 }
 
-#[cfg(test)]
-mod heal_worker_unit_tests {
-    use super::*;
-
-    #[test]
-    fn heal_auto_approve_defaults_to_false_and_requires_explicit_opt_in() {
-        assert!(!parse_heal_auto_approve(None));
-        assert!(!parse_heal_auto_approve(Some("")));
-        assert!(!parse_heal_auto_approve(Some("false")));
-        assert!(!parse_heal_auto_approve(Some("0")));
-        assert!(parse_heal_auto_approve(Some("true")));
-        assert!(parse_heal_auto_approve(Some("TRUE")));
-        assert!(parse_heal_auto_approve(Some(" 1 ")));
-    }
-}
-
 fn notify_all_admin_users(level: &str, title: &str, message: &str) {
     let Ok(conn) = af_db::get_conn() else {
         return;

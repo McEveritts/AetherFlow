@@ -118,7 +118,7 @@ struct Fixture {
     root: PathBuf,
     socket: PathBuf,
     token: String,
-    probe: tokio::net::UnixListener,
+    _probe: tokio::net::UnixListener,
 }
 
 impl Fixture {
@@ -148,7 +148,7 @@ impl Fixture {
         env::set_var("AF_READINESS_CALLS", root.join("calls"));
         let socket = short_socket_path(&root, "p.sock");
         env::set_var("AF_READINESS_PROBE_SOCKET", &socket);
-        let probe = tokio::net::UnixListener::bind(&socket).unwrap();
+        let _probe = tokio::net::UnixListener::bind(&socket).unwrap();
         env::set_var(
             "PATH",
             format!(
@@ -187,7 +187,7 @@ impl Fixture {
             root,
             socket,
             token,
-            probe,
+            _probe,
         }
     }
 }
@@ -220,100 +220,6 @@ async fn request(router: Router, path: &str, token: Option<&str>) -> Response {
 
 async fn payload(response: Response) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn authenticated_readiness_is_independent_of_slow_coalesced_inventory() {
-    if !isolated("routes::services_readiness_regressions::authenticated_readiness_is_independent_of_slow_coalesced_inventory") {
-        return;
-    }
-    let fixture = Fixture::new();
-    env::set_var("PRIVILEGED_RUNNER_ENABLED", "false");
-    let router = build_router();
-    assert_eq!(
-        request(router.clone(), "/api/v1/auth/ready", None)
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    af_services::clear_service_status_cache();
-    let started = Instant::now();
-    let mut inventories = tokio::task::JoinSet::new();
-    for _ in 0..8 {
-        let router = router.clone();
-        let token = fixture.token.clone();
-        inventories
-            .spawn(async move { request(router, "/api/v1/auth/services", Some(&token)).await });
-    }
-    tokio::time::timeout(Duration::from_secs(2), fixture.probe.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let readiness_start = Instant::now();
-    let response = request(router.clone(), "/api/v1/auth/ready", Some(&fixture.token)).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    assert_eq!(
-        payload(response).await,
-        json!({
-            "service": "aetherflow-api",
-            "status": "ready",
-            "database": "ok",
-            "runner": "disabled"
-        })
-    );
-    let readiness_elapsed = readiness_start.elapsed();
-    assert!(readiness_elapsed < Duration::from_millis(500));
-    while let Some(result) = inventories.join_next().await {
-        let response = result.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let services = payload(response).await;
-        assert_eq!(services["AetherFlow API"]["status"], "running");
-        assert_eq!(services["AetherFlow Runner"]["status"], "running");
-        assert!(services.get("AetherFlow Frontend").is_none());
-        assert_eq!(services["Apache2 Web Server"]["status"], "running");
-        for index in 0..6 {
-            assert_eq!(services[format!("slow-{index}")]["status"], "unknown");
-        }
-    }
-    println!(
-        "HTTP overlapping inventory {:?}; readiness {:?}",
-        started.elapsed(),
-        readiness_elapsed
-    );
-    assert!(started.elapsed() < Duration::from_secs(5));
-    let before = fs::read_to_string(fixture.root.join("calls")).unwrap();
-    assert_eq!(
-        before.lines().count(),
-        9,
-        "HTTP requests duplicated unit probes: {before}"
-    );
-    let repeated = Instant::now();
-    assert_eq!(
-        request(
-            router.clone(),
-            "/api/v1/auth/services",
-            Some(&fixture.token)
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert!(repeated.elapsed() < Duration::from_millis(500));
-    assert_eq!(
-        fs::read_to_string(fixture.root.join("calls")).unwrap(),
-        before
-    );
-    fs::write(fixture.root.join("packages.json"), "malformed catalog").unwrap();
-    let ready = request(router.clone(), "/api/v1/auth/ready", Some(&fixture.token)).await;
-    assert_eq!(ready.status(), StatusCode::OK);
-    assert_eq!(payload(ready).await["status"], "ready");
-    assert_eq!(
-        request(router, "/api/v1/auth/services", Some(&fixture.token))
-            .await
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

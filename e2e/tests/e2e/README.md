@@ -4,27 +4,24 @@ Browser verification for the 4-crate Leptos Rust WebAssembly dashboard (`fronten
 
 See [Testing AetherFlow](../../../docs/testing.md) for the broader Rust, Python, and release-bundle test suite.
 
-## Test Suites (41 Specs Total)
+## Test Suites (22 Specs Total · 68 Tests)
 
-`e2e/tests/e2e/` contains **41** Playwright spec files split into live/mixed-stream API integration specs and deterministic fixture-backed/visual/accessibility specs:
+`e2e/tests/e2e/` contains **22** Playwright spec files (**68** tests) split into live/mixed-stream API integration specs and deterministic fixture-backed contract & security specs:
 
-- **Live & Mixed-Stream E2E (`8` `*.live.spec.ts` specs)**:
-  - `embedded.live.spec.ts`: Core end-to-end verification against a live `aetherflow-api` and disposable SQLite database (authentication, persistence, [McBrowser](../../../docs/mcbrowser.md) (built-in web file manager) operations, standalone WASM worker SHA-256 hashing of `'abc'` via `Sha256ChunkTransfer`, cross-tab account-switch upload cancellation on injected `403 CSRF_INVALID`, and live service-worker cache-boundary checks).
-  - `wasm.body.live.spec.ts`, `wasm.cache.live.spec.ts`, `wasm.custom-resources-body.live.spec.ts`, `wasm.persistence.live.spec.ts`, `wasm.share-body.live.spec.ts`, `wasm.upload.live.spec.ts`, `wasm.worker.live.spec.ts`: Focused suites covering real streamed portability archives (`wasm.body`), service-worker caching (`wasm.cache`), streaming CSV exports (`wasm.custom-resources-body`), persistence (`wasm.persistence`), public share downloads (`wasm.share-body`), resumable uploads (`wasm.upload`), and dedicated WASM workers (`wasm.worker`). Note that `wasm.body.live.spec.ts`, `wasm.custom-resources-body.live.spec.ts`, and `wasm.share-body.live.spec.ts` combine mocked JSON metadata (`support/mockAetherFlow.ts`) with real streamed HTTP responses from an ephemeral same-origin loopback proxy.
-- **Deterministic API-Fixture Functional, Parity & Accessibility Specs (`32` specs)**:
-  - **Core & Auth**: `core.spec.ts`, `login.spec.ts`, `oauth.spec.ts`, `navigation.spec.ts`, `websocket.spec.ts`, `wasm.navigation.spec.ts`, `wasm.session.spec.ts`, `wasm.recovery.spec.ts`, `wasm.users.spec.ts`.
-  - **Peer Clustering & Server Switching**: `wasm.cluster.spec.ts` (pairing, grants, NFSv4.2 storage, distributed Jellyfin transcoding) and `wasm.peer-switching.spec.ts` (active-server switcher, `SERVER_EPOCH` active-server epoch token / `AreaFence` per-tab stale-response discard guard, and scoped proxy requests).
-  - **Dashboard Tabs, Parity & Accessibility**: `marketplace.install.spec.ts`, `wasm.a11y.spec.ts` (`axe-core` accessibility & keyboard-focus checks), `wasm.one-surface.spec.ts` (One-Surface Design System layout, CSS rules, and strict CSP DOM checks), `wasm.overview.spec.ts`, `wasm.operator-parity.spec.ts`, `wasm.parity.spec.ts`, `wasm.mcbrowser-parity.spec.ts`, `wasm.display.spec.ts`, `wasm.history.spec.ts`, `wasm.portability.spec.ts`, `wasm.notifications.spec.ts`, `wasm.oidc-device-inbox.spec.ts`, `wasm.quotas.spec.ts`, `wasm.resources.spec.ts`, `wasm.custom-resources.spec.ts`, `wasm.service-workspaces.spec.ts` (service detail workspace tabs), `wasm.settings.spec.ts`, `wasm.share.spec.ts`, `wasm.telemetry.spec.ts`, `wasm.worker.spec.ts`, `wasm.workflows.spec.ts`.
-- **Visual Regression Suite (`1` spec)**:
-  - `visual.spec.ts`: Chromium screenshot baseline checks (`@visual`) for the login shell and Marketplace grid.
+- **Live & Mixed-Stream E2E (`7` `*.live.spec.ts` specs · `23` tests)**:
+  - `embedded.live.spec.ts`: Core end-to-end verification against a live `aetherflow-api` and disposable SQLite database (cold WASM startup, bundled OpenAPI viewer CSP, selected WASM bundle/worker/CSP/caching/encoding invariants, HttpOnly session login, telemetry history & WebSocket reconnect, cross-tab account-switch upload cancellation on injected `403 CSRF_INVALID`, public WAV share audio preview under production CSP, persisted backups/avatar/OIDC app management, live service-worker cache boundaries, and unmarked plugin-proxy 401 behavior).
+  - `wasm.body.live.spec.ts`, `wasm.cache.live.spec.ts`, `wasm.persistence.live.spec.ts`, `wasm.share-body.live.spec.ts`, `wasm.upload.live.spec.ts`, `wasm.worker.live.spec.ts`: Focused suites covering real streamed portability archive abort/completion (`wasm.body`), service-worker cache & UA boundaries (`wasm.cache`), SQLite Users/Notifications persistence (`wasm.persistence`), public share streamed preview caps & URL revocation (`wasm.share-body`), resumable TUS overwrite/error policy uploads (`wasm.upload`), and dedicated WASM worker native-error fallback (`wasm.worker`). Note that `wasm.body.live.spec.ts` and `wasm.share-body.live.spec.ts` combine mocked JSON metadata (`support/mockAetherFlow.ts`) with real streamed HTTP responses from an ephemeral same-origin loopback proxy.
+- **Deterministic API-Fixture Security, Functional & Parity Specs (`15` specs · `45` tests)**:
+  - **Core & Auth**: `login.spec.ts`, `oauth.spec.ts`, `wasm.oidc-device-inbox.spec.ts`, `wasm.recovery.spec.ts`, `wasm.session.spec.ts`.
+  - **Peer Clustering & Server Switching**: `wasm.cluster.spec.ts` (endpoint updates, confirmed link revocation, grant editor security contracts, local-storage confinement) and `wasm.peer-switching.spec.ts` (active-server switcher, `SERVER_EPOCH` active-server epoch token / `AreaFence` per-tab stale-response discard guard, WebSocket close code 4403 revocation, TUS Location SSRF validation, remote public-origin share enforcement, and upload abort across Write→Read→Write transitions).
+  - **Dashboard Contracts, Security & Parity**: `wasm.history.spec.ts`, `wasm.mcbrowser-parity.spec.ts`, `wasm.network.spec.ts`, `wasm.operator-parity.spec.ts`, `wasm.parity.spec.ts`, `wasm.settings.spec.ts`, `wasm.share.spec.ts`, `wasm.workflows.spec.ts`.
 
 ## Browser Matrix
 
-`e2e/playwright.config.ts` defines three projects (in `.github/workflows/ci.yml`, `embedded-e2e` runs unsharded per browser on `[.]live[.]spec[.]ts$`, while `embedded-contracts` runs `chromium` at `1/1`, `firefox` across 2 shards `1/2`–`2/2`, and `webkit` across 4 shards `1/4`–`4/4` while excluding `visual.spec.ts`; `visual.spec.ts` is excluded from CI and runs manually on Chromium):
+`e2e/playwright.config.ts` defines three projects (`chromium`, `firefox`, `webkit`). In `.github/workflows/ci.yml`:
 
-- **`chromium`**: Runs all functional specs and `visual.spec.ts` screenshot baselines.
-- **`firefox`**: Runs functional specs (`visual.spec.ts` ignored).
-- **`webkit`**: Runs functional specs (`visual.spec.ts` ignored).
+- **`embedded-e2e`** runs `[.]live[.]spec[.]ts$` across `chromium`, `firefox`, and `webkit` against the live isolated Rust API and external WASM bundle.
+- **`embedded-contracts`** runs non-live contract specs on `chromium` (`1/1`, `--workers=2`).
 
 ## Running the Suite
 
@@ -38,20 +35,20 @@ From the repository root:
 npm ci
 (cd e2e && npx playwright install --with-deps chromium firefox webkit)
 
-# Default: runs the 8 *.live.spec.ts specs (E2E_PLAYWRIGHT_SPECS defaults via :- to [.]live[.]spec[.]ts$)
+# Default: runs the 7 *.live.spec.ts specs (E2E_PLAYWRIGHT_SPECS defaults via :- to [.]live[.]spec[.]ts$)
 bash scripts/run_embedded_e2e.sh \
   --binary /path/to/release/aetherflow-api \
   --static-dir /path/to/release/web/dist \
   --port 18080 --playwright
 
-# Run all 41 specs (pass a non-empty filter/path relative to e2e/; empty "" falls back to [.]live[.]spec[.]ts$)
+# Run all 22 specs (pass a non-empty filter/path relative to e2e/; empty "" falls back to [.]live[.]spec[.]ts$)
 E2E_PLAYWRIGHT_SPECS="tests/e2e" bash scripts/run_embedded_e2e.sh \
   --binary /path/to/release/aetherflow-api \
   --static-dir /path/to/release/web/dist \
   --port 18080 --playwright
 
-# Run targeted fixture specs (for example Peer Clustering, server switching, and accessibility)
-E2E_PLAYWRIGHT_SPECS="tests/e2e/wasm.cluster.spec.ts tests/e2e/wasm.peer-switching.spec.ts tests/e2e/wasm.a11y.spec.ts" \
+# Run targeted fixture specs (for example Peer Clustering and server switching)
+E2E_PLAYWRIGHT_SPECS="tests/e2e/wasm.cluster.spec.ts tests/e2e/wasm.peer-switching.spec.ts" \
 bash scripts/run_embedded_e2e.sh \
   --binary /path/to/release/aetherflow-api \
   --static-dir /path/to/release/web/dist \
@@ -65,13 +62,10 @@ With an isolated Rust API already serving `web/dist` (note: `npm run test:e2e` i
 ```bash
 cd e2e
 PLAYWRIGHT_BASE_URL=http://127.0.0.1:18080 npx playwright test \
-  tests/e2e/login.spec.ts tests/e2e/navigation.spec.ts tests/e2e/wasm.cluster.spec.ts tests/e2e/wasm.a11y.spec.ts
-PLAYWRIGHT_BASE_URL=http://127.0.0.1:18080 npm run test:e2e:visual
-PLAYWRIGHT_BASE_URL=http://127.0.0.1:18080 npm run test:e2e:update
+  tests/e2e/login.spec.ts tests/e2e/oauth.spec.ts tests/e2e/wasm.cluster.spec.ts tests/e2e/wasm.peer-switching.spec.ts
 npm run typecheck
 ```
 
 ## Notes
 
-- Fixture-backed specs intercept API routes via `e2e/tests/e2e/support/mockAetherFlow.ts` (assisted by `support/menus.ts` for `[popover]` overflow menus and `support/readProbe.ts` for `window.fetch` abort/concurrency instrumentation) and block service workers (`serviceWorkers: 'block'` in `e2e/playwright.config.ts`) so rendering stays deterministic. The `*.live.spec.ts` suites test against the live Rust API without general API mocking—except `wasm.body.live.spec.ts`, `wasm.custom-resources-body.live.spec.ts`, and `wasm.share-body.live.spec.ts` (mocked metadata + real loopback stream), targeted `page.route` fault injection (such as cross-tab `403 CSRF_INVALID` upload cancellation), and service-worker enabling in `wasm.cache.live.spec.ts`.
-- Refresh Chromium visual baselines with `npm run test:e2e:update` inside `e2e/` before updating visual expectations in CI.
+- Fixture-backed specs intercept API routes via `e2e/tests/e2e/support/mockAetherFlow.ts` (assisted by `support/menus.ts` for `[popover]` overflow menus and `support/settings.ts` for Settings/locale helpers) and block service workers (`serviceWorkers: 'block'` in `e2e/playwright.config.ts`) so rendering stays deterministic. The `*.live.spec.ts` suites test against the live Rust API without general API mocking—except `wasm.body.live.spec.ts` and `wasm.share-body.live.spec.ts` (mocked metadata + real loopback stream), targeted `page.route` fault injection (such as cross-tab `403 CSRF_INVALID` upload cancellation), and service-worker enabling in `wasm.cache.live.spec.ts`.

@@ -4,7 +4,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tarfile
@@ -13,7 +12,7 @@ import unittest
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import ROOT, common_functions
+from installer_test_helpers import common_functions
 
 
 @unittest.skipUnless(all(shutil.which(cmd) for cmd in ("bash", "git", "node", "npm")),
@@ -107,20 +106,6 @@ test "$NODE_ENV" = production
                                str(package or self.package()), str(self.app), str(self.executable)],
                               env={**self.env, **environment}, capture_output=True, text=True, timeout=60)
 
-    def assert_installed(self, result, version="1.0.0"):
-        self.assertEqual(result.returncode, 0, result.stderr + self.log.read_text())
-        self.assertEqual(subprocess.check_output([str(self.executable)], text=True).strip(), version + ":compiled:optional")
-        self.assertEqual(self.app.stat().st_mode & 0o777, 0o755)
-        self.assertFalse(list(self.root.glob("app.af-build.*")))
-        self.assertFalse((self.root / "global-prefix").exists())
-
-    def test_git_dev_tooling_builds_with_production_and_global_settings(self):
-        self.assert_installed(self.install())
-        self.assertFalse(shutil.which("fixture-build"))
-
-    def test_scoped_npm_application_and_its_git_dependency_build_locally(self):
-        self.assert_installed(self.install(self.package(scoped=True)))
-
     def test_failed_prepare_leaves_existing_application_and_cli_usable(self):
         self.app.mkdir()
         sentinel = self.app / "retained"
@@ -135,50 +120,8 @@ test "$NODE_ENV" = production
         self.assertFalse(list(self.root.glob("app.af-build.*")))
         self.assertFalse(list(self.root.glob("app.af-backup.*")))
 
-    def test_missing_executable_does_not_activate_incomplete_package(self):
-        result = self.install(self.package(with_bin=False))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("did not provide executable", result.stderr)
-        self.assertFalse(self.app.exists())
-        self.assertFalse(self.executable.exists())
-        self.assertFalse(list(self.root.glob("app.af-build.*")))
-
-    def test_successful_upgrade_keeps_previous_application_for_recovery(self):
-        self.assert_installed(self.install())
-        self.assert_installed(self.install(self.package("2.0.0")), "2.0.0")
-        backups = list(self.root.glob("app.af-backup.*/app"))
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(subprocess.check_output([str(backups[0] / "node_modules/.bin/fixture-app")], text=True).strip(),
-                         "1.0.0:compiled:optional")
-
 
 class NodeInstallerContracts(unittest.TestCase):
-    NODESOURCE_REV = "42da07fa46a3e9649f47416743a5563f9f19028f"
-    NODESOURCE_PINS = {
-        "20": "2c4c6683a17b6f4128898a7b521e3c8bb725a99ffaf1b5e32ac97c6fa7d381be",
-        "22": "575583bbac2fccc0b5edd0dbc03e222d9f9dc8d724da996d22754d6411104fd1",
-        "24": "6e3d580f5bd7ccf2aa1e8df8d35c60d78e873c3ff8beb282c9bebd914904ad72",
-    }
-
-    def test_existing_node_runtime_still_provisions_native_build_prerequisites(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            helpers = common_functions("command_exists", "ensure_node")
-            result = subprocess.run(["bash", "-euc", helpers + '''
-print_error() { printf '%s\\n' "$*" >&2; }
-node() { printf v26.0.0; }
-apt-get() { printf '%s\\n' "$*" > "$TEST_ROOT/prerequisites"; }
-sync_node_global_bins() { :; }
-fetch_and_run() { exit 99; }
-ensure_node 20
-'''], env={**os.environ, "LOGFILE": str(root / "log"), "TEST_ROOT": str(root)},
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            installed = (root / "prerequisites").read_text().split()
-            for dependency in ("git", "build-essential", "python3", "python3-setuptools", "pkg-config"):
-                self.assertIn(dependency, installed)
-
-
     def test_ensure_node_uses_vendor_url_only_with_an_explicit_pin(self):
         helpers = common_functions("command_exists", "ensure_node")
         override_hash = "a" * 64

@@ -92,7 +92,7 @@ jobs:
             --pattern 'test_round3_security_regressions.py'
 
   security-python:
-    name: Python Verification & Shell Hygiene (Shard ${{ matrix.shard }}/2)
+    name: Python Verification & Shell Hygiene
     needs: [validate-release]
     # Keep the runner and the packages the same as ci.yml :: node-installers, so a suite that passes
     # on a pull request also passes here. Do not move the build jobs to ubuntu-latest: its glibc is newer
@@ -100,11 +100,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        shard: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -118,22 +113,19 @@ jobs:
         with:
           node-version: 22.19.0
 
-      - name: Check Shell Hygiene & Sharded Python Verification Suite
+      - name: Check Shell Hygiene & Python Verification Suite
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-          TEST_SHARD: ${{ matrix.shard }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends python3-yaml python3-tomlkit apache2-bin jq sqlite3 bc
-          if [[ "${TEST_SHARD}" == "1" ]]; then
-            python3 tests/check_shell_hygiene.py
-            bash -n packages/common.sh packages/lib/*.sh packages/youtube-common.sh
-            for app in invidious piped; do
-              bash -n "packages/package/install/installpackage-${app}"
-              bash -n "packages/package/remove/removepackage-${app}"
-            done
-          fi
-          PATH="$PATH:/usr/sbin" /usr/bin/python3 tests/run_parallel_tests.py --shard "${TEST_SHARD}/2"
+          python3 tests/check_shell_hygiene.py
+          bash -n packages/common.sh packages/lib/*.sh packages/youtube-common.sh
+          for app in invidious piped; do
+            bash -n "packages/package/install/installpackage-${app}"
+            bash -n "packages/package/remove/removepackage-${app}"
+          done
+          PATH="$PATH:/usr/sbin" /usr/bin/python3 tests/run_parallel_tests.py --shard 1/1
           find . -type d -name __pycache__ -prune -exec rm -rf {} +
 
   security-frontend:
@@ -175,10 +167,10 @@ jobs:
           workspaces: "frontend-rs -> target"
           cache-targets: "false"
 
-      - name: Install cargo-audit, cargo-deny and cargo-nextest
+      - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
-          tool: cargo-audit@0.22.2, cargo-deny@0.20.2, cargo-nextest@0.9.151
+          tool: cargo-audit@0.22.2, cargo-deny@0.20.2
 
       - name: Verify Rust WASM Frontend
         run: |
@@ -649,7 +641,7 @@ jobs:
           if-no-files-found: error
 
   release-e2e-amd64:
-    name: Verify Extracted AMD64 Release E2E (${{ matrix.browser }} ${{ matrix.shard }}/2)
+    name: Verify Extracted AMD64 Release E2E (${{ matrix.browser }})
     needs: [validate-release, release-build]
     runs-on: ubuntu-22.04
     timeout-minutes: 25
@@ -657,10 +649,9 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 3
       matrix:
         browser: [chromium, firefox, webkit]
-        shard: [1, 2]
     env:
       VERSION_STAMP: ${{ needs.validate-release.outputs.version_stamp }}
     steps:
@@ -693,7 +684,7 @@ jobs:
       - name: Execute Live E2E Against Extracted Release Artifact
         env:
           CI: "true"
-          E2E_PLAYWRIGHT_SPECS: --project=${{ matrix.browser }} [.]live[.]spec[.]ts$ --shard=${{ matrix.shard }}/2
+          E2E_PLAYWRIGHT_SPECS: --project=${{ matrix.browser }} [.]live[.]spec[.]ts$
         run: |
           RELEASE_E2E_DIR="$(mktemp -d "${RUNNER_TEMP}/aetherflow-release-e2e.XXXXXX")"
           trap 'rm -rf "${RELEASE_E2E_DIR}"' EXIT
@@ -723,6 +714,99 @@ jobs:
           test -z "$(find "${RELEASE_E2E_DIR}" \( -name 'EGM.md' -o -name '*_DRIFT_REPORT.md' -o -name 'goldfish_review_report.md' \) -print -quit)"
           test "$(cat "${RELEASE_E2E_DIR}/.version")" = "${VERSION_STAMP}"
           bash scripts/run_embedded_e2e.sh --binary "${RELEASE_E2E_DIR}/aetherflow-api" --static-dir "${RELEASE_E2E_DIR}/web/dist" --port 18080 --playwright
+
+  release-contracts-amd64:
+    name: Verify Extracted AMD64 Release Contracts & CLI Confinement
+    needs: [validate-release, release-build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24.22.2"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Python YAML & Chromium Playwright Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-yaml
+          npm ci
+          cd e2e
+          npx playwright install --with-deps chromium
+
+      - name: Download Release Bundle Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-dist
+          path: release-dist
+
+      - name: Verify Zero-Go Cutover, Compiled af CLI Confinement & Playwright UI Contracts
+        env:
+          CI: "true"
+          AETHERFLOW_SKIP_ENV_FILES: "1"
+          AETHERFLOW_DISABLE_BACKGROUND_WORKERS: "1"
+          AETHERFLOW_E2E_ISOLATED: "1"
+          PRIVILEGED_RUNNER_ENABLED: "false"
+          BIND_ADDR: 127.0.0.1
+          PORT: "18081"
+          ALLOWED_HOSTS: localhost,localhost:18081,127.0.0.1,127.0.0.1:18081
+          COOKIE_SECURE: "false"
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:18081
+          PLAYWRIGHT_SKIP_WEBSERVER: "1"
+        run: |
+          set -euo pipefail
+          contract_root="$(mktemp -d "${RUNNER_TEMP}/release-contracts.XXXXXX")"
+          api_pid=""
+          cleanup() {
+            result=$?
+            trap - EXIT
+            if [[ -n "${api_pid}" ]]; then
+              kill "${api_pid}" 2>/dev/null || true
+              wait "${api_pid}" 2>/dev/null || true
+            fi
+            if [[ "${result}" -ne 0 && -f "${contract_root}/api.log" ]]; then
+              cat "${contract_root}/api.log" >&2 || true
+            fi
+            rm -rf "${contract_root}"
+            exit "${result}"
+          }
+          trap cleanup EXIT
+          (cd release-dist && sha256sum --strict --check SHA256SUMS)
+          mkdir -p "${contract_root}/bundle"
+          tar -xzf release-dist/aetherflow-linux-amd64.tar.gz -C "${contract_root}/bundle"
+          mkdir -p backend-rs/target/release
+          ln -sf "${contract_root}/bundle/bin/af" backend-rs/target/release/af
+          /usr/bin/python3 -m unittest discover -s tests -p 'test_zero_go_cutover.py' -v
+          rm -f backend-rs/target/release/af
+          export STATIC_DIR="${contract_root}/bundle/web/dist"
+          export JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          export AES_MASTER_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          export MCBROWSER_ROOT="${contract_root}/files"
+          export AF_MCBROWSER_ROOT="${MCBROWSER_ROOT}"
+          export AETHERFLOW_UPLOAD_DIR="${contract_root}/uploads"
+          export AETHERFLOW_FS_ROOT="${contract_root}/fs-root"
+          export AETHERFLOW_DB_PATH="${contract_root}/aetherflow.sqlite"
+          export DB_PATH="${AETHERFLOW_DB_PATH}"
+          export AF_DB_PATH="${AETHERFLOW_DB_PATH}"
+          export AF_ALLOWED_FS_ROOTS="${AETHERFLOW_FS_ROOT},${MCBROWSER_ROOT}"
+          export AETHERFLOW_PLUGINS_DIR="${contract_root}/plugins"
+          export AETHERFLOW_RUNNER_SOCK="${contract_root}/runner.sock"
+          mkdir -p "${MCBROWSER_ROOT}/user-1" "${AETHERFLOW_UPLOAD_DIR}" "${AETHERFLOW_FS_ROOT}" "${AETHERFLOW_PLUGINS_DIR}"
+          printf "# Workspace\n" > "${MCBROWSER_ROOT}/user-1/README.md"
+          (cd "${contract_root}" && exec "${contract_root}/bundle/aetherflow-api") >"${contract_root}/api.log" 2>&1 &
+          api_pid=$!
+          curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 --retry-max-time 60 "${PLAYWRIGHT_BASE_URL}/health/ready"
+          cd e2e
+          npx playwright test 'tests/e2e/(?!.*[.]live[.]spec[.]ts$).*[.]spec[.]ts$' --project=chromium --workers=2
 
   release-arm64-runtime:
     name: Verify Extracted Release on ARM64
@@ -772,7 +856,7 @@ jobs:
   release-publish:
     name: Attest & Publish Signed Release
     if: github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/Nightly' || startsWith(github.ref, 'refs/tags/v')
-    needs: [validate-release, security-gate, security-frontend, security-python, release-build, release-e2e-amd64, release-arm64-runtime]
+    needs: [validate-release, security-gate, security-frontend, security-python, release-build, release-e2e-amd64, release-contracts-amd64, release-arm64-runtime]
     environment: release-publish
     runs-on: ubuntu-22.04
     permissions:

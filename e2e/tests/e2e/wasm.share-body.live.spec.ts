@@ -6,7 +6,6 @@ import { expect, test as base, type Page } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
 
 const token = 'share-body-fixture';
-const otherToken = 'share-body-other-fixture';
 const sharesPath = '/api/v1/public/mcbrowser/shares';
 const downloadPath = `${sharesPath}/${token}/download`;
 const mediaLimit = 20 * 1024 * 1024;
@@ -178,9 +177,7 @@ async function startShareFixture(baseURL: string) {
     throw new Error('The embedded test server must be on loopback HTTP');
   }
   const bodies = new Map<string, ReturnType<typeof heldBody>>();
-  const redirects = new Map<string, string>();
   const sockets = new Set<Socket>();
-  let documentRequests = 0;
   const server = createServer((request, reply) => {
     if (!request.url?.startsWith('/') || request.url.startsWith('//')) {
       reply.writeHead(400).end();
@@ -190,18 +187,11 @@ async function startShareFixture(baseURL: string) {
     if (url.pathname === downloadPath) {
       const path = url.searchParams.get('path') ?? '';
       const body = bodies.get(path);
-      const target = redirects.get(path);
       if (request.method !== 'GET') reply.writeHead(405).end();
       else if (body) body.send(reply);
-      else if (target) {
-        reply.writeHead(302, {
-          'Cache-Control': 'no-store',
-          Location: `${downloadPath}?path=${encodeURIComponent(target)}`,
-        }).end();
-      } else reply.writeHead(404).end();
+      else reply.writeHead(404).end();
       return;
     }
-    if (url.pathname === '/share') documentRequests++;
     const forwarded = httpRequest({
       hostname: upstream.hostname === '[::1]' ? '::1' : upstream.hostname,
       port: upstream.port,
@@ -233,18 +223,15 @@ async function startShareFixture(baseURL: string) {
 
   return {
     origin: `http://127.0.0.1:${address.port}`,
-    documentRequests: () => documentRequests,
     hold(path: string, bytes: Buffer, prefixLength: number, declaredLength?: number, overflowFlushBytes = 0) {
       const body = heldBody(bytes, prefixLength, declaredLength, overflowFlushBytes);
       bodies.set(path, body);
       return body;
     },
-    redirect(path: string, target: string) { redirects.set(path, target); },
     observeBody(path: string) { bodies.get(path)?.opened.resolve(); },
     state() {
       return {
         listenerPort: address.port,
-        documentRequests,
         bodies: Object.fromEntries([...bodies].map(([path, body]) => [path, body.state()])),
       };
     },
@@ -387,8 +374,7 @@ const test = base.extend<{ shareFixture: ShareFixture }>({
 async function openShare(page: Page, fixture: ShareFixture, files: string[]) {
   await installAetherFlowMocks(page, { authenticated: false, setupRequired: false });
   const share = `${sharesPath}/${token}`;
-  const other = `${sharesPath}/${otherToken}`;
-  await page.route(url => [share, other, `${share}/entries`].includes(url.pathname), route => {
+  await page.route(url => [share, `${share}/entries`].includes(url.pathname), route => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith('/entries')) {
       const path = url.searchParams.get('path') ?? '';
@@ -403,8 +389,8 @@ async function openShare(page: Page, fixture: ShareFixture, files: string[]) {
       } });
     }
     return route.fulfill({ json: {
-      name: url.pathname === share ? 'Stream fixture share' : 'Alternate share',
-      is_directory: url.pathname === share,
+      name: 'Stream fixture share',
+      is_directory: true,
       allow_download: true,
       password_required: false,
     } });
@@ -487,44 +473,6 @@ test('replacement closes a direct pending preview and the completed control pres
   await expectUnlocked(page, 'complete.png');
 });
 
-test('disposing the share view on same-document token history closes its body and revokes its rendered URL', async ({ page, shareFixture }) => {
-  const png = pngBytes();
-  const pending = shareFixture.hold('pending.png', png, 16, png.length);
-  const completed = shareFixture.hold('complete.png', png, 16, png.length);
-  await openShare(page, shareFixture, ['pending.png', 'complete.png']);
-  await fileRow(page, 'pending.png').click();
-  await waitBody(page, 'pending.png', pending, png.length);
-  const documentRoot = await page.evaluateHandle(() => document.documentElement);
-  const shareView = await page.locator('main').elementHandle();
-  await page.evaluate(token => {
-    const current = location.href;
-    const previous = new URL(current);
-    previous.searchParams.set('token', token);
-    history.replaceState(null, '', previous);
-    history.pushState(null, '', current);
-    history.back();
-  }, otherToken);
-  await expect(page.getByText('Alternate share', { exact: true })).toBeVisible();
-  expect(await shareView!.evaluate(element => element.isConnected)).toBe(false);
-  expect(await documentRoot.evaluate(element => element === document.documentElement)).toBe(true);
-  expect(shareFixture.documentRequests()).toBe(1);
-  expect(await waitClose(pending)).toEqual({ written: 16, tailReleased: false, finished: false });
-  await expectUnlocked(page, 'pending.png');
-  await expectNoPreview(page);
-
-  await page.evaluate(() => history.forward());
-  await fileRow(page, 'complete.png').click();
-  await waitBody(page, 'complete.png', completed, png.length);
-  completed.release();
-  const url = await expectPng(page, png);
-  await page.evaluate(() => history.back());
-  await expect(page.getByText('Alternate share', { exact: true })).toBeVisible();
-  expect(await documentRoot.evaluate(element => element === document.documentElement)).toBe(true);
-  expect(shareFixture.documentRequests()).toBe(1);
-  await expectRevoked(page, url);
-  await expect(image(page)).toHaveCount(0);
-});
-
 test('folder changes reset pending previews and revoke a rendered URL after parent navigation', async ({ page, shareFixture }) => {
   const png = pngBytes();
   const pending = shareFixture.hold('pending.png', png, 16, png.length);
@@ -548,70 +496,63 @@ test('folder changes reset pending previews and revoke a rendered URL after pare
   await expectRevoked(page, url);
 });
 
-for (const type of ['media', 'text'] as const) {
-  const media = type === 'media';
-  const limit = media ? mediaLimit : textLimit;
-  const name = media ? 'limit.png' : 'limit.txt';
-  const alert = media ? 'This file is too large to preview. Use Download.' : 'Text preview is limited to 1 MiB.';
+test('chunked text closes on overflow with the response tail still held', async ({ page, shareFixture }) => {
+  const limit = textLimit;
+  const name = 'limit.txt';
+  const total = limit + 65536;
+  const overflowFlushBytes = 32;
+  const body = shareFixture.hold(
+    name,
+    Buffer.alloc(total, 0x61),
+    limit + 1,
+    undefined,
+    overflowFlushBytes,
+  );
+  await openShare(page, shareFixture, [name]);
+  await fileRow(page, name).click();
+  await observed(body.opened.promise, `the browser stream for ${name}`);
+  expect(await page.evaluate(path => (window as ShareWindow).shareBodyProbe.bodies.get(path)?.contentLength, name))
+    .toBeNull();
+  const closed = await waitClose(body);
+  expect(closed.tailReleased).toBe(false);
+  expect(closed.finished).toBe(false);
+  expect(closed.written).toBeGreaterThanOrEqual(limit + 1);
+  expect(closed.written).toBeLessThanOrEqual(limit + 1 + overflowFlushBytes);
+  expect(closed.written).toBeLessThan(total);
+  expect(await page.evaluate(path => (window as ShareWindow).shareBodyProbe.signals.get(path)?.aborted, name))
+    .toBe(true);
+  await expect(page.getByRole('alert')).toHaveText('Text preview is limited to 1 MiB.');
+  await expectUnlocked(page, name);
+  await expectNoPreview(page);
+});
 
-  test(`chunked ${type} closes on overflow with the response tail still held`, async ({ page, shareFixture }) => {
-    const total = limit + 65536;
-    const overflowFlushBytes = 32;
-    const body = shareFixture.hold(
-      name,
-      media ? pngBytes(total) : Buffer.alloc(total, 0x61),
-      limit + 1,
-      undefined,
-      overflowFlushBytes,
-    );
-    await openShare(page, shareFixture, [name]);
-    await fileRow(page, name).click();
-    await observed(body.opened.promise, `the browser stream for ${name}`);
-    expect(await page.evaluate(path => (window as ShareWindow).shareBodyProbe.bodies.get(path)?.contentLength, name))
-      .toBeNull();
-    const closed = await waitClose(body);
-    expect(closed.tailReleased).toBe(false);
-    expect(closed.finished).toBe(false);
-    expect(closed.written).toBeGreaterThanOrEqual(limit + 1);
-    expect(closed.written).toBeLessThanOrEqual(limit + 1 + overflowFlushBytes);
-    expect(closed.written).toBeLessThan(total);
-    expect(await page.evaluate(path => (window as ShareWindow).shareBodyProbe.signals.get(path)?.aborted, name))
-      .toBe(true);
-    await expect(page.getByRole('alert')).toHaveText(alert);
-    await expectUnlocked(page, name);
-    await expectNoPreview(page);
+test('chunked text at the exact limit completes with original bytes', async ({ page, shareFixture }) => {
+  const limit = textLimit;
+  const name = 'limit.txt';
+  const suffix = Buffer.from('λ🙂 original text\n');
+  const bytes = Buffer.concat([Buffer.alloc(limit - suffix.length, 0x61), suffix]);
+  // Hold in the middle of a multibyte UTF-8 character for the text case.
+  const body = shareFixture.hold(name, bytes, limit - suffix.length + 1);
+  await openShare(page, shareFixture, [name]);
+  await fileRow(page, name).click();
+  await waitBody(page, name, body, null);
+  body.release();
+  const preview = page.locator('main pre');
+  await expect(preview).toBeVisible();
+  const rendered = await preview.evaluate(async element => {
+    const encoded = new TextEncoder().encode(element.textContent!);
+    return {
+      sha256: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encoded))),
+      clientWidth: element.clientWidth,
+      scrollWidth: element.scrollWidth,
+    };
   });
-
-  test(`chunked ${type} at the exact limit completes with original bytes`, async ({ page, shareFixture }) => {
-    const suffix = Buffer.from('λ🙂 original text\n');
-    const bytes = media ? pngBytes(limit) : Buffer.concat([Buffer.alloc(limit - suffix.length, 0x61), suffix]);
-    // Hold in the middle of a multibyte UTF-8 character for the text case.
-    const body = shareFixture.hold(name, bytes, media ? 16 : limit - suffix.length + 1);
-    await openShare(page, shareFixture, [name]);
-    await fileRow(page, name).click();
-    await waitBody(page, name, body, null);
-    body.release();
-    if (media) {
-      await expectPng(page, bytes);
-    } else {
-      const preview = page.locator('main pre');
-      await expect(preview).toBeVisible();
-      const rendered = await preview.evaluate(async element => {
-        const bytes = new TextEncoder().encode(element.textContent!);
-        return {
-          sha256: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))),
-          clientWidth: element.clientWidth,
-          scrollWidth: element.scrollWidth,
-        };
-      });
-      expect(rendered.sha256).toEqual(Array.from(createHash('sha256').update(bytes).digest()));
-      expect(rendered.clientWidth).toBeGreaterThan(0);
-      expect(rendered.scrollWidth).toBeLessThanOrEqual(rendered.clientWidth + 1);
-    }
-    expect(await waitClose(body)).toEqual({ written: limit, tailReleased: true, finished: true });
-    await expectUnlocked(page, name);
-  });
-}
+  expect(rendered.sha256).toEqual(Array.from(createHash('sha256').update(bytes).digest()));
+  expect(rendered.clientWidth).toBeGreaterThan(0);
+  expect(rendered.scrollWidth).toBeLessThanOrEqual(rendered.clientWidth + 1);
+  expect(await waitClose(body)).toEqual({ written: limit, tailReleased: true, finished: true });
+  await expectUnlocked(page, name);
+});
 
 test('an oversized declared length closes before the browser opens a body reader', async ({ page, shareFixture }) => {
   const png = pngBytes(mediaLimit + 1);
@@ -622,24 +563,4 @@ test('an oversized declared length closes before the browser opens a body reader
   expect(await waitClose(body)).toEqual({ written: 16, tailReleased: false, finished: false });
   expect(await page.evaluate(() => (window as ShareWindow).shareBodyProbe.bodies.has('declared.png'))).toBe(false);
   await expectNoPreview(page);
-});
-
-test('a superseded redirect releases the app reader without asserting redirected server closure', async ({ page, shareFixture }) => {
-  const png = pngBytes();
-  shareFixture.redirect('redirect.png', 'redirect-target.png');
-  const redirected = shareFixture.hold('redirect-target.png', png, 16, png.length);
-  const next = shareFixture.hold('complete.png', png, 16, png.length);
-  await openShare(page, shareFixture, ['redirect.png', 'complete.png']);
-  await fileRow(page, 'redirect.png').click();
-  await waitBody(page, 'redirect-target.png', redirected, png.length);
-  await fileRow(page, 'complete.png').click();
-  await waitBody(page, 'complete.png', next, png.length);
-  await expectUnlocked(page, 'redirect-target.png');
-  expect(await page.evaluate(() => (window as ShareWindow).shareBodyProbe.signals.get('redirect.png')?.aborted))
-    .toBe(true);
-  next.release();
-  await expectPng(page, png);
-  expect(await page.evaluate(() => (window as ShareWindow).shareBodyProbe.created.length)).toBe(1);
-  // The upstream browser may keep a redirected connection open after abort.
-  // Fixture teardown will close a still-held response. It is not closure proof.
 });

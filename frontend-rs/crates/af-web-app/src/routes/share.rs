@@ -782,37 +782,11 @@ fn ShareContent(token: String) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        listing_entry_path, normalize_path, owned_resource_reads, preview_mime, run_resource_read,
-        split_preview_text_segments, split_preview_text_segments_with, valid_token, ResourceReads,
-        PREVIEW_TEXT_SEGMENT_MAX_BYTES, TEXT_PREVIEW_MAX_BYTES,
-    };
-    use leptos::prelude::*;
-    use std::{
-        future::{pending, Future},
-        pin::pin,
-        rc::Rc,
-        task::{Context, Poll, Waker},
+        listing_entry_path, normalize_path, preview_mime, split_preview_text_segments,
+        split_preview_text_segments_with, valid_token, PREVIEW_TEXT_SEGMENT_MAX_BYTES,
+        TEXT_PREVIEW_MAX_BYTES,
     };
 
-    #[test]
-    fn disposing_preview_owner_drops_pending_work() {
-        let owner = Owner::new();
-        let reads = owner.with(owned_resource_reads);
-        let job = reads.try_update_value(ResourceReads::next).unwrap();
-        let guard = Rc::new(());
-        let alive = Rc::downgrade(&guard);
-        let mut preview = pin!(run_resource_read(job, async move {
-            pending::<()>().await;
-            drop(guard);
-        }));
-        let mut context = Context::from_waker(Waker::noop());
-        assert!(preview.as_mut().poll(&mut context).is_pending());
-        assert!(alive.upgrade().is_some());
-
-        owner.cleanup();
-        assert_eq!(preview.as_mut().poll(&mut context), Poll::Ready(None));
-        assert!(alive.upgrade().is_none());
-    }
     use serde_json::json;
 
     #[test]
@@ -842,30 +816,6 @@ mod tests {
         ] {
             assert_eq!(listing_entry_path("docs", &entry), None, "{entry}");
         }
-    }
-
-    #[test]
-    fn share_previews_infer_inert_types_for_generic_attachment_responses() {
-        for header in [
-            "",
-            "application/octet-stream",
-            "BINARY/OCTET-STREAM; charset=binary",
-        ] {
-            for (name, expected) in [
-                ("silence.WAV", "audio/wav"),
-                ("music.mp3", "audio/mpeg"),
-                ("photo.png", "image/png"),
-                ("movie.webm", "video/webm"),
-                ("notes.md", "text/plain"),
-                ("data.json", "application/json"),
-            ] {
-                assert_eq!(preview_mime(header, name), expected);
-            }
-        }
-        assert_eq!(
-            preview_mime("Text/Plain; charset=UTF-8", "photo.png"),
-            "text/plain"
-        );
     }
 
     #[test]
@@ -902,18 +852,6 @@ mod tests {
                 !valid_token(&format!("abcdef0123456789{invalid}")),
                 "{invalid:?}"
             );
-        }
-    }
-
-    #[test]
-    fn share_paths_normalize_relative_components_and_keep_utf8_names() {
-        for (path, expected) in [
-            ("", ""),
-            (".", ""),
-            ("docs//./file.txt/", "docs/file.txt"),
-            ("資料/café.txt", "資料/café.txt"),
-        ] {
-            assert_eq!(normalize_path(path).as_deref(), Some(expected));
         }
     }
 

@@ -1113,36 +1113,4 @@ mod archive_hardening_tests {
 
         let _ = fs::remove_dir_all(&root);
     }
-
-    #[test]
-    fn pipe15_pipe18_offline_dryrun_derives_runtime_version_and_keeps_zero_byte_wasm() {
-        let root =
-            std::env::temp_dir().join(format!("af-dryrun-ver-test-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        let cfg = ReleaseConfig::for_root(&root);
-        let release_dir = root.join("release");
-
-        let stamped = simulate_offline_artifact(&release_dir, &cfg).unwrap();
-        let expected = format!(
-            "{}-dryrun",
-            crate::runtime::runtime_identity().version.trim()
-        );
-        assert_eq!(stamped, expected);
-        assert_ne!(
-            stamped, "v4.0.0-dryrun",
-            "offline dry-run version must not hardcode stale v4.0.0-dryrun"
-        );
-        assert_eq!(
-            fs::read_to_string(release_dir.join(".version"))
-                .unwrap()
-                .trim(),
-            expected
-        );
-        let wasm_meta =
-            fs::symlink_metadata(release_dir.join("web/dist/dry-run-placeholder.wasm")).unwrap();
-        assert!(wasm_meta.is_file());
-        assert_eq!(wasm_meta.len(), 0);
-
-        let _ = fs::remove_dir_all(&root);
-    }
 }

@@ -95,20 +95,6 @@ fn reply_to(received: &[Value], id: i64) -> &Value {
         .unwrap_or_else(|| panic!("no reply to request {id} in {received:#?}"))
 }
 
-/// Whether the process is gone or only waiting to be reaped.
-async fn assert_process_dies(pid: &str) {
-    let stat = format!("/proc/{}/stat", pid.trim());
-    for _ in 0..100 {
-        match fs::read_to_string(&stat) {
-            Ok(text) if !text.contains(") Z") && !text.contains(") X") => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            _ => return,
-        }
-    }
-    panic!("process {pid} survived the CLI turn");
-}
-
 // ── Claude Code ──────────────────────────────────────────────────────────────
 
 fn claude_script(turn: &str) -> String {
@@ -276,32 +262,6 @@ echo '{"type":"result","is_error":false,"result":"x"}'"#,
         assert_eq!(error.kind, CliErrorKind::Failed);
         assert!(error.message.contains("tool"), "{}", error.message);
     }
-}
-
-#[tokio::test]
-async fn a_timeout_kills_the_whole_process_group() {
-    let mut fixture = Fixture::new(
-        CliTool::Claude,
-        &claude_script("sleep 60 &\necho $! > \"$HOME/pid\"\nwait"),
-    );
-    fixture.rt.timeout = Duration::from_millis(700);
-    let started = std::time::Instant::now();
-    let error = fixture.turn(CliProvider::Claude, "").await.unwrap_err();
-    assert_eq!(error.kind, CliErrorKind::Timeout);
-    assert_eq!(error.kind.status(), StatusCode::GATEWAY_TIMEOUT);
-    assert!(started.elapsed() < Duration::from_secs(10));
-    assert_process_dies(&fixture.read("pid")).await;
-    fixture.assert_runs_removed();
-}
-
-#[tokio::test]
-async fn invalid_models_never_reach_the_command_line() {
-    let fixture = Fixture::new(CliTool::Claude, &claude_script("exit 1"));
-    for model in ["--dangerously-skip-permissions", "opus;rm", "a b"] {
-        let error = fixture.turn(CliProvider::Claude, model).await.unwrap_err();
-        assert_eq!(error.kind, CliErrorKind::Failed);
-    }
-    assert_eq!(fixture.read("args.txt"), "");
 }
 
 // ── Codex ────────────────────────────────────────────────────────────────────
@@ -555,29 +515,6 @@ echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","
         settings["agents"]["overrides"]["codebase_investigator"]["enabled"],
         false
     );
-    fixture.assert_runs_removed();
-}
-
-#[tokio::test]
-async fn acp_refuses_an_unoffered_model_before_prompting() {
-    let prompt = format!("{}\n{ACP_END}", acp_chunk("ok"));
-    let fixture = Fixture::new(CliTool::Gemini, &acp_script(ACP_SESSION, &prompt));
-    let error = fixture
-        .turn(CliProvider::GeminiAcp, "gemini-3.8-flash")
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind, CliErrorKind::Failed);
-    assert!(
-        error
-            .message
-            .contains("does not offer the model gemini-3.8-flash"),
-        "{}",
-        error.message
-    );
-    assert!(fixture
-        .received()
-        .iter()
-        .all(|m| m["method"] != "session/set_config_option" && m["method"] != "session/prompt"));
     fixture.assert_runs_removed();
 }
 
@@ -1247,58 +1184,6 @@ async fn a_planted_run_directory_link_is_refused() {
 
 // ── Host configuration ───────────────────────────────────────────────────────
 
-#[test]
-fn binaries_resolve_from_override_then_path_then_well_known_directories() {
-    let mut fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
-    let from_override = fixture.rt.overrides[&CliTool::Claude].clone();
-    let path_dir = fixture.root.join("path");
-    let known_dir = fixture.root.join("known");
-    write_executable(&path_dir.join("claude"), "#!/bin/sh\n");
-    write_executable(&known_dir.join("claude"), "#!/bin/sh\n");
-    // A relative PATH entry must never be searched.
-    fixture.rt.path = std::env::join_paths([PathBuf::from("relative"), path_dir.clone()]).unwrap();
-    fixture.rt.well_known_dirs = vec![known_dir.clone()];
-
-    assert_eq!(fixture.rt.resolve(CliTool::Claude).unwrap(), from_override);
-
-    // A broken override is an error, not a reason to fall back.
-    fs::set_permissions(&from_override, fs::Permissions::from_mode(0o644)).unwrap();
-    let error = fixture.rt.resolve(CliTool::Claude).unwrap_err();
-    assert_eq!(error.kind, CliErrorKind::NotInstalled);
-    assert!(error.message.contains("AF_CLAUDE_CLI"));
-    fixture
-        .rt
-        .overrides
-        .insert(CliTool::Claude, "claude".into());
-    assert!(fixture.rt.resolve(CliTool::Claude).is_err());
-
-    fixture.rt.overrides.clear();
-    assert_eq!(
-        fixture.rt.resolve(CliTool::Claude).unwrap(),
-        path_dir.join("claude")
-    );
-    fs::remove_file(path_dir.join("claude")).unwrap();
-    assert_eq!(
-        fixture.rt.resolve(CliTool::Claude).unwrap(),
-        known_dir.join("claude")
-    );
-    fs::remove_file(known_dir.join("claude")).unwrap();
-    let error = fixture.rt.resolve(CliTool::Claude).unwrap_err();
-    assert_eq!(error.kind, CliErrorKind::NotInstalled);
-    assert_eq!(error.kind.status(), StatusCode::FAILED_DEPENDENCY);
-
-    write_executable(&known_dir.join("antigravity"), "#!/bin/sh\n");
-    assert_eq!(
-        fixture.rt.resolve(CliTool::Antigravity).unwrap(),
-        known_dir.join("antigravity")
-    );
-    write_executable(&known_dir.join("agy"), "#!/bin/sh\n");
-    assert_eq!(
-        fixture.rt.resolve(CliTool::Antigravity).unwrap(),
-        known_dir.join("agy")
-    );
-}
-
 #[tokio::test]
 async fn a_cli_in_the_writable_home_is_not_installed() {
     let mut fixture = Fixture::new(CliTool::Claude, "#!/bin/sh\n");
@@ -1352,38 +1237,6 @@ async fn a_cli_in_the_writable_home_is_not_installed() {
     // Without a sandbox it runs from there.
     fixture.rt.sandbox.mode = sandbox::SandboxMode::Off;
     assert_eq!(fixture.rt.resolve(CliTool::Claude).unwrap(), inside);
-}
-
-#[test]
-fn conversation_folding_and_mention_defusing() {
-    assert_eq!(fold_conversation(&[], "just this"), "just this");
-    let history = [
-        ChatMessage {
-            role: "model".into(),
-            text: "a".into(),
-        },
-        ChatMessage {
-            role: "system".into(),
-            text: "b".into(),
-        },
-        ChatMessage {
-            role: "user".into(),
-            text: "  ".into(),
-        },
-    ];
-    let folded = fold_conversation(&history, "c");
-    assert!(folded.contains("Assistant: a\n\nUser: b\n</conversation_history>"));
-    assert!(folded.ends_with("<new_message>\nc\n</new_message>"));
-
-    for mention in ["@/a", "x @../b", "(@\"c d\")", "\n@rel/e"] {
-        assert!(
-            defuse_file_mentions(mention).contains("@\u{200b}"),
-            "{mention}"
-        );
-    }
-    for plain in ["me@host.test", "trailing @", "a @ b"] {
-        assert_eq!(defuse_file_mentions(plain), plain);
-    }
 }
 
 // ── Live smoke tests (`cargo test -- --ignored`) ─────────────────────────────

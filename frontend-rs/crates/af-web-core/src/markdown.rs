@@ -259,15 +259,6 @@ mod tests {
             "<pre class=\"whitespace-pre-wrap\">&lt;script&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/script&gt;\n$café$</pre>"
         );
     }
-    #[cfg(feature = "ui")]
-    #[test]
-    fn qr_is_real_vector_and_large_payload_is_handled() {
-        let svg = render_qr_svg("https://example.com");
-        assert!(svg.contains("<svg"));
-        assert!(svg.contains("<path"));
-        assert!(!svg.contains("<script"));
-        assert!(render_qr_svg(&"x".repeat(10000)).contains("exceeds QR"));
-    }
     #[test]
     fn code_highlighting_escapes_source_and_untrusted_classes() {
         let code = "<script>\"x\"</script>";

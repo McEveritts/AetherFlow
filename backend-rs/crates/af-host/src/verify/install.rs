@@ -8,8 +8,6 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 
 #[cfg(unix)]
 struct PrivateInstallDirectory {
@@ -18,8 +16,6 @@ struct PrivateInstallDirectory {
     name: std::ffi::CString,
     temporary: std::ffi::CString,
     identity: (u64, u64),
-    #[cfg(test)]
-    path: PathBuf,
 }
 
 #[cfg(unix)]
@@ -66,8 +62,6 @@ impl PrivateInstallDirectory {
             name,
             temporary: temporary.clone(),
             identity: (metadata.dev(), metadata.ino()),
-            #[cfg(test)]
-            path: staging_path,
         })
     }
 }
@@ -92,33 +86,6 @@ impl Drop for PrivateInstallDirectory {
                     self.name.as_ptr(),
                     libc::AT_REMOVEDIR,
                 );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-type PreRenameInstallHook = Box<dyn Fn(&Path, &Path, &str) + Send + Sync>;
-
-#[cfg(test)]
-static PRE_RENAME_INSTALL_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<PreRenameInstallHook>>,
-> = std::sync::OnceLock::new();
-
-#[cfg(test)]
-pub(crate) fn set_pre_rename_install_hook(hook: Option<PreRenameInstallHook>) {
-    let lock = PRE_RENAME_INSTALL_HOOK.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        *guard = hook;
-    }
-}
-
-#[cfg(test)]
-fn invoke_pre_rename_install_hook(dest: &Path, parent: &Path, tmp_name: &str) {
-    if let Some(lock) = PRE_RENAME_INSTALL_HOOK.get() {
-        if let Ok(guard) = lock.lock() {
-            if let Some(ref hook) = *guard {
-                hook(dest, parent, tmp_name);
             }
         }
     }
@@ -524,9 +491,6 @@ pub(crate) fn atomic_install_verified_reader_at_destination<R: Read>(
                 return Err(err);
             }
         };
-
-        #[cfg(test)]
-        invoke_pre_rename_install_hook(dest, &staging.path, &tmp_name);
 
         let mut pre_rename_fd_st: libc::stat = unsafe { std::mem::zeroed() };
         let mut pre_rename_dir_st: libc::stat = unsafe { std::mem::zeroed() };

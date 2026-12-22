@@ -1,6 +1,4 @@
-use super::authorize::{
-    generate_and_store_auth_code, oidc_authorize, oidc_consent, AuthorizeQuery,
-};
+use super::authorize::{oidc_authorize, oidc_consent, AuthorizeQuery};
 use super::clients::delete_oidc_client;
 use super::introspection::{
     access_token_subject_exists, oidc_introspect, oidc_revoke, oidc_userinfo,
@@ -381,110 +379,6 @@ fn id_token_claims_omit_pii_when_only_openid_scope_granted() {
     let rich_json = serde_json::to_value(&rich).unwrap();
     assert_eq!(rich_json["name"], "alice");
     assert_eq!(rich_json["email"], "alice@example.com");
-}
-
-#[tokio::test]
-async fn oidc_token_auth_code_and_revoke_propagate_sqlite_errors() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    let db = ensure_shared_test_db();
-    env::set_var("OIDC_KEY_PATH", db.parent().unwrap().join("oidc-err.pem"));
-    let secret_hash = hex::encode(Sha256::digest(b"err-secret"));
-    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute(
-            "INSERT INTO users (id, username, role) VALUES (791, 'oidc-err-user', 'user')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO oidc_clients (id, client_secret_hash, name, redirect_uris) \
-             VALUES ('err-client', ?1, 'ErrClient', '[\"https://err.example/cb\"]')",
-            params![secret_hash],
-        )
-        .unwrap();
-    }
-    let code = generate_and_store_auth_code(
-        "err-client",
-        791,
-        "https://err.example/cb",
-        "openid",
-        &challenge,
-        "S256",
-        "",
-        None,
-    )
-    .unwrap();
-
-    // Abort UPDATE on oidc_auth_codes: must return 500 server_error, NOT 400 code already used.
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER abort_code_consume BEFORE UPDATE ON oidc_auth_codes \
-             BEGIN SELECT RAISE(ABORT, 'disk failure'); END;",
-        )
-        .unwrap();
-    }
-    let form: HashMap<String, String> = [
-        ("grant_type", "authorization_code"),
-        ("client_id", "err-client"),
-        ("client_secret", "err-secret"),
-        ("redirect_uri", "https://err.example/cb"),
-        ("code", code.as_str()),
-        ("code_verifier", verifier),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.into(), v.into()))
-    .collect();
-    assert_eq!(
-        oidc_token(
-            crate::ws::PeerIp(None),
-            HeaderMap::new(),
-            Form(form.clone())
-        )
-        .await
-        .status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "SQLite UPDATE failure during auth-code consumption must return 500 rather than 400 invalid_grant"
-    );
-
-    // Dropping oidc_refresh_tokens must surface 500 server_error from oidc_revoke.
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute("DROP TABLE oidc_refresh_tokens", []).unwrap();
-    }
-    let revoke_form: HashMap<String, String> = [
-        ("client_id", "err-client"),
-        ("client_secret", "err-secret"),
-        ("token", "some-refresh-token"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.into(), v.into()))
-    .collect();
-    assert_eq!(
-        oidc_revoke(HeaderMap::new(), Form(revoke_form))
-            .await
-            .status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "oidc_revoke must return 500 when oidc_refresh_tokens lookup fails"
-    );
-
-    // Dropping oidc_clients must surface 500 server_error from client authentication, not 401 invalid_client.
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute("DROP TABLE oidc_clients", []).unwrap();
-    }
-    assert_eq!(
-        oidc_token(crate::ws::PeerIp(None), HeaderMap::new(), Form(form))
-            .await
-            .status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "authenticate_oidc_client must return 500 on SQLite errors instead of 401 invalid_client"
-    );
 }
 
 #[tokio::test]

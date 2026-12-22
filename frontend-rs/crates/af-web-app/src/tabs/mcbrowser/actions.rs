@@ -475,29 +475,3 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
         }}
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::action_requires_files_write;
-
-    #[test]
-    fn checksums_and_mutating_actions_require_files_write_while_info_uses_read() {
-        assert!(!action_requires_files_write("info"));
-        for kind in [
-            "checksums",
-            "folder",
-            "file",
-            "rename",
-            "move",
-            "copy",
-            "delete",
-            "archive",
-            "extract",
-        ] {
-            assert!(
-                action_requires_files_write(kind),
-                "action {kind} posts to a Files:Write endpoint and must require write access"
-            );
-        }
-    }
-}

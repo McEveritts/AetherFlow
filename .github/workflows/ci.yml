@@ -41,14 +41,14 @@ jobs:
             --pattern 'test_modern_stack_env.py'
 
   node-installers:
-    name: Node Application Installer Regression Tests (Shard ${{ matrix.shard }}/2)
+    name: Node Application Installer Regression Tests (Shard ${{ matrix.shard }}/1)
     if: ${{ !(github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/Nightly')) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
-        shard: [1, 2]
+        shard: [1]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -75,7 +75,7 @@ jobs:
             bash -n packages/common.sh packages/lib/*.sh
             python3 tests/check_shell_hygiene.py
           fi
-          PATH="$PATH:/usr/sbin" /usr/bin/python3 tests/run_parallel_tests.py --shard "${TEST_SHARD}/2"
+          PATH="$PATH:/usr/sbin" /usr/bin/python3 tests/run_parallel_tests.py --shard "${TEST_SHARD}/1"
 
   release-lifecycle-smoke:
     name: v4 Release, Bootstrap, OS Matrix & Lifecycle Smoke Gate
@@ -167,8 +167,8 @@ jobs:
 
   frontend-rs:
     name: Frontend (Rust WASM Build)
+    # Skipped on push to nightly/Nightly because frontend-rs-checks is skipped (release.yml owns nightly builds & E2E).
     needs: [frontend-rs-checks]
-    if: ${{ always() && !cancelled() && (needs.frontend-rs-checks.result == 'success' || needs.frontend-rs-checks.result == 'skipped') }}
     runs-on: ubuntu-22.04
     env:
       CARGO_INCREMENTAL: "0"
@@ -285,8 +285,8 @@ jobs:
 
   backend-rs:
     name: Backend, CLI & LibreSpeed (Rust Build)
+    # Skipped on push to nightly/Nightly because backend-rs-checks is skipped (release.yml owns nightly builds & E2E).
     needs: [backend-rs-checks]
-    if: ${{ always() && !cancelled() && (needs.backend-rs-checks.result == 'success' || needs.backend-rs-checks.result == 'skipped') }}
     runs-on: ubuntu-22.04
     env:
       CARGO_INCREMENTAL: "0"

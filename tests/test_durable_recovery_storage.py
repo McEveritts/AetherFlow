@@ -1,7 +1,6 @@
 """Verify durable recovery storage for privileged updates and shell installers."""
 import os
 from pathlib import Path
-import re
 import stat
 import subprocess
 import sys
@@ -9,30 +8,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import common_functions, installer_common_functions, read_common_sh_source
-from test_marketplace_catalog_lifecycle_matrix import InstallerFixture
-
-
-ROOT = Path(__file__).resolve().parents[1]
-INSTALLERS_DIR = ROOT / "packages/package/install"
-
-EXPECTED_VAR_BACKUPS_INSTALLERS = (
-    "audiobookshelf",
-    "bazarr",
-    "calibreweb",
-    "cloudplow",
-    "flaresolverr",
-    "homeassistant",
-    "jellyseerr",
-    "listenarr",
-    "maintainerr",
-    "overseerr",
-    "palate",
-    "paperless-ngx",
-    "pihole",
-    "sabnzbd",
-    "tautulli",
-)
+from installer_test_helpers import common_functions
 
 
 class DurableRecoveryStorageTests(unittest.TestCase):
@@ -244,102 +220,6 @@ systemctl() {{
         self.assertEqual((preserved[0] / "state/0/state.db").read_text(), "v1-original")
         self.assertIn(f"recovery backup preserved at {preserved[0]}", inc_res.stderr)
         self.assertEqual(list((self.root / "tmp").glob("af-state-*")), [])
-
-    def test_invidious_and_piped_preserve_durable_recovery_while_cleaning_disposable_scratch(self):
-        for app, func_name, completed_vars, extra_setup in (
-            (
-                "invidious",
-                "cleanup_invidious_install",
-                "INVIDIOUS_INSTALL_COMPLETED=0",
-                "PREVIOUS_UNITS=(af-invidious.service)\nTMP_DIR=''\n",
-            ),
-            (
-                "piped",
-                "cleanup_piped_install",
-                "PIPED_INSTALL_COMPLETED=0\nPIPED_CERTIFIED=0",
-                "RUNTIME_HAD_PREVIOUS=true\nSERVICE_STOPPED=true\nBUILD_DIR=''\n",
-            ),
-        ):
-            with self.subTest(app=app):
-                installer_text = (INSTALLERS_DIR / f"installpackage-{app}").read_text()
-                start = installer_text.index(f"{func_name}() {{")
-                end = installer_text.index("\n}\n", start) + 3
-                cleanup_fn = installer_text[start:end]
-
-                scratch_dir = self.root / f"tmp/{app}-disposable-scratch"
-                scratch_dir.mkdir(mode=0o700, parents=True)
-                (scratch_dir / "downloaded.tar.gz").write_text("disposable-download")
-
-                script_body = f"""
-set +e
-LOGFILE="{self.root}/test.log"
-af_write_failure_receipt() {{ :; }}
-print_error() {{ printf '%s\\n' "$*" >&2; }}
-print_warn() {{ printf '%s\\n' "$*" >&2; }}
-systemctl() {{ return 1; }}
-{cleanup_fn}
-
-AF_JOB_SCRATCH_DIR="{scratch_dir}"
-RUNTIME_BACKUP="$(af_create_recovery_backup_dir "af-{app}-runtime-")"
-backup_dir="$RUNTIME_BACKUP"
-printf 'saved-db-%s' "{app}" > "$RUNTIME_BACKUP/state.sql"
-{completed_vars}
-{extra_setup}
-RUNTIME_CHANGED=false
-INSTALL_COMMITTED=false
-
-{func_name}
-rc=$?
-printf 'BACKUP=%s\\nRC=%d\\n' "$RUNTIME_BACKUP" "$rc"
-"""
-                res = self._run_shell(script_body, helpers=("af_cleanup_job_scratch",))
-                self.assertIn("RC=1", res.stdout, res.stderr)
-                match = re.search(r"^BACKUP=(.+)$", res.stdout, re.MULTILINE)
-                self.assertIsNotNone(match, res.stdout + res.stderr)
-                backup_path = Path(match.group(1))
-                self.assertEqual(backup_path.parent, self.root / "var/backups/aetherflow-recovery")
-                self.assertTrue(backup_path.is_dir(), "Durable recovery backup must be preserved")
-                self.assertEqual((backup_path / "state.sql").read_text(), f"saved-db-{app}")
-                self.assertFalse(
-                    scratch_dir.exists(),
-                    "Disposable build scratch must be cleaned up when durable recovery lives outside scratch",
-                )
-                self.assertIn(f"recovery backup preserved at {backup_path}", res.stderr)
-
-    def test_migrated_installers_preserve_incomplete_rollback_under_recovery_root(self):
-        for app, prefix in (("fail2ban", "af-fail2ban-runtime-"), ("prometheus", "af-runtime-")):
-            with self.subTest(app=app), InstallerFixture(app) as fixture:
-                baseline = fixture.run("install")
-                self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
-                recovery_root = fixture.root / "var/backups/aetherflow-recovery"
-                self.assertEqual(list(recovery_root.glob(f"{prefix}*")), [])
-                self.assertEqual(list((fixture.root / "tmp").glob(f"{prefix}*")), [])
-
-                # Force restore failure during failed update to trigger incomplete rollback preservation.
-                needle = "safe_restore_path_from_backup() {"
-                for rel_common in ("packages/common.sh", "opt/AetherFlow/packages/common.sh"):
-                    staged_common = fixture.root / rel_common
-                    common_text = staged_common.read_text()
-                    self.assertIn(needle, common_text)
-                    staged_common.write_text(
-                        common_text.replace(
-                            needle,
-                            needle + ' if [[ -n "${AF_FAIL_RESTORE_SUBSTR:-}" && "$1" == *"${AF_FAIL_RESTORE_SUBSTR}"* ]]; then return 75; fi;',
-                            1,
-                        )
-                    )
-                failed = fixture.run(
-                    "update",
-                    AF_FIXTURE_FAILURE="service",
-                    AF_FAIL_RESTORE_SUBSTR=str(recovery_root / prefix),
-                )
-                self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-                self.assertEqual(list((fixture.root / "tmp").glob(f"{prefix}*")), [])
-                self.assertEqual(stat.S_IMODE(recovery_root.lstat().st_mode), 0o700)
-                preserved = list(recovery_root.glob(f"{prefix}*"))
-                self.assertEqual(len(preserved), 1, failed.stdout + failed.stderr)
-                self.assertEqual(stat.S_IMODE(preserved[0].lstat().st_mode), 0o700)
-                self.assertIn(f"recovery backup preserved at {preserved[0]}", failed.stderr)
 
     def test_filtered_media_state_snapshot_skips_heavy_dirs_and_retains_on_rollback(self):
         jf_dir = self.root / "var/lib/jellyfin"

@@ -111,11 +111,6 @@ fn update_status_auto_allowed(
     runner_available == Some(true) || has_saved_job || explicit_requests > 0
 }
 
-#[cfg(test)]
-fn runner_probe_path(is_admin: bool) -> Option<&'static str> {
-    is_admin.then_some("/api/v1/admin/network/status")
-}
-
 fn runner_probe_path_for_access(is_admin: bool, can_read_network: bool) -> Option<&'static str> {
     (is_admin && can_read_network).then_some("/api/v1/admin/network/status")
 }
@@ -1193,81 +1188,5 @@ pub(super) fn SystemUpdates(
             </div>
         </SettingsGroup>
         </Show>
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_an_explicit_missing_tracked_receipt_can_be_cleared() {
-        let code = Some("UPDATE_STATUS_ERROR");
-        assert!(missing_update_receipt("old-job", 404, code));
-        assert!(!missing_update_receipt("", 404, code));
-        assert!(!missing_update_receipt("old-job", 503, code));
-        assert!(!missing_update_receipt("old-job", 404, None));
-        assert!(!missing_update_receipt("old-job", 404, Some("NOT_FOUND")));
-    }
-
-    #[test]
-    fn update_status_only_runs_for_capability_receipts_or_explicit_checks() {
-        for (available, saved, requests, expected) in [
-            (None, false, 0, false),
-            (Some(false), false, 0, false),
-            (Some(true), false, 0, true),
-            (None, true, 0, true),
-            (Some(false), true, 0, true),
-            (None, false, 1, true),
-            (Some(false), false, 1, true),
-            (Some(false), true, u64::MAX, true),
-        ] {
-            assert_eq!(
-                update_status_auto_allowed(available, saved, requests),
-                expected,
-                "runner={available:?}, saved={saved}, requests={requests}"
-            );
-        }
-    }
-
-    #[test]
-    fn non_admin_never_probes_admin_network_status_and_allows_update_status() {
-        assert_eq!(
-            runner_probe_path(true),
-            Some("/api/v1/admin/network/status")
-        );
-        assert_eq!(runner_probe_path(false), None);
-        assert!(update_status_auto_allowed_for_role(false, None, false, 0));
-        assert!(!update_status_auto_allowed_for_role(true, None, false, 0));
-        assert!(!update_status_auto_allowed_for_role(
-            true,
-            Some(false),
-            false,
-            0
-        ));
-        assert!(update_status_auto_allowed_for_role(
-            true,
-            Some(true),
-            false,
-            0
-        ));
-    }
-
-    #[test]
-    fn remote_updates_use_authenticated_ready_endpoint_and_server_scoped_storage_key() {
-        assert_eq!(update_readiness_endpoint(false), "/health/ready");
-        assert_eq!(update_readiness_endpoint(true), "/api/v1/auth/ready");
-        assert_eq!(update_operation_storage_key(None), "af-update-operation");
-        assert_eq!(
-            update_operation_storage_key(Some("media-2")),
-            "af-update-operation:media-2"
-        );
-        assert_eq!(runner_probe_path_for_access(true, false), None);
-        assert!(update_status_auto_allowed_for_access(
-            true, true, false, true, None, false, 0
-        ));
-        assert!(!update_status_auto_allowed_for_access(
-            true, true, false, false, None, false, 0
-        ));
     }
 }

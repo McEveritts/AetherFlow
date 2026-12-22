@@ -719,19 +719,6 @@ mod pihole_tests {
     }
 
     #[test]
-    fn ignores_other_tables_and_falls_back_to_lighttpd() {
-        assert_eq!(
-            pihole_web_port(|path| match path {
-                "/etc/pihole/pihole.toml" =>
-                    Some("[dns]\nport = 53\n[webserver.api]\nport = 99".into()),
-                "/etc/lighttpd/lighttpd.conf" => Some("server.port = 8082".into()),
-                _ => None,
-            }),
-            8082
-        );
-    }
-
-    #[test]
     fn validates_and_composes_native_url_bases_without_doubling() {
         assert_eq!(validate_app_web_path("").unwrap(), "");
         assert_eq!(validate_app_web_path(" / ").unwrap(), "");

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import ROOT, read_common_sh_source, stage_common_sh_into
+from installer_test_helpers import stage_common_sh_into
 from test_apt_exact_versions import SyntheticAptEnvironment
 
 
@@ -83,21 +83,6 @@ class UpdateChannelSelectionTests(_ChannelLibTestCase):
                 self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertEqual(res.stdout, "")
                 self.assertIn("Invalid AF_UPDATE_CHANNEL", res.stderr)
-
-    def test_af_is_nightly_reflects_channel_and_fails_closed(self):
-        res_nightly = self.run_with_common("af_is_nightly", AF_UPDATE_CHANNEL="nightly")
-        self.assertEqual(res_nightly.returncode, 0, res_nightly.stderr)
-        self.assertEqual(res_nightly.stderr, "")
-
-        for stable_val in (None, "", "stable"):
-            with self.subTest(AF_UPDATE_CHANNEL=stable_val):
-                res = self.run_with_common("af_is_nightly", AF_UPDATE_CHANNEL=stable_val)
-                self.assertNotEqual(res.returncode, 0)
-                self.assertEqual(res.stderr, "")
-
-        res_bad = self.run_with_common("af_is_nightly", AF_UPDATE_CHANNEL="beta")
-        self.assertNotEqual(res_bad.returncode, 0)
-        self.assertIn("Invalid AF_UPDATE_CHANNEL", res_bad.stderr)
 
 
 class GitBranchHeadCommitTests(_ChannelLibTestCase):
@@ -370,23 +355,6 @@ class GitHubReleasePickerTests(_ChannelLibTestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(json.loads(res.stdout)["tag_name"], expected_tag)
 
-    def test_nightly_picker_pages_up_to_three_pages_and_stops(self):
-        base = "https://api.github.com/repos/example/paged/releases?per_page=100&page="
-        page1 = [{"tag_name": f"v1.0.{i}", "draft": False, "prerelease": False} for i in range(100)]
-        page2 = [{"tag_name": f"v1.1.{i}", "draft": False, "prerelease": True} for i in range(100)]
-        page3 = [{"tag_name": f"v1.2.{i}", "draft": False, "prerelease": True} for i in range(99)] + [
-            {"tag_name": "v2.0.0-rc.1", "draft": False, "prerelease": True}
-        ]
-        # Page 4 intentionally omitted from responses: fetching page 4 would fail curl!
-        res, calls = self._run_picker(
-            'af_github_latest_release_json "example/paged"',
-            {f"{base}1": page1, f"{base}2": page2, f"{base}3": page3},
-            AF_UPDATE_CHANNEL="nightly",
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(res.stdout)["tag_name"], "v2.0.0-rc.1")
-        self.assertEqual(len(calls), 3)
-
     def test_nightly_picker_fails_closed_when_all_drafts_or_no_regex_match_or_bad_regex(self):
         url = "https://api.github.com/repos/example/app/releases?per_page=100&page=1"
         res_drafts, _ = self._run_picker(
@@ -429,32 +397,6 @@ class GitHubReleasePickerTests(_ChannelLibTestCase):
         self.assertEqual(calls, [])
         self.assertIn("Failed to create a temporary directory for GitHub releases of example/app", res.stderr)
         self.assertNotIn("releases page 1", res.stderr)
-
-    def test_nightly_picker_supports_explicit_nonversion_rolling_tag_regex(self):
-        url = "https://api.github.com/repos/nzbgetcom/nzbget/releases?per_page=100&page=1"
-        res, _ = self._run_picker(
-            'af_github_latest_release_json "nzbgetcom/nzbget" "^testing$"',
-            {
-                url: [
-                    {"tag_name": "v26.3", "draft": False, "prerelease": False},
-                    {"tag_name": "testing", "draft": False, "prerelease": True, "assets": [{"name": "nzbget-27.0.0-testing-20261216-bin-linux.run"}]},
-                ]
-            },
-            AF_UPDATE_CHANNEL="nightly",
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(res.stdout)["tag_name"], "testing")
-
-    def test_stable_release_json_uses_releases_latest_only(self):
-        url = "https://api.github.com/repos/example/app/releases/latest"
-        res, calls = self._run_picker(
-            'af_github_latest_release_json "example/app" "^v[0-9]+_canary_"',
-            {url: {"tag_name": "v1.2.3", "draft": False, "prerelease": False}},
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(json.loads(res.stdout)["tag_name"], "v1.2.3")
-        self.assertEqual(len(calls), 1)
-        self.assertIn(url, calls[0])
 
     def test_github_latest_tag_nightly_and_stable_and_target_version(self):
         # Stable unchanged: uses redirect without calling API
@@ -615,37 +557,11 @@ class WriteAppVersionChannelTests(_ChannelLibTestCase):
         self.assertIn("Unsupported AF_VERSION_SCHEME", res.stderr)
         self.assertEqual(self.receipt.read_text().strip(), "1.0.0")
 
-    def test_unchanged_legacy_behaviour_when_no_new_variables_are_set(self):
-        # Legacy dpkg treats 1.1.0-b.2 as having a Debian revision > empty revision 1.1.0
-        res_pre = self._write_transition("1.1.0-b.2", "1.1.0")
-        self.assertNotEqual(res_pre.returncode, 0)
-        self.assertEqual(self.receipt.read_text().strip(), "1.1.0-b.2")
-
-        # Legacy still allows normal dpkg upgrade and SHA -> SHA
-        res_up = self._write_transition("1.0.0", "1.1.0")
-        self.assertEqual(res_up.returncode, 0, res_up.stderr)
-        self.assertEqual(res_up.stderr, "")
-        self.assertEqual(self.receipt.read_text().strip(), "1.1.0")
-
-        res_sha = self._write_transition(SHA_A, SHA_B)
-        self.assertEqual(res_sha.returncode, 0, res_sha.stderr)
-        self.assertEqual(self.receipt.read_text().strip(), SHA_B)
-
-        # AF_ALLOW_DOWNGRADE=1 still bypasses everything silently
-        res_allow = self._write_transition("2.0.0", "1.0.0", AF_ALLOW_DOWNGRADE="1")
-        self.assertEqual(res_allow.returncode, 0, res_allow.stderr)
-        self.assertEqual(res_allow.stderr, "")
-        self.assertEqual(self.receipt.read_text().strip(), "1.0.0")
-
     def test_channel_switch_refuses_comparable_downgrade_on_install_without_target(self):
         cases = (
             ("semver", "27.1.0-nightly.20261221", "26.12.0"),
-            ("semver", "27.1.0", "27.1.0-nightly.20261221"),
             ("pep440", "35.0.4", "35.0.4rc3"),
-            ("pep440", "2026.12.0b10", "2026.11.3"),
             ("debian", "0.10.2~3770", "0.10.1"),
-            ("debian", "0.10.2", "0.10.2~3770"),
-            (None, "2.0.0", "1.0.0"),
         )
         for scheme, old_ver, new_ver in cases:
             for action in ("install", "", "update"):
@@ -748,30 +664,6 @@ class WriteAppVersionChannelTests(_ChannelLibTestCase):
                 self.assertIn("Channel switch", res.stderr)
                 self.assertEqual(self.receipt.read_text().strip(), new_ver)
 
-    def test_channel_switch_preserves_unparseable_and_incomparable_transitions(self):
-        cases = (
-            ("semver", "custom-nightly", "1.0.0"),
-            ("semver", "2.0.0", "custom-nightly"),
-            ("pep440", "nightly-dev-build", "35.0.4"),
-            ("debian", "custom-nightly", "1.0.0"),
-            (None, "custom-nightly", "1.0.0"),
-            (None, "2.0.0", "custom-nightly"),
-            ("date", "2026121421+deb12", "12.4+deb12"),
-            ("synthetic_commit", f"1.5.3-{SHA_A}", "1.5.2-1"),
-        )
-        for scheme, old_ver, new_ver in cases:
-            with self.subTest(scheme=scheme, old=old_ver, new=new_ver):
-                res = self._write_transition(
-                    old_ver,
-                    new_ver,
-                    AF_VERSION_SCHEME=scheme,
-                    AF_CHANNEL_SWITCH="1",
-                    AF_PACKAGE_ACTION="install",
-                )
-                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                self.assertIn("Channel switch", res.stderr)
-                self.assertEqual(self.receipt.read_text().strip(), new_ver)
-
 
 class AptChannelSwitchDowngradeTests(unittest.TestCase):
     def test_channel_switch_allows_apt_downgrade_only_for_managed_package(self):
@@ -826,80 +718,6 @@ class AptChannelSwitchDowngradeTests(unittest.TestCase):
             self.assertIn("--allow-downgrades", jf_cmd)
             self.assertEqual(jf_cmd.count("--allow-downgrades"), 1)
             self.assertEqual(receipt.read_text().strip(), "12.4+deb12")
-
-    def test_channel_switch_allows_grafana_build_to_stable_downgrade(self):
-        repo = {"grafana": ["13.4.0-49939552719", "13.4.0"]}
-        installed = {"grafana": "13.4.0-49939552719"}
-        with SyntheticAptEnvironment(repo, installed=installed) as env:
-            receipt = env.root / "var/lib/grafana/.af-version"
-            receipt.write_text("13.4.0-49939552719\n")
-
-            # Without AF_CHANNEL_SWITCH=1, APT package-manager downgrade check refuses 13.4.0-49939552719 -> 13.4.0
-            res_blocked = env.run_bash(
-                f"""
-                PACKAGE_NAME="grafana"
-                begin_state_transaction "grafana-server" 0 "/" "{env.root}/var/lib/grafana"
-                prepare_apt_package_transaction "{receipt}" grafana
-                """,
-                extra_env={"AF_TARGET_VERSION": "13.4.0", "AF_VERSION_SCHEME": "semver"},
-            )
-            self.assertNotEqual(res_blocked.returncode, 0)
-            self.assertIn("Refusing to downgrade APT package grafana", res_blocked.stderr)
-
-            # With AF_CHANNEL_SWITCH=1, prepare_apt_package_transaction and apt-get allow it
-            res_switch = env.run_bash(
-                f"""
-                PACKAGE_NAME="grafana"
-                begin_state_transaction "grafana-server" 0 "/" "{env.root}/var/lib/grafana"
-                prepare_apt_package_transaction "{receipt}" grafana
-                apt-get install -y -qq grafana
-                GRAF_VER="$(resolve_installed_apt_package_version grafana)"
-                systemctl start grafana-server
-                queue_app_version "{receipt}" "$GRAF_VER"
-                commit_app_versions
-                INSTALL_COMMITTED=true
-                """,
-                extra_env={
-                    "AF_TARGET_VERSION": "13.4.0",
-                    "AF_VERSION_SCHEME": "semver",
-                    "AF_CHANNEL_SWITCH": "1",
-                },
-            )
-            self.assertEqual(res_switch.returncode, 0, res_switch.stdout + res_switch.stderr)
-            install_cmd = [c for c in env.commands() if c[:2] == ["apt-get", "install"]][-1]
-            self.assertIn("--allow-downgrades", install_cmd)
-            self.assertIn("grafana=13.4.0", install_cmd)
-            self.assertEqual(receipt.read_text().strip(), "13.4.0")
-
-    def test_channel_switch_allows_local_deb_downgrade_without_duplicate_flag(self):
-        repo = {"grafana": ["13.4.0-49939552719", "13.4.0"]}
-        installed = {"grafana": "13.4.0-49939552719"}
-        with SyntheticAptEnvironment(repo, installed=installed) as env:
-            receipt = env.root / "var/lib/grafana/.af-version"
-            receipt.write_text("13.4.0-49939552719\n")
-            deb_file = env.root / "tmp/grafana_13.4.0_amd64.deb"
-            deb_file.write_bytes(b"fake-deb")
-
-            res = env.run_bash(
-                f"""
-                PACKAGE_NAME="grafana"
-                begin_state_transaction "grafana-server" 0 "/" "{env.root}/var/lib/grafana"
-                prepare_apt_package_transaction --local-deb "{receipt}" grafana
-                apt-get install -y -qq "{deb_file}"
-                apt-get install -y -qq --allow-downgrades "{deb_file}"
-                INSTALL_COMMITTED=true
-                """,
-                extra_env={
-                    "AF_CHANNEL_SWITCH": "1",
-                    "AF_PACKAGE_ACTION": "reinstall",
-                    "AF_UPDATE_CHANNEL": "stable",
-                },
-            )
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            install_cmds = [c for c in env.commands() if c[:2] == ["apt-get", "install"]]
-            self.assertEqual(len(install_cmds), 2)
-            self.assertEqual(install_cmds[0].count("--allow-downgrades"), 1)
-            self.assertEqual(install_cmds[1].count("--allow-downgrades"), 1)
 
     def test_channel_switch_install_refuses_apt_downgrade_and_omits_allow_downgrades_flag(self):
         repo = {

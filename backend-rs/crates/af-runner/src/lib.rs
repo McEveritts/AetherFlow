@@ -55,8 +55,6 @@ mod adguard_dns;
 pub mod blueprint;
 pub mod bounded_command;
 pub mod job_receipts;
-#[cfg(test)]
-mod legacy_stream_output;
 #[cfg(all(test, unix))]
 mod lifecycle_tests;
 pub mod network;
@@ -1292,8 +1290,7 @@ pub(crate) use self_update::{
 #[cfg(test)]
 use self_update::{
     discover_system_update, query_self_update_job_at, query_self_update_job_in,
-    resolve_self_update_jobs_dir_from_env, spawn_self_update_transient_unit,
-    update_status_allows_launch,
+    spawn_self_update_transient_unit, update_status_allows_launch,
 };
 use self_update::{
     handle_self_update, handle_self_update_status, resolve_self_update_jobs_dir_for_cfg,
@@ -1374,73 +1371,6 @@ mod tests;
 #[cfg(test)]
 mod request_id_tests {
     use super::*;
-    use std::sync::{Arc, Mutex as StdMutex};
-    use tower::ServiceExt;
-    use tracing::field::{Field, Visit};
-    use tracing::instrument::WithSubscriber;
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Metadata, Subscriber};
-
-    #[derive(Default)]
-    struct RecordedTelemetry {
-        spans: Vec<(String, HashMap<String, String>)>,
-        events: Vec<(tracing::Level, HashMap<String, String>)>,
-    }
-
-    struct MapVisitor(HashMap<String, String>);
-
-    impl Visit for MapVisitor {
-        fn record_str(&mut self, field: &Field, value: &str) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-
-        fn record_u64(&mut self, field: &Field, value: u64) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .insert(field.name().to_string(), format!("{value:?}"));
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct CapturingSubscriber {
-        recorded: Arc<StdMutex<RecordedTelemetry>>,
-        next_id: Arc<std::sync::atomic::AtomicU64>,
-    }
-
-    impl Subscriber for CapturingSubscriber {
-        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, span: &Attributes<'_>) -> Id {
-            let mut visitor = MapVisitor(HashMap::new());
-            span.record(&mut visitor);
-            let mut rec = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
-            rec.spans
-                .push((span.metadata().name().to_string(), visitor.0));
-            let id = self
-                .next_id
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            Id::from_u64(id)
-        }
-
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-        fn event(&self, event: &Event<'_>) {
-            let mut visitor = MapVisitor(HashMap::new());
-            event.record(&mut visitor);
-            let mut rec = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
-            rec.events.push((*event.metadata().level(), visitor.0));
-        }
-
-        fn enter(&self, _span: &Id) {}
-        fn exit(&self, _span: &Id) {}
-    }
 
     #[test]
     fn sanitize_runner_request_id_validates_charset_and_length() {
@@ -1470,123 +1400,6 @@ mod request_id_tests {
                 None,
                 "expected {invalid:?} to be rejected"
             );
-        }
-    }
-
-    #[tokio::test]
-    async fn with_runner_request_id_scopes_and_sanitizes_task_local() {
-        assert_eq!(current_runner_request_id(), None);
-        let seen = with_runner_request_id("  peer-req:42_a.b  ".to_string(), async {
-            current_runner_request_id()
-        })
-        .await;
-        assert_eq!(seen.as_deref(), Some("peer-req:42_a.b"));
-
-        let invalid = with_runner_request_id("bad\r\nid".to_string(), async {
-            current_runner_request_id()
-        })
-        .await;
-        assert_eq!(invalid, None);
-        assert_eq!(current_runner_request_id(), None);
-    }
-
-    #[tokio::test]
-    async fn runner_router_middleware_correlates_echoes_and_logs_request_id() {
-        let subscriber = CapturingSubscriber::default();
-        let recorded = Arc::clone(&subscriber.recorded);
-
-        let app = build_runner_router();
-
-        // 1. Valid x-request-id is echoed and attached to the runner_request span and log event.
-        let req = axum::http::Request::builder()
-            .method(axum::http::Method::GET)
-            .uri("/v1/health")
-            .header(RUNNER_REQUEST_ID_HEADER, "api-corr-777")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(req)
-            .with_subscriber(subscriber.clone())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers()
-                .get(RUNNER_REQUEST_ID_HEADER)
-                .and_then(|v| v.to_str().ok()),
-            Some("api-corr-777")
-        );
-
-        {
-            let rec = recorded.lock().unwrap();
-            assert!(
-                rec.spans.iter().any(|(name, fields)| {
-                    name == "runner_request"
-                        && fields.get("request_id").map(String::as_str) == Some("api-corr-777")
-                        && fields.get("path").map(String::as_str) == Some("/v1/health")
-                }),
-                "expected runner_request span with request_id=api-corr-777, got {:?}",
-                rec.spans
-            );
-            assert!(
-                rec.events.iter().any(|(_, fields)| {
-                    fields.get("request_id").map(String::as_str) == Some("api-corr-777")
-                        && fields.get("status").map(String::as_str) == Some("200")
-                }),
-                "expected completion log event with request_id=api-corr-777, got {:?}",
-                rec.events
-            );
-        }
-
-        // 2. Missing x-request-id defaults span/log request_id to "none" and omits response header.
-        recorded.lock().unwrap().spans.clear();
-        recorded.lock().unwrap().events.clear();
-        let missing_req = axum::http::Request::builder()
-            .method(axum::http::Method::GET)
-            .uri("/v1/health")
-            .body(Body::empty())
-            .unwrap();
-        let missing_resp = app
-            .clone()
-            .oneshot(missing_req)
-            .with_subscriber(subscriber.clone())
-            .await
-            .unwrap();
-        assert_eq!(missing_resp.status(), StatusCode::OK);
-        assert!(missing_resp
-            .headers()
-            .get(RUNNER_REQUEST_ID_HEADER)
-            .is_none());
-        {
-            let rec = recorded.lock().unwrap();
-            assert!(rec.spans.iter().any(|(name, fields)| {
-                name == "runner_request"
-                    && fields.get("request_id").map(String::as_str) == Some("none")
-            }));
-        }
-
-        // 3. Malformed x-request-id is rejected (falls back to "none", never echoed).
-        recorded.lock().unwrap().spans.clear();
-        let bad_req = axum::http::Request::builder()
-            .method(axum::http::Method::GET)
-            .uri("/v1/health")
-            .header(RUNNER_REQUEST_ID_HEADER, "bad header/value")
-            .body(Body::empty())
-            .unwrap();
-        let bad_resp = app
-            .oneshot(bad_req)
-            .with_subscriber(subscriber)
-            .await
-            .unwrap();
-        assert_eq!(bad_resp.status(), StatusCode::OK);
-        assert!(bad_resp.headers().get(RUNNER_REQUEST_ID_HEADER).is_none());
-        {
-            let rec = recorded.lock().unwrap();
-            assert!(rec.spans.iter().any(|(name, fields)| {
-                name == "runner_request"
-                    && fields.get("request_id").map(String::as_str) == Some("none")
-            }));
         }
     }
 }

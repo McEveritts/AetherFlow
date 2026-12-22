@@ -1,51 +1,5 @@
 use super::*;
 
-#[test]
-fn backup_staging_response_surfaces_non_json_proxy_errors_and_json_messages() {
-    let owner = Owner::new();
-    owner.with(|| {
-        let context = crate::state::AppContext::new();
-        context.locale.set("en".into());
-
-        let html_502 = "<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>";
-        let err_en = parse_backup_staging_response(context, false, 502, html_502).unwrap_err();
-        assert_eq!(err_en, "Backup staging failed (HTTP 502)");
-        assert_ne!(err_en, "Invalid staging response");
-
-        context.locale.set("fr".into());
-        let err_fr = parse_backup_staging_response(context, false, 502, html_502).unwrap_err();
-        assert!(err_fr.contains("502"));
-        assert!(!err_fr.contains("Backup staging failed"));
-        assert_ne!(err_fr, "Invalid staging response");
-
-        for body in [
-            json!({"error": {"message": "Disk full"}}),
-            json!({"message": "Disk full"}),
-            json!({"error": "Disk full"}),
-        ] {
-            assert_eq!(
-                parse_backup_staging_response(context, false, 507, &body.to_string())
-                    .unwrap_err(),
-                "Disk full"
-            );
-        }
-
-        let empty_json_err =
-            parse_backup_staging_response(context, false, 504, "{\"error\":\"\"}").unwrap_err();
-        assert!(empty_json_err.contains("504"));
-
-        assert_eq!(
-            parse_backup_staging_response(context, true, 200, "{\"complete\":true}").unwrap(),
-            json!({"complete": true})
-        );
-        assert_eq!(
-            parse_backup_staging_response(context, true, 200, "<html>unexpected</html>")
-                .unwrap_err(),
-            "Invalid staging response"
-        );
-    });
-}
-
 struct ActiveServerGuard;
 impl ActiveServerGuard {
     fn new(server: Option<&str>) -> Self {

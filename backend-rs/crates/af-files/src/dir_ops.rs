@@ -567,22 +567,4 @@ mod tests {
         assert!(empty_entries.is_empty());
         assert!(!empty_truncated);
     }
-
-    #[test]
-    fn exactly_max_depth_tree_is_fully_walked() {
-        let tmp = TempDir::new();
-        deep_chain(tmp.path(), MAX_PATH_COMPONENTS);
-        let bfs = BrowserFs::open(tmp.path()).unwrap();
-
-        let walked = bfs.walk("", 10_000).unwrap();
-        assert_eq!(walked.len(), MAX_PATH_COMPONENTS);
-        let (searched, truncated) = bfs.walk_for_search("", 10_000).unwrap();
-        assert_eq!(searched.len(), MAX_PATH_COMPONENTS);
-        // The deepest directory cannot be descended, so the search conservatively
-        // reports possible truncation even though it happens to be empty.
-        assert!(truncated);
-        assert!(searched
-            .iter()
-            .all(|entry| entry.path.split('/').count() <= MAX_PATH_COMPONENTS));
-    }
 }

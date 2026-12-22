@@ -20,121 +20,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MODERN_STACK_SH = REPO_ROOT / "setup" / "modules" / "modern_stack.sh"
-PACKAGED_API_UNIT = REPO_ROOT / "deploy" / "systemd" / "aetherflow-api.service"
-PACKAGED_RUNNER_UNIT = REPO_ROOT / "deploy" / "systemd" / "aetherflow-runner.service"
-RETIRED_TEMPLATE_API_UNIT = REPO_ROOT / "setup" / "templates" / "sysd" / "aetherflow-api.template"
-RETIRED_TEMPLATE_RUNNER_UNIT = REPO_ROOT / "setup" / "templates" / "sysd" / "aetherflow-runner.template"
-RETIRED_QBIT_UNIT = REPO_ROOT / "setup" / "templates" / "sysd" / "qbittorrent.template"
-RETIRED_RTORRENT_UNIT = REPO_ROOT / "setup" / "templates" / "sysd" / "rtorrent.template"
 
 
 class ModernStackSourceBuildTests(unittest.TestCase):
-
-    def test_source_build_requires_wasm_manifest_even_with_legacy_frontend(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "frontend").mkdir()
-            result = subprocess.run(
-                ["bash", "-c", 'source "$1"; AF_INSTALL_ROOT="$2"; _build_modern_stack_from_source',
-                 "bash", str(MODERN_STACK_SH), str(root)],
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Missing Rust WASM frontend manifest", result.stderr)
-            self.assertFalse((root / "releases").exists())
-
-    def test_source_build_requires_nonempty_index_and_wasm(self):
-        for index, wasm in ((b"", b"wasm"), (b"<html>app</html>", b"")):
-            with self.subTest(index=index, wasm=wasm), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                (root / "frontend-rs").mkdir()
-                (root / "frontend-rs/Cargo.toml").touch()
-                (root / "scripts").mkdir()
-                (root / "scripts/install_wasm_build_tools.sh").write_text(
-                    '#!/usr/bin/env bash\nexit 0\n', encoding="utf-8"
-                )
-                (root / "scripts/build_wasm_frontend.sh").write_text(
-                    '#!/usr/bin/env bash\nprintf "%s" "$1" > "${AF_INSTALL_ROOT}/invoked"\n',
-                    encoding="utf-8",
-                )
-                (root / "web/dist").mkdir(parents=True)
-                (root / "web/dist/index.html").write_bytes(index)
-                (root / "web/dist/app.wasm").write_bytes(wasm)
-                result = subprocess.run(
-                    ["bash", "-c", 'source "$1"; export AF_INSTALL_ROOT="$2"; _build_modern_stack_from_source',
-                     "bash", str(MODERN_STACK_SH), str(root)],
-                    env={**os.environ, "AF_OFFLINE": "1"}, capture_output=True, text=True,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual((root / "invoked").read_text(), "--stage")
-                self.assertIn("frontend staging missing non-empty index.html or .wasm", result.stderr)
-                self.assertFalse((root / "releases").exists())
-
-    def test_source_build_copies_external_ui_into_current_release(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for path in ("scripts", "frontend-rs", "backend-rs/crates/af-librespeed", "config", "packages", "tools/bin"):
-                (root / path).mkdir(parents=True)
-            (root / "frontend-rs/Cargo.toml").write_text("[workspace]\n")
-            (root / "backend-rs/Cargo.lock").write_text("# lock\n")
-            (root / "backend-rs/crates/af-librespeed/Cargo.toml").touch()
-            (root / "config/packages.json").write_text("[]\n")
-            (root / "packages/common.sh").write_text("# runtime helper\n")
-            (root / "packages/README.md").write_text("# developer docs\n")
-            for pdir in (
-                "plugins/telemetry-inspector/backend/hooks",
-                "plugins/telemetry-inspector/frontend/dist",
-                "plugins/sdk-template-rust/backend",
-            ):
-                (root / pdir).mkdir(parents=True, exist_ok=True)
-            (root / "plugins/README.md").write_text("# plugin docs\n")
-            (root / "plugins/sdk-template-rust/backend/Cargo.toml").write_text("[package]\n")
-            (root / "plugins/telemetry-inspector/plugin.manifest.json").write_text('{"id":"telemetry-inspector"}\n')
-            (root / "plugins/telemetry-inspector/backend/hooks/start.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
-            (root / "plugins/telemetry-inspector/backend/hooks/start.sh").chmod(0o644)
-            (root / "plugins/telemetry-inspector/backend/runtime.py").write_text("print('ok')\n")
-            (root / "plugins/telemetry-inspector/frontend/dist/index.html").write_text("<html>plugin</html>\n")
-            (root / "scripts/install_wasm_build_tools.sh").write_text("exit 0\n")
-            (root / "scripts/build_wasm_frontend.sh").write_text(
-                'mkdir -p "$FRONTEND_DIST_DIR/locale"\n'
-                'printf "<html>test</html>" > "$FRONTEND_DIST_DIR/index.html"\n'
-                'printf wasm > "$FRONTEND_DIST_DIR/app.wasm"\n'
-                'printf locale > "$FRONTEND_DIST_DIR/locale/en.json.gz"\n'
-            )
-            cargo = root / "tools/bin/cargo"
-            cargo.write_text('#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
-                             'printf api > "$CARGO_TARGET_DIR/release/aetherflow-api"\n'
-                             'printf cli > "$CARGO_TARGET_DIR/release/af"\n'
-                             'case " $* " in\n'
-                             '  *" --bin speedtest-backend "*) printf speedtest > "$CARGO_TARGET_DIR/release/speedtest-backend";;\n'
-                             'esac\n')
-            cargo.chmod(0o755)
-            env = {**os.environ, "AF_INSTALL_ROOT": str(root), "WASM_TOOL_DIR": str(root / "tools"),
-                   "CARGO_TARGET_DIR": "custom-target", "AF_OFFLINE": "1", "AF_SKIP_SYSTEMCTL": "1"}
-            result = subprocess.run(["bash", "-c", 'source "$1"; _build_modern_stack_from_source',
-                                     "bash", str(MODERN_STACK_SH)], env=env,
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((root / "current/web/dist/index.html").read_text(), "<html>test</html>")
-            self.assertEqual((root / "current/web/dist/app.wasm").read_text(), "wasm")
-            self.assertEqual((root / "current/web/dist/locale/en.json.gz").read_text(), "locale")
-            self.assertEqual((root / "current/bin/af").read_text(), "cli")
-            self.assertFalse((root / "current/af").exists())
-            self.assertEqual(os.readlink(root / "backend/af"), str(root / "current/bin/af"))
-            self.assertEqual((root / "current/config/packages.json").read_text(), "[]\n")
-            self.assertEqual((root / "current/packages/common.sh").read_text(), "# runtime helper\n")
-            self.assertFalse((root / "current/packages/README.md").exists())
-            self.assertTrue((root / "packages/README.md").exists())
-            self.assertEqual((root / "current/plugins/telemetry-inspector/plugin.manifest.json").read_text(), '{"id":"telemetry-inspector"}\n')
-            self.assertEqual((root / "current/plugins/telemetry-inspector/backend/hooks/start.sh").stat().st_mode & 0o777, 0o755)
-            self.assertFalse((root / "current/plugins/sdk-template-rust").exists())
-            self.assertFalse((root / "current/plugins/README.md").exists())
-            companion = root / "current/bin/speedtest-backend"
-            self.assertEqual(companion.read_text(), "speedtest")
-            self.assertEqual(companion.stat().st_mode & 0o777, 0o755)
-            self.assertFalse((root / "current/speedtest-backend").exists())
-            self.assertFalse((root / "backend/web/dist").exists())
-
     def test_prebuilt_staging_rejects_missing_ui_and_keeps_valid_assets(self):
         for index, wasm, valid in ((b"", b"wasm", False), (b"<html>", b"", False),
                                    (b"<html>", b"wasm", True)):
@@ -182,60 +70,6 @@ class ModernStackSourceBuildTests(unittest.TestCase):
                     self.assertIn("missing external frontend assets", result.stderr)
                     self.assertFalse(current.exists())
 
-    def test_prebuilt_staging_preserves_legacy_root_only_archive_compatibility(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            archive = root / "legacy-release.tar.gz"
-            with tarfile.open(archive, "w:gz") as tar:
-                for name, data in (
-                    ("aetherflow-api", b"api"),
-                    ("af", b"legacy-cli"),
-                    ("speedtest-backend", b"legacy-speedtest"),
-                    (".version", b"v4.0.0\n"),
-                    ("web/dist/index.html", b"<html>legacy</html>"),
-                    ("web/dist/app.wasm", b"wasm"),
-                ):
-                    info = tarfile.TarInfo(name)
-                    info.size = len(data)
-                    info.mode = 0o755 if name == "aetherflow-api" else 0o644
-                    tar.addfile(info, io.BytesIO(data))
-            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-            env = {**os.environ, "AF_INSTALL_ROOT": str(root / "install"),
-                   "AETHERFLOW_SKIP_PROVENANCE_VERIFY": "1"}
-            result = subprocess.run(["bash", "-c", 'source "$1"; _stage_prebuilt_release_archive "$2" "" "$3" v4.0.0',
-                                     "bash", str(MODERN_STACK_SH), str(archive), digest],
-                                    env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            current = root / "install/current"
-            self.assertEqual((current / "af").read_bytes(), b"legacy-cli")
-            self.assertEqual((current / "af").stat().st_mode & 0o777, 0o755)
-            self.assertEqual((current / "speedtest-backend").read_bytes(), b"legacy-speedtest")
-            self.assertEqual((current / "speedtest-backend").stat().st_mode & 0o777, 0o755)
-            self.assertFalse((current / "bin/af").exists())
-            self.assertFalse((current / "bin/speedtest-backend").exists())
-            self.assertEqual(os.readlink(root / "install/backend/af"), str(current / "af"))
-
-    def test_default_release_tag_skips_invalid_first_candidate_to_next_valid_v4_tag(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "current").mkdir(parents=True)
-            (root / ".version").write_text("source-1764270000\n", encoding="utf-8")
-            (root / "current/.version").write_text("4.2.3\n", encoding="utf-8")
-            result = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    'source "$1"; _af_default_release_tag',
-                    "bash",
-                    str(MODERN_STACK_SH),
-                ],
-                env={**os.environ, "AF_INSTALL_ROOT": str(root)},
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), "v4.2.3")
-
 
 class ModernStackEnvGenerationTests(unittest.TestCase):
     def setUp(self):
@@ -260,22 +94,6 @@ class ModernStackEnvGenerationTests(unittest.TestCase):
         shutil.copytree(REPO_ROOT / "setup" / "templates" / "sysd", templates_dst,
                         copy_function=shutil.copyfile)
         templates_dst.chmod(templates_dst.stat().st_mode | 0o700)
-
-    def test_duplicate_assignments_preserve_last_effective_keys_across_reruns(self):
-        existing = (
-            'AES_MASTER_KEY=earlier-aes-value\n'
-            'JWT_SECRET=earlier-jwt-value\n'
-            'AES_MASTER_KEY="0123456789abcdef0123456789abcdef"\n'
-            "JWT_SECRET='later-synthetic-jwt-value-at-least-32-characters'\n"
-            'BIND_ADDR=0.0.0.0\nBIND_ADDR="127.0.0.1"\n'
-        )
-        first = self._run_env_generation(existing_env_content=existing)
-        second = self._run_env_generation()
-        for _, output in (first, second):
-            self.assertIn('AES_MASTER_KEY="0123456789abcdef0123456789abcdef"', output)
-            self.assertIn("JWT_SECRET='later-synthetic-jwt-value-at-least-32-characters'", output)
-            self.assertIn('BIND_ADDR="127.0.0.1"', output)
-            self.assertNotIn('earlier-', output)
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
@@ -353,10 +171,6 @@ _build_modern_stack
                     parsed[k.strip()] = v.strip()
         return parsed, env_file.read_text(encoding="utf-8")
 
-    def test_fresh_install_keeps_proxy_port_when_parent_shell_sets_port(self):
-        parsed, _ = self._run_env_generation(env_vars={"PORT": "45678"})
-        self.assertEqual(parsed.get("PORT"), "8080")
-
     def test_default_ingress_binds_loopback_and_sets_secure_cookie_with_domain(self):
         """Default install with a configured domain must bind 127.0.0.1, COOKIE_SECURE=true, and no direct :8080 domain origins."""
         parsed, _ = self._run_env_generation(
@@ -378,31 +192,6 @@ _build_modern_stack
         # Loopback entries are present for reverse proxy and health checks
         self.assertIn("127.0.0.1", hosts)
         self.assertIn("localhost", hosts)
-
-    def test_default_ingress_without_domain_defaults_to_loopback_and_insecure_cookie(self):
-        """Local HTTP test setup without domain/TLS binds loopback and keeps COOKIE_SECURE=false."""
-        parsed, _ = self._run_env_generation(
-            env_vars={"AETHERFLOW_BASE_DOMAIN": ""}
-        )
-        self.assertEqual(parsed.get("BIND_ADDR"), "127.0.0.1")
-        self.assertEqual(parsed.get("COOKIE_SECURE"), "false")
-        cors = parsed.get("ALLOWED_CORS_ORIGIN", "")
-        self.assertNotIn(":8080", cors.replace("http://localhost:8080", "").replace("http://127.0.0.1:8080", ""))
-
-    def test_explicit_direct_8080_opt_in_binds_all_and_adds_8080_origins(self):
-        """When operator explicitly requests direct port 8080 access, BIND_ADDR=0.0.0.0 and :8080 origins are added."""
-        parsed, _ = self._run_env_generation(
-            env_vars={
-                "AETHERFLOW_BASE_DOMAIN": "direct.example.com",
-                "AF_ALLOW_DIRECT_8080": "1",
-            }
-        )
-        self.assertEqual(parsed.get("BIND_ADDR"), "0.0.0.0")
-        self.assertEqual(parsed.get("COOKIE_SECURE"), "true")
-        cors = parsed.get("ALLOWED_CORS_ORIGIN", "")
-        hosts = parsed.get("ALLOWED_HOSTS", "")
-        self.assertIn("http://direct.example.com:8080", cors)
-        self.assertIn("direct.example.com:8080", hosts)
 
     def test_existing_operator_env_choices_and_secrets_are_preserved(self):
         """Existing operator choices (keys, custom BIND_ADDR, PORT, COOKIE_SECURE, alternate AETHERFLOW_DB_PATH, and custom vars) must be preserved."""

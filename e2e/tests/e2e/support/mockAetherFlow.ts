@@ -1122,5 +1122,3 @@ export async function stabilizeVisuals(page: Page) {
     }
   });
 }
-
-export * from './settingsFixtures';

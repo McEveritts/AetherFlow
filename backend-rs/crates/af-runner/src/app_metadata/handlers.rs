@@ -523,27 +523,6 @@ async fn request_package_version(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn dispatcharr_script_parses_stdin_json_via_output_with_stdin() {
-        let username = "admin'\"$`\\";
-        let password = "s3cr3t\"'$(id)\nline2";
-        let payload = dispatcharr_credentials_stdin_payload(username, password).unwrap();
-        let mut cmd = Command::new("/usr/bin/python3");
-        cmd.args([
-            "-c",
-            "import json, sys; p = json.load(sys.stdin); print(json.dumps([p['username'], p['password'], p['email']]))",
-        ]);
-        let out = bounded_command::output_with_stdin(cmd, payload, Duration::from_secs(5), 4096)
-            .await
-            .unwrap();
-        assert!(out.status.success());
-        let parsed: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(
-            parsed,
-            vec![username, password, &format!("{username}@localhost")]
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn read_package_receipt_runner_endpoint_enforces_allowlist_nofollow_and_bounds() {

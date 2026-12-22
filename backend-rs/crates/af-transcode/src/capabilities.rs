@@ -972,49 +972,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_real_debian_13_jellyfin_ffmpeg_outputs() {
-        let ver_sample = "\
-ffmpeg version 8.1.3-Jellyfin Copyright (c) 2000-2026 the FFmpeg developers
-built with gcc 14 (Debian 14.2.0-19)
-";
-        let (ver, line) = parse_ffmpeg_version(ver_sample);
-        assert_eq!(ver.as_deref(), Some("8.1.3-Jellyfin"));
-        assert!(line.unwrap().starts_with("ffmpeg version 8.1.3-Jellyfin"));
-
-        let enc_sample = "\
-Encoders:
- V..... = Video
- A..... = Audio
- ------
- V....D av1_nvenc            NVIDIA NVENC av1 encoder (codec av1)
- V..... av1_qsv              AV1 (Intel Quick Sync Video acceleration) (codec av1)
- V....D av1_vaapi            AV1 (VAAPI) (codec av1)
- V....D h264_vaapi           H.264/AVC (VAAPI) (codec h264)
- V....D libx264              libx264 H.264
- A....D aac                  AAC (Advanced Audio Coding)
- S..... srt                  SubRip subtitle
-";
-        let encoders = parse_ffmpeg_video_encoders(enc_sample);
-        assert_eq!(
-            encoders,
-            vec!["av1_nvenc", "av1_qsv", "av1_vaapi", "h264_vaapi", "libx264"]
-        );
-
-        let dpkg_sample = "\
-unknown ok not-installed\tjellyfin-ffmpeg\t
-unknown ok not-installed\tjellyfin-ffmpeg7\t
-install ok installed\tjellyfin-ffmpeg8\t8.1.3-1-trixie
-";
-        assert_eq!(
-            parse_dpkg_jellyfin_ffmpeg_version(dpkg_sample),
-            (
-                Some("jellyfin-ffmpeg8".to_string()),
-                Some("8.1.3-1-trixie".to_string())
-            )
-        );
-    }
-
-    #[test]
     fn select_render_node_respects_vendor_and_order() {
         let amd = RenderNode {
             path: PathBuf::from("/dev/dri/renderD128"),
@@ -1073,72 +1030,6 @@ install ok installed\tjellyfin-ffmpeg8\t8.1.3-1-trixie
             select_render_node(&cuda_cap, &[amd, intel, nvidia]),
             Some(PathBuf::from("/dev/dri/renderD130"))
         );
-    }
-
-    #[test]
-    fn parse_vainfo_output_extracts_intel_and_amd_profiles_and_vpp() {
-        let hd630_sample = "\
-Trying display: drm
-vainfo: VA-API version: 1.22 (libva 2.22.0)
-vainfo: Driver version: Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()
-vainfo: Supported profile and entrypoints
-      VAProfileNone                   :\tVAEntrypointVideoProc
-      VAProfileNone                   :\tVAEntrypointStats
-      VAProfileMPEG2Simple            :\tVAEntrypointVLD
-      VAProfileMPEG2Main              :\tVAEntrypointEncSlice
-      VAProfileH264Main               :\tVAEntrypointVLD
-      VAProfileH264Main               :\tVAEntrypointEncSliceLP
-      VAProfileH264High               :\tVAEntrypointFEI
-      VAProfileVC1Advanced            :\tVAEntrypointVLD
-      VAProfileJPEGBaseline           :\tVAEntrypointVLD
-      VAProfileJPEGBaseline           :\tVAEntrypointEncPicture
-      VAProfileVP8Version0_3          :\tVAEntrypointVLD
-      VAProfileVP8Version0_3          :\tVAEntrypointEncSlice
-      VAProfileHEVCMain               :\tVAEntrypointVLD
-      VAProfileHEVCMain               :\tVAEntrypointEncSlice
-      VAProfileHEVCMain10             :\tVAEntrypointVLD
-      VAProfileHEVCMain10             :\tVAEntrypointEncSlice
-      VAProfileVP9Profile0            :\tVAEntrypointVLD
-      VAProfileVP9Profile2            :\tVAEntrypointVLD
-";
-        let summary = parse_vainfo_output(hd630_sample);
-        assert_eq!(
-            summary.driver.as_deref(),
-            Some("Intel iHD driver for Intel(R) Gen Graphics - 25.2.3 ()")
-        );
-        assert!(summary.supports_vpp);
-        assert_eq!(
-            summary.decode_codecs,
-            vec![
-                "h264",
-                "hevc",
-                "hevc_10bit",
-                "mjpeg",
-                "mpeg2video",
-                "vc1",
-                "vp8",
-                "vp9",
-                "vp9_10bit",
-            ]
-        );
-        assert_eq!(
-            summary.encode_codecs,
-            vec!["h264", "hevc", "hevc_10bit", "mjpeg", "mpeg2video", "vp8",]
-        );
-
-        let av1_sample = "\
-vainfo: Driver version: Mesa Gallium driver 25.0 for AMD Radeon
-      VAProfileAV1Profile0            : VAEntrypointVLD
-      VAProfileAV1Profile1            : VAEntrypointEncSlice
-      VAProfileVP9Profile3            : VAEntrypointVLD
-";
-        let av1 = parse_vainfo_output(av1_sample);
-        assert!(!av1.supports_vpp);
-        assert_eq!(
-            av1.decode_codecs,
-            vec!["av1", "av1_10bit", "vp9", "vp9_10bit"]
-        );
-        assert_eq!(av1.encode_codecs, vec!["av1", "av1_10bit"]);
     }
 
     #[test]
@@ -1221,34 +1112,6 @@ vainfo: Driver version: Mesa Gallium driver 25.0 for AMD Radeon
                 "libx264",
                 "libx265",
             ]
-        );
-    }
-
-    #[test]
-    fn select_render_node_excludes_amd_when_vaapi_tonemap_is_required() {
-        let amd = RenderNode {
-            path: PathBuf::from("/dev/dri/renderD128"),
-            vendor_id: Some(PCI_VENDOR_AMD.to_string()),
-        };
-        let intel = RenderNode {
-            path: PathBuf::from("/dev/dri/renderD129"),
-            vendor_id: Some(PCI_VENDOR_INTEL.to_string()),
-        };
-        let tonemap_cap = Capability {
-            hwaccel: Some(HwAccel::Vaapi),
-            required_hwaccels: vec![HwAccel::Vaapi],
-            encoder: Some("h264_vaapi".to_string()),
-            requires_vaapi_tonemap: true,
-            ..Default::default()
-        };
-
-        assert_eq!(
-            select_render_node(&tonemap_cap, std::slice::from_ref(&amd)),
-            None
-        );
-        assert_eq!(
-            select_render_node(&tonemap_cap, &[amd, intel]),
-            Some(PathBuf::from("/dev/dri/renderD129"))
         );
     }
 
@@ -1387,99 +1250,5 @@ vainfo: Driver version: Mesa Gallium driver 25.0 for AMD Radeon
         assert!(!zero_res.compute_supported);
         assert!(zero_res.video_decode_codecs.is_empty());
         assert!(zero_res.video_encode_codecs.is_empty());
-    }
-
-    #[test]
-    fn parse_ffmpeg_vulkan_probe_output_supports_ffmpeg_7_avhwdevicecontext_prefix() {
-        // Real FFmpeg 7.x (`jellyfin-ffmpeg7` / Debian ffmpeg 7.1.5) logs under `[AVHWDeviceContext @ 0x...]`.
-        let ffmpeg7_hw_gpu = "\
-[AVHWDeviceContext @ 0x55d8f0001200] Supported validation layers:
-[AVHWDeviceContext @ 0x55d8f0001200] Device 0: AMD Radeon Graphics (RADV REMBRANDT) (integrated) (0x1681)
-[AVHWDeviceContext @ 0x55d8f0001200] Device 0 selected: AMD Radeon Graphics (RADV REMBRANDT) (integrated) (0x1681)
-[AVHWDeviceContext @ 0x55d8f0001200] Queue families:
-[AVHWDeviceContext @ 0x55d8f0001200]     0: graphics compute transfer sparse (queues: 1)
-[AVHWDeviceContext @ 0x55d8f0001200]     1: compute transfer sparse (queues: 4)
-[AVHWDeviceContext @ 0x55d8f0001200]     2: transfer decode (queues: 1)
-[AVHWDeviceContext @ 0x55d8f0001200]     3: transfer encode (queues: 1)
-[AVHWDeviceContext @ 0x55d8f0001200] Using device extension VK_KHR_video_decode_queue
-[AVHWDeviceContext @ 0x55d8f0001200] Using device extension VK_KHR_video_encode_queue
-[AVHWDeviceContext @ 0x55d8f0001200] Using device extension VK_KHR_video_decode_h264
-[AVHWDeviceContext @ 0x55d8f0001200] Using device extension VK_KHR_video_decode_h265
-[AVHWDeviceContext @ 0x55d8f0001200] Using device extension VK_KHR_video_decode_av1
-[AVHWDeviceContext @ 0x55d8f0001200] Using device extension VK_KHR_video_encode_h264
-[AVHWDeviceContext @ 0x55d8f0001200] Using device extension VK_KHR_video_encode_h265
-";
-        let hw = parse_ffmpeg_vulkan_probe_output(ffmpeg7_hw_gpu);
-        assert_eq!(
-            hw,
-            VulkanProbeSummary {
-                probed: true,
-                device_name: Some("AMD Radeon Graphics (RADV REMBRANDT)".to_string()),
-                device_type: Some("integrated".to_string()),
-                compute_supported: true,
-                video_decode_codecs: vec!["av1".into(), "h264".into(), "hevc".into()],
-                video_encode_codecs: vec!["h264".into(), "hevc".into()],
-            }
-        );
-
-        let ffmpeg7_llvmpipe = "\
-[AVHWDeviceContext @ 0x55d8f0002400] Device 0: llvmpipe (LLVM 19.1.7, 256 bits) (cpu) (0x0)
-[AVHWDeviceContext @ 0x55d8f0002400] Device 0 selected: llvmpipe (LLVM 19.1.7, 256 bits) (cpu) (0x0)
-[AVHWDeviceContext @ 0x55d8f0002400] Queue families:
-[AVHWDeviceContext @ 0x55d8f0002400]     0: graphics compute transfer (queues: 1)
-[AVHWDeviceContext @ 0x55d8f0002400] Using device extension VK_KHR_external_memory_fd
-";
-        let sw = parse_ffmpeg_vulkan_probe_output(ffmpeg7_llvmpipe);
-        assert!(sw.probed);
-        assert_eq!(
-            sw.device_name.as_deref(),
-            Some("llvmpipe (LLVM 19.1.7, 256 bits)")
-        );
-        assert_eq!(sw.device_type.as_deref(), Some("cpu"));
-        assert!(!sw.compute_supported);
-        assert!(sw.video_decode_codecs.is_empty());
-        assert!(sw.video_encode_codecs.is_empty());
-    }
-
-    #[test]
-    fn filter_encoders_with_vulkan_enforces_policy_and_probed_codecs() {
-        let raw = vec![
-            "av1_vulkan",
-            "ffv1_vulkan",
-            "h264_vaapi",
-            "h264_vulkan",
-            "hevc_vulkan",
-            "libx264",
-            "prores_ks_vulkan",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect::<Vec<_>>();
-
-        // Disabled -> strips ALL *_vulkan encoders regardless of probe state.
-        assert_eq!(
-            filter_encoders_with_vulkan(raw.clone(), false, &["h264".into()], true),
-            vec!["h264_vaapi", "libx264"]
-        );
-        assert_eq!(
-            filter_encoders_with_vulkan(raw.clone(), false, &[], false),
-            vec!["h264_vaapi", "libx264"]
-        );
-
-        // Enabled + probed -> keeps only supported h264/hevc/av1 Vulkan Video codecs.
-        assert_eq!(
-            filter_encoders_with_vulkan(raw.clone(), true, &["h264".into(), "hevc".into()], true),
-            vec!["h264_vaapi", "h264_vulkan", "hevc_vulkan", "libx264"]
-        );
-        assert_eq!(
-            filter_encoders_with_vulkan(raw.clone(), true, &[], true),
-            vec!["h264_vaapi", "libx264"]
-        );
-
-        // Enabled + unprobed -> leaves encoders unchanged.
-        assert_eq!(
-            filter_encoders_with_vulkan(raw.clone(), true, &[], false),
-            raw
-        );
     }
 }

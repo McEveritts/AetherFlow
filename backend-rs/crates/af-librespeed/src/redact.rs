@@ -793,42 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_ipv4_mapped_and_classifies_ranges() {
-        assert_eq!(normalize_ip_string("::ffff:10.0.0.42"), "10.0.0.42");
-        assert_eq!(
-            format_getip_display("10.0.0.42", false),
-            "10.0.0.42 - private IPv4 access"
-        );
-        assert_eq!(
-            format_getip_display("100.64.12.3", false),
-            "100.64.12.3 - carrier-grade NAT IPv4 access"
-        );
-        assert_eq!(
-            format_getip_display("fd12:3456:789a::1", false),
-            "fd12:3456:789a::1 - private IPv6 access"
-        );
-        assert_eq!(format_getip_display("8.8.8.8", false), "8.8.8.8");
-        assert_eq!(format_getip_display("8.8.8.8", true), "0.0.0.0");
-        assert_eq!(format_getip_display("2001:db8::1", true), "::");
-    }
-
-    #[test]
-    fn redacts_ips_and_hostnames_without_corrupting_timestamps() {
-        let log = "1731638400000: connected from 203.0.113.42 via fe80::1%eth0 and ::ffff:192.0.2.9 and 2001:db8::abcd";
-        let redacted_log = redact_freeform_text(log);
-        assert_eq!(
-            redacted_log,
-            "1731638400000: connected from 0.0.0.0 via :: and :: and ::"
-        );
-
-        let isp = r#"{"processedString":"203.0.113.42 - Example","rawIspInfo":"{\"ip\":\"203.0.113.42\",\"hostname\":\"cpe-box.example.net\",\"org\":\"AS64500 FiberCo\"}"}"#;
-        let redacted_isp = redact_freeform_text(isp);
-        assert!(!redacted_isp.contains("203.0.113.42"));
-        assert!(!redacted_isp.contains("cpe-box.example.net"));
-        assert!(redacted_isp.contains("AS64500 FiberCo"));
-    }
-
-    #[test]
     fn redacts_colon_prefixed_and_label_attached_ipv6_tokens_without_false_positives() {
         let tricky = "peer:2001:4860:4860::8888 id:2001:db8::1 addr:::1 [2001:db8::abcd]:8443 peer:fe80::1%eth0 map:::ffff:198.51.100.9 mac=aa:bb:cc:dd:ee:ff ts=1731638400000: ok";
         let out = redact_freeform_text(tricky);

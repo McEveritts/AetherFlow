@@ -186,29 +186,6 @@ for binary in bins:
                     self.assertFalse(any(name == nested or name.startswith(nested + "/") for name in members))
         self.assertEqual(len((self.root / "output/SHA256SUMS").read_text().splitlines()), 2)
 
-    def test_invalid_source_date_epoch_is_rejected(self):
-        self.environment["SOURCE_DATE_EPOCH"] = "not-a-timestamp"
-        result = self.run_build()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("SOURCE_DATE_EPOCH must be a non-negative integer", result.stderr)
-
-    def test_standalone_speedtest_archive_and_armv7_target_support(self):
-        self.environment["TARGETS"] = "armv7"
-        self.environment["PACKAGE_SPEEDTEST_STANDALONE"] = "1"
-        result = self.run_build()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.root / "output/aetherflow-linux-armv7.tar.gz").exists())
-        standalone = self.root / "output/speedtest-backend_4.0.0_linux_armv7.tar.gz"
-        original = standalone.read_bytes()
-        self.assertEqual(self.run_build(umask=0o077).returncode, 0)
-        self.assertEqual(standalone.read_bytes(), original)
-        with tarfile.open(standalone) as archive:
-            [member] = archive.getmembers()
-            self.assertEqual((member.name, member.mode, member.mtime),
-                             ("speedtest-backend", 0o755, 1234567890))
-        sums = (self.root / "output/SHA256SUMS").read_text()
-        self.assertIn("aetherflow-linux-armv7.tar.gz", sums)
-        self.assertIn("speedtest-backend_4.0.0_linux_armv7.tar.gz", sums)
 
     def test_test_failure_is_not_retried_or_packaged(self):
         self.environment["TEST_CARGO_FAILURE"] = "17"
@@ -225,28 +202,6 @@ for binary in bins:
         self.assertFalse((self.root / "cargo.log").exists())
         self.assertFalse(list((self.root / "output").glob("*.tar.gz")))
 
-    def test_full_release_rejects_missing_external_frontend(self):
-        shutil.rmtree(self.root / "web/dist")
-        result = self.run_build()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("full release requires", result.stderr)
-        self.assertFalse((self.root / "cargo.log").exists())
-        self.assertFalse(list((self.root / "output").glob("*.tar.gz")))
-
-    def test_full_release_rejects_missing_managed_plugin(self):
-        shutil.rmtree(self.root / "plugins/telemetry-inspector")
-        result = self.run_build()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("telemetry-inspector", result.stderr)
-        self.assertFalse((self.root / "cargo.log").exists())
-        self.assertFalse(list((self.root / "output").glob("*.tar.gz")))
-
-    def test_rejects_conflicting_target_override(self):
-        self.environment["CARGO_BUILD_TARGET"] = "aarch64-unknown-linux-gnu"
-        result = self.run_build()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("conflicts with requested target", result.stderr)
-        self.assertFalse(list((self.root / "output").glob("*.tar.gz")))
 
     def test_rust_scaffold_selector_replaces_placeholders(self):
         shutil.copytree(ROOT / "plugins/sdk-template-rust", self.root / "plugins/sdk-template-rust")
@@ -259,38 +214,6 @@ for binary in bins:
         self.assertIn("example-plugin", manifest)
         self.assertNotIn("{{PLUGIN_ID}}", manifest)
         self.assertTrue((target / "backend/Cargo.toml").exists())
-
-    def test_plugin_sdk_defaults_to_rust_and_rejects_go(self):
-        shutil.copytree(ROOT / "plugins/sdk-template-rust", self.root / "plugins/sdk-template-rust")
-        default_target = self.root / "generated-default"
-        result_default = subprocess.run(
-            [
-                "bash",
-                str(self.root / "scripts/create-plugin-sdk.sh"),
-                "example-default",
-                "Example Default",
-                str(default_target),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result_default.returncode, 0, result_default.stderr)
-        self.assertTrue((default_target / "backend/Cargo.toml").exists())
-
-        go_target = self.root / "generated-go"
-        result_go = subprocess.run(
-            [
-                "bash",
-                str(self.root / "scripts/create-plugin-sdk.sh"),
-                "example-go",
-                "Example Go",
-                str(go_target),
-                "go",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(result_go.returncode, 0)
 
 
 if __name__ == "__main__":

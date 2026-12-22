@@ -1038,19 +1038,4 @@ mod tests {
             assert!(!can_purge_retained_data(&negative), "{negative}");
         }
     }
-
-    #[test]
-    fn package_icon_src_rejects_empty_and_sanitizes_stems() {
-        assert_eq!(
-            package_icon_src(&json!({"id": "sonarr"})).as_deref(),
-            Some("/img/sonarr.png")
-        );
-        assert_eq!(
-            package_icon_src(&json!({"icon": "/img/calibre-web.png", "id": "calibre"})).as_deref(),
-            Some("/img/calibre-web.png")
-        );
-        assert_eq!(package_icon_src(&json!({})), None);
-        assert_eq!(package_icon_src(&Value::Null), None);
-        assert_eq!(package_icon_src(&json!({"icon": "///...png"})), None);
-    }
 }

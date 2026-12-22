@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """
-AetherFlow v4.0.0 E2E Test Suite Entrypoint
+AetherFlow v4.1.0 Live E2E Test Suite Entrypoint
 Usage:
-  python tests/run_e2e.py
-  python tests/run_e2e.py --tier 1
-  python tests/run_e2e.py --feature F01
-  python tests/run_e2e.py --mode live --url http://localhost:8080
+  python3 tests/run_e2e.py --mode live --url http://localhost:8080
+  python3 tests/run_e2e.py --mode live --url http://localhost:8080 --tier 1
+  python3 tests/run_e2e.py --mode live --url http://localhost:8080 --feature F01
 """
 import sys
 import os

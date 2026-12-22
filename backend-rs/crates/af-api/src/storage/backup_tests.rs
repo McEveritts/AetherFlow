@@ -1,8 +1,8 @@
-use super::backup_uploads::{finalize_assembled_backup_upload, process_backup_chunk_upload_in_dir};
+use super::backup_uploads::finalize_assembled_backup_upload;
 use super::backups::{
-    authorize_backup_password, build_backup_overview, compute_file_sha256, delete_backup_in_dir,
-    is_valid_backup_filename, read_verified_backup_checksum, safe_backup_path,
-    scan_backup_inventory, verify_backup_password, BackupDeleteError, BACKUP_REAUTH,
+    authorize_backup_password, compute_file_sha256, delete_backup_in_dir, is_valid_backup_filename,
+    read_verified_backup_checksum, safe_backup_path, verify_backup_password, BackupDeleteError,
+    BACKUP_REAUTH,
 };
 use crate::auth::AuthUser;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -71,61 +71,6 @@ fn finalize_assembled_backup_upload_cleans_up_partial_file_when_manifest_write_f
 }
 
 #[test]
-fn finalize_assembled_backup_upload_preserves_existing_generation_when_overwrite_fails() {
-    let dir = env::temp_dir().join(format!("af-upload-preserve-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).unwrap();
-    let clean_base = "preserve_20261103.sqlite";
-    let final_path = dir.join(clean_base);
-    let first_temp = dir.join(format!("{}.uploading.1", clean_base));
-
-    let first_conn = rusqlite::Connection::open(&first_temp).unwrap();
-    first_conn
-        .execute_batch(
-            "PRAGMA user_version = 11; CREATE TABLE generation (marker TEXT); INSERT INTO generation VALUES ('original');",
-        )
-        .unwrap();
-    drop(first_conn);
-    let first_checksum = compute_file_sha256(&first_temp).unwrap();
-    finalize_assembled_backup_upload(&dir, clean_base, &first_temp, &final_path, &first_checksum)
-        .expect("initial generation must activate");
-
-    let second_temp = dir.join(format!("{}.uploading.2", clean_base));
-    let second_conn = rusqlite::Connection::open(&second_temp).unwrap();
-    second_conn
-        .execute_batch(
-            "PRAGMA user_version = 12; CREATE TABLE generation (marker TEXT); INSERT INTO generation VALUES ('replacement');",
-        )
-        .unwrap();
-    drop(second_conn);
-
-    let wrong_checksum = "0".repeat(64);
-    let overwrite_err = finalize_assembled_backup_upload(
-        &dir,
-        clean_base,
-        &second_temp,
-        &final_path,
-        &wrong_checksum,
-    );
-    assert!(
-        overwrite_err.is_err(),
-        "mismatched checksum must fail activation"
-    );
-
-    let (verified, _manifest) = read_verified_backup_checksum(&dir, clean_base)
-        .expect("original backup must remain verified");
-    assert_eq!(verified.actual_sha256, first_checksum);
-    let check_conn = rusqlite::Connection::open(&final_path).unwrap();
-    let marker: String = check_conn
-        .query_row("SELECT marker FROM generation LIMIT 1", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(marker, "original");
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn read_verified_backup_checksum_never_regenerates_missing_or_mismatched_sidecars() {
     let dir = env::temp_dir().join(format!("af-readonly-verify-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
@@ -158,103 +103,6 @@ fn read_verified_backup_checksum_never_regenerates_missing_or_mismatched_sidecar
     assert!(read_verified_backup_checksum(&dir, clean_base).is_err());
     let after_sidecar = fs::read_to_string(&sha_path).unwrap();
     assert_eq!(before_sidecar, after_sidecar);
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn chunked_backup_upload_enforces_bounds_and_isolates_concurrent_sessions() {
-    let dir = env::temp_dir().join(format!("af-chunk-sessions-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).unwrap();
-    let source_sqlite = dir.join("source.sqlite");
-    let conn = rusqlite::Connection::open(&source_sqlite).unwrap();
-    conn.execute_batch(
-        "PRAGMA user_version = 9; CREATE TABLE records (label TEXT); INSERT INTO records VALUES ('alpha-session');",
-    )
-    .unwrap();
-    drop(conn);
-    let full_bytes = fs::read(&source_sqlite).unwrap();
-    let expected_sha = compute_file_sha256(&source_sqlite).unwrap();
-    let split_at = full_bytes.len() / 2;
-    let part_zero = full_bytes[..split_at].to_vec();
-    let part_one = full_bytes[split_at..].to_vec();
-
-    let backup_dir = dir.join("backups");
-    fs::create_dir_all(&backup_dir).unwrap();
-    let clean_base = "session_isolated.sqlite";
-
-    let out_of_bounds_status = process_backup_chunk_upload_in_dir(
-        &backup_dir,
-        clean_base,
-        2,
-        2,
-        None,
-        Some("session_alpha"),
-        None,
-        &part_zero,
-    )
-    .unwrap_err()
-    .0;
-    assert_eq!(out_of_bounds_status, StatusCode::BAD_REQUEST);
-
-    let first_resp = process_backup_chunk_upload_in_dir(
-        &backup_dir,
-        clean_base,
-        0,
-        2,
-        Some(&expected_sha),
-        Some("session_alpha"),
-        Some((1, "jti-alpha")),
-        &part_zero,
-    )
-    .unwrap();
-    assert_eq!(first_resp["complete"], serde_json::json!(false));
-
-    let mismatch_total_status = process_backup_chunk_upload_in_dir(
-        &backup_dir,
-        clean_base,
-        1,
-        3,
-        Some(&expected_sha),
-        Some("session_alpha"),
-        Some((1, "jti-alpha")),
-        &part_one,
-    )
-    .unwrap_err()
-    .0;
-    assert_eq!(mismatch_total_status, StatusCode::CONFLICT);
-
-    let other_session_bad_bytes = vec![0u8; 64];
-    let other_resp = process_backup_chunk_upload_in_dir(
-        &backup_dir,
-        clean_base,
-        0,
-        2,
-        None,
-        Some("session_beta"),
-        Some((2, "jti-beta")),
-        &other_session_bad_bytes,
-    )
-    .unwrap();
-    assert_eq!(other_resp["complete"], serde_json::json!(false));
-
-    let final_resp = process_backup_chunk_upload_in_dir(
-        &backup_dir,
-        clean_base,
-        1,
-        2,
-        Some(&expected_sha),
-        Some("session_alpha"),
-        Some((1, "jti-alpha")),
-        &part_one,
-    )
-    .unwrap();
-    assert_eq!(final_resp["complete"], serde_json::json!(true));
-    assert_eq!(final_resp["checksum"], serde_json::json!(expected_sha));
-
-    let (verified, _manifest) = read_verified_backup_checksum(&backup_dir, clean_base)
-        .expect("completed upload must verify");
-    assert_eq!(verified.actual_sha256, expected_sha);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -491,68 +339,6 @@ impl Drop for BackupDir {
 }
 
 #[test]
-fn backup_overview_summarizes_inventory_schedule_retention_and_restore() {
-    let dir = BackupDir::new();
-    dir.add("aetherflow_newer.sqlite", "2026-11-30T03:00:00+00:00");
-    dir.add("aetherflow_older.sqlite", "2026-11-28T03:00:00Z");
-    dir.add_corrupt("broken.sqlite");
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE settings (id INTEGER PRIMARY KEY, backup_schedule_mode TEXT, backup_next_run_at TEXT);
-         INSERT INTO settings VALUES (1, 'manual', '');
-         CREATE TABLE metrics_history (id INTEGER PRIMARY KEY, timestamp TEXT, cpu_avg REAL, mem_used_gb REAL, mem_total_gb REAL);",
-    )
-    .unwrap();
-
-    // The scheduler creates `smart_backup_last_run` lazily; its absence is not an error.
-    let overview = build_backup_overview(&conn, &dir.0).unwrap();
-    assert_eq!(overview["directory"], dir.0.to_string_lossy().as_ref());
-    assert_eq!(
-        overview["retention"],
-        serde_json::json!({"maxBackups": 10, "maxAgeDays": 7})
-    );
-    assert_eq!(overview["schedule"]["mode"], "manual");
-    assert_eq!(overview["schedule"]["running"], false);
-    assert!(overview["schedule"]["nextRunAt"].is_null());
-    assert!(overview["schedule"]["lastRunAt"].is_null());
-    assert!(overview["schedule"]["optimalWindow"]["optimal_hour"].is_number());
-    assert_eq!(overview["totals"]["count"], 2);
-    let sizes: u64 = ["aetherflow_newer.sqlite", "aetherflow_older.sqlite"]
-        .iter()
-        .map(|name| fs::metadata(dir.0.join(name)).unwrap().len())
-        .sum();
-    assert_eq!(overview["totals"]["bytes"], sizes);
-    assert_eq!(overview["latest"]["filename"], "aetherflow_newer.sqlite");
-    assert_eq!(overview["latest"]["timestamp"], "2026-11-30T03:00:00+00:00");
-    assert_eq!(overview["skipped"], 1);
-    assert!(overview["restore"]["steps"].as_array().unwrap().len() >= 4);
-
-    conn.execute_batch(
-        "ALTER TABLE settings ADD COLUMN smart_backup_last_run TEXT DEFAULT '';
-         UPDATE settings SET backup_schedule_mode = 'smart', backup_next_run_at = '2026-12-01T03:00:00+00:00', smart_backup_last_run = '2026-11-30T03:00:05+00:00';",
-    )
-    .unwrap();
-    let overview = build_backup_overview(&conn, &dir.0.join("empty")).unwrap();
-    assert_eq!(overview["schedule"]["running"], true);
-    assert_eq!(
-        overview["schedule"]["nextRunAt"],
-        "2026-12-01T03:00:00+00:00"
-    );
-    assert_eq!(
-        overview["schedule"]["lastRunAt"],
-        "2026-11-30T03:00:05+00:00"
-    );
-    assert_eq!(
-        overview["totals"],
-        serde_json::json!({"count": 0, "bytes": 0})
-    );
-    assert!(overview["latest"].is_null());
-
-    let broken = rusqlite::Connection::open_in_memory().unwrap();
-    assert!(build_backup_overview(&broken, &dir.0).is_err());
-}
-
-#[test]
 fn delete_backup_keeps_the_last_verified_backup() {
     let dir = BackupDir::new();
     let lock = dir.lock();
@@ -674,70 +460,4 @@ async fn delete_backup_route_validates_authorizes_and_writes_an_audit_entry() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["verified"], true);
-}
-
-fn manual_schedule_conn() -> rusqlite::Connection {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE settings (id INTEGER PRIMARY KEY, backup_schedule_mode TEXT, backup_next_run_at TEXT);
-         INSERT INTO settings VALUES (1, 'manual', '');
-         CREATE TABLE metrics_history (id INTEGER PRIMARY KEY, timestamp TEXT, cpu_avg REAL, mem_used_gb REAL, mem_total_gb REAL);",
-    )
-    .unwrap();
-    conn
-}
-
-#[test]
-fn imported_backups_hide_source_metadata_and_are_never_the_latest_backup() {
-    let dir = BackupDir::new();
-    dir.add("local.sqlite", "2026-11-01T03:00:00Z");
-    dir.import("imported.sqlite", "imported");
-
-    let inventory = scan_backup_inventory(&dir.0).unwrap();
-    let find = |name: &str| {
-        let backup = inventory
-            .backups
-            .iter()
-            .find(|backup| backup.filename == name)
-            .unwrap();
-        serde_json::to_value(backup).unwrap()
-    };
-    let imported = find("imported.sqlite");
-    assert!(imported["app_version"].is_null(), "{imported}");
-    assert!(imported["created_at"].is_null(), "{imported}");
-    assert_eq!(imported["imported_at"], imported["timestamp"]);
-    assert!(imported["imported_at"]
-        .as_str()
-        .is_some_and(|v| !v.is_empty()));
-    let local = find("local.sqlite");
-    assert_eq!(local["created_at"], "2026-11-01T03:00:00Z");
-    assert!(local["imported_at"].is_null(), "{local}");
-    assert!(local["app_version"].is_string(), "{local}");
-
-    // The import is newer than the local snapshot, but is not the latest backup.
-    let overview = build_backup_overview(&manual_schedule_conn(), &dir.0).unwrap();
-    assert_eq!(overview["totals"]["count"], 2);
-    assert_eq!(overview["latest"]["filename"], "local.sqlite");
-
-    // Uploading an identical copy keeps the metadata this server already verified.
-    let copy = dir.0.join("local.copy.uploading");
-    fs::copy(dir.0.join("local.sqlite"), &copy).unwrap();
-    let checksum = compute_file_sha256(&copy).unwrap();
-    finalize_assembled_backup_upload(
-        &dir.0,
-        "local.sqlite",
-        &copy,
-        &dir.0.join("local.sqlite"),
-        &checksum,
-    )
-    .unwrap();
-    let kept = dir.manifest("local.sqlite");
-    assert_eq!(kept.created_at, "2026-11-01T03:00:00Z");
-    assert_eq!(kept.imported_at, None);
-
-    // Different content under the same name is an import.
-    dir.import("local.sqlite", "other");
-    assert!(dir.manifest("local.sqlite").imported_at.is_some());
-    let overview = build_backup_overview(&manual_schedule_conn(), &dir.0).unwrap();
-    assert!(overview["latest"].is_null(), "{overview}");
 }

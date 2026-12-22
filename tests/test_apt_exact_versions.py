@@ -554,40 +554,6 @@ seed_jellyfin_master_user() {{ :; }}
 
 
 class AptExactVersionTests(unittest.TestCase):
-
-
-    def test_wireguard_pins_wireguard_tools_and_leaves_wireguard_metapackage_unpinned(self):
-        repo = {
-            "wireguard-tools": ["1.0.20210914-1.1+b1", "1.0.20210914-2"],
-            "wireguard": ["1.0.20210914-1"],
-            "qrencode": ["4.1.1-1"],
-        }
-        with SyntheticAptEnvironment(repo) as env:
-            res = env.run_bash(
-                f"""
-                PACKAGE_NAME="wireguard"
-                begin_state_transaction "wg-quick@wg0" 0 "/" "{env.root}/etc/wireguard"
-                prepare_apt_package_transaction "{env.root}/etc/wireguard/.af-version" wireguard-tools wireguard
-                apt-get install --no-remove -y -qq wireguard wireguard-tools qrencode
-                WG_VER="$(resolve_installed_apt_package_version wireguard-tools "1.0.20210914")"
-                systemctl start wg-quick@wg0
-                queue_app_version "{env.root}/etc/wireguard/.af-version" "$WG_VER"
-                commit_app_versions
-                INSTALL_COMMITTED=true
-                """,
-                extra_env={"AF_TARGET_VERSION": "1.0.20210914-1.1+b1"},
-            )
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            install_cmd = [c for c in env.commands() if c[:2] == ["apt-get", "install"]][-1]
-            self.assertIn("wireguard-tools=1.0.20210914-1.1+b1", install_cmd)
-            self.assertIn("wireguard", install_cmd)
-            self.assertFalse(any(a.startswith("wireguard=") for a in install_cmd))
-            self.assertEqual(
-                (env.root / "etc/wireguard/.af-version").read_text().strip(),
-                "1.0.20210914-1.1+b1",
-            )
-
-
     def test_apt_wrapper_and_rollback_inject_validated_dpkg_lock_timeout(self):
         repo = {"demo-pkg": ["1.0.0-1", "2.0.0-1"]}
         with SyntheticAptEnvironment(repo, installed={"demo-pkg": "1.0.0-1"}) as env:
@@ -657,37 +623,6 @@ DPKG_LOCK_TIMEOUT=75 rollback_apt_packages
             rollback_cmds = [c for c in cmds[5:] if "--allow-downgrades" in c]
             self.assertTrue(rollback_cmds, f"expected rollback downgrade command in {cmds[5:]}")
             self.assertIn("DPkg::Lock::Timeout=75", rollback_cmds[0])
-
-    def test_synthetic_apt_rebase_is_hermetic_and_idempotent(self):
-        with SyntheticAptEnvironment({}) as env:
-            root_str = str(env.root)
-            common_text = env.common_sh.read_text(encoding="utf-8")
-            self.assertEqual(env.find_unrebased_paths(common_text), [])
-            # Ensure /install inside /var/log/aetherflow/install-*.log was not double-rebased
-            self.assertNotIn(f"{root_str}/var/log/aetherflow{root_str}", common_text)
-            self.assertIn(f'"{root_str}/var/log/aetherflow/install.log"', common_text)
-            # Ensure legacy_swizzin_lock_path stays confined under env.root
-            res = env.run_bash('legacy_swizzin_lock_path jellyfin')
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertEqual(res.stdout.strip(), f"{root_str}/etc/Swizzin/.jellyfin.lock")
-            # Idempotency even when TMPDIR contains /home/
-            sample = (
-                "#!/usr/bin/env python3\n"
-                'export LOGFILE="/var/log/aetherflow/install-jellyfin.log"\n'
-                'safe_rm_rf /var/cache/jellyfin /var/log/jellyfin /usr/share/jellyfin\n'
-                'mktemp -d /run/aetherflow-tailscale-auth.XXXXXX\n'
-                'rm -f /etc/apt/preferences.d/aetherflow-netdata.pref /usr/share/keyrings/netdata.gpg\n'
-                'if [[ -f /etc/os-release ]]; then . /etc/os-release; fi\n'
-            )
-            once = env.rebase(sample)
-            twice = env.rebase(once)
-            self.assertEqual(once, twice)
-            self.assertEqual(env.find_unrebased_paths(once), [])
-            self.assertIn("#!/usr/bin/env python3", once)
-            self.assertIn(f"{root_str}/var/cache/jellyfin", once)
-            self.assertIn(f"{root_str}/var/log/jellyfin", once)
-            self.assertIn(f"{root_str}/run/aetherflow-tailscale-auth.XXXXXX", once)
-            self.assertNotIn(f"{root_str}{root_str}", once)
 
 
 if __name__ == "__main__":

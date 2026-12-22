@@ -950,30 +950,6 @@ fn derive_backing_peer_nfs_mount_unit(from: &str) -> Result<Option<String>, Peer
     Ok(Some(derive_systemd_mount_unit(&backing_path)?))
 }
 
-/// Prunes child export paths ONLY when they are a strict descendant of another exported path in
-/// the same request AND share the exact same `st_dev` as their nearest kept ancestor.
-/// Separate-filesystem children (differing `st_dev`) are always preserved.
-#[cfg(test)]
-fn prune_same_device_descendant_exports(paths_with_dev: &[(String, u64)]) -> Vec<String> {
-    let entries: Vec<(TranscodeExportEntry, u64)> = paths_with_dev
-        .iter()
-        .map(|(path, dev)| {
-            (
-                TranscodeExportEntry {
-                    path: path.clone(),
-                    uid: 1,
-                    gid: 1,
-                },
-                *dev,
-            )
-        })
-        .collect();
-    prune_same_device_descendant_export_entries(&entries)
-        .into_iter()
-        .map(|entry| entry.path)
-        .collect()
-}
-
 /// Prunes child export entries ONLY when they are a strict descendant of another exported path in
 /// the same request AND share both the exact same `st_dev` AND the exact same `(uid, gid)` as
 /// their nearest kept ancestor. Separate-filesystem or differently-squashed children are preserved.
@@ -2441,8 +2417,6 @@ pub struct PeerTranscodeManager {
     config: PeerTranscodePathsConfig,
     tunnel_cidr: TranscodeTunnelCidr,
     runner: Arc<dyn CommandRunner>,
-    #[cfg(test)]
-    st_dev_overrides: HashMap<String, u64>,
 }
 
 impl fmt::Debug for PeerTranscodeManager {
@@ -2540,15 +2514,7 @@ impl PeerTranscodeManager {
             config,
             tunnel_cidr,
             runner,
-            #[cfg(test)]
-            st_dev_overrides: HashMap::new(),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_st_dev_overrides(mut self, overrides: HashMap<String, u64>) -> Self {
-        self.st_dev_overrides = overrides;
-        self
     }
 
     pub fn config(&self) -> &PeerTranscodePathsConfig {
@@ -5506,10 +5472,6 @@ impl PeerTranscodeManager {
         canonical_abs: &str,
         dir: &ReceiptDirectory,
     ) -> Result<u64, PeerTranscodeError> {
-        #[cfg(test)]
-        if let Some(&dev) = self.st_dev_overrides.get(canonical_abs) {
-            return Ok(dev);
-        }
         let meta = dir.file().metadata().map_err(|err| {
             PeerTranscodeError::Runtime(format!("Cannot stat directory '{canonical_abs}': {err}"))
         })?;

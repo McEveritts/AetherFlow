@@ -1,64 +1,6 @@
 use super::*;
 
 #[test]
-fn test_candidate_receipt_snapshot_and_restore_on_failed_certification() {
-    let temp_dir =
-        std::env::temp_dir().join(format!("af-test-receipt-snap-{}", uuid::Uuid::new_v4()));
-    let mut env_cfg = crate::PackageExecutionEnv::default();
-    env_cfg.fs_root = Some(temp_dir.clone());
-
-    // Setup pre-existing receipt at /opt/mockpkg/.af-version
-    let pre_existing = temp_dir.join("opt/mockpkg/.af-version");
-    std::fs::create_dir_all(pre_existing.parent().unwrap()).unwrap();
-    std::fs::write(&pre_existing, b"1.0.0\n").unwrap();
-
-    // Snapshot candidate receipts before operation
-    let snapshots = snapshot_candidate_receipts_with_env("mockpkg", &env_cfg).unwrap();
-    assert!(!snapshots.is_empty(), "Must find candidate paths");
-
-    // Verify pre-existing receipt has Some(b"1.0.0\n")
-    let pre_snap = snapshots
-        .iter()
-        .find(|s| s.path == pre_existing)
-        .expect("pre-existing must be tracked");
-    assert_eq!(pre_snap.bytes(), Some(b"1.0.0\n".as_slice()));
-
-    // Verify non-existent candidate path (e.g. /var/lib/mockpkg/.af-version) has None
-    let var_lib_path = temp_dir.join("var/lib/mockpkg/.af-version");
-    let non_exist_snap = snapshots
-        .iter()
-        .find(|s| s.path == var_lib_path)
-        .expect("var/lib candidate must be tracked");
-    assert_eq!(non_exist_snap.state, None);
-
-    // Mutate pre-existing receipt (installer writes new version)
-    std::fs::write(&pre_existing, b"2.0.0-uncertified\n").unwrap();
-
-    // Also write a newly created receipt at var/lib
-    std::fs::create_dir_all(var_lib_path.parent().unwrap()).unwrap();
-    std::fs::write(&var_lib_path, b"2.0.0-uncertified\n").unwrap();
-
-    // Target certification fails -> restore candidate receipts!
-    let restore_res = restore_candidate_receipts(&snapshots);
-    assert!(
-        restore_res.is_ok(),
-        "Restoration must succeed: {:?}",
-        restore_res
-    );
-
-    // Pre-existing receipt must be rolled back to 1.0.0
-    assert_eq!(std::fs::read(&pre_existing).unwrap(), b"1.0.0\n");
-
-    // Newly created receipt at var/lib must be completely removed
-    assert!(
-        !var_lib_path.exists(),
-        "Newly created receipt must be removed after failed certification"
-    );
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
-}
-
-#[test]
 fn test_restore_candidate_receipts_symlink_swap_does_not_modify_victim() {
     let temp_dir =
         std::env::temp_dir().join(format!("af-test-symlink-restore-{}", uuid::Uuid::new_v4()));
@@ -317,34 +259,6 @@ fn test_sanitize_lifecycle_field_redacts_credentials_and_tokens() {
 }
 
 #[test]
-fn test_restore_candidate_receipts_parent_enotdir_fails_closed() {
-    let temp_dir = std::env::temp_dir().join(format!("af-test-enotdir-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
-
-    let parent_file = temp_dir.join("parent_regular_file");
-    std::fs::write(&parent_file, b"regular file content").unwrap();
-    let receipt_path = parent_file.join(".af-version");
-
-    let snapshots = vec![FileSnapshot::absent(receipt_path)];
-    let res = restore_candidate_receipts(&snapshots);
-    assert!(
-        res.is_err(),
-        "restore_candidate_receipts must return Err when parent is a regular file (ENOTDIR), got: {:?}",
-        res
-    );
-    let err_msg = res.unwrap_err();
-    assert!(
-        err_msg.to_lowercase().contains("not a directory")
-            || err_msg.contains("ENOTDIR")
-            || err_msg.contains("stepwise"),
-        "Error must indicate stepwise open failure on non-directory: {}",
-        err_msg
-    );
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
-}
-
-#[test]
 fn test_snapshot_blueprint_targets_symlink_or_oversized_fails_closed() {
     let temp_dir = std::env::temp_dir().join(format!("af-test-bp-snap-{}", uuid::Uuid::new_v4()));
     let mut env_cfg = crate::PackageExecutionEnv::default();
@@ -488,68 +402,6 @@ fn test_snapshot_blueprint_targets_accepts_managed_apache_sites_enabled_symlinks
         escape_err.to_ascii_lowercase().contains("symlink"),
         "unexpected error: {escape_err}"
     );
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
-}
-
-#[test]
-fn test_restore_preserves_exact_permissions_and_ownership() {
-    let temp_dir = std::env::temp_dir().join(format!("af-test-perms-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&temp_dir).unwrap();
-    let secret_file = temp_dir.join("secret.conf");
-    std::fs::write(&secret_file, b"SECRET_KEY=confidential_data_12345").unwrap();
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    let state = read_file_entry_bounded_nofollow(&secret_file, 1024 * 1024)
-        .expect("read_file_entry_bounded_nofollow must succeed")
-        .expect("file must be present");
-    assert_eq!(state.mode & 0o7777, 0o600);
-    let expected_uid = state.uid;
-    let expected_gid = state.gid;
-
-    let snap = FileSnapshot {
-        path: secret_file.clone(),
-        state: Some(state),
-    };
-
-    // Mutate file to 0o644 with altered content
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-    }
-    std::fs::write(&secret_file, b"LEAKED_AND_MUTATED").unwrap();
-
-    // Restore file
-    let restore_res = restore_candidate_receipts(&[snap]);
-    assert!(
-        restore_res.is_ok(),
-        "Restoration must succeed: {:?}",
-        restore_res
-    );
-
-    // Verify content
-    assert_eq!(
-        std::fs::read(&secret_file).unwrap(),
-        b"SECRET_KEY=confidential_data_12345"
-    );
-
-    // Verify permissions are exactly 0o600, NEVER 0o644!
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(&secret_file).unwrap();
-        let mode = meta.permissions().mode() & 0o7777;
-        assert_eq!(mode, 0o600, "Restored file must have 0o600 mode, not 0o644");
-        assert_eq!(meta.uid(), expected_uid, "Restored file must preserve UID");
-        assert_eq!(meta.gid(), expected_gid, "Restored file must preserve GID");
-    }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

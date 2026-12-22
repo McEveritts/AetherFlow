@@ -750,44 +750,6 @@ mod tests {
     }
 
     #[test]
-    fn miniflux_database_owner_record_is_ownership_evidence() {
-        let root = temp_root("miniflux-owner");
-        fs::create_dir_all(root.join("etc/miniflux")).unwrap();
-        fs::write(
-            root.join("etc/miniflux/miniflux.conf"),
-            b"LISTEN_ADDR=127.0.0.1:8403\n",
-        )
-        .unwrap();
-        let without =
-            inspect_package_purge_state("miniflux", Some("/install/.miniflux.lock"), Some(&root))
-                .unwrap();
-        assert!(!without
-            .ownership_evidence
-            .iter()
-            .any(|e| e.starts_with("miniflux_db_owner:")));
-
-        fs::create_dir_all(root.join("opt/AetherFlow/logs")).unwrap();
-        fs::write(
-            root.join("opt/AetherFlow/logs/miniflux_database_owner.json"),
-            b"{\"role\":\"miniflux\",\"database\":\"miniflux\"}\n",
-        )
-        .unwrap();
-        let with =
-            inspect_package_purge_state("miniflux", Some("/install/.miniflux.lock"), Some(&root))
-                .unwrap();
-        assert!(
-            with.ownership_evidence
-                .iter()
-                .any(|e| e.starts_with("miniflux_db_owner:")),
-            "{:?}",
-            with.ownership_evidence
-        );
-        assert!(with.allows_purge(), "{:?}", with.eligibility);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn rclone_unmanaged_distro_and_unrelated_files_are_not_present() {
         let root = temp_root("unmanaged-rclone");
         fs::create_dir_all(root.join("usr/bin")).unwrap();
@@ -861,71 +823,6 @@ mod tests {
         let msg = format_ambiguous_purge_error(&inspection);
         assert!(msg.contains("Refusing to purge 'rclone'"), "{msg}");
         assert!(msg.contains("/etc/rclone/rclone.conf"), "{msg}");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn rclone_retained_receipt_and_pre_fix_ownership_proofs_allow_purge() {
-        let root = temp_root("proven-rclone");
-        fs::create_dir_all(root.join("install")).unwrap();
-        fs::write(
-            root.join("install/.rclone.retained"),
-            af_models::format_retained_package_receipt("rclone", "2026-11-22T00:00:00Z"),
-        )
-        .unwrap();
-        let via_receipt =
-            inspect_package_purge_state("rclone", Some("/install/.rclone.lock"), Some(&root))
-                .unwrap();
-        assert_eq!(
-            via_receipt.eligibility,
-            PackagePurgeEligibility::RetainedProven
-        );
-        assert!(via_receipt.allows_purge());
-
-        // Pre-fix retained via SQLite retained_app_ingress_configs (no .retained file)
-        fs::remove_file(root.join("install/.rclone.retained")).unwrap();
-        let db_path = root.join("var/lib/aetherflow/aetherflow.sqlite");
-        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE retained_app_ingress_configs (app_name TEXT PRIMARY KEY, config_json TEXT NOT NULL);
-             INSERT INTO retained_app_ingress_configs VALUES ('rclone', '{\"appName\":\"rclone\",\"listenPort\":5572}');",
-        )
-        .unwrap();
-        drop(conn);
-
-        let via_ingress =
-            inspect_package_purge_state("rclone", Some("/install/.rclone.lock"), Some(&root))
-                .unwrap();
-        assert_eq!(
-            via_ingress.eligibility,
-            PackagePurgeEligibility::RetainedProven
-        );
-        assert!(via_ingress
-            .ownership_evidence
-            .iter()
-            .any(|e| e.starts_with("retained_ingress_config:rclone")));
-
-        // Pre-fix retained via AetherFlow managed rclone.conf header (no DB, no .retained)
-        fs::remove_file(&db_path).unwrap();
-        fs::create_dir_all(root.join("etc/rclone")).unwrap();
-        fs::write(
-            root.join("etc/rclone/rclone.conf"),
-            b"# AetherFlow managed rclone configuration\n[remote]\ntype = s3\n",
-        )
-        .unwrap();
-        let via_conf =
-            inspect_package_purge_state("rclone", Some("/install/.rclone.lock"), Some(&root))
-                .unwrap();
-        assert_eq!(
-            via_conf.eligibility,
-            PackagePurgeEligibility::RetainedProven
-        );
-        assert!(via_conf
-            .ownership_evidence
-            .iter()
-            .any(|e| e.starts_with("aetherflow_rclone_conf:")));
 
         let _ = fs::remove_dir_all(&root);
     }

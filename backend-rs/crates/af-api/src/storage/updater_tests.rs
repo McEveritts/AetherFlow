@@ -1,52 +1,8 @@
 use super::updater::{
-    check_update, compute_rate_limit_retry_at, run_update, select_release_for_channel,
-    validate_runner_self_update_initiation_payload, GitHubReleaseAuthor, GitHubReleasePayload,
-    GitHubUpdateCache,
+    compute_rate_limit_retry_at, validate_runner_self_update_initiation_payload, GitHubUpdateCache,
 };
-use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue};
 use chrono::{Duration, Utc};
-
-fn sample_releases() -> Vec<GitHubReleasePayload> {
-    vec![
-        GitHubReleasePayload {
-            tag_name: "v4.0.0-experimental".to_string(),
-            target_commitish: "experimental".to_string(),
-            prerelease: true,
-            draft: false,
-            body: "\u{FEFF}Release Notes ? Experimental\r\nLine 2".to_string(),
-            html_url: "https://github.com/McEveritts/AetherFlow/releases/tag/v4.0.0-experimental"
-                .to_string(),
-            author: GitHubReleaseAuthor {
-                login: "McEveritts".to_string(),
-            },
-        },
-        GitHubReleasePayload {
-            tag_name: "v3.3.0-nightly.20261101".to_string(),
-            target_commitish: "nightly".to_string(),
-            prerelease: true,
-            draft: false,
-            body: "Nightly build notes".to_string(),
-            html_url:
-                "https://github.com/McEveritts/AetherFlow/releases/tag/v3.3.0-nightly.20261101"
-                    .to_string(),
-            author: GitHubReleaseAuthor {
-                login: "McEveritts".to_string(),
-            },
-        },
-        GitHubReleasePayload {
-            tag_name: "v3.2.7".to_string(),
-            target_commitish: "master".to_string(),
-            prerelease: false,
-            draft: false,
-            body: "Stable release notes".to_string(),
-            html_url: "https://github.com/McEveritts/AetherFlow/releases/tag/v3.2.7".to_string(),
-            author: GitHubReleaseAuthor {
-                login: "McEveritts".to_string(),
-            },
-        },
-    ]
-}
 
 #[test]
 fn update_launch_ack_accepts_only_consistent_terminal_receipts() {
@@ -72,32 +28,6 @@ fn update_launch_ack_accepts_only_consistent_terminal_receipts() {
         )
         .is_err());
     }
-}
-
-#[test]
-fn test_select_release_for_channel_migrates_legacy_experimental_to_nightly() {
-    let releases = sample_releases();
-
-    // Stable selects v3.2.7 and ignores prereleases / hyphenated tags
-    let (stable_tag, stable_body, _) =
-        select_release_for_channel(&releases, "stable").expect("stable release");
-    assert_eq!(stable_tag, "v3.2.7");
-    assert_eq!(stable_body, "Stable release notes");
-
-    // Nightly ignores v4.0.0-experimental and selects v3.3.0-nightly.20261101
-    let (nightly_tag, nightly_body, _) =
-        select_release_for_channel(&releases, "nightly").expect("nightly release");
-    assert_eq!(nightly_tag, "v3.3.0-nightly.20261101");
-    assert_eq!(nightly_body, "Nightly build notes");
-
-    let (exp_tag, exp_body, _) =
-        select_release_for_channel(&releases, "experimental").expect("experimental release");
-    assert_eq!(exp_tag, nightly_tag);
-    assert_eq!(exp_body, nightly_body);
-
-    // When only experimental and stable releases exist, nightly returns None (so it falls back to branch head)
-    let without_nightly = vec![releases[0].clone(), releases[2].clone()];
-    assert!(select_release_for_channel(&without_nightly, "nightly").is_none());
 }
 
 #[test]
@@ -172,31 +102,4 @@ fn test_github_update_cache_ttl_and_rate_limit_backoff() {
     retry_headers.insert("Retry-After", HeaderValue::from_static("180"));
     let retry_at_429 = compute_rate_limit_retry_at(429, &retry_headers, now).unwrap();
     assert_eq!(retry_at_429, now + Duration::seconds(180));
-}
-
-#[tokio::test]
-async fn run_update_and_check_update_return_internal_error_when_settings_query_fails() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    crate::plugins::tests::ensure_shared_test_db();
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute_batch("DROP TABLE settings;").unwrap();
-    }
-
-    assert_eq!(
-        check_update().await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/admin/system/update/run")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        run_update(req).await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
 }

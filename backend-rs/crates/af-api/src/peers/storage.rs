@@ -166,16 +166,6 @@ impl MountHealthTracker {
             .unwrap_or_else(|e| e.into_inner())
             .remove(mount_id);
     }
-
-    #[cfg(test)]
-    pub(crate) fn failure_count(&self, mount_id: &str) -> u32 {
-        self.consecutive_failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(mount_id)
-            .copied()
-            .unwrap_or(0)
-    }
 }
 
 fn map_storage_runner_error(err: PeerStorageError, server: &str, step: &str) -> PeerError {

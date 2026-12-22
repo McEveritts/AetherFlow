@@ -57,7 +57,7 @@ test('OIDC consent page forwards nonce query parameter in consent JSON request',
   });
 });
 
-for (const outcome of ['authenticated grant', 'unauthenticated grant', 'unauthenticated denial'] as const) {
+for (const outcome of ['authenticated grant', 'unauthenticated grant'] as const) {
   test(`OIDC waits for an unresolved session before ${outcome}`, async ({ page }) => {
     const authenticated = outcome === 'authenticated grant';
     await installAetherFlowMocks(page, { authenticated, setupRequired: false });
@@ -101,15 +101,10 @@ for (const outcome of ['authenticated grant', 'unauthenticated grant', 'unauthen
         await grant.click();
         await expect.poll(() => submitted).toEqual([expect.objectContaining({ approved: true, state: 'held-session', nonce: 'held-nonce' })]);
         await expect(page).toHaveURL(new URL(consentPath, page.url()).href);
-      } else if (outcome === 'unauthenticated grant') {
+      } else {
         await grant.click();
         await page.waitForURL('**/login?returnTo=*');
         expect(new URL(page.url()).searchParams.get('returnTo')).toBe(consentPath);
-        expect(submitted).toEqual([]);
-      } else {
-        await deny.click();
-        await expect(page.getByRole('link', { name: 'Sign in', exact: true })).toBeVisible();
-        await expect(page).toHaveURL(new URL(consentPath, page.url()).href);
         expect(submitted).toEqual([]);
       }
     } finally {

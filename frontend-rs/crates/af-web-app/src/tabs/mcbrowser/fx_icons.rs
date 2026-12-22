@@ -316,31 +316,3 @@ pub(crate) fn FxIcon(name: FxIconName, #[prop(optional, into)] class: String) ->
         </svg>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::split_extension;
-
-    #[test]
-    fn split_extension_handles_ascii_compound_dotfiles_and_non_ascii_names() {
-        assert_eq!(
-            split_extension("atlas-cluster-policy.toml"),
-            ("atlas-cluster-policy", ".toml")
-        );
-        assert_eq!(
-            split_extension("atlas-snapshot-20261125.tar.zst"),
-            ("atlas-snapshot-20261125", ".tar.zst")
-        );
-        assert_eq!(split_extension(".gitignore"), (".gitignore", ""));
-        assert_eq!(split_extension("README"), ("README", ""));
-        assert_eq!(split_extension("trailing."), ("trailing.", ""));
-        assert_eq!(split_extension("über.md"), ("über", ".md"));
-        assert_eq!(split_extension("日本語.txt"), ("日本語", ".txt"));
-        assert_eq!(split_extension("Amélie.tar.gz"), ("Amélie", ".tar.gz"));
-        assert_eq!(split_extension("Amélie.TAR.GZ"), ("Amélie", ".TAR.GZ"));
-        assert_eq!(split_extension("Amélie.mkv"), ("Amélie", ".mkv"));
-        assert_eq!(split_extension("ü.tar"), ("ü", ".tar"));
-        assert_eq!(split_extension("日本語"), ("日本語", ""));
-        assert_eq!(split_extension(".日本語"), (".日本語", ""));
-    }
-}

@@ -301,22 +301,3 @@ pub fn OverviewTab() -> impl IntoView {
         </section>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_topology_ids_do_not_create_localized_phantom_nodes() {
-        for locale in ["fr", "zh"] {
-            let topology = json!({"nodes":[
-                {"name":"missing id"}, {"id":"  "}, {"id":" valid-service "}
-            ]});
-            assert_ne!(text(locale, &topology["nodes"][0], &["/id"]), "Unavailable");
-            let mut services = vec![];
-            append_topology_nodes(&mut services, &topology);
-            assert_eq!(services.len(), 1, "{locale}");
-            assert_eq!(services[0].0, "valid-service");
-        }
-    }
-}

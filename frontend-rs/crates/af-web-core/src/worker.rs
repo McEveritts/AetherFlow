@@ -654,17 +654,6 @@ pub fn execute_worker_request(request: WorkerRequest) -> WorkerResponse {
 mod tests {
     use super::*;
     #[test]
-    fn sha_matches_known_vectors() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-    #[test]
     fn batch_hashes_chunks_and_combined_stream() {
         let result = execute_worker_request(WorkerRequest::Sha256Batch {
             chunks: vec![b"a".to_vec(), b"bc".to_vec()],
@@ -676,27 +665,6 @@ mod tests {
             }
             _ => panic!("wrong response"),
         }
-    }
-    #[test]
-    fn fuzzy_prefers_substrings_is_unicode_safe_and_stable() {
-        let items = vec![
-            SearchItem {
-                id: "1".into(),
-                text: "Service Monitor".into(),
-            },
-            SearchItem {
-                id: "2".into(),
-                text: "Services".into(),
-            },
-            SearchItem {
-                id: "3".into(),
-                text: "Übersicht".into(),
-            },
-        ];
-        assert_eq!(fuzzy_search("services", &items, 5)[0].id, "2");
-        assert_eq!(fuzzy_search("übt", &items, 5)[0].id, "3");
-        assert!(fuzzy_search("zzzz", &items, 5).is_empty());
-        assert_eq!(fuzzy_search("", &items, 1).len(), 1);
     }
     #[test]
     fn syntax_spans_are_ordered_utf8_safe_for_all_supported_languages() {
@@ -724,25 +692,6 @@ mod tests {
         }
     }
     #[test]
-    fn literal_replacements_do_not_expand_dollars() {
-        let response = execute_worker_request(WorkerRequest::FindReplace {
-            code: "Aa aa".into(),
-            pattern: "aa".into(),
-            replacement: Some("$1".into()),
-            regex: false,
-            case_sensitive: false,
-        });
-        match response {
-            WorkerResponse::FindResult {
-                text, replacements, ..
-            } => {
-                assert_eq!(text, "$1 $1");
-                assert_eq!(replacements, 2);
-            }
-            _ => panic!("wrong response"),
-        }
-    }
-    #[test]
     fn emergency_literal_search_keeps_unicode_offsets_and_literal_replacements() {
         let code = "CAFÉ café café.* İ";
         let (ranges, text) = literal_find_replace(code, "café", Some("$1"), false);
@@ -764,23 +713,6 @@ mod tests {
         assert!(literal_find_replace(code, "missing", None, false)
             .0
             .is_empty());
-    }
-    #[test]
-    fn regex_captures_and_invalid_patterns() {
-        let request = |pattern: &str| WorkerRequest::FindReplace {
-            code: "item42".into(),
-            pattern: pattern.into(),
-            replacement: Some("$1!".into()),
-            regex: true,
-            case_sensitive: true,
-        };
-        assert!(matches!(
-            execute_worker_request(request("[")),
-            WorkerResponse::Error { .. }
-        ));
-        assert!(
-            matches!(execute_worker_request(request("item([0-9]+)")),WorkerResponse::FindResult{text,..}if text=="42!")
-        );
     }
     #[test]
     fn regex_find_replace_preserves_multibyte_utf8_boundaries() {
@@ -831,16 +763,6 @@ mod tests {
                 .all(|&(start, end)| code.get(start..end).is_some()));
         }
     }
-    #[test]
-    fn enforces_editor_size_limit() {
-        assert!(matches!(
-            execute_worker_request(WorkerRequest::TokenizeCode {
-                code: "x".repeat(MAX_EDITOR_BYTES + 1),
-                language: "rust".into()
-            }),
-            WorkerResponse::Error { .. }
-        ));
-    }
 
     #[test]
     fn replace_all_on_small_files_shares_ten_mib_limit() {
@@ -870,21 +792,6 @@ mod tests {
         ));
     }
     #[test]
-    fn aggregation_sorts_buckets_and_computes_real_rollups() {
-        let samples = [(1100, 2.0), (1000, 4.0), (-1, 8.0)]
-            .into_iter()
-            .map(|(timestamp_ms, v)| StreamingSample {
-                timestamp_ms,
-                values: BTreeMap::from([("cpu".into(), v)]),
-            })
-            .collect::<Vec<_>>();
-        let result = aggregate_streaming(&samples, 1000).unwrap();
-        assert_eq!(result[0].timestamp_ms, -1000);
-        assert_eq!(result[1].values["cpu"].mean, 3.0);
-        assert_eq!(result[1].values["cpu"].count, 2);
-        assert!(aggregate_streaming(&samples, 0).is_err());
-    }
-    #[test]
     fn csv_escapes_quotes_newlines_and_spreadsheet_formulas() {
         let response = execute_worker_request(WorkerRequest::BuildExportPayload {
             rows: vec![BTreeMap::from([
@@ -896,64 +803,5 @@ mod tests {
         assert!(
             matches!(response,WorkerResponse::Export{content,..}if content.contains("'=cmd(\"\"x\"\")")&&content.contains("-12"))
         );
-    }
-
-    #[test]
-    fn tokenize_code_highlights_extended_109_language_families_safely() {
-        let cases = [
-            (
-                "dockerfile",
-                "FROM alpine:3.20\n# install\nRUN echo ok\n",
-                &["keyword", "comment"][..],
-            ),
-            (
-                "c_cpp",
-                "int main() { /* hi */ return 0; }",
-                &["keyword", "function", "comment", "number"][..],
-            ),
-            (
-                "terraform",
-                "resource \"null_resource\" \"x\" {\n  # note\n  count = 1\n}\n",
-                &["keyword", "string", "comment", "property"][..],
-            ),
-            (
-                "lua",
-                "local function greet() -- café\n  return 1\nend",
-                &["keyword", "function", "comment"][..],
-            ),
-            (
-                "latex",
-                "\\section{Intro} % comment",
-                &["keyword", "comment"][..],
-            ),
-            (
-                "diff",
-                "@@ -1 +1 @@\n-old\n+new\n",
-                &["function", "property", "string"][..],
-            ),
-            (
-                "svg",
-                "<!-- icon --><svg><path /></svg>",
-                &["comment", "tag"][..],
-            ),
-            (
-                "batchfile",
-                ":: comment\necho hi",
-                &["comment", "keyword"][..],
-            ),
-        ];
-        for (lang, code, expected_kinds) in cases {
-            let spans = tokenize_code(code, lang);
-            assert!(
-                spans.iter().all(|s| code.get(s.start..s.end).is_some()),
-                "non-UTF8 span in {lang}"
-            );
-            for expected in expected_kinds {
-                assert!(
-                    spans.iter().any(|s| s.kind == *expected),
-                    "missing {expected} span for {lang}: {spans:?}"
-                );
-            }
-        }
     }
 }

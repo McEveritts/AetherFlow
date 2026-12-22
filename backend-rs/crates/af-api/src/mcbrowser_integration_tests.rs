@@ -1,11 +1,10 @@
-use crate::auth::{csrf_middleware, AuthUser};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use axum::{middleware, Extension, Router};
 use tower::ServiceExt;
 
 #[tokio::test]
 async fn mcbrowser_routes_require_authentication_in_both_api_versions() {
+    let router = crate::routes::build_router();
     for prefix in ["/api/v1/auth", "/api/auth"] {
         for (method, endpoint) in [
             ("GET", "entries"),
@@ -52,10 +51,7 @@ async fn mcbrowser_routes_require_authentication_in_both_api_versions() {
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"path":"folder","from":"a","to":"b"}"#))
                 .unwrap();
-            let response = crate::routes::build_router()
-                .oneshot(request)
-                .await
-                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
             assert_eq!(
                 response.status(),
                 StatusCode::UNAUTHORIZED,
@@ -67,6 +63,8 @@ async fn mcbrowser_routes_require_authentication_in_both_api_versions() {
 
 #[tokio::test]
 async fn mcbrowser_mutations_inherit_cookie_csrf_protection() {
+    use crate::auth::{csrf_middleware, AuthUser};
+    use axum::{middleware, Extension, Router};
     if std::env::var("CSRF_DISABLED").is_ok_and(|value| value.eq_ignore_ascii_case("true")) {
         return;
     }

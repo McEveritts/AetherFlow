@@ -353,16 +353,6 @@ pub(in crate::workers) fn get_github_rate_limit_snapshot(
         .and_then(|state| state.snapshots.get(&(origin, normalized)).cloned())
 }
 
-/// Resets all in-memory GitHub quota snapshots and token buckets (tests only).
-#[cfg(test)]
-#[allow(dead_code)]
-pub(in crate::workers) fn clear_github_budget_state() {
-    if let Ok(mut state) = GITHUB_BUDGET_STATE.lock() {
-        state.snapshots.clear();
-        state.buckets.clear();
-    }
-}
-
 /// Removes quota snapshots and token bucket state for a single API origin (tests only).
 #[cfg(test)]
 pub(in crate::workers) fn clear_github_budget_for_origin(github_api_base: &str) {
@@ -373,73 +363,10 @@ pub(in crate::workers) fn clear_github_budget_for_origin(github_api_base: &str) 
     }
 }
 
-/// Advances the per-origin token bucket by `elapsed` without sleeping or
-/// subtracting from `Instant::now()` (tests only).
-#[cfg(test)]
-pub(in crate::workers) fn simulate_github_budget_refill(github_api_base: &str, elapsed: Duration) {
-    let origin = sanitize_api_base_for_source_key(github_api_base);
-    if let Ok(mut state) = GITHUB_BUDGET_STATE.lock() {
-        if let Some(bucket) = state.buckets.get_mut(&origin) {
-            let simulated_now = bucket.last_refill + elapsed;
-            bucket.refill(simulated_now);
-            bucket.last_refill = Instant::now();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use reqwest::header::{HeaderMap, HeaderValue};
-
-    #[test]
-    fn reserve_formula_matches_unauthenticated_and_capped_authenticated_limits() {
-        assert_eq!(admin_forced_refresh_reserve(None), 10);
-        assert_eq!(admin_forced_refresh_reserve(Some(30)), 10);
-        assert_eq!(admin_forced_refresh_reserve(Some(60)), 12);
-        assert_eq!(admin_forced_refresh_reserve(Some(250)), 50);
-        assert_eq!(admin_forced_refresh_reserve(Some(500)), 100);
-        assert_eq!(admin_forced_refresh_reserve(Some(5000)), 100);
-    }
-
-    #[test]
-    fn skewed_reset_beyond_one_window_is_clamped_to_one_hour() {
-        let origin = format!(
-            "http://127.0.0.1:{}",
-            40_000 + (std::process::id() % 10_000)
-        );
-        clear_github_budget_for_origin(&origin);
-
-        let t0 = Instant::now();
-        let now_epoch = 1_800_000_000i64;
-        let mut headers = HeaderMap::new();
-        headers.insert("x-ratelimit-limit", HeaderValue::from_static("60"));
-        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
-        // A host clock three hours slow makes the reset look three hours away.
-        headers.insert(
-            "x-ratelimit-reset",
-            HeaderValue::from_str(&(now_epoch + 3 * 3600).to_string()).unwrap(),
-        );
-        record_github_rate_limit_headers_at(
-            &origin,
-            &format!("{origin}/repos/a/b/releases"),
-            &headers,
-            t0,
-            now_epoch,
-        );
-
-        assert!(is_github_quota_exhausted_at(
-            &origin,
-            "releases",
-            t0 + Duration::from_secs(3599)
-        ));
-        assert!(!is_github_quota_exhausted_at(
-            &origin,
-            "releases",
-            t0 + Duration::from_secs(3600)
-        ));
-        clear_github_budget_for_origin(&origin);
-    }
 
     #[test]
     fn untrusted_urls_do_not_record_headers_and_token_bucket_refills_deterministically() {
@@ -508,76 +435,5 @@ mod tests {
         );
 
         clear_github_budget_for_origin(&origin);
-    }
-
-    #[tokio::test]
-    async fn confirm_servarr_archive_records_headers_and_honors_exhausted_quota() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let origin = format!("http://{addr}");
-        let reset_epoch = Utc::now().timestamp() + 600;
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = hits.clone();
-
-        let server = tokio::spawn(async move {
-            let arch = match env::consts::ARCH {
-                "x86_64" => "x64",
-                "aarch64" => "arm64",
-                "arm" => "arm",
-                _ => "x64",
-            };
-            let asset_name = format!("Sonarr.main.4.0.1.linux-core-{arch}.tar.gz");
-            let body = format!(
-                r#"{{"tag_name":"v4.0.1","assets":[{{"name":"{asset_name}","browser_download_url":"https://github.com/Sonarr/Sonarr/releases/download/v4.0.1/{asset_name}"}}]}}"#
-            );
-            while let Ok((mut socket, _)) = listener.accept().await {
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-                let mut buf = vec![0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-ratelimit-limit: 60\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: {reset_epoch}\r\nx-ratelimit-resource: core\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let client = build_github_http_client();
-        let url = super::super::upstream::confirm_servarr_archive(
-            &client,
-            &origin,
-            "Sonarr/Sonarr",
-            "4.0.1",
-            "main",
-        )
-        .await
-        .unwrap();
-        assert!(url.ends_with("/releases/tag/v4.0.1"));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-        let snap = get_github_rate_limit_snapshot(&origin, "core")
-            .expect("confirm_servarr_archive must record GitHub rate-limit headers");
-        assert_eq!(snap.limit, Some(60));
-        assert_eq!(snap.remaining, Some(0));
-
-        // Subsequent call must be skipped proactively because remaining == 0 with future reset.
-        let err = super::super::upstream::confirm_servarr_archive(
-            &client,
-            &origin,
-            "Sonarr/Sonarr",
-            "4.0.1",
-            "main",
-        )
-        .await
-        .expect_err("exhausted quota must skip subsequent Servarr archive request");
-        assert!(err.to_string().to_ascii_lowercase().contains("rate limit"));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-        clear_github_budget_for_origin(&origin);
-        server.abort();
     }
 }

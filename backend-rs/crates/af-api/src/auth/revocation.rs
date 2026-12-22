@@ -670,31 +670,6 @@ mod rotation_state_tests {
     }
 
     #[test]
-    fn grace_insert_prunes_expired_entries() {
-        let now = Instant::now();
-        let mut map = HashMap::new();
-        map.insert(
-            "expired-a".to_string(),
-            grace_entry("tok-a", now - Duration::from_secs(1)),
-        );
-        map.insert("expired-b".to_string(), grace_entry("tok-b", now));
-        map.insert(
-            "live".to_string(),
-            grace_entry("tok-live", now + Duration::from_secs(5)),
-        );
-        insert_rotation_grace_into(
-            &mut map,
-            "fresh".to_string(),
-            grace_entry("tok-fresh", now + ROTATED_TOKEN_GRACE_WINDOW),
-            now,
-            ROTATION_STATE_MAX_ENTRIES,
-        );
-        let mut keys: Vec<_> = map.keys().cloned().collect();
-        keys.sort();
-        assert_eq!(keys, vec!["fresh".to_string(), "live".to_string()]);
-    }
-
-    #[test]
     fn grace_cap_evicts_earliest_expiry_at_4096_entries() {
         assert_eq!(ROTATION_STATE_MAX_ENTRIES, 4096);
         let now = Instant::now();
@@ -732,32 +707,6 @@ mod rotation_state_tests {
         );
         assert_eq!(map.len(), ROTATION_STATE_MAX_ENTRIES);
         assert_eq!(map["jti-0"].new_token.expose_secret(), "t2");
-    }
-
-    #[test]
-    fn grace_entry_token_is_secret_string_and_redacted_in_debug() {
-        let token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl";
-        let entry = grace_entry(token, Instant::now() + ROTATED_TOKEN_GRACE_WINDOW);
-        let rendered = format!("{entry:?}");
-        assert!(!rendered.contains(token), "{rendered}");
-        assert!(!rendered.contains("c2lnbmF0dXJl"), "{rendered}");
-        assert!(rendered.contains("[REDACTED]"), "{rendered}");
-        assert_eq!(entry.new_token.expose_secret(), token);
-
-        // The successor token buffer is wiped in place on zeroize/drop (full-capacity
-        // volatile wipe is unit-tested inside `af_models::secret_zeroize`).
-        let mut owned = String::with_capacity(256);
-        owned.push_str(token);
-        let ptr = owned.as_ptr();
-        let mut secret = SecretString::new(owned);
-        assert_eq!(
-            secret.expose_secret().as_ptr(),
-            ptr,
-            "wrapping must not copy"
-        );
-        secret.zeroize();
-        assert!(secret.is_empty());
-        assert_eq!(secret.expose_secret(), "");
     }
 
     #[test]

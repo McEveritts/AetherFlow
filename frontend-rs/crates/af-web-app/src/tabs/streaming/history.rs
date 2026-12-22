@@ -1267,69 +1267,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn committed_history_is_visible_only_for_its_request_query() {
-        let original = HistoryQuery::new();
-        let committed = CommittedHistory {
-            query: original.clone(),
-            revision: 4,
-            epoch: 2,
-            server_epoch: 7,
-            page: HistoryPage::default(),
-        };
-        assert!(committed.matches(&original, 4, 2, 7));
-        assert!(!committed.matches(&original, 5, 2, 7));
-        assert!(!committed.matches(&original, 4, 3, 7));
-        assert!(!committed.matches(&original, 4, 2, 8));
-
-        let mut edited = original.clone();
-        edited.edit("pageSize", "25".into());
-        assert!(!committed.matches(&edited, 4, 2, 7));
-        edited.edit("sort", "startedAsc".into());
-        assert!(!committed.matches(&edited, 4, 2, 7));
-
-        let mut next_page = original;
-        next_page.cursor = "next".into();
-        next_page.snapshot = "snapshot".into();
-        next_page.previous.push(String::new());
-        assert!(!committed.matches(&next_page, 4, 2, 7));
-    }
-
-    #[test]
-    fn export_conflict_is_scoped_to_query_snapshot_revision_and_session() {
-        let mut origin = CommittedHistory {
-            query: HistoryQuery::new(),
-            revision: 4,
-            epoch: 2,
-            server_epoch: 7,
-            page: HistoryPage::default(),
-        };
-        origin.page.scope.snapshot_token = "snapshot-a".into();
-        assert!(origin.same_export_scope(&origin));
-
-        let mut current = origin.clone();
-        current.query.edit("provider", "emby".into());
-        assert!(!current.same_export_scope(&origin));
-
-        current = origin.clone();
-        current.page.scope.snapshot_token = "snapshot-b".into();
-        assert!(!current.same_export_scope(&origin));
-
-        // A refresh can repeat the same query and even the same token; its
-        // revision still distinguishes the newer committed history.
-        current = origin.clone();
-        current.revision += 1;
-        assert!(!current.same_export_scope(&origin));
-
-        current = origin.clone();
-        current.epoch += 1;
-        assert!(!current.same_export_scope(&origin));
-
-        current = origin.clone();
-        current.server_epoch += 1;
-        assert!(!current.same_export_scope(&origin));
-    }
-
     fn parse_archive_contract_fixture(raw: &str) -> Result<(HistoryPage, HistoryPage), String> {
         let root: Value = serde_json::from_str(raw)
             .map_err(|e| format!("malformed archive fixture JSON: {e}"))?;

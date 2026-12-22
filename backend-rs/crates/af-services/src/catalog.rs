@@ -156,13 +156,7 @@ pub(crate) fn load_config_file_or_embedded(
     Ok(embedded.to_string())
 }
 
-#[cfg(test)]
-pub(crate) static CATALOG_READ_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 pub fn get_package_catalog() -> anyhow::Result<Vec<Package>> {
-    #[cfg(test)]
-    CATALOG_READ_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let raw_pkgs = load_config_file_or_embedded(
         "AETHERFLOW_PACKAGES_CONFIG",
         "packages.json",

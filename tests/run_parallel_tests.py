@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / "tests"
-CHUNK_SIZE = 4
+CHUNK_SIZE = 1
 
 WORKER_CODE = """
 import pathlib, sys, unittest

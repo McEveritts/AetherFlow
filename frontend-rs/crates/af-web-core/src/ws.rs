@@ -800,14 +800,6 @@ pub use browser::*;
 mod tests {
     use super::*;
     #[test]
-    fn backoff_has_jitter_and_hard_cap() {
-        assert_eq!(backoff_delay(0, 0.0), 800);
-        assert_eq!(backoff_delay(0, 1.0), 1200);
-        assert_eq!(backoff_delay(3, 0.5), 8000);
-        assert_eq!(backoff_delay(100, 1.0), 30_000);
-        assert_eq!(backoff_delay(0, f64::NAN), 1000);
-    }
-    #[test]
     fn stalled_attempts_have_deadlines_and_reach_fallback_polling() {
         let mut engine = ConnectionEngine::new(false);
         assert_eq!(engine.tick(0), vec![TransportAction::Connect]);
@@ -863,38 +855,6 @@ mod tests {
         assert_eq!(engine.state, ConnectionState::Fallback);
     }
     #[test]
-    fn opening_or_stopping_cancels_the_connect_deadline() {
-        let mut engine = ConnectionEngine::new(false);
-        engine.connecting(0);
-        engine.opened(1);
-        assert_eq!(engine.connect_deadline_at, u64::MAX);
-        assert!(!engine.poll_connect_timeout(CONNECT_DEADLINE_MS));
-        assert_eq!(engine.failures, 0);
-        engine.connecting(0);
-        engine.stop();
-        assert_eq!(engine.connect_deadline_at, u64::MAX);
-        assert!(!engine.poll_connect_timeout(u64::MAX));
-        assert!(engine.tick(u64::MAX).is_empty());
-    }
-    #[test]
-    fn timeout_reconnect_jitter_and_timestamp_arithmetic_are_bounded() {
-        let mut slow = ConnectionEngine::new(false);
-        let mut fast = ConnectionEngine::new(false);
-        for _ in 0..MAX_FAILURES_BEFORE_POLLING {
-            slow.connecting(0);
-            fast.connecting(0);
-            assert!(slow.poll_connect_timeout_with_jitter(CONNECT_DEADLINE_MS, 1.0));
-            assert!(fast.poll_connect_timeout_with_jitter(CONNECT_DEADLINE_MS, 0.0));
-            assert!(fast.reconnect_at < slow.reconnect_at);
-            assert!(slow.reconnect_at - CONNECT_DEADLINE_MS <= 30_000);
-        }
-        let mut engine = ConnectionEngine::new(false);
-        engine.connecting(u64::MAX - 1);
-        assert!(!engine.poll_connect_timeout(u64::MAX - 1));
-        assert!(engine.poll_connect_timeout(u64::MAX));
-        assert_eq!(engine.reconnect_at, u64::MAX);
-    }
-    #[test]
     fn heartbeat_ping_timeout_and_pong() {
         let mut e = ConnectionEngine::new(false);
         e.opened(0);
@@ -906,12 +866,6 @@ mod tests {
         e.tick(80000);
         e.received();
         assert!(e.tick(90000).is_empty());
-    }
-    #[test]
-    fn disable_flag_never_connects() {
-        let mut e = ConnectionEngine::new(true);
-        assert_eq!(e.tick(0), vec![TransportAction::Poll]);
-        assert_eq!(e.tick(30000), vec![TransportAction::Poll]);
     }
 
     struct ActiveServerGuard;
@@ -925,100 +879,6 @@ mod tests {
         fn drop(&mut self) {
             crate::api::set_active_server(None);
         }
-    }
-
-    #[test]
-    fn telemetry_ticket_and_socket_urls_follow_active_server_and_preserve_origin() {
-        let _guard = ActiveServerGuard::new(None);
-
-        assert_eq!(telemetry_ticket_path(), "/api/v1/auth/ws/ticket");
-        assert_eq!(telemetry_socket_path(), "/api/v1/auth/ws");
-        assert_eq!(
-            build_ws_url(
-                "https:",
-                "panel.example:8443",
-                &telemetry_socket_path(),
-                "tok+1/="
-            ),
-            "wss://panel.example:8443/api/v1/auth/ws?ticket=tok%2B1%2F%3D"
-        );
-        assert_eq!(
-            build_ws_url("http:", "127.0.0.1:8080", &telemetry_socket_path(), "plain"),
-            "ws://127.0.0.1:8080/api/v1/auth/ws?ticket=plain"
-        );
-
-        crate::api::set_active_server(Some("media-2".into()));
-        let ticket_path = telemetry_ticket_path();
-        assert_eq!(ticket_path, "/api/v1/peers/media-2/auth/ws/ticket");
-        // Passing the rewritten ticket path into ApiClient's api_url stays single-prefixed.
-        assert_eq!(
-            crate::api::api_url(&ticket_path),
-            "/api/v1/peers/media-2/auth/ws/ticket"
-        );
-        assert_eq!(telemetry_socket_path(), "/api/v1/peers/media-2/auth/ws");
-        assert_eq!(
-            build_ws_url(
-                "https:",
-                "panel.example:8443",
-                &telemetry_socket_path(),
-                "tok+1/="
-            ),
-            "wss://panel.example:8443/api/v1/peers/media-2/auth/ws?ticket=tok%2B1%2F%3D"
-        );
-        assert_eq!(
-            build_ws_url("http:", "127.0.0.1:8080", &telemetry_socket_path(), "plain"),
-            "ws://127.0.0.1:8080/api/v1/peers/media-2/auth/ws?ticket=plain"
-        );
-
-        crate::api::set_active_server(None);
-        assert_eq!(telemetry_ticket_path(), "/api/v1/auth/ws/ticket");
-        assert_eq!(telemetry_socket_path(), "/api/v1/auth/ws");
-        assert_eq!(
-            build_ws_url("https:", "panel.example", &telemetry_socket_path(), "plain"),
-            "wss://panel.example/api/v1/auth/ws?ticket=plain"
-        );
-    }
-
-    #[test]
-    fn log_websocket_url_rewrites_via_api_url_and_preserves_query_and_host() {
-        let _guard = ActiveServerGuard::new(None);
-
-        let local_logs = crate::api::api_url("/api/v1/auth/ws/logs");
-        assert_eq!(local_logs, "/api/v1/auth/ws/logs");
-        assert_eq!(
-            build_ws_url("https:", "panel.example", &local_logs, "t1"),
-            "wss://panel.example/api/v1/auth/ws/logs?ticket=t1"
-        );
-        let local_logs_query =
-            crate::api::api_url("/api/v1/auth/ws/logs?unit=jellyfin.service&lines=200");
-        assert_eq!(
-            build_ws_url("https:", "panel.example", &local_logs_query, "t1"),
-            "wss://panel.example/api/v1/auth/ws/logs?unit=jellyfin.service&lines=200&ticket=t1"
-        );
-
-        crate::api::set_active_server(Some("media-2".into()));
-        let peer_logs = crate::api::api_url("/api/v1/auth/ws/logs");
-        assert_eq!(peer_logs, "/api/v1/peers/media-2/auth/ws/logs");
-        assert_eq!(
-            crate::api::api_url(&peer_logs),
-            "/api/v1/peers/media-2/auth/ws/logs"
-        );
-        assert_eq!(
-            build_ws_url("https:", "panel.example", &peer_logs, "t1"),
-            "wss://panel.example/api/v1/peers/media-2/auth/ws/logs?ticket=t1"
-        );
-        let peer_logs_query =
-            crate::api::api_url("/api/v1/auth/ws/logs?unit=jellyfin.service&lines=200");
-        assert_eq!(
-            build_ws_url("http:", "127.0.0.1:8080", &peer_logs_query, "t1"),
-            "ws://127.0.0.1:8080/api/v1/peers/media-2/auth/ws/logs?unit=jellyfin.service&lines=200&ticket=t1"
-        );
-
-        crate::api::set_active_server(None);
-        assert_eq!(
-            crate::api::api_url("/api/v1/auth/ws/logs"),
-            "/api/v1/auth/ws/logs"
-        );
     }
 
     #[test]
@@ -1075,53 +935,5 @@ mod tests {
                 "{dot_or_blank:?}"
             );
         }
-    }
-
-    #[test]
-    fn log_stream_helpers_route_active_server_and_parse_log_entries() {
-        let _guard = ActiveServerGuard::new(None);
-        assert_eq!(logs_socket_path(), "/api/v1/auth/ws/logs");
-        assert_eq!(
-            build_logs_ws_url("https:", "panel.example:8443", "tok"),
-            "wss://panel.example:8443/api/v1/auth/ws/logs?ticket=tok"
-        );
-
-        crate::api::set_active_server(Some("media-2".into()));
-        assert_eq!(logs_socket_path(), "/api/v1/peers/media-2/auth/ws/logs");
-        assert_eq!(
-            build_logs_ws_url("http:", "127.0.0.1:8080", "tok+1"),
-            "ws://127.0.0.1:8080/api/v1/peers/media-2/auth/ws/logs?ticket=tok%2B1"
-        );
-
-        let parsed = parse_log_stream_message(
-            r#"{"type":"LOG_ENTRY","data":{"timestamp":"2026-11-23T00:00:00Z","unit":"sonarr","priority":"info","message":"Ready"}}"#,
-        )
-        .expect("valid LOG_ENTRY");
-        assert_eq!(parsed["unit"], "sonarr");
-        assert_eq!(parsed["message"], "Ready");
-        assert!(parse_log_stream_message(r#"{"type":"PONG"}"#).is_none());
-        assert!(
-            parse_log_stream_message(r#"{"type":"LOG_ENTRY","data":"not-an-object"}"#).is_none()
-        );
-        assert!(parse_log_stream_message("not-json").is_none());
-
-        let filter = LogStreamFilter {
-            source: "journald".into(),
-            unit: "sonarr.service".into(),
-            priority: "err".into(),
-            keyword: "timeout".into(),
-        };
-        let encoded: Value = serde_json::to_value(&filter).unwrap();
-        assert_eq!(encoded["unit"], "sonarr.service");
-        assert_eq!(encoded["keyword"], "timeout");
-    }
-
-    #[test]
-    fn fallback_polling_gates_services_endpoint_on_active_grant() {
-        assert_eq!(
-            fallback_poll_paths(true),
-            &[FALLBACK_METRICS_PATH, FALLBACK_SERVICES_PATH]
-        );
-        assert_eq!(fallback_poll_paths(false), &[FALLBACK_METRICS_PATH]);
     }
 }

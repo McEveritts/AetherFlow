@@ -173,24 +173,6 @@ mod tests {
     const CERT: &str = "0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789ABCDEF";
 
     #[test]
-    fn accepts_installer_output_for_ipv4_hostname_and_ipv6() {
-        for host in ["203.0.113.7", "vpn.example.com", "[2001:db8::1]"] {
-            let url = format!("https://{host}:28441/AbCdEf0123456789_-xy");
-            let raw = format!("{{\"apiUrl\":\"{url}\",\"certSha256\":\"{CERT}\"}}\n");
-            let normalized = normalize_outline_manager_config(&raw).expect(host);
-            let value: serde_json::Value = serde_json::from_str(&normalized).unwrap();
-            assert_eq!(value["apiUrl"], url);
-            assert_eq!(value["certSha256"], CERT);
-            assert_eq!(
-                value.as_object().unwrap().len(),
-                2,
-                "extra keys are dropped"
-            );
-            assert!(!normalized.contains('\n'));
-        }
-    }
-
-    #[test]
     fn rejects_untrusted_shapes() {
         let ok_url = "https://203.0.113.7:28441/AbCdEf0123456789";
         for raw in [

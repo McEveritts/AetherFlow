@@ -16,7 +16,7 @@ use serde_json::Value;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 pub(super) fn is_spa_fallback_path(path: &str) -> bool {
     !matches!(
         path.trim_end_matches('/'),

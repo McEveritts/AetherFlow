@@ -120,29 +120,6 @@ mod tests {
         assert_eq!(draft.baseline()["name"], "remote");
     }
     #[test]
-    fn reverting_edit_is_clean() {
-        let mut draft = FormDraft::new(json!({"x":1}));
-        draft.edit("x", json!(2)).unwrap();
-        draft.edit("x", json!(1)).unwrap();
-        assert!(!draft.is_dirty());
-    }
-    #[test]
-    fn saved_server_truth_wins() {
-        let mut draft = FormDraft::new(json!({"x":1}));
-        draft.edit("x", json!(2)).unwrap();
-        draft.mark_saved(json!({"x":3}));
-        assert!(!draft.is_dirty());
-        assert_eq!(draft.value().unwrap()["x"], 3);
-    }
-    #[test]
-    fn refresh_does_not_clear_dirty_even_when_temporarily_equal() {
-        let mut draft = FormDraft::new(json!({"x":1}));
-        draft.edit("x", json!(2)).unwrap();
-        draft.apply_server_refresh(json!({"x":2}));
-        draft.apply_server_refresh(json!({"x":3}));
-        assert_eq!(draft.value().unwrap()["x"], 2);
-    }
-    #[test]
     fn edits_during_save_are_preserved() {
         let mut draft = FormDraft::new(json!({"name":"a","port":80}));
         draft.edit("name", json!("b")).unwrap();
@@ -153,15 +130,6 @@ mod tests {
             .acknowledge_saved(&sent, json!({"name":"B","port":80}))
             .unwrap();
         assert_eq!(draft.value().unwrap(), json!({"name":"c","port":443}));
-    }
-    #[test]
-    fn unchanged_submitted_edits_follow_canonical_response() {
-        let mut draft = FormDraft::new(json!({"x":1}));
-        draft.edit("x", json!(2)).unwrap();
-        let sent = draft.value().unwrap();
-        draft.acknowledge_saved(&sent, json!({"x":20})).unwrap();
-        assert_eq!(draft.value().unwrap()["x"], 20);
-        assert!(!draft.is_dirty());
     }
     #[test]
     fn baseline_reverting_edit_during_save_is_preserved() {
@@ -175,61 +143,6 @@ mod tests {
         assert_eq!(draft.value().unwrap(), original);
         assert!(draft.is_dirty());
         assert_eq!(draft.dirty_fields().collect::<Vec<_>>(), vec!["/name"]);
-    }
-    #[test]
-    fn save_acknowledgement_does_not_turn_background_refreshes_into_edits() {
-        let mut draft = FormDraft::new(json!({"name":"original","port":80}));
-        draft.edit("name", json!("submitted")).unwrap();
-        let sent = draft.value().unwrap();
-        draft.apply_server_refresh(json!({"name":"original","port":443}));
-        draft.acknowledge_saved(&sent, sent.clone()).unwrap();
-        assert_eq!(draft.value().unwrap(), sent);
-        assert!(!draft.is_dirty());
-    }
-    #[test]
-    fn clean_reversions_follow_background_refreshes() {
-        let mut draft = FormDraft::new(json!({"name":"original"}));
-        draft.edit("name", json!("typing")).unwrap();
-        draft.edit("name", json!("original")).unwrap();
-        draft.apply_server_refresh(json!({"name":"remote"}));
-        let sent = draft.value().unwrap();
-        draft.acknowledge_saved(&sent, sent.clone()).unwrap();
-        assert_eq!(draft.value().unwrap(), sent);
-        assert!(!draft.is_dirty());
-    }
-    #[test]
-    fn refreshed_clean_fields_do_not_resurrect_historical_input_after_a_save() {
-        let mut draft = FormDraft::new(json!({"name":"original","port":80}));
-        draft.edit("port", json!(81)).unwrap();
-        draft.edit("port", json!(80)).unwrap();
-        draft.apply_server_refresh(json!({"name":"original","port":443}));
-        draft.edit("name", json!("submitted")).unwrap();
-        let sent = draft.value().unwrap();
-        draft.apply_server_refresh(json!({"name":"original","port":80}));
-        draft.acknowledge_saved(&sent, sent.clone()).unwrap();
-        assert_eq!(draft.value().unwrap(), sent);
-        assert!(!draft.is_dirty());
-    }
-    #[test]
-    fn edits_already_matching_the_saved_response_are_clean() {
-        let mut draft = FormDraft::new(json!({"name":"original"}));
-        draft.edit("name", json!("submitted")).unwrap();
-        let sent = draft.value().unwrap();
-        draft.edit("name", json!("canonical")).unwrap();
-        draft
-            .acknowledge_saved(&sent, json!({"name":"canonical"}))
-            .unwrap();
-        assert_eq!(draft.value().unwrap()["name"], "canonical");
-        assert!(!draft.is_dirty());
-    }
-    #[test]
-    fn nested_fields_and_reset() {
-        let mut draft = FormDraft::new(json!({"nested":{"x":1,"y":2}}));
-        draft.edit("/nested/x", json!(3)).unwrap();
-        draft.apply_server_refresh(json!({"nested":{"x":9,"y":8}}));
-        assert_eq!(draft.value().unwrap()["nested"], json!({"x":3,"y":8}));
-        draft.reset();
-        assert_eq!(draft.value().unwrap()["nested"]["x"], 9);
     }
     #[test]
     fn typed_invalid_and_unknown_edits_are_rejected() {

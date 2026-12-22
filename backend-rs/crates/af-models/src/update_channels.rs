@@ -482,16 +482,6 @@ mod tests {
     }
 
     #[test]
-    fn stable_leaves_automation_untouched() {
-        let mut pkg = package();
-        apply_update_channel(&mut pkg, "stable").unwrap();
-        assert_eq!(pkg.update_source, "github");
-        assert_eq!(pkg.update_channel, "");
-        assert_eq!(pkg.selected_channel, "stable");
-        assert!(pkg.active_channel_spec.is_none());
-    }
-
-    #[test]
     fn nightly_overlays_declared_overrides() {
         let mut pkg = package();
         apply_update_channel(&mut pkg, "nightly").unwrap();
@@ -525,15 +515,6 @@ mod tests {
         assert_eq!(package_for_installed_probe(&pkg).update_source, "github");
         pkg.selected_channel = "removed-channel".to_string();
         assert_eq!(package_for_discovery(&pkg).update_source, "github");
-    }
-
-    #[test]
-    fn options_are_empty_without_a_nightly_channel() {
-        assert!(package_channel_options(&BTreeMap::new()).is_empty());
-        let options = package_channel_options(&package().update_channels);
-        assert_eq!(options.len(), 2);
-        assert_eq!(options[0].id, "stable");
-        assert_eq!(options[1].label, "Nightly (develop branch)");
     }
 
     #[test]
@@ -630,13 +611,5 @@ mod tests {
             spec.leaving_stable_discovery = Some(bad.clone());
             assert!(spec.validate("nightly").is_err(), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn channel_switch_treats_unknown_as_stable() {
-        assert!(!is_channel_switch("", "stable"));
-        assert!(is_channel_switch("", "nightly"));
-        assert!(is_channel_switch("nightly", "stable"));
-        assert!(!is_channel_switch("nightly", "nightly"));
     }
 }

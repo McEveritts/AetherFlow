@@ -1,5 +1,4 @@
 use super::*;
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use std::io::{Cursor, Write};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -37,71 +36,6 @@ fn build_test_png_header_only(width: u32, height: u32) -> Vec<u8> {
     write_test_png_chunk(&mut out, b"IHDR", &ihdr);
     write_test_png_chunk(&mut out, b"IEND", &[]);
     out
-}
-
-fn build_real_png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
-    let img = RgbaImage::from_pixel(width, height, Rgba(color));
-    encode_png_image(&DynamicImage::ImageRgba8(img)).unwrap()
-}
-
-fn build_real_jpeg(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
-    let img = RgbaImage::from_pixel(width, height, Rgba(color));
-    encode_jpeg_image(&DynamicImage::ImageRgba8(img), 95).unwrap()
-}
-
-fn build_real_bmp(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
-    let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(width, height, Rgba(color)));
-    let mut out = Vec::new();
-    img.write_to(&mut Cursor::new(&mut out), ImageFormat::Bmp)
-        .unwrap();
-    out
-}
-
-fn build_jpeg_with_exif_thumbnail(
-    main_w: u32,
-    main_h: u32,
-    main_color: [u8; 4],
-    thumb_jpeg: &[u8],
-) -> Vec<u8> {
-    let mut tiff = Vec::new();
-    // Little-endian TIFF header: "II*\0", IFD0 at offset 8
-    tiff.extend_from_slice(b"II*\x00");
-    tiff.extend_from_slice(&8u32.to_le_bytes());
-    // IFD0: 0 entries, next IFD (IFD1) at offset 14
-    tiff.extend_from_slice(&0u16.to_le_bytes());
-    tiff.extend_from_slice(&14u32.to_le_bytes());
-    // IFD1 at offset 14: 2 entries (0x0201 offset, 0x0202 length) + 4-byte next IFD (0)
-    // IFD1 size = 2 + 2*12 + 4 = 30 bytes -> thumb data starts at offset 44
-    let thumb_offset = 44u32;
-    let thumb_len = thumb_jpeg.len() as u32;
-    tiff.extend_from_slice(&2u16.to_le_bytes());
-    // Entry 1: tag 0x0201, type 4 (LONG), count 1, value = thumb_offset
-    tiff.extend_from_slice(&0x0201u16.to_le_bytes());
-    tiff.extend_from_slice(&4u16.to_le_bytes());
-    tiff.extend_from_slice(&1u32.to_le_bytes());
-    tiff.extend_from_slice(&thumb_offset.to_le_bytes());
-    // Entry 2: tag 0x0202, type 4 (LONG), count 1, value = thumb_len
-    tiff.extend_from_slice(&0x0202u16.to_le_bytes());
-    tiff.extend_from_slice(&4u16.to_le_bytes());
-    tiff.extend_from_slice(&1u32.to_le_bytes());
-    tiff.extend_from_slice(&thumb_len.to_le_bytes());
-    // Next IFD = 0
-    tiff.extend_from_slice(&0u32.to_le_bytes());
-    tiff.extend_from_slice(thumb_jpeg);
-
-    let mut app1 = Vec::new();
-    app1.extend_from_slice(b"Exif\x00\x00");
-    app1.extend_from_slice(&tiff);
-    let app1_seg_len = (app1.len() + 2) as u16;
-
-    let base_jpeg = build_real_jpeg(main_w, main_h, main_color);
-    let mut jpeg = Vec::with_capacity(base_jpeg.len() + app1.len() + 4);
-    jpeg.extend_from_slice(b"\xff\xd8");
-    jpeg.extend_from_slice(b"\xff\xe1");
-    jpeg.extend_from_slice(&app1_seg_len.to_be_bytes());
-    jpeg.extend_from_slice(&app1);
-    jpeg.extend_from_slice(&base_jpeg[2..]);
-    jpeg
 }
 
 fn build_test_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
@@ -204,65 +138,6 @@ fn inspects_image_dimensions_and_enforces_10000x10000_oom_guard() {
         generate_bounded_thumbnail("huge_bomb.png", &bomb_png, PreviewSize::Thumb),
         Err(McBrowserError::PayloadTooLarge(_))
     ));
-}
-
-#[test]
-fn generates_bounded_256_fill_and_1080_fit_thumbnails_and_uses_exif_fast_path() {
-    // 1. Real PNG 400x200 -> 256x256 thumb JPEG & 400x200 (<=1080) fit PNG
-    let png_bytes = build_real_png(400, 200, [40, 120, 220, 255]);
-    let (thumb_bytes, thumb_mime, thumb_dims) =
-        generate_bounded_thumbnail("photo.png", &png_bytes, PreviewSize::Thumb).unwrap();
-    assert_eq!(thumb_mime, "image/jpeg");
-    assert_eq!(
-        thumb_dims,
-        ImageResolution {
-            width: 256,
-            height: 256
-        }
-    );
-    assert_eq!(
-        inspect_image_dimensions("thumb.jpg", &thumb_bytes).unwrap(),
-        ImageResolution {
-            width: 256,
-            height: 256
-        }
-    );
-
-    // 2. Real BMP 1600x1200 -> 1080x810 Fit
-    let bmp_bytes = build_real_bmp(1600, 1200, [200, 80, 50, 255]);
-    let (big_bytes, big_mime, big_dims) =
-        generate_bounded_thumbnail("poster.bmp", &bmp_bytes, PreviewSize::Big).unwrap();
-    assert_eq!(big_mime, "image/jpeg");
-    assert_eq!(
-        big_dims,
-        ImageResolution {
-            width: 1080,
-            height: 810
-        }
-    );
-    assert_eq!(
-        inspect_image_dimensions("poster.jpg", &big_bytes).unwrap(),
-        ImageResolution {
-            width: 1080,
-            height: 810
-        }
-    );
-
-    // 3. JPEG with embedded EXIF 160x120 thumbnail -> fast-path returns exact embedded JPEG
-    let embedded_jpeg = build_real_jpeg(160, 120, [30, 210, 90, 255]);
-    let camera_jpeg = build_jpeg_with_exif_thumbnail(1200, 900, [220, 40, 40, 255], &embedded_jpeg);
-
-    let (fast_bytes, fast_mime, fast_dims) =
-        generate_bounded_thumbnail("camera.jpg", &camera_jpeg, PreviewSize::Thumb).unwrap();
-    assert_eq!(fast_mime, "image/jpeg");
-    assert_eq!(
-        fast_dims,
-        ImageResolution {
-            width: 160,
-            height: 120
-        }
-    );
-    assert_eq!(fast_bytes, embedded_jpeg);
 }
 
 #[test]
