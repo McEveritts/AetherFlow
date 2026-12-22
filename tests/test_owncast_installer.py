@@ -3051,7 +3051,7 @@ cat /tmp/holder.done
 set -euo pipefail
 INSTALLER="$1" REPO="$2" OUT="$3"
 export LOGFILE="$OUT/log" LOCK_DIR="$OUT/lock"
-for _m in logging_archives.sh versions_apt.sh state_downloads.sh config_database.sh vpn_dns.sh firewall.sh apache_dns_locks.sh redaction_receipts.sh systemd_credentials.sh; do
+for _m in logging_archives.sh versions_apt.sh state_downloads.sh state_restore.sh config_database.sh vpn_dns.sh firewall.sh apache_dns_locks.sh redaction_receipts.sh systemd_credentials.sh; do
     source "$REPO/packages/lib/$_m"
 done
 extract() { awk -v fn="$1" '$0 == fn "() {" {p=1} p {print} p && /<<.PYEOF/ {h=1; next} p && h && $0 == "PYEOF" {h=0; next} p && !h && $0 == "}" {exit}' "$INSTALLER"; }

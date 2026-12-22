@@ -202,7 +202,7 @@ class ReleaseJsonTransportGuardTests(unittest.TestCase):
 
     def test_guard_scans_shared_helpers_installers_and_template(self):
         relative = {str(path.relative_to(ROOT)) for path in guarded_files()}
-        for expected in ("packages/lib/state_downloads.sh", "packages/youtube-common.sh",
+        for expected in ("packages/lib/state_downloads.sh", "packages/lib/state_restore.sh", "packages/youtube-common.sh",
                          "packages/package/install/installpackage-emby", "docs/installpackage-template.sh"):
             self.assertIn(expected, relative)
 

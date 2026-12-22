@@ -1058,7 +1058,11 @@ stage_app_archive() {
     AF_ARCHIVE_DESTINATION="$destination"
     AF_ARCHIVE_STATE_PATHS=()
     AF_ARCHIVE_ROLLBACK_RESTART_UNITS=()
-    AF_ARCHIVE_ROLLBACK_HOOK=""
+    # Preserve a pre-registered rollback hook / safety hook so a SIGINT/SIGTERM or error
+    # arriving inside stage_app_archive after the EXIT trap is installed still runs it.
+    # Callers that leave these unset before stage_app_archive keep the existing empty default.
+    AF_ARCHIVE_ROLLBACK_HOOK="${AF_ARCHIVE_ROLLBACK_HOOK:-}"
+    AF_ARCHIVE_ROLLBACK_SAFETY_HOOK="${AF_ARCHIVE_ROLLBACK_SAFETY_HOOK:-}"
     for entry in "$state" "${7:-}"; do
         [[ -n "$entry" ]] || continue
         [[ ! -L "$entry" ]] || return 1
@@ -1241,6 +1245,9 @@ rollback_app_archive_update() {
         fi
         quiesce_units+=("$AF_ARCHIVE_UNIT")
         if ! quiesce_services_for_rollback "${quiesce_units[@]}"; then
+            if [[ -n "${AF_ARCHIVE_ROLLBACK_SAFETY_HOOK:-}" ]] && declare -F "$AF_ARCHIVE_ROLLBACK_SAFETY_HOOK" >/dev/null 2>&1; then
+                "$AF_ARCHIVE_ROLLBACK_SAFETY_HOOK" false || true
+            fi
             if declare -F af_write_failure_receipt >/dev/null 2>&1; then
                 af_write_failure_receipt "$status" "rollback" "incomplete_rollback" "Application archive rollback aborted because service quiescence failed; recovery backup preserved at ${AF_ARCHIVE_BACKUP:-unknown} (incomplete-rollback)"
             else
@@ -1287,6 +1294,11 @@ rollback_app_archive_update() {
     if [[ "$restored" == true && -n "${AF_ARCHIVE_ROLLBACK_HOOK:-}" ]] && declare -F "$AF_ARCHIVE_ROLLBACK_HOOK" >/dev/null 2>&1; then
         "$AF_ARCHIVE_ROLLBACK_HOOK" || restored=false
     fi
+    # Opt-in safety hook phase: always runs on rollback regardless of whether earlier restore
+    # steps or AF_ARCHIVE_ROLLBACK_HOOK succeeded, before any unit restarts.
+    if [[ -n "${AF_ARCHIVE_ROLLBACK_SAFETY_HOOK:-}" ]] && declare -F "$AF_ARCHIVE_ROLLBACK_SAFETY_HOOK" >/dev/null 2>&1; then
+        "$AF_ARCHIVE_ROLLBACK_SAFETY_HOOK" "$restored" || restored=false
+    fi
     if [[ "$restored" == true ]]; then
         for entry in "${AF_ARCHIVE_ROLLBACK_RESTART_UNITS[@]}"; do
             af_logged systemctl restart "$entry" || restored=false
@@ -1329,6 +1341,8 @@ rollback_app_archive_update() {
     else
         [[ -z "${AF_ARCHIVE_BACKUP:-}" ]] || rm -f -- "$AF_ARCHIVE_BACKUP/.af-archive-pending"
     fi
+    AF_ARCHIVE_ROLLBACK_HOOK=""
+    AF_ARCHIVE_ROLLBACK_SAFETY_HOOK=""
     exit "$status"
 }
 

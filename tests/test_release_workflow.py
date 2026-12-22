@@ -643,6 +643,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "AetherFlow/packages/lib/logging_archives.sh",
             "AetherFlow/packages/lib/versions_apt.sh",
             "AetherFlow/packages/lib/state_downloads.sh",
+            "AetherFlow/packages/lib/state_restore.sh",
             "AetherFlow/packages/lib/config_database.sh",
             "AetherFlow/packages/lib/vpn_dns.sh",
             "AetherFlow/packages/lib/firewall.sh",

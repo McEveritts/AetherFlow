@@ -644,6 +644,22 @@ pub fn snapshot_candidate_receipts_with_env(
 }
 
 pub fn restore_candidate_receipts(snapshots: &[FileSnapshot]) -> Result<(), String> {
+    restore_candidate_receipts_inner(snapshots, true)
+}
+
+/// Restores receipts embedded inside runtime snapshot trees.
+/// Skips the path-based `verify_no_symlink_ancestors` pre-check because `open_dir_nofollow_stepwise_ext`
+/// below rejects non-absolute paths, `..` and prefixes, and traverses every ancestor component from `/`
+/// using `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` — strictly covering every
+/// ancestor the path check covered while also working cleanly for embedded receipt paths > PATH_MAX.
+pub(super) fn restore_embedded_receipts(snapshots: &[FileSnapshot]) -> Result<(), String> {
+    restore_candidate_receipts_inner(snapshots, false)
+}
+
+fn restore_candidate_receipts_inner(
+    snapshots: &[FileSnapshot],
+    verify_ancestors_by_path: bool,
+) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
 
@@ -653,9 +669,11 @@ pub fn restore_candidate_receipts(snapshots: &[FileSnapshot]) -> Result<(), Stri
         let path = &snap.path;
         let prior_state = &snap.state;
 
-        if let Err(e) = verify_no_symlink_ancestors(path) {
-            errors.push(e);
-            continue;
+        if verify_ancestors_by_path {
+            if let Err(e) = verify_no_symlink_ancestors(path) {
+                errors.push(e);
+                continue;
+            }
         }
 
         let parent = match path.parent() {
@@ -663,7 +681,7 @@ pub fn restore_candidate_receipts(snapshots: &[FileSnapshot]) -> Result<(), Stri
             None => {
                 errors.push(format!(
                     "Invalid receipt path with no parent: {}",
-                    path.display()
+                    super::runtime_snapshot::clip_path_for_error(path)
                 ));
                 continue;
             }
@@ -678,7 +696,7 @@ pub fn restore_candidate_receipts(snapshots: &[FileSnapshot]) -> Result<(), Stri
             Err(e) => {
                 errors.push(format!(
                     "Failed to open directory stepwise {}: {}",
-                    parent.display(),
+                    super::runtime_snapshot::clip_path_for_error(parent),
                     e
                 ));
                 continue;
@@ -689,7 +707,10 @@ pub fn restore_candidate_receipts(snapshots: &[FileSnapshot]) -> Result<(), Stri
         let file_name = match path.file_name() {
             Some(f) => f.to_string_lossy().to_string(),
             None => {
-                errors.push(format!("Receipt path has no file name: {}", path.display()));
+                errors.push(format!(
+                    "Receipt path has no file name: {}",
+                    super::runtime_snapshot::clip_path_for_error(path)
+                ));
                 continue;
             }
         };
@@ -713,7 +734,7 @@ pub fn restore_candidate_receipts(snapshots: &[FileSnapshot]) -> Result<(), Stri
         if stat_rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR && prior_state.is_some() {
             errors.push(format!(
                 "Refusing to overwrite directory at receipt path {}",
-                path.display()
+                super::runtime_snapshot::clip_path_for_error(path)
             ));
             continue;
         }

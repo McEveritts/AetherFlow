@@ -122,6 +122,164 @@ async fn test_script_failure_triggers_receipt_and_blueprint_rollback_when_servic
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A cancelled installer is killed without a chance to report that its own restore was cut
+/// short. The leftover stage must reach the job error, and nothing may be restored over it.
+#[tokio::test]
+async fn test_killed_restore_is_reported_and_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stage {
+        Ours,
+        WrongMode,
+        NoteIsDirectory,
+    }
+    struct KilledBackend {
+        stage: Option<(PathBuf, Stage)>,
+        live: PathBuf,
+    }
+    impl LifecycleBackend for KilledBackend {
+        fn runtime_port(&self, _: &str) -> i32 {
+            8096
+        }
+        fn available_port(&self, _: i32) -> bool {
+            true
+        }
+        fn active<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn control<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn script<'a>(
+            &'a self,
+            _: &'a PackageRunnerRequest,
+            _: &'a mpsc::Sender<String>,
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                std::fs::write(self.live.join("jellyfin.db"), b"after\n").unwrap();
+                if let Some((stage, kind)) = &self.stage {
+                    make_stage(stage, *kind);
+                }
+                anyhow::bail!("operation cancelled for package 'jellyfin'")
+            })
+        }
+    }
+    fn make_stage(stage: &Path, kind: Stage) {
+        std::fs::create_dir_all(stage.join("previous")).unwrap();
+        if kind == Stage::NoteIsDirectory {
+            std::fs::create_dir(stage.join("RECOVERY")).unwrap();
+        } else {
+            std::fs::write(stage.join("RECOVERY"), b"note\n").unwrap();
+        }
+        let mode = if kind == Stage::WrongMode {
+            0o755
+        } else {
+            0o700
+        };
+        std::fs::set_permissions(stage, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    let _env_lock = crate::ENV_TEST_MUTEX.lock().await;
+    const SIBLING: &str = "var/lib/.jellyfin.af-restore.0123456789ab";
+    // (stage left by this job, stage that was already there, reported)
+    for (left, older, reported) in [
+        (Some((SIBLING, Stage::Ours)), None, true),
+        (
+            Some((
+                "var/lib/jellyfin/.data.af-restore.0123456789ab",
+                Stage::Ours,
+            )),
+            None,
+            true,
+        ),
+        (
+            Some(("var/lib/.other.af-restore.0123456789ab", Stage::Ours)),
+            None,
+            false,
+        ),
+        (Some((SIBLING, Stage::WrongMode)), None, false),
+        (Some((SIBLING, Stage::NoteIsDirectory)), None, false),
+        (
+            None,
+            Some("var/lib/.jellyfin.af-restore.ba9876543210"),
+            false,
+        ),
+        (None, None, false),
+    ] {
+        let (root, _path, conn, _) = test_fixture();
+        let live = root.join("var/lib/jellyfin");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("jellyfin.db"), b"before\n").unwrap();
+        if let Some(older) = older {
+            let stage = root.join(older);
+            make_stage(&stage, Stage::Ours);
+            let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+            std::fs::File::open(&stage)
+                .unwrap()
+                .set_modified(hour_ago)
+                .unwrap();
+        }
+        let backend = KilledBackend {
+            stage: left.map(|(rel, kind)| (root.join(rel), kind)),
+            live: live.clone(),
+        };
+        let package = Package {
+            name: "jellyfin".into(),
+            service_name: "jellyfin".into(),
+            service_type: "systemd".into(),
+            default_port: 8096,
+            ..Default::default()
+        };
+        let req = PackageRunnerRequest {
+            package_id: "jellyfin".into(),
+            action: "reinstall".into(),
+            script_name: "installpackage-jellyfin".into(),
+            app_port: 8096,
+            ..Default::default()
+        };
+        let mut op =
+            CoordinatedOperation::admit(conn, req, package, vec!["jellyfin".into()]).unwrap();
+        let (sender, _receiver) = mpsc::channel(32);
+        let receipt = op.execute(&backend, &sender).await.unwrap();
+        assert_eq!(receipt.status, "failed");
+        let summary: String = op
+            .conn
+            .query_row(
+                "SELECT COALESCE(sanitized_summary,'') FROM package_lifecycle_jobs WHERE package_id='jellyfin'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            summary.contains("operation cancelled"),
+            "{older:?}: {summary}"
+        );
+        assert_eq!(
+            summary.contains("incomplete rollback"),
+            reported,
+            "{older:?}: {summary}"
+        );
+        let db = std::fs::read_to_string(live.join("jellyfin.db")).unwrap();
+        if reported {
+            let stage = root.join(left.unwrap().0);
+            let name = stage.file_name().unwrap().to_str().unwrap();
+            assert!(summary.contains(name), "{summary}");
+            assert!(stage.join("RECOVERY").is_file());
+            assert_eq!(
+                db, "after\n",
+                "nothing may be restored over an interrupted restore"
+            );
+        } else {
+            assert_eq!(
+                db, "before\n",
+                "{older:?}: the runner must restore its own snapshot"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[tokio::test]
 async fn test_coordinated_operation_quiesce_restore_restart_order() {
     let _env_lock = crate::ENV_TEST_MUTEX.lock().await;

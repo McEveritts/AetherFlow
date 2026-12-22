@@ -135,7 +135,9 @@ print_error() { printf '%s\\n' "$*" >&2; }
 LOGFILE="$2/application.log"
 "$1" "$3" "$4" "$5" "$6" "$7" "$AF_TEST_PASSWORD" ""
 '''
-        result = self.run_command(['bash', '-euc', program, 'fixture', operation, str(self.workspace),
+        script_path = self.workspace / 'helper.sh'
+        script_path.write_text(program, encoding='utf-8')
+        result = self.run_command(['bash', '-eu', str(script_path), operation, str(self.workspace),
                                    str(backup or self.backup), backend, database or self.database,
                                    str(self.socket), username], check=False, environment=self.helper_environment)
         if check:
@@ -260,7 +262,9 @@ print_warn() { printf '%s\\n' "$*" >&2; }
 LOGFILE="$2/application.log"
 "$1" "$2/backup" "$3" configured_app db.example:5432 af_app "$AF_TEST_PASSWORD" "$2/application.db"
 '''
-        result = subprocess.run(['bash', '-euc', program, 'fixture', operation, str(self.root), backend],
+        script_path = self.root / 'helper.sh'
+        script_path.write_text(program, encoding='utf-8')
+        result = subprocess.run(['bash', '-eu', str(script_path), operation, str(self.root), backend],
                                 env=self.environment, capture_output=True, text=True, timeout=20)
         if check:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

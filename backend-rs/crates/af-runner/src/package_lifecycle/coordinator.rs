@@ -7,7 +7,7 @@ use super::receipt_snapshots::{
     snapshot_candidate_receipts_with_env, FileSnapshot,
 };
 use super::redaction::sanitize_lifecycle_field;
-use super::runtime_snapshot::PackageRuntimeSnapshot;
+use super::runtime_snapshot::{find_interrupted_shell_restores, PackageRuntimeSnapshot};
 use super::version_probe::resolve_verified_installed_version;
 use af_models::{Package, PackageRunnerRequest};
 use af_release::lifecycle::{self, OwnerLease};
@@ -1117,6 +1117,7 @@ impl CoordinatedOperation {
         let mut prep_services_verified = false;
         let mut snapshot_captured = false;
         let mut script_attempted = false;
+        let mut script_started = std::time::SystemTime::now();
         let all_controllable_units = self.update_units();
         let should_quiesce_oneshots_pre_op =
             prior_installed || matches!(self.request.action.as_str(), "update" | "reinstall");
@@ -1177,10 +1178,29 @@ impl CoordinatedOperation {
             }
             failure = "installer";
             script_attempted = true;
+            script_started = std::time::SystemTime::now();
             backend.script(&self.request, sender).await?;
             Ok(())
         }
         .await;
+        // An installer killed during its own rollback cannot say so. Its leftover restore stage
+        // does, and restoring over it here would hide the data it still holds.
+        if let (Err(error), Some(snapshot)) = (&execution, runtime_snapshot.as_ref()) {
+            let targets = snapshot.target_paths();
+            let fs_root = pre_op_env.fs_root.clone();
+            let stages = tokio::task::spawn_blocking(move || {
+                find_interrupted_shell_restores(&targets, fs_root.as_deref(), script_started)
+            })
+            .await
+            .unwrap_or_default();
+            if !stages.is_empty() {
+                let stages: Vec<String> = stages.iter().map(|s| s.display().to_string()).collect();
+                execution = Err(anyhow::anyhow!(
+                    "incomplete rollback: a restore was interrupted and app data may still be in {}; read the RECOVERY file there before deleting anything; {error}",
+                    stages.join(", ")
+                ));
+            }
+        }
         let incomplete_rollback = execution
             .as_ref()
             .err()

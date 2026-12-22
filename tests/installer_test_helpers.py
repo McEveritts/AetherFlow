@@ -7,6 +7,7 @@ COMMON_LIB_MODULES = (
     "logging_archives.sh",
     "versions_apt.sh",
     "state_downloads.sh",
+    "state_restore.sh",
     "config_database.sh",
     "vpn_dns.sh",
     "firewall.sh",

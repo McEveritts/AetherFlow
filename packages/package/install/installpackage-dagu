@@ -4225,33 +4225,50 @@ dagu_pre_stage_exit() {
     exit "$status"
 }
 
-dagu_rollback_hook() {
+# Opt-in safety hook: ALWAYS runs on archive rollback (even if an earlier restore step
+# or quiesce fails), so af-dagu.service is never left enabled over an empty/open-setup
+# user store and the bootstrap password file is always scrubbed.
+dagu_rollback_safety_hook() {
+    local restore_ok="${1:-true}"
     rm -rf -- "${WORK_DIR:-}" "${AUTH_TMP_DIR:-}" 2>/dev/null || true
     rm -f -- "${STAGED_TAR:-}" 2>/dev/null || true
     if [[ -e "$INITIAL_ADMIN_PASS_FILE" || -L "$INITIAL_ADMIN_PASS_FILE" ]]; then
         safe_unlink_regular_file "$INITIAL_ADMIN_PASS_FILE" 2>/dev/null || true
     fi
     if [[ ( ( "${ACTIVE_AUTH_MODE:-builtin}" == "builtin" && "${PREFLIGHT_EXISTING_USERS:-true}" == false ) || "${SETUP_VERIFICATION_OPEN:-false}" == true ) && "${AF_ARCHIVE_PREVIOUS:-false}" == true ]]; then
-        # Disable and persistently mask FIRST (before any step that can return 1) so
-        # a later cleanup failure cannot leave the unit enabled over an empty user
-        # store or after a non-closed setup verification result.
-        # Record a root-only 0600 rollback mask marker bound to the mask symlink's
-        # lstat identity only when masking succeeds, and emit an "incomplete rollback"
-        # error so af-runner keeps its pre-operation snapshot and will not restart
-        # the pre-stopped unit.
-        local rb_reason=""
+        # Stop (if not yet stopped), disable, and persistently mask regardless of whether
+        # earlier restore steps succeeded or activation occurred, so neither an early
+        # pre-stop staging failure nor a failed restore can leave the unit running or
+        # enabled over an empty user store or non-closed setup verification result.
+        local rb_reason="" unit_stopped=false file_state=""
         if [[ "${SETUP_VERIFICATION_OPEN:-false}" == true ]]; then
             rb_reason="because post-readiness verification could not confirm /api/v1/auth/setup is closed"
         else
             rb_reason="because the pre-update user store was empty (restarting would expose unauthenticated /api/v1/auth/setup)"
         fi
         AF_ARCHIVE_PREVIOUS=false
+        if [[ "${AF_ARCHIVE_STOPPED:-false}" == true ]]; then
+            unit_stopped=true
+        else
+            if stop_systemd_unit "$SERVICE_NAME"; then
+                unit_stopped=true
+            elif af_logged systemctl stop "$SERVICE_NAME"; then
+                unit_stopped=true
+            fi
+        fi
         af_logged systemctl disable "$SERVICE_NAME" || true
         if [[ -f "$UNIT_PATH" && ! -L "$UNIT_PATH" ]]; then
             safe_unlink_regular_file "$UNIT_PATH" 2>/dev/null || rm -f -- "$UNIT_PATH" || true
         fi
         af_logged systemctl mask "$SERVICE_NAME" || true
         af_logged systemctl daemon-reload || true
+        if [[ "${AF_ARCHIVE_ACTIVATED:-false}" != true ]]; then
+            file_state="left previous ${APP_LABEL} files untouched"
+        elif [[ "$restore_ok" == true ]]; then
+            file_state="restored previous ${APP_LABEL} files"
+        else
+            file_state="failed to fully restore previous ${APP_LABEL} files"
+        fi
         if is_dagu_unit_masked; then
             if [[ ! -e "$APP_CONFIG_DIR" && ! -L "$APP_CONFIG_DIR" ]]; then
                 mkdir -m 0750 "$APP_CONFIG_DIR" 2>/dev/null || true
@@ -4259,12 +4276,23 @@ dagu_rollback_hook() {
             if [[ -d "$APP_CONFIG_DIR" && ! -L "$APP_CONFIG_DIR" ]]; then
                 write_dagu_rollback_mask_marker "$ROLLBACK_MASK_MARKER" "$SERVICE_NAME" "$UNIT_PATH" 2>/dev/null || true
             fi
-            print_error "Incomplete rollback: restored previous ${APP_LABEL} files, but stopped, disabled, and masked ${SERVICE_NAME}.service ${rb_reason}. To recover: re-run the update/install with valid initial admin credentials (which automatically unmasks ${SERVICE_NAME}.service when ${ROLLBACK_MASK_MARKER} matches the current mask), or verify ${APP_USERS_DIR} and ${CONFIG_FILE}, run 'systemctl unmask ${SERVICE_NAME}' and remove '${ROLLBACK_MASK_MARKER}', then start ${SERVICE_NAME}.service manually."
+            if [[ "$unit_stopped" == true ]]; then
+                print_error "Incomplete rollback: ${file_state}, but stopped, disabled, and masked ${SERVICE_NAME}.service ${rb_reason}. To recover: re-run the update/install with valid initial admin credentials (which automatically unmasks ${SERVICE_NAME}.service when ${ROLLBACK_MASK_MARKER} matches the current mask), or verify ${APP_USERS_DIR} and ${CONFIG_FILE}, run 'systemctl unmask ${SERVICE_NAME}' and remove '${ROLLBACK_MASK_MARKER}', then start ${SERVICE_NAME}.service manually."
+            else
+                print_error "Incomplete rollback: ${file_state}, disabled and masked ${SERVICE_NAME}.service, but FAILED to confirm ${SERVICE_NAME}.service stopped ${rb_reason}. Stop ${SERVICE_NAME}.service immediately, verify ${APP_USERS_DIR} and ${CONFIG_FILE}, then re-run with valid initial admin credentials or manually unmask and start ${SERVICE_NAME}.service."
+            fi
         else
             safe_unlink_regular_file "$ROLLBACK_MASK_MARKER" 2>/dev/null || true
-            print_error "Incomplete rollback: restored previous ${APP_LABEL} files and stopped/disabled ${SERVICE_NAME}.service, but FAILED to mask ${SERVICE_NAME}.service ${rb_reason}. Verify ${APP_USERS_DIR} and ${CONFIG_FILE} and manually mask or disable ${SERVICE_NAME}.service before starting it."
+            if [[ "$unit_stopped" == true ]]; then
+                print_error "Incomplete rollback: ${file_state} and stopped/disabled ${SERVICE_NAME}.service, but FAILED to mask ${SERVICE_NAME}.service ${rb_reason}. Verify ${APP_USERS_DIR} and ${CONFIG_FILE} and manually mask or disable ${SERVICE_NAME}.service before starting it."
+            else
+                print_error "Incomplete rollback: ${file_state} and disabled ${SERVICE_NAME}.service, but FAILED to stop and FAILED to mask ${SERVICE_NAME}.service ${rb_reason}. Stop, verify ${APP_USERS_DIR} and ${CONFIG_FILE}, and manually mask or disable ${SERVICE_NAME}.service."
+            fi
         fi
     fi
+}
+
+dagu_rollback_hook() {
     if [[ "${DATA_DIR_EXISTED_BEFORE:-false}" != true && ( -e "$APP_DATA_DIR" || -L "$APP_DATA_DIR" ) ]]; then
         safe_rm_rf "$APP_DATA_DIR" || return 1
     elif [[ -n "${AF_ARCHIVE_BACKUP:-}" && -f "${AF_ARCHIVE_BACKUP}/${AUTH_STATE_SNAPSHOT_SUBDIR}/manifest.json" ]]; then
@@ -4327,9 +4355,13 @@ report_progress 55 "Staging ${APP_LABEL} ${DAGU_VERSION}..."
 # Pass /etc/dagu as state path so updates snapshot config/secrets needed for
 # rollback; small auth subtrees (data/users, data/auth, data/apikeys) are
 # snapshotted separately with disk-space checks below without copying bulk logs.
+# Pre-register both hooks before stage_app_archive so a SIGINT/SIGTERM inside
+# stage_app_archive still runs them, and dagu_rollback_safety_hook still masks an
+# open-setup unit even if an earlier restore step fails.
+AF_ARCHIVE_ROLLBACK_HOOK="dagu_rollback_hook"
+AF_ARCHIVE_ROLLBACK_SAFETY_HOOK="dagu_rollback_safety_hook"
 stage_app_archive "$STAGED_TAR" "$APP_INSTALL_DIR" "dagu" "$APP_CONFIG_DIR" "$SERVICE_NAME" "."
 STAGED_TAR=""
-AF_ARCHIVE_ROLLBACK_HOOK="dagu_rollback_hook"
 trap 'dagu_post_stage_exit $?' EXIT
 
 chmod 0755 "$APP_INSTALL_DIR" "$APP_BINARY"

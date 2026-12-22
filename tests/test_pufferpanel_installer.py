@@ -1889,8 +1889,8 @@ class PufferPanelInstallerTests(unittest.TestCase):
         res1 = self.run_install(flags={"TEST_RELEASE_VERSION": "3.0.8"})
         self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
 
-        # Sabotage `safe_restore_path_from_backup` inside staged state_downloads.sh so rollback fails cleanly.
-        sd = self.root / "opt/AetherFlow/packages/lib/state_downloads.sh"
+        # Sabotage `safe_restore_path_from_backup` inside staged state_restore.sh so rollback fails cleanly.
+        sd = self.root / "opt/AetherFlow/packages/lib/state_restore.sh"
         sd.write_text(
             sd.read_text(encoding="utf-8").replace(
                 "safe_restore_path_from_backup() {",
