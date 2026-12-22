@@ -28,7 +28,6 @@ BUILD_USER="houndarr-build"
 INSTALL_DIR="/opt/houndarr"
 DATA_DIR="/var/lib/houndarr"
 CONFIG_DIR="/etc/houndarr"
-LOCK_PATH="/run/lock/aetherflow-houndarr.lock"
 
 DEFAULT_LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
 export LOGFILE="${LOGFILE:-$DEFAULT_LOGFILE}"
@@ -47,12 +46,7 @@ fi
 require_root
 
 # Acquire the same mutex lock used by installpackage-houndarr.
-if [[ -L /run/lock || -L "$LOCK_PATH" ]]; then
-    print_error "Refusing symlinked lock path: ${LOCK_PATH}"
-    exit 1
-fi
-mkdir -p /run/lock
-exec 9>"$LOCK_PATH"
+af_open_package_lock "houndarr" 9 || exit 1
 flock -n 9 || { print_error "Another Houndarr operation is running."; exit 1; }
 
 log_info "Starting ${APP_LABEL} removal (DELETE_DATA=${DELETE_DATA:-false})..."

@@ -41,6 +41,7 @@ REBASE_PREFIXES = (
     "/usr/local/lib/systemd/system",
     "/etc/Swizzin",
     "/etc/aetherflow",
+    "/run/aetherflow",
     "/run/lock",
     "/home/",
     "/install/",
@@ -2584,6 +2585,7 @@ class BitmagnetInstallerTests(unittest.TestCase):
                 self.assertIn("below the minimum supported version 0.10.0", res.stdout + res.stderr)
                 self.assertEqual(self.fx.commands(), [])
                 self.assertFalse((self.fx.root / "run/lock/aetherflow-bitmagnet.lock").exists())
+                self.assertFalse((self.fx.root / "run/aetherflow/locks/aetherflow-bitmagnet.lock").exists())
                 self.assertFalse((self.fx.root / "opt/bitmagnet").exists())
                 self.assertFalse((self.fx.root / "install/.bitmagnet.lock").exists())
         res_latest = self.fx.run_install(AF_TEST_LATEST_VERSION="0.9.5")

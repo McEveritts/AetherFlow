@@ -17,7 +17,6 @@ fi
 PACKAGE_NAME="maintainerr"
 export LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
 require_root
-mkdir -p /run/lock
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -29,7 +28,7 @@ fi
 if ! declare -F af_logged >/dev/null 2>&1; then
     af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
 fi
-exec 9>/run/lock/aetherflow-maintainerr.lock
+af_open_package_lock "maintainerr" 9 || exit 1
 flock -n 9 || { log_error "Another Maintainerr lifecycle operation is running."; exit 1; }
 
 report_progress 25 "Stopping and removing af-maintainerr.service..."

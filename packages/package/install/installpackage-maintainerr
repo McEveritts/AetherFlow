@@ -25,7 +25,7 @@ if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT
     log_error "Invalid Maintainerr port: ${APP_PORT}"
     exit 1
 fi
-mkdir -p /install /run/lock
+mkdir -p /install
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -37,7 +37,7 @@ fi
 if ! declare -F af_logged >/dev/null 2>&1; then
     af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
 fi
-exec 9>/run/lock/aetherflow-maintainerr.lock
+af_open_package_lock "maintainerr" 9 || exit 1
 flock -n 9 || { log_error "Another Maintainerr lifecycle operation is running."; exit 1; }
 UPDATE_CHANNEL="$(af_update_channel)"
 

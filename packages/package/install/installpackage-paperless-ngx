@@ -18,7 +18,7 @@ PACKAGE_NAME="paperless-ngx"
 APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8010}}"
 export AF_APP_PORT="$APP_PORT"
 export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
-mkdir -p /install /run/lock
+mkdir -p /install
 if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
     af_prepare_logfile_path "$LOGFILE"
 elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
@@ -34,7 +34,7 @@ if [[ ! "${APP_PORT}" =~ ^[0-9]{1,5}$ ]] || (( 10#${APP_PORT} < 1 || 10#${APP_PO
     log_error "Invalid Paperless-ngx port: ${APP_PORT}"
     exit 1
 fi
-exec 9>/run/lock/aetherflow-paperless.lock
+af_open_package_lock "paperless-ngx" 9 || exit 1
 flock -n 9 || { log_error "Another Paperless-ngx installation is running."; exit 1; }
 
 require_root

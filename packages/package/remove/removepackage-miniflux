@@ -41,8 +41,7 @@ fi
 
 require_root
 
-mkdir -p /run/lock || { print_error "Failed to prepare /run/lock for Miniflux (see ${LOGFILE})."; exit 1; }
-exec 9>/run/lock/aetherflow-miniflux.lock
+af_open_package_lock "miniflux" 9 || exit 1
 flock -n 9 || { print_error "Another Miniflux operation is running."; exit 1; }
 
 sweep_stale_miniflux_seed_dirs() {

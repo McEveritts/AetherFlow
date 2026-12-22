@@ -252,15 +252,18 @@ class Mylar3InstallerTests(unittest.TestCase):
         installer_src = (matrix.ROOT / "packages/package/install/installpackage-mylar3").read_text()
         self.assertIn('write_lock "$PACKAGE_NAME" 9>&-', installer_src)
         self.assertIsNotNone(shutil.which("flock"), "host flock required for FD-inheritance check")
-        with tempfile.TemporaryDirectory(prefix="af-mylar3-fd9-") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="af-mylar3-fd9-", dir="/var/tmp") as tmpdir:
             tmp = Path(tmpdir)
-            (tmp / "install").mkdir()
-            (tmp / "run/lock").mkdir(parents=True)
+            tmp.chmod(0o755)
+            (tmp / "install").mkdir(mode=0o755)
+            (tmp / "install").chmod(0o755)
+            (tmp / "run").mkdir(mode=0o755)
+            (tmp / "run").chmod(0o755)
             common_sh = stage_common_sh_into(tmp / "packages", rebase_root=tmp)
             helper = tmp / "slow-certbot-sync"
             helper.write_text("#!/bin/bash\nsleep 2\n", encoding="utf-8")
             helper.chmod(0o755)
-            lock_file = tmp / "run/lock/aetherflow-mylar3.lock"
+            lock_file = tmp / "run/aetherflow/locks/aetherflow-mylar3.lock"
             env = {
                 **os.environ,
                 "LOCK_DIR": str(tmp / "install"),
@@ -271,7 +274,7 @@ class Mylar3InstallerTests(unittest.TestCase):
                 [
                     "bash",
                     "-ceu",
-                    f'source "{common_sh}"; exec 9>"{lock_file}"; flock -n 9; write_lock mylar3 9>&-',
+                    f'source "{common_sh}"; af_open_package_lock mylar3 9; flock -n 9; write_lock mylar3 9>&-',
                 ],
                 env=env,
                 capture_output=True,

@@ -36,8 +36,7 @@ fi
 
 require_root
 
-mkdir -p /run/lock
-exec 9>/run/lock/aetherflow-open-webui.lock
+af_open_package_lock "open-webui" 9 || exit 1
 flock -n 9 || { print_error "Another Open WebUI operation is running."; exit 1; }
 
 log_info "Starting removal for ${PACKAGE_NAME}..."

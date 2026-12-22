@@ -115,6 +115,7 @@ class BitmagnetUpdateChannelTests(unittest.TestCase):
         self.assertEqual(self.fx.commands()[cmds_before:], [])
         if fresh_host:
             self.assertFalse((self.fx.root / "run/lock/aetherflow-bitmagnet.lock").exists())
+            self.assertFalse((self.fx.root / "run/aetherflow/locks/aetherflow-bitmagnet.lock").exists())
             self.assertFalse((self.fx.root / "opt/bitmagnet").exists())
             self.assertFalse((self.fx.root / "install/.bitmagnet.lock").exists())
 

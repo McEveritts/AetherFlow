@@ -58,7 +58,6 @@ DATA_DIR="/var/lib/houndarr"
 CONFIG_DIR="/etc/houndarr"
 ENV_FILE="${CONFIG_DIR}/houndarr.env"
 UNIT_PATH="/etc/systemd/system/${SERVICE_UNIT}"
-LOCK_PATH="/run/lock/aetherflow-houndarr.lock"
 REPO_URL="https://github.com/av1155/houndarr.git"
 DEFAULT_PORT="8452"
 HOUNDARR_NODE_MAJOR="24"
@@ -831,12 +830,8 @@ else
 fi
 
 # Take the package mutex lock (shared with removepackage-houndarr).
-if [[ -L /run/lock || -L "$LOCK_PATH" ]]; then
-    print_error "Refusing symlinked lock path: ${LOCK_PATH}"
-    exit 1
-fi
-mkdir -p /install /run/lock
-exec 9>"$LOCK_PATH"
+mkdir -p /install
+af_open_package_lock "houndarr" 9 || exit 1
 flock -n 9 || { print_error "Another Houndarr operation is running."; exit 1; }
 
 # Sweep stale root-owned (non-symlink) build/stage directories left by interrupted runs.

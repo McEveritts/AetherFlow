@@ -2,7 +2,7 @@
 
 ## Package Layout & Shared Helper Architecture
 
-Marketplace Bash lifecycle scripts under `packages/package/{install,remove}/` source `packages/common.sh`, which loads nine modular libraries under `packages/lib/` in order:
+Marketplace Bash lifecycle scripts under `packages/package/{install,remove}/` source `packages/common.sh`, which loads ten modular libraries under `packages/lib/` in order:
 
 - `packages/lib/logging_archives.sh` — flock-coordinated `$LOGFILE` logging, `af_github_curl`, safe tar/zip validation/extraction, and `safe_rm_rf`.
 - `packages/lib/versions_apt.sh` — APT transaction helpers, `node_build`, and `.af-version` receipt management.
@@ -11,6 +11,7 @@ Marketplace Bash lifecycle scripts under `packages/package/{install,remove}/` so
 - `packages/lib/vpn_dns.sh` — per-address port-53 conflict checks, local resolver probing, WireGuard/Tailscale/LAN address discovery, WireGuard client DNS sync, and the AdGuard Home VPN bind list and Tailscale DNS note.
 - `packages/lib/firewall.sh` — idempotent host firewall helpers (`af_firewall_open_port`, `af_firewall_close_port`, `af_firewall_sync_package_ports`, `af_firewall_close_package`) managing `AetherFlow: <package>` tagged rules on active UFW (IPv4 + IPv6) or iptables/ip6tables fallback without resetting/enabling UFW or changing default policies.
 - `packages/lib/apache_dns_locks.sh` — per-app Apache `503` maintenance vhosts, port-53 conflict checks, `/etc/resolv.conf` backup/write/restore, local DNS lookup verification, base-domain resolution (excluding `*.local`), `backup_file_once`, `fetch_and_run`, `write_lock`, and `remove_lock` (`.aether.local` hosts/DNS provider sync lives in `backend-rs/crates/af-runner/src/hosts_dns.rs`).
+- `packages/lib/package_locks.sh` — `af_open_package_lock`, which opens the per-app operation lock in the root-only `/run/aetherflow/locks` directory.
 - `packages/lib/redaction_receipts.sh` — credential redaction, `report_progress` markers, `ensure_node`, `af_prepare_job_scratch`, and structured failure receipts (`af_write_failure_receipt`).
 - `packages/lib/systemd_credentials.sh` — readiness probing (`wait_for_service_ready`), credential seeding/rotation, and systemd unit/account teardown.
 

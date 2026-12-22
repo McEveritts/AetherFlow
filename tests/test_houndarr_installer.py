@@ -2491,7 +2491,7 @@ packages:
         #    af-certbot-sync helper inherits NEITHER fd 9 NOR any fd pointing to the lock file!
         probe_out = self.root / "fd9-probe.txt"
         write_lock_probe = self.root / "write-lock-held.txt"
-        lock_file = self.root / "run/lock/aetherflow-houndarr.lock"
+        lock_file = self.root / "run/aetherflow/locks/aetherflow-houndarr.lock"
 
         # Instrument the disposable staged copy of write_lock to check whether the lock is still held
         # synchronously while write_lock executes (before installer exits).
@@ -2558,7 +2558,7 @@ packages:
         with lock_file.open("a+") as lfh:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
-                # 2. Hold /run/lock/aetherflow-houndarr.lock and verify removepackage-houndarr refuses to run!
+                # 2. Hold /run/aetherflow/locks/aetherflow-houndarr.lock and verify removepackage-houndarr refuses to run!
                 res_busy = self.run_script("remove", DELETE_DATA="false")
                 self.assertNotEqual(res_busy.returncode, 0)
                 self.assertIn("Another Houndarr operation is running", res_busy.stdout + res_busy.stderr)
@@ -3039,7 +3039,15 @@ packages:
         stale_symlink.symlink_to(symlink_target)
 
         # Hold the package lock first: installer must exit on flock BEFORE sweeping stale dirs!
-        lock_file = self.root / "run/lock/aetherflow-houndarr.lock"
+        run_af_dir = self.root / "run/aetherflow"
+        run_af_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
+        run_af_dir.chmod(0o750)
+        lock_dir = run_af_dir / "locks"
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        lock_dir.chmod(0o700)
+        lock_file = lock_dir / "aetherflow-houndarr.lock"
+        lock_file.touch(mode=0o600)
+        lock_file.chmod(0o600)
         with lock_file.open("a+") as lfh:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
