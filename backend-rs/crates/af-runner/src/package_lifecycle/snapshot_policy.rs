@@ -148,10 +148,25 @@ impl RuntimeFilter {
                             | "Updates"
                     )
             }
-            Self::MediaServer => matches!(
-                name.to_ascii_lowercase().as_str(),
-                "cache" | "transcodes" | "metadata" | "log" | "logs"
-            ),
+            Self::MediaServer => {
+                meta.is_dir()
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "cache"
+                            | ".cache"
+                            | "transcodes"
+                            | "transcoding-temp"
+                            | "metadata"
+                            | "trickplay"
+                            | "subtitles"
+                            | "attachments"
+                            | "keyframes"
+                            | "backups"
+                            | "sqlitebackups"
+                            | "log"
+                            | "logs"
+                    )
+            }
             Self::Silo => matches!(
                 name.to_ascii_lowercase().as_str(),
                 "cache" | "downloads" | "transcode" | "transcodes" | "log" | "logs"
@@ -358,7 +373,10 @@ pub(super) fn preflight_runtime_snapshot(
             // Charge logical size, counting sparse and reflinkable files conservatively.
             *bytes = bytes.saturating_add(meta.len());
             if *bytes > limit {
-                return Err(format!("Runtime snapshot exceeds the {limit}-byte copy ceiling (at least {bytes} bytes)"));
+                return Err(format!(
+                    "Runtime snapshot exceeds the {limit}-byte copy ceiling (at least {bytes} bytes at {})",
+                    path.display()
+                ));
             }
         }
         Ok(())
@@ -545,8 +563,44 @@ mod tests {
                "Library/Application Support/Plex Media Server/Plug-in Support/Databases/library.db"][..],
              &["Library/Application Support/Plex Media Server/Cache/data",
                "Library/Application Support/Plex Media Server/Metadata/poster"][..]),
-            ("jellyfin", "var/lib/jellyfin", &["data/library.db"], &["cache/data", "data/transcodes/stream", "logs/log"]),
-            ("emby", "var/lib/emby-server", &["config/system.xml"], &["metadata/poster", "log/log"]),
+            (
+                "jellyfin",
+                "var/lib/jellyfin",
+                &[
+                    "data/library.db",
+                    "data/jellyfin.db",
+                    "plugins/Plugin.dll",
+                    "root/default/Movies/options.xml",
+                    ".aspnet/DataProtection-Keys/key.xml",
+                ][..],
+                &[
+                    "cache/data",
+                    ".cache/mesa_shader_cache/blob",
+                    "data/transcodes/stream",
+                    "data/transcoding-temp/seg0.ts",
+                    "metadata/library/poster.jpg",
+                    "data/trickplay/item/320-10/0.jpg",
+                    "data/subtitles/ab/track.sup",
+                    "data/attachments/ab/font.ttf",
+                    "data/keyframes/item.json",
+                    "data/backups/jellyfin-backup.zip",
+                    "data/SQLiteBackups/jellyfin.db.bak",
+                    "logs/log",
+                ][..],
+            ),
+            (
+                "emby",
+                "var/lib/emby-server",
+                &["config/system.xml"],
+                &[
+                    "metadata/poster",
+                    "data/subtitles/track.srt",
+                    "data/attachments/font.ttf",
+                    "transcoding-temp/seg0.ts",
+                    "backups/emby-backup.tar",
+                    "log/log",
+                ],
+            ),
             (
                 "silo",
                 "var/lib/silo",
@@ -686,12 +740,109 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("2147483648-byte copy ceiling"), "{error}");
+        assert!(error.contains("var/lib/sonarr/"), "{error}");
         let recovery_root = env.recovery_root.as_ref().unwrap();
         assert_eq!(std::fs::read_dir(recovery_root).unwrap().count(), 0);
         assert!(
             !env.temp_dir.exists(),
             "runtime snapshot capture must not write into disposable temp_dir"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn jellyfin_preflight_ignores_large_regenerable_and_backup_dirs() {
+        let _env_guard = crate::ENV_TEST_MUTEX.blocking_lock();
+        let (root, env) = fixture();
+        let live = env.fs_root.as_ref().unwrap().join("var/lib/jellyfin");
+
+        // Essential state kept in snapshot (including a regular file whose name matches an
+        // excluded directory name so we verify only directories are pruned).
+        let kept_files = [
+            "data/jellyfin.db",
+            "data/subtitles-config.xml",
+            "plugins/Plugin.dll",
+            "root/default/Movies/options.xml",
+            "backups",
+        ];
+        for rel in kept_files {
+            let p = live.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "original").unwrap();
+        }
+
+        // Large sparse payloads exceeding the 2 GiB ceiling individually in regenerable/backup dirs.
+        let excluded_large = [
+            "data/trickplay/ab/320-10/0.bif",
+            "data/subtitles/cd/track.sup",
+            "data/attachments/ef/font.ttf",
+            "data/keyframes/gh/index.json",
+            "data/backups/jellyfin-full.zip",
+            "data/SQLiteBackups/jellyfin.db.pre-resync.bak",
+            "data/transcoding-temp/segment.ts",
+            ".cache/mesa_shader_cache/shader.bin",
+            "metadata/library/poster.jpg",
+        ];
+        let mut original_inodes = Vec::new();
+        for rel in excluded_large {
+            let p = live.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::File::create(&p)
+                .unwrap()
+                .set_len(2500 * 1024 * 1024)
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                original_inodes.push((rel, std::fs::symlink_metadata(&p).unwrap().ino()));
+            }
+        }
+
+        let mut snapshot = PackageRuntimeSnapshot::capture("jellyfin", &[], &env, false)
+            .expect("capture succeeds");
+        let backup = snapshot
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                RuntimeSnapshotEntry::Directory {
+                    target_path,
+                    backup_path,
+                    ..
+                } if *target_path == live => Some(backup_path.clone()),
+                _ => None,
+            })
+            .unwrap();
+
+        for rel in kept_files {
+            assert!(backup.join(rel).is_file(), "expected kept file {rel}");
+        }
+        for rel in excluded_large {
+            assert!(
+                !backup.join(rel).exists(),
+                "excluded payload {rel} must not be copied into backup"
+            );
+        }
+
+        for rel in kept_files {
+            std::fs::write(live.join(rel), "mutated").unwrap();
+        }
+        snapshot.restore().expect("restore succeeds");
+
+        for rel in kept_files {
+            assert_eq!(std::fs::read_to_string(live.join(rel)).unwrap(), "original");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for (rel, orig_ino) in original_inodes {
+                let restored_meta = std::fs::symlink_metadata(live.join(rel)).unwrap();
+                assert_eq!(
+                    restored_meta.ino(),
+                    orig_ino,
+                    "excluded payload {rel} must be retained in place via rename"
+                );
+            }
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
