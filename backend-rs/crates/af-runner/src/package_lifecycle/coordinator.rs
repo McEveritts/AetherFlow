@@ -709,7 +709,10 @@ impl CoordinatedOperation {
             .iter()
             .filter(|unit| {
                 !unit.starts_with("port:")
-                    && !matches!(unit.as_str(), "recyclarr" | "scrutiny-collector")
+                    && !matches!(
+                        unit.as_str(),
+                        "recyclarr" | "scrutiny-collector" | "af-mopidy-scan"
+                    )
                     && (unit.as_str() != "rclone-vfs" || configured)
             })
             .cloned()
@@ -1142,8 +1145,10 @@ impl CoordinatedOperation {
             }
             if should_quiesce_oneshots_pre_op {
                 for unit in &rollback_quiesce_units {
-                    if matches!(unit.as_str(), "recyclarr" | "scrutiny-collector")
-                        && !backend.quiescent(unit).await?
+                    if matches!(
+                        unit.as_str(),
+                        "recyclarr" | "scrutiny-collector" | "af-mopidy-scan"
+                    ) && !backend.quiescent(unit).await?
                     {
                         backend
                             .control(unit, "stop", &self.request.lifecycle_job_id)

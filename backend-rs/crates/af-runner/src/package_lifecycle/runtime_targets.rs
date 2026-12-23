@@ -308,6 +308,10 @@ pub(super) fn candidate_runtime_targets(
         "emby" => all_units.push("emby-server.service".into()),
         "gitea-pages" => all_units.push("af-gitea-pages.service".into()),
         "gitlab" => all_units.push("gitlab-runsvdir.service".into()),
+        "goaccess" => all_units.extend([
+            "af-goaccess-checkpoint.service".into(),
+            "af-goaccess-checkpoint.timer".into(),
+        ]),
         "grafana" => all_units.push("grafana-server.service".into()),
         "homeassistant" => all_units.push("home-assistant@homeassistant.service".into()),
         "invidious" => all_units.extend([

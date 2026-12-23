@@ -81,6 +81,8 @@ pub fn normalize_app_slug(app_name: &str) -> String {
         "librespeed.socket" => "librespeed".to_string(),
         "scrutiny-collector" | "scrutiny-collector.timer" => "scrutiny".to_string(),
         "recyclarr.timer" => "recyclarr".to_string(),
+        "af-mopidy-scan" | "af-mopidy-scan.timer" => "mopidy".to_string(),
+        "af-goaccess-checkpoint" | "af-goaccess-checkpoint.timer" => "goaccess".to_string(),
         _ => clean,
     }
 }

@@ -465,7 +465,8 @@
     ],
     "sandbox_service_units": [
       "mopidy.service",
-      "af-mopidy-scan.service"
+      "af-mopidy-scan.service",
+      "af-mopidy-scan.timer"
     ]
   },
   "threadfin": {

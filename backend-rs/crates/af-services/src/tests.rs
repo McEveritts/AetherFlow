@@ -156,3 +156,72 @@ fn gitlab_keeps_running_through_its_own_pre_upgrade_backup() {
     assert_eq!(resolve_service_bind_scope("gitlab"), "loopback");
     assert!(should_pre_stop_on_update("gitea"));
 }
+
+#[test]
+fn mopidy_timer_and_scan_oneshot_policies_match_timer_managed_apps() {
+    let mut catalog: Vec<Package> = serde_json::from_str(EMBEDDED_PACKAGES_JSON).unwrap();
+    let auto_map: HashMap<String, PackageAutomation> =
+        serde_json::from_str(EMBEDDED_AUTOMATION_JSON).unwrap();
+    for pkg in &mut catalog {
+        if let Some(auto) = auto_map.get(&pkg.name) {
+            af_models::merge_package_automation(pkg, auto);
+        }
+    }
+
+    for name in [
+        "af-mopidy-scan",
+        "af-mopidy-scan.service",
+        "af-mopidy-scan.timer",
+    ] {
+        assert_eq!(
+            crate::service_status::resolve_canonical_service_id_with_catalog(name, &catalog),
+            "mopidy",
+            "{name}"
+        );
+    }
+    assert_eq!(
+        crate::service_status::resolve_canonical_service_id_with_catalog(
+            "af-goaccess-checkpoint.timer",
+            &catalog
+        ),
+        "goaccess"
+    );
+
+    let policies =
+        crate::service_status::service_component_policies_with_catalog("mopidy", false, &catalog);
+    assert!(policies
+        .iter()
+        .any(|p| p.unit == "mopidy" && p.role == "required"));
+    assert!(policies
+        .iter()
+        .any(|p| p.unit == "af-mopidy-scan.timer" && p.role == "timer"));
+    assert!(policies
+        .iter()
+        .any(|p| p.unit == "af-mopidy-scan" && p.role == "oneshot"));
+
+    // Verify start skips the 6h oneshot while stop quiesces timer + oneshot + daemon.
+    let filter_action = |action: &str| -> Vec<String> {
+        policies
+            .iter()
+            .filter(|p| match p.role {
+                "required" | "timer" | "socket" => true,
+                "optional" => p.configured || action == "stop",
+                "oneshot" => action == "stop",
+                _ => true,
+            })
+            .map(|p| p.unit.clone())
+            .collect()
+    };
+    let start_units = filter_action("start");
+    assert!(start_units.contains(&"mopidy".to_string()));
+    assert!(start_units.contains(&"af-mopidy-scan.timer".to_string()));
+    assert!(
+        !start_units.contains(&"af-mopidy-scan".to_string()),
+        "start must not synchronously invoke the 6h library scan oneshot"
+    );
+
+    let stop_units = filter_action("stop");
+    assert!(stop_units.contains(&"af-mopidy-scan.timer".to_string()));
+    assert!(stop_units.contains(&"af-mopidy-scan".to_string()));
+    assert!(stop_units.contains(&"mopidy".to_string()));
+}

@@ -202,6 +202,8 @@ pub(crate) fn resolve_canonical_service_id_with_catalog(
         "librespeed.socket" => "librespeed".to_string(),
         "scrutiny-collector" | "scrutiny-collector.timer" => "scrutiny".to_string(),
         "recyclarr.timer" => "recyclarr".to_string(),
+        "af-mopidy-scan" | "af-mopidy-scan.timer" => "mopidy".to_string(),
+        "af-goaccess-checkpoint" | "af-goaccess-checkpoint.timer" => "goaccess".to_string(),
         "apache2 web server" => "apache2".to_string(),
         "aetherflow api" => "aetherflow-api".to_string(),
         "aetherflow frontend" => "aetherflow-frontend".to_string(),
@@ -351,7 +353,10 @@ pub(crate) fn policies_for_units(
                 ("timer", true)
             } else if unit_lower.ends_with(".socket") {
                 ("socket", true)
-            } else if matches!(unit_lower.as_str(), "recyclarr" | "scrutiny-collector") {
+            } else if matches!(
+                unit_lower.as_str(),
+                "recyclarr" | "scrutiny-collector" | "af-mopidy-scan" | "af-goaccess-checkpoint"
+            ) {
                 ("oneshot", true)
             } else if unit_lower == "rclone-vfs" {
                 ("optional", rclone_vfs_configured)
@@ -610,6 +615,11 @@ fn resolve_service_units_with_lookup<'a>(
             "scrutiny-collector".to_string(),
         ],
         "recyclarr" => vec!["recyclarr.timer".to_string(), "recyclarr".to_string()],
+        "mopidy" => vec![
+            "mopidy".to_string(),
+            "af-mopidy-scan.timer".to_string(),
+            "af-mopidy-scan".to_string(),
+        ],
         "piped" => vec![
             "af-piped".to_string(),
             "af-piped-api".to_string(),
