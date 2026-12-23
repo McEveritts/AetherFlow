@@ -481,43 +481,65 @@ pub fn set_selected_package_channel_and_invalidate(
     Ok(row)
 }
 
-/// Refreshes the update status of a single package by ID (`pkg_id`), updating both
-/// [`PACKAGE_UPDATE_CACHE`] and the `app_updates` table in SQLite.
-pub async fn refresh_package_update_by_id(pkg_id: &str) -> Option<PackageUpdateRecord> {
-    let trimmed = pkg_id.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+/// Package inventory with job, lock and channel state but no launch URLs. A
+/// corrupt lock, journal or catalog is an error, as in [`crate::get_packages`].
+pub fn get_package_update_inventory() -> anyhow::Result<Vec<Package>> {
+    crate::catalog::get_packages_core()
+}
 
-    let pkgs = crate::get_packages().ok()?;
-    let pkg = pkgs.into_iter().find(|p| p.name == trimmed)?;
-    let discovery_pkg = af_models::package_for_discovery(&pkg);
-    if !package_is_installed(&pkg) || !should_track_package_with_discovery(&pkg, &discovery_pkg) {
-        return None;
+/// Tells the admin about an update found for the first time.
+fn notify_update_available(pkg: &Package, record: &PackageUpdateRecord) {
+    let label = if pkg.label.trim().is_empty() {
+        &pkg.name
+    } else {
+        &pkg.label
+    };
+    insert_user_notification(
+        1,
+        "info",
+        &format!("{} update available", label),
+        &format!(
+            "Installed {}, latest {}.",
+            record.installed_version, record.latest_version
+        ),
+    );
+}
+
+fn is_checked_for_updates(pkg: &Package) -> bool {
+    package_is_installed(pkg)
+        && should_track_package_with_discovery(pkg, &af_models::package_for_discovery(pkg))
+}
+
+async fn refresh_one_package(pkg_id: &str) -> anyhow::Result<Option<PackageUpdateRecord>> {
+    let wanted = pkg_id.trim().to_string();
+    if wanted.is_empty() {
+        return Ok(None);
     }
+    let pkg = tokio::task::spawn_blocking(move || {
+        get_package_update_inventory().map(|pkgs| {
+            pkgs.into_iter()
+                .find(|pkg| pkg.name == wanted)
+                .filter(is_checked_for_updates)
+        })
+    })
+    .await??;
+    let Some(pkg) = pkg else {
+        return Ok(None);
+    };
 
     let client = build_github_http_client();
     let base_url = resolve_github_api_base_url();
-
     let (record, notify) = check_single_package(&client, &base_url, &pkg).await;
     if notify {
-        let label = if pkg.label.trim().is_empty() {
-            &pkg.name
-        } else {
-            &pkg.label
-        };
-        insert_user_notification(
-            1,
-            "info",
-            &format!("{} update available", label),
-            &format!(
-                "Installed {}, latest {}.",
-                record.installed_version, record.latest_version
-            ),
-        );
+        notify_update_available(&pkg, &record);
     }
+    Ok(Some(record))
+}
 
-    Some(record)
+/// Refreshes the update status of a single package by ID (`pkg_id`), updating both
+/// [`PACKAGE_UPDATE_CACHE`] and the `app_updates` table in SQLite.
+pub async fn refresh_package_update_by_id(pkg_id: &str) -> Option<PackageUpdateRecord> {
+    refresh_one_package(pkg_id).await.ok().flatten()
 }
 
 /// Admin-initiated variant of [`refresh_package_update_by_id`] that bypasses
@@ -526,47 +548,176 @@ pub async fn refresh_package_update_by_id_for_admin(pkg_id: &str) -> Option<Pack
     with_admin_update_check(refresh_package_update_by_id(pkg_id)).await
 }
 
-/// Inspects all installed packages from [`crate::get_packages()`], detects local version
-/// via binary `--version` / `dpkg-query` / version file where available, queries the
+/// [`refresh_package_update_by_id_for_admin`], but reports an unreadable
+/// inventory as an error instead of as a package with nothing to check.
+pub async fn try_refresh_package_update_by_id_for_admin(
+    pkg_id: &str,
+) -> anyhow::Result<Option<PackageUpdateRecord>> {
+    with_admin_update_check(refresh_one_package(pkg_id)).await
+}
+
+/// Upper bound on packages checked at once. Each check may run a version
+/// command and an upstream request, so this also bounds the extra requests that
+/// can already be in flight when an upstream asks us to back off.
+const MAX_CONCURRENT_PACKAGE_CHECKS: usize = 8;
+
+/// Loads the packages to check together with everything their checks read from
+/// the database. `only` restricts the result to those package names.
+fn load_package_checks(
+    only: Option<&HashSet<String>>,
+) -> anyhow::Result<Vec<(Package, PackageCheckInputs)>> {
+    // Taken before the inventory: if either changes from here on, the results
+    // may describe a package set or channel that no longer exists.
+    let lifecycle_snapshot = capture_package_lifecycle_snapshot();
+    let packages = get_package_update_inventory()?;
+    let mut previous = get_package_update_map();
+    let mut channels = af_db::list_package_update_channels().unwrap_or_default();
+    Ok(packages
+        .into_iter()
+        .filter(|pkg| only.is_none_or(|names| names.contains(&pkg.name)))
+        .filter(is_checked_for_updates)
+        .map(|pkg| {
+            let inputs = PackageCheckInputs {
+                lifecycle_snapshot: Some(lifecycle_snapshot.clone()),
+                previous: previous.remove(&pkg.name),
+                stable_floor: channels
+                    .remove(pkg.name.trim())
+                    .and_then(|row| row.stable_floor),
+            };
+            (pkg, inputs)
+        })
+        .collect())
+}
+
+/// Finished checks in catalog order. Notifications follow the same order, so
+/// they wait until every check is done; dropping this sends the pending ones,
+/// because a stored update is never announced again.
+#[derive(Default)]
+struct FinishedChecks(Vec<Option<(Package, PackageCheckOutcome)>>);
+
+impl FinishedChecks {
+    fn send_notifications(&mut self) {
+        for (pkg, outcome) in self.0.iter_mut().flatten() {
+            if std::mem::take(&mut outcome.notify) {
+                notify_update_available(pkg, &outcome.record);
+            }
+        }
+    }
+
+    fn superseded(&self) -> HashSet<String> {
+        self.0
+            .iter()
+            .flatten()
+            .filter(|(_, outcome)| outcome.superseded)
+            .map(|(pkg, _)| pkg.name.clone())
+            .collect()
+    }
+}
+
+impl Drop for FinishedChecks {
+    fn drop(&mut self) {
+        self.send_notifications();
+    }
+}
+
+/// Checks `packages` with at most [`MAX_CONCURRENT_PACKAGE_CHECKS`] in progress.
+async fn run_package_checks(
+    client: &reqwest::Client,
+    github_api_base: &str,
+    packages: Vec<(Package, PackageCheckInputs)>,
+) -> anyhow::Result<FinishedChecks> {
+    let dpkg_names: Vec<String> = packages
+        .iter()
+        .filter_map(|(pkg, _)| {
+            let probe_pkg = af_models::package_for_installed_probe(pkg);
+            dpkg_package_for_installed_probe(&probe_pkg).map(str::to_string)
+        })
+        .collect();
+    let fs_root = resolve_configured_fs_root();
+    let dpkg = std::sync::Arc::new(
+        batch_query_dpkg_versions(&dpkg_names, fs_root.as_deref(), Duration::from_secs(10)).await,
+    );
+
+    let mut finished = FinishedChecks::default();
+    finished.0.resize_with(packages.len(), || None);
+    let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PACKAGE_CHECKS));
+    let cache_scope = UpstreamCacheScope::capture();
+    let request_id = af_runner::current_runner_request_id();
+    let mut checks = tokio::task::JoinSet::new();
+    for (index, (pkg, inputs)) in packages.into_iter().enumerate() {
+        let client = client.clone();
+        let github_api_base = github_api_base.to_string();
+        let dpkg = dpkg.clone();
+        let limit = limit.clone();
+        let check = cache_scope.run(async move {
+            let _permit = limit.acquire_owned().await;
+            let outcome =
+                check_single_package_with(&client, &github_api_base, &pkg, inputs, &dpkg).await;
+            (index, pkg, outcome)
+        });
+        let request_id = request_id.clone();
+        checks.spawn(tracing::Instrument::in_current_span(async move {
+            match request_id {
+                Some(id) => af_runner::with_runner_request_id(id, check).await,
+                None => check.await,
+            }
+        }));
+    }
+    while let Some(check) = checks.join_next().await {
+        let (index, pkg, outcome) = check?;
+        finished.0[index] = Some((pkg, outcome));
+    }
+    Ok(finished)
+}
+
+/// Inspects all installed packages, detects their local version via binary
+/// `--version` / `dpkg-query` / version file where available, queries the
 /// upstream GitHub release API (or `apt-cache` / `git ls-remote`), compares versions,
-/// caches the results in [`PACKAGE_UPDATE_CACHE`] and `app_updates`, and returns the list.
+/// caches the results in [`PACKAGE_UPDATE_CACHE`] and `app_updates`, and returns the
+/// records in catalog order.
+///
+/// Database state and `dpkg` versions are read once for all packages, and the
+/// packages are then checked concurrently.
 pub async fn refresh_all_package_updates() -> anyhow::Result<Vec<PackageUpdateRecord>> {
     // Inventory errors must remain unknown, never a successful empty check.
     // Journal/catalog/lock inspection can block, so keep it off the async thread.
-    let pkgs = tokio::task::spawn_blocking(crate::get_packages).await??;
-
+    let packages = tokio::task::spawn_blocking(|| load_package_checks(None)).await??;
     let client = build_github_http_client();
     let base_url = resolve_github_api_base_url();
-    let mut records = Vec::new();
+    let mut finished = run_package_checks(&client, &base_url, packages).await?;
 
-    for pkg in pkgs {
-        let is_installed = package_is_installed(&pkg);
-        let discovery_pkg = af_models::package_for_discovery(&pkg);
-        if !is_installed || !should_track_package_with_discovery(&pkg, &discovery_pkg) {
-            continue;
+    // An install, removal or channel switch during the run rejects every result
+    // stored after it. Check those packages again, once, against the new state.
+    let superseded = finished.superseded();
+    if !superseded.is_empty() {
+        let reloaded =
+            tokio::task::spawn_blocking(move || load_package_checks(Some(&superseded))).await?;
+        match reloaded {
+            Ok(packages) => {
+                let mut rechecked = run_package_checks(&client, &base_url, packages).await?;
+                for (pkg, outcome) in rechecked.0.drain(..).flatten() {
+                    let slot = finished
+                        .0
+                        .iter_mut()
+                        .flatten()
+                        .find(|(checked, _)| checked.name == pkg.name);
+                    if let Some(slot) = slot {
+                        *slot = (pkg, outcome);
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "packages changed during the update check and could not be checked again");
+            }
         }
-
-        let (record, notify) = check_single_package(&client, &base_url, &pkg).await;
-        if notify {
-            let label = if pkg.label.trim().is_empty() {
-                &pkg.name
-            } else {
-                &pkg.label
-            };
-            insert_user_notification(
-                1,
-                "info",
-                &format!("{} update available", label),
-                &format!(
-                    "Installed {}, latest {}.",
-                    record.installed_version, record.latest_version
-                ),
-            );
-        }
-        records.push(record);
     }
 
-    Ok(records)
+    finished.send_notifications();
+    Ok(std::mem::take(&mut finished.0)
+        .into_iter()
+        .flatten()
+        .map(|(_, outcome)| outcome.record)
+        .collect())
 }
 
 /// Admin-initiated variant of [`refresh_all_package_updates`] that bypasses
@@ -836,26 +987,48 @@ pub(in crate::workers) fn persist_and_cache_package_update_for_epoch(
     )
 }
 
+/// Returns whether the stored record announces an update for the first time.
 pub(in crate::workers) fn persist_and_cache_package_update_with_floor_for_epoch(
     record: &PackageUpdateRecord,
     floor_change: &FloorChange,
     probe_db_path: &str,
     probe_epoch: &str,
 ) -> bool {
+    store_package_update_for_epoch(record, floor_change, probe_db_path, probe_epoch)
+        == StoreOutcome::Stored { notify: true }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::workers) enum StoreOutcome {
+    Stored {
+        notify: bool,
+    },
+    /// The database or lifecycle epoch moved on since the probe began.
+    Superseded,
+    /// The database refused the write.
+    Unavailable,
+}
+
+pub(in crate::workers) fn store_package_update_for_epoch(
+    record: &PackageUpdateRecord,
+    floor_change: &FloorChange,
+    probe_db_path: &str,
+    probe_epoch: &str,
+) -> StoreOutcome {
     if af_db::get_db_path() != probe_db_path {
-        return false;
+        return StoreOutcome::Superseded;
     }
 
     let safe_record = sanitize_package_update_record_for_persistence(record);
     let db_prev_update_available = {
         let Ok(conn) = af_db::get_conn() else {
-            return false;
+            return StoreOutcome::Unavailable;
         };
         ensure_app_updates_columns_with_connection(&conn);
         let _ = af_db::ensure_package_update_channels_schema(&conn);
 
         if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
-            return false;
+            return StoreOutcome::Unavailable;
         }
 
         let live_db_path = af_db::get_db_path();
@@ -874,7 +1047,7 @@ pub(in crate::workers) fn persist_and_cache_package_update_with_floor_for_epoch(
                     );
                 }
             }
-            return false;
+            return StoreOutcome::Superseded;
         }
 
         let prev_avail = conn
@@ -887,7 +1060,7 @@ pub(in crate::workers) fn persist_and_cache_package_update_with_floor_for_epoch(
 
         if upsert_sanitized_package_update_on_conn(&conn, &safe_record).is_err() {
             let _ = conn.execute_batch("ROLLBACK");
-            return false;
+            return StoreOutcome::Unavailable;
         }
 
         let floor_res = match floor_change {
@@ -910,23 +1083,24 @@ pub(in crate::workers) fn persist_and_cache_package_update_with_floor_for_epoch(
         };
         if floor_res.is_err() {
             let _ = conn.execute_batch("ROLLBACK");
-            return false;
+            return StoreOutcome::Unavailable;
         }
 
         if conn.execute_batch("COMMIT").is_err() {
             let _ = conn.execute_batch("ROLLBACK");
-            return false;
+            return StoreOutcome::Unavailable;
         }
 
         prev_avail
     };
 
+    // From here on the row is stored; without the cache only the notice is lost.
     let Ok(mut cache) = PACKAGE_UPDATE_CACHE.lock() else {
-        return false;
+        return StoreOutcome::Stored { notify: false };
     };
     let is_current = sync_package_update_cache_generation(&mut cache, probe_db_path, probe_epoch);
     if !is_current {
-        return false;
+        return StoreOutcome::Stored { notify: false };
     }
 
     let prev_update_available = cache
@@ -936,7 +1110,9 @@ pub(in crate::workers) fn persist_and_cache_package_update_with_floor_for_epoch(
         .unwrap_or(false);
     cache.insert(safe_record.package_id.clone(), safe_record.clone());
 
-    !prev_update_available && safe_record.update_available
+    StoreOutcome::Stored {
+        notify: !prev_update_available && safe_record.update_available,
+    }
 }
 
 #[allow(dead_code)]
@@ -1158,5 +1334,486 @@ mod watcher_parity_tests {
             .unwrap();
         assert_eq!(row.selected_channel, "nightly");
         assert_eq!(row.stable_floor, None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod parallel_refresh_tests {
+    use super::*;
+    use crate::inventory_regressions::{isolated, Fixture};
+    use std::sync::{atomic::AtomicUsize, Arc};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const MODULE: &str = "workers::package_updates::watcher::parallel_refresh_tests";
+
+    /// A GitHub API stand-in that counts requests and how many overlap.
+    #[derive(Default)]
+    struct Upstream {
+        hits: AtomicUsize,
+        open: AtomicUsize,
+        most_open: AtomicUsize,
+    }
+
+    impl Upstream {
+        /// Answers every request with `respond(request_path)`: a delay, then a
+        /// full HTTP response. Runs on its own thread, as a remote host would.
+        fn start(
+            respond: impl Fn(&str) -> (Duration, String) + Send + Sync + 'static,
+        ) -> (Arc<Self>, String) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            env::set_var("AETHERFLOW_GITHUB_API_BASE_URL", &base);
+            let upstream = Arc::new(Self::default());
+            let (served, respond) = (upstream.clone(), Arc::new(respond));
+            let serve = async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let (served, respond) = (served.clone(), respond.clone());
+                    tokio::spawn(async move {
+                        let mut buffer = vec![0u8; 8192];
+                        let read = socket.read(&mut buffer).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                        let path = request.split_whitespace().nth(1).unwrap_or_default();
+                        served.hits.fetch_add(1, Ordering::SeqCst);
+                        let open = served.open.fetch_add(1, Ordering::SeqCst) + 1;
+                        served.most_open.fetch_max(open, Ordering::SeqCst);
+                        let (delay, response) = respond(path);
+                        tokio::time::sleep(delay).await;
+                        served.open.fetch_sub(1, Ordering::SeqCst);
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            };
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(serve)
+            });
+            (upstream, base)
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    fn release_response(version: &str) -> String {
+        let body = format!(
+            r#"[{{"tag_name":"v{version}","html_url":"https://github.com/demo/demo/releases/tag/v{version}"}}]"#
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Installs GitHub-tracked packages, each at version 1.0.0.
+    fn install_github_packages(fixture: &Fixture, names: &[String]) {
+        let mut automation = serde_json::Map::new();
+        let mut packages = Vec::new();
+        for name in names {
+            let dir = fixture.root.join("opt").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(".af-version"), "1.0.0\n").unwrap();
+            let program = dir.join(name);
+            fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(
+                &program,
+                <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+            )
+            .unwrap();
+            fixture.install(name);
+            packages.push(Fixture::package(name, "systemd", name));
+            automation.insert(
+                name.clone(),
+                serde_json::json!({
+                    "update_source": "github",
+                    "update_repo": format!("demo/{name}"),
+                    "version_command": ["cat", format!("/opt/{name}/.af-version")]
+                }),
+            );
+        }
+        fixture.write_packages(&packages);
+        fs::write(
+            &fixture.automation,
+            serde_json::Value::Object(automation).to_string(),
+        )
+        .unwrap();
+        ensure_app_updates_columns();
+    }
+
+    fn notification_titles() -> Vec<String> {
+        let conn = af_db::get_conn().unwrap();
+        let mut statement = conn
+            .prepare("SELECT title FROM notifications ORDER BY id")
+            .unwrap();
+        let titles = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        titles
+    }
+
+    fn package_ids(records: &[PackageUpdateRecord]) -> Vec<&str> {
+        records.iter().map(|r| r.package_id.as_str()).collect()
+    }
+
+    /// Names whose catalog order is not alphabetical.
+    fn names(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|n| format!("demo{:02}", count - n))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refresh_runs_in_parallel_and_keeps_order_admin_window_and_notifications() {
+        if !isolated(&format!(
+            "{MODULE}::refresh_runs_in_parallel_and_keeps_order_admin_window_and_notifications"
+        )) {
+            return;
+        }
+        let fixture = Fixture::new();
+        let names = names(12);
+        install_github_packages(&fixture, &names);
+        // The first packages in the catalog answer last.
+        let (upstream, base) = Upstream::start(|path| {
+            let number: u64 = path
+                .split_once("demo/demo")
+                .and_then(|(_, rest)| rest.get(..2)?.parse().ok())
+                .unwrap_or(0);
+            (
+                Duration::from_millis(number * 10),
+                release_response("1.1.0"),
+            )
+        });
+        for name in &names {
+            github_release_cache().insert(
+                github_release_cache_key_for_channel(&base, &format!("demo/{name}"), "stable"),
+                (
+                    "1.0.0".into(),
+                    String::new(),
+                    Instant::now(),
+                    "2026-12-11T05:55:00Z".into(),
+                ),
+            );
+        }
+
+        // Three minutes old: fresh enough for the background check only.
+        let age = Duration::from_secs(180);
+        let background = with_simulated_cache_age(age, refresh_all_package_updates())
+            .await
+            .unwrap();
+        assert_eq!(package_ids(&background), names);
+        assert!(background.iter().all(|r| r.latest_version == "1.0.0"));
+        assert_eq!(upstream.hits(), 0);
+        assert!(notification_titles().is_empty());
+
+        let admin = with_simulated_cache_age(age, refresh_all_package_updates_for_admin())
+            .await
+            .unwrap();
+        assert_eq!(package_ids(&admin), names);
+        for record in &admin {
+            assert_eq!(record.installed_version, "1.0.0", "{record:?}");
+            assert_eq!(record.latest_version, "1.1.0", "{record:?}");
+            assert!(record.update_available && record.error.is_empty());
+        }
+        assert_eq!(upstream.hits(), names.len());
+        let most_open = upstream.most_open.load(Ordering::SeqCst);
+        assert!(
+            (2..=MAX_CONCURRENT_PACKAGE_CHECKS).contains(&most_open),
+            "{most_open} requests overlapped"
+        );
+        let expected: Vec<String> = names
+            .iter()
+            .map(|name| format!("{name} update available"))
+            .collect();
+        assert_eq!(notification_titles(), expected);
+
+        // Known updates are not announced again.
+        refresh_all_package_updates_for_admin().await.unwrap();
+        assert_eq!(notification_titles(), expected);
+        let stored = get_package_update_map();
+        assert!(names.iter().all(|name| stored[name].update_available));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rate_limit_stops_every_check_that_has_not_started_its_request() {
+        if !isolated(&format!(
+            "{MODULE}::a_rate_limit_stops_every_check_that_has_not_started_its_request"
+        )) {
+            return;
+        }
+        let fixture = Fixture::new();
+        let names = names(30);
+        install_github_packages(&fixture, &names);
+        let (upstream, _) = Upstream::start(|_| {
+            (
+                Duration::from_millis(20),
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            )
+        });
+        let records = refresh_all_package_updates_for_admin().await.unwrap();
+        assert_eq!(package_ids(&records), names);
+        assert!(records.iter().all(|r| {
+            r.installed_version == "1.0.0"
+                && !r.update_available
+                && r.error == "Latest version could not be confirmed"
+        }));
+        assert!(
+            (1..=MAX_CONCURRENT_PACKAGE_CHECKS).contains(&upstream.hits()),
+            "{} requests were sent",
+            upstream.hits()
+        );
+        assert!(notification_titles().is_empty());
+        let sent = upstream.hits();
+        refresh_all_package_updates().await.unwrap();
+        assert_eq!(upstream.hits(), sent, "backoff was ignored");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lifecycle_change_during_the_run_does_not_lose_results() {
+        if !isolated(&format!(
+            "{MODULE}::a_lifecycle_change_during_the_run_does_not_lose_results"
+        )) {
+            return;
+        }
+        let fixture = Fixture::new();
+        let names = names(10);
+        install_github_packages(&fixture, &names);
+        let changed = AtomicBool::new(false);
+        Upstream::start(move |_| {
+            if !changed.swap(true, Ordering::SeqCst) {
+                invalidate_package_update_for_channel_change("unrelated");
+            }
+            (Duration::from_millis(5), release_response("1.1.0"))
+        });
+        let records = refresh_all_package_updates().await.unwrap();
+        assert_eq!(package_ids(&records), names);
+        let stored = load_previous_package_update_records();
+        for name in &names {
+            assert!(
+                stored
+                    .get(name)
+                    .is_some_and(|r| r.latest_version == "1.1.0"),
+                "{name} was not stored"
+            );
+        }
+        assert_eq!(notification_titles().len(), names.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unknown_inventory_is_an_error_and_apt_packages_share_one_dpkg_process() {
+        if !isolated(&format!(
+            "{MODULE}::unknown_inventory_is_an_error_and_apt_packages_share_one_dpkg_process"
+        )) {
+            return;
+        }
+        let fixture = Fixture::new();
+        let names = names(9);
+        install_apt_packages(&fixture, &names);
+        let records = refresh_all_package_updates().await.unwrap();
+        assert_eq!(package_ids(&records), names);
+        for record in &records {
+            assert_eq!(record.installed_version, "1.0-1", "{record:?}");
+            assert_eq!(record.latest_version, "1.1-1", "{record:?}");
+            assert!(record.update_available);
+        }
+        let calls = fs::read_to_string(fixture.root.join("dpkg-calls")).unwrap();
+        assert_eq!(calls, "dpkg-query\n");
+
+        assert!(try_refresh_package_update_by_id_for_admin("absent")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            try_refresh_package_update_by_id_for_admin(&names[0])
+                .await
+                .unwrap()
+                .unwrap()
+                .installed_version,
+            "1.0-1"
+        );
+        let lock = fixture.root.join(format!("install/.{}.lock", names[0]));
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        assert!(refresh_all_package_updates().await.is_err());
+        assert!(try_refresh_package_update_by_id_for_admin(&names[0])
+            .await
+            .is_err());
+        assert!(refresh_package_update_by_id(&names[0]).await.is_none());
+    }
+
+    /// Installs APT packages at 1.0-1 with 1.1-1 as the candidate.
+    fn install_apt_packages(fixture: &Fixture, names: &[String]) {
+        let automation: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .map(|name| {
+                fixture.install(name);
+                let entry = serde_json::json!({"update_source": "apt", "update_package": name});
+                (name.clone(), entry)
+            })
+            .collect();
+        let packages: Vec<_> = names
+            .iter()
+            .map(|name| Fixture::package(name, "systemd", name))
+            .collect();
+        fixture.write_packages(&packages);
+        fs::write(
+            &fixture.automation,
+            serde_json::Value::Object(automation).to_string(),
+        )
+        .unwrap();
+        fixture.command(
+            "dpkg-query",
+            &format!(
+                "echo dpkg-query >> '{}'\nwhile [ \"$1\" != -- ]; do case \"$1\" in -f=*) format=$1;; esac; shift; done\nshift\ncase \"$format\" in *Package*) for name; do printf '%s\\tinstalled\\t1.0-1\\n' \"$name\"; done;; *) echo 'installed 1.0-1';; esac\n",
+                fixture.root.join("dpkg-calls").display()
+            ),
+        );
+        fixture.command(
+            "apt-cache",
+            "printf '%s:\\n  Installed: 1.0-1\\n  Candidate: 1.1-1\\n' \"$2\"\n",
+        );
+        ensure_app_updates_columns();
+    }
+
+    /// Forgets every earlier observation, so a run has to make all its requests.
+    fn forget_observations(base: &str) {
+        github_release_cache().clear();
+        clear_github_etag_cache();
+        clear_github_budget_for_origin(base);
+        let conn = af_db::get_conn().unwrap();
+        conn.execute("DELETE FROM app_updates", []).unwrap();
+        PACKAGE_UPDATE_CACHE.lock().unwrap().clear();
+    }
+
+    /// The check as it was before the parallel refresh, for a GitHub-tracked
+    /// package without channels: its own database reads, then the installed
+    /// probe, then the upstream one.
+    async fn check_sequentially(
+        client: &reqwest::Client,
+        base: &str,
+        pkg: &Package,
+    ) -> PackageUpdateRecord {
+        let discovery_pkg = af_models::package_for_discovery(pkg);
+        let probe_pkg = af_models::package_for_installed_probe(pkg);
+        let name = pkg.name.clone();
+        let (snapshot, previous, floor) = tokio::task::spawn_blocking(move || {
+            let snapshot = capture_package_lifecycle_snapshot();
+            let previous = get_package_update_map().remove(&name);
+            let floor = af_db::get_package_update_channel(&name).unwrap();
+            (snapshot, previous, floor.and_then(|row| row.stable_floor))
+        })
+        .await
+        .unwrap();
+        let installed = detect_installed_version(&probe_pkg).await;
+        let latest = detect_latest_version(client, base, &discovery_pkg).await;
+        let observed_at = latest.as_ref().unwrap().2.clone();
+        let mut record = build_package_update_record_for_source(
+            base,
+            "github",
+            &pkg.name,
+            true,
+            installed,
+            latest.map(|(version, url, _)| (version, url)),
+            previous.as_ref(),
+            observed_at,
+            &canonical_update_source_key(base, &discovery_pkg),
+        );
+        let floor_change = apply_channel_update_decision(
+            pkg,
+            "github",
+            &discovery_pkg.selected_channel,
+            &probe_pkg.selected_channel,
+            floor.as_deref(),
+            true,
+            true,
+            true,
+            true,
+            &mut record,
+        );
+        let stored = record.clone();
+        tokio::task::spawn_blocking(move || {
+            persist_and_cache_package_update_with_floor_for_epoch(
+                &stored,
+                &floor_change,
+                &snapshot.0,
+                &snapshot.1,
+            )
+        })
+        .await
+        .unwrap();
+        record
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "benchmark"]
+    async fn bench_2b_refresh_all() {
+        if !crate::catalog::cache_tests::isolated(&format!("{MODULE}::bench_2b_refresh_all")) {
+            return;
+        }
+        let fixture = Fixture::new();
+        // 24 GitHub-tracked packages whose version command takes about as long
+        // as the upstream request.
+        let names = names(24);
+        install_github_packages(&fixture, &names);
+        let mut automation = serde_json::Map::new();
+        for name in &names {
+            fs::remove_file(fixture.root.join(format!("opt/{name}/.af-version"))).unwrap();
+            fixture.command(&format!("{name}-version"), "sleep 0.015\necho 1.0.0\n");
+            automation.insert(
+                name.clone(),
+                serde_json::json!({
+                    "update_source": "github",
+                    "update_repo": format!("demo/{name}"),
+                    "version_command": [format!("{name}-version"), "--version"]
+                }),
+            );
+        }
+        fs::write(
+            &fixture.automation,
+            serde_json::Value::Object(automation).to_string(),
+        )
+        .unwrap();
+        let (upstream, base) =
+            Upstream::start(|_| (Duration::from_millis(15), release_response("1.1.0")));
+
+        forget_observations(&base);
+        let started = Instant::now();
+        let client = build_github_http_client();
+        let mut before_records = Vec::new();
+        for pkg in crate::get_packages().unwrap() {
+            if is_checked_for_updates(&pkg) {
+                before_records.push(check_sequentially(&client, &base, &pkg).await);
+            }
+        }
+        let before = started.elapsed();
+        assert_eq!(upstream.hits(), names.len());
+
+        forget_observations(&base);
+        let started = Instant::now();
+        let after_records = refresh_all_package_updates().await.unwrap();
+        let after = started.elapsed();
+        assert_eq!(upstream.hits(), names.len() * 2);
+        assert_eq!(package_ids(&after_records), names);
+        for (before, after) in before_records.into_iter().zip(&after_records) {
+            assert!(after.update_available);
+            let before = PackageUpdateRecord {
+                checked_at: after.checked_at.clone(),
+                ..before
+            };
+            assert_eq!(
+                serde_json::to_value(before).unwrap(),
+                serde_json::to_value(after).unwrap()
+            );
+        }
+        println!(
+            "bench_2b refresh of 24 packages: BEFORE {before:?} AFTER {after:?} ratio {:.1}x",
+            before.as_secs_f64() / after.as_secs_f64()
+        );
     }
 }

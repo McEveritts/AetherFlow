@@ -51,14 +51,67 @@ pub(in crate::workers) fn apply_channel_update_decision(
     }
 }
 
+/// What a package check reads from the database before it probes anything.
+#[derive(Default)]
+pub(in crate::workers) struct PackageCheckInputs {
+    /// `(db_path, lifecycle_epoch)` the check belongs to. Without one, the
+    /// result is reported but never stored.
+    pub(in crate::workers) lifecycle_snapshot: Option<(String, String)>,
+    pub(in crate::workers) previous: Option<PackageUpdateRecord>,
+    pub(in crate::workers) stable_floor: Option<String>,
+}
+
+impl PackageCheckInputs {
+    fn load(package_name: &str) -> Self {
+        // Taken first: a change after this point must reject the stored result.
+        let lifecycle_snapshot = Some(capture_package_lifecycle_snapshot());
+        Self {
+            lifecycle_snapshot,
+            previous: get_package_update_map().remove(package_name),
+            stable_floor: af_db::get_package_update_channel(package_name)
+                .ok()
+                .flatten()
+                .and_then(|row| row.stable_floor),
+        }
+    }
+}
+
+pub(in crate::workers) struct PackageCheckOutcome {
+    pub(in crate::workers) record: PackageUpdateRecord,
+    pub(in crate::workers) notify: bool,
+    /// The package set or a channel changed during the check, so its result was
+    /// not stored.
+    pub(in crate::workers) superseded: bool,
+}
+
 pub(in crate::workers) async fn check_single_package(
     client: &reqwest::Client,
     github_api_base: &str,
     pkg: &Package,
 ) -> (PackageUpdateRecord, bool) {
-    let lifecycle_snapshot = tokio::task::spawn_blocking(capture_package_lifecycle_snapshot)
+    let package_name = pkg.name.clone();
+    let inputs = tokio::task::spawn_blocking(move || PackageCheckInputs::load(&package_name))
         .await
-        .ok();
+        .unwrap_or_default();
+    let outcome =
+        check_single_package_with(client, github_api_base, pkg, inputs, &HashMap::new()).await;
+    (outcome.record, outcome.notify)
+}
+
+/// [`check_single_package`] with its database reads and `dpkg` answers supplied
+/// by the caller, so one refresh can fetch both once for every package.
+pub(in crate::workers) async fn check_single_package_with(
+    client: &reqwest::Client,
+    github_api_base: &str,
+    pkg: &Package,
+    inputs: PackageCheckInputs,
+    dpkg: &HashMap<String, DpkgEntry>,
+) -> PackageCheckOutcome {
+    let PackageCheckInputs {
+        lifecycle_snapshot,
+        previous: prev_record,
+        stable_floor: stored_floor,
+    } = inputs;
     let is_installed = package_is_installed(pkg);
     let discovery_pkg = af_models::package_for_discovery(pkg);
     let probe_pkg = af_models::package_for_installed_probe(pkg);
@@ -71,17 +124,6 @@ pub(in crate::workers) async fn check_single_package(
     let skip_servarr = is_nightly_selected || is_nightly_installed || channel_switch;
 
     let catalog_key = canonical_update_source_key(github_api_base, &discovery_pkg);
-    let pkg_name_for_lookup = pkg.name.clone();
-    let (prev_record, stored_floor) = tokio::task::spawn_blocking(move || {
-        let prev = get_package_update_map().remove(&pkg_name_for_lookup);
-        let floor = af_db::get_package_update_channel(&pkg_name_for_lookup)
-            .ok()
-            .flatten()
-            .and_then(|row| row.stable_floor);
-        (prev, floor)
-    })
-    .await
-    .unwrap_or((None, None));
 
     let native = if is_installed && !skip_servarr {
         super::servarr::Servarr::discover(&discovery_pkg).await
@@ -99,7 +141,6 @@ pub(in crate::workers) async fn check_single_package(
                 "servarr",
             )
         } else {
-            let installed = detect_installed_version(&probe_pkg).await;
             // An offline instance may track a different branch from the catalog default.
             let native_prefix = format!("servarr:{catalog_key}|");
             let previous = prev_record.as_ref().filter(|r| {
@@ -107,7 +148,7 @@ pub(in crate::workers) async fn check_single_package(
             });
             if native.is_err() || previous.is_some() {
                 (
-                    installed,
+                    detect_installed_version_with(&probe_pkg, dpkg).await,
                     Err(anyhow::anyhow!("App branch unavailable")),
                     previous
                         .map(|r| r.source_key.clone())
@@ -115,12 +156,11 @@ pub(in crate::workers) async fn check_single_package(
                     "servarr",
                 )
             } else {
-                (
-                    installed,
-                    detect_latest_version(client, github_api_base, &discovery_pkg).await,
-                    catalog_key,
-                    catalog_source,
-                )
+                let (installed, latest) = tokio::join!(
+                    detect_installed_version_with(&probe_pkg, dpkg),
+                    detect_latest_version(client, github_api_base, &discovery_pkg),
+                );
+                (installed, latest, catalog_key, catalog_source)
             }
         };
 
@@ -257,23 +297,26 @@ pub(in crate::workers) async fn check_single_package(
         );
     }
 
-    let notify = if let Some((probe_db_path, probe_epoch)) = lifecycle_snapshot {
+    let stored = if let Some((probe_db_path, probe_epoch)) = lifecycle_snapshot {
         let record_for_persist = record.clone();
-        let floor_for_persist = floor_change.clone();
         tokio::task::spawn_blocking(move || {
-            persist_and_cache_package_update_with_floor_for_epoch(
+            store_package_update_for_epoch(
                 &record_for_persist,
-                &floor_for_persist,
+                &floor_change,
                 &probe_db_path,
                 &probe_epoch,
             )
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(StoreOutcome::Unavailable)
     } else {
-        false
+        StoreOutcome::Unavailable
     };
-    (record, notify)
+    PackageCheckOutcome {
+        record,
+        notify: stored == StoreOutcome::Stored { notify: true },
+        superseded: stored == StoreOutcome::Superseded,
+    }
 }
 
 #[cfg(test)]
@@ -804,7 +847,168 @@ pub(in crate::workers) fn extract_dotnet_deps_json_version(
     None
 }
 
+/// Rejects anything `dpkg-query` could read as an option, a glob or a second
+/// argument. Catalog names reach a command line only after passing this.
+pub(in crate::workers) fn is_valid_debian_package_name(name: &str) -> bool {
+    af_runner::SAFE_APT_PKG_NAME.is_match(name)
+}
+
+/// The program and leading arguments for `dpkg-query`, honouring a configured
+/// filesystem root.
+pub(in crate::workers) fn dpkg_query_program(fs_root: Option<&Path>) -> (PathBuf, Vec<String>) {
+    let args = fs_root
+        .map(|root| root.join("var/lib/dpkg"))
+        .filter(|dir| dir.exists())
+        .map(|dir| format!("--admindir={}", dir.display()))
+        .into_iter()
+        .collect();
+    (resolve_probe_program("dpkg-query", fs_root), args)
+}
+
+pub(in crate::workers) fn dpkg_sandbox_spec(
+    fs_root: Option<&Path>,
+) -> af_runner::probe_metadata::ProbeSandboxSpec {
+    af_runner::probe_metadata::ProbeSandboxSpec {
+        drop_to_path_owner: false,
+        fs_root: fs_root.map(Path::to_path_buf),
+        package_user: None,
+    }
+}
+
+async fn run_dpkg_query(
+    format: &str,
+    package_names: &[&str],
+    fs_root: Option<&Path>,
+    budget: Duration,
+) -> anyhow::Result<std::process::Output> {
+    let (program, mut args) = dpkg_query_program(fs_root);
+    args.push("-W".to_string());
+    args.push(format!("-f={format}"));
+    args.push("--".to_string());
+    args.extend(package_names.iter().map(|name| (*name).to_string()));
+    let mut command = Command::new(&program);
+    af_runner::probe_metadata::configure_sandboxed_tokio_command(
+        &mut command,
+        &program,
+        &args,
+        &dpkg_sandbox_spec(fs_root),
+    )
+    .map_err(|e| anyhow::anyhow!("probe sandbox validation failed: {}", e))?;
+    command.args(&args);
+    update_probe_output(command, budget).await
+}
+
+/// One package's state as `dpkg` reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::workers) struct DpkgEntry {
+    pub(in crate::workers) status: String,
+    pub(in crate::workers) version: String,
+}
+
+impl DpkgEntry {
+    /// The version, if `dpkg` holds the package installed. The rules are the
+    /// ones the single-package query applies.
+    pub(in crate::workers) fn installed_version(&self) -> Option<String> {
+        let line = format!("{} {}", self.status, self.version);
+        af_release::lifecycle::parse_installed_dpkg_status_version(&line).map(str::to_string)
+    }
+}
+
+/// Reads `package<TAB>status<TAB>version` lines. Lines in another shape are
+/// ignored, and so is a package reported more than once (one per architecture):
+/// the single-package query decides those.
+fn parse_dpkg_batch(stdout: &str) -> HashMap<String, DpkgEntry> {
+    let mut entries = HashMap::new();
+    let mut repeated = HashSet::new();
+    for line in stdout.lines() {
+        let mut fields = line.split('\t');
+        let (Some(name), Some(status), Some(version), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let entry = DpkgEntry {
+            status: status.to_string(),
+            version: version.to_string(),
+        };
+        if entries.insert(name.to_string(), entry).is_some() {
+            repeated.insert(name.to_string());
+        }
+    }
+    entries.retain(|name, _| !repeated.contains(name));
+    entries
+}
+
+const DPKG_BATCH_SIZE: usize = 128;
+
+/// Asks `dpkg` about many packages with one process per [`DPKG_BATCH_SIZE`]
+/// names. A package missing from the result has not been answered: callers
+/// must query it alone, which also yields the exact error for that package.
+pub(in crate::workers) async fn batch_query_dpkg_versions(
+    package_names: &[String],
+    fs_root: Option<&Path>,
+    budget: Duration,
+) -> HashMap<String, DpkgEntry> {
+    let names: std::collections::BTreeSet<&str> = package_names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| is_valid_debian_package_name(name))
+        .collect();
+    let names: Vec<&str> = names.into_iter().collect();
+    let deadline = Instant::now() + budget;
+    let mut entries = HashMap::new();
+    for chunk in names.chunks(DPKG_BATCH_SIZE) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let format = "${Package}\t${db:Status-Status}\t${Version}\n";
+        match run_dpkg_query(format, chunk, fs_root, remaining).await {
+            // dpkg-query exits 1 when any name is unknown, yet still reports the
+            // rest, so the exit status says nothing about the lines it printed.
+            Ok(output) => {
+                let mut found = parse_dpkg_batch(&String::from_utf8_lossy(&output.stdout));
+                found.retain(|name, _| chunk.binary_search(&name.as_str()).is_ok());
+                entries.extend(found);
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "batched dpkg query failed; querying packages individually");
+            }
+        }
+    }
+    entries
+}
+
+/// The `dpkg` package whose version answers for `pkg`, if its installed version
+/// comes from `dpkg` at all.
+pub(in crate::workers) fn dpkg_package_for_installed_probe(pkg: &Package) -> Option<&str> {
+    let (update_source, apt_package) = if pkg.active_channel_spec.is_some() {
+        (pkg.update_source.as_str(), pkg.update_package.as_str())
+    } else {
+        effective_update_source_and_apt_package(pkg)
+    };
+    if !matches!(update_source, "apt" | "apt_remote" | "grafana") {
+        return None;
+    }
+    let name = if apt_package.is_empty() {
+        pkg.name.as_str()
+    } else {
+        apt_package
+    };
+    is_valid_debian_package_name(name).then_some(name)
+}
+
 pub async fn run_live_version_command(pkg: &Package, budget: Duration) -> anyhow::Result<String> {
+    run_live_version_command_with(pkg, budget, &HashMap::new()).await
+}
+
+/// [`run_live_version_command`], answered from `dpkg` when it already holds the
+/// package.
+pub(in crate::workers) async fn run_live_version_command_with(
+    pkg: &Package,
+    budget: Duration,
+    dpkg: &HashMap<String, DpkgEntry>,
+) -> anyhow::Result<String> {
     if let Some(git_res) = probe_live_git_version(pkg, budget).await {
         return git_res;
     }
@@ -824,32 +1028,19 @@ pub async fn run_live_version_command(pkg: &Package, budget: Duration) -> anyhow
         if dpkg_pkg.is_empty() {
             anyhow::bail!("no apt package configured for {}", pkg.name);
         }
-        let dpkg_prog = resolve_probe_program("dpkg-query", fs_root.as_deref());
-        let mut command = Command::new(&dpkg_prog);
-        let mut dpkg_args: Vec<String> = Vec::new();
-        if let Some(ref root) = fs_root {
-            let dpkg_dir = root.join("var/lib/dpkg");
-            if dpkg_dir.exists() {
-                dpkg_args.push(format!("--admindir={}", dpkg_dir.display()));
-            }
+        if !is_valid_debian_package_name(dpkg_pkg) {
+            anyhow::bail!("invalid apt package name configured for {}", pkg.name);
         }
-        dpkg_args.push("-W".to_string());
-        dpkg_args.push("-f=${db:Status-Status} ${Version}\n".to_string());
-        dpkg_args.push(dpkg_pkg.to_string());
-        let sandbox_spec = af_runner::probe_metadata::ProbeSandboxSpec {
-            drop_to_path_owner: false,
-            fs_root: fs_root.clone(),
-            package_user: None,
-        };
-        af_runner::probe_metadata::configure_sandboxed_tokio_command(
-            &mut command,
-            &dpkg_prog,
-            &dpkg_args,
-            &sandbox_spec,
+        if let Some(version) = dpkg.get(dpkg_pkg).and_then(DpkgEntry::installed_version) {
+            return Ok(version);
+        }
+        let out = run_dpkg_query(
+            "${db:Status-Status} ${Version}\n",
+            &[dpkg_pkg],
+            fs_root.as_deref(),
+            budget,
         )
-        .map_err(|e| anyhow::anyhow!("probe sandbox validation failed: {}", e))?;
-        command.args(&dpkg_args);
-        let out = update_probe_output(command, budget).await?;
+        .await?;
 
         if !out.status.success() {
             anyhow::bail!(
@@ -993,6 +1184,13 @@ pub async fn run_live_version_command(pkg: &Package, budget: Duration) -> anyhow
 }
 
 pub(in crate::workers) async fn detect_installed_version(pkg: &Package) -> anyhow::Result<String> {
+    detect_installed_version_with(pkg, &HashMap::new()).await
+}
+
+pub(in crate::workers) async fn detect_installed_version_with(
+    pkg: &Package,
+    dpkg: &HashMap<String, DpkgEntry>,
+) -> anyhow::Result<String> {
     if matches!(
         pkg.name.as_str(),
         "sonarr"
@@ -1013,7 +1211,7 @@ pub(in crate::workers) async fn detect_installed_version(pkg: &Package) -> anyho
         )
         .await;
     }
-    match probe_installed_package_version_strict(pkg).await {
+    match probe_installed_package_version_strict_with(pkg, dpkg).await {
         Ok(ver) => Ok(ver),
         Err(err)
             if pkg.version_command.is_empty()
@@ -1022,7 +1220,7 @@ pub(in crate::workers) async fn detect_installed_version(pkg: &Package) -> anyho
                     .to_string()
                     .contains("no installed version probe configured") =>
         {
-            run_live_version_command(pkg, Duration::from_secs(10)).await
+            run_live_version_command_with(pkg, Duration::from_secs(10), dpkg).await
         }
         Err(err) => Err(err),
     }
@@ -1206,5 +1404,222 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row_after.stable_floor.as_deref(), Some("2.1.0"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod dpkg_batch_tests {
+    use super::*;
+    use crate::inventory_regressions::{isolated, Fixture};
+
+    const MODULE: &str = "workers::package_updates::probe_runner::dpkg_batch_tests";
+
+    fn installed(version: &str) -> DpkgEntry {
+        DpkgEntry {
+            status: "installed".into(),
+            version: version.into(),
+        }
+    }
+
+    fn apt_package(name: &str) -> Package {
+        Package {
+            name: name.into(),
+            update_source: "apt".into(),
+            update_package: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Installs a `dpkg-query` that logs each call and then runs `body` with
+    /// the requested names in `"$@"` and the format in `$format`.
+    fn dpkg_shim(fixture: &Fixture, body: &str) {
+        fixture.command(
+            "dpkg-query",
+            &format!(
+                "echo \"$*\" >> '{}'\nwhile [ \"$1\" != -- ]; do case \"$1\" in -f=*) format=$1;; esac; shift; done\nshift\n{body}\n",
+                fixture.root.join("dpkg-calls").display()
+            ),
+        );
+    }
+
+    fn dpkg_calls(fixture: &Fixture) -> Vec<String> {
+        std::fs::read_to_string(fixture.root.join("dpkg-calls"))
+            .unwrap_or_default()
+            .split("-W ")
+            .skip(1)
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn batch_output_distinguishes_every_dpkg_state() {
+        // A held package keeps the status word `installed`; the hold is a
+        // separate field (`db:Status-Want`) that the query does not print.
+        let entries = parse_dpkg_batch(
+            "plain\tinstalled\t1.2.3-1\n\
+             held\tinstalled\t2:4.0~rc1+ds-2\n\
+             removed\tconfig-files\t1.0-1\n\
+             never\tnot-installed\t\n\
+             broken\thalf-configured\t3.0\n\
+             odd\tinstalled\tnot a version\n\
+             multiarch\tinstalled\t1.0\n\
+             multiarch\tinstalled\t1.0\n\
+             installed 9.9.9\n\
+             too\tmany\tfields\there\n\
+             \n",
+        );
+        let version = |name: &str| entries.get(name).and_then(DpkgEntry::installed_version);
+        assert_eq!(version("plain").as_deref(), Some("1.2.3-1"));
+        assert_eq!(version("held").as_deref(), Some("2:4.0~rc1+ds-2"));
+        for name in ["removed", "never", "broken", "odd"] {
+            assert!(entries.contains_key(name), "{name} was reported");
+            assert_eq!(version(name), None, "{name} is not installed");
+        }
+        assert!(!entries.contains_key("multiarch"), "ambiguous");
+        assert_eq!(entries.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn batch_uses_partial_output_from_a_failing_query_and_skips_invalid_names() {
+        if !isolated(&format!(
+            "{MODULE}::batch_uses_partial_output_from_a_failing_query_and_skips_invalid_names"
+        )) {
+            return;
+        }
+        let fixture = Fixture::new();
+        dpkg_shim(
+            &fixture,
+            "for name; do case $name in absent) ;; *) printf '%s\\tinstalled\\t1.0-1\\n' \"$name\";; esac; done\nprintf 'unrequested\\tinstalled\\t6.6\\n'\necho 'no packages found matching absent' >&2; exit 1",
+        );
+        let names = [
+            "alpha",
+            "absent",
+            "bravo",
+            "alpha",
+            "--showformat=x",
+            "-W",
+            "../evil",
+            ";id",
+            "two words",
+            "",
+        ]
+        .map(String::from);
+        let entries =
+            batch_query_dpkg_versions(&names, Some(&fixture.root), Duration::from_secs(5)).await;
+        assert_eq!(
+            entries,
+            HashMap::from([
+                ("alpha".to_string(), installed("1.0-1")),
+                ("bravo".to_string(), installed("1.0-1")),
+            ])
+        );
+        let calls = dpkg_calls(&fixture);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].trim_end().ends_with("-- absent alpha bravo"),
+            "{calls:?}"
+        );
+
+        // 300 names fit in three processes, and an answered package needs none.
+        let many: Vec<String> = (0..300).map(|n| format!("pkg{n}")).collect();
+        let entries =
+            batch_query_dpkg_versions(&many, Some(&fixture.root), Duration::from_secs(10)).await;
+        assert_eq!(entries.len(), 300);
+        assert_eq!(dpkg_calls(&fixture).len(), 4);
+        let version =
+            run_live_version_command_with(&apt_package("pkg7"), Duration::from_secs(5), &entries)
+                .await
+                .unwrap();
+        assert_eq!(version, "1.0-1");
+        assert_eq!(dpkg_calls(&fixture).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn unanswered_packages_fall_back_to_their_own_query() {
+        if !isolated(&format!(
+            "{MODULE}::unanswered_packages_fall_back_to_their_own_query"
+        )) {
+            return;
+        }
+        let fixture = Fixture::new();
+        let budget = Duration::from_secs(5);
+        let names = ["demo".to_string()];
+
+        // Ignores the requested format.
+        dpkg_shim(&fixture, "echo 'installed 1.2.3-1'");
+        let entries = batch_query_dpkg_versions(&names, Some(&fixture.root), budget).await;
+        assert!(entries.is_empty(), "{entries:?}");
+        let version = run_live_version_command_with(&apt_package("demo"), budget, &entries)
+            .await
+            .unwrap();
+        assert_eq!(version, "1.2.3-1");
+
+        // Reports a removed package: the error is the single query's own.
+        dpkg_shim(
+            &fixture,
+            "case \"$format\" in *Package*) printf 'demo\\tconfig-files\\t1.0\\n';; *) echo 'config-files 1.0';; esac",
+        );
+        let entries = batch_query_dpkg_versions(&names, Some(&fixture.root), budget).await;
+        assert_eq!(entries["demo"].installed_version(), None);
+        let batched = run_live_version_command_with(&apt_package("demo"), budget, &entries)
+            .await
+            .unwrap_err();
+        let single = run_live_version_command(&apt_package("demo"), budget)
+            .await
+            .unwrap_err();
+        assert_eq!(batched.to_string(), single.to_string());
+        assert!(single.to_string().contains("not in installed dpkg state"));
+
+        // Never answers: the batch gives up within its budget.
+        dpkg_shim(&fixture, "exec sleep 30");
+        let started = Instant::now();
+        let entries =
+            batch_query_dpkg_versions(&names, Some(&fixture.root), Duration::from_millis(200))
+                .await;
+        assert!(entries.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let hostile = Package {
+            update_package: "--showformat=x".into(),
+            ..apt_package("demo")
+        };
+        let calls = dpkg_calls(&fixture).len();
+        assert!(run_live_version_command(&hostile, budget).await.is_err());
+        assert_eq!(dpkg_calls(&fixture).len(), calls);
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn bench_2b_dpkg_batch() {
+        if !crate::catalog::cache_tests::isolated(&format!("{MODULE}::bench_2b_dpkg_batch")) {
+            return;
+        }
+        let fixture = Fixture::new();
+        dpkg_shim(
+            &fixture,
+            "case \"$format\" in *Package*) for name; do printf '%s\\tinstalled\\t1.0-1\\n' \"$name\"; done;; *) echo 'installed 1.0-1';; esac",
+        );
+        let names: Vec<String> = (0..40).map(|n| format!("bench-pkg{n}")).collect();
+        let budget = Duration::from_secs(10);
+
+        let started = Instant::now();
+        for name in &names {
+            let version = run_live_version_command(&apt_package(name), budget).await;
+            assert_eq!(version.unwrap(), "1.0-1");
+        }
+        let before = started.elapsed();
+
+        let started = Instant::now();
+        let entries = batch_query_dpkg_versions(&names, Some(&fixture.root), budget).await;
+        for name in &names {
+            let version = run_live_version_command_with(&apt_package(name), budget, &entries).await;
+            assert_eq!(version.unwrap(), "1.0-1");
+        }
+        let after = started.elapsed();
+        assert_eq!(dpkg_calls(&fixture).len(), 41);
+        println!(
+            "bench_2b dpkg versions of 40 packages: BEFORE {before:?} AFTER {after:?} ratio {:.1}x",
+            before.as_secs_f64() / after.as_secs_f64()
+        );
     }
 }

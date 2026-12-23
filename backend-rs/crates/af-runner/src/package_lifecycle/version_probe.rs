@@ -27,6 +27,100 @@ pub enum LiveRuntimeProbeOutcome {
 
 pub use LiveRuntimeProbeOutcome::Verified as Confirmed;
 
+/// Debian Policy 5.6.1 package names (lowercase alphanumerics plus `+-.`,
+/// starting with an alphanumeric, at most 128 bytes). Anything else, such as an
+/// option, a path or a glob, must never reach `dpkg-query`.
+pub(super) fn is_valid_debian_package_name(name: &str) -> bool {
+    crate::SAFE_APT_PKG_NAME.is_match(name)
+}
+
+fn dpkg_query_program(env_cfg: &crate::PackageExecutionEnv) -> String {
+    if let Some(root) = &env_cfg.fs_root {
+        return [
+            "usr/bin/dpkg-query",
+            "usr/local/bin/dpkg-query",
+            "bin/dpkg-query",
+        ]
+        .into_iter()
+        .map(|rel| root.join(rel))
+        .find(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dpkg-query".to_string());
+    }
+    if Path::new("/usr/bin/dpkg-query").exists() {
+        "/usr/bin/dpkg-query".to_string()
+    } else {
+        "dpkg-query".to_string()
+    }
+}
+
+enum DpkgQueryError {
+    /// The name or the sandbox check failed, so nothing was executed.
+    Refused(String),
+    Failed(String),
+}
+
+/// Runs a sandboxed, bounded `dpkg-query -W` for one validated package name.
+fn run_dpkg_query(
+    apt_pkg: &str,
+    format: &str,
+    package_id: &str,
+    env_cfg: &crate::PackageExecutionEnv,
+) -> Result<std::process::Output, DpkgQueryError> {
+    if !is_valid_debian_package_name(apt_pkg) {
+        return Err(DpkgQueryError::Refused(format!(
+            "Refused dpkg-query probe for invalid Debian package name {apt_pkg:?}"
+        )));
+    }
+    let program = dpkg_query_program(env_cfg);
+    let mut args: Vec<String> = Vec::with_capacity(5);
+    if let Some(root) = &env_cfg.fs_root {
+        let dpkg_dir = root.join("var/lib/dpkg");
+        if dpkg_dir.exists() {
+            args.push(format!("--admindir={}", dpkg_dir.display()));
+        }
+    }
+    args.extend(["-W", format, "--", apt_pkg].map(String::from));
+
+    let mut cmd = std::process::Command::new(&program);
+    crate::probe_metadata::configure_sandboxed_std_command(
+        &mut cmd,
+        Path::new(&program),
+        &args,
+        &crate::probe_metadata::ProbeSandboxSpec {
+            drop_to_path_owner: true,
+            fs_root: env_cfg.fs_root.clone(),
+            package_user: Some(package_id.to_string()),
+        },
+    )
+    .map_err(|err| {
+        DpkgQueryError::Refused(format!(
+            "Refused unsafe dpkg-query probe for '{apt_pkg}': {err}"
+        ))
+    })?;
+    cmd.args(&args);
+    run_bounded_probe_command(&mut cmd, Duration::from_secs(5)).map_err(|err| {
+        DpkgQueryError::Failed(format!(
+            "Package '{package_id}' failed to execute dpkg-query for '{apt_pkg}': {err}"
+        ))
+    })
+}
+
+/// Whether dpkg reports `apt_pkg` as installed (or installed and held).
+fn dpkg_reports_installed(
+    apt_pkg: &str,
+    package_id: &str,
+    env_cfg: &crate::PackageExecutionEnv,
+) -> bool {
+    run_dpkg_query(apt_pkg, "-f=${Status}\n", package_id, env_cfg).is_ok_and(|output| {
+        output.status.success()
+            && matches!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "install ok installed" | "hold ok installed"
+            )
+    })
+}
+
 pub fn has_prerelease_or_build(token: &str) -> bool {
     if let Some(pos) = token.find(['-', '+']) {
         token[pos + 1..]
@@ -278,22 +372,6 @@ pub fn probe_live_runtime_version_for_package(
         fs_root: env_cfg.fs_root.clone(),
         package_user: Some(package_id.to_string()),
     };
-    let dpkg_prog = if let Some(root) = &env_cfg.fs_root {
-        [
-            "usr/bin/dpkg-query",
-            "usr/local/bin/dpkg-query",
-            "bin/dpkg-query",
-        ]
-        .into_iter()
-        .map(|rel| root.join(rel))
-        .find(|p| p.exists())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "dpkg-query".to_string())
-    } else if Path::new("/usr/bin/dpkg-query").exists() {
-        "/usr/bin/dpkg-query".to_string()
-    } else {
-        "dpkg-query".to_string()
-    };
 
     let is_cat_receipt = pkg.version_command.len() == 2
         && pkg.version_command[0] == "cat"
@@ -305,31 +383,12 @@ pub fn probe_live_runtime_version_for_package(
         } else {
             package_id
         };
-        let mut dpkg_args: Vec<String> = Vec::new();
-        if let Some(root) = &env_cfg.fs_root {
-            let dpkg_dir = root.join("var/lib/dpkg");
-            if dpkg_dir.exists() {
-                dpkg_args.push(format!("--admindir={}", dpkg_dir.display()));
-            }
-        }
-        dpkg_args.push("-W".to_string());
-        dpkg_args.push("-f=${db:Status-Status} ${Version}\n".to_string());
-        dpkg_args.push(apt_pkg.to_string());
-
-        let mut cmd = std::process::Command::new(&dpkg_prog);
-        if let Err(err) = crate::probe_metadata::configure_sandboxed_std_command(
-            &mut cmd,
-            Path::new(&dpkg_prog),
-            &dpkg_args,
-            &fallback_sandbox_spec,
+        let dpkg_outcome = match run_dpkg_query(
+            apt_pkg,
+            "-f=${db:Status-Status} ${Version}\n",
+            package_id,
+            env_cfg,
         ) {
-            return LiveRuntimeProbeOutcome::Failed(format!(
-                "Refused unsafe dpkg-query probe for '{}': {}",
-                apt_pkg, err
-            ));
-        }
-        cmd.args(&dpkg_args);
-        let dpkg_outcome = match run_bounded_probe_command(&mut cmd, Duration::from_secs(5)) {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if let Some(ver) =
@@ -349,10 +408,8 @@ pub fn probe_live_runtime_version_for_package(
                 "Package '{}' APT dpkg-query for '{}' exited with status: {}",
                 package_id, apt_pkg, output.status
             )),
-            Err(e) => LiveRuntimeProbeOutcome::Failed(format!(
-                "Package '{}' failed to execute dpkg-query for '{}': {}",
-                package_id, apt_pkg, e
-            )),
+            Err(DpkgQueryError::Refused(e)) => return LiveRuntimeProbeOutcome::Failed(e),
+            Err(DpkgQueryError::Failed(e)) => LiveRuntimeProbeOutcome::Failed(e),
         };
         if matches!(dpkg_outcome, LiveRuntimeProbeOutcome::Verified(_))
             || is_apt
@@ -518,42 +575,20 @@ pub fn probe_live_runtime_version_for_package(
     }
 
     // 3. Binary or dpkg version (non-APT packages such as local .deb installs)
-    let mut pkg_names = Vec::new();
-    if !pkg.update_package.is_empty() {
-        pkg_names.push(pkg.update_package.clone());
+    let mut dpkg_names: Vec<&str> = Vec::new();
+    for name in [&pkg.update_package, &pkg.name, &pkg.service_name] {
+        if is_valid_debian_package_name(name) && !dpkg_names.contains(&name.as_str()) {
+            dpkg_names.push(name);
+        }
     }
-    pkg_names.push(package_id.to_string());
-    pkg_names.push(pkg.name.clone());
-    pkg_names.push(pkg.service_name.clone());
 
-    for name in &pkg_names {
-        if name.is_empty() {
-            continue;
-        }
-        let mut dpkg_args: Vec<String> = Vec::new();
-        if let Some(root) = &env_cfg.fs_root {
-            let dpkg_dir = root.join("var/lib/dpkg");
-            if dpkg_dir.exists() {
-                dpkg_args.push(format!("--admindir={}", dpkg_dir.display()));
-            }
-        }
-        dpkg_args.push("-W".to_string());
-        dpkg_args.push("-f=${db:Status-Status} ${Version}\n".to_string());
-        dpkg_args.push(name.clone());
-
-        let mut cmd = std::process::Command::new(&dpkg_prog);
-        if crate::probe_metadata::configure_sandboxed_std_command(
-            &mut cmd,
-            Path::new(&dpkg_prog),
-            &dpkg_args,
-            &fallback_sandbox_spec,
-        )
-        .is_err()
-        {
-            continue;
-        }
-        cmd.args(&dpkg_args);
-        if let Ok(output) = run_bounded_probe_command(&mut cmd, Duration::from_secs(5)) {
+    for name in dpkg_names {
+        if let Ok(output) = run_dpkg_query(
+            name,
+            "-f=${db:Status-Status} ${Version}\n",
+            package_id,
+            env_cfg,
+        ) {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if let Some(ver) =
@@ -1321,26 +1356,14 @@ pub fn has_independent_runtime_evidence(
             "apt" | "apt_remote" | "grafana"
         ) || (!non_apt_package_field && !pkg.update_package.is_empty())
         {
+            // Both names come from the catalog entry, never from the caller.
             let apt_name = if !pkg.update_package.is_empty() {
                 &pkg.update_package
             } else {
-                package_id
+                &pkg.name
             };
-            let mut cmd = std::process::Command::new("dpkg-query");
-            if let Some(root) = &env_cfg.fs_root {
-                let dpkg_dir = root.join("var/lib/dpkg");
-                if dpkg_dir.exists() {
-                    cmd.arg(format!("--admindir={}", dpkg_dir.display()));
-                }
-            }
-            cmd.args(["-W", "-f=${Status}\n", apt_name]);
-            if let Ok(output) = run_bounded_probe_command(&mut cmd, Duration::from_secs(5)) {
-                if output.status.success() {
-                    let out = String::from_utf8_lossy(&output.stdout);
-                    if matches!(out.trim(), "install ok installed" | "hold ok installed") {
-                        return true;
-                    }
-                }
+            if dpkg_reports_installed(apt_name, &pkg.name, env_cfg) {
+                return true;
             }
         }
     }
@@ -1593,5 +1616,175 @@ where
                 None
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod dpkg_query_tests {
+    use super::*;
+    use std::{env, fs, os::unix::fs::PermissionsExt};
+
+    const HOSTILE_NAMES: [&str; 13] = [
+        "--showformat=${Conffiles}",
+        "--admindir=/tmp/evil",
+        "-W",
+        "../evil",
+        "/etc/passwd",
+        ";id",
+        "$(id)",
+        "two words",
+        "line\nbreak",
+        "jelly*",
+        "jellyfin:amd64",
+        "",
+        " ",
+    ];
+
+    struct Fixture {
+        root: PathBuf,
+        env_cfg: crate::PackageExecutionEnv,
+    }
+
+    impl Fixture {
+        /// A `dpkg-query` that records its arguments, one per line, and reports
+        /// every package as installed at 1.2.3-1.
+        fn new() -> Self {
+            let root = env::temp_dir().join(format!("af-dpkg-query-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(root.join("usr/bin")).unwrap();
+            let shim = root.join("usr/bin/dpkg-query");
+            fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \"$*\" in *'${{Status}}'*) echo 'install ok installed';; *) echo 'installed 1.2.3-1';; esac\n",
+                    root.join("calls").display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            let env_cfg = crate::PackageExecutionEnv {
+                fs_root: Some(root.clone()),
+                ..Default::default()
+            };
+            Self { root, env_cfg }
+        }
+
+        fn calls(&self) -> String {
+            fs::read_to_string(self.root.join("calls")).unwrap_or_default()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn apt_package(update_package: &str) -> af_models::Package {
+        af_models::Package {
+            name: "demo".into(),
+            update_source: "apt".into(),
+            update_package: update_package.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn debian_package_names_are_validated_strictly() {
+        for name in HOSTILE_NAMES {
+            assert!(!is_valid_debian_package_name(name), "accepted {name:?}");
+        }
+        assert!(!is_valid_debian_package_name("Jellyfin"));
+        assert!(!is_valid_debian_package_name(&"a".repeat(129)));
+        for name in ["jellyfin", "libstdc++6", "g++", "7zip", "python3.13-venv"] {
+            assert!(is_valid_debian_package_name(name), "rejected {name:?}");
+        }
+    }
+
+    #[test]
+    fn hostile_names_never_reach_dpkg_query() {
+        let _env = crate::ENV_TEST_MUTEX.blocking_lock();
+        let fixture = Fixture::new();
+        for name in HOSTILE_NAMES {
+            assert!(matches!(
+                run_dpkg_query(name, "-f=${Status}\n", "demo", &fixture.env_cfg),
+                Err(DpkgQueryError::Refused(_))
+            ));
+            assert!(!dpkg_reports_installed(name, "demo", &fixture.env_cfg));
+            // A blank update_package means "use the catalog name" instead.
+            if !name.trim().is_empty() {
+                assert!(matches!(
+                    probe_live_runtime_version_for_package(&apt_package(name), &fixture.env_cfg),
+                    LiveRuntimeProbeOutcome::Failed(_)
+                ));
+            }
+        }
+        assert_eq!(fixture.calls(), "", "dpkg-query was executed");
+    }
+
+    #[test]
+    fn valid_names_are_queried_after_an_option_terminator() {
+        let _env = crate::ENV_TEST_MUTEX.blocking_lock();
+        let fixture = Fixture::new();
+        assert!(dpkg_reports_installed(
+            "libstdc++6",
+            "demo",
+            &fixture.env_cfg
+        ));
+        assert_eq!(fixture.calls(), "-W\n-f=${Status}\n\n--\nlibstdc++6\n");
+        assert_eq!(
+            probe_live_runtime_version_for_package(&apt_package("demo-server"), &fixture.env_cfg),
+            LiveRuntimeProbeOutcome::Verified("1.2.3-1".into())
+        );
+        assert!(fixture.calls().ends_with("\n--\ndemo-server\n"));
+    }
+
+    #[test]
+    fn runtime_evidence_queries_the_catalog_name_not_the_requested_one() {
+        const NAME: &str = "package_lifecycle::version_probe::dpkg_query_tests::runtime_evidence_queries_the_catalog_name_not_the_requested_one";
+        if env::var("AF_DPKG_QUERY_CHILD").as_deref() != Ok(NAME) {
+            assert!(std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("AF_DPKG_QUERY_CHILD", NAME)
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let fixture = Fixture::new();
+        let write_config = |update_package: &str| {
+            for (variable, file, content) in [
+                (
+                    "AETHERFLOW_PACKAGES_CONFIG",
+                    "packages.json",
+                    serde_json::json!([{
+                        "name": "demo", "label": "Demo", "description": "d",
+                        "lock_file": "/install/.demo.lock", "category": "test"
+                    }]),
+                ),
+                (
+                    "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+                    "automation.json",
+                    serde_json::json!({"demo": {
+                        "update_source": "apt", "update_package": update_package
+                    }}),
+                ),
+            ] {
+                let path = fixture.root.join(file);
+                fs::write(&path, content.to_string()).unwrap();
+                env::set_var(variable, path);
+            }
+        };
+
+        write_config("--showformat=x");
+        assert!(!has_independent_runtime_evidence("demo", &fixture.env_cfg));
+        assert!(!has_independent_runtime_evidence(
+            "--showformat=x",
+            &fixture.env_cfg
+        ));
+        assert_eq!(fixture.calls(), "", "dpkg-query was executed");
+
+        write_config("demo-server");
+        assert!(has_independent_runtime_evidence("demo", &fixture.env_cfg));
+        assert_eq!(fixture.calls(), "-W\n-f=${Status}\n\n--\ndemo-server\n");
     }
 }

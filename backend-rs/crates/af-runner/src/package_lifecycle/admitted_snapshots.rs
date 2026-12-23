@@ -9,11 +9,14 @@ use af_models::{Package, PackageRunnerRequest};
 use af_release::lifecycle;
 use anyhow::{Context, Result};
 use futures::StreamExt;
+use once_cell::sync::Lazy;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{Arc, RwLock},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::mpsc;
 
@@ -45,24 +48,23 @@ pub fn package_service_units(package: &str) -> Result<Vec<String>> {
     )
 }
 
+/// The first non-empty of `AETHERFLOW_<NAME>` and its `AF_<NAME>` alias.
+fn explicit_catalog_path(variable: &str) -> Option<PathBuf> {
+    let alias = variable
+        .strip_prefix("AETHERFLOW_")
+        .map(|short| format!("AF_{short}"));
+    [Some(variable.to_string()), alias]
+        .into_iter()
+        .flatten()
+        .filter_map(|name| std::env::var(name).ok())
+        .map(|path| path.trim().to_string())
+        .find(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
 fn catalog_source(variable: &str, filename: &str, embedded: &str) -> Result<String> {
-    let mut env_paths = Vec::new();
-    if let Ok(path) = std::env::var(variable) {
-        env_paths.push(path);
-    }
-    if let Some(short_var) = variable.strip_prefix("AETHERFLOW_") {
-        let alt = format!("AF_{}", short_var);
-        if let Ok(path) = std::env::var(&alt) {
-            env_paths.push(path);
-        }
-    }
-    for path in env_paths {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return Ok(crate::open_and_read_regular_config(std::path::Path::new(
-                trimmed,
-            ))?);
-        }
+    if let Some(path) = explicit_catalog_path(variable) {
+        return Ok(crate::open_and_read_regular_config(&path)?);
     }
     for path in crate::canonical_config_candidates(filename) {
         match crate::open_and_read_regular_config(&path) {
@@ -72,6 +74,199 @@ fn catalog_source(variable: &str, filename: &str, embedded: &str) -> Result<Stri
         }
     }
     Ok(embedded.into())
+}
+
+/// Minimum age of a config file's last change before its parse may be reused.
+/// Kernel timestamps advance in ticks, so a rewrite inside the tick of the
+/// previous one can leave every timestamp unchanged.
+const CATALOG_SETTLE_AGE: Duration = Duration::from_millis(100);
+/// Settle age for filesystems that only store whole-second timestamps.
+const CATALOG_SETTLE_AGE_COARSE: Duration = Duration::from_secs(2);
+
+/// `lstat` identity of one component of a config path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathIdentity {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    /// `(len, mtime, mtime_nsec, ctime, ctime_nsec)`, omitted for directories
+    /// because sibling files change those.
+    content: Option<(u64, i64, i64, i64, i64)>,
+}
+
+impl PathIdentity {
+    /// Returns the `errno` when the component cannot be inspected, so a missing
+    /// candidate that appears (or becomes unreadable) counts as a change.
+    fn observe(path: &Path) -> Result<Self, Option<i32>> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).map_err(|error| error.raw_os_error())?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+            uid: meta.uid(),
+            gid: meta.gid(),
+            content: (!meta.is_dir()).then(|| {
+                (
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                )
+            }),
+        })
+    }
+
+    fn is_settled(&self, now: SystemTime) -> bool {
+        let Some((_, _, _, ctime, ctime_nsec)) = self.content else {
+            return true;
+        };
+        let (Ok(secs), Ok(nanos)) = (u64::try_from(ctime), u32::try_from(ctime_nsec)) else {
+            return false;
+        };
+        let required = if nanos == 0 {
+            CATALOG_SETTLE_AGE_COARSE
+        } else {
+            CATALOG_SETTLE_AGE
+        };
+        now.duration_since(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
+            .is_ok_and(|age| age >= required)
+    }
+}
+
+/// Everything the catalog load depends on: the config paths selected by the
+/// environment, and the identity of each path and its ancestors.
+struct CatalogFingerprint {
+    sources: [Vec<PathBuf>; 2],
+    identities: Vec<(PathBuf, Result<PathIdentity, Option<i32>>)>,
+}
+
+impl CatalogFingerprint {
+    fn current_sources() -> [Vec<PathBuf>; 2] {
+        [
+            ("AETHERFLOW_PACKAGES_CONFIG", "packages.json"),
+            (
+                "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+                "package_automation.json",
+            ),
+        ]
+        .map(
+            |(variable, filename)| match explicit_catalog_path(variable) {
+                Some(explicit) => vec![explicit],
+                None => crate::canonical_config_candidates(filename),
+            },
+        )
+    }
+
+    fn observe() -> Self {
+        let sources = Self::current_sources();
+        let mut identities: Vec<(PathBuf, Result<PathIdentity, Option<i32>>)> = Vec::new();
+        for source in sources.iter().flatten() {
+            let mut components: Vec<&Path> = source
+                .ancestors()
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect();
+            components.reverse();
+            for component in components {
+                let known = identities.iter().find(|(path, _)| path == component);
+                let missing = match known {
+                    Some((_, identity)) => identity.is_err(),
+                    None => {
+                        let identity = PathIdentity::observe(component);
+                        let missing = identity.is_err();
+                        identities.push((component.to_path_buf(), identity));
+                        missing
+                    }
+                };
+                if missing {
+                    break;
+                }
+            }
+        }
+        Self {
+            sources,
+            identities,
+        }
+    }
+
+    /// Re-reads the environment and every recorded `lstat`. A symlink swapped
+    /// in for a config file or directory changes its identity, so the caller
+    /// goes back to `open_and_read_regular_config`, which rejects it.
+    fn is_current(&self) -> bool {
+        self.sources == Self::current_sources()
+            && self
+                .identities
+                .iter()
+                .all(|(path, identity)| PathIdentity::observe(path) == *identity)
+    }
+
+    fn is_settled(&self, now: SystemTime) -> bool {
+        self.identities
+            .iter()
+            .filter_map(|(_, identity)| identity.as_ref().ok())
+            .all(|identity| identity.is_settled(now))
+    }
+}
+
+struct CachedCatalog {
+    fingerprint: CatalogFingerprint,
+    packages: Vec<Package>,
+    by_name: HashMap<String, usize>,
+}
+
+static CATALOG_CACHE: Lazy<RwLock<Option<Arc<CachedCatalog>>>> = Lazy::new(|| RwLock::new(None));
+
+fn load_catalog(fingerprint: CatalogFingerprint) -> Result<CachedCatalog> {
+    let mut packages: Vec<Package> = serde_json::from_str(&catalog_source(
+        "AETHERFLOW_PACKAGES_CONFIG",
+        "packages.json",
+        crate::EMBEDDED_PACKAGES_JSON,
+    )?)?;
+    let automation: HashMap<String, af_models::PackageAutomation> =
+        serde_json::from_str(&catalog_source(
+            "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+            "package_automation.json",
+            crate::EMBEDDED_AUTOMATION_JSON,
+        )?)?;
+    let mut names = std::collections::HashSet::new();
+    let mut by_name = HashMap::with_capacity(packages.len());
+    for (index, package) in packages.iter_mut().enumerate() {
+        anyhow::ensure!(
+            !package.name.trim().is_empty() && names.insert(package.name.to_ascii_lowercase()),
+            "Package catalog has duplicate or empty identities"
+        );
+        by_name.insert(package.name.clone(), index);
+        if let Some(automation) = automation.get(&package.name) {
+            af_models::merge_package_automation(package, automation);
+        }
+    }
+    Ok(CachedCatalog {
+        fingerprint,
+        packages,
+        by_name,
+    })
+}
+
+/// The validated catalog with automation merged, before any scoped update
+/// channel. The parse is reused until an input in [`CatalogFingerprint`]
+/// changes; failed loads are never cached.
+fn shared_catalog() -> Result<Arc<CachedCatalog>> {
+    let cached = CATALOG_CACHE.read().ok().and_then(|cache| cache.clone());
+    if let Some(cached) = cached.filter(|cached| cached.fingerprint.is_current()) {
+        return Ok(cached);
+    }
+    let observed_at = SystemTime::now();
+    let loaded = Arc::new(load_catalog(CatalogFingerprint::observe())?);
+    // Checking again after the read ties the parsed bytes to this fingerprint.
+    if loaded.fingerprint.is_settled(observed_at) && loaded.fingerprint.is_current() {
+        if let Ok(mut cache) = CATALOG_CACHE.write() {
+            *cache = Some(Arc::clone(&loaded));
+        }
+    }
+    Ok(loaded)
 }
 
 std::thread_local! {
@@ -105,31 +300,12 @@ pub(crate) fn with_scoped_package_channel<R>(
 }
 
 pub(super) fn package_definition(name: &str) -> Result<Package> {
-    let packages: Vec<Package> = serde_json::from_str(&catalog_source(
-        "AETHERFLOW_PACKAGES_CONFIG",
-        "packages.json",
-        crate::EMBEDDED_PACKAGES_JSON,
-    )?)?;
-    let automation: std::collections::HashMap<String, af_models::PackageAutomation> =
-        serde_json::from_str(&catalog_source(
-            "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
-            "package_automation.json",
-            crate::EMBEDDED_AUTOMATION_JSON,
-        )?)?;
-    let mut names = std::collections::HashSet::new();
-    for package in &packages {
-        anyhow::ensure!(
-            !package.name.trim().is_empty() && names.insert(package.name.to_ascii_lowercase()),
-            "Package catalog has duplicate or empty identities"
-        );
-    }
-    let mut package = packages
-        .into_iter()
-        .find(|package| package.name == name)
+    let catalog = shared_catalog()?;
+    let mut package = catalog
+        .by_name
+        .get(name)
+        .map(|&index| catalog.packages[index].clone())
         .context("Package catalog entry is unavailable")?;
-    if let Some(automation) = automation.get(name) {
-        af_models::merge_package_automation(&mut package, automation);
-    }
     let scoped_channel = SCOPED_PACKAGE_CHANNEL.with(|cell| {
         cell.borrow()
             .as_ref()
@@ -527,4 +703,289 @@ where
         }
     });
     receiver
+}
+
+#[cfg(all(test, unix))]
+mod catalog_cache_tests {
+    use super::*;
+    use std::{env, fs, os::unix::fs::symlink};
+
+    /// Reruns the named test alone in a child process, because it changes the
+    /// environment and the process-wide catalog cache.
+    fn isolated(test: &str) -> bool {
+        let name = format!("package_lifecycle::admitted_snapshots::catalog_cache_tests::{test}");
+        if env::var("AF_CATALOG_CACHE_CHILD").as_deref() == Ok(&name) {
+            return true;
+        }
+        assert!(std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", &name, "--include-ignored", "--nocapture"])
+            .env("AF_CATALOG_CACHE_CHILD", &name)
+            .status()
+            .unwrap()
+            .success());
+        false
+    }
+
+    struct Fixture {
+        root: PathBuf,
+        packages: PathBuf,
+        automation: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = env::temp_dir().join(format!("af-catalog-cache-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(root.join("config")).unwrap();
+            let packages = root.join("config/packages.json");
+            let automation = root.join("config/automation.json");
+            for alias in ["AF_PACKAGES_CONFIG", "AF_PACKAGE_AUTOMATION_CONFIG"] {
+                env::remove_var(alias);
+            }
+            env::set_var("AETHERFLOW_PACKAGES_CONFIG", &packages);
+            env::set_var("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG", &automation);
+            write_catalog(&packages, "alpha");
+            fs::write(
+                &automation,
+                r#"{"demo":{"update_source":"apt","update_package":"demo-one"}}"#,
+            )
+            .unwrap();
+            let fixture = Self {
+                root,
+                packages,
+                automation,
+            };
+            fixture.warm();
+            fixture
+        }
+
+        /// Waits out the settle age and proves the cache is in use.
+        fn warm(&self) {
+            std::thread::sleep(CATALOG_SETTLE_AGE * 2);
+            let first = shared_catalog().unwrap();
+            assert!(Arc::ptr_eq(&first, &shared_catalog().unwrap()));
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn write_catalog(path: &Path, label: &str) {
+        fs::write(
+            path,
+            format!(
+                r#"[{{"name":"demo","label":"{label}","description":"d","lock_file":"/install/.demo.lock","category":"test"}}]"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn label() -> String {
+        package_definition("demo").unwrap().label
+    }
+
+    #[test]
+    fn unchanged_catalog_is_parsed_once_and_channels_stay_out_of_it() {
+        if !isolated("unchanged_catalog_is_parsed_once_and_channels_stay_out_of_it") {
+            return;
+        }
+        let _fixture = Fixture::new();
+        let before = shared_catalog().unwrap();
+        let package = package_definition("demo").unwrap();
+        assert_eq!(package.label, "alpha");
+        assert_eq!(package.update_package, "demo-one");
+        with_scoped_package_channel("demo", "nightly", || {
+            let _ = package_definition("demo");
+        });
+        assert!(package_definition("demo")
+            .unwrap()
+            .active_channel_spec
+            .is_none());
+        assert!(package_definition("absent").is_err());
+        assert!(Arc::ptr_eq(&before, &shared_catalog().unwrap()));
+    }
+
+    #[test]
+    fn every_kind_of_content_change_is_seen_on_the_next_read() {
+        if !isolated("every_kind_of_content_change_is_seen_on_the_next_read") {
+            return;
+        }
+        let fixture = Fixture::new();
+
+        // Same length, and the previous modification time put back.
+        let modified = fs::metadata(&fixture.packages).unwrap().modified().unwrap();
+        write_catalog(&fixture.packages, "bravo");
+        fs::File::options()
+            .write(true)
+            .open(&fixture.packages)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(label(), "bravo");
+
+        fixture.warm();
+        let staged = fixture.root.join("config/staged.json");
+        write_catalog(&staged, "delta");
+        fs::rename(&staged, &fixture.packages).unwrap();
+        assert_eq!(label(), "delta");
+
+        fixture.warm();
+        fs::write(
+            &fixture.automation,
+            r#"{"demo":{"update_source":"apt","update_package":"demo-two"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            package_definition("demo").unwrap().update_package,
+            "demo-two"
+        );
+
+        fixture.warm();
+        fs::write(&fixture.packages, "{corrupt").unwrap();
+        assert!(package_definition("demo").is_err());
+        fs::remove_file(&fixture.packages).unwrap();
+        assert!(package_definition("demo").is_err());
+        write_catalog(&fixture.packages, "hotel");
+        assert_eq!(label(), "hotel");
+
+        // Rewrites faster than the clock tick: none may be missed.
+        for round in 0..200 {
+            let expected = format!("round-{round:03}");
+            write_catalog(&fixture.packages, &expected);
+            assert_eq!(label(), expected);
+        }
+    }
+
+    #[test]
+    fn switching_the_configured_path_or_its_alias_switches_the_catalog() {
+        if !isolated("switching_the_configured_path_or_its_alias_switches_the_catalog") {
+            return;
+        }
+        let fixture = Fixture::new();
+        let other = fixture.root.join("config/other.json");
+        write_catalog(&other, "other");
+        env::set_var("AETHERFLOW_PACKAGES_CONFIG", &other);
+        assert_eq!(label(), "other");
+        env::set_var("AETHERFLOW_PACKAGES_CONFIG", &fixture.packages);
+        assert_eq!(label(), "alpha");
+        env::remove_var("AETHERFLOW_PACKAGES_CONFIG");
+        env::set_var("AF_PACKAGES_CONFIG", &other);
+        assert_eq!(label(), "other");
+        env::set_var("AF_PACKAGES_CONFIG", fixture.root.join("missing.json"));
+        assert!(package_definition("demo").is_err());
+    }
+
+    #[test]
+    fn a_symlink_swapped_in_after_caching_is_rejected() {
+        if !isolated("a_symlink_swapped_in_after_caching_is_rejected") {
+            return;
+        }
+        let fixture = Fixture::new();
+        let real = fixture.root.join("config/real.json");
+        fs::rename(&fixture.packages, &real).unwrap();
+        symlink(&real, &fixture.packages).unwrap();
+        assert!(package_definition("demo").is_err());
+
+        fs::remove_file(&fixture.packages).unwrap();
+        fs::rename(&real, &fixture.packages).unwrap();
+        assert_eq!(label(), "alpha");
+        fixture.warm();
+        let moved = fixture.root.join("moved");
+        fs::rename(fixture.root.join("config"), &moved).unwrap();
+        symlink(&moved, fixture.root.join("config")).unwrap();
+        assert!(package_definition("demo").is_err());
+    }
+
+    #[test]
+    fn recently_changed_files_are_not_settled() {
+        let ctime = 1_700_000_000;
+        let identity = |ctime_nsec| PathIdentity {
+            dev: 1,
+            ino: 1,
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            content: Some((1, ctime, ctime_nsec, ctime, ctime_nsec)),
+        };
+        let at = |millis| {
+            SystemTime::UNIX_EPOCH
+                + Duration::from_secs(ctime as u64)
+                + Duration::from_millis(millis)
+        };
+        assert!(!identity(1).is_settled(at(50)));
+        assert!(identity(1).is_settled(at(150)));
+        assert!(!identity(0).is_settled(at(150)), "whole-second timestamps");
+        assert!(identity(0).is_settled(at(2_000)));
+        let mut future = identity(1);
+        future.content = Some((1, 0, 0, ctime + 60, 1));
+        assert!(!future.is_settled(at(0)));
+    }
+
+    /// The lookup as it was before the cache: read, parse and validate both
+    /// files on every call.
+    fn package_definition_uncached(name: &str) -> Result<Package> {
+        let packages: Vec<Package> = serde_json::from_str(&catalog_source(
+            "AETHERFLOW_PACKAGES_CONFIG",
+            "packages.json",
+            crate::EMBEDDED_PACKAGES_JSON,
+        )?)?;
+        let automation: HashMap<String, af_models::PackageAutomation> =
+            serde_json::from_str(&catalog_source(
+                "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+                "package_automation.json",
+                crate::EMBEDDED_AUTOMATION_JSON,
+            )?)?;
+        let mut names = std::collections::HashSet::new();
+        for package in &packages {
+            anyhow::ensure!(
+                !package.name.trim().is_empty() && names.insert(package.name.to_ascii_lowercase()),
+                "Package catalog has duplicate or empty identities"
+            );
+        }
+        let mut package = packages
+            .into_iter()
+            .find(|package| package.name == name)
+            .context("Package catalog entry is unavailable")?;
+        if let Some(automation) = automation.get(name) {
+            af_models::merge_package_automation(&mut package, automation);
+        }
+        Ok(package)
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_2b_runner_package_definition() {
+        if !isolated("bench_2b_runner_package_definition") {
+            return;
+        }
+        let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config");
+        for (variable, file) in [
+            ("AETHERFLOW_PACKAGES_CONFIG", "packages.json"),
+            (
+                "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+                "package_automation.json",
+            ),
+        ] {
+            env::set_var(variable, config.join(file).canonicalize().unwrap());
+        }
+        assert_eq!(
+            serde_json::to_value(package_definition_uncached("jellyfin").unwrap()).unwrap(),
+            serde_json::to_value(package_definition("jellyfin").unwrap()).unwrap(),
+        );
+        let time = |lookup: fn(&str) -> Result<Package>| {
+            let started = std::time::Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(lookup("jellyfin").unwrap());
+            }
+            started.elapsed()
+        };
+        let before = time(package_definition_uncached);
+        let after = time(package_definition);
+        println!(
+            "bench_2b package_definition(\"jellyfin\") x100: BEFORE {before:?} AFTER {after:?} ratio {:.1}x",
+            before.as_secs_f64() / after.as_secs_f64()
+        );
+    }
 }

@@ -87,7 +87,6 @@ pub async fn probe_package_update(
                 "servarr",
             )
         } else {
-            let installed = detect_installed_version(&installed_pkg).await;
             // An offline instance may track a different branch from the catalog default.
             let native_prefix = format!("servarr:{catalog_key}|");
             let previous = prev_record
@@ -95,7 +94,7 @@ pub async fn probe_package_update(
                 .filter(|r| is_installed && r.source_key.starts_with(&native_prefix));
             if native.is_err() || previous.is_some() {
                 (
-                    installed,
+                    detect_installed_version(&installed_pkg).await,
                     Err(anyhow::anyhow!("App branch unavailable")),
                     previous
                         .map(|r| r.source_key.clone())
@@ -103,12 +102,11 @@ pub async fn probe_package_update(
                     "servarr",
                 )
             } else {
-                (
-                    installed,
-                    detect_latest_version(client, github_api_base, &discovery_pkg).await,
-                    catalog_key,
-                    catalog_source,
-                )
+                let (installed, latest) = tokio::join!(
+                    detect_installed_version(&installed_pkg),
+                    detect_latest_version(client, github_api_base, &discovery_pkg),
+                );
+                (installed, latest, catalog_key, catalog_source)
             }
         };
     let installed_failed_early = installed_res.is_err()
@@ -616,14 +614,20 @@ fn candidate_af_version_receipt_paths(pkg: &Package) -> Vec<CandidateReceiptPath
     };
 
     if let Some(ref root) = resolve_configured_fs_root() {
-        for logical in &logical_paths {
-            let rel = logical.trim_start_matches('/');
-            push_unique(logical.clone(), root.join(rel));
+        for logical in logical_paths {
+            let path = Path::new(&logical);
+            let resolved = if path.starts_with(root) {
+                path.to_path_buf()
+            } else {
+                root.join(logical.trim_start_matches('/'))
+            };
+            push_unique(logical, resolved);
         }
-    }
-    for logical in logical_paths {
-        let resolved = resolve_fs_path(&logical);
-        push_unique(logical, resolved);
+    } else {
+        for logical in logical_paths {
+            let resolved = resolve_fs_path(&logical);
+            push_unique(logical, resolved);
+        }
     }
     candidates
 }
@@ -1130,27 +1134,9 @@ pub fn is_valid_systemd_service_unit(resolved_unit_path: &Path, pkg: &Package) -
                 );
                 if (matches!(update_source, "apt" | "apt_remote" | "grafana")
                     || (!non_apt_package_field && !pkg.update_package.is_empty()))
-                    && !apt_pkg.is_empty()
+                    && dpkg_reports_installed(apt_pkg)
                 {
-                    let mut cmd = std::process::Command::new("dpkg-query");
-                    if let Some(ref root) = resolve_configured_fs_root() {
-                        let dpkg_dir = root.join("var/lib/dpkg");
-                        if dpkg_dir.exists() {
-                            cmd.arg(format!("--admindir={}", dpkg_dir.display()));
-                        }
-                    }
-                    cmd.args(["-W", "-f=${Status}", apt_pkg]);
-                    if let Ok(out) = cmd.output() {
-                        if out.status.success() {
-                            let status_str = String::from_utf8_lossy(&out.stdout);
-                            if matches!(
-                                status_str.trim(),
-                                "install ok installed" | "hold ok installed"
-                            ) {
-                                secondary_evidence = true;
-                            }
-                        }
-                    }
+                    secondary_evidence = true;
                 }
             }
 
@@ -1256,29 +1242,37 @@ pub(in crate::workers) fn has_independent_runtime_evidence(pkg: &Package) -> boo
     } else {
         effective_update_source_and_apt_package(pkg)
     };
-    if matches!(update_source, "apt" | "apt_remote" | "grafana") && !apt_pkg.is_empty() {
-        let mut cmd = std::process::Command::new("dpkg-query");
-        if let Some(ref root) = resolve_configured_fs_root() {
-            let dpkg_dir = root.join("var/lib/dpkg");
-            if dpkg_dir.exists() {
-                cmd.arg(format!("--admindir={}", dpkg_dir.display()));
-            }
-        }
-        cmd.args(["-W", "-f=${Status}", apt_pkg]);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                let status_str = String::from_utf8_lossy(&out.stdout);
-                if matches!(
-                    status_str.trim(),
-                    "install ok installed" | "hold ok installed"
-                ) {
-                    return true;
-                }
-            }
-        }
-    }
+    matches!(update_source, "apt" | "apt_remote" | "grafana") && dpkg_reports_installed(apt_pkg)
+}
 
-    false
+/// Whether `dpkg` holds `apt_pkg` installed. A name that is not a Debian package
+/// name is answered without running anything.
+fn dpkg_reports_installed(apt_pkg: &str) -> bool {
+    if !is_valid_debian_package_name(apt_pkg) {
+        return false;
+    }
+    let fs_root = resolve_configured_fs_root();
+    let (program, mut args) = dpkg_query_program(fs_root.as_deref());
+    args.extend(["-W", "-f=${Status}", "--", apt_pkg].map(str::to_string));
+    let mut command = std::process::Command::new(&program);
+    if let Err(error) = af_runner::probe_metadata::configure_sandboxed_std_command(
+        &mut command,
+        &program,
+        &args,
+        &dpkg_sandbox_spec(fs_root.as_deref()),
+    ) {
+        tracing::debug!(package = apt_pkg, error = %error, "dpkg evidence query refused");
+        return false;
+    }
+    command.args(&args);
+    af_runner::package_lifecycle::run_bounded_probe_command(&mut command, Duration::from_secs(5))
+        .is_ok_and(|out| {
+            out.status.success()
+                && matches!(
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    "install ok installed" | "hold ok installed"
+                )
+        })
 }
 
 pub(in crate::workers) fn apt_receipt_matches_live_debian_revision(
@@ -1294,6 +1288,13 @@ pub(in crate::workers) fn apt_receipt_matches_live_debian_revision(
 }
 
 pub async fn probe_installed_package_version_strict(pkg: &Package) -> anyhow::Result<String> {
+    probe_installed_package_version_strict_with(pkg, &HashMap::new()).await
+}
+
+pub(in crate::workers) async fn probe_installed_package_version_strict_with(
+    pkg: &Package,
+    dpkg: &HashMap<String, DpkgEntry>,
+) -> anyhow::Result<String> {
     let owned_probe_pkg = if pkg.active_channel_spec.is_none() && !pkg.update_channels.is_empty() {
         Some(af_models::package_for_installed_probe(pkg))
     } else {
@@ -1386,24 +1387,25 @@ pub async fn probe_installed_package_version_strict(pkg: &Package) -> anyhow::Re
     let has_live_command =
         !cmd_only_reads_af_ver && (!pkg.version_command.is_empty() || is_apt_like);
     let live_res = if has_live_command {
-        let raw_live =
-            if matches!(update_source, "apt_remote" | "grafana") && !effective_apt_pkg.is_empty() {
-                let mut dpkg_pkg = pkg.clone();
-                dpkg_pkg.update_source = "apt".to_string();
-                dpkg_pkg.update_package = effective_apt_pkg.to_string();
-                dpkg_pkg.active_channel_spec = None;
-                match run_live_version_command(&dpkg_pkg, Duration::from_secs(10)).await {
-                    Ok(v) => Ok(v),
-                    Err(dpkg_err) if !pkg.version_command.is_empty() && !cmd_only_reads_af_ver => {
-                        run_live_version_command(pkg, Duration::from_secs(10))
-                            .await
-                            .map_err(|_| dpkg_err)
-                    }
-                    Err(dpkg_err) => Err(dpkg_err),
+        let raw_live = if matches!(update_source, "apt_remote" | "grafana")
+            && !effective_apt_pkg.is_empty()
+        {
+            let mut dpkg_pkg = pkg.clone();
+            dpkg_pkg.update_source = "apt".to_string();
+            dpkg_pkg.update_package = effective_apt_pkg.to_string();
+            dpkg_pkg.active_channel_spec = None;
+            match run_live_version_command_with(&dpkg_pkg, Duration::from_secs(10), dpkg).await {
+                Ok(v) => Ok(v),
+                Err(dpkg_err) if !pkg.version_command.is_empty() && !cmd_only_reads_af_ver => {
+                    run_live_version_command_with(pkg, Duration::from_secs(10), dpkg)
+                        .await
+                        .map_err(|_| dpkg_err)
                 }
-            } else {
-                run_live_version_command(pkg, Duration::from_secs(10)).await
-            };
+                Err(dpkg_err) => Err(dpkg_err),
+            }
+        } else {
+            run_live_version_command_with(pkg, Duration::from_secs(10), dpkg).await
+        };
         let normalized_live = raw_live.and_then(|v| {
             if pkg.name.eq_ignore_ascii_case("kasmvnc") {
                 af_runner::probe_metadata::enrich_kasmvnc_portable_version(&v, &resolve_fs_path)
