@@ -4,9 +4,12 @@
 //! interfaces, and the kernel counts it on every one of them. Host totals
 //! therefore come from physical NICs only. A container has no physical NIC, so
 //! it uses the interface that carries its default route.
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const SYS_CLASS_NET: &str = "/sys/class/net";
 /// `ARPHRD_NONE`, the link type of WireGuard and TUN devices.
@@ -75,12 +78,16 @@ pub(crate) fn parse_proc_net_dev(content: &str) -> InterfaceCounters {
         .skip(2)
         .filter_map(|line| {
             let (name, stats) = line.split_once(':')?;
-            let columns: Vec<&str> = stats.split_whitespace().collect();
-            let rx = columns.first()?.parse().ok()?;
-            let tx = columns.get(8)?.parse().ok()?;
-            Some((name.trim().to_string(), (rx, tx)))
+            let name = name.trim();
+            if name == "lo" {
+                return None;
+            }
+            // Column 0 is received bytes, column 8 is transmitted bytes.
+            let mut columns = stats.split_whitespace();
+            let rx = columns.next()?.parse().ok()?;
+            let tx = columns.nth(7)?.parse().ok()?;
+            Some((name.to_string(), (rx, tx)))
         })
-        .filter(|(name, _)| name != "lo")
         .collect()
 }
 
@@ -96,7 +103,7 @@ fn is_device_backed(sys_class_net: &Path, name: &str) -> bool {
 
 fn interface_kind_in(sys_class_net: &Path, name: &str) -> InterfaceKind {
     let interface = sys_class_net.join(name);
-    if is_device_backed(sys_class_net, name) {
+    if interface.join("device").exists() {
         // A VF behind a synthetic NIC (Hyper-V, virtio failover) is mirrored in
         // its master's counters. Bond slaves are not: a bond has no device.
         let mirrored = fs::read_link(interface.join("master"))
@@ -116,8 +123,75 @@ fn interface_kind_in(sys_class_net: &Path, name: &str) -> InterfaceKind {
     }
 }
 
+/// An interface almost never changes kind, but classifying one takes several
+/// sysfs lookups, so pollers share the answer for this long.
+const KIND_CACHE_TTL: Duration = Duration::from_secs(15);
+
+static KIND_CACHE: KindCache = KindCache::new(KIND_CACHE_TTL);
+
+/// Kinds of the interfaces seen by the last poll. Any change to the set of
+/// interfaces discards them, so a new or replaced NIC is classified at once.
+struct KindCache {
+    ttl: Duration,
+    current: Mutex<Option<CachedKinds>>,
+}
+
+struct CachedKinds {
+    classified_at: Instant,
+    /// Sorted, like the keys of [`InterfaceCounters`].
+    names: Vec<String>,
+    kinds: Arc<[InterfaceKind]>,
+}
+
+impl KindCache {
+    const fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            current: Mutex::new(None),
+        }
+    }
+
+    /// The kind of every interface in `all`, in key order.
+    fn classify(&self, sys_class_net: &Path, all: &InterfaceCounters) -> Arc<[InterfaceKind]> {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = current.as_ref() {
+            if cached.classified_at.elapsed() < self.ttl && cached.names.iter().eq(all.keys()) {
+                return Arc::clone(&cached.kinds);
+            }
+        }
+        let kinds: Arc<[InterfaceKind]> = classify_in(sys_class_net, all).into();
+        *current = Some(CachedKinds {
+            classified_at: Instant::now(),
+            names: all.keys().cloned().collect(),
+            kinds: Arc::clone(&kinds),
+        });
+        kinds
+    }
+
+    /// The cached kind of `name`, or `None` when it has to be looked up.
+    fn get(&self, name: &str) -> Option<InterfaceKind> {
+        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = current
+            .as_ref()
+            .filter(|cached| cached.classified_at.elapsed() < self.ttl)?;
+        let index = cached
+            .names
+            .binary_search_by(|known| known.as_str().cmp(name))
+            .ok()?;
+        cached.kinds.get(index).copied()
+    }
+}
+
+fn classify_in(sys_class_net: &Path, all: &InterfaceCounters) -> Vec<InterfaceKind> {
+    all.keys()
+        .map(|name| interface_kind_in(sys_class_net, name))
+        .collect()
+}
+
 pub(crate) fn interface_kind(name: &str) -> InterfaceKind {
-    interface_kind_in(Path::new(SYS_CLASS_NET), name)
+    KIND_CACHE
+        .get(name)
+        .unwrap_or_else(|| interface_kind_in(Path::new(SYS_CLASS_NET), name))
 }
 
 /// Interfaces with an active IPv4 or IPv6 default route.
@@ -129,22 +203,28 @@ fn default_route_interfaces(ipv4: &str, ipv6: &str) -> BTreeSet<String> {
             .is_ok_and(|flags| flags & RTF_UP != 0 && flags & RTF_REJECT == 0)
     };
     let v4 = ipv4.lines().skip(1).filter_map(|line| {
-        let columns: Vec<&str> = line.split_whitespace().collect();
-        (columns.len() >= 8
-            && columns[1] == "00000000"
-            && columns[7] == "00000000"
-            && usable(columns[3]))
-        .then(|| columns[0].to_string())
+        // Columns: 0 interface, 1 destination, 3 flags, 7 mask.
+        let mut columns = line.split_whitespace();
+        let name = columns.next()?;
+        let destination = columns.next()?;
+        let flags = columns.nth(1)?;
+        let mask = columns.nth(3)?;
+        (destination == "00000000" && mask == "00000000" && usable(flags)).then_some(name)
     });
     let v6 = ipv6.lines().filter_map(|line| {
-        let columns: Vec<&str> = line.split_whitespace().collect();
-        (columns.len() >= 10
-            && columns[0].bytes().all(|digit| digit == b'0')
-            && columns[1] == "00"
-            && usable(columns[8]))
-        .then(|| columns[9].to_string())
+        // Columns: 0 destination, 1 prefix length, 8 flags, 9 interface.
+        let mut columns = line.split_whitespace();
+        let destination = columns.next()?;
+        let prefix = columns.next()?;
+        let flags = columns.nth(6)?;
+        let name = columns.next()?;
+        (destination.bytes().all(|digit| digit == b'0') && prefix == "00" && usable(flags))
+            .then_some(name)
     });
-    v4.chain(v6).filter(|name| name != "lo").collect()
+    v4.chain(v6)
+        .filter(|name| *name != "lo")
+        .map(str::to_string)
+        .collect()
 }
 
 fn read_default_routes() -> BTreeSet<String> {
@@ -154,45 +234,56 @@ fn read_default_routes() -> BTreeSet<String> {
     )
 }
 
-/// Picks the interfaces whose counters add up to the host's own traffic.
-fn select_counted(
-    all: InterfaceCounters,
-    sys_class_net: &Path,
-    default_routes: impl FnOnce() -> BTreeSet<String>,
-) -> HostCounters {
-    let kinds: BTreeMap<String, InterfaceKind> = all
+/// Drops every interface that `accept` rejects, unless it rejects all of them.
+/// `kinds` is in key order.
+fn retain_if_any(
+    all: &mut InterfaceCounters,
+    kinds: &[InterfaceKind],
+    accept: impl Fn(&str, InterfaceKind) -> bool,
+) -> bool {
+    if !all
         .keys()
-        .map(|name| (name.clone(), interface_kind_in(sys_class_net, name)))
-        .collect();
-    let keep = |accept: &dyn Fn(&str, InterfaceKind) -> bool| -> InterfaceCounters {
-        all.iter()
-            .filter(|(name, _)| accept(name, kinds[*name]))
-            .map(|(name, counters)| (name.clone(), *counters))
-            .collect()
-    };
+        .zip(kinds)
+        .any(|(name, kind)| accept(name, *kind))
+    {
+        return false;
+    }
+    let mut kinds = kinds.iter();
+    all.retain(|name, _| kinds.next().is_some_and(|kind| accept(name, *kind)));
+    true
+}
 
-    let mut counted = keep(&|_, kind| kind == InterfaceKind::Physical);
-    if counted.is_empty() {
+/// Picks the interfaces whose counters add up to the host's own traffic.
+/// `kinds` is in key order.
+fn select_counted<R: Borrow<BTreeSet<String>>>(
+    mut all: InterfaceCounters,
+    kinds: &[InterfaceKind],
+    default_routes: impl FnOnce() -> R,
+) -> HostCounters {
+    if !retain_if_any(&mut all, kinds, |_, kind| kind == InterfaceKind::Physical) {
         let routes = default_routes();
-        counted = keep(&|name, kind| kind != InterfaceKind::Tunnel && routes.contains(name));
+        let routes = routes.borrow();
+        let routed = retain_if_any(&mut all, kinds, |name, kind| {
+            kind != InterfaceKind::Tunnel && routes.contains(name)
+        });
+        if !routed {
+            retain_if_any(&mut all, kinds, |_, kind| kind != InterfaceKind::Tunnel);
+        }
     }
-    if counted.is_empty() {
-        counted = keep(&|_, kind| kind != InterfaceKind::Tunnel);
-    }
-    if counted.is_empty() {
-        counted = all;
-    }
-    HostCounters { counted }
+    HostCounters { counted: all }
+}
+
+fn read_host_counters_with<R: Borrow<BTreeSet<String>>>(
+    default_routes: impl FnOnce() -> R,
+) -> Option<HostCounters> {
+    let all = parse_proc_net_dev(&fs::read_to_string("/proc/net/dev").ok()?);
+    let kinds = KIND_CACHE.classify(Path::new(SYS_CLASS_NET), &all);
+    Some(select_counted(all, &kinds, default_routes))
 }
 
 /// `None` when the platform has no `/proc/net/dev`.
 pub(crate) fn read_host_counters() -> Option<HostCounters> {
-    let content = fs::read_to_string("/proc/net/dev").ok()?;
-    Some(select_counted(
-        parse_proc_net_dev(&content),
-        Path::new(SYS_CLASS_NET),
-        read_default_routes,
-    ))
+    read_host_counters_with(read_default_routes)
 }
 
 /// Negotiated speed of the link that carries the default route, in Mbit/s.
@@ -219,11 +310,9 @@ fn link_speed_in(
 
 /// See [`link_speed_in`].
 pub fn default_link_speed_mbps() -> Option<u64> {
-    link_speed_in(
-        Path::new(SYS_CLASS_NET),
-        &read_default_routes(),
-        &read_host_counters().unwrap_or_default(),
-    )
+    let routes = read_default_routes();
+    let counted = read_host_counters_with(|| &routes).unwrap_or_default();
+    link_speed_in(Path::new(SYS_CLASS_NET), &routes, &counted)
 }
 
 #[cfg(test)]
@@ -260,7 +349,9 @@ docker0: 300 1 0 0 0 0 0 0  700 1 0 0 0 0 0 0
         }
 
         fn select(&self, content: &str, routes: &[&str]) -> HostCounters {
-            select_counted(parse_proc_net_dev(content), &self.0, || {
+            let all = parse_proc_net_dev(content);
+            let kinds = classify_in(&self.0, &all);
+            select_counted(all, &kinds, || -> BTreeSet<String> {
                 routes.iter().map(|name| name.to_string()).collect()
             })
         }
@@ -358,5 +449,281 @@ docker0: 300 1 0 0 0 0 0 0  700 1 0 0 0 0 0 0
         assert_eq!(read(), None);
         fs::write(sysfs.0.join("eth0/speed"), "2500\n").unwrap();
         assert_eq!(read(), Some(2500));
+    }
+
+    /// The implementation this module replaced, kept as the reference for the
+    /// parity test and the benchmark.
+    mod before {
+        use super::*;
+
+        pub(super) fn parse_proc_net_dev(content: &str) -> InterfaceCounters {
+            content
+                .lines()
+                .skip(2)
+                .filter_map(|line| {
+                    let (name, stats) = line.split_once(':')?;
+                    let columns: Vec<&str> = stats.split_whitespace().collect();
+                    let rx = columns.first()?.parse().ok()?;
+                    let tx = columns.get(8)?.parse().ok()?;
+                    Some((name.trim().to_string(), (rx, tx)))
+                })
+                .filter(|(name, _)| name != "lo")
+                .collect()
+        }
+
+        pub(super) fn default_route_interfaces(ipv4: &str, ipv6: &str) -> BTreeSet<String> {
+            let usable = |flags: &str| {
+                u32::from_str_radix(flags, 16)
+                    .is_ok_and(|flags| flags & 0x1 != 0 && flags & 0x200 == 0)
+            };
+            let v4 = ipv4.lines().skip(1).filter_map(|line| {
+                let columns: Vec<&str> = line.split_whitespace().collect();
+                (columns.len() >= 8
+                    && columns[1] == "00000000"
+                    && columns[7] == "00000000"
+                    && usable(columns[3]))
+                .then(|| columns[0].to_string())
+            });
+            let v6 = ipv6.lines().filter_map(|line| {
+                let columns: Vec<&str> = line.split_whitespace().collect();
+                (columns.len() >= 10
+                    && columns[0].bytes().all(|digit| digit == b'0')
+                    && columns[1] == "00"
+                    && usable(columns[8]))
+                .then(|| columns[9].to_string())
+            });
+            v4.chain(v6).filter(|name| name != "lo").collect()
+        }
+
+        fn interface_kind_in(sys_class_net: &Path, name: &str) -> InterfaceKind {
+            let interface = sys_class_net.join(name);
+            if is_device_backed(sys_class_net, name) {
+                let mirrored = fs::read_link(interface.join("master"))
+                    .ok()
+                    .and_then(|master| Some(master.file_name()?.to_str()?.to_string()))
+                    .is_some_and(|master| is_device_backed(sys_class_net, &master));
+                return if mirrored {
+                    InterfaceKind::Virtual
+                } else {
+                    InterfaceKind::Physical
+                };
+            }
+            if read_trimmed(&interface.join("type")).as_deref() == Some(ARPHRD_NONE) {
+                InterfaceKind::Tunnel
+            } else {
+                InterfaceKind::Virtual
+            }
+        }
+
+        pub(super) fn select_counted(
+            all: InterfaceCounters,
+            sys_class_net: &Path,
+            default_routes: impl FnOnce() -> BTreeSet<String>,
+        ) -> HostCounters {
+            let kinds: BTreeMap<String, InterfaceKind> = all
+                .keys()
+                .map(|name| (name.clone(), interface_kind_in(sys_class_net, name)))
+                .collect();
+            let keep = |accept: &dyn Fn(&str, InterfaceKind) -> bool| -> InterfaceCounters {
+                all.iter()
+                    .filter(|(name, _)| accept(name, kinds[*name]))
+                    .map(|(name, counters)| (name.clone(), *counters))
+                    .collect()
+            };
+            let mut counted = keep(&|_, kind| kind == InterfaceKind::Physical);
+            if counted.is_empty() {
+                let routes = default_routes();
+                counted =
+                    keep(&|name, kind| kind != InterfaceKind::Tunnel && routes.contains(name));
+            }
+            if counted.is_empty() {
+                counted = keep(&|_, kind| kind != InterfaceKind::Tunnel);
+            }
+            if counted.is_empty() {
+                counted = all;
+            }
+            HostCounters { counted }
+        }
+    }
+
+    #[test]
+    fn parsers_match_the_previous_implementation_on_odd_input() {
+        let header = "Inter-| Receive | Transmit\n face |bytes |bytes\n";
+        for body in [
+            "",
+            "eth0:1 2 3 4 5 6 7 8 9 10\n",
+            "  eth0: 1 2 3 4 5 6 7 8 9 10\n",
+            "eth0: 1 2 3 4 5 6 7 8\n",
+            "eth0: 1 2 3 4 5 6 7 8 9\n",
+            "eth0:\n",
+            "no separator here\n",
+            "eth0: x 2 3 4 5 6 7 8 9\n",
+            "eth0: 1 2 3 4 5 6 7 8 -9\n",
+            "eth0:1: 1 2 3 4 5 6 7 8 9\n",
+            "lo: 1 2 3 4 5 6 7 8 9\n  wg0: 18446744073709551615 0 0 0 0 0 0 0 7 1\n",
+            "eth0: 1 0 0 0 0 0 0 0 2\neth0: 3 0 0 0 0 0 0 0 4\n",
+        ] {
+            let content = format!("{header}{body}");
+            assert_eq!(
+                parse_proc_net_dev(&content),
+                before::parse_proc_net_dev(&content),
+                "{body:?}"
+            );
+        }
+        assert_eq!(
+            parse_proc_net_dev(PROC_NET_DEV),
+            before::parse_proc_net_dev(PROC_NET_DEV)
+        );
+
+        let zeros = "0".repeat(32);
+        for (v4, v6) in [
+            (String::new(), String::new()),
+            (
+                "h\neth0 00000000 0 0003 0 0 0 00000000\neth1 00000000 0 0003 0 0 0\n".into(),
+                format!("{zeros} 00 a b c d e f 00000003 ens3\n{zeros} 00 a b c d e f 00000003\n"),
+            ),
+            (
+                "h\nlo 00000000 0 0003 0 0 0 00000000 9\neth2 00000000 0 zz 0 0 0 00000000\n"
+                    .into(),
+                format!("{zeros} 40 a b c d e f 00000003 ens4\n1{zeros} 00 a b c d e f 3 ens5\n"),
+            ),
+        ] {
+            assert_eq!(
+                default_route_interfaces(&v4, &v6),
+                before::default_route_interfaces(&v4, &v6),
+                "{v4:?} {v6:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_matches_the_previous_implementation_for_every_kind_of_host() {
+        let sysfs = Sysfs::new("parity");
+        sysfs
+            .interface("eth0", true, "1\n")
+            .interface("br0", false, "1\n")
+            .interface("tun0", false, "65534\n")
+            .interface("wg0", false, "65534\n");
+        let row = |name: &str| format!("{name}: 5 0 0 0 0 0 0 0 6\n");
+        for names in [
+            &["eth0", "br0", "tun0"][..],
+            &["br0", "tun0"],
+            &["br0", "docker0", "wg0"],
+            &["tun0", "wg0"],
+            &[],
+        ] {
+            for routes in [&["br0"][..], &["wg0"], &["gone0"], &[]] {
+                let content = format!("h\nh\n{}", names.iter().map(|n| row(n)).collect::<String>());
+                let expected =
+                    before::select_counted(parse_proc_net_dev(&content), &sysfs.0, || {
+                        routes.iter().map(|name| name.to_string()).collect()
+                    });
+                assert_eq!(
+                    sysfs.select(&content, routes),
+                    expected,
+                    "{names:?} {routes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_kinds_are_refreshed_when_interfaces_change_or_the_entry_expires() {
+        let sysfs = Sysfs::new("cache");
+        sysfs
+            .interface("eth0", true, "1\n")
+            .interface("tun0", false, "65534\n");
+        let counters = |names: &[&str]| -> InterfaceCounters {
+            names.iter().map(|n| (n.to_string(), (1, 1))).collect()
+        };
+        use InterfaceKind::{Physical, Tunnel, Virtual};
+
+        let cache = KindCache::new(Duration::from_secs(3600));
+        assert_eq!(cache.get("eth0"), None);
+        let two = counters(&["eth0", "tun0"]);
+        assert_eq!(*cache.classify(&sysfs.0, &two), [Physical, Tunnel]);
+        assert_eq!(cache.get("tun0"), Some(Tunnel));
+        assert_eq!(cache.get("wg0"), None);
+
+        // The same interfaces are answered from memory.
+        fs::remove_dir_all(sysfs.0.join("eth0/device")).unwrap();
+        assert_eq!(*cache.classify(&sysfs.0, &two), [Physical, Tunnel]);
+        // A new interface classifies all of them again.
+        let three = counters(&["eth0", "tun0", "wg0"]);
+        sysfs.interface("wg0", false, "65534\n");
+        assert_eq!(*cache.classify(&sysfs.0, &three), [Virtual, Tunnel, Tunnel]);
+        // So does a rename that keeps the number of interfaces.
+        let renamed = counters(&["eth0", "eth1", "tun0"]);
+        sysfs.interface("eth1", true, "1\n");
+        assert_eq!(
+            *cache.classify(&sysfs.0, &renamed),
+            [Virtual, Physical, Tunnel]
+        );
+        assert_eq!(cache.get("wg0"), None);
+
+        let expired = KindCache::new(Duration::ZERO);
+        assert_eq!(*expired.classify(&sysfs.0, &two), [Virtual, Tunnel]);
+        assert_eq!(expired.get("eth0"), None);
+        fs::create_dir_all(sysfs.0.join("eth0/device")).unwrap();
+        assert_eq!(*expired.classify(&sysfs.0, &two), [Physical, Tunnel]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_speed_reads_the_live_host_without_failing() {
+        // The value depends on the machine; an unknown speed must stay `None`.
+        assert_ne!(default_link_speed_mbps(), Some(0));
+        assert_eq!(default_link_speed_mbps(), default_link_speed_mbps());
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_2c_host_network_poll() {
+        const POLLS: u32 = 500;
+        let sysfs = Sysfs::new("bench");
+        let mut content = String::from("Inter-|\n face |\n lo: 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0\n");
+        for index in 0..20 {
+            let (name, physical, link_type) = match index {
+                0..=1 => (format!("eth{index}"), true, "1\n"),
+                2..=3 => (format!("wg{index}"), false, "65534\n"),
+                _ => (format!("veth{index:08x}"), false, "1\n"),
+            };
+            sysfs.interface(&name, physical, link_type);
+            content.push_str(&format!(
+                "{name}: {} 812345 0 0 0 0 0 12 {} 712345 0 0 0 0 0 0\n",
+                9_812_345_678u64 + index,
+                4_812_345_678u64 + index
+            ));
+        }
+        let time = |poll: &mut dyn FnMut() -> HostCounters| {
+            let mut best = Duration::MAX;
+            for _ in 0..5 {
+                let started = Instant::now();
+                for _ in 0..POLLS {
+                    std::hint::black_box(poll());
+                }
+                best = best.min(started.elapsed());
+            }
+            best
+        };
+        let mut old = || {
+            before::select_counted(
+                before::parse_proc_net_dev(std::hint::black_box(&content)),
+                &sysfs.0,
+                BTreeSet::new,
+            )
+        };
+        let cache = KindCache::new(KIND_CACHE_TTL);
+        let mut new = || {
+            let all = parse_proc_net_dev(std::hint::black_box(&content));
+            let kinds = cache.classify(&sysfs.0, &all);
+            select_counted(all, &kinds, BTreeSet::<String>::new)
+        };
+        assert_eq!(old(), new());
+        let (was, now) = (time(&mut old), time(&mut new));
+        println!(
+            "bench_2c_host_network_poll ({POLLS} polls, 20 interfaces): BEFORE {was:?}  AFTER {now:?}  speedup {:.1}x",
+            was.as_secs_f64() / now.as_secs_f64()
+        );
     }
 }

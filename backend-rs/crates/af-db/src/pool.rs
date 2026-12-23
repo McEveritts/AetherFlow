@@ -101,13 +101,20 @@ pub fn get_read_conn() -> anyhow::Result<DbConn> {
     }
 }
 
+/// Hot queries use `prepare_cached`. The rusqlite default of 16 statements is
+/// fewer than the distinct queries one connection serves, so it would evict
+/// them again before they are reused.
+const STATEMENT_CACHE_CAPACITY: usize = 64;
+
 pub(crate) fn build_read_pool(db_path: &str) -> anyhow::Result<Pool<SqliteConnectionManager>> {
     let manager = SqliteConnectionManager::file(db_path)
         .with_flags(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
         .with_init(|conn| {
             conn.busy_timeout(Duration::from_millis(750))?;
+            conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
             conn.execute_batch(
-                "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA cache_size=-8000;",
+                "PRAGMA query_only=ON; PRAGMA foreign_keys=ON; PRAGMA cache_size=-32000; \
+                 PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;",
             )
         });
     Ok(Pool::builder()
@@ -118,6 +125,7 @@ pub(crate) fn build_read_pool(db_path: &str) -> anyhow::Result<Pool<SqliteConnec
 }
 
 pub(crate) fn apply_pragmas(conn: &Connection) {
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     let pragmas = [
         "PRAGMA journal_mode=WAL;",
         "PRAGMA synchronous=NORMAL;",
@@ -283,8 +291,23 @@ pub const PRUNE_NOTIFICATION_DELIVERY_LOG_SQL: &str =
     "DELETE FROM notification_delivery_log WHERE status IN ('delivered', 'failed', 'uncertain') AND replace(CAST(created_at AS TEXT), 'T', ' ') < datetime('now', '-90 days')";
 
 pub fn prune_expired_data() {
-    let Ok(conn) = get_conn() else {
-        return;
+    if let Ok(conn) = get_conn() {
+        prune_expired_data_with_connection(&conn);
+    }
+}
+
+/// Runs every pruning statement in one transaction, so the batch is one WAL
+/// commit. The statements stay independent: SQLite undoes only the one that fails.
+pub(crate) fn prune_expired_data_with_connection(conn: &Connection) {
+    let tx = match rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    ) {
+        Ok(tx) => Some(tx),
+        Err(error) => {
+            tracing::warn!(%error, "Pruning expired data without a shared transaction");
+            None
+        }
     };
     let now = Utc::now();
     let now_rfc3339 = now.to_rfc3339();
@@ -297,7 +320,7 @@ pub fn prune_expired_data() {
     for query_sql in param_queries {
         let _ = conn.execute(query_sql, params![now_rfc3339]);
     }
-    let _ = prune_expired_active_sessions(&conn, now.timestamp());
+    let _ = prune_expired_active_sessions(conn, now.timestamp());
     let _ = conn.execute(
         "DELETE FROM mfa_challenges WHERE expires_at <= ?1",
         params![now.timestamp()],
@@ -313,5 +336,137 @@ pub fn prune_expired_data() {
     ];
     for query_sql in static_queries {
         let _ = conn.execute(query_sql, []);
+    }
+    if let Some(tx) = tx {
+        // A full disk or an I/O error ends the transaction by itself. Whatever
+        // ran after that has already been committed on its own.
+        if !conn.is_autocommit() {
+            if let Err(error) = tx.commit() {
+                tracing::warn!(%error, "Could not commit pruned data");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TEST_DB_MUTEX;
+
+    const TABLES: &str = "
+        CREATE TABLE oidc_auth_codes (expires_at TEXT);
+        CREATE TABLE oidc_refresh_tokens (expires_at TEXT);
+        CREATE TABLE active_sessions (expires_at TEXT);
+        CREATE TABLE mfa_challenges (expires_at INTEGER);
+        CREATE TABLE revoked_tokens (expires_at TEXT);
+        CREATE TABLE metrics_history (timestamp TEXT);
+        CREATE TABLE app_network_usage (hour_start INTEGER);
+        CREATE TABLE login_history (created_at TEXT);
+        CREATE TABLE streaming_bandwidth_samples (timestamp TEXT);
+        CREATE TABLE notification_delivery_log (status TEXT, created_at TEXT);
+        INSERT INTO metrics_history VALUES ('2001-01-01 00:00:00'), (datetime('now'));
+        INSERT INTO login_history VALUES ('2001-01-01T00:00:00Z'), (datetime('now'));
+        INSERT INTO oidc_auth_codes VALUES ('2001-01-01T00:00:00Z'), ('9999-01-01T00:00:00Z');
+        INSERT INTO notification_delivery_log VALUES
+            ('delivered', '2001-01-01'), ('pending', '2001-01-01');";
+
+    fn count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn temp_db_path(name: &str) -> std::path::PathBuf {
+        env::temp_dir().join(format!(
+            "af-{name}-{}-{}.sqlite",
+            std::process::id(),
+            rand::random::<u64>()
+        ))
+    }
+
+    fn remove_db(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// Commit frames in a WAL file, one for each transaction.
+    fn wal_commits(wal: &[u8]) -> usize {
+        let word = |at: usize| u32::from_be_bytes(wal[at..at + 4].try_into().unwrap());
+        let frame = 24 + word(8) as usize;
+        (32..wal.len())
+            .step_by(frame)
+            .filter(|at| word(at + 4) != 0)
+            .count()
+    }
+
+    #[test]
+    fn pruning_commits_once_and_a_failing_statement_does_not_undo_the_others() {
+        let path = temp_db_path("prune");
+        let conn = Connection::open(&path).unwrap();
+        // `oidc_device_codes` is missing, and one table refuses deletes.
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL; {TABLES}
+             CREATE TRIGGER keep_logins BEFORE DELETE ON login_history
+             BEGIN SELECT RAISE(ABORT, 'kept'); END;
+             PRAGMA wal_checkpoint(TRUNCATE);"
+        ))
+        .unwrap();
+
+        prune_expired_data_with_connection(&conn);
+
+        assert!(conn.is_autocommit());
+        let wal = fs::read(format!("{}-wal", path.display())).unwrap();
+        assert_eq!(wal_commits(&wal), 1);
+        assert_eq!(count(&conn, "metrics_history"), 1);
+        assert_eq!(count(&conn, "oidc_auth_codes"), 1);
+        assert_eq!(count(&conn, "notification_delivery_log"), 1);
+        assert_eq!(count(&conn, "login_history"), 2);
+        drop(conn);
+        remove_db(&path);
+    }
+
+    #[test]
+    fn a_rolled_back_transaction_does_not_stop_later_pruning() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        // Ends the shared transaction the way a full disk does.
+        conn.execute_batch(
+            "CREATE TRIGGER end_transaction BEFORE DELETE ON metrics_history
+             BEGIN SELECT RAISE(ROLLBACK, 'disk full'); END;",
+        )
+        .unwrap();
+        prune_expired_data_with_connection(&conn);
+        assert!(conn.is_autocommit());
+        assert_eq!(count(&conn, "metrics_history"), 2);
+        assert_eq!(count(&conn, "login_history"), 1);
+        assert_eq!(count(&conn, "notification_delivery_log"), 1);
+    }
+
+    #[test]
+    fn read_connections_use_the_tuned_pragmas() {
+        let _guard = TEST_DB_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let path = temp_db_path("read-pragmas");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE example (id INTEGER)")
+            .unwrap();
+        let pool = build_read_pool(path.to_str().unwrap()).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            for (pragma, expected) in [
+                ("query_only", 1),
+                ("foreign_keys", 1),
+                ("cache_size", -32_000),
+                ("temp_store", 2),
+                ("mmap_size", 268_435_456),
+            ] {
+                let value: i64 = conn
+                    .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(value, expected, "{pragma}");
+            }
+        }
+        drop(pool);
+        remove_db(&path);
     }
 }

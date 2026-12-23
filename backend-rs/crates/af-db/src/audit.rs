@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{params, Connection, ToSql};
 use serde::{Deserialize, Serialize};
 
 use crate::pool::{get_conn, get_read_conn};
@@ -64,35 +64,54 @@ pub fn query_audit_log(
         limit = 50;
     }
     let conn = get_read_conn()?;
-    let mut where_sql = String::from("WHERE 1=1");
-    let mut bind_vals: Vec<String> = Vec::new();
+    query_audit_log_with_connection(&conn, limit, offset.max(0), action, username)
+}
+
+/// The count and page statements for one combination of filters.
+macro_rules! audit_queries {
+    ($($filter:literal)?) => {
+        (
+            concat!("SELECT COUNT(*) FROM admin_audit_log" $(, $filter)?),
+            concat!(
+                "SELECT id, user_id, username, action, target_type, target_id, detail, ip_address, \
+                 user_agent, COALESCE(CAST(created_at AS TEXT), '') FROM admin_audit_log"
+                $(, $filter)?,
+                " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+            ),
+        )
+    };
+}
+
+pub(crate) fn audit_queries_for(action: &str, username: &str) -> (&'static str, &'static str) {
+    match (action.is_empty(), username.is_empty()) {
+        (true, true) => audit_queries!(),
+        (false, true) => audit_queries!(" WHERE action = ?"),
+        (true, false) => audit_queries!(" WHERE username = ?"),
+        (false, false) => audit_queries!(" WHERE action = ? AND username = ?"),
+    }
+}
+
+pub(crate) fn query_audit_log_with_connection(
+    conn: &Connection,
+    limit: i64,
+    offset: i64,
+    action: &str,
+    username: &str,
+) -> anyhow::Result<(Vec<AuditEntry>, i64)> {
+    let mut bindings: Vec<&dyn ToSql> = Vec::with_capacity(4);
+    let (count_sql, page_sql) = audit_queries_for(action, username);
     if !action.is_empty() {
-        bind_vals.push(action.to_string());
-        where_sql.push_str(&format!(" AND action = ?{}", bind_vals.len()));
+        bindings.push(&action);
     }
     if !username.is_empty() {
-        bind_vals.push(username.to_string());
-        where_sql.push_str(&format!(" AND username = ?{}", bind_vals.len()));
+        bindings.push(&username);
     }
+    let total: i64 = conn
+        .prepare_cached(count_sql)?
+        .query_row(bindings.as_slice(), |r| r.get(0))?;
+    bindings.push(&limit);
+    bindings.push(&offset);
 
-    let count_sql = format!("SELECT COUNT(*) FROM admin_audit_log {}", where_sql);
-    let total: i64 = match bind_vals.len() {
-        0 => conn.query_row(&count_sql, [], |r| r.get(0))?,
-        1 => conn.query_row(&count_sql, params![bind_vals[0]], |r| r.get(0))?,
-        _ => conn.query_row(&count_sql, params![bind_vals[0], bind_vals[1]], |r| {
-            r.get(0)
-        })?,
-    };
-
-    let list_sql = format!(
-        "SELECT id, user_id, username, action, target_type, target_id, detail, ip_address, user_agent, COALESCE(CAST(created_at AS TEXT), '') \
-         FROM admin_audit_log {} ORDER BY created_at DESC LIMIT {} OFFSET {}",
-        where_sql,
-        limit,
-        offset.max(0)
-    );
-
-    let mut stmt = conn.prepare(&list_sql)?;
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<AuditEntry> {
         Ok(AuditEntry {
             id: r.get(0)?,
@@ -108,25 +127,10 @@ pub fn query_audit_log(
         })
     };
 
-    let mut entries = Vec::new();
-    match bind_vals.len() {
-        0 => {
-            for row in stmt.query_map([], map_row)? {
-                entries.push(row?);
-            }
-        }
-        1 => {
-            for row in stmt.query_map(params![bind_vals[0]], map_row)? {
-                entries.push(row?);
-            }
-        }
-        _ => {
-            for row in stmt.query_map(params![bind_vals[0], bind_vals[1]], map_row)? {
-                entries.push(row?);
-            }
-        }
-    }
-
+    let entries = conn
+        .prepare_cached(page_sql)?
+        .query_map(bindings.as_slice(), map_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok((entries, total))
 }
 
