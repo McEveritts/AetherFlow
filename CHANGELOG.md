@@ -1,3 +1,14 @@
+## Nightly Patch Notes — December 23, 2026 — v4.1.0
+
+**Before you upgrade:** nothing to do first. Daily transfer totals will be lower from now on, because they were too high before.
+
+- **Server transfer totals no longer count tunnelled and bridged traffic twice:** AetherFlow added up every interface except loopback, so a packet sent through WireGuard, Tailscale, a bridge or a container link was counted there and again on the network card. On one server with a WireGuard peer, that made uploads read 37% too high. Totals now use the physical network cards, or the default-route interface on servers that have none. The other interfaces are still listed, marked *not in total*. Days recorded before this update can't be corrected, so the Data usage panel says which part of the range is too high.
+- **See which apps use your bandwidth:** Data usage on the Overview tab now lists apps by traffic, with uploads and downloads, for the selected range. The numbers come from systemd's IP accounting, which AetherFlow turns on for the apps it manages without restarting them. They include traffic between apps on the same server, such as Apache passing requests to an app, so they can add up to more than the server total. NFS and WireGuard run in the kernel and are not listed. The API is `GET /api/v1/auth/system/network/apps`. Set `AF_APP_NETWORK_ACCOUNTING=false` to turn it off.
+- **Torrent speed advice uses real measurements:** the advisor now works from the server's link speed, its busiest traffic in the last 30 days and what other apps are using. It keeps room for active streams on the upload side only, where they need it. AI suggestions are accepted only inside those limits and can no longer remove a limit altogether.
+- **The network trend is no longer almost always "increasing":** it compared running totals, which only go up. It now compares transfer rates.
+
+---
+
 ## Nightly Patch Notes — December 22, 2026 — v4.1.0
 
 - **40 new Marketplace apps (122 in total):** native, systemd-sandboxed installs for ntfy, Gokapi, Memos, Miniflux, Vikunja, Ollama, Open WebUI, PhotoPrism, code-server, MeTube, Komga, copyparty, Readeck, OliveTin, Kapowarr, HomeBox, Collabora Online (CODE), Actual Budget, Houndarr, Glance, Opengist, Mumble, Tuwunel, PufferPanel, bitmagnet, changedetection.io, Stirling-PDF, Dagu, Node-RED, MediaMTX, Kiwix, Sshwifty, GoAccess, Radicale, Owncast, BookStack, Stash, Trilium Notes, UpSnap and Mylar3. Each one was installed, updated, reinstalled, removed with its data kept, reinstalled onto that data and purged on a disposable Debian 13 VM. Memos, UpSnap, Mylar3, Actual Budget, bitmagnet and HomeBox add a **Nightly** channel, so 40 apps now offer one.

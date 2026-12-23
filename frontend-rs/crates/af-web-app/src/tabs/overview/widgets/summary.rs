@@ -245,6 +245,16 @@ fn render_footer_pairs(segments: Vec<(bool, String)>) -> impl IntoView {
         .collect_view()
 }
 
+/// Tunnel and bridge traffic also crosses a counted interface, so the host rate
+/// leaves it out. Servers that do not report this get the plain row.
+fn interface_row_key(nic: &Value) -> &'static str {
+    if nic["counted"].as_bool() == Some(false) {
+        "{name} · RX {rx} · TX {tx} · not in total"
+    } else {
+        "{name} · RX {rx} · TX {tx}"
+    }
+}
+
 #[component]
 pub(in crate::tabs::overview) fn TelemetrySummary(
     cpu: Signal<Option<f64>>,
@@ -644,7 +654,7 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                                                     let locale = crate::tabs::l10n::locale(context);
                                                     tt_with(
                                                         context,
-                                                        "{name} · RX {rx} · TX {tx}",
+                                                        interface_row_key(&nic),
                                                         &[
                                                             (
                                                                 "name",

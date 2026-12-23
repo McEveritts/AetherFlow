@@ -29,6 +29,12 @@ pub fn get_system_metrics_context() -> String {
             disk.mount_point, disk.device, disk.used_gb, disk.total_gb, disk.used_pct
         ));
     }
+    if let (Some(down), Some(up)) = (
+        m.network.get("down").and_then(|v| v.as_str()),
+        m.network.get("up").and_then(|v| v.as_str()),
+    ) {
+        sb.push_str(&format!("Network: {down} down, {up} up\n"));
+    }
     sb.push_str(&format!("Uptime: {}\n", m.uptime));
     if m.load_average.len() >= 3 {
         sb.push_str(&format!(
@@ -187,6 +193,28 @@ fn classify_metric_trend(
     }
 }
 
+/// Cumulative host counters at one point in time.
+#[derive(Clone)]
+struct NetCounterPoint {
+    at: i64,
+    bytes: i64,
+    source: String,
+}
+
+/// Throughput in bytes per second between neighbouring samples. Skips counter
+/// resets and samples that counted different interfaces.
+fn network_rates(points: &[NetCounterPoint]) -> Vec<f64> {
+    points
+        .windows(2)
+        .filter(|pair| {
+            pair[0].source == pair[1].source
+                && pair[1].at > pair[0].at
+                && pair[1].bytes >= pair[0].bytes
+        })
+        .map(|pair| (pair[1].bytes - pair[0].bytes) as f64 / (pair[1].at - pair[0].at) as f64)
+        .collect()
+}
+
 async fn build_resource_predictions(invoke_ai: bool) -> Response {
     #[derive(Clone)]
     struct HistPoint {
@@ -194,9 +222,8 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
         mem_used_gb: f64,
         mem_total_gb: f64,
         disk_write_bps: f64,
-        net_rx_bytes: i64,
-        net_tx_bytes: i64,
         load_avg_1: f64,
+        net: NetCounterPoint,
     }
 
     enum HistoryLoadError {
@@ -221,9 +248,12 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
                         mem_used_gb: row.get(2)?,
                         mem_total_gb: row.get(3)?,
                         disk_write_bps: row.get(5)?,
-                        net_rx_bytes: row.get(6)?,
-                        net_tx_bytes: row.get(7)?,
                         load_avg_1: row.get(8)?,
+                        net: NetCounterPoint {
+                            at: row.get(10)?,
+                            bytes: row.get::<_, i64>(6)?.saturating_add(row.get(7)?),
+                            source: row.get(11)?,
+                        },
                     })
                 })
                 .map_err(|err| HistoryLoadError::Query(err.to_string()))?;
@@ -273,7 +303,7 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
     let mut cpu_vals = Vec::with_capacity(history.len().max(1));
     let mut mem_pcts = Vec::with_capacity(history.len().max(1));
     let mut disk_writes = Vec::with_capacity(history.len().max(1));
-    let mut net_totals = Vec::with_capacity(history.len().max(1));
+    let net_points: Vec<NetCounterPoint> = history.iter().map(|pt| pt.net.clone()).collect();
     let mut anomalies: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -287,10 +317,6 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
             0.0
         });
         disk_writes.push(m.disk_io.get("write_bytes_sec").copied().unwrap_or(0.0));
-        net_totals.push(
-            (m.total_net_bytes.get("rx").copied().unwrap_or(0)
-                + m.total_net_bytes.get("tx").copied().unwrap_or(0)) as f64,
-        );
     } else {
         for pt in &history {
             cpu_vals.push(pt.cpu_avg);
@@ -301,7 +327,6 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
             };
             mem_pcts.push(mp);
             disk_writes.push(pt.disk_write_bps);
-            net_totals.push((pt.net_rx_bytes.saturating_add(pt.net_tx_bytes)) as f64);
         }
     }
 
@@ -320,7 +345,7 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
     let cpu_slope = compute_linear_slope(&cpu_vals);
     let mem_slope = compute_linear_slope(&mem_pcts);
     let disk_io_slope = compute_linear_slope(&disk_writes);
-    let net_slope = compute_linear_slope(&net_totals);
+    let net_slope = compute_linear_slope(&network_rates(&net_points));
 
     let cpu_trend = classify_metric_trend(cpu_slope, cpu_avg, cpu_max, 90.0);
     let memory_trend = classify_metric_trend(mem_slope, mem_avg, mem_max, 92.0);
@@ -342,9 +367,9 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
     } else {
         "stable"
     };
-    let network_trend = if net_slope > 10_000.0 {
+    let network_trend = if net_slope > 1024.0 {
         "increasing"
-    } else if net_slope < -10_000.0 {
+    } else if net_slope < -1024.0 {
         "decreasing"
     } else {
         "stable"
@@ -603,7 +628,7 @@ pub fn resolve_metrics_history_window_and_limit(
 
 pub const METRICS_PREDICTIONS_HISTORY_SQL: &str = "SELECT COALESCE(CAST(timestamp AS TEXT), ''), COALESCE(cpu_avg, 0), COALESCE(mem_used_gb, 0), COALESCE(mem_total_gb, 0), \
      COALESCE(disk_read_bps, 0), COALESCE(disk_write_bps, 0), COALESCE(net_rx_bytes, 0), COALESCE(net_tx_bytes, 0), \
-     COALESCE(load_avg_1, 0), COALESCE(active_conns, 0) \
+     COALESCE(load_avg_1, 0), COALESCE(active_conns, 0), COALESCE(unixepoch(timestamp), 0), COALESCE(net_counter_source, '') \
      FROM metrics_history WHERE replace(CAST(timestamp AS TEXT), 'T', ' ') >= ?1 \
      ORDER BY replace(CAST(timestamp AS TEXT), 'T', ' ') DESC, id DESC LIMIT 2000";
 
@@ -709,11 +734,7 @@ pub async fn get_metrics_history(Query(q): Query<HashMap<String, String>>) -> Re
             .unwrap_or(30)
             .clamp(1, 90);
         let now = Utc::now();
-        let start = (now.date_naive() - Duration::days(days - 1))
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp();
+        let start = crate::app_network_usage::window_start(now, days);
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let db = af_db::get_read_conn()?;
             Ok(if daily {

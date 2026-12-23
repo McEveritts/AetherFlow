@@ -2,6 +2,7 @@
 
 mod account_cleanup;
 mod app_launch;
+mod app_network_usage;
 pub mod auth;
 pub mod embed;
 pub mod intelligence;

@@ -58,6 +58,10 @@ pub mod job_receipts;
 #[cfg(all(test, unix))]
 mod lifecycle_tests;
 pub mod network;
+mod network_accounting;
+pub use network_accounting::{
+    dispatch_network_accounting, NetworkAccountingOutcome, NetworkAccountingRequest,
+};
 pub mod peer_network;
 pub use peer_network::{
     execute_peer_network_local, PeerCredentialDeleteResponse, PeerCredentialReadResponse,
@@ -691,6 +695,10 @@ pub fn build_runner_router() -> Router {
         .route("/v1/hosts", post(handle_hosts))
         .route("/v1/blueprint/apply", post(handle_blueprint_apply))
         .route("/v1/network", post(handle_network))
+        .route(
+            "/v1/network-accounting",
+            post(network_accounting::handle_network_accounting),
+        )
         .route("/v1/peer-network", post(peer_network::handle_peer_network))
         .route("/v1/peer-storage", post(peer_storage::handle_peer_storage))
         .route(

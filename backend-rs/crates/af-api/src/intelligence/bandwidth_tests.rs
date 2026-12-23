@@ -1,4 +1,8 @@
-use super::bandwidth::{apply_deluge_bandwidth_to_url, apply_qbittorrent_bandwidth_inner};
+use super::bandwidth::{
+    apply_deluge_bandwidth_to_url, apply_qbittorrent_bandwidth_inner, plan_limits, AdvisorInputs,
+};
+use crate::metrics_rollup::Throughput;
+use af_services::network_usage::AppRate;
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 
@@ -114,4 +118,92 @@ async fn bandwidth_apply_validates_deluge_transmission_jsonrpc_and_compensates_q
     assert_eq!(rx.recv().await.unwrap(), format!("limit={}", 2000 * 1024));
     assert_eq!(rx.recv().await.unwrap(), "limit=409600");
     qb_srv.abort();
+}
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+fn host(peak: f64, latest: f64) -> Option<Throughput> {
+    Some(Throughput {
+        peak_rx: peak,
+        peak_tx: peak,
+        latest_rx: latest,
+        latest_tx: latest,
+    })
+}
+
+#[test]
+fn a_stream_reserves_its_bitrate_in_upload_only() {
+    let idle = plan_limits(&AdvisorInputs::default());
+    let streaming = plan_limits(&AdvisorInputs {
+        active_streams: 1,
+        stream_mbps: 20.0,
+        ..Default::default()
+    });
+    assert_eq!(streaming.0, idle.0);
+    // 20 Mbit/s plus 20% headroom is 24 Mbit/s, or 2,929.7 KiB/s.
+    assert_eq!(streaming.1.reserved.round(), 2_930.0);
+    assert_eq!((idle.1.limit - streaming.1.limit).round(), 2_930.0);
+
+    // A paused stream reports no bitrate but keeps the 6 Mbit/s minimum.
+    let paused = plan_limits(&AdvisorInputs {
+        active_streams: 1,
+        ..Default::default()
+    });
+    assert_eq!(paused.1.reserved.round(), 732.0);
+}
+
+#[test]
+fn capacity_follows_measurements_and_never_exceeds_the_link() {
+    let (down, up) = plan_limits(&AdvisorInputs::default());
+    assert_eq!((down.capacity, down.basis), (102_400.0, "default"));
+    assert_eq!((up.capacity, up.basis), (51_200.0, "default"));
+
+    let fast = AdvisorInputs {
+        host: host(400.0 * MIB, 0.0),
+        ..Default::default()
+    };
+    let (down, up) = plan_limits(&fast);
+    assert_eq!((down.capacity, down.basis), (409_600.0, "30-day peak"));
+    assert_eq!((up.capacity, up.basis), (409_600.0, "30-day peak"));
+
+    let slow = AdvisorInputs {
+        link_mbps: Some(10),
+        ..fast
+    };
+    let (down, up) = plan_limits(&slow);
+    for plan in [down, up] {
+        assert_eq!((plan.capacity.round(), plan.basis), (1_221.0, "link speed"));
+        assert!(plan.limit <= plan.capacity && plan.minimum < plan.capacity);
+    }
+}
+
+#[test]
+fn other_apps_are_reserved_only_when_the_torrent_share_is_known() {
+    let mut inputs = AdvisorInputs {
+        host: host(0.0, 30.0 * MIB),
+        torrents: Some(AppRate {
+            rx_bytes_per_sec: 25.0 * MIB,
+            tx_bytes_per_sec: 40.0 * MIB,
+        }),
+        ..Default::default()
+    };
+    let (down, up) = plan_limits(&inputs);
+    assert_eq!(down.reserved, 5.0 * 1024.0);
+    assert_eq!(up.reserved, 0.0);
+
+    inputs.torrents = None;
+    let (down, up) = plan_limits(&inputs);
+    assert_eq!((down.reserved, up.reserved), (0.0, 0.0));
+}
+
+#[test]
+fn heavy_load_lowers_limits_but_never_to_unlimited() {
+    let busy = plan_limits(&AdvisorInputs {
+        cpu_pct: 95.0,
+        active_streams: 40,
+        stream_mbps: 900.0,
+        ..Default::default()
+    });
+    assert_eq!(busy.0.limit, 102_400.0 * 0.45);
+    assert_eq!(busy.1.limit, 5_120.0);
 }

@@ -638,6 +638,8 @@ pub(super) struct DailyUsageSummary {
     pub(super) conflicting_samples: usize,
     pub(super) invalid_samples: usize,
     pub(super) counter_resets: usize,
+    /// Last day whose total also includes tunnel, bridge and container traffic.
+    pub(super) overcounted_through: Option<String>,
 }
 
 impl DailyUsageSummary {
@@ -857,6 +859,7 @@ pub(super) fn derive_daily_usage(rows: &[Value]) -> DailyUsageSummary {
         conflicting_samples,
         invalid_samples,
         counter_resets,
+        overcounted_through: None,
     }
 }
 
@@ -921,6 +924,7 @@ pub(super) fn decode_daily_usage(payload: &Value) -> DailyUsageSummary {
             conflicting_samples: count_field("conflicting_samples"),
             invalid_samples: count_field("invalid_samples"),
             counter_resets: count_field("counter_resets"),
+            overcounted_through: raw_text(payload, &["/overcounted_through"]),
         };
     }
     derive_daily_usage(&crate::state::json_rows(payload))

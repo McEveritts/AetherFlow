@@ -1,6 +1,8 @@
 use super::ai_providers::{call_configured_ai, clean_json_fence, resolve_provider_settings};
 use super::telemetry::get_system_metrics_context;
 use crate::auth::api_error;
+use crate::metrics_rollup::Throughput;
+use af_services::network_usage::AppRate;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use once_cell::sync::Lazy;
@@ -8,6 +10,163 @@ use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+/// Torrent clients whose limits [`bandwidth_apply`] can set.
+const MANAGED_TORRENT_CLIENTS: [&str; 3] = ["transmission", "qbittorrent", "deluge"];
+
+// Limits, capacities and reserves are KiB/s, the unit torrent clients use. The
+// `_kbps` field names of the API predate this module and mean the same thing.
+const DEFAULT_DOWN_KIB: f64 = 102_400.0;
+const DEFAULT_UP_KIB: f64 = 51_200.0;
+const MIN_DOWN_KIB: f64 = 10_240.0;
+const MIN_UP_KIB: f64 = 5_120.0;
+
+/// Upload kept free per stream when the player reports less, in Mbit/s.
+const STREAM_MIN_MBPS: f64 = 6.0;
+const TRANSCODE_MIN_MBPS: f64 = 8.0;
+/// Room for bitrate spikes above the reported stream bitrate.
+const STREAM_HEADROOM: f64 = 1.2;
+
+fn mbps_to_kib(mbps: f64) -> f64 {
+    mbps * 1_000_000.0 / 8.0 / 1024.0
+}
+
+fn kib_to_mib(kib: f64) -> f64 {
+    kib / 1024.0
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AdvisorInputs {
+    pub(super) cpu_pct: f64,
+    pub(super) disk_io_mb_s: f64,
+    pub(super) active_streams: i64,
+    pub(super) active_transcodes: i64,
+    pub(super) stream_mbps: f64,
+    pub(super) link_mbps: Option<u64>,
+    /// Host throughput in bytes per second, from the metrics history.
+    pub(super) host: Option<Throughput>,
+    /// Current traffic of the managed torrent clients. `None` if not measured.
+    pub(super) torrents: Option<AppRate>,
+}
+
+/// One direction of the recommendation, in KiB/s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LimitPlan {
+    pub(super) capacity: f64,
+    pub(super) basis: &'static str,
+    /// Traffic of everything except the torrent clients.
+    pub(super) reserved: f64,
+    pub(super) minimum: f64,
+    pub(super) maximum: f64,
+    pub(super) limit: f64,
+}
+
+impl LimitPlan {
+    fn new(
+        default: f64,
+        minimum: f64,
+        peak: Option<f64>,
+        link: Option<f64>,
+        reserved: f64,
+        load_factor: f64,
+    ) -> Self {
+        let (mut capacity, mut basis) = match peak {
+            Some(peak) if peak > default => (peak, "30-day peak"),
+            _ => (default, "default"),
+        };
+        if let Some(link) = link.filter(|link| *link <= capacity) {
+            (capacity, basis) = (link, "link speed");
+        }
+        // On a slow link the usual minimum would exceed the line itself.
+        let minimum = minimum.min(capacity / 4.0);
+        Self {
+            capacity,
+            basis,
+            reserved,
+            minimum,
+            maximum: (capacity - reserved).max(minimum),
+            limit: (capacity * load_factor - reserved).clamp(minimum, capacity),
+        }
+    }
+
+    /// Whether a limit from the AI provider is inside the measured bounds. Zero
+    /// means "unlimited" to the torrent clients, so it never is.
+    fn allows(&self, value: Option<&serde_json::Value>) -> bool {
+        value
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|kib| (self.minimum..=self.maximum).contains(&(kib as f64)))
+    }
+}
+
+pub(super) fn load_factor(inputs: &AdvisorInputs) -> f64 {
+    if inputs.cpu_pct > 85.0 || inputs.disk_io_mb_s > 250.0 {
+        0.45
+    } else if inputs.cpu_pct > 65.0 || inputs.active_transcodes > 0 {
+        0.70
+    } else {
+        0.90
+    }
+}
+
+/// Download and upload limits for the torrent clients.
+pub(super) fn plan_limits(inputs: &AdvisorInputs) -> (LimitPlan, LimitPlan) {
+    let link = inputs.link_mbps.map(|mbps| mbps_to_kib(mbps as f64));
+    // Without per-app data the other apps' share is unknown, not the whole host.
+    let other = |host: fn(&Throughput) -> f64, torrents: fn(&AppRate) -> f64| {
+        inputs
+            .host
+            .as_ref()
+            .zip(inputs.torrents.as_ref())
+            .map_or(0.0, |(total, clients)| {
+                (host(total) - torrents(clients)).max(0.0) / 1024.0
+            })
+    };
+    let streams = (inputs.stream_mbps * STREAM_HEADROOM).max(
+        inputs.active_streams as f64 * STREAM_MIN_MBPS
+            + inputs.active_transcodes as f64 * TRANSCODE_MIN_MBPS,
+    );
+    let factor = load_factor(inputs);
+    let down = LimitPlan::new(
+        DEFAULT_DOWN_KIB,
+        MIN_DOWN_KIB,
+        inputs.host.map(|host| host.peak_rx / 1024.0),
+        link,
+        other(|host| host.latest_rx, |clients| clients.rx_bytes_per_sec),
+        factor,
+    );
+    // Streams leave the server, so they only compete for upload.
+    let up = LimitPlan::new(
+        DEFAULT_UP_KIB,
+        MIN_UP_KIB,
+        inputs.host.map(|host| host.peak_tx / 1024.0),
+        link,
+        other(|host| host.latest_tx, |clients| clients.tx_bytes_per_sec).max(mbps_to_kib(streams)),
+        factor,
+    );
+    (down, up)
+}
+
+/// Host throughput over the last 30 days and the torrent clients' current share.
+fn measured_traffic() -> (Option<Throughput>, Option<AppRate>) {
+    let now = chrono::Utc::now().timestamp();
+    let host = af_db::get_read_conn()
+        .and_then(|conn| {
+            Ok(crate::metrics_rollup::throughput(
+                &conn,
+                now - 30 * 86_400,
+                now,
+            )?)
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Bandwidth analysis has no throughput history");
+            None
+        });
+    let torrents = af_services::network_usage::current_rates().map(|rates| {
+        af_services::network_usage::combined_rate(&rates, &MANAGED_TORRENT_CLIENTS)
+            .unwrap_or_default()
+    });
+    (host, torrents)
+}
 
 pub async fn bandwidth_analyze() -> Response {
     let ps = resolve_provider_settings();
@@ -35,14 +194,10 @@ pub async fn bandwidth_analyze() -> Response {
     )
     .await
     .ok();
-    let active_streams = live_streaming
-        .as_ref()
-        .map(|d| d.live_summary.active_streams)
-        .unwrap_or(0);
-    let active_transcodes = live_streaming
-        .as_ref()
-        .map(|d| d.live_summary.transcode_count)
-        .unwrap_or(0);
+    let live = live_streaming.as_ref().map(|d| &d.live_summary);
+    let (host, torrents) = tokio::task::spawn_blocking(measured_traffic)
+        .await
+        .unwrap_or_default();
 
     let mem_used = m.memory.get("used").copied().unwrap_or(0.0);
     let mem_total = m.memory.get("total").copied().unwrap_or(0.0);
@@ -55,42 +210,39 @@ pub async fn bandwidth_analyze() -> Response {
     let disk_write_bps = m.disk_io.get("write_bytes_sec").copied().unwrap_or(0.0);
     let disk_io_mb_s = (disk_read_bps + disk_write_bps) / (1024.0 * 1024.0);
 
-    // Dynamic bandwidth calculation scaled by CPU, disk I/O, and active media streams
-    let base_down_kbps: i64 = 102_400; // 100 MB/s baseline
-    let base_up_kbps: i64 = 51_200; // 50 MB/s baseline
-
-    let load_factor = if m.cpu_usage > 85.0 || disk_io_mb_s > 250.0 {
-        0.45
-    } else if m.cpu_usage > 65.0 || active_transcodes > 0 {
-        0.70
-    } else if m.cpu_usage < 25.0 && active_streams == 0 {
-        1.25
-    } else {
-        1.0
+    let inputs = AdvisorInputs {
+        cpu_pct: m.cpu_usage,
+        disk_io_mb_s,
+        active_streams: live.map_or(0, |s| s.active_streams as i64),
+        active_transcodes: live.map_or(0, |s| s.transcode_count as i64),
+        stream_mbps: live.map_or(0.0, |s| s.total_bandwidth_mbps),
+        link_mbps: af_hardware::default_link_speed_mbps(),
+        host,
+        torrents,
     };
-
-    let stream_headroom_kbps = (active_streams as i64) * 6_000 + (active_transcodes as i64) * 8_000;
-    let recommended_download_kbps =
-        (((base_down_kbps as f64) * load_factor) as i64 - stream_headroom_kbps).max(10_240);
-    let recommended_upload_kbps =
-        (((base_up_kbps as f64) * load_factor) as i64 - stream_headroom_kbps).max(5_120);
+    let (down, up) = plan_limits(&inputs);
 
     let swarm_health = if m.cpu_usage > 85.0 || mem_pct > 90.0 || disk_io_mb_s > 250.0 {
         "congested"
-    } else if m.cpu_usage < 25.0 && active_streams == 0 {
+    } else if m.cpu_usage < 25.0 && inputs.active_streams == 0 {
         "underutilized"
     } else {
         "healthy"
     };
 
-    let mut suggestions = vec![
-        "Maintain 20% egress headroom for Jellyfin direct-stream spikes".to_string(),
-        "Enable alternative speed limits during active transcoding sessions".to_string(),
-    ];
-    if active_streams > 0 {
+    let mut suggestions =
+        vec!["Enable alternative speed limits during active transcoding sessions".to_string()];
+    if down.basis == "default" || up.basis == "default" {
+        suggestions.push(
+            "The line speed is unknown, so part of this estimate uses defaults of 100 MiB/s down and 50 MiB/s up. Set lower limits if your connection is slower."
+                .to_string(),
+        );
+    }
+    if inputs.active_streams > 0 {
         suggestions.push(format!(
-            "Reserved {} kbps egress headroom for {} active media stream(s)",
-            stream_headroom_kbps, active_streams
+            "Keeps {:.1} MiB/s of upload free for {} active media stream(s) and other apps",
+            kib_to_mib(up.reserved),
+            inputs.active_streams
         ));
     }
     if disk_io_mb_s > 100.0 {
@@ -100,12 +252,43 @@ pub async fn bandwidth_analyze() -> Response {
         ));
     }
 
+    let direction = |name: &str, plan: &LimitPlan, now: Option<f64>, clients: Option<f64>| {
+        let measured = |bytes: Option<f64>| {
+            bytes.map_or("unknown".to_string(), |b| {
+                format!("{:.0} KiB/s", b / 1024.0)
+            })
+        };
+        format!(
+            "{name}: capacity {:.0} KiB/s ({}), host traffic now {}, torrent clients now {}, reserved for everything else {:.0} KiB/s, allowed range {:.0}-{:.0} KiB/s, calculated limit {:.0} KiB/s",
+            plan.capacity,
+            plan.basis,
+            measured(now),
+            measured(clients),
+            plan.reserved,
+            plan.minimum.ceil(),
+            plan.maximum.floor(),
+            plan.limit
+        )
+    };
     let prompt = format!(
-        "Analyze the current server state and recommend optimal torrent bandwidth limits.\n\n{}\n\nActive Streams: {} (Transcodes: {})\nDisk I/O: {:.2} MB/s\n\nReturn a JSON object with these exact fields:\n- \"recommended_upload_kbps\": integer (in KB/s)\n- \"recommended_download_kbps\": integer (in KB/s)\n- \"reasoning\": string (1-2 sentences explaining why)\n- \"confidence\": float (0.0-1.0)\n- \"swarm_health\": string (\"healthy\", \"congested\", or \"underutilized\")\n- \"suggestions\": array of strings (2-3 actionable tips)\n\nOnly return valid JSON, no markdown fences.",
+        "Analyze the current server state and recommend optimal torrent bandwidth limits.\n\n{}\n\nActive Streams: {} (Transcodes: {}), total stream bitrate {:.1} Mbit/s\nDisk I/O: {:.2} MB/s\n{}\n{}\n\nAll limits are KiB/s (1 KiB/s = 8.192 kbit/s). Stay inside the allowed range of each direction.\n\nReturn a JSON object with these exact fields:\n- \"recommended_upload_kbps\": integer (in KiB/s)\n- \"recommended_download_kbps\": integer (in KiB/s)\n- \"reasoning\": string (1-2 sentences explaining why)\n- \"confidence\": float (0.0-1.0)\n- \"swarm_health\": string (\"healthy\", \"congested\", or \"underutilized\")\n- \"suggestions\": array of strings (2-3 actionable tips)\n\nOnly return valid JSON, no markdown fences.",
         get_system_metrics_context(),
-        active_streams,
-        active_transcodes,
-        disk_io_mb_s
+        inputs.active_streams,
+        inputs.active_transcodes,
+        inputs.stream_mbps,
+        disk_io_mb_s,
+        direction(
+            "Download",
+            &down,
+            host.map(|h| h.latest_rx),
+            torrents.map(|t| t.rx_bytes_per_sec)
+        ),
+        direction(
+            "Upload",
+            &up,
+            host.map(|h| h.latest_tx),
+            torrents.map(|t| t.tx_bytes_per_sec)
+        ),
     );
 
     if let Ok(ai_text) = call_configured_ai(
@@ -117,26 +300,39 @@ pub async fn bandwidth_analyze() -> Response {
     {
         let cleaned = clean_json_fence(&ai_text);
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-            if parsed.get("recommended_upload_kbps").is_some()
-                && parsed.get("recommended_download_kbps").is_some()
+            if up.allows(parsed.get("recommended_upload_kbps"))
+                && down.allows(parsed.get("recommended_download_kbps"))
             {
                 return Json(parsed).into_response();
             }
+            tracing::warn!("AI bandwidth recommendation was outside the measured bounds");
         }
     }
 
+    let confidence = match (down.basis, up.basis) {
+        ("default", "default") => 0.5,
+        ("default", _) | (_, "default") => 0.65,
+        _ => 0.85,
+    };
     Json(serde_json::json!({
-        "recommended_upload_kbps": recommended_upload_kbps,
-        "recommended_download_kbps": recommended_download_kbps,
+        "recommended_upload_kbps": up.limit as i64,
+        "recommended_download_kbps": down.limit as i64,
         "reasoning": format!(
-            "Evaluated live CPU load ({:.1}%), memory utilization ({:.1}%), disk I/O ({:.1} MB/s), and {} active service(s) / {} active stream(s).",
+            "Assumes {:.0} MiB/s down ({}) and {:.0} MiB/s up ({}). Keeps {:.1} MiB/s down and {:.1} MiB/s up free for {} active stream(s) and other apps. Uses {:.0}% of the line at {:.1}% CPU, {:.1}% memory and {:.1} MB/s disk I/O with {} active service(s).",
+            kib_to_mib(down.capacity),
+            down.basis,
+            kib_to_mib(up.capacity),
+            up.basis,
+            kib_to_mib(down.reserved),
+            kib_to_mib(up.reserved),
+            inputs.active_streams,
+            load_factor(&inputs) * 100.0,
             m.cpu_usage,
             mem_pct,
             disk_io_mb_s,
             active_services.len(),
-            active_streams
         ),
-        "confidence": 0.89,
+        "confidence": confidence,
         "swarm_health": swarm_health,
         "suggestions": suggestions,
     }))

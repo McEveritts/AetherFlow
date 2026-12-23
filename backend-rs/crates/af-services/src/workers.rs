@@ -57,12 +57,19 @@ pub fn start_metrics_recorder() {
         let mut last_prune = Instant::now();
         let mut prev_net_rx: Option<u64> = None;
         let mut prev_net_tx: Option<u64> = None;
+        let mut prev_net_source = String::new();
         let mut prev_sample_at: Option<Instant> = None;
 
         loop {
             ticker.tick().await;
 
-            record_metrics_snapshot(&mut prev_net_rx, &mut prev_net_tx, &mut prev_sample_at);
+            record_metrics_snapshot(
+                &mut prev_net_rx,
+                &mut prev_net_tx,
+                &mut prev_net_source,
+                &mut prev_sample_at,
+            );
+            crate::network_usage::sample().await;
 
             if last_prune.elapsed() >= Duration::from_secs(3600) {
                 prune_old_metrics();
@@ -104,6 +111,7 @@ fn ensure_metrics_history_columns_with_connection(conn: &rusqlite::Connection) {
 fn record_metrics_snapshot(
     prev_net_rx: &mut Option<u64>,
     prev_net_tx: &mut Option<u64>,
+    prev_net_source: &mut String,
     prev_sample_at: &mut Option<Instant>,
 ) {
     let metrics = af_hardware::get_system_metrics_core();
@@ -143,6 +151,17 @@ fn record_metrics_snapshot(
 
     let total_rx = metrics.total_net_bytes.get("rx").copied().unwrap_or(0);
     let total_tx = metrics.total_net_bytes.get("tx").copied().unwrap_or(0);
+    let net_source = metrics
+        .network
+        .get("counter_source")
+        .and_then(|source| source.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if *prev_net_source != net_source {
+        // Totals from another set of interfaces are not comparable.
+        *prev_net_rx = None;
+        *prev_net_tx = None;
+    }
 
     let (net_rx_mb, net_tx_mb) = match (*prev_net_rx, *prev_net_tx, *prev_sample_at) {
         (Some(last_rx), Some(last_tx), Some(last_at)) => {
@@ -174,6 +193,7 @@ fn record_metrics_snapshot(
 
     *prev_net_rx = Some(total_rx);
     *prev_net_tx = Some(total_tx);
+    prev_net_source.clone_from(&net_source);
     *prev_sample_at = Some(now_inst);
 
     let load_avg_1 = metrics.load_average.first().copied().unwrap_or(0.0);
@@ -190,8 +210,8 @@ fn record_metrics_snapshot(
     let res = conn.execute(
         "INSERT INTO metrics_history (
             timestamp, cpu_usage, memory_pct, swap_pct, disk_read_mb, disk_write_mb, net_rx_mb, net_tx_mb,
-            cpu_avg, mem_used_gb, mem_total_gb, disk_read_bps, disk_write_bps, net_rx_bytes, net_tx_bytes, load_avg_1, active_conns
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?2, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            cpu_avg, mem_used_gb, mem_total_gb, disk_read_bps, disk_write_bps, net_rx_bytes, net_tx_bytes, load_avg_1, active_conns, net_counter_source
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?2, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             timestamp,
             cpu_usage,
@@ -209,6 +229,7 @@ fn record_metrics_snapshot(
             total_tx as i64,
             load_avg_1,
             active_conns,
+            net_source,
         ],
     );
 
@@ -242,6 +263,9 @@ fn prune_old_metrics() {
     let Ok(conn) = af_db::get_conn() else {
         return;
     };
+    if let Err(err) = conn.execute(af_db::PRUNE_APP_NETWORK_USAGE_SQL, []) {
+        tracing::error!(error = %err, "metrics recorder: failed to prune app network usage");
+    }
     match conn.execute(af_db::PRUNE_METRICS_HISTORY_SQL, []) {
         Ok(rows) if rows > 0 => {
             tracing::info!(

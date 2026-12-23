@@ -520,6 +520,11 @@ const ALLOWED_RULES: &[AllowedRule] = &[
     },
     AllowedRule {
         method: "GET",
+        pattern: "/api/v1/auth/system/network/apps",
+        requirement: ScopeRequirement::Area(Area::Services, Mode::Read),
+    },
+    AllowedRule {
+        method: "GET",
         pattern: "/api/v1/auth/system/hardware",
         requirement: ScopeRequirement::AnyReadAccess,
     },

@@ -1,3 +1,4 @@
+mod app_network_usage;
 mod audit;
 mod auth;
 mod crypto;
@@ -33,6 +34,10 @@ use crate::schema::{
     ensure_column, ensure_pending_actions_schema_invariants, ensure_security_schema_invariants,
 };
 
+pub use app_network_usage::{
+    add_app_network_usage, app_network_usage_first_hour, app_network_usage_since, AppNetworkUsage,
+    PRUNE_APP_NETWORK_USAGE_SQL,
+};
 pub use audit::{list_audit_entries, query_audit_log, record_audit, AuditEntry};
 pub use auth::{
     begin_mfa_attempt, begin_mfa_attempt_with_epoch, cache_revoked_token, consume_mfa_challenge,
@@ -970,6 +975,10 @@ pub fn init_db() -> anyhow::Result<()> {
     conn.execute_batch(ACCOUNT_STORAGE_CLEANUP_SCHEMA)?;
     conn.execute_batch(FILESHARE_PENDING_PUBLISHES_SCHEMA)?;
     conn.execute_batch(PACKAGE_UPDATE_CHANNELS_SCHEMA)?;
+    conn.execute_batch(app_network_usage::APP_NETWORK_USAGE_SCHEMA)?;
+    // Names the interfaces behind net_rx_bytes and net_tx_bytes. NULL marks rows
+    // from releases that also counted tunnels, bridges and veth pairs.
+    ensure_column(&conn, "metrics_history", "net_counter_source", "TEXT")?;
     ensure_column(
         &conn,
         "base_domain_sync_state",

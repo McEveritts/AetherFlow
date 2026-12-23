@@ -66,6 +66,8 @@ use catalog::{
     launch_target, package_lock_installed, populate_package_core_statuses, INVENTORY_CORE_UNITS,
 };
 
+pub mod network_usage;
+
 pub use service_control::{
     control_service, control_service_with_manager, is_service_control_timeout, runner_systemctl,
 };

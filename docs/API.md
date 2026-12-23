@@ -68,6 +68,7 @@ Provides hardware telemetry, `systemd` service lifecycle control (via `aetherflo
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/auth/system/metrics` | Returns live CPU, RAM, swap, disk I/O, network, and NVML/DRM GPU metrics (`GET /api/v1/auth/system/hardware` returns hardware inventory). |
+| `GET` | `/api/v1/auth/system/network/apps?days=30` | Returns measured network traffic per app for the last 1–90 calendar days (UTC), busiest first, with the rates of the last minute. `status` is `starting`, `active`, `unsupported`, `unavailable`, or `disabled`. |
 | `GET` | `/api/v1/auth/services` | Lists managed `systemd` services, ports, subdomains, and runtime states. |
 | `POST` | `/api/v1/admin/services/{name}/control` | Dispatches allowlisted `systemctl` actions (`start`, `stop`, `restart` only; `enable`/`disable` are rejected with HTTP `400` and restricted to the `af service` CLI) over `/run/aetherflow/runner.sock`. |
 | `GET` | `/api/v1/admin/services/restart/status` | Polls deferred core service restart status (`?job_unit=...`) and reconciles `pending_actions` receipts for local admins or `services: write` peer grants (see §7 and §8 below; read-only `services: read` peer grants do not mutate receipts). |

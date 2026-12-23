@@ -1,0 +1,362 @@
+//! Host network counters that count each byte on the wire once.
+//!
+//! A packet sent through a VPN tunnel, bridge or `veth` pair crosses several
+//! interfaces, and the kernel counts it on every one of them. Host totals
+//! therefore come from physical NICs only. A container has no physical NIC, so
+//! it uses the interface that carries its default route.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+const SYS_CLASS_NET: &str = "/sys/class/net";
+/// `ARPHRD_NONE`, the link type of WireGuard and TUN devices.
+const ARPHRD_NONE: &str = "65534";
+
+pub(crate) type InterfaceCounters = BTreeMap<String, (u64, u64)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterfaceKind {
+    Physical,
+    Tunnel,
+    Virtual,
+}
+
+impl InterfaceKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Physical => "physical",
+            Self::Tunnel => "tunnel",
+            Self::Virtual => "virtual",
+        }
+    }
+}
+
+/// Cumulative counters of the interfaces that make up the host totals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostCounters {
+    pub(crate) counted: InterfaceCounters,
+}
+
+impl HostCounters {
+    pub(crate) fn totals(&self) -> (u64, u64) {
+        self.counted.values().fold((0, 0), |(rx, tx), counters| {
+            (rx.saturating_add(counters.0), tx.saturating_add(counters.1))
+        })
+    }
+
+    /// Names the counted interfaces. Totals from different sources are not
+    /// comparable, so history stores this next to each sample.
+    pub(crate) fn source(&self) -> String {
+        self.counted
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Bytes moved since `previous`. An interface that just appeared or whose
+    /// counter went backwards has no known delta and contributes nothing.
+    pub(crate) fn delta_since(&self, previous: &Self) -> (u64, u64) {
+        self.counted
+            .iter()
+            .filter_map(|(name, now)| previous.counted.get(name).map(|before| (now, before)))
+            .fold((0, 0), |(rx, tx), (now, before)| {
+                (
+                    rx.saturating_add(now.0.saturating_sub(before.0)),
+                    tx.saturating_add(now.1.saturating_sub(before.1)),
+                )
+            })
+    }
+}
+
+pub(crate) fn parse_proc_net_dev(content: &str) -> InterfaceCounters {
+    content
+        .lines()
+        .skip(2)
+        .filter_map(|line| {
+            let (name, stats) = line.split_once(':')?;
+            let columns: Vec<&str> = stats.split_whitespace().collect();
+            let rx = columns.first()?.parse().ok()?;
+            let tx = columns.get(8)?.parse().ok()?;
+            Some((name.trim().to_string(), (rx, tx)))
+        })
+        .filter(|(name, _)| name != "lo")
+        .collect()
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_string())
+}
+
+fn is_device_backed(sys_class_net: &Path, name: &str) -> bool {
+    sys_class_net.join(name).join("device").exists()
+}
+
+fn interface_kind_in(sys_class_net: &Path, name: &str) -> InterfaceKind {
+    let interface = sys_class_net.join(name);
+    if is_device_backed(sys_class_net, name) {
+        // A VF behind a synthetic NIC (Hyper-V, virtio failover) is mirrored in
+        // its master's counters. Bond slaves are not: a bond has no device.
+        let mirrored = fs::read_link(interface.join("master"))
+            .ok()
+            .and_then(|master| Some(master.file_name()?.to_str()?.to_string()))
+            .is_some_and(|master| is_device_backed(sys_class_net, &master));
+        return if mirrored {
+            InterfaceKind::Virtual
+        } else {
+            InterfaceKind::Physical
+        };
+    }
+    if read_trimmed(&interface.join("type")).as_deref() == Some(ARPHRD_NONE) {
+        InterfaceKind::Tunnel
+    } else {
+        InterfaceKind::Virtual
+    }
+}
+
+pub(crate) fn interface_kind(name: &str) -> InterfaceKind {
+    interface_kind_in(Path::new(SYS_CLASS_NET), name)
+}
+
+/// Interfaces with an active IPv4 or IPv6 default route.
+fn default_route_interfaces(ipv4: &str, ipv6: &str) -> BTreeSet<String> {
+    const RTF_UP: u32 = 0x1;
+    const RTF_REJECT: u32 = 0x200;
+    let usable = |flags: &str| {
+        u32::from_str_radix(flags, 16)
+            .is_ok_and(|flags| flags & RTF_UP != 0 && flags & RTF_REJECT == 0)
+    };
+    let v4 = ipv4.lines().skip(1).filter_map(|line| {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        (columns.len() >= 8
+            && columns[1] == "00000000"
+            && columns[7] == "00000000"
+            && usable(columns[3]))
+        .then(|| columns[0].to_string())
+    });
+    let v6 = ipv6.lines().filter_map(|line| {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        (columns.len() >= 10
+            && columns[0].bytes().all(|digit| digit == b'0')
+            && columns[1] == "00"
+            && usable(columns[8]))
+        .then(|| columns[9].to_string())
+    });
+    v4.chain(v6).filter(|name| name != "lo").collect()
+}
+
+fn read_default_routes() -> BTreeSet<String> {
+    default_route_interfaces(
+        &fs::read_to_string("/proc/net/route").unwrap_or_default(),
+        &fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
+    )
+}
+
+/// Picks the interfaces whose counters add up to the host's own traffic.
+fn select_counted(
+    all: InterfaceCounters,
+    sys_class_net: &Path,
+    default_routes: impl FnOnce() -> BTreeSet<String>,
+) -> HostCounters {
+    let kinds: BTreeMap<String, InterfaceKind> = all
+        .keys()
+        .map(|name| (name.clone(), interface_kind_in(sys_class_net, name)))
+        .collect();
+    let keep = |accept: &dyn Fn(&str, InterfaceKind) -> bool| -> InterfaceCounters {
+        all.iter()
+            .filter(|(name, _)| accept(name, kinds[*name]))
+            .map(|(name, counters)| (name.clone(), *counters))
+            .collect()
+    };
+
+    let mut counted = keep(&|_, kind| kind == InterfaceKind::Physical);
+    if counted.is_empty() {
+        let routes = default_routes();
+        counted = keep(&|name, kind| kind != InterfaceKind::Tunnel && routes.contains(name));
+    }
+    if counted.is_empty() {
+        counted = keep(&|_, kind| kind != InterfaceKind::Tunnel);
+    }
+    if counted.is_empty() {
+        counted = all;
+    }
+    HostCounters { counted }
+}
+
+/// `None` when the platform has no `/proc/net/dev`.
+pub(crate) fn read_host_counters() -> Option<HostCounters> {
+    let content = fs::read_to_string("/proc/net/dev").ok()?;
+    Some(select_counted(
+        parse_proc_net_dev(&content),
+        Path::new(SYS_CLASS_NET),
+        read_default_routes,
+    ))
+}
+
+/// Negotiated speed of the link that carries the default route, in Mbit/s.
+///
+/// Virtual NICs usually report no speed. That is unknown, not zero.
+fn link_speed_in(
+    sys_class_net: &Path,
+    default_routes: &BTreeSet<String>,
+    counted: &HostCounters,
+) -> Option<u64> {
+    let speed = |name: &str| {
+        read_trimmed(&sys_class_net.join(name).join("speed"))?
+            .parse::<i64>()
+            .ok()
+            .filter(|mbps| *mbps > 0 && *mbps < i64::from(u32::MAX))
+            .map(|mbps| mbps as u64)
+    };
+    default_routes
+        .iter()
+        .filter_map(|name| speed(name))
+        .max()
+        .or_else(|| counted.counted.keys().filter_map(|name| speed(name)).max())
+}
+
+/// See [`link_speed_in`].
+pub fn default_link_speed_mbps() -> Option<u64> {
+    link_speed_in(
+        Path::new(SYS_CLASS_NET),
+        &read_default_routes(),
+        &read_host_counters().unwrap_or_default(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROC_NET_DEV: &str = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 9000 1 0 0 0 0 0 0 9000 1 0 0 0 0 0 0
+  eth0: 1000 1 0 0 0 0 0 0 5000 1 0 0 0 0 0 0
+   wg0:  400 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0
+docker0: 300 1 0 0 0 0 0 0  700 1 0 0 0 0 0 0
+";
+
+    struct Sysfs(std::path::PathBuf);
+
+    impl Sysfs {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("af-net-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        fn interface(&self, name: &str, physical: bool, link_type: &str) -> &Self {
+            let dir = self.0.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("type"), link_type).unwrap();
+            if physical {
+                fs::create_dir_all(dir.join("device")).unwrap();
+            }
+            self
+        }
+
+        fn select(&self, content: &str, routes: &[&str]) -> HostCounters {
+            select_counted(parse_proc_net_dev(content), &self.0, || {
+                routes.iter().map(|name| name.to_string()).collect()
+            })
+        }
+    }
+
+    impl Drop for Sysfs {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn tunnel_and_bridge_traffic_is_not_added_to_the_physical_nic() {
+        let sysfs = Sysfs::new("physical");
+        sysfs
+            .interface("eth0", true, "1\n")
+            .interface("wg0", false, "65534\n")
+            .interface("docker0", false, "1\n");
+        let counters = sysfs.select(PROC_NET_DEV, &["wg0"]);
+        assert_eq!(counters.totals(), (1000, 5000));
+        assert_eq!(counters.source(), "eth0");
+        assert_eq!(interface_kind_in(&sysfs.0, "wg0"), InterfaceKind::Tunnel);
+        assert_eq!(
+            interface_kind_in(&sysfs.0, "docker0"),
+            InterfaceKind::Virtual
+        );
+    }
+
+    #[test]
+    fn containers_count_the_default_route_and_never_its_tunnel() {
+        let sysfs = Sysfs::new("container");
+        sysfs
+            .interface("eth0", false, "1\n")
+            .interface("wg0", false, "65534\n")
+            .interface("docker0", false, "1\n");
+        assert_eq!(sysfs.select(PROC_NET_DEV, &["eth0"]).source(), "eth0");
+        // A full-tunnel VPN owns the default route; its packets still leave by eth0.
+        let full_tunnel = sysfs.select(PROC_NET_DEV, &["wg0"]);
+        assert_eq!(full_tunnel.source(), "docker0,eth0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bond_slaves_count_but_a_vf_mirrored_by_its_master_does_not() {
+        let sysfs = Sysfs::new("master");
+        sysfs
+            .interface("bond0", false, "1\n")
+            .interface("eth0", true, "1\n")
+            .interface("syn0", true, "1\n")
+            .interface("vf0", true, "1\n");
+        std::os::unix::fs::symlink("../bond0", sysfs.0.join("eth0/master")).unwrap();
+        std::os::unix::fs::symlink("../syn0", sysfs.0.join("vf0/master")).unwrap();
+        assert_eq!(interface_kind_in(&sysfs.0, "eth0"), InterfaceKind::Physical);
+        assert_eq!(interface_kind_in(&sysfs.0, "syn0"), InterfaceKind::Physical);
+        assert_eq!(interface_kind_in(&sysfs.0, "vf0"), InterfaceKind::Virtual);
+    }
+
+    #[test]
+    fn deltas_ignore_new_interfaces_and_counter_resets() {
+        let counters = |entries: &[(&str, u64, u64)]| HostCounters {
+            counted: entries
+                .iter()
+                .map(|(name, rx, tx)| (name.to_string(), (*rx, *tx)))
+                .collect(),
+        };
+        let before = counters(&[("eth0", 100, 500)]);
+        let after = counters(&[("eth0", 150, 20), ("eth1", 9_000, 9_000)]);
+        assert_eq!(after.delta_since(&before), (50, 0));
+    }
+
+    #[test]
+    fn default_routes_skip_unreachable_and_loopback_entries() {
+        let v4 =
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                  eth0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+                  eth1\t0000A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        let zeros = "0".repeat(32);
+        let v6 = format!(
+            "{zeros} 00 {zeros} 00 {zeros} 00000400 00000001 00000000 00000003 ens3\n\
+             {zeros} 00 {zeros} 00 {zeros} ffffffff 00000001 00000000 00200200 lo\n\
+             {zeros} 00 {zeros} 00 {zeros} ffffffff 00000001 00000000 00000200 dead0\n"
+        );
+        let names: Vec<_> = default_route_interfaces(v4, &v6).into_iter().collect();
+        assert_eq!(names, ["ens3", "eth0"]);
+    }
+
+    #[test]
+    fn link_speed_is_unknown_when_the_driver_reports_none() {
+        let sysfs = Sysfs::new("speed");
+        sysfs.interface("eth0", true, "1\n");
+        let routes = BTreeSet::from(["eth0".to_string()]);
+        let read = || link_speed_in(&sysfs.0, &routes, &HostCounters::default());
+        assert_eq!(read(), None);
+        fs::write(sysfs.0.join("eth0/speed"), "-1\n").unwrap();
+        assert_eq!(read(), None);
+        fs::write(sysfs.0.join("eth0/speed"), "2500\n").unwrap();
+        assert_eq!(read(), Some(2500));
+    }
+}
