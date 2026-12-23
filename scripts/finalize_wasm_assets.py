@@ -5,6 +5,8 @@ Runs as a Trunk post_build hook, including direct `trunk build --release` calls.
 No application logic is implemented in JavaScript; these files are bindgen glue.
 """
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import functools
 import gzip
 import hashlib
 import json
@@ -92,32 +94,49 @@ def record_asset_change(dist: Path, path: Path, data: bytes, replacements: dict[
             asset.with_name(f"{asset.name}.{extension}").unlink(missing_ok=True)
 
 
+def brotli_quality() -> int:
+    """Read AF_BROTLI_QUALITY with the same rule as the compress-assets example."""
+    value = os.environ.get("AF_BROTLI_QUALITY", "11")
+    if not re.fullmatch(r"[0-9]|1[01]", value):
+        raise SystemExit(f"AF_BROTLI_QUALITY must be an integer from 0 to 11, got {value!r}")
+    return int(value)
+
+
+@functools.cache
+def system_brotli_encoder():
+    import ctypes
+    import ctypes.util
+
+    library = ctypes.util.find_library("brotlienc")
+    if not library:
+        raise RuntimeError("Locale assets require the brotli module or libbrotlienc")
+    encoder = ctypes.CDLL(library)
+    encoder.BrotliEncoderMaxCompressedSize.argtypes = [ctypes.c_size_t]
+    encoder.BrotliEncoderMaxCompressedSize.restype = ctypes.c_size_t
+    encoder.BrotliEncoderCompress.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
+    ]
+    encoder.BrotliEncoderCompress.restype = ctypes.c_int
+    return encoder
+
+
 def compress_brotli(data: bytes) -> bytes:
     """Use the Python module or the system encoder, without a pip build step."""
+    quality = brotli_quality()
     try:
         import brotli
     except ImportError:
         import ctypes
-        import ctypes.util
 
-        library = ctypes.util.find_library("brotlienc")
-        if not library:
-            raise RuntimeError("Locale assets require the brotli module or libbrotlienc")
-        encoder = ctypes.CDLL(library)
-        encoder.BrotliEncoderMaxCompressedSize.argtypes = [ctypes.c_size_t]
-        encoder.BrotliEncoderMaxCompressedSize.restype = ctypes.c_size_t
-        encoder.BrotliEncoderCompress.argtypes = [
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_size_t,
-            ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
-        ]
-        encoder.BrotliEncoderCompress.restype = ctypes.c_int
+        encoder = system_brotli_encoder()
         size = ctypes.c_size_t(encoder.BrotliEncoderMaxCompressedSize(len(data)))
         output = ctypes.create_string_buffer(size.value)
-        if not encoder.BrotliEncoderCompress(11, 22, 0, len(data), data, ctypes.byref(size), output):
+        if not encoder.BrotliEncoderCompress(quality, 22, 0, len(data), data, ctypes.byref(size), output):
             raise RuntimeError("Brotli compression of locale assets failed")
         return output.raw[:size.value]
     else:
-        return brotli.compress(data, quality=11, lgwin=22)
+        return brotli.compress(data, quality=quality, lgwin=22)
 
 
 def write_smaller_sidecar(path: Path, extension: str, compressed: bytes, raw_size: int):
@@ -128,18 +147,40 @@ def write_smaller_sidecar(path: Path, extension: str, compressed: bytes, raw_siz
         sidecar.unlink(missing_ok=True)
 
 
+def write_sidecars(path: Path):
+    raw = path.read_bytes()
+    write_smaller_sidecar(path, "gz", gzip.compress(raw, compresslevel=9, mtime=0), len(raw))
+    if path.suffix in {".json", ".svg"}:
+        write_smaller_sidecar(path, "br", compress_brotli(raw), len(raw))
+    else:
+        # Rust's compressor writes these Brotli sidecars. Discard any old
+        # oversized sidecar without recompressing the same asset here.
+        sidecar = path.with_name(path.name + ".br")
+        if sidecar.is_file() and sidecar.stat().st_size >= len(raw):
+            sidecar.unlink()
+
+
+def write_all_sidecars(paths: list[Path]):
+    """Compress on every core: zlib and libbrotlienc both release the GIL.
+
+    Start with the largest file, which bounds the total time.
+    """
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+        # Consuming the results raises the first worker error.
+        list(pool.map(write_sidecars, sorted(paths, key=lambda path: (-path.stat().st_size, path))))
+
+
 def publish_locales(dist: Path):
     directory = dist / "locales"
     directory.mkdir(parents=True, exist_ok=True)
+    paths = []
     for locale in LAZY_LOCALES:
         catalog = json.loads((CATALOG_DIR / f"{locale}.json").read_text(encoding="utf-8"))
         data = json.dumps(catalog, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         path = directory / f"{locale}.json"
         path.write_bytes(data)
-        gz = gzip.compress(data, compresslevel=9, mtime=0)
-        br = compress_brotli(data)
-        write_smaller_sidecar(path, "gz", gz, len(data))
-        write_smaller_sidecar(path, "br", br, len(data))
+        paths.append(path)
+    write_all_sidecars(paths)
 
 
 def audit_rsx_output(dist: Path):
@@ -352,20 +393,11 @@ def finalize(dist: Path):
             path.unlink()
     # Browsers on cleartext LAN HTTP may advertise gzip without Brotli. Write
     # sidecars only after every content-addressed URL and service worker changed.
-    for path in sorted(dist.rglob("*")):
-        if (not path.is_file() or path.relative_to(dist).parts[0] == "locales"
-                or path.suffix not in {".wasm", ".js", ".css", ".json", ".svg"}):
-            continue
-        raw = path.read_bytes()
-        write_smaller_sidecar(path, "gz", gzip.compress(raw, compresslevel=9, mtime=0), len(raw))
-        if path.suffix in {".json", ".svg"}:
-            write_smaller_sidecar(path, "br", compress_brotli(raw), len(raw))
-        else:
-            # Rust's compressor writes these Brotli sidecars. Discard any old
-            # oversized sidecar without recompressing the same asset here.
-            sidecar = path.with_name(path.name + ".br")
-            if sidecar.is_file() and sidecar.stat().st_size >= len(raw):
-                sidecar.unlink()
+    write_all_sidecars([
+        path for path in dist.rglob("*")
+        if path.is_file() and path.relative_to(dist).parts[0] != "locales"
+        and path.suffix in {".wasm", ".js", ".css", ".json", ".svg"}
+    ])
 
 
 def self_test():
@@ -643,10 +675,16 @@ def self_test():
                     '<script type="module">import init, * as bindings from "/app-123.js";'
                     'window.wasmBindings = bindings; init();\n' + '// bootstrap\n' * 16 + '</script>'
                     '<script src="/external.js"></script>')
-                with patch(f"{__name__}.compress_brotli", wraps=compress_brotli) as compressor:
+                encoder, encoded = compress_brotli, []
+
+                def record(data):
+                    encoded.append(data)
+                    return encoder(data)
+
+                with patch(f"{__name__}.compress_brotli", record):
                     finalize(dist)
                 # Five catalogs and four JSON/SVG files are each encoded once.
-                self.assertEqual(compressor.call_count, len(LAZY_LOCALES) + 4)
+                self.assertEqual(len(encoded), len(LAZY_LOCALES) + 4)
                 html = (dist / "index.html").read_text()
                 stylesheet = f'<link rel="stylesheet" href="/assets/style.css" integrity="sha384-{style_sri}" crossorigin="anonymous">'
                 self.assertEqual(html.count(stylesheet), 2)
@@ -696,6 +734,30 @@ def self_test():
                         self.assertFalse(asset.with_name(f"{asset.name}.{extension}").exists())
                 self.assertFalse((dist / "af-web-worker.js.gz").exists())
                 self.assertFalse((dist / "index.html.gz").exists())
+
+        def test_brotli_quality_is_validated_and_applied(self):
+            data = b"".join(b"%d squared is %d\n" % (n, n * n) for n in range(4000))
+            sizes = {}
+            for quality in (None, "11", "6", "0"):
+                with patch.dict(os.environ, {} if quality is None else {"AF_BROTLI_QUALITY": quality}):
+                    if quality is None:
+                        os.environ.pop("AF_BROTLI_QUALITY", None)
+                    sizes[quality] = len(compress_brotli(data))
+            self.assertEqual(sizes[None], sizes["11"])
+            self.assertLess(sizes["11"], sizes["6"])
+            self.assertLess(sizes["6"], sizes["0"])
+            for value in ("", "12", "-1", "+6", "06", "6.5", "fast", "6\n"):
+                with self.subTest(value=value), patch.dict(os.environ, {"AF_BROTLI_QUALITY": value}):
+                    with self.assertRaisesRegex(SystemExit, "integer from 0 to 11"):
+                        brotli_quality()
+
+        def test_sidecar_worker_errors_are_raised(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "catalog.json"
+                path.write_bytes(b"{}" * 64)
+                with patch(f"{__name__}.compress_brotli", side_effect=RuntimeError("encoder failed")):
+                    with self.assertRaisesRegex(RuntimeError, "encoder failed"):
+                        write_all_sidecars([path])
 
         def test_unexpected_inline_script_is_rejected(self):
             with tempfile.TemporaryDirectory() as tmp:

@@ -8,6 +8,12 @@ case "${1:-}" in
   "") ;;
   *) echo "usage: $0 [--stage]" >&2; exit 2 ;;
 esac
+# Release builds keep the default of 11; 6 compresses about 15x faster for local
+# iteration. Reject a bad value here rather than after the WASM compile.
+case "${AF_BROTLI_QUALITY-11}" in
+  [0-9]|1[01]) ;;
+  *) echo "error: AF_BROTLI_QUALITY must be an integer from 0 to 11, got '${AF_BROTLI_QUALITY}'" >&2; exit 2 ;;
+esac
 (
   cd "${ROOT_DIR}/frontend-rs"
   trunk build --release
@@ -17,7 +23,7 @@ esac
 python3 "${ROOT_DIR}/scripts/finalize_wasm_assets.py" --locales-only "${ROOT_DIR}/frontend-rs/dist"
 find "${ROOT_DIR}/frontend-rs/dist" -depth -name '.trunk*' -exec rm -rf -- {} +
 find "${ROOT_DIR}/frontend-rs/dist" \( -type f -o -type l \) \( -name 'EGM.md' -o -name '*_DRIFT_REPORT.md' -o -name 'goldfish_review_report.md' \) -delete
-cargo run --quiet --release --locked --manifest-path "${ROOT_DIR}/frontend-rs/Cargo.toml" -p af-web-core --example compress-assets -- "${ROOT_DIR}/frontend-rs/dist"
+cargo run --quiet --profile host-tool --locked --no-default-features --manifest-path "${ROOT_DIR}/frontend-rs/Cargo.toml" -p af-web-core --example compress-assets -- "${ROOT_DIR}/frontend-rs/dist"
 if [[ "${STAGE}" == "1" ]]; then
   source_dist="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' "${ROOT_DIR}/frontend-rs/dist")"
   FRONTEND_DIST_DIR="${FRONTEND_DIST_DIR:-${EMBED_DIST_DIR:-${ROOT_DIR}/web/dist}}"

@@ -10,5 +10,7 @@ af-web-core = { workspace = true, features = ["worker-engine"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true
 js-sys.workspace = true
-web-sys.workspace = true
+# Not the workspace entry: its UI feature list would compile dozens of unused
+# bindings into the worker build. The exact pin must match the workspace.
+web-sys = { version = "=0.3.107", features = ["DedicatedWorkerGlobalScope", "MessageEvent"] }
 serde-wasm-bindgen.workspace = true
