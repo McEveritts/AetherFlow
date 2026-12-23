@@ -181,6 +181,40 @@ fn managed_apache_vhost_pins_kasm_tls_and_requires_auth_for_public_backends() {
 }
 
 #[test]
+fn managed_apache_vhost_lets_gitlab_serve_git_and_its_api() {
+    let req = af_models::RunnerApacheVhostRequest {
+        app_name: "gitlab".to_owned(),
+        listen_port: 8470,
+        ..Default::default()
+    };
+    let rendered = render_managed_apache_vhost(
+        &req,
+        "gitlab.example.test",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[],
+        &[],
+    )
+    .unwrap();
+    for line in [
+        // API clients address projects as `group%2Fproject`.
+        "ProxyPass / http://127.0.0.1:8470/ nocanon",
+        "AllowEncodedSlashes NoDecode",
+        // Pushes and LFS uploads have no size limit and can pause for minutes.
+        "LimitRequestBody 0",
+        "ProxyTimeout 3600",
+        // GitLab reads the client address from the header Apache appends.
+        "RequestHeader unset X-Forwarded-For",
+    ] {
+        assert!(rendered.contains(line), "{line}\n{rendered}");
+    }
+    // Git over HTTPS signs in with GitLab's own tokens, so nothing may sit in front of it.
+    assert!(!rendered.contains("AuthType"));
+    assert!(!requires_external_app_auth("gitlab"));
+}
+
+#[test]
 fn managed_apache_vhost_routes_protected_apps_through_the_gateway() {
     let root = create_isolated_test_dir("managed-vhost-gateway");
     let options = LibreSpeedUpstreamTlsConfig::default();

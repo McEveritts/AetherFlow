@@ -307,6 +307,7 @@ pub(super) fn candidate_runtime_targets(
         ]),
         "emby" => all_units.push("emby-server.service".into()),
         "gitea-pages" => all_units.push("af-gitea-pages.service".into()),
+        "gitlab" => all_units.push("gitlab-runsvdir.service".into()),
         "grafana" => all_units.push("grafana-server.service".into()),
         "homeassistant" => all_units.push("home-assistant@homeassistant.service".into()),
         "invidious" => all_units.extend([
@@ -399,6 +400,13 @@ pub(super) fn candidate_runtime_targets(
             crate::package_executor::RCLONE_ENV.into(),
             crate::package_executor::RCLONE_LEGACY_ENV.into(),
         ]);
+    }
+
+    if pkg_lower == "gitlab" {
+        // APT owns /opt/gitlab. /etc/gitlab holds the keys that decrypt the database,
+        // and an upgrade migrates that database forward only, so putting older files
+        // back next to it would lose data. Only AetherFlow's own receipt is restored.
+        dir_candidates.retain(|path| path == "/var/lib/gitlab");
     }
 
     for unit in all_units {

@@ -71,6 +71,7 @@ pub fn normalize_app_slug(app_name: &str) -> String {
         "af-stash" => "stash".to_string(),
         "af-mylar3" => "mylar3".to_string(),
         "af-trilium" => "trilium".to_string(),
+        "gitlab-runsvdir" => "gitlab".to_string(),
         "home-assistant@homeassistant" => "homeassistant".to_string(),
         "dispatcharr-celery" | "dispatcharr-celerybeat" => "dispatcharr".to_string(),
         "novnc-xvnc" | "novnc-session" => "novnc".to_string(),

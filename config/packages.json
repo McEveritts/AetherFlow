@@ -1296,5 +1296,16 @@
         "service_name": "af-trilium",
         "default_port": 8093,
         "web_path": "/"
+    },
+    {
+        "name": "gitlab",
+        "label": "GitLab",
+        "description": "Complete DevOps platform with Git repositories, merge requests, issues, CI/CD pipelines, and package hosting. Needs at least 4 GB of memory.",
+        "lock_file": "/install/.gitlab.lock",
+        "category": "DevOps",
+        "service_type": "systemd",
+        "service_name": "gitlab-runsvdir",
+        "default_port": 8470,
+        "web_path": "/"
     }
 ]

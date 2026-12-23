@@ -234,3 +234,28 @@ async fn coordinated_remove_persists_retention_state_and_explicit_purge_clears_r
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn gitlab_rollback_never_restores_files_the_migrated_database_depends_on() {
+    let env_cfg = crate::PackageExecutionEnv {
+        fs_root: None,
+        ..Default::default()
+    };
+    let targets = crate::package_lifecycle::runtime_targets::candidate_runtime_targets(
+        "gitlab",
+        &["gitlab".into()],
+        &env_cfg,
+    );
+    let has = |path: &str| {
+        targets
+            .iter()
+            .any(|(target, _)| target == std::path::Path::new(path))
+    };
+    assert!(has("/var/lib/gitlab"));
+    assert!(has("/usr/lib/systemd/system/gitlab-runsvdir.service"));
+    for (target, _) in &targets {
+        for owned in ["/opt/gitlab", "/etc/gitlab", "/var/opt/gitlab"] {
+            assert!(!target.starts_with(owned), "{}", target.display());
+        }
+    }
+}

@@ -175,6 +175,10 @@ pub fn is_valid_apt_debian_revision_suffix(suffix: &str) -> bool {
     if s.is_empty() || s.starts_with('-') {
         return false;
     }
+    // GitLab's packages name the edition in the revision: `19.7.0-ce.0`.
+    if let Some(build) = s.strip_prefix("ce.") {
+        return !build.is_empty() && build.chars().all(|c| c.is_ascii_digit());
+    }
     let starts_valid = s.starts_with(|c: char| c.is_ascii_digit())
         || ((s.starts_with('r') || s.starts_with('R'))
             && s.len() > 1

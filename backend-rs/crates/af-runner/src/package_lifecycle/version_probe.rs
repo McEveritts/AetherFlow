@@ -1310,7 +1310,7 @@ pub fn has_independent_runtime_evidence(
         }
     }
 
-    // 3. When apt_package is configured, verified dpkg-query "install ok installed" status
+    // 3. When apt_package is configured, verified dpkg-query installed (or installed and held) status
     if let Ok(pkg) = package_definition(package_id) {
         let non_apt_package_field = matches!(
             pkg.update_source.trim().to_ascii_lowercase().as_str(),
@@ -1337,7 +1337,7 @@ pub fn has_independent_runtime_evidence(
             if let Ok(output) = run_bounded_probe_command(&mut cmd, Duration::from_secs(5)) {
                 if output.status.success() {
                     let out = String::from_utf8_lossy(&output.stdout);
-                    if out.trim() == "install ok installed" {
+                    if matches!(out.trim(), "install ok installed" | "hold ok installed") {
                         return true;
                     }
                 }

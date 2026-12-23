@@ -123,7 +123,9 @@ pub fn should_pre_stop_on_update(target: &str) -> bool {
     if resolve_service_control_scope(&clean) == "shared-vhost" {
         return false;
     }
-    !matches!(clean.as_str(), "maintainerr" | "af-maintainerr")
+    // GitLab's package backs up its database before an upgrade and needs the
+    // running services for that.
+    !matches!(clean.as_str(), "maintainerr" | "af-maintainerr" | "gitlab")
 }
 
 pub fn resolve_canonical_service_id(target: &str) -> String {
@@ -185,6 +187,7 @@ pub(crate) fn resolve_canonical_service_id_with_catalog(
         "af-stash" => "stash".to_string(),
         "af-mylar3" => "mylar3".to_string(),
         "af-trilium" => "trilium".to_string(),
+        "gitlab-runsvdir" => "gitlab".to_string(),
         "deluged" | "deluge-web" => "deluge".to_string(),
         "paperless" | "paperless-webserver" | "paperless-worker" | "paperless-scheduler" => {
             "paperless-ngx".to_string()
@@ -266,7 +269,7 @@ pub fn service_bind_scope_for_id(clean: &str) -> &'static str {
         | "dagu" | "olivetin" | "glance" | "tuwunel" | "pufferpanel" => "loopback",
         "kiwix" | "mediamtx" | "owncast" | "goaccess" | "bookstack" | "radicale" | "nodered"
         | "sshwifty" => "loopback",
-        "upsnap" | "stash" | "mylar3" | "trilium" => "loopback",
+        "upsnap" | "stash" | "mylar3" | "trilium" | "gitlab" => "loopback",
         _ => "network",
     }
 }
@@ -617,6 +620,7 @@ pub(crate) fn resolve_service_units_with_catalog(target: &str, catalog: &[Packag
         "stash" | "af-stash" => vec!["af-stash".to_string()],
         "mylar3" | "af-mylar3" => vec!["af-mylar3".to_string()],
         "trilium" | "af-trilium" => vec!["af-trilium".to_string()],
+        "gitlab" | "gitlab-runsvdir" => vec!["gitlab-runsvdir".to_string()],
         "mysql" | "mariadb" => vec!["mariadb".to_string()],
         "nfs" | "nfs-server" | "nfs-kernel-server" => vec!["nfs-kernel-server".to_string()],
         "samba" | "smbd" => vec!["smbd".to_string()],

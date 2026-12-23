@@ -79,6 +79,25 @@ fn test_source_aware_prerelease_version_rules() {
         Some("apt")
     ));
 
+    // GitLab puts the edition in the Debian revision; its release candidates stay hidden.
+    assert!(validate_target_version("19.7.0-ce.0"));
+    assert!(!is_prerelease_version_for_channel_with_source(
+        "19.7.0-ce.0",
+        Some("apt")
+    ));
+    for candidate in [
+        "19.7.0-rc42.ce.0",
+        "19.7.0-rc42-ce.0",
+        "19.7.0~rc42.ce.0-0",
+        "19.7.0-ce.rc1",
+        "19.7.0-ce.",
+    ] {
+        assert!(
+            is_prerelease_version_for_channel_with_source(candidate, Some("apt")),
+            "{candidate}"
+        );
+    }
+
     // Git / git_tags source
     assert!(is_prerelease_version_for_channel_with_source(
         "1.2.3-1",

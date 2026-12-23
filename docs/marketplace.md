@@ -1,6 +1,6 @@
 # AetherMarketplace
 
-AetherMarketplace manages a catalog of **122 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
+AetherMarketplace manages a catalog of **123 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
 
 ## Key Features
 
@@ -11,7 +11,7 @@ AetherMarketplace manages a catalog of **122 native Linux applications** for med
 
 ---
 
-## Managed Application Library (122 Packages)
+## Managed Application Library (123 Packages)
 
 AetherFlow manages the following packages. The [catalog](../config/packages.json) supplies package IDs, service names, default ports, and web paths. The [automation metadata](../config/package_automation.json) supplies update sources, sandbox profiles, and managed units.
 
@@ -25,7 +25,7 @@ AetherFlow manages the following packages. The [catalog](../config/packages.json
 | Monitoring | Grafana, Prometheus, Netdata, Uptime Kuma, Scrutiny, GoAccess, changedetection.io |
 | Automation | Home Assistant, n8n, Node-RED, Dagu, OliveTin, Ollama, Open WebUI |
 | Utilities | Palate, Organizr, Notifiarr, noVNC, KasmVNC, McVNC, XRDP, X2Go, Kiwix, BookStack, Sshwifty, Stirling-PDF, Readeck, HomeBox, Actual Budget, Glance, PufferPanel, Trilium Notes, ntfy, Memos, Miniflux, Vikunja |
-| DevOps | Gitea, Gitea Pages, Opengist, code-server |
+| DevOps | Gitea, Gitea Pages, GitLab, Opengist, code-server |
 
 Piped and Invidious are experimental and have [additional installation requirements](./experimental-youtube.md).
 
@@ -148,6 +148,21 @@ Piped and Invidious are experimental and have [additional installation requireme
 - Configuration lives in `/etc/trilium/config.ini` and `/etc/trilium/trilium.env` (`0640 root:trilium`), and the SQLite knowledge base, session secret, and automatic backups live in `/var/lib/trilium`. Updates snapshot `/var/lib/trilium` alongside `/opt/trilium` so a failed migration rolls back cleanly, preserve operator edits in `/etc/trilium/config.ini` (synchronizing `[Network]` `host` and `port`), and retain an existing database and password.
 - Stable channel only (upstream's rolling `nightly` tag overwrites unversioned daily builds and database schema migrations are one-way). Ordinary uninstall removes `/opt/trilium` and `af-trilium.service` while retaining `/var/lib/trilium`, `/etc/trilium`, and the `trilium` user; explicit purge (`DELETE_DATA=true`) removes them and rollback backups.
 
+### GitLab
+
+- Installs **GitLab Community Edition** from GitLab's own signed APT repository. The package brings its own PostgreSQL, Redis and NGINX, supervised by `gitlab-runsvdir.service`; none of it touches the databases other apps use. It supports Debian 12/13 and Ubuntu 22.04/24.04/26.04 on `amd64` and `arm64`.
+- **Size it first.** GitLab needs at least 4 GB of memory including swap (8 GB of RAM is recommended) and about 8 GB of free disk. The first install downloads about 1 GB and takes several minutes. The installer stops before changing anything if the server is too small.
+- **Signing in:** the username is `root` and the password is your AetherFlow password. GitLab rejects passwords that are short, common or contain words such as `gitlab` or `root`. In that case it keeps its generated one, which the installer saves in `/opt/AetherFlow/logs/gitlab_credentials.txt` (readable by root only). New sign-ups are turned off. Turn them on under **Admin > Settings > General**.
+- **Address:** GitLab builds its links and clone URLs from `https://gitlab.<base domain>` and only accepts sign-ins there. If you add or change the base domain later, run **Repair** so GitLab picks it up. Without a base domain it answers on `http://127.0.0.1:<port>` only (default port `8470`).
+- **Git over SSH** goes through the server's own SSH service as the `git` user. If `sshd_config` limits logins with `AllowUsers` or `AllowGroups`, add `git`.
+- **Settings:** `/etc/gitlab/gitlab.rb` starts with a block AetherFlow rewrites. Everything below it is yours, and a setting placed there overrides the block. Run `sudo gitlab-ctl reconfigure` after a change. SMTP is not set up, so GitLab can't send email until you add it. Bundled Prometheus monitoring, the Kubernetes agent server, Pages and the container registry are off to save memory.
+- **Updating:** GitLab can't skip certain versions (every x.2, x.5, x.8 and x.11), so an update from an old version installs those in between, one at a time. GitLab has to be running, because it backs up its database before each step. It also has to finish background work from the previous upgrade before the next one starts. If that takes too long, the update stops with a message and leaves GitLab running on the version it reached. Start the update again to continue.
+- **There is no way back to an older version.** GitLab's database only migrates forward, so AetherFlow never downgrades it, even when an update fails. The backups GitLab makes before upgrades are in `/var/opt/gitlab/backups`. They contain the database only and are not deleted automatically. Set `gitlab_rails['backup_keep_time']` to limit them, and use `sudo gitlab-backup create` for a full backup that includes repositories.
+- AetherFlow holds the `gitlab-ce` package, so `apt upgrade` leaves it alone. Update GitLab from the Marketplace.
+- The page can show error 502 for a minute or two after a restart while GitLab loads.
+- Uninstalling keeps repositories (`/var/opt/gitlab`), settings and encryption keys (`/etc/gitlab`) and logs. Installing again returns to the same version with everything in place. A purge (`DELETE_DATA=true`) deletes all of it, including the backups.
+- AetherFlow won't take over a GitLab it didn't install.
+
 ### Mesh VPN & Subnet Routing
 
 - **Tailscale** installs the upstream `tailscale` package and `tailscaled.service` from `pkgs.tailscale.com` (verified via `/etc/apt/keyrings/tailscale-archive-keyring.gpg`) and enables IPv4/IPv6 forwarding (`/etc/sysctl.d/99-tailscale.conf`). Authenticate after install via **Network → Tailscale Mesh VPN → Up / interactive login** or `sudo tailscale login --auth-key=file:<0600-key-file>`.
@@ -222,7 +237,7 @@ Packages that bind loopback behind Apache (`znc`, VNC gateways, media servers, `
 
 ### Installing, Updating & Exposing an App
 
-1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 122-app catalog (or run `sudo af package list`).
+1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 123-app catalog (or run `sudo af package list`).
 
    ![Step 1 — Filter the Marketplace catalog using the search bar and the Category filter](assets/guides/marketplace/01-find-app.png)
 
@@ -255,7 +270,7 @@ Packages that bind loopback behind Apache (`znc`, VNC gateways, media servers, `
 AetherFlow serializes package installations, service mutations, and platform self-updates using coordinated locks in `aetherflow-runner.service` (see [Rust Package Executor](./rust-package-executor.md) and [Self-Update Lifecycle](./self-update.md)):
 
 - **Job Receipts & Failure Semantics**: Every package request creates a server job ID and durable receipt. A lost UI or CLI connection does not cancel an admitted runner job, and an update failure does not automatically guarantee that rollback or database recovery succeeded — verify application state and `/var/log/aetherflow/install-<app>.log` before retrying.
-- **Exclusive Reservations & HTTP `409` Contention Codes**: Active package operations reserve the package's catalog units (including shared services such as `apache2`) and hold the global maintenance lock alongside `af-release` self-updates (`v4.0.3` caveat: `maintainerr` and `shared-vhost` apps `nextcloud`, `rutorrent`, and `organizr` skip pre-stop and rollback quiescence).
+- **Exclusive Reservations & HTTP `409` Contention Codes**: Active package operations reserve the package's catalog units (including shared services such as `apache2`) and hold the global maintenance lock alongside `af-release` self-updates (`v4.0.3` caveat: `maintainerr` and `shared-vhost` apps `nextcloud`, `rutorrent`, and `organizr` skip pre-stop and rollback quiescence, and so does `gitlab`, which has to be running to back up its own database before an upgrade).
   - Concurrent conflicting requests return HTTP `409` (`CONFLICT` for duplicate package mutations, `LIFECYCLE_ADMISSION_UNAVAILABLE` on admission lock contention, `PACKAGE_LIFECYCLE_IN_PROGRESS` for service control targeting an active package, `SYSTEM_UPDATE_IN_PROGRESS` during an active/pending-recovery `af-release` update, and `LIFECYCLE_BUSY` when `aetherflow-runner` rejects service control); retry after the active job completes.
 - **Crash & Interrupted-Job Recovery**: An `aetherflow-api` restart does not kill a running installer in `aetherflow-runner`; the maintenance lock remains held until the subprocess exits. After an unexpected crash, check active jobs and release state with `sudo af release status` and `sudo systemctl status aetherflow-runner aetherflow-api`. If a self-update stopped after swapping `/opt/AetherFlow/current`, recover with `sudo af release rollback --local` (`--channel` is optional on rollback). Never manually delete lock directories, lease files, or `/opt/AetherFlow/releases/.recovery_state.json` to clear a busy error.
 - **Deferred Core Restarts**: Restarting `aetherflow-api` or `aetherflow-runner` through the UI queues a deferred restart worker with its own durable receipt confirming the unit restart; verify `/health/ready` before assuming full API readiness.
@@ -349,9 +364,9 @@ The table below lists each package's Nightly selector label and upstream track f
 | **Uptime Kuma** (`uptimekuma`) | Nightly (beta) | Git tags (`louislam/uptime-kuma`) — Uptime Kuma beta releases (currently the 3.0 line; v3 migration is irreversible). |
 | **Vaultwarden** (`vaultwarden`) | Nightly (testing) | GHCR OCI image (`ghcr.io/dani-garcia/vaultwarden:testing`) — Vaultwarden testing images built from main. |
 
-### Apps without a Nightly channel (82 Packages)
+### Apps without a Nightly channel (83 Packages)
 
-The remaining 82 Marketplace packages do not display an **Update channel** selector for the reasons below:
+The remaining 83 Marketplace packages do not display an **Update channel** selector for the reasons below:
 
 | App | Reason |
 | :--- | :--- |
@@ -437,6 +452,7 @@ The remaining 82 Marketplace packages do not display an **Update channel** selec
 | `sshwifty` | upstream ships only `-beta-release-prebuild` tags, which are already its Stable track |
 | `stash` | upstream's only pre-release is the rolling `latest_develop` tag overwritten in place with unversioned assets |
 | `trilium` | the nightly build is an unversioned rolling tag overwritten daily, and database migrations are one-way |
+| `gitlab` | nightly packages are unsupported for real use, and database migrations are one-way |
 
 ---
 

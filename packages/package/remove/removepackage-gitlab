@@ -1,0 +1,101 @@
+#!/bin/bash
+# AetherFlow Package Uninstaller: GitLab Community Edition
+#
+# "gitlab-ctl uninstall" and "cleanse" are deliberately not used: they kill
+# processes by user name and copy secrets to /root.
+
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="gitlab"
+APT_PACKAGE="gitlab-ce"
+SERVICE_NAME="gitlab-runsvdir"
+GITLAB_HOME="/opt/gitlab"
+GITLAB_CONFIG_DIR="/etc/gitlab"
+GITLAB_DATA_DIR="/var/opt/gitlab"
+GITLAB_LOG_DIR="/var/log/gitlab"
+STATE_DIR="/var/lib/gitlab"
+VERSION_RECEIPT="/var/lib/gitlab/.af-version"
+PENDING_MARKER="/var/lib/aetherflow/gitlab/install-pending"
+CREDENTIALS_FILE="/opt/AetherFlow/logs/gitlab_credentials.txt"
+GITLAB_ACCOUNTS=(git gitlab-www gitlab-redis gitlab-psql gitlab-prometheus registry)
+
+export LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+
+require_root
+if [[ ! -f "$VERSION_RECEIPT" && ! -f "$PENDING_MARKER" && ! -f "$(lock_path "$PACKAGE_NAME")" ]]; then
+    print_error "AetherFlow did not install the GitLab on this server, so it will not remove it."
+    exit 1
+fi
+
+log_info "Starting removal for ${PACKAGE_NAME}..."
+installed_version="$(installed_apt_package_version "$APT_PACKAGE")"
+if [[ "${DELETE_DATA:-false}" != true && "$installed_version" != '<none>' ]]; then
+    # Reinstalling over the kept data has to start from exactly this version.
+    mkdir -p -m 0755 "$STATE_DIR"
+    AF_ALLOW_DOWNGRADE=1 write_app_version "$VERSION_RECEIPT" "$installed_version"
+fi
+
+report_progress 20 "Stopping GitLab..."
+if [[ -x "${GITLAB_HOME}/bin/gitlab-ctl" ]]; then
+    # Lets PostgreSQL and Redis write everything out before the supervisor goes.
+    af_logged "${GITLAB_HOME}/bin/gitlab-ctl" stop || true
+fi
+purge_systemd_unit "$SERVICE_NAME"
+
+report_progress 45 "Removing the GitLab package..."
+if apt_package_has_active_or_transitional_payload "$APT_PACKAGE"; then
+    af_logged apt-mark unhold "$APT_PACKAGE" || true
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get remove -y -qq --no-auto-remove "$APT_PACKAGE"
+fi
+# GitLab writes these at setup time, so APT does not know about them.
+rm -f -- "/usr/lib/systemd/system/${SERVICE_NAME}.service"
+find /etc/sysctl.d -maxdepth 1 -type l -lname "${GITLAB_HOME}/*" -delete
+safe_rm_rf "$GITLAB_HOME"
+rm -f -- /etc/apt/sources.list.d/gitlab-ce.list /etc/apt/keyrings/gitlab-ce.gpg
+rm -f -- /var/cache/apt/archives/"${APT_PACKAGE}"_*.deb
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 75 "Deleting repositories, database, backups and settings..."
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get purge -y -qq --no-auto-remove "$APT_PACKAGE" || true
+    safe_rm_rf "$GITLAB_DATA_DIR" "$GITLAB_LOG_DIR" "$GITLAB_CONFIG_DIR"
+    rm -f -- "$CREDENTIALS_FILE"
+    for account in "${GITLAB_ACCOUNTS[@]}"; do
+        # Only GitLab's own accounts live under its data directory.
+        account_home="$(getent passwd "$account" | cut -d: -f6 || true)"
+        case "$account_home" in
+            "$GITLAB_DATA_DIR"|"$GITLAB_DATA_DIR"/*)
+                purge_system_user "$account" --keep-home \
+                    || print_warn "The ${account} account is still in use and was not removed." ;;
+        esac
+    done
+    safe_rm_rf "${PENDING_MARKER%/*}" "$STATE_DIR"
+fi
+af_logged systemctl daemon-reload
+
+remove_lock "$PACKAGE_NAME"
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 100 "GitLab removed, including its repositories, database, backups and settings."
+else
+    report_progress 100 "GitLab removed. Repositories, database, backups and settings are kept unless DELETE_DATA=true."
+fi
+log_info "${PACKAGE_NAME} removed successfully"

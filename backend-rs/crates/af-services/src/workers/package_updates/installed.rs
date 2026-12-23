@@ -1143,7 +1143,10 @@ pub fn is_valid_systemd_service_unit(resolved_unit_path: &Path, pkg: &Package) -
                     if let Ok(out) = cmd.output() {
                         if out.status.success() {
                             let status_str = String::from_utf8_lossy(&out.stdout);
-                            if status_str.trim() == "install ok installed" {
+                            if matches!(
+                                status_str.trim(),
+                                "install ok installed" | "hold ok installed"
+                            ) {
                                 secondary_evidence = true;
                             }
                         }
@@ -1265,7 +1268,10 @@ pub(in crate::workers) fn has_independent_runtime_evidence(pkg: &Package) -> boo
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 let status_str = String::from_utf8_lossy(&out.stdout);
-                if status_str.trim() == "install ok installed" {
+                if matches!(
+                    status_str.trim(),
+                    "install ok installed" | "hold ok installed"
+                ) {
                     return true;
                 }
             }

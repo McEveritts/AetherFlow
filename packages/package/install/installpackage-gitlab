@@ -1,0 +1,753 @@
+#!/bin/bash
+#
+# [AetherFlow Install Script - GitLab Community Edition]
+# Installs the official Linux package (Omnibus) from GitLab's signed APT
+# repository. Its bundled NGINX listens on loopback only; Apache publishes it.
+#
+# GitLab differs from the other APT packages in three ways this script handles:
+#   * Database migrations only run forward, so a version that has been unpacked
+#     is never downgraded. A failed update is finished by running it again.
+#   * The package backs up its own database before an upgrade and needs the
+#     running services for that, so nothing is stopped up front.
+#   * Upgrades must pass through required versions (x.2, x.5, x.8 and x.11).
+#
+set -euo pipefail
+
+# Capture explicit credentials, then keep them out of every child process.
+EXPLICIT_ADMIN_PASS="${AF_CONFIG_PASS:-${AF_PASS:-}}"
+unset AF_CONFIG_PASS AF_PASS
+# These change what GitLab's own package scripts do.
+unset EXTERNAL_URL GITLAB_ROOT_PASSWORD GITLAB_ROOT_EMAIL GITLAB_ROOT_USERNAME
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="gitlab"
+APT_PACKAGE="gitlab-ce"
+SERVICE_NAME="gitlab-runsvdir"
+APP_PORT="${AF_APP_PORT:-${AETHERFLOW_APP_PORT:-8470}}"
+export AF_APP_PORT="$APP_PORT"
+READINESS_PATH="/-/readiness"
+
+GITLAB_HOME="/opt/gitlab"
+GITLAB_CONFIG_DIR="/etc/gitlab"
+GITLAB_CONFIG="/etc/gitlab/gitlab.rb"
+GITLAB_DATA_DIR="/var/opt/gitlab"
+GITLAB_LOG_DIR="/var/log/gitlab"
+INITIAL_PASSWORD_FILE="/etc/gitlab/initial_root_password"
+SKIP_BACKUP_FILE="/etc/gitlab/skip-auto-backup"
+SKIP_RECONFIGURE_FILE="/etc/gitlab/skip-auto-reconfigure"
+STATE_DIR="/var/lib/gitlab"
+VERSION_RECEIPT="/var/lib/gitlab/.af-version"
+# Kept outside STATE_DIR so an interrupted first install can be resumed.
+PENDING_MARKER="/var/lib/aetherflow/gitlab/install-pending"
+CREDENTIALS_FILE="/opt/AetherFlow/logs/gitlab_credentials.txt"
+
+APT_LIST="/etc/apt/sources.list.d/gitlab-ce.list"
+APT_KEYRING="/etc/apt/keyrings/gitlab-ce.gpg"
+APT_KEY_URL="https://packages.gitlab.com/gitlab/gitlab-ce/gpgkey"
+readonly GITLAB_KEY_FINGERPRINT="F6403F6544A38863DAA0B6E03F01618A51312F3F"
+GITLAB_ACCOUNTS=(git gitlab-www gitlab-redis gitlab-psql gitlab-prometheus registry)
+
+# The runner stops a package script after an hour. A further upgrade step is
+# only started while there is comfortably enough time left to finish it.
+UPGRADE_STEP_BUDGET="${AF_GITLAB_UPGRADE_STEP_BUDGET:-2400}"
+SERVICE_WAIT_SECONDS="${AF_GITLAB_SERVICE_WAIT_SECONDS:-600}"
+MIGRATION_WAIT_SECONDS="${AF_GITLAB_MIGRATION_WAIT_SECONDS:-900}"
+POLL_SECONDS="${AF_GITLAB_POLL_SECONDS:-5}"
+
+export LOGFILE="/var/log/aetherflow/install-${PACKAGE_NAME}.log"
+mkdir -p /install
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+
+require_root
+UPDATE_CHANNEL="$(af_update_channel)"
+if [[ "$UPDATE_CHANNEL" != "stable" ]]; then
+    print_error "GitLab only supports the stable update channel (got: ${UPDATE_CHANNEL})."
+    exit 1
+fi
+if [[ ! "$APP_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$APP_PORT < 1024 || 10#$APP_PORT > 65535 )); then
+    print_error "AF_APP_PORT must be between 1024 and 65535."
+    exit 1
+fi
+
+ROOT_PASSWORD="${EXPLICIT_ADMIN_PASS:-${MASTER_PASS:-}}"
+export -n MASTER_USER MASTER_PASS MASTER_HA1
+
+# ---------------------------------------------------------------------------
+# Versions and upgrade path
+# ---------------------------------------------------------------------------
+
+gitlab_version_is_valid() {
+    [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ce\.[0-9]+$ ]]
+}
+
+# 19.7.0-ce.0 -> 19.7
+gitlab_minor_series() {
+    local upstream="${1%%-*}"
+    printf '%s\n' "${upstream%.*}"
+}
+
+# dpkg is the source of truth for what is on disk. After a failed upgrade the
+# new version may be unpacked but not configured; that still counts.
+gitlab_package_version() {
+    local observed="" status="" version=""
+    observed="$(dpkg-query -W -f='${db:Status-Status} ${Version}\n' "$APT_PACKAGE" 2>/dev/null || true)"
+    read -r status version <<< "$observed" || true
+    case "$status" in
+        installed|unpacked|half-configured|half-installed|triggers-awaited|triggers-pending)
+            printf '%s\n' "$version"
+            ;;
+    esac
+}
+
+gitlab_available_versions() {
+    LC_ALL=C apt-cache madison "$APT_PACKAGE" 2>/dev/null \
+        | awk -F'|' '{ gsub(/[ \t]/, "", $2); print $2 }' \
+        | grep -E '^[0-9]+\.[0-9]+\.[0-9]+-ce\.[0-9]+$' \
+        | sort -uV || true
+}
+
+gitlab_newest_in_series() {
+    local series="$1" version newest=""
+    while IFS= read -r version; do
+        if [[ "$(gitlab_minor_series "$version")" == "$series" ]]; then
+            newest="$version"
+        fi
+    done <<< "$AVAILABLE_VERSIONS"
+    printf '%s\n' "$newest"
+}
+
+# Print the versions to install, in order, to get from $1 to $2.
+# https://docs.gitlab.com/update/upgrade_paths/
+gitlab_upgrade_path() {
+    local from="$1" to="$2" from_series to_series major minor to_major to_minor stop next candidate
+    [[ "$from" != "$to" ]] || return 0
+    from_series="$(gitlab_minor_series "$from")"
+    to_series="$(gitlab_minor_series "$to")"
+    major="${from_series%%.*}"
+    minor="${from_series##*.}"
+    to_major="${to_series%%.*}"
+    to_minor="${to_series##*.}"
+    while :; do
+        next=""
+        for stop in 2 5 8 11; do
+            if (( stop > minor )); then
+                next="$stop"
+                break
+            fi
+        done
+        if [[ -z "$next" ]]; then
+            major=$((major + 1))
+            next=2
+        fi
+        minor="$next"
+        if (( major > to_major || (major == to_major && minor >= to_minor) )); then
+            break
+        fi
+        candidate="$(gitlab_newest_in_series "${major}.${minor}")"
+        if [[ -z "$candidate" ]]; then
+            print_error "GitLab ${major}.${minor} is a required step between ${from} and ${to}, but it is not published for this system."
+            return 1
+        fi
+        printf '%s\n' "$candidate"
+    done
+    printf '%s\n' "$to"
+}
+
+# ---------------------------------------------------------------------------
+# GitLab commands
+# ---------------------------------------------------------------------------
+
+# common.sh sets umask 077. GitLab's package and Chef run need the usual 022,
+# or its service accounts cannot read what they create. C.UTF-8 gives the
+# database a sort order that does not change when the OS is upgraded.
+gitlab_run() (
+    umask 022
+    export LC_ALL=C.UTF-8 HOME="${HOME:-/root}"
+    af_logged "$@"
+)
+
+gitlab_apt_install() {
+    local version="$1"
+    shift
+    DEBIAN_FRONTEND=noninteractive gitlab_run apt-get install -y -qq --no-install-recommends \
+        --allow-change-held-packages -o Acquire::Retries=3 \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+        "$@" "${APT_PACKAGE}=${version}" || {
+        # GitLab's own checks explain themselves on these lines.
+        grep -E '^(gitlab preinstall: |E: |dpkg: error)' "$LOGFILE" | tail -n 12 >&2 || true
+        print_error "GitLab ${version} could not be installed. The full output is in ${LOGFILE}."
+        return 1
+    }
+    # The archive is about 1 GB; do not leave one behind per release.
+    rm -f -- /var/cache/apt/archives/"${APT_PACKAGE}"_*.deb
+    # A routine "apt upgrade" must not start a GitLab upgrade that skips a
+    # required version or runs without the checks below.
+    af_logged apt-mark hold "$APT_PACKAGE"
+}
+
+gitlab_sql() {
+    "${GITLAB_HOME}/bin/gitlab-psql" -qtAX -c "$1" 2>/dev/null
+}
+
+gitlab_wait_for_database() {
+    local deadline=$((SECONDS + $1))
+    until [[ "$(gitlab_sql 'SELECT 1' || true)" == 1 ]]; do
+        (( SECONDS < deadline )) || return 1
+        sleep "$POLL_SECONDS"
+    done
+}
+
+gitlab_wait_for_web() {
+    local deadline=$((SECONDS + $1))
+    until curl --noproxy '*' -fsS --connect-timeout 2 --max-time 15 -o /dev/null \
+        "http://127.0.0.1:${APP_PORT}${READINESS_PATH}" >/dev/null 2>&1; do
+        (( SECONDS < deadline )) || return 1
+        sleep "$POLL_SECONDS"
+    done
+}
+
+# GitLab finishes large data changes in background jobs after an upgrade. The
+# next version assumes they are done. Status 3 is finished, 6 is finalized and
+# 4 is failed.
+gitlab_wait_for_background_migrations() {
+    local deadline=$((SECONDS + $1)) pending failed
+    while :; do
+        failed="$(gitlab_sql 'SELECT count(*) FROM batched_background_migrations WHERE status = 4' || true)"
+        pending="$(gitlab_sql 'SELECT count(*) FROM batched_background_migrations WHERE status NOT IN (3, 6)' || true)"
+        if [[ ! "$failed" =~ ^[0-9]+$ || ! "$pending" =~ ^[0-9]+$ ]]; then
+            print_error "Could not read GitLab's background migration status."
+            return 1
+        fi
+        if (( failed > 0 )); then
+            print_error "${failed} GitLab background migration(s) failed. Retry them under Admin > Monitoring > Background migrations, then run the update again."
+            return 1
+        fi
+        (( pending > 0 )) || return 0
+        if (( SECONDS >= deadline )); then
+            print_error "GitLab is still finishing ${pending} background migration(s) from its last upgrade. Nothing is wrong; run the update again once they are done."
+            return 1
+        fi
+        sleep "$POLL_SECONDS"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Failure handling
+# ---------------------------------------------------------------------------
+
+gitlab_unpacked_cleanly() {
+    [[ "$(installed_apt_package_version "$APT_PACKAGE")" != '<none>' ]]
+}
+
+gitlab_clear_pending_marker() {
+    rm -f -- "$PENDING_MARKER"
+    rmdir -- "${PENDING_MARKER%/*}" 2>/dev/null || true
+}
+
+gitlab_remove_created_files() {
+    local path account
+    # Removing the package leaves it registered; nothing was here before.
+    [[ "$INSTALL_STATE" != fresh ]] \
+        || DEBIAN_FRONTEND=noninteractive af_logged apt-get purge -y -qq --no-auto-remove "$APT_PACKAGE" || true
+    for path in "$GITLAB_HOME" "$GITLAB_CONFIG_DIR" "$GITLAB_DATA_DIR" "$GITLAB_LOG_DIR"; do
+        [[ " ${PREEXISTING_PATHS} " == *" ${path} "* ]] || safe_rm_rf "$path" || true
+    done
+    find /etc/sysctl.d -maxdepth 1 -type l -lname "${GITLAB_HOME}/*" -delete 2>/dev/null || true
+    for account in "${GITLAB_ACCOUNTS[@]}"; do
+        [[ " ${PREEXISTING_ACCOUNTS} " == *" ${account} "* ]] \
+            || DELETE_DATA=true purge_system_user "$account" --keep-home || true
+    done
+    [[ "$INSTALL_STATE" != fresh ]] || gitlab_clear_pending_marker
+}
+
+gitlab_exit_handler() {
+    local status="$1" current=""
+    trap - EXIT INT TERM
+    set +e
+    [[ -z "${GITLAB_TMP_DIR:-}" ]] || rm -rf -- "$GITLAB_TMP_DIR"
+    [[ "$REMOVE_SKIP_BACKUP" != true ]] || rm -f -- "$SKIP_BACKUP_FILE"
+    if [[ "${INSTALL_COMMITTED:-false}" == true ]]; then
+        cleanup_state_transaction "$status"
+    fi
+    [[ "$status" -ne 0 ]] || status=1
+
+    current="$(gitlab_package_version)"
+    if [[ "$PACKAGE_REMOVABLE" == true ]]; then
+        # Nothing has been migrated past where this run began: undo everything.
+        AF_STATE_UNITS=("$SERVICE_NAME")
+        [[ -z "$current" ]] || af_logged apt-mark unhold "$APT_PACKAGE"
+        cleanup_state_transaction "$status" return
+        rm -f -- "/usr/lib/systemd/system/${SERVICE_NAME}.service" \
+            "/etc/systemd/system/multi-user.target.wants/${SERVICE_NAME}.service"
+        af_logged systemctl daemon-reload
+        [[ -n "$(gitlab_package_version)" ]] || gitlab_remove_created_files
+        exit "$status"
+    fi
+
+    if [[ -n "$current" && "$current" != "$START_VERSION" ]]; then
+        # The database may already match the new version. Putting the old
+        # package back would break it, so keep going from here instead.
+        af_logged "${GITLAB_HOME}/bin/gitlab-ctl" start
+        af_logged apt-mark hold "$APT_PACKAGE"
+        cleanup_state_transaction "$status" return
+        print_warn "GitLab moved from ${START_VERSION} to ${current} before this stopped. Its database cannot go back, so ${current} was left in place."
+        print_warn "Run the update again to finish. The database backup GitLab made first is in ${GITLAB_DATA_DIR}/backups."
+        exit "$status"
+    fi
+    cleanup_state_transaction "$status"
+}
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64|arm64) ;;
+    *)
+        print_error "GitLab publishes amd64 and arm64 packages only (this system is ${ARCH})."
+        exit 1
+        ;;
+esac
+
+OS_ID="$(. /etc/os-release && printf '%s' "${ID:-}")"
+OS_CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}")"
+case "${OS_ID}:${OS_CODENAME}" in
+    debian:bookworm|debian:trixie|ubuntu:jammy|ubuntu:noble|ubuntu:resolute) ;;
+    *)
+        print_error "GitLab does not publish packages for ${OS_ID:-this system} ${OS_CODENAME}."
+        exit 1
+        ;;
+esac
+
+validate_config_paths "$GITLAB_CONFIG" "$VERSION_RECEIPT" "$PENDING_MARKER" "$CREDENTIALS_FILE" "$APT_LIST" "$APT_KEYRING"
+for path in "$GITLAB_HOME" "$GITLAB_CONFIG_DIR" "$GITLAB_DATA_DIR" "$GITLAB_LOG_DIR" "$STATE_DIR"; do
+    if [[ -L "$path" ]] || { [[ -e "$path" ]] && [[ ! -d "$path" ]]; }; then
+        print_error "Refusing unsafe or non-directory GitLab path: $path"
+        exit 1
+    fi
+done
+
+RECEIPT_VERSION=""
+if [[ -f "$VERSION_RECEIPT" ]]; then
+    RECEIPT_VERSION="$(head -n 1 -- "$VERSION_RECEIPT")"
+fi
+if [[ -n "$(dpkg-query -W -f='${db:Status-Status}' gitlab-ee 2>/dev/null | grep -Ev '^(not-installed|config-files)$' || true)" ]]; then
+    print_error "GitLab Enterprise Edition is installed. AetherFlow will not replace it with the Community Edition."
+    exit 1
+fi
+
+# fresh:     nothing of GitLab's is here
+# retained:  data and settings kept by an earlier removal
+# installed: the package is present and AetherFlow put it there
+START_VERSION="$(gitlab_package_version)"
+if [[ -n "$START_VERSION" ]]; then
+    INSTALL_STATE="installed"
+elif [[ -e "${GITLAB_DATA_DIR}/postgresql/data" || -e "${GITLAB_CONFIG_DIR}/gitlab-secrets.json" ]]; then
+    INSTALL_STATE="retained"
+else
+    INSTALL_STATE="fresh"
+fi
+if [[ "$INSTALL_STATE" != fresh && -z "$RECEIPT_VERSION" && ! -f "$PENDING_MARKER" ]]; then
+    print_error "This server already has a GitLab installation or GitLab data that AetherFlow did not create. Back it up and move ${GITLAB_CONFIG_DIR} and ${GITLAB_DATA_DIR} away before installing GitLab here."
+    exit 1
+fi
+if [[ "$INSTALL_STATE" == retained ]]; then
+    START_VERSION="${RECEIPT_VERSION:-$(head -n 1 -- "$PENDING_MARKER")}"
+fi
+if [[ "$INSTALL_STATE" != fresh ]] && ! gitlab_version_is_valid "$START_VERSION"; then
+    print_error "Could not tell which GitLab version the existing data belongs to (found: ${START_VERSION:-nothing})."
+    exit 1
+fi
+
+git_home="$(getent passwd git | cut -d: -f6 || true)"
+if [[ -n "$git_home" && "$git_home" != "$GITLAB_DATA_DIR" ]]; then
+    print_error "A 'git' account with home ${git_home} already exists. GitLab needs that account name for repository access over SSH."
+    exit 1
+fi
+
+memory_kb="$(awk '/^(MemTotal|SwapTotal):/ { total += $2 } END { print total + 0 }' /proc/meminfo)"
+PUMA_WORKERS=2
+(( memory_kb >= 7400000 )) || PUMA_WORKERS=0
+if [[ "$INSTALL_STATE" == fresh ]]; then
+    if (( memory_kb < 3800000 )); then
+        print_error "GitLab needs at least 4 GB of memory including swap (this server has $((memory_kb / 1024)) MB). 8 GB of RAM is recommended."
+        exit 1
+    elif (( memory_kb < 7400000 )); then
+        print_warn "GitLab recommends 8 GB of memory; this server has $((memory_kb / 1024)) MB including swap. Expect slow pages."
+    fi
+fi
+
+existing_parent() {
+    local path="$1"
+    while [[ ! -e "$path" ]]; do path="$(dirname "$path")"; done
+    printf '%s\n' "$path"
+}
+# An upgrade unpacks the new 3.6 GB next to the old one before removing it.
+if [[ "$(stat -c %d "$(existing_parent "$GITLAB_HOME")")" == "$(stat -c %d "$(existing_parent "$GITLAB_DATA_DIR")")" ]]; then
+    check_disk_space "$GITLAB_HOME" 8192 || { print_error "GitLab needs about 8 GB of free disk space under /opt and /var."; exit 1; }
+else
+    check_disk_space "$GITLAB_HOME" 5120 || { print_error "GitLab needs about 5 GB of free disk space under /opt."; exit 1; }
+    check_disk_space "$GITLAB_DATA_DIR" 3072 || { print_error "GitLab needs about 3 GB of free disk space under /var."; exit 1; }
+fi
+
+# ---------------------------------------------------------------------------
+# Transaction
+# ---------------------------------------------------------------------------
+
+PREEXISTING_PATHS=""
+for path in "$GITLAB_HOME" "$GITLAB_CONFIG_DIR" "$GITLAB_DATA_DIR" "$GITLAB_LOG_DIR"; do
+    [[ ! -e "$path" ]] || PREEXISTING_PATHS+="${path} "
+done
+PREEXISTING_ACCOUNTS=""
+for account in "${GITLAB_ACCOUNTS[@]}"; do
+    if getent passwd "$account" >/dev/null 2>&1; then PREEXISTING_ACCOUNTS+="${account} "; fi
+done
+GITLAB_TMP_DIR=""
+REMOVE_SKIP_BACKUP=false
+PACKAGE_REMOVABLE=false
+
+# No unit is passed: GitLab has to keep running for its own pre-upgrade backup.
+begin_state_transaction "" "$APP_PORT" "$READINESS_PATH" "$STATE_DIR" "$GITLAB_CONFIG" "$APT_LIST" "$APT_KEYRING"
+trap 'gitlab_exit_handler $?' EXIT
+if [[ "$INSTALL_STATE" != installed ]]; then
+    record_apt_package_for_rollback "$APT_PACKAGE"
+    PACKAGE_REMOVABLE=true
+fi
+
+log_info "Starting installation for ${PACKAGE_NAME} (${INSTALL_STATE})..."
+report_progress 5 "Adding GitLab's official APT repository..."
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+if [[ "$INSTALL_STATE" != installed ]] || gitlab_unpacked_cleanly; then
+    # After an interrupted upgrade these are already here, and APT would finish
+    # GitLab's setup along with them, before it is prepared below.
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl ca-certificates gnupg openssh-server perl python3
+fi
+
+GITLAB_TMP_DIR="$(mktemp -d)"
+install_apt_signing_key "$APT_KEY_URL" "${GITLAB_TMP_DIR}/gitlab-ce.gpg"
+key_fingerprint="$(GNUPGHOME="$GITLAB_TMP_DIR" gpg --batch --no-tty --show-keys --with-colons "${GITLAB_TMP_DIR}/gitlab-ce.gpg" 2>/dev/null \
+    | awk -F: '$1 == "pub" { primary = 1; next } $1 == "fpr" && primary { print $10; primary = 0 }')"
+if [[ "$key_fingerprint" != "$GITLAB_KEY_FINGERPRINT" ]]; then
+    print_error "GitLab's package signing key does not match the expected fingerprint ${GITLAB_KEY_FINGERPRINT}."
+    exit 1
+fi
+install -m 0755 -d /etc/apt/keyrings
+install -m 0644 -- "${GITLAB_TMP_DIR}/gitlab-ce.gpg" "$APT_KEYRING"
+printf 'deb [arch=%s signed-by=%s] https://packages.gitlab.com/gitlab/gitlab-ce/%s/ %s main\n' \
+    "$ARCH" "$APT_KEYRING" "$OS_ID" "$OS_CODENAME" > "$APT_LIST"
+chmod 0644 "$APT_LIST"
+DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
+
+AVAILABLE_VERSIONS="$(gitlab_available_versions)"
+if [[ -z "$AVAILABLE_VERSIONS" ]]; then
+    print_error "GitLab's repository lists no Community Edition packages for ${OS_ID} ${OS_CODENAME} (${ARCH})."
+    exit 1
+fi
+if [[ -n "${AF_TARGET_VERSION:-}" ]]; then
+    TARGET_VERSION="$(af_validate_exact_apt_version "$AF_TARGET_VERSION")"
+elif [[ "$INSTALL_STATE" == fresh || "${AF_PACKAGE_ACTION:-}" == update ]]; then
+    TARGET_VERSION="$(tail -n 1 <<< "$AVAILABLE_VERSIONS")"
+else
+    # Repairing or reinstalling keeps the version the data belongs to.
+    TARGET_VERSION="$START_VERSION"
+fi
+if ! gitlab_version_is_valid "$TARGET_VERSION"; then
+    print_error "Invalid GitLab version: ${TARGET_VERSION} (expected X.Y.Z-ce.N)."
+    exit 1
+fi
+if [[ -n "$START_VERSION" ]] && ! deb_compare_versions "$TARGET_VERSION" ge "$START_VERSION"; then
+    print_error "GitLab cannot be downgraded from ${START_VERSION} to ${TARGET_VERSION}: its database only migrates forward."
+    exit 1
+fi
+required_versions=()
+[[ "$INSTALL_STATE" != retained ]] || required_versions+=("$START_VERSION")
+[[ "$TARGET_VERSION" == "$START_VERSION" ]] || required_versions+=("$TARGET_VERSION")
+for version in "${required_versions[@]}"; do
+    if ! grep -Fxq -- "$version" <<< "$AVAILABLE_VERSIONS"; then
+        print_error "GitLab ${version} is not published for ${OS_ID} ${OS_CODENAME} (${ARCH})."
+        exit 1
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+BASE_DOMAIN="$(get_base_domain 2>/dev/null || true)"
+if [[ "$BASE_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$BASE_DOMAIN" == *.* ]]; then
+    PUBLIC_URL="https://gitlab.${BASE_DOMAIN,,}"
+else
+    PUBLIC_URL="http://127.0.0.1:${APP_PORT}"
+fi
+# Shown in SSH clone addresses, so it has to match the server's own sshd.
+SSH_PORT="$({ sshd -T 2>/dev/null || true; } | awk '$1 == "port" { print $2; exit }')"
+[[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] || SSH_PORT=22
+IN_CONTAINER=0
+if command_exists systemd-detect-virt && systemd-detect-virt --quiet --container; then IN_CONTAINER=1; fi
+
+if [[ ! -d "$GITLAB_CONFIG_DIR" ]]; then
+    # GitLab's package expects this mode.
+    install -d -m 0775 "$GITLAB_CONFIG_DIR"
+fi
+safe_config_python "$GITLAB_CONFIG" "$PUBLIC_URL" "$APP_PORT" "$SSH_PORT" "$IN_CONTAINER" "$PUMA_WORKERS" <<'PYEOF'
+import re
+import sys
+
+path, public_url, port, ssh_port, in_container, puma_workers = sys.argv[1:7]
+BEGIN = "# >>> AetherFlow managed settings >>>"
+END = "# <<< AetherFlow managed settings <<<"
+
+managed = f"""{BEGIN}
+# Rewritten on every install, update and repair. To change one of these, set it
+# again below this block: GitLab uses the last value it reads.
+external_url '{public_url}'
+gitlab_rails['gitlab_shell_ssh_port'] = {int(ssh_port)}
+# Apache publishes GitLab and terminates TLS; the bundled NGINX stays private.
+letsencrypt['enable'] = false
+gitlab_rails['nginx']['listen_addresses'] = ['127.0.0.1']
+gitlab_rails['nginx']['listen_port'] = {int(port)}
+gitlab_rails['nginx']['listen_https'] = false
+gitlab_rails['nginx']['redirect_http_to_https'] = false
+gitlab_rails['nginx']['hsts_max_age'] = 0
+gitlab_rails['nginx']['real_ip_trusted_addresses'] = ['127.0.0.1']
+gitlab_rails['nginx']['real_ip_header'] = 'X-Forwarded-For'
+gitlab_rails['nginx']['real_ip_recursive'] = 'on'
+{END}
+"""
+
+defaults = f"""
+# Starting values written once by AetherFlow. Everything below is yours to edit;
+# run "gitlab-ctl reconfigure" afterwards. Every available setting is listed in
+# /opt/gitlab/etc/gitlab.rb.template.
+
+# Sized for this server's memory and for sharing it with other apps. Each Puma
+# worker uses about 1 GB; 0 serves everything from a single process.
+puma['worker_processes'] = {int(puma_workers)}
+sidekiq['concurrency'] = 10
+
+# GitLab's internal services talk over sockets. The TCP ports below would only
+# clash with other apps on this server.
+puma['listen'] = ''
+gitlab_workhorse['prometheus_listen_addr'] = ''
+gitaly['configuration'] = {{ prometheus_listen_addr: '' }}
+sidekiq['metrics_enabled'] = false
+sidekiq['health_checks_enabled'] = false
+nginx['status'] = {{ 'enable' => false }}
+
+# Bundled Prometheus monitoring and the Kubernetes agent server.
+prometheus_monitoring['enable'] = false
+gitlab_kas['enable'] = false
+
+gitlab_rails['usage_ping_enabled'] = false
+"""
+if in_container == "1":
+    defaults += "\n# Containers cannot change the host's kernel settings.\npackage['modify_kernel_parameters'] = false\n"
+
+with ManagedConfig(path) as config:
+    if config.metadata is None:
+        text = managed + defaults
+    else:
+        text = config.read_text()
+        block = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n?", re.DOTALL)
+        found = block.findall(text)
+        if len(found) > 1 or (not found and (BEGIN in text or END in text)):
+            raise SystemExit("ERROR: The AetherFlow managed block in gitlab.rb is damaged")
+        text = block.sub(lambda _: managed, text) if found else managed + "\n" + text
+    # It can hold SMTP and object storage passwords.
+    config.write_text(text, 0o600)
+PYEOF
+
+# ---------------------------------------------------------------------------
+# Install or upgrade
+# ---------------------------------------------------------------------------
+
+INITIALIZE=false
+NEEDS_RECONFIGURE=true
+if [[ "$INSTALL_STATE" == fresh || -f "$PENDING_MARKER" ]]; then
+    INITIALIZE=true
+fi
+
+if [[ "$INSTALL_STATE" == fresh ]]; then
+    mkdir -p -m 0755 "${PENDING_MARKER%/*}"
+    printf '%s\n' "$TARGET_VERSION" | write_config_file "$PENDING_MARKER" 0600
+    report_progress 15 "Downloading and unpacking GitLab ${TARGET_VERSION} (about 1 GB)..."
+    gitlab_apt_install "$TARGET_VERSION"
+    CURRENT_VERSION="$TARGET_VERSION"
+elif [[ "$INSTALL_STATE" == retained ]]; then
+    report_progress 15 "Downloading GitLab ${START_VERSION} for the data kept on this server (about 1 GB)..."
+    gitlab_apt_install "$START_VERSION"
+    CURRENT_VERSION="$START_VERSION"
+else
+    CURRENT_VERSION="$START_VERSION"
+    # GitLab's setup talks to its own service supervisor.
+    af_logged systemctl start "$SERVICE_NAME" || true
+fi
+
+if [[ "$INSTALL_STATE" != installed ]]; then
+    report_progress 45 "Setting up GitLab's database and services. This takes several minutes..."
+    gitlab_run "${GITLAB_HOME}/bin/gitlab-ctl" reconfigure
+    NEEDS_RECONFIGURE=false
+elif ! gitlab_unpacked_cleanly; then
+    # An earlier upgrade stopped half-way. The files are already in place, so
+    # this only runs the migrations and setup that did not finish.
+    report_progress 20 "Finishing the interrupted setup of GitLab ${START_VERSION}..."
+    gitlab_apt_install "$START_VERSION"
+elif [[ "$TARGET_VERSION" == "$START_VERSION" && "${AF_PACKAGE_ACTION:-}" != update ]] \
+    && grep -Fxq -- "$START_VERSION" <<< "$AVAILABLE_VERSIONS"; then
+    # Same version, so nothing is migrated and a broken GitLab can be repaired
+    # without the backup that needs it to be healthy.
+    report_progress 20 "Reinstalling GitLab ${START_VERSION} (about 1 GB)..."
+    if [[ ! -e "$SKIP_BACKUP_FILE" ]]; then
+        REMOVE_SKIP_BACKUP=true
+        touch "$SKIP_BACKUP_FILE"
+    fi
+    gitlab_apt_install "$START_VERSION" --reinstall
+    [[ "$REMOVE_SKIP_BACKUP" != true ]] || rm -f -- "$SKIP_BACKUP_FILE"
+    REMOVE_SKIP_BACKUP=false
+fi
+
+UPGRADE_PATH="$(gitlab_upgrade_path "$CURRENT_VERSION" "$TARGET_VERSION")"
+if [[ -n "$UPGRADE_PATH" ]]; then
+    if [[ -e "$SKIP_RECONFIGURE_FILE" ]]; then
+        print_error "${SKIP_RECONFIGURE_FILE} exists, so GitLab would skip its backup and database migrations. Remove it and run the update again."
+        exit 1
+    fi
+    af_logged "${GITLAB_HOME}/bin/gitlab-ctl" start || true
+    if ! gitlab_wait_for_database "$SERVICE_WAIT_SECONDS"; then
+        print_error "GitLab's database is not running, so it cannot be backed up before the upgrade. Repair GitLab first."
+        exit 1
+    fi
+    mapfile -t upgrade_steps <<< "$UPGRADE_PATH"
+    step=0
+    for version in "${upgrade_steps[@]}"; do
+        if (( step > 0 && SECONDS > UPGRADE_STEP_BUDGET )); then
+            print_error "GitLab reached ${CURRENT_VERSION}. The next step to ${version} needs a new run; start the update again to continue."
+            exit 1
+        fi
+        progress=$((20 + 60 * step / ${#upgrade_steps[@]}))
+        if [[ "$(gitlab_minor_series "$version")" != "$(gitlab_minor_series "$CURRENT_VERSION")" ]]; then
+            report_progress "$progress" "Checking GitLab ${CURRENT_VERSION}'s background migrations..."
+            wait_seconds="$MIGRATION_WAIT_SECONDS"
+            if (( step > 0 && UPGRADE_STEP_BUDGET - SECONDS < wait_seconds )); then
+                wait_seconds=$((UPGRADE_STEP_BUDGET - SECONDS))
+            fi
+            gitlab_wait_for_background_migrations "$wait_seconds"
+        fi
+        report_progress "$progress" "Backing up the database and upgrading GitLab ${CURRENT_VERSION} to ${version} (step $((step + 1)) of ${#upgrade_steps[@]})..."
+        # From here on the package must stay, whatever happens.
+        PACKAGE_REMOVABLE=false
+        rm -f -- "${AF_TX_DIR}/apt-packages/${APT_PACKAGE}"
+        gitlab_apt_install "$version"
+        CURRENT_VERSION="$version"
+        step=$((step + 1))
+        if ! gitlab_wait_for_web "$SERVICE_WAIT_SECONDS"; then
+            print_error "GitLab ${version} did not become ready on port ${APP_PORT}."
+            exit 1
+        fi
+    done
+    NEEDS_RECONFIGURE=false
+fi
+
+if [[ "$NEEDS_RECONFIGURE" == true ]]; then
+    report_progress 60 "Applying GitLab's configuration..."
+    gitlab_run "${GITLAB_HOME}/bin/gitlab-ctl" reconfigure
+fi
+af_logged systemctl enable "$SERVICE_NAME"
+af_logged systemctl start "$SERVICE_NAME"
+af_logged "${GITLAB_HOME}/bin/gitlab-ctl" start || true
+
+report_progress 85 "Waiting for GitLab to answer on port ${APP_PORT}..."
+if ! gitlab_wait_for_web "$SERVICE_WAIT_SECONDS"; then
+    print_error "GitLab did not become ready on port ${APP_PORT}."
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# First-run settings
+# ---------------------------------------------------------------------------
+
+# Reads the password from the environment and reports the outcome as one word.
+# GitLab refuses passwords that are short, common or contain its own name.
+gitlab_apply_first_run_settings() {
+    AF_GITLAB_ROOT_PASSWORD="$ROOT_PASSWORD" "${GITLAB_HOME}/bin/gitlab-rails" runner - 2>>"$LOGFILE" <<'RUBY'
+Gitlab::CurrentSettings.current_application_settings.update!(signup_enabled: false)
+admin = User.admins.find_by_username('root') || User.admins.first
+password = ENV['AF_GITLAB_ROOT_PASSWORD'].to_s
+result = 'rejected'
+unless password.empty?
+  admin.password = password
+  admin.password_confirmation = password
+  admin.password_automatically_set = false
+  admin.password_expires_at = nil
+  result = 'accepted' if admin.save
+end
+puts "AF_RESULT #{result} #{admin.username}"
+RUBY
+}
+
+LOGIN_HINT="Your accounts and settings are unchanged."
+if [[ "$INITIALIZE" == true ]]; then
+    report_progress 92 "Creating the administrator account..."
+    first_run="$(gitlab_apply_first_run_settings | awk '$1 == "AF_RESULT" { print $2, $3 }' | tail -n 1 || true)"
+    admin_name="${first_run#* }"
+    case "$first_run" in
+        accepted\ *)
+            rm -f -- "$INITIAL_PASSWORD_FILE" "$CREDENTIALS_FILE"
+            LOGIN_HINT="Sign in as ${admin_name} with your AetherFlow password."
+            ;;
+        *)
+            generated="$(awk '$1 == "Password:" { print $2; exit }' "$INITIAL_PASSWORD_FILE" 2>/dev/null || true)"
+            reason="GitLab did not accept the AetherFlow password."
+            if [[ -z "$first_run" ]]; then
+                admin_name="root"
+                reason="The AetherFlow password could not be set."
+                print_warn "GitLab's first-run settings could not be applied. Turn off new sign-ups under Admin > Settings > General."
+            fi
+            if [[ -n "$generated" ]]; then
+                mkdir -p -m 0750 "${CREDENTIALS_FILE%/*}"
+                printf 'GitLab administrator\nusername: %s\npassword: %s\n' "$admin_name" "$generated" | write_config_file "$CREDENTIALS_FILE" 0600
+                LOGIN_HINT="Sign in as ${admin_name} with the generated password in ${CREDENTIALS_FILE}. ${reason}"
+            else
+                LOGIN_HINT="${reason} Set one with: gitlab-rake \"gitlab:password:reset[${admin_name}]\""
+            fi
+            ;;
+    esac
+fi
+unset ROOT_PASSWORD EXPLICIT_ADMIN_PASS
+
+# ---------------------------------------------------------------------------
+# Commit
+# ---------------------------------------------------------------------------
+
+INSTALLED_VERSION="$(installed_apt_package_version "$APT_PACKAGE")"
+if [[ "$INSTALLED_VERSION" != "$TARGET_VERSION" ]]; then
+    print_error "Expected GitLab ${TARGET_VERSION} but found ${INSTALLED_VERSION}."
+    exit 1
+fi
+mkdir -p -m 0755 "$STATE_DIR"
+queue_app_version "$VERSION_RECEIPT" "$INSTALLED_VERSION"
+AF_STATE_UNIT="$SERVICE_NAME"
+commit_app_versions
+write_lock "$PACKAGE_NAME"
+gitlab_clear_pending_marker
+report_progress 100 "GitLab ${INSTALLED_VERSION} is ready at ${PUBLIC_URL}. ${LOGIN_HINT}"
+log_info "${PACKAGE_NAME} installed successfully"

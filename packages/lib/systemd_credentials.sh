@@ -244,6 +244,7 @@ resolve_app_readiness_path() {
         stash*) printf '%s\n' /healthz ;;
         mylar3*) printf '%s\n' /auth/login ;;
         trilium*) printf '%s\n' /api/health-check ;;
+        gitlab*) printf '%s\n' /-/readiness ;;
         *) printf '%s\n' "${explicit_path:-/}" ;;
     esac
 }
