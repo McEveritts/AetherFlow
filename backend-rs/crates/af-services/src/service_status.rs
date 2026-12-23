@@ -1,4 +1,6 @@
 use super::*;
+use chrono::{NaiveDate, NaiveTime};
+use std::borrow::Cow;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Service Manager
@@ -485,32 +487,76 @@ pub fn resolve_service_units(target: &str) -> Vec<String> {
 }
 
 pub(crate) fn resolve_service_units_with_catalog(target: &str, catalog: &[Package]) -> Vec<String> {
+    resolve_service_units_with_lookup(target, |lower| {
+        catalog.iter().find(|p| {
+            p.name.eq_ignore_ascii_case(lower)
+                || p.service_name
+                    .trim_end_matches(".service")
+                    .eq_ignore_ascii_case(lower)
+                || p.sandbox_service_ids
+                    .iter()
+                    .any(|u| u.trim_end_matches(".service").eq_ignore_ascii_case(lower))
+        })
+    })
+}
+
+/// The packages of a catalog by every name [`resolve_service_units_with_catalog`]
+/// matches, for resolving many packages without a scan for each.
+struct ServiceUnitIndex<'a>(HashMap<Cow<'a, str>, &'a Package>);
+
+impl<'a> ServiceUnitIndex<'a> {
+    fn new(catalog: &'a [Package]) -> Self {
+        let mut packages = HashMap::with_capacity(catalog.len() * 2);
+        for package in catalog {
+            let units = std::iter::once(&package.service_name).chain(&package.sandbox_service_ids);
+            for name in std::iter::once(package.name.as_str())
+                .chain(units.map(|unit| unit.trim_end_matches(".service")))
+            {
+                // The first package in the catalog wins, as in a scan.
+                packages.entry(ascii_lowercase(name)).or_insert(package);
+            }
+        }
+        Self(packages)
+    }
+
+    fn resolve(&self, target: &str) -> Vec<String> {
+        resolve_service_units_with_lookup(target, |lower| {
+            self.0.get(ascii_lowercase(lower).as_ref()).copied()
+        })
+    }
+}
+
+fn ascii_lowercase(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+fn resolve_service_units_with_lookup<'a>(
+    target: &str,
+    find_package: impl FnOnce(&str) -> Option<&'a Package>,
+) -> Vec<String> {
     let clean = target.trim().trim_end_matches(".service").to_string();
     if clean.is_empty() {
         return Vec::new();
     }
     let lower = clean.to_lowercase();
-    if let Some(pkg) = catalog.iter().find(|p| {
-        p.name.eq_ignore_ascii_case(&lower)
-            || p.service_name
-                .trim_end_matches(".service")
-                .eq_ignore_ascii_case(&lower)
-            || p.sandbox_service_ids
-                .iter()
-                .any(|u| u.trim_end_matches(".service").eq_ignore_ascii_case(&lower))
-    }) {
-        let mut units = vec![if pkg.service_name.is_empty() {
-            pkg.name.clone()
+    if let Some(pkg) = find_package(&lower) {
+        let primary = if pkg.service_name.is_empty() {
+            &pkg.name
         } else {
-            pkg.service_name.clone()
-        }];
-        units.extend(pkg.sandbox_service_ids.iter().cloned());
-        let mut seen = std::collections::HashSet::new();
-        return units
-            .into_iter()
-            .map(|u| u.trim_end_matches(".service").to_string())
-            .filter(|u| !u.is_empty() && seen.insert(u.clone()))
-            .collect();
+            &pkg.service_name
+        };
+        let mut units: Vec<String> = Vec::with_capacity(1 + pkg.sandbox_service_ids.len());
+        for unit in std::iter::once(primary).chain(&pkg.sandbox_service_ids) {
+            let unit = unit.trim_end_matches(".service");
+            if !unit.is_empty() && !units.iter().any(|known| known == unit) {
+                units.push(unit.to_string());
+            }
+        }
+        return units;
     }
     match lower.as_str() {
         "deluge" | "deluged" => vec!["deluged".to_string(), "deluge-web".to_string()],
@@ -661,30 +707,29 @@ pub fn format_uptime(enter_timestamp: &str) -> String {
     }
 
     // systemd format: "Mon 2026-03-30 12:34:56 UTC" or "2026-03-30 12:34:56 UTC"
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    let date_time_pair = if tokens.len() >= 3 && tokens[0].chars().all(|c| c.is_ascii_alphabetic())
-    {
-        Some(format!("{} {}", tokens[1], tokens[2]))
-    } else if tokens.len() >= 2 {
-        Some(format!("{} {}", tokens[0], tokens[1]))
-    } else {
-        None
+    let mut tokens = raw.split_whitespace();
+    let date_and_time = match (tokens.next(), tokens.next(), tokens.next()) {
+        (Some(day), Some(date), Some(time)) if day.chars().all(|c| c.is_ascii_alphabetic()) => {
+            Some((date, time))
+        }
+        (Some(date), Some(time), _) => Some((date, time)),
+        _ => None,
     };
-
-    if let Some(pair) = date_time_pair {
-        for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S%.f"] {
-            if let Ok(naive) = NaiveDateTime::parse_from_str(&pair, fmt) {
-                let dt_utc = Utc.from_utc_datetime(&naive);
-                return format_uptime_duration(Utc::now().signed_duration_since(dt_utc));
-            }
+    if let Some((date, time)) = date_and_time {
+        if let (Ok(date), Ok(time)) = (
+            NaiveDate::parse_from_str(date, "%Y-%m-%d"),
+            NaiveTime::parse_from_str(time, "%H:%M:%S%.f"),
+        ) {
+            let entered = Utc.from_utc_datetime(&NaiveDateTime::new(date, time));
+            return format_uptime_duration(Utc::now().signed_duration_since(entered));
         }
     }
 
     "Active".to_string()
 }
 
-/// Queries `systemctl show <unit> --property=ActiveState,SubState,ActiveEnterTimestamp`
-/// with a short in-memory cache and graceful fallback on non-systemd platforms.
+/// Status, uptime and primary unit of a service, from `systemctl show` with a
+/// short in-memory cache and graceful fallback on non-systemd platforms.
 pub fn get_service_info(service_name: &str) -> (String, String, String) {
     let (status, uptime, primary_unit, _components) = get_service_info_detailed(service_name);
     (status, uptime, primary_unit)
@@ -706,8 +751,9 @@ pub(crate) fn get_service_info_for_policies(
     service_name: &str,
     policies: Vec<ServiceComponentPolicy>,
 ) -> (String, String, String, Vec<ServiceComponentStatus>) {
-    service_info_from_observations(service_name, policies, |policy| {
-        query_single_systemd_unit_status(&policy.unit, policy.role, policy.configured)
+    let mut statuses = query_systemd_units_batch(&policies).into_iter();
+    service_info_from_observations(service_name, policies, |_| {
+        statuses.next().unwrap_or_else(unknown_unit_status)
     })
 }
 
@@ -812,29 +858,238 @@ pub fn classify_systemd_unit_show_output(stdout: &str, role: &str) -> (String, S
     }
 }
 
-pub(crate) fn query_single_systemd_unit_status(
-    unit: &str,
-    role: &str,
-    configured: bool,
-) -> (String, String) {
-    query_systemd_unit_with_timeout(unit, role, configured, Duration::from_secs(2))
+const UNIT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a unit's status is reused.
+const UNIT_STATUS_TTL: Duration = Duration::from_secs(3);
+/// Units per `systemctl show` call. Keeps its answer far below the output limit.
+pub(crate) const MAX_UNITS_PER_SHOW: usize = 96;
+/// systemctl asks for one unit after the other, about a millisecond each. More
+/// units than this are split over calls that run side by side.
+const MIN_UNITS_PER_SHOW: usize = 16;
+const MAX_PARALLEL_SHOWS: usize = 4;
+
+fn unknown_unit_status() -> (String, String) {
+    ("unknown".to_string(), "-".to_string())
+}
+
+/// Whether `systemctl show` takes `unit` as the name of one unit. It reads other
+/// text as an option, a pattern, a path or a process ID, and one name it refuses
+/// ends a call for many units.
+pub(crate) fn is_queryable_unit_name(unit: &str) -> bool {
+    // systemd allows 255 bytes, including a suffix that systemctl may add.
+    const MAX_LENGTH: usize = 255 - ".service".len();
+    let is_template = unit.split_once('@').is_some_and(|(name, instance)| {
+        name.is_empty() || instance.is_empty() || instance.starts_with('.')
+    });
+    !unit.is_empty()
+        && unit.len() <= MAX_LENGTH
+        && !unit.starts_with('-')
+        && !unit.contains("..")
+        && !is_template
+        && !unit.bytes().all(|byte| byte.is_ascii_digit())
+        && unit
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b":-_.\\@".contains(&byte))
+}
+
+/// The answer of `systemctl show` for many units, one block per unit.
+pub(crate) fn systemd_show_blocks(stdout: &str) -> impl Iterator<Item = &str> {
+    stdout
+        .split("\n\n")
+        .filter(|block| !block.trim().is_empty())
+}
+
+fn unit_cache_key(unit: &str, role: &str, configured: bool) -> String {
+    format!("unit:{unit}:{role}:{configured}")
+}
+
+fn cached_unit_statuses(policies: &[ServiceComponentPolicy]) -> Vec<Option<(String, String)>> {
+    let Ok(cache) = SERVICE_INFO_CACHE.read() else {
+        return vec![None; policies.len()];
+    };
+    let now = Instant::now();
+    policies
+        .iter()
+        .map(|policy| {
+            cache
+                .get(&unit_cache_key(
+                    &policy.unit,
+                    policy.role,
+                    policy.configured,
+                ))
+                .filter(|(_, expires_at)| now < *expires_at)
+                .map(|((status, uptime, _), _)| (status.clone(), uptime.clone()))
+        })
+        .collect()
+}
+
+/// Keeps statuses that were read since `epoch`, unless the cache was cleared
+/// after that.
+fn cache_unit_statuses<'a>(
+    epoch: u64,
+    statuses: impl Iterator<Item = (&'a ServiceComponentPolicy, &'a (String, String))>,
+) {
+    let Ok(mut cache) = SERVICE_INFO_CACHE.write() else {
+        return;
+    };
+    if SERVICE_STATUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) != epoch {
+        return;
+    }
+    let expires_at = Instant::now() + UNIT_STATUS_TTL;
+    for (policy, (status, uptime)) in statuses {
+        cache.insert(
+            unit_cache_key(&policy.unit, policy.role, policy.configured),
+            (
+                (status.clone(), uptime.clone(), policy.unit.clone()),
+                expires_at,
+            ),
+        );
+    }
+}
+
+fn units_per_show(units: usize) -> usize {
+    let calls = units
+        .div_ceil(MIN_UNITS_PER_SHOW)
+        .min(MAX_PARALLEL_SHOWS)
+        .max(units.div_ceil(MAX_UNITS_PER_SHOW));
+    units.div_ceil(calls.max(1)).max(1)
+}
+
+fn start_systemd_show(
+    policies: &[&ServiceComponentPolicy],
+    timeout: Duration,
+) -> std::io::Result<StatusCommand> {
+    let mut args = Vec::with_capacity(3 + policies.len());
+    args.extend([
+        "show",
+        "--property=Id,LoadState,ActiveState,SubState,ActiveEnterTimestamp",
+        "--",
+    ]);
+    args.extend(policies.iter().map(|policy| policy.unit.as_str()));
+    StatusCommand::start("systemctl", &args, timeout)
+}
+
+/// Statuses from one `systemctl show`. `None` unless it answers for every unit
+/// that it was asked about.
+fn systemd_show_statuses(
+    policies: &[&ServiceComponentPolicy],
+    output: &std::process::Output,
+) -> Option<Vec<(String, String)>> {
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let blocks: Vec<&str> = systemd_show_blocks(&stdout).collect();
+    let is_complete = blocks.len() == policies.len()
+        && blocks
+            .iter()
+            .all(|block| block.lines().any(|line| line.starts_with("Id=")));
+    is_complete.then(|| {
+        blocks
+            .iter()
+            .zip(policies)
+            .map(|(block, policy)| classify_systemd_unit_show_output(block, policy.role))
+            .collect()
+    })
+}
+
+/// Reads many units with a few `systemctl` calls. Returns one entry per policy,
+/// in order. `None` means that the unit has to be queried on its own: it was the
+/// only one to ask for, or systemd did not answer for its whole group.
+pub(crate) fn query_systemd_units_batch_with_timeout(
+    policies: &[ServiceComponentPolicy],
+    timeout: Duration,
+) -> Vec<Option<(String, String)>> {
+    let epoch = SERVICE_STATUS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let mut statuses = cached_unit_statuses(policies);
+    if !cfg!(target_os = "linux") {
+        return statuses;
+    }
+    let mut missing = Vec::new();
+    for (index, (policy, status)) in policies.iter().zip(&mut statuses).enumerate() {
+        if status.is_some() {
+            continue;
+        }
+        if is_queryable_unit_name(&policy.unit) {
+            missing.push(index);
+        } else {
+            *status = Some(unknown_unit_status());
+        }
+    }
+    if missing.len() < 2 {
+        return statuses;
+    }
+
+    let calls: Vec<_> = missing
+        .chunks(units_per_show(missing.len()))
+        .map(|group| {
+            let units: Vec<_> = group.iter().map(|index| &policies[*index]).collect();
+            let call = start_systemd_show(&units, timeout);
+            (group, units, call)
+        })
+        .collect();
+    let mut answered = Vec::with_capacity(missing.len());
+    for (group, units, call) in calls {
+        let answers = call
+            .and_then(StatusCommand::wait)
+            .ok()
+            .and_then(|output| systemd_show_statuses(&units, &output));
+        answered.extend(group.iter().zip(answers.into_iter().flatten()));
+    }
+    cache_unit_statuses(
+        epoch,
+        answered
+            .iter()
+            .map(|(index, status)| (&policies[**index], status)),
+    );
+    for (index, status) in answered {
+        statuses[*index] = Some(status);
+    }
+    statuses
+}
+
+/// Status and uptime per policy, in order. Takes no longer than one query after
+/// the other could.
+pub(crate) fn query_systemd_units_batch(
+    policies: &[ServiceComponentPolicy],
+) -> Vec<(String, String)> {
+    let budget = UNIT_QUERY_TIMEOUT.saturating_mul(policies.len().try_into().unwrap_or(u32::MAX));
+    let started = Instant::now();
+    query_systemd_units_batch_with_timeout(policies, UNIT_QUERY_TIMEOUT)
+        .into_iter()
+        .zip(policies)
+        .map(|(status, policy)| {
+            status.unwrap_or_else(|| {
+                query_systemd_unit_with_timeout(
+                    &policy.unit,
+                    policy.role,
+                    policy.configured,
+                    budget
+                        .saturating_sub(started.elapsed())
+                        .min(UNIT_QUERY_TIMEOUT),
+                )
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn query_systemd_unit_with_timeout(
     unit: &str,
-    role: &str,
+    role: &'static str,
     configured: bool,
     timeout: Duration,
 ) -> (String, String) {
     let epoch = SERVICE_STATUS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-    let cache_key = format!("unit:{}:{}:{}", unit, role, configured);
-    let now = Instant::now();
-    if let Ok(guard) = SERVICE_INFO_CACHE.read() {
-        if let Some(((st, up, _), expires_at)) = guard.get(&cache_key) {
-            if now < *expires_at {
-                return (st.clone(), up.clone());
-            }
-        }
+    let policy = ServiceComponentPolicy {
+        unit: unit.to_string(),
+        role,
+        configured,
+    };
+    if let Some(status) = cached_unit_statuses(std::slice::from_ref(&policy)).remove(0) {
+        return status;
+    }
+    if !is_queryable_unit_name(unit) {
+        return unknown_unit_status();
     }
 
     #[cfg(target_os = "linux")]
@@ -851,7 +1106,7 @@ pub(crate) fn query_systemd_unit_with_timeout(
             let stdout = String::from_utf8_lossy(&out.stdout);
             classify_systemd_unit_show_output(&stdout, role)
         }
-        _ => ("unknown".to_string(), "-".to_string()),
+        _ => unknown_unit_status(),
     };
 
     #[cfg(not(target_os = "linux"))]
@@ -863,18 +1118,26 @@ pub(crate) fn query_systemd_unit_with_timeout(
         ("running".to_string(), "Active".to_string())
     };
 
-    if let Ok(mut guard) = SERVICE_INFO_CACHE.write() {
-        if SERVICE_STATUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
-            guard.insert(
-                cache_key,
-                (
-                    (resolved.0.clone(), resolved.1.clone(), unit.to_string()),
-                    Instant::now() + Duration::from_secs(3),
-                ),
-            );
-        }
-    }
+    cache_unit_statuses(epoch, std::iter::once((&policy, &resolved)));
     resolved
+}
+
+/// Runs status commands for callers that are not async. One runtime serves every
+/// call, and callers wait on a plain channel, which is allowed inside another
+/// runtime too.
+///
+/// `bounded_command::output_blocking` is similar, but it waits up to five more
+/// seconds for a process that cannot be killed. A status poll has three in all.
+fn status_command_runtime() -> std::io::Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: once_cell::sync::OnceCell<tokio::runtime::Runtime> =
+        once_cell::sync::OnceCell::new();
+    RUNTIME.get_or_try_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("af-status-command")
+            .enable_all()
+            .build()
+    })
 }
 
 pub(crate) fn status_command_output(
@@ -882,17 +1145,40 @@ pub(crate) fn status_command_output(
     args: &[&str],
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
-    let program = program.to_string();
-    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        runtime.block_on(async_status_command_output(&program, &args, timeout))
-    })
-    .join()
-    .map_err(|_| std::io::Error::other("service status command worker panicked"))?
+    StatusCommand::start(program, args, timeout)?.wait()
+}
+
+/// A status command that runs while its caller does something else.
+struct StatusCommand(std::sync::mpsc::Receiver<std::io::Result<std::process::Output>>);
+
+impl StatusCommand {
+    fn start(program: &str, args: &[&str], timeout: Duration) -> std::io::Result<Self> {
+        let command = status_command(program, args);
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        status_command_runtime()?.spawn(async move {
+            let _ = send.send(bounded_status_output(command, timeout).await);
+        });
+        Ok(Self(receive))
+    }
+
+    fn wait(self) -> std::io::Result<std::process::Output> {
+        self.0
+            .recv()
+            .map_err(|_| std::io::Error::other("service status command worker panicked"))?
+    }
+}
+
+fn status_command(program: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    command
+}
+
+async fn bounded_status_output(
+    command: Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    af_runner::bounded_command::output(command, timeout, 1024 * 1024).await
 }
 
 pub(crate) async fn async_status_command_output(
@@ -900,9 +1186,7 @@ pub(crate) async fn async_status_command_output(
     args: &[&str],
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
-    let mut command = Command::new(program);
-    command.args(args);
-    af_runner::bounded_command::output(command, timeout, 1024 * 1024).await
+    bounded_status_output(status_command(program, args), timeout).await
 }
 
 pub(crate) fn get_systemd_units_info(
@@ -922,8 +1206,15 @@ pub(crate) fn get_systemd_units_info(
     let mut all_not_found = true;
     let mut best_uptime = "-".to_string();
 
-    for unit in &units {
-        let (status, uptime) = query_single_systemd_unit_status(unit, "required", true);
+    let policies: Vec<ServiceComponentPolicy> = units
+        .into_iter()
+        .map(|unit| ServiceComponentPolicy {
+            unit,
+            role: "required",
+            configured: true,
+        })
+        .collect();
+    for (status, uptime) in query_systemd_units_batch(&policies) {
         if status == "unknown" {
             return (status, "-".to_string(), primary_unit);
         }
@@ -1101,21 +1392,22 @@ pub fn get_active_services_with_jobs(
     );
     let mut policies = core_policies.clone();
     let mut include_pm2 = false;
+    let mut metadata = Vec::new();
+    let unit_index = ServiceUnitIndex::new(&pkgs);
+    // Each package with its units and their policies. PM2 packages have neither.
+    let mut inventory = Vec::new();
     for package in pkgs.iter().filter(|package| included(package)) {
+        metadata.push(package.name.clone());
         if package.service_type == "pm2" {
             include_pm2 = true;
+            inventory.push((package, Vec::new(), Vec::new()));
         } else {
-            policies.extend(policies_for_units(
-                resolve_service_units_with_catalog(&package.name, &pkgs),
-                rclone_vfs_configured,
-            ));
+            let units = unit_index.resolve(&package.name);
+            let unit_policies = policies_for_units(units.clone(), rclone_vfs_configured);
+            policies.extend(unit_policies.iter().cloned());
+            inventory.push((package, units, unit_policies));
         }
     }
-    let metadata = pkgs
-        .iter()
-        .filter(|package| included(package))
-        .map(|package| package.name.clone())
-        .collect();
     let observations = service_observations::collect(policies, include_pm2, metadata, deadline);
     let mut map = HashMap::new();
     for ((unit, label), policy) in core_units.into_iter().zip(core_policies) {
@@ -1153,11 +1445,8 @@ pub fn get_active_services_with_jobs(
             .collect();
     let base_domain = resolve_base_domain();
     let launch_host = mutators::detect_lan_ip();
-    for p in &pkgs {
+    for (p, systemd_units, systemd_policies) in inventory {
         let active_job = jobs.active.get(&p.name).cloned();
-        if !included(p) {
-            continue;
-        }
         let svc_name = if p.service_name.is_empty() {
             p.name.clone()
         } else {
@@ -1170,7 +1459,7 @@ pub fn get_active_services_with_jobs(
         };
 
         let units = if managed_by == "systemd" {
-            resolve_service_units_with_catalog(&p.name, &pkgs)
+            systemd_units
         } else {
             vec![svc_name.clone()]
         };
@@ -1189,11 +1478,9 @@ pub fn get_active_services_with_jobs(
                 }],
             )
         } else {
-            service_info_from_observations(
-                &p.name,
-                policies_for_units(units.clone(), rclone_vfs_configured),
-                |policy| observations.systemd(policy),
-            )
+            service_info_from_observations(&p.name, systemd_policies, |policy| {
+                observations.systemd(policy)
+            })
         };
 
         let mut job_id = String::new();
@@ -1318,5 +1605,537 @@ impl PackageExt for Package {
         } else {
             self.name.clone()
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod batch_tests {
+    use super::*;
+    use crate::inventory_regressions::{isolated, Fixture};
+    use std::io::ErrorKind;
+
+    /// Answers `systemctl show` for any number of units. The unit name decides
+    /// the state. `AF_SHOW_FAULT` breaks calls for more than one unit.
+    const SHOW: &str = r#"
+test "$1" = show || exit 92
+printf '%s\n' "$*" >> "$AF_STATUS_CALLS"
+shift
+units=0
+for word; do case "$word" in -*) ;; *) units=$((units + 1));; esac; done
+printed=0
+for unit; do
+  case "$unit" in -*) continue;; esac
+  if [ $units -gt 1 ] && [ $printed -eq 1 ]; then
+    case "$AF_SHOW_FAULT" in
+      refused) echo 'Unit name is not valid.' >&2; exit 1;;
+      short) exit 0;;
+    esac
+  fi
+  [ $printed -eq 0 ] || echo
+  printed=$((printed + 1))
+  load=loaded active=active sub=running
+  case "$unit" in
+    *failed*) active=failed sub=failed;;
+    *starting*) active=activating sub=start;;
+    *missing*) load=not-found active=inactive sub=dead;;
+    *idle*) active=inactive sub=dead;;
+  esac
+  [ "$AF_SHOW_FAULT" = nameless ] || echo "Id=$unit.service"
+  printf 'LoadState=%s\nActiveState=%s\nSubState=%s\nActiveEnterTimestamp=\n' $load $active $sub
+done
+"#;
+
+    fn policy(unit: impl Into<String>, role: &'static str) -> ServiceComponentPolicy {
+        ServiceComponentPolicy {
+            unit: unit.into(),
+            role,
+            configured: true,
+        }
+    }
+
+    fn calls(fixture: &Fixture) -> Vec<String> {
+        let calls = fs::read_to_string(&fixture.calls).unwrap_or_default();
+        let _ = fs::remove_file(&fixture.calls);
+        calls.lines().map(str::to_string).collect()
+    }
+
+    fn units_in(call: &str) -> Vec<&str> {
+        let (options, units) = call.split_once(" -- ").expect("units follow `--`");
+        assert_eq!(
+            options,
+            "show --property=Id,LoadState,ActiveState,SubState,ActiveEnterTimestamp"
+        );
+        units.split(' ').collect()
+    }
+
+    #[test]
+    fn many_units_are_read_in_a_few_calls_and_keep_their_order() {
+        if !isolated(
+            "service_status::batch_tests::many_units_are_read_in_a_few_calls_and_keep_their_order",
+        ) {
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.command("systemctl", SHOW);
+        let states = [
+            ("unit", "required", "running"),
+            ("failed", "required", "failed"),
+            ("starting", "required", "restarting"),
+            ("missing", "required", "not-found"),
+            ("idle", "required", "stopped"),
+            ("idle-task", "oneshot", "idle"),
+        ];
+        for count in [2, 16, 17, 96, 97, 123, 384, 385, 500] {
+            clear_service_status_cache();
+            let policies: Vec<_> = (0..count)
+                .map(|index| {
+                    let (state, role, _) = states[index % states.len()];
+                    policy(format!("{state}-{index}"), role)
+                })
+                .collect();
+            let statuses = query_systemd_units_batch(&policies);
+            assert_eq!(statuses.len(), count);
+            for (index, (status, _)) in statuses.iter().enumerate() {
+                assert_eq!(status, states[index % states.len()].2, "unit {index}");
+            }
+
+            let calls_made = calls(&fixture);
+            let limit = count.div_ceil(MIN_UNITS_PER_SHOW).min(MAX_PARALLEL_SHOWS);
+            assert_eq!(
+                calls_made.len(),
+                limit.max(count.div_ceil(MAX_UNITS_PER_SHOW)),
+                "{count} units"
+            );
+            let mut asked: Vec<&str> = Vec::new();
+            for call in &calls_made {
+                let units = units_in(call);
+                assert!(units.len() <= MAX_UNITS_PER_SHOW);
+                asked.extend(units);
+            }
+            asked.sort_unstable();
+            let mut expected: Vec<&str> = policies.iter().map(|p| p.unit.as_str()).collect();
+            expected.sort_unstable();
+            assert_eq!(asked, expected);
+
+            assert_eq!(query_systemd_units_batch(&policies), statuses);
+            assert!(calls(&fixture).is_empty(), "answered from the cache");
+        }
+
+        // Only units without a cached status are asked for again.
+        let policies = [
+            policy("unit-0", "required"),
+            policy("new-a", "required"),
+            policy("new-b", "required"),
+        ];
+        query_systemd_units_batch(&policies);
+        assert_eq!(units_in(&calls(&fixture)[0]), ["new-a", "new-b"]);
+        clear_service_status_cache();
+        query_systemd_units_batch(&policies);
+        assert_eq!(units_in(&calls(&fixture)[0]), ["unit-0", "new-a", "new-b"]);
+    }
+
+    #[test]
+    fn names_that_are_not_one_unit_never_reach_systemctl() {
+        if !isolated(
+            "service_status::batch_tests::names_that_are_not_one_unit_never_reach_systemctl",
+        ) {
+            return;
+        }
+        let long = "a".repeat(300);
+        let refused = [
+            "",
+            "-H",
+            "--force",
+            "a b",
+            "a\nb",
+            "a\0b",
+            "a..b",
+            "../a",
+            "a/b",
+            "a*",
+            "a?",
+            "[a]",
+            "$(id)",
+            "a;b",
+            "foo@",
+            "foo@.service",
+            "@foo",
+            "1234",
+            &long,
+        ];
+        let accepted = [
+            "sonarr",
+            "pihole-FTL",
+            "wg-quick@wg0",
+            "librespeed.socket",
+            "home-assistant@homeassistant",
+            r"mnt-my\x2ddisk.mount",
+            "node_exporter",
+            "7days",
+        ];
+        for unit in refused {
+            assert!(!is_queryable_unit_name(unit), "{unit:?}");
+        }
+        for unit in accepted {
+            assert!(is_queryable_unit_name(unit), "{unit:?}");
+        }
+
+        let fixture = Fixture::new();
+        fixture.command("systemctl", SHOW);
+        let mut policies: Vec<_> = refused.map(|unit| policy(unit, "required")).into();
+        policies.insert(3, policy("first", "required"));
+        policies.push(policy("last", "required"));
+        for (policy, (status, uptime)) in policies.iter().zip(query_systemd_units_batch(&policies))
+        {
+            let is_unit = matches!(policy.unit.as_str(), "first" | "last");
+            assert_eq!(status, if is_unit { "running" } else { "unknown" });
+            assert_eq!(uptime, if is_unit { "Active" } else { "-" });
+        }
+        let made = calls(&fixture);
+        assert_eq!(made.len(), 1);
+        assert_eq!(units_in(&made[0]), ["first", "last"]);
+        for unit in refused {
+            assert_eq!(get_systemd_unit_info(unit).0, "unknown");
+        }
+        assert!(calls(&fixture).is_empty());
+    }
+
+    #[test]
+    fn units_are_read_one_by_one_if_systemd_does_not_answer_for_a_group() {
+        if !isolated("service_status::batch_tests::units_are_read_one_by_one_if_systemd_does_not_answer_for_a_group") {
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.command("systemctl", SHOW);
+        let policies = [
+            policy("main", "required"),
+            policy("missing-side", "required"),
+            policy("idle-task", "oneshot"),
+        ];
+        for fault in ["refused", "short", "nameless"] {
+            clear_service_status_cache();
+            env::set_var("AF_SHOW_FAULT", fault);
+            let statuses = query_systemd_units_batch(&policies);
+            let statuses: Vec<&str> = statuses.iter().map(|(status, _)| status.as_str()).collect();
+            assert_eq!(statuses, ["running", "not-found", "idle"], "{fault}");
+            let made = calls(&fixture);
+            assert_eq!(units_in(&made[0]).len(), 3, "{fault}");
+            assert_eq!(
+                made[1..],
+                ["main", "missing-side", "idle-task"].map(|unit| format!(
+                    "show {unit} --property=LoadState,ActiveState,SubState,ActiveEnterTimestamp"
+                )),
+                "{fault}"
+            );
+        }
+        env::remove_var("AF_SHOW_FAULT");
+
+        // One group out of several can fail alone.
+        clear_service_status_cache();
+        fixture.command(
+            "systemctl",
+            &format!("case \"$*\" in *' -- '*odd*) exit 1;; esac\n{SHOW}"),
+        );
+        let mut policies: Vec<_> = (0..40)
+            .map(|i| policy(format!("unit-{i}"), "required"))
+            .collect();
+        policies[0].unit = "odd".into();
+        let group = units_per_show(policies.len());
+        let statuses = query_systemd_units_batch_with_timeout(&policies, UNIT_QUERY_TIMEOUT);
+        assert!(statuses[..group].iter().all(Option::is_none));
+        assert!(statuses[group..].iter().all(Option::is_some));
+        assert!(query_systemd_units_batch(&policies)
+            .iter()
+            .all(|(status, _)| status == "running"));
+    }
+
+    #[test]
+    fn a_service_with_companions_takes_one_call() {
+        if !isolated("service_status::batch_tests::a_service_with_companions_takes_one_call") {
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.command("systemctl", SHOW);
+        let policies =
+            policies_for_units(resolve_service_units_with_catalog("scrutiny", &[]), false);
+        let (status, uptime, primary, components) =
+            get_service_info_for_policies("scrutiny", policies);
+        assert_eq!((status.as_str(), uptime.as_str()), ("running", "Active"));
+        assert_eq!(primary, "scrutiny");
+        assert_eq!(components.len(), 3);
+        assert_eq!(calls(&fixture).len(), 1);
+        let units = ["main", "failed-side"].map(String::from).to_vec();
+        assert_eq!(get_systemd_units_info(units, "main").0, "running");
+        assert_eq!(calls(&fixture).len(), 1);
+    }
+
+    #[test]
+    fn statuses_read_before_an_invalidation_are_returned_but_not_kept() {
+        if !isolated("service_status::batch_tests::statuses_read_before_an_invalidation_are_returned_but_not_kept") {
+            return;
+        }
+        let fixture = Fixture::new();
+        let (started, release) = (fixture.root.join("started"), fixture.root.join("release"));
+        fixture.command(
+            "systemctl",
+            &format!(
+                ": > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n{SHOW}",
+                started.display(),
+                release.display()
+            ),
+        );
+        let policies = ["one", "two"].map(|unit| policy(unit, "required"));
+        std::thread::scope(|scope| {
+            let query = scope.spawn(|| query_systemd_units_batch(&policies));
+            while !started.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            clear_service_status_cache();
+            fs::write(&release, "").unwrap();
+            assert!(query
+                .join()
+                .unwrap()
+                .iter()
+                .all(|(status, _)| status == "running"));
+        });
+        assert!(SERVICE_INFO_CACHE.read().unwrap().is_empty());
+        query_systemd_units_batch(&policies);
+        assert_eq!(SERVICE_INFO_CACHE.read().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_inventory_reads_every_unit_with_a_few_calls() {
+        if !isolated("service_status::batch_tests::an_inventory_reads_every_unit_with_a_few_calls")
+        {
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.command("systemctl", SHOW);
+        let packages: Vec<_> = (0..120)
+            .map(|index| {
+                let name = format!("fixture-{index}");
+                fixture.install(&name);
+                Fixture::package(&name, "systemd", &format!("{name}-main.service"))
+            })
+            .collect();
+        fixture.write_packages(&packages);
+        for (fault, limit) in [("", 4), ("refused", 4 + 123)] {
+            env::set_var("AF_SHOW_FAULT", fault);
+            clear_service_status_cache();
+            let services = get_active_services().unwrap();
+            assert_eq!(services.len(), 123);
+            for (name, service) in &services {
+                assert_eq!(service.status, "running", "{name}");
+                assert_eq!(service.components.len(), 1);
+            }
+            assert_eq!(services["fixture-7"].units, ["fixture-7-main"]);
+            assert_eq!(calls(&fixture).len(), limit);
+        }
+    }
+
+    fn check_status_commands() {
+        let run = |script: &str, timeout| status_command_output("sh", &["-c", script], timeout);
+        let long = Duration::from_secs(10);
+        let output = run("echo out; echo err >&2; exit 3", long).unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(
+            (output.stdout, output.stderr),
+            (b"out\n".to_vec(), b"err\n".to_vec())
+        );
+        let error = run("head -c 1100000 /dev/zero", long).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        let started = Instant::now();
+        let error = run("sleep 30", Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let error = status_command_output("/nonexistent/program", &[], long).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn status_commands_run_from_plain_threads() {
+        check_status_commands();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(check_status_commands);
+            }
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn status_commands_run_inside_a_current_thread_runtime() {
+        check_status_commands();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_commands_run_inside_a_multi_thread_runtime() {
+        check_status_commands();
+        tokio::task::spawn_blocking(check_status_commands)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn the_unit_index_resolves_like_a_catalog_scan() {
+        let mut catalog: Vec<Package> =
+            serde_json::from_str(crate::EMBEDDED_PACKAGES_JSON).unwrap();
+        let automation: HashMap<String, PackageAutomation> =
+            serde_json::from_str(crate::EMBEDDED_AUTOMATION_JSON).unwrap();
+        for package in &mut catalog {
+            if let Some(entry) = automation.get(&package.name) {
+                af_models::merge_package_automation(package, entry);
+            }
+        }
+        // A later package that repeats names of an earlier one.
+        let mut repeated = catalog[0].clone();
+        repeated.name = "Repeated".into();
+        repeated.sandbox_service_ids = vec!["Extra.service".into(), "extra".into(), "".into()];
+        catalog.push(repeated);
+
+        let index = ServiceUnitIndex::new(&catalog);
+        let mut names: Vec<String> = ["", " ", "deluged", "unlisted", "EXTRA.service", "İ"]
+            .map(String::from)
+            .into();
+        for package in &catalog {
+            names.push(package.name.clone());
+            names.push(package.name.to_uppercase());
+            names.push(format!(" {}.service ", package.service_name));
+            names.extend(package.sandbox_service_ids.iter().cloned());
+        }
+        for name in names {
+            assert_eq!(
+                index.resolve(&name),
+                resolve_service_units_with_catalog(&name, &catalog),
+                "{name:?}"
+            );
+        }
+        assert_eq!(
+            index
+                .resolve("extra")
+                .iter()
+                .filter(|unit| *unit == "Extra")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn uptime_is_read_from_every_timestamp_form() {
+        let entered = Utc::now() - chrono::Duration::minutes(3 * 60 + 5);
+        for format in [
+            "%a %Y-%m-%d %H:%M:%S UTC",
+            "%a %Y-%m-%d %H:%M:%S%.6f UTC",
+            "%Y-%m-%d %H:%M:%S UTC",
+            "%Y-%m-%d %H:%M:%S",
+            "  %a   %Y-%m-%d   %H:%M:%S  ",
+            "%Y-%m-%dT%H:%M:%SZ",
+            "%a, %d %b %Y %H:%M:%S +0000",
+        ] {
+            assert_eq!(
+                format_uptime(&entered.format(format).to_string()),
+                "3h 5m",
+                "{format}"
+            );
+        }
+        for text in [
+            "",
+            "n/a",
+            "Wed",
+            "Wed 2026-13-01 00:00:00 UTC",
+            "2026-01-01",
+            "a b c",
+        ] {
+            assert_eq!(format_uptime(text), "Active", "{text:?}");
+        }
+    }
+
+    /// The code that the shared runtime and grouped calls replaced.
+    fn previous_unit_status(unit: &str) -> (String, String) {
+        let unit = unit.to_string();
+        let output = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async_status_command_output(
+                    "systemctl",
+                    &[
+                        "show",
+                        &unit,
+                        "--property=LoadState,ActiveState,SubState,ActiveEnterTimestamp",
+                    ],
+                    UNIT_QUERY_TIMEOUT,
+                ))
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        classify_systemd_unit_show_output(&String::from_utf8_lossy(&output.stdout), "required")
+    }
+
+    /// Run with `-- --ignored --nocapture bench_2a_`. Measures starting processes
+    /// against a stand-in for `systemctl`, which answers at once. The real one
+    /// also waits for systemd, about a millisecond per unit.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_2a_status_of_123_units() {
+        let name = "service_status::batch_tests::bench_2a_status_of_123_units";
+        if env::var("AF_INVENTORY_REGRESSION_CHILD").as_deref() != Ok(name) {
+            // `isolated` does not run ignored tests.
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", name, "--ignored", "--nocapture"])
+                .env("AF_INVENTORY_REGRESSION_CHILD", name)
+                .status();
+            assert!(status.unwrap().success());
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.command("systemctl", SHOW);
+        let policies: Vec<_> = (0..123)
+            .map(|i| policy(format!("unit-{i}"), "required"))
+            .collect();
+
+        let started = Instant::now();
+        let one_by_one: Vec<_> = policies
+            .iter()
+            .map(|p| previous_unit_status(&p.unit))
+            .collect();
+        let sequential = started.elapsed();
+        assert_eq!(calls(&fixture).len(), 123);
+
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some(policy) =
+                        policies.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        previous_unit_status(&policy.unit);
+                    }
+                });
+            }
+        });
+        let four_threads = started.elapsed();
+        calls(&fixture);
+
+        clear_service_status_cache();
+        let started = Instant::now();
+        let grouped = query_systemd_units_batch(&policies);
+        let after = started.elapsed();
+        let made = calls(&fixture).len();
+        assert_eq!(grouped, one_by_one);
+        let started = Instant::now();
+        query_systemd_units_batch(&policies);
+        let cached = started.elapsed();
+
+        println!(
+            "status of 123 units: BEFORE {sequential:.2?} (one by one) or {four_threads:.2?} \
+             (four threads), 123 calls; AFTER {after:.2?}, {made} calls: {:.1}x or {:.1}x; \
+             cached {cached:.2?}",
+            sequential.as_secs_f64() / after.as_secs_f64(),
+            four_threads.as_secs_f64() / after.as_secs_f64(),
+        );
+        assert!(after < four_threads);
     }
 }
