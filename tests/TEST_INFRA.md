@@ -54,7 +54,7 @@ The 4-tier contract harness covers 37 platform features (`F01`–`F37`):
 ### Tier 1: Feature Coverage
 
 - **Rule**: 5 test cases per feature (`F01`–`F37`).
-- **Scope**: Route presence and expected status/schema contracts, Leptos WASM component mounting, One-Surface Design System CSS rules and token checks in `frontend-rs/styles/input.css`, and Debian 12/13 packaging conventions.
+- **Scope**: Route presence and expected status/schema contracts, Leptos WASM component mounting, One-Surface Design System CSS rules and token checks in `frontend-rs/styles/input.css`, and Debian 13+ packaging conventions.
 
 ### Tier 2: Boundary & Corner Cases
 
@@ -209,7 +209,7 @@ bash scripts/run_embedded_e2e.sh \
 | **F26** | Storage Quotas Panel | `tabs/quotas.rs` manages user storage quotas, usage thresholds, and manual disk usage refresh. |
 | **F27** | Cluster Peer Links | `tabs/cluster/` displays peer links and supports pairing windows, comparison-code confirmation, endpoint changes, and link revocation. |
 | **F28** | Modernize Debian APT Template | `setup/templates/apt.sources/debian.template` uses `https://deb.debian.org/debian` with `non-free-firmware`. |
-| **F29** | Debian 13 Core OS Detection | `setup/modules/00-core.sh` supports Trixie without `VERSION_ID` and detects PHP 8.4 natively. |
+| **F29** | Core OS Detection | `setup/AetherFlow-Setup` and `setup/modules/00-core.sh` accept Debian 13+ (including testing without `VERSION_ID`), Ubuntu 24.04+, and Kali, reject older releases, and select each release's PHP version. |
 | **F30** | Modernize Package Dependencies | `setup/modules/02-packages.sh` gates `software-properties-common` to Ubuntu (removing it from Debian), updates `pcregrep` -> `pcre2-utils` and `libncurses-dev`, and drops dead packages. |
 | **F31** | Keyring Migration Across `packages/` | Zero `apt-key` occurrences; package scripts use `/usr/share/keyrings/*.gpg` or `/etc/apt/keyrings/` (such as Tailscale) with `[signed-by=...]`. |
 | **F32** | Rust API & External WASM Build Pipeline | `scripts/build_wasm_frontend.sh --stage` + `modern_stack.sh` stage `web/dist/` alongside `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, and `bin/af-transcode` (`af-api/src/embed.rs` resolves `STATIC_DIR` or executable-adjacent `web/dist`). |

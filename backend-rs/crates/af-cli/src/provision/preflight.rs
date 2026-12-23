@@ -19,7 +19,7 @@ pub struct OsReleaseInfo {
 }
 
 /// Parses an `/etc/os-release` content string and evaluates compatibility against
-/// `setup/modules/00-core.sh` (`check_kernel`: Ubuntu >= 20.04, Debian >= 11, Kali).
+/// `setup/modules/00-core.sh` (`_intro`: Debian >= 13, Ubuntu >= 24.04, Kali).
 pub fn parse_and_validate_os_release(content: &str) -> OsReleaseInfo {
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     for raw_line in content.lines() {
@@ -38,50 +38,72 @@ pub fn parse_and_validate_os_release(content: &str) -> OsReleaseInfo {
         .cloned()
         .unwrap_or_else(|| "unknown".to_string())
         .to_ascii_lowercase();
-    let version_id = fields.get("VERSION_ID").cloned().unwrap_or_default();
+    let mut version_id = fields.get("VERSION_ID").cloned().unwrap_or_default();
     let pretty_name = fields
         .get("PRETTY_NAME")
         .cloned()
         .unwrap_or_else(|| format!("{} {}", distro_id, version_id));
-    let codename = fields
+    let mut codename = fields
         .get("VERSION_CODENAME")
         .or_else(|| fields.get("UBUNTU_CODENAME"))
         .cloned();
 
-    let major_version = version_id
-        .split('.')
+    // Debian testing/unstable images omit VERSION_ID; infer from codename/PRETTY_NAME
+    // to match setup/modules/00-core.sh (_af_infer_debian_version).
+    if distro_id == "debian" && version_id.is_empty() {
+        let combined =
+            format!("{} {}", codename.as_deref().unwrap_or(""), pretty_name).to_ascii_lowercase();
+        if combined.contains("trixie") {
+            version_id = "13".to_string();
+            if codename.is_none() {
+                codename = Some("trixie".to_string());
+            }
+        } else if combined.contains("forky") {
+            version_id = "14".to_string();
+            if codename.is_none() {
+                codename = Some("forky".to_string());
+            }
+        }
+    }
+
+    let mut version_parts = version_id.split('.');
+    let major_version = version_parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor_version = version_parts
         .next()
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
 
     let (supported, support_reason) = match distro_id.as_str() {
         "ubuntu" => {
-            if major_version >= 20 {
+            if major_version > 24 || (major_version == 24 && minor_version >= 4) {
                 (
                     true,
-                    format!("Ubuntu {} (>= 20.04 LTS supported)", version_id),
+                    format!("Ubuntu {} (>= 24.04 LTS supported)", version_id),
                 )
             } else {
                 (
                     false,
                     format!(
-                        "Ubuntu {} is older than minimum required 20.04 LTS",
+                        "Ubuntu {} is older than minimum required 24.04 LTS",
                         version_id
                     ),
                 )
             }
         }
         "debian" => {
-            if major_version >= 11 {
+            if major_version >= 13 {
                 (
                     true,
-                    format!("Debian {} (>= 11 Bullseye supported)", version_id),
+                    format!("Debian {} (>= 13 Trixie supported)", version_id),
                 )
             } else {
                 (
                     false,
                     format!(
-                        "Debian {} is older than minimum required Debian 11",
+                        "Debian {} is older than minimum required Debian 13",
                         version_id
                     ),
                 )
@@ -91,7 +113,7 @@ pub fn parse_and_validate_os_release(content: &str) -> OsReleaseInfo {
         other => (
             false,
             format!(
-                "unsupported distribution {:?} (supported: Ubuntu 20.04+, Debian 11+, Kali)",
+                "unsupported distribution {:?} (supported: Debian 13+, Ubuntu 24.04+, Kali)",
                 other
             ),
         ),
@@ -210,4 +232,42 @@ pub fn run_provision_preflight(
         warnings,
         errors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_and_validate_os_release;
+
+    #[test]
+    fn os_release_preflight_requires_debian_13_or_ubuntu_24_04() {
+        for rejected in [
+            "ID=debian\nVERSION_ID=\"11\"\nVERSION_CODENAME=bullseye\n",
+            "ID=debian\nVERSION_ID=\"12\"\nVERSION_CODENAME=bookworm\n",
+            "ID=ubuntu\nVERSION_ID=\"20.04\"\nVERSION_CODENAME=focal\n",
+            "ID=ubuntu\nVERSION_ID=\"22.04\"\nVERSION_CODENAME=jammy\n",
+            "ID=ubuntu\nVERSION_ID=\"24.00\"\n",
+            "ID=alpine\nVERSION_ID=\"3.20\"\n",
+        ] {
+            let info = parse_and_validate_os_release(rejected);
+            assert!(!info.supported, "expected rejection for {rejected:?}");
+        }
+
+        for accepted in [
+            "ID=debian\nVERSION_ID=\"13\"\nVERSION_CODENAME=trixie\n",
+            "ID=debian\nVERSION_CODENAME=trixie\nPRETTY_NAME=\"Debian GNU/Linux trixie/sid\"\n",
+            "ID=debian\nVERSION_CODENAME=forky\nPRETTY_NAME=\"Debian GNU/Linux forky/sid\"\n",
+            "ID=debian\nVERSION_ID=\"14\"\nVERSION_CODENAME=forky\n",
+            "ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n",
+            "ID=ubuntu\nVERSION_ID=\"25.04\"\nVERSION_CODENAME=plucky\n",
+            "ID=ubuntu\nVERSION_ID=\"26.04\"\nVERSION_CODENAME=resolute\n",
+            "ID=kali\nVERSION_ID=\"2025.1\"\nVERSION_CODENAME=kali-rolling\n",
+        ] {
+            let info = parse_and_validate_os_release(accepted);
+            assert!(
+                info.supported,
+                "expected acceptance for {accepted:?}, got: {}",
+                info.support_reason
+            );
+        }
+    }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scoped isolated fixture tests for AetherFlow bootstrap lock confinement."""
+"""Isolated fixture tests for the AetherFlow setup modules: OS support, PHP selection, and locking."""
 
 from __future__ import annotations
 
@@ -43,6 +43,126 @@ class BootstrapPlatformAptFirewallTests(unittest.TestCase):
             after_host_snap,
             "Isolated fixture tests must never mutate live host APT or firewall files",
         )
+
+    def run_setup_modules(self, script: str, os_release: str | None = None) -> subprocess.CompletedProcess[str]:
+        """Source the core and package modules with host commands stubbed, then run *script*."""
+        with tempfile.TemporaryDirectory(prefix="af-setup-modules-") as tmp:
+            root = Path(tmp)
+            env = {"PATH": os.environ["PATH"], "TEST_ROOT": tmp, "AF_APT_ETC_DIR": f"{tmp}/apt", "OUTTO": f"{tmp}/log"}
+            if os_release is not None:
+                (root / "os-release").write_text(os_release, encoding="utf-8")
+                env["AF_OS_RELEASE_FILE"] = str(root / "os-release")
+            stubs = "\n".join((
+                "lsb_release() { :; }",
+                '_save_config() { printf "%s=%s\\n" "$1" "$2"; }',
+                "_af_ensure_apt_sources() { :; }",
+                'apt-get() { printf "apt-get %s\\n" "$*"; }',
+                'apt-add-repository() { printf "add-repository %s\\n" "$*"; }',
+                '_af_apt_install() { printf "install %s\\n" "$*"; }',
+            ))
+            return subprocess.run(
+                [
+                    "bash", "-c",
+                    f'set -u; source "$1"; source "$2"; repo_title= normal= title= message_title= green= alert=\n{stubs}\n{script}',
+                    "setup-modules", str(ROOT / "setup/modules/00-core.sh"), str(ROOT / "setup/modules/02-packages.sh"),
+                ],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+
+    def test_intro_accepts_supported_releases_and_selects_their_php(self) -> None:
+        cases = {
+            "trixie": ('ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n', "13", "8.4"),
+            "trixie without a version": ('ID=debian\nVERSION_CODENAME=trixie\n', "13", "8.4"),
+            "forky without a version": ('ID=debian\nPRETTY_NAME="Debian GNU/Linux forky/sid"\nVERSION_CODENAME=forky\n', "14", "8.6"),
+            "forky by name only": ('ID=debian\nPRETTY_NAME="Debian GNU/Linux forky/sid"\n', "14", "8.6"),
+            "noble": ('ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n', "24.04", "8.3"),
+            "plucky": ('ID=ubuntu\nVERSION_ID="25.04"\nVERSION_CODENAME=plucky\n', "25.04", "8.4"),
+            "resolute": ('ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\n', "26.04", "8.5"),
+            "kali": ('ID=kali\nVERSION_ID="2026.4"\nVERSION_CODENAME=kali-rolling\n', "2026.4", "8.4"),
+            "kali without a version": ('ID=kali\nVERSION_CODENAME=kali-rolling\n', "13", "8.4"),
+        }
+        for label, (os_release, version, php) in cases.items():
+            with self.subTest(release=label):
+                intro = self.run_setup_modules("_intro", os_release)
+                self.assertEqual(intro.returncode, 0, intro.stdout + intro.stderr)
+                saved = dict(line.split("=", 1) for line in intro.stdout.splitlines() if "=" in line)
+                self.assertEqual((saved["VERSION_ID"], saved["PHP_VER"]), (version, php))
+                self.assertIn(saved["CODENAME"], (label.split()[0], "kali-rolling"))
+
+                # A resumed run rebuilds the same values without going through _intro again.
+                resumed = self.run_setup_modules(
+                    'unset VERSION_ID; _ensure_distro_vars; echo "$DISTRO|$CODENAME|$PHP_VER"', os_release,
+                )
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                self.assertEqual(resumed.stdout.strip(), f"{saved['DISTRO']}|{saved['CODENAME']}|{php}")
+
+    def test_intro_rejects_unsupported_releases(self) -> None:
+        debian, ubuntu = "AetherFlow requires Debian 13 or newer.", "AetherFlow requires Ubuntu 24.04 or newer."
+        cases = {
+            "buster": ('ID=debian\nVERSION_ID="10"\nVERSION_CODENAME=buster\n', debian),
+            "bullseye": ('ID=debian\nVERSION_ID="11"\nVERSION_CODENAME=bullseye\n', debian),
+            "bookworm": ('ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n', debian),
+            "bookworm without a version": ('ID=debian\nVERSION_CODENAME=bookworm\n', debian),
+            "bionic": ('ID=ubuntu\nVERSION_ID="18.04"\nVERSION_CODENAME=bionic\n', ubuntu),
+            "focal": ('ID=ubuntu\nVERSION_ID="20.04"\nVERSION_CODENAME=focal\n', ubuntu),
+            "jammy": ('ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy\n', ubuntu),
+            "fedora": ('ID=fedora\nVERSION_ID="43"\n', "not supported by AetherFlow"),
+        }
+        for label, (os_release, message) in cases.items():
+            with self.subTest(release=label):
+                result = self.run_setup_modules("DISTRO=; _intro; echo CONTINUED", os_release)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stdout)
+                self.assertNotIn("CONTINUED", result.stdout)
+                self.assertNotIn("PHP_VER=", result.stdout)
+
+    def test_php_archive_is_skipped_only_when_it_lacks_the_release(self) -> None:
+        curl = 'curl() { printf "curl %s\\n" "$*" >>"$OUTTO"; printf "%s" "$HTTP_STATUS"; return "$CURL_EXIT"; }'
+        for status, curl_exit, skipped in (("404", 0, True), ("200", 0, False), ("503", 0, False), ("000", 6, False)):
+            with self.subTest(distro="Ubuntu", status=status):
+                result = self.run_setup_modules("\n".join((
+                    f"HTTP_STATUS={status} CURL_EXIT={curl_exit}", curl,
+                    "DISTRO=Ubuntu CODENAME=plucky PHP_VER=8.4", "_repos", 'cat "$OUTTO"',
+                )))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("https://ppa.launchpadcontent.net/ondrej/php/ubuntu/dists/plucky/InRelease", result.stdout)
+                self.assertEqual("add-repository ppa:ondrej/php -y" not in result.stdout, skipped)
+
+        for status, skipped in (("404", True), ("200", False)):
+            with self.subTest(distro="Debian", status=status):
+                result = self.run_setup_modules("\n".join((
+                    f"HTTP_STATUS={status} CURL_EXIT=0", curl, "gpg() { return 1; }",
+                    "DISTRO=Debian OS_ID=debian CODENAME=forky PHP_VER=8.6",
+                    '_repos && rc=0 || rc=$?; cat "$OUTTO"; ls -A "$TEST_ROOT"; exit "$rc"',
+                )))
+                self.assertIn("https://packages.sury.org/php/dists/forky/InRelease", result.stdout)
+                self.assertNotIn("apt\n", result.stdout)
+                # When the archive has the release, an unusable signing key still stops the setup.
+                self.assertEqual(result.returncode, 0 if skipped else 1, result.stdout + result.stderr)
+                self.assertEqual("https://packages.sury.org/php/apt.gpg" not in result.stdout, skipped)
+
+    def test_dependencies_follow_the_available_php_branch(self) -> None:
+        apt_cache = """
+apt-cache() {
+    case "$1 $2" in
+        "show php8.6") return 0 ;;
+        "depends php") printf 'php\\n  Depends: php8.6\\n' ;;
+        *) return 100 ;;
+    esac
+}"""
+        for distro, codename, expected in (("Debian", "kali-rolling", "8.4"), ("Debian", "forky", "8.6"), ("Ubuntu", "resolute", "8.5")):
+            with self.subTest(codename=codename):
+                result = self.run_setup_modules("\n".join((
+                    apt_cache, f"DISTRO={distro} CODENAME={codename} PHP_VER={expected}", "_depends", 'echo "USING $PHP_VER"',
+                )))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("USING 8.6", result.stdout)
+                required = next(line for line in result.stdout.splitlines() if line.startswith("install ")).split()
+                self.assertIn("php8.6-fpm", required)
+                self.assertIn("libxml2-dev", required)
+                # Newer releases no longer have these, so they must not block the required set.
+                for package in ("yasm", "libxml2", "php8.6-opcache"):
+                    self.assertNotIn(package, required)
 
     def test_state_acquire_lock_defaults_to_run_normalizes_var_run_and_rejects_custom_symlink_dirs(self) -> None:
         state_module = ROOT / "setup/modules/06-state.sh"

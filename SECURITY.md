@@ -58,7 +58,7 @@ Please report vulnerabilities privately through **[GitHub Security Advisories (P
 To help us triage and reproduce the issue quickly, please include:
 
 - **Affected Component**: Rust control plane crate (`backend-rs/crates/af-*`), privileged runner (`af-runner`), McBrowser (`af-files` / `af-api::mcbrowser`), WASM frontend (`frontend-rs/crates/af-web-*`), Apache2 Subdomain Gateway, or a specific Marketplace installer (`packages/`).
-- **Version & Environment**: AetherFlow version/commit (e.g., `v4.1.0`), release channel (`stable` or `nightly`), and host OS (`Debian 12/13` or `Ubuntu 22.04/24.04`).
+- **Version & Environment**: AetherFlow version/commit (e.g., `v4.1.0`), release channel (`stable` or `nightly`), and host OS (for example `Debian 13` or `Ubuntu 24.04`).
 - **Reproduction Steps**: Clear, step-by-step instructions or a minimal proof-of-concept request/payload demonstrating the vulnerability.
 - **Security Impact**: What security boundary is crossed (e.g., authentication bypass, IDOR, privilege escalation across `runner.sock`, path/symlink traversal, command/SQL injection, SSRF, or secret exposure) and the relevant CWE if known.
 

@@ -6,6 +6,9 @@
 # Author:   McEveritts
 # URL:      https://github.com/McEveritts/AetherFlow
 #
+# Derived from QuickBox (https://github.com/QuickBox/QuickBox)
+#
+# QuickBox Copyright (C) 2017-2022 QuickBox.io
 # AetherFlow Copyright (C) 2026 McEveritts
 # Licensed under GNU General Public License v3.0 GPL-3 (in short)
 #
@@ -409,29 +412,34 @@ case "${RELEASE_CHANNEL}" in
 esac
 
 bootstrap_check_supported_os() {
-    if [[ ! -r /etc/os-release ]]; then
-        echo "Unable to determine operating system (missing /etc/os-release)."
+    local os_release_file="${AF_OS_RELEASE_FILE:-/etc/os-release}"
+    if [[ ! -r "$os_release_file" ]]; then
+        echo "Unable to determine operating system (missing ${os_release_file})."
         exit 1
     fi
 
-    # shellcheck disable=1091
-    . /etc/os-release
+    # shellcheck disable=1090,1091
+    . "$os_release_file"
     local distro="${ID:-unknown}"
     local version="${VERSION_ID:-0}"
 
     case "$distro" in
         ubuntu)
-            if ! version_ge "$version" "20.04"; then
-                echo "Unsupported Ubuntu version: ${version}. AetherFlow requires Ubuntu 20.04 or newer."
+            if ! version_ge "$version" "24.04"; then
+                echo "Unsupported Ubuntu version: ${version}. AetherFlow requires Ubuntu 24.04 or newer."
                 exit 1
             fi
             ;;
         debian)
-            if [[ -z "${VERSION_ID:-}" && ("${VERSION_CODENAME:-}" == "trixie" || "${PRETTY_NAME:-}" =~ [Tt]rixie) ]]; then
-                version="13"
+            # Debian testing and unstable leave VERSION_ID out.
+            if [[ -z "${VERSION_ID:-}" ]]; then
+                case "${VERSION_CODENAME:-} ${PRETTY_NAME:-}" in
+                    *[Tt]rixie*) version="13" ;;
+                    *[Ff]orky*) version="14" ;;
+                esac
             fi
-            if ! version_ge "$version" "11"; then
-                echo "Unsupported Debian version: ${version}. AetherFlow requires Debian 11 or newer."
+            if ! version_ge "$version" "13"; then
+                echo "Unsupported Debian version: ${version}. AetherFlow requires Debian 13 or newer."
                 exit 1
             fi
             ;;
@@ -439,7 +447,7 @@ bootstrap_check_supported_os() {
             # Kali Linux is Debian-based (ID_LIKE=debian). Treat as Debian.
             ;;
         *)
-            echo "Unsupported distribution: ${distro}. AetherFlow supports Ubuntu 20.04+, Debian 11+, and Kali Linux."
+            echo "Unsupported distribution: ${distro}. AetherFlow supports Debian 13+, Ubuntu 24.04+, and Kali Linux."
             exit 1
             ;;
     esac

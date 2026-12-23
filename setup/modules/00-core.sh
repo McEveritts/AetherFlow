@@ -14,6 +14,26 @@ function _version_ge() {
 	[[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]
 }
 
+# Debian testing and unstable leave VERSION_ID out of os-release, so take it from the codename.
+function _af_infer_debian_version() {
+	[[ "${DISTRO:-}" == "Debian" && -z "${VERSION_ID:-}" ]] || return 0
+	local name="${CODENAME:-} ${PRETTY_NAME:-}"
+	case "${name,,}" in
+		*trixie*) VERSION_ID="13"; CODENAME="${CODENAME:-trixie}" ;;
+		*forky*) VERSION_ID="14"; CODENAME="${CODENAME:-forky}" ;;
+	esac
+}
+
+# The PHP branch each supported release ships.
+function _af_default_php_version() {
+	case "${1:-}" in
+		noble) printf '8.3' ;;
+		resolute) printf '8.5' ;;
+		forky) printf '8.6' ;;
+		*) printf '8.4' ;; # trixie, plucky, questing, kali-rolling
+	esac
+}
+
 function _af_truthy() {
 	case "${1,,}" in
 	1 | true | yes | y | on) return 0 ;;
@@ -89,28 +109,18 @@ function _intro() {
 		# Kali Linux is Debian-based (ID=kali, ID_LIKE=debian). Treat as Debian.
 		if [[ "${ID:-}" == "kali" ]]; then
 			DISTRO="Debian"
-			[[ -z "${VERSION_ID:-}" ]] && VERSION_ID="12"
+			[[ -z "${VERSION_ID:-}" ]] && VERSION_ID="13"
 		fi
 		CODENAME="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
 		VERSION_ID="${VERSION_ID:-}"
-		if [[ "${DISTRO:-}" == "Debian" ]]; then
-			if [[ -z "${CODENAME}" && -n "${VERSION_CODENAME:-}" ]]; then
-				CODENAME="${VERSION_CODENAME}"
-			fi
-			if [[ -z "${VERSION_ID}" && ("${CODENAME}" == "trixie" || "${VERSION_CODENAME:-}" == "trixie" || "${PRETTY_NAME:-}" =~ [Tt]rixie) ]]; then
-				VERSION_ID="13"
-				[[ -z "${CODENAME}" ]] && CODENAME="trixie"
-			fi
-		fi
+		_af_infer_debian_version
 		SETNAME="${VERSION_ID} ${CODENAME}"
 	elif command -v lsb_release >/dev/null 2>&1; then
 		DISTRO=$(lsb_release -is)
 		CODENAME=$(lsb_release -cs)
 		SETNAME=$(lsb_release -rc)
 		VERSION_ID=$(lsb_release -rs)
-		if [[ "${DISTRO}" == "Debian" && -z "${VERSION_ID}" && "${CODENAME}" == "trixie" ]]; then
-			VERSION_ID="13"
-		fi
+		_af_infer_debian_version
 	else
 		DISTRO="Unknown"
 	fi
@@ -120,7 +130,7 @@ function _intro() {
 	echo
 	echo "   ${title}              Heads Up!              ${normal} "
 	echo "   ${message_title}  AetherFlow works with the following  ${normal} "
-	echo "   ${message_title}  Ubuntu 20.04+ / Debian 11+ / Kali Linux ${normal} "
+	echo "   ${message_title}  Debian 13+ / Ubuntu 24.04+ / Kali Linux ${normal} "
 	echo
 	echo
 	echo "${green}Checking distribution ...${normal}"
@@ -138,48 +148,26 @@ function _intro() {
 	fi
 	echo
 	if [[ "${DISTRO}" != "Ubuntu" && "${DISTRO}" != "Debian" ]]; then
-		echo "${DISTRO}: ${alert} It looks like you are running ${DISTRO}, which is not supported by AetherFlow. Supported: Ubuntu 20.04+, Debian 11+, Kali Linux. ${normal}"
+		echo "${DISTRO}: ${alert} It looks like you are running ${DISTRO}, which is not supported by AetherFlow. Supported: Debian 13+, Ubuntu 24.04+, Kali Linux. ${normal}"
 		echo 'Exiting...'
 		exit 1
 	fi
 
-	if [[ "${DISTRO}" == "Ubuntu" ]] && ! _version_ge "${VERSION_ID}" "20.04"; then
+	if [[ "${DISTRO}" == "Ubuntu" ]] && ! _version_ge "${VERSION_ID:-0}" "24.04"; then
 		echo "Unsupported Ubuntu release: ${SETNAME}."
-		echo "AetherFlow requires Ubuntu 20.04 or newer."
+		echo "AetherFlow requires Ubuntu 24.04 or newer."
 		echo 'Exiting...'
 		exit 1
 	fi
 
-	if [[ "${DISTRO}" == "Debian" ]]; then
-		if [[ -z "${VERSION_ID}" && ("${CODENAME}" == "trixie" || "${VERSION_CODENAME}" == "trixie" || "${PRETTY_NAME}" =~ [Tt]rixie) ]]; then
-			VERSION_ID="13"
-		fi
-		if ! _version_ge "${VERSION_ID:-0}" "11"; then
-			echo "Unsupported Debian release: ${SETNAME}."
-			echo "AetherFlow requires Debian 11 or newer."
-			echo 'Exiting...'
-			exit 1
-		fi
+	if [[ "${DISTRO}" == "Debian" ]] && ! _version_ge "${VERSION_ID:-0}" "13"; then
+		echo "Unsupported Debian release: ${SETNAME}."
+		echo "AetherFlow requires Debian 13 or newer."
+		echo 'Exiting...'
+		exit 1
 	fi
 
-	# Set PHP Version based on OS
-	if [[ "${CODENAME}" =~ ("bionic"|"buster") ]]; then
-		PHP_VER="7.4"
-	elif [[ "${CODENAME}" =~ ("bullseye") ]]; then
-		PHP_VER="7.4"
-	elif [[ "${CODENAME}" =~ ("bookworm") ]]; then
-		PHP_VER="8.2"
-	elif [[ "${CODENAME}" =~ ("trixie") ]]; then
-		PHP_VER="8.4"
-	elif [[ "${CODENAME}" =~ ("focal") ]]; then
-		PHP_VER="7.4"
-	elif [[ "${CODENAME}" =~ ("jammy") ]]; then
-		PHP_VER="8.1"
-	elif [[ "${CODENAME}" =~ ("noble") ]]; then
-		PHP_VER="8.3"
-	else
-		PHP_VER="8.2"
-	fi
+	PHP_VER="$(_af_default_php_version "${CODENAME}")"
 	export PHP_VER
 	_save_config DISTRO "${DISTRO}"
 	_save_config OS_ID "${OS_ID:-}"
@@ -202,21 +190,11 @@ function _ensure_distro_vars() {
 		fi
 		CODENAME="${CODENAME:-${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}}"
 		VERSION_ID="${VERSION_ID:-}"
-		if [[ "${DISTRO:-}" == "Debian" && -z "${VERSION_ID}" && ("${CODENAME}" == "trixie" || "${PRETTY_NAME:-}" =~ [Tt]rixie) ]]; then
-			VERSION_ID="13"
-			[[ -z "${CODENAME}" ]] && CODENAME="trixie"
-		fi
+		_af_infer_debian_version
 		SETNAME="${SETNAME:-${VERSION_ID} ${CODENAME}}"
 	fi
 	if [[ -z "${PHP_VER:-}" ]]; then
-		case "${CODENAME:-}" in
-			bionic|buster|bullseye|focal) PHP_VER="7.4" ;;
-			jammy) PHP_VER="8.1" ;;
-			bookworm) PHP_VER="8.2" ;;
-			noble) PHP_VER="8.3" ;;
-			trixie) PHP_VER="8.4" ;;
-			*) PHP_VER="8.2" ;;
-		esac
+		PHP_VER="$(_af_default_php_version "${CODENAME:-}")"
 		export PHP_VER
 	fi
 }

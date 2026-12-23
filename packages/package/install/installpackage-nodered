@@ -473,6 +473,125 @@ CREATED_APP_USER=0
 CREATED_APP_GROUP=0
 INSTALL_COMMITTED=false
 
+# safe_restore_path_from_backup stages every rollback in .<name>.af-restore.<suffix> beside
+# the path it restores. A run killed mid-rollback can leave the only copy of the live data
+# there, so check the stages of every RUNTIME_PATHS entry before removing any of them:
+#   - recovery data (RECOVERY, a non-empty previous/ or restored/, or anything else that is
+#     not an empty directory) refuses the run and is left untouched;
+#   - a stage holding only empty directories, or remove/ (a deletion that was already
+#     decided and therefore has no RECOVERY note), is swept;
+#   - symlinks and directories owned by another user are never followed or removed.
+sweep_nodered_restore_stages() {
+    local stages="" tag="" item="" detail="" refused=false
+    local -a sweepable=()
+    if ! stages="$(python3 -I - "${RUNTIME_PATHS[@]}" <<'PYEOF'
+import os, re, stat, sys
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def open_dir_nofollow(path):
+    fd = os.open("/", DIR_FLAGS)
+    for part in path.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            os.close(fd)
+            raise ValueError("path traversal")
+        try:
+            child = os.open(part, DIR_FLAGS, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = child
+    return fd
+
+
+def is_empty_dir(parent_fd, name):
+    if not stat.S_ISDIR(os.lstat(name, dir_fd=parent_fd).st_mode):
+        return False
+    fd = os.open(name, DIR_FLAGS, dir_fd=parent_fd)
+    try:
+        return not os.listdir(fd)
+    finally:
+        os.close(fd)
+
+
+def recovery_entries(parent_fd, name):
+    fd = os.open(name, DIR_FLAGS, dir_fd=parent_fd)
+    try:
+        entries = sorted(os.listdir(fd))
+        return [
+            entry for entry in entries
+            if not (entry == "remove" and "RECOVERY" not in entries) and not is_empty_dir(fd, entry)
+        ]
+    finally:
+        os.close(fd)
+
+
+for target in sys.argv[1:]:
+    parent, base = os.path.split(target)
+    pattern = re.compile(rf"\.{re.escape(base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}")
+    try:
+        parent_fd = open_dir_nofollow(parent)
+    except FileNotFoundError:
+        continue
+    except (OSError, ValueError) as exc:
+        print(f"UNREADABLE\t{parent}\t{exc}")
+        continue
+    try:
+        for name in sorted(os.listdir(parent_fd)):
+            if not pattern.fullmatch(name):
+                continue
+            path = f"{parent}/{name}"
+            info = os.lstat(name, dir_fd=parent_fd)
+            if not stat.S_ISDIR(info.st_mode):
+                print(f"SKIP\t{path}\tnot a directory")
+            elif info.st_uid != os.geteuid():
+                print(f"SKIP\t{path}\tunexpected owner")
+            else:
+                try:
+                    held = recovery_entries(parent_fd, name)
+                except OSError as exc:
+                    print(f"UNREADABLE\t{path}\t{exc}")
+                    continue
+                if held:
+                    print(f"REFUSE\t{path}\t{' '.join(held).encode('ascii', 'backslashreplace').decode()!r}")
+                else:
+                    print(f"SWEEP\t{path}\t")
+    finally:
+        os.close(parent_fd)
+PYEOF
+    )"; then
+        print_error "Refusing to continue: could not check for ${PACKAGE_NAME} data left by an interrupted rollback."
+        return 1
+    fi
+    while IFS=$'\t' read -r tag item detail; do
+        case "$tag" in
+            REFUSE)
+                refused=true
+                print_error "Refusing to continue: ${item} holds data preserved from an interrupted rollback (${detail})."
+                ;;
+            UNREADABLE)
+                refused=true
+                print_error "Refusing to continue: cannot check ${item} for data preserved from an interrupted rollback (${detail})."
+                ;;
+            SKIP) print_warn "Leaving ${item} in place (${detail}); remove it manually if it is obsolete." ;;
+            SWEEP) sweepable+=("$item") ;;
+        esac
+    done <<< "$stages"
+    if [[ "$refused" == true ]]; then
+        print_error "Nothing was changed. Inspect each path above (RECOVERY explains what it holds and previous/ is the data from before the rollback), restore what you need, move or delete the directory, then retry. See docs/nodered.md."
+        return 1
+    fi
+    for item in "${sweepable[@]}"; do
+        if safe_rm_rf "$item"; then
+            log_info "Removed empty restore staging directory: ${item}"
+        else
+            print_warn "Could not remove empty restore staging directory: ${item}"
+        fi
+    done
+}
+
 rollback_runtime() {
     local status="$?" runtime_index runtime_path restore_failed=false
     trap - EXIT INT TERM
@@ -1152,15 +1271,16 @@ elif command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     fi
 fi
 
-# Under the exclusive package lock, safely sweep stale staging and interrupted
-# rollback restore directories left behind by previously killed runs.
+# Under the exclusive package lock, refuse to continue while an interrupted rollback
+# still holds data to recover, then sweep the empty restore stages it left behind.
+sweep_nodered_restore_stages || exit 1
+
+# /opt/.nodered-stage.* only ever holds a freshly built release that was never
+# activated, so an interrupted build can be discarded without a recovery check.
 if [[ -d /opt && ! -L /opt ]]; then
     shopt -s nullglob
-    for stale_dir in \
-        /opt/.nodered-stage.* \
-        /opt/.nodered.af-restore.* \
-        /opt/.nodered-runtime.af-restore.*; do
-        if [[ -d "$stale_dir" && ! -L "$stale_dir" ]]; then
+    for stale_dir in /opt/.nodered-stage.*; do
+        if [[ -d "$stale_dir" && ! -L "$stale_dir" && -O "$stale_dir" ]]; then
             safe_rm_rf "$stale_dir"
         fi
     done

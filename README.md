@@ -12,7 +12,7 @@
 [![Rust](https://img.shields.io/badge/Control_Plane-Rust_·_Axum_+_Tokio-DEA584?style=flat-square&logo=rust&logoColor=white)](./backend-rs)
 [![WebAssembly](https://img.shields.io/badge/Dashboard-Leptos_·_WebAssembly-654ff0?style=flat-square&logo=webassembly&logoColor=white)](./frontend-rs/README.md)
 [![Catalog](https://img.shields.io/badge/Marketplace-82_native_apps-9333ea?style=flat-square)](./docs/marketplace.md)
-[![OS](https://img.shields.io/badge/Debian_12%2F13_·_Ubuntu_22.04%2F24.04-A81D33?style=flat-square&logo=debian&logoColor=white)](./setup)
+[![OS](https://img.shields.io/badge/Debian_13%2B_·_Ubuntu_24.04%2B-A81D33?style=flat-square&logo=debian&logoColor=white)](./setup)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-10b981?style=flat-square)](./LICENSE.md)
 
 **[Install](#-quick-install)** · **[What's new](#-whats-new-in-v407)** · **[Features](#-features)** · **[Peer Clustering](#-peer-clustering)** · **[Architecture](#-architecture)** · **[Catalog](#-123-app-native-catalog)** · **[Docs](./docs/README.md)** · **[Changelog](./CHANGELOG.md)**
@@ -129,7 +129,7 @@ Full notes: **[v4.1.0 release notes](./docs/releases/v4.1.0.md)** · **[CHANGELO
 | :--- | :--- |
 | 🦀 **All-Rust control plane** | Replaced the Go backend and Redis with a **12-crate** Rust workspace (`backend-rs`: `aetherflow-api`, privileged runner, `af` CLI, native Rust LibreSpeed, and `af-transcode`). **Zero Go, zero Redis, zero Node.js** in the control plane. |
 | 🕸️ **WebAssembly dashboard** | Replaced the Next.js UI with a **4-crate Leptos/WASM** application (`frontend-rs`) with dedicated Web Workers and 16 dashboard tabs served as external `web/dist` assets. |
-| ⬡ **Peer Clustering** | Pair independent Debian 12/13 or Ubuntu 22.04/24.04 AetherFlow servers over `afpeer0` WireGuard with 8 scoped grant areas and remote dashboard management, plus NFSv4.2 media folder sharing and Jellyfin 12.4 transcode offload on **Debian 13 (`trixie`)**. |
+| ⬡ **Peer Clustering** | Pair independent Debian 13+ or Ubuntu 24.04+ AetherFlow servers over `afpeer0` WireGuard with 8 scoped grant areas and remote dashboard management, plus NFSv4.2 media folder sharing and Jellyfin 12.4 transcode offload on **Debian 13 (`trixie`)**. |
 | 📂 **Native McBrowser** | Capability-scoped (`openat2`) per-user file manager with resumable 64 GiB TUS uploads, conflict-aware UTF-8 editing, 9 archive formats, previews, and password-protected public shares. |
 | 🔐 **Supply-chain & sandboxing** | Sigstore/SLSA v1 provenance verification, zero-sudo `/run/aetherflow/runner.sock`, hardened `systemd` sandboxes, OIDC/PKCE + device flow, and DNS-pinned SSRF guards. |
 | ♻️ **Atomic self-update** | Isolated transient `systemd` update units with WAL-safe snapshots, readiness checks, durable receipts, and automatic rollback on `stable` and `nightly`. |
@@ -275,7 +275,7 @@ Peer clustering links **independent** AetherFlow servers. There is no master nod
 - **Distributed transcoding.** The `af-transcode` shim sends Jellyfin `ffmpeg` jobs to `af-transcode-worker.service` on a paired GPU host.
 - **Diagnostics.** `sudo af cluster diagnose <link>` (where `<link>` is a link ID, exact display name, or case-insensitive display name shown in **Cluster**) inspects handshake, grants, exports, mounts, the transcode worker, and the audit trail.
 
-Requirements: Debian 12/13 or Ubuntu 22.04/24.04 for pairing and remote dashboard switching (NFSv4.2 media sharing and distributed Jellyfin 12.4 transcoding require **Debian 13 `trixie`**), direct reachability between WireGuard endpoints, and Jellyfin 12.4 for transcode offload. Peer clustering does not provide HA or failover. → **[Peer clustering guide](./docs/peer-clustering.md)** · **[Design spec](./docs/designs/peer-clustering.md)**
+Requirements: Debian 13+ or Ubuntu 24.04+ for pairing and remote dashboard switching (NFSv4.2 media sharing and distributed Jellyfin 12.4 transcoding require **Debian 13 `trixie`**), direct reachability between WireGuard endpoints, and Jellyfin 12.4 for transcode offload. Peer clustering does not provide HA or failover. → **[Peer clustering guide](./docs/peer-clustering.md)** · **[Design spec](./docs/designs/peer-clustering.md)**
 
 ---
 
@@ -339,7 +339,7 @@ Every app installs natively, with no Docker, and is supervised by `systemd`. Mar
 
 ## 🚀 Quick Install
 
-On a clean **Debian 12/13** or **Ubuntu 22.04/24.04 LTS** server with root/`sudo` access, `python3` and `openssl` runtime dependencies, ports `80/tcp` and `443/tcp` open (plus `51821/udp` for Peer Clustering), and DNS records for `<domain>` and `*.<domain>` (see all prerequisites and walkthrough steps in the [Quickstart Guide](./docs/quickstart.md)):
+On a clean **Debian 13+** or **Ubuntu 24.04+** server with root/`sudo` access, `python3` and `openssl` runtime dependencies, ports `80/tcp` and `443/tcp` open (plus `51821/udp` for Peer Clustering), and DNS records for `<domain>` and `*.<domain>` (see all prerequisites and walkthrough steps in the [Quickstart Guide](./docs/quickstart.md)):
 
 ```bash
 sudo apt-get update && sudo apt-get -y upgrade
@@ -441,6 +441,7 @@ Every release artifact ships with `SHA256SUMS` and Sigstore bundles, and the upd
 ## 📜 License & Security
 
 - **License:** [GNU General Public License v3.0](./LICENSE.md)
+- **Derived from QuickBox (GPLv3):** AetherFlow began as a fork of [QuickBox](https://github.com/QuickBox/QuickBox), and some of its setup and system scripts still contain QuickBox code. See [NOTICE](./NOTICE).
 - **Security policy:** see [SECURITY.md](./SECURITY.md) for supported release tracks and private vulnerability disclosure.
 - **History:** [CHANGELOG.md](./CHANGELOG.md) · [Releases](https://github.com/McEveritts/AetherFlow/releases)
 

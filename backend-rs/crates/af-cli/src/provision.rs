@@ -134,7 +134,7 @@ pub fn canonical_step_catalog() -> Vec<ProvisionStepDescriptor> {
                 ),
                 "checkkernel" => (
                     ProvisionStepTier::RustNativeFoundation,
-                    "Verify Linux OS release compatibility (Ubuntu 20.04+, Debian 11+, Kali)",
+                    "Verify Linux OS release compatibility (Debian 13+, Ubuntu 24.04+, Kali)",
                 ),
                 "hostname" => (
                     ProvisionStepTier::RustNativeFoundation,

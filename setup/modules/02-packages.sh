@@ -2,6 +2,30 @@
 # Module: 02-packages.sh
 
 
+# The third-party PHP archives skip some releases (Debian testing, interim Ubuntu). When the
+# archive answers "not found" for this release, use the distribution's own PHP instead. Any other
+# failure is left for the repository setup below to report.
+function _af_php_archive_lacks_release() {
+	local status=""
+	status="$(curl --proto '=https' --tlsv1.2 -sSL --max-time 30 -o /dev/null -w '%{http_code}' \
+		"$1/dists/${CODENAME}/InRelease" 2>/dev/null)" || return 1
+	[[ "${status}" == "404" ]] || return 1
+	echo "[INFO] $1 has no packages for '${CODENAME}'; using the distribution's PHP ${PHP_VER}." >>"${OUTTO:-/dev/null}" 2>&1
+}
+
+# Rolling and testing releases replace their PHP branch over time. If the expected branch is gone,
+# switch to the one the distribution's default php package installs.
+function _af_sync_php_version() {
+	local available=""
+	apt-cache show "php${PHP_VER}" >/dev/null 2>&1 && return 0
+	available="$(apt-cache depends php 2>/dev/null | sed -nE 's/^[[:space:]]*Depends: php([0-9]+\.[0-9]+)$/\1/p' | head -n1 || true)"
+	[[ -n "${available}" ]] || return 0
+	echo "[INFO] PHP ${PHP_VER} is not available; using PHP ${available}." >>"${OUTTO:-/dev/null}" 2>&1
+	PHP_VER="${available}"
+	export PHP_VER
+	if type _save_config &>/dev/null; then _save_config PHP_VER "${PHP_VER}"; fi
+}
+
 # package and repo addition (silently add php7) _add respo sources_
 # shellcheck disable=2312
 function _repos() {
@@ -27,11 +51,14 @@ function _repos() {
 			update >>"${outto}" 2>&1 || return 1
 	fi
 	if [[ ${DISTRO} == Ubuntu ]]; then
-		_af_apt_install software-properties-common lsb-release sudo ca-certificates gnupg wget || return 1
-		LC_ALL=en_US.UTF-8 apt-add-repository ppa:ondrej/php -y >>"${outto}" 2>&1 || return 1
+		_af_apt_install software-properties-common lsb-release sudo ca-certificates gnupg curl wget || return 1
+		if ! _af_php_archive_lacks_release "https://ppa.launchpadcontent.net/ondrej/php/ubuntu"; then
+			LC_ALL=en_US.UTF-8 apt-add-repository ppa:ondrej/php -y >>"${outto}" 2>&1 || return 1
+		fi
 	elif [[ ${DISTRO} == Debian ]]; then
 		_af_apt_install lsb-release sudo ca-certificates gnupg curl wget || return 1
-		if [[ "${OS_ID:-}" != "kali" && "${CODENAME:-}" != "kali-rolling" ]]; then
+		if [[ "${OS_ID:-}" != "kali" && "${CODENAME:-}" != "kali-rolling" ]] \
+			&& ! _af_php_archive_lacks_release "https://packages.sury.org/php"; then
 			local expected_sury_fpr="${AF_SURY_APT_FPR:-15058500A0235D97F5D10063B188E2B695BD4743}"
 			expected_sury_fpr="${expected_sury_fpr^^}"
 			if [[ ! "${expected_sury_fpr}" =~ ^[0-9A-F]{40}$ ]]; then
@@ -307,20 +334,20 @@ function _updates() {
 function _depends() {
 	if type _ensure_distro_vars &>/dev/null; then _ensure_distro_vars; fi
 	local OUTTO="${OUTTO:-/dev/null}"
+	_af_sync_php_version
 	if [[ ${DISTRO} == Debian ]]; then
-		_af_apt_install fail2ban bc build-essential ed sudo screen zip unzip nano bwm-ng htop nethogs iotop git dos2unix automake make mktorrent libtool libcppunit-dev libssl-dev pkg-config libxml2-dev libcurl4-openssl-dev libsigc++-2.0-dev apache2-utils autoconf cron curl sqlite3 libapache2-mod-fcgid libapache2-mod-php"${PHP_VER}" libncurses-dev yasm pcre2-utils apache2 certbot python3-certbot-apache php-net-socket php"${PHP_VER}" php"${PHP_VER}"-cli php"${PHP_VER}"-curl php"${PHP_VER}"-fpm php"${PHP_VER}"-gd php"${PHP_VER}"-mbstring php"${PHP_VER}"-msgpack php"${PHP_VER}"-mysql php"${PHP_VER}"-opcache php"${PHP_VER}"-xml php"${PHP_VER}"-zip python3-lxml fontconfig comerr-dev ca-certificates libfontconfig1-dev libdbd-mysql-perl libdbi-perl libfontconfig1 mediainfo ifstat checkinstall libarchive-zip-perl libnet-ssleay-perl ca-certificates-java libxslt1-dev libxml2 libffi-dev python3-pip python3-dev libhtml-parser-perl libxml-libxml-perl libjson-perl libjson-xs-perl libxml-libxslt-perl zlib1g-dev vnstat vnstati iptables iptables-persistent xz-utils || return 1
-		for opt_pkg in clang mold dool rar unrar; do
+		_af_apt_install fail2ban bc build-essential ed sudo screen zip unzip nano bwm-ng htop nethogs iotop git dos2unix automake make mktorrent libtool libcppunit-dev libssl-dev pkg-config libxml2-dev libcurl4-openssl-dev libsigc++-2.0-dev apache2-utils autoconf cron curl sqlite3 libapache2-mod-fcgid libapache2-mod-php"${PHP_VER}" libncurses-dev pcre2-utils apache2 certbot python3-certbot-apache php-net-socket php"${PHP_VER}" php"${PHP_VER}"-cli php"${PHP_VER}"-curl php"${PHP_VER}"-fpm php"${PHP_VER}"-gd php"${PHP_VER}"-mbstring php"${PHP_VER}"-msgpack php"${PHP_VER}"-mysql php"${PHP_VER}"-xml php"${PHP_VER}"-zip python3-lxml fontconfig comerr-dev ca-certificates libfontconfig1-dev libdbd-mysql-perl libdbi-perl libfontconfig1 mediainfo ifstat checkinstall libarchive-zip-perl libnet-ssleay-perl ca-certificates-java libxslt1-dev libffi-dev python3-pip python3-dev libhtml-parser-perl libxml-libxml-perl libjson-perl libjson-xs-perl libxml-libxslt-perl zlib1g-dev vnstat vnstati iptables iptables-persistent xz-utils || return 1
+		# yasm is missing from newer releases, and OPcache is built into PHP from 8.5 on.
+		for opt_pkg in clang mold dool rar unrar yasm php"${PHP_VER}"-opcache; do
 			_af_apt_install "${opt_pkg}" >>"${OUTTO}" 2>&1 || true
 		done
 	elif [[ ${DISTRO} == Ubuntu ]]; then
-		_af_apt_install build-essential ubuntu-keyring fail2ban bc ed sudo screen zip unzip nano bwm-ng htop iotop git dos2unix automake make mktorrent libtool libcppunit-dev libssl-dev pkg-config libxml2-dev libcurl4-openssl-dev libsigc++-2.0-dev apache2-utils autoconf cron curl sqlite3 libapache2-mod-fcgid libapache2-mod-php"${PHP_VER}" libncurses-dev yasm pcre2-utils apache2 certbot python3-certbot-apache php-net-socket libdbd-mysql-perl libdbi-perl php"${PHP_VER}" php"${PHP_VER}"-cli php"${PHP_VER}"-curl php"${PHP_VER}"-fpm php"${PHP_VER}"-gd php"${PHP_VER}"-mbstring php"${PHP_VER}"-msgpack php"${PHP_VER}"-mysql php"${PHP_VER}"-opcache php"${PHP_VER}"-xml php"${PHP_VER}"-zip fontconfig comerr-dev ca-certificates libfontconfig1-dev libfontconfig1 mediainfo ifstat python3-lxml checkinstall libarchive-zip-perl libnet-ssleay-perl libxslt1-dev libxml2 libffi-dev python3-pip python3-dev libhtml-parser-perl libxml-libxml-perl libjson-perl libjson-xs-perl libxml-libxslt-perl zlib1g-dev vnstat vnstati iptables iptables-persistent xz-utils || return 1
+		_af_apt_install build-essential ubuntu-keyring fail2ban bc ed sudo screen zip unzip nano bwm-ng htop iotop git dos2unix automake make mktorrent libtool libcppunit-dev libssl-dev pkg-config libxml2-dev libcurl4-openssl-dev libsigc++-2.0-dev apache2-utils autoconf cron curl sqlite3 libapache2-mod-fcgid libapache2-mod-php"${PHP_VER}" libncurses-dev pcre2-utils apache2 certbot python3-certbot-apache php-net-socket libdbd-mysql-perl libdbi-perl php"${PHP_VER}" php"${PHP_VER}"-cli php"${PHP_VER}"-curl php"${PHP_VER}"-fpm php"${PHP_VER}"-gd php"${PHP_VER}"-mbstring php"${PHP_VER}"-msgpack php"${PHP_VER}"-mysql php"${PHP_VER}"-xml php"${PHP_VER}"-zip fontconfig comerr-dev ca-certificates libfontconfig1-dev libfontconfig1 mediainfo ifstat python3-lxml checkinstall libarchive-zip-perl libnet-ssleay-perl libxslt1-dev libffi-dev python3-pip python3-dev libhtml-parser-perl libxml-libxml-perl libjson-perl libjson-xs-perl libxml-libxslt-perl zlib1g-dev vnstat vnstati iptables iptables-persistent xz-utils || return 1
 		local avail_opt_pkgs=()
 		if apt-cache show default-jre-headless >/dev/null 2>&1; then
 			avail_opt_pkgs+=("default-jre-headless")
-		elif apt-cache show openjdk-8-jre-headless >/dev/null 2>&1; then
-			avail_opt_pkgs+=("openjdk-8-jre-headless")
 		fi
-		for opt_pkg in clang mold dool rar unrar; do
+		for opt_pkg in clang mold dool rar unrar yasm php"${PHP_VER}"-opcache; do
 			if apt-cache show "${opt_pkg}" >/dev/null 2>&1; then
 				avail_opt_pkgs+=("${opt_pkg}")
 			fi

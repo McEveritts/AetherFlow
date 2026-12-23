@@ -16,9 +16,70 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
+DEBIAN_REQUIREMENT = "AetherFlow requires Debian 13 or newer."
+UBUNTU_REQUIREMENT = "AetherFlow requires Ubuntu 24.04 or newer."
+SUPPORTED_OS_RELEASES = {
+    "Debian 13": 'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n',
+    "Debian trixie without a version": 'ID=debian\nVERSION_CODENAME=trixie\nPRETTY_NAME="Debian GNU/Linux trixie/sid"\n',
+    "Debian forky without a version": 'ID=debian\nVERSION_CODENAME=forky\nPRETTY_NAME="Debian GNU/Linux forky/sid"\n',
+    "Debian forky by name only": 'ID=debian\nPRETTY_NAME="Debian GNU/Linux forky/sid"\n',
+    "Debian 14": 'ID=debian\nVERSION_ID="14"\nVERSION_CODENAME=forky\n',
+    "Ubuntu 24.04": 'ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble\n',
+    "Ubuntu 25.04": 'ID=ubuntu\nVERSION_ID="25.04"\nVERSION_CODENAME=plucky\n',
+    "Ubuntu 26.04": 'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\n',
+    "Kali rolling": 'ID=kali\nID_LIKE=debian\nVERSION_ID="2026.4"\nVERSION_CODENAME=kali-rolling\n',
+}
+UNSUPPORTED_OS_RELEASES = {
+    "Debian 10": ('ID=debian\nVERSION_ID="10"\nVERSION_CODENAME=buster\n', DEBIAN_REQUIREMENT),
+    "Debian 11": ('ID=debian\nVERSION_ID="11"\nVERSION_CODENAME=bullseye\n', DEBIAN_REQUIREMENT),
+    "Debian 12": ('ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n', DEBIAN_REQUIREMENT),
+    "Debian bookworm without a version": ('ID=debian\nVERSION_CODENAME=bookworm\n', DEBIAN_REQUIREMENT),
+    "Ubuntu 18.04": ('ID=ubuntu\nVERSION_ID="18.04"\nVERSION_CODENAME=bionic\n', UBUNTU_REQUIREMENT),
+    "Ubuntu 20.04": ('ID=ubuntu\nVERSION_ID="20.04"\nVERSION_CODENAME=focal\n', UBUNTU_REQUIREMENT),
+    "Ubuntu 22.04": ('ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy\n', UBUNTU_REQUIREMENT),
+    "Rocky 9": ('ID=rocky\nVERSION_ID="9.3"\n', "Unsupported distribution: rocky."),
+}
+
 
 class V4ReleaseBootstrapCiTests(unittest.TestCase):
+    def test_bootstrap_accepts_only_supported_os_releases(self):
+        setup_src = (ROOT / "setup/AetherFlow-Setup").read_text(encoding="utf-8")
+        functions = []
+        for name in ("version_ge", "bootstrap_check_supported_os"):
+            start = setup_src.index(f"\n{name}() {{\n") + 1
+            functions.append(setup_src[start:setup_src.index("\n}\n", start) + 3])
+        script = "\n".join((*functions, "bootstrap_check_supported_os", "echo ACCEPTED"))
+        with tempfile.TemporaryDirectory(prefix="af-os-matrix-") as tmp:
+            os_release = Path(tmp) / "os-release"
 
+            def check(content):
+                os_release.write_text(content, encoding="utf-8")
+                return subprocess.run(
+                    ["bash", "-c", script],
+                    env={"PATH": os.environ["PATH"], "AF_OS_RELEASE_FILE": str(os_release)},
+                    capture_output=True, text=True, timeout=10,
+                )
+
+            for label, content in SUPPORTED_OS_RELEASES.items():
+                with self.subTest(accepted=label):
+                    result = check(content)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, "ACCEPTED\n")
+            for label, (content, requirement) in UNSUPPORTED_OS_RELEASES.items():
+                with self.subTest(rejected=label):
+                    result = check(content)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(requirement, result.stdout)
+                    self.assertNotIn("ACCEPTED", result.stdout)
+
+            os_release.unlink()
+            missing = subprocess.run(
+                ["bash", "-c", script],
+                env={"PATH": os.environ["PATH"], "AF_OS_RELEASE_FILE": str(os_release)},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("Unable to determine operating system", missing.stdout)
 
     @unittest.skipUnless(os.name == "posix", "Bash bootstrap behavior requires POSIX shell")
     def test_bootstrap_standalone_checkout_enforces_sigstore_attestation_and_sha256_pin(self):
@@ -110,10 +171,11 @@ class V4ReleaseBootstrapCiTests(unittest.TestCase):
             (tool_bin / "curl").chmod(0o755)
 
             os_rel = root / "os-release"
-            os_rel.write_text('ID=ubuntu\nVERSION_ID="22.04"\n', encoding="utf-8")
+            os_rel.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
 
             base_env = {
                 "PATH": str(tool_bin),
+                "AF_OS_RELEASE_FILE": str(os_rel),
                 "TEST_RELEASE_DIR": str(release_dir),
                 "AETHERFLOW_BOOTSTRAP_TMPDIR": str(root / "tmp"),
                 "AETHERFLOW_BOOTSTRAP_INSTALL_ROOT": str(opt_target),
@@ -129,7 +191,6 @@ class V4ReleaseBootstrapCiTests(unittest.TestCase):
                 probe_script = (
                     bootstrap_prefix
                     + f'\nexport PATH="{tool_bin}:${{PATH}}"\n'
-                    + "\nbootstrap_check_supported_os() { return 0; }\n"
                     + "_bootstrap_standalone_checkout\n"
                 )
                 probe_file = root / "probe_bootstrap.sh"
@@ -181,6 +242,15 @@ class V4ReleaseBootstrapCiTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(mismatch_res.returncode, 0)
+
+            # 0b. A release that is no longer supported stops before anything is downloaded or replaced
+            os_rel.write_text('ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n', encoding="utf-8")
+            res_old_os = run_bootstrap()
+            self.assertEqual(res_old_os.returncode, 1, res_old_os.stderr)
+            self.assertIn("AetherFlow requires Debian 13 or newer", res_old_os.stdout)
+            self.assertEqual(sentinel.read_text(), "PRESERVED")
+            self.assertEqual(list((root / "tmp").iterdir()), [])
+            os_rel.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
 
             # 1. Missing attestation bundle fails closed BEFORE extraction & preserves opt_target
             (release_dir / "aetherflow-bootstrap.tar.gz.attestation.jsonl").unlink()

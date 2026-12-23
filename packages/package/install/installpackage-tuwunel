@@ -1635,13 +1635,15 @@ has_pending_tuwunel_backup() {
 
 # Remove orphaned root-owned non-symlink restore staging directories (data, config, install,
 # unit) and stale 0700 .af-tuwunel-dom.* scratch dirs older than this run, logging each removal.
-# Fails closed (refuses) if any DB staging dir still contains non-empty previous/ or restored/
-# data from an interrupted rollback, and requires the root-written staging marker before sweeping
-# any DB staging dir so renamed quarantine directories are never removed.
+# Fails closed (refuses, before removing anything) if any of the restore staging dirs still holds
+# data from an interrupted rollback: a RECOVERY note, a non-empty previous/ or restored/, or any
+# other entry that is not an empty directory. remove/ without RECOVERY is a deletion that was
+# already decided, so it does not block. DB staging dirs also need the root-written staging marker
+# before they are swept, so renamed quarantine directories are never removed.
 sweep_tuwunel_restore_staging_dirs() {
     local data_parent="" config_parent="" install_parent="" unit_parent=""
     local data_base="" config_base="" install_base="" unit_base=""
-    local swept="" tag="" item="" detail="" had_refusal=false
+    local swept="" swept_status=0 tag="" item="" detail="" had_refusal=false
     data_parent="$(dirname "$APP_DATA_DIR")"
     config_parent="$(dirname "$APP_CONFIG_DIR")"
     install_parent="$(dirname "$APP_INSTALL_DIR")"
@@ -1713,32 +1715,31 @@ def is_trusted_root_dir(dir_str, allow_sticky):
             return False
     return True
 
-def db_stage_has_nonempty_payload(parent_fd, name):
+def stage_holds_recovery_data(parent_fd, name):
+    # Anything that cannot be read counts as recovery data.
     try:
         cfd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=parent_fd)
     except OSError:
         return True
     try:
-        for sub in ("previous", "restored"):
-            try:
-                sst = os.lstat(sub, dir_fd=cfd)
-            except FileNotFoundError:
+        entries = os.listdir(cfd)
+        for entry in entries:
+            if entry == "remove" and "RECOVERY" not in entries:
                 continue
-            except OSError:
+            est = os.lstat(entry, dir_fd=cfd)
+            if entry == ".af-db-restore-stage" and stat.S_ISREG(est.st_mode):
+                continue
+            if not stat.S_ISDIR(est.st_mode):
                 return True
-            if stat.S_ISLNK(sst.st_mode):
-                continue
-            if stat.S_ISDIR(sst.st_mode):
-                try:
-                    sfd = os.open(sub, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cfd)
-                except OSError:
+            sfd = os.open(entry, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, dir_fd=cfd)
+            try:
+                if os.listdir(sfd):
                     return True
-                try:
-                    if os.listdir(sfd):
-                        return True
-                finally:
-                    os.close(sfd)
+            finally:
+                os.close(sfd)
         return False
+    except OSError:
+        return True
     finally:
         os.close(cfd)
 
@@ -1785,23 +1786,34 @@ def rmtree_at(parent_fd, name):
     os.rmdir(name, dir_fd=parent_fd)
 
 db_stage_re = re.compile(rf"^\.{re.escape(data_base)}\.af-db-restore\.[A-Za-z0-9_-]{{6,32}}$")
+data_stage_re = re.compile(rf"^\.{re.escape(data_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
 cfg_stage_re = re.compile(rf"^\.{re.escape(config_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
 install_stage_re = re.compile(rf"^\.{re.escape(install_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
 unit_stage_re = re.compile(rf"^\.{re.escape(unit_base)}\.af-restore\.[A-Za-z0-9_-]{{6,32}}$")
 dom_scratch_re = re.compile(r"^\.af-tuwunel-dom\.[0-9]{1,10}\.[0-9a-f]{32}$")
 
-# Pass 1: fail closed before mutating anything if any DB staging dir holds non-empty
-# previous/ or restored/ entries from an interrupted rollback.
+targets = [
+    (data_parent, db_stage_re, "db_stage"),
+    (data_dir, db_stage_re, "db_stage"),
+    (data_parent, data_stage_re, "other_stage"),
+    (config_parent, cfg_stage_re, "other_stage"),
+    (install_parent, install_stage_re, "other_stage"),
+    (unit_parent, unit_stage_re, "other_stage"),
+]
+
+# Pass 1: fail closed before mutating anything if any restore staging dir (database, data,
+# config, install or unit) holds data from an interrupted rollback.
 refused = []
-for parent_dir in (data_parent, data_dir):
+for parent_dir, pattern, _kind in targets:
     if not parent_dir or not os.path.lexists(parent_dir):
         continue
     pfd = open_dir_nofollow(parent_dir)
     if pfd < 0:
-        continue
+        print(f"UNREADABLE\t{parent_dir}")
+        raise SystemExit(0)
     try:
         for name in sorted(os.listdir(pfd)):
-            if not db_stage_re.fullmatch(name):
+            if not pattern.fullmatch(name):
                 continue
             try:
                 st = os.lstat(name, dir_fd=pfd)
@@ -1811,7 +1823,7 @@ for parent_dir in (data_parent, data_dir):
                 continue
             if st.st_uid != expected_uid:
                 continue
-            if db_stage_has_nonempty_payload(pfd, name):
+            if stage_holds_recovery_data(pfd, name):
                 refused.append(os.path.join(parent_dir, name))
     finally:
         os.close(pfd)
@@ -1820,14 +1832,6 @@ if refused:
     for path in refused:
         print(f"REFUSE\t{path}")
     raise SystemExit(0)
-
-targets = [
-    (data_parent, db_stage_re, "db_stage"),
-    (data_dir, db_stage_re, "db_stage"),
-    (config_parent, cfg_stage_re, "other_stage"),
-    (install_parent, install_stage_re, "other_stage"),
-    (unit_parent, unit_stage_re, "other_stage"),
-]
 
 if is_root:
     scratch_roots = ("/var/tmp", "/tmp", "/run")
@@ -1884,12 +1888,15 @@ for parent_dir, pattern, kind in targets:
     finally:
         os.close(pfd)
 PYEOF
-    )" || true
+    )" || swept_status=$?
     while IFS=$'\t' read -r tag item detail; do
         [[ -n "$tag" && -n "$item" ]] || continue
         if [[ "$tag" == "REFUSE" ]]; then
             had_refusal=true
-            print_error "Refusing ${ACTION}: leftover RocksDB restore staging directory ${item} contains non-empty previous/ or restored/ data from an interrupted rollback. Complete manual recovery (see docs/tuwunel.md) before retrying."
+            print_error "Refusing ${ACTION}: leftover restore staging directory ${item} holds data preserved from an interrupted rollback. Inspect it (RECOVERY, previous/ and restored/) and complete manual recovery (see docs/tuwunel.md) before retrying."
+        elif [[ "$tag" == "UNREADABLE" ]]; then
+            had_refusal=true
+            print_error "Refusing ${ACTION}: cannot check ${item} for restore staging directories left by an interrupted rollback."
         elif [[ "$tag" == "REMOVED" ]]; then
             log_info "Removed leftover Tuwunel staging/scratch directory: ${item}"
         elif [[ "$tag" == "SKIP" ]]; then
@@ -1898,6 +1905,10 @@ PYEOF
             log_warn "Unable to remove leftover Tuwunel staging/scratch directory ${item}: ${detail:-error}"
         fi
     done <<< "$swept"
+    if [[ "$swept_status" -ne 0 ]]; then
+        print_error "Refusing ${ACTION}: the check for restore staging directories left by an interrupted rollback did not finish."
+        return 1
+    fi
     if [[ "$had_refusal" == true ]]; then
         return 1
     fi

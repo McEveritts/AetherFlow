@@ -49,6 +49,25 @@ if [[ "$JELLYFIN_CHANNEL" == "nightly" ]]; then
     esac
 fi
 
+# Jellyfin listens on every interface while <LocalNetworkAddresses> is missing or empty. Bind it
+# to loopback, where Apache, the readiness checks and account setup reach it. Any address the
+# operator has set, including 0.0.0.0 or ::, is left as it is.
+ensure_jellyfin_loopback_bind() {
+    safe_config_python "$1" <<'PYEOF'
+import sys, xml.etree.ElementTree as ET
+with ManagedConfig(sys.argv[1]) as config:
+    text = config.read_bytes(max_bytes=1048576)
+    root = ET.fromstring(text) if text.strip() else ET.Element('NetworkConfiguration')
+    nodes = root.findall('LocalNetworkAddresses')
+    if not any(value.strip() for node in nodes for value in node.itertext()):
+        for node in nodes:
+            root.remove(node)
+        addresses = ET.SubElement(root, 'LocalNetworkAddresses')
+        ET.SubElement(addresses, 'string').text = '127.0.0.1'
+        config.write_text(ET.tostring(root, encoding='unicode') + '\n')
+PYEOF
+}
+
 validate_config_paths /etc/apt/keyrings/jellyfin.gpg /etc/jellyfin/network.xml
 PACKAGE_NAME="${PACKAGE_NAME:-jellyfin}"
 begin_state_transaction "jellyfin" "$APP_PORT" "/health" "/var/lib/jellyfin" "/etc/jellyfin" "/etc/apt/sources.list.d/jellyfin.list" "/etc/apt/sources.list.d/jellyfin.sources" "/etc/apt/keyrings/jellyfin.gpg" "/etc/systemd/system/jellyfin.service" "/usr/lib/jellyfin" "/usr/share/jellyfin" "/usr/bin/jellyfin"
@@ -115,7 +134,8 @@ fi
 report_progress 85 "Starting and enabling Jellyfin service..."
 
 set_config_value "/etc/jellyfin/network.xml" xml "InternalHttpPort" "$APP_PORT" "NetworkConfiguration"
-chown jellyfin:jellyfin /etc/jellyfin/network.xml
+ensure_jellyfin_loopback_bind /etc/jellyfin/network.xml
+chown -h jellyfin:jellyfin /etc/jellyfin/network.xml
 
 af_logged systemctl daemon-reload
 af_logged systemctl enable --now jellyfin
