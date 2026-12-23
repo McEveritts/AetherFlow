@@ -121,6 +121,20 @@ pub(super) fn installed(value: &Value) -> bool {
     }
 }
 
+/// An update the card can start. After a failed check the server can keep the
+/// last known version, which the card reports as an error instead.
+pub(super) fn update_ready(value: &Value) -> bool {
+    installed(value)
+        && value["update_available"] == true
+        && field(value, &["update_error"]).is_empty()
+}
+
+/// Apps whose data only migrates forward. The server never restores the previous
+/// version of these, not even after a failed update.
+pub(super) fn forward_only(value: &Value) -> bool {
+    value["id"] == "gitlab"
+}
+
 pub(super) fn retired_uninstalled(value: &Value) -> bool {
     !installed(value)
         && (value["status"]
@@ -155,7 +169,11 @@ pub(super) fn lifecycle(status: &str) -> bool {
     )
 }
 pub(super) fn action_matches(expected: &str, actual: &str) -> bool {
-    expected == actual || (expected == "uninstall" && actual == "remove")
+    expected == actual
+        || matches!(
+            (expected, actual),
+            ("uninstall", "remove") | ("install", "reinstall")
+        )
 }
 pub(super) fn phase(action: &str) -> &'static str {
     match action {
@@ -196,6 +214,9 @@ pub(super) fn domain(value: &Value) -> &'static str {
                 | "recyclarr"
                 | "maintainerr"
                 | "unpackerr"
+                | "kapowarr"
+                | "mylar3"
+                | "houndarr"
         )
     {
         "Arr Stack"
@@ -443,14 +464,7 @@ pub(super) fn PackageCard(
                 installed(p) && crate::tabs::services::external_access_target(p).is_some()
             })
     };
-    let has_update = move || {
-        admin_inventory()
-            && package.with(|p| {
-                installed(p)
-                    && p["update_available"] == true
-                    && field(p, &["update_error"]).is_empty()
-            })
-    };
+    let has_update = move || admin_inventory() && package.with(update_ready);
     let stopped =
         move || package.with(|p| matches!(p["status"].as_str(), Some("stopped" | "inactive")));
     let lead = Memo::new(move |_| {
@@ -559,7 +573,13 @@ pub(super) fn PackageCard(
             "update" => view! {
                 <button type="button" class=btn_class data-tone=tone
                     disabled=move || busy.get() || channel_saving.get() || !can_write_marketplace() || package.with(|p| field(p, &["latest_version"]).is_empty())
-                    title=marketplace_write_reason on:click=move |_| ops.start(package.get_untracked(), "update")>
+                    title=marketplace_write_reason on:click=move |_| {
+                        if package.with_untracked(forward_only) {
+                            choose("update");
+                        } else {
+                            ops.start(package.get_untracked(), "update");
+                        }
+                    }>
                     <Icon name=IconName::CircleArrowUp />
                     {move || tt_with(context, "Update {name}", &[("name", &package_name())])}
                 </button>
@@ -646,7 +666,7 @@ pub(super) fn PackageCard(
                         </span>
                     </Show>
                     <ChannelNightlyBadge package />
-                    <Show when=move || package.with(|p| p["update_available"] == true && field(p, &["update_error"]).is_empty())>
+                    <Show when=move || package.with(update_ready)>
                         <crate::tabs::services::ReleaseVersion info=package />
                     </Show>
                     <Show when=move || package.with(|p| !field(p, &["update_error"]).is_empty())>
@@ -1037,5 +1057,28 @@ mod tests {
         ] {
             assert!(!can_purge_retained_data(&negative), "{negative}");
         }
+    }
+
+    #[test]
+    fn updates_whose_check_failed_are_not_offered() {
+        let app = |status: &str, error: &str| {
+            json!({
+                "id": "sonarr", "status": status, "update_available": true, "update_error": error
+            })
+        };
+        assert!(update_ready(&app("running", "")));
+        assert!(!update_ready(&app("running", "Upstream did not answer")));
+        assert!(!update_ready(&app("uninstalled", "")));
+    }
+
+    #[test]
+    fn arr_companions_in_the_media_category_are_listed_under_arr_stack() {
+        for id in ["sonarr", "kapowarr", "mylar3", "houndarr"] {
+            assert_eq!(domain(&json!({"id": id, "category": "Media"})), "Arr Stack");
+        }
+        assert_eq!(
+            domain(&json!({"id": "listenarr", "category": "Media"})),
+            "Media & IPTV"
+        );
     }
 }

@@ -46,8 +46,9 @@ impl PackageJob {
     }
     pub(super) fn reject(&mut self, error: &af_web_core::api::ApiError) {
         self.active = false;
+        // The server refused before it started anything, so the app itself did not fail.
         self.status = match (error.status, error.code.as_deref()) {
-            (409, Some("LIFECYCLE_ADMISSION_UNAVAILABLE")) => "idle",
+            (409, _) | (503, Some("STATUS_UNAVAILABLE")) => "idle",
             _ => "failed",
         }
         .into();
@@ -86,6 +87,11 @@ impl PackageJob {
         if status == "idle" || status.is_empty() {
             return false;
         }
+        // The server turns an install into a repair when the app is already there,
+        // and the catalog reports both as "installing".
+        if actual_action == "reinstall" {
+            self.action = actual_action;
+        }
         let has_identity = !self.job_id.is_empty() || !self.started_at.is_empty();
         if lifecycle(&status) {
             self.observed = true;
@@ -103,14 +109,22 @@ impl PackageJob {
             if status == "completed" {
                 self.progress = 100.0;
             }
+            // The progress endpoint nests the receipt; the catalog sends it as is.
+            let outcome = payload
+                .get("last_job")
+                .filter(|v| v.is_object())
+                .unwrap_or(payload);
             if status != "completed" {
-                self.error = Some(field(payload, &["message", "last_line", "error"]));
+                // `message` only names the kind of failure. The installer's own
+                // reason, such as a refused downgrade, is in the summary.
+                self.error = [
+                    field(outcome, &["sanitized_summary"]),
+                    field(payload, &["message", "last_line", "error"]),
+                ]
+                .into_iter()
+                .find(|reason| !reason.is_empty());
             }
             if status == "completed" && self.action == "update" {
-                let outcome = payload
-                    .get("last_job")
-                    .filter(|v| v.is_object())
-                    .unwrap_or(payload);
                 let achieved = field(outcome, &["achieved_version"]);
                 let expected = field(outcome, &["expected_target_version"]);
                 if outcome["target_unconfirmed"] == true
@@ -419,6 +433,25 @@ impl MarketplaceOps {
             }
         });
     }
+    /// Reports the end of an operation. The progress poll and the catalog both
+    /// resolve jobs, and only the one that comes first sees the transition.
+    pub(super) fn announce(self, id: &str, status: &str, error: Option<String>) {
+        let context = self.context;
+        let message = if status == "completed" {
+            tt_with(context, "Operation completed for {id}", &[("id", id)])
+        } else {
+            error
+                .map(|message| tt(context, &message))
+                .unwrap_or_else(|| {
+                    tt_with(
+                        context,
+                        "Operation {status} for {id}",
+                        &[("status", &tt(context, status)), ("id", id)],
+                    )
+                })
+        };
+        context.toast(message, status != "completed");
+    }
     pub(super) fn poll(self) {
         let context = self.context;
         if self.polling.get_untracked() || !context.can_read_area_untracked(PeerArea::Marketplace) {
@@ -498,37 +531,14 @@ impl MarketplaceOps {
                         });
                         if let Some((status, error)) = finished {
                             changed = true;
-                            context.toast(
-                                if status == "completed" {
-                                    tt_with(
-                                        context,
-                                        "Operation completed for {id}",
-                                        &[("id", &(id).to_string())],
-                                    )
-                                } else {
-                                    error.map(|message| tt(context, &message)).unwrap_or_else(
-                                        || {
-                                            tt_with(
-                                                context,
-                                                "Operation {status} for {id}",
-                                                &[
-                                                    (
-                                                        "status",
-                                                        &(tt(context, &(status).to_string()))
-                                                            .to_string(),
-                                                    ),
-                                                    ("id", &(id).to_string()),
-                                                ],
-                                            )
-                                        },
-                                    )
-                                },
-                                status != "completed",
-                            );
+                            self.announce(&id, &status, error);
                         }
                     }
                     Err(error) => self.jobs.update(|jobs| {
-                        if let Some(job) = jobs.get_mut(&id).filter(|job| job.ticket == ticket) {
+                        if let Some(job) = jobs
+                            .get_mut(&id)
+                            .filter(|job| job.ticket == ticket && job.active)
+                        {
                             job.error = Some(tt_with(
                                 context,
                                 "Progress unavailable: {error}. Retrying…",
@@ -547,5 +557,100 @@ impl MarketplaceOps {
                 context.marketplace_revision.update(|r| *r += 1);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_web_core::api::ApiError;
+
+    fn running(action: &str, job_id: &str) -> PackageJob {
+        let mut job = PackageJob::new(action, 1, &json!({}));
+        job.accepted = true;
+        job.job_id = job_id.into();
+        job
+    }
+
+    #[test]
+    fn a_repair_seen_as_an_install_keeps_reporting_progress_and_finishes() {
+        // After a page reload the catalog only says "installing".
+        let mut job = running("install", "repair-1");
+        assert!(job.observe(&json!({
+            "job_id": "repair-1", "action": "reinstall", "status": "installing", "progress": 40
+        })));
+        assert_eq!((job.action.as_str(), job.progress), ("reinstall", 40.0));
+        assert!(job.observe(&json!({
+            "job_id": "repair-1", "action": "reinstall", "status": "completed"
+        })));
+        assert!(!job.active);
+
+        let mut install = running("install", "install-1");
+        assert!(!install.observe(&json!({
+            "job_id": "repair-1", "action": "reinstall", "status": "completed"
+        })));
+        assert_eq!(install.action, "install");
+        let mut repair = running("reinstall", "repair-2");
+        assert!(!repair.observe(&json!({
+            "job_id": "repair-2", "action": "remove", "status": "completed"
+        })));
+    }
+
+    #[test]
+    fn a_failure_shows_the_installers_reason_from_the_poll_and_from_the_catalog() {
+        let refused = "Cannot be downgraded from 2.0.0 to 1.0.0";
+        let mut polled = running("update", "update-0");
+        assert!(polled.observe(&json!({
+            "job_id": "update-0", "action": "update", "status": "failed",
+            "message": "The package installer failed.", "last_line": "The package installer failed.",
+            "last_job": {"job_id": "update-0", "sanitized_summary": refused}
+        })));
+        assert_eq!(polled.error.as_deref(), Some(refused));
+        // Accounts without diagnostics get no summary, only the general message.
+        let mut redacted = running("update", "update-0");
+        assert!(redacted.observe(&json!({
+            "job_id": "update-0", "action": "update", "status": "failed",
+            "message": "Operation failed.", "last_job": {"sanitized_summary": null}
+        })));
+        assert_eq!(redacted.error.as_deref(), Some("Operation failed."));
+
+        let mut job = running("update", "update-1");
+        assert!(job.observe(&json!({
+            "job_id": "update-1", "action": "update", "status": "failed",
+            "started_at": "2026-01-01T12:00:00Z", "finished_at": "2026-01-01T12:01:00Z",
+            "sanitized_summary": "Not enough disk space"
+        })));
+        assert_eq!(job.error.as_deref(), Some("Not enough disk space"));
+
+        // Without a reason the card falls back to its own "Last update: failed" note.
+        let mut silent = running("update", "update-2");
+        assert!(silent.observe(&json!({
+            "job_id": "update-2", "action": "update", "status": "failed"
+        })));
+        assert_eq!((silent.active, silent.error), (false, None));
+    }
+
+    #[test]
+    fn a_refused_request_does_not_mark_the_app_as_failed() {
+        for (status, code, expected) in [
+            (409, "LIFECYCLE_ADMISSION_UNAVAILABLE", "idle"),
+            (409, "SYSTEM_UPDATE_IN_PROGRESS", "idle"),
+            (409, "CONFLICT", "idle"),
+            (503, "STATUS_UNAVAILABLE", "idle"),
+            (500, "INTERNAL_ERROR", "failed"),
+        ] {
+            let mut job = PackageJob::new("update", 1, &json!({}));
+            job.reject(&ApiError {
+                status,
+                message: "Retry later".into(),
+                code: Some(code.into()),
+            });
+            assert_eq!(
+                (job.active, job.status.as_str()),
+                (false, expected),
+                "{code}"
+            );
+            assert_eq!(job.error.as_deref(), Some("Retry later"));
+        }
     }
 }

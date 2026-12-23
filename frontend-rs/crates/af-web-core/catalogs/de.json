@@ -1667,6 +1667,7 @@
     "checkUpdates": "Nach Updates suchen",
     "checkingUpdates": "Updates werden gesucht…",
     "discover": "Entdecken / Erweitern / Verbinden",
+    "forwardOnlyUpdate": "{name} kann nach dieser Aktualisierung nicht auf eine ältere Version zurückgesetzt werden. Schlägt die Aktualisierung fehl, bleibt {name} auf der erreichten Version. Starten Sie die Aktualisierung dann erneut, um sie abzuschließen.",
     "installed": "Installiert",
     "installedPlugins": "Installierte Plugins",
     "matchingSummary": "{matching} Treffer · {total} Anwendungen in Ihrem Katalog",

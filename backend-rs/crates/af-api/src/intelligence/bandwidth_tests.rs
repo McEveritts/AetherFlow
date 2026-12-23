@@ -1,10 +1,18 @@
 use super::bandwidth::{
     apply_deluge_bandwidth_to_url, apply_qbittorrent_bandwidth_inner, plan_limits, AdvisorInputs,
+    TorrentRpcApplyError,
 };
 use crate::metrics_rollup::Throughput;
 use af_services::network_usage::AppRate;
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
+
+async fn error_body(error: TorrentRpcApplyError) -> serde_json::Value {
+    let body = axum::body::to_bytes(error.into_response().into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
 
 #[tokio::test]
 async fn bandwidth_apply_validates_deluge_transmission_jsonrpc_and_compensates_qbit() {
@@ -115,6 +123,12 @@ async fn bandwidth_apply_validates_deluge_transmission_jsonrpc_and_compensates_q
     assert!(err.mutated);
     assert!(!err.partial_apply);
     assert_eq!(err.rollback_verified, Some(true));
+    let body = error_body(err).await;
+    assert_eq!(body["code"], "BAD_GATEWAY");
+    assert_eq!(body["rollback_verified"], true);
+    assert!(body["message"]
+        .as_str()
+        .is_some_and(|message| message.starts_with("qBittorrent rejected setUploadLimit")));
     assert_eq!(rx.recv().await.unwrap(), format!("limit={}", 2000 * 1024));
     assert_eq!(rx.recv().await.unwrap(), "limit=409600");
     qb_srv.abort();

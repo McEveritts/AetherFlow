@@ -1667,6 +1667,7 @@
     "checkUpdates": "Check updates",
     "checkingUpdates": "Checking updates…",
     "discover": "Discover / Extend / Connect",
+    "forwardOnlyUpdate": "{name} can't go back to an older version after this update. If the update fails, {name} stays on the version it reached. Run the update again to finish it.",
     "installed": "Installed",
     "installedPlugins": "Installed plugins",
     "matchingSummary": "{matching} matching · {total} applications in your catalog",

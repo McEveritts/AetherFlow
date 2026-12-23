@@ -1667,6 +1667,7 @@
     "checkUpdates": "Buscar actualizaciones",
     "checkingUpdates": "Buscando actualizaciones…",
     "discover": "Descubre / Amplía / Conecta",
+    "forwardOnlyUpdate": "{name} no puede volver a una versión anterior después de esta actualización. Si la actualización falla, {name} se queda en la versión alcanzada. Ejecute de nuevo la actualización para completarla.",
     "installed": "Instalado",
     "installedPlugins": "Complementos instalados",
     "matchingSummary": "{matching} coincidencias · {total} aplicaciones en tu catálogo",

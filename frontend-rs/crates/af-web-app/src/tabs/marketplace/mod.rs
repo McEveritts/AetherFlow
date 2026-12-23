@@ -122,6 +122,7 @@ pub fn MarketplaceTab() -> impl IntoView {
     });
     Effect::new(move |_| {
         let rows = rows.get();
+        let mut finished = Vec::new();
         ops.jobs.update(|jobs| {
             for row in rows {
                 let id = field(&row, &["id"]);
@@ -189,9 +190,20 @@ pub fn MarketplaceTab() -> impl IntoView {
                             "Operation result confirmed by refreshed package inventory.".into(),
                         );
                     }
+                    if !job.active {
+                        finished.push((id, job.status.clone(), job.error.clone()));
+                    }
                 }
             }
         });
+        if !finished.is_empty() {
+            untrack(|| {
+                for (id, status, error) in finished {
+                    ops.announce(&id, &status, error);
+                }
+                context.marketplace_revision.update(|r| *r += 1);
+            });
+        }
     });
     let interval = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
         2000,
@@ -558,6 +570,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                                 "uninstall" => tt_with(context, "Uninstall {name}", &[("name", &(name).to_string())]),
                                 "purge" => tt_with(context, "Purge retained data for {name}", &[("name", &(name).to_string())]),
                                 "reinstall" => tt_with(context, "Repair {name}", &[("name", &(name).to_string())]),
+                                "update" => tt_with(context, "Update {name}", &[("name", &name)]),
                                 _ => tt_with(context, "Install {name}", &[("name", &(name).to_string())]),
                             };
                             let requirements = package["config_schema"]["required"]
@@ -571,6 +584,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                                 "uninstall" => tt(context, "Remove the application and keep its data, configuration, secrets, and allocated port for a later reinstall."),
                                 "purge" => tt(context, "Permanently delete retained AetherFlow-managed data, configuration, secrets, and allocated port for this uninstalled application. This cannot be undone."),
                                 "reinstall" => tt(context, "Reapply the installer using the existing configuration and data. The application may restart."),
+                                "update" => tt_with(context, "Marketplace.forwardOnlyUpdate", &[("name", &name)]),
                                 _ => {
                                     let details = if requirements.is_empty() {
                                         tt(context, "Review this package's configuration before continuing.")
@@ -586,11 +600,13 @@ pub fn MarketplaceTab() -> impl IntoView {
                                 "purge"
                             } else if action == "reinstall" {
                                 "reinstall"
+                            } else if action == "update" {
+                                "update"
                             } else {
                                 "install"
                             };
                             // Removing an application or its data is the one destructive
-                            // confirmation; installing and repairing are ordinary main actions.
+                            // confirmation; the others are ordinary main actions.
                             let destructive = matches!(action, "uninstall" | "purge");
                             let package_id = StoredValue::new(field(&package, &["id"]));
                             let package_snapshot = StoredValue::new(package);
@@ -844,7 +860,7 @@ fn no_match_visible(
 fn catalog_tab_matches(key: &str, row: &Value) -> bool {
     match key {
         "installed" => installed(row),
-        "updates" => row["update_available"] == true,
+        "updates" => update_ready(row),
         _ => true,
     }
 }
