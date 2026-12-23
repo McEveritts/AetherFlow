@@ -752,10 +752,14 @@ pub(crate) fn render_managed_apache_vhost(
         "silo" | "olivetin" | "dagu" | "upsnap"
     ) {
         " flushpackets=on"
-    } else if matches!(req.app_name.as_str(), "tuwunel" | "collabora" | "trilium") {
+    } else if matches!(
+        req.app_name.as_str(),
+        "tuwunel" | "collabora" | "trilium" | "gitlab"
+    ) {
         // Matrix event IDs and Collabora WOPI source URLs carry %2F; federation
         // requests are signed over the raw URI. Trilium note paths and sync API
-        // routes carry encoded slashes too.
+        // routes carry encoded slashes too, as do GitLab API project paths
+        // (`/api/v4/projects/group%2Fproject`).
         " nocanon"
     } else {
         ""
@@ -820,21 +824,27 @@ pub(crate) fn render_managed_apache_vhost(
             blocks.push("    LimitRequestBody 0".to_string());
         }
     }
-    // copyparty accepts WebDAV/PUT uploads larger than Apache's 1 GiB default body cap.
-    if req.app_name == "copyparty"
+    // copyparty accepts WebDAV/PUT uploads larger than Apache's 1 GiB default body cap,
+    // and GitLab takes pushes, LFS objects and package uploads of any size.
+    if matches!(req.app_name.as_str(), "copyparty" | "gitlab")
         && !blocks
             .iter()
             .any(|block| block.contains("LimitRequestBody 0"))
     {
         blocks.push("    LimitRequestBody 0".to_string());
     }
+    // A large clone or push can go quiet for minutes while Git packs objects.
+    if req.app_name == "gitlab" && !blocks.iter().any(|block| block.contains("ProxyTimeout")) {
+        blocks.push("    ProxyTimeout 3600".to_string());
+    }
     // Tuwunel, Houndarr and Stirling-PDF (Jetty forwarded customizer) trust the left-most
     // X-Forwarded-For from loopback/private peers (client IP / login rate limiting),
-    // PufferPanel (Gin) trusts loopback proxies, and coolwsd resolves forwarded hostnames;
+    // PufferPanel (Gin) trusts loopback proxies, coolwsd resolves forwarded hostnames, and
+    // GitLab rate-limits sign-ins by forwarded address;
     // drop client-supplied values so mod_proxy appends only the real client address.
     if matches!(
         req.app_name.as_str(),
-        "tuwunel" | "collabora" | "houndarr" | "stirling-pdf" | "pufferpanel"
+        "tuwunel" | "collabora" | "houndarr" | "stirling-pdf" | "pufferpanel" | "gitlab"
     ) && !out.contains("RequestHeader unset X-Forwarded-For")
     {
         blocks.push("    RequestHeader unset X-Forwarded-For".to_string());
@@ -858,10 +868,12 @@ pub(crate) fn render_managed_apache_vhost(
         blocks.push("    RequestHeader unset CF-Connecting-IP".to_string());
         blocks.push("    RequestHeader unset X-Client-IP".to_string());
     }
-    if matches!(req.app_name.as_str(), "tuwunel" | "collabora" | "trilium")
-        && !blocks
-            .iter()
-            .any(|block| block.contains("AllowEncodedSlashes"))
+    if matches!(
+        req.app_name.as_str(),
+        "tuwunel" | "collabora" | "trilium" | "gitlab"
+    ) && !blocks
+        .iter()
+        .any(|block| block.contains("AllowEncodedSlashes"))
     {
         blocks.push("    AllowEncodedSlashes NoDecode".to_string());
     }

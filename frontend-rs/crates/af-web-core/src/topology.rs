@@ -350,6 +350,7 @@ pub fn format_service_name(slug: &str) -> String {
         "paperless" => "Paperless-ngx".into(),
         "silo" | "af-silo" => "Silo Server".into(),
         "gitea-pages" | "af-gitea-pages" => "Gitea Pages".into(),
+        "gitlab" | "gitlab-runsvdir" => "GitLab".into(),
         "mchub" | "af-mchub" => "McHub".into(),
         _ => slug
             .split(['-', '_'])

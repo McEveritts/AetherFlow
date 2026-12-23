@@ -689,7 +689,7 @@ impl CoordinatedOperation {
             || self.package.service_type == "pm2"
             || matches!(
                 self.package.name.as_str(),
-                "nextcloud" | "rutorrent" | "organizr" | "maintainerr" | "bookstack"
+                "nextcloud" | "rutorrent" | "organizr" | "maintainerr" | "bookstack" | "gitlab"
             )
         {
             return Vec::new();
@@ -725,7 +725,7 @@ impl CoordinatedOperation {
         ) || self.package.service_type == "pm2"
             || matches!(
                 self.package.name.as_str(),
-                "nextcloud" | "rutorrent" | "organizr" | "maintainerr" | "bookstack"
+                "nextcloud" | "rutorrent" | "organizr" | "maintainerr" | "bookstack" | "gitlab"
             )
         {
             return Vec::new();

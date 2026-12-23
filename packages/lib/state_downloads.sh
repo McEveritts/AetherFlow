@@ -671,6 +671,7 @@ verify_download_sha256() {
         https://pkgs.tailscale.com/stable/debian/*.noarmor.gpg|https://pkgs.tailscale.com/stable/ubuntu/*.noarmor.gpg|https://pkgs.tailscale.com/unstable/debian/*.noarmor.gpg|https://pkgs.tailscale.com/unstable/ubuntu/*.noarmor.gpg) expected=3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39 ;;
         https://repository.netdata.cloud/netdatabot.gpg.key) expected=a18bd0303840126254b05a972f20df17c851d1573d28866ff67f55e152762e4f ;;
         https://packagecloud.io/golift/unstable/gpgkey) expected=3df8ee9eef900b6690bd5c7049fcde2f476e8e19d1359da4ec0bdd3153a887c1 ;;
+        https://packages.gitlab.com/gitlab/gitlab-ce/gpgkey) expected=003c0ca2fea61767f8c6de7a1c0f49fc88ea3c8db95e3cd1856b32ce9d876e0f ;;
     esac
     if [[ -n "$expected" ]]; then
         verify_sha256 "$file_path" "${AF_TRUSTED_KEY_SHA256:-$expected}" "$source_url" || return 1

@@ -145,3 +145,14 @@ fn test_forbidden_streaming_ip_allows_tailscale_cgnat_and_blocks_metadata() {
     assert!(forbidden_streaming_ip("168.63.129.16".parse().unwrap()));
     env::remove_var("AETHERFLOW_BLOCK_CGNAT");
 }
+
+#[test]
+fn gitlab_keeps_running_through_its_own_pre_upgrade_backup() {
+    for name in ["gitlab", "gitlab-runsvdir", "gitlab-runsvdir.service"] {
+        assert_eq!(resolve_canonical_service_id(name), "gitlab", "{name}");
+        assert!(!should_pre_stop_on_update(name), "{name}");
+        assert_eq!(resolve_service_units(name), ["gitlab-runsvdir"], "{name}");
+    }
+    assert_eq!(resolve_service_bind_scope("gitlab"), "loopback");
+    assert!(should_pre_stop_on_update("gitea"));
+}
