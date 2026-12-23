@@ -1,4 +1,4 @@
-import { Page, Route } from '@playwright/test';
+import { expect, type Page, type Route } from '@playwright/test';
 
 type UserRole = 'admin' | 'user';
 
@@ -296,6 +296,16 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
       memory: { total_gb: 64 },
       storage: [{ model: 'NVMe Array' }],
     });
+  });
+
+  // Overview → Top apps by traffic. Specs that need rows register
+  // `installAppNetworkUsageMock`, which takes precedence over this default.
+  await page.route(/\/api\/v1\/auth\/system\/network\/apps(?:\?.*)?$/, async (route: Route) => {
+    if (route.request().method() !== 'GET') {
+      await route.fallback();
+      return;
+    }
+    await json(route, buildAppNetworkUsageReport(requestedUsageDays(route)));
   });
 
   // Overview reads this as soon as its admin widgets mount. Keep the contract
@@ -1095,6 +1105,550 @@ export async function installOutlineMocks(
   });
 
   return recorder;
+}
+
+export type MockUpdateChannel = 'stable' | 'nightly';
+
+/** Terminal receipt of one lifecycle job, as the catalog and progress endpoints return it. */
+export interface MockPackageJobReceipt {
+  job_id: string;
+  action: 'install' | 'reinstall' | 'update' | 'remove';
+  status: 'completed' | 'failed' | 'interrupted';
+  started_at: string;
+  finished_at: string;
+  expected_target_version?: string;
+  achieved_version?: string;
+  failed_stage?: string;
+  exit_code?: number;
+  sanitized_summary?: string;
+}
+
+/** One row of `GET /api/v1/public/marketplace` for a signed-in administrator. */
+export interface MockMarketplaceApp {
+  id: string;
+  name: string;
+  desc: string;
+  hits: number;
+  category: string;
+  status: string;
+  progress: number;
+  default_port?: number;
+  active_port?: number;
+  web_path?: string;
+  bind_scope?: string;
+  web_scheme?: string;
+  installed_version?: string;
+  latest_version?: string;
+  update_available: boolean;
+  update_url?: string;
+  update_error?: string;
+  inventory_known: boolean;
+  inventory_authenticated: boolean;
+  inventory_mode: string;
+  retained_data_present?: boolean;
+  update_channels?: Array<{ id: MockUpdateChannel; label: string; description?: string }>;
+  selected_channel: MockUpdateChannel;
+  installed_channel?: MockUpdateChannel;
+  job_id?: string;
+  started_at?: string;
+  log_line?: string;
+  last_job?: MockPackageJobReceipt;
+}
+
+function marketplaceApp(
+  app: Pick<MockMarketplaceApp, 'id' | 'name' | 'desc' | 'category'> & Partial<MockMarketplaceApp>,
+): MockMarketplaceApp {
+  return {
+    hits: 0,
+    status: 'uninstalled',
+    progress: 0,
+    active_port: app.default_port,
+    update_available: false,
+    inventory_known: true,
+    inventory_authenticated: true,
+    inventory_mode: 'authenticated',
+    selected_channel: 'stable',
+    ...app,
+  };
+}
+
+function nightlyChannels(label: string, description: string): MockMarketplaceApp['update_channels'] {
+  return [{ id: 'stable', label: 'Stable' }, { id: 'nightly', label, description }];
+}
+
+/** Every catalog state the Marketplace renders, with metadata from `config/packages.json`. */
+export function buildMarketplaceCatalog(): MockMarketplaceApp[] {
+  return [
+    marketplaceApp({
+      id: 'bazarr', name: 'Bazarr', category: 'Media', default_port: 6767,
+      desc: 'Companion application to Sonarr and Radarr for managing subtitles.',
+      latest_version: '1.5.3',
+      update_channels: nightlyChannels('Nightly (beta)', 'Bazarr beta releases from the development branch.'),
+    }),
+    marketplaceApp({
+      id: 'gitlab', name: 'GitLab', category: 'DevOps', default_port: 8470, web_path: '/',
+      desc: 'Complete DevOps platform with Git repositories, merge requests, issues, CI/CD pipelines, and package hosting. Needs at least 4 GB of memory.',
+      bind_scope: 'loopback', web_scheme: 'http', latest_version: '19.7.0-ce.0',
+    }),
+    marketplaceApp({
+      id: 'homebox', name: 'HomeBox', category: 'Utilities', default_port: 8459, web_path: '/',
+      desc: 'Home inventory and asset tracker for items, locations, warranties and maintenance records.',
+      status: 'installed', installed_version: '0.22.0-rc.2', latest_version: '0.22.0-rc.2',
+      update_channels: nightlyChannels('Nightly (release candidates)', 'HomeBox release-candidate pre-releases on GitHub.'),
+      selected_channel: 'nightly', installed_channel: 'nightly',
+    }),
+    marketplaceApp({
+      id: 'jellyfin', name: 'Jellyfin', category: 'Media', default_port: 8096,
+      desc: 'Free and open-source media server. Stream your movies, shows, and music.',
+      status: 'installed', installed_version: '10.11.4', latest_version: '10.11.4',
+      update_channels: nightlyChannels('Nightly (unstable)', "Jellyfin's unstable builds from its APT repository."),
+      installed_channel: 'stable',
+    }),
+    marketplaceApp({
+      id: 'netdata', name: 'Netdata', category: 'Monitoring', default_port: 19999,
+      desc: 'Real-time performance and health monitoring for your server.',
+      status: 'installed', installed_version: '2.8.1', latest_version: '2.8.1', installed_channel: 'stable',
+    }),
+    marketplaceApp({
+      id: 'nextcloud', name: 'Nextcloud', category: 'Cloud', default_port: 8088, web_path: '/',
+      desc: 'Self-hosted productivity platform with file sync, calendars, and more.',
+    }),
+    marketplaceApp({
+      id: 'qbittorrent', name: 'qBittorrent', category: 'Downloaders', default_port: 8180,
+      desc: 'Lightweight and feature-rich BitTorrent client with a web UI.',
+      status: 'installed', installed_version: '5.1.4', latest_version: '5.1.4', installed_channel: 'stable',
+    }),
+    marketplaceApp({
+      id: 'readarr', name: 'Readarr', category: 'Media', default_port: 8787, status: 'retired',
+      desc: 'Retired legacy book and audiobook manager.',
+    }),
+    marketplaceApp({
+      id: 'sonarr', name: 'Sonarr', category: 'Media', default_port: 8989,
+      desc: 'PVR for Usenet and BitTorrent users to manage TV series.',
+      status: 'installed', installed_version: '4.0.15', latest_version: '4.0.16', update_available: true,
+      update_url: 'https://github.com/Sonarr/Sonarr/releases/tag/v4.0.16',
+      update_channels: nightlyChannels('Nightly (develop branch)', 'Sonarr develop builds.'),
+      installed_channel: 'stable',
+    }),
+    marketplaceApp({
+      id: 'tailscale', name: 'Tailscale', category: 'Network',
+      desc: 'Zero-config mesh VPN and subnet router built on WireGuard.',
+    }),
+  ];
+}
+
+export interface MarketplaceMockRequest {
+  method: string;
+  path: string;
+  search: string;
+  body: unknown;
+}
+
+export interface MarketplaceMockError {
+  status: number;
+  code: string;
+  message: string;
+}
+
+export interface MarketplaceMock {
+  /** Every package write the UI sent, in order. */
+  writes: MarketplaceMockRequest[];
+  /** `job_id` of every progress poll, in order. */
+  progressPolls: string[];
+  /** The server's current row, for assertions and for changes made outside this browser. */
+  app: (id: string) => MockMarketplaceApp;
+  /** Moves the active job of `id`; the UI shows it on its next poll. */
+  report: (id: string, progress: number, line: string) => Promise<void>;
+  /** Ends the active job of `id`. It succeeds unless a failure is given. */
+  finish: (
+    id: string,
+    failure?: { status?: 'failed' | 'interrupted'; message: string; summary?: string },
+  ) => Promise<void>;
+  /** Drops the active job of `id` without a receipt. */
+  forget: (id: string) => Promise<void>;
+  /** Answers the next package write with an API error instead of accepting it. */
+  refuseNext: (error: MarketplaceMockError) => void;
+  /**
+   * Answers every progress poll with an API error until called with null.
+   * Meanwhile the catalog is what reports the end of a job.
+   */
+  failProgress: (error: MarketplaceMockError | null) => void;
+}
+
+/**
+ * A stateful Marketplace backend that follows `routes/marketplace/{dispatch,handlers,lifecycle}.rs`:
+ * the same admission rules, receipts and payload shapes. Jobs advance only when the
+ * spec calls `report` or `finish`, so every UI state can be asserted without timing.
+ * Register it after `installAetherFlowMocks`.
+ */
+export async function installMarketplaceMock(
+  page: Page,
+  apps: MockMarketplaceApp[] = buildMarketplaceCatalog(),
+): Promise<MarketplaceMock> {
+  interface ActiveJob {
+    job_id: string;
+    action: MockPackageJobReceipt['action'];
+    status: string;
+    progress: number;
+    last_line: string;
+    started_at: string;
+    expected_target_version?: string;
+    prior_status: string;
+    purge: boolean;
+  }
+  const active = new Map<string, ActiveJob>();
+  const messages = new Map<string, string>();
+  // The UI reads progress and the catalog at the same time and takes whichever
+  // answer reports the end first. The catalog keeps the running row until the
+  // progress endpoint has delivered the receipt, so that order is fixed.
+  const undelivered = new Map<string, { jobId: string; row: MockMarketplaceApp }>();
+  const refusals: MarketplaceMockError[] = [];
+  let progressError: MarketplaceMockError | null = null;
+  let sequence = 0;
+
+  const timestamp = (second: number) => new Date(Date.UTC(2026, 11, 1, 12, 0, second)).toISOString();
+  const refuse = (route: Route, status: number, code: string, message: string) =>
+    json(route, { code, message }, status);
+  const find = (id: string) => apps.find((candidate) => candidate.id === id);
+  // The card shows a job as running before the server has accepted the request.
+  const activeJob = async (id: string): Promise<ActiveJob> => {
+    await expect.poll(() => active.has(id), `an accepted Marketplace job for ${id}`).toBe(true);
+    return active.get(id)!;
+  };
+  const runningRow = (app: MockMarketplaceApp, job: ActiveJob): MockMarketplaceApp => ({
+    ...app,
+    status: job.status,
+    progress: job.progress,
+    job_id: job.job_id,
+    started_at: job.started_at,
+    // The catalog carries a fixed summary; only the progress endpoint streams output.
+    log_line: { installing: 'Installing application.', updating: 'Updating application.' }[job.status]
+      ?? 'Removing application.',
+  });
+
+  const mock: MarketplaceMock = {
+    writes: [],
+    progressPolls: [],
+    app: (id) => {
+      const app = find(id);
+      if (!app) throw new Error(`Unknown Marketplace fixture app ${id}`);
+      return app;
+    },
+    report: async (id, progress, line) => {
+      Object.assign(await activeJob(id), { progress, last_line: line });
+    },
+    finish: async (id, failure) => {
+      const job = await activeJob(id);
+      const app = mock.app(id);
+      undelivered.set(id, { jobId: job.job_id, row: runningRow(app, job) });
+      const receipt: MockPackageJobReceipt = {
+        job_id: job.job_id,
+        action: job.action,
+        status: failure ? failure.status ?? 'failed' : 'completed',
+        started_at: job.started_at,
+        finished_at: timestamp(sequence * 60 + 30),
+      };
+      if (job.expected_target_version) receipt.expected_target_version = job.expected_target_version;
+      if (failure) {
+        app.status = job.prior_status;
+        if (failure.summary) {
+          Object.assign(receipt, { failed_stage: 'installer', exit_code: 1, sanitized_summary: failure.summary });
+        }
+      } else if (job.action === 'remove') {
+        app.status = 'uninstalled';
+        app.update_available = false;
+        app.retained_data_present = !job.purge;
+        delete app.installed_version;
+        delete app.installed_channel;
+      } else {
+        app.status = 'installed';
+        // Repair keeps the installed version and channel; install and update reach the target.
+        if (job.action !== 'reinstall') {
+          app.installed_version = job.expected_target_version ?? app.latest_version;
+          app.installed_channel = app.selected_channel;
+          app.update_available = false;
+        }
+        app.retained_data_present = false;
+        receipt.achieved_version = app.installed_version;
+      }
+      app.last_job = receipt;
+      messages.set(id, failure?.message ?? 'Operation completed.');
+      active.delete(id);
+    },
+    forget: async (id) => {
+      mock.app(id).status = (await activeJob(id)).prior_status;
+      active.delete(id);
+    },
+    refuseNext: (error) => {
+      refusals.push(error);
+    },
+    failProgress: (error) => {
+      progressError = error;
+    },
+  };
+
+  await page.route(/\/api\/v1\/public\/marketplace(?:\?.*)?$/, async (route: Route) => {
+    if (progressError) undelivered.clear();
+    await json(route, apps.map((app) => {
+      const job = active.get(app.id);
+      return job ? runningRow(app, job) : undelivered.get(app.id)?.row ?? app;
+    }));
+  });
+
+  await page.route(/\/api\/v1\/auth\/packages\/[^/?]+\/progress(?:\?.*)?$/, async (route: Route) => {
+    const url = new URL(route.request().url());
+    const id = decodeURIComponent(url.pathname.split('/').at(-2)!);
+    const jobId = url.searchParams.get('job_id') ?? '';
+    mock.progressPolls.push(jobId);
+    if (progressError) {
+      await refuse(route, progressError.status, progressError.code, progressError.message);
+      return;
+    }
+    const job = active.get(id);
+    if (job && (!jobId || job.job_id === jobId)) {
+      const { prior_status: _prior, purge: _purge, ...info } = job;
+      await json(route, { package_id: id, ...info });
+      return;
+    }
+    const receipt = find(id)?.last_job;
+    if (receipt && (!jobId || receipt.job_id === jobId)) {
+      if (undelivered.get(id)?.jobId === receipt.job_id) undelivered.delete(id);
+      const message = messages.get(id) ?? '';
+      await json(route, {
+        package_id: id,
+        job_id: receipt.job_id,
+        action: receipt.action,
+        status: receipt.status,
+        progress: receipt.status === 'completed' ? 100 : 0,
+        last_line: message,
+        message,
+        started_at: receipt.started_at,
+        finished_at: receipt.finished_at,
+        last_job: { package_id: id, message, ...receipt },
+      });
+      return;
+    }
+    if (jobId) {
+      await refuse(route, 404, 'PACKAGE_JOB_NOT_FOUND',
+        'The package operation receipt is unavailable. Check the current package state.');
+      return;
+    }
+    await json(route, { package_id: id, status: 'idle', progress: 0 });
+  });
+
+  await page.route(/\/api\/v1\/admin\/packages\/.+$/, async (route: Route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const [encodedId, action] = url.pathname.split('/').slice(-2);
+    const id = decodeURIComponent(encodedId);
+    const body = request.postData() ? request.postDataJSON() as Record<string, unknown> : null;
+    mock.writes.push({ method: request.method(), path: url.pathname, search: url.search, body });
+
+    const refusal = refusals.shift();
+    if (refusal) {
+      await refuse(route, refusal.status, refusal.code, refusal.message);
+      return;
+    }
+    if (id === 'updates' && action === 'check') {
+      await json(route, {
+        message: 'Package update check completed',
+        updates: [],
+        updates_available: apps.filter((app) => app.update_available).length,
+      });
+      return;
+    }
+    const app = find(id);
+    if (!app) {
+      await refuse(route, 404, 'NOT_FOUND', 'Package not found');
+      return;
+    }
+    const installed = app.status === 'installed';
+
+    if (action === 'check-update') {
+      await json(route, {
+        message: 'Package update check completed',
+        package: id,
+        update_available: app.update_available,
+        installed_version: app.installed_version ?? null,
+        latest_version: app.latest_version ?? null,
+      });
+      return;
+    }
+    if (action === 'channel') {
+      const channel = body?.channel as MockUpdateChannel;
+      if (channel === 'nightly' && !app.update_channels) {
+        await refuse(route, 400, 'CHANNEL_UNSUPPORTED', `Package '${id}' does not declare a 'nightly' update channel`);
+        return;
+      }
+      if (active.has(id)) {
+        await refuse(route, 409, 'CONFLICT', 'Cannot change update channel while a lifecycle job is active for this package');
+        return;
+      }
+      app.selected_channel = channel;
+      await json(route, {
+        package: id,
+        selected_channel: channel,
+        installed_channel: app.installed_channel ?? '',
+        update_channels: app.update_channels ?? [],
+      });
+      return;
+    }
+
+    if (active.has(id)) {
+      await refuse(route, 409, 'CONFLICT', 'Package is already modifying state');
+      return;
+    }
+    if (action === 'update' && !installed) {
+      await refuse(route, 409, 'CONFLICT', 'Package must be installed before it can be updated');
+      return;
+    }
+    if (action === 'install' && installed && app.installed_channel !== app.selected_channel) {
+      await refuse(route, 409, 'CONFLICT',
+        `Package '${id}' is already installed on the '${app.installed_channel}' channel and cannot switch to '${app.selected_channel}' via install (AetherFlow never auto-downgrades). Use Update once the switch is offered, or uninstall and install to switch immediately.`);
+      return;
+    }
+    const purge = action === 'uninstall' && url.searchParams.get('purge') === 'true';
+    const jobAction = action === 'uninstall' ? 'remove'
+      : action === 'install' && installed ? 'reinstall'
+        : action as 'install' | 'reinstall' | 'update';
+    const status = { install: 'installing', reinstall: 'installing', update: 'updating', remove: 'uninstalling' }[jobAction];
+    sequence += 1;
+    const job: ActiveJob = {
+      job_id: `job-${id}-${sequence}`,
+      action: jobAction,
+      status,
+      progress: 5,
+      last_line: `Starting ${jobAction} for ${app.name}...`,
+      started_at: timestamp(sequence * 60),
+      expected_target_version: jobAction === 'update'
+        ? String(body?.expected_target_version ?? app.latest_version)
+        : undefined,
+      prior_status: app.status,
+      purge,
+    };
+    active.set(id, job);
+    await json(route, {
+      message: {
+        install: 'Installation started successfully',
+        reinstall: 'Installation started successfully',
+        update: 'Update started successfully',
+        remove: 'Uninstallation started successfully',
+      }[jobAction],
+      package: id,
+      status,
+      action: jobAction,
+      started_at: job.started_at,
+      job_id: job.job_id,
+      purge,
+    });
+  });
+
+  return mock;
+}
+
+export interface MockAppNetworkUsage {
+  id: string;
+  name: string;
+  rx_bytes: number;
+  tx_bytes: number;
+  rx_bytes_sec: number | null;
+  tx_bytes_sec: number | null;
+}
+
+export interface MockAppNetworkUsageReport {
+  days: number;
+  status: 'active' | 'starting' | 'disabled' | 'unsupported' | 'unavailable';
+  measured_since: string | null;
+  apps: MockAppNetworkUsage[];
+}
+
+function requestedUsageDays(route: Route): number {
+  return Number(new URL(route.request().url()).searchParams.get('days') ?? 30);
+}
+
+/** `GET /api/v1/auth/system/network/apps`; a server that has measured nothing yet by default. */
+export function buildAppNetworkUsageReport(
+  days: number,
+  report: Partial<Omit<MockAppNetworkUsageReport, 'days'>> = {},
+): MockAppNetworkUsageReport {
+  return { days, status: 'starting', measured_since: null, apps: [], ...report };
+}
+
+/** Serves `respond(days)` for per-app traffic and records each requested window. */
+export async function installAppNetworkUsageMock(
+  page: Page,
+  respond: (days: number) => MockAppNetworkUsageReport | MarketplaceMockError,
+): Promise<{ requestedDays: number[] }> {
+  const requestedDays: number[] = [];
+  await page.route(/\/api\/v1\/auth\/system\/network\/apps(?:\?.*)?$/, async (route: Route) => {
+    const days = requestedUsageDays(route);
+    requestedDays.push(days);
+    const result = respond(days);
+    if ('code' in result) {
+      await json(route, { code: result.code, message: result.message }, result.status);
+      return;
+    }
+    await json(route, result);
+  });
+  return { requestedDays };
+}
+
+export interface PageHealth {
+  /** Declares a failed API response that the scenario provokes, once or repeatedly. */
+  expectHttpError: (method: string, pathname: string, status: number) => void;
+  /** Fails on any other failed response, console error, page error or CSP violation. */
+  assertClean: () => Promise<void>;
+}
+
+/**
+ * Records console errors, uncaught exceptions, CSP violations and failed responses
+ * for the whole life of the page. Call it before the first navigation.
+ */
+export async function trackPageHealth(page: Page): Promise<PageHealth> {
+  const consoleErrors: Array<{ text: string; url: string }> = [];
+  const pageErrors: string[] = [];
+  const cspViolations: string[] = [];
+  const failedResponses: string[] = [];
+  const expected: Array<{ entry: string; pathname: string; status: number }> = [];
+
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push({ text: message.text(), url: message.location().url });
+  });
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('response', (response) => {
+    if (response.status() < 400) return;
+    failedResponses.push(
+      `${response.status()} ${response.request().method()} ${new URL(response.url()).pathname}`,
+    );
+  });
+  await page.exposeFunction('__afReportCspViolation', (violation: string) => {
+    cspViolations.push(violation);
+  });
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (event) => {
+      const report = (window as Window & { __afReportCspViolation?: (violation: string) => void })
+        .__afReportCspViolation;
+      report?.(`${event.violatedDirective} ${event.blockedURI}`);
+    });
+  });
+
+  return {
+    expectHttpError: (method, pathname, status) => {
+      expected.push({ entry: `${status} ${method} ${pathname}`, pathname, status });
+    },
+    assertClean: async () => {
+      // Chromium and WebKit log every failed fetch; a declared one is not a defect.
+      const unexplained = consoleErrors.filter(({ text, url }) => !expected.some(
+        ({ pathname, status }) => text.includes(`status of ${status}`)
+          && URL.canParse(url) && new URL(url).pathname === pathname,
+      ));
+      expect(unexplained, 'console errors').toEqual([]);
+      expect(pageErrors, 'uncaught page errors').toEqual([]);
+      expect(cspViolations, 'CSP violations').toEqual([]);
+      expect([...new Set(failedResponses)].sort(), 'failed HTTP responses')
+        .toEqual([...new Set(expected.map(({ entry }) => entry))].sort());
+    },
+  };
 }
 
 export async function stabilizeVisuals(page: Page) {
