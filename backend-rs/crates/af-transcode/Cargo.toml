@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 af-hardware.workspace = true
-af-models.workspace = true
+af-models = { path = "../af-models", version = "=4.1.0" }
 anyhow.workspace = true
 libc.workspace = true
 nix.workspace = true

@@ -22,6 +22,7 @@ pub use package_receipts::{
 mod paths;
 pub mod peer_managed;
 mod runner;
+#[cfg(any(feature = "secret-redaction", test))]
 pub mod secret_redaction;
 mod telemetry;
 pub mod transcode_apps;

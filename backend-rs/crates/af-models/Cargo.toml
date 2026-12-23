@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Diagnostic secret redaction for the native runner and release tooling. It is
+# large and never used by the WASM frontend, so consumers opt in.
+secret-redaction = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
