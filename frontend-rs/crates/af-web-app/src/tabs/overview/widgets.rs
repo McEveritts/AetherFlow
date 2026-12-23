@@ -1,4 +1,5 @@
 //! Reusable telemetry surfaces and administrator capacity analysis.
+mod app_usage;
 mod capacity;
 mod data_usage;
 mod gauge;

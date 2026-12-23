@@ -306,6 +306,7 @@ pub fn prune_expired_data() {
     let static_queries = [
         "DELETE FROM revoked_tokens WHERE expires_at IS NOT NULL AND TRIM(expires_at) != '' AND datetime(expires_at) IS NOT NULL AND datetime(expires_at) <= datetime('now')",
         PRUNE_METRICS_HISTORY_SQL,
+        crate::PRUNE_APP_NETWORK_USAGE_SQL,
         "DELETE FROM login_history WHERE replace(CAST(created_at AS TEXT), 'T', ' ') < datetime('now', '-90 days')",
         "DELETE FROM streaming_bandwidth_samples WHERE replace(CAST(timestamp AS TEXT), 'T', ' ') < datetime('now', '-90 days')",
         PRUNE_NOTIFICATION_DELIVERY_LOG_SQL,

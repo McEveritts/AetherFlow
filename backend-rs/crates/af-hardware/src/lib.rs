@@ -13,6 +13,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
+mod net;
+pub use net::default_link_speed_mbps;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Native NVML Dynamic FFI (`libnvidia-ml.so.1`) — Zero Subprocess Overhead
 // ─────────────────────────────────────────────────────────────────────────────
@@ -357,8 +360,7 @@ struct TelemetryState {
     last_valid_cpu_usage: f64,
     last_cpu_sample_time: Instant,
     cached_cpu_mhz: f64,
-    last_net_rx: u64,
-    last_net_tx: u64,
+    last_net_counters: net::HostCounters,
     last_net_check: Option<Instant>,
     last_disk_read_bytes: u64,
     last_disk_write_bytes: u64,
@@ -385,7 +387,7 @@ impl TelemetryState {
             .unwrap_or(0.0);
 
         let initial_jiffies = read_proc_stat_cores();
-        let (rx, tx) = read_net_totals(&networks);
+        let net_counters = read_net_counters(&networks);
         let (d_read, d_write) = read_proc_diskstats();
 
         Self {
@@ -399,8 +401,7 @@ impl TelemetryState {
             last_valid_cpu_usage: 0.0,
             last_cpu_sample_time: Instant::now(),
             cached_cpu_mhz,
-            last_net_rx: rx,
-            last_net_tx: tx,
+            last_net_counters: net_counters,
             last_net_check: Some(Instant::now()),
             last_disk_read_bytes: d_read,
             last_disk_write_bytes: d_write,
@@ -565,7 +566,8 @@ pub fn get_system_metrics_core() -> SystemMetrics {
 
     // 4. Network & Active Connections
     state.networks.refresh(true);
-    let (total_rx, total_tx) = read_net_totals(&state.networks);
+    let net_counters = read_net_counters(&state.networks);
+    let (total_rx, total_tx) = net_counters.totals();
     let elapsed = state
         .last_net_check
         .map(|t| now.duration_since(t).as_secs_f64().max(0.01));
@@ -577,26 +579,18 @@ pub fn get_system_metrics_core() -> SystemMetrics {
     {
         interfaces.push(serde_json::json!({
             "name": name,
+            "kind": net::interface_kind(name).as_str(),
+            "counted": net_counters.counted.contains_key(name),
             "rx_bps": elapsed.map(|dt| data.received() as f64 / dt),
             "tx_bps": elapsed.map(|dt| data.transmitted() as f64 / dt),
         }));
     }
     interfaces.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    let (down_speed, up_speed) = if let Some(last_net) = state.last_net_check {
-        let duration = now.duration_since(last_net).as_secs_f64().max(0.01);
-        let rx_diff = total_rx.saturating_sub(state.last_net_rx);
-        let tx_diff = total_tx.saturating_sub(state.last_net_tx);
-        let down_val = sanitize_f64((rx_diff as f64) / duration);
-        let up_val = sanitize_f64((tx_diff as f64) / duration);
-        (
-            format!("{}/s", format_bytes(down_val)),
-            format!("{}/s", format_bytes(up_val)),
-        )
-    } else {
-        ("0 B/s".to_string(), "0 B/s".to_string())
-    };
-    state.last_net_rx = total_rx;
-    state.last_net_tx = total_tx;
+    let (rx_diff, tx_diff) = net_counters.delta_since(&state.last_net_counters);
+    let rate = |bytes: u64| elapsed.map_or(0.0, |dt| sanitize_f64(bytes as f64 / dt));
+    let (down_rate, up_rate) = (rate(rx_diff), rate(tx_diff));
+    let net_source = net_counters.source();
+    state.last_net_counters = net_counters;
     state.last_net_check = Some(now);
 
     let active_connections = count_established_tcp_connections();
@@ -659,8 +653,15 @@ pub fn get_system_metrics_core() -> SystemMetrics {
 
     let mut network = HashMap::new();
     network.insert("interfaces".into(), serde_json::Value::Array(interfaces));
-    network.insert("down".to_string(), serde_json::Value::String(down_speed));
-    network.insert("up".to_string(), serde_json::Value::String(up_speed));
+    network.insert(
+        "down".to_string(),
+        serde_json::Value::String(format!("{}/s", format_bytes(down_rate))),
+    );
+    network.insert(
+        "up".to_string(),
+        serde_json::Value::String(format!("{}/s", format_bytes(up_rate))),
+    );
+    network.insert("counter_source".to_string(), net_source.into());
     network.insert(
         "active_connections".to_string(),
         serde_json::Value::Number(serde_json::Number::from(active_connections)),
@@ -943,36 +944,19 @@ fn read_proc_diskstats() -> (u64, u64) {
     )
 }
 
-fn read_net_totals(networks: &Networks) -> (u64, u64) {
-    if let Ok(content) = fs::read_to_string("/proc/net/dev") {
-        let mut rx = 0u64;
-        let mut tx = 0u64;
-        for line in content.lines().skip(2) {
-            let Some((iface, stats)) = line.split_once(':') else {
-                continue;
-            };
-            if iface.trim() == "lo" {
-                continue;
-            }
-            let cols: Vec<&str> = stats.split_whitespace().collect();
-            if cols.len() >= 9 {
-                rx = rx.saturating_add(cols[0].parse::<u64>().unwrap_or(0));
-                tx = tx.saturating_add(cols[8].parse::<u64>().unwrap_or(0));
-            }
-        }
-        return (rx, tx);
-    }
-
-    let mut rx = 0u64;
-    let mut tx = 0u64;
-    for (name, data) in networks {
-        if name == "lo" {
-            continue;
-        }
-        rx = rx.saturating_add(data.total_received());
-        tx = tx.saturating_add(data.total_transmitted());
-    }
-    (rx, tx)
+fn read_net_counters(networks: &Networks) -> net::HostCounters {
+    net::read_host_counters().unwrap_or_else(|| net::HostCounters {
+        counted: networks
+            .iter()
+            .filter(|(name, _)| name.as_str() != "lo")
+            .map(|(name, data)| {
+                (
+                    name.clone(),
+                    (data.total_received(), data.total_transmitted()),
+                )
+            })
+            .collect(),
+    })
 }
 
 fn count_established_tcp_connections() -> usize {

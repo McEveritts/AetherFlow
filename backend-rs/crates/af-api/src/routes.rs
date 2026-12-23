@@ -578,6 +578,10 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route("/system/update/status", get(get_system_update_status))
         .route("/system/metrics", get(get_system_metrics))
         .route("/system/metrics/history", get(get_auth_metrics_history))
+        .route(
+            "/system/network/apps",
+            get(crate::app_network_usage::get_app_network_usage),
+        )
         .route("/system/hardware", get(get_hardware_info))
         .route("/notifications", get(get_notifications))
         .route("/notifications/:id/read", put(mark_notification_read))

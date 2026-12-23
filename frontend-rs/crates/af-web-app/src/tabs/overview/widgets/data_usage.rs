@@ -1,4 +1,5 @@
 //! Data usage history: daily network transfer from persisted host counters.
+use super::app_usage::AppNetworkUsage;
 use crate::state::{app, use_api};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::overview::telemetry::*;
@@ -188,12 +189,28 @@ pub(in crate::tabs::overview) fn DataUsageHistory() -> impl IntoView {
                     </p>
                 </div>
             </div>
+            <AppNetworkUsage days />
             <p role="note" class="af-ov-usage-note">
                 {move || {
                     let mut note = tt(
                         context,
                         "Counter deltas are assigned to the UTC day of the ending sample; sparse intervals may span days.",
                     );
+                    // Noon UTC keeps the calendar day in every local time zone.
+                    let overcounted = summary
+                        .with(|s| s.overcounted_through.clone())
+                        .and_then(|date| af_web_core::charts::parse_utc_timestamp_str_ms(&date))
+                        .map(|midnight| midnight + 43_200_000.0);
+                    if let Some(at) = overcounted {
+                        let locale = crate::tabs::l10n::locale(context);
+                        let date = af_web_core::format::format_date_ms(at, &locale);
+                        note.push(' ');
+                        note.push_str(&tt_with(
+                            context,
+                            "Totals up to {date} also counted VPN and container traffic, so they can be too high.",
+                            &[("date", &date)],
+                        ));
+                    }
                     let resets = summary.with(|s| s.counter_resets);
                     if resets > 0 {
                         note.push(' ');

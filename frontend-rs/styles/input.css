@@ -9595,6 +9595,85 @@ html[data-touch-mode="true"] [data-ui="v2"]:where(:not(.af-settings)):where(:not
     color: var(--af-fg-primary);
   }
 
+  /* Per-app traffic: name and both directions on one line, a two-part meter below. */
+  [data-ui="v2"] .af-ov-apps {
+    margin-top: 18px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-ov-apps-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 12px;
+    margin-bottom: 10px;
+  }
+
+  [data-ui="v2"] .af-ov-apps-head h4 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-ov-apps-list {
+    display: grid;
+    gap: 10px;
+    margin: 0 0 10px;
+    padding: 0;
+    list-style: none;
+  }
+
+  [data-ui="v2"] .af-ov-app {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(88px, auto) minmax(88px, auto);
+    gap: 5px 12px;
+    align-items: center;
+    font-size: 13px;
+    min-width: 0;
+  }
+
+  [data-ui="v2"] .af-ov-app-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--af-fg-primary);
+  }
+
+  [data-ui="v2"] .af-ov-app-value {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 5px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    color: var(--af-fg-secondary);
+  }
+
+  [data-ui="v2"] .af-ov-app-value .af-icon {
+    width: 13px;
+    height: 13px;
+    color: var(--af-v2-fg-faint);
+  }
+
+  [data-ui="v2"] .af-ov-app > .af-v2-meter {
+    grid-column: 1 / -1;
+  }
+
+  /* The two directions meet flush; the track clips the outer corners. */
+  [data-ui="v2"] .af-ov-app .af-v2-meter-fill {
+    border-radius: 0;
+  }
+
+  [data-ui="v2"] .af-ov-apps-note {
+    margin: 10px 0 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--af-v2-fg-faint);
+  }
+
   [data-ui="v2"] .af-ov-usage-note {
     margin: auto 0 0;
     padding-top: 12px;
